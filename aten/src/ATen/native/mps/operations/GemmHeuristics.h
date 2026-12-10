@@ -30,12 +30,20 @@ struct GemvTuning {
   int small_outlen; // at or below this, use t2d
   int t2d_kq; // t2d k-sublane count
   int scalar_cols_k; // K at or above this uses scalar columns, 0 to disable
-  int nt_nsimd_lo;
-  int nt_nsimd_hi;
+  int nt_nsimd_lo; // gemv_nt nsimd below nt_wide_outlen
+  int nt_nsimd_hi; // gemv_nt nsimd at or above it
   int nt_vec;
+  int nt_wide_outlen;
 };
 
-GemvTuning gemv_tuning(c10::ScalarType dt);
+// The built-in mps_tuning.json with PYTORCH_MPS_TUNING_FILE merged over it,
+// read once: the newest listed generation the GPU supports. nt tells a gemv_nt
+// pick from a gemv_t one, and the first pick whose dtype has an overridden
+// field of its kind warns.
+const GemvTuning& gemv_tuning(c10::ScalarType dt, bool nt);
+
+// Run at MPS device init, since only a bad build breaks the built-in copy.
+void validate_builtin_tuning();
 
 // One shape-based launch heuristic shared by every GPU generation; only the
 // device core count scales the occupancy targets. Per-device peak is deferred

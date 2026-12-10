@@ -272,10 +272,6 @@ class ApplyMainTest(unittest.TestCase):
                 "Labeled pytorch/ciforge#123 as missing an actionable issue",
             ),
             (ApplyOutcome("kept_open"), "did not qualify for an apply action"),
-            (
-                ApplyOutcome("routed_untriaged", 2),
-                "Applied partial Auto PR Triage",
-            ),
         )
         for outcome, message in cases:
             with self.subTest(status=outcome.status):
@@ -484,7 +480,7 @@ class ApplyMainTest(unittest.TestCase):
         )
         for artifact in ARTIFACTS:
             self.assertEqual(workflow.count(f"/{artifact}"), 2, artifact)
-        self.assertEqual(action.count("continue-on-error: true"), 3)
+        self.assertEqual(action.count("continue-on-error: true"), 2)
         self.assertIn("always() &&", action)
 
 

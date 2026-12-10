@@ -46,6 +46,7 @@ from weakref import WeakKeyDictionary
 import torch
 from torch._dynamo.exc import get_stack_above_dynamo
 from torch._guards import Source
+from torch._utils import normalize_path_separator
 from torch.utils._pytree import is_namedtuple_class
 
 from .. import config, graph_break_hints, polyfills, variables
@@ -344,7 +345,16 @@ def _bind_args_with_spec(
                 install_guard(
                     AttrSource(fn_source, "__defaults__").make_guard(
                         GuardBuilder.SEQUENCE_LENGTH
-                    )
+                    ),
+                    recompile_hint=(
+                        "Dynamo used a positional default while tracing this "
+                        "function call. It guards the number of defaults because "
+                        "that count determines which parameter receives each value; "
+                        "a different count could change how the compiled call assigns "
+                        "arguments. Adding a default for an argument this call already "
+                        "supplies can trigger recompilation even if its result stays the "
+                        "same. Pass omitted arguments explicitly to avoid this guard."
+                    ),
                 )
                 guarded_pos_defaults_len = True
             default_source = None
@@ -578,10 +588,9 @@ class BaseUserFunctionVariable(VariableTracker):
     ) -> VariableTracker:
         # Ignore patch_track_step_called from torch/optim/lr_scheduler.py - it just patches
         # the optimizer.step method and we don't need to trace it
-        if (
-            self.get_name() == "patch_track_step_called"
-            and self.get_filename().endswith("torch/optim/lr_scheduler.py")
-        ):
+        if self.get_name() == "patch_track_step_called" and normalize_path_separator(
+            self.get_filename()
+        ).endswith("torch/optim/lr_scheduler.py"):
             return ConstantVariable.create(None)
         return tx.inline_user_function_return(
             self,
@@ -725,15 +734,25 @@ class UserFunctionVariable(BaseUserFunctionVariable):
         return self.fn.__globals__
 
     def should_allow_nested_graph_breaks(self) -> bool:
-        from torch._dynamo.trace_rules import (
-            BUILTIN_INLINE_WHEN_CALLED,
-            is_ngb_suppressed_inline,
-        )
+        trace_rules = torch._dynamo.trace_rules
+        BUILTIN_INLINE_WHEN_CALLED = trace_rules.BUILTIN_INLINE_WHEN_CALLED
+        is_ngb_suppressed_module = trace_rules.is_ngb_suppressed_module
 
         filename = self.get_filename()
-        if any(filename.startswith(d) for d in BUILTIN_INLINE_WHEN_CALLED):
+        if any(
+            normalize_path_separator(filename).startswith(d)
+            for d in BUILTIN_INLINE_WHEN_CALLED
+        ):
             return False
-        if is_ngb_suppressed_inline(filename):
+        if is_ngb_suppressed_module(filename):
+            return False
+        module = self.fn.__module__
+        qualname = self.fn.__qualname__
+        if (
+            type(module) is str
+            and type(qualname) is str
+            and qualname in trace_rules.NGB_SUPPRESS_FUNCTION_NAMES.get(module, ())
+        ):
             return False
         return True
 
@@ -2114,6 +2133,17 @@ class UserMethodVariable(BaseUserFunctionVariable):  # noqa: RVT001
             )
             if reconstructed is not None:
                 return reconstructed
+        if isinstance(self.im_func, FunctionWrapperVariable):
+            # E.g. a classmethod over a torch.compile-wrapped function: binding
+            # it puts the wrapper here, and the inlining below needs has_self,
+            # which FunctionWrapperVariable does not implement. Graph break
+            # instead of failing inside Dynamo.
+            unimplemented(
+                gb_type="Call to a wrapped bound method",
+                context=f"{self.im_func}",
+                explanation="Dynamo does not support calling this wrapped bound method.",
+                hints=[*graph_break_hints.SUPPORTABLE],
+            )
         # method_call calls im_func with im_self prepended. Inline this VT
         # rather than im_func so a nested graph break resumes the bound method;
         # self_args() supplies im_self.
@@ -2882,7 +2912,13 @@ class SkipFunctionVariable(VariableTracker):
         source = self.get_source()
         if source is not None:
             install_guard(
-                source.make_guard(functools.partial(GuardBuilder.HASATTR, attr=name))
+                source.make_guard(functools.partial(GuardBuilder.HASATTR, attr=name)),
+                recompile_hint=(
+                    f"Dynamo traced a lookup for attribute {name!r} on function "
+                    f"{self.value.__qualname__!r} while that attribute was missing. "
+                    "The compiled trace assumes this attribute remains absent; "
+                    "adding it could change the lookup's result."
+                ),
             )
         msg = f"'{type(self.value).__name__}' object has no attribute '{name}'"
         raise_observed_exception(
@@ -2927,7 +2963,16 @@ class SkipFunctionVariable(VariableTracker):
             if not hasattr(value, "__self__") or isinstance(
                 value.__self__, types.ModuleType
             ):
-                install_guard(source.make_guard(GuardBuilder.BUILTIN_MATCH))
+                install_guard(
+                    source.make_guard(GuardBuilder.BUILTIN_MATCH),
+                    recompile_hint=(
+                        f"Dynamo recognized {source.name} as a C built-in function "
+                        "and did not trace inside it. It guards that "
+                        f"{source.name} still refers to the same function. Replacing it "
+                        "can trigger recompilation even when the call's result "
+                        "is ignored."
+                    ),
+                )
         elif not is_wrapper_or_member_descriptor(value):
             # These descriptors are not guaranteed to return the same object on
             # attribute lookup. They are unlikely to be changed, so we can skip
@@ -4011,6 +4056,8 @@ class FunctoolsPartialVariable(VariableTracker):
 
     _nonvar_fields = {
         "original_cache_hash",
+        "flattenable",
+        "dict_state_source",
         *VariableTracker._nonvar_fields,
     }
 
@@ -4020,6 +4067,12 @@ class FunctoolsPartialVariable(VariableTracker):
         args: list[VariableTracker],
         keywords: dict[str, VariableTracker],
         original_cache_hash: Any = None,
+        flattenable: bool = False,
+        dict_state_source: Source | None = None,
+        native_fields: tuple[
+            VariableTracker, list[VariableTracker], dict[str, VariableTracker]
+        ]
+        | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -4032,6 +4085,15 @@ class FunctoolsPartialVariable(VariableTracker):
         self.keywords = keywords
         # Store cache_hash from the original partial for SAC context_fn caching
         self.original_cache_hash = original_cache_hash
+        # Whether functools.partial(self, ...) unwraps self, as CPython's
+        # partial_new does for a partial whose instance dict was never created.
+        # Callers opt in only when they know the dict is unset.
+        self.flattenable = flattenable
+        # For a partial built from a real object, the source of its dict state
+        # (None while unset), which flattenable was computed from.
+        self.dict_state_source = dict_state_source
+        # Public member projections can differ from the fields partial_new merges.
+        self.native_fields = native_fields
 
     def python_type(self) -> type:
         return functools.partial
@@ -4068,6 +4130,13 @@ class FunctoolsPartialVariable(VariableTracker):
         self, tx: "InstructionTranslatorBase", name: str
     ) -> ConstantVariable:
         # functools.partial uses slots, so attributes are constant
+        if name == "__dict__":
+            unimplemented(
+                gb_type="functools.partial instance dictionary",
+                context="partial.__dict__",
+                explanation="Accessing functools.partial.__dict__ can create the instance dictionary, which torch.compile cannot replay.",
+                hints=[*graph_break_hints.SUPPORTABLE],
+            )
         return VariableTracker.build(tx, hasattr(functools.partial(identity), name))
 
     # func / args / keywords are read-only members on partial objects.
@@ -4093,6 +4162,13 @@ class FunctoolsPartialVariable(VariableTracker):
     def tp_getattro_impl(
         self, tx: "InstructionTranslatorBase", name: str
     ) -> VariableTracker:
+        if name == "__dict__":
+            unimplemented(
+                gb_type="functools.partial instance dictionary",
+                context="partial.__dict__",
+                explanation="Accessing functools.partial.__dict__ can create the instance dictionary, which torch.compile cannot replay.",
+                hints=[*graph_break_hints.SUPPORTABLE],
+            )
         try:
             return super().tp_getattro_impl(tx, name)
         except NotImplementedError:
@@ -4872,7 +4948,16 @@ class CreateTMADescriptorStableVariable(VariableTracker):
                 default_source = DefaultsSource(factory_source, name, is_kw=True)
             else:
                 default_source = DefaultsSource(factory_source, default_index)
-            install_guard(default_source.make_guard(GuardBuilder.CONSTANT_MATCH))
+            install_guard(
+                default_source.make_guard(GuardBuilder.CONSTANT_MATCH),
+                recompile_hint=(
+                    f"Dynamo traced {descriptor_module}.{descriptor_class}.from_tensor "
+                    f"with {name!r} equal to its default. The compiled descriptor is "
+                    "reconstructed by calling from_tensor with only the tensor and "
+                    "block shape, so that default must stay the same. Changing it  "
+                    f"recompiles even when this call explicitly supplies {name!r}."
+                ),
+            )
         return TMADescriptorStableVariable(  # noqa: RVT001
             tensor=cast("TensorVariable", tensor),
             block_shape=cast("ListVariable", block_shape),
