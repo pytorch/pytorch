@@ -7319,11 +7319,7 @@ def _expand_single_value(v: _Any | list[_Any] | None) -> list[_Any]:
 
 
 def _list_or_empty(l: list[_Any] | None) -> list[_Any]:
-    """Convert None to a list for native_functions list arguments.
-
-    native_functions cannot pass std::optional<ArrayRef<T>>, but can pass an
-    empty vector, so None arguments for lists must be converted explicitly.
-    """
+    r"""Convert ``None`` to an empty list for a non-optional native list argument."""
     return l if l else []
 
 
@@ -7497,13 +7493,6 @@ def quantize_tensor(
         >>> qdata_fp4, scale_fp4 = F.quantize_tensor(x, dim=(-2, -1), **nvfp4_kwargs)
     """
     # TODO(future PR): add torch.export support for the native quantization op.
-    if precalculated_scale is not None and not isinstance(precalculated_scale, list):
-        raise ValueError("precalculated_scale must be a list of tensors")
-    if (
-        precalculated_scale is not None
-        and scaling_algorithm == ScalingAlgorithm.MXFP_E8M0_RU
-    ):
-        raise ValueError("MXFP quantization does not use precalculated_scale")
     outputs = torch.ops.aten._quantize_tensor.default(
         input,
         dim=dim,
@@ -7512,7 +7501,7 @@ def quantize_tensor(
         scaling_algorithm=getattr(scaling_algorithm, "value", scaling_algorithm),
         swizzle_type=swizzle_type.value,
         scaling_type_use_square_block_size=scaling_type_use_square_block_size,
-        precalculated_scale=_list_or_empty(precalculated_scale),
+        precalculated_scale=precalculated_scale,
     )
     return outputs[0], outputs[1]
 
@@ -7526,7 +7515,7 @@ def quantize_tensor_dual(
     scaling_algorithm: ScalingAlgorithm,
     swizzle_type: SwizzleType,
     scaling_type_use_square_block_size: bool = False,
-    precalculated_scale: tuple[list[Tensor], list[Tensor]] | None = None,
+    precalculated_scale: list[Tensor] | tuple[list[Tensor], list[Tensor]] | None = None,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
     r"""quantize_tensor_dual(input, *, dim, scaling_type, qdata_dtype, scaling_algorithm, swizzle_type, scaling_type_use_square_block_size=False, precalculated_scale=None) -> tuple[Tensor, Tensor, Tensor, Tensor]
 
@@ -7576,9 +7565,10 @@ def quantize_tensor_dual(
           Note that the output scale size is still controlled by ``scaling_type``
           and ``swizzle_type``. Default: ``False``.
 
-        precalculated_scale (tuple[list[Tensor], list[Tensor]], optional): Supplied decoding scales.
-          NVFP4 requires a pair of lists, each containing one FP32 tensor,
-          ordered like the two output orientations.
+        precalculated_scale (list[Tensor] or tuple[list[Tensor], list[Tensor]], optional):
+          Supplied decoding scales. For NVFP4, pass one list to share a scale
+          across both orientations, or a pair of lists in output orientation
+          order. Each list must contain one FP32 tensor.
           Each tensor must be on the input device and broadcastable to ``input``,
           with singleton dimensions along both axes in ``dim``. For example,
           ``(B, 1, 1)`` supplies one scale per plane for input ``(B, M, K)``
@@ -7636,22 +7626,16 @@ def quantize_tensor_dual(
         ...     qdata_dtype=torch.float4_e2m1fn_x2,
         ...     scaling_algorithm=F.ScalingAlgorithm.NVFP4_E4M3_RN,
         ...     swizzle_type=F.SwizzleType.SWIZZLE_32_4_4,
-        ...     precalculated_scale=([plane_scale], [plane_scale]),
+        ...     precalculated_scale=[plane_scale],
         ... )
         >>> qdata_k, scale_k, qdata_m, scale_m = F.quantize_tensor_dual(x, dim=(-2, -1), **nvfp4_kwargs)
     """
-    if precalculated_scale is not None and (
-        not isinstance(precalculated_scale, tuple)
-        or len(precalculated_scale) != 2
-        or any(not isinstance(levels, list) for levels in precalculated_scale)
-    ):
-        raise ValueError("dual precalculated_scale must be a pair of tensor lists")
-    first_scales, reverse_scales = precalculated_scale or (None, None)
-    if (
-        precalculated_scale is not None
-        and scaling_algorithm == ScalingAlgorithm.MXFP_E8M0_RU
-    ):
-        raise ValueError("MXFP quantization does not use precalculated_scale")
+    if isinstance(precalculated_scale, list):
+        first_scales = reverse_scales = precalculated_scale
+    else:
+        first_scales, reverse_scales = (
+            (None, None) if precalculated_scale is None else precalculated_scale
+        )
     outputs = torch.ops.aten._quantize_tensor_dual.default(
         input,
         dim=dim,
@@ -7660,8 +7644,8 @@ def quantize_tensor_dual(
         scaling_algorithm=getattr(scaling_algorithm, "value", scaling_algorithm),
         swizzle_type=swizzle_type.value,
         scaling_type_use_square_block_size=scaling_type_use_square_block_size,
-        precalculated_scale0=_list_or_empty(first_scales),
-        precalculated_scale1=_list_or_empty(reverse_scales),
+        precalculated_scale0=first_scales,
+        precalculated_scale1=reverse_scales,
     )
     return outputs[0], outputs[1], outputs[2], outputs[3]
 

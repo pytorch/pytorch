@@ -110,16 +110,13 @@ def _validate_precalculated_scales(
     axes: tuple[int, int],
     scales: list[torch.Tensor] | None,
 ) -> None:
-    scales = scales if scales is not None else []
     if quant_format != _TensorQuantFormat.NVFP4:
         torch._check_value(
-            not scales, lambda: "MXFP quantization does not use precalculated_scale"
+            scales is None, lambda: "MXFP quantization does not use precalculated_scale"
         )
         return
-    torch._check_value(
-        len(scales) == 1,
-        lambda: "NVFP4 requires exactly one precalculated scale per orientation",
-    )
+    if scales is None or len(scales) != 1:
+        raise ValueError("NVFP4 requires exactly one precalculated scale per orientation")
     scale = scales[0]
     if not isinstance(scale, torch.Tensor):
         raise ValueError("precalculated scales must be tensors")

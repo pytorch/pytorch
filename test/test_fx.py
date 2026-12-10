@@ -6949,14 +6949,6 @@ class TestFunctionalTracing(JitTestCase):
         "multilabel_soft_margin_loss": CONTROL_FLOW,
         "nll_loss": CONTROL_FLOW,
         "poisson_nll_loss": CONTROL_FLOW,
-        "quantize_tensor": (
-            ValueError,
-            "precalculated_scale must be a list of tensors",
-        ),
-        "quantize_tensor_dual": (
-            ValueError,
-            "dual precalculated_scale must be a pair of tensor lists",
-        ),
         "relu": CONTROL_FLOW,
         "relu6": CONTROL_FLOW,
         "rrelu": CONTROL_FLOW,

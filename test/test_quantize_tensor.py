@@ -563,7 +563,8 @@ class TestNVFP4ReferenceNumerics(TestCase):
             scale = scale.amax(dim=0, keepdim=True)
         elif layout == "strided_scale":
             scale = scale.repeat_interleave(2, dim=0)[::2]
-        reverse_scale = scale * 2
+        separate_scales = dual and layout != "matrix"
+        reverse_scale = scale * 2 if separate_scales else scale
         kwargs = dict(
             dim=dim,
             scaling_type=F.ScalingType.BlockWise1x16,
@@ -572,7 +573,9 @@ class TestNVFP4ReferenceNumerics(TestCase):
             swizzle_type=SwizzleType.SWIZZLE_32_4_4,
         )
         fn = F.quantize_tensor_dual if dual else F.quantize_tensor
-        kwargs["precalculated_scale"] = ([scale], [reverse_scale]) if dual else [scale]
+        kwargs["precalculated_scale"] = (
+            ([scale], [reverse_scale]) if separate_scales else [scale]
+        )
         actual = fn(input, **kwargs)
         expected = _quantize_nvfp4_reference_nd(
             input, dim, scale, kwargs["swizzle_type"]
@@ -604,7 +607,7 @@ class TestNVFP4ReferenceNumerics(TestCase):
         meta_kwargs = {
             **kwargs,
             "precalculated_scale": ([scale.to("meta")], [reverse_scale.to("meta")])
-            if dual
+            if separate_scales
             else [scale.to("meta")],
         }
         for value, meta in zip(actual, fn(input.to("meta"), **meta_kwargs)):
