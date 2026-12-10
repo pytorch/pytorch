@@ -550,27 +550,6 @@ def _tensorify_impl(
                 out_dtype = out_dtypes[0]
                 compute_dtype = get_computation_dtype(out_dtype)
 
-                # A foreach op returns one tensor per list entry, and one 0-d tensor
-                # in compute_dtype serves them all. Each entry must keep the dtype
-                # the Python scalar gave it, or the float specializes:
-                #   [bf16 2-D, fp32 1-D]        fp32 scalar                OK
-                #   [fp32, fp64]                fp64 needs an fp64 scalar  specialize
-                #   [bf16 0-d]                  bf16 * fp32 0-d -> fp32    specialize
-                #   [int32] under bf16 default  int32 * fp32 0-d -> fp32   specialize
-                scalar_keeps_out_dtypes = True
-                if is_foreach:
-                    scalar_like = torch.empty((), dtype=compute_dtype, device="meta")
-                    scalar_keeps_out_dtypes = all(
-                        elementwise_dtypes(
-                            entry.meta["val"],
-                            scalar_like,
-                            type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
-                        )[1]
-                        == entry_out_dtype
-                        and get_computation_dtype(entry_out_dtype) == compute_dtype
-                        for entry, entry_out_dtype in zip(node.args[0], out_dtypes)
-                    )
-
                 use_foreach_div_reciprocal = (
                     is_foreach
                     and replacement_op is torch.ops.aten._foreach_div.Tensor
@@ -588,9 +567,33 @@ def _tensorify_impl(
                         and "val" in a.meta
                         and isinstance(a.meta["val"], torch.SymFloat)
                     ):
-                        if not scalar_keeps_out_dtypes:
-                            failed = True
-                            break
+                        # A foreach op returns one tensor per list entry, and one 0-d tensor
+                        # in compute_dtype serves them all. Each entry must keep the dtype
+                        # the Python scalar gave it, or the float specializes:
+                        #   [bf16 2-D, fp32 1-D]        fp32 scalar                OK
+                        #   [fp32, fp64]                fp64 needs an fp64 scalar  specialize
+                        #   [bf16 0-d]                  bf16 * fp32 0-d -> fp32    specialize
+                        #   [int32] under bf16 default  int32 * fp32 0-d -> fp32   specialize
+                        if is_foreach:
+                            scalar_like = torch.empty(
+                                (), dtype=compute_dtype, device="meta"
+                            )
+                            scalar_keeps_out_dtypes = all(
+                                elementwise_dtypes(
+                                    entry.meta["val"],
+                                    scalar_like,
+                                    type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
+                                )[1]
+                                == entry_out_dtype
+                                and get_computation_dtype(entry_out_dtype)
+                                == compute_dtype
+                                for entry, entry_out_dtype in zip(
+                                    node.args[0], out_dtypes
+                                )
+                            )
+                            if not scalar_keeps_out_dtypes:
+                                failed = True
+                                break
 
                         transform = True
                         scalar_compute_dtype = (
@@ -650,9 +653,6 @@ def _tensorify_impl(
                     # Eager CUDA `_foreach_div.Scalar` multiplies by the fp64
                     # reciprocal (`scalar_reciprocal`); CPU and slow-path backends
                     # (MPS/MTIA) divide via `_foreach_div.Tensor`.
-                    # TODO: per-element fp64 reciprocal slows low-fp64 GPUs on 2-7
-                    # distinct LR schedules (e.g. 1.51x slower on GB300 AdamW bf16)
-                    # until 0-d fp64 CPU scalar ops are hoisted out of GPU kernels.
                     if use_foreach_div_reciprocal:
                         args[1] = torch.ops.aten.reciprocal.default(args[1])
                         target_scalar_dtype = (

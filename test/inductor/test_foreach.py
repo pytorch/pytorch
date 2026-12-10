@@ -1195,8 +1195,19 @@ class ForeachTests(TestCase):
             else:
                 raise ValueError(f"unexpected case: {case}")
 
-        x = torch.tensor([2.0, 3.0], device=device, dtype=dtype)
-        y = torch.tensor([10.0, 20.0], device=device, dtype=dtype)
+        x = torch.linspace(2.0, 3.0, numel, device=device, dtype=torch.float32).to(
+            dtype
+        )
+        y = torch.linspace(10.0, 20.0, numel, device=device, dtype=torch.float32).to(
+            dtype
+        )
+        if dtype.is_complex:
+            x = x + 1j * torch.linspace(
+                0.5, 1.5, numel, device=device, dtype=torch.float32
+            )
+            y = y + 1j * torch.linspace(
+                2.5, 3.5, numel, device=device, dtype=torch.float32
+            )
         x_eager, y_eager = x.clone(), y.clone()
         fn(x_eager, y_eager)
         torch.compile(fn, fullgraph=True)(x, y)
@@ -1228,35 +1239,53 @@ class ForeachTests(TestCase):
         self.assertEqual(out, buf_eager)
 
     @requires_gpu
-    def test_inplace_foreach_computed_input_large_no_fuse(self):
-        # Many blocks on GPU catch fusing a computed input into the foreach kernel
-        # where sub-kernel 0 mutates x while sub-kernel 1 reads x.
-        from torch._inductor.compile_fx import compile_fx_inner
+    @parametrize(
+        "case",
+        (
+            "unrealized",
+            "pre_realized",
+            "indirect_realized",
+            "indirect_both_read",
+            "shared_read",
+        ),
+    )
+    def test_inplace_foreach_computed_input_large_no_fuse(self, case):
+        # Many blocks on GPU catch fusing a producer into a foreach kernel while
+        # another sub-kernel mutates a buffer it reads or reads its output.
         from torch._inductor.decomposition import select_decomp_table
-        from torch.fx.experimental.proxy_tensor import make_fx
 
-        for case in ("unrealized", "pre_realized"):
-
-            def fn(x, y):
-                if case == "unrealized":
-                    t = x * 2
-                    torch._foreach_add_([x, y], [torch.ones_like(x), t])
-                    return x + 0, y + 0
+        def fn(x, y):
+            if case == "unrealized":
+                t = x * 2
+                torch._foreach_add_([x, y], [torch.ones_like(x), t])
+                return x + 0, y + 0
+            if case == "pre_realized":
                 t = x.sin()
                 torch._foreach_add_([x, y], [torch.ones_like(x), t])
                 return x + 0, y + 0, t
+            if case == "indirect_realized":
+                t = x.sin()
+                torch._foreach_add_([x, y], [torch.ones_like(x), t * 2])
+                return x + 0, y + 0, t
+            if case == "indirect_both_read":
+                t = x.sin()
+                torch._foreach_add_([x, y], [t * 2, t * 3])
+                return x + 0, y + 0, t
+            t = x.sin()
+            r = torch._foreach_add([x, y], [t, t])
+            return r[0], r[1], t
 
-            x = torch.randn((1024, 1024), device=GPU_TYPE)
-            y = torch.randn((1024, 1024), device=GPU_TYPE)
-            gm = make_fx(fn, decomposition_table=select_decomp_table())(
-                x.clone(), y.clone()
-            )
-            xs_eager = [x.clone(), y.clone()]
-            xs_compiled = [x.clone(), y.clone()]
-            expected = fn(*xs_eager)
-            actual = compile_fx_inner(gm, xs_compiled)(list(xs_compiled))
-            self.assertEqual(actual, expected)
-            self.assertEqual(xs_compiled, xs_eager)
+        x = torch.randn((1024, 1024), device=GPU_TYPE)
+        y = torch.randn((1024, 1024), device=GPU_TYPE)
+        gm = make_fx(fn, decomposition_table=select_decomp_table())(
+            x.clone(), y.clone()
+        )
+        xs_eager = [x.clone(), y.clone()]
+        xs_compiled = [x.clone(), y.clone()]
+        expected = fn(*xs_eager)
+        actual = compile_fx_inner(gm, xs_compiled)(list(xs_compiled))
+        self.assertEqual(actual, expected)
+        self.assertEqual(xs_compiled, xs_eager)
 
     @requires_gpu
     def test_multi_device(self):

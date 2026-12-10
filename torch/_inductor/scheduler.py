@@ -5711,6 +5711,35 @@ class ForeachKernelSchedulerNode(FusedSchedulerNode):
             consumer = typing.cast(ForeachKernelSchedulerNode, consumer)
             consumer_subnode = consumer.get_consumer_subnode_for(producer)
             if consumer_subnode is not None:
+                # Producer joins one sub-kernel and sub-kernels run in parallel, so no
+                # other sub-node may write a buffer it reads or read a buffer it writes.
+                real_name = consumer.scheduler.mutation_real_name
+
+                def read_names(node: BaseSchedulerNode) -> OrderedSet[str]:
+                    return OrderedSet(
+                        real_name.get(dep.name, dep.name)
+                        for dep in node.read_writes.reads
+                        if not isinstance(dep, WeakDep)
+                    )
+
+                def written_names(node: BaseSchedulerNode) -> OrderedSet[str]:
+                    return OrderedSet(
+                        real_name.get(name, name) for name in node.get_buffer_names()
+                    )
+
+                producer_reads = read_names(producer)
+                producer_writes = written_names(producer)
+                for other in consumer.snodes:
+                    if other is consumer_subnode:
+                        continue
+                    if producer_reads & written_names(other):
+                        why(
+                            "another foreach sub-node writes a buffer the producer reads"
+                        )
+                        return False
+                    if producer_writes & read_names(other):
+                        why("another foreach sub-node reads the producer's output")
+                        return False
                 return consumer.scheduler.can_fuse(producer, consumer_subnode)
 
             why("candidate producer is not dep of any foreach consumer")
