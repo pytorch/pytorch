@@ -12887,6 +12887,65 @@ scipy_lobpcg  | {eq_err_scipy:10.2e}  | {eq_err_general_scipy:10.2e}  | {iters2:
         torch._int_mm(a_int8, b_int8, out=c_int32_result)
         self.assertEqual(c_int32_result.float(), torch.mm(a_float, b_float))
 
+    _int_mm_tiled_shapes = ((33, 1024, 256), (64, 257, 65))
+
+    @parametrize(
+        "shape",
+        [(m, 33, 7) for m in range(1, 10)]
+        + [(37, 257, 65), (9, 32, 7), *_int_mm_tiled_shapes],
+    )
+    @parametrize("broadcast_a", [False, True])
+    def test__int_mm_cpu_signed_unit_k_stride(self, device, shape, broadcast_a):
+        if shape in self._int_mm_tiled_shapes:
+            # Keep the tiling threshold independent of the CI host's thread count.
+            self.addCleanup(torch.set_num_threads, torch.get_num_threads())
+            torch.set_num_threads(1)
+
+        m, k, n = shape
+        values = torch.tensor([-128, 127, -1, 0, 1], dtype=torch.int8, device=device)
+        rows = 1 if broadcast_a else m
+        a_storage = torch.full((rows, k + 2), 127, dtype=torch.int8, device=device)
+        w_storage = torch.full((n, k + 2), 127, dtype=torch.int8, device=device)
+        a = a_storage[:, 1 : k + 1]
+        w = w_storage[:, 1 : k + 1]
+        a.copy_(values[torch.arange(rows * k, device=device).reshape(rows, k) % 5])
+        w.copy_(values[torch.arange(n * k, device=device).reshape(n, k) % 5])
+        # Two maximal positive products exceed the range of a signed int16.
+        a[:, :2] = -128
+        w[:, :2] = -128
+        a = a.expand(m, k)
+        b = w.t()
+        expected = (a.to(torch.int64)[:, :, None] * b.to(torch.int64)).sum(dim=1)
+        expected = expected.to(torch.int32)
+
+        # Exercise the fallback even on hosts that would select oneDNN.
+        with torch.backends.mkldnn.flags(enabled=False):
+            self.assertEqual(torch._int_mm(a, b), expected)
+            sentinel = -123456789
+            out_storage = torch.full(
+                (m * n + 2,), sentinel, dtype=torch.int32, device=device
+            )
+            out = out_storage[1:-1].view(m, n)
+            self.assertIs(torch._int_mm(a, b, out=out), out)
+            self.assertEqual(out, expected)
+            self.assertEqual(out_storage[0].item(), sentinel)
+            self.assertEqual(out_storage[-1].item(), sentinel)
+
+    @parametrize("m", [1, 5])
+    def test__int_mm_cpu_large_k_signed_unit_stride(self, device, m):
+        if torch.backends.cpu.get_cpu_capability() not in ("AVX2", "AVX512"):
+            self.skipTest("requires the AVX2 int_mm fallback")
+        k = 131073
+        a = torch.full((m, k), -128, dtype=torch.int8, device=device)
+        w = torch.full((2, k), -128, dtype=torch.int8, device=device)
+        # The scalar tail crosses the signed boundary in opposite directions.
+        # The first output wraps and the second returns to the S32 range.
+        w[1, -1] = 127
+        w[0, -2] = -127
+        reference = (a.to(torch.int64)[:, None, :] * w.to(torch.int64)).sum(-1)
+        with torch.backends.mkldnn.flags(enabled=False):
+            self.assertEqual(torch._int_mm(a, w.t()), reference.to(torch.int32))
+
     @parametrize("k", [16, 32])
     @parametrize("n", [16, 32])
     @parametrize("x_dtype", [torch.int8, torch.uint8])
