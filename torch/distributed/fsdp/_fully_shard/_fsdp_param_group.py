@@ -786,22 +786,14 @@ class FSDPParamGroup:
                 return
             self._wait_for_post_backward()
             with record_function(self._with_fqn("FSDP::post_backward_reduce")):
-                all_reduce_pg = (
-                    self._all_reduce_process_group
-                    if isinstance(self.mesh_info, DDPMeshInfo)
-                    else None
-                )
-                all_reduce_stream: torch.Stream
-                if all_reduce_pg is None and self._all_reduce_hook_stream is not None:
-                    # this means the native HSDP is not enabled,
-                    # but user may want to have a custom HSDP setup
-                    if self._all_reduce_hook is None:
-                        raise AssertionError(
-                            "all reduce hook stream is specified but hook itself is missing."
-                        )
-                    all_reduce_stream = self._all_reduce_hook_stream
-                else:
-                    all_reduce_stream = self.comm_ctx.all_reduce_stream
+                if (
+                    not isinstance(self.mesh_info, DDPMeshInfo)
+                    and self._all_reduce_hook_stream is not None
+                    and self._all_reduce_hook is None
+                ):
+                    raise AssertionError(
+                        "all reduce hook stream is specified but hook itself is missing."
+                    )
 
                 reduce_dtype = self._get_reduce_dtype(
                     fsdp_params_with_grad, unsharded_grads
@@ -852,7 +844,7 @@ class FSDPParamGroup:
                         if isinstance(self.mesh_info, DDPMeshInfo)
                         else None
                     ),
-                    all_reduce_stream,
+                    self._all_reduce_stream,
                     self.all_reduce_grads,
                     partial_input,
                     self._all_reduce_hook,
@@ -1239,6 +1231,23 @@ class FSDPParamGroup:
     @property
     def _is_hsdp(self) -> bool:
         return isinstance(self.mesh_info, HSDPMeshInfo)
+
+    @property
+    def _all_reduce_stream(self) -> torch.Stream:
+        # Without native HSDP, a user's all-reduce hook may run on its own stream
+        if (
+            not isinstance(self.mesh_info, DDPMeshInfo)
+            and self._all_reduce_hook_stream is not None
+        ):
+            return self._all_reduce_hook_stream
+        return self.comm_ctx.all_reduce_stream
+
+    def _gradient_allocation_streams(self) -> tuple[torch.Stream, ...]:
+        # The post-reduce ops cast or copy the gradients on the all-reduce
+        # stream only with an all-reduce (HSDP, replicate) or an all-reduce hook
+        if isinstance(self.mesh_info, DDPMeshInfo) or self._all_reduce_hook is not None:
+            return (self.comm_ctx.reduce_scatter_stream, self._all_reduce_stream)
+        return (self.comm_ctx.reduce_scatter_stream,)
 
     @property
     def _all_gather_process_group(self) -> dist.ProcessGroup:
