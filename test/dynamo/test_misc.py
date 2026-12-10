@@ -4414,6 +4414,26 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         self.assertEqual(opt_fn(*args), correct)
         self.assertEqual(cnts.frame_count, 1)
 
+    def test_numpy_nonnative_dtype_graph_break(self):
+        # Regression for #202920: lowering np.dtype(">f4") via type.__name__
+        # used to drop endianness and silently change .view() results.
+        dtype = np.dtype(">f4" if sys.byteorder == "little" else "<f4")
+        x = np.array([1.0, 2.0], dtype=np.float32)
+
+        def cast_and_view(arr, dt):
+            return arr.astype(dt).view(np.uint32)
+
+        expected = cast_and_view(x, dtype)
+        with self.assertRaisesRegex(
+            Unsupported, "numpy.dtype with non-native byte order"
+        ):
+            torch.compile(cast_and_view, backend="eager", fullgraph=True)(x, dtype)
+
+        cnts = torch._dynamo.testing.CompileCounter()
+        opt_fn = torch.compile(cast_and_view, backend=cnts)
+        self.assertEqual(opt_fn(x, dtype), expected)
+        self.assertEqual(cnts.frame_count, 0)
+
     def test_numpy_take_along_axis(self):
         def fn(x, i, a):
             return np.take_along_axis(x, i, a)
@@ -8587,9 +8607,6 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         self.assertTrue(finalizer.atexit)
         self.assertEqual(calls, [(token, token)] if operation == "call" else [])
 
-    @skipIfWindows(
-        msg="TODO(xuhancn): confirm, AssertionError: tensor([0.0290, 0.4019, 0.2598, 0.3666]) is not None"
-    )
     def test_release_input_memory(self):
         x = torch.rand([4])
         x_ref = weakref.ref(x)
@@ -8605,9 +8622,6 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         del x
         self.assertIs(x_ref(), None)
 
-    @skipIfWindows(
-        msg="TODO: (xuhancn) conform, AssertionError: Linear(in_features=10, out_features=10, bias=True) is not None"
-    )
     def test_release_module_memory(self):
         mod = torch.nn.Linear(10, 10)
         x = torch.rand([10, 10])
@@ -8639,7 +8653,6 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         self.assertIsNone(mod_ref(), None)
         self.assertIsNone(mod_weight_ref(), None)
 
-    @skipIfWindows(msg="TODO: (xuhancn) conform, AssertionError: False is not true")
     def test_release_scope_memory(self):
         def inner(y):
             y
@@ -8656,7 +8669,6 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         del x
         self.assertTrue(p_ref() is None)
 
-    @skipIfWindows(msg="Tensor lifetime checks are unreliable on Windows")
     def test_release_input_memory_hop_dunder_dict(self):
         # Accessing a nested function's __dict__ inside a HOP body used to
         # create a reference cycle through the speculated SideEffects table,
@@ -12747,7 +12759,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
             a = ("🔥🔥🔥" +
                 + "🔥🔥") + b
 
-        from torch._dynamo.utils import get_instruction_source_311
+        from torch._dynamo._source_range_format import get_instruction_source_311
 
         if sys.version_info >= (3, 12):
             # Offsets changed in 3.12, e.g. due to removal of PRECALL inst
@@ -17545,9 +17557,6 @@ ShapeEnv not equal: field values don't match:
             else:
                 res.backward(grad)
 
-    @skipIfWindows(
-        msg="AssertionError: False is not true : Encountered an unexpected fallback to 'aten pow' in dynamo compiled code"
-    )
     @unittest.skipIf(
         torch._inductor.config.cpu_backend != "cpp",
         "Skip for non cpp backend CPU as comments contain 'aten.pow' ",
@@ -17674,9 +17683,6 @@ ShapeEnv not equal: field values don't match:
             torch.compile(fn4, backend="eager")(x)
             self.assertEqual(3, len(torch._dynamo.utils.get_compilation_metrics()))
 
-    @skipIfWindows(
-        msg="TypeError: sequence item 0: expected str instance, NoneType found"
-    )
     def test_funcname_cache(self):
         src = """\
 import torch
