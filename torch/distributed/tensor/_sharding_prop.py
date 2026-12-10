@@ -843,10 +843,39 @@ class ShardingPropagator:
                     if input_spec.placements != desired_spec.placements:
                         needs_redistribute = True
 
+                # Tensor kwargs that the op reads (e.g. linalg_pinv's atol/rtol)
+                # follow the positional args in input_specs, in kwargs_schema
+                # order. out= args come last; they are written, not redistributed.
+                expected_kwargs_specs: dict[str, object] = {}
+                if output_strategy.input_specs is not None:
+                    out_names = {
+                        a.name for a in op_schema.op._schema.arguments if a.is_out
+                    }
+                    input_kwargs = [
+                        (k, v)
+                        for k, v in op_schema.kwargs_schema.items()
+                        if isinstance(v, DTensorSpec) and k not in out_names
+                    ]
+                    kwarg_specs = output_strategy.input_specs[
+                        len(op_schema.args_spec) :
+                    ]
+                    for (name, input_spec), desired_spec in zip(
+                        input_kwargs, kwarg_specs
+                    ):
+                        if input_spec.placements != desired_spec.placements:
+                            expected_kwargs_specs[name] = (
+                                desired_spec.shallow_copy_with_tensor_meta(
+                                    input_spec.tensor_meta
+                                )
+                            )
+                            needs_redistribute = True
+
                 suggestion_schema = None
                 if needs_redistribute:
                     suggestion_schema = OpSchema(
-                        op_schema.op, tuple(expected_input_specs), {}
+                        op_schema.op,
+                        tuple(expected_input_specs),
+                        expected_kwargs_specs,
                     )
                     suggestion_schema._inplace_rewrap_schema_suggestion(op_schema)
 
