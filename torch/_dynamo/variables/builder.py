@@ -2593,6 +2593,21 @@ class VariableBuilder:
                 # AOTAutograd tracing) or the underlying real opaque object.
                 self.install_guards(GuardBuilder.FAKE_SCRIPT_TYPE_MATCH)
                 self.install_guards(GuardBuilder.OPAQUE_OBJ_GUARD_FN_MATCH)
+                if (
+                    not self.tx.output.compile_on_one_rank
+                    and torch.distributed.is_available()
+                    and isinstance(value, torch.distributed.DeviceMesh)
+                ):
+                    # Without compile_on_one_rank, tracing bakes this rank's
+                    # coordinate into the graph (DeviceMesh._sym_get_coordinate),
+                    # but the mesh's guard_fn is the same on every rank, so a
+                    # graph serialized on one rank (e.g. by caching_precompile)
+                    # would be served on another.
+                    install_guard(
+                        AttrSource(self.source, "_coordinate_on_dim").make_guard(
+                            GuardBuilder.EQUALS_MATCH
+                        )
+                    )
             elif not hasattr(value, "__obj_flatten__"):
                 # This exists to allow a smoother transition.
                 # The implications are:
