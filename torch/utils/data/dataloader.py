@@ -1678,6 +1678,13 @@ class _MultiProcessingDataLoaderIter(_BaseDataLoaderIter):
                         # we kill the worker.
                         w.terminate()
                         w.join(timeout=_utils.MP_STATUS_CHECK_INTERVAL)
+                        if w.is_alive():
+                            # SIGTERM can be caught or ignored, e.g., by a handler
+                            # installed in `worker_init_fn`. A worker left alive
+                            # here blocks interpreter exit, where multiprocessing
+                            # joins it without a timeout.
+                            w.kill()
+                            w.join(timeout=_utils.MP_STATUS_CHECK_INTERVAL)
 
     @staticmethod
     def _clean_up_persistent_workers_atexit() -> None:
