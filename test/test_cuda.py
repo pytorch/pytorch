@@ -5124,7 +5124,12 @@ torch.cuda.synchronize()
             g = torch.cuda.CUDAGraph(keep_graph=True)
             if hook is not None:
                 g.register_capture_end_hook(hook)
-            with torch.cuda.graph(g, check_input_liveness=True):
+            # ATen's reduction zeroes its semaphore with a memset; the CuTeDSL sum
+            # override, on by default on some GPUs, records none.
+            with (
+                torch.backends.python_native.cutedsl.disabled(),
+                torch.cuda.graph(g, check_input_liveness=True),
+            ):
                 out = torch.sum(big)
             return g, out
 
@@ -5143,7 +5148,8 @@ torch.cuda.synchronize()
         gc.collect()
         g.replay()  # raises if a dead tensor was recorded as an input
         torch.cuda.synchronize()
-        self.assertEqual(out, big.sum())
+        with torch.backends.python_native.cutedsl.disabled():
+            self.assertEqual(out, big.sum())
 
     @unittest.skipIf(
         not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
