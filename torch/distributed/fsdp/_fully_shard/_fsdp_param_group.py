@@ -357,6 +357,10 @@ class FSDPParamGroup:
         self._guarded_storages: weakref.WeakSet[torch.UntypedStorage] = (
             weakref.WeakSet()
         )
+        # (reduce-scatter stream, post-reduce stream, free finalizer callback)
+        self._grad_free_callback: (
+            tuple[torch.Stream, torch.Stream, Callable[[], None]] | None
+        ) = None
 
     # Initialization #
     def _init_mp_dtypes(self) -> None:
@@ -1102,32 +1106,60 @@ class FSDPParamGroup:
         # wait on the freeing stream: the reduce-scatter stream for views of the
         # reduce-scatter output, the post-reduce stream for cast or copied grads.
         storages: list[torch.UntypedStorage] = []
+        last_storage = None
         for fsdp_param in fsdp_params:
             grad = fsdp_param.sharded_param.grad
             if grad is None:
                 continue
             local_grad = grad._local_tensor if isinstance(grad, DTensor) else grad
+            if local_grad.is_cpu:
+                continue
             storage = local_grad.untyped_storage()
-            if local_grad.is_cpu or storage in self._guarded_storages:
+            # Usually all of them are views of one reduce output
+            if storage is last_storage:
+                continue
+            last_storage = storage
+            if storage in self._guarded_storages:
                 continue
             self._guarded_storages.add(storage)
             storages.append(storage)
         if not storages:
             return
-        allocation_streams = tuple(
-            dict.fromkeys((self.comm_ctx.reduce_scatter_stream, post_reduce_stream))
-        )
-        device_handle, device = self.device_handle, self.device
-
-        # The finalizers keep this alive until the storages die, so it must not
-        # capture self or a storage
-        def wait_for_freeing_stream() -> None:
-            freeing_stream = device_handle.current_stream(device)
-            for stream in allocation_streams:
-                stream.wait_stream(freeing_stream)
-
+        wait_for_freeing_stream = self._get_grad_free_callback(post_reduce_stream)
         for storage in storages:
             weakref.finalize(storage, wait_for_freeing_stream).atexit = False
+
+    def _get_grad_free_callback(
+        self, post_reduce_stream: torch.Stream
+    ) -> Callable[[], None]:
+        reduce_scatter_stream = self.comm_ctx.reduce_scatter_stream
+        cached = self._grad_free_callback
+        if (
+            cached is not None
+            and cached[0] is reduce_scatter_stream
+            and cached[1] is post_reduce_stream
+        ):
+            return cached[2]
+        allocation_streams = tuple(
+            dict.fromkeys((reduce_scatter_stream, post_reduce_stream))
+        )
+        device = self.device
+        device_index = device.index
+
+        # The finalizers keep this alive until the storages die, so it must not
+        # capture self or a storage. A new event per call keeps it thread-safe.
+        def wait_for_freeing_stream() -> None:
+            event = torch.Event(device=device)
+            event.record(torch.accelerator.current_stream(device_index))
+            for stream in allocation_streams:
+                event.wait(stream)
+
+        self._grad_free_callback = (
+            reduce_scatter_stream,
+            post_reduce_stream,
+            wait_for_freeing_stream,
+        )
+        return wait_for_freeing_stream
 
     def _release_all_reduce_state(self) -> None:
         # The all-reduce input is allocated on the reduce-scatter stream (or, for
