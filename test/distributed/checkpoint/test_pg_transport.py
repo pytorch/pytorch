@@ -625,10 +625,16 @@ class TestPGTransportEdgeCases(TestCase):
 
 
 instantiate_device_type_tests(
-    PgTransportGPU, globals(), except_for="cpu", allow_xpu=True
+    PgTransportGPU,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
 )
 instantiate_device_type_tests(
-    TestPGTransportEdgeCases, globals(), except_for="cpu", allow_xpu=True
+    TestPGTransportEdgeCases,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
 )
 if __name__ == "__main__":
     run_tests()
