@@ -4488,6 +4488,50 @@ def arange_start_step(
     )
 
 
+def grouped_select_scatter(base, sources, dim, indices):
+    """Assemble disjoint rows of a static contiguous 2-D CUDA tensor.
+
+    The FX matcher canonicalizes dim to 0 and checks the source shapes,
+    storage and mutation boundaries. Indices must be normalized and unique.
+    """
+    if (
+        dim != 0
+        or len(base.get_size()) != 2
+        or len(indices) < 2
+        or len(sources) != len(indices)
+        or len(set(indices)) != len(indices)
+        or not all(0 <= pos < base.get_size()[0] for pos in indices)
+    ):
+        raise AssertionError("Expected one source per distinct in-bounds row")
+
+    # Collapsing the FX chain hides repeated uses of the same row producer.
+    source_uses = Counter(map(id, sources))
+    for src in sources:
+        if (uses := source_uses.pop(id(src), 0)) > 1:
+            src.mark_reuse(uses)
+
+    pieces = []
+    start = 0
+    for pos, src in sorted(zip(indices, sources), key=operator.itemgetter(0)):
+        if start < pos:
+            pieces.append(slice_(base, dim, start, pos))
+        pieces.append(unsqueeze(to_dtype(src, base.get_dtype()), dim))
+        start = pos + 1
+    extent = base.get_size()[dim]
+    if start < extent:
+        pieces.append(slice_(base, dim, start, extent))
+
+    return TensorBox(ir.ConcatKernel.create(pieces, dim))
+
+
+grouped_select_scatter._inductor_lowering_function = True
+grouped_select_scatter._inductor_lowering_output_metadata_fn = (
+    lambda base, sources, dim, indices: aten.select_scatter.default(
+        base, sources[-1], dim, indices[-1]
+    )
+)
+
+
 @register_lowering(aten.select_scatter, type_promotion_kind=None)
 def select_scatter(x, src, dim: int, index: int):
     src = to_dtype(src, x.get_dtype())

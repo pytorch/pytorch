@@ -11,7 +11,7 @@ import torch._inductor
 from torch._higher_order_ops import foreach_map
 from torch._inductor import config
 from torch._inductor.test_case import TestCase
-from torch._inductor.utils import run_fw_bw_and_get_code
+from torch._inductor.utils import run_and_get_code, run_fw_bw_and_get_code
 from torch.testing._internal.common_utils import (
     decorateIf,
     instantiate_parametrized_tests,
@@ -650,6 +650,25 @@ class ForeachTests(TestCase):
         self.assertEqual(torch._inductor.metrics.generated_kernel_count, 1)
 
     @requires_gpu
+    @parametrize("shared", [False, True])
+    def test_non_foreach_producer_shared_across_lanes(self, shared):
+        def fn(x, y, z):
+            # Returning t forces a real producer instead of inlining x + 1.
+            t = x + 1
+            return (*torch._foreach_add([t, t if shared else y], [y, z]), t)
+
+        args = tuple(
+            torch.randint(-9, 9, (32768,), device=GPU_TYPE, dtype=torch.float32)
+            for _ in range(3)
+        )
+        actual = torch.compile(fn, fullgraph=True)(*args)
+        self.assertEqual(actual, fn(*args), atol=0, rtol=0)
+        # Concurrent lanes cannot consume a value produced by just one lane.
+        self.assertEqual(
+            torch._inductor.metrics.generated_kernel_count, 2 if shared else 1
+        )
+
+    @requires_gpu
     @scalar_bin_ops
     def test_non_foreach_producer_scalar(self, op):
         def fn(a0, a1, b0, b1):
@@ -869,6 +888,23 @@ class ForeachTests(TestCase):
         )
 
         self.assertEqual(torch._inductor.metrics.generated_kernel_count, 1)
+
+    @requires_cuda_and_triton
+    @config.patch(force_disable_caches=True)
+    def test_concat_static_output_offsets(self):
+        def fn(*rows):
+            return torch.cat(rows, dim=0)
+
+        rows = [
+            torch.randn(2, 205, device="cuda")
+            for _ in range(config.max_pointwise_cat_inputs + 4)
+        ]
+        actual, (code,) = run_and_get_code(torch.compile(fn, fullgraph=True), *rows)
+        self.assertEqual(actual, fn(*rows))
+        self.assertEqual(torch._inductor.metrics.generated_kernel_count, 1)
+        self.assertIn("triton_for_", code)
+        self.assertNotIn("reinterpret_tensor(", code)
+        self.assertNotIn("out_ptr1", code)
 
     @requires_gpu
     def test_fuse_concat(self):

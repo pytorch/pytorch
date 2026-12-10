@@ -5651,11 +5651,18 @@ class ForeachKernelSchedulerNode(FusedSchedulerNode):
     def get_consumer_subnode_for(
         self, producer: BaseSchedulerNode
     ) -> BaseSchedulerNode | None:
+        consumer = None
         for buf in producer.get_outputs():
-            if buf.get_name() in self.read_to_node:
-                return self.read_to_node[buf.get_name()]
-
-        return None
+            name = buf.get_name()
+            if name not in self.read_to_node:
+                continue
+            reader = self.read_to_node[name]
+            # Foreach subkernels execute in parallel. A producer can only
+            # move into the group if all its in-group reads are in one lane.
+            if reader is None or (consumer is not None and reader is not consumer):
+                return None
+            consumer = reader
+        return consumer
 
     def get_producer_subnode_for(
         self, consumer: BaseSchedulerNode
@@ -5811,7 +5818,7 @@ class ForeachKernelSchedulerNode(FusedSchedulerNode):
         enable_autotune: bool = False,
         per_subkernel_blocks: bool = False,
     ) -> None:
-        self.read_to_node = {}
+        self.read_to_node: dict[str, BaseSchedulerNode | None] = {}
         self.name_to_node = {}
 
         if prev_node_1 is None or prev_node_2 is None:
@@ -5819,7 +5826,8 @@ class ForeachKernelSchedulerNode(FusedSchedulerNode):
 
             for node in snodes:
                 for read in node.read_writes.reads:
-                    self.read_to_node[read.name] = node
+                    if self.read_to_node.setdefault(read.name, node) is not node:
+                        self.read_to_node[read.name] = None
 
                 for name in node.get_operation_names():
                     self.name_to_node[name] = node

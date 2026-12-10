@@ -3859,6 +3859,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         self._pdl_has_wait = False
         self.op_trace: list[TritonOpTraceEntry] = []
         self.op_trace_buffer_arg_names: list[str] = []
+        self._concat_slices: dict[str, tuple[str, int]] = {}
         self._op_trace_buffer_names: dict[str, str] = {}
         self._op_trace_cse_names: dict[str, str] = {}
         self._op_trace_symbol_names: dict[sympy.Symbol, sympy.Symbol] = {}
@@ -4096,6 +4097,10 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             )
         elif name == "store":
             buffer_name, index, value, mode = args
+            # Body sharing must distinguish stores at different offsets.
+            if buffer_name in self._concat_slices:
+                buffer_name, offset = self._concat_slices[buffer_name]
+                index = index + offset
             normalized_args = (
                 self._trace_buffer(buffer_name, store=True),
                 self._normalize_trace_value(index),
@@ -6096,6 +6101,34 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             and not graph.get_dtype(name).is_floating_point
         )
 
+    @staticmethod
+    def _concat_destination(name: str) -> tuple[str, int] | None:
+        """Use the backing allocation for private, contiguous concat slices."""
+        buf = V.graph.scheduler.name_to_buf.get(name)
+        if buf is None or not isinstance(buf.node.layout, ir.NonOwningLayout):
+            return None
+        view = buf.node.layout.view
+        if (
+            not isinstance(view, ir.ReinterpretView)
+            or not isinstance(view.data, ir.StorageBox)
+            or not isinstance(view.data.data, ir.ConcatKernel)
+            or not isinstance(view.layout.offset, (int, sympy.Integer))
+            or not view.layout.is_contiguous()
+            or name in V.graph.get_output_names()
+        ):
+            return None
+
+        # The scheduler shares user lists across aliases. Readers of the
+        # whole concat are fine, but a direct reader still needs this view.
+        for user in buf.users:
+            if (
+                isinstance(user.node, BaseSchedulerNode)
+                and user.node.node is not view.data.data
+                and name in user.node.used_buffer_names()
+            ):
+                return None
+        return view.get_name(), int(view.layout.offset)
+
     def store(
         self, name: str, index: sympy.Expr, value: CSEVariable, mode: StoreMode = None
     ) -> None:
@@ -6103,7 +6136,15 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         store the 'value' to the memory location 'name', offset by some indexing expression 'index'.
         """
 
+        offset = 0
+        if self.is_combo_kernel and mode is None and not self.tensor_descriptor_enabled:
+            if (dest := self._concat_destination(name)) is not None:
+                self._concat_slices[name] = dest
+                self.removed_buffers.add(name)
+                name, offset = dest
         var = self.args.output(name)
+        if offset:
+            var = f"({var} + {offset})"
         original_index = index
         dtype = V.graph.get_dtype(name)
 

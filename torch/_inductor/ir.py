@@ -7975,13 +7975,25 @@ class ConcatKernel(NopKernel):
                 raise AssertionError(type(concat_kernel.inputs))
             concat_kernel.inputs.append(input_buffer)
 
+            # realize_into creates a fresh pointwise copy for views. Group
+            # dense slice copies, but leave strided copies of computed values
+            # available for fusion with their producer.
             if isinstance(inp.data, BaseView):
                 input_unwrapped = inp.data.unwrap_view()
             else:
                 input_unwrapped = inp.data
             if (
-                isinstance(input_unwrapped, StorageBox)
-                and input_unwrapped.is_input_buffer()
+                (
+                    (
+                        isinstance(input_unwrapped, StorageBox)
+                        and input_unwrapped.is_input_buffer()
+                    )
+                    or (
+                        isinstance(inp.data, BaseView)
+                        and not is_dynamic(input_buffer)
+                        and input_buffer.get_layout().is_contiguous()
+                    )
+                )
                 and (dev := inp.get_device()) is not None
                 and is_gpu(dev.type)
                 and (

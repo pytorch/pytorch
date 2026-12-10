@@ -31,13 +31,19 @@ from torch._inductor.fx_utils import (
     same_tensor_meta,
 )
 from torch._inductor.lowering import (
+    fallback_node_due_to_unsupported_type,
+    grouped_select_scatter,
     inplaceable_foreach_ops as inplaceable_foreach_ops_lowerings,
+    user_lowerings,
 )
 from torch._inductor.virtualized import V
+from torch._prims_common import is_contiguous_or_false
 from torch._subclasses.fake_tensor import is_python_fake_tensor_mode
 from torch.fx.experimental.symbolic_shapes import (
     compute_unbacked_bindings,
     GuardOnDataDependentSymNode,
+    statically_known_true,
+    sym_eq,
 )
 from torch.fx.immutable_collections import immutable_dict, immutable_list
 from torch.fx.passes.reinplace import _is_view_op
@@ -478,6 +484,156 @@ def decompose_generalized_scatter(graph: torch.fx.Graph) -> None:
 
         node.replace_all_uses_with(new_node)
         graph.erase_node(node)
+
+
+def _fuse_select_scatter_chains(graph: torch.fx.Graph) -> None:
+    """Group terminal chains of disjoint row updates before reinplacing them.
+
+    Require a static, contiguous 2-D CUDA base occupying its whole storage,
+    single-use intermediates and independent sources in one execution context.
+    Normalize dim and indices here so lowering gets one source per distinct row.
+    """
+    from torch._inductor.fx_passes.slice_scatter_chunking import _custom_context
+    from torch._inductor.pattern_matcher import get_arg_value, is_mutation_op
+    from torch.fx.traceback import NodeSource, NodeSourceAction
+
+    if (
+        not config.group_select_scatter
+        or aten.select_scatter.default in user_lowerings
+        or not config.pattern_matcher
+        or config.fallback_by_default
+        or config.reinplace_whenever_possible
+        or config.reinplace_scatter_chain_threshold > 0
+        or config.cuda_backend != "triton"
+        or config.triton.use_tensor_descriptor
+        or torch.version.hip is not None
+    ):
+        return
+
+    target = aten.select_scatter.default
+    for head in graph.find_nodes(op="call_function", target=target):
+        if head._erased or head.target is not target:
+            continue
+        base = get_arg_value(head, 0, "self")
+        if not isinstance(base, torch.fx.Node) or base.target is target:
+            continue
+        chain = [head]
+        while len(chain[-1].users) == 1:
+            (user,) = chain[-1].users
+            if (
+                user.target is not target
+                or get_arg_value(user, 0, "self") is not chain[-1]
+            ):
+                break
+            chain.append(user)
+        # Each update can generate two subkernels. Bound code size.
+        if not 2 <= len(chain) <= 32 or any(
+            user.op != "output" for user in chain[-1].users
+        ):
+            continue
+
+        value = base.meta.get("val")
+        dim = get_arg_value(head, 2, "dim")
+        if (
+            not isinstance(value, torch.Tensor)
+            or value.device.type != "cuda"
+            or value.ndim != 2
+            or not isinstance(dim, int)
+            or dim not in (0, -2)
+            or not all(isinstance(n, int) for n in value.shape)
+            or value.shape[1] <= 1
+            or value.dtype not in (torch.float32, torch.bfloat16, torch.float16)
+            or value.layout != torch.strided
+            or not is_contiguous_or_false(value)
+            or not statically_known_true(value.storage_offset() == 0)
+            or not statically_known_true(
+                value.untyped_storage().nbytes() == value.numel() * value.element_size()
+            )
+        ):
+            continue
+        dim %= value.ndim
+        extent = value.shape[dim]
+
+        rows: dict[int, torch.fx.Node] = {}
+        context = _custom_context(head)
+        shape = value.shape[:dim] + value.shape[dim + 1 :]
+        for node in chain:
+            if (
+                _custom_context(node) != context
+                or "should_fallback" in node.meta
+                or node.meta.get("custom", {}).get("fallback_to_eager")
+                or fallback_node_due_to_unsupported_type(node)
+            ):
+                break
+            src = get_arg_value(node, 1, "src")
+            axis = get_arg_value(node, 2, "dim")
+            idx = get_arg_value(node, 3, "index")
+            if (
+                not isinstance(axis, int)
+                or axis not in (dim, dim - value.ndim)
+                or not isinstance(idx, int)
+                or not isinstance(src, torch.fx.Node)
+            ):
+                break
+            if not -extent <= idx < extent:
+                break
+            idx %= extent
+            row = src.meta.get("val")
+            if (
+                idx in rows
+                or not isinstance(row, torch.Tensor)
+                or row.device != value.device
+                or not statically_known_true(sym_eq(row.shape, shape))
+            ):
+                break
+            rows[idx] = src
+        if len(rows) != len(chain):
+            continue
+
+        # Mutation regions alone miss other side effects, such as RNG ops.
+        cursor = head.next
+        while cursor is not chain[-1]:
+            if is_mutation_op(cursor) or cursor.is_impure():
+                break
+            cursor = cursor.next
+        if cursor is not chain[-1]:
+            continue
+        forbidden = OrderedSet([get_node_storage(n) for n in [base, *chain]])
+        if None in forbidden:
+            continue
+        pending = list(rows.values())
+        seen = OrderedSet()
+        while pending:
+            src = pending.pop()
+            if src in seen:
+                continue
+            seen.add(src)
+            storage = get_node_storage(src)
+            if (
+                "val" not in src.meta
+                or (isinstance(src.meta["val"], torch.Tensor) and storage is None)
+                or storage in forbidden
+                or (src.op == "call_function" and _custom_context(src) != context)
+            ):
+                break
+            pending.extend(src.all_input_nodes)
+        else:
+            tail = chain[-1]
+            if config.effective_provenance_tracking_level() == 1:
+                tail.meta["from_node"] = [
+                    NodeSource(node, "group_select_scatter", NodeSourceAction.REPLACE)
+                    for node in chain
+                ]
+            traces = OrderedSet(node.stack_trace for node in chain if node.stack_trace)
+            if traces:
+                tail.stack_trace = "\n".join(traces)
+            # Preserve the visible base strides before ConcatKernel picks a layout.
+            tail.meta["dislike_padding"] = True
+            tail.target = grouped_select_scatter
+            tail.args = (base, list(rows.values()), dim, list(rows))
+            tail.kwargs = {}
+            for node in reversed(chain[:-1]):
+                graph.erase_node(node)
 
 
 def canonicalize_view_scatter_ops(graph: torch.fx.Graph) -> None:
