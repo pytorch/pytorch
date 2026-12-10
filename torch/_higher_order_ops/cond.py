@@ -7,6 +7,7 @@ from collections.abc import Callable
 from typing import Any
 
 import torch
+import torch.fx.traceback as fx_traceback
 import torch.utils._pytree as pytree
 from torch._C import DispatchKey
 from torch._C._functorch import (
@@ -17,6 +18,7 @@ from torch._C._functorch import (
 )
 from torch._functorch.utils import exposed_in
 from torch._higher_order_ops.utils import (
+    _fake_mode_handler,
     _maybe_run_with_interpreter,
     check_input_alias_and_mutation_return_outputs,
     create_bw_fn,
@@ -362,12 +364,10 @@ class CondAutogradOp(torch.autograd.Function):
             ctx._fw_exclude_key_set,
             force_enable_grad=True,
         )
-        grads = cond_op(
-            ctx._pred,
-            true_bw_gm,
-            false_bw_gm,
-            args,
-        )
+        # Keep the seq_nr of the bw subgraphs when the HOP re-traces them, so
+        # backward nodes match their own forward node in copy_fwd_metadata_to_bw_nodes.
+        with fx_traceback._preserve_node_seq_nr():
+            grads = cond_op(ctx._pred, true_bw_gm, false_bw_gm, args)
         return None, None, None, *fill_none_with_masks(grads, grads_tensor_masks)
 
 
@@ -413,6 +413,9 @@ def cond_fake_tensor_mode(mode, pred, true_fn, false_fn, operands):
     for true_out, false_out in zip(flat_true_outs, flat_false_outs):
         merged_outs.append(_merge_output(true_out, false_out, mode))
     return pytree.tree_unflatten(merged_outs, true_out_spec)
+
+
+cond_op.py_impl(DispatchKey.Fake)(_fake_mode_handler(cond_fake_tensor_mode))
 
 
 def check_tensor_meta_match(

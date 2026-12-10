@@ -210,7 +210,7 @@ exclude_patterns = [
     'c10/xpu/XPUMacros.h',
     'c10/benchmark/intrusive_ptr_benchmark.cpp',
     'c10/cuda/CUDAAlgorithm.h',
-    'c10/util/complex_math.h',
+    'torch/headeronly/util/complex_math.h',
     'torch/headeronly/util/complex_utils.h',
     'torch/headeronly/cuda/Atomic.h',
     'torch/headeronly/cuda/KernelUtils.h',
@@ -282,6 +282,8 @@ exclude_patterns = [
     'torch/headeronly/util/irange.h',
     'torch/headeronly/util/MathConstants.h',
     'torch/headeronly/util/overflows.h',
+    'torch/headeronly/native/cpu/zmath.h',
+    'torch/headeronly/native/Math.h',
 ]
 init_command = [
     'python3',
@@ -729,6 +731,30 @@ command = [
 ]
 
 [[linter]]
+code = 'LAMBDA_GUARD'
+include_patterns = ['torch/**/*.py']
+exclude_patterns = [
+    '**/fb/**',
+    'torch/testing/**',
+]
+command = [
+    'python3',
+    'tools/linter/adapters/grep_linter.py',
+    '--pattern=\b(add_lambda_guard|add_lambda_guard_no_args|add_epilogue_lambda_guard|LAMBDA_GUARD)\(',
+    '--line-allowlist-pattern=noqa: LAMBDA_GUARD',
+    '--linter-name=LAMBDA_GUARD',
+    '--error-name=new lambda guard',
+    """--error-description=\
+        Lambda guards call into Python on every guard evaluation, which is \
+        far slower than a C++ leaf guard. Add a C++ leaf guard in \
+        torch/csrc/dynamo/guards.cpp instead. If a lambda guard is truly \
+        unavoidable, add a `# noqa: LAMBDA_GUARD` comment to the line.\
+    """,
+    '--',
+    '@{{PATHSFILE}}'
+]
+
+[[linter]]
 code = 'ISINSTANCE_FAKE_TENSOR'
 include_patterns = ['torch/**/*.py']
 exclude_patterns = [
@@ -1084,8 +1110,10 @@ command = [
 [[linter]]
 code = 'CODEOWNERS_GENERATED'
 include_patterns = [
-    'CODEOWNERS',
     'OWNERSHIP.yaml',
+    'scripts/codeowners/CODEOWNERS',
+    '.github/label_to_label.yml',
+    'tools/linter/adapters/pytorch_labels.json',
     'scripts/codeowners/generate_codeowners.py',
 ]
 command = [
@@ -1275,6 +1303,23 @@ command = [
     '3.11',
     '--script',
     'tools/linter/adapters/workflow_consistency_linter.py',
+    '--',
+    '@{{PATHSFILE}}'
+]
+
+[[linter]]
+code = 'WORKFLOWDUP'
+include_patterns = [
+    '.github/workflows/*.yml',
+    '.github/workflows/*.yaml',
+]
+command = [
+    'uv',
+    'run',
+    '--python',
+    '3.11',
+    '--script',
+    'tools/linter/adapters/workflow_duplicate_jobs_linter.py',
     '--',
     '@{{PATHSFILE}}'
 ]

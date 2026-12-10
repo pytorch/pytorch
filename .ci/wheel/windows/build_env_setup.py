@@ -10,7 +10,7 @@ here would die with this process.
 Environment variables expected:
     GPU_ARCH_TYPE      - cpu, cuda, xpu (read from DESIRED_CUDA fallback)
     DESIRED_CUDA       - cpu, cu126, cu128, ..., xpu
-    CUDA_VERSION       - 126, 128, 129, 130, 132, 134 (CUDA builds only)
+    CUDA_VERSION       - 126, 128, 129, 130, 132, 134, 135 (CUDA builds only)
     VSDEVCMD_ARGS      - extra args for vcvarsall.bat (optional)
     VC_YEAR            - 2022 (or 2019)
 """
@@ -71,6 +71,7 @@ TORCH_CUDA_ARCH_LIST_TABLE: dict[str, str] = {
     "130": "7.5;8.0;8.6;9.0;10.0;12.0",
     "132": "7.5;8.0;8.6;9.0;10.0;12.0",
     "134": "7.5;8.0;8.6;9.0;10.0;12.0",
+    "135": "7.5;8.0;8.6;9.0;10.0;12.0",
 }
 
 
@@ -81,6 +82,27 @@ MAGMA_URL_TEMPLATE = (
 SCCACHE_URL = "https://s3.amazonaws.com/ossci-windows/sccache.exe"
 SCCACHE_CL_URL = "https://s3.amazonaws.com/ossci-windows/sccache-cl.exe"
 RANDOMTEMP_URL = "https://github.com/peterjc123/randomtemp-rust/releases/download/v0.4/randomtemp.exe"
+
+
+def later_python_on_runner() -> bool:
+    """True for the second and later Pythons build_all.sh builds on one runner.
+
+    The toolchain those Pythons need was already set up by the first one.
+    """
+    return bool(os.environ.get("SKIP_SETUP_CLEAN"))
+
+
+def download_tool(url: str, dest: Path) -> None:
+    """Download a tool binary, reusing the copy a previous Python fetched.
+
+    The sccache server the first build starts outlives it (SCCACHE_IDLE_TIMEOUT)
+    and keeps its executable open, and Windows refuses to overwrite a running
+    executable, so a later Python must not download it again.
+    """
+    if later_python_on_runner() and dest.is_file():
+        print(f"Reusing {dest}")
+        return
+    download(url, dest)
 
 
 def find_vcvarsall(vc_year: str) -> Path:
@@ -247,6 +269,9 @@ def install_magma(cuda_prefix: str, build_type: str) -> Path:
     name = f"magma_{cuda_prefix}_{build_type}"
     archive = WIN_CI_DIR / f"{name}.7z"
     target = WIN_CI_DIR / name
+    if later_python_on_runner() and target.is_dir():
+        print(f"Reusing MAGMA at {target}")
+        return target
     if target.is_dir():
         # Stale extract from a previous run; clear before re-downloading.
         subprocess.run(["cmd", "/c", "rmdir", "/s", "/q", str(target)], check=False)
@@ -274,8 +299,8 @@ def setup_sccache(tmp_bin: Path) -> dict[str, str]:
     if os.environ.get("USE_SCCACHE") == "0":
         return {}
     tmp_bin.mkdir(parents=True, exist_ok=True)
-    download(SCCACHE_URL, tmp_bin / "sccache.exe")
-    download(SCCACHE_CL_URL, tmp_bin / "sccache-cl.exe")
+    download_tool(SCCACHE_URL, tmp_bin / "sccache.exe")
+    download_tool(SCCACHE_CL_URL, tmp_bin / "sccache-cl.exe")
     return {
         "SCCACHE_IDLE_TIMEOUT": "1500",
         "CC": "sccache-cl",
@@ -294,7 +319,7 @@ def setup_nvcc_wrapper(tmp_bin: Path, cuda_path: Path) -> dict[str, str]:
     """
     if os.environ.get("USE_SCCACHE") == "0":
         return {}
-    download(RANDOMTEMP_URL, tmp_bin / "randomtemp.exe")
+    download_tool(RANDOMTEMP_URL, tmp_bin / "randomtemp.exe")
     nvcc_bat = tmp_bin / "nvcc.bat"
     randomtemp = tmp_bin / "randomtemp.exe"
     sccache = tmp_bin / "sccache.exe"
@@ -438,14 +463,17 @@ def main() -> None:
             "Expected one of: cpu, cuda, xpu."
         )
 
-    # Point CMake at the running Python's Library/ tree so it finds the pip
-    # MKL (mkl-static/mkl-include). Without it, BLAS resolves to Eigen and
-    # torch.backends.mkl.is_available() is False (the smoke test fails on it).
+    # Point CMake at the Library/ tree build_install_deps.py installs the pip
+    # MKL (mkl-static/mkl-include) into: BUILD_DEPS_PREFIX, shared by every
+    # Python build_all.sh builds, else the running Python's prefix. Without it,
+    # BLAS resolves to Eigen and torch.backends.mkl.is_available() is False
+    # (the smoke test fails on it).
     # Prepend rather than assign: the XPU oneAPI vars.bat sets its own
     # CMAKE_PREFIX_PATH, and an earlier assignment was being overwritten by
     # that merge, so XPU silently lost the MKL prefix. cpu/cuda are unaffected
     # since nothing else touches CMAKE_PREFIX_PATH there.
-    mkl_prefix = str(Path(sys.prefix) / "Library")
+    deps_prefix = os.environ.get("BUILD_DEPS_PREFIX") or sys.prefix
+    mkl_prefix = str(Path(deps_prefix) / "Library")
     device_prefix = env_out.get("CMAKE_PREFIX_PATH", "")
     env_out["CMAKE_PREFIX_PATH"] = (
         f"{mkl_prefix};{device_prefix}" if device_prefix else mkl_prefix

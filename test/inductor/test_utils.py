@@ -1,17 +1,20 @@
 # Owner(s): ["module: inductor"]
 
 import builtins
+import itertools
 import math
+import operator
 import os
 import sys
 import tempfile
 import types
 import unittest
+from collections import defaultdict
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from unittest import mock
 
-from sympy import I, Max, Min, Symbol, sympify
+from sympy import Float, I, Integer, Max, Min, nan, Rational, Symbol, sympify
 
 import torch
 from torch._dynamo import device_interface as di
@@ -20,21 +23,30 @@ from torch._dynamo.exc import TritonUnavailableError
 from torch._dynamo.source import ConstantSource
 from torch._dynamo.testing import AotEagerAndRecordGraphs
 from torch._dynamo.utils import detect_fake_mode
-from torch._inductor import config as inductor_config, utils as inductor_utils
+from torch._inductor import (
+    comms,
+    config as inductor_config,
+    ir,
+    utils as inductor_utils,
+)
 from torch._inductor.analysis.device_info import (
     _device_mapping,
     DeviceInfo,
     register_device_info,
 )
 from torch._inductor.compile_fx import _get_subgraph_names
+from torch._inductor.dependencies import StarDep
 from torch._inductor.fx_utils import (
     _is_fake_tensor_same,
     count_flops_fx,
     countable_fx,
     FakeTensorUpdater,
     get_fake,
+    get_mutated_storages,
     get_node_storage,
+    get_storage,
 )
+from torch._inductor.scheduler import BaseSchedulerNode, GroupedSchedulerNode
 from torch._inductor.utils import (
     _get_device_dram_gbps,
     _get_device_info_key,
@@ -57,6 +69,7 @@ from torch._inductor.virtualized import V
 from torch.fx.experimental import _config as fx_config
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.experimental.symbolic_shapes import DimDynamic, ShapeEnv
+from torch.fx.passes.fake_tensor_prop import FakeTensorProp
 from torch.nn.functional import ScalingType, SwizzleType
 from torch.ops import aten
 from torch.testing._internal.common_device_type import (
@@ -66,6 +79,7 @@ from torch.testing._internal.common_device_type import (
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
+    recover_orig_fp32_precision,
     run_tests,
     subtest,
     TestCase,
@@ -73,6 +87,7 @@ from torch.testing._internal.common_utils import (
 )
 from torch.testing._internal.inductor_utils import GPU_TYPE
 from torch.utils import _triton as triton_utils
+from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import Identity
 
 
@@ -280,6 +295,202 @@ class TestFlopsFx(TestCase):
         self.assertEqual(shape_env.replacements, replacements)
 
 
+@instantiate_parametrized_tests
+class TestCUDAGraphUtils(TestCase):
+    def test_initial_mempool_allocation_uses_backend_device(self):
+        from torch._inductor import cudagraph_trees, graph_tree_backend as backend
+
+        prime_gb = 1 / 1024
+        graph_interface = mock.Mock()
+        graph_interface.capture.return_value = mock.MagicMock()
+        with (
+            inductor_config.patch(
+                "triton.cudagraph_initial_mempool_allocation_gb", prime_gb
+            ),
+            mock.patch.object(
+                backend, "get_graph_interface", return_value=graph_interface
+            ),
+            mock.patch.object(backend, "get_device_type", return_value="xpu"),
+            mock.patch.object(
+                torch.accelerator, "device_index", return_value=mock.MagicMock()
+            ),
+            mock.patch.object(torch.accelerator, "synchronize"),
+            mock.patch.object(torch.accelerator, "current_stream"),
+            mock.patch.object(torch._C, "_set_cached_tensors_enabled"),
+            mock.patch.object(torch, "empty") as empty,
+        ):
+            cudagraph_trees.CUDAGraphTreeManager(2)
+
+        empty.assert_called_once_with(
+            1 << 20, dtype=torch.uint8, device=torch.device("xpu", 2)
+        )
+
+    @parametrize("strict", (False, True))
+    def test_graph_partition_runtime_cudagraph_fallback(self, strict):
+        from torch._dynamo.utils import counters
+        from torch._inductor.output_code import (
+            cudagraph_partition_post_compile as partition_post_compile,
+        )
+        from torch._inductor.utils import BoxedBool
+
+        compiled_graph = mock.Mock()
+        compiled_graph.cudagraph_info.cudagraph_fail_reasons = []
+        compiled_graph.fx_kwargs = {"is_backward": False}
+        original_callable = compiled_graph.current_callable
+        cudagraphs = BoxedBool(True)
+        counters.clear()
+
+        with (
+            inductor_config.patch(
+                {
+                    "graph_partition": True,
+                    "triton.cudagraph_or_error": strict,
+                }
+            ),
+            mock.patch(
+                "torch._inductor.output_code._get_runtime_cudagraph_fail_reason",
+                return_value="no Graph Trees backend registered",
+            ),
+        ):
+            if strict:
+                with self.assertRaisesRegex(
+                    RuntimeError, "no Graph Trees backend registered"
+                ):
+                    partition_post_compile([], compiled_graph, cudagraphs, {}, None)
+            else:
+                partition_post_compile([], compiled_graph, cudagraphs, {}, None)
+
+        self.assertFalse(cudagraphs.value)
+        self.assertIs(compiled_graph.current_callable, original_callable)
+        self.assertEqual(counters["inductor"]["cudagraph_skips"], 1)
+
+    def test_accelerator_mismatch_fallback(self):
+        from torch._inductor.cudagraph_utils import (
+            check_current_accelerator_for_cudagraphs,
+        )
+
+        with mock.patch.object(
+            torch.accelerator,
+            "current_accelerator",
+            return_value=torch.device("xpu"),
+        ):
+            reason = check_current_accelerator_for_cudagraphs("cuda")
+
+        self.assertIsNotNone(reason)
+        self.assertIn("does not match graph device", reason)
+
+    def test_missing_rng_fallback(self):
+        from torch._inductor.cudagraph_utils import check_rng_state_for_cudagraphs
+
+        device_module = mock.Mock(spec=["get_rng_state"])
+        with mock.patch.object(torch, "get_device_module", return_value=device_module):
+            reason = check_rng_state_for_cudagraphs("privateuseone")
+
+        self.assertIsNotNone(reason)
+        self.assertIn("missing set_rng_state", reason)
+
+    def test_multiple_accelerators_runtime_fallback(self):
+        from torch._inductor.output_code import _get_runtime_cudagraph_fail_reason
+
+        compiled_graph = mock.Mock(device_types={"cuda", "xpu"})
+        reason = _get_runtime_cudagraph_fail_reason(compiled_graph)
+
+        self.assertIsNotNone(reason)
+        self.assertIn("expected one accelerator device", reason)
+
+    def test_non_tree_mps_runtime_cudagraph_fallback(self):
+        from torch._inductor.output_code import (
+            _get_runtime_cudagraph_fail_reason,
+            cudagraph_post_compile,
+        )
+        from torch._inductor.utils import BoxedBool
+
+        compiled_graph = mock.Mock(device_types={"mps"})
+        compiled_graph.cudagraph_info.cudagraph_fail_reasons = []
+        compiled_graph.fx_kwargs = {"is_inference": True, "is_backward": False}
+        compiled_graph.disabled_cudagraphs_reason = None
+        original_callable = compiled_graph.current_callable
+        cudagraphs = BoxedBool(True)
+
+        with inductor_config.patch(
+            {"triton.cudagraph_trees": False, "cudagraph_policy": None}
+        ):
+            reason = _get_runtime_cudagraph_fail_reason(compiled_graph)
+            cudagraph_post_compile([], compiled_graph, cudagraphs, {}, None)
+
+        self.assertIsNotNone(reason)
+        self.assertIn("non-Tree cudagraph capture requires CUDA", reason)
+        self.assertFalse(cudagraphs.value)
+        self.assertIs(compiled_graph.current_callable, original_callable)
+
+
+@instantiate_parametrized_tests
+class TestCutlassTemplateEligibility(TestCase):
+    @parametrize(
+        "arch,supported",
+        (
+            ("75", False),
+            ("80", True),
+            ("89", True),
+            ("90a", True),
+            ("sm_100", True),
+            ("103", True),
+            ("120", False),
+            ("invalid", False),
+            (None, False),
+        ),
+    )
+    def test_cuda_arch(self, arch, supported):
+        self._check_eligibility("cuda", arch, supported)
+
+    @parametrize(
+        "arch,supported",
+        (
+            ("Xe12", True),
+            ("Xe20", True),
+            (None, False),
+        ),
+    )
+    def test_xpu_arch(self, arch, supported):
+        self._check_eligibility("xpu", arch, supported)
+
+    def test_other_device(self):
+        self._check_eligibility("cpu", None, False)
+
+    def _check_eligibility(self, device_type, arch, supported):
+        from torch._inductor.ir import FixedLayout
+
+        layout = FixedLayout(torch.device(device_type), torch.float16, [4, 4])
+        graph = mock.MagicMock()
+        graph.sizevars.optimization_hint.return_value = 64
+        settings = {"max_autotune": True, "max_autotune_gemm_backends": "CUTLASS"}
+        with (
+            inductor_config.patch(settings),
+            V.set_graph_handler(graph),
+            mock.patch.object(torch.version, "hip", None),
+            mock.patch(
+                "torch._inductor.codegen.cutlass.utils.get_cuda_arch", return_value=arch
+            ) as get_cuda_arch,
+            mock.patch(
+                "torch._inductor.codegen.cutlass.utils.get_xpu_arch_for_sycl_tla",
+                return_value=arch,
+            ) as get_xpu_arch,
+            mock.patch(
+                "torch._inductor.codegen.cutlass.utils.try_import_cutlass",
+                return_value=True,
+            ) as import_cutlass,
+            mock.patch.object(
+                inductor_utils, "_use_template_for_gpu", return_value=True
+            ) as use_template,
+        ):
+            result = inductor_utils.use_cutlass_template(layout, 4, 4, 4)
+            self.assertEqual(result, supported)
+        self.assertEqual(import_cutlass.call_count, int(supported))
+        self.assertEqual(use_template.call_count, int(supported))
+        self.assertEqual(get_cuda_arch.call_count, int(device_type == "cuda"))
+        self.assertEqual(get_xpu_arch.call_count, int(device_type == "xpu"))
+
+
 class TestUtils(TestCase):
     @unittest.skipIf(torch.version.hip is not None, "SM threshold is not used on ROCm")
     def test_is_big_gpu_min_sms_config(self):
@@ -387,19 +598,32 @@ class TestUtils(TestCase):
         result = sympy_subs(expr, {q0: I})
         self.assertTrue(result.has(I))
 
+    def testSympySubsIdentityNumberInMinMax(self):
+        q0 = Symbol("q0", integer=True, nonnegative=True)
+        self.assertEqual(sympy_subs(Max(-4, -Identity(q0)), {q0: 0}), 0)
+        self.assertTrue(sympy_subs(Max(-4, -Identity(q0)), {q0: Float(0.0)}).is_zero)
+        self.assertTrue(sympy_subs(Max(-4, -Identity(q0)), {q0: nan}).has(Identity))
+
+    def testIdentityOfComparableNumberCollapses(self):
+        self.assertIsInstance(Identity(sympify("-6")), Integer)
+        self.assertEqual(Identity(sympify("1/7")), Rational(1, 7))
+        self.assertIsInstance(Identity(Float(0.0)), Float)
+        self.assertIsInstance(Identity(nan), Identity)
+        self.assertIsInstance(Identity(I), Identity)
+
     def testIdentityComparisonNoRecursion(self):
-        self.assertTrue(Identity(sympify("0")) >= 0)
-        self.assertFalse(Identity(sympify("-6")) >= 0)
-        self.assertTrue(0 >= Identity(sympify("-6")))
+        self.assertTrue(Identity(sympify("0"), evaluate=False) >= 0)
+        self.assertFalse(Identity(sympify("-6"), evaluate=False) >= 0)
+        self.assertTrue(0 >= Identity(sympify("-6"), evaluate=False))
 
     def testIdentityComparableNumbersInMinMax(self):
-        expr = Identity(sympify("-6"))
+        expr = Identity(sympify("-6"), evaluate=False)
         self.assertTrue(expr.is_number)
         self.assertTrue(expr.is_comparable)
         self.assertEqual(Max(0, expr), 0)
 
     def testIdentityRationalComparisonNoRecursion(self):
-        expr = Identity(sympify("1/7"))
+        expr = Identity(sympify("1/7"), evaluate=False)
         self.assertTrue(expr >= 0)
         self.assertTrue(Max(0, expr).has(expr))
 
@@ -620,6 +844,25 @@ class TestDeviceTflopsTritonFallback(TestCase):
         with mock.patch.object(inductor_utils, "datasheet_tops", return_value=None):
             ret = get_device_tflops(torch.float16)
         self.assertGreater(ret, 10.0)
+
+    @unittest.skipIf(not torch.cuda.is_available(), "skip if no device")
+    @recover_orig_fp32_precision
+    def test_get_device_tflops_tracks_tf32_toggle(self):
+        def fake_datasheet_tops(dtype, is_tf32, device_name):
+            return 100.0 if is_tf32 else 10.0
+
+        with (
+            mock.patch.object(
+                inductor_utils, "_get_device_info_key", return_value="fake_gpu"
+            ),
+            mock.patch.object(
+                inductor_utils, "datasheet_tops", side_effect=fake_datasheet_tops
+            ),
+        ):
+            torch.backends.cuda.matmul.fp32_precision = "ieee"
+            self.assertEqual(get_device_tflops(torch.float32), 10.0)
+            torch.backends.cuda.matmul.fp32_precision = "tf32"
+            self.assertEqual(get_device_tflops(torch.float32), 100.0)
 
 
 instantiate_device_type_tests(TestUtils, globals(), allow_xpu=True)
@@ -1229,7 +1472,7 @@ class TestFakeTensorUpdater(TestCase):
         self.assertTrue(view.meta["val"].is_neg())
         self._check_graph(gm, inputs, -inputs[0].view(-1))
 
-    def test_targeted_metadata_refresh_falls_back_before_lowering(self):
+    def test_targeted_metadata_refresh_stops_before_unchanged_lowering(self):
         def f(x):
             return x.clone().neg()
 
@@ -1247,7 +1490,7 @@ class TestFakeTensorUpdater(TestCase):
         with V.set_fake_mode(detect_fake_mode([root.meta["val"]])):
             updated = updater.incremental_update_from_nodes([root])
 
-        self.assertEqual(set(updated), set(gm.graph.nodes))
+        self.assertEqual(set(updated), {root})
         self.assertIs(lowering.meta["val"], original_lowering_metadata)
         self.assertEqual(get_node_storage(root), get_node_storage(root.args[0]))
 
@@ -1293,7 +1536,7 @@ class TestFakeTensorUpdater(TestCase):
         fake_mode = self._get_faketensormode(gm)
         with V.set_fake_mode(fake_mode):
             placeholder.meta["val"] = fake_mode.from_tensor(torch.randn(3, 2))
-            with self.assertRaisesRegex(RuntimeError, "live call_function nodes"):
+            with self.assertRaisesRegex(RuntimeError, "live executable nodes"):
                 updater.incremental_update_from_nodes([placeholder])
 
     def test_targeted_metadata_refresh_rejects_invalid_roots(self):
@@ -1309,9 +1552,9 @@ class TestFakeTensorUpdater(TestCase):
         gm.graph.erase_node(removed)
 
         self.assertFalse(updater.incremental_update_from_nodes([]))
-        with self.assertRaisesRegex(RuntimeError, "live call_function nodes"):
+        with self.assertRaisesRegex(RuntimeError, "live executable nodes"):
             updater.incremental_update_from_nodes([foreign])
-        with self.assertRaisesRegex(RuntimeError, "live call_function nodes"):
+        with self.assertRaisesRegex(RuntimeError, "live executable nodes"):
             updater.incremental_update_from_nodes([removed])
 
     def test_targeted_metadata_refresh_orders_multiple_roots(self):
@@ -1425,11 +1668,12 @@ class TestFakeTensorUpdater(TestCase):
         with V.set_fake_mode(detect_fake_mode([root.meta["val"]])):
             updated = updater.incremental_update_from_nodes([root])
 
-        self.assertEqual(set(updated), set(gm.graph.nodes))
+        self.assertEqual(set(updated), {root, view})
         self.assertEqual(get_node_storage(root), get_node_storage(root.args[0]))
         self.assertEqual(get_node_storage(view), get_node_storage(root.args[0]))
 
-    def test_targeted_metadata_refresh_unsupported_lowering(self):
+    @parametrize("new_node", [False, True])
+    def test_targeted_metadata_refresh_unsupported_lowering(self, new_node):
         def f(x):
             return x.sin().view(-1)
 
@@ -1437,7 +1681,15 @@ class TestFakeTensorUpdater(TestCase):
         updater = FakeTensorUpdater(gm)
         root = next(n for n in gm.graph.nodes if n.target is aten.sin.default)
         self.assertNotEqual(get_node_storage(root), get_node_storage(root.args[0]))
-        root.target = self._make_inductor_lowering_function()
+        lowering = self._make_inductor_lowering_function()
+        if new_node:
+            view = next(n for n in gm.graph.nodes if n.target is aten.view.default)
+            with gm.graph.inserting_before(view):
+                inserted = gm.graph.call_function(lowering, (root,))
+            inserted.meta["val"] = root.meta["val"]
+            root = inserted
+        else:
+            root.target = lowering
 
         with (
             V.set_fake_mode(detect_fake_mode([root.meta["val"]])),
@@ -1445,26 +1697,66 @@ class TestFakeTensorUpdater(TestCase):
         ):
             updater.incremental_update_from_nodes([root])
 
-    def test_targeted_metadata_refresh_subgraph_fallback(self):
+    def test_targeted_metadata_refresh_ignores_unrelated_subgraph(self):
         def f(x, pred):
-            value = x.sin()
-            return torch.ops.higher_order.cond(
-                pred, lambda x: (x.cos(),), lambda x: (x.neg(),), (value,)
+            value = x.sin().view(-1)
+            branch = torch.ops.higher_order.cond(
+                pred, lambda x: (x.cos(),), lambda x: (x.neg(),), (x,)
             )
+            return value, branch
 
         inputs = (torch.randn(2, 2), torch.tensor(True))
         gm = make_fx(f, tracing_mode="fake")(*inputs)
         updater = FakeTensorUpdater(gm)
         root = next(n for n in gm.graph.nodes if n.target is aten.sin.default)
+        view = next(n for n in root.users if n.target is aten.view.default)
         self.assertTrue(updater.subgraph_updaters)
+        root.target = aten.cos.default
+
+        with V.set_fake_mode(detect_fake_mode([root.meta["val"]])):
+            updated = updater.incremental_update_from_nodes([root])
+
+        self.assertEqual(set(updated), {root, view})
+        self._check_graph(
+            gm,
+            inputs,
+            (inputs[0].cos().view(-1), (inputs[0].cos(),)),
+        )
+
+    def test_metadata_refresh_subgraph_stride(self):
+        def f(x, pred):
+            value = x.sin()
+            branch = torch.ops.higher_order.cond(
+                pred, lambda x: (x.cos(),), lambda x: (x.neg(),), (value,)
+            )
+            return branch, x.neg()
+
+        inputs = (torch.randn(2, 2), torch.tensor(True))
+        gm = make_fx(f, tracing_mode="fake")(*inputs)
+        updater = FakeTensorUpdater(gm)
+        root = next(n for n in gm.graph.nodes if n.target is aten.sin.default)
+        invocation = next(
+            n for n in gm.graph.nodes if n.target is torch.ops.higher_order.cond
+        )
+        projection = next(n for n in invocation.users if n.target is operator.getitem)
+        unrelated = next(n for n in gm.graph.nodes if n.target is aten.neg.default)
+        unrelated_metadata = unrelated.meta["val"]
         root.target = aten.t.default
         with V.set_fake_mode(detect_fake_mode([root.meta["val"]])):
             updated = updater.incremental_update_from_nodes([root])
-        self.assertEqual(set(updated), set(gm.graph.nodes))
+            self.assertEqual(set(updated), {root, invocation, projection})
+        self.assertIs(unrelated.meta["val"], unrelated_metadata)
         self.assertEqual(root.meta["val"].stride(), (1, 2))
-        self._check_graph(gm, inputs, (inputs[0].t().cos(),))
+        self.assertEqual(invocation.meta["val"][0].stride(), (1, 2))
+        self.assertEqual(projection.meta["val"].stride(), (1, 2))
+        for subgraph in updater.subgraph_updaters:
+            placeholder = next(iter(subgraph.graph.find_nodes(op="placeholder")))
+            self.assertEqual(placeholder.meta["val"].stride(), (1, 2))
+            for value in subgraph.graph.output_node().args[0]:
+                self.assertEqual(value.meta["val"].stride(), (1, 2))
+        self._check_graph(gm, inputs, ((inputs[0].t().cos(),), inputs[0].neg()))
 
-    def test_targeted_metadata_refresh_forces_root_during_subgraph_fallback(self):
+    def test_targeted_metadata_refresh_forces_reached_root(self):
         def f(x, pred):
             value = aten.alias.default(x)
             return torch.ops.higher_order.cond(
@@ -1482,6 +1774,506 @@ class TestFakeTensorUpdater(TestCase):
             updater.incremental_update_from_nodes([root])
 
         self.assertEqual(get_node_storage(root), get_node_storage(root.args[0]))
+
+    def test_acknowledge_metadata_preserves_valid_rewires(self):
+        def f(x, y):
+            return x.sin().view(-1)
+
+        gm = make_fx(f, tracing_mode="fake")(torch.randn(2, 2), torch.randn(2, 2))
+        updater = FakeTensorUpdater(gm)
+        x, y = gm.graph.find_nodes(op="placeholder")
+        root = next(n for n in gm.graph.nodes if n.target is aten.sin.default)
+        root.target = self._make_inductor_lowering_function(
+            output_metadata_ignores_input_storage=True
+        )
+        original_metadata = root.meta["val"]
+        fake_mode = self._get_faketensormode(gm)
+        with V.set_fake_mode(fake_mode):
+            root.update_arg(0, y)
+            updater.acknowledge_metadata([root])
+            self.assertEqual(updater.incremental_update(), 0)
+            root.update_arg(0, x)
+            updater.acknowledge_metadata([root])
+            self.assertEqual(updater.incremental_update(), 0)
+        self.assertIs(root.meta["val"], original_metadata)
+
+    @parametrize("foreign", [False, True])
+    def test_acknowledge_metadata_rejects_invalid_nodes(self, foreign):
+        gm = make_fx(lambda x: x.sin(), tracing_mode="fake")(torch.randn(2, 2))
+        updater = FakeTensorUpdater(gm)
+        if foreign:
+            other = make_fx(lambda x: x.cos(), tracing_mode="fake")(torch.randn(2, 2))
+            invalid = next(n for n in other.graph.nodes if n.target is aten.cos.default)
+        else:
+            with gm.graph.inserting_before(gm.graph.output_node()):
+                invalid = gm.graph.call_function(
+                    aten.neg.default, (gm.graph.output_node().args[0],)
+                )
+            gm.graph.erase_node(invalid)
+        with self.assertRaisesRegex(RuntimeError, "live nodes in the owning graph"):
+            updater.acknowledge_metadata([invalid])
+
+    @parametrize("targeted", [False, True])
+    def test_metadata_refresh_accepts_self_keyword(self, targeted):
+        inputs = (torch.randn(2, 2),)
+        gm = make_fx(lambda x: x.sin(), tracing_mode="fake")(*inputs)
+        root = next(n for n in gm.graph.nodes if n.target is aten.sin.default)
+        root.kwargs = {"self": root.args[0]}
+        root.args = ()
+        updater = FakeTensorUpdater(gm)
+        with V.set_fake_mode(self._get_faketensormode(gm)):
+            if targeted:
+                self.assertEqual(
+                    set(updater.incremental_update_from_nodes([root])), {root}
+                )
+            else:
+                self.assertEqual(updater.incremental_update(), 0)
+            self.assertEqual(updater.incremental_update(), 0)
+        self._check_graph(gm, inputs, inputs[0].sin())
+
+    def _build_graph_with_shared_subgraph(
+        self, start_aliased=False, num_invocations=2, dtype=torch.float32
+    ):
+        def inner(a, b):
+            return a.view_as(a), b.view_as(b)
+
+        values = tuple(torch.randn(2, 2, dtype=dtype) for _ in range(num_invocations))
+        subgraph = make_fx(inner, tracing_mode="fake")(values[0], values[0].clone())
+        graph = torch.fx.Graph()
+        inputs = tuple(graph.placeholder(f"input_{i}") for i in range(num_invocations))
+        target = aten.alias.default if start_aliased else aten.sin.default
+        roots = [graph.call_function(target, (value,)) for value in inputs]
+        shared = graph.get_attr("shared")
+        invocations = [
+            graph.call_function(
+                torch.ops.higher_order.invoke_subgraph,
+                (shared, "shared", root, value),
+            )
+            for root, value in zip(roots, inputs, strict=True)
+        ]
+        graph.output(tuple(invocations))
+        gm = torch.fx.GraphModule({"shared": subgraph}, graph)
+        FakeTensorProp(gm).propagate(*values)
+        updater = FakeTensorUpdater(gm)
+        self.assertEqual(len(updater.subgraph_updaters), 1)
+        return updater, roots, invocations, subgraph, values
+
+    def _build_graph_with_call_module_subgraphs(self):
+        updater, roots, invocations, subgraph, values = (
+            self._build_graph_with_shared_subgraph()
+        )
+        gm = updater.gm
+        gm.add_module("shared_alias", subgraph)
+        a, b = subgraph.graph.find_nodes(op="placeholder")
+        for i, invocation in enumerate(invocations):
+            operands = invocation.args[2:]
+            invocation.op = "call_module"
+            invocation.target = "shared" if i == 0 else "shared_alias"
+            invocation.args = operands if i == 0 else ()
+            if i == 1:
+                invocation.kwargs = {a.target: operands[0], b.target: operands[1]}
+        output = gm.graph.output_node()
+        with gm.graph.inserting_before(output):
+            unrelated = gm.graph.call_function(
+                aten.neg.default, (next(iter(gm.graph.find_nodes(op="placeholder"))),)
+            )
+        output.args = ((*output.args[0], unrelated),)
+        gm.graph.eliminate_dead_code()
+        gm.recompile()
+        FakeTensorProp(gm).propagate(*values)
+        updater = FakeTensorUpdater(gm)
+        self.assertEqual(len(updater.subgraph_updaters), 1)
+        return updater, roots, invocations, subgraph, values, unrelated
+
+    @parametrize("targeted", [False, True])
+    @parametrize("change", ["stride", "alias", "output"])
+    def test_call_module_subgraph_refresh(self, targeted, change):
+        updater, roots, invocations, subgraph, values, unrelated = (
+            self._build_graph_with_call_module_subgraphs()
+        )
+        original_unrelated = unrelated.meta["val"]
+        if change == "output":
+            a, b = subgraph.graph.find_nodes(op="placeholder")
+            subgraph.graph.output_node().args = ((b, a),)
+            subgraph.recompile()
+            changed = invocations[:1]
+            expected = tuple((value, value.sin()) for value in values)
+        else:
+            for root in roots:
+                root.target = (
+                    aten.t.default if change == "stride" else aten.alias.default
+                )
+            changed = roots
+            expected = tuple(
+                (value.t() if change == "stride" else value, value) for value in values
+            )
+        with V.set_fake_mode(self._get_faketensormode(updater.gm)):
+            if targeted:
+                updated = updater.incremental_update_from_nodes(changed)
+                self.assertTrue(all(node in updated for node in invocations))
+                self.assertNotIn(unrelated, updated)
+            else:
+                self.assertGreater(updater.incremental_update(), 0)
+        self.assertIs(unrelated.meta["val"], original_unrelated)
+        updater.gm.recompile()
+        actual = updater.gm(*values)
+        self.assertEqual(actual, (*expected, -values[0]))
+        inputs = tuple(
+            get_fake(n, updater.gm)
+            for n in updater.gm.graph.find_nodes(op="placeholder")
+        )
+        metadata = tuple(invocation.meta["val"] for invocation in invocations)
+        self.assertEqual(
+            updater.storage_alias_groups((metadata, inputs)),
+            updater.storage_alias_groups((actual[:2], values)),
+        )
+
+    @parametrize("targeted", [False, True])
+    def test_call_module_subgraph_pytree_inputs(self, targeted):
+        values = (torch.randn(2, 2), torch.randn(2, 2))
+        child = make_fx(lambda xs: xs[0] + xs[1], tracing_mode="fake")(list(values))
+        graph = torch.fx.Graph()
+        inputs = (graph.placeholder("x"), graph.placeholder("y"))
+        roots = [graph.call_function(aten.sin.default, (value,)) for value in inputs]
+        invocation = graph.call_module("child", (roots,))
+        graph.output(invocation)
+        gm = torch.fx.GraphModule({"child": child}, graph)
+        FakeTensorProp(gm).propagate(*values)
+        updater = FakeTensorUpdater(gm)
+        for root in roots:
+            root.target = aten.t.default
+        with V.set_fake_mode(self._get_faketensormode(gm)):
+            if targeted:
+                updater.incremental_update_from_nodes(roots)
+            else:
+                updater.incremental_update()
+        expected = values[0].t() + values[1].t()
+        self.assertEqual(invocation.meta["val"].stride(), expected.stride())
+        gm.recompile()
+        self.assertEqual(gm(*values), expected)
+
+    @parametrize("start_aliased", [False, True])
+    def test_targeted_metadata_refresh_shared_subgraph_aliases(self, start_aliased):
+        updater, roots, invocations, subgraph, (x, y) = (
+            self._build_graph_with_shared_subgraph(start_aliased)
+        )
+        gm = updater.gm
+        inputs = tuple(gm.graph.find_nodes(op="placeholder"))
+        a, b = subgraph.graph.find_nodes(op="placeholder")
+        self.assertEqual(get_node_storage(a) == get_node_storage(b), start_aliased)
+        for root in roots:
+            root.target = aten.clone.default if start_aliased else aten.alias.default
+        with V.set_fake_mode(self._get_faketensormode(gm)):
+            updated = updater.incremental_update_from_nodes(roots)
+        self.assertTrue(all(n in updated for n in invocations))
+        a, b = subgraph.graph.find_nodes(op="placeholder")
+        self.assertEqual(get_node_storage(a) == get_node_storage(b), not start_aliased)
+        self.assertEqual(get_node_storage(a), get_node_storage(roots[0]))
+        self.assertEqual(get_node_storage(b), get_node_storage(inputs[0]))
+        for value, argument in zip(
+            subgraph.graph.output_node().args[0], (a, b), strict=True
+        ):
+            self.assertEqual(get_node_storage(value), get_node_storage(argument))
+        expected = tuple(
+            (value.clone() if start_aliased else value, value) for value in (x, y)
+        )
+        self._check_graph(gm, (x, y), expected)
+        actual = gm(x, y)
+        metadata = tuple(invocation.meta["val"] for invocation in invocations)
+        self.assertEqual(
+            updater.storage_alias_groups(
+                (metadata, tuple(get_fake(n, gm) for n in inputs))
+            ),
+            updater.storage_alias_groups((actual, (x, y))),
+        )
+        with V.set_fake_mode(self._get_faketensormode(gm)):
+            self.assertEqual(updater.incremental_update(), 0)
+
+    @parametrize("targeted", [False, True])
+    def test_metadata_refresh_shared_subgraph_output_rewire(self, targeted):
+        updater, roots, invocations, subgraph, inputs = (
+            self._build_graph_with_shared_subgraph()
+        )
+        with V.set_fake_mode(self._get_faketensormode(updater.gm)):
+            updater.incremental_update()
+        for invocation in invocations:
+            first, second = invocation.meta["val"]
+            self.assertNotEqual(get_storage(first), get_storage(second))
+
+        output = subgraph.graph.output_node()
+        first = output.args[0][0]
+        output.update_arg(0, (first, first))
+        subgraph.recompile()
+
+        with V.set_fake_mode(self._get_faketensormode(updater.gm)):
+            if targeted:
+                # Reach the last invocation through its operand, not as a root.
+                updated = updater.incremental_update_from_nodes([roots[-1]])
+                self.assertTrue(all(node in updated for node in invocations))
+            else:
+                updater.incremental_update()
+            for invocation, root in zip(invocations, roots, strict=True):
+                for value in invocation.meta["val"]:
+                    self.assertEqual(get_storage(value), get_node_storage(root))
+            self.assertEqual(updater.incremental_update(), 0)
+
+        self._check_graph(
+            updater.gm, inputs, tuple((value.sin(), value.sin()) for value in inputs)
+        )
+
+    @parametrize("targeted", [False, True])
+    def test_metadata_refresh_accepts_shared_subgraph_alias_variation(self, targeted):
+        updater, roots, invocations, _, (x, y) = (
+            self._build_graph_with_shared_subgraph()
+        )
+        roots[0].target = aten.alias.default
+        with V.set_fake_mode(self._get_faketensormode(updater.gm)):
+            if targeted:
+                updater.incremental_update_from_nodes([roots[0]])
+            else:
+                updater.incremental_update()
+        metadata = tuple(n.meta["val"] for n in invocations)
+        self.assertEqual(updater.storage_alias_groups(metadata), (0, 0, 1, 2))
+        self._check_graph(updater.gm, (x, y), ((x, x), (y.sin(), y)))
+        with V.set_fake_mode(self._get_faketensormode(updater.gm)):
+            self.assertEqual(updater.incremental_update(), 0)
+
+    @parametrize("first_invocation", [False, True])
+    @parametrize("view_bit", ["conjugate", "negative"])
+    def test_subgraph_argument_validation_accepts_view_bits(
+        self, first_invocation, view_bit
+    ):
+        dtype = torch.complex64 if view_bit == "conjugate" else torch.float32
+        updater, _, invocations, subgraph, _ = self._build_graph_with_shared_subgraph(
+            dtype=dtype
+        )
+        gm = updater.gm
+        target = (
+            aten._conj.default if view_bit == "conjugate" else aten._neg_view.default
+        )
+        placeholders = tuple(subgraph.graph.find_nodes(op="placeholder"))
+        original = tuple(node.meta["val"] for node in placeholders)
+        with V.set_fake_mode(self._get_faketensormode(gm)):
+            argument = target(original[1])
+            changed = updater._update_subgraph_arguments(
+                invocations[0], subgraph, (original[0], argument), first_invocation
+            )
+            self.assertEqual(changed, int(first_invocation))
+            if first_invocation:
+                updater.subgraph_updaters[subgraph].incremental_update()
+        flag = "is_conj" if view_bit == "conjugate" else "is_neg"
+        self.assertTrue(getattr(argument, flag)())
+        self.assertEqual(getattr(placeholders[1].meta["val"], flag)(), first_invocation)
+        self.assertEqual(
+            getattr(subgraph.graph.output_node().args[0][1].meta["val"], flag)(),
+            first_invocation,
+        )
+
+    def test_fake_tensor_same_accepts_identical_storage(self):
+        with torch._subclasses.FakeTensorMode() as mode:
+            value = mode.from_tensor(torch.randn(4))
+            alias = aten.alias.default(value)
+            first = aten.slice.Tensor(value, 0, 0, 2)
+            shifted = aten.slice.Tensor(value, 0, 1, 3)
+        storages = defaultdict(int, {get_storage(value): 2})
+        self.assertTrue(_is_fake_tensor_same(value, alias, storages))
+        self.assertFalse(_is_fake_tensor_same(first, shifted, storages))
+        with mode:
+            fresh = value.clone()
+        self.assertFalse(
+            _is_fake_tensor_same(
+                value, fresh, defaultdict(int, {get_storage(value): 1})
+            )
+        )
+
+    @parametrize("aliases_output", [False, True])
+    def test_fake_tensor_same_checks_user_aliasing_without_execution(
+        self, aliases_output
+    ):
+        graph = torch.fx.Graph()
+        value = graph.placeholder("value")
+        other = graph.placeholder("other")
+        target = aten.alias.default if aliases_output else aten.add.Tensor
+        args = (value,) if aliases_output else (value, other)
+        graph.output(graph.call_function(target, args))
+        with torch._subclasses.FakeTensorMode() as mode:
+            value.meta["val"] = torch.empty(4, device="cpu")
+            other.meta["val"] = torch.empty(4, device="cuda")
+            fresh = value.meta["val"].clone()
+        with V.set_fake_mode(mode):
+            self.assertEqual(
+                _is_fake_tensor_same(
+                    fresh,
+                    value.meta["val"],
+                    defaultdict(int, {get_node_storage(value): 1}),
+                    node=value,
+                ),
+                not aliases_output,
+            )
+
+    @parametrize("targeted", [False, True])
+    def test_metadata_refresh_preserves_control_deps_mutation_storage(self, targeted):
+        from torch._inductor.fx_passes.control_dependencies import (
+            preserve_node_ordering,
+        )
+
+        def f(x):
+            return aten.add_.Tensor(x.sin(), 1)
+
+        inputs = (torch.randn(2, 2),)
+        gm = make_fx(f, tracing_mode="fake")(*inputs)
+        root = next(n for n in gm.graph.nodes if n.target is aten.sin.default)
+        mutation = next(n for n in gm.graph.nodes if n.target is aten.add_.Tensor)
+        preserve_node_ordering(gm.graph, {mutation: OrderedSet([root])})
+        updater = FakeTensorUpdater(gm)
+        self.assertIn(get_node_storage(root), get_mutated_storages(gm))
+        root.target = aten.cos.default
+        with V.set_fake_mode(self._get_faketensormode(gm)):
+            if targeted:
+                updater.incremental_update_from_nodes([root])
+            else:
+                updater.incremental_update()
+        self.assertIn(get_node_storage(root), get_mutated_storages(gm))
+        self._check_graph(gm, inputs, inputs[0].cos() + 1)
+
+    def test_targeted_metadata_refresh_keeps_equivalent_shared_arguments(self):
+        updater, roots, invocations, subgraph, _ = (
+            self._build_graph_with_shared_subgraph(num_invocations=4)
+        )
+        with V.set_fake_mode(self._get_faketensormode(updater.gm)):
+            updater.incremental_update()
+            original = tuple(
+                n.meta["val"] for n in subgraph.graph.find_nodes(op="placeholder")
+            )
+            roots[-1].target = aten.cos.default
+            updated = updater.incremental_update_from_nodes([roots[-1]])
+            self.assertEqual(set(updated), {roots[-1], invocations[-1]})
+            for node, old in zip(
+                subgraph.graph.find_nodes(op="placeholder"), original, strict=True
+            ):
+                self.assertIs(node.meta["val"], old)
+            self.assertEqual(updater.incremental_update(), 0)
+
+    def test_acknowledge_metadata_tracks_new_subgraph_name(self):
+        updater, _, invocations, subgraph, values = (
+            self._build_graph_with_shared_subgraph()
+        )
+        gm = updater.gm
+        with V.set_fake_mode(self._get_faketensormode(gm)):
+            updater.incremental_update()
+            gm.shared_alias = subgraph
+            with gm.graph.inserting_before(invocations[1]):
+                alias = gm.graph.get_attr("shared_alias")
+            invocations[1].update_arg(0, alias)
+            updater.acknowledge_metadata([invocations[1]])
+            root = next(
+                n for n in subgraph.graph.nodes if n.target is aten.view.default
+            )
+            root.target = aten.neg.default
+            root.args = (root.args[0],)
+            subgraph.recompile()
+            updated = updater.incremental_update_from_nodes([invocations[0]])
+            self.assertTrue(all(invocation in updated for invocation in invocations))
+            for invocation in invocations:
+                self.assertNotEqual(
+                    invocation.meta["val"][0].untyped_storage()._cdata,
+                    get_node_storage(invocation.args[2]),
+                )
+            self.assertEqual(updater.incremental_update(), 0)
+        self._check_graph(gm, values, tuple((-value.sin(), value) for value in values))
+
+    @parametrize("targeted", [False, True])
+    @parametrize("change", ["shape", "shared_stride"])
+    def test_metadata_refresh_rejects_incompatible_subgraph_arguments(
+        self, targeted, change
+    ):
+        updater, roots, _, _, _ = self._build_graph_with_shared_subgraph()
+        targets = {
+            "shape": aten.sum.default,
+            "shared_stride": aten.t.default,
+        }
+        messages = {
+            "shape": "other than striding",
+            "shared_stride": "consistent values",
+        }
+        roots[0].target = targets[change]
+        with (
+            V.set_fake_mode(self._get_faketensormode(updater.gm)),
+            self.assertRaisesRegex(AssertionError, messages[change]),
+        ):
+            if targeted:
+                updater.incremental_update_from_nodes([roots[0]])
+            else:
+                updater.incremental_update()
+
+    @parametrize("targeted", [False, True])
+    def test_lowering_input_metadata_only_requires_selected_input(self, targeted):
+        gm = make_fx(lambda x, y: x.sin().view(-1), tracing_mode="fake")(
+            torch.randn(2, 2), torch.randn(2, 2)
+        )
+        updater = FakeTensorUpdater(gm)
+        x, y = gm.graph.find_nodes(op="placeholder")
+        root = next(n for n in gm.graph.nodes if n.target is aten.sin.default)
+        view = next(n for n in gm.graph.nodes if n.target is aten.view.default)
+        mode = self._get_faketensormode(gm)
+        root.target = self._make_inductor_lowering_function(
+            output_metadata_is_input="selected"
+        )
+        root.args = (y,)
+        root.kwargs = {"selected": x}
+        y.meta.clear()
+        with V.set_fake_mode(mode):
+            if targeted:
+                updater.incremental_update_from_nodes([root])
+            else:
+                updater.incremental_update()
+        self.assertEqual(get_node_storage(root), get_node_storage(x))
+        self.assertEqual(get_node_storage(view), get_node_storage(x))
+
+    @parametrize("targeted", [False, True])
+    def test_lowering_input_metadata_rejects_missing_selected_input(self, targeted):
+        gm = make_fx(lambda x: x.sin(), tracing_mode="fake")(torch.randn(2, 2))
+        updater = FakeTensorUpdater(gm)
+        x = next(iter(gm.graph.find_nodes(op="placeholder")))
+        root = next(n for n in gm.graph.nodes if n.target is aten.sin.default)
+        mode = self._get_faketensormode(gm)
+        root.target = self._make_inductor_lowering_function(output_metadata_is_input=0)
+        x.meta.clear()
+        with (
+            V.set_fake_mode(mode),
+            self.assertRaisesRegex(RuntimeError, "pass-through.*unavailable"),
+        ):
+            if targeted:
+                updater.incremental_update_from_nodes([root])
+            else:
+                updater.incremental_update()
+
+    def test_targeted_metadata_refresh_subgraph_offset(self):
+        x = torch.randn(4, 2)
+        subgraph = make_fx(lambda a: (a.view(-1),), tracing_mode="fake")(x[:2])
+
+        def f(x):
+            value = x[:2]
+            return torch.ops.higher_order.invoke_subgraph(subgraph, "offset", value)
+
+        gm = make_fx(f, tracing_mode="fake")(x)
+        updater = FakeTensorUpdater(gm)
+        root = next(n for n in gm.graph.nodes if n.target is aten.slice.Tensor)
+        root.update_arg(2, 1)
+        root.update_arg(3, 3)
+        with V.set_fake_mode(self._get_faketensormode(gm)):
+            updater.incremental_update_from_nodes([root])
+        nested = next(iter(updater.subgraph_updaters))
+        for node in nested.graph.nodes:
+            if isinstance(node.meta.get("val"), torch.Tensor):
+                self.assertEqual(node.meta["val"].storage_offset(), 2)
+        invocation = next(
+            n
+            for n in gm.graph.nodes
+            if n.target is torch.ops.higher_order.invoke_subgraph
+        )
+        self.assertEqual(invocation.meta["val"][0].storage_offset(), 2)
+        self._check_graph(gm, (x,), (x[1:3].view(-1),))
 
     def test_targeted_with_effects_unbacked_symbols(self):
         from torch._higher_order_ops.effects import with_effects
@@ -1548,7 +2340,9 @@ class TestFakeTensorUpdater(TestCase):
         self.assertEqual(sparse.meta["val"].layout, torch.sparse_coo)
         self._check_graph(gm, inputs, f(*inputs))
 
-    def _add_delete_nodes_test(self, graph: torch.fx.GraphModule) -> None:
+    def _add_delete_nodes_test(
+        self, graph: torch.fx.GraphModule, *, shuffle_subgraphs: bool = True
+    ) -> None:
         updater = FakeTensorUpdater(graph)
         fake_mode = self._get_faketensormode(graph)
 
@@ -1573,32 +2367,29 @@ class TestFakeTensorUpdater(TestCase):
                     )
                     or len(fn.meta["val"].size()) == 4
                 )
-                if should_shuffle_strides:
+                if should_shuffle_strides and (gm is graph or shuffle_subgraphs):
                     cloned_node = gm.graph.call_function(
                         clone_function, (fn,), {"memory_format": torch.channels_last}
                     )
                 else:
                     cloned_node = gm.graph.call_function(clone_function, (fn,))
-            nodes_modified = fn.replace_all_uses_with(
-                cloned_node, lambda n: n != cloned_node
-            )
+            fn.replace_all_uses_with(cloned_node, lambda n: n != cloned_node)
+            gm.recompile()
 
             with V.set_fake_mode(fake_mode):
                 clone_num_updated = updater.incremental_update()
+                self.assertEqual(updater.incremental_update(), 0)
 
-            # At a minimum, we have to update the newly inserted node and all the nodes
-            # which had an input replaced.  There may be more nodes modified in
-            # subgraphs, so we can't do a strict equality assertion here.
-            self.assertGreaterEqual(clone_num_updated, len(nodes_modified) + 1)
+            # Rewired users may retain valid metadata; only the new clone is
+            # guaranteed to need an update.
+            self.assertGreaterEqual(clone_num_updated, 1)
 
             cloned_node.replace_all_uses_with(fn)
             gm.graph.erase_node(cloned_node)
+            gm.recompile()
             with V.set_fake_mode(fake_mode):
-                erase_num_updated = updater.incremental_update()
-
-            # Deleting the node should update the same number of nodes as previously,
-            # excluding the reshaped node itself.
-            self.assertEqual(clone_num_updated - 1, erase_num_updated)
+                updater.incremental_update()
+                self.assertEqual(updater.incremental_update(), 0)
 
     def test_hop_implicit_subgraph_inputs(self):
         def fn(x: torch.Tensor) -> torch.Tensor:
@@ -1607,7 +2398,9 @@ class TestFakeTensorUpdater(TestCase):
         # Use 4-D tensor so that we can test re-striding with channels_last.
         a = torch.randn((8, 4, 2, 1))
         graph = self._get_graph(fn, a)
-        self._add_delete_nodes_test(graph)
+        # Cond requires compatible output layouts in both branches. Reshuffle
+        # their common outer input rather than just one branch's output.
+        self._add_delete_nodes_test(graph, shuffle_subgraphs=False)
 
     def test_hop_subgraph_inputs(self):
         @torch.compiler.nested_compile_region
@@ -2834,12 +3627,27 @@ class TestScaleSwizzleInference(TestCase):
     `to_blocked` hands back the 32x8 buffer flattened.
     """
 
-    def _infer(self, mat_size, scale_size, mat_dtype, prefers_32_8):
+    def _infer(
+        self,
+        mat_size,
+        scale_size,
+        mat_dtype,
+        prefers_32_8,
+        gfx1250=(False, False),
+        scale_dtype=None,
+    ):
+        if scale_dtype is None:
+            scale_dtype = torch.float8_e8m0fnu
         with (
             mock.patch.object(torch.version, "hip", "7.14.0"),
+            mock.patch("torch.xpu._is_compiled", return_value=False),
             mock.patch(
                 "torch._inductor.utils._prefers_swizzle_32_8",
                 return_value=prefers_32_8,
+            ),
+            mock.patch(
+                "torch._inductor.utils._gfx1250_scale_swizzle",
+                return_value=gfx1250,
             ),
         ):
             return _infer_scale_swizzle_impl(
@@ -2847,7 +3655,7 @@ class TestScaleSwizzleInference(TestCase):
                 scale_size=scale_size,
                 scale_numel=math.prod(scale_size),
                 mat_dtype=mat_dtype,
-                scale_dtype=torch.float8_e8m0fnu,
+                scale_dtype=scale_dtype,
                 eq_fn=lambda a, b: a == b,
             )
 
@@ -2881,11 +3689,645 @@ class TestScaleSwizzleInference(TestCase):
         )
 
     @parametrize("mat_dtype", [torch.float8_e4m3fn, torch.float4_e2m1fn_x2])
+    def test_gfx1250_mx_wins_the_unswizzled_tie(self, mat_dtype):
+        packed = mat_dtype == torch.float4_e2m1fn_x2
+        # M=128, K=128: gfx1250 holds 512 scales, the same as NO_SWIZZLE.
+        mat_size = (128, 64 if packed else 128)
+        self.assertEqual(
+            self._infer(
+                mat_size, (512,), mat_dtype, prefers_32_8=False, gfx1250=(True, False)
+            ),
+            (ScalingType.BlockWise1x32, SwizzleType.SWIZZLE_128),
+        )
+
+    def test_gfx1250_nvfp4_is_swizzle_128(self):
+        # M=128, unpacked K=128: rows * round_up(K/16, 8) = 1024 scales.
+        self.assertEqual(
+            self._infer(
+                (128, 64),
+                (1024,),
+                torch.float4_e2m1fn_x2,
+                prefers_32_8=False,
+                gfx1250=(True, True),
+                scale_dtype=torch.float8_e4m3fn,
+            ),
+            (ScalingType.BlockWise1x16, SwizzleType.SWIZZLE_128),
+        )
+
+    @parametrize("mat_dtype", [torch.float8_e4m3fn, torch.float4_e2m1fn_x2])
     def test_mx_32_8_count_is_no_layout_off_gfx950(self, mat_dtype):
         packed = mat_dtype == torch.float4_e2m1fn_x2
         mat_size = (128, 64 if packed else 128)
         self.assertEqual(
             self._infer(mat_size, (1024,), mat_dtype, prefers_32_8=False), (None, None)
+        )
+
+
+@unittest.skipIf(
+    not torch.distributed.is_available(), "requires distributed collectives"
+)
+@instantiate_parametrized_tests
+class TestCollectiveQueueTimeline(TestCase):
+    @staticmethod
+    def _scheduler_node(name, kernel, dependencies=()):
+        if type(kernel) is ir._WaitKernel:
+            kernel.op_overload = torch.ops._c10d_functional.wait_tensor.default
+            kernel.python_kernel_name = None
+        snode = mock.Mock(spec=BaseSchedulerNode)
+        snode.node = kernel
+        snode.override_estimated_runtime = None
+        snode.get_name.return_value = name
+        output = mock.Mock()
+        output.get_name.return_value = name
+        snode.get_outputs.return_value = [output]
+        snode.unmet_dependencies = {StarDep(dep, mode=None) for dep in dependencies}
+        return snode
+
+    @staticmethod
+    def _collective(
+        name,
+        args,
+        kwargs=None,
+        schema="test::collective(Tensor input, str strategy, str group_name) -> Tensor",
+        kernel_type=ir._CollectiveKernel,
+    ):
+        kwargs = {} if kwargs is None else kwargs
+        kernel = object.__new__(kernel_type)
+        kernel.inputs = [mock.sentinel.input]
+        kernel.constant_args = [*args[1:], *kwargs.values()]
+        kernel.python_kernel_name = None
+        kernel.op_overload = types.SimpleNamespace(
+            _schema=torch._C.parse_schema(schema)
+        )
+        kernel.unflatten_args = mock.Mock(return_value=(args, kwargs))
+        return TestCollectiveQueueTimeline._scheduler_node(name, kernel)
+
+    @staticmethod
+    def _group(nodes, temporary=False):
+        group = object.__new__(GroupedSchedulerNode)
+        group.node = None
+        group.snodes = nodes
+        group.unmet_dependencies = {
+            dep for node in nodes for dep in node.unmet_dependencies
+        }
+        group.temp_grouping = temporary
+        return group
+
+    @staticmethod
+    def _timeline(nodes, runtimes):
+        _, next_dict, head = comms._initialize_double_linked_list(nodes)
+        process_groups = comms._collective_process_groups(nodes)
+        return comms._collective_queue_timeline(
+            head, next_dict, runtimes, process_groups
+        )
+
+    @parametrize("fallback", [False, True])
+    @parametrize("keyword", [False, True])
+    def test_group_name_uses_schema(self, fallback, keyword):
+        args = [mock.sentinel.input, "not_a_group", "pg0", "also_not_a_group"]
+        kwargs = {}
+        if keyword:
+            args = [mock.sentinel.input, "not_a_group"]
+            kwargs = {"group_name": "pg0", "config": "also_not_a_group"}
+        snode = self._collective(
+            "op0",
+            args,
+            kwargs,
+            schema="test::collective(Tensor input, str strategy, str group_name, str config) -> Tensor",
+            kernel_type=ir.FallbackKernel if fallback else ir._CollectiveKernel,
+        )
+        self.assertEqual(comms._collective_process_group_name(snode), "pg0")
+
+    def test_torchrec_fallbacks_share_a_queue(self):
+        a = self._collective(
+            "a", [mock.sentinel.input, "strategy", "pg0"], kernel_type=ir.FallbackKernel
+        )
+        b = self._collective(
+            "b", [mock.sentinel.input, "strategy", "pg0"], kernel_type=ir.FallbackKernel
+        )
+        b.node.op_overload = a.node.op_overload
+        op = types.SimpleNamespace(default=a.node.op_overload)
+        with mock.patch.object(
+            torch.ops.torchrec, "all_gather_into_tensor", op, create=True
+        ):
+            timeline = self._timeline([a, b], {a: 4.0, b: 4.0})
+        self.assertEqual(timeline.delays, {a: 0.0, b: 4.0})
+
+    def test_group_name_from_handle_metadata(self):
+        group = types.SimpleNamespace(group_name="pg0")
+        snode = self._collective(
+            "op0",
+            [mock.sentinel.input, "strategy", group],
+            schema="test::collective(Tensor input, str strategy, Any group_name) -> Tensor",
+        )
+        self.assertEqual(comms._collective_process_group_name(snode), "pg0")
+
+    @parametrize("group_name", [None, "", 17])
+    def test_unresolved_groups_are_independent(self, group_name):
+        nodes = [
+            self._collective(name, [mock.sentinel.input, "strategy", group_name])
+            for name in ("a", "b")
+        ]
+        timeline = self._timeline(nodes, dict.fromkeys(nodes, 4.0))
+        self.assertIsNone(comms._collective_process_group_name(nodes[0]))
+        self.assertEqual(timeline.delays, dict.fromkeys(nodes, 0.0))
+
+    def test_missing_group_argument(self):
+        snode = self._collective("op0", [mock.sentinel.input])
+        self.assertIsNone(comms._collective_process_group_name(snode))
+
+    def test_legacy_group_argument(self):
+        snode = self._collective(
+            "op0",
+            [mock.sentinel.input, "pg0"],
+            schema="test::collective(Tensor input, str legacy_group) -> Tensor",
+        )
+        self.assertEqual(comms._collective_process_group_name(snode), "pg0")
+
+    @parametrize("same_group", [False, True])
+    def test_queue_delay(self, same_group):
+        first = self._collective("a", [mock.sentinel.input, "strategy", "pg0"])
+        second = self._collective(
+            "b", [mock.sentinel.input, "strategy", "pg0" if same_group else "pg1"]
+        )
+        timeline = self._timeline([first, second], {first: 4.0, second: 4.0})
+        self.assertEqual(
+            timeline.delays, {first: 0.0, second: 4.0 if same_group else 0.0}
+        )
+        self.assertEqual(timeline.idle, {first: 0.0, second: 0.0})
+
+    @parametrize("temporary", [False, True])
+    @parametrize("same_group", [False, True])
+    def test_groups_include_compute_and_waits(self, temporary, same_group):
+        first = self._collective("a", [mock.sentinel.input, "strategy", "pg0"])
+        second = self._collective(
+            "b", [mock.sentinel.input, "strategy", "pg0" if same_group else "pg1"]
+        )
+        wait = self._scheduler_node("wa", object.__new__(ir._WaitKernel), ["a"])
+        compute = self._scheduler_node("compute", object())
+        group = self._group([first, self._group([wait, compute]), second], temporary)
+        runtimes = {first: 10.0, wait: 0.0, compute: 5.0, second: 4.0, group: 19.0}
+        timeline = self._timeline([group], runtimes)
+        self.assertEqual(timeline.delays, {group: 0.0})
+        self.assertEqual(timeline.collective_times[group], (10.0, 0.0))
+        self.assertEqual(timeline.wait_times[group], (10.0, 0.0))
+
+    @parametrize("gap", [0.0, 2.0, 15.0])
+    def test_sync_collective_occupies_stream(self, gap):
+        first = self._collective("a", [mock.sentinel.input, "strategy", "pg0"])
+        sync = self._collective("sync", [mock.sentinel.input, "strategy", "pg0"])
+        sync.node.python_kernel_name = "torch.ops._dtensor.shard_dim_alltoall.default"
+        compute = self._scheduler_node("compute", object())
+        second = self._collective("b", [mock.sentinel.input, "strategy", "pg0"])
+        timeline = self._timeline(
+            [first, sync, compute, second],
+            {first: 20.0, sync: 5.0, compute: gap, second: 4.0},
+        )
+        self.assertEqual(timeline.delays, {first: 0.0, second: 0.0})
+        self.assertEqual(timeline.collective_times[second], (4.0, 0.0))
+
+    @parametrize("multi_output", [False, True])
+    @parametrize("same_group", [False, True])
+    @parametrize("order", ["aAbB", "abAB", "abBA", "bBaA", "baBA", "baAB"])
+    @parametrize("gaps", list(itertools.product([0, 2, 8], repeat=3)))
+    def test_wait_interleavings(self, multi_output, same_group, order, gaps):
+        a = self._collective("a", [mock.sentinel.input, "strategy", "pg0"])
+        b = self._collective(
+            "b", [mock.sentinel.input, "strategy", "pg0" if same_group else "pg1"]
+        )
+        events = {
+            "a": a,
+            "b": b,
+            "A": self._scheduler_node("wa", object.__new__(ir._WaitKernel), ["a"]),
+            "B": self._scheduler_node("wb", object.__new__(ir._WaitKernel), ["b"]),
+        }
+        nodes, runtimes = [], {a: 4.0, b: 7.0, events["A"]: 0.0, events["B"]: 0.0}
+        for index, event in enumerate(order):
+            nodes.append(events[event])
+            if multi_output and event.islower():
+                for output_index in range(2):
+                    name = f"{event}_{output_index}"
+                    output = self._scheduler_node(
+                        name, object.__new__(ir.MultiOutput), [event]
+                    )
+                    nodes.append(output)
+                    runtimes[output] = 0.0
+                events[event.upper()].unmet_dependencies = {
+                    StarDep(f"{event}_1", mode=None)
+                }
+            if index < 3:
+                compute = self._scheduler_node(f"gap{index}", object())
+                nodes.append(compute)
+                runtimes[compute] = float(gaps[index])
+        timeline = self._timeline(nodes, runtimes)
+        delays, times = self._reference_interleavings(order, gaps, same_group)
+        self.assertEqual(
+            timeline.delays, {events[name]: value for name, value in delays.items()}
+        )
+        for name, expected in times.items():
+            self.assertEqual(timeline.wait_times[events[name]], expected)
+            self.assertEqual(timeline.collective_times[events[name.lower()]], expected)
+
+    @staticmethod
+    def _reference_interleavings(order, gaps, same_group):
+        # Tick both communication queues concurrently, then block at each wait.
+        queues = {"a": [], "b": []}
+        remaining, issued, completed, delays, times = {}, {}, {}, {}, {}
+        now = 0
+
+        def tick(duration):
+            nonlocal now
+            for _ in range(duration):
+                now += 1
+                for queue in queues.values():
+                    if queue:
+                        name = queue[0]
+                        remaining[name] -= 1
+                        if remaining[name] == 0:
+                            completed[name] = now
+                            queue.pop(0)
+
+        for index, event in enumerate(order):
+            name = event.lower()
+            queue = queues["a" if same_group else name]
+            if event.islower():
+                delays[name] = float(sum(remaining[item] for item in queue))
+                remaining[name] = 4 if name == "a" else 7
+                issued[name] = now
+                queue.append(name)
+            else:
+                arrival = now
+                while name not in completed:
+                    tick(1)
+                times[event] = (
+                    float(completed[name] - issued[name]),
+                    float(arrival - issued[name]),
+                )
+            if index < 3:
+                tick(gaps[index])
+        return delays, times
+
+    def _run_pass(
+        self, nodes, runtimes, *, sink, use_runtime=True, limit=None, real_runtime=False
+    ):
+        memory = (
+            0,
+            dict.fromkeys(nodes, (0, 0)),
+            {node: types.SimpleNamespace(size_alloc=0, size_free=0) for node in nodes},
+            {},
+            {},
+            {},
+        )
+        settings = {
+            "sink_iterative_use_runtime_estimations": use_runtime,
+            "reorder_iterative_use_runtime_estimations": use_runtime,
+            "sink_iterative_extra_comm_comp_overlap": 0.0,
+            "reorder_iterative_extra_comm_comp_overlap": 0.0,
+            "sink_waits_iterative_swap_with_collectives": True,
+            "sink_waits_iterative_unsafe_collectives_reorder": False,
+            "reorder_iterative_unsafe_collectives_reorder": True,
+            "reorder_iterative_debug_limit_to_reorder": limit,
+            "sink_waits_iterative_debug_limit_to_sink": None,
+            "reorder_iterative_debug_memory_recompute": False,
+            "reorder_sink_verbose_logging": False,
+        }
+        patches = {
+            "V": types.SimpleNamespace(
+                graph=types.SimpleNamespace(graph_inputs={}, get_output_names=list)
+            ),
+            "_initialize_memory_tracking": mock.Mock(return_value=memory),
+            "estimate_op_runtime": mock.Mock(side_effect=runtimes.__getitem__),
+            "_op_runtime_estimate_mult": mock.Mock(return_value=1.0),
+        }
+        if real_runtime:
+            del patches["estimate_op_runtime"]
+        suffix = "_sink_waits" if sink else ""
+        patches[f"_find_buffers_with_changed_last_use{suffix}"] = mock.Mock(
+            return_value={}
+        )
+        peak_helper = (
+            "_calculate_potential_peak_memory_sink_waits"
+            if sink
+            else "_calculate_potential_peak_memory_reorder"
+        )
+        patches[peak_helper] = mock.Mock(return_value=(0, {}, {}) if sink else (0, {}))
+        patches[
+            f"_update_memory_tracking_after_swap_{'sink_waits' if sink else 'reorder'}"
+        ] = mock.Mock()
+        run_pass = (
+            comms._sink_waits_iterative_internal
+            if sink
+            else comms._reorder_communication_preserving_peak_memory_internal
+        )
+        with comms.config_comms.patch(settings), mock.patch.multiple(comms, **patches):
+            return run_pass(nodes)
+
+    @parametrize("use_runtime", [False, True])
+    def test_sink_wait_multi_hop_refreshes_queue_delays(self, use_runtime):
+        a = self._collective("a", [mock.sentinel.input, "strategy", "pg0"])
+        b = self._collective("b", [mock.sentinel.input, "strategy", "pg0"])
+        wa = self._scheduler_node("wa", object.__new__(ir._WaitKernel), ["a"])
+        wb = self._scheduler_node("wb", object.__new__(ir._WaitKernel), ["b"])
+        prelude = self._scheduler_node("prelude", object())
+        consumer = self._scheduler_node("consumer", object(), ["wa"])
+        extra = self._scheduler_node("extra", object())
+        nodes = [a, prelude, wa, consumer, b, extra, wb]
+        runtimes = dict(zip(nodes, [19.0, 10.0, 0.0, 5.0, 1.0, 5.0, 0.0]))
+        with mock.patch.object(
+            comms, "_collective_queue_timeline", wraps=comms._collective_queue_timeline
+        ) as timeline:
+            result, stats = self._run_pass(
+                nodes, runtimes, sink=True, use_runtime=use_runtime
+            )
+        tail = [wa, consumer, wb] if use_runtime else [wb, wa, consumer]
+        self.assertEqual(result, [a, prelude, b, extra, *tail])
+        self.assertEqual(stats[wa].moves, 2 if use_runtime else 3)
+        if not use_runtime:
+            timeline.assert_not_called()
+
+    def test_sink_does_not_charge_compute_outside_overlap(self):
+        j = self._collective("j", [mock.sentinel.input, "strategy", "pg0"])
+        i = self._collective("i", [mock.sentinel.input, "strategy", "pg0"])
+        x = self._scheduler_node("x", object())
+        wi = self._scheduler_node("wi", object.__new__(ir._WaitKernel), ["i"])
+        compute = self._scheduler_node("compute", object(), ["wi"])
+        wj = self._scheduler_node("wj", object.__new__(ir._WaitKernel), ["j"])
+        nodes = [j, x, i, wi, compute, wj]
+        result, _ = self._run_pass(
+            nodes, dict(zip(nodes, [10.0, 15.0, 1.0, 0.0, 5.0, 0.0])), sink=True
+        )
+        self.assertEqual(result, [j, x, i, wj, wi, compute])
+
+    @parametrize("queued_successor", [False, True])
+    def test_reorder_hidden_collective_only_helps_queued_successor(
+        self, queued_successor
+    ):
+        prelude = self._scheduler_node("prelude", object())
+        a = self._collective("a", [mock.sentinel.input, "strategy", "pg0"])
+        b = self._collective("b", [mock.sentinel.input, "strategy", "pg0"])
+        compute = self._scheduler_node("compute", object())
+        wa = self._scheduler_node("wa", object.__new__(ir._WaitKernel), ["a"])
+        wb = self._scheduler_node("wb", object.__new__(ir._WaitKernel), ["b"])
+        nodes = (
+            [prelude, a, b, compute, wa, wb]
+            if queued_successor
+            else [prelude, a, compute, wa]
+        )
+        runtimes = {prelude: 10.0, a: 10.0, b: 15.0, compute: 11.0, wa: 0.0, wb: 0.0}
+        timeline = self._timeline(nodes, runtimes)
+        self.assertEqual(timeline.idle[a], 10.0 if queued_successor else 0.0)
+        result, stats = self._run_pass(nodes, runtimes, sink=False, limit=1)
+        self.assertEqual(
+            result, [a, prelude, b, compute, wa, wb] if queued_successor else nodes
+        )
+        self.assertEqual(stats[a].moves, 1 if queued_successor else 0)
+
+    @parametrize("same_group", [False, True])
+    def test_grouped_collective_queueing(self, same_group):
+        a = self._collective("a", [mock.sentinel.input, "strategy", "pg0"])
+        b = self._collective(
+            "b", [mock.sentinel.input, "strategy", "pg0" if same_group else "pg1"]
+        )
+        compute = self._scheduler_node("compute", object())
+        group = self._group([a, self._group([compute, b])])
+        wa = self._scheduler_node("wa", object.__new__(ir._WaitKernel), ["a"])
+        wb = self._scheduler_node("wb", object.__new__(ir._WaitKernel), ["b"])
+        runtimes = {a: 10.0, b: 4.0, compute: 2.0, group: 16.0, wa: 0.0, wb: 0.0}
+        timeline = self._timeline([group, wa, wb], runtimes)
+        self.assertEqual(timeline.delays[group], 8.0 if same_group else 0.0)
+        self.assertEqual(timeline.wait_times[wa], (10.0, 2.0))
+        self.assertEqual(
+            timeline.wait_times[wb], (12.0, 8.0) if same_group else (4.0, 8.0)
+        )
+        self.assertEqual(timeline.idle[group], 0.0)
+
+    def test_group_internal_queue_does_not_trigger_hoisting(self):
+        first = self._scheduler_node("first", object())
+        second = self._scheduler_node("second", object())
+        a = self._collective("a", [mock.sentinel.input, "strategy", "pg0"])
+        b = self._collective("b", [mock.sentinel.input, "strategy", "pg0"])
+        group = self._group([a, b])
+        compute = self._scheduler_node("compute", object())
+        wa = self._scheduler_node("wa", object.__new__(ir._WaitKernel), ["a"])
+        wb = self._scheduler_node("wb", object.__new__(ir._WaitKernel), ["b"])
+        nodes = [first, second, group, compute, wa, wb]
+        runtimes = {
+            first: 10.0,
+            second: 10.0,
+            a: 1.0,
+            b: 1.0,
+            group: 2.0,
+            compute: 50.0,
+            wa: 0.0,
+            wb: 0.0,
+        }
+        timeline = self._timeline(nodes, runtimes)
+        self.assertEqual(timeline.idle[group], 0.0)
+        result, stats = self._run_pass(nodes, runtimes, sink=False)
+        self.assertEqual(result, nodes)
+        self.assertEqual(stats[group].moves, 0)
+
+    def test_reorder_crosses_neutral_cross_group_collective(self):
+        prelude = self._scheduler_node("prelude", object())
+        a = self._collective("a", [mock.sentinel.input, "strategy", "pg0"])
+        b = self._collective("b", [mock.sentinel.input, "strategy", "pg1"])
+        wa = self._scheduler_node("wa", object.__new__(ir._WaitKernel), ["a"])
+        wb = self._scheduler_node("wb", object.__new__(ir._WaitKernel), ["b"])
+        tail = self._scheduler_node("tail", object())
+        nodes = [prelude, a, b, wb, tail, wa]
+        runtimes = dict(zip(nodes, [50.0, 10.0, 30.0, 0.0, 20.0, 0.0]))
+        result, stats = self._run_pass(nodes, runtimes, sink=False)
+        self.assertEqual(result, [b, prelude, a, wb, tail, wa])
+        self.assertEqual(stats[b].moves, 2)
+        self.assertEqual(stats[b].final_exposed, -20.0)
+
+    @parametrize("boundary_kind", ["wait", "multi_output", "zero_compute"])
+    def test_reorder_crosses_neutral_boundary_to_reach_compute(self, boundary_kind):
+        a = self._collective("a", [mock.sentinel.input, "strategy", "pg0"])
+        prelude = self._scheduler_node("prelude", object())
+        b = self._collective("b", [mock.sentinel.input, "strategy", "pg1"])
+        wa = self._scheduler_node("wa", object.__new__(ir._WaitKernel), ["a"])
+        wb = self._scheduler_node("wb", object.__new__(ir._WaitKernel), ["b"])
+        if boundary_kind == "wait":
+            boundary = wa
+            nodes = [a, prelude, boundary, b, wb]
+        else:
+            kernel = (
+                object.__new__(ir.MultiOutput)
+                if boundary_kind == "multi_output"
+                else object()
+            )
+            boundary = self._scheduler_node(
+                "boundary", kernel, ["a"] if boundary_kind == "multi_output" else []
+            )
+            if boundary_kind == "multi_output":
+                wa.unmet_dependencies = {StarDep("boundary", mode=None)}
+            nodes = [a, prelude, boundary, b, wb, wa]
+        runtimes = {a: 10.0, prelude: 50.0, boundary: 0.0, b: 30.0, wa: 0.0, wb: 0.0}
+        result, stats = self._run_pass(nodes, runtimes, sink=False)
+        self.assertEqual(
+            result,
+            [a, b, prelude, boundary, wb]
+            if boundary_kind == "wait"
+            else [a, b, prelude, boundary, wb, wa],
+        )
+        self.assertEqual(stats[b].moves, 2)
+        self.assertEqual(stats[b].final_exposed, -20.0)
+
+    def test_reorder_does_not_hoist_a_queued_collective_without_gain(self):
+        a = self._collective("a", [mock.sentinel.input, "strategy", "pg0"])
+        compute = self._scheduler_node("compute", object())
+        b = self._collective("b", [mock.sentinel.input, "strategy", "pg0"])
+        wa = self._scheduler_node("wa", object.__new__(ir._WaitKernel), ["a"])
+        wb = self._scheduler_node("wb", object.__new__(ir._WaitKernel), ["b"])
+        nodes = [a, compute, b, wa, wb]
+        result, stats = self._run_pass(
+            nodes, dict(zip(nodes, [20.0, 5.0, 2.0, 0.0, 0.0])), sink=False
+        )
+        self.assertEqual(result, nodes)
+        self.assertEqual(stats[b].moves, 0)
+        self.assertTrue(
+            stats[b].limiting_factor.startswith("no queue-aware overlap improvement")
+        )
+
+    @parametrize("candidate_runtime", [1.0, 20.0])
+    def test_reorder_cross_group_candidate_exposure(self, candidate_runtime):
+        candidate = self._collective("a", [mock.sentinel.input, "strategy", "pg0"])
+        producer = self._scheduler_node("producer", object())
+        current = self._collective("b", [mock.sentinel.input, "strategy", "pg1"])
+        current.unmet_dependencies = {StarDep("producer", mode=None)}
+        wa = self._scheduler_node("wa", object.__new__(ir._WaitKernel), ["a"])
+        wb = self._scheduler_node("wb", object.__new__(ir._WaitKernel), ["b"])
+        compute = self._scheduler_node("compute", object())
+        nodes = [candidate, producer, current, compute, wa, wb]
+        runtimes = dict(zip(nodes, [candidate_runtime, 5.0, 20.0, 10.0, 0.0, 0.0]))
+        result, stats = self._run_pass(nodes, runtimes, sink=False)
+        if candidate_runtime == 1.0:
+            self.assertEqual(result, [producer, current, candidate, compute, wa, wb])
+            self.assertEqual(stats[current].moves, 1)
+        else:
+            self.assertEqual(result, nodes)
+            self.assertEqual(stats[current].moves, 0)
+            self.assertEqual(
+                stats[current].limiting_factor,
+                "candidate collective exposure increases with a: 5.0 -> 10.0",
+            )
+
+    def test_aligned_group_leaves_make_identical_reorder_decisions(self):
+        a = self._collective("a", [mock.sentinel.input, "strategy", "pg0"])
+        filler = self._scheduler_node("filler", object())
+        group = self._group([a, self._group([filler], temporary=True)])
+        producer = self._scheduler_node("producer", object())
+        b = self._collective("b", [mock.sentinel.input, "strategy", "pg1"])
+        b.unmet_dependencies = {StarDep("producer", mode=None)}
+        wa = self._scheduler_node("wa", object.__new__(ir._WaitKernel), ["a"])
+        wb = self._scheduler_node("wb", object.__new__(ir._WaitKernel), ["b"])
+        nodes = [group, producer, b, wa, wb]
+        leaves = [a, filler, producer, b, wa, wb]
+        estimates = [[1.0, 20.0, 5.0, 20.0, 0.0, 0.0], [20.0, 2.0, 7.0, 30.0, 0.0, 0.0]]
+        expected = [1.0, 2.0, 5.0, 20.0, 0.0, 0.0]
+        orders = []
+        for rank, local in enumerate(estimates):
+            for leaf in leaves:
+                leaf.override_estimated_runtime = None
+            estimator = mock.Mock(side_effect=dict(zip(leaves, local)).__getitem__)
+
+            def gather(output, payload, pg):
+                signature, values = payload
+                self.assertEqual(values, local)
+                output[:] = [(signature, peer_values) for peer_values in estimates]
+                output[rank] = payload
+
+            with (
+                mock.patch("torch.distributed.get_world_size", return_value=2),
+                mock.patch("torch.distributed.distributed_c10d._get_default_group"),
+                mock.patch("torch.distributed.all_gather_object", side_effect=gather),
+                comms.config.patch(estimate_op_runtime=estimator),
+            ):
+                self.assertTrue(
+                    comms.align_runtime_estimations_across_all_distributed_ranks(nodes)
+                )
+                self.assertEqual(estimator.call_count, len(leaves))
+                self.assertEqual(
+                    [leaf.override_estimated_runtime for leaf in leaves], expected
+                )
+                estimator.side_effect = AssertionError(
+                    "aligned runtimes must not be re-estimated"
+                )
+                self.assertEqual(comms.estimate_op_runtime(group), 3.0)
+                with comms.config_comms.patch(
+                    {
+                        "reorder_sink_runtime_estimations_comm_mult": 2.0,
+                        "reorder_sink_runtime_estimations_non_comm_mult": 3.0,
+                    }
+                ):
+                    runtimes = comms._collective_runtime_estimations(nodes)
+                self.assertEqual(runtimes[a], 2.0)
+                self.assertEqual(runtimes[filler], 6.0)
+                self.assertEqual(runtimes[group], 8.0)
+                result, _ = self._run_pass(
+                    nodes, runtimes, sink=False, real_runtime=True
+                )
+                orders.append(result)
+        self.assertEqual(orders[0], orders[1])
+        self.assertEqual(orders[0], [producer, b, group, wa, wb])
+
+    @parametrize("mismatch", ["order", "grouping", "leaf_count"])
+    def test_runtime_alignment_rejects_different_leaf_schedules(self, mismatch):
+        a = self._scheduler_node("a", object())
+        b = self._scheduler_node("b", object())
+        a.get_estimated_runtime.return_value = 1.0
+        b.get_estimated_runtime.return_value = 2.0
+
+        def gather(output, payload, pg):
+            signature, values = payload
+            other = list(signature)
+            if mismatch == "order":
+                other.reverse()
+            elif mismatch == "grouping":
+                other[1] = (0, "b")
+            else:
+                other.pop()
+                values = values[:-1]
+            output[:] = [payload, (other, values)]
+
+        with (
+            mock.patch("torch.distributed.get_world_size", return_value=2),
+            mock.patch("torch.distributed.distributed_c10d._get_default_group"),
+            mock.patch("torch.distributed.all_gather_object", side_effect=gather),
+            comms.config.patch(estimate_op_runtime="default"),
+        ):
+            self.assertFalse(
+                comms.align_runtime_estimations_across_all_distributed_ranks([a, b])
+            )
+
+    def test_reorder_handles_grouped_sync_collective_candidate(self):
+        sync = self._collective("sync", [mock.sentinel.input, "strategy", "pg0"])
+        sync.node.python_kernel_name = "torch.ops._dtensor.shard_dim_alltoall.default"
+        group = self._group([sync])
+        a = self._collective("a", [mock.sentinel.input, "strategy", "pg1"])
+        compute = self._scheduler_node("compute", object())
+        wa = self._scheduler_node("wa", object.__new__(ir._WaitKernel), ["a"])
+        nodes = [group, a, compute, wa]
+        runtimes = {group: 5.0, sync: 5.0, a: 20.0, compute: 1.0, wa: 0.0}
+        result, _ = self._run_pass(nodes, runtimes, sink=False)
+        self.assertEqual(result, [a, group, compute, wa])
+
+    def test_reorder_preserves_same_group_fifo(self):
+        a = self._collective("a", [mock.sentinel.input, "strategy", "pg0"])
+        producer = self._scheduler_node("producer", object())
+        b = self._collective("b", [mock.sentinel.input, "strategy", "pg0"])
+        b.unmet_dependencies = {StarDep("producer", mode=None)}
+        compute = self._scheduler_node("compute", object())
+        wa = self._scheduler_node("wa", object.__new__(ir._WaitKernel), ["a"])
+        wb = self._scheduler_node("wb", object.__new__(ir._WaitKernel), ["b"])
+        nodes = [a, producer, b, compute, wa, wb]
+        result, stats = self._run_pass(
+            nodes, dict(zip(nodes, [1.0, 5.0, 20.0, 10.0, 0.0, 0.0])), sink=False
+        )
+        self.assertEqual(result, nodes)
+        self.assertEqual(
+            stats[b].limiting_factor, "same process-group FIFO ordering with a"
         )
 
 

@@ -1087,6 +1087,44 @@ In-place version of :meth:`~Tensor.clamp`
 )
 
 add_docstr_all(
+    "clamp_max",
+    r"""
+clamp_max(max) -> Tensor
+
+See :func:`torch.clamp_max`.
+""",
+)
+
+add_docstr_all(
+    "clamp_max_",
+    r"""
+clamp_max_(max) -> Tensor
+
+In-place version of :meth:`~Tensor.clamp_max`.
+Broadcasting must not change the shape of the tensor being modified.
+""",
+)
+
+add_docstr_all(
+    "clamp_min",
+    r"""
+clamp_min(min) -> Tensor
+
+See :func:`torch.clamp_min`.
+""",
+)
+
+add_docstr_all(
+    "clamp_min_",
+    r"""
+clamp_min_(min) -> Tensor
+
+In-place version of :meth:`~Tensor.clamp_min`.
+Broadcasting must not change the shape of the tensor being modified.
+""",
+)
+
+add_docstr_all(
     "clip",
     r"""
 clip(min=None, max=None) -> Tensor
@@ -2492,7 +2530,7 @@ add_docstr_all(
     r"""
 index_put(indices, values, accumulate=False) -> Tensor
 
-Out-place version of :meth:`~Tensor.index_put_`.
+Out-of-place version of :meth:`~Tensor.index_put_`.
 """,
 )
 
@@ -3040,7 +3078,7 @@ add_docstr_all(
     r"""
 log_normal_(mean=1, std=2, *, generator=None)
 
-Fills :attr:`self` tensor with numbers samples from the log-normal distribution
+Fills :attr:`self` tensor with numbers sampled from the log-normal distribution
 parameterized by the given mean :math:`\mu` and standard deviation
 :math:`\sigma`. Note that :attr:`mean` and :attr:`std` are the mean and
 standard deviation of the underlying normal distribution, and not of the
@@ -3629,7 +3667,7 @@ add_docstr_all(
     r"""
 normal_(mean=0, std=1, *, generator=None) -> Tensor
 
-Fills :attr:`self` tensor with elements samples from the normal distribution
+Fills :attr:`self` tensor with elements sampled from the normal distribution
 parameterized by :attr:`mean` and :attr:`std`.
 """,
 )
@@ -6128,6 +6166,9 @@ must be true:
 
     * ``self.dim()`` must be greater than 0.
     * ``self.stride(-1)`` must be 1.
+    * One of the two element sizes must divide the other (for example, the
+      3-byte ``torch.float6_e2m3fn_x4`` can be viewed as ``torch.uint8`` but
+      not as ``torch.int16``).
 
 Additionally, if the element size of :attr:`dtype` is greater than that of
 ``self.dtype``, the following conditions must be true as well:
