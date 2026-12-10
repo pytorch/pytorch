@@ -23,6 +23,7 @@ from torch._higher_order_ops.utils import (
     HopInstance,
     materialize_as_graph,
     reenter_make_fx,
+    unique_graph_name_with_root,
     validate_subgraph_args_types,
 )
 from torch._ops import HigherOrderOperator
@@ -459,16 +460,9 @@ def while_loop_tracing(
             cond_graph = produce_graph(cond_fn)
             body_graph = produce_graph(body_fn)
 
-        next_name = None
-        i = 0
-        # pyrefly: ignore [bad-assignment]
-        while not next_name:
-            candidate = f"while_loop_cond_graph_{i}"
-            if hasattr(proxy_mode.tracer.root, candidate):
-                i += 1
-            else:
-                next_name = candidate
-        cond_graph_name = next_name
+        i, cond_graph_name = unique_graph_name_with_root(
+            proxy_mode.tracer.root, "while_loop_cond_graph"
+        )
         body_graph_name = f"while_loop_body_graph_{i}"
         if hasattr(proxy_mode.tracer.root, body_graph_name):
             raise AssertionError(
