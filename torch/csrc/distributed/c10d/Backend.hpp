@@ -787,9 +787,10 @@ class TORCH_API Backend : public torch::CustomClassHolder {
   // - registerSegment can run while a CUDA graph is captured (relaxed capture
   //   mode, with the capturing stream current).
   // - registerSegment may run before the backend has a communicator. The
-  //   backend then registers the segment once it creates one, in call order.
-  //   Symmetric registration is collective: every rank registers the same
-  //   segments in the same order.
+  //   backend then registers the segment once it creates one, in call order,
+  //   or raises. Symmetric registration is collective: every rank registers
+  //   the same segments in the same order. Frees are local to the rank, so a
+  //   backend raises rather than defer a symmetric registration.
   // - The pool keeps the backend alive until its last segment is freed, which
   //   can be after shutdown() or abort(); deregisterSegment must still succeed
   //   then.
