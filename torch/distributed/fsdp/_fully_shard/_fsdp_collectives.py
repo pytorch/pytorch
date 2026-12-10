@@ -337,9 +337,10 @@ def _record_grad_output_stream_default(
     device_index: int,
     device_type: int,
 ) -> None:
-    # No-op default. Where free is host-side bookkeeping (e.g. CUDA) the block
-    # stays mapped, so no read-before-free edge is needed. A backend whose free
-    # releases device memory registers its own impl. See foreach_reduce.
+    # No-op default. A backend whose free is a device op that needs a
+    # read-before-free edge registers its own impl. On CUDA, where a free block
+    # can also be released (unmapped), FSDPParamGroup orders the free of
+    # handed-over gradients behind the freeing stream instead (_guard_grad_frees).
     return
 
 
@@ -827,9 +828,9 @@ def foreach_reduce(
                 all_reduce_comm(
                     tensor=reduce_output, group=all_reduce_group, op=all_reduce_op
                 )
-                # Keep refs to the reduce-dtype AR buffer + completion
-                # event so FSDPParamGroup._all_reduce_state can hold them
-                # across layers. This keeps the buffer off the caching
+                # Keep a ref to the reduce-dtype AR buffer so
+                # FSDPParamGroup._all_reduce_state can hold it across
+                # layers. This keeps the buffer off the caching
                 # allocator's free list; otherwise the next layer's
                 # reduce-scatter can reuse the same physical block while
                 # this layer's AR is still in flight, causing cross-layer
