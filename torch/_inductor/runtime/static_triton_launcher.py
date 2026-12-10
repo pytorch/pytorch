@@ -6,7 +6,7 @@ from collections.abc import Callable
 from functools import cached_property
 from typing import Any
 
-from torch.utils._triton import get_triton_version
+from torch.utils._triton import get_triton_version, has_fbtriton
 
 import torch
 from torch.cuda.graphs import register_graph_capture_end_hook
@@ -159,6 +159,10 @@ class StaticallyLaunchedTritonKernel:
         raise NotImplementedError
 
     supports_global_scratch = False
+    # When set, `shared` is allocated statically in the kernel binary, so launches
+    # request no dynamic shared memory. `shared` still holds the full allocation,
+    # which load_kernel checks against the device limit.
+    uses_static_lds = False
 
     @staticmethod
     def supports_launch_pdl(target: Any) -> bool:
@@ -569,7 +573,7 @@ class StaticallyLaunchedTritonKernel:
             grid_y,
             grid_z,
             self.num_warps,
-            self.shared,
+            0 if self.uses_static_lds else self.shared,
             arg_tys,
             args,
             stream,
@@ -597,6 +601,9 @@ class StaticallyLaunchedCudaKernel(StaticallyLaunchedTritonKernel):
         if "hsaco" in kernel.asm:
             # pyrefly: ignore [missing-attribute]
             self.cubin_raw = kernel.asm["hsaco"]
+            # fbTriton 3.9 backports upstream Triton 3.10's static LDS.
+            min_static_lds_version = (3, 9) if has_fbtriton() else (3, 10)
+            self.uses_static_lds = get_triton_version() >= min_static_lds_version
 
         # pyrefly: ignore [missing-attribute]
         elif "cubin" in kernel.asm:

@@ -377,7 +377,8 @@ class FSDPModule:
         Reshards the module's parameters and registers the sharded parameters
         to the module. This method is *not* recursive. By default, this frees
         the unsharded parameter storage; call :meth:`set_keep_unsharded_storage`
-        to preserve it.
+        to preserve it. A parameter-major all-gather output is the comm's memory,
+        so FSDP calls ``AllGather.release_output`` on it instead of freeing it.
         """
         state = self._get_fsdp_state()
         for fsdp_param_group in state._fsdp_param_groups:
@@ -389,7 +390,9 @@ class FSDPModule:
         Keeping the storage preserves its data pointers across reshard and
         unshard, which is useful for CUDA graph capture, at the cost of higher
         memory usage. By default, FSDP frees the unsharded parameter storage
-        when resharding.
+        when resharding, or calls ``AllGather.release_output`` on a
+        parameter-major all-gather output; keeping the storage skips that call,
+        but CUDA graph capture is not supported yet for such groups.
 
         Args:
             keep (bool): Whether to keep the unsharded parameter storage after
@@ -408,8 +411,9 @@ class FSDPModule:
 
     def unshard(self, async_op: bool = False) -> UnshardHandle | None:
         """
-        Unshards the module's parameters by allocating memory and all-gathering
-        the parameters. This method is *not* recursive. The unshard follows the
+        Unshards the module's parameters by allocating memory, or reusing a
+        parameter-major all-gather output, and all-gathering the parameters.
+        This method is *not* recursive. The unshard follows the
         :class:`MixedPrecisionPolicy`, so it will all-gather following
         ``param_dtype`` if set.
 
@@ -782,7 +786,12 @@ class FSDPModule:
         """
         Overrides the default ``all_gather`` communication behavior,
         to have better control over the communication and memory usage.
-        See `Comm` and `ReduceScatter` for details.
+        See `Comm` and `ReduceScatter` for details. A comm that sets
+        ``AllGather.supports_parameter_major_output`` gets parameter-major calls
+        for a group only if set before the lazy initialization (the first forward
+        or an explicit :meth:`unshard`) that precedes the group's first
+        all-gather, and rank-major calls otherwise; it must not be replaced once
+        the unsharded parameters view its output.
 
         Args:
             comm (AllGather): Custom all-gather communication.
@@ -1201,6 +1210,37 @@ class FSDPModule:
                 state = module._get_fsdp_state()
                 for fsdp_param_group in state._fsdp_param_groups:
                     fsdp_param_group.unshard_async_op = unshard_in_current_stream
+
+    def get_all_gather_copy_in_stream(self) -> torch.Stream:
+        """
+        Returns the stream FSDP issues its all-gather copy-ins on. A copy-in
+        copies the parameter shards into the all-gather input; under
+        :class:`CPUOffloadPolicy`, it first copies them host-to-device.
+
+        Waiting on this stream orders work after the copy-ins issued so far.
+        For example, FSDP issues the previous module's prefetch in each
+        pre-backward hook, so other host-to-device copies issued after that
+        hook can wait on this stream to load after FSDP's parameter shards
+        instead of sharing the bandwidth with them.
+
+        FSDP uses this stream for its pre-forward and pre-backward unshards
+        and their prefetches. With :meth:`set_unshard_in_current_stream`, or
+        with a single rank, those copy-ins run on the current stream instead,
+        and this stream carries none of them.
+
+        The stream is shared by the FSDP modules under one root, and created
+        at lazy initialization, in the root module's first forward.
+
+        Raises:
+            RuntimeError: If called before lazy initialization.
+        """
+        state = self._get_fsdp_state()
+        if state._is_root is None:
+            raise RuntimeError(
+                "The all-gather copy-in stream is created at lazy initialization. "
+                "Call this after the root FSDP module's first forward."
+            )
+        return state._comm_ctx.all_gather_copy_in_stream
 
     def _set_unshard_async_op(self, async_op: bool):
         """

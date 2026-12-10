@@ -11,6 +11,7 @@ In particular, the following analyses are provided:
 
 import contextlib
 import itertools
+from collections.abc import Sequence
 from typing import Any
 
 import torch
@@ -20,10 +21,26 @@ from torch._C._dynamo.guards import (
     compute_overlapping_tensor_groups,
     compute_overlapping_tensors,
 )
+from torch._dynamo.source import (
+    ConstantSource,
+    GlobalSource,
+    is_from_global_source,
+    is_from_local_source,
+)
+from torch._environment import is_fbcode
 from torch._functorch._aot_autograd.schemas import PlainTensorMeta
-from torch._guards import StorageOverlapPartition
+from torch._guards import ChainedSource, Source, StorageOverlap, StorageOverlapPartition
+from torch._prims_common import compute_required_storage_length
+from torch._subclasses.fake_tensor import unset_fake_temporarily
 from torch._subclasses.functional_tensor import FunctionalTensor
-from torch.fx.experimental.symbolic_shapes import is_concrete_int
+from torch.fx.experimental.symbolic_shapes import (
+    guarding_hint_or_throw,
+    GuardOnDataDependentSymNode,
+    has_free_unbacked_symbols,
+    is_concrete_int,
+    is_nested_int,
+)
+from torch.multiprocessing.reductions import StorageWeakRef
 
 from .collect_metadata_analysis import coerce_tangent_and_suggest_memory_format
 from .descriptors import AOTInput, InputMutationAOTOutput, TangentAOTInput
@@ -33,6 +50,7 @@ from .schemas import (
     GraphSignature,
     InputAliasInfo,
     MemoryFormatMeta,
+    MutationType,
     OutputAliasInfo,
     OutputType,
     ViewAndMutationMeta,
@@ -49,15 +67,51 @@ zip = strict_zip
 INPUT_ALIAS_TYPES = (OutputType.alias_of_input, OutputType.is_input)
 
 
-def _maybe_suppress_shape_guards() -> contextlib.AbstractContextManager[None]:
+def _use_storage_overlap_partition_guard() -> bool:
+    """
+    Killswitch for the StorageOverlapPartition guard. When off, only aliased
+    mutated inputs under dynamic shapes are guarded, with the older
+    StorageOverlap guard, and static-shape graphs get no overlap guard.
+    """
+    from torch._utils_internal import justknobs_check
+
+    return justknobs_check(
+        "pytorch/compiler:aot_autograd_storage_overlap_partition_guard"
+    )
+
+
+def _is_symbolic(tensors: list[Tensor]) -> bool:
+    return any(
+        isinstance(x, torch.SymInt)
+        for t in tensors
+        for x in (*t.shape, *t.stride(), t.storage_offset())
+    )
+
+
+def _prepare_overlap_analysis(
+    aot_config: AOTConfig, tensors: list[Tensor], symbolic: bool
+) -> tuple[list[Tensor], bool, contextlib.AbstractContextManager[None]]:
+    """
+    The tensors and symbolic flag to run the overlap analysis with, and the
+    context to run it in. Shape guards are suppressed only when Dynamo sources
+    are available, and then if any tensor is symbolic, the tensors are
+    replaced by their hinted layouts where possible (see _hinted_views).
+    """
     tracing_context = torch._guards.TracingContext.try_get()
-    if tracing_context is not None:
-        if tracing_context.fake_mode is None:
-            raise AssertionError("tracing_context.fake_mode must not be None")
-        shape_env = tracing_context.fake_mode.shape_env
-        if shape_env is not None:
-            return shape_env.suppress_guards()
-    return contextlib.nullcontext()
+    if tracing_context is None:
+        return tensors, symbolic, contextlib.nullcontext()
+    if tracing_context.fake_mode is None:
+        raise AssertionError("tracing_context.fake_mode must not be None")
+    if not aot_config.aot_autograd_arg_pos_to_source:
+        return tensors, symbolic, contextlib.nullcontext()
+    shape_env = tracing_context.fake_mode.shape_env
+    if shape_env is None:
+        return tensors, symbolic, contextlib.nullcontext()
+    if symbolic:
+        hinted = _hinted_views(tensors)
+        if hinted is not None:
+            tensors, symbolic = hinted, False
+    return tensors, symbolic, shape_env.suppress_guards()
 
 
 def remove_dupe_metadata(
@@ -123,6 +177,7 @@ def remove_dupe_metadata(
                 requires_grad=o.requires_grad,
                 requires_grad_for_backward=o.requires_grad_for_backward,
                 view_meta_sequence=o.view_meta_sequence,
+                replay_under_no_grad=o.replay_under_no_grad,
             )
             for o in m.output_info
         ],
@@ -195,9 +250,16 @@ def create_synthetic_base_metadata(
             else m.input_info[outer_indices[0]].mutates_metadata
         )
         requires_grad = any(m.input_info[x].requires_grad for x in outer_indices)
-        mutations_under_no_grad_or_inference_mode = all(
-            m.input_info[x].mutations_under_no_grad_or_inference_mode
-            for x in outer_indices
+        mutations_under_no_grad_or_inference_mode = (
+            all(
+                m.input_info[x].mutations_under_no_grad_or_inference_mode
+                for x in outer_indices
+                if m.input_info[x].mutates_data
+            )
+            if len(outer_indices) > 1
+            else m.input_info[
+                outer_indices[0]
+            ].mutations_under_no_grad_or_inference_mode
         )
 
         mutation_inductor_storage_resize = all(
@@ -291,7 +353,15 @@ def create_synthetic_base_metadata(
                 requires_grad=o.requires_grad,
                 requires_grad_for_backward=o.requires_grad_for_backward,
                 view_meta_sequence=o.view_meta_sequence,
+                replay_under_no_grad=o.replay_under_no_grad,
             )
+        )
+
+    def is_out_graph_data_mutating_grad_input(info) -> bool:
+        return (
+            info.mutation_type == MutationType.MUTATED_OUT_GRAPH
+            and info.mutates_data
+            and info.requires_grad
         )
 
     inner_mutated_tangents_and_memory_formats = [
@@ -301,7 +371,7 @@ def create_synthetic_base_metadata(
             TangentAOTInput(InputMutationAOTOutput(x_desc)),
         )
         for inner_idx, (x, x_desc) in enumerate(zip(inner_args, inner_args_desc))
-        if input_infos[inner_idx].mutates_data and input_infos[inner_idx].requires_grad
+        if is_out_graph_data_mutating_grad_input(input_infos[inner_idx])
     ]
     inner_mutated_tangents = [
         x[0][0] for x in inner_mutated_tangents_and_memory_formats
@@ -314,13 +384,21 @@ def create_synthetic_base_metadata(
     ]
 
     output_info = existing_output_infos + input_metadata_output_info
-    # Regenerate traced tangents to include mutated inputs including synthetic bases
+
+    num_outer_mutated_tangents = len(
+        [info for info in m.input_info if is_out_graph_data_mutating_grad_input(info)]
+    )
+
+    # The leading entries of ``m.traced_tangents`` are the tangents of the
+    # outer inputs that are MUTATED_OUT_GRAPH, mutate data, and require grad.
+    # The synthetic base contributes one inner tangent, so slice the original
+    # tangents by the outer count rather than the inner count.
     traced_tangents = (
-        inner_mutated_tangents + m.traced_tangents[len(inner_mutated_tangents) :]
+        inner_mutated_tangents + m.traced_tangents[num_outer_mutated_tangents:]
     )
     traced_tangents_descs = (
         inner_mutated_tangents_descs
-        + m.traced_tangents_descs[len(inner_mutated_tangents) :]
+        + m.traced_tangents_descs[num_outer_mutated_tangents:]
     )
     if m.subclass_tangent_meta is None:
         raise AssertionError("m.subclass_tangent_meta must not be None")
@@ -328,7 +406,7 @@ def create_synthetic_base_metadata(
         # pyrefly: ignore[bad-argument-type]
         PlainTensorMeta(0, memory_format=x)
         for x in inner_mutated_tangents_memory_formats
-    ] + m.subclass_tangent_meta[len(inner_mutated_tangents) :]
+    ] + m.subclass_tangent_meta[num_outer_mutated_tangents:]
 
     return (
         ViewAndMutationMeta(
@@ -347,37 +425,68 @@ def create_synthetic_base_metadata(
     )
 
 
+def _hinted_views(tensors: list[Tensor]) -> list[Tensor] | None:
+    """
+    Meta tensors with the hinted layout of each tensor, sharing a
+    storage exactly when the originals do, or None if a size, stride or offset
+    is unbacked or a nested int.
+
+    With shape guards suppressed, every symbolic comparison in the overlap
+    analysis that ShapeEnv can't decide statically evaluates to its value at
+    the hints, and the ones it can decide hold at the hints too. So for backed
+    symbols, running the static analysis on these gives the same answer
+    without a ShapeEnv round trip per pair of tensors.
+    """
+    layouts = []
+    extents: dict[StorageWeakRef, int] = {}
+    for t in tensors:
+        sizes, strides, offset = t.shape, t.stride(), t.storage_offset()
+        symbols = (*sizes, *strides, offset)
+        if has_free_unbacked_symbols(symbols) or any(map(is_nested_int, symbols)):
+            return None
+        sizes = [guarding_hint_or_throw(x) for x in sizes]
+        strides = [guarding_hint_or_throw(x) for x in strides]
+        offset = guarding_hint_or_throw(offset)
+        storage = StorageWeakRef(t.untyped_storage())
+        # Zero for an empty view, however large its other dims.
+        length = compute_required_storage_length(sizes, strides, offset)
+        extents[storage] = max(extents.get(storage, 0), length * t.element_size())
+        layouts.append((storage, sizes, strides, offset))
+
+    # Plain meta tensors: the analysis only reads metadata, and this runs under
+    # the compile's fake mode, which may disallow meta FakeTensors.
+    with unset_fake_temporarily():
+        bases = {
+            # Rounded up so that view(dtype) works for every dtype.
+            storage: torch.empty(-(-n // 16) * 16, dtype=torch.uint8, device="meta")
+            for storage, n in extents.items()
+        }
+        # The same tensor passed twice must stay one tensor: the analysis treats
+        # repeated empty tensors as overlapping by identity.
+        views: dict[int, Tensor] = {}
+        for t, (storage, sizes, strides, offset) in zip(tensors, layouts):
+            if id(t) not in views:
+                base = bases[storage].view(t.dtype)
+                views[id(t)] = base.as_strided(sizes, strides, offset)
+    return [views[id(t)] for t in tensors]
+
+
 def compute_overlapping_inputs(
-    aot_config: AOTConfig, fwd_inputs: list[Any], aliased_input_indices: list[int]
+    aot_config: AOTConfig,
+    fwd_inputs: list[Any],
+    aliased_input_indices: list[int],
+    *,
+    use_partition_guard: bool,
 ) -> set[int]:
     num_aliases = len(aliased_input_indices)
+    aliased_fwd_inputs = [fwd_inputs[i] for i in aliased_input_indices]
+    symbolic = _is_symbolic(aliased_fwd_inputs)
 
-    shape_env = None
-    maybe_suppress_guards = contextlib.nullcontext
-    tracing_context = torch._guards.TracingContext.try_get()
-
-    if tracing_context is not None:
-        if tracing_context.fake_mode is None:
-            raise AssertionError("tracing_context.fake_mode must not be None")
-        shape_env = tracing_context.fake_mode.shape_env
-
-        # Check whether we can actually get the dynamo sources from within AOTAutograd.
-        if aot_config.aot_autograd_arg_pos_to_source and shape_env is not None:
-            maybe_suppress_guards = shape_env.suppress_guards  # type: ignore[assignment]
-
-    # Check whether there are any symbolic values being used. This controls the
-    # overlap computation path.
-    symbolic = any(
-        isinstance(x, torch.SymInt)
-        for i in aliased_input_indices
-        for x in [
-            *fwd_inputs[i].shape,
-            *fwd_inputs[i].stride(),
-            fwd_inputs[i].storage_offset(),
-        ]
-    )
-
-    if torch._inductor.config.is_fbcode():
+    # This killswitch guards against the cost of symbolic pair checks, which
+    # the hint path below removes for backed symbols with Dynamo sources. It
+    # still keys on the original inputs, so those compiles keep falling back as
+    # before: this is deliberate, to keep behavior unchanged.
+    if is_fbcode():
         if symbolic and num_aliases > 400:
             from torch._subclasses.fake_tensor import (
                 UnsupportedMutationAliasingException,
@@ -392,70 +501,149 @@ def compute_overlapping_inputs(
             ):
                 raise UnsupportedMutationAliasingException(msg)
 
-    with maybe_suppress_guards():
-        aliased_fwd_inputs = [fwd_inputs[i] for i in aliased_input_indices]
+    tensors, analysis_symbolic, suppress_guards = _prepare_overlap_analysis(
+        aot_config, aliased_fwd_inputs, symbolic
+    )
+    with suppress_guards:
         actual_aliased_indices = {
             aliased_input_indices[i]
-            for i in compute_overlapping_tensors(aliased_fwd_inputs, symbolic=symbolic)
+            for i in compute_overlapping_tensors(tensors, symbolic=analysis_symbolic)
         }
+
+    tracing_context = torch._guards.TracingContext.try_get()
+    # Add the StorageOverlap AOTAutograd guard only if we are actually keeping track of
+    # dynamo sources inside AOTAutograd.
+    if (
+        not use_partition_guard
+        and tracing_context is not None
+        # Make sure dynamic shapes is currently being used. This is whether the
+        # original inputs are symbolic, not analysis_symbolic.
+        and symbolic
+        # We check that we have more than 1 aliased tensor, which should be true at
+        # this point, anyway.
+        and num_aliases > 1
+        and aot_config.aot_autograd_arg_pos_to_source
+    ):
+        no_overlap_indices = list(set(aliased_input_indices) - actual_aliased_indices)
+
+        overlapping_sources = [
+            aot_config.aot_autograd_arg_pos_to_source[i] for i in actual_aliased_indices
+        ]
+        non_overlapping_sources = [
+            aot_config.aot_autograd_arg_pos_to_source[i] for i in no_overlap_indices
+        ]
+
+        tracing_context.guards_context.aotautograd_guards.append(
+            StorageOverlap(overlapping_sources, non_overlapping_sources)
+        )
 
     return actual_aliased_indices
 
 
 def _storage_overlap_partition(
-    tensors: list[Tensor],
+    aot_config: AOTConfig, tensors: list[Tensor]
 ) -> tuple[tuple[int, ...], ...]:
-    symbolic = any(tensor._has_symbolic_sizes_strides for tensor in tensors)
-    with _maybe_suppress_shape_guards():
+    tensors, symbolic, suppress_guards = _prepare_overlap_analysis(
+        aot_config, tensors, _is_symbolic(tensors)
+    )
+    with suppress_guards:
         return tuple(
             tuple(group)
             for group in compute_overlapping_tensor_groups(tensors, symbolic=symbolic)
         )
 
 
+def _constant_to_global(s: Source) -> Source:
+    return GlobalSource(s.source_name) if isinstance(s, ConstantSource) else s
+
+
+def _guardable_source(s: Source) -> Source:
+    # Dynamo installs assume_constant_result values as frame globals under their
+    # ConstantSource name, so guard on them through G. Clone only those sources:
+    # cloning rebuilds every link of the chain.
+    base = s.get_base() if isinstance(s, ChainedSource) else s
+    return s.clone(_constant_to_global) if isinstance(base, ConstantSource) else s
+
+
+def _shared_storage_groups(tensors: list[Tensor]) -> tuple[tuple[int, ...], ...]:
+    by_storage: dict[StorageWeakRef, list[int]] = {}
+    for i, t in enumerate(tensors):
+        by_storage.setdefault(StorageWeakRef(t.untyped_storage()), []).append(i)
+    return tuple(tuple(g) for g in by_storage.values() if len(g) > 1)
+
+
+def storage_overlap_partition_for_cache_key(
+    aot_config: AOTConfig, inputs: Sequence[Any]
+) -> tuple[tuple[tuple[int, ...], ...], tuple[tuple[int, ...], ...] | None]:
+    """
+    The storage groups and overlap partition the guard checks, but over every
+    tensor input, so the indices differ from the guard's. The partition is None
+    when unbacked sizes make it undecidable.
+    """
+    tensors = [x for x in inputs if isinstance(x, Tensor)]
+    storage_groups = _shared_storage_groups(tensors)
+    if not storage_groups:
+        return (), ()
+    try:
+        return storage_groups, _storage_overlap_partition(aot_config, tensors)
+    except GuardOnDataDependentSymNode:
+        # The trace only depends on the overlap within a storage that a mutated
+        # input is in, which fails to compile with unbacked sizes, so no cached
+        # graph depends on it.
+        return storage_groups, None
+
+
 def add_input_mutation_storage_overlap_partition_guard(
     aot_config: AOTConfig,
     fwd_inputs: list[Any],
-    input_info: list[InputAliasInfo],
 ) -> None:
-    if not any(info.mutates_data for info in input_info):
-        return
-
+    """
+    Guards that the storage groups and storage-overlap partition of the tensor
+    inputs match the ones seen at compile time. Only tensor inputs with a local
+    or global Dynamo source are covered, deduplicated by source. Callers must
+    only call this for graphs that mutate input data; the guard is emitted on
+    both the trace path and on AOTAutogradCache hits.
+    """
     tracing_context = torch._guards.TracingContext.try_get()
     if tracing_context is None:
         return
 
-    if not aot_config.aot_autograd_arg_pos_to_source:
+    arg_sources = aot_config.aot_autograd_arg_pos_to_source
+    # AOTDedupeWrapper drops duplicated inputs but not their sources, so the
+    # positions no longer line up. Such graphs get no overlap guard at all:
+    # compute_overlapping_inputs skips StorageOverlap when this guard is on.
+    if not arg_sources or len(arg_sources) != len(fwd_inputs):
         return
 
-    sources = aot_config.aot_autograd_arg_pos_to_source
+    sources = [None if s is None else _guardable_source(s) for s in arg_sources]
     tensor_indices: list[int] = []
-    seen_sources: set[Any] = set()
+    selected_sources: list[Source] = []
+    seen_sources: set[Source] = set()
     for i, inpt in enumerate(fwd_inputs):
         source = sources[i]
-        if not isinstance(inpt, Tensor) or source is None or source in seen_sources:
+        if (
+            not isinstance(inpt, Tensor)
+            or source is None
+            or source in seen_sources
+            # Guards only see the frame's locals and globals, not values Dynamo
+            # creates, such as nn.Parameter(x) built in the frame or
+            # random.random() results.
+            or not (is_from_local_source(source) or is_from_global_source(source))
+        ):
             continue
         tensor_indices.append(i)
+        selected_sources.append(source)
         seen_sources.add(source)
     if len(tensor_indices) <= 1:
         return
-
-    mutated_tensor_indices = [i for i in tensor_indices if input_info[i].mutates_data]
-    if not mutated_tensor_indices:
-        return
-
     selected_inputs = [fwd_inputs[i] for i in tensor_indices]
-    selected_sources = []
-    for i in tensor_indices:
-        source = sources[i]
-        if source is None:
-            raise AssertionError("expected source for tensor index")
-        selected_sources.append(source)
+    storage_groups = _shared_storage_groups(selected_inputs)
+    partition: tuple[tuple[int, ...], ...] = ()
+    # Only views of one storage can overlap.
+    if storage_groups:
+        partition = _storage_overlap_partition(aot_config, selected_inputs)
     tracing_context.guards_context.aotautograd_guards.append(
-        StorageOverlapPartition(
-            selected_sources,
-            _storage_overlap_partition(selected_inputs),
-        )
+        StorageOverlapPartition(selected_sources, partition, storage_groups)
     )
 
 

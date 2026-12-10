@@ -17,6 +17,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -543,15 +544,18 @@ void ProcessGroupNCCL::enqueueWork(
   if (getGraphCaptureMode()) {
     auto capture_info = c10::cuda::captureInfoMayInitCtx(stream);
     if (capture_info.status == c10::cuda::CaptureStatus::Active) {
-      std::lock_guard<std::mutex> lock(graph_capture_work_mutex_);
-
-      // Check if this is the first work object for this graph
-      bool is_first_work = graph_capture_work_refs_[capture_info.id].empty();
-
-      graph_capture_work_refs_[capture_info.id].push_back(work->state_);
+      bool is_first_work = false;
+      {
+        std::lock_guard<std::mutex> lock(graph_capture_work_mutex_);
+        auto& graph_work_refs = graph_capture_work_refs_[capture_info.id];
+        is_first_work = graph_work_refs.empty();
+        graph_work_refs.push_back(work->state_);
+      }
 
       // If this is the first work object for this graph, set up automatic
-      // cleanup
+      // cleanup. Do not hold graph_capture_work_mutex_ here: HIP runs
+      // graphCleanupCallback while holding a runtime lock that the user object
+      // APIs called by retainGraphUserObject also take.
       if (is_first_work) {
         c10::cuda::retainGraphUserObject(
             capture_info.graph,
@@ -665,6 +669,56 @@ void ProcessGroupNCCL::attachMemoryHook() {
 
 void ProcessGroupNCCL::detachMemoryHook() {
   NCCLCachingAllocatorHook::getInstance().deregisterComm(this);
+  // The hook dropped the registrations it made. After an abort, NCCL freed the
+  // rest with the communicator.
+  std::lock_guard<std::mutex> lock(memory_registration_mutex_);
+  if (nccl_comm_ != nullptr) {
+    for (const auto& [addr, handle] : memoryRegistrationHandles_) {
+      if (handle.winHandle != nullptr) {
+        NCCL_CHECK_IGNORE(
+            nccl_api_,
+            nccl_api_->commWindowDeregister(nccl_comm_, handle.winHandle),
+            "ncclCommWindowDeregister failed for segment");
+      }
+      NCCL_CHECK_IGNORE(
+          nccl_api_,
+          nccl_api_->commDeregister(nccl_comm_, handle.regHandle),
+          "ncclCommDeregister failed for segment");
+    }
+  }
+  memoryRegistrationHandles_.clear();
+}
+
+void ProcessGroupNCCL::abortCommAndDetachMemory(
+    std::chrono::milliseconds timeout,
+    std::string_view operation,
+    bool ignoreErrors) {
+  try {
+    std::lock_guard<std::mutex> lock(memory_registration_mutex_);
+    abortCommLocked(timeout);
+  } catch (const std::exception& e) {
+    detachMemoryHook();
+    if (!ignoreErrors) {
+      throw;
+    }
+    TC_LOG(ERROR, this) << operation << ": " << e.what();
+    return;
+  }
+  detachMemoryHook();
+}
+
+void ProcessGroupNCCL::abortCommLocked(std::chrono::milliseconds timeout) {
+  if (nccl_comm_ == nullptr) {
+    return;
+  }
+  retireComm();
+  auto comm = std::exchange(nccl_comm_, nullptr);
+  waitForNcclCompletion(
+      *nccl_api_,
+      comm,
+      nccl_api_->commAbort(comm),
+      timeout,
+      "NCCL Abort failed");
 }
 
 void ProcessGroupNCCL::registerAddressLocked(void* addr, size_t len) {
@@ -684,10 +738,10 @@ void ProcessGroupNCCL::register_address(
     void* addr,
     size_t len,
     const std::optional<c10::MempoolId_t>& pool) {
+  std::lock_guard<std::mutex> lock(memory_registration_mutex_);
   if (nccl_comm_ == nullptr) {
     return;
   }
-  std::lock_guard<std::mutex> lock(memory_registration_mutex_);
   TORCH_CHECK(
       !memoryRegistrationHandles_.count(addr),
       "Memory already registered with NCCL");
@@ -724,10 +778,10 @@ void ProcessGroupNCCL::register_address(
 void ProcessGroupNCCL::deregister_address(
     void* addr,
     bool from_allocator_hook) {
+  std::lock_guard<std::mutex> lock(memory_registration_mutex_);
   if (nccl_comm_ == nullptr) {
     return;
   }
-  std::lock_guard<std::mutex> lock(memory_registration_mutex_);
   auto it = memoryRegistrationHandles_.find(addr);
   if (it == memoryRegistrationHandles_.end()) {
     return;
@@ -779,6 +833,9 @@ ProcessGroupNCCL::RegistrationMap::iterator ProcessGroupNCCL::
 std::pair<ncclWindow_t, size_t> ProcessGroupNCCL::lookupSegmentWindow(
     const void* ptr) {
   std::lock_guard<std::mutex> lock(memory_registration_mutex_);
+  if (nccl_comm_ == nullptr) {
+    return {nullptr, 0};
+  }
   auto it = findContainingRegistrationLocked(ptr);
   if (it == memoryRegistrationHandles_.end() ||
       it->second.winHandle == nullptr) {
@@ -790,10 +847,10 @@ std::pair<ncclWindow_t, size_t> ProcessGroupNCCL::lookupSegmentWindow(
 }
 
 ncclResult_t ProcessGroupNCCL::ensureSegmentWindow(const void* ptr) {
+  std::lock_guard<std::mutex> lock(memory_registration_mutex_);
   if (nccl_comm_ == nullptr) {
     return ncclInvalidUsage;
   }
-  std::lock_guard<std::mutex> lock(memory_registration_mutex_);
   auto it = findContainingRegistrationLocked(ptr);
   if (it == memoryRegistrationHandles_.end()) {
     return ncclInvalidArgument;
