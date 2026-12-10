@@ -151,13 +151,10 @@ class CUDAAllocator : public DeviceAllocator {
       c10::DeviceIndex device,
       MempoolId_t mempool_id,
       std::function<bool(cudaStream_t)> filter) = 0;
-  // beginAllocateToPool with no_grow: the pool doesn't grow. An allocation
-  // routed to it that finds no free block in it goes where it would without
-  // this scope, to the pool of the next enclosing scope that routes it, else
-  // to the default pool. Not allowed for a pool with a custom allocator;
-  // allocating on a capturing stream in such a scope raises.
-  // A separate method, not a new argument of the one above, so that existing
-  // allocator subclasses keep compiling.
+  // beginAllocateToPool with no_grow: an allocation that finds no free block
+  // in the pool falls back to the enclosing scope's pool, or to the default
+  // pool. A separate method, not a new argument of the one above, so that
+  // existing allocator subclasses keep compiling.
   virtual void beginAllocateToPoolNoGrow(
       c10::DeviceIndex /*device*/,
       MempoolId_t /*mempool_id*/,
