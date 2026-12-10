@@ -224,6 +224,18 @@ class CUDAAllocator : public DeviceAllocator {
         " does not yet support setNoSplit. "
         "If you need it, please file an issue describing your use case.");
   }
+  // Returns the bytes of the pool's free blocks, after waiting for the uses on
+  // other streams (recordStream) of its blocks freed while still in use.
+  virtual size_t getPoolFreeBytes(
+      c10::DeviceIndex device,
+      MempoolId_t mempool_id) {
+    TORCH_CHECK(
+        false,
+        name(),
+        " does not yet support getPoolFreeBytes. "
+        "If you need it, please file an issue describing your use case.");
+    return 0;
+  }
 
   // returns true if the allocated blocks are equal to expected live allocations
   virtual bool checkPoolLiveAllocations(
@@ -590,6 +602,11 @@ inline void setUseOnOOM(
 }
 inline void setNoSplit(c10::DeviceIndex device, MempoolId_t mempool_id) {
   get()->setNoSplit(device, mempool_id);
+}
+inline size_t getPoolFreeBytes(
+    c10::DeviceIndex device,
+    MempoolId_t mempool_id) {
+  return get()->getPoolFreeBytes(device, mempool_id);
 }
 inline int getPoolUseCount(c10::DeviceIndex device, MempoolId_t mempool_id) {
   return get()->getPoolUseCount(device, mempool_id);
