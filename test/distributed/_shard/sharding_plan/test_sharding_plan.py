@@ -53,6 +53,14 @@ class ChunkAllShardingPlanner(ShardingPlanner):
 class TestShardingPlan(ShardedTensorTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
 
+    def setUp(self):
+        # CPU has no per-rank device index, so placements such as "cpu:2" cannot
+        # match the local shard's device ("cpu"). Keep the CPU variant in the
+        # test discovery and skip it explicitly.
+        if getattr(self, "device_type", None) == "cpu":
+            self.skipTest("sharding plan tests need per-rank accelerator devices")
+        super().setUp()
+
     @with_comms(init_rpc=False)
     @skip_if_lt_x_gpu(TEST_GPU_NUM)
     def test_sharding_plan_errors(self, device):
@@ -166,7 +174,6 @@ class TestShardingPlan(ShardedTensorTestBase):
 instantiate_device_type_tests(
     TestShardingPlan,
     globals(),
-    except_for=["cpu"],
     allow_xpu=True,
 )
 
