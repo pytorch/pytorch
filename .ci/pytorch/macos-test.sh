@@ -5,6 +5,12 @@ set -x
 # shellcheck source=./macos-common.sh
 source "$(dirname "${BASH_SOURCE[0]}")/macos-common.sh"
 
+# Long-running threadgroups make macOS abort MPS command buffers with
+# kIOGPUCommandBufferCallbackErrorImpactingInteractivity when the driver cannot
+# save the compute context in time; this Apple driver variable relaxes that timeout.
+# It must be set before the Metal device is created.
+export AGX_RELAX_CDM_CTXSTORE_TIMEOUT=1
+
 # Test that OpenMP is enabled
 pushd test
 if [[ ! $(python -c "import torch; print(int(torch.backends.openmp.is_available()))") == "1" ]]; then
