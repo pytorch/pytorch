@@ -1,4 +1,7 @@
+#include <ATen/cpu/Utils.h>
+#include <ATen/native/CPUBlas.h>
 #include <c10/core/Device.h>
+#include <c10/core/InferenceMode.h>
 #include <c10/core/Stream.h>
 #include <c10/util/Exception.h>
 #include <torch/csrc/inductor/aoti_runtime/utils.h>
@@ -20,6 +23,47 @@
 #include <torch/csrc/shim_conversion_utils.h>
 #include <torch/csrc/shim_exception_state.h>
 #include <torch/csrc/stable/c/shim.h>
+
+#include <cstring>
+#include <iomanip>
+#include <type_traits>
+
+// The stable conversion currently uses c10::SymInt's data_ word directly.
+// A representation change requires translation while preserving the stable ABI.
+static_assert(
+    sizeof(c10::SymInt) == sizeof(StableIValue) &&
+        alignof(c10::SymInt) == alignof(int64_t) &&
+        std::is_standard_layout_v<c10::SymInt>,
+    "Update the stable SymInt conversion when c10::SymInt's layout changes");
+static_assert(c10::SymInt::min_representable_int() == -(INT64_C(1) << 62));
+
+// Transfers value's owned reference into the encoded word.
+static int64_t symint_to_word(c10::SymInt value) {
+  int64_t word;
+  std::memcpy(&word, &value, sizeof(word));
+  if (value.is_heap_allocated()) {
+    std::move(value).release();
+  }
+  return word;
+}
+
+static void check_target_version(
+    uint64_t extension_build_version,
+    uint64_t extension_target_version) {
+  TORCH_CHECK(
+      extension_target_version != 0 &&
+          extension_target_version <= extension_build_version,
+      "extension_target_version must be <= extension_build_version and nonzero",
+      " (target=0x",
+      std::hex,
+      std::setfill('0'),
+      std::setw(16),
+      extension_target_version,
+      ", build=0x",
+      std::setw(16),
+      extension_build_version,
+      ")");
+}
 
 AOTITorchError torch_new_list_reserve_size(size_t size, StableListHandle* ret) {
   auto list_ptr = std::make_unique<std::vector<StableIValue>>();
@@ -77,7 +121,8 @@ torch_delete_list(StableListHandle list_handle) {
 static StableIValue from_ivalue(
     const c10::TypePtr& type,
     const c10::IValue& ivalue,
-    uint64_t extension_build_version) {
+    uint64_t extension_build_version,
+    uint64_t extension_target_version) {
   switch (type->kind()) {
     case c10::TypeKind::TensorType: {
       AtenTensorHandle ath = torch::aot_inductor::new_tensor_handle(
@@ -148,8 +193,11 @@ static StableIValue from_ivalue(
         return torch::stable::detail::_from(
             std::nullopt, extension_build_version);
       }
-      const StableIValue value =
-          from_ivalue(inner_type, ivalue, extension_build_version);
+      const StableIValue value = from_ivalue(
+          inner_type,
+          ivalue,
+          extension_build_version,
+          extension_target_version);
       StableIValue* sivp = nullptr;
       TORCH_ERROR_CODE_CHECK(torch_new_stable_ivalue(&sivp));
       *sivp = value;
@@ -161,8 +209,11 @@ static StableIValue from_ivalue(
       auto stableivalue_list = std::make_unique<std::vector<StableIValue>>();
       stableivalue_list->reserve(ivalue_list.size());
       for (const auto& elem : ivalue_list) {
-        stableivalue_list->emplace_back(
-            from_ivalue(inner_type, elem, extension_build_version));
+        stableivalue_list->emplace_back(from_ivalue(
+            inner_type,
+            elem,
+            extension_build_version,
+            extension_target_version));
       }
       return torch::stable::detail::_from(
           list_pointer_to_list_handle(stableivalue_list.release()),
@@ -173,8 +224,14 @@ static StableIValue from_ivalue(
           ivalue.toStringRef(), extension_build_version);
     }
     case c10::TypeKind::SymIntType: {
-      // Treat SymInt as Int for StableIValue <-> IValue conversion
-      return from_ivalue(c10::IntType::get(), ivalue, extension_build_version);
+      if (extension_target_version < TORCH_VERSION_2_16_0) {
+        return torch::stable::detail::_from(
+            ivalue.toInt(), extension_build_version);
+      }
+      // List elements can alias a native caller's storage; acquire a reference
+      // rather than consuming the borrowed IValue.
+      return torch::stable::detail::_from(
+          symint_to_word(ivalue.toSymInt()), extension_build_version);
     }
     default: {
       TORCH_CHECK(
@@ -188,7 +245,8 @@ static StableIValue from_ivalue(
 static c10::IValue to_ivalue(
     const c10::TypePtr& type,
     const StableIValue stable_ivalue,
-    uint64_t extension_build_version) {
+    uint64_t extension_build_version,
+    uint64_t extension_target_version) {
   switch (type->kind()) {
     case c10::TypeKind::TensorType: {
       // unique_ptr frees the owning handle; we move the Tensor into the IValue
@@ -274,7 +332,8 @@ static c10::IValue to_ivalue(
       }
       StableIValue* sivp = torch::stable::detail::_to<StableIValue*>(
           stable_ivalue, extension_build_version);
-      auto ival = to_ivalue(inner_type, *sivp, extension_build_version);
+      auto ival = to_ivalue(
+          inner_type, *sivp, extension_build_version, extension_target_version);
       TORCH_ERROR_CODE_CHECK(torch_delete_stable_ivalue(sivp));
       return ival;
     }
@@ -287,8 +346,11 @@ static c10::IValue to_ivalue(
       auto ivalue_list = c10::impl::GenericList(inner_type);
       ivalue_list.reserve(stableivalue_list->size());
       for (const auto& elem : *stableivalue_list) {
-        ivalue_list.emplace_back(
-            to_ivalue(inner_type, elem, extension_build_version));
+        ivalue_list.emplace_back(to_ivalue(
+            inner_type,
+            elem,
+            extension_build_version,
+            extension_target_version));
       }
       TORCH_ERROR_CODE_CHECK(torch_delete_list(list_handle));
       return ivalue_list;
@@ -298,9 +360,14 @@ static c10::IValue to_ivalue(
           stable_ivalue, extension_build_version));
     }
     case c10::TypeKind::SymIntType: {
-      // Treat SymInt as Int for StableIValue <-> IValue conversion
-      return to_ivalue(
-          c10::IntType::get(), stable_ivalue, extension_build_version);
+      auto word = torch::stable::detail::_to<int64_t>(
+          stable_ivalue, extension_build_version);
+      if (extension_target_version < TORCH_VERSION_2_16_0) {
+        // Numeric input, not an owning word. IValue's toSymInt uses the
+        // checked constructor, including for integers below -2^62.
+        return c10::IValue(word);
+      }
+      return c10::IValue(c10::SymInt(c10::SymInt::UNCHECKED, word));
     }
     default: {
       TORCH_CHECK(
@@ -315,8 +382,11 @@ class StableIValueBoxedKernel : public c10::OperatorKernel {
  public:
   StableIValueBoxedKernel(
       void (*fn)(StableIValue*, uint64_t, uint64_t),
-      uint64_t extension_build_version)
-      : fn_(fn), extension_build_version_(extension_build_version) {}
+      uint64_t extension_build_version,
+      uint64_t extension_target_version)
+      : fn_(fn),
+        extension_build_version_(extension_build_version),
+        extension_target_version_(extension_target_version) {}
 
   void operator()(
       const c10::OperatorHandle& op,
@@ -334,7 +404,10 @@ class StableIValueBoxedKernel : public c10::OperatorKernel {
       const c10::TypePtr& arg_type =
           schema.arguments()[ministack_idx].real_type();
       ministack[ministack_idx] = from_ivalue(
-          arg_type, torch::jit::pop(stack), extension_build_version_);
+          arg_type,
+          torch::jit::pop(stack),
+          extension_build_version_,
+          extension_target_version_);
     }
 
     // boxed function is going to take a stack of StableIValues, cast them to
@@ -346,13 +419,20 @@ class StableIValueBoxedKernel : public c10::OperatorKernel {
     for (const auto idx : c10::irange(num_returns)) {
       const c10::TypePtr& ret_type = schema.returns()[idx].real_type();
       torch::jit::push(
-          stack, to_ivalue(ret_type, ministack[idx], extension_build_version_));
+          stack,
+          to_ivalue(
+              ret_type,
+              ministack[idx],
+              extension_build_version_,
+              extension_target_version_));
     }
   }
 
  private:
   void (*fn_)(StableIValue*, uint64_t, uint64_t);
   uint64_t extension_build_version_;
+  // Zero denotes an original API without explicit target metadata.
+  uint64_t extension_target_version_;
 };
 
 AOTI_TORCH_EXPORT AOTITorchError aoti_torch_library_impl(
@@ -363,7 +443,8 @@ AOTI_TORCH_EXPORT AOTITorchError aoti_torch_library_impl(
     reinterpret_cast<torch::Library*>(self)->impl(
         name,
         torch::CppFunction::makeFromBoxedFunctor(
-            std::make_unique<StableIValueBoxedKernel>(fn, TORCH_ABI_VERSION)));
+            std::make_unique<StableIValueBoxedKernel>(
+                fn, TORCH_ABI_VERSION, 0)));
   });
 }
 
@@ -392,43 +473,23 @@ AOTI_TORCH_EXPORT AOTITorchError torch_library_impl(
         name,
         torch::CppFunction::makeFromBoxedFunctor(
             std::make_unique<StableIValueBoxedKernel>(
-                fn, extension_build_version)));
+                fn, extension_build_version, 0)));
   });
 }
 
-AOTITorchError aoti_torch_call_dispatcher(
-    const char* opName,
-    const char* overloadName,
-    StableIValue* stack) {
+AOTI_TORCH_EXPORT AOTITorchError torch_library_impl_v2(
+    TorchLibraryHandle self,
+    const char* name,
+    void (*fn)(StableIValue*, uint64_t, uint64_t),
+    uint64_t extension_build_version,
+    uint64_t extension_target_version) {
   AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
-    const auto op =
-        c10::Dispatcher::singleton().findSchemaOrThrow(opName, overloadName);
-    const auto& schema = op.schema();
-    const auto num_returns = schema.returns().size();
-    const auto num_arguments = schema.arguments().size();
-
-    torch::jit::Stack ivalue_stack;
-    // we will only need max(num_args, num_returns)
-    ivalue_stack.reserve(std::max(num_arguments, num_returns));
-
-    // convert StableIValue stack to c10::IValue stack
-    for (const auto idx : c10::irange(num_arguments)) {
-      auto stable_ivalue = stack[idx];
-      auto arg_type = schema.arguments()[idx].real_type();
-      torch::jit::push(
-          ivalue_stack, to_ivalue(arg_type, stable_ivalue, TORCH_ABI_VERSION));
-    }
-
-    op.callBoxed(ivalue_stack);
-
-    // there should then be num_returns IValues on the stack, which
-    // we will convert to StableIValue and repopulate user input stack
-    for (const auto idx : c10::irange(num_returns)) {
-      const auto stack_idx = num_returns - idx - 1;
-      const c10::TypePtr& ret_type = schema.returns()[idx].real_type();
-      stack[stack_idx] = from_ivalue(
-          ret_type, torch::jit::pop(ivalue_stack), TORCH_ABI_VERSION);
-    }
+    check_target_version(extension_build_version, extension_target_version);
+    reinterpret_cast<torch::Library*>(self)->impl(
+        name,
+        torch::CppFunction::makeFromBoxedFunctor(
+            std::make_unique<StableIValueBoxedKernel>(
+                fn, extension_build_version, extension_target_version)));
   });
 }
 
@@ -436,8 +497,8 @@ AOTITorchError aoti_torch_call_dispatcher(
 // SchemaAdapterRegistry contains the adapters registered via
 // register_schema_adapter that define how to convert the StableIValue argument
 // stack to an IValue stack when changes are made to the schema of an ATen
-// function. This should only be relevant in the context of calling
-// torch_call_dispatcher.
+// function. Both torch_call_dispatcher and torch_call_dispatcher_v2 use these
+// schema adapters.
 
 // Currently this only adapts the argument stack.
 // C++ default argument resolution will happen at compile time in the
@@ -454,7 +515,8 @@ namespace {
 using SchemaAdapterFn = std::function<torch::jit::Stack(
     const c10::FunctionSchema& current_schema,
     const StableIValue* extension_stack,
-    uint64_t extension_build_version)>;
+    uint64_t extension_build_version,
+    uint64_t extension_target_version)>;
 
 // Global registry for schema adapters
 class SchemaAdapterRegistry {
@@ -541,6 +603,74 @@ static struct AdapterInitializer {
   }
 } adapter_initializer;
 
+// Original C entrypoints pass 0 for an unknown extension target, preserving
+// their original conversion contract. V2 callers must supply a nonzero target.
+static void call_dispatcher(
+    const char* opName,
+    const char* overloadName,
+    StableIValue* stack,
+    uint64_t extension_build_version,
+    uint64_t extension_target_version,
+    bool use_schema_adapters) {
+  const auto op =
+      c10::Dispatcher::singleton().findSchemaOrThrow(opName, overloadName);
+  const auto& schema = op.schema();
+  const auto num_returns = schema.returns().size();
+  const auto num_arguments = schema.arguments().size();
+
+  torch::jit::Stack ivalue_stack;
+  // Check if we need an adapter for this operation
+  auto adapter = use_schema_adapters
+      ? SchemaAdapterRegistry::instance().get_adapter(
+            opName, extension_build_version)
+      : std::nullopt;
+  if (adapter) {
+    // Use adapter to create IValue stack
+    ivalue_stack = (*adapter)(
+        schema, stack, extension_build_version, extension_target_version);
+  } else {
+    // No adapter needed - convert directly using the current schema.
+    // we will only need max(num_args, num_returns)
+    ivalue_stack.reserve(std::max(num_arguments, num_returns));
+
+    // convert StableIValue stack to c10::IValue stack
+    for (const auto idx : c10::irange(num_arguments)) {
+      auto stable_ivalue = stack[idx];
+      auto arg_type = schema.arguments()[idx].real_type();
+      torch::jit::push(
+          ivalue_stack,
+          to_ivalue(
+              arg_type,
+              stable_ivalue,
+              extension_build_version,
+              extension_target_version));
+    }
+  }
+
+  op.callBoxed(ivalue_stack);
+
+  // there should then be num_returns IValues on the stack, which
+  // we will convert to StableIValue and repopulate user input stack
+  for (const auto idx : c10::irange(num_returns)) {
+    const auto stack_idx = num_returns - idx - 1;
+    const c10::TypePtr& ret_type = schema.returns()[idx].real_type();
+    stack[stack_idx] = from_ivalue(
+        ret_type,
+        torch::jit::pop(ivalue_stack),
+        extension_build_version,
+        extension_target_version);
+  }
+}
+
+AOTITorchError aoti_torch_call_dispatcher(
+    const char* opName,
+    const char* overloadName,
+    StableIValue* stack) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    call_dispatcher(opName, overloadName, stack, TORCH_ABI_VERSION, 0, false);
+  });
+}
+
 AOTI_TORCH_EXPORT AOTITorchError torch_call_dispatcher(
     const char* opName,
     const char* overloadName,
@@ -549,41 +679,26 @@ AOTI_TORCH_EXPORT AOTITorchError torch_call_dispatcher(
     // applying schema adapters
     uint64_t extension_build_version) {
   AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
-    const auto op =
-        c10::Dispatcher::singleton().findSchemaOrThrow(opName, overloadName);
-    const auto& schema = op.schema();
-    const auto num_returns = schema.returns().size();
-    const auto num_arguments = schema.arguments().size();
+    call_dispatcher(
+        opName, overloadName, stack, extension_build_version, 0, true);
+  });
+}
 
-    torch::jit::Stack ivalue_stack;
-    auto& registry = SchemaAdapterRegistry::instance();
-
-    // Check if we need an adapter for this operation
-    if (auto adapter = registry.get_adapter(opName, extension_build_version)) {
-      // Use adapter to create IValue stack
-      ivalue_stack = (*adapter)(schema, stack, extension_build_version);
-    } else {
-      // No adapter needed - implementation matches aoti_torch_call_dispatcher
-      ivalue_stack.reserve(std::max(num_arguments, num_returns));
-      for (const auto idx : c10::irange(num_arguments)) {
-        auto stable_ivalue = stack[idx];
-        auto arg_type = schema.arguments()[idx].real_type();
-        torch::jit::push(
-            ivalue_stack,
-            to_ivalue(arg_type, stable_ivalue, extension_build_version));
-      }
-    }
-
-    op.callBoxed(ivalue_stack);
-
-    // there should then be num_returns IValues on the stack, which
-    // we will convert to StableIValue and repopulate user input stack
-    for (const auto idx : c10::irange(num_returns)) {
-      const auto stack_idx = num_returns - idx - 1;
-      const c10::TypePtr& ret_type = schema.returns()[idx].real_type();
-      stack[stack_idx] = from_ivalue(
-          ret_type, torch::jit::pop(ivalue_stack), extension_build_version);
-    }
+AOTI_TORCH_EXPORT AOTITorchError torch_call_dispatcher_v2(
+    const char* opName,
+    const char* overloadName,
+    StableIValue* stack,
+    uint64_t extension_build_version,
+    uint64_t extension_target_version) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    check_target_version(extension_build_version, extension_target_version);
+    call_dispatcher(
+        opName,
+        overloadName,
+        stack,
+        extension_build_version,
+        extension_target_version,
+        true);
   });
 }
 
@@ -611,6 +726,73 @@ AOTI_TORCH_EXPORT AOTITorchError
 torch_get_num_threads(uint32_t* out_num_threads) {
   AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE(
       { *out_num_threads = static_cast<uint32_t>(at::get_num_threads()); });
+}
+
+static const c10::IValue* find_cpu_capability(const char* key) {
+  // Capture the capability map on the first lookup.
+  static const auto capabilities = at::cpu::get_cpu_capabilities();
+  const auto it = capabilities.find(key);
+  return it == capabilities.end() ? nullptr : &it->second;
+}
+
+AOTI_TORCH_EXPORT AOTITorchError torch_get_cpu_capability_int(
+    const char* key,
+    int64_t* ret_value,
+    bool* ret_key_exists) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    const auto* value = find_cpu_capability(key);
+    if (value) {
+      TORCH_CHECK_TYPE(
+          value->isInt(),
+          "CPU capability '",
+          key,
+          "' has type ",
+          value->tagKind(),
+          ", expected Int");
+      *ret_value = value->toInt();
+    }
+    *ret_key_exists = value != nullptr;
+  });
+}
+
+AOTI_TORCH_EXPORT AOTITorchError torch_get_cpu_capability_string(
+    const char* key,
+    const char** ret_value,
+    bool* ret_key_exists) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    const auto* value = find_cpu_capability(key);
+    if (value) {
+      TORCH_CHECK_TYPE(
+          value->isString(),
+          "CPU capability '",
+          key,
+          "' has type ",
+          value->tagKind(),
+          ", expected String");
+      *ret_value = value->toStringRef().c_str();
+    }
+    *ret_key_exists = value != nullptr;
+  });
+}
+
+AOTI_TORCH_EXPORT AOTITorchError torch_get_cpu_capability_bool(
+    const char* key,
+    bool* ret_value,
+    bool* ret_key_exists) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    const auto* value = find_cpu_capability(key);
+    if (value) {
+      TORCH_CHECK_TYPE(
+          value->isBool(),
+          "CPU capability '",
+          key,
+          "' has type ",
+          value->tagKind(),
+          ", expected Bool");
+      *ret_value = value->toBool();
+    }
+    *ret_key_exists = value != nullptr;
+  });
 }
 
 AOTI_TORCH_EXPORT AOTITorchError
@@ -678,6 +860,53 @@ torch_has_storage(AtenTensorHandle tensor, bool* ret_has_storage) {
         torch::aot_inductor::tensor_handle_to_tensor_pointer(tensor);
     *ret_has_storage = t->has_storage();
   });
+}
+
+AOTI_TORCH_EXPORT AOTITorchError
+torch_is_conj(AtenTensorHandle tensor, bool* ret_is_conj) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    at::Tensor* t =
+        torch::aot_inductor::tensor_handle_to_tensor_pointer(tensor);
+    *ret_is_conj = t->is_conj();
+  });
+}
+
+AOTI_TORCH_EXPORT AOTITorchError
+torch_is_neg(AtenTensorHandle tensor, bool* ret_is_neg) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    at::Tensor* t =
+        torch::aot_inductor::tensor_handle_to_tensor_pointer(tensor);
+    *ret_is_neg = t->is_neg();
+  });
+}
+
+AOTI_TORCH_EXPORT AOTITorchError
+torch_is_inference(AtenTensorHandle tensor, bool* ret_is_inference) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    at::Tensor* t =
+        torch::aot_inductor::tensor_handle_to_tensor_pointer(tensor);
+    *ret_is_inference = t->is_inference();
+  });
+}
+
+AOTI_TORCH_EXPORT AOTITorchError torch_create_inference_mode_guard(
+    bool enabled,
+    InferenceModeGuardHandle* ret_guard) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    *ret_guard = reinterpret_cast<InferenceModeGuardHandle>(
+        new c10::InferenceMode(enabled));
+  });
+}
+
+AOTI_TORCH_EXPORT AOTITorchError
+torch_delete_inference_mode_guard(InferenceModeGuardHandle guard) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE(
+      { delete reinterpret_cast<c10::InferenceMode*>(guard); });
+}
+
+// This reads a thread-local flag and is not expected to throw.
+AOTI_TORCH_EXPORT bool torch_is_inference_mode_enabled() {
+  return c10::InferenceMode::is_enabled();
 }
 
 // Python interop conversions. These are the only stable
@@ -787,6 +1016,219 @@ AOTI_TORCH_EXPORT AOTITorchError torch_device_to_pyobject(
         at::Device(
             static_cast<c10::DeviceType>(device_type),
             static_cast<c10::DeviceIndex>(device_index)));
+  });
+}
+
+AOTI_TORCH_EXPORT AOTITorchError
+torch_layout_from_pyobject(void* py_obj, int32_t* ret_layout) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    TORCH_CHECK(py_obj != nullptr, "py_obj must not be null");
+    TORCH_CHECK(ret_layout != nullptr, "ret_layout must not be null");
+    // The layout code crossing the ABI is the c10::Layout enum value, the same
+    // encoding as aoti_torch_layout_*().
+    *ret_layout = static_cast<int32_t>(
+        torch::detail::getPyObjectConversionImpl().layout_from_pyobject(
+            static_cast<PyObject*>(py_obj)));
+  });
+}
+
+AOTI_TORCH_EXPORT AOTITorchError
+torch_layout_to_pyobject(int32_t layout, void** ret) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    TORCH_CHECK(ret != nullptr, "ret must not be null");
+    TORCH_CHECK(
+        layout >= 0 && layout < static_cast<int32_t>(c10::Layout::NumOptions),
+        "torch_layout_to_pyobject: invalid layout code ",
+        layout);
+    *ret = torch::detail::getPyObjectConversionImpl().layout_to_pyobject(
+        static_cast<c10::Layout>(layout));
+  });
+}
+
+AOTI_TORCH_EXPORT AOTITorchError
+torch_memory_format_from_pyobject(void* py_obj, int32_t* ret_memory_format) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    TORCH_CHECK(py_obj != nullptr, "py_obj must not be null");
+    TORCH_CHECK(
+        ret_memory_format != nullptr, "ret_memory_format must not be null");
+    // The memory format code crossing the ABI is the c10::MemoryFormat enum
+    // value, the same encoding as aoti_torch_memory_format_*().
+    *ret_memory_format = static_cast<int32_t>(
+        torch::detail::getPyObjectConversionImpl().memory_format_from_pyobject(
+            static_cast<PyObject*>(py_obj)));
+  });
+}
+
+AOTI_TORCH_EXPORT AOTITorchError
+torch_memory_format_to_pyobject(int32_t memory_format, void** ret) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    TORCH_CHECK(ret != nullptr, "ret must not be null");
+    TORCH_CHECK(
+        memory_format >= 0 &&
+            memory_format < static_cast<int32_t>(c10::MemoryFormat::NumOptions),
+        "torch_memory_format_to_pyobject: invalid memory format code ",
+        memory_format);
+    *ret = torch::detail::getPyObjectConversionImpl().memory_format_to_pyobject(
+        static_cast<c10::MemoryFormat>(memory_format));
+  });
+}
+
+AOTI_TORCH_EXPORT AOTITorchError
+torch_bool_from_pyobject(void* py_obj, bool* ret) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    TORCH_CHECK(py_obj != nullptr, "py_obj must not be null");
+    TORCH_CHECK(ret != nullptr, "ret must not be null");
+    *ret = torch::detail::getPyObjectConversionImpl().bool_from_pyobject(
+        static_cast<PyObject*>(py_obj));
+  });
+}
+
+AOTI_TORCH_EXPORT AOTITorchError
+torch_bool_to_pyobject(bool value, void** ret) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    TORCH_CHECK(ret != nullptr, "ret must not be null");
+    *ret = torch::detail::getPyObjectConversionImpl().bool_to_pyobject(value);
+  });
+}
+
+AOTI_TORCH_EXPORT AOTITorchError
+torch_int64_from_pyobject(void* py_obj, int64_t* ret) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    TORCH_CHECK(py_obj != nullptr, "py_obj must not be null");
+    TORCH_CHECK(ret != nullptr, "ret must not be null");
+    *ret = torch::detail::getPyObjectConversionImpl().int64_from_pyobject(
+        static_cast<PyObject*>(py_obj));
+  });
+}
+
+AOTI_TORCH_EXPORT AOTITorchError
+torch_int64_to_pyobject(int64_t value, void** ret) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    TORCH_CHECK(ret != nullptr, "ret must not be null");
+    *ret = torch::detail::getPyObjectConversionImpl().int64_to_pyobject(value);
+  });
+}
+
+AOTI_TORCH_EXPORT AOTITorchError
+torch_double_from_pyobject(void* py_obj, double* ret) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    TORCH_CHECK(py_obj != nullptr, "py_obj must not be null");
+    TORCH_CHECK(ret != nullptr, "ret must not be null");
+    *ret = torch::detail::getPyObjectConversionImpl().double_from_pyobject(
+        static_cast<PyObject*>(py_obj));
+  });
+}
+
+AOTI_TORCH_EXPORT AOTITorchError
+torch_double_to_pyobject(double value, void** ret) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    TORCH_CHECK(ret != nullptr, "ret must not be null");
+    *ret = torch::detail::getPyObjectConversionImpl().double_to_pyobject(value);
+  });
+}
+
+AOTI_TORCH_EXPORT AOTITorchError
+torch_string_from_pyobject(void* py_obj, StringHandle* ret) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    TORCH_CHECK(py_obj != nullptr, "py_obj must not be null");
+    TORCH_CHECK(ret != nullptr, "ret must not be null");
+    *ret = reinterpret_cast<StringHandle>(new std::string(
+        torch::detail::getPyObjectConversionImpl().string_from_pyobject(
+            static_cast<PyObject*>(py_obj))));
+  });
+}
+
+AOTI_TORCH_EXPORT AOTITorchError
+torch_string_to_pyobject(const char* data, size_t length, void** ret) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    TORCH_CHECK(
+        data != nullptr || length == 0,
+        "data must not be null unless length is 0");
+    TORCH_CHECK(ret != nullptr, "ret must not be null");
+    *ret = torch::detail::getPyObjectConversionImpl().string_to_pyobject(
+        std::string_view(data, length));
+  });
+}
+
+AOTI_TORCH_EXPORT AOTITorchError
+torch_is_none_pyobject(void* py_obj, bool* ret) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    TORCH_CHECK(py_obj != nullptr, "py_obj must not be null");
+    TORCH_CHECK(ret != nullptr, "ret must not be null");
+    *ret = torch::detail::getPyObjectConversionImpl().is_none_pyobject(
+        static_cast<PyObject*>(py_obj));
+  });
+}
+
+AOTI_TORCH_EXPORT AOTITorchError torch_new_none_pyobject(void** ret) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    TORCH_CHECK(ret != nullptr, "ret must not be null");
+    *ret = torch::detail::getPyObjectConversionImpl().new_none_pyobject();
+  });
+}
+
+AOTI_TORCH_EXPORT AOTITorchError torch_decref_pyobject(void* py_obj) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    TORCH_CHECK(py_obj != nullptr, "py_obj must not be null");
+    torch::detail::getPyObjectConversionImpl().decref_pyobject(
+        static_cast<PyObject*>(py_obj));
+  });
+}
+
+AOTI_TORCH_EXPORT AOTITorchError
+torch_sequence_size_pyobject(void* py_obj, size_t* ret_size) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    TORCH_CHECK(py_obj != nullptr, "py_obj must not be null");
+    TORCH_CHECK(ret_size != nullptr, "ret_size must not be null");
+    *ret_size =
+        torch::detail::getPyObjectConversionImpl().sequence_size_pyobject(
+            static_cast<PyObject*>(py_obj));
+  });
+}
+
+AOTI_TORCH_EXPORT AOTITorchError
+torch_sequence_get_item_pyobject(void* py_obj, size_t index, void** ret) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    TORCH_CHECK(py_obj != nullptr, "py_obj must not be null");
+    TORCH_CHECK(ret != nullptr, "ret must not be null");
+    *ret =
+        torch::detail::getPyObjectConversionImpl().sequence_get_item_pyobject(
+            static_cast<PyObject*>(py_obj), index);
+  });
+}
+
+AOTI_TORCH_EXPORT AOTITorchError
+torch_new_list_pyobject(void* const* items, size_t length, void** ret) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    TORCH_CHECK(
+        items != nullptr || length == 0,
+        "items must not be null unless length is 0");
+    TORCH_CHECK(ret != nullptr, "ret must not be null");
+    *ret = torch::detail::getPyObjectConversionImpl().new_list_pyobject(
+        reinterpret_cast<PyObject* const*>(items), length);
+  });
+}
+
+AOTI_TORCH_EXPORT AOTITorchError
+torch_generator_from_pyobject(void* py_obj, AtenGeneratorHandle* ret) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    TORCH_CHECK(py_obj != nullptr, "py_obj must not be null");
+    TORCH_CHECK(ret != nullptr, "ret must not be null");
+    // Copying the at::Generator shares its GeneratorImpl (RNG state).
+    *ret = torch::aot_inductor::generator_pointer_to_generator_handle(
+        new at::Generator(
+            torch::detail::getPyObjectConversionImpl().generator_from_pyobject(
+                static_cast<PyObject*>(py_obj))));
+  });
+}
+
+AOTI_TORCH_EXPORT AOTITorchError
+torch_generator_to_pyobject(AtenGeneratorHandle generator, void** ret) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    TORCH_CHECK(generator != nullptr, "generator must not be null");
+    TORCH_CHECK(ret != nullptr, "ret must not be null");
+    *ret = torch::detail::getPyObjectConversionImpl().generator_to_pyobject(
+        *torch::aot_inductor::generator_handle_to_generator_pointer(generator));
   });
 }
 
@@ -922,6 +1364,59 @@ AOTITorchError torch_delete_stable_ivalue(StableIValue* value) {
   }
 }
 
+AOTITorchError torch_symint_from_int(int64_t value, int64_t* ret_word) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE(
+      { *ret_word = symint_to_word(c10::SymInt(value)); });
+}
+
+// Turn a borrowed word into a temporary owner before calling into the node.
+static c10::SymInt copy_symint_from_word(int64_t word) {
+  auto value = c10::SymInt(c10::SymInt::UNCHECKED, word);
+  if (value.is_heap_allocated()) {
+    c10::raw::intrusive_ptr::incref(value.toSymNodeImplUnowned());
+  }
+  return value;
+}
+
+AOTITorchError torch_symint_guard_int(
+    int64_t word,
+    const char* file,
+    int64_t line,
+    int64_t* ret_value) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE(
+      { *ret_value = copy_symint_from_word(word).guard_int(file, line); });
+}
+
+AOTITorchError torch_symint_maybe_as_int(
+    int64_t word,
+    int64_t* ret_value,
+    bool* ret_has_value) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    const auto value = copy_symint_from_word(word).maybe_as_int();
+    if (value) {
+      *ret_value = *value;
+    }
+    *ret_has_value = value.has_value();
+  });
+}
+
+AOTITorchError torch_incref_symint(int64_t word) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    auto value = c10::SymInt(c10::SymInt::UNCHECKED, word);
+    if (value.is_heap_allocated()) {
+      c10::raw::intrusive_ptr::incref(std::move(value).release());
+    }
+  });
+}
+
+AOTITorchError torch_decref_symint(int64_t word) {
+  // The local SymInt adopts the word; its destructor releases the owned
+  // reference. Update this shim if the native adoption or destruction behavior
+  // changes.
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE(
+      { auto value = c10::SymInt(c10::SymInt::UNCHECKED, word); });
+}
+
 AOTITorchError torch_stream_native_handle(
     StreamHandle stream,
     void** ret_native_handle) {
@@ -975,4 +1470,161 @@ AOTI_TORCH_EXPORT const char* torch_exception_get_what_without_backtrace() {
 
 AOTI_TORCH_EXPORT bool torch_is_warn_always_enabled() {
   return c10::WarningUtils::get_warnAlways();
+}
+
+AOTI_TORCH_EXPORT int32_t torch_transpose_type_no_transpose() {
+  return static_cast<int32_t>(at::native::TransposeType::NoTranspose);
+}
+
+AOTI_TORCH_EXPORT int32_t torch_transpose_type_transpose() {
+  return static_cast<int32_t>(at::native::TransposeType::Transpose);
+}
+
+AOTI_TORCH_EXPORT int32_t torch_transpose_type_conj_transpose() {
+  return static_cast<int32_t>(at::native::TransposeType::ConjTranspose);
+}
+
+AOTI_TORCH_EXPORT AOTITorchError torch_cpublas_brgemm(
+    int64_t M,
+    int64_t N,
+    int64_t K,
+    int64_t ld_a,
+    int64_t ld_b,
+    int64_t ld_c,
+    int32_t dtype_a,
+    int32_t dtype_b,
+    int32_t dtype_c,
+    bool add_C,
+    const void* A,
+    const void* B,
+    void* C,
+    bool is_vnni) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    const auto a_type = static_cast<c10::ScalarType>(dtype_a);
+    const auto b_type = static_cast<c10::ScalarType>(dtype_b);
+    const auto c_type = static_cast<c10::ScalarType>(dtype_c);
+    const auto call_brgemm = [&](auto* a_ptr, auto* b_ptr, auto* c_ptr) {
+      at::native::cpublas::brgemm(
+          M, N, K, ld_a, ld_b, ld_c, add_C, a_ptr, b_ptr, c_ptr, is_vnni);
+    };
+
+    if (a_type == c10::ScalarType::Half && b_type == c10::ScalarType::Half &&
+        c_type == c10::ScalarType::Float) {
+      call_brgemm(
+          static_cast<const at::Half*>(A),
+          static_cast<const at::Half*>(B),
+          static_cast<float*>(C));
+    } else if (
+        a_type == c10::ScalarType::BFloat16 &&
+        b_type == c10::ScalarType::BFloat16 &&
+        c_type == c10::ScalarType::Float) {
+      call_brgemm(
+          static_cast<const at::BFloat16*>(A),
+          static_cast<const at::BFloat16*>(B),
+          static_cast<float*>(C));
+    } else if (
+        a_type == c10::ScalarType::Float && b_type == c10::ScalarType::Float &&
+        c_type == c10::ScalarType::Float) {
+      call_brgemm(
+          static_cast<const float*>(A),
+          static_cast<const float*>(B),
+          static_cast<float*>(C));
+    } else if (
+        a_type == c10::ScalarType::Byte && b_type == c10::ScalarType::Byte &&
+        c_type == c10::ScalarType::Int) {
+      call_brgemm(
+          static_cast<const unsigned char*>(A),
+          static_cast<const unsigned char*>(B),
+          static_cast<int32_t*>(C));
+    } else if (
+        a_type == c10::ScalarType::Byte && b_type == c10::ScalarType::Char &&
+        c_type == c10::ScalarType::Int) {
+      call_brgemm(
+          static_cast<const unsigned char*>(A),
+          static_cast<const signed char*>(B),
+          static_cast<int32_t*>(C));
+    } else if (
+        a_type == c10::ScalarType::Char && b_type == c10::ScalarType::Char &&
+        c_type == c10::ScalarType::Int) {
+      call_brgemm(
+          static_cast<const signed char*>(A),
+          static_cast<const signed char*>(B),
+          static_cast<int32_t*>(C));
+    } else if (
+        a_type == c10::ScalarType::Float8_e4m3fn &&
+        b_type == c10::ScalarType::Float8_e4m3fn &&
+        c_type == c10::ScalarType::Float) {
+      call_brgemm(
+          static_cast<const at::Float8_e4m3fn*>(A),
+          static_cast<const at::Float8_e4m3fn*>(B),
+          static_cast<float*>(C));
+    } else if (
+        a_type == c10::ScalarType::Float8_e5m2 &&
+        b_type == c10::ScalarType::Float8_e5m2 &&
+        c_type == c10::ScalarType::Float) {
+      call_brgemm(
+          static_cast<const at::Float8_e5m2*>(A),
+          static_cast<const at::Float8_e5m2*>(B),
+          static_cast<float*>(C));
+    } else {
+      TORCH_CHECK(
+          false,
+          "Unsupported cpublas::brgemm dtype combination: ",
+          a_type,
+          ", ",
+          b_type,
+          " -> ",
+          c_type);
+    }
+  });
+}
+
+AOTI_TORCH_EXPORT AOTITorchError torch_cpublas_brgemm_release(bool is_vnni) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE(
+      { at::native::cpublas::brgemm_release(is_vnni); });
+}
+
+AOTI_TORCH_EXPORT AOTITorchError torch_cpublas_gemm_no_downcast_float64(
+    int32_t device_type,
+    int32_t dtype,
+    int32_t transa,
+    int32_t transb,
+    int64_t m,
+    int64_t n,
+    int64_t k,
+    double alpha,
+    const void* a,
+    int64_t lda,
+    const void* b,
+    int64_t ldb,
+    double beta,
+    void* c,
+    int64_t ldc) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    const c10::Scalar alpha_scalar(alpha);
+    const c10::Scalar beta_scalar(beta);
+    at::native::cpublas::gemm_no_downcast_stub(
+        static_cast<c10::DeviceType>(device_type),
+        static_cast<c10::ScalarType>(dtype),
+        static_cast<at::native::TransposeType>(transa),
+        static_cast<at::native::TransposeType>(transb),
+        m,
+        n,
+        k,
+        alpha_scalar,
+        a,
+        lda,
+        b,
+        ldb,
+        beta_scalar,
+        c,
+        ldc);
+  });
+}
+
+AOTI_TORCH_EXPORT AOTITorchError
+torch_cpublas_could_pack(int32_t dtype, bool* ret) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    *ret = at::native::cpublas::could_pack(static_cast<c10::ScalarType>(dtype));
+  });
 }

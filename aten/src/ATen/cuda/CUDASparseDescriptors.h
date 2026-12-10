@@ -213,7 +213,8 @@ class TORCH_CUDA_CPP_API CuSparseSpMatCsrDescriptor
 #endif
 
  private:
-  c10::MaybeOwned<Tensor> values_;
+  // Keep the contiguous copy alive while the cuSPARSE descriptor points into it.
+  Tensor values_;
 };
 
 #if AT_USE_CUSPARSE_GENERIC_SPSV()

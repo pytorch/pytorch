@@ -6,7 +6,7 @@ import functools
 import logging
 from dataclasses import dataclass
 from typing import Any, Literal, NamedTuple, TYPE_CHECKING
-from typing_extensions import TypeVarTuple, Unpack
+from typing_extensions import TypeVarTuple
 
 import torch
 import torch.distributed as dist
@@ -28,7 +28,9 @@ from ._fsdp_collectives import (
     _wait_all_gather,
     AllGather,
     AllGatherResult,
+    AllReduce,
     DefaultAllGather,
+    DefaultAllReduce,
     DefaultReduceScatter,
     foreach_all_gather,
     foreach_all_gather_copy_out,
@@ -81,6 +83,15 @@ class FSDPCommContext:
     all_gather_state: AllGatherState | None = None
     active_gradient_reduction: _GradientReductionState | None = None
 
+    def __init__(self) -> None:
+        # Post-forward order for implicit backward prefetching. Clear via
+        # clear_post_forward_order() so _forward_start_indices stays in sync.
+        self.post_forward_order: list[FSDPParamGroup] = []  # will cause ref cycles
+        # Indices in post_forward_order where each root forward began. Implicit
+        # backward prefetch stops at these boundaries so a microbatch never
+        # prefetches a prior forward's modules.
+        self._forward_start_indices: set[int] = set()
+
     def lazy_init(self, device: torch.device):
         self.device_handle = _get_device_handle(device.type)
         # Setting the all-gather/reduce-scatter streams to be higher priority
@@ -118,8 +129,18 @@ class FSDPCommContext:
         # FSDPState._init_shared_state. It lives here, not per group, because
         # reduce_scatter_states is a single shared list governed by one cap.
         self.reduce_scatter_max_input_buffers: int = 1
-        # Post-forward order for explicit backward prefetching
-        self.post_forward_order: list[FSDPParamGroup] = []  # will cause ref cycles
+        self.clear_post_forward_order()
+
+    def mark_forward_start(self) -> None:
+        """Record the start index of a root forward in ``post_forward_order``."""
+        if not self.post_forward_order:
+            self._forward_start_indices.clear()
+        self._forward_start_indices.add(len(self.post_forward_order))
+
+    def clear_post_forward_order(self) -> None:
+        """Clear ``post_forward_order`` and its recorded forward boundaries."""
+        self.post_forward_order.clear()
+        self._forward_start_indices.clear()
 
     def get_all_gather_streams(
         self, async_op: bool, training_state: TrainingState
@@ -177,8 +198,9 @@ class AllGatherState(NamedTuple):
 
 
 class ReduceScatterState(NamedTuple):
-    reduce_scatter_input: torch.Tensor
-    event: torch.Event | None  # reduce-scatter event
+    # For a single-rank group, the reduce-dtype copies of the gradients
+    reduce_scatter_input: torch.Tensor | list[torch.Tensor]
+    event: torch.Event | None  # last use of the input (see foreach_reduce)
     allocation_stream: torch.Stream  # Owns the input allocation
     param_group: FSDPParamGroup  # Identifies the owning FSDP root
 
@@ -248,6 +270,7 @@ class FSDPParamGroup:
         self._module_to_pre_save_state_dict_hook_handle: _ModuleToHandleDict = {}
         self._module_to_pre_load_state_dict_hook_handle: _ModuleToHandleDict = {}
         self._all_reduce_hook: Callable[[torch.Tensor], None] | None = None
+        self._all_reduce_comm: AllReduce = DefaultAllReduce()
         self._all_gather_comm: AllGather = DefaultAllGather()
         self._all_gather_output = torch.empty(0, device=self.device)
         self._reduce_scatter_comm: ReduceScatter = DefaultReduceScatter()
@@ -516,12 +539,24 @@ class FSDPParamGroup:
             # directly initialize unsharded parameters from sharded parameters
 
             for fsdp_param in self.fsdp_params:
-                all_gather_inputs = fsdp_param.all_gather_inputs
+                local_tensor = fsdp_param._sharded_local_tensor
+                # The copy below casts a plain shard, which saves a cast kernel
+                if (
+                    fsdp_param.sharded_state == ShardedState.SHARDED
+                    and fsdp_param.param_dtype is not None
+                    and not fsdp_param.offload_to_cpu
+                    and not hasattr(local_tensor, "fsdp_pre_all_gather")
+                ):
+                    all_gather_inputs = [fsdp_param._sharded_param_data]
+                    dtypes = [fsdp_param.param_dtype]
+                else:
+                    all_gather_inputs = fsdp_param.all_gather_inputs
+                    dtypes = [t.dtype for t in all_gather_inputs]
                 # Avoids building the lists once the outputs exist
                 if not fsdp_param.all_gather_outputs:
                     fsdp_param.init_all_gather_outputs(
                         [t.numel() for t in all_gather_inputs],
-                        [t.dtype for t in all_gather_inputs],
+                        dtypes,
                         world_size,
                         self.device,
                     )
@@ -719,8 +754,8 @@ class FSDPParamGroup:
                 if self.reshard_after_backward:
                     self.reshard()
             # Recycle prior modules' reduce-scatter input buffers, keeping at most
-            # `max_input_buffers` in flight: reclaim the oldest (wait on its
-            # reduce-scatter, then drop the keepalive ref that was deferring the
+            # `max_input_buffers` in flight: reclaim the oldest (wait on its last
+            # use, then drop the keepalive ref that was deferring the
             # allocator's reuse of its memory) until fewer than that remain, before
             # this module's reduce appends one more. See
             # set_reduce_scatter_max_input_buffers for the memory/overlap tradeoff.
@@ -823,6 +858,7 @@ class FSDPParamGroup:
                     self._all_reduce_hook,
                     self.force_sum_reduction_for_comms,
                     prepare_reduce_scatter_inputs=self._prepare_reduce_scatter_inputs,
+                    all_reduce_comm=self._all_reduce_comm,
                 )
                 self.comm_ctx._last_post_reduce_events[post_reduce_stream] = (
                     self._post_reduce_event
@@ -898,10 +934,9 @@ class FSDPParamGroup:
         output = self._partial_reduce_output
         if output is None or param not in self._partial_reduce_output_layout:
             return None
-        offset, _ = self._partial_reduce_output_layout[param]
-        return output.narrow(0, offset, param.sharded_size.numel()).view(
-            param.sharded_size
-        )
+        # The padded flat shard, as the reduce-scatter output holds it
+        offset, size = self._partial_reduce_output_layout[param]
+        return output.narrow(0, offset, size)
 
     def _validate_unused_param_grad_dtypes(self) -> None:
         # Check configuration rather than gradient presence so every rank raises
@@ -1037,9 +1072,9 @@ class FSDPParamGroup:
             if repacked_output is not None:
                 grad_pending_all_reduce = self._get_partial_reduce_grad(param)
                 if grad_pending_all_reduce is not None:
-                    repacked_output.narrow(
-                        0, offset, grad_pending_all_reduce.numel()
-                    ).copy_(grad_pending_all_reduce.reshape(-1))
+                    repacked_output.narrow(0, offset, size).copy_(
+                        grad_pending_all_reduce
+                    )
             offset += size
         self._partial_reduce_output_layout = new_layout
         self._partial_reduce_output = repacked_output
@@ -1057,41 +1092,27 @@ class FSDPParamGroup:
         self._all_reduce_state = None
 
     def _backward_prefetch(self) -> None:
-        if self._training_state == TrainingState.PRE_BACKWARD:
-            if not self._post_forward_indices:
-                # Can be cleared if running multiple `backward`s
-                return
-            curr_index = self._post_forward_indices.pop()
-            if self._num_param_groups > 1:
-                # Backward fires groups in reverse forward order:
-                # N-1, N-2, ..., 1, 0.  Index 1 is always the
-                # penultimate group regardless of N.  Prefetching here
-                # lets the next module's AG overlap with group 0's RS
-                # without holding unsharded params too long (as would
-                # happen if we prefetched from N-1).
-                if self._param_group_index != 1:
-                    return
-                # E.g. fully_shard(block, shard_placement_fn=...) creates two
-                # param groups per block (dense + moe), giving
-                # post_forward_order = [block0, block0.moe, block1, block1.moe].
-                # block1.moe walks back past block1 to prefetch block0.moe then block0.
-                curr_modules = self.modules
-                target_modules: tuple[nn.Module, ...] | None = None
-                for step in range(1, curr_index + 1):
-                    target = self.comm_ctx.post_forward_order[curr_index - step]
-                    if target.modules is curr_modules:
-                        continue
-                    if target_modules is None:
-                        target_modules = target.modules
-                    elif target.modules is not target_modules:
-                        break
-                    # Prefetch all groups of the target module in
-                    # reverse forward order (highest index first),
-                    # matching the explicit path in _pre_backward.
-                    self._prefetch_unshard(target, "backward")
-            elif curr_index > 0:
-                target = self.comm_ctx.post_forward_order[curr_index - 1]
-                self._prefetch_unshard(target, "backward")
+        if self._training_state != TrainingState.PRE_BACKWARD:
+            return
+        if not self._post_forward_indices:
+            # Can be cleared if running multiple `backward`s
+            return
+        curr_index = self._post_forward_indices.pop()
+        # FSDPState._pre_backward invokes pre_backward() for groups 0..N-1 in
+        # forward order; trigger prefetch once on the last group so every group
+        # of this module has unsharded before queuing predecessor all-gathers.
+        if self._param_group_index != self._num_param_groups - 1:
+            return
+        module_start = curr_index - self._param_group_index
+        if module_start <= 0 or module_start in self.comm_ctx._forward_start_indices:
+            return
+        order = self.comm_ctx.post_forward_order
+        prev_last = order[module_start - 1]
+        if prev_last.modules is self.modules:
+            return
+        prev_start = max(0, module_start - (prev_last._param_group_index + 1))
+        for idx in range(module_start - 1, prev_start - 1, -1):
+            self._prefetch_unshard(order[idx], "backward")
 
     @staticmethod
     def _prefetch_unshard(
@@ -1411,8 +1432,8 @@ class RegisterPostBackwardFunction(torch.autograd.Function):
     def jvp(
         ctx: Any,
         param_group_tangent: object,
-        *grad_inputs: Unpack[_GradInputs],
-    ) -> tuple[Unpack[_GradInputs]]:
+        *grad_inputs: *_GradInputs,
+    ) -> tuple[*_GradInputs]:
         # Drop the non-tensor param_group tangent. The output pre-backward hook
         # queues final post-backward after all primal/tangent paths finish.
         return grad_inputs

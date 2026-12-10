@@ -40,13 +40,13 @@ import types
 import typing
 from collections.abc import Callable, Sequence
 from types import CellType, FunctionType
-from typing import Any, cast, Literal, Optional, TYPE_CHECKING, TypeVar
-from typing_extensions import Never
+from typing import Any, cast, Literal, Never, Optional, TYPE_CHECKING, TypeVar
 from weakref import WeakKeyDictionary
 
 import torch
 from torch._dynamo.exc import get_stack_above_dynamo
 from torch._guards import Source
+from torch._utils import normalize_path_separator
 from torch.utils._pytree import is_namedtuple_class
 
 from .. import config, graph_break_hints, polyfills, variables
@@ -59,6 +59,7 @@ from ..exc import (
     ObservedException,
     ObservedGeneratorExit,
     ObservedUserStopIteration,
+    raise_attribute_error,
     raise_observed_exception,
     raise_type_error,
     raise_value_error,
@@ -66,7 +67,7 @@ from ..exc import (
     unimplemented,
     Unsupported,
 )
-from ..guards import GuardBuilder, install_guard
+from ..guards import GuardBuilder, install_guard, strip_local_scope
 from ..source import (
     AttrSource,
     CellContentsSource,
@@ -95,16 +96,20 @@ from .base import (
     GetSet,
     getset_load_or_build,
     getset_set,
+    load_pending_mutation,
+    maybe_get_python_type,
     Member,
     Method,
     NO_SUCH_SUBOBJ,
     readonly_setter,
     store_attr_mutation,
+    unmodeled_get,
     unmodeled_setter,
     ValueMutationNew,
     VariableTracker,
 )
 from .constant import ConstantVariable
+from .exception import FrameVariable
 from .object_protocol import python_constant_repr_impl
 from .user_defined import (
     is_reconstructable_decorator_ctx_manager_clone,
@@ -160,7 +165,7 @@ _TIME_FUNCTION_NAMES = (
 
 PT2_ISSUE_TRACKER_URL = "https://github.com/pytorch/pytorch/issues/new?&labels=oncall%3A+pt2&projects=&template=pt2-bug-report.yml"
 
-# Module-level cache keyed by the function object
+# Module-level cache keyed by the code object
 _spec_cache: WeakKeyDictionary[Any, Any] = WeakKeyDictionary()
 
 
@@ -180,8 +185,7 @@ def get_pytree_SUPPORTED_NODES_source() -> AttrSource:
 
 
 class FunctionSpec:
-    def __init__(self, func: FunctionType) -> None:
-        code = func.__code__
+    def __init__(self, code: types.CodeType) -> None:
         vn = code.co_varnames
 
         self.posonly_count = code.co_posonlyargcount
@@ -198,23 +202,28 @@ class FunctionSpec:
         off += 1 if self.varargs_name else 0
         self.varkw_name = vn[off] if code.co_flags & CO_VARKEYWORDS else None
 
-    def update_defaults(self, func: FunctionType) -> None:
+    def update_defaults(
+        self, defaults: tuple[object, ...], kwdefaults: dict[str, object]
+    ) -> None:
         # Defaults can change from function call to function call. So re-update
         # them on every call.
-        self.defaults = func.__defaults__ or ()
-        self.kwdefaults = func.__kwdefaults__ or {}
+        self.defaults = defaults
+        self.kwdefaults = kwdefaults
 
-        # Map positional-default names → their index in self.defaults
-        self.pos_default_map = dict(
-            zip(self.all_pos_names[-len(self.defaults) :], range(len(self.defaults)))
-        )
+        # Map positional-default names to their index in self.defaults. As in
+        # CPython, parameter i takes defaults[i - first]; leading extra defaults
+        # (more defaults than parameters) are never used.
+        first = len(self.all_pos_names) - len(self.defaults)
+        self.pos_default_map = {
+            name: i - first for i, name in enumerate(self.all_pos_names) if i >= first
+        }
 
 
-def _get_spec(func: FunctionType) -> FunctionSpec:
-    spec = _spec_cache.get(func)
+def _get_spec(code: types.CodeType) -> FunctionSpec:
+    spec = _spec_cache.get(code)
     if spec is None:
-        spec = FunctionSpec(func)
-        _spec_cache[func] = spec
+        spec = FunctionSpec(code)
+        _spec_cache[code] = spec
     return spec
 
 
@@ -223,19 +232,81 @@ class BindArgsTypeError(TypeError):
 
 
 def bind_args_cached(
+    vt: VariableTracker,
     func: FunctionType,
     tx: "InstructionTranslatorBase",
     fn_source: Source | None,
-    args: Sequence[Any],
-    kwargs: dict[str, Any],
+    args: list[VariableTracker],
+    kwargs: dict[str, VariableTracker],
 ) -> dict[str, VariableTracker]:
-    spec = _get_spec(func)
+    spec = _get_spec(func.__code__)
 
+    se = tx.output.side_effects
+    has_pending_defaults = se.has_pending_mutation_of_attr(vt, "__defaults__")
+    has_pending_kwdefaults = se.has_pending_mutation_of_attr(vt, "__kwdefaults__")
+    pending_defaults: tuple[object, ...] = func.__defaults__ or ()
+    pending_kwdefaults: dict[str, object] = func.__kwdefaults__ or {}
+
+    if has_pending_defaults:
+        d = vt.tp_getattro_impl(tx, "__defaults__")
+        pending_defaults = (
+            tuple(d.items) if isinstance(d, variables.TupleVariable) else ()
+        )
+    if has_pending_kwdefaults:
+        kd = vt.tp_getattro_impl(tx, "__kwdefaults__")
+        pending_kwdefaults = (
+            {key.vt.as_python_constant(): val for key, val in kd.items.items()}
+            if isinstance(kd, variables.ConstDictVariable)
+            else {}
+        )
+
+    return _bind_args_with_spec(
+        spec,
+        tx,
+        fn_source,
+        has_pending_defaults,
+        has_pending_kwdefaults,
+        pending_defaults,
+        pending_kwdefaults,
+        args,
+        kwargs,
+    )
+
+
+def bind_args_nested(
+    tx: "InstructionTranslatorBase",
+    code: types.CodeType,
+    defaults: tuple[object, ...],
+    kwdefaults: dict[str, object],
+    args: list[VariableTracker],
+    kwargs: dict[str, VariableTracker],
+) -> dict[str, VariableTracker]:
+    # Nested functions have no source and their defaults are already VTs, so
+    # no guards or default sources are needed.
+    spec = _get_spec(code)
+    return _bind_args_with_spec(
+        spec, tx, None, False, False, defaults, kwdefaults, args, kwargs
+    )
+
+
+def _bind_args_with_spec(
+    spec: FunctionSpec,
+    tx: "InstructionTranslatorBase",
+    fn_source: Source | None,
+    has_pending_defaults: bool,
+    has_pending_kwdefaults: bool,
+    defaults: tuple[object, ...],
+    kwdefaults: dict[str, object],
+    args: list[VariableTracker],
+    kwargs: dict[str, VariableTracker],
+) -> dict[str, VariableTracker]:
     # Fast path: simple positional-only, no defaults, no varargs/varkw
     # This is the common case for small utility functions called repeatedly.
     if (
-        len(args) == spec.arg_count
-        and not func.__defaults__
+        not has_pending_defaults
+        and not has_pending_kwdefaults
+        and len(args) == spec.arg_count
+        and not defaults
         and not kwargs
         and not spec.varargs_name
         and not spec.varkw_name
@@ -247,7 +318,7 @@ def bind_args_cached(
         }
 
     # Full path with all features
-    spec.update_defaults(func)
+    spec.update_defaults(defaults, kwdefaults)
     ba = {}
     rem_kw = dict(kwargs)
     guarded_pos_defaults_len = False
@@ -268,19 +339,32 @@ def bind_args_cached(
             ba[name] = wrap_bound_arg(tx, rem_kw.pop(name))
         elif name in spec.pos_default_map:
             idx = spec.pos_default_map[name]
-            if fn_source and not guarded_pos_defaults_len:
+            if fn_source and not has_pending_defaults and not guarded_pos_defaults_len:
                 # The parameter-to-default mapping depends on __defaults__
                 # length; guard it without wrapping every default value.
                 install_guard(
                     AttrSource(fn_source, "__defaults__").make_guard(
                         GuardBuilder.SEQUENCE_LENGTH
-                    )
+                    ),
+                    recompile_hint=(
+                        "Dynamo used a positional default while tracing this "
+                        "function call. It guards the number of defaults because "
+                        "that count determines which parameter receives each value; "
+                        "a different count could change how the compiled call assigns "
+                        "arguments. Adding a default for an argument this call already "
+                        "supplies can trigger recompilation even if its result stays the "
+                        "same. Pass omitted arguments explicitly to avoid this guard."
+                    ),
                 )
                 guarded_pos_defaults_len = True
             default_source = None
-            if fn_source and not (
-                ConstantVariable.is_literal(spec.defaults[idx])
-                and config.skip_guards_on_constant_func_defaults
+            if (
+                fn_source
+                and not has_pending_defaults
+                and not (
+                    ConstantVariable.is_literal(spec.defaults[idx])
+                    and config.skip_guards_on_constant_func_defaults
+                )
             ):
                 default_source = DefaultsSource(fn_source, idx)
             ba[name] = wrap_bound_arg(tx, spec.defaults[idx], default_source)
@@ -302,7 +386,7 @@ def bind_args_cached(
             ba[name] = wrap_bound_arg(tx, rem_kw.pop(name))
         elif name in spec.kwdefaults:
             kwdefault_source = None
-            if fn_source:
+            if fn_source and not has_pending_kwdefaults:
                 kwdefault_source = DefaultsSource(fn_source, name, is_kw=True)
             ba[name] = wrap_bound_arg(tx, spec.kwdefaults[name], kwdefault_source)
         else:
@@ -329,13 +413,6 @@ def wrap_bound_arg(
         # Create a lazy variable to avoid guarding on __defaults__ unless really
         # needed.
         return variables.LazyVariableTracker.create(val, source, tx=tx)
-
-
-def wrap_args_kwargs(tx: "InstructionTranslatorBase", result: dict[str, Any]) -> None:
-    for k, v in list(result.items()):
-        if isinstance(v, (tuple, dict)):
-            # args/kwargs
-            result[k] = wrap_bound_arg(tx, v)
 
 
 def init_cellvars(
@@ -367,6 +444,7 @@ def _create_nested_fn(
     closure: tuple[CellType] | None,
     kwdefaults: dict[str, Any] | None,
     annotations: dict[str, Any] | None,
+    annotate: Callable[[int], dict[str, Any]] | None,
 ) -> types.FunctionType:
     from types import FunctionType
 
@@ -384,6 +462,9 @@ def _create_nested_fn(
             f"annotations must be None or a dict, got {type(annotations)}"
         )
     func.__annotations__ = annotations  # type: ignore[assignment]
+    if sys.version_info >= (3, 14):
+        # After __annotations__, whose assignment clears __annotate__.
+        func.__annotate__ = annotate  # type: ignore[attr-defined]
 
     return func
 
@@ -402,22 +483,29 @@ fn_known_dunder_attrs = {
 }
 
 
+# GetSet setters for the function slots whose write is the same for every
+# function VT: the value goes to the side effects table, keyed on the VT.
+def _set_name(
+    vt: VariableTracker,
+    tx: "InstructionTranslatorBase",
+    value: "VariableTracker | None",
+) -> None:
+    if value is None or not issubclass(maybe_get_python_type(value), str):
+        raise_type_error(tx, "__name__ must be set to a string object")
+    store_attr_mutation(tx, vt, "__name__", value)
+
+
+def _set_qualname(
+    vt: VariableTracker,
+    tx: "InstructionTranslatorBase",
+    value: "VariableTracker | None",
+) -> None:
+    if value is None or not issubclass(maybe_get_python_type(value), str):
+        raise_type_error(tx, "__qualname__ must be set to a string object")
+    store_attr_mutation(tx, vt, "__qualname__", value)
+
+
 class BaseUserFunctionVariable(VariableTracker):
-    # funcobject.c func_defaults/func_kwdefaults/func_closure/func_annotations:
-    # dedicated slots, NOT __dict__ entries. Only a VT that synthesizes a
-    # function (NestedUserFunctionVariable) fills these in; for a VT backed by a
-    # real function object they stay None and the slots are read through
-    # read_func_slot. annotations is also the cache for a materialized dict.
-    defaults: VariableTracker | None = None
-    kwdefaults: VariableTracker | None = None
-    closure: VariableTracker | None = None
-    annotations: VariableTracker | None = None
-
-    def tp_richcompare_impl(self, tx, other, op):
-        from .object_protocol import object_richcompare
-
-        return object_richcompare(self, tx, other, op)
-
     def self_args(self) -> list[VariableTracker]:
         return []
 
@@ -427,40 +515,6 @@ class BaseUserFunctionVariable(VariableTracker):
     def tp_repr_impl(self, tx: "InstructionTranslatorBase") -> "VariableTracker":
         # ref: https://github.com/python/cpython/blob/v3.13.3/Objects/funcobject.c
         return VariableTracker.build(tx, repr(self.as_python_constant()))
-
-    def call_method(
-        self,
-        tx: "InstructionTranslatorBase",
-        name: str,
-        args: list[VariableTracker],
-        kwargs: dict[str, VariableTracker],
-    ) -> VariableTracker:
-        if name == "__setattr__":
-            if args[0].is_constant_match("__annotations__"):
-                self.annotations = args[1]
-                return ConstantVariable.create(None)
-            return self.get_dict_vt(tx).call_method(
-                tx, "__setitem__", list(args), kwargs
-            )
-        elif name == "__delattr__":
-            if args[0].is_constant_match("__annotations__"):
-                self.annotations = None
-                return ConstantVariable.create(None)
-            return self.get_dict_vt(tx).call_method(tx, "__delitem__", list(args), {})
-        return super().call_method(tx, name, list(args), kwargs)
-
-    def _set_annotations(
-        self, tx: "InstructionTranslatorBase", value: "VariableTracker | None"
-    ) -> "VariableTracker":
-        # func_set_annotations: deletion and None both clear the slot, so the
-        # next read lazily rebuilds an empty dict; any other non-dict is a
-        # TypeError.
-        if value is not None and value.is_constant_match(None):
-            value = None
-        if value is not None and not issubclass(value.python_type(), dict):
-            raise_type_error(tx, "__annotations__ must be set to a dict object")
-        self.annotations = value
-        return ConstantVariable.create(None)
 
     def get_filename(self) -> str:
         return self.get_code().co_filename
@@ -498,137 +552,6 @@ class BaseUserFunctionVariable(VariableTracker):
     def get_module(self) -> str:
         return self.get_globals()["__name__"]
 
-    def read_func_slot(
-        self, tx: "InstructionTranslatorBase", name: str
-    ) -> "VariableTracker | None":
-        """Read func slot *name* off the real function object behind this VT, or
-        None when there is none (the caller then supplies the empty slot value).
-
-        UserFunctionVariable overrides this to reflect on the function it wraps;
-        a synthesized function carries its filled slots as fields instead.
-        """
-        return None
-
-    def _get_defaults(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        d = self.defaults
-        if d is None:
-            d = self.read_func_slot(tx, "__defaults__")
-        return d if d is not None else ConstantVariable.create(None)
-
-    def _set_type_params(
-        self,
-        tx: "InstructionTranslatorBase",
-        value: "VariableTracker | None",
-    ) -> None:
-        if value is not None and not issubclass(value.python_type(), tuple):
-            raise_type_error(tx, "__type_params__ must be set to a tuple object")
-        store_attr_mutation(tx, self, "__type_params__", value)
-
-    def _set_name(
-        self,
-        tx: "InstructionTranslatorBase",
-        value: "VariableTracker | None",
-    ) -> None:
-        if value is not None and not issubclass(value.python_type(), str):
-            raise_type_error(tx, "__name__ must be set to a string object")
-        store_attr_mutation(tx, self, "__name__", value)
-
-    def _set_qualname(
-        self,
-        tx: "InstructionTranslatorBase",
-        value: "VariableTracker | None",
-    ) -> None:
-        if value is not None and not issubclass(value.python_type(), str):
-            raise_type_error(tx, "__qualname__ must be set to a string object")
-        store_attr_mutation(tx, self, "__qualname__", value)
-
-    def _get_annotations(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        # func_get_annotations lazily creates and stores an empty dict. The dict
-        # is a fresh value (ValueMutationNew), so it must carry no source.
-        if self.annotations is None:
-            slot = self.read_func_slot(tx, "__annotations__")
-            self.annotations = (
-                slot
-                if slot is not None
-                else variables.ConstDictVariable({}, mutation_type=ValueMutationNew())
-            )
-        return self.annotations
-
-    def _get_type_params(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        params = self.read_func_slot(tx, "__type_params__")
-        if params is not None:
-            return params
-        return variables.TupleVariable([], mutation_type=ValueMutationNew())
-
-    def _get_kwdefaults(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        d = self.kwdefaults
-        if d is None:
-            d = self.read_func_slot(tx, "__kwdefaults__")
-        return d if d is not None else ConstantVariable.create(None)
-
-    def _get_closure(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        c = self.closure
-        if c is None:
-            c = self.read_func_slot(tx, "__closure__")
-        return c if c is not None else ConstantVariable.create(None)
-
-    def _get_name(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        return ConstantVariable.create(self.get_name())
-
-    tp_getset = {
-        "__defaults__": GetSet(_get_defaults, unmodeled_setter),
-        "__kwdefaults__": GetSet(_get_kwdefaults, unmodeled_setter),
-        "__name__": GetSet(
-            getset_load_or_build(
-                lambda s: s.get_name(),
-                "__name__",
-                source=lambda s: s.source and AttrSource(s.source, "__name__"),
-            ),
-            _set_name,
-        ),
-        "__qualname__": GetSet(
-            getset_load_or_build(
-                lambda s: s.get_qualname(),
-                "__qualname__",
-                source=lambda s: s.source and AttrSource(s.source, "__qualname__"),
-            ),
-            _set_qualname,
-        ),
-        "__code__": GetSet(
-            getset_load_or_build(
-                lambda s: s.get_code(),
-                "__code__",
-                source=lambda s: s.source and AttrSource(s.source, "__code__"),
-            ),
-            unmodeled_setter,
-        ),
-        "__dict__": GetSet(
-            lambda s, tx: s.get_dict_vt(tx),
-            unmodeled_setter,
-        ),
-        "__annotations__": GetSet(_get_annotations, _set_annotations),
-        "__type_params__": GetSet(_get_type_params, _set_type_params),
-    }
-    tp_members = {
-        "__doc__": Member(
-            getset_load_or_build(
-                lambda s: s.get_doc(),
-                "__doc__",
-                source=lambda s: s.source and AttrSource(s.source, "__doc__"),
-            ),
-            getset_set("__doc__"),
-        ),
-        "__module__": Member(
-            getset_load_or_build(
-                lambda s: s.get_module(),
-                "__module__",
-                source=lambda s: s.source and AttrSource(s.source, "__module__"),
-            ),
-            getset_set("__module__"),
-        ),
-        "__closure__": Member(_get_closure, readonly_setter),
-    }
-
     def lookup_instance_dict(
         self, tx: "InstructionTranslatorBase", name: str
     ) -> "VariableTracker | None":
@@ -665,10 +588,9 @@ class BaseUserFunctionVariable(VariableTracker):
     ) -> VariableTracker:
         # Ignore patch_track_step_called from torch/optim/lr_scheduler.py - it just patches
         # the optimizer.step method and we don't need to trace it
-        if (
-            self.get_name() == "patch_track_step_called"
-            and self.get_filename().endswith("torch/optim/lr_scheduler.py")
-        ):
+        if self.get_name() == "patch_track_step_called" and normalize_path_separator(
+            self.get_filename()
+        ).endswith("torch/optim/lr_scheduler.py"):
             return ConstantVariable.create(None)
         return tx.inline_user_function_return(
             self,
@@ -732,9 +654,6 @@ class UserFunctionVariable(BaseUserFunctionVariable):
     def create_with_source(cls, value: Any, source: Any) -> "UserFunctionVariable":
         install_guard(source.make_guard(GuardBuilder.CLOSURE_MATCH))
         return cls(value, source=source)
-
-    def get_value_for_setattr(self) -> object | None:
-        return self.fn
 
     def __init__(
         self,
@@ -815,15 +734,25 @@ class UserFunctionVariable(BaseUserFunctionVariable):
         return self.fn.__globals__
 
     def should_allow_nested_graph_breaks(self) -> bool:
-        from torch._dynamo.trace_rules import (
-            BUILTIN_INLINE_WHEN_CALLED,
-            is_ngb_suppressed_inline,
-        )
+        trace_rules = torch._dynamo.trace_rules
+        BUILTIN_INLINE_WHEN_CALLED = trace_rules.BUILTIN_INLINE_WHEN_CALLED
+        is_ngb_suppressed_module = trace_rules.is_ngb_suppressed_module
 
         filename = self.get_filename()
-        if any(filename.startswith(d) for d in BUILTIN_INLINE_WHEN_CALLED):
+        if any(
+            normalize_path_separator(filename).startswith(d)
+            for d in BUILTIN_INLINE_WHEN_CALLED
+        ):
             return False
-        if is_ngb_suppressed_inline(filename):
+        if is_ngb_suppressed_module(filename):
+            return False
+        module = self.fn.__module__
+        qualname = self.fn.__qualname__
+        if (
+            type(module) is str
+            and type(qualname) is str
+            and qualname in trace_rules.NGB_SUPPRESS_FUNCTION_NAMES.get(module, ())
+        ):
             return False
         return True
 
@@ -849,7 +778,7 @@ class UserFunctionVariable(BaseUserFunctionVariable):
         root_tx = parent.output.root_tx
 
         source = self.get_source()
-        result = bind_args_cached(fn, root_tx, source, args, kwargs)  # type: ignore[arg-type]
+        result = bind_args_cached(self, fn, root_tx, source, args, kwargs)
 
         init_cellvars(parent, result, fn.__code__)
         closure = self.fn.__closure__ or ()
@@ -903,34 +832,133 @@ class UserFunctionVariable(BaseUserFunctionVariable):
         source = AttrSource(source, "__get__") if source is not None else None
         return VariableTracker.build(tx, self.fn.__get__, source)
 
-    def read_func_slot(
-        self, tx: "InstructionTranslatorBase", name: str
-    ) -> VariableTracker:
-        # Reads self.fn directly, bypassing side effects: callers (_get_defaults
-        # etc.) only reach here when the corresponding VT field (self.defaults,
-        # self.closure, ...) is still None, i.e. that slot has never been
-        # mutated. A mutation always sets the field directly (see
-        # _set_annotations et al.), so once set this path is never taken again
-        # for that slot.
+    # These slots live on a real pre-existing function, so a write goes to the
+    # side effects table to be replayed onto it after the graph.
+
+    def _set_defaults(
+        self, tx: "InstructionTranslatorBase", value: "VariableTracker | None"
+    ) -> "VariableTracker":
+        # func_set_defaults accepts None as well as a tuple; del is the same as None.
+        if value is None:
+            value = ConstantVariable.create(None)
+        if not value.is_constant_match(None) and not issubclass(
+            maybe_get_python_type(value), tuple
+        ):
+            raise_type_error(tx, "__defaults__ must be set to a tuple object")
+        store_attr_mutation(tx, self, "__defaults__", value)
+        return ConstantVariable.create(None)
+
+    def _set_kwdefaults(
+        self, tx: "InstructionTranslatorBase", value: "VariableTracker | None"
+    ) -> "VariableTracker":
+        # func_set_kwdefaults accepts None as well as a dict; del is the same as None.
+        if value is None:
+            value = ConstantVariable.create(None)
+        if not value.is_constant_match(None) and not issubclass(
+            maybe_get_python_type(value), dict
+        ):
+            raise_type_error(tx, "__kwdefaults__ must be set to a dict object")
+        store_attr_mutation(tx, self, "__kwdefaults__", value)
+        return ConstantVariable.create(None)
+
+    def _set_type_params(
+        self, tx: "InstructionTranslatorBase", value: "VariableTracker | None"
+    ) -> "VariableTracker":
+        # func_set_type_params: del (NULL) is rejected too.
+        if value is None or not issubclass(maybe_get_python_type(value), tuple):
+            raise_type_error(tx, "__type_params__ must be set to a tuple")
+        store_attr_mutation(tx, self, "__type_params__", value)
+        return ConstantVariable.create(None)
+
+    def _get_annotations(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+        pending = load_pending_mutation(tx, self, "__annotations__")
+        if pending is not None:
+            return pending
         return VariableTracker.build(
-            tx, getattr(self.fn, name), self.source and AttrSource(self.source, name)
+            tx,
+            self.fn.__annotations__,
+            self.source and AttrSource(self.source, "__annotations__"),
         )
+
+    def _set_annotations(
+        self, tx: "InstructionTranslatorBase", value: "VariableTracker | None"
+    ) -> "VariableTracker":
+        # func_set_annotations: deletion and None both clear the slot, so the
+        # next read lazily rebuilds an empty dict; any other non-dict is a
+        # TypeError.
+        if value is not None and value.is_constant_match(None):
+            value = None
+        if value is not None and not issubclass(maybe_get_python_type(value), dict):
+            raise_type_error(tx, "__annotations__ must be set to a dict object")
+        store_attr_mutation(tx, self, "__annotations__", value)
+        return ConstantVariable.create(None)
+
+    def _get_closure(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+        return VariableTracker.build(
+            tx,
+            self.fn.__closure__,
+            self.source and AttrSource(self.source, "__closure__"),
+        )
+
+    tp_members = {
+        "__doc__": Member(
+            getset_load_or_build(lambda vt: vt.fn.__doc__, "__doc__"),
+            getset_set("__doc__"),
+        ),
+        "__module__": Member(
+            getset_load_or_build(lambda vt: vt.fn.__module__, "__module__"),
+            getset_set("__module__"),
+        ),
+        "__closure__": Member(_get_closure, readonly_setter),
+        # func_memberlist marks these READONLY; reads keep the existing path.
+        "__globals__": Member(unmodeled_get, readonly_setter),
+        "__builtins__": Member(unmodeled_get, readonly_setter),
+    }
 
     tp_getset = {
         "__get__": GetSet(_get_dunder_get, readonly_setter),
+        "__name__": GetSet(
+            getset_load_or_build(lambda vt: vt.fn.__name__, "__name__"),
+            _set_name,
+        ),
+        "__qualname__": GetSet(
+            getset_load_or_build(lambda vt: vt.fn.__qualname__, "__qualname__"),
+            _set_qualname,
+        ),
+        "__code__": GetSet(
+            getset_load_or_build(lambda vt: vt.get_code(), "__code__"),
+            unmodeled_setter,
+        ),
+        "__dict__": GetSet(
+            lambda s, tx: s.get_dict_vt(tx),
+            unmodeled_setter,
+        ),
+        "__defaults__": GetSet(
+            getset_load_or_build(lambda vt: vt.fn.__defaults__, "__defaults__"),
+            _set_defaults,
+        ),
+        "__kwdefaults__": GetSet(
+            getset_load_or_build(lambda vt: vt.fn.__kwdefaults__, "__kwdefaults__"),
+            _set_kwdefaults,
+        ),
+        "__annotations__": GetSet(_get_annotations, _set_annotations),
+        "__type_params__": GetSet(
+            getset_load_or_build(lambda vt: vt.fn.__type_params__, "__type_params__"),
+            _set_type_params,
+        ),
     }
 
     def tp_descr_get_impl(
         self,
         tx: "InstructionTranslatorBase",
-        obj: VariableTracker,
+        obj: VariableTracker | None,
         owner: VariableTracker,
     ) -> VariableTracker:
         # Mirrors func_descr_get which calls PyMethod_New to bind
         # the function to an instance, and returns the function itself when
         # there is no instance.
         # https://github.com/python/cpython/blob/3.13/Objects/funcobject.c#L1119
-        if obj.is_constant_none():
+        if obj is None:
             return self
         source = obj.source and AttrSource(obj.source, self.fn.__name__)
         return UserMethodVariable(self, obj, source=source)
@@ -1351,6 +1379,7 @@ class LocalGeneratorObjectVariable(VariableTracker):
         self.f_globals = f_globals
         self.inline_tracer = inline_tracer
         self.remaining_items: list[VariableTracker] = []
+        self.frame = FrameVariable(inline_tracer)  # noqa: RVT001
         inline_tracer.output.track_generator(self)
 
     def get_code(self) -> types.CodeType:
@@ -1399,15 +1428,6 @@ class LocalGeneratorObjectVariable(VariableTracker):
     def python_type(self) -> type:
         return types.GeneratorType
 
-    def tp_richcompare_impl(
-        self, tx: "InstructionTranslatorBase", other: VariableTracker, op: str
-    ) -> VariableTracker:
-        # Generators have no tp_richcompare: identity for ==/!=, TypeError for
-        # ordering.
-        from .object_protocol import object_richcompare
-
-        return object_richcompare(self, tx, other, op)
-
     def pygen_yf(self) -> VariableTracker | None:
         if self.inline_tracer.frame_state == FrameState.FRAME_SUSPENDED_YIELD_FROM:
             if sys.version_info >= (3, 15):
@@ -1448,10 +1468,13 @@ class LocalGeneratorObjectVariable(VariableTracker):
             # created on call_function. Any exception needs to be propagated to tx
             # for Dynamo to behave correctly
             tracer.push(arg)
-            with self.inline_tracer.link_gi_exc_state():
+            tracer.exn_vt_stack.push_segment(tracer.gi_exc_state)
+            try:
                 if exc:
                     self.throw_pending()
                 return tracer.inline_call_()
+            finally:
+                tracer.exn_vt_stack.pop_segment()
         except ObservedUserStopIteration:
             # PEP 479: pre-3.12 has no STOPITERATION_ERROR opcode, so convert a
             # StopIteration that escapes the generator body to RuntimeError here
@@ -1533,13 +1556,6 @@ class LocalGeneratorObjectVariable(VariableTracker):
         # ref: https://github.com/python/cpython/blob/v3.13.3/Objects/genobject.c#L832
         return self.gen_send_ex2(tx, ConstantVariable.create(None), False)
 
-    def call_obj_hasattr(
-        self, tx: "InstructionTranslatorBase", name: str
-    ) -> ConstantVariable:
-        if name in self.python_type().__dict__:
-            return ConstantVariable.create(True)
-        return ConstantVariable.create(False)
-
     def tp_iter_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         # ref: https://github.com/python/cpython/blob/v3.13.3/Objects/genobject.c#L831
         return self
@@ -1568,10 +1584,8 @@ class LocalGeneratorObjectVariable(VariableTracker):
         return self.inline_tracer.frame_state == FrameState.FRAME_CREATED
 
     def _frame_state_finished(self) -> bool:
-        return self.inline_tracer.frame_state in {
-            FrameState.FRAME_COMPLETED,
-            FrameState.FRAME_CLEARED,
-        }
+        state = self.inline_tracer.frame_state
+        return state is FrameState.FRAME_COMPLETED or state is FrameState.FRAME_CLEARED
 
     def _frame_state_suspended(self) -> bool:
         return self.inline_tracer.frame_state in {
@@ -1589,6 +1603,20 @@ class LocalGeneratorObjectVariable(VariableTracker):
         # yielded by the generator, or raises StopIteration if the generator
         # exits without yielding another value
         return self.gen_send_ex(tx, args[0], False)
+
+    def gen_close_iter(
+        self, tx: "InstructionTranslatorBase", yf: VariableTracker
+    ) -> None:
+        # https://github.com/python/cpython/blob/3.13/Objects/genobject.c (gen_close_iter)
+        # Only call yf.close() if it exists; e.g. tuple_iterator has no close().
+        if isinstance(yf, LocalGeneratorObjectVariable):
+            yf.call_method(tx, "close", [], {})
+            return
+        from .object_protocol import generic_getattr
+
+        meth = generic_getattr(tx, yf, "close", default=None)
+        if meth is not None:
+            meth.call_function(tx, [], {})
 
     def gen_close(
         self,
@@ -1622,7 +1650,7 @@ class LocalGeneratorObjectVariable(VariableTracker):
         if yf:
             with tracer.temporarily_set_frame_state(FrameState.FRAME_EXECUTING):
                 try:
-                    yf.call_method(tx, "close", [], {})
+                    self.gen_close_iter(tx, yf)
                 except ObservedException:
                     err = True
 
@@ -1681,7 +1709,7 @@ class LocalGeneratorObjectVariable(VariableTracker):
             self._setup_exception(tx, arg)
             return self.gen_send_ex(tx, ConstantVariable.create(None), True)
 
-        from torch._dynamo.symbolic_convert import pyerr_given_exception_match
+        from torch._dynamo._exception_stack import pyerr_given_exception_match
 
         arg = args[1] if len(args) > 1 else args[0]
         yf = self.pygen_yf()
@@ -1691,9 +1719,8 @@ class LocalGeneratorObjectVariable(VariableTracker):
             # CPython has an extra flag for handling async generators
             if pyerr_given_exception_match(arg, GeneratorExit):
                 try:
-                    # CPython uses gen_close_iter here
                     with tracer.temporarily_set_frame_state(FrameState.FRAME_EXECUTING):
-                        yf.call_method(tx, "close", [], {})
+                        self.gen_close_iter(tx, yf)
                 except ObservedException:
                     pass
                 return throw_here()
@@ -1706,11 +1733,18 @@ class LocalGeneratorObjectVariable(VariableTracker):
 
         return throw_here()
 
+    def _gen_getframe(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+        # https://github.com/python/cpython/blob/v3.13.0/Objects/genobject.c#L734
+        if self._frame_state_finished():
+            return ConstantVariable.create(None)
+        return self.frame
+
     tp_methods = {
         "send": Method(gen_send),
         "close": Method(gen_close),
         "throw": Method(gen_throw),
     }
+    tp_getset = {"gi_frame": GetSet(_gen_getframe, readonly_setter)}
 
 
 class ContextlibContextManagerLocalGeneratorObjectVariable(
@@ -1917,7 +1951,7 @@ class UserMethodVariable(BaseUserFunctionVariable):  # noqa: RVT001
         fn_vt = self.im_func
         return isinstance(fn_vt, UserFunctionVariable) and fn_vt.is_constant
 
-    def hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
+    def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
         # CPython method_hash: hash(self) ^ hash(func)
         # https://github.com/python/cpython/blob/e76aa128fe/Objects/classobject.c#L304
         if self.source:
@@ -2059,6 +2093,13 @@ class UserMethodVariable(BaseUserFunctionVariable):  # noqa: RVT001
             return SourcelessBuilder.create_internal_torch_ctx_manager(
                 func
             ).call_function(tx, [self.im_self, *args], kwargs)
+        elif func is torch.cuda.use_mem_pool._recreate_cm:
+            # A function decorated with use_mem_pool: rebuild the context from
+            # the decorator's arguments, as for the `with` form.
+            args_var = self.im_self.tp_getattro_impl(tx, "_args")
+            use_mem_pool = torch.cuda.use_mem_pool
+            ctx = SourcelessBuilder.create_internal_torch_ctx_manager(use_mem_pool)
+            return ctx.call_function(tx, args_var.unpack_var_sequence(tx), {})
         if self.is_constant:
             fn = getattr(self.im_self.value, func.__name__)  # type: ignore[attr-defined]
             return invoke_and_store_as_constant(tx, fn, self.get_name(), args, kwargs)
@@ -2092,45 +2133,76 @@ class UserMethodVariable(BaseUserFunctionVariable):  # noqa: RVT001
             )
             if reconstructed is not None:
                 return reconstructed
+        if isinstance(self.im_func, FunctionWrapperVariable):
+            # E.g. a classmethod over a torch.compile-wrapped function: binding
+            # it puts the wrapper here, and the inlining below needs has_self,
+            # which FunctionWrapperVariable does not implement. Graph break
+            # instead of failing inside Dynamo.
+            unimplemented(
+                gb_type="Call to a wrapped bound method",
+                context=f"{self.im_func}",
+                explanation="Dynamo does not support calling this wrapped bound method.",
+                hints=[*graph_break_hints.SUPPORTABLE],
+            )
         # method_call calls im_func with im_self prepended. Inline this VT
         # rather than im_func so a nested graph break resumes the bound method;
         # self_args() supplies im_self.
         # https://github.com/python/cpython/blob/v3.13.0/Objects/classobject.c#L61
         return super().call_function(tx, args, kwargs)
 
-    def read_func_slot(
-        self, tx: "InstructionTranslatorBase", name: str
-    ) -> "VariableTracker | None":
-        # method_getattro forwards slot reads to __func__, so __defaults__,
-        # __kwdefaults__, __closure__ and friends come off the function.
-        # https://github.com/python/cpython/blob/v3.13.0/Objects/classobject.c#L269
-        return self.im_func.read_func_slot(tx, name)
-
     def tp_descr_get_impl(
         self,
         tx: "InstructionTranslatorBase",
-        obj: VariableTracker,
+        obj: VariableTracker | None,
         owner: VariableTracker,
     ) -> VariableTracker:
         # method_descr_get: a bound method does not re-bind. Only reached where
         # method has tp_descr_get (3.13+); see tp_getset below.
         return self
 
-    # __self__ / __func__ are read-only members on method objects.
+    def tp_getattro_impl(
+        self, tx: "InstructionTranslatorBase", name: str
+    ) -> VariableTracker:
+        # method_getattro: a name defined on the method type resolves there;
+        # anything else (__name__, __defaults__, __dict__, ...) is read off
+        # __func__.
+        # https://github.com/python/cpython/blob/v3.13.0/Objects/classobject.c
+        from .object_protocol import generic_getattr
+
+        if any(name in t.__dict__ for t in types.MethodType.__mro__):
+            return super().tp_getattro_impl(tx, name)
+        return generic_getattr(tx, self.im_func, name)
+
+    def _get_doc(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+        from .object_protocol import generic_getattr
+
+        # method_get_doc returns __func__.__doc__.
+        return generic_getattr(tx, self.im_func, "__doc__")
+
+    def _set_doc(
+        self, tx: "InstructionTranslatorBase", value: VariableTracker | None
+    ) -> Never:
+        # A getset with a NULL setter (getset_set).
+        msg = "attribute '__doc__' of 'method' objects is not writable"
+        raise_attribute_error(tx, msg)
+
+    # The members and getsets of the method type itself.
     # https://github.com/python/cpython/blob/v3.13.0/Objects/classobject.c#L20-L24
     tp_members = {
         "__self__": Member(lambda s, _: s.im_self, readonly_setter),
         "__func__": Member(lambda s, _: s.im_func, readonly_setter),
     }
 
+    tp_getset = {
+        "__doc__": GetSet(_get_doc, _set_doc),
+    }
+
     if "__get__" not in types.MethodType.__dict__:
         # 3.11 and 3.12: method has no __get__, so method_getattro forwards the
         # attribute to __func__, whose __get__ re-binds.
-        tp_getset = {
-            "__get__": GetSet(
-                lambda s, tx: s.im_func._get_dunder_get(tx), readonly_setter
-            )
-        }
+        tp_getset["__get__"] = GetSet(
+            lambda s, tx: s.im_func._get_dunder_get(tx), readonly_setter
+        )
 
 
 class ContextWrappedFunctionMixin(VariableTracker):
@@ -2164,7 +2236,9 @@ class ContextWrappedFunctionMixin(VariableTracker):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        return super().call_function(tx, args, kwargs)
+        # Call the wrapped VT, not this copy of it, so writes to the wrapped
+        # function's slots (e.g. __defaults__) after wrapping are seen.
+        return self.wrapped.call_function(tx, args, kwargs)
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
         codegen.add_push_null(lambda: codegen(self.context))
@@ -2261,9 +2335,11 @@ class NestedUserFunctionVariable(BaseUserFunctionVariable):
         defaults: VariableTracker | None,
         kwdefaults: VariableTracker | None,
         closure: VariableTracker | None,
+        annotations: VariableTracker | None = None,
         # This is present when this function is created by
         # `functools.wrap(wrapped_fn)(this_fn)`.
         wrapped_fn: VariableTracker | None = None,
+        annotate: VariableTracker | None = None,
         **kwargs: Any,
     ) -> None:
         if kwargs.get("mutation_type") is None:
@@ -2285,7 +2361,167 @@ class NestedUserFunctionVariable(BaseUserFunctionVariable):
         self.defaults = defaults
         self.kwdefaults = kwdefaults
         self.closure = closure
+        self.annotations = annotations
         self.wrapped_fn: VariableTracker | None = wrapped_fn
+        # func_annotate (3.14+); None is the NULL slot.
+        self.annotate = annotate
+
+    def _set_defaults(
+        self, tx: "InstructionTranslatorBase", value: "VariableTracker | None"
+    ) -> "VariableTracker":
+        # func_set_defaults accepts None as well as a tuple.
+        if (
+            value is not None
+            and not value.is_constant_match(None)
+            and not issubclass(maybe_get_python_type(value), tuple)
+        ):
+            raise_type_error(tx, "__defaults__ must be set to a tuple object")
+        # None and del both clear the slot; keep the field None, not a None VT.
+        if value is not None and value.is_constant_match(None):
+            value = None
+        self.defaults = value
+        return ConstantVariable.create(None)
+
+    def _set_kwdefaults(
+        self, tx: "InstructionTranslatorBase", value: "VariableTracker | None"
+    ) -> "VariableTracker":
+        # func_set_kwdefaults accepts None as well as a dict.
+        if (
+            value is not None
+            and not value.is_constant_match(None)
+            and not issubclass(maybe_get_python_type(value), dict)
+        ):
+            raise_type_error(tx, "__kwdefaults__ must be set to a dict object")
+        # None and del both clear the slot; keep the field None, not a None VT.
+        if value is not None and value.is_constant_match(None):
+            value = None
+        self.kwdefaults = value
+        return ConstantVariable.create(None)
+
+    # No pre-existing object to write back to: reconstruct rebuilds the function
+    # from these fields via _create_nested_fn, so the field is the mutation record.
+    def _get_defaults(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+        d = self.defaults
+        return d if d is not None else ConstantVariable.create(None)
+
+    def _get_kwdefaults(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+        d = self.kwdefaults
+        return d if d is not None else ConstantVariable.create(None)
+
+    def _get_annotations(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+        # func_get_annotations lazily creates and stores an empty dict. The dict
+        # is a fresh value (ValueMutationNew), so it must carry no source.
+        if (
+            sys.version_info >= (3, 14)
+            and self.annotations is None
+            and self.annotate is not None
+        ):
+            ann = self.annotate.call_function(tx, [ConstantVariable.create(1)], {})
+            if not issubclass(ann.python_type(), dict):
+                raise_type_error(
+                    tx,
+                    f"__annotate__ returned non-dict of type '{ann.python_type_name()}'",
+                )
+            self.annotations = ann
+        if self.annotations is None:
+            self.annotations = variables.ConstDictVariable(
+                {}, mutation_type=ValueMutationNew()
+            )
+        return self.annotations
+
+    def _set_annotations(
+        self, tx: "InstructionTranslatorBase", value: "VariableTracker | None"
+    ) -> "VariableTracker":
+        # func_set_annotations: deletion and None both clear the slot, so the
+        # next read lazily rebuilds an empty dict; any other non-dict is a
+        # TypeError.
+        if value is not None and value.is_constant_match(None):
+            value = None
+        if value is not None and not issubclass(maybe_get_python_type(value), dict):
+            raise_type_error(tx, "__annotations__ must be set to a dict object")
+        self.annotations = value
+        # function___annotations___set_impl also clears func_annotate.
+        self.annotate = None
+        return ConstantVariable.create(None)
+
+    def _get_type_params(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+        return variables.TupleVariable([], mutation_type=ValueMutationNew())
+
+    def _get_annotate(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+        a = self.annotate
+        return a if a is not None else ConstantVariable.create(None)
+
+    def _set_annotate(
+        self, tx: "InstructionTranslatorBase", value: "VariableTracker | None"
+    ) -> "VariableTracker":
+        # function___annotate___set_impl
+        from .object_protocol import pycallable_check
+
+        if value is None:
+            raise_type_error(tx, "__annotate__ cannot be deleted")
+        if value.is_constant_match(None):
+            self.annotate = None
+        elif pycallable_check(maybe_get_python_type(value)):
+            self.annotate = value
+            self.annotations = None
+        else:
+            raise_type_error(tx, "__annotate__ must be callable or None")
+        return ConstantVariable.create(None)
+
+    def _set_type_params(
+        self,
+        tx: "InstructionTranslatorBase",
+        value: "VariableTracker | None",
+    ) -> None:
+        # func_set_type_params: del (NULL) is rejected too.
+        if value is None or not issubclass(maybe_get_python_type(value), tuple):
+            raise_type_error(tx, "__type_params__ must be set to a tuple")
+        store_attr_mutation(tx, self, "__type_params__", value)
+
+    def _get_closure(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+        c = self.closure
+        return c if c is not None else ConstantVariable.create(None)
+
+    tp_members = {
+        "__doc__": Member(
+            getset_load_or_build(lambda vt: vt.get_doc(), "__doc__"),
+            getset_set("__doc__"),
+        ),
+        "__module__": Member(
+            getset_load_or_build(lambda vt: vt.get_module(), "__module__"),
+            getset_set("__module__"),
+        ),
+        "__closure__": Member(_get_closure, readonly_setter),
+        # func_memberlist marks these READONLY; reads keep the existing path.
+        "__globals__": Member(unmodeled_get, readonly_setter),
+        "__builtins__": Member(unmodeled_get, readonly_setter),
+    }
+
+    tp_getset = {
+        "__defaults__": GetSet(_get_defaults, _set_defaults),
+        "__name__": GetSet(
+            getset_load_or_build(lambda vt: vt.get_name(), "__name__"),
+            _set_name,
+        ),
+        "__qualname__": GetSet(
+            getset_load_or_build(lambda vt: vt.get_qualname(), "__qualname__"),
+            _set_qualname,
+        ),
+        "__code__": GetSet(
+            getset_load_or_build(lambda vt: vt.get_code(), "__code__"),
+            unmodeled_setter,
+        ),
+        "__dict__": GetSet(
+            lambda s, tx: s.get_dict_vt(tx),
+            unmodeled_setter,
+        ),
+        "__kwdefaults__": GetSet(_get_kwdefaults, _set_kwdefaults),
+        "__annotations__": GetSet(_get_annotations, _set_annotations),
+        "__type_params__": GetSet(_get_type_params, _set_type_params),
+    }
+
+    if sys.version_info >= (3, 14):
+        tp_getset["__annotate__"] = GetSet(_get_annotate, _set_annotate)
 
     def self_args(self) -> list[VariableTracker]:
         return []
@@ -2433,13 +2669,12 @@ class NestedUserFunctionVariable(BaseUserFunctionVariable):
                 cells.append(cell)
             closure_cells = tuple(cells)
 
+        code = self.code.as_python_constant()
+        # MAKE_FUNCTION takes __name__ from co_name; fn_name is the qualname.
         func = types.FunctionType(
-            self.code.as_python_constant(),
-            self.f_globals,
-            self.fn_name.as_python_constant(),
-            argdefs=None,
-            closure=closure_cells,
+            code, self.f_globals, code.co_name, argdefs=None, closure=closure_cells
         )
+        func.__qualname__ = self.fn_name.as_python_constant()
         if self.defaults:
             func.__defaults__ = self.defaults.as_python_constant()
         if self.kwdefaults:
@@ -2472,18 +2707,6 @@ class NestedUserFunctionVariable(BaseUserFunctionVariable):
             return d.as_python_constant() if d else None
         return super().const_getattr(tx, name)
 
-    def call_obj_hasattr(
-        self, tx: "InstructionTranslatorBase", name: str
-    ) -> ConstantVariable:
-        if name == "__code__":
-            return VariableTracker.build(tx, hasattr(self, "code"))
-        if name == "__defaults__":
-            return VariableTracker.build(tx, hasattr(self, "defaults"))
-        vt = ConstantVariable.create(name)
-        if vt in self.get_dict_vt(tx):
-            return ConstantVariable.create(True)
-        return super().call_obj_hasattr(tx, name)
-
     def has_self(self) -> bool:
         return False
 
@@ -2497,22 +2720,25 @@ class NestedUserFunctionVariable(BaseUserFunctionVariable):
         kwargs: dict[str, VariableTracker],
     ) -> dict[str, VariableTracker]:
         code = self.get_code()
-        func = types.FunctionType(
-            code,
-            self.f_globals,
-            self.fn_name.as_python_constant(),
-            tuple(self.defaults.items) if self.defaults else None,  # type: ignore[attr-defined]
-            tuple(make_cell(None) for _ in range(len(self.get_code().co_freevars))),
+        defaults = tuple(self.defaults.items) if self.defaults else ()  # type: ignore[attr-defined]
+        kwdefaults = (
+            self.kwdefaults.keys_as_python_constant() if self.kwdefaults else {}  # type: ignore[missing-attribute]
         )
-        if self.kwdefaults:
-            func.__kwdefaults__ = self.kwdefaults.keys_as_python_constant()  # type: ignore[missing-attribute]
-        try:
-            bound = inspect.signature(func).bind(*args, **kwargs)
-            bound.apply_defaults()
-        except TypeError as e:
-            raise BindArgsTypeError(e.args[0]) from e
-        result = dict(bound.arguments.items())
-        wrap_args_kwargs(parent.output.root_tx, result)  # type: ignore[arg-type]
+        result = bind_args_nested(
+            parent.output.root_tx,
+            code,
+            defaults,
+            kwdefaults,
+            args,
+            kwargs,  # type: ignore[arg-type]
+        )
+        # Match inspect.signature(), which renames a comprehension's ".N"
+        # iterator argument to "implicitN"; symbolic_convert expects that key.
+        if code.co_argcount and code.co_varnames[0].startswith("."):
+            result = {
+                k.replace(".", "implicit") if k.startswith(".") else k: v
+                for k, v in result.items()
+            }
         init_cellvars(parent, result, code)
 
         for idx, name in enumerate(code.co_freevars):
@@ -2557,7 +2783,12 @@ class NestedUserFunctionVariable(BaseUserFunctionVariable):
         else:
             codegen.extend_output([codegen.create_load_const(None)])
 
-        codegen.extend_output(create_call_function(7, False))
+        if sys.version_info >= (3, 14) and self.annotate is not None:
+            codegen(self.annotate)
+        else:
+            codegen.extend_output([codegen.create_load_const(None)])
+
+        codegen.extend_output(create_call_function(8, False))
 
         if self.wrapped_fn:
             codegen.add_push_null(
@@ -2604,9 +2835,10 @@ class WrappedNestedUserFunctionVariable(
             wrapped.defaults,
             wrapped.kwdefaults,
             wrapped.closure,
-            wrapped.wrapped_fn,
+            wrapped.annotations,
+            wrapped_fn=wrapped.wrapped_fn,
         )
-        self.annotations = wrapped.annotations
+        self.annotate = wrapped.annotate
         self.wrapped = wrapped
         self.context = context
 
@@ -2648,17 +2880,6 @@ class SkipFunctionVariable(VariableTracker):
         self.value = value
         self.reason = reason
 
-    def get_value_for_setattr(self) -> object | None:
-        mod = getattr(self.value, "__module__", None) or ""
-        if mod == "torch" or mod.startswith(("torch.", "torch_")):
-            return None
-        return self.value
-
-    def tp_richcompare_impl(self, tx, other, op):
-        from .object_protocol import object_richcompare
-
-        return object_richcompare(self, tx, other, op)
-
     def as_python_constant(self) -> Any:
         return self.value
 
@@ -2690,7 +2911,13 @@ class SkipFunctionVariable(VariableTracker):
         source = self.get_source()
         if source is not None:
             install_guard(
-                source.make_guard(functools.partial(GuardBuilder.HASATTR, attr=name))
+                source.make_guard(functools.partial(GuardBuilder.HASATTR, attr=name)),
+                recompile_hint=(
+                    f"Dynamo traced a lookup for attribute {name!r} on function "
+                    f"{self.value.__qualname__!r} while that attribute was missing. "
+                    "The compiled trace assumes this attribute remains absent; "
+                    "adding it could change the lookup's result."
+                ),
             )
         msg = f"'{type(self.value).__name__}' object has no attribute '{name}'"
         raise_observed_exception(
@@ -2699,6 +2926,13 @@ class SkipFunctionVariable(VariableTracker):
             args=[msg],
             kwargs={"name": ConstantVariable.create(name), "obj": self},
         )
+
+    def tp_richcompare_impl(
+        self, tx: "InstructionTranslatorBase", other: VariableTracker, op: str
+    ) -> VariableTracker:
+        from .object_protocol import python_constant_richcompare_impl
+
+        return python_constant_richcompare_impl(self, tx, other, op)
 
     @classmethod
     def create_with_source(cls, value: Any, source: Source) -> "SkipFunctionVariable":
@@ -2728,7 +2962,16 @@ class SkipFunctionVariable(VariableTracker):
             if not hasattr(value, "__self__") or isinstance(
                 value.__self__, types.ModuleType
             ):
-                install_guard(source.make_guard(GuardBuilder.BUILTIN_MATCH))
+                install_guard(
+                    source.make_guard(GuardBuilder.BUILTIN_MATCH),
+                    recompile_hint=(
+                        f"Dynamo recognized {source.name} as a C built-in function "
+                        "and did not trace inside it. It guards that "
+                        f"{source.name} still refers to the same function. Replacing it "
+                        "can trigger recompilation even when the call's result "
+                        "is ignored."
+                    ),
+                )
         elif not is_wrapper_or_member_descriptor(value):
             # These descriptors are not guaranteed to return the same object on
             # attribute lookup. They are unlikely to be changed, so we can skip
@@ -2916,13 +3159,17 @@ class SkipFunctionVariable(VariableTracker):
             )
         else:
             if config.dont_skip_tracing:
-                from .builder import SourcelessBuilder
+                from .. import trace_rules
 
-                # re-build the function, attempting to not skip
-                rebuilt_fn = SourcelessBuilder.create(tx, self.value)
+                # Re-run the trace rules under the patched config. Not
+                # SourcelessBuilder.create: it would return the VT side effects
+                # already track for this function, i.e. this skipped VT.
+                fn = cast(Callable[..., Any], self.value)
+                rule = trace_rules.lookup_callable(fn) or trace_rules.lookup(fn)
                 # if we still get SkipFunctionVariable, then we *really* should skip this function
-                if not isinstance(rebuilt_fn, SkipFunctionVariable):
-                    return rebuilt_fn.call_function(tx, args, kwargs)
+                if rule is not None and not issubclass(rule, SkipFunctionVariable):
+                    # pyrefly: ignore[bad-argument-count]
+                    return rule(self.value).call_function(tx, args, kwargs)
             qualname = getattr(self.value, "__qualname__", "<unknown qualname>")
             module_or = getattr(self.value, "__module__", None)
             module_name = "<unknown module>" if module_or is None else str(module_or)
@@ -3083,7 +3330,16 @@ class _WrappedSkipFunctionMethodDescriptorCommonVariable(ContextWrappedFunctionM
         source = self.get_source()
         if source is not None:
             install_guard(
-                source.make_guard(functools.partial(GuardBuilder.HASATTR, attr=name))
+                source.make_guard(functools.partial(GuardBuilder.HASATTR, attr=name)),
+                recompile_hint=(
+                    f"Dynamo traced a missing {name!r} attribute on a wrapper "
+                    f"around {self.value.__qualname__}. When a context decorator "
+                    "such as torch.no_grad() creates a wrapper, it can copy "
+                    "attributes from the callable being wrapped. Dynamo checks "
+                    "that the callable lacks this attribute because adding it "
+                    "could make the next wrapper expose it. This recompiles "
+                    "even if the wrapper is never called."
+                ),
             )
         msg = f"'{self.python_type_name()}' object has no attribute '{name}'"
         raise_observed_exception(
@@ -3105,9 +3361,9 @@ class _WrappedSkipFunctionMethodDescriptorCommonVariable(ContextWrappedFunctionM
     def tp_richcompare_impl(
         self, tx: "InstructionTranslatorBase", other: VariableTracker, op: str
     ) -> VariableTracker:
-        from .object_protocol import object_richcompare
-
-        return object_richcompare(self, tx, other, op)
+        # Wrapped functions are FunctionType, which inherits object's
+        # tp_richcompare; don't pick up SkipFunctionVariable's via the MRO.
+        return VariableTracker.tp_richcompare_impl(self, tx, other, op)
 
     def tp_getattro_impl(
         self, tx: "InstructionTranslatorBase", name: str
@@ -3188,9 +3444,11 @@ class WrapperUserFunctionVariable(BaseUserFunctionVariable):
     attribute. For example, torch.jit.script/trace have the original function at
     their _torchdynamo_inline attribute. Similarly, functions with
     __script_if_tracing_wrapper have the original attr at "__original_fn".
-    """
 
-    _cpython_type = types.FunctionType
+    The VT stands for the wrapper, not the inline target: attributes resolve
+    through the wrapper's real type and instance __dict__, as in CPython.
+    get_function()/get_code() return the inline target, for Dynamo's own use.
+    """
 
     def __init__(self, wrapper_obj: Any, attr_to_trace: str, **kwargs: Any) -> None:
         super().__init__(**kwargs)
@@ -3198,10 +3456,7 @@ class WrapperUserFunctionVariable(BaseUserFunctionVariable):
         self.attr_to_trace = attr_to_trace
 
     def python_type(self) -> type:
-        return types.FunctionType
-
-    def get_module(self) -> str:
-        return self.wrapper_obj.__module__
+        return type(self.wrapper_obj)
 
     def get_name(self) -> str:
         return self.wrapper_obj.__name__
@@ -3215,6 +3470,13 @@ class WrapperUserFunctionVariable(BaseUserFunctionVariable):
     def get_code(self) -> types.CodeType:
         return self.get_function().__code__
 
+    tp_getset = {
+        "__dict__": GetSet(
+            lambda s, tx: s.get_dict_vt(tx),
+            unmodeled_setter,
+        ),
+    }
+
     def tp_getattro_impl(
         self, tx: "InstructionTranslatorBase", name: str
     ) -> VariableTracker:
@@ -3226,6 +3488,14 @@ class WrapperUserFunctionVariable(BaseUserFunctionVariable):
 
     def get_function(self):
         return getattr(self.wrapper_obj, self.attr_to_trace)
+
+    def call_obj_hasattr(
+        self, tx: "InstructionTranslatorBase", name: str
+    ) -> ConstantVariable:
+        se_result = self._hasattr_check_side_effects(tx, name)
+        if se_result is not None:
+            return se_result
+        return VariableTracker.build(tx, hasattr(self.wrapper_obj, name))
 
     def lookup_instance_dict(
         self, tx: "InstructionTranslatorBase", name: str
@@ -3335,6 +3605,30 @@ class WrapperUserFunctionVariable(BaseUserFunctionVariable):
         return self.wrapper_obj
 
 
+class FunctionWrapperVariable(WrapperUserFunctionVariable):
+    """A wrapper that is itself a function (torch.compile, script_if_tracing)."""
+
+    _cpython_type = types.FunctionType
+
+    tp_getset = {
+        "__name__": GetSet(
+            getset_load_or_build(lambda vt: vt.get_name(), "__name__"),
+            _set_name,
+        ),
+        "__qualname__": GetSet(
+            getset_load_or_build(lambda vt: vt.get_qualname(), "__qualname__"),
+            _set_qualname,
+        ),
+    }
+
+
+class LruCacheWrapperVariable(WrapperUserFunctionVariable):
+    """functools.lru_cache wrapper: update_wrapper copies the function attrs
+    into its instance __dict__, and its type defines no other slot."""
+
+    _cpython_type = functools._lru_cache_wrapper
+
+
 class WrapperUserMethodVariable(BaseUserFunctionVariable):
     """
     Similar to WrapperUserFunctionVariable, but for methods. Sibling class
@@ -3369,9 +3663,6 @@ class WrapperUserMethodVariable(BaseUserFunctionVariable):
 
     def self_args(self) -> list[VariableTracker]:
         return [self.obj]
-
-    def get_module(self) -> str:
-        return self.fn.get_module()
 
     def get_name(self) -> str:
         return self.fn.get_name()
@@ -3773,6 +4064,8 @@ class FunctoolsPartialVariable(VariableTracker):
 
     _nonvar_fields = {
         "original_cache_hash",
+        "flattenable",
+        "dict_state_source",
         *VariableTracker._nonvar_fields,
     }
 
@@ -3782,6 +4075,12 @@ class FunctoolsPartialVariable(VariableTracker):
         args: list[VariableTracker],
         keywords: dict[str, VariableTracker],
         original_cache_hash: Any = None,
+        flattenable: bool = False,
+        dict_state_source: Source | None = None,
+        native_fields: tuple[
+            VariableTracker, list[VariableTracker], dict[str, VariableTracker]
+        ]
+        | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -3794,11 +4093,15 @@ class FunctoolsPartialVariable(VariableTracker):
         self.keywords = keywords
         # Store cache_hash from the original partial for SAC context_fn caching
         self.original_cache_hash = original_cache_hash
-
-    def tp_richcompare_impl(self, tx, other, op):
-        from .object_protocol import object_richcompare
-
-        return object_richcompare(self, tx, other, op)
+        # Whether functools.partial(self, ...) unwraps self, as CPython's
+        # partial_new does for a partial whose instance dict was never created.
+        # Callers opt in only when they know the dict is unset.
+        self.flattenable = flattenable
+        # For a partial built from a real object, the source of its dict state
+        # (None while unset), which flattenable was computed from.
+        self.dict_state_source = dict_state_source
+        # Public member projections can differ from the fields partial_new merges.
+        self.native_fields = native_fields
 
     def python_type(self) -> type:
         return functools.partial
@@ -3835,6 +4138,13 @@ class FunctoolsPartialVariable(VariableTracker):
         self, tx: "InstructionTranslatorBase", name: str
     ) -> ConstantVariable:
         # functools.partial uses slots, so attributes are constant
+        if name == "__dict__":
+            unimplemented(
+                gb_type="functools.partial instance dictionary",
+                context="partial.__dict__",
+                explanation="Accessing functools.partial.__dict__ can create the instance dictionary, which torch.compile cannot replay.",
+                hints=[*graph_break_hints.SUPPORTABLE],
+            )
         return VariableTracker.build(tx, hasattr(functools.partial(identity), name))
 
     # func / args / keywords are read-only members on partial objects.
@@ -3860,9 +4170,18 @@ class FunctoolsPartialVariable(VariableTracker):
     def tp_getattro_impl(
         self, tx: "InstructionTranslatorBase", name: str
     ) -> VariableTracker:
+        if name == "__dict__":
+            unimplemented(
+                gb_type="functools.partial instance dictionary",
+                context="partial.__dict__",
+                explanation="Accessing functools.partial.__dict__ can create the instance dictionary, which torch.compile cannot replay.",
+                hints=[*graph_break_hints.SUPPORTABLE],
+            )
         try:
             return super().tp_getattro_impl(tx, name)
         except NotImplementedError:
+            if hasattr(functools.partial(identity), name):
+                raise
             raise_observed_exception(AttributeError, tx, args=[name])
 
     def as_python_constant(self) -> Any:
@@ -3908,9 +4227,6 @@ class PolyfilledFunctionVariable(VariableTracker):
         install_guard(source.make_guard(GuardBuilder.CLOSURE_MATCH))
 
         return cls(value, source=source)
-
-    def get_value_for_setattr(self) -> object | None:
-        return self.fn
 
     def __init__(self, fn: _F, **kwargs: Any) -> None:
         super().__init__(**kwargs)
@@ -4035,12 +4351,12 @@ class PolyfilledFunctionVariable(VariableTracker):
 
         return python_constant_richcompare_impl(self, tx, other, op)
 
-    def hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
+    def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
         try:
             # CPython wrapper_hash
             return hash(self.as_python_constant()), False
         except NotImplementedError:
-            return super().hash_impl(tx)
+            return super().tp_hash_impl(tx)
 
     def as_python_constant(self) -> Any:
         return self.fn
@@ -4640,7 +4956,16 @@ class CreateTMADescriptorStableVariable(VariableTracker):
                 default_source = DefaultsSource(factory_source, name, is_kw=True)
             else:
                 default_source = DefaultsSource(factory_source, default_index)
-            install_guard(default_source.make_guard(GuardBuilder.CONSTANT_MATCH))
+            install_guard(
+                default_source.make_guard(GuardBuilder.CONSTANT_MATCH),
+                recompile_hint=(
+                    f"Dynamo traced {descriptor_module}.{descriptor_class}.from_tensor "
+                    f"with {name!r} equal to its default. The compiled descriptor is "
+                    "reconstructed by calling from_tensor with only the tensor and "
+                    "block shape, so that default must stay the same. Changing it  "
+                    f"recompiles even when this call explicitly supplies {name!r}."
+                ),
+            )
         return TMADescriptorStableVariable(  # noqa: RVT001
             tensor=cast("TensorVariable", tensor),
             block_shape=cast("ListVariable", block_shape),
@@ -4675,9 +5000,17 @@ class PyTreeGetNodeTypeFunctionVariable(UserFunctionVariable):
                 tx, f"pytree_get_node_type requires exactly 1 argument, got {len(args)}"
             )
         type_source = None
-        if args[0].source:
-            install_guard(args[0].source.make_guard(GuardBuilder.TYPE_MATCH))
-            type_source = TypeSource(args[0].source)
+        if arg_source := args[0].source:
+            install_guard(
+                arg_source.make_guard(GuardBuilder.TYPE_MATCH),
+                recompile_hint=(
+                    f"Dynamo resolved the type of {strip_local_scope(arg_source.name)!r} "
+                    "while tracing torch.utils._pytree._get_node_type. The traced "
+                    "code may depend on that type, so changing it requires "
+                    "recompilation."
+                ),
+            )
+            type_source = TypeSource(arg_source)
         python_type = args[0].python_type()
         if is_namedtuple_class(python_type):
             collections_source = ImportSource("collections")
