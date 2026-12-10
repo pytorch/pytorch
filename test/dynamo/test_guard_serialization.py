@@ -43,7 +43,6 @@ from torch._dynamo.exc import PackageError
 from torch._dynamo.guards import (
     _Missing,
     CheckFunctionManager,
-    CompileId,
     GuardsStatePickler,
     is_portable_function_guard,
     is_portable_identity_guard,
@@ -69,7 +68,7 @@ from torch._dynamo.utils import (
     get_type_dict_no_user_code,
     get_type_mro_no_user_code,
 )
-from torch._guards import compile_context, CompileContext, tracing
+from torch._guards import compile_context, CompileContext, CompileId, tracing
 from torch.overrides import TorchFunctionMode
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
@@ -3484,6 +3483,12 @@ class TestGuardsStatePickler(torch._inductor.test_case.TestCase):
         GuardsStatePickler({}, {}, {}, {}, buf).dump({"cell": empty[0]})
         self.assertTrue(_cell_is_empty(load_guards_state(buf.getvalue())["cell"]))
 
+    def test_reduce_lock_type(self):
+        lock_type = type(threading.Lock())
+        buf = io.BytesIO()
+        GuardsStatePickler({}, {}, {}, {}, buf).dump(lock_type)
+        self.assertIs(load_guards_state(buf.getvalue()), lock_type)
+
     def test_reduce_dict_keys_type(self):
         self.assertEqual(list(GuardsStatePickler._unpickle_dict_keys(["a"])), ["a"])
         d = type("Mapping", (dict,), {"__class__": list})()
@@ -4733,6 +4738,80 @@ class TestGuardSerialization(TestGuardSerializationBase):
             self.assertEqual("DICT_CONTAINS:" in str(manager), not keep_class)
         for cls, expected in ((base, True), (dict, not keep_class), (type, False)):
             self._test_check_fn(*managers, {"x": x, "cls": cls}, expected)
+
+    def test_ordered_dict_string_key_guard_skips_subclass_equality(self):
+        events = []
+
+        class Key(str):
+            __slots__ = ()
+            __hash__ = str.__hash__
+
+            def __eq__(self, other):
+                events.append("eq")
+                return super().__eq__(other)
+
+        def fn(x, mapping):
+            mapping["a"] = x + 1
+            return mapping["a"]
+
+        mapping = collections.OrderedDict(a=1)
+        inputs = {"x": torch.ones(1), "mapping": mapping}
+        check = self._roundtrip_checks("DICT_KEYS_MATCH", fn, inputs)
+        mapping.clear()
+        mapping[Key("a")] = 1
+        check(inputs, False)
+        self.assertEqual(events, [])
+
+    def test_sparse_ordered_dict_enum_lookup(self):
+        def fn(x, mapping):
+            try:
+                return x + mapping[_Mode.FAST]
+            except KeyError:
+                return x - 1
+
+        x = torch.ones(1)
+        mapping = collections.OrderedDict([(_Mode.SLOW, 2), (_Mode.FAST, 5)])
+        del mapping[_Mode.SLOW]
+        optimized = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(optimized(x, mapping), x + 5)
+        check = self._roundtrip_checks(
+            "ORDERED_DICT_UNIQUE_ENUM_KEY", fn, {"x": x, "mapping": mapping}
+        )
+        check({"x": x, "mapping": collections.OrderedDict([(_Mode.FAST, 5)])}, True)
+        check({"x": x, "mapping": {}}, False)
+        replacement = collections.OrderedDict([(_Mode.SLOW, 5)])
+        check({"x": x, "mapping": replacement}, False)
+        self.assertEqual(optimized(x, replacement), x - 1)
+
+        class Other:
+            # A competing hash can run equality before the enum identity lookup.
+            def __hash__(self):
+                return hash(_Mode.FAST)
+
+        collision = collections.OrderedDict([(Other(), 3), (_Mode.FAST, 5)])
+        collision.move_to_end(_Mode.FAST, last=False)
+        check({"x": x, "mapping": collision}, False)
+
+        # A base dict mutation can preserve the linked hash while changing the backing entry.
+        inconsistent = collections.OrderedDict([(_Mode.FAST, 5)])
+        dict.clear(inconsistent)
+        with mock.patch.object(_Mode, "__hash__", lambda key: 1 - (hash(key.name) & 1)):
+            dict.__setitem__(inconsistent, _Mode.FAST, 5)
+        check({"x": x, "mapping": inconsistent}, False)
+
+    def test_ordered_dict_stored_hashes_refuse_serialization(self):
+        def fn(x, mapping):
+            return x + next(iter(mapping.values()))
+
+        with self.assertRaisesRegex(
+            PackageError, "ORDERED_DICT_STORED_HASHES guard cannot be serialized"
+        ):
+            self._test_serialization(
+                "ORDERED_DICT_STORED_HASHES",
+                fn,
+                torch.ones(1),
+                collections.OrderedDict([(_Mode.FAST, 5)]),
+            )
 
     @parametrize("reordered", [False, True])
     def test_native_ordered_dict_order(self, reordered):

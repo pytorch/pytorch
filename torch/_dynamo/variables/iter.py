@@ -1031,11 +1031,13 @@ class DictReverseIterator(DictViewIterator):
 
     @classmethod
     def from_view(
-        cls, tx: "InstructionTranslatorBase", view: "variables.DictViewVariable"
+        cls, tx: "InstructionTranslatorBase", view: "variables.BaseDictViewVariable"
     ) -> "DictReverseIterator":
         return cls(view, modified=tx.output.side_effects.is_modified(view.dv_dict))
 
-    def __init__(self, view: "variables.DictViewVariable", *, modified: bool) -> None:
+    def __init__(
+        self, view: "variables.BaseDictViewVariable", *, modified: bool
+    ) -> None:
         owner = view.dv_dict
         if view.kv is None:
             raise AssertionError("expected a dictionary view")
