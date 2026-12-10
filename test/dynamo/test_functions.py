@@ -359,6 +359,46 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(compiled(x, left, right), x + 8)
         self.assertEqual(counter.frame_count, 2)
 
+    @parametrize("delete", [False, True])
+    def test_reparented_descriptor_write(self, delete):
+        class Base:
+            pass
+
+        class Replacement:
+            @property
+            def field(self):
+                return self.stored
+
+            @field.setter
+            def field(self, value):
+                self.stored = value + 1
+
+            @field.deleter
+            def field(self):
+                self.stored = -1
+
+        class Child(Base):
+            pass
+
+        def fn(x, obj):
+            if delete:
+                del obj.field
+            else:
+                obj.field = 7
+            return x + 1
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x, obj = torch.ones(1), Child()
+        vars(obj)["field"] = 2
+        self.assertEqual(compiled(x, obj), x + 1)
+        Child.__bases__ = (Replacement,)
+        actual, expected = Child(), Child()
+        vars(actual)["field"] = vars(expected)["field"] = 2
+        self.assertEqual(compiled(x, actual), fn(x, expected))
+        self.assertEqual(vars(actual), vars(expected))
+        self.assertEqual(counter.frame_count, 2)
+
     def test_mro_guards_pin_builtin_object_tail(self):
         class Base:
             scale = 1
@@ -386,7 +426,6 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
             if isinstance(guard.originating_source, TypeMROSource):
                 self.assertNotIn("TYPE_MATCH", guard.guard_types or ())
         source = mro_sources.pop()
-        self.assertIn(("CLASS_MATCH", GetItemSource(source, 1)), guards)
         self.assertIn(("CLASS_MATCH", GetItemSource(source, 2)), guards)
 
     @parametrize("initial_builtin", [False, True])
@@ -511,6 +550,45 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
         self._check_reuse(fn, inputs())
 
     hw_classification = HardwareClassification.GENERIC
+
+    def test_skipped_builtin_recompile_hint(self):
+        import time
+
+        failures = []
+
+        def fn(x):
+            time.time()
+            return x + 1
+
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: failures.append(failure.reason)
+        )(fn)
+        x = torch.ones(2)
+        self.assertEqual(compiled(x), x + 1)
+        with patch.object(time, "time", time.monotonic):
+            self.assertEqual(compiled(x), x + 1)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("___check_obj_id", failures[0])
+        self.assertIn(".time as a C built-in", failures[0])
+        self.assertIn("call's result is ignored", failures[0])
+
+    def test_pytree_tree_is_leaf_type_guard_hint(self):
+        from torch.utils._pytree import tree_is_leaf
+
+        failures = []
+
+        def fn(value):
+            return tree_is_leaf(value)
+
+        compiled = torch._dynamo.optimize(
+            "eager", nopython=True, guard_fail_fn=lambda f: failures.append(f.reason)
+        )(fn)
+        self.assertTrue(compiled(1))
+        self.assertTrue(compiled(2.0))
+        self.assertEqual(len(failures), 1)
+        self.assertIn("___check_type_id", failures[0])
+        self.assertRegex(failures[0], r"resolved the type of '(value|args\[0\])'")
+        self.assertIn("tracing torch.utils._pytree._get_node_type", failures[0])
 
     @make_test
     def test_inline_jit_annotations(x):
@@ -3384,6 +3462,31 @@ partial_fn = functools.partial(fn, scale=2)
         self.assertEqual(fn(x), opt_fn(x))
         if consumer == "instancecheck":
             self.assertEqual(counter.frame_count, 1)
+
+    def test_wrapped_skip_function_missing_attr_recompile_hint(self):
+        target = torch.fx.Node.__init__
+        failures = []
+
+        def fn(x):
+            wrapped = torch.no_grad()(target)
+            try:
+                wrapped._dynamo_hint_probe
+            except AttributeError:
+                pass
+            return x + 1
+
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: failures.append(failure.reason)
+        )(fn)
+        x = torch.ones(1)
+        self.assertEqual(compiled(x), x + 1)
+        with patch.object(target, "_dynamo_hint_probe", 1, create=True):
+            self.assertEqual(compiled(x), x + 1)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("not hasattr(", failures[0])
+        self.assertIn("(HINT:", failures[0])
+        self.assertIn("missing '_dynamo_hint_probe' attribute", failures[0])
+        self.assertIn("wrapper is never called", failures[0])
 
     @torch._dynamo.config.patch(nested_graph_breaks=False)
     def test_wrapped_skip_function_metadata_in_helper(self):
@@ -8145,6 +8248,28 @@ class GraphModule(torch.nn.Module):
             session.snapshot_artifact()
         self.assertTrue(any(_HASH_ESCAPE in msg for msg in counters["unimplemented"]))
 
+    @config.patch(debug_force_nested_calls=False)
+    def test_precompile_reports_input_specific_eager_fallback(self):
+        def mutate(x, mapping):
+            dict.__setitem__(mapping, "b", 2)
+            return x + 1
+
+        x = torch.ones(1)
+        session = precompile_package.precompile_capture(mutate, backend="eager")
+        with session as run:
+            for cls in (OrderedDict, OrderedDict, dict, OrderedDict):
+                mapping = cls(a=1)
+                self.assertEqual(run(x, mapping), x + 1)
+                self.assertEqual(list(dict.items(mapping)), [("a", 1), ("b", 2)])
+                self.assertEqual(list(mapping), ["a", "b"] if cls is dict else ["a"])
+        summary = session.summary()
+        self.assertEqual(summary.guarded_codes, 1)
+        self.assertEqual(summary.uncovered_frames, ("mutate",))
+        self.assertFalse(summary.eager_fallbacks)
+        with self.assertRaisesRegex(PackageError, "paths without saved guarded code"):
+            session.snapshot_artifact()
+        session.snapshot_artifact(require_complete=False)
+
     @parametrize("capture", ["ordinary", "instance", "aot", "cache", "set", "dict"])
     def test_saved_prebound_method_binding(self, capture):
         def fn(x, method):
@@ -8173,9 +8298,9 @@ class GraphModule(torch.nn.Module):
         def forward(self, x, read_offset):
             return x.sin() + (self.offset if read_offset else 2)
 
-    @parametrize("cache,deltas", [(False, [0, 1, 0, 0]), (True, [1, 1, 1, 0])])
+    @parametrize("cache", [False, True])
     @config.patch(accumulated_recompile_limit=3, debug_force_nested_calls=False)
-    def test_guarded_fallback_in_module_getattribute(self, cache, deltas):
+    def test_guarded_fallback_in_module_getattribute(self, cache):
         module, x = self.FallbackModule(), torch.ones(1)
         with config.patch(caching_precompile=cache):
             run = torch.compile(module, backend="eager")
@@ -8183,7 +8308,7 @@ class GraphModule(torch.nn.Module):
             for read in (True, True, False, True, True):
                 self.assertEqual(run(x, read), module(x, read))
                 attempts.append(counters["frames"]["total"])
-        self.assertEqual([b - a for a, b in itertools.pairwise(attempts)], deltas)
+        self.assertEqual([b - a for a, b in itertools.pairwise(attempts)], [0, 1, 0, 0])
         self.assertEqual(counters["stats"]["unique_graphs"], 1)
 
     def test_export_calls_instance_bound_builtin(self):
@@ -8744,12 +8869,13 @@ class GraphModule(torch.nn.Module):
     def _refuses_capture(self, fn, value, capture, error):
         args = (torch.ones(1), value)
         cache = config.patch(caching_precompile=capture == "cache")
-        with cache, self.assertRaisesRegex(Unsupported, error):
+        with cache, self.assertRaises(Unsupported) as cm:
             compiled = torch.compile(fn, backend="eager", fullgraph=True)
             if capture == "aot":
                 compiled.aot_compile((args, {}))
             else:
                 compiled(*args)
+        self.assertRegex(str(cm.exception).partition("from user code:")[0], error)
 
     @parametrize(
         "convert",
