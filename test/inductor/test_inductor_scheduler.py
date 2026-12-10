@@ -62,7 +62,7 @@ from torch._inductor.utils import (
 )
 from torch._inductor.virtualized import V
 from torch.fx.experimental.symbolic_shapes import DimDynamic, ShapeEnv
-from torch.testing._internal.common_cuda import SM70OrLater
+from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_TRITON
 from torch.testing._internal.common_device_type import (
     dtypes,
     instantiate_device_type_tests,
@@ -743,11 +743,13 @@ class TestUnbackedTiling(TestCase):
         env, _ = self._shape_env(unbacked)
         with V.set_graph_handler(Mock(sizevars=SizeVarAllocator(env))):
             result = BlockPatternMatcher.match_mod_div_block_expr(
-                indexing, index, numel, 2
+                indexing, {index: numel}
             )
         self.assertIsNotNone(result)
-        self.assertEqual(result[0][0], leading)
-        self.assertEqual(PythonPrinter().doprint(result[0][0]), str(leading))
+        self.assertEqual(result.dims[index], [leading, divisor])
+        self.assertEqual(result.strides[index], [divisor, 1])
+        self.assertEqual(result.offset, 0)
+        self.assertEqual(PythonPrinter().doprint(result.dims[index][0]), str(leading))
         self.assertEqual(env.guards, [])
         self.assertEqual(env.deferred_runtime_asserts, {})
 
@@ -3643,7 +3645,7 @@ class TestScheduler(TestCase):
         self.assertFalse(cleaned.skip_cudagraph)
 
     @dtypes(torch.float, torch.float16)
-    @skipCUDAIf(not SM70OrLater, "GPU capability is < SM70")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "GPU capability is < SM70")
     @xfailIfNoAcceleratorTriton
     def test_disable_get_estimated_runtime_logging(self, device, dtype):
         if device == "cpu":
@@ -3665,7 +3667,7 @@ class TestScheduler(TestCase):
 
     @xfailIfNoAcceleratorTriton
     @dtypes(torch.float, torch.float16)
-    @skipCUDAIf(not SM70OrLater, "GPU capability is < SM70")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "GPU capability is < SM70")
     @parametrize(
         "options",
         [

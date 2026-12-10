@@ -105,6 +105,19 @@ class TriageWorkflowContract(unittest.TestCase):
     def test_model_job_holds_no_write_scope(self):
         self.assertEqual(PLAN["permissions"], PLAN_PERMISSIONS)
 
+    def test_model_github_token_is_read_only(self):
+        # Without permission-* inputs the token inherits every app permission.
+        mint = step(PLAN, lambda s: "create-github-app-token" in s.get("uses", ""))
+        scopes = {k: v for k, v in mint["with"].items() if k.startswith("permission-")}
+        self.assertEqual(scopes, {"permission-issues": "read"})
+        # A missing secret or an App outage falls back to GITHUB_TOKEN rather
+        # than leaving new issues untriaged.
+        self.assertEqual(mint["id"], "app-token")
+        self.assertIs(mint.get("continue-on-error"), True)
+        agent = step(PLAN, lambda s: s.get("uses") == "./.github/actions/pi-agent")
+        token = "${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}"
+        self.assertEqual(agent["env"]["GH_TOKEN"], token)
+
     def test_model_gets_only_read_only_tools(self):
         agent = step(PLAN, lambda s: s.get("uses") == "./.github/actions/pi-agent")
         tools = set(agent["with"]["tools"].split(","))

@@ -220,6 +220,9 @@ class FSDPParam:
         DTensorSpec | None
     )  # set for DTensor params (SPMD or TP/EP)
     all_gather_outputs: list[torch.Tensor]  # 1D
+    # Whether all_gather_outputs view a parameter-major all-gather output, which
+    # the all-gather comm owns (see AllGather)
+    all_gather_outputs_owned_by_comm: bool
     _default_all_gather_output_layouts: tuple[_AllGatherOutputLayout, ...]
     # All-gather extension attributes, describing the latest all_gather_inputs call
     _all_gather_metadata: Any | None
@@ -268,6 +271,7 @@ class FSDPParam:
             self._init_sharded_post_forward_param_metadata(param)
         self._init_extensions()
         self.all_gather_outputs: list[torch.Tensor] = []
+        self.all_gather_outputs_owned_by_comm = False
         self._param_fqn: str | None = None  # prefixed from root module
         # TODO: Remove this padding logic once DTensor pads the local tensor:
         # https://github.com/pytorch/pytorch/issues/113045
@@ -991,7 +995,7 @@ class FSDPParam:
             unsharded_tensor,
             self._orig_size,
             self._contiguous_orig_stride,
-            storage_offset=0,
+            storage_offset=unsharded_tensor.storage_offset(),
         )
         if self.is_spmd_types:
             pass  # keep as plain tensor; spmd_types restored before module compute
@@ -1182,6 +1186,8 @@ class FSDPParam:
             alloc_storage(tensor)
 
     def free_all_gather_outputs(self) -> None:
+        if self.all_gather_outputs_owned_by_comm:
+            return
         for tensor in self.all_gather_outputs:
             free_storage(tensor)
 
