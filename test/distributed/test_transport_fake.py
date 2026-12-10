@@ -133,6 +133,7 @@ class TestFakeTransport(TransportTestMixin, TestCase):
 
     def test_close_wakes_notification_waiter_and_async_close(self):
         transport = FakeTransport()
+        self.addCleanup(transport.close)
         waiting = threading.Event()
         orig_wait = transport._notify_cv.wait
 
