@@ -13511,28 +13511,27 @@ class <lambda>(torch.nn.Module):
     @skipCUDAIf(not SM70OrLater, "triton")
     @parametrize("dynamic", [True, False])
     def test_cond_nested_while_loop_schema_no_crash(self, device, dynamic):
-        # Nested while_loop schemas are flattened; detection must not crash on
-        # low-arity while_loop calls when building the outer cond schema.
+        # A single-carry nested while_loop has more FX args than flattened
+        # schema args; building the outer cond schema must not assert on it.
         class M(torch.nn.Module):
-            def forward(self, p, y, x):
-                def cond_fn(y, x):
+            def forward(self, p, y):
+                def cond_fn(y):
                     return y.sum() < 3
 
-                def body_fn(y, x):
-                    return (y + 1, x)
+                def body_fn(y):
+                    return (y + 1,)
 
-                def tb(y, x):
-                    return while_loop(cond_fn, body_fn, (y, x))
+                def tb(y):
+                    return while_loop(cond_fn, body_fn, (y,))
 
-                def fb(y, x):
-                    return (y, x)
+                def fb(y):
+                    return (y - 1,)
 
-                return torch.cond(p, tb, fb, (y, x))
+                return torch.cond(p, tb, fb, (y,))
 
         p = torch.tensor(True)
         y = torch.zeros(2)
-        x = torch.ones(2)
-        self.check(M, (p, y, x), device, dynamic)
+        self.check(M, (p, y), device, dynamic)
 
     @skipIfTorchDynamo("Graph is not captured by backend if test with dynamo")
     @skipCUDAIf(not SM70OrLater, "triton")

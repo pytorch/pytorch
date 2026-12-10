@@ -1,7 +1,7 @@
 # mypy: allow-untyped-defs
 import contextlib
 import functools
-import inspect
+import logging
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, ExitStack, nullcontext
 from dataclasses import dataclass
@@ -41,6 +41,9 @@ from torch.fx.passes.runtime_assert import insert_deferred_runtime_asserts
 from torch.fx.passes.shape_prop import _extract_tensor_metadata, TensorMetadata
 from torch.multiprocessing.reductions import StorageWeakRef
 from torch.utils._python_dispatch import is_traceable_wrapper_subclass
+
+
+log = logging.getLogger(__name__)
 
 
 @dataclass
@@ -1284,7 +1287,7 @@ def _iter_nested_graph_modules(
 ) -> Iterable[torch.fx.GraphModule]:
     # Child graphs reach a node as a get_attr submodule or as a (possibly
     # container-nested) HOP arg/kwarg, same pattern as effect scanning.
-    if node.op == "get_attr":
+    if node.op == "get_attr" and isinstance(node.target, str):
         attr = getattr(gm, node.target, None)
         if isinstance(attr, torch.fx.GraphModule):
             yield attr
@@ -1325,63 +1328,31 @@ def _resolve_node_value_for_schema(gm: torch.fx.GraphModule, value: Any) -> Any:
     return _get_example_value(value)
 
 
-def _mutated_indices_str(
-    gm: torch.fx.GraphModule, seen: set[int] | None = None
-) -> str:
-    placeholders = [
-        _get_example_value(n)
-        for n in gm.graph.find_nodes(op="placeholder")
-        if isinstance(n, torch.fx.Node) and "val" in n.meta
-    ]
-    inp_storage_map = {
-        _tensor_storage(inp): i
-        for i, inp in enumerate(placeholders)
-        if isinstance(inp, torch.Tensor)
-    }
-    idxs = list(
-        dict.fromkeys(_collect_mutated_input_indices(gm, inp_storage_map, seen))
-    )
-    return ",".join(str(i) for i in idxs)
+# Branches of these HOPs are traced on the parent's fakes, so the subgraph walk
+# in _collect_mutated_input_indices already maps their writes to parent inputs.
+_HOPS_SHARING_PARENT_FAKES = ("cond", "switch")
 
 
-def _try_hop_schema(
-    gm: torch.fx.GraphModule,
-    node: torch.fx.Node,
-    seen: set[int] | None = None,
-) -> Any | None:
+def _try_hop_schema(gm: torch.fx.GraphModule, node: torch.fx.Node) -> Any | None:
     if not isinstance(node.target, HigherOrderOperator):
+        return None
+    if node.target.name() in _HOPS_SHARING_PARENT_FAKES:
         return None
     if not _has_gen_schema(node.target):
         return None
+    resolve = functools.partial(_resolve_node_value_for_schema, gm)
+    fake_args, fake_kwargs = pytree.tree_map(resolve, (node.args, node.kwargs))
+    # gen_schema may materialize subgraphs and allocate inputs; run it under the
+    # graph's fake mode so Inductor lowering (no ambient fake mode) never
+    # allocates real tensors.
+    fake_mode = detect_fake_mode(pytree.tree_leaves((fake_args, fake_kwargs)))
+    if fake_mode is None:
+        return None
     try:
-        fake_args = pytree.tree_map(
-            lambda x: _resolve_node_value_for_schema(gm, x), node.args
-        )
-        fake_kwargs = pytree.tree_map(
-            lambda x: _resolve_node_value_for_schema(gm, x), node.kwargs
-        )
-        # while_loop/map mark writes via mutated_arg_indices; infer from the
-        # body GraphModule when the FX node has not been functionalized yet.
-        if not fake_kwargs.get("mutated_arg_indices"):
-            try:
-                params = inspect.signature(type(node.target).gen_schema).parameters
-            except (TypeError, ValueError):
-                params = {}
-            if "mutated_arg_indices" in params:
-                body_gms = [
-                    leaf
-                    for leaf in pytree.tree_leaves(fake_args)
-                    if isinstance(leaf, torch.fx.GraphModule)
-                ]
-                if body_gms:
-                    fake_kwargs = {
-                        **fake_kwargs,
-                        "mutated_arg_indices": _mutated_indices_str(
-                            body_gms[-1], seen
-                        ),
-                    }
-        return node.target.gen_schema(*fake_args, **fake_kwargs)
+        with fake_mode:
+            return node.target.gen_schema(*fake_args, **fake_kwargs)
     except Exception:
+        log.debug("gen_schema failed for nested %s", node.target, exc_info=True)
         return None
 
 
@@ -1390,10 +1361,12 @@ def _schema_write_args(
 ) -> Iterable[Any]:
     """Yield call-site args that schema marks is_write.
 
-    HopSchema arguments are flattened leaves (see HopSchemaGenerator); FX
-    ``node.args`` still hold containers (e.g. cond operands tuple). Flatten
-    via the schema tree_spec / filtered kwargs before pairing. OpOverload
-    schemas bind with zip_schema so kwarg-only writes are included.
+    HopSchema arguments are flattened leaves (see HopSchemaGenerator) while FX
+    ``node.args`` still hold containers (e.g. while_loop carried inputs), so
+    the call-site args are pytree-flattened (dropping non-schema kwargs such
+    as ``mutated_arg_indices``) before pairing. If the flattened count does
+    not match the schema, no writes are reported. OpOverload schemas bind with
+    zip_schema so kwarg-only writes are included.
     """
     if isinstance(schema, HopSchema) and schema.tree_spec is not None:
         schema_kwarg_names = {a.name for a in schema.arguments if a.kwarg_only}
@@ -1424,11 +1397,10 @@ def _collect_mutated_input_indices(
 ) -> list[int]:
     """Indices into ``gm`` placeholders whose storages are written.
 
-    Scans OpOverload ``is_write`` args (including kwarg Tensor lists), nested
-    HOP schemas when available (flattened via ``HopSchema.tree_spec``), and
-    recurses into nested HOP / get_attr GraphModules so nested ``cond``
-    mutations are visible to the outer schema
-    (https://github.com/pytorch/pytorch/issues/201742).
+    Scans OpOverload ``is_write`` args (including kwarg Tensor lists), the
+    schemas of nested HOPs other than cond/switch, and recurses into nested
+    HOP / get_attr GraphModules so nested ``cond`` mutations are visible to the
+    outer schema (https://github.com/pytorch/pytorch/issues/201742).
     """
     if seen is None:
         seen = set()
@@ -1443,12 +1415,10 @@ def _collect_mutated_input_indices(
             if isinstance(node.target, OpOverload):
                 schema = node.target._schema
             else:
-                schema = _try_hop_schema(gm, node, seen)
+                schema = _try_hop_schema(gm, node)
             if schema is not None:
                 for arg in _schema_write_args(schema, node.args, node.kwargs):
-                    _record_mutated_storage_leaves(
-                        arg, inp_storage_map, mutated_inputs
-                    )
+                    _record_mutated_storage_leaves(arg, inp_storage_map, mutated_inputs)
 
         for sub_gm in _iter_nested_graph_modules(gm, node):
             sub_placeholders = [
