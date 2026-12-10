@@ -43,8 +43,11 @@ _MISSING_GLOBAL_RE = re.compile(r"KeyError on G\[(?P<name>[^\[\]]*)\]")
 # it, and the artifact carries the dict only where the graph lifted a value read
 # through it. None of the three is a name the define-this-global advice
 # (AOTCompiledFunction._missing_global_hint in aot_compile.py) can send a caller
-# to define. Constant-result names have no fixed prefix and are restored from
-# the artifact when one of their guards is retained.
+# to define. The list is complete because a report here needs
+# a serializable guard rooted at a GlobalSource on the name: every other minted
+# family builds no Source (the codegen-only installs) or a guard type in
+# UNSUPPORTED_SERIALIZATION_GUARD_TYPES, which ___unnamed_scope's was not -- so
+# moving a type off that list means re-checking this one.
 _IMPORT_ALIAS_PREFIX = "__import_"
 _BUILTINS_DICT_PREFIX = "__builtins_dict__"
 _MINTED_GLOBAL_PREFIXES = (
