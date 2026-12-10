@@ -1927,6 +1927,36 @@ class NNModuleTests(torch._dynamo.test_case.TestCase):
             self.assertEqual(compiled(x), model(x))
 
     @parametrize("specialize", [False, True])
+    def test_export_direct_attribute_custom_registry(self, specialize):
+        class Parameters(dict):
+            def __contains__(self, name):
+                return name != "weight" and super().__contains__(name)
+
+        class Buffers(dict):
+            def __getitem__(self, name):
+                return 2 * super().__getitem__(name)
+
+        class Model(torch.nn.Module):
+            @property
+            def weight(self):
+                raise AttributeError
+
+            def forward(self, x):
+                return x + self.weight
+
+        model = Model()
+        model.torchdynamo_force_dynamic = not specialize
+        model._parameters = Parameters(weight=torch.nn.Parameter(torch.tensor(5.0)))
+        weight = torch.tensor(3.0)
+        model._buffers = Buffers(weight=weight)
+        model.__dict__["weight"] = 17
+        x = torch.ones(1)
+        self.assertEqual(model(x), x + 6)
+        exported = torch._dynamo.export(model)(x).graph_module
+        weight.add_(1)
+        self.assertEqual(exported(x), model(x))
+
+    @parametrize("specialize", [False, True])
     @parametrize("through_child_hook", [False, True])
     def test_registered_attribute_lookup_precedence(
         self, specialize, through_child_hook

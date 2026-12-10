@@ -32,6 +32,7 @@ import random
 import sys
 import threading
 import types
+import typing
 import warnings
 import weakref
 from collections.abc import Callable, Iterable, Sequence
@@ -154,7 +155,6 @@ from .object_protocol import (
     generic_is_true,
     guard_mro_absent,
     guard_slot_bindings,
-    guardable_mro_source,
     is_nb_not_implemented,
     mappingproxy_check_mapping,
     mro_attr_source,
@@ -742,10 +742,9 @@ class UserDefinedClassVariable(UserDefinedVariable):
                 klass_vt, name
             ):
                 if self.source is not None:
-                    source = guardable_mro_source(self.source)
-                    guard_mro_absent(tx, self.value, source, name, idx)
+                    guard_mro_absent(tx, self.value, self.source, name, idx)
                     if klass_vt is not self:
-                        mro_entry = GetItemSource(TypeMROSource(source), idx)
+                        mro_entry = GetItemSource(TypeMROSource(self.source), idx)
                         install_guard(mro_entry.make_guard(GuardBuilder.CLASS_MATCH))
                 return klass_vt
             if name in namespace:
@@ -882,9 +881,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
             )
         if name == "__mro__":
             if meta_attr is type.__dict__["__mro__"]:
-                attr_source = self.source and TypeMROSource(
-                    guardable_mro_source(self.source)
-                )
+                attr_source = self.source and TypeMROSource(self.source)
             else:
                 attr_source = source
             return VariableTracker.build(tx, self.value.__mro__, attr_source)
@@ -1063,10 +1060,11 @@ class UserDefinedClassVariable(UserDefinedVariable):
             and not is_torch_class(self.value)
             and name not in ("__get__", "__set__", "__delete__")
         ):
+            # A constant root keeps its attribute source; its MRO cannot be guarded.
             descriptor_source = (
                 self.get_source_by_walking_mro(tx, name)
-                if self.source is not None
-                else None
+                if self.source is not None and not is_constant_source(self.source)
+                else source
             )
             return VariableBuilder.create_internal_wrapper_descriptor(
                 cls_attr,
@@ -1082,8 +1080,8 @@ class UserDefinedClassVariable(UserDefinedVariable):
         ):
             descriptor_source = (
                 self.get_source_by_walking_mro(tx, name)
-                if self.source is not None
-                else None
+                if self.source is not None and not is_constant_source(self.source)
+                else source
             )
             return VariableBuilder.create_internal_method_descriptor(
                 cls_attr,
@@ -1474,11 +1472,12 @@ class UserDefinedClassVariable(UserDefinedVariable):
             # the two always match. A custom metaclass can leave __mro__ stale.
             # https://github.com/python/cpython/blob/v3.13.0/Objects/typeobject.c#L2935-L2945
             # https://github.com/python/cpython/blob/v3.13.0/Objects/typeobject.c#L3001-L3014
-            source = self.source and guardable_mro_source(self.source)
-            if source is not None:
+            if self.source is not None:
                 # cls.mro is type.mro while no class in the MRO defines mro.
-                guard_mro_absent(tx, self.value, source, "mro", len(self.value.__mro__))
-            mro_source = source and TypeMROSource(source)
+                guard_mro_absent(
+                    tx, self.value, self.source, "mro", len(self.value.__mro__)
+                )
+            mro_source = self.source and TypeMROSource(self.source)
             mro = VariableTracker.build(tx, self.value.__mro__, mro_source)
             items = mro.unpack_var_sequence(tx)
             return variables.ListVariable(items, mutation_type=ValueMutationNew())
@@ -2251,6 +2250,19 @@ class UserDefinedClassVariable(UserDefinedVariable):
                 seed = None
             random_object = random.Random(seed)
             return SourcelessUserDefinedObjectBuilder.create(tx, random_object)
+        elif self.value is typing.TypeVar and constant_args:
+            try:
+                type_var = self.value(
+                    *[x.as_python_constant() for x in args],
+                    **{k: v.as_python_constant() for k, v in kwargs.items()},
+                )
+            except Exception as e:
+                raise_observed_exception(type(e), tx, args=list(e.args))
+            # CPython's typevar_new sets __module__ from the calling function;
+            # at trace time that would be Dynamo's frame, not the user's.
+            module: Any = tx.f_globals.get("__name__")
+            type_var.__module__ = module
+            return VariableTracker.build(tx, type_var)
         elif self.value is types.MappingProxyType and len(args) == 1 and not kwargs:
             # mappingproxy_new: a read-only view of any mapping, so changes to
             # the mapping show through the proxy.
@@ -3613,9 +3625,11 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                 result = self.call_method_descriptor(tx, method, args, kwargs)
                 if result is not None:
                     return result
-            overloaded = (
-                self._base_methods is not None and method not in self._base_methods
-            )
+            if self._base_methods is not None:
+                overloaded = method not in self._base_methods
+            else:
+                base = getattr(object, name, None)
+                overloaded = base is not None and method is not base
             tp_method = self.lookup_tp_method(name)
             if tp_method is not None and not overloaded:
                 result = tp_method(self, tx, name, args, kwargs)
@@ -3972,7 +3986,11 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         return key in self.value.__dict__
 
     def get_source_by_walking_mro(
-        self, tx: "InstructionTranslatorBase", name: str
+        self,
+        tx: "InstructionTranslatorBase",
+        name: str,
+        *,
+        plain_class_attribute: bool = False,
     ) -> DictGetItemSource:
         if self.cls_source is None:
             raise AssertionError("cls_source must not be None for MRO walk")
@@ -3999,9 +4017,13 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                     )
                 )
 
-            raw = isinstance(self, UserDefinedDictVariable)
             out_source = mro_attr_source(
-                tx, type(self.value), self.cls_source, name, raw_metadata=raw
+                tx,
+                type(self.value),
+                self.cls_source,
+                name,
+                plain_class_attribute=plain_class_attribute,
+                raw_metadata=isinstance(self, UserDefinedDictVariable),
             )
             if out_source is not None:
                 return out_source
@@ -4134,6 +4156,9 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             return
         offset = type.__dict__["__dictoffset__"].__get__(cls)
         namespace = self.lookup_class_mro_attr("__dict__")
+        if issubclass(cls, threading.local) and not self._object_has_getattribute:
+            # A per-thread namespace is guarded when lookup_instance_dict reads it.
+            return
         if not guard_mro or (
             offset and not isinstance(namespace, types.GetSetDescriptorType)
         ):
@@ -4635,7 +4660,14 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                 tx, type(self.value), self.cls_source, name, raw_metadata=True
             )
         elif can_use_mro_source:
-            source = self.get_source_by_walking_mro(tx, name)
+            source = self.get_source_by_walking_mro(
+                tx,
+                name,
+                plain_class_attribute=(
+                    not self._object_has_getattribute
+                    and mro_lookup(type(type_attr), "__get__") is NO_SUCH_SUBOBJ
+                ),
+            )
         return VariableTracker.build(tx, type_attr, source)
 
     def invoke_descriptor_get(
@@ -4708,6 +4740,21 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             dict_vt = self.get_dict_vt(tx)
             if dict_vt.contains(name):
                 return dict_vt.getitem(name)
+            return None
+
+        if (
+            self.source
+            and issubclass(self.value_type, threading.local)
+            and not self._object_has_getattribute
+        ):
+            namespace = self.value.__dict__
+            attrs = AttrSource(self.source, "__dict__")
+            if name in namespace:
+                source = DictGetItemSource(attrs, name)
+                return VariableTracker.build(tx, namespace[name], source)
+            if not is_constant_source(self.source):
+                guard = functools.partial(GuardBuilder.DICT_NOT_CONTAINS, key=name)
+                install_guard(attrs.make_guard(guard))
             return None
 
         if hasattr(self.value, "__dict__") and name in self.value.__dict__:
@@ -4872,8 +4919,12 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             if base in effects and effects.has_pending_mutation_of_attr(
                 effects[base], "__hash__"
             ):
-                if not changed and self.cls_source is not None:
-                    source = guardable_mro_source(self.cls_source)
+                if (
+                    not changed
+                    and self.cls_source is not None
+                    and not is_constant_source(self.cls_source)
+                ):
+                    source = self.cls_source
                     # Pin the MRO and classes skipped before the first pending write.
                     mro_attr_source(tx, cls, source, "__hash__")
                 changed = True
