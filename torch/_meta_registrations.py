@@ -8570,7 +8570,7 @@ def mkldnn_rnn_layer_backward(
 
 
 @register_meta([aten.bucketize.Tensor, aten.bucketize.Tensor_out])
-@out_wrapper()
+@out_wrapper(exact_dtype=True)
 def meta_bucketize(self, boundaries, *, out_int32=False, right=False):
     return torch.empty_like(
         self,
@@ -8580,6 +8580,7 @@ def meta_bucketize(self, boundaries, *, out_int32=False, right=False):
 
 
 @register_meta([aten.bucketize.Scalar, aten.bucketize.Scalar_out])
+@out_wrapper(exact_dtype=True)
 def meta_bucketize_scalar(
     self: NumberType,
     boundaries: Tensor,

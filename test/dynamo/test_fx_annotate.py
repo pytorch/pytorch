@@ -1,5 +1,6 @@
 # Owner(s): ["module: dynamo"]
 
+import collections
 import warnings
 
 import torch
@@ -21,6 +22,10 @@ from torch.testing._internal.common_device_type import (
     IS_FLEX_ATTENTION_XPU_PLATFORM_SUPPORTED,
     skipCUDAIf,
     skipXPUIf,
+)
+from torch.testing._internal.common_utils import (
+    instantiate_parametrized_tests,
+    parametrize,
 )
 
 
@@ -103,6 +108,7 @@ def check_cond_partial_annotations(test, device):
     )
 
 
+@instantiate_parametrized_tests
 class AnnotateTests(torch._dynamo.test_case.TestCase):
     def test_empty_hooks_preserve_input_annotation(self):
         # Reusing empty-hook trackers must leave input annotation in the child's scope.
@@ -455,6 +461,40 @@ class AnnotateTests(torch._dynamo.test_case.TestCase):
             [{"tag": "inner"}],
         )
 
+    def test_empty_annotation_reuses_unannotated_frame(self):
+        def fn(x):
+            return torch.sin(x)
+
+        cnt = torch._dynamo.testing.CompileCounter()
+        opt_fn = torch.compile(fn, backend=cnt)
+        x = torch.randn(10)
+        opt_fn(x)
+        with fx_traceback.annotate({}):
+            opt_fn(x)
+        self.assertEqual(cnt.frame_count, 1)
+
+    def test_frame_guards_on_annotation_after_current_meta_rebind(self):
+        def fn(x):
+            return torch.sin(x)
+
+        cnt = torch._dynamo.testing.CompileCounter()
+        opt_fn = torch.compile(fn, backend=cnt)
+        x = torch.randn(10)
+        with fx_traceback.annotate({"tag": "a"}):
+            opt_fn(x)
+
+        # Exiting preserve_node_meta rebinds current_meta to a new dict.
+        old_meta = fx_traceback.current_meta
+        with fx_traceback.preserve_node_meta():
+            pass
+        self.assertIsNot(fx_traceback.current_meta, old_meta)
+
+        with fx_traceback.annotate({"tag": "b"}):
+            opt_fn(x)  # recompiles
+        with fx_traceback.annotate({"tag": "a"}):
+            opt_fn(x)  # reuses the first graph, so the guard read the new dict
+        self.assertEqual(cnt.frame_count, 2)
+
     def test_frame_guards_on_tensor_valued_annotation(self):
         def fn(x):
             return torch.sin(x)
@@ -491,6 +531,61 @@ class AnnotateTests(torch._dynamo.test_case.TestCase):
             self._custom_meta_by_target(backend.graphs, (torch.sin,)),
             [{"knob": 0.5}, {"knob": 0.25}, {"knob": 0.75}],
         )
+
+    @parametrize("annotation_type", [dict, collections.defaultdict])
+    def test_annotate_guards_on_dictionary_keys(self, annotation_type):
+        executed_graphs = []
+
+        def fn(x, annotation):
+            with fx_traceback.annotate(annotation):
+                return torch.sin(x), annotation
+
+        def backend(gm, _):
+            def run(*args):
+                executed_graphs.append(gm)
+                return gm.forward(*args)
+
+            return run
+
+        opt_fn = torch.compile(fn, backend=backend, fullgraph=True)
+        x = torch.randn(3)
+        annotations = ({"stage": 0}, {}, {"stage": 0}, {}, {"stage": 0})
+        fresh = {bytearray(b"stage").decode(): 0, "phase": 1}
+        for values in (*annotations, {"stage": 0, "phase": 1}, "stage", "phase", fresh):
+            if isinstance(values, dict):
+                if annotation_type is collections.defaultdict:
+                    annotation = annotation_type(int, values)
+                else:
+                    annotation = annotation_type(values)
+            else:
+                annotation[values] = annotation.pop(values)
+            out, alias = opt_fn(x, annotation)
+            self.assertEqual(out, x.sin())
+            self.assertIs(alias, annotation)
+            meta = self._custom_meta_by_target(executed_graphs[-1:], (torch.sin,))
+            self.assertEqual(list((meta[0] or {}).items()), list(annotation.items()))
+            self.assertIsNone(fx_traceback._get_current_annotation())
+
+        self.assertIsNot(executed_graphs[0], executed_graphs[1])
+        self.assertIs(executed_graphs[0], executed_graphs[2])
+        self.assertIs(executed_graphs[1], executed_graphs[3])
+        self.assertIs(executed_graphs[0], executed_graphs[4])
+        self.assertIsNot(executed_graphs[5], executed_graphs[6])
+        self.assertIs(executed_graphs[5], executed_graphs[7])
+        self.assertIs(executed_graphs[5], executed_graphs[8])
+
+    def test_annotate_guards_on_empty_dictionary_identity(self):
+        def fn(x, annotation):
+            with fx_traceback.annotate(annotation):
+                return x.sin(), id(annotation)
+
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        x = torch.randn(3)
+        annotations = ({}, {})
+        for annotation in annotations:
+            result, identity = opt_fn(x, annotation)
+            self.assertEqual(result, x.sin())
+            self.assertEqual(identity, id(annotation))
 
     def test_annotate_dynamic_int_is_unsupported(self):
         def fn(x):
