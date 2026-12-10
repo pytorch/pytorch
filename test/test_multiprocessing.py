@@ -1,6 +1,7 @@
 # Owner(s): ["module: multiprocessing"]
 import contextlib
 import copy
+import errno
 import gc
 import os
 import struct
@@ -30,6 +31,7 @@ from torch.testing._internal.common_utils import (
     IS_WINDOWS,
     load_tests,
     parametrize,
+    pidfd_getfd_errno,
     run_tests,
     skipIfRocmVersionLessThan,
     slowTest,
@@ -1046,6 +1048,15 @@ class TestMultiprocessingCUDA(_MultiprocessingTestMixin, TestCase):
 
         tensors = []
         try:
+            if expandable and IS_LINUX:
+                # Expandable-segments IPC imports the exporter's POSIX fds with
+                # pidfd_getfd, which sandboxed containers (e.g. the GB300 CI pods)
+                # may deny. Probe it up front so only a denied syscall skips the
+                # test and a real import failure still fails. fd 0 exists in the
+                # child; EBADF would still mean the permission check passed.
+                err = pidfd_getfd_errno(proc.pid, 0)
+                if err in (errno.EPERM, errno.EACCES, errno.ENOSYS):
+                    self.skipTest(f"pidfd_getfd is denied here: {os.strerror(err)}")
             specs, ptr_delta = queue.get(timeout=30)
             handles = [s["storage_handle"] for s in specs]
             handle = handles[0]
@@ -1064,17 +1075,10 @@ class TestMultiprocessingCUDA(_MultiprocessingTestMixin, TestCase):
                     )
             for dev in range(2 if peer else 1):
                 start = 3 * dev
-                try:
-                    tensors.extend(
-                        mp.reductions.rebuild_cuda_tensor(**dict(s, storage_device=dev))
-                        for s in specs[start : start + 3]
-                    )
-                except RuntimeError as e:
-                    # Sandboxed containers (e.g. the GB300 CI pods) may block
-                    # pidfd_getfd, which expandable-segments IPC relies on.
-                    if expandable and "pidfd_getfd: Operation not permitted" in str(e):
-                        self.skipTest("pidfd_getfd is not permitted in this sandbox")
-                    raise
+                tensors.extend(
+                    mp.reductions.rebuild_cuda_tensor(**dict(s, storage_device=dev))
+                    for s in specs[start : start + 3]
+                )
                 self.assertEqual([t.device.index for t in tensors[start:]], [dev] * 3)
                 self.assertEqual(tensors[start:], [1, 1, 1])
                 self.assertEqual(
