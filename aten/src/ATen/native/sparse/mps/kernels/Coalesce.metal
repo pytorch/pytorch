@@ -1,4 +1,3 @@
-#include <c10/metal/utils.h>
 #include <metal_atomic>
 #include <metal_stdlib>
 using namespace metal;
@@ -80,11 +79,11 @@ kernel void coalesce_with_positions_kernel(
   }
 
   for (uint elem = 0; elem < value_size; elem++) {
-    c10::metal::accum_t<T> sum = 0;
+    T sum = 0;
     for (uint j = gid; j < end; j++) {
       sum += in_values[j * value_size + elem];
     }
-    out_values[out_pos * value_size + elem] = static_cast<T>(sum);
+    out_values[out_pos * value_size + elem] = sum;
   }
 }
 
