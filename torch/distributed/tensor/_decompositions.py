@@ -379,13 +379,17 @@ class DecompShardingStrategy:
             flat_specs,
         )
 
-        # Step 2: For each input, use the placement set, but expand Shard/StridedShard to all tensor dims
+        # Step 2: For each input, use the placement set, but expand Shard/StridedShard
+        # to all tensor dims of that input. Shards of a dim the input does not have
+        # (e.g. Shard(3) collected from a 5-D input, on a 1-D one) are dropped:
+        # tracing them can never produce a strategy, and since the candidates are
+        # the product over all inputs they would multiply the tracing cost.
         candidates: list[list[Placement | None]] = []
         for spec in flat_specs:
             if not isinstance(spec, DTensorSpec):
                 candidates.append([None])
             else:
-                options = set(all_placements)
+                options: set[Placement] = set()
                 for p in all_placements:
                     if isinstance(p, _StridedShard):
                         options |= {
@@ -394,6 +398,8 @@ class DecompShardingStrategy:
                         }
                     elif isinstance(p, Shard):
                         options |= {Shard(i) for i in range(spec.ndim)}
+                    else:
+                        options.add(p)
                 candidates.append(list(options))
 
         # pyrefly: ignore [bad-argument-type, no-matching-overload]
