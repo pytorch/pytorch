@@ -3043,6 +3043,9 @@
 - name: eq.Tensor(Tensor self, Tensor other) -> Tensor
   output_differentiability: [False]
 
+- name: ulp_diff(Tensor self, Tensor other) -> Tensor
+  output_differentiability: [False]
+
 - name: ge.Scalar(Tensor self, Scalar other) -> Tensor
   output_differentiability: [False]
 

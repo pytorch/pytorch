@@ -13503,6 +13503,44 @@ Example::
 
 
 add_docstr(
+    torch.ulp_diff,
+    r"""
+ulp_diff(input, other, *, out=None) -> Tensor
+
+Computes how many units in the last place (ULPs) apart :attr:`input` and
+:attr:`other` are, elementwise: the number of representable values of their
+dtype you step through to get from one to the other.
+
+This gives a scale-free way to compare floating-point results, for example
+``torch.ulp_diff(actual, expected).max() <= 1``.
+
+``+0`` and ``-0`` are 0 ULPs apart, and the largest finite value is 1 ULP from
+infinity. The result saturates at the largest ``int64`` value, which is also
+returned wherever either input is NaN.
+
+Supports :ref:`broadcasting to a common shape <broadcasting-semantics>`.
+:attr:`input` and :attr:`other` must have the same dtype, one of ``float32``,
+``float64``, ``float16`` or ``bfloat16``. The result has dtype ``int64``.
+
+Args:
+    input (Tensor): the first tensor.
+    other (Tensor): the second tensor.
+
+Keyword args:
+    {out}
+
+Example::
+
+    >>> a = torch.tensor([1.0, 1.0, 0.0, 1.0])
+    >>> b = torch.tensor([1.0, 1.0000001192092896, -0.0, float("nan")])
+    >>> torch.ulp_diff(a, b)
+    tensor([                  0,                   1,                   0,
+            9223372036854775807])
+""".format(**common_args),
+)
+
+
+add_docstr(
     torch.unbind,
     r"""
 unbind(input, dim=0) -> seq

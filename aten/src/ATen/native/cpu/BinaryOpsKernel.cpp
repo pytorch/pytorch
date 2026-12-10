@@ -16,6 +16,7 @@
 #include <c10/macros/Macros.h>
 #include <c10/util/TypeSafeSignMath.h>
 #include <c10/util/generic_math.h>
+#include <c10/util/ulp_difference.h>
 
 namespace at::native {
 
@@ -1295,6 +1296,15 @@ void copysign_kernel(TensorIteratorBase& iter) {
       });
 }
 
+void ulp_diff_kernel(TensorIteratorBase& iter) {
+  AT_DISPATCH_FLOATING_TYPES_AND2(
+      kBFloat16, kHalf, iter.input_dtype(), "ulp_diff_cpu", [&]() {
+        cpu_kernel(iter, [](scalar_t a, scalar_t b) -> int64_t {
+          return c10::ulp_difference(a, b);
+        });
+      });
+}
+
 void xlogy_kernel(TensorIteratorBase& iter) {
   AT_DISPATCH_FLOATING_TYPES_AND2(
       kBFloat16, kHalf, iter.common_dtype(), "xlogy_cpu", [&]() {
@@ -1478,6 +1488,7 @@ REGISTER_DISPATCH(minimum_stub, &minimum_kernel)
 REGISTER_DISPATCH(fmax_stub, &fmax_kernel)
 REGISTER_DISPATCH(fmin_stub, &fmin_kernel)
 REGISTER_DISPATCH(copysign_stub, &copysign_kernel)
+REGISTER_DISPATCH(ulp_diff_stub, &ulp_diff_kernel)
 REGISTER_DISPATCH(remainder_stub, &remainder_kernel)
 REGISTER_DISPATCH(fmod_stub, &fmod_kernel)
 REGISTER_DISPATCH(gcd_stub, &gcd_kernel)

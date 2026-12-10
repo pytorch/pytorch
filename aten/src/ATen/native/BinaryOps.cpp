@@ -142,6 +142,7 @@
 #include <ATen/ops/subtract_native.h>
 #include <ATen/ops/tanh_backward_native.h>
 #include <ATen/ops/true_divide_native.h>
+#include <ATen/ops/ulp_diff_native.h>
 #include <ATen/ops/xlogy.h>
 #include <ATen/ops/xlogy_native.h>
 #include <ATen/ops/xor_native.h>
@@ -249,6 +250,30 @@ TORCH_META_FUNC2(copysign, Tensor) (
   const Tensor& self, const Tensor& other
 ) {
   build_borrowing_binary_float_op(maybe_get_output(), self, other);
+}
+
+TORCH_META_FUNC(ulp_diff) (
+  const Tensor& self, const Tensor& other
+) {
+  const auto dtype = self.scalar_type();
+  TORCH_CHECK(
+      dtype == kFloat || dtype == kDouble || dtype == kHalf || dtype == kBFloat16,
+      "ulp_diff: expected a float, double, half or bfloat16 tensor, but got ", dtype);
+  TORCH_CHECK(
+      other.scalar_type() == dtype,
+      "ulp_diff: expected both tensors to have the same dtype, but got ",
+      dtype, " and ", other.scalar_type());
+  const auto& out = maybe_get_output();
+  TORCH_CHECK(
+      !out.defined() || out.scalar_type() == kLong,
+      "ulp_diff: expected out to have dtype long, but got ", out.scalar_type());
+  build(TensorIteratorConfig()
+      .set_check_mem_overlap(true)
+      .check_all_same_dtype(false)
+      .declare_static_dtype(kLong)
+      .add_output(out)
+      .add_const_input(self)
+      .add_const_input(other));
 }
 
 TORCH_META_FUNC(heaviside) (
@@ -415,6 +440,7 @@ DEFINE_DISPATCH(igammac_stub);
 DEFINE_DISPATCH(nextafter_stub);
 DEFINE_DISPATCH(heaviside_stub);
 DEFINE_DISPATCH(copysign_stub);
+DEFINE_DISPATCH(ulp_diff_stub);
 DEFINE_DISPATCH(xlogy_stub);
 DEFINE_DISPATCH(xlog1py_stub);
 DEFINE_DISPATCH(zeta_stub);
@@ -871,6 +897,12 @@ TORCH_IMPL_FUNC(copysign_out) (
   const Tensor& self, const Tensor& other, const Tensor& result
 ) {
   copysign_stub(device_type(), *this);
+}
+
+TORCH_IMPL_FUNC(ulp_diff_out) (
+  const Tensor& /*self*/, const Tensor& /*other*/, const Tensor& /*result*/
+) {
+  ulp_diff_stub(device_type(), *this);
 }
 
 Tensor copysign(const Tensor& self, const Scalar& other) {
