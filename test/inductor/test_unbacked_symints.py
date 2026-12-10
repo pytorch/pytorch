@@ -680,6 +680,42 @@ class TestUnbackedSymints(InductorTestCase):
 
     @skipGPUIf(not HAS_GPU, "torch.compile for gpu requires triton")
     @dynamo_config.patch({"capture_scalar_outputs": True})
+    def test_mm_backward_unbacked_stride(self, device):
+        def fn(x, y, n):
+            u0 = n.item()
+            return torch.mm(x.expand(4, u0).contiguous(), y.expand(u0, u0).contiguous())
+
+        x = torch.randn(4, 1, device=device, requires_grad=True)
+        y = torch.randn(1, 1, device=device, requires_grad=True)
+        n = torch.tensor(16, device=device)
+
+        expected = torch.autograd.grad(fn(x, y, n).sum(), (x, y))
+        compiled_fn = torch.compile(fn, fullgraph=True)
+        actual = torch.autograd.grad(compiled_fn(x, y, n).sum(), (x, y))
+        self.assertEqual(actual, expected)
+
+    @skipGPUIf(not HAS_GPU, "torch.compile for gpu requires triton")
+    @dynamo_config.patch({"capture_scalar_outputs": True})
+    def test_grouped_mm_backward_unbacked_stride(self, device):
+        def fn(a, b, n):
+            u0 = n.item()
+            torch._check(u0 >= 16)
+            mat1 = a.expand(2, 16, u0).contiguous()[..., :16].transpose(-2, -1)
+            mat2 = b.expand(2, 16, u0).contiguous()[..., :16].transpose(-2, -1)
+            return torch._grouped_mm(mat1, mat2)
+
+        a = torch.randn(2, 16, 1, device=device, requires_grad=True)
+        b = torch.randn(2, 16, 1, device=device, requires_grad=True)
+        n = torch.tensor(32, device=device)
+        grad = torch.randn(2, 16, 16, device=device)
+
+        expected = torch.autograd.grad(fn(a, b, n), (a, b), grad)
+        compiled_fn = torch.compile(fn, fullgraph=True)
+        actual = torch.autograd.grad(compiled_fn(a, b, n), (a, b), grad)
+        self.assertEqual(actual, expected)
+
+    @skipGPUIf(not HAS_GPU, "torch.compile for gpu requires triton")
+    @dynamo_config.patch({"capture_scalar_outputs": True})
     def test_to_int_with_unbacked_size(self, device):
         def fn(x):
             unbacked = x.item()
