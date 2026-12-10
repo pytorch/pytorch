@@ -1140,6 +1140,14 @@ realize_reads_threshold = 4
 # Broadcasts at least this wide also apply realize_reads_threshold to the
 # broadcast producer, which is otherwise recomputed for every broadcast element
 realize_broadcast_reuse_threshold = 64
+
+# Realize GPU broadcast producers with heavy transcendental ops (see
+# _GPU_HEAVY_TRANSCENDENTAL_OPS in ir.py) and keep them loaded even with zero
+# reads. Off under deterministic and batch_invariant modes.
+realize_heavy_broadcast_opcount_threshold = 10  # min producer op count
+realize_heavy_broadcast_reuse_threshold = 16  # min broadcast reuse count (`users`)
+realize_heavy_broadcast_min_numel = 2_500_000  # min expanded output elements
+
 _realize_opcount_threshold_default = 30
 realize_opcount_threshold: int | None = None
 realize_opusers_threshold = 5

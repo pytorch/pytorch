@@ -1609,6 +1609,12 @@ def _pdl_last_kernel_code(self: TestCase, middle, *args):
     return code
 
 
+def _heavy_transcendental_expr(w):
+    return (
+        torch.exp(w) * torch.sin(w) + torch.cos(w * 0.5) - torch.log1p(w.abs()) * 0.25
+    )
+
+
 @instantiate_parametrized_tests
 class CommonTemplate:
     def is_dtype_supported(self, dtype: torch.dtype) -> bool:
@@ -10370,6 +10376,302 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
                     _, (code,) = run_and_get_code(torch.compile(fn), x)
                 codes.append(re.sub(r"# AOT ID: .*", "", code))
             self.assertEqual(codes[0], codes[1], fn.__name__)
+
+    @skip_if_mps
+    @skip_if_halide
+    @skip_if_pallas
+    @config.patch(fx_graph_cache=False)
+    def test_expand_neg1_matches_explicit_mark_reuse(self):
+        # expand(-1, ...) must normalize -1 before computing mark_reuse, so it
+        # triggers the same realization as passing explicit sizes (CPU & Triton GPU).
+        def fn_neg1(a, b, c, d, e):
+            s = (a + b + c + d + e).unsqueeze(-1)
+            return s.expand(-1, -1, 64) * 2.0
+
+        def fn_explicit(a, b, c, d, e):
+            s = (a + b + c + d + e).unsqueeze(-1)
+            return s.expand(64, 32, 64) * 2.0
+
+        args = tuple(torch.randn(64, 32, device=self.device) for _ in range(5))
+        out_neg1, codes_neg1 = run_and_get_code(
+            torch.compile(fn_neg1, fullgraph=True), *args
+        )
+        out_explicit, codes_explicit = run_and_get_code(
+            torch.compile(fn_explicit, fullgraph=True), *args
+        )
+        self.assertEqual(out_neg1, out_explicit)
+
+        marker = (
+            "def triton_" if is_triton_backend(self.device) else "empty_strided_cpu("
+        )
+        count_neg1 = codes_neg1[0].count(marker)
+        count_explicit = codes_explicit[0].count(marker)
+        self.assertGreaterEqual(count_neg1, 2)
+        self.assertEqual(count_neg1, count_explicit)
+
+    @skip_if_cpu
+    @skip_if_not_triton
+    @config.patch(fx_graph_cache=False)
+    def test_zero_read_heavy_transcendental_not_reinlined(self):
+        # The 16x broadcast of a zero-read sin/cos table (16.7M elements) realizes it.
+        # ComputedBuffer.make_loader must then load it: re-inlining it would
+        # recompute sin/cos in every consumer.
+        if not self.is_dtype_supported(torch.bfloat16):
+            raise unittest.SkipTest(
+                f"torch.bfloat16 not supported for device {self.device}"
+            )
+
+        def fn():
+            pos = torch.arange(512, -512, -1, device=self.device, dtype=torch.float32)[
+                :, None
+            ]
+            inv_freq = 1.0 / (
+                10000.0
+                ** (
+                    torch.arange(0, 1024, 2, device=self.device, dtype=torch.float32)
+                    / 1024.0
+                )
+            )
+            sinusoid = pos * inv_freq[None, :]
+            table = torch.cat([sinusoid.sin(), sinusoid.cos()], dim=-1)
+            expanded = table.unsqueeze(1).expand(-1, 16, -1).clone()
+            return tuple(expanded.to(torch.bfloat16) for _ in range(4))
+
+        out, codes = run_and_get_code(torch.compile(fn, fullgraph=True))
+        ref = fn()
+        for got, expected in zip(out, ref):
+            self.assertEqual(got, expected, atol=1e-2, rtol=1e-2)
+
+        # Producer computes sin/pow once; the bf16 broadcast copy kernel only loads it.
+        kernels = "\n".join(codes).split("def triton_")[1:]
+        self.assertEqual(len(kernels), 2)
+        self.assertEqual(sum("sin(" in kernel for kernel in kernels), 1)
+        self.assertEqual(sum("pow(" in kernel for kernel in kernels), 1)
+
+    @skip_if_cpu
+    @skip_if_not_triton
+    @config.patch(fx_graph_cache=False)
+    def test_already_realized_zero_read_heavy_transcendental_not_reinlined(self):
+        # When an earlier reuse (e.g. has_large_inner_fn with 2 FX users) already
+        # realized a zero-read heavy producer into a ComputedBuffer, a subsequent
+        # large broadcast expand must still mark it keep_loaded() instead of
+        # re-inlining the producer into the broadcast kernel.
+        if not self.is_dtype_supported(torch.bfloat16):
+            raise unittest.SkipTest(
+                f"torch.bfloat16 not supported for device {self.device}"
+            )
+
+        def fn():
+            pos = torch.arange(512, -512, -1, device=self.device, dtype=torch.float32)[
+                :, None
+            ]
+            inv_freq = 1.0 / (
+                10000.0
+                ** (
+                    torch.arange(0, 1024, 2, device=self.device, dtype=torch.float32)
+                    / 1024.0
+                )
+            )
+            sinusoid = pos * inv_freq[None, :]
+            left = sinusoid.sin()
+            right = sinusoid.cos()
+            for i in range(1, 5):
+                left = left + (sinusoid * (i + 1)).sin()
+                right = right + (sinusoid + i).cos()
+            table = torch.cat([left, right], dim=-1)
+            unsqueezed = table.unsqueeze(1)
+            small = unsqueezed.expand(-1, 2, -1).sum()
+            big = unsqueezed.expand(-1, 16, -1).clone()
+            return small, tuple(big.to(torch.bfloat16) for _ in range(4))
+
+        (small_out, big_outs), codes = run_and_get_code(
+            torch.compile(fn, fullgraph=True)
+        )
+        small_ref, big_refs = fn()
+        self.assertEqual(small_out, small_ref, atol=1e-2, rtol=1e-2)
+        for got, expected in zip(big_outs, big_refs):
+            self.assertEqual(got, expected, atol=1e-2, rtol=1e-2)
+
+        kernels = "\n".join(codes).split("def triton_")[1:]
+        copy_kernels = [
+            kernel for kernel in kernels if "_to_copy" in kernel.splitlines()[0]
+        ]
+        self.assertEqual(len(copy_kernels), 1)
+        self.assertNotIn("sin(", copy_kernels[0])
+
+    @skip_if_cpu
+    @skip_if_not_triton
+    @config.patch(fx_graph_cache=False)
+    def test_realize_heavy_broadcast_crossover(self):
+        # Dynamic padded softmax broadcast over D=7168 realizes probs for large
+        # T (expanded >= 2.5M) and stays fused for decode T=64 (expanded < 2.5M).
+        if not self.is_dtype_supported(torch.bfloat16):
+            raise unittest.SkipTest(
+                f"torch.bfloat16 not supported for device {self.device}"
+            )
+
+        def padded_softmax_weighted_sum(scores, stack):
+            n = stack.size(1)
+            probs = torch.nn.functional.pad(torch.softmax(scores, dim=-1), (0, 8 - n))
+            acc = probs[:, 0:1] * stack[:, 0].float()
+            for i in range(1, 8):
+                acc = (
+                    acc
+                    + probs[:, i : i + 1]
+                    * stack.select(1, torch.sym_min(i, n - 1)).float()
+                )
+            return acc.to(stack.dtype)
+
+        # Large prefill T=512 (expanded 512*7168 = 3.67M >= 2.5M) -> realizes probs.
+        torch._dynamo.reset()
+        scores_big = torch.randn(512, 7, device=self.device)
+        stack_big = torch.randn(512, 7, 7168, device=self.device, dtype=torch.bfloat16)
+        torch._dynamo.mark_dynamic(scores_big, 1)
+        torch._dynamo.mark_dynamic(stack_big, 1)
+        with torch.no_grad():
+            out_big, codes_big = run_and_get_code(
+                torch.compile(padded_softmax_weighted_sum, fullgraph=True),
+                scores_big,
+                stack_big,
+            )
+            self.assertEqual(
+                out_big,
+                padded_softmax_weighted_sum(scores_big, stack_big),
+                atol=1e-2,
+                rtol=1e-2,
+            )
+
+        kernels_big = "\n".join(codes_big).split("def triton_")[1:]
+        self.assertTrue(any("exp(" not in kernel for kernel in kernels_big))
+
+        # Decode T=64 (expanded 64*7168 = 458k < 2.5M) -> stays fused (no extra launch).
+        torch._dynamo.reset()
+        scores_small = torch.randn(64, 7, device=self.device)
+        stack_small = torch.randn(64, 7, 7168, device=self.device, dtype=torch.bfloat16)
+        torch._dynamo.mark_dynamic(scores_small, 1)
+        torch._dynamo.mark_dynamic(stack_small, 1)
+        with torch.no_grad():
+            out_small, codes_small = run_and_get_code(
+                torch.compile(padded_softmax_weighted_sum, fullgraph=True),
+                scores_small,
+                stack_small,
+            )
+            self.assertEqual(
+                out_small,
+                padded_softmax_weighted_sum(scores_small, stack_small),
+                atol=1e-2,
+                rtol=1e-2,
+            )
+
+        kernels_small = "\n".join(codes_small).split("def triton_")[1:]
+        self.assertTrue(all("exp(" in kernel for kernel in kernels_small))
+
+    @skip_if_cpu
+    @skip_if_not_triton
+    @config.patch(fx_graph_cache=False)
+    def test_realize_heavy_broadcast_select_scatter(self):
+        # select_scatter loads src at all 4096 rows (a graph_fanout expand of 4M
+        # elements): the heavy src is stored once and the scatter kernel loads it.
+        if not self.is_dtype_supported(torch.bfloat16):
+            raise unittest.SkipTest(
+                f"torch.bfloat16 not supported for device {self.device}"
+            )
+
+        def fn(x, w):
+            return torch.select_scatter(x, _heavy_transcendental_expr(w), 0, 3)
+
+        x = torch.randn(4096, 1024, device=self.device, dtype=torch.bfloat16)
+        w = torch.randn(1024, device=self.device, dtype=torch.bfloat16)
+        out, codes = run_and_get_code(torch.compile(fn), x, w)
+        self.assertEqual(out, fn(x, w), atol=2e-2, rtol=2e-2)
+
+        kernels = "\n".join(codes).split("def triton_")[1:]
+        self.assertEqual(len(kernels), 2)
+        self.assertEqual(sum("sin(" in kernel for kernel in kernels), 1)
+
+    @skip_if_not_triton
+    @config.patch(deterministic=False, batch_invariant=True, fx_graph_cache=False)
+    def test_realize_heavy_broadcast_batch_invariant(self):
+        # 352 rows x 7168 crosses realize_heavy_broadcast_min_numel, 64 rows do not.
+        # A realized bf16 p is stored rounded; a fused p stays fp32 in registers.
+        if not self.is_dtype_supported(torch.bfloat16):
+            raise unittest.SkipTest(
+                f"torch.bfloat16 not supported for device {self.device}"
+            )
+
+        def fn(x, w):
+            return x * (_heavy_transcendental_expr(w) + w.pow(3))
+
+        x = torch.randn(352, 7168, device=self.device, dtype=torch.bfloat16)
+        w = torch.randn(7168, device=self.device, dtype=torch.bfloat16) * 0.5
+        outs = []
+        for rows in (64, 352):
+            torch._dynamo.reset()
+            outs.append(torch.compile(fn)(x[:rows].contiguous(), w))
+        self.assertEqual(outs[0].view(torch.int16), outs[1][:64].view(torch.int16))
+
+    @config.patch(fx_graph_cache=False)
+    def test_small_zero_read_heavy_transcendental_reinlined(self):
+        # Broadcast to 2 rows realizes the zero-read p (large inner fn); 1 row needs no
+        # broadcast. p is too small for the heavy broadcast rule, so consumers re-inline
+        # it: no extra kernel, and row 0 is not rounded through a bf16 copy of p.
+        if not self.is_dtype_supported(torch.bfloat16):
+            raise unittest.SkipTest(
+                f"torch.bfloat16 not supported for device {self.device}"
+            )
+
+        def fn(x):
+            pos = torch.arange(128, device=x.device, dtype=torch.bfloat16) / 128
+            p = pos
+            for i in range(1, 13):
+                p = p + torch.sin(pos * i) * torch.cos(pos + i)
+            return x * p.unsqueeze(0)
+
+        x = torch.randn(2, 128, device=self.device, dtype=torch.bfloat16)
+        outs = []
+        for rows in (1, 2):
+            torch._dynamo.reset()
+            out, codes = run_and_get_code(torch.compile(fn), x[:rows].contiguous())
+            outs.append(out)
+        self.assertEqual(outs[0].view(torch.int16), outs[1][:1].view(torch.int16))
+        if is_triton_backend(self.device):
+            self.assertEqual("\n".join(codes).count("def triton_"), 1)
+
+    @config.patch(batch_invariant=True, fx_graph_cache=False)
+    def test_expand_reuse_batch_invariant(self):
+        # At 64 rows, expand reuses p 64 times. Outside batch_invariant that can realize
+        # p as a bf16 copy (5 reads; exp on CPU), while 1 row needs no expand.
+        if not self.is_dtype_supported(torch.bfloat16):
+            raise unittest.SkipTest(
+                f"torch.bfloat16 not supported for device {self.device}"
+            )
+
+        def five_reads(a, b, c, d, e, x):
+            return (a + b + c + d + e).expand(x.shape[0], -1) * x
+
+        def exp_only(a, b, c, d, e, x):
+            return torch.exp(a).expand(x.shape[0], -1) * x
+
+        torch.manual_seed(0)
+        producer_inputs = [
+            torch.randn(1, 128, device=self.device, dtype=torch.bfloat16)
+            for _ in range(5)
+        ]
+        x = torch.randn(64, 128, device=self.device, dtype=torch.bfloat16)
+        for deterministic in (False, True):
+            for fn in (five_reads, exp_only):
+                outs = []
+                with config.patch(deterministic=deterministic):
+                    for rows in (1, 64):
+                        torch._dynamo.reset()
+                        outs.append(
+                            torch.compile(fn)(*producer_inputs, x[:rows].contiguous())
+                        )
+                self.assertEqual(
+                    outs[0].view(torch.int16),
+                    outs[1][:1].view(torch.int16),
+                    msg=f"{fn.__name__}, deterministic={deterministic}",
+                )
 
     @skip_if_device(
         lambda device: device == "cpu", "cat always uses ConcatKernel on CPU"

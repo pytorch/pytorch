@@ -948,7 +948,13 @@ class IRNode:
     def has_large_inner_fn(self, threshold: int | None = None) -> bool:
         return False
 
-    def mark_reuse(self, users: int, *, graph_reuse: bool = True) -> None:
+    def mark_reuse(
+        self,
+        users: int,
+        *,
+        graph_reuse: bool = True,
+        expanded_numel: int | None = None,
+    ) -> None:
         """
         Hint that this node's value will be reused.
 
@@ -956,6 +962,7 @@ class IRNode:
         represents graph fanout and can trigger fanout-based realization
         heuristics. When false, the reuse comes from loop-level indexing, such
         as a broadcast expand, and should not be treated as graph fanout.
+        `expanded_numel` is the broadcast output's element count, when known.
         """
 
     def realize_hint(self) -> None:
@@ -4079,6 +4086,8 @@ def is_unaligned(node: IRNode) -> bool:
 
 @ir_dataclass
 class BaseView(IRNode):
+    """A view of `data` that reindexes its loads without copying it."""
+
     data: IRNode
 
     @cache_on_self_and_args("BaseView")
@@ -4125,8 +4134,16 @@ class BaseView(IRNode):
     def get_pointwise_size(self) -> Sequence[Expr]:
         return self.get_size()
 
-    def mark_reuse(self, users: int, *, graph_reuse: bool = True) -> None:
-        return self.data.mark_reuse(users, graph_reuse=graph_reuse)
+    def mark_reuse(
+        self,
+        users: int,
+        *,
+        graph_reuse: bool = True,
+        expanded_numel: int | None = None,
+    ) -> None:
+        return self.data.mark_reuse(
+            users, graph_reuse=graph_reuse, expanded_numel=expanded_numel
+        )
 
     def has_exceeded_max_reads(self) -> bool:
         return self.data.has_exceeded_max_reads()
@@ -4183,7 +4200,7 @@ class ExpandView(BaseView):
     size: Sequence[Expr]
 
     @staticmethod
-    def _normalize_size(x: IRNode, new_size: Sequence[_IntLike]) -> Sequence[_IntLike]:
+    def normalize_size(x: IRNode, new_size: Sequence[_IntLike]) -> Sequence[_IntLike]:
         """Replace `-1` with correct sizes"""
         sizevars = V.graph.sizevars
         new_size = [sympy.expand(s) for s in new_size]
@@ -4229,7 +4246,7 @@ class ExpandView(BaseView):
 
     @classmethod
     def create(cls, x: IRNode, new_size: Sequence[_IntLike]) -> BaseView:
-        new_size = cls._normalize_size(x, new_size)
+        new_size = cls.normalize_size(x, new_size)
 
         if is_storage_and_layout(x):
             storage, old_layout = as_storage_and_layout(x)
@@ -6351,6 +6368,49 @@ class ExtraIndexingConstraints:
     exprs: list[sympy.Expr]
 
 
+# GPU ops that cost far more than an add. sigmoid and tanh are left out so
+# cheap activation gates (SiLU, GELU-tanh) stay fused into their consumers.
+# Unlike CPU `heavy_ops` in StorageBox.should_realize_on_reuse, this set is GPU-only.
+_GPU_HEAVY_TRANSCENDENTAL_OPS = frozenset(
+    (
+        "pow",
+        "exp",
+        "exp2",
+        "expm1",
+        "log",
+        "log10",
+        "log1p",
+        "log2",
+        "sin",
+        "cos",
+        "tan",
+        "asin",
+        "acos",
+        "atan",
+        "atan2",
+        "sinh",
+        "cosh",
+        "asinh",
+        "acosh",
+        "atanh",
+        "erf",
+        "erfc",
+        "erfinv",
+        "lgamma",
+    )
+)
+
+
+def _is_gpu_heavy_transcendental_pointwise(node: IRNode) -> bool:
+    if not isinstance(node, Pointwise) or is_cpu(node):
+        return False
+
+    opcount = node.inner_fn_opcount()
+    return opcount.num_ops >= config.realize_heavy_broadcast_opcount_threshold and bool(
+        opcount.used_ops & _GPU_HEAVY_TRANSCENDENTAL_OPS
+    )
+
+
 @ir_dataclass(frozen=False)
 class ComputedBuffer(OperationBuffer):
     """
@@ -6367,6 +6427,13 @@ class ComputedBuffer(OperationBuffer):
     _original_reduction_ranges: Sequence[_IntLike] | None = None
     # See Reduction.create_multilayer_split_as_grid.
     _grid_split_factor: int | None = None
+    # Set via keep_loaded(). make_loader then loads this buffer even when it
+    # has zero reads, so re-inlining does not undo a heavy-broadcast realization.
+    _keep_loaded: bool = False
+
+    def keep_loaded(self) -> None:
+        """Keep `make_loader` loading this buffer even when it has zero reads."""
+        self._keep_loaded = True
 
     @contextlib.contextmanager
     def with_original_inner_fn(self, layout: Layout) -> Iterator[None]:
@@ -6501,6 +6568,7 @@ class ComputedBuffer(OperationBuffer):
             and self.name not in V.graph.mutated_buffers
             and self.num_reads() == 0
             and not self._force_realize
+            and not self._keep_loaded
         ):
             # inline this op rather than generating ops.load()
             return self.data.make_loader()
@@ -11792,8 +11860,16 @@ class MutableBox(IRNode):
     def has_large_inner_fn(self, threshold: int | None = None) -> bool:
         return self.data.has_large_inner_fn(threshold)
 
-    def mark_reuse(self, users: int, *, graph_reuse: bool = True) -> None:
-        return self.data.mark_reuse(users, graph_reuse=graph_reuse)
+    def mark_reuse(
+        self,
+        users: int,
+        *,
+        graph_reuse: bool = True,
+        expanded_numel: int | None = None,
+    ) -> None:
+        return self.data.mark_reuse(
+            users, graph_reuse=graph_reuse, expanded_numel=expanded_numel
+        )
 
     def realize_hint(self) -> None:
         return self.data.realize_hint()
@@ -12031,17 +12107,44 @@ class StorageBox(MutableBox):
             )
         )
 
-    def should_realize_on_reuse(self, users: int, *, graph_reuse: bool = True) -> bool:
+    def _is_heavy_broadcast_reuse(self, users: int, expanded_numel: int | None) -> bool:
+        if (
+            expanded_numel is None
+            or expanded_numel < config.realize_heavy_broadcast_min_numel
+            or users < config.realize_heavy_broadcast_reuse_threshold
+            or config.deterministic_mode_enabled()
+            or config.batch_invariant
+        ):
+            return False
+
+        # Unwrap an already-realized ComputedBuffer so mark_reuse still calls
+        # keep_loaded() when realization happened earlier (e.g. has_large_inner_fn).
+        inner = self.data.data if isinstance(self.data, ComputedBuffer) else self.data
+        return _is_gpu_heavy_transcendental_pointwise(inner)
+
+    def should_realize_on_reuse(
+        self,
+        users: int,
+        *,
+        graph_reuse: bool = True,
+        expanded_numel: int | None = None,
+    ) -> bool:
         """
         A heuristic to decide if we should realize a tensor
         that is used multiple times.
         """
+        if not isinstance(self.data, ComputedBuffer) and self._is_heavy_broadcast_reuse(
+            users, expanded_numel
+        ):
+            return True
+
         if users > 1 and isinstance(self.data, (Pointwise, Reduction)):
             opcount = self.data.inner_fn_opcount()
             if "inline_asm_elementwise" in opcount.used_ops:
                 return True
             if is_cpu(self.data):
                 # Heuristic for realizing reused result of heavy ops on cpu
+                # (see _GPU_HEAVY_TRANSCENDENTAL_OPS for the GPU-only set).
                 heavy_ops = [
                     "exp",
                     "log",
@@ -12069,9 +12172,27 @@ class StorageBox(MutableBox):
             )
         return False
 
-    def mark_reuse(self, users: int, *, graph_reuse: bool = True) -> None:
-        if self.should_realize_on_reuse(users, graph_reuse=graph_reuse):
+    def mark_reuse(
+        self,
+        users: int,
+        *,
+        graph_reuse: bool = True,
+        expanded_numel: int | None = None,
+    ) -> None:
+        is_heavy_broadcast = self._is_heavy_broadcast_reuse(users, expanded_numel)
+
+        if is_heavy_broadcast or self.should_realize_on_reuse(
+            users, graph_reuse=graph_reuse
+        ):
             self.realize()
+
+        if is_heavy_broadcast:
+            if not isinstance(self.data, ComputedBuffer):
+                raise RuntimeError(
+                    "Expected ComputedBuffer after realize(), got "
+                    f"{type(self.data).__name__}"
+                )
+            self.data.keep_loaded()
 
     def num_reads(self) -> int:
         return self.data.num_reads()
