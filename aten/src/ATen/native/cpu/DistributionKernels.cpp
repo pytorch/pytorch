@@ -2,6 +2,7 @@
 #include <ATen/CPUGeneratorImpl.h>
 #include <ATen/Config.h>
 #include <ATen/Dispatch.h>
+#include <ATen/Dispatch_v2.h>
 #include <ATen/Generator.h>
 #include <ATen/core/DistributionsHelper.h>
 #include <ATen/native/Distributions.h>
@@ -102,15 +103,6 @@ void exponential_kernel(TensorIteratorBase& iter, double lambda, std::optional<G
   exponential_kernel_default(iter, lambda, gen);
 }
 #else
-template <typename Sample>
-void fill_mkl_exponential(VSLStreamStatePtr stream, MKL_INT len, Sample* samples, Sample eps, double scale) {
-  if constexpr (std::is_same_v<Sample, double>) {
-    at::mkl::check_vsl(vdRngExponential(VSL_RNG_METHOD_EXPONENTIAL_ICDF, stream, len, samples, eps, scale), "vdRngExponential");
-  } else {
-    at::mkl::check_vsl(vsRngExponential(VSL_RNG_METHOD_EXPONENTIAL_ICDF, stream, len, samples, eps, scale), "vsRngExponential");
-  }
-}
-
 void exponential_kernel(TensorIteratorBase &iter, double lambda, std::optional<Generator> gen) {
   // VSL Philox uses a 32-bit uniform source even for double outputs. Preserve
   // the ordinary CPU implementation's 53-bit source for float64 sampling.
@@ -125,36 +117,23 @@ void exponential_kernel(TensorIteratorBase &iter, double lambda, std::optional<G
     int64_t n = self.numel();
     bool contig = self.is_contiguous();
 
-    AT_DISPATCH_FLOATING_TYPES_AND2(at::ScalarType::Half, at::ScalarType::BFloat16, self.scalar_type(), "exponential_cpu", [&] {
-      using tmp_scalar_t = std::conditional_t<std::is_same_v<scalar_t, double>, double, float>;
-      if (scale < std::numeric_limits<tmp_scalar_t>::min() || scale > std::numeric_limits<tmp_scalar_t>::max()) {
+    AT_DISPATCH_V2(self.scalar_type(), "exponential_cpu", AT_WRAP([&] {
+      // MKL can return zero, so use a positive displacement only when it is
+      // negligible relative to the mean (scale).
+      constexpr float eps = std::numeric_limits<float>::min();
+      if (scale < eps / std::numeric_limits<float>::epsilon() || scale > std::numeric_limits<float>::max()) {
         return exponential_kernel_default(iter, lambda, gen);
       }
       at::Tensor tmp_tensor;
-      constexpr bool is_df = std::is_same_v<scalar_t, float> || std::is_same_v<scalar_t, double>;
-      if (is_df && contig) {
+      constexpr bool is_float = std::is_same_v<scalar_t, float>;
+      if (is_float && contig) {
         tmp_tensor = self;
-      } else if (std::is_same_v<scalar_t, double>) {
-        tmp_tensor = at::empty(self.sizes(), self.options().dtype(at::kDouble));
       } else {
         tmp_tensor = at::empty(self.sizes(), self.options().dtype(at::kFloat));
       }
 
       scalar_t *self_ptr = self.data_ptr<scalar_t>();
-      tmp_scalar_t *sample_ptr = tmp_tensor.data_ptr<tmp_scalar_t>();
-
-      // Intel MKL vRngExponential variate originally does not exclude 0.
-      // However, to align with pytorch exponential variate definition which excludes 0,
-      // we shift the MKL vRngExponential distribution location by adding a very small constant, eps.
-      // If X ~ Exp(lambda), then E(X) = 1/lambda, and V(X) = 1/lambda**2.
-      // If Y = X + eps, where eps ~= 0, then E(Y) = (1/lambda) + eps, and V(Y) = 1/lambda**2.
-      // If eps is very small, the two distributions are indistinguishable, and are almost identical.
-      // The detail of location-shifted MKL vRngExponential is as follows.
-      // PDF:         f(x) = lambda * exp( -lambda * (x - eps) )
-      // CDF:         F(x) = 1 - exp( -lambda * (x - eps) )
-      // Mean:        E[X+eps] = (1/lambda) + eps
-      // Variance:    V[X+eps] = 1/lambda**2
-      auto eps = std::numeric_limits<tmp_scalar_t>::min();
+      float *sample_ptr = tmp_tensor.data_ptr<float>();
 
       const auto position = generator->reserve_mkl_stream(n);
 
@@ -162,13 +141,14 @@ void exponential_kernel(TensorIteratorBase &iter, double lambda, std::optional<G
         auto stream = at::mkl::make_stream(position.seed, position.offset + begin);
         at::mkl::for_each_vsl_chunk<MKL_INT>(begin, end, [&](int64_t index, MKL_INT len) {
 
-          fill_mkl_exponential(stream.get(), len, sample_ptr + index, eps, scale);
+          at::mkl::check_vsl(vsRngExponential(VSL_RNG_METHOD_EXPONENTIAL_ICDF, stream.get(), len,
+            sample_ptr + index, eps, scale), "vsRngExponential");
 
           // vectorized copy if using buffer and contiguous
-          if (!is_df && contig) {
+          if (!is_float && contig) {
             scalar_t *self_seg = self_ptr + index;
-            tmp_scalar_t *tmp_seg = sample_ptr + index;
-            at::vec::convert<tmp_scalar_t, scalar_t>(tmp_seg, self_seg, len);
+            float *tmp_seg = sample_ptr + index;
+            at::vec::convert<float, scalar_t>(tmp_seg, self_seg, len);
           }
         });
       };
@@ -179,7 +159,7 @@ void exponential_kernel(TensorIteratorBase &iter, double lambda, std::optional<G
       if (!contig) {
         self.copy_(tmp_tensor);
       }
-    });
+    }), at::kFloat, at::kHalf, at::kBFloat16);
   } else {
     // The situation of inf and nan, move to using the default version
     exponential_kernel_default(iter, lambda, gen);

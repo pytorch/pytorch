@@ -315,14 +315,16 @@ void CPUGeneratorImpl::set_next_double_normal_sample(std::optional<double> randn
 }
 
 /**
- * Get the engine of the CPUGeneratorImpl
+ * Get only the MT19937 engine, excluding cached normal samples and Philox state.
+ * Use clone() or get_state() to preserve the full generator state.
  */
 at::mt19937 CPUGeneratorImpl::engine() {
   return engine_;
 }
 
 /**
- * Set the engine of the CPUGeneratorImpl
+ * Set only the MT19937 engine, leaving cached normal samples and Philox state
+ * unchanged. Use set_state() to restore the full generator state.
  *
  * See Note [Acquire lock when using random generators]
  */

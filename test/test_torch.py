@@ -13005,7 +13005,7 @@ class TestCPUGenerator(TestCase):
         self.assertEqual(generator.get_state(), reference.get_state())
 
     @dtypes(torch.float32, torch.bfloat16, torch.float16)
-    @parametrize("rate", [1e-40, 1e46])
+    @parametrize("rate", [1e-40, 1e37, 1e46])
     def test_exponential_extreme_rates(self, device, dtype, rate):
         generator = torch.Generator(device=device).manual_seed(123)
         torch.empty(1, device=device).bernoulli_(0.5, generator=generator)
@@ -13115,7 +13115,7 @@ class TestCPUGenerator(TestCase):
             generator.manual_seed(123)
             self.assertEqual(self._sample(device, dtype, distribution, generator), expected, atol=0, rtol=0)
 
-    @dtypes(torch.float64)
+    @dtypes(torch.float32, torch.float64)
     @parametrize("distribution", ["exponential_", "bernoulli_"])
     def test_legacy_state(self, device, dtype, distribution):
         generator = torch.Generator(device=device).manual_seed(123)

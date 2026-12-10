@@ -26,8 +26,11 @@ On CPU builds with Intel MKL, scalar `bernoulli_` and supported `exponential_`
 calls use a Philox stream associated with the CPU generator. These calls advance
 the Philox position independently of MT19937. Float64 `exponential_` uses the
 ordinary CPU path to retain its 53-bit uniform source. Other exponential dtypes
-use that path when the reciprocal of the rate is outside the normal range of
-the MKL sampling type.
+use that path when the reciprocal of the rate exceeds the float32 range or is
+too small for MKL's positive displacement to be negligible relative to the mean.
+The MKL scalar Bernoulli path uses a 32-bit Philox source instead of the ordinary
+CPU path's 53-bit source, so very small probabilities can have coarser resolution,
+regardless of the output dtype.
 
 CPU generator checkpoints preserve both MT19937 and initialized Philox state.
 When a checkpoint has no Philox metadata, the first MKL sampling call initializes
