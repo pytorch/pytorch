@@ -41,6 +41,10 @@ _next_id = itertools.count()
 
 
 def _copy_bytes(dst: torch.Tensor, src: torch.Tensor) -> None:
+    """Copy raw bytes from ``src`` into ``dst``, synchronizing non-CPU devices via events.
+
+    Example: ``_copy_bytes(dst_u8, src_u8)`` copies ``src_u8`` into ``dst_u8`` in place.
+    """
     devices = {dev for dev in (dst.device, src.device) if dev.type != "cpu"}
     with torch.inference_mode():
         if not devices:
@@ -61,6 +65,10 @@ def _copy_bytes(dst: torch.Tensor, src: torch.Tensor) -> None:
 
 
 def _as_uint8_bytes(tensor: torch.Tensor) -> torch.Tensor:
+    """Return a flat ``uint8`` view aliasing ``tensor``'s underlying storage bytes.
+
+    Example: ``_as_uint8_bytes(torch.zeros(4, dtype=torch.float32))`` -> ``uint8`` tensor of shape ``(16,)``.
+    """
     offset_bytes = int(tensor.storage_offset()) * tensor.element_size()
     nbytes = tensor.numel() * tensor.element_size()
     storage = tensor.untyped_storage()
@@ -75,6 +83,10 @@ def _as_uint8_bytes(tensor: torch.Tensor) -> torch.Tensor:
 
 
 def _completed_work(timeout: float | None) -> _FutureWork:
+    """Create an already-completed :class:`_FutureWork` with the given default timeout.
+
+    Example: ``_completed_work(5.0).is_completed()`` -> ``True``.
+    """
     future: _ThreadFuture[None] = _ThreadFuture()
     future.set_result(None)
     return _FutureWork(future, timeout)
@@ -99,13 +111,19 @@ class FakeRemoteBuffer(_WireDescriptor):
 
     @property
     def peer_id(self) -> PeerId:
+        """Return the owning peer's ID (e.g. ``"fake-0"``)."""
         return self.peer
 
     def slice(self, offset: int | None = None, length: int | None = None) -> Self:
+        """Return a sub-buffer descriptor at a byte offset and length.
+
+        Example: ``buf.slice(4, 8)`` -> ``FakeRemoteBuffer(..., offset=buf.offset + 4, length=8)``.
+        """
         rel_offset, length = _subrange(self.length, offset, length, "remote buffer")
         return replace(self, offset=self.offset + rel_offset, length=length)
 
     def __getitem__(self, key: builtins.slice) -> Self:
+        """Slice the remote buffer by byte range (e.g. ``buf[4:12]`` -> 8-byte sub-buffer)."""
         return self.slice(*_slice_range(self.length, key))
 
 
@@ -120,6 +138,7 @@ class _Registration:
     active: bool = True
 
     def ensure_active(self) -> None:
+        """Raise ``RuntimeError`` if this registration has been unregistered."""
         if not self.active:
             raise RuntimeError("memory has been unregistered")
 
@@ -133,14 +152,17 @@ class FakeMemoryView:
         self._length = length
 
     def size(self) -> int:
+        """Return the view's length in bytes (e.g. ``16`` for 4 ``float32`` elements)."""
         return self._length
 
     def slice(self, offset: int | None = None, length: int | None = None) -> Self:
+        """Return a sub-view at a byte offset and length (e.g. ``view.slice(4, 8)`` -> 8-byte view)."""
         self._memory._registration.ensure_active()
         rel_offset, length = _subrange(self._length, offset, length, "view")
         return type(self)(self._memory, self._offset + rel_offset, length)
 
     def __getitem__(self, key: builtins.slice) -> Self:
+        """Slice the view by byte range (e.g. ``view[4:12]`` -> 8-byte view)."""
         return self.slice(*_slice_range(self._length, key))
 
 
@@ -158,20 +180,24 @@ class FakeMemory:
         self._registration = registration
 
     def _range(self, offset: int | None, length: int | None) -> tuple[int, int]:
+        """Validate registration liveness and resolve ``(offset, length)`` in bytes (e.g. ``(None, 8)`` -> ``(0, 8)``)."""
         self._registration.ensure_active()
         return _subrange(self._registration.length, offset, length)
 
     def to_view(
         self, offset: int | None = None, length: int | None = None
     ) -> FakeMemoryView:
+        """Create a read-only view over the registered tensor (e.g. ``mem.to_view(0, 8)`` -> 8-byte ``FakeMemoryView``)."""
         return FakeMemoryView(self, *self._range(offset, length))
 
     def to_mutable_view(
         self, offset: int | None = None, length: int | None = None
     ) -> FakeMutableMemoryView:
+        """Create a writable view for ``read()`` targets (e.g. ``mem.to_mutable_view()`` -> ``FakeMutableMemoryView``)."""
         return FakeMutableMemoryView(self, *self._range(offset, length))
 
     def to_remote_buffer(self, *, timeout: float | None = None) -> FakeRemoteBuffer:
+        """Export a serializable descriptor peers can read/write (e.g. ``mem.to_remote_buffer().serialize()`` -> JSON bytes)."""
         _validate_timeout(timeout)
         self._transport._ensure_open()
         self._registration.ensure_active()
@@ -232,19 +258,23 @@ class FakeTransport(Transport):
 
     @staticmethod
     def supported() -> bool:
+        """Return whether ``FakeTransport`` is available in this environment (always ``True``)."""
         return True
 
     def _ensure_open(self) -> None:
+        """Raise ``RuntimeError`` if this transport is closing or closed."""
         if self._closing or self._closed:
             raise RuntimeError("FakeTransport is closed")
 
     def bind(self, *, timeout: float | None = None) -> bytes:
+        """Return this endpoint's in-process discovery URL (e.g. ``b"fake://fake-0"``)."""
         _validate_timeout(timeout)
         with self._lock:
             self._ensure_open()
             return f"{_URL_PREFIX}{self._peer_id}".encode()
 
     def connect(self, peer_url: bytes, *, timeout: float | None = None) -> int:
+        """Register an in-process peer by its ``bind()`` URL (e.g. ``connect(b"fake://fake-1")`` -> ``0``)."""
         _validate_timeout(timeout)
         if type(peer_url) is not bytes:
             raise TypeError("peer_url must be bytes")
@@ -267,19 +297,23 @@ class FakeTransport(Transport):
         return 0
 
     def connected(self) -> bool:
+        """Return ``True`` if at least one peer is connected and this transport is open."""
         with self._lock:
             return bool(self._peers) and not self._closing and not self._closed
 
     @property
     def peer_id(self) -> PeerId:
+        """Return this endpoint's peer ID (e.g. ``"fake-0"``)."""
         return self._peer_id
 
     def max_notification_size(self) -> int:
+        """Return the maximum notification payload size in bytes (``0`` if notifications are disabled)."""
         return self._max_notification_size
 
     def _deliver_notification(
         self, sender: PeerId, payload: bytes, *, admitted: bool = False
     ) -> None:
+        """Append ``Notification(sender, payload)`` to this endpoint's inbox and wake waiters."""
         with self._notify_cv:
             if self._closed or (not admitted and self._closing):
                 raise RuntimeError("remote FakeTransport is closed")
@@ -287,6 +321,7 @@ class FakeTransport(Transport):
             self._notify_cv.notify_all()
 
     def _begin_op(self, reg_id: int | None = None) -> None:
+        """Admit an in-flight operation (and pin ``reg_id`` against unregistration if given)."""
         with self._lock:
             self._ensure_open()
             if reg_id is not None:
@@ -297,6 +332,7 @@ class FakeTransport(Transport):
             self._active_ops += 1
 
     def _end_op(self, reg_id: int | None = None) -> None:
+        """Release an admitted operation (and ``reg_id`` pin) and notify ``close()`` when drained."""
         with self._notify_cv:
             if reg_id is not None:
                 count = self._pending_regs.get(reg_id, 0) - 1
@@ -309,6 +345,7 @@ class FakeTransport(Transport):
                 self._notify_cv.notify_all()
 
     def _get_executor(self) -> ThreadPoolExecutor:
+        """Lazily create and return this endpoint's bounded worker pool for transfers."""
         with self._lock:
             self._ensure_open()
             if self._executor is None:
@@ -319,6 +356,7 @@ class FakeTransport(Transport):
             return self._executor
 
     def _connected_peer(self, peer_id: PeerId) -> FakeTransport:
+        """Look up a connected, live peer by ID (e.g. ``"fake-1"`` -> ``FakeTransport``)."""
         with self._lock:
             self._ensure_open()
             if peer_id not in self._peers:
@@ -332,6 +370,10 @@ class FakeTransport(Transport):
     def send_notification(
         self, peer: PeerId, payload: bytes, *, timeout: float | None = None
     ) -> Work:
+        """Deliver a notification payload to a connected peer.
+
+        Example: ``t.send_notification("fake-1", b"ready")`` -> completed ``Work``.
+        """
         _validate_timeout(timeout)
         self._check_notification(payload)
         remote_peer = self._connected_peer(peer)
@@ -343,6 +385,10 @@ class FakeTransport(Transport):
         return _completed_work(timeout)
 
     def wait_notifications(self, *, timeout: float | None = None) -> list[Notification]:
+        """Block until one or more notifications arrive or ``timeout`` expires, returning and clearing them.
+
+        Example: ``t.wait_notifications(timeout=1.0)`` -> ``[Notification("fake-0", b"ready")]`` (or ``[]`` on timeout).
+        """
         _validate_timeout(timeout)
         if not self._max_notification_size:
             raise NotImplementedError("transport does not support notifications")
@@ -365,6 +411,10 @@ class FakeTransport(Transport):
     def register_memory(
         self, tensor: torch.Tensor, *, timeout: float | None = None
     ) -> FakeMemory:
+        """Register a contiguous, non-empty tensor for transfers (idempotent per storage slice).
+
+        Example: ``mem = t.register_memory(torch.zeros(4, dtype=torch.float32))`` -> ``FakeMemory``.
+        """
         _validate_timeout(timeout)
         if not isinstance(tensor, torch.Tensor):
             raise TypeError("tensor must be a torch.Tensor")
@@ -393,6 +443,10 @@ class FakeTransport(Transport):
             return FakeMemory(self, registration)
 
     def unregister_memory(self, memory: Any, *, timeout: float | None = None) -> None:
+        """Unregister a ``FakeMemory`` handle once no transfers referencing it are pending.
+
+        Example: ``t.unregister_memory(mem)`` -> ``None`` (idempotent if already unregistered).
+        """
         _validate_timeout(timeout)
         if not isinstance(memory, FakeMemory):
             raise TypeError("memory must be a FakeMemory")
@@ -416,11 +470,16 @@ class FakeTransport(Transport):
             self._reg_by_id.pop(reg.reg_id, None)
 
     def deserialize_remote_buffer(self, data: bytes) -> FakeRemoteBuffer:
+        """Decode serialized descriptor bytes into a :class:`FakeRemoteBuffer`.
+
+        Example: ``t.deserialize_remote_buffer(remote.serialize())`` -> ``FakeRemoteBuffer(...)``.
+        """
         return FakeRemoteBuffer.deserialize(data)
 
     def _remote_slice(
         self, remote_buffer: FakeRemoteBuffer, *, admitted: bool = False
     ) -> torch.Tensor:
+        """Resolve ``remote_buffer`` to a ``uint8`` byte slice of the registered tensor on this peer."""
         with self._lock:
             if self._closed or (not admitted and self._closing):
                 raise RuntimeError("FakeTransport is closed")
@@ -439,6 +498,7 @@ class FakeTransport(Transport):
         *,
         mutable: bool,
     ) -> None:
+        """Validate types, ownership, liveness, peer connection, and bounds before starting a transfer."""
         with self._lock:
             self._ensure_open()
             if mutable:
@@ -473,6 +533,10 @@ class FakeTransport(Transport):
         timeout: float | None,
         notification: bytes | None,
     ) -> int | Work:
+        """Execute a one-sided copy (``mutable=True`` reads remote->local; ``False`` writes local->remote).
+
+        Returns ``0`` synchronously or a :class:`Work` handle when ``async_op=True``.
+        """
         _validate_timeout(timeout)
         if notification is not None:
             self._check_notification(notification)
@@ -543,6 +607,10 @@ class FakeTransport(Transport):
         timeout: float | None = None,
         notification: bytes | None = None,
     ) -> int | Work:
+        """Write bytes from ``local_buffer`` into ``remote_buffer``.
+
+        Example: ``t.write(src_mem.to_view(), dst_remote)`` -> ``0`` (or ``Work`` if ``async_op=True``).
+        """
         return self._transfer(
             local_buffer,
             remote_buffer,
@@ -561,6 +629,10 @@ class FakeTransport(Transport):
         timeout: float | None = None,
         notification: bytes | None = None,
     ) -> int | Work:
+        """Read bytes from ``remote_buffer`` into ``local_buffer``.
+
+        Example: ``t.read(dst_mem.to_mutable_view(), src_remote)`` -> ``0`` (or ``Work`` if ``async_op=True``).
+        """
         return self._transfer(
             local_buffer,
             remote_buffer,
@@ -578,6 +650,7 @@ class FakeTransport(Transport):
         stream: torch.cuda.Stream | None = None,
         timeout: float | None = None,
     ) -> None:
+        """Unsupported on ``FakeTransport``; always raises ``NotImplementedError``."""
         raise NotImplementedError("FakeTransport does not support stream transfers")
 
     def read_stream(
@@ -588,9 +661,14 @@ class FakeTransport(Transport):
         stream: torch.cuda.Stream | None = None,
         timeout: float | None = None,
     ) -> None:
+        """Unsupported on ``FakeTransport``; always raises ``NotImplementedError``."""
         raise NotImplementedError("FakeTransport does not support stream transfers")
 
     def close(self, *, timeout: float | None = None) -> None:
+        """Drain active operations, invalidate registrations, and deregister this endpoint.
+
+        Example: ``t.close(timeout=5.0)`` -> ``None`` (raises ``TimeoutError`` if ops remain pending).
+        """
         _validate_timeout(timeout)
         timeout = self._default_timeout if timeout is None else timeout
         deadline = None if timeout is None else time.monotonic() + timeout
@@ -626,4 +704,8 @@ class FakeTransport(Transport):
             executor.shutdown(wait=False)
 
     async def close_async(self, *, timeout: float | None = None) -> None:
+        """Asynchronously run :meth:`close` on a worker thread without blocking the event loop.
+
+        Example: ``await t.close_async(timeout=5.0)`` -> ``None``.
+        """
         await asyncio.to_thread(self.close, timeout=timeout)
