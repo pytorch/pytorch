@@ -1932,6 +1932,45 @@ def _aliased_by_writing_op(node: torch.fx.Node, srcs: Sequence[torch.fx.Node]) -
     return False
 
 
+def _is_identity_self_copy_writeback(
+    node: torch.fx.Node,
+    src: torch.fx.Node,
+    src_storage: int | None,
+    mutations_by_storage: dict[int | None, list[torch.fx.Node]],
+    resolve: Callable[[int | None], int | None],
+) -> bool:
+    """``copy(x, x)`` whose only writes put that snapshot back onto ``x``.
+
+    ``x.copy_(x)`` functionalizes to ``copy(x, x)`` then ``copy_(x, tmp)``.
+    The snapshot's source storage is mutated, so it would otherwise stay, and
+    ``copy_`` lowering then sees two IR nodes. Writing the snapshot back does
+    not change values. Replacing it with ``x`` leaves ``copy_(x, x)``, which
+    still bumps the version counter, and lowering emits no kernel for that.
+    """
+    if node.target is not aten.copy.default or not node.args or node.args[0] is not src:
+        return False
+    if src_storage is None:
+        return False
+    writes = [
+        mut
+        for storage, muts in mutations_by_storage.items()
+        if resolve(storage) == src_storage
+        for mut in muts
+    ]
+    if not writes:
+        return False
+    for mut in writes:
+        dst = mut.args[0] if mut.args else None
+        written = mut.args[1] if len(mut.args) > 1 else mut.kwargs.get("src")
+        if (
+            mut.target is not aten.copy_.default
+            or dst is not src
+            or written is not node
+        ):
+            return False
+    return True
+
+
 def remove_noop_ops(graph: torch.fx.Graph):
     """
     Removes both operations that are essentially aten.clone and operations that are essentially aten.alias from the graph.
@@ -1964,11 +2003,11 @@ def remove_noop_ops(graph: torch.fx.Graph):
         aten.set_.source_Tensor,
         torch.ops.inductor.resize_storage_bytes_.default,
     )
-    mutated_storages = OrderedSet(
-        get_node_storage(n.args[0])
-        for target in mutation_targets
-        for n in graph.find_nodes(op="call_function", target=target)
-    )
+    mutations_by_storage: dict[int | None, list[torch.fx.Node]] = defaultdict(list)
+    for target in mutation_targets:
+        for n in graph.find_nodes(op="call_function", target=target):
+            mutations_by_storage[get_node_storage(n.args[0])].append(n)
+    mutated_storages = OrderedSet(mutations_by_storage)
 
     # replace_all_uses_with does not update users' meta["val"], so a view of an
     # erased copy still reports the copy's storage. Map each erased copy's
@@ -2031,8 +2070,14 @@ def remove_noop_ops(graph: torch.fx.Graph):
                 continue
 
             # Keep a real copy of a storage that is mutated in this graph.
-            if not node_is_view and any(
-                resolve(storage) == src_storage for storage in mutated_storages
+            # An exact self-copy written back onto that same tensor is
+            # x.copy_(x): the snapshot and the write are the same values.
+            if (
+                not node_is_view
+                and any(resolve(storage) == src_storage for storage in mutated_storages)
+                and not _is_identity_self_copy_writeback(
+                    node, src, src_storage, mutations_by_storage, resolve
+                )
             ):
                 continue
 
