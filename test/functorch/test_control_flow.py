@@ -12301,6 +12301,29 @@ class GraphModule(torch.nn.Module):
         (grad_exp,) = torch.autograd.grad(f_exp(x, z).real.sum(), (target,))
         self.assertEqual(grad, grad_exp)
 
+    @parametrize("backend", ["none", "aot_eager"])
+    def test_while_loop_autograd_carry_without_grad_through_op_without_derivative(
+        self, backend
+    ):
+        # s never depends on anything with grad, so the replay must not make it
+        # require grad: zeta has no derivative and backward would raise.
+        def f(x, s):
+            return torch._higher_order_ops.while_loop(
+                lambda i, x, s: i < 2,
+                lambda i, x, s: (i + 1, x * 2, torch.special.zeta(s, 2.0)),
+                (torch.tensor(0), x, s),
+            )[1]
+
+        x = torch.randn(3, requires_grad=True)
+        s = torch.rand(3) + 2
+        fn = (
+            f
+            if backend == "none"
+            else torch.compile(f, backend=backend, fullgraph=True)
+        )
+        (grad,) = torch.autograd.grad(fn(x, s).sum(), (x,))
+        self.assertEqual(grad, torch.full_like(x, 4.0))
+
     @torch._dynamo.config.patch(capture_scalar_outputs=True)
     def test_while_loop_autograd_simple(self):
         backend = torch._dynamo.testing.AotEagerAndRecordGraphs()

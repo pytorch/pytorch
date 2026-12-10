@@ -879,12 +879,27 @@ class WhileLoopAutogradOp(torch.autograd.Function):
             torch.cat([carry.unsqueeze(0), carries[:-1]])
             for carry, carries in zip(ctx.carries, ctx.fw_outputs)
         ]
-        # Every differentiable carry requires grad in the replay, not only those
-        # whose initial value does: a carry starting without grad can depend on
-        # one that has it (or on an additional input) after the first iteration,
-        # and the gradient has to flow through it across iterations.
-        for fw_carry in fw_carries:
-            fw_carry.requires_grad_(is_grad_dtype(fw_carry.dtype))
+        # A carry that starts without grad can depend on one that has it (or on
+        # an additional input) after some iterations, and its gradient has to flow
+        # through the replay. Find those carries as a fixpoint over one body step,
+        # so carries that never reach anything with grad keep requires_grad=False.
+        carry_needs_grad = [carry.requires_grad for carry in ctx.carries]
+        while True:
+            probe = [
+                carry.detach().requires_grad_(needs_grad)
+                for carry, needs_grad in zip(ctx.carries, carry_needs_grad)
+            ]
+            with torch.enable_grad():
+                outs = ctx.fw_body_fn(*probe, *ctx.additional_inputs)
+            updated = [
+                needs_grad or (isinstance(out, torch.Tensor) and out.requires_grad)
+                for needs_grad, out in zip(carry_needs_grad, outs)
+            ]
+            if updated == carry_needs_grad:
+                break
+            carry_needs_grad = updated
+        for fw_carry, needs_grad in zip(fw_carries, carry_needs_grad):
+            fw_carry.requires_grad_(needs_grad)
 
         _, spec = pytree.tree_flatten(
             (
