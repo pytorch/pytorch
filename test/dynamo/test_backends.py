@@ -161,6 +161,20 @@ class TestOptimizations(torch._dynamo.test_case.TestCase):
     def test_aot_eager_decomp_partition(self, device):
         self._check_backend_works("aot_eager_decomp_partition", device)
 
+    @parametrize("backend", ["aot_eager", "aot_eager_decomp_partition"])
+    def test_aot_eager_input_mutation(self, device, backend):
+        def fn(x, y):
+            x.data = y
+            return x + 1
+
+        x = torch.randn(4, device=device)
+        y = torch.randn(4, device=device)
+        expected = y + 1
+        opt_fn = torch.compile(fn, backend=backend, fullgraph=True)
+        self.assertEqual(opt_fn(x, y), expected)
+        self.assertEqual(x, y)
+        self.assertTrue(torch._C._is_alias_of(x, y))
+
     @skipIfHpu
     def test_aot_ts(self, device):
         self._check_backend_works("aot_ts", device)
