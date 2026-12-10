@@ -233,6 +233,7 @@ from .utils import (
     get_current_stream,
     get_torch_function_mode_stack,
     get_torch_function_mode_stack_at,
+    get_type_mro_no_user_code,
     InvalidOrderedDict,
     istype,
     key_is_id,
@@ -464,6 +465,13 @@ def uninteresting_files() -> set[str]:
 _CLOSURE_VARS: dict[str, object] | None = None
 
 
+def _mro_absent(cls: object, key: str, stop: int) -> bool:
+    if not isinstance(cls, type):
+        return False
+    mro = get_type_mro_no_user_code(cls)
+    return len(mro) >= stop and all(key not in vars(c) for c in mro[:stop])
+
+
 def _get_closure_vars() -> dict[str, object]:
     global _CLOSURE_VARS
     if _CLOSURE_VARS is None:
@@ -474,6 +482,7 @@ def _get_closure_vars() -> dict[str, object]:
             "___key_to_id": key_to_id,
             "___dict_version": dict_version,
             "___dict_contains": lambda a, b: dict.__contains__(b, a),
+            "___mro_absent": _mro_absent,
             "___ordered_dict_order": _ordered_dict_order,
             "___tuple_iterator_len": tuple_iterator_len,
             "___normalize_count_iter": normalize_count_iter,
@@ -2755,6 +2764,31 @@ class GuardBuilder(GuardBuilderBase):
         """things like torch.add and user defined functions"""
         # Serialized only when is_portable_identity_guard accepts the function.
         return self.ID_MATCH(guard)
+
+    @register_guard_check_spec(
+        get_metadata_fn=lambda guard, value: (
+            _guard_create_fn_keyword(guard, "key"),
+            _guard_create_fn_keyword(guard, "stop"),
+        ),
+        eval_fn=lambda value, metadata: _mro_absent(value, *metadata),
+    )
+    def MRO_ABSENT(self, guard: Guard, key: str, stop: int) -> None:
+        ref = self.arg_ref(guard)
+        code = f"___mro_absent({ref}, {key!r}, {stop})"
+        if code in self.already_added_code_parts:
+            return
+        self._set_guard_export_info(guard, [code])
+        reason = (
+            f"{key!r} must stay out of the __dict__ of {ref}.__mro__[:{stop}]; "
+            "Dynamo specialized the attribute lookup on it being absent."
+        )
+        self.get_guard_manager(guard).add_mro_absent_guard(
+            key,
+            stop,
+            get_verbose_code_parts(code, guard, recompile_hint=reason),
+            guard.user_stack,
+        )
+        self.already_added_code_parts.add(code)
 
     @register_guard_check_spec(
         get_metadata_fn=lambda guard, value: value,
