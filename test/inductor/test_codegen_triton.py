@@ -21,6 +21,7 @@ from torch._inductor.codegen.cpp_wrapper_cpu import CppWrapperCpu
 from torch._inductor.codegen.simd import IterationRangesRoot
 from torch._inductor.codegen.simd_kernel_features import SIMDKernelFeatures
 from torch._inductor.codegen.triton import (
+    _aligned_run_vector_width,
     _materialize_trunc_to_float_expr,
     BlockParameters,
     FixedTritonConfig,
@@ -50,9 +51,11 @@ from torch._inductor.utils import (
     get_importable_constexpr_types,
     is_triton_fp8_dtype_supported,
     run_and_get_code,
+    run_and_get_cpp_code,
     run_and_get_kernels,
 )
 from torch._inductor.virtualized import ops, V
+from torch.testing import FileCheck
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     IS_WINDOWS,
@@ -2036,6 +2039,104 @@ def helper(x):
         ]
         self.assertEqual(len(weight_indices), 1)
         self.assertIn(["tt.pointer_range", 32], configs[0][(weight_indices[0],)])
+
+    def test_aligned_run_vector_width(self):
+        runs = torch.cat([torch.arange(16, 24), torch.arange(0, 8), torch.arange(8, 16)])
+        self.assertEqual(_aligned_run_vector_width(runs, 24, 24, 16), 8)
+        # Wrapped negative indices are checked as indirect_indexing wraps them.
+        self.assertEqual(_aligned_run_vector_width(runs - 24, 24, 24, 16), 8)
+        self.assertEqual(_aligned_run_vector_width(runs, 24, 24, 4), 4)
+        # A run boundary off a multiple of 4 leaves pairs only.
+        shifted = torch.cat([torch.arange(2, 8), torch.arange(0, 2)])
+        self.assertEqual(_aligned_run_vector_width(shifted, 8, 8, 16), 2)
+        self.assertEqual(
+            _aligned_run_vector_width(torch.tensor([1, 0, 3, 2]), 4, 4, 16), 1
+        )
+
+    def _permuted_cat_module(self, perm):
+        class Module(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("perm", perm.to(GPU_TYPE))
+
+            def forward(self, a, b, c, user):
+                return torch.cat([a[user], b, c], dim=1).index_select(1, self.perm)
+
+        rows = 64
+        args = (
+            torch.randn(4, 40, device=GPU_TYPE, dtype=torch.float16),
+            torch.randn(rows, 24, device=GPU_TYPE, dtype=torch.float16),
+            torch.randn(rows, 8, device=GPU_TYPE, dtype=torch.float16),
+            torch.arange(rows, device=GPU_TYPE) // 16,
+        )
+        module = Module().eval()
+        with torch.no_grad():
+            expected = module(*args)
+            actual, (code,) = run_and_get_code(
+                torch.compile(module, fullgraph=True), *args
+            )
+        self.assertEqual(actual, expected, atol=0, rtol=0)
+        return code
+
+    @unittest.skipUnless(HAS_GPU_AND_TRITON, "requires GPU and Triton")
+    @inductor_config.patch(
+        {"freezing": True, "triton.indirect_index_vector_hints": True}
+    )
+    def test_indirect_index_vector_hints_for_aligned_runs(self):
+        # A column permutation made of 8-aligned runs of 8 or more columns.
+        chunks = torch.arange(72).view(9, 8)[torch.tensor([3, 0, 4, 1, 2, 8, 5, 7, 6])]
+        code = self._permuted_cat_module(chunks.reshape(-1))
+        FileCheck().check("tl.max_contiguous(tl.multiple_of(").check(
+            "(8 if XBLOCK >= 8 else XBLOCK)"
+        ).check("tl.max_constancy(").run(code)
+
+    @unittest.skipUnless(HAS_GPU_AND_TRITON, "requires GPU and Triton")
+    @inductor_config.patch(
+        {"freezing": True, "triton.indirect_index_vector_hints": True}
+    )
+    def test_no_indirect_index_vector_hints_without_aligned_runs(self):
+        perm = torch.randperm(72, generator=torch.Generator().manual_seed(0))
+        self.assertEqual(_aligned_run_vector_width(perm, 72, 72, 16), 1)
+        code = self._permuted_cat_module(perm)
+        self.assertNotIn("tl.max_contiguous(tl.multiple_of(", code)
+        self.assertNotIn("tl.max_constancy(", code)
+
+    @unittest.skipUnless(HAS_GPU_AND_TRITON, "requires GPU and Triton")
+    @inductor_config.patch({"triton.indirect_index_vector_hints": True})
+    def test_aoti_indirect_index_vector_hints_only_for_lifted_constants(self):
+        # AOTInductor callers may swap buffers at run time, not lifted constants.
+        perm = torch.arange(72).view(9, 8)[torch.tensor([3, 0, 4, 1, 2, 8, 5, 7, 6])]
+        perm = perm.reshape(-1).to(GPU_TYPE)
+
+        class Lifted(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.perm = perm
+
+            def forward(self, a, b, c, user):
+                return torch.cat([a[user], b, c], dim=1).index_select(1, self.perm)
+
+        class Buffered(Lifted):
+            def __init__(self):
+                torch.nn.Module.__init__(self)
+                self.register_buffer("perm", perm)
+
+        rows = 64
+        args = (
+            torch.randn(4, 40, device=GPU_TYPE, dtype=torch.float16),
+            torch.randn(rows, 24, device=GPU_TYPE, dtype=torch.float16),
+            torch.randn(rows, 8, device=GPU_TYPE, dtype=torch.float16),
+            torch.arange(rows, device=GPU_TYPE) // 16,
+        )
+        for module, hinted in ((Lifted(), True), (Buffered(), False)):
+            with torch.no_grad():
+                ep = torch.export.export(module.eval(), args)
+                _, code = run_and_get_cpp_code(
+                    torch._inductor.aoti_compile_and_package, ep
+                )
+            self.assertEqual(
+                "tl.max_contiguous(tl.multiple_of(" in code, hinted, msg=type(module)
+            )
 
     @staticmethod
     def _flex_inputs(requires_grad=False):

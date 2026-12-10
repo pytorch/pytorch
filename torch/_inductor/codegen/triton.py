@@ -105,6 +105,7 @@ from ..utils import (
     get_fused_kernel_name,
     get_kernel_metadata,
     is_welford_reduction,
+    normalize_name,
     Placeholder,
     prefix_is_pointwise,
     prefix_is_reduction,
@@ -1316,6 +1317,35 @@ def needs_upcast_to_float32(arg: Any) -> bool:
     )
 
 
+def _aligned_run_vector_width(
+    constant: torch.Tensor, period: int, size: int, max_vec: int
+) -> int:
+    """Largest power of two vec <= max_vec dividing ``period`` such that each
+    vec-aligned group of the first ``period`` values of ``constant``, with
+    negative values wrapped by ``size``, is vec consecutive integers starting at
+    a multiple of vec; 1 if there is none."""
+    if (
+        not constant.is_contiguous()
+        or constant.numel() < period
+        or period > 1 << 24
+        or constant.device.type == "meta"
+    ):
+        return 1
+    values = constant.reshape(-1)[:period].to(device="cpu", dtype=torch.int64)
+    values = torch.where(values < 0, values + size, values)
+    vec = max_vec
+    while vec >= 2:
+        if period % vec == 0:
+            groups = values.view(-1, vec)
+            starts = groups[:, :1]
+            if bool((starts % vec == 0).all()) and bool(
+                (groups == starts + torch.arange(vec)).all()
+            ):
+                return vec
+        vec //= 2
+    return 1
+
+
 class TritonCSEVariable(CSEVariable):
     def __init__(
         self,
@@ -1330,6 +1360,14 @@ class TritonCSEVariable(CSEVariable):
         # Whether this value is zero when the compile-time autotune block runs the
         # kernel (see TritonKernel.load).
         self.zero_in_autotune_block = False
+        # Vector structure along x of an integer value used as an indirect index
+        # (see TritonKernel.hint_indirect_index): the value is constant over
+        # aligned groups of ``x_constancy`` x elements; ``x_constant_index`` is
+        # (constant name, period) for a unit-stride load of an integer graph
+        # constant along x; ``x_contiguity`` is the contiguity hint emitted for it.
+        self.x_constancy = 1
+        self.x_constant_index: tuple[str, int] | None = None
+        self.x_contiguity = 1
         if dtype is None:
             raise AssertionError("TritonCSEVariable must have dtype")
         if shape is None:
@@ -1339,6 +1377,10 @@ class TritonCSEVariable(CSEVariable):
         if name == "indirect_indexing":
             # Wrapping a negative index leaves a zero index as it is.
             self.zero_in_autotune_block = args[0].zero_in_autotune_block
+            # The wrap is elementwise, so it keeps where the value is constant,
+            # and hint_indirect_index checks the wrapped constant values.
+            self.x_constancy = args[0].x_constancy
+            self.x_constant_index = args[0].x_constant_index
         elif name == "to_dtype" and isinstance(args[0], TritonCSEVariable):
             # A cast leaves zero as it is.
             self.zero_in_autotune_block = args[0].zero_in_autotune_block
@@ -5685,6 +5727,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         # Align a flat epilogue load with split coordinates already used in the body.
         index = self._reuse_load_index_basis(name, index)
         indirect_indexing = self.is_indirect_indexing(index)
+        if indirect_indexing:
+            index = self._hint_gather_index_constancy(index)
         original_index = index
         dtype = V.graph.get_dtype(name)
         uses_uint8_storage = use_uint8_triton_storage_for_cuda_float8_e4m3fn(dtype, var)
@@ -5930,7 +5974,160 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             and self._is_zero_in_autotune_block(name)
         ):
             result_var.zero_in_autotune_block = True
+        if not indirect_indexing and is_integer_dtype(dtype):
+            self._record_x_index_structure(name, original_index, result_var)
         return result_var
+
+    _MAX_INDEX_VECTOR_HINT = 16
+
+    def _x_hint_arg(self, shape: BlockShapeType, n: int) -> str | None:
+        """Hint argument giving ``n`` on the x dimension of a block of ``shape``.
+
+        Capped at XBLOCK so that a block's x offset stays a multiple of it.
+        """
+        dims = [str(d) for d in shape or ()]
+        if "XBLOCK" not in dims:
+            return None
+        x = f"({n} if XBLOCK >= {n} else XBLOCK)"
+        if len(dims) == 1:
+            return x
+        return "[" + ", ".join(x if d == "XBLOCK" else "1" for d in dims) + "]"
+
+    def _x_group_constancy(self, index: sympy.Expr) -> int:
+        """Largest power of two k such that ``index`` is constant over each
+        k-aligned group of consecutive x elements of a block."""
+        k = self._MAX_INDEX_VECTOR_HINT
+        for sym in index.free_symbols:
+            entry = self.range_tree_nodes.get(sym)
+            if entry is None:
+                if not symbol_is_type(
+                    sym, (SymT.SIZE, SymT.PRECOMPUTED_SIZE, SymT.UNBACKED_INT)
+                ):
+                    return 1
+            elif prefix_is_reduction(entry.prefix):
+                return 1
+            elif entry.prefix == "x":
+                if not isinstance(entry.divisor, sympy.Integer):
+                    return 1
+                d = int(entry.divisor)
+                k = min(k, d & -d)
+        return k
+
+    def _record_x_index_structure(
+        self, name: str, index: sympy.Expr, result_var: TritonCSEVariable
+    ) -> None:
+        if not config.triton.indirect_index_vector_hints or self.inside_reduction:
+            return
+        # Where a load's mask is off its value is `other`; loads addressed by it
+        # carry that mask (mask_vars), so its constancy only matters where on.
+        result_var.x_constancy = self._x_group_constancy(index)
+        entry = self.range_tree_nodes.get(index)
+        if (
+            self._load_mask is None
+            and self._load_other is None
+            and entry is not None
+            and entry.prefix == "x"
+            and entry.divisor == 1
+            and isinstance(entry.length, sympy.Integer)
+            and self._is_fixed_index_constant(name)
+        ):
+            result_var.x_constant_index = (name, int(entry.length))
+
+    @staticmethod
+    def _is_fixed_index_constant(name: str) -> bool:
+        """Whether ``name`` is a graph constant whose compile-time values are the
+        ones every run reads. AOTInductor lets a caller swap parameters and
+        buffers, and so the constants folded from them, at run time; it does not
+        expect lifted tensor constants to be updated (see the constant types
+        CppWrapperCpu assigns)."""
+        graph = V.graph
+        if name not in graph.constants or name in graph.mutated_buffers:
+            return False
+        if not graph.aot_mode or name.startswith("_tensor_constant"):
+            return name not in graph.folded_constants
+        return name not in graph.folded_constants and all(
+            name != normalize_name(fqn)
+            for fqn in itertools.chain(graph.named_parameters, graph.named_buffers)
+        )
+
+    def hint_indirect_index(
+        self, var: CSEVariable, size: sympy.Expr
+    ) -> CSEVariable:
+        """Hint an indirect index read from a constant made of aligned runs.
+
+        If every vec-aligned group of the constant's values (as wrapped by
+        indirect_indexing) is vec consecutive integers starting at a multiple of
+        vec, then so is every vec-aligned group of the index along x. Telling
+        Triton so lets the loads it addresses use vec-wide vector accesses
+        instead of one access per element; the loaded values are unchanged.
+        """
+        if not (
+            isinstance(var, TritonCSEVariable)
+            and var.x_constant_index is not None
+            and isinstance(size, sympy.Integer)
+        ):
+            return var
+        name, period = var.x_constant_index
+        vec = _aligned_run_vector_width(
+            V.graph.constants[name], period, int(size), self._MAX_INDEX_VECTOR_HINT
+        )
+        hint = self._x_hint_arg(var.shape, vec)
+        if vec < 2 or hint is None:
+            return var
+        hinted = self.cse.generate(
+            self.compute,
+            f"tl.max_contiguous(tl.multiple_of({var}, {hint}), {hint})",
+            bounds=var.bounds,
+            dtype=var.dtype,
+            shape=var.shape,
+        )
+        if not isinstance(hinted, TritonCSEVariable):
+            raise AssertionError(f"expected TritonCSEVariable, got {type(hinted)}")
+        hinted.mask_vars = OrderedSet(var.mask_vars)
+        hinted.x_contiguity = vec
+        return hinted
+
+    def _hint_gather_index_constancy(self, index: sympy.Expr) -> sympy.Expr:
+        """In a gather addressed by a hinted contiguous index, hint the other
+        indirect terms (e.g. a row index) as constant over aligned x groups.
+
+        Triton derives this from the address of the load that produced them,
+        but loses it when the AMD backend turns that load into a buffer load;
+        without it the gather is split into one access per element.
+        """
+        tmp_vars = {
+            sym: self.cse.varname_map.get(sym.name)
+            for sym in index.free_symbols
+            if symbol_is_type(sym, SymT.TMP)
+        }
+        vec = max(
+            (v.x_contiguity for v in tmp_vars.values() if isinstance(v, TritonCSEVariable)),
+            default=1,
+        )
+        if vec < 2:
+            return index
+        replacements = {}
+        for sym, v in tmp_vars.items():
+            if not isinstance(v, TritonCSEVariable) or v.x_contiguity > 1:
+                continue
+            hint = self._x_hint_arg(v.shape, v.x_constancy)
+            if v.x_constancy < vec or hint is None:
+                continue
+            hinted = self.cse.generate(
+                self.compute,
+                f"tl.max_constancy({v}, {hint})",
+                bounds=v.bounds,
+                dtype=v.dtype,
+                shape=v.shape,
+            )
+            if not isinstance(hinted, TritonCSEVariable):
+                raise AssertionError(
+                    f"expected TritonCSEVariable, got {type(hinted)}"
+                )
+            hinted.mask_vars = OrderedSet(v.mask_vars)
+            hinted.x_constancy = v.x_constancy
+            replacements[sym] = sympy_index_symbol(hinted.name)
+        return sympy_subs(index, replacements) if replacements else index
 
     @staticmethod
     def _is_zero_in_autotune_block(name: str) -> bool:

@@ -2804,6 +2804,13 @@ class triton:
     # Whether to upcast float16 / bfloat16 to float32 in triton codegen (Experimental)
     codegen_upcast_to_fp32 = True
 
+    # Give Triton the vector structure of indirect indices read from an integer
+    # graph constant whose aligned groups are contiguous runs (e.g. the index of
+    # a constant column permutation), so that gathers through them vectorize.
+    indirect_index_vector_hints = (
+        os.environ.get("TORCHINDUCTOR_INDIRECT_INDEX_VECTOR_HINTS", "1") == "1"
+    )
+
     # Whether persistent matmul kernels should be enabled. On NVIDIA H100+ with TMA support,
     # this enables TMA persistent kernels. On AMD GPUs without TMA, this enables
     # non-TMA persistent kernels as a fallback.
