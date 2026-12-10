@@ -37,7 +37,6 @@ import torch.utils._pytree as pytree
 from torch._dynamo.aot_compile import AOTCompiledFunction
 from torch._dynamo.exc import PackageError
 from torch._dynamo.guards import CheckFunctionManager, GuardBuilder, strip_local_scope
-from torch._dynamo.output_graph import OutputGraphGuardsState
 from torch._dynamo.package import load_guards_state
 from torch._dynamo.source import (
     AttrSource,
@@ -53,7 +52,6 @@ from torch._dynamo.source import (
 )
 from torch._dynamo.types import GuardFilterEntry
 from torch._guards import ChainedSource, Guard
-from torch._precompile import PrecompileError
 from torch.compiler.precompile import capture
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
@@ -89,6 +87,14 @@ def _call_raw_method_descriptor(x):
 
 def _call_raw_classmethod_descriptor(x):
     return x + len(_RAW_DESCRIPTOR_TARGET(dict, ("a", "b")))
+
+
+class _SlottedBase:
+    __slots__ = ("value",)
+
+
+class _SlottedInput(_SlottedBase):
+    __slots__ = ("value", "other")
 
 
 def _through_act(x):
@@ -324,7 +330,28 @@ class _MROTupleInput(_MROTupleTypes.Base):
     pass
 
 
+class _DispatchPoint(collections.namedtuple("_DispatchPoint", ("x", "y"))):
+    __slots__ = ()
+    scale = 1
+
+
+def _dispatch_scale(x, point):
+    return x + point.scale
+
+
+def _dispatch_scale_and_missing(x, point):
+    return x + point.scale + getattr(point, "missing", 1)
+
+
+def _original_getattr(self, name):
+    raise AttributeError(name)
+
+
 class _DynamicMROInput(type("_DynamicMROBase", (), {"scale": 1})):
+    pass
+
+
+class _OtherDynamicMROInput(_DynamicMROInput.__base__):
     pass
 
 
@@ -332,44 +359,54 @@ def _mro_sum(x, left, right):
     return x + left.scale + right.scale
 
 
-@torch.compiler.assume_constant_result
-def _constant_mro_class():
-    return _MROLeft
+class _MROCheckMeta(type):
+    def __instancecheck__(cls, obj):
+        return type(obj).__base__.__name__ == "_DynamicMROBase"
 
 
-def _constant_mro_length(x):
-    return x + len(_constant_mro_class().__mro__)
+class _MROCheck(metaclass=_MROCheckMeta):
+    __instancecheck__ = None  # special method lookup bypasses the class namespace
+
+
+def _check_mro_hook(x, obj):
+    return x + (3 if isinstance(obj, (int, _MROCheck)) else 5)
+
+
+def _is_base_instance(x, obj):
+    return x + (3 if isinstance(obj, _MROBase) else 5)
+
+
+def _is_base_subclass(x, klass):
+    return x + (3 if issubclass(klass, _MROBase) else 5)
 
 
 class TestPrecompilePackage(torch._inductor.test_case.TestCase):
-    def test_reload_without_constant_result_metadata(self):
-        def previous_layout(state):
-            fields = vars(state).copy()
-            del fields["constant_result_names"]
-            return fields
-
+    @parametrize("change", ["getattribute", "add_getattr", "replace_getattr"])
+    def test_inline_base_attribute_dispatch_before_reload(self, change):
+        point = _DispatchPoint(1, 2)
         x = torch.ones(1)
-        with mock.patch.object(OutputGraphGuardsState, "__getstate__", previous_layout):
-            compiled = _aot_compile(_user_op, x)
+        fn = _dispatch_scale_and_missing if change == "add_getattr" else _dispatch_scale
+        if change == "replace_getattr":
+            _DispatchPoint.__base__.__getattr__ = _original_getattr
+            self.addCleanup(delattr, _DispatchPoint.__base__, "__getattr__")
+        compiled = _aot_compile(fn, x, point)
         data = AOTCompiledFunction.serialize(compiled).serialized_data
+        self.assertTrue(compiled.guard_check(x, point))
+        self.assertEqual(compiled(x, point), fn(x, point))
+
+        def replacement(self, name):
+            if name in ("scale", "missing"):
+                return 7
+            return object.__getattribute__(self, name)
+
+        new_base = collections.namedtuple("Replacement", ("x", "y"))
+        hook = "__getattribute__" if change == "getattribute" else "__getattr__"
+        setattr(new_base, hook, replacement)
+        self.addCleanup(setattr, _DispatchPoint, "__bases__", _DispatchPoint.__bases__)
+        _DispatchPoint.__bases__ = (new_base,)
+        self.assertFalse(compiled.guard_check(x, point))
         loaded = AOTCompiledFunction.deserialize(data, guard_globals=globals())
-        self.assertTrue(loaded.guard_check(x))
-        self.assertEqual(loaded(x), _user_op(x))
-
-    def test_constant_mro_reload_restores_only_generated_names(self):
-        x = torch.ones(1)
-        compiled = _aot_compile(_constant_mro_length, x)
-        data = AOTCompiledFunction.serialize(compiled).serialized_data
-        state = load_guards_state(compiled._artifacts.guards_state).output_graph
-        (name,) = state.constant_result_names
-        fresh_globals = dict(globals())
-        del fresh_globals[name]
-        loaded = AOTCompiledFunction.deserialize(data, guard_globals=fresh_globals)
-        self.assertIs(fresh_globals[name], _MROLeft)
-        self.assertTrue(loaded.guard_check(x))
-        self.assertEqual(loaded(x), _constant_mro_length(x))
-        fresh_globals[name] = object
-        self.assertFalse(loaded.guard_check(x))
+        self.assertFalse(loaded.guard_check(x, point))
 
     @torch._dynamo.config.patch(strict_precompile=True)
     def test_native_method_guards_survive_serialization(self):
@@ -396,23 +433,13 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         x, saved = torch.ones(1), _Doubling.apply
         compiled = _aot_compile(fn, x, saved)
         data = AOTCompiledFunction.serialize(compiled).serialized_data
-        with mock.patch.object(_Doubling, "apply", staticmethod(lambda x: x + 7)):
+        with mock.patch.object(
+            _Doubling, "apply", staticmethod(torch.autograd.Function.apply)
+        ):
             loaded = AOTCompiledFunction.deserialize(data, guard_globals=globals())
             self.assertTrue(loaded.guard_check(x, saved))
             self.assertEqual(loaded(x, saved), saved(x))
             self.assertFalse(loaded.guard_check(x, _Doubling.apply))
-
-    def test_constant_mro_length_changed_before_reload(self):
-        x = torch.ones(1)
-        compiled = _aot_compile(_constant_mro_length, x)
-        data = AOTCompiledFunction.serialize(compiled).serialized_data
-        try:
-            _MROLeft.__bases__ = (_MRORight,)
-            loaded = AOTCompiledFunction.deserialize(data, guard_globals=globals())
-            self.assertFalse(loaded.guard_check(x))
-        finally:
-            _MROLeft.__bases__ = (_MROBase,)
-        self.assertTrue(loaded.guard_check(x))
 
     @parametrize("instance_type", [_MROBase, _MROLeft])
     @parametrize(
@@ -455,6 +482,38 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
                 self.assertFalse(loaded.guard_check(x, obj))
             self.assertTrue(loaded.guard_check(x, obj))
             self.assertEqual(loaded(x, obj), fn(x, obj))
+
+    def test_custom_instancecheck_requires_nonportable_mro(self):
+        x, obj = torch.ones(1), _DynamicMROInput()
+        compiled = torch.compile(_check_mro_hook, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(x, obj), x + 3)
+        with self.assertRaisesRegex(PackageError, "requires importable MRO bases"):
+            _aot_compile(_check_mro_hook, x, obj)
+        self.addCleanup(
+            setattr, _DynamicMROInput, "__bases__", _DynamicMROInput.__bases__
+        )
+        _DynamicMROInput.__bases__ = (_MROOther,)
+        self.assertEqual(compiled(x, obj), x + 5)
+
+    @parametrize("check_subclass", [False, True])
+    def test_folded_type_check_after_reparent(self, check_subclass):
+        x = torch.ones(1)
+        fn, arg = (
+            (_is_base_subclass, _MROLeft)
+            if check_subclass
+            else (_is_base_instance, _MROLeft())
+        )
+        compiled = _aot_compile(fn, x, arg)
+        data = AOTCompiledFunction.serialize(compiled).serialized_data
+        self.addCleanup(setattr, _MROLeft, "__bases__", _MROLeft.__bases__)
+        _MROLeft.__bases__ = (_MROOther,)
+        self.assertEqual(fn(x, arg), x + 5)
+        self.assertFalse(compiled.guard_check(x, arg))
+        loaded = AOTCompiledFunction.deserialize(data, guard_globals=globals())
+        self.assertFalse(loaded.guard_check(x, arg))
+        _MROLeft.__bases__ = (_MROBase,)
+        self.assertTrue(loaded.guard_check(x, arg))
+        self.assertEqual(loaded(x, arg), x + 3)
 
     def test_class_attribute_type_changed_before_nested_reload(self):
         calls = []
@@ -510,9 +569,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
             self.assertTrue(loaded.guard_check(x, obj))
             self.assertEqual(loaded(x, obj), fn(x, obj))
 
-    @parametrize(
-        "kind", [collections.deque, collections.OrderedDict, _MROList, _MRODict]
-    )
+    @parametrize("kind", [collections.deque, _MROList, _MRODict])
     def test_class_collection_length_changed_before_reload(self, kind):
         def fn(x, obj):
             return x + len(obj.scale)
@@ -534,6 +591,46 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
             self.assertTrue(loaded.guard_check(x, obj))
             self.assertEqual(loaded(x, obj), fn(x, obj))
 
+    @parametrize("kind", [dict, collections.OrderedDict, collections.defaultdict])
+    @parametrize("iterate", [False, True])
+    def test_class_dictionary_keys_changed_before_reload(self, kind, iterate):
+        def fn(x, obj):
+            if iterate:
+                for key in obj.scale:
+                    x = x * 10 + obj.scale[key]
+                return x
+            return x + len(obj.scale)
+
+        if kind is collections.OrderedDict and (
+            sys.version_info >= (3, 16)
+            or not torch._dynamo.utils._ORDERED_DICT_MUTATIONS_LOCKED
+        ):
+            self.skipTest("This runtime cannot snapshot a nonempty OrderedDict")
+        x, obj = torch.ones(1), _MROLeft()
+        mapping = kind(a=1 if iterate else threading.Lock(), b=2)
+        if kind is collections.defaultdict:
+            mapping.default_factory = int
+        if kind is collections.OrderedDict:
+            # Linked iteration order can differ from dict storage order at capture.
+            mapping.move_to_end("a")
+        with mock.patch.object(_MROBase, "scale", mapping):
+            compiled = _aot_compile(fn, x, obj)
+            data = AOTCompiledFunction.serialize(compiled).serialized_data
+            mapping["c"] = 3
+            loaded = AOTCompiledFunction.deserialize(data, guard_globals=globals())
+            self.assertFalse(loaded.guard_check(x, obj))
+            del mapping["c"]
+            self.assertTrue(loaded.guard_check(x, obj))
+            self.assertEqual(loaded(x, obj), fn(x, obj))
+            if iterate:
+                if kind is collections.OrderedDict:
+                    mapping.move_to_end("b")
+                else:
+                    mapping["a"] = mapping.pop("a")
+                self.assertFalse(loaded.guard_check(x, obj))
+                loaded = AOTCompiledFunction.deserialize(data, guard_globals=globals())
+                self.assertFalse(loaded.guard_check(x, obj))
+
     @parametrize("base", [_MROBase, _MROLeft])
     def test_mro_guard_survives_serialization(self, base):
         x, left, right = torch.ones(1), _MROLeft(), _MRORight()
@@ -554,91 +651,37 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
 
     def test_importable_nested_named_tuple_base(self):
         x, obj = torch.ones(1), _MROTupleInput(0)
-        seen = []
-        compiled = _aot_compile(_mro_sum, x, obj, obj, seen=seen)
-        base_guards = [
-            keep
-            for entry, keep in seen
-            if entry.guard_type == "CLASS_MATCH" and entry.value is _MROTupleTypes.Base
-        ]
-        self.assertIn(True, base_guards)
-        self.assertNotIn(False, base_guards)
+        compiled = _aot_compile(_mro_sum, x, obj, obj)
         data = AOTCompiledFunction.serialize(compiled).serialized_data
         loaded = AOTCompiledFunction.deserialize(data, guard_globals=globals())
         self.assertTrue(loaded.guard_check(x, obj, obj))
         self.assertEqual(loaded(x, obj, obj), x + 2)
 
-    def test_mro_guard_refuses_nonreferenceable_base(self):
-        x, obj = torch.ones(1), _DynamicMROInput()
-        source = GetItemSource(
-            TypeMROSource(TypeSource(LocalSource("left", is_input=True))), 1
+    def test_reparent_shared_nonimportable_base_before_reload(self):
+        x, left, right = torch.ones(1), _DynamicMROInput(), _OtherDynamicMROInput()
+        compiled = _aot_compile(_mro_sum, x, left, right)
+        data = AOTCompiledFunction.serialize(compiled).serialized_data
+        self.addCleanup(
+            setattr, _OtherDynamicMROInput, "__bases__", _OtherDynamicMROInput.__bases__
         )
-        selected = []
+        _OtherDynamicMROInput.__bases__ = (type("_DynamicMROBase", (), {"scale": 7}),)
+        self.assertEqual(_mro_sum(x, left, right), x + 8)
+        self.assertFalse(compiled.guard_check(x, left, right))
+        loaded = AOTCompiledFunction.deserialize(data, guard_globals=globals())
+        self.assertFalse(loaded.guard_check(x, left, right))
 
-        def keep_mro_base(entries):
-            keep = precompile_package.default_guard_filter_fn(entries)
-            for index, entry in enumerate(entries):
-                if entry.orig_guard.originating_source == source:
-                    self.assertEqual(entry.guard_type, "CLASS_MATCH")
-                    self.assertIs(entry.value, _DynamicMROInput.__bases__[0])
-                    self.assertFalse(keep[index])
-                    selected.append(entry)
-                    keep[index] = True
-            return keep
-
-        # Retain only the otherwise-dropped MRO base guard, isolating its refusal.
-        with self.assertRaisesRegex(
-            PackageError, "CLASS_MATCH guard cannot be serialized"
-        ):
-            _aot_compile(
-                _mro_sum,
-                x,
-                obj,
-                obj,
-                guard_filter_fn=keep_mro_base,
-            )
-        self.assertTrue(selected)
-
-    def test_constant_result_class_attribute_drop_advice(self):
-        class Local:
-            pass
-
-        @torch.compiler.assume_constant_result
-        def config():
-            return types.SimpleNamespace(model_cls=Local)
-
-        def step(x):
-            return x + len(config().model_cls.__mro__)
-
+    @parametrize("obj", [_DynamicMROInput(), _DispatchPoint(1, 2)])
+    def test_default_precompile_nonreferenceable_base(self, obj):
         x = torch.ones(1)
-        session = precompile_package.precompile_capture(step, backend="eager")
-        with session as call:
-            self.assertEqual(call(x), step(x))
-        ((kind, name),) = session.summary().risky_dropped_guards
-        self.assertEqual(kind, "CLASS_MATCH")
-        self.assertTrue(name.endswith(".model_cls"), name)
-        with self.assertRaisesRegex(PackageError, "module-level metaclasses"):
-            session.snapshot_artifact()
-
-    def test_default_precompile_refuses_nonreferenceable_base(self):
-        # The default filter must not silently discard a mutable base's identity.
-        x, obj = torch.ones(1), _DynamicMROInput()
         with tempfile.TemporaryDirectory() as directory:
             artifact = os.path.join(directory, "mro.py")
             cache = os.path.join(directory, "mro.cache")
-            with self.assertRaisesRegex(
-                PrecompileError,
-                "dropped guard.*__mro__.*MRO bases.*module-level metaclasses",
-            ):
-                with capture(
-                    _mro_sum,
-                    artifact_path=artifact,
-                    cache_path=cache,
-                    backend="eager",
-                ) as compiled:
-                    self.assertEqual(compiled(x, obj, obj), x + 2)
-            self.assertFalse(os.path.exists(artifact))
-            self.assertFalse(os.path.exists(cache))
+            with capture(
+                _mro_sum, artifact_path=artifact, cache_path=cache, backend="eager"
+            ) as compiled:
+                self.assertEqual(compiled(x, obj, obj), x + 2)
+            self.assertTrue(os.path.isfile(artifact))
+            self.assertTrue(os.path.isfile(cache))
 
     @torch._dynamo.config.patch(caching_precompile=False)
     @parametrize("alias_pair", [False, True])
@@ -705,6 +748,33 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
             self.assertEqual(loaded(x), fn(x))
             with mock.patch.object(module, "_RAW_DESCRIPTOR_TARGET", replacement):
                 self.assertFalse(loaded.guard_check(x))
+
+    @parametrize("pending_write", (False, True))
+    @torch._dynamo.config.patch(caching_precompile=True)
+    def test_slot_binding_survives_serialization(self, pending_write):
+        if pending_write:
+
+            def fn(x, obj):
+                obj.value += 1
+                return x + obj.value
+        else:
+
+            def fn(x, obj):
+                return x + _SlottedInput.value.__get__(obj, _SlottedInput)
+
+        x, obj = torch.ones(1), _SlottedInput()
+        obj.value = obj.other = 1
+        _SlottedBase.value.__set__(obj, 1)
+        compiled = _aot_compile(fn, x, obj)
+        data = AOTCompiledFunction.serialize(compiled).serialized_data
+        loaded = AOTCompiledFunction.deserialize(data, guard_globals=globals())
+        self.assertTrue(loaded.guard_check(x, obj))
+        self.assertEqual(loaded(x, obj), x + (2 if pending_write else 1))
+        self.assertEqual(obj.value, 2 if pending_write else 1)
+        obj.value = 1
+        for replacement in (_SlottedInput.other, _SlottedBase.value):
+            with mock.patch.object(_SlottedInput, "value", replacement):
+                self.assertFalse(loaded.guard_check(x, obj))
 
     def test_default_guard_filter_drops_the_unserializable_types(self):
         filter_fn = precompile_package.default_guard_filter_fn

@@ -29,7 +29,7 @@ from ..exc import (
     unimplemented,
     unimplemented_identity,
 )
-from ..guards import GuardBuilder, install_guard
+from ..guards import GuardBuilder, install_guard, install_slot_binding_guard
 from ..source import (
     AttrSource,
     GenericAttrSource,
@@ -46,6 +46,7 @@ from .base import (
     getset_load_or_build,
     getset_read,
     getset_set,
+    maybe_get_python_type,
     Member,
     NO_SUCH_SUBOBJ,
     readonly_setter,
@@ -58,9 +59,9 @@ from .constant import ConstantVariable
 from .functions import BaseUserFunctionVariable, UserMethodVariable
 from .object_protocol import (
     guard_slot_bindings,
-    guardable_mro_source,
     mro_lookup,
     python_constant_repr_impl,
+    wrapper_check,
 )
 from .user_defined import setattr_hackcheck, UserDefinedObjectVariable
 
@@ -98,7 +99,7 @@ def _descriptor_result_source(
         # type.__mro__ is a member descriptor before CPython 3.12 and a getset
         # afterwards. An explicit descriptor call reads the slot in both cases.
         if name == "__mro__":
-            return TypeMROSource(guardable_mro_source(source))
+            return TypeMROSource(source)
         if name in ("__annotations__", "__dict__") and (
             inspect.getattr_static(type(obj_value), name, None) is not descriptor
         ):
@@ -463,6 +464,41 @@ class MethodWrapperVariable(VariableTracker):  # noqa: RVT001
         codegen(self.obj)
         codegen.extend_output(codegen.create_load_attrs(self.descriptor.__name__))
 
+    def tp_richcompare_impl(
+        self, tx: "InstructionTranslatorBase", other: VariableTracker, op: str
+    ) -> VariableTracker:
+        # https://github.com/python/cpython/blob/3.13/Objects/descrobject.c#L1320-L1345
+        from .object_protocol import vt_identity_compare
+
+        other_type = maybe_get_python_type(other)
+        if op not in ("__eq__", "__ne__") or not wrapper_check(other_type):
+            return ConstantVariable.create(NotImplemented)
+        same_self = None
+        if isinstance(other, MethodWrapperVariable):
+            if self.descriptor is not other.descriptor:
+                return ConstantVariable.create(op == "__ne__")
+            self._check_identity_guards(tx, op)
+            left, right = self.obj.realize(), other.obj.realize()
+            if left.source is not None and right.source is not None:
+                return ConstantVariable.create(
+                    (
+                        _bound_method_receiver(tx, left)
+                        is _bound_method_receiver(tx, right)
+                    )
+                    == (op == "__eq__")
+                )
+            same_self = vt_identity_compare(left, right)
+        if same_self is None:
+            unimplemented(
+                gb_type="method-wrapper comparison with undecidable identity",
+                context=f"{self} {op} {other}",
+                explanation="Dynamo cannot tell at trace time whether the "
+                "two method-wrappers share the descriptor and the bound object.",
+                hints=[*graph_break_hints.DIFFICULT],
+            )
+        equal = same_self.as_python_constant()
+        return ConstantVariable.create(equal if op == "__eq__" else not equal)
+
     def _check_identity_guards(self, tx: "InstructionTranslatorBase", op: str) -> None:
         if guards._method_identity_guards_filtered(tx):
             unimplemented_identity(f"{op} on {self} requires receiver identity guards")
@@ -470,31 +506,6 @@ class MethodWrapperVariable(VariableTracker):  # noqa: RVT001
     def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
         self._check_identity_guards(tx, "hash")
         return _bound_method_hash(tx, self.descriptor, self.obj)
-
-    def tp_richcompare_impl(
-        self, tx: "InstructionTranslatorBase", other: "VariableTracker", op: str
-    ) -> "VariableTracker":
-        if op not in ("__eq__", "__ne__") or not isinstance(
-            other, MethodWrapperVariable
-        ):
-            return ConstantVariable.create(NotImplemented)
-        equal = False
-        if self.descriptor is other.descriptor:
-            self._check_identity_guards(tx, op)
-            left, right = self.obj.realize(), other.obj.realize()
-            if left.source is not None and right.source is not None:
-                receiver = _bound_method_receiver(tx, left)
-                equal = receiver is _bound_method_receiver(tx, right)
-            else:
-                from .object_protocol import vt_identity_compare
-
-                same = vt_identity_compare(left, right)
-                if same is None:
-                    unimplemented_identity(
-                        f"undecidable slot-wrapper identity: {self} {op} {other}"
-                    )
-                equal = same.as_python_constant()
-        return ConstantVariable.create(equal if op == "__eq__" else not equal)
 
 
 class MethodDescriptorVariable(DescriptorVariable):
@@ -1355,7 +1366,7 @@ class MemberDescriptorVariable(DescriptorVariable):
         guard_slot_bindings(tx, obj.value_type, obj.cls_source, name, *hooks)
         if tx.output.side_effects.store_attr_mutations:
             tx.output.side_effects.check_slot_mutations(obj.value_type, {name, *hooks})
-        install_guard(self.source.make_guard(GuardBuilder.ID_MATCH))
+        install_slot_binding_guard(tx, self.source, name)
 
     def tp_descr_get_impl(
         self,

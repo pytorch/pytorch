@@ -1630,6 +1630,26 @@ class TestSimpleNamespace(TestCase):
         self.assertEqual(ns2.x.a, 1)
         self.assertEqual(ns2.x, ns1)
 
+    def test_namespace_comparison_callback_order(self):
+        events = []
+
+        class Value:
+            def __init__(self, key):
+                self.key = key
+
+            def __eq__(self, other):
+                events.append(self.key)
+                return True
+
+        def fn(x):
+            left = types.SimpleNamespace(z=Value("z"), a=Value("a"))
+            right = types.SimpleNamespace(a=Value("a"), z=Value("z"))
+            return x + (left == right)
+
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), x + 1)
+        self.assertEqual(events, ["z", "a"])
+
     @make_dynamo_test
     def test_recursive(self):
         ns1 = types.SimpleNamespace(c="cookie")
