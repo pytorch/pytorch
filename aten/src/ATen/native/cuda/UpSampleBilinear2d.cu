@@ -88,12 +88,12 @@ __global__ void upsample_bilinear2d_out_frame(
   }
 }
 
-#ifdef USE_ROCM
 // upsample_bilinear2d_out_frame runs one thread per output pixel and loops
-// over all N*C planes. Below this many output pixels per CU it leaves the
+// over all N*C planes. Below this many output pixels per SM/CU it leaves the
 // device idle, and the one-thread-per-element kernels below are faster.
-// Architectures without a perf sweep keep the plane kernel.
+// 0 keeps the plane kernel on unmeasured ROCm architectures.
 int64_t plane_kernel_min_pixels_per_sm() {
+#ifdef USE_ROCM
   const auto& hooks = at::detail::getCUDAHooks();
   if (hooks.isGPUArch({"gfx950"})) {
     return 512;
@@ -105,6 +105,10 @@ int64_t plane_kernel_min_pixels_per_sm() {
     return 768;
   }
   return 0;
+#else
+  // 256 pixels/SM fills one 256-thread block per SM; tuned on SM90/SM100.
+  return 256;
+#endif
 }
 
 // One thread per output element, w2 fastest so neighbouring lanes store
@@ -124,13 +128,20 @@ __global__ void upsample_bilinear2d_out_frame_per_element(
   const index_t height2 = odata.size(2);
   const index_t width2 = odata.size(3);
 
-  CUDA_KERNEL_LOOP_TYPE(index, numel, index_t) {
-    const int w2 = index % width2;
-    index_t index_temp = index / width2;
-    const int h2 = index_temp % height2;
+  // Keep loop index and stride 64-bit so large numel never overflows.
+  // TODO: fix 32-bit stride overflow in CUDA_KERNEL_LOOP_TYPE (KernelUtils.h)
+  // and reuse it here.
+  const int64_t stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
+  for (int64_t index = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       index < static_cast<int64_t>(numel);
+       index += stride) {
+    const index_t idx = static_cast<index_t>(index);
+    const index_t w2 = idx % width2;
+    index_t index_temp = idx / width2;
+    const index_t h2 = index_temp % height2;
     index_temp /= height2;
-    const int c = index_temp % channels;
-    const int n = index_temp / channels;
+    const index_t c = index_temp % channels;
+    const index_t n = index_temp / channels;
 
     const accscalar_t h1r = area_pixel_compute_source_index<accscalar_t>(
         rheight, h2, align_corners, /*cubic=*/false);
@@ -285,7 +296,6 @@ void upsample_bilinear2d_out_per_element_launch(
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
-#endif
 
 template <typename scalar_t, typename accscalar_t, typename index_t>
 C10_LAUNCH_BOUNDS_1(1024)
@@ -805,19 +815,26 @@ static void upsample_bilinear2d_out_cuda_template(
   int input_width = input.size(3);
 
   const auto memory_format = input.suggest_memory_format();
+  // Channels-last in memory (including batch-1 permuted views like
+  // pos_embed.permute(2, 0, 1).unsqueeze(0), where suggest_memory_format()
+  // is Contiguous because stride[0] < C*H*W), but not NCHW-contiguous.
+  const bool input_nhwc_only = !input.is_contiguous() &&
+      input.is_contiguous(at::MemoryFormat::ChannelsLast);
+  const bool input_is_channels_last =
+      memory_format == at::MemoryFormat::ChannelsLast || input_nhwc_only;
+  const bool output_is_channels_last =
+      output.is_contiguous(at::MemoryFormat::ChannelsLast);
+
+  const bool channels_last_path =
+      input_is_channels_last && output_is_channels_last && channels >= 16;
 
   if (input.sizes() == output.sizes()) {
     output.copy_(input);
     return;
   }
 
-#ifdef USE_ROCM
   // Output planes too small to fill the device get one thread per output
-  // element instead of the plane loop in upsample_bilinear2d_out_frame. The
-  // condition must match the channels_last heuristic below.
-  const bool channels_last_path =
-      memory_format == at::MemoryFormat::ChannelsLast && channels >= 16 &&
-      output.is_contiguous(memory_format);
+  // element instead of the plane loop in upsample_bilinear2d_out_frame.
   if (!channels_last_path && use_per_element_kernels(output)) {
     AT_DISPATCH_FLOATING_TYPES_AND2(
         at::ScalarType::Half, at::ScalarType::BFloat16,
@@ -827,14 +844,12 @@ static void upsample_bilinear2d_out_cuda_template(
         });
     return;
   }
-#endif
 
   AT_DISPATCH_FLOATING_TYPES_AND2(
       at::ScalarType::Half, at::ScalarType::BFloat16,
       input.scalar_type(), "upsample_bilinear2d_out_frame", [&] {
     // heuristic: only use channels_last path when it's faster than the contiguous path
-    if (memory_format == at::MemoryFormat::ChannelsLast && channels >= 16 && \
-          output.is_contiguous(memory_format)) {
+    if (channels_last_path) {
       using accscalar_t = at::acc_type<scalar_t, true>;
 
       const int channels = input.size(1);
@@ -873,18 +888,32 @@ static void upsample_bilinear2d_out_cuda_template(
 
       if (canUse32BitIndexMath(input_cl) && canUse32BitIndexMath(output)) {
         upsample_bilinear2d_nhwc_out_frame<scalar_t, accscalar_t, int32_t>
-          <<<num_blocks, num_threads, 0, stream>>>(
-            rheight, rwidth, align_corners,
-            channels, height1, width1, height2, width2,
-            idata, odata,
-            static_cast<int32_t>(output.numel()));
+            <<<num_blocks, num_threads, 0, stream>>>(
+                rheight,
+                rwidth,
+                align_corners,
+                channels,
+                height1,
+                width1,
+                height2,
+                width2,
+                idata,
+                odata,
+                static_cast<int32_t>(output.numel()));
       } else {
         upsample_bilinear2d_nhwc_out_frame<scalar_t, accscalar_t, int64_t>
-          <<<num_blocks, num_threads, 0, stream>>>(
-            rheight, rwidth, align_corners,
-            channels, height1, width1, height2, width2,
-            idata, odata,
-            output.numel());
+            <<<num_blocks, num_threads, 0, stream>>>(
+                rheight,
+                rwidth,
+                align_corners,
+                channels,
+                height1,
+                width1,
+                height2,
+                width2,
+                idata,
+                odata,
+                output.numel());
       }
       C10_CUDA_KERNEL_LAUNCH_CHECK();
     } else {

@@ -9698,12 +9698,13 @@ class TestNNDeviceType(NNTestCase):
         subtest(((256, 320), (512, 640), None), name="large_plane"),
     ])
     def test_upsamplingBilinear2d_nchw_kernel_paths(self, device, dtype, align_corners, layout, isize, osize, scale):
-        # On ROCm, the NCHW forward loops over planes per output pixel when the
-        # output plane is large enough to fill the device (large_plane).
-        # Otherwise it writes 4 outputs per thread when the output is
-        # contiguous, vector-aligned, width % 4 == 0, and the op upsamples, and
-        # one output per thread in every other case. CUDA always loops over
-        # planes. The NaN prefill catches outputs no kernel writes.
+        # On CUDA and tuned ROCm architectures, the NCHW forward loops over
+        # planes per output pixel when the output plane is large enough to fill
+        # the device (large_plane). Otherwise it writes 4 outputs per thread
+        # when the output is contiguous, vector-aligned, width % 4 == 0, and
+        # the op upsamples, and one output per thread in every other case.
+        # Unmeasured ROCm architectures always take the plane kernel. The NaN
+        # prefill catches outputs no kernel writes.
         n, c = 2, 3
         ih, iw = isize
         if layout == "noncontig_input":
@@ -9730,6 +9731,36 @@ class TestNNDeviceType(NNTestCase):
         torch._C._nn.upsample_bilinear2d(x, [oh, ow], align_corners, scale, scale, out=out)
         expected = torch._C._nn.upsample_bilinear2d(x.cpu().double(), [oh, ow], align_corners, scale, scale)
         self.assertEqual(out.cpu(), expected.to(dtype))
+
+    @onlyCUDA
+    @dtypes(torch.double, torch.float, torch.half, torch.bfloat16)
+    @toleranceOverride({torch.double: tol(atol=1e-7, rtol=1e-7),
+                        torch.float: tol(atol=1e-4, rtol=1e-5),
+                        torch.half: tol(atol=1e-2, rtol=1e-2),
+                        torch.bfloat16: tol(atol=5e-2, rtol=5e-2)})
+    @parametrize_test("align_corners", [False, True])
+    @parametrize_test("channels", [32, 128])
+    @parametrize_test("out_size", [[12, 12], [24, 24], [13, 19], [40, 40]])
+    def test_upsamplingBilinear2d_channels_last_permuted_and_small_plane(
+        self, device, dtype, align_corners, channels, out_size
+    ):
+        # Batch-1 permuted NHWC views (pos.permute(2, 0, 1).unsqueeze(0)) have
+        # contiguous outputs (per-element/vec4 path on CUDA); x_nhwc has a
+        # channels_last output (direct NHWC kernel for C >= 16); x_nchw takes
+        # the per-element/vec4 path on CUDA.
+        pos = make_tensor((16, 16, channels), device=device, dtype=dtype, low=-1, high=1)
+        x_perm = pos.permute(2, 0, 1).unsqueeze(0)
+        x_nchw = x_perm.contiguous()
+        x_nhwc = pos.unsqueeze(0).permute(0, 3, 1, 2)
+
+        for x in (x_perm, x_nchw, x_nhwc):
+            ref = F.interpolate(
+                x.cpu().double(), size=out_size, mode="bilinear", align_corners=align_corners
+            )
+            out = F.interpolate(
+                x, size=out_size, mode="bilinear", align_corners=align_corners
+            )
+            self.assertEqual(out.cpu(), ref.to(dtype))
 
     @expectedFailureMPS  # TypeError: the MPS framework doesn't support float64
     @parametrize_test("memory_format", [torch.contiguous_format, torch.channels_last])
