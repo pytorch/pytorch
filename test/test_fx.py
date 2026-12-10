@@ -1766,6 +1766,15 @@ class TestFX(JitTestCase):
         traced.graph.lint()
         traced(torch.rand(4, 4))
 
+    def test_pad_with_symbolic_mode(self):
+        x = torch.tensor([1], dtype=torch.int64)
+
+        def pad(mode):
+            return torch.nn.functional.pad(x, (0, 1), mode=mode, value=5)
+
+        traced = symbolic_trace(pad)
+        self.assertEqual(traced("constant"), torch.tensor([1, 5]))
+
     def test_pickle_graphmodule(self):
         class Nested(torch.nn.Module):
             def __init__(self) -> None:

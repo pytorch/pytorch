@@ -5976,6 +5976,11 @@ class TestConstantPadNd(TestCase):
         ])
         self.assertEqual(res, expected)
 
+    def test_pad_traced_uint64_fill_value(self):
+        x = torch.zeros(1, dtype=torch.uint64)
+        _, output = torch.jit._get_trace_graph(lambda x: F.pad(x, (0, 1), value=2**63), (x,))
+        self.assertEqual(output, torch.tensor([0, 2**63], dtype=torch.uint64))
+
     def test_preserves_memory_format(self):
         nchw_tensor = torch.rand((1, 2, 5, 3))
         nchw_padded = torch.constant_pad_nd(nchw_tensor, [1, 2], 0.5)
@@ -7420,6 +7425,55 @@ class TestNNDeviceType(NNTestCase):
         out.backward(grad)
         out_cpu.backward(grad.cpu())
         self.assertEqual(x.grad, ref_x.grad)
+
+    @dtypes(torch.int64, torch.uint64)
+    @skipIfTorchDynamo("compiled F.pad converts the fill to double")
+    def test_pad_int_fill_value_is_exact(self, device, dtype):
+        # https://github.com/pytorch/pytorch/issues/170798
+        info = torch.iinfo(dtype)
+        x = torch.zeros(1, dtype=dtype, device=device)
+        values = [2**53 + 1, info.max]
+        if info.min < 0:
+            values.append(-(2**53 + 1))
+        for v in values:
+            self.assertEqual(
+                F.pad(x, (0, 2), value=v),
+                torch.tensor([0, v, v], dtype=dtype, device=device),
+            )
+            self.assertEqual(
+                F.pad(x, (1, 1), mode="constant", value=v),
+                torch.tensor([v, 0, v], dtype=dtype, device=device),
+            )
+        # Fills outside the dtype's range keep raising.
+        out_of_range = [info.max + 1, 2**64]
+        if info.min == 0:
+            out_of_range.append(-(2**53 + 1))
+        for v in out_of_range:
+            with self.assertRaisesRegex(RuntimeError, "without overflow"):
+                F.pad(x, (0, 2), value=v)
+
+    @unittest.skipUnless(TEST_NUMPY, "requires numpy")
+    @skipIfTorchDynamo("compiled F.pad converts the fill to double")
+    def test_pad_numpy_int_fill_value_is_exact(self, device):
+        x = torch.zeros(1, dtype=torch.int64, device=device)
+        v = 2**53 + 1
+        expected = torch.tensor([0, v, v], dtype=torch.int64, device=device)
+        self.assertEqual(F.pad(x, (0, 2), value=np.int64(v)), expected)
+
+    def test_pad_int_fill_value_other_dtypes(self, device):
+        # Ordinary fills and other dtypes keep the native conversion behavior.
+        for x, value, expected in (
+            ([5], 3, [3, 5, 3]),
+            ([False], True, [True, False, True]),
+            ([1.0], 2**70, [2.0**70, 1.0, 2.0**70]),
+        ):
+            x = torch.tensor(x, device=device)
+            expected = torch.tensor(expected, device=device)
+            self.assertEqual(F.pad(x, (1, 1), value=value), expected)
+        with self.assertRaisesRegex(RuntimeError, "without overflow"):
+            F.pad(torch.zeros(2, dtype=torch.uint8, device=device), (1, 1), value=-1)
+        with self.assertRaisesRegex(RuntimeError, "without overflow"):
+            F.pad(torch.zeros(2, dtype=torch.int32, device=device), (1, 1), value=2**60)
 
     @onlyAccelerator
     @skipMPS
