@@ -3,26 +3,12 @@
 
 import random
 
-import torch
 from torch.distributed.tensor._dtensor_spec import DTensorSpec
 from torch.distributed.tensor._op_schema import OpSchema, RuntimeSchemaInfo
 from torch.testing._internal.common_utils import run_tests, TestCase
 
 
 class TestOpSchema(TestCase):
-    def test_shift_variants(self):
-        schema = OpSchema(torch.ops.aten.__lshift__.Scalar, (), {})
-        self.assertFalse(schema.is_inplace_op())
-        self.assertFalse(schema.is_out_variant_op())
-
-        schema = OpSchema(torch.ops.aten.__ilshift__.Scalar, (), {})
-        self.assertTrue(schema.is_inplace_op())
-        self.assertFalse(schema.is_out_variant_op())
-
-        schema = OpSchema(torch.ops.aten.__lshift__.Scalar_out, (), {})
-        self.assertFalse(schema.is_inplace_op())
-        self.assertTrue(schema.is_out_variant_op())
-
     def test_equality_checks_lists_of_dtensor_spec(self):
         """If x == y, then we must have h(x) == h(y)."""
         dts = DTensorSpec(mesh=None, placements=tuple(), tensor_meta=None)

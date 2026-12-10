@@ -707,15 +707,9 @@ class TestMultiThreadedDTensorOps(DTensorOpTestBase, TestDTensorOps):
         self.assertEqual(result.full_tensor(), getattr(value, op_name)(2))
         self.assertEqual(dt.full_tensor(), value)
 
-    def test_shift_dunder_inplace(self, device):
-        mesh = self.build_device_mesh()
-        value = torch.arange(-8, 9, device=device, dtype=torch.int32)
-        dt = distribute_tensor(value.clone(), mesh, [Shard(0)])
-
-        result = dt.__irshift__(2)
-
+        result = getattr(dt, "__i" + op_name[2:])(2)
         self.assertIs(result, dt)
-        self.assertEqual(dt.full_tensor(), value >> 2)
+        self.assertEqual(dt.full_tensor(), getattr(value, op_name)(2))
 
     def test_shift_dunder_broadcast(self, device):
         mesh = self.build_device_mesh()
