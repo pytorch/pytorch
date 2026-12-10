@@ -2536,6 +2536,8 @@ def forward(self, arg0_1):
         "test_split",
         "test_split_with_sizes",
         "test_unbind",
+        # unfold_backward always returns contiguous strides, not transposed strides.
+        "test_unfold_with_gaps_inplace_noncontiguous_base",
         "test_view_clone_view_inplace",
         "test_view_inplace",
     ]
@@ -2622,7 +2624,7 @@ class TestFunctionalizationUnfoldTransforms(TestCase):
     def test_empty_unfold_update_grad(self):
         def f(x, update):
             result = x.clone()
-            result.unfold(0, 0, 1).copy_(update)
+            result.unfold(0, 0, 1).add_(update)
             return result
 
         x = torch.tensor(5.0, requires_grad=True)
