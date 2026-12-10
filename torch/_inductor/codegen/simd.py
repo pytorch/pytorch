@@ -5041,6 +5041,15 @@ class SIMDScheduling(BaseScheduling):
         return merged_patches
 
     @staticmethod
+    def _name_index_dtype_versions(int32_kernel: Any, int64_kernel: Any) -> None:
+        """Mark the leaf kernels of the int32 and the int64 version of one kernel, so
+        that their names say which version they are, e.g. `triton_red_fused_sum_i32_0`
+        and `triton_red_fused_sum_i64_1`."""
+        for kernel, version in ((int32_kernel, "i32"), (int64_kernel, "i64")):
+            for leaf in leaf_kernels(kernel):
+                leaf.dual_index_dtype_version = version
+
+    @staticmethod
     def _same_inplace_updates(kernels: list[Any]) -> bool:
         """Whether the versions make the same in-place updates, i.e. write the same
         outputs into the storage of an input that is dead after the kernel: one reuse
@@ -5146,6 +5155,7 @@ class SIMDScheduling(BaseScheduling):
             # The int64 version is valid for every size, so it goes last. The int32
             # version, the common path, goes first: its memory is planned as with the flag
             # off; see ConditionalMultiKernel.
+            self._name_index_dtype_versions(int32_kernel, int64_kernel)
             final_kernel = ConditionalMultiKernel(
                 [
                     (sympy.And(*int32_conditions), int32_kernel),
@@ -7288,6 +7298,15 @@ class SIMDScheduling(BaseScheduling):
             kernel_kwargs: dict[str, Any] = {}
             if features.indexing_node_schedule is not features.node_schedule:
                 kernel_kwargs["override_cooperative_reduction"] = False
+            if (
+                self._should_build_int32_and_int64()
+                and features.int32_index_conditions()
+            ):
+                # This code is only benchmarked or printed for debugging, never launched
+                # by the graph. Choosing the index dtype from the sizes would install
+                # the guard that they fit in int32, which dual_index_dtype_kernels
+                # avoids, so build the int32 version without it.
+                kernel_kwargs["override_index_dtype"] = torch.int32
             self.kernel_type.apply_feature_required_overrides(features, kernel_kwargs)
             apply_grid_split_kernel_kwargs(features, kernel_kwargs)
             kernel = self.kernel_type(
