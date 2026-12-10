@@ -71,7 +71,13 @@ STORAGE_HOSTS = (
 
 
 def gh_api(args: list[str], *, read: bool = False, retry: bool = True) -> str:
-    """Use the App token only for explicit GETs; retain the workflow token for writes."""
+    r"""Run a GitHub API request and return its output.
+
+    ``read=True`` forces a GET and uses the App token when available;
+    otherwise the workflow token is used. ``retry=False`` makes one attempt;
+    use it for writes derived from a mutable snapshot to avoid replaying them
+    against stale data.
+    """
     env = os.environ.copy()
     read_token = env.pop("TRIAGE_READ_GH_TOKEN", "")
     if read and read_token:
