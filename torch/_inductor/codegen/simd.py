@@ -5041,6 +5041,15 @@ class SIMDScheduling(BaseScheduling):
         return merged_patches
 
     @staticmethod
+    def _name_index_dtype_versions(int32_kernel: Any, int64_kernel: Any) -> None:
+        """Mark the leaf kernels of the int32 and the int64 version of one kernel, so
+        that their names say which version they are, e.g. `triton_red_fused_sum_i32_0`
+        and `triton_red_fused_sum_i64_1`."""
+        for kernel, version in ((int32_kernel, "i32"), (int64_kernel, "i64")):
+            for leaf in leaf_kernels(kernel):
+                leaf.dual_index_dtype_version = version
+
+    @staticmethod
     def _same_inplace_updates(kernels: list[Any]) -> bool:
         """Whether the versions make the same in-place updates, i.e. write the same
         outputs into the storage of an input that is dead after the kernel: one reuse
@@ -5146,6 +5155,7 @@ class SIMDScheduling(BaseScheduling):
             # The int64 version is valid for every size, so it goes last. The int32
             # version, the common path, goes first: its memory is planned as with the flag
             # off; see ConditionalMultiKernel.
+            self._name_index_dtype_versions(int32_kernel, int64_kernel)
             final_kernel = ConditionalMultiKernel(
                 [
                     (sympy.And(*int32_conditions), int32_kernel),
