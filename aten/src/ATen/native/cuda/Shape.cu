@@ -1021,6 +1021,11 @@ TORCH_IMPL_FUNC(cat_out_cuda)
 
   auto materialized = tensors.materialize();
 
+  if (hasNonPowerOfTwoElementSize(result.scalar_type())) {
+    cat_as_bytes(materialized, dim, result);
+    return;
+  }
+
 #ifdef USE_ROCM
   if (all_same_dtype && cat_last_dim_rows(result, materialized, dim)) {
     return;

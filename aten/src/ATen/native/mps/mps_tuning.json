@@ -6,21 +6,21 @@
         "small_outlen": 3584, "t2d_kq": 8, "scalar_cols_k": 0,
         "t2d_wide_kq": 8, "t2d_wide_max_k": 16384, "scalar_cols_cores": 60,
         "nt_nsimd_lo": 4, "nt_nsimd_hi": 4, "nt_vec": 4, "nt_wide_outlen": 2048,
-        "nt_sk_rows_per_core": 16, "nt_sk_bytes_per_core": 0, "nt_sk_min_k": 1536
+        "nt_sk_rows_per_core": 16, "nt_sk_bytes_per_core": 0, "nt_sk_min_k": 1536, "rows_sk_min_k": 1024
       },
       "float16": {
         "vec": 2, "nsimd_min": 16, "nsimd_max": 32, "min_k_per_simd": 32, "waves": 896,
         "small_outlen": 1024, "t2d_kq": 8, "scalar_cols_k": 0,
         "t2d_wide_kq": 4, "t2d_wide_max_k": 16384, "scalar_cols_cores": 60,
         "nt_nsimd_lo": 4, "nt_nsimd_hi": 8, "nt_vec": 2, "nt_wide_outlen": 8192,
-        "nt_sk_rows_per_core": 16, "nt_sk_bytes_per_core": 0, "nt_sk_min_k": 1024
+        "nt_sk_rows_per_core": 16, "nt_sk_bytes_per_core": 0, "nt_sk_min_k": 1024, "rows_sk_min_k": 4096
       },
       "bfloat16": {
         "vec": 2, "nsimd_min": 16, "nsimd_max": 32, "min_k_per_simd": 32, "waves": 896,
         "small_outlen": 1024, "t2d_kq": 8, "scalar_cols_k": 0,
         "t2d_wide_kq": 4, "t2d_wide_max_k": 16384, "scalar_cols_cores": 60,
         "nt_nsimd_lo": 4, "nt_nsimd_hi": 8, "nt_vec": 2, "nt_wide_outlen": 8192,
-        "nt_sk_rows_per_core": 16, "nt_sk_bytes_per_core": 0, "nt_sk_min_k": 1024
+        "nt_sk_rows_per_core": 16, "nt_sk_bytes_per_core": 0, "nt_sk_min_k": 1024, "rows_sk_min_k": 4096
       }
     }
   },
@@ -31,21 +31,21 @@
         "small_outlen": 1024, "t2d_kq": 8, "scalar_cols_k": 16384,
         "t2d_wide_kq": 8, "t2d_wide_max_k": 16384, "scalar_cols_cores": 60,
         "nt_nsimd_lo": 4, "nt_nsimd_hi": 4, "nt_vec": 4, "nt_wide_outlen": 2048,
-        "nt_sk_rows_per_core": 16, "nt_sk_bytes_per_core": 0, "nt_sk_min_k": 1536
+        "nt_sk_rows_per_core": 16, "nt_sk_bytes_per_core": 0, "nt_sk_min_k": 1536, "rows_sk_min_k": 1024
       },
       "float16": {
         "vec": 2, "nsimd_min": 16, "nsimd_max": 32, "min_k_per_simd": 32, "waves": 896,
         "small_outlen": 1024, "t2d_kq": 8, "scalar_cols_k": 0,
         "t2d_wide_kq": 4, "t2d_wide_max_k": 16384, "scalar_cols_cores": 60,
         "nt_nsimd_lo": 4, "nt_nsimd_hi": 8, "nt_vec": 8, "nt_wide_outlen": 8192,
-        "nt_sk_rows_per_core": 16, "nt_sk_bytes_per_core": 0, "nt_sk_min_k": 1536
+        "nt_sk_rows_per_core": 16, "nt_sk_bytes_per_core": 0, "nt_sk_min_k": 1536, "rows_sk_min_k": 4096
       },
       "bfloat16": {
         "vec": 2, "nsimd_min": 16, "nsimd_max": 32, "min_k_per_simd": 32, "waves": 896,
         "small_outlen": 1024, "t2d_kq": 8, "scalar_cols_k": 0,
         "t2d_wide_kq": 4, "t2d_wide_max_k": 16384, "scalar_cols_cores": 60,
         "nt_nsimd_lo": 4, "nt_nsimd_hi": 8, "nt_vec": 8, "nt_wide_outlen": 8192,
-        "nt_sk_rows_per_core": 16, "nt_sk_bytes_per_core": 0, "nt_sk_min_k": 1536
+        "nt_sk_rows_per_core": 16, "nt_sk_bytes_per_core": 0, "nt_sk_min_k": 1536, "rows_sk_min_k": 4096
       }
     }
   },
@@ -56,21 +56,21 @@
         "small_outlen": 1024, "t2d_kq": 8, "scalar_cols_k": 16384,
         "t2d_wide_kq": 8, "t2d_wide_max_k": 16384, "scalar_cols_cores": 60,
         "nt_nsimd_lo": 4, "nt_nsimd_hi": 4, "nt_vec": 4, "nt_wide_outlen": 2048,
-        "nt_sk_rows_per_core": 4, "nt_sk_bytes_per_core": 0, "nt_sk_min_k": 1536
+        "nt_sk_rows_per_core": 4, "nt_sk_bytes_per_core": 0, "nt_sk_min_k": 1536, "rows_sk_min_k": 256
       },
       "float16": {
         "vec": 2, "nsimd_min": 16, "nsimd_max": 32, "min_k_per_simd": 32, "waves": 896,
         "small_outlen": 1024, "t2d_kq": 8, "scalar_cols_k": 0,
         "t2d_wide_kq": 4, "t2d_wide_max_k": 16384, "scalar_cols_cores": 60,
         "nt_nsimd_lo": 4, "nt_nsimd_hi": 8, "nt_vec": 8, "nt_wide_outlen": 8192,
-        "nt_sk_rows_per_core": 8, "nt_sk_bytes_per_core": 0, "nt_sk_min_k": 1536
+        "nt_sk_rows_per_core": 8, "nt_sk_bytes_per_core": 0, "nt_sk_min_k": 1536, "rows_sk_min_k": 512
       },
       "bfloat16": {
         "vec": 2, "nsimd_min": 16, "nsimd_max": 32, "min_k_per_simd": 32, "waves": 896,
         "small_outlen": 1024, "t2d_kq": 8, "scalar_cols_k": 0,
         "t2d_wide_kq": 4, "t2d_wide_max_k": 16384, "scalar_cols_cores": 60,
         "nt_nsimd_lo": 4, "nt_nsimd_hi": 8, "nt_vec": 8, "nt_wide_outlen": 8192,
-        "nt_sk_rows_per_core": 8, "nt_sk_bytes_per_core": 0, "nt_sk_min_k": 1536
+        "nt_sk_rows_per_core": 8, "nt_sk_bytes_per_core": 0, "nt_sk_min_k": 1536, "rows_sk_min_k": 512
       }
     }
   },
@@ -81,21 +81,21 @@
         "small_outlen": 256, "t2d_kq": 8, "scalar_cols_k": 16384,
         "t2d_wide_kq": 8, "t2d_wide_max_k": 16384, "scalar_cols_cores": 0,
         "nt_nsimd_lo": 4, "nt_nsimd_hi": 4, "nt_vec": 4, "nt_wide_outlen": 2048,
-        "nt_sk_rows_per_core": 16, "nt_sk_bytes_per_core": 524288, "nt_sk_min_k": 768
+        "nt_sk_rows_per_core": 16, "nt_sk_bytes_per_core": 524288, "nt_sk_min_k": 768, "rows_sk_min_k": 1024
       },
       "float16": {
         "vec": 2, "nsimd_min": 16, "nsimd_max": 32, "min_k_per_simd": 32, "waves": 896,
         "small_outlen": 1024, "t2d_kq": 8, "scalar_cols_k": 0,
         "t2d_wide_kq": 4, "t2d_wide_max_k": 16384, "scalar_cols_cores": 0,
         "nt_nsimd_lo": 4, "nt_nsimd_hi": 8, "nt_vec": 8, "nt_wide_outlen": 8192,
-        "nt_sk_rows_per_core": 16, "nt_sk_bytes_per_core": 524288, "nt_sk_min_k": 1536
+        "nt_sk_rows_per_core": 16, "nt_sk_bytes_per_core": 524288, "nt_sk_min_k": 1536, "rows_sk_min_k": 2048
       },
       "bfloat16": {
         "vec": 2, "nsimd_min": 16, "nsimd_max": 32, "min_k_per_simd": 32, "waves": 896,
         "small_outlen": 1024, "t2d_kq": 8, "scalar_cols_k": 0,
         "t2d_wide_kq": 4, "t2d_wide_max_k": 16384, "scalar_cols_cores": 0,
         "nt_nsimd_lo": 4, "nt_nsimd_hi": 8, "nt_vec": 8, "nt_wide_outlen": 8192,
-        "nt_sk_rows_per_core": 16, "nt_sk_bytes_per_core": 524288, "nt_sk_min_k": 1536
+        "nt_sk_rows_per_core": 16, "nt_sk_bytes_per_core": 524288, "nt_sk_min_k": 1536, "rows_sk_min_k": 2048
       }
     }
   }
