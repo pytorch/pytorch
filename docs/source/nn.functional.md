@@ -258,9 +258,14 @@ scaled_dot_product_attention.
     :toctree: generated
     :nosignatures:
 
-    FlexGemmKernelOptions
     flex_mm
     flex_bmm
     flex_scaled_mm
     flex_grouped_mm
+```
+
+```{eval-rst}
+.. autoclass:: FlexGemmKernelOptions
+    :members:
+    :undoc-members:
 ```
