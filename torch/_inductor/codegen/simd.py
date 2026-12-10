@@ -5045,21 +5045,14 @@ class SIMDScheduling(BaseScheduling):
         node_schedule: list[NodeScheduleEntry],
         only_gen_src_code: bool,
     ) -> None:
-        """Apply the effects that generating one of generate_combo_kernel_code's
-        subkernel_nodes has outside the kernel itself. Each of those nodes is a group
-        of fused nodes that becomes one kernel: a sub-kernel of one of the combo
-        kernels they are split into, or a kernel of its own.
-        - mark_run writes the allocation of each node's outputs to the wrapper code
-          (`buf0 = empty_strided_cuda(...)`, or a reuse of an input buffer that the
-          kernel writes in place);
-        - V.graph records the buffers the kernel no longer writes, e.g. intermediates
-          that stay in registers, so later code does not allocate or free them.
-        This must happen once per launch: when a combo kernel is built in an int32 and
-        an int64 version, both are built first, and this runs once (for a combo
-        kernel, once per sub-kernel), with the int32 version, whose memory the wrapper
-        plans as for a single kernel (see
-        ConditionalMultiKernel.branch_buffers for what the int64 version allocates
-        in its branch)."""
+        """Apply what building kernel, one sub-kernel of a combo kernel or a
+        single-node partition, changes outside the kernel: mark_run writes the
+        allocation of the nodes' outputs to the wrapper code, and V.graph records the
+        kernel's removed buffers, so the wrapper does not allocate or free them.
+
+        Runs once per launch. When there is an int32 and an int64 version, it runs with
+        the int32 version only; what the int64 version needs beyond that is allocated
+        in its own branch, see ConditionalMultiKernel.branch_buffers."""
         if not only_gen_src_code:
             with V.set_kernel_handler(kernel):
                 for node in NodeScheduleMarker.only_nodes(node_schedule):
@@ -5083,49 +5076,17 @@ class SIMDScheduling(BaseScheduling):
 
     @staticmethod
     def _same_inplace_updates(kernels: list[Any]) -> bool:
-        """Whether the versions of a kernel make the same in-place updates, i.e. have
-        the same inplace_update_buffers: which outputs are written into the storage of
-        an input that is dead after the kernel. One in-place reuse line in the wrapper
-        (`buf1 = buf0; del buf0  # reuse`) serves every version, so they must agree.
-
-        The versions can still differ in which in-place outputs they store: a version
-        that keeps such an output in registers records it in its inplaced_to_remove
-        and needs nothing more, since the output's storage is the input's, which the
-        wrapper allocates for every version.
-
-        The in-place updates are not expected to ever differ: decide_inplace_update
-        reads only the node, the graph and the scheduler state, not size hints, the
-        index dtype or the reduction choices. If they did, the int64 version is
-        rebuilt from the example's hints, like the int32 version, so that both make
-        the same choices; the int32 version is never rebuilt. That fallback is kept
-        only as a safety net."""
+        """Whether the versions make the same in-place updates, i.e. write the same
+        outputs into the storage of an input that is dead after the kernel: one reuse
+        line before the `if` (`buf1 = buf0; del buf0  # reuse`) serves both. They are
+        expected to always agree, since decide_inplace_update does not read size hints,
+        the index dtype or the reduction choices; the fallback for when they do not is
+        only a safety net."""
         first = kernels[0]
         return all(
             k.inplace_update_buffers == first.inplace_update_buffers
             for k in kernels[1:]
         )
-
-    @staticmethod
-    @contextlib.contextmanager
-    def _graph_removes_buffers_of(kernels: list[Any]) -> Iterator[None]:
-        """Generating a kernel's source drops its stores to the buffers that the graph
-        or the kernel removed. When the int32 and int64 versions of a kernel remove
-        different buffers, the graph only removes them for good after the source of
-        every version is generated, because another version can still write them.
-        Until then, generate each version's source inside this block: inside it,
-        V.graph.removed_buffers and V.graph.inplaced_to_remove also include those of
-        `kernels`, which are the kernels of one version, so generating that version's
-        source drops its stores to them."""
-        graph = V.graph
-        removed, inplaced = graph.removed_buffers, graph.inplaced_to_remove
-        graph.removed_buffers = removed.union(*(k.removed_buffers for k in kernels))
-        graph.inplaced_to_remove = inplaced.union(
-            *(k.inplaced_to_remove for k in kernels)
-        )
-        try:
-            yield
-        finally:
-            graph.removed_buffers, graph.inplaced_to_remove = removed, inplaced
 
     @staticmethod
     def _name_index_dtype_versions(int32_kernel: Any, int64_kernel: Any) -> None:
@@ -5225,12 +5186,9 @@ class SIMDScheduling(BaseScheduling):
                 metrics.generated_kernel_count -= len(leaf_kernels(int64_kernel))
                 int64_kernel = build(torch.int64)
                 self._check_same_graph_effects([int32_kernel, int64_kernel])
-            # The int64 version is valid for every size, so it is the last choice, the
-            # fallback; the int32 version goes first. That is also the common path,
-            # built for the example's sizes, whose memory ConditionalMultiKernel plans
-            # as for a single kernel: int32 inputs keep the performance they have with
-            # the flag off, and inputs past int32 may pay instead, e.g. for an
-            # allocation only the int32 version uses.
+            # The int64 version is valid for every size, so it goes last. The int32
+            # version, the common path, goes first: its memory is planned as with the flag
+            # off; see ConditionalMultiKernel.
             self._name_index_dtype_versions(int32_kernel, int64_kernel)
             final_kernel = ConditionalMultiKernel(
                 [
@@ -5882,11 +5840,9 @@ class SIMDScheduling(BaseScheduling):
         int64_hints = _int64_kernel_hint_overrides(int32_conditions)
         versions = [(torch.int32, None), (torch.int64, int64_hints)]
 
-        # build makes one version: it calls create with that version's index dtype and
-        # size hints, then generates the kernel's body from the nodes. That is where the
-        # kernel decides which buffers it can keep in registers instead of writing them.
-        # build changes nothing outside the kernel: _apply_combo_kernel_graph_effects
-        # does that once, after all versions are built.
+        # build makes one version: create with that version's index dtype and size
+        # hints, then generate its body. It changes nothing outside the kernel;
+        # _apply_combo_kernel_graph_effects does that once, after both are built.
         def build(version: tuple[torch.dtype, dict[sympy.Symbol, int] | None]) -> Any:
             index_dtype, hints = version
             with sizevars.optimization_hint_overrides(hints):
@@ -5909,7 +5865,6 @@ class SIMDScheduling(BaseScheduling):
             with (
                 V.set_kernel_handler(kernel),
                 sizevars.optimization_hint_overrides(hints),
-                self._graph_removes_buffers_of([kernel]),
             ):
                 src_codes.append(kernel.codegen_kernel())
         self._apply_combo_kernel_graph_effects(
@@ -6237,14 +6192,11 @@ class SIMDScheduling(BaseScheduling):
         index_dtypes: list[torch.dtype | None] | None = None,
         hint_overrides: dict[sympy.Symbol, int] | None = None,
     ) -> Any:
-        """Build a ComboKernel with a sub-kernel for each node of fusion_pns, without
-        changing anything outside it, so that it can be built more than once;
-        _apply_combo_kernel_graph_effects makes those changes, once.
-
+        """Build a ComboKernel with a sub-kernel for each node of fusion_pns, changing
+        nothing outside it.
         - index_dtypes: each sub-kernel's index dtype, or None to choose it from its
           sizes.
-        - hint_overrides: size hints to generate the sub-kernels with, instead of the
-          example's."""
+        - hint_overrides: size hints to use instead of the example's."""
         from .triton_combo_kernel import ComboKernel
 
         kernel = ComboKernel(
@@ -6349,22 +6301,13 @@ class SIMDScheduling(BaseScheduling):
             plan: _ComboDualIndexDtypePlan,
         ) -> tuple[list[str], ConditionalMultiKernel]:
             """Build the int32 and int64 versions of the combo kernel of fusion_pns as
-            plan says, and return their source code and a ConditionalMultiKernel that
-            launches one of them after the size check. Both versions are built first,
-            then _apply_combo_kernel_graph_effects runs once: the sub-kernels of a
-            combo kernel don't depend on each other, so none needs another's effects
-            applied before it is built. Both versions use the tilings in
-            node_schedule_map, picked from the example's sizes. The int64 version
-            can't pick others: the nodes were grouped into this combo kernel by their
-            tilings, which must have the same number of dimensions and, without
-            combo_kernel_allow_mixed_sizes, the same y size."""
+            plan says, with the partition and tilings picked from the example's sizes, and
+            return their source code and a ConditionalMultiKernel that launches one of them
+            after the size check."""
             versions = [(torch.int32, None), (torch.int64, plan.int64_hints)]
 
-            # build makes one version of the combo kernel: _create_combo_kernel creates
-            # the ComboKernel and generates each sub-kernel's body with that version's
-            # index dtypes and size hints. It changes nothing outside the kernel:
-            # _apply_combo_kernel_graph_effects does that once, after both versions are
-            # built.
+            # build makes one version of the combo kernel, with that version's index
+            # dtypes and size hints. It changes nothing outside the kernel.
             def build(
                 version: tuple[torch.dtype, dict[sympy.Symbol, int] | None],
             ) -> Any:
@@ -6395,10 +6338,7 @@ class SIMDScheduling(BaseScheduling):
                     self._check_same_graph_effects([k.sub_kernels[i] for k in kernels])
             src_codes = []
             for kernel, (_, hints) in zip(kernels, versions, strict=True):
-                with (
-                    V.graph.sizevars.optimization_hint_overrides(hints),
-                    self._graph_removes_buffers_of(kernel.sub_kernels),
-                ):
+                with V.graph.sizevars.optimization_hint_overrides(hints):
                     src_codes.append(kernel.codegen_kernel())
             for i, pn in enumerate(fusion_pns):
                 self._apply_combo_kernel_graph_effects(
