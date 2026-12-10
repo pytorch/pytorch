@@ -5042,22 +5042,12 @@ class SIMDScheduling(BaseScheduling):
 
     @staticmethod
     def _same_inplace_updates(kernels: list[Any]) -> bool:
-        """Whether the versions of a kernel make the same in-place updates, i.e. have
-        the same inplace_update_buffers: which outputs are written into the storage of
-        an input that is dead after the kernel. One in-place reuse line in the wrapper
-        (`buf1 = buf0; del buf0  # reuse`) serves every version, so they must agree.
-
-        The versions can still differ in which in-place outputs they store: a version
-        that keeps such an output in registers records it in its inplaced_to_remove
-        and needs nothing more, since the output's storage is the input's, which the
-        wrapper allocates for every version.
-
-        The in-place updates are not expected to ever differ: decide_inplace_update
-        reads only the node, the graph and the scheduler state, not size hints, the
-        index dtype or the reduction choices. If they did, the int64 version is
-        rebuilt from the example's hints, like the int32 version, so that both make
-        the same choices; the int32 version is never rebuilt. That fallback is kept
-        only as a safety net."""
+        """Whether the versions make the same in-place updates, i.e. write the same
+        outputs into the storage of an input that is dead after the kernel: one reuse
+        line before the `if` (`buf1 = buf0; del buf0  # reuse`) serves both. They are
+        expected to always agree, since decide_inplace_update does not read size hints,
+        the index dtype or the reduction choices; the fallback for when they do not is
+        only a safety net."""
         first = kernels[0]
         return all(
             k.inplace_update_buffers == first.inplace_update_buffers
@@ -5153,12 +5143,9 @@ class SIMDScheduling(BaseScheduling):
                 metrics.generated_kernel_count -= len(leaf_kernels(int64_kernel))
                 int64_kernel = build(torch.int64)
                 self._check_same_graph_effects([int32_kernel, int64_kernel])
-            # The int64 version is valid for every size, so it is the last choice, the
-            # fallback; the int32 version goes first. That is also the common path,
-            # built for the example's sizes, whose memory ConditionalMultiKernel plans
-            # as for a single kernel: int32 inputs keep the performance they have with
-            # the flag off, and inputs past int32 may pay instead, e.g. for an
-            # allocation only the int32 version uses.
+            # The int64 version is valid for every size, so it goes last. The int32
+            # version, the common path, goes first: its memory is planned as with the flag
+            # off; see ConditionalMultiKernel.
             final_kernel = ConditionalMultiKernel(
                 [
                     (sympy.And(*int32_conditions), int32_kernel),

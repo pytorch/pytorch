@@ -683,11 +683,8 @@ class ConditionalMultiKernel(MultiKernelBase):
 
     The wrapper plans the first choice's memory as for a single kernel: before the
     `if`, it allocates every buffer and workspace the first choice uses, with the
-    usual memory planning and reuse. A later choice allocates what it needs beyond
-    that in its branch, right before its launch, and frees it right after; those
-    allocations are not memory-planned. So the common path goes first: it keeps the
-    code and performance it would have as the only kernel, and the other choices may
-    pay instead.
+    usual memory planning. A later choice allocates what else it needs in its branch,
+    right before its launch, and frees it right after. So the common path goes first.
     """
 
     def __init__(self, choices: list[tuple[sympy.Basic, Any]]):
@@ -703,29 +700,21 @@ class ConditionalMultiKernel(MultiKernelBase):
             choices = [*choices[:-1], (sympy.true, choices[-1][1])]
         self.choices = choices
         self.kernels = [kernel for _, kernel in choices]
-        # Before the `if`, the wrapper allocates every buffer the first choice stores.
-        # It skips the first choice's removed_buffers, which that choice does not store
-        # to memory. A later choice that stores one of those allocates it in its
-        # branch, right before its launch, and frees it right after.
+        # For each choice, the buffers it stores that the first choice does not: its
+        # branch allocates them.
         removed = self.removed_buffers
         self.branch_buffers = [removed - k.removed_buffers for k in self.kernels]
 
     @property
     def removed_buffers(self):
-        # The wrapper's memory planning reads this, as for any kernel, to skip
-        # allocating and freeing these buffers outside the launch. It plans as if the
-        # first choice were the only kernel, so these are the buffers the first choice
-        # does not store to memory. A later choice that stores one of them allocates
-        # and frees it in its own branch (branch_buffers), so the planning does not
-        # need to see it.
+        # Read by the wrapper's memory planning, which plans as if the first choice were
+        # the only kernel; a later choice allocates what else it stores in its branch.
         return self.kernels[0].removed_buffers
 
     @property
     def inplaced_to_remove(self):
-        # Like removed_buffers, for the planning of in-place outputs: those that the
-        # first choice does not store to memory. A later choice can still store one
-        # of them: its storage is the input's, which the wrapper allocates before the
-        # `if` either way.
+        # Like removed_buffers. A later choice can still store such an output: its
+        # storage is the input's, which the wrapper allocates either way.
         return self.kernels[0].inplaced_to_remove
 
     @property
@@ -740,20 +729,15 @@ class ConditionalMultiKernel(MultiKernelBase):
         self.leaf_kernels()[0].warn_mix_layout(kernel_name)
 
     def call_kernel(self, kernel_name):
-        """Codegen the launch of this kernel into the wrapper: one
-        ConditionalKernelDispatchLine whose branches hold each sub-kernel's own launch.
+        """Codegen the launch into the wrapper: one ConditionalKernelDispatchLine whose
+        branches hold each choice's launch, captured with capture_lines().
 
-        Each sub-kernel's call_kernel runs under capture_lines(), which collects the
-        lines it writes (numel arguments and the launch) for its branch instead of
-        adding them to the wrapper. capture_lines() leaves out workspace allocations,
-        so they are written here. The first choice's workspaces are allocated before
-        the `if` and freed after it, as for a single kernel. A later choice allocates
-        its other workspaces in its branch, right before its launch, and frees them
-        right after. A workspace allocated once per graph and kept zeroed
-        (ZERO_PER_GRAPH, e.g. the semaphores of cooperative reductions) is shared by
-        every kernel of the graph that uses it: a later choice uses the shared one if
-        the first choice or an earlier kernel allocates it, and else allocates and
-        zeroes it in its branch, so that the first choice does not pay for it.
+        The first choice's workspaces are allocated before the `if` and freed after it,
+        as for a single kernel; a later choice allocates its others in its branch. A
+        ZERO_PER_GRAPH workspace, such as the semaphores of cooperative reductions, is
+        shared by the graph's kernels: a later choice uses it if it is already allocated,
+        and else allocates and zeroes it in its branch, so that the first choice does not
+        pay for it.
         """
         from .wrapper import ConditionalKernelDispatchLine
 

@@ -1143,6 +1143,15 @@ class TestInductorDynamic(DynamicShapesTestCase):
         self.assertEqual("<= 2147483647" in guards, not avoid_guards)
         self.assertEqual("'xnumel': 'i64'" in code, avoid_guards)
 
+    # The dual_index_dtype_kernels tests below mostly check the same things:
+    # - results on both sides of the lowered int32 limit, in several orders: each
+    #   version is correct, and switching between them works;
+    # - that only the expected version launched (_assert_dual_launch);
+    # - one compile and no 2147483647 guard: the goal of the flag, since the checks
+    #   above would also pass with the flag off, by recompiling;
+    # - for some, the kind of kernel (e.g. "triton_for_fused"): the graph took the
+    #   path the test is about.
+    # Each test's docstring says what else it checks.
     def _assert_dual_launch(self, compiled, fn, args, max_numel):
         """Run compiled(*args), check it matches fn(*args), and check that only the
         expected kernels ran: the int32 ones if max_numel (the largest buffer size, in
