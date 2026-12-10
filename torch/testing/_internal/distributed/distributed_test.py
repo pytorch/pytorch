@@ -236,12 +236,21 @@ def get_profiling_event(event_name, profiler, dedup_gpu_user_annotation=False):
     ]
 
 
+def _unwrapped_backend(pg, device):
+    # TORCH_DISTRIBUTED_DEBUG=DETAIL wraps the real backend.
+    backend = pg._get_backend(device)
+    wrapper = getattr(dist.distributed_c10d, "_ProcessGroupWrapper", None)
+    while wrapper is not None and isinstance(backend, wrapper):
+        backend = backend.wrapped_pg
+    return backend
+
+
 def _default_pg_is_nccl_legacy():
     if not dist.distributed_c10d._NCCL_LEGACY_AVAILABLE:
         return False
     pg = dist.distributed_c10d._get_default_group()
     return isinstance(
-        pg._get_backend(torch.device("cuda")),
+        _unwrapped_backend(pg, torch.device("cuda")),
         dist.distributed_c10d.ProcessGroupNCCL,
     )
 
@@ -253,7 +262,7 @@ def _default_pg_is_xccl_legacy():
     if pg_xccl2 is None:
         return True
     pg = dist.distributed_c10d._get_default_group()
-    return not isinstance(pg._get_backend(torch.device("xpu")), pg_xccl2)
+    return not isinstance(_unwrapped_backend(pg, torch.device("xpu")), pg_xccl2)
 
 
 def _profiler_uses_legacy_comm_meta():
