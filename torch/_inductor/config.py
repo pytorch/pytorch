@@ -2436,6 +2436,30 @@ class triton:
     Config specific to codegen/triton.py
     """
 
+    # Emit reductions reading the kernel module's REDUCTION_ORDER global
+    # (default None, inheriting Triton's default) so a plugin can pick per kernel.
+    per_kernel_reduction_order: bool = (
+        os.environ.get("TORCHINDUCTOR_PER_KERNEL_REDUCTION_ORDER", "0") == "1"
+    )
+
+    # Race a few configs inside the R0_BLOCK group from
+    # heuristics/triton_codegen/reduction_rules.group_r0 against Inductor's own
+    # at the first call, and keep that group unless one of Inductor's configs
+    # outside it is faster by more than 10%. Small reductions' configs are timed
+    # in CUDA graph replays at the first call. Not applied under batch_invariant.
+    reduction_rule_group: bool = (
+        os.environ.get("TORCHINDUCTOR_REDUCTION_RULE_GROUP", "0") == "1"
+    )
+
+    # When True (alongside ``reduction_rule_group``), compile only the rule
+    # group's single base start for every supported reduction regardless of
+    # element count, skipping the first-call race (e.g. when a runtime tuner
+    # walks XBLOCK and num_warps after startup). Not applied under
+    # batch_invariant.
+    reduction_rule_group_single_start: bool = (
+        os.environ.get("TORCHINDUCTOR_REDUCTION_RULE_GROUP_SINGLE_START", "0") == "1"
+    )
+
     # torchTLX enablement. None (off) means TLX is never considered (standard
     # Inductor behavior); "allow" lets TLX compete via autotuning; "force"
     # uses only TLX templates plus forced epilogue fusion. Also a no-op

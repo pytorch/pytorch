@@ -181,6 +181,7 @@ if TYPE_CHECKING:
 
     from torch._C._profiler import _RecordFunctionFast
     from torch._guards import CompileId
+    from torch._inductor.heuristics.triton_codegen.reduction_rules import RankedConfig
     from torch.utils._debug_mode import _TritonKernelCall
 
     LauncherType = Any
@@ -473,12 +474,23 @@ def _could_dynamic_scale_rblock(
         # Combo kernels with per-subkernel blocks set size_hints=None but
         # carry per-subkernel size hints in combo_grid_meta.
         and (size_hints is not None or _combo_has_reduction_subkernel(inductor_meta))
+        and not _rule_group_base_start_only(size_hints, inductor_meta)
         # Disable for Intel as Triton is not ready to return n_regs for a compiled_binary.
         and device_prop.type in ["cuda", "hip"]
         and bool(device_prop.major)
         and (device_prop.major >= 8 or torch.version.hip)
         and device_prop.regs_per_multiprocessor is not None
         and device_prop.warp_size is not None
+    )
+
+
+def _rule_group_base_start_only(size_hints: Any, inductor_meta: InductorMeta) -> bool:
+    """Whether ``_RULE_GROUP_ONLY_BELOW`` or ``reduction_rule_group_single_start``
+    compiles this looped reduction with the rule group's base start alone
+    (see ``_add_reduction_group_starts``), so that its first call races nothing."""
+    return "reduction_rule_group_r0" in inductor_meta and (
+        bool(inductor_meta.get("reduction_rule_group_single_start"))
+        or size_hints["x"] * size_hints["r0_"] < _RULE_GROUP_ONLY_BELOW
     )
 
 
@@ -506,6 +518,10 @@ def check_autotune_cache(
         and os.environ.get("TRITON_INTERPRET", "0") != "1"
     ):
         configs_hash = hash_configs(configs)
+        if _strict_reduction_order(inductor_meta):
+            configs_hash = hashlib.sha256(
+                f"{configs_hash}:strict_reduction_order".encode()
+            ).hexdigest()
 
         from torch._inductor.compile_worker import watchdog
 
@@ -870,6 +886,9 @@ class CachingAutotuner(KernelInterface):
 
         # Mode for launch grid calculation
         self.grid_mode: Literal["python", "cpp"] = "python"
+        self._graph_failed = False
+        self._graph_timing: bool | None = None
+        self._graph_used = False
 
     @staticmethod
     def _close_compiled_kernel(kernel: Any) -> None:
@@ -1439,6 +1458,9 @@ class CachingAutotuner(KernelInterface):
         self.__dict__.update(state)
         self._restore_inductor_config_attrs(config_attrs)
         self.lock = threading.Lock()
+        self._graph_failed = False
+        self._graph_timing = None
+        self._graph_used = False
         self._plugins = get_caching_autotuner_plugins(self)
 
     # Attributes Inductor sets on a triton.Config that triton.Config.__setstate__
@@ -1659,6 +1681,8 @@ class CachingAutotuner(KernelInterface):
         # Backend options are consumed by Triton out-of-band from the kernel
         # signature. They are intentionally *not* present in `constants`.
         options.update(compile_meta.get("backend_options", {}))
+        if _strict_reduction_order(self.inductor_meta):
+            options["enable_fp_fusion"] = False
 
         if self.device_props.type == "xpu" and XPU_KERNEL_FORMAT == "zebin":
             options["generate_native_code"] = True
@@ -1870,11 +1894,45 @@ class CachingAutotuner(KernelInterface):
             if self.device_props.type == "cpu"
             else {"rep": 40, "is_vetted_benchmarking": True}
         )
-        result = benchmarker.benchmark(
-            fn=kernel_call,
-            device=self.device_props.type,
-            **benchmark_kwargs,  # type: ignore[arg-type]
-        )
+        graph_iters = self._rule_group_graph_iters()
+        result = None
+        if graph_iters and cpu_copies:
+            # Avoid mixing eager and graph timings within one race.
+            self._graph_failed = True
+        if graph_iters and not cpu_copies and not self._graph_failed:
+            # The kernel's first timed config decides: graph timing only if it
+            # reads below _RULE_GROUP_GRAPH_MAX_US.
+            max_us = _RULE_GROUP_GRAPH_MAX_US
+            use_graph = True if not max_us else self._graph_timing
+            if max_us and use_graph is None:
+                result = benchmarker.benchmark(
+                    fn=kernel_call,
+                    device=self.device_props.type,
+                    **benchmark_kwargs,  # type: ignore[arg-type]
+                )
+                with self.lock:
+                    if self._graph_timing is None and math.isfinite(result):
+                        self._graph_timing = result * 1e3 < max_us
+                    use_graph = self._graph_timing
+            if use_graph:
+                try:
+                    result = benchmarker.benchmark_gpu_with_cuda_graph(
+                        kernel_call, cudagraph_unroll=graph_iters, **benchmark_kwargs
+                    )
+                    self._graph_used = True
+                except RuntimeError:
+                    log.warning(
+                        "CUDA graph benchmarking failed for %s; timing eagerly",
+                        self.fn.__name__,
+                        exc_info=True,
+                    )
+                    self._graph_failed = True
+        if result is None:
+            result = benchmarker.benchmark(
+                fn=kernel_call,
+                device=self.device_props.type,
+                **benchmark_kwargs,  # type: ignore[arg-type]
+            )
         # benchmarker.benchmark() only returns float("inf") when catching an
         # "invalid configuration" exception - all other exceptions are re-raised.
         # Therefore, if result is inf here, it must be due to invalid config.
@@ -2118,7 +2176,12 @@ class CachingAutotuner(KernelInterface):
 
         autotuning_inputs_log.debug("=" * 60)
 
-    def benchmark_all_configs(self, *args, **kwargs):
+    def benchmark_all_configs(self, *args, keep_launchers=False, **kwargs):
+        """Time every launcher for the first-call pick. If a CUDA graph capture
+        fails after an earlier launcher used graph timing, the kernel is timed
+        eagerly from then on and the race reruns, so that every launcher is
+        timed the same way; losing static launchers are closed once the race
+        ends cleanly unless ``keep_launchers`` is set."""
         with (
             dynamo_timed(
                 "CachingAutotuner.benchmark_all_configs",
@@ -2136,21 +2199,20 @@ class CachingAutotuner(KernelInterface):
             #     str(self.compile_id),
             # ),
         ):
-            timings = {}
-            best_launcher = None
-            best_timing = float("inf")
-            for launcher in self.launchers:
-                timing = self.bench(launcher, *args, **kwargs)
-                timings[launcher] = timing
-                # Close losing static launchers eagerly so exhaustive autotuning
-                # keeps only the current winner and candidate modules loaded.
-                if best_launcher is None or timing < best_timing:
-                    if best_launcher is not None:
-                        self._close_static_launcher(best_launcher)
-                    best_launcher = launcher
-                    best_timing = timing
-                else:
-                    self._close_static_launcher(launcher)
+            self._graph_used = False
+            graph = bool(self._rule_group_graph_iters()) and not self._graph_failed
+            timings, best_launcher, best_in_group = self._benchmark_all_configs(
+                *args, keep_launchers=keep_launchers or graph, **kwargs
+            )
+            if graph and self._graph_failed and self._graph_used:
+                timings, best_launcher, best_in_group = self._benchmark_all_configs(
+                    *args, keep_launchers=keep_launchers, **kwargs
+                )
+            elif graph and not keep_launchers:
+                keep = {best_launcher, best_in_group}
+                for launcher in timings:
+                    if launcher not in keep:
+                        self._close_static_launcher(launcher)
 
             for k, v in timings.items():
                 self.coordesc_tuner.cache_benchmark_result(k.config, v)
@@ -2181,6 +2243,46 @@ class CachingAutotuner(KernelInterface):
             self.reset_to_zero_args(*args, **kwargs)
             return timings
 
+    def _benchmark_all_configs(self, *args, keep_launchers=False, **kwargs):
+        """Time every launcher and return ``(timings, best_launcher, best_in_group)``.
+        Losing static launchers are closed during the race unless
+        ``keep_launchers`` is set; with ``reduction_rule_group``, the best
+        launcher in the rule's R0_BLOCK group stays loaded too."""
+        timings = {}
+        best_launcher = None
+        best_timing = float("inf")
+        # With reduction_rule_group, the best launcher in the rule's R0
+        # group stays loaded too: _pick_best_launcher may keep it.
+        group_r0 = self._rule_group_r0()
+        best_in_group = None
+        close = (
+            (lambda launcher: None) if keep_launchers else self._close_static_launcher
+        )
+        for launcher in self.launchers:
+            timing = self.bench(launcher, *args, **kwargs)
+            timings[launcher] = timing
+            # Close losing static launchers eagerly so exhaustive autotuning
+            # keeps only the current winner and candidate modules loaded.
+            keep = False
+            if best_launcher is None or timing < best_timing:
+                if best_launcher is not None and best_launcher is not best_in_group:
+                    close(best_launcher)
+                best_launcher = launcher
+                best_timing = timing
+                keep = True
+            if (
+                group_r0 is not None
+                and launcher.config.kwargs.get("R0_BLOCK") == group_r0
+                and (best_in_group is None or timing < timings[best_in_group])
+            ):
+                if best_in_group is not None and best_in_group is not best_launcher:
+                    close(best_in_group)
+                best_in_group = launcher
+                keep = True
+            if not keep:
+                close(launcher)
+        return timings, best_launcher, best_in_group
+
     def autotune_to_one_config(self, *args, **kwargs):
         """Execute autotuning to select the optimal kernel configuration."""
         from torch.compiler._no_compile import check_compilation_allowed
@@ -2192,16 +2294,15 @@ class CachingAutotuner(KernelInterface):
         start_time = time.time_ns()
         timings = self.benchmark_all_configs(*args, **kwargs)
         benchmark_time_taken_ns = time.time_ns() - start_time
+        best_launcher = self._pick_best_launcher(timings)
 
         # Check if any configs failed (have inf timing) and log which one was selected
         failed_launchers = [
             launcher for launcher, timing in timings.items() if timing == float("inf")
         ]
         if failed_launchers:
-            valid_timings = [(k, v) for k, v in timings.items() if v != float("inf")]
-            if valid_timings:
-                best_launcher, best_time = min(valid_timings, key=lambda x: x[1])
-
+            best_time = timings[best_launcher]
+            if best_time != float("inf"):
                 # Count failures by reason
                 spill_count = sum(
                     1
@@ -2233,7 +2334,6 @@ class CachingAutotuner(KernelInterface):
                     best_time,
                 )
 
-        best_launcher = builtins.min(timings, key=timings.get)
         self._keep_launcher(best_launcher)
         self.autotune_time_taken_ns = (
             self.precompile_time_taken_ns + benchmark_time_taken_ns
@@ -2262,6 +2362,44 @@ class CachingAutotuner(KernelInterface):
                 ),
                 triton_cache_hash=launcher.cache_hash,
             )
+
+    def _rule_group_r0(self) -> int | None:
+        """R0_BLOCK of the ``reduction_rule_group`` group of a looped reduction,
+        recorded by ``_add_reduction_group_starts`` when it added the group's
+        starts; None for every other kernel."""
+        if self.heuristic_type != HeuristicType.REDUCTION:
+            return None
+        return self.inductor_meta.get("reduction_rule_group_r0")
+
+    def _rule_group_graph_iters(self) -> int:
+        kinds = (HeuristicType.REDUCTION, HeuristicType.PERSISTENT_REDUCTION)
+        if self.device_props.type != "cuda" or self.heuristic_type not in kinds:
+            return 0
+        if not self.inductor_meta.get(
+            "reduction_rule_group_applied"
+        ) or self.inductor_meta.get("coordinate_descent_tuning"):
+            return 0
+        return _RULE_GROUP_GRAPH_ITERS
+
+    def _pick_best_launcher(self, timings):
+        """The fastest launcher. With ``reduction_rule_group``, the fastest one in
+        the rule's R0_BLOCK group, unless a launcher outside the group is faster
+        by more than 10%."""
+        best = builtins.min(timings, key=timings.get)
+        r0 = self._rule_group_r0()
+        if r0 is None:
+            return best
+        group = [
+            launcher
+            for launcher, t in timings.items()
+            if launcher.config.kwargs.get("R0_BLOCK") == r0 and t != float("inf")
+        ]
+        if not group:
+            return best
+        in_group = builtins.min(group, key=timings.get)
+        if timings[in_group] > timings[best] * (1 + _RULE_GROUP_MARGIN):
+            return best
+        return in_group
 
     def _combo_sequential_autotune(self, launcher, *args, **kwargs):
         """
@@ -4112,6 +4250,11 @@ def cached_autotune(
             configs, size_hints, inductor_meta
         )
     configs = unique_configs(configs)
+    if (
+        (r0 := inductor_meta.get("reduction_rule_group_r0")) is not None
+        and not any(c.kwargs.get("R0_BLOCK") == r0 for c in configs)
+    ):
+        inductor_meta.pop("reduction_rule_group_r0", None)
     shared = {
         "filename": filename,
         "custom_kernel": custom_kernel,
@@ -5543,6 +5686,183 @@ def filter_reduction_configs_for_determinism(
     return configs
 
 
+def _strict_reduction_order(inductor_meta) -> bool:
+    """A reduction kernel a plugin made strict (``per_kernel_reduction_order``):
+    its reductions run in INNER_TREE order, and FMA contraction is off so that
+    the add order alone fixes the bits. Keyed on the tag alone, so a strict
+    kernel built under another heuristic type (e.g. FIXED, from a pinned config
+    table) still compiles without FMA contraction."""
+    return bool(inductor_meta.get("reduction_order_strict"))
+
+
+_SELECT_REDUCTION_ORDER: list[Callable[..., bool] | None] = []
+
+
+def _select_reduction_order_hook() -> Callable[..., bool] | None:
+    """The incremental-autotune plugin's reduction-order hook, or None where the
+    plugin is absent; looked up once per process."""
+    if not _SELECT_REDUCTION_ORDER:
+        try:
+            from .fb.incremental import select_reduction_order
+        except ImportError:
+            select_reduction_order = None
+        _SELECT_REDUCTION_ORDER.append(select_reduction_order)
+    return _SELECT_REDUCTION_ORDER[0]
+
+
+def _reduction_order_autotune(
+    size_hints, configs, triton_meta, inductor_meta, heuristic_type, filename
+):
+    """``cached_autotune``, after the incremental-autotune plugin, if present,
+    chooses the kernel's reduction order (``per_kernel_reduction_order``). It
+    sets the kernel module's REDUCTION_ORDER, so it runs where the kernel is
+    defined, before any config compiles."""
+    compiled = compiled_kernels_for_load.get()
+    name = inductor_meta.get("kernel_name")
+    if compiled is not None and (thunk := compiled.pop(name, None)) is not None:
+        kernel = thunk()
+        return lambda fn: kernel
+    if (
+        size_hints is not None
+        and heuristic_type
+        in (HeuristicType.REDUCTION, HeuristicType.PERSISTENT_REDUCTION)
+        and not triton_meta.get("native_matmul")
+    ):
+        configs = _enforce_reduction_config_block_minimums(
+            configs, size_hints, inductor_meta
+        )
+    configs = unique_configs(configs)
+    select_reduction_order = _select_reduction_order_hook()
+
+    def decorator(fn):
+        meta = inductor_meta
+        if select_reduction_order is not None and select_reduction_order(
+            fn,
+            inductor_meta,
+            heuristic_type,
+            configs,
+            device=triton_meta.get("device"),
+        ):
+            meta = {**inductor_meta, "reduction_order_strict": True}
+        return cached_autotune(
+            size_hints,
+            configs=configs,
+            triton_meta=triton_meta,
+            inductor_meta=meta,
+            heuristic_type=heuristic_type,
+            filename=filename,
+        )(fn)
+
+    return decorator
+
+
+# A launcher outside the rule's R0_BLOCK group replaces the best one inside it
+# only when it is faster by more than this fraction.
+_RULE_GROUP_MARGIN = 0.1
+# The group's 1-warp start is raced only for rows of at most this many elements
+# (size hint).
+_RULE_GROUP_ONE_WARP_MAX_R = 64
+# Looped reductions whose size hints span fewer elements than this (x * r0_)
+# compile only the group's base start, so nothing is raced at the first call.
+_RULE_GROUP_ONLY_BELOW = 2**21
+# First-call timing of a reduction config: this many back-to-back launches in
+# one CUDA graph replay (per-launch event timing floors at a few us, so small
+# kernels' configs all read the same), for kernels whose first config times
+# eagerly below _RULE_GROUP_GRAPH_MAX_US.
+_RULE_GROUP_GRAPH_ITERS = 16
+_RULE_GROUP_GRAPH_MAX_US = 20
+
+
+def _ranked_to_config(template: Config, pick: RankedConfig) -> Config:
+    candidate = copy.deepcopy(template)
+    candidate.kwargs = {
+        **{
+            k: v for k, v in candidate.kwargs.items() if k not in ("XBLOCK", "R0_BLOCK")
+        },
+        "XBLOCK": pick.XBLOCK,
+    }
+    if pick.R0_BLOCK is not None:
+        candidate.kwargs["R0_BLOCK"] = pick.R0_BLOCK
+    candidate.num_warps = pick.num_warps
+    candidate.num_stages = 1
+    return candidate
+
+
+def _add_reduction_group_starts(
+    configs: list[Config],
+    *,
+    size_hints: dict[str, int],
+    inductor_meta: InductorMeta,
+    triton_meta: TritonMeta,
+    persistent: bool,
+) -> list[Config]:
+    """With ``reduction_rule_group``, add configs inside the rule's R0_BLOCK
+    group to ``configs`` so the first call races them against Inductor's own
+    (``CachingAutotuner._pick_best_launcher`` prefers that group).
+    Batch-invariant kernels keep their candidates: the starts and
+    ``_RULE_GROUP_ONLY_BELOW`` depend on the row count, which their
+    candidates must not."""
+    if (
+        not inductor_meta.get("reduction_rule_group")
+        or inductor_meta.get("batch_invariant")
+        or inductor_meta.get("combo_grid_meta")
+        or not configs
+        or triton_meta.get("native_matmul")
+        or inductor_meta.get("RSPLIT_SIZE")
+    ):
+        return configs
+    from torch._inductor.heuristics.triton_codegen import reduction_rules
+
+    device = triton_meta["device"]
+    signature = triton_meta.get("signature", {})
+    if device.type != "cuda" or not reduction_rules.supported(
+        size_hints, signature, device.cc
+    ):
+        return configs
+    extra_warps = reduction_rules._GROUP_START_EXTRA_WARPS
+    if _RULE_GROUP_ONE_WARP_MAX_R and size_hints["r0_"] > _RULE_GROUP_ONE_WARP_MAX_R:
+        extra_warps = tuple(w for w in extra_warps if w != 1)
+    warp_size = device.warp_size_or_default
+    starts = reduction_rules.group_starts(
+        size_hints["x"],
+        size_hints["r0_"],
+        persistent,
+        warp_size,
+        extra_warps,
+    )
+    # Match _check_max_grid_x: CUDA bounds grid-X blocks at 2**31 - 1.
+    starts = [
+        s for s in starts if (size_hints["x"] + s.XBLOCK - 1) // s.XBLOCK <= 2147483647
+    ]
+    if not starts:
+        return configs
+    strict_rblock = inductor_meta.get("strict_reduction_rblock")
+    if strict_rblock is not None and starts[0].R0_BLOCK not in (None, strict_rblock):
+        return configs
+    if (
+        inductor_meta.get("tma_min_block_sizes")
+        or (
+            not persistent
+            and (inductor_meta.get("min_rblock") or 0) > starts[0].R0_BLOCK
+        )
+        or (inductor_meta.get("min_xblock") or 0) > starts[0].XBLOCK
+    ):
+        return configs
+    inductor_meta["reduction_rule_group_applied"] = True
+    if not persistent:
+        inductor_meta["reduction_rule_group_r0"] = starts[0].R0_BLOCK
+    # Small kernels (or single-start mode) compile only the base start, so
+    # nothing is raced at the first call.
+    if (
+        inductor_meta.get("reduction_rule_group_single_start")
+        or size_hints["x"] * size_hints["r0_"] < _RULE_GROUP_ONLY_BELOW
+    ):
+        return [_ranked_to_config(configs[0], starts[0])]
+    return unique_configs(
+        [*configs, *(_ranked_to_config(configs[0], s) for s in starts)]
+    )
+
+
 def reduction(
     size_hints,
     reduction_hint=False,
@@ -5551,7 +5871,7 @@ def reduction(
     inductor_meta: InductorMeta | None = None,
     return_configs=False,
 ):
-    """args to @triton.heuristics()"""
+    """args to @triton.heuristics() for looped (non-persistent) reductions"""
     inductor_meta = {} if inductor_meta is None else inductor_meta
     inductor_meta["reduction_hint"] = reduction_hint
     if inductor_meta.get("no_x_dim"):
@@ -5591,6 +5911,13 @@ def reduction(
         triton_meta=triton_meta,
         num_dynamic=num_dynamic,
     )
+    configs = _add_reduction_group_starts(
+        configs,
+        size_hints=size_hints,
+        inductor_meta=inductor_meta,
+        triton_meta=triton_meta,
+        persistent=False,
+    )
 
     configs = _maybe_filter_configs_for_tma_restrictions(inductor_meta, configs)
     configs = filter_reduction_configs_for_determinism(inductor_meta, configs)
@@ -5604,6 +5931,15 @@ def reduction(
     if return_configs:
         return configs
 
+    if inductor_meta.get("per_kernel_reduction_order"):
+        return _reduction_order_autotune(
+            size_hints,
+            configs,
+            triton_meta,
+            inductor_meta,
+            HeuristicType.REDUCTION,
+            filename,
+        )
     return cached_autotune(
         size_hints,
         configs=configs,
@@ -5703,6 +6039,13 @@ def persistent_reduction(
     configs = _persistent_reduction_configs(
         size_hints, reduction_hint, inductor_meta, triton_meta
     )
+    configs = _add_reduction_group_starts(
+        configs,
+        size_hints=size_hints,
+        inductor_meta=inductor_meta,
+        triton_meta=triton_meta,
+        persistent=True,
+    )
 
     # This key is not added to the inductor meta as its clear from the heuristic
     # choice that it is persistent. Add it and remove it below so that persistent
@@ -5729,6 +6072,15 @@ def persistent_reduction(
     if return_configs:
         return configs
 
+    if inductor_meta.get("per_kernel_reduction_order"):
+        return _reduction_order_autotune(
+            size_hints,
+            configs,
+            triton_meta,
+            inductor_meta,
+            HeuristicType.PERSISTENT_REDUCTION,
+            filename,
+        )
     return cached_autotune(
         size_hints,
         configs,
