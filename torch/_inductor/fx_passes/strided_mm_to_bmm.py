@@ -63,7 +63,7 @@ def should_rewrite(match: Match) -> bool:
     # mm(mat1, w) and addmm(bias, mat1, w) both have mat1 at args[-2]; the matched GEMM itself is
     # re-checked by the group walk below
     view = match.output_node().args[-2]
-    clone = view.args[0]
+    clone = view.args[0]  # pyrefly: ignore [missing-attribute]
     clone_val = clone.meta["val"]
     # "cuda" includes ROCm; other GPUs are unmeasured
     if not (
@@ -94,8 +94,7 @@ def should_rewrite(match: Match) -> bool:
     # Each GEMM is matched on its own, but the gate sums over all GEMMs on the copy, so a group is
     # rewritten all or nothing: once one passes, the rest see a smaller cost and pass too.
     cost = 0.0
-    for gemm in gemms:
-        M = gemm.args[-1].meta["val"].shape[1]
+    for gemm, M in gemms:
         cost += 2 * K * M / WEIGHT_REREAD_C
         if gemm.target is aten.addmm.default and not _will_unfuse_bias(gemm):
             cost += ADDMM_BIAS_COST * R * M
@@ -115,6 +114,7 @@ _copy = CallFunction(
 @register_graph_pattern(
     CallFunction(aten.mm, _copy, KeywordArg("w")),
     extra_check=should_rewrite,
+    # pyrefly: ignore [bad-argument-type]
     pass_dict=patterns,
 )
 def strided_mm_to_bmm(match: Match, *, src, w):
@@ -132,6 +132,7 @@ def strided_mm_to_bmm(match: Match, *, src, w):
 @register_graph_pattern(
     CallFunction(aten.addmm, KeywordArg("bias"), _copy, KeywordArg("w")),
     extra_check=should_rewrite,
+    # pyrefly: ignore [bad-argument-type]
     pass_dict=patterns,
 )
 def strided_addmm_to_baddbmm(match: Match, *, bias, src, w):
@@ -146,8 +147,10 @@ def strided_addmm_to_baddbmm(match: Match, *, bias, src, w):
     counters["inductor"]["strided_mm_to_bmm"] += 1
 
 
-def _gemms_on_copy(clone: torch.fx.Node, K: int) -> list[torch.fx.Node] | None:
-    """The mm / addmm GEMMs reading clone as their [P, K] activation, or None if the copy has other uses."""
+def _gemms_on_copy(
+    clone: torch.fx.Node, K: int
+) -> list[tuple[torch.fx.Node, int]] | None:
+    """(gemm, M) for each mm / addmm reading clone as its [P, K] activation; None if the copy has other uses."""
     dtype = clone.meta["val"].dtype
     gemms = []
     for view in clone.users:
@@ -165,7 +168,9 @@ def _gemms_on_copy(clone: torch.fx.Node, K: int) -> list[torch.fx.Node] | None:
                 bias = None
                 mat1, w = gemm.args
             # w is view: mm(v, v) would keep the copy alive through w
-            if mat1 is not view or w is view or w.meta["val"].dtype != dtype:
+            if mat1 is not view or w is view or not isinstance(w, torch.fx.Node):
+                return None
+            if w.meta["val"].dtype != dtype:
                 return None
             M = w.meta["val"].shape[1]
             # the byte model compares sizes, so M (like K) must be static to not guard; an empty
@@ -173,11 +178,13 @@ def _gemms_on_copy(clone: torch.fx.Node, K: int) -> list[torch.fx.Node] | None:
             if not isinstance(M, int) or M == 0:
                 return None
             if bias is not None:
+                if not isinstance(bias, torch.fx.Node):
+                    return None
                 bias_val = bias.meta["val"]
                 # the bias shapes that broadcast the same way against [P, M] and [B, R, M]
                 if bias_val.dtype != dtype or list(bias_val.shape) not in ([M], [1, M]):
                     return None
-            gemms.append(gemm)
+            gemms.append((gemm, M))
     return gemms
 
 
@@ -238,14 +245,14 @@ def _copy_elements_saved(src: torch.fx.Node, R: int, K: int) -> int:
       src is also used elsewhere, in which case the copy is one extra write (R * K).
     - otherwise, including reductions: the copy is its own kernel, a read and a write (2 * R * K).
     """
-    n = src
+    n: torch.fx.Node = src
     shared = len(src.users) > 1
     while isinstance(n.target, torch._ops.OpOverload) and is_view(n.target):
-        n = n.args[0]
+        n = n.args[0]  # pyrefly: ignore [bad-assignment]
         shared = shared or len(n.users) > 1
     # the other outputs of a multi-output op don't materialize this one, so shared is not updated
     if n.target is operator.getitem:
-        n = n.args[0]
+        n = n.args[0]  # pyrefly: ignore [bad-assignment]
     target = n.target
     tags = getattr(target, "tags", ())
     pointwise = torch.Tag.pointwise in tags and target not in lowering_fallbacks
