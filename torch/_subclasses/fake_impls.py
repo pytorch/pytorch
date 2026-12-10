@@ -44,6 +44,7 @@ from torch._subclasses.fake_tensor import (
     FakeTensor,
     in_kernel_invocation_manager,
     is_fake_tensor,
+    is_python_fake_tensor,
     maybe_get_fake_constant,
     maybe_get_fake_device,
     maybe_get_fake_dispatch_keys,
@@ -57,6 +58,7 @@ from torch._subclasses.fake_tensor import (
     run_fallback_kernel,
     UnsupportedOperatorException,
 )
+from torch._subclasses.meta_utils import is_sparse_compressed
 from torch.fx.operator_schemas import _normalize_function_or_error
 from torch.utils._stats import count_label
 
@@ -718,6 +720,51 @@ def sparse_compressed_constructors(
     )
     with in_kernel_invocation_manager(fake_mode), suppress_invariants:
         out = func(**new_kwargs)
+    return fake_mode.fake_tensor_converter.from_meta_and_device(
+        fake_mode, out, out_device
+    )
+
+
+@register_op_impl(aten.sparse_mask.default)
+def sparse_mask(
+    fake_mode: FakeTensorMode, func: OpOverload, self: FakeTensor, mask: FakeTensor
+) -> FakeTensor:
+    # With a strided self, the kernel recomputes the mask's sparsity pattern
+    # via nonzero, which is data-dependent and whose meta raises by default.
+    # The result has the mask's structure, so build it from the mask's
+    # metadata instead. Other cases keep the existing path; with nnz == 0 or
+    # numel == 0 eager returns mask.to(...), which keeps the mask's index
+    # dtype, so leave those too.
+    from torch.fx.experimental.symbolic_shapes import guard_or_false, sym_eq
+
+    if (
+        self.layout != torch.strided
+        or not is_sparse_compressed(mask)
+        or not guard_or_false(sym_eq(self.shape, mask.shape))
+        or guard_or_false(mask._nnz() == 0)
+        or guard_or_false(mask.numel() == 0)
+    ):
+        return NotImplemented
+    out_device, _ = FakeTensor._find_common_device(func, [self, mask])
+    with (
+        in_kernel_invocation_manager(fake_mode),
+        torch.sparse.check_sparse_tensor_invariants(False),
+    ):
+        if mask.layout in (torch.sparse_csr, torch.sparse_bsr):
+            compressed, plain = mask.crow_indices(), mask.col_indices()
+        else:
+            compressed, plain = mask.ccol_indices(), mask.row_indices()
+        # Eager's plain indices are row 1 of a (2, *plain.shape) buffer.
+        plain_buf = torch.empty((2, *plain.shape), dtype=torch.long, device="meta")
+        out = torch.ops.aten._sparse_compressed_tensor_unsafe.default(
+            torch.empty(compressed.shape, dtype=torch.long, device="meta"),
+            plain_buf[1],
+            torch.empty(mask.values().shape, dtype=self.dtype, device="meta"),
+            self.shape,
+            dtype=self.dtype,
+            layout=mask.layout,
+            device=torch.device("meta"),
+        )
     return fake_mode.fake_tensor_converter.from_meta_and_device(
         fake_mode, out, out_device
     )
@@ -1672,13 +1719,17 @@ def masked_select(
     from torch.utils._sympy.numbers import IntInfinity
     from torch.utils._sympy.value_ranges import bound_sympy
 
+    # masked_select broadcasts self against mask, so the output can
+    # hold up to the number of elements in the broadcasted shape,
+    # not just self.numel().
+    broadcasted_numel = math.prod(torch.broadcast_shapes(self.shape, mask.shape))
     # If num elements is expressed symbolically, calculate
     # the concrete value based on upper bounds. Otherwise,
     # we can set max val directly.
-    if not has_free_symbols(self.numel()):
-        num_elements = int(self.numel())
+    if not has_free_symbols(broadcasted_numel):
+        num_elements = int(broadcasted_numel)
     else:
-        prod_node = math.prod(self.shape).node  # type: ignore[union-attr]
+        prod_node = broadcasted_numel.node  # type: ignore[union-attr]
         prod_range = bound_sympy(prod_node.expr, prod_node.shape_env.var_to_range)
         if isinstance(prod_range.upper, IntInfinity):
             num_elements = sys.maxsize - 1
@@ -1784,19 +1835,17 @@ def has_meta(func: OpOverload) -> bool:
 
 
 def maybe_to_dense_mkldnn(
-    fake_mode: FakeTensorMode,
-    a: FakeTensor,
+    fake_mode: FakeTensorMode | CppFakeTensorMode,
+    a: torch.Tensor,
     dtype: torch.dtype | None = None,
     masked_grad: bool | None = None,
 ) -> object:
-    # this function invokes in_kernel_invocation_manager and creates python
-    # FakeTensor, revisit later for C++ behaviour
-    if (
-        not isinstance(a, FakeTensor)  # noqa: ISINSTANCE_FAKE_TENSOR
-        or not a.is_mkldnn
-    ):
+    if not is_fake_tensor(a) or not a.is_mkldnn:
         return NotImplemented
 
+    fake_device = maybe_get_fake_device(a)
+    if fake_device is None:
+        raise AssertionError("expected a fake tensor device")
     out_dtype = dtype if dtype is not None else a.dtype
     if a.dtype not in _MKLDNN_TO_DENSE_DTYPES:
         raise RuntimeError(
@@ -1821,7 +1870,9 @@ def maybe_to_dense_mkldnn(
             dtype=out_dtype,
             device="meta",
         )
-    return FakeTensor(fake_mode, out, a.fake_device)
+    return fake_mode.fake_tensor_converter.from_meta_and_device(
+        fake_mode, out, fake_device
+    )
 
 
 class _ToDenseMkldnn(torch.autograd.Function):
@@ -1973,17 +2024,12 @@ aten.to_dense.default.py_impl(torch._C.DispatchKey.CompositeImplicitAutograd)(
 
 @register_op_impl(aten.to_mkldnn.default)
 def to_mkldnn(
-    fake_mode: FakeTensorMode,
+    fake_mode: FakeTensorMode | CppFakeTensorMode,
     func: OpOverload,
-    a: FakeTensor,
+    a: torch.Tensor,
     dtype: torch.dtype | None = None,
 ) -> object:
-    if not isinstance(a, FakeTensor):  # noqa: ISINSTANCE_FAKE_TENSOR
-        if is_fake_tensor(a):
-            raise NotImplementedError(
-                "The C++ fake tensor fallback does not support mkldnn tensors yet, "
-                f"found in {func.name()}"
-            )
+    if not is_fake_tensor(a):
         return NotImplemented
 
     fake_device = maybe_get_fake_device(a)
@@ -2019,7 +2065,9 @@ def to_mkldnn(
             dtype=out_dtype,
             device="meta",
         )
-    return FakeTensor(fake_mode, out, fake_device, dispatch_keys=_MKLDNN_DISPATCH_KEYS)
+    return fake_mode.fake_tensor_converter.from_meta_and_device(
+        fake_mode, out, fake_device, dispatch_keys=_MKLDNN_DISPATCH_KEYS
+    )
 
 
 # These are for the `torch._foreach_...` ops like `torch._foreach_add`.
@@ -2158,7 +2206,7 @@ def _(
     return new_kwargs["input"]
 
 
-# same with multi_device_op_default, but return the input
+# same with multi_device_op_default, but return out
 @register_op_impl(aten.copy.out)
 @register_op_impl(aten.slice_scatter.out)
 def multi_device_op_out(
@@ -2171,7 +2219,7 @@ def multi_device_op_out(
         func, args=args, kwargs=kwargs, normalize_to_only_use_kwargs=True
     )
 
-    return new_kwargs["input"]
+    return new_kwargs["out"]
 
 
 @register_op_impl(aten.index_put.default)
@@ -2460,7 +2508,7 @@ def _fake_alias(
 def fake_alias(
     fake_mode: FakeTensorMode, func: OpOverload, x: FakeTensor
 ) -> FakeTensor | object:
-    if not isinstance(x, FakeTensor):  # noqa: ISINSTANCE_FAKE_TENSOR
+    if not is_python_fake_tensor(x):
         return NotImplemented
     return _fake_alias(fake_mode, x)
 
@@ -2517,7 +2565,7 @@ def infer_size(
             guard_or_false(sizeA == 1) or guard_or_false(sizeB == 1) or sizeA == sizeB,
             lambda: f"The size of tensor a ({sizeA}) "
             f"must match the size of tensor b ({sizeB}) "
-            f"at non-singleton dimension {i})",
+            f"at non-singleton dimension {i}",
         )
         expandedSizes[i] = sizeB if guard_or_false(sizeA == 1) else sizeA
     return tuple(expandedSizes)
@@ -2530,12 +2578,25 @@ def make_fast_binary_impl(
     def fast_binary_impl(
         mode: FakeTensorMode | CppFakeTensorMode, *args: Any, **kwargs: Any
     ) -> FakeTensorLike:
-        def slow(msg: str) -> FakeTensor:
+        def slow(msg: str) -> FakeTensorLike:
             count_label(f"slow {msg}")
             with mode:
                 return slow_ref(*args, **kwargs)
 
+        # Native dispatch already tries the binary fast path. Its Python
+        # fallback should not repeat the same shape and layout checks.
+        if isinstance(mode, CppFakeTensorMode):
+            return slow("native fast path fallback")
+
         count_label("attempt fast")
+
+        if (
+            type_promotion_kind == ELEMENTWISE_TYPE_PROMOTION_KIND.ALWAYS_BOOL
+            and torch.fx.experimental._config.backed_size_oblivious
+        ):
+            # Workaround for https://github.com/pytorch/pytorch/issues/206411;
+            # remove once infer_size handles backed size-1 broadcasts.
+            return slow("backed size oblivious")
 
         # Fast path (based off of TensorIterator fast path).
         # Unfortunately, there is no way to easily deduplicate
@@ -2709,6 +2770,12 @@ def get_fast_op_impls() -> dict[OpOverload, Callable[..., Any]]:
         make_fast_binary_impl(
             torch._refs.div,
             type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT,
+        )
+    )
+    register_fast_op_impl(torch.ops.aten.ne.Tensor)(
+        make_fast_binary_impl(
+            torch._refs.ne,
+            type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.ALWAYS_BOOL,
         )
     )
     register_fast_op_impl(torch.ops.aten.detach.default)(fast_detach)

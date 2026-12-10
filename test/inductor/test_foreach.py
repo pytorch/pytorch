@@ -1,6 +1,8 @@
 # Owner(s): ["module: inductor"]
 
+import os
 import sys
+import tempfile
 import unittest
 import unittest.mock as mock
 
@@ -777,6 +779,41 @@ class ForeachTests(TestCase):
     @torch._dynamo.config.patch("automatic_dynamic_shapes", False)
     @torch._dynamo.config.patch("assume_static_by_default", False)
     @torch._inductor.config.patch("combo_kernel_foreach_dynamic_shapes", True)
+    @parametrize("cap,expected_kernels", [(4, 3), (16, 1)])
+    def test_dynamic_cat_combo_kernel_cap(self, cap, expected_kernels):
+        def fn(*xs):
+            return torch.cat(xs, dim=1)
+
+        inputs = [torch.rand(8, 4 * (i + 1), device=GPU_TYPE) for i in range(12)]
+        from torch._inductor.codegen.triton_combo_kernel import ComboKernel
+
+        with mock.patch.object(ComboKernel, "MAX_DYNAMIC_SUBKERNELS", cap):
+            self.check_model_gpu(fn, inputs)
+        self.assertEqual(
+            torch._inductor.metrics.generated_kernel_count, expected_kernels
+        )
+
+    def test_combo_kernel_cap_counts_only_dynamic_subkernels(self):
+        from torch._inductor.codegen.triton_combo_kernel import (
+            ComboKernel,
+            PartitionState,
+        )
+
+        state = PartitionState([], [], 0)
+        # Static subkernels never trigger the cap: three dynamic ones are split
+        # 2 + 1 no matter how many static ones sit between them.
+        with mock.patch.object(ComboKernel, "MAX_DYNAMIC_SUBKERNELS", 2):
+            for i, is_dynamic in enumerate(
+                [False, True, False, False, True, True, False]
+            ):
+                ComboKernel._update_partition(state, 1, i, is_dynamic)
+        state.finalize()
+        self.assertEqual(state.partitions, [[0, 1, 2, 3, 4], [5, 6]])
+
+    @requires_gpu
+    @torch._dynamo.config.patch("automatic_dynamic_shapes", False)
+    @torch._dynamo.config.patch("assume_static_by_default", False)
+    @torch._inductor.config.patch("combo_kernel_foreach_dynamic_shapes", True)
     @torch._inductor.config.patch("cpp_wrapper", True)
     def test_enable_dynamic_shapes_cpp_wrapper_cuda(self, op=torch._foreach_add):
         def fn(a0, a1, b0, b1):
@@ -1135,21 +1172,26 @@ class ForeachTests(TestCase):
         def test_foreach_add(a0, a1, a2, b0, b1, b2):
             return torch._foreach_add_([a0, a1, a2], [b0, b1, b2])
 
-        input = torch.ones(10, 10, device=GPU_TYPE)
-        input2 = torch.ones(10, 10, device=GPU_TYPE)
-        inps = [
-            input,
-            input.view(10, 10),
-            input.view(10, 10),
-            input2,
-            input2.view(10, 10),
-            input2.view(10, 10),
-        ]
+        def inputs():
+            a = torch.ones(10, 10, device=GPU_TYPE)
+            b = torch.ones(10, 10, device=GPU_TYPE)
+            return [
+                a,
+                a.view(10, 10),
+                a.view(10, 10),
+                b,
+                b.view(10, 10),
+                b.view(10, 10),
+            ]
 
-        out_eager = test_foreach_add(*inps)
-        out_compiled = torch.compile(test_foreach_add)(*inps)
+        eager_inputs, compiled_inputs = inputs(), inputs()
+        out_eager = test_foreach_add(*eager_inputs)
+        out_compiled = torch.compile(test_foreach_add)(*compiled_inputs)
 
         self.assertEqual(out_eager, out_compiled)
+        self.assertEqual(eager_inputs, compiled_inputs)
+        for output, original in zip(out_compiled, compiled_inputs[:3], strict=True):
+            self.assertTrue(torch._C._is_alias_of(output, original))
         self.assertEqual(torch._inductor.metrics.generated_kernel_count, 4)
 
     @requires_gpu
@@ -1641,6 +1683,60 @@ class ForeachTests(TestCase):
         expected = fn(*args)
         actual = torch.compile(fn)(*args_clone)
         self.assertEqual(actual, expected)
+
+    @decorateIf(
+        unittest.skip("requires CPU compiler"),
+        lambda params: params["device"] == "cpu" and (not HAS_CPU),
+    )
+    @decorateIf(
+        unittest.skip("requires GPU"),
+        lambda params: params["device"] != "cpu" and (not HAS_GPU),
+    )
+    @parametrize("device", ("cpu", GPU_TYPE))
+    @torch._dynamo.config.patch("capture_scalar_outputs", True)
+    def test_foreach_clamp(self, device):
+        @torch.compile(fullgraph=True)
+        def fn(tensors, hi):
+            result = torch._foreach_clamp(tensors, min=0, max=256)
+            promoted = torch._foreach_clamp(tensors[1:], min=300, max=400.0)
+            dyn = torch._foreach_clamp(tensors[:1], min=0.0, max=hi)
+            torch._foreach_clamp_(tensors[:1], max=0.5)
+            return result, promoted, dyn
+
+        x = torch.tensor([-1.0, -0.0, 0.0, 2.0], device=device)
+        y = torch.tensor([0, 1, 255], device=device, dtype=torch.uint8)
+        hi = torch.tensor(1.5, device=device)
+        expected = x.clamp(min=0, max=256)
+        expected_promoted = y.clamp(min=300, max=400.0)
+        expected_dyn = x.clamp(min=0.0, max=1.5)
+        expected_inplace = x.clamp(max=0.5)
+
+        (actual, actual_uint8), (actual_promoted,), (actual_dyn,) = fn([x, y], hi)
+        self.assertEqual(actual, expected)
+        self.assertEqual(actual_uint8, y)
+        self.assertEqual(actual_promoted, expected_promoted)
+        self.assertEqual(actual_dyn, expected_dyn)
+        self.assertEqual(x, expected_inplace)
+
+    @unittest.skipIf(not HAS_CPU, "requires CPU compiler")
+    def test_foreach_clamp_aoti(self):
+        class ClampModule(torch.nn.Module):
+            def __init__(self, upper):
+                super().__init__()
+                self.upper = upper
+
+            def forward(self, x):
+                return torch._foreach_clamp([x], min=0.0, max=self.upper)[0]
+
+        x = torch.tensor([-1.0, 0.5, 2.0])
+        for upper in (1.0, float("inf"), float("nan")):
+            program = torch.export.export(ClampModule(upper), (x,))
+            with tempfile.TemporaryDirectory() as tmpdir:
+                package = torch._inductor.aoti_compile_and_package(
+                    program, package_path=os.path.join(tmpdir, "clamp.pt2")
+                )
+                actual = torch._inductor.aoti_load_package(package)(x)
+            self.assertEqual(actual, x.clamp(min=0.0, max=upper))
 
     @requires_cuda_and_triton
     def test_foreach_pow_int_fallback(self):

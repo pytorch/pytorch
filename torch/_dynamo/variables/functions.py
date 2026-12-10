@@ -46,6 +46,7 @@ from weakref import WeakKeyDictionary
 import torch
 from torch._dynamo.exc import get_stack_above_dynamo
 from torch._guards import Source
+from torch._utils import normalize_path_separator
 from torch.utils._pytree import is_namedtuple_class
 
 from .. import config, graph_break_hints, polyfills, variables
@@ -66,7 +67,7 @@ from ..exc import (
     unimplemented,
     Unsupported,
 )
-from ..guards import GuardBuilder, install_guard
+from ..guards import GuardBuilder, install_guard, strip_local_scope
 from ..source import (
     AttrSource,
     CellContentsSource,
@@ -102,6 +103,7 @@ from .base import (
     NO_SUCH_SUBOBJ,
     readonly_setter,
     store_attr_mutation,
+    unmodeled_get,
     unmodeled_setter,
     ValueMutationNew,
     VariableTracker,
@@ -343,7 +345,16 @@ def _bind_args_with_spec(
                 install_guard(
                     AttrSource(fn_source, "__defaults__").make_guard(
                         GuardBuilder.SEQUENCE_LENGTH
-                    )
+                    ),
+                    recompile_hint=(
+                        "Dynamo used a positional default while tracing this "
+                        "function call. It guards the number of defaults because "
+                        "that count determines which parameter receives each value; "
+                        "a different count could change how the compiled call assigns "
+                        "arguments. Adding a default for an argument this call already "
+                        "supplies can trigger recompilation even if its result stays the "
+                        "same. Pass omitted arguments explicitly to avoid this guard."
+                    ),
                 )
                 guarded_pos_defaults_len = True
             default_source = None
@@ -505,26 +516,6 @@ class BaseUserFunctionVariable(VariableTracker):
         # ref: https://github.com/python/cpython/blob/v3.13.3/Objects/funcobject.c
         return VariableTracker.build(tx, repr(self.as_python_constant()))
 
-    def call_method(
-        self,
-        tx: "InstructionTranslatorBase",
-        name: str,
-        args: list[VariableTracker],
-        kwargs: dict[str, VariableTracker],
-    ) -> VariableTracker:
-        if name in ("__setattr__", "__delattr__"):
-            # Data descriptors from tp_getset/tp_members win over the instance
-            # dict, as in PyObject_GenericSetAttr.
-            value = args[1] if name == "__setattr__" else None
-            if args[0].is_python_constant():
-                entry = self.lookup_tp_getset_member(args[0].as_python_constant())
-                if entry is not None:
-                    out = entry.setter(self, tx, value)
-                    return out if out is not None else ConstantVariable.create(None)
-            dict_method = "__setitem__" if value is not None else "__delitem__"
-            return self.get_dict_vt(tx).call_method(tx, dict_method, list(args), {})
-        return super().call_method(tx, name, list(args), kwargs)
-
     def get_filename(self) -> str:
         return self.get_code().co_filename
 
@@ -597,10 +588,9 @@ class BaseUserFunctionVariable(VariableTracker):
     ) -> VariableTracker:
         # Ignore patch_track_step_called from torch/optim/lr_scheduler.py - it just patches
         # the optimizer.step method and we don't need to trace it
-        if (
-            self.get_name() == "patch_track_step_called"
-            and self.get_filename().endswith("torch/optim/lr_scheduler.py")
-        ):
+        if self.get_name() == "patch_track_step_called" and normalize_path_separator(
+            self.get_filename()
+        ).endswith("torch/optim/lr_scheduler.py"):
             return ConstantVariable.create(None)
         return tx.inline_user_function_return(
             self,
@@ -664,9 +654,6 @@ class UserFunctionVariable(BaseUserFunctionVariable):
     def create_with_source(cls, value: Any, source: Any) -> "UserFunctionVariable":
         install_guard(source.make_guard(GuardBuilder.CLOSURE_MATCH))
         return cls(value, source=source)
-
-    def get_value_for_setattr(self) -> object | None:
-        return self.fn
 
     def __init__(
         self,
@@ -747,15 +734,23 @@ class UserFunctionVariable(BaseUserFunctionVariable):
         return self.fn.__globals__
 
     def should_allow_nested_graph_breaks(self) -> bool:
-        from torch._dynamo.trace_rules import (
-            BUILTIN_INLINE_WHEN_CALLED,
-            is_ngb_suppressed_inline,
-        )
+        trace_rules = torch._dynamo.trace_rules
+        _is_builtin_inline_when_called = trace_rules._is_builtin_inline_when_called
+        BUILTIN_INLINE_WHEN_CALLED = trace_rules.BUILTIN_INLINE_WHEN_CALLED
+        is_ngb_suppressed_module = trace_rules.is_ngb_suppressed_module
 
         filename = self.get_filename()
-        if any(filename.startswith(d) for d in BUILTIN_INLINE_WHEN_CALLED):
+        if _is_builtin_inline_when_called(filename, tuple(BUILTIN_INLINE_WHEN_CALLED)):
             return False
-        if is_ngb_suppressed_inline(filename):
+        if is_ngb_suppressed_module(filename):
+            return False
+        module = self.fn.__module__
+        qualname = self.fn.__qualname__
+        if (
+            type(module) is str
+            and type(qualname) is str
+            and qualname in trace_rules.NGB_SUPPRESS_FUNCTION_NAMES.get(module, ())
+        ):
             return False
         return True
 
@@ -913,6 +908,9 @@ class UserFunctionVariable(BaseUserFunctionVariable):
             getset_set("__module__"),
         ),
         "__closure__": Member(_get_closure, readonly_setter),
+        # func_memberlist marks these READONLY; reads keep the existing path.
+        "__globals__": Member(unmodeled_get, readonly_setter),
+        "__builtins__": Member(unmodeled_get, readonly_setter),
     }
 
     tp_getset = {
@@ -951,14 +949,14 @@ class UserFunctionVariable(BaseUserFunctionVariable):
     def tp_descr_get_impl(
         self,
         tx: "InstructionTranslatorBase",
-        obj: VariableTracker,
+        obj: VariableTracker | None,
         owner: VariableTracker,
     ) -> VariableTracker:
         # Mirrors func_descr_get which calls PyMethod_New to bind
         # the function to an instance, and returns the function itself when
         # there is no instance.
         # https://github.com/python/cpython/blob/3.13/Objects/funcobject.c#L1119
-        if obj.is_constant_none():
+        if obj is None:
             return self
         source = obj.source and AttrSource(obj.source, self.fn.__name__)
         return UserMethodVariable(self, obj, source=source)
@@ -1604,6 +1602,20 @@ class LocalGeneratorObjectVariable(VariableTracker):
         # exits without yielding another value
         return self.gen_send_ex(tx, args[0], False)
 
+    def gen_close_iter(
+        self, tx: "InstructionTranslatorBase", yf: VariableTracker
+    ) -> None:
+        # https://github.com/python/cpython/blob/3.13/Objects/genobject.c (gen_close_iter)
+        # Only call yf.close() if it exists; e.g. tuple_iterator has no close().
+        if isinstance(yf, LocalGeneratorObjectVariable):
+            yf.call_method(tx, "close", [], {})
+            return
+        from .object_protocol import generic_getattr
+
+        meth = generic_getattr(tx, yf, "close", default=None)
+        if meth is not None:
+            meth.call_function(tx, [], {})
+
     def gen_close(
         self,
         tx: "InstructionTranslatorBase",
@@ -1636,7 +1648,7 @@ class LocalGeneratorObjectVariable(VariableTracker):
         if yf:
             with tracer.temporarily_set_frame_state(FrameState.FRAME_EXECUTING):
                 try:
-                    yf.call_method(tx, "close", [], {})
+                    self.gen_close_iter(tx, yf)
                 except ObservedException:
                     err = True
 
@@ -1695,7 +1707,7 @@ class LocalGeneratorObjectVariable(VariableTracker):
             self._setup_exception(tx, arg)
             return self.gen_send_ex(tx, ConstantVariable.create(None), True)
 
-        from torch._dynamo.symbolic_convert import pyerr_given_exception_match
+        from torch._dynamo._exception_stack import pyerr_given_exception_match
 
         arg = args[1] if len(args) > 1 else args[0]
         yf = self.pygen_yf()
@@ -1705,9 +1717,8 @@ class LocalGeneratorObjectVariable(VariableTracker):
             # CPython has an extra flag for handling async generators
             if pyerr_given_exception_match(arg, GeneratorExit):
                 try:
-                    # CPython uses gen_close_iter here
                     with tracer.temporarily_set_frame_state(FrameState.FRAME_EXECUTING):
-                        yf.call_method(tx, "close", [], {})
+                        self.gen_close_iter(tx, yf)
                 except ObservedException:
                     pass
                 return throw_here()
@@ -2080,6 +2091,13 @@ class UserMethodVariable(BaseUserFunctionVariable):  # noqa: RVT001
             return SourcelessBuilder.create_internal_torch_ctx_manager(
                 func
             ).call_function(tx, [self.im_self, *args], kwargs)
+        elif func is torch.cuda.use_mem_pool._recreate_cm:
+            # A function decorated with use_mem_pool: rebuild the context from
+            # the decorator's arguments, as for the `with` form.
+            args_var = self.im_self.tp_getattro_impl(tx, "_args")
+            use_mem_pool = torch.cuda.use_mem_pool
+            ctx = SourcelessBuilder.create_internal_torch_ctx_manager(use_mem_pool)
+            return ctx.call_function(tx, args_var.unpack_var_sequence(tx), {})
         if self.is_constant:
             fn = getattr(self.im_self.value, func.__name__)  # type: ignore[attr-defined]
             return invoke_and_store_as_constant(tx, fn, self.get_name(), args, kwargs)
@@ -2113,6 +2131,17 @@ class UserMethodVariable(BaseUserFunctionVariable):  # noqa: RVT001
             )
             if reconstructed is not None:
                 return reconstructed
+        if isinstance(self.im_func, FunctionWrapperVariable):
+            # E.g. a classmethod over a torch.compile-wrapped function: binding
+            # it puts the wrapper here, and the inlining below needs has_self,
+            # which FunctionWrapperVariable does not implement. Graph break
+            # instead of failing inside Dynamo.
+            unimplemented(
+                gb_type="Call to a wrapped bound method",
+                context=f"{self.im_func}",
+                explanation="Dynamo does not support calling this wrapped bound method.",
+                hints=[*graph_break_hints.SUPPORTABLE],
+            )
         # method_call calls im_func with im_self prepended. Inline this VT
         # rather than im_func so a nested graph break resumes the bound method;
         # self_args() supplies im_self.
@@ -2122,7 +2151,7 @@ class UserMethodVariable(BaseUserFunctionVariable):  # noqa: RVT001
     def tp_descr_get_impl(
         self,
         tx: "InstructionTranslatorBase",
-        obj: VariableTracker,
+        obj: VariableTracker | None,
         owner: VariableTracker,
     ) -> VariableTracker:
         # method_descr_get: a bound method does not re-bind. Only reached where
@@ -2461,6 +2490,9 @@ class NestedUserFunctionVariable(BaseUserFunctionVariable):
             getset_set("__module__"),
         ),
         "__closure__": Member(_get_closure, readonly_setter),
+        # func_memberlist marks these READONLY; reads keep the existing path.
+        "__globals__": Member(unmodeled_get, readonly_setter),
+        "__builtins__": Member(unmodeled_get, readonly_setter),
     }
 
     tp_getset = {
@@ -2635,13 +2667,12 @@ class NestedUserFunctionVariable(BaseUserFunctionVariable):
                 cells.append(cell)
             closure_cells = tuple(cells)
 
+        code = self.code.as_python_constant()
+        # MAKE_FUNCTION takes __name__ from co_name; fn_name is the qualname.
         func = types.FunctionType(
-            self.code.as_python_constant(),
-            self.f_globals,
-            self.fn_name.as_python_constant(),
-            argdefs=None,
-            closure=closure_cells,
+            code, self.f_globals, code.co_name, argdefs=None, closure=closure_cells
         )
+        func.__qualname__ = self.fn_name.as_python_constant()
         if self.defaults:
             func.__defaults__ = self.defaults.as_python_constant()
         if self.kwdefaults:
@@ -2847,12 +2878,6 @@ class SkipFunctionVariable(VariableTracker):
         self.value = value
         self.reason = reason
 
-    def get_value_for_setattr(self) -> object | None:
-        mod = getattr(self.value, "__module__", None) or ""
-        if mod == "torch" or mod.startswith(("torch.", "torch_")):
-            return None
-        return self.value
-
     def as_python_constant(self) -> Any:
         return self.value
 
@@ -2884,7 +2909,13 @@ class SkipFunctionVariable(VariableTracker):
         source = self.get_source()
         if source is not None:
             install_guard(
-                source.make_guard(functools.partial(GuardBuilder.HASATTR, attr=name))
+                source.make_guard(functools.partial(GuardBuilder.HASATTR, attr=name)),
+                recompile_hint=(
+                    f"Dynamo traced a lookup for attribute {name!r} on function "
+                    f"{self.value.__qualname__!r} while that attribute was missing. "
+                    "The compiled trace assumes this attribute remains absent; "
+                    "adding it could change the lookup's result."
+                ),
             )
         msg = f"'{type(self.value).__name__}' object has no attribute '{name}'"
         raise_observed_exception(
@@ -2929,7 +2960,16 @@ class SkipFunctionVariable(VariableTracker):
             if not hasattr(value, "__self__") or isinstance(
                 value.__self__, types.ModuleType
             ):
-                install_guard(source.make_guard(GuardBuilder.BUILTIN_MATCH))
+                install_guard(
+                    source.make_guard(GuardBuilder.BUILTIN_MATCH),
+                    recompile_hint=(
+                        f"Dynamo recognized {source.name} as a C built-in function "
+                        "and did not trace inside it. It guards that "
+                        f"{source.name} still refers to the same function. Replacing it "
+                        "can trigger recompilation even when the call's result "
+                        "is ignored."
+                    ),
+                )
         elif not is_wrapper_or_member_descriptor(value):
             # These descriptors are not guaranteed to return the same object on
             # attribute lookup. They are unlikely to be changed, so we can skip
@@ -3288,7 +3328,16 @@ class _WrappedSkipFunctionMethodDescriptorCommonVariable(ContextWrappedFunctionM
         source = self.get_source()
         if source is not None:
             install_guard(
-                source.make_guard(functools.partial(GuardBuilder.HASATTR, attr=name))
+                source.make_guard(functools.partial(GuardBuilder.HASATTR, attr=name)),
+                recompile_hint=(
+                    f"Dynamo traced a missing {name!r} attribute on a wrapper "
+                    f"around {self.value.__qualname__}. When a context decorator "
+                    "such as torch.no_grad() creates a wrapper, it can copy "
+                    "attributes from the callable being wrapped. Dynamo checks "
+                    "that the callable lacks this attribute because adding it "
+                    "could make the next wrapper expose it. This recompiles "
+                    "even if the wrapper is never called."
+                ),
             )
         msg = f"'{self.python_type_name()}' object has no attribute '{name}'"
         raise_observed_exception(
@@ -4013,6 +4062,8 @@ class FunctoolsPartialVariable(VariableTracker):
 
     _nonvar_fields = {
         "original_cache_hash",
+        "flattenable",
+        "dict_state_source",
         *VariableTracker._nonvar_fields,
     }
 
@@ -4022,6 +4073,12 @@ class FunctoolsPartialVariable(VariableTracker):
         args: list[VariableTracker],
         keywords: dict[str, VariableTracker],
         original_cache_hash: Any = None,
+        flattenable: bool = False,
+        dict_state_source: Source | None = None,
+        native_fields: tuple[
+            VariableTracker, list[VariableTracker], dict[str, VariableTracker]
+        ]
+        | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -4034,6 +4091,15 @@ class FunctoolsPartialVariable(VariableTracker):
         self.keywords = keywords
         # Store cache_hash from the original partial for SAC context_fn caching
         self.original_cache_hash = original_cache_hash
+        # Whether functools.partial(self, ...) unwraps self, as CPython's
+        # partial_new does for a partial whose instance dict was never created.
+        # Callers opt in only when they know the dict is unset.
+        self.flattenable = flattenable
+        # For a partial built from a real object, the source of its dict state
+        # (None while unset), which flattenable was computed from.
+        self.dict_state_source = dict_state_source
+        # Public member projections can differ from the fields partial_new merges.
+        self.native_fields = native_fields
 
     def python_type(self) -> type:
         return functools.partial
@@ -4070,6 +4136,13 @@ class FunctoolsPartialVariable(VariableTracker):
         self, tx: "InstructionTranslatorBase", name: str
     ) -> ConstantVariable:
         # functools.partial uses slots, so attributes are constant
+        if name == "__dict__":
+            unimplemented(
+                gb_type="functools.partial instance dictionary",
+                context="partial.__dict__",
+                explanation="Accessing functools.partial.__dict__ can create the instance dictionary, which torch.compile cannot replay.",
+                hints=[*graph_break_hints.SUPPORTABLE],
+            )
         return VariableTracker.build(tx, hasattr(functools.partial(identity), name))
 
     # func / args / keywords are read-only members on partial objects.
@@ -4095,6 +4168,13 @@ class FunctoolsPartialVariable(VariableTracker):
     def tp_getattro_impl(
         self, tx: "InstructionTranslatorBase", name: str
     ) -> VariableTracker:
+        if name == "__dict__":
+            unimplemented(
+                gb_type="functools.partial instance dictionary",
+                context="partial.__dict__",
+                explanation="Accessing functools.partial.__dict__ can create the instance dictionary, which torch.compile cannot replay.",
+                hints=[*graph_break_hints.SUPPORTABLE],
+            )
         try:
             return super().tp_getattro_impl(tx, name)
         except NotImplementedError:
@@ -4145,9 +4225,6 @@ class PolyfilledFunctionVariable(VariableTracker):
         install_guard(source.make_guard(GuardBuilder.CLOSURE_MATCH))
 
         return cls(value, source=source)
-
-    def get_value_for_setattr(self) -> object | None:
-        return self.fn
 
     def __init__(self, fn: _F, **kwargs: Any) -> None:
         super().__init__(**kwargs)
@@ -4877,7 +4954,16 @@ class CreateTMADescriptorStableVariable(VariableTracker):
                 default_source = DefaultsSource(factory_source, name, is_kw=True)
             else:
                 default_source = DefaultsSource(factory_source, default_index)
-            install_guard(default_source.make_guard(GuardBuilder.CONSTANT_MATCH))
+            install_guard(
+                default_source.make_guard(GuardBuilder.CONSTANT_MATCH),
+                recompile_hint=(
+                    f"Dynamo traced {descriptor_module}.{descriptor_class}.from_tensor "
+                    f"with {name!r} equal to its default. The compiled descriptor is "
+                    "reconstructed by calling from_tensor with only the tensor and "
+                    "block shape, so that default must stay the same. Changing it  "
+                    f"recompiles even when this call explicitly supplies {name!r}."
+                ),
+            )
         return TMADescriptorStableVariable(  # noqa: RVT001
             tensor=cast("TensorVariable", tensor),
             block_shape=cast("ListVariable", block_shape),
@@ -4912,9 +4998,17 @@ class PyTreeGetNodeTypeFunctionVariable(UserFunctionVariable):
                 tx, f"pytree_get_node_type requires exactly 1 argument, got {len(args)}"
             )
         type_source = None
-        if args[0].source:
-            install_guard(args[0].source.make_guard(GuardBuilder.TYPE_MATCH))
-            type_source = TypeSource(args[0].source)
+        if arg_source := args[0].source:
+            install_guard(
+                arg_source.make_guard(GuardBuilder.TYPE_MATCH),
+                recompile_hint=(
+                    f"Dynamo resolved the type of {strip_local_scope(arg_source.name)!r} "
+                    "while tracing torch.utils._pytree._get_node_type. The traced "
+                    "code may depend on that type, so changing it requires "
+                    "recompilation."
+                ),
+            )
+            type_source = TypeSource(arg_source)
         python_type = args[0].python_type()
         if is_namedtuple_class(python_type):
             collections_source = ImportSource("collections")

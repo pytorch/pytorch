@@ -12,7 +12,7 @@ import torch.backends.cudnn as cudnn
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.testing import make_tensor
-from torch.testing._internal.common_cuda import tf32_on_and_off
+from torch.testing._internal.common_cuda import ROCM_VERSION, tf32_on_and_off
 from torch.testing._internal.common_device_type import (
     disablecuDNN,
     disableMkldnn,
@@ -20,6 +20,7 @@ from torch.testing._internal.common_device_type import (
     dtypesIfCUDA,
     dtypesIfMPS,
     dtypesIfXPU,
+    expectedFailureHPU,
     expectedFailureMeta,
     expectedFailureMPS,
     expectedFailureXPU,
@@ -1577,7 +1578,7 @@ class TestConvolutionNNDevice(NNTestCase):
             output2.backward(grad_output[:, offset:].contiguous())
             is_cuda_sm86 = device.startswith(
                 "cuda"
-            ) and torch.cuda.get_device_capability(0) == (8, 6)
+            ) and torch.cuda.get_device_capability(device) == (8, 6)
             atol, rtol = (
                 (3e-4, 3e-2)
                 if dtype == torch.float32 and is_cuda_sm86
@@ -1736,7 +1737,11 @@ class TestConvolutionNNDevice(NNTestCase):
         # ConvB propagation shouldn't return any of gradient
         test_conv_backward_output_mask([False, False, False])
 
-    def test_conv_double_backward_no_bias(self):
+    @skipMPS
+    @torch.backends.cudnn.flags(enabled=True, deterministic=True, benchmark=False)
+    @torch.backends.mkldnn.flags(enabled=True, deterministic=True)
+    @torch.backends.miopen.flags(immediate=True)
+    def test_conv_double_backward_no_bias(self, device):
         kern = 3
         stride = 2
         chan_in, chan_out = 2, 4
@@ -1745,7 +1750,7 @@ class TestConvolutionNNDevice(NNTestCase):
         padding = 1
         dilation = 1
         no_weight = False
-        use_bias = True
+        use_bias = False
         result = self.run_conv_double_back_test(
             kern,
             stride,
@@ -1756,6 +1761,7 @@ class TestConvolutionNNDevice(NNTestCase):
             inp_size,
             dilation,
             no_weight,
+            device=device,
             use_bias=use_bias,
         )
         self.assertTrue(
@@ -1779,7 +1785,11 @@ class TestConvolutionNNDevice(NNTestCase):
             + str(dilation),
         )
 
-    def test_conv_double_backward_groups(self):
+    @skipMPS
+    @torch.backends.cudnn.flags(enabled=True, deterministic=True, benchmark=False)
+    @torch.backends.mkldnn.flags(enabled=True, deterministic=True)
+    @torch.backends.miopen.flags(immediate=True)
+    def test_conv_double_backward_groups(self, device):
         kern = 3
         stride = 1
         padding = 2
@@ -1800,6 +1810,7 @@ class TestConvolutionNNDevice(NNTestCase):
             dilation,
             no_weight,
             groups=groups,
+            device=device,
         )
         self.assertTrue(
             result,
@@ -1824,7 +1835,11 @@ class TestConvolutionNNDevice(NNTestCase):
             + str(groups),
         )
 
-    def test_conv_double_backward_stride(self):
+    @skipMPS
+    @torch.backends.cudnn.flags(enabled=True, deterministic=True, benchmark=False)
+    @torch.backends.mkldnn.flags(enabled=True, deterministic=True)
+    @torch.backends.miopen.flags(immediate=True)
+    def test_conv_double_backward_stride(self, device):
         batch_size = 2
 
         # Cannot provide ggW when stride is > 1
@@ -1843,6 +1858,7 @@ class TestConvolutionNNDevice(NNTestCase):
                     inp_size,
                     dilation,
                     no_weight,
+                    device=device,
                 )
 
     @dtypes(torch.float, torch.cfloat)
@@ -2100,6 +2116,12 @@ class TestConvolutionNNDevice(NNTestCase):
         self.assertEqual(gx_expect, gx_actual)
         self.assertEqual(gy_expect, gy_actual)
 
+    @parametrize_test("fn", ["conv2d", "conv_transpose2d"])
+    def test_conv2d_batch_above_uint16(self, device, fn):
+        x = torch.randint(-2, 3, (2**16 + 1, 16, 3, 3), device=device).float()
+        w = torch.randint(-2, 3, (16, 16, 3, 3), device=device).float()
+        self.assertEqual(getattr(F, fn)(x, w), getattr(F, fn)(x.cpu(), w.cpu()))
+
     @dtypes(torch.float, torch.half, torch.bfloat16)
     @parametrize_test(
         "stride,dilation,groups", [(1, 3, 2), (2, 1, 1), (3, 2, 2), (1, 2, 16)]
@@ -2112,6 +2134,21 @@ class TestConvolutionNNDevice(NNTestCase):
         args = (stride, 2, dilation, groups)
         expected = F.conv1d(x.cpu().double(), w.cpu().double(), b.cpu().double(), *args)
         self.assertEqual(F.conv1d(x, w, b, *args), expected, exact_dtype=False)
+
+    @parametrize_test("dim", [1, 2, 3])
+    def test_conv_weight_grad_large_batch(self, device, dim):
+        # batch >= 2**16 gave a wrong weight grad on MPS (#96225); integer inputs keep the grad exact
+        conv = getattr(F, f"conv{dim}d")
+        x = torch.randint(-2, 3, (2**16 + 1, 2, *[4] * dim), device=device).float()
+        w = torch.randint(-2, 3, (3, 2, *[3] * dim), device=device).float()
+        w.requires_grad_()
+        out = conv(x, w)
+        grad = torch.randint_like(out, -2, 3)
+        (grad_w,) = torch.autograd.grad(out, w, grad)
+        w_ref = w.detach().cpu().double().requires_grad_()
+        out_ref = conv(x.cpu().double(), w_ref)
+        (expected,) = torch.autograd.grad(out_ref, w_ref, grad.cpu().double())
+        self.assertEqual(grad_w, expected, exact_dtype=False)
 
     @unittest.skipIf(not TEST_SCIPY, "Scipy required for the test.")
     @dtypes(torch.float, torch.cfloat)
@@ -2232,9 +2269,10 @@ class TestConvolutionNNDevice(NNTestCase):
             if mode == "same":
                 actual = actual[:5, :5, :10]
 
-            if torch.cuda.is_tf32_supported() and (
-                dtype == torch.float or dtype == torch.complex64
-            ):
+            is_tf32_supported = (
+                torch.device(device).type == "cuda" and torch.cuda.is_tf32_supported()
+            )
+            if is_tf32_supported and (dtype == torch.float or dtype == torch.complex64):
                 self.assertEqual(actual, expected, atol=0.05, rtol=0.05)
             else:
                 self.assertEqual(actual, expected, rtol=2e-5, atol=5e-6)
@@ -3294,11 +3332,15 @@ class TestConvolutionNNDevice(NNTestCase):
             .item()
         )
         if self.device_type != "cpu":
-            # Accelerator backends may use algorithms such as FFT that don't guarantee a diff of 0
-            self.assertEqual(maxdiff0, 0, atol=2e-3, rtol=1e-5)
-            self.assertEqual(maxdiff1, 0, atol=2e-3, rtol=1e-5)
-            self.assertEqual(maxdiff2, 0, atol=2e-3, rtol=1e-5)
-            self.assertEqual(maxdiff3, 0, atol=2e-3, rtol=1e-5)
+            # Accelerator backends may use algorithms such as FFT that don't guarantee a diff of 0.
+            # MIOpen runs the full call as batch-256 problems and each slice as a batch-1024
+            # problem, picks a solver per shape, and its solvers differ by up to 3 fp16 ulp here
+            # (round-toward-zero asm iGEMM, Winograd approximation error).
+            atol = 2e-2 if TEST_WITH_ROCM else 2e-3
+            self.assertEqual(maxdiff0, 0, atol=atol, rtol=1e-5)
+            self.assertEqual(maxdiff1, 0, atol=atol, rtol=1e-5)
+            self.assertEqual(maxdiff2, 0, atol=atol, rtol=1e-5)
+            self.assertEqual(maxdiff3, 0, atol=atol, rtol=1e-5)
         else:
             self.assertEqual(maxdiff0, 0)
             self.assertEqual(maxdiff1, 0)
@@ -3340,6 +3382,18 @@ class TestConvolutionNNDevice(NNTestCase):
         grad1 = grad1 * scale
         grad2 = grad2 * scale
         self.assertEqual(grad1, grad2, atol=5e-2, rtol=5e-3)
+
+    @skipCUDAIfNoCudnn
+    @parametrize_test("kh,kw", [(64, 1), (63, 1), (31, 31)])
+    @parametrize_test("channels", [3, 8])
+    @parametrize_test("layout", [torch.contiguous_format, torch.channels_last])
+    def test_conv2d_depthwise_large_filter(self, device, kh, kw, channels, layout):
+        x = torch.randint(-2, 3, (32, channels, kh + 3, kw + 31), device=device)
+        x = x.float().contiguous(memory_format=layout)
+        w = torch.randint(-2, 3, (channels, 1, kh, kw), device=device).float()
+        out = F.conv2d(x, w, groups=channels)
+        self.assertEqual(out, F.conv2d(x.cpu(), w.cpu(), groups=channels))
+        self.assertTrue(out.is_contiguous(memory_format=layout))
 
     @onlyAccelerator
     @largeTensorTest("20GB", "cpu")
@@ -3786,10 +3840,10 @@ class TestConvolutionNNDevice(NNTestCase):
                 )
 
     # Only CPU and CUDA dispatch; xfail others so new backends XPASS and enable.
+    @expectedFailureHPU
     @expectedFailureMeta
     @expectedFailureXPU
     @expectedFailureMPS
-    @onlyNativeDeviceTypes
     def test_slow_conv_dilated2d_unbatched(self, device):
         # Direct op call to guarantee the slow path.
         input = torch.randn(2, 5, 5, dtype=torch.double, device=device)
@@ -3806,10 +3860,10 @@ class TestConvolutionNNDevice(NNTestCase):
         )
 
     # Only CPU and CUDA dispatch; xfail others so new backends XPASS and enable.
+    @expectedFailureHPU
     @expectedFailureMeta
     @expectedFailureXPU
     @expectedFailureMPS
-    @onlyNativeDeviceTypes
     def test_slow_conv_dilated3d_unbatched(self, device):
         # Direct op call to guarantee the slow path.
         input = torch.randn(2, 5, 5, 5, dtype=torch.double, device=device)
@@ -3889,7 +3943,11 @@ class TestConvolutionNNDevice(NNTestCase):
         x = x.contiguous(memory_format=torch.contiguous_format)
         out_c = conv(x, weight)
         self.assertTrue(out_c.is_contiguous(memory_format=torch.contiguous_format))
-        self.assertEqual(out_c, out_nhwc)
+        # On ROCm the two layouts can run different MIOpen algorithms (e.g.
+        # Winograd for one and implicit GEMM for the other), so their fp32
+        # results differ by more than the default tolerance.
+        atol, rtol = (5e-5, 1e-5) if TEST_WITH_ROCM else (None, None)
+        self.assertEqual(out_c, out_nhwc, atol=atol, rtol=rtol)
         self.assertEqual(weight.stride(), weight_stride)
 
     @skipCUDAIfNoCudnn
@@ -4368,6 +4426,121 @@ class TestConvolutionNNCUDA(NNTestCase):
     _do_cuda_memory_leak_check = True
     _do_cuda_non_default_stream = True
 
+    @skipCUDAIfNoCudnn
+    @skipCUDAIfRocm
+    @parametrize_test("benchmark", [False, True])
+    def test_cudnn_convolution_out_strided_cache(self, device, benchmark):
+        # Keep heuristic and benchmark runs on separate cache keys.
+        input = torch.randn(2 + benchmark, 2, 5, 5, 5, device=device)
+        weight = torch.randn(3, 2, 2, 2, 2, device=device)
+        expected = F.conv3d(input.cpu(), weight.cpu())
+        args = (input, weight, [0] * 3, [1] * 3, [1] * 3, 1, benchmark, False, False)
+        # Warm a contiguous-output entry before using the same shape with strides.
+        self.assertEqual(torch.ops.aten.cudnn_convolution.default(*args), expected)
+        output = torch.empty(2 + benchmark, 3, 8, 8, 8, device=device)
+        output = output[:, :, ::2, ::2, ::2]
+        torch.ops.aten.cudnn_convolution.out(*args, out=output)
+        self.assertEqual(output, expected)
+
+    @skipCUDAIfNoCudnn
+    @skipCUDAIfRocm
+    @parametrize_test("batch", [0, 1, 3])
+    @parametrize_test("fmt", [torch.contiguous_format, torch.channels_last_3d])
+    def test_cudnn_convolution_out_wrong_size(self, device, batch, fmt):
+        input = torch.randn(2, 2, 5, 5, 5, device=device)
+        weight = torch.randn(3, 2, 2, 2, 2, device=device)
+        input = input.contiguous(memory_format=fmt)
+        weight = weight.contiguous(memory_format=fmt)
+        args = (input, weight, [0] * 3, [1] * 3, [1] * 3, 1, False, False, False)
+        torch.ops.aten.cudnn_convolution.default(*args)
+        output = torch.empty(batch, 3, 4, 4, 4, device=device, memory_format=fmt)
+        with self.assertRaisesRegex(RuntimeError, "Expected.*size"):
+            torch.ops.aten.cudnn_convolution.out(*args, out=output)
+
+    @skipCUDAIfNoCudnn
+    @skipCUDAIfRocm
+    @parametrize_test("batch", [0, 2])
+    @parametrize_test("out_dtype", [torch.half, torch.double])
+    @parametrize_test("warm", [False, True])
+    def test_cudnn_convolution_out_wrong_dtype(self, device, batch, out_dtype, warm):
+        input = torch.randn(batch, 2, 5, 5, 5, device=device, dtype=torch.float)
+        weight = torch.randn(3, 2, 2, 2, 2, device=device, dtype=torch.float)
+        args = (input, weight, [0] * 3, [1] * 3, [1] * 3, 1, False, False, False)
+        if warm:
+            torch.ops.aten.cudnn_convolution.default(*args)
+        shape = (batch, 3, 4, 4, 4)
+        numel = math.prod(shape)
+        # Extra storage makes a cached float32 write safe if validation regresses.
+        storage = torch.empty(2 * numel, device=device, dtype=out_dtype)
+        output = storage[:numel].view(shape)
+        with self.assertRaisesRegex(RuntimeError, "to have the same type"):
+            torch.ops.aten.cudnn_convolution.out(*args, out=output)
+
+    @skipCUDAIfNoCudnn
+    @skipCUDAIfRocm
+    @parametrize_test("add", [False, True])
+    def test_cudnn_convolution_relu_invalid_rank(self, device, add):
+        input = torch.randn((2,) * 6, device=device)
+        weight = torch.randn((2,) * 6, device=device)
+        args = ([1] * 4, [0] * 4, [1] * 4, 1)
+        with self.assertRaisesRegex(RuntimeError, "Expected 3 to 5 dimensions"):
+            if add:
+                torch.ops.aten.cudnn_convolution_add_relu(
+                    input, weight, input, None, None, *args
+                )
+            else:
+                torch.ops.aten.cudnn_convolution_relu(input, weight, None, *args)
+
+    @skipCUDAIfNoCudnn
+    @skipCUDAIfRocm
+    def test_cudnn_convolution_out_double_channels_last(self, device):
+        input = torch.randn(1, 2, 3, 3, 3, device=device, dtype=torch.double)
+        weight = torch.randn(2, 2, 2, 2, 2, device=device, dtype=torch.double)
+        expected = F.conv3d(input.cpu(), weight.cpu())
+        output = torch.empty_like(
+            expected, device=device, memory_format=torch.channels_last_3d
+        )
+        args = (input, weight, [0] * 3, [1] * 3, [1] * 3, 1, False, False, False)
+        # Double forces Contiguous format for both calls, so only output strides
+        # distinguish the channels-last output from this warmed contiguous plan.
+        self.assertEqual(torch.ops.aten.cudnn_convolution.default(*args), expected)
+        torch.ops.aten.cudnn_convolution.out(*args, out=output)
+        self.assertEqual(output, expected)
+
+    @skipCUDAIfNoCudnn
+    @skipCUDAIfRocm
+    @parametrize_test("dim", [2, 3])
+    @parametrize_test("kernel_size", [1, 2])
+    @parametrize_test("benchmark", [False, True])
+    @parametrize_test("channels_last_first", [False, True])
+    def test_cudnn_conv_transpose_memory_format_cache(
+        self, device, dim, kernel_size, benchmark, channels_last_first
+    ):
+        conv = F.conv_transpose2d if dim == 2 else F.conv_transpose3d
+        memory_format = torch.channels_last if dim == 2 else torch.channels_last_3d
+        # Keep each layout order and benchmark setting on a separate cache key.
+        batch = 1 + 2 * benchmark + channels_last_first
+        input = torch.randn((batch, 2) + (2,) * dim, device=device)
+        # Exercise ambiguous singleton layouts in transpose forward/backward.
+        shape = (2, 1) + (kernel_size,) * dim
+        weight = torch.randn(shape, device=device, requires_grad=True)
+        grad_output = torch.randn((batch, 1) + (3 - kernel_size,) * dim, device=device)
+        padding = kernel_size - 1
+        ref_weight = weight.detach().cpu().requires_grad_()
+        expected = conv(input.cpu(), ref_weight, padding=padding)
+        (expected_grad,) = torch.autograd.grad(expected, ref_weight, grad_output.cpu())
+
+        formats = [torch.contiguous_format, memory_format]
+        if channels_last_first:
+            formats.reverse()
+        with cudnn.flags(enabled=True, benchmark=benchmark, allow_tf32=False):
+            for fmt in formats:
+                formatted_input = input.contiguous(memory_format=fmt)
+                output = conv(formatted_input, weight, padding=padding)
+                (grad_weight,) = torch.autograd.grad(output, weight, grad_output)
+                self.assertEqual(output, expected)
+                self.assertEqual(grad_weight, expected_grad)
+
     @onlyCUDA
     @skipCUDAIfNoCudnn
     @skipCUDAIfRocm
@@ -4618,11 +4791,22 @@ class TestConvolutionNNCUDA(NNTestCase):
             else:
                 self.assertEqual(F.relu(conv2d_out + alpha * z), cudnn_out)
 
-    @skipCUDAIfRocm
     @largeTensorTest("48GB", "cuda")
     @serialTest()
     @dtypes(*(torch.half, torch.bfloat16))
     def test_conv3d_cudnn_broken(self, device, dtype):
+        if TEST_WITH_ROCM:
+            props = torch.cuda.get_device_properties(device)
+            # Partitioned (DPX/CPX) gfx950 (a full gfx950 has 256 CUs) has no
+            # hipBLASLt kernels for this GEMM before ROCm 10.3.
+            if (
+                "gfx950" in props.gcnArchName
+                and props.multi_processor_count < 256
+                and ROCM_VERSION < (10, 3)
+            ):
+                self.skipTest(
+                    "no hipBLASLt kernels on partitioned gfx950 with ROCm < 10.3 (#168696)"
+                )
         x = torch.rand(1, 16, 124, 1282, 722, dtype=dtype, device=device)
         m = torch.nn.Conv3d(
             16,
@@ -4637,7 +4821,13 @@ class TestConvolutionNNCUDA(NNTestCase):
         with torch.backends.cudnn.flags(enabled=False):
             yref = m(x)
         y = m(x)
-        self.assertEqual(yref, y)
+        if TEST_WITH_ROCM and dtype == torch.bfloat16:
+            # On gfx90a hipBLASLt does not support this bf16 GEMM, so the
+            # cudnn-disabled reference uses a less accurate fallback: against fp32
+            # it is off by up to 0.016, MIOpen's implicit-GEMM solver by 0.004.
+            self.assertEqual(yref, y, atol=0.03, rtol=0.016)
+        else:
+            self.assertEqual(yref, y)
 
     @skipCUDAIfNoMiopen
     @dtypes(torch.float, torch.half, torch.bfloat16)

@@ -15,6 +15,7 @@ from torch._dynamo.testing import AotEagerAndRecordGraphs
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
+    skipIfCppFakeTensor,
 )
 from torch.testing._internal.triton_utils import HAS_GPU, requires_gpu
 from torch.testing._internal.two_tensor import TwoTensor
@@ -227,6 +228,18 @@ class ContextMarkAndSave(torch.autograd.Function):
         return grad_output
 
 
+class InplaceDouble(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        ctx.mark_dirty(x)
+        x.mul_(2)
+        return x
+
+    @staticmethod
+    def backward(ctx, grad):
+        return grad * 2
+
+
 class ModuleWithGradFunc(torch.nn.Module):
     def __init__(self, func):
         super().__init__()
@@ -375,31 +388,63 @@ class AutogradFunctionTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(opt_fn(x), x + 1)
         self.assertEqual(cnt.frame_count, 2)
 
-    def test_apply_guards_setup_context_identity(self):
+    @parametrize(
+        "overridden,expected_call",
+        (
+            (False, "uses the inherited setup_context"),
+            (True, "uses a custom setup_context"),
+        ),
+    )
+    @parametrize("grad_enabled", (False, True))
+    def test_apply_guards_setup_context_identity(
+        self, overridden, expected_call, grad_enabled
+    ):
         class Function(torch.autograd.Function):
             @staticmethod
-            def forward(ctx, x):
-                return x + 1
+            def forward(ctx_or_x, x=None):
+                return (ctx_or_x if x is None else x) + 1
 
             @staticmethod
             def backward(ctx, grad_output):
                 return grad_output
 
+        if overridden:
+
+            def setup_context(ctx, inputs, output):
+                pass
+
+            Function.setup_context = staticmethod(setup_context)
+
         def fn(x):
             return Function.apply(x)
 
         x = torch.randn(2, requires_grad=True)
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        self.assertEqual(opt_fn(x), x + 1)
+        failures = []
+        opt_fn = torch._dynamo.optimize(
+            "eager",
+            nopython=True,
+            guard_fail_fn=lambda failure: failures.append(failure.reason),
+        )(fn)
+        with torch.set_grad_enabled(grad_enabled):
+            self.assertEqual(opt_fn(x), x + 1)
 
-        inherited = torch.autograd.Function.setup_context
-        replacement = types.FunctionType(inherited.__code__, inherited.__globals__)
-        Function.setup_context = staticmethod(replacement)
-        with torch._dynamo.config.patch(error_on_recompile=True):
-            with self.assertRaisesRegex(
-                torch._dynamo.exc.RecompileError, "setup_context"
-            ):
-                opt_fn(x)
+            original = Function.setup_context
+            replacement = types.FunctionType(original.__code__, original.__globals__)
+            Function.setup_context = staticmethod(replacement)
+            with torch._dynamo.config.patch(error_on_recompile=True):
+                with self.assertRaisesRegex(
+                    torch._dynamo.exc.RecompileError, "setup_context"
+                ):
+                    opt_fn(x)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("___check_obj_id(Function.setup_context", failures[0])
+        self.assertIn(
+            "(HINT: This torch.autograd.Function.apply call",
+            failures[0],
+        )
+        self.assertIn("torch.autograd.function.FunctionCtx", failures[0])
+        self.assertIn(expected_call, failures[0])
+        self.assertIn("torch.no_grad()", failures[0])
 
     def test_apply_override_not_routed_to_autograd_function(self):
         class Function(torch.autograd.Function):
@@ -1148,6 +1193,74 @@ class AutogradFunctionTests(torch._dynamo.test_case.TestCase):
             RuntimeError, "a view of a leaf Variable that requires grad"
         ):
             torch.compile(fn, backend="eager", fullgraph=True)(x)
+
+    # apply() inlines forward() when grad mode is off or no input requires grad.
+    @parametrize("backend", ("eager", "aot_eager", "inductor"))
+    @parametrize("grad_mode", ("no_grad", "inference_mode", "enable_grad"))
+    def test_mark_dirty_without_grad(self, backend, grad_mode):
+        def fn(x, weight):
+            for _ in range(3):
+                x = InplaceDouble.apply(x)
+            # fairscale's RowParallelLinear all_reduces its linear output in place.
+            return x, InplaceDouble.apply(torch.nn.functional.linear(x, weight))
+
+        x, weight = torch.randn(4), torch.randn(3, 4)
+        cnt = torch._dynamo.testing.CompileCounterWithBackend(backend)
+        opt_fn = torch.compile(fn, backend=cnt, fullgraph=True)
+        with getattr(torch, grad_mode)():
+            ref = fn(x.clone(), weight)
+            res = opt_fn(x, weight)
+        self.assertEqual(res, ref)
+        self.assertIs(res[0], x)
+        self.assertEqual(cnt.frame_count, 1)
+
+    @parametrize("backend", ("eager", "aot_eager", "inductor"))
+    def test_mark_dirty_without_grad_parameter(self, backend):
+        def fn(param):
+            with torch.no_grad():
+                InplaceDouble.apply(param)
+
+        param = torch.nn.Parameter(torch.ones(4))
+        cnt = torch._dynamo.testing.CompileCounterWithBackend(backend)
+        torch.compile(fn, backend=cnt, fullgraph=True)(param)
+        self.assertEqual(param, torch.full((4,), 2.0))
+        self.assertEqual(cnt.frame_count, 1)
+
+    def test_mark_dirty_without_grad_export(self):
+        class Mod(torch.nn.Module):
+            def forward(self, x):
+                return InplaceDouble.apply(x.sin())
+
+        x = torch.randn(4)
+        ep = torch.export.export(Mod(), (x,), strict=True)
+        self.assertEqual(ep.module()(x), Mod()(x))
+
+    @parametrize("requires_grad", (False, True))
+    def test_mark_dirty_live_ctx_graph_breaks(self, requires_grad):
+        class Inplace(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x):
+                torch._dynamo.graph_break()
+                ctx.mark_dirty(x)
+                x.mul_(2)
+                return x
+
+            @staticmethod
+            def backward(ctx, grad):
+                return grad * 2
+
+        def fn(x):
+            y = x.clone()
+            return y, Inplace.apply(y)
+
+        x = torch.ones(4, requires_grad=requires_grad)
+        torch._dynamo.utils.counters.clear()
+        y, out = torch.compile(fn, backend="eager")(x)
+        # The break makes apply() run eagerly, so the resumed forward() gets the
+        # live C++ ctx, which only CPython can mark dirty.
+        self.assertIs(out, y)
+        breaks = torch._dynamo.utils.counters["graph_break"]
+        self.assertTrue(any("context `mark_dirty`" in gb for gb in breaks))
 
     def test_multi_output(self):
         torch._dynamo.utils.counters.clear()
@@ -3995,6 +4108,7 @@ class AutogradFunctionFunctorchTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(fn(x, dx), torch.zeros(3, 4))
         self.assertEqual(torch.compile(fn, backend="aot_eager")(x, dx), fn(x, dx))
 
+    @skipIfCppFakeTensor("no nested tensor support")
     def test_custom_jvp_on_subclass_without_alias(self):
         """A tensor that cannot be unpacked cannot hold a tangent, so it neither
         crashes the tangent check nor fails its own guard."""

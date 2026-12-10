@@ -1,4 +1,4 @@
-add_loop_eager,compile_time_instruction_count,2994000000,0.1
+add_loop_eager,compile_time_instruction_count,2753000000,0.1
 
 
 
@@ -6,19 +6,19 @@ add_loop_eager_dynamic,compile_time_instruction_count,3576000000,0.1
 
 
 
-add_loop_inductor,compile_time_instruction_count,24480000000,0.1
+add_loop_inductor,compile_time_instruction_count,23750000000,0.1
 
 
 
-add_loop_inductor_dynamic_gpu,compile_time_instruction_count,29240000000,0.1
+add_loop_inductor_dynamic_gpu,compile_time_instruction_count,28140000000,0.1
 
 
 
-add_loop_inductor_gpu,compile_time_instruction_count,23910000000,0.1
+add_loop_inductor_gpu,compile_time_instruction_count,22730000000,0.1
 
 
 
-basic_modules_ListOfLinears_eager,compile_time_instruction_count,852400000,0.1
+basic_modules_ListOfLinears_eager,compile_time_instruction_count,809500000,0.1
 
 
 
@@ -34,59 +34,59 @@ basic_modules_ListOfLinears_inductor_gpu,compile_time_instruction_count,98280000
 
 
 
-update_hint_regression,compile_time_instruction_count,1551000000,0.1
+update_hint_regression,compile_time_instruction_count,1470000000,0.1
 
 
 
-sum_floordiv_regression,compile_time_instruction_count,3063000000,0.1
+sum_floordiv_regression,compile_time_instruction_count,2851000000,0.1
 
 
 
-symint_sum,compile_time_instruction_count,3427000000,0.1
+symint_sum,compile_time_instruction_count,3285000000,0.1
 
 
 
-symint_sum_loop,compile_time_instruction_count,7779000000,0.1
+symint_sum_loop,compile_time_instruction_count,7584000000,0.1
 
 
 
-aotdispatcher_inference_nosubclass_cpu,compile_time_instruction_count,1673000000,0.1
+aotdispatcher_inference_nosubclass_cpu,compile_time_instruction_count,1556000000,0.1
 
 
 
-aotdispatcher_inference_subclass_cpu,compile_time_instruction_count,4706000000,0.1
+aotdispatcher_inference_subclass_cpu,compile_time_instruction_count,4458000000,0.1
 
 
 
-aotdispatcher_partitioner_cpu,compile_time_instruction_count,7585000000,0.1
+aotdispatcher_partitioner_cpu,compile_time_instruction_count,7304000000,0.1
 
 
 
-aotdispatcher_partitioner_cpu2,compile_time_instruction_count,1856000000,0.1
+aotdispatcher_partitioner_cpu2,compile_time_instruction_count,1714000000,0.1
 
 
 
-aotdispatcher_training_nosubclass_cpu,compile_time_instruction_count,2924000000,0.1
+aotdispatcher_training_nosubclass_cpu,compile_time_instruction_count,2749000000,0.1
 
 
 
-aotdispatcher_training_subclass_cpu,compile_time_instruction_count,7697000000,0.1
+aotdispatcher_training_subclass_cpu,compile_time_instruction_count,7299000000,0.1
 
 
 
-mm_loop_inductor_gpu,compile_time_instruction_count,4400000000,0.1
+mm_loop_inductor_gpu,compile_time_instruction_count,4244000000,0.1
 
 
 
-mm_loop_inductor_dynamic_gpu,compile_time_instruction_count,6814000000,0.1
+mm_loop_inductor_dynamic_gpu,compile_time_instruction_count,6488000000,0.1
 
 
 
-basic_NestedModule_eager,compile_time_instruction_count,5066000000,0.1
+basic_NestedModule_eager,compile_time_instruction_count,4864000000,0.1
 
 
 
-basic_InlineMod_eager,compile_time_instruction_count,6352000000,0.1
+basic_InlineMod_eager,compile_time_instruction_count,6073000000,0.1
 
 
 
@@ -98,19 +98,19 @@ diffusion_dit_regional_inductor,compile_time_instruction_count,3746000000,0.1
 
 
 
-diffusion_dit_hierarchical_inductor,compile_time_instruction_count,6809000000,0.1
+diffusion_dit_hierarchical_inductor,compile_time_instruction_count,6643000000,0.1
 
 
 
-diffusion_dit_hierarchical_dynamic,compile_time_instruction_count,13760000000,0.1
+diffusion_dit_hierarchical_dynamic,compile_time_instruction_count,12350000000,0.1
 
 
 
-float_args,compile_time_instruction_count,476400000,0.1
+float_args,compile_time_instruction_count,487600000,0.1
 
 
 
-dtensor_dispatch_detach,instruction_count,55670,0.1
+dtensor_dispatch_detach,instruction_count,54280,0.1
 
 
 
@@ -126,43 +126,43 @@ dtensor_dispatch_add_backward,instruction_count,367600,0.1
 
 
 
-dtensor_dispatch_inplace,instruction_count,58560,0.1
+dtensor_dispatch_inplace,instruction_count,59960,0.1
 
 
 
-dtensor_dispatch_view,instruction_count,61550,0.1
+dtensor_dispatch_view,instruction_count,60120,0.1
 
 
 
-dtensor_dispatch_random,instruction_count,531600,0.1
+dtensor_dispatch_random,instruction_count,519900,0.1
 
 
 
-dtensor_dispatch_custom_handler,instruction_count,36060,0.1
+dtensor_dispatch_custom_handler,instruction_count,35170,0.1
 
 
 
-nn_module_guard_eval,instruction_count,66900,0.1
+nn_module_guard_eval,instruction_count,65210,0.1
 
 
 
-nn_module_guard_eval_dynamic,instruction_count,94070,0.1
+nn_module_guard_eval_dynamic,instruction_count,91300,0.1
 
 
 
-autograd_function_apply_13_in_2_out_no_save,instruction_count,31627,0.1
+autograd_function_apply_13_in_2_out_no_save,instruction_count,30880,0.1
 
 
 
-runtime_overhead_inductor,instruction_count,145700,0.1
+runtime_overhead_inductor,instruction_count,133800,0.1
 
 
 
-runtime_overhead_inductor_inference_mode,instruction_count,154600,0.1
+runtime_overhead_inductor_inference_mode,instruction_count,147100,0.1
 
 
 
-runtime_overhead_inductor_requires_grad,instruction_count,180700,0.1
+runtime_overhead_inductor_requires_grad,instruction_count,157200,0.1
 
 
 
@@ -170,15 +170,15 @@ runtime_overhead_inductor_requires_grad_backward,instruction_count,107500,0.1
 
 
 
-runtime_overhead_inductor_dynamic,instruction_count,149400,0.1
+runtime_overhead_inductor_dynamic,instruction_count,130800,0.1
 
 
 
-runtime_overhead_inductor_inference_mode_dynamic,instruction_count,155600,0.1
+runtime_overhead_inductor_inference_mode_dynamic,instruction_count,144200,0.1
 
 
 
-runtime_overhead_inductor_requires_grad_dynamic,instruction_count,177200,0.1
+runtime_overhead_inductor_requires_grad_dynamic,instruction_count,155600,0.1
 
 
 
@@ -186,12 +186,12 @@ runtime_overhead_inductor_requires_grad_backward_dynamic,instruction_count,10830
 
 
 
-runtime_overhead_eager_cpu,instruction_count,115700,0.1
+runtime_overhead_eager_cpu,instruction_count,110000,0.1
 
 
 
-unbind_split_flip_cat_iter40_batch128,instruction_count,210000000000,0.1
+unbind_split_flip_cat_iter40_batch128,instruction_count,196500000000,0.1
 
 
 
-disable_overhead,instruction_count,5167,0.1
+disable_overhead,instruction_count,4375,0.1

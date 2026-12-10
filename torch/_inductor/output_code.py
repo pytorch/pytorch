@@ -22,8 +22,8 @@ serialized format:
 
 from __future__ import annotations
 
-import contextlib
 import dataclasses
+import json
 import logging
 import os
 from functools import partial
@@ -55,6 +55,7 @@ from torch._inductor.utils import (
     BoxedBool,
     CUDAGraphWrapperMetadata,
     GraphPartitionMap,
+    GraphPartitionPlan,
     InputType,
     is_gpu,
     output_node,
@@ -70,7 +71,7 @@ from .runtime.autotune_cache import AutotuneCacheBundler
 
 if TYPE_CHECKING:
     from collections import Counter
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from torch._inductor import metrics
     from torch._inductor.graph import GraphLowering
@@ -86,7 +87,7 @@ if TYPE_CHECKING:
     _BoxedCallable: TypeAlias = Callable[[Sequence[InputType]], object]
 
     class CompiledFnRunner(Protocol):
-        """Runner emitted by the Python wrapper when graph_partition is on.
+        """Runner emitted by the Python wrapper for a graph that uses graph partition.
 
         codegen writes a Runner class (see codegen/wrapper.py) whose partitions
         hold the per-partition callables and whose recursively_apply_fns rewrites
@@ -99,6 +100,53 @@ if TYPE_CHECKING:
 
 
 log = logging.getLogger(__name__)
+
+_FX_GRAPH_RUNNABLE_IDENTITY_PREFIX = "# torch._inductor.fx_graph_runnable: "
+
+
+def _fx_graph_runnable_identity(fx_kwargs: Mapping[str, Any]) -> dict[str, Any]:
+    if fx_kwargs.get("is_backward", False):
+        graph_role = "backward"
+    elif fx_kwargs.get("is_inference", False):
+        graph_role = "inference"
+    else:
+        graph_role = "forward"
+    return {
+        "graph_id": fx_kwargs.get("graph_id"),
+        "graph_role": graph_role,
+    }
+
+
+def fx_graph_runnable_metadata(fx_kwargs: Mapping[str, Any]) -> dict[str, Any]:
+    identity = _fx_graph_runnable_identity(fx_kwargs)
+    return {
+        "name": "fx_graph_runnable",
+        "encoding": "string",
+        **identity,
+    }
+
+
+def annotate_fx_graph_runnable(source: str, fx_kwargs: Mapping[str, Any]) -> str:
+    """Put the graph identity in the runnable payload for offline consumers."""
+    if not source:
+        return source
+    if source.startswith(_FX_GRAPH_RUNNABLE_IDENTITY_PREFIX):
+        _, separator, source = source.partition("\n")
+        if not separator:
+            return ""
+    identity = _fx_graph_runnable_identity(fx_kwargs)
+    compile_id = CompileContext.current_compile_id()
+    identity.update(
+        compiled_autograd_id=(
+            compile_id.compiled_autograd_id if compile_id is not None else None
+        ),
+        frame_id=compile_id.frame_id if compile_id is not None else None,
+        frame_compile_id=(
+            compile_id.frame_compile_id if compile_id is not None else None
+        ),
+    )
+    identity = json.dumps(identity, sort_keys=True)
+    return f"{_FX_GRAPH_RUNNABLE_IDENTITY_PREFIX}{identity}\n{source}"
 
 
 @dataclasses.dataclass
@@ -599,7 +647,9 @@ class CompiledFxGraph(OutputCode):
     kernel_free_cudagraph: bool
 
     cudagraph_info: CudagraphCachedInfo | None
+    cudagraphs_requested: bool
     partition_maps: list[GraphPartitionMap] | None
+    partition_plan: GraphPartitionPlan
     has_uncaptured_partition: bool
     compile_region_name: str | None
     fx_kwargs: _CompileFxKwargs
@@ -699,6 +749,7 @@ class CompiledFxGraph(OutputCode):
         self.extern_libs_key = None
         self.cudagraph_info = None
         self.partition_maps = graph.partition_maps
+        self.partition_plan = graph.partition_plan
         self.has_uncaptured_partition = graph.has_uncaptured_partition
         self._defers_input_alignment = getattr(graph, "_defers_input_alignment", False)
         storage_mutation_info = get_input_storage_mutation_info(gm)
@@ -706,6 +757,10 @@ class CompiledFxGraph(OutputCode):
         self.inputs_to_check = ()
 
         cudagraph_info = None
+        # Whether the graph compiled with CUDA graphs asked for. Lowering can
+        # still keep it out of them (disabled_cudagraphs_reason), which leaves
+        # no cudagraph_info, as when they were not asked for.
+        self.cudagraphs_requested = bool(cudagraphs)
         if cudagraphs:
             # check cudagraph disabling reasons from inductor lowering
             if self.disabled_cudagraphs_reason:
@@ -843,6 +898,15 @@ class CompiledFxGraph(OutputCode):
         if self.current_callable is None:
             raise AssertionError("self.current_callable must not be None")
 
+        # Autotune cache writes happen during the first call
+        if (ctx := self._compile_context) is not None:
+            self._compile_context = None
+            with compile_context(ctx):
+                try:
+                    return self(inputs)
+                finally:
+                    AutotuneCacheBundler.end_compile()
+
         if (
             torch._inductor.debug.RECORD_GRAPH_EXECUTION
             and torch._inductor.debug.GRAPH_EXECUTION_ORDER is not None
@@ -859,45 +923,20 @@ class CompiledFxGraph(OutputCode):
                     "compile_id": compile_id,
                 }
             )
-        compile_context_for_autotune_cache = self._compile_context
-        has_active_autotune_cache_bundler = AutotuneCacheBundler.has_active_compile(
-            compile_context_for_autotune_cache
-        )
-        autotune_cache_context = (
-            compile_context(compile_context_for_autotune_cache)
-            if has_active_autotune_cache_bundler
-            else contextlib.nullcontext()
-        )
-        # Autotune cache writes happen during the first call. End the bundler
-        # while its saved compile context is restored, then clear the saved
-        # context after leaving the compile_context manager.
         try:
-            with autotune_cache_context:
-                try:
-                    # Checking the profiler directly is faster than nullcontext
-                    if (
-                        torch.autograd.profiler._is_profiler_enabled
-                        or self._always_enter_call_range
-                    ):
-                        with torch._C._profiler._RecordFunctionFast(
-                            f"## Call CompiledFxGraph {self._fx_graph_cache_key} ##",
-                            keyword_values={"scope": "user_scope"},
-                        ):
-                            return self.current_callable(inputs)
-                    else:
-                        return self.current_callable(inputs)
-                finally:
-                    get_runtime_metrics_context().finish()
-                    if has_active_autotune_cache_bundler:
-                        AutotuneCacheBundler.end_compile()
-        finally:
+            # Checking the profiler directly is faster than nullcontext
             if (
-                has_active_autotune_cache_bundler
-                and not AutotuneCacheBundler.has_active_compile(
-                    compile_context_for_autotune_cache
-                )
+                torch.autograd.profiler._is_profiler_enabled
+                or self._always_enter_call_range
             ):
-                self._compile_context = None
+                with torch._C._profiler._RecordFunctionFast(
+                    f"## Call CompiledFxGraph {self._fx_graph_cache_key} ##",
+                    keyword_values={"scope": "user_scope"},
+                ):
+                    return self.current_callable(inputs)
+            return self.current_callable(inputs)
+        finally:
+            get_runtime_metrics_context().finish()
 
     def device_index(self) -> int:
         if torch.compiler.config.compile_on_one_rank:
@@ -919,7 +958,8 @@ class CompiledFxGraph(OutputCode):
         This runs whether or not we have a cache hit, and always runs directly after we get a CompiledFxGraph.
         The results of this function are *not* saved in the cache itself.
         """
-        if config.graph_partition and _unstable_customized_partition_wrapper.wrapper:
+        customized_wrapper = _unstable_customized_partition_wrapper.wrapper
+        if self.partition_plan.uses_graph_partition and customized_wrapper:
             # Mechanically apply user-specified cudagraph wrappers without modification
             if self.recursively_apply_fns is None:
                 raise AssertionError("self.recursively_apply_fns must not be None")
@@ -930,7 +970,6 @@ class CompiledFxGraph(OutputCode):
                 CUDAGraphWrapperMetadata(num_partitions, i)
                 for i in range(num_partitions)
             ]
-            customized_wrapper = _unstable_customized_partition_wrapper.wrapper
             customized_wrappers_with_metadata = [
                 lambda f, m=metadata: customized_wrapper(f, m)
                 for metadata in wrapper_metadatas
@@ -968,6 +1007,24 @@ class CompiledFxGraph(OutputCode):
                 else:
                     counters["inductor"]["cudagraph_skips"] += 1
                 BoxedBool.disable(cudagraphs)
+            elif self.cudagraph_info is None:
+                # The graph compiled without CUDA graphs, so it has nothing to be
+                # wrapped with. A bundled AOTAutograd entry gets here when it is
+                # post-compiled under another triton.cudagraphs than it compiled
+                # under (deserialize_bundled_cache_entry reads the ambient flag),
+                # or holds a backward that an override_cudagraphs kept out beside
+                # its CUDA graphed forward: the two share its box.
+                reason = (
+                    "the graph having been compiled without them (triton.cudagraphs "
+                    "was off, or an override_cudagraphs kept it out)"
+                )
+                if any(is_gpu(device) for device in self.device_types):
+                    log_cudagraph_skip_and_bump_counter(
+                        format_default_skip_message(reason)
+                    )
+                else:
+                    counters["inductor"]["cudagraph_skips"] += 1
+                BoxedBool.disable(cudagraphs)
             else:
                 if is_backward:
                     if "boxed_forward_device_index" not in graph_kwargs:
@@ -984,9 +1041,9 @@ class CompiledFxGraph(OutputCode):
                         "boxed_forward_device_index", None
                     )
 
-                if config.graph_partition and policy is None:
-                    # With graph_partition=True, we skip some cudagraph checks
-                    # if it's supported with partition, so we use
+                if self.partition_plan.cudagraphs_per_partition and policy is None:
+                    # When the partitions are for CUDA Graphs, we skip some
+                    # cudagraph checks if it's supported with partition, so we use
                     # cudagraph_partition_post_compile.  When a CUDAGraphPolicy
                     # is active, we use cudagraph_post_compile instead so the
                     # policy controls wrapping via policy.cudagraphify().
@@ -1016,7 +1073,7 @@ class CompiledFxGraph(OutputCode):
         )
 
         if self._original_gm is None and self._serialized_original_gm is not None:
-            from torch._subclasses import FakeTensorMode
+            from torch._subclasses.fake_tensor import FakeTensorMode
             from torch.fx._graph_pickler import GraphPickler
             from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
@@ -1146,9 +1203,8 @@ class CompiledAOTI(OutputCode):
         if not config.aot_inductor.link_libtorch:
             return
 
-        if (
-            torch._inductor.cpp_builder._IS_MACOS
-            or torch._inductor.cpp_builder._IS_WINDOWS
+        if torch._inductor.cpp_builder._IS_MACOS or (
+            torch._inductor.cpp_builder._IS_WINDOWS and torch.version.hip is None
         ):
             return
 
@@ -1162,8 +1218,11 @@ class CompiledAOTI(OutputCode):
             return
 
         if isinstance(self.filename, list):
+            lib_ext = ".pyd" if torch._inductor.cpp_builder._IS_WINDOWS else ".so"
             current_callable = next(
-                fn for fn in self.filename if isinstance(fn, str) and fn.endswith(".so")
+                fn
+                for fn in self.filename
+                if isinstance(fn, str) and fn.endswith(lib_ext)
             )
         else:
             current_callable = self.filename
@@ -1375,9 +1434,9 @@ class RegionalOutputCode(OutputCode):
         if self._serialized_graph_module is None:
             raise AssertionError("self._serialized_graph_module must not be None")
         # Get fake mode from example inputs
-        from torch._guards import detect_fake_mode, require_python_fake_mode
+        from torch._guards import detect_fake_mode
 
-        fake_mode = require_python_fake_mode(detect_fake_mode(example_inputs))
+        fake_mode = detect_fake_mode(example_inputs)
         if fake_mode is None:
             raise RuntimeError(
                 "Could not detect fake mode from example inputs. "

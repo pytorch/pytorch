@@ -6,6 +6,7 @@ import itertools
 import math
 import operator
 import unittest
+from unittest import mock
 
 import numpy as np
 import sympy
@@ -37,6 +38,7 @@ from torch.fx.experimental.symbolic_shapes import (
     guard_bool,
     guard_float,
     guard_int,
+    guard_size_oblivious,
     guarding_hint_or_throw,
     GuardOnDataDependentSymNode,
     has_free_symbols,
@@ -501,12 +503,12 @@ class TestPySymInt(TestCase):
         else:
             result = expand_x + expand_x
 
-        gt_op, _bt, is_size_obv = shape_env.guards[-1]
+        gt_op = shape_env.guards[-1].expr
         self.assertTrue(isinstance(gt_op, sympy.core.relational.StrictGreaterThan))
         self.assertTrue(str(x.shape[0]), str(gt_op.args[0]))
         self.assertTrue(str(expand_x.shape[1]), str(x.shape[0]))
         self.assertTrue(str(expand_x.shape[1]), str(result.shape[0]))
-        self.assertFalse(is_size_obv)
+        self.assertEqual(len(shape_env.guards[-1]), 2)
 
     def test_floordiv_static(self):
         shape_env = ShapeEnv()
@@ -736,6 +738,40 @@ class TestPySymInt(TestCase):
             """Eq(FloorToInt(3.0*ToFloat(s97)), 15)""",
         )
 
+    def test_sym_int_round(self):
+        # round(SymInt, ndigits) must follow int.__round__: identity for
+        # ndigits None or >= 0, and half-to-even rounding to a multiple of
+        # 10 ** -ndigits for negative ndigits. See #198064.
+        shape_env = ShapeEnv()
+        a0 = create_symint(shape_env, 25)
+        for ndigits in (None, 0, 3):
+            r = round(a0, ndigits) if ndigits is not None else round(a0)
+            self.assertIsInstance(r, torch.SymInt, msg=type(r))
+            self.assertEqual(r.node.expr, a0.node.expr)
+
+        r = round(a0, -1)
+        self.assertIsInstance(r, torch.SymInt, msg=type(r))
+        # Rounding is expressed with floordiv/mod only: no guards are added.
+        self.assertEqual(len(shape_env.guards), 0)
+        self.assertEqual(r, 20)
+
+        # A symbolic ndigits is specialized, and non-integers are rejected.
+        r = round(a0, create_symint(shape_env, -1, duck=False, positive=None))
+        self.assertIsInstance(r, torch.SymInt, msg=type(r))
+        self.assertEqual(r, 20)
+        with self.assertRaises(TypeError):
+            round(a0, 1.5)
+
+        hints = (0, 4, 5, 6, 14, 15, 16, 25, 35, 99, 105, 1250, 1350)
+        hints += (-5, -15, -25, -1250)
+        for hint in hints:
+            for ndigits in (-1, -2, -3):
+                shape_env = ShapeEnv()
+                a1 = create_symint(shape_env, hint, duck=False, positive=None)
+                r = round(a1, ndigits)
+                self.assertIsInstance(r, torch.SymInt, msg=type(r))
+                self.assertEqual(int(r), round(hint, ndigits), msg=(hint, ndigits))
+
     def test_sym_ite(self):
         shape_env = ShapeEnv()
         t = create_symint(shape_env, 5)
@@ -931,6 +967,27 @@ Ne(Eq(u1, 1), Eq(u0, 1))""",
         _constrain_range_for_size(i3)
         self.assertTrue(expect_true(i2 * 4 == i3))
         self.assertExpectedInline(str(i3), """u3""")
+
+    def test_unbacked_size_range_refines_to_zero_one(self):
+        shape_env = ShapeEnv()
+        i0 = shape_env.create_unbacked_symint()
+        symbol = i0.node.expr
+        _constrain_range_for_size(i0)
+        self.assertTrue(expect_true(i0 <= 1))
+        self.assertEqual(shape_env.var_to_range[symbol], ValueRanges(0, 1))
+
+    def test_unbacked_size_replaced_by_zero_one(self):
+        for value in (0, 1):
+            with self.subTest(value=value):
+                shape_env = ShapeEnv()
+                i0 = shape_env.create_unbacked_symint()
+                symbol = i0.node.expr
+                _constrain_range_for_size(i0)
+                self.assertTrue(expect_true(i0 == value))
+                self.assertEqual(shape_env.replacements[symbol], sympy.Integer(value))
+                self.assertEqual(
+                    shape_env.var_to_range[symbol], ValueRanges(value, value)
+                )
 
     def test_rename_unbacked_to_unifies_unbacked_dest(self):
         shape_env = ShapeEnv()
@@ -1626,6 +1683,33 @@ Ne(Eq(u1, 1), Eq(u0, 1))""",
                 gm = make_fx(make_f(size_fn), tracing_mode="symbolic")(torch.randn(4))
                 self.assertEqual(gm(torch.randn(5)).shape, (5,))
 
+    def test_build_proxy_untracked_symint_rounding(self):
+        """
+        A size computed with proxy tracing disabled (as DTensor sharding
+        propagation does) from int / int and a rounding function, e.g. the
+        efficient-attention meta padding the logsumexp to
+        math.ceil(s0 / 32) * 32, is rebuilt from its sympy expression
+        (CeilToInt(IntTrueDiv(s0, 32))) when it is used under tracing.
+        """
+        from torch.fx.experimental.proxy_tensor import disable_proxy_modes_tracing
+
+        for name, size_fn in [
+            ("ceil", lambda n: math.ceil(n / 32) * 32),
+            ("floor", lambda n: math.floor(n / 32) * 32 + 32),
+            ("trunc", lambda n: math.trunc(n / 32) * 32 + 32),
+            ("round", lambda n: round(n / 32) * 32 + 32),
+        ]:
+            with self.subTest(name):
+
+                def f(x):
+                    with disable_proxy_modes_tracing():
+                        size = size_fn(x.shape[0])
+                    return x.new_zeros(size)
+
+                gm = make_fx(f, tracing_mode="symbolic")(torch.randn(40))
+                for n in (40, 64, 65, 100):
+                    self.assertEqual(gm(torch.randn(n)).shape, (size_fn(n),))
+
     def test_build_proxy_untracked_symint_no_cross_symbol_cycle(self):
         """
         p == s1 is computed from an untracked a == s0 and q == s0 from an
@@ -2115,22 +2199,6 @@ class f(torch.nn.Module):
             res = Tensor(sym_args)
             self.assertEqual(res, expected, exact_dtype=False)
 
-    def test_backed_size_oblivious_01_spec(self):
-        from torch.fx.experimental.symbolic_shapes import guard_size_oblivious
-
-        @torch.compile(dynamic=True, fullgraph=True)
-        def f(a, b):
-            if guard_size_oblivious(a.size(0) == 1):
-                return b * 10
-            else:
-                return b * 20
-
-        with torch.fx.experimental._config.patch(backed_size_oblivious=True):
-            # always go to the >= 2 branch.
-            self.assertEqual(
-                f(torch.tensor([1]), torch.tensor([1])), torch.tensor([20])
-            )
-
     @fresh_cache()
     def test_slice_backed_size_oblivious(self):
         @torch.compile(backend="inductor", fullgraph=True, dynamic=True)
@@ -2139,6 +2207,64 @@ class f(torch.nn.Module):
 
         with torch.fx.experimental._config.patch(backed_size_oblivious=True):
             f(torch.randn(10, 10))
+
+    def test_backed_size_oblivious_negative_int_input(self):
+        # backed_size_oblivious also covers backed int inputs; one that can be
+        # negative must still compile.
+        @torch.compile(backend="eager", fullgraph=True, dynamic=True)
+        def f(x, n):
+            torch._check(x.size(0) == 1 - n)
+            return x * n
+
+        x = torch.randn(2)
+        with torch.fx.experimental._config.patch(backed_size_oblivious=True):
+            self.assertEqual(f(x, -1), x * -1)
+
+    def test_backed_size_oblivious_nonnegative_int_input(self):
+        # backed_size_oblivious keeps a backed int input refined to n >= 0 from
+        # being replaced by a 0/1-only solution, without crashing.
+        @torch.compile(backend="eager", fullgraph=True, dynamic=True)
+        def f(x, n):
+            torch._check(n >= 0)
+            torch._check(x.size(0) == 1 - n)
+            return x * n
+
+        x = torch.randn(1)
+        with torch.fx.experimental._config.patch(backed_size_oblivious=True):
+            self.assertEqual(f(x, 0), x * 0)
+
+    def test_guard_size_oblivious_emptiness_checks(self):
+        # Emptiness checks on a known non-negative value assume non-empty.
+        shape_env = ShapeEnv()
+        u0 = shape_env.create_unbacked_symint()
+        torch._check(u0 >= 0)
+        self.assertFalse(guard_size_oblivious(u0 == 0))
+        self.assertTrue(guard_size_oblivious(u0 != 0))
+        self.assertTrue(guard_size_oblivious(u0 > 0))
+        self.assertTrue(guard_size_oblivious(u0 >= 1))
+        self.assertTrue(guard_size_oblivious(0 < u0))
+
+    def test_guard_size_oblivious_other_predicates_use_guard_bool(self):
+        shape_env = ShapeEnv()
+        u0 = shape_env.create_unbacked_symint()
+        # Possibly negative: not size-like, so no non-empty assumption.
+        with self.assertRaises(GuardOnDataDependentSymNode):
+            guard_size_oblivious(u0 > 0)
+        torch._check(u0 >= 0)
+        with self.assertRaises(GuardOnDataDependentSymNode):
+            guard_size_oblivious(u0 == 5)
+        self.assertIs(guard_size_oblivious(True), True)
+
+    def test_guard_size_oblivious_dynamo_unbacked(self):
+        @torch.compile(backend="eager", fullgraph=True)
+        def f(x):
+            if guard_size_oblivious(x.numel() != 0):
+                return x + 1
+            return x
+
+        x = torch.ones(4)
+        torch._dynamo.decorators.mark_unbacked(x, 0)
+        self.assertEqual(f(x), x + 1)
 
     def test_baddbmm_symint(self):
         from torch._subclasses.fake_tensor import FakeTensorMode
@@ -7858,6 +7984,49 @@ class ShapeEnvAxiomCacheInvalidationTest(TestCase):
             )
 
 
+class ShapeEnvFallbackCacheTest(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_range_update_refines_fallback_result(self):
+        shape_env = ShapeEnv()
+        s = shape_env.create_unbacked_symint().node.expr
+        query = sympy.Gt(s, 0)
+        # s is unknown, so this returns the fallback rather than a proved False.
+        self.assertFalse(shape_env.evaluate_expr(query, fallback_value=False))
+        shape_env.constrain_symbol_range(s, 1, 10)
+        # Previously, the outer evaluate_expr cache retained the fallback.
+        self.assertTrue(shape_env.evaluate_expr(query, fallback_value=False))
+
+    def test_axiom_update_refines_fallback_result(self):
+        shape_env = ShapeEnv()
+        a = shape_env.create_unbacked_symint()
+        b = shape_env.create_unbacked_symint()
+        query = sympy.Lt(a.node.expr, b.node.expr)
+        self.assertFalse(shape_env.evaluate_expr(query, fallback_value=False))
+        ranges = shape_env.var_to_range.copy()
+        torch._check(a < b)
+        # The answer is learned only through axioms, not ranges.
+        self.assertEqual(shape_env.var_to_range, ranges)
+        self.assertTrue(shape_env.evaluate_expr(query, fallback_value=False))
+
+    def test_proven_fallback_query_survives_version_change(self):
+        shape_env = ShapeEnv()
+        s = shape_env.create_unbacked_symint().node.expr
+        t = shape_env.create_unbacked_symint().node.expr
+        shape_env.constrain_symbol_range(s, 1, 10)
+        query = sympy.Gt(s, 0)
+        with mock.patch.object(
+            shape_env, "_inner_evaluate_expr", wraps=shape_env._inner_evaluate_expr
+        ) as inner:
+            self.assertTrue(shape_env.evaluate_expr(query, fallback_value=False))
+            version = shape_env._version_counter
+            shape_env.constrain_symbol_range(t, 2, 5)
+            self.assertGreater(shape_env._version_counter, version)
+            self.assertTrue(shape_env.evaluate_expr(query, fallback_value=False))
+            # A proven answer does not depend on later facts, so it is not recomputed.
+            self.assertEqual(inner.call_count, 1)
+
+
 class TestSingletonIntStaticEval(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
@@ -8308,8 +8477,7 @@ class TestTransferSymbolsFromForeignShapeEnv(TestCase):
     def test_transfer_constrains_size_on_cache_hit(self):
         """When is_size=True and the expression resolves to a single Symbol
         from the cache (cached via a non-size path earlier),
-        _constrain_range_for_size is still applied; the symbol ends up in
-        size_like."""
+        _constrain_range_for_size is still applied on the cache hit."""
         foreign_env = ShapeEnv()
         u0 = foreign_env.create_unbacked_symint()
 
@@ -8319,17 +8487,16 @@ class TestTransferSymbolsFromForeignShapeEnv(TestCase):
             local_env, u0, source=self._make_source("raw")
         )
         raw = raw_symint.node.expr
-        self.assertNotIn(raw, local_env.size_like)
+        self.assertEqual(local_env.var_to_range[raw].lower, -int_oo)
 
         # Now: transfer the same u0 as a tensor size dim (is_size=True via
         # transfer_symbols_from_foreign_shape_env's UNBACKED path).
         new_sizes, _, _ = local_env.transfer_symbols_from_foreign_shape_env(
             (u0,), (1,), 0, source=self._make_source("tensor")
         )
-        # Same cached local symbol reused.
+        # Same cached local symbol reused, now with the size lower bound.
         self.assertEqual(new_sizes[0].node.expr, raw)
-        # And now it carries the size lower-bound constraint.
-        self.assertIn(raw, local_env.size_like)
+        self.assertEqual(local_env.var_to_range[raw].lower, 0)
 
     def test_foreign_unbacked_transfer_preserves_derived_tensor_expr(self):
         """Derived tensor dims are minted as opaque symbols; raw SymInt with
