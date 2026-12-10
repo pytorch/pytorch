@@ -1635,34 +1635,6 @@ TorchDynamo attempted to trace the following frames: [
         )
 
 
-class PartitionedScatterLoggingTests(LoggingTestCase):
-    """
-    Dedicated tests for the partitioned_scatter TORCH_LOGS artifact.
-    """
-
-    @make_logging_test(partitioned_scatter=True)
-    def test_partitioned_scatter(self, records):
-        from torch._inductor import config as inductor_config
-
-        N, n = 8192, 8
-
-        def f(out, idx, vals):
-            return out.index_put([idx], vals, accumulate=True)
-
-        with inductor_config.patch(
-            partitioned_scatter_enabled=True,
-            partitioned_scatter_force=True,
-        ):
-            fn_opt = torch.compile(f, backend="inductor", fullgraph=True)
-            out = torch.zeros(n)
-            idx = torch.randint(0, 4, (N,), dtype=torch.int64)
-            vals = torch.randn(N)
-            fn_opt(out, idx, vals)
-
-        # At least one debug record should be emitted (APPLY or SKIP decision).
-        self.assertGreater(len(records), 0)
-
-
 class ScatterPreaggLoggingTests(LoggingTestCase):
     @requires_gpu
     @torch._inductor.config.patch(scatter_preagg_template=True)
@@ -1676,6 +1648,12 @@ class ScatterPreaggLoggingTests(LoggingTestCase):
         v = torch.randn(20_000, 32, device=device_type)
         torch.compile(fn, backend="inductor")(x, idx, v)
         self.assertTrue(any("applied" in r.getMessage() for r in records))
+
+    @make_logging_test(partitioned_scatter=True)
+    def test_partitioned_scatter_deprecated(self, records):
+        # The deprecated artifact is still accepted; nothing logs to it.
+        torch.compile(lambda x: x + 1, backend="inductor")(torch.ones(4))
+        self.assertEqual(records, [])
 
 
 # non single record tests
@@ -1733,12 +1711,13 @@ exclusions = {
     "node_runtime_estimation",
     "caching",
     "overlap_scheduling",
-    "partitioned_scatter",
     # Only emits for torch._native DSL ops, not for a plain torch.compile.
     "native_dsl_compile",
     # Only emits for accumulating scatters where the template is enabled (see
     # ScatterPreaggLoggingTests).
     "scatter_preagg",
+    # Deprecated, logs nothing.
+    "partitioned_scatter",
 }
 for name in torch._logging._internal.log_registry.artifact_names:
     if name not in exclusions:

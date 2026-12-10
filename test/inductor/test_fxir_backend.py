@@ -946,7 +946,7 @@ class FxirTestCase(InductorTestCase):
         self.assertEqual(counters["inductor"]["scatter_preagg_applied"], 1)
         self.assertEqual(counters["inductor"]["scatter_preagg_copies"], 1)
 
-    @config.patch("partitioned_scatter_enabled", False)
+    @config.patch("scatter_preagg_template", False)
     def test_index_put_fallback(self):
         """
         Test the deterministic fallback for index_put.

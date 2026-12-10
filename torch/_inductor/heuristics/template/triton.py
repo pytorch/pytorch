@@ -1733,8 +1733,8 @@ class BaseConfigHeuristic(metaclass=BaseHeuristicSingleton):
     # Scatter pre-aggregation helpers
     def should_use_scatter_preagg_template(self, device: torch.device) -> bool:
         """
-        Whether this backend can run the scatter pre-aggregation template, when
-        config.scatter_preagg_template enables it.
+        Whether this backend can run the scatter pre-aggregation template. The
+        template is on by default on ROCm only (config.scatter_preagg_template).
         """
         return device.type in ("cuda", "xpu")
 

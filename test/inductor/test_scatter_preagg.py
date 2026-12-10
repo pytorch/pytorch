@@ -1,10 +1,16 @@
 # Owner(s): ["module: inductor"]
 
 import functools
+import importlib.util
 import math
+import os
+import pickle
 import re
+import subprocess
+import sys
 import types
 import unittest.mock
+import warnings
 
 import torch
 import torch._dynamo
@@ -1829,8 +1835,8 @@ class TestScatterPreaggConfigs(TestCase):
 
     @config.patch(scatter_preagg_template=True)
     def test_opt_in_on_gpu_off_on_cpu(self):
-        # Enabling it offers the template on ROCm, CUDA and XPU, and never on
-        # CPU.
+        # On by default on ROCm only. An explicit enable offers the template on
+        # CUDA and XPU too, and never on CPU.
         enabled = V.choices.should_use_scatter_preagg_template
         for heuristic, device in (
             (ROCmConfigHeuristic(), torch.device("cuda", 0)),
@@ -1896,10 +1902,171 @@ class TestScatterPreaggConfigs(TestCase):
                     self.assertIsNot(out, NotImplemented)
 
 
+_DEPRECATED_NO_OP_CONFIGS = [
+    "partitioned_scatter_min_partitions",
+    "partitioned_scatter_max_partitions",
+    "partitioned_scatter_min_index_size",
+    "partitioned_scatter_min_contention_ratio",
+    "partitioned_scatter_non_model_floor_bytes",
+    "partitioned_scatter_fp32_accumulation",
+    "partitioned_scatter_force",
+]
+
+
+_ISSUE = "https://github.com/pytorch/pytorch/issues/204051"
+
+
+def _load_config(*, hip, env=None):
+    """
+    A fresh copy of the inductor config, as on a ROCm build or not, reading
+    ``env`` as the only TORCHINDUCTOR_ variables. Its deprecated entries warn
+    anew; aliases still resolve to torch._inductor.config.
+    """
+    name = "_scatter_preagg_config_copy"
+    spec = importlib.util.spec_from_file_location(name, config.__file__)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {config.__file__}")
+    module = importlib.util.module_from_spec(spec)
+    environ = {
+        k: v for k, v in os.environ.items() if not k.startswith("TORCHINDUCTOR_")
+    }
+    environ.update(env or {})
+    with (
+        unittest.mock.patch.object(torch.version, "hip", "7.0" if hip else None),
+        unittest.mock.patch.dict(os.environ, environ, clear=True),
+    ):
+        sys.modules[name] = module
+        try:
+            spec.loader.exec_module(module)
+        finally:
+            del sys.modules[name]
+    return module
+
+
+def _future_warnings(fn):
+    """The FutureWarning messages of calling ``fn``."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        fn()
+    return [str(w.message) for w in caught if w.category is FutureWarning]
+
+
+class TestScatterPreaggDeprecations(TestCase):
+    """
+    The partitioned scatter settings the template replaced. Config entries
+    warn once per process and read the build and environment at import, so
+    those cases check a fresh copy of the config.
+    """
+
+    hw_classification = HardwareClassification.GENERIC
+
+    @parametrize("hip", [False, True])
+    def test_enabled_aliases_template(self, hip):
+        c = _load_config(hip=hip)
+        with config.patch(scatter_preagg_template=False):
+            (message,) = _future_warnings(
+                functools.partial(setattr, c, "partitioned_scatter_enabled", True)
+            )
+            self.assertTrue(config.scatter_preagg_template)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", FutureWarning)
+            for value in (False, True):
+                with config.patch(scatter_preagg_template=not value):
+                    c.partitioned_scatter_enabled = value
+                    self.assertEqual(config.scatter_preagg_template, value)
+                with config.patch(scatter_preagg_template=value):
+                    self.assertEqual(c.partitioned_scatter_enabled, value)
+        self.assertIn("has aliased scatter_preagg_template since 2.17", message)
+        self.assertIn("also takes bf16 and int64", message)
+        self.assertIn("use that instead", message)
+        self.assertIn(_ISSUE, message)
+        self.assertEqual(message.count("removed"), 1)
+
+    def test_no_op_configs_warn(self):
+        c = _load_config(hip=False)
+        for name in _DEPRECATED_NO_OP_CONFIGS:
+            with self.subTest(name=name):
+                (message,) = _future_warnings(functools.partial(getattr, c, name))
+                self.assertIn(
+                    f"{name} is deprecated and has done nothing since 2.17", message
+                )
+                self.assertIn(_ISSUE, message)
+                # The config module adds when it will be removed.
+                self.assertEqual(message.count("removed"), 1)
+        # Setting one warns too.
+        c = _load_config(hip=False)
+        name = _DEPRECATED_NO_OP_CONFIGS[0]
+        (message,) = _future_warnings(functools.partial(setattr, c, name, 4))
+        self.assertIn("has done nothing since 2.17", message)
+
+    def test_save_config_skips_deprecated(self):
+        # load_config would warn about each of them.
+        saved = pickle.loads(config.save_config())
+        self.assertEqual([k for k in saved if k.startswith("partitioned_scatter")], [])
+
+    def test_compile_without_deprecated_settings(self):
+        # Compiling reads the config, which must not read the deprecated
+        # entries. A fresh interpreter, where none has warned yet.
+        script = (
+            "import warnings\n"
+            "import torch\n"
+            "with warnings.catch_warnings(record=True) as w:\n"
+            "    warnings.simplefilter('always')\n"
+            "    torch.compile(lambda x: x + 1, backend='inductor')(torch.ones(1))\n"
+            "    torch._inductor.compile_fx.get_patched_config_dict()\n"
+            "print([str(x.message) for x in w if 'partitioned' in str(x.message).lower()])"
+        )
+        env = {
+            k: v for k, v in os.environ.items() if not k.startswith("TORCHINDUCTOR_")
+        }
+        out = subprocess.run(
+            [sys.executable, "-c", script],
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=600,
+        )
+        self.assertEqual(out.returncode, 0, msg=out.stderr)
+        self.assertEqual(out.stdout.strip(), "[]")
+
+    @parametrize("hip", [False, True])
+    @parametrize(
+        "legacy,new,enabled",
+        [
+            (None, None, "rocm"),
+            (None, "1", True),
+            ("0", None, False),
+            ("1", None, True),
+            ("true", None, False),
+            ("0", "1", True),
+            ("1", "0", False),
+        ],
+        name_fn=lambda legacy, new, enabled: f"legacy_{legacy}_new_{new}",
+    )
+    def test_enable_env_vars(self, legacy, new, enabled, hip):
+        # Only "1" enables, and the new name takes precedence over the old.
+        env_vars = {
+            name: value
+            for name, value in [
+                ("TORCHINDUCTOR_PARTITIONED_SCATTER_ENABLED", legacy),
+                ("TORCHINDUCTOR_SCATTER_PREAGG_TEMPLATE", new),
+            ]
+            if value is not None
+        }
+        # Importing config must not warn.
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", FutureWarning)
+            c = _load_config(hip=hip, env=env_vars)
+        self.assertEqual(
+            c.scatter_preagg_template, hip if enabled == "rocm" else enabled
+        )
+
+
 instantiate_device_type_tests(
     TestScatterPreagg, globals(), except_for="cpu", allow_xpu=True
 )
 instantiate_parametrized_tests(TestScatterPreaggConfigs)
+instantiate_parametrized_tests(TestScatterPreaggDeprecations)
 
 
 if __name__ == "__main__":
