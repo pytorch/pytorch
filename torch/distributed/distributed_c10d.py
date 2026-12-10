@@ -7765,7 +7765,9 @@ def _finalize_shrunk_group(
     # Calculate remaining ranks efficiently
     original_ranks = get_process_group_ranks(target_pg)
     remaining_ranks = [
-        rank for rank in original_ranks if rank not in excluded_ranks_set
+        rank
+        for local_rank, rank in enumerate(original_ranks)
+        if local_rank not in excluded_ranks_set
     ]
 
     _cleanup_original_group(target_pg, is_default_group, shrink_flags)
