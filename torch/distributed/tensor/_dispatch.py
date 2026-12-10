@@ -370,19 +370,7 @@ class OpDispatcher:
         local_results = None
         if participating:
             # computation that happens in the current rank of the mesh, normal case
-            if output_sharding.needs_redistribute:
-                # If sharding propagation decision needs redistribute, perform redistribute
-                # on args first, which could potentially modify args (i.e. allgather certain arg)
-                if output_sharding.redistribute_schema is None:
-                    raise AssertionError
-                with _ignore_fresh_unbacked_symbols_for_dtensor_tracing(
-                    output_sharding.output_spec
-                ):
-                    self.redistribute_local_args(
-                        op_info,
-                        output_sharding.redistribute_schema,
-                        output_sharding.use_val_from_redistribute_schema,
-                    )
+            self.redistribute_local_args_if_needed(op_info, output_sharding)
 
             local_tensor_args = (
                 pytree.tree_unflatten(
@@ -636,6 +624,28 @@ class OpDispatcher:
                 return return_and_correct_aliasing(op_call, args, kwargs, ret)
             else:
                 return ret
+
+    def redistribute_local_args_if_needed(
+        self,
+        op_info: OpInfo,
+        output_sharding: OutputSharding,
+        *,
+        input_schema: OpSchema | None = None,
+    ) -> None:
+        # output_spec is only valid for inputs placed as in redistribute_schema
+        if not output_sharding.needs_redistribute:
+            return
+        # If sharding propagation decision needs redistribute, perform redistribute
+        # on args first, which could potentially modify args (i.e. allgather certain arg)
+        schema = input_schema or output_sharding.redistribute_schema
+        if schema is None:
+            raise AssertionError("redistribute schema should not be None")
+        with _ignore_fresh_unbacked_symbols_for_dtensor_tracing(
+            output_sharding.output_spec
+        ):
+            self.redistribute_local_args(
+                op_info, schema, output_sharding.use_val_from_redistribute_schema
+            )
 
     @staticmethod
     def redistribute_local_args(
