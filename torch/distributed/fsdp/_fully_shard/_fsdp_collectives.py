@@ -688,13 +688,15 @@ def foreach_reduce(
     torch.Tensor | None,
     torch.Event | None,
     torch.Tensor | None,
+    tuple[torch.Stream, ...],
 ]:
     """
     ``unsharded_grads`` owns the references to the gradients computed by
     autograd, so clearing the list frees the gradients. A single-rank group
     with no all-reduce, no all-reduce hook, the default reduce-scatter input fn,
     and no CPU offload skips the reduce-scatter buffers. It returns a list of
-    reduce-dtype gradients in place of the reduce-scatter input.
+    reduce-dtype gradients in place of the reduce-scatter input. The last
+    element is the streams that allocated the sharded gradients it set.
     """
 
     (predivide_factor, postdivide_factor, reduce_scatter_op, all_reduce_op) = (
@@ -816,6 +818,7 @@ def foreach_reduce(
                     all_reduce_input,
                     all_reduce_event,
                     partial_reduce_output,
+                    (),
                 )
             if partial_reduce_output is not None:
                 reduce_output += partial_reduce_output
@@ -922,6 +925,13 @@ def foreach_reduce(
     # AllReduceState is only released after waiting on the post-reduce event.
     if reduce_output is reduce_scatter_input and all_reduce_input is None:
         reduce_scatter_event = post_reduce_event
+    # Views of the reduce-scatter output, or casts and copies on the post-reduce
+    # stream
+    grad_alloc_streams = (
+        (reduce_scatter_stream,)
+        if post_reduce_stream is reduce_scatter_stream
+        else (reduce_scatter_stream, post_reduce_stream)
+    )
     return (
         reduce_scatter_input,
         reduce_scatter_event,
@@ -930,6 +940,7 @@ def foreach_reduce(
         all_reduce_input,
         all_reduce_event,
         None,
+        grad_alloc_streams,
     )
 
 
@@ -941,7 +952,14 @@ def _reduce_single_rank(
     device: torch.device,
     div_factors: list[float],
 ) -> tuple[
-    list[torch.Tensor], torch.Event, torch.Stream, torch.Event, None, None, None
+    list[torch.Tensor],
+    torch.Event,
+    torch.Stream,
+    torch.Event,
+    None,
+    None,
+    None,
+    tuple[torch.Stream, ...],
 ]:
     """
     Accumulates the gradients of a single-rank group into the sharded gradients
@@ -959,6 +977,9 @@ def _reduce_single_rank(
         for grad in unsharded_grads
     ]
     unsharded_grads.clear()
+    # The copies are allocated on the current stream, so only casts below
+    # allocate sharded gradients on another stream
+    grad_alloc_streams: tuple[torch.Stream, ...] = ()
     reduce_scatter_stream.wait_stream(current_stream)
     with device_handle.stream(reduce_scatter_stream):
         for fsdp_param, reduce_grad in zip(fsdp_params, reduce_grads):
@@ -977,6 +998,7 @@ def _reduce_single_rank(
             ):
                 # Allocated in the reduce-scatter stream and used in the current one
                 record_grad_output_stream(new_sharded_grad, current_stream)
+                grad_alloc_streams = (reduce_scatter_stream,)
             _accumulate_sharded_grad(fsdp_param, new_sharded_grad)
         # The copies can be the sharded gradients, which the hooks may read on
         # this stream, so keep them alive until the hooks finish
@@ -989,6 +1011,7 @@ def _reduce_single_rank(
         None,
         None,
         None,
+        grad_alloc_streams,
     )
 
 
