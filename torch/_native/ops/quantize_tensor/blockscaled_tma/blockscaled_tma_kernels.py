@@ -25,7 +25,11 @@ from .blockscaled_tma_plan import (
     _QUANT_ORIENTATION_DIM_KM,
     _QUANT_ORIENTATION_DIM_M,
 )
-from .utils import _blockscaled_quantize_group, _store_scale_groups_as_uint
+from .utils import (
+    _blockscaled_quantize_group,
+    _nvfp4_outer_reciprocal,
+    _store_scale_groups_as_uint,
+)
 
 
 _DIM_K_TILE_M_SIZE_128 = 128
@@ -327,15 +331,11 @@ class _BlockscaledTma:
         if cutlass.const_expr(is_nvfp4 and do_dim_k):
             outer_k = mPlaneScaleK[batch_idx]
             outer_scale_is_zero_k = outer_k == 0
-            reciprocal_outer_k = (
-                cutlass.Float32(0.0) if outer_k == 0 else cutlass.Float32(1.0) / outer_k
-            )
+            reciprocal_outer_k = _nvfp4_outer_reciprocal(outer_k)
         if cutlass.const_expr(is_nvfp4 and do_dim_m):
             outer_m = mPlaneScaleM[batch_idx]
             outer_scale_is_zero_m = outer_m == 0
-            reciprocal_outer_m = (
-                cutlass.Float32(0.0) if outer_m == 0 else cutlass.Float32(1.0) / outer_m
-            )
+            reciprocal_outer_m = _nvfp4_outer_reciprocal(outer_m)
 
         # wait for input data to arrive
         cute.arch.mbarrier_wait(tma_bar_ptr, 0)

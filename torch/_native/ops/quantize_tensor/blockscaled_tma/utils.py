@@ -6,7 +6,7 @@ from cutlass._mlir import ir
 from cutlass._mlir.dialects import arith, llvm, nvvm, vector
 from cutlass.cutlass_dsl import dsl_user_op, T
 
-from torch._vendor.quack.blockscaled.quantize_utils import QUANT_DTYPE_MAX
+from torch._vendor.quack.blockscaled.quantize_utils import FLT_MAX, QUANT_DTYPE_MAX
 
 
 def _ceil_div(
@@ -341,6 +341,17 @@ def _cvt_e4m3_byte_to_f32(byte, *, loc=None, ip=None):
 
 
 @cute.jit
+def _nvfp4_outer_reciprocal(outer_scale: cutlass.Float32):
+    # A positive subnormal scale can overflow on inversion.
+    reciprocal = cutlass.Float32(0.0)
+    if outer_scale != 0:
+        reciprocal = cutlass.min(
+            cutlass.Float32(1.0) / outer_scale, cutlass.Float32(FLT_MAX)
+        )
+    return reciprocal
+
+
+@cute.jit
 def _nvfp4_scale_e4m3(
     amax: cutlass.Float32,
     reciprocal_outer: cutlass.Float32,
@@ -354,7 +365,7 @@ def _nvfp4_scale_e4m3(
     scale = _cvt_rn_satfinite_e4m3x2_f32(local, local)
     reciprocal = cutlass.min(
         reciprocal_outer / _cvt_e4m3_byte_to_f32(scale),
-        cutlass.Float32(3.4028234663852886e38),
+        cutlass.Float32(FLT_MAX),
     )
     if outer_scale_is_zero:
         reciprocal = cutlass.Float32(0.0)
