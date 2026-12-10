@@ -71,7 +71,7 @@ if TYPE_CHECKING:
     )
 
 from . import config
-from .runtime.benchmarking import benchmarker
+from .runtime.benchmarking import Benchmarker, benchmarker
 from .virtualized import V
 
 
@@ -151,6 +151,19 @@ def _is_device_error(error_msg: str) -> bool:
 
 
 _NONFINITE_CHECK_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+
+
+_benchmarkers_by_class: dict[type[Benchmarker], Benchmarker] = {}
+
+
+def _request_benchmarker(request: object) -> Benchmarker:
+    """The benchmarker the request was created with, or this process's default."""
+    cls = getattr(request, "benchmarker_cls", None)
+    if cls is None or type(benchmarker) is cls:
+        return benchmarker
+    if cls not in _benchmarkers_by_class:
+        _benchmarkers_by_class[cls] = cls()
+    return _benchmarkers_by_class[cls]
 
 
 def _nonfinite_checkable(out: object) -> bool:
@@ -789,6 +802,14 @@ class BenchmarkRequest:
         self.extra_args = extra_args
         self.benchmark_with_cudagraphs = False
         self.reject_nonfinite_outputs = config.autotune_reject_nonfinite_outputs
+        # The tuning subprocess picks its own benchmarker when it starts, so carry
+        # the parent's choice: every candidate is then timed with one statistic.
+        # Only Inductor's own classes are carried; the child can import them.
+        self.benchmarker_cls: type[Benchmarker] | None = (
+            type(benchmarker)
+            if type(benchmarker).__module__ == Benchmarker.__module__
+            else None
+        )
         # Benchmark requests may execute in a long-lived subprocess whose
         # process-global Inductor config does not match the graph compiler.
         # Snapshot the effective policy so every candidate uses the same mode.
@@ -1108,7 +1129,7 @@ class GPUDeviceBenchmarkMixin:
             *input_tensors, out=out
         )
         with device_interface.device(device_idx):  # type: ignore[attr-defined]
-            res = benchmarker.benchmark(fn, device=device_type)
+            res = _request_benchmarker(self).benchmark(fn, device=device_type)
             device_interface.synchronize()  # shake out any CUDA errors
 
         return res
@@ -1170,7 +1191,7 @@ class GPUDeviceBenchmarkMixin:
 
                 fn = run_rotating_inputs
 
-            res = benchmarker.benchmark_gpu_with_cuda_graph(
+            res = _request_benchmarker(self).benchmark_gpu_with_cuda_graph(
                 fn,
                 device_type=device_type,
                 cudagraph_unroll=request.cudagraph_unroll,
@@ -1187,7 +1208,7 @@ class CPUDeviceBenchmarkMixin:
         *input_tensors: torch.Tensor,
         out: torch.Tensor | None = None,
     ) -> float:
-        return benchmarker.benchmark_cpu(fn)
+        return _request_benchmarker(self).benchmark_cpu(fn)
 
 
 class TritonBenchmarkRequest(BenchmarkRequest):
