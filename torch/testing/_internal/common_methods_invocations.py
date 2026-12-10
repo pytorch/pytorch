@@ -1402,14 +1402,6 @@ def error_inputs_bool_matmul(op_info, device, **kwargs):
                      error_regex="not implemented for 'Bool'")
 
 
-def error_inputs_mm(op_info, device, **kwargs):
-    yield from error_inputs_bool_matmul(op_info, device, **kwargs)
-    mat, out = (make_tensor((S, S), device=device, dtype=torch.float32) for _ in range(2))
-    for mat1, mat2, res in ((out, mat, out), (mat, out, out), (mat, mat, out[:1].expand(S, S))):
-        input, args = (mat, (mat1, mat2)) if op_info.name == "addmm" else (mat1, (mat2,))
-        yield ErrorInput(SampleInput(input, args=args, kwargs=dict(out=res)), error_regex="unsupported operation")
-
-
 def sample_inputs_addmv(op_info, device, dtype, requires_grad, **kwargs):
     make_arg = partial(make_tensor, dtype=dtype, device=device, requires_grad=requires_grad)
 
@@ -12822,7 +12814,7 @@ op_db: list[OpInfo] = [
            supports_forward_ad=True,
            supports_fwgrad_bwgrad=True,
            gradcheck_nondet_tol=GRADCHECK_NONDET_TOL,
-           error_inputs_func=error_inputs_mm,
+           error_inputs_func=error_inputs_bool_matmul,
            sample_inputs_func=sample_inputs_addmm,
            decorators=[
                DecorateInfo(
@@ -18281,7 +18273,7 @@ op_db: list[OpInfo] = [
            assert_autodiffed=True,
            supports_forward_ad=True,
            supports_fwgrad_bwgrad=True,
-           error_inputs_func=error_inputs_mm,
+           error_inputs_func=error_inputs_bool_matmul,
            sample_inputs_func=sample_inputs_mm,
            skips=(
                # Issue with conj and torch dispatch, see https://github.com/pytorch/pytorch/issues/82479

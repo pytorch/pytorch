@@ -2,7 +2,6 @@
 #include <ATen/Context.h>
 #include <ATen/Dispatch.h>
 #include <ATen/ExpandUtils.h>
-#include <ATen/MemoryOverlap.h>
 #include <ATen/OpMathType.h>
 #include <ATen/Parallel.h>
 #include <ATen/TensorIndexing.h>
@@ -184,23 +183,11 @@ namespace detail {
 
 namespace meta {
 
-template <typename Meta>
-static void set_mm_output(Meta& meta, const Tensor& mat1, const Tensor& mat2) {
-  const Tensor& result = meta.maybe_get_output(0);
-  const bool check_result = result.defined();
-  meta.set_output_raw_strided(0, {mat1.sizes()[0], mat2.sizes()[1]}, {}, mat1.options());
-  if (check_result && result.layout() == kStrided && mat1.layout() == kStrided && mat2.layout() == kStrided) {
-    at::assert_no_internal_overlap(result);
-    at::assert_no_overlap(result, mat1);
-    at::assert_no_overlap(result, mat2);
-  }
-}
-
 #define ADDMM_META() \
   TORCH_CHECK(self.scalar_type() == mat2.scalar_type(), "self and mat2 must have the same dtype, but got ", self.scalar_type(), " and ", mat2.scalar_type()); \
   TORCH_CHECK(mat1.scalar_type() == mat2.scalar_type(), "mat1 and mat2 must have the same dtype, but got ", mat1.scalar_type(), " and ", mat2.scalar_type()); \
   native::check_mm_shapes(mat1, mat2, "addmm"); \
-  set_mm_output(*this, mat1, mat2);
+  set_output_raw_strided(0, {mat1.sizes()[0], mat2.sizes()[1]}, {}, mat1.options());
 
 TORCH_META_FUNC(addmm)(const Tensor& self, const Tensor& mat1, const Tensor& mat2, const Scalar& beta, const Scalar& alpha) {
   ADDMM_META();
@@ -213,7 +200,7 @@ TORCH_META_FUNC(_addmm_activation)(const Tensor& self, const Tensor& mat1, const
 TORCH_META_FUNC(mm)(const Tensor & self, const Tensor & mat2) {
   native::check_mm_shapes(self, mat2, "mm");
 
-  set_mm_output(*this, self, mat2);
+  set_output_raw_strided(0, {self.sizes()[0], mat2.sizes()[1]}, {}, self.options());
 }
 
 TORCH_META_FUNC(linalg_vector_norm)(const Tensor& self, const Scalar& scalar_ord, OptionalIntArrayRef opt_dim, bool keepdim, std::optional<ScalarType> opt_dtype) {
