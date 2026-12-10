@@ -81,6 +81,7 @@ from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
     recover_orig_fp32_precision,
+    requires_cuda,
     run_tests,
     subtest,
     TestCase,
@@ -120,16 +121,19 @@ class _TestDeviceInfoTestCase(TestCase):
         self.addCleanup(device_mapping_patcher.stop)
 
 
+def _clear_dram_bandwidth_caches():
+    _get_device_dram_gbps.cache_clear()
+    get_gpu_dram_gbps.cache_clear()
+
+
 class TestDeviceDramBandwidth(_TestDeviceInfoTestCase):
     hw_classification = HardwareClassification.GENERIC
 
     def setUp(self):
         super().setUp()
 
-        _get_device_dram_gbps.cache_clear()
-        get_gpu_dram_gbps.cache_clear()
-        self.addCleanup(_get_device_dram_gbps.cache_clear)
-        self.addCleanup(get_gpu_dram_gbps.cache_clear)
+        _clear_dram_bandwidth_caches()
+        self.addCleanup(_clear_dram_bandwidth_caches)
 
     def test_get_device_info_key_uses_mapping_arch_then_name(self):
         for properties, expected in (
@@ -216,14 +220,14 @@ class TestDeviceDramBandwidth(_TestDeviceInfoTestCase):
 
 
 class TestDeviceDramBandwidthTritonFallback(TestCase):
+    """Run on CUDA/ROCm CI because these mocks require Triton's testing module."""
+
     hw_classification = HardwareClassification.CUDA
 
     def setUp(self):
         super().setUp()
-        _get_device_dram_gbps.cache_clear()
-        get_gpu_dram_gbps.cache_clear()
-        self.addCleanup(_get_device_dram_gbps.cache_clear)
-        self.addCleanup(get_gpu_dram_gbps.cache_clear)
+        _clear_dram_bandwidth_caches()
+        self.addCleanup(_clear_dram_bandwidth_caches)
 
     @unittest.skipIf(
         not triton_utils.has_triton_package(),
@@ -833,7 +837,7 @@ class TestDeviceTflops(TestCase):
         self.assertTrue(type(ret) is float)
 
 
-@unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+@requires_cuda
 class TestDeviceTflopsTritonFallback(TestCase):
     hw_classification = HardwareClassification.CUDA
 
