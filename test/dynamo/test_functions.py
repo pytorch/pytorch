@@ -5216,6 +5216,53 @@ class GraphModule(torch.nn.Module):
         opt_fn = torch.compile(backend="eager", fullgraph=True)(as_tensor_passthrough)
         self.assertEqual(opt_fn(x), as_tensor_passthrough(x))
 
+    def test_as_tensor_sequence_of_tensors_meta_device(self):
+        # constructing onto the meta device reads no leaf data, so the C++
+        # builtin fake-propagates fine and the _refs redirect must keep up:
+        # regression test for the redirect dying with "NotImplementedType
+        # object has no attribute detach_" on the unimplemented meta
+        # construction path of torch._refs.tensor
+        x = torch.tensor(3, dtype=torch.long)
+
+        def as_tensor_meta_from_list(x):
+            return torch.as_tensor([x], dtype=torch.long, device="meta")
+
+        def tensor_meta_from_list(x):
+            return torch.tensor([x], dtype=torch.long, device="meta")
+
+        for fn in (as_tensor_meta_from_list, tensor_meta_from_list):
+            opt_fn = torch.compile(backend="eager", fullgraph=True)(fn)
+            expected = fn(x)
+            actual = opt_fn(x)
+            self.assertEqual(expected.shape, actual.shape)
+            self.assertEqual(expected.dtype, actual.dtype)
+            self.assertEqual(expected.device, actual.device)
+            self.assertEqual(actual.device.type, "meta")
+
+        # only metadata of the constructed tensor is consumed
+        def as_tensor_meta_shape(x):
+            return x + torch.as_tensor([x], dtype=torch.long, device="meta").shape[0]
+
+        opt_fn = torch.compile(backend="eager", fullgraph=True)(as_tensor_meta_shape)
+        self.assertEqual(opt_fn(x), as_tensor_meta_shape(x))
+
+    @unittest.skipIf(not torch.cuda.is_available(), "requires cuda")
+    def test_as_tensor_sequence_of_tensors_meta_device_cuda(self):
+        # the meta target accepts leaves on any device, including one
+        # different from the target itself, without materializing data
+        x = torch.tensor(7, dtype=torch.long, device="cuda")
+
+        def as_tensor_meta(x):
+            return x + torch.as_tensor([x], dtype=torch.long, device="meta").shape[0]
+
+        def tensor_meta(x):
+            return x + torch.tensor([x], dtype=torch.long, device="meta").shape[0]
+
+        for fn in (as_tensor_meta, tensor_meta):
+            opt_fn = torch.compile(backend="eager", fullgraph=True)(fn)
+            self.assertEqual(opt_fn(x), fn(x))
+            self.assertEqual(opt_fn(x).item(), 8)
+
     def test_partials_as_input_partials_lambda(self):
         def fn(f0, f1, x):
             return f0(x) * f1(x)
