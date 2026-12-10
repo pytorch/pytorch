@@ -370,7 +370,7 @@ class TestCompilerBisectorDevice(TestCase):
             out = CompilerBisector.do_bisect(test_fn)
         self.assertEqual(out.backend, "inductor")
         self.assertEqual(out.subsystem, "joint_graph_passes")
-        self.assertEqual(out.bisect_number, 4)
+        self.assertEqual(out.bisect_number, 5)
         self.assertTrue("joint_custom_post_pass" in out.debug_info)
 
     def test_emulate_precision_casts(self, device):
