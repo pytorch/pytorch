@@ -10,8 +10,9 @@ import torch
 import torch._dynamo
 from torch._dynamo.device_interface import get_interface_for_device
 from torch._dynamo.utils import counters
-from torch._inductor import config
+from torch._inductor import config, decomposition as inductor_decomp
 from torch._inductor.choices import InductorChoices
+from torch._inductor.exc import InductorError
 from torch._inductor.heuristics.template.triton import (
     _shared_memory_per_block,
     BaseHeuristicSingleton,
@@ -25,7 +26,10 @@ from torch._inductor.kernel import scatter_preagg
 from torch._inductor.runtime.hints import DeviceProperties
 from torch._inductor.select_algorithm import NoValidChoicesError
 from torch._inductor.test_case import TestCase
-from torch._inductor.utils import run_and_get_code
+from torch._inductor.utils import (
+    needs_fallback_due_to_atomic_add_limitations,
+    run_and_get_code,
+)
 from torch._inductor.virtualized import V
 from torch.testing._internal.common_device_type import (
     dtypes,
@@ -55,6 +59,11 @@ def _inputs(device, rows, tokens, inner, dtype=None, hot=True):
     else:
         idx = torch.randint(0, rows, (tokens,), device=device)
     return x, idx, torch.randn(tokens, inner, device=device, dtype=dtype)
+
+
+def _has_bf16_atomics():
+    # SM90+ CUDA; elsewhere bf16 scatters take the eager fallback.
+    return not needs_fallback_due_to_atomic_add_limitations(torch.bfloat16)
 
 
 def _decomposes_embedding_backward(device):
@@ -129,9 +138,15 @@ class TestScatterPreagg(TestCase):
     def setUp(self):
         super().setUp()
         _require_template(self)
-        self.enterContext(config.patch(scatter_preagg_template=True))
-        # Deterministic mode declines the template; other suites can leave it
-        # on.
+        # Tests that enable deterministic algorithms check the sorted lowering.
+        self.enterContext(
+            config.patch(
+                scatter_preagg_template=True,
+                scatter_preagg_template_deterministic=True,
+            )
+        )
+        # Deterministic mode selects a different lowering; other suites can
+        # leave it on.
         self.enterContext(DeterministicGuard(False))
         torch._dynamo.reset()
         counters.clear()
@@ -156,7 +171,7 @@ class TestScatterPreagg(TestCase):
     def test_embedding_dense_backward(self, device, scale_grad_by_freq):
         n, v, d = 50_000, 24, 32
         idx = _hot_indices(n, v, device, dtype=torch.int32)
-        x = torch.randn(n, 224, device=device)
+        x = torch.randn(n, 224, device=device, dtype=torch.bfloat16)
 
         def fn(i, a):
             return torch.ops.aten.embedding_dense_backward(
@@ -168,8 +183,8 @@ class TestScatterPreagg(TestCase):
             idx,
             x,
             applied=_decomposes_embedding_backward(device),
-            atol=1e-2,
-            rtol=1e-3,
+            atol=5e-2,
+            rtol=2e-2,
         )
 
     @parametrize("scale_grad_by_freq", [False, True])
@@ -282,6 +297,33 @@ class TestScatterPreagg(TestCase):
 
         self._check(fn, x, idx, src, atol=1e-2)
 
+    @parametrize("op", ["scatter_add", "index_add", "index_put"])
+    @dtypes(torch.int8, torch.int16, torch.uint8)
+    def test_tiny_int_scatter(self, device, dtype, op):
+        # Too small for the template, and Triton has no atomics for these, so
+        # the eager fallback must compile and match. scatter_add declines
+        # before lowering; index_add and index_put decline in the template.
+        x = torch.zeros(8, 4, device=device, dtype=dtype)
+        idx = torch.tensor([0, 3, 3, 7, 0, 1, 3, 2], device=device)
+        src = torch.arange(32, device=device, dtype=dtype).view(8, 4)
+        self._check(_SCATTER_FNS[op], x, idx, src, applied=False, atol=0, rtol=0)
+        self.assertEqual(_count("skipped_too_small"), 1)
+
+    @dtypes(torch.int16, torch.bfloat16)
+    def test_empty_index_scatter_reduce(self, device, dtype):
+        # An empty scatter the template could take from the eager fallback
+        # emits no kernel, as the regular lowering does.
+        x = torch.ones(8, 4, device=device, dtype=dtype)
+        idx = torch.zeros(0, 4, device=device, dtype=torch.int64)
+        src = torch.ones(0, 4, device=device, dtype=dtype)
+
+        def fn(x, i, s):
+            return x.scatter_reduce(0, i, s, "sum", include_self=False)
+
+        code = self._check(fn, x, idx, src, applied=False, atol=0, rtol=0)
+        self.assertEqual(_count("skipped_too_small"), 0)
+        self.assertNotIn("aten.scatter_reduce_", code)
+
     def test_declines_without_device_target(self, device):
         # A device that does not report the target's properties (e.g. no
         # shared memory size) declines rather than failing the compile.
@@ -303,18 +345,91 @@ class TestScatterPreagg(TestCase):
             _count("skipped_epilogue_fusion_with_atomic_add"),
             1,
         )
+        # The sorted lowering replaces the eager fallback, which cannot fuse.
+        counters.clear()
+        torch._dynamo.reset()
+        with DeterministicGuard(True):
+            self._check(_SCATTER_FNS["index_add"], x, idx, v)
+        self.assertEqual(_count("sorted"), 1)
+        if needs_fallback_due_to_atomic_add_limitations(torch.bfloat16):
+            # As does the fp32 copy of a dtype without atomics.
+            counters.clear()
+            torch._dynamo.reset()
+            fn = torch.compile(_SCATTER_FNS["index_add"], fullgraph=True)
+            fn(x.bfloat16(), idx, v.bfloat16())
+            self.assertEqual(_count("fp32_copy"), 1)
+            self.assertNotIn(
+                "scatter_preagg_skipped_epilogue_fusion_with_atomic_add",
+                counters["inductor"],
+            )
 
-    @parametrize("op", list(_SCATTER_FNS))
-    def test_deterministic_left_to_eager(self, device, op):
-        # Deterministic mode keeps eager's kernels.
-        x = torch.zeros(32, 256, device=device)
+    @dtypes(torch.float32, torch.int16)
+    def test_sorted_computed_index_padding(self, device, dtype):
+        # The key kernel's padding lanes compute an out-of-range index from
+        # the loads they mask, which its bounds check must ignore.
+        labels = torch.randint(1, 1001, (10_007,), device=device)
+        w = torch.ones(10_007, device=device, dtype=dtype)
+
+        def fn(labels, w):
+            out = torch.zeros(1000, device=device, dtype=dtype)
+            return out.scatter_add_(0, labels - 1, w)
+
+        self.enterContext(DeterministicGuard(True))
+        self._check(fn, labels, w, atol=0, rtol=0)
+        self.assertEqual(_count("sorted"), 1)
+
+    @parametrize(
+        "dtype,op",
+        # Eager has no deterministic integer scatter(reduce='add').
+        [
+            (dtype, op)
+            for dtype in (torch.float32, torch.bfloat16, torch.int16)
+            for op in _SCATTER_FNS
+            if dtype.is_floating_point or op != "scatter_reduce_add"
+        ],
+        name_fn=lambda dtype, op: op,
+    )
+    @config.patch(scatter_preagg_template_deterministic=False)
+    def test_deterministic_left_to_eager(self, device, dtype, op):
+        # Without the opt-in, deterministic mode keeps eager's kernels.
+        x = torch.zeros(32, 256, device=device, dtype=dtype)
         idx = _hot_indices(1 << 16, 32, device)
-        v = torch.randn(1 << 16, 256, device=device)
+        if dtype.is_floating_point:
+            v = torch.randn(1 << 16, 256, device=device).to(dtype)
+        else:
+            v = torch.randint(-3, 4, (1 << 16, 256), device=device).to(dtype)
         self.enterContext(DeterministicGuard(True))
         # index_put runs the same kernel as eager, summing in the same order.
         tol = {"atol": 0, "rtol": 0} if op == "index_put" else {}
         code = self._check(_SCATTER_FNS[op], x, idx, v, applied=False, **tol)
+        self.assertEqual(_count("sorted"), 0)
         self.assertRegex(code, r"aten\.(index_put_|index_add|scatter)")
+
+    def test_deterministic_bf16_large_output(self, device):
+        # Deterministic bf16 uses the sorted lowering, which does not stage in
+        # fp32, so the fp32-copy size decline does not apply.
+        x = torch.randn(100_000, 8, device=device, dtype=torch.bfloat16)
+        idx = torch.randint(0, 100_000, (8192,), device=device)
+        v = torch.randn(8192, 8, device=device, dtype=torch.bfloat16)
+
+        fn = _SCATTER_FNS["index_put"]
+        self.enterContext(DeterministicGuard(True))
+        self._check(fn, x, idx, v, atol=2e-2, rtol=2e-2)
+        self.assertEqual(_count("sorted"), 1)
+        self.assertEqual(_count("skipped_fp32_copy_too_large"), 0)
+
+    def test_tiny_uint8_index_add_negative_alpha(self, device):
+        x = torch.zeros(5, 5, device=device, dtype=torch.uint8)
+        idx = torch.arange(5, device=device, dtype=torch.int32)
+        src = torch.arange(25, device=device, dtype=torch.uint8).view(5, 5)
+
+        def fn(x, i, s):
+            return x.index_add(0, i, s, alpha=-1)
+
+        # The negative alpha wraps around in the sorted template as in eager.
+        with config.patch(scatter_preagg_template_min_numel=0):
+            self._check(fn, x, idx, src, atol=0, rtol=0)
+        self.assertEqual(_count("sorted"), 1)
 
     def test_inplace_graph_inputs(self, device):
         # Mutating graph inputs in place still reaches the template.
@@ -333,11 +448,12 @@ class TestScatterPreagg(TestCase):
             self._check(fn, *outs, idx, scatter_idx, vals, atol=1e-2, rtol=1e-3)
         self.assertEqual(_count("applied"), 2)
 
+    @parametrize("deterministic", [False, True])
     @parametrize(
         "producer",
         ["cumsum_values", "cumsum_indices", "layer_norm_embedding", "cumsum_embedding"],
     )
-    def test_realized_unfrozen_inputs(self, device, producer):
+    def test_realized_unfrozen_inputs(self, device, producer, deterministic):
         # Values and indices from realized buffers whose layouts are still
         # flexible are traced while planning, which needs them fixed.
         n, rows, d = 20_000, 64, 32
@@ -356,6 +472,7 @@ class TestScatterPreagg(TestCase):
                 return embedding_backward(grad, i, rows, -1, False)
             return embedding_backward(v, i.cumsum(0) % rows, rows, -1, False)
 
+        self.enterContext(DeterministicGuard(deterministic))
         self._check(fn, x, idx, v, atol=1e-1, rtol=1e-3)
 
     def _no_valid_choices(self, fail_on):
@@ -431,38 +548,56 @@ class TestScatterPreagg(TestCase):
                 applied=False,
             )
 
-    def test_no_valid_choices_falls_back(self, device):
+    @parametrize("deterministic", [False, True])
+    def test_no_valid_choices_falls_back(self, device, deterministic):
         # With no valid template choice nothing has been emitted, so the regular
         # lowering takes the scatter.
         selected = self._no_valid_choices(fail_on=1)
+        self.enterContext(DeterministicGuard(deterministic))
         x, idx, v = _inputs(device, 64, 20_000, 32)
         code = self._check(_SCATTER_FNS["index_add"], x, idx, v, applied=False)
         self.assertEqual(len(selected), 1)
         self.assertEqual(_count("skipped_codegen_failed"), 1)
-        self.assertIn("tl.atomic_add(", code)
+        self.assertEqual(
+            "aten.index_put_" in code or "aten.index_add_" in code, deterministic
+        )
+
+    def test_no_valid_choices_after_first_stage_raises(self, device):
+        # The sorted lowering's chunk stage has already mutated the output when
+        # the merge stage fails, so falling back would apply the scatter twice.
+        selected = self._no_valid_choices(fail_on=2)
+        self.enterContext(DeterministicGuard(True))
+        x, idx, v = _inputs(device, 64, 20_000, 32)
+        with self.assertRaisesRegex(InductorError, "NoValidChoicesError"):
+            torch.compile(_SCATTER_FNS["index_add"], fullgraph=True)(x, idx, v)
+        self.assertEqual(selected, ["scatter_sorted_chunk", "scatter_sorted_merge"])
 
     @config.patch(scatter_preagg_template_min_saved=-1.0)
     @parametrize("dups", [False, True])
-    def test_wide_slices(self, device, dups):
+    @dtypes(torch.float32, torch.bfloat16)
+    def test_wide_slices(self, device, dups, dtype):
         # Wide slices of blocks with and without duplicates.
-        x = torch.zeros(1024, 256, device=device)
+        x = torch.zeros(1024, 256, device=device, dtype=dtype)
         tok = torch.arange(65_536, device=device)
         idx = (tok // 2 if dups else tok) % 1024
-        v = torch.randn(65_536, 256, device=device)
+        v = torch.randn(65_536, 256, device=device, dtype=dtype)
         fn = _SCATTER_FNS["index_put"]
         ref = fn(x.double(), idx, v.double())
         with _with_configs(_cfg(64, 64, 4, 4)):
             out, (code,) = run_and_get_code(
                 torch.compile(fn, fullgraph=True), x.clone(), idx, v
             )
-        self.assertEqual(out.double(), ref, atol=ref.abs().max().item() * 1e-5, rtol=0)
+        scale = 1e-5 if dtype == torch.float32 else 1e-2
+        self.assertEqual(out.double(), ref, atol=ref.abs().max().item() * scale, rtol=0)
         self.assertEqual(_count("applied"), 1)
         self.assertIn("BLOCK_D : tl.constexpr = 64", code)
 
-    def test_static_inner_shifted(self, device):
+    @parametrize("deterministic", [False, True])
+    def test_static_inner_shifted(self, device, deterministic):
         # A static row size no inner block divides shifts its last block back
         # over part of the one before it, whose lanes it masks.
         x, idx, v = _inputs(device, 100, 20_000, 1040, hot=False)
+        self.enterContext(DeterministicGuard(deterministic))
         with _with_configs(_cfg(64, 64, 4, 4)):
             code = self._check(_SCATTER_FNS["index_add"], x, idx, v)
         self.assertIn("INNER_SHIFT : tl.constexpr = True", code)
@@ -494,15 +629,17 @@ class TestScatterPreagg(TestCase):
         with _with_configs(_cfg(512, 16, 4, 4)):
             self._check(fn, x, dst, h, src, w, atol=1e-3)
 
-    def test_plain_vec_narrower_than_block(self, device):
-        # Single columns have 1-wide plain blocks, which vector atomics must not
-        # be promised.
-        x = torch.zeros(1024, device=device)
+    @dtypes(torch.float16, torch.float32)
+    def test_plain_vec_narrower_than_block(self, device, dtype):
+        # Single columns have 1-wide plain blocks, which two-element (fp16)
+        # vector atomics must not be promised.
+        x = torch.zeros(1024, device=device, dtype=dtype)
         idx = torch.randint(0, 1024, (50_000,), device=device)
-        v = torch.randn(50_000, device=device)
+        v = torch.randn(50_000, device=device, dtype=dtype)
 
         fn = _SCATTER_FNS["index_add"]
-        code = self._check(fn, x, idx, v)
+        tol = {"atol": 0.5, "rtol": 1e-2} if dtype == torch.float16 else {}
+        code = self._check(fn, x, idx, v, **tol)
         self.assertIn("PLAIN_D : tl.constexpr = 1", code)
         plain_vec = re.search(r"PLAIN_VEC : tl.constexpr = (\d+)", code)
         self.assertIsNotNone(plain_vec)
@@ -530,33 +667,98 @@ class TestScatterPreagg(TestCase):
 
         self._check(fn, x, idx, src)
 
-    @parametrize("op", ["index_put", "scatter_add", "scatter_reduce"])
-    def test_declined_emits_regular_lowering(self, device, op):
-        # A scatter the template declines must still be lowered, to atomics.
+    @parametrize("op", list(_SCATTER_FNS))
+    def test_bf16(self, device, op):
         fn = _SCATTER_FNS[op]
-        x = torch.randn(4096, 8, device=device)
+        x = torch.randn(24, 64, device=device).bfloat16()
+        idx = _hot_indices(50_000, 24, device)
+        v = torch.randn(50_000, 64, device=device).bfloat16()
+
+        # Accumulated in an fp32 copy, so each destination is rounded once.
+        self._check_16bit(fn, x, idx, v, staged=True)
+
+    @parametrize("reason", ["too_small", "fp32_copy_too_large"])
+    @parametrize("op", ["index_put", "scatter_reduce"])
+    def test_bf16_declined_falls_back(self, device, reason, op):
+        # A scatter the template declines for its size must still be lowered:
+        # to atomics where bf16 has them, otherwise to the eager fallback the
+        # template lifted it off.
+        fn = _SCATTER_FNS[op]
+        rows, n = (1000, 400) if reason == "too_small" else (100_000, 8192)
+        x = torch.randn(rows, 8, device=device).bfloat16()
+        idx = torch.randint(0, rows, (n,), device=device)
+        v = torch.randn(n, 8, device=device).bfloat16()
+
+        code = self._check(fn, x, idx, v, applied=False, atol=2e-2, rtol=2e-2)
+        # Recorded once, by whichever lowering declined.
+        self.assertEqual(_count(f"skipped_{reason}"), 1)
+        self.assertEqual("tl.atomic_add(" in code, _has_bf16_atomics())
+        # Nothing set up for the template is left behind.
+        torch._dynamo.reset()
+        with config.patch(scatter_preagg_template=False):
+            _, (regular,) = run_and_get_code(
+                torch.compile(fn, fullgraph=True), x.clone(), idx, v
+            )
+        self.assertEqual(code.count("@triton.jit"), regular.count("@triton.jit"))
+
+    @config.patch(scatter_preagg_template_min_numel=0)
+    def test_fp16_copy_too_large_falls_back(self, device):
+        # fp16 into few destinations stages in fp32 too, which declines_numel
+        # does not predict: the template checks again once it has the plan.
+        x = torch.randn(64, 8, device=device).half()
+        idx = torch.randint(0, 64, (20,), device=device)
+        v = torch.randn(20, 8, device=device).half()
+
+        fn = _SCATTER_FNS["index_add"]
+        self._check(fn, x, idx, v, applied=False, atol=1e-2, rtol=1e-2)
+        self.assertEqual(_count("skipped_fp32_copy_too_large"), 1)
+
+    @parametrize(
+        "mode", ["deterministic", "inductor_deterministic", "bf16", "int8", "int16"]
+    )
+    @parametrize("op", ["index_put", "scatter_add", "scatter_reduce"])
+    def test_declined_emits_regular_lowering(self, device, mode, op):
+        # A scatter the template declines must still be lowered: to the eager
+        # fallback where it bypassed that (deterministic algorithms, bf16
+        # without atomics, and 8/16-bit ints), otherwise to atomics.
+        fn = _SCATTER_FNS[op]
+        dtype = {"bf16": torch.bfloat16, "int8": torch.int8, "int16": torch.int16}.get(
+            mode, torch.float32
+        )
+        # Few writes per destination keep the eager bf16 fallback accurate.
+        make = torch.randn if dtype.is_floating_point else torch.ones
+        x = make(4096, 8, device=device).to(dtype)
         idx = torch.randint(0, 4096, (20_000,), device=device)
-        v = torch.randn(20_000, 8, device=device)
+        v = make(20_000, 8, device=device).to(dtype)
         ref = fn(x.double(), idx, v.double())
-        with unittest.mock.patch.object(
-            scatter_preagg,
-            "_try_template",
-            side_effect=scatter_preagg._Decline("test"),
+        with (
+            unittest.mock.patch.object(
+                scatter_preagg,
+                "_try_template",
+                side_effect=scatter_preagg._Decline("test"),
+            ),
+            config.patch(deterministic=mode == "inductor_deterministic"),
+            DeterministicGuard(mode == "deterministic"),
         ):
             out, codes = run_and_get_code(
                 torch.compile(fn, fullgraph=True), x.clone(), idx, v
             )
         self.assertEqual(out.double(), ref, atol=ref.abs().max().item() * 2e-2, rtol=0)
-        self.assertIn("tl.atomic_add(", "\n".join(codes))
+        code = "\n".join(codes)
+        if mode == "inductor_deterministic" or (mode == "bf16" and _has_bf16_atomics()):
+            self.assertIn("tl.atomic_add(", code)
+        else:
+            self.assertNotIn("tl.atomic_add(", code)
+            self.assertIn(
+                "aten.index_put_" if op == "index_put" else "aten.scatter_reduce_.two(",
+                code,
+            )
 
-    def test_too_small_declines(self, device):
-        x, idx, v = _inputs(device, 64, 100, 32)
-        self._check(_SCATTER_FNS["index_add"], x, idx, v, applied=False)
-        self.assertEqual(_count("skipped_too_small"), 1)
-
+    @parametrize("deterministic", [False, True])
     @parametrize("op", ["scatter", "index_put"])
-    def test_skip_overwriting_scatter(self, device, op):
-        # Only accumulating scatters reach the template.
+    def test_skip_overwriting_scatter(self, device, deterministic, op):
+        # Only accumulating scatters reach the template, in deterministic mode
+        # too.
         x = torch.randn(64, 32, device=device)
         idx = torch.randint(0, 64, (20_000, 32), device=device)
         # Equal values make the duplicate writes' order irrelevant.
@@ -567,6 +769,7 @@ class TestScatterPreagg(TestCase):
                 return x.scatter(0, i, v)
             return torch.index_put(x, (i[:, 0],), v, accumulate=False)
 
+        self.enterContext(DeterministicGuard(deterministic))
         self._check(fn, x, idx, v, applied=False)
 
     @config.patch(max_autotune=True)
@@ -727,9 +930,11 @@ class TestScatterPreagg(TestCase):
         self.assertEqual(_count("applied"), 1)
 
     @parametrize("wrapper", ["cpp", "aoti"])
-    def test_wrappers(self, device, wrapper):
+    @parametrize("deterministic", [False, True])
+    def test_wrappers(self, device, wrapper, deterministic):
         x, idx, v = _inputs(device, 24, 20_000, 32)
         model = _IndexPut()
+        self.enterContext(DeterministicGuard(deterministic))
         if wrapper == "cpp":
             with config.patch(cpp_wrapper=True):
                 self._check(model, x, idx, v)
@@ -739,6 +944,7 @@ class TestScatterPreagg(TestCase):
             out = torch._inductor.aoti_load_package(path)(x, idx, v)
             self.assertEqual(out, model(x, idx, v), atol=1e-3, rtol=1e-4)
         self.assertEqual(_count("applied"), 1)
+        self.assertEqual(_count("sorted"), int(deterministic))
 
     def test_aoti_dynamic_rows(self, device):
         # AOTI never checks guards, so a model exported at 1000 rows must not
@@ -766,15 +972,36 @@ class TestScatterPreagg(TestCase):
         out = torch._inductor.aoti_load_package(path)(x, idx, v)
         self.assertEqual(out, _IndexPut()(x, idx, v), atol=1e-3, rtol=1e-4)
 
-    @dtypes(torch.float64, torch.int32)
+    @dtypes(
+        torch.float16,
+        torch.float64,
+        torch.int64,
+        torch.int32,
+        torch.int16,
+        torch.int8,
+        torch.uint8,
+    )
     def test_dtypes(self, device, dtype):
         x = torch.zeros(20, 16, device=device, dtype=dtype)
         idx = _hot_indices(20_000, 20, device)
         if dtype.is_floating_point:
             v = torch.randn(20_000, 16, device=device).to(dtype)
         else:
-            v = torch.randint(-5, 5, (20_000, 16), device=device, dtype=dtype)
-        self._check(_SCATTER_FNS["index_put"], x, idx, v, atol=1e-6, rtol=1e-6)
+            # Small integer outputs wrap around, as in eager.
+            low = 0 if dtype == torch.uint8 else -5
+            v = torch.randint(low, 5, (20_000, 16), device=device, dtype=dtype)
+
+        fn = _SCATTER_FNS["index_put"]
+        if dtype in (torch.int16, torch.int8, torch.uint8):
+            # No Triton atomics for these; plain Inductor fails to compile them.
+            self._check(fn, x, idx, v, atol=0, rtol=0)
+            self.assertEqual(_count("sorted"), 1)
+        elif dtype == torch.float16:
+            # Few destinations, so fp16 is accumulated in an fp32 copy, as bf16
+            # always is, and each destination is rounded once.
+            self._check_16bit(fn, x, idx, v, staged=True)
+        else:
+            self._check(fn, x, idx, v, atol=1e-6, rtol=1e-6)
 
     @config.patch(scatter_preagg_template_min_numel=0)
     @parametrize(
@@ -798,6 +1025,53 @@ class TestScatterPreagg(TestCase):
             return x.index_put_((i,), v, accumulate=True)
 
         self._check(fn, x, idx, v, atol=2e-3, rtol=1e-4)
+
+    def _require_fp16_matrix(self, device):
+        target = V.choices.get_scatter_preagg_target(torch.device(device))
+        if not target.fp16_matrix_preagg:
+            self.skipTest("the device target does not take the fp16 matrix product")
+
+    def _check_16bit(self, fn, x, idx, v, staged):
+        """Compare a 16-bit scatter with an fp32 reference, within 1% (3% for the
+        matrix product) of its largest finite value, and check that it took the
+        fp32 copy if ``staged``, else the matrix product."""
+        rel_tol = 1e-2 if staged else 3e-2
+        ref = fn(x.float(), idx, v.float())
+        out, codes = run_and_get_code(
+            torch.compile(fn, fullgraph=True), x.clone(), idx, v
+        )
+        self.assertEqual(out.dtype, x.dtype)
+        out = out.float()
+        self.assertEqual(out.isnan(), ref.isnan())
+        self.assertEqual(out.isinf(), ref.isinf())
+        finite = ref.isfinite()
+        scale = ref[finite].abs().max().item()
+        self.assertEqual(out[finite], ref[finite], atol=scale * rel_tol, rtol=0)
+        self.assertEqual(_count("applied"), 1)
+        self.assertEqual(_count("fp32_copy"), int(staged))
+        self.assertEqual("tl.dot(" in "\n".join(codes), not staged)
+
+    @parametrize(
+        "rows,d,n,kind",
+        [(20, 64, 50000, "matrix"), (4096, 128, 50000, "matrix")]
+        + [(300, 100, 30000, "matrix"), (64, 320, 20000, "matrix")]
+        # Blocks too narrow for the product sort, so with few destinations they
+        # accumulate in fp32 like other fp16 rows.
+        + [(20, 40, 50000, "staged"), (20, 80, 50000, "staged")]
+        # A block's inf or nan values must not spread nan (0 * inf) into the
+        # other destinations of its product.
+        + [(20, 64, 50000, "non_finite"), (4096, 64, 50000, "non_finite")],
+        name_fn=lambda rows, d, n, kind: f"{kind}_{rows}x{d}",
+    )
+    def test_fp16_matrix_preagg(self, device, rows, d, n, kind):
+        self._require_fp16_matrix(device)
+        x = torch.randn(rows, d, device=device).half()
+        idx = _hot_indices(n, rows, device)
+        v = torch.randn(n, d, device=device).half()
+        if kind == "non_finite":
+            v[torch.nonzero(idx == 3)[0], 5] = float("inf")
+            v[torch.nonzero(idx == 7)[0], 9] = float("nan")
+        self._check_16bit(_SCATTER_FNS["index_put"], x, idx, v, kind == "staged")
 
     @parametrize(
         "min_saved,hot_fraction",
@@ -849,15 +1123,17 @@ class TestScatterPreagg(TestCase):
         self.assertEqual(_count("applied"), 1)
         self.assertEqual(counters["stats"]["unique_graphs"], 1)
 
-    @parametrize("dim", ["inner", "batch"])
+    @parametrize("dim", ["inner", "batch", "deterministic"])
     def test_dynamic_inner_shifted(self, device, dim):
         # Aligned row sizes no tile divides shift their last inner block back
         # rather than recompiling per tile, including a batch dimension the
-        # destination does not index, which is part of the inner size.
+        # destination does not index, which is part of the inner size, and
+        # in the sorted lowering.
         def fn(x, i, v):
             return x.index_add(1 if dim == "batch" else 0, i, v)
 
         compiled = torch.compile(fn, fullgraph=True, dynamic=True)
+        self.enterContext(DeterministicGuard(dim == "deterministic"))
         for size in (12, 8, 6, 10) if dim == "batch" else (2048, 1040, 1536, 1296):
             if dim == "batch":
                 x = torch.zeros(size, 100, 64, device=device)
@@ -877,7 +1153,28 @@ class TestScatterPreagg(TestCase):
             self.assertEqual(out, expect, atol=1e-3, rtol=1e-3)
         self.assertEqual(counters["stats"]["unique_graphs"], 1)
 
-    def test_materialized_keys_read_output(self, device):
+    def test_deterministic_dynamic(self, device):
+        fn = _SCATTER_FNS["index_put"]
+        compiled = torch.compile(fn, fullgraph=True, dynamic=True)
+        self.enterContext(DeterministicGuard(True))
+        # Token counts on both sides of the sort's int16 index range.
+        for n, rows, d in [
+            (1000, 5, 40),
+            (40_000, 24, 72),
+            (30_001, 24, 72),
+            (20_000, 50, 3),
+        ]:
+            x, idx, v = _inputs(device, rows, n, d)
+            ref = fn(x.double(), idx, v.double())
+            out1 = compiled(x.clone(), idx, v)
+            out2 = compiled(x.clone(), idx, v)
+            self.assertEqual(out1.double(), ref, atol=1e-4, rtol=1e-5)
+            self.assertEqual(out1, out2, atol=0, rtol=0)
+        self.assertEqual(_count("sorted"), 1)
+        self.assertEqual(counters["stats"]["unique_graphs"], 1)
+
+    @parametrize("deterministic", [False, True])
+    def test_materialized_keys_read_output(self, device, deterministic):
         x = torch.randint(0, 16, (16, 32), device=device).float()
         v = torch.randn(16 * 64, 32, device=device)
 
@@ -885,6 +1182,7 @@ class TestScatterPreagg(TestCase):
             i = x[:, 0].long().clamp(0, 15).repeat(64)
             return x.index_put_((i,), v, accumulate=True)
 
+        self.enterContext(DeterministicGuard(deterministic))
         self._check(fn, x, v)
         self.assertEqual(_count("materialized_keys"), 1)
 
@@ -933,33 +1231,38 @@ class TestScatterPreagg(TestCase):
             self._check(lambda x, i, v: x.index_add_(0, i, v), x, idx, v, rtol=1e-3)
         self.assertEqual(_count("output_copy"), 1)
 
-    def test_output_copies(self, device):
+    @dtypes(torch.float32, torch.bfloat16)
+    def test_output_copies(self, device, dtype):
         # Many writes per element spread over copies of the output; rows no
         # token writes keep -0.0.
         n = 1 << 18
-        x = torch.full((64, 32), -0.0, device=device)
+        x = torch.full((64, 32), -0.0, device=device, dtype=dtype)
         idx = _hot_indices(n, 32, device)
-        v = torch.randn(n, 32, device=device)
+        v = torch.randn(n, 32, device=device, dtype=dtype)
 
         fn = _SCATTER_FNS["index_put"]
-        code = self._check(fn, x, idx, v, atol=0.1, rtol=1e-3)
+        tol = 1e-3 if dtype == torch.float32 else 0.05
+        code = self._check(fn, x, idx, v, atol=tol * 100, rtol=tol)
         self.assertGreater(_copies(code), 1)
         self.assertEqual(_count("copies"), 1)
+        self.assertEqual(_count("fp32_copy"), dtype == torch.bfloat16)
         out = torch.compile(fn, fullgraph=True)(x, idx, v)
         self.assertTrue(out[32:].signbit().all())
 
+    @dtypes(torch.float32, torch.bfloat16)
     @parametrize(
         "rows,tokens",
         [(1 << 16, 1 << 18), (64, 50_000)],
         name_fn=lambda rows, tokens: "few_writes" if rows > 1024 else "few_tokens",
     )
-    def test_no_output_copies(self, device, rows, tokens):
+    def test_no_output_copies(self, device, dtype, rows, tokens):
         # Few writes per element, or too few tokens to serialize a hot
         # destination's atomics, do not pay for the copies.
-        x, idx, v = _inputs(device, rows, tokens, 32)
+        x, idx, v = _inputs(device, rows, tokens, 32, dtype=dtype)
 
         fn = _SCATTER_FNS["index_put"]
-        self._check(fn, x, idx, v, atol=0.1, rtol=1e-3)
+        tol = 1e-3 if dtype == torch.float32 else 0.05
+        self._check(fn, x, idx, v, atol=tol * 100, rtol=tol)
         self.assertEqual(_count("copies"), 0)
 
     def test_output_copies_dynamic_rows(self, device):
@@ -1021,8 +1324,9 @@ class TestScatterPreagg(TestCase):
         self.assertIn("COPY_NUMEL : tl.constexpr = 1728", code)
         self.assertEqual(_count("copies"), 1)
 
+    @parametrize("deterministic", [False, True])
     @parametrize("transposed", [False, True])
-    def test_replan_when_output_layout_changes(self, device, transposed):
+    def test_replan_when_output_layout_changes(self, device, deterministic, transposed):
         # The output is planned against its layout so far and frozen only after
         # the plan's declines pass. A computed output that decide_layout() gives
         # other strides than that is planned again.
@@ -1035,6 +1339,7 @@ class TestScatterPreagg(TestCase):
                 return x.t().index_add(1, i, v.t()).t()
             return x.index_add(0, i, v)
 
+        self.enterContext(DeterministicGuard(deterministic))
         with unittest.mock.patch.object(
             scatter_preagg, "_plan", wraps=scatter_preagg._plan
         ) as plan:
@@ -1044,6 +1349,72 @@ class TestScatterPreagg(TestCase):
             first, replanned = (call.args[0] for call in plan.call_args_list)
             self.assertNotEqual(first.stride, replanned.stride)
             self.assertEqual(first.size, replanned.size)
+
+    def test_replan_turns_on_fp32_copy(self, device):
+        # Planned contiguous, the fp16 inner dimension takes the matrix product
+        # in fp16; the final transposed strides make it stage into an fp32 copy.
+        self._require_fp16_matrix(device)
+        x = torch.zeros(64, 16, device=device, dtype=torch.float16)
+        idx = torch.randint(0, 16, (30_000,), device=device)
+        v = torch.randn(30_000, 64, device=device, dtype=torch.float16)
+
+        def fn(x, i, v):
+            return x.t().index_add(0, i, v)
+
+        with unittest.mock.patch.object(
+            scatter_preagg, "_plan", wraps=scatter_preagg._plan
+        ) as plan:
+            out = torch.compile(fn, fullgraph=True)(x, idx, v)
+        ref = fn(x.double(), idx, v.double())
+        # The output is planned again for its final strides, then the fp32
+        # copy it stages into is planned.
+        first, replanned, staged = (call.args[0] for call in plan.call_args_list)
+        self.assertNotEqual(first.stride, replanned.stride)
+        self.assertEqual(replanned.dtype, torch.float16)
+        self.assertEqual(staged.dtype, torch.float32)
+        self.assertEqual(_count("fp32_copy"), 1)
+        # Accumulating in fp16 is off by about 0.4 here.
+        self.assertEqual(out.double(), ref, atol=0.1, rtol=0)
+
+    def _check_deterministic(self, fn, *args, tol):
+        ref = fn(*[a.double() if a.is_floating_point() else a.clone() for a in args])
+        ref = ref.double()
+        compiled = torch.compile(fn, fullgraph=True)
+        with DeterministicGuard(True):
+            out1, (code,) = run_and_get_code(compiled, *[a.clone() for a in args])
+            out2 = compiled(*[a.clone() for a in args])
+        self.assertEqual(out1.double(), ref, atol=ref.abs().max().item() * tol, rtol=0)
+        self.assertEqual(out1, out2, atol=0, rtol=0)
+        self.assertEqual(_count("sorted"), 1)
+        self.assertNotIn("tl.atomic_add(", code)
+
+    @parametrize(
+        "case",
+        ["index_put", "index_add", "scatter_add", "one_key", "unique", "int32", "view"],
+    )
+    def test_deterministic(self, device, case):
+        n, rows, d = 30_000, 50, 24
+        dtype = torch.int32 if case == "int32" else torch.float32
+        x = torch.zeros(rows, d, device=device, dtype=dtype)
+        v = torch.randn(n, d, device=device).to(dtype)
+        idx = _hot_indices(n, rows, device)
+        fn = _SCATTER_FNS.get(case, _SCATTER_FNS["index_put"])
+        if case == "one_key":
+            # One segment spanning every chunk.
+            idx = torch.zeros_like(idx)
+        elif case == "unique":
+            x = torch.zeros(n, d, device=device)
+            idx = torch.randperm(n, device=device)
+        elif case == "int32":
+            v = torch.randint(-5, 5, (n, d), device=device, dtype=dtype)
+        elif case == "view":
+            x = torch.zeros(rows, 3, device=device)
+            v = torch.randn(n, 1, device=device)
+
+            def fn(x, i, v):
+                return x[:, 1:2].index_add_(0, i, v)
+
+        self._check_deterministic(fn, x, idx, v, tol=1e-5)
 
     def test_index_width_covers_tokens(self, device):
         # Broadcast indices into a small output can iterate past int32 tokens.
@@ -1108,6 +1479,7 @@ class TestScatterPreagg(TestCase):
         rocm = torch.version.hip is not None
         self.assertEqual(target.atomic_vec, 2 if rocm else 0)
         self.assertEqual(target.plain_atomic_bytes, 4 if rocm else 0)
+        self.assertEqual(target.fp16_matrix_preagg, rocm)
 
     @config.patch(scatter_preagg_template=False)
     def test_disabled(self, device):
@@ -1116,7 +1488,8 @@ class TestScatterPreagg(TestCase):
         fn = _SCATTER_FNS["index_put"]
         self._check(fn, x, idx, v, applied=False)
 
-    def test_epilogue_fusion_disabled(self, device):
+    @parametrize("deterministic", [False, True])
+    def test_epilogue_fusion_disabled(self, device, deterministic):
         # The template's own output is a placeholder; fusing a consumer onto it
         # would never generate the consumer's code. The placeholder holds
         # (tokens + the largest block) * inner elements; a pointwise consumer of
@@ -1132,6 +1505,7 @@ class TestScatterPreagg(TestCase):
 
         block_t, rows, d = 256, 4096, 16
         x, idx, v = _inputs(device, rows, rows - block_t, d)
+        self.enterContext(DeterministicGuard(deterministic))
         with (
             _with_configs(_cfg(block_t, 16, 1, 2)),
             unittest.mock.patch.object(
@@ -1141,8 +1515,9 @@ class TestScatterPreagg(TestCase):
             self._check(
                 lambda x, i, v: x.index_add(0, i, v).relu(), x, idx, v, atol=1e-3
             )
-        (template_buf,) = selected
-        self.assertIs(template_buf.allow_epilogue_fusion, False)
+        self.assertEqual(len(selected), 2 if deterministic else 1)
+        for template_buf in selected:
+            self.assertIs(template_buf.allow_epilogue_fusion, False)
 
 
 class TestScatterPreaggConfigs(TestCase):
@@ -1154,6 +1529,8 @@ class TestScatterPreaggConfigs(TestCase):
     def setUp(self):
         super().setUp()
         _isolate_heuristics(self)
+        # Other suites can leave deterministic mode on.
+        self.enterContext(DeterministicGuard(False))
 
     def _configs(self, target, *args, rocm=True, **kwargs):
         cls = ROCmConfigHeuristic if rocm else CUDAConfigHeuristic
@@ -1166,8 +1543,8 @@ class TestScatterPreaggConfigs(TestCase):
         self.assertLessEqual(cfg.block_t, 1024)
         self.assertLessEqual(cfg.block_d, 1 << (num_inner - 1).bit_length())
         # Configs keep the lanes per program across warp sizes: 128 or 256
-        # threads.
-        self.assertIn(cfg.num_warps * target.warp_size, (128, 256))
+        # threads, or one warp for the matrix product.
+        self.assertIn(cfg.num_warps * target.warp_size, (target.warp_size, 128, 256))
         if num_inner % cfg.block_d:
             # Ragged sort/scan tiles use about 16 bytes of LDS per element.
             self.assertLessEqual(
@@ -1175,15 +1552,59 @@ class TestScatterPreaggConfigs(TestCase):
             )
 
     @parametrize("rocm", [False, True])
+    def test_deterministic_config_independent_of_device(self, rocm):
+        # The sorted lowering's token blocks fix its summation order.
+        def block_t(num_sms, num_tokens):
+            target = ScatterPreaggTarget(64, 64 << 10, num_sms)
+            (cfg,) = self._configs(target, num_tokens, 32, torch.float32, rocm=rocm)
+            return cfg.block_t
+
+        self.assertNotEqual(block_t(80, 20_000), block_t(304, 20_000))
+        with DeterministicGuard(True):
+            self.assertEqual(block_t(80, 20_000), block_t(304, 20_000))
+            self.assertEqual(block_t(80, 20_000), block_t(80, 500_000))
+            # Nor on the fp16 matrix product's token-dependent slices.
+            target = ScatterPreaggTarget(64, 64 << 10, 80, fp16_matrix_preagg=True)
+            for num_inner in (200, 300):
+                few, many = [
+                    self._configs(
+                        target,
+                        tokens,
+                        num_inner,
+                        torch.float16,
+                        num_keys=1000,
+                        rocm=rocm,
+                    )[0]
+                    for tokens in (500, 50_000)
+                ]
+                self.assertEqual(few.block_t, many.block_t)
+            # Nor on warp counts that follow d_iters, which change how the
+            # sorted kernels' tiles reduce.
+            target = ScatterPreaggTarget(64, 64 << 10, 80)
+            for num_inner in (256, 300, 1024):
+                few, many = [
+                    self._configs(target, tokens, num_inner, torch.float32, rocm=rocm)[
+                        0
+                    ]
+                    for tokens in (1 << 12, 1 << 20)
+                ]
+                self.assertEqual(
+                    (few.block_t, few.block_d, few.num_warps),
+                    (many.block_t, many.block_d, many.num_warps),
+                )
+
+    @parametrize("rocm", [False, True])
     def test_configs(self, rocm):
-        target = ScatterPreaggTarget(64, 64 << 10, 80)
+        target = ScatterPreaggTarget(64, 64 << 10, 80, fp16_matrix_preagg=True)
         default = self._configs(target, 50_000, 32, torch.float32, rocm=rocm)
         self.assertEqual(len(default), 1)
         cases = [
             (32, torch.float32, True),
-            (128, torch.float64, True),
+            (128, torch.bfloat16, True),
             (512, torch.float32, True),
-            (16, torch.int32, True),
+            (128, torch.float16, True),
+            (512, torch.float16, True),
+            (16, torch.float16, True),
             (256, torch.float32, False),
         ]
         for num_inner, dtype, contiguous in cases:
@@ -1196,6 +1617,8 @@ class TestScatterPreaggConfigs(TestCase):
                 rocm=rocm,
             )
             self._assert_config_invariants(target, cfg, num_inner)
+            if rocm and target.matrix_preagg(dtype, num_inner, contiguous):
+                self.assertTrue(target.matrix_block(cfg))
         tuned = self._configs(
             target, 1 << 20, 32, torch.float32, max_autotune=True, rocm=rocm
         )
@@ -1207,7 +1630,7 @@ class TestScatterPreaggConfigs(TestCase):
             self._assert_config_invariants(target, cfg, 32)
 
     def test_rocm_occupancy_configs(self):
-        target = ScatterPreaggTarget(64, 64 << 10, 80)
+        target = ScatterPreaggTarget(64, 64 << 10, 80, fp16_matrix_preagg=True)
         # Narrow fp32 rows take more threads and a register cap; wide slices
         # take as many threads.
         (narrow,) = self._configs(target, 1 << 20, 4, torch.float32)
@@ -1216,12 +1639,23 @@ class TestScatterPreaggConfigs(TestCase):
         self.assertEqual(wide.num_warps, narrow.num_warps)
         # Neither applies to other dtypes or strided rows.
         for args, kwargs in [
-            ((1 << 20, 4, torch.float64), {}),
+            ((1 << 20, 4, torch.bfloat16), {}),
             ((1 << 20, 4, torch.float32), {"inner_contiguous": False}),
         ]:
             (cfg,) = self._configs(target, *args, **kwargs)
             self.assertLess(cfg.num_warps, narrow.num_warps)
             self.assertEqual(cfg.waves_per_eu, 0)
+        # The matrix product takes one wavefront, and wider slices past
+        # 128-wide rows pay only with mostly distinct keys.
+        (distinct,) = self._configs(
+            target, 50_000, 256, torch.float16, num_keys=1 << 20
+        )
+        (few,) = self._configs(target, 50_000, 256, torch.float16, num_keys=64)
+        (short,) = self._configs(target, 50_000, 128, torch.float16, num_keys=1 << 20)
+        for cfg in (distinct, few, short):
+            self.assertEqual(cfg.num_warps, 1)
+        self.assertGreater(distinct.block_d, few.block_d)
+        self.assertGreater(distinct.block_d, short.block_d)
 
     def test_ragged_tile_scales_with_shared_memory(self):
         # Ragged tiles take about 16 bytes of shared memory per element, so the
@@ -1236,6 +1670,18 @@ class TestScatterPreaggConfigs(TestCase):
         self.assertLess(tiles[16], tiles[32])
         self.assertLess(tiles[32], tiles[64])
         self.assertEqual(tiles[64], tiles[160])
+
+    @parametrize("rocm", [False, True])
+    def test_deterministic_ragged_tile_ignores_shared_memory(self, rocm):
+        # The tile sets the sorted lowering's summation order, so deterministic
+        # results must not depend on the GPU's shared memory.
+        tiles = set()
+        with DeterministicGuard(True):
+            for shared_mem_kb in (32, 64, 160):
+                target = ScatterPreaggTarget(64, shared_mem_kb << 10, 80)
+                (cfg,) = self._configs(target, 1 << 20, 37, torch.float32, rocm=rocm)
+                tiles.add((cfg.block_t, cfg.block_d))
+        self.assertEqual(len(tiles), 1)
 
     @parametrize(
         "warp_size,shared_mem_kb,num_sms",
@@ -1348,7 +1794,8 @@ class TestScatterPreaggConfigs(TestCase):
         self.assertEqual(_shared_memory_per_block(xpu), 128 << 10)
         self.assertIsNone(_shared_memory_per_block(types.SimpleNamespace()))
 
-    def test_select_no_valid_choices_declines(self):
+    def test_select_emitted_stage_raises(self):
+        # A fallback is only for a scatter whose earlier stages were not emitted.
         def no_choices(*args, **kwargs):
             raise NoValidChoicesError("no choices")
 
@@ -1357,6 +1804,8 @@ class TestScatterPreaggConfigs(TestCase):
         ):
             with self.assertRaisesRegex(scatter_preagg._Decline, "codegen_failed"):
                 scatter_preagg._select("scatter", [], [], None)
+            with self.assertRaisesRegex(NoValidChoicesError, "no choices"):
+                scatter_preagg._select("scatter", [], [], None, emitted=True)
 
     def test_target_without_warp_size_declines(self):
         # The template declines a device without a warp size rather than
@@ -1404,6 +1853,47 @@ class TestScatterPreaggConfigs(TestCase):
             config.patch(cuda_backend="halide"),
         ):
             self.assertFalse(enabled(torch.device("cuda", 0)))
+
+    @config.patch(scatter_preagg_template_min_numel=4096)
+    def test_declines_numel(self):
+        declines = scatter_preagg.declines_numel
+        bf16 = torch.bfloat16
+        with DeterministicGuard(False):
+            self.assertTrue(declines(torch.float32, 1 << 20, 1024))
+            self.assertTrue(declines(bf16, 1 << 20, 8192))
+            self.assertFalse(declines(torch.float32, 1 << 20, 8192))
+            self.assertFalse(declines(bf16, 16384, 8192))
+        with (
+            DeterministicGuard(True),
+            config.patch(scatter_preagg_template_deterministic=True),
+        ):
+            # The sorted lowering accumulates bf16 directly.
+            self.assertFalse(declines(bf16, 1 << 20, 8192))
+
+    @config.patch(scatter_preagg_template=True)
+    def test_bf16_index_add_kept_when_declined(self):
+        # Rewriting a bf16 index_add the template would decline into index_put
+        # trades index_add's atomics for a slower eager index_put.
+        x = torch.zeros(100_000, 8, dtype=torch.bfloat16, device="meta")
+        counters.clear()
+        with unittest.mock.patch.object(
+            V.choices, "should_use_scatter_preagg_template", return_value=True
+        ):
+            for tokens, kept in ((8192, True), (100_000, False)):
+                idx = torch.zeros(tokens, dtype=torch.int64, device="meta")
+                v = torch.zeros(tokens, 8, dtype=torch.bfloat16, device="meta")
+                out = inductor_decomp.index_add(x, 0, idx, v)
+                self.assertEqual(out is NotImplemented, kept)
+            self.assertEqual(_count("skipped_fp32_copy_too_large"), 1)
+            # Deterministic mode keeps index_add unless the template may take it,
+            # on a size it would otherwise take.
+            idx = torch.zeros(100_000, dtype=torch.int64, device="meta")
+            v = torch.zeros(100_000, 8, dtype=torch.bfloat16, device="meta")
+            with DeterministicGuard(True):
+                self.assertIs(inductor_decomp.index_add(x, 0, idx, v), NotImplemented)
+                with config.patch(scatter_preagg_template_deterministic=True):
+                    out = inductor_decomp.index_add(x, 0, idx, v)
+                    self.assertIsNot(out, NotImplemented)
 
 
 instantiate_device_type_tests(

@@ -674,10 +674,13 @@ class ScatterPreaggTarget:
     # Per-block shared memory limit, which Triton enforces at compile time.
     shared_mem_bytes: int
     num_sms: int
-    # Elements per atomic on the sort path (0 leaves it to the compiler).
+    # Elements per atomic on the sort and matrix-product paths (0 leaves it to
+    # the compiler).
     atomic_vec: int = 0
     # Bytes per lane of plain atomics on outputs under 2GB (0: atomic_vec).
     plain_atomic_bytes: int = 0
+    # Whether fp16 rows may pre-aggregate with a matrix product.
+    fp16_matrix_preagg: bool = False
     # Output copies for the atomics to take turns over: each takes at least
     # writes_per_copy writes per element, and all of them at most max_copy_bytes,
     # as zeroing and summing them costs about as much as the contention they
@@ -697,6 +700,29 @@ class ScatterPreaggTarget:
     def plain_max_d(self) -> int:
         """Widest row plain atomics take: four elements per lane."""
         return 4 * self.warp_size
+
+    def matrix_preagg(
+        self, dtype: torch.dtype, num_inner: int, inner_contiguous: bool
+    ) -> bool:
+        """
+        Whether blocks pre-aggregate with a 0/1 matrix product rather than a
+        sort and segmented scan. This keeps packed fp16 atomics; rows narrower
+        than 32 leave the matrix cores too little work per block.
+        """
+        return (
+            self.fp16_matrix_preagg
+            and dtype == torch.float16
+            and inner_contiguous
+            and num_inner >= 32
+        )
+
+    def matrix_block(self, cfg: ScatterPreaggConfig) -> bool:
+        """
+        Whether blocks of ``cfg`` take the matrix product where matrix_preagg
+        allows it: 16 to 128 tokens (the [BLOCK_T, BLOCK_T] matrix outgrows
+        registers past that) on slices at least 32 wide.
+        """
+        return cfg.block_d >= 32 and 16 <= cfg.block_t <= 128
 
 
 def _shared_memory_per_block(props: Any) -> int | None:
@@ -1755,16 +1781,24 @@ class BaseConfigHeuristic(metaclass=BaseHeuristicSingleton):
                 block_d = min(divisor, max_block_d)
         if num_inner % block_d != 0:
             # Ragged blocks change the layout chosen for the sort/scan, which
-            # then takes about 16 bytes of shared memory per element.
+            # then takes about 16 bytes of shared memory per element. The tile
+            # sets the sorted lowering's summation order, so deterministic mode
+            # caps it below the shared memory of the GPUs it supports.
+            shared_mem_bytes = target.shared_mem_bytes
+            if torch.are_deterministic_algorithms_enabled():
+                shared_mem_bytes = min(shared_mem_bytes, 32 << 10)
             tile_elems = min(
-                tile_elems, 1 << ((target.shared_mem_bytes // 16).bit_length() - 1)
+                tile_elems, 1 << ((shared_mem_bytes // 16).bit_length() - 1)
             )
         block_t = next_power_of_2(max(1, tile_elems // block_d))
         # Past 256 tokens per inner element the sort costs more than it saves.
         block_t = max(32, min(1024, 256 * block_d, block_t))
-        # Keep two programs per SM on small scatters.
+        # Keep two programs per SM on small scatters, except in deterministic
+        # mode: the token blocks set the sorted lowering's summation order, which
+        # may then follow the inner size's hint only, not SM or token counts.
         while (
-            block_t > 32
+            not torch.are_deterministic_algorithms_enabled()
+            and block_t > 32
             and ceildiv(num_tokens, block_t) * ceildiv(num_inner, block_d)
             < 2 * target.num_sms
         ):
@@ -2901,6 +2935,7 @@ class ROCmConfigHeuristic(BaseConfigHeuristic):
             super().get_scatter_preagg_target(device),
             atomic_vec=2,
             plain_atomic_bytes=4,
+            fp16_matrix_preagg=True,
         )
 
     def _scatter_preagg_default_config(
@@ -2912,6 +2947,23 @@ class ROCmConfigHeuristic(BaseConfigHeuristic):
         num_keys: int | None,
         target: ScatterPreaggTarget,
     ) -> ScatterPreaggConfig:
+        # Deterministic mode's sorted lowering has no matrix product, and its
+        # config must not depend on the token count.
+        deterministic = torch.are_deterministic_algorithms_enabled()
+        if not deterministic and target.matrix_preagg(
+            dtype, num_inner, inner_contiguous
+        ):
+            # 64-wide slices pay only on wide rows with mostly distinct keys.
+            wide = num_inner > 128 and (num_keys is None or num_keys >= num_tokens)
+            max_block_d = 64 if wide else 32
+            return self._scatter_preagg_config(
+                num_tokens,
+                num_inner,
+                max_block_d,
+                64 * max_block_d,
+                target.warp_size,
+                target,
+            )
         cfg = super()._scatter_preagg_default_config(
             num_tokens, num_inner, dtype, inner_contiguous, num_keys, target
         )
@@ -2921,7 +2973,7 @@ class ROCmConfigHeuristic(BaseConfigHeuristic):
         if 1 < num_inner <= 8:
             return dataclasses.replace(cfg, num_warps=target.warps(256), waves_per_eu=4)
         # d_iters follows the token count.
-        if cfg.block_d * cfg.d_iters >= 256:
+        if not deterministic and cfg.block_d * cfg.d_iters >= 256:
             return dataclasses.replace(cfg, num_warps=target.warps(256))
         return cfg
 

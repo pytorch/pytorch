@@ -25,6 +25,19 @@
 
     dest = tl.where(tok_mask & valid, key, NUM_KEYS).to(KEY_DTYPE)
 {% if ADAPTIVE %}
+{% if DOT %}
+    # Count destinations exactly from the sorted keys and skip the product when
+    # it saves few atomics. Masked lanes count as one destination.
+    sorted_key = tl.sort(dest)
+    next_key = tl.gather(sorted_key, tl.minimum(pos + 1, BLOCK_T - 1), 0)
+    heads = (sorted_key != next_key) | (pos == BLOCK_T - 1)
+    distinct = tl.sum(heads.to(tl.int32), 0)
+    plain = BLOCK_T - distinct < BLOCK_T * SORT_SAVED
+    # A destination taking over HOT_COUNT tokens serializes plain atomics.
+    span_key = tl.gather(sorted_key, tl.minimum(pos + HOT_COUNT, BLOCK_T - 1), 0)
+    hot = (sorted_key == span_key) & (pos + HOT_COUNT < BLOCK_T) & (sorted_key < NUM_KEYS)
+    plain = plain & (tl.max(hot.to(tl.int32), 0) == 0)
+{% else %}
     # Runs of equal keys in token order bound the distinct destinations.
     next_dest = tl.gather(dest, tl.minimum(pos + 1, BLOCK_T - 1), 0)
     runs = tl.sum(((dest != next_dest) | (pos == BLOCK_T - 1)).to(tl.int32), 0)
@@ -71,6 +84,7 @@
         distinct = tl.where(top_n >= TOP_COUNT, -1.0, distinct)
 {% endif %}
     plain = BLOCK_T - distinct < BLOCK_T * SORT_SAVED
+{% endif %}
     if plain:
         # Plain atomics in token order, like regular Inductor. Rows of PLAIN_D
         # put fewer tokens in each atomic instruction than BLOCK_D-wide tiles,
@@ -102,6 +116,33 @@
                 {{atomic_out("ckey", "val.to(OUT_DTYPE)", "clive", "PLAIN_T", "PLAIN_D") | indent_except_first(4)}}
         return
 {% endif %}
+{% if DOT %}
+    # Pre-aggregate on the matrix cores: row i of SAME @ values sums the tokens
+    # sharing token i's destination, added by the first of them (exact for a
+    # 0/1 matrix). Dead tokens contribute zero and start no segment.
+    tok_live = tok_mask & valid
+    raw_key = key.to(KEY_DTYPE)
+    same = raw_key[:, None] == raw_key[None, :]
+    earlier = same & tok_live[None, :] & (pos[None, :] < pos[:, None])
+    seg_end = (tl.sum(earlier.to(tl.int32), 1) == 0) & tok_live
+    out_key = tl.where(seg_end, raw_key, 0).to(INDEX_DTYPE)[:, None]
+    tok_key = tl.where(tok_live, raw_key, 0).to(INDEX_DTYPE)[:, None]
+    onehot = same.to(OUT_DTYPE)
+    ptok = tok[:, None]
+    for it in tl.range(0, D_ITERS):
+        {{inner_block("D_ITERS", "BLOCK_D", "ATOMIC_VEC") | indent_except_first(2)}}
+
+        {{preagg_value("ptok", "inner", "val") | indent_except_first(2)}}
+
+        val = tl.where(tok_live[:, None], val.to(OUT_DTYPE), 0.0)
+        # 0 * inf is nan, so the product would carry a non-finite value to
+        # every destination in the block.
+        if tl.max(tl.where(tl.abs(val) < float("inf"), 0, 1)) > 0:
+            {{atomic_out("tok_key", "val", "tok_live") | indent_except_first(3)}}
+        else:
+            acc = tl.dot(onehot, val, out_dtype=tl.float32)
+            {{atomic_out("out_key", "acc.to(OUT_DTYPE)", "seg_end") | indent_except_first(3)}}
+{% else %}
     packed = tl.sort((dest << LOG_BLOCK_T) | pos.to(KEY_DTYPE))
     skey = packed >> LOG_BLOCK_T
     sorted_pos = (packed & (BLOCK_T - 1)).to(INDEX_DTYPE)
@@ -127,3 +168,4 @@
         # The address drops out_key when there is a single destination.
         {{atomic_out("out_key", "acc.to(OUT_DTYPE)", "seg_end") | indent_except_first(2)}}
 {{segmented_sum()}}
+{% endif %}

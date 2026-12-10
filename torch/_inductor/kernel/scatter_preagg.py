@@ -4,14 +4,17 @@ index_add, scatter_add, scatter_reduce(sum), embedding backward), whose
 per-element atomics serialize on shared destinations. Each program takes
 BLOCK_T "tokens" (the iteration positions the destination depends on),
 computes their destination keys and, unless too few would collapse (then
-issuing plain atomics), sorts them, sums runs of equal keys by segmented scan
-and issues one atomic per (distinct key, inner element). Small outputs taking
-many writes per element get copies for the blocks to take turns over (see
-_num_copies). Dims the destination does not depend on ("inner" dims, e.g. the
-embedding dim) form a second tile axis.
+issuing plain atomics), sorts them, sums runs of equal keys (by segmented scan,
+or a 0/1 matrix product for fp16) and issues one atomic per (distinct key,
+inner element). Small outputs taking many writes per element get copies for the
+blocks to take turns over (see _num_copies). Dims the destination does not
+depend on ("inner" dims, e.g. the embedding dim) form a second tile axis.
 
-The template takes fp32, fp64 and int32 outputs. Device and backend choices
-come from the config heuristics' ScatterPreaggTarget.
+8/16-bit integers, and deterministic mode with
+config.scatter_preagg_template_deterministic, use a sorted, atomic-free
+lowering instead. 16-bit outputs may accumulate in an fp32 copy (see
+_stage_in_fp32). Device and backend choices come from the config heuristics'
+ScatterPreaggTarget.
 """
 
 import dataclasses
@@ -33,7 +36,7 @@ from ..codegen.common import CSEVariable
 from ..codegen.triton import TritonSymbols
 from ..dependencies import FreeSymbolsOpsHandler
 from ..heuristics.template.triton import ScatterPreaggConfig, ScatterPreaggTarget
-from ..lowering import copy_, full, to_dtype
+from ..lowering import copy_, empty_strided, full, sort_fallback, sort_stable, to_dtype
 from ..ops_handler import WrapperHandler
 from ..select_algorithm import (
     AlgorithmSelectorCache,
@@ -45,7 +48,9 @@ from ..select_algorithm import (
     TritonTemplateKernel,
 )
 from ..utils import (
+    ceildiv,
     generate_assert,
+    needs_fallback_due_to_atomic_add_limitations,
     sympy_dot,
     sympy_index_symbol,
     sympy_product,
@@ -59,21 +64,36 @@ log = getArtifactLogger(__name__, "scatter_preagg")
 
 # Output dtype -> dtype the segment sums accumulate in.
 _ACC_DTYPE: dict[torch.dtype, torch.dtype] = {
+    torch.float16: torch.float32,
+    torch.bfloat16: torch.float32,
     torch.float32: torch.float32,
     torch.float64: torch.float64,
+    torch.int64: torch.int64,
     torch.int32: torch.int32,
+    torch.int16: torch.int32,
+    torch.int8: torch.int32,
+    torch.uint8: torch.int32,
 }
+# Triton has no atomics for these, so a scatter the template declines takes the
+# eager fallback.
+NO_ATOMICS = (torch.int16, torch.int8, torch.uint8)
+
+# Up to this many destinations, blocks of 128 or more tokens always sort, as
+# the default configs' blocks are on all but small scatters.
+_ALWAYS_SORTED_KEYS = 64
 # The atomic template's adaptive choices, measured on ROCm (see _lower_atomic):
 # histogram size, hot and recurring counts (a floor and a fraction of the
 # block), and the narrowest widened plain blocks.
 _MAX_HIST_BINS = 2048
 _HIST_BINS_PER_TOKEN = 2
 _HOT_COUNT_FRACTION = 32
+_MIN_DOT_HOT_COUNT = 2
 _MIN_SORT_HOT_COUNT = 8
 _TOP_COUNT_FRACTION = 64
 _MIN_TOP_COUNT = 4
 _MIN_PLAIN_ROWS = 128
 _MIN_PLAIN_TOKENS = 128
+_MIN_DOT_TOKENS = 32
 
 # Ops the template's subgraph codegen (ModificationWrapper) cannot express
 # faithfully: its loads are unmasked and it has no iteration ranges.
@@ -99,7 +119,8 @@ ValueFn = Callable[[list[sympy.Expr]], Any]
 
 
 def record_skip(reason: str) -> None:
-    """Record that the template declined a scatter for ``reason``."""
+    """Record that the template declined a scatter for ``reason``. Callers that
+    decline a scatter before offering it to the template record it here."""
     counters["inductor"][f"scatter_preagg_skipped_{reason}"] += 1
     log.debug("skip reason=%s", reason)
 
@@ -117,6 +138,56 @@ class _Scatter:
     sizes: list[sympy.Expr]
     output_indexer: IndexFn
     read_names: OrderedSet[str]
+
+
+def _use_sorted(dtype: torch.dtype) -> bool:
+    return (
+        torch.are_deterministic_algorithms_enabled()
+        and config.scatter_preagg_template_deterministic
+    ) or dtype in NO_ATOMICS
+
+
+def declines_numel(dtype: torch.dtype, out_numel: int, numel: int) -> str | None:
+    """
+    The reason the template declines a scatter of ``numel`` elements into an
+    output of ``out_numel`` for their size hints alone, or None. A caller that
+    declines a scatter for it records it with record_skip, and must then not
+    offer the scatter to the template, which would record it again.
+    """
+    if numel < config.scatter_preagg_template_min_numel:
+        return "too_small"
+    # Non-deterministic bf16 stages in fp32 (see _stage_in_fp32); the sorted
+    # lowering accumulates bf16 directly.
+    if dtype == torch.bfloat16 and not _use_sorted(dtype) and out_numel > 2 * numel:
+        return "fp32_copy_too_large"
+    return None
+
+
+def leaves_deterministic() -> bool:
+    """
+    True when deterministic algorithms are enabled and
+    config.scatter_preagg_template_deterministic is not set, so scatters keep
+    eager's deterministic kernels rather than take the sorted lowering.
+    """
+    return (
+        torch.are_deterministic_algorithms_enabled()
+        and not config.scatter_preagg_template_deterministic
+    )
+
+
+def can_bypass_atomic_fallback(dtype: torch.dtype) -> bool:
+    """
+    True when an accumulating scatter that Inductor would send to the eager
+    fallback (for atomic_add dtype support, or for deterministic algorithms
+    when config.scatter_preagg_template_deterministic is set), or to atomics
+    Triton lacks, may be offered to this template instead. If the template
+    then declines, the caller must emit the eager fallback itself.
+    """
+    return (
+        dtype in _ACC_DTYPE
+        and not leaves_deterministic()
+        and (_use_sorted(dtype) or needs_fallback_due_to_atomic_add_limitations(dtype))
+    )
 
 
 @dataclasses.dataclass
@@ -641,6 +712,10 @@ class ScatterPreaggTemplate(TritonTemplate):
 
 
 scatter_preagg_atomic_template = ScatterPreaggTemplate("scatter_preagg")
+# The sorted lowering sums each BLOCK_T chunk in a fixed order. Segments that
+# cross chunk boundaries go to PART for the merge kernel.
+scatter_sorted_chunk_template = ScatterPreaggTemplate("scatter_sorted_chunk")
+scatter_sorted_merge_template = ScatterPreaggTemplate("scatter_sorted_merge")
 
 
 def _analyze(
@@ -803,13 +878,15 @@ def maybe_preaggregated_scatter(
     iter_sizes: Sequence[sympy.Expr],
     output_indexer: IndexFn,
     inputs: list[Any],
+    *,
+    fallback: Callable[[], object] | None = None,
 ) -> bool:
     """
     Lower ``out[output_indexer(i)] += value_fn(i)`` over ``iter_sizes`` with the
     pre-aggregating template, where ``inputs`` are the IR nodes those functions
     read; returns whether the scatter was lowered. If the template declines, it
-    returns False for the caller to lower the scatter. A decline can still leave
-    behind frozen
+    emits ``fallback`` and returns True if one is given, or else returns False
+    for the caller to lower the scatter. A decline can still leave behind frozen
     layouts (of the buffers read and of the output, late in planning or at once
     for a view), unused key or value buffers, and guards.
     """
@@ -823,13 +900,18 @@ def maybe_preaggregated_scatter(
             else:
                 read_names |= x.get_read_names()
     sizes = [sympy.sympify(s) for s in iter_sizes]
+    dtype = out.get_dtype()
     try:
-        # Atomics sum in a different order on every run.
-        if torch.are_deterministic_algorithms_enabled():
+        if leaves_deterministic():
             raise _Decline("deterministic")
         # The regular lowering's atomic_add can fuse into a template epilogue;
-        # this template, being one itself, cannot.
-        if config.epilogue_fusion_with_atomic_add:
+        # this template, being one itself, cannot. The others fall back to
+        # eager anyway.
+        if (
+            config.epilogue_fusion_with_atomic_add
+            and not _use_sorted(dtype)
+            and not needs_fallback_due_to_atomic_add_limitations(dtype)
+        ):
             raise _Decline("epilogue_fusion_with_atomic_add")
         _try_template(out, _Scatter(value_fn, sizes, output_indexer, read_names))
     except _Decline as decline:
@@ -840,7 +922,9 @@ def maybe_preaggregated_scatter(
             out.get_size(),
             sizes,
         )
-        return False
+        if fallback is None:
+            return False
+        fallback()
     return True
 
 
@@ -874,11 +958,38 @@ def _scatter_into_copy(
     counters["inductor"][f"scatter_preagg_{reason}"] += 1
 
 
+def _stage_in_fp32(
+    dtype: torch.dtype,
+    num_keys: sympy.Expr,
+    matrix_preagg: bool,
+) -> bool:
+    """
+    Whether to accumulate a 16-bit output in an fp32 copy rather than with
+    16-bit atomics, which round every block's partial sum into the output.
+    """
+    if dtype == torch.bfloat16:
+        # Rounding every block's partial sum to bf16 loses too much even with
+        # native atomics (SM90+); elsewhere they are slower compare-and-swaps.
+        return True
+    # Plain blocks issue twice the atomics in fp32 as packed fp16, so fp16
+    # stages only with few destinations, where blocks mostly sort. The matrix
+    # product needs fp16 atomics.
+    return (
+        dtype == torch.float16
+        and not matrix_preagg
+        and num_keys.is_number
+        and int(num_keys) <= _ALWAYS_SORTED_KEYS
+    )
+
+
 @dataclasses.dataclass
 class _Lowering:
     """How the template lowers a planned scatter."""
 
     target: ScatterPreaggTarget
+    # Accumulate in an fp32 copy of a 16-bit output.
+    stage: bool
+    copy_dtype: torch.dtype
     copies: int
     inputs: list[ir.IRNode]
     configs: list[ScatterPreaggConfig]
@@ -895,12 +1006,43 @@ def _configure(
     How to lower ``plan`` into an output of ``out_layout``. Commits no layouts
     or buffers, but may guard a symbolic inner size on the grid limit.
     """
+    use_sorted = _use_sorted(dtype)
     num_tokens, num_inner, num_keys = map(_hint, plan.sizes().values())
     try:
         target = V.choices.get_scatter_preagg_target(device)
     except NotImplementedError:
         raise _Decline("device_target") from None
-    copies = _num_copies(out_layout, dtype, num_tokens, num_inner, target)
+    configs_for = functools.partial(
+        V.choices.get_scatter_preagg_configs,
+        num_tokens,
+        num_inner,
+        device=device,
+        inner_contiguous=plan.inner_contiguous,
+        num_keys=num_keys,
+    )
+    matrix_preagg = (
+        target.matrix_preagg(dtype, num_inner, plan.inner_contiguous) and not use_sorted
+    )
+    if matrix_preagg:
+        # A default config the matrix product cannot take sorts, which fp16 may
+        # then stage for like other rows.
+        default = configs_for(dtype)
+        matrix_preagg = bool(default) and target.matrix_block(default[0])
+    stage = _stage_in_fp32(dtype, plan.num_keys, matrix_preagg) and not use_sorted
+    copy_dtype = torch.float32 if stage else dtype
+    copies = (
+        1
+        if use_sorted
+        else _num_copies(out_layout, copy_dtype, num_tokens, num_inner, target)
+    )
+    # The fp32 copy's passes over the output outweigh the regular lowering past
+    # twice the scatter's elements (declines_numel predicts this for bf16).
+    if (
+        stage
+        and copies == 1
+        and _hint(sympy_product(out_layout.size)) > 2 * num_tokens * num_inner
+    ):
+        raise _Decline("fp32_copy_too_large")
     inputs: list[ir.IRNode] = []
     for name in reads:
         buf = V.graph.try_get_buffer(name)
@@ -908,16 +1050,14 @@ def _configure(
             raise _Decline("unknown_input")
         inputs.append(buf)
 
-    configs = V.choices.get_scatter_preagg_configs(
-        num_tokens,
-        num_inner,
-        dtype,
-        device=device,
-        inner_contiguous=plan.inner_contiguous,
-        num_keys=num_keys,
-        max_autotune=config.max_autotune and not plan.unsafe_to_benchmark,
+    configs = configs_for(
+        copy_dtype,
+        # Deterministic results need the same config on every compile.
+        max_autotune=config.max_autotune
+        and not use_sorted
+        and not plan.unsafe_to_benchmark,
     )
-    # InductorChoices subclasses may override the configs; the template needs
+    # InductorChoices subclasses may override the configs; the templates need
     # at least one, with power-of-two blocks.
     if not configs or any(
         min(c.block_t, c.block_d, c.d_iters, c.num_warps) < 1
@@ -926,11 +1066,12 @@ def _configure(
         for c in configs
     ):
         raise _Decline("invalid_configs")
-    # The template packs (key, position) into one int64.
-    key_bits = (num_keys + 1).bit_length()
-    configs = [c for c in configs if key_bits + c.block_t.bit_length() - 1 <= 62]
-    if not configs:
-        raise _Decline("key_space")
+    if not use_sorted:
+        # The atomic template packs (key, position) into one int64.
+        key_bits = (num_keys + 1).bit_length()
+        configs = [c for c in configs if key_bits + c.block_t.bit_length() - 1 <= 62]
+        if not configs:
+            raise _Decline("key_space")
     # CUDA limits the grid's second (inner) dim. Only the first config kept, the
     # default, guards; the declines that add no guards come first.
     kept: list[ScatterPreaggConfig] = []
@@ -941,7 +1082,7 @@ def _configure(
             kept.append(c)
     if not kept:
         raise _Decline("grid")
-    return _Lowering(target, copies, inputs, kept)
+    return _Lowering(target, stage, copy_dtype, copies, inputs, kept)
 
 
 def _try_template(out: ir.TensorBox, scatter: _Scatter) -> None:
@@ -949,9 +1090,12 @@ def _try_template(out: ir.TensorBox, scatter: _Scatter) -> None:
     dtype = out.get_dtype()
     if dtype not in _ACC_DTYPE:
         raise _Decline("dtype")
+    use_sorted = _use_sorted(dtype)
     sizes = scatter.sizes
-    if _hint(sympy_product(sizes)) < config.scatter_preagg_template_min_numel:
-        raise _Decline("too_small")
+    if reason := declines_numel(
+        dtype, _hint(out.get_numel()), _hint(sympy_product(sizes))
+    ):
+        raise _Decline(reason)
     device = out.get_device_or_error()
     read_bufs = [
         buf
@@ -984,12 +1128,17 @@ def _try_template(out: ir.TensorBox, scatter: _Scatter) -> None:
         scatter = dataclasses.replace(
             scatter, value_fn=plan.value_fn, output_indexer=plan.output_indexer
         )
+        if lowering.stage and lowering.copies == 1:
+            # One fp32 copy is scattered into on its own, which plans and
+            # freezes that copy; the output stays unfrozen if the copy declines.
+            _scatter_into_copy("fp32_copy", out, torch.float32, scatter)
+            return
         # Every decline for this plan has passed: commit the output's layout.
         frozen = _output_storage(out)
         if frozen is None:
             raise _Decline("output_layout")
         # decide_layout() may choose other strides (or normalize size-one ones),
-        # which can drop a second copy: plan again for them.
+        # which can turn staging on or drop a second copy: plan again for them.
         out_storage, frozen_layout = frozen
         replan = list(frozen_layout.stride) != list(out_layout.stride)
         out_layout = frozen_layout
@@ -1007,27 +1156,34 @@ def _try_template(out: ir.TensorBox, scatter: _Scatter) -> None:
     )
     dest = ir.TensorBox(out_storage)
     # Only the default (first) config guards symbolic sizes; the other
-    # autotuning candidates use what those guards establish.
+    # autotuning candidates use what those guards establish. The sorted
+    # kernels load BLOCK_D-wide blocks only.
     cfg = lowering.configs[0]
+    width = cfg.block_d if use_sorted else _block_width(cfg, lowering.target)
     if not plan.num_inner.is_number and _inner_shift(
-        plan.num_inner,
-        cfg.block_d * cfg.d_iters,
-        _block_width(cfg, lowering.target),
-        guard=True,
+        plan.num_inner, cfg.block_d * cfg.d_iters, width, guard=True
     ):
         _align_strides(plan, [dest, *lowering.inputs])
 
-    if lowering.copies > 1:
+    if use_sorted:
+        _lower_sorted(dest, plan, value_subgraph, lowering)
+    elif lowering.copies > 1:
         _lower_into_copies(out, out_layout, plan, value_subgraph, lowering)
     else:
         _lower_atomic(dest, plan, value_subgraph, lowering)
+    if lowering.stage:
+        # The copies accumulate in fp32 instead.
+        counters["inductor"]["scatter_preagg_fp32_copy"] += 1
     counters["inductor"]["scatter_preagg_applied"] += 1
+    if use_sorted:
+        counters["inductor"]["scatter_preagg_sorted"] += 1
     log.debug(
-        "applied to %s tokens=%d inner=%d keys=%d",
+        "applied to %s tokens=%d inner=%d keys=%d sorted=%s",
         out_buf.get_name(),
         _hint(plan.num_tokens),
         _hint(plan.num_inner),
         _hint(plan.num_keys),
+        use_sorted,
     )
 
 
@@ -1036,9 +1192,16 @@ def _select(
     choices: list[Any],
     input_nodes: list[ir.IRNode],
     layout: ir.Layout,
+    *,
+    emitted: bool = False,
     **kwargs: Any,
 ) -> None:
-    """Emit the best of ``choices``, declining if none is valid."""
+    """
+    Emit the best of ``choices``, declining if none is valid, unless an earlier
+    stage of the same scatter was ``emitted``: it already mutated the output,
+    so a fallback would apply the scatter twice and the failure is raised
+    instead.
+    """
     # MultiTemplateBuffer (deferred selection) does not track mutated inputs, so
     # the in-place result would be dropped.
     try:
@@ -1046,6 +1209,8 @@ def _select(
             name, choices, input_nodes, layout, return_multi_template=False, **kwargs
         )
     except NoValidChoicesError:
+        if emitted:
+            raise
         log.debug("all %s choices failed; declining", name)
         raise _Decline("codegen_failed") from None
     template_buf = node.data.data
@@ -1140,7 +1305,7 @@ def _lower_into_copies(
     Scatter into the lowering's copies of the output storage, then add their
     sum to the output.
     """
-    copies, dtype = lowering.copies, out.get_dtype()
+    copies, dtype = lowering.copies, lowering.copy_dtype
     device = out.get_device_or_error()
     storage = int(out_layout.storage_size())
     # -0.0 is the additive identity, so untouched elements keep their sign.
@@ -1158,10 +1323,10 @@ def _lower_into_copies(
     offset = out_layout.make_indexer()
 
     def summed(idx: Sequence[sympy.Expr]) -> Any:
-        acc = load_out(idx)
+        acc = ops.to_dtype(load_out(idx), dtype)
         for c in range(copies):
             acc = ops.add(acc, load_tmp([sympy.Integer(c), offset(idx)]))
-        return acc
+        return ops.to_dtype(acc, out.get_dtype())
 
     total = ir.Pointwise.create(
         device=device, dtype=out.get_dtype(), inner_fn=summed, ranges=out.get_size()
@@ -1180,6 +1345,8 @@ def _lower_atomic(
 ) -> None:
     target, inputs, configs = lowering.target, lowering.inputs, lowering.configs
     dtype = out.get_dtype()
+    num_inner, num_keys = _hint(plan.num_inner), _hint(plan.num_keys)
+    matrix_preagg = target.matrix_preagg(dtype, num_inner, plan.inner_contiguous)
     # Outputs of 2GB or more (64-bit addresses) keep the sort path's atomic
     # width for plain atomics too, to save registers.
     atomic_vec = target.atomic_vec
@@ -1188,9 +1355,16 @@ def _lower_atomic(
     if target.plain_atomic_bytes and out_bytes < 2**31:
         plain_vec = max(1, target.plain_atomic_bytes // dtype.itemsize)
 
-    def adaptive_kwargs(cfg: ScatterPreaggConfig, inner_shift: bool) -> dict[str, Any]:
+    def adaptive_kwargs(
+        cfg: ScatterPreaggConfig, inner_shift: bool, dot: bool
+    ) -> dict[str, Any]:
         block_min_saved = config.scatter_preagg_template_min_saved
-        if plan.num_keys.is_number:
+        if dot:
+            # The product costs little more than plain atomics, so it pays at half
+            # the sort's saving, and skips counting if uniform keys save enough.
+            block_min_saved /= 2
+            distinct = num_keys * (1 - (1 - 1 / num_keys) ** cfg.block_t)
+        elif plan.num_keys.is_number:
             # With fewer keys than tokens per block, full blocks always save
             # enough atomics to sort.
             distinct = int(plan.num_keys)
@@ -1210,16 +1384,24 @@ def _lower_atomic(
             # which then pays at half the saving.
             "SORT_SAVED": block_min_saved / (2 if cfg.block_d == 1 else 1),
             # A destination taking 1/32 of the block is hot enough to
-            # pre-aggregate. The floor sits above the bin counts uniform keys
-            # reach.
-            "HOT_COUNT": max(_MIN_SORT_HOT_COUNT, cfg.block_t // _HOT_COUNT_FRACTION),
-            "HIST_BINS": hist_bins,
-            "HIST_EXACT": hist_exact,
-            # A key in 1/64 of every block takes thousands of plain atomics,
-            # yet its bin may not stand out from collisions.
-            "TOP_COUNT": max(_MIN_TOP_COUNT, cfg.block_t // _TOP_COUNT_FRACTION),
-            "LOG_HIST_BINS": hist_bins.bit_length() - 1,
+            # pre-aggregate. The sort's floor sits above the bin counts
+            # uniform keys reach; the product counts keys exactly.
+            "HOT_COUNT": max(
+                _MIN_DOT_HOT_COUNT if dot else _MIN_SORT_HOT_COUNT,
+                cfg.block_t // _HOT_COUNT_FRACTION,
+            ),
         }
+        if not dot:
+            # The product counts keys exactly from its sort; the others
+            # estimate them over a histogram.
+            adaptive |= {
+                "HIST_BINS": hist_bins,
+                "HIST_EXACT": hist_exact,
+                # A key in 1/64 of every block takes thousands of plain atomics,
+                # yet its bin may not stand out from collisions.
+                "TOP_COUNT": max(_MIN_TOP_COUNT, cfg.block_t // _TOP_COUNT_FRACTION),
+                "LOG_HIST_BINS": hist_bins.bit_length() - 1,
+            }
         if not plan.inner_contiguous:
             # Strided inner elements take a transaction each, so plain blocks
             # run one column at a time with lanes over tokens.
@@ -1230,15 +1412,21 @@ def _lower_atomic(
                 "PLAIN_ITERS": cfg.d_iters * cfg.block_d,
             }
         # Widen plain rows by a power of two dividing D_ITERS, up to
-        # plain_max_d. Chunks under 128 tokens pay only on rows 128 or wider.
+        # plain_max_d. Chunks under 128 tokens pay only on rows 128 or wider
+        # (32 tokens for the matrix product's short blocks).
         widen = 1
         if inner_shift:
             widen = cfg.d_iters & -cfg.d_iters
+            min_chunk = _MIN_DOT_TOKENS if dot else 1
 
             def too_wide(widen: int) -> bool:
                 rows, chunk = cfg.block_d * widen, cfg.block_t // widen
-                return rows > target.plain_max_d() or (
-                    rows < _MIN_PLAIN_ROWS and chunk < _MIN_PLAIN_TOKENS
+                return (
+                    rows > target.plain_max_d()
+                    or chunk < min_chunk
+                    or (
+                        not dot and rows < _MIN_PLAIN_ROWS and chunk < _MIN_PLAIN_TOKENS
+                    )
                 )
 
             while widen > 1 and too_wide(widen):
@@ -1261,13 +1449,14 @@ def _lower_atomic(
         int32_keys = _guarded(
             sympy.Lt(plan.num_keys + 1, 2 ** (31 - log_block_t)), guard=guard
         )
+        dot = matrix_preagg and target.matrix_block(cfg)
         inner_shift = _inner_shift(
             plan.num_inner,
             cfg.block_d * cfg.d_iters,
             _block_width(cfg, target),
             guard=guard,
         )
-        adaptive = adaptive_kwargs(cfg, inner_shift)
+        adaptive = adaptive_kwargs(cfg, inner_shift, dot)
         scatter_preagg_atomic_template.maybe_append_choice(
             choices,
             input_nodes=input_nodes,
@@ -1286,6 +1475,7 @@ def _lower_atomic(
             KEY_DTYPE="tl.int32" if int32_keys else "tl.int64",
             INNER_SHIFT=inner_shift,
             OUT_DTYPE=triton_type(dtype),
+            DOT=dot,
             COPIES=lowering.copies,
             COPY_NUMEL=copy_numel,
             ATOMIC_VEC=0 if cfg.block_d < atomic_vec else atomic_vec,
@@ -1306,3 +1496,63 @@ def _lower_atomic(
         layout,
         input_gen_fns=_index_gen_fns(plan, input_nodes),
     )
+
+
+def _lower_sorted(
+    out: ir.TensorBox,
+    plan: _ScatterPlan,
+    value_subgraph: ir.ComputedBuffer,
+    lowering: _Lowering,
+) -> None:
+    """
+    Atomic-free lowering: sort the tokens by destination, then sum each
+    destination's run in a fixed order (see scatter_sorted_chunk_template).
+    """
+    inputs, configs = lowering.inputs, lowering.configs
+    cfg = configs[0]
+    device = out.get_device_or_error()
+    # The sort lowering guards a symbolic length on the range of its indices.
+    sort = sort_stable if plan.num_tokens.is_number else sort_fallback
+    sorted_keys, perm = sort(_keys(plan, device), stable=True)
+    num_chunks = ceildiv(plan.num_tokens, cfg.block_t)
+    part = empty_strided(
+        [2 * num_chunks * plan.num_inner], [1], dtype=plan.acc_dtype, device=device
+    )
+    sort_nodes = [_realize(x) for x in (part, sorted_keys, perm)]
+
+    layout = _placeholder_layout(out, plan, configs)
+    stages = [
+        ("scatter_sorted_chunk", scatter_sorted_chunk_template, [out, part], inputs),
+        ("scatter_sorted_merge", scatter_sorted_merge_template, [out], []),
+    ]
+    # Generate both kernels before emitting either.
+    selections = []
+    for name, template, mutated, extra in stages:
+        choices: list[Any] = []
+        input_nodes = [out, *sort_nodes, *extra]
+        _guard_within_2gb(input_nodes)
+        template.maybe_append_choice(
+            choices,
+            input_nodes=input_nodes,
+            layout=layout,
+            num_stages=cfg.num_stages,
+            num_warps=cfg.num_warps,
+            **({"waves_per_eu": cfg.waves_per_eu} if cfg.waves_per_eu else {}),
+            subgraphs=[value_subgraph],
+            kernel_kwargs={"plan": plan},
+            mutated_inputs=mutated,
+            call_sizes=[plan.num_tokens, plan.num_inner],
+            BLOCK_T=cfg.block_t,
+            BLOCK_D=cfg.block_d,
+            D_ITERS=cfg.d_iters,
+            INNER_SHIFT=_inner_shift(
+                plan.num_inner, cfg.block_d * cfg.d_iters, cfg.block_d, guard=True
+            ),
+            OUT_DTYPE=triton_type(out.get_dtype()),
+            **plan.static_sizes(),
+        )
+        if not choices:
+            raise _Decline("codegen_failed")
+        selections.append((name, choices, input_nodes))
+    for i, (name, choices, input_nodes) in enumerate(selections):
+        _select(name, choices, input_nodes, layout, emitted=i > 0)

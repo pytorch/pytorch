@@ -289,8 +289,8 @@ class InductorChoices:
         max_autotune: bool = False,
     ) -> list[ScatterPreaggConfig]:
         """
-        The default config first, which alone guards symbolic sizes, then
-        autotuning candidates. The template declines a
+        The default config first, which alone guards symbolic sizes and serves
+        the sorted lowering, then autotuning candidates. The template declines a
         scatter given no configs, or blocks that are not powers of two.
         """
         heuristics = self.get_config_heuristics(device.type)
