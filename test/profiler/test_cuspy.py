@@ -1240,7 +1240,7 @@ class TestCuspyRecordsCUDA(TestCase):
         from torch.profiler._cuspy.trace import _graph_dependency_flow_events
 
         # replay 100: node 11 on lane 7 [1000,2000]; node 12 on lane 8 [3000,4000], 12 -> 11.
-        # replay 200 repeats the same nodes and stays self-contained.
+    # replay 200 repeats the same nodes and stays self-contained.
         node_rows = [
             (100, 11, 0, 7, 1000, 2000),
             (100, 12, 0, 8, 3000, 4000),
