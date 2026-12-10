@@ -3,6 +3,9 @@
 import asyncio
 import gc
 import json
+import os
+import pathlib
+import tempfile
 import threading
 import unittest
 import warnings
@@ -12,16 +15,25 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import timedelta
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from transport_test_utils import TransportTestMixin
 
 import torch
 import torch.distributed as dist
-from torch.distributed._transport import _api, new_transport, wait_all
+from torch.distributed._transport import (
+    _api,
+    MemoryView,
+    new_transport,
+    RemoteBuffer,
+    Storage,
+    StorageView,
+    wait_all,
+)
 from torch.distributed._transport.nixl import _transport as _nixl
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
+    IS_WINDOWS,
     parametrize,
     run_tests,
     TestCase,
@@ -77,6 +89,9 @@ class _Agent:
 
     def create_backend(self, plugin, options):
         self.backends[plugin] = dict(options)
+
+    def get_backend_mem_types(self, plugin):
+        return ["DRAM_SEG", "VRAM_SEG", "FILE_SEG", "OBJ_SEG", "BLK_SEG"]
 
     def _metadata(self, registrations):
         entries = [
@@ -304,6 +319,173 @@ class TestNIXLTransport(TransportTestMixin, TestCase):
         first.unregister_memory(memory)
         self.assertFalse(first._agent.registrations)
 
+    def test_storage_is_local(self):
+        first, second, memory, peer_remote = self.registered_pair()
+        agent = first._agent
+        with patch.object(agent, "register_memory", return_value="descs") as register:
+            storage = first.register_storage("BLOCK", 7, 64)
+            with self.assertRaisesRegex(ValueError, "already registered"):
+                first.register_storage("BLOCK", 7, 64)
+            with self.assertRaisesRegex(ValueError, "memory_type"):
+                first.register_storage("VRAM", 8, 64)
+            with self.assertRaisesRegex(TypeError, "wrong type"):
+                first.register_storage("FILE", True, 64)
+            with self.assertRaisesRegex(TypeError, "wrong type"):
+                first.register_storage("BLOCK", "/dev/nvme0n1", 64)
+            with self.assertRaisesRegex(TypeError, "object key"):
+                first.register_storage("OBJ", 8, 64)
+            with self.assertRaisesRegex(ValueError, "empty"):
+                first.register_storage("OBJ", "", 64)
+            with self.assertRaisesRegex(ValueError, "non-negative"):
+                first.register_storage("FILE", -1, 64)
+            with (
+                patch.object(agent, "get_backend_mem_types", return_value=["DRAM_SEG"]),
+                self.assertRaisesRegex(NotImplementedError, "does not support FILE"),
+            ):
+                first.register_storage("FILE", 8, 64)
+            with (
+                patch.object(agent, "get_backend_mem_types", return_value=["BLK_SEG"]),
+                self.assertRaisesRegex(TypeError, "wrong type"),
+            ):
+                # Passes the plugin check: NIXL names BLOCK segments BLK_SEG.
+                first.register_storage("BLOCK", "/dev/nvme0n1", 64)
+        register.assert_called_once_with([(0, 64, 7, "")], "BLOCK", backends=["UCX"])
+        storage_view = storage.to_view()
+        self.assertIsInstance(storage, Storage)
+        self.assertNotIsInstance(memory, Storage)
+        self.assertIsInstance(storage_view, StorageView)
+        self.assertNotIsInstance(storage_view, RemoteBuffer)
+        self.assertNotIsInstance(storage_view, MemoryView)
+        self.assertNotIsInstance(peer_remote, StorageView)
+        self.assertEqual((storage.memory_type, storage.length), ("BLOCK", 64))
+        self.assertEqual(
+            (storage_view.memory_type, storage_view.offset, storage_view.length),
+            ("BLOCK", 0, 64),
+        )
+        sliced = storage_view[16:48]
+        self.assertEqual((sliced.offset, sliced.length), (16, 32))
+        other = second.register_memory(torch.ones(8)).to_view()
+        with self.assertRaisesRegex(TypeError, "not registered by this transport"):
+            second.write(other, storage_view)
+        for memory_type in ("FILE", "OBJ", "BLOCK", "FILE_SEG"):
+            forged = replace(peer_remote, memory_type=memory_type)
+            with self.assertRaisesRegex(ValueError, "unsupported remote memory type"):
+                first.write(memory.to_view(), forged)
+        with self.assertRaisesRegex(ValueError, "does not fit"):
+            first.write(memory.to_view(), storage_view.slice(40))
+        for notification in (b"done", "malformed"):
+            with self.assertRaisesRegex(ValueError, "storage transfers cannot carry"):
+                first.write(memory.to_view(), storage_view, notification=notification)
+        with patch.object(first, "_cuda_stream") as cuda_stream:
+            first.write_stream(memory.to_view(), storage_view, stream=MagicMock())
+            first.read_stream(
+                memory.to_mutable_view(), storage_view, stream=MagicMock()
+            )
+        self.assertEqual(cuda_stream.return_value.enqueue.call_count, 2)
+        transfer = cuda_stream.return_value.enqueue.call_args.args[0]
+        transfer = transfer._replace(remote=storage_view.slice(32))
+        with (
+            patch.object(first, "_cuda_stream_transfers", return_value=[transfer]),
+            self.assertRaisesRegex(RuntimeError, "CUDA stream"),
+        ):
+            first.unregister_storage(storage)
+
+        transfer = _Transfer("WRITE", None, None, "first")
+        with (
+            patch.object(agent, "initialize_xfer", return_value=transfer) as init,
+            patch.object(agent, "add_remote_agent") as add_remote_agent,
+            patch.object(agent, "transfer_state", "PROC"),
+        ):
+            work = first.write(memory.to_view(), storage_view.slice(32), async_op=True)
+            with self.assertRaisesRegex(RuntimeError, "pending transfers"):
+                first.unregister_storage(storage)
+        add_remote_agent.assert_not_called()
+        _, local, remote_descs, remote_agent = init.call_args.args
+        self.assertEqual(remote_agent, "first")
+        self.assertEqual(remote_descs, _Descriptors("BLOCK", [(32, 32, 7)]))
+        work.wait()
+
+        # Batched storage transfers coalesce into one NIXL request and block unregister.
+        batch_transfer = _Transfer("WRITE", None, None, "first")
+        with (
+            patch.object(agent, "initialize_xfer", return_value=batch_transfer) as init,
+            patch.object(agent, "add_remote_agent") as add_remote_agent,
+            patch.object(agent, "transfer_state", "PROC"),
+        ):
+            batch = first.write_batch(
+                [
+                    (memory.to_view(0, 16), storage_view.slice(0, 16)),
+                    (memory.to_view(16, 16), storage_view.slice(32, 16)),
+                ],
+                async_op=True,
+            )
+            with self.assertRaisesRegex(RuntimeError, "pending transfers"):
+                first.unregister_storage(storage)
+        add_remote_agent.assert_not_called()
+        self.assertEqual(init.call_count, 1)
+        self.assertEqual(
+            init.call_args.args[2], _Descriptors("BLOCK", [(0, 16, 7), (32, 16, 7)])
+        )
+        batch.wait()
+
+        with patch.object(agent, "deregister_memory") as deregister:
+            first.unregister_storage(storage)
+        deregister.assert_called_once_with("descs", backends=["UCX"])
+        with self.assertRaisesRegex(RuntimeError, "unregistered"):
+            storage.to_view()
+        with self.assertRaisesRegex(RuntimeError, "unregistered"):
+            storage_view.slice(1)
+        with patch.object(agent, "register_memory", return_value="descs"):
+            renewed = first.register_storage("BLOCK", 7, 64)
+        with self.assertRaisesRegex(RuntimeError, "unregistered"):
+            first.write(memory.to_view(), storage_view)
+        with self.assertRaisesRegex(TypeError, "not registered by this transport"):
+            second.unregister_storage(renewed)
+        with self.assertRaisesRegex(TypeError, "not registered by this transport"):
+            first.unregister_memory(renewed)
+        with self.assertRaisesRegex(TypeError, "not registered by this transport"):
+            first.unregister_storage(memory)
+        with patch.object(agent, "deregister_memory") as deregister:
+            first.close()
+        deregister.assert_any_call("descs", backends=["UCX"])
+        with self.assertRaisesRegex(RuntimeError, "unregistered"):
+            renewed.to_view()
+
+    @unittest.skipIf(IS_WINDOWS, "POSIX FILE fd semantics")
+    def test_storage_path_and_object_key(self):
+        first, *_ = self.registered_pair()
+        agent = first._agent
+        with (
+            tempfile.NamedTemporaryFile() as file,
+            patch.object(agent, "register_memory", return_value="descs") as register,
+            patch.object(agent, "deregister_memory"),
+        ):
+            by_path = first.register_storage("FILE", pathlib.Path(file.name), 64)
+            fd = by_path._registration.device_id
+            os.fstat(fd)
+            by_fd = first.register_storage("FILE", file.fileno(), 64)
+            dup = by_fd._registration.device_id
+            self.assertNotEqual(dup, file.fileno())
+            self.assertEqual(os.fstat(dup).st_ino, os.fstat(file.fileno()).st_ino)
+            first.unregister_storage(by_fd)
+            with self.assertRaisesRegex(OSError, "Bad file descriptor"):
+                os.fstat(dup)
+            os.fstat(file.fileno())
+            objects = [first.register_storage("OBJ", k, 64) for k in ("a", "b")]
+            with self.assertRaisesRegex(ValueError, "empty"):
+                first.register_storage("FILE", "", 64)
+            with self.assertRaisesRegex(FileNotFoundError, "missing"):
+                first.register_storage("FILE", file.name + ".missing", 64)
+            for storage in (by_path, *objects):
+                first.unregister_storage(storage)
+            with self.assertRaisesRegex(OSError, "Bad file descriptor"):
+                os.fstat(fd)
+        self.assertEqual(register.call_args_list[0].args[0], [(0, 64, fd, "")])
+        self.assertEqual(register.call_args_list[1].args[0], [(0, 64, dup, "")])
+        objects = [call.args[0][0] for call in register.call_args_list[2:]]
+        self.assertEqual([o[3] for o in objects], ["a", "b"])
+        self.assertNotEqual(objects[0][2], objects[1][2])
+
     def test_unregister_failure_can_be_retried(self):
         first, second, memory, remote = self.registered_pair()
         with patch.object(
@@ -527,6 +709,16 @@ class TestNIXLTransport(TransportTestMixin, TestCase):
         ):
             self.assertEqual(first.write(memory.to_view(), remote), 0)
             first.read(memory.to_mutable_view(), remote, async_op=True).wait()
+        self.assertFalse(first._cuda_streams)
+
+    def test_stream_transfers_after_close_raise(self):
+        first, second, memory, remote = self.registered_pair()
+        view, mutable_view = memory.to_view(), memory.to_mutable_view()
+        first.close()
+        with self.assertRaisesRegex(RuntimeError, "closed"):
+            first.write_stream(view, remote, stream=MagicMock())
+        with self.assertRaisesRegex(RuntimeError, "closed"):
+            first.read_stream(mutable_view, remote, stream=MagicMock())
         self.assertFalse(first._cuda_streams)
 
     def test_native_setup_runs_on_calling_thread(self):

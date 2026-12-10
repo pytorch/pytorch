@@ -69,6 +69,10 @@ types are rejected. Tensor contents and native handles are never serialized.
 .. autoclass:: torch.distributed._transport.MutableMemoryView
 .. autoclass:: torch.distributed._transport.RemoteBuffer
    :members:
+.. autoclass:: torch.distributed._transport.Storage
+   :members:
+.. autoclass:: torch.distributed._transport.StorageView
+   :members:
 .. autoclass:: torch.distributed._transport.Batch
    :members:
 .. autofunction:: torch.distributed._transport.wait_all
@@ -93,8 +97,8 @@ with torch.cuda.stream(stream):
 
 Stream transfers can be captured with `torch.cuda.graph`; each replay submits
 a new transfer. Register buffers and warm up transfers before capture. Captured
-buffers stay registered until `close`; replaying after `close` terminates
-the process.
+memory buffers stay registered until `close`; replaying after `close` terminates
+the process. See [storage](#transport-storage) for captured storage transfers.
 
 ```python
 graph = torch.cuda.CUDAGraph()
@@ -110,6 +114,61 @@ and GPUDirect RDMA write ordering, and allows 64 outstanding transfers per
 stream; captured transfers hold their slot until `close`. Since consumers may
 already be enqueued, a failed transfer terminates the process. Backends with
 native stream support may override these methods.
+
+(transport-storage)=
+## Storage
+
+Backends that support storage move registered tensors to and from files,
+objects, or block devices. `register_storage(memory_type, location, length)`
+returns a {class}`~torch.distributed._transport.Storage` whose `to_view()`
+returns a local-only {class}`~torch.distributed._transport.StorageView`
+addressing byte offsets in that storage, so the same `read`, `write`,
+`read_batch`, `write_batch`, and stream calls work for peers and storage.
+`location` is a path (`str` or `os.PathLike`) or open file descriptor for
+`"FILE"`, an object key for `"OBJ"`, and a device id for `"BLOCK"`. Backends
+own their file descriptor reference, so callers may close a passed file
+descriptor after registration.
+
+Storage views cannot be serialized or exchanged with peers, and belong only to
+the transport that registered them. Storage transfers raise `ValueError` when
+given a notification. Release storage with `unregister_storage` after its
+transfers complete; later transfers using its views raise `RuntimeError`. Like
+`unregister_memory`, `unregister_storage` raises `RuntimeError` while
+transfers, including enqueued `read_stream`/`write_stream` transfers and
+captured CUDA graphs, use the storage.
+
+| Backend | Memory types |
+| --- | --- |
+| NIXL (storage plugin) | `"FILE"`, `"OBJ"`, `"BLOCK"`; see [storage plugins](#storage-plugins) |
+| Mooncake (`MC_USE_TENT=1` or `MC_USE_TEV1=1`) | `"FILE"` |
+
+Write a tensor to a file and read it back:
+
+```python
+import os
+import torch
+from torch.distributed._transport.nixl import NIXLTransport
+
+tensor = torch.randn(1 << 20, device="cuda")
+fd = os.open("/mnt/nvme/shard0.bin", os.O_RDWR | os.O_CREAT | os.O_DIRECT)
+os.ftruncate(fd, tensor.nbytes)
+with NIXLTransport("cuda", plugin="GDS") as transport:
+    memory = transport.register_memory(tensor)
+    storage = transport.register_storage("FILE", fd, tensor.nbytes)
+    os.close(fd)
+    file = storage.to_view()
+    transport.write(memory.to_view(), file)  # tensor -> file offset 0
+    transport.read(memory.to_mutable_view(), file)  # file offset 0 -> tensor
+    transport.unregister_storage(storage)
+```
+
+`transport.write_stream(memory.to_view(), file)` instead writes after prior
+work on the current CUDA stream.
+
+With Mooncake, set `MC_USE_TENT=1` or `MC_USE_TEV1=1` and use
+`MooncakeTransport("cpu")` with a CPU tensor instead; with `O_DIRECT`, align
+the tensor. Slices address offsets:
+`transport.write(view, file.slice(offset, view.size()))`.
 
 ## NIXL backend
 
@@ -174,5 +233,76 @@ cannot interrupt a blocked native call, even when it releases the GIL.
 
 ```{eval-rst}
 .. autoclass:: torch.distributed._transport.nixl.NIXLTransport
-   :members: close_async
+   :members: close_async, register_storage
+.. autoclass:: torch.distributed._transport.nixl.NIXLStorage
+   :members:
+.. autoclass:: torch.distributed._transport.nixl.NIXLStorageView
+   :members:
+```
+
+(storage-plugins)=
+### Storage plugins
+
+A transport constructed with a NIXL storage plugin supports
+{meth}`~torch.distributed._transport.Transport.register_storage` (see
+[Storage](#transport-storage)). Plugin availability depends on the NIXL build; check
+`nixl_agent.get_plugin_list()`. `GUSLI` requires a `config_file` backend option
+and `AZURE_BLOB` requires `AZURE_STORAGE_CONTAINER_NAME` with an account URL or
+connection string.
+
+| Plugin | Storage | Tensors | `register_storage` location |
+| --- | --- | --- | --- |
+| `POSIX` | Local or network files | CPU | `"FILE"`, path or file descriptor |
+| `GDS`, `GDS_MT` | Files via GPUDirect Storage (cuFile), including NVMe-oF and parallel file systems | CPU, CUDA | `"FILE"`, `O_DIRECT` file descriptor (paths open without `O_DIRECT`) |
+| `OBJ` | S3-compatible objects | CPU | `"OBJ"`, object key |
+| `AZURE_BLOB` | Azure Blob Storage | CPU | `"OBJ"`, blob name |
+| `GUSLI` | NVMe block devices | CPU | `"BLOCK"`, device id |
+
+Use `plugin="POSIX"` with CPU tensors when GPUDirect Storage is unavailable;
+`backend_options={"use_uring": "true"}` selects io_uring. With `O_DIRECT`,
+offsets, sizes, and buffers must meet the file system's alignment. Object
+plugins write whole objects: writes must start at offset 0, while reads may use
+any offset. Credentials follow the AWS SDK defaults unless `access_key` and
+`secret_key` are set in `backend_options`.
+
+Store a CPU tensor as an S3 object:
+
+```python
+tensor = torch.randn(1 << 20)
+with NIXLTransport(
+    "cpu",
+    plugin="OBJ",
+    backend_options={
+        "bucket": "checkpoints",
+        "endpoint_override": "https://s3.example.com",  # @lint-ignore
+        "region": "us-east-1",
+    },
+) as transport:
+    memory = transport.register_memory(tensor)
+    storage = transport.register_storage("OBJ", "step100/shard0", tensor.nbytes)
+    transport.write(memory.to_view(), storage.to_view())
+```
+
+## Mooncake backend
+
+{class}`~torch.distributed._transport.mooncake.MooncakeTransport` uses Mooncake's
+Transfer Engine. Peers exchange metadata directly by default
+(`metadata_server="P2PHANDSHAKE"`) or through an etcd, Redis, or HTTP metadata
+server, where each endpoint publishes a segment named `segment_name`.
+
+With Mooncake's TENT engine (`MC_USE_TENT=1` or `MC_USE_TEV1=1`, set before
+constructing the transport), `register_storage("FILE", ...)` registers a local
+file. The file must already hold the registered length. TENT may open files
+with `O_DIRECT`; file offsets, lengths, and local buffers should then be
+aligned to the file system's direct I/O block size. TENT does not support
+notifications. Each FILE registration holds file descriptors until the
+transport closes, so scope a transport to a bounded set of files.
+
+```{eval-rst}
+.. autoclass:: torch.distributed._transport.mooncake.MooncakeTransport
+   :members: register_storage
+.. autoclass:: torch.distributed._transport.mooncake.MooncakeStorage
+   :members:
+.. autoclass:: torch.distributed._transport.mooncake.MooncakeStorageView
+   :members:
 ```

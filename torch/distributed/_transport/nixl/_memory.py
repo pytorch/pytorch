@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, replace
 from typing import Any, Literal, Self, TYPE_CHECKING
 
-from .._api import _slice_range, _subrange
+from .._api import _slice_range, _subrange, StorageType
 from .._serialization import _WireDescriptor
 
 
@@ -71,6 +72,81 @@ class _Registration:
             raise RuntimeError(
                 "registered tensor was resized or its storage was replaced"
             )
+
+
+@dataclass
+class _StorageRegistration:
+    descs: Any
+    memory_type: StorageType
+    device_id: int
+    length: int
+    owned_fd: int | None = None
+    active: bool = True
+
+    def ensure_active(self) -> None:
+        if not self.active:
+            raise RuntimeError("storage has been unregistered")
+
+    def release(self) -> None:
+        self.active = False
+        fd, self.owned_fd = self.owned_fd, None
+        if fd is not None:
+            os.close(fd)
+
+
+class NIXLStorageView:
+    """A local-only byte range in NIXL-registered storage."""
+
+    def __init__(self, storage: NIXLStorage, offset: int, length: int) -> None:
+        self._storage = storage
+        self._offset = offset
+        self._length = length
+
+    @property
+    def memory_type(self) -> StorageType:
+        return self._storage.memory_type
+
+    @property
+    def offset(self) -> int:
+        return self._offset
+
+    @property
+    def length(self) -> int:
+        return self._length
+
+    def slice(self, offset: int | None = None, length: int | None = None) -> Self:
+        self._storage._registration.ensure_active()
+        offset, length = _subrange(self._length, offset, length, "storage view")
+        return type(self)(self._storage, self._offset + offset, length)
+
+    def __getitem__(self, key: builtins.slice) -> Self:
+        return self.slice(*_slice_range(self._length, key))
+
+
+class NIXLStorage:
+    """A file, object, or block range registered with a NIXL storage plugin."""
+
+    def __init__(
+        self, transport: NIXLTransport, registration: _StorageRegistration
+    ) -> None:
+        self._transport = transport
+        self._registration = registration
+
+    @property
+    def memory_type(self) -> StorageType:
+        return self._registration.memory_type
+
+    @property
+    def length(self) -> int:
+        return self._registration.length
+
+    def to_view(
+        self, offset: int | None = None, length: int | None = None
+    ) -> NIXLStorageView:
+        """Return a local-only view addressing a byte range of this storage."""
+        self._registration.ensure_active()
+        offset, length = _subrange(self._registration.length, offset, length, "storage")
+        return NIXLStorageView(self, offset, length)
 
 
 class NIXLMemoryView:

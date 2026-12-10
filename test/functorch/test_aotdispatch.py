@@ -95,7 +95,7 @@ from torch.fx.experimental.symbolic_shapes import GuardOnDataDependentSymNode, S
 from torch.nn.attention.flex_attention import flex_attention
 from torch.nn.utils.rnn import PackedSequence
 from torch.testing import FileCheck
-from torch.testing._internal.common_cuda import SM80OrLater, tf32_off
+from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_BF16, tf32_off
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     onlyAccelerator,
@@ -1579,8 +1579,7 @@ def forward(self, primals_1):
         inp = torch.randn(4)
         self.assertEqual(f(inp), f_compiled(inp))
 
-    def test_sparse_csr_creation_requires_grad_errors(self):
-        # AOTAutograd without dynamo gives bogus 0-sized grad, see #196450
+    def test_sparse_csr_creation_requires_grad(self):
         def f(v):
             crow = torch.tensor([0, 2, 4])
             col = torch.tensor([0, 1, 0, 1])
@@ -1588,11 +1587,9 @@ def forward(self, primals_1):
             return a.to_dense().sum()
 
         f_compiled = aot_function(f, nop)
-        with self.assertRaisesRegex(
-            RuntimeError,
-            r"invalid gradient at index 0 - got \[0\] but expected shape compatible with \[4\]",
-        ):
-            f_compiled(torch.randn(4, requires_grad=True))
+        inp = torch.randn(4, requires_grad=True)
+        f_compiled(inp).backward()
+        self.assertEqual(inp.grad, torch.ones(4))
 
     # https://github.com/pytorch/pytorch/issues/93363
     def test_mutates_input_noncontiguous(self):
@@ -3108,6 +3105,56 @@ def forward(self, primals_1):
     return (view, transpose, transpose_1, mul)""",
         )
 
+    def test_output_input_view_created_under_no_grad(self):
+        def f(x):
+            with torch.no_grad():
+                view = x[1:]
+            return view, x[1:], x * 2
+
+        x = torch.arange(1.0, 5.0, requires_grad=True)
+        view, grad_view, y = torch.compile(f, backend="aot_eager", fullgraph=True)(x)
+        self.assertTrue(view.requires_grad)
+        self.assertTrue(view.is_leaf)
+        self.assertIsNone(view.grad_fn)
+        self.assertIs(view._base, x)
+
+        (view.sum() + grad_view.sum() + y.sum()).backward()
+        self.assertEqual(x.grad, torch.tensor([2.0, 3.0, 3.0, 3.0]))
+
+    @parametrize("return_base", [False, True])
+    def test_intermediate_views_created_under_no_grad(self, return_base):
+        def f(x):
+            y = x * 2
+            with torch.no_grad():
+                first = y[1:]
+                second = y[:-1]
+            return first, second, y if return_base else y[:1]
+
+        def run(fn):
+            x = torch.arange(1.0, 5.0, requires_grad=True)
+            first, second, grad_out = fn(x)
+            self.assertIsNone(first.grad_fn)
+            self.assertIsNone(second.grad_fn)
+            self.assertTrue(first.requires_grad)
+            self.assertTrue(second.requires_grad)
+            self.assertIs(first._base, second._base)
+            self.assertIs(first._base, grad_out if return_base else grad_out._base)
+            (first.sum() + second.sum() + grad_out.sum()).backward()
+            return first, second, grad_out, x.grad
+
+        expected = run(f)
+        compiled = torch.compile(f, backend="aot_eager", fullgraph=True)
+        self.assertEqual(run(compiled), expected)
+
+    def test_input_view_replay_after_no_grad_first_call(self):
+        compiled = aot_function(lambda x: x.t(), nop)
+        x = torch.randn(2, 3, requires_grad=True)
+        with torch.no_grad():
+            compiled(x)
+        with torch.enable_grad():
+            compiled(x).sum().backward()
+        self.assertEqual(x.grad, torch.ones_like(x))
+
     def test_output_all_alias_types(self):
         # There are 3 types of aliasing that require us to return metadata in the compiled fw:
         # (1) outputs that are views of inputs
@@ -4080,6 +4127,76 @@ def forward(self, primals_1):
     as_strided_5 = torch.ops.aten.as_strided.default(as_strided_scatter, [2, 2], [2, 1], 0)
     add_1 = torch.ops.aten.add.Tensor(as_strided_2, as_strided_5);  as_strided_2 = as_strided_5 = None
     return (as_strided_scatter, add_1)""",
+        )
+
+    def test_input_mutation_aliases_other_input_no_grad(self):
+        def f(a, b):
+            with torch.no_grad():
+                a.mul_(3)
+            return b.square()
+
+        def inp_callable(req_grad):
+            x = torch.arange(1, 9, dtype=torch.float32, requires_grad=req_grad)
+            base = x * 2
+            a = base[:5]
+            b = base[2:7]
+            return [x], [a, b]
+
+        self.verify_aot_autograd(
+            f,
+            partial(inp_callable, req_grad=False),
+            test_mutation=True,
+        )
+        self.verify_aot_autograd(
+            f,
+            partial(inp_callable, req_grad=True),
+            test_mutation=True,
+        )
+
+    # See https://github.com/pytorch/pytorch/issues/204433
+    def test_input_mutation_multiple_aliases_mutated(self):
+        def f(a, b):
+            a.mul_(2)
+            b.mul_(3)
+            return a + b
+
+        def inp_callable(req_grad):
+            x = torch.arange(1, 9, dtype=torch.float32, requires_grad=req_grad)
+            base = x * 2
+            return [x], [base[:5], base[2:7]]
+
+        self.verify_aot_autograd(
+            f, partial(inp_callable, req_grad=False), test_mutation=True
+        )
+        self.verify_aot_autograd(
+            f, partial(inp_callable, req_grad=True), test_mutation=True
+        )
+
+    # See https://github.com/pytorch/pytorch/issues/204433
+    @skipIfDynamoInput("Dynamo fails to handle storage mutation next to synthetic base")
+    def test_input_mutation_set_storage_next_to_synthetic_base(self):
+        def f(a, b, c, d):
+            with torch.no_grad():
+                a.set_(b)
+                b.mul_(2)
+                c.mul_(2)
+            return d.square() + a.sum()
+
+        def inp_callable():
+            a = torch.arange(4, dtype=torch.float32)
+            b = torch.arange(4, dtype=torch.float32) + 1
+            x = torch.arange(1, 9, dtype=torch.float32, requires_grad=True)
+            base = x * 2
+            return [a, b, x], [a, b, base[:5], base[2:7]]
+
+        def run(fn):
+            inputs, graph_inputs = inp_callable()
+            out = fn(*graph_inputs)
+            out.sum().backward()
+            return out, inputs, inputs[-1].grad
+
+        self.verify_aot_autograd(
+            f, inp_callable, test_mutation=True, keep_inp_mutations=True
         )
 
     def test_input_mutation_aliases_and_output_alias(self):
@@ -5534,6 +5651,232 @@ def forward(self, tangents_1):
 
         self.assertNotIn((3,), _packed_shapes)
         self.assertIn((4, 3), _packed_shapes)
+
+    @torch._functorch.config.patch(saved_tensors_hooks_filtering_mode="all")
+    def test_saved_tensors_hooks_placement(self):
+        aten = torch.ops.aten
+
+        def fn(x, w):
+            a = x.sin()
+            c = a.cos().exp()
+            d = F.linear(a * c, w)
+            return (d * a).sum()
+
+        # Both hooks inline as several nodes, and pack returns a tuple.
+        def pack(x):
+            return x * 2, x + 1
+
+        def unpack(packed):
+            return (packed[0] + packed[1] - 1) / 3
+
+        graphs = {"fw": [], "bw": []}
+
+        def capture(key):
+            def compile_fn(gm, example_inputs):
+                graphs[key].append(gm.graph)
+                return gm
+
+            return make_boxed_compiler(compile_fn)
+
+        def backend(gm, example_inputs):
+            return aot_module_simplified(
+                gm,
+                example_inputs,
+                fw_compiler=capture("fw"),
+                bw_compiler=capture("bw"),
+                partition_fn=default_partition,
+            )
+
+        ref_x = torch.randn(4, 8, requires_grad=True)
+        ref_w = torch.randn(8, 8, requires_grad=True)
+        fn(ref_x, ref_w).backward()
+
+        torch._dynamo.reset()
+        x = ref_x.detach().clone().requires_grad_()
+        w = ref_w.detach().clone().requires_grad_()
+        pack_gm, unpack_gm = saved_tensors_hooks_to_gm(
+            pack, unpack, "pack_hash", "unpack_hash"
+        )
+        with torch.autograd.graph.saved_tensors_hooks(pack_gm, unpack_gm):
+            out = torch.compile(fn, backend=backend, fullgraph=True)(x, w)
+            out.backward()
+        self.assertEqual(out, fn(ref_x, ref_w))
+        self.assertEqual(x.grad, ref_x.grad)
+        self.assertEqual(w.grad, ref_w.grad)
+
+        (fw_g,) = graphs["fw"]
+        (bw_g,) = graphs["bw"]
+
+        def assert_only_hooks_between(start, end, hooks):
+            n = start.next
+            while n is not end:
+                self.assertIn(n, hooks)
+                n = n.next
+
+        fw_order = {n: i for i, n in enumerate(fw_g.nodes)}
+        packs = {
+            n
+            for n in fw_g.nodes
+            if (n.target is aten.mul.Tensor and n.args[1] == 2)
+            or (n.target is aten.add.Tensor and n.args[1] == 1)
+        }
+        saved_tensors = {n.args[0] for n in packs}
+
+        def base_of(n):
+            while n.target in (aten.t.default, aten.detach.default):
+                n = n.args[0]
+            return n
+
+        moved, kept = [], []
+        for saved in saved_tensors:
+            group = sorted(
+                (n for n in packs if n.args[0] is saved), key=fw_order.__getitem__
+            )
+            self.assertEqual(len(group), 2)
+            self.assertIs(group[0].next, group[1])
+            base = base_of(saved)
+            if base.op == "placeholder":
+                # x, w and t(w) use caller-owned storage: their packs stay last.
+                assert_only_hooks_between(group[1], fw_g.output_node(), packs)
+                kept.append(saved)
+                continue
+            # The pack follows the last use of any alias of the saved tensor,
+            # e.g. of exp when detach(exp) is saved.
+            aliases = [n for n in fw_g.nodes if n not in packs and base_of(n) is base]
+            uses = [
+                u
+                for alias in aliases
+                for u in alias.users
+                if u not in packs and u.op != "output"
+            ]
+            last_use = max(aliases + uses, key=fw_order.__getitem__)
+            assert_only_hooks_between(last_use, group[0], packs)
+            moved.append(saved)
+        self.assertTrue(any(s.target is aten.t.default for s in kept))
+        # a = sin(x) has three forward uses far apart; its pack follows the last.
+        (a,) = (s for s in moved if s.target is aten.sin.default)
+        self.assertEqual(len([u for u in a.users if u not in packs]), 3)
+
+        bw_order = {n: i for i, n in enumerate(bw_g.nodes)}
+        unpack_outs = [
+            n for n in bw_g.nodes if n.target is aten.div.Tensor and n.args[1] == 3
+        ]
+        unpack_groups = [(n.args[0].args[0], n.args[0], n) for n in unpack_outs]
+        unpacks = {n for group in unpack_groups for n in group}
+        self.assertEqual(len(unpack_groups), len(saved_tensors))
+        max_users = 0
+        for add, sub, div in unpack_groups:
+            self.assertIs(add.next, sub)
+            self.assertIs(sub.next, div)
+            users = [u for u in div.users if u.op != "output"]
+            max_users = max(max_users, len(users))
+            first_use = min(users, key=bw_order.__getitem__)
+            assert_only_hooks_between(div, first_use, unpacks)
+        # Some unpacked tensor has backward users at different depths.
+        self.assertGreater(max_users, 1)
+
+    def test_saved_tensors_hooks_pack_placement_aliases_and_outputs(self):
+        from torch._functorch._aot_autograd.graph_compile import _pack_insert_points
+
+        aten = torch.ops.aten
+        g = torch.fx.Graph()
+        fake_mode = FakeTensorMode()
+
+        def placeholder(name, *shape):
+            n = g.placeholder(name)
+            with fake_mode:
+                n.meta["val"] = torch.empty(shape)
+            return n
+
+        def call(target, *args):
+            n = g.call_function(target, args)
+            vals = pytree.tree_map_only(torch.fx.Node, lambda a: a.meta["val"], args)
+            with fake_mode:
+                n.meta["val"] = target(*vals)
+            return n
+
+        x = placeholder("x", 6, 4)
+        w = placeholder("w", 4, 4)
+        # a is last used through its view a_t.
+        a = call(aten.sin.default, x)
+        a_t = call(aten.t.default, a)
+        b = call(aten.cos.default, a)
+        c = call(aten.sin.default, a_t)
+        # q and k share storage with v, which is used later.
+        qkv = call(aten.cos.default, x)
+        chunks = call(aten.split.Tensor, qkv, 2)
+        q = call(operator.getitem, chunks, 0)
+        k = call(operator.getitem, chunks, 1)
+        v = call(operator.getitem, chunks, 2)
+        s = call(aten.add.Tensor, call(aten.sin.default, q), k)
+        r = call(aten.exp.default, v)
+        # w_t is a view of an input.
+        w_t = call(aten.t.default, w)
+        mm = call(aten.mm.default, x, w_t)
+        # d has no forward use besides its pack.
+        d = call(aten.tanh.default, x)
+        # f's view f_t is a user output, and e is a user output itself.
+        f = call(aten.exp.default, x)
+        f_t = call(aten.t.default, f)
+        h = call(aten.sin.default, f)
+        e = call(aten.neg.default, x)
+        tail = call(aten.cos.default, x)
+        # u_t is saved without a hook, so u's storage outlives forward.
+        u = call(aten.sin.default, x)
+        u_t = call(aten.t.default, u)
+        saved = [a, q, k, w_t, d, f, e, x, u, u_t]
+        user_outs = [b, c, s, r, mm, f_t, h, e, tail]
+        # Forward returns the user outputs, then the saved tensors.
+        g.output((*user_outs, *saved))
+
+        points = _pack_insert_points(g, set(saved) - {u_t}, len(user_outs))
+        self.assertIs(points[a], c)
+        self.assertIs(points[q], r)
+        self.assertIs(points[k], r)
+        self.assertIs(points[d], d)
+        # The caller keeps the storage of w_t, f, e, x and u alive, so their
+        # packs go right before the output node.
+        for n in (w_t, f, e, x, u):
+            self.assertIsNone(points[n])
+
+    def test_saved_tensors_hooks_unpack_placement(self):
+        from torch._functorch._aot_autograd.graph_compile import _first_use
+
+        aten = torch.ops.aten
+        g = torch.fx.Graph()
+        p0, p1, p2, grad = (g.placeholder(name) for name in ("p0", "p1", "p2", "g"))
+        m = g.call_function(aten.mul.Tensor, (grad, grad))
+        # p0 and p1 feed one node, and p0 is used again later.
+        y = g.call_function(aten.mul.Tensor, (p0, p1))
+        z = g.call_function(aten.sin.default, (y,))
+        out = g.call_function(aten.mul.Tensor, (z, p0))
+        # p2 is used only by the output.
+        g.output((out, m, p2))
+
+        order = {n: i for i, n in enumerate(g.nodes)}
+        self.assertIs(_first_use(list(p0.users), order), y)
+        self.assertIs(_first_use(list(p1.users), order), y)
+        self.assertIsNone(_first_use(list(p2.users), order))
+
+    def test_saved_tensors_hooks_placement_detects_streams(self):
+        from torch._functorch._aot_autograd.graph_compile import _uses_streams
+
+        aten = torch.ops.aten
+
+        def graph(stream=None, sync=False):
+            g = torch.fx.Graph()
+            x = g.placeholder("x")
+            y = g.call_function(aten.sin.default, (x,))
+            if stream is not None:
+                y.meta["custom"] = {"stream": stream}
+            if sync:
+                g.call_function(torch.ops.streams.record_event.default, (0, 0))
+            g.output((y,))
+            return g
+
+        self.assertFalse(_uses_streams(graph()))
+        self.assertTrue(_uses_streams(graph(stream=1)))
+        self.assertTrue(_uses_streams(graph(sync=True)))
 
     @skipIfCppFakeTensor("no nested tensor support")
     def test_mark_activations_dynamic_with_nested(self):
@@ -11617,6 +11960,79 @@ class TestPartitioningDevice(AOTTestCase):
         out.sum().backward()
 
     @onlyAccelerator
+    @torch._functorch.config.patch(saved_tensors_hooks_filtering_mode="all")
+    def test_saved_tensors_hooks_stay_at_boundary_with_streams(self, device):
+        """The stream passes run before the hooks are inlined, so in a graph that
+        uses streams the hooks stay at the graph boundary."""
+        device_mod = torch.get_device_module(torch.device(device).type)
+
+        def fn(x):
+            a = x.sin()
+            s1 = device_mod.Stream()
+            s1.wait_stream(device_mod.current_stream())
+            with device_mod.stream(s1):
+                d = a.cos() * a
+            device_mod.current_stream().wait_stream(s1)
+            return d.sum()
+
+        def pack(x):
+            return x * 2
+
+        def unpack(packed):
+            return packed / 2
+
+        graphs = {"fw": [], "bw": []}
+
+        def capture(key):
+            def compile_fn(gm, example_inputs):
+                graphs[key].append(gm.graph)
+                return gm
+
+            return make_boxed_compiler(compile_fn)
+
+        def backend(gm, example_inputs):
+            return aot_module_simplified(
+                gm,
+                example_inputs,
+                fw_compiler=capture("fw"),
+                bw_compiler=capture("bw"),
+                partition_fn=default_partition,
+            )
+
+        ref_x = torch.randn(4, 8, device=device, requires_grad=True)
+        fn(ref_x).backward()
+        torch._dynamo.reset()
+        x = ref_x.detach().clone().requires_grad_()
+        pack_gm, unpack_gm = saved_tensors_hooks_to_gm(
+            pack, unpack, "pack_hash", "unpack_hash"
+        )
+        with torch.autograd.graph.saved_tensors_hooks(pack_gm, unpack_gm):
+            out = torch.compile(fn, backend=backend, fullgraph=True)(x)
+            out.backward()
+        self.assertEqual(out, fn(ref_x))
+        self.assertEqual(x.grad, ref_x.grad)
+
+        (fw_g,) = graphs["fw"]
+        (bw_g,) = graphs["bw"]
+        packs = [
+            n
+            for n in fw_g.nodes
+            if n.target is torch.ops.aten.mul.Tensor and n.args[1] == 2
+        ]
+        unpacks = [
+            n
+            for n in bw_g.nodes
+            if n.target is torch.ops.aten.div.Tensor and n.args[1] == 2
+        ]
+        self.assertGreater(len(packs), 0)
+        self.assertEqual(len(packs), len(unpacks))
+        # Packs sit right before the output node, unpacks right after the
+        # placeholders.
+        self.assertEqual(set(list(fw_g.nodes)[-1 - len(packs) : -1]), set(packs))
+        first_bw = [n for n in bw_g.nodes if n.op != "placeholder"]
+        self.assertEqual(set(first_bw[: len(unpacks)]), set(unpacks))
+
+    @onlyAccelerator
     def test_min_cut_partitions_device_valued_node(self, device):
         """A device-valued node must be placeable, not just sizeable.
 
@@ -13611,7 +14027,7 @@ class TestAOTModuleSimplifiedDevice(AOTTestCase):
             self.assertEqual(ref_x_grad, x_grad, atol=1e-2, rtol=1e-2)
 
     @onlyAccelerator
-    @skipCUDAIf(not SM80OrLater, "bfloat16, float8")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "bfloat16, float8")
     @parametrize("saved_tensors_hooks_filtering_mode", ["donated", "no_static", "all"])
     def test_saved_tensors_hooks_base(self, device, saved_tensors_hooks_filtering_mode):
         with patch(
@@ -13760,7 +14176,7 @@ class TestAOTModuleSimplifiedDevice(AOTTestCase):
                 # )
 
     @onlyAccelerator
-    @skipCUDAIf(not SM80OrLater, "bfloat16, float8")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "bfloat16, float8")
     def test_saved_tensors_hooks_params(self, device):
         with torch.library._scoped_library("_test_aotdispatch_lib", "FRAGMENT") as lib:
             logged_shapes = []
@@ -13882,7 +14298,7 @@ class TestAOTModuleSimplifiedDevice(AOTTestCase):
                 self.assertTrue(torch.float64 in logged_dtypes)
 
     @onlyAccelerator
-    @skipCUDAIf(not SM80OrLater, "bfloat16, float8")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "bfloat16, float8")
     @torch._functorch.config.patch(saved_tensors_hooks_filtering_mode="all")
     def test_saved_tensors_hooks_recompile(self, device):
         ctx = torch.autograd.graph.saved_tensors_hooks
@@ -14294,11 +14710,6 @@ aot_autograd_module_failures = set(
         # of a tracing tensor with aten._local_scalar_dense.default -
         # erroring out! It's likely that this is caused by data-dependent
         # control flow or similar.
-        torch.nn.MultiLabelMarginLoss,  # AssertionError: The values for attribute 'shape' do not match:
-        # torch.Size([1]) != torch.Size([]). Outputs of the operator are different in
-        # eager-mode PyTorch vs AOTAutograd. This means the operator will have incorrect
-        # output underneath torch.compile. This could be because the operator's
-        # implementation not traceable or that there is a bug in AOTAutograd.
         torch.nn.TransformerEncoder,  # DataDependentOutputException: aten.eq compares a mask input
         # to a causal mask tensor, to see if Boolean is_causal should be set
         # for TransformerEncoder layers, MHA and sdp custom kernels
