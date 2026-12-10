@@ -1419,7 +1419,21 @@ class InvokeSubgraphHigherOrderVariable(WrapHigherOrderVariable):
 
         if self._HOP_NAME is None:
             raise AssertionError("_HOP_NAME must not be None")
-        with dynamo_timed("invoke_subgraph_trace"):
+        with (
+            dynamo_timed("invoke_subgraph_trace"),
+            torch.fx.traceback.preserve_node_meta(
+                torch.fx.traceback.has_preserved_node_meta()
+            ),
+        ):
+            # The same body can be invoked under different pools. Leave the
+            # caller's pool on the HOP and trace only pool changes in the body.
+            meta = torch.fx.traceback.get_current_meta()
+            if "mempool" in (custom := meta.get("custom", {})):
+                meta["custom"] = {
+                    k: v
+                    for k, v in custom.items()
+                    if k not in ("mempool", "mempool_device")
+                }
             (
                 p_args,
                 p_kwargs,

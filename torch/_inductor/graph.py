@@ -609,6 +609,13 @@ class GraphLowering(torch.fx.Interpreter):
         # current_device is set only during codegen of a device-specific kernel
         # a graph can have many devices
         self.current_device: torch.device | None = None
+        # Note [HOP MemPool Inheritance]
+        # Dynamo's invoke_subgraph.py strips the caller's pool when tracing a
+        # reusable body. inline_invoke_subgraph.py propagates each call's pool
+        # to inlined nodes without a local override. For calls kept intact,
+        # SubgraphLowering records active pools in _inherited_mempools so
+        # GraphLowering only emits pool changes inside the body.
+        self._inherited_mempools: dict[int, int] = {}
 
         self.nodes_prefer_channels_last = (
             self.find_nodes_prefer_channels_last() if self.layout_opt else OrderedSet()
@@ -2010,13 +2017,15 @@ class GraphLowering(torch.fx.Interpreter):
         """Get the user-annotated stream index from FX node metadata."""
         return n.meta.get("custom", {}).get("stream")
 
-    @staticmethod
-    def _get_node_mempool(n: torch.fx.Node) -> tuple[int, int] | None:
-        """Get the user-annotated CUDA MemPool from FX node metadata."""
+    def _get_node_mempool(self, n: torch.fx.Node) -> tuple[int, int] | None:
+        """Get the CUDA MemPool override this graph must enter for a node."""
         custom = n.meta.get("custom", {})
         if "mempool" not in custom:
             return None
-        return custom["mempool"], custom["mempool_device"]
+        pool, device = custom["mempool"], custom["mempool_device"]
+        if self._inherited_mempools.get(device) == pool:
+            return None
+        return pool, device
 
     def _realize_inputs_at_context_boundaries(self, n: torch.fx.Node) -> None:
         """Realize IR inputs that are in a different stream or mempool context.
@@ -3371,6 +3380,14 @@ class SubgraphLowering(GraphLowering):
     def __init__(self, parent: GraphLowering, *args: Any, **kwargs: Any) -> None:
         self.parent = parent
         super().__init__(*args, **kwargs)
+        # A shared HOP body must allocate in its caller's pool on each invocation.
+        # Only pool changes inside the body should generate a use_mem_pool block.
+        self._inherited_mempools.update(parent._inherited_mempools)
+        if parent.current_node is not None and (
+            mempool := parent._get_node_mempool(parent.current_node)
+        ):
+            pool, device = mempool
+            self._inherited_mempools[device] = pool
         # Donation indices use the parent graph's placeholder ordering, not ours.
         self.bw_donated_idxs = None
 

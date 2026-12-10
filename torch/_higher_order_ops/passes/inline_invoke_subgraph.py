@@ -94,6 +94,7 @@ def inline_invoke_subgraph_nodes(gm: GraphModule, invoke_nodes: list["Node"]) ->
     for node in invoke_nodes:
         get_attr_node: torch.fx.Node = node.args[0]  # pyrefly: ignore[bad-assignment]
         operands = node.args[2:]
+        caller_context = node.meta.get("custom", {})
 
         subgraph: GraphModule = getattr(gm, str(get_attr_node.target))
 
@@ -110,6 +111,14 @@ def inline_invoke_subgraph_nodes(gm: GraphModule, invoke_nodes: list["Node"]) ->
                 if sub_node.op in ("placeholder", "output"):
                     continue
                 new_node = gm.graph.node_copy(sub_node, lambda n: env[n])
+                # Inlining removes the call that would enter the caller's pool.
+                local_context = new_node.meta.get("custom", {})
+                if "mempool" in caller_context and "mempool" not in local_context:
+                    new_node.meta["custom"] = {
+                        **local_context,
+                        "mempool": caller_context["mempool"],
+                        "mempool_device": caller_context["mempool_device"],
+                    }
                 if sub_node.op == "get_attr" and sub_node.target in name_map:
                     new_node.target = name_map[sub_node.target]
                 env[sub_node] = new_node
