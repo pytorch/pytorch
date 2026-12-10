@@ -5178,7 +5178,7 @@ class XPUDescriptorMMTemplateConfigMixin(MMTemplateConfigMixin):
             if (
                 config.max_autotune_gemm_search_space != "EXHAUSTIVE"
                 and template_kwargs["num_stages"] >= 4
-                and V.graph.sizevars.statically_known_leq(m, 16)
+                and V.graph.sizevars.statically_known_leq(m, 1)
             ):
                 continue
             if not self._split_k_applies(kernel_inputs, template_kwargs):
@@ -5189,9 +5189,11 @@ class XPUDescriptorMMTemplateConfigMixin(MMTemplateConfigMixin):
                 "NUM_SMS": self._num_sms(),
                 # A pointer store of an addmm epilogue goes through an SLM layout conversion.
                 # A split-K reduction is the opposite: its descriptor store needs one.
+                # 2D block store also requires innermost block width >= 16 bytes (e.g. BLOCK_N=1
+                # in the 1D GEMV path is a scalar store and cannot use a tensor descriptor).
                 "tma_store": store_through_descriptor
                 and template_kwargs["SPLIT_K"] == 1
-                and template_kwargs["BLOCK_N"] > 1,
+                and _tdm_block_legal(template_kwargs["BLOCK_N"], dtype_size),
                 **self._split_k_kwargs(kernel_inputs, template_kwargs),
             }
 
@@ -5212,10 +5214,10 @@ class XPUPersistentMMTemplateConfigHeuristic(
     # A work-group walking at least this many K steps gets a barrier after each tile.
     TILE_BARRIER_MIN_K_STEPS = 1024
 
-    # Small-M GEMMs (e.g. M=1..16 decode) are memory-bandwidth bound; launching
-    # only NUM_SMS work-groups limits DRAM latency hiding and causes high jitter,
-    # whereas non-persistent tiles fill the Xe cores cleanly.
-    PERSISTENT_MM_MIN_M = 16
+    # M=1 decode GEMMs are memory-bandwidth bound; launching only NUM_SMS
+    # work-groups limits DRAM latency hiding and causes high jitter, whereas
+    # non-persistent tiles / 1D GEMV fill the Xe cores cleanly.
+    PERSISTENT_MM_MIN_M = 1
 
     def _get_template_configs_impl(
         self,

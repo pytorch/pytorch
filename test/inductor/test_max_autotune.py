@@ -659,8 +659,9 @@ class TestMaxAutotune(TestCase):
         self.assertTrue(small_m)
         self.assertFalse([bm for bm, _, _ in small_m if bm >= 128])
 
-        # Small-M decode dispatch: SPLIT_K=8 only for M<=16; persistent and num_stages>=4
-        # skipped for M<=16 in DEFAULT mode. (Row-major B skips (1,1) GEMV via alignment.)
+        # M=1 decode dispatch: SPLIT_K=8 for M<=16; persistent and num_stages>=4
+        # skipped only for M<=1 in DEFAULT mode (M>=2 preserves full candidate pool).
+        # (Row-major B skips (1,1) GEMV via K-contiguity alignment.)
         decode_wide = collect_xpu_tiles(1, 2048, 1024)
         self.assertFalse([bm for bm, _, _ in decode_wide if bm == 1])
         self.assertTrue(any(sk == 8 for _, _, sk in decode_wide))
@@ -724,6 +725,33 @@ class TestMaxAutotune(TestCase):
         self.assertTrue(seen_gemv)
         self.assertFalse(any("persistent_" in n and "non_persistent" not in n for n in seen_names))
         self.assertTrue(all(ns < 4 for ns in seen_stages), seen_stages)
+
+        # M>=2 preserves xpu_persistent and num_stages>=4 (zero candidate loss for small batches).
+        seen_names.clear()
+        seen_stages.clear()
+        a_m4 = torch.randn((4, 1024), dtype=torch.bfloat16, device=GPU_TYPE)
+        b_m4 = torch.randn((1024, 2048), dtype=torch.bfloat16, device=GPU_TYPE)
+        add_preprocessing_fn(record_decode)
+        try:
+            with (
+                fresh_cache(),
+                mock.patch(
+                    "torch.xpu._utils.get_xpu_arch",
+                    return_value=XPUArch.Xe2,
+                ),
+                config.patch(
+                    {
+                        "max_autotune": True,
+                        "triton.native_matmul": False,
+                        "max_autotune_gemm_search_space": "DEFAULT",
+                    }
+                ),
+            ):
+                torch.compile(lambda x, y: torch.mm(x, y))(a_m4, b_m4)
+        finally:
+            clear_preprocessing_fns(clear_defaults=False)
+        self.assertTrue(any("persistent_" in n and "non_persistent" not in n for n in seen_names))
+        self.assertTrue(any(ns >= 4 for ns in seen_stages), seen_stages)
 
     @unittest.skipIf(GPU_TYPE != "xpu", "XPU mm templates")
     @unittest.skipIf(not has_triton_stable_tma_api(), "Need tensor descriptors")
