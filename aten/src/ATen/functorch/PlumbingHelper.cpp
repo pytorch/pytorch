@@ -71,6 +71,14 @@ bool isBatchedAtLevel(ITensorListRef tensors, int64_t level) {
   return false;
 }
 
+bool isBatchedAtLevel(TensorList tensors, int64_t level) {
+  return isBatchedAtLevel(ITensorListRef(tensors), level);
+}
+
+bool isBatchedAtLevel(const std::optional<TensorList>& maybe_tensors, int64_t level) {
+  return maybe_tensors.has_value() && isBatchedAtLevel(*maybe_tensors, level);
+}
+
 bool isBatchedAtLevel(const c10::List<std::optional<Tensor>>& maybe_tensors, int64_t level) {
   for (const auto idx : c10::irange(0, maybe_tensors.size())) {
     const auto& maybe_tensor = maybe_tensors.get(idx);

@@ -3,7 +3,10 @@
 from typing import NamedTuple
 
 import torch
+from torch.nn.functional import ScalingAlgorithm
 
+
+_NVFP4_SCALING_ALGORITHM = ScalingAlgorithm.NVFP4_E4M3_RN.value
 
 _QUANT_ORIENTATION_DIM_K = 0
 _QUANT_ORIENTATION_DIM_M = 1
@@ -40,6 +43,7 @@ def select_blockscaled_tma_plan(
     quant_orientation_id: int,
     is_square_scaling: bool,
     quant_block_size: tuple[int, int],
+    scaling_algorithm: int,
 ) -> BlockscaledTmaPlan:
     """Select the existing B200-tuned tile, cluster, masking, and grid policy."""
     if quant_block_size not in ((1, 32), (1, 16)):
@@ -55,15 +59,16 @@ def select_blockscaled_tma_plan(
     do_dim_k = quant_orientation_id != _QUANT_ORIENTATION_DIM_M
     do_dim_m = quant_orientation_id != _QUANT_ORIENTATION_DIM_K
     scale_group_size = quant_block_size[1]
+    is_nvfp4 = scaling_algorithm == _NVFP4_SCALING_ALGORITHM
 
     # The unmasked kernel assumes both matrix dimensions are divisible by 128.
     padded_M = _ceil_div(M, 128) * 128
     padded_K = _ceil_div(K, 128) * 128
     needs_boundary_masking = M != padded_M or K != padded_K
 
-    if scale_group_size == 16:
+    if is_nvfp4:
         if do_dim_k and not do_dim_m:
-            ncb_k = _ceil_div(K // 16, 4)
+            ncb_k = _ceil_div(K // scale_group_size, 4)
             tile_m_size, tile_k_size = (
                 (32, 128)
                 if M * K <= 2048 * 2048 and ncb_k % 2 == 0
@@ -142,7 +147,7 @@ def select_blockscaled_tma_plan(
     grid_k = _ceil_div(K, tile_k_size)
     grid_m = (
         _ceil_div(M, 64) * (64 // tile_m_size)
-        if scale_group_size == 16 and do_dim_m and not do_dim_k
+        if is_nvfp4 and do_dim_m and not do_dim_k
         else _ceil_div(M, 128) * (128 // tile_m_size)
     )
 

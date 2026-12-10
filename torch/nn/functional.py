@@ -56,8 +56,9 @@ class ScalingAlgorithm(enum.IntEnum):
     NVFP4_E4M3_RN = 1
     r"""NVFP4 E4M3 nearest-even scaling for 1x16 blocks with supplied outer scales.
 
-    Divide the block maximum by six and its supplied decoding scale, clamp
-    to the E4M3 range from :math:`2^{-6}` to 448, then round to E4M3.
+    Take one sixth of the block's maximum absolute value and multiply it
+    by the reciprocal of the supplied decoding scale. Cap the result at
+    448 and round to E4M3. The rounded block scale can be subnormal or zero.
     """
 
 
@@ -7349,12 +7350,6 @@ def quantize_tensor(
     Currently supported formats: ``mxfp8``, ``mxfp4``, and ``nvfp4``. See the code samples
     below for how to configure supported formats.
 
-    A swizzled scale layout is modeled as packed ``[1, L]`` over the requested
-    quantization dims, with ``L`` being swizzle-specific.  For example, for an input
-    of shape ``(B, M, K)`` and ``dim=(1, 2)`` and
-    ``swizzle_type=SwizzleType.SWIZZLE_32_4_4``, the output scale shape will be
-    ``(B, 1, ceil_div(M, 128) * ceil_div(K, 128) * 32 * 16)``.
-
     Both outputs preserve the axis positions of the input. For both outputs,
     the quantization axes from ``dim`` form contiguous slices when viewed
     in ``dim=(outer, inner)`` order, with the inner dim varying the fastest
@@ -7380,6 +7375,11 @@ def quantize_tensor(
       with shape ``(B, L, 1)`` and strides ``(L, 1, L)``, with ``L`` being
       swizzle-specific.
 
+    For NVFP4 with a finite positive decoding scale, a block containing a
+    NaN gets a NaN block scale and every value in the block quantizes to +6.
+    A block containing infinity and no NaNs gets a block scale of 448;
+    each infinity quantizes to +6 or -6 according to its sign.
+
     Automatic autograd is not supported for this op, users are encouraged to define
     their own derivative.
 
@@ -7390,8 +7390,7 @@ def quantize_tensor(
     Args:
         input (Tensor): Tensor with at least two dimensions and dtype
           ``float16``, ``bfloat16``, or ``float32``. NVFP4 currently requires
-          the quantized axis to be divisible by 32; dual NVFP4 requires both
-          selected axes to be divisible by 32.
+          the quantized axis to be divisible by 32.
         dim (tuple[int, int]): Ordered outer and inner quantization axes.
         scaling_type (ScalingType): The size of the local region corresponding to
           a single inner scale, as well as the layout of the output inner scale.
@@ -7428,28 +7427,34 @@ def quantize_tensor(
           ``(B, 1, 1)`` supplies one scale per plane for input ``(B, M, K)``
           and ``dim=(1, 2)``. Reconstruction is ``qdata * block_scale * supplied_scale``;
           the same supplied scale can be used with :func:`scaled_mm`.
-          A zero supplied scale quantizes to zero, for all-zero planes.
+          The usual supplied scale is the maximum absolute value in the plane
+          divided by ``6 * 448``. For a supplied scale of zero, blocks of
+          finite values get zero block scales and quantize to signed zeros.
+          Blocks containing NaNs or infinities get a NaN block scale; only
+          nonfinite values in those blocks quantize to +6.
+          With a supplied scale of positive infinity, finite blocks get zero
+          block scales, and nonfinite blocks get NaN block scales. In either
+          case, every value in the plane quantizes to +6. A NaN supplied scale
+          produces NaN block scales and +6 throughout the plane. Behavior for
+          negative supplied scales is unspecified.
           MXFP formats require ``None``. Default: ``None``.
 
-          NVFP4 block scales use ``torch.float8_e4m3fn``. For a canonical
-          ``(M, K)`` plane, compact scales have shape ``(M, K // 16)``;
-          swizzled scales have shape ``(1, L)``, where
-          ``L = 512 * ceil(M / 128) * ceil(K / 64)``. Reverse output scales
-          use the transposed plane's dimensions and axis order.
-
     Returns:
-        tuple[Tensor, Tensor]: Quantized data preserving the input axis positions,
-          and scales with the dtype and layout honoring the ``scaling_algorithm``,
-          ``scaling_type``, and ``swizzle_type`` settings. For example, for
-          ``mxfp8`` on a 2D tensor with ``dim=(0, 1)``, unswizzled scales have
-          shape ``(rows, cols // 32)``; swizzled scales have shape ``(1, L)``, where
-          ``L = 512 * ceil(rows / 128) * ceil(cols / 128)``. Batch axes retain
-          their positions in both results. For ``mxfp4``, each qdata element packs
-          two values along ``dim[1]`` (first value in the low nibble), halving
-          that axis. For input ``(M, K)`` and ``dim=(0, 1)``, qdata has shape
-          ``(M, K // 2)`` and strides ``(K // 2, 1)``; with ``dim=(1, 0)``,
-          it has shape ``(M // 2, K)`` and strides ``(1, M // 2)``. Scale
-          shapes are the same as for ``mxfp8``.
+        tuple[Tensor, Tensor]: Quantized data and block scales. Batch axes
+          retain their positions in both outputs. For FP4 (MXFP4 and NVFP4),
+          each qdata element packs two values along ``dim[1]``, first value
+          in the low nibble, halving that axis. For input ``(M, K)`` and
+          ``dim=(0, 1)``, packed qdata has shape ``(M, K // 2)`` and strides
+          ``(K // 2, 1)``. With ``dim=(1, 0)``, it has shape ``(M // 2, K)``
+          and strides ``(1, M // 2)``.
+
+          In the selected axis order ``(outer, inner)``, MXFP scales have
+          dtype ``torch.float8_e8m0fnu`` and compact shape
+          ``(outer, inner // 32)``. NVFP4 scales have dtype
+          ``torch.float8_e4m3fn`` and compact shape ``(outer, inner // 16)``.
+          With ``SwizzleType.SWIZZLE_32_4_4``, both use shape ``(1, L)``.
+          For MXFP, ``L = 512 * ceil(outer / 128) * ceil(inner / 128)``.
+          For NVFP4, ``L = 512 * ceil(outer / 128) * ceil(inner / 64)``.
 
     Examples::
 
@@ -7536,8 +7541,7 @@ def quantize_tensor_dual(
     Args:
         input (Tensor): Tensor with at least two dimensions and dtype
           ``float16``, ``bfloat16``, or ``float32``. NVFP4 currently requires
-          the quantized axis to be divisible by 32; dual NVFP4 requires both
-          selected axes to be divisible by 32.
+          both selected axes to be divisible by 32.
         dim (tuple[int, int]): Ordered outer and inner quantization axes.
         scaling_type (ScalingType): The size of the local region corresponding to
           a single inner scale, as well as the layout of the output inner scale.
@@ -7574,14 +7578,8 @@ def quantize_tensor_dual(
           ``(B, 1, 1)`` supplies one scale per plane for input ``(B, M, K)``
           and ``dim=(1, 2)``. Reconstruction is ``qdata * block_scale * supplied_scale``;
           the same supplied scale can be used with :func:`scaled_mm`.
-          A zero supplied scale quantizes to zero, for all-zero planes.
-          MXFP formats require ``None``. Default: ``None``.
-
-          NVFP4 block scales use ``torch.float8_e4m3fn``. For a canonical
-          ``(M, K)`` plane, compact scales have shape ``(M, K // 16)``;
-          swizzled scales have shape ``(1, L)``, where
-          ``L = 512 * ceil(M / 128) * ceil(K / 64)``. Reverse output scales
-          use the transposed plane's dimensions and axis order.
+          See :func:`quantize_tensor` for supported values and special-value
+          behavior. MXFP formats require ``None``. Default: ``None``.
 
     Returns:
         tuple[Tensor, Tensor, Tensor, Tensor]: ``(qdata, scale, qdata_reverse, scale_reverse)``.
@@ -7597,7 +7595,12 @@ def quantize_tensor_dual(
           ``dim=(0, 1)``, qdata shapes are ``(M, K // 2)`` and ``(M // 2, K)``,
           with strides ``(K // 2, 1)`` and ``(1, M // 2)``. Each packs pairs
           along its quantized axis, first value in the low nibble; the scale
-          shapes are unchanged. Reversing ``dim`` reverses the result pairs.
+          shapes are unchanged. NVFP4 uses the same qdata packing as MXFP4
+          and returns ``torch.float8_e4m3fn`` block scales. In the axis order of
+          each result pair, the scale shape is ``(1, L)``, with
+          ``L = 512 * ceil(outer / 128) * ceil(inner / 64)``. The reverse pair
+          uses ``dim[::-1]`` for ``(outer, inner)``. Reversing ``dim`` reverses
+          the result pairs.
 
     Examples::
 

@@ -7742,8 +7742,12 @@ def meta_quantize_tensor_dual(
     axes = _quantize_tensor_dual_validate_inputs(
         quant_format, input, dim, swizzle_type, scaling_type_use_square_block_size
     )
-    _validate_precalculated_scales(quant_format, input, axes, precalculated_scale0)
-    _validate_precalculated_scales(quant_format, input, axes, precalculated_scale1)
+    _validate_precalculated_scales(
+        quant_format, input, axes, precalculated_scale0, name="precalculated_scale (forward)"
+    )
+    _validate_precalculated_scales(
+        quant_format, input, axes, precalculated_scale1, name="precalculated_scale (reverse)"
+    )
 
     return infer_blockscaled_tma_outputs(
         input,

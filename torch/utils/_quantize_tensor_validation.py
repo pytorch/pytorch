@@ -39,7 +39,7 @@ def _get_quant_format(
     )
 
 
-def _validate_mxfp_inputs(
+def _validate_quantize_tensor_inputs(
     quant_format: _TensorQuantFormat,
     input: torch.Tensor,
     dim: list[int] | tuple[int, int],
@@ -52,8 +52,6 @@ def _validate_mxfp_inputs(
     )
     from torch.nn.functional import SwizzleType
 
-    if quant_format not in tuple(_TensorQuantFormat):
-        raise AssertionError(f"Unsupported {quant_format=}")
     if quant_format in (_TensorQuantFormat.MXFP4, _TensorQuantFormat.NVFP4):
         torch._check_value(
             not square,
@@ -82,7 +80,7 @@ def _quantize_tensor_validate_inputs(
     swizzle_type: int,
     scaling_type_use_square_block_size: bool,
 ) -> tuple[int, int]:
-    return _validate_mxfp_inputs(
+    return _validate_quantize_tensor_inputs(
         quant_format,
         input,
         dim,
@@ -99,7 +97,7 @@ def _quantize_tensor_dual_validate_inputs(
     swizzle_type: int,
     scaling_type_use_square_block_size: bool,
 ) -> tuple[int, int]:
-    return _validate_mxfp_inputs(
+    return _validate_quantize_tensor_inputs(
         quant_format, input, dim, swizzle_type, scaling_type_use_square_block_size, True
     )
 
@@ -109,38 +107,42 @@ def _validate_precalculated_scales(
     input: torch.Tensor,
     axes: tuple[int, int],
     scales: list[torch.Tensor] | None,
+    *,
+    name: str = "precalculated_scale",
 ) -> None:
     if quant_format != _TensorQuantFormat.NVFP4:
         torch._check_value(
-            scales is None, lambda: "MXFP quantization does not use precalculated_scale"
+            scales is None, lambda: f"MXFP quantization does not use {name}"
         )
         return
-    if scales is None or len(scales) != 1:
-        raise ValueError("NVFP4 requires exactly one precalculated scale per orientation")
+    if scales is None:
+        raise ValueError(f"NVFP4 requires {name} to be supplied")
+    if len(scales) != 1:
+        raise ValueError(f"{name} must contain exactly one tensor for NVFP4; got {len(scales)}")
     scale = scales[0]
     if not isinstance(scale, torch.Tensor):
-        raise ValueError("precalculated scales must be tensors")
+        raise ValueError(f"{name} must contain a tensor")
     torch._check_value(
         scale.dtype == torch.float32,
-        lambda: "precalculated scales must have dtype float32",
+        lambda: f"{name} must have dtype float32",
     )
     torch._check_value(
         scale.device == input.device,
-        lambda: "precalculated scales must be on the input device",
+        lambda: f"{name} must be on the input device",
     )
     torch._check_value(
         scale.ndim <= input.ndim,
-        lambda: "precalculated scales must be broadcastable to input",
+        lambda: f"{name} must be broadcastable to input",
     )
     shape = (1,) * (input.ndim - scale.ndim) + tuple(scale.shape)
     for axis, (size, input_size) in enumerate(zip(shape, input.shape)):
         if axis in axes:
             torch._check_value(
                 size == 1,
-                lambda: "precalculated scales must be singleton along both quantization axes",
+                lambda: f"{name} must be singleton along both quantization axes",
             )
         else:
             torch._check_value(
                 (size == 1) | (size == input_size),
-                lambda: "precalculated scales must be broadcastable to input",
+                lambda: f"{name} must be broadcastable to input",
             )

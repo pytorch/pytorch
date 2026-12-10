@@ -7636,21 +7636,43 @@ def sample_inputs_cutedsl_quantize_tensor(op_info, device, dtype, requires_grad,
         "swizzle_type": F.SwizzleType.NO_SWIZZLE,
     }
     yield SampleInput(input, kwargs=recipe)
+    yield SampleInput(input, kwargs={**recipe, "qdata_dtype": torch.float4_e2m1fn_x2})
     yield SampleInput(input.t(), kwargs={**recipe, "swizzle_type": F.SwizzleType.SWIZZLE_32_4_4})
     yield SampleInput(input, kwargs={**recipe, "swizzle_type": F.SwizzleType.SWIZZLE_32_4_4,
                                      "scaling_type_use_square_block_size": True})
+
+    scale = torch.full((), 1 / 448, dtype=torch.float32, device=device)
+    yield SampleInput(input, kwargs={
+        **recipe,
+        "qdata_dtype": torch.float4_e2m1fn_x2,
+        "scaling_algorithm": F.ScalingAlgorithm.NVFP4_E4M3_RN,
+        "scaling_type": F.ScalingType.BlockWise1x16,
+        "precalculated_scale": [scale],
+    })
 
 
 def sample_inputs_cutedsl_quantize_tensor_dual(op_info, device, dtype, requires_grad, **kwargs_unused):
     from torch.nn import functional as F
 
     input = make_tensor((160, 192), device=device, dtype=dtype, requires_grad=False)
-    yield SampleInput(input, kwargs={
+    recipe = {
         "dim": (-2, -1),
         "qdata_dtype": torch.float8_e4m3fn,
         "scaling_algorithm": F.ScalingAlgorithm.MXFP_E8M0_RU,
         "scaling_type": F.ScalingType.BlockWise1x32,
         "swizzle_type": F.SwizzleType.SWIZZLE_32_4_4,
+    }
+    yield SampleInput(input, kwargs=recipe)
+    yield SampleInput(input, kwargs={**recipe, "qdata_dtype": torch.float4_e2m1fn_x2})
+
+    scale = torch.full((), 1 / 448, dtype=torch.float32, device=device)
+    yield SampleInput(input, kwargs={
+        "dim": (-2, -1),
+        "qdata_dtype": torch.float4_e2m1fn_x2,
+        "scaling_algorithm": F.ScalingAlgorithm.NVFP4_E4M3_RN,
+        "scaling_type": F.ScalingType.BlockWise1x16,
+        "swizzle_type": F.SwizzleType.SWIZZLE_32_4_4,
+        "precalculated_scale": ([scale], [scale * 2]),
     })
 
 

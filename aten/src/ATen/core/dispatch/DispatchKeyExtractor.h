@@ -67,6 +67,11 @@ struct MultiDispatchKeySet : at::IterArgs<MultiDispatchKeySet> {
       ts = ts | x.key_set();
     }
   }
+  void operator()(const std::optional<at::TensorList>& xs) {
+    if (xs.has_value()) {
+      (*this)(*xs);
+    }
+  }
   // Tensor?[] translates to this case.
   void operator()(const c10::List<std::optional<at::Tensor>>& xs) {
     for (std::optional<at::Tensor> x : xs) {
@@ -215,16 +220,20 @@ struct TORCH_API DispatchKeyExtractor final {
       TypePtr listOfTensors;
       TypePtr listOfOptionalTensors;
       TypePtr optionalOfTensor;
+      TypePtr optionalOfListOfTensors;
     };
     static const CachedTypes ct = {
         TypeFactory::create<ListType>(TypeFactory::get<TensorType>()),
         TypeFactory::create<ListType>(
             TypeFactory::create<OptionalType>(TypeFactory::get<TensorType>())),
-        TypeFactory::create<OptionalType>(TypeFactory::get<TensorType>())};
+        TypeFactory::create<OptionalType>(TypeFactory::get<TensorType>()),
+        TypeFactory::create<OptionalType>(
+            TypeFactory::create<ListType>(TypeFactory::get<TensorType>()))};
     return type.isSubtypeOf(TypeFactory::get<TensorType>()) ||
         type.isSubtypeOf(ct.listOfTensors) ||
         type.isSubtypeOf(ct.listOfOptionalTensors) ||
-        type.isSubtypeOf(ct.optionalOfTensor);
+        type.isSubtypeOf(ct.optionalOfTensor) ||
+        type.isSubtypeOf(ct.optionalOfListOfTensors);
   }
   static c10::utils::bitset makeBitsetForDispatchArgs(
       const FunctionSchema& schema) {

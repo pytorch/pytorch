@@ -1,11 +1,10 @@
-"""CuTeDSL implementations of the MXFP quantization operators."""
+"""CuTeDSL implementations of the block-scaled quantization operators."""
 
 import torch
 from torch.utils._quantize_tensor_validation import (
     _get_quant_format,
     _quantize_tensor_dual_validate_inputs,
     _quantize_tensor_validate_inputs,
-    _TensorQuantFormat,
     _validate_precalculated_scales,
 )
 
@@ -31,16 +30,13 @@ def _quantize_tensor_impl(
 
     quant_format = _get_quant_format(qdata_dtype, scaling_algorithm, scaling_type)
     quant_block_size = _get_quant_block_size(scaling_type)
-    if quant_format in tuple(_TensorQuantFormat):
-        axes = _quantize_tensor_validate_inputs(
-            quant_format,
-            input,
-            dim,
-            swizzle_type,
-            scaling_type_use_square_block_size,
-        )
-    else:
-        raise AssertionError(f"Unknown {quant_format=}")
+    axes = _quantize_tensor_validate_inputs(
+        quant_format,
+        input,
+        dim,
+        swizzle_type,
+        scaling_type_use_square_block_size,
+    )
 
     is_scale_swizzled = swizzle_type == SwizzleType.SWIZZLE_32_4_4.value
     _validate_precalculated_scales(quant_format, input, axes, precalculated_scale)
@@ -81,19 +77,20 @@ def _quantize_tensor_dual_impl(
 
     quant_format = _get_quant_format(qdata_dtype, scaling_algorithm, scaling_type)
     quant_block_size = _get_quant_block_size(scaling_type)
-    if quant_format in tuple(_TensorQuantFormat):
-        axes = _quantize_tensor_dual_validate_inputs(
-            quant_format,
-            input,
-            dim,
-            swizzle_type,
-            scaling_type_use_square_block_size,
-        )
-    else:
-        raise AssertionError(f"Unknown {quant_format=}")
+    axes = _quantize_tensor_dual_validate_inputs(
+        quant_format,
+        input,
+        dim,
+        swizzle_type,
+        scaling_type_use_square_block_size,
+    )
 
-    _validate_precalculated_scales(quant_format, input, axes, precalculated_scale0)
-    _validate_precalculated_scales(quant_format, input, axes, precalculated_scale1)
+    _validate_precalculated_scales(
+        quant_format, input, axes, precalculated_scale0, name="precalculated_scale (forward)"
+    )
+    _validate_precalculated_scales(
+        quant_format, input, axes, precalculated_scale1, name="precalculated_scale (reverse)"
+    )
 
     if input.device.type != "cuda" or torch.version.hip is not None:
         raise RuntimeError("quantize_tensor_dual requires an NVIDIA CUDA tensor")

@@ -6,6 +6,7 @@ from typing import cast, NamedTuple, TypeAlias
 import torch
 
 from .blockscaled_tma_plan import (
+    _NVFP4_SCALING_ALGORITHM,
     _QUANT_ORIENTATION_DIM_K,
     _QUANT_ORIENTATION_DIM_KM,
     _QUANT_ORIENTATION_DIM_M,
@@ -206,6 +207,7 @@ def _plan_blockscaled_tma_launch(
         quant_orientation_id=spec.quant_orientation_id,
         is_square_scaling=spec.is_square_scaling,
         quant_block_size=spec.quant_block_size,
+        scaling_algorithm=spec.scaling_algorithm,
     )
     if plan.grid_k > _CUDA_GRID_X_MAX or plan.grid_m > _CUDA_GRID_Y_MAX:
         raise ValueError(
@@ -455,7 +457,7 @@ def _build_blockscaled_tma_spec(
     if qdata_dtype == torch.float4_e2m1fn_x2 and is_square_scaling:
         raise ValueError("MXFP4 does not support square scaling")
 
-    is_nvfp4 = scaling_algorithm == 1
+    is_nvfp4 = scaling_algorithm == _NVFP4_SCALING_ALGORITHM
     if is_nvfp4 and (
         quant_block_size != (1, 16) or qdata_dtype != torch.float4_e2m1fn_x2
     ):

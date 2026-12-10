@@ -526,6 +526,7 @@ class TestNVFP4ReferenceNumerics(TestCase):
             subtest("leading_batch", name="leading_batch"),
             subtest("interleaved_batch", name="interleaved_batch"),
             subtest("partial_broadcast", name="partial_broadcast"),
+            "partial_broadcast_multi_batch",
             subtest("strided_scale", name="strided_scale"),
             subtest("transposed", name="transposed"),
             subtest("reversed_axes", name="reversed_axes"),
@@ -543,6 +544,9 @@ class TestNVFP4ReferenceNumerics(TestCase):
         elif layout == "matrix":
             input = torch.randn(160, 192, dtype=input_dtype, device=device)
             dim = (0, 1)
+        elif layout == "partial_broadcast_multi_batch":
+            input = torch.randn(2, 160, 2, 3, 192, dtype=input_dtype, device=device)
+            dim = (1, 4)
         elif layout in ("interleaved_batch", "partial_broadcast", "strided_scale"):
             input = torch.randn(2, 160, 3, 192, dtype=input_dtype, device=device)
             dim = (1, 3)
@@ -561,6 +565,8 @@ class TestNVFP4ReferenceNumerics(TestCase):
             scale = scale.amax().reshape(1)
         elif layout == "partial_broadcast":
             scale = scale.amax(dim=0, keepdim=True)
+        elif layout == "partial_broadcast_multi_batch":
+            scale = scale.amax(dim=2, keepdim=True)
         elif layout == "strided_scale":
             scale = scale.repeat_interleave(2, dim=0)[::2]
         separate_scales = dual and layout != "matrix"
@@ -632,17 +638,32 @@ class TestNVFP4ReferenceNumerics(TestCase):
         )
         qa, sa = F.quantize_tensor(a, **kwargs, precalculated_scale=[scale_a])
         qb, sb = F.quantize_tensor(b, **kwargs, precalculated_scale=[scale_b])
-        result = F.scaled_mm(
-            qa,
-            qb.t(),
-            scale_a=[sa, scale_a],
-            scale_b=[sb.t(), scale_b],
-            scale_recipe_a=[F.ScalingType.BlockWise1x16, F.ScalingType.TensorWise],
-            scale_recipe_b=[F.ScalingType.BlockWise1x16, F.ScalingType.TensorWise],
-            swizzle_a=[SwizzleType.SWIZZLE_32_4_4, SwizzleType.NO_SWIZZLE],
-            swizzle_b=[SwizzleType.SWIZZLE_32_4_4, SwizzleType.NO_SWIZZLE],
+        scale_recipe = [F.ScalingType.BlockWise1x16, F.ScalingType.TensorWise]
+        swizzle = [SwizzleType.SWIZZLE_32_4_4, SwizzleType.NO_SWIZZLE]
+        mm_kwargs = dict(
+            scale_recipe_a=scale_recipe,
+            scale_recipe_b=scale_recipe,
+            swizzle_a=swizzle,
+            swizzle_b=swizzle,
             output_dtype=torch.bfloat16,
         )
+        result = F.scaled_mm(
+            qa, qb.t(), scale_a=[sa, scale_a], scale_b=[sb.t(), scale_b], **mm_kwargs
+        )
+        ref_qa, ref_sa = _quantize_nvfp4_reference_nd(
+            a, kwargs["dim"], scale_a, kwargs["swizzle_type"]
+        )
+        ref_qb, ref_sb = _quantize_nvfp4_reference_nd(
+            b, kwargs["dim"], scale_b, kwargs["swizzle_type"]
+        )
+        expected = F.scaled_mm(
+            ref_qa,
+            ref_qb.t(),
+            scale_a=[ref_sa, scale_a],
+            scale_b=[ref_sb.t(), scale_b],
+            **mm_kwargs,
+        )
+        self.assertEqual(result, expected)
         self.assertGreater(
             compute_error(a.float() @ b.float().t(), result.float()).item(), 10
         )
@@ -738,8 +759,10 @@ class TestNVFP4ReferenceNumerics(TestCase):
                 **_NVFP4_NO_SWIZZLE_KWARGS,
                 precalculated_scale=[cases.precalculated_scale],
             )
-            qdata = qdata[..., : cases.expected_data.shape[-1]]
-            scales = scales[..., :1]
+            qdata, repeated_qdata = qdata.chunk(2, dim=-1)
+            scales, repeated_scales = scales.chunk(2, dim=-1)
+            _assert_bitwise_eq(qdata, repeated_qdata)
+            _assert_bitwise_eq(scales, repeated_scales)
         else:
             scales, qdata = quantize_fn(cases.inputs, cases.precalculated_scale)
 
@@ -2067,40 +2090,70 @@ class TestQuantizeTensorReference(TestCase):
 class TestQuantizeTensorMeta(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
-    @parametrize("dual", (False, True))
     @parametrize(
-        "case",
-        (
-            "missing",
-            "extra_level",
-            "dtype",
-            "device",
-            "per_row",
-            "broadcast",
-            "square",
-            "matrix_size",
-        ),
+        "orientation,case",
+        [
+            (orientation, case)
+            for orientation in ("single", "forward", "reverse")
+            for case in (
+                "missing",
+                "empty",
+                "extra_level",
+                "dtype",
+                "device",
+                "per_row",
+                "broadcast",
+            )
+        ]
+        + [
+            (orientation, case)
+            for orientation in ("single", "forward")
+            for case in ("square", "matrix_size")
+        ],
     )
-    def test_nvfp4_scale_validation(self, dual, case):
+    def test_nvfp4_scale_validation(self, orientation, case):
         input = torch.empty(2, 64, 96, device="meta", dtype=torch.bfloat16)
         scale = torch.empty(2, 1, 1, device="meta", dtype=torch.float32)
         levels = [scale]
+        name = "precalculated_scale"
+        if orientation != "single":
+            name += rf" \({orientation}\)"
         if case == "missing":
+            levels = None
+            message = f"NVFP4 requires {name} to be supplied"
+        elif case == "empty":
             levels = []
+            message = f"{name} must contain exactly one tensor for NVFP4; got 0"
         elif case == "extra_level":
             levels = [scale, scale]
+            message = f"{name} must contain exactly one tensor for NVFP4; got 2"
         elif case == "dtype":
             levels = [scale.to(torch.bfloat16)]
+            message = f"{name} must have dtype float32"
         elif case == "device":
             levels = [torch.empty(2, 1, 1)]
+            message = f"{name} must be on the input device"
         elif case == "per_row":
             levels = [torch.empty(2, 64, 1, device="meta")]
+            message = f"{name} must be singleton along both quantization axes"
         elif case == "broadcast":
             levels = [torch.empty(3, 1, 1, device="meta")]
+            message = f"{name} must be broadcastable to input"
+        elif case == "square":
+            message = "NVFP4 does not support square scaling"
         elif case == "matrix_size":
             input = torch.empty(2, 64, 80, device="meta", dtype=torch.bfloat16)
-        fn = F.quantize_tensor_dual if dual else F.quantize_tensor
-        with self.assertRaises(ValueError):
+            message = "NVFP4 dim-K TMA requires K divisible by 32"
+        else:
+            raise AssertionError(f"Unexpected case {case}")
+
+        if orientation == "single":
+            fn, precalculated_scale = F.quantize_tensor, levels
+        elif orientation == "forward":
+            fn, precalculated_scale = F.quantize_tensor_dual, (levels, [scale])
+        else:
+            fn, precalculated_scale = F.quantize_tensor_dual, ([scale], levels)
+        with self.assertRaisesRegex(ValueError, message):
             fn(
                 input,
                 dim=(1, 2),
@@ -2109,7 +2162,7 @@ class TestQuantizeTensorMeta(TestCase):
                 scaling_algorithm=F.ScalingAlgorithm.NVFP4_E4M3_RN,
                 swizzle_type=SwizzleType.SWIZZLE_32_4_4,
                 scaling_type_use_square_block_size=case == "square",
-                precalculated_scale=(levels, [scale]) if dual else levels,
+                precalculated_scale=precalculated_scale,
             )
 
     def test_quantize_tensor_argument_names(self):

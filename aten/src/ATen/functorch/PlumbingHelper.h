@@ -42,14 +42,11 @@ TORCH_API std::vector<Tensor> makeBatchedVector(std::vector<Tensor> tensors, std
 
 // Returns True if ANY tensor in tensors is batched at level
 TORCH_API bool isBatchedAtLevel(ITensorListRef tensors, int64_t level);
+TORCH_API bool isBatchedAtLevel(TensorList tensors, int64_t level);
 TORCH_API bool isBatchedAtLevel(const c10::List<std::optional<Tensor>>& maybe_tensors, int64_t level);
 TORCH_API bool isBatchedAtLevel(const Tensor& tensor, int64_t level);
 TORCH_API bool isBatchedAtLevel(const std::optional<Tensor>& maybe_tensor, int64_t level);
-
-template <typename T>
-bool isBatchedAtLevel(const std::optional<T>& maybe_tensor, int64_t level) {
-  return maybe_tensor.has_value() && isBatchedAtLevel(*maybe_tensor, level);
-}
+TORCH_API bool isBatchedAtLevel(const std::optional<TensorList>& maybe_tensors, int64_t level);
 
 // Convenience helper. Returns true if any tensor is batched at level
 TORCH_API bool areAnyBatchedAtLevel(ArrayRef<std::optional<Tensor>> maybe_tensors, int64_t level);
