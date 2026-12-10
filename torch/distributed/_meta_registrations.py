@@ -34,6 +34,7 @@ def create_fakework(args, return_first_arg=True):  # type: ignore[no-untyped-def
 _META_FUNCTIONS = {
     "broadcast_": lambda *args: create_fakework(args),
     "allreduce_": lambda *args: create_fakework(args),
+    "all_reduce_out_": lambda *args: create_fakework(args),
     "allgather_": lambda *args: create_fakework(args),
     "_allgather_base_": lambda *args: create_fakework(args),
     "reduce_scatter_": lambda *args: create_fakework(args),
