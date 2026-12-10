@@ -315,6 +315,8 @@ ops_consuming_unbacked_scalars: frozenset[Callable[..., Any]] = frozenset(
         torch._foreach_mul_,
         torch._foreach_div,
         torch._foreach_div_,
+        torch._foreach_clamp,
+        torch._foreach_clamp_,
         torch._foreach_clamp_max,
         torch._foreach_clamp_max_,
         torch._foreach_clamp_min,
@@ -859,6 +861,13 @@ class TorchCtxManagerClassVariable(BaseTorchVariable):
                     ],
                 )
             if isinstance(annotation, variables.ConstDictVariable):
+                if annotation.source and not is_constant_source(annotation.source):
+                    if not isinstance(
+                        annotation,
+                        (variables.OrderedDictVariable, variables.DunderDictVariable),
+                    ):
+                        tx.output.guard_on_key_order.add(annotation.source)
+                    annotation.install_dict_keys_match_guard()
                 annotation_dict = {
                     k.vt.as_python_constant(): annotation_constant(v)
                     for k, v in annotation.items.items()
@@ -3318,6 +3327,10 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
                     "to assert that all elements are true.",
                 )
 
+            predicate_is_constant = predicate_vt.is_python_constant()
+            if predicate_is_constant and predicate_vt.as_python_constant() is True:
+                return ConstantVariable.create(None)
+
             message_eager = None
             message_graph_arg = None
             # Realize a possible LazyVariableTracker so the exact-type checks
@@ -3376,7 +3389,7 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
                         ],
                     )
 
-            if predicate_vt.is_python_constant():
+            if predicate_is_constant:
                 if predicate_vt.as_python_constant():
                     return ConstantVariable.create(None)
                 msg = (
@@ -3494,6 +3507,7 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
             args: list[VariableTracker],
             kwargs: dict[str, VariableTracker],
             fn: Callable[[int], int | None],
+            device_type: str = "cuda",
         ) -> VariableTracker:
             if len(args) != 1 or kwargs:
                 raise_type_error(
@@ -3503,7 +3517,7 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
             torch_source = ImportSource("torch")
             install_guard(torch_source.make_guard(GuardBuilder.ID_MATCH))
             current_device_source = CallFunctionNoArgsSource(
-                AttrSource(AttrSource(torch_source, "cuda"), "current_device")
+                AttrSource(AttrSource(torch_source, device_type), "current_device")
             )
             install_guard(current_device_source.make_guard(GuardBuilder.EQUALS_MATCH))
             arg = args[0].as_python_constant()
@@ -3514,7 +3528,8 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
                 (arg,),
                 {},
             )
-            tx.output.add_cleanup_hook(lambda: torch.cuda.set_device(prev))
+            device_module = torch.get_device_module(device_type)
+            tx.output.add_cleanup_hook(lambda: device_module.set_device(prev))
             return VariableTracker.build(tx, prev)
 
         @register(torch.cuda._exchange_device)
@@ -3537,6 +3552,28 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
         ) -> VariableTracker:
             return exchange_device_helper(
                 tx, list(args), kwargs, torch.cuda._maybe_exchange_device
+            )
+
+        @register(torch.xpu._exchange_device)
+        def handle_xpu_exchange_device(
+            self,
+            tx: "InstructionTranslatorBase",
+            *args: VariableTracker,
+            **kwargs: VariableTracker,
+        ) -> VariableTracker:
+            return exchange_device_helper(
+                tx, list(args), kwargs, torch.xpu._exchange_device, "xpu"
+            )
+
+        @register(torch.xpu._maybe_exchange_device)
+        def handle_xpu_maybe_exchange_device(
+            self,
+            tx: "InstructionTranslatorBase",
+            *args: VariableTracker,
+            **kwargs: VariableTracker,
+        ) -> VariableTracker:
+            return exchange_device_helper(
+                tx, list(args), kwargs, torch.xpu._maybe_exchange_device, "xpu"
             )
 
         @register(torch._dynamo.decorators.override_optimization_hint)
@@ -4202,7 +4239,7 @@ For now, dynamo will explicitly graph break when it encounters user code with th
         elif isinstance(self.value, torch._ops.OpOverloadPacket) and kwargs:
             possible_out_args = self._get_mutating_kwarg_names(self.value)
             if any(name in kwargs for name in possible_out_args):
-                from ..output_graph import resolve_op_overload
+                from .._pt2_compliant_ops import resolve_op_overload
 
                 proxy_args, proxy_kwargs = proxy_args_kwargs(args, kwargs)
                 selected_overload = resolve_op_overload(
