@@ -115,7 +115,7 @@ def _requires_cublas_tensorop_on_green_streams(test_func):
 
 
 def _is_localized_tensor(t):
-    from torch.cuda.localized_tensor import _LocalizedTensor
+    from torch.cuda._localized_tensor import _LocalizedTensor
 
     return isinstance(t, _LocalizedTensor)
 
@@ -530,7 +530,7 @@ class TestLocalizableOpRegistry(TestCase):
     def test_linear_is_registered_not_special_cased(self):
         """F.linear is an ordinary registry entry, carrying the arg names
         needed to match keyword args and the module type localize walks."""
-        from torch.cuda.localized_tensor import (
+        from torch.cuda._localized_tensor import (
             _LOCALIZABLE_OPS,
             _register_default_localizable_ops,
         )
@@ -606,7 +606,7 @@ class TestLocalizableOpRegistryCustomOp(TestCase):
 
     def setUp(self):
         super().setUp()
-        from torch.cuda.localized_tensor import (
+        from torch.cuda._localized_tensor import (
             _LOCALIZABLE_OPS,
             _register_localizable_op,
         )
