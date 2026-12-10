@@ -809,7 +809,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_if_lt_x_gpu(2)
-    @xfailIf(TEST_XPU)  # no XPU c10d::gather_into_tensor_: #torch-xpu-ops/5385
+    @xfailIf(TEST_XPU)  # ProcessGroupXCCL has no gather_single: #torch-xpu-ops/6260
     def test_gather_single(self):
         store = c10d.FileStore(self.file_name, self.world_size)
         c10d.init_process_group(
@@ -4899,6 +4899,36 @@ class CommTest(test_c10d_common.AbstractCommTest, MultiProcessTestCase):
             os.remove(self.file_name)
         except OSError:
             pass
+
+    @requires_nccl()
+    @skip_if_lt_x_gpu(2)
+    @parametrize("backend", ["nccl-legacy", "nccl2"])
+    def test_ddp_releases_initial_bucket_after_backward(self, backend):
+        from torch.multiprocessing.reductions import StorageWeakRef
+
+        device = torch.device(self.device)
+        torch.cuda.set_device(device)
+        c10d.init_process_group(
+            backend,
+            store=c10d.FileStore(self.file_name, self.world_size),
+            rank=self.rank,
+            world_size=self.world_size,
+            device_id=device,
+        )
+        ddp = DistributedDataParallel(
+            nn.Linear(4, 4, device=device),
+            device_ids=[device],
+            # Make weight.grad share the bucket's storage so the weak reference
+            # below tracks the lifetime of the all-reduce bucket.
+            gradient_as_bucket_view=True,
+        )
+        ddp(torch.ones(1, 4, device=device)).sum().backward()
+        bucket = StorageWeakRef(ddp.module.weight.grad.untyped_storage())
+        ddp.zero_grad(set_to_none=True)
+        # Drop the reducer without issuing another collective that could
+        # release the backend's reference to the initial bucket.
+        del ddp
+        self.assertTrue(bucket.expired())
 
     def _test_broadcast_coalesced(self, process_group, device, root_rank):
         half = torch.float16

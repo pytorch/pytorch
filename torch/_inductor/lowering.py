@@ -1606,9 +1606,7 @@ def expand(x, sizes, *, implicit=False, graph_fanout=False):
             x.mark_reuse(
                 int(V.graph.sizevars.guarding_hint_or_throw(sympy_product(sizes)))
                 // x_size_product,
-                graph_reuse=graph_fanout
-                or config.deterministic
-                or torch.are_deterministic_algorithms_enabled(),
+                graph_reuse=graph_fanout or config.deterministic_mode_enabled(),
             )
     return TensorBox(ExpandView.create(x.data, tuple(sizes)))
 
@@ -3074,6 +3072,12 @@ def unsupported_input_tensor(t: torch.Tensor, node=None):
             or (isinstance(node.target, torch._ops.OpOverload) and is_view(node.target))
         )
 
+    if t.dtype == torch.float6_e2m3fn_x4:
+        # No backend has a type for the 3-byte element, so every op on it runs
+        # as an ATen fallback. That includes views: some view lowerings (unfold,
+        # dynamic reshapes) can still emit a copy kernel.
+        return True
+
     if t.dtype == torch.float8_e8m0fnu:
         if not node:
             return True
@@ -3823,8 +3827,17 @@ def _written_args(fx_node, args, kwargs, fake_kwargs):
     """The arguments that fx_node's op writes; all of them for an unknown op."""
     target = fx_node.target
     if (info := get_user_kernel_hop_info(target, "mutation")) is not None:
-        names = info.get_mutated_tensors(kwargs, fake_kwargs["kwargs"])
-        return [kwargs["kwargs"][name] for name in names]
+        kernel_args = kwargs["kwargs"]
+        fake_kernel_args = fake_kwargs["kwargs"]
+        # Eager metadata can omit scalar arguments used in mutation analysis.
+        analysis_args = {
+            name: arg
+            if fake_kernel_args[name] is None and not isinstance(arg, ir.IRNode)
+            else fake_kernel_args[name]
+            for name, arg in kernel_args.items()
+        }
+        names = info.get_mutated_tensors(kwargs, analysis_args)
+        return [kernel_args[name] for name in names]
     if isinstance(target, torch._ops.OpOverload):
         # A collective's lowering can write tensors that its schema does not mark,
         # like the irecv tensors of batch_p2p_ops (_c10d_functional_autograd too).
@@ -4085,10 +4098,10 @@ make_fallback(aten.exponential.default, warn=False)  # (fails accuracy on test_t
 make_fallback(aten._pdist_forward, require_contiguous)  # Has decomp. Needs benchmarks
 make_fallback(aten.soft_margin_loss_backward, warn=False)  # py_impl?
 make_fallback(aten._fused_rms_norm, warn=False)  # (MPS-only and faster than decomp)
-if torch.xpu._is_compiled():
+if torch.xpu._is_compiled() or torch.cuda._is_compiled():
     make_fallback(
         aten.embedding_dense_backward, warn=False
-    )  # (XPU-only and faster than decomp)
+    )  # (always on XPU; on CUDA in deterministic mode)
 
 if torch.mtia._is_compiled():
     make_fallback(
@@ -4674,7 +4687,11 @@ def tensor(data, *, dtype=None, device=None, layout=None, pin_memory=False):
         def inner_fn(index):
             return ops.constant(data, dtype)
 
-    elif len(data) == 0 or isinstance(data[0], (float, int)) and len(data) <= 8:
+    elif (
+        len(data) == 0
+        or isinstance(data[0], (float, int))
+        and len(data) <= get_max_inline_constant_numel(decode_device(device))
+    ):
         # inline small tensors
         ranges.append(sympy.Integer(len(data)))
 
@@ -6200,6 +6217,7 @@ def _pool_argmax_inner_fn(x, kernel_size, inner_fn):
         is_triton(x)
         or ir.get_device_type(x) == "mps"
         or (ir.get_device_type(x) == "cpu" and config.cpu_backend == "cpp")
+        or V.graph.has_feature(x, BackendFeature.LOGICAL_INDEX_ARGREDUCE)
     )
     if len(kernel_size) == 1 or not supports_logical_index_argreduce:
         return inner_fn
@@ -7818,6 +7836,7 @@ def _make_reduction_inner(
         is_triton(x)
         or ir.get_device_type(x) == "mps"
         or (ir.get_device_type(x) == "cpu" and config.cpu_backend == "cpp")
+        or V.graph.has_feature(x, BackendFeature.LOGICAL_INDEX_ARGREDUCE)
     )
     should_compute_logical_index = (
         reduction_type
@@ -9380,7 +9399,11 @@ register_lowering(
 register_lowering(prims.nextafter, broadcast=True, type_promotion_kind=None)(nextafter)
 
 
-from .codegen.common import BackendFeature, pointwise_overrides_data
+from .codegen.common import (
+    BackendFeature,
+    get_max_inline_constant_numel,
+    pointwise_overrides_data,
+)
 
 
 def _get_pointwise_overrides(ns, name):
@@ -9448,6 +9471,44 @@ register_foreach_pointwise(aten._foreach_maximum.List, maximum)
 register_foreach_pointwise(aten._foreach_maximum.Scalar, maximum)
 register_foreach_pointwise(aten._foreach_minimum.List, minimum)
 register_foreach_pointwise(aten._foreach_minimum.Scalar, minimum)
+
+
+def _clamp_scalar_lowering(x: TensorBox, min=None, max=None) -> TensorBox:
+    args = [x]
+    if min is not None:
+        args.append(min)
+    if max is not None:
+        args.append(max)
+    dtype = get_promoted_dtype(
+        *args, type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
+    )
+    if not dtype.is_floating_point and not dtype.is_complex and dtype != torch.bool:
+        limits = torch.iinfo(dtype)
+        if type(min) is int and min < limits.min:
+            min = None
+        if type(max) is int and max > limits.max:
+            max = None
+    x = to_dtype(x, dtype)
+    if min is not None:
+        x = maximum(x, min)
+    if max is not None:
+        x = minimum(x, max)
+    if min is None and max is None:
+        x = clone(x)
+    return x
+
+
+def _foreach_clamp_lowering(
+    self: list[TensorBox], min=None, max=None
+) -> list[TensorBox]:
+    return make_foreach_pointwise(
+        functools.partial(_clamp_scalar_lowering, min=min, max=max)
+    )(self)
+
+
+foreach_clamp = _register_foreach_lowering(
+    aten._foreach_clamp.default, _foreach_clamp_lowering
+)
 register_foreach_pointwise(aten._foreach_clamp_min.List, maximum)
 register_foreach_pointwise(aten._foreach_clamp_min.Scalar, maximum)
 register_foreach_pointwise(aten._foreach_clamp_max.List, minimum)
@@ -9493,6 +9554,9 @@ register_foreach_inplace(
 )
 register_foreach_inplace(
     aten._foreach_div_.Scalar, aten._foreach_div.Scalar, foreach_div_scalar
+)
+register_foreach_inplace(
+    aten._foreach_clamp_.default, aten._foreach_clamp.default, foreach_clamp
 )
 register_foreach_inplace(
     aten._foreach_copy_.default, aten._foreach_copy.default, foreach_copy
