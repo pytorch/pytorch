@@ -49,6 +49,7 @@ from ..guards import (
     install_guard,
     install_not_in_instance_dict_guard,
     make_dupe_guard,
+    strip_local_scope,
 )
 from ..mutation_guard import GenerationTracker
 from ..source import (
@@ -188,19 +189,38 @@ def guard_to_detect_forward_monkeypatching(
     # guard on the type(mod).__dict__ source. The specialized NNModuleVariable
     # path does not guard the class's forward (known gap).
     if source:
+        module_ref = strip_local_scope(source.name)
         if "forward" in mod.__dict__ and callable(mod.__dict__["forward"]):
             # Monkeypatched forward method, guard on call-relevant structure.
             fwd = mod.__dict__["forward"]
             forward_source = AttrSource(source, "forward")
             if type(fwd) is types.MethodType:
                 forward_source = AttrSource(forward_source, "__func__")
-                install_guard(forward_source.make_guard(GuardBuilder.CLOSURE_MATCH))
+                install_guard(
+                    forward_source.make_guard(GuardBuilder.CLOSURE_MATCH),
+                    recompile_hint=(
+                        f"Dynamo resolved {module_ref!r}.forward to a method stored "
+                        "on this instance while tracing. It guarded the method's "
+                        "function code so the trace cannot be reused after "
+                        "that code changes. Editing the function's __code__ can "
+                        "recompile even without reassigning forward."
+                    ),
+                )
             elif isinstance(fwd, functools.partial):
                 guard_to_detect_forward_partial_monkeypatching(
                     source, mod, forward_source, fwd
                 )
             else:
-                install_guard(forward_source.make_guard(GuardBuilder.CLOSURE_MATCH))
+                install_guard(
+                    forward_source.make_guard(GuardBuilder.CLOSURE_MATCH),
+                    recompile_hint=(
+                        f"Dynamo resolved {module_ref!r}.forward from the module "
+                        "instance rather than its class while tracing. It guarded "
+                        "the callable it found: Python functions by code and other "
+                        "callables by identity. Replacing it can recompile even if "
+                        "the module returns the same value."
+                    ),
+                )
         else:
             # Common case - check that the forward key is absent in mod __dict__
             install_guard(
@@ -208,7 +228,14 @@ def guard_to_detect_forward_monkeypatching(
                     functools.partial(
                         GuardBuilder.NOT_PRESENT_IN_GENERIC_DICT, attr="forward"
                     )
-                )
+                ),
+                recompile_hint=(
+                    f"Dynamo resolved {module_ref!r}.forward from the module's "
+                    "class because this instance had no forward attribute. It "
+                    "guarded that lookup choice so an instance-level replacement "
+                    "cannot reuse the trace. Even reading forward without calling "
+                    "it can install this guard."
+                ),
             )
 
 
@@ -218,7 +245,17 @@ def guard_to_detect_forward_partial_monkeypatching(
     partial_source: Source,
     partial_obj: functools.partial[Any],
 ) -> None:
-    install_guard(partial_source.make_guard(GuardBuilder.TYPE_MATCH))
+    module_ref = strip_local_scope(module_source.name)
+    partial_ref = strip_local_scope(partial_source.name)
+    install_guard(
+        partial_source.make_guard(GuardBuilder.TYPE_MATCH),
+        recompile_hint=(
+            f"Dynamo interpreted {partial_ref!r} on module {module_ref!r} as "
+            "functools.partial and traced its wrapped function and bound arguments "
+            "separately. It guarded the type because an ordinary callable cannot "
+            "be reused with that partial-specific tracing decision."
+        ),
+    )
 
     func_source = AttrSource(partial_source, "func")
     if isinstance(partial_obj.func, functools.partial):
@@ -226,10 +263,29 @@ def guard_to_detect_forward_partial_monkeypatching(
             module_source, mod, func_source, partial_obj.func
         )
     else:
-        install_guard(func_source.make_guard(GuardBuilder.CLOSURE_MATCH))
+        install_guard(
+            func_source.make_guard(GuardBuilder.CLOSURE_MATCH),
+            recompile_hint=(
+                f"Dynamo traced the callable wrapped by {partial_ref!r} and "
+                f"its bound arguments as module {module_ref!r}'s forward call. "
+                "It guarded the wrapped callable's code "
+                "if it is a Python function, or its identity otherwise. Editing "
+                "a Python function's __code__ can recompile without replacing "
+                "the partial."
+            ),
+        )
 
     args_source = AttrSource(partial_source, "args")
-    install_guard(args_source.make_guard(GuardBuilder.SEQUENCE_LENGTH))
+    install_guard(
+        args_source.make_guard(GuardBuilder.SEQUENCE_LENGTH),
+        recompile_hint=(
+            f"Dynamo traced module {module_ref!r} through {partial_ref!r} "
+            "and mapped its bound positional arguments into the forward call. "
+            "It guarded their count because a different count can change which "
+            "parameters receive them. Adding an argument that forward ignores "
+            "can still recompile."
+        ),
+    )
     for i, arg in enumerate(partial_obj.args):
         guard_to_detect_forward_partial_value(
             module_source, mod, GetItemSource(args_source, i), arg
@@ -237,10 +293,26 @@ def guard_to_detect_forward_partial_monkeypatching(
 
     keywords_source = AttrSource(partial_source, "keywords")
     if partial_obj.keywords is None:
-        install_guard(keywords_source.make_guard(GuardBuilder.NONE_MATCH))
+        install_guard(
+            keywords_source.make_guard(GuardBuilder.NONE_MATCH),
+            recompile_hint=(
+                f"Dynamo traced module {module_ref!r} through {partial_ref!r} "
+                "without a bound keyword dictionary. It guarded that absence "
+                "because adding bound keywords can change the forward call."
+            ),
+        )
         return
 
-    install_guard(keywords_source.make_guard(GuardBuilder.DICT_KEYS_MATCH))
+    install_guard(
+        keywords_source.make_guard(GuardBuilder.DICT_KEYS_MATCH),
+        recompile_hint=(
+            f"Dynamo traced module {module_ref!r} through {partial_ref!r} "
+            f"with keywords {list(partial_obj.keywords)!r} bound to forward. "
+            "It used those names to map bound arguments into the call and "
+            "guarded the names it saw. Mutating the partial's keywords in place "
+            "can recompile even when forward ignores them."
+        ),
+    )
     for key, value in partial_obj.keywords.items():
         guard_to_detect_forward_partial_value(
             module_source, mod, DictGetItemSource(keywords_source, key), value
@@ -253,17 +325,44 @@ def guard_to_detect_forward_partial_value(
     value_source: Source,
     value: Any,
 ) -> None:
+    module_ref = strip_local_scope(module_source.name)
+    value_ref = strip_local_scope(value_source.name)
     if value is mod:
         dupe_guard = make_dupe_guard(value_source, module_source)
-        install_guard(value_source.make_guard(dupe_guard or GuardBuilder.ID_MATCH))
+        install_guard(
+            value_source.make_guard(dupe_guard or GuardBuilder.ID_MATCH),
+            recompile_hint=(
+                f"Dynamo traced module {module_ref!r} with its own instance "
+                f"bound into forward at {value_ref!r}. It guarded that alias "
+                "so the compiled call still passes the module being called, "
+                "rather than another module with the same contents."
+            ),
+        )
     elif isinstance(value, functools.partial):
         guard_to_detect_forward_partial_monkeypatching(
             module_source, mod, value_source, value
         )
     elif type(value) is types.FunctionType:
-        install_guard(value_source.make_guard(GuardBuilder.CLOSURE_MATCH))
+        install_guard(
+            value_source.make_guard(GuardBuilder.CLOSURE_MATCH),
+            recompile_hint=(
+                f"Dynamo inspected function {value_ref!r} bound into the partial "
+                f"forward of module {module_ref!r} and guarded its code. Editing "
+                "that function's __code__ can recompile even when the partial "
+                "and the function object stay the same."
+            ),
+        )
     elif is_safe_constant(value):
-        install_guard(value_source.make_guard(GuardBuilder.CONSTANT_MATCH))
+        install_guard(
+            value_source.make_guard(GuardBuilder.CONSTANT_MATCH),
+            recompile_hint=(
+                f"Dynamo expanded the partial forward of module {module_ref!r} "
+                f"into a call with {value_ref!r} already bound as an argument. "
+                "It guarded that constant because the trace uses the value seen "
+                "then. Changing it can recompile even if forward ignores the "
+                "argument and returns the same result."
+            ),
+        )
     else:
         install_guard(
             value_source.make_guard(GuardBuilder.ID_MATCH),
@@ -566,7 +665,17 @@ class NNModuleVariable(VariableTracker):
                 if result is not None:
                     # __getattr__ only runs after the normal lookup misses, so a
                     # later instance dict write would shadow what it returned.
-                    install_not_in_instance_dict_guard(self.source, name)
+                    install_not_in_instance_dict_guard(
+                        self.source,
+                        name,
+                        recompile_hint=(
+                            f"Dynamo resolved {name!r} on module "
+                            f"{strip_local_scope(self.source.name)!r} through "
+                            "__getattr__ while tracing. It guarded the missing "
+                            "instance attribute because adding one would take "
+                            "precedence over that fallback."
+                        ),
+                    )
                     return result
                 # if we can't find a __getattr__, we can't parse this, raise attribute error
                 raise_observed_exception(
@@ -577,7 +686,17 @@ class NNModuleVariable(VariableTracker):
 
         if object_member and name not in base_dict:
             # A registered entry is only visible while the instance dict lacks it.
-            install_not_in_instance_dict_guard(self.source, name)
+            install_not_in_instance_dict_guard(
+                self.source,
+                name,
+                recompile_hint=(
+                    f"Dynamo resolved {name!r} on module "
+                    f"{strip_local_scope(self.source.name)!r} from its registered "
+                    "submodules, parameters, or buffers. It guarded the missing "
+                    "instance attribute because adding one would shadow the "
+                    "registered value."
+                ),
+            )
 
         if name == "forward":
             guard_to_detect_forward_monkeypatching(self.source, base)
@@ -1367,6 +1486,20 @@ class UnspecializedNNModuleVariable(UserDefinedObjectVariable):
         # nn_module_stack_source appropriately to resemble mod.linear.
         self.nn_module_stack_source = self.source
 
+    def get_source_by_walking_mro(
+        self, tx: "InstructionTranslatorBase", name: str
+    ) -> DictGetItemSource:
+        hint = None
+        if name == "forward" and self.source is not None:
+            hint = (
+                f"Dynamo resolved {strip_local_scope(self.source.name)!r}.forward "
+                "from the module's class because this instance had no forward "
+                "attribute. It guarded that lookup choice so an instance-level "
+                "replacement cannot reuse the trace. Even reading forward "
+                "without calling it can install this guard."
+            )
+        return super().get_source_by_walking_mro(tx, name, recompile_hint=hint)
+
     def _wrap_source(self, attr_source: Source) -> Source:
         # the vt is already wrapped with UnspecializedNNModuleSource
         return attr_source
@@ -1681,7 +1814,14 @@ class UnspecializedNNModuleVariable(UserDefinedObjectVariable):
                         install_guard(
                             hooks_source.make_guard(
                                 GuardBuilder.EMPTY_NN_MODULE_HOOKS_DICT
-                            )
+                            ),
+                            recompile_hint=(
+                                f"Dynamo traced this module with no callbacks in "
+                                f"hook dictionary {strip_local_scope(hooks_source.name)!r}. "
+                                "It guarded that empty state because registering a "
+                                "hook changes the module call path. Even a hook "
+                                "that returns None can recompile."
+                            ),
                         )
                     hooks_vt_cls = (
                         variables.OrderedDictVariable
