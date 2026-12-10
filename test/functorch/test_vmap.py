@@ -21,6 +21,7 @@ from common_utils import (
     compute_quantities_for_vmap_test,
     decorate,
     DisableVmapFallback,
+    expectedFailureIf,
     generate_vmap_inputs,
     get_fallback_and_vmap_exhaustive,
     is_batch_norm_training,
@@ -67,6 +68,7 @@ from torch.testing._internal.common_methods_invocations import op_db
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     instantiate_parametrized_tests,
+    IS_ARM64,
     IS_WINDOWS,
     markDynamoStrictTest,
     parametrize,
@@ -4825,8 +4827,9 @@ class TestVmapOperatorsOpInfoDevice(TestCase):
                 # The vectorized CPU kernels return NaN when the divisor is
                 # FLT_MIN, since Sleef_fmodf8 is only valid for |a / b| <= 2**24.
                 # The scalar CPU path and other backends return the correct value.
-                xfail("fmod", device_type="cpu"),
-                xfail("remainder", device_type="cpu"),
+                # Windows ARM64 builds don't use Sleef, so they take the scalar path.
+                decorate("fmod", device_type="cpu", decorator=expectedFailureIf(not (IS_WINDOWS and IS_ARM64))),
+                decorate("remainder", device_type="cpu", decorator=expectedFailureIf(not (IS_WINDOWS and IS_ARM64))),
             }
         ),
     )
