@@ -143,7 +143,7 @@ class DeterministicTest(TestCase):
             else:
                 self.assertTrue(counters["inductor"]["coordesc_tuning_bench"] > 0)
 
-    @parametrize("fp_fusion", [True, False])
+    @parametrize("fp_fusion", [None, True, False])
     @parametrize("deterministic", [False, True])
     def test_fp_fusion(self, deterministic, fp_fusion):
         from torch._inductor.utils import run_and_get_code
@@ -153,11 +153,31 @@ class DeterministicTest(TestCase):
         ):
             x = torch.randn(16, device=GPU_TYPE)
             _, (code,) = run_and_get_code(torch.compile(lambda x: x * 2 + 1), x)
-        # Deterministic mode alone keeps FMA contraction.
-        self.assertIn(f"'enable_fp_fusion': {fp_fusion}", code)
+        # By default deterministic mode turns off Triton's contraction; setting
+        # enable_fp_fusion explicitly wins.
+        triton_fusion = (not deterministic) if fp_fusion is None else fp_fusion
+        self.assertIn(f"'enable_fp_fusion': {triton_fusion}", code)
 
-    @inductor_config.patch({"deterministic": True, "triton.enable_fp_fusion": False})
-    def test_pointwise_config_numerics(self):
+    @parametrize("fp_fusion", [None, True])
+    def test_fp_fusion_deterministic_algorithms(self, fp_fusion):
+        from torch._inductor.utils import run_and_get_code
+
+        # Deterministic algorithms enabled for this thread count as deterministic
+        # mode, even with config.deterministic unset.
+        with (
+            inductor_config.patch({"triton.enable_fp_fusion": fp_fusion}),
+            DeterministicGuard(True),
+        ):
+            x = torch.randn(16, device=GPU_TYPE)
+            _, (code,) = run_and_get_code(torch.compile(lambda x: x * 2 + 1), x)
+        self.assertIn(f"'enable_fp_fusion': {bool(fp_fusion)}", code)
+
+    @parametrize(
+        "deterministic,fp_fusion",
+        [(True, None), (False, False)],
+        name_fn=lambda d, f: "deterministic" if d else "fp_fusion_off",
+    )
+    def test_pointwise_config_numerics(self, deterministic, fp_fusion):
         # XBLOCK=128 and XBLOCK=256 contract different products into an FMA here.
         def fn(x, buf):
             return x / x.shape[0] * 0.01 + buf * 0.99
@@ -176,6 +196,12 @@ class DeterministicTest(TestCase):
 
             torch._dynamo.reset()
             with (
+                inductor_config.patch(
+                    {
+                        "deterministic": deterministic,
+                        "triton.enable_fp_fusion": fp_fusion,
+                    }
+                ),
                 fresh_cache(),
                 unittest.mock.patch.object(CachingAutotuner, "bench", bench),
             ):
