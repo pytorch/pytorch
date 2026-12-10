@@ -731,18 +731,25 @@ def to_nvfp4(
     r"""to_nvfp4(data_hp, precalculated_scale, swizzle_type=SwizzleType.NO_SWIZZLE) -> tuple[Tensor, Tensor]
 
     Reference NVFP4 quantization with a supplied decoding scale. For input
-    ``(*batch, M, K)``, each ``(M, K)`` matrix is a plane. Blocks contain 16
-    values along the last dimension. Reconstruction is approximately
+    ``(*batch, M, K)``, each ``(M, K)`` matrix is a plane. A 1D input of
+    shape ``(K,)`` is a single row. Blocks contain 16 values along the last
+    dimension. Reconstruction is approximately
     ``qdata * block_scale * precalculated_scale`` after unpacking the FP4 data.
 
     Args:
         data_hp (Tensor): FP32, FP16, or BF16 input with at least one dimension
           and last dimension divisible by 16.
         precalculated_scale (Tensor): FP32 decoding scale on the input device.
-          Its shape must broadcast to ``(*data_hp.shape[:-1], K // 16)`` without
-          adding dimensions. A scalar supplies one scale for all planes;
-          ``(*batch, 1, 1)`` supplies one per plane. Zero is supported for
-          all-zero planes.
+          Its shape must broadcast exactly to ``(*data_hp.shape[:-1], K // 16)``.
+          For example, ``(1, 1, 1)`` adds an axis to the block scales of a 2D
+          input and is rejected. A scalar supplies one scale for all planes,
+          and ``(*batch, 1, 1)`` supplies one per matrix plane.
+          The scale is typically derived from ``amax(abs(plane)) / (448 * 6)``,
+          which can yield zero, a positive value, positive infinity, or NaN.
+          A zero scale assumes finite data and quantizes it to zero block scales
+          and zero FP4 values, including when scale computation underflows for
+          a nonzero plane. Negative scales and zero scales paired with NaN or
+          infinite data are outside the reference's supported domain.
         swizzle_type (SwizzleType, optional): ``NO_SWIZZLE`` for compact scales,
           or ``SWIZZLE_32_4_4`` for a 2D input. Default: ``NO_SWIZZLE``.
 

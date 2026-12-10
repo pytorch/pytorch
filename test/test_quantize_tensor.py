@@ -412,9 +412,9 @@ class TestNVFP4ReferenceNumerics(TestCase):
         )
         expected_scales = torch.zeros((1, 2048), dtype=torch.uint8, device=device)
         expected_scales[0, offset] = (0x38 + 8 * exponent).to(torch.uint8)
-        self.assertEqual(scales.view(torch.uint8), expected_scales)
-        self.assertEqual(
-            qdata.view(torch.uint8),
+        _assert_bitwise_eq(scales, expected_scales)
+        _assert_bitwise_eq(
+            qdata,
             torch.full((rows, blocks * 8), 0x77, dtype=torch.uint8, device=device),
         )
 
