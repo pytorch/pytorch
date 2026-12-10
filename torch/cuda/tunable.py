@@ -116,6 +116,14 @@ set_cublaslt_requested_algo_count() or
 PYTORCH_TUNABLEOP_CUBLASLT_REQUESTED_ALGO_COUNT, which defaults to 8. If this
 count is 1, only the top cuBLASLt heuristic candidate is available.
 
+A tuned cuBLASLt solution is only used if the current reduced-precision and
+split-K reduction settings
+(``torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction`` and
+``torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction``) allow
+its reduction scheme. Otherwise TunableOp warns once and falls back to the
+untuned implementation. To use tuned solutions under stricter settings, tune
+under those settings.
+
 Offline Tuning
 ==============
 
@@ -179,7 +187,10 @@ Tuning Context
 The behavior of TunableOp is currently manipulated through environment
 variables, the C++ interface of at::cuda::tunable::getTuningContext(), or the
 torch.cuda.tunable python interfaces. The environment variables take precedence
-over any setting you manipulate using the C++ or Python APIs.
+over any setting you manipulate using the C++ or Python APIs. In a process that
+uses managed TunableOp (see :func:`is_managed`), the settings that enable
+TunableOp, tuning, recording or a results file no longer apply: each call's
+binding decides whether TunableOp results are used.
 
 Environment Variable Interface
 ------------------------------
@@ -196,6 +207,7 @@ import os
 import shutil
 import warnings
 from collections.abc import Iterator
+from typing import NamedTuple
 
 import torch
 
@@ -209,6 +221,7 @@ _DYN_BATCH_BIT = 1 << 3
 __all__ = [
     "enable",
     "is_enabled",
+    "is_managed",
     "tuning_enable",
     "tuning_is_enabled",
     "record_untuned_enable",
@@ -243,6 +256,25 @@ def enable(val: bool = True) -> None:
 def is_enabled() -> bool:
     r"""Returns whether the TunableOp feature is enabled."""
     return torch._C._cuda_tunableop_is_enabled()  # type: ignore[attr-defined]
+
+
+def is_managed() -> bool:
+    r"""Returns whether this process uses managed TunableOp.
+
+    .. warning::
+        Managed mode is experimental and may change without notice.
+
+    Managed mode is turned on from C++ by a serving process with
+    ``at::InitializeManagedTunableOp()`` and cannot be turned off. Once it is
+    on, each call's binding decides whether TunableOp results are used, and
+    :func:`is_enabled` reports the current thread's binding. The setters that
+    enable TunableOp, tuning, recording, wildcard fallback or a results file,
+    and the ``PYTORCH_TUNABLEOP_*`` environment variables with the same
+    effect, no longer apply to any call. :func:`read_file` still loads rows
+    into the process-wide table, which managed calls never read. Logging and
+    the variables that select rocBLAS or hipBLASLt candidates still apply.
+    """
+    return torch._C._cuda_tunableop_is_managed()  # type: ignore[attr-defined]
 
 
 def tuning_enable(val: bool = True) -> None:
@@ -287,6 +319,61 @@ def wildcard_fallback_enable(val: bool = True) -> None:
 def wildcard_fallback_is_enabled() -> bool:
     r"""Returns whether wildcard fallback is enabled for TunableOp dispatch."""
     return torch._C._cuda_tunableop_wildcard_fallback_is_enabled()  # type: ignore[attr-defined]
+
+
+# The four helpers below drive the compile-time two-phase flow and are private:
+# the setters are called only by Inductor orchestration, and these Python
+# queries only by tests. The value they carry is read back on the C++ side
+# through TuningContext::IsNearestMatchEnabled/IsRecordBorrowedEnabled, not
+# through these. They are deliberately absent from __all__ and from
+# docs/source/cuda.tunable.md -- promoting them would commit us to a supported
+# contract for what is an internal compile-time mechanism.
+def _nearest_match_enable(val: bool = True) -> None:
+    r"""Allow a compile-time reuse pass to borrow a tuned solution.
+
+    Advisory policy, not an enforcement point. Setting it records an intent in
+    the tuning context for a reuse pass to read back; it changes nothing on its
+    own. TunableOp dispatch never consults it, so execution continues to
+    resolve shapes by exact match however this is set.
+
+    Borrowing means reusing the solution tuned for a shape identical except in
+    one free dimension (M, N or batch count), rounded up. A borrow is a guess
+    and is expected to be benchmarked before it is trusted.
+
+    Setting PYTORCH_TUNABLEOP_NEAREST_MATCH_ENABLED=0 forces this off for the
+    process and cannot be overridden here.
+    """
+    torch._C._cuda_tunableop_nearest_match_enable(val)  # type: ignore[attr-defined]
+
+
+def _nearest_match_is_enabled() -> bool:
+    r"""Returns the reuse pass's advisory borrow setting, with the env kill
+    switch applied. Not a statement about what LookupNearest will do: it
+    borrows whenever it is called, regardless of this value.
+    """
+    return torch._C._cuda_tunableop_nearest_match_is_enabled()  # type: ignore[attr-defined]
+
+
+def _record_borrowed_enable(val: bool = True) -> None:
+    r"""Signal a compile-time reuse pass that it may persist borrowed verdicts.
+
+    Advisory policy, like _nearest_match_enable: it records an intent for a
+    reuse pass to read back. Results are normally written only during a tuning
+    pass; this signals that a pass may also persist a verdict it reached
+    without tuning. Setting it does not change what any other caller writes.
+
+    Setting PYTORCH_TUNABLEOP_RECORD_BORROWED_ENABLED=0 forces this off for the
+    process and cannot be overridden here.
+    """
+    torch._C._cuda_tunableop_record_borrowed_enable(val)  # type: ignore[attr-defined]
+
+
+def _record_borrowed_is_enabled() -> bool:
+    r"""Returns the reuse pass's advisory recording setting, with the env kill
+    switch applied. Not a statement about what RecordBorrowed will do: it
+    records whenever it is called, regardless of this value.
+    """
+    return torch._C._cuda_tunableop_record_borrowed_is_enabled()  # type: ignore[attr-defined]
 
 
 def set_max_tuning_duration(duration: int) -> None:
@@ -446,7 +533,11 @@ def set_rotating_buffer_size(buffer_size: int) -> None:
 
 
 def get_rotating_buffer_size() -> int:
-    r"""Get the rotating buffer size in kilobytes."""
+    r"""Get the rotating buffer size in bytes.
+
+    A negative value passed to :func:`set_rotating_buffer_size` resolves to the
+    L2 cache size, which is what this returns in that case.
+    """
     return torch._C._cuda_tunableop_get_rotating_buffer_size()  # type: ignore[attr-defined]
 
 
@@ -458,8 +549,9 @@ def set_numerical_check_tolerances(
 
 
 def _clear_all() -> None:
-    r"""Drop all in-memory tuning results. Testing only: lets a test start from
-    an empty results manager instead of relying on globally disjoint shapes."""
+    r"""Drop all in-memory tuning results and close the results file. Testing
+    only: lets a test start from an empty results manager instead of relying on
+    globally disjoint shapes."""
     torch._C._cuda_tunableop_clear_all()  # type: ignore[attr-defined]
 
 
@@ -675,6 +767,118 @@ def _create_batch_matrices(
         return matA, matB
 
 
+def _get_dtype_from_string(
+    dtype_string: str, dtype_dict: dict[str, torch.dtype], field_name: str
+) -> torch.dtype:
+    dtype = dtype_dict.get(dtype_string)
+    if dtype is None:
+        raise TypeError(f"{field_name} must be a torch.dtype, but got {dtype_string}")
+    return dtype
+
+
+class _ScaledGemmOptions(NamedTuple):
+    dtypeA: torch.dtype
+    dtypeB: torch.dtype
+    dtypeC: torch.dtype
+    rowwise: bool
+    bias_dtype: torch.dtype | None
+    use_fast_accum: bool
+
+
+def _parse_cuda_scaled_gemm_fields(tokens: list[str]) -> dict[str, str]:
+    labels = ("a", "b", "c", "as", "bs", "ast", "bst", "dscale", "fast", "bias")
+    label_set = set(labels)
+    fields: dict[str, str] = {}
+
+    i = 8
+    for label in labels:
+        if i >= len(tokens) or tokens[i] != label:
+            got = tokens[i] if i < len(tokens) else None
+            raise AssertionError(f"expected {label!r} at index {i}, got {got!r}")
+        i += 1
+
+        value_start = i
+        while i < len(tokens) and tokens[i] not in label_set:
+            i += 1
+        if i == value_start:
+            raise AssertionError(f"expected value for {label!r}")
+        fields[label] = "_".join(tokens[value_start:i])
+
+    if i != len(tokens):
+        raise AssertionError(f"unexpected CUDA scaled GEMM fields: {tokens[i:]}")
+
+    return fields
+
+
+def _parse_cuda_scaled_gemm_options(
+    tokens: list[str], dtype_dict: dict[str, torch.dtype]
+) -> _ScaledGemmOptions:
+    fields = _parse_cuda_scaled_gemm_fields(tokens)
+
+    if fields["dscale"] != "0":
+        raise AssertionError(
+            "offline tuning for CUDA scaled GEMM with dscale is not supported"
+        )
+
+    if fields["ast"] != fields["bst"]:
+        raise AssertionError(
+            "offline tuning only supports matching CUDA scaled GEMM scaling types"
+        )
+    if fields["ast"] not in ("0", "1"):
+        raise AssertionError(
+            "offline tuning only supports CUDA tensorwise and rowwise scaled GEMM"
+        )
+    if fields["fast"] not in ("0", "1"):
+        raise AssertionError("expected CUDA scaled GEMM fast field to be 0 or 1")
+
+    bias_dtype = (
+        None
+        if fields["bias"] == "None"
+        else _get_dtype_from_string(fields["bias"], dtype_dict, "bias_dtype")
+    )
+    return _ScaledGemmOptions(
+        # cublasCommonArgs represents a row-major result as B.T @ A.T, so
+        # its A and B operands are the second and first _scaled_mm inputs.
+        dtypeA=_get_dtype_from_string(fields["b"], dtype_dict, "dtypeA"),
+        dtypeB=_get_dtype_from_string(fields["a"], dtype_dict, "dtypeB"),
+        dtypeC=_get_dtype_from_string(fields["c"], dtype_dict, "dtypeC"),
+        rowwise=fields["ast"] == "1",
+        bias_dtype=bias_dtype,
+        use_fast_accum=fields["fast"] == "1",
+    )
+
+
+def _parse_rocm_scaled_gemm_options(
+    tokens: list[str],
+    dtype_dict: dict[str, torch.dtype],
+    dtypeA: torch.dtype | None,
+    dtypeB: torch.dtype | None,
+    dtypeC: torch.dtype | None,
+) -> _ScaledGemmOptions:
+    if tokens[8] != "rw":
+        raise AssertionError(f"expected 'rw' at index 8, got {tokens[8]!r}")
+
+    if tokens[10] != "bias":
+        raise AssertionError(f"expected 'bias' at index 10, got {tokens[10]!r}")
+
+    # Make linter happy
+    if dtypeA is None or not isinstance(dtypeA, torch.dtype):
+        raise TypeError(f"dtype must be a torch.dtype, but got {dtypeA}")
+    if dtypeB is None or not isinstance(dtypeB, torch.dtype):
+        raise TypeError(f"dtype must be a torch.dtype, but got {dtypeB}")
+    if dtypeC is None or not isinstance(dtypeC, torch.dtype):
+        raise TypeError(f"dtype must be a torch.dtype, but got {dtypeC}")
+
+    bias_dtype = (
+        None
+        if tokens[11] == "None"
+        else _get_dtype_from_string(tokens[11], dtype_dict, "bias_dtype")
+    )
+    return _ScaledGemmOptions(
+        dtypeA, dtypeB, dtypeC, tokens[9] == "1", bias_dtype, False
+    )
+
+
 def _process_single_offline_gemm(untuned_gemm_line: str, gpu_id: int) -> None:
     r"""Process a single untuned GEMM."""
 
@@ -833,9 +1037,14 @@ def _process_single_offline_gemm(untuned_gemm_line: str, gpu_id: int) -> None:
                 f"transA must be False for ScaledGemmTunableOp, got {transA}"
             )
 
-        # Resolve linter issue
-        if dtypeA is None or not isinstance(dtypeA, torch.dtype):
-            raise TypeError(f"dtype must be a torch.dtype, but got {dtypeA}")
+        if torch.version.hip:
+            scaled_gemm_options = _parse_rocm_scaled_gemm_options(
+                untuned_gemm_temp, dtype_dict, dtypeA, dtypeB, dtypeC
+            )
+        else:
+            scaled_gemm_options = _parse_cuda_scaled_gemm_options(
+                untuned_gemm_temp, dtype_dict
+            )
 
         matA, matB = _create_matrices(
             m,
@@ -846,55 +1055,58 @@ def _process_single_offline_gemm(untuned_gemm_line: str, gpu_id: int) -> None:
             ldc,
             transA,
             transB,
-            dtypeA,
+            scaled_gemm_options.dtypeA,
             deviceid,
-            dtypeB=dtypeB,
+            dtypeB=scaled_gemm_options.dtypeB,
             randn=False,
             subMatrix=subMatrix,
         )
 
-        if untuned_gemm_temp[8] != "rw":
-            raise AssertionError(
-                f"expected 'rw' at index 8, got {untuned_gemm_temp[8]!r}"
-            )
-        if untuned_gemm_temp[9] == "1":
-            rowwise = True
-        else:
-            rowwise = False
-        if rowwise:
+        if scaled_gemm_options.rowwise:
             scaleA = (
                 torch.ones((1, m), device=deviceid)
                 if transA
                 else torch.ones((m, 1), device=deviceid)
             )
+            scalingTypeA = torch.nn.functional.ScalingType.RowWise
             scaleB = (
                 torch.ones((1, n), device=deviceid)
                 if transB
                 else torch.ones((n, 1), device=deviceid)
             )
+            scalingTypeB = torch.nn.functional.ScalingType.RowWise
         else:
             scaleA = torch.tensor(0.8, device=deviceid)
             scaleB = torch.tensor(0.9, device=deviceid)
+            scalingTypeA = torch.nn.functional.ScalingType.TensorWise
+            scalingTypeB = torch.nn.functional.ScalingType.TensorWise
 
-        if untuned_gemm_temp[10] != "bias":
-            raise AssertionError(
-                f"expected 'bias' at index 10, got {untuned_gemm_temp[10]!r}"
-            )
-        if untuned_gemm_temp[11] == "None":  # no bias vector
-            torch._scaled_mm(
-                matA, matB, scale_a=scaleA, scale_b=scaleB, out_dtype=dtypeC
-            )
-        else:  # bias vector present
+        kwargs = {
+            "scale_a": scaleA,
+            "scale_recipe_a": scalingTypeA,
+            "scale_b": scaleB,
+            "scale_recipe_b": scalingTypeB,
+            "output_dtype": scaled_gemm_options.dtypeC,
+            "use_fast_accum": scaled_gemm_options.use_fast_accum,
+        }
+        if scaled_gemm_options.bias_dtype is not None:
             fillbias = 0.10
-            bias_dtype = dtype_dict.get(untuned_gemm_temp[11])
-            bias = (
-                torch.full((n,), fillbias, dtype=bias_dtype, device=deviceid)
+            kwargs["bias"] = (
+                torch.full(
+                    (n,),
+                    fillbias,
+                    dtype=scaled_gemm_options.bias_dtype,
+                    device=deviceid,
+                )
                 if transB
-                else torch.full((m,), fillbias, dtype=bias_dtype, device=deviceid)
+                else torch.full(
+                    (m,),
+                    fillbias,
+                    dtype=scaled_gemm_options.bias_dtype,
+                    device=deviceid,
+                )
             )
-            torch._scaled_mm(
-                matA, matB, scale_a=scaleA, scale_b=scaleB, out_dtype=dtypeC, bias=bias
-            )
+        torch.nn.functional.scaled_mm(matA, matB, **kwargs)
 
     elif op_sig == "GemmAndBiasTunableOp":
         # y = x*A^T + b
@@ -912,8 +1124,42 @@ def _process_single_offline_gemm(untuned_gemm_line: str, gpu_id: int) -> None:
         X, matA = _create_matrices(
             m, n, k, lda, ldb, ldc, transA, transB, dtype, deviceid, subMatrix=subMatrix
         )
-        matA = matA.t()
-        torch.nn.functional.linear(X, matA, bias)
+        # A key carries a labelled "_act_<name>" token when _addmm_activation set
+        # an epilogue, and a trailing "_bias_None" when the call reached the Lt
+        # path without a 1-D bias; on CUDA either can appear without the other.
+        # Replay has to reproduce both or it tunes a different key and leaves
+        # the recorded one unfilled. The "act" label is what says an epilogue is
+        # there at all.
+        tokens = untuned_gemm_temp
+        no_bias = tokens[-2:] == ["bias", "None"]
+        if no_bias:
+            tokens = tokens[:-2]
+        epilogue = tokens[-1] if len(tokens) > 1 and tokens[-2] == "act" else None
+        if epilogue not in (None, "RELU", "GELU"):
+            warnings.warn(
+                f"error: unknown epilogue {epilogue}. "
+                + f"Skipped tuning for: {untuned_gemm[1]}",
+                stacklevel=2,
+            )
+            return
+
+        if no_bias:
+            # Every self that reaches this path without being 1-D leaves the
+            # bias null, and for one epilogue they share a key. On CUDA a
+            # contiguous (1, n) is the shape to replay with because it gets
+            # there with or without an epilogue, while any other 2-D self
+            # needs one. ROCm never records such a key.
+            addmm_self = torch.rand(1, n, dtype=dtype, device=deviceid)
+        else:
+            addmm_self = bias
+
+        if epilogue is not None:
+            torch._addmm_activation(addmm_self, X, matA, use_gelu=(epilogue == "GELU"))
+        elif no_bias:
+            torch.addmm(addmm_self, X, matA)
+        else:
+            matA = matA.t()
+            torch.nn.functional.linear(X, matA, bias)
     else:
         warnings.warn(f"error: unknown op {op_sig}", stacklevel=2)
 

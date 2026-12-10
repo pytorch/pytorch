@@ -8,10 +8,30 @@ import onnx_ir as ir
 import torch
 from torch.onnx._internal.exporter import _ir_passes
 from torch.testing._internal import common_utils
+from torch.testing._internal.common_utils import HardwareClassification
+
+
+def make_model_with_two_inputs_and_outputs():
+    inputs = [
+        ir.Value(name=f"input_{i}", type=ir.DataType.FLOAT, shape=ir.Shape([2]))
+        for i in range(2)
+    ]
+    outputs = [
+        ir.Value(name=f"output_{i}", type=ir.DataType.FLOAT, shape=ir.Shape([2]))
+        for i in range(2)
+    ]
+    return ir.Model(
+        ir.Graph(inputs=inputs, outputs=outputs, nodes=[]),
+        ir_version=9,
+        producer_name="pytorch",
+        producer_version=torch.__version__,
+    )
 
 
 @common_utils.instantiate_parametrized_tests
 class ONNXIRPassesTest(common_utils.TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     @common_utils.parametrize(
         "shape_expr, expected_shape_expr",
         [
@@ -88,6 +108,36 @@ class ONNXIRPassesTest(common_utils.TestCase):
                     "(masked_sequence_length)*2",
                 ]
             ),
+        )
+
+    @common_utils.parametrize(
+        "new_names",
+        [
+            common_utils.subtest([""], name="single_empty"),
+            common_utils.subtest(["x", ""], name="one_empty"),
+            common_utils.subtest(["", ""], name="all_empty"),
+        ],
+    )
+    def test_rename_inputs_raises_on_empty_name(self, new_names):
+        model = make_model_with_two_inputs_and_outputs()
+        with self.assertRaisesRegex(ValueError, "Input names cannot be empty"):
+            _ir_passes.rename_inputs(model, new_names)
+        self.assertEqual([v.name for v in model.graph.inputs], ["input_0", "input_1"])
+
+    @common_utils.parametrize(
+        "new_names",
+        [
+            common_utils.subtest([""], name="single_empty"),
+            common_utils.subtest(["y", ""], name="one_empty"),
+            common_utils.subtest(["", ""], name="all_empty"),
+        ],
+    )
+    def test_rename_outputs_raises_on_empty_name(self, new_names):
+        model = make_model_with_two_inputs_and_outputs()
+        with self.assertRaisesRegex(ValueError, "Output names cannot be empty"):
+            _ir_passes.rename_outputs(model, new_names)
+        self.assertEqual(
+            [v.name for v in model.graph.outputs], ["output_0", "output_1"]
         )
 
 

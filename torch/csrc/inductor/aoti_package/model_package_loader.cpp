@@ -1,12 +1,15 @@
 #if !defined(C10_MOBILE) && !defined(ANDROID)
 
-#include <ATen/detail/CUDAHooksInterface.h>
+#include <ATen/Context.h>
+#include <ATen/DeviceAccelerator.h>
+#include <c10/core/Device.h>
 #include <c10/util/FileSystem.h>
 #include <c10/util/string_view.h>
 #include <c10/util/tempfile.h>
 #include <torch/csrc/inductor/aoti_package/model_package_loader.h>
 #include <torch/csrc/inductor/aoti_runner/model_container_runner.h>
 
+#include <c10/util/irange.h>
 #include <fmt/format.h>
 #include <miniz.h>
 #include <nlohmann/json.hpp>
@@ -26,6 +29,14 @@ namespace {
 
 const std::string k_separator = "/";
 
+void validate_stream_affinity_configuration(
+    bool run_single_threaded,
+    bool use_stream_affinity) {
+  TORCH_CHECK(
+      !use_stream_affinity || !run_single_threaded,
+      "use_stream_affinity cannot be enabled when run_single_threaded is true");
+}
+
 bool is_windows_drive_root(const std::string& path) {
   return path.size() == 3 &&
       std::isalpha(static_cast<unsigned char>(path[0])) && path[1] == ':' &&
@@ -34,8 +45,7 @@ bool is_windows_drive_root(const std::string& path) {
 
 std::string strip_trailing_separator(const std::string& path) {
   std::string stripped_path = path;
-  while (stripped_path.size() > 1 &&
-         c10::ends_with(stripped_path, k_separator) &&
+  while (stripped_path.size() > 1 && stripped_path.ends_with(k_separator) &&
          !is_windows_drive_root(stripped_path)) {
     stripped_path.pop_back();
   }
@@ -43,7 +53,7 @@ std::string strip_trailing_separator(const std::string& path) {
 }
 
 std::string append_separator_if_needed(const std::string& path) {
-  if (path.empty() || c10::ends_with(path, k_separator)) {
+  if (path.empty() || path.ends_with(k_separator)) {
     return path;
   }
   return path + k_separator;
@@ -99,7 +109,7 @@ bool path_starts_with_directory(
   const std::string normalized_directory_with_sep =
       append_separator_if_needed(normalized_directory);
   return normalized_path == normalized_directory ||
-      c10::starts_with(normalized_path, normalized_directory_with_sep);
+      normalized_path.starts_with(normalized_directory_with_sep);
 }
 
 void list_files_recursive(
@@ -158,7 +168,7 @@ const char* extension_file_ext() {
 }
 
 bool is_wrapper_library(const std::string& path) {
-  return c10::ends_with(path, std::string(".wrapper") + extension_file_ext());
+  return path.ends_with(std::string(".wrapper") + extension_file_ext());
 }
 
 void categorize_model_file(
@@ -236,12 +246,12 @@ bool _is_windows_os() {
 namespace torch::inductor {
 
 namespace {
-const nlohmann::json& load_json_file(const std::string& json_path) {
+nlohmann::json load_json_file(const std::string& json_path) {
   TORCH_CHECK(fs::exists(json_path), "File not found: ", json_path);
 
   std::ifstream json_file(json_path);
   TORCH_CHECK(json_file.is_open());
-  static nlohmann::json json_obj;
+  nlohmann::json json_obj;
   json_file >> json_obj;
 
   return json_obj;
@@ -459,18 +469,30 @@ void validate_package_device(
       device_key_iter != metadata.end() && !device_key_iter->second.empty(),
       "No device information found.");
 
-  if (device_key_iter->second == "cuda") {
-#if defined(USE_ROCM)
-    const char* backend_name = "ROCm";
-#else
-    const char* backend_name = "CUDA";
-#endif
-    TORCH_CHECK(
-        at::detail::getCUDAHooks().getNumGPUs() > 0,
-        "Cannot load AOTInductor package for device 'cuda' because ",
-        backend_name,
-        " is not available in this process. Check that this host or container has GPU access, or compile/package the model for CPU.");
+  const std::string& device_key = device_key_iter->second;
+  const auto device_type = c10::Device(device_key).type();
+
+  if (!at::accelerator::isAcceleratorExcluded(device_type, at::kPrivateUse1)) {
+    return;
   }
+
+#if defined(USE_ROCM)
+  const std::string backend_name =
+      device_type == at::kCUDA ? "ROCm" : c10::DeviceTypeName(device_type);
+#else
+  const std::string backend_name = c10::DeviceTypeName(device_type);
+#endif
+
+  TORCH_CHECK(
+      at::globalContext()
+          .getAcceleratorHooksInterface(device_type)
+          .isAvailable(),
+      "Cannot load AOTInductor package for device '",
+      device_key,
+      "' because ",
+      backend_name,
+      " is not available in this process. Check that this host or container "
+      "has GPU access, or compile/package the model for CPU.");
 }
 
 } // namespace
@@ -513,7 +535,7 @@ class RAIIMinizArchive {
     std::vector<std::string> zip_filenames{};
     zip_filenames.reserve(num_zip_files);
 
-    for (unsigned i{0}; i < num_zip_files; ++i) {
+    for (const auto i : c10::irange(num_zip_files)) {
       // filename_buf_size == 0 returns the filename length, including null
       // terminator
       const auto zip_filename_len{
@@ -600,7 +622,7 @@ std::unordered_map<std::string, std::string> AOTIModelPackageLoader::
     std::string root_with_sep = append_separator_if_needed(root_dir);
     for (const auto& path : found_filenames) {
       size_t pos = path.find(rel_model_path_suffix);
-      if (pos != std::string::npos && c10::starts_with(path, root_with_sep) &&
+      if (pos != std::string::npos && path.starts_with(root_with_sep) &&
           pos >= root_with_sep.length()) {
         if (pos > root_with_sep.length()) {
           file_prefix =
@@ -618,7 +640,7 @@ std::unordered_map<std::string, std::string> AOTIModelPackageLoader::
 
     for (const auto& cur_filename : found_filenames) {
       if (path_starts_with_directory(cur_filename, search_model_dir) &&
-          c10::ends_with(cur_filename, metadata_suffix)) {
+          cur_filename.ends_with(metadata_suffix)) {
         metadata_path = cur_filename;
         break;
       }
@@ -638,7 +660,7 @@ std::unordered_map<std::string, std::string> AOTIModelPackageLoader::
     for (auto const& zip_filename_str : found_filenames) {
       auto cur_filename = normalize_path_separator(zip_filename_str);
       if (path_starts_with_directory(cur_filename, model_directory) &&
-          c10::ends_with(cur_filename, metadata_suffix)) {
+          cur_filename.ends_with(metadata_suffix)) {
         metadata_filename = zip_filename_str;
         break;
       }
@@ -726,8 +748,11 @@ AOTIModelPackageLoader::AOTIModelPackageLoader(
     const std::string& model_name,
     const bool run_single_threaded,
     const size_t num_runners,
-    const c10::DeviceIndex device_index)
+    const c10::DeviceIndex device_index,
+    const bool use_stream_affinity)
     : runner_(nullptr), metadata_{} {
+  validate_stream_affinity_configuration(
+      run_single_threaded, use_stream_affinity);
   if (run_single_threaded) {
     TORCH_CHECK(
         num_runners == 1,
@@ -769,8 +794,7 @@ AOTIModelPackageLoader::AOTIModelPackageLoader(
     std::string temp_dir_with_sep = append_separator_if_needed(temp_dir_);
     for (const auto& path : found_filenames) {
       size_t pos = path.find(rel_model_path_suffix);
-      if (pos != std::string::npos &&
-          c10::starts_with(path, temp_dir_with_sep) &&
+      if (pos != std::string::npos && path.starts_with(temp_dir_with_sep) &&
           pos >= temp_dir_with_sep.length()) {
         if (pos > temp_dir_with_sep.length()) {
           file_prefix = path.substr(
@@ -946,11 +970,19 @@ AOTIModelPackageLoader::AOTIModelPackageLoader(
   if (!weight_blob_filename.empty()) {
     runner_->update_constant_buffer_from_blob(weight_blob_filename);
   }
+
+  // Keep old model packages loadable unless the caller explicitly requests
+  // the optional runtime symbol introduced with stream affinity.
+  if (use_stream_affinity) {
+    runner_->set_use_stream_affinity(true);
+  }
 }
 
 AOTIModelPackageLoader::~AOTIModelPackageLoader() {
   // Clean up the temporary directory
   if (!temp_dir_.empty() && !is_directory_) {
+    // Windows cannot delete a loaded DLL, so unload the model library first.
+    runner_.reset();
     std::error_code remove_ec;
     fs::remove_all(temp_dir_, remove_ec);
     if (remove_ec) {
@@ -977,6 +1009,12 @@ std::vector<at::Tensor> AOTIModelPackageLoader::boxed_run(
   return runner_->boxed_run(std::move(inputs), stream_handle);
 }
 
+std::vector<at::Tensor> AOTIModelPackageLoader::run_with_lazy_cuda_graphs(
+    const std::vector<at::Tensor>& inputs,
+    void* stream_handle) {
+  return runner_->run_with_lazy_cuda_graphs(inputs, stream_handle);
+}
+
 std::unordered_map<std::string, std::string> AOTIModelPackageLoader::
     get_metadata() {
   return metadata_;
@@ -998,14 +1036,17 @@ void AOTIModelPackageLoader::load_constants(
   std::unordered_map<std::string, std::string> constant_name_to_fqn =
       runner_->getConstantNamesToOriginalFQNs();
   std::unordered_map<std::string, std::string> fqn_to_constant_name;
+  fqn_to_constant_name.reserve(constant_name_to_fqn.size());
   for (const auto& it : constant_name_to_fqn) {
     fqn_to_constant_name.emplace(it.second, it.first);
   }
 
   std::unordered_map<std::string, at::Tensor> updated_constants_map;
+  updated_constants_map.reserve(constants_map.size());
   for (const auto& it : constants_map) {
-    if (fqn_to_constant_name.contains(it.first)) {
-      updated_constants_map.emplace(fqn_to_constant_name[it.first], it.second);
+    if (auto fqn_it = fqn_to_constant_name.find(it.first);
+        fqn_it != fqn_to_constant_name.end()) {
+      updated_constants_map.emplace(fqn_it->second, it.second);
     } else {
       TORCH_CHECK(false, "Constant not found: ", it.first);
     }

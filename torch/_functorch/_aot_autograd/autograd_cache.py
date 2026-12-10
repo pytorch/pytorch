@@ -5,6 +5,7 @@ Utils for caching the outputs of AOTAutograd
 from __future__ import annotations
 
 import base64
+import collections
 import contextlib
 import dataclasses
 import functools
@@ -17,6 +18,7 @@ import shutil
 import time
 import traceback
 import uuid
+import weakref
 from copy import copy
 from typing import Any, TYPE_CHECKING
 from typing_extensions import override
@@ -28,6 +30,7 @@ from torch._dynamo.utils import (
     chromium_event_log_active,
     CompileEventLogger,
     counters,
+    is_safe_constant,
     is_safe_numpy_wrapper,
     numpy_wrapper_cache_key,
     warn_once,
@@ -65,7 +68,6 @@ from torch.compiler._cache import (
 )
 from torch.fx.experimental.symbolic_shapes import guarding_hint_or_throw
 from torch.fx.node import Node
-from torch.fx.traceback import _get_memory_budget_annotation
 from torch.utils._triton import has_triton_package
 
 from .aot_autograd_result import (
@@ -79,6 +81,11 @@ from .aot_autograd_result import (
     GenericAOTAutogradResult,
     SerializedGraphModule,
 )
+from .input_output_analysis import (
+    _use_storage_overlap_partition_guard,
+    add_input_mutation_storage_overlap_partition_guard,
+    storage_overlap_partition_for_cache_key,
+)
 from .runtime_wrappers import (
     CompilerWrapper,
     SerializableCompiledFunction,
@@ -91,7 +98,12 @@ from .schemas import (
     CacheableAOTConfig,
     ViewAndMutationMeta,
 )
+from .utils import resolve_compiled_graph_wrapper
 
+
+_CanonicalSetMetadata = collections.namedtuple(
+    "_CanonicalSetMetadata", ["container_type", "elements"]
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Sequence
@@ -167,7 +179,10 @@ def sync_cache_decision_cross_ranks(local_hit: bool) -> bool:
     if dist.get_world_size() < 2:
         return local_hit
 
-    from torch._dynamo.distributed import get_compile_sync_pg
+    from torch._dynamo.distributed import (
+        _compile_sync_pg_available,
+        get_compile_sync_pg,
+    )
 
     if not config._sync_cache_decision_cross_ranks:
         # Nothing to decide, but _sync_decision_cross_ranks builds this same group lazily
@@ -175,9 +190,10 @@ def sync_cache_decision_cross_ranks(local_hit: bool) -> bool:
         # missed: a subset of ranks building a group hangs in the rendezvous, and worse,
         # advances _world.group_count only on those ranks, which is the salt every later
         # group name is derived from. Build it here instead, where every rank is. Skipped
-        # without gloo so such a build keeps failing where it did before, in the
-        # partitioner and only for the graphs it actually syncs.
-        if config._sync_decision_cross_ranks and dist.is_gloo_available():
+        # where the group cannot be built (a real world without gloo), so such a build
+        # keeps failing where it did before, in the partitioner and only for the graphs
+        # it actually syncs.
+        if config._sync_decision_cross_ranks and _compile_sync_pg_available():
             get_compile_sync_pg()
         return local_hit
 
@@ -242,13 +258,19 @@ def check_node_safe(node: Node) -> None:
         "torch.sym_sum",
         "torch.autograd.grad",
         "torch.distributed.tensor._api.from_local",
-        # An autocast context manager *inside* a compiled region is traced into
-        # these calls. What they do is fully determined by their arguments
-        # (device type, dtype, enabled, cache_enabled), which are constants in
-        # the graph and therefore part of the cache key, so a graph compiled
-        # under one autocast setting can never be reused for another.
+        # Autocast/inference_mode regions inside a compiled function trace these
+        # _enter_*/_exit_* nodes into the graph. Their args are hashed into the
+        # cache key; autocast's dtype=None resolves to the ambient autocast
+        # dtype, which _record_runtime_state also keys on. See #191106.
         "torch.amp.autocast_mode._enter_autocast",
         "torch.amp.autocast_mode._exit_autocast",
+        "torch.autograd.grad_mode._enter_inference_mode",
+        "torch.autograd.grad_mode._exit_inference_mode",
+        # torch.tensor(data) with a data-dependent scalar in `data` traces a raw
+        # torch._refs.tensor node instead of decomposing. Its behavior is fully
+        # determined by its args (the data list), which are in the graph and
+        # hashed into the cache key. See #191106.
+        "torch._refs.tensor",
     )
     SAFE_NON_TORCH_FUNCTIONS = (
         "einops.einops.rearrange",
@@ -368,7 +390,6 @@ def check_cacheable(gm: torch.fx.GraphModule) -> None:
     """
     Checks that the graph module only uses supported operators
     """
-    nodes = gm.graph.nodes
     if torch._inductor.config.freezing:
         raise BypassAOTAutogradCache("Cannot cache a graph with freezing enabled")
 
@@ -382,17 +403,11 @@ def check_cacheable(gm: torch.fx.GraphModule) -> None:
         raise BypassAOTAutogradCache(
             "Won't cache a graph with fakify_first_call enabled"
         )
-    for node in nodes:
-        check_node_safe(node)
-
-    # Saved tensors hooks are globally set subgraphs,
-    # that are not used explicitly in the main graph.
-    # They are inlined in aot_autograd graphs.
-    # Subgraphs are only used for caching logic.
-    if hasattr(gm, "saved_tensors_hooks_pack_0"):
-        check_cacheable(gm.saved_tensors_hooks_pack_0)  # type: ignore[arg-type]
-        # We have guarantee of unpack subgraph existence if pack subgraph exists
-        check_cacheable(gm.saved_tensors_hooks_unpack_0)  # type: ignore[arg-type]
+    # Nested GraphModules (HOP bodies, saved tensors hooks) are hashed as code, but
+    # what they call (e.g. an allow_in_graph function) is not, so check them too.
+    for module in _iter_graph_modules(gm):
+        for node in module.graph.nodes:
+            check_node_safe(node)
 
 
 def _get_context_fn_cache_hash(context_fn: Callable[..., Any]) -> str | None:
@@ -423,6 +438,18 @@ def _iter_graph_modules(
     for module in gm.modules():
         if isinstance(module, torch.fx.GraphModule):
             yield module
+
+
+def _get_constant_annotations(node: Node) -> tuple[tuple[str, Any], ...]:
+    """
+    Read the fx.traceback.annotate entries of a node whose values are constants
+    Dynamo can embed in bytecode, i.e. the annotations it carries across graph
+    breaks.
+    """
+    custom = node.meta.get("custom")
+    if not isinstance(custom, dict):
+        return ()
+    return tuple((k, v) for k, v in custom.items() if is_safe_constant(v))
 
 
 def _collect_context_fn_hashes(gm: torch.fx.GraphModule) -> list[str]:
@@ -529,6 +556,36 @@ def _get_custom_estimator_solver_uuids(
     return runtime_estimator_uuid, solver_uuid
 
 
+def _collect_aliased_input_storage_offsets(
+    example_inputs: Sequence[Any],
+) -> tuple[tuple[tuple[int, int], ...], ...]:
+    from torch.multiprocessing.reductions import StorageWeakRef
+    from torch.utils._python_dispatch import is_traceable_wrapper_subclass
+
+    storage_ref_to_idx: dict[StorageWeakRef, list[int]] = collections.defaultdict(list)
+    for i, inp in enumerate(example_inputs):
+        if (
+            not isinstance(inp, torch.Tensor)
+            or is_traceable_wrapper_subclass(inp)
+            or not torch._C._has_storage(inp)
+        ):
+            continue
+        storage_ref_to_idx[StorageWeakRef(inp.untyped_storage())].append(i)
+
+    aliased_offsets: list[tuple[tuple[int, int], ...]] = []
+    for indices in storage_ref_to_idx.values():
+        if len(indices) <= 1:
+            continue
+        group_offsets = tuple(
+            (idx, offset)
+            for idx in indices
+            if isinstance(offset := example_inputs[idx].storage_offset(), int)
+        )
+        if group_offsets:
+            aliased_offsets.append(group_offsets)
+    return tuple(aliased_offsets)
+
+
 class AOTAutogradCacheDetails(FxGraphHashDetails):
     """
     Object to capture all the details for a dynamo graph module relevant to computing
@@ -552,7 +609,7 @@ class AOTAutogradCacheDetails(FxGraphHashDetails):
     def get_triton_source_codes_from_gm(
         self,
         gm: torch.fx.GraphModule,
-    ) -> list[str]:
+    ) -> list[tuple[str, tuple[int, ...], tuple[int, ...]]]:
         if not has_triton_package():
             raise AssertionError("Triton is not available")
 
@@ -563,6 +620,7 @@ class AOTAutogradCacheDetails(FxGraphHashDetails):
 
         triton_kernel_source_codes = []
         from torch._inductor.codegen.wrapper import (
+            user_defined_triton_kernel_specialization,
             user_defined_triton_kernel_transitive_closure_source_code,
         )
 
@@ -572,10 +630,15 @@ class AOTAutogradCacheDetails(FxGraphHashDetails):
             if isinstance(kernel, Autotuner):
                 # Grab the Inner JITFunction
                 kernel = kernel.fn
-            source_codes = user_defined_triton_kernel_transitive_closure_source_code(
+            source_code = user_defined_triton_kernel_transitive_closure_source_code(
                 kernel
             )
-            triton_kernel_source_codes.append(source_codes)
+            do_not_specialize, alignment_exclusions = (
+                user_defined_triton_kernel_specialization(kernel)
+            )
+            triton_kernel_source_codes.append(
+                (source_code, do_not_specialize, alignment_exclusions)
+            )
 
         return triton_kernel_source_codes
 
@@ -597,16 +660,17 @@ class AOTAutogradCacheDetails(FxGraphHashDetails):
         )
         self.sac_context_fn_hashes = _collect_context_fn_hashes(gm)
 
-        # region_activation_memory_budget is graph-wide (the partitioner enforces
-        # a single value across the graph) and propagates to every node, so the
-        # cache key only needs the value off the first node. node.meta is stripped
-        # by GraphModule.__reduce__, so without recording it here a budget change
-        # would not invalidate the cache.
-        first_node = next(iter(gm.graph.nodes), None)
-        self.region_activation_memory_budget: float | None = (
-            _get_memory_budget_annotation(first_node)
-            if first_node is not None
-            else None
+        # node.meta is stripped by GraphModule.__reduce__, so preserve the
+        # location and value of every constant fx.traceback.annotate entry in
+        # the cache key. Joint passes may read them (e.g. the
+        # region_activation_memory_budget partitioner), and Dynamo recompiles
+        # a frame per annotation value, producing graphs that differ only here.
+        self.constant_annotations = tuple(
+            (module_name, node_index, annotations)
+            for module_name, module in gm.named_modules()
+            if isinstance(module, torch.fx.GraphModule)
+            for node_index, node in enumerate(module.graph.nodes)
+            if (annotations := _get_constant_annotations(node))
         )
 
         # Note: We use the live config module, not self.autograd_config (the
@@ -615,17 +679,33 @@ class AOTAutogradCacheDetails(FxGraphHashDetails):
         # _save_config_ignore) since they're not serializable. We must access the
         # config module directly to get the patched runtime values.
         self.custom_estimator_solver_uuids = _get_custom_estimator_solver_uuids(config)
+        # extract_tensor_metadata_for_cache_key zeroes storage_offset, which is
+        # safe for non-aliased inputs, but AOTSyntheticBaseWrapper bakes concrete
+        # storage offsets into synthetic-base views when inputs share storage.
+        self.aliased_input_storage_offsets = _collect_aliased_input_storage_offsets(
+            example_inputs
+        )
+        # Input aliasing decides whether AOTAutograd builds synthetic bases, so
+        # graphs traced with different input storage overlap must not share an entry.
+        self.input_storage_overlap = storage_overlap_partition_for_cache_key(
+            aot_config, example_inputs
+        )
         self._init_fx_graph_hash_details(gm, example_inputs, fx_config)
 
     def _record_runtime_state(self, gm: torch.fx.GraphModule) -> None:
         self.grad_enabled = torch.is_grad_enabled()
-        # Include per-device autocast dtype in cache key to avoid reusing
+        # Include per-device autocast state in cache key to avoid reusing
         # a graph compiled for one autocast dtype (e.g. bfloat16) when
-        # running under a different autocast dtype (e.g. float16).
-        self.autocast_state: dict[str, torch.dtype] = {}
-        for device_type in torch._C._autocast_supported_devices():
-            if torch.is_autocast_enabled(device_type):
-                self.autocast_state[device_type] = torch.get_autocast_dtype(device_type)
+        # running under a different autocast dtype (e.g. float16). The dtype
+        # is recorded even when autocast is disabled because an in-graph
+        # torch.autocast(device) with no dtype picks up the ambient one.
+        self.autocast_state: dict[str, tuple[bool, torch.dtype]] = {
+            device_type: (
+                torch.is_autocast_enabled(device_type),
+                torch.get_autocast_dtype(device_type),
+            )
+            for device_type in torch._C._autocast_supported_devices()
+        }
         self.deterministic_algorithms = torch.are_deterministic_algorithms_enabled()
         self.autograd_config = config.save_config()
         if has_triton_package():
@@ -807,10 +887,27 @@ class AOTAutogradCachePickler(FxGraphCachePickler):
             return tuple(self._stabilize_tensor_subclass_metadata(x) for x in obj)
         if isinstance(obj, list):
             return [self._stabilize_tensor_subclass_metadata(x) for x in obj]
-        if isinstance(obj, dict):
+        if isinstance(
+            obj, (dict, weakref.WeakValueDictionary, weakref.WeakKeyDictionary)
+        ):
             return {
-                k: self._stabilize_tensor_subclass_metadata(v) for k, v in obj.items()
+                self._stabilize_tensor_subclass_metadata(
+                    k
+                ): self._stabilize_tensor_subclass_metadata(v)
+                for k, v in obj.items()
             }
+        if isinstance(obj, (set, frozenset)):
+            return _CanonicalSetMetadata(
+                container_type=type(obj),
+                elements=tuple(
+                    sorted(
+                        (self._stabilize_tensor_subclass_metadata(x) for x in obj),
+                        key=pickle.dumps,
+                    )
+                ),
+            )
+        if isinstance(obj, weakref.WeakSet):
+            return {self._stabilize_tensor_subclass_metadata(x) for x in obj}
         return obj
 
     def _default_stable_hash_for_caching(self, tensor: torch.Tensor) -> str:
@@ -939,12 +1036,17 @@ def create_fx_config(
 ) -> _CompileFxKwargs:
     if compiler_config_extra is None:
         cudagraphs = BoxedBool(torch._inductor.config.triton.cudagraphs)
+        cudagraphs_bwd_override = None
         boxed_forward_device_index = None
     else:
         cudagraphs = compiler_config_extra.cudagraphs
-        boxed_forward_device_index = compiler_config_extra.forward_device
+        cudagraphs_bwd_override = compiler_config_extra.cudagraphs_bwd_override
+        boxed_forward_device_index = compiler_config_extra.forward_device_index
     return {
         "cudagraphs": cudagraphs,
+        # In the cache key beside the forward's box: gm.meta, where the
+        # override_cudagraphs annotation lives, is cleared for the key.
+        "cudagraphs_bwd_override": cudagraphs_bwd_override,
         "boxed_forward_device_index": boxed_forward_device_index,
         "compile_region_name": compile_region_name,  # pyrefly: ignore[bad-typed-dict-key]
     }
@@ -1126,6 +1228,8 @@ class AOTAutogradCache(GuardedCache[GenericAOTAutogradResult[Any, Any]]):
     FXGraphCache uses those symints and its saved guards to repopulate the ShapeEnv with guards.
     **No new guards are generated into the shape env after inductor finishes compiling**, so the guards
     saved by inductor are sufficient for correctness for both AOTAutograd and Inductor's caches.
+    The exception is the StorageOverlapPartition guard AOTAutograd emits for graphs that mutate their inputs: it is
+    not a ShapeEnv guard, so try_load re-emits it on a hit.
     """
 
     @staticmethod
@@ -1191,9 +1295,14 @@ class AOTAutogradCache(GuardedCache[GenericAOTAutogradResult[Any, Any]]):
             cache_key, debug_lines = autograd_cache_key(
                 mod, args, aot_config, compiler_config_extra, act_input_paths
             )
-            result = AOTAutogradCache._lookup(
-                cache_key, local, remote, args, cache_info, aot_config
-            )
+            if resolve_compiled_graph_wrapper() is None:
+                result = AOTAutogradCache._lookup(
+                    cache_key, local, remote, args, cache_info, aot_config
+                )
+            else:
+                cache_info["cache_status_detailed"] = (
+                    "skipped: compiled_graph_wrapper is set"
+                )
         except Exception as e:
             record_bypass(e)
 
@@ -1209,6 +1318,8 @@ class AOTAutogradCache(GuardedCache[GenericAOTAutogradResult[Any, Any]]):
             (entry, pickled_content) = result
             try:
                 fx_config = create_fx_config(compiler_config_extra, compile_region_name)
+                if compiler_config_extra is not None:
+                    fx_config["graph_id"] = compiler_config_extra.graph_id
                 compiled_fn = entry.wrap_post_compile(args, aot_config, fx_config)
                 # Make the compiled_fn serializable, where the serialize function just
                 # makes a copy of the original entry before post compile via the pickled content
@@ -1243,6 +1354,12 @@ class AOTAutogradCache(GuardedCache[GenericAOTAutogradResult[Any, Any]]):
             # which is true either way.
             if compiled_fn is not None:
                 log.info("AOTAutograd cache hit for key %s", cache_key)
+                # The trace path emits this guard from merge_view_inputs, which a
+                # cache hit skips.
+                if _use_storage_overlap_partition_guard() and any(
+                    i.mutates_data for i in entry.runtime_metadata.input_info
+                ):
+                    add_input_mutation_storage_overlap_partition_guard(aot_config, args)
 
                 counters["aot_autograd"]["autograd_cache_hit"] += 1
                 cache_state = "hit"
@@ -1427,46 +1544,51 @@ class AOTAutogradCache(GuardedCache[GenericAOTAutogradResult[Any, Any]]):
             CacheArtifactRecorder(
                 AOTAutogradCacheArtifact.type(), key
             ).record_if_present(pickled_content)
-            if pickled_content is not None:
-                if (
-                    should_bundle_autograd_cache()
-                    and aot_config is not None
-                    and aot_config.precompile_backend_id is not None
-                ):
-                    # NB: We don't want to use the cached aot_config.precompile_backend_id
-                    # 1. because we set it to None on save 2. even if we didn't, this new run
-                    # that cache hit has a *new* backend id associated with it.
-                    PrecompileContext.record_artifact(
-                        BundledAOTAutogradCacheArtifact(
-                            aot_config.precompile_backend_id, entry
-                        ),
-                    )
+            if entry is not None:
+                AOTAutogradCache._record_precompile_artifact(entry, aot_config)
         except Exception as e:
             log.info("AOTAutograd cache unable to load compiled graph: %s", e)
             if config.strict_autograd_cache:
                 raise e
-        if entry is not None:
-            if pickled_content is None:
-                raise AssertionError(
-                    "pickled_content must not be None when entry is not None"
-                )
-            return (entry, pickled_content)
-        else:
+        if entry is None:
             return None
+        if pickled_content is None:
+            raise AssertionError(
+                "pickled_content must not be None when entry is not None"
+            )
+        return (entry, pickled_content)
+
+    @staticmethod
+    def _record_precompile_artifact(
+        entry: GenericAOTAutogradResult[Any, Any], aot_config: AOTConfig | None
+    ) -> None:
+        """
+        On a cache hit while bundling for precompile, record the entry under the
+        current run's precompile backend id.
+        """
+        if (
+            should_bundle_autograd_cache()
+            and aot_config is not None
+            and aot_config.precompile_backend_id is not None
+        ):
+            # NB: We don't want to use the cached aot_config.precompile_backend_id
+            # 1. because we set it to None on save 2. even if we didn't, this new run
+            # that cache hit has a *new* backend id associated with it.
+            PrecompileContext.record_artifact(
+                BundledAOTAutogradCacheArtifact(aot_config.precompile_backend_id, entry)
+            )
 
     @staticmethod
     def _write_to_local_cache(key: str, content: bytes) -> None:
         """Write an entry to the local cache."""
         subdir = AOTAutogradCache._get_tmp_dir_for_key(key)
-        if not os.path.exists(subdir):
-            os.makedirs(subdir, exist_ok=True)
 
         # Use a hash of the serialized entry to get a unique file
         # name. The specific name doesn't matter since a lookup involves
         # iterating over all entries in the parent subdir.
         path = os.path.join(subdir, sha256_hash(content))
         log.info("Writing AOTAutograd cache entry to %s", path)
-        write_atomic(path, content)
+        write_atomic(path, content, make_dirs=True)
 
     @staticmethod
     def _find_unpicklable_field(
@@ -1548,7 +1670,16 @@ class AOTAutogradCache(GuardedCache[GenericAOTAutogradResult[Any, Any]]):
                 artifact = BundledAOTAutogradCacheArtifact(precompile_key, entry)
                 entry.sanitized_aot_config.precompile_backend_id = None
                 PrecompileContext.record_artifact(artifact)
-            AOTAutogradCache._write_to_local_cache(key, content)
+            try:
+                AOTAutogradCache._write_to_local_cache(key, content)
+            except OSError as e:
+                # The local cache root is shared across processes, so a concurrent
+                # AOTAutogradCache.clear() can remove the key's subdir between the
+                # temp write and the rename inside write_atomic(). Losing that race
+                # means we don't save the entry; it is not a bypass, and it is not a
+                # reason to fail the compile, so don't re-raise even in strict mode.
+                log.warning("AOTAutograd cache unable to write compiled graph: %s", e)
+                return None
             counters["aot_autograd"]["autograd_cache_saved"] += 1
             cache_stats.put("LocalAOTAutogradCache")
         except BypassAOTAutogradCache as e:

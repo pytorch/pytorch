@@ -2,17 +2,16 @@
 name: rocm-mi300
 
 on:
+  workflow_call:
   push:
     branches:
       - release/*
     tags:
       - ciflow/rocm-mi300/*
   workflow_dispatch:
-  schedule:
-    - cron: 0 0,3,6,9,12,15,18,21 * * * # run every 3 hours for regression coverage
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref_name }}-${{ github.ref_type == 'branch' && github.sha }}-${{ github.event_name == 'workflow_dispatch' }}-${{ github.event_name == 'schedule' }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref_name }}-${{ github.ref_type == 'branch' && github.sha }}-${{ github.event_name == 'workflow_dispatch' }}-${{ github.event_name == 'schedule' }}-rocm-mi300
   cancel-in-progress: true
 
 permissions:
@@ -25,6 +24,8 @@ jobs:
     if: github.repository_owner == 'pytorch'
     name: before-test
     uses: ./.github/workflows/target_determination.yml
+    with:
+      artifact-suffix: -rocm-mi300
 
   get-label-type:
     name: get-label-type
@@ -36,16 +37,17 @@ jobs:
       curr_branch: ${{ github.head_ref || github.ref_name }}
       curr_ref_type: ${{ github.ref_type }}
 
-  linux-noble-rocm-py3_12-build:
+  linux-noble-rocm-py3_11-build:
     if: ${{ (github.event_name != 'schedule' || github.repository == 'pytorch/pytorch') && github.repository_owner == 'pytorch' }}
-    name: linux-noble-rocm-py3.12-mi300
+    name: linux-noble-rocm-py3.11-mi300
     uses: ./.github/workflows/_linux-build.yml
     needs: get-label-type
     with:
       runner_prefix: "mt-"
       ci-docker-hash: ${{ needs.get-label-type.outputs.ci-docker-hash }}
-      build-environment: linux-noble-rocm-py3.12-mi300
-      docker-image-name: ci-image:pytorch-linux-noble-rocm-n-py3
+      build-environment: linux-noble-rocm-py3.11-mi300
+      docker-image-name: ci-image:pytorch-linux-noble-rocm-n-py3.11
+      rocm-arch-list: gfx942
       test-matrix: |
         { include: [
           { config: "default", shard: 1, num_shards: 8, runner: "linux.rocm.gpu.mi300.1" },
@@ -59,14 +61,24 @@ jobs:
         ]}
     secrets: inherit
 
-  linux-noble-rocm-py3_12-test:
-    name: linux-noble-rocm-py3.12-mi300
+  linux-noble-rocm-py3_11-test:
+    name: linux-noble-rocm-py3.11-mi300
     uses: ./.github/workflows/_rocm-test.yml
     needs:
-      - linux-noble-rocm-py3_12-build
+      - linux-noble-rocm-py3_11-build
       - target-determination
     with:
-      build-environment: ${{ needs.linux-noble-rocm-py3_12-build.outputs.build-environment }}
-      docker-image: ${{ needs.linux-noble-rocm-py3_12-build.outputs.docker-image }}
-      test-matrix: ${{ needs.linux-noble-rocm-py3_12-build.outputs.test-matrix }}
+      td-artifact-suffix: -rocm-mi300
+      build-environment: ${{ needs.linux-noble-rocm-py3_11-build.outputs.build-environment }}
+      docker-image: ${{ needs.linux-noble-rocm-py3_11-build.outputs.docker-image }}
+      test-matrix: ${{ needs.linux-noble-rocm-py3_11-build.outputs.test-matrix }}
+      # The default config picks these up by discovery; inductor-rocm-mi300.yml already
+      # runs them under scheduled-rocm-mi300.yml. A PR tagged only for this workflow will
+      # not cover them, so tag both. Only affects default (see EXCLUDE_CLAUSE in
+      # .ci/pytorch/test.sh).
+      tests-to-exclude: >-
+        inductor/test_torchinductor
+        inductor/test_torchinductor_opinfo
+        inductor/test_aot_inductor
+        inductor/test_cpu_select_algorithm
     secrets: inherit

@@ -2,6 +2,7 @@
 #include <ATen/core/Tensor.h>
 #include <ATen/ceil_div.h>
 #include <ATen/cuda/CUDAContext.h>
+#include <ATen/cuda/detail/ROCmArch.h>
 #include <ATen/MemoryOverlap.h>
 #include <ATen/cuda/detail/IndexUtils.cuh>
 #include <ATen/native/cuda/MemoryAccess.cuh>
@@ -11,6 +12,10 @@
 #include <ATen/Dispatch.h>
 #include <ATen/Dispatch_v2.h>
 #include <c10/core/MemoryFormat.h>
+
+#include <array>
+#include <limits>
+#include <optional>
 
 #ifndef AT_PER_OPERATOR_HEADERS
 #include <ATen/Functions.h>
@@ -234,7 +239,9 @@ __global__ void CatArrayBatchedCopy_vectorized(
     TensorSizeStride<IndexType, CAT_ARRAY_MAX_INPUT_DIMS> os,
     const int concatDim,
     IndexType trailingSize) {
-
+// On ROCm only gfx1250 launches this kernel (vectorizedCatAllowed in
+// parallel_cat), so other ROCm targets compile a stub.
+#if !defined(USE_ROCM) || defined(__gfx1250__) || defined(__gfx1250_strict__) || defined(__SPIRV__)
     IndexType tid = blockIdx.x * blockDim.x + threadIdx.x;
     IndexType nElements = inputs.nElements[blockIdx.y] / elems_per_vec;
 
@@ -254,6 +261,9 @@ __global__ void CatArrayBatchedCopy_vectorized(
       at::native::memory::st_vec<alignment>(output + dataOffset + elementOffset, vec);
       tid += stride;
     }
+#else
+  CUDA_KERNEL_ASSERT_MSG(false, "Fatal! CatArrayBatchedCopy_vectorized is gfx1250-only on ROCm");
+#endif
 }
 
 
@@ -320,6 +330,334 @@ __global__ void CatArrayBatchedCopy_alignedK_contig(
     }
 }
 
+#ifdef USE_ROCM
+// Concatenation along the innermost dimension when every input is a stack of
+// equally strided rows whose elements are contiguous, e.g. slices x[..., a:b].
+// The generic kernel computes a multi-dimensional offset per element; this one
+// copies one 16-byte vector per thread.
+constexpr int CAT_ROWS_MAX_INPUTS = 8;
+
+struct CatRowsInputs {
+  const int4* input[CAT_ROWS_MAX_INPUTS];
+  int64_t rowStride[CAT_ROWS_MAX_INPUTS];  // in vectors
+  int64_t colBegin[CAT_ROWS_MAX_INPUTS + 1];  // output column of each input, in vectors
+};
+
+__global__ void CatLastDimRowsCopy(int4* output, CatRowsInputs inputs, int64_t rows, int64_t rowWidth) {
+  const int64_t n = rows * rowWidth;
+  for (int64_t i = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x; i < n;
+       i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    const int64_t row = i / rowWidth;
+    const int64_t col = i - row * rowWidth;
+    int k = 0;
+    while (col >= inputs.colBegin[k + 1]) {
+      ++k;
+    }
+    output[i] = inputs.input[k][row * inputs.rowStride[k] + (col - inputs.colBegin[k])];
+  }
+}
+
+// Launches CatLastDimRowsCopy and returns true when `dim` is the innermost
+// dimension of a contiguous `result`, at least one input is non-contiguous, and
+// every input can be read as rows of 16-byte vectors; returns false (doing
+// nothing) otherwise. All-contiguous inputs keep CatArrayBatchedCopy_contig,
+// which is faster for them on CDNA.
+bool cat_last_dim_rows(const Tensor& result, const MaterializedITensorListRef& inputs, int64_t dim) {
+  constexpr int64_t kVec = sizeof(int4);
+  const int64_t nDims = result.dim();
+  if (nDims == 0 || dim != nDims - 1 || !result.is_contiguous() || !is_aligned_vec4(result.const_data_ptr())) {
+    return false;
+  }
+  const int64_t elemSize = result.element_size();
+  if ((result.size(-1) * elemSize) % kVec != 0) {
+    return false;
+  }
+  const int64_t rows = result.numel() / result.size(-1);
+
+  CatRowsInputs meta{};
+  int nInputs = 0;
+  int64_t col = 0;
+  bool anyNonContiguous = false;
+  for (const Tensor& t : inputs) {
+    if (cat_should_skip_tensor(t) || t.size(-1) == 0) {
+      continue;
+    }
+    anyNonContiguous = anyNonContiguous || !t.is_contiguous();
+    if (nInputs == CAT_ROWS_MAX_INPUTS || t.dim() != nDims || t.scalar_type() != result.scalar_type() ||
+        t.stride(-1) != 1) {
+      return false;
+    }
+    // The leading dimensions must collapse into one row index with a single stride.
+    int64_t rowStride = -1;
+    int64_t span = 1;
+    for (int64_t d = nDims - 2; d >= 0; --d) {
+      if (t.size(d) == 1) {
+        continue;
+      }
+      if (rowStride < 0) {
+        rowStride = t.stride(d);
+      } else if (t.stride(d) != rowStride * span) {
+        return false;
+      }
+      span *= t.size(d);
+    }
+    if (rowStride < 0) {
+      rowStride = t.size(-1);
+    }
+    const int64_t widthBytes = t.size(-1) * elemSize;
+    if (widthBytes % kVec != 0 || (rowStride * elemSize) % kVec != 0 || !is_aligned_vec4(t.const_data_ptr())) {
+      return false;
+    }
+    meta.input[nInputs] = static_cast<const int4*>(t.const_data_ptr());
+    meta.rowStride[nInputs] = rowStride * elemSize / kVec;
+    meta.colBegin[nInputs] = col;
+    col += widthBytes / kVec;
+    ++nInputs;
+  }
+  if (nInputs == 0 || !anyNonContiguous) {
+    return false;
+  }
+  for (int k = nInputs; k <= CAT_ROWS_MAX_INPUTS; ++k) {
+    meta.colBegin[k] = col;
+  }
+
+  constexpr int threads = 256;
+  const int64_t n = rows * col;
+  const int64_t maxBlocks = static_cast<int64_t>(at::cuda::getCurrentDeviceProperties()->multiProcessorCount) * 32;
+  const int blocks = static_cast<int>(std::min(ceil_div(n, static_cast<int64_t>(threads)), maxBlocks));
+  CatLastDimRowsCopy<<<blocks, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
+      static_cast<int4*>(result.mutable_data_ptr()), meta, rows, col);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return true;
+}
+#endif
+
+#ifdef USE_ROCM
+// Returns the 16 bytes that start byte_offset (0..15) bytes into lo:hi, where
+// lo is the lower-addressed half: a funnel shift of 64-bit halves.
+__device__ __forceinline__ at::native::memory::Vec<16> extract_16_bytes(
+    const at::native::memory::Vec<16>& lo,
+    const at::native::memory::Vec<16>& hi,
+    unsigned int byte_offset) {
+  constexpr unsigned int half_bytes = sizeof(uint64_t);
+  constexpr unsigned int half_bits = half_bytes * 8;
+  const bool skip_half = byte_offset >= half_bytes;
+  const uint64_t first = skip_half ? lo.u64[1] : lo.u64[0];
+  const uint64_t second = skip_half ? hi.u64[0] : lo.u64[1];
+  const uint64_t third = skip_half ? hi.u64[1] : hi.u64[0];
+  const unsigned int shift = (byte_offset % half_bytes) * 8;
+  at::native::memory::Vec<16> out;
+  out.u64[0] = shift ? (first >> shift) | (second << (half_bits - shift)) : first;
+  out.u64[1] = shift ? (second >> shift) | (third << (half_bits - shift)) : second;
+  return out;
+}
+
+/*
+  gfx1250 kernel for contiguous cats that CatArrayBatchedCopy_vectorized cannot
+  take because a slice is not a multiple of 16 bytes or a pointer is not 16-byte
+  aligned, and for the inputs of strided cats whose rows are contiguous. Each
+  input is viewed as outerSize rows of rowSize contiguous elements; row r lands
+  in output row r at column offset * innerSize. Input rows are back to back
+  when stride_size == 1; when stride_size > 1, the host stores input i's row
+  stride in tensorStride[i].tensorStride[0]. A thread owns one
+  16-byte-aligned chunk of the output that a row overlaps and reads the row
+  bytes it covers with two aligned 16-byte input loads: a chunk fully inside the
+  row is written with one 16-byte store, and a partial chunk at an end of the
+  row with one store per element. A chunk whose aligned loads would reach
+  before the input's first byte or past its last byte (only chunks within 32
+  bytes of either end of the input can) reads its bytes with per-element loads
+  instead, so no byte outside the input is read.
+*/
+template <typename T, typename IndexType, int batch_size, int stride_size>
+__global__ void CatArrayBatchedCopy_unaligned_vectorized(
+    char* output,
+    CatArrInputTensorMetadata<T, IndexType, batch_size, stride_size> inputs,
+    IndexType innerSize,
+    IndexType outputRowSize,
+    IndexType outerSize) {
+#if defined(__gfx1250__) || defined(__gfx1250_strict__) || defined(__SPIRV__)
+  constexpr unsigned int vec_bytes = ALIGNED_VEC_LOAD_BYTES_16;
+  constexpr IndexType elems_per_vec = vec_bytes / sizeof(T);
+  const IndexType rowSize = inputs.dimSize[blockIdx.y] * innerSize;
+  if (rowSize == 0) {
+    return;
+  }
+  // A row of rowSize elements overlaps at most this many aligned output chunks.
+  const IndexType chunksPerRow = ceil_div(rowSize, elems_per_vec) + 1;
+  const IndexType nChunks = outerSize * chunksPerRow;
+  const char* input = reinterpret_cast<const char*>(inputs.input[blockIdx.y]);
+  // Byte offsets below are relative to output; outputMisalignment places them
+  // on the 16-byte grid of addresses.
+  const int64_t outputMisalignment = reinterpret_cast<uintptr_t>(output) % vec_bytes;
+  const int64_t outputColumn = static_cast<int64_t>(inputs.offset[blockIdx.y]) * innerSize;
+  const int64_t rowBytes = static_cast<int64_t>(rowSize) * sizeof(T);
+  const int64_t inputRowBytes = stride_size > 1
+      ? static_cast<int64_t>(inputs.tensorStride[blockIdx.y].tensorStride[0]) * sizeof(T)
+      : rowBytes;
+  // Bytes from the input's first element to the end of its last row.
+  const int64_t inputBytes = (static_cast<int64_t>(outerSize) - 1) * inputRowBytes + rowBytes;
+
+  for (IndexType chunk = blockIdx.x * blockDim.x + threadIdx.x; chunk < nChunks;
+       chunk += gridDim.x * blockDim.x) {
+    const IndexType row = chunk / chunksPerRow;
+    const IndexType chunkInRow = chunk - row * chunksPerRow;
+    const int64_t rowBegin = (static_cast<int64_t>(row) * outputRowSize + outputColumn) * sizeof(T);
+    const int64_t rowEnd = rowBegin + rowBytes;
+    const int64_t chunkBegin = ((rowBegin + outputMisalignment) & ~static_cast<int64_t>(vec_bytes - 1)) -
+        outputMisalignment + static_cast<int64_t>(chunkInRow) * vec_bytes;
+    const int64_t chunkEnd = chunkBegin + vec_bytes;
+    const int64_t begin = chunkBegin > rowBegin ? chunkBegin : rowBegin;
+    const int64_t end = chunkEnd < rowEnd ? chunkEnd : rowEnd;
+    if (begin >= end) {
+      continue;
+    }
+    const int64_t srcInInput = static_cast<int64_t>(row) * inputRowBytes + (begin - rowBegin);
+    const char* src = input + srcInInput;
+    const int64_t nBytes = end - begin;
+    const unsigned int srcOffset = reinterpret_cast<uintptr_t>(src) % vec_bytes;
+    // The next aligned 16 bytes are loaded only if they hold bytes of
+    // [begin, end); otherwise the same 16 bytes are reloaded, so that both loads
+    // are always in flight together.
+    const bool loadNext = srcOffset + nBytes > vec_bytes;
+    const int64_t loadBegin = srcInInput - srcOffset;
+    if (loadBegin < 0 || loadBegin + (loadNext ? 2 : 1) * vec_bytes > inputBytes) {
+      for (int64_t i = 0; i < nBytes; i += sizeof(T)) {
+        *reinterpret_cast<T*>(output + begin + i) = *reinterpret_cast<const T*>(src + i);
+      }
+      continue;
+    }
+    const char* srcAligned = src - srcOffset;
+    const auto lo = at::native::memory::ld_vec<vec_bytes>(srcAligned);
+    const auto hi = at::native::memory::ld_vec<vec_bytes>(srcAligned + (loadNext ? vec_bytes : 0));
+    const auto bytes = extract_16_bytes(lo, hi, srcOffset);
+    if (nBytes == vec_bytes) {
+      at::native::memory::st_vec<vec_bytes>(output + chunkBegin, bytes);
+    } else {
+      // A partial chunk at an end of the row: its first nBytes bytes, one
+      // element store each.
+#pragma unroll
+      for (IndexType i = 0; i < elems_per_vec; ++i) {
+        if (static_cast<int64_t>(i * sizeof(T)) < nBytes) {
+          T value;
+          __builtin_memcpy(&value, reinterpret_cast<const char*>(&bytes) + i * sizeof(T), sizeof(T));
+          *reinterpret_cast<T*>(output + begin + i * sizeof(T)) = value;
+        }
+      }
+    }
+  }
+#else
+  CUDA_KERNEL_ASSERT_MSG(false, "Fatal! CatArrayBatchedCopy_unaligned_vectorized is gfx1250-only");
+#endif
+}
+
+// CatArrayBatchedCopy_unaligned_vectorized moves 16 bytes per thread but pays
+// for up to two partial chunks per row, so on short rows it is slower than
+// CatArrayBatchedCopy_contig and CatArrayBatchedCopy. A batch takes it only if
+// the rows of its non-empty inputs (rowElements elements in nRows rows, per
+// outer index) average at least 512 bytes for 1-byte, 256 bytes for 2-byte and
+// 1024 bytes for 4-byte elements.
+template <typename T>
+static inline bool unaligned_vectorized_cat_rows_long_enough(int64_t rowElements, int64_t nRows) {
+  static_assert(sizeof(T) == 1 || sizeof(T) == 2 || sizeof(T) == 4);
+  constexpr int64_t minAvgRowBytes = sizeof(T) == 1 ? 512 : sizeof(T) == 2 ? 256 : 1024;
+  return rowElements * static_cast<int64_t>(sizeof(T)) >= nRows * minAvgRowBytes;
+}
+
+// True if one batch of a cat can take CatArrayBatchedCopy_unaligned_vectorized:
+// Contiguous memory format and output, an output pointer that is a multiple of
+// sizeof(T) (the kernel places chunk edges on whole elements of the output),
+// every input's chunk count fits the int range so that the unsigned
+// grid-stride index cannot wrap, and rows that are long enough on average.
+template <typename T, int batch_size, int stride_size>
+static inline bool can_use_unaligned_vectorized_cat(
+    const CatArrInputTensorMetadata<T, unsigned int, batch_size, stride_size>& inputs,
+    const Tensor& out,
+    int64_t dimension,
+    int nInputs,
+    c10::MemoryFormat memory_format) {
+  if (memory_format != c10::MemoryFormat::Contiguous || !out.is_contiguous() ||
+      reinterpret_cast<uintptr_t>(out.const_data_ptr()) % sizeof(T) != 0) {
+    return false;
+  }
+  const int64_t innerSize = c10::multiply_integers(out.sizes().begin() + dimension + 1, out.sizes().end());
+  const int64_t outerSize = c10::multiply_integers(out.sizes().begin(), out.sizes().begin() + dimension);
+  constexpr int64_t elems_per_vec = ALIGNED_VEC_LOAD_BYTES_16 / sizeof(T);
+  int64_t rowElements = 0;
+  int64_t nRows = 0;
+  for (int i = 0; i < nInputs; ++i) {
+    const int64_t rowSize = inputs.dimSize[i] * innerSize;
+    if (outerSize * (ceil_div(rowSize, elems_per_vec) + 1) > std::numeric_limits<int>::max()) {
+      return false;
+    }
+    if (rowSize > 0) {
+      rowElements += rowSize;
+      ++nRows;
+    }
+  }
+  return unaligned_vectorized_cat_rows_long_enough<T>(rowElements, nRows);
+}
+
+// Requires can_use_unaligned_vectorized_cat(inputs, out, dimension, nInputs, memory_format).
+template <typename T, int batch_size, int stride_size>
+static inline void launch_unaligned_vectorized_cat_kernel(
+    char* output,
+    const CatArrInputTensorMetadata<T, unsigned int, batch_size, stride_size>& inputs,
+    const Tensor& out,
+    int64_t dimension,
+    int nInputs,
+    unsigned int max_elements_per_tensor,
+    cudaStream_t stream) {
+  const int64_t innerSize = c10::multiply_integers(out.sizes().begin() + dimension + 1, out.sizes().end());
+  const int64_t outputRowSize = out.size(dimension) * innerSize;
+  const int64_t outerSize = out.numel() / outputRowSize;
+  auto [catGrid, applyBlock] = getCatGridContig<T, ALIGNED_VEC_LOAD_BYTES_16>(max_elements_per_tensor, nInputs);
+  CatArrayBatchedCopy_unaligned_vectorized<T, unsigned int, batch_size, stride_size><<<catGrid, applyBlock, 0, stream>>>(
+      output,
+      inputs,
+      static_cast<unsigned int>(innerSize),
+      static_cast<unsigned int>(outputRowSize),
+      static_cast<unsigned int>(outerSize));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+// Elements of row-contiguous inputs per CU from which a strided batch that also
+// has other inputs is split into the alignment-tolerant kernel and
+// CatArrayBatchedCopy: the added launch costs a fixed time, while the time the
+// split saves grows with the elements each CU copies.
+constexpr int64_t kMinRowElementsPerCUToSplitStridedCat = 65536;
+
+// Row stride, in elements, of a non-empty input viewed as outer rows of
+// t.size(dimension) * innerSize contiguous elements (the layout
+// CatArrayBatchedCopy_unaligned_vectorized reads), or nullopt if the elements
+// of a row are not contiguous or the dims before `dimension` do not collapse to
+// one stride.
+static inline std::optional<int64_t> cat_input_row_stride(const Tensor& t, int64_t dimension) {
+  int64_t expected = 1;
+  for (int64_t d = t.dim() - 1; d >= dimension; --d) {
+    if (t.size(d) != 1 && t.stride(d) != expected) {
+      return std::nullopt;
+    }
+    expected *= t.size(d);
+  }
+  // A single row (all outer sizes 1) keeps the row size as its stride.
+  int64_t rowStride = expected;
+  bool collapsed = false;
+  for (int64_t d = dimension - 1; d >= 0; --d) {
+    if (t.size(d) == 1) {
+      continue;
+    }
+    if (!collapsed) {
+      rowStride = t.stride(d);
+      collapsed = true;
+    } else if (t.stride(d) != expected) {
+      return std::nullopt;
+    }
+    expected = t.stride(d) * t.size(d);
+  }
+  return rowStride;
+}
+#endif
+
 template <typename scalar_t, int batch_size, int stride_size>
 void parallel_cat(const Tensor &out, const MaterializedITensorListRef& inputs, int64_t dimension,
                   int nDims, c10::MemoryFormat memory_format) {
@@ -333,8 +671,19 @@ void parallel_cat(const Tensor &out, const MaterializedITensorListRef& inputs, i
   // 16 Byte boundary.
 
   constexpr bool isContig = stride_size == 1;
-  bool isAligned = true;
   constexpr int alignment = 16;
+#ifdef USE_ROCM
+  // CatArrayBatchedCopy_contig is faster on most ROCm GPUs (#118685), but on
+  // gfx1250 (wave32) its narrow scalar accesses are limited by the memory
+  // instruction rate, so gfx1250 takes the same 16-byte vectorized path as CUDA.
+  // Also gates CatArrayBatchedCopy_unaligned_vectorized, so it must not pass a
+  // device outside that kernel's device gate (__gfx1250__, __gfx1250_strict__
+  // or __SPIRV__), whose stub asserts.
+  const bool vectorizedCatAllowed = at::cuda::detail::is_gfx1250(out.device().index());
+#else
+  bool isAligned = true;
+  constexpr bool vectorizedCatAllowed = true;
+#endif
 
   // Next, let's initialize the size, stride arrays for the output Tensor.
   // for contig case, we'll canonicalize output strides, so that
@@ -373,7 +722,9 @@ void parallel_cat(const Tensor &out, const MaterializedITensorListRef& inputs, i
   // we need output stride in cat dimension to be multiple of alignment,
   // if we ever use it to compute offsets
   // for catting in 0th dimension it doesn't matter
-  bool isInOutAligned = isContig && at::native::memory::get_alignment(data) >= alignment &&
+  // CatArrayBatchedCopy_vectorized also needs every input 16-byte aligned with
+  // a slice that is a multiple of 16 bytes; both are checked per input below.
+  bool isInOutAligned = vectorizedCatAllowed && isContig && at::native::memory::get_alignment(data) >= alignment &&
                         memory_format == c10::MemoryFormat::Contiguous && (dimension == 0 ||
                         outputParam.tensorStride[dimension - 1] * sizeof(scalar_t) % alignment == 0);
   unsigned int max_elements_per_tensor = 0;
@@ -408,16 +759,12 @@ void parallel_cat(const Tensor &out, const MaterializedITensorListRef& inputs, i
       catMetaData.dimSize[batchCounter] = dimSize;
       catMetaData.nElements[batchCounter] = inputs[i+batchCounter].get().numel();
 
-#ifdef USE_ROCM
-      // On ROCm, CatArrayBatchedCopy_contig is faster
-      isAligned = false;
-      isInOutAligned = false;
-#else
+#ifndef USE_ROCM
       // If at least one of the inputs is not aligned, we can't call the
       // CatArrayBatchedCopy_alignedK_contig
       isAligned &= is_aligned_vec4(catMetaData.input[batchCounter]);
-      isInOutAligned &= at::native::memory::get_alignment(catMetaData.input[batchCounter]) >= alignment;
 #endif
+      isInOutAligned &= at::native::memory::get_alignment(catMetaData.input[batchCounter]) >= alignment;
 
       if (stride_size > 1) {
         auto strides = inputs[i+batchCounter].get().strides();
@@ -444,27 +791,111 @@ void parallel_cat(const Tensor &out, const MaterializedITensorListRef& inputs, i
       continue;
 
 #ifdef USE_ROCM
+    // On gfx1250 (vectorizedCatAllowed), contiguous cats of 1-, 2- or 4-byte
+    // elements that miss the 16-byte vectorized gate above take the
+    // alignment-tolerant 16-byte kernel instead of CatArrayBatchedCopy_contig if
+    // their rows are long enough. With 8-byte elements it is slower than
+    // CatArrayBatchedCopy_contig at every row length.
+    if constexpr (isContig && sizeof(scalar_t) <= 4) {
+      if (vectorizedCatAllowed && !isInOutAligned &&
+          can_use_unaligned_vectorized_cat(catMetaData, out, dimension, batchCounter, memory_format)) {
+        launch_unaligned_vectorized_cat_kernel(
+            reinterpret_cast<char*>(data), catMetaData, out, dimension, batchCounter, max_elements_per_tensor,
+            stream.stream());
+        continue;
+      }
+    }
+    // On gfx1250, the inputs of a strided batch of 1-, 2- or 4-byte elements
+    // whose rows are contiguous (contiguous inputs, slices along the cat dim,
+    // broadcast outer dims) take the same kernel, with each input's row stride in
+    // tensorStride[0], if their rows are long enough and they are all the inputs
+    // or hold at least kMinRowElementsPerCUToSplitStridedCat elements per CU.
+    // CatArrayBatchedCopy below copies the other inputs and skips these, whose
+    // nElements become 0.
+    if constexpr (!isContig && sizeof(scalar_t) <= 4) {
+      if (vectorizedCatAllowed) {
+        std::array<int64_t, batch_size> rowStrides{};
+        unsigned int rowMaxElements = 0;
+        int64_t rowElements = 0;
+        int64_t nRowInputs = 0;
+        bool hasOtherInputs = false;
+        for (int k = 0; k < batchCounter; ++k) {
+          const auto rowStride = catMetaData.nElements[k] > 0
+              ? cat_input_row_stride(inputs[i + k].get(), dimension)
+              : std::nullopt;
+          rowStrides[k] = rowStride.value_or(-1);
+          if (rowStride.has_value()) {
+            rowMaxElements = std::max(rowMaxElements, catMetaData.nElements[k]);
+            rowElements += catMetaData.nElements[k];
+            ++nRowInputs;
+          } else {
+            hasOtherInputs |= catMetaData.nElements[k] > 0;
+          }
+        }
+        // Splitting a batch adds a launch, which pays off only for enough row
+        // elements per CU. Short rows are rejected before the metadata copy.
+        const int64_t outerSize = c10::multiply_integers(out.sizes().begin(), out.sizes().begin() + dimension);
+        if (rowMaxElements > 0 &&
+            (!hasOtherInputs ||
+             rowElements >= kMinRowElementsPerCUToSplitStridedCat *
+                     at::cuda::getCurrentDeviceProperties()->multiProcessorCount) &&
+            unaligned_vectorized_cat_rows_long_enough<scalar_t>(rowElements / outerSize, nRowInputs)) {
+          auto rowMetaData = catMetaData;
+          for (int k = 0; k < batchCounter; ++k) {
+            if (rowStrides[k] >= 0) {
+              rowMetaData.tensorStride[k].tensorStride[0] = static_cast<unsigned int>(rowStrides[k]);
+            } else {
+              rowMetaData.dimSize[k] = 0;
+            }
+          }
+          if (can_use_unaligned_vectorized_cat(rowMetaData, out, dimension, batchCounter, memory_format)) {
+            launch_unaligned_vectorized_cat_kernel(
+                reinterpret_cast<char*>(data), rowMetaData, out, dimension, batchCounter, rowMaxElements,
+                stream.stream());
+            max_elements_per_tensor = 0;
+            for (int k = 0; k < batchCounter; ++k) {
+              if (rowStrides[k] >= 0) {
+                catMetaData.nElements[k] = 0;
+              }
+              max_elements_per_tensor = std::max(max_elements_per_tensor, catMetaData.nElements[k]);
+            }
+            if (max_elements_per_tensor == 0) {
+              continue;
+            }
+          }
+        }
+      }
+    }
+#endif
+
+#ifdef USE_ROCM
     // always base grid size on max_elements_per_tensor
-    auto [catGrid, applyBlock] = getCatGridRocm<scalar_t>(
-          max_elements_per_tensor, batchCounter);
+    auto [catGrid, applyBlock] = isInOutAligned
+        ? getCatGridContig<scalar_t, alignment>(max_elements_per_tensor, batchCounter)
+        : getCatGridRocm<scalar_t>(max_elements_per_tensor, batchCounter);
 #else
     dim3 applyBlock, catGrid;
-    if (isInOutAligned) {
-      std::tie(catGrid, applyBlock) = getCatGridContig<scalar_t, alignment>(
-        max_elements_per_tensor, batchCounter);
-    } else if (isContig && isAligned && sizeof(scalar_t) > 2) {
-      std::tie(catGrid, applyBlock) = getCatGridContig<scalar_t, ALIGNED_VEC_LOAD_BYTES_16>(
+    if constexpr (isContig) {
+      if (isInOutAligned) {
+        std::tie(catGrid, applyBlock) = getCatGridContig<scalar_t, alignment>(
           max_elements_per_tensor, batchCounter);
-    } else if (isContig && isAligned && sizeof(scalar_t) == 2) {
-      std::tie(catGrid, applyBlock) = getCatGridContig<scalar_t, ALIGNED_VEC_LOAD_BYTES_8>(
-          max_elements_per_tensor, batchCounter);
+      } else if (isAligned && sizeof(scalar_t) > 2) {
+        std::tie(catGrid, applyBlock) = getCatGridContig<scalar_t, ALIGNED_VEC_LOAD_BYTES_16>(
+            max_elements_per_tensor, batchCounter);
+      } else if (isAligned && sizeof(scalar_t) == 2) {
+        std::tie(catGrid, applyBlock) = getCatGridContig<scalar_t, ALIGNED_VEC_LOAD_BYTES_8>(
+            max_elements_per_tensor, batchCounter);
+      } else {
+        applyBlock = dim3(32 * 16);
+        getCatGrid(batchCounter, catGrid);
+      }
     } else {
       applyBlock = dim3(32 * 16);
       getCatGrid(batchCounter, catGrid);
     }
 #endif
-    int32_t trailingSize = 0;
     int nDimsLocal = nDims;
+    int32_t trailingSize = 0;
     TensorSizeStride<unsigned int, CAT_ARRAY_MAX_INPUT_DIMS> kernelOutputParam;
     if (isInOutAligned) {
       // in this case we can and should flatten the tensors after the cat dim
@@ -502,30 +933,56 @@ void parallel_cat(const Tensor &out, const MaterializedITensorListRef& inputs, i
       }
     }
     // Template Declarations for dim = 1, 2, 3, 4
+    // #ifdef can't nest in a macro body, so ROCm (vectorized on gfx1250, else
+    // contig or generic) and CUDA (the full aligned/vectorized chain) get
+    // separate definitions.
+#ifdef USE_ROCM
 #define HANDLE_CASE(DIMS) \
-    if (isInOutAligned) {\
-      constexpr auto elems_per_vec = alignment / sizeof(scalar_t); \
-      CatArrayBatchedCopy_vectorized<scalar_t, unsigned int, DIMS, batch_size, stride_size, alignment, elems_per_vec><<<\
-      catGrid, applyBlock, 0, stream.stream()>>>(\
-        (char*)data, catMetaData, kernelOutputParam, cat_dim, trailingSize);\
-    } else if (isContig && isAligned && sizeof(scalar_t) > 2 && sizeof(scalar_t) <= 8) {\
-      CatArrayBatchedCopy_alignedK_contig<scalar_t, unsigned int, DIMS, batch_size, stride_size, ALIGNED_VEC_LOAD_BYTES_16><<<\
-          catGrid, applyBlock, 0, stream.stream()>>>(\
-              data, catMetaData, outputParam, cat_dim, outputParam.tensorStride[cat_dim]);\
-    } else if (isContig && isAligned && sizeof(scalar_t) == 2) { \
-      CatArrayBatchedCopy_alignedK_contig<scalar_t, unsigned int, DIMS, batch_size, stride_size, ALIGNED_VEC_LOAD_BYTES_8><<<\
-          catGrid, applyBlock, 0, stream.stream()>>>(\
-              data, catMetaData, outputParam, cat_dim, outputParam.tensorStride[cat_dim]);\
-    } else if (isContig) {\
-      CatArrayBatchedCopy_contig<scalar_t, unsigned int, DIMS, batch_size, stride_size><<<\
-          catGrid, applyBlock, 0, stream.stream()>>>(\
-              data, catMetaData, outputParam, cat_dim, outputParam.tensorStride[cat_dim]);\
+    if constexpr (isContig) {\
+      if (isInOutAligned) {\
+        constexpr auto elems_per_vec = alignment / sizeof(scalar_t); \
+        CatArrayBatchedCopy_vectorized<scalar_t, unsigned int, DIMS, batch_size, stride_size, alignment, elems_per_vec><<<\
+        catGrid, applyBlock, 0, stream.stream()>>>(\
+          reinterpret_cast<char*>(data), catMetaData, kernelOutputParam, cat_dim, trailingSize);\
+      } else {\
+        CatArrayBatchedCopy_contig<scalar_t, unsigned int, DIMS, batch_size, stride_size><<<\
+            catGrid, applyBlock, 0, stream.stream()>>>(\
+                data, catMetaData, outputParam, cat_dim, outputParam.tensorStride[cat_dim]);\
+      }\
     } else {\
       CatArrayBatchedCopy<scalar_t, unsigned int, DIMS, batch_size, stride_size><<<\
           catGrid, applyBlock, 0, stream.stream()>>>(\
               data, catMetaData, outputParam, cat_dim, outputParam.tensorStride[cat_dim]);\
     }\
     C10_CUDA_KERNEL_LAUNCH_CHECK();
+#else
+#define HANDLE_CASE(DIMS) \
+    if constexpr (isContig) {\
+      if (isInOutAligned) {\
+        constexpr auto elems_per_vec = alignment / sizeof(scalar_t); \
+        CatArrayBatchedCopy_vectorized<scalar_t, unsigned int, DIMS, batch_size, stride_size, alignment, elems_per_vec><<<\
+        catGrid, applyBlock, 0, stream.stream()>>>(\
+          reinterpret_cast<char*>(data), catMetaData, kernelOutputParam, cat_dim, trailingSize);\
+      } else if (isAligned && sizeof(scalar_t) > 2 && sizeof(scalar_t) <= 8) {\
+        CatArrayBatchedCopy_alignedK_contig<scalar_t, unsigned int, DIMS, batch_size, stride_size, ALIGNED_VEC_LOAD_BYTES_16><<<\
+            catGrid, applyBlock, 0, stream.stream()>>>(\
+                data, catMetaData, outputParam, cat_dim, outputParam.tensorStride[cat_dim]);\
+      } else if (isAligned && sizeof(scalar_t) == 2) { \
+        CatArrayBatchedCopy_alignedK_contig<scalar_t, unsigned int, DIMS, batch_size, stride_size, ALIGNED_VEC_LOAD_BYTES_8><<<\
+            catGrid, applyBlock, 0, stream.stream()>>>(\
+                data, catMetaData, outputParam, cat_dim, outputParam.tensorStride[cat_dim]);\
+      } else {\
+        CatArrayBatchedCopy_contig<scalar_t, unsigned int, DIMS, batch_size, stride_size><<<\
+            catGrid, applyBlock, 0, stream.stream()>>>(\
+                data, catMetaData, outputParam, cat_dim, outputParam.tensorStride[cat_dim]);\
+      }\
+    } else {\
+      CatArrayBatchedCopy<scalar_t, unsigned int, DIMS, batch_size, stride_size><<<\
+          catGrid, applyBlock, 0, stream.stream()>>>(\
+              data, catMetaData, outputParam, cat_dim, outputParam.tensorStride[cat_dim]);\
+    }\
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+#endif
     switch (nDimsLocal) {
       case 1:
         HANDLE_CASE(1);
@@ -563,6 +1020,17 @@ TORCH_IMPL_FUNC(cat_out_cuda)
   }
 
   auto materialized = tensors.materialize();
+
+  if (hasNonPowerOfTwoElementSize(result.scalar_type())) {
+    cat_as_bytes(materialized, dim, result);
+    return;
+  }
+
+#ifdef USE_ROCM
+  if (all_same_dtype && cat_last_dim_rows(result, materialized, dim)) {
+    return;
+  }
+#endif
 
   // We parallelize the copy if all 6 conditions pass:
   //

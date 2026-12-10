@@ -7,6 +7,7 @@ from the base.
 
 from __future__ import annotations
 
+import math
 from typing import Any, TYPE_CHECKING
 
 import torch
@@ -14,8 +15,19 @@ from torch._inductor.heuristics.registry import (
     CodegenConfigHeuristics,
     register_codegen_heuristic,
 )
-from torch._inductor.runtime.hints import ReductionHint, TRITON_MAX_BLOCK
-from torch._inductor.runtime.runtime_utils import next_power_of_2
+from torch._inductor.runtime.hints import (
+    AutotuneHint,
+    mix_order_reduction_max_num_stages,
+    ReductionHint,
+    TRITON_MAX_BLOCK,
+    TRITON_MAX_MIX_ORDER_XBLOCK,
+)
+from torch._inductor.runtime.runtime_utils import last_power_of_2, next_power_of_2
+from torch._inductor.runtime.tiling import (
+    get_max_block,
+    get_pointwise_prefixes,
+    get_z_prefixes,
+)
 from torch._inductor.utils import prefix_is_reduction
 from torch.utils._ordered_set import OrderedSet
 
@@ -76,7 +88,7 @@ def _match_target_block_product(
         dim, score = max(relative_scores.items(), key=lambda item: item[1])
 
         if (
-            block_sizes[dim] >= TRITON_MAX_BLOCK[dim.capitalize()]
+            block_sizes[dim] >= get_max_block(dim, TRITON_MAX_BLOCK)
             or block_sizes[dim] >= size_hints[dim]
         ):
             del relative_scores[dim]
@@ -126,6 +138,9 @@ def _adapt_config_for_tiling(
         register_intensive=register_intensive,
         waves_per_eu=waves_per_eu,
         warp_size=warp_size,
+        z=math.prod(block_sizes[p] for p in get_z_prefixes(block_sizes))
+        if "z0_" in block_sizes
+        else None,
     )
 
 
@@ -147,9 +162,14 @@ def _outer_config_opt(
     elif num_dynamic > 1:
         outer_r_block = max(min((rnumel // 64), 64), 8)
     elif num_dynamic == 1:
-        outer_r_block = (
-            1 if load_factor >= 3 else min(next_power_of_2(max(rnumel, 128) // 128), 8)
-        )
+        if load_factor >= 3 and inductor_meta.get("sm100_outer_reduction_r0_block_8"):
+            outer_r_block, num_warps = 8, 2
+        else:
+            outer_r_block = (
+                1
+                if load_factor >= 3
+                else min(next_power_of_2(max(rnumel, 128) // 128), 8)
+            )
     else:
         x_block = max(min(max_x_block, next_power_of_2(x // 4096)), x_block)
         if load_factor < 4 or rnumel <= 128:
@@ -175,6 +195,17 @@ def _outer_config_opt(
 # ------------------------------------------------------------------
 
 
+def _max_autotune_reduction_enabled(inductor_meta: dict[str, Any]) -> bool:
+    # Kernels whose inductor_meta predates max_autotune_reduction carry only
+    # max_autotune_pointwise, which used to cover reductions.
+    return bool(
+        inductor_meta.get("max_autotune")
+        or inductor_meta.get(
+            "max_autotune_reduction", inductor_meta.get("max_autotune_pointwise")
+        )
+    )
+
+
 @register_codegen_heuristic("reduction")
 class ReductionHeuristic(CodegenConfigHeuristics):
     """Default reduction autotuning configs (CUDA non-ROCm)."""
@@ -189,6 +220,7 @@ class ReductionHeuristic(CodegenConfigHeuristics):
     ) -> list[Config]:
         """Generate non-persistent reduction autotuning configs."""
         from torch._inductor.runtime.triton_heuristics import (
+            _enforce_native_matmul_config_min_xblock,
             get_total_reduction_numel,
             make_matmul_triton_config,
             triton_config_reduction,
@@ -199,9 +231,7 @@ class ReductionHeuristic(CodegenConfigHeuristics):
         reduction_hint = inductor_meta.get("reduction_hint")
         rnumel = get_total_reduction_numel(size_hints)
 
-        max_autotune_enabled = inductor_meta.get("max_autotune") or inductor_meta.get(
-            "max_autotune_pointwise"
-        )
+        max_autotune_enabled = _max_autotune_reduction_enabled(inductor_meta)
 
         register_intensive = False
         loads_and_red = inductor_meta.get("num_load", 0) + inductor_meta.get(
@@ -210,24 +240,32 @@ class ReductionHeuristic(CodegenConfigHeuristics):
 
         device_major = triton_meta["device"].major
         warp_size = triton_meta["device"].warp_size_or_default
-        MAX_R0_BLOCK = 1024 if device_major is not None and device_major >= 10 else 2048
+        # Kernels with per-row accumulators have room for larger reduction
+        # blocks than the contiguous default.
+        scalar_accumulators = AutotuneHint.SCALAR_ACCUMULATORS in inductor_meta.get(
+            "autotune_hints", ()
+        )
+        MAX_R0_BLOCK = self._max_r0_block(device_major)
         if size_hints["x"] >= 1024 and loads_and_red >= 10:
             MAX_R0_BLOCK = 1024
             register_intensive = True
 
         if triton_meta.get("native_matmul"):
             if len(size_hints) == 3:
-                return [
+                configs = [
                     make_matmul_triton_config(sizes, num_warps, num_stages)
                     for sizes, num_warps, num_stages in triton_native_mm_configs
                 ]
             elif len(size_hints) == 4:
-                return [
+                configs = [
                     make_matmul_triton_config(sizes, num_warps, num_stages)
                     for sizes, num_warps, num_stages in triton_native_bmm_configs
                 ]
             else:
                 raise NotImplementedError("native matmul only supports mm/bmm pattern")
+            return _enforce_native_matmul_config_min_xblock(
+                configs, inductor_meta.get("min_xblock")
+            )
 
         def make_config(
             x,
@@ -265,14 +303,19 @@ class ReductionHeuristic(CodegenConfigHeuristics):
                     warp_size=warp_size,
                 )
 
+        contiguous_rblock = (
+            4096 if scalar_accumulators and "y" in size_hints else MAX_R0_BLOCK
+        )
         contiguous_config = make_config(
             # Default XBLOCK=2 launches too few programs to fill
             # the device. Prefer XBLOCK=1 so the autotuner has a candidate
             # that can saturate all CUs.
-            1
-            if (torch.version.hip and size_hints.get("x", 0) <= 64)
-            else (2 if rnumel <= 2048 else 1),
-            min(rnumel, MAX_R0_BLOCK),
+            (
+                1
+                if (torch.version.hip and size_hints.get("x", 0) <= 64)
+                else (2 if rnumel <= 2048 else 1)
+            ),
+            min(rnumel, contiguous_rblock),
             register_intensive=register_intensive,
         )
 
@@ -313,6 +356,14 @@ class ReductionHeuristic(CodegenConfigHeuristics):
             register_intensive,
         )
 
+        scalar_acc_configs: list[Config] = []
+        if scalar_accumulators and "y" not in size_hints:
+            scalar_acc_configs = [
+                make_config(1, min(rnumel, 4096)),
+                make_config(1, min(rnumel, 8192), num_warps=4),
+                make_config(1, min(rnumel, 16384), num_warps=8),
+            ]
+
         configs: list[Config] = []
 
         if inductor_meta.get("add_persistent_rblock") and loads_and_red <= 8:
@@ -325,29 +376,81 @@ class ReductionHeuristic(CodegenConfigHeuristics):
             )
             configs.append(c)
 
+        # Complex R<=2048 reductions can lose occupancy to the ordinary
+        # XBLOCK=2/RBLOCK=1024 tile. Simpler deep reductions can reload
+        # substantially more data with RBLOCK=1024 than with a larger tile.
+        #
+        # Use the measured alternative as the default contiguous config.  Under
+        # max-autotune, retain the ordinary contiguous config and offer this as
+        # one additional candidate instead.
+        blackwell_inner = (
+            reduction_hint == ReductionHint.INNER
+            and triton_meta["device"].type == "cuda"
+            and torch.version.hip is None
+            and device_major is not None
+            and device_major >= 10
+            and size_hints["x"] >= 2048
+        )
+        blackwell_inner_config = None
+        if (
+            blackwell_inner
+            and register_intensive
+            and inductor_meta.get("num_reduction", 0) >= 4
+            and 1024 <= rnumel <= 2048
+        ):
+            blackwell_inner_config = make_config(
+                1,
+                min(rnumel, 512),
+                num_warps=4,
+                register_intensive=True,
+            )
+        elif (
+            blackwell_inner
+            and not register_intensive
+            and not scalar_accumulators
+            and loads_and_red <= 9
+            and rnumel >= 4096
+            and (inductor_meta.get("num_load", 0) >= 7 or rnumel >= 32768)
+        ):
+            blackwell_inner_config = make_config(1, 2048, num_warps=8)
+
+        if blackwell_inner_config is not None:
+            if max_autotune_enabled:
+                configs.append(blackwell_inner_config)
+            else:
+                contiguous_config = blackwell_inner_config
+
         # For 3d tiling, default to more autotuning initially
         if "y" in size_hints:
             pass
         elif max_autotune_enabled:
             pass
         elif reduction_hint == ReductionHint.INNER:
+            configs.extend(
+                self._get_inner_extra_configs(make_config, register_intensive)
+            )
+            inner_configs = scalar_acc_configs or [contiguous_config]
             if sm103_config is not None:
                 # Adding B300/GB300 config as autotuning option
-                return configs + [contiguous_config, sm103_config]
-            return configs + [contiguous_config]
+                inner_configs.append(sm103_config)
+            return configs + inner_configs
         elif reduction_hint == ReductionHint.OUTER:
             return configs + [outer_config]
         elif reduction_hint == ReductionHint.OUTER_TINY:
             return configs + [tiny_config]
 
-        result_configs = configs + [
-            contiguous_config,
-            outer_config,
-            tiny_config,
-            make_config(64, 64),
-            make_config(8, 512),
-            make_config(64, 4, num_warps=8),
-        ]
+        result_configs = (
+            configs
+            + [
+                contiguous_config,
+                outer_config,
+                tiny_config,
+                make_config(64, 64),
+                make_config(8, 512),
+                make_config(64, 4, num_warps=8),
+            ]
+            + scalar_acc_configs
+        )
 
         return self._finalize_configs(
             result_configs, make_config, size_hints, inductor_meta
@@ -369,6 +472,7 @@ class ReductionHeuristic(CodegenConfigHeuristics):
             triton_config_tiled_reduction,
             triton_native_persistent_bmm_configs,
             triton_native_persistent_mm_configs,
+            unique_configs,
         )
 
         inductor_meta = {} if inductor_meta is None else inductor_meta
@@ -392,6 +496,7 @@ class ReductionHeuristic(CodegenConfigHeuristics):
             from torch._inductor.runtime.hints import native_matmul_persistent_rblock
             from torch._inductor.runtime.triton_heuristics import (
                 _cap_native_matmul_configs,
+                _enforce_native_matmul_config_min_xblock,
             )
 
             native_matmul_rblock = inductor_meta.get("native_matmul_persistent_rblock")
@@ -403,19 +508,21 @@ class ReductionHeuristic(CodegenConfigHeuristics):
                     make_matmul_triton_config(sizes, num_warps, num_stages)
                     for sizes, num_warps, num_stages in triton_native_persistent_mm_configs
                 ]
-                return _cap_native_matmul_configs(configs, native_matmul_rblock)
             elif len(size_hints) == 4:
                 configs = [
                     make_matmul_triton_config(sizes, num_warps, num_stages)
                     for sizes, num_warps, num_stages in triton_native_persistent_bmm_configs
                 ]
-                return _cap_native_matmul_configs(configs, native_matmul_rblock)
             else:
                 raise NotImplementedError("native matmul only supports mm/bmm pattern")
+            configs = _cap_native_matmul_configs(configs, native_matmul_rblock)
+            return _enforce_native_matmul_config_min_xblock(
+                configs,
+                inductor_meta.get("min_xblock"),
+                r0_block=native_matmul_rblock,
+            )
 
-        max_autotune_enabled = inductor_meta.get("max_autotune") or inductor_meta.get(
-            "max_autotune_pointwise"
-        )
+        max_autotune_enabled = _max_autotune_reduction_enabled(inductor_meta)
 
         xblock_vals = self._persistent_xblock_vals()
 
@@ -436,13 +543,16 @@ class ReductionHeuristic(CodegenConfigHeuristics):
         else:
             configs = []
             tiling_scores = _get_tiling_scores(inductor_meta, size_hints)
-            x_y_scores = {dim: tiling_scores[dim] for dim in ("x", "y")}
+            pointwise_scores = {
+                dim: tiling_scores[dim]
+                for dim in reversed(get_pointwise_prefixes(size_hints))
+            }
             for target_block_size in xblock_vals:
                 if target_block_size * rnumel > MAX_PERSISTENT_BLOCK_NUMEL:
                     continue
 
                 block_sizes = _match_target_block_product(
-                    size_hints, x_y_scores, target_block_size
+                    size_hints, pointwise_scores, target_block_size
                 )
                 configs.append(
                     triton_config_tiled_reduction(
@@ -451,6 +561,9 @@ class ReductionHeuristic(CodegenConfigHeuristics):
                         block_sizes["y"],
                         rnumel,
                         warp_size=warp_size,
+                        z=math.prod(block_sizes[p] for p in get_z_prefixes(block_sizes))
+                        if "z0_" in block_sizes
+                        else None,
                     )
                 )
 
@@ -463,32 +576,90 @@ class ReductionHeuristic(CodegenConfigHeuristics):
             )
         ]
 
+        # On huge grids, offer one body-specific alternative to avoid expensive
+        # cross-warp reductions or to pack several simple rows per CTA. Keep
+        # this max-autotune-only because similarly sized bodies can disagree.
+        blackwell_huge_x_inner = (
+            max_autotune_enabled
+            and reduction_hint == ReductionHint.INNER
+            and triton_meta["device"].type == "cuda"
+            and torch.version.hip is None
+            and triton_meta["device"].major is not None
+            and triton_meta["device"].major >= 10
+            and xnumel >= 262144
+            and rnumel == 128
+        )
+        if blackwell_huge_x_inner:
+            num_load = inductor_meta.get("num_load", 0)
+            num_store = inductor_meta.get("num_store", 0)
+            num_reduction = inductor_meta.get("num_reduction", 0)
+            if num_reduction >= 8 and num_store >= 12:
+                configs.append(
+                    triton_config_reduction(
+                        size_hints,
+                        1,
+                        rnumel,
+                        register_intensive=True,
+                        num_warps=1,
+                        min_num_warps=1,
+                        reduction_hint=reduction_hint,
+                        warp_size=warp_size,
+                    )
+                )
+            elif num_reduction == 1 and num_store <= 2 and num_load >= 13:
+                configs.append(
+                    triton_config_reduction(
+                        size_hints,
+                        4,
+                        rnumel,
+                        register_intensive=True,
+                        num_warps=8,
+                        reduction_hint=reduction_hint,
+                        warp_size=warp_size,
+                    )
+                )
+            elif num_reduction == 2 and num_store <= 2 and num_load <= 2:
+                configs.append(
+                    triton_config_reduction(
+                        size_hints,
+                        8,
+                        rnumel,
+                        register_intensive=True,
+                        num_warps=4,
+                        reduction_hint=reduction_hint,
+                        warp_size=warp_size,
+                    )
+                )
+
+        max_autotune_configs = list(configs)
+
         # Defer to more autotuning for 3d tiling
         if "y" in size_hints:
             pass
-        elif not max_autotune_enabled:
-            if reduction_hint == ReductionHint.INNER and rnumel >= 256:
-                if (
-                    rnumel > 1024
-                    or xnumel // 8 < 128
-                    or inductor_meta.get("RSPLIT_SIZE")
-                ):
-                    configs = configs[:1]
-                else:
-                    configs = self._persistent_inner_config(
-                        size_hints,
-                        rnumel,
-                        xnumel,
-                        inductor_meta,
-                        reduction_hint,
-                        warp_size,
-                    )
-            elif reduction_hint == ReductionHint.OUTER:
-                configs = configs[-1:]
-            elif reduction_hint == ReductionHint.OUTER_TINY:
-                configs = tiny_configs
-        else:
-            configs = self._persistent_max_autotune_extras(configs, tiny_configs)
+        elif reduction_hint == ReductionHint.INNER and rnumel >= 256:
+            if rnumel > 1024 or xnumel // 8 < 128 or inductor_meta.get("RSPLIT_SIZE"):
+                configs = configs[:1]
+            else:
+                configs = self._persistent_inner_config(
+                    size_hints,
+                    rnumel,
+                    xnumel,
+                    inductor_meta,
+                    reduction_hint,
+                    warp_size,
+                )
+        elif reduction_hint == ReductionHint.OUTER:
+            configs = configs[-1:]
+        elif reduction_hint == ReductionHint.OUTER_TINY:
+            configs = tiny_configs
+
+        if max_autotune_enabled and "y" not in size_hints:
+            configs = unique_configs(
+                configs
+                + self._persistent_max_autotune_extras(
+                    max_autotune_configs, tiny_configs
+                )
+            )
 
         for c in configs:
             for p in size_hints:
@@ -500,6 +671,11 @@ class ReductionHeuristic(CodegenConfigHeuristics):
     # ------------------------------------------------------------------
     # Hook methods for device-specific overrides
     # ------------------------------------------------------------------
+
+    def _max_r0_block(self, device_major: int | None) -> int:
+        """Architecture cap on R0_BLOCK, before workload-specific limits."""
+        # SM100+ (B200/GB200) needs the smaller cap.
+        return 1024 if device_major is not None and device_major >= 10 else 2048
 
     def _get_outer_config(
         self,
@@ -523,6 +699,10 @@ class ReductionHeuristic(CodegenConfigHeuristics):
     def _finalize_configs(self, configs, make_config, size_hints, inductor_meta):
         """Post-process non-persistent configs."""
         return configs
+
+    def _get_inner_extra_configs(self, make_config, register_intensive):
+        """Extra candidate configs to try for the INNER reduction hint."""
+        return []
 
     def _persistent_xblock_vals(self) -> list[int]:
         """XBLOCK values for persistent reduction."""
@@ -568,7 +748,6 @@ class ReductionHeuristic(CodegenConfigHeuristics):
     ) -> list[Config]:
         """Generate configs for cooperative reduction (RSPLIT)."""
         from torch._inductor.runtime.hints import TRITON_MAX_RSPLIT
-        from torch._inductor.runtime.runtime_utils import last_power_of_2
 
         # Cooperative reductions currently only support a single reduction dimension.
         if len(size_hints) != 2:
@@ -608,9 +787,7 @@ class ReductionHeuristic(CodegenConfigHeuristics):
 
         from torch._inductor.runtime.triton_heuristics import unique_configs
 
-        max_autotune_enabled = inductor_meta.get("max_autotune") or inductor_meta.get(
-            "max_autotune_pointwise"
-        )
+        max_autotune_enabled = _max_autotune_reduction_enabled(inductor_meta)
 
         rsplit_size = inductor_meta.get("RSPLIT_SIZE")
         if not rsplit_size:
@@ -627,7 +804,19 @@ class ReductionHeuristic(CodegenConfigHeuristics):
             required_x_block = max(
                 required_x_block, tma_min_block_sizes.get("XBLOCK", 1)
             )
-        x_block = min(max(rsplit_size // 32, min_x_block, required_x_block), 16)
+        x_block = last_power_of_2(
+            min(
+                max(rsplit_size // 32, min_x_block, required_x_block),
+                TRITON_MAX_MIX_ORDER_XBLOCK,
+            )
+        )
+        while rsplit_size % x_block != 0:
+            x_block //= 2
+        if x_block < required_x_block:
+            raise ValueError(
+                f"RSPLIT_SIZE={rsplit_size} is incompatible with the required "
+                f"XBLOCK={required_x_block}"
+            )
 
         new_configs: list[Config] = []
         for c in configs:
@@ -636,16 +825,11 @@ class ReductionHeuristic(CodegenConfigHeuristics):
 
             num_iters = rsplit_size // x_block
 
-            if inductor_meta.get("mix_order_reduction_allow_multi_stages", True):
-                MAX_NUM_STAGES = 2 if rnumel_hint > 8192 else 3
-            else:
-                MAX_NUM_STAGES = 1
-            # Triton's tl.range pipeliner cannot predicate the ttng.tensormap_create
-            # emitted by device-side descriptors.
-            if inductor_meta.get("uses_device_tma"):
-                MAX_NUM_STAGES = 1
+            max_num_stages = mix_order_reduction_max_num_stages(
+                rnumel_hint, inductor_meta
+            )
             c.kwargs["NUM_STAGES"] = min(  # type: ignore[union-attr]
-                max(num_iters // 4, 1), MAX_NUM_STAGES
+                max(num_iters // 4, 1), max_num_stages
             )
 
             if rnumel_hint <= 1024:
@@ -664,6 +848,22 @@ class ReductionHeuristic(CodegenConfigHeuristics):
                 if max_autotune_enabled and c.num_warps < max_warps_limit:  # type: ignore[union-attr]
                     newc = copy.deepcopy(c)
                     newc.num_warps *= 2  # type: ignore[union-attr]
+                    new_configs.append(newc)
+        if inductor_meta.get("mix_order_row_groups") and new_configs:
+            # Row-group kernels with narrow rows also try unpipelined 2-warp configs of
+            # 8 or 16 rows, even without max_autotune, as no single config won on all
+            # such shapes. Larger tiles rarely won and could spill.
+            max_tile_elements = 2048
+            for row_block in (8, 16):
+                if (
+                    row_block <= TRITON_MAX_MIX_ORDER_XBLOCK
+                    and rsplit_size % row_block == 0
+                    and row_block * rnumel_hint <= max_tile_elements
+                ):
+                    newc = copy.deepcopy(new_configs[0])
+                    newc.kwargs["XBLOCK"] = row_block  # type: ignore[union-attr]
+                    newc.kwargs["NUM_STAGES"] = 1  # type: ignore[union-attr]
+                    newc.num_warps = 2  # type: ignore[union-attr]
                     new_configs.append(newc)
         return unique_configs(new_configs)
 
@@ -699,7 +899,11 @@ class ReductionHeuristic(CodegenConfigHeuristics):
 
 @register_codegen_heuristic("reduction", "hip", register=torch.version.hip is not None)
 class ROCmReductionHeuristic(ReductionHeuristic):
-    """Reduction configs for ROCm/HIP devices."""
+    """Reduction configs for ROCm/HIP devices (wave64, MI300-class CUs)."""
+
+    def _max_r0_block(self, device_major: int | None) -> int:
+        # gfx major is not an NVIDIA SM version, so keep the default cap.
+        return 2048
 
     def _get_outer_config(
         self,
@@ -710,8 +914,34 @@ class ROCmReductionHeuristic(ReductionHeuristic):
         num_dynamic,
         register_intensive,
     ):
-        # HIP uses simple outer config (no outer_config_opt)
-        return make_config(64, 8, register_intensive=register_intensive)
+        # Column reductions are bandwidth bound. Shrink XBLOCK until the grid has at
+        # least one program per CU.
+        x = size_hints["x"]
+        num_load = max(inductor_meta.get("num_load", 1), 1)
+        if num_load == 1 and 64 * 64 <= x < 1024 * 1024:
+            # Mid-size x: fewer than 2048 programs at 512 wide is too few waves to
+            # hide latency, so keep the default tile.
+            return make_config(64, 8, register_intensive=register_intensive)
+        if num_load == 1:
+            # Wide x tile with RBLOCK=8: stays fast when the runtime number of rows
+            # per split is small (a tall RBLOCK would be mostly masked).
+            x_block = 512
+            while x_block > 1 and (x + x_block - 1) // x_block < 256:
+                x_block //= 2
+            r_block = max(min(4096 // x_block, next_power_of_2(rnumel), 2048), 8)
+            num_warps = 2 if x_block >= 256 else 8
+        else:
+            # Multi-load: scale the tile down with the number of loads to keep VGPR
+            # pressure in check (never below the old 64x8 tile).
+            tile = max(4096 // next_power_of_2(num_load), 512)
+            x_block = 64
+            while x_block > 1 and (x + x_block - 1) // x_block < 256:
+                x_block //= 2
+            r_block = max(min(tile // x_block, next_power_of_2(rnumel), 2048), 8)
+            num_warps = max(tile // 512, 4)
+        return make_config(
+            x_block, r_block, num_warps=num_warps, register_intensive=register_intensive
+        )
 
     def _finalize_configs(self, configs, make_config, size_hints, inductor_meta):
         hip_configs = [
@@ -732,6 +962,41 @@ class ROCmReductionHeuristic(ReductionHeuristic):
     def _persistent_xblock_vals(self) -> list[int]:
         return [1, 4, 8, 16, 32, 64, 128, 256]
 
+    def _persistent_inner_config(
+        self,
+        size_hints,
+        rnumel,
+        xnumel,
+        inductor_meta,
+        reduction_hint,
+        warp_size: int = 32,
+    ) -> list[Config]:
+        configs = super()._persistent_inner_config(
+            size_hints, rnumel, xnumel, inductor_meta, reduction_hint, warp_size
+        )
+        if inductor_meta.get("num_load", 0) >= 8:
+            from torch._inductor.runtime.triton_heuristics import (
+                triton_config_reduction,
+            )
+
+            # Rows that read many inputs (e.g. a LayerNorm backward fused with the
+            # sum of several matmul outputs) can run out of VGPRs at XBLOCK>1 with
+            # one wave64 warp. Whether one row per program with two warps is faster
+            # depends on the kernel, so autotune it against the default.
+            configs.append(
+                triton_config_reduction(
+                    size_hints,
+                    1,
+                    rnumel,
+                    register_intensive=True,
+                    num_warps=2,
+                    min_num_warps=1,
+                    reduction_hint=reduction_hint,
+                    warp_size=warp_size,
+                )
+            )
+        return configs
+
     def _persistent_max_autotune_extras(self, configs, tiny_configs):
         for conf in tiny_configs:
             if conf not in configs:
@@ -750,6 +1015,12 @@ class ROCmReductionHeuristic(ReductionHeuristic):
 @register_codegen_heuristic("reduction", "xpu", register=torch.xpu._is_compiled())
 class XPUReductionHeuristic(ReductionHeuristic):
     """Reduction configs for XPU devices."""
+
+    def _get_inner_extra_configs(self, make_config, register_intensive):
+        # We see performance regression on xpu in some models because the
+        # default INNER config lacks a high-num_warps candidate. Add one back
+        # for XPU to recover the regressed performance.
+        return [make_config(64, 64, num_warps=16)]
 
     def _persistent_inner_config(
         self,

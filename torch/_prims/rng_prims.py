@@ -26,15 +26,13 @@ def throw_on_non_cuda(device):
 
 def register_rng_prim(name, schema, impl_aten, impl_meta, doc, tags=None):
     rngprim_def = torch.library.custom_op(
-        "rngprims::" + name, impl_aten, mutates_args=(), schema=schema
+        "rngprims::" + name, impl_aten, mutates_args=(), schema=schema, tags=tags
     )
 
     rngprim_def.register_fake(impl_meta)
 
     prim_packet = getattr(torch._ops.ops.rngprims, name)
     prim = prim_packet.default
-    if tags:
-        prim._tags = tags
 
     for p in (prim_packet, prim):
         p.__doc__ = doc
@@ -201,7 +199,8 @@ def register_run_and_save_rng_state_op():
 
     @run_and_save_rng_state.py_impl(ProxyTorchDispatchMode)
     def impl_proxy_dispatch_mode(mode, op, *args, **kwargs):
-        out = impl_backend_select(op, *args, **kwargs)
+        with disable_proxy_modes_tracing():
+            out = run_and_save_rng_state(op, *args, **kwargs)
         proxy_args = pytree.tree_map(mode.tracer.unwrap_proxy, (op, *args))
         proxy_kwargs = pytree.tree_map(mode.tracer.unwrap_proxy, kwargs)
         out_proxy = mode.tracer.create_proxy(
@@ -406,8 +405,8 @@ def register_graphsafe_rng_dispatch(dispatch_key: "DispatchKey") -> None:
     graphsafe_run_with_rng_state.py_impl(dispatch_key)(_impl_graphsafe_rng)
 
 
-# Register CUDA as a graphsafe RNG device by default
 register_graphsafe_rng_dispatch(DispatchKey.CUDA)
+register_graphsafe_rng_dispatch(DispatchKey.XPU)
 
 
 # Late-bind CustomClassBaseMeta as Generator's metaclass. This is done here

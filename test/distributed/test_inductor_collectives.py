@@ -1,6 +1,7 @@
 # Owner(s): ["module: dynamo"]
 import datetime
 import functools
+import time
 import unittest
 from collections import Counter
 from unittest import mock
@@ -24,16 +25,26 @@ from torch._inductor.comms import (
     ReorderInfo,
     sink_waits_iterative,
 )
-from torch._inductor.compile_fx import compile_fx as inductor_compile_fx
+from torch._inductor.compile_fx import (
+    compile_fx as inductor_compile_fx,
+    compile_fx_inner,
+)
 from torch._inductor.dependencies import WeakDep
 from torch._inductor.fx_passes.bucketing import (
+    _ALL_DTYPES,
+    _compute_foreach_groups,
     _insert_fn_trace_before_node,
+    _match_dim0_padded_cat,
+    _pre_bucket_all_gather,
+    _pre_bucket_reduce_scatter,
     _trace as bucketing_trace,
+    _unpack_bucketed_all_gather_output,
     all_gather_merge_fn_to_trace_custom_ops,
     is_all_gather_into_tensor,
     is_all_reduce_tensor,
     is_all_to_all_tensor,
     is_reduce_scatter_tensor,
+    merge_reduce_scatter_bucket,
     reduce_scatter_merge_fn_to_trace_custom_ops,
 )
 from torch._inductor.memory import SNodeMemory
@@ -46,9 +57,10 @@ from torch._inductor.scheduler import (
 from torch._inductor.utils import fresh_inductor_cache, run_and_get_triton_code
 from torch._subclasses import FakeTensorMode
 from torch.distributed.distributed_c10d import GroupMember
+from torch.distributed.tensor.placement_types import Shard
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
-from torch.testing._internal.common_cuda import SM80OrLater
+from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_BF16
 from torch.testing._internal.common_distributed import (
     _dynamo_dist_per_rank_init,
     DynamoDistributedMultiProcTestCase,
@@ -67,6 +79,10 @@ from torch.testing._internal.common_utils import (
 )
 from torch.testing._internal.inductor_utils import HAS_GPU
 from torch.utils._python_dispatch import TorchDispatchMode
+
+
+device_type = acc.type if (acc := torch.accelerator.current_accelerator()) else "cpu"
+backend = c10d.get_default_backend_for_device(device_type)
 
 
 # Opaque custom op so torch.compile traces the coalescing manager into the graph
@@ -141,25 +157,245 @@ class TestBucketingTrace(torch._dynamo.test_case.TestCase):
         ]
         self.assertTrue(any("u0" in shape for shape in symbolic_shapes))
         self.assertTrue(any("16*((u0//2))" in shape for shape in symbolic_shapes))
+        self.assertFalse(
+            any(
+                node.target == torch.ops.aten.split_with_sizes_copy.out
+                for node in gm.graph.nodes
+            )
+        )
 
-    def test_all_gather_bucket_trace_requires_unbacked_chunk_hint(self):
+    def test_all_gather_bucket_trace_uses_fused_unpack_for_static_shapes(self):
+        fake_mode = FakeTensorMode(allow_non_fake_inputs=True)
+        with fake_mode:
+            x = torch.empty(3, 4)
+            y = torch.empty(5, 2)
+
+        gm = bucketing_trace(
+            lambda a, b: all_gather_merge_fn_to_trace_custom_ops(
+                [a, b],
+                "0",
+                2,
+                torch.float32,
+                [torch.float32, torch.float32],
+                0,
+            ),
+            (x, y),
+        )
+
+        targets = [node.target for node in gm.graph.nodes]
+        self.assertEqual(
+            targets.count(torch.ops.aten.split_with_sizes_copy.out),
+            1,
+        )
+        self.assertNotIn(torch.ops.aten.split_with_sizes.default, targets)
+
+    def test_all_gather_singleton_bucket_does_not_copy_unpack(self):
+        fake_mode = FakeTensorMode(allow_non_fake_inputs=True)
+        with fake_mode:
+            x = torch.empty(3, 4)
+
+        gm = bucketing_trace(
+            lambda value: all_gather_merge_fn_to_trace_custom_ops(
+                [value],
+                "0",
+                2,
+                torch.float32,
+                [torch.float32],
+                0,
+            ),
+            (x,),
+        )
+
+        self.assertFalse(
+            any(
+                node.target == torch.ops.aten.split_with_sizes_copy.out
+                for node in gm.graph.nodes
+            )
+        )
+
+    def test_all_gather_group_size_one_does_not_copy_unpack(self):
+        fake_mode = FakeTensorMode(allow_non_fake_inputs=True)
+        with fake_mode:
+            x = torch.empty(3, 4)
+            y = torch.empty(5, 2)
+
+        gm = bucketing_trace(
+            lambda a, b: all_gather_merge_fn_to_trace_custom_ops(
+                [a, b],
+                "0",
+                1,
+                torch.float32,
+                [torch.float32, torch.float32],
+                0,
+            ),
+            (x, y),
+        )
+
+        self.assertFalse(
+            any(
+                node.target == torch.ops.aten.split_with_sizes_copy.out
+                for node in gm.graph.nodes
+            )
+        )
+
+    @unittest.skipUnless(HAS_GPU, "Accelerator required")
+    def test_fused_all_gather_unpack_handles_mixed_dtypes(self):
+        group_size = 2
+        expected_bfloat16 = torch.arange(
+            6,
+            device=device_type,
+            dtype=torch.bfloat16,
+        ).reshape(group_size, 3)
+        expected_float32 = torch.arange(
+            8,
+            device=device_type,
+            dtype=torch.float32,
+        ).reshape(group_size, 4)
+        expected_empty = torch.empty(
+            group_size,
+            0,
+            device=device_type,
+            dtype=torch.bfloat16,
+        )
+        rank_major_bytes = torch.cat(
+            [
+                torch.cat(
+                    [
+                        expected_bfloat16[rank].view(torch.uint8),
+                        expected_float32[rank].view(torch.uint8),
+                        expected_empty[rank].view(torch.uint8),
+                    ]
+                )
+                for rank in range(group_size)
+            ]
+        )
+
+        unpack = functools.partial(
+            _unpack_bucketed_all_gather_output,
+            ins_sizes=[torch.Size((3,)), torch.Size((2, 2)), torch.Size((0,))],
+            ins_split_sizes=[6, 16, 0],
+            out_dtypes=[torch.bfloat16, torch.float32, torch.bfloat16],
+            group_size=group_size,
+            bucket_dtype=torch.uint8,
+        )
+        gm = make_fx(unpack)(rank_major_bytes)
+        compiled = compile_fx_inner(gm, [rank_major_bytes])
+
+        FileCheck().check_count(
+            "torch.ops.aten.split_with_sizes_copy.out(", count=1, exactly=True
+        ).run(compiled.source_code)
+        actual = compiled([rank_major_bytes])
+
+        self.assertEqual(actual[0], expected_bfloat16.flatten())
+        self.assertEqual(actual[1], expected_float32.reshape(4, 2))
+        self.assertEqual(actual[2].numel(), 0)
+        self.assertTrue(all(output.is_contiguous() for output in actual))
+
+    @unittest.skipUnless(HAS_GPU, "Accelerator required")
+    def test_all_gather_unpack_handles_all_empty_outputs(self):
+        actual = _unpack_bucketed_all_gather_output(
+            torch.empty(2, 0, device=device_type, dtype=torch.uint8),
+            [torch.Size((0,)), torch.Size((0, 3))],
+            [0, 0],
+            [torch.float32, torch.bfloat16],
+            2,
+            torch.uint8,
+        )
+
+        self.assertEqual(actual[0].shape, (0,))
+        self.assertEqual(actual[1].shape, (0, 3))
+        self.assertTrue(all(output.is_contiguous() for output in actual))
+
+    def test_all_gather_bucket_trace_accepts_unhinted_unbacked_chunk_numel(self):
         x, y = self._make_hinted_unbacked_chunked_fake_inputs()
 
-        with self.assertRaisesRegex(
-            RuntimeError,
-            "Collective bucketing requires hinted symbolic sizes",
-        ):
-            bucketing_trace(
-                lambda a, b: all_gather_merge_fn_to_trace_custom_ops(
-                    [a, b],
-                    "0",
-                    2,
-                    torch.float32,
-                    [torch.float32, torch.float32],
-                    0,
-                ),
-                (x, y),
+        gm = bucketing_trace(
+            lambda a, b: all_gather_merge_fn_to_trace_custom_ops(
+                [a, b],
+                "0",
+                2,
+                torch.float32,
+                [torch.float32, torch.float32],
+                0,
+            ),
+            (x, y),
+        )
+
+        FileCheck().check("sym_numel").check("_pre_bucket_all_gather").run(gm.code)
+        symbolic_shapes = [
+            str(node.meta["val"].shape)
+            for node in gm.graph.nodes
+            if "val" in node.meta and isinstance(node.meta["val"], torch.Tensor)
+        ]
+        self.assertTrue(any("u0" in shape for shape in symbolic_shapes))
+        self.assertFalse(
+            any(
+                node.target == torch.ops.aten.split_with_sizes_copy.out
+                for node in gm.graph.nodes
             )
+        )
+
+    def test_all_gather_foreach_groups_ignore_tensor_shape(self):
+        inputs = [torch.empty(3), torch.empty(2, 4), torch.empty(0)]
+
+        self.assertIsNone(
+            _compute_foreach_groups(inputs, [torch.float32] * len(inputs))
+        )
+
+    def test_all_gather_foreach_groups_preserve_dtype_pairs(self):
+        inputs = [
+            torch.empty(3, dtype=torch.bfloat16),
+            torch.empty(4, dtype=torch.bfloat16),
+            torch.empty(5, dtype=torch.float32),
+            torch.empty(6, dtype=torch.bfloat16),
+        ]
+
+        self.assertEqual(
+            _compute_foreach_groups(
+                inputs,
+                [
+                    torch.bfloat16,
+                    torch.float32,
+                    torch.float32,
+                    torch.bfloat16,
+                ],
+            ),
+            [0, 3, -1, 1, -1, 2],
+        )
+
+    def test_all_gather_foreach_groups_isolate_noncontiguous_inputs(self):
+        inputs = [
+            torch.empty(3),
+            torch.empty(8)[::2],
+            torch.empty(5),
+        ]
+
+        self.assertEqual(
+            _compute_foreach_groups(inputs, [torch.float32] * len(inputs)),
+            [0, 2, -1, 1],
+        )
+
+    @unittest.skipUnless(HAS_GPU, "Accelerator required")
+    def test_pre_bucket_all_gather_foreach_handles_different_lengths(self):
+        inputs = [
+            torch.arange(3, device=device_type, dtype=torch.bfloat16),
+            torch.arange(8, device=device_type, dtype=torch.bfloat16).reshape(2, 4).T,
+            torch.empty(0, device=device_type, dtype=torch.bfloat16),
+            torch.arange(5, device=device_type, dtype=torch.bfloat16),
+        ]
+        out_dtypes = [torch.bfloat16] * len(inputs)
+
+        actual = _pre_bucket_all_gather(
+            inputs,
+            1,
+            torch.bfloat16,
+            [_ALL_DTYPES.index(dtype) for dtype in out_dtypes],
+            0,
+            _compute_foreach_groups(inputs, out_dtypes),
+        )
+
+        expected = torch.cat([value.reshape(-1) for value in inputs])
+        self.assertEqual(actual, expected)
 
     def test_reduce_scatter_bucket_trace_preserves_hinted_unbacked_chunk_shapes(self):
         x, y = self._make_hinted_unbacked_chunked_fake_inputs(hint=8)
@@ -171,7 +407,7 @@ class TestBucketingTrace(torch._dynamo.test_case.TestCase):
                 2,
                 "sum",
                 torch.float32,
-                torch.device("cuda"),
+                torch.device(device_type),
             ),
             (x, y),
         )
@@ -184,6 +420,257 @@ class TestBucketingTrace(torch._dynamo.test_case.TestCase):
         ]
         self.assertTrue(any("u0" in shape for shape in symbolic_shapes))
         self.assertTrue(any("(u0//4)" in shape for shape in symbolic_shapes))
+
+    def test_pre_bucket_reduce_scatter_chunk_cat_handles_uneven_and_empty(self):
+        group_size = 4
+        inputs = [
+            torch.arange(20, dtype=torch.float32).reshape(5, 4),
+            torch.arange(12, dtype=torch.float32).reshape(6, 2),
+            torch.empty(0, 3),
+        ]
+
+        rank_chunks = []
+        for rank in range(group_size):
+            chunks = []
+            for value in inputs:
+                if value.numel() == 0:
+                    continue
+                chunk_size = (value.shape[0] + group_size - 1) // group_size
+                chunk = value.narrow(
+                    0,
+                    min(rank * chunk_size, value.shape[0]),
+                    max(
+                        0,
+                        min(chunk_size, value.shape[0] - rank * chunk_size),
+                    ),
+                ).flatten()
+                chunks.append(
+                    torch.nn.functional.pad(
+                        chunk,
+                        (0, chunk_size * value[0].numel() - chunk.numel()),
+                    )
+                )
+            rank_chunks.append(torch.cat(chunks))
+        expected = torch.cat(rank_chunks)
+
+        actual = _pre_bucket_reduce_scatter(
+            inputs,
+            group_size,
+            list(range(len(inputs))),
+        )
+
+        self.assertEqual(actual, expected)
+        packed_second_input = torch.nn.functional.pad(inputs[1], (0, 0, 0, 2))
+        self.assertEqual(
+            _pre_bucket_reduce_scatter(
+                [inputs[0], packed_second_input, inputs[2]],
+                group_size,
+                [0],
+            ),
+            expected,
+        )
+        self.assertEqual(
+            _pre_bucket_reduce_scatter(
+                [torch.empty(0, 3), torch.empty(4, 0)],
+                group_size,
+                [0, 1],
+            ).numel(),
+            0,
+        )
+
+    def test_pre_bucket_reduce_scatter_preserves_packed_symbolic_numel(self):
+        fake_mode = FakeTensorMode(
+            allow_non_fake_inputs=True,
+            shape_env=ShapeEnv(),
+        )
+        with fake_mode:
+            symbolic_size = fake_mode.shape_env.create_unbacked_symint()
+            logical_input = torch.empty(5, 4)
+            packed_input = torch.empty(symbolic_size, 3)
+            output = _pre_bucket_reduce_scatter(
+                [logical_input, packed_input],
+                2,
+                [0],
+            )
+
+        self.assertEqual(
+            output.shape[0].node.expr,
+            24 + 3 * symbolic_size.node.expr,
+        )
+
+    def test_match_dim0_padded_cat(self):
+        def padded_input(value):
+            chunks, _ = Shard(0)._split_tensor(
+                value,
+                4,
+                with_padding=True,
+                contiguous=True,
+            )
+            return torch.cat(chunks, dim=-2)
+
+        def add_reduce_scatter_consumer(gm, cat):
+            output = next(node for node in gm.graph.nodes if node.op == "output")
+            with gm.graph.inserting_before(output):
+                reduce_scatter = gm.graph.call_function(
+                    torch.ops._c10d_functional.reduce_scatter_tensor.default,
+                    args=(cat, "sum", 4, "0"),
+                )
+            output.args = (reduce_scatter,)
+            return reduce_scatter
+
+        gm = make_fx(padded_input)(torch.empty(5, 4, device="meta"))
+        cat = next(
+            node for node in gm.graph.nodes if node.target == torch.ops.aten.cat.default
+        )
+        reduce_scatter = add_reduce_scatter_consumer(gm, cat)
+
+        match = _match_dim0_padded_cat(cat, 4)
+
+        self.assertIsNotNone(match)
+        src, packing_nodes = match
+        self.assertEqual(src.op, "placeholder")
+        self.assertIn(cat, packing_nodes)
+
+        split = next(
+            node
+            for node in gm.graph.nodes
+            if node.target == torch.ops.aten.split.Tensor
+        )
+        split.args = (*split.args, -2)
+        self.assertIsNotNone(_match_dim0_padded_cat(cat, 4))
+
+        cat.args = (cat.args[0], -4)
+        self.assertIsNone(_match_dim0_padded_cat(cat, 4))
+        cat.args = (cat.args[0], -2)
+
+        pad = next(
+            node
+            for node in gm.graph.nodes
+            if node.target == torch.ops.aten.constant_pad_nd.default
+        )
+        original_args = pad.args
+        original_kwargs = pad.kwargs
+        pad.args = pad.args[:2]
+        pad.kwargs = {"value": 1}
+        self.assertIsNone(_match_dim0_padded_cat(cat, 4))
+        pad.args = original_args
+        pad.kwargs = original_kwargs
+
+        with gm.graph.inserting_before(reduce_scatter):
+            source_fanout = gm.graph.call_function(
+                torch.ops.aten.neg.default,
+                args=(src,),
+            )
+        self.assertIsNone(_match_dim0_padded_cat(cat, 4))
+        gm.graph.erase_node(source_fanout)
+
+        with gm.graph.inserting_before(reduce_scatter):
+            cat_fanout = gm.graph.call_function(
+                torch.ops.aten.neg.default,
+                args=(cat,),
+            )
+        self.assertIsNone(_match_dim0_padded_cat(cat, 4))
+        gm.graph.erase_node(cat_fanout)
+
+        cat_inputs = list(cat.args[0])
+        cat_inputs[0], cat_inputs[1] = cat_inputs[1], cat_inputs[0]
+        cat.args = (cat_inputs,)
+        self.assertIsNone(_match_dim0_padded_cat(cat, 4))
+
+    def test_match_dim0_padded_cat_rejects_symbolic_shapes(self):
+        def padded_input(value):
+            chunks, _ = Shard(0)._split_tensor(
+                value,
+                4,
+                with_padding=True,
+                contiguous=True,
+            )
+            return torch.cat(chunks, dim=0)
+
+        fake_mode = FakeTensorMode(
+            allow_non_fake_inputs=True,
+            shape_env=ShapeEnv(),
+        )
+        with fake_mode:
+            symbolic_size = fake_mode.shape_env.create_unbacked_symint()
+            value = torch.empty(symbolic_size, 4)
+
+        gm = make_fx(padded_input)(value)
+        cat = next(
+            node
+            for node in reversed(tuple(gm.graph.nodes))
+            if node.target == torch.ops.aten.cat.default
+        )
+
+        self.assertIsNone(_match_dim0_padded_cat(cat, 4))
+
+    def test_reduce_scatter_bucket_fuses_dim0_padded_cat(self):
+        def padded_input(value):
+            chunks, _ = Shard(0)._split_tensor(
+                value,
+                4,
+                with_padding=True,
+                contiguous=True,
+            )
+            return torch.cat(chunks, dim=0)
+
+        fake_mode = FakeTensorMode(allow_non_fake_inputs=True)
+        with fake_mode:
+            x = torch.empty(5, 4)
+            y = torch.empty(7, 2)
+            z = torch.empty(8, 3)
+        gm = make_fx(lambda x, y, z: (padded_input(x), padded_input(y), z))(x, y, z)
+        graph = gm.graph
+        output = next(node for node in graph.nodes if node.op == "output")
+        packed_inputs = output.args[0]
+        waits = []
+        reduce_scatters = []
+        with graph.inserting_before(output):
+            for packed_input in packed_inputs:
+                reduce_scatter = graph.call_function(
+                    torch.ops._c10d_functional.reduce_scatter_tensor.default,
+                    args=(packed_input, "sum", 4, "0"),
+                )
+                output_shape = (packed_input.meta["val"].shape[0] // 4,) + tuple(
+                    packed_input.meta["val"].shape[1:]
+                )
+                reduce_scatter.meta["val"] = packed_input.meta["val"].new_empty(
+                    output_shape
+                )
+                wait = graph.call_function(
+                    torch.ops._c10d_functional.wait_tensor.default,
+                    args=(reduce_scatter,),
+                )
+                wait.meta["val"] = reduce_scatter.meta["val"]
+                reduce_scatters.append(reduce_scatter)
+                waits.append(wait)
+        output.args = (tuple(waits),)
+
+        _, replacements = merge_reduce_scatter_bucket(
+            graph,
+            reduce_scatters,
+            mode="custom_ops",
+        )
+        graph.lint()
+
+        pre_bucket = next(
+            node
+            for node in graph.nodes
+            if node.target == torch.ops.bucketing._pre_bucket_reduce_scatter.default
+        )
+        self.assertEqual(
+            [node.op for node in pre_bucket.args[0]],
+            ["placeholder", "placeholder", "placeholder"],
+        )
+        targets = {node.target for node in graph.nodes}
+        self.assertNotIn(torch.ops.aten.split.Tensor, targets)
+        self.assertNotIn(torch.ops.aten.constant_pad_nd.default, targets)
+        self.assertNotIn(torch.ops.aten.new_zeros.default, targets)
+        self.assertNotIn(torch.ops.aten.cat.default, targets)
+        self.assertEqual(
+            [replacements[wait].meta["val"].shape for wait in waits],
+            [torch.Size((2, 4)), torch.Size((2, 2)), torch.Size((2, 3))],
+        )
 
     def test_replacement_updates_layout_dependent_user_metadata(self):
         graph = torch.fx.Graph()
@@ -301,7 +788,9 @@ class TestCollectivesMultiProc(DynamoDistributedMultiProcTestCase):
         # works around issue with skipif<2 and workers with unpredictable #s gpu
         return 2
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @unittest.skipIf(
+        not HAS_GPU, "Inductor+accelerator needs triton and recent accelerator arch"
+    )
     @skip_if_lt_x_gpu(2)
     def test_broadcast_inductor(self):
         """
@@ -319,14 +808,16 @@ class TestCollectivesMultiProc(DynamoDistributedMultiProcTestCase):
             graph = make_fx(func)(*example_inputs)
             return inductor_compile_fx(graph, example_inputs)
 
-        with _dynamo_dist_per_rank_init(self.rank, self.world_size):
+        with _dynamo_dist_per_rank_init(
+            self.rank, self.world_size, rdvz_file=self.file_name
+        ):
             example = functools.partial(
                 example,
                 **self.get_world_trs(),
             )
-            t = torch.randn(4, 4, device=self.device)
+            t = torch.randn(4, 4, device=device_type)
             inputs = (
-                t if self.rank == 0 else torch.zeros(4, 4, device=self.device),
+                t if self.rank == 0 else torch.zeros(4, 4, device=device_type),
                 0,
             )
             eager_out = example(*inputs)
@@ -335,6 +826,59 @@ class TestCollectivesMultiProc(DynamoDistributedMultiProcTestCase):
             compiled_func = compile(example, inputs)
             compiled_out = compiled_func(*inputs)
             self.assertTrue(same(eager_out, compiled_out))
+
+    @unittest.skipIf(
+        not HAS_GPU, "Inductor+accelerator needs triton and recent accelerator arch"
+    )
+    @skip_if_lt_x_gpu(2)
+    @parametrize("source", ["mm", "shared"])
+    @parametrize("p2p", ["irecv", "batch_p2p_ops"])
+    @parametrize("into", ["copy", "source"])
+    # reorder_for_locality would move add_t, whose result only the output uses, after
+    # the receive.
+    @torch._inductor.config.patch(reorder_for_locality=False, force_disable_caches=True)
+    def test_receive_keeps_a_copy_apart(self, source, p2p, into):
+        # The receive writes buf in place although its schema is functional, and buf
+        # is either w, a copy of z, or z itself, which w must keep a copy of. With
+        # source="shared", add_t reads z twice, so z is realized before the receive
+        # (Note [Constrain shared storage inputs first]).
+        with (
+            _dynamo_dist_per_rank_init(
+                self.rank, self.world_size, rdvz_file=self.file_name
+            ),
+            torch.library._scoped_library("mylib", "FRAGMENT") as lib,
+        ):
+            lib.define(
+                "add_t(Tensor a, Tensor b) -> Tensor",
+                tags=(torch.Tag.needs_fixed_stride_order,),
+            )
+            lib.impl("add_t", lambda a, b: a + b.T, "CompositeExplicitAutograd")
+            group = c10d.group.WORLD.group_name
+            peer = 1 - self.rank
+            funcol = torch.ops._c10d_functional
+
+            def f(x, y):
+                z = torch.mm(x, y) if source == "mm" else (x * 2).relu()
+                a = torch.ops.mylib.add_t(z, z.T)
+                w = z.clone()
+                buf, kept = (w, z) if into == "copy" else (z, w)
+                send = torch.full_like(z, 100.0 + self.rank)
+                if p2p == "batch_p2p_ops":
+                    out = funcol.batch_p2p_ops(
+                        ["isend", "irecv"], [peer] * 2, [0, 0], [send, buf], group
+                    )
+                    received = funcol.wait_tensor(out[1])
+                elif self.rank == 0:
+                    funcol.wait_tensor(funcol.isend(send, peer, 0, group))
+                    received = send
+                else:
+                    received = funcol.wait_tensor(funcol.irecv(buf, peer, 0, group))
+                return a, received + kept
+
+            x = torch.randn(8, 8, device=self.device)
+            y = torch.randn(8, 8, device=self.device)
+            expected = f(x, y)
+            self.assertEqual(torch.compile(f, fullgraph=True)(x, y), expected)
 
     @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
     @skip_if_lt_x_gpu(2)
@@ -357,20 +901,27 @@ class TestCollectivesMultiProc(DynamoDistributedMultiProcTestCase):
             graph = make_fx(func)(*example_inputs)
             return inductor_compile_fx(graph, example_inputs)
 
-        with _dynamo_dist_per_rank_init(self.rank, self.world_size):
+        with _dynamo_dist_per_rank_init(
+            self.rank, self.world_size, rdvz_file=self.file_name
+        ):
             matmul_cat_col = functools.partial(
                 matmul_cat_col,
                 **self.get_world_trs(),
             )
-            inputs = (torch.ones(4, 4, device=self.device) + self.rank,) * 6
+            inputs = (torch.ones(4, 4, device=device_type) + self.rank,) * 6
 
             eager_out = matmul_cat_col(*inputs)
             compiled_matmul_cat_col = compile(matmul_cat_col, inputs)
             inductor_out = compiled_matmul_cat_col(*inputs)
             self.assertTrue(same(eager_out, inductor_out, tol=0.001))
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @unittest.skipIf(
+        not HAS_GPU, "Inductor+accelerator needs triton and recent accelerator arch"
+    )
     @skip_if_lt_x_gpu(2)
+    @skipIfXpu(
+        msg="inductor cudagraphs is CUDA-only: https://github.com/intel/torch-xpu-ops/issues/5338"
+    )
     def test_allreduce_inductor_cudagraph_trees(self):
         """
         Tests whether cudagraph trees support all_reduce from nccl
@@ -396,7 +947,9 @@ class TestCollectivesMultiProc(DynamoDistributedMultiProcTestCase):
             "triton.cudagraph_trees": True,
         }
 
-        with _dynamo_dist_per_rank_init(self.rank, self.world_size):
+        with _dynamo_dist_per_rank_init(
+            self.rank, self.world_size, rdvz_file=self.file_name
+        ):
             compiled_func = torch.compile(
                 func, backend="inductor", fullgraph=True, options=options, dynamic=None
             )
@@ -404,14 +957,16 @@ class TestCollectivesMultiProc(DynamoDistributedMultiProcTestCase):
             for nelem in [1024, 2048, 4096]:
                 # CI (Tesla T4) does not support bfloat16 compilation natively,
                 # using float
-                x = torch.randn(nelem, device=self.device, dtype=torch.float)
+                x = torch.randn(nelem, device=device_type, dtype=torch.float)
                 golden_out = eager_func(x)
 
                 for _ in range(3):
                     compiled_out = compiled_func(x)
                     self.assertEqual(golden_out, compiled_out)
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @unittest.skipIf(
+        not HAS_GPU, "Inductor+accelerator needs triton and recent accelerator arch"
+    )
     @skip_if_lt_x_gpu(2)
     def test_coalescing_manager_reduce_overhead(self):
         # An async coalescing manager around a fast-path collective used to
@@ -420,7 +975,9 @@ class TestCollectivesMultiProc(DynamoDistributedMultiProcTestCase):
         # failed its "not tracked as outputs" pool check. The gathered buffer is
         # an intermediate here (consumed by + 1), so the leak is not masked by
         # being a graph output.
-        with _dynamo_dist_per_rank_init(self.rank, self.world_size):
+        with _dynamo_dist_per_rank_init(
+            self.rank, self.world_size, rdvz_file=self.file_name
+        ):
             group_name = (
                 torch.distributed.distributed_c10d._get_default_group().group_name
             )
@@ -444,7 +1001,7 @@ class TestCollectivesMultiProc(DynamoDistributedMultiProcTestCase):
             )
             for _ in range(3):  # warmup iters before cudagraph capture kicks in
                 self.assertEqual(compiled(inp), expected)
-            torch.cuda.synchronize(device=self.device)
+            torch.accelerator.synchronize()
 
     def test_c10d_functional_tagged_pt2_compliant(self):
         op = torch.ops._c10d_functional.all_reduce.default
@@ -452,7 +1009,9 @@ class TestCollectivesMultiProc(DynamoDistributedMultiProcTestCase):
         op = torch.ops.c10d_functional.all_reduce.default
         self.assertIn(torch.Tag.pt2_compliant_tag, op.tags)
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @unittest.skipIf(
+        not HAS_GPU, "Inductor+accelerator needs triton and recent accelerator arch"
+    )
     @skip_if_lt_x_gpu(2)
     def test_eager_allreduce_inductor_wait(self):
         def eager_func(a, b, c, d, *, tag, ranks, group_size):
@@ -472,13 +1031,15 @@ class TestCollectivesMultiProc(DynamoDistributedMultiProcTestCase):
             graph = make_fx(func)(*example_inputs)
             return inductor_compile_fx(graph, example_inputs)
 
-        with _dynamo_dist_per_rank_init(self.rank, self.world_size):
+        with _dynamo_dist_per_rank_init(
+            self.rank, self.world_size, rdvz_file=self.file_name
+        ):
             eager_func = functools.partial(
                 eager_func,
                 **self.get_world_trs(),
             )
-            eager_inputs = (torch.ones(4, 4, device=self.device) + self.rank,) * 4
-            inductor_inputs = (torch.ones(4, 4, device=self.device) + self.rank,) * 2
+            eager_inputs = (torch.ones(4, 4, device=device_type) + self.rank,) * 4
+            inductor_inputs = (torch.ones(4, 4, device=device_type) + self.rank,) * 2
 
             eager_out = inductor_func(eager_func(*eager_inputs), *inductor_inputs)
             compiled_inductor_func = compile(
@@ -491,7 +1052,9 @@ class TestCollectivesMultiProc(DynamoDistributedMultiProcTestCase):
             print(f"inductor_out, {inductor_out}")
             self.assertTrue(same(eager_out, inductor_out, tol=0.001))
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @unittest.skipIf(
+        not HAS_GPU, "Inductor+accelerator needs triton and recent accelerator arch"
+    )
     @skip_if_lt_x_gpu(2)
     def test_inductor_allreduce_eager_wait(self):
         def inductor_func(a, b, c, d, *, tag, ranks, group_size):
@@ -511,13 +1074,15 @@ class TestCollectivesMultiProc(DynamoDistributedMultiProcTestCase):
             graph = make_fx(func)(*example_inputs)
             return inductor_compile_fx(graph, example_inputs)
 
-        with _dynamo_dist_per_rank_init(self.rank, self.world_size):
+        with _dynamo_dist_per_rank_init(
+            self.rank, self.world_size, rdvz_file=self.file_name
+        ):
             inductor_func = functools.partial(
                 inductor_func,
                 **self.get_world_trs(),
             )
-            inductor_inputs = (torch.ones(4, 4, device=self.device) + self.rank,) * 4
-            eager_inputs = (torch.ones(4, 4, device=self.device) + self.rank,) * 2
+            inductor_inputs = (torch.ones(4, 4, device=device_type) + self.rank,) * 4
+            eager_inputs = (torch.ones(4, 4, device=device_type) + self.rank,) * 2
 
             eager_out = eager_func(inductor_func(*inductor_inputs), *eager_inputs)
             compiled_inductor_func = compile(inductor_func, inductor_inputs)
@@ -526,7 +1091,9 @@ class TestCollectivesMultiProc(DynamoDistributedMultiProcTestCase):
             )
             self.assertTrue(same(eager_out, inductor_out, tol=0.001))
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @unittest.skipIf(
+        not HAS_GPU, "Inductor+accelerator needs triton and recent accelerator arch"
+    )
     @skip_if_lt_x_gpu(2)
     @xfailIf(TEST_XPU)  # https://github.com/intel/torch-xpu-ops/issues/1728
     def test_eager_async_allreduce_inductor_wait(self):
@@ -553,14 +1120,16 @@ class TestCollectivesMultiProc(DynamoDistributedMultiProcTestCase):
             # will not match eager.
             return y * y
 
-        with _dynamo_dist_per_rank_init(self.rank, self.world_size):
+        with _dynamo_dist_per_rank_init(
+            self.rank, self.world_size, rdvz_file=self.file_name
+        ):
             x = torch.ones(12800, 12800, device=self.device) + self.rank
             self.assertEqual(torch._C._distributed_c10d._get_work_registry_size(), 0)
 
-            # NOTE: We run for 10 iterations each, to ensure that the GPU execution is way behind CPU
-            # and that `y * y` on CPU side will be issued before `all_reduce(y)` on GPU side is done,
-            # thus guaranteeing that in the bad case `y * y` on GPU side will run in parallel with `all_reduce(y)`
-            # thus will produce the wrong result that fails the unit test.
+            # NOTE: The cases that use _run_loop_collective_wait run 10 iterations each, so that GPU execution
+            # falls well behind the CPU: if `wait_tensor()` did not wait, `y * y` would run in parallel with
+            # `all_reduce(y)` and the result would not match eager. The failure case at the end orders the ranks
+            # through the store instead and does not depend on this timing.
 
             def _run_loop_collective_wait(x, wait_fn, expected_registry_size):
                 for _ in range(10):
@@ -606,14 +1175,31 @@ class TestCollectivesMultiProc(DynamoDistributedMultiProcTestCase):
             )
 
             # Failure Case: Issue comm in eager -> wait for comm in compile. Doesn't use the context manager.
-            _, _, out_compiled = _run_loop_collective_wait(
-                x, wait_fn=all_reduce_wait_compiled, expected_registry_size=0
-            )
             # In this case `.wait_tensor(y)` in compiled region will not be able to find the corresponding work object
             # to invoke the wait, thus the result will not match eager.
-            self.assertNotEqual(out_ref, out_compiled)
+            # The other ranks join the all_reduce only after rank 0's `y * y` has executed, so rank 0 reads the
+            # unreduced `y` regardless of CPU/GPU timing.
+            store = dist.distributed_c10d._get_default_store()
+            if self.rank != 0:
+                store.wait(["y_squared"])
+            work, y = all_reduce_non_functional_eager(x)
+            self.assertEqual(torch._C._distributed_c10d._get_work_registry_size(), 0)
+            out_compiled = all_reduce_wait_compiled(work, y)
+            if self.rank == 0:
+                y_squared = torch.Event(device=self.device)
+                y_squared.record()
+                # Bounded so that a wait_tensor() that does wait fails the assert below instead of deadlocking.
+                deadline = time.monotonic() + 30
+                while not y_squared.query() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                store.set("y_squared", "1")
+            work.wait()
+            if self.rank == 0:
+                self.assertNotEqual(out_ref, out_compiled)
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @unittest.skipIf(
+        not HAS_GPU, "Inductor+accelerator needs triton and recent accelerator arch"
+    )
     @skip_if_lt_x_gpu(2)
     @patch.object(torch._inductor.config, "allow_buffer_reuse", True)
     def test_allreduce_input_buffer_reuse(self):
@@ -624,14 +1210,18 @@ class TestCollectivesMultiProc(DynamoDistributedMultiProcTestCase):
             e = d + ar
             return (e,)
 
-        with _dynamo_dist_per_rank_init(self.rank, self.world_size):
+        with _dynamo_dist_per_rank_init(
+            self.rank, self.world_size, rdvz_file=self.file_name
+        ):
             inputs = torch.ones(4, 4, device=self.device) + self.rank
             compiled = torch.compile(func)
             out = compiled(inputs, **self.get_world_trs())
             correct = func(inputs, **self.get_world_trs())
             self.assertTrue(same(out, correct))
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @unittest.skipIf(
+        not HAS_GPU, "Inductor+accelerator needs triton and recent accelerator arch"
+    )
     @skip_if_lt_x_gpu(2)
     def test_permute_tensor(self):
         def func(tensor, src_dst_pairs, *, tag, ranks, group_size):
@@ -639,10 +1229,12 @@ class TestCollectivesMultiProc(DynamoDistributedMultiProcTestCase):
                 tensor, src_dst_pairs, ranks, tag
             )
 
-        with _dynamo_dist_per_rank_init(self.rank, self.world_size):
+        with _dynamo_dist_per_rank_init(
+            self.rank, self.world_size, rdvz_file=self.file_name
+        ):
             inputs = (
                 # rank0: [0., 1.], rank1: [2., 3.]
-                torch.arange(2, dtype=torch.float32, device=self.device)
+                torch.arange(2, dtype=torch.float32, device=device_type)
                 + 2 * self.rank,
                 [1, 0],
             )
@@ -652,13 +1244,15 @@ class TestCollectivesMultiProc(DynamoDistributedMultiProcTestCase):
             self.assertTrue(same(out, correct))
 
             # rank0: [2., 3.], rank1: [0., 1.]
-            expected = torch.arange(2, dtype=torch.float32, device=self.device) + 2 * (
+            expected = torch.arange(2, dtype=torch.float32, device=device_type) + 2 * (
                 (self.rank - 1 + self.world_size) % self.world_size
             )
             self.assertEqual(out, expected)
             self.assertEqual(correct, expected)
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @unittest.skipIf(
+        not HAS_GPU, "Inductor+accelerator needs triton and recent accelerator arch"
+    )
     @skip_if_lt_x_gpu(2)
     @patch.object(torch._inductor.config, "allow_buffer_reuse", True)
     def test_allgather_output_buffer_reuse(self):
@@ -674,15 +1268,19 @@ class TestCollectivesMultiProc(DynamoDistributedMultiProcTestCase):
                 out = torch.cat(torch.chunk(res, world_size, dim=0), dim=last_dim)
                 return out
 
-        with _dynamo_dist_per_rank_init(self.rank, self.world_size):
+        with _dynamo_dist_per_rank_init(
+            self.rank, self.world_size, rdvz_file=self.file_name
+        ):
             model = Model().to(self.device)
             model_compiled = torch.compile(model)
-            inp = torch.tensor([[2, 1, 3, 0]], dtype=torch.long, device=self.device)
+            inp = torch.tensor([[2, 1, 3, 0]], dtype=torch.long, device=device_type)
             out = model_compiled(inp, self.world_size, **self.get_world_trs())
             correct = model(inp, self.world_size, **self.get_world_trs())
             self.assertTrue(same(out, correct))
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @unittest.skipIf(
+        not HAS_GPU, "Inductor+accelerator needs triton and recent accelerator arch"
+    )
     @skip_if_lt_x_gpu(2)
     def test_allgather_scalar_tensor_input(self):
         def func(tensor, world_size):
@@ -690,21 +1288,27 @@ class TestCollectivesMultiProc(DynamoDistributedMultiProcTestCase):
             torch.distributed.all_gather(tensor_list, tensor)
             return tensor_list
 
-        with _dynamo_dist_per_rank_init(self.rank, self.world_size):
+        with _dynamo_dist_per_rank_init(
+            self.rank, self.world_size, rdvz_file=self.file_name
+        ):
             func_compiled = torch.compile(func)
-            inp = torch.tensor(self.rank, dtype=torch.long, device=self.device)
+            inp = torch.tensor(self.rank, dtype=torch.long, device=device_type)
             out = func_compiled(inp, self.world_size)
             correct = func(inp, self.world_size)
             self.assertTrue(same(out, correct))
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @unittest.skipIf(
+        not HAS_GPU, "Inductor+accelerator needs triton and recent accelerator arch"
+    )
     @skip_if_lt_x_gpu(2)
     def test_reduce_scatter_list_input(self):
         def func(output, inputs):
             torch.distributed.reduce_scatter(output, inputs)
             return output
 
-        with _dynamo_dist_per_rank_init(self.rank, self.world_size):
+        with _dynamo_dist_per_rank_init(
+            self.rank, self.world_size, rdvz_file=self.file_name
+        ):
             inputs = [
                 torch.ones(4, 4, device=self.device) * (self.rank + i)
                 for i in range(self.world_size)
@@ -716,7 +1320,9 @@ class TestCollectivesMultiProc(DynamoDistributedMultiProcTestCase):
             func(correct, inputs)
             self.assertTrue(same(output, correct))
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @unittest.skipIf(
+        not HAS_GPU, "Inductor+accelerator needs triton and recent accelerator arch"
+    )
     @skip_if_lt_x_gpu(2)
     def test_allgather_contiguous_input(self):
         class Model(torch.nn.Module):
@@ -732,15 +1338,19 @@ class TestCollectivesMultiProc(DynamoDistributedMultiProcTestCase):
                 out = y.transpose_(0, last_dim).contiguous()
                 return out
 
-        with _dynamo_dist_per_rank_init(self.rank, self.world_size):
+        with _dynamo_dist_per_rank_init(
+            self.rank, self.world_size, rdvz_file=self.file_name
+        ):
             model = Model().to(self.device)
             model_compiled = torch.compile(model)
-            inp = torch.tensor([[2, 1, 3, 0]], dtype=torch.long, device=self.device)
+            inp = torch.tensor([[2, 1, 3, 0]], dtype=torch.long, device=device_type)
             out = model_compiled(inp, self.world_size, **self.get_world_trs())
             correct = model(inp, self.world_size, **self.get_world_trs())
             self.assertTrue(same(out, correct))
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @unittest.skipIf(
+        not HAS_GPU, "Inductor+accelerator needs triton and recent accelerator arch"
+    )
     @skip_if_lt_x_gpu(2)
     def test_allgather_into_tensor_inductor(self):
         """
@@ -759,19 +1369,23 @@ class TestCollectivesMultiProc(DynamoDistributedMultiProcTestCase):
             graph = make_fx(func)(*example_inputs)
             return inductor_compile_fx(graph, example_inputs)
 
-        with _dynamo_dist_per_rank_init(self.rank, self.world_size):
+        with _dynamo_dist_per_rank_init(
+            self.rank, self.world_size, rdvz_file=self.file_name
+        ):
             example = functools.partial(
                 example,
                 **self.get_world_trs(),
             )
-            inputs = (torch.ones(4, 4, device=self.device) + self.rank,) * 2
+            inputs = (torch.ones(4, 4, device=device_type) + self.rank,) * 2
 
             eager_out = example(*inputs)
             compiled_matmul_cat_col = compile(example, inputs)
             inductor_out = compiled_matmul_cat_col(*inputs)
             self.assertTrue(same(eager_out, inductor_out, tol=0.001))
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @unittest.skipIf(
+        not HAS_GPU, "Inductor+accelerator needs triton and recent accelerator arch"
+    )
     @skip_if_lt_x_gpu(2)
     def test_reduce_scatter_tensor_inductor(self):
         def example(a, b, *, tag, ranks, group_size):
@@ -786,19 +1400,23 @@ class TestCollectivesMultiProc(DynamoDistributedMultiProcTestCase):
             graph = make_fx(func)(*example_inputs)
             return inductor_compile_fx(graph, example_inputs)
 
-        with _dynamo_dist_per_rank_init(self.rank, self.world_size):
+        with _dynamo_dist_per_rank_init(
+            self.rank, self.world_size, rdvz_file=self.file_name
+        ):
             example = functools.partial(
                 example,
                 **self.get_world_trs(),
             )
-            inputs = (torch.ones(4, 4, device=self.device) + self.rank,) * 2
+            inputs = (torch.ones(4, 4, device=device_type) + self.rank,) * 2
 
             eager_out = example(*inputs)
             compiled_fn = compile(example, inputs)
             inductor_out = compiled_fn(*inputs)
             self.assertTrue(same(eager_out, inductor_out, tol=0.001))
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @unittest.skipIf(
+        not HAS_GPU, "Inductor+accelerator needs triton and recent accelerator arch"
+    )
     @skip_if_lt_x_gpu(2)
     @patch.object(torch._dynamo.config, "capture_scalar_outputs", True)
     def test_all_to_all_single_inductor(self):
@@ -826,7 +1444,9 @@ class TestCollectivesMultiProc(DynamoDistributedMultiProcTestCase):
             return out
 
         with (
-            _dynamo_dist_per_rank_init(self.rank, self.world_size),
+            _dynamo_dist_per_rank_init(
+                self.rank, self.world_size, rdvz_file=self.file_name
+            ),
             torch._dynamo.config.patch(
                 dynamic_shapes=True,
                 capture_dynamic_output_shape_ops=True,
@@ -843,7 +1463,7 @@ class TestCollectivesMultiProc(DynamoDistributedMultiProcTestCase):
                 dtype=torch.int64,
             )
             inputs = (
-                torch.ones(int(row), 5, device=self.device) * (self.rank + 1),
+                torch.ones(int(row), 5, device=device_type) * (self.rank + 1),
                 input_split_sizes_tensor,
                 output_split_sizes_tensor,
             )
@@ -872,7 +1492,9 @@ class TestCollectivesMultiProc(DynamoDistributedMultiProcTestCase):
     # unless there is a manual user checkpoint() region (which we know makes it safe
     # to recompute the collective, since we assume that the user applied the AC
     # region consistently across all ranks)
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @unittest.skipIf(
+        not HAS_GPU, "Inductor+accelerator needs triton and recent accelerator arch"
+    )
     @skip_if_lt_x_gpu(2)
     @patch.object(torch._dynamo.config, "capture_scalar_outputs", True)
     @patch.object(torch._functorch.config, "activation_memory_budget", 0.01)
@@ -986,7 +1608,9 @@ class TestCollectivesMultiProc(DynamoDistributedMultiProcTestCase):
             return torch.ops.custom_ns.foo(a2a)
 
         with (
-            _dynamo_dist_per_rank_init(self.rank, self.world_size),
+            _dynamo_dist_per_rank_init(
+                self.rank, self.world_size, rdvz_file=self.file_name
+            ),
             torch._dynamo.config.patch(
                 dynamic_shapes=True,
                 capture_dynamic_output_shape_ops=True,
@@ -1010,7 +1634,7 @@ class TestCollectivesMultiProc(DynamoDistributedMultiProcTestCase):
                 dtype=torch.int64,
             )
             inputs = (
-                torch.ones(int(row), 5, device=self.device, requires_grad=True)
+                torch.ones(int(row), 5, device=device_type, requires_grad=True)
                 * (self.rank + 1),
                 input_split_sizes_tensor,
                 output_split_sizes_tensor,
@@ -1055,7 +1679,9 @@ class TestCollectivesMultiProc(DynamoDistributedMultiProcTestCase):
                     1,
                 )
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @unittest.skipIf(
+        not HAS_GPU, "Inductor+accelerator needs triton and recent accelerator arch"
+    )
     @skip_if_lt_x_gpu(2)
     def test_all_to_all_single_inductor_split_sizes_none(self):
         def example(inp, *, tag, ranks, group_size):
@@ -1071,9 +1697,11 @@ class TestCollectivesMultiProc(DynamoDistributedMultiProcTestCase):
             out = a2a / a2a.sum(dim=0)
             return out
 
-        with _dynamo_dist_per_rank_init(self.rank, self.world_size):
+        with _dynamo_dist_per_rank_init(
+            self.rank, self.world_size, rdvz_file=self.file_name
+        ):
             inputs = (
-                torch.ones(self.world_size, self.world_size, device=self.device)
+                torch.ones(self.world_size, self.world_size, device=device_type)
                 * (self.rank + 1),
             )
             trs = self.get_world_trs()
@@ -1095,7 +1723,9 @@ class TestCollectivesMultiProc(DynamoDistributedMultiProcTestCase):
             inductor_out = compiled_fn(*inputs, **trs)
             self.assertTrue(same(eager_out, inductor_out, tol=0.001))
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @unittest.skipIf(
+        not HAS_GPU, "Inductor+accelerator needs triton and recent accelerator arch"
+    )
     @skip_if_lt_x_gpu(2)
     def test_async_collective_tensor_input_polymorphism(self):
         # A compiled region whose input alternates between an AsyncCollectiveTensor
@@ -1103,7 +1733,9 @@ class TestCollectivesMultiProc(DynamoDistributedMultiProcTestCase):
         # recompile on the tensor-class guard: the two produce an equivalent
         # graph (the runtime wrapper unwraps ACT). See
         # VariableBuilder.wrap_tensor / UnwrapCollectiveTensorSource.
-        with _dynamo_dist_per_rank_init(self.rank, self.world_size):
+        with _dynamo_dist_per_rank_init(
+            self.rank, self.world_size, rdvz_file=self.file_name
+        ):
             torch._dynamo.reset()
             cnt = CompileCounter()
 
@@ -1134,14 +1766,18 @@ class TestCollectivesMultiProc(DynamoDistributedMultiProcTestCase):
             # ACT and Tensor share one compiled graph -- no class-guard recompile.
             self.assertEqual(cnt.frame_count, 1)
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @unittest.skipIf(
+        not HAS_GPU, "Inductor+accelerator needs triton and recent accelerator arch"
+    )
     @skip_if_lt_x_gpu(2)
     def test_async_collective_tensor_input_polymorphism_backward(self):
         # Backward through an ACT input (a real all-gather output) must match eager
         # across the ACT/Tensor alternation and not recompile on the class change.
         # Uses a real collective because grad flows through the all-gather autograd,
         # not through a directly-constructed ACT wrapper.
-        with _dynamo_dist_per_rank_init(self.rank, self.world_size):
+        with _dynamo_dist_per_rank_init(
+            self.rank, self.world_size, rdvz_file=self.file_name
+        ):
             torch._dynamo.reset()
             cnt = CompileCounter()
 
@@ -1189,7 +1825,9 @@ class TestCollectivesInductor(DynamoDistributedSingleProcTestCase):
             "group_size": world_size,
         }
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @unittest.skipIf(
+        not HAS_GPU, "Inductor+accelerator needs triton and recent accelerator arch"
+    )
     @torch._inductor.config.patch(debug=True)
     def test_inductor_single_op(self):
         def func(inp, *, tag, ranks, group_size):
@@ -1199,7 +1837,7 @@ class TestCollectivesInductor(DynamoDistributedSingleProcTestCase):
             ar = torch.ops.c10d_functional.wait_tensor(ar)
             return ar
 
-        inputs = torch.ones(4, 4, device=self.device)
+        inputs = torch.ones(4, 4, device=device_type)
 
         compiled = torch.compile(func)
         out = compiled(inputs, **self.get_world_trs())
@@ -1218,7 +1856,9 @@ class TestCollectivesInductor(DynamoDistributedSingleProcTestCase):
         correct = func(inputs, **self.get_world_trs())
         self.assertTrue(same(out, correct))
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @unittest.skipIf(
+        not HAS_GPU, "Inductor+accelerator needs triton and recent accelerator arch"
+    )
     @torch._inductor.config.patch(
         {
             "debug": True,
@@ -1239,7 +1879,7 @@ class TestCollectivesInductor(DynamoDistributedSingleProcTestCase):
             other = torch.ones_like(inp) + 22
             return ar, other
 
-        inputs = torch.ones(4, 4, device=self.device)
+        inputs = torch.ones(4, 4, device=device_type)
 
         compiled = torch.compile(func)
         code = run_and_get_triton_code(compiled, inputs, **self.get_world_trs())
@@ -1275,7 +1915,7 @@ class TestCollectivesInductor(DynamoDistributedSingleProcTestCase):
             other = torch.ones_like(inp) + 22
             return ar, y, other
 
-        inputs = torch.ones(4, 4, device=self.device)
+        inputs = torch.ones(4, 4, device=device_type)
 
         compiled = torch.compile(func)
         code = run_and_get_triton_code(compiled, inputs, **self.get_world_trs())
@@ -1298,12 +1938,16 @@ class TestCollectivesInductor(DynamoDistributedSingleProcTestCase):
         correct = func(inputs, **self.get_world_trs())
         self.assertTrue(same(out, correct))
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @unittest.skipIf(
+        not HAS_GPU, "Inductor+accelerator needs triton and recent accelerator arch"
+    )
     @torch._inductor.config.patch({"debug": True, "triton.descriptive_names": False})
     def test_inductor_doesnt_mutate_shared(self):
         self._test_inductor_doesnt_mutate_shared()
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @unittest.skipIf(
+        not HAS_GPU, "Inductor+accelerator needs triton and recent accelerator arch"
+    )
     @torch._inductor.config.patch({"debug": True, "triton.descriptive_names": False})
     @torch._inductor.config.patch("graph_partition", True)
     def test_inductor_doesnt_mutate_shared_graph_partition(self):
@@ -1316,7 +1960,7 @@ class TestCollectivesInductor(DynamoDistributedSingleProcTestCase):
             ar = _functional_collectives.all_reduce(inp, "sum", "0")
             return ar
 
-        inputs = torch.ones(4, 4, device=self.device)
+        inputs = torch.ones(4, 4, device=device_type)
         counter = CompileCounter()
         compiled = torch.compile(func, backend=counter)
         out = compiled(inputs)
@@ -1327,13 +1971,12 @@ class TestCollectivesInductor(DynamoDistributedSingleProcTestCase):
         self.assertEqual(counter.op_count, 2)
         self.assertTrue(same(out, correct))
 
-    @skipIfXpu  # https://github.com/intel/torch-xpu-ops/issues/1581
     def test_dynamo_trace_all_gather_tensor(self):
         def func(inp):
             ar = _functional_collectives.all_gather_single(inp, 0, "0")
             return ar
 
-        inputs = torch.ones(4, 4, device=self.device)
+        inputs = torch.ones(4, 4, device=device_type)
         counter = CompileCounter()
         compiled = torch.compile(func, backend=counter)
         out = compiled(inputs)
@@ -1344,13 +1987,12 @@ class TestCollectivesInductor(DynamoDistributedSingleProcTestCase):
         self.assertEqual(counter.op_count, 2)
         self.assertTrue(same(out, correct))
 
-    @skipIfXpu  # https://github.com/intel/torch-xpu-ops/issues/1581
     def test_dynamo_trace_all_gather_tensor_pg(self):
         def func(inp, *, pg):
             ar = _functional_collectives.all_gather_single(inp, 0, pg)
             return ar
 
-        inputs = torch.ones(4, 4, device=self.device)
+        inputs = torch.ones(4, 4, device=device_type)
         counter = CompileCounter()
         compiled = torch.compile(func, backend=counter, fullgraph=True)
         out = compiled(inputs, pg=GroupMember.WORLD)
@@ -1361,7 +2003,6 @@ class TestCollectivesInductor(DynamoDistributedSingleProcTestCase):
         self.assertEqual(counter.op_count, 2)
         self.assertTrue(same(out, correct))
 
-    @skipIfXpu  # https://github.com/intel/torch-xpu-ops/issues/1581
     def test_dynamo_rewrite_dist_all_gather(self):
         def func(inp, out, *, pg):
             torch.distributed.all_gather_single(
@@ -1374,9 +2015,9 @@ class TestCollectivesInductor(DynamoDistributedSingleProcTestCase):
         # single-proc test
         global_size = local_size
 
-        inputs = torch.ones(local_size, device=self.device)
-        outputs = torch.empty(global_size, device=self.device)
-        correct_outputs = torch.empty(global_size, device=self.device)
+        inputs = torch.ones(local_size, device=device_type)
+        outputs = torch.empty(global_size, device=device_type)
+        correct_outputs = torch.empty(global_size, device=device_type)
         counter = CompileCounter()
         compiled = torch.compile(func, backend=counter, fullgraph=True)
         compiled(inputs, outputs, pg=GroupMember.WORLD)
@@ -1392,7 +2033,6 @@ class TestCollectivesInductor(DynamoDistributedSingleProcTestCase):
         if not same(outputs, correct_outputs):
             raise AssertionError("Expected outputs to match correct_outputs")
 
-    @skipIfXpu  # https://github.com/intel/torch-xpu-ops/issues/1581
     def test_dynamo_rewrite_dist_all_gather_list(self):
         def func(inp, out, *, pg):
             torch.distributed.all_gather(
@@ -1405,9 +2045,9 @@ class TestCollectivesInductor(DynamoDistributedSingleProcTestCase):
         # single-proc test
         global_size = local_size
 
-        inputs = torch.ones(local_size, device=self.device)
-        outputs = [torch.empty(global_size, device=self.device)]
-        correct_outputs = [torch.empty(global_size, device=self.device)]
+        inputs = torch.ones(local_size, device=device_type)
+        outputs = [torch.empty(global_size, device=device_type)]
+        correct_outputs = [torch.empty(global_size, device=device_type)]
         counter = CompileCounter()
         compiled = torch.compile(func, backend=counter, fullgraph=True)
         compiled(inputs, outputs, pg=GroupMember.WORLD)
@@ -1419,7 +2059,6 @@ class TestCollectivesInductor(DynamoDistributedSingleProcTestCase):
         if not same(outputs, correct_outputs):
             raise AssertionError("Expected outputs to match correct_outputs")
 
-    @skipIfXpu  # https://github.com/intel/torch-xpu-ops/issues/1581
     def test_dynamo_rewrite_dist_all_gather_args_match(self):
         # Duplicated most of the structure from test_dynamo_rewrite_dist_all_gather
         # except uses kwargs to ensure rewrite has matching arg names
@@ -1435,9 +2074,9 @@ class TestCollectivesInductor(DynamoDistributedSingleProcTestCase):
         # single-proc test
         global_size = local_size
 
-        inputs = torch.ones(local_size, device=self.device)
-        outputs = torch.empty(global_size, device=self.device)
-        correct_outputs = torch.empty(global_size, device=self.device)
+        inputs = torch.ones(local_size, device=device_type)
+        outputs = torch.empty(global_size, device=device_type)
+        correct_outputs = torch.empty(global_size, device=device_type)
         counter = CompileCounter()
         compiled = torch.compile(func, backend=counter, fullgraph=True)
         compiled(inputs, outputs, pg=GroupMember.WORLD)
@@ -1453,7 +2092,6 @@ class TestCollectivesInductor(DynamoDistributedSingleProcTestCase):
         if not same(outputs, correct_outputs):
             raise AssertionError("Expected outputs to match correct_outputs")
 
-    @skipIfXpu  # https://github.com/intel/torch-xpu-ops/issues/1581
     def test_dynamo_rewrite_dist_reduce_scatter(self):
         def func(inp, out, *, pg):
             torch.distributed.reduce_scatter_single(
@@ -1466,9 +2104,9 @@ class TestCollectivesInductor(DynamoDistributedSingleProcTestCase):
         # single-proc test
         global_size = local_size
 
-        inputs = torch.ones(local_size, device=self.device)
-        outputs = torch.empty(global_size, device=self.device)
-        correct_outputs = torch.empty(global_size, device=self.device)
+        inputs = torch.ones(local_size, device=device_type)
+        outputs = torch.empty(global_size, device=device_type)
+        correct_outputs = torch.empty(global_size, device=device_type)
         counter = CompileCounter()
         compiled = torch.compile(func, backend=counter, fullgraph=True)
         compiled(inputs, outputs, pg=GroupMember.WORLD)
@@ -1588,8 +2226,8 @@ class TestCollectivesInductor(DynamoDistributedSingleProcTestCase):
             if pg_mode != "unspecified":
                 raise AssertionError(f"Unexpected pg_mode: {pg_mode}")
 
-        inputs_compiled = torch.ones(2, device=self.device)
-        inputs_eager = torch.ones(2, device=self.device)
+        inputs_compiled = torch.ones(2, device=device_type)
+        inputs_eager = torch.ones(2, device=device_type)
 
         compiled(inputs_compiled, *args, **kwargs)
         func(inputs_eager, *args, **kwargs)
@@ -1611,10 +2249,10 @@ class TestCollectivesInductor(DynamoDistributedSingleProcTestCase):
         counter = CompileCounter()
         compiled = torch.compile(func, backend=counter, fullgraph=True)
 
-        input_compiled = torch.ones(2, device=self.device)
-        input_eager = torch.ones(2, device=self.device)
-        output_compiled = torch.empty(2, device=self.device)
-        output_eager = torch.empty(2, device=self.device)
+        input_compiled = torch.ones(2, device=device_type)
+        input_eager = torch.ones(2, device=device_type)
+        output_compiled = torch.empty(2, device=device_type)
+        output_eager = torch.empty(2, device=device_type)
 
         compiled(output_compiled, input_compiled, GroupMember.WORLD)
         func(output_eager, input_eager, GroupMember.WORLD)
@@ -1658,7 +2296,7 @@ class TestCollectivesInductor(DynamoDistributedSingleProcTestCase):
             fullgraph=True,
         )
         inputs = (
-            torch.ones(2, device=self.device),
+            torch.ones(2, device=device_type),
             reduce_op,
             GroupMember.WORLD,
         )
@@ -1700,10 +2338,9 @@ class TestCollectivesInductor(DynamoDistributedSingleProcTestCase):
             return gm
 
         compiled = torch.compile(func, backend=verify, fullgraph=True)
-        input = torch.ones(2, device=self.device)
+        input = torch.ones(2, device=device_type)
         compiled(input)
 
-    @skipIfXpu  # https://github.com/intel/torch-xpu-ops/issues/1581
     def test_dynamo_support_collective_op_with_async_op_False(self):
         def func(inp, out, *, pg):
             # user explicitly set the attribute `async_op` to False,
@@ -1714,9 +2351,9 @@ class TestCollectivesInductor(DynamoDistributedSingleProcTestCase):
         # single-proc test
         global_size = local_size
 
-        inputs = torch.ones(local_size, device=self.device)
-        outputs = torch.empty(global_size, device=self.device)
-        correct_outputs = torch.empty(global_size, device=self.device)
+        inputs = torch.ones(local_size, device=device_type)
+        outputs = torch.empty(global_size, device=device_type)
+        correct_outputs = torch.empty(global_size, device=device_type)
         counter = CompileCounter()
         compiled = torch.compile(func, backend=counter)
         compiled(inputs, outputs, pg=GroupMember.WORLD)
@@ -1741,10 +2378,25 @@ class TestCollectivesInductor(DynamoDistributedSingleProcTestCase):
         # single-proc test
         global_size = local_size
 
-        inputs = torch.ones(local_size, device=self.device)
-        outputs = torch.empty(global_size, device=self.device)
-        correct_outputs = torch.empty(global_size, device=self.device)
+        inputs = torch.ones(local_size, device=device_type)
+        outputs = torch.empty(global_size, device=device_type)
+        correct_outputs = torch.empty(global_size, device=device_type)
         counter = CompileCounter()
+
+        fullgraph_compiled = torch.compile(
+            func, backend=CompileCounter(), fullgraph=True
+        )
+        with self.assertRaises(torch._dynamo.exc.Unsupported) as cm:
+            fullgraph_compiled(inputs, outputs, pg=GroupMember.WORLD)
+        message = str(cm.exception)
+        self.assertIn(
+            "Dynamo can only remap synchronous torch.distributed collectives",
+            message,
+        )
+        self.assertIn("set async_op=False", message)
+        self.assertIn("torch.distributed.functional_collectives", message)
+        self.assertIn("https://github.com/pytorch/pytorch/issues/119890", message)
+
         compiled = torch.compile(func, backend=counter)
         compiled(inputs, outputs, pg=GroupMember.WORLD)
         func(inputs, correct_outputs, pg=GroupMember.WORLD)
@@ -1763,8 +2415,8 @@ class TestCollectivesInductor(DynamoDistributedSingleProcTestCase):
             return inp + x
 
         local_size = [4, 4]
-        inputs = torch.ones(local_size, device=self.device)
-        correct_outputs = torch.empty(local_size, device=self.device)
+        inputs = torch.ones(local_size, device=device_type)
+        correct_outputs = torch.empty(local_size, device=device_type)
         counter = CompileCounter()
         compiled = torch.compile(func, backend=counter, fullgraph=True)
         outputs = compiled(inputs, pg=GroupMember.WORLD)
@@ -1778,13 +2430,12 @@ class TestCollectivesInductor(DynamoDistributedSingleProcTestCase):
         if not same(outputs, correct_outputs):
             raise AssertionError("Expected outputs to match correct_outputs")
 
-    @skipIfXpu  # https://github.com/intel/torch-xpu-ops/issues/1581
     def test_dynamo_trace_reduce_scatter_tensor(self):
         def func(inp):
             ar = _functional_collectives.reduce_scatter_single(inp, "sum", 0, "0")
             return ar
 
-        inputs = torch.ones(4, 4, device=self.device)
+        inputs = torch.ones(4, 4, device=device_type)
         counter = CompileCounter()
         compiled = torch.compile(func, backend=counter)
         out = compiled(inputs)
@@ -1795,7 +2446,6 @@ class TestCollectivesInductor(DynamoDistributedSingleProcTestCase):
         self.assertEqual(counter.op_count, 2)
         self.assertTrue(same(out, correct))
 
-    @skipIfXpu  # https://github.com/intel/torch-xpu-ops/issues/1581
     def test_dynamo_trace_allgather_coalesced(self):
         def func(inp, *, tag, ranks, group_size):
             ar = torch.ops.c10d_functional.all_gather_into_tensor_coalesced(
@@ -1804,13 +2454,16 @@ class TestCollectivesInductor(DynamoDistributedSingleProcTestCase):
             return ar
 
         inputs = [
-            torch.ones(4, 4, device=self.device),
-            torch.ones(6, 6, device=self.device),
+            torch.ones(4, 4, device=device_type),
+            torch.ones(6, 6, device=device_type),
         ]
         counter = CompileCounter()
         compiled = torch.compile(func, backend=counter)
         out = compiled(inputs, **self.get_world_trs())
         correct = func(inputs, **self.get_world_trs())
+        # The collective runs on the process group's stream; wait before comparing.
+        out = [torch.ops.c10d_functional.wait_tensor(t) for t in out]
+        correct = [torch.ops.c10d_functional.wait_tensor(t) for t in correct]
         if counter.frame_count != 1:
             raise AssertionError(
                 f"Expected frame_count == 1, got {counter.frame_count}"
@@ -1831,7 +2484,7 @@ class TestCollectivesInductor(DynamoDistributedSingleProcTestCase):
             ar = _functional_collectives.all_reduce(inp, "sum", "0")
             return ar
 
-        input = torch.ones(4, 4, device=self.device, requires_grad=True)
+        input = torch.ones(4, 4, device=device_type, requires_grad=True)
         compiled = torch.compile(
             func, backend="aot_eager"
         )  # inductor bug with single-op allreduce graph
@@ -1849,8 +2502,9 @@ class TestCollectivesInductor(DynamoDistributedSingleProcTestCase):
         out = torch.ops.c10d_functional.all_reduce(x, "sum", **self.get_world_trs())
         self.assertEqual(x.size(), out.size())
 
-    @skipIfXpu  # https://github.com/intel/torch-xpu-ops/issues/1581
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @unittest.skipIf(
+        not HAS_GPU, "Inductor+accelerator needs triton and recent accelerator arch"
+    )
     @torch._inductor.config.patch({"debug": True, "triton.descriptive_names": False})
     def test_inductor_all_gather_coalesced(self):
         """
@@ -1869,7 +2523,7 @@ class TestCollectivesInductor(DynamoDistributedSingleProcTestCase):
             other = torch.ones_like(inp) + 22
             return ar0, y, other, ar1
 
-        inputs = torch.ones(4, 4, device=self.device)
+        inputs = torch.ones(4, 4, device=device_type)
 
         compiled = torch.compile(func)
         code = run_and_get_triton_code(compiled, inputs, **self.get_world_trs())
@@ -1897,8 +2551,9 @@ class TestCollectivesInductor(DynamoDistributedSingleProcTestCase):
         if not same(out, correct):
             raise AssertionError(f"Expected out to match correct: {out} vs {correct}")
 
-    @skipIfXpu  # https://github.com/intel/torch-xpu-ops/issues/1581
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @unittest.skipIf(
+        not HAS_GPU, "Inductor+accelerator needs triton and recent accelerator arch"
+    )
     @torch._inductor.config.patch({"debug": True, "triton.descriptive_names": False})
     def test_inductor_reduce_scatter_coalesced(self):
         """
@@ -1917,7 +2572,7 @@ class TestCollectivesInductor(DynamoDistributedSingleProcTestCase):
             other = torch.ones_like(inp) + 22
             return ar0, y, other, ar1
 
-        inputs = torch.ones(4, 4, device=self.device)
+        inputs = torch.ones(4, 4, device=device_type)
 
         compiled = torch.compile(func)
         code = run_and_get_triton_code(compiled, inputs, **self.get_world_trs())
@@ -1945,8 +2600,9 @@ class TestCollectivesInductor(DynamoDistributedSingleProcTestCase):
         if not same(out, correct):
             raise AssertionError(f"Expected out to match correct: {out} vs {correct}")
 
-    @skipIfXpu  # https://github.com/intel/torch-xpu-ops/issues/1581
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @unittest.skipIf(
+        not HAS_GPU, "Inductor+accelerator needs triton and recent accelerator arch"
+    )
     def test_reorder_peak_memory(self):
         """
         TODO(whc)
@@ -1967,7 +2623,7 @@ class TestCollectivesInductor(DynamoDistributedSingleProcTestCase):
             other = torch.ones_like(inp) + 22
             return ar0, y, other, ar1
 
-        inputs = torch.ones(4, 4, device=self.device)
+        inputs = torch.ones(4, 4, device=device_type)
 
         # get stats directly from the internal helper without affecting the real pass's signature
         node_stats: dict[BaseSchedulerNode, ReorderInfo] | None = None
@@ -2028,8 +2684,10 @@ class TestCollectivesInductor(DynamoDistributedSingleProcTestCase):
             self.assertEqual(stats.limiting_factor, "None")
             self.assertEqual(stats.moves, 0)
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
-    @unittest.skipIf(not SM80OrLater, "bfloat16")
+    @unittest.skipIf(
+        not HAS_GPU, "Inductor+accelerator needs triton and recent accelerator arch"
+    )
+    @unittest.skipIf(not PLATFORM_SUPPORTS_BF16 or TEST_XPU, "bfloat16")
     @parametrize("bucket_mode", ["default", "custom_ops"])
     def test_all_gather_bucket(self, bucket_mode):
         def func(x, w, ag_0, ag_1, ag_2, ag_3, *, tag, ranks, group_size):
@@ -2067,12 +2725,12 @@ class TestCollectivesInductor(DynamoDistributedSingleProcTestCase):
             ag_3_out = torch.ops.c10d_functional.wait_tensor(ag_3_out)
             return y, ag_0_out, ag_1_out, ag_2_out, ag_3_out
 
-        x = torch.ones(4, 384, device="cuda", dtype=torch.float32)
-        w = torch.ones(384, 512, device="cuda", dtype=torch.float32)
-        ag_0 = torch.ones(384, 512, device="cuda", dtype=torch.float32)
-        ag_1 = torch.ones(384, 512, device="cuda", dtype=torch.float32)
-        ag_2 = torch.ones(384, 512, device="cuda", dtype=torch.float32)
-        ag_3 = torch.ones(384, 512, device="cuda", dtype=torch.float32)
+        x = torch.ones(4, 384, device=device_type, dtype=torch.float32)
+        w = torch.ones(384, 512, device=device_type, dtype=torch.float32)
+        ag_0 = torch.ones(384, 512, device=device_type, dtype=torch.float32)
+        ag_1 = torch.ones(384, 512, device=device_type, dtype=torch.float32)
+        ag_2 = torch.ones(384, 512, device=device_type, dtype=torch.float32)
+        ag_3 = torch.ones(384, 512, device=device_type, dtype=torch.float32)
         inputs = [x, w, ag_0, ag_1, ag_2, ag_3]
         correct = func(*inputs, **self.get_world_trs())
 
@@ -2107,7 +2765,9 @@ class TestCollectivesInductor(DynamoDistributedSingleProcTestCase):
         if not same(out, correct):
             raise AssertionError(f"Expected out to match correct: {out} vs {correct}")
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @unittest.skipIf(
+        not HAS_GPU, "Inductor+accelerator needs triton and recent accelerator arch"
+    )
     def test_all_gather_bucket_copy_cat_fusion(self):
         """Bucketed all_gather merge uses copy_(cat(...)) which inductor fuses
         into 1 Triton kernel instead of N kernels from _foreach_copy_."""
@@ -2131,7 +2791,7 @@ class TestCollectivesInductor(DynamoDistributedSingleProcTestCase):
                 torch.ops.c10d_functional.wait_tensor(ag_2_out),
             )
 
-        inputs = [torch.ones(64, device="cuda") for _ in range(3)]
+        inputs = [torch.ones(64, device=device_type) for _ in range(3)]
         with torch._inductor.config.patch(
             {
                 "bucket_all_gathers_fx": "all",
@@ -2149,8 +2809,10 @@ class TestCollectivesInductor(DynamoDistributedSingleProcTestCase):
             lambda msg: f"{msg}\nExpected 1 Triton kernel for fused copy_(cat(...)), got {num_triton_kernels}",
         )
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
-    @unittest.skipIf(not SM80OrLater, "bfloat16")
+    @unittest.skipIf(
+        not HAS_GPU, "Inductor+accelerator needs triton and recent accelerator arch"
+    )
+    @unittest.skipIf(not PLATFORM_SUPPORTS_BF16 or TEST_XPU, "bfloat16")
     def test_all_gather_bucket_path(self):
         def func(x, w, ag_0, ag_1, *, tag, ranks, group_size):
             # do some unrelated matmuls
@@ -2184,10 +2846,10 @@ class TestCollectivesInductor(DynamoDistributedSingleProcTestCase):
 
             return y, ag_0_out, ag_1_out
 
-        x = torch.ones(4, 384, device=self.device, dtype=torch.float32)
-        w = torch.ones(384, 512, device=self.device, dtype=torch.float32)
-        ag_0 = torch.ones(384, 512, device=self.device, dtype=torch.float32)
-        ag_1 = torch.ones(384, 512, device=self.device, dtype=torch.float32)
+        x = torch.ones(4, 384, device=device_type, dtype=torch.float32)
+        w = torch.ones(384, 512, device=device_type, dtype=torch.float32)
+        ag_0 = torch.ones(384, 512, device=device_type, dtype=torch.float32)
+        ag_1 = torch.ones(384, 512, device=device_type, dtype=torch.float32)
         inputs = [x, w, ag_0, ag_1]
 
         with torch._inductor.config.patch(
@@ -2202,8 +2864,10 @@ class TestCollectivesInductor(DynamoDistributedSingleProcTestCase):
         # shouldn't have bucketed
         FileCheck().check_count("wait_tensor.default(", 2, exactly=True).run(code)
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
-    @unittest.skipIf(not SM80OrLater, "bfloat16")
+    @unittest.skipIf(
+        not HAS_GPU, "Inductor+accelerator needs triton and recent accelerator arch"
+    )
+    @unittest.skipIf(not PLATFORM_SUPPORTS_BF16 or TEST_XPU, "bfloat16")
     @parametrize("bucket_mode", ["default", "custom_ops"])
     def test_reduce_scatter_bucket(self, bucket_mode):
         def func(x, w, rs_0, rs_1, tag, ranks, group_size):
@@ -2237,10 +2901,10 @@ class TestCollectivesInductor(DynamoDistributedSingleProcTestCase):
             return y, rs_0_out.to(torch.float32), rs_1_out.to(torch.float32)
 
         for f in [func, func2]:
-            x = torch.ones(4, 384, device="cuda", dtype=torch.float32)
-            w = torch.ones(384, 512, device="cuda", dtype=torch.float32)
-            rs_0 = torch.ones(384, 512, device="cuda", dtype=torch.float32)
-            rs_1 = torch.ones(384, 256, device="cuda", dtype=torch.float32)
+            x = torch.ones(4, 384, device=device_type, dtype=torch.float32)
+            w = torch.ones(384, 512, device=device_type, dtype=torch.float32)
+            rs_0 = torch.ones(384, 512, device=device_type, dtype=torch.float32)
+            rs_1 = torch.ones(384, 256, device=device_type, dtype=torch.float32)
             inputs = [x, w, rs_0, rs_1]
             f(*inputs, **self.get_world_trs())
 
@@ -2274,7 +2938,9 @@ class TestCollectivesInductor(DynamoDistributedSingleProcTestCase):
                     f"Expected out to match correct: {out} vs {correct}"
                 )
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @unittest.skipIf(
+        not HAS_GPU, "Inductor+accelerator needs triton and recent accelerator arch"
+    )
     def test_dedup_reduce_scatter(self):
         def func(rs_0, rs_1, tag, ranks, group_size):
             group_name = (
@@ -2290,8 +2956,8 @@ class TestCollectivesInductor(DynamoDistributedSingleProcTestCase):
             rs_1_out = torch.ops._c10d_functional.wait_tensor(rs_1_out)
             return rs_0_out + rs_1_out
 
-        rs_0 = torch.ones(4, 128, device="cuda")
-        rs_1 = torch.ones(4, 128, device="cuda")
+        rs_0 = torch.ones(4, 128, device=device_type)
+        rs_1 = torch.ones(4, 128, device=device_type)
         inputs = [rs_0, rs_1]
 
         with torch._inductor.config.patch(
@@ -2313,8 +2979,10 @@ class TestCollectivesInductor(DynamoDistributedSingleProcTestCase):
         correct = func(*inputs, **self.get_world_trs())
         self.assertTrue(same(out, correct))
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
-    @unittest.skipIf(not SM80OrLater, "bfloat16")
+    @unittest.skipIf(
+        not HAS_GPU, "Inductor+accelerator needs triton and recent accelerator arch"
+    )
+    @unittest.skipIf(not PLATFORM_SUPPORTS_BF16 or TEST_XPU, "bfloat16")
     @parametrize(
         "bucket_mode", ["all"]
     )  # "all" is just a placeholder, there is only one bucketmode
@@ -2339,10 +3007,10 @@ class TestCollectivesInductor(DynamoDistributedSingleProcTestCase):
 
         f = func
 
-        x = torch.ones(4, 384, device="cuda", dtype=torch.float32)
-        w = torch.ones(384, 512, device="cuda", dtype=torch.float32)
-        ar_0 = torch.ones(384, 512, device="cuda", dtype=torch.float32)
-        ar_1 = torch.ones(384, 256, device="cuda", dtype=torch.float32)
+        x = torch.ones(4, 384, device=device_type, dtype=torch.float32)
+        w = torch.ones(384, 512, device=device_type, dtype=torch.float32)
+        ar_0 = torch.ones(384, 512, device=device_type, dtype=torch.float32)
+        ar_1 = torch.ones(384, 256, device=device_type, dtype=torch.float32)
         inputs = [x, w, ar_0, ar_1]
         f(*inputs, **self.get_world_trs())
 
@@ -2371,8 +3039,10 @@ class TestCollectivesInductor(DynamoDistributedSingleProcTestCase):
         if not same(out, correct):
             raise AssertionError(f"Expected out to match correct: {out} vs {correct}")
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
-    @unittest.skipIf(not SM80OrLater, "bfloat16")
+    @unittest.skipIf(
+        not HAS_GPU, "Inductor+accelerator needs triton and recent accelerator arch"
+    )
+    @unittest.skipIf(not PLATFORM_SUPPORTS_BF16 or TEST_XPU, "bfloat16")
     @parametrize("bucket_mode", ["custom_ops_multidtype"])
     def test_all_gather_bucket_multidtype(self, bucket_mode):
         def func(x, w, ag_0, ag_1, *, tag, ranks, group_size):
@@ -2397,10 +3067,10 @@ class TestCollectivesInductor(DynamoDistributedSingleProcTestCase):
 
             return y, ag_0_out, ag_1_out
 
-        x = torch.ones(4, 384, device="cuda", dtype=torch.float32)
-        w = torch.ones(384, 512, device="cuda", dtype=torch.float32)
-        ag_0 = torch.ones(384, 512, device="cuda", dtype=torch.bfloat16)
-        ag_1 = torch.ones(384, 512, device="cuda", dtype=torch.float32)
+        x = torch.ones(4, 384, device=device_type, dtype=torch.float32)
+        w = torch.ones(384, 512, device=device_type, dtype=torch.float32)
+        ag_0 = torch.ones(384, 512, device=device_type, dtype=torch.bfloat16)
+        ag_1 = torch.ones(384, 512, device=device_type, dtype=torch.float32)
         inputs = [x, w, ag_0, ag_1]
         correct = func(*inputs, **self.get_world_trs())
 
@@ -2436,8 +3106,10 @@ class TestCollectivesInductor(DynamoDistributedSingleProcTestCase):
         if not same(out, correct):
             raise AssertionError(f"Expected out to match correct: {out} vs {correct}")
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
-    @unittest.skipIf(not SM80OrLater, "bfloat16")
+    @unittest.skipIf(
+        not HAS_GPU, "Inductor+accelerator needs triton and recent accelerator arch"
+    )
+    @unittest.skipIf(not PLATFORM_SUPPORTS_BF16 or TEST_XPU, "bfloat16")
     @parametrize("bucket_mode", ["default", "custom_ops"])
     def test_reorder_peak_memory_bucketed(self, bucket_mode):
         """
@@ -2518,12 +3190,12 @@ class TestCollectivesInductor(DynamoDistributedSingleProcTestCase):
                 rs_3_out,
             )
 
-        x = torch.ones(4, 384, device=self.device, dtype=torch.float32)
-        w = torch.ones(384, 512, device=self.device, dtype=torch.float32)
-        ag_0 = torch.ones(1024, 512, device=self.device, dtype=torch.float32)
-        ag_1 = torch.ones(512, 1024, device=self.device, dtype=torch.float32)
-        ag_2 = torch.ones(1024, 512, device=self.device, dtype=torch.float32)
-        ag_3 = torch.ones(512, 1024, device=self.device, dtype=torch.float32)
+        x = torch.ones(4, 384, device=device_type, dtype=torch.float32)
+        w = torch.ones(384, 512, device=device_type, dtype=torch.float32)
+        ag_0 = torch.ones(1024, 512, device=device_type, dtype=torch.float32)
+        ag_1 = torch.ones(512, 1024, device=device_type, dtype=torch.float32)
+        ag_2 = torch.ones(1024, 512, device=device_type, dtype=torch.float32)
+        ag_3 = torch.ones(512, 1024, device=device_type, dtype=torch.float32)
         inputs = [x, w, ag_0, ag_1, ag_2, ag_3]
 
         # get stats directly from the internal helper without affecting the real pass's signature
@@ -2632,8 +3304,9 @@ class TestCollectivesInductor(DynamoDistributedSingleProcTestCase):
         self.assertTrue(isinstance(node_stats, dict))
         self.assertEqual(len(node_stats), 4)
 
-    @skipIfXpu  # https://github.com/intel/torch-xpu-ops/issues/1581
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @unittest.skipIf(
+        not HAS_GPU, "Inductor+accelerator needs triton and recent accelerator arch"
+    )
     def test_reorder_respects_wait_dep(self):
         """
         Covers the case where the output of one collective feeds the input of another collective.
@@ -2655,7 +3328,7 @@ class TestCollectivesInductor(DynamoDistributedSingleProcTestCase):
             # ensure other is not incorrectly aliasing ar's buffer
             return ag_1_wait
 
-        inputs = torch.ones(4, 4, device=self.device)
+        inputs = torch.ones(4, 4, device=device_type)
 
         # get stats directly from the internal helper without affecting the real pass's signature
         node_stats: dict[BaseSchedulerNode, ReorderInfo] | None = None
@@ -2722,18 +3395,14 @@ class TestSyncDecisionCrossRanks(MultiProcessTestCase):
 
     @property
     def device(self) -> torch.device:
-        device_type = torch.accelerator.current_accelerator().type
         return torch.device(f"{device_type}:{self.rank}")
 
     def _init_process_group(self) -> None:
         torch._inductor.config.triton.store_cubin = True
         torch._inductor.config.debug = True
 
-        torch.get_device_module(self.device).set_device(self.device)
+        torch.get_device_module(device_type).set_device(self.device)
         store = torch.distributed.FileStore(self.file_name, self.world_size)
-        backend = c10d.get_default_backend_for_device(
-            torch.accelerator.current_accelerator().type
-        )
 
         torch.distributed.init_process_group(
             backend=backend,
@@ -3003,6 +3672,7 @@ class TestSyncDecisionCrossRanks(MultiProcessTestCase):
         from torch._inductor.scheduler import (
             BaseSchedulerNode,
             ExternKernelSchedulerNode,
+            GroupedSchedulerNode,
         )
 
         mock_node_1 = mock.create_autospec(ExternKernelSchedulerNode)
@@ -3011,46 +3681,44 @@ class TestSyncDecisionCrossRanks(MultiProcessTestCase):
 
         mock_node_2 = mock.create_autospec(ExternKernelSchedulerNode)
         mock_node_3 = mock.create_autospec(BaseSchedulerNode)
+        leaves = [mock_node_1, mock_node_2, mock_node_3]
+        estimates = [(0.125, 0.75, 0.5), (0.25, 0.375, 0.875)]
+        for index, leaf in enumerate(leaves):
+            leaf.get_name.return_value = f"op{index}"
+            leaf.override_estimated_runtime = None
+            leaf.get_estimated_runtime.return_value = estimates[self.rank][index]
 
-        if self.rank == 0:
-            mock_node_1.override_estimated_runtime = 0.1
-            mock_node_2.override_estimated_runtime = 0.3
-            mock_node_3.override_estimated_runtime = 0.5
-        else:
-            mock_node_1.override_estimated_runtime = 0.2
-            mock_node_2.override_estimated_runtime = 0.4
-            mock_node_3.override_estimated_runtime = 0.6
-
-        mock_node_1.get_estimated_runtime.side_effect = (
-            lambda: mock_node_1.override_estimated_runtime
-        )
-        mock_node_2.get_estimated_runtime.side_effect = (
-            lambda: mock_node_2.override_estimated_runtime
-        )
-        mock_node_3.get_estimated_runtime.side_effect = (
-            lambda: mock_node_3.override_estimated_runtime
-        )
+        nested_group = object.__new__(GroupedSchedulerNode)
+        nested_group.node = None
+        nested_group.snodes = [mock_node_2]
+        nested_group.temp_grouping = True
+        nested_group.override_estimated_runtime = 99.0
+        group = object.__new__(GroupedSchedulerNode)
+        group.node = None
+        group.snodes = [mock_node_1, nested_group]
+        group.temp_grouping = False
+        group.override_estimated_runtime = 99.0
 
         self._init_process_group()
-        from torch._inductor.comms import (
-            align_runtime_estimations_across_all_distributed_ranks,
-        )
-
-        align_runtime_estimations_across_all_distributed_ranks(
-            [mock_node_1, mock_node_2, mock_node_3]
-        )
-
-        # all nodes should be aligned across ranks (median)
-        self.assertEqual(mock_node_1.override_estimated_runtime, 0.1)
-        self.assertEqual(mock_node_2.override_estimated_runtime, 0.3)
-        self.assertEqual(mock_node_3.override_estimated_runtime, 0.5)
+        with comms.config.patch(estimate_op_runtime="default"):
+            self.assertTrue(
+                comms.align_runtime_estimations_across_all_distributed_ranks(
+                    [group, mock_node_3]
+                )
+            )
+            for leaf, expected in zip(leaves, (0.125, 0.375, 0.5)):
+                self.assertEqual(leaf.override_estimated_runtime, expected)
+                self.assertEqual(comms.estimate_op_runtime(leaf), expected)
+                leaf.get_estimated_runtime.assert_called_once_with()
+            self.assertEqual(comms.estimate_op_runtime(nested_group), 0.375)
+            self.assertEqual(comms.estimate_op_runtime(group), 0.5)
 
     @skip_if_lt_x_gpu(2)
     def test_all_gather_comm_analysis(self):
         store = c10d.FileStore(self.file_name, self.world_size)
-        torch.cuda.set_device(self.rank)
+        torch.accelerator.set_device_idx(self.rank)
         c10d.init_process_group(
-            backend="nccl", store=store, rank=self.rank, world_size=self.world_size
+            backend=backend, store=store, rank=self.rank, world_size=self.world_size
         )
         group = c10d.distributed_c10d._get_default_group()
         group_name = "default"
@@ -3172,9 +3840,9 @@ class TestSyncDecisionCrossRanks(MultiProcessTestCase):
     @skip_if_lt_x_gpu(2)
     def test_reduce_scatter_comm_analysis(self):
         store = c10d.FileStore(self.file_name, self.world_size)
-        torch.cuda.set_device(self.rank)
+        torch.accelerator.set_device_index(self.rank)
         c10d.init_process_group(
-            backend="nccl", store=store, rank=self.rank, world_size=self.world_size
+            backend=backend, store=store, rank=self.rank, world_size=self.world_size
         )
         group = c10d.distributed_c10d._get_default_group()
         group_name = "default"
@@ -3295,9 +3963,9 @@ class TestSyncDecisionCrossRanks(MultiProcessTestCase):
     @skip_if_lt_x_gpu(2)
     def test_all_reduce_comm_analysis(self):
         store = c10d.FileStore(self.file_name, self.world_size)
-        torch.cuda.set_device(self.rank)
+        torch.accelerator.set_device_index(self.rank)
         c10d.init_process_group(
-            backend="nccl", store=store, rank=self.rank, world_size=self.world_size
+            backend=backend, store=store, rank=self.rank, world_size=self.world_size
         )
         group = c10d.distributed_c10d._get_default_group()
         group_name = "default"
@@ -3413,9 +4081,9 @@ class TestSyncDecisionCrossRanks(MultiProcessTestCase):
     @skip_if_lt_x_gpu(2)
     def test_all_to_all_comm_analysis(self):
         store = c10d.FileStore(self.file_name, self.world_size)
-        torch.cuda.set_device(self.rank)
+        torch.accelerator.set_device_index(self.rank)
         c10d.init_process_group(
-            backend="nccl", store=store, rank=self.rank, world_size=self.world_size
+            backend=backend, store=store, rank=self.rank, world_size=self.world_size
         )
         group = c10d.distributed_c10d._get_default_group()
         group_name = "default"
@@ -3589,13 +4257,15 @@ class TestSyncDecisionCrossRanks(MultiProcessTestCase):
                     raise AssertionError(f"Expected est_ms_nccl > 0, got {est_ms_nccl}")
 
     @skip_if_lt_x_gpu(2)
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
-    @unittest.skipIf(not SM80OrLater, "bfloat16")
+    @unittest.skipIf(
+        not HAS_GPU, "Inductor+accelerator needs triton and recent accelerator arch"
+    )
+    @unittest.skipIf(not PLATFORM_SUPPORTS_BF16 or TEST_XPU, "bfloat16")
     def test_schedule_overlap_benchmark(self):
         store = c10d.FileStore(self.file_name, self.world_size)
-        torch.cuda.set_device(self.rank)
+        torch.accelerator.set_device_index(self.rank)
         c10d.init_process_group(
-            backend="nccl", store=store, rank=self.rank, world_size=self.world_size
+            backend=backend, store=store, rank=self.rank, world_size=self.world_size
         )
         group = c10d.distributed_c10d._get_default_group()
         group_name = "default"
@@ -3705,7 +4375,9 @@ class TestSyncDecisionCrossRanks(MultiProcessTestCase):
         )
 
     @skip_if_lt_x_gpu(2)
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @unittest.skipIf(
+        not HAS_GPU, "Inductor+accelerator needs triton and recent accelerator arch"
+    )
     def test_overlap_scheduling_device_put_sync(self):
         """
         Test that overlap scheduling handles async device_put correctly.
@@ -3727,9 +4399,9 @@ class TestSyncDecisionCrossRanks(MultiProcessTestCase):
         correctly with overlap scheduling.
         """
         store = c10d.FileStore(self.file_name, self.world_size)
-        torch.cuda.set_device(self.rank)
+        torch.accelerator.set_device_index(self.rank)
         c10d.init_process_group(
-            backend="nccl", store=store, rank=self.rank, world_size=self.world_size
+            backend=backend, store=store, rank=self.rank, world_size=self.world_size
         )
         group = c10d.distributed_c10d._get_default_group()
         group_name = "default"
@@ -3863,7 +4535,9 @@ class TestSyncDecisionCrossRanks(MultiProcessTestCase):
         )
 
     @skip_if_lt_x_gpu(2)
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @unittest.skipIf(
+        not HAS_GPU, "Inductor+accelerator needs triton and recent accelerator arch"
+    )
     def test_benchmark_collective_with_symint_args(self):
         """
         Test that collective benchmarking handles SymInt non-tensor arguments.
@@ -3873,9 +4547,9 @@ class TestSyncDecisionCrossRanks(MultiProcessTestCase):
         before calling the collective.
         """
         store = c10d.FileStore(self.file_name, self.world_size)
-        torch.cuda.set_device(self.rank)
+        torch.accelerator.set_device_index(self.rank)
         c10d.init_process_group(
-            backend="nccl", store=store, rank=self.rank, world_size=self.world_size
+            backend=backend, store=store, rank=self.rank, world_size=self.world_size
         )
         group = c10d.distributed_c10d._get_default_group()
         group_name = "default"
@@ -3916,6 +4590,45 @@ class TestSyncDecisionCrossRanks(MultiProcessTestCase):
         for n in (7, 11):
             x = torch.randn(n, HIDDEN, device=self.device)
             compiled(x, w, group_size, group_name)
+
+
+@unittest.skipIf(not c10d.is_gloo_available(), "Gloo is not available")
+class TestCollectiveReinplacementCPU(MultiProcessTestCase):
+    def setUp(self):
+        super().setUp()
+        self._spawn_processes()
+
+    @property
+    def world_size(self):
+        return 2
+
+    @torch._inductor.config.patch(
+        {"_collective.auto_select": False, "compile_threads": 1}
+    )
+    def test_all_reduce_non_contiguous_intermediate(self):
+        store = c10d.FileStore(self.file_name, self.world_size)
+        c10d.init_process_group(
+            "gloo", store=store, rank=self.rank, world_size=self.world_size
+        )
+        try:
+
+            def f(a, b):
+                intermediate = torch.mm(a, b).t()
+                return (
+                    _functional_collectives.all_reduce(
+                        intermediate, "sum", c10d.group.WORLD
+                    )
+                    + 1
+                )
+
+            a = torch.arange(16, dtype=torch.float32).reshape(4, 4) + self.rank + 1
+            b = torch.eye(4)
+            expected = f(a.clone(), b.clone())
+            with fresh_inductor_cache():
+                actual = torch.compile(f, fullgraph=True)(a.clone(), b.clone())
+            self.assertEqual(actual, expected)
+        finally:
+            c10d.destroy_process_group()
 
 
 class TestCompileSyncPgCrossRanks(MultiProcessTestCase):
@@ -4051,7 +4764,7 @@ class TestCompileSyncPgCrossRanks(MultiProcessTestCase):
         self._init_process_group()
 
         with mock.patch.object(c10d, "is_gloo_available", return_value=False):
-            with self.assertRaisesRegex(RuntimeError, "requires the gloo backend"):
+            with self.assertRaisesRegex(RuntimeError, "a build of PyTorch with gloo"):
                 get_compile_sync_pg()
 
     def test_compile_sync_pg_inherits_default_timeout(self):
@@ -4105,7 +4818,7 @@ class TestNodeGroupNameResolution(torch._dynamo.test_case.TestCase):
             args=(input_node, 2, pg_node),
         )
         ag_node.meta["val"] = torch.empty(8, dtype=torch.float32)
-        self.assertEqual(_ag_group_key(ag_node), ("pg0", torch.float32))
+        self.assertEqual(_ag_group_key(ag_node), ("pg0", torch.float32, None))
 
     def test_rs_group_key_with_node_group_name(self):
         from torch._inductor.fx_passes.bucketing import _rs_group_key
@@ -4116,7 +4829,7 @@ class TestNodeGroupNameResolution(torch._dynamo.test_case.TestCase):
             args=(input_node, "sum", 2, pg_node),
         )
         rs_node.meta["val"] = torch.empty(2, dtype=torch.float32)
-        self.assertEqual(_rs_group_key(rs_node), ("pg0", "sum", torch.float32))
+        self.assertEqual(_rs_group_key(rs_node), ("pg0", "sum", torch.float32, None))
 
     def test_ar_group_key_with_node_group_name(self):
         from torch._inductor.fx_passes.bucketing import _ar_group_key
@@ -4127,7 +4840,7 @@ class TestNodeGroupNameResolution(torch._dynamo.test_case.TestCase):
             args=(input_node, "sum", pg_node),
         )
         ar_node.meta["val"] = torch.empty(4, dtype=torch.float32)
-        self.assertEqual(_ar_group_key(ar_node), ("pg0", "sum", torch.float32))
+        self.assertEqual(_ar_group_key(ar_node), ("pg0", "sum", torch.float32, None))
 
 
 def _build_graph_with_duplicate_rs(
@@ -4165,6 +4878,7 @@ def _build_graph_with_duplicate_rs(
     return torch.fx.GraphModule(torch.nn.Module(), graph)
 
 
+@unittest.skipIf(not hasattr(c10d, "HashStore"), "HashStore is not available")
 class TestDedupReduceScatter(torch._dynamo.test_case.TestCase):
     def setUp(self):
         super().setUp()

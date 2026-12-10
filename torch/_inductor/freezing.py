@@ -9,6 +9,7 @@ from typing import Any
 import torch
 import torch.utils._pytree as pytree
 from torch._dynamo.utils import dynamo_timed, lazy_format_graph_code
+from torch._functorch._aot_autograd.input_output_analysis import INPUT_ALIAS_TYPES
 from torch._functorch.aot_autograd import MutationType
 from torch._functorch.compile_utils import fx_graph_cse
 from torch._inductor.constant_folding import constant_fold, replace_node_with_constant
@@ -37,10 +38,12 @@ def replace_params_with_constants(
     params = gm.graph.find_nodes(op="placeholder")
     fake_inp_nodes = params[: len(params)]
     preserved_arg_indices = []
+    # Skipping the non-input index spaces matters here: an output-space base_idx
+    # would preserve whichever parameter happened to share that number.
     aliased_input_args = [
         out_info.base_idx
         for out_info in fw_metadata.output_info
-        if out_info.base_idx is not None
+        if out_info.base_idx is not None and out_info.output_type in INPUT_ALIAS_TYPES
     ]
 
     # TODO (tmanlaibaatar) figure out why this is different
@@ -125,12 +128,16 @@ def _freeze(
     # TODO - further restrict cse ? right now needed to dedup aliasing ops
     cse_graph = fx_graph_cse(aot_autograd_gm.graph)
     aot_autograd_gm.graph = cse_graph
-    aot_autograd_gm.recompile()
 
     aot_example_inputs = [example_inputs[ind] for ind in preserved_arg_indices]
     freezing_passes(aot_autograd_gm, aot_example_inputs)
 
-    constant_fold(aot_autograd_gm)
+    # Freezing patterns (e.g. concat-linear) can create identical op chains on the
+    # same constants; dedup them before constant_fold turns each into its own frozen param.
+    aot_autograd_gm.graph = fx_graph_cse(aot_autograd_gm.graph)
+
+    keep_cheap_widenings = not config.aot_inductor.use_runtime_constant_folding
+    constant_fold(aot_autograd_gm, keep_cheap_widenings=keep_cheap_widenings)
     # invalidate nn Modules
     if config.freezing_discard_parameters:
         invalidate_eager_modules()

@@ -1,37 +1,98 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates
 # Owner(s): ["oncall: distributed"]
 
+import copy
 from contextlib import nullcontext
 
 import torch
 import torch.distributed as dist
+import torch.nn.functional as F
+from torch._dynamo.utils import deepcopy_to_fake_tensor
+from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
 from torch.distributed._functional_collectives import all_gather_tensor
 from torch.distributed._local_tensor import (
+    _LocalContiguous,
+    _without_torch_function_modes,
     local_tensor_mode,
     LocalIntNode,
     LocalRunnerMode,
     LocalTensor,
     LocalTensorMode,
     maybe_disable_local_tensor_mode,
+    maybe_run_for_local_tensor,
     rank_map,
     tensor_map,
 )
 from torch.distributed.tensor import (
     DeviceMesh,
     distribute_tensor,
+    DTensor,
     init_device_mesh,
     Partial,
     Replicate,
     Shard,
     zeros,
 )
+from torch.distributed.tensor._dtensor_spec import DTensorSpec, TensorMeta
+from torch.fx import symbolic_trace
+from torch.fx.passes.shape_prop import ShapeProp
+from torch.overrides import TorchFunctionMode
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
+    subtest,
     TestCase,
 )
 from torch.testing._internal.distributed._tensor.common_dtensor import reduce_local_int
+from torch.utils import _pytree as pytree
+
+
+class _RejectPlainTensors(TorchFunctionMode):
+    """
+    Fails any torch function call that receives a plain (non-LocalTensor) tensor.
+
+    Stands in for user modes that only know about user-visible tensors, e.g. a
+    type checker that rejects tensors it has not annotated. LocalTensor's
+    per-rank tensors are implementation details such a mode must never see.
+    """
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        for arg in pytree.tree_leaves((args, kwargs)):
+            if isinstance(arg, torch.Tensor) and not isinstance(arg, LocalTensor):
+                raise AssertionError(f"TorchFunctionMode saw a plain tensor in {func}")
+        return func(*args, **kwargs)
+
+
+class _RecordCalls(TorchFunctionMode):
+    """Records the name of every torch function call it sees."""
+
+    def __init__(self):
+        super().__init__()
+        self.calls: list[str] = []
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        self.calls.append(str(func))
+        return func(*args, **(kwargs or {}))
+
+
+@torch.library.custom_op(
+    "test_local_tensor::alloc_on_meta_with_inner_mode", mutates_args=()
+)
+def _alloc_on_meta_with_inner_mode(x: torch.Tensor) -> torch.Tensor:
+    with torch.device("meta"):
+        m = torch.empty(x.shape)
+    inner = _RecordCalls()
+    with inner:
+        torch.zeros(1)
+    return torch.tensor([int(m.device.type == "meta"), len(inner.calls)])
+
+
+@_alloc_on_meta_with_inner_mode.register_fake
+def _(x: torch.Tensor) -> torch.Tensor:
+    return torch.empty(2, dtype=torch.int64)
 
 
 class LocalTensorTestBase(TestCase):
@@ -105,11 +166,13 @@ class LocalTensorRankTest(LocalTensorTestBase):
 
 
 class LocalTensorWorldTest(LocalTensorTestBase):
+    rank = 0
+
     def setUp(self):
         super().setUp()
         torch.distributed.init_process_group(
             "fake",
-            rank=0,
+            rank=self.rank,
             world_size=self.world_size,
         )
 
@@ -121,6 +184,57 @@ class LocalTensorWorldTest(LocalTensorTestBase):
             pass
 
 
+class TestLocalTensorDistribute(LocalTensorWorldTest):
+    world_size = 4
+
+    @parametrize("mesh_shape", [subtest((4,), "flat"), subtest((2, 2), "grid")])
+    @parametrize("op", ["add_", "copy_", "add_out"])
+    def test_replicate_plain_tensor_mutation(self, device, mesh_shape, op):
+        initial = torch.zeros(4, 2, device=device)
+        update = torch.ones_like(initial)
+        with LocalTensorMode(self.world_size) as mode:
+            mesh = init_device_mesh(self.device_type, mesh_shape)
+            repl = [Replicate()] * mesh.ndim
+            acc = distribute_tensor(initial, mesh, repl)
+            sharded = [Shard(0)] + repl[1:]
+            rhs = distribute_tensor(update, mesh, sharded).redistribute(placements=repl)
+            if op == "add_out":
+                result = torch.add(acc, rhs, out=acc)
+            else:
+                result = getattr(acc, op)(rhs)
+            self.assertIs(result, acc)
+            self.assertEqual(acc.to_local(), update)
+
+            local = acc.to_local()
+            self.assertIsInstance(local, LocalTensor)
+            with mode.disable():
+                local._local_tensors[0].add_(1)
+                for rank in range(1, self.world_size):
+                    self.assertEqual(local._local_tensors[rank], update)
+
+    def test_replicate_plain_tensor_batch_norm(self, device):
+        inp = torch.arange(32, device=device, dtype=torch.float32).reshape(4, 2, 2, 2)
+        mean = torch.zeros(2, device=device)
+        var = torch.ones(2, device=device)
+        ref_mean, ref_var = mean.clone(), var.clone()
+        expected = F.batch_norm(inp, ref_mean, ref_var, training=True, momentum=0.1)
+        with LocalTensorMode(self.world_size):
+            mesh = init_device_mesh(self.device_type, (self.world_size,))
+            repl = [Replicate()]
+            # Sharding creates LocalTensor locals so batch_norm runs once per rank.
+            x = distribute_tensor(inp, mesh, [Shard(0)]).redistribute(placements=repl)
+            dt_mean = distribute_tensor(mean, mesh, repl)
+            dt_var = distribute_tensor(var, mesh, repl)
+            result = F.batch_norm(x, dt_mean, dt_var, training=True, momentum=0.1)
+            self.assertEqual(result.to_local(), expected)
+            self.assertEqual(dt_mean.to_local(), ref_mean)
+            self.assertEqual(dt_var.to_local(), ref_var)
+
+
+instantiate_device_type_tests(TestLocalTensorDistribute, globals())
+
+
+@instantiate_parametrized_tests
 class TestLocalTensorWorld2(LocalTensorWorldTest):
     world_size = 2
 
@@ -244,6 +358,413 @@ class TestLocalTensorWorld2(LocalTensorWorldTest):
         result = node1.le(node2)
         self.assertTrue(bool(result))
 
+    def test_local_int_node_has_no_hint(self):
+        node = LocalIntNode({0: 3, 1: 5})
+        self.assertFalse(node.has_hint())
+        self.assertFalse(torch.SymInt(node).has_hint())
+
+    @parametrize("full_slice", [False, True])
+    @parametrize("leading_one", [False, True])
+    def test_index_put_with_rank_varying_rows(self, full_slice, leading_one):
+        """Indexed assignment whose value has a different row count per rank,
+        optionally behind a constant size-1 leading dim (which gets stripped)."""
+        values = {
+            0: torch.arange(6.0).reshape(3, 2),
+            1: torch.arange(10.0).reshape(5, 2),
+        }
+        indices = {0: torch.tensor([2, 0, 1]), 1: torch.tensor([4, 3, 2, 1, 0])}
+        with LocalTensorMode(self.world_size):
+            out = LocalTensor({r: torch.zeros_like(v) for r, v in values.items()})
+            index = LocalTensor(indices)
+            value = LocalTensor(values)
+            if leading_one:
+                value = value.unsqueeze(0)
+            out[(index, slice(None)) if full_slice else index] = value
+        for r, v in values.items():
+            expected = torch.zeros_like(v)
+            expected[indices[r]] = v
+            self.assertEqual(out._local_tensors[r], expected)
+
+    def test_per_rank_bookkeeping_hidden_from_torch_function_modes(self):
+        """LocalTensor's simulator work (per-rank ops, comparing and copying the
+        per-rank tensors, per-rank RNG state) must not expose per-rank tensors
+        to user TorchFunctionModes. Each operation runs under a mode that
+        rejects plain tensors and its result is checked outside the mode; a
+        final positive control checks that the mode does fire on a leak."""
+        replicated = {0: torch.tensor([1.0, 2.0]), 1: torch.tensor([1.0, 2.0])}
+        rank_ints = {0: torch.tensor([1, 2]), 1: torch.tensor([3, 4])}
+        mats = {
+            0: torch.arange(6.0).reshape(2, 3),
+            1: torch.arange(6.0).reshape(2, 3) + 10,
+        }
+
+        def enter_nested_mode():
+            with LocalTensorMode(self.world_size):
+                pass
+
+        def check_deepcopy(out):
+            self.assertEqual(out, lt_mats)
+            for r, mat in mats.items():
+                self.assertIsNot(out._local_tensors[r], mat)
+
+        def check_contiguous(out):
+            self.assertTrue(out.is_contiguous())
+            self.assertEqual(out, LocalTensor({r: m.t() for r, m in mats.items()}))
+
+        def check_reconcile(out):
+            self.assertEqual(out, replicated[0])
+            self.assertFalse(out.requires_grad)
+
+        with LocalTensorMode(self.world_size):
+            mesh = self.build_device_mesh()
+            lt_replicated = LocalTensor(replicated)
+            lt_ints = LocalTensor(rank_ints)
+            lt_mats = LocalTensor(mats)
+            lt_mats_copy = LocalTensor({r: m.clone() for r, m in mats.items()})
+            cases = {
+                "construct": (
+                    lambda: LocalTensor(mats),
+                    lambda out: self.assertEqual(out, lt_mats),
+                ),
+                "tolist_replicated": (
+                    lt_replicated.tolist,
+                    lambda out: self.assertEqual(out, [1.0, 2.0]),
+                ),
+                "tolist_per_rank_ints": (
+                    lt_ints.tolist,
+                    lambda out: self.assertEqual(
+                        [x.node._local_ints for x in out],
+                        [{0: 1, 1: 3}, {0: 2, 1: 4}],
+                    ),
+                ),
+                "reconcile": (lt_replicated.reconcile, check_reconcile),
+                "numpy": (
+                    lt_replicated.numpy,
+                    lambda out: self.assertEqual(out.tolist(), [1.0, 2.0]),
+                ),
+                "is_contiguous": (lt_mats.is_contiguous, self.assertTrue),
+                "contiguous": (lambda: lt_mats.t().contiguous(), check_contiguous),
+                "contiguous_kwargs": (
+                    lambda: _LocalContiguous.apply(
+                        lt_mats.t(), memory_format=torch.contiguous_format
+                    ),
+                    check_contiguous,
+                ),
+                "repr": (
+                    lambda: repr(lt_mats),
+                    lambda out: self.assertIn("LocalTensor(", out),
+                ),
+                "deepcopy": (lambda: copy.deepcopy(lt_mats), check_deepcopy),
+                "sync_meta": (lt_mats._sync_meta, None),
+                "manual_seed": (lambda: torch.manual_seed(0), None),
+                "enter_mode": (enter_nested_mode, None),
+                # The DTensor constructor reads storage_offset from C++, which
+                # dispatches into LocalTensor without a torch function call, so
+                # the user mode is still active inside __torch_dispatch__. The
+                # Replicate broadcast writes into its input, hence the copy.
+                "distribute_tensor": (
+                    lambda: distribute_tensor(lt_mats_copy, mesh, [Replicate()]),
+                    lambda out: self.assertEqual(
+                        out.to_local(), LocalTensor(dict.fromkeys(mats, mats[0]))
+                    ),
+                ),
+            }
+            for name, (op, check) in cases.items():
+                with self.subTest(op=name):
+                    with _RejectPlainTensors():
+                        out = op()
+                    if check is not None:
+                        check(out)
+
+            with self.assertRaisesRegex(AssertionError, "saw a plain tensor"):
+                with _RejectPlainTensors():
+                    torch.add(mats[0], 1)
+
+    def test_subclass_dispatch_hidden_from_torch_function_modes(self):
+        """With no LocalTensorMode active, an op C++ issues without a torch
+        function call (here the DTensor constructor reading storage_offset)
+        goes through LocalTensor.__torch_dispatch__, which re-dispatches it
+        under a LocalTensorMode. A user mode must see the same calls as when
+        the DTensor wraps a plain tensor, as on a real rank."""
+        mesh = self.build_device_mesh()
+        plain = torch.arange(4.0)
+        lt = LocalTensor({r: torch.arange(4.0) for r in range(self.world_size)})
+        spec = DTensorSpec(
+            mesh,
+            (Replicate(),),
+            tensor_meta=TensorMeta(plain.shape, plain.stride(), plain.dtype),
+        )
+
+        def construct_then_add(local):
+            recorder = _RecordCalls()
+            with recorder:
+                dt = DTensor(local, spec, requires_grad=False)
+                torch.add(local, 1)
+            return dt, recorder.calls
+
+        _, real_rank_calls = construct_then_add(plain)
+        dt, calls = construct_then_add(lt)
+        self.assertListEqual(calls, real_rank_calls)
+        self.assertEqual(calls[-1], str(torch.add))
+        self.assertIs(dt._local_tensor, lt)
+
+    def test_mesh_coordinates_hidden_from_torch_function_modes(self):
+        """LocalTensorMode computes every rank's mesh coordinates on first use,
+        while a real rank reads its own from an attribute. A user mode must see
+        the same calls as on a real rank, whether the mesh was built outside
+        LocalTensorMode (plain rank map) or inside it (LocalTensor rank map)."""
+        mesh_outside = self.build_device_mesh()
+        recorder = _RecordCalls()
+        with recorder:
+            mesh_outside.get_coordinate()
+        real_rank_calls = recorder.calls
+
+        with LocalTensorMode(self.world_size) as lm:
+            mesh_inside = self.build_device_mesh()
+            for label, mesh in (("outside", mesh_outside), ("inside", mesh_inside)):
+                with self.subTest(mesh_built=label):
+                    # Both meshes map to the same coordinate cache entry, so
+                    # without clearing it the second subtest would hit the
+                    # cache and never compute the coordinates under test.
+                    lm._coordinate_cache.clear()
+                    recorder = _RecordCalls()
+                    with recorder:
+                        coords = mesh.get_coordinate()
+                    self.assertListEqual(recorder.calls, real_rank_calls)
+                    self.assertEqual(
+                        [c.node._local_ints for c in coords], [{0: 0, 1: 1}]
+                    )
+
+    def test_rng_state_save_restore_hidden_from_torch_function_modes(self):
+        """Running code once per rank saves and restores the RNG state around
+        each rank's run, which on accelerator hosts constructs torch.device
+        objects (CPU-only hosts make no visible calls either way). Each rank's
+        run must show a user mode exactly what a real rank's run shows."""
+
+        @maybe_run_for_local_tensor
+        def add_one(x):
+            return x + 1
+
+        def record(fn):
+            recorder = _RecordCalls()
+            with recorder:
+                out = fn()
+            return out, recorder.calls
+
+        plain = torch.zeros(2)
+        lt = LocalTensor({r: torch.zeros(2) for r in range(self.world_size)})
+        real_rank_calls = {
+            "maybe_run_for_local_tensor": record(lambda: add_one(plain))[1],
+            "manual_seed_per_rank": record(lambda: torch.manual_seed(1))[1],
+            "initial_seed": record(torch.initial_seed)[1],
+        }
+        self.assertEqual(
+            real_rank_calls["maybe_run_for_local_tensor"], [str(torch.Tensor.add)]
+        )
+        per_rank_seed = torch.SymInt(LocalIntNode({0: 1, 1: 2}))
+        with LocalTensorMode(self.world_size):
+            cases = {
+                "maybe_run_for_local_tensor": (
+                    lambda: add_one(lt),
+                    lambda out: self.assertEqual(
+                        out,
+                        LocalTensor({r: torch.ones(2) for r in range(self.world_size)}),
+                    ),
+                ),
+                "manual_seed_per_rank": (
+                    lambda: torch.manual_seed(per_rank_seed),
+                    None,
+                ),
+                "initial_seed": (
+                    torch.initial_seed,
+                    lambda out: self.assertEqual(out.node._local_ints, {0: 1, 1: 2}),
+                ),
+            }
+            for name, (fn, check) in cases.items():
+                with self.subTest(op=name):
+                    out, calls = record(fn)
+                    self.assertListEqual(calls, real_rank_calls[name] * self.world_size)
+                    if check is not None:
+                        check(out)
+
+    def test_inner_torch_function_modes_work_inside_dispatched_ops(self):
+        """Hiding outer TorchFunctionModes during dispatch must not disable
+        inner modes (such as torch.device) or subclass __torch_function__,
+        whether entered with an empty or non-empty outer mode stack."""
+        expected = torch.tensor([1, 1])
+        plain = torch.zeros(2, 3)
+        self.assertEqual(_alloc_on_meta_with_inner_mode(plain), expected)
+
+        lt = LocalTensor({r: torch.zeros(2, 3) for r in range(self.world_size)})
+        for use_outer in (False, True):
+            outer_ctx = _RejectPlainTensors if use_outer else nullcontext
+            with self.subTest(path="LocalTensorMode_lt", outer_mode=use_outer):
+                with LocalTensorMode(self.world_size), outer_ctx():
+                    out = _alloc_on_meta_with_inner_mode(lt)
+                self.assertEqual(out, expected)
+
+            with self.subTest(path="subclass_dispatch", outer_mode=use_outer):
+                with outer_ctx():
+                    out = _alloc_on_meta_with_inner_mode(lt)
+                self.assertEqual(out, expected)
+
+        with self.subTest(path="LocalTensorMode_plain"):
+            with LocalTensorMode(self.world_size):
+                out = _alloc_on_meta_with_inner_mode(plain)
+            self.assertEqual(out, expected)
+
+        with self.subTest(path="LocalTensorMode_plain_with_outer_recorder"):
+            recorder = _RecordCalls()
+            with LocalTensorMode(self.world_size), recorder:
+                out = _alloc_on_meta_with_inner_mode(plain)
+            self.assertEqual(out, expected)
+            self.assertEqual(len(recorder.calls), 1)
+
+        op = torch.ops.test_local_tensor.alloc_on_meta_with_inner_mode.default
+        with self.subTest(path="direct_LocalTensor_dispatch_with_outer_mode"):
+            with _RejectPlainTensors():
+                out = LocalTensor.__torch_dispatch__(op, (LocalTensor,), (lt,), {})
+            self.assertEqual(out, expected)
+
+        with self.subTest(path="direct_LocalTensorMode_dispatch_with_outer_mode"):
+            with LocalTensorMode(self.world_size) as lm, _RejectPlainTensors():
+                out = lm.__torch_dispatch__(op, (LocalTensor,), (lt,), {})
+            self.assertEqual(out, expected)
+
+        class _TrackSubclass(torch.Tensor):
+            calls: list[str] = []
+
+            @classmethod
+            def __torch_function__(cls, func, types, args=(), kwargs=None):
+                cls.calls.append(str(func))
+                return super().__torch_function__(func, types, args, kwargs or {})
+
+        with self.subTest(path="without_modes_stack_order_and_subclass"):
+            outer1 = _RecordCalls()
+            outer2 = _RecordCalls()
+            sub = _TrackSubclass(torch.ones(2))
+            _TrackSubclass.calls = []
+            with outer1, outer2:
+                with _without_torch_function_modes():
+                    self.assertEqual(torch._C._len_torch_function_stack(), 0)
+                    with torch.device("meta"):
+                        meta_t = torch.empty(2)
+                    inner = _RecordCalls()
+                    with inner:
+                        torch.zeros(1)
+                    _ = sub + 1
+                self.assertEqual(torch._C._len_torch_function_stack(), 2)
+                self.assertIs(torch._C._get_function_stack_at(0), outer1)
+                self.assertIs(torch._C._get_function_stack_at(1), outer2)
+                with self.assertRaisesRegex(RuntimeError, "restore_check"):
+                    with _without_torch_function_modes():
+                        raise RuntimeError("restore_check")
+                self.assertEqual(torch._C._len_torch_function_stack(), 2)
+                self.assertIs(torch._C._get_function_stack_at(0), outer1)
+                self.assertIs(torch._C._get_function_stack_at(1), outer2)
+            self.assertEqual(meta_t.device.type, "meta")
+            self.assertEqual(len(inner.calls), 1)
+            self.assertEqual(len(_TrackSubclass.calls), 1)
+            self.assertEqual(outer1.calls, [])
+            self.assertEqual(outer2.calls, [])
+
+    def test_deepcopy_to_fake_tensor_with_local_tensor(self):
+        """LocalTensor.__deepcopy__ must cooperate with FakeCopyMode, preserve
+        Parameter/Buffer metadata, aliasing, strides, memo identity, and
+        mismatched rank sets, while hiding per-rank copies from user modes."""
+
+        class Mod(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.buf_even = torch.nn.Buffer(
+                    LocalTensor({0: torch.ones(4), 1: torch.ones(4) * 2})
+                )
+                self.register_buffer(
+                    "buf_uneven",
+                    LocalTensor({0: torch.ones(2, 3), 1: torch.ones(4, 3)}),
+                )
+                self.weight = torch.nn.Parameter(
+                    LocalTensor({0: torch.ones(4), 1: torch.ones(4) * 3})
+                )
+
+            def forward(self, x):
+                return x * self.buf_even + self.weight
+
+        mod = Mod()
+        fake_mode = FakeTensorMode()
+        mod_fake = deepcopy_to_fake_tensor(mod, fake_mode)
+        self.assertIsInstance(mod_fake.weight, torch.nn.Parameter)
+        self.assertIsInstance(mod_fake.buf_even, torch.nn.Buffer)
+        self.assertTrue(mod_fake.weight.requires_grad)
+        self.assertTrue(mod_fake.weight.is_leaf)
+        self.assertIsNone(mod_fake.weight.grad_fn)
+        for name in ("buf_even", "buf_uneven", "weight"):
+            t = getattr(mod_fake, name)
+            self.assertIsInstance(t, LocalTensor)
+            for r in t._ranks:
+                self.assertIsInstance(t._local_tensors[r], FakeTensor)
+
+        gm = symbolic_trace(mod)
+        with fake_mode:
+            ShapeProp(gm, fake_mode=fake_mode).propagate(torch.empty(4))
+
+        lt_uneven = LocalTensor(
+            {0: torch.ones(2, 3), 1: torch.ones(4, 3)}, requires_grad=True
+        )
+        with LocalTensorMode(self.world_size), _RejectPlainTensors():
+            copied = copy.deepcopy(lt_uneven)
+        self.assertEqual(copied, lt_uneven)
+        self.assertTrue(copied.requires_grad)
+        self.assertTrue(copied.is_leaf)
+        self.assertIsNone(copied.grad_fn)
+        for r in lt_uneven._ranks:
+            self.assertIsNot(copied._local_tensors[r], lt_uneven._local_tensors[r])
+
+        with _RejectPlainTensors():
+            fake_under_reject = deepcopy_to_fake_tensor(lt_uneven, FakeTensorMode())
+        for r in lt_uneven._ranks:
+            self.assertIsInstance(fake_under_reject._local_tensors[r], FakeTensor)
+
+        c1, c2 = copy.deepcopy([lt_uneven, lt_uneven])
+        self.assertIs(c1, c2)
+        f1, f2 = deepcopy_to_fake_tensor([lt_uneven, lt_uneven], FakeTensorMode())
+        self.assertIs(f1, f2)
+        self.assertIsNot(lt_uneven.__deepcopy__(None), lt_uneven)
+
+        lt_sub = LocalTensor({0: torch.ones(2), 1: torch.ones(2) * 2})
+        lt_all = LocalTensor({r: torch.ones(2) * r for r in range(4)})
+        with LocalTensorMode(4):
+            self.assertEqual(copy.deepcopy(lt_sub)._ranks, frozenset({0, 1}))
+            f_sub = deepcopy_to_fake_tensor(lt_sub, FakeTensorMode())
+            self.assertEqual(f_sub._ranks, frozenset({0, 1}))
+            for r in f_sub._ranks:
+                self.assertIsInstance(f_sub._local_tensors[r], FakeTensor)
+        with LocalTensorMode(2):
+            self.assertEqual(copy.deepcopy(lt_all)._ranks, frozenset(range(4)))
+            f_all = deepcopy_to_fake_tensor(lt_all, FakeTensorMode())
+            self.assertEqual(f_all._ranks, frozenset(range(4)))
+            for r in f_all._ranks:
+                self.assertIsInstance(f_all._local_tensors[r], FakeTensor)
+
+        b0, b1 = torch.arange(6.0), torch.arange(6.0) + 10
+        lt_a = LocalTensor({0: b0, 1: b1})
+        lt_b = LocalTensor({0: b0[2:5], 1: b1[2:5]})
+        ca, cb = copy.deepcopy((lt_a, lt_b))
+        self.assertEqual(
+            ca._local_tensors[0].untyped_storage()._cdata,
+            cb._local_tensors[0].untyped_storage()._cdata,
+        )
+        self.assertEqual(cb._local_tensors[0].storage_offset(), 2)
+        fa, fb = deepcopy_to_fake_tensor((lt_a, lt_b), FakeTensorMode())
+        self.assertEqual(
+            fa._local_tensors[0].untyped_storage()._cdata,
+            fb._local_tensors[0].untyped_storage()._cdata,
+        )
+        self.assertEqual(fb._local_tensors[0].storage_offset(), 2)
+
+        lt_exp = LocalTensor({0: torch.ones(1).expand(4), 1: torch.ones(1).expand(4)})
+        self.assertEqual(copy.deepcopy(lt_exp)._local_tensors[0].stride(), (0,))
+
     def test_data_ptr_raises(self):
         """data_ptr() on a LocalTensor should raise instead of returning 0."""
         local_tensors = {
@@ -274,6 +795,22 @@ class TestLocalTensorWorld2(LocalTensorWorldTest):
         for r in range(self.world_size):
             self.assertEqual(lt._local_tensors[r], torch.full((2, 3), float(r)))
             self.assertEqual(scaled._local_tensors[r], torch.full((2, 3), float(r) * 2))
+
+    def test_maybe_run_for_local_tensor_nested_result(self):
+        # Nested results with the same structure on every rank are combined leaf
+        # by leaf.
+        @maybe_run_for_local_tensor
+        def nested(rank):
+            return rank, ((rank * 2, 5), (torch.full((2,), float(rank)),))
+
+        with LocalTensorMode(self.world_size):
+            rank, ((doubled, five), (tensor,)) = nested(dist.get_rank())
+        self.assertEqual(rank.node._local_ints, {0: 0, 1: 1})
+        self.assertEqual(doubled.node._local_ints, {0: 0, 1: 2})
+        self.assertEqual(five, 5)
+        self.assertIsInstance(tensor, LocalTensor)
+        for r in range(self.world_size):
+            self.assertEqual(tensor._local_tensors[r], torch.full((2,), float(r)))
 
 
 class TestLocalTensorRankWorld2(LocalTensorRankTest):
@@ -643,6 +1180,7 @@ class TestLocalTensorRankWorld3(LocalTensorRankTest):
                 )
 
 
+@instantiate_parametrized_tests
 class TestLocalTensorWorld3(LocalTensorWorldTest):
     world_size = 3
 
@@ -681,6 +1219,123 @@ class TestLocalTensorWorld3(LocalTensorWorldTest):
             )
             print(lt_output_tensor)
             self.assertEqual(lt_output_tensor, expected_output)
+
+    @parametrize(
+        "factor,expected",
+        [
+            (3.0, 18.0),  # 3 * (1+2+3) = 18
+            (torch.tensor([5.0]), 30.0),  # 5 * (1+2+3) = 30
+        ],
+    )
+    def test_premul_sum_all_reduce(self, factor, expected):
+        """PREMUL_SUM all_reduce: scalar and 1-element tensor factors."""
+        fake_pg = torch.distributed.distributed_c10d._get_default_group()
+        shards = {
+            0: torch.tensor([1.0]),
+            1: torch.tensor([2.0]),
+            2: torch.tensor([3.0]),
+        }
+        with LocalTensorMode(self.world_size):
+            lt = LocalTensor({k: v.clone() for k, v in shards.items()})
+            dist.all_reduce(lt, op=dist.ReduceOp.PREMUL_SUM(factor), group=fake_pg)
+            self.assertEqual(lt, torch.tensor([expected]))
+            self.assertEqual(lt.dtype, torch.float32)
+
+    def test_premul_sum_all_reduce_0dim(self):
+        """0-dim shards must not fail copy_ when the factor is a scalar."""
+        fake_pg = torch.distributed.distributed_c10d._get_default_group()
+        shards = {
+            0: torch.tensor(1.0),
+            1: torch.tensor(2.0),
+            2: torch.tensor(3.0),
+        }
+        with LocalTensorMode(self.world_size):
+            lt = LocalTensor({k: v.clone() for k, v in shards.items()})
+            # 3 * (1+2+3) = 18
+            dist.all_reduce(lt, op=dist.ReduceOp.PREMUL_SUM(3.0), group=fake_pg)
+            self.assertEqual(lt, torch.tensor(18.0))
+            self.assertEqual(lt.dim(), 0)
+            self.assertEqual(lt.dtype, torch.float32)
+
+    def test_premul_sum_reduce_scatter_single(self):
+        """PREMUL_SUM reduce_scatter_single: factor * sum, then scatter."""
+        fake_pg = torch.distributed.distributed_c10d._get_default_group()
+        shards = {
+            0: torch.tensor([1.0, 2.0, 3.0]),
+            1: torch.tensor([10.0, 20.0, 30.0]),
+            2: torch.tensor([100.0, 200.0, 300.0]),
+        }
+        with LocalTensorMode(self.world_size):
+            lt_in = LocalTensor({k: v.clone() for k, v in shards.items()})
+            lt_out = torch.zeros(
+                lt_in.size(0) // fake_pg.size(),
+                dtype=lt_in.dtype,
+                device=lt_in.device,
+            )
+            # 2 * [111,222,333] = [222,444,666], then scatter
+            dist.reduce_scatter_single(
+                lt_out,
+                lt_in,
+                op=dist.ReduceOp.PREMUL_SUM(2.0),
+                group=fake_pg,
+            )
+            self.assertEqual(
+                lt_out,
+                LocalTensor(
+                    {
+                        0: torch.tensor([222.0]),
+                        1: torch.tensor([444.0]),
+                        2: torch.tensor([666.0]),
+                    }
+                ),
+            )
+
+    def test_premul_sum_all_reduce_coalesced(self):
+        """PREMUL_SUM through all_reduce_coalesced (_local_allreduce_coalesced_)."""
+        fake_pg = torch.distributed.distributed_c10d._get_default_group()
+        shards = {
+            0: torch.tensor([1.0]),
+            1: torch.tensor([2.0]),
+            2: torch.tensor([3.0]),
+        }
+        with LocalTensorMode(self.world_size):
+            lt = LocalTensor({k: v.clone() for k, v in shards.items()})
+            # 3 * (1+2+3) = 18
+            dist.all_reduce_coalesced(
+                [lt], op=dist.ReduceOp.PREMUL_SUM(3.0), group=fake_pg
+            )
+            self.assertEqual(lt, torch.tensor([18.0]))
+            self.assertEqual(lt.dtype, torch.float32)
+
+    def test_premul_sum_reduce_scatter_tensor_coalesced(self):
+        """PREMUL_SUM through reduce_scatter_tensor_coalesced."""
+        fake_pg = torch.distributed.distributed_c10d._get_default_group()
+        shards = {
+            0: torch.tensor([1.0, 2.0, 3.0]),
+            1: torch.tensor([10.0, 20.0, 30.0]),
+            2: torch.tensor([100.0, 200.0, 300.0]),
+        }
+        with LocalTensorMode(self.world_size):
+            lt_in = LocalTensor({k: v.clone() for k, v in shards.items()})
+            lt_out = torch.zeros(
+                lt_in.size(0) // fake_pg.size(),
+                dtype=lt_in.dtype,
+                device=lt_in.device,
+            )
+            opts = dist.ReduceScatterOptions()
+            opts.reduceOp = dist.ReduceOp.PREMUL_SUM(2.0)
+            # 2 * [111,222,333] = [222,444,666], then scatter
+            fake_pg.reduce_scatter_tensor_coalesced([lt_out], [lt_in], opts)
+            self.assertEqual(
+                lt_out,
+                LocalTensor(
+                    {
+                        0: torch.tensor([222.0]),
+                        1: torch.tensor([444.0]),
+                        2: torch.tensor([666.0]),
+                    }
+                ),
+            )
 
     def test_all_gather_into_tensor_collective(self):
         """Test that all_gather_into_tensor collective operation works correctly with LocalTensor."""
@@ -914,6 +1569,240 @@ class TestLocalTensorWorld4(LocalTensorWorldTest):
         self.assertIsInstance(coord.node, LocalIntNode)
         expected = {r: r for r in range(self.world_size)}
         self.assertEqual(coord.node._local_ints, expected)
+
+
+class TestLocalTensorWorld12(LocalTensorWorldTest):
+    world_size = 12
+
+    def test_dist_get_rank_permuted_row(self):
+        # 3x4 mesh row with caller order; siblings mirror the same permutation.
+        sub_ranks = [0, 3, 1, 2]
+        sub_pg = dist.new_group(ranks=sub_ranks, sort_ranks=False)
+        self.assertEqual(dist.get_process_group_ranks(sub_pg), sub_ranks)
+        with LocalTensorMode(self.world_size):
+            rank = dist.get_rank(sub_pg)
+            self.assertEqual(
+                set(rank.node._local_ints.keys()), set(range(self.world_size))
+            )
+            # Fibers [0,3,1,2], [4,7,5,6], [8,11,9,10]
+            expected = {
+                0: 0,
+                3: 1,
+                1: 2,
+                2: 3,
+                4: 0,
+                7: 1,
+                5: 2,
+                6: 3,
+                8: 0,
+                11: 1,
+                9: 2,
+                10: 3,
+            }
+            self.assertEqual(rank.node._local_ints, expected)
+
+    def test_allgather_permuted_row(self):
+        sub_ranks = [0, 3, 1, 2]
+        sub_pg = dist.new_group(ranks=sub_ranks, sort_ranks=False)
+        shards = {r: torch.tensor([float(r)]) for r in range(self.world_size)}
+        with LocalTensorMode(self.world_size):
+            lt = LocalTensor(shards)
+            out = torch.zeros(len(sub_ranks), dtype=torch.float32)
+            dist.all_gather_single(out, lt, group=sub_pg)
+            self.assertEqual(out._local_tensors[0].tolist(), [0.0, 3.0, 1.0, 2.0])
+            self.assertEqual(out._local_tensors[4].tolist(), [4.0, 7.0, 5.0, 6.0])
+            self.assertEqual(out._local_tensors[8].tolist(), [8.0, 11.0, 9.0, 10.0])
+
+    def test_reduce_scatter_permuted_row(self):
+        sub_ranks = [0, 3, 1, 2]
+        sub_pg = dist.new_group(ranks=sub_ranks, sort_ranks=False)
+        with LocalTensorMode(self.world_size):
+            lt_in = LocalTensor(
+                {
+                    r: torch.tensor([float(100 * r + i) for i in range(len(sub_ranks))])
+                    for r in range(self.world_size)
+                }
+            )
+            lt_out = torch.zeros(1)
+            dist.reduce_scatter_single(lt_out, lt_in, group=sub_pg)
+            for fiber, base in zip(
+                ((0, 3, 1, 2), (4, 7, 5, 6), (8, 11, 9, 10)),
+                (600.0, 2200.0, 3800.0),
+            ):
+                for i, r in enumerate(fiber):
+                    self.assertEqual(lt_out._local_tensors[r].item(), base + 4 * i)
+
+    def test_all_to_all_permuted_row(self):
+        sub_ranks = [0, 3, 1, 2]
+        sub_pg = dist.new_group(ranks=sub_ranks, sort_ranks=False)
+        with LocalTensorMode(self.world_size):
+            lt_in = LocalTensor(
+                {
+                    r: torch.tensor([float(100 * r + i) for i in range(len(sub_ranks))])
+                    for r in range(self.world_size)
+                }
+            )
+            lt_out = torch.zeros(len(sub_ranks), dtype=torch.float32)
+            dist.all_to_all_single(lt_out, lt_in, group=sub_pg)
+            for fiber in ((0, 3, 1, 2), (4, 7, 5, 6), (8, 11, 9, 10)):
+                for i, dst in enumerate(fiber):
+                    self.assertEqual(
+                        lt_out._local_tensors[dst].tolist(),
+                        [100.0 * src + i for src in fiber],
+                    )
+
+    def test_broadcast_permuted_row(self):
+        # Global src=3 -> group-local 1 on [0,3,1,2]; siblings use local 1 (7, 11).
+        sub_ranks = [0, 3, 1, 2]
+        sub_pg = dist.new_group(ranks=sub_ranks, sort_ranks=False)
+        shards = {r: torch.tensor([float(r)]) for r in range(self.world_size)}
+        with LocalTensorMode(self.world_size):
+            lt = LocalTensor({r: t.clone() for r, t in shards.items()})
+            dist.broadcast(lt, src=3, group=sub_pg)
+            for r in (0, 3, 1, 2):
+                self.assertEqual(lt._local_tensors[r].item(), 3.0)
+            for r in (4, 7, 5, 6):
+                self.assertEqual(lt._local_tensors[r].item(), 7.0)
+            for r in (8, 11, 9, 10):
+                self.assertEqual(lt._local_tensors[r].item(), 11.0)
+
+    def test_scatter_permuted_row(self):
+        # Global src=3 -> group-local 1 on [0,3,1,2]; siblings use local 1 (7, 11).
+        from torch.distributed._local_tensor._c10d import _local_scatter_
+
+        sub_ranks = [0, 3, 1, 2]
+        sub_pg = dist.new_group(ranks=sub_ranks, sort_ranks=False)
+        with LocalTensorMode(self.world_size):
+            scatter_list = [
+                LocalTensor(
+                    {
+                        r: torch.tensor([float(100 * r + i)])
+                        for r in range(self.world_size)
+                    }
+                )
+                for i in range(len(sub_ranks))
+            ]
+            out = LocalTensor({r: torch.zeros(1) for r in range(self.world_size)})
+            _local_scatter_([out], [scatter_list], sub_pg, root_rank=1)
+            for r, i in zip((0, 3, 1, 2), range(4)):
+                self.assertEqual(out._local_tensors[r].item(), 300.0 + i)
+            for r, i in zip((4, 7, 5, 6), range(4)):
+                self.assertEqual(out._local_tensors[r].item(), 700.0 + i)
+            for r, i in zip((8, 11, 9, 10), range(4)):
+                self.assertEqual(out._local_tensors[r].item(), 1100.0 + i)
+
+    def test_broadcast_strided_group(self):
+        sub_pg = dist.new_group(ranks=[0, 4, 8])
+        with LocalTensorMode(self.world_size):
+            lt = LocalTensor(
+                {r: torch.tensor([float(r)]) for r in range(self.world_size)}
+            )
+            dist.broadcast(lt, src=4, group=sub_pg)
+            for fiber in ((0, 4, 8), (1, 5, 9), (2, 6, 10), (3, 7, 11)):
+                for r in fiber:
+                    self.assertEqual(lt._local_tensors[r].item(), float(fiber[1]))
+
+    def test_scatter_strided_group(self):
+        from torch.distributed._local_tensor._c10d import _local_scatter_
+
+        sub_pg = dist.new_group(ranks=[0, 4, 8])
+        with LocalTensorMode(self.world_size):
+            scatter_list = [
+                LocalTensor(
+                    {
+                        r: torch.tensor([float(100 * r + i)])
+                        for r in range(self.world_size)
+                    }
+                )
+                for i in range(3)
+            ]
+            out = LocalTensor({r: torch.zeros(1) for r in range(self.world_size)})
+            _local_scatter_([out], [scatter_list], sub_pg, root_rank=1)
+            for fiber in ((0, 4, 8), (1, 5, 9), (2, 6, 10), (3, 7, 11)):
+                for i, r in enumerate(fiber):
+                    self.assertEqual(out._local_tensors[r].item(), 100.0 * fiber[1] + i)
+
+
+class TestLocalTensorWorld12Rank4(LocalTensorWorldTest):
+    world_size = 12
+    rank = 4
+
+    def test_broadcast_nonzero_offset_group(self):
+        sub_pg = dist.new_group(ranks=[4, 5, 6, 7])
+        with LocalTensorMode(self.world_size):
+            lt = LocalTensor(
+                {r: torch.tensor([float(r)]) for r in range(self.world_size)}
+            )
+            dist.broadcast(lt, src=5, group=sub_pg)
+            for fiber in ((0, 1, 2, 3), (4, 5, 6, 7), (8, 9, 10, 11)):
+                for r in fiber:
+                    self.assertEqual(lt._local_tensors[r].item(), float(fiber[1]))
+
+    def test_scatter_nonzero_offset_group(self):
+        from torch.distributed._local_tensor._c10d import _local_scatter_
+
+        sub_pg = dist.new_group(ranks=[4, 5, 6, 7])
+        with LocalTensorMode(self.world_size):
+            scatter_list = [
+                LocalTensor(
+                    {
+                        r: torch.tensor([float(100 * r + i)])
+                        for r in range(self.world_size)
+                    }
+                )
+                for i in range(4)
+            ]
+            out = LocalTensor({r: torch.zeros(1) for r in range(self.world_size)})
+            _local_scatter_([out], [scatter_list], sub_pg, root_rank=1)
+            for fiber in ((0, 1, 2, 3), (4, 5, 6, 7), (8, 9, 10, 11)):
+                for i, r in enumerate(fiber):
+                    self.assertEqual(out._local_tensors[r].item(), 100.0 * fiber[1] + i)
+
+    def test_broadcast_permuted_nonzero_offset_group(self):
+        sub_pg = dist.new_group(ranks=[4, 7, 5, 6], sort_ranks=False)
+        with LocalTensorMode(self.world_size):
+            lt = LocalTensor(
+                {r: torch.tensor([float(r)]) for r in range(self.world_size)}
+            )
+            dist.broadcast(lt, src=7, group=sub_pg)
+            for r in (0, 3, 1, 2):
+                self.assertEqual(lt._local_tensors[r].item(), 3.0)
+            for r in (4, 7, 5, 6):
+                self.assertEqual(lt._local_tensors[r].item(), 7.0)
+            for r in (8, 11, 9, 10):
+                self.assertEqual(lt._local_tensors[r].item(), 11.0)
+
+    def test_scatter_permuted_nonzero_offset_group(self):
+        from torch.distributed._local_tensor._c10d import _local_scatter_
+
+        sub_pg = dist.new_group(ranks=[4, 7, 5, 6], sort_ranks=False)
+        with LocalTensorMode(self.world_size):
+            scatter_list = [
+                LocalTensor(
+                    {
+                        r: torch.tensor([float(100 * r + i)])
+                        for r in range(self.world_size)
+                    }
+                )
+                for i in range(4)
+            ]
+            out = LocalTensor({r: torch.zeros(1) for r in range(self.world_size)})
+            _local_scatter_([out], [scatter_list], sub_pg, root_rank=1)
+            for r, i in zip((0, 3, 1, 2), range(4)):
+                self.assertEqual(out._local_tensors[r].item(), 300.0 + i)
+            for r, i in zip((4, 7, 5, 6), range(4)):
+                self.assertEqual(out._local_tensors[r].item(), 700.0 + i)
+            for r, i in zip((8, 11, 9, 10), range(4)):
+                self.assertEqual(out._local_tensors[r].item(), 1100.0 + i)
+
+    def test_prepare_collective_groups_rejects_misaligned_group(self):
+        from torch.distributed._local_tensor._c10d import _prepare_collective_groups
+
+        sub_pg = dist.new_group(ranks=[1, 2, 3, 4])
+        with self.assertRaisesRegex(
+            AssertionError, r"\[1, 2, 3, 4\].*are not a fiber of the global mesh"
+        ):
+            _prepare_collective_groups(sub_pg)
 
 
 class TestLocalTensorWorld8(LocalTensorWorldTest):

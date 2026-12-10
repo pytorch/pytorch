@@ -456,6 +456,11 @@ def can_auto_functionalize(
             continue
         return False
 
+    if isinstance(op, OpOverload) and torch._C._dispatch_has_kernel_for_dispatch_key(
+        op.name(), "Functionalize"
+    ):
+        return False
+
     if len(schema.returns) == 1 and isinstance(schema.returns[0].type, torch.NoneType):
         # Skip schema returns -> None
         return True
@@ -474,8 +479,6 @@ def can_auto_functionalize(
                     continue
                 # Not yet supported: List[Tensor] return.
                 return False
-        if torch._C._dispatch_has_kernel_for_dispatch_key(op.name(), "Functionalize"):
-            return False
     return True
 
 
@@ -789,16 +792,13 @@ def _do_auto_functionalize_v2_for_inplace_operator(
             **auto_func_kwargs,  # type: ignore[arg-type]
         )
 
-    # HOP returns (op_result, mutated_self_base).
-    # op_result aliases mutated_self_base (inplace semantics).
-    unwrapped_result = unwrapped_outs[0]
-    unwrapped_mutated_base = unwrapped_outs[1]
-
-    ctx.replace(base, unwrapped_mutated_base)
+    # The second HOP output is the updated self base.
+    ctx.replace(base, unwrapped_outs[1])
     ctx.commit_update(base)
     ctx.sync(base)
 
-    return ctx.wrap_tensors(unwrapped_result)  # type: ignore[arg-type]
+    # Returning the original wrapper lets AOT record the input identity.
+    return self_arg
 
 
 def _do_auto_functionalize_v2_for_generic_mutable_operator(

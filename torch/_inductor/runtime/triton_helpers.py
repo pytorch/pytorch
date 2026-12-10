@@ -226,6 +226,35 @@ def is_floating(x):
 
 
 @triton.jit
+def trunc_to_float(x, float_dtype: tl.constexpr):
+    # libdevice.trunc only accepts floating-point inputs.
+    if is_floating(x):
+        # Adding zero preserves large results while canonicalizing
+        # libdevice.trunc(-0.0) to Python's +0.0 materialization behavior.
+        return libdevice.trunc(x) + tl.zeros_like(x)
+    else:
+        return x.to(float_dtype)
+
+
+# libdevice.ceil, libdevice.floor, and libdevice.trunc accept only floating-point
+# inputs. Conservatively canonicalized symbolic expressions can still be integer
+# at Triton compile time, so bypass libdevice for those inputs.
+@triton.jit
+def rounding_to_int(x, index_dtype: tl.constexpr, rounding: tl.constexpr):
+    if is_floating(x):
+        if rounding == "ceil":
+            return libdevice.ceil(x).to(index_dtype)
+        elif rounding == "floor":
+            return libdevice.floor(x).to(index_dtype)
+        elif rounding == "trunc":
+            return libdevice.trunc(x).to(index_dtype)
+        else:
+            tl.static_assert(False, "unsupported rounding mode")
+    else:
+        return x.to(index_dtype)
+
+
+@triton.jit
 def _prod_accumulate(a, b):
     return a * b
 
@@ -274,6 +303,37 @@ def _maximum_reduce(a, b):
 @triton.jit
 def fmaximum(a, b):
     return tl.maximum(a, b)
+
+
+@triton.jit
+def nextafter(x, y):
+    bitwidth: tl.constexpr = x.dtype.primitive_bitwidth
+    if bitwidth == 64:
+        result = libdevice.nextafter(x, y)
+    else:
+        # libdevice.nextafterf honors CUDA FTZ and skips fp32 subnormals. For
+        # fp16/bf16, stepping must happen before values are promoted to fp32.
+        idtype: tl.constexpr = tl.core.get_int_dtype(bitwidth, signed=False)
+        ix = x.to(idtype, bitcast=True)
+        iy = y.to(idtype, bitcast=True)
+        sign_mask: tl.constexpr = 1 << (bitwidth - 1)
+
+        x_is_zero = (ix & (sign_mask - 1)) == 0
+        y_is_zero = (iy & (sign_mask - 1)) == 0
+
+        # Compare bit patterns so denormal handling cannot affect IEEE ordering.
+        same_sign = (ix & sign_mask) == (iy & sign_mask)
+        step_up = same_sign & (iy > ix)
+        stepped = ix + tl.where(step_up, 1, -1).to(idtype)
+        zero_step = (iy & sign_mask) | 1
+
+        result = (
+            tl.where(x_is_zero, zero_step, stepped).to(idtype).to(x.dtype, bitcast=True)
+        )
+        result = tl.where((ix == iy) | (x_is_zero & y_is_zero), y, result)
+
+    # ROCm's fp64 libdevice nextafter can preserve signaling NaNs.
+    return tl.where((x != x) | (y != y), x + y, result)
 
 
 @triton.jit
@@ -334,6 +394,32 @@ def maximum_with_index(a_value, a_index, b_value, b_index):
 
 
 @triton.jit
+def _first_index_of(value, result, index, dim):
+    # The smallest index whose lane attains `result` from max2/min2 (the NaN
+    # lanes when it is NaN): the index a NaN-aware tuple reduce would pick, at
+    # the cost of two native reductions instead of a combine of about ten
+    # instructions per element. The paired value is the extremum, not the
+    # winning lane's, which differs on a tie between -0.0 and 0.0.
+    hit = (value == tl.expand_dims(result, dim)) | (value != value)
+    sentinel = tl.full(
+        [1], (1 << (index.dtype.primitive_bitwidth - 1)) - 1, index.dtype
+    )
+    return tl.min(tl.where(hit, index, sentinel), dim)
+
+
+@triton.jit
+def min_with_first_index(value, index, dim):
+    min_value = min2(value, dim)
+    return min_value, _first_index_of(value, min_value, index, dim)
+
+
+@triton.jit
+def max_with_first_index(value, index, dim):
+    max_value = max2(value, dim)
+    return max_value, _first_index_of(value, max_value, index, dim)
+
+
+@triton.jit
 def min_with_index(value, index, dim):
     return tl.reduce((value, index), dim, minimum_with_index)
 
@@ -388,18 +474,44 @@ def online_softmax_combine(
     else:
         out_max = maximum(lhs_max, rhs_max)
 
-    lhs_scale = tl.where(
-        out_max == float("-inf"), 1.0, exp(lhs_max - out_max, use_fast_math)
-    )
-    rhs_scale = tl.where(
-        out_max == float("-inf"), 1.0, exp(rhs_max - out_max, use_fast_math)
-    )
+    scale = exp(-tl.abs(lhs_max - rhs_max), use_fast_math)
+    lhs_scale = tl.where(lhs_max == out_max, 1.0, scale)
+    rhs_scale = tl.where(rhs_max == out_max, 1.0, scale)
 
     # Should be
     #   out_sum = lhs_sum * lhs_scale + rhs_sum * rhs_scale
     # but since rhs_sum is all 1, we can simplify it.
-    out_sum = lhs_sum * lhs_scale + rhs_scale
+    out_sum = tl.fma(lhs_sum, lhs_scale, rhs_scale)
+    out_sum = tl.where(out_max == float("inf"), float("nan"), out_sum)
     return out_max, out_sum
+
+
+@triton.jit
+def online_softmax_reduce_scalar_combine(
+    lhs_max,
+    lhs_sum,
+    rhs,
+    rhs_mask,
+    dim,
+    use_fast_math: tl.constexpr,
+    strict_signed_zero: tl.constexpr,
+):
+    """
+    Reduce a block of values along `dim` and fold it into a per-row (max, sum)
+    state, so only one max/sum per output row stays live across the loop.
+    """
+    rhs = tl.where(rhs_mask, rhs, float("-inf")).to(lhs_max.dtype)
+    if strict_signed_zero:
+        rhs_max = max2_strict(rhs, dim)
+    else:
+        rhs_max = max2(rhs, dim)
+    rhs_max_keepdim = tl.expand_dims(rhs_max, dim)
+    delta = tl.where(rhs_max_keepdim == float("-inf"), 0, rhs - rhs_max_keepdim)
+    # Same sum as weighting each exp by a 0/1 mask, without the multiply.
+    rhs_sum = tl.sum(tl.where(rhs_mask, exp(delta, use_fast_math), 0.0), dim)
+    return online_softmax_combine_with_sum(
+        lhs_max, lhs_sum, rhs_max, rhs_sum, use_fast_math, strict_signed_zero
+    )
 
 
 @triton.jit
@@ -416,14 +528,12 @@ def online_softmax_combine_with_sum(
     else:
         out_max = maximum(lhs_max, rhs_max)
 
-    lhs_scale = tl.where(
-        out_max == float("-inf"), 1.0, exp(lhs_max - out_max, use_fast_math)
-    )
-    rhs_scale = tl.where(
-        out_max == float("-inf"), 1.0, exp(rhs_max - out_max, use_fast_math)
-    )
+    scale = exp(-tl.abs(lhs_max - rhs_max), use_fast_math)
+    lhs_scale = tl.where(lhs_max == out_max, 1.0, scale)
+    rhs_scale = tl.where(rhs_max == out_max, 1.0, scale)
 
-    out_sum = lhs_sum * lhs_scale + rhs_sum * rhs_scale
+    out_sum = tl.fma(lhs_sum, lhs_scale, rhs_sum * rhs_scale)
+    out_sum = tl.where(out_max == float("inf"), float("nan"), out_sum)
     return out_max, out_sum
 
 
@@ -437,7 +547,7 @@ def welford_reduce(value, mean, m2, weight, first_iteration):
         delta = value - mean
         new_weight = weight + 1
         new_mean = mean + delta / new_weight
-        new_m2 = m2 + delta * (value - new_mean)
+        new_m2 = tl.fma(delta, value - new_mean, m2)
     return new_mean, new_m2, new_weight
 
 
@@ -449,8 +559,8 @@ def welford_combine(mean_1, m2_1, weight_1, mean_2, m2_2, weight_2):
     new_weight = weight_1 + weight_2
     w2_over_w = tl.where(new_weight == 0.0, 0.0, weight_2 / new_weight)
     return (
-        mean_1 + delta * w2_over_w,
-        m2_1 + m2_2 + delta * delta * weight_1 * w2_over_w,
+        tl.fma(delta, w2_over_w, mean_1),
+        tl.fma(delta * delta * weight_1, w2_over_w, m2_1 + m2_2),
         new_weight,
     )
 
@@ -491,7 +601,7 @@ def rand_eager_kernel(seed, offset_blocks, tid: tl.tensor, VEC: tl.constexpr):
     v23 = tl.where(lane == 2, u2, u3)
     rand_int = tl.where((lane == 0) | (lane == 1), v01, v23)
 
-    return 1.0 - (rand_int.to(tl.float32) * inv + half)
+    return 1.0 - tl.fma(rand_int.to(tl.float32), inv, half)
 
 
 @triton.jit
@@ -715,7 +825,7 @@ def exclusive_scan_decoupled_lookback(
             prefix_valid = True
 
         if flag == 2:
-            test_target = -1
+            test_target = tl.full([], -1, index.dtype)  # Match the original type
         else:
             test_target = test_target - 1
 
@@ -792,14 +902,43 @@ def exclusive_scan_decoupled_lookback_64(scratch_base, block_value, index, combi
 
 @triton.jit
 def frexp(x):
-    # TODO(isuruf): use inline_asm_elementwise here
-    zero = x == 0
-    not_finite = libdevice.isinf(x).to(tl.int1) | libdevice.isnan(x).to(tl.int1)
-    special = zero | not_finite
-    safe_x = tl.where(special, 1.0, x)
-    y = libdevice.ilogb(safe_x) + 1
-    exponent = tl.where(special, 0, y)
-    mantissa = tl.where(zero, 0, tl.where(not_finite, x, libdevice.ldexp(safe_x, -y)))
+    # Decompose the IEEE-754 bit pattern with integer ops rather than calling
+    # libdevice.ilogb/ldexp: CUDA compiles libdevice with FTZ, which flushes
+    # float32 subnormals to zero and would return a mantissa of 0 for subnormal
+    # inputs, and the float path also loses the sign of -0.0.
+    if x.dtype == tl.float64:
+        MBITS: tl.constexpr = 52
+        EMASK: tl.constexpr = 0x7FF
+        BIAS: tl.constexpr = 1023
+    elif x.dtype == tl.float32:
+        MBITS: tl.constexpr = 23
+        EMASK: tl.constexpr = 0xFF
+        BIAS: tl.constexpr = 127
+    elif x.dtype == tl.bfloat16:
+        MBITS: tl.constexpr = 7
+        EMASK: tl.constexpr = 0xFF
+        BIAS: tl.constexpr = 127
+    else:
+        tl.static_assert(x.dtype == tl.float16)
+        MBITS: tl.constexpr = 10
+        EMASK: tl.constexpr = 0x1F
+        BIAS: tl.constexpr = 15
+    FMASK: tl.constexpr = (1 << MBITS) - 1
+    idtype = tl.core.get_int_dtype(bitwidth=x.dtype.primitive_bitwidth, signed=True)
+    bits = x.to(idtype, bitcast=True)
+    exp_field = (bits >> MBITS) & EMASK
+    frac = bits & FMASK
+    # Normalize subnormals by converting the fraction to float (exact, since
+    # it fits in the mantissa), then reuse the normal-number path on that.
+    is_sub = (exp_field == 0) & (frac != 0)
+    norm_bits = frac.to(x.dtype).to(idtype, bitcast=True)
+    src_bits = tl.where(is_sub, (bits & ~FMASK) | (norm_bits & FMASK), bits)
+    src_exp = tl.where(is_sub, (norm_bits >> MBITS) - (BIAS - 1 + MBITS), exp_field)
+    mantissa_bits = (src_bits & ~(EMASK << MBITS)) | ((BIAS - 1) << MBITS)
+    # frexp(+-0) = (+-0, 0), frexp(+-inf) = (+-inf, 0), frexp(nan) = (nan, 0)
+    special = (exp_field == EMASK) | ((exp_field == 0) & (frac == 0))
+    mantissa = tl.where(special, x, mantissa_bits.to(x.dtype, bitcast=True))
+    exponent = tl.where(special, 0, src_exp - (BIAS - 1)).to(tl.int32)
     return mantissa, exponent
 
 

@@ -3,7 +3,7 @@ import functools
 
 import torch
 from torch._inductor.compile_fx import fake_tensor_prop
-from torch._inductor.utils import GPU_TYPES
+from torch._inductor.utils import _device_is_available, GPU_TYPES
 
 from ..._dynamo.utils import counters
 from .. import config
@@ -51,11 +51,14 @@ def freezing_passes(gm: torch.fx.GraphModule, aot_example_inputs):
     torch._inductor.fx_passes.binary_folding.mark_mixed_dtype_allowed_computation_ops(
         gm
     )
+    keep_cheap_widenings = not config.aot_inductor.use_runtime_constant_folding
     for _ in range(4):
-        constant_fold(gm)
+        constant_nodes = constant_fold(gm, keep_cheap_widenings=keep_cheap_widenings)
         # Make sure meta['val'] is properly set for all nodes
         fake_tensor_prop(gm, aot_example_inputs, True)
-        binary_folding_pass.apply(gm.graph)  # type: ignore[arg-type]
+        torch._inductor.fx_passes.binary_folding.apply_binary_folding(
+            gm, constant_nodes
+        )
         # If we don't have binary folding, we don't need to run the pass again.
         # TODO: remove the need to run fake_tensor_prop on the whole model.
         if counters["inductor"]["binary_folding"] == binary_folding:
@@ -66,7 +69,7 @@ def freezing_passes(gm: torch.fx.GraphModule, aot_example_inputs):
         gm
     )
 
-    constant_fold(gm)
+    constant_fold(gm, keep_cheap_widenings=keep_cheap_widenings)
     fake_tensor_prop(gm, aot_example_inputs, True)
 
     for pattern in pass_patterns:
@@ -121,15 +124,20 @@ def register_binary_folding_pattern(pattern, extra_check=_return_true):
     )
 
 
+def _addmm_pattern_device() -> str:
+    # Resolve availability through the DeviceInterface registry rather than
+    # getattr(torch, gpu): GPU_TYPES may include out-of-tree PrivateUse1
+    # backends that register an interface but expose no torch.<name> module.
+    return next((gpu for gpu in GPU_TYPES if _device_is_available(gpu)), "cpu")
+
+
 @functools.cache
 def addmm_patterns_init():
     """
     addmm related patterns.
     To avoid duplication, also includes int8 WoQ GEMM pattern without bias.
     """
-    device = next(
-        (gpu for gpu in GPU_TYPES if getattr(torch, gpu).is_available()), "cpu"
-    )
+    device = _addmm_pattern_device()
     val = functools.partial(torch.empty, (10, 10), device=device, requires_grad=False)
     scale = functools.partial(torch.empty, (10,), device=device, requires_grad=False)
 
