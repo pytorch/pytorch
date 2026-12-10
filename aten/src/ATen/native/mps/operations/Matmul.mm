@@ -21,9 +21,11 @@
 #include <ATen/ScalarOps.h>
 #include <ATen/ops/_int_mm_native.h>
 #include <ATen/ops/addbmm_native.h>
+#include <ATen/ops/addmm.h>
 #include <ATen/ops/addmm_native.h>
 #include <ATen/ops/baddbmm_native.h>
 #include <ATen/ops/bmm_native.h>
+#include <ATen/ops/mm.h>
 #include <ATen/ops/mm_native.h>
 #include <ATen/ops/mul.h>
 #include <ATen/ops/zeros.h>
@@ -787,6 +789,10 @@ static Tensor& mm_out_mps_impl(const Tensor& self, const Tensor& other, Tensor& 
   }
   check_matmul_dtype(self.scalar_type(), "mm");
 
+  if (output.is_alias_of(self) || output.is_alias_of(other)) {
+    return output.copy_(at::mm(self, other));
+  }
+
   // Rank-1 (M==1 xor N==1) and few-row shapes: route mm/mv to the metal GEMV kernels.
   if (try_mps_gemv(self, other, output, std::nullopt, 1, 0, GemmEpilogue::None)) {
     return output;
@@ -1032,6 +1038,10 @@ static Tensor& addmm_out_mps_impl(const Tensor& bias,
     return output;
   }
   check_matmul_dtype(self.scalar_type(), "addmm");
+
+  if (output.is_alias_of(self) || output.is_alias_of(other)) {
+    return output.copy_(at::addmm(*bias_, self, other, beta, alpha));
+  }
 
   // Rank-1 (M==1 xor N==1) and few-row shapes: route addmm/addmv to the metal GEMV kernels.
   if (try_mps_gemv(self, other, output, *bias_, alpha, beta, GemmEpilogue::Bias)) {
