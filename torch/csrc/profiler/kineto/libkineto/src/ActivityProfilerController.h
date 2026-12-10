@@ -32,7 +32,9 @@ class Config;
 
 class ActivityProfilerController : public ConfigLoader::ConfigHandler {
  public:
-  explicit ActivityProfilerController(ConfigLoader& configLoader, bool cpuOnly);
+  explicit ActivityProfilerController(
+      ConfigLoader& configLoader,
+      bool hasDeviceToTrace);
   ActivityProfilerController(const ActivityProfilerController&) = delete;
   ActivityProfilerController& operator=(const ActivityProfilerController&) =
       delete;
