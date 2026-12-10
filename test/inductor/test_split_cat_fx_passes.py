@@ -985,6 +985,59 @@ class TestSplitCatFxPasses(TestCase):
             counters.clear()
 
     @patch
+    def test_unbind_stack_no_aliasing(self):
+        def unbind_stack_dim0(x):
+            return torch.stack(torch.unbind(x, dim=1), dim=0)
+
+        def unbind_stack_dim1(x):
+            return torch.stack(torch.unbind(x, dim=1), dim=1)
+
+        def split_squeeze_stack(x):
+            return torch.stack([c.squeeze(1) for c in torch.split(x, 1, dim=1)], dim=0)
+
+        def unbind_cat(x):
+            return torch.cat(torch.unbind(x, dim=1), dim=1)
+
+        def mutate_output(fn):
+            def inner(x):
+                y = fn(x)
+                y.add_(1.0)
+                return x, y
+
+            return inner
+
+        for fn in [
+            unbind_stack_dim0,
+            unbind_stack_dim1,
+            split_squeeze_stack,
+            unbind_cat,
+        ]:
+            x = torch.arange(24, dtype=torch.float32).reshape(2, 4, 3)
+            out = torch.compile(fn)(x)
+            torch.testing.assert_close(out, fn(x))
+            self.assertFalse(torch._C._is_alias_of(out, x), msg=f"for {fn}")
+
+            x = torch.arange(24, dtype=torch.float32).reshape(2, 4, 3)
+            x_orig = x.clone()
+            mut_fn = mutate_output(fn)
+            x_out, y = torch.compile(mut_fn)(x)
+            _, y_expected = mut_fn(x_orig.clone())
+            self.assertEqual(x_out, x_orig, msg=f"for {fn}")
+            self.assertEqual(x, x_orig, msg=f"for {fn}")
+            self.assertEqual(y, y_expected, msg=f"for {fn}")
+
+    @patch
+    def test_unbind_stack_mutation_of_output(self):
+        def fn(x):
+            return torch.stack(torch.unbind(x, dim=1), dim=1)
+
+        x = torch.zeros(2, 4, 3)
+        out = torch.compile(fn)(x)
+        out.add_(1.0)
+        self.assertEqual(x, torch.zeros(2, 4, 3))
+        self.assertEqual(out, torch.ones(2, 4, 3))
+
+    @patch
     def test_split_cat_new_patterns(self):
         def split_cat_split(x):
             l1_out = torch.split(x, [200, 50, 50, 20, 20, 20, 20, 20, 20, 50, 30], 1)
