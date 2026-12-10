@@ -9,6 +9,7 @@ from unittest import mock
 import torch
 import torch.distributed as dist
 import torch.distributed._functional_collectives as funcol
+from torch.distributed._backends import hybrid_fake as hybrid_fake_module
 from torch.distributed._backends.fake import FakeProcessGroup
 from torch.distributed._backends.hybrid_fake import (
     HybridFakeProcessGroup,
@@ -18,7 +19,11 @@ from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import fully_shard
 from torch.nn.parallel import DistributedDataParallel
 from torch.testing._internal.common_distributed import MultiProcContinuousTest
-from torch.testing._internal.common_utils import run_tests, TestCase
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    run_tests,
+    TestCase,
+)
 
 
 if not dist.is_available():
@@ -172,6 +177,8 @@ def launch_worker(process_rank, real_ranks, port):
 
 
 class TestHybridFakeTopology(TestCase):
+    hw_classification = HardwareClassification.CPU
+
     def test_round_robin_donors_and_weights(self):
         pg = make_backend(0, list(range(W)), [0, 2, 5])
         self.assertEqual(pg._donor, [0, 0, 2, 2, 5, 5])
@@ -237,6 +244,8 @@ class TestHybridFakeTopology(TestCase):
 class TestHybridFakeSingleRealParity(TestCase):
     """With one real rank in a group the backend must match FakeProcessGroup
     under simulate_uniform_ranks bit for bit."""
+
+    hw_classification = HardwareClassification.CPU
 
     def _pair(self, rank):
         fake_opts = FakeProcessGroup.Options()
@@ -389,6 +398,8 @@ class TestHybridFakeSingleRealParity(TestCase):
 
 
 class TestHybridFakeSingleRealInit(TestCase):
+    hw_classification = HardwareClassification.CPU
+
     def tearDown(self):
         super().tearDown()
         if dist.is_initialized():
@@ -483,6 +494,8 @@ class _HybridCollectiveTests(_HybridSetup):
     """Runs on the real processes of a W-rank virtual world and checks the
     collectives whose result depends on the donor layout against the
     donor-rule reference."""
+
+    hw_classification = HardwareClassification.CPU
 
     @property
     def donor(self):
@@ -642,6 +655,8 @@ class _HybridCollectiveTests(_HybridSetup):
 
 
 class TestHybridFakeTwoReal(_HybridCollectiveTests, MultiProcContinuousTest):
+    hw_classification = HardwareClassification.CPU
+
     world_size = 2
     real_ranks = [0, 3]
 
@@ -662,6 +677,8 @@ class TestHybridFakeTwoReal(_HybridCollectiveTests, MultiProcContinuousTest):
 
 class TestHybridFakeThreeReal(_HybridCollectiveTests, MultiProcContinuousTest):
     """Also runs the tests whose result does not depend on the donor layout."""
+
+    hw_classification = HardwareClassification.CPU
 
     world_size = 3
     real_ranks = [0, 2, 5]
@@ -708,6 +725,11 @@ class TestHybridFakeThreeReal(_HybridCollectiveTests, MultiProcContinuousTest):
         )
         self.assertEqual(rs[0], expected)
         self.assertEqual(rs[1], expected * 3)
+
+    def test_large_row_copies(self):
+        with mock.patch.object(hybrid_fake_module, "_COPY_ROW_BYTES", 0):
+            self.test_coalesced_gathers_and_reduce_scatters()
+            self.test_reduce_scatter()
 
     def test_recv_any_source(self):
         first, last = self.real_ranks[0], self.real_ranks[-1]
@@ -837,6 +859,8 @@ class TestHybridFakeThreeReal(_HybridCollectiveTests, MultiProcContinuousTest):
 
 class TestHybridFakeAllReal(_HybridSetup, MultiProcContinuousTest):
     """Every rank real: results must equal a plain Gloo group's."""
+
+    hw_classification = HardwareClassification.CPU
 
     world_size = W
     real_ranks = list(range(W))

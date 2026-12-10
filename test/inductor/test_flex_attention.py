@@ -942,7 +942,7 @@ def _check_int64_decode_narrows_coordinates(
 
 @unittest.skipUnless(
     running_on_tdm_device(),
-    "requires gfx1250 with ROCm 7.14+ and TDM-capable Triton",
+    "requires gfx1250/gfx1250-strict with ROCm 7.14+ and TDM-capable Triton",
 )
 class TestFlexAttentionTDMEndToEnd(InductorTestCase):
     # Neither length divides any default tile, so every descriptor block has a
@@ -3896,6 +3896,29 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
             flex_output = flex_attention(q, k, v)
             torch.testing.assert_close(sdpa_output, flex_output, atol=atol, rtol=rtol)
             self.assertEqual(flex_output.dtype, torch.float16)
+
+    @supported_platform
+    @skip_on_cpu
+    @skip_on_mps
+    def test_autocast_mixed_dtype_backward(self, device):
+        q = torch.randn(
+            1, 1, 128, 64, device=device, dtype=torch.float16, requires_grad=True
+        )
+        k = torch.randn(
+            1, 1, 128, 64, device=device, dtype=torch.float32, requires_grad=True
+        )
+        v = torch.randn(
+            1, 1, 128, 64, device=device, dtype=torch.float32, requires_grad=True
+        )
+
+        with torch.autocast(device_type=device, dtype=torch.float16):
+            output = flex_attention(q, k, v)
+            self.assertEqual(output.dtype, torch.float16)
+
+        output.sum().backward()
+        for tensor in (q, k, v):
+            self.assertIsNotNone(tensor.grad)
+            self.assertEqual(tensor.grad.dtype, tensor.dtype)
 
     @supported_platform
     @dtypes(*device_configs["cpu"].dtypes_fast)

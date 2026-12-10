@@ -17,7 +17,7 @@ from torch.testing._internal.common_distributed import (
     requires_nccl,
     skip_if_lt_x_gpu,
 )
-from torch.testing._internal.common_utils import run_tests
+from torch.testing._internal.common_utils import HardwareClassification, run_tests
 
 
 if not dist.is_available():
@@ -56,6 +56,8 @@ class _HybridNCCLSetup:
 class TestHybridFakeNCCL(_HybridNCCLSetup, MultiProcContinuousTest):
     """Bound to cuda only, like a group with backend "nccl"."""
 
+    hw_classification = HardwareClassification.CUDA
+
     device_types = ("cuda",)
 
     @requires_nccl()
@@ -77,7 +79,7 @@ class TestHybridFakeNCCL(_HybridNCCLSetup, MultiProcContinuousTest):
         me, d, w = dist.get_rank(), self.donor, self.virtual_world
         in_splits = [a2a_send_rows(me, j) for j in range(w)]
         out_splits = [
-            a2a_send_rows(v, me) if d[v] == v else (v + me) % 4 + 1 for v in range(w)
+            a2a_send_rows(v, me) if d[v] == v else (3 * v + me) % 5 for v in range(w)
         ]
         cases = [
             ([2] * w, [2] * w, lambda v: 2),
@@ -166,6 +168,8 @@ class TestHybridFakeNCCL(_HybridNCCLSetup, MultiProcContinuousTest):
 class TestHybridFakeMixedDevices(_HybridNCCLSetup, MultiProcContinuousTest):
     """Bound to cpu and cuda, like a group with backend "cpu:gloo,cuda:nccl"."""
 
+    hw_classification = HardwareClassification.CUDA
+
     device_types = ("cpu", "cuda")
 
     @requires_nccl()
@@ -195,6 +199,8 @@ class TestHybridFakeMixedDevices(_HybridNCCLSetup, MultiProcContinuousTest):
 @unittest.skipIf(not TEST_MULTIGPU, "NCCL test requires 2+ GPUs")
 class TestHybridFakeCallerDevice(_HybridNCCLSetup, MultiProcContinuousTest):
     """The caller's current device differs from LOCAL_RANK; init must keep it."""
+
+    hw_classification = HardwareClassification.CUDA
 
     device_types = ("cuda",)
 
