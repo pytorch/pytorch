@@ -1486,6 +1486,148 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::reduceScatterSingleImpl(
   return work;
 }
 
+c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::allGatherCoalescedImpl(
+    std::vector<at::Tensor>& outputs,
+    const std::vector<at::Tensor>& inputs,
+    bool async_op,
+    std::chrono::milliseconds timeout,
+    const MaterializedCollectiveConfig& native_config) {
+  checkInitialized();
+  checkAndAbortIfTimedOutOrError();
+  TORCH_CHECK(
+      !inputs.empty() && outputs.size() == inputs.size(),
+      "Input and output tensor lists must have the same nonzero size");
+  for (const auto i : c10::irange(inputs.size())) {
+    ensureTensorContiguous(outputs[i]);
+    ensureTensorContiguous(inputs[i]);
+    checkTensorDevice(outputs[i]);
+    checkTensorDevice(inputs[i]);
+    checkSameDtype(inputs[i], outputs[i]);
+    TORCH_CHECK(
+        outputs[i].numel() == inputs[i].numel() * comm_size_,
+        "Output tensor size must be input_size * comm_size for allGatherCoalescedImpl");
+  }
+
+  TracingGuard tracingGuard(
+      name_,
+      comm_size_,
+      "allGatherCoalescedImpl",
+      rank_,
+      sequence_number_,
+      inputs,
+      outputs);
+
+  c10::cuda::CUDAGuard device_guard(device_);
+  cudaStream_t stream = getOperationStream(async_op);
+  auto work = async_op ? createWork(stream, timeout, inputs)
+                       : createWork(stream, timeout);
+
+  work->recordStart("allgather_into_tensor_coalesced", inputs);
+
+  NCCL_CHECK(
+      nccl_api_, nccl_comm_, nccl_api_->groupStart(), "NCCL GroupStart failed");
+  try {
+    for (const auto i : c10::irange(inputs.size())) {
+      NCCL_CHECK_NONBLOCKING(
+          nccl_api_,
+          nccl_comm_,
+          nccl_api_->allGather(
+              inputs[i].data_ptr(),
+              outputs[i].data_ptr(),
+              inputs[i].numel(),
+              getNcclDataType(inputs[i]),
+              nccl_comm_,
+              stream,
+              native_config),
+          "NCCL AllGather failed in coalesced group");
+    }
+  } catch (...) {
+    NCCL_CHECK_IGNORE(nccl_api_, nccl_api_->groupEnd(), "NCCL GroupEnd failed");
+    throw;
+  }
+  waitForNcclOperation(nccl_api_->groupEnd(), timeout, "NCCL GroupEnd failed");
+
+  work->recordEnd();
+  enqueueWork(work, stream);
+  return work;
+}
+
+c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::reduceScatterCoalescedImpl(
+    std::vector<at::Tensor>& outputs,
+    const std::vector<at::Tensor>& inputs,
+    const ::c10d::ReduceOp& op,
+    bool async_op,
+    std::chrono::milliseconds timeout,
+    const MaterializedCollectiveConfig& native_config) {
+  checkInitialized();
+  checkAndAbortIfTimedOutOrError();
+  TORCH_CHECK(
+      !inputs.empty() && outputs.size() == inputs.size(),
+      "Input and output tensor lists must have the same nonzero size");
+  for (const auto i : c10::irange(inputs.size())) {
+    ensureTensorContiguous(outputs[i]);
+    ensureTensorContiguous(inputs[i]);
+    checkTensorDevice(outputs[i]);
+    checkTensorDevice(inputs[i]);
+    checkSameDtype(inputs[i], outputs[i]);
+    TORCH_CHECK(
+        inputs[i].numel() == outputs[i].numel() * comm_size_,
+        "Input tensor size must be output_size * comm_size for reduceScatterCoalescedImpl");
+  }
+
+  TracingGuard tracingGuard(
+      name_,
+      comm_size_,
+      "reduceScatterCoalescedImpl",
+      rank_,
+      sequence_number_,
+      inputs,
+      outputs);
+
+  c10::cuda::CUDAGuard device_guard(device_);
+  cudaStream_t stream = getOperationStream(async_op);
+  auto work = async_op ? createWork(stream, timeout, inputs)
+                       : createWork(stream, timeout);
+
+  work->recordStart("reduce_scatter_tensor_coalesced", inputs);
+
+  // Premul-sum reduction ops are created per call and must outlive groupEnd,
+  // which is when NCCL actually launches the grouped kernels.
+  std::vector<RedOpRAII> red_ops;
+  red_ops.reserve(inputs.size());
+  for (const auto& input : inputs) {
+    red_ops.push_back(getNcclReduceOp(op, nccl_comm_, input));
+  }
+
+  NCCL_CHECK(
+      nccl_api_, nccl_comm_, nccl_api_->groupStart(), "NCCL GroupStart failed");
+  try {
+    for (const auto i : c10::irange(inputs.size())) {
+      NCCL_CHECK_NONBLOCKING(
+          nccl_api_,
+          nccl_comm_,
+          nccl_api_->reduceScatter(
+              inputs[i].data_ptr(),
+              outputs[i].data_ptr(),
+              outputs[i].numel(),
+              getNcclDataType(inputs[i]),
+              red_ops[i],
+              nccl_comm_,
+              stream,
+              native_config),
+          "NCCL ReduceScatter failed in coalesced group");
+    }
+  } catch (...) {
+    NCCL_CHECK_IGNORE(nccl_api_, nccl_api_->groupEnd(), "NCCL GroupEnd failed");
+    throw;
+  }
+  waitForNcclOperation(nccl_api_->groupEnd(), timeout, "NCCL GroupEnd failed");
+
+  work->recordEnd();
+  enqueueWork(work, stream);
+  return work;
+}
+
 c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::allToAllSingleImpl(
     at::Tensor& output,
     const at::Tensor& input,
