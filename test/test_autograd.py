@@ -12663,6 +12663,13 @@ class TestAutogradForwardMode(TestCase):
 
         self.assertEqual(tangent_out, -24576.0)
 
+    def test_softmax_jvp_bfloat16_constant_tangent(self):
+        x = torch.zeros(3, dtype=torch.bfloat16)
+        t = torch.full((3,), 100.0, dtype=torch.bfloat16)
+        for op in (torch.log_softmax, torch.softmax):
+            _, tangent = torch.func.jvp(partial(op, dim=0), (x,), (t,))
+            self.assertEqual(tangent, torch.zeros_like(x), atol=0, rtol=0)
+
     def test_forward_level_cleanup(self):
         def get_tensor_and_weak_ref():
             # Create a new Tensor and weak reference
