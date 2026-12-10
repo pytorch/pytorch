@@ -3998,6 +3998,59 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
         self.assertEqual(grads_compiled[2], torch.zeros_like(v), atol=0, rtol=0)
 
     @supported_platform
+    @skip_on_cpu
+    @skip_on_mps
+    @common_utils.parametrize("with_grad_lse", [False, True])
+    @common_utils.parametrize("seq_major_lse", [False, True])
+    def test_backward_hop_strided_logsumexp(self, device, with_grad_lse, seq_major_lse):
+        # Calling the backward HOP on a sequence shard of full-length tensors (as
+        # ring context parallelism does) passes logsumexp as a strided view.
+        # seq_major_lse also stores LSE as [B, S, H], so its sequence stride is H.
+        B, H, S, D, shard = 1, 4, 512, 64, 128
+        q, k, v, grad_out = (
+            torch.randn(B, H, S, D, device=device, dtype=torch.bfloat16)
+            for _ in range(4)
+        )
+        full_mask = create_block_mask(noop_mask, None, None, S, S, device=device)
+        out, lse = flex_attention_fwd(q, k, v, _identity, full_mask, D**-0.5)
+        if seq_major_lse:
+            lse = lse.transpose(1, 2).contiguous().transpose(1, 2)
+        grad_lse = torch.randn_like(lse)
+        block_mask = create_block_mask(
+            noop_mask, None, None, shard, shard, device=device
+        )
+
+        def backward(q, k, v, out, lse, grad_out, grad_lse):
+            return torch.ops.higher_order.flex_attention_backward(
+                q,
+                k,
+                v,
+                out,
+                lse,
+                grad_out,
+                grad_lse if with_grad_lse else None,
+                _identity,
+                None,
+                block_mask.as_tuple(),
+                D**-0.5,
+                {},
+                (),
+                (),
+            )[:3]
+
+        inputs = [
+            t[:, :, shard : 2 * shard] for t in (q, k, v, out, lse, grad_out, grad_lse)
+        ]
+        self.assertFalse(inputs[4].is_contiguous())
+        compiled = torch.compile(backward, fullgraph=True)
+        expected = compiled(*(t.contiguous() for t in inputs))
+        # Same values, only the input layout differs. Not bitwise: the delta
+        # reduction may fuse differently (ROCm differs by 1 ulp); a wrong LSE
+        # offset is off by ~6e-2.
+        for grad, grad_expected in zip(compiled(*inputs), expected):
+            self.assertEqual(grad, grad_expected, atol=1e-4, rtol=1e-2)
+
+    @supported_platform
     @skip_on_mps
     def test_out_dtype_hop_kwarg(self, device):
         from torch._dynamo.testing import EagerAndRecordGraphs
@@ -4041,6 +4094,124 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
                 out_dtype=torch.float32,
                 kernel_options=kernel_options,
             )
+
+    @supported_platform
+    @skip_on_cpu
+    @skip_on_mps
+    @common_utils.parametrize("compile", [True, False])
+    @common_utils.parametrize(
+        "kv_batch,kv_heads",
+        [(2, 4), (2, 2), (1, 4)],
+        name_fn=lambda kv_batch, kv_heads: f"Bkv{kv_batch}_Hkv{kv_heads}",
+    )
+    def test_grad_dtype_fp32(self, device, compile, kv_batch, kv_heads):
+        # Hq=4 and Bq=2: kv_heads=2 is GQA, kv_batch=1 broadcasts K/V over the batch.
+        dtype = torch.bfloat16
+        q = torch.randn(2, 4, 256, 64, device=device, dtype=dtype)
+        k, v = (
+            torch.randn(kv_batch, kv_heads, 256, 64, device=device, dtype=dtype)
+            for _ in range(2)
+        )
+        grad_out = torch.randn_like(q)
+        # The public API broadcasts K/V over the batch only for a per-batch block mask.
+        block_mask = create_block_mask(_causal_mask, 2, None, 256, 256, device)
+        scale = 64**-0.5
+        out, lse = flex_attention_fwd(q, k, v, _identity, block_mask, scale)
+
+        def backward(grad_dtype):
+            return torch.ops.higher_order.flex_attention_backward(
+                q, k, v, out, lse, grad_out, None, _identity, None,
+                block_mask.as_tuple(), scale, {}, (), (),
+                grad_dtype=grad_dtype,
+            )[:3]  # fmt: skip
+
+        if compile:
+            backward = torch.compile(backward, fullgraph=True)
+        grads = backward(None)
+        grads_fp32 = backward(torch.float32)
+
+        q_gold, k_gold, v_gold = (t.double().requires_grad_() for t in (q, k, v))
+        out_gold = flex_attention(
+            q_gold, k_gold, v_gold, block_mask=block_mask, enable_gqa=kv_heads != 4
+        )
+        grads_gold = torch.autograd.grad(
+            out_gold, (q_gold, k_gold, v_gold), grad_out.double()
+        )
+        for grad, grad_fp32, grad_gold in zip(grads, grads_fp32, grads_gold):
+            self.assertEqual(grad.dtype, dtype)
+            self.assertEqual(grad_fp32.dtype, torch.float32)
+            self.assertEqual(grad_fp32.shape, grad.shape)
+            self.assertEqual(grad_fp32.stride(), grad.stride())
+            # Skipping the final rounding to bf16 makes every gradient more accurate.
+            self.assertLess(
+                rmse(grad_gold, grad_fp32), 0.9 * rmse(grad_gold, grad), msg="grad"
+            )
+            if compile and kv_batch == 2:
+                # The kernel accumulates in fp32 (GQA heads included) and only the
+                # store changes, so rounding the fp32 gradient reproduces the default.
+                self.assertEqual(grad_fp32.to(dtype), grad, atol=0, rtol=0)
+
+    @supported_platform
+    @skip_on_mps
+    def test_grad_dtype_hop_kwarg(self, device):
+        from torch._dynamo.testing import EagerAndRecordGraphs
+
+        q = torch.randn(1, 1, 128, 16, device=device, dtype=torch.bfloat16)
+        block_mask = create_block_mask(noop_mask, None, None, 128, 128, device)
+        out, lse = flex_attention_fwd(q, q, q, _identity, block_mask, 0.25)
+
+        def backward(grad_dtype):
+            return torch.ops.higher_order.flex_attention_backward(
+                q, q, q, out, lse, q, None, _identity, None,
+                block_mask.as_tuple(), 0.25, {}, (), (),
+                grad_dtype=grad_dtype,
+            )  # fmt: skip
+
+        recorder = EagerAndRecordGraphs()
+        compiled = torch.compile(backward, backend=recorder, fullgraph=True)
+        compiled(None)
+        self.assertEqual(compiled(torch.float32)[0].dtype, torch.float32)
+        hop_kwargs = [
+            node.kwargs
+            for graph in recorder.graphs
+            for node in graph.graph.nodes
+            if node.target is torch.ops.higher_order.flex_attention_backward
+        ]
+        self.assertEqual(
+            hop_kwargs, [{"grad_dtype": None}, {"grad_dtype": torch.float32}]
+        )
+
+    @supported_platform
+    @skip_on_mps
+    def test_grad_dtype_invalid(self, device):
+        block_mask = create_block_mask(noop_mask, None, None, 16, 16, device)
+
+        def backward(x, grad_dtype, kernel_options):
+            # The forward runs outside the compiled region so only the backward is lowered.
+            out, lse = flex_attention_fwd(x, x, x, _identity, block_mask, 0.25)
+
+            def bwd(x, out, lse):
+                return torch.ops.higher_order.flex_attention_backward(
+                    x, x, x, out, lse, x, None, _identity, None,
+                    block_mask.as_tuple(), 0.25, kernel_options, (), (),
+                    grad_dtype=grad_dtype,
+                )  # fmt: skip
+
+            return bwd, (x, out, lse)
+
+        bf16 = torch.randn(1, 1, 16, 16, device=device, dtype=torch.bfloat16)
+        msg = "grad_dtype must be the query dtype or a wider float16, bfloat16, or float32"
+        for x, grad_dtype in ((bf16, torch.float16), (bf16.float(), torch.bfloat16)):
+            bwd, args = backward(x, grad_dtype, {})
+            with self.assertRaisesRegex(ValueError, msg):
+                bwd(*args)
+        if device == "cpu":
+            msg, kernel_options = "not supported on cpu", {}
+        else:
+            msg, kernel_options = "BACKEND='FLASH'", {"BACKEND": "FLASH"}
+        bwd, args = backward(bf16, torch.float32, kernel_options)
+        with self.assertRaisesRegex(torch._inductor.exc.InductorError, msg):
+            torch.compile(bwd, fullgraph=True)(*args)
 
     @unittest.skipIf(
         IS_LINUX or TEST_WITH_ROCM or TEST_WITH_SLOW,
@@ -7110,6 +7281,83 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
         torch.testing.assert_close(out_eager, out_compiled, atol=3e-3, rtol=2e-3)
 
     @supported_platform
+    @skip_on_cpu
+    @expected_not_implemented_on_mps  # no backward
+    def test_direct_hops_dynamic_kv_heads(self, device):
+        # Direct HOP calls skip the public API's mark_static on the head dims, so
+        # automatic dynamic shapes make Hkv symbolic after the first recompile.
+        # GQA_SHARED_HEADS is a template constexpr and must still be a concrete int.
+        kernel_options = {
+            "BACKEND": "AUTO",
+            "PRESCALE_QK": False,
+            "ROWS_GUARANTEED_SAFE": False,
+            "BLOCKS_ARE_CONTIGUOUS": False,
+            "WRITE_DQ": True,
+            "OUTPUT_LOGSUMEXP": True,
+            "OUTPUT_MAX": False,
+        }
+        kv_len = 256
+        scale = 0.125
+
+        def fwd(q, k, v, block_mask):
+            return flex_attention_hop(
+                q, k, v, _identity, block_mask, scale, kernel_options
+            )[:2]
+
+        def bwd(q, k, v, out, lse, grad_out, block_mask):
+            return torch.ops.higher_order.flex_attention_backward(
+                q,
+                k,
+                v,
+                out,
+                lse,
+                grad_out,
+                None,
+                _identity,
+                None,
+                block_mask,
+                scale,
+                kernel_options,
+                (),
+                (),
+            )[:3]
+
+        # q_len=64 is decode-eligible: decode runs while the GQA ratio is static and
+        # falls back to the main template once Hkv (and so the ratio) is symbolic.
+        q_len = 64
+        block_mask = create_block_mask(
+            _causal_mask, 1, None, q_len, kv_len, device=device
+        ).as_tuple()
+        fwd_counter = CompileCounterWithBackend("inductor")
+        bwd_counter = CompileCounterWithBackend("inductor")
+        fwd_compiled = torch.compile(fwd, backend=fwd_counter, fullgraph=True)
+        bwd_compiled = torch.compile(bwd, backend=bwd_counter, fullgraph=True)
+        for kv_heads in (8, 4, 2):
+            q = torch.randn(2, 8, q_len, 64, device=device)
+            k, v = (
+                torch.randn(2, kv_heads, kv_len, 64, device=device) for _ in range(2)
+            )
+            grad_out = torch.randn_like(q)
+            with torch.no_grad(), temp_float32_matmul_precision("highest"):
+                out, lse = fwd(q, k, v, block_mask)
+                self.assertEqual(
+                    fwd_compiled(q, k, v, block_mask),
+                    (out, lse),
+                    atol=2e-3,
+                    rtol=2e-3,
+                )
+                self.assertEqual(
+                    bwd_compiled(q, k, v, out, lse, grad_out, block_mask),
+                    bwd(q, k, v, out, lse, grad_out, block_mask),
+                    atol=2e-3,
+                    rtol=2e-3,
+                )
+        # Hkv=8 compiles statically; Hkv=4 makes Hkv symbolic and guards on the
+        # ratio 2, so Hkv=2 (ratio 4) must recompile rather than reuse that kernel.
+        self.assertEqual(fwd_counter.frame_count, 3)
+        self.assertEqual(bwd_counter.frame_count, 3)
+
+    @supported_platform
     def test_dynamic_shapes_with_max_autotune(self, device):
         make_tensor = functools.partial(
             torch.ones,
@@ -7415,7 +7663,7 @@ class GraphModule(torch.nn.Module):
         fw_graph0 = self.fw_graph0
         joint_graph0 = self.joint_graph0
         mask_graph0 = self.mask_graph0
-        flex_attention_backward = torch.ops.higher_order.flex_attention_backward(primals_2, primals_1, primals_3, getitem_2, getitem_3, tangents_1, None, fw_graph0, joint_graph0, (1, 1, full, full_default, None, None, convert_element_type_1, convert_element_type, None, None, None, None, None, None, 1073741824, 1073741824, mask_graph0), 0.5, {'BACKEND': 'AUTO', 'PRESCALE_QK': False, 'ROWS_GUARANTEED_SAFE': False, 'BLOCKS_ARE_CONTIGUOUS': False, 'WRITE_DQ': True, 'OUTPUT_LOGSUMEXP': True, 'OUTPUT_MAX': False}, (), ());  primals_2 = primals_1 = primals_3 = getitem_2 = getitem_3 = tangents_1 = fw_graph0 = joint_graph0 = full = full_default = convert_element_type_1 = convert_element_type = mask_graph0 = None
+        flex_attention_backward = torch.ops.higher_order.flex_attention_backward(primals_2, primals_1, primals_3, getitem_2, getitem_3, tangents_1, None, fw_graph0, joint_graph0, (1, 1, full, full_default, None, None, convert_element_type_1, convert_element_type, None, None, None, None, None, None, 1073741824, 1073741824, mask_graph0), 0.5, {'BACKEND': 'AUTO', 'PRESCALE_QK': False, 'ROWS_GUARANTEED_SAFE': False, 'BLOCKS_ARE_CONTIGUOUS': False, 'WRITE_DQ': True, 'OUTPUT_LOGSUMEXP': True, 'OUTPUT_MAX': False}, (), (), grad_dtype = None);  primals_2 = primals_1 = primals_3 = getitem_2 = getitem_3 = tangents_1 = fw_graph0 = joint_graph0 = full = full_default = convert_element_type_1 = convert_element_type = mask_graph0 = None
         getitem_5: "f64[2, 2, 128, 4]" = flex_attention_backward[0]
         getitem_6: "f64[2, 2, 128, 4]" = flex_attention_backward[1]
         getitem_7: "f64[2, 2, 128, 4]" = flex_attention_backward[2];  flex_attention_backward = None
