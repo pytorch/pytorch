@@ -53,6 +53,7 @@ from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     onlyAccelerator,
     onlyCUDA,
+    expectedFailureXPU,
 )
 from torch.testing._internal.common_utils import (
     expectedIfCppFakeTensor,
@@ -67,8 +68,10 @@ from torch.testing._internal.common_utils import (
     skipIfTorchDynamo,
     TEST_WITH_CROSSREF,
     TestCase,
+    subtest,
 )
 from torch.testing._internal.inductor_utils import HAS_TRITON, IS_BIG_GPU
+from torch.utils._triton import has_triton_package
 
 
 # A module-level (global) model + a function referencing it, to exercise the
@@ -3643,30 +3646,6 @@ class TestPrecompileNumericsDevice(TestCase):
     # Numeric-correctness tests run device-generically so the same coverage
     # exercises the accelerator lowering, not just CPU.
 
-    @torch._inductor.config.patch({"compile_threads": 1})
-    def test_cache_reload_without_eager_static_launcher_rehydration(self, device):
-        from torch._dynamo.utils import counters
-        from torch._inductor.utils import fresh_cache
-
-        m = (
-            torch.nn.Sequential(
-                torch.nn.Linear(8, 16), torch.nn.ReLU(), torch.nn.Linear(16, 4)
-            )
-            .eval()
-            .to(device)
-        )
-        x = torch.randn(3, 8, device=device)
-        code, cache = _precompile_pair(lambda model, x: model(x), m, x)
-        self.assertIsInstance(cache, bytes)
-
-        with fresh_cache():
-            counters.clear()
-            f_c = _load_pair(code, cache)
-            self.assertEqual(f_c(m, x), m(x))
-            self.assertEqual(
-                counters["inductor"]["triton_bundler_load_static_autotuner"], 0
-            )
-
     def test_plain_function(self, device):
         def f(x, y):
             return (x @ y).sin(), x + y
@@ -4299,8 +4278,7 @@ class TestPrecompileFunctionalizedRngCUDA(TestCase):
         self.assertTrue((out == 0).any())  # dropout zeroed some elements
         self.assertEqual(out, ref)  # same mask under the same seed
 
-    @unittest.skipUnless(TEST_CUDA, "functionalize_rng_ops seeds via CUDA rng state")
-    def test_functionalized_rng_supported(self, device):
+    def test_functionalized_rng_supported(self):
         # Functionalized RNG (dropout) threads seed/offset; the AOT backend composes
         # the RNG wrapper in. The artifact runs and produces a valid dropout mask. Even
         # for a CPU tensor the wrapper seeds from CUDARngStateHelper.get_torch_state_as_tuple,
@@ -4308,7 +4286,7 @@ class TestPrecompileFunctionalizedRngCUDA(TestCase):
         # rather than on the tensor's device.
         import torch._functorch.config as functorch_config
 
-        x = make_tensor((64,), device=device, dtype=torch.float32)
+        x = make_tensor((64,), device="cuda", dtype=torch.float32)
         with functorch_config.patch(functionalize_rng_ops=True):
             code, cache = _precompile_pair(
                 lambda a: torch.nn.functional.dropout(a, 0.5, training=True), x
@@ -4323,7 +4301,36 @@ class TestPrecompileFunctionalizedRngCUDA(TestCase):
 class TestPrecompileDevice(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
-    @unittest.skipIf(not HAS_TRITON, "requires Triton")
+    @unittest.skipUnless(TEST_CUDA and HAS_TRITON, "requires CUDA and Triton")
+    def test_cache_reload_without_eager_static_launcher_rehydration(self, device):
+        import torch._inductor.config as ind_config
+        from torch._dynamo.utils import counters
+        from torch._inductor.utils import fresh_cache
+
+        if ind_config.force_disable_caches or not ind_config.fx_graph_cache:
+            self.skipTest("requires inductor FxGraphCache enabled")
+        if not ind_config.use_static_cuda_launcher:
+            self.skipTest("requires the static CUDA launcher")
+        m = (
+            torch.nn.Sequential(
+                torch.nn.Linear(8, 16), torch.nn.ReLU(), torch.nn.Linear(16, 4)
+            )
+            .eval()
+            .to(device)
+        )
+        x = torch.randn(3, 8, device=device)
+        code, cache = _precompile_pair(lambda model, x: model(x), m, x)
+        self.assertIsInstance(cache, bytes)
+
+        with fresh_cache():
+            counters.clear()
+            f_c = _load_pair(code, cache)
+            self.assertEqual(f_c(m, x), m(x))
+            self.assertEqual(
+                counters["inductor"]["triton_bundler_load_static_autotuner"], 0
+            )
+
+    @unittest.skipUnless(HAS_TRITON, "requires Triton")
     @onlyAccelerator
     def test_artifact_with_module_level_kernels_runs_from_its_file(self, device):
         # A module-level Triton kernel reads its source back from the module's file,
@@ -4347,7 +4354,7 @@ class TestPrecompileDevice(TestCase):
         for _, f_c in _default_and_inlined_loaders(code, cache, "inductor"):
             self.assertEqual(f_c(m, x), m(x))
 
-    @unittest.skipIf(not HAS_TRITON, "requires Triton")
+    @unittest.skipUnless(HAS_TRITON, "requires Triton")
     @onlyAccelerator
     def test_cache_bundles_autotune_artifacts(self, device):
         from torch._inductor.utils import fresh_cache
@@ -6709,6 +6716,8 @@ print(json.dumps({"recorded": len(nodes), "skips": skips}))
 class TestPrecompileCudagraphs(TestCase):
     """How a DynamoTracer artifact serves CUDA graphs."""
 
+    hw_classification = HardwareClassification.CUDA
+
     def setUp(self):
         super().setUp()
         self.dir = self.enterContext(tempfile.TemporaryDirectory())
@@ -6960,7 +6969,7 @@ print("transport phase ok:", phase)
 
 
 @skipIfTorchDynamo("exports a Triton cache directory, not a traced program")
-@unittest.skipUnless(HAS_TRITON, "requires Triton")
+@unittest.skipUnless(has_triton_package(), "requires Triton")
 @instantiate_parametrized_tests
 class TestTritonRuntimeCacheTransport(TestCase):
     hw_classification = HardwareClassification.GENERIC
@@ -7379,6 +7388,7 @@ class TestTritonRuntimeCacheTransport(TestCase):
             failed.mkdir()
             (failed / "kernel.ttir").write_text("ir")
             (failed / "kernel.ptx").write_text("ptx")
+            (failed / "kernel.spv").write_bytes(b"stage")
             header, _ = _bundle_header(export_runtime_cache(context=self.CONTEXT))
             self.assertEqual(header, expected)
 
@@ -7622,10 +7632,21 @@ class TestTritonRuntimeCacheTransportDevice(TestCase):
             self.assertEqual((kernel_dir / kernel).read_bytes(), b"compiled-kernel")
             child_paths = json.loads((kernel_dir / "__grp__kernel.json").read_text())
             self.assertEqual(
-                child_paths["child_paths"],
+                {
+                    name: os.path.normpath(path)
+                    for name, path in child_paths["child_paths"].items()
+                },
                 {kernel: str(kernel_dir / kernel)},
             )
             TritonBundler.read_and_emit(bundle)
+            group_path = kernel_dir / "__grp__kernel.json"
+            original_group = group_path.read_bytes()
+            group_path.write_bytes(b'{"child_paths"')
+            with self.assertRaisesRegex(
+                RuntimeError, "incomplete or incompatible Triton kernel file"
+            ):
+                TritonBundler.read_and_emit(bundle)
+            group_path.write_bytes(original_group)
             (kernel_dir / kernel).unlink()
             with self.assertRaisesRegex(
                 RuntimeError, "incomplete or incompatible Triton kernel file"
@@ -7667,7 +7688,7 @@ class TestTritonRuntimeCacheTransportDevice(TestCase):
     @skipIfCrossRef
     @unittest.skipUnless(HAS_TRITON, "requires Triton")
     @onlyAccelerator
-    @parametrize("tracer", ["dynamo", "make_fx"])
+    @parametrize("tracer", [subtest("dynamo", decorators=[expectedFailureXPU]), "make_fx"])
     def test_strict_replay_with_multi_kernel(self, device, tracer):
         if torch.device(device).type == "xpu" and tracer == "dynamo":
             self.skipTest("XPU strict replay finds incompatible Triton kernel metadata")
@@ -7691,8 +7712,6 @@ instantiate_device_type_tests(
 @skipIfTorchDynamo("precompile captures cannot run under dynamo wrapping")
 @instantiate_parametrized_tests
 class TestPrecompileNoCompilation(TestCase):
-    hw_classification = HardwareClassification.GENERIC
-
     @parametrize("damage", ("corrupt", "format", "version"))
     def test_strict_load_rejects_bad_envelope_before_execution(self, damage):
         artifact, cache = _capture_files(
@@ -8379,7 +8398,7 @@ def _multi_kernel_hints_gemm(a, b):
 
 
 def _capture_and_replay(
-    test, module_source, driver, marker, *extra_args, device="cuda"
+    test, module_source, driver, marker, *extra_args, device
 ):
     from torch.compiler._runtime_cache import _triton_runtime_cache
 
@@ -8402,7 +8421,7 @@ def _capture_and_replay(
 
 
 def _user_stream_fn(x):
-    device_module = torch.get_device_module()
+    device_module = torch.get_device_module(x.device)
     s = device_module.Stream()
     s.wait_stream(device_module.current_stream())
     with device_module.stream(s):
@@ -8414,8 +8433,6 @@ def _user_stream_fn(x):
 @skipIfTorchDynamo("precompile captures cannot run under dynamo wrapping")
 @instantiate_parametrized_tests
 class TestPrecompileRuntimeCache(TestCase):
-    hw_classification = HardwareClassification.GENERIC
-
     def setUp(self):
         super().setUp()
         # Restores the Triton settings a serving-side import turns on for the
@@ -10030,7 +10047,7 @@ class TestPrecompileRuntimeCache(TestCase):
     @unittest.skipUnless(TEST_CUDA and HAS_TRITON, "requires Triton")
     def test_strict_replay_in_fresh_process(self):
         _capture_and_replay(
-            self, _RUNTIME_CACHE_MODULE, _RUNTIME_CACHE_DRIVER, "runtime cache phase ok"
+            self, _RUNTIME_CACHE_MODULE, _RUNTIME_CACHE_DRIVER, "runtime cache phase ok", device="cuda",
         )
 
     @skipIfCrossRef
@@ -10041,6 +10058,7 @@ class TestPrecompileRuntimeCache(TestCase):
             _NEVER_RUN_BACKWARD_MODULE,
             _NEVER_RUN_BACKWARD_DRIVER,
             "never-run backward phase ok",
+            device="cuda",
         )
 
     @skipIfCrossRef
@@ -11179,6 +11197,9 @@ class TestPrecompileCustomOpRecording(TestCase):
     def test_a_single_graph_capture_warns_once_about_an_unrecorded_op(self, backend):
         op, qualname = self._op("in_main")
         op._init_fn.__module__ = "__main__"
+        op._backend_fn_callers.update(
+            dict.fromkeys(op._backend_fn_callers, "__main__")
+        )
         op.register_fake(torch.empty_like)
         inputs, tracer = [(torch.ones(4),)], MakeFxTracer()
         with self.assertLogs("torch._precompile", level="WARNING") as logs:
@@ -11425,6 +11446,9 @@ class TestPrecompileCustomOpRecording(TestCase):
 
         op, qualname = self._op("in_main")
         op._init_fn.__module__ = "__main__"
+        op._backend_fn_callers.update(
+            dict.fromkeys(op._backend_fn_callers, "__main__")
+        )
         recorded, _ = self._op("recorded")
         module = types.ModuleType(f"precompile_registering_{uuid.uuid4().hex}")
         module.__spec__ = importlib.machinery.ModuleSpec(module.__name__, None)
@@ -11793,6 +11817,9 @@ class TestPrecompileCustomOpRecording(TestCase):
     def test_an_unrecorded_op_warns_once_and_imports_the_frame_modules(self):
         op, qualname = self._op("in_main")
         op._init_fn.__module__ = "__main__"
+        op._backend_fn_callers.update(
+            dict.fromkeys(op._backend_fn_callers, "__main__")
+        )
         with self.assertLogs("torch._precompile", level="WARNING") as logs:
             line, name, _ = self._render_with_ops([(qualname, "")])
         self.assertEqual(line, f"CUSTOM_OP_MODULES = {(name,)!r}")
@@ -11802,6 +11829,9 @@ class TestPrecompileCustomOpRecording(TestCase):
     def test_each_save_warns_only_about_new_unrecorded_ops(self):
         op, qualname = self._op("in_main")
         op._init_fn.__module__ = "__main__"
+        op._backend_fn_callers.update(
+            dict.fromkeys(op._backend_fn_callers, "__main__")
+        )
         fn = importlib.import_module(self._module("def fn(x):\n    return x + 1\n")).fn
         d = self.enterContext(tempfile.TemporaryDirectory())
         paths = {"artifact_path": f"{d}/a.py", "cache_path": f"{d}/a.cache"}
