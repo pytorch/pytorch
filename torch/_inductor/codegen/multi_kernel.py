@@ -713,8 +713,9 @@ class ConditionalMultiKernel(MultiKernelBase):
 
     @property
     def inplaced_to_remove(self):
-        # Like removed_buffers. A later choice can still store such an output: its
-        # storage is the input's, which the wrapper allocates either way.
+        # Like removed_buffers, for in-place outputs. A later choice can still store an
+        # in-place output that the first choice keeps in registers: its storage is the
+        # input's, which the wrapper allocates either way.
         return self.kernels[0].inplaced_to_remove
 
     @property
