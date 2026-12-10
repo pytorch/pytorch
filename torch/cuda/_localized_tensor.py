@@ -507,40 +507,46 @@ class _LocalizedTensor(torch.Tensor):
         primary._default_event.record(caller_stream)
 
         outputs: list[torch.Tensor] = []
-        for b in range(n_branches):
-            stream = primary._streams[b]
-            evt = primary._branch_events[b]
+        completed = 0
+        try:
+            for b in range(n_branches):
+                stream = primary._streams[b]
+                evt = primary._branch_events[b]
 
-            # Substitute this branch's values back into whichever of args or
-            # kwargs the caller passed them in.
-            per_branch_args = list(args)
-            per_branch_kwargs = dict(kwargs)
-            for i, per_branch in localized_halves.items():
-                if i not in keyword_of:
-                    continue
-                keyword = keyword_of[i]
-                if keyword is None:
-                    per_branch_args[i] = per_branch[b]
-                else:
-                    per_branch_kwargs[keyword] = per_branch[b]
+                # Substitute this branch's values back into whichever of args or
+                # kwargs the caller passed them in.
+                per_branch_args = list(args)
+                per_branch_kwargs = dict(kwargs)
+                for i, per_branch in localized_halves.items():
+                    if i not in keyword_of:
+                        continue
+                    keyword = keyword_of[i]
+                    if keyword is None:
+                        per_branch_args[i] = per_branch[b]
+                    else:
+                        per_branch_kwargs[keyword] = per_branch[b]
 
-            with torch.cuda.stream(stream):
-                stream.wait_event(primary._default_event)
-                with torch.cuda.use_mem_pool(
-                    primary._ctx.mempools[b], device=primary._ctx.device
-                ):
-                    h = func(*per_branch_args, **per_branch_kwargs)
-                evt.record(stream)
-            outputs.append(h)
-
-        # Make the caller stream wait for all branches before cat.
-        for evt in primary._branch_events:
-            caller_stream.wait_event(evt)
-        result = torch.cat(outputs, dim=-1)
-        # Order branch-buffer reuse after the caller has consumed the outputs.
-        for stream in primary._streams:
-            stream.wait_stream(caller_stream)
-        return result
+                with torch.cuda.stream(stream):
+                    stream.wait_event(primary._default_event)
+                    try:
+                        with torch.cuda.use_mem_pool(
+                            primary._ctx.mempools[b], device=primary._ctx.device
+                        ):
+                            h = func(*per_branch_args, **per_branch_kwargs)
+                    finally:
+                        evt.record(stream)
+                        completed += 1
+                outputs.append(h)
+        finally:
+            # Join queued branch work even when a branch raises.
+            for evt in primary._branch_events[:completed]:
+                caller_stream.wait_event(evt)
+        try:
+            return torch.cat(outputs, dim=-1)
+        finally:
+            # Order branch-buffer reuse after the caller has consumed the outputs.
+            for stream in primary._streams:
+                stream.wait_stream(caller_stream)
 
 
 def _check_cuda_graph_capture() -> None:
