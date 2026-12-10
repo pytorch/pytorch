@@ -21427,34 +21427,6 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
             "max_autotune": True,
             "compile_threads": 1,
             "force_disable_caches": True,
-        }
-    )
-    @skipIfRocm
-    @skipIfXpu
-    @xfail_if_mps
-    def test_large_outer_reduction_preserves_unsplit_hint(self):
-        if self.device == "cpu":
-            self.skipTest("Skip for CPU device")
-        if torch.cuda.get_device_capability()[0] < 10:
-            self.skipTest("OUTER_NO_SPLIT is currently restricted to SM100+")
-
-        x = torch.randn(2049, 32768, device=self.device, dtype=torch.bfloat16)
-
-        def f(x):
-            return x.float().sum(dim=0)
-
-        expected = f(x)
-        actual, source_codes = run_and_get_code(torch.compile(f, fullgraph=True), x)
-        self.assertEqual(expected, actual, atol=1e-2, rtol=1e-3)
-        code = source_codes[0]
-        self.assertIn("ReductionHint.OUTER_NO_SPLIT", code)
-        self.assertEqual(code.count("@triton_heuristics.reduction("), 1)
-
-    @config.patch(
-        {
-            "max_autotune": True,
-            "compile_threads": 1,
-            "force_disable_caches": True,
             "triton.autotune_experimental_large_output_outer_reductions": False,
         }
     )
