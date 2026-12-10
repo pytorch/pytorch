@@ -1,0 +1,484 @@
+# Owner(s): ["oncall: distributed"]
+
+from __future__ import annotations
+
+import itertools
+import socket
+import struct
+import threading
+import time
+import uuid
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from typing import Any
+from unittest import mock
+
+import torch
+from torch.distributed._transport.ibverbs import (
+    _connection,
+    _device,
+    _memory,
+    IBVerbsRemoteBuffer,
+)
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    run_tests,
+    TestCase,
+)
+
+
+class _QPInfo:
+    _STRUCT = struct.Struct("!IIH16sBB")
+
+    def __init__(
+        self,
+        qp_num: int,
+        psn: int = 0,
+        lid: int = 1,
+        gid: bytes = b"\x01" * 16,
+        port: int = 1,
+        mtu: int = 4,
+    ) -> None:
+        self.qp_num, self.psn, self.lid = qp_num, psn, lid
+        self.gid, self.port, self.mtu = gid, port, mtu
+
+    def to_bytes(self) -> bytes:
+        return self._STRUCT.pack(
+            self.qp_num, self.psn, self.lid, self.gid, self.port, self.mtu
+        )
+
+    @classmethod
+    def from_bytes(cls, data: bytes) -> _QPInfo:
+        return cls(*cls._STRUCT.unpack(data))
+
+
+class _CQ:
+    def __init__(self) -> None:
+        self.closed = False
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _QP:
+    _next_qp = itertools.count(1)
+
+    def __init__(self, cq: _CQ, ib: _FakeIBVerbs) -> None:
+        self.qp_num = next(_QP._next_qp)
+        self.cq = cq
+        self._ib = ib
+        self.remote_qp_num: int | None = None
+        self.rtr_kwargs: dict[str, Any] = {}
+        self.rts_kwargs: dict[str, Any] = {}
+        self.state: int | None = None
+        self.closed = False
+
+    def modify(self, attr_mask: int, **fields: Any) -> None:
+        if "qp_state" in fields:
+            self.state = fields["qp_state"]
+
+    def to_init(self, port: int, access: int) -> None:
+        pass
+
+    def to_rtr(self, remote: _QPInfo, **kwargs: Any) -> None:
+        self.remote_qp_num = remote.qp_num
+        self.rtr_kwargs = dict(kwargs)
+
+    def to_rts(self, psn: int, **kwargs: Any) -> None:
+        self.rts_kwargs = dict(kwargs)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _PD:
+    def __init__(self, ib: _FakeIBVerbs) -> None:
+        self._ib = ib
+        self.closed = False
+
+    def create_qp(self, init: SimpleNamespace) -> _QP:
+        return _QP(init.send_cq, self._ib)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _Context:
+    def __init__(
+        self,
+        ib: _FakeIBVerbs,
+        *,
+        max_qp_rd_atom: int = 16,
+        max_cqe: int = 4096,
+    ) -> None:
+        self._ib = ib
+        self._max_qp_rd_atom = max_qp_rd_atom
+        self._max_cqe = max_cqe
+        self.closed = False
+
+    def alloc_pd(self) -> _PD:
+        return _PD(self._ib)
+
+    def query_device(self) -> SimpleNamespace:
+        return SimpleNamespace(
+            max_qp_rd_atom=self._max_qp_rd_atom,
+            max_qp_wr=1024,
+            max_cqe=self._max_cqe,
+        )
+
+    def query_port(self, port: int) -> SimpleNamespace:
+        return SimpleNamespace(lid=1, active_mtu=4, gid_tbl_len=2, max_msg_sz=1 << 30)
+
+    def query_gid(self, port: int, index: int) -> SimpleNamespace:
+        return SimpleNamespace(raw=bytes(16) if index == 0 else b"\x01" * 16)
+
+    def create_cq(self, depth: int) -> _CQ:
+        return _CQ()
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _Device:
+    def __init__(
+        self,
+        name: str,
+        ib: _FakeIBVerbs,
+        *,
+        max_qp_rd_atom: int = 16,
+        max_cqe: int = 4096,
+    ) -> None:
+        self.name = name
+        self._ib = ib
+        self._max_qp_rd_atom = max_qp_rd_atom
+        self._max_cqe = max_cqe
+
+    def open(self) -> _Context:
+        return _Context(
+            self._ib,
+            max_qp_rd_atom=self._max_qp_rd_atom,
+            max_cqe=self._max_cqe,
+        )
+
+
+class _FakeIBVerbs:
+    AccessFlags = SimpleNamespace(LOCAL_WRITE=1, REMOTE_WRITE=2, REMOTE_READ=4)
+    QPType = SimpleNamespace(RC=2)
+    QPAttrMask = SimpleNamespace(STATE=1)
+    QPState = SimpleNamespace(ERR=6)
+    QPInfo = _QPInfo
+
+    def __init__(self, *, max_qp_rd_atom: int = 16, max_cqe: int = 4096) -> None:
+        self.device = _Device(
+            "mlx5_0", self, max_qp_rd_atom=max_qp_rd_atom, max_cqe=max_cqe
+        )
+
+    def QPInitAttr(self, **kwargs: Any) -> SimpleNamespace:
+        return SimpleNamespace(**kwargs)
+
+    def local_qp_info(self, qp: _QP, port_attr: Any, gid: Any, *, port: int) -> _QPInfo:
+        return _QPInfo(qp.qp_num, port=port, gid=bytes(gid.raw))
+
+
+class TestIBVerbsConnection(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def _make_manager(
+        self,
+        ib: _FakeIBVerbs | None = None,
+        *,
+        host: str = "127.0.0.1",
+        timeout: float = 10.0,
+    ) -> _connection._ConnectionManager:
+        ib = _FakeIBVerbs() if ib is None else ib
+        ctx = ib.device.open()
+        pd = ctx.alloc_pd()
+        caps = _device._query_capabilities(ctx, ib.device.name, 1, None, 128)
+        access = int(
+            ib.AccessFlags.LOCAL_WRITE
+            | ib.AccessFlags.REMOTE_WRITE
+            | ib.AccessFlags.REMOTE_READ
+        )
+        mgr = _connection._ConnectionManager(
+            ib,
+            ctx,
+            pd,
+            caps,
+            engine_id=uuid.uuid4().hex,
+            host=host,
+            timeout=timeout,
+            access_flags=access,
+        )
+        self.addCleanup(mgr.close)
+        return mgr
+
+    def test_device_and_gid_selection(self) -> None:
+        devices = [SimpleNamespace(name="first"), SimpleNamespace(name="second")]
+        self.assertIs(_device._select_rdma_device(devices, None), devices[0])
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            gpu = root / "devices/pci0/switch0/gpu"
+            near = root / "devices/pci0/switch0/nic"
+            far = root / "devices/pci1/nic"
+            for path in (gpu, near, far):
+                path.mkdir(parents=True, exist_ok=True)
+            pci = root / "bus/pci/devices"
+            pci.mkdir(parents=True)
+            (pci / "0000:01:00.0").symlink_to(gpu)
+            ib_dir = root / "class/infiniband"
+            for name, target in (("far", far), ("near", near)):
+                (ib_dir / name).mkdir(parents=True)
+                (ib_dir / name / "device").symlink_to(target)
+            props = SimpleNamespace(pci_domain_id=0, pci_bus_id=1, pci_device_id=0)
+            with mock.patch("torch.cuda.get_device_properties", return_value=props):
+                selected = _device._select_rdma_device(
+                    [SimpleNamespace(name="far"), SimpleNamespace(name="near")],
+                    torch.device("cuda:0"),
+                    sysfs_root=root,
+                )
+            self.assertEqual(selected.name, "near")
+
+            types_dir = root / "class/infiniband/mlx5_0/ports/1/gid_attrs/types"
+            types_dir.mkdir(parents=True)
+            (types_dir / "1").write_text("IB/RoCE v1\n")
+            (types_dir / "2").write_text("RoCE v2\n")
+            (types_dir / "3").write_text("RoCE v2\n")
+            gids = {
+                0: bytes(16),
+                1: b"\x00" * 10 + b"\xff\xff\x0a\x00\x00\x01",
+                2: b"\xfe\x80" + b"\x00" * 13 + b"\x01",
+                3: b"\x00" * 10 + b"\xff\xff\x0a\x00\x00\x02",
+            }
+            ctx = SimpleNamespace(
+                query_gid=lambda port, idx: SimpleNamespace(raw=gids[idx])
+            )
+            port_attr = SimpleNamespace(gid_tbl_len=4)
+            self.assertEqual(
+                _device._select_gid_index(
+                    ctx, "mlx5_0", 1, port_attr, gid_index=None, sysfs_root=root
+                ),
+                3,
+            )
+            with self.assertRaisesRegex(ValueError, "out of range"):
+                _device._select_gid_index(
+                    ctx, "mlx5_0", 1, port_attr, gid_index=4, sysfs_root=root
+                )
+            zero_ctx = SimpleNamespace(
+                query_gid=lambda port, idx: SimpleNamespace(raw=bytes(16))
+            )
+            with self.assertRaisesRegex(RuntimeError, "no usable GID"):
+                _device._select_gid_index(
+                    zero_ctx, "mlx5_0", 1, port_attr, gid_index=None, sysfs_root=root
+                )
+
+        small_ib = _FakeIBVerbs(max_qp_rd_atom=4, max_cqe=32)
+        caps = _device._query_capabilities(
+            small_ib.device.open(), "mlx5_0", 1, None, 128
+        )
+        self.assertEqual(caps.max_rd_atomic, 4)
+        self.assertEqual(caps.queue_depth, 32)
+        self.assertEqual(caps.cq_depth, 32)
+
+    def test_remote_buffer_and_registration_validation(self) -> None:
+        buf = IBVerbsRemoteBuffer(
+            engine_id="peer-1", address=4096, length=64, rkey=1234
+        )
+        restored = IBVerbsRemoteBuffer.deserialize(buf.serialize())
+        self.assertEqual(restored, buf)
+        self.assertEqual(restored.peer_id, "peer-1")
+        sliced = restored[16:48]
+        self.assertEqual(sliced.address, 4096 + 16)
+        self.assertEqual(sliced.length, 32)
+
+        with self.assertRaisesRegex(ValueError, "64-bit"):
+            IBVerbsRemoteBuffer(
+                engine_id="peer", address=(1 << 64) - 8, length=16, rkey=1
+            ).serialize()
+        with self.assertRaisesRegex(ValueError, "64-bit"):
+            IBVerbsRemoteBuffer(
+                engine_id="peer", address=1 << 64, length=0, rkey=1
+            ).serialize()
+
+        tensor = torch.arange(16, dtype=torch.uint8)
+        reg = _memory._Registration(
+            tensor=tensor,
+            storage=tensor.untyped_storage(),
+            mr=SimpleNamespace(),
+            address=int(tensor.data_ptr()),
+            length=16,
+            device_index=None,
+        )
+        reg.ensure_valid()
+        tensor.resize_(32)
+        with self.assertRaisesRegex(RuntimeError, "resized"):
+            reg.ensure_valid()
+        reg.active = False
+        with self.assertRaisesRegex(RuntimeError, "unregistered"):
+            reg.ensure_active()
+
+    def test_self_connect_multi_peer_and_max_rd_atomic(self) -> None:
+        first = self._make_manager()
+        second = self._make_manager(_FakeIBVerbs(max_qp_rd_atom=4))
+        third = self._make_manager()
+
+        url = first.bind()
+        self.assertEqual(first.bind(), url)
+        self.assertEqual(first.connect(url), 0)
+        self.assertEqual(first.connect(second.bind()), 0)
+        self.assertEqual(first.connect(third.bind()), 0)
+        self.assertTrue(first.has_peers())
+        peer_self = first.get_peer(first._engine_id)
+        peer_third = first.get_peer(third._engine_id)
+        if peer_self is None or peer_third is None:
+            raise AssertionError("expected self and third peers")
+        self.assertEqual(peer_self.qp.remote_qp_num, peer_self.qp.qp_num)
+
+        peer_second = first.get_peer(second._engine_id)
+        peer_first = second.get_peer(first._engine_id)
+        self.assertIsNotNone(peer_second)
+        self.assertIsNotNone(peer_first)
+        if peer_second is None or peer_first is None:
+            raise AssertionError("expected connected peers")
+        self.assertEqual(peer_second.qp.rtr_kwargs["max_dest_rd_atomic"], 4)
+        self.assertEqual(peer_second.qp.rts_kwargs["max_rd_atomic"], 4)
+        self.assertEqual(peer_first.qp.rtr_kwargs["max_dest_rd_atomic"], 4)
+
+        fourth = self._make_manager()
+        parsed = _memory._PeerUrl.deserialize(fourth.bind())
+        stale = _memory._PeerUrl(
+            engine_id="0" * 32, host=parsed.host, port=parsed.port
+        ).serialize()
+        with self.assertRaisesRegex(RuntimeError, "engine_id mismatch"):
+            first.connect(stale)
+
+    def test_simultaneous_and_mutual_connect(self) -> None:
+        for _ in range(5):
+            first = self._make_manager()
+            second = self._make_manager()
+            url_a = first.bind()
+            url_b = second.bind()
+            barrier = threading.Barrier(2)
+            errors: list[BaseException] = []
+
+            def run_connect(
+                src: _connection._ConnectionManager, dst_url: bytes
+            ) -> None:
+                try:
+                    barrier.wait(timeout=5)
+                    self.assertEqual(src.connect(dst_url), 0)
+                except BaseException as exc:
+                    errors.append(exc)
+
+            t1 = threading.Thread(target=run_connect, args=(first, url_b), daemon=True)
+            t2 = threading.Thread(target=run_connect, args=(second, url_a), daemon=True)
+            try:
+                t1.start()
+                t2.start()
+            finally:
+                t1.join(10)
+                t2.join(10)
+            self.assertFalse(t1.is_alive())
+            self.assertFalse(t2.is_alive())
+            self.assertEqual(errors, [])
+
+            peer_a = first.get_peer(second._engine_id)
+            peer_b = second.get_peer(first._engine_id)
+            if peer_a is None or peer_b is None:
+                raise AssertionError("expected mutually connected peers")
+            self.assertFalse(peer_a.qp.closed)
+            self.assertFalse(peer_b.qp.closed)
+            self.assertEqual(peer_a.qp.remote_qp_num, peer_b.qp.qp_num)
+            self.assertEqual(peer_b.qp.remote_qp_num, peer_a.qp.qp_num)
+            self.assertEqual(first.connect(url_b), 0)
+            self.assertEqual(second.connect(url_a), 0)
+
+    def test_peer_failure_and_stalled_connect_close(self) -> None:
+        first = self._make_manager()
+        second = self._make_manager()
+        self.assertEqual(first.connect(second.bind()), 0)
+        peer = first.get_peer(second._engine_id)
+        if peer is None:
+            raise AssertionError("expected peer")
+        peer.mark_failed(RuntimeError("boom"), ib=first._ib)
+        self.assertEqual(peer.qp.state, first._ib.QPState.ERR)
+        with self.assertRaisesRegex(RuntimeError, "failed"):
+            peer.check_healthy()
+
+        sock = mock.Mock()
+        with self.assertRaisesRegex(TimeoutError, "timed out"):
+            _connection._apply_socket_deadline(sock, time.monotonic() - 1.0)
+        sock.settimeout.assert_not_called()
+
+        srv: socket.socket | None = None
+        at: threading.Thread | None = None
+        ct: threading.Thread | None = None
+        mgr: _connection._ConnectionManager | None = None
+        accepted = threading.Event()
+        stop_accept = threading.Event()
+        conns: list[socket.socket] = []
+        errs: list[BaseException | None] = []
+        try:
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(1)
+            srv.settimeout(0.5)
+
+            def accept_only(listen_sock: socket.socket) -> None:
+                while not stop_accept.is_set():
+                    try:
+                        c, _ = listen_sock.accept()
+                        conns.append(c)
+                        accepted.set()
+                        return
+                    except TimeoutError:
+                        continue
+                    except OSError:
+                        return
+
+            at = threading.Thread(target=accept_only, args=(srv,), daemon=True)
+            at.start()
+            mgr = self._make_manager(timeout=10.0)
+            url = _memory._PeerUrl(
+                engine_id="deadbeef" * 4,
+                host="127.0.0.1",
+                port=srv.getsockname()[1],
+            ).serialize()
+
+            def call_connect(
+                target: _connection._ConnectionManager, target_url: bytes
+            ) -> None:
+                try:
+                    target.connect(target_url)
+                except BaseException as exc:
+                    errs.append(exc)
+                    return
+                errs.append(None)
+
+            ct = threading.Thread(target=call_connect, args=(mgr, url), daemon=True)
+            ct.start()
+            self.assertTrue(accepted.wait(timeout=5))
+            mgr.close()
+            ct.join(5)
+            self.assertFalse(ct.is_alive())
+            self.assertEqual(len(errs), 1)
+            self.assertIsInstance(errs[0], RuntimeError)
+            self.assertRegex(str(errs[0]), "closed")
+            self.assertTrue(mgr._closed)
+        finally:
+            stop_accept.set()
+            if mgr is not None:
+                mgr.close()
+            if srv is not None:
+                srv.close()
+            if ct is not None:
+                ct.join(5)
+            if at is not None:
+                at.join(5)
+            for c in conns:
+                c.close()
+
+
+if __name__ == "__main__":
+    run_tests()
