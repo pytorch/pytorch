@@ -656,9 +656,15 @@ class TestDynamoTimed(TestCase):
         }
     )
     # We can't easily test that timing is actually accurate. Mock time to always
-    # return the same value; all durations will be zero.
+    # return the same value; all durations will be zero. bytecode_tracing_timed
+    # reads a C++ clock the mock can't reach, so drop its timers instead (with
+    # zero durations they wouldn't be reported).
     @mock.patch("time.time", return_value=0.001)
     @mock.patch("time.time_ns", return_value=100000)
+    @mock.patch(
+        "torch._dynamo.output_graph.BytecodeTracingTimings.report_and_reset",
+        lambda self: self.c_timings.flush(),
+    )
     @dynamo_config.patch(specialize_float=False)
     def test_dynamo_timed(self, mock_time, mock_time_ns):
         """
@@ -1323,13 +1329,12 @@ class TestDynamoTimed(TestCase):
             metrics["variable_builder_install_guard"],
             metrics["variable_builder_call"],
         )
-        # install_guard excludes guards installed inside VariableBuilder
-        # (name_inside), and inline_tracer_setup excludes the timers nested in it
-        # (exclusive), so these three don't overlap.
+        # install_guard leaves out guards installed inside VariableBuilder
+        # (name_inside), and inline_tracer_setup leaves out the timed calls nested
+        # in it (exclusive), so these two don't overlap. (variable_builder_call
+        # can: it nests inside itself and around inline_tracer_setup.)
         self.assertLessEqual(
-            metrics["install_guard"]
-            + metrics["inline_tracer_setup"]
-            + metrics["variable_builder_call"],
+            metrics["install_guard"] + metrics["inline_tracer_setup"],
             metrics["bytecode_tracing"],
         )
 
@@ -1345,6 +1350,9 @@ class TestDynamoTimed(TestCase):
         from torch._C._dynamo import bytecode_tracing_timed as btt
 
         sleep_s = 0.01
+        # Every timed body sleeps, so no total rounds to 0 on a coarse clock
+        # (flush() leaves out zero totals).
+        short_s = 0.001
 
         @utils.bytecode_tracing_timed("test_btt_leaf")
         def leaf():
@@ -1354,7 +1362,7 @@ class TestDynamoTimed(TestCase):
             "test_btt_guard", name_inside={"test_btt_builder": "test_btt_in_builder"}
         )
         def guard():
-            pass
+            time.sleep(short_s)
 
         @utils.bytecode_tracing_timed("test_btt_builder")
         def builder():
@@ -1367,25 +1375,29 @@ class TestDynamoTimed(TestCase):
 
         @utils.bytecode_tracing_timed("test_btt_raises")
         def raises():
+            time.sleep(short_s)
             raise ValueError("boom")
 
         class C:
             @utils.bytecode_tracing_timed("test_btt_method")
             def method(self, x, *, k=0):
+                time.sleep(short_s)
                 return self, x, k
 
         self.assertEqual(leaf.__name__, "leaf")
         self.assertIs(type(leaf.__wrapped__), type(lambda: None))
 
-        # Not tracing: nothing is recorded.
-        outer = btt.Timings()
         self.assertIsNone(btt.get_active())
-        setup()
-        self.assertEqual(outer.flush(), {})
-
+        outer = btt.Timings()
         prev = btt.set_active(outer)
         try:
             self.assertIsNone(prev)
+            # Not tracing: calls made while no Timings is active aren't recorded.
+            self.assertIs(btt.set_active(None), outer)
+            setup()
+            self.assertIsNone(btt.set_active(outer))
+            self.assertEqual(outer.flush(), {})
+
             setup()
             guard()
             with self.assertRaises(ValueError):

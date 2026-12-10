@@ -2583,7 +2583,10 @@ def _aot_stage2b_bw_compile(
                         # GraphModule. Deepcopying tensors under fake mode is not supported and will
                         # raise when attempting to set storage.
                         bw_module_copy = copy.deepcopy(bw_module)
-                    compiled_bw_func = bw_compiler(bw_module_copy, placeholder_list)
+                    with dynamo_timed(
+                        "aot_call_bw_compiler", log_pt2_compile_event=True
+                    ):
+                        compiled_bw_func = bw_compiler(bw_module_copy, placeholder_list)
                     del bw_module_copy
                 except Exception as e:
                     if aot_config.force_non_lazy_backward_lowering:

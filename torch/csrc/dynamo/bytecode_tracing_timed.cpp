@@ -22,14 +22,12 @@ namespace torch::dynamo {
 namespace {
 
 // name -> index, and index -> name. Grow only; there are a handful of timers.
+// On free-threaded builds both are only touched inside a critical section on
+// timer_names.
 PyObject* timer_index = nullptr; // dict[str, int]
 PyObject* timer_names = nullptr; // list[str]
 
-Py_ssize_t timer_key(PyObject* name) {
-  if (!PyUnicode_Check(name)) {
-    PyErr_SetString(PyExc_TypeError, "timer names must be str");
-    return -1;
-  }
+Py_ssize_t timer_key_locked(PyObject* name) {
   PyObject* idx = PyDict_GetItemWithError(timer_index, name); // borrowed
   if (idx != nullptr) {
     return PyLong_AsSsize_t(idx);
@@ -50,6 +48,22 @@ Py_ssize_t timer_key(PyObject* name) {
   return key;
 }
 
+Py_ssize_t timer_key(PyObject* name) {
+  if (!PyUnicode_Check(name)) {
+    PyErr_SetString(PyExc_TypeError, "timer names must be str");
+    return -1;
+  }
+  Py_ssize_t key = -1;
+#ifdef Py_GIL_DISABLED
+  Py_BEGIN_CRITICAL_SECTION(timer_names);
+#endif
+  key = timer_key_locked(name);
+#ifdef Py_GIL_DISABLED
+  Py_END_CRITICAL_SECTION();
+#endif
+  return key;
+}
+
 inline int64_t now_ns() {
   return std::chrono::duration_cast<std::chrono::nanoseconds>(
              std::chrono::steady_clock::now().time_since_epoch())
@@ -64,6 +78,7 @@ struct OpenCall {
   int64_t nested_ns; // time spent in timed calls nested directly inside
 };
 
+// NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
 struct Timings {
   PyObject_HEAD
   std::vector<int64_t> ns; // indexed by timer key
@@ -71,9 +86,14 @@ struct Timings {
 };
 
 PyObject* Timings_new(PyTypeObject* type, PyObject* args, PyObject* kwds) {
+  // NOLINTNEXTLINE(modernize-avoid-c-arrays,cppcoreguidelines-avoid-c-arrays)
   static const char* kwlist[] = {nullptr};
   if (!PyArg_ParseTupleAndKeywords(
-          args, kwds, ":Timings", const_cast<char**>(kwlist))) {
+          args,
+          kwds,
+          ":Timings",
+          // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
+          const_cast<char**>(kwlist))) {
     return nullptr;
   }
   auto* self = reinterpret_cast<Timings*>(type->tp_alloc(type, 0));
@@ -91,12 +111,7 @@ void Timings_dealloc(Timings* self) {
   Py_TYPE(self)->tp_free(reinterpret_cast<PyObject*>(self));
 }
 
-// flush() -> dict[str, int]: the nonzero totals in ns, then reset them.
-PyObject* Timings_flush(Timings* self, PyObject* /*unused*/) {
-  PyObject* out = PyDict_New();
-  if (out == nullptr) {
-    return nullptr;
-  }
+bool flush_locked(Timings* self, PyObject* out) {
   for (size_t key = 0; key < self->ns.size(); key++) {
     if (self->ns[key] == 0) {
       continue;
@@ -108,39 +123,41 @@ PyObject* Timings_flush(Timings* self, PyObject* /*unused*/) {
             PyList_GET_ITEM(timer_names, static_cast<Py_ssize_t>(key)),
             val) < 0) {
       Py_XDECREF(val);
-      Py_DECREF(out);
-      return nullptr;
+      return false;
     }
     Py_DECREF(val);
     self->ns[key] = 0;
   }
+  return true;
+}
+
+// flush() -> dict[str, int]: the nonzero totals in ns, then reset them.
+PyObject* Timings_flush(Timings* self, PyObject* /*unused*/) {
+  PyObject* out = PyDict_New();
+  if (out == nullptr) {
+    return nullptr;
+  }
+  bool ok = false;
+#ifdef Py_GIL_DISABLED
+  Py_BEGIN_CRITICAL_SECTION(timer_names);
+#endif
+  ok = flush_locked(self, out);
+#ifdef Py_GIL_DISABLED
+  Py_END_CRITICAL_SECTION();
+#endif
+  if (!ok) {
+    Py_DECREF(out);
+    return nullptr;
+  }
   return out;
 }
 
-// _push(name) / _pop(): open and close a timer without a call. For tests.
-PyObject* Timings_push(Timings* self, PyObject* name) {
-  Py_ssize_t key = timer_key(name);
-  if (key < 0) {
-    return nullptr;
-  }
-  self->stack.push_back({key, 0});
-  Py_RETURN_NONE;
-}
-
-PyObject* Timings_pop(Timings* self, PyObject* /*unused*/) {
-  if (!self->stack.empty()) {
-    self->stack.pop_back();
-  }
-  Py_RETURN_NONE;
-}
-
+// NOLINTNEXTLINE(modernize-avoid-c-arrays,cppcoreguidelines-avoid-c-arrays)
 PyMethodDef Timings_methods[] = {
     {"flush",
      reinterpret_cast<PyCFunction>(Timings_flush),
      METH_NOARGS,
      "Return {timer name: ns} for the nonzero timers and reset them."},
-    {"_push", reinterpret_cast<PyCFunction>(Timings_push), METH_O, nullptr},
-    {"_pop", reinterpret_cast<PyCFunction>(Timings_pop), METH_NOARGS, nullptr},
     {nullptr, nullptr, 0, nullptr},
 };
 
@@ -171,6 +188,7 @@ PyObject* get_active(PyObject* /*module*/, PyObject* /*unused*/) {
 // ---------------------------------------------------------------------------
 // Timed: the function wrapper.
 
+// NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
 struct Timed {
   PyObject_HEAD
   PyObject* fn;
@@ -221,7 +239,7 @@ PyObject* Timed_vectorcall(
     stack[depth - 1].nested_ns += elapsed;
   }
   if (static_cast<size_t>(key) >= timings->ns.size()) {
-    timings->ns.resize(PyList_GET_SIZE(timer_names), 0);
+    timings->ns.resize(key + 1, 0);
   }
   timings->ns[key] += self->exclusive ? elapsed - nested : elapsed;
   Py_DECREF(timings);
@@ -230,6 +248,7 @@ PyObject* Timed_vectorcall(
 
 // Timed(fn, name, exclusive=False, name_inside=None)
 PyObject* Timed_new(PyTypeObject* type, PyObject* args, PyObject* kwds) {
+  // NOLINTNEXTLINE(modernize-avoid-c-arrays,cppcoreguidelines-avoid-c-arrays)
   static const char* kwlist[] = {
       "fn", "name", "exclusive", "name_inside", nullptr};
   PyObject* fn = nullptr;
@@ -240,6 +259,7 @@ PyObject* Timed_new(PyTypeObject* type, PyObject* args, PyObject* kwds) {
           args,
           kwds,
           "OU|$pO:Timed",
+          // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
           const_cast<char**>(kwlist),
           &fn,
           &name,
@@ -312,6 +332,7 @@ PyObject* Timed_descr_get(PyObject* self, PyObject* obj, PyObject* /*type*/) {
   return PyMethod_New(self, obj);
 }
 
+// NOLINTNEXTLINE(modernize-avoid-c-arrays,cppcoreguidelines-avoid-c-arrays)
 PyGetSetDef Timed_getset[] = {
     {"__dict__",
      PyObject_GenericGetDict,
@@ -324,6 +345,7 @@ PyGetSetDef Timed_getset[] = {
 PyTypeObject TimedType = {PyVarObject_HEAD_INIT(nullptr, 0)
 };
 
+// NOLINTNEXTLINE(modernize-avoid-c-arrays,cppcoreguidelines-avoid-c-arrays)
 PyMethodDef module_methods[] = {
     {"set_active",
      set_active,

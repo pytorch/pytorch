@@ -429,20 +429,6 @@ class WrapperBackend:
 Scope = dict[str, object]
 
 
-@contextlib.contextmanager
-def _active_bytecode_tracing_timings(
-    timings: "BytecodeTracingTimings",
-) -> Generator[None, None, None]:
-    """Make timings the target of bytecode_tracing_timed on this thread, and
-    restore the enclosing tracing pass's timings on exit."""
-    bytecode_tracing_timed = torch._C._dynamo.bytecode_tracing_timed
-    prev = bytecode_tracing_timed.set_active(timings.c_timings)
-    try:
-        yield
-    finally:
-        bytecode_tracing_timed.set_active(prev)
-
-
 class BytecodeTracingTimings:
     """Wall-clock time (ns) accumulated during Dynamo bytecode tracing by the
     functions decorated with ``torch._dynamo.utils.bytecode_tracing_timed``,
@@ -1186,9 +1172,13 @@ class OutputGraph(OutputGraphCommon):
         return ParamBufferSource(intermediate_base, parts[1])
 
     def mark_bytecode_tracing_start(self) -> None:
-        # Closed by mark_bytecode_tracing_stop (closing twice is a no-op).
-        self.compiler_trace_stack.enter_context(
-            _active_bytecode_tracing_timings(self.bytecode_tracing_timings)
+        # Make this pass's timings the target of bytecode_tracing_timed on this
+        # thread. mark_bytecode_tracing_stop closes the stack (closing twice is
+        # a no-op), which restores the enclosing pass's timings. An ExitStack
+        # callback, unlike a generator context manager, never runs from GC.
+        btt = torch._C._dynamo.bytecode_tracing_timed
+        self.compiler_trace_stack.callback(
+            btt.set_active, btt.set_active(self.bytecode_tracing_timings.c_timings)
         )
         self.compiler_trace_stack.enter_context(
             dynamo_timed(

@@ -893,6 +893,10 @@ def trace_frame(
                 bisect(tracer.output.shape_env)
             raise
         finally:
+            # Normally a no-op: tracer.run() already stopped bytecode tracing. If
+            # something raised before that, this ends the bytecode_tracing span
+            # and restores the enclosing bytecode_tracing_timed timings.
+            tracer.output.compiler_trace_stack.close()
             tracer.output.call_cleanup_hooks()
             tracer.f_locals = {}
 
