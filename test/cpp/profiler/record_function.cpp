@@ -11,6 +11,7 @@
 #include <gtest/gtest.h>
 
 #include <ATen/Parallel.h>
+#include <ATen/ThreadLocalState.h>
 #include <ATen/record_function.h>
 #include <c10/util/irange.h>
 
@@ -230,6 +231,42 @@ TEST(RecordFunctionTest, Sampling) {
   for (const auto i : c10::irange(expected_counts.size())) {
     RECORD_FUNCTION("Test", {});
     EXPECT_EQ(sample_test_counter, expected_counts[i]);
+  }
+
+  at::removeCallback(handle);
+  ASSERT_FALSE(at::hasCallbacks());
+}
+
+// Re-applying an unchanged thread local state, as the autograd engine does for
+// every node, must not resample sampled callbacks.
+TEST(RecordFunctionTest, SamplingUnchangedByRedundantStateRestore) {
+  at::clearCallbacks();
+  ASSERT_FALSE(at::hasCallbacks());
+
+  static int sample_test_counter;
+  sample_test_counter = 0;
+
+  // Same seed, probability and expected counts as `Sampling`.
+  at::set_record_function_seed_for_testing(12345);
+  const std::vector<int> expected_counts = {
+      0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 3, 3, 3, 3, 3, 3, 4, 4, 4, 5};
+
+  auto start_callback =
+      [](const at::RecordFunction&) -> std::unique_ptr<at::ObserverContext> {
+    ++sample_test_counter;
+    return nullptr;
+  };
+  auto end_callback = [](const at::RecordFunction&, at::ObserverContext*) {};
+
+  auto handle = at::addThreadLocalCallback(
+      at::RecordFunctionCallback(start_callback, end_callback)
+          .samplingProb(0.25)
+          .scopes({at::RecordScope::FUNCTION}));
+
+  for (const auto expected : expected_counts) {
+    at::ThreadLocalStateGuard tls_guard{at::ThreadLocalState()};
+    RECORD_FUNCTION("Test", {});
+    EXPECT_EQ(sample_test_counter, expected);
   }
 
   at::removeCallback(handle);

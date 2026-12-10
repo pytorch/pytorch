@@ -55,6 +55,20 @@ std::optional<RecordFunctionCallback> extractCallback(
   return out;
 }
 
+// Callback handles are unique, so equal handles imply equal callbacks.
+bool sameCallbacks(const RecordFunctionTLS& a, const RecordFunctionTLS& b) {
+  auto same_entry = [](const auto& x, const auto& y) {
+    return x.handle_ == y.handle_ && x.enabled_ == y.enabled_;
+  };
+  return a.tls_record_function_enabled_ == b.tls_record_function_enabled_ &&
+      std::equal(
+             a.sorted_tls_callbacks_.begin(),
+             a.sorted_tls_callbacks_.end(),
+             b.sorted_tls_callbacks_.begin(),
+             b.sorted_tls_callbacks_.end(),
+             same_entry);
+}
+
 // ============================================================================
 // == Callback manager ========================================================
 // ============================================================================
@@ -460,6 +474,10 @@ bool LocalCallbackManager::hasCallbacks(const RecordScope scope) {
 }
 
 void LocalCallbackManager::setTLS(const RecordFunctionTLS& tls) {
+  if (sameCallbacks(registered_callbacks_, tls)) {
+    rebuildActiveCallbacksIfNeeded();
+    return;
+  }
   registered_callbacks_ = tls;
   updateCallbackSourceCount();
   rebuild_all(GlobalCallbackManager::get().getSnapshot());
