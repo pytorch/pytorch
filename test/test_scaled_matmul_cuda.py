@@ -25,6 +25,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.testing._internal.common_cuda import (
     IS_SM12X,
     IS_SM10X,
+    IS_SM89,
     IS_SM90,
     _get_torch_cuda_version,
     _get_torch_rocm_version,
@@ -39,8 +40,6 @@ from torch.testing._internal.common_cuda import (
     PLATFORM_SUPPORTS_MX_GEMM,
     PLATFORM_SUPPORTS_MXFP8_GROUPED_GEMM,
     SM100OrLater,
-    SM89OrLater,
-    SM90OrLater,
     with_tf32_off,
 )
 from torch.testing._internal.common_device_type import (
@@ -1985,7 +1984,6 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         self.assertEqual(out_fp8, out_fp8_s)
 
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8 or (IS_WINDOWS and not torch.version.hip), f8_msg)
-    @skipCUDAIf(not SM89OrLater, "rowwise implementation is currently sm89-sm100 specific")
     @parametrize("use_fast_accum", [True, False])
     def test_float8_rowwise_scaling_sanity(self, device, use_fast_accum: bool) -> None:
 
@@ -2121,7 +2119,6 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
                 e5m2()
 
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8 or (IS_WINDOWS and not torch.version.hip), f8_msg)
-    @skipCUDAIf(not SM89OrLater, "rowwise implementation is currently sm89-sm100 specific")
     @parametrize("base_dtype", [torch.bfloat16, torch.float16, torch.float32])
     @parametrize("shapes", [
         (128, 512, 256),
@@ -2206,7 +2203,6 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         test()
 
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8 or (IS_WINDOWS and not torch.version.hip), f8_msg)
-    @skipCUDAIf(not SM89OrLater, "rowwise implementation is currently sm89-sm100 specific")
     @parametrize("output_dtype", [torch.bfloat16, torch.float16, torch.float32])
     @parametrize("wrap_v2", [True, False])
     @with_tf32_off
@@ -2795,7 +2791,7 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         if (recipe == "nvfp4" or recipe == "mxfp4") and fast_accum:
             raise unittest.SkipTest("fast_accum not supported in nvfp4/mxfp4 cublas gemm, skipping")
         if recipe == "mxfp4" and IS_SM12X:
-            raise unittest.SkipTest("MXFP4 on CUDA only supported on B200/B300")
+            raise unittest.SkipTest("MXFP4 on CUDA only supported on SM10x/SM11x")
         if "xpu" in device:
             if fast_accum:
                 raise unittest.SkipTest("fast_accum not supported on XPU, skipping")
@@ -3082,7 +3078,7 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         if recipe == "nvfp4" and torch.version.hip and not rocm_nvfp4_supported():
             raise unittest.SkipTest("nvfp4 on ROCm requires gfx1250 and ROCm 10.0, skipping")
         if recipe == "mxfp4" and IS_SM12X:
-            raise unittest.SkipTest("MXFP4 on CUDA only supported on B200/B300")
+            raise unittest.SkipTest("MXFP4 on CUDA only supported on SM10x/SM11x")
         M, K, N = (1024, 512, 2048)
         BLOCK_SIZE_K = 16 if recipe == "nvfp4" else 32
         BLOCK_SIZE_MN = 128
@@ -3426,7 +3422,7 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         if recipe == "nvfp4" and torch.version.hip and not rocm_nvfp4_supported():
             raise unittest.SkipTest("nvfp4 on ROCm requires gfx1250 and ROCm 10.0, skipping")
         if recipe == "mxfp4" and IS_SM12X:
-            raise unittest.SkipTest("MXFP4 on CUDA only supported on B200/B300")
+            raise unittest.SkipTest("MXFP4 on CUDA only supported on SM10x/SM11x")
         if "mps" in device and recipe == "mxfp4":
             raise unittest.SkipTest("MXFP4 is not supported on MPS")
 
@@ -5051,7 +5047,7 @@ print("tunableop_keys_ok")
 
     @unittest.skipIf(IS_WINDOWS, "Windows doesn't support row-wise scaling")
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
-    @unittest.skipIf(not SM90OrLater, "sm89 kernel isn't opted into carveout yet")
+    @unittest.skipIf(IS_SM89, "sm89 kernel isn't opted into carveout yet")
     def test_honor_sm_carveout(self, device) -> None:
         torch.manual_seed(42)
 
@@ -5257,7 +5253,6 @@ print("tunableop_keys_ok")
         )
 
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8 or IS_WINDOWS, f8_msg)
-    @skipCUDAIf(not SM89OrLater, "rowwise implementation is currently sm89-sm100 specific")
     @parametrize("wrap_v2", [True, False])
     @unittest.skipIf(torch.version.hip, 'hipblaslt rowwise _scaled_mm only supports BFloat16')
     def test_scaled_mm_row_wise_fp32_out_with_bias_errors(self, wrap_v2, device):

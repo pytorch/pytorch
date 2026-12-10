@@ -782,6 +782,27 @@ def cleanup_temp_dir() -> None:
         tmp_dir.cleanup()
 
 
+def _try_get_result(
+    process: torch.multiprocessing.Process,
+    completion_queue: torch.multiprocessing.Queue,
+) -> Any:
+    """Get the process's result without blocking. Returns None while the process
+    is still running, and an exception if it exited without putting a result."""
+    try:
+        return completion_queue.get_nowait()
+    except queue.Empty:
+        pass
+    if process.is_alive():
+        return None
+    # If the process is no longer alive we cannot get a result from the queue unless it is there right now.
+    # This can happen if the process put its result and exited right before is_alive() was checked.
+    # So do a final non-blocking get before considering it a crash.
+    try:
+        return completion_queue.get_nowait()
+    except queue.Empty:
+        return RuntimeError(f"Exited with {process.exitcode}")
+
+
 def retrieve_result_from_completion_queue(
     process: torch.multiprocessing.Process,
     completion_queue: torch.multiprocessing.Queue,
@@ -790,22 +811,25 @@ def retrieve_result_from_completion_queue(
     """Get result from the completion_queue associated with process.
 
     When the process finished without putting a result or the timeout expired an exception instance will be returned"""
-    queue_timeout = 120 if timeout is None else max(10, min(120, timeout // 4))
-    start_time = time.time()
-    # Periodically check the process for liveness
+    poll_interval = 0.5
+    start_time = time.monotonic()
+    # Periodically check the process for liveness without blocking for tens of
+    # seconds on a queue owned by an already-dead worker.
     while True:
-        try:
-            return completion_queue.get(timeout=queue_timeout)
-        except queue.Empty:
-            # If the process is no longer alive we cannot get a result from the queue unless it is there right now.
-            # This can happen if the timeout occurred just before the process put its result and terminated.
-            # So do a last check for emptiness before considering it as a failure.
-            if not process.is_alive() and completion_queue.empty():
-                return RuntimeError(f"Exited with {process.exitcode}")
+        rv = _try_get_result(process, completion_queue)
+        if rv is not None:
+            return rv
+        wait = poll_interval
         if timeout is not None:
-            elapsed = time.time() - start_time
-            if elapsed > timeout:
-                return RuntimeError(f"Process timed out after {elapsed}s")
+            elapsed = time.monotonic() - start_time
+            remaining = timeout - elapsed
+            if remaining <= 0:
+                return RuntimeError(f"Process timed out after {elapsed:.1f}s")
+            wait = min(poll_interval, remaining)
+        try:
+            return completion_queue.get(timeout=wait)
+        except queue.Empty:
+            continue
 
 
 # Most tests operate with this worldsize
@@ -1793,7 +1817,7 @@ class MultiProcContinuousTest(TestCase):
     rdvz_file: str | None = None
     # timeout configured per class
     timeout: timedelta = timedelta(seconds=120)
-    # How long the other ranks get to finish once a rank fails or skips
+    # How long the other ranks get to finish after a rank fails
     failure_grace_seconds: float = 30.0
     # Poison pill for rest of tests if one of them fails
     poison_pill: bool = False
@@ -2139,68 +2163,53 @@ class MultiProcContinuousTest(TestCase):
             logger.debug(f"Sending Rank {i}: {self.id()}")  # noqa: G004
             task_queue.put(self.id())
 
-    def _wait_for_workers(self) -> tuple[dict[int, Any], int | None]:
-        # Poll every rank instead of waiting on them in rank order: a rank that
-        # fails or skips leaves the others blocked in any collective they share
-        # (e.g. the barrier after each run_subtests subtest), so waiting on a
-        # blocked rank first hides the failure until that rank times out. Once
-        # a rank has finished early, the ranks still running after
-        # failure_grace_seconds are blocked on it and get killed.
+    def _wait_for_workers(self) -> dict[int, Any]:
+        # Poll every rank instead of one at a time: a rank that fails leaves the
+        # others blocked in any collective they share with it (e.g. the barrier
+        # after each run_subtests subtest), so waiting on a blocked rank first
+        # hides the failure until the timeout. Ranks still running
+        # failure_grace_seconds after a rank fails are killed and reported as
+        # timed out. Results are in the order the ranks stopped.
         timeout = get_timeout(self.id())
-        deadline = time.monotonic() + timeout
+        start = time.monotonic()
+        deadline = start + timeout
+        pending = dict(enumerate(zip(self.processes, self.completion_queues)))
         results: dict[int, Any] = {}
-        first_done: int | None = None
-        while len(results) < len(self.processes) and time.monotonic() < deadline:
-            for rank, (p, completion_queue) in enumerate(
-                zip(self.processes, self.completion_queues)
-            ):
-                if rank in results:
+        failed_rank = None
+        while pending and time.monotonic() < deadline:
+            for rank, (p, q) in list(pending.items()):
+                rv = _try_get_result(p, q)
+                if rv is None:
                     continue
-                try:
-                    rv = completion_queue.get_nowait()
-                except queue.Empty:
-                    if p.is_alive():
-                        continue
-                    try:
-                        rv = completion_queue.get_nowait()
-                    except queue.Empty:
-                        rv = RuntimeError(f"Exited with {p.exitcode}")
+                del pending[rank]
                 results[rank] = rv
-                if first_done is None and isinstance(rv, BaseException):
-                    first_done = rank
-                    deadline = min(
-                        deadline, time.monotonic() + self.failure_grace_seconds
-                    )
+                is_failure = not isinstance(rv, (str, unittest.SkipTest))
+                if is_failure and failed_rank is None:
+                    failed_rank = rank
+                    grace_deadline = time.monotonic() + self.failure_grace_seconds
+                    deadline = min(deadline, grace_deadline)
             time.sleep(0.01)
-        for rank, p in enumerate(self.processes):
-            if rank in results:
-                continue
-            if first_done is None:
-                results[rank] = RuntimeError(f"Process timed out after {timeout}s")
-                continue
-            p.kill()
-            p.join()
-            results[rank] = RuntimeError(
-                f"Killed: still running {self.failure_grace_seconds}s after rank "
-                f"{first_done} stopped with {type(results[first_done]).__name__}, "
-                "so likely blocked in a collective with it"
-            )
-        return results, first_done
+        for rank, (p, _) in pending.items():
+            elapsed = time.monotonic() - start
+            msg = f"Process timed out after {elapsed:.1f}s"
+            if failed_rank is not None:
+                p.kill()
+                p.join()
+                msg += f", killed while still running after rank {failed_rank} failed"
+            results[rank] = RuntimeError(msg)
+        return results
 
     def _worker_run_main_wait(self, fn):
         @wraps(fn)
         def wrapper(self):
             if self.rank == self.MAIN_PROCESS_RANK:
                 logger.debug(f"Waiting for workers to finish {self.id()}")  # noqa: G004
-                results, first_done = self._wait_for_workers()
-                # Collect every rank's result before raising any exception, so
-                # stale results don't desync subsequent tests. A failure on any
-                # rank takes precedence over a skip on another, and the rank
-                # that stopped first goes first since it holds the root cause.
+                # Drain all completion queues before raising any exception,
+                # so stale results don't desync subsequent tests. A failure on
+                # any rank takes precedence over a skip on another.
                 failure = None
                 skip = None
-                for i in sorted(results, key=lambda rank: rank != first_done):
-                    rv = results[i]
+                for i, rv in self._wait_for_workers().items():
                     if isinstance(rv, unittest.SkipTest):
                         skip = skip or rv
                         continue
@@ -2209,12 +2218,22 @@ class MultiProcContinuousTest(TestCase):
                             f"Expected rv == self.id(), got {rv} != {self.id()}"
                         )
                     if isinstance(rv, BaseException):
-                        if failure is None:
-                            logger.warning(
-                                f"Detected failure from Rank {i} in: {self.id()}, "  # noqa: G004
-                                f"skipping rest of tests in Test class: {self.__class__.__name__}"
+                        logger.warning(
+                            f"Detected failure from Rank {i} in: {self.id()}: {rv!r}"  # noqa: G004
+                        )
+                        self.__class__.poison_pill = True
+                        # Prefer a worker's actual Python exception over a generic
+                        # process crash/timeout from a peer that hung waiting on it.
+                        is_generic_crash = isinstance(rv, RuntimeError) and str(
+                            rv
+                        ).startswith(("Exited with ", "Process timed out after "))
+                        if failure is None or (
+                            isinstance(failure, RuntimeError)
+                            and str(failure).startswith(
+                                ("Exited with ", "Process timed out after ")
                             )
-                            self.__class__.poison_pill = True
+                            and not is_generic_crash
+                        ):
                             failure = rv
                         continue
 

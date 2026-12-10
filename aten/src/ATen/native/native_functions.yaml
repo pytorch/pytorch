@@ -1774,18 +1774,21 @@
     CompositeExplicitAutograd: copy_
     SparseCsrCPU, SparseCsrCUDA, SparseCsrMeta, SparseCsrXPU: copy_sparse_compressed_
     NestedTensorCPU, NestedTensorHPU, NestedTensorCUDA, NestedTensorXPU: copy_nested_
-  autogen: copy.out
+
+- func: copy.out(Tensor self, Tensor src, bool non_blocking=False, *, Tensor(a!) out) -> Tensor(a!)
+  device_check: NoCheck
+  device_guard: False
+  dispatch:
+    CompositeExplicitAutograd: copy_out
 
 - func: _copy_from(Tensor self, Tensor dst, bool non_blocking=False) -> Tensor
-  dispatch:
-    MPS: _copy_from_mps
+  dispatch: {}
   autogen: _copy_from.out
 
 # We need this to be able to properly copy from a CPU to an XLA tensor with different sizes.
 # See https://github.com/pytorch/xla/issues/2881
 - func: _copy_from_and_resize(Tensor self, Tensor dst) -> Tensor
-  dispatch:
-    MPS: _copy_from_and_resize_mps
+  dispatch: {}
   autogen: _copy_from_and_resize.out
 
 - func: cos(Tensor self) -> Tensor
@@ -3117,7 +3120,8 @@
   variants: function
   structured: True
   dispatch:
-    CPU, CUDA, XPU: isin_Tensor_Tensor_out
+    CPU, XPU: isin_Tensor_Tensor_out
+    CUDA: isin_Tensor_Tensor_out_cuda
     MPS: isin_Tensor_Tensor_out_mps
 
 - func: isin.Tensor_Tensor(Tensor elements, Tensor test_elements, *, bool assume_unique=False, bool invert=False) -> Tensor
@@ -10760,6 +10764,21 @@
     MTIA: foreach_tensor_div_tensor_kernel_mtia_
     XPU: foreach_tensor_div_tensor_kernel_xpu_
   autogen: _foreach_div.Tensor_out
+
+- func: _foreach_clamp(Tensor[] self, Scalar? min=None, Scalar? max=None) -> Tensor[]
+  device_check: NoCheck   # foreach kernels fall back to slow path when tensor are on different devices
+  variants: function
+  dispatch:
+    CompositeExplicitAutograd: foreach_tensor_clamp_kernel_slow
+    CUDA: foreach_tensor_clamp_kernel_cuda
+
+- func: _foreach_clamp_(Tensor(a!)[] self, Scalar? min=None, Scalar? max=None) -> ()
+  device_check: NoCheck   # foreach kernels fall back to slow path when tensor are on different devices
+  variants: function
+  dispatch:
+    CompositeExplicitAutograd: foreach_tensor_clamp_kernel_slow_
+    CUDA: foreach_tensor_clamp_kernel_cuda_
+  autogen: _foreach_clamp.out
 
 - func: _foreach_clamp_max.Scalar(Tensor[] self, Scalar scalar) -> Tensor[]
   device_check: NoCheck   # foreach kernels fall back to slow path when tensor are on different devices

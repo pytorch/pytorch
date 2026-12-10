@@ -3,6 +3,7 @@
 """Checks how MultiProcContinuousTest combines rank results and shuts down."""
 
 import multiprocessing
+import os
 import time
 import unittest
 from unittest.mock import patch
@@ -23,41 +24,43 @@ def _classes():
     return Fake, Hung
 
 
-def _sleep():
-    time.sleep(1000)
-
-
-def _put_and_sleep(completion_queue, rv):
-    completion_queue.put(rv)
-    time.sleep(1000)
-
-
-def _block(completion_queue):
-    # Like a rank blocked in a collective with a rank that failed
-    time.sleep(1000)
-
-
-def _exit(completion_queue):
-    pass
-
-
 class TestMultiProcContinuousHarness(TestCase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
         cls.Fake, cls.Hung = _classes()
 
-    def _wait(self, results, first_done=None):
+    # Targets of spawned processes, which pickle them by qualified name
+
+    @staticmethod
+    def _sleep(*args):
+        time.sleep(1000)
+
+    @staticmethod
+    def _exit_immediately(*args):
+        os._exit(1)
+
+    @staticmethod
+    def _exit_after_put(q):
+        q.put("done")
+
+    @staticmethod
+    def _put_and_sleep(q, rv, delay=0.0):
+        time.sleep(delay)
+        q.put(rv)
+        time.sleep(1000)
+
+    def _wait(self, results):
+        # results holds each rank's result in the order the ranks stopped
         self.Fake.poison_pill = False
         t = self.Fake("test_x")
         t.rank = t.MAIN_PROCESS_RANK
         rvs = {i: t.id() if r == "ok" else r for i, r in enumerate(results)}
-        with patch.object(
-            self.Fake, "_wait_for_workers", lambda self: (rvs, first_done)
-        ):
+        with patch.object(self.Fake, "_wait_for_workers", lambda self: rvs):
             t.test_x()
 
     def _start(self, targets):
+        # One worker per (target, *args); its completion queue comes first
         ctx = multiprocessing.get_context("spawn")
         t = self.Fake("test_x")
         t.processes, t.completion_queues = [], []
@@ -67,7 +70,13 @@ class TestMultiProcContinuousHarness(TestCase):
             p.start()
             t.processes.append(p)
             t.completion_queues.append(q)
-        self.addCleanup(lambda: [p.kill() for p in t.processes])
+
+        def stop():
+            for p in t.processes:
+                p.kill()
+                p.join()
+
+        self.addCleanup(stop)
         return t
 
     def test_failure_beats_skip(self):
@@ -93,28 +102,6 @@ class TestMultiProcContinuousHarness(TestCase):
         self._wait(["ok", "ok"])
         self.assertFalse(self.Fake.poison_pill)
 
-    def test_first_failure_is_raised(self):
-        # A rank killed while blocked on the failed rank is not the root cause.
-        with self.assertRaises(ValueError):
-            self._wait([RuntimeError("killed"), ValueError("v")], first_done=1)
-
-    def test_failure_kills_blocked_ranks(self):
-        t = self._start([(_block,), (_put_and_sleep, ValueError("v"))])
-        start = time.monotonic()
-        with patch.object(t, "failure_grace_seconds", 1.0):
-            results, first_done = t._wait_for_workers()
-        self.assertLess(time.monotonic() - start, 30)
-        self.assertEqual(first_done, 1)
-        self.assertIsInstance(results[1], ValueError)
-        self.assertRegex(str(results[0]), "Killed: still running .* after rank 1")
-        self.assertFalse(t.processes[0].is_alive())
-
-    def test_exited_rank_is_failure(self):
-        t = self._start([(_exit,)])
-        results, first_done = t._wait_for_workers()
-        self.assertEqual(first_done, 0)
-        self.assertRegex(str(results[0]), "Exited with 0")
-
     def test_poison_pill_not_inherited(self):
         # A failure in a base test class must not skip a subclass's tests.
         Sub = type("Sub", (self.Fake,), {"task_queues": []})
@@ -128,9 +115,66 @@ class TestMultiProcContinuousHarness(TestCase):
         finally:
             self.Fake.poison_pill = False
 
+    def test_root_cause_beats_generic_crash(self):
+        with self.assertRaisesRegex(ValueError, "root cause"):
+            self._wait([RuntimeError("Exited with -6"), ValueError("root cause")])
+        self.assertTrue(self.Fake.poison_pill)
+
+    def test_root_cause_beats_killed_rank(self):
+        t = self._start([(self._sleep,), (self._put_and_sleep, ValueError("v"))])
+        with patch.object(t, "failure_grace_seconds", 1.0):
+            killed = t._wait_for_workers()[0]
+        with self.assertRaisesRegex(ValueError, "root cause"):
+            self._wait([killed, ValueError("root cause")])
+
+    def test_wait_for_workers_collects_every_rank(self):
+        tid = self.Fake("test_x").id()
+        t = self._start([(self._put_and_sleep, tid), (self._put_and_sleep, tid, 1.0)])
+        self.assertEqual(t._wait_for_workers(), {0: tid, 1: tid})
+
+    def test_failure_kills_blocked_ranks(self):
+        t = self._start([(self._sleep,), (self._put_and_sleep, ValueError("v"))])
+        with patch.object(t, "failure_grace_seconds", 1.0):
+            results = t._wait_for_workers()
+        self.assertEqual(list(results), [1, 0])
+        self.assertIsInstance(results[1], ValueError)
+        self.assertRegex(str(results[0]), "killed while still running after rank 1")
+        self.assertFalse(t.processes[0].is_alive())
+
+    def test_skip_does_not_kill_slower_ranks(self):
+        tid = self.Fake("test_x").id()
+        skip = unittest.SkipTest("s")
+        t = self._start([(self._put_and_sleep, skip), (self._put_and_sleep, tid, 2.0)])
+        with patch.object(t, "failure_grace_seconds", 0.5):
+            results = t._wait_for_workers()
+        self.assertEqual(results[1], tid)
+
+    def test_retrieve_result_detects_dead_worker_quickly(self):
+        ctx = multiprocessing.get_context("spawn")
+        q = ctx.Queue()
+        p = ctx.Process(target=self._exit_immediately, daemon=True)
+        p.start()
+        p.join()
+        start = time.monotonic()
+        rv = cd.retrieve_result_from_completion_queue(p, q, timeout=300)
+        elapsed = time.monotonic() - start
+        self.assertIsInstance(rv, RuntimeError)
+        self.assertIn("Exited with 1", str(rv))
+        # Must not sleep for timeout // 4 (75s) when worker is already dead.
+        self.assertLess(elapsed, 2.0)
+
+    def test_retrieve_result_returns_queued_item_after_exit(self):
+        ctx = multiprocessing.get_context("spawn")
+        q = ctx.Queue()
+        p = ctx.Process(target=self._exit_after_put, args=(q,), daemon=True)
+        p.start()
+        p.join()
+        rv = cd.retrieve_result_from_completion_queue(p, q, timeout=30)
+        self.assertEqual(rv, "done")
+
     def test_teardown_kills_hung_ranks(self):
         ctx = multiprocessing.get_context("spawn")
-        procs = [ctx.Process(target=_sleep, daemon=True) for _ in range(3)]
+        procs = [ctx.Process(target=self._sleep, daemon=True) for _ in range(3)]
         for p in procs:
             p.start()
         self.Hung._processes_spawned = True
