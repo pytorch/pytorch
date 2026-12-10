@@ -56,24 +56,40 @@ def _is_windows() -> bool:
     return sys.platform == "win32"
 
 
-def resolve_flex_gemm_auto_backend(
+def resolve_flex_gemm_backend(
     body_gemm_op: torch._ops.OpOverload,
-    mat1_device: torch.device | None,
+    args: Sequence[Any],
+    kernel_options: Mapping[str, Any],
 ) -> str:
-    """Resolve ``backend="AUTO"`` from the target GEMM op and operand device."""
+    """Resolve ``"AUTO"`` to ``"QUACK"`` or ``"TRITON"``, leaving explicit backends unchanged."""
+    backend = kernel_options.get("backend", "TRITON")
+    if backend != "AUTO":
+        return backend
     if body_gemm_op is torch.ops.aten._scaled_mm_v2.default:
         return "QUACK"
+    spec = FLEX_GEMM_OP_SPECS.get(body_gemm_op)
+    mat1 = (
+        args[spec.mat1_index]
+        if spec is not None and spec.mat1_index < len(args)
+        else None
+    )
+    device = (
+        mat1.device
+        if isinstance(mat1, torch.Tensor)
+        else mat1.get_device_or_error()
+        if hasattr(mat1, "get_device_or_error")
+        else None
+    )
     if (
-        body_gemm_op not in FLEX_GEMM_OP_SPECS
-        or mat1_device is None
+        device is None
         or _is_windows()
         or torch.version.hip is not None
-        or mat1_device.type != "cuda"
+        or device.type != "cuda"
         or not torch.cuda.is_available()
     ):
         return "TRITON"
     try:
-        major = torch.cuda.get_device_capability(mat1_device)[0]
+        major = torch.cuda.get_device_capability(device)[0]
     except AssertionError:
         return "TRITON"
     return "QUACK" if major >= 9 else "TRITON"
@@ -739,23 +755,12 @@ def flex_gemm_proxy_torch_dispatch_mode(
             return body_fn(*flat_body_args)
 
         body_gemm_op = flex_gemm_body_gemm_op(gemm_op, kwargs)
-        backend = kernel_options.get("backend", "TRITON")
-        if backend == "AUTO":
-            spec = FLEX_GEMM_OP_SPECS.get(body_gemm_op)
-            mat1 = (
-                flat_args[spec.mat1_index]
-                if spec is not None and spec.mat1_index < len(flat_args)
-                else None
-            )
-            mat1_device = mat1.device if isinstance(mat1, torch.Tensor) else None
-            effective_backend = resolve_flex_gemm_auto_backend(
-                body_gemm_op, mat1_device
-            )
-        else:
-            effective_backend = backend
+        effective_backend = resolve_flex_gemm_backend(
+            body_gemm_op, flat_args, kernel_options
+        )
         effective_options = (
             kernel_options
-            if effective_backend == backend
+            if effective_backend == kernel_options.get("backend")
             else {**kernel_options, "backend": effective_backend}
         )
         body_graph = reenter_make_fx(

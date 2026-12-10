@@ -11786,8 +11786,10 @@ class TestFlexGemmPublicAPI(TestCase):
                         torch.cuda, "get_device_capability", **cap_kwargs
                     ) as cap_mock,
                 ):
-                    resolved = flex_gemm_hop_mod.resolve_flex_gemm_auto_backend(
-                        op, torch.device(dev)
+                    with FakeTensorMode():
+                        arg0 = torch.empty(8, 16, device=dev, dtype=torch.bfloat16)
+                    resolved = flex_gemm_hop_mod.resolve_flex_gemm_backend(
+                        op, (arg0,), {"backend": "AUTO"}
                     )
                     self.assertEqual(resolved, expected)
                     if not avail or dev == "cpu":

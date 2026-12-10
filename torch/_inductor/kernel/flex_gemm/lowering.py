@@ -23,7 +23,7 @@ from torch._higher_order_ops.flex_gemm import (
     flex_gemm_body_gemm_op,
     flex_gemm_hop,
     FLEX_GEMM_OP_SPECS,
-    resolve_flex_gemm_auto_backend,
+    resolve_flex_gemm_backend,
     validate_scaled_mm,
 )
 from torch._inductor import config
@@ -1257,19 +1257,8 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
 @register_lowering(flex_gemm_hop, type_promotion_kind=None)
 def flex_gemm_lowering(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
     """Dispatch FlexGEMM to ordinary Inductor lowering or the QUACK template."""
-    backend = kernel_options.get("backend", "TRITON")
     body_gemm_op = flex_gemm_body_gemm_op(gemm_op, gemm_kwargs)
-    if backend == "AUTO":
-        spec = FLEX_GEMM_OP_SPECS.get(body_gemm_op)
-        mat1 = (
-            args[spec.mat1_index]
-            if spec is not None and spec.mat1_index < len(args)
-            else None
-        )
-        mat1_device = (
-            mat1.get_device_or_error() if isinstance(mat1, TensorBox) else None
-        )
-        backend = resolve_flex_gemm_auto_backend(body_gemm_op, mat1_device)
+    backend = resolve_flex_gemm_backend(body_gemm_op, args, kernel_options)
     if body_gemm_op is torch.ops.aten._scaled_mm_v2.default and backend != "QUACK":
         raise NotImplementedError("FlexGEMM F.scaled_mm requires backend='QUACK'")
     if backend == "NVGEMM" and gemm_op in FLEX_GEMM_OP_SPECS:
