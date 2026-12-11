@@ -376,6 +376,18 @@ void fn_out_variant_without_return_meta(
     Tensor& out) {
 }
 
+Tensor fn_with_scalar_list_impl(const Tensor& x, at::ArrayRef<at::Scalar> scalars) {
+  double total = 0;
+  for (const auto& scalar : scalars) {
+    total += scalar.toDouble();
+  }
+  return x + total;
+}
+
+Tensor fn_with_scalar_list_meta(const Tensor& x, at::ArrayRef<at::Scalar> /*scalars*/) {
+  return at::empty_like(x);
+}
+
 Tensor fn_square_impl(const Tensor& tensor) {
   return tensor * tensor;
 }
@@ -502,6 +514,7 @@ TORCH_LIBRARY(aoti_custom_ops, m) {
 
   m.def("fn_out_variant_without_return(Tensor x, Tensor(a!) out) -> ()");
   m.def("fn_square(Tensor x) -> Tensor");
+  m.def("fn_with_scalar_list(Tensor x, Scalar[] scalars) -> Tensor");
   m.def("forward_maybe_weighted(Tensor x, Tensor weight, SymInt n) -> Tensor");
   m.def("maybe_weighted(Tensor x, Tensor? weight, SymInt n) -> Tensor");
 }
@@ -520,6 +533,7 @@ TORCH_LIBRARY_IMPL(aoti_custom_ops, CompositeExplicitAutograd, m) {
   m.impl("fn_with_input_mutation", at::fn_with_input_mutation_impl);
   m.impl("fn_out_variant_without_return", at::fn_out_variant_without_return_impl);
   m.impl("fn_square", at::fn_square_impl);
+  m.impl("fn_with_scalar_list", at::fn_with_scalar_list_impl);
   m.impl("forward_maybe_weighted", at::forward_maybe_weighted_impl);
 }
 
@@ -540,5 +554,6 @@ TORCH_LIBRARY_IMPL(aoti_custom_ops, Meta, m) {
   m.impl("fn_with_input_mutation", at::fn_with_input_mutation_meta);
   m.impl("fn_out_variant_without_return", at::fn_out_variant_without_return_meta);
   m.impl("fn_square", at::fn_square_meta);
+  m.impl("fn_with_scalar_list", at::fn_with_scalar_list_meta);
   m.impl("forward_maybe_weighted", at::forward_maybe_weighted_meta);
 }
