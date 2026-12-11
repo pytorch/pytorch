@@ -1465,12 +1465,12 @@ class GraphModule(torch.nn.Module):
         return (getitem,)
 
     class bwd_body_0(torch.nn.Module):
-        def forward(self, grad: "f32[]", l_weird_b: "f32[]", l_weird_c: "f32[]"):
+        def forward(self, grad_outs: "f32[]", intermediate_l_weird_b: "f32[]", intermediate_l_weird_c: "f32[]"):
             _set_grad_enabled = torch._C._set_grad_enabled(False);  _set_grad_enabled = None
 
-            mul: "f32[]" = grad * l_weird_b;  l_weird_b = None
-            mul_1: "f32[]" = mul * l_weird_c;  mul = l_weird_c = None
-            mul_2: "f32[]" = grad * 2;  grad = None
+            mul: "f32[]" = grad_outs * intermediate_l_weird_b;  intermediate_l_weird_b = None
+            mul_1: "f32[]" = mul * intermediate_l_weird_c;  mul = intermediate_l_weird_c = None
+            mul_2: "f32[]" = grad_outs * 2;  grad_outs = None
 
             _set_grad_enabled_1 = torch._C._set_grad_enabled(True);  _set_grad_enabled_1 = None
             return (None, None, mul_1, mul_2)
@@ -1984,15 +1984,15 @@ class GraphModule(torch.nn.Module):
         return (getitem,)
 
     class bwd_body_0(torch.nn.Module):
-        def forward(self, y: "f32[5, 4]", l_weight_: "f32[4, 3]", l_x_: "f32[5, 3]"):
+        def forward(self, grad_y: "f32[5, 4]", intermediate_l_weight_: "f32[4, 3]", intermediate_l_x_: "f32[5, 3]"):
             _set_grad_enabled = torch._C._set_grad_enabled(False);  _set_grad_enabled = None
 
-            contiguous: "f32[5, 4]" = y.contiguous();  y = None
+            contiguous: "f32[5, 4]" = grad_y.contiguous();  grad_y = None
 
-            grad_x: "f32[5, 3]" = contiguous.matmul(l_weight_);  l_weight_ = None
+            grad_x: "f32[5, 3]" = contiguous.matmul(intermediate_l_weight_);  intermediate_l_weight_ = None
 
             transpose: "f32[4, 5]" = contiguous.transpose(0, 1);  contiguous = None
-            grad_weight: "f32[4, 3]" = transpose.matmul(l_x_);  transpose = l_x_ = None
+            grad_weight: "f32[4, 3]" = transpose.matmul(intermediate_l_x_);  transpose = intermediate_l_x_ = None
 
             _set_grad_enabled_1 = torch._C._set_grad_enabled(True);  _set_grad_enabled_1 = None
             return (grad_weight, grad_x)
@@ -2371,11 +2371,11 @@ class GraphModule(torch.nn.Module):
         return (getitem, getitem_1)
 
     class bwd_body_0(torch.nn.Module):
-        def forward(self, grad1: "f32[]", grad2: "f32[]"):
+        def forward(self, grad_out1: "f32[]", grad_out2: "f32[]"):
             _set_grad_enabled = torch._C._set_grad_enabled(False);  _set_grad_enabled = None
 
-            cos: "f32[]" = grad1.cos();  grad1 = None
-            mul: "f32[]" = grad2 * 0.0;  grad2 = None
+            cos: "f32[]" = grad_out1.cos();  grad_out1 = None
+            mul: "f32[]" = grad_out2 * 0.0;  grad_out2 = None
 
             _set_grad_enabled_1 = torch._C._set_grad_enabled(True);  _set_grad_enabled_1 = None
             return (cos, mul)
@@ -2820,14 +2820,14 @@ class GraphModule(torch.nn.Module):
         return (add,)
 
     class bwd_body_0(torch.nn.Module):
-        def forward(self, grad_a: "f32[s17, 8]", grad_b: "f32[s17, 8]", s17: "Sym(s17)", a: "f32[s17, 8]", arg: "f32[s17, 8]", result: "f32[s17, 8]"):
+        def forward(self, grad_result: "f32[s17, 8]", grad_out: "f32[s17, 8]", intermediate_s17: "Sym(s17)", intermediate_a: "f32[s17, 8]", intermediate_arg: "f32[s17, 8]", intermediate_result: "f32[s17, 8]"):
             _set_grad_enabled = torch._C._set_grad_enabled(False);  _set_grad_enabled = None
 
-            mul: "f32[s17, 8]" = a * grad_b;  a = grad_b = None
+            mul: "f32[s17, 8]" = intermediate_a * grad_out;  intermediate_a = grad_out = None
             mul_1: "f32[s17, 8]" = mul * 2;  mul = None
-            add: "f32[s17, 8]" = mul_1 + arg;  mul_1 = arg = None
-            mul_2: "f32[s17, 8]" = grad_a * 3;  grad_a = None
-            add_1: "f32[s17, 8]" = result + mul_2;  result = mul_2 = None
+            add: "f32[s17, 8]" = mul_1 + intermediate_arg;  mul_1 = intermediate_arg = None
+            mul_2: "f32[s17, 8]" = grad_result * 3;  grad_result = None
+            add_1: "f32[s17, 8]" = intermediate_result + mul_2;  intermediate_result = mul_2 = None
 
             _set_grad_enabled_1 = torch._C._set_grad_enabled(True);  _set_grad_enabled_1 = None
             return (None, add, None, add_1)
@@ -2953,11 +2953,11 @@ class GraphModule(torch.nn.Module):
         return (add_1,)
 
     class bwd_body_0(torch.nn.Module):
-        def forward(self, unused_0, unused_1, grad_b: "f32[8, 8]", a: "f32[8, 8]"):
+        def forward(self, grad_a, grad_b, grad_out: "f32[8, 8]", intermediate_a: "f32[8, 8]"):
             _set_grad_enabled = torch._C._set_grad_enabled(False);  _set_grad_enabled = None
 
-            mul: "f32[8, 8]" = grad_b * 2
-            mul_1: "f32[8, 8]" = a * grad_b;  a = grad_b = None
+            mul: "f32[8, 8]" = grad_out * 2
+            mul_1: "f32[8, 8]" = intermediate_a * grad_out;  intermediate_a = grad_out = None
             mul_2: "f32[8, 8]" = mul_1 * 3;  mul_1 = None
 
             _set_grad_enabled_1 = torch._C._set_grad_enabled(True);  _set_grad_enabled_1 = None
@@ -3024,10 +3024,10 @@ class GraphModule(torch.nn.Module):
         return (sin,)
 
     class bwd_body_0(torch.nn.Module):
-        def forward(self, grad_out: "f32[8, 8]"):
+        def forward(self, grad_view_as: "f32[8, 8]"):
             _set_grad_enabled = torch._C._set_grad_enabled(False);  _set_grad_enabled = None
             _set_grad_enabled_1 = torch._C._set_grad_enabled(True);  _set_grad_enabled_1 = None
-            return (grad_out,)
+            return (grad_view_as,)
 
     class fwd_body_0(torch.nn.Module):
         def forward(self, l_x_: "f32[8, 8]"):
@@ -3115,11 +3115,11 @@ class GraphModule(torch.nn.Module):
         return (add_2,)
 
     class bwd_body_0(torch.nn.Module):
-        def forward(self, grad_output: "f32[4, 4]", output_data: "f32[4, 4]"):
+        def forward(self, grad_out: "f32[4, 4]", grad_out_1: "f32[4, 4]"):
             _set_grad_enabled = torch._C._set_grad_enabled(False);  _set_grad_enabled = None
 
-            mul: "f32[4, 4]" = grad_output * 4;  mul = None
-            mul_1: "f32[4, 4]" = grad_output * 2;  grad_output = None
+            mul: "f32[4, 4]" = grad_out * 4;  mul = None
+            mul_1: "f32[4, 4]" = grad_out * 2;  grad_out = None
 
             _set_grad_enabled_1 = torch._C._set_grad_enabled(True);  _set_grad_enabled_1 = None
             return (None, None, mul_1)
