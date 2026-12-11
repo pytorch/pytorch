@@ -5171,6 +5171,17 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                         options
                     ):
                         return None
+                    # In native_matmul, a descriptor whose matched dims outnumber
+                    # the kernel's range trees (e.g. match_mod_div_block splitting
+                    # a transposed reduction axis) cannot use implicit broadcast
+                    # and would materialize the orthogonal X/Y block dim into a
+                    # tl.dot operand.
+                    if (
+                        self.is_native_matmul
+                        and any(options.broadcasting_dims)
+                        and len(options.broadcast_shape) != len(options.final_shape)
+                    ):
+                        return None
                     if tma_compatibility_checker._is_xpu_native_matmul_descriptor_eligible(
                         V.graph.get_current_device_or_throw()
                     ):

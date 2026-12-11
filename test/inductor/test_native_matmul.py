@@ -958,6 +958,31 @@ class TestXPUNativeMatmul(TestCase):
         self.assertGreater(len(small_mm_cfgs), 0)
         self.assertTrue(all(c.kwargs["YBLOCK"] <= 32 for c in small_mm_cfgs))
 
+    def test_xpu_fused_transposed_reduction_axis_fallback(self, device):
+        # Fusing attn_output.transpose(1, 2).contiguous() with power-of-2
+        # head_dim into o_proj yields a ModularIndexing reduction load that
+        # match_mod_div_block splits into a rank-3 descriptor with more dims
+        # than the kernel's range trees; native_matmul must fall back to
+        # regular loads instead of broadcasting XBLOCK into the left operand.
+        def f(attn_out, weight):
+            x = attn_out.transpose(1, 2).contiguous().reshape(26, 1792)
+            return x @ weight.t()
+
+        attn_out = torch.randn(1, 14, 26, 128, device=device, dtype=torch.bfloat16)
+        weight = torch.randn(1792, 1792, device=device, dtype=torch.bfloat16)
+        torch._dynamo.reset()
+        with (
+            fresh_inductor_cache(),
+            inductor_config.patch(
+                {
+                    "triton.native_matmul": True,
+                    "test_configs.force_filter_reduction_configs": True,
+                }
+            ),
+        ):
+            actual = torch.compile(f)(attn_out, weight)
+        self.assertTrue(same(f(attn_out, weight), actual, tol=5e-2))
+
 
 instantiate_device_type_tests(
     TestXPUNativeMatmul, globals(), only_for="xpu", allow_xpu=True
