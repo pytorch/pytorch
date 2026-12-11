@@ -220,7 +220,7 @@ class AllReduceState(NamedTuple):
     # physical block before this layer's AR or hook finishes under slow AR,
     # causing gradient aliasing. See PR #140044, PR #180900.
     all_reduce_input: torch.Tensor
-    event: torch.Event | None  # post-reduce event, after the last read of the input
+    event: torch.Event | None  # all-reduce event
 
 
 class FSDPParamGroup:
@@ -642,7 +642,12 @@ class FSDPParamGroup:
         if self._post_reduce_event is not None:
             current_stream.wait_event(self._post_reduce_event)
             self._post_reduce_event = None
-        self._release_all_reduce_state()
+        if (
+            self._all_reduce_state is not None
+            and self._all_reduce_state.event is not None
+        ):
+            current_stream.wait_event(self._all_reduce_state.event)
+        self._all_reduce_state = None
         if self._reshard_after_forward_event is not None:
             self.comm_ctx.wait_all_gather_streams_on_event(
                 self._reshard_after_forward_event
@@ -836,7 +841,7 @@ class FSDPParamGroup:
                     post_reduce_stream,
                     self._post_reduce_event,
                     all_reduce_input,
-                    _,
+                    all_reduce_event,
                     self._partial_reduce_output,
                 ) = foreach_reduce(
                     fsdp_params_with_grad,
@@ -913,15 +918,18 @@ class FSDPParamGroup:
                         self._post_reduce_event
                     )
                 if all_reduce_input is not None:
-                    # Not the all-reduce event: the post-reduce ops (postdivide,
-                    # cast, accumulation, offload, hooks) read the input after it
+                    if self.device.type != "cpu":
+                        if all_reduce_event is None:
+                            raise AssertionError(
+                                "Expected all_reduce_event to be set for non-CPU device"
+                            )
                     self._all_reduce_state = AllReduceState(
-                        all_reduce_input, self._post_reduce_event
+                        all_reduce_input, all_reduce_event
                     )
 
     def finalize_backward(self):
         self._post_reduce_event = None
-        self._release_all_reduce_state()
+        self._all_reduce_state = None
         for fsdp_param in self.fsdp_params:
             if fsdp_param.grad_offload_event is not None:
                 fsdp_param.grad_offload_event.synchronize()
@@ -1087,7 +1095,12 @@ class FSDPParamGroup:
         if self._post_reduce_event is not None:
             self.device_handle.current_stream().wait_event(self._post_reduce_event)
             self._post_reduce_event = None
-        self._release_all_reduce_state()
+        if (
+            self._all_reduce_state is not None
+            and self._all_reduce_state.event is not None
+        ):
+            self.device_handle.current_stream().wait_event(self._all_reduce_state.event)
+        self._all_reduce_state = None
 
     def _guard_grad_frees(
         self, fsdp_params: list[FSDPParam], post_reduce_stream: torch.Stream
@@ -1128,18 +1141,6 @@ class FSDPParamGroup:
 
         for storage in storages:
             weakref.finalize(storage, wait_for_freeing_stream).atexit = False
-
-    def _release_all_reduce_state(self) -> None:
-        # The all-reduce input is allocated on the reduce-scatter stream (or, for
-        # a reused single-rank input, the current stream) and last read by the
-        # post-reduce ops. Order both possible allocation streams behind that
-        # read before dropping the reference: reuse goes through the allocation
-        # stream, and so does the sync before a release of the freed block.
-        all_reduce_state = self._all_reduce_state
-        if all_reduce_state is not None and all_reduce_state.event is not None:
-            self.device_handle.current_stream().wait_event(all_reduce_state.event)
-            self.comm_ctx.reduce_scatter_stream.wait_event(all_reduce_state.event)
-        self._all_reduce_state = None
 
     def _backward_prefetch(self) -> None:
         if self._training_state != TrainingState.PRE_BACKWARD:
