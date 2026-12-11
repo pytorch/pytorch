@@ -8233,6 +8233,73 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         opt_fn(x)
         self.assertEqual(cnts.frame_count, 2)
 
+    @parametrize("fullgraph", [False, True])
+    @parametrize("capture", [False, True])
+    @parametrize(
+        "ctc_loss",
+        [
+            subtest(F.ctc_loss, name="F"),
+            subtest(torch.ctc_loss, name="torch"),
+            subtest(torch.ops.aten.ctc_loss, name="aten_packet"),
+            subtest(torch.ops.aten.ctc_loss.Tensor, name="aten_tensor"),
+        ],
+    )
+    def test_ctc_loss_output_capture(self, fullgraph, capture, ctc_loss):
+        def fn(log_probs, targets, input_lengths, target_lengths):
+            loss = ctc_loss(log_probs * 1.0, targets, input_lengths, target_lengths)
+            return loss + 1
+
+        T, N, C, S = 50, 2, 20, 10
+        args = (
+            torch.randn(T, N, C).log_softmax(-1),
+            torch.randint(1, C, (N, S)),
+            torch.full((N,), T),
+            torch.full((N,), S),
+        )
+
+        cnts = torch._dynamo.testing.CompileCounter()
+        with torch._dynamo.config.patch(capture_dynamic_output_shape_ops=capture):
+            actual = torch.compile(fn, backend=cnts, fullgraph=fullgraph)(*args)
+
+        self.assertEqual(actual, fn(*args))
+        self.assertEqual(cnts.frame_count, 1 if fullgraph or capture else 2)
+
+    @parametrize("backend", ["eager", "aot_eager", "inductor"])
+    @parametrize("target_shape", [(2, 0), (0,)])
+    @torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True)
+    def test_ctc_loss_empty_targets(self, backend, target_shape):
+        def fn(log_probs, targets, input_lengths, target_lengths):
+            return F.ctc_loss(log_probs, targets, input_lengths, target_lengths)
+
+        T, N, C = 50, 2, 20
+        args = (
+            torch.randn(T, N, C).log_softmax(-1),
+            torch.randint(1, C, target_shape),
+            torch.full((N,), T),
+            torch.zeros(N, dtype=torch.long),
+        )
+        actual = torch.compile(fn, backend=backend, fullgraph=True)(*args)
+        self.assertEqual(actual, fn(*args))
+
+    @torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True)
+    def test_ctc_loss_allow_in_graph(self):
+        @torch.compiler.allow_in_graph
+        def loss(log_probs, targets, input_lengths, target_lengths):
+            return F.ctc_loss(log_probs, targets, input_lengths, target_lengths)
+
+        def fn(*args):
+            return loss(*args) + 1
+
+        T, N, C, S = 50, 2, 20, 10
+        args = (
+            torch.randn(T, N, C).log_softmax(-1),
+            torch.randint(1, C, (N, S)),
+            torch.full((N,), T),
+            torch.full((N,), S),
+        )
+        actual = torch.compile(fn, backend="aot_eager", fullgraph=True)(*args)
+        self.assertEqual(actual, fn(*args))
+
     def test_inline_func_jump_on_tensor_condition(self):
         def f1(input):
             if input == 0:

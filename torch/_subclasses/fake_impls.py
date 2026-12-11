@@ -56,6 +56,7 @@ from torch._subclasses.fake_tensor import (
     maybe_set_real_tensor,
     maybe_set_sym_memo,
     run_fallback_kernel,
+    UnsupportedFakeTensorException,
     UnsupportedOperatorException,
 )
 from torch._subclasses.meta_utils import is_sparse_compressed
@@ -809,7 +810,12 @@ def _to_dense(
 @register_op_impl(
     lambda func: torch.Tag.dynamic_output_shape in func.tags
     and func
-    not in [aten.index.Tensor, aten.nonzero.default, aten.repeat_interleave.Tensor]
+    not in [
+        aten.index.Tensor,
+        aten.nonzero.default,
+        aten.repeat_interleave.Tensor,
+        aten._ctc_loss.Tensor,
+    ]
 )
 def dyn_shape(
     fake_mode: FakeTensorMode, func: OpOverload, *args: Any, **kwargs: Any
@@ -1468,6 +1474,69 @@ def repeat_interleave_tensor(
         _constrain_range_for_size(output_size)
         # TODO: consider a memo
     return repeats.new_empty(output_size)  # type: ignore[return-value]
+
+
+@register_op_impl(aten._ctc_loss.Tensor)
+def ctc_loss_tensor(
+    fake_mode: FakeTensorMode,
+    func: OpOverload,
+    log_probs: FakeTensor,
+    targets: FakeTensor,
+    input_lengths: FakeTensor,
+    target_lengths: FakeTensor,
+    blank: int = 0,
+    zero_infinity: bool = False,
+) -> tuple[FakeTensor, FakeTensor]:
+    if (
+        fake_mode.shape_env is None
+        or not fake_mode.shape_env.allow_dynamic_output_shape_ops
+    ):
+        raise DynamicOutputShapeException(func)
+
+    device = log_probs.device
+    if input_lengths.device != device or target_lengths.device != device:
+        raise UnsupportedFakeTensorException(
+            "ctc_loss: input_lengths and target_lengths must be on log_probs.device"
+        )
+
+    from torch.fx.experimental.symbolic_shapes import _constrain_range_for_size
+
+    lp_dim, t_dim = log_probs.dim(), targets.dim()
+    torch._check(lp_dim == 3, lambda: f"log_probs must be 3-D, got {lp_dim}-D")
+    torch._check(t_dim in (1, 2), lambda: f"targets must be 1-D or 2-D, got {t_dim}-D")
+    T, batch_size, num_labels = log_probs.shape
+    torch._check(0 <= blank < num_labels, lambda: "blank must be in label range")
+    for name, lengths in (("input", input_lengths), ("target", target_lengths)):
+        torch._check(
+            is_integer_dtype(lengths.dtype), lambda: f"{name}_lengths must be integral"
+        )
+        torch._check(
+            lengths.numel() == batch_size,
+            lambda: f"{name}_lengths must be of size batch_size",
+        )
+    if t_dim == 2:
+        torch._check(
+            targets.size(0) == batch_size,
+            lambda: "targets.size(0) must equal batch_size",
+        )
+
+    max_target_len = targets.size(-1)
+    if isinstance(max_target_len, int) and max_target_len == 0:
+        alpha_len = 1
+    else:
+        # log_alpha is (batch, T, 2 * max(target_lengths) + 1). Use a bare
+        # unbacked symbol for the last dim so it can be bound from the output.
+        # Callers that drop log_alpha (e.g. the composite ctc_loss) won't bind
+        # it, so mark it ignorable; it is bound again wherever _ctc_loss.Tensor
+        # itself is traced.
+        shape_env = fake_mode.shape_env
+        alpha_len = shape_env.create_unbacked_symint()
+        shape_env.ignorable_fresh_unbacked_symbols.append(alpha_len.node._expr)
+        _constrain_range_for_size(alpha_len, min=1)
+        torch._check(alpha_len <= 2 * max_target_len + 1)
+    neg_log_likelihood = log_probs.new_empty(batch_size)
+    log_alpha = log_probs.new_empty((batch_size, T, alpha_len))
+    return neg_log_likelihood, log_alpha  # type: ignore[return-value]
 
 
 @register_op_impl(torch.ops.aten.item.default)

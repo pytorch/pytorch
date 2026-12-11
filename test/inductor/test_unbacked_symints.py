@@ -7,7 +7,7 @@ import sympy
 
 import torch
 from torch._dynamo import config as dynamo_config
-from torch._dynamo.exc import InternalTorchDynamoError
+from torch._dynamo.exc import InternalTorchDynamoError, Unsupported
 from torch._inductor import config as inductor_config, ir
 from torch._inductor.codegen.wrapper import PythonWrapperCodegen
 from torch._inductor.sizevars import SizeVarAllocator
@@ -1634,6 +1634,81 @@ class TestUnbackedSymints(InductorTestCase):
             index, (ModularIndexing(i0, 32, 4 * u0), ModularIndexing(i0, 1, 32), i1)
         )
         self.assertEqual(asserts, [sympy.Eq(1, u0)])
+
+    @skipGPUIf(not HAS_GPU, "requires gpu and triton")
+    @parametrize("concat_targets", [False, True])
+    @parametrize("reduction", ["none", "sum", "mean"])
+    def test_ctc_loss_tensor_lengths(self, device, concat_targets, reduction):
+        def fn(log_probs, targets, input_lengths, target_lengths):
+            return torch.ctc_loss(
+                log_probs,
+                targets,
+                input_lengths,
+                target_lengths,
+                reduction={"none": 0, "mean": 1, "sum": 2}[reduction],
+                zero_infinity=True,
+            )
+
+        T, N, C, S = 50, 4, 20, 10
+        log_probs = torch.randn(T, N, C, device=device).log_softmax(-1)
+        input_lengths = torch.randint(T // 2, T + 1, (N,), device=device)
+        input_lengths[-1] = 0
+
+        cfn = torch.compile(fn, fullgraph=True)
+
+        for max_len in (1, S // 2, S):
+            target_lengths = torch.randint(1, max_len + 1, (N,), device=device)
+            target_lengths[0] = max_len
+
+            target_shape = (int(target_lengths.sum()),) if concat_targets else (N, S)
+            targets = torch.randint(1, C, target_shape, device=device)
+            # TODO: drop once _use_cudnn_ctc_loss.Tensor and
+            # _use_miopen_ctc_loss.Tensor have fake impls; without them, any
+            # dynamic input size makes ctc_loss unsupported under fake tensors
+            if self.device_type == "cuda":
+                torch._dynamo.mark_static(targets)
+
+            args = (targets, input_lengths, target_lengths)
+
+            lp = log_probs.clone().requires_grad_()
+            lp_ref = log_probs.clone().requires_grad_()
+
+            actual = cfn(lp, *args)
+            expected = fn(lp_ref, *args)
+
+            self.assertEqual(actual, expected)
+
+            actual.sum().backward()
+            expected.sum().backward()
+
+            self.assertEqual(lp.grad, lp_ref.grad)
+
+    @skipGPUIf(not HAS_GPU, "requires gpu and triton")
+    @dynamo_config.patch({"capture_dynamic_output_shape_ops": True})
+    @parametrize("reduction", ["sum", "mean"])
+    def test_ctc_loss_cpu_lengths(self, device, reduction):
+        if self.device_type == "cpu":
+            raise unittest.SkipTest("needs lengths on a different device")
+
+        def fn(log_probs, targets, input_lengths, target_lengths):
+            loss = torch.nn.functional.ctc_loss(
+                log_probs, targets, input_lengths, target_lengths, reduction=reduction
+            )
+            return loss + 1
+
+        T, N, C, S = 50, 4, 20, 10
+        args = (
+            torch.randn(T, N, C, device=device).log_softmax(-1),
+            torch.randint(1, C, (N, S), device=device),
+            torch.full((N,), T),
+            torch.randint(1, S + 1, (N,)),
+        )
+        actual = torch.compile(fn)(*args)
+        self.assertEqual(actual, fn(*args))
+
+        torch._dynamo.reset()
+        with self.assertRaisesRegex(Unsupported, "must be on log_probs.device"):
+            torch.compile(fn, fullgraph=True)(*args)
 
 
 instantiate_device_type_tests(TestUnbackedSymints, globals(), allow_xpu=True)
