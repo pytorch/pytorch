@@ -4850,7 +4850,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         and optree implementations.
         """
         # Determine which tree_map implementation is being used
-        tree_map_module = getattr(getattr(tree_map_fn, "fn", None), "__module__", "")
+        tree_map_module = tree_map_fn.fn.__module__
         is_optree = tree_map_module.startswith("optree")
 
         if is_optree:
