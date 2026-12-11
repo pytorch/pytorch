@@ -90,6 +90,7 @@ from .schemas import (
     FlatFn,
     FxValue,
     MutationType,
+    PlainTensorMeta,
     SubclassMeta,
     ViewAndMutationMeta,
 )
@@ -2181,9 +2182,39 @@ def _categorize_saved_tensors_for_backward(
     fw_outs_saved_for_bw = fw_outs[num_inner_fwd_outputs:]
     num_fw_outs_saved_for_bw = len(fw_outs_saved_for_bw)
 
+    # Forward graph inputs mapped to their index in CompiledFunction.forward's
+    # args. The graph's inputs start with the effect tokens, which aren't in
+    # the args. With tensor-subclass inputs the graph's inputs are unwrapped,
+    # and only the plain tensor inputs have an arg of their own.
+    placeholders = fw_module.graph.find_nodes(op="placeholder")
+    placeholders = placeholders[len(fw_metadata.tokens) :]
+    if fw_metadata.act_input_paths:
+        # AsyncCollectiveTensor inputs are only waited on inside the compiled
+        # forward, so the caller's tensor may be an unwaited wrapper.
+        input_idx: dict[str, int] = {}
+    elif inner_meta is fw_metadata:
+        input_idx = {n.name: i for i, n in enumerate(placeholders)}
+    else:
+        arg_idx = {
+            m.unwrapped_idx: i
+            for i, m in enumerate(fw_metadata.subclass_inp_meta)
+            if isinstance(m, PlainTensorMeta)
+        }
+        input_idx = {
+            n.name: arg_idx[i] for i, n in enumerate(placeholders) if i in arg_idx
+        }
+    # Inputs the backward writes back to with copy_.
+    bw_copy_dsts = {
+        n.args[0].name
+        for n in bw_module.graph.find_nodes(
+            op="call_function", target=torch.ops.aten.copy_.default
+        )
+        if n.args[0].op == "placeholder"
+    }
     num_symints_saved_for_bw = 0
     num_opaque_objects_saved_for_bw = 0
     saved_tensor_is_graph_input: list[bool] = []
+    saved_tensor_inputs_mutated_in_bw: dict[int, int] = {}
     for idx, node in enumerate(fw_outs_saved_for_bw):
         if is_sym_node(node):
             num_symints_saved_for_bw += 1
@@ -2191,6 +2222,10 @@ def _categorize_saved_tensors_for_backward(
             num_opaque_objects_saved_for_bw += 1
         elif isinstance(node, torch.fx.Node) and "val" in getattr(node, "meta", {}):
             if is_fake_tensor(node.meta["val"]):
+                if node.name in bw_copy_dsts and node.name in input_idx:
+                    saved_tensor_inputs_mutated_in_bw[
+                        len(saved_tensor_is_graph_input)
+                    ] = input_idx[node.name]
                 # If the saved_tensor is a view, a graph intermediate,
                 # and returned from the autograd.Function output, we need to
                 # detach() it to prevent a reference cycle. Record
@@ -2222,9 +2257,11 @@ def _categorize_saved_tensors_for_backward(
             f"got {len(saved_tensor_is_graph_input)} != {num_tensors_saved_for_bw}"
         )
     fw_metadata.saved_tensor_is_graph_input = saved_tensor_is_graph_input
+    fw_metadata.saved_tensor_inputs_mutated_in_bw = saved_tensor_inputs_mutated_in_bw
     inner_meta.num_symints_saved_for_bw = num_symints_saved_for_bw
     inner_meta.num_opaque_objects_saved_for_bw = num_opaque_objects_saved_for_bw
     inner_meta.saved_tensor_is_graph_input = saved_tensor_is_graph_input
+    inner_meta.saved_tensor_inputs_mutated_in_bw = saved_tensor_inputs_mutated_in_bw
 
     # See Note [Activations with no version counter checks in eager]
     # Count tensors saved with no version counter check.
