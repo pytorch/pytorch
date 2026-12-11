@@ -226,6 +226,12 @@ if [[ -d "${HF_CACHE}" ]]; then
   export HF_HOME="${HF_CACHE}"
 fi
 
+if [[ "$TEST_CONFIG" == 'inductor' && "$BUILD_ENVIRONMENT" == *aarch64* && "$BUILD_ENVIRONMENT" == *cuda* ]]; then
+  # Same cap as the aarch64 CUDA (GB300) default jobs below: the nested test container
+  # sees 140 CPUs on a 16-core pod, so uncapped Inductor compile pools oversubscribe it.
+  export TORCHINDUCTOR_COMPILE_THREADS=16
+fi
+
 if [[ "$TEST_CONFIG" == 'default' ]]; then
   if [[ "$BUILD_ENVIRONMENT" == *aarch64* && "$BUILD_ENVIRONMENT" == *cuda* ]]; then
     # Cap Inductor compile-worker fan-out on the aarch64 CUDA (GB300) default jobs to
