@@ -461,7 +461,8 @@ def register_package(
 
     Args:
         priority: Indicates the priority associated with the tagger and deserializer, where a lower
-            value indicates higher priority.
+            value indicates higher priority. Entries with equal priorities are
+            tried in registration order.
         tagger: Callable that takes in a storage object and returns its tagged device as a string
             or None.
         deserializer: Callable that takes in storage object and a device string and returns a storage
@@ -484,7 +485,9 @@ def register_package(
     """
     queue_elem = (priority, tagger, deserializer)
     _package_registry.append(queue_elem)
-    _package_registry.sort()
+    # the registry is consumed in list order by priority; the tie-break is
+    # registration order, and the callables themselves are not comparable
+    _package_registry.sort(key=lambda entry: entry[0])
 
 
 def check_module_version_greater_or_equal(
