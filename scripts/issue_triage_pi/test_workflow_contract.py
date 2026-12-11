@@ -141,7 +141,10 @@ class TriageWorkflowContract(unittest.TestCase):
     def test_write_jobs_have_no_model_credentials(self):
         apply = JOBS["apply"]
         self.assertNotIn("id-token", apply["permissions"])
-        self.assertNotIn("environment", apply)
+        self.assertEqual(
+            apply["environment"],
+            "${{ github.ref == 'refs/heads/main' && 'issue-triage-read' || '' }}",
+        )
 
     def test_apply_serializes_by_issue_without_cancelling_writes(self):
         concurrency = JOBS["apply"]["concurrency"]
