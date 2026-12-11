@@ -648,8 +648,11 @@ def trace_frame(
     from torch.fx.experimental.validator import bisect, translation_validation_enabled
 
     accelerator = torch.accelerator.current_accelerator(check_available=True)
+    device_module = getattr(torch, accelerator.type, None) if accelerator else None
     if (
         accelerator is not None
+        # An uninitialized device can't be capturing; don't initialize it here.
+        and getattr(device_module, "is_initialized", lambda: True)()
         and torch.accelerator.current_stream().is_capturing()
         and not _in_hop_compile()
     ):
