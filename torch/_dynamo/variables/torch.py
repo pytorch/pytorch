@@ -315,6 +315,8 @@ ops_consuming_unbacked_scalars: frozenset[Callable[..., Any]] = frozenset(
         torch._foreach_mul_,
         torch._foreach_div,
         torch._foreach_div_,
+        torch._foreach_clamp,
+        torch._foreach_clamp_,
         torch._foreach_clamp_max,
         torch._foreach_clamp_max_,
         torch._foreach_clamp_min,
@@ -859,6 +861,13 @@ class TorchCtxManagerClassVariable(BaseTorchVariable):
                     ],
                 )
             if isinstance(annotation, variables.ConstDictVariable):
+                if annotation.source and not is_constant_source(annotation.source):
+                    if not isinstance(
+                        annotation,
+                        (variables.OrderedDictVariable, variables.DunderDictVariable),
+                    ):
+                        tx.output.guard_on_key_order.add(annotation.source)
+                    annotation.install_dict_keys_match_guard()
                 annotation_dict = {
                     k.vt.as_python_constant(): annotation_constant(v)
                     for k, v in annotation.items.items()
@@ -4230,7 +4239,7 @@ For now, dynamo will explicitly graph break when it encounters user code with th
         elif isinstance(self.value, torch._ops.OpOverloadPacket) and kwargs:
             possible_out_args = self._get_mutating_kwarg_names(self.value)
             if any(name in kwargs for name in possible_out_args):
-                from ..output_graph import resolve_op_overload
+                from .._pt2_compliant_ops import resolve_op_overload
 
                 proxy_args, proxy_kwargs = proxy_args_kwargs(args, kwargs)
                 selected_overload = resolve_op_overload(

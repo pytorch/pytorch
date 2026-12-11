@@ -19,7 +19,8 @@ from torch._dynamo.utils import counters
 from torch._inductor.heuristics.registry import register_template_heuristic
 from torch._vendor.packaging.version import InvalidVersion, Version
 from torch.utils._ordered_set import OrderedSet
-from torch.utils._sympy.functions import Min, Mod
+from torch.utils._sympy.functions import Mod
+from torch.utils._sympy.numbers import int_oo
 from torch.utils._triton import has_triton_stable_tma_api
 
 from ... import config
@@ -54,7 +55,9 @@ from ...utils import (
     is_gfx1250_arch,
     kpack_supported,
     mfma_kdim,
+    mfma_supported,
     rocm_gfx_arch,
+    strict_constraint_symbols,
     tdm_descriptor_row_major,
     TMA_DESCRIPTOR_SIZE,
     tma_inner_dim,
@@ -213,37 +216,82 @@ def _filter_tdm_descriptor_block_configs(
     ]
 
 
-# rocm-origami pip pkg is only available on ROCm builds and is only used when
-# both max_autotune and config.rocm.origami are enabled (env-var driven, set once
-# at config import). Cache the import here so the hot path never pays an exception
-# and CUDA/CPU/origami-disabled processes never attempt the import.
-if IS_ROCM and config.max_autotune and config.rocm.origami:
-    try:
-        import origami  # type: ignore[import-not-found]
+# rocm-origami pip pkg is only available on ROCm builds. The import itself is
+# deferred to first use in _get_origami(), which runs only after the caller's
+# max-autotune gates and its call-time _origami_enabled() check, so that
+# max-autotune or the rocm.origami knob enabled later by config.patch /
+# torch.compile(mode="max-autotune") still gets Origami, and processes that
+# never autotune -- or run with the knob off -- never import it.
 
-        try:
-            _origami_version = importlib.metadata.version("rocm-origami")
-        except importlib.metadata.PackageNotFoundError:
-            _origami_version = None
-        _rocm_version = _rocm_version_tuple()
-        if _origami_version is not None and not _origami_package_supported(
-            _rocm_version, _origami_version
-        ):
-            log.warning(
-                "rocm-origami %s is not compatible with ROCm %d.%d; upgrade to "
-                "rocm-origami>=0.0.3 or set TORCHINDUCTOR_ORIGAMI=0. Origami disabled.",
-                _origami_version,
-                *_rocm_version,
-            )
-            origami = None
-    except ImportError:
-        origami = None
+
+def _load_origami() -> Any:
+    """Import rocm-origami; return None if missing, broken or incompatible."""
+    try:
+        import origami as origami_module  # type: ignore[import-not-found]
+    except ModuleNotFoundError:
         log.info(
             "rocm-origami not installed; ROCm Origami config selection disabled. "
             "Install via pip install rocm-origami to enable."
         )
-else:
-    origami = None
+        return None
+    except Exception as err:
+        # Installed but broken: an undefined symbol or missing dependency in
+        # the native extension surfaces as an ImportError at dlopen time, so
+        # only ModuleNotFoundError above means "not installed". Cache the
+        # failure instead of failing (and retrying) every max-autotune compile.
+        log.warning(
+            "rocm-origami failed to import (%s: %s); Origami disabled.",
+            type(err).__name__,
+            err,
+        )
+        return None
+    try:
+        origami_version = importlib.metadata.version("rocm-origami")
+    except Exception:
+        # Missing or malformed metadata: skip the version check.
+        origami_version = None
+    rocm_version = _rocm_version_tuple()
+    if origami_version is not None and not _origami_package_supported(
+        rocm_version, origami_version
+    ):
+        log.warning(
+            "rocm-origami %s is not compatible with ROCm %d.%d; upgrade to "
+            "rocm-origami>=0.0.3 or set TORCHINDUCTOR_ORIGAMI=0. Origami disabled.",
+            origami_version,
+            *rocm_version,
+        )
+        return None
+    return origami_module
+
+
+@cache
+def _get_origami() -> Any:
+    """Return the rocm-origami module, or None on non-ROCm builds or if the
+    package is missing, broken or incompatible. Imports at most once per
+    process. This does NOT read config.rocm.origami: every call site checks
+    _origami_enabled() at call time first. Tests may mock.patch this getter or
+    call _get_origami.cache_clear()."""
+    if not IS_ROCM:
+        return None
+    return _load_origami()
+
+
+@cache
+def _log_origami_exhaustive_notice() -> None:
+    """Notice that EXHAUSTIVE bypasses Origami; the @cache guard keeps it to
+    one line per process. Info level, and gated by the caller on IS_ROCM and
+    the config knob only: the notice never triggers the lazy import itself, so
+    a process without a usable rocm-origami still gets the one-line message
+    without paying for the import, and non-ROCm builds -- which cannot have
+    Origami at all -- never see the message."""
+    log.info(
+        "Origami is enabled in config but not used: search space is set to "
+        "EXHAUSTIVE. Origami only operates with the DEFAULT search space and "
+        "when the rocm-origami package is installed and compatible. "
+        'Set max_autotune_gemm_search_space="DEFAULT" to enable origami optimization, '
+        "or silence this message with TORCHINDUCTOR_ORIGAMI=0 or "
+        'config.patch({"rocm.origami": False}).'
+    )
 
 
 # TODO(rocm-origami): replace these wrappers with public accessors when the
@@ -362,7 +410,7 @@ def _origami_flex_attention_tiles(
     sub-GEMM's best tiles instead, then let measured autotuning choose among their
     backend variants.
     """
-    origami_module = origami
+    origami_module = _get_origami()
     if origami_module is None:
         return ()
 
@@ -1982,6 +2030,7 @@ class ROCmConfigHeuristic(BaseConfigHeuristic):
         self.default_num_stages = get_backend_num_stages()
 
         kpack_choices = [1, 2] if kpack_supported() else [1]
+        nonkdim_choices = [0, 16] if mfma_supported() else [0]
 
         self.mm_configs: list[BaseConfig] = [
             ROCmGemmConfig(
@@ -2060,7 +2109,7 @@ class ROCmConfigHeuristic(BaseConfigHeuristic):
             )
             for num_warps in [4, 8]
             for group_m in [4, 8, 16]
-            for matrix_instr_nonkdim in [0, 16]
+            for matrix_instr_nonkdim in nonkdim_choices
             for waves_per_eu in [0, 2]
             for kpack in kpack_choices
         ]
@@ -2161,7 +2210,7 @@ class ROCmConfigHeuristic(BaseConfigHeuristic):
             for BLOCK1 in [16, 32, 64]
             for BLOCK2 in [32, 64, 128]
             for w in ([4, 8] if BLOCK1 >= 128 or BLOCK2 >= 128 else [4])
-            for mfma in [0, 16]
+            for mfma in nonkdim_choices
             if BLOCK2 % BLOCK1 == 0
         ]
 
@@ -2180,7 +2229,7 @@ class ROCmConfigHeuristic(BaseConfigHeuristic):
             for BLOCK_N in [32, 64, 128]
             for num_stages in [1, 2]
             for num_warps in [2, 4, 8]
-            for mfma in [0, 16]
+            for mfma in nonkdim_choices
             for wpeu in [0, int(8 // num_warps)]
             for kpack in kpack_choices
         ]
@@ -2204,7 +2253,7 @@ class ROCmConfigHeuristic(BaseConfigHeuristic):
             for BLOCK_N2 in [16, 32, 64, 128]
             for num_stages in [1, 2]
             for num_warps in [2, 4, 8]
-            for mfma in [0, 16]
+            for mfma in nonkdim_choices
             for wpeu in [0, int(8 // num_warps)]
             for kpack in kpack_choices
             if BLOCK_N1 % BLOCK_M1 == 0
@@ -2218,9 +2267,9 @@ class ROCmConfigHeuristic(BaseConfigHeuristic):
             for block_n in [16, 32, 64, 128]
             for num_stages in [1, 2]
             for num_warps in [2, 4, 8]
-            for mfma in [0, 16]
+            for mfma in nonkdim_choices
             for wpeu in [0, int(8 // num_warps)]
-            for kpack in [1, 2]
+            for kpack in kpack_choices
         ]
 
     def preprocess_mm_configs(
@@ -2494,8 +2543,7 @@ class ROCmConfigHeuristic(BaseConfigHeuristic):
     ) -> list[FlexConfig]:
         """Use Origami to replace the dense DEFAULT pool on measured targets."""
         if (
-            origami is None
-            or not _origami_enabled()
+            not _origami_enabled()
             or not config.max_autotune
             or config.max_autotune_flex_search_space != "DEFAULT"
             or not context.is_noop_block_mask
@@ -2564,6 +2612,9 @@ class ROCmConfigHeuristic(BaseConfigHeuristic):
             or batch_size != kv_batch_size
             or qk_head_dim != v_head_dim
         ):
+            return configs
+
+        if _get_origami() is None:
             return configs
 
         candidate_tiles = tuple(
@@ -2836,8 +2887,47 @@ class MTIAConfigHeuristic(BaseConfigHeuristic):
 
 
 # Template-specific mixin classes
-def mm_allow_tf32(m: Any, n: Any, k: Any, device_type: str | None) -> bool:
+def _bounded_range_spans(dim: Any, threshold: int) -> bool:
+    """Whether dim has a finite upper bound and its range spans threshold."""
+    vr = V.graph.sizevars.shape_env.bound_sympy(sympy.sympify(dim))
+    return vr.upper not in (int_oo, sympy.oo) and vr.lower < threshold <= vr.upper
+
+
+def _has_strict_constraint(dims: Sequence[Any]) -> bool:
+    """Whether any of dims depends on an input dim under a user min/max."""
+    shape_env = V.graph.sizevars.shape_env
+    free = OrderedSet(
+        s for d in dims for s in shape_env.replace(sympy.sympify(d)).free_symbols
+    )
+    return bool(free) and any(s in free for s in strict_constraint_symbols(shape_env))
+
+
+def _cuda_tf32_major(device: torch.device) -> int | None:
+    """Compute capability major of device if it supports TF32, else None.
+
+    Reads the GEMM's device; torch.cuda.is_tf32_supported() reads the current one.
+    """
+    if not torch.cuda.is_available():
+        return None
+    props = torch.cuda.get_device_properties(device)
+    if torch.version.hip:
+        supported = any(arch in props.gcnArchName for arch in ("gfx94", "gfx95"))
+    else:
+        supported = props.major >= 8
+    return props.major if supported else None
+
+
+def mm_allow_tf32(
+    m: Any,
+    n: Any,
+    k: Any,
+    device: torch.device | str | None,
+    dtype: torch.dtype | None = None,
+) -> bool:
     """Whether a Triton GEMM template should use TF32, matching eager matmul."""
+    if isinstance(device, str):
+        device = torch.device(device)
+    device_type = device.type if device is not None else None
     allow_tf32 = False
     if isinstance(device_type, str):
         try:
@@ -2846,13 +2936,27 @@ def mm_allow_tf32(m: Any, n: Any, k: Any, device_type: str | None) -> bool:
             iface = None
         else:
             allow_tf32 = bool(iface.allow_tf32())
-    if device_type == "cuda":
-        # CUDA applies a shape threshold on top of the backend flag.
-        # Based on reverse engineering H100 CUDA 12.8 behavior.
-        size_threshold = V.graph.sizevars.statically_known_true(
-            sympy.And(sympy.Ge(m, 16), sympy.Ge(Min(n, k), 512))
+    if device_type == "cuda" and allow_tf32:
+        # Match when cuBLAS uses TF32 (reverse engineered on H100, CUDA 12.8).
+        # Only fp32 dots read ALLOW_TF32. Backed dynamic dims follow their hint
+        # and get a guard; unbacked dims, AOT mode (no runtime guard check),
+        # dims whose bounded range spans a threshold, and dims under a user
+        # min/max (a guard would narrow the user's range) need a proof.
+        thresholds = [(m, 16), (n, 512), (k, 512)]
+        size_threshold = sympy.And(*(sympy.Ge(d, t) for d, t in thresholds))
+        fp32_tf32 = (
+            dtype == torch.float32
+            and device is not None
+            and _cuda_tf32_major(device) is not None
         )
-        return allow_tf32 and size_threshold
+        if (
+            not fp32_tf32
+            or V.graph.aot_mode
+            or any(_bounded_range_spans(d, t) for d, t in thresholds)
+            or _has_strict_constraint([d for d, _ in thresholds])
+        ):
+            return V.graph.sizevars.statically_known_true(size_threshold)
+        return bool(V.graph.sizevars.guard_or_false(size_threshold))
     return allow_tf32
 
 
@@ -2913,7 +3017,11 @@ class MMTemplateConfigMixin(GemmMaxAutotuneTemplateConfigHeuristics):
         if not isinstance(kernel_inputs, MMKernelInputs):
             raise AssertionError(f"Expected MMKernelInputs, got {type(kernel_inputs)}")
         m, n, k = kernel_inputs.mnk_symbolic()
-        return mm_allow_tf32(m, n, k, kernel_inputs.device_type)
+        dtype = kernel_inputs.mat1mat2()[0].get_dtype()
+        # Skip the gate (and its guard) when this template yields no configs.
+        return self.should_run(kernel_inputs) and mm_allow_tf32(
+            m, n, k, kernel_inputs.device(), dtype
+        )
 
     def get_extra_kwargs(
         self,
@@ -2950,10 +3058,12 @@ class MMTemplateConfigMixin(GemmMaxAutotuneTemplateConfigHeuristics):
         """Origami replaces the regular configs, so use it only for in-tree
         heuristics and not when max_mm_configs is set. Customize configs by
         subclassing; setting mm_configs on an in-tree instance has no effect while
-        Origami is on (patch rocm.origami to False instead)."""
+        Origami is on (patch rocm.origami to False instead). Origami configs carry
+        no hint_override, so multi_kernel_hints also uses the regular configs."""
         return (
             type(self).__module__ == __name__
             and config.test_configs.max_mm_configs is None
+            and not config.multi_kernel_hints
         )
 
     def _origami_select_configs(
@@ -3080,33 +3190,37 @@ class MMTemplateConfigMixin(GemmMaxAutotuneTemplateConfigHeuristics):
         # usable selection, so restrict origami to fully static problems and let
         # symbolic shapes fall through to the regular config generator below.
         mnk_static = all(not getattr(x, "free_symbols", None) for x in (m, n, k))
+        # Debug-only logs: check the log level first so they import origami only
+        # when debug logging is on.
+        log_origami_skip = log.isEnabledFor(logging.DEBUG) and _origami_enabled()
         if (
-            origami is not None
-            and _origami_enabled()
+            log_origami_skip
             and not mnk_static
             and config.max_autotune_gemm_search_space == "DEFAULT"
+            and _get_origami() is not None
         ):
             log.debug("Origami skipped: symbolic m/n/k, using regular config generator")
         if (
-            origami is not None
-            and _origami_enabled()
+            log_origami_skip
             and config.max_autotune_gemm_search_space == "DEFAULT"
             and not self._origami_may_select()
+            and _get_origami() is not None
         ):
             log.debug(
-                "Origami skipped: %s is not an in-tree heuristic or max_mm_configs is set",
+                "Origami skipped: %s is not an in-tree heuristic, or max_mm_configs "
+                "or multi_kernel_hints is set",
                 type(self).__name__,
             )
-        # `origami is not None` is the module-load gate (set at import time);
+        # `_get_origami()` imports rocm-origami on first use (None if unusable);
         # `_origami_enabled()` checks config.rocm.origami at call time so that
         # config.patch({"rocm.origami": False}) disables the origami path even
         # after the module has been imported.
         if (
-            origami is not None
-            and _origami_enabled()
+            _origami_enabled()
             and self._origami_may_select()
             and config.max_autotune_gemm_search_space == "DEFAULT"
             and mnk_static
+            and _get_origami() is not None
         ):
             # Extract device and strides for origami GEMM
             device = kernel_inputs.device()
@@ -3150,7 +3264,15 @@ class MMTemplateConfigMixin(GemmMaxAutotuneTemplateConfigHeuristics):
             )
             try:
                 origami_configs, origami_triton_configs = self._origami_select_configs(
-                    origami, allcfgs, m, n, k, dtype, device, a_stride, b_stride
+                    _get_origami(),
+                    allcfgs,
+                    m,
+                    n,
+                    k,
+                    dtype,
+                    device,
+                    a_stride,
+                    b_stride,
                 )
                 origami_error = False
             except _ORIGAMI_ERRORS as err:
@@ -3250,17 +3372,14 @@ class MMTemplateConfigMixin(GemmMaxAutotuneTemplateConfigHeuristics):
                     yield template_kwargs
 
         else:
-            # Warn if origami was enabled but not used due to EXHAUSTIVE search space.
+            # Notice that origami is idle under the EXHAUSTIVE search space
+            # (info level, once per process; see _log_origami_exhaustive_notice).
             if (
-                origami is not None
+                IS_ROCM
                 and _origami_enabled()
                 and config.max_autotune_gemm_search_space == "EXHAUSTIVE"
             ):
-                log.warning(
-                    "Origami is enabled but not used: search space is set to EXHAUSTIVE. "
-                    "Origami only operates with DEFAULT search space. "
-                    "Set max_autotune_gemm_search_space='DEFAULT' to enable origami optimization."
-                )
+                _log_origami_exhaustive_notice()
             for c in configs(
                 m,
                 n,
@@ -4199,6 +4318,23 @@ class CUDABlackwellPersistentTMATemplateConfigHeuristic(
         super().__init__()
         self.mm_configs = self.blackwell_persistent_mm_configs
         self.exhaustive_configs = self._generate_exhaustive_configs()
+
+    def _get_template_configs_impl(
+        self,
+        kernel_inputs: KernelInputs,
+        op_name: str,
+        **kwargs,
+    ) -> Generator[dict[str, Any], None, None]:
+        for template_kwargs in super()._get_template_configs_impl(
+            kernel_inputs, op_name, **kwargs
+        ):
+            if template_kwargs.get("TWO_CTAS"):
+                m, n, k = cast(MMKernelInputs, kernel_inputs).mnk_hinted()
+                if (m + n) * k * kernel_inputs.dtype().itemsize > 64 * 2**20:
+                    # Once A and B exceed 64 MiB, 2-CTA tiles re-read B from
+                    # DRAM at GROUP_M=8 and run faster with 16.
+                    template_kwargs["GROUP_M"] = 16
+            yield template_kwargs
 
     def _generate_autows_configs(self) -> list[BaseConfig]:
         return [
