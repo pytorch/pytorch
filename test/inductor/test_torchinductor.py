@@ -2190,6 +2190,13 @@ class CommonTemplate:
         y = torch.rand((), dtype=torch.complex64, device=self.device)
         self.common(fn, (x, y, 2))
 
+    def test_add_scalar_positional_alpha(self):
+        # add.Scalar's schema allows alpha to be passed positionally.
+        def fn(a):
+            return torch.ops.aten.add.Scalar(a, 2.0, 3.0)
+
+        self.common(fn, (torch.randn(8),))
+
     def test_concat_add_inplace(self):
         def fn(x, y, z):
             return torch.cat([x, y], dim=1).add_(z)
