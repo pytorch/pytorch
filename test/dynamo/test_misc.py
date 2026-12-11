@@ -13429,6 +13429,141 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         self.assertEqual(opt_fn(x), fn(x))
         self.assertEqual(compiled_ranges, [(2, 5), (3, int_oo)])
 
+    def test_specialize_on_size_shared_with_another_input(self):
+        def fn(gate, x):
+            return torch.sigmoid(gate) * x
+
+        def make_inputs(rows):
+            gate, x = torch.randn(rows, 1), torch.randn(rows, 3)
+            torch._dynamo.mark_dynamic(x, 0, specialize_on=[lambda s: s > 16])
+            return gate, x
+
+        # The product unifies the two sizes, so only gate's size is a graph input.
+        counter = torch._dynamo.testing.CompileCounterWithBackend("aot_eager")
+        opt_fn = torch.compile(fn, backend=counter, dynamic=True)
+        for rows in (8, 32):
+            gate, x = make_inputs(rows)
+            self.assertEqual(opt_fn(gate, x), fn(gate, x))
+        # The generic graph and the `s > 16` graph.
+        self.assertEqual(counter.frame_count, 2)
+
+        # Here the guard replaces x's symbol with scores' instead.
+        def scale(scores, x):
+            return x * scores.sum(-1, keepdim=True)
+
+        torch._dynamo.reset()
+        counter = torch._dynamo.testing.CompileCounterWithBackend("aot_eager")
+        opt_scale = torch.compile(scale, backend=counter)
+        for rows in (8, 32):
+            _, x = make_inputs(rows)
+            scores = torch.randn(rows, 4)
+            torch._dynamo.maybe_mark_dynamic(scores, 0)
+            self.assertEqual(opt_scale(scores, x), scale(scores, x))
+        self.assertEqual(counter.frame_count, 2)
+
+        # With gate static, the product specializes the marked dim.
+        torch._dynamo.reset()
+        opt_fn = torch.compile(fn, backend="aot_eager")
+        gate, x = make_inputs(8)
+        torch._dynamo.mark_static(gate, 0)
+        with self.assertRaisesRegex(
+            torch.fx.experimental.symbolic_shapes.ConstraintViolationError,
+            r"L\['x'\]\.size\(\)\[0\].*specialized it to be a constant \(8\)",
+        ):
+            opt_fn(gate, x)
+
+        # Unbacked dims have no backed symbol: warn once and run only the generic graph.
+        def cos(x):
+            return x.cos()
+
+        torch._dynamo.reset()
+        torch._logging.warning_once.cache_clear()
+        counter = torch._dynamo.testing.CompileCounterWithBackend("aot_eager")
+        opt_cos = torch.compile(cos, backend=counter)
+        with self.assertLogs(logger="torch._dynamo", level="WARNING") as logs:
+            for rows in (8, 32):
+                x = torch.randn(rows, 3)
+                torch._dynamo.decorators.mark_unbacked(
+                    x, 0, specialize_on=[lambda s: s > 16, lambda s: s > 32]
+                )
+                self.assertEqual(opt_cos(x), cos(x))
+        self.assertEqual(counter.frame_count, 1)
+        matching = [
+            msg
+            for msg in logs.output
+            if "specialize_on for L['x'].size()[0] is skipped" in msg
+        ]
+        self.assertEqual(len(matching), 1, logs.output)
+
+    def test_specialize_on_size_rewritten_as_expression(self):
+        import sympy
+
+        def make_inputs(rows, *other_sizes):
+            others = [torch.randn(size, 3) for size in other_sizes]
+            for other in others:
+                torch._dynamo.maybe_mark_dynamic(other, 0)
+            x = torch.randn(rows, 3)
+            torch._dynamo.mark_dynamic(x, 0, specialize_on=[lambda s: s > 16])
+            return *others, x
+
+        # Each guard rewrites x's size: 2*s_a, s_a + 1, s_a + s_b, s_a*s_b.
+        # Calls use 8 rows, then 32 (compiles `s > 16`), then 36 (cached dispatch).
+        cases = [
+            (
+                lambda a, x: torch.cat([a, a]) + x,
+                lambda rows: make_inputs(rows, rows // 2),
+            ),
+            (
+                lambda a, x: a + x[1:],
+                lambda rows: make_inputs(rows, rows - 1),
+            ),
+            (
+                lambda a, b, x: torch.cat([a, b]) + x,
+                lambda rows: make_inputs(rows, rows // 2 - 1, rows // 2 + 1),
+            ),
+            (
+                lambda a, b, x: x + (a[:, :1] * b[:, 0]).reshape(-1, 1),
+                lambda rows: make_inputs(rows, 2, rows // 2),
+            ),
+        ]
+        for fn, make_case_inputs in cases:
+            torch._dynamo.reset()
+            counter = torch._dynamo.testing.CompileCounterWithBackend("aot_eager")
+            opt_fn = torch.compile(fn, backend=counter)
+            for rows in (8, 32):
+                inputs = make_case_inputs(rows)
+                self.assertEqual(opt_fn(*inputs), fn(*inputs))
+            self.assertEqual(counter.frame_count, 2)
+
+            # Cached dispatch must evaluate the compiled Python expression, not SymPy.
+            cached_inputs = make_case_inputs(36)
+            with mock.patch.object(
+                sympy.Expr,
+                "xreplace",
+                side_effect=AssertionError("sympy.Expr.xreplace called at dispatch"),
+            ):
+                self.assertEqual(opt_fn(*cached_inputs), fn(*cached_inputs))
+
+        # Neither a nor x is a graph input, so this graph does not use x's size.
+        def unused_sizes(a, x, y):
+            assert x.shape[0] == 2 * a.shape[0]
+            return y.cos()
+
+        torch._dynamo.reset()
+        counter = torch._dynamo.testing.CompileCounterWithBackend("aot_eager")
+        opt_fn = torch.compile(unused_sizes, backend=counter)
+        with self.assertLogs(logger="torch._dynamo", level="DEBUG") as logs:
+            for rows in (8, 32):
+                opt_fn(*make_inputs(rows, rows // 2), torch.randn(5))
+        self.assertEqual(counter.frame_count, 1)
+        self.assertTrue(
+            any(
+                "Skipping specialize_on for L['x'].size()[0]" in msg
+                for msg in logs.output
+            ),
+            logs.output,
+        )
+
     def test_maybe_mark_dynamic_range_with_propagated_dynamic_dim(self):
         def fn(x):
             return x.cos() * x.shape[0] * x.shape[1]
