@@ -1,5 +1,6 @@
 # Owner(s): ["module: dynamo"]
 
+import collections
 import warnings
 
 import torch
@@ -21,6 +22,10 @@ from torch.testing._internal.common_device_type import (
     IS_FLEX_ATTENTION_XPU_PLATFORM_SUPPORTED,
     skipCUDAIf,
     skipXPUIf,
+)
+from torch.testing._internal.common_utils import (
+    instantiate_parametrized_tests,
+    parametrize,
 )
 
 
@@ -103,6 +108,7 @@ def check_cond_partial_annotations(test, device):
     )
 
 
+@instantiate_parametrized_tests
 class AnnotateTests(torch._dynamo.test_case.TestCase):
     def test_empty_hooks_preserve_input_annotation(self):
         # Reusing empty-hook trackers must leave input annotation in the child's scope.
@@ -492,6 +498,61 @@ class AnnotateTests(torch._dynamo.test_case.TestCase):
             [{"knob": 0.5}, {"knob": 0.25}, {"knob": 0.75}],
         )
 
+    @parametrize("annotation_type", [dict, collections.defaultdict])
+    def test_annotate_guards_on_dictionary_keys(self, annotation_type):
+        executed_graphs = []
+
+        def fn(x, annotation):
+            with fx_traceback.annotate(annotation):
+                return torch.sin(x), annotation
+
+        def backend(gm, _):
+            def run(*args):
+                executed_graphs.append(gm)
+                return gm.forward(*args)
+
+            return run
+
+        opt_fn = torch.compile(fn, backend=backend, fullgraph=True)
+        x = torch.randn(3)
+        annotations = ({"stage": 0}, {}, {"stage": 0}, {}, {"stage": 0})
+        fresh = {bytearray(b"stage").decode(): 0, "phase": 1}
+        for values in (*annotations, {"stage": 0, "phase": 1}, "stage", "phase", fresh):
+            if isinstance(values, dict):
+                if annotation_type is collections.defaultdict:
+                    annotation = annotation_type(int, values)
+                else:
+                    annotation = annotation_type(values)
+            else:
+                annotation[values] = annotation.pop(values)
+            out, alias = opt_fn(x, annotation)
+            self.assertEqual(out, x.sin())
+            self.assertIs(alias, annotation)
+            meta = self._custom_meta_by_target(executed_graphs[-1:], (torch.sin,))
+            self.assertEqual(list((meta[0] or {}).items()), list(annotation.items()))
+            self.assertIsNone(fx_traceback._get_current_annotation())
+
+        self.assertIsNot(executed_graphs[0], executed_graphs[1])
+        self.assertIs(executed_graphs[0], executed_graphs[2])
+        self.assertIs(executed_graphs[1], executed_graphs[3])
+        self.assertIs(executed_graphs[0], executed_graphs[4])
+        self.assertIsNot(executed_graphs[5], executed_graphs[6])
+        self.assertIs(executed_graphs[5], executed_graphs[7])
+        self.assertIs(executed_graphs[5], executed_graphs[8])
+
+    def test_annotate_guards_on_empty_dictionary_identity(self):
+        def fn(x, annotation):
+            with fx_traceback.annotate(annotation):
+                return x.sin(), id(annotation)
+
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        x = torch.randn(3)
+        annotations = ({}, {})
+        for annotation in annotations:
+            result, identity = opt_fn(x, annotation)
+            self.assertEqual(result, x.sin())
+            self.assertEqual(identity, id(annotation))
+
     def test_annotate_dynamic_int_is_unsupported(self):
         def fn(x):
             with fx_traceback.annotate({"seq_len": x.shape[0]}):
@@ -640,13 +701,51 @@ class AnnotateTests(torch._dynamo.test_case.TestCase):
             },
         )
 
+    def test_while_loop_forward_subgraph_annotations(self):
+        def fn(x):
+            def cond_fn(i, x):
+                with fx_traceback.annotate({"stage": 0}):
+                    return i < 2
+
+            def body_fn(i, x):
+                with fx_traceback.annotate({"stage": 1}):
+                    return i + 1, x.sin()
+
+            return torch.while_loop(cond_fn, body_fn, (torch.tensor(0), x))[1]
+
+        backend = AotEagerAndRecordGraphs()
+        x = torch.ones(3, requires_grad=True)
+        torch.compile(fn, backend=backend, fullgraph=True)(x).sum().backward()
+        self.assertEqual(len(backend.fw_graphs), 1)
+        fw = backend.fw_graphs[0]
+        (loop,) = fw.graph.find_nodes(
+            op="call_function", target=torch.ops.higher_order.while_loop_stack_output
+        )
+        for subgraph, target, stage in (
+            (loop.args[0], torch.ops.aten.lt.Scalar, 0),
+            (loop.args[1], torch.ops.aten.sin.default, 1),
+        ):
+            if not isinstance(subgraph, torch.fx.Node) or not isinstance(
+                subgraph.target, str
+            ):
+                raise AssertionError("expected a reference to a forward subgraph")
+            gm = fw.get_submodule(subgraph.target)
+            if not isinstance(gm, torch.fx.GraphModule):
+                raise AssertionError("expected a forward GraphModule")
+            (node,) = gm.graph.find_nodes(op="call_function", target=target)
+            self.assertEqual(node.meta.get("custom"), {"stage": stage})
+
     def test_while_loop_backward_subgraph_partial_annotations(self):
         x = torch.randn(3, 4, requires_grad=True)
         tags = bw_subgraph_tags(self, while_loop_fn_of(partially_annotated), x)
         self.assertEqual(
             tags,
             {
-                "while_loop_cond_graph_1": {"sym_size_int_1": None, "lt": None},
+                "while_loop_cond_graph_1": {
+                    "sym_size_int_1": None,
+                    "lt": None,
+                    "bitwise_and": None,
+                },
                 "while_loop_body_graph_1": {
                     "sym_size_int_1": None,
                     "rsub": None,
@@ -667,7 +766,11 @@ class AnnotateTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(
             tags,
             {
-                "while_loop_cond_graph_1": {"sym_size_int_1": None, "lt": None},
+                "while_loop_cond_graph_1": {
+                    "sym_size_int_1": None,
+                    "lt": None,
+                    "bitwise_and": None,
+                },
                 "while_loop_body_graph_1": {
                     "sym_size_int_1": None,
                     "rsub": None,

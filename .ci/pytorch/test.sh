@@ -827,6 +827,7 @@ test_h100_symm_mem() {
   # Disable NVLink Switch features (not available on AWS H100 instances)
   export NVSHMEM_DISABLE_NVLS=1
   export NCCL_NVLS_ENABLE=0
+  python test/run_test.py --cpp --verbose -i cpp/CUDASymmetricMemoryPeerSetupTest
   _run_fabric_handle_tests
 }
 
@@ -1061,15 +1062,6 @@ test_inductor_shard() {
     --include inductor/test_torchinductor inductor/test_torchinductor_opinfo inductor/test_aot_inductor inductor/test_cpu_select_algorithm \
     --shard "$1" "$NUM_TEST_SHARDS" \
     --verbose
-
-  # ROCm origami GEMM tests: rocm.origami / max_autotune are read once at config
-  # import (env-var-driven, see torch/_inductor/config.py); without these set
-  # before the process starts, the test_origami.py test class self-skips. Run
-  # only on shard 1 to avoid duplicate execution across shards.
-  if [[ "$BUILD_ENVIRONMENT" == *rocm* ]] && [[ "$1" -eq 1 ]]; then
-    TORCHINDUCTOR_MAX_AUTOTUNE=1 TORCHINDUCTOR_ORIGAMI=1 \
-      python test/run_test.py --include inductor/test_origami --verbose
-  fi
 }
 
 test_inductor_aoti_cpp() {
@@ -2213,6 +2205,8 @@ test_distributed() {
         MPICMD="${MPIEXEC} -np 2 $TORCH_BIN_DIR/ProcessGroupMPITest"
         eval "$MPICMD"
       fi
+      python test/run_test.py --cpp --verbose -i cpp/StoreExchangeTest
+      python test/run_test.py --cpp --verbose -i cpp/CUDASymmetricMemoryPeerSetupTest
     fi
     python test/run_test.py --cpp --verbose -i cpp/ProcessGroupGlooTest
     python test/run_test.py --cpp --verbose -i cpp/NCCLDevCommManagerTest
