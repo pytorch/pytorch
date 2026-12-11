@@ -913,6 +913,13 @@ class UserDefinedClassVariable(UserDefinedVariable):
             result = entry.getter(self, tx)
             if result is not None:
                 return result
+        if source is None and isinstance(meta_attr, property):
+            metacls_vt = VariableTracker.build(tx, type(self.value))
+            result = _resolve_descriptor_get(
+                tx, meta_attr, self, metacls_vt, None, name
+            )
+            if result is not None:
+                return result
         # __name__, __qualname__, __doc__, __module__,
         # __abstractmethods__, etc. — all C-level getset descriptors on type.
         try:
@@ -1467,12 +1474,14 @@ class UserDefinedClassVariable(UserDefinedVariable):
             name == "mro"
             and len(args) == 0
             and not kwargs
-            and type(self.value) is type
+            and self.lookup_metaclass_attr("mro") is type.__dict__["mro"]
             and self.lookup_cls_mro_attr("mro") is NO_SUCH_SUBOBJ
+            and type.mro(self.value) == list(self.value.__mro__)
         ):
-            # type.mro() returns a new list. With metaclass type, CPython
-            # recomputes __mro__ with the same C3 whenever a base changes, so
-            # the two always match. A custom metaclass can leave __mro__ stale.
+            # type.mro() returns a new list. While the metaclass does not
+            # override mro, CPython recomputes __mro__ with the same C3 whenever
+            # a base changes. __mro__ is stale only if a metaclass mro override
+            # was removed after it ran; the __mro__ guards catch that later.
             # https://github.com/python/cpython/blob/v3.13.0/Objects/typeobject.c#L2935-L2945
             # https://github.com/python/cpython/blob/v3.13.0/Objects/typeobject.c#L3001-L3014
             if self.source is not None:
@@ -1480,6 +1489,15 @@ class UserDefinedClassVariable(UserDefinedVariable):
                 guard_mro_absent(
                     tx, self.value, self.source, "mro", len(self.value.__mro__)
                 )
+                metaclass = type(self.value)
+                if metaclass is not type:
+                    guard_mro_absent(
+                        tx,
+                        metaclass,
+                        TypeSource(self.source),
+                        "mro",
+                        metaclass.__mro__.index(type),
+                    )
             mro_source = self.source and TypeMROSource(self.source)
             mro = VariableTracker.build(tx, self.value.__mro__, mro_source)
             items = mro.unpack_var_sequence(tx)
@@ -1622,12 +1640,10 @@ class UserDefinedClassVariable(UserDefinedVariable):
         from .builder import (
             SourcelessBuilder,
             SourcelessUserDefinedObjectBuilder,
-            VariableBuilder,
             wrap_fx_proxy,
         )
         from .ctx_manager import (
             CurrentDeviceContextVariable,
-            GenericContextWrappingVariable,
             get_device_context_manager,
         )
         from .tensor import CurrentDeviceVariable
@@ -1791,23 +1807,12 @@ class UserDefinedClassVariable(UserDefinedVariable):
                 index=index,
                 mutation_type=ValueMutationNew(),
             )
-        elif (
-            # https://github.com/python/cpython/blob/33efd7178e269cbd04233856261fd0aabbf35447/Lib/contextlib.py#L475-L477
-            self.value is types.MethodType
-            and len(args) == 2
-            and isinstance(args[0], variables.UserFunctionVariable)
-            and isinstance(args[1], GenericContextWrappingVariable)
-            and args[0].get_name() in ("__enter__", "__exit__")
-        ):
-            cm_obj = args[1].cm_obj
-            fn = getattr(cm_obj, args[0].get_name()).__func__
-            return variables.UserMethodVariable(
-                VariableBuilder.create_internal_user_function(
-                    fn, source=self.source and AttrSource(self.source, "__func__")
-                ),
-                args[1],
-                source=self.source,
-            )
+        elif self.value is types.MethodType and len(args) == 2 and not kwargs:
+            if args[1].is_constant_none():
+                raise_observed_exception(
+                    TypeError, tx, args=["instance must not be None"]
+                )
+            return variables.MethodTypeVariable(*args)
         elif self.value is types.CellType and len(args) <= 1 and not kwargs:
             cell = tx.output.side_effects.track_cell_new()
             if args:
@@ -4850,7 +4855,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         and optree implementations.
         """
         # Determine which tree_map implementation is being used
-        tree_map_module = getattr(getattr(tree_map_fn, "fn", None), "__module__", "")
+        tree_map_module = tree_map_fn.fn.__module__
         is_optree = tree_map_module.startswith("optree")
 
         if is_optree:
