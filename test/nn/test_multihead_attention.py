@@ -746,8 +746,8 @@ class TestMultiheadAttentionNNDeviceType(NNTestCase):
         when both attention mask (mask type 0) and key padding mask (mask type 1) are provided
         """
         with torch.no_grad():
-            embed_dim = 14
-            num_heads = 7
+            embed_dim = 16
+            num_heads = 8
             batch_size = 8
             src_len = 5
 

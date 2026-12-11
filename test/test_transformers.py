@@ -707,7 +707,9 @@ class TestTransformersAccelerator(NNTestCase):
             )
             x = torch.randn(8, 32, 96, device=device, dtype=torch.float16) * 238.15560380049612
             uses_fused_sdpa = True
-            if torch.device(device).type == "cuda":
+            if torch.device(device).type == "xpu":
+                uses_fused_sdpa = mha.head_dim % 8 == 0
+            elif torch.device(device).type == "cuda":
                 q = x.view(x.size(0), -1, mha.num_heads, mha.head_dim).transpose(1, 2)
                 fused = (SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION, SDPBackend.CUDNN_ATTENTION)
                 uses_fused_sdpa = torch._fused_sdp_choice(q, q, q) in [b.value for b in fused]
@@ -1603,7 +1605,6 @@ class TestTransformersAccelerator(NNTestCase):
 
 
     @unittest.skipIf(TEST_WITH_CROSSREF, 'Fastpath not available with crossref')
-    @skipIfXpu(msg="MHA fastpath is not available on XPU")
     @torch.no_grad()
     def test_disable_fastpath(self, device):
         def _test_te_fastpath_called(model, args, kwargs=None, return_value=None, is_called=True):
