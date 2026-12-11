@@ -14209,6 +14209,11 @@ class Scheduler:
             else:
                 previous_nodes_by_stream.pop(stream_key, None)
 
+        if self.current_stream_idx is not None:
+            # Close the stream context inside the device guard, so the guard's
+            # finally: stays outermost.
+            self.generate_stream_ctx_exit()
+
         if self.current_device != self.default_device_context:
             # when default_device_context is not None, we are codegen
             # for graph partitions and all nodes must be on
