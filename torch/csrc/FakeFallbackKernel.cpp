@@ -1182,6 +1182,7 @@ void fakeFallback(
 
   bool has_mode_fakes = false;
   bool has_python_inputs = false;
+  bool has_non_wrapped_tensors = false;
   const auto input_values = torch::jit::last(*stack, num_arguments);
   const bool symbolic_sizes = std::any_of(
       input_values.begin(), input_values.end(), [&](const auto& value) {
@@ -1197,6 +1198,8 @@ void fakeFallback(
             has_mode_fakes || (t.is_fake() && impl->fake_tensor_mode() == mode);
         has_python_inputs = has_python_inputs ||
             (!t.is_fake() && impl->pyobj_slot()->load_pyobj() != nullptr);
+        has_non_wrapped_tensors = has_non_wrapped_tensors ||
+            !impl->is_wrapped_number() || !t.device().is_cpu();
       });
   // Python's whitelist uses the base name without namespace or overload.
   const auto should_allow_numbers_as_tensors = [&op] {
@@ -1221,12 +1224,16 @@ void fakeFallback(
     return schema.name() == "prims::device_put" &&
         schema.overload_name().empty() && mode->avoid_device_init_;
   };
+  const auto has_non_cpu_device_arg = [&] {
+    return std::any_of(
+        input_values.begin(), input_values.end(), [](const auto& value) {
+          return value.isDevice() && !value.toDevice().is_cpu();
+        });
+  };
   const bool makes_constant = !has_mode_fakes &&
       (is_lift ||
-       (!symbolic_sizes && should_allow_numbers_as_tensors() &&
-        !(is_to_copy &&
-          (*stack)[arguments_begin].toTensor().device().is_meta()) &&
-        !avoiding_device_init()));
+       (!has_non_wrapped_tensors && !symbolic_sizes &&
+        should_allow_numbers_as_tensors() && !has_non_cpu_device_arg()));
   if (has_python_inputs || makes_constant) {
     // Validate input subclasses before any real execution. Share the GIL scope
     // with the initial constant attempt, output checks, and lift conversion.

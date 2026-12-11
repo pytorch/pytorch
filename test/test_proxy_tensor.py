@@ -1080,6 +1080,35 @@ class TestFakeProxyTensor(TestCase):
         x = A(torch.randn(3, 3))
         self.assertRaisesRegex(TypeError, "Multiple dispatch failed", lambda: make_fx(f, tracing_mode="fake")())
 
+    def test_make_fx_fake_allow_non_fake_inputs_no_real_to_copy(self):
+        class SpyFakeMode(FakeTensorMode):
+            def __init__(self):
+                super().__init__()
+                self.ops = []
+
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                self.ops.append(func)
+                return super().__torch_dispatch__(func, types, args, kwargs)
+
+        param = nn.Parameter(torch.randn(4, 4, dtype=torch.bfloat16))
+        buf = torch.zeros(4, 4)
+        spy_mode = SpyFakeMode()
+        foreign_fake = spy_mode.from_tensor(torch.randn(4, 4, dtype=torch.bfloat16))
+
+        def f(x):
+            c = torch.div(4, 4, rounding_mode="trunc")
+            return param.float() + foreign_fake.float() + buf.add_(1) + x + c
+
+        gm = make_fx(f, tracing_mode="fake", _allow_non_fake_inputs=True)(
+            torch.randn(4, 4, dtype=torch.float32)
+        )
+
+        self.assertEqual(spy_mode.ops, [])
+        self.assertEqual(buf, torch.zeros(4, 4))
+        self.assertTrue(
+            any(n.target == aten._to_copy.default for n in gm.graph.nodes)
+        )
+
     def test_snapshot_fake_of_batched_tensor(self):
         # A vmap wrapper is recorded as a view of the fake tensor it wraps, with
         # no real tensor. A value whose real tensor is kept keeps its wrapper,

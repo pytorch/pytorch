@@ -3833,20 +3833,12 @@ class FakeTensorMode(TorchDispatchMode, metaclass=abc.ABCMeta):
             if (
                 func is torch.ops.aten._to_copy.default
                 and "device" in kwargs
+                and kwargs["device"] is not None
                 and kwargs["device"].type != "cpu"  # type: ignore[attr-defined]
             ):
                 avoiding_device_init = True
             if func is torch.ops.prims.device_put.default:
                 avoiding_device_init = True
-
-        # skip const prop for aten._to_copy if
-        # 1. input tensor is on "meta" device
-        # 2. destination device is unavailable, captured by `avoiding_device_init`
-        device_conversion_skip_const_prop = (
-            func is torch.ops.aten._to_copy.default
-            and isinstance(args[0], torch.Tensor)
-            and args[0].device.type == "meta"
-        ) or avoiding_device_init
 
         # To constant propagate through these functions:
         # 1, If this is a lift due to a torch.tensor call,
@@ -3855,12 +3847,22 @@ class FakeTensorMode(TorchDispatchMode, metaclass=abc.ABCMeta):
         #    we can query it if we're asked to item() it at some later point.
         #    (Note that you can always call a lift fn manually, so we do
         #    have to check if there are any fake tensors!)
-        # 2, Some functions that allow Python numbers to bind to Tensors, e.g, torch.div
-        if (is_lift_func and not flat_arg_fake_tensors) or (
-            should_allow_numbers_as_tensors(func)
-            and not has_symbolic_sizes
-            and not flat_arg_fake_tensors
-            and not device_conversion_skip_const_prop
+        # 2, Some functions that allow Python numbers to bind to Tensors, e.g, torch.div.
+        #    Only constant propagate when there are no Tensor inputs (only Python numbers)
+        #    and no non-CPU device arguments, so real tensors are never executed directly
+        #    and non-CPU device tensors are never materialized.
+        #    Keep in sync with makes_constant in torch/csrc/FakeFallbackKernel.cpp.
+        if not flat_arg_fake_tensors and (
+            is_lift_func
+            or (
+                should_allow_numbers_as_tensors(func)
+                and not has_symbolic_sizes
+                and not any(
+                    isinstance(a, Tensor)
+                    or (isinstance(a, torch.device) and a.type != "cpu")
+                    for a in flat_args
+                )
+            )
         ):
             if not all(t.constant is not None for t in flat_arg_fake_tensors):
                 raise AssertionError(
