@@ -96,7 +96,11 @@ class CUDABlackwellBMMTemplateConfigHeuristic(TemplateConfigHeuristics):
         # matrix-leading stride and batch base, including a slice's storage
         # offset, must retain TMA's 16-byte alignment. can_use_tma checks the
         # strides and is_unaligned the offset.
-        if not can_use_tma(mat1, mat2) or ir.is_unaligned(mat1) or ir.is_unaligned(mat2):
+        if (
+            not can_use_tma(mat1, mat2)
+            or ir.is_unaligned(mat1)
+            or ir.is_unaligned(mat2)
+        ):
             return
 
         if (static_batch and batch != batch_b) or k != k_b:
