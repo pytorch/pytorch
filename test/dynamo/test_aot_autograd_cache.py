@@ -59,13 +59,12 @@ from torch._subclasses import FakeTensorMode
 from torch.compiler._cache import CacheArtifactManager
 from torch.fx import GraphModule
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
-from torch.testing._internal.common_cuda import SM80OrLater
+from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_BF16
 from torch.testing._internal.common_device_type import largeTensorTest
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     IS_LINUX,
     parametrize,
-    skipIfWindows,
     subtest,
     TEST_CUDA,
     TEST_WITH_ASAN,
@@ -90,7 +89,7 @@ def _acc_supports_bf16():
     if not HAS_ACCELERATOR:
         return False
     if ACC_TYPE == "cuda":
-        return SM80OrLater
+        return PLATFORM_SUPPORTS_BF16
     return True
 
 
@@ -403,7 +402,7 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
         """
         if device == GPU_TYPE and not HAS_GPU:
             raise unittest.SkipTest(f"requires {GPU_TYPE}")
-        if device == "cuda" and dtype == torch.bfloat16 and not SM80OrLater:
+        if device == "cuda" and dtype == torch.bfloat16 and not PLATFORM_SUPPORTS_BF16:
             raise unittest.SkipTest("requires SM80 or later")
 
         def fn(x, y):
@@ -649,6 +648,77 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
 
         self.assertEqual(inp.grad, inp.detach().cos() * 2)
         self.assertEqual(hook_calls, [] if warm_cache else ["backward"])
+
+    @inductor_config.patch("fx_graph_remote_cache", False)
+    @inductor_config.patch("fx_graph_cache", True)
+    @functorch_config.patch(
+        {"enable_autograd_cache": True, "strict_autograd_cache": True}
+    )
+    def test_storage_overlap_unbacked(self):
+        """
+        Unbacked sizes make the overlap of inputs that share a storage
+        undecidable, which must not keep the graph out of the cache.
+        """
+
+        def fn(x, y):
+            return x.sum() + y.sum()
+
+        def make_args():
+            base = torch.arange(10.0)
+            x, y = base[:6], base[2:]
+            torch._dynamo.decorators.mark_unbacked(x, 0)
+            torch._dynamo.decorators.mark_unbacked(y, 0)
+            return x, y
+
+        compiled_fn = torch.compile(fn, backend="inductor")
+        self.assertEqual(fn(*make_args()), compiled_fn(*make_args()))
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 1)
+
+        self._clear_dynamo_and_codecache()
+        self.assertEqual(fn(*make_args()), compiled_fn(*make_args()))
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
+
+    @inductor_config.patch("fx_graph_remote_cache", False)
+    @inductor_config.patch("fx_graph_cache", True)
+    @functorch_config.patch({"enable_autograd_cache": True})
+    @parametrize("dynamic", (False, True))
+    def test_input_mutation_storage_overlap(self, dynamic):
+        """
+        Graphs traced with disjoint vs. overlapping mutated inputs must get
+        separate cache entries, and a cache hit must still guard on the input
+        storage overlap so the other aliasing pattern recompiles.
+        """
+
+        def fn(x, y):
+            x.add_(1)
+            y.clamp_(min=0)
+            return x.clone()
+
+        def disjoint():
+            a = torch.full((3,), -10.0)
+            return a, a.clone()
+
+        def aliased():
+            a = torch.full((3,), -10.0)
+            return a, a.view(-1)
+
+        compiled_fn = torch.compile(fn, backend="inductor", dynamic=dynamic)
+
+        def check(make_args):
+            eager_args, compiled_args = make_args(), make_args()
+            self.assertEqual(fn(*eager_args), compiled_fn(*compiled_args))
+            self.assertEqual(eager_args, compiled_args)
+
+        for make_args in (disjoint, aliased):
+            check(make_args)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 2)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 0)
+
+        self._clear_dynamo_and_codecache()
+        for make_args in (disjoint, aliased):
+            check(make_args)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 2)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 2)
 
     @inductor_config.patch("fx_graph_remote_cache", False)
     @inductor_config.patch("fx_graph_cache", True)
@@ -939,9 +1009,6 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
     @inductor_config.patch("fx_graph_remote_cache", False)
     @inductor_config.patch("fx_graph_cache", True)
     @functorch_config.patch({"enable_autograd_cache": True})
-    @skipIfWindows(
-        msg="Known issue: Window can't delete loaded modules, so we can't clear module cache."
-    )
     def test_clear_fx_graph_cache(self):
         """
         Verify the interactions between FXGraphCache and AOTAutogradCache.
@@ -2006,7 +2073,7 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
         """
         if device == GPU_TYPE and not HAS_GPU:
             raise unittest.SkipTest(f"requires {GPU_TYPE}")
-        if device == "cuda" and dtype == torch.bfloat16 and not SM80OrLater:
+        if device == "cuda" and dtype == torch.bfloat16 and not PLATFORM_SUPPORTS_BF16:
             raise unittest.SkipTest("requires CUDA SM80 or later")
 
         def fn(x, y):
@@ -2113,7 +2180,7 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
         """
         if device == GPU_TYPE and not HAS_GPU:
             raise unittest.SkipTest(f"requires {GPU_TYPE}")
-        if device == "cuda" and dtype == torch.bfloat16 and not SM80OrLater:
+        if device == "cuda" and dtype == torch.bfloat16 and not PLATFORM_SUPPORTS_BF16:
             raise unittest.SkipTest("requires CUDA SM80 or later")
 
         def fn(x, y):
@@ -2334,7 +2401,7 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
     @unittest.skipIf(not HAS_ACCELERATOR, "requires accelerator")
     @unittest.skipIf(not ACC_SUPPORTS_BF16, "requires bfloat16/float8 support")
     @unittest.skipIf(not (TEST_CUDA or TEST_XPU), "GPU is unavailable")
-    @unittest.skipIf(not SM80OrLater, "bfloat16, float8")
+    @unittest.skipIf(not (TEST_CUDA and PLATFORM_SUPPORTS_BF16), "bfloat16, float8")
     @inductor_config.patch("fx_graph_remote_cache", False)
     @inductor_config.patch("fx_graph_cache", True)
     @functorch_config.patch({"enable_autograd_cache": True})
@@ -2439,7 +2506,7 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
     @unittest.skipIf(not HAS_ACCELERATOR, "requires accelerator")
     @unittest.skipIf(not ACC_SUPPORTS_BF16, "requires bfloat16/float8 support")
     @unittest.skipIf(not (TEST_CUDA or TEST_XPU), "GPU is unavailable")
-    @unittest.skipIf(not SM80OrLater, "bfloat16, float8")
+    @unittest.skipIf(not (TEST_CUDA and PLATFORM_SUPPORTS_BF16), "bfloat16, float8")
     @inductor_config.patch("fx_graph_remote_cache", False)
     @inductor_config.patch("fx_graph_cache", True)
     @functorch_config.patch({"enable_autograd_cache": True})
@@ -2536,7 +2603,7 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
         """
         if device == GPU_TYPE and not HAS_GPU:
             raise unittest.SkipTest(f"requires {GPU_TYPE}")
-        if device == "cuda" and dtype == torch.bfloat16 and not SM80OrLater:
+        if device == "cuda" and dtype == torch.bfloat16 and not PLATFORM_SUPPORTS_BF16:
             raise unittest.SkipTest("requires SM80 or later")
 
         def fn(x, y):
