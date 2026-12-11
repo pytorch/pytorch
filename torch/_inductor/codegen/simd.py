@@ -598,6 +598,112 @@ class NodeInfo(NamedTuple):
     is_persistent_reduction: bool
 
 
+_NAN_PROPAGATING_FLOAT_OPS = frozenset(
+    [
+        "add",
+        "sub",
+        "mul",
+        "truediv",
+        "exp",
+        "log",
+        "neg",
+        "abs",
+        "sqrt",
+        "rsqrt",
+        "reciprocal",
+        "sigmoid",
+        "tanh",
+        "sin",
+        "cos",
+        "erf",
+    ]
+)
+
+
+def _node_may_hide_softmax_max_nan(
+    user_node: scheduler.BaseSchedulerNode | scheduler.OutputNode,
+    max_buf_names: OrderedSet[str],
+    sum_buf_names: OrderedSet[str],
+) -> bool:
+    """Return True if `user_node` could output a non-NaN value when `xmax` differs from NaN while `xsum` is NaN.
+
+    Tracks two bits per FX op in `user_node._body.root_block`:
+    - `is_nan`: provably NaN because `xsum` is NaN and only NaN-propagating float ops ran.
+    - `may_differ`: depends on `xmax` without being combined with an `is_nan` value.
+
+    Example:
+
+        exp(x - xmax) / xsum     -> truediv gets is_nan=True -> False (fmax safe)
+        where(cond, xmax, xsum)  -> where keeps may_differ=True -> True (use max)
+        xmax + nan_to_num(xsum)  -> nan_to_num clears is_nan -> True (use max)
+    """
+    if not isinstance(user_node, scheduler.SchedulerNode) or user_node._body.subblocks:
+        return True
+
+    indexing_exprs = user_node._body.indexing_exprs
+    shared_index_expr: sympy.Expr | None = None
+    is_nan: OrderedSet[torch.fx.Node] = OrderedSet()
+    may_differ: OrderedSet[torch.fx.Node] = OrderedSet()
+
+    for fx_node in user_node._body.root_block.graph.nodes:
+        if fx_node.op != "call_method":
+            continue
+
+        target = fx_node.target
+        if target == "load":
+            buf_name = fx_node.args[1]
+            index_arg = fx_node.args[2]
+            if buf_name in sum_buf_names or buf_name in max_buf_names:
+                if (
+                    not isinstance(index_arg, torch.fx.Node)
+                    or index_arg.target != "get_index"
+                    or not index_arg.args
+                    or not isinstance(index_arg.args[0], str)
+                    or index_arg.args[0] not in indexing_exprs
+                ):
+                    return True
+
+                expr = indexing_exprs[index_arg.args[0]]
+                if shared_index_expr is None:
+                    shared_index_expr = expr
+                elif expr != shared_index_expr:
+                    return True
+
+                if buf_name in sum_buf_names:
+                    is_nan.add(fx_node)
+                else:
+                    may_differ.add(fx_node)
+            continue
+
+        arg_nodes = [
+            arg
+            for arg in (*fx_node.args[1:], *fx_node.kwargs.values())
+            if isinstance(arg, torch.fx.Node)
+        ]
+
+        if target in ("store", "store_reduction", "indirect_indexing", "check_bounds"):
+            if any(arg in may_differ for arg in arg_nodes):
+                return True
+            continue
+
+        any_nan = any(arg in is_nan for arg in arg_nodes)
+        any_diff = any(arg in may_differ for arg in arg_nodes)
+
+        propagates_nan = target in _NAN_PROPAGATING_FLOAT_OPS or (
+            target == "to_dtype"
+            and len(fx_node.args) >= 3
+            and isinstance(fx_node.args[2], torch.dtype)
+            and fx_node.args[2].is_floating_point
+        )
+
+        if propagates_nan and any_nan:
+            is_nan.add(fx_node)
+        elif any_diff:
+            may_differ.add(fx_node)
+
+    return False
+
+
 class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
     """
     Common base class for Triton/Halide codegen which both use flattened indexing rather than loop nests.
@@ -1706,7 +1812,54 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
         return OpsWrapper._unwrap((mean, m2, rnumel))
 
     def prepare_softmax_twopass_fallback(self, dtype, value):
-        vmax = ops.reduction(dtype, dtype, "fmax", value)
+        # fmax skips max's NaN and signed-zero rules. A NaN input makes the sum
+        # NaN through exp(x - max), so fmax is safe only if every user of the max
+        # stays in this kernel and propagates that NaN through the matching sum.
+        kernel_nodes = OrderedSet(self.features.scheduler_nodes())
+        softmax_nodes: list[
+            tuple[scheduler.BaseSchedulerNode, ir.MultiOutputReduction]
+        ] = []
+        for node in self.features.reduction_nodes():
+            if (
+                isinstance(node.node, ir.ComputedBuffer)
+                and isinstance(node.node.data, ir.MultiOutputReduction)
+                and node.node.get_reduction_type() == "online_softmax_reduce"
+            ):
+                softmax_nodes.append((node, node.node.data))
+
+        # One softmax's max (output 0) and sum (output 1) share their inner_fn.
+        sum_bufs_by_inner_fn: dict[Any, OrderedSet[str]] = {}
+        for node, reduction_data in softmax_nodes:
+            if reduction_data.output_index == 1:
+                sum_bufs_by_inner_fn[reduction_data.inner_fn] = OrderedSet(
+                    buf.get_name() for buf in node.get_outputs()
+                )
+
+        max_may_hide_nan = False
+        for node, reduction_data in softmax_nodes:
+            if reduction_data.output_index != 0:
+                continue
+
+            max_buf_names = OrderedSet(buf.get_name() for buf in node.get_outputs())
+            sum_buf_names = sum_bufs_by_inner_fn.get(
+                reduction_data.inner_fn, OrderedSet()
+            )
+            for buf in node.get_outputs():
+                for user in buf.users:
+                    if user.is_weak:
+                        continue
+                    if user.node not in kernel_nodes or _node_may_hide_softmax_max_nan(
+                        user.node, max_buf_names, sum_buf_names
+                    ):
+                        max_may_hide_nan = True
+                        break
+                if max_may_hide_nan:
+                    break
+            if max_may_hide_nan:
+                break
+
+        max_type = "max" if max_may_hide_nan or config.strict_signed_zero else "fmax"
+        vmax = ops.reduction(dtype, dtype, max_type, value)
         sub = ops.sub(value, vmax)
         exp = ops.exp(sub)
         vsum = ops.reduction(dtype, dtype, "sum", exp)

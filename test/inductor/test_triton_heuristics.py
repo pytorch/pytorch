@@ -30,6 +30,7 @@ from torch.testing._internal.common_utils import (
 )
 from torch.testing._internal.inductor_utils import (
     GPU_TYPE,
+    HAS_CUDA_AND_TRITON,
     HAS_GPU_AND_TRITON,
     requires_gpu_with_enough_memory,
 )
@@ -45,6 +46,7 @@ except ImportError:
 
 from torch._inductor import config
 from torch._inductor.heuristics.triton_codegen.reduction import (
+    ReductionHeuristic,
     ROCmReductionHeuristic,
     XPUReductionHeuristic,
 )
@@ -81,6 +83,7 @@ from torch._inductor.runtime.triton_heuristics import (
     check_config,
     config_to_dict,
     DEFER,
+    filter_reduction_configs_for_determinism,
     Grid3D,
     GridExpr,
     GridND,
@@ -1891,6 +1894,124 @@ class TestTritonHeuristics(TestCase):
 
             self.assertEqual(compiled(x), fn(x))
             self.assertEqual(len(benchmark_calls), 1)
+
+    def test_sm103_persistent_inner_2048_offers_4_warps(self):
+        def configs(
+            cc, major, rnumel=2048, num_load=2, device_type="cuda", **inductor_meta
+        ):
+            return ReductionHeuristic().get_persistent_configs(
+                size_hints={"x": 4096, "r0_": rnumel},
+                reduction_hint=ReductionHint.INNER,
+                inductor_meta={
+                    "num_load": num_load,
+                    "num_reduction": 1,
+                    **inductor_meta,
+                },
+                triton_meta={
+                    "device": self._fake_cuda_device_properties()._replace(
+                        type=device_type, cc=cc, major=major
+                    )
+                },
+            )
+
+        def num_warps(*args, **kwargs):
+            return sorted(c.num_warps for c in configs(*args, **kwargs))
+
+        # sm_103 rows of 1024 < rnumel <= 2048, < 10 loads + reductions:
+        # 4 warps (16 elements/thread) next to 8.
+        self.assertEqual(num_warps(103, 10), [4, 8])
+        self.assertEqual(num_warps(103, 10, rnumel=1536), [4, 8])
+        self.assertEqual(num_warps(103, 10, num_load=8), [4, 8])
+
+        # Other rows, heavy or mix-order kernels, other GPUs, batch_invariant,
+        # and the off switch keep the existing configs.
+        self.assertEqual(num_warps(103, 10, rnumel=1024), [1])
+        self.assertEqual(num_warps(103, 10, rnumel=4096), [8])
+        self.assertEqual(num_warps(103, 10, num_load=9), [8])
+        self.assertEqual(num_warps(103, 10, RSPLIT_SIZE=16), [8])
+        self.assertEqual(num_warps(90, 9), [8])
+        self.assertEqual(num_warps(100, 10), [8])
+        self.assertEqual(num_warps(103, 10, device_type="hip"), [8])
+        self.assertEqual(num_warps(103, 10, batch_invariant=True), [8])
+        self.assertEqual(
+            num_warps(103, 10, sm103_persistent_inner_reduction_2048=False), [8]
+        )
+
+        # Deterministic mode keeps one config: the 4-warp one.
+        (picked,) = filter_reduction_configs_for_determinism(
+            {"deterministic": True}, configs(103, 10)
+        )
+        self.assertEqual(picked.num_warps, 4)
+
+    @skipIfRocm
+    @skipUnless(HAS_CUDA_AND_TRITON, "requires CUDA and Triton")
+    def test_sm103_inner_2048_reduction_is_persistent(self):
+        from torch._inductor.codegen import triton as triton_codegen
+        from torch._inductor.utils import run_and_get_code
+
+        def softmax_code(cc, ncol=2048, max_ncol=None, config_patches=None):
+            # Fake the compute capability only where the persistent choice reads it.
+            fake_device_properties = types.SimpleNamespace(
+                create=lambda dev: DeviceProperties.create(dev)._replace(cc=cc)
+            )
+            torch._dynamo.reset()
+            with (
+                fresh_cache(),
+                config.patch(config_patches or {}),
+                patch(
+                    "torch._inductor.choices.DeviceProperties", fake_device_properties
+                ),
+            ):
+                x = torch.randn(512, ncol, device="cuda")
+                if max_ncol is not None:
+                    torch._dynamo.mark_dynamic(x, 1, min=64, max=max_ncol)
+                out, (code,) = run_and_get_code(
+                    torch.compile(lambda t: torch.softmax(t, dim=-1)), x
+                )
+            self.assertEqual(out, torch.softmax(x, dim=-1))
+            return code
+
+        self.assertIn("def triton_per_fused", softmax_code(103))
+        self.assertIn("def triton_red_fused", softmax_code(90))
+        for config_patches in (
+            {"batch_invariant": True},
+            {"triton.sm103_persistent_inner_reduction_2048": False},
+        ):
+            code = softmax_code(103, config_patches=config_patches)
+            self.assertIn("def triton_red_fused", code)
+
+        # When disabled, persistent kernels on sm_103 also propagate the flag to
+        # inductor_meta so reduction.py skips the 4-warp candidate.
+        real_props = triton_codegen.triton_meta_device_props
+        torch._dynamo.reset()
+        with (
+            fresh_cache(),
+            config.patch(
+                {
+                    "triton.sm103_persistent_inner_reduction_2048": False,
+                    "compile_threads": 1,
+                }
+            ),
+            patch.object(
+                triton_codegen,
+                "triton_meta_device_props",
+                lambda dev: real_props(dev)._replace(type="cuda", cc=103),
+            ),
+        ):
+            x_small = torch.randn(512, 1024, device="cuda")
+            code_disabled_persist = "\n".join(
+                get_code(torch.compile(lambda t: torch.softmax(t, dim=-1)), x_small)
+            )
+        self.assertIn(
+            "'sm103_persistent_inner_reduction_2048': False", code_disabled_persist
+        )
+
+        # A dynamic row of up to 2048 runs persistent only when its hint is above
+        # 1024, so its configs are sized for R0_BLOCK=2048.
+        self.assertIn("def triton_red_fused", softmax_code(103, 512, max_ncol=2048))
+        code = softmax_code(103, 1536, max_ncol=2048)
+        self.assertIn("def triton_per_fused", code)
+        self.assertIn("'r0_': 2048", code)
 
 
 _PLUGIN_FACTORY_PATH = (

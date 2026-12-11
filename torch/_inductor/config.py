@@ -2977,6 +2977,15 @@ class triton:
         os.environ.get("TORCHINDUCTOR_SM100_OUTER_REDUCTION_R0_BLOCK_8", "0") == "1"
     )
 
+    # On compute capability 10.3 (B300, GB300), run INNER reductions over 1025 to
+    # 2048 elements as persistent kernels. GB300, fwd+bwd: softmax over 2048 runs
+    # 1.5x faster; standalone RMSNorm over 1536-2048 runs +2.8% to +4.8% slower.
+    # Off: sm103 uses the same limit and configs as other GPUs.
+    sm103_persistent_inner_reduction_2048: bool = (
+        os.environ.get("TORCHINDUCTOR_SM103_PERSISTENT_INNER_REDUCTION_2048", "1")
+        == "1"
+    )
+
 
 class aot_inductor:
     """

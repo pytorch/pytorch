@@ -639,6 +639,34 @@ class ReductionHeuristic(CodegenConfigHeuristics):
         elif reduction_hint == ReductionHint.INNER and rnumel >= 256:
             if rnumel > 1024 or xnumel // 8 < 128 or inductor_meta.get("RSPLIT_SIZE"):
                 configs = configs[:1]
+
+                loads_and_red = inductor_meta.get("num_load", 0) + inductor_meta.get(
+                    "num_reduction", 0
+                )
+                if (
+                    triton_meta["device"].type == "cuda"
+                    and triton_meta["device"].cc == 103  # B300/GB300
+                    and 1024 < rnumel <= 2048
+                    and loads_and_red < 10
+                    and inductor_meta.get("sm103_persistent_inner_reduction_2048", True)
+                    and not inductor_meta.get("RSPLIT_SIZE")
+                    and not inductor_meta.get("batch_invariant")
+                ):
+                    # 16 elements per thread, which sm_103 needs to reach HBM bandwidth
+                    # (see sm103_config in get_configs). Heavier kernels (>= 10 loads +
+                    # reductions) stay on 8 warps to avoid register spilling.
+                    # Skip under batch_invariant: autotuning could pick 4 warps for one
+                    # batch size and 8 for another, which changes the reduction order.
+                    configs.append(
+                        triton_config_reduction(
+                            size_hints,
+                            1,
+                            rnumel,
+                            num_warps=4,
+                            reduction_hint=reduction_hint,
+                            warp_size=warp_size,
+                        )
+                    )
             else:
                 configs = self._persistent_inner_config(
                     size_hints,
