@@ -1,4 +1,3 @@
-import copy
 import operator
 from collections.abc import Callable
 from typing import Any, TYPE_CHECKING, TypeAlias
@@ -531,12 +530,6 @@ def _wrap_sync_node(
     # forward vs backward sync control_deps during graph extraction.
     if "partitioner_tag" in sync_node.meta:
         control_deps_node.meta["partitioner_tag"] = sync_node.meta["partitioner_tag"]
-
-    # The wrapper stands in for the sync node, so it keeps the sync node's
-    # module hierarchy; export requires nn_module_stack on every top-level node.
-    if (module_stack := sync_node.meta.get("nn_module_stack")) is not None:
-        get_subgraph.meta["nn_module_stack"] = copy.copy(module_stack)
-        control_deps_node.meta["nn_module_stack"] = copy.copy(module_stack)
 
     # Mark newly created nodes as visited so subsequent syncs don't
     # misclassify them as "after the sync" during replacement.
