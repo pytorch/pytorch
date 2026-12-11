@@ -159,7 +159,7 @@ GROUPED_FRAGMENT_WIDTH = 32
 # SM90 WGMMA epilogue fragments: a warp covers 16 rows as 8 row lanes that each
 # own rows r and r + 8, and each row as 4 column lanes that own 2-column runs
 # every 8 columns. Lane shuffles alone therefore reduce at most 8 rows. SM120
-# reuses this epilogue with m16n8 warp-MMA fragments of the same row layout.
+# reuses this epilogue with m16n8 warp-MMA fragments of the same 8-lane row layout.
 SM90_WARP_ROWS = 16
 SM90_ROW_LANES = 8
 
@@ -212,13 +212,14 @@ def grouped_reduce_supports_config(config, axis: int, group: int) -> bool:
         axis = 1 - axis
     if config.tile_m < 128 or config.tile_n % GROUPED_FRAGMENT_WIDTH:
         return False
-    if config.device_capacity == 9:
-        return _sm90_grouped_reduce_supported(config, axis, group)
-    if axis == 1 and config.device_capacity == 12:
-        return False
     tile = config.tile_m if axis == 0 else config.tile_n
     if tile % group:
         return False
+    if config.device_capacity == 9:
+        return _sm90_grouped_reduce_supported(config, axis, group)
+    if config.device_capacity == 12:
+        if axis == 1 or group > 64:
+            return False
 
     fragment_width = GROUPED_FRAGMENT_WIDTH
     if (
@@ -246,11 +247,15 @@ def grouped_reduce_supports_config(config, axis: int, group: int) -> bool:
     )
 
 
+def _sm90_split_n(config) -> bool:
+    """Whether cooperative GemmSm90 splits the MMA atom layout along N (atom_layout_n=2)."""
+    return config.tile_m == 320 or (config.tile_m == 192 and config.tile_n > 128)
+
+
 def _sm90_epi_tile_m(config) -> int:
     """Rows per epilogue subtile, mirroring GemmSm90's atom layout and epi tile."""
     tile_m = config.tile_m
-    split_n = tile_m == 320 or (tile_m == 192 and config.tile_n > 128)
-    if config.pingpong or split_n or tile_m < 128:
+    if config.pingpong or _sm90_split_n(config):
         return math.gcd(64, tile_m)
     return 128 if tile_m % 128 == 0 else math.gcd(192, tile_m)
 
@@ -267,9 +272,11 @@ def _sm90_grouped_reduce_supported(config, axis: int, group: int) -> bool:
     feeds are narrower still, see ``GroupedLocalReduceFeed.supports_config``.
     """
     if axis == 1:
+        if not config.pingpong and _sm90_split_n(config):
+            return False
         if group <= GROUPED_FRAGMENT_WIDTH:
             return GROUPED_FRAGMENT_WIDTH % group == 0
-        return group % (2 * GROUPED_FRAGMENT_WIDTH) == 0 and config.tile_n % group == 0
+        return group % (2 * GROUPED_FRAGMENT_WIDTH) == 0
     if group <= SM90_WARP_ROWS:
         return SM90_WARP_ROWS % group == 0
     return group % SM90_WARP_ROWS == 0 and _sm90_epi_tile_m(config) % group == 0
@@ -393,7 +400,6 @@ class _GroupGeometry(NamedTuple):
     chunk: int
     chunks: tuple
     lanes_per_group: int
-    row_chunks: tuple
     fragments_per_group: int
     lanes_m: int
     group_warps: int
@@ -401,58 +407,35 @@ class _GroupGeometry(NamedTuple):
     warp_layout_MN: object
 
 
-def _row_chunks(by_row, cols, group):
+def _row_chunks(by_row, cols, lanes_n, epi_tile_n, group):
     """Group flat fragment indices into per-row, column-aligned fold chunks.
 
-    Requires every row of the thread's fragment to own the same contiguous N
-    run: that makes each chunk exactly a group (or a group-aligned piece of
-    one), and makes the thread's column base a multiple of the run length
-    because the partition tiles the epi subtile exactly.
-    """
-    for m_off, entries in by_row.items():
-        if sorted(n for n, _ in entries) != list(range(cols)):
-            raise NotImplementedError(
-                "grouped N reduce needs each thread to own one contiguous N run per "
-                f"row of an epi subtile; row {m_off} owns {sorted(n for n, _ in entries)}"
-            )
-    chunk = min(group, cols)
-    if cols % chunk:
-        raise NotImplementedError(
-            f"grouped local reduce needs the thread N run ({cols}) to be a multiple of the "
-            f"in-fragment group extent ({chunk})"
-        )
-    chunks = tuple(
-        tuple(i for _, i in sorted(entries)[c0 : c0 + chunk])
-        for entries in by_row.values()
-        for c0 in range(0, cols, chunk)
-    )
-    return chunk, chunks
-
-
-def _interleaved_row_chunks(by_row, cols, lanes_n, group):
-    """Fold chunks for rows whose columns interleave across column lanes.
-
-    Each row must hold equal ``width``-column runs every ``width * lanes_n``
-    columns (SM90: 2-column runs every 8 columns over 4 lanes), so lane ``j``
-    of a row owns the runs at ``j * width`` and an aligned block of lanes
-    covers whole groups. Returns the per-thread chunk size, chunks, and the
-    number of column lanes that combine one group.
+    Handles both contiguous per-thread N runs (SM100: ``width == cols``,
+    ``eff_lanes == 1``) and equal ``width``-column runs interleaved across
+    ``lanes_n`` column lanes (SM90: 2-column runs every 8 columns over 4 lanes).
+    Returns ``(run_n, chunk, chunks, lanes_per_group)``.
     """
     first = sorted(n for n, _ in next(iter(by_row.values())))
     width = next((k for k in range(1, cols) if first[k] != k), cols)
-    stride = width * lanes_n
-    # A partial last run leaves ``expected`` shorter than ``cols``.
+    eff_lanes = 1 if width == cols else lanes_n
+    run_n = cols * eff_lanes
+    if eff_lanes > 1 and run_n != epi_tile_n:
+        raise NotImplementedError(
+            f"grouped N reduce needs one warp's {lanes_n} column lanes to cover "
+            f"the {epi_tile_n}-column epi subtile (they cover {run_n})"
+        )
+    stride = width * eff_lanes
     expected = [j * stride + r for j in range(cols // width) for r in range(width)]
     for m_off, entries in by_row.items():
         owned = sorted(n for n, _ in entries)
         if owned != expected:
             raise NotImplementedError(
-                "grouped N reduce needs each thread to own equal column runs interleaved "
-                f"across {lanes_n} column lanes; row {m_off} owns {owned}"
+                "grouped N reduce needs each thread to own equal column runs "
+                f"(contiguous or interleaved across {eff_lanes} lanes); row {m_off} owns {owned}"
             )
-    if group % width:
+    if width % group if group <= width else group % width:
         raise NotImplementedError(
-            f"grouped N reduce: group {group} must be a multiple of the per-lane run {width}"
+            f"grouped N reduce: group {group} is incompatible with per-lane run {width}"
         )
     chunks = tuple(
         tuple(i for n, i in sorted(entries) if n // group == g)
@@ -460,19 +443,19 @@ def _interleaved_row_chunks(by_row, cols, lanes_n, group):
         for g in sorted(OrderedSet([n // group for n, _ in entries]))
     )
     chunk = len(chunks[0])
-    lane_span = min(group, cols * lanes_n)
+    lane_span = min(group, run_n)
     lanes_per_group = lane_span // chunk
     if (
         any(len(c) != chunk for c in chunks)
         or lane_span % chunk
-        or lanes_n % lanes_per_group
+        or eff_lanes % lanes_per_group
         or lanes_per_group & (lanes_per_group - 1)
     ):
         raise NotImplementedError(
             f"grouped N reduce: group {group} must cover a power-of-two block of the "
-            f"{lanes_n} column lanes"
+            f"{eff_lanes} column lanes"
         )
-    return chunk, chunks, lanes_per_group
+    return run_n, chunk, chunks, lanes_per_group
 
 
 def _fragment_geometry(gemm, epi_tile, tiled_copy, tidx, reference_src, axis, group):
@@ -510,24 +493,6 @@ def _fragment_geometry(gemm, epi_tile, tiled_copy, tidx, reference_src, axis, gr
     cols = len(next(iter(by_row.values())))
     epi_n = cute.size(frags[0].layout.shape[4])
     lane_layout_MN, warp_layout_MN = _get_lane_warp_layouts(tiled_copy, reference_src)
-    run_n, lanes_per_group = cols, 1
-    chunk, chunks = 1, ()
-    if axis == 1:
-        # The first row picks the layout family; each helper validates every row.
-        first_row = sorted(n for n, _ in next(iter(by_row.values())))
-        if first_row == list(range(cols)):
-            chunk, chunks = _row_chunks(by_row, cols, group)
-        else:
-            lanes_n = cute.size(lane_layout_MN, mode=[1])
-            run_n = cols * lanes_n
-            if run_n != cute.size(epi_tile[1]):
-                raise NotImplementedError(
-                    f"grouped N reduce needs one warp's {lanes_n} column lanes to cover "
-                    f"the {cute.size(epi_tile[1])}-column epi subtile (they cover {run_n})"
-                )
-            chunk, chunks, lanes_per_group = _interleaved_row_chunks(
-                by_row, cols, lanes_n, group
-            )
     lanes_m = cute.size(lane_layout_MN, mode=[0])
     warps_m = cute.size(warp_layout_MN, mode=[0])
     tile = tile_M if axis == 0 else tile_N
@@ -535,9 +500,12 @@ def _fragment_geometry(gemm, epi_tile, tiled_copy, tidx, reference_src, axis, gr
         raise NotImplementedError(
             f"grouped local reduce: group {group} must divide the CTA tile extent {tile}"
         )
-    fragments_per_group, group_warps = 1, 1
-    row_chunks = ()
+    run_n, fragments_per_group, group_warps = cols, 1, 1
     if axis == 1:
+        lanes_n = cute.size(lane_layout_MN, mode=[1])
+        run_n, chunk, chunks, lanes_per_group = _row_chunks(
+            by_row, cols, lanes_n, cute.size(epi_tile[1]), group
+        )
         if group > run_n:
             n_step = cute.crd2idx((0, 0, 0, 0, 1), frags[1].layout) if epi_n > 1 else 0
             if n_step != run_n:
@@ -552,21 +520,18 @@ def _fragment_geometry(gemm, epi_tile, tiled_copy, tidx, reference_src, axis, gr
                 )
             fragments_per_group = group // run_n
     else:
-        if lanes_m % min(group, lanes_m):
+        lanes_per_group = min(group, lanes_m)
+        if lanes_m % lanes_per_group:
             raise NotImplementedError(
                 f"grouped M reduce: group {group} must divide the M lane count {lanes_m}"
             )
-        row_chunks = tuple(
+        chunks = tuple(
             tuple(i for _, i in entries)
             for col_entries in by_col.values()
             for entries in (
                 tuple(
                     sorted(
-                        (
-                            entry
-                            for entry in col_entries
-                            if entry[0] // group == group_idx
-                        ),
+                        entry for entry in col_entries if entry[0] // group == group_idx
                     )
                 )
                 for group_idx in sorted(
@@ -574,6 +539,7 @@ def _fragment_geometry(gemm, epi_tile, tiled_copy, tidx, reference_src, axis, gr
                 )
             )
         )
+        chunk = max((len(c) for c in chunks), default=1)
         rows_per_warp = lanes_m * rows
         if group > rows_per_warp:
             group_warps = group // rows_per_warp
@@ -597,7 +563,6 @@ def _fragment_geometry(gemm, epi_tile, tiled_copy, tidx, reference_src, axis, gr
         chunk=chunk,
         chunks=chunks,
         lanes_per_group=lanes_per_group,
-        row_chunks=row_chunks,
         fragments_per_group=fragments_per_group,
         lanes_m=lanes_m,
         group_warps=group_warps,
@@ -989,14 +954,11 @@ class GroupedReduceBase(EpiOp):
 
     # --- Cross-warp smem (axis-0 groups wider than one warp) ---------------
     def _uses_smem(self, rows_per_warp, gemm=None):
-        """Whether physical-M groups may need cross-warp shared memory.
+        """Whether physical-M groups need cross-warp shared memory.
 
-        ``rows_per_warp`` is the M extent one warp covers in an epilogue subtile
-        (32 TMEM lanes on SM100, 16 WGMMA rows on SM90), capped at the SM100
-        width so the reservation never shrinks. Stage computation runs before
-        the GEMM instance receives its swap flag, so it conservatively reserves
-        the buffer for any wide group. The traced instance keeps the buffer
-        only when its physical axis is M.
+        Stage computation runs before the GEMM instance receives its swap flag,
+        so ``gemm=None`` conservatively reserves the buffer for any wide group;
+        the traced instance keeps it only when its physical axis is M.
         """
         # Caller axis 1 reaches physical M only through SM100 swap-at-trace.
         warp_rows = (
@@ -1012,16 +974,6 @@ class GroupedReduceBase(EpiOp):
     def _epi_rows_per_warp(epi_tile, warp_shape_mnk):
         epi_m = epi_tile[0] if isinstance(epi_tile[0], int) else cute.size(epi_tile[0])
         return epi_m // warp_shape_mnk[0]
-
-    def _gemm_uses_smem(self, gemm):
-        # Traced SM100 epi tiles are CuTe layouts, and every SM100 warp covers
-        # GROUPED_FRAGMENT_WIDTH rows, so only SM90/SM120 derive the extent.
-        rows_per_warp = (
-            GROUPED_FRAGMENT_WIDTH
-            if gemm.arch == 100
-            else self._epi_rows_per_warp(gemm.epi_tile, gemm.epi_smem_warp_shape_mnk())
-        )
-        return self._uses_smem(rows_per_warp, gemm)
 
     def _smem_warps(self, warps_m):
         return max(warps_m - 1, 0)
@@ -1041,11 +993,16 @@ class GroupedReduceBase(EpiOp):
         )
 
     def _smem_shape(self, gemm):
-        planes = self._smem_warps(gemm.epi_smem_warp_shape_mnk()[0])
+        warp_shape = gemm.epi_smem_warp_shape_mnk()
+        if not self._uses_smem(
+            self._epi_rows_per_warp(gemm.epi_tile, warp_shape), gemm
+        ):
+            return None
+        planes = self._smem_warps(warp_shape[0])
         return (gemm.cta_tile_shape_mnk[1], planes) if planes else None
 
     def smem_struct_field(self, gemm, params):
-        shape = self._smem_shape(gemm) if self._gemm_uses_smem(gemm) else None
+        shape = self._smem_shape(gemm)
         if shape is None:
             return None
         size = shape[0] * shape[1]
@@ -1055,7 +1012,7 @@ class GroupedReduceBase(EpiOp):
         )
 
     def get_smem_tensor(self, gemm, params, storage_epi):
-        shape = self._smem_shape(gemm) if self._gemm_uses_smem(gemm) else None
+        shape = self._smem_shape(gemm)
         if shape is None:
             return None
         return getattr(storage_epi, f"s_{self.name}").get_tensor(
@@ -1287,7 +1244,7 @@ class GroupedLocalReduce(GroupedReduceBase):
 
     @cute.jit
     def _fold_fragment(self, frag, geom):
-        """Fold each aligned column run in place, broadcast within the run.
+        """Fold each in-thread group chunk in place and broadcast within the chunk.
         Left-to-right so the tree is fixed and reproducible."""
         combine_fn = const_expr(self.combine_fn)
         for chunk in cutlass.range_constexpr(len(geom.chunks)):
@@ -1299,46 +1256,18 @@ class GroupedLocalReduce(GroupedReduceBase):
                 frag[slots[j]] = value
 
     @cute.jit
-    def _fold_rows(self, frag, geom):
-        """Combine rows one thread owns inside each logical M group."""
-        combine_fn = const_expr(self.combine_fn)
-        for chunk in cutlass.range_constexpr(len(geom.row_chunks)):
-            slots = const_expr(geom.row_chunks[chunk])
-            value = frag[slots[0]]
-            for j in cutlass.range_constexpr(1, len(slots)):
-                value = combine_fn(value, frag[slots[j]])
-            for j in cutlass.range_constexpr(len(slots)):
-                frag[slots[j]] = value
-
-    @cute.jit
-    def _butterfly_rows(self, frag, geom):
-        """Reduce across the group's row lanes (halving butterfly), leaving the
-        group value in every participating lane."""
-        combine_fn = const_expr(self.combine_fn)
-        reduce_lanes = const_expr(min(self.group, geom.lanes_m))
-        for i in cutlass.range(cute.size(frag), unroll_full=True):
-            rows = reduce_lanes // 2
-            while rows > 0:
-                frag[i] = combine_fn(
-                    frag[i],
-                    cute.arch.shuffle_sync_bfly(
-                        frag[i], offset=cute.crd2idx((rows, 0), geom.lane_layout_MN)
-                    ),
-                )
-                rows = rows // 2
-
-    @cute.jit
-    def _butterfly_cols(self, frag, geom):
-        """Combine one group's column lanes (halving butterfly) after the
-        in-thread fold, leaving the group value in every participating lane."""
+    def _butterfly_lanes(self, frag, geom):
+        """Reduce across the group's row or column lanes (halving butterfly),
+        leaving the group value in every participating lane."""
         combine_fn = const_expr(self.combine_fn)
         for i in cutlass.range(cute.size(frag), unroll_full=True):
             lanes = const_expr(geom.lanes_per_group // 2)
             while lanes > 0:
+                coord = (0, lanes) if const_expr(geom.axis == 1) else (lanes, 0)
                 frag[i] = combine_fn(
                     frag[i],
                     cute.arch.shuffle_sync_bfly(
-                        frag[i], offset=cute.crd2idx((0, lanes), geom.lane_layout_MN)
+                        frag[i], offset=cute.crd2idx(coord, geom.lane_layout_MN)
                     ),
                 )
                 lanes = lanes // 2
@@ -1413,26 +1342,17 @@ class GroupedLocalReduce(GroupedReduceBase):
         geom = state.geom
         frag = cute.filter_zeros(self._frag_slice(state, epi_coord))
         if const_expr(self.combine_fn is not None):
-            if const_expr(geom.axis == 1):
-                if const_expr(not self.fragment_reduced and geom.chunk > 1):
-                    self._fold_fragment(frag, geom)
-                if const_expr(self._is_temporal(geom)):
-                    # Only the group's last subtile completes a group value.
-                    if const_expr((epi_coord[1] + 1) % geom.fragments_per_group != 0):
-                        return
-                    frag = self._combine_subtiles(state, epi_coord, geom)
-                if const_expr(geom.lanes_per_group > 1):
-                    self._butterfly_cols(frag, geom)
-            else:
-                if const_expr(
-                    not self.fragment_reduced
-                    and any(len(chunk) > 1 for chunk in geom.row_chunks)
-                ):
-                    self._fold_rows(frag, geom)
-                if const_expr(min(self.group, geom.lanes_m) > 1):
-                    self._butterfly_rows(frag, geom)
-                if const_expr(geom.group_warps > 1):
-                    self._stitch_warps(gemm, state, frag, epi_coord, geom)
+            if const_expr(not self.fragment_reduced and geom.chunk > 1):
+                self._fold_fragment(frag, geom)
+            if const_expr(self._is_temporal(geom)):
+                # Only the group's last subtile completes a group value.
+                if const_expr((epi_coord[1] + 1) % geom.fragments_per_group != 0):
+                    return
+                frag = self._combine_subtiles(state, epi_coord, geom)
+            if const_expr(geom.lanes_per_group > 1):
+                self._butterfly_lanes(frag, geom)
+            if const_expr(geom.group_warps > 1):
+                self._stitch_warps(gemm, state, frag, epi_coord, geom)
         self._store_groups(
             gemm,
             param,
@@ -1497,10 +1417,7 @@ class GroupedLocalReduceFeed(GroupedReduceBase):
         """Group reduction of one register value, broadcast to the group's row
         lanes. The primitive the apply port calls per element, and the entry
         point for a hand-written mixin (loop it over the fragment)."""
-        if const_expr(
-            self.group > geom.lanes_m
-            or any(len(chunk) > 1 for chunk in geom.row_chunks)
-        ):
+        if const_expr(self.group > geom.lanes_m or geom.chunk > 1):
             raise NotImplementedError(
                 f"grouped feed-main group {self.group} must lie in distinct row lanes "
                 f"of one warp ({geom.lanes_m} lanes, one row per thread per group)"
@@ -1679,7 +1596,7 @@ class GroupedLocalReduceWithFinalizeArg(GroupedLocalReduce):
         if const_expr(geom.chunk > 1):
             self._fold_fragment(frag, geom)
         if const_expr(geom.lanes_per_group > 1):
-            self._butterfly_cols(frag, geom)
+            self._butterfly_lanes(frag, geom)
         value = frag.load()
         result = self.finalize(
             value,

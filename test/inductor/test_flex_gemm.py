@@ -920,28 +920,33 @@ class TestFlexGemmRuntimeHelpers(TestCase):
         def feed(group):
             return GroupedLocalReduceFeed("r", axis=0, group=group, combine="max")
 
-        def sink(axis, group, **kwargs):
-            return GroupedLocalReduce("r", axis=axis, group=group, **kwargs)
+        def sink(axis, group):
+            return GroupedLocalReduce("r", axis=axis, group=group)
 
-        # A WGMMA thread owns rows r and r + 8, and the in-pass feed only
-        # shuffles across the 8 row lanes.
-        self.assertTrue(feed(8).supports_config(coop))
-        self.assertFalse(feed(16).supports_config(coop))
-        self.assertFalse(feed(32).supports_config(coop))
+        sm120 = dataclasses.replace(coop, tile_n=128, cluster_n=1, device_capacity=12)
+        sm100 = dataclasses.replace(sm120, device_capacity=10)
+        split_n = dataclasses.replace(coop, tile_m=192, tile_n=192)
+        for op, cfg, expected in (
+            # WGMMA threads own rows r and r + 8; in-pass feed shuffles 8 row lanes.
+            (feed(8), coop, True),
+            (feed(16), coop, False),
+            (feed(8), sm120, True),
+            (feed(16), sm120, False),
+            (feed(32), sm100, True),
+            # Wide M sinks stitch warps inside one 64-row (pingpong/SM120) or 128-row (coop) subtile.
+            (sink(0, 16), pingpong, True),
+            (sink(0, 64), pingpong, True),
+            (sink(0, 128), pingpong, False),
+            (sink(0, 128), coop, True),
+            (sink(0, 64), sm120, True),
+            (sink(0, 128), sm120, False),
+            # N sinks fold interleaved column runs; cooperative N-split tiles are unsupported.
+            (sink(1, 4), coop, True),
+            (sink(1, 128), coop, True),
+            (sink(1, 32), split_n, False),
+        ):
+            self.assertEqual(op.supports_config(cfg), expected)
         self.assertIn("axis-0 groups <= 8", feed(16).config_support_error([coop]))
-        sm120 = dataclasses.replace(coop, device_capacity=12)
-        self.assertFalse(feed(16).supports_config(sm120))
-        # Wide M sinks stitch warps inside one 64-row (pingpong) or 128-row
-        # (cooperative) epilogue subtile.
-        self.assertTrue(sink(0, 16).supports_config(pingpong))
-        self.assertTrue(sink(0, 64).supports_config(pingpong))
-        self.assertFalse(sink(0, 128).supports_config(pingpong))
-        self.assertTrue(sink(0, 128).supports_config(coop))
-        # N sinks fold interleaved column runs.
-        self.assertTrue(sink(1, 4).supports_config(coop))
-        self.assertTrue(sink(1, 128).supports_config(coop))
-        sm100 = dataclasses.replace(coop, tile_n=128, cluster_n=1, device_capacity=10)
-        self.assertTrue(feed(32).supports_config(sm100))
 
     def test_post_grad_addmm_fusion_preserves_flex_gemm_body_mm(self):
         from torch._higher_order_ops.flex_gemm import mark_flex_gemm_body_gemm_node
@@ -2738,7 +2743,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
         _, gemm, epilogue, capture_shape, error = case
         n = capture_shape[-1]
         a, b = torch.randn(2, 4, 8), torch.randn(2, 8, n)
-        operands = (torch.randn(2, 4, 5), a, b) if gemm is torch.baddbmm else (a, b)
+        operands = (torch.randn(2, 4, n), a, b) if gemm is torch.baddbmm else (a, b)
 
         def fn(capture, *operands):
             return flex_gemm(
@@ -2753,52 +2758,62 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
                 torch.randn(capture_shape), *operands
             )
 
-    @skipIfNoCuteDSL
+    @unittest.skipUnless(importlib.util.find_spec("cutlass"), "requires CuTeDSL")
     @parametrize(
         "case",
         (
-            "vector",
-            "cast_column",
-            "squeezed_row",
-            "prims_reshape",
-            "dtype_view",
-            "flattened_acc",
+            (
+                "vector",
+                (8,),
+                lambda acc, c: acc * c.view(8, 1, 1),
+                "reshape or reinterpret captures",
+            ),
+            (
+                "cast_column",
+                (8, 1),
+                lambda acc, c: acc * c.bfloat16().float().view(8, 1, 1),
+                "reshape or reinterpret captures",
+            ),
+            (
+                "squeezed_row",
+                (8, 1, 8),
+                lambda acc, c: acc * c.squeeze(1),
+                "reshape or reinterpret captures",
+            ),
+            (
+                "prims_reshape",
+                (8,),
+                lambda acc, c: acc * torch.ops.prims.reshape.default(c, [8, 1, 1]),
+                "reshape or reinterpret captures",
+            ),
+            (
+                "dtype_view",
+                (8,),
+                lambda acc, c: acc * c.view(torch.int32).float(),
+                "reshape or reinterpret captures",
+            ),
+            # Eager scales each batch; a [B, 1] capture would read as a column.
+            (
+                "flattened_acc",
+                (8, 1),
+                lambda acc, c: (acc.view(8, 64) * c).view(8, 8, 8),
+                "return GEMM-derived views directly",
+            ),
         ),
+        name_fn=lambda case: case[0],
     )
     def test_bmm_capture_rejects_axis_changing_views(self, case):
+        _, shape, epilogue, fix = case
         a, b = torch.randn(8, 8, 8), torch.randn(8, 8, 8)
-        shape = {
-            "cast_column": (8, 1),
-            "squeezed_row": (8, 1, 8),
-            "flattened_acc": (8, 1),
-        }.get(case, (8,))
 
         def fn(a, b, capture):
-            def epilogue(acc):
-                if case == "flattened_acc":
-                    # Eager scales each batch; a [B, 1] capture would read as a column.
-                    return (acc.view(8, 64) * capture).view(8, 8, 8)
-                if case == "squeezed_row":
-                    value = capture.squeeze(1)
-                elif case == "cast_column":
-                    value = capture.bfloat16().float().view(8, 1, 1)
-                elif case == "prims_reshape":
-                    value = torch.ops.prims.reshape.default(capture, [8, 1, 1])
-                elif case == "dtype_view":
-                    value = capture.view(torch.int32).float()
-                else:
-                    value = capture.view(8, 1, 1)
-                return acc * value
-
             return flex_gemm(
-                torch.bmm, (a, b), epilogue, kernel_options={"backend": "QUACK"}
+                torch.bmm,
+                (a, b),
+                lambda acc: epilogue(acc, capture),
+                kernel_options={"backend": "QUACK"},
             )
 
-        fix = (
-            "return GEMM-derived views directly"
-            if case == "flattened_acc"
-            else "reshape or reinterpret captures"
-        )
         with self.assertRaisesRegex(
             InductorError, f"preserve batch, row, and column.*{fix}"
         ):
@@ -6184,7 +6199,6 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     def test_mm_local_reduce_feeds_main_through_scaled_source(self, form):
         # A 2-point Hadamard per column pair: y0 = (x0 + x1) / sqrt(2) and
         # y1 = (x0 - x1) / sqrt(2) = (r - 2 * x1) / sqrt(2), with r the pair sum.
-        # The grouped source meets the reduced value only after a capture scale.
         m, n, k = 256, 256, 64
         odd = (torch.arange(n, device="cuda") % 2).float()[None, :]
         scale = 2**-0.5
@@ -6239,7 +6253,10 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
 
         a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
         b = torch.randn(k, n, device="cuda", dtype=torch.bfloat16)
-        actual = torch.compile(fn, backend="inductor", fullgraph=True)(a, b)
+        actual, (code,) = run_and_get_code(
+            torch.compile(fn, backend="inductor", fullgraph=True), a, b
+        )
+        self.assertPhysicalFeedMainCode(code, group)
         self.assertMatchesLowPrecisionEager(
             actual, epilogue_fn(a @ b), epilogue_fn(a.double() @ b.double()), k
         )
@@ -10139,7 +10156,6 @@ class TestFlexGemmBatchedCaptureDevice(FlexGemmTestCase):
                 (a.double() @ weight.double().t()) * gate.double() + residual.double(),
                 self.K,
             )
-        # One dynamic-batch graph serves both batch sizes.
         self.assertEqual(counter.frame_count, 1)
 
     def test_bmm_capture_terminal_dtype_view(self, device):
@@ -10182,7 +10198,7 @@ class TestFlexGemmPackedSelectDevice(FlexGemmTestCase):
     B, M, K, N = 3, 200, 64, 272
     # name: (batched, gate shape, epilogue, uses packed select)
     CASES = {
-        "bmm_row_gate": (
+        "bmm_col_gate": (
             True,
             (B, M, 1),
             lambda acc, gate: torch.where(gate, acc, -1024.0),
@@ -10194,9 +10210,9 @@ class TestFlexGemmPackedSelectDevice(FlexGemmTestCase):
             lambda acc, gate: torch.where(gate, acc, float("nan")),
             True,
         ),
-        "col_gate_signed_zero": (
+        "tile_gate_signed_zero": (
             False,
-            (M, 1),
+            (M, N),
             lambda acc, gate: torch.where(gate, acc.float(), -0.0).to(torch.bfloat16),
             True,
         ),
@@ -10278,10 +10294,10 @@ class TestFlexGemmPackedSelectDevice(FlexGemmTestCase):
         for result, reference in zip(actual, expected, strict=True):
             reference = reference.to(result.dtype)
             self.assertEqual(result, reference, atol=0, rtol=0)
-            if case == "col_gate_signed_zero":
+            if case == "tile_gate_signed_zero":
                 self.assertEqual(result.view(torch.int16), reference.view(torch.int16))
         self.assertFlexGemmGeneratedCode(code)
-        self.assertEqual("packed_bf16_select(" in code, packed)
+        self.assertEqual("flex_gemm_packed_bf16_select(" in code, packed)
 
 
 instantiate_device_type_tests(
@@ -10337,36 +10353,35 @@ class TestFlexGemmSm90GroupedMainDevice(FlexGemmTestCase):
         )
         self.assertIn("flex_gemm_epilogue(", code)
 
-    def test_paired_output_rejects_fp32_output(self):
-        def epilogue_fn(acc):
-            lanes = acc.float().view(acc.shape[0], -1, 2)
-            return lanes[..., 0] * lanes[..., 1]
-
-        def fn(a, b):
-            return flex_gemm(
-                torch.mm, (a, b), epilogue_fn, kernel_options={"backend": "QUACK"}
-            )
-
-        a, b = self.makeTensor(128, 64), self.makeTensor(64, 256)
-        with self.assertRaisesRegex(Exception, "SM90 must be 16-bit"):
-            torch.compile(fn, fullgraph=True)(a, b)
-
     @recover_orig_fp32_precision
     @parametrize(
         "case",
         (
-            ("tf32_operands", torch.float32, 256, r"TF32\) GEMMs are not supported"),
-            ("paired_small_n", torch.bfloat16, 96, "need GEMM N >= 128"),
+            (
+                "tf32_operands",
+                torch.float32,
+                torch.bfloat16,
+                256,
+                r"TF32\) GEMMs are not supported",
+            ),
+            (
+                "paired_small_n",
+                torch.bfloat16,
+                torch.bfloat16,
+                96,
+                "need GEMM N >= 128",
+            ),
+            ("fp32_output", torch.bfloat16, torch.float32, 256, "SM90 must be 16-bit"),
         ),
         name_fn=lambda case: case[0],
     )
     def test_rejects_unsupported_sm90_forms(self, case):
-        _, dtype, n, error = case
+        _, dtype, out_dtype, n, error = case
         torch.set_float32_matmul_precision("high")
 
         def epilogue_fn(acc):
-            lanes = acc.view(acc.shape[0], -1, 2)
-            return (lanes[..., 0] * lanes[..., 1]).to(torch.bfloat16)
+            lanes = acc.float().view(acc.shape[0], -1, 2)
+            return (lanes[..., 0] * lanes[..., 1]).to(out_dtype)
 
         def fn(a, b):
             return flex_gemm(
@@ -10401,7 +10416,7 @@ class TestFlexGemmSm90GroupedMainDevice(FlexGemmTestCase):
         "case",
         (
             # (name, axis, group, feeds_main, stores, tile_m, tile_n, pingpong)
-            ("m_feed_8", 0, 8, True, False, 128, 128, True),
+            ("m_feed_8", 0, 8, True, True, 128, 128, True),
             ("m_store_16", 0, 16, False, True, 128, 128, True),
             # Warp stitch inside a 64-row pingpong / 128-row cooperative subtile.
             ("m_store_64_pingpong", 0, 64, False, True, 128, 128, True),
@@ -10440,6 +10455,33 @@ class TestFlexGemmSm90GroupedMainDevice(FlexGemmTestCase):
         low = outputs(epilogue_fn(a @ b))
         high = outputs(epilogue_fn(a.double() @ b.double()))
         for out, lo, hi in zip(outputs(actual), low, high, strict=True):
+            self.assertMatchesLowPrecisionEager(out, lo, hi, k)
+        self.assertIn("flex_gemm_epilogue(", code)
+
+    def test_grouped_reduce_logsumexp_n_matches_reference(self):
+        # Exercises GroupedLocalReduceWithFinalizeArg's column-lane butterfly on SM90.
+        m, k, n, group = 256, 128, 512, 16
+        a, b = self.makeTensor(m, k), self.makeTensor(k, n)
+
+        def epilogue_fn(acc):
+            x = acc.float().view(m, n // group, group)
+            return acc, torch.logsumexp(x, dim=-1)
+
+        def fn(a, b):
+            return flex_gemm(
+                torch.mm,
+                (a, b),
+                epilogue_fn,
+                kernel_options={
+                    "backend": "QUACK",
+                    "config": {"tile_m": 128, "tile_n": 128, "pingpong": True},
+                },
+            )
+
+        actual, (code,) = run_and_get_code(torch.compile(fn, fullgraph=True), a, b)
+        low = epilogue_fn(a @ b)
+        high = epilogue_fn(a.double() @ b.double())
+        for out, lo, hi in zip(actual, low, high, strict=True):
             self.assertMatchesLowPrecisionEager(out, lo, hi, k)
         self.assertIn("flex_gemm_epilogue(", code)
 
@@ -11200,7 +11242,7 @@ class TestFlexGemmExplicitConfigDevice(FlexGemmTestCase):
             ("swapped", dict(swap_ab=True), "a", True),
             ("partial", None, "", False),
             ("k_major_b", {}, "b", False),
-            # Each CTA would hold 80 of B's N columns, 2.5 K-major TF32 atoms.
+            # Each CTA holds 80 of B's N columns (cta_n * 32 = 2560, not % 1024).
             ("k_major_b_partial_atom", dict(tile_n=160), "b", True),
             ("swapped_k_major_partial_atom", dict(tile_n=160, swap_ab=True), "", True),
             ("k_major_b_whole_atoms", dict(tile_n=128), "b", False),
