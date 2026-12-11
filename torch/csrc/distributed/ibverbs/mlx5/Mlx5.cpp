@@ -97,7 +97,7 @@ bool isSupported(Context& ctx) {
 }
 
 ExportedQueue::ExportedQueue(
-    std::shared_ptr<QueuePair> qp,
+    c10::intrusive_ptr<QueuePair> qp,
     const QueueInfo& info)
     : qp_(std::move(qp)), info_(info) {}
 
@@ -124,8 +124,8 @@ const QueueInfo& ExportedQueue::info() {
   return info_;
 }
 
-std::shared_ptr<ExportedQueue> exportQueue(
-    const std::shared_ptr<QueuePair>& qp) {
+c10::intrusive_ptr<ExportedQueue> exportQueue(
+    const c10::intrusive_ptr<QueuePair>& qp) {
   TORCH_CHECK_VALUE(qp != nullptr, "export_queue needs a queue pair");
   if (!isAvailable()) {
     throw IbVerbsError(
@@ -192,7 +192,7 @@ std::shared_ptr<ExportedQueue> exportQueue(
         cqInfo(dvRecv)};
   });
   try {
-    return std::make_shared<ExportedQueue>(qp, info);
+    return c10::make_intrusive<ExportedQueue>(qp, info);
   } catch (...) {
     qp->releaseDataPath();
     throw;
