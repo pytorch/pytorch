@@ -12355,8 +12355,37 @@ class GraphModule(torch.nn.Module):
             out = torch._higher_order_ops.while_loop(
                 lambda i, h: i < 2, lambda i, h: (i + 1, h @ W), (torch.tensor(0), h)
             )[1]
+        # A separate block: autocast caches W's bf16 cast, which the while_loop
+        # forward made without autograd.
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            out_exp = h
+            for _ in range(2):
+                out_exp = out_exp @ W
         (grad,) = torch.autograd.grad(out.float().sum(), (W,))
-        self.assertEqual(grad.shape, W.shape)
+        (grad_exp,) = torch.autograd.grad(out_exp.float().sum(), (W,))
+        self.assertEqual(grad, grad_exp, atol=1e-2, rtol=1e-2)
+
+    def test_while_loop_autograd_backward_outside_debug_mode(self):
+        # The forward ran under a dispatch mode that lets the HOP through; its
+        # Python key must not be forced on in backward, where the mode is gone.
+        from torch.utils._debug_mode import DebugMode
+
+        W = torch.randn(4, 4, requires_grad=True)
+        h = torch.randn(2, 4)
+
+        def body_fn(i, h):
+            return i + 1, h @ W + torch.ones(4)
+
+        with DebugMode():
+            out = torch._higher_order_ops.while_loop(
+                lambda i, h: i < 2, body_fn, (torch.tensor(0), h)
+            )[1]
+        out_exp = h
+        for _ in range(2):
+            out_exp = body_fn(0, out_exp)[1]
+        (grad,) = torch.autograd.grad(out.sum(), (W,))
+        (grad_exp,) = torch.autograd.grad(out_exp.sum(), (W,))
+        self.assertEqual(grad, grad_exp)
 
     @torch._dynamo.config.patch(capture_scalar_outputs=True)
     def test_while_loop_autograd_simple(self):

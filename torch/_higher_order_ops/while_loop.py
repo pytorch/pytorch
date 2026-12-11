@@ -884,7 +884,13 @@ class WhileLoopAutogradOp(torch.autograd.Function):
         # through the replay. Find those carries as a fixpoint over one body step,
         # so carries that never reach anything with grad keep requires_grad=False.
         # The probe runs with the forward's dispatch keys (e.g. autocast), and only
-        # while some differentiable carry still lacks grad.
+        # while some differentiable carry still lacks grad. The Python and Fake keys
+        # are left out: the forward's modes are gone by backward, so the probe runs
+        # the body eagerly, as invoke_leaf_function's forward does.
+        probe_keys = ctx._fw_include_key_set
+        for key in (DispatchKey.PythonDispatcher, DispatchKey.Python, DispatchKey.Fake):
+            if probe_keys.has(key):
+                probe_keys = probe_keys.remove(key)
         carry_needs_grad = [carry.requires_grad for carry in ctx.carries]
         while any(
             differentiable and not needs_grad
@@ -897,9 +903,7 @@ class WhileLoopAutogradOp(torch.autograd.Function):
                 for carry, needs_grad in zip(ctx.carries, carry_needs_grad)
             ]
             with (
-                torch._C._ForceDispatchKeyGuard(
-                    ctx._fw_include_key_set, ctx._fw_exclude_key_set
-                ),
+                torch._C._ForceDispatchKeyGuard(probe_keys, ctx._fw_exclude_key_set),
                 torch.enable_grad(),
             ):
                 outs = ctx.fw_body_fn(*probe, *ctx.additional_inputs)
