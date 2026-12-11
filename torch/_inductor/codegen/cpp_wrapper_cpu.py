@@ -3980,6 +3980,16 @@ if (!custom_op_wrapper) {
                     )
                     return f"torch::stable::detail::from({var_name})"
 
+                if isinstance(arg_type, torch.DeviceObjType):
+                    # codegen_device spells a device as the c-shim's "type, index" pair.
+                    device_type, device_index = codegen_arg.split(", ")
+                    var_name = f"tmp_var_{next(tmp_var_number)}"
+                    dispatch_lines.writeline(
+                        f"torch::stable::Device {var_name}(torch::stable::detail::to<torch::headeronly::DeviceType>("
+                        f"torch::stable::detail::from({device_type})), {device_index});"
+                    )
+                    return f"torch::stable::detail::from({var_name})"
+
                 raii_var = self.create_tmp_raii_handle_var_if_needed(
                     codegen_arg, dispatch_lines
                 )
