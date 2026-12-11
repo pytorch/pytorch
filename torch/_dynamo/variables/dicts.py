@@ -22,10 +22,11 @@ import enum
 import functools
 import gc
 import inspect
+import itertools
 import sys
 import types
 import weakref
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from typing import Any, cast, NoReturn, TYPE_CHECKING, TypeGuard, Union
 
 import torch
@@ -122,6 +123,7 @@ from .object_protocol import (
     pydict_check,
     pysequence_contains,
     repr_guard,
+    vt_identity_compare,
 )
 
 
@@ -315,6 +317,11 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         | dict[HashableTracker, VariableTracker],
         *,
         key_deletions: int = 0,
+        storage_edits: Iterable[
+            tuple[str, VariableTracker | None, VariableTracker | None]
+        ]
+        | None = None,
+        has_reordered_keys: bool = False,
         **kwargs: Any,
     ) -> None:
         # .clone() pass these arguments in kwargs but they're recreated a few
@@ -392,7 +399,17 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
             not is_from_local_source(self.source) if self.source else True
         )
         self.original_items = {key.vt: value for key, value in dict.items(self.items)}
+        # Reinserting deleted keys still invalidates existing OrderedDict iterators.
         self.key_deletions = key_deletions
+        self.storage_edits = (
+            list(storage_edits or ())
+            if self.source
+            and (
+                type(self) is ConstDictVariable or isinstance(self, OrderedDictVariable)
+            )
+            else None
+        )
+        self.has_reordered_keys = has_reordered_keys
         # Re-entrancy guard for is_python_constant against self-referential
         # dicts. Both forms re-enter this same instance's is_python_constant, so
         # a per-instance flag suffices.
@@ -499,11 +516,30 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         return hashed
 
     def _store_item(self, key: HashableTracker, value: VariableTracker) -> None:
+        previous_size = len(self.items) if self.storage_edits is not None else 0
         store_item(self.items, key, value)
+        if self.storage_edits is not None:
+            if type(self) is ConstDictVariable:
+                self.storage_edits.append(("set", key.vt, value))
+            elif len(self.items) != previous_size:
+                self.storage_edits.append(("insert", key.vt, None))
 
     def _update_items(self, items: dict[HashableTracker, VariableTracker]) -> None:
+        if type(self) is ConstDictVariable and items is self.items:
+            return
         if guard_key_collisions(self.items, items) is None:
+            previous_size = len(self.items)
             self.items.update(items)
+            if self.storage_edits is not None:
+                if type(self) is ConstDictVariable:
+                    self.storage_edits.extend(
+                        ("set", key.vt, value) for key, value in items.items()
+                    )
+                elif added := len(self.items) - previous_size:
+                    last_keys = itertools.islice(reversed(dict.keys(self.items)), added)
+                    self.storage_edits.extend(
+                        ("insert", key.vt, None) for key in reversed(list(last_keys))
+                    )
         else:
             for key, value in items.items():
                 self._store_item(key, value)
@@ -818,7 +854,33 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
             self.install_dict_keys_match_guard(recompile_hint=recompile_hint)
             tx.output.guard_on_key_order.add(self.source)
 
-    def check_base_dict_mutation(self, name: str) -> None:
+    def check_base_dict_mutation(
+        self,
+        tx: "InstructionTranslatorBase",
+        name: str,
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> None:
+        if (
+            name == "__setitem__"
+            and type(self) is OrderedDictVariable
+            and len(args) == 2
+            and not kwargs
+            and _is_atomic_dict_value(args[0])
+            and _is_atomic_dict_value(args[1])
+            and all(_is_atomic_dict_value(k.vt) for k in self.items)
+            and (old := self.items.get(self._hashable_key(args[0]))) is not None
+            and _is_atomic_dict_value(old)
+        ):
+            # Replacement adds no link. Guard both values against finalizers during
+            # deferred writeback, and reject malformed inputs with unlinked keys.
+            for value in (old, args[1]):
+                if value.source and not is_constant_source(value.source):
+                    install_guard(value.source.make_guard(GuardBuilder.TYPE_MATCH))
+            self.install_dict_order_guard(tx)
+            if self.source and config.replay_side_effects:
+                tx.output.side_effects.track_raw_ordered_write(tx, self)
+            return
         if (
             name in ("__init__", "__ior__", "__setitem__", "__delitem__")
             or name in ("clear", "pop", "popitem", "setdefault", "update")
@@ -1156,6 +1218,18 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         # Key guarding - Nothing to do.
         return value
 
+    def _ordered_deletion_key(self, key: HashableTracker) -> VariableTracker | None:
+        if type(self) is not OrderedDictVariable or self.source is None:
+            return None
+        if not _is_atomic_dict_value(key.vt):
+            return None
+        # Replaying a collision with a custom key could repeat its traced equality.
+        key_hash = hash(key)
+        for stored in dict.__iter__(self.items):
+            if hash(stored) == key_hash and not _is_atomic_dict_value(stored.vt):
+                return None
+        return key.vt
+
     def dict_pop(
         self,
         tx: "InstructionTranslatorBase",
@@ -1191,6 +1265,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
             key = self._lookup_key(tx, args[0], site_orig=site_orig)
         # A __dict__ deletion marker is already absent; do not record another
         # attribute mutation (which may be forbidden inside a HOP).
+        ordered_deletion = self._ordered_deletion_key(key)
         is_proxy = isinstance(self.items, SideEffectsProxyDict)
         if is_proxy:
             value = self.items.get(key)
@@ -1230,7 +1305,9 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
             return args[1]
         self.should_reconstruct_all = True
         self.key_deletions += 1
-        tx.output.side_effects.mutation(self)
+        tx.output.side_effects.mutation(self, ordered_deletion=ordered_deletion)
+        if self.storage_edits is not None:
+            self.storage_edits.append(("delete", key.vt, None))
         if is_proxy:
             del self.items[key]
             invalidate_key_summary(self.items)
@@ -1254,7 +1331,17 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                     "popitem(): dictionary is empty",
                 ],
             )
+        if isinstance(self, OrderedDictVariable):
+            unimplemented(
+                gb_type="dict.popitem on OrderedDict",
+                context=self.python_type().__name__,
+                explanation="dict.popitem removes storage without updating OrderedDict links.",
+                hints=["Use OrderedDict.popitem to keep its linked order consistent."],
+                skip_frame=True,
+            )
         k, v = self.items.popitem()
+        if self.storage_edits is not None:
+            self.storage_edits.append(("popitem", None, None))
         invalidate_key_summary(self.items)
         self.should_reconstruct_all = True
         self.key_deletions += 1
@@ -1270,6 +1357,8 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         self.should_reconstruct_all = True
         self.key_deletions += bool(self.items)
         tx.output.side_effects.mutation(self)
+        if self.storage_edits is not None:
+            self.storage_edits.append(("clear", None, None))
         self.items.clear()
         invalidate_key_summary(self.items)
         return ConstantVariable.create(None)
@@ -1563,7 +1652,12 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
             hkey = self._lookup_key(
                 tx, key, site_orig=site_orig, for_insertion=value is not None
             )
-        tx.output.side_effects.mutation(self)
+        effects = tx.output.side_effects
+        ordered_deletion = self._ordered_deletion_key(hkey) if value is None else None
+        if ordered_deletion is None:
+            effects.mutation(self)
+        elif self not in effects.ignore_mutation_on_these_variables:
+            effects.check_allowed_side_effect(self)
         if value is None:
             if isinstance(self.items, SideEffectsProxyDict) and hkey not in self.items:
                 raise_observed_exception(KeyError, tx, args=[key])
@@ -1572,6 +1666,10 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                 invalidate_key_summary(self.items)
             except KeyError:
                 raise_observed_exception(KeyError, tx, args=[key])
+            if ordered_deletion is not None:
+                effects.mutation(self, ordered_deletion=ordered_deletion)
+            if self.storage_edits is not None:
+                self.storage_edits.append(("delete", key, None))
             self.should_reconstruct_all = True
             self.key_deletions += 1
         else:
@@ -1955,35 +2053,83 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
             + [*graph_break_hints.SUPPORTABLE],
         )
 
+    @staticmethod
+    def check_replay_keys(
+        tx: "InstructionTranslatorBase", keys: Iterable[VariableTracker]
+    ) -> None:
+        if any(
+            not _is_atomic_dict_value(key) and _key_has_user_hash_or_eq(tx, key)
+            for key in keys
+        ):
+            unimplemented(
+                gb_type="OrderedDict mutation with user-defined hash or equality",
+                context="OrderedDict mutation replay",
+                explanation="Dynamo cannot replay these OrderedDict edits without repeating user hash or equality callbacks.",
+                hints=["Construct the OrderedDict inside the compiled function."],
+                skip_frame=True,
+            )
+
     def move_to_end(
         self: "OrderedDictVariable",
         tx: "InstructionTranslatorBase",
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        if not self.items and len(args) == 1 and not kwargs:
-            # A missing key in an empty OrderedDict never mutates its linked order.
-            self.install_dict_keys_match_guard()
-            raise_observed_exception(KeyError, tx, args=[args[0]])
-        if self.source:
-            unimplemented(
-                gb_type="Input OrderedDict linked-order mutation",
-                context="OrderedDict.move_to_end",
-                explanation="Dynamo does not yet replay linked order for input OrderedDicts.",
-                hints=[],
-            )
+        if kwargs or len(args) not in (1, 2):
+            # Let the native parser check the call before hashing the key or converting last.
+            try:
+                collections.OrderedDict.fromkeys((True,)).move_to_end(
+                    *[True] * len(args), **dict.fromkeys(kwargs, True)
+                )
+            except TypeError as exc:
+                raise_type_error(tx, str(exc))
+        key_arg = args[0] if args else kwargs["key"]
         self.install_dict_keys_match_guard()
+        # The endpoint identity shortcut also depends on the input's key order.
+        # Hook IDs cannot be exempted: a changed ID can turn a no-op into KeyError.
+        if self.source:
+            tx.output.guard_on_key_order.add(self.source)
+            install_guard(self.make_guard(GuardBuilder.ORDERED_DICT_KEYS_MATCH))
+        last_arg = kwargs.get(
+            "last", args[1] if len(args) == 2 else ConstantVariable.create(True)
+        )
+        last = _resolve_last_flag(tx, last_arg)
+        if self.source:
+            # Include keys inserted before the move or by last.__bool__.
+            self.check_replay_keys(
+                tx,
+                (
+                    *self.original_items,
+                    *(key.vt for key in dict.__iter__(self.items)),
+                    key_arg,
+                ),
+            )
+
+        if not self.items:
+            raise_observed_exception(KeyError, tx, args=[key_arg])
+
+        _guard_nan_key(key_arg)
+        endpoint = next(
+            HashableTracker.iter_keys_by_identity(
+                reversed(self.items) if last else self.items
+            )
+        )
+        same_key = vt_identity_compare(key_arg, endpoint.vt)
+        if same_key is not None and same_key.as_python_constant():
+            return ConstantVariable.create(None)
+        key = HashableTracker(key_arg)
+        guard_key_collisions(self.items, (key,))
+        if key not in self.items:
+            raise_observed_exception(KeyError, tx, args=[key_arg])
         tx.output.side_effects.mutation(self)
-        if args[0] not in self:
-            raise_observed_exception(KeyError, tx)
-
-        last = True
-        if len(args) == 2:
-            last = _resolve_last_flag(tx, args[1])
-        if "last" in kwargs:
-            last = _resolve_last_flag(tx, kwargs["last"])
-
-        self.items.move_to_end(self._hashable_key(args[0]), last=last)
+        self.items.move_to_end(key, last=last)
+        # Later moves can restore the order without restoring valid iterators.
+        self.has_reordered_keys = self.has_reordered_keys or endpoint is not next(
+            HashableTracker.iter_keys_by_identity(
+                reversed(self.items) if last else self.items
+            )
+        )
+        self.should_reconstruct_all = True
         return ConstantVariable.create(None)
 
     def popitem(
@@ -1992,19 +2138,23 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
+        if len(args) + len(kwargs) > 1 or (kwargs and "last" not in kwargs):
+            # Run the native argument parser without inspecting any symbolic values.
+            try:
+                collections.OrderedDict().popitem(
+                    *[True] * len(args), **dict.fromkeys(kwargs, True)
+                )
+            except TypeError as exc:
+                raise_type_error(tx, str(exc))
+        last_arg = args[0] if args else kwargs.get("last")
+        last = last_arg is None or _resolve_last_flag(tx, last_arg)
         self.install_dict_order_guard(tx)
         if not self.items:
-            raise_observed_exception(
-                KeyError, tx, args=["popitem(): dictionary is empty"]
-            )
-
-        last = True
-        if len(args) == 1:
-            last = _resolve_last_flag(tx, args[0])
-        if "last" in kwargs:
-            last = _resolve_last_flag(tx, kwargs["last"])
+            raise_observed_exception(KeyError, tx, args=["dictionary is empty"])
 
         k, v = self.items.popitem(last=last)
+        if self.storage_edits is not None:
+            self.storage_edits.append(("delete", k.vt, None))
         invalidate_key_summary(self.items)
         self.should_reconstruct_all = True
         self.key_deletions += 1

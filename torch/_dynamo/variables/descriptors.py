@@ -282,7 +282,7 @@ class WrapperDescriptorVariable(DescriptorVariable):
             if isinstance(obj, BoundBuiltinMethodVariable):
                 return self.owner.call_method(tx, name, args, kwargs)
         if objclass is dict and isinstance(obj, variables.ConstDictVariable):
-            obj.check_base_dict_mutation(name)
+            obj.check_base_dict_mutation(tx, name, rest, kwargs)
         # The VT class modeling objclass, e.g. ConstDictVariable for
         # dict.__eq__ on an OrderedDict: its impl, not the subclass VT's.
         vt_cls = _vt_cls_modeling(obj, objclass)
@@ -449,7 +449,11 @@ class MethodWrapperVariable(VariableTracker):  # noqa: RVT001
         desc = self.descriptor
         obj, name = self.obj, desc.__name__
         if desc.__objclass__ is dict and isinstance(obj, variables.ConstDictVariable):
-            obj.check_base_dict_mutation(name)
+            obj.check_base_dict_mutation(tx, name, args, kwargs)
+            if self.descriptor is dict.__setitem__ and isinstance(
+                obj, variables.OrderedDictVariable
+            ):
+                return obj.mp_ass_subscript_impl(tx, args[0], args[1])
         if inspect.getattr_static(obj.python_type(), name) is not desc:
             return super().call_function(tx, args, kwargs)
         sd = self.obj.lookup_slotdefs(self.descriptor.__name__)
@@ -574,7 +578,7 @@ class MethodDescriptorVariable(DescriptorVariable):
         _check_descriptor_obj_type(tx, self.descriptor, obj)
         obj = obj.realize()
         if objclass is dict and isinstance(obj, variables.ConstDictVariable):
-            obj.check_base_dict_mutation(name)
+            obj.check_base_dict_mutation(tx, name, rest, kwargs)
         if isinstance(obj, variables.ConstDictVariable):
             if obj.is_view_descriptor(self.descriptor):
                 return obj.call_method_descriptor(tx, self.descriptor, rest, kwargs)
