@@ -2594,9 +2594,27 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
         "case",
         (
             # QuACK reads tiles per batch; a batch-shared tile is not a bmm capture.
-            ("shared_tile", torch.bmm, lambda acc, t: acc * t, (4, 5), "must match"),
-            ("aux", torch.bmm, lambda acc, t: (acc * t, acc + 1), (2, 1, 5), "aux"),
-            ("baddbmm", torch.baddbmm, lambda acc, t: acc * t, (2, 1, 5), "aten.mm"),
+            (
+                "shared_tile",
+                torch.bmm,
+                lambda acc, t: acc * t,
+                (4, 5),
+                "captured tensor epilogue args must match",
+            ),
+            (
+                "aux",
+                torch.bmm,
+                lambda acc, t: (acc * t, acc + 1),
+                (2, 1, 5),
+                "generic aux tuple epilogues currently support only",
+            ),
+            (
+                "baddbmm",
+                torch.baddbmm,
+                lambda acc, t: acc * t,
+                (2, 1, 5),
+                "captured tensor reads currently support only aten.mm, aten.bmm",
+            ),
             # An expanded [B, M, 2N] main output would read the row in the wrong domain.
             (
                 "output_transform",
@@ -2666,25 +2684,40 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
                 "flattened_acc",
                 (8, 1),
                 lambda acc, c: (acc.view(8, 64) * c).view(8, 8, 8),
-                "return GEMM-derived views directly",
+                "only a terminal same-width dtype view",
+            ),
+            # Non-bmm epilogues also drop non-terminal dtype views and axis flips.
+            (
+                "mm_axis_flip",
+                (1, 8),
+                lambda acc, c: acc * c.view(8, 1),
+                "reshape or reinterpret captures",
+            ),
+            (
+                "mm_nonterminal_dtype_view",
+                (1, 8),
+                lambda acc, c: acc.view(torch.int32).float() + c,
+                "only a terminal same-width dtype view",
             ),
         ),
         name_fn=lambda case: case[0],
     )
     def test_bmm_capture_rejects_axis_changing_views(self, case):
-        _, shape, epilogue, fix = case
-        a, b = torch.randn(8, 8, 8), torch.randn(8, 8, 8)
+        name, shape, epilogue, fix = case
+        gemm = torch.mm if name.startswith("mm_") else torch.bmm
+        gemm_shape = (8, 8) if gemm is torch.mm else (8, 8, 8)
+        a, b = torch.randn(gemm_shape), torch.randn(gemm_shape)
 
         def fn(a, b, capture):
             return flex_gemm(
-                torch.bmm,
+                gemm,
                 (a, b),
                 lambda acc: epilogue(acc, capture),
                 kernel_options={"backend": "QUACK"},
             )
 
         with self.assertRaisesRegex(
-            InductorError, f"preserve batch, row, and column.*{fix}"
+            InductorError, f"preserve broadcast axes and dtype.*{fix}"
         ):
             torch.compile(fn, fullgraph=True)(a, b, torch.randn(shape))
 
