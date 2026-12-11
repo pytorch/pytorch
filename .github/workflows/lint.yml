@@ -355,8 +355,11 @@ jobs:
 
   greenlight-config-check:
     name: greenlight-config-check
+    needs: get-label-type
     if: github.repository_owner == 'pytorch' && github.event_name == 'pull_request'
-    runs-on: ubuntu-24.04
+    runs-on: "${{ needs.get-label-type.outputs.label-type }}l-x86iavx512-2-4"
+    container:
+      image: ghcr.io/actions/actions-runner:latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
