@@ -1,0 +1,27 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * All rights reserved.
+ *
+ * This source code is licensed under the BSD-style license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+// Minimal Perfetto TrackEvent stub — exists only so
+// `kineto_track_event.proto` can declare its `extend
+// perfetto.protos.TrackEvent { ... }` extension without dragging in
+// the full upstream `track_event.proto` (and its transitive dep
+// graph). At trace time the runtime only needs to know that field
+// 3092 on `perfetto.protos.TrackEvent` carries a `KinetoActivity`
+// payload — the rest of TrackEvent's body is irrelevant to our
+// extension descriptor.
+
+syntax = "proto2";
+package perfetto.protos;
+
+message TrackEvent {
+  // Field range reserved by upstream Perfetto for "extension fields".
+  // Documented at protos/perfetto/trace/track_event/track_event.proto;
+  // we only consume one slot (3092) via kineto_track_event.proto's
+  // extend block.
+  extensions 3000 to 3099;
+}

@@ -1378,18 +1378,15 @@ target_include_directories(torch_cpu PRIVATE
 # already on torch_cpu's include path above, so it needs no gating.)
 if(CUPTI_STUBS_GENERATED)
   target_compile_definitions(torch_cpu PRIVATE TORCH_CUPTI_PFTRACE)
-  # Perfetto SDK amalgamation: Cuspy's native .pftrace encoder
-  # (cuspy_pftrace.cpp) builds traces via protozero. perfetto.cc is one
-  # self-contained TU; --gc-sections drops the unused tracing SDK so only the
-  # protozero runtime (~15KB) survives in the final binary. Warnings are
-  # suppressed for the vendored source (torch_cpu builds with -Werror).
-  target_include_directories(torch_cpu PRIVATE
-    ${TORCH_ROOT}/third_party/perfetto/sdk)
-  target_sources(torch_cpu PRIVATE
-    ${TORCH_ROOT}/third_party/perfetto/sdk/perfetto.cc)
-  set_source_files_properties(
-    ${TORCH_ROOT}/third_party/perfetto/sdk/perfetto.cc
-    PROPERTIES COMPILE_OPTIONS -w)
+  # Perfetto SDK amalgamation: shared with libkineto via the single
+  # `perfetto_sdk` target so perfetto.cc is compiled once and linked without
+  # duplicate symbols.
+  if(NOT TARGET perfetto_sdk)
+    add_subdirectory(
+      ${TORCH_ROOT}/third_party/perfetto
+      ${CMAKE_BINARY_DIR}/third_party/perfetto)
+  endif()
+  target_link_libraries(torch_cpu PRIVATE $<BUILD_INTERFACE:perfetto_sdk>)
 endif()
 
 # Kineto installs its own public headers to include/kineto.
