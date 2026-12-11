@@ -54,6 +54,8 @@ from . import config, inductor_prims
 from .utils import (
     is_bf16x9_matmul,
     is_gpu,
+    is_strict_cuda_triton,
+    is_strict_float_dtype,
     needs_fallback_due_to_atomic_add_limitations,
     use_scatter_fallback,
 )
@@ -448,18 +450,109 @@ def sym_constrain_range_for_size(
     return
 
 
-@register_decomposition([aten.clamp])
 @pw_cast_for_opmath_non_tensor_args
-def clamp(
+def _clamp_opmath(
     x: torch.Tensor,
-    min: torch.types.Number | None = None,
-    max: torch.types.Number | None = None,
+    min: torch.Tensor | torch.types.Number | None = None,
+    max: torch.Tensor | torch.types.Number | None = None,
 ) -> torch.Tensor:
     if min is not None:
         x = x.clamp_min(min)
     if max is not None:
         x = x.clamp_max(max)
     return x
+
+
+@register_decomposition(aten.clamp.Tensor)
+def clamp_tensor(
+    x: torch.Tensor, min: torch.Tensor | None = None, max: torch.Tensor | None = None
+) -> torch.Tensor:
+    if not is_strict_cuda_triton(x.device):
+        return _clamp_opmath(x, min, max)
+
+    if min is None:
+        return torch.minimum(x, max) if max is not None else x
+    if max is None:
+        return torch.maximum(x, min)
+
+    _, dtype = elementwise_dtypes(
+        x,
+        min,
+        max,
+        type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
+    )
+    if not is_strict_float_dtype(dtype):
+        return _clamp_opmath(x, min, max)
+
+    # Keep the current operand on ties and select its storage bits to preserve NaNs.
+    x, min, max = x.to(dtype), min.to(dtype), max.to(dtype)
+    bits = {2: torch.int16, 4: torch.int32, 8: torch.int64}[dtype.itemsize]
+    result_bits = torch.where((x >= min) | torch.isnan(x), x.view(bits), min.view(bits))
+    result = result_bits.view(dtype)
+    return torch.where(
+        (result <= max) | torch.isnan(result), result_bits, max.view(bits)
+    ).view(dtype)
+
+
+@register_decomposition(aten.clamp.default)
+def clamp(x, min=None, max=None):
+    if not (is_strict_cuda_triton(x.device) and is_strict_float_dtype(x.dtype)):
+        return _clamp_opmath(x, min, max)
+
+    # Compare scalar bounds in opmath precision without narrowing between bounds.
+    value = x.to(utils.get_computation_dtype(x.dtype))
+    lower = upper = None
+    if min is not None:
+        lower = torch.scalar_tensor(min, dtype=value.dtype, device=x.device)
+        value = torch.where(value < lower, lower, value)
+    if max is not None:
+        upper = torch.scalar_tensor(max, dtype=value.dtype, device=x.device)
+        value = torch.where(value > upper, upper, value)
+
+    # Preserve NaN bits from the input tensor across the opmath cast.
+    bits = {2: torch.int16, 4: torch.int32, 8: torch.int64}[x.dtype.itemsize]
+    result = torch.where(
+        torch.isnan(x), x.view(bits), value.to(x.dtype).view(bits)
+    ).view(x.dtype)
+
+    # A NaN scalar bound overrides the entire result, including input NaNs.
+    false = torch.zeros((), dtype=torch.bool, device=x.device)
+    lower_is_nan = torch.isnan(lower) if lower is not None else false
+    upper_is_nan = torch.isnan(upper) if upper is not None else false
+    nan_result = torch.full_like(x, float("nan"))
+    return torch.where(lower_is_nan | upper_is_nan, nan_result, result)
+
+
+@register_decomposition(aten.clamp_min.default)
+def clamp_min_scalar(x, min):
+    if not (is_strict_cuda_triton(x.device) and is_strict_float_dtype(x.dtype)):
+        return NotImplemented
+    if isinstance(min, float) and math.isnan(min):
+        return torch.full_like(x, min)
+    return clamp(x, min=min)
+
+
+@register_decomposition(aten.clamp_max.default)
+def clamp_max_scalar(x, max):
+    if not (is_strict_cuda_triton(x.device) and is_strict_float_dtype(x.dtype)):
+        return NotImplemented
+    if isinstance(max, float) and math.isnan(max):
+        return torch.full_like(x, max)
+    return clamp(x, max=max)
+
+
+@register_decomposition(aten.clamp_min.Tensor)
+def clamp_min_tensor(x, min):
+    if is_strict_cuda_triton(x.device):
+        return torch.maximum(x, min)
+    return NotImplemented
+
+
+@register_decomposition(aten.clamp_max.Tensor)
+def clamp_max_tensor(x, max):
+    if is_strict_cuda_triton(x.device):
+        return torch.minimum(x, max)
+    return NotImplemented
 
 
 # Inductor-specific SiLU decomposition for exact eager matching.
