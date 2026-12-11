@@ -920,6 +920,7 @@ class ViewAndMutationMeta:
                 x.shape == y.shape and x.dtype == y.dtype
                 for x, y in zip(self.traced_tangents, other.traced_tangents)
             )
+            and len(self.tokens) == len(other.tokens)
             and self.num_backward_tokens == other.num_backward_tokens
         )
 

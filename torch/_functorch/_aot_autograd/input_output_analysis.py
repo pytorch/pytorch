@@ -416,6 +416,7 @@ def create_synthetic_base_metadata(
             keep_input_mutations=m.keep_input_mutations,
             traced_tangents=traced_tangents,
             traced_tangents_descs=traced_tangents_descs,
+            tokens=m.tokens,
             # We are guaranteed not to get here, since synthetic_base codepaths are not supported today with subclass inputs.
             subclass_inp_meta=[],
             subclass_fw_graph_out_meta=[],
