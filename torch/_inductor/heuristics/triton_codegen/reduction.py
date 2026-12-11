@@ -364,6 +364,18 @@ class ReductionHeuristic(CodegenConfigHeuristics):
                 make_config(1, min(rnumel, 16384), num_warps=8),
             ]
 
+            # At large batch (x >= 1024 gives every SM several programs), 2-4 warps
+            # with R0_BLOCK=2048 trade per-row parallelism for higher occupancy. The
+            # x gate also bounds autotune cost; rnumel > 4096 ensures two larger
+            # R0_BLOCK configs already exist so deterministic selection stays unchanged.
+            if size_hints["x"] >= 1024 and rnumel > 4096:
+                scalar_acc_configs.extend(
+                    [
+                        make_config(1, 2048, num_warps=2),
+                        make_config(1, 2048, num_warps=4),
+                    ]
+                )
+
         configs: list[Config] = []
 
         if inductor_meta.get("add_persistent_rblock") and loads_and_red <= 8:
