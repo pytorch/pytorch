@@ -3603,6 +3603,7 @@ class BaseSchedulerNode:
                 # CommBufferLayout buffer must keep its P2P allocation.
                 # Do not allow in-place reuse into or from a P2P buffer.
                 or isinstance(buf_node.get_output_spec(), ir.CommBufferLayout)
+                or any(ir._get_layout_conj_neg(buf_node))
             ):
                 continue
 
@@ -3639,6 +3640,7 @@ class BaseSchedulerNode:
                         and remaining_uses[0].can_inplace
                         and remaining_uses[0].node is self
                         and input_buf.node is not None
+                        and not any(ir._get_layout_conj_neg(input_buf.node))
                         and not isinstance(
                             input_buf.node.get_output_spec(),
                             (
@@ -10259,7 +10261,12 @@ class Scheduler:
         keys: OrderedSet[Any] = OrderedSet()
         for rd in node.read_writes.reads:
             buf = self.name_to_buf.get(rd.name)
-            if buf is None or len(buf.users) != 1 or not buf.node.has_tensor_output():
+            if (
+                buf is None
+                or len(buf.users) != 1
+                or not buf.node.has_tensor_output()
+                or any(ir._get_layout_conj_neg(buf.node))
+            ):
                 continue
             key = cache.get(rd.name)
             if key is None:

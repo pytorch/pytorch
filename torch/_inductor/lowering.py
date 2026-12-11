@@ -1953,6 +1953,7 @@ def as_strided(
     )
     new_device = None
     new_dtype = None
+    orig_is_conj, orig_is_neg = ir._get_layout_conj_neg(x)
     if isinstance(x, TensorBox) and isinstance(x.data, ir.BaseView):
         # Note: Merging views
         # When we use as_strided, we can rewrite the size/stride/offset
@@ -1987,12 +1988,15 @@ def as_strided(
             # Unlike padding's masked negative indices, this rebase can access
             # storage before the incoming pointer, even inside a masked load.
             V.graph.inputs_with_negative_as_strided_offset.add(storage_data.get_name())
+    target_dtype = new_dtype or old_layout.dtype
     new_layout = ir.FixedLayout(
-        new_device if new_device else old_layout.device,
-        new_dtype if new_dtype else old_layout.dtype,
+        new_device or old_layout.device,
+        target_dtype,
         [sympy.expand(s) for s in size],
         [sympy.expand(s) for s in stride],
         sympy.expand(storage_offset),
+        is_conj=orig_is_conj and target_dtype.is_complex,
+        is_neg=orig_is_neg,
     )
     # aten.as_strided offsets are storage-relative, but a realized buffer holds only
     # what was allocated for it: whatever else the original tensor aliased is simply
@@ -3037,6 +3041,12 @@ def unsupported_input_tensor(t: torch.Tensor, node=None):
         _warn_complex_not_supported()
         return True
 
+    if t.is_neg() or t.is_conj():
+        # Inductor codegen reads raw storage without respecting lazy
+        # conjugate/negative bits (e.g. aten.clone lowers to a plain copy),
+        # so fall back to ATen for any op whose inputs or outputs carry them.
+        return True
+
     if t.is_meta:
         return True
 
@@ -3131,15 +3141,27 @@ def fallback_node_due_to_unsupported_type(node: torch.fx.Node, allow_cpu_inputs=
     ) or is_user_kernel_functional_hop(node.target):
         return False
 
-    # Custom fallback lowering
-    if node.target is aten.view_as_complex.default:
-        return False
-
     if node.op == "placeholder":
         return False
 
+    def has_conj_or_neg_input(n: torch.fx.Node) -> bool:
+        for arg in pytree.arg_tree_leaves(*n.args, **n.kwargs):
+            if not isinstance(arg, torch.fx.Node) or "val" not in arg.meta:
+                continue
+            for meta in pytree.tree_leaves(arg.meta["val"]):
+                if torch._subclasses.fake_tensor.is_fake_tensor(meta) and (
+                    meta.is_neg() or meta.is_conj()
+                ):
+                    return True
+        return False
+
     # We should be able to remove this special case once `disable_cpp_codegen` is killed.
-    if node.target is aten.lift_fresh_copy.default:
+    if node.target is aten.lift_fresh_copy.default and not has_conj_or_neg_input(node):
+        return False
+
+    # Custom fallback lowering (handles complex output via require_contiguous,
+    # so still fall back when an input carries lazy is_neg/is_conj).
+    if node.target is aten.view_as_complex.default and not has_conj_or_neg_input(node):
         return False
 
     def check_skip_condition(inp_out_node, is_output):
@@ -9344,8 +9366,6 @@ def signbit(x):
     fn = ops_wrapper("signbit")
     return make_pointwise(fn, override_return_dtype=torch.bool)(x)
 
-
-register_lowering(aten._neg_view)(neg)
 
 register_pointwise(aten.le, override_return_dtype=torch.bool)
 register_pointwise(aten.lt, override_return_dtype=torch.bool)

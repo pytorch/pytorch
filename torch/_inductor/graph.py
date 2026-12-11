@@ -1154,7 +1154,12 @@ class GraphLowering(torch.fx.Interpreter):
             return ir.ConstantBuffer(
                 name=buffer_name,
                 layout=ir.FixedLayout(
-                    data.device, data.dtype, *V.graph.static_sizes_strides(data)
+                    data.device,
+                    data.dtype,
+                    *V.graph.static_sizes_strides(data),
+                    is_pinned=_is_cpu_strided_tensor_pinned(data),
+                    is_conj=data.is_conj(),
+                    is_neg=data.is_neg(),
                 ),
             )
 
@@ -1349,6 +1354,8 @@ class GraphLowering(torch.fx.Interpreter):
                     data.dtype,
                     *self.static_sizes_strides(data),
                     is_pinned=_is_cpu_strided_tensor_pinned(data),
+                    is_conj=data.is_conj(),
+                    is_neg=data.is_neg(),
                 ),
             )
         )
@@ -1464,7 +1471,14 @@ class GraphLowering(torch.fx.Interpreter):
             tensor = TensorBox.create(
                 DonatedBuffer(
                     name=target,
-                    layout=FixedLayout(example.device, example.dtype, sizes, strides),
+                    layout=FixedLayout(
+                        example.device,
+                        example.dtype,
+                        sizes,
+                        strides,
+                        is_conj=example.is_conj(),
+                        is_neg=example.is_neg(),
+                    ),
                 )
             )
         else:
@@ -1472,7 +1486,14 @@ class GraphLowering(torch.fx.Interpreter):
             tensor = TensorBox.create(
                 InputBuffer(
                     name=target,
-                    layout=FixedLayout(example.device, example.dtype, sizes, strides),
+                    layout=FixedLayout(
+                        example.device,
+                        example.dtype,
+                        sizes,
+                        strides,
+                        is_conj=example.is_conj(),
+                        is_neg=example.is_neg(),
+                    ),
                 )
             )
 

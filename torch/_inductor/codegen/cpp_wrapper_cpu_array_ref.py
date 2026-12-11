@@ -17,6 +17,7 @@ from ..virtualized import V
 from .cpp_utils import DTYPE_TO_CPP
 from .cpp_wrapper_cpu import CppWrapperCpu
 from .wrapper import (
+    _has_conj_or_neg,
     BufferLike,
     EnterKernelProfileScopeLine,
     EnterSubgraphLine,
@@ -956,6 +957,10 @@ class CppWrapperCpuArrayRef(CppWrapperCpu):
         return f"RAIIAtenTensorHandle {name}({name}_handle);"
 
     def make_buffer_reuse(self, old: BufferLike, new: BufferLike, delete_old: bool):
+        if _has_conj_or_neg(old) or _has_conj_or_neg(new):
+            raise AssertionError(
+                f"cannot reuse buffer carrying lazy conj/neg bits: {old} -> {new}"
+            )
         if old.get_dtype() != new.get_dtype():
             raise AssertionError(
                 f"expected matching dtypes, got {old.get_dtype()} and {new.get_dtype()}"
