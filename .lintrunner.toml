@@ -769,11 +769,12 @@ command = [
     '--linter-name=ISINSTANCE_FAKE_TENSOR',
     '--error-name=isinstance(x, FakeTensor)',
     """--error-description=\
-        Do not use isinstance(x, FakeTensor) because it only matches \
-        Python FakeTensors and misses C++ FakeTensors. \
-        Use is_fake_tensor(x) for a leaf fake check. \
-        If you must match only a Python FakeTensor instance, keep isinstance \
-        and add a `# noqa: ISINSTANCE_FAKE_TENSOR` comment to the line.\
+        Do not use isinstance(x, FakeTensor). It matches C++ FakeTensors \
+        only through a slower compatibility shim that will be removed. \
+        Use is_fake_tensor(x) for a leaf fake check, or \
+        is_python_fake_tensor(x) to match only a Python FakeTensor. \
+        Where isinstance is required, as in code Dynamo traces, add a \
+        `# noqa: ISINSTANCE_FAKE_TENSOR` comment to the line.\
     """,
     '--',
     '@{{PATHSFILE}}'
