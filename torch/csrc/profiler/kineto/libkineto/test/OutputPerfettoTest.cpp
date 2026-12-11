@@ -449,6 +449,244 @@ std::optional<uint64_t> findExtensionVarint(
 
 } // namespace
 
+TEST(OutputPerfettoTest, DevicePropertiesFillGpuIdentity) {
+  // A device name that names no vendor resolves to no graphics API, so
+  // nothing can be derived and the producer reports the identity itself.
+  // Custom accelerators may report their vendor without always knowing a
+  // specific part, and an unknown part must not become an empty architecture
+  // string.
+  struct Case {
+    const char* deviceProps;
+    const char* name;
+    const char* architecture;
+  };
+  const Case cases[] = {
+      {R"({"id": 0, "name": "ACCEL_A", "vendor": "ExampleVendor",
+           "architecture": "ACCEL_A"})",
+       "ACCEL_A",
+       "ACCEL_A"},
+      {R"({"id": 0, "name": "ACCEL_UNKNOWN", "vendor": "ExampleVendor",
+           "architecture": ""})",
+       "ACCEL_UNKNOWN",
+       nullptr},
+  };
+
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.deviceProps);
+    const auto traceFile =
+        createTempTraceFile("PerfettoTraceLoggerTest.gpu_identity.", "");
+    const std::string& outputPath = traceFile.path();
+
+    {
+      PerfettoTraceLogger logger(/*packet_compression_enabled=*/false);
+      ASSERT_TRUE(logger.initializeOutputStream(outputPath));
+      logger.handleTraceStart(/*metadata=*/{}, c.deviceProps);
+      logger.finalizeTrace();
+    }
+
+    int gpuCount = 0;
+    forEachTracePacket(outputPath, [&](const protozero::ConstBytes& pktBytes) {
+      perfetto::protos::pbzero::TracePacket_Decoder packet(
+          pktBytes.data, pktBytes.size);
+      if (!packet.has_gpu_info()) {
+        return;
+      }
+      perfetto::protos::pbzero::GpuInfo_Decoder info(packet.gpu_info());
+      for (auto it = info.gpus(); it; ++it) {
+        perfetto::protos::pbzero::GpuInfo_Gpu_Decoder gpu(*it);
+        ++gpuCount;
+        EXPECT_EQ(gpu.name().ToStdString(), c.name);
+        EXPECT_EQ(gpu.vendor().ToStdString(), "ExampleVendor");
+        if (c.architecture != nullptr) {
+          EXPECT_EQ(gpu.architecture().ToStdString(), c.architecture);
+        } else {
+          EXPECT_FALSE(gpu.has_architecture());
+        }
+      }
+    });
+
+    EXPECT_EQ(gpuCount, 1) << "expected one GpuInfo.gpus entry for " << c.name;
+  }
+}
+
+TEST(OutputPerfettoTest, DevicePropertiesWithoutIdentityLeaveFieldsUnset) {
+  // A device whose name names no vendor leaves nothing to derive, and it
+  // reports no identity of its own, so both fields stay absent rather
+  // than becoming empty strings. A consumer must be able to tell
+  // "unknown" from "known, and not a part I handle".
+  const auto traceFile =
+      createTempTraceFile("PerfettoTraceLoggerTest.gpu_no_identity.", "");
+  const std::string& outputPath = traceFile.path();
+
+  {
+    PerfettoTraceLogger logger(/*packet_compression_enabled=*/false);
+    ASSERT_TRUE(logger.initializeOutputStream(outputPath));
+    logger.handleTraceStart(
+        /*metadata=*/{}, R"({"id": 0, "name": "Some Accelerator"})");
+    logger.finalizeTrace();
+  }
+
+  int gpuCount = 0;
+  forEachTracePacket(outputPath, [&](const protozero::ConstBytes& pktBytes) {
+    perfetto::protos::pbzero::TracePacket_Decoder packet(
+        pktBytes.data, pktBytes.size);
+    if (!packet.has_gpu_info()) {
+      return;
+    }
+    perfetto::protos::pbzero::GpuInfo_Decoder info(packet.gpu_info());
+    for (auto it = info.gpus(); it; ++it) {
+      perfetto::protos::pbzero::GpuInfo_Gpu_Decoder gpu(*it);
+      ++gpuCount;
+      EXPECT_EQ(gpu.name().ToStdString(), "Some Accelerator");
+      EXPECT_FALSE(gpu.has_vendor());
+      EXPECT_FALSE(gpu.has_architecture());
+    }
+  });
+
+  EXPECT_EQ(gpuCount, 1) << "expected one GpuInfo.gpus entry";
+}
+
+TEST(OutputPerfettoTest, DevicePropertiesFillPciBdf) {
+  const auto traceFile =
+      createTempTraceFile("PerfettoTraceLoggerTest.gpu_pci_bdf.", "");
+  const std::string& outputPath = traceFile.path();
+
+  {
+    PerfettoTraceLogger logger(/*packet_compression_enabled=*/false);
+    ASSERT_TRUE(logger.initializeOutputStream(outputPath));
+    logger.handleTraceStart(
+        /*metadata=*/{},
+        R"({"id": 0, "name": "Some Accelerator", "pciBdf": "0000:01:00.0"},)"
+        R"({"id": 1, "name": "Some Accelerator"},)"
+        R"({"id": 2, "name": "Some Accelerator", "pciBdf": ""})");
+    logger.finalizeTrace();
+  }
+
+  std::vector<std::optional<std::string>> bdfs;
+  forEachTracePacket(outputPath, [&](const protozero::ConstBytes& pktBytes) {
+    perfetto::protos::pbzero::TracePacket_Decoder packet(
+        pktBytes.data, pktBytes.size);
+    if (!packet.has_gpu_info()) {
+      return;
+    }
+    perfetto::protos::pbzero::GpuInfo_Decoder info(packet.gpu_info());
+    for (auto it = info.gpus(); it; ++it) {
+      perfetto::protos::pbzero::GpuInfo_Gpu_Decoder gpu(*it);
+      bdfs.push_back(
+          gpu.has_pci_bdf()
+              ? std::optional<std::string>(gpu.pci_bdf().ToStdString())
+              : std::nullopt);
+    }
+  });
+
+  const std::vector<std::optional<std::string>> expected{
+      "0000:01:00.0", std::nullopt, std::nullopt};
+  EXPECT_EQ(bdfs, expected);
+}
+
+TEST(OutputPerfettoTest, DevicePropertiesFillPeClock) {
+  const auto traceFile =
+      createTempTraceFile("PerfettoTraceLoggerTest.gpu_pe_clock.", "");
+  const std::string& outputPath = traceFile.path();
+
+  {
+    PerfettoTraceLogger logger(/*packet_compression_enabled=*/false);
+    ASSERT_TRUE(logger.initializeOutputStream(outputPath));
+    logger.handleTraceStart(
+        /*metadata=*/{},
+        R"({"id": 0, "name": "ACCEL_A", "peClockMhz": 1375},)"
+        R"({"id": 1, "name": "ACCEL_A"})");
+    logger.finalizeTrace();
+  }
+
+  std::vector<std::optional<std::string>> clocks;
+  forEachTracePacket(outputPath, [&](const protozero::ConstBytes& pktBytes) {
+    perfetto::protos::pbzero::TracePacket_Decoder packet(
+        pktBytes.data, pktBytes.size);
+    if (!packet.has_gpu_info()) {
+      return;
+    }
+    perfetto::protos::pbzero::GpuInfo_Decoder info(packet.gpu_info());
+    for (auto it = info.gpus(); it; ++it) {
+      perfetto::protos::pbzero::GpuInfo_Gpu_Decoder gpu(*it);
+      std::optional<std::string> clock;
+      for (auto kv = gpu.extra_info(); kv; ++kv) {
+        perfetto::protos::pbzero::GpuInfo_Gpu_KeyValue_Decoder entry(*kv);
+        if (entry.key().ToStdString() == "pe_clock_mhz") {
+          clock = entry.value().ToStdString();
+        }
+      }
+      clocks.push_back(clock);
+    }
+  });
+
+  const std::vector<std::optional<std::string>> expected{"1375", std::nullopt};
+  EXPECT_EQ(clocks, expected);
+}
+
+TEST(OutputPerfettoTest, DevicePropertiesDeriveNvidiaAndAmdIdentity) {
+  // A device name that names its own vendor resolves to a graphics API,
+  // and the identity is derived from that. NVIDIA also gets an
+  // architecture, from the compute capability. Neither producer reports
+  // an identity field, so this is the same resolution step the reporting
+  // producers take, with a different source.
+  struct Case {
+    const char* deviceProps;
+    const char* vendor;
+    const char* architecture;
+  };
+  const Case cases[] = {
+      {R"({"id": 0, "name": "NVIDIA A100-SXM4-80GB",
+           "computeMajor": 8, "computeMinor": 0})",
+       "NVIDIA",
+       "Ampere"},
+      // Kepler predates the table, so the architecture stays unset rather
+      // than becoming an empty string.
+      {R"({"id": 0, "name": "NVIDIA Tesla K80",
+           "computeMajor": 3, "computeMinor": 7})",
+       "NVIDIA",
+       nullptr},
+      {R"({"id": 0, "name": "AMD Radeon Pro VII"})", "AMD", nullptr},
+  };
+
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.deviceProps);
+    const auto traceFile =
+        createTempTraceFile("PerfettoTraceLoggerTest.gpu_derived.", "");
+    const std::string& outputPath = traceFile.path();
+
+    {
+      PerfettoTraceLogger logger(/*packet_compression_enabled=*/false);
+      ASSERT_TRUE(logger.initializeOutputStream(outputPath));
+      logger.handleTraceStart(/*metadata=*/{}, c.deviceProps);
+      logger.finalizeTrace();
+    }
+
+    int gpuCount = 0;
+    forEachTracePacket(outputPath, [&](const protozero::ConstBytes& pktBytes) {
+      perfetto::protos::pbzero::TracePacket_Decoder packet(
+          pktBytes.data, pktBytes.size);
+      if (!packet.has_gpu_info()) {
+        return;
+      }
+      perfetto::protos::pbzero::GpuInfo_Decoder info(packet.gpu_info());
+      for (auto it = info.gpus(); it; ++it) {
+        perfetto::protos::pbzero::GpuInfo_Gpu_Decoder gpu(*it);
+        ++gpuCount;
+        EXPECT_EQ(gpu.vendor().ToStdString(), c.vendor);
+        if (c.architecture != nullptr) {
+          EXPECT_EQ(gpu.architecture().ToStdString(), c.architecture);
+        } else {
+          EXPECT_FALSE(gpu.has_architecture());
+        }
+      }
+    });
+
+    EXPECT_EQ(gpuCount, 1) << "expected one GpuInfo.gpus entry for "
+                           << c.vendor;
+  }
+}
+
 TEST(OutputPerfettoTest, EmitsAllTypeMetaDtypesAsScalarTypeEnums) {
   const auto traceFile =
       createTempTraceFile("PerfettoTraceLoggerTest.dtypes.", /*suffix=*/"");
@@ -636,6 +874,126 @@ TEST(OutputPerfettoTest, EmitsTensorListInputFromTypedMetadata) {
   EXPECT_EQ(tensorCount, 2) << "tensor_list should hold one entry per tensor";
   EXPECT_EQ(tensorsWithStrides, 2)
       << "each nested tensor should carry its own strides";
+}
+
+namespace {
+
+// The track tree and the slices of a trace written with compression off.
+struct TrackTree {
+  struct Track {
+    std::string name;
+    uint64_t parentUuid = 0;
+    int32_t childOrdering = 0;
+    std::optional<int32_t> gpuId;
+  };
+  std::map<uint64_t, Track> tracks;
+  // The track of each slice, in trace order.
+  std::vector<uint64_t> sliceTrackUuids;
+  std::vector<std::string> gpuNames;
+  size_t renderStageCount = 0;
+  // The `gpu_id` of each render stage, in trace order.
+  std::vector<int32_t> renderStageGpuIds;
+  // The `logical_queue_id` of each render stage, in trace order.
+  std::vector<std::optional<uint64_t>> renderStageLogicalQueueIds;
+};
+
+TrackTree readTrackTree(const std::string& path) {
+  TrackTree tree;
+  forEachTracePacket(path, [&](const protozero::ConstBytes& pktBytes) {
+    perfetto::protos::pbzero::TracePacket_Decoder pkt(
+        pktBytes.data, pktBytes.size);
+    if (pkt.has_track_descriptor()) {
+      auto blob = pkt.track_descriptor();
+      perfetto::protos::pbzero::TrackDescriptor_Decoder td(
+          blob.data, blob.size);
+      std::optional<int32_t> gpuId;
+      auto gpuTrackBlob = findExtensionField(
+          blob,
+          perfetto::protos::pbzero::GpuTrackDescriptorExtension::
+              kGpuTrackFieldNumber);
+      if (gpuTrackBlob.size > 0) {
+        perfetto::protos::pbzero::GpuTrackDescriptor_Decoder gpuTrack(
+            gpuTrackBlob.data, gpuTrackBlob.size);
+        if (gpuTrack.has_gpu_id()) {
+          gpuId = gpuTrack.gpu_id();
+        }
+      }
+      tree.tracks[td.uuid()] = {
+          td.name().ToStdString(),
+          td.parent_uuid(),
+          td.child_ordering(),
+          gpuId};
+    }
+    if (pkt.has_gpu_info()) {
+      auto blob = pkt.gpu_info();
+      perfetto::protos::pbzero::GpuInfo_Decoder info(blob.data, blob.size);
+      for (auto it = info.gpus(); it; ++it) {
+        perfetto::protos::pbzero::GpuInfo_Gpu_Decoder gpu(*it);
+        tree.gpuNames.push_back(gpu.name().ToStdString());
+      }
+    }
+    if (pkt.has_gpu_render_stage_event()) {
+      ++tree.renderStageCount;
+      auto blob = pkt.gpu_render_stage_event();
+      perfetto::protos::pbzero::GpuRenderStageEvent_Decoder ev(
+          blob.data, blob.size);
+      tree.renderStageGpuIds.push_back(ev.gpu_id());
+      tree.renderStageLogicalQueueIds.push_back(
+          ev.has_logical_queue_id()
+              ? std::optional<uint64_t>{ev.logical_queue_id()}
+              : std::nullopt);
+    }
+    if (pkt.has_track_event()) {
+      auto blob = pkt.track_event();
+      perfetto::protos::pbzero::TrackEvent_Decoder ev(blob.data, blob.size);
+      if (ev.type() == perfetto::protos::pbzero::TrackEvent::TYPE_SLICE_BEGIN &&
+          ev.has_track_uuid()) {
+        tree.sliceTrackUuids.push_back(ev.track_uuid());
+      }
+    }
+  });
+  return tree;
+}
+
+} // namespace
+
+namespace {
+
+// The names `GpuInfo` gives its GPUs, by position, for `deviceProperties`.
+std::vector<std::string> gpuInfoNames(const std::string& deviceProperties) {
+  const auto traceFile =
+      createTempTraceFile("PerfettoTraceLoggerTest.gpu_info.", /*suffix=*/"");
+  const std::string& outputPath = traceFile.path();
+  {
+    PerfettoTraceLogger logger(/*packet_compression_enabled=*/false);
+    EXPECT_TRUE(logger.initializeOutputStream(outputPath));
+    logger.handleTraceStart(/*metadata=*/{}, deviceProperties);
+    logger.finalizeTrace();
+  }
+  return readTrackTree(outputPath).gpuNames;
+}
+
+} // namespace
+
+TEST(OutputPerfettoTest, DevicePropertiesPlaceGpuInfoAtDeviceId) {
+  // A process that sees only device 3 (one visible device per rank) lists it
+  // first. Its device tracks carry gpu_id 3, and Perfetto resolves a gpu_id to
+  // the GpuInfo entry at that position, so the entry belongs at position 3.
+  const std::vector<std::string> expected{"", "", "", "ACCEL_A"};
+  EXPECT_EQ(
+      gpuInfoNames(
+          R"({"id": 3, "name": "ACCEL_A", "vendor": "ExampleVendor"},)"
+          R"({"id": 1003, "parentId": 3, "name": "Core 0", "vendor": "ExampleVendor"})"),
+      expected);
+}
+
+TEST(OutputPerfettoTest, DevicePropertiesKeepFirstGpuInfoForDuplicateId) {
+  const std::vector<std::string> expected{"", "ACCEL_A"};
+  EXPECT_EQ(
+      gpuInfoNames(
+          R"({"id": 1, "name": "ACCEL_A", "vendor": "ExampleVendor"},)"
+          R"({"id": 1, "name": "ACCEL_B", "vendor": "ExampleVendor"})"),
+      expected);
 }
 
 // -----------------------------------------------------------------
