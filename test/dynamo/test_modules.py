@@ -2525,6 +2525,187 @@ class OptimizedModuleTest(torch._dynamo.test_case.TestCase):
             failures[0],
         )
 
+    @parametrize(
+        "kind, expected",
+        [
+            ("class_override", "from the module's class because this instance"),
+            ("bound_method", "guarded the method's function code"),
+            ("code_edit", "Editing the function's __code__"),
+            ("function", "from the module instance rather than its class"),
+            ("lookup_only", "Even reading forward without calling it"),
+        ],
+    )
+    def test_forward_install_hint(self, kind, expected):
+        class Layer(torch.nn.Module):
+            def forward(self, x):
+                return x + 1
+
+        def original(self, x):
+            return x + 1
+
+        def replacement(self, x):
+            return x + 2
+
+        def same_result(self, x):
+            return x + 1
+
+        layer = Layer()
+        if kind in ("bound_method", "code_edit"):
+            layer.forward = types.MethodType(original, layer)
+        elif kind == "function":
+            layer.forward = lambda x: x + 1
+
+        def fn(mod, x):
+            if kind == "lookup_only":
+                _ = mod.forward
+                return x + 1
+            return mod(x)
+
+        failures = []
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: failures.append(failure.reason)
+        )(fn)
+        x = torch.ones(1)
+        compiled(layer, x)
+        if kind == "function":
+            layer.forward = lambda x: x + 2
+        elif kind == "code_edit":
+            original.__code__ = same_result.__code__
+        else:
+            layer.forward = types.MethodType(replacement, layer)
+        compiled(layer, x)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("(HINT:", failures[0])
+        self.assertIn(expected, failures[0])
+
+    @parametrize(
+        "kind, expected",
+        [
+            ("type", "as functools.partial and traced its wrapped function"),
+            ("function", "callable wrapped by"),
+            ("args", "Adding an argument that forward ignores"),
+            ("keywords", "Mutating the partial's keywords in place"),
+            ("constant", "even if forward ignores the argument"),
+            ("bound_function", "function's __code__"),
+            ("module_alias", "compiled call still passes the module being called"),
+        ],
+    )
+    def test_partial_forward_install_hint(self, kind, expected):
+        class Layer(torch.nn.Module):
+            def forward(self, x):
+                return x + 1
+
+        def forward(*args, **kwargs):
+            return args[-1] + 1
+
+        def other_forward(*args, **kwargs):
+            return args[-1] + 1
+
+        def callback(x):
+            return x
+
+        def other_callback(x):
+            return x + 0
+
+        layer = Layer()
+        initial_keywords = {}
+        if kind == "keywords":
+            initial_keywords = {"flag": 1}
+        elif kind == "constant":
+            initial_keywords = {"flag": "before"}
+        elif kind == "bound_function":
+            initial_keywords = {"callback": callback}
+        layer.forward = partial(forward, layer, **initial_keywords)
+
+        def fn(mod, x):
+            return mod(x)
+
+        failures = []
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: failures.append(failure.reason)
+        )(fn)
+        x = torch.ones(1)
+        self.assertEqual(compiled(layer, x), x + 1)
+        if kind == "type":
+            layer.forward = lambda x: x + 1
+        elif kind == "function":
+            layer.forward = partial(other_forward, layer)
+        elif kind == "args":
+            layer.forward = partial(forward, layer, 0)
+        elif kind == "keywords":
+            layer.forward.keywords["tag"] = 1
+        elif kind == "constant":
+            layer.forward = partial(forward, layer, flag="after")
+        elif kind == "bound_function":
+            callback.__code__ = other_callback.__code__
+        else:
+            layer.forward = partial(forward, Layer())
+        self.assertEqual(compiled(layer, x), x + 1)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("(HINT:", failures[0])
+        self.assertIn(expected, failures[0])
+
+    @parametrize(
+        "kind, expected",
+        [
+            ("fallback", "through __getattr__ while tracing"),
+            ("b", "from its registered submodules, parameters, or buffers"),
+        ],
+    )
+    def test_module_attribute_install_hint(self, kind, expected):
+        class Layer(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("b", torch.ones(1))
+
+            def __getattr__(self, name):
+                if name == "fallback":
+                    return torch.ones(1)
+                return super().__getattr__(name)
+
+        def fn(mod, x):
+            return x + getattr(mod, kind)
+
+        layer = Layer()
+        layer.torchdynamo_force_dynamic = False
+        failures = []
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: failures.append(failure.reason)
+        )(fn)
+        x = torch.ones(1)
+        self.assertEqual(compiled(layer, x), fn(layer, x))
+        object.__setattr__(layer, kind, torch.ones(1))
+        self.assertEqual(compiled(layer, x), fn(layer, x))
+        self.assertEqual(len(failures), 1)
+        self.assertIn("(HINT:", failures[0])
+        self.assertIn(expected, failures[0])
+
+    @torch._dynamo.config.patch(skip_nnmodule_hook_guards=False)
+    def test_module_hook_install_hint(self):
+        class Layer(torch.nn.Module):
+            def forward(self, x):
+                return x + 1
+
+        def hook(mod, args, output):
+            return None
+
+        layer = Layer()
+
+        def fn(x):
+            return layer(x)
+
+        failures = []
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: failures.append(failure.reason)
+        )(fn)
+        x = torch.ones(1)
+        self.assertEqual(compiled(x), fn(x))
+        layer.register_forward_hook(hook)
+        self.assertEqual(compiled(x), fn(x))
+        self.assertEqual(len(failures), 1)
+        self.assertIn("(HINT:", failures[0])
+        self.assertIn("hook dictionary", failures[0])
+
     @patch.object(torch._dynamo.config, "skip_nnmodule_hook_guards", False)
     def test_hooks_outer(self):
         class TestModule(torch.nn.Module):
