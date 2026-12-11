@@ -33,8 +33,8 @@ SAME_OFF(ibv_device_attr, phys_port_cnt);
 // IbVerbs.cpp calls ibv_query_port@IBVERBS_1.1, which writes only the legacy
 // prefix up to link_layer/flags.
 static_assert(
-    sizeof(a::ibv_port_attr) >= offsetof(::ibv_port_attr, link_layer) +
-            sizeof(::ibv_port_attr::link_layer),
+    sizeof(a::ibv_port_attr) >=
+        offsetof(::ibv_port_attr, flags) + sizeof(::ibv_port_attr::flags),
     "ibv_port_attr prefix size");
 SAME_OFF(ibv_port_attr, state);
 SAME_OFF(ibv_port_attr, max_mtu);
@@ -45,6 +45,7 @@ SAME_OFF(ibv_port_attr, active_width);
 SAME_OFF(ibv_port_attr, active_speed);
 SAME_OFF(ibv_port_attr, phys_state);
 SAME_OFF(ibv_port_attr, link_layer);
+SAME_OFF(ibv_port_attr, flags);
 SAME_SIZE(ibv_wc);
 SAME_OFF(ibv_wc, status);
 SAME_OFF(ibv_wc, opcode);
