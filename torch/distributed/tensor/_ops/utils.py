@@ -504,6 +504,7 @@ def expand_to_full_mesh_op_strategy(
     inplace_op: bool = False,
     allow_unbacked_sharding: bool | None = None,
     allow_uneven_sharding: bool = False,
+    allow_uneven_peer_layouts: bool = False,
     full_mesh_strategy_filter: Callable[
         [list[DTensorSpec], DTensorSpec | tuple[DTensorSpec | None, ...]], bool
     ]
@@ -523,6 +524,12 @@ def expand_to_full_mesh_op_strategy(
         output_tensor_meta: tensor metadata for the output(s), used to populate DTensorSpec.tensor_meta field
         input_index: the number of outputs of the op, defaults to 1
         inplace_op: whether the op is inplace or not, defaults to False
+        allow_uneven_sharding: accept an uneven target layout for an input
+            that already has it, defaults to False
+        allow_uneven_peer_layouts: with allow_uneven_sharding, also accept an
+            uneven target layout that another input of the same shape already
+            has. Only safe for ops whose local computation lines up shard for
+            shard (pointwise ops), defaults to False
         full_mesh_strategy_filter: callback to filter invalid full-mesh strategy
             candidates, defaults to None.
 
@@ -774,14 +781,24 @@ def expand_to_full_mesh_op_strategy(
                 raise RuntimeError("output spec is None")
 
         # check all inputs are shardable. Ops that allow uneven sharding also
-        # accept a layout that an input already has, or that a same-shaped
-        # input already has (so redistributing copies an existing layout, e.g.
-        # a Replicate RHS joining a self with empty shards in an in-place op).
+        # accept a layout that an input already has. Pointwise ops also accept
+        # one that a same-shaped input already has (so redistributing copies an
+        # existing layout, e.g. a Replicate RHS joining a self with empty shards
+        # in an in-place op); their local computation lines up shard for shard.
         if not all(
             is_tensor_shardable(
                 inp.shape, s, allow_unbacked_sharding=allow_unbacked_sharding
             )
-            or (allow_uneven_sharding and _has_existing_layout(inp.shape, s))
+            or (
+                allow_uneven_sharding
+                and (
+                    inp.strategies[0].output_spec.placements == s.placements
+                    or (
+                        allow_uneven_peer_layouts
+                        and _has_existing_layout(inp.shape, s)
+                    )
+                )
+            )
             for inp, s in zip(input_args_strategy, input_specs)
         ):
             continue
