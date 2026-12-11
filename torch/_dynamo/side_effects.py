@@ -1512,6 +1512,12 @@ class SideEffects:
     def clear(self) -> None:
         self.keepalive.clear()
         self.id_to_variable.clear()
+        # These hold VariableTrackers that can reach the OutputGraph (e.g. a
+        # generator whose tracer points back at it): a cycle that keeps the
+        # frame's inputs alive until a full GC. Mutation replay has already been
+        # emitted and its metadata cached by OutputGraph.cleanup().
+        self.mutation_user_stacks.clear()
+        self.store_attr_mutations.clear()
 
 
 @register_side_effect_replay_handler(
