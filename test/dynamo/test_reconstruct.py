@@ -630,57 +630,6 @@ class ReconstructTest(torch._dynamo.test_case.TestCase):
         self.assertIn("L['d']", result["refs"])
         self.assertTrue(result["has_side_effects"])
 
-    def test_ConstDict_pop_reconstruct(self):
-        """
-        If something is pop'ed from the dict, we reconstruct everything
-        """
-
-        def hook(instructions: list[dis.Instruction]):
-            build_map = _filter_instructions(instructions, "BUILD_MAP")
-            self.assertEqual(len(build_map), 1)
-            # reconstruct everything
-            self.assertEqual(build_map[0].argval, 2)
-
-        def f(d, t):
-            d.pop(2)
-            d[40] = t + 1
-
-        t = torch.randn(3, 4)
-        d = {1: t, 2: t + 1}
-        d_opt = d.copy()
-
-        f(d, t)
-
-        with self.register_bytecode_hook(hook):
-            opt_f = torch.compile(f, backend="eager", fullgraph=True)
-            opt_f(d_opt, t)
-            self.assertEqual(d, d_opt)
-
-    def test_ConstDict_popitem_reconstruct(self):
-        """
-        If something is pop'ed from the dict, we reconstruct everything
-        """
-
-        def hook(instructions: list[dis.Instruction]):
-            build_map = _filter_instructions(instructions, "BUILD_MAP")
-            self.assertEqual(len(build_map), 1)
-            # reconstruct everything
-            self.assertEqual(build_map[0].argval, 1)
-
-        def f(d, t):
-            d.popitem()
-
-        t = torch.randn(3, 4)
-        d = {1: t, 2: t + 1}
-        d_opt = d.copy()
-
-        f(d, t)
-
-        with self.register_bytecode_hook(hook):
-            opt_f = torch.compile(f, backend="eager", fullgraph=True)
-            opt_f(d_opt, t)
-            self.assertEqual(d, d_opt)
-
     def test_ConstDict_popitem_reconstruct_graph_break(self):
         """
         If something is pop'ed from the dict, we reconstruct everything.
@@ -700,31 +649,30 @@ class ReconstructTest(torch._dynamo.test_case.TestCase):
         opt_f(d_opt, t)
         self.assertEqual(d, d_opt)
 
-    def test_ConstDict_del_reconstruct(self):
-        """
-        If something is deleted from the dict, we reconstruct everything
-        """
-
-        def hook(instructions: list[dis.Instruction]):
-            build_map = _filter_instructions(instructions, "BUILD_MAP")
-            self.assertEqual(len(build_map), 1)
-            # reconstruct everything
-            self.assertEqual(build_map[0].argval, 2)
-
+    @parametrize("operation", ["del", "pop", "popitem"])
+    def test_ConstDict_remove_reconstruct(self, operation):
         def f(d, t):
-            del d[2]
-            d[40] = t + 1
+            if operation == "pop":
+                removed = d.pop(2)
+            elif operation == "popitem":
+                removed = d.popitem()
+            else:
+                del d[2]
+                removed = None
+            d[40] = t + 2
+            return d, removed
 
         t = torch.randn(3, 4)
-        d = {1: t, 2: t + 1}
-        d_opt = d.copy()
+        expected = {1: t, 2: t + 1}
+        actual = expected.copy()
+        items = actual.items()
+        _, expected_removed = f(expected, t)
 
-        f(d, t)
-
-        with self.register_bytecode_hook(hook):
-            opt_f = torch.compile(f, backend="eager", fullgraph=True)
-            opt_f(d_opt, t)
-            self.assertEqual(d, d_opt)
+        opt_f = torch.compile(f, backend="eager", fullgraph=True)
+        returned, removed = opt_f(actual, t)
+        self.assertIs(returned, actual)
+        self.assertEqual(removed, expected_removed)
+        self.assertEqual(list(items), list(expected.items()))
 
     def test_ConstDict_get_reconstruct(self):
         """

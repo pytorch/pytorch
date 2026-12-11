@@ -43,6 +43,8 @@ int THP_PyDict_NextKeyMatches(
     Py_hash_t hash);
 PyObject* THP_PyDict_HasUnicodeKeyTable(PyObject* self, PyObject* obj);
 PyObject* THP_PyDict_LookupLayout(PyObject* self, PyObject* obj);
+// New reference to a non-audited member descriptor, or NULL on a miss.
+PyObject* THP_PyObject_LookupMember(PyObject* obj, PyObject* name);
 
 extern const uint8_t* THP_PyOpcode_Caches;
 extern int THP_PyOpcode_Caches_size;

@@ -1827,8 +1827,8 @@ class TestCxxPytree(TestCase):
             deque([GlobalDummyType(1, None)]),
             deque([GlobalDummyType(1, None)], maxlen=2),
             GlobalPoint(GlobalDummyType(1, None), 2),
-            getattr(builtins, "frozendict", dict)(a=GlobalDummyType(1, None)),
             GlobalDummyType([GlobalDummyType(1, None)], {"a": GlobalDummyType(2, 3)}),
+            getattr(builtins, "frozendict", dict)(a=GlobalDummyType(1, None)),
         ],
     )
     def test_nested_custom_spec_polyfill(self, tree):
@@ -1850,6 +1850,11 @@ class TestCxxPytree(TestCase):
     @unittest.skipIf(IS_FBCODE, "Optree is not available in fbcode")
     def test_optree_unknown_builtin_handler(self):
         script = """
+from unittest.mock import patch
+
+import optree
+import torch
+import torch.utils._cxx_pytree as cxx_pytree
 import torch.utils._pytree as pytree
 
 class Unknown:
@@ -1862,8 +1867,20 @@ pytree.register_pytree_node(
     lambda children, context: Unknown(children[0]),
 )
 pytree.BUILTIN_TYPES |= {Unknown}
-from torch._dynamo.polyfills import pytree as polyfill
-from torch.utils import _cxx_pytree as cxx_pytree
+if torch._has_frozendict:
+    lookup = optree.register_pytree_node.get
+    # Present the real custom handler to the builtin discovery lookup.
+    handler = lookup(Unknown, namespace="torch")
+    if handler.kind != optree.PyTreeKind.CUSTOM:
+        raise RuntimeError("expected an Optree custom handler")
+    with patch.object(
+        optree.register_pytree_node, "get",
+        side_effect=lambda cls, **kwargs: handler if cls is Unknown and not kwargs
+        else lookup(cls, **kwargs),
+    ):
+        from torch._dynamo.polyfills import pytree as polyfill
+else:
+    from torch._dynamo.polyfills import pytree as polyfill
 
 if Unknown in polyfill.BUILTIN_TYPES or Unknown in polyfill.STANDARD_DICT_TYPES:
     raise RuntimeError("unknown Optree handler classified as builtin")
@@ -2013,22 +2030,29 @@ if pytree.tree_leaves(child)[0] is not child:
     @unittest.skipIf(IS_FBCODE, "Optree is not available in fbcode")
     def test_optree_spec_polyfill(self):
         tree = builtins.frozendict(b=[1, 2], a=3)
-        leaves, spec = cxx_pytree.tree_flatten(tree)
+
+        @torch.compiler.disable
+        def eager_reference(tree):
+            leaves, spec = cxx_pytree.tree_flatten(tree)
+            accessed = [accessor(tree) for accessor in spec.accessors()]
+            return leaves, spec.paths(), accessed, repr(spec)
+
+        leaves, paths, accessed, expected_repr = eager_reference(tree)
         polyfill_flatten = dynamo_pytree.tree_flatten.__torch_dynamo_polyfill__
         polyfill_leaves, polyfill_spec = polyfill_flatten(
             tree, none_is_leaf=True, namespace="torch"
         )
         self.assertEqual(polyfill_leaves, leaves)
-        self.assertEqual(spec.paths(), [("b", 0), ("b", 1), ("a",)])
-        self.assertEqual(polyfill_spec.paths(), spec.paths())
-        self.assertEqual([accessor(tree) for accessor in spec.accessors()], leaves)
+        self.assertEqual(paths, [("b", 0), ("b", 1), ("a",)])
+        self.assertEqual(polyfill_spec.paths(), paths)
+        self.assertEqual(accessed, leaves)
         self.assertEqual(
             [accessor(tree) for accessor in polyfill_spec.accessors()], leaves
         )
         result = polyfill_spec.unflatten(leaves)
         self.assertIs(type(result), builtins.frozendict)
         self.assertEqual(result, tree)
-        self.assertEqual(repr(polyfill_spec), repr(spec))
+        self.assertEqual(repr(polyfill_spec), expected_repr)
         self.assertEqual(polyfill_spec.flatten_up_to(tree), leaves)
 
     @unittest.skipIf(IS_FBCODE, "Optree is not available in fbcode")

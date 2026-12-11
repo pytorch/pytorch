@@ -25,6 +25,7 @@ C = TypeVar("C")
 
 
 if TYPE_CHECKING:
+    import re
     from types import ModuleType
 
     from ..utils import dict_keys
@@ -34,6 +35,7 @@ if TYPE_CHECKING:
     # Put the submodules here to avoid circular imports
     from . import (
         _collections as _collections,
+        _string as _string,
         builtins as builtins,
         copy as copy,
         functools as functools,
@@ -78,6 +80,38 @@ class NoEnterTorchFunctionMode(BaseTorchFunctionMode):
 def _fn_with_ctx(ctx: Any, fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
     with ctx:
         return fn(*args, **kwargs)
+
+
+# Pattern.sub/subn with a callable repl: the C regex engine cannot call a
+# traced function, so rebuild the result from finditer like pattern_subx in
+# Modules/_sre/sre.c.
+def pattern_subn(
+    pattern: re.Pattern[Any], repl: Any, string: Any, count: int = 0
+) -> tuple[Any, int]:
+    count = _operator_index(count)
+    pieces = []
+    last = n = 0
+    for m in pattern.finditer(string):
+        if count and n >= count:
+            break
+        start, end = m.span()
+        if last < start:
+            pieces.append(string[last:start])
+        item = repl(m)
+        if item is not None:
+            pieces.append(item)
+        last = end
+        n += 1
+    if last < len(string):
+        pieces.append(string[last:])
+    joiner = "" if isinstance(string, str) else b""
+    return joiner.join(pieces), n
+
+
+def pattern_sub(
+    pattern: re.Pattern[Any], repl: Any, string: Any, count: int = 0
+) -> Any:
+    return pattern_subn(pattern, repl, string, count)[0]
 
 
 def index(

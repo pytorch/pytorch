@@ -165,11 +165,13 @@ def _vt_cls_modeling(vt: VariableTracker, py_type: type) -> type | None:
         types = cpython_type if isinstance(cpython_type, tuple) else (cpython_type,)
         if py_type not in types:
             continue
-        # Symbolic scalars and unmodeled frozendict subclasses lack the specialized storage.
-        if (
+        # Constant-folding implementations cannot handle symbolic numbers.
+        # Properties, weakrefs, and frozendicts require their specialized state.
+        if not isinstance(vt, subclass) and (
             isinstance(vt, variables.SymNodeVariable)
+            or subclass in (variables.PropertyVariable, variables.WeakRefVariable)
             or issubclass(subclass, variables.FrozenDictVariable)
-        ) and not isinstance(vt, subclass):
+        ):
             continue
         return subclass
     # An exact py_type instance has no Python overrides, so its own VT's slots
@@ -305,6 +307,24 @@ class WrapperDescriptorVariable(DescriptorVariable):
         # dict.__eq__ on an OrderedDict: its impl, not the subclass VT's.
         vt_cls = _vt_cls_modeling(obj, objclass)
         sd = _compute_slotdefs(objclass).get(name)
+        # A constant hash implementation may read the receiver's value only
+        # after a constant tracker has guarded it.
+        if name == "__hash__" and (
+            vt_cls is None
+            or (
+                issubclass(vt_cls, ConstantVariable)
+                and not isinstance(obj, ConstantVariable)
+            )
+        ):
+            unimplemented(
+                gb_type="Unsupported unbound builtin __hash__ call",
+                context=f"{objclass.__name__}.__hash__({obj})",
+                explanation="Dynamo cannot safely trace this explicit builtin type's __hash__ method.",
+                hints=[
+                    "Use hash(x) if calling x's own hash implementation is intended.",
+                    *graph_break_hints.SUPPORTABLE,
+                ],
+            )
         if vt_cls is not None and sd is not None:
             impl = getattr(vt_cls, sd.impl)
             return sd.wrapper(obj, tx, impl, rest, kwargs)
@@ -325,7 +345,12 @@ class WrapperDescriptorVariable(DescriptorVariable):
         if obj is None:
             return self
         _check_descriptor_obj_type(tx, self.descriptor, obj)
-        return MethodWrapperVariable(self.descriptor, obj, source=self.source)
+        # Explicit __get__ starts from a descriptor source, which cannot reload
+        # the bound wrapper. An ordinary instance lookup has the wrapper source.
+        source = self.source
+        if not obj.source or source != AttrSource(obj.source, self.descriptor.__name__):
+            source = None
+        return MethodWrapperVariable(self.descriptor, obj, source=source)
 
 
 def _bound_method_receiver(
@@ -463,8 +488,12 @@ class MethodWrapperVariable(VariableTracker):  # noqa: RVT001
         return sd(self.obj, tx, args, kwargs)
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
+        codegen.add_push_null(
+            lambda: codegen.load_import_from(__name__, "_bind_builtin_method")
+        )
+        codegen.append_output(codegen.create_load_const_unchecked(self.descriptor))
         codegen(self.obj)
-        codegen.extend_output(codegen.create_load_attrs(self.descriptor.__name__))
+        codegen.extend_output(create_call_function(2, False))
 
     def tp_richcompare_impl(
         self, tx: "InstructionTranslatorBase", other: VariableTracker, op: str

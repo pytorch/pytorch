@@ -650,9 +650,13 @@ def _tree_map_with_path(
                     "Must provide a tree_name when there might be a mismatch"
                 ) from None
 
+            mapping_types = (
+                (dict, torch._frozendict) if torch._has_frozendict else (dict,)
+            )
+
             def _key(type_, context, i):
                 # derive a PyTree key given the type, context, and child # of a TreeSpec
-                if type_ is dict:
+                if type_ in mapping_types:
                     return MappingKey(context[i])
                 if type_ in (list, tuple):
                     if context is not None:
@@ -684,7 +688,11 @@ def _tree_map_with_path(
                         f"`{tree_name}{rendered_path}` is a {treespec.type}, "
                         f"but `dynamic_shapes{rendered_path}` is not"
                     )
-                if treespec.type != other_treespec.type:
+                mapping = (
+                    treespec.type in mapping_types
+                    and other_treespec.type in mapping_types
+                )
+                if not mapping and treespec.type != other_treespec.type:
                     raise_mismatch_error(
                         f"`{tree_name}{rendered_path}` is a {treespec.type}, "
                         f"but `dynamic_shapes{rendered_path}` is a {other_treespec.type}"
@@ -694,7 +702,7 @@ def _tree_map_with_path(
                         f"`{tree_name}{rendered_path}` has {treespec.num_children} elements, "
                         f"but `dynamic_shapes{rendered_path}` has {other_treespec.num_children} elements"
                     )
-                if treespec.type is dict:
+                if mapping:
                     # context, children could be out of order
                     if set(treespec.context) != set(other_treespec.context):
                         raise_mismatch_error(

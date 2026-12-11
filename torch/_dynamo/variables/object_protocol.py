@@ -35,16 +35,19 @@ from torch._C._dynamo import (
     PyTypeSlots,
 )
 from torch._library.fake_class_registry import FakeScriptObject
+from torch.fx.experimental.symbolic_shapes import guard_or_false
 
 from .. import config, graph_break_hints, polyfills, variables
 from ..current_scope_id import current_scope_id
 from ..exc import (
     handle_observed_exception,
     ObservedAttributeError,
+    ObservedException,
     ObservedTypeError,
     raise_attribute_error,
     raise_observed_exception,
     raise_type_error,
+    raise_value_error,
     UnhandledDescriptorError,
     unimplemented,
     unimplemented_identity,
@@ -697,6 +700,68 @@ def generic_size(
     if obj.tp_as_sequence.sq_length:
         return obj.sq_length_impl(tx)
     return pymapping_size(tx, obj)
+
+
+def pyobject_length_hint(
+    tx: "InstructionTranslatorBase", obj: VariableTracker, default: int
+) -> VariableTracker:
+    """Mirrors PyObject_LengthHint: try __len__, then __length_hint__, falling
+    back to default for a missing slot, a TypeError raised by the slot, or a
+    NotImplemented result.
+
+    ref: https://github.com/python/cpython/blob/v3.13.3/Objects/abstract.c#L88-L150
+    """
+    from .tensor import SymNodeVariable
+
+    obj_type = maybe_get_python_type(obj)
+    if obj.tp_as_sequence.sq_length or obj.tp_as_mapping.mp_length:
+        try:
+            return generic_size(tx, obj)
+        except ObservedException:
+            if not issubclass(
+                tx.exn_vt_stack.get_raised_exception().python_type(), TypeError
+            ):
+                raise
+            handle_observed_exception(tx)
+
+    if mro_lookup(obj_type, "__length_hint__") is NO_SUCH_SUBOBJ:
+        return ConstantVariable.create(default)
+    try:
+        hint = obj.call_method(tx, "__length_hint__", [], {})
+    except ObservedException:
+        if not issubclass(
+            tx.exn_vt_stack.get_raised_exception().python_type(), TypeError
+        ):
+            raise
+        handle_observed_exception(tx)
+        return ConstantVariable.create(default)
+
+    if hint.is_constant_match(NotImplemented):
+        return ConstantVariable.create(default)
+    hint_type = maybe_get_python_type(hint)
+    if not issubclass(hint_type, int):
+        if sys.version_info >= (3, 15):
+            err_msg = f"{obj.python_qualified_name()}.__length_hint__() must return an int, not {hint.python_qualified_name()}"
+        else:
+            err_msg = f"__length_hint__ must be an integer, not {hint_type.__name__}"
+        raise_type_error(tx, err_msg)
+    if sys.version_info >= (3, 15):
+        negative_msg = f"{obj.python_qualified_name()}.__length_hint__() must return a non-negative int"
+    else:
+        negative_msg = "__length_hint__() should return >= 0"
+    if isinstance(hint, SymNodeVariable) and isinstance(hint.sym_num, torch.SymInt):
+        # Stay symbolic so a size-derived hint does not recompile per size.
+        if guard_or_false(hint.sym_num < 0):
+            raise_value_error(tx, negative_msg)
+        return hint
+    hint = specialize_symnode(hint)
+    if not hint.is_python_constant():
+        # e.g. a compile-time-only id(): cannot be range-checked, so unchecked.
+        return hint
+    val = pylong_as_ssize_t(tx, hint)
+    if val < 0:
+        raise_value_error(tx, negative_msg)
+    return ConstantVariable.create(val)
 
 
 def generic_is_true(
@@ -2436,7 +2501,17 @@ def generic_hash(
                 mro_attr_source(tx, klass, TypeSource(obj.source), "__hash__")
             return LazyConstantVariable.create(h, ObjectHashSource(obj.source))
     if is_fake:
-        return SourcelessBuilder.create_internal_fake_id(h, kind=FakeValueKind.HASH)
+        # Rebinding a native method and hashing it cannot invoke user code.
+        # Retain the operand so a graph break can resume with the runtime hash.
+        obj = obj.realize()
+        method = None
+        if type(obj) is variables.BoundBuiltinMethodVariable:
+            method = obj
+        elif type(obj) is variables.CallMethodVariable:
+            method = obj.as_bound_builtin_method(tx)
+        return SourcelessBuilder.create_internal_fake_id(
+            h, kind=FakeValueKind.HASH, obj=method
+        )
     return ConstantVariable.create(h)
 
 
@@ -2871,6 +2946,8 @@ def guard_slot_bindings(
 def _guard_getattribute(
     tx: "InstructionTranslatorBase", cls: type, source: Source
 ) -> None:
+    if is_constant_source(source):
+        return
     hook = mro_attr_source(tx, cls, source, "__getattribute__", raw_metadata=True)
     if hook is not None:
         owner = next(
