@@ -11,6 +11,7 @@ import torch.nn.functional as F
 from torch._dynamo.utils import rmse, same
 from torch._inductor.codegen.common import BackendFeature
 from torch._inductor.codegen.triton import TritonScheduling
+from torch._inductor.runtime.hints import DeviceProperties
 from torch._inductor.test_case import run_tests, TestCase
 from torch._inductor.utils import run_and_get_code
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
@@ -246,13 +247,30 @@ class TestOnlineSoftmax(TestCase):
         self.assertTrue(same(ref, act, tol=1e-2))
 
         if nrow == 2048 and dim == 0:
-            # The number of Triton kernels depends on backend-specific split
-            # reduction heuristics, which are not portable across devices.
-            # Assert the observable contract instead of predicting it from
-            # multi_processor_count (an SM count on CUDA but a core count on
-            # some out-of-tree accelerators).
+            # Every backend must emit the online-softmax kernel, and at least
+            # one Triton kernel must be generated. This much is portable and
+            # catches the "no online-softmax at all" regression on any device.
             self.assertIn("online_softmax_reduce", code)
             self.assertTrue(code.count("def triton") >= 1)
+
+            # On CUDA, multi_processor_count is a real SM count, so the split
+            # reduction heuristic can be predicted exactly and this stays the
+            # only coverage that split reductions still compile. Keep that
+            # device-aware guard here rather than dropping it: with 2048
+            # outputs the heuristic does not split when num_sm * 2 * 32 <=
+            # 2048 (i.e. <= 32 SMs), and splits into two passes otherwise.
+            # Non-CUDA backends report a core count here, which has different
+            # semantics, so the portable assertions above are all we check.
+            if GPU_TYPE == "cuda" and torch.version.hip is None:
+                num_sm = DeviceProperties.create(
+                    torch.device(GPU_TYPE)
+                ).multi_processor_count
+                expected_kernels = 1 if 2048 >= num_sm * 2 * 32 else 2
+                self.assertTrue(
+                    code.count("def triton") >= expected_kernels,
+                    f"expected >= {expected_kernels} Triton kernels for "
+                    f"{num_sm} SMs, got {code.count('def triton')}",
+                )
         else:
             if nrow == 2 and dim == 0:
                 # persistent reduction triggered
