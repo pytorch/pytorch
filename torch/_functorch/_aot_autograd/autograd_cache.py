@@ -38,6 +38,7 @@ from torch._dynamo.utils import (
 from torch._functorch import config
 from torch._inductor.codecache import (
     _ident,
+    _TensorMetadataRef,
     add_ephemeral_timeout_increase_for_distributed,
     AOTAUTOGRAD_CACHE_PREFIX,
     BypassFxGraphCache,
@@ -851,6 +852,18 @@ class AOTAutogradCachePickler(FxGraphCachePickler):
                 extract_tensor_metadata_for_cache_key(obj)
             )
         return self._hash_pickled_value_for_cache(obj)
+
+    def _reduce_tensor_metadata_ref(
+        self, ref: _TensorMetadataRef
+    ) -> tuple[Callable[..., Any], tuple[Any, ...]]:
+        from torch.utils._python_dispatch import is_traceable_wrapper_subclass
+
+        tensor = ref.tensor
+        if hasattr(tensor, "_stable_hash_for_caching") or is_traceable_wrapper_subclass(
+            tensor
+        ):
+            return self._reduce_tensor_subclass(tensor)
+        return super()._reduce_tensor_metadata_ref(ref)
 
     def _reduce_tensor_subclass(
         self, tensor: torch.Tensor
