@@ -13143,11 +13143,13 @@ class TestNNDeviceType(NNTestCase):
         else:
             yield backward(grad_output, inp, *args)
 
-    def _rocm_channel_lane_enabled(self, policy, device):
+    def _rocm_channel_lane_enabled(self, policy, device, dtype=torch.float):
+        if policy != "default":
+            return policy == "on"
+        if dtype == torch.bfloat16 and torch._C._cuda_getCompiledVersion() < 100300:
+            return False
         # Match both gfx1250 offload targets accepted by is_gfx1250(device).
-        if policy == "default":
-            return torch.cuda.get_device_properties(device).gcnArchName.split(":", 1)[0] in MI450_ARCH
-        return policy == "on"
+        return torch.cuda.get_device_properties(device).gcnArchName.split(":", 1)[0] in MI450_ARCH
 
     @staticmethod
     def _rocm_expects_channel_lane(enabled, inp, grid, mode, mask):
@@ -13609,29 +13611,31 @@ class TestNNDeviceType(NNTestCase):
         # it cannot select the channel kernel for C < 3, for grid-gradient-only
         # calls on non-channels-last input or in nearest mode. "1" and "0"
         # force the channel-parallel kernel on and off; any other value is
-        # ignored with a warning, leaving the architecture default. An eligible
+        # ignored with a warning, leaving the default policy. An eligible
         # channels-last call requesting grad_input copies its scratch exactly
         # when the kernel runs.
         bw = torch.ops.aten.grid_sampler_2d_backward.default
-        default = self._rocm_channel_lane_enabled("default", device)
-        inp = torch.randn(1, 8, 8, 8, device=device).contiguous(memory_format=torch.channels_last)
-        grad_output = torch.randn(1, 8, 4, 4, device=device).contiguous(
-            memory_format=torch.channels_last)
-        grid = torch.rand(1, 4, 4, 2, device=device) * 2 - 1
         name = "PYTORCH_ROCM_GRID_SAMPLER_CHANNEL_LANE"
-        values = [(None, default), ("1", True), ("0", False), ("true", default)]
-        if not IS_WINDOWS:  # an empty assignment unsets the variable on Windows
-            values.append(("", default))
-        for value, expect_channel in values:
-            with mock.patch.dict(os.environ), warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                os.environ.pop(name, None)
-                if value is not None:
-                    os.environ[name] = value
-                with torch.profiler.profile() as p:
-                    bw(grad_output, inp, grid, 0, 0, False, [True, True])
-            names = {e.name for e in p.events()}
-            self.assertEqual("aten::copy_" in names, expect_channel, msg=f"{name}={value!r}")
+        for dtype in (torch.float, torch.bfloat16):
+            default = self._rocm_channel_lane_enabled("default", device, dtype)
+            inp = torch.randn(1, 8, 8, 8, device=device, dtype=dtype).contiguous(
+                memory_format=torch.channels_last)
+            grad_output = torch.randn(1, 8, 4, 4, device=device, dtype=dtype).contiguous(
+                memory_format=torch.channels_last)
+            grid = torch.rand(1, 4, 4, 2, device=device, dtype=dtype) * 2 - 1
+            values = [(None, default), ("1", True), ("0", False), ("true", default)]
+            if not IS_WINDOWS:  # an empty assignment unsets the variable on Windows
+                values.append(("", default))
+            for value, expect_channel in values:
+                with self.subTest(dtype=dtype, value=value), mock.patch.dict(os.environ), warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    os.environ.pop(name, None)
+                    if value is not None:
+                        os.environ[name] = value
+                    with torch.profiler.profile() as p:
+                        bw(grad_output, inp, grid, 0, 0, False, [True, True])
+                    names = {e.name for e in p.events()}
+                    self.assertEqual("aten::copy_" in names, expect_channel)
 
         # An ignored value warns once per process, not on every eligible call.
         # A fresh process keeps this independent of the warning state of this

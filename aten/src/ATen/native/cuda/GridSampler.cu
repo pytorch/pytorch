@@ -424,8 +424,8 @@ namespace {
         kHipMaxGlobalWorkSize / rocm_grid_sampler_2d_backward_lanes(num_channels);
   }
 
-  // By default, enable the channel-parallel mapping only on the measured
-  // architecture. For debugging and testing,
+  // Default to the channel-parallel mapping on gfx1250 (including gfx1250-strict).
+  // BF16 is opt-in on builds older than ROCm 10.3. For debugging and testing,
   // PYTORCH_ROCM_GRID_SAMPLER_CHANNEL_LANE=1 enables it on any ROCm
   // architecture and =0 disables it; any other value is ignored, with a
   // warning once per process. The variable is read each time a call passes the
@@ -435,17 +435,27 @@ namespace {
   // below C = 32, on non-channels-last input or in nearest mode, and launches
   // beyond HIP limits. A forced value returns before the device lookup, so it
   // also applies to tensors without a device index, such as Meta tensors.
-  bool rocm_grid_sampler_2d_backward_arch_supported(c10::DeviceIndex device) {
-    // Not c10::utils::check_env, which warns on every call.
+  bool rocm_grid_sampler_2d_backward_arch_supported(const TensorBase& input) {
+    // check_env warns on each read of an invalid value.
     if (const auto value =
             c10::utils::get_env("PYTORCH_ROCM_GRID_SAMPLER_CHANNEL_LANE")) {
-      if (*value == "0" || *value == "1") {
-        return *value == "1";
+      if (*value == "0") {
+        return false;
+      }
+      if (*value == "1") {
+        return true;
       }
       TORCH_WARN_ONCE(
           "Ignoring invalid value for PYTORCH_ROCM_GRID_SAMPLER_CHANNEL_LANE: ",
           *value, "; valid values are 0 or 1.");
     }
+#if ROCM_VERSION < 100300
+    // BF16 qualification on gfx1250 is still open for these SDKs.
+    if (input.scalar_type() == ScalarType::BFloat16) {
+      return false;
+    }
+#endif
+    const auto device = input.get_device();
     return device >= 0 && at::cuda::detail::is_gfx1250(device);
   }
 
@@ -1521,7 +1531,7 @@ RocmGridSampler2dBackwardDispatch rocm_grid_sampler_2d_backward_dispatch(
       (channels_last || input_requires_grad) &&
       rocm_grid_sampler_2d_backward_use_channel_lane(
           C, channels_last, input_requires_grad, nblocks_nhw) &&
-      rocm_grid_sampler_2d_backward_arch_supported(input.get_device());
+      rocm_grid_sampler_2d_backward_arch_supported(input);
   dispatch.scratch = dispatch.channel_lane && wants_scratch;
   return dispatch;
 }
