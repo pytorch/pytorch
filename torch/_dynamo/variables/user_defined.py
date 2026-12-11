@@ -75,6 +75,7 @@ from ..source import (
     GetItemSource,
     is_constant_source,
     RandomValueSource,
+    TypeDictSource,
     TypeMROSource,
     TypeSource,
     UnspecializedParamBufferSource,
@@ -144,6 +145,7 @@ from .exception import ExceptionVariable
 from .hashable import HashableTracker
 from .lists import DequeVariable, ListVariable, TupleVariable
 from .object_protocol import (
+    _mro_entry_source,
     _resolve_descriptor_get,
     generic_is_true,
     guard_mro_absent,
@@ -4697,11 +4699,124 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         # Unknown C hashes are hashable but graph-break in tp_hash_impl.
         return type(self.value).__hash__ is not None
 
+    def hash_pending_slot(
+        self, tx: "InstructionTranslatorBase"
+    ) -> tuple[int, bool] | None:
+        effects = tx.output.side_effects
+        if not effects.store_attr_mutations:
+            return None
+        cls = self.python_type()
+        changed = False
+        source = None
+        for index, (base, namespace) in enumerate(iter_mro_static_dicts(cls)):
+            if base in effects and effects.has_pending_mutation_of_attr(
+                effects[base], "__hash__"
+            ):
+                if (
+                    not changed
+                    and self.cls_source is not None
+                    and not is_constant_source(self.cls_source)
+                ):
+                    source = self.cls_source
+                    # Pin the MRO and classes skipped before the first pending write.
+                    mro_attr_source(tx, cls, source, "__hash__")
+                changed = True
+                method = effects.load_attr(effects[base], "__hash__", deleted_ok=True)
+                if isinstance(method, variables.DeletedVariable):
+                    continue
+                break
+            if "__hash__" in namespace:
+                if not changed:
+                    return None
+                slot_source = (
+                    DictGetItemSource(
+                        TypeDictSource(_mro_entry_source(cls, source, index)),
+                        "__hash__",
+                    )
+                    if source is not None
+                    else None
+                )
+                method = VariableTracker.build(tx, namespace["__hash__"], slot_source)
+                break
+            if source is not None:
+                namespace_source = TypeDictSource(_mro_entry_source(cls, source, index))
+                install_guard(
+                    namespace_source.make_guard(
+                        functools.partial(
+                            GuardBuilder.DICT_NOT_CONTAINS, key="__hash__"
+                        )
+                    )
+                )
+        else:
+            return None
+        if method.is_constant_none():
+            raise_type_error(tx, f"unhashable type: '{self.python_type_name()}'")
+        if isinstance(method, variables.SkipFunctionVariable) and isinstance(
+            descriptor := method.value, types.WrapperDescriptorType
+        ):
+            from .builder import VariableBuilder
+
+            method = VariableBuilder.create_internal_wrapper_descriptor(
+                descriptor,
+                VariableTracker.build(tx, descriptor.__objclass__),
+                method.source,
+            )
+        if (
+            isinstance(method, variables.WrapperDescriptorVariable)
+            or method.python_type() is types.FunctionType
+        ):
+            result = method.call_function(tx, [self], {})
+        else:
+            if mro_lookup(method.python_type(), "__get__") is not NO_SUCH_SUBOBJ:
+                method = method.tp_descr_get_impl(tx, self, self._class_vt(tx))
+            result = method.call_function(tx, [], {})
+        return self._custom_hash_result(tx, result)
+
+    def _custom_hash_result(
+        self, tx: "InstructionTranslatorBase", result: VariableTracker
+    ) -> tuple[int, bool]:
+        from .constant import FakeIdVariable
+
+        if isinstance(result, FakeIdVariable):
+            return result.value, True
+        if isinstance(result, variables.SymNodeVariable):
+            return _normalize_custom_hash(int(result.evaluate_expr())), False
+        # CPython's slot_tp_hash validates PyLong_Check(res):
+        # https://github.com/python/cpython/blob/e76aa128fe/Objects/typeobject.c#L9543-L9548
+        try:
+            result_type = result.python_type()
+        except NotImplementedError:
+            result_type = None
+        if result_type is not None and not issubclass(result_type, int):
+            raise_observed_exception(
+                TypeError,
+                tx,
+                args=[
+                    f"__hash__ method should return an integer, "
+                    f"not '{result_type.__name__}'"
+                ],
+            )
+        if not result.is_python_constant():
+            unimplemented(
+                gb_type="Non-constant __hash__ return",
+                context=f"tp_hash_impl {self}",
+                explanation=f"__hash__ returned a non-constant "
+                f"{type(result).__name__}.",
+                hints=[
+                    "Ensure that your custom __hash__ function returns an integer.",
+                    *graph_break_hints.USER_ERROR,
+                ],
+            )
+        return _normalize_custom_hash(result.as_python_constant()), False
+
     def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
         # Mirrors CPython's slot_tp_hash which looks up __hash__ via the MRO:
         # https://github.com/python/cpython/blob/e76aa128fe/Objects/typeobject.c#L9521-L9565
         # __hash__ = None → PyObject_HashNotImplemented:
         # https://github.com/python/cpython/blob/e76aa128fe/Objects/typeobject.c#L8066-L8085
+
+        if (pending := self.hash_pending_slot(tx)) is not None:
+            return pending
 
         if self.inherits_base_slot("__hash__"):
             # self is-a base VT (multiple inheritance); use its hash on self.
@@ -4723,40 +4838,9 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                 method_var = self.resolve_type_attr(
                     tx, "__hash__", type_hash, source=None
                 )
-                result = method_var.call_function(tx, [], {})
-                from .constant import FakeIdVariable
-
-                if isinstance(result, FakeIdVariable):
-                    return result.value, True
-                if isinstance(result, variables.SymNodeVariable):
-                    return _normalize_custom_hash(int(result.evaluate_expr())), False
-                # CPython's slot_tp_hash validates PyLong_Check(res):
-                # https://github.com/python/cpython/blob/e76aa128fe/Objects/typeobject.c#L9543-L9548
-                try:
-                    result_type = result.python_type()
-                except NotImplementedError:
-                    result_type = None
-                if result_type is not None and not issubclass(result_type, int):
-                    raise_observed_exception(
-                        TypeError,
-                        tx,
-                        args=[
-                            f"__hash__ method should return an integer, "
-                            f"not '{result_type.__name__}'"
-                        ],
-                    )
-                if not result.is_python_constant():
-                    unimplemented(
-                        gb_type="Non-constant __hash__ return",
-                        context=f"tp_hash_impl {self}",
-                        explanation=f"__hash__ returned a non-constant "
-                        f"{type(result).__name__}.",
-                        hints=[
-                            "Ensure that your custom __hash__ function returns an integer.",
-                            *graph_break_hints.USER_ERROR,
-                        ],
-                    )
-                return _normalize_custom_hash(result.as_python_constant()), False
+                return self._custom_hash_result(
+                    tx, method_var.call_function(tx, [], {})
+                )
             try:
                 in_allowlist = type_hash in _safe_c_tp_hash_funcs()
             except TypeError:

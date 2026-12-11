@@ -138,6 +138,34 @@ class CustomNewSetTests(_BaseSetTests):
 
 
 class MiscTests(torch._dynamo.test_case.TestCase):
+    def test_isdisjoint_ignores_unused_operand(self):
+        counter = CompileCounter()
+
+        @torch.compile(backend=counter, fullgraph=True)
+        def fn(x, tail):
+            return x + int({x}.isdisjoint((x, tail)))
+
+        x = torch.ones(1)
+        for tail in (((), ()), object()):
+            self.assertEqual(fn(x, tail), x)
+        self.assertEqual(counter.frame_count, 1)
+
+    def test_union_ignores_operand_after_unhashable_item(self):
+        counter = CompileCounter()
+
+        @torch.compile(backend=counter, fullgraph=True)
+        def fn(x, tail):
+            try:
+                {x}.union([[], tail])
+            except TypeError:
+                return x + 1
+            return x
+
+        x = torch.ones(1)
+        for tail in (((), ()), object()):
+            self.assertEqual(fn(x, tail), x + 1)
+        self.assertEqual(counter.frame_count, 1)
+
     def test_isdisjoint_with_generator(self):
         n = 0
 
@@ -1063,6 +1091,13 @@ class _SetKeyCoercionMixin:
 
 class SetTests(_SetBase, _SetKeyCoercionMixin, _BaseSetTests):
     thetype = set
+
+    @make_dynamo_test
+    def test_isdisjoint_cyclic_operand(self):
+        cycle = []
+        cycle.append(cycle)
+        self.assertFalse({1}.isdisjoint([1, cycle]))
+        self.assertRaises(TypeError, {1}.isdisjoint, [2, cycle])
 
     def test_in_frozenset(self):
         super().test_in_frozenset()

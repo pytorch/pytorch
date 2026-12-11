@@ -759,8 +759,18 @@ class BoundBuiltinMethodVariable(VariableTracker):  # noqa: RVT001
         )
 
     def key_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
+        filtered = guards._method_identity_guards_filtered(tx)
+        tracker = tx.output.builtin_method_keys
+        tracker.track(tx, unguarded=self.value is None or filtered)
+        if self.value is not None:
+            return hash(self.value), filtered
+        obj = self.obj.realize()
+        if obj.source is not None:
+            receiver = tracker.add_receiver(tx, obj.source)
+            return hash(_bind_builtin_method(self.descriptor, receiver)), True
         if self._has_fresh_receiver():
-            return id(self.obj.realize()), True  # equality also checks the C function
+            return id(obj), True  # equality also checks the C function
+        # Constant receivers may alias inputs but cannot join a source guard.
         return self.tp_hash_impl(tx)
 
     def call_getattr_fallback(
