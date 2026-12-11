@@ -7588,6 +7588,56 @@ class GraphModule(torch.nn.Module):
         x = torch.ones(3)
         self.assertEqual(fn(x), x + 1)
 
+    def test_builtin_method_self(self):
+        @torch.compile(backend="eager", fullgraph=True)
+        def fn(x, l):
+            d = {"a": 1}
+            return x + 1, l.append.__self__ is l, d.pop.__self__ is d
+
+        _, l_ok, d_ok = fn(torch.ones(3), [1])
+        self.assertTrue(l_ok)
+        self.assertTrue(d_ok)
+
+    def test_cell_contents(self):
+        @torch.compile(backend="eager", fullgraph=True)
+        def fn(x):
+            def g():
+                return b
+
+            try:
+                g.__closure__[0].cell_contents
+            except ValueError:
+                empty_err = True
+            b = 1
+
+            a = 5
+
+            def f():
+                return a
+
+            c = f.__closure__[0]
+            c.cell_contents = 9
+            after_set = (c.cell_contents, f(), a)
+            del c.cell_contents
+            try:
+                c.cell_contents
+            except ValueError:
+                read_err = True
+            try:
+                f()
+            except NameError:
+                call_err = True
+            try:
+                a
+            except UnboundLocalError:
+                local_err = True
+            return x + b, empty_err, after_set, read_err, call_err, local_err
+
+        x = torch.ones(3)
+        out, *flags = fn(x)
+        self.assertEqual(out, x + 1)
+        self.assertEqual(flags, [True, (9, 9, 9), True, True, True])
+
     def test_disable_on_method_still_graph_breaks(self):
         """`torch.compiler.disable` on a method must keep skipping inlining.
 
