@@ -74,6 +74,7 @@ class GuardedCode:
     guard_manager: GuardFn
     compile_id: CompileId
     trace_annotation: str = "Unknown"
+    run_original: bool = False
 
 
 @dataclasses.dataclass

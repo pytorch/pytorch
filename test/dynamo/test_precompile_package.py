@@ -400,6 +400,39 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         loaded = AOTCompiledFunction.deserialize(data, guard_globals=globals())
         self.assertFalse(loaded.guard_check(x, point))
 
+    @torch._dynamo.config.patch(strict_precompile=True)
+    def test_native_method_guards_survive_serialization(self):
+        def fn(x, left, right, method):
+            equal = list.count.__get__(left) == list.count.__get__(right)
+            return x + equal, x + left[0][0], method.__qualname__
+
+        receiver = collections.OrderedDict()
+        base = dict.__setitem__.__get__(receiver)
+        # Unused list and tuple elements must not serialize their receivers.
+        left = [(1, threading.Lock().__eq__), threading.Lock().__eq__]
+        x, right = torch.ones(1), left.copy()
+        compiled = _aot_compile(fn, x, left.copy(), right.copy(), base)
+        data = AOTCompiledFunction.serialize(compiled).serialized_data
+        loaded = AOTCompiledFunction.deserialize(data, guard_globals=globals())
+        self.assertEqual(loaded(x, left, right, base), fn(x, left, right, base))
+        self.assertFalse(loaded.guard_check(x, left, left, base))
+        self.assertFalse(loaded.guard_check(x, left, right, receiver.__setitem__))
+
+    def test_saved_native_classmethod_after_shadowing(self):
+        def fn(x, method):
+            return method(x)
+
+        x, saved = torch.ones(1), _Doubling.apply
+        compiled = _aot_compile(fn, x, saved)
+        data = AOTCompiledFunction.serialize(compiled).serialized_data
+        with mock.patch.object(
+            _Doubling, "apply", staticmethod(torch.autograd.Function.apply)
+        ):
+            loaded = AOTCompiledFunction.deserialize(data, guard_globals=globals())
+            self.assertTrue(loaded.guard_check(x, saved))
+            self.assertEqual(loaded(x, saved), saved(x))
+            self.assertFalse(loaded.guard_check(x, _Doubling.apply))
+
     @parametrize("instance_type", [_MROBase, _MROLeft])
     @parametrize(
         "kind", ["scalar", "tuple", "list", "dict", "set", "attribute", "enum", "class"]
@@ -877,7 +910,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         control_state, _ = _kept_types(control)
         # The kept keys-match is all that tells the two artifacts' guards apart
         # beyond the identity guards on objects a load resolves by reference
-        # (G['pytree'], two of its classes and torch), which the pre-check's type
+        # (G['pytree'], its referenced classes and torch), which the pre-check's type
         # tests drop. Counted per type, because a set of type names hides a
         # second divergence in a type that keeps another instance.
         self.assertIn("DICT_KEYS_MATCH", kept)
@@ -902,7 +935,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
             {
                 "DICT_KEYS_MATCH": 1,
                 "MODULE_MATCH": 1,
-                "CLASS_MATCH": class_matches,
+                "CLASS_MATCH": class_matches + 1,  # pytree realizes type(x) as a key
                 "ID_MATCH": id_matches,
                 "FUNCTION_CODE_MATCH": 6,
             },

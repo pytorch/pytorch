@@ -18,7 +18,7 @@ from typing_extensions import TypeIs
 import torch
 from torch._dynamo.source import GetItemSource
 
-from .. import graph_break_hints, variables
+from .. import config, graph_break_hints, variables
 from ..exc import raise_observed_exception, unimplemented, unimplemented_identity
 from ..utils import common_constant_types, is_identity_singleton, np, unpack_iterable
 from .base import (
@@ -606,7 +606,10 @@ class StrConstantVariable(ConstantVariable):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        return variables.StringFormatVariable.create(tx, self.value, args, kwargs)
+        from .builder import SourcelessBuilder
+
+        formatter = SourcelessBuilder.create_internal_builtin(str.format)
+        return formatter.call_format(tx, self, *args, **kwargs)
 
     tp_methods = {
         **_tp_methods,
@@ -734,7 +737,14 @@ class FakeIdVariable(VariableTracker):
 
     def guard_as_python_constant(self) -> int:
         if self.kind is FakeValueKind.HASH:
-            unimplemented_identity("Conversion of compile-time-only hash value")
+            from ..symbolic_convert import InstructionTranslator
+
+            tx = InstructionTranslator.current_tx()
+            unimplemented_identity(
+                "Conversion of compile-time-only hash value",
+                cache_eager=self.obj is None
+                and not (tx.export or tx.output.package or config.caching_precompile),
+            )
         return self.value
 
     def is_python_constant(self) -> bool:
@@ -747,8 +757,7 @@ class FakeIdVariable(VariableTracker):
         return hash(self.value), True
 
     def tp_repr_impl(self, tx: InstructionTranslatorBase) -> VariableTracker:
-        if self.kind is FakeValueKind.HASH:
-            unimplemented_identity("Conversion of compile-time-only hash value")
+        self.guard_as_python_constant()
         return _IdStringVariable.from_id(self)
 
     def nb_bool_impl(self, tx: InstructionTranslatorBase) -> VariableTracker:
@@ -863,6 +872,19 @@ class FakeIdVariable(VariableTracker):
         return self._create(self.value, kind=self.kind)
 
     def reconstruct(self, codegen: Any) -> None:
+        tx = codegen.tx
+        if (
+            self.kind is FakeValueKind.HASH
+            and self.obj is not None
+            and not tx.one_graph
+            and not (tx.export or tx.output.package or config.caching_precompile)
+        ):
+            from ..bytecode_transformation import create_call_function
+
+            codegen.add_push_null(lambda: codegen.load_import_from("builtins", "hash"))
+            codegen(self.obj)
+            codegen.extend_output(create_call_function(1, False))
+            return
         self.guard_as_python_constant()
         unimplemented(
             gb_type="Reconstruction of FakeIdVariable",

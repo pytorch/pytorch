@@ -286,11 +286,13 @@ class _CapturePackage(CompilePackage):
         super().add_guarded_code(guards_state, dynamo_code, compile_on_one_rank)
         self._keep_compile_ops()
 
-    def record_eager_fallback(self, code: types.CodeType) -> None:
-        super().record_eager_fallback(code)
+    def record_eager_fallback(
+        self, code: types.CodeType, *, per_input: bool = False
+    ) -> None:
+        super().record_eager_fallback(code, per_input=per_input)
         # Only the ops of the compile that gave up on this frame, not those a
         # bypassed compile of another frame left behind.
-        if code is self._compile_ops.code:
+        if not per_input and code is self._compile_ops.code:
             self._keep_compile_ops()
         self._compile_ops = _CompileGraphBreakOps()
 

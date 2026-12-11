@@ -327,6 +327,8 @@ class _DynamoCodeCacheEntry:
     # variants, an installed precompile artifact serves them and runs a call
     # they miss eagerly instead of refusing it.
     eager_fallback: bool = False
+    # The runtime cached an eager path under process-local guards the package cannot replay.
+    has_unrecorded_fallback: bool = False
 
     def without_compiled_code(self) -> "_DynamoCodeCacheEntry":
         """Return a copy with no guarded codes or backend ids, and with
@@ -881,12 +883,17 @@ class CompilePackage:
         for backend_id in _backend_ids_from_code(dynamo_code):
             self._add_backend_id(backend_id)
 
-    def record_eager_fallback(self, code: types.CodeType) -> None:
-        """Note that Dynamo gave up on ``code`` and skips it from now on (see
-        ``_DynamoCodeCacheEntry``)."""
+    def record_eager_fallback(
+        self, code: types.CodeType, *, per_input: bool = False
+    ) -> None:
         entry = self._codes.get(code)
         if entry is not None:
-            entry.eager_fallback = True
+            if per_input:
+                entry.has_unrecorded_fallback = True
+                # A cache load must still try compiling other inputs to this frame.
+                entry.bypassed = not entry.guarded_codes
+            else:
+                entry.eager_fallback = True
 
     def add_inlined_source(self, sources: list[types.CodeType]) -> None:
         if self._current_entry is None:

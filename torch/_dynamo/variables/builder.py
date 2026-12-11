@@ -47,6 +47,7 @@ from typing import Any, cast, NamedTuple, NoReturn, overload, TYPE_CHECKING, Uni
 import sympy
 
 import torch
+import torch._dynamo.guards as dynamo_guards
 from torch import SymInt
 from torch._custom_class_base import CustomClassBase
 from torch._dispatch.python import enable_python_dispatcher
@@ -1462,7 +1463,10 @@ class VariableBuilder:
         elif istype(value, frozenset) and all(
             (
                 # For DBR quantization, we could get a frozenset of torch funcs.
-                (type(x) is types.BuiltinMethodType and x.__module__ == "torch")
+                (
+                    issubclass(type(x), types.BuiltinMethodType)
+                    and x.__module__ == "torch"
+                )
                 or
                 # Another commonly used frozenset of types.
                 x in torch.utils._pytree.BUILTIN_TYPES
@@ -1669,7 +1673,7 @@ class VariableBuilder:
                 ),
             )
         elif (
-            isinstance(value, types.MethodType)
+            issubclass(type(value), (types.MethodType, types.BuiltinMethodType))
             and istype(
                 getattr(value, "__self__", None), torch.autograd.function.FunctionMeta
             )
@@ -1677,6 +1681,16 @@ class VariableBuilder:
             and value == getattr(value.__self__, "apply", None)
         ):
             # handle aliased autograd function `apply` calls
+            if isinstance(value, types.BuiltinMethodType):
+                obj_source = AttrSource(self.source, "__self__")
+                obj = VariableBuilder(self.tx, obj_source)(value.__self__)
+                self.install_guards(GuardBuilder.BUILTIN_MATCH)
+                descriptor = cast(Any, find_bound_builtin_method_descriptor(value))
+                if descriptor is None:
+                    raise AssertionError("Expected builtin apply descriptor")
+                return BoundBuiltinMethodVariable(
+                    descriptor, obj, value=value, source=self.source
+                )
             install_guard(
                 AttrSource(self.get_source(), "__func__").make_guard(
                     GuardBuilder.CLOSURE_MATCH
@@ -2081,7 +2095,7 @@ class VariableBuilder:
                         explanation="Dynamo cannot safely wrap the class receiver without invoking metaclass hooks.",
                         hints=[*graph_break_hints.SUPPORTABLE],
                     )
-            self.install_guards(GuardBuilder.ID_MATCH)
+            dynamo_guards.install_builtin_method_guard(self.tx, self.source, value)
             obj_source = self.source and AttrSource(self.source, "__self__")
             obj_vt = VariableTracker.build(self.tx, method_self, obj_source)
             return BoundBuiltinMethodVariable(
@@ -2191,30 +2205,27 @@ class VariableBuilder:
             self.install_guards(GuardBuilder.TYPE_MATCH)
             result = PropertyVariable(value, source=self.source)
             return self.tx.output.side_effects.track_object_existing(value, result)
-        elif isinstance(value, types.MethodWrapperType):
+        elif type(value) is types.MethodWrapperType:
             # Attribute lookup can create a fresh method-wrapper. For descriptor
             # receivers, guard the receiver and operation instead of wrapper identity.
-            descriptor = inspect.getattr_static(type(value.__self__), value.__name__)
+            descriptor = inspect.getattr_static(value.__objclass__, value.__name__)
             if not isinstance(descriptor, types.WrapperDescriptorType):
                 raise AssertionError(
                     f"expected WrapperDescriptorType, got {type(descriptor)}"
                 )
             obj_source = self.source and AttrSource(self.source, "__self__")
-            if (
-                obj_source is not None
-                and not is_constant_source(obj_source)
-                and isinstance(
-                    value.__self__,
-                    (types.GetSetDescriptorType, types.MemberDescriptorType),
-                )
-            ):
+            if obj_source is not None and not is_constant_source(obj_source):
                 self.install_guards(GuardBuilder.TYPE_MATCH)
                 install_guard(
                     AttrSource(self.source, "__name__").make_guard(
                         GuardBuilder.EQUALS_MATCH
                     )
                 )
-                install_guard(obj_source.make_guard(GuardBuilder.ID_MATCH))
+                owner_source = AttrSource(self.source, "__objclass__")
+                install_guard(owner_source.make_guard(GuardBuilder.BUILTIN_MATCH))
+                descriptors = (types.GetSetDescriptorType, types.MemberDescriptorType)
+                if isinstance(value.__self__, descriptors):
+                    install_guard(obj_source.make_guard(GuardBuilder.ID_MATCH))
             obj_vt = VariableTracker.build(self.tx, value.__self__, obj_source)
             return MethodWrapperVariable(descriptor, obj_vt)
         elif issubclass(type(value), type) and issubclass(value, BaseException):
@@ -5744,8 +5755,8 @@ class SourcelessBuilder:
             if issubclass(type(value), type) and issubclass(value, BaseException):
                 return UserDefinedExceptionClassVariable(value)
             return UserDefinedClassVariable(value)
-        elif isinstance(value, types.MethodWrapperType):
-            descriptor = inspect.getattr_static(type(value.__self__), value.__name__)
+        elif type(value) is types.MethodWrapperType:
+            descriptor = inspect.getattr_static(value.__objclass__, value.__name__)
             if not isinstance(descriptor, types.WrapperDescriptorType):
                 raise AssertionError(
                     f"expected WrapperDescriptorType, got {type(descriptor)}"
