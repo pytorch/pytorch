@@ -1,6 +1,7 @@
 import functools
 import inspect
 import os
+import re
 from collections import OrderedDict
 from functools import cached_property
 from typing import Any
@@ -21,6 +22,28 @@ def _max_tmem_columns(arch: int | str | None) -> int:
     # Mirrors CompiledKernel._init_handles; Triton 3.8 added sm_107's 576 columns:
     # https://github.com/triton-lang/triton/commit/ab592f012f37f2c2ffc9ceda6c5b49b3c37c9036
     return 576 if arch == 107 and get_triton_version() >= (3, 8) else 512
+
+
+def uses_static_amd_lds() -> bool:
+    # AMD LDS is allocated statically since Triton 3.10, so HIP launches request no
+    # dynamic shared memory: https://github.com/triton-lang/triton/pull/12715
+    # fbTriton 3.9 backports it.
+    min_static_lds_version = (3, 9) if has_fbtriton() else (3, 10)
+    return get_triton_version() >= min_static_lds_version
+
+
+_AMDHSA_STATIC_LDS = re.compile(r"\.amdhsa_group_segment_fixed_size\s+(\d+)")
+
+
+def hip_kernel_uses_static_lds(amdgcn: object, shared: int) -> bool:
+    # The version gate alone is not enough: a build can report a gated version
+    # without carrying #12715, and its kernels address all of `shared` as dynamic
+    # LDS. Request no dynamic LDS only when the kernel's own descriptor already
+    # reserves `shared` statically.
+    if shared == 0 or not uses_static_amd_lds() or not isinstance(amdgcn, str):
+        return False
+    match = _AMDHSA_STATIC_LDS.search(amdgcn)
+    return match is not None and int(match.group(1)) >= shared
 
 
 @functools.lru_cache(None)
@@ -571,9 +594,6 @@ class StaticallyLaunchedCudaKernel(StaticallyLaunchedTritonKernel):
         if "hsaco" in kernel.asm:
             # pyrefly: ignore [missing-attribute]
             self.cubin_raw = kernel.asm["hsaco"]
-            # fbTriton 3.9 backports upstream Triton 3.10's static LDS.
-            min_static_lds_version = (3, 9) if has_fbtriton() else (3, 10)
-            self.uses_static_lds = get_triton_version() >= min_static_lds_version
 
         # pyrefly: ignore [missing-attribute]
         elif "cubin" in kernel.asm:
@@ -589,6 +609,13 @@ class StaticallyLaunchedCudaKernel(StaticallyLaunchedTritonKernel):
                 "Expected either 'hsaco' (ROCm) or 'cubin' (CUDA) in kernel.asm"
             )
         super().__init__(kernel)
+        # pyrefly: ignore [missing-attribute]
+        if "hsaco" in kernel.asm:
+            self.uses_static_lds = hip_kernel_uses_static_lds(
+                # pyrefly: ignore [missing-attribute]
+                kernel.asm.get("amdgcn"),
+                self.shared,
+            )
 
     def load_kernel(self, device: int) -> None:
         # Match Triton's load-time check so _make_launchers can retry num_stages=1.
