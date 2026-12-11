@@ -34,6 +34,7 @@ from torch._inductor.graph import GraphLowering
 from torch._inductor.test_case import run_tests, TestCase as InductorTestCase
 from torch._inductor.virtualized import V
 from torch._subclasses.fake_tensor import is_fake_tensor
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
@@ -2495,6 +2496,155 @@ class TestReinplacingPassCorrectness(InductorTestCase):
 
         self.assertEqual(self.get_not_inplaced_count(gm.graph), 1)
 
+    def _count_copies(self, graph):
+        return sum(node.target is aten.copy_.default for node in graph.nodes)
+
+    @parametrize("enable_v2", [False, True])
+    @parametrize("decompose", [False, True])
+    def test_copy_back_after_reinplace(self, enable_v2, decompose):
+        def f(x):
+            if enable_v2:
+                af = auto_functionalized_v2(
+                    torch.ops.test_view.boo.default, _x_base_index=0, _all_bases=[x]
+                )
+            else:
+                af = auto_functionalized(torch.ops.test_view.boo.default, x=x)
+            aten.copy_.default(x, af[1])
+            return ()
+
+        x = torch.tensor([0.0, 0.5, 1.0])
+        gm = make_fx(f, tracing_mode="fake")(x)
+        self.assertEqual(self._count_copies(gm.graph), 1)
+        reinplace_inplaceable_ops_core(
+            gm.graph, rewire_auto_functionalized_outputs=decompose
+        )
+        self.assertEqual(self.get_not_inplaced_count(gm.graph), 0)
+        self.assertEqual(self._count_copies(gm.graph), 0 if decompose else 1)
+        if decompose:
+            with V.set_fake_mode(
+                detect_fake_mode(next(iter(gm.graph.nodes)).meta["val"])
+            ):
+                decompose_auto_functionalized(gm.graph)
+        gm.graph.lint()
+        gm.recompile()
+        actual = x.clone()
+        gm(actual)
+        self.assertEqual(actual, x.sin())
+
+    @parametrize("enable_v2", [False, True])
+    def test_copy_back_after_earlier_reinplace(self, enable_v2):
+        def f(x, indices, values):
+            updated = aten.index_put.default(x, [indices], values)
+            x.copy_(updated)
+            op = torch.ops.test_view.boo.default
+            if enable_v2:
+                af = auto_functionalized_v2(op, _x_base_index=0, _all_bases=[updated])
+            else:
+                af = auto_functionalized(op, x=updated)
+            x.copy_(af[1])
+            return ()
+
+        x = torch.tensor([0.0, 0.5, 1.0])
+        indices, values = torch.tensor([1]), torch.tensor([2.0])
+        gm = make_fx(f, tracing_mode="fake")(x, indices, values)
+        first_copy = next(n for n in gm.graph.nodes if n.target is aten.copy_.default)
+        first_copy.replace_all_uses_with(first_copy.args[0])
+        reinplace_inplaceable_ops_core(
+            gm.graph, rewire_auto_functionalized_outputs=True
+        )
+        self.assertEqual(self.get_not_inplaced_count(gm.graph), 0)
+        self.assertEqual(self._count_copies(gm.graph), 0)
+        with V.set_fake_mode(detect_fake_mode(next(iter(gm.graph.nodes)).meta["val"])):
+            decompose_auto_functionalized(gm.graph)
+        gm.graph.lint()
+        gm.recompile()
+        expected = x.clone()
+        f(expected, indices, values)
+        gm(x, indices, values)
+        self.assertEqual(x, expected)
+
+    def test_copy_back_removed_for_each_base_functionalize_v2(self):
+        def f(x, y):
+            af = auto_functionalized_v2(
+                torch.ops._reinplacing.sin_cos.default,
+                x=x.clone(),
+                _out_sin_base_index=0,
+                _out_cos_base_index=1,
+                _all_bases=[x, y],
+            )
+            aten.copy_.default(x, af[1])
+            aten.copy_.default(y, af[2])
+            return ()
+
+        x, y = (torch.randn(3) for _ in range(2))
+        gm = make_fx(f, tracing_mode="fake")(x, y)
+        reinplace_inplaceable_ops_core(
+            gm.graph, rewire_auto_functionalized_outputs=True
+        )
+        gm.graph.lint()
+
+        self.assertEqual(self.get_not_inplaced_count(gm.graph), 0)
+        self.assertEqual(self._count_copies(gm.graph), 0)
+
+    @parametrize("enable_v2", [False, True])
+    def test_copy_back_of_repeated_input(self, enable_v2):
+        def f(inp, x):
+            op = torch.ops._reinplacing.sin_cos.default
+            if enable_v2:
+                af = auto_functionalized_v2(
+                    op,
+                    x=inp,
+                    _out_sin_base_index=0,
+                    _out_cos_base_index=1,
+                    _all_bases=[x, x],
+                )
+            else:
+                af = auto_functionalized(op, x=inp, out_sin=x, out_cos=x)
+            aten.copy_.default(x, af[2])
+            return ()
+
+        inp, x = torch.randn(3), torch.randn(3)
+        gm = make_fx(f, tracing_mode="fake")(inp, x)
+        reinplace_inplaceable_ops_core(
+            gm.graph, rewire_auto_functionalized_outputs=True
+        )
+        not_inplaced = self.get_not_inplaced_count(gm.graph)
+        copies = self._count_copies(gm.graph)
+        with V.set_fake_mode(detect_fake_mode(next(iter(gm.graph.nodes)).meta["val"])):
+            decompose_auto_functionalized(gm.graph)
+        gm.graph.lint()
+        gm.recompile()
+        gm(inp, x)
+        self.assertEqual(x, inp.cos())
+        # v1 writes out_cos into x, so copying its result back is a self-copy.
+        # v2 clones both bases because x appears twice in _all_bases.
+        self.assertEqual(not_inplaced, 2 if enable_v2 else 1)
+        self.assertEqual(copies, 1 if enable_v2 else 0)
+
+    def test_copy_back_of_other_base_kept_functionalize_v2(self):
+        # x is reinplaced, but this copy_ writes y's updated value into it,
+        # so it must stay.
+        def f(x, y):
+            af = auto_functionalized_v2(
+                torch.ops._reinplacing.sin_cos.default,
+                x=x.clone(),
+                _out_sin_base_index=0,
+                _out_cos_base_index=1,
+                _all_bases=[x, y],
+            )
+            aten.copy_.default(x, af[2])
+            return ()
+
+        x, y = (torch.randn(3) for _ in range(2))
+        gm = make_fx(f, tracing_mode="fake")(x, y)
+        reinplace_inplaceable_ops_core(
+            gm.graph, rewire_auto_functionalized_outputs=True
+        )
+        gm.graph.lint()
+
+        self.assertEqual(self.get_not_inplaced_count(gm.graph), 1)
+        self.assertEqual(self._count_copies(gm.graph), 1)
+
     def test_multi_output_intermediate(self):
         for requires_grad in [False, True]:
             for enable_v2 in [False, True]:
@@ -3629,6 +3779,42 @@ class TestScatterChainReinplacing(InductorTestCase):
         self.assertEqual(result, expected)
 
 
+class TestCopyBackNumerics(InductorTestCase):
+    def test_foreach_copy_back_of_other_input(self, device):
+        def f(x, y):
+            torch._foreach_add_([x, y], 1)
+            x.copy_(y)
+
+        x = torch.tensor([1.0, 2.0], device=device)
+        y = torch.tensor([3.0, 4.0], device=device)
+        compiled_x, compiled_y = x.clone(), y.clone()
+        f(x, y)
+        torch.compile(f, fullgraph=True)(compiled_x, compiled_y)
+        self.assertEqual(compiled_x, x)
+        self.assertEqual(compiled_y, y)
+
+    @parametrize("enable_v2", [False, True])
+    def test_copy_back_of_other_base_numerics(self, device, enable_v2):
+        def f(inp, x, y):
+            sin_cos(inp, x, y)
+            x.copy_(y)
+
+        with inductor_config.patch({"enable_auto_functionalized_v2": enable_v2}):
+            inp = torch.tensor([0.0, 0.5, 1.0], device=device)
+            x, y = (torch.randn(3, device=device) for _ in range(2))
+            x2, y2 = x.clone(), y.clone()
+            f(inp, x, y)
+            log, capture = logs_to_string(
+                "torch._inductor.compile_fx", "post_grad_graphs"
+            )
+            with capture():
+                torch.compile(f, fullgraph=True)(inp, x2, y2)
+            self.assertEqual(x2, x)
+            self.assertEqual(y2, y)
+            self.assertEqual(log.getvalue().count("torch.ops.aten.copy_.default("), 1)
+
+
+instantiate_device_type_tests(TestCopyBackNumerics, globals(), allow_xpu=True)
 instantiate_parametrized_tests(TestReinplacingPassCorrectness)
 instantiate_parametrized_tests(TestScatterChainReinplacing)
 
