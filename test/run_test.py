@@ -1363,8 +1363,63 @@ def test_openreg(test_module, test_directory, options):
         return shell(cmd, cwd=test_directory, env=os.environ)
 
 
+MPI_NUM_RANKS = 3
+MPI_PROBE_TIMEOUT_SEC = 120
+
+
+def _get_mpiexec_launcher(num_ranks=MPI_NUM_RANKS, timeout=MPI_PROBE_TIMEOUT_SEC):
+    """
+    Return the ``mpiexec`` command (as a list) used to run the MPI backend
+    tests, or ``None`` if MPI tests cannot run in this environment.
+
+    Having ``mpiexec`` on PATH is not enough: in some environments (e.g.
+    containers launched under a Slurm/enroot allocation with fewer slots than
+    ``num_ranks``, or without the privileges/transports Open MPI needs) it
+    cannot start ``num_ranks`` ranks at all, and every MPI test would fail
+    before running anything. So actually try to launch ``num_ranks`` trivial
+    ranks (with the same options the tests will use) and skip the MPI backend
+    if that does not work.
+    """
+    if not shutil.which("mpiexec"):
+        return None
+
+    def _works(cmd):
+        try:
+            return (
+                subprocess.call(
+                    cmd,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.STDOUT,
+                    timeout=timeout,
+                )
+                == 0
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            return False
+
+    # test mpiexec for --allow-run-as-root and --noprefix options
+    mpiexec = ["mpiexec"]
+    if _works(["mpiexec", "--allow-run-as-root", "-n", "1", "bash", "-c", ""]):
+        mpiexec.append("--allow-run-as-root")
+    mpiexec += ["-n", str(num_ranks)]
+    if _works([*mpiexec, "--noprefix", "bash", "-c", ""]):
+        mpiexec.append("--noprefix")
+
+    # mpiexec exists, but can it start num_ranks ranks?
+    if not _works([*mpiexec, "bash", "-c", ""]):
+        print_to_stderr(
+            f"WARNING: mpiexec is available but cannot launch {num_ranks} ranks "
+            f"(`{' '.join(mpiexec)} bash -c ''` failed or timed out after "
+            f"{timeout}s) -- MPI backend tests will be skipped"
+        )
+        return None
+    return mpiexec
+
+
 def test_distributed(test_module, test_directory, options):
-    mpi_available = shutil.which("mpiexec")
+    # The "mpi" backend is only registered if torch was built with MPI support.
+    mpiexec = _get_mpiexec_launcher() if "mpi" in DISTRIBUTED_TESTS_CONFIG else None
+    mpi_available = mpiexec is not None
     if options.verbose and not mpi_available:
         print_to_stderr("MPI not available -- MPI backend tests will be skipped")
 
@@ -1393,33 +1448,6 @@ def test_distributed(test_module, test_directory, options):
             os.mkdir(os.path.join(tmp_dir, "barrier"))
             os.mkdir(os.path.join(tmp_dir, "test_dir"))
             if backend == "mpi":
-                # test mpiexec for --noprefix option
-                with open(os.devnull, "w") as devnull:
-                    allowrunasroot_opt = (
-                        "--allow-run-as-root"
-                        if subprocess.call(
-                            'mpiexec --allow-run-as-root -n 1 bash -c ""',
-                            shell=True,
-                            stdout=devnull,
-                            stderr=subprocess.STDOUT,
-                        )
-                        == 0
-                        else ""
-                    )
-                    noprefix_opt = (
-                        "--noprefix"
-                        if subprocess.call(
-                            f'mpiexec {allowrunasroot_opt} -n 1 --noprefix bash -c ""',
-                            shell=True,
-                            stdout=devnull,
-                            stderr=subprocess.STDOUT,
-                        )
-                        == 0
-                        else ""
-                    )
-
-                mpiexec = ["mpiexec", "-n", "3", noprefix_opt, allowrunasroot_opt]
-
                 return_code = run_test(
                     test_module, test_directory, options, launcher_cmd=mpiexec
                 )
