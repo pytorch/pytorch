@@ -1190,6 +1190,7 @@ def helper(x):
                 (None, False),
                 (torch.device("cpu"), False),
                 (torch.device("cuda"), True),
+                (torch.device("xpu"), True),
             ):
                 device_context = (
                     contextlib.nullcontext()
