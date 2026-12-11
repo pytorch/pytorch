@@ -19263,6 +19263,42 @@ print("BACKWARD_COMPLETED", file=sys.stderr)
         else:
             self.assertNotRegex(s, "PYTORCH_API_USAGE torch.autograd.thread_shutdown")
 
+    @unittest.skipIf(IS_FBCODE, "Subprocess fails in fbcode")
+    @unittest.skipIf(IS_WINDOWS, "os.sched_setaffinity is not available on Windows")
+    @skipIfTorchDynamo("ModuleTracker uses Python dispatch modes")
+    def test_final_callback_shutdown(self, device):
+        if torch.device(device).type == "cpu":
+            self.skipTest("Requires accelerator autograd worker threads")
+        if not hasattr(os, "sched_setaffinity"):
+            self.skipTest("os.sched_setaffinity is not available")
+        cpu = min(os.sched_getaffinity(0))
+        code = f"""
+import os
+import torch
+from torch.utils.module_tracker import ModuleTracker
+
+os.sched_setaffinity(0, {{{cpu}}})
+model = torch.nn.Linear(1, 1, device={device!r})
+value = torch.ones(1, 1, device={device!r})
+with ModuleTracker():
+    model(value).sum().backward()
+print("WORK_DONE", flush=True)
+"""
+        for _ in range(3):
+            proc = subprocess.run(
+                [sys.executable, "-u", "-c", code],
+                capture_output=True,
+                text=True,
+                cwd=os.path.dirname(os.path.realpath(__file__)),
+                timeout=30,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                msg=f"Subprocess failed with rc={proc.returncode}\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}",
+            )
+            self.assertIn("WORK_DONE", proc.stdout)
+
 
 class TestAutogradCudaOnly(TestCase):
     hw_classification = HardwareClassification.CUDA
