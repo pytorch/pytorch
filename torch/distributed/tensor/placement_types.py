@@ -1905,6 +1905,7 @@ class _MaskPartial(Partial):
     # required fields for computing the local offset and deriving the mask
     offset_shape: torch.Size | None = None
     offset_dim: int = 0
+    mask_ndim: int | None = None
 
     def __init__(
         self,
@@ -1912,6 +1913,7 @@ class _MaskPartial(Partial):
         mask_buffer=None,
         offset_shape=None,
         offset_dim=0,
+        mask_ndim: int | None = None,
         *args,
         **kwargs,
     ):
@@ -1921,6 +1923,7 @@ class _MaskPartial(Partial):
         object.__setattr__(self, "mask_buffer", mask_buffer)
         object.__setattr__(self, "offset_shape", offset_shape)
         object.__setattr__(self, "offset_dim", offset_dim)
+        object.__setattr__(self, "mask_ndim", mask_ndim)
 
     @staticmethod
     @maybe_run_for_local_tensor
@@ -1972,7 +1975,7 @@ class _MaskPartial(Partial):
             raise AssertionError
 
         # apply the mask to the tensor that pending reduction
-        self.mask_buffer.apply_mask(tensor)
+        self.mask_buffer.apply_mask(tensor, self.mask_ndim)
 
         # clear the mask buffer
         self.mask_buffer.release_mask()
@@ -1994,7 +1997,7 @@ class _MaskPartial(Partial):
             raise AssertionError
 
         # apply the mask to the tensor that pending reduction
-        self.mask_buffer.apply_mask(tensor)
+        self.mask_buffer.apply_mask(tensor, self.mask_ndim)
 
         # clear the mask buffer
         self.mask_buffer.release_mask()
@@ -2011,6 +2014,7 @@ class _MaskPartial(Partial):
             self.reduce_op == other.reduce_op
             and self.offset_shape == other.offset_shape
             and self.offset_dim == other.offset_dim
+            and self.mask_ndim == other.mask_ndim
             and self.mask_buffer is other.mask_buffer
         )
 
@@ -2020,6 +2024,7 @@ class _MaskPartial(Partial):
                 self.reduce_op,
                 self.offset_shape,
                 self.offset_dim,
+                self.mask_ndim,
                 id(self.mask_buffer),
             )
         )
@@ -2028,21 +2033,37 @@ class _MaskPartial(Partial):
         """
         machine readable representation of the _MaskPartial placement
         """
-        return f"_MaskPartial(reduce_op={self.reduce_op}, offset_shape={self.offset_shape}, offset_dim={self.offset_dim})"
+        mask_ndim_str = (
+            f", mask_ndim={self.mask_ndim}" if self.mask_ndim is not None else ""
+        )
+        return (
+            f"_MaskPartial(reduce_op={self.reduce_op}, "
+            f"offset_shape={self.offset_shape}, offset_dim={self.offset_dim}"
+            f"{mask_ndim_str})"
+        )
 
     def __str__(self) -> str:
         """
         human readable representation of the _MaskPartial placement
         """
-        return f"MaskP({self.reduce_op}, {self.offset_shape}, {self.offset_dim})"
+        mask_ndim_str = f", {self.mask_ndim}" if self.mask_ndim is not None else ""
+        return (
+            f"MaskP({self.reduce_op}, {self.offset_shape}, "
+            f"{self.offset_dim}{mask_ndim_str})"
+        )
 
     def __fx_repr__(self):
         """
         Returns FX-evaluable repr and required globals for Partial placement.
         Needed for passing this type as an input to a custom op.
         """
+        mask_ndim_str = (
+            f", mask_ndim={self.mask_ndim}" if self.mask_ndim is not None else ""
+        )
         return (
-            f"torch.distributed.tensor.placement_types.MaskPartial(reduce_op={self.reduce_op}, offset_shape={self.offset_shape}, offset_dim={self.offset_dim})",
+            f"torch.distributed.tensor.placement_types.MaskPartial("
+            f"reduce_op={self.reduce_op}, offset_shape={self.offset_shape}, "
+            f"offset_dim={self.offset_dim}{mask_ndim_str})",
             {},
         )
 
@@ -2074,7 +2095,8 @@ def _register_placements_as_opaque():
     register_custom_class(
         _MaskPartial,
         typ="constant",
-        members=allowed_members | {"reduce_op": MemberType.USE_REAL},
+        members=allowed_members
+        | {"reduce_op": MemberType.USE_REAL, "mask_ndim": MemberType.USE_REAL},
     )
 
 

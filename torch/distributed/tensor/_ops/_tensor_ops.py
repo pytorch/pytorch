@@ -830,7 +830,9 @@ def gather_single_dim_strategy(
         and gather_dim < len(index_shape)
         and index_shape[gather_dim] == 1
     ):
-        mask_partial = _MaskPartial(offset_shape=input_shape, offset_dim=gather_dim)
+        mask_partial = _MaskPartial(
+            offset_shape=input_shape, offset_dim=gather_dim, mask_ndim=len(index_shape)
+        )
         strategies.append([mask_partial, Shard(gather_dim), mask_partial])
 
     # Index sharded on gather_dim: input must be replicated because each rank

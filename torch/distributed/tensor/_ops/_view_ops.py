@@ -29,6 +29,8 @@ from torch.distributed.tensor._ops.utils import (
 )
 from torch.distributed.tensor.placement_types import (
     _defer_symbolic_equality_assert,
+    _is_shard_like,
+    _MaskPartial,
     _StridedShard,
     Partial,
     Placement,
@@ -1433,6 +1435,174 @@ class _ViewShardingPropagator:
         return _StridedShard(tgt_shard_dim, split_factor=p.split_factor), new_shapes
 
 
+def _view_mask_ndim(
+    rules: DimMap,
+    global_in_shape: Shape,
+    mask_ndim: int,
+    out_shape: Shape | None = None,
+) -> int | None:
+    """Return the output prefix rank that preserves a ``_MaskPartial`` mask via reshape.
+
+    Returns ``None`` if ``rules`` mixes masked dims (``0..mask_ndim - 1``) with
+    unmasked dims, broadcasts any dim (0-stride expand), reorders/repeats masked
+    dims, or changes the masked prefix's element count (e.g. ``view_as_real`` on
+    a masked dim or an empty reshape that shifts size-0 across the mask boundary).
+    """
+    from torch.fx.experimental.symbolic_shapes import (
+        guard_or_false,
+        statically_known_true,
+    )
+
+    if mask_ndim > len(global_in_shape):
+        return None
+    if any(isinstance(c, Broadcast) for c in rules):
+        return None
+    if mask_ndim == 0:
+        return 0
+
+    def walk_dims(cmd: DimSpec) -> list[int] | None:
+        if isinstance(cmd, InputDim):
+            return [cmd.input_dim]
+        if isinstance(cmd, Singleton):
+            return []
+        if isinstance(cmd, Flatten):
+            dims: list[int] = []
+            for inp in cmd.input_dims:
+                sub = walk_dims(inp)
+                if sub is None:
+                    return None
+                dims.extend(sub)
+            return dims
+        return None
+
+    last_masked_out = -1
+    first_unmasked_out = len(rules)
+    for out_idx, cmd in enumerate(rules):
+        in_dims = _ViewShardingPropagator._input_dims_in_rule((cmd,))
+        has_masked = any(d < mask_ndim for d in in_dims)
+        has_unmasked = any(d >= mask_ndim for d in in_dims)
+        if has_masked and has_unmasked:
+            return None
+        if has_masked:
+            last_masked_out = out_idx
+        elif has_unmasked or isinstance(cmd, (Repeat, NewDim)):
+            if first_unmasked_out == len(rules):
+                first_unmasked_out = out_idx
+
+    if last_masked_out >= first_unmasked_out:
+        return None
+
+    has_empty_masked_cached: bool | None = None
+
+    def is_empty_masked() -> bool:
+        nonlocal has_empty_masked_cached
+        if has_empty_masked_cached is None:
+            has_empty_masked_cached = any(
+                guard_or_false(global_in_shape[d] == 0) for d in range(mask_ndim)
+            )
+        return has_empty_masked_cached
+
+    if first_unmasked_out != last_masked_out + 1 and is_empty_masked():
+        prefix_end = first_unmasked_out
+    else:
+        prefix_end = last_masked_out + 1
+
+    non_singleton = [c for c in rules[:prefix_end] if not isinstance(c, Singleton)]
+    ordered_masked: list[int] = []
+    idx = 0
+    while idx < len(non_singleton):
+        cmd = non_singleton[idx]
+        if isinstance(cmd, Split):
+            group_len = len(cmd.group_shape)
+            if cmd.split_id != 0 or idx + group_len > len(non_singleton):
+                return None
+            for k in range(group_len):
+                sibling = non_singleton[idx + k]
+                if (
+                    not isinstance(sibling, Split)
+                    or sibling.split_id != k
+                    or sibling.input_dim != cmd.input_dim
+                    or sibling.group_shape != cmd.group_shape
+                ):
+                    return None
+            sub = walk_dims(cmd.input_dim)
+            if sub is None:
+                return None
+            if (
+                not statically_known_true(
+                    prod(cmd.group_shape)
+                    == prod(tuple(global_in_shape[d] for d in sub))
+                )
+                and not is_empty_masked()
+            ):
+                return None
+            ordered_masked.extend(sub)
+            idx += group_len
+        else:
+            sub = walk_dims(cmd)
+            if sub is None:
+                return None
+            ordered_masked.extend(sub)
+            idx += 1
+
+    if any(
+        ordered_masked[i] >= ordered_masked[i + 1]
+        for i in range(len(ordered_masked) - 1)
+    ):
+        return None
+
+    present = set(ordered_masked)
+    dropped_non_singleton = [
+        d
+        for d in range(mask_ndim)
+        if d not in present and not guard_or_false(global_in_shape[d] == 1)
+    ]
+    if dropped_non_singleton and not is_empty_masked():
+        return None
+
+    if out_shape is not None and not guard_or_false(
+        prod(global_in_shape[:mask_ndim]) == prod(out_shape[:prefix_end])
+    ):
+        return None
+
+    return prefix_end
+
+
+def _prepare_mask_partials_for_view(
+    placements: Sequence[Placement],
+    rules: DimMap,
+    global_in_shape: Shape,
+    out_shape: Shape | None,
+    can_reduce_mask: bool,
+) -> tuple[tuple[Placement, ...], dict[int, tuple[_MaskPartial, int | None]]]:
+    """Adjust ``_MaskPartial`` placements for a view: follow, reduce, or clear mask_ndim.
+
+    Copying/reshaping ops (``can_reduce_mask=True``) reduce unfollowable masks to
+    ``Replicate()``; aliasing views keep the ``_MaskPartial`` with ``mask_ndim=None``
+    so round-trip views preserve zero-communication trunk behavior without leaving
+    a stale ``mask_ndim``.
+    """
+    is_identity = len(rules) == len(global_in_shape) and all(
+        isinstance(c, InputDim) and c.input_dim == i for i, c in enumerate(rules)
+    )
+    out = list(placements)
+    mask_updates: dict[int, tuple[_MaskPartial, int | None]] = {}
+    for i, p in enumerate(placements):
+        if not isinstance(p, _MaskPartial):
+            continue
+        if p.mask_ndim is not None:
+            new_m = _view_mask_ndim(rules, global_in_shape, p.mask_ndim, out_shape)
+            if new_m is not None:
+                mask_updates[i] = (p, new_m)
+            elif can_reduce_mask:
+                out[i] = Replicate()
+            else:
+                mask_updates[i] = (p, None)
+        elif can_reduce_mask and not is_identity:
+            out[i] = Replicate()
+    return tuple(out), mask_updates
+
+
 def register_op_strategy_map(
     aten_op_overload: torch._ops.OpOverload,
     local_op_name: Callable[..., torch.Tensor],
@@ -1448,6 +1618,7 @@ def register_op_strategy_map(
        Currently, this should be set to 'true' for any "view" ops.
        We could diverge behavior for "reshape" ops which could perform a redistribute implicitly.
     """
+    can_reduce_mask = not strict_view and not aten_op_overload.is_view
     dim_map: Callable[..., DimMap] = dim_maps[local_op_name]
 
     @register_op_strategy(aten_op_overload, schema_info=schema_info)
@@ -1459,18 +1630,85 @@ def register_op_strategy_map(
         global_in_shape = input_strategy.shape
         if global_in_shape is None:
             raise AssertionError("Shape required.")
+        global_in_shape_tuple = tuple(global_in_shape)
+
+        has_mask_partial = any(
+            isinstance(p, _MaskPartial)
+            for s in input_strategy.strategies
+            for p in s.output_spec.placements
+        )
+        out_shape: Shape | None = None
+        if has_mask_partial and local_op_name in (Tensor.view, torch.reshape):
+            from torch.fx.experimental.symbolic_shapes import guard_or_false
+
+            if any(guard_or_false(s == 0) for s in global_in_shape_tuple):
+                out_shape = infer_size(
+                    prod(global_in_shape_tuple),
+                    normalize_sizes(
+                        cast(Shape | tuple[Shape], op_schema.args_schema[1:])
+                    ),
+                )
 
         output_strategy = OpStrategy([])
         for input_placement_strategy in input_strategy.strategies:
             input_src_spec = input_placement_strategy.output_spec
-
+            input_src_placements = input_src_spec.placements
+            mask_updates: dict[int, tuple[_MaskPartial, int | None]] = {}
+            if has_mask_partial and any(
+                isinstance(p, _MaskPartial) for p in input_src_placements
+            ):
+                input_src_placements, mask_updates = _prepare_mask_partials_for_view(
+                    input_src_placements,
+                    rules,
+                    global_in_shape_tuple,
+                    out_shape,
+                    can_reduce_mask,
+                )
             input_tgt_placements, output_placements = propagate_shape_and_sharding(
-                input_src_spec.placements,
-                tuple(global_in_shape),
+                input_src_placements,
+                global_in_shape_tuple,
                 rules,
                 mesh.shape,
                 strict_view,
             )
+            if has_mask_partial:
+                redistributed_shard_dims = {
+                    src_p.dim  # type: ignore[union-attr]
+                    for src_p, tgt_p in zip(
+                        input_src_spec.placements, input_tgt_placements
+                    )
+                    if _is_shard_like(src_p) and tgt_p != src_p
+                }
+                if mask_updates or (can_reduce_mask and redistributed_shard_dims):
+                    input_tgt_placements = list(input_tgt_placements)
+                    output_placements = list(output_placements)
+                    for i, (p, new_m) in mask_updates.items():
+                        if new_m is None:
+                            output_placements[i] = _MaskPartial(
+                                reduce_op=p.reduce_op,
+                                mask_buffer=p.mask_buffer,
+                                offset_shape=p.offset_shape,
+                                offset_dim=p.offset_dim,
+                                mask_ndim=None,
+                            )
+                        elif p.mask_ndim is not None and any(
+                            d < p.mask_ndim for d in redistributed_shard_dims
+                        ):
+                            input_tgt_placements[i] = Replicate()
+                            output_placements[i] = Replicate()
+                        elif new_m != p.mask_ndim:
+                            output_placements[i] = _MaskPartial(
+                                reduce_op=p.reduce_op,
+                                mask_buffer=p.mask_buffer,
+                                offset_shape=p.offset_shape,
+                                offset_dim=p.offset_dim,
+                                mask_ndim=new_m,
+                            )
+                    if can_reduce_mask and redistributed_shard_dims:
+                        for i, p in enumerate(input_tgt_placements):
+                            if isinstance(p, _MaskPartial) and p.mask_ndim is None:
+                                input_tgt_placements[i] = Replicate()
+                                output_placements[i] = Replicate()
 
             # TODO: optimize this. we shouldn't simply blindly replicate
             #       unshardable dims ...

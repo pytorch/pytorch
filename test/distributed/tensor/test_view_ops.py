@@ -18,7 +18,11 @@ from torch.distributed.tensor import (
     Replicate,
     Shard,
 )
-from torch.distributed.tensor._dtensor_spec import DTensorSpec, ShardOrderEntry
+from torch.distributed.tensor._dtensor_spec import (
+    DTensorSpec,
+    ShardOrderEntry,
+    TensorMeta,
+)
 from torch.distributed.tensor._ops._view_ops import (
     _ViewShardingPropagator,
     Broadcast,
@@ -32,7 +36,11 @@ from torch.distributed.tensor._ops._view_ops import (
     view_groups,
 )
 from torch.distributed.tensor.debug import CommDebugMode
-from torch.distributed.tensor.placement_types import _StridedShard, Placement
+from torch.distributed.tensor.placement_types import (
+    _MaskPartial,
+    _StridedShard,
+    Placement,
+)
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     skipGPUIf,
@@ -48,6 +56,7 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
     DTensorContinuousTestBase,
     LocalDTensorContinuousTestBase,
     make_full_tensor,
+    map_local_tensor_for_rank,
     patched_distribute_tensor,
 )
 from torch.utils import _pytree as pytree
@@ -2988,6 +2997,245 @@ class TestViewOps(DTensorContinuousTestBase):
         result = distribute_tensor(x, mesh, [Shard(3), Shard(2)]).squeeze()
         self.assertEqual(result.placements, (Shard(2), Shard(1)))
         self.assertEqual(result.full_tensor(), x.squeeze())
+
+    def test_views_of_mask_partial(self):
+        """Views adjust _MaskPartial mask_ndim without extra communication when possible."""
+        aten = torch.ops.aten
+        n = self.world_size
+        m = n // 2
+        dev = self.device_type
+        mesh = init_device_mesh(dev, (n,))
+        mesh_2d = init_device_mesh(dev, (2, m))
+        r, s0, s1, s2 = Replicate(), Shard(0), Shard(1), Shard(2)
+
+        def has_mask(dt):
+            return any(isinstance(p, _MaskPartial) for p in dt.placements)
+
+        def embed(w, idx, msh=mesh, placements=([s0], [r])):
+            dt = aten.embedding.default(
+                distribute_tensor(w, msh, placements[0]),
+                distribute_tensor(idx, msh, placements[1]),
+            )
+            return dt, w[idx]
+
+        def gather(x, dim, idx, placements):
+            dt = torch.gather(
+                distribute_tensor(x, mesh_2d, placements[0]),
+                dim,
+                distribute_tensor(idx, mesh_2d, placements[1]),
+            )
+            return dt, x.gather(dim, idx)
+
+        weight = torch.randn(2 * n, 4, device=dev)
+        idx_1x2 = torch.tensor([[0, 2 * n - 1]], device=dev)
+        idx_1 = torch.tensor([2 * n - 1], device=dev)
+        idx_2 = torch.tensor([0, 2 * n - 1], device=dev)
+        idx_2x3 = torch.tensor([[0, 1, 2 * n - 1], [n, n - 1, 2]], device=dev)
+        weight_2d = torch.arange(24.0, device=dev).reshape(8, 3)
+        index_2d = (torch.arange(4 * n, device=dev) % n).reshape(4 * n, 1)
+        index_3d = (torch.arange(8 * m, device=dev) % m).reshape(2, 4 * m, 1)
+
+        # Prefix-preserving views (squeeze, squeeze_, unsqueeze, view, reshape,
+        # and masked-prefix flatten/unflatten) update mask_ndim and keep
+        # _MaskPartial with zero communication on the view itself.
+        follow_cases = [
+            (lambda: embed(weight, idx_1x2), lambda t: aten.squeeze.default(t), 1),
+            (lambda: embed(weight, idx_1x2), lambda t: aten.squeeze.dim(t, 0), 1),
+            (lambda: embed(weight, idx_1x2), lambda t: aten.squeeze.dims(t, [0, 2]), 1),
+            (lambda: embed(weight, idx_1x2), lambda t: aten.squeeze_.dim(t, 0), 1),
+            (lambda: embed(weight, idx_1x2), lambda t: aten.squeeze.dim(t, 1), 2),
+            (lambda: embed(weight, idx_1), lambda t: aten.squeeze.dim(t, 0), 0),
+            (lambda: embed(weight, idx_1x2), lambda t: t.squeeze(0).unsqueeze(0), 2),
+            (lambda: embed(weight, idx_1x2), lambda t: t.view(2, 4), 1),
+            (lambda: embed(weight, idx_1x2), lambda t: t.view(2, 4).view(1, 2, 4), 2),
+            (lambda: embed(weight, idx_1x2), lambda t: t.reshape(2, 4).reshape(1, 2, 4), 2),
+            (lambda: embed(weight, idx_2), lambda t: t.unsqueeze(0), 2),
+            (lambda: embed(weight, idx_2), lambda t: t.unsqueeze(0).squeeze(0), 1),
+            (lambda: embed(weight, idx_2x3), lambda t: t.flatten(0, 1), 1),
+            (lambda: embed(weight, idx_2x3), lambda t: t.flatten(0, 1).unflatten(0, (2, 3)), 2),
+            (lambda: embed(weight, idx_2x3), lambda t: t.view(3, 2, 4), 2),
+            (lambda: embed(torch.randn(2 * n, 1, device=dev), idx_1x2), lambda t: aten.squeeze.dim(t, -1), 2),
+            (lambda: embed(weight_2d, torch.tensor([[1], [6]], device=dev), mesh_2d, ([r, s0], [s0, r])), lambda t: aten.squeeze.default(t), 1),
+            (lambda: gather(torch.randn(4 * n, n, device=dev), 1, index_2d, ([s0, s1], [s0, r])), lambda t: aten.squeeze.default(t), 1),
+            (lambda: gather(torch.randn(2, 4 * m, m, device=dev), 2, index_3d, ([s0, s2], [s0, r])), lambda t: aten.squeeze.dim(t, 2), 2),
+        ]  # fmt: skip
+        for i, (make, fn, expected_mask_ndim) in enumerate(follow_cases):
+            with self.subTest(follow_case=i):
+                masked, full = make()
+                self.assertTrue(has_mask(masked))
+                with CommDebugMode() as comm_mode:
+                    result = fn(masked)
+                self.assertEqual(comm_mode.get_total_counts(), 0)
+                mask_p = next(
+                    p for p in result.placements if isinstance(p, _MaskPartial)
+                )
+                self.assertEqual(mask_p.mask_ndim, expected_mask_ndim)
+                expected = fn(full.clone())
+                self.assertEqual(result.to_local().ndim, expected.ndim)
+                self.assertEqual(result.full_tensor(), expected)
+
+        meta_hash = TensorMeta(torch.Size((1, 2, 4)), (8, 4, 1), torch.float32)
+        mp_1 = _MaskPartial(offset_shape=torch.Size((8, 4)), offset_dim=0, mask_ndim=1)
+        mp_2 = _MaskPartial(offset_shape=torch.Size((8, 4)), offset_dim=0, mask_ndim=2)
+        self.assertNotEqual(repr(mp_1), repr(mp_2))
+        self.assertNotEqual(
+            DTensorSpec(mesh, (mp_1,), meta_hash)._stable_hash(),
+            DTensorSpec(mesh, (mp_2,), meta_hash)._stable_hash(),
+        )
+
+        masked, full = embed(weight, idx_1x2)
+        with torch.inference_mode():
+            with CommDebugMode() as comm_mode:
+                res_inf = masked.reshape(2, 4).reshape(1, 2, 4)
+            self.assertEqual(comm_mode.get_total_counts(), 0)
+            self.assertTrue(has_mask(res_inf))
+            self.assertEqual(res_inf.full_tensor(), full)
+
+        e1, f1 = embed(weight, torch.tensor([[0, 1]], device=dev))
+        with CommDebugMode() as comm_mode:
+            s1_out = e1.squeeze(0)
+        self.assertEqual(comm_mode.get_total_counts(), 0)
+        self.assertEqual(s1_out.full_tensor(), f1.squeeze(0))
+        e2, f2 = embed(weight, torch.tensor([[2 * n - 1, 2 * n - 2]], device=dev))
+        with CommDebugMode() as comm_mode:
+            s2_out = e2.squeeze(0)
+        self.assertEqual(comm_mode.get_total_counts(), 0)
+        self.assertIs(s1_out.placements[0], s2_out.placements[0])
+        self.assertEqual(s2_out.full_tensor(), f2.squeeze(0))
+
+        # Views that cannot keep a leading-prefix mask (mixing masked/unmasked
+        # dims, permuting/transposing masked dims, or expanding) clear mask_ndim
+        # on aliasing views so round-trips stay comm-free, and reduce on copies.
+        for name, make_in, fn_rt in (
+            ("view_mix", lambda: embed(weight, idx_2), lambda t: t.view(8).view(2, 4)),
+            ("view_rank_drop", lambda: embed(weight, idx_1x2), lambda t: t.view(8).view(1, 2, 4)),
+            ("flatten_all", lambda: embed(weight, idx_2), lambda t: t.flatten().unflatten(0, (2, 4))),
+            ("transpose_masked", lambda: embed(weight, idx_2x3), lambda t: t.transpose(0, 1).transpose(0, 1)),
+            ("permute_mix", lambda: embed(weight, idx_2), lambda t: t.permute(1, 0).permute(1, 0)),
+        ):  # fmt: skip
+            with self.subTest(roundtrip=name):
+                masked, full = make_in()
+                with CommDebugMode() as comm_mode:
+                    rt = fn_rt(masked)
+                self.assertEqual(comm_mode.get_total_counts(), 0)
+                self.assertIsInstance(rt.placements[0], _MaskPartial)
+                self.assertIsNone(rt.placements[0].mask_ndim)
+                self.assertEqual(rt.full_tensor(), full)
+
+        e_rank, _ = embed(weight, idx_1x2)
+        v_1d = e_rank.view(8)
+        self.assertIsNone(v_1d.placements[0].mask_ndim)
+        self.assertEqual(v_1d.unsqueeze(0).shape, (1, 8))
+
+        for name, make_in, fn_copy in (
+            ("view_copy_mix", lambda: embed(weight, idx_2), lambda t: aten.view_copy.default(t, (8,))),
+            ("transpose_copy", lambda: embed(weight, idx_2x3), lambda t: aten.transpose_copy.int(t, 0, 1)),
+            ("repeat_masked", lambda: embed(weight, idx_2x3), lambda t: t.repeat(2, 1, 1)),
+            ("expand_copy", lambda: embed(torch.randn(2 * n, 1, device=dev), idx_1x2), lambda t: aten.expand_copy.default(t, (1, 2, 4))),
+        ):  # fmt: skip
+            with self.subTest(copy_reduce=name):
+                masked, full = make_in()
+                res_copy = fn_copy(masked)
+                self.assertEqual(res_copy.placements, (r,))
+                self.assertEqual(res_copy.full_tensor(), fn_copy(full))
+
+        # Empty embeddings: shape-preserving and singleton-dropping views keep
+        # _MaskPartial with zero comms; mixing a masked size-0 dim with an
+        # unmasked dim reduces to Replicate on non-aliasing copy views.
+        empty_0 = torch.empty((0,), dtype=torch.long, device=dev)
+        for op, shape in (
+            (aten.view.default, (0, 4)),
+            (aten.view.default, (0, 1, 4)),
+            (aten._unsafe_view.default, (0, 4)),
+            (aten.view_copy.default, (0, 4)),
+        ):
+            with self.subTest(op=str(op), shape=shape):
+                empty_emb, full_empty = embed(weight, empty_0)
+                with CommDebugMode() as comm_mode:
+                    result = op(empty_emb, shape)
+                self.assertEqual(comm_mode.get_total_counts(), 0)
+                self.assertIsInstance(result.placements[0], _MaskPartial)
+                self.assertEqual(result.full_tensor(), full_empty.view(shape))
+
+        empty_emb, full_empty = embed(weight, empty_0)
+        vc_4_0 = aten.view_copy.default(empty_emb, (4, 0))
+        self.assertEqual(vc_4_0.placements, (r,))
+        self.assertEqual(vc_4_0.full_tensor(), full_empty.view(4, 0))
+
+        empty_1_0 = torch.empty((1, 0), dtype=torch.long, device=dev)
+        emb_1_0, full_1_0 = embed(weight, empty_1_0)
+        with CommDebugMode() as comm_mode:
+            res_1_0 = aten.squeeze.dim(emb_1_0, 0)
+        self.assertEqual(comm_mode.get_total_counts(), 0)
+        self.assertIsInstance(res_1_0.placements[0], _MaskPartial)
+        self.assertEqual(res_1_0.full_tensor(), full_1_0.squeeze(0))
+
+        # Redistributing a sharded masked dim on another mesh dim must also
+        # reduce _MaskPartial (both when mask_ndim is known and when None) so
+        # the pre-redistribution local mask is never applied to a gathered shard.
+        x_em = torch.arange(4 * m, dtype=torch.float, device=dev).reshape(4 * m, 1) * m
+        for em_ndim in (2, None):
+            with self.subTest(redistributed_shard_mask_ndim=em_ndim):
+                src_em = distribute_tensor(x_em, mesh_2d, [s1, r])
+                local_em = src_em.to_local() / m
+                mask_em = _MaskPartial(
+                    offset_shape=x_em.shape, offset_dim=0, mask_ndim=em_ndim
+                )
+                mask_em.mask_buffer.materialize_mask(local_em != local_em)
+                spec_em = DTensorSpec(mesh_2d, (s1, mask_em), src_em._spec.tensor_meta)
+                res_em = aten.view_copy.default(
+                    DTensor(local_em, spec_em, requires_grad=False), (4 * m,)
+                )
+                self.assertFalse(has_mask(res_em))
+                self.assertEqual(res_em.full_tensor(), x_em.view(4 * m))
+
+        # Two independent _MaskPartials on a 2D (2, m) mesh: both masks follow
+        # squeeze with zero view comms when mask_ndim is set, and both reduce
+        # cleanly on view_copy when mask_ndim is None.
+        mesh_ab = init_device_mesh(dev, (2, m), mesh_dim_names=("a", "b"))
+        mesh_ab["a", "b"]._flatten()
+        for set_ndim, fn_2m in (
+            (True, lambda t: aten.squeeze.dim(t, 0)),
+            (True, lambda t: aten.view_copy.default(t, (8,))),
+            (False, lambda t: aten.view_copy.default(t, (8,))),
+        ):
+            expected_2m = torch.arange(1.0, 9.0, device=dev).reshape(1, 8)
+            local_2m = map_local_tensor_for_rank(
+                expected_2m,
+                self.rank,
+                lambda t, rk: t + (100 * (rk // m) + 1000 * (rk % m)),
+            )
+            placements_2m = []
+            for hidden_fn in (lambda rk: (rk // m) != 0, lambda rk: (rk % m) != 0):
+                mp = _MaskPartial(
+                    offset_shape=torch.Size((2, 8)),
+                    mask_ndim=1 if set_ndim else None,
+                )
+                mp.mask_buffer.materialize_mask(
+                    map_local_tensor_for_rank(
+                        expected_2m,
+                        self.rank,
+                        lambda t, rk, fn=hidden_fn: torch.tensor(
+                            [fn(rk)], device=t.device
+                        ),
+                    )
+                )
+                placements_2m.append(mp)
+            meta_2m = TensorMeta(expected_2m.shape, expected_2m.stride(), torch.float)
+            spec_2m = DTensorSpec(mesh_ab, tuple(placements_2m), meta_2m)
+            with CommDebugMode() as comm_mode:
+                res_2m = fn_2m(DTensor(local_2m, spec_2m, requires_grad=False))
+            if set_ndim:
+                self.assertEqual(comm_mode.get_total_counts(), 0)
+                self.assertTrue(
+                    all(
+                        isinstance(p, _MaskPartial) and p.mask_ndim == 0
+                        for p in res_2m.placements
+                    )
+                )
+            else:
+                self.assertFalse(has_mask(res_2m))
+            self.assertEqual(res_2m.full_tensor(), fn_2m(expected_2m))
 
     def test_storage_offset_slice(self):
         """
