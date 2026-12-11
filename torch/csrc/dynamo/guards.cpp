@@ -2818,6 +2818,48 @@ class EQUALS_MATCH : public LeafGuard {
   PyTypeObject* _value_type;
 };
 
+class NATIVE_METHOD_MATCH : public LeafGuard {
+ public:
+  NATIVE_METHOD_MATCH(
+      RootGuardManager* root,
+      py::handle method,
+      py::object verbose_code_parts,
+      py::object user_stack)
+      : LeafGuard(root, std::move(verbose_code_parts), std::move(user_stack)) {
+    TORCH_CHECK(
+        PyCFunction_CheckExact(method.ptr()), "Expected a builtin method");
+    PyObject* receiver = PyCFunction_GET_SELF(method.ptr());
+    TORCH_CHECK(receiver, "Expected a builtin method with a receiver");
+    class_bound_ = PyType_Check(receiver);
+    // Keep the class alive without extending the lifetime of an instance.
+    owner_ = py::reinterpret_borrow<py::object>(
+        class_bound_ ? receiver
+                     : reinterpret_cast<PyObject*>(Py_TYPE(receiver)));
+    receiver_id_ = reinterpret_cast<uintptr_t>(receiver);
+    function_ = PyCFunction_GET_FUNCTION(method.ptr());
+    name_ = reinterpret_cast<PyCFunctionObject*>(method.ptr())->m_ml->ml_name;
+  }
+
+  bool check_nopybind(PyObject* value) override {
+    if (!PyCFunction_CheckExact(value)) {
+      return false;
+    }
+    PyObject* receiver = PyCFunction_GET_SELF(value);
+    return reinterpret_cast<uintptr_t>(receiver) == receiver_id_ &&
+        (class_bound_ ||
+         reinterpret_cast<PyObject*>(Py_TYPE(receiver)) == owner_.ptr()) &&
+        PyCFunction_GET_FUNCTION(value) == function_ &&
+        name_ == reinterpret_cast<PyCFunctionObject*>(value)->m_ml->ml_name;
+  }
+
+ private:
+  py::object owner_;
+  uintptr_t receiver_id_;
+  PyCFunction function_;
+  std::string name_;
+  bool class_bound_;
+};
+
 class RANGE_ITERATOR_MATCH : public LeafGuard {
  public:
   RANGE_ITERATOR_MATCH(
@@ -3181,6 +3223,42 @@ class NO_HASATTR : public LeafGuard {
 
  private:
   py::object _attr_name;
+};
+
+// Check the native slot directly, without invoking custom attribute lookup.
+class SLOT_PRESENCE : public LeafGuard {
+ public:
+  SLOT_PRESENCE(
+      RootGuardManager* root,
+      py::str name,
+      bool present,
+      py::object verbose_code_parts,
+      py::object user_stack)
+      : LeafGuard(root, std::move(verbose_code_parts), std::move(user_stack)),
+        name_(std::move(name)),
+        present_(present) {}
+
+  bool check_nopybind(PyObject* value) override {
+    THPObjectPtr member(THP_PyObject_LookupMember(value, name_.ptr()));
+    if (!member) {
+      return false;
+    }
+    THPObjectPtr result(Py_TYPE(member.get())
+                            ->tp_descr_get(
+                                member.get(),
+                                value,
+                                reinterpret_cast<PyObject*>(Py_TYPE(value))));
+    if (result) {
+      return present_;
+    }
+    const bool absent = PyErr_ExceptionMatches(PyExc_AttributeError);
+    PyErr_Clear();
+    return absent && !present_;
+  }
+
+ private:
+  py::str name_;
+  bool present_;
 };
 
 // Checks that dict contains or does not contain a key. This happens for
@@ -10051,6 +10129,18 @@ PyObject* torch_c_dynamo_guards_init() {
                 std::move(user_stack)));
           })
       .def(
+          "add_native_method_match_guard",
+          [](GuardManager& self,
+             py::handle method,
+             py::object verbose_code_parts,
+             py::object user_stack) {
+            self.add_leaf_guard(std::make_shared<NATIVE_METHOD_MATCH>(
+                self.get_root(),
+                method,
+                std::move(verbose_code_parts),
+                std::move(user_stack)));
+          })
+      .def(
           "add_equals_match_guard",
           [](GuardManager& self,
              py::object value,
@@ -10228,6 +10318,20 @@ PyObject* torch_c_dynamo_guards_init() {
             self.add_leaf_guard(std::make_shared<NO_HASATTR>(
                 self.get_root(),
                 std::move(attr_name),
+                std::move(verbose_code_parts),
+                std::move(user_stack)));
+          })
+      .def(
+          "add_slot_presence_guard",
+          [](GuardManager& self,
+             py::str name,
+             bool present,
+             py::object verbose_code_parts,
+             py::object user_stack) {
+            self.add_leaf_guard(std::make_shared<SLOT_PRESENCE>(
+                self.get_root(),
+                std::move(name),
+                present,
                 std::move(verbose_code_parts),
                 std::move(user_stack)));
           })

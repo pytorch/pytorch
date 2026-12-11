@@ -9,7 +9,6 @@ import torch
 import torch._dynamo.test_case
 import torch._dynamo.testing
 from torch.testing._internal.common_utils import (
-    decorateIf,
     HardwareClassification,
     instantiate_parametrized_tests,
     parametrize,
@@ -927,10 +926,7 @@ class TpHashTests(torch._dynamo.test_case.TestCase):
         ):
             torch.compile(fn, backend="eager", fullgraph=True)(x, range(3))
 
-    @decorateIf(
-        unittest.expectedFailure, lambda params: params["receiver"] == "bytes_subclass"
-    )
-    @parametrize("receiver", ["object", "bytes_subclass"])
+    @parametrize("receiver", ["object", "bytes_subclass", "bound_bytes_subclass"])
     @parametrize("catch_type_error", [False, True])
     def test_dunder_hash_preserves_base_method(self, receiver, catch_type_error):
         class HashedBytes(bytes):
@@ -945,7 +941,14 @@ class TpHashTests(torch._dynamo.test_case.TestCase):
         def bytes_hash():
             return bytes.__hash__(value)
 
-        hash_fn = object_hash if receiver == "object" else bytes_hash
+        def bound_bytes_hash():
+            return bytes.__hash__.__get__(value)()
+
+        hash_fn = {
+            "object": object_hash,
+            "bytes_subclass": bytes_hash,
+            "bound_bytes_subclass": bound_bytes_hash,
+        }[receiver]
 
         def fn(x):
             y = x.sin()
