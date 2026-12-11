@@ -55,7 +55,22 @@
     num_tiles = BATCH * num_tiles_per_batch
     num_pid_in_group = GROUP_M * grid_n
     {{epilogue_loop_init(indent_width=4)}}
-    {%- if USE_META_WS %}
+    {%- if USE_CLC %}
+    # CLC (Cluster Launch Control) tile schedule: the grid covers every tile; a
+    # CTA that finishes a tile takes over a not-yet-launched CTA's tile, and
+    # yields its SM to a pending higher-priority kernel (e.g. NCCL).
+    sched = tl.clc_tile_scheduler()
+    while tl.condition(
+        sched.is_valid(),
+        warp_specialize=WARP_SPECIALIZE,
+        data_partition_factor=DATA_PARTITION_FACTOR,
+        separate_epilogue_store=SEPARATE_EPILOGUE_STORE,
+        {%- if TILE_PREFETCH_DEPTH > 1 %}
+        tile_prefetch_depth=TILE_PREFETCH_DEPTH,
+        {%- endif %}
+    ):
+        tile_id = sched.tile_id[0]
+    {%- elif USE_META_WS %}
     for tile_id in tl.range(
         start_pid,
         num_tiles,
@@ -148,7 +163,7 @@
                 block_indexing=True,
                 subtile_loop=("i", "EPILOGUE_SUBTILE"),
                 tile_origin=("batch", "offs_cm", "offs_cn_i"),
-                batch_loop=(
+                batch_loop=None if USE_CLC else (
                     "start_pid // num_tiles_per_batch",
                     "tile_id + NUM_SMS >= num_tiles",
                 ),
@@ -165,9 +180,12 @@
                 val_shape=("BLOCK_M", "BLOCK_N // EPILOGUE_SUBTILE"),
                 subtile_loop=("i", "EPILOGUE_SUBTILE"),
                 tile_origin=("batch", "offs_cm", "offs_cn_i"),
-                batch_loop=(
+                batch_loop=None if USE_CLC else (
                     "start_pid // num_tiles_per_batch",
                     "tile_id + NUM_SMS >= num_tiles",
                 ),
             )}}
             {%- endif %}
+        {%- if USE_CLC %}
+        sched = sched.advance()
+        {%- endif %}

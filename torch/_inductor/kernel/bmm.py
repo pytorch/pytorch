@@ -153,6 +153,9 @@ def blackwell_bmm_grid(*args, cdiv, max, min):
     if meta["TWO_CTAS"]:
         grid_m = cdiv(grid_m, 2) * 2
     tiles = b * grid_m * cdiv(n, meta["BLOCK_N"])
+    if meta.get("USE_CLC", False):
+        # CLC: one CTA per tile; running CTAs take over pending CTAs' tiles.
+        return (tiles, 1, 1)
     # Under 2CTA both tiles and NUM_SMS are even, so every CTA has a partner.
     # The kernel strides by NUM_SMS, so the grid must not round it further.
     grid_x = min(meta["NUM_SMS"], tiles)
