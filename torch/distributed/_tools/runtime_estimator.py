@@ -162,9 +162,16 @@ class RuntimeEstimator(TorchDispatchMode):
             for _ in range(warmup_iters):
                 func(*args, **kwargs)
             # Time on the measured tensors' device: the current accelerator can
-            # differ from it when several backends are visible.
+            # differ from it when several backends are visible. Prefer an
+            # accelerator operand over a leading CPU/meta one.
             measured_device = next(
-                (t.device for t in flat_args if isinstance(t, torch.Tensor)), None
+                (
+                    t.device
+                    for t in flat_args
+                    if isinstance(t, torch.Tensor)
+                    and t.device.type not in ("cpu", "meta")
+                ),
+                None,
             )
             if measured_device is None:
                 accelerator = torch.accelerator.current_accelerator()
@@ -179,12 +186,15 @@ class RuntimeEstimator(TorchDispatchMode):
             device_module = torch.get_device_module(measured_device)
             start_event = device_module.Event(enable_timing=True)
             end_event = device_module.Event(enable_timing=True)
-            stream = device_module.current_stream(measured_device)
+            # torch.accelerator takes the device explicitly, so this also works
+            # for backends whose own current_stream()/synchronize() take no
+            # arguments (e.g. MPS).
+            stream = torch.accelerator.current_stream(measured_device)
             start_event.record(stream)
             for _ in range(actual_iters):
                 func(*args, **kwargs)
             end_event.record(stream)
-            device_module.synchronize(measured_device)
+            torch.accelerator.synchronize(measured_device)
             try:
                 event_time = start_event.elapsed_time(end_event)
             except RuntimeError:
