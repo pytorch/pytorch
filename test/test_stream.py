@@ -102,8 +102,8 @@ class TestStream(TestCase):
 
     @parametrize(
         "use_generic_stream",
-        # `torch.xpu.Stream` does not support comparison to `torch.Stream`
-        [subtest(True, decorators=[expectedFailureXPU]), False],
+        # `torch.(xpu|cuda).Stream` do not support comparison to `torch.Stream`
+        [subtest(True, decorators=[expectedFailureXPU, expectedFailureCUDA]), False],
     )
     def test_set_stream(self, device, use_generic_stream):
         m = torch.get_device_module(device)
@@ -226,8 +226,8 @@ class TestStream(TestCase):
     # another stream's context.
     @parametrize(
         "use_generic_stream",
-        # `torch.xpu.Stream` does not support comparison to `torch.Stream`
-        [subtest(True, decorators=[expectedFailureXPU]), False],
+        # `torch.(xpu|cuda).Stream` do not support comparison to `torch.Stream`
+        [subtest(True, decorators=[expectedFailureXPU, expectedFailureCUDA]), False],
     )
     def test_exception_reset(self, device, use_generic_stream):
         m = torch.get_device_module(device)
@@ -251,8 +251,8 @@ class TestStream(TestCase):
     @parametrize("stream_init", ["default", "user"])
     @parametrize(
         "use_generic_stream",
-        # `torch.xpu.Stream` does not support comparison to `torch.Stream`
-        [subtest(True, decorators=[expectedFailureXPU]), False],
+        # `torch.(xpu|cuda).Stream` do not support comparison to `torch.Stream`
+        [subtest(True, decorators=[expectedFailureXPU, expectedFailureCUDA]), False],
     )
     def test_stream_context_manager(self, device, stream_init, use_generic_stream):
         m = torch.get_device_module(device)
@@ -265,8 +265,8 @@ class TestStream(TestCase):
     # Check that the stream is reset correctly with nested contexts
     @parametrize(
         "use_generic_stream",
-        # `torch.xpu.Stream` does not support comparison to `torch.Stream`
-        [subtest(True, decorators=[expectedFailureXPU]), False],
+        # `torch.(xpu|cuda).Stream` do not support comparison to `torch.Stream`
+        [subtest(True, decorators=[expectedFailureXPU, expectedFailureCUDA]), False],
     )
     def test_nested_reset(self, device, use_generic_stream):
         m = torch.get_device_module(device)
