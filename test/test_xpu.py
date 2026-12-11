@@ -172,6 +172,7 @@ class TestXpu(TestCase):
         self.assertTrue(device_capability["last_level_cache_size"] > 0)
         self.assertTrue(device_capability["memory_clock_rate"] > 0)
         self.assertTrue(device_capability["memory_bus_width"] > 0)
+        self.assertTrue(device_capability["xe_core_count"] > 0)
         self.assertEqual(
             device_properties.driver_version, device_capability["driver_version"]
         )
@@ -849,20 +850,6 @@ print(torch.xpu.is_initialized())
 
     @unittest.skipIf(not Xe2_Or_Later, "XPU IPC not available")
     def test_event_ipc_handle(self):
-        if int(torch.version.xpu) < 20260200:
-            with self.assertRaisesRegex(
-                RuntimeError, "XPU IPC events require SYCL compiler 2026.2 or later"
-            ):
-                e0 = torch.xpu.Event(enable_timing=False, interprocess=True)
-                e0.record()
-
-            with self.assertRaisesRegex(
-                RuntimeError, "XPU IPC events require SYCL compiler 2026.2 or later"
-            ):
-                e1 = torch.xpu.Event(enable_timing=False, interprocess=True)
-                e1.ipc_handle()
-            return
-
         if IS_WINDOWS:
             with self.assertRaisesRegex(
                 RuntimeError, "XPU IPC events are not supported on Windows"
@@ -875,6 +862,20 @@ print(torch.xpu.is_initialized())
             ):
                 e3 = torch.xpu.Event(enable_timing=False, interprocess=True)
                 e3.ipc_handle()
+            return
+
+        if int(torch.version.xpu) < 20260200:
+            with self.assertRaisesRegex(
+                RuntimeError, "XPU IPC events require SYCL compiler 2026.2 or later"
+            ):
+                e0 = torch.xpu.Event(enable_timing=False, interprocess=True)
+                e0.record()
+
+            with self.assertRaisesRegex(
+                RuntimeError, "XPU IPC events require SYCL compiler 2026.2 or later"
+            ):
+                e1 = torch.xpu.Event(enable_timing=False, interprocess=True)
+                e1.ipc_handle()
             return
 
         # IPC and timing cannot both be enabled; error fires at record() time.
@@ -1079,8 +1080,15 @@ print(torch.xpu.is_initialized())
         if self.expandable_segments:
             self.skipTest("Skipping OOM test for expandable segments allocator.")
         torch.xpu.memory.empty_cache()
+        torch.xpu.reset_accumulated_memory_stats()
         with self.assertRaises(torch.OutOfMemoryError):
             torch.empty(1024 * 1024 * 1024 * 1024, device="xpu")
+        self.assertEqual(torch.xpu.memory_stats()["num_ooms"], 1)
+        self.assertEqual(torch.accelerator.memory_stats()["num_ooms"], 1)
+        torch.xpu.reset_peak_memory_stats()
+        self.assertEqual(torch.xpu.memory_stats()["num_ooms"], 1)
+        torch.xpu.reset_accumulated_memory_stats()
+        self.assertEqual(torch.xpu.memory_stats()["num_ooms"], 0)
 
     @serialTest()
     def test_1mb_allocation_uses_small_block(self):
@@ -1128,8 +1136,13 @@ print(torch.xpu.is_initialized())
         self.assertEqual(fraction, torch.xpu.get_per_process_memory_fraction())
 
         application_memory = int(total_memory * 0.51)
+        torch.xpu.reset_accumulated_memory_stats()
         with self.assertRaises(torch.OutOfMemoryError):
             _ = torch.empty(application_memory, dtype=torch.int8, device="xpu")
+        self.assertEqual(torch.xpu.memory_stats()["num_ooms"], 1)
+        self.assertEqual(torch.accelerator.memory_stats()["num_ooms"], 1)
+        torch.xpu.reset_accumulated_memory_stats()
+        self.assertEqual(torch.xpu.memory_stats()["num_ooms"], 0)
 
         torch.xpu.set_per_process_memory_fraction(orig_fraction)
 
@@ -1825,7 +1838,7 @@ if __name__ == "__main__":
                 self.assertTrue(b"libsycl.so" in result)
 
     def test_xpu_header_installed(self):
-        include_dir = os.path.join(os.path.dirname(torch.__file__), "include")
+        include_dir = torch._utils_internal.get_file_path("torch", "include")
         aten_dir = os.path.join(include_dir, "ATen")
         aten_ops_dir = os.path.join(aten_dir, "ops")
         self.assertTrue(os.path.exists(os.path.join(aten_dir, "XPUFunctions.h")))
@@ -1999,6 +2012,31 @@ if __name__ == "__main__":
 
         torch.xpu.synchronize()
         self.assertTrue(s_cpu.is_pinned())
+
+    @unittest.skipIf(not Xe2_Or_Later, "XPU register/unregister not available")
+    def test_pin_memory(self):
+        import mmap
+
+        import torch.xpu._pin_memory_utils as pin_memory_utils
+
+        # mmap-backed buffers are guaranteed to be page-aligned, which
+        # pin_memory()/register_host_memory() require.
+        page_size = mmap.PAGESIZE
+        buf = mmap.mmap(-1, page_size)
+        a = torch.frombuffer(buf, dtype=torch.uint8, count=page_size)
+        if int(torch.version.xpu) < 20260200:
+            with self.assertRaisesRegex(
+                NotImplementedError,
+                "register_host_memory is not supported for the current SYCL compiler version",
+            ):
+                pin_memory_utils.pin_memory(a.data_ptr(), a.nbytes)
+            return
+
+        self.assertFalse(a.is_pinned())
+        pin_memory_utils.pin_memory(a.data_ptr(), a.nbytes)
+        self.assertTrue(a.is_pinned())
+        pin_memory_utils.unpin_memory(a.data_ptr())
+        self.assertFalse(a.is_pinned())
 
     def test_graph_is_current_stream_capturing(self):
         self.assertFalse(torch.xpu.is_current_stream_capturing())
@@ -2551,6 +2589,40 @@ if __name__ == "__main__":
             raise self.failureException(
                 f"capture with a side-stream free must complete without error, got {e!r}"
             ) from e
+
+    @serialTest()
+    def test_graph_allocator_explicit_stream_preserves_deferred_free(self):
+        torch.xpu.empty_cache()
+        capture_stream = torch.xpu.Stream()
+        auxiliary_stream = torch.xpu.Stream()
+        allocation_stream = torch.xpu.Stream()
+        g = torch.xpu.XPUGraph()
+
+        # Warm the unrelated stream's cache to avoid a device allocation during capture.
+        raw_ptr = torch.xpu.caching_allocator_alloc(256, stream=allocation_stream)
+        torch.xpu.caching_allocator_delete(raw_ptr)
+
+        with torch.xpu.stream(capture_stream):
+            g.capture_begin()
+            temporary = torch.ones(64, device="xpu")
+            temporary_ptr = temporary.data_ptr()
+            auxiliary_stream.wait_stream(capture_stream)
+            with torch.xpu.stream(auxiliary_stream):
+                output = temporary + 1
+            temporary.record_stream(auxiliary_stream)
+            del temporary
+
+            # This request must not drain frees from the ongoing capture.
+            raw_ptr = torch.xpu.caching_allocator_alloc(256, stream=allocation_stream)
+            self.addCleanup(torch.xpu.caching_allocator_delete, raw_ptr)
+            replacement = torch.full((64,), 3, device="xpu")
+            capture_stream.wait_stream(auxiliary_stream)
+            g.capture_end()
+
+        self.assertNotEqual(temporary_ptr, replacement.data_ptr())
+        g.replay()
+        torch.xpu.synchronize()
+        self.assertEqual(output, torch.full_like(output, 2))
 
     def test_graph_memory_stats_and_use_result_after_destroy_graph(self):
         kSmallSize = 1048576
