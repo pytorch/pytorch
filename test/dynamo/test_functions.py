@@ -8299,7 +8299,7 @@ class FunctionTestsXpuOnly(torch._dynamo.test_case.TestCase):
         def fn(a):
             x = a.to(device)
             prop = torch.xpu.get_device_properties(x.device)
-            return x + prop.gpu_subslice_count
+            return x + prop.xe_core_count
 
         torch._dynamo.testing.standard_test(
             self, fn=fn, nargs=1, expected_frame_count=1
