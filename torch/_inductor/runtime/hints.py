@@ -401,10 +401,15 @@ class InductorMeta(typing.TypedDict, total=False):
     mutated_arg_names: typing.Any
     optimize_mem: bool
 
+    reduction_rule_group: bool
+    reduction_rule_group_single_start: bool
+
     # Injected at runtime (CachingAutotuner, reduction heuristics, combo kernels)
     warp_size: int | None
     max_threads_per_block: int | None
     reduction_hint: typing.Any
+    reduction_rule_group_r0: int
+    reduction_rule_group_applied: bool
     combo_grid_meta: dict[str, typing.Any]
     combo_tuning_groups: typing.Any
     combo_coordesc_field_order: list[str]
