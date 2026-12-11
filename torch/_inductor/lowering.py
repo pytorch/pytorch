@@ -3072,6 +3072,12 @@ def unsupported_input_tensor(t: torch.Tensor, node=None):
             or (isinstance(node.target, torch._ops.OpOverload) and is_view(node.target))
         )
 
+    if t.dtype == torch.float6_e2m3fn_x4:
+        # No backend has a type for the 3-byte element, so every op on it runs
+        # as an ATen fallback. That includes views: some view lowerings (unfold,
+        # dynamic reshapes) can still emit a copy kernel.
+        return True
+
     if t.dtype == torch.float8_e8m0fnu:
         if not node:
             return True
@@ -8098,6 +8104,22 @@ def var_mean_welford_(x, axis, *, correction, keepdim, return_mean):
 
     if return_mean:
         mean.realize()
+        # Replace the mean with nan when the reduction is empty, to match eager.
+        # The Welford mean is 0 there on most codegen paths.
+        # Use value ranges rather than sympy assumptions: under
+        # backed_size_oblivious, backed sizes are positive symbols that can be 0.
+        rnumel_range = V.graph.sizevars.shape_env.bound_sympy(rnumel)
+        if rnumel_range.lower <= 0:  # not == 0: the range of s - 1 can start at -1
+
+            def empty_mean_fn(data):
+                N = get_constant_or_index_expr(rnumel, dtype)
+                return ops.where(
+                    ops.eq(N, ops.constant(0, dtype)),
+                    ops.constant(float("nan"), dtype),
+                    data,
+                )
+
+            mean = make_pointwise(empty_mean_fn)(mean)
         return var, mean
     return (var,)
 
@@ -9466,6 +9488,44 @@ register_foreach_pointwise(aten._foreach_maximum.List, maximum)
 register_foreach_pointwise(aten._foreach_maximum.Scalar, maximum)
 register_foreach_pointwise(aten._foreach_minimum.List, minimum)
 register_foreach_pointwise(aten._foreach_minimum.Scalar, minimum)
+
+
+def _clamp_scalar_lowering(x: TensorBox, min=None, max=None) -> TensorBox:
+    args = [x]
+    if min is not None:
+        args.append(min)
+    if max is not None:
+        args.append(max)
+    dtype = get_promoted_dtype(
+        *args, type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
+    )
+    if not dtype.is_floating_point and not dtype.is_complex and dtype != torch.bool:
+        limits = torch.iinfo(dtype)
+        if type(min) is int and min < limits.min:
+            min = None
+        if type(max) is int and max > limits.max:
+            max = None
+    x = to_dtype(x, dtype)
+    if min is not None:
+        x = maximum(x, min)
+    if max is not None:
+        x = minimum(x, max)
+    if min is None and max is None:
+        x = clone(x)
+    return x
+
+
+def _foreach_clamp_lowering(
+    self: list[TensorBox], min=None, max=None
+) -> list[TensorBox]:
+    return make_foreach_pointwise(
+        functools.partial(_clamp_scalar_lowering, min=min, max=max)
+    )(self)
+
+
+foreach_clamp = _register_foreach_lowering(
+    aten._foreach_clamp.default, _foreach_clamp_lowering
+)
 register_foreach_pointwise(aten._foreach_clamp_min.List, maximum)
 register_foreach_pointwise(aten._foreach_clamp_min.Scalar, maximum)
 register_foreach_pointwise(aten._foreach_clamp_max.List, minimum)
@@ -9511,6 +9571,9 @@ register_foreach_inplace(
 )
 register_foreach_inplace(
     aten._foreach_div_.Scalar, aten._foreach_div.Scalar, foreach_div_scalar
+)
+register_foreach_inplace(
+    aten._foreach_clamp_.default, aten._foreach_clamp.default, foreach_clamp
 )
 register_foreach_inplace(
     aten._foreach_copy_.default, aten._foreach_copy.default, foreach_copy

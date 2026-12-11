@@ -1335,8 +1335,10 @@ conv_1x1_as_mm = False
 split_reductions = os.getenv("TORCHINDUCTOR_SPLIT_REDUCTIONS", "1") == "1"
 
 # A deterministic mode that skips any on device benchmarking in Inductor
-# if we know they affect numerics. False does not opt out when deterministic
-# algorithms are enabled for this thread. WARNING: Expect perf hit in this mode.
+# if we know they affect numerics, and by default turns off Triton's FMA
+# contraction (see triton.enable_fp_fusion). False does not opt out when
+# deterministic algorithms are enabled for this thread. WARNING: Expect perf hit
+# in this mode.
 deterministic = os.getenv("TORCHINDUCTOR_DETERMINISTIC") == "1"
 
 
@@ -2086,8 +2088,10 @@ avoid_32bit_indexing_guards: bool = False
 # made while generating it. Choices made before that keep the example's hints, e.g.
 # Reduction.num_splits at lowering and the memory-coalescing analysis that ranks
 # tilings. If the example inputs already exceed int32, only the 64-bit kernel is built,
-# as without this flag.
-# So far covers Triton reduction kernels from the main SIMD codegen path.
+# as without this flag. Unbacked sizes, which have no hint to guard on, already get one
+# 64-bit kernel with no guard; for them, this adds the second compile to get 32-bit
+# speed when the sizes fit.
+# So far covers Triton pointwise and reduction kernels from the main SIMD codegen path.
 # Takes precedence over avoid_32bit_indexing_guards for the kernels it covers;
 # assume_32bit_indexing takes precedence over it. Not applied with the cpp or FX
 # wrapper or triton.autotune_at_compile_time.
@@ -2580,10 +2584,19 @@ class triton:
     autotune_pointwise = True
 
     # Let Triton contract multiply-adds in Inductor's generated kernels into FMAs.
-    # Which multiply-adds become FMAs can depend on the block size, so disable this
-    # for results that do not depend on the configs autotuning picks.
-    # emulate_precision_casts also disables it.
-    enable_fp_fusion = os.environ.get("TORCHINDUCTOR_ENABLE_FP_FUSION", "1") == "1"
+    # Which multiply-adds become FMAs can depend on the block size, so results can
+    # depend on the configs autotuning picks.
+    #   None (default): contract, except in deterministic and batch-invariant mode.
+    #   True: contract, even in deterministic and batch-invariant mode. For
+    #     workloads whose numerics baselines predate deterministic mode turning
+    #     contraction off.
+    #   False: never contract.
+    # emulate_precision_casts turns contraction off regardless. Explicit FMAs
+    # (tl.fma, e.g. in triton_helpers) are kept either way.
+    # fbcode defaults to True until internal deterministic-mode baselines move.
+    enable_fp_fusion: bool | None = get_tristate_env(
+        "TORCHINDUCTOR_ENABLE_FP_FUSION", True if is_fbcode() else None
+    )
 
     # max autotune gemm with cublasLt
     autotune_cublasLt = True
@@ -3148,6 +3161,9 @@ class aot_inductor:
     # will be compiled to target different XPU architectures at runtime.
     emit_multi_arch_kernel: bool | None = None
 
+    # Target archs for emit_multi_arch_kernel, e.g. ["gfx90a", "gfx942"] for ROCm.
+    multi_arch_kernel_targets: list[str] = []
+
     # If not None, the generated files with use this name in file stem.
     # If None, we will use a hash to name files.
     #
@@ -3491,19 +3507,22 @@ class rocm:
     # Read once at config import from TORCHINDUCTOR_ORIGAMI; on unless that is
     # set to something other than "1".
     #
-    # config.patch behaviour:
-    #   patching to False  -- disables origami at call time (_origami_enabled()).
-    #   patching to True   -- no effect; the rocm-origami import is cached at
-    #                         heuristics/template/triton.py load time and cannot
-    #                         be re-triggered by a runtime patch.
+    # config.patch behaviour: every origami call site in
+    # heuristics/template/triton.py checks _origami_enabled(), which reads this
+    # knob at call time. Patching to True or False therefore takes effect for
+    # the compiles inside the patch only; TORCHINDUCTOR_ORIGAMI merely sets
+    # this default at config import.
     #
-    # The package is loaded only when all of these hold:
+    # The package is imported on first use, once per process, when all hold:
     #   - IS_ROCM (torch.version.hip is not None)
-    #   - config.max_autotune
-    #   - config.rocm.origami (this knob)
-    #   - rocm-origami is installed (else the import gate sets it inert)
+    #   - this knob is on when a consumer reaches the origami path
+    #   - a consumer runs: GEMM templates are only generated under
+    #     max_autotune or max_autotune_gemm; FlexAttention needs max_autotune.
+    #     Enabling either via config.patch or torch.compile(mode=...) works.
+    #   - rocm-origami is installed and compatible (else Origami stays inert)
     # Each consumer has additional gates. GEMM requires its DEFAULT search space
-    # and warns when EXHAUSTIVE bypasses it. FlexAttention currently requires its
+    # and logs at info level (once per process) when EXHAUSTIVE bypasses it.
+    # FlexAttention currently requires its
     # DEFAULT search space, the stock config lookup, and a static, dense,
     # contiguous forward problem on a target listed in _ORIGAMI_FLEX_TARGETS
     # (currently gfx950) within that target's measured shape domain: equal QK/V
