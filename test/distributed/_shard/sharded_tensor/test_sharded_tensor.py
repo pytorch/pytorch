@@ -508,7 +508,19 @@ class TestLocalTensor(ShardedTensorTestBase):
 class TestShardedTensorChunked(ShardedTensorTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
 
+    def _skip_if_backend_unavailable(self, device_type):
+        # These tests build the process group (and RPC) by hand, so they cannot
+        # rely on with_comms' backend-availability skip.
+        try:
+            backend = self.backend(device_type)
+        except ValueError:
+            self.skipTest(f"No default backend for device {device_type}")
+        if not dist.is_backend_available(backend):
+            self.skipTest(f"Backend {backend} is not available")
+        return backend
+
     @with_comms
+    @skip_if_lt_x_gpu(4)
     def test_sharded_tensor_metadata(self, device):
         device_type = torch.device(device).type
         spec = ChunkShardingSpec(
@@ -558,6 +570,7 @@ class TestShardedTensorChunked(ShardedTensorTestBase):
 
     @skipIfRocm
     @with_comms
+    @skip_if_lt_x_gpu(4)
     def test_complete_world_size(self, device):
         device_type = torch.device(device).type
         for dim in [0, -2]:
@@ -617,6 +630,7 @@ class TestShardedTensorChunked(ShardedTensorTestBase):
                         self.assertEqual((3, 20), shard.tensor.size())
 
     @with_comms
+    @skip_if_lt_x_gpu(4)
     def test_create_sharded_tensor_with_ones(self, device):
         """Test sharded_tensor.ones(...)"""
         device_type = torch.device(device).type
@@ -644,6 +658,7 @@ class TestShardedTensorChunked(ShardedTensorTestBase):
         self.assertEqual(local_shard, torch.ones(expected_h, w))
 
     @with_comms
+    @skip_if_lt_x_gpu(4)
     def test_gather_even(self, device) -> None:
         """Test _sharded_tensor.gather(...) with evenly distributed._shards"""
         device_type = torch.device(device).type
@@ -676,6 +691,7 @@ class TestShardedTensorChunked(ShardedTensorTestBase):
             self.assertIsNone(full_tensor)
 
     @with_comms
+    @skip_if_lt_x_gpu(4)
     def test_gather_uneven(self, device) -> None:
         """Test _sharded_tensor.gather(...) with unevenly distributed._shards"""
         device_type = torch.device(device).type
@@ -709,6 +725,7 @@ class TestShardedTensorChunked(ShardedTensorTestBase):
             self.assertIsNone(full_tensor)
 
     @with_comms
+    @skip_if_lt_x_gpu(4)
     def test_create_sharded_tensor_with_zeros(self, device):
         """Test sharded_tensor.zeros(...)"""
         device_type = torch.device(device).type
@@ -736,6 +753,7 @@ class TestShardedTensorChunked(ShardedTensorTestBase):
         self.assertEqual(local_shard, torch.zeros(expected_h, w))
 
     @with_comms
+    @skip_if_lt_x_gpu(4)
     def test_create_sharded_tensor_with_rand(self, device):
         """Test sharded_tensor.rand(...)/randn(...)"""
         device_type = torch.device(device).type
@@ -786,6 +804,7 @@ class TestShardedTensorChunked(ShardedTensorTestBase):
         self.assertEqual(expected_randn, local_shard)
 
     @with_comms
+    @skip_if_lt_x_gpu(4)
     def test_create_sharded_tensor_with_full(self, device):
         """Test sharded_tensor.full(...)"""
         device_type = torch.device(device).type
@@ -819,6 +838,7 @@ class TestShardedTensorChunked(ShardedTensorTestBase):
         )
 
     @with_comms
+    @skip_if_lt_x_gpu(4)
     def test_create_sharded_tensor_like(self, device):
         """Test tensor like methods, i.e. torch.zeros_like(...), torch.full_like, etc."""
         device_type = torch.device(device).type
@@ -872,6 +892,7 @@ class TestShardedTensorChunked(ShardedTensorTestBase):
 
     @skipIfRocm
     @with_comms
+    @skip_if_lt_x_gpu(4)
     def test_partial_world_size(self, device):
         device_type = torch.device(device).type
         spec = ChunkShardingSpec(
@@ -926,6 +947,7 @@ class TestShardedTensorChunked(ShardedTensorTestBase):
 
     @skipIfRocm
     @with_comms
+    @skip_if_lt_x_gpu(4)
     def test_new_group(self, device):
         device_type = torch.device(device).type
         spec = ChunkShardingSpec(
@@ -982,6 +1004,7 @@ class TestShardedTensorChunked(ShardedTensorTestBase):
 
     @skipIfRocm
     @with_comms
+    @skip_if_lt_x_gpu(4)
     def test_multiple_local_shards(self, device):
         device_type = torch.device(device).type
         spec = ChunkShardingSpec(
@@ -1032,6 +1055,7 @@ class TestShardedTensorChunked(ShardedTensorTestBase):
                 self.assertEqual(rpc_rank, remote_shard.owner().id)
 
     @with_comms(init_rpc=False)
+    @skip_if_lt_x_gpu(4)
     def test_sharding_columns(self, device):
         device_type = torch.device(device).type
 
@@ -1071,7 +1095,8 @@ class TestShardedTensorChunked(ShardedTensorTestBase):
     @skip_if_lt_x_gpu(4)
     def test_invalid_sharding(self, device):
         device_type = torch.device(device).type
-        self.init_pg(backend=self.backend(device_type))
+        backend = self._skip_if_backend_unavailable(device_type)
+        self.init_pg(backend=backend)
 
         with self.assertRaisesRegex(
             NotImplementedError, "does not support named dimension"
@@ -1137,7 +1162,8 @@ class TestShardedTensorChunked(ShardedTensorTestBase):
     @skip_if_lt_x_gpu(4)
     def test_invalid_pg_rpc_ranks(self, device):
         device_type = torch.device(device).type
-        self.init_pg(backend=self.backend(device_type))
+        backend = self._skip_if_backend_unavailable(device_type)
+        self.init_pg(backend=backend)
 
         # Init RPC with different ranks.
         rpc_backend_options = rpc.TensorPipeRpcBackendOptions(
@@ -1159,6 +1185,7 @@ class TestShardedTensorChunked(ShardedTensorTestBase):
             sharded_tensor.empty(spec, 10, 20, init_rrefs=True)
 
     @with_comms(init_rpc=False)
+    @skip_if_lt_x_gpu(4)
     def test_insufficient_sharding_dims(self, device):
         device_type = torch.device(device).type
 
@@ -1203,6 +1230,7 @@ class TestShardedTensorChunked(ShardedTensorTestBase):
                 self.assertEqual([0, 20], shard_metadata.shard_sizes)
 
     @with_comms
+    @skip_if_lt_x_gpu(4)
     def test_sharded_tensor_sizes(self, device):
         device_type = torch.device(device).type
         spec = ChunkShardingSpec(
@@ -1257,6 +1285,7 @@ class TestShardedTensorChunked(ShardedTensorTestBase):
             st = sharded_tensor.empty(spec, "foo")
 
     @with_comms
+    @skip_if_lt_x_gpu(4)
     def test_state_dict(self, device):
         device_type = torch.device(device).type
         spec = ChunkShardingSpec(
@@ -1302,6 +1331,7 @@ class TestShardedTensorChunked(ShardedTensorTestBase):
         )
 
     @with_comms
+    @skip_if_lt_x_gpu(4)
     def test_state_dict_new_group(self, device):
         device_type = torch.device(device).type
         spec = ChunkShardingSpec(
@@ -1344,10 +1374,11 @@ class TestShardedTensorChunked(ShardedTensorTestBase):
     @skip_if_lt_x_gpu(4)
     def test_load_state_dict_errors(self, device):
         device_type = torch.device(device).type
+        backend = self._skip_if_backend_unavailable(device_type)
         self.init_rpc()
 
         dist.init_process_group(
-            backend=self.backend(device_type),
+            backend=backend,
             world_size=self.world_size,
             rank=self.rank,
             init_method=f"file://{self.file_name}",
@@ -1396,6 +1427,7 @@ class TestShardedTensorChunked(ShardedTensorTestBase):
         rpc.shutdown()
 
     @with_comms
+    @skip_if_lt_x_gpu(4)
     def test_cleanup(self, device):
         device_type = torch.device(device).type
 
