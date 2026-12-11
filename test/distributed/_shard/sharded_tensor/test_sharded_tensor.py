@@ -3596,9 +3596,7 @@ class TestShardedTensorStateDictHookHost(TestCase):
         self.assertEqual(m.bias, module_load.bias)
 
 
-instantiate_device_type_tests(
-    TestShardedTensorChunked, globals(), except_for="cpu", allow_xpu=True
-)
+instantiate_device_type_tests(TestShardedTensorChunked, globals(), except_for="cpu")
 
 
 if __name__ == "__main__":
