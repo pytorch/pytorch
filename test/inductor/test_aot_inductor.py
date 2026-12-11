@@ -11048,6 +11048,29 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
                 dynamic_shapes=dynamic_shapes,
             )
 
+    def test_conv1x1_max_autotune(self):
+        # conv1x1_via_mm has no C++ kernel, so the C++ wrapper cannot emit it
+        # (#204342). Deterministic mode picks the first extern choice instead
+        # of the fastest one, which would select conv1x1_via_mm if offered.
+        if self.device != GPU_TYPE or not is_big_gpu():
+            raise unittest.SkipTest("requires modern GPU to run max-autotune")
+
+        model = torch.nn.Conv2d(512, 32, kernel_size=1).to(self.device)
+        example_inputs = (torch.randn(5, 512, 3, 3, device=self.device),)
+        # The Triton conv template follows the cuDNN TF32 setting.
+        with (
+            torch.backends.cudnn.flags(enabled=True, allow_tf32=False),
+            config.patch(
+                {
+                    "max_autotune": True,
+                    "max_autotune_conv_backends": "TRITON",
+                    "layout_optimization": False,
+                    "deterministic": True,
+                }
+            ),
+        ):
+            self.check_model(model, example_inputs)
+
     def test__int_mm(self):
         class Model(torch.nn.Module):
             def __init__(self) -> None:
