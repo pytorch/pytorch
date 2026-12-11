@@ -1252,6 +1252,42 @@ def forward(self, arg0_1: "f32[3][1]cpu", arg1_1: "f32[3][1]cpu", arg2_1: "f32[3
             f(x[1])
 
     @torch._inductor.config.patch(enable_auto_functionalized_v2=True)
+    @parametrize("layout", ["contiguous", "expanded", "expanded_with_offset"])
+    def test_mutate_zero_stride_input_view(self, layout):
+        with torch.library._scoped_library("mylib", "FRAGMENT") as lib:
+            lib.define(
+                "fill_view(Tensor(a!) x) -> ()", tags=torch.Tag.pt2_compliant_tag
+            )
+
+            @torch.library.impl("mylib::fill_view", "cpu", lib=lib)
+            def fill_view(x):
+                x.fill_(2)
+
+            def f(x):
+                torch.ops.mylib.fill_view(x[..., 1:3])
+                return x + 1, x
+
+            def make_input():
+                if layout == "contiguous":
+                    base = torch.arange(5, dtype=torch.float32)
+                    return base, base.detach()
+                if layout == "expanded":
+                    base = torch.ones(1)
+                    return base, base.expand(5).detach()
+                base = torch.arange(12, dtype=torch.float32).reshape(2, 6)
+                return base, base[:, 2:3, None].expand(2, 4, 5).detach()
+
+            eager_base, eager_input = make_input()
+            expected = f(eager_input)
+            compiled_base, compiled_input = make_input()
+            compiled = torch.compile(f, backend="aot_eager", fullgraph=True)
+            actual = compiled(compiled_input)
+            self.assertEqual(actual, expected)
+            self.assertIs(actual[1], compiled_input)
+            self.assertEqual(compiled_input, eager_input)
+            self.assertEqual(compiled_base, eager_base)
+
+    @torch._inductor.config.patch(enable_auto_functionalized_v2=True)
     def test_graph_input_view_storage_offset(self):
         def f_as_strided(x):
             return torch.as_strided(x, (2,), (1,), 0).clone()

@@ -71,7 +71,7 @@ from .descriptors import (
     SyntheticBaseAOTInput,
     ViewBaseAOTInput,
 )
-from .functional_utils import gen_alias_from_base
+from .functional_utils import copy_mutated_input, gen_alias_from_base
 from .graph_capture_wrappers import aot_dispatch_subclass
 from .input_output_analysis import (
     _use_storage_overlap_partition_guard,
@@ -809,7 +809,7 @@ class _RuntimeForwardEpilogue:
                     # if all of the mutations to the leaf input were non-autograd-tracking mutations
                     # (aka mutations under no_grad(), or on detached views).
                     # In that case, we fully want to hide the mutation from autograd, so detaching is ok.
-                    original_inpt.detach().copy_(updated_inpt)
+                    copy_mutated_input(original_inpt.detach(), updated_inpt)
                 else:
                     # Check if we have stream index information for this mutated input
                     if (
@@ -822,7 +822,7 @@ class _RuntimeForwardEpilogue:
                             "Mutations on inputs with user-specified streams are not yet supported. "
                             "See: https://github.com/pytorch/pytorch/issues/172522"
                         )
-                    original_inpt.copy_(updated_inpt)
+                    copy_mutated_input(original_inpt, updated_inpt)
 
     def _replay_output_aliases(
         self, orig_inputs: dict[int, Tensor], fw_outs: list[Any]
@@ -1107,7 +1107,11 @@ def _create_runtime_wrapper(
             args="orig_inputs, updated_inputs",
             artifact_name="mutation_epilogue",
         )
-        buf.bind(torch=torch, _unwrap_tensoralias=_unwrap_tensoralias)
+        buf.bind(
+            torch=torch,
+            _copy_mut=copy_mutated_input,
+            _unwrap_tensoralias=_unwrap_tensoralias,
+        )
         wrote_body = False
         with buf.indent():
             for i, inpt_idx in enumerate(runtime_metadata.mutated_inp_runtime_indices):
@@ -1145,9 +1149,9 @@ def _create_runtime_wrapper(
                             )
                     if meta.is_leaf:
                         buf.writeline(
-                            f"if {oi}.requires_grad: {oi}.detach().copy_({ui})"
+                            f"if {oi}.requires_grad: _copy_mut({oi}.detach(), {ui})"
                         )
-                        buf.writeline(f"else: {oi}.copy_({ui})")
+                        buf.writeline(f"else: _copy_mut({oi}, {ui})")
                     else:
                         has_stream = (
                             runtime_metadata.mutated_inp_stream_indices is not None
@@ -1163,7 +1167,7 @@ def _create_runtime_wrapper(
                             )
                             buf.writeline(f"raise RuntimeError({msg_name})")
                         else:
-                            buf.writeline(f"{oi}.copy_({ui})")
+                            buf.writeline(f"_copy_mut({oi}, {ui})")
             if not wrote_body:
                 buf.writeline("pass")
 
