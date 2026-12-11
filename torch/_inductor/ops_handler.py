@@ -1115,9 +1115,23 @@ class OpCountResult(NamedTuple):
 
 
 class OpCounterCSE(DefaultHandler):
-    """Shim to count how many ops are used"""
+    """Shim to count how many ops are used, after CSE.
 
-    def __init__(self, inner: OpsHandler[Any]):
+    With `count_lowp_rounding=False`, rounding an fp16/bf16 value in registers costs 0 ops.
+    `use_compute_types=True` (the default) casts to bf16/fp16's fp32 compute type, so a
+    bare `to_dtype(y, bf16)` is an upcast. A free rounding returns `x`, so `round(x)` and
+    `x` share one CSE key (fine for the fusion heuristic).
+
+        y = to_dtype(x, bf16, use_compute_types=False)          0 ops: only rounds x
+        z = to_dtype(y, bf16)                                   0 ops: upcast right after rounding
+        w = to_dtype(x, bf16, fp32, use_compute_types=False)    1 op: a real fp32 -> bf16 cast
+        u = to_dtype(w, bf16)                                   0 ops: upcast right after that cast
+        v = to_dtype(x, bf16, fp32)                             1 op: src_dtype says x is fp32
+    """
+
+    def __init__(
+        self, inner: OpsHandler[Any], *, count_lowp_rounding: bool = True
+    ) -> None:
         super().__init__()
         self.parent_handler = inner
         self.op_count = 0
@@ -1125,6 +1139,38 @@ class OpCounterCSE(DefaultHandler):
         self._used_ops: OrderedSet[str] = OrderedSet()
         self._read_names: list[str] = []
         self._nontrivial_read_count = 0
+        self._count_lowp_rounding = count_lowp_rounding
+        self._rounded_dtypes: dict[str, torch.dtype] = {}
+
+    def to_dtype(self, *args: Any, **kwargs: Any) -> Any:
+        # Keep the caller's exact arg/kwarg spelling on the default path so MockHandler
+        # CSE keys match DefaultHandler._call_default("to_dtype") identically.
+        if self._count_lowp_rounding:
+            return self._default("to_dtype", args, kwargs)
+
+        x = args[0] if len(args) > 0 else kwargs["x"]
+        dtype = args[1] if len(args) > 1 else kwargs["dtype"]
+        src_dtype = args[2] if len(args) > 2 else kwargs.get("src_dtype")
+        use_compute_types = (
+            args[3] if len(args) > 3 else kwargs.get("use_compute_types", True)
+        )
+        if dtype not in (torch.float16, torch.bfloat16):
+            return self._default("to_dtype", args, kwargs)
+
+        # An upcast is free only right after this handler rounded x to dtype.
+        if use_compute_types:
+            if src_dtype is None and self._rounded_dtypes.get(x) == dtype:
+                return x
+            return self._default("to_dtype", args, kwargs)
+
+        # The downcast. Without src_dtype, x already has this dtype and the cast only rounds it.
+        if src_dtype is None:
+            self._used_ops.add("to_dtype")
+            result = x
+        else:
+            result = self._default("to_dtype", args, kwargs)
+        self._rounded_dtypes[result] = dtype
+        return result
 
     def _default(self, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
         self._used_ops.add(name)

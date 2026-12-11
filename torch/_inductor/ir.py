@@ -1220,7 +1220,18 @@ class Loops(IRNode):
 
     @cache_on_self
     def inner_fn_opcount(self) -> OpCountResult:
-        opcounter = OpCounterCSE(V.MockHandler())
+        # Under batch_invariant + emulate_precision_casts, fp16/bf16 rounding casts cost 0 ops:
+        # counted, they can make the no_grad graph realize a buffer that the grad graph fuses.
+        #
+        # TODO: also skip counting under emulate_precision_casts alone, where counted casts
+        # cost fusion too; deferred because 0-op casts drop nested-reduction lane plans pinned
+        # by test_persistent_reduction_lanes.py and test_nested_reduction_lanes.py.
+        opcounter = OpCounterCSE(
+            V.MockHandler(),
+            count_lowp_rounding=not (
+                config.batch_invariant and config.emulate_precision_casts
+            ),
+        )
         with (
             V.set_ops_handler(opcounter),
             patch.object(FlexibleLayout, "allow_indexing", True),

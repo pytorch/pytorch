@@ -11,6 +11,7 @@ import unittest.mock
 import torch
 import torch._inductor.config as inductor_config
 from torch._dynamo.utils import counters
+from torch._inductor import metrics
 from torch._inductor.runtime.triton_heuristics import CachingAutotuner
 from torch._inductor.test_case import run_tests, TestCase
 from torch._inductor.utils import fresh_cache
@@ -241,6 +242,55 @@ class DeterministicTest(TestCase):
                 lambda msg: f"{msg}\npersistent reduction diverged at size={size} (FULL={FULL})",
             )
             size //= 2
+
+    @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
+    @inductor_config.patch(batch_invariant=True, emulate_precision_casts=True)
+    def test_batch_invariant_emulate_casts_keep_fusion(self):
+        # emulate_precision_casts rounds each bf16 load in registers. Those casts must not make
+        # the no_grad graph realize `keys * score_weight`: the grad graph fuses it into the sum,
+        # and a separate sum gives different bits at this shape.
+        # TODO: a sum over a realized buffer can still give different bits than a fused sum
+        # (e.g. this block at hidden size 1024 with every input requiring grad); fixing
+        # reduction codegen would make batch_invariant bits independent of fusion.
+        def fn(block_residual, partial_block, norm_weight, proj_weight):
+            values = torch.cat((block_residual, partial_block.unsqueeze(1)), dim=1)
+            values = values.float()
+            keys = values * torch.rsqrt(values.pow(2).mean(-1, keepdim=True) + 1e-6)
+            score_weight = norm_weight.float() * proj_weight.float()
+            probs = torch.softmax((keys * score_weight).sum(-1), dim=-1)
+            return (probs.unsqueeze(-1) * values).sum(1).to(block_residual.dtype)
+
+        torch.manual_seed(0)
+        inputs = [
+            torch.randn(256, 7, 7168, device=GPU_TYPE, dtype=torch.bfloat16),
+            torch.randn(256, 7168, device=GPU_TYPE, dtype=torch.bfloat16),
+            torch.randn(7168, device=GPU_TYPE, dtype=torch.bfloat16),
+            torch.randn(7168, device=GPU_TYPE, dtype=torch.bfloat16),
+        ]
+
+        compiled = torch.compile(fn, dynamic=True)
+        out_grad = compiled(*[t.clone().requires_grad_() for t in inputs]).detach()
+        with torch.no_grad():
+            out_no_grad = compiled(*inputs)
+
+        self.assertEqual(out_grad.view(torch.int16), out_no_grad.view(torch.int16))
+
+        # The no_grad graph compiles the same kernels as without the rounding casts.
+        kernel_counts = {}
+        for emulate_precision_casts in (True, False):
+            torch._dynamo.reset()
+            metrics.reset()
+            with (
+                inductor_config.patch(
+                    emulate_precision_casts=emulate_precision_casts,
+                    force_disable_caches=True,
+                ),
+                torch.no_grad(),
+            ):
+                torch.compile(fn, dynamic=True)(*inputs)
+            kernel_counts[emulate_precision_casts] = metrics.generated_kernel_count
+
+        self.assertEqual(kernel_counts[True], kernel_counts[False])
 
     @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
     def test_cumsum_deterministic(self):
