@@ -4377,6 +4377,23 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         self.assertIsInstance(b, warnings.catch_warnings)
         self.assertIsNot(a, b)
 
+    def test_catch_warnings_explicit_enter_exit(self):
+        cnt = CompileCounter()
+
+        @torch.compile(backend=cnt, fullgraph=True)
+        def fn(x):
+            cm = warnings.catch_warnings(record=True)
+            log = cm.__enter__()
+            y = x.sin()
+            cm.__exit__(None, None, None)
+            return y, log
+
+        x = torch.randn(8)
+        y, log = fn(x)
+        self.assertEqual(y, x.sin())
+        self.assertEqual(log, [])
+        self.assertEqual(cnt.frame_count, 1)
+
     def test_tensor_build_list_unpack(self):
         def fn(x):
             # seen in fastNLP_Bert
@@ -8058,6 +8075,26 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
             return mro, cls.mro()
 
         self.assertEqual(fn(Foo), ([Foo, object, 1], [Foo, object]))
+
+    def test_type_mro_method_metaclass_and_builtin(self):
+        class Meta(type):
+            pass
+
+        class Foo(metaclass=Meta):
+            pass
+
+        class Bar(Foo):
+            pass
+
+        def fn(cls, x):
+            return cls.mro(), int.mro(), bool.mro(), x + 1
+
+        x = torch.ones(1)
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(opt_fn(Bar, x), fn(Bar, x))
+        # The guard on the metaclass sees the new override.
+        Meta.mro = lambda cls: [cls, object]
+        self.assertEqual(torch.compile(fn, backend="eager")(Bar, x), fn(Bar, x))
 
     def test_type_mro_method_not_cached_mro(self):
         class Base:
@@ -20008,6 +20045,19 @@ A.last
         t = torch.randn(2)
         res = fn(t)
         self.assertEqual(res, t.sin())
+
+    @torch._dynamo.config.patch(enable_trace_load_build_class=True)
+    def test_build_class_metaclass_property(self):
+        def fn(x):
+            @enum.unique
+            class Color(enum.Enum):
+                RED = 1
+                GREEN = 2
+
+            return x + 1, [(k, v.value) for k, v in Color.__members__.items()]
+
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
 
     @torch._dynamo.config.patch(enable_trace_load_build_class=True)
     def test_build_class_closure_shared_mutation(self):
