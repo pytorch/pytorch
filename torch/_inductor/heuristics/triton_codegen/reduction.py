@@ -20,6 +20,7 @@ from torch._inductor.runtime.hints import (
     mix_order_reduction_max_num_stages,
     ReductionHint,
     TRITON_MAX_BLOCK,
+    TRITON_MAX_MIX_ORDER_BLOCK_NUMEL,
     TRITON_MAX_MIX_ORDER_XBLOCK,
 )
 from torch._inductor.runtime.runtime_utils import last_power_of_2, next_power_of_2
@@ -804,10 +805,17 @@ class ReductionHeuristic(CodegenConfigHeuristics):
             required_x_block = max(
                 required_x_block, tma_min_block_sizes.get("XBLOCK", 1)
             )
+
+        # Cap XBLOCK * R0_BLOCK (rnumel_hint in persistent reductions) to avoid register
+        # spills on wide rows; a TMA minimum XBLOCK still wins.
+        row_width_x_block_cap = max(
+            TRITON_MAX_MIX_ORDER_BLOCK_NUMEL // rnumel_hint, required_x_block
+        )
         x_block = last_power_of_2(
             min(
                 max(rsplit_size // 32, min_x_block, required_x_block),
                 TRITON_MAX_MIX_ORDER_XBLOCK,
+                row_width_x_block_cap,
             )
         )
         while rsplit_size % x_block != 0:
