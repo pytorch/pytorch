@@ -1,6 +1,7 @@
 import errno
 import mmap
 import os
+import sys
 from enum import IntEnum, IntFlag
 
 import torch
@@ -108,6 +109,8 @@ def is_available() -> bool:
 def unavailable_reason() -> str:
     """Return the reason ibverbs is unavailable, or ``""`` when available."""
     if not _HAS_BINDINGS:
+        if sys.platform == "win32":
+            return "ibverbs is available only on Linux"
         return "PyTorch was built without ibverbs bindings"
     return _unavailable_reason()
 
