@@ -55,10 +55,14 @@
 // writes the trace to disk when the backend detects a timeout or an error, and
 // is the single trigger for a dump-on-failure: backends do not dump themselves,
 // they only run their abort hooks.
+//
+// The first abort hook also broadcasts a dump signal through the root store so
+// peer ranks dump via a background watcher.
 
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -99,16 +103,22 @@ class TORCH_API FlightRecorderHook
   // Detach from the process group. Idempotent.
   void remove();
 
+  // Re-enables dumping/signaling after recovery (e.g. nccl2 reconfigure).
+  // Call without the GIL; may wait up to TORCH_FR_WAIT_TIMEOUT_DUMP_MILSEC.
+  static void rearm(const Backend& backend);
+  static void rearm();
+
  private:
   // The backend serving one device type of the group. A group can mix
   // backends ("cpu:gloo,cuda:nccl2"), so the recorder instance, the comm_lib
-  // field of profiling_name and the timeout are all per device, resolved once
-  // at attach. A null recorder means the backend records into a FlightRecorder
-  // itself and the hook must leave its ops alone.
+  // field of profiling_name and the options are all per device, resolved at
+  // attach; timeout is read dynamically from options so setTimeout() updates
+  // take effect. A null recorder means the backend records into a
+  // FlightRecorder itself and the hook must leave its ops alone.
   struct BackendTarget {
     std::string name{"c10d"};
     FlightRecorder<c10::Event>* recorder = nullptr;
-    std::chrono::milliseconds timeout{kBackendDefaultTimeout};
+    c10::intrusive_ptr<Backend::Options> options;
     // Owned by pg_; only read from hook calls, which the group makes.
     Backend* backend = nullptr;
   };
@@ -122,6 +132,8 @@ class TORCH_API FlightRecorderHook
   struct InflightOp {
     FlightRecorder<c10::Event>::TraceIdentifier trace_id;
     FlightRecorder<c10::Event>* recorder = nullptr;
+    // Points into targets_ or default_target_, which outlive the op.
+    const BackendTarget* target = nullptr;
     HookOpName name = HookOpName::UNKNOWN;
     bool timed = false;
     c10::intrusive_ptr<Work> work;
@@ -147,9 +159,11 @@ class TORCH_API FlightRecorderHook
   // Claims the entry of an op out of inflight_, so exactly one caller retires
   // it. The caller drops the Work it holds, outside mutex_.
   std::optional<InflightOp> takeInflightLocked(int64_t op_id);
-  // Dumps the trace to disk, at most once per process. Deliberately takes no
-  // hook lock; see the definition.
+  // Dumps the trace to disk, at most once per arming (see rearm()).
+  // Deliberately takes no hook lock; see the definition.
   void onAbort();
+  // Null: every backend.
+  static void rearm(const Backend* backend);
 
   c10::intrusive_ptr<ProcessGroup> pg_;
   int64_t hook_id_;
@@ -158,10 +172,16 @@ class TORCH_API FlightRecorderHook
   // Whether attach() got an abort hook registered; false for backends that
   // have none (gloo), whose unregister call would throw just as loudly.
   bool abort_hook_registered_{false};
+  // Guarded by dump_mutex.
+  const Backend* abort_backend_{nullptr};
+  std::optional<uint64_t> failed_generation_;
   size_t pg_id_;
   // Cap on inflight_, see onPre.
   size_t max_inflight_{0};
   std::shared_ptr<ProcessGroupStatus> pg_status_;
+  // Root (non-prefixed) store used for dump signaling.
+  c10::intrusive_ptr<Store> global_store_;
+  bool polls_dump_signal_{false};
 
   // Sequencing and the op_id -> in-flight-op map. The mutex guards against
   // concurrent collectives from multiple threads (the hooks fire on the issuing
