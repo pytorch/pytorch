@@ -4610,14 +4610,16 @@ class SchedulerNode(BaseSchedulerNode):
         self._body = self._body.with_indexing_exprs(replacements)
         return self._finish_loop_reindexing(state, normalize=True)
 
-    def apply_new_loop_order(self, new_order: Sequence[int]) -> None:
+    def apply_new_loop_order(
+        self, new_order: Sequence[int], *, normalize: bool = False
+    ) -> None:
         self._before_loop_state_mutation()
         self._body = self._body.reorder_iter_loops(
             new_order,
         )
         self._sizes = self._body.sizes
 
-        self.refresh_dependencies(normalize=False, need_clear_tiling_cache=True)
+        self.refresh_dependencies(normalize=normalize, need_clear_tiling_cache=True)
 
     def apply_loop_reindexing(self, new_iter_sizes: Sequence[sympy.Expr]) -> bool:
         if not isinstance(self.node, (ir.ComputedBuffer, ir.TemplateBuffer)):
@@ -6767,6 +6769,77 @@ class _LoopMutationTracker:
             self.state.restore()
 
 
+@dataclasses.dataclass
+class _FusionLoopView:
+    """Unmerged memory accesses for one factorization of a node's loops."""
+
+    sizes: tuple[sympy.Expr, ...]
+    reduction_rank: int
+    deps: dependencies.ReadWrites
+
+    @staticmethod
+    def _affine_access(dep: MemoryDep) -> MemoryDep:
+        ranges = [(v, s) for v, s in dep.ranges.items() if v in dep.index.free_symbols]
+        return MemoryDep(
+            dep.name,
+            dep.index,
+            tuple(v for v, _ in ranges),
+            tuple(s for _, s in ranges),
+        )
+
+    def order_to_match(
+        self, reference: _FusionLoopView, reference_order: tuple[int, ...], kept: int
+    ) -> tuple[int, ...] | None:
+        """Map a shared access to iteration coordinates, including broadcast reads."""
+        self_ranges = self.deps.var_ranges
+        ref_ranges = reference.deps.var_ranges
+        if self_ranges is None or ref_ranges is None:
+            raise AssertionError("expected variable ranges for fusion loop views")
+        self_vars = tuple(self_ranges)
+        ref_vars = tuple(ref_ranges)
+        for other in reference.deps.reads_and_writes():
+            if not isinstance(other, MemoryDep) or not is_affine_indexing(other.index):
+                continue
+            ref = self._affine_access(other)
+            for dep in self.deps.reads_and_writes():
+                if (
+                    not isinstance(dep, MemoryDep)
+                    or dep.name != ref.name
+                    or not is_affine_indexing(dep.index)
+                ):
+                    continue
+                access = self._affine_access(dep)
+                if access.num_vars != ref.num_vars or access.num_vars < kept:
+                    continue
+                permutation = access.decide_loop_order_to_match(ref)
+                if (
+                    permutation is None
+                    or tuple(access.size[i] for i in permutation) != ref.size
+                ):
+                    continue
+                src = [access.var_names[i] for i in permutation]
+                if sympy_subs(access.index, dict(zip(src, ref.var_names))) != ref.index:
+                    continue
+                positions = {
+                    ref_vars.index(dst): self_vars.index(var)
+                    for var, dst in zip(src, ref.var_names)
+                }
+                if not all(i in positions for i in reference_order[:kept]):
+                    continue
+                order = tuple(positions[i] for i in reference_order if i in positions)
+                order += tuple(i for i in range(len(self_vars)) if i not in order)
+                if tuple(self_ranges[self_vars[i]] for i in order[:kept]) != tuple(
+                    ref_ranges[ref_vars[i]] for i in reference_order[:kept]
+                ):
+                    continue
+                if self.reduction_rank and order[-self.reduction_rank :] != tuple(
+                    range(len(order) - self.reduction_rank, len(order))
+                ):
+                    continue
+                return order
+        return None
+
+
 # Distinguishes "not cached" from a cached None in _tiling_memory_cache.
 _TILING_MEMORY_MISS = object()
 
@@ -8024,6 +8097,7 @@ class Scheduler:
             if (
                 config.loop_ordering_after_fusion
                 or config.loop_index_inversion_in_fusion
+                or config.loop_reindexing_after_fusion
             ):
                 nodes = self.fuse_nodes_once(nodes, is_reorder_round=True)
             self._fusion_memory_state = None
@@ -10912,6 +10986,17 @@ class Scheduler:
         fusion_log.info("Shared memory after inversion: %d", score)
         return score
 
+    def _supports_fusion_loop_reordering(self, node: BaseSchedulerNode) -> bool:
+        from .codegen.simd import SIMDScheduling
+
+        # Skip speculative CPU loop reordering except on SIMD backends.
+        device = node.get_device()
+        return (
+            device is None
+            or device.type != "cpu"
+            or isinstance(self.get_backend(device), SIMDScheduling)
+        )
+
     def shared_data_after_reordering_loop(
         self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
     ) -> int:
@@ -10926,11 +11011,6 @@ class Scheduler:
 
         """
 
-        # TODO Don't do loop reordering/reindexing for CPU for now.
-        # Should debug more why it does not work for CPU codegen
-        if any(n.is_cpu() for n in [node1, node2]):
-            return -1
-
         # in some rare case, a template can be passed in.
         # Check test_interaction_with_multi_template in test_loop_ordering.py
         # and https://github.com/pytorch/pytorch/issues/165579
@@ -10942,6 +11022,14 @@ class Scheduler:
         )
         if not common_buffer_names:
             return -1
+
+        if not self._supports_fusion_loop_reordering(node1):
+            return -1
+
+        if config.loop_reindexing_after_fusion:
+            score = self._try_group_loop_orders(node1, node2)
+            if score >= 0:
+                return score
 
         if config.loop_ordering_after_fusion:
             score = self._try_reorder_loops_for_candidates(node1, node2)
@@ -10968,6 +11056,249 @@ class Scheduler:
                 return score
 
         return self.score_fusion_memory(node1, node2)
+
+    def _group_loop_views(
+        self, nodes: Sequence[SchedulerNode], numel: sympy.Expr, rnumel: sympy.Expr
+    ) -> dict[SchedulerNode, list[_FusionLoopView]]:
+        """Collect current traversals and factorizations suggested by group members."""
+        sv = V.graph.sizevars
+        kept_sizes = OrderedSet[tuple[sympy.Expr, ...]]()
+        reduction_sizes = OrderedSet[tuple[sympy.Expr, ...]]()
+        current_deps = {}
+        for node in nodes:
+            iters, reduced = map(tuple, node.get_ranges())
+            body = node._body
+            if body is None:
+                return {}
+            deps = dependencies.extract_read_writes(body, iters, reduced)
+            current_deps[node] = deps
+            kept = tuple(range(len(iters)))
+            if reduced:
+                reduction_sizes.add(reduced)
+            if reduced or sv.statically_known_equals(sympy_product(iters), numel):
+                proposals = [kept]
+            else:
+                proposals = [
+                    kept[:i] + kept[i + 1 :]
+                    for i, size in enumerate(iters)
+                    if sv.statically_known_equals(size, rnumel)
+                ]
+            var_ranges = deps.var_ranges
+            if var_ranges is None:
+                raise AssertionError("expected extracted variable ranges")
+            variables = tuple(var_ranges)
+            for positions in proposals:
+                shape = tuple(iters[i] for i in positions)
+                kept_sizes.add(shape)
+                if len(variables) != len(iters) + len(reduced):
+                    continue
+                kept_vars = [variables[i] for i in positions]
+                for dep in deps.reads_and_writes():
+                    if (
+                        isinstance(dep, MemoryDep)
+                        and is_affine_indexing(dep.index)
+                        and all(var in dep.index.free_symbols for var in kept_vars)
+                    ):
+                        # A flat loop can follow the buffer's memory order even
+                        # when no node exposes that order as separate loops.
+                        order = sv.stride_order(dep.index, kept_vars)
+                        kept_sizes.add(tuple(shape[i] for i in reversed(order)))
+
+        views = {}
+        for node in nodes:
+            iters, reduced = map(tuple, node.get_ranges())
+            body = node._body
+            if body is None:
+                return {}
+            splits = OrderedSet([iters])
+            if reduced or sv.statically_known_equals(sympy_product(iters), numel):
+                splits.update(kept_sizes)
+            else:
+                splits.update(k + r for k in kept_sizes for r in reduction_sizes)
+            candidates = []
+            for split in splits:
+                if split != iters and (
+                    len(split) <= len(iters)
+                    or not sv.statically_known_equals(
+                        sympy_product(split), sympy_product(iters)
+                    )
+                ):
+                    continue
+                deps = (
+                    current_deps[node]
+                    if split == iters
+                    else dependencies.extract_read_writes(
+                        body.reindex_iter_loops(split), split, reduced
+                    )
+                )
+                var_ranges = deps.var_ranges
+                if var_ranges is None:
+                    raise AssertionError("expected extracted variable ranges")
+                if len(var_ranges) == len(split) + len(reduced):
+                    candidates.append(_FusionLoopView(split, len(reduced), deps))
+            views[node] = candidates
+        return views
+
+    @staticmethod
+    def _propagate_group_loop_order(
+        views: dict[SchedulerNode, list[_FusionLoopView]],
+        anchor: SchedulerNode,
+        seed: _FusionLoopView,
+        kept: int,
+    ) -> dict[SchedulerNode, tuple[_FusionLoopView, tuple[int, ...]]]:
+        order = tuple(range(kept + seed.reduction_rank))
+        aligned = {anchor: (seed, order)}
+        frontier = [anchor]
+        for ref_node in frontier:
+            ref, order = aligned[ref_node]
+            for node, candidates in views.items():
+                if node in aligned:
+                    continue
+                for view in candidates:
+                    match = view.order_to_match(ref, order, kept)
+                    if match is not None:
+                        aligned[node] = (view, match)
+                        frontier.append(node)
+                        break
+        return aligned
+
+    def _try_group_loop_orders(
+        self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
+    ) -> int:
+        """Score orders proposed by the members of an ordinary reduction fusion."""
+        if any(
+            type(node) not in (SchedulerNode, FusedSchedulerNode)
+            or node.has_aliasing_or_mutation()
+            for node in (node1, node2)
+        ):
+            return -1
+        if not (node1.is_reduction() or node2.is_reduction()):
+            return -1
+        reduction = node1 if node1.is_reduction() else node2
+        device, groups = reduction.group
+        numel, rnumel = typing.cast("tuple[sympy.Expr, sympy.Expr]", groups)
+        backend = self.get_backend(device)
+        nodes = [*node1.get_nodes(), *node2.get_nodes()]
+        if not all(
+            isinstance(node, SchedulerNode)
+            and isinstance(node.node, ir.ComputedBuffer)
+            and (
+                node.group[1] == (numel, rnumel)
+                if node.is_reduction()
+                else node.group[1] in ((numel, 1), (numel * rnumel, 1))
+            )
+            for node in nodes
+        ):
+            return -1
+        nodes = typing.cast("list[SchedulerNode]", nodes)
+
+        views = self._group_loop_views(nodes, numel, rnumel)
+        plans = OrderedSet[tuple[tuple[tuple[sympy.Expr, ...], tuple[int, ...]], ...]]()
+        for anchor, candidates in views.items():
+            for seed in candidates:
+                kept = len(seed.sizes)
+                if not seed.reduction_rank or kept < 2:
+                    continue
+                aligned = self._propagate_group_loop_order(views, anchor, seed, kept)
+                if len(aligned) != len(nodes):
+                    continue
+                for _, order in aligned.values():
+                    proposal = sorted(range(kept), key=order.__getitem__)
+                    plans.add(
+                        tuple(
+                            (
+                                view.sizes,
+                                tuple(order[i] for i in proposal)
+                                + order[kept : len(view.sizes)],
+                            )
+                            for view, order in (aligned[node] for node in nodes)
+                        )
+                    )
+
+        if not plans:
+            return -1
+        initial = _LoopStateSnapshot.create((node1, node2))
+        best_rank = (-1, 0)
+        best_state = None
+        normalize = not config.loop_ordering_after_fusion or not is_gpu(device.type)
+        vertical = bool(node1.get_operation_names() & node2.ancestors)
+        for plan in plans:
+            changes = sum(
+                sizes != tuple(node.get_ranges()[0])
+                or order != tuple(range(len(order)))
+                for node, (sizes, order) in zip(nodes, plan, strict=True)
+            )
+            if not changes:
+                continue
+            try:
+                if not self._apply_group_loop_order(nodes, plan, normalize=normalize):
+                    continue
+                for root in (node1, node2):
+                    if isinstance(root, FusedSchedulerNode):
+                        refresh_group_node_dependencies(root)
+                if not self._group_loop_order_preserves_dependencies(nodes):
+                    continue
+                if vertical:
+                    if not self.can_fuse_vertical(
+                        node1, node2
+                    ) or not backend.can_fuse_vertical(node1, node2):
+                        continue
+                elif not backend.can_fuse_horizontal(node1, node2):
+                    continue
+                score = self._score_fusion_memory_for_can_fuse(node1, node2)
+                rank = (score, -changes)
+                if score >= config.score_fusion_memory_threshold and rank > best_rank:
+                    best_rank = rank
+                    best_state = _LoopStateSnapshot.create((node1, node2))
+            finally:
+                initial.restore()
+        if best_state is not None:
+            best_state.restore()
+            if loop_ordering_log.isEnabledFor(logging.DEBUG):
+                loop_ordering_log.debug(
+                    "Selected shared loop order: %s",
+                    [(node.get_name(), node.get_ranges()) for node in nodes],
+                )
+        return best_rank[0]
+
+    @staticmethod
+    def _apply_group_loop_order(
+        nodes: Sequence[SchedulerNode],
+        plan: tuple[tuple[tuple[sympy.Expr, ...], tuple[int, ...]], ...],
+        *,
+        normalize: bool,
+    ) -> bool:
+        for node, (sizes, order) in zip(nodes, plan, strict=True):
+            split = sizes != tuple(node.get_ranges()[0])
+            if split and not node.apply_loop_reindexing(sizes):
+                return False
+            if order != tuple(range(len(order))):
+                node.apply_new_loop_order(order, normalize=normalize)
+            elif split and normalize:
+                node.refresh_dependencies(normalize=True, need_clear_tiling_cache=False)
+        return True
+
+    def _group_loop_order_preserves_dependencies(
+        self, nodes: Sequence[SchedulerNode]
+    ) -> bool:
+        """Recheck every internal dependency after the group changes traversal."""
+        writes = defaultdict[str, list[MemoryDep]](list)
+        raw_deps = [
+            dependencies.extract_read_writes(node._body, *node.get_ranges())
+            for node in nodes
+        ]
+        output_names = OrderedSet()
+        for node, deps in zip(nodes, raw_deps, strict=True):
+            output_names.update(node.get_buffer_names())
+            for write in deps.writes:
+                if isinstance(write, MemoryDep):
+                    writes[write.name].append(write)
+        return all(
+            any(self.fusable_read_and_write(read, write) for write in writes[read.name])
+            for deps in raw_deps
+            for read in deps.reads
+            if read.name in output_names
+        )
 
     def _try_reorder_loops_for_candidates(
         self,
@@ -11184,9 +11515,7 @@ class Scheduler:
         """
         from .codegen.simd import SIMDKernel
 
-        # Keep this consistent with shared_data_after_reordering_loop(): CPU
-        # reindexing is not validated yet.
-        if node1.is_cpu() or node2.is_cpu():
+        if not self._supports_fusion_loop_reordering(node1):
             return False
 
         if node1.is_foreach() or node2.is_foreach():

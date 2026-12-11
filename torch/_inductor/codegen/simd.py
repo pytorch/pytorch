@@ -3469,12 +3469,27 @@ class SIMDScheduling(BaseScheduling):
                     config.triton.tiling_prevents_reduction_fusion
                     and not node1.is_template()
                 ):
-                    ordinary_fusion = tuple(
+                    pointwise_tiling = tuple(
                         node1.get_tiling(numel1, sympy.S.One).values()
-                    ) in (
+                    )
+                    ordinary_fusion = pointwise_tiling in (
                         (numel1, 1),
                         (numel2, rnumel2, 1),
                     )
+                    if (
+                        config.triton.prefer_nd_tiling
+                        and len(pointwise_tiling) > 3
+                        and pointwise_tiling[-2:] == (rnumel2, 1)
+                    ):
+                        # A tile may split the rows of a reduction across
+                        # multiple coordinates while preserving the pointwise
+                        # traversal of every element.
+                        nodes = [*node1.get_nodes(), *node2.get_nodes()]
+                        fused_tiling = self.select_tiling(nodes, numel2, rnumel2)
+                        if tuple(fused_tiling.values()) == pointwise_tiling[:-1]:
+                            ordinary_fusion = self.tiling_is_compatible(
+                                nodes, numel2, rnumel2, fused_tiling
+                            )
                     if not ordinary_fusion:
                         why("invalid tiling for reduction")
             else:
@@ -6641,16 +6656,21 @@ class SIMDScheduling(BaseScheduling):
             if not isinstance(node, scheduler.SchedulerNode):
                 continue
 
-            # If this is a reduction schedule, skip nodes which are missing their
-            # reduction ranges.
             node_ranges = node.get_ranges()
-            if not is_pointwise and len(node_ranges[1]) == 0:
+            full_size_pointwise = not is_pointwise and not node_ranges[1]
+            if full_size_pointwise and not V.graph.sizevars.statically_known_equals(
+                sympy_product(node_ranges[0]), pointwise_numel * reduction_numel
+            ):
                 continue
 
-            # Use the node ranges as the default tiling candidate.
-            default_pointwise_tiling = collapse_dims(node_ranges[0], pointwise_numel)
-            default_reduction_tiling = collapse_dims(node_ranges[1], reduction_numel)
-            node_tilings = [(default_pointwise_tiling, default_reduction_tiling)]
+            node_tilings = []
+            if not full_size_pointwise:
+                node_tilings.append(
+                    (
+                        collapse_dims(node_ranges[0], pointwise_numel),
+                        collapse_dims(node_ranges[1], reduction_numel),
+                    )
+                )
 
             # Search the indexing expressions for more candidates.
             # If we see modular indexing, try to subdivide ranges into their implied
@@ -6701,6 +6721,14 @@ class SIMDScheduling(BaseScheduling):
                 pointwise_tiling = tile_var_ranges(
                     pointwise_var_ranges, pointwise_numel
                 )
+                if full_size_pointwise:
+                    # Use the pointwise node to split rows while keeping the
+                    # reduction over the full innermost extent.
+                    if len(pointwise_tiling) > 1:
+                        tilings.add(
+                            cls.create_tiling(pointwise_tiling, [reduction_numel])
+                        )
+                    continue
                 reduction_tiling = (
                     (sympy.S.One,)
                     if is_pointwise
@@ -6715,10 +6743,11 @@ class SIMDScheduling(BaseScheduling):
 
             # Each memory dependency contributes one pointwise and reduction tiling. We
             # take the Cartesian product of these, yielding all possible joint tilings.
-            for pointwise_tiling, reduction_tiling in itertools.product(
-                *zip(*node_tilings)
-            ):
-                tilings.add(cls.create_tiling(pointwise_tiling, reduction_tiling))
+            if node_tilings:
+                for pointwise_tiling, reduction_tiling in itertools.product(
+                    *zip(*node_tilings)
+                ):
+                    tilings.add(cls.create_tiling(pointwise_tiling, reduction_tiling))
 
         # Rank tilings by the number of dimensions. E.g., prefer 2D to 1D.
         # Since this is a stable sort, ties are broken by schedule order.
