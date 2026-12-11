@@ -51,6 +51,19 @@ runs:
           fi
         fi
 
+    - name: Runner health check xpu-smi health, frequency and topology
+      if: always()
+      shell: bash
+      run: |
+        # Warn below the Max 1550's top frequency, so slow runners stand out
+        min_frequency=1600
+        args=(--min-frequency "${min_frequency}")
+        # Distributed tests need Xe Link between cards, see oneCCL's PCIe warning
+        if [[ "${TEST_CONFIG:-}" == distributed ]]; then
+          args+=(--require-xe-link)
+        fi
+        python3 .github/scripts/xpu_runner_health.py "${args[@]}"
+
     - name: Runner diskspace health check
       uses: pytorch/pytorch/.github/actions/diskspace-cleanup@main
       if: always()
