@@ -19,6 +19,9 @@
 C10_METAL_CONSTEXPR int32_t kMppGemmReduceSlotFloats = 4096;
 // Bytes of a row of C mpp_gemm_reduce stores at once.
 C10_METAL_CONSTEXPR int32_t kMppGemmRowStoreBytes = 16;
+// Bytes a thread of the tensor units holds side by side in a row of C (two
+// floats, four halves), which the run stores write at once.
+C10_METAL_CONSTEXPR int32_t kMppGemmRunStoreBytes = 8;
 
 // Operand a simdgroup loads to registers before each step.
 enum class MppGemmStage : int32_t { None, A, B };
@@ -28,6 +31,12 @@ enum class MppGemmPace : int32_t {
   Free, // free running
   Lead, // wait for the simdgroups kPaceLead steps behind
   Barrier, // threadgroup barrier
+};
+
+// How a finished block leaves a simdgroup's registers.
+enum class MppGemmStore : int32_t {
+  Tensor, // the cooperative tensor's own store
+  Runs, // each thread writes the contiguous runs of a row it holds
 };
 
 // Simdgroups a threadgroup holds at most: 16 (512 threads) fit every Apple
@@ -67,6 +76,7 @@ enum class MppGemmConstant : uint32_t {
   pace_every, // steps between paces
   aligned, // M and N are multiples of the tile: no edge handling
   k_aligned, // aligned and every split's K is k_iters * KC * k_groups
+  store, // an MppGemmStore
   count
 };
 
@@ -91,8 +101,11 @@ constant bool fc_aligned
     [[function_constant(static_cast<uint32_t>(MppGemmConstant::aligned))]];
 constant bool fc_k_aligned
     [[function_constant(static_cast<uint32_t>(MppGemmConstant::k_aligned))]];
+constant int fc_store
+    [[function_constant(static_cast<uint32_t>(MppGemmConstant::store))]];
 constant auto fc_staged = static_cast<MppGemmStage>(fc_stage);
 constant auto fc_pacing = static_cast<MppGemmPace>(fc_pace);
+constant bool fc_store_runs = fc_store == int(MppGemmStore::Runs);
 
 namespace mpp_gemm {
 
@@ -328,6 +341,82 @@ inline void reduce_groups(
     }
     if (w + slots < parts) {
       threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+}
+
+// Host only selects MppGemmStore::Runs when !p.partials and bias is absent or
+// unit-strided along columns, so aligned tiles compile-time dead-code eliminate
+// the fallback cooperative tensor store path.
+template <typename Blk>
+inline bool stores_runs(thread const Blk& blk) {
+  return fc_store_runs && blk.active && blk.inside();
+}
+
+template <typename T, bool BIAS, int W, typename Acc>
+inline bool store_run(
+    thread Acc& acc,
+    ushort e,
+    device T* dst,
+    device const T* bias,
+    constant MppGemmParams& p) {
+  using Run = metal::packed_vec<T, W>;
+  const ushort end = ushort(e + W - 1);
+  if (end >= acc.get_capacity() || !acc.is_valid_element(e) ||
+      !acc.is_valid_element(end)) {
+    return false;
+  }
+  const auto at = acc.get_multidimensional_index(e);
+  const auto last = acc.get_multidimensional_index(end);
+  if (last[1] != at[1] || last[0] != at[0] + W - 1) {
+    return false;
+  }
+  Run v;
+  if constexpr (BIAS) {
+    const Run b = *reinterpret_cast<device const Run*>(
+        bias + int64_t(at[1]) * p.bias_rs + at[0]);
+    for (int j = 0; j < W; ++j) {
+      v[j] = T(p.alpha * acc[e + j] + p.beta * float(b[j]));
+    }
+  } else {
+    for (int j = 0; j < W; ++j) {
+      v[j] = T(p.alpha * acc[e + j]);
+    }
+  }
+  *reinterpret_cast<device Run*>(dst + int64_t(at[1]) * p.ldc + at[0]) = v;
+  return true;
+}
+
+template <typename T, bool BIAS, typename Acc, typename Blk>
+inline void store_runs(
+    thread Acc& acc,
+    thread const Blk& blk,
+    device T* C,
+    device const T* bias,
+    constant MppGemmParams& p) {
+  constexpr int run = kMppGemmRunStoreBytes / sizeof(T);
+  device T* dst =
+      C + blk.batch * p.c_plane + int64_t(blk.m_off) * p.ldc + blk.n_off;
+  bias += blk.batch * p.bias_plane + int64_t(blk.m_off) * p.bias_rs + blk.n_off;
+  const ushort n = acc.get_capacity();
+  for (ushort i = 0; i < n; i += run) {
+    if (store_run<T, BIAS, run>(acc, i, dst, bias, p)) {
+      continue;
+    }
+    for (ushort e = i; e < min(n, ushort(i + run)); e += 2) {
+      if (run > 2 && store_run<T, BIAS, 2>(acc, e, dst, bias, p)) {
+        continue;
+      }
+      for (ushort s = e; s < min(n, ushort(e + 2)); ++s) {
+        if (acc.is_valid_element(s)) {
+          const auto c = acc.get_multidimensional_index(s);
+          float v = p.alpha * acc[s];
+          if constexpr (BIAS) {
+            v += p.beta * float(bias[int64_t(c[1]) * p.bias_rs + c[0]]);
+          }
+          dst[int64_t(c[1]) * p.ldc + c[0]] = T(v);
+        }
+      }
     }
   }
 }
@@ -588,6 +677,19 @@ kernel void mpp_gemm_stepped(
   steps(0, static_iters, static_step);
   steps(static_iters, p.k_iters, edge_step);
 
+  // Return before constructing the T cooperative tensor when using run stores.
+  if (stores_runs(blk)) {
+    if (groups > 1) {
+      reduce_groups<TM, TN>(
+          acc, scratch, group, groups, blocks, pos, blk.active, make_acc);
+    }
+    if (group == 0 && p.beta != 0.0f) {
+      store_runs<T, true>(acc, blk, C, bias, p);
+    } else if (group == 0) {
+      store_runs<T, false>(acc, blk, C, bias, p);
+    }
+    return;
+  }
   auto res =
       op.template get_destination_cooperative_tensor<SliceA, SliceB, T>();
   const bool sums = group == 0 && blk.active && !p.partials;

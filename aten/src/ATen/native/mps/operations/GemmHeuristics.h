@@ -1,8 +1,12 @@
 #pragma once
 
+#include <ATen/native/mps/MetalShaderLibrary.h>
+#include <ATen/native/mps/kernels/MppGemm.h>
 #include <c10/core/ScalarType.h>
 
+#include <array>
 #include <cstdint>
+#include <vector>
 
 namespace at::native::mps {
 
@@ -82,5 +86,47 @@ class GemvPolicy {
  private:
   uint32_t cores_; // scales the occupancy targets with device size
 };
+
+// A GEMM on the MPP kernels (kernels/MppGemm.h), tiled per GPU family and
+// core count.
+enum class MppGemmKernel { Stepped, WholeK, Staged, Coop };
+
+// Kernel function constants (MppGemmConstant order).
+struct MppGemmSpecialization {
+  int simd_m = 1, simd_n = 1; // simdgroups along M and N
+  int k_groups = 1; // groups of them splitting K in the threadgroup
+  int stage =
+      0; // operand loaded to registers before each step: 0 none, 1 A, 2 B
+  int pace =
+      0; // 0 free running, 1 wait for simdgroups 2 steps behind, 2 barrier
+  int pace_every = 1; // steps between paces
+  bool aligned = false; // M and N are multiples of the tile
+  bool k_aligned = false; // stepped: aligned and every split's K is a multiple
+                          // of KC * k_groups
+  MppGemmStore store = MppGemmStore::Tensor;
+  std::vector<MetalFunctionConstant> constants() const;
+};
+
+struct MppGemmShape {
+  int64_t M, N, K, batch;
+  bool trans_a, trans_b;
+  bool sum_batches; // addbmm: the batches' products are summed into C
+  bool runs_bias_ok; // beta == 0 or bias has unit column stride (N > 1)
+  bool direct_ok; // alpha == 1 and beta == 0: matmul2d can write straight to C
+  c10::ScalarType dtype;
+};
+
+struct MppGemmPlan {
+  MppGemmKernel kernel;
+  int tm, tn; // the block of C a simdgroup computes
+  int kc; // K per step (stepped and staged kernels)
+  MppGemmSpecialization spec;
+  MppGemmParams params; // the tiling fields; the caller fills the operands'
+  std::array<int64_t, 3> grid; // threadgroups
+  int64_t threads, tgmem_bytes; // per threadgroup
+};
+
+// Bits 0-2 of aligned: the rows of A, B and C are 16-byte aligned.
+MppGemmPlan mpp_gemm_plan(const MppGemmShape& shape, int aligned);
 
 } // namespace at::native::mps
