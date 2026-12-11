@@ -41,6 +41,7 @@ from .streams import (
     insert_backward_syncs,
     populate_fw_metadata_with_stream_indices,
     sync_deallocations,
+    sync_forward_deallocations,
     wrap_all_sync_nodes_with_control_deps,
 )
 from .utils import (
@@ -390,6 +391,7 @@ def aot_dispatch_base_graph(
     if not aot_config.disable_functionalization:
         copy_count = assert_functional_graph(fw_module.graph)
         assign_epilogue_copy_streams(fw_module)
+        sync_forward_deallocations(fw_module)
         # Wrap sync nodes with control_deps to prevent reordering
         wrap_all_sync_nodes_with_control_deps(fw_module)
         # Populate fw_metadata with stream indices from the compiled graph
@@ -568,6 +570,7 @@ def aot_dispatch_autograd_graph(
     # Sync deallocations for tensors where the stream w/ their last usage
     # is distinct from their allocation stream
     sync_deallocations(fx_g)
+    sync_forward_deallocations(fx_g)
 
     # Wrap sync nodes with control_deps to prevent reordering
     # (must be after sync_deallocations which inserts additional sync nodes)

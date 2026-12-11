@@ -1,5 +1,5 @@
 import operator
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any, TYPE_CHECKING, TypeAlias
 
 import torch.fx
@@ -328,6 +328,130 @@ def sync_deallocations(gm: torch.fx.GraphModule) -> None:
                 handle_synced_deallocation(
                     gm.graph, stream_to_exec_trace, node, last_user
                 )
+
+
+def _storage_users(node: Node) -> list[Node]:
+    """Users of node's storage: its users and, transitively, users of its views."""
+    users: list[Node] = []
+    pending = list(node.users)
+    seen: OrderedSet[Node] = OrderedSet()
+    while pending:
+        user = pending.pop()
+        if user in seen:
+            continue
+        seen.add(user)
+        users.append(user)
+        target = user.target
+        if isinstance(target, torch._ops.OpOverload) and target.is_view:
+            pending.extend(user.users)
+    return users
+
+
+def _nodes_after(node: Node) -> Iterator[Node]:
+    cur = node.next
+    while cur.op != "root":
+        yield cur
+        cur = cur.next
+
+
+def sync_forward_deallocations(gm: torch.fx.GraphModule) -> None:
+    """Forward/inference counterpart of sync_deallocations.
+
+    Eager keeps a tensor alive until its Python reference dies, but Inductor frees
+    it right after its last use. When that use is on another stream than the one
+    the tensor was allocated on, the allocating stream can get the memory back
+    (from the caching allocator or Inductor's reuse pool) while the other stream
+    is still reading it. Make sync_dealloc the last use: it waits, on the
+    allocating stream, for an event recorded after the cross-stream use.
+
+    It goes right after a later wait on the allocating stream that already orders
+    it after that use (so it adds no stall), or else at the end of the graph,
+    where eager would drop the reference. A tensor with no work on its allocating
+    stream after the cross-stream use is left alone: nothing in the graph can be
+    handed its memory early, and it is freed at the end, as in eager.
+    """
+    graph = gm.graph
+    output = graph.output_node()
+    event_to_record: dict[int, Node] = {}
+    # Stream index Dynamo already uses for unannotated (current-stream) nodes,
+    # so new syncs chain with the existing ones on that stream.
+    default_stream: int | None = None
+    for node in graph.nodes:
+        if node.target is torch.ops.streams.record_event.default:
+            event_to_record[node.args[0]] = node  # type: ignore[index]
+        if (
+            default_stream is None
+            and node.target
+            in (
+                torch.ops.streams.record_event.default,
+                torch.ops.streams.wait_event.default,
+            )
+            and get_stream(node) is None
+        ):
+            default_stream = node.args[-1]  # type: ignore[assignment]
+
+    for node in list(graph.nodes):
+        if node.op != "call_function" or is_bwd_node(node):
+            continue
+        # A view's storage belongs to its base, whose users include the view's.
+        if isinstance(node.target, torch._ops.OpOverload) and node.target.is_view:
+            continue
+        val = node.meta.get("val")
+        if not isinstance(val, torch.Tensor) or val.device.type in ("cpu", "meta"):
+            continue
+        users = _storage_users(node)
+        # Outputs and tensors saved for backward outlive the graph; an explicit
+        # `del` already produced a sync_dealloc in Dynamo.
+        if not users or any(
+            u.op == "output"
+            or is_bwd_node(u)
+            or u.target is torch.ops.streams.sync_dealloc.default
+            for u in users
+        ):
+            continue
+        last_user = max(users)
+        # As in sync_deallocations, compare annotations: None is the current stream.
+        alloc_annotation = get_stream(node)
+        if alloc_annotation == get_stream(last_user):
+            continue
+        # Only work allocated on the same stream after the last use can be handed
+        # this memory early; without any, the tensor dies at the end as in eager.
+        if not any(
+            later.op == "call_function"
+            and later.target not in _SYNC_OPS
+            and get_stream(later) == alloc_annotation
+            for later in _nodes_after(last_user)
+        ):
+            continue
+        if default_stream is None:
+            default_stream = get_current_stream(val.device)
+        use_annotation = get_stream(last_user)
+        alloc_stream = default_stream if alloc_annotation is None else alloc_annotation
+        use_stream = default_stream if use_annotation is None else use_annotation
+
+        event = new_event()
+        with graph.inserting_after(last_user):
+            record = graph.call_function(
+                torch.ops.streams.record_event.default, (event, use_stream)
+            )
+        event_to_record[event] = record
+
+        join: Node | None = None
+        for later in _nodes_after(record):
+            if (
+                later.target is torch.ops.streams.wait_event.default
+                and later.args[1] == alloc_stream
+                and (rec := event_to_record.get(later.args[0])) is not None  # type: ignore[arg-type]
+                and rec.args[1] == use_stream
+                and rec > last_user
+            ):
+                join = later
+                break
+        insert = graph.inserting_after(join) if join else graph.inserting_before(output)
+        with insert:
+            graph.call_function(
+                torch.ops.streams.sync_dealloc.default, (event, alloc_stream, node)
+            )
 
 
 def assign_epilogue_copy_streams(gm: torch.fx.GraphModule) -> None:
