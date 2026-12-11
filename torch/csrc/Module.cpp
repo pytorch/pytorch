@@ -1291,6 +1291,59 @@ static PyObject* THPModule_setDeterministicAlgorithms(
   END_HANDLE_TH_ERRORS
 }
 
+static PyObject* packDeterministicAlgorithmsSetting(
+    bool enabled,
+    bool warn_only) {
+  return Py_BuildValue(
+      "(NN)", PyBool_FromLong(enabled), PyBool_FromLong(warn_only));
+}
+
+static PyObject* THPModule_deterministicAlgorithmsDefault(
+    PyObject* _unused,
+    PyObject* noargs) {
+  HANDLE_TH_ERRORS
+  auto& ctx = at::globalContext();
+  return packDeterministicAlgorithmsSetting(
+      ctx.deterministicAlgorithmsDefault(),
+      ctx.deterministicAlgorithmsWarnOnlyDefault());
+  END_HANDLE_TH_ERRORS
+}
+
+static PyObject* THPModule_deterministicAlgorithmsOverride(
+    PyObject* _unused,
+    PyObject* noargs) {
+  HANDLE_TH_ERRORS
+  auto setting = at::getDeterministicAlgorithmsOverride();
+  if (!setting) {
+    Py_RETURN_NONE;
+  }
+  return packDeterministicAlgorithmsSetting(
+      setting->enabled, setting->warn_only);
+  END_HANDLE_TH_ERRORS
+}
+
+static PyObject* THPModule_setDeterministicAlgorithmsOverride(
+    PyObject* _unused,
+    PyObject* arg) {
+  HANDLE_TH_ERRORS
+  if (arg == Py_None) {
+    at::setDeterministicAlgorithmsOverride(std::nullopt);
+    Py_RETURN_NONE;
+  }
+  TORCH_CHECK(
+      PyTuple_Check(arg) && PyTuple_GET_SIZE(arg) == 2 &&
+          PyBool_Check(PyTuple_GET_ITEM(arg, 0)) &&
+          PyBool_Check(PyTuple_GET_ITEM(arg, 1)),
+      "_set_deterministic_algorithms_override expects None or a "
+      "(mode, warn_only) tuple of bools, but got ",
+      THPUtils_typename(arg));
+  at::setDeterministicAlgorithmsOverride(at::DeterministicAlgorithmsSetting{
+      Py_IsTrue(PyTuple_GET_ITEM(arg, 0)),
+      Py_IsTrue(PyTuple_GET_ITEM(arg, 1))});
+  Py_RETURN_NONE;
+  END_HANDLE_TH_ERRORS
+}
+
 static PyObject* THPModule_setAllowTF32OneDNN(
     PyObject* _unsued,
     PyObject* arg) {
@@ -1995,24 +2048,6 @@ static PyObject* THPModule_override_stale_capture_stream(
   END_HANDLE_TH_ERRORS
 }
 
-static PyObject* THCPModule_ensureCUDADeviceGuardSet(
-    PyObject* self,
-    PyObject* noargs) {
-  HANDLE_TH_ERRORS
-  c10::impl::ensureCUDADeviceGuardSet();
-  Py_RETURN_NONE;
-  END_HANDLE_TH_ERRORS
-}
-
-static PyObject* THPModule_ensureXPUDeviceGuardSet(
-    PyObject* self,
-    PyObject* noargs) {
-  HANDLE_TH_ERRORS
-  c10::impl::ensureXPUDeviceGuardSet();
-  Py_RETURN_NONE;
-  END_HANDLE_TH_ERRORS
-}
-
 struct TorchModuleState {
   PyObject* log_api_usage_seen; // dict used by _log_api_usage_once
 };
@@ -2210,6 +2245,18 @@ static std::initializer_list<PyMethodDef> TorchMethods = {
     {"_set_deterministic_algorithms",
      castPyCFunctionWithKeywords(THPModule_setDeterministicAlgorithms),
      METH_VARARGS | METH_KEYWORDS,
+     nullptr},
+    {"_get_deterministic_algorithms_default",
+     THPModule_deterministicAlgorithmsDefault,
+     METH_NOARGS,
+     nullptr},
+    {"_get_deterministic_algorithms_override",
+     THPModule_deterministicAlgorithmsOverride,
+     METH_NOARGS,
+     nullptr},
+    {"_set_deterministic_algorithms_override",
+     THPModule_setDeterministicAlgorithmsOverride,
+     METH_O,
      nullptr},
     {"_get_deterministic_fill_uninitialized_memory",
      THPModule_deterministicFillUninitializedMemory,
@@ -2413,14 +2460,6 @@ static std::initializer_list<PyMethodDef> TorchMethods = {
      reinterpret_cast<PyCFunction>(
          reinterpret_cast<void (*)()>(THPModule_has_torch_function_variadic)),
      METH_FASTCALL,
-     nullptr},
-    {"_ensureCUDADeviceGuardSet",
-     THCPModule_ensureCUDADeviceGuardSet,
-     METH_NOARGS,
-     nullptr},
-    {"_ensureXPUDeviceGuardSet",
-     THPModule_ensureXPUDeviceGuardSet,
-     METH_NOARGS,
      nullptr},
     {nullptr, nullptr, 0, nullptr}
 
@@ -2845,6 +2884,10 @@ PyObject* initModule() {
               c10::OperatorName(name, overload));
         });
   }
+  py_module.def("_ensureDeviceGuardSet", [](std::string& device_type) {
+    c10::impl::ensureDeviceGuardSet(c10::Device(device_type).type());
+  });
+
   py_module.def("_log_api_usage_metadata", &LogAPIUsageMetadataFromPython);
 
   py_module.def(
@@ -3227,8 +3270,8 @@ Call this whenever a new thread is created in order to propagate values from
       [](py::list& tensors, py::list& data_ptrs, py::list& indices) {
         for (auto index : indices) {
           auto t = tensors[index].cast<at::Tensor>();
-          auto data_ptr = data_ptrs[index].cast<int64_t>();
-          if (reinterpret_cast<int64_t>(t.data_ptr()) != data_ptr) {
+          auto data_ptr = data_ptrs[index].cast<uintptr_t>();
+          if (reinterpret_cast<uintptr_t>(t.data_ptr()) != data_ptr) {
             return false;
           }
         }
@@ -3640,7 +3683,7 @@ Call this whenever a new thread is created in order to propagate values from
 
   py_module.def(
       "_construct_storage_from_data_pointer",
-      [](int64_t data_ptr, c10::Device device, size_t size_bytes) {
+      [](uintptr_t data_ptr, c10::Device device, size_t size_bytes) {
         return c10::Storage(
             c10::Storage::use_byte_size_t(),
             size_bytes,
