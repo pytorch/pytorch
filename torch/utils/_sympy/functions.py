@@ -3,6 +3,7 @@ import math
 import operator
 import sys
 from collections.abc import Callable
+from fractions import Fraction
 from typing import SupportsFloat, TYPE_CHECKING, TypeVar
 from typing_extensions import TypeVarTuple, Unpack
 
@@ -606,7 +607,7 @@ class CeilToInt(sympy.Function):
         if number in (-sympy.oo, -int_oo):
             return -int_oo
         if isinstance(number, sympy.Rational):
-            return sympy.Integer(-(-number.p // number.q))
+            return number.ceiling()
         if _is_integer_check_safe(number):
             return number
         if isinstance(number, sympy.Number):
@@ -628,7 +629,7 @@ class FloorToInt(sympy.Function):
         if number in (-sympy.oo, -int_oo):
             return -int_oo
         if isinstance(number, sympy.Rational):
-            return sympy.Integer(number.p // number.q)
+            return number.floor()
         if _is_integer_check_safe(number):
             return number
         if isinstance(number, sympy.Number):
@@ -1369,6 +1370,8 @@ class TruncToInt(sympy.Function):
                 return base
             if divisor == -1:
                 return -base
+        if isinstance(number, sympy.Rational):
+            return sympy.Integer(int(number))
         if isinstance(number, sympy.Number):
             return sympy.Integer(math.trunc(float(number)))
         return None
@@ -1390,6 +1393,8 @@ class RoundToInt(sympy.Function):
             return int_oo
         if number is -sympy.oo:
             return -int_oo
+        if isinstance(number, sympy.Rational):
+            return sympy.Integer(round(Fraction(number.p, number.q)))
         if isinstance(number, sympy.Number):
             return sympy.Integer(round(float(number), 0))
         return None

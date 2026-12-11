@@ -37,6 +37,7 @@ from torch.utils._sympy.functions import (
     ModularIndexing,
     OpaqueUnaryFn_cos,
     PythonMod,
+    RoundToInt,
     RShift,
     BitwiseFn_bitwise_and,
     simple_floordiv_gcd,
@@ -1326,6 +1327,24 @@ class TestSympyFunctions(TestCase):
         self.assertIs(TruncToInt(sympy.Float(0.0)), sympy.S.Zero)
         self.assertEqual(TruncToInt(sympy.Integer(2**60 + 1)), 2**60 + 1)
 
+    def test_rounding_to_int_large_rational(self):
+        n = 2**58
+        below = sympy.Rational(sys.maxsize - 1, 32)
+        above = sympy.Rational(sys.maxsize + 3, 32)
+        half = sympy.Rational(2**55 + 3, 2)
+        cases = [
+            (FloorToInt, below, n - 1),
+            (FloorToInt, -above, -n - 1),
+            (CeilToInt, above, n + 1),
+            (CeilToInt, -below, -n + 1),
+            (TruncToInt, below, n - 1),
+            (TruncToInt, -below, -n + 1),
+            (RoundToInt, half, 2**54 + 2),
+            (RoundToInt, -half, -(2**54) - 2),
+        ]
+        for fn, arg, expected in cases:
+            self.assertEqual(fn(arg), expected, msg=f"{fn.__name__}({arg})")
+
 
 class TestSingletonInt(TestCase):
     hw_classification = HardwareClassification.GENERIC
@@ -1480,15 +1499,6 @@ class TestCCodePrinting(TestCase):
         x = sympy.Symbol("x")
         expr = CeilToInt(x)
         self.assertEqual(sympy.ccode(expr), "(int64_t)(ceil(x))")
-
-    def test_floor_ceil_to_int_large(self):
-        from torch.utils._sympy.functions import CeilToInt, FloorToInt
-
-        x = sympy.Rational(sys.maxsize - 1, 32)
-        self.assertEqual(FloorToInt(x), (sys.maxsize - 1) // 32)
-        self.assertEqual(CeilToInt(x), (sys.maxsize - 1) // 32 + 1)
-        self.assertEqual(FloorToInt(-x), -((sys.maxsize - 1) // 32) - 1)
-        self.assertEqual(CeilToInt(-x), -((sys.maxsize - 1) // 32))
 
     def test_trunc_to_int_ccode(self):
         from torch.utils._sympy.functions import TruncToInt
