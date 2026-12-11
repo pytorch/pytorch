@@ -185,7 +185,7 @@ TEST_F(CuptiTeardownTest, IdleTeardownFinalizesAndNextTraceReinits) {
   ASSERT_EQ(api().lifecycleState(), State::TeardownPending);
 
   ASSERT_EQ(cudaFree(nullptr), cudaSuccess);
-  EXPECT_EQ(api().lifecycleState(), State::Detached)
+  EXPECT_EQ(api().lifecycleState(), State::Idle)
       << "CUPTI was not finalized at the API exit";
   EXPECT_FALSE(CuptiCallbackApi::singleton().initSuccess());
 
@@ -222,7 +222,7 @@ TEST_F(CuptiTeardownTest, EnableOnAnotherThreadDuringTeardown) {
     ASSERT_EQ(api().lifecycleState(), State::TeardownPending)
         << "round " << round << ": the toggle changed the lifecycle state";
     ASSERT_EQ(cudaFree(nullptr), cudaSuccess);
-    EXPECT_EQ(api().lifecycleState(), State::Detached)
+    EXPECT_EQ(api().lifecycleState(), State::Idle)
         << "round " << round << ": teardown armed with its domains off";
   }
 }

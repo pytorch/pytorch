@@ -542,20 +542,15 @@ bool CuptiActivityApi::acquire() {
     const auto state = state_.load();
 
     switch (state) {
-      case LifecycleState::Detached:
+      case LifecycleState::Idle:
         // Fails if resubscribeThread_ got there first.
-        if (tryTransition(LifecycleState::Detached, LifecycleState::InUse)) {
-          // Code outside this class may have subscribed already.
+        if (tryTransition(LifecycleState::Idle, LifecycleState::InUse)) {
+          // A teardown that finalized CUPTI left Kineto unsubscribed.
           if (!callbackApi.initSuccess() && cuptiTearDown_()) {
             // Otherwise the resubscribe turns the finalize domain back on.
             disableFinalizeCallbackDomain_(callbackApi);
             reenableCuptiCallbacks_(callbackApi);
           }
-          return true;
-        }
-        break;
-      case LifecycleState::Attached:
-        if (expectTransition(LifecycleState::Attached, LifecycleState::InUse)) {
           return true;
         }
         break;
@@ -587,7 +582,7 @@ bool CuptiActivityApi::acquire() {
 void CuptiActivityApi::release() {
   if (inForkedChild()) {
     // No flush, no finalize, and never join the parent's resubscribeThread_.
-    state_.store(LifecycleState::Detached);
+    state_.store(LifecycleState::Idle);
     return;
   }
   std::lock_guard<std::mutex> guard(lifecycleMutex_);
@@ -616,10 +611,7 @@ void CuptiActivityApi::release() {
     if (cuptiTearDown_()) {
       LOG(WARNING) << "CUPTI callbacks unavailable, skipping teardown";
     }
-    expectTransition(
-        LifecycleState::InUse,
-        callbackApi.initSuccess() ? LifecycleState::Attached
-                                  : LifecycleState::Detached);
+    expectTransition(LifecycleState::InUse, LifecycleState::Idle);
     return;
   }
   flushCupti(CUPTI_ACTIVITY_FLAG_FLUSH_FORCED);
@@ -643,18 +635,14 @@ void CuptiActivityApi::release() {
         state = state_.load();
       }
       // Failing means a new trace took over CUPTI first.
-      if (!tryTransition(
-              LifecycleState::Detached, LifecycleState::Resubscribing)) {
+      if (!tryTransition(LifecycleState::Idle, LifecycleState::Resubscribing)) {
         return;
       }
       auto& callbackApi = CuptiCallbackApi::singleton();
       disableFinalizeCallbackDomain_(callbackApi);
       reenableCuptiCallbacks_(callbackApi);
 
-      expectTransition(
-          LifecycleState::Resubscribing,
-          callbackApi.initSuccess() ? LifecycleState::Attached
-                                    : LifecycleState::Detached);
+      expectTransition(LifecycleState::Resubscribing, LifecycleState::Idle);
       notifyStateChanged();
     });
   }
@@ -681,7 +669,7 @@ bool CuptiActivityApi::tryBeginFinalize() {
 }
 
 void CuptiActivityApi::finishFinalize() {
-  if (expectTransition(LifecycleState::Finalizing, LifecycleState::Detached)) {
+  if (expectTransition(LifecycleState::Finalizing, LifecycleState::Idle)) {
     LOG(INFO) << "teardownCupti complete";
   }
   notifyStateChanged();

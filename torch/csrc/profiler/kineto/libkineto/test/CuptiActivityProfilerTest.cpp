@@ -480,7 +480,7 @@ TEST(CuptiActivityApiTest, EnableDoesNotCancelPendingTeardown) {
   CallbackCuptiActivityApi cupti;
   cupti.enableCuptiActivities({});
 
-  EXPECT_EQ(cupti.lifecycleState(), CallbackCuptiActivityApi::State::Detached);
+  EXPECT_EQ(cupti.lifecycleState(), CallbackCuptiActivityApi::State::Idle);
 
   cupti.armTeardownForTest();
   cupti.enableCuptiActivities({});

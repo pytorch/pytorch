@@ -79,23 +79,21 @@ class CuptiActivityApi {
   void clearActivities();
   void flushActivities();
 
-  // Lifecycle of CUPTI across traces. Each state lists every transition out
-  // of it; any other transition is a bug. A child of fork() is outside this
-  // machine: see inForkedChild().
+  // Who has CUPTI: no one, a trace, or a teardown in one of its stages. A
+  // trace and a teardown never have it at the same time. Each state lists
+  // every transition out of it; any other transition is a bug. A child of
+  // fork() is outside this machine: see inForkedChild().
   enum class LifecycleState : uint8_t {
-    // Kineto has no CUPTI subscriber: it never subscribed, or a teardown
-    // finalized CUPTI.
+    // No trace holds CUPTI and no teardown is in flight. Kineto may or may
+    // not be subscribed to CUPTI: a teardown that finalized it leaves it
+    // unsubscribed.
     //   -> InUse:         acquire(), which resubscribes if teardown is enabled
     //   -> Resubscribing: resubscribeThread_, after a finalize
-    Detached,
-    // Kineto is subscribed to CUPTI and no trace is running.
-    //   -> InUse: acquire()
-    Attached,
+    Idle,
     // A trace holds CUPTI, from acquire() to release(). Kineto's teardown
     // cannot finalize it in this state.
     //   -> TeardownPending: release(), with TEARDOWN_CUPTI enabled
-    //   -> Attached:        release(), otherwise, if subscribed
-    //   -> Detached:        release(), otherwise, if not subscribed
+    //   -> Idle:            release(), otherwise
     InUse,
     // A trace ended and a teardown is armed.
     //   -> Finalizing: tryBeginFinalize(), on the next CUDA runtime API exit
@@ -103,12 +101,11 @@ class CuptiActivityApi {
     TeardownPending,
     // An exit callback is inside cuptiFinalize(). acquire() waits, up to its
     // limit.
-    //   -> Detached: finishFinalize()
+    //   -> Idle: finishFinalize()
     Finalizing,
     // resubscribeThread_ is resubscribing (DISABLE_CUPTI_LAZY_REINIT=1 only).
     // acquire() waits, up to its limit.
-    //   -> Attached: resubscribeThread_, if the resubscribe worked
-    //   -> Detached: resubscribeThread_, otherwise
+    //   -> Idle: resubscribeThread_, whether or not the resubscribe worked
     Resubscribing,
   };
 
@@ -116,7 +113,7 @@ class CuptiActivityApi {
   // finalize it. Other CUPTI users in the process are not prevented from
   // calling cuptiFinalize(). Call before any other CUPTI use in the trace.
   // Cancels a teardown that no CUDA call has claimed yet, and resubscribes
-  // if a teardown detached CUPTI. Returns true once the trace holds CUPTI,
+  // if a teardown finalized CUPTI. Returns true once the trace holds CUPTI,
   // including when it already did. Blocks for up to 10 s while another
   // thread is finalizing or resubscribing; if that does not finish in time,
   // logs a warning and returns false, and the caller must run the trace
@@ -127,7 +124,7 @@ class CuptiActivityApi {
 
   // Gives CUPTI back at the end of a trace. No-op if not held, so it is safe
   // to call for a trace that never acquired. With TEARDOWN_CUPTI enabled,
-  // flushes CUPTI's buffers and arms a detach that runs in the exit callback
+  // flushes CUPTI's buffers and arms a finalize that runs in the exit callback
   // of a later CUDA call; returns without waiting for it. Safe to call
   // concurrently with acquire() and enableCuptiActivities(). In a child of
   // fork() it makes no CUPTI call.
@@ -174,7 +171,7 @@ class CuptiActivityApi {
   CuptiActivityBufferMap allocatedGpuTraceBuffers_;
   std::unique_ptr<CuptiActivityBufferMap> readyGpuTraceBuffers_;
   std::mutex mutex_;
-  std::atomic<LifecycleState> state_{LifecycleState::Detached};
+  std::atomic<LifecycleState> state_{LifecycleState::Idle};
   // Serializes acquire(), release() and enableCuptiActivities(): they all
   // edit the CUPTI callback domains and activity kinds, and the last one is
   // reached without the profiler lock. No CUPTI callback and no
