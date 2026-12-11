@@ -1033,8 +1033,8 @@ class CompileTestCPU(TestCase):
         def func(arg: torch.Tensor) -> list[torch.Tensor]:
             return [
                 funcol.wait_tensor(funcol.reduce(arg + 1, 1, "sum", "0")),
-                funcol.wait_tensor(funcol.gather(arg + 2, 1, "0")),
-                funcol.wait_tensor(funcol.scatter(arg + 3, 1, "0")),
+                funcol.wait_tensor(funcol.gather_single(arg + 2, 1, "0")),
+                funcol.wait_tensor(funcol.scatter_single(arg + 3, 1, "0")),
             ]
 
         arg = torch.rand(4, 4)
@@ -1200,15 +1200,22 @@ class CompileTest(TestCase):
         compiled = torch.compile(func)
 
         code = run_and_get_triton_code(compiled, arg)
-        (buf0,) = find_buffer_assignments(code)
+        (allocated,) = find_buffer_assignments(code)
+        (collective_buf,) = re.findall(
+            r"^ +torch\.ops\._c10d_functional\.all_reduce_\.default\((buf\d+),",
+            code,
+            re.MULTILINE,
+        )
+        checks = FileCheck().check(f"{allocated} = empty")
+        if collective_buf != allocated:
+            # The wrapper can rename the allocation before the collective.
+            checks.check(f"{collective_buf} = {allocated}; del {allocated}  # reuse")
         (
-            FileCheck()
-            .check(f"{buf0} = empty")
-            # We always call .contiguous() on the input to all_reduce_,
-            # so input will not be a view anymore.
-            .check(f"torch.ops._c10d_functional.all_reduce_.default({buf0}")
-            .check(f"torch.ops._c10d_functional.wait_tensor.default({buf0}")
-            .check(f"return ({buf0}")
+            checks.check(
+                f"torch.ops._c10d_functional.all_reduce_.default({collective_buf}"
+            )
+            .check(f"torch.ops._c10d_functional.wait_tensor.default({collective_buf}")
+            .check(f"return ({collective_buf}")
             .run(code)
         )
 
