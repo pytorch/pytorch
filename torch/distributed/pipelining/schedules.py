@@ -914,10 +914,10 @@ class _PipelineSchedule(ABC):
 def _batch_p2p(p2p_ops: list[dist.P2POp], desc: str | None = None) -> list[dist.Work]:
     """
     Wrapper over batch_isend_irecv that avoids coalescing for homogeneous
-    batches (all-send or all-recv).  Coalescing serializes ops on a single
-    CUDA stream, which causes head-of-line blocking when independent P2P ops
-    could otherwise overlap.  Mixed batches still use batch_isend_irecv for
-    deadlock avoidance.
+    batches (all-send or all-recv) to several peers.  Coalescing serializes ops
+    on a single CUDA stream, which causes head-of-line blocking when independent
+    P2P ops could otherwise overlap.  Ops to a single peer, and mixed batches,
+    still use batch_isend_irecv (one NCCL group).
     """
     if len(p2p_ops) == 0:
         return []
@@ -942,6 +942,15 @@ def _batch_p2p(p2p_ops: list[dist.P2POp], desc: str | None = None) -> list[dist.
         for _, group_ops in sorted(ops_by_group.items()):
             works += _batch_p2p(group_ops, desc=desc)
         return works
+
+    # Ops to a single peer on one communicator run serially on that
+    # communicator's stream whether or not they are coalesced, so issuing them
+    # one by one buys no overlap. Under CUDA graphs it costs time: each op
+    # becomes its own NCCL kernel node, the second depending on the first, and
+    # while that node waits at the head of a hardware queue it blocks unrelated
+    # work the driver placed behind it. Coalesce them into one NCCL group.
+    if len({p.group_peer for p in p2p_ops}) == 1:
+        return dist.batch_isend_irecv(p2p_ops)
 
     op_types = {p.op for p in p2p_ops}
     if op_types == {dist.isend}:
