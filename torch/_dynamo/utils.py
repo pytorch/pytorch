@@ -1246,28 +1246,43 @@ def constant_bits(value: Any, /) -> bytes | None:
     return None
 
 
-def constants_identical(a: Any, b: Any, /) -> bool:
+def constants_identical(
+    a: Any, b: Any, /, *, compare_children: Callable[[Any, Any], bool] | None = None
+) -> bool:
     """Value-identity comparison for specialized constants. Python float eq is
     not value-identity: nan != nan while -0.0 == 0.0, so compare float and
     complex values by IEEE-754 bit pattern, recursively through containers."""
+    if a is b:
+        return True
+    if type(a) is not type(b) or isinstance(a, enum.Enum):
+        return False
+
     bits = constant_bits(a)
-    if type(a) is type(b) and bits is not None:
+    if bits is not None:
         return bits == constant_bits(b)
 
-    if type(a) is type(b) and type(a) in (list, tuple, torch.Size):
-        if a is b:
-            return True
-        return len(a) == len(b) and all(constants_identical(x, y) for x, y in zip(a, b))
+    compare = constants_identical if compare_children is None else compare_children
+    if type(a) is dict:
+        return len(a) == len(b) and all(
+            compare(x, y) for x, y in zip(a.items(), b.items())
+        )
 
-    if type(a) is type(b) and type(a) in (set, frozenset):
-        if a is b:
-            return True
+    if type(a) is slice:
+        return all(
+            compare(x, y)
+            for x, y in zip((a.start, a.stop, a.step), (b.start, b.stop, b.step))
+        )
+
+    if type(a) in (list, tuple, torch.Size):
+        return len(a) == len(b) and all(compare(x, y) for x, y in zip(a, b))
+
+    if type(a) in (set, frozenset):
         if len(a) != len(b):
             return False
         remaining = list(b)
         for x in a:
             for i, y in enumerate(remaining):
-                if constants_identical(x, y):
+                if compare(x, y):
                     remaining.pop(i)
                     break
             else:

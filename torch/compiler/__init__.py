@@ -978,6 +978,7 @@ def nested_compile_region(
     Outside a ``torch.compile`` context—i.e., in standard eager execution—the
     call is a no-op, so existing workflows remain unaffected.
 
+    With ``reuse_hash_fn``, the key must encode all dependencies. The guarantee below applies to automatic reuse.
     Note that ``nested_compile_region`` **does not** promise that a region will
     be compiled exactly once.  If the compiler detects that new input conditions
     (shape, dtype, device, stride, globals, autocast state etc.) make the cached
@@ -1000,6 +1001,8 @@ def nested_compile_region(
             and autocast state before raising an error. If this limit is hit,
             guards keep failing across invocations and hierarchical compilation
             is not effective.
+            The budget is shared by code object. With automatic reuse, closures,
+            defaults and globals differing from the outer frame get a per-function budget.
         reuse_hash_fn: Optional callable that takes the same ``*args, **kwargs``
             as the wrapped function and returns an integer hash key. When
             provided, Dynamo traces this function to obtain a constant integer
@@ -1008,6 +1011,7 @@ def nested_compile_region(
             same hash key under the same autocast state reuse the same cached
             subgraph. The hash function must be fully traceable (no graph
             breaks) and must return a constant integer.
+            Encode relevant defaults, aliases, globals, closures and captured shape branches in the key.
     """
 
     if options is not None:
