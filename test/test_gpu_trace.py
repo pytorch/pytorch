@@ -110,7 +110,8 @@ class TestGpuTraceDevice(TestCase):
         event.synchronize()
         self.mock.assert_called_once_with(event._as_parameter_.value)
 
-    # A subprocess lets us register before XPU creates its stream pool.
+    # A subprocess lets us register before CUDA's CudaNonDefaultStream wrapper runs
+    # or XPU's lazy-init generator construction builds the stream pool.
     def test_stream_creation_callback(self, device):
         script = """
 import importlib
@@ -128,9 +129,15 @@ stream = device_module.Stream(device=device)
 if torch.version.hip:
     with device_module.stream(stream):
         torch.ones(5, device=device)
-mock.assert_called()
+mock.assert_any_call(stream.native_handle)
 """
-        subprocess.run([sys.executable, "-c", script, str(device)], check=True)
+        result = subprocess.run(
+            [sys.executable, "-c", script, str(device)],
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/5238")
     def test_memcpy_synchronization(self, device):
@@ -153,7 +160,18 @@ mock.assert_called()
 
 
 instantiate_device_type_tests(
-    TestGpuTraceDevice, globals(), only_for=("cuda", "xpu"), allow_xpu=True
+    TestGpuTraceDevice,
+    globals(),
+    except_for=(
+        "cpu",
+        "hpu",
+        "lazy",
+        "mps",
+        "mtia",
+        "privateuse1",
+        "xla",
+    ),
+    allow_xpu=True,
 )
 
 
