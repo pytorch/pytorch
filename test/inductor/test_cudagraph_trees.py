@@ -781,7 +781,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
         def test_checkpoint_recompute_in_backward(self, device):
             lin = nn.Linear(64, 64, device=device)
-            inner = torch.compile(torch.sin)
+            inner = torch.compile(torch.sin, options={"triton.cudagraphs": False})
 
             def block(x):
                 x = lin(x).relu()
@@ -797,9 +797,43 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             f_c = torch.compile(f, mode="reduce-overhead")
             x = torch.randn(8, 64, device=device, requires_grad=True)
             (g_ref,) = torch.autograd.grad(f(x), x)
-            for _ in range(3):
+            for i in range(6):
+                if i == 3:
+                    skips = counters["inductor"]["cudagraph_skips"]
+                    graphs = self.get_manager().new_graph_id().id
                 (g,) = torch.autograd.grad(f_c(x), x)
                 self.assertEqual(g, g_ref)
+            self.assertEqual(counters["inductor"]["cudagraph_skips"], skips)
+            self.assertEqual(self.get_manager().new_graph_id().id, graphs + 1)
+
+        @torch._dynamo.config.patch("compiled_autograd", True)
+        def test_compiled_autograd_live_grads_new_generation(self, device):
+            @torch.compile(mode="reduce-overhead")
+            def bwd(loss):
+                loss.backward()
+
+            model = torch.nn.Linear(10, 10, bias=False, device=device)
+            x = torch.randn(10, 10, device=device)
+            for i in range(6):
+                if i == 3:
+                    graphs = self.get_manager().new_graph_id().id
+                bwd(model(x).sum())
+                prev_grad = model.weight.grad
+                model.weight.grad = None
+            self.assertEqual(self.get_manager().new_graph_id().id, graphs + 1)
+
+        def test_backward_hook_live_outputs_new_generation(self, device):
+            g = torch.compile(lambda t: t * 2, mode="reduce-overhead")
+            x = torch.randn(8, 8, device=device, requires_grad=True)
+            outs = []
+            for i in range(6):
+                if i == 3:
+                    graphs = self.get_manager().new_graph_id().id
+                y = x.sin()
+                y.register_hook(lambda grad: outs.append(g(grad)))
+                y.sum().backward()
+                del outs[:-1]
+            self.assertEqual(self.get_manager().new_graph_id().id, graphs + 1)
 
         def test_grad_accumulation_microbatch_numerics(self, device):
             # within one generation, each microbatch's pending backward keeps
