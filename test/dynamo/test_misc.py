@@ -3990,7 +3990,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         self.assertEqual(out, "direct")
 
     def test_mutable_mapping_dict_update(self):
-        """Test that MutableMappingVariable handles __dict__ updates correctly."""
+        """Test that MutableMapping subclasses handle __dict__ updates correctly."""
         from collections import OrderedDict
 
         class CustomMapping(OrderedDict):
@@ -4413,6 +4413,26 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         opt_fn = torch.compile(fn, backend=cnts, fullgraph=True)
         self.assertEqual(opt_fn(*args), correct)
         self.assertEqual(cnts.frame_count, 1)
+
+    def test_numpy_nonnative_dtype_graph_break(self):
+        # Regression for #202920: lowering np.dtype(">f4") via type.__name__
+        # used to drop endianness and silently change .view() results.
+        dtype = np.dtype(">f4" if sys.byteorder == "little" else "<f4")
+        x = np.array([1.0, 2.0], dtype=np.float32)
+
+        def cast_and_view(arr, dt):
+            return arr.astype(dt).view(np.uint32)
+
+        expected = cast_and_view(x, dtype)
+        with self.assertRaisesRegex(
+            Unsupported, "numpy.dtype with non-native byte order"
+        ):
+            torch.compile(cast_and_view, backend="eager", fullgraph=True)(x, dtype)
+
+        cnts = torch._dynamo.testing.CompileCounter()
+        opt_fn = torch.compile(cast_and_view, backend=cnts)
+        self.assertEqual(opt_fn(x, dtype), expected)
+        self.assertEqual(cnts.frame_count, 0)
 
     def test_numpy_take_along_axis(self):
         def fn(x, i, a):
@@ -7145,6 +7165,29 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         self.assertTrue(same(ref, res))
         self.assertEqual(cnts.frame_count, 1)
 
+    def test_typing_typevar_construct(self):
+        def fn(x):
+            T = typing.TypeVar("T")
+            B = typing.TypeVar("B", bound=int, covariant=True)
+            C = typing.TypeVar("C", int, str)
+            try:
+                typing.TypeVar("E", int)
+            except TypeError:
+                x = x + 1
+            return x + 1, T, B, C, list[T]
+
+        x = torch.randn(3)
+        ref = fn(x)
+        res = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertEqual(ref[0], res[0])
+        _, T, B, C, alias = res
+        self.assertEqual(T.__name__, "T")
+        self.assertEqual(T.__module__, __name__)
+        self.assertIs(B.__bound__, int)
+        self.assertTrue(B.__covariant__)
+        self.assertEqual(C.__constraints__, (int, str))
+        self.assertIs(alias.__parameters__[0], T)
+
     def test_typing_union_and_optional(self):
         def fn(x):
             a = torch.jit.annotate(typing.Dict[str, typing.Optional[torch.Tensor]], {})
@@ -8631,9 +8674,6 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         self.assertTrue(finalizer.atexit)
         self.assertEqual(calls, [(token, token)] if operation == "call" else [])
 
-    @skipIfWindows(
-        msg="TODO(xuhancn): confirm, AssertionError: tensor([0.0290, 0.4019, 0.2598, 0.3666]) is not None"
-    )
     def test_release_input_memory(self):
         x = torch.rand([4])
         x_ref = weakref.ref(x)
@@ -8649,9 +8689,6 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         del x
         self.assertIs(x_ref(), None)
 
-    @skipIfWindows(
-        msg="TODO: (xuhancn) conform, AssertionError: Linear(in_features=10, out_features=10, bias=True) is not None"
-    )
     def test_release_module_memory(self):
         mod = torch.nn.Linear(10, 10)
         x = torch.rand([10, 10])
@@ -8683,7 +8720,6 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         self.assertIsNone(mod_ref(), None)
         self.assertIsNone(mod_weight_ref(), None)
 
-    @skipIfWindows(msg="TODO: (xuhancn) conform, AssertionError: False is not true")
     def test_release_scope_memory(self):
         def inner(y):
             y
@@ -8700,7 +8736,6 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         del x
         self.assertTrue(p_ref() is None)
 
-    @skipIfWindows(msg="Tensor lifetime checks are unreliable on Windows")
     def test_release_input_memory_hop_dunder_dict(self):
         # Accessing a nested function's __dict__ inside a HOP body used to
         # create a reference cycle through the speculated SideEffects table,
@@ -12063,7 +12098,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         def fn(x):
             return x + 1
 
-        guard_manager = torch._dynamo.guards.RootGuardManager()
+        guard_manager = torch._C._dynamo.guards.RootGuardManager()
         guard_manager.add_lambda_guard(lambda L: isinstance(L["x"], int), [], None)
 
         def injected(x):
@@ -12088,7 +12123,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         def fn(x):
             return x + 1
 
-        guard_manager_bool = torch._dynamo.guards.RootGuardManager()
+        guard_manager_bool = torch._C._dynamo.guards.RootGuardManager()
         guard_manager_bool.add_lambda_guard(
             lambda L: isinstance(L["x"], bool), [], None
         )
@@ -12096,13 +12131,13 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         def injected_bool(x: bool):
             return x + 102
 
-        guard_manager_int = torch._dynamo.guards.RootGuardManager()
+        guard_manager_int = torch._C._dynamo.guards.RootGuardManager()
         guard_manager_int.add_lambda_guard(lambda L: isinstance(L["x"], int), [], None)
 
         def injected_int(x: int):
             return x + 42
 
-        guard_manager_tensor = torch._dynamo.guards.RootGuardManager()
+        guard_manager_tensor = torch._C._dynamo.guards.RootGuardManager()
         guard_manager_tensor.add_lambda_guard(
             lambda L: isinstance(L["x"], torch.Tensor), [], None
         )
@@ -12110,7 +12145,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         def injected_tensor(x: torch.Tensor):
             return x + 100
 
-        guard_manager_str = torch._dynamo.guards.RootGuardManager()
+        guard_manager_str = torch._C._dynamo.guards.RootGuardManager()
         guard_manager_str.add_lambda_guard(lambda L: isinstance(L["x"], str), [], None)
 
         def injected_str(x: str):
@@ -12186,7 +12221,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         def fn(x):
             return x + 1
 
-        guard_manager_bool = torch._dynamo.guards.RootGuardManager()
+        guard_manager_bool = torch._C._dynamo.guards.RootGuardManager()
         guard_manager_bool.add_lambda_guard(
             lambda L: isinstance(L["x"], bool), ["isinstance(L['x'], bool)"], None
         )
@@ -12791,7 +12826,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
             a = ("🔥🔥🔥" +
                 + "🔥🔥") + b
 
-        from torch._dynamo.utils import get_instruction_source_311
+        from torch._dynamo._source_range_format import get_instruction_source_311
 
         if sys.version_info >= (3, 12):
             # Offsets changed in 3.12, e.g. due to removal of PRECALL inst
@@ -14377,10 +14412,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
             torch.use_deterministic_algorithms(prior, warn_only=prior_warn_only)
 
     def _restore_deterministic_state(self):
-        # torch.use_deterministic_algorithms would also overwrite Inductor's
-        # flag, so restore the two separately.
-        prior = torch.are_deterministic_algorithms_enabled()
-        prior_warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+        prior, prior_warn_only = torch._C._get_deterministic_algorithms_default()
         prior_inductor = torch._inductor.config.deterministic
 
         def restore():
@@ -14420,14 +14452,13 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         self.assertGreaterEqual(len(seen), 2)  # forward and backward
         self.assertTrue(all(seen), seen)
 
-    def test_set_deterministic_debug_mode_sets_inductor_flag(self):
-        # An alternative interface to torch.use_deterministic_algorithms, which
-        # also sets Inductor's flag.
+    def test_set_deterministic_debug_mode_controls_inductor_mode(self):
         self._restore_deterministic_state()
-        torch.set_deterministic_debug_mode("warn")
-        self.assertTrue(torch._inductor.config.deterministic)
-        torch.set_deterministic_debug_mode("default")
-        self.assertFalse(torch._inductor.config.deterministic)
+        with torch._inductor.config.patch(deterministic=False):
+            torch.set_deterministic_debug_mode("warn")
+            self.assertTrue(torch._inductor.config.deterministic_mode_enabled())
+            torch.set_deterministic_debug_mode("default")
+            self.assertFalse(torch._inductor.config.deterministic_mode_enabled())
 
     def test_deterministic_algorithms_warn_only_compile_time_value(self):
         prior = torch.are_deterministic_algorithms_enabled()
@@ -14780,7 +14811,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         expected: typing.Optional[str] = None
 
     def test_guards_cse_pass_single(self):
-        from torch._dynamo.guards import PyExprCSEPass
+        from torch._dynamo._guard_codegen import PyExprCSEPass
 
         testcase = self.CSETestCase
         testcases = [
@@ -14824,7 +14855,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
             self.assertEqual(expr, expected)
 
     def test_guards_cse_pass_multiple(self):
-        from torch._dynamo.guards import PyExprCSEPass
+        from torch._dynamo._guard_codegen import PyExprCSEPass
 
         testcase = self.CSETestCase
         testcases = [
@@ -14860,7 +14891,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
             self.assertEqual(expr, expected)
 
     def test_guard_function_builder_with_cse(self):
-        from torch._dynamo.guards import build_guard_function
+        from torch._dynamo._guard_codegen import build_guard_function
 
         exprs = [
             "x[0].a < x[1].a * (3 - x[2].a)",
@@ -15081,6 +15112,29 @@ def ___make_guard_fn():
         compiled_out = compiled_fn()
         self.assertEqual(fn_out, compiled_out)
         self.assertFalse(fn_out)
+
+    def test_staticmethod_dict_of_nested_fn(self):
+        def fn(x):
+            def f():
+                pass
+
+            return x + 1, staticmethod(f).__dict__
+
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    def test_method_wrapper_eq(self):
+        def fn(x):
+            l = []
+            return x + 1, [
+                l.__add__ == l.__add__,
+                l.__add__ != l.__add__,
+                l.__add__ == [].__add__,
+                l.__add__ == l.__mul__,
+            ]
+
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
 
     def test_constant_hasattr_returns_bool(self):
         """Test that hasattr on constant values properly returns boolean ConstantVariable."""
@@ -17570,9 +17624,6 @@ ShapeEnv not equal: field values don't match:
             else:
                 res.backward(grad)
 
-    @skipIfWindows(
-        msg="AssertionError: False is not true : Encountered an unexpected fallback to 'aten pow' in dynamo compiled code"
-    )
     @unittest.skipIf(
         torch._inductor.config.cpu_backend != "cpp",
         "Skip for non cpp backend CPU as comments contain 'aten.pow' ",
@@ -17699,9 +17750,6 @@ ShapeEnv not equal: field values don't match:
             torch.compile(fn4, backend="eager")(x)
             self.assertEqual(3, len(torch._dynamo.utils.get_compilation_metrics()))
 
-    @skipIfWindows(
-        msg="TypeError: sequence item 0: expected str instance, NoneType found"
-    )
     def test_funcname_cache(self):
         src = """\
 import torch
@@ -20720,6 +20768,32 @@ A.last
         x = torch.tensor(1)
         self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
 
+    def test_type_prepare(self):
+        def fn(x):
+            ns = type.__prepare__("C", ())
+            ns["a"] = 1
+            meta, ns2, kwds = types.prepare_class("D", (int,), {"metaclass": type})
+            return x + 1, ns, meta, ns2, kwds, int.__prepare__("E", (), k=1)
+
+        x = torch.tensor(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    @torch._dynamo.config.patch(enable_trace_load_build_class=True)
+    def test_type_three_args(self):
+        def fn(x):
+            C = type("C", (), {"a": 1})
+            D = type("D", (C,), {"b": 2})
+            E = types.new_class("E", (D,))
+            try:
+                type("F", (1,), {})
+            except TypeError as e:
+                err = str(e)
+            out = (C.__name__, C.__module__, D.__mro__[1] is C, issubclass(E, C), err)
+            return x + D.a + D().b, out
+
+        x = torch.tensor(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
     def test_builtin_constant_fold_str_conversions(self):
         @torch.compile(backend="eager", fullgraph=True)
         def fn(x):
@@ -20730,6 +20804,19 @@ A.last
         res = fn(x)
         expected = hex(255) + oct(8) + bin(3) + ascii("hello") + format(42, "x")
         self.assertEqual(res, x + len(expected))
+
+    def test_builtin_format_with_spec(self):
+        def fn(x):
+            out = [format("ab", ">5"), format(3, ">4"), format(1.5, ".3f"), format(10)]
+            for args in ((1, 2), ("s", "d")):
+                try:
+                    format(*args)
+                except (TypeError, ValueError) as e:
+                    out.append(str(e))
+            return x + 1, out
+
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
 
     def test_builtin_bytes_zero_args(self):
         @torch.compile(backend="eager", fullgraph=True)
