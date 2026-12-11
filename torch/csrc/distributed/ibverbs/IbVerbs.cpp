@@ -212,7 +212,7 @@ std::vector<DeviceInfo> getDeviceList() {
 Context::Context(std::string name, abi::ibv_context* ctx)
     : name_(std::move(name)), ctx_(ctx) {}
 
-std::shared_ptr<Context> Context::open(const std::string& name) {
+c10::intrusive_ptr<Context> Context::open(const std::string& name) {
   const auto& lib = verbs();
   int num = 0;
   errno = 0;
@@ -245,7 +245,8 @@ std::shared_ptr<Context> Context::open(const std::string& name) {
   if (ctx == nullptr) {
     fail(name, "ibv_open_device", err);
   }
-  return std::shared_ptr<Context>(new Context(name, ctx));
+  return c10::intrusive_ptr<Context>::unsafe_steal_from_new(
+      new Context(name, ctx));
 }
 
 Context::~Context() {

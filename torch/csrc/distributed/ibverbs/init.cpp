@@ -1,14 +1,15 @@
 #include <torch/csrc/distributed/ibverbs/python_ibverbs.h>
 
 #include <torch/csrc/Exceptions.h>
+#include <torch/csrc/distributed/c10d/py/IntrusivePtrNoGilDestructor.hpp>
 #include <torch/csrc/distributed/ibverbs/IbVerbs.h>
-#include <torch/csrc/distributed/ibverbs/SharedPtrNoGilDestructor.h>
 #include <torch/csrc/utils/pybind.h>
 
 namespace torch::distributed::ibverbs {
 
 namespace {
 
+using torch::distributed::c10d::IntrusivePtrNoGilDestructor;
 using NoGil = py::call_guard<py::gil_scoped_release>;
 
 py::handle ibverbsErrorType;
@@ -55,7 +56,7 @@ PyObject* ibverbs_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
       .def(
           "open_device",
           [](const std::string& name) {
-            return SharedPtrNoGilDestructor<Context>(Context::open(name));
+            return IntrusivePtrNoGilDestructor<Context>(Context::open(name));
           },
           py::arg("name"),
           NoGil());
@@ -66,7 +67,7 @@ PyObject* ibverbs_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
       .def(
           "open",
           [](const DeviceInfo& d) {
-            return SharedPtrNoGilDestructor<Context>(Context::open(d.name));
+            return IntrusivePtrNoGilDestructor<Context>(Context::open(d.name));
           },
           NoGil())
       .def("__repr__", [](const DeviceInfo& d) {
@@ -105,7 +106,7 @@ PyObject* ibverbs_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
       .def_readonly("atomic_cap", &DeviceAttr::atomicCap)
       .def_readonly("phys_port_cnt", &DeviceAttr::physPortCnt);
 
-  py::class_<Context, SharedPtrNoGilDestructor<Context>>(m, "Context")
+  py::class_<Context, IntrusivePtrNoGilDestructor<Context>>(m, "Context")
       .def_property_readonly("name", &Context::name)
       .def_property_readonly("closed", &Context::closed)
       .def("close", &Context::close, NoGil())

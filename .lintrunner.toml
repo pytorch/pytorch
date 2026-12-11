@@ -766,7 +766,6 @@ exclude_patterns = [
     'torch/csrc/utils/pybind.h',
     # These specializations are non-orphan
     'torch/csrc/distributed/c10d/init.cpp',
-    'torch/csrc/distributed/ibverbs/SharedPtrNoGilDestructor.h',
     'torch/csrc/jit/python/pybind.h',
     'fb/**',
     '**/fb/**',

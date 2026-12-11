@@ -1,8 +1,8 @@
 #pragma once
 
+#include <c10/util/intrusive_ptr.h>
 #include <array>
 #include <cstdint>
-#include <memory>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -76,10 +76,10 @@ struct DeviceAttr {
 
 TORCH_API std::vector<DeviceInfo> getDeviceList();
 
-class TORCH_API Context : public std::enable_shared_from_this<Context> {
+class TORCH_API Context : public c10::intrusive_ptr_target {
  public:
-  static std::shared_ptr<Context> open(const std::string& name);
-  ~Context();
+  static c10::intrusive_ptr<Context> open(const std::string& name);
+  ~Context() override;
   Context(const Context&) = delete;
   Context& operator=(const Context&) = delete;
 
