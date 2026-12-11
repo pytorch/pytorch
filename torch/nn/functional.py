@@ -7385,7 +7385,7 @@ def quantize_tensor(
     Args:
         input (Tensor): Tensor with at least two dimensions and dtype
           ``float16``, ``bfloat16``, or ``float32``. NVFP4 currently requires
-          the quantized axis to be divisible by 32.
+          the quantized axis to be divisible by 16.
         dim (tuple[int, int]): Ordered outer and inner quantization axes.
         scaling_type (ScalingType): The size of the local region corresponding to
           a single inner scale, as well as the layout of the output inner scale.
