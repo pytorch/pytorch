@@ -268,7 +268,7 @@ void ProcessGroupNCCL::init(at::Device device) {
       "ProcessGroupNCCL already finalized");
 
   if (!nccl_api_) {
-    nccl_api_ = std::make_unique<DefaultNcclApi>();
+    nccl_api_ = makeNcclApi();
   }
 
   // If deterministic mode is enabled, disable the NVLS algorithm in NCCL
@@ -1802,7 +1802,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::scatterImpl(
   c10::cuda::CUDAGuard device_guard(device_);
   cudaStream_t stream = getOperationStream(async_op);
   std::vector<at::Tensor> input_tensors;
-  if ((async_op || nccl_group_active_) && rank_ == root) {
+  if ((async_op || coalescing_active_) && rank_ == root) {
     input_tensors = input_tensor_list;
   }
   auto work = createWork(stream, timeout, input_tensors);

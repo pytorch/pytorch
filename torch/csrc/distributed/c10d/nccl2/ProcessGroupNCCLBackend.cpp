@@ -99,6 +99,8 @@ c10::IValue resultValue(::c10d::WorkResult r) {
 // c10d::Work used for empty coalescing windows.
 class CompletedWork : public ::c10d::Work {
  public:
+  explicit CompletedWork(std::vector<at::Tensor> outputs = {})
+      : outputs_(std::move(outputs)) {}
   bool isCompleted() override {
     return true;
   }
@@ -110,7 +112,7 @@ class CompletedWork : public ::c10d::Work {
   }
   void synchronize() override {}
   std::vector<at::Tensor> result() override {
-    return {};
+    return outputs_;
   }
   c10::intrusive_ptr<c10::ivalue::Future> getFutureResult() override {
     auto result = makeResultFuture();
@@ -120,6 +122,9 @@ class CompletedWork : public ::c10d::Work {
   bool hasFutureResult() const override {
     return true;
   }
+
+ private:
+  std::vector<at::Tensor> outputs_;
 };
 
 // NCCL's encryption key is process-global and reread for every new socket,
@@ -261,7 +266,7 @@ float ProcessGroupNCCL::endTimeEstimate() {
   ncclSimInfo_t simInfo = NCCL_SIM_INFO_INITIALIZER;
   const auto result = nccl_api_->groupSimulateEnd(&simInfo);
   time_estimate_active_ = false;
-  group_configs_.clear();
+  time_estimate_configs_.clear();
   NCCL_CHECK(nccl_api_, nccl_comm_, result, "NCCL GroupSimulateEnd failed");
   return simInfo.estimatedTime;
 #else
@@ -272,9 +277,9 @@ float ProcessGroupNCCL::endTimeEstimate() {
 MaterializedCollectiveConfig ProcessGroupNCCL::materializeConfig(
     const OptionalCollectiveConfig& config) {
   auto materialized = materializeCollConfig(config);
-  if ((coalescing_active_ || time_estimate_active_) && materialized.owner) {
-    // NCCL reads deferred configs when the group ends.
-    group_configs_.push_back(materialized.owner);
+  if (time_estimate_active_ && materialized.owner) {
+    // NCCL reads deferred configs when the estimate group ends.
+    time_estimate_configs_.push_back(materialized.owner);
   }
   return materialized;
 }
@@ -549,6 +554,8 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::coalesceWorks(
   TORCH_INTERNAL_ASSERT(!works.empty());
   auto work = std::move(works.back());
   works.pop_back();
+  // In a window the call's tensors shared this one work.
+  std::erase(works, work);
   work->setChildren(std::move(works));
   work->setOutputs(std::move(outputs));
   return work;
@@ -557,7 +564,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::coalesceWorks(
 c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::allreduce_coalesced(
     std::vector<at::Tensor>& tensors,
     const ::c10d::AllreduceCoalescedOptions& opts) {
-  if (!coalescing_active_ && !time_estimate_active_) {
+  if (!coalesced_call_work_) {
     return runCoalesced([&] { return allreduce_coalesced(tensors, opts); });
   }
   const auto config = materializeConfig(opts.config);
@@ -646,7 +653,7 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::allgather(
   for (int r = 0; r < getSize(); ++r) {
     work->copyOutput(outputList.at(r), rows[r].view_as(outputList.at(r)));
   }
-  if (!nccl_group_active_) {
+  if (!coalescing_active_) {
     work->setOutputsStream(at::cuda::getCurrentCUDAStream(device_.index()));
   }
   return work;
@@ -656,7 +663,7 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::allgather_coalesced(
     std::vector<std::vector<at::Tensor>>& outputTensorLists,
     std::vector<at::Tensor>& inputTensors,
     const ::c10d::AllgatherOptions& opts) {
-  if (!coalescing_active_ && !time_estimate_active_) {
+  if (!coalesced_call_work_) {
     return runCoalesced([&] {
       return allgather_coalesced(outputTensorLists, inputTensors, opts);
     });
@@ -689,7 +696,7 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::
         std::vector<at::Tensor>& outputs,
         std::vector<at::Tensor>& inputs,
         const ::c10d::AllgatherOptions& opts) {
-  if (!coalescing_active_ && !time_estimate_active_) {
+  if (!coalesced_call_work_) {
     return runCoalesced(
         [&] { return allgather_into_tensor_coalesced(outputs, inputs, opts); });
   }
@@ -875,7 +882,7 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::
         std::vector<at::Tensor>& outputs,
         std::vector<at::Tensor>& inputs,
         const ::c10d::ReduceScatterOptions& opts) {
-  if (!coalescing_active_ && !time_estimate_active_) {
+  if (!coalesced_call_work_) {
     return runCoalesced(
         [&] { return reduce_scatter_tensor_coalesced(outputs, inputs, opts); });
   }
@@ -1021,9 +1028,8 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::endCoalescing() {
   if (works.empty()) {
     return c10::make_intrusive<CompletedWork>();
   }
-  // A window holding a single operation returns that operation's work.
-  if (works.back()->coalescedSize_ == works.size()) {
-    return works.back();
+  if (works.size() == 1) {
+    return works.front();
   }
 
   // A fresh work rather than one of the ops' own, whose duration and
@@ -1050,6 +1056,11 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::endCoalescing() {
   // Under graph capture nothing else may hold the inputs once the caller drops
   // the ops' works.
   work->retainInputs(works);
+  // A synchronous barrier's wait host-blocks, and in a window only this wait
+  // has anything to block on.
+  work->setHostBlocking(std::any_of(works.begin(), works.end(), [](auto& w) {
+    return w->state_->hostBlocking;
+  }));
   work->recordStart("coalesced");
   work->waitFor(works);
   work->recordEnd();

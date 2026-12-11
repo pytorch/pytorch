@@ -18,6 +18,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <functional>
 #include <list>
 #include <map>
 #include <memory>
@@ -50,6 +51,9 @@
 #include <torch/csrc/distributed/c10d/nccl2/WorkNCCL.hpp>
 
 namespace c10d::nccl2 {
+
+// An NCCL call that a coalescing window holds until it closes.
+using NcclCall = std::function<ncclResult_t()>;
 
 // Hint key names for NCCL backend configuration
 constexpr std::string_view kHintMaxEventPoolSize = "max_event_pool_size";
@@ -267,8 +271,7 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
 #endif
   }
   void startCoalescing() override;
-  // Discard a window whose body raised: nothing it queued is launched. The
-  // communicator is aborted if it had queued anything.
+  // Discard a window whose body raised: nothing it queued is launched.
   void cancelCoalescing() noexcept override {
     closeCoalescing();
   }
@@ -463,13 +466,20 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
       const at::Tensor& inputTensor);
 
  private:
-  // Inside a coalescing group NCCL launches nothing, so enqueueWork() only
-  // queues each work. endCoalescedGroup() submits the group, then records the
-  // works' end events and hands them to the watchdog. closeCoalescing() drops
-  // an unsubmitted group and fails its works instead.
+  // Coalescing, in CoalescingNCCL.cpp. An operation issued in a window gets
+  // a CoalescedOpWork and its NCCL calls are held, so nothing of the window
+  // is in NCCL while its body runs. endCoalescedGroup() makes the calls in
+  // one native group, launches the works and returns them. closeCoalescing()
+  // leaves the window and fails the works that were not launched.
+  std::shared_ptr<NcclApi> makeNcclApi();
+  c10::intrusive_ptr<WorkNCCL> createCoalescedOpWork(
+      cudaStream_t stream,
+      std::chrono::milliseconds timeout,
+      const std::vector<at::Tensor>& inputs);
+  bool queueCoalescedOpWork(const c10::intrusive_ptr<WorkNCCL>& work);
   std::vector<c10::intrusive_ptr<WorkNCCL>> endCoalescedGroup();
   void closeCoalescing() noexcept;
-  // Run a standalone *_coalesced operation in a group of its own.
+  // Runs a *_coalesced operation, in a group of its own if it is standalone.
   c10::intrusive_ptr<::c10d::Work> runCoalesced(
       c10::function_ref<c10::intrusive_ptr<::c10d::Work>()> issue);
 
@@ -656,7 +666,6 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
       std::vector<c10::intrusive_ptr<WorkNCCL>> works,
       std::vector<at::Tensor> outputs);
   bool getGraphCaptureMode();
-  // Also opens the native group for the first operation of a coalescing window.
   cudaStream_t getOperationStream(bool async_op);
   void ensureTensorContiguous(const at::Tensor& tensor);
   void checkTensorDevice(const at::Tensor& tensor) const;
@@ -767,16 +776,21 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   std::mutex abort_hooks_mutex_;
 
   // A coalescing window lasts from startCoalescing() to endCoalescing(), or
-  // for one standalone *_coalesced operation. Its native group opens with the
-  // first operation. Callers serialize issuance, as for the legacy backend.
+  // for one standalone *_coalesced operation. Callers serialize issuance, as
+  // for the legacy backend.
   bool coalescing_active_ = false;
-  bool nccl_group_active_ = false;
-  // Works issued into the open group, in order.
-  std::vector<c10::intrusive_ptr<WorkNCCL>> pending_works_;
+  // The CoalescedOpWorks issued in this window, in order.
+  std::vector<c10::intrusive_ptr<WorkNCCL>> group_pending_works_;
+  // The NCCL calls of the operation being issued. Its work takes them when
+  // the operation has issued them all.
+  std::vector<NcclCall> held_nccl_calls_;
+  // Set during a *_coalesced call. In a window its tensors share the one work
+  // the call returns, which this holds once the first tensor has created it.
+  std::optional<c10::intrusive_ptr<WorkNCCL>> coalesced_call_work_;
 
-  // Configs issued inside a group, which NCCL reads when the group ends.
+  // Configs issued between startTimeEstimate() and endTimeEstimate().
   bool time_estimate_active_ = false;
-  std::vector<std::shared_ptr<const void>> group_configs_;
+  std::vector<std::shared_ptr<const void>> time_estimate_configs_;
 
   std::unordered_map<
       unsigned long long,

@@ -220,6 +220,14 @@ class TORCH_API ProcessGroup : public torch::CustomClassHolder {
     return work;
   }
 
+  // Discard a coalescing window whose body failed. A process group without a
+  // backend for the device has nothing to discard.
+  virtual void cancelCoalescing(c10::DeviceType deviceType) {
+    if (hasBackendForDeviceType(deviceType)) {
+      getBackend(deviceType)->cancelCoalescing();
+    }
+  }
+
   virtual c10::intrusive_ptr<Work> broadcast(
       std::vector<at::Tensor>& tensors,
       const BroadcastOptions& opts = BroadcastOptions()) {

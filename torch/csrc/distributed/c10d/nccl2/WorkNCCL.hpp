@@ -135,18 +135,17 @@ class WorkNCCL : public c10d::Work {
  protected:
   // Records the start event and opens a "nccl:<coll_name>" profiler event.
   // `inputs` supply its shapes; empty falls back to the retained inputs.
-  void recordStart(
+  virtual void recordStart(
       std::string_view coll_name,
       at::ArrayRef<at::Tensor> inputs = {});
-  void recordEnd();
-  // Copy a result into the caller's tensor. A work queued in a coalescing
-  // group has not launched, so its copies run when the group ends.
-  void copyOutput(const at::Tensor& dst, const at::Tensor& src);
-  void runOutputCopies();
+  virtual void recordEnd();
+  // Copies a result into the caller's tensor after the collective.
+  virtual void copyOutput(const at::Tensor& dst, const at::Tensor& src);
 
   friend class ProcessGroupNCCL;
   friend class WorkNCCLQueue;
   friend class WindowNCCL;
+  friend class CoalescedOpWork;
 
  private:
   struct Events;
@@ -188,8 +187,6 @@ class WorkNCCL : public c10d::Work {
     std::chrono::milliseconds timeout;
     std::chrono::milliseconds ownedEphemeralTimeout{0};
     std::atomic<bool> ephemeralTimeoutReleased{false};
-    // Issued into a coalescing group that has not been submitted yet.
-    std::atomic<bool> queuedInGroup{false};
     bool timingEnabled;
     uint64_t seq{0};
     std::shared_ptr<Events> events;
@@ -217,8 +214,6 @@ class WorkNCCL : public c10d::Work {
   // Make the current stream wait on the work's end event (the c10d "wait"
   // semantics for CUDA work: order subsequent current-stream ops after this).
   void synchronizeInternal();
-  // Fail a work whose coalescing group was never submitted.
-  void failQueued();
 
   std::shared_ptr<State> state_;
   std::shared_ptr<InputTensorShelf> inputTensors_;
@@ -226,10 +221,6 @@ class WorkNCCL : public c10d::Work {
   std::optional<at::RecordFunction> recordFunction_;
   c10::intrusive_ptr<c10::ivalue::Future> future_;
   std::optional<at::cuda::CUDAStream> outputsStream_;
-  // (destination, source) pairs for runOutputCopies().
-  std::vector<std::pair<at::Tensor, at::Tensor>> outputCopies_;
-  // Works this one stands for, itself included; see setChildren().
-  size_t coalescedSize_ = 1;
 };
 
 class WorkNCCLQueue {

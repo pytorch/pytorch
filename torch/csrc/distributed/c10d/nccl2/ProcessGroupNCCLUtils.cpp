@@ -489,8 +489,9 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::createWork(
     const std::vector<at::Tensor>& inputTensors) {
   // Only create the work object without enqueuing it
   auto [workTimeout, ownedTimeout] = applyEphemeralTimeout(timeout);
-  auto work =
-      c10::make_intrusive<WorkNCCL>(this, stream, workTimeout, inputTensors);
+  auto work = coalescing_active_
+      ? createCoalescedOpWork(stream, workTimeout, inputTensors)
+      : c10::make_intrusive<WorkNCCL>(this, stream, workTimeout, inputTensors);
   work->setOwnedEphemeralTimeout(ownedTimeout);
   work->setSequenceNumber(sequence_number_);
   return work;
@@ -502,8 +503,9 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::createWork(
     const at::Tensor& inputTensor) {
   // Single-tensor overload to avoid vector allocation
   auto [workTimeout, ownedTimeout] = applyEphemeralTimeout(timeout);
-  auto work =
-      c10::make_intrusive<WorkNCCL>(this, stream, workTimeout, inputTensor);
+  auto work = coalescing_active_
+      ? createCoalescedOpWork(stream, workTimeout, {inputTensor})
+      : c10::make_intrusive<WorkNCCL>(this, stream, workTimeout, inputTensor);
   work->setOwnedEphemeralTimeout(ownedTimeout);
   work->setSequenceNumber(sequence_number_);
   return work;
@@ -534,12 +536,9 @@ void ProcessGroupNCCL::addEphemeralTimeout(
 void ProcessGroupNCCL::enqueueWork(
     const c10::intrusive_ptr<WorkNCCL>& work,
     cudaStream_t stream) {
-  if (nccl_group_active_) {
-    // NCCL launches nothing before the group ends, so the end event just
-    // recorded is premature. endCoalescedGroup() records it again and
-    // enqueues the work once the kernels are queued.
-    work->state_->queuedInGroup = true;
-    pending_works_.push_back(work);
+  if (queueCoalescedOpWork(work)) {
+    // Nothing launches before the window closes. endCoalescedGroup() then
+    // enqueues the work again.
     return;
   }
 
@@ -604,14 +603,6 @@ void ProcessGroupNCCL::drainRetiredGraphWork() {
 
 cudaStream_t ProcessGroupNCCL::getOperationStream(bool async_op) {
   c10::cuda::CUDAGuard gpuGuard(device_);
-  if (coalescing_active_ && !nccl_group_active_) {
-    NCCL_CHECK(
-        nccl_api_,
-        nccl_comm_,
-        nccl_api_->groupStart(),
-        "NCCL GroupStart failed");
-    nccl_group_active_ = true;
-  }
   auto device = device_.index();
   auto current_stream = at::cuda::getCurrentCUDAStream(device);
   if (!async_op) {

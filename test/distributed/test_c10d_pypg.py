@@ -436,6 +436,14 @@ class TestPyProcessGroup(TestCase):
         self.assertEqual(pg.end_coalescing_count, 1)
         self.assertEqual(len(cm.works), 1)
 
+    def test_coalescing_manager_error(self):
+        # A Python process group has no backend to cancel the window on, so the
+        # body's own error is the one that propagates.
+        pg = CoalescingProcessGroup(0, 1)
+        with self.assertRaisesRegex(ValueError, "body failed"):
+            with _coalescing_manager(pg, torch.device("cpu")):
+                raise ValueError("body failed")
+
     def test_abort_shutdown(self) -> None:
         # verify this are noops
         pg = DummyAttrProcessGroup(0, 1)

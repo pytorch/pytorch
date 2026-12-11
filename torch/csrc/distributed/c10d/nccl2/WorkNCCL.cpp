@@ -180,37 +180,10 @@ void WorkNCCL::recordStart(
     at::ArrayRef<at::Tensor> inputs) {
   recordFunctionStart(coll_name, inputs);
   state_->events->start->record(state_->stream);
-  if (state_->comm->nccl_group_active_) {
-    // A grouped launch is deferred until the group ends, so a synchronous
-    // operation has to keep its inputs alive as well.
-    std::lock_guard<std::mutex> lock(inputTensors_->mutex);
-    if (inputTensors_->tensors.empty()) {
-      inputTensors_->tensors = inputs.vec();
-    }
-  }
 }
 
 void WorkNCCL::copyOutput(const at::Tensor& dst, const at::Tensor& src) {
-  if (state_->comm->nccl_group_active_) {
-    outputCopies_.emplace_back(dst, src);
-  } else {
-    dst.copy_(src, /*non_blocking=*/true);
-  }
-}
-
-void WorkNCCL::runOutputCopies() {
-  if (outputCopies_.empty()) {
-    return;
-  }
-  at::cuda::CUDAStreamGuard guard(state_->stream);
-  for (auto& [dst, src] : std::exchange(outputCopies_, {})) {
-    // A staging source may be freed before this stream has run the copy.
-    if (src.device() == state_->stream.device()) {
-      c10::cuda::CUDACachingAllocator::recordStream(
-          src.storage().data_ptr(), state_->stream);
-    }
-    dst.copy_(src, /*non_blocking=*/true);
-  }
+  dst.copy_(src, /*non_blocking=*/true);
 }
 
 void WorkNCCL::recordEnd() {
@@ -307,7 +280,6 @@ void WorkNCCL::setDurationStart(const WorkNCCL& first) {
 }
 
 void WorkNCCL::setChildren(std::vector<c10::intrusive_ptr<WorkNCCL>> children) {
-  coalescedSize_ = children.size() + 1;
   if (!children.empty()) {
     setDurationStart(*children.front());
   }
@@ -337,7 +309,8 @@ void WorkNCCL::setSequenceNumber(uint64_t seq) {
 }
 
 void WorkNCCL::setOwnedEphemeralTimeout(std::chrono::milliseconds timeout) {
-  state_->ownedEphemeralTimeout = timeout;
+  // Added: the tensors of a *_coalesced call may share the work.
+  state_->ownedEphemeralTimeout += timeout;
 }
 
 void WorkNCCL::setHostBlocking(bool host_blocking) {
@@ -370,10 +343,6 @@ WorkNCCL::WorkStatus WorkNCCL::State::checkStatus(
   if (comm_error != ErrorType::SUCCESS) {
     setTerminalStatus(WorkStatus::ERROR);
     return status();
-  }
-
-  if (queuedInGroup.load(std::memory_order_acquire)) {
-    return current;
   }
 
   if (current == WorkStatus::NOT_STARTED) {
@@ -476,11 +445,6 @@ void WorkNCCL::synchronizeInternal() {
 }
 
 bool WorkNCCL::wait(std::chrono::milliseconds timeout) {
-  if (state_->queuedInGroup.load(std::memory_order_acquire)) {
-    // NCCL launches nothing until the coalescing group ends, so there is no
-    // completion to wait for yet. Wait on the work the window returns.
-    return true;
-  }
   synchronize();
 
   auto current_stream =
@@ -526,10 +490,6 @@ bool WorkNCCL::wait(std::chrono::milliseconds timeout) {
 }
 
 void WorkNCCL::synchronize() {
-  if (state_->queuedInGroup.load(std::memory_order_acquire)) {
-    // Not launched yet: the end event is premature and the inputs are in use.
-    return;
-  }
   synchronizeInternal();
   if (c10d::allow_inflight_collective_as_graph_input()) {
     c10d::unregister_work(
@@ -551,7 +511,7 @@ float WorkNCCL::State::getDuration() {
       "getDuration only works if timing was enabled, see ProcessGroup::_enable_collectives_timing");
   TORCH_CHECK(events->start && events->end, "getDuration requires CUDA events");
   TORCH_CHECK(
-      !queuedInGroup && events->end->isCreated() && events->end->query(),
+      events->end->isCreated() && events->end->query(),
       "getDuration only works after the work has completed");
   std::shared_ptr<Events> start_events;
   {
@@ -569,10 +529,6 @@ c10::intrusive_ptr<c10::ivalue::Future> WorkNCCL::getFuture() {
   if (future_) {
     return future_;
   }
-  // The future could not complete while its caller waits inside the window.
-  TORCH_CHECK(
-      !state_->queuedInGroup.load(std::memory_order_acquire),
-      "End the NCCL coalescing window before requesting this work's future");
 
   std::vector<c10::Device> devices;
   for (const auto& tensor : outputs_) {
@@ -600,16 +556,6 @@ c10::intrusive_ptr<c10::ivalue::Future> WorkNCCL::getFuture() {
   at::cuda::CUDAStreamGuard guard(outputsStream_.value_or(state_->stream));
   future_->markCompleted(c10::IValue(outputs_));
   return future_;
-}
-
-void WorkNCCL::failQueued() {
-  const bool timed_out = state_->comm->getError() == ErrorType::TIMEOUT;
-  state_->setTerminalStatus(
-      timed_out ? WorkStatus::TIMEDOUT : WorkStatus::ERROR,
-      "NCCL coalescing window closed without launching");
-  state_->queuedInGroup = false;
-  state_->releaseEphemeralTimeout();
-  state_->publishResult();
 }
 
 c10::intrusive_ptr<c10::ivalue::Future> WorkNCCL::getFutureResult() {
