@@ -342,20 +342,16 @@ def _cvt_e4m3_byte_to_f32(byte, *, loc=None, ip=None):
 
 @cute.jit
 def _nvfp4_outer_reciprocal(outer_scale: cutlass.Float32):
-    # A positive subnormal scale can overflow on inversion.
-    reciprocal = cutlass.Float32(0.0)
-    if outer_scale != 0:
-        reciprocal = cutlass.min(
-            cutlass.Float32(1.0) / outer_scale, cutlass.Float32(FLT_MAX)
-        )
-    return reciprocal
+    # Keep zero blocks at zero even if the plane scale is zero or its reciprocal overflows.
+    return cutlass.min(
+        cutlass.Float32(1.0) / cute.math.absf(outer_scale), cutlass.Float32(FLT_MAX)
+    )
 
 
 @cute.jit
 def _nvfp4_scale_e4m3(
     amax: cutlass.Float32,
     reciprocal_outer: cutlass.Float32,
-    outer_scale_is_zero: cutlass.Boolean,
 ):
     # Allow zero and subnormal scales, matching the reference.
     local = cutlass.min(
@@ -367,8 +363,6 @@ def _nvfp4_scale_e4m3(
         reciprocal_outer / _cvt_e4m3_byte_to_f32(scale),
         cutlass.Float32(FLT_MAX),
     )
-    if outer_scale_is_zero:
-        reciprocal = cutlass.Float32(0.0)
     return reciprocal, scale
 
 
@@ -380,7 +374,6 @@ def _blockscaled_quantize_group(
     qdata_dtype: cutlass.Constexpr,
     is_nvfp4: cutlass.Constexpr = False,
     reciprocal_outer: cutlass.Float32 | None = None,
-    outer_scale_is_zero: cutlass.Boolean = False,
 ):
     """Calculate one block scale and quantize the values that share it."""
     amax = cute.math.absf(values).reduce(cute.ReductionOp.MAX, cutlass.Float32(0.0), 0)
@@ -393,9 +386,7 @@ def _blockscaled_quantize_group(
 
     if cutlass.const_expr(qdata_dtype == cutlass.Float4E2M1FN):
         if cutlass.const_expr(is_nvfp4):
-            reciprocal, scale = _nvfp4_scale_e4m3(
-                amax, reciprocal_outer, outer_scale_is_zero
-            )
+            reciprocal, scale = _nvfp4_scale_e4m3(amax, reciprocal_outer)
         else:
             reciprocal, scale = _e8m0(amax, QUANT_DTYPE_MAX[qdata_dtype])
         qdata = _quantize_fp4_rtne(values, reciprocal, value_count)

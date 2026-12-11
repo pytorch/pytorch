@@ -669,8 +669,8 @@ class TestNVFP4ReferenceNumerics(TestCase):
     def test_nvfp4_zero_plane(self, device):
         if not PLATFORM_SUPPORTS_MXFP8_CAST:
             self.skipTest("NVFP4 cast is not implemented on this platform")
-        input = torch.zeros(2, 64, 96, device=device, dtype=torch.bfloat16)
-        scale = torch.tensor([0.0, 1.0], device=device).reshape(2, 1, 1)
+        input = torch.zeros(3, 64, 96, device=device, dtype=torch.bfloat16)
+        scale = torch.tensor([0.0, -0.0, 1.0], device=device).reshape(3, 1, 1)
         qdata, scales = F.quantize_tensor(
             input,
             **{**_NVFP4_NO_SWIZZLE_KWARGS, "dim": (1, 2)},
