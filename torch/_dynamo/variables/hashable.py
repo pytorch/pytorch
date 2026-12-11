@@ -871,6 +871,20 @@ class HashableTracker:
                     return self._hash
             return HashableTracker(key)._hash
 
+    @staticmethod
+    def iter_keys_by_identity(
+        mapping: Iterable["HashableTracker"],
+    ) -> Iterator["HashableTracker"]:
+        # OrderedDict iteration compares known stored keys by identity, without callbacks.
+        iterator = iter(mapping)
+        while True:
+            with ordered_key_iteration("identity"):
+                try:
+                    key = next(iterator)
+                except StopIteration:
+                    return
+            yield key
+
     def __eq__(self, other: object) -> bool:
         """
         Checks equality between two HashableTracker instances.

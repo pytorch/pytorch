@@ -3801,7 +3801,7 @@ class DictBuiltinVariable(TypeVariable):
         if resolved_fn is not None and resolved_fn in dict_methods:
             obj = args[0].realize()
             if isinstance(obj, ConstDictVariable):
-                obj.check_base_dict_mutation(name)
+                obj.check_base_dict_mutation(tx, name, args[1:], kwargs)
             if name in (*_RICH_CMP_DUNDERS, "__repr__", "__iter__"):
                 if not isinstance(obj, ConstDictVariable):
                     unimplemented(
