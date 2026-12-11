@@ -2327,6 +2327,32 @@ _CONSTANT_FOLD_SUBCLASSCHECK_METACLASSES: tuple[type, ...] = (
 )
 
 
+def guard_mro_identity(
+    tx: "InstructionTranslatorBase", klass: type, klass_source: Source | None
+) -> None:
+    if (
+        klass_source is not None
+        and not is_constant_source(klass_source)
+        and not type_is_immutable(klass)
+        and _can_guard_mro(tx, klass_source)
+    ):
+        install_guard(TypeMROSource(klass_source).make_guard(GuardBuilder.MRO_IDENTITY))
+
+
+def call_python_type_check(
+    tx: "InstructionTranslatorBase",
+    cls: VariableTracker,
+    arg: VariableTracker,
+    name: str,
+    hook: types.FunctionType,
+) -> VariableTracker:
+    # Special method lookup starts at the metaclass, even if cls shadows the name.
+    meta = type(cls.as_python_constant())
+    source = cls.source and mro_attr_source(tx, meta, TypeSource(cls.source), name)
+    result = VariableTracker.build(tx, hook, source).call_function(tx, [cls, arg], {})
+    return generic_is_true(tx, result)
+
+
 def generic_issubclass(
     tx: "InstructionTranslatorBase",
     derived: VariableTracker,
@@ -2352,6 +2378,9 @@ def generic_issubclass(
             ],
         )
     cls_type = maybe_get_python_type(cls)
+
+    if isinstance(derived_py, type):
+        guard_mro_identity(tx, derived_py, derived.source)
 
     # Step 1: PyType_CheckExact fast path — abstract.c L2772
     if cls_type is type:
@@ -2386,6 +2415,15 @@ def generic_issubclass(
             if isinstance(r, ConstantVariable) and r.value:
                 return ConstantVariable.create(True)
         return ConstantVariable.create(False)
+
+    subclasscheck = mro_lookup(type(cls_py), "__subclasscheck__")
+    if (
+        isinstance(subclasscheck, types.FunctionType)
+        and subclasscheck is not abc.ABCMeta.__subclasscheck__
+    ):
+        return call_python_type_check(
+            tx, cls, derived, "__subclasscheck__", subclasscheck
+        )
 
     # Allowlist short-circuit for Step 4: constant-fold via Python's
     # issubclass for metaclasses whose ``__subclasscheck__`` Dynamo can't
@@ -2486,6 +2524,13 @@ def _mro_entry_source(klass: type, klass_source: Source, idx: int) -> Source:
     return GetItemSource(TypeMROSource(klass_source), idx)
 
 
+def _can_guard_mro(tx: "InstructionTranslatorBase", source: Source) -> bool:
+    return (
+        not tx.output.tracing_context.guards_context.skip_install
+        and not is_from_skip_guard_source(source)
+    )
+
+
 def guard_mro_absent(
     tx: "InstructionTranslatorBase",
     klass: type,
@@ -2494,8 +2539,7 @@ def guard_mro_absent(
     stop: int,
 ) -> None:
     """Guard that *name* stays out of the ``__dict__`` of ``klass.__mro__[:stop]``."""
-    guards_context = tx.output.tracing_context.guards_context
-    if guards_context.skip_install or is_from_skip_guard_source(klass_source):
+    if not _can_guard_mro(tx, klass_source):
         return
     for idx in range(stop):
         absent_key = (id(klass), idx, name)
@@ -2509,11 +2553,35 @@ def guard_mro_absent(
         tx.output.guarded_mro_absent_keys.add(absent_key)
 
 
+def guard_mro_attribute_dispatch(
+    tx: "InstructionTranslatorBase", klass: type, klass_source: Source
+) -> None:
+    # Pin the effective hooks through the raw namespaces. Missing hooks are
+    # significant: a same-length reparent can introduce either one.
+    for name in ("__getattribute__", "__getattr__"):
+        for idx, (base, namespace) in enumerate(iter_mro_static_dicts(klass)):
+            if name not in namespace:
+                continue
+            guard_mro_absent(tx, klass, klass_source, name, idx)
+            if not type_is_immutable(base):
+                source = DictGetItemSource(
+                    TypeDictSource(_mro_entry_source(klass, klass_source, idx)), name
+                )
+                install_guard(source.make_guard(GuardBuilder.FUNCTION_MATCH))
+            break
+        else:
+            guard_mro_absent(
+                tx, klass, klass_source, name, len(get_type_mro_no_user_code(klass))
+            )
+
+
 def mro_attr_source(
     tx: "InstructionTranslatorBase",
     klass: type,
     klass_source: Source,
     name: str,
+    *,
+    plain_class_attribute: bool = False,
 ) -> "DictGetItemSource | None":
     r"""Source naming the raw descriptor *name* resolves to in ``klass.__mro__``.
 
@@ -2525,8 +2593,36 @@ def mro_attr_source(
     Guards absence in every skipped class, including a complete MRO miss.
     Returns None on a complete miss; callers decide whether that is an error.
     """
+    mro = get_type_mro_no_user_code(klass)
+    constant_root = is_constant_source(klass_source)
+    can_guard = not constant_root and _can_guard_mro(tx, klass_source)
+    if can_guard and not type_is_immutable(klass):
+        field_lookup = plain_class_attribute and type(klass) is type
+        seen = (
+            tx.output.guarded_mro_lookup_ids
+            if field_lookup
+            else tx.output.guarded_mro_type_ids
+        )
+        if id(klass) not in seen:
+            mro_source = TypeMROSource(klass_source)
+            install_guard(mro_source.make_guard(GuardBuilder.SEQUENCE_LENGTH))
+            first = 1 if type(klass) is type else 0
+            skipped_mutable_base = False
+            for index in range(first, len(mro)):
+                if field_lookup and not type_is_immutable(mro[index]):
+                    skipped_mutable_base = True
+                else:
+                    install_guard(
+                        GetItemSource(mro_source, index).make_guard(
+                            GuardBuilder.CLASS_MATCH
+                        )
+                    )
+            if skipped_mutable_base:
+                # The raw field is guarded below. Also protect the lookup that reached it.
+                guard_mro_attribute_dispatch(tx, klass, klass_source)
+            seen.add(id(klass))
     for idx, (base, namespace) in enumerate(iter_mro_static_dicts(klass)):
-        if not is_constant_source(klass_source):
+        if not constant_root:
             direct = not idx and base is klass
             attr = None
             if has_custom_metaclass_accessor(base, "__dict__"):
@@ -2548,25 +2644,28 @@ def mro_attr_source(
         # of them later gains *name*.
         guard_mro_absent(tx, klass, klass_source, name, idx)
 
-        # Reuse the source when the same owner is reached again for the same
-        # name, even from a differently-sourced object, so it does not collect
-        # duplicate guards or an OBJECT_ALIASING guard. Keyed on the owner, not
-        # the descriptor: a descriptor shared by unrelated classes needs a
-        # source through each one.
-        cache_key = (id(base), name)
-        cached = tx.output.mro_source_cache.get(cache_key)
-        if cached is not None:
-            return cached
+        # Different classes can reach the same owner today and be reparented independently.
+        cache_key = (id(klass), id(base), name)
+        cache = tx.output.mro_source_cache
+        if can_guard and cache_key in cache:
+            return cache[cache_key]
 
         source = DictGetItemSource(
             TypeDictSource(_mro_entry_source(klass, klass_source, idx)), name
         )
-        tx.output.mro_source_cache[cache_key] = source
+        if can_guard:
+            # An aliased object keeps its first tracker for pending side effects.
+            # Pin this live slot if that tracker came from an unguardable constant.
+            value = namespace[name]
+            effects = tx.output.side_effects
+            tracked = effects[value].source if value in effects else None
+            if isinstance(tracked, DictGetItemSource) and is_constant_source(tracked):
+                install_guard(source.make_guard(GuardBuilder.ID_MATCH))
+                return tracked
+            cache[cache_key] = source
         return source
 
-    guard_mro_absent(
-        tx, klass, klass_source, name, len(get_type_mro_no_user_code(klass))
-    )
+    guard_mro_absent(tx, klass, klass_source, name, len(mro))
     return None
 
 
@@ -3033,6 +3132,8 @@ def object_generic_setattr_str(
             ],
         )
 
+    if isinstance(obj, variables.UserDefinedObjectVariable):
+        guard_mro_identity(tx, obj.value_type, obj.cls_source)
     py_type = maybe_get_python_type(obj)
     getset = obj.lookup_tp_getset_member(name)
     if getset is not None:

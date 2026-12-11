@@ -319,7 +319,9 @@ class GuardManagerWrapper:
                 node.mark_tag_safe()
             return tag_safe_roots, has_unoptimized_relational_guard
 
-        def visit_manager(node: GuardManager) -> tuple[list[GuardManager], bool]:
+        def visit_manager(
+            node: GuardManager, from_type_mro: bool
+        ) -> tuple[list[GuardManager], bool]:
             if isinstance(node, DictGuardManager):
                 raise AssertionError(
                     f"Expected non-DictGuardManager node, got {type(node)}"
@@ -328,11 +330,16 @@ class GuardManagerWrapper:
             # Collect the subtree tag safe roots
             tag_safe_roots = []
             has_unoptimized_relational_guard = node.has_unoptimized_relational_guard()
-            for child_mgr in node.get_child_managers():
+            for child_accessor, child_mgr in zip(
+                node.get_accessors(), node.get_child_managers()
+            ):
                 (
                     child_tag_safe_roots,
                     child_has_unoptimized_relational_guard,
-                ) = visit(child_mgr)
+                ) = visit(
+                    child_mgr,
+                    from_type_mro=isinstance(child_accessor, TypeMROGuardAccessor),
+                )
                 tag_safe_roots.extend(child_tag_safe_roots)
                 has_unoptimized_relational_guard |= (
                     child_has_unoptimized_relational_guard
@@ -424,18 +431,15 @@ class GuardManagerWrapper:
                     node.mark_tag_safe()
             elif (
                 issubclass(node.get_type_of_guarded_value(), tuple)
-                and node.get_source().endswith(dunder_attrs_assumed_constants)
+                and (
+                    from_type_mro
+                    or node.get_source().endswith(dunder_attrs_assumed_constants)
+                )
                 and config.assume_dunder_attributes_remain_unchanged
             ):
-                # We trust tuples obtained from a function's __closure__ or
-                # __defaults__. Any *other* tuple-valued attribute can be
-                # silently replaced—for example:
-                #
-                #     foo.bar = (1, 2)      # original
-                #     foo.bar = (3, 4)      # rebinding that our dict-tag optimisation won't see
-                #
-                # Therefore only tuples from __closure__ / __defaults__ participate in the
-                # recursive-dict-tag optimization; all others are ignored.
+                # The raw type MRO and the configured dunder attributes are
+                # assumed stable. Other tuple attributes can be rebound without
+                # changing the containing dictionary's version.
                 is_subtree_tag_safe = check_tag_safety(
                     node, (TupleGetItemGuardAccessor,)
                 )
@@ -450,12 +454,14 @@ class GuardManagerWrapper:
 
             return tag_safe_roots, has_unoptimized_relational_guard
 
-        def visit(node: GuardManager) -> tuple[list[GuardManager], bool]:
+        def visit(
+            node: GuardManager, *, from_type_mro: bool = False
+        ) -> tuple[list[GuardManager], bool]:
             if node is None:
                 return [], False
             if isinstance(node, DictGuardManager):
                 return visit_dict_manager(node)
-            return visit_manager(node)
+            return visit_manager(node, from_type_mro)
 
         tag_safe_roots, _ = visit(self.root)
         for node in tag_safe_roots:

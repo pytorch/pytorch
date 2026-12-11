@@ -91,9 +91,8 @@ def default_guard_filter_fn(guard_entries: Sequence[GuardFilterEntry]) -> list[b
     nested nor local and whose reduction (its ``copyreg.dispatch_table``
     entry, else ``__reduce_ex__``) names that global, such as
     ``typing.List``. A ``<locals>`` class, a module missing from
-    ``sys.modules``, a ``functools.wraps`` wrapper, a NamedTuple class nested
-    in a class (the guard-state pickler rebuilds it as a fresh class) and a
-    singleton stored as a class attribute are still dropped, and so is a class
+    ``sys.modules``, a ``functools.wraps`` wrapper and a singleton stored
+    as a class attribute are still dropped, and so is a class
     whose metaclass is nested or local. An object defined in
     ``__main__`` is kept like any other and resolves against the loading
     process's ``__main__``: a serving script that does not define it fails the
@@ -644,7 +643,12 @@ class PrecompileSession(Generic[_P, _R]):
                 f"refuses this whatever require_complete says."
             )
         if require_no_risky_drops:
-            _check_no_risky_drops(summary)
+            nonportable_classes = (
+                name
+                for frame, name in self._guards.nonportable_class_drops
+                if frame not in eager
+            )
+            _check_no_risky_drops(summary, nonportable_classes)
         if require_complete:
             _check_complete(summary)
         return summary
