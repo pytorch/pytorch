@@ -273,13 +273,12 @@ bool TensorCheck::deviceIndexMatches(const c10::Device& device) const {
 // See note in guards.py [Note - On Export Tensor Guards]
 // Logic parallel to here must be maintained in python
 bool TensorCheck::check(const LocalState& state, const at::Tensor& v) {
-  // Compressed sparse layouts don't support strides; compare against -1s.
-  std::vector<SymInt> no_strides;
-  c10::SymIntArrayRef sym_strides;
-  if (at::sparse_csr::is_sparse_compressed(v)) {
-    no_strides.assign(v.ndimension(), -1);
-    sym_strides = no_strides;
-  } else {
+  // In terms of a sparse_csr tensor, it does not support strides information
+  c10::SymIntArrayRef sym_strides(std::vector<SymInt>(v.ndimension(), -1));
+  bool does_not_support_stride = v.layout() == c10::kSparseCsr ||
+      v.layout() == c10::kSparseCsc || v.layout() == c10::kSparseBsc ||
+      v.layout() == c10::kSparseBsr;
+  if (!does_not_support_stride) {
     sym_strides = v.sym_strides();
   }
 
@@ -315,13 +314,17 @@ bool TensorCheck::check(
   const auto& sizes = sym_sizes;
   const auto& strides = sym_strides;
   for (auto i : c10::irange(ndim)) {
-    const auto& known_size = sizes_[i];
-    const auto& known_stride = strides_[i];
-    if (known_size && *known_size != sizes[i]) {
-      return false;
+    auto known_size = sizes_[i];
+    auto known_stride = strides_[i];
+    if (known_size.has_value()) {
+      if (known_size.value() != sizes[i]) {
+        return false;
+      }
     }
-    if (known_stride && *known_stride != strides[i]) {
-      return false;
+    if (known_stride.has_value()) {
+      if (known_stride.value() != strides[i]) {
+        return false;
+      }
     }
   }
   return true;
