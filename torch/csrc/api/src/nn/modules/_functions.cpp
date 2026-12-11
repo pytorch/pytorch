@@ -32,9 +32,10 @@ Variable CrossMapLRN2d::forward(
   auto input_square = output;
   torch::pow_out(input_square, input, 2);
 
-  int64_t pre_pad =
-      static_cast<int64_t>((ctx->saved_data["size"].toInt() - 1) / 2 + 1);
+  int64_t size = ctx->saved_data["size"].toInt();
+  int64_t pre_pad = static_cast<int64_t>((size - 1) / 2 + 1);
   int64_t pre_pad_crop = pre_pad > channels ? channels : pre_pad;
+  int64_t half_size = size / 2;
 
   auto scale_first = ctx->saved_data["scale"].toTensor().select(1, 0);
   scale_first.zero_();
@@ -58,8 +59,10 @@ Variable CrossMapLRN2d::forward(
       scale_current.add_(square_next, 1);
     }
 
-    if (c > pre_pad) {
-      square_previous = input_square.select(1, c - pre_pad);
+    // the window of channel c is [c - size / 2, c + (size - 1) / 2], so
+    // channel c - size / 2 - 1 leaves it exactly here
+    if (c > half_size) {
+      square_previous = input_square.select(1, c - half_size - 1);
       scale_current.add_(square_previous, -1);
     }
   }
@@ -103,9 +106,10 @@ variable_list CrossMapLRN2d::backward(
   double cache_ratio_value = 2 * ctx->saved_data["alpha"].toDouble() *
       ctx->saved_data["beta"].toDouble() /
       static_cast<double>(ctx->saved_data["size"].toInt());
-  int64_t inversePrePad =
-      (ctx->saved_data["size"].toInt() -
-       (ctx->saved_data["size"].toInt() - 1) / 2);
+  // the accum window must be the transpose of the forward window
+  // (m in win(c) iff c in win(m) shifted by one for even sizes);
+  // (size - 1) / 2 is the alignment that works for both parities
+  int64_t inversePrePad = (ctx->saved_data["size"].toInt() - 1) / 2;
 
   grad_input.resize_as_(input);
   torch::pow_out(
