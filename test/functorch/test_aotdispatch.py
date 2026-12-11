@@ -2337,6 +2337,23 @@ def forward(self, primals_1, primals_2):
         inp = [torch.ones(2, 2, requires_grad=True)]
         self.verify_aot_autograd(f, inp, test_mutation=False)
 
+    def test_view_of_custom_autograd_function_output_aliasing_input(self):
+        class Foo(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x):
+                return x.view_as(x)
+
+            @staticmethod
+            def backward(ctx, gx):
+                return gx * 100.0
+
+        for f in (
+            lambda x: Foo.apply(x).unsqueeze(0),
+            lambda x: Foo.apply(x).unsqueeze(0).expand(2, -1),
+        ):
+            inp = [torch.ones(3, requires_grad=True)]
+            self.verify_aot_autograd(f, inp, test_mutation=False)
+
     def test_input_mutation_requires_grad_detach(self):
         # Here, "a" requires grad, and gets mutated, so we append a copy_() to the end of the graph.
         # Its mutation doesn't take part in autograd though, because we mutated a detach'd view.
@@ -15073,6 +15090,7 @@ FAILING_CACHE_TESTS = (
     "test_backward_mutation_data",  # Custom Autograd Function
     # "test_backward_mutation_metadata",  # Custom Autograd Function
     "test_input_output_aliase_custom_autograd_function",
+    "test_view_of_custom_autograd_function_output_aliasing_input",
 )
 
 

@@ -88,6 +88,32 @@ static_input_logger = getArtifactLogger("torch._dynamo", "cudagraph_static_input
 
 
 # Coercing and collecting traced tangents memory format in one recursive traversal
+def _is_custom_autograd_fn_node(grad_fn: Any) -> bool:
+    # Need to check for both custom cpp (CppFunction) and python (BackwardCFunction)
+    # autograd fns
+    return type(grad_fn).__name__ == "CppFunction" or isinstance(
+        grad_fn, torch.autograd.function.BackwardCFunction
+    )
+
+
+def _is_result_of_custom_autograd_fn(grad_fn: Any) -> bool:
+    # An output that aliases an input is usually a (chain of) view(s) of whatever a
+    # custom autograd.Function returned, e.g. `Fn.apply(x).unsqueeze(0)`. Such an
+    # output has an ordinary view `grad_fn`, with the custom Function one or more
+    # single-input steps upstream. Walk that chain so we still honor the custom
+    # backward instead of regenerating the output from the input as a plain alias.
+    # Only single-input nodes are followed, so this never fans out into the rest
+    # of the autograd graph.
+    while grad_fn is not None:
+        if _is_custom_autograd_fn_node(grad_fn):
+            return True
+        next_fns = grad_fn.next_functions
+        if len(next_fns) != 1:
+            return False
+        grad_fn = next_fns[0][0]
+    return False
+
+
 def coerce_tangent_and_suggest_memory_format(
     x: Tensor,
 ) -> tuple[Any, MemoryFormatMeta | list[Any] | None, bool]:
@@ -507,13 +533,7 @@ def run_functionalized_fw_and_collect_metadata(
                 with FunctionalTensorMode():
                     grad_fn = o.grad_fn
 
-            is_result_of_custom_autograd_fn = False
-            # Need to check for both custom cpp (CppFunction) and python (BackwardCFunction)
-            # autograd fns
-            if type(grad_fn).__name__ == "CppFunction":
-                is_result_of_custom_autograd_fn = True
-            if isinstance(grad_fn, torch.autograd.function.BackwardCFunction):
-                is_result_of_custom_autograd_fn = True
+            is_result_of_custom_autograd_fn = _is_result_of_custom_autograd_fn(grad_fn)
 
             if not isinstance(o, Tensor):
                 output_type = OutputType.non_alias
