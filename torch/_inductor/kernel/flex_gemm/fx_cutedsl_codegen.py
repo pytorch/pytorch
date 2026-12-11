@@ -120,8 +120,10 @@ def bind_terminal_output_storage(
     )
 
 
-def terminal_bf16_where(outputs: GemmOutputPlan) -> torch.fx.Node | None:
-    """Return the ``where`` whose only consumer is the plain BF16 D store.
+def terminal_bf16_where(
+    outputs: GemmOutputPlan,
+) -> tuple[torch.fx.Node, bool, frozenset[torch.fx.Node]] | None:
+    """Return ``(where_node, fill_on_true, suffix_casts)`` for a plain BF16 D store.
 
     ``where(cond, value, scalar)`` reaching the store through casts alone can
     select already-rounded BF16 words. FlexGEMM computes casts to BF16 or FP32
@@ -138,12 +140,14 @@ def terminal_bf16_where(outputs: GemmOutputPlan) -> torch.fx.Node | None:
         or meta.dtype is not torch.bfloat16
     ):
         return None
+    suffix_casts: list[torch.fx.Node] = []
     while node.target is torch.ops.prims.convert_element_type.default:
         source, dtype = node.args
         if dtype not in (torch.bfloat16, torch.float32) or not isinstance(
             source, torch.fx.Node
         ):
             return None
+        suffix_casts.append(node)
         node = source
     if node.target is not torch.ops.aten.where.self:
         return None
@@ -160,7 +164,7 @@ def terminal_bf16_where(outputs: GemmOutputPlan) -> torch.fx.Node | None:
         or sum(scalar_arms) != 1
     ):
         return None
-    return node
+    return (node, scalar_arms[0], frozenset(suffix_casts))
 
 
 def tuple_output_plan(
@@ -800,6 +804,7 @@ class FlexGemmEpilogueEmitter:
         self.output_storage = self.outputs.output_storage
         self.output_storage_nodes = frozenset(self.outputs.output_storage_nodes)
         self.packed_bf16_where = terminal_bf16_where(self.outputs)
+        self.used_packed_bf16_select = False
         self.local_reduce_spec: FlexGemmEpiModLocalReduceSpec | None = None
         self.local_reduce_finalize: str | None = None
         self.local_reduce_prepass: FlexGemmEpiModReductionSpec | None = None
@@ -1207,13 +1212,9 @@ class FlexGemmEpilogueEmitter:
             )
         return self.broadcast_fragment_partial(reduced, layout, source)
 
-    def lower_packed_bf16_where(self, node: torch.fx.Node) -> Any:
+    def lower_packed_bf16_where(self, node: torch.fx.Node, fill_on_true: bool) -> Any:
         """Lower the terminal BF16 ``where`` on packed converted words."""
         cond, true_arm, false_arm = node.args
-        fill_on_true = (
-            isinstance(true_arm, torch.fx.Node)
-            and lower_full_scalar(true_arm) is not None
-        )
         value, fill = (false_arm, true_arm) if fill_on_true else (true_arm, false_arm)
         cond, value, fill = (
             flex_gemm_epilogue_arg(arg, self.env) for arg in (cond, value, fill)
@@ -1225,6 +1226,7 @@ class FlexGemmEpilogueEmitter:
             return lower_gemm_epilogue_fx_node(
                 self.kernel, self.env, node, context="FlexGEMM"
             )
+        self.used_packed_bf16_select = True
         swap = ", fill_on_true=True" if fill_on_true else ""
         return self.kernel.cse.generate(
             self.kernel.body,
@@ -1427,12 +1429,16 @@ class FlexGemmEpilogueEmitter:
                     else:
                         self.env[node] = source
                     continue
-                if (
-                    self.packed_bf16_where is not None
-                    and node is self.packed_bf16_where
-                ):
-                    self.env[node] = self.lower_packed_bf16_where(node)
-                    continue
+                if self.packed_bf16_where is not None:
+                    where_node, fill_on_true, suffix_casts = self.packed_bf16_where
+                    if node is where_node:
+                        self.env[node] = self.lower_packed_bf16_where(
+                            node, fill_on_true
+                        )
+                        continue
+                    if self.used_packed_bf16_select and node in suffix_casts:
+                        self.env[node] = flex_gemm_epilogue_arg(node.args[0], self.env)
+                        continue
                 self.env[node] = lower_gemm_epilogue_fx_node(
                     self.kernel,
                     self.capture_broadcast_env(node),
@@ -1443,9 +1449,6 @@ class FlexGemmEpilogueEmitter:
     def render(self) -> FlexGemmEpiModSource:
         """Render a deterministic generated EpiMod definition."""
         from torch._inductor.codegen.cutedsl._inline_asm import inline_asm_cache_key
-        from torch._inductor.kernel.flex_gemm.quack_ops.packed_select import (
-            packed_select_cache_key,
-        )
 
         spec = self.local_reduce_spec
         sink = None if spec is None else spec.sink
@@ -1542,9 +1545,22 @@ class FlexGemmEpilogueEmitter:
             if self.local_reduce_prepass_result is None
             else f"{prepass_body}return {self.local_reduce_prepass_result}\n"
         )
+        packed_select_key = ""
+        packed_select_import = ""
+        if self.used_packed_bf16_select:
+            from torch._inductor.kernel.flex_gemm.quack_ops.packed_select import (
+                packed_select_cache_key,
+            )
+
+            packed_select_key = f"packed_select={packed_select_cache_key()}\n"
+            packed_select_import = (
+                "from torch._inductor.kernel.flex_gemm.quack_ops.packed_select import (\n"
+                "    packed_bf16_select as flex_gemm_packed_bf16_select,\n"
+                ")\n"
+            )
         key_payload = (
             f"inline_asm={inline_asm_cache_key()}\n"
-            f"packed_select={packed_select_cache_key()}\n"
+            f"{packed_select_key}"
             f"fragment_reduced={self.local_reduce_fragment_reduced}\n"
             f"{self.graph_module.code}\n{body}return {{{return_source}}}\n"
             f"{finalize_payload}{prepass_payload}{self.epilogue_arg_kinds!r}"
@@ -1597,9 +1613,7 @@ class FlexGemmEpilogueEmitter:
             "    interleave_lanes as flex_gemm_interleave_lanes,\n"
             "    interleaved_lane as flex_gemm_interleaved_lane,\n"
             ")\n"
-            "from torch._inductor.kernel.flex_gemm.quack_ops.packed_select import (\n"
-            "    packed_bf16_select as flex_gemm_packed_bf16_select,\n"
-            ")\n\n"
+            f"{packed_select_import}\n"
         )
         return FlexGemmEpiModSource(
             name=name,

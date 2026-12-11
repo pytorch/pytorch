@@ -127,24 +127,25 @@ def check_quack_fp32_operand(gemm_arg: TensorBox) -> None:
 
 def check_quack_sm90_operands(gemm_arg: TensorBox, blockscaled: bool) -> None:
     """Reject operands QuACK's SM90 (WGMMA) mainloop cannot compute."""
-    device = gemm_arg.get_device_or_error()
-    if device.type != "cuda":
+    if not blockscaled and gemm_arg.get_dtype() is not torch.float32:
         return
-    # Imports CuTeDSL, which CPU-only builds may lack.
+    device = gemm_arg.get_device_or_error()
+    if device.type != "cuda" or not has_flex_gemm_quack():
+        return
+    # get_device_capacity imports CuTeDSL.
     from torch._vendor.quack.cute_dsl_utils import get_device_capacity
 
     if get_device_capacity(device)[0] != 9:
         return
     if blockscaled:
         raise NotImplementedError(
-            "FlexGEMM QUACK block-scaled GEMMs require SM100 or SM120; "
+            "FlexGEMM QUACK block-scaled GEMMs require SM100, SM110, or SM120; "
             "SM90 has no block-scaled MMA"
         )
-    if gemm_arg.get_dtype() is torch.float32:
-        raise NotImplementedError(
-            "FlexGEMM QUACK float32 (TF32) GEMMs are not supported on SM90; "
-            "use bfloat16/float16 operands"
-        )
+    raise NotImplementedError(
+        "FlexGEMM QUACK float32 (TF32) GEMMs are not supported on SM90; "
+        "use bfloat16/float16 operands"
+    )
 
 
 def has_flex_gemm_quack() -> bool:
@@ -152,9 +153,9 @@ def has_flex_gemm_quack() -> bool:
     return importlib.util.find_spec("cutlass") is not None
 
 
-# QuACK epilogue captures, aux outputs and local reductions are validated for
-# these 2-D, bias-free GEMMs only; grouped_mm additionally rejects the
-# features QuACK's varlen-M path lacks.
+# QuACK aux outputs, local reductions, and 2-D-only capture forms are
+# validated for these 2-D, bias-free GEMMs only; bmm additionally supports
+# batch-aware captures, and grouped_mm rejects features varlen-M lacks.
 QUACK_EPILOGUE_FEATURE_OPS = frozenset(
     (
         torch.ops.aten.mm.default,
@@ -594,27 +595,25 @@ def normalize_flex_gemm_1d_captures(
 
 
 def validate_bmm_capture_views(
-    graph_module: torch.fx.GraphModule, gemm_node: torch.fx.Node
+    graph_module: torch.fx.GraphModule,
+    epilogue_analysis: Any,
 ) -> None:
     """Views lower as aliases, so they must preserve broadcast axes and dtype.
 
     Captures are classified by their placeholder shape, so a view that flattens
     or reorders axes would read a capture combined with it along the wrong axis.
-    GEMM-derived views returned directly from the epilogue (terminal storage
-    views) are exempt; output plans own those.
+    Terminal output storage views are exempt; output plans own those.
     """
     from ..gemm_epilogue_codegen import _cute_op_name
 
-    gemm_derived = OrderedSet([gemm_node])
-    for node in graph_module.graph.nodes:
-        if any(arg in gemm_derived for arg in node.all_input_nodes):
-            gemm_derived.add(node)
-    returned = OrderedSet(graph_module.graph.output_node().all_input_nodes)
-    view_ops = ("view", "reshape", "squeeze", "unsqueeze")
+    graph = epilogue_analysis.local_reduce.graph
+    gemm_node = epilogue_analysis.gemm
+    storage_nodes = epilogue_analysis.outputs.output_storage_nodes
+    view_ops = ("view", "reshape", "squeeze")
     for node in graph_module.graph.nodes:
         if node.op != "call_function" or _cute_op_name(node.target) not in view_ops:
             continue
-        if node in returned and node in gemm_derived:
+        if node in storage_nodes:
             continue
         source = node.args[0]
         if not isinstance(source, torch.fx.Node):
@@ -629,7 +628,7 @@ def validate_bmm_capture_views(
         ):
             fix = (
                 "return GEMM-derived views directly from the epilogue"
-                if node in gemm_derived
+                if graph.depends_on(node, gemm_node)
                 else "reshape or reinterpret captures before the FlexGEMM call"
             )
             raise NotImplementedError(
@@ -727,37 +726,53 @@ def flex_gemm_quack_configs(
         varlen_m=template_config.varlen_axis == "m",
         varlen_k=template_config.varlen_axis == "k",
     )
+    try:
+        legal = legal_mod_configs(
+            epimod,
+            device,
+            problem,
+            preferred_config=flex_gemm_preferred_config(problem),
+        )
+    except ValueError:
+        cap = get_device_capacity(device)[0]
+        main_store = epimod.output_ops.get("main")
+        if (
+            isinstance(output_transform, FlexGemmOutputContraction)
+            and cap == 9
+            and main_store is not None
+        ):
+            supported = [
+                c
+                for c in get_all_configs()
+                if c.device_capacity == cap and main_store.supports_config(c)
+            ]
+            if supported and problem.n < (
+                min_tile_n := min(c.tile_n for c in supported)
+            ):
+                raise NotImplementedError(
+                    f"FlexGEMM grouped main outputs on SM90 need GEMM N >= {min_tile_n} "
+                    f"(the smallest SM90 tile_n), got {problem.n}"
+                ) from None
+        raise
     if (
-        isinstance(output_transform, FlexGemmOutputContraction)
-        and output_transform.group == 2
-        and get_device_capacity(device)[0] == 9
+        mat1.get_dtype() is torch.float32
+        and legal
+        and legal[0].device_capacity in (10, 11)
     ):
-        # Grouped-main stores need a full tile along N, and SM90 tiles are wide.
-        min_tile_n = min(c.tile_n for c in get_all_configs() if c.device_capacity == 9)
-        if problem.n < min_tile_n:
-            raise NotImplementedError(
-                f"FlexGEMM grouped main outputs on SM90 need GEMM N >= {min_tile_n} "
-                f"(the smallest SM90 tile_n), got {problem.n}"
-            )
-    legal = legal_mod_configs(
-        epimod, device, problem, preferred_config=flex_gemm_preferred_config(problem)
-    )
-    if mat1.get_dtype() is torch.float32:
         a_k_major = statically_known_equal(mat1.get_stride()[-1], 1)
         b_n_major = statically_known_equal(mat2.get_stride()[-1], 1)
         # Two-CTA MMA halves B's N extent per CTA. MN-major TF32 needs whole
         # 32-element SW128_32B atoms per CTA; smaller swizzles can silently produce
-        # zeros. K-major TF32 aborts CuTeDSL compilation, killing the process
-        # (e.g. mid-autotune), when that extent exceeds one atom but is not whole
-        # atoms (found empirically on GB300: two-CTA tile_n 160 and 224).
+        # zeros. K-major TF32 uses K_SW128 (S<3,4,3>, 1024-element period), so
+        # slicing the staged smem layout aborts CuTeDSL when cta_n * tile_k > 1024
+        # and is not divisible by 1024 (for default tile_k=32: cta_n > 32, % 32 != 0).
         tf32_legal = []
         for c in legal:
             b_mn_major = not a_k_major if c.swap_ab else b_n_major
-            if c.device_capacity in (10, 11):
-                cta_m = cta_tile_shape_m(c.tile_m, c.cluster_m, c.device_capacity)
-                cta_n = c.tile_n // (c.tile_m // cta_m)
-                if cta_n % 32 and (b_mn_major or cta_n > 32):
-                    continue
+            cta_m = cta_tile_shape_m(c.tile_m, c.cluster_m, c.device_capacity)
+            cta_n = c.tile_n // (c.tile_m // cta_m)
+            if cta_n % 32 and (b_mn_major or cta_n > 32):
+                continue
             tf32_legal.append(c)
         legal = tuple(tf32_legal)
     return tuple(
@@ -936,8 +951,6 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
         gemm_fx_node.meta["val"].shape,
     )
     bmm_captures = gemm_op is torch.ops.aten.bmm.default and bool(epilogue_args)
-    if bmm_captures:
-        validate_bmm_capture_views(subgraph.graph_module, gemm_fx_node)
     gemm_input_names = tuple(
         arg.name if isinstance(arg, torch.fx.Node) else f"gemm_arg{index}"
         for index, arg in enumerate(gemm_operand_nodes)
@@ -1114,10 +1127,12 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
         output_stride,
     )
     mainloop_scale_count = len(mainloop_scale_nodes)
-    if bmm_captures and output_transform is not None:
-        raise NotImplementedError(
-            "FlexGEMM bmm captured tensor reads require a shape-preserving main output"
-        )
+    if bmm_captures:
+        if output_transform is not None:
+            raise NotImplementedError(
+                "FlexGEMM bmm captured tensor reads require a shape-preserving main output"
+            )
+        validate_bmm_capture_views(subgraph.graph_module, epilogue_analysis)
     epilogue_arg_kinds = (
         *("scalar" for _ in range(mainloop_scale_count)),
         *infer_flex_gemm_epilogue_arg_kinds(
