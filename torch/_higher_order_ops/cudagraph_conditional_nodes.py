@@ -155,6 +155,9 @@ def _end_conditional_capture_on_exit(
         try:
             current_cuda_graph.end_capture_to_conditional_node()
         except Exception:
+            # Skip retrying capture_end() on the parent stream after a failed
+            # conditional cudaStreamEndCapture to avoid a CUDA driver crash.
+            current_cuda_graph._conditional_capture_failed = True
             try:
                 log.debug(
                     "end_capture_to_conditional_node() failed while unwinding an earlier exception",

@@ -690,6 +690,9 @@ class CUDAGraph(_CUDAGraph):
     _recorded_exec_ids: set[int]
     _keep_graph: bool
     _capture_device: int | None
+    # Set when end_capture_to_conditional_node() fails during unwinding so
+    # graph.__exit__ skips retrying capture_end() on the parent stream.
+    _conditional_capture_failed: bool
     # User hooks fired by capture_begin / capture_end / instantiate (see register_*_hook).
     _capture_start_hooks: dict[int, Callable[[CUDAGraph], None]]
     _capture_end_hooks: dict[int, Callable[[CUDAGraph], None]]
@@ -720,6 +723,7 @@ class CUDAGraph(_CUDAGraph):
         instance._recorded_exec_ids = set()
         instance._keep_graph = keep_graph
         instance._capture_device = None
+        instance._conditional_capture_failed = False
         # OrderedDict (not dict): RemovableHandle weak-references the mapping.
         instance._capture_start_hooks = OrderedDict()
         instance._capture_end_hooks = OrderedDict()
@@ -986,6 +990,7 @@ class CUDAGraph(_CUDAGraph):
             self._tracker = None
         if _is_mem_pool(pool):
             torch.cuda.memory._check_mem_pool_device(pool, torch.cuda.current_device())
+        self._conditional_capture_failed = False
         super().capture_begin(
             pool=_get_pool_id(pool), capture_error_mode=capture_error_mode
         )
@@ -1145,6 +1150,7 @@ class CUDAGraph(_CUDAGraph):
         self._capture_graph_id = None
         self._remapped_exec_id = None
         self._capture_device = None
+        self._conditional_capture_failed = False
         super().reset()
 
     def pool(self) -> _POOL_HANDLE:
@@ -1913,7 +1919,12 @@ class graph:
                     # If the body switched streams before raising, retry capture_end()
                     # on self.capture_stream so CUDA capture actually terminates.
                     try:
-                        if torch.cuda.current_stream() != self.capture_stream:
+                        cond_failed = self.cuda_graph._conditional_capture_failed
+                        self.cuda_graph._conditional_capture_failed = False
+                        if (
+                            torch.cuda.current_stream() != self.capture_stream
+                            and not cond_failed
+                        ):
                             with torch.cuda.stream(self.capture_stream):
                                 self.cuda_graph.capture_end()
                     except Exception:
