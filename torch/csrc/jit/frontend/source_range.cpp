@@ -7,6 +7,40 @@
 
 namespace torch::jit {
 
+namespace {
+
+// Literal text that every match of `pattern` starts with ("" if unknown).
+std::string literal_prefix(std::string_view pattern) {
+  constexpr std::string_view kMeta = "^$\\.*+?()[]{}|";
+  if (pattern.find('|') != std::string_view::npos) {
+    return "";
+  }
+  std::string prefix;
+  for (size_t i = 0; i < pattern.size(); ++i) {
+    const bool escaped = pattern[i] == '\\';
+    if (escaped && ++i == pattern.size()) {
+      break;
+    }
+    // A bare metacharacter ends the prefix. So does an escape that is not a
+    // literal (\d, \b, \1, ...).
+    if ((kMeta.find(pattern[i]) != std::string_view::npos) != escaped) {
+      break;
+    }
+    // A quantifier makes the preceding character optional or repeated.
+    const char next = i + 1 < pattern.size() ? pattern[i + 1] : '\0';
+    if (next == '*' || next == '?' || next == '{') {
+      break;
+    }
+    prefix += pattern[i];
+    if (next == '+') {
+      break;
+    }
+  }
+  return prefix;
+}
+
+} // namespace
+
 // A stringlike class backed by a vector of string_view
 // the string represented are logically the concatenation of  the string_views
 // This has advantage of not needing continues memory.
@@ -69,26 +103,36 @@ size_t StringCordView::find_regex(
     return std::string::npos;
   }
   // Search the whole text so that anchors and \b see the char before `start`.
-  std::string joined;
-  std::string_view text;
-  if (pieces_.size() == 1) {
-    text = pieces_[0];
-  } else {
-    joined = str();
-    text = joined;
-  }
+  const std::string joined = pieces_.size() == 1 ? std::string() : str();
+  const std::string_view text = pieces_.size() == 1 ? pieces_[0] : joined;
   const std::regex re(tok);
+  const std::string prefix = literal_prefix(tok);
+  // Every match begins with `prefix`, so only try the regex where it occurs.
+  // Without a prefix, the one candidate is `start` and the search is
+  // unanchored.
+  const auto flags = prefix.empty() ? std::regex_constants::match_default
+                                    : std::regex_constants::match_continuous;
   std::cmatch cm;
-  const auto flags = start > 0 ? std::regex_constants::match_prev_avail
-                               : std::regex_constants::match_default;
-  if (!std::regex_search(
-          text.data() + start, text.data() + text.size(), cm, re, flags)) {
-    return std::string::npos;
+  for (size_t pos = text.find(prefix, start); pos != std::string::npos;
+       pos = text.find(prefix, pos + 1)) {
+    const auto prev_avail = pos > 0 ? std::regex_constants::match_prev_avail
+                                    : std::regex_constants::match_default;
+    if (std::regex_search(
+            text.data() + pos,
+            text.data() + text.size(),
+            cm,
+            re,
+            flags | prev_avail)) {
+      if (match_length) {
+        *match_length = cm.length(0);
+      }
+      return pos + cm.position(0);
+    }
+    if (prefix.empty()) {
+      break;
+    }
   }
-  if (match_length) {
-    *match_length = cm.length(0);
-  }
-  return start + cm.position(0);
+  return std::string::npos;
 }
 
 StringCordView StringCordView::substr(size_t start, size_t size) const {
