@@ -786,5 +786,6 @@ package = 'torch'
 ]
 
 [project.entry-points."torch.distributed.transports"]
+fake = "torch.distributed._transport.fake:FakeTransport"
 nixl = "torch.distributed._transport.nixl:NIXLTransport"
 mooncake = "torch.distributed._transport.mooncake:MooncakeTransport"
