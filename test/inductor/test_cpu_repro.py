@@ -8238,6 +8238,34 @@ class CPUReproTests(TestCase):
                 self.common(fn, (a,))
             self.common(fn_bitwise_bool, (a, b))
 
+    def test_aoti_group_norm_empty_reduction_ranges(self):
+        # https://github.com/pytorch/pytorch/issues/209165
+        # avg_pool2d shrinks the spatial dims so both symbolic reduction
+        # ranges of the group_norm welford_reduce simplify to 1, leaving
+        # CppKernel.reduction with no reduction ranges to reduce over.
+        import tempfile
+
+        from torch._inductor import aoti_compile_and_package, aoti_load_package
+        from torch.export import Dim, export
+
+        class M(torch.nn.Module):
+            def forward(self, x):
+                x = F.avg_pool2d(x, kernel_size=2, stride=2)
+                return F.group_norm(x, num_groups=2)
+
+        x = torch.randn(3, 4, 2, 2)
+        expected = M()(x)
+        ep = export(
+            M(), (x,), dynamic_shapes={"x": {0: Dim.AUTO, 2: Dim.AUTO, 3: Dim.AUTO}}
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            package_path = aoti_compile_and_package(
+                ep, package_path=os.path.join(tmp, "m.pt2")
+            )
+            actual = aoti_load_package(package_path)(x)
+        self.assertEqual(actual, expected)
+
+
 
 if __name__ == "__main__":
     from torch._inductor.test_case import run_tests
