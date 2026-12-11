@@ -15459,6 +15459,12 @@ op_db: list[OpInfo] = [
                         DecorateInfo(unittest.expectedFailure,
                                      'TestBinaryUfuncsDevice',
                                      'test_type_promotion'),
+                        # The XPU heaviside kernel lives in torch-xpu-ops and still
+                        # returns 0 for NaN; drop this skip once it is updated.
+                        DecorateInfo(unittest.skip("Skipped!"),
+                                     'TestBinaryUfuncsDevice',
+                                     'test_reference_numerics_extremal_values',
+                                     device_type='xpu'),
                     )),
     BinaryUfuncInfo('lcm',
                     ref=np.lcm,

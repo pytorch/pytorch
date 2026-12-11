@@ -9382,7 +9382,10 @@ The Heaviside step function is defined as:
         0, & \text{if input < 0}\\
         values, & \text{if input == 0}\\
         1, & \text{if input > 0}
+        	ext{NaN}, & 	ext{if input is NaN}
     \end{cases}
+
+NaN inputs propagate NaN, matching :func:`numpy.heaviside`.
 """
     + r"""
 
