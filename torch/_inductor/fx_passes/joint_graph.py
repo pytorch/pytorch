@@ -26,6 +26,7 @@ from torch._library.utils import zip_schema
 from torch.fx.experimental.symbolic_shapes import (
     guard_or_false,
     guard_or_true,
+    optimization_hint,
     statically_known_true,
     sym_eq,
 )
@@ -1303,15 +1304,49 @@ for to_dtype in (False, True):
     )(div_softmax_pattern)
 
 
-def scatter_upon_const_tensor_extra_check(m):
+# Limits of scatter_add_upon_zeros for more than one index per row: each index adds a
+# where to the kernel, and each output compares itself with every index of its row.
+# Past 2**18 compares per row, the wheres lose to ATen's sorting scatter_add when
+# they do not fuse into a consumer.
+# TODO: the cost also grows with the row count, which this cap ignores so the choice
+# stays independent of batch size. Picking per graph needs scheduler fusion visibility.
+_MAX_SCATTER_INDICES = 8
+_MAX_SCATTER_ADD_COMPARES = 2**18
+
+
+def _fits_max_compares(
+    num_indices: int, length: int | torch.SymInt, max_compares: int
+) -> bool:
+    """Whether the compares per row, `num_indices * length`, are at most `max_compares`.
+
+    The cap only picks the faster lowering, so a symbolic length is read through its
+    size hint, which adds no guard.
+
+    Example (max_compares = 2**18):
+        num_indices = 1, any length     -> True
+        num_indices = 8, length = 32768 -> True   (262144 compares)
+        num_indices = 8, length = 65536 -> False  (524288 compares)
+    """
+    return num_indices == 1 or optimization_hint(num_indices * length) <= max_compares
+
+
+def scatter_upon_const_tensor_extra_check(
+    match: Match, *, max_indices: int = 1, max_compares: int | None = None
+) -> bool:
+    """Shape checks shared by the full + scatter rewrites.
+
+    `max_indices` caps the indices per row along dim; aten.scatter.value keeps 1.
+    `max_compares` caps indices x row length (`_fits_max_compares`); None: no cap.
+    """
     if not config.optimize_scatter_upon_const_tensor:
         return False
+
     full_shape = [
         dim_size.meta["val"] if isinstance(dim_size, torch.fx.Node) else dim_size
-        for dim_size in m.kwargs["shape"]
+        for dim_size in match.kwargs["shape"]
     ]
-    selector = m.kwargs["selector"]
-    dim = m.kwargs["dim"]
+    selector = match.kwargs["selector"]
+    dim = match.kwargs["dim"]
     if dim < 0:
         dim += len(full_shape)
 
@@ -1319,8 +1354,14 @@ def scatter_upon_const_tensor_extra_check(m):
     if selector_ft.dim() == 0 or selector_ft.dim() != len(full_shape):
         return False
 
-    # Checked before the sizes below, so a selector this rejects adds no size guard.
-    if not statically_known_true(selector_ft.size(dim) == 1):
+    # Checked before the sizes below, so a selector these reject adds no size guard.
+    num_indices = selector_ft.size(dim)
+    if not (isinstance(num_indices, int) and 1 <= num_indices <= max_indices):
+        return False
+
+    if max_compares is not None and not _fits_max_compares(
+        num_indices, full_shape[dim], max_compares
+    ):
         return False
 
     # With no output element along dim, nothing would check the indices: eager raises
@@ -1379,6 +1420,8 @@ def scatter_upon_const_tensor(
 
     TODO: Support tensor values for aten.scatter.src as well (scatter_add into
     zeros is handled by scatter_add_upon_zeros below).
+    TODO: Support k > 1 indices per row once the scheduler can decide whether the
+    mask fuses into a consumer; standalone, k > 1 wheres lose to ATen's scatter.
     """
     from torch._inductor import metrics
 
@@ -1440,7 +1483,18 @@ def scatter_add_upon_zeros_extra_check(match: Match) -> bool:
     ):
         return False
 
-    return scatter_upon_const_tensor_extra_check(match)
+    # Allow k > 1 only when all hold:
+    # - deterministic or batch_invariant: GPU atomics vary sum order across runs/batches
+    # - floating point: integer/bool adds are exact in any order, already deterministic
+    # TODO: scatter_adds this check rejects (more indices, a nonzero base) still lower
+    # to Inductor's atomics under config.deterministic or config.batch_invariant alone:
+    # use_scatter_fallback checks only torch.are_deterministic_algorithms_enabled().
+    deterministic = config.deterministic_mode_enabled() or config.batch_invariant
+    multi_index = deterministic and src_ft.is_floating_point()
+    max_indices = _MAX_SCATTER_INDICES if multi_index else 1
+    return scatter_upon_const_tensor_extra_check(
+        match, max_indices=max_indices, max_compares=_MAX_SCATTER_ADD_COMPARES
+    )
 
 
 @register_graph_pattern(
@@ -1466,15 +1520,18 @@ def scatter_add_upon_zeros_extra_check(match: Match) -> bool:
 def scatter_add_upon_zeros(
     match: Match, shape, background_val, dtype, dim, selector, src
 ):
-    """Replace scatter_add into zeros with a one-hot where when each output gets at most one value.
+    """Replace scatter_add into zeros with a sum of one-hot wheres, one per index along dim.
 
-    Example (gather backward):
-        scatter_add(zeros[T, V], -1, index[T, 1], grad[T, 1])
-        -> 0 + where(index == arange(V), grad, 0)
+    Example (gather backward of a top-2 router):
+        scatter_add(zeros[T, E], -1, index[T, 2], grad[T, 2])
+        -> 0 + where(index[:, 0:1] == arange(E), grad[:, 0:1], 0)
+             + where(index[:, 1:2] == arange(E), grad[:, 1:2], 0)
+
+    Each output adds its row's sources in index order, so the result is deterministic
+    without atomics, and repeated indices accumulate as in scatter_add.
 
     TODO: with no consumer to fuse into, the where is slower than zeros + scatter_add
-    (GB300, fp32 [4096, 151936] on dim -1: 0.92x; [151936, 4096] on dim 0: 0.67x).
-    Picking per graph needs to know whether the where fuses, i.e. the scheduler.
+    on long rows; picking per graph needs scheduler fusion visibility.
     """
     from torch._inductor import metrics
 
@@ -1485,7 +1542,14 @@ def scatter_add_upon_zeros(
         length = shape[dim]
         view_shape = [1] * len(shape)
         view_shape[dim] = length
-        positions = torch.arange(length, device=selector.device, dtype=torch.int64)
+        # int32 positions when they fit: every output compares itself against all of
+        # its row's indices, and int64 compares are slower.
+        position_dtype = (
+            torch.int32
+            if statically_known_true(length <= torch.iinfo(torch.int32).max)
+            else torch.int64
+        )
+        positions = torch.arange(length, device=selector.device, dtype=position_dtype)
         positions = positions.view(*view_shape)
 
         # Gathering selector from the positions returns the same values while keeping
@@ -1495,7 +1559,9 @@ def scatter_add_upon_zeros(
         # Add onto +0.0 as scatter_add does: a -0.0 src gives +0.0, and a NaN src the
         # device add's NaN.
         total = torch.zeros((), dtype=src.dtype, device=src.device)
-        total = total + torch.where(selector == positions, src, 0)
+        for i in range(selector.size(dim)):
+            mask = selector.narrow(dim, i, 1) == positions
+            total = total + torch.where(mask, src.narrow(dim, i, 1), 0)
 
         # torch.where(mask, bool_src, 0) promotes to int64; cast back to self's dtype.
         return total.to(dtype)
