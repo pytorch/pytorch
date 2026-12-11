@@ -1228,7 +1228,7 @@ class FSDPModule:
         (experimental). The current stream is the one that is current when
         FSDP reduces the gradients, normally the one backward runs on. The
         reduce-scatter and all-reduce still run on their own streams.
-        Defaults to ``False``.
+        Defaults to ``True``.
 
         The CUDA caching allocator does not reuse memory freed on one stream
         for allocations on another. With this set, the reduce-scatter output,
@@ -1265,10 +1265,11 @@ class FSDPModule:
         This helps when the sharded gradients are created after the activation
         peak, e.g. in eager mode with gradient accumulation and deferred
         gradient reduction, or when a CUDA graph capture creates them in the
-        graph's memory pool. Do not set it when long-lived gradients are
-        created in eager mode and a CUDA graph is captured later: they then
-        split cached blocks outside the graph's memory pool, and the graph
-        cannot reuse the rest of those blocks.
+        graph's memory pool. Consider disabling it when long-lived gradients
+        are created in eager mode, a CUDA graph is captured later, and
+        expandable segments are off: the gradients then split cached blocks
+        outside the graph's memory pool, and the graph cannot reuse the rest
+        of those blocks.
 
         Args:
             reduce_buffers_in_current_stream (bool): Whether to allocate the
