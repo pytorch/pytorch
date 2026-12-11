@@ -66,8 +66,10 @@ message KinetoActivity {
 }
 
 // Stable tensor element types. Values intentionally match c10::ScalarType;
-// never renumber an existing entry. Optional field presence distinguishes
-// SCALAR_TYPE_BYTE (zero) from an input with no dtype.
+// never renumber an existing entry. Producers must emit any unlisted or
+// future dtypes via TensorInput.type_name rather than writing unknown enum
+// values into dtype. Optional field presence distinguishes SCALAR_TYPE_BYTE
+// (zero) from an input with no dtype.
 enum ScalarType {
   SCALAR_TYPE_BYTE = 0;
   SCALAR_TYPE_CHAR = 1;
@@ -116,6 +118,8 @@ enum ScalarType {
   SCALAR_TYPE_FLOAT8_E8M0FNU = 44;
   SCALAR_TYPE_FLOAT4_E2M1FN_X2 = 45;
   SCALAR_TYPE_BCOMPLEX32 = 46;
+  SCALAR_TYPE_FLOAT8_E5M3FNU = 47;
+  SCALAR_TYPE_FLOAT6_E2M3FN_X4 = 48;
 }
 
 // Metadata for a single input to an op.
