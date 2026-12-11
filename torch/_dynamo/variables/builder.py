@@ -1520,6 +1520,13 @@ class VariableBuilder:
                 self.get_source().make_guard(GuardBuilder.TYPE_MATCH),
                 keywords_source.make_guard(GuardBuilder.DICT_KEYS_MATCH),
                 args_source.make_guard(GuardBuilder.SEQUENCE_LENGTH),
+                recompile_hint=(
+                    "Dynamo traced this functools.partial by unpacking its function, "
+                    "bound positional arguments and keywords, and guards its type, "
+                    "how many positional arguments it binds, and its keyword names. "
+                    "A partial subclass, or a partial that binds a different number "
+                    "of positional arguments or different keywords, recompiles."
+                ),
             )
             # Preserve cache_hash for SAC context_fn caching
             original_cache_hash = getattr(value, "cache_hash", None)
