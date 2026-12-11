@@ -2726,6 +2726,16 @@ class triton:
     # (no-op on archs/Triton builds without meta-WS).
     enable_template_autows = os.environ.get("ENABLE_TEMPLATE_AUTOWS", "0") == "1"
 
+    # Have the Blackwell persistent TMA template's autoWS loops ask the Meta
+    # Triton memory planner to grow the MMA operand ring before the epilogue
+    # staging ring (smem_operand_ring_first), when the Triton build supports it.
+    blackwell_persistent_smem_operand_ring_first = (
+        os.environ.get(
+            "TORCHINDUCTOR_BLACKWELL_PERSISTENT_SMEM_OPERAND_RING_FIRST", "1"
+        )
+        == "1"
+    )
+
     # Skip L1 cache for buffers that are used only once.  Disabled by default
     skip_l1_cache = os.environ.get("TORCHINDUCTOR_SKIP_L1", "0") == "1"
 

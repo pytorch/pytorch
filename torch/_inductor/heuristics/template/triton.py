@@ -3584,7 +3584,10 @@ class BlackwellTMATemplateConfigMixin(TMATemplateConfigMixin):
                 "FLATTEN": flatten,
                 "HOST_SIDE_TMA": config.triton.enable_host_side_tma,
                 "SMEM_OPERAND_RING_FIRST": bool(
-                    use_meta_ws and ws and has_smem_operand_ring_first()
+                    config.triton.blackwell_persistent_smem_operand_ring_first
+                    and use_meta_ws
+                    and ws
+                    and has_smem_operand_ring_first()
                 ),
             }
             if two_ctas:
