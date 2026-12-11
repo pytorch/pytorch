@@ -516,7 +516,9 @@ TEST(OutputPerfettoTest, EmitsAllTypeMetaDtypesAsScalarTypeEnums) {
             "c10::dummy_int1_7_t<7>",
             "c10::Float8_e8m0fnu",
             "c10::Float4_e2m1fn_x2",
-            "c10::complex<BFloat16>"});
+            "c10::complex<BFloat16>",
+            "c10::Float8_e5m3fnu",
+            "c10::Float6_e2m3fn_x4"});
 
     logger.handleActivity(op);
     logger.finalizeTrace();
@@ -548,7 +550,7 @@ TEST(OutputPerfettoTest, EmitsAllTypeMetaDtypesAsScalarTypeEnums) {
   });
 
   std::vector<uint64_t> expectedDtypes;
-  for (uint64_t dtype = 0; dtype <= 46; ++dtype) {
+  for (uint64_t dtype = 0; dtype <= 48; ++dtype) {
     expectedDtypes.push_back(dtype);
   }
   EXPECT_EQ(emittedDtypes, expectedDtypes);
