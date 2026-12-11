@@ -516,8 +516,8 @@ FLEX_ATTENTION_TEMPLATE = r"""
       }
       bool is_skip_kv = kv_indice_num > 0 ? false : true;
 {%- if has_full_kv_block %}
-      auto full_kv_logical_num_data = full_kv_num_blocks_data + i_kvi * num_kviStrideB +
-                              j_kvi * num_kviStrideH + k;
+      auto full_kv_logical_num_data = full_kv_num_blocks_data + i_kvi * full_num_kviStrideB +
+                              j_kvi * full_num_kviStrideH + k;
       int full_kv_indice_num = *full_kv_logical_num_data;
       std::vector<int> full_kv_indice_list(full_kv_indice_num);
       for(int kv_i = 0; kv_i < full_kv_indice_num; kv_i++){
@@ -886,18 +886,25 @@ FLEX_DECODING_TEMPLATE = r"""
   // Go into a fast path if independent
   bool bs_head_independent_mod = true;
   int64_t first_num_kvblocks = kv_num_blocks[0];
+{%- if has_full_kv_block %}
   int64_t first_full_num_kvblocks = full_kv_num_blocks[0];
+{%- else %}
+  int64_t first_full_num_kvblocks = 0;
+{%- endif %}
   for (const auto& b : c10::irange(batchSize_kvi)) {
     for (const auto& h : c10::irange(num_head_kvi)) {
       if (*(kv_num_blocks + b * num_kviStrideB + h * num_kviStrideH) != first_num_kvblocks
-          || *(full_kv_num_blocks + b * full_num_kviStrideB + h * full_num_kviStrideH) != first_full_num_kvblocks) {
+{%- if has_full_kv_block %}
+          || *(full_kv_num_blocks + b * full_num_kviStrideB + h * full_num_kviStrideH) != first_full_num_kvblocks
+{%- endif %}
+      ) {
         bs_head_independent_mod = false;
         break;
       }
     }
   }
 
-  int64_t num_kvblocks_per_seq = kv_num_blocks[0] + full_kv_num_blocks[0];
+  int64_t num_kvblocks_per_seq = first_num_kvblocks + first_full_num_kvblocks;
   int64_t num_kvblocks_per_partition = PARTITION_SIZE / kvBlockSize;
   int64_t num_partitions = (num_kvblocks_per_seq + num_kvblocks_per_partition - 1) / num_kvblocks_per_partition;
   if (!bs_head_independent_mod) {
@@ -952,8 +959,8 @@ FLEX_DECODING_TEMPLATE = r"""
         kv_indice_list[kv_i] = *kv_logical_data;
       }
 {%- if has_full_kv_block %}
-      auto full_kv_logical_num_data = full_kv_num_blocks_data + i_kvi * num_kviStrideB +
-                              j_kvi * num_kviStrideH;
+      auto full_kv_logical_num_data = full_kv_num_blocks_data + i_kvi * full_num_kviStrideB +
+                              j_kvi * full_num_kviStrideH;
       int64_t full_kv_indice_num = *full_kv_logical_num_data;
       std::vector<int64_t> full_kv_indice_list(full_kv_indice_num);
       for(int64_t kv_i = 0; kv_i < full_kv_indice_num; kv_i++){

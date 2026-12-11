@@ -1703,6 +1703,80 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
         self.assertEqual(out.dtype, query.dtype)
 
     @supported_platform
+    @common_utils.parametrize(
+        "layout", ["head_stride_one", "transposed_bh", "mismatched_full"]
+    )
+    def test_block_mask_non_contiguous_strides(self, device, layout):
+        offsets = torch.arange(B, device=device) * 300
+
+        def mask_mod(b, h, q_idx, kv_idx):
+            return kv_idx >= offsets[b]
+
+        def restride(t, kind):
+            if kind == "head_stride_one":
+                return t.movedim(1, -1).contiguous().movedim(-1, 1)
+            if kind == "transposed_bh":
+                return t.transpose(0, 1).contiguous().transpose(0, 1)
+            return t
+
+        # create_block_mask yields no full blocks for Q_LEN=1, so build a mask with
+        # one partial block per batch and per-batch varying full blocks after it.
+        n = S // 128
+        first = offsets // 128
+
+        def to_blocks(sel):
+            num = sel.sum(-1, dtype=torch.int32)[:, None, None].expand(B, Hq, 1)
+            idx = torch.argsort(~sel, dim=-1, stable=True).to(torch.int32)
+            idx = idx[:, None, None].expand(B, Hq, 1, n)
+            return num.contiguous(), idx.contiguous()
+
+        blk = torch.arange(n, device=device)[None]
+        partial = to_blocks(blk == first[:, None])
+        full = to_blocks(blk > first[:, None])
+        bm = BlockMask.from_kv_blocks(
+            *partial, *full, mask_mod=mask_mod, seq_lengths=(1, S)
+        )
+        kv_kind = "contiguous" if layout == "mismatched_full" else layout
+        full_kind = "transposed_bh" if layout == "mismatched_full" else layout
+        bm = BlockMask(
+            bm.seq_lengths,
+            restride(bm.kv_num_blocks, kv_kind),
+            restride(bm.kv_indices, kv_kind),
+            restride(bm.full_kv_num_blocks, full_kind),
+            restride(bm.full_kv_indices, full_kind),
+            bm.q_num_blocks,
+            bm.q_indices,
+            bm.full_q_num_blocks,
+            bm.full_q_indices,
+            bm.BLOCK_SIZE,
+            mask_mod,
+        )
+        # run_test's float32 tolerance (atol=rtol=0.2) is too loose to catch the
+        # misread block counts on CPU, so compare against eager directly.
+        q = torch.randn(B, Hq, 1, D, device=device)
+        k, v = (torch.randn(B, Hkv, S, D, device=device) for _ in range(2))
+        kwargs = {"block_mask": bm, "enable_gqa": True}
+        ref = flex_attention(q, k, v, **kwargs)
+        out = torch.compile(flex_attention)(q, k, v, **kwargs)
+        self.assertEqual(out, ref, atol=1e-2, rtol=1e-2)
+
+    @supported_platform
+    def test_block_mask_without_full_blocks(self, device):
+        offsets = torch.arange(B, device=device) * 300
+
+        def mask_mod(b, h, q_idx, kv_idx):
+            return kv_idx >= offsets[b]
+
+        n = S // 128
+        opts = {"dtype": torch.int32, "device": device}
+        kv_num_blocks = torch.full((B, 1, 1), n, **opts)
+        kv_indices = torch.arange(n, **opts).expand(B, 1, 1, n).contiguous()
+        bm = BlockMask.from_kv_blocks(
+            kv_num_blocks, kv_indices, mask_mod=mask_mod, seq_lengths=(1, S)
+        )
+        self.run_test(block_mask=bm, device=device)
+
+    @supported_platform
     @skip_on_cpu
     @unittest.skipUnless(PLATFORM_SUPPORTS_FP8, "FP8 is not supported on this platform")
     def test_mixed_dtypes_sqnr_per_tensor(self, device):
