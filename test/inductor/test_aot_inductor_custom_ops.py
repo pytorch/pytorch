@@ -545,6 +545,18 @@ class AOTInductorTestsTemplate:
         args = (torch.randn(4, 4, device=self.device),)
         self.check_model(m, args)
 
+    def test_custom_op_with_scalar_list_arg(self) -> None:
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                a = torch.ops.aoti_custom_ops.fn_with_scalar_list(x, [1.5, 2.5])
+                b = torch.ops.aoti_custom_ops.fn_with_scalar_list(x, [2, 3])
+                c = torch.ops.aoti_custom_ops.fn_with_scalar_list(x, [])
+                return a, b, c
+
+        m = Model().to(device=self.device)
+        args = (torch.randn(2, 2, device=self.device),)
+        self.check_model(m, args)
+
     @unittest.skipIf(IS_FBCODE, "unable to find library -laoti_custom_ops")
     def test_custom_op_square(self) -> None:
         class Model(torch.nn.Module):
