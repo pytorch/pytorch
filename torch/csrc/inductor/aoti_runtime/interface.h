@@ -198,6 +198,55 @@ AOTI_API AOTIRuntimeError AOTInductorModelContainerRunWithLazyCudaGraphs(
     AOTInductorStreamHandle stream_handle,
     AOTIProxyExecutorHandle proxy_executor_handle);
 
+// How CUDA graph replays get their inputs and outputs:
+// - AOTI_CUDA_GRAPH_IO_COPY, the default: each replay of
+//   AOTInductorModelContainerRunWithLazyCudaGraphs copies the inputs into the
+//   graph's own buffers and returns copies of its outputs.
+// - AOTI_CUDA_GRAPH_IO_STATIC_INPUTS: for callers whose inputs are static,
+//   e.g. buffers they pad batches into, kept per model instance. The caller
+//   captures each input layout's graph on an instance, on its own input
+//   tensors, with AOTInductorModelContainerCaptureCudaGraphsOnInstance, and
+//   replays it on that instance, in place: replays read and write those
+//   tensors and return the graph's own outputs, with no copies. Graphs are
+//   only captured explicitly: capture every layout you serve at load, and run
+//   other layouts eagerly with AOTInductorModelContainerRun. The contract,
+//   checked on every call:
+//   - For each captured graph, every input's address, dtype, sizes and
+//     strides must match capture. A call whose inputs match no graph of the
+//     instance, or whose inputs moved, fails with an error naming the input;
+//     it never runs eagerly or replays on stale inputs. The inputs must stay
+//     allocated while the instance's graphs exist.
+//   - Outputs belong to the graph and stay valid only until the instance's
+//     next call: an instance's graphs share their outputs' memory, so a call
+//     of any layout may overwrite them. Capture the largest layout first, so
+//     the others reuse its memory. Work still reading the outputs must be
+//     ordered before the next call, e.g. by running on the same stream.
+//   - Each instance takes one caller at a time; others wait for it.
+//   AOTInductorModelContainerRunWithLazyCudaGraphs fails in this mode.
+// Requirements otherwise as for AOTInductorModelContainerRunWithLazyCudaGraphs.
+#define AOTI_CUDA_GRAPH_IO_COPY 1
+#define AOTI_CUDA_GRAPH_IO_STATIC_INPUTS 2
+
+// Selects the container's CUDA graph I/O mode. Fails once a graph is
+// captured, and for models compiled without aot_inductor.cudagraphs=True.
+AOTI_API AOTIRuntimeError AOTInductorModelContainerSetCudaGraphIOMode(
+    AOTInductorModelContainerHandle container_handle,
+    int32_t io_mode);
+
+// Static-inputs mode: runs model instance `instance` (below the number of
+// instances) eagerly once on the inputs, then captures its CUDA graph on
+// them, without replaying it. Fails if the instance already has a graph for
+// these inputs' layouts. AOTI_RUNTIME_CUDA_GRAPH_MAX_GRAPHS doesn't apply: the
+// caller decides what to capture.
+AOTI_API AOTIRuntimeError AOTInductorModelContainerCaptureCudaGraphsOnInstance(
+    AOTInductorModelContainerHandle container_handle,
+    size_t instance,
+    AtenTensorHandle* input_handles, // array of input AtenTensorHandle; handles
+                                     // are stolen; the array itself is borrowed
+    size_t num_inputs,
+    AOTInductorStreamHandle stream_handle,
+    AOTIProxyExecutorHandle proxy_executor_handle);
+
 // Retrieves the number of constants for the model.
 AOTI_API AOTIRuntimeError AOTInductorModelContainerGetNumConstants(
     AOTInductorModelContainerHandle container_handle,
