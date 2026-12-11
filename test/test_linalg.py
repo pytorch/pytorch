@@ -7636,8 +7636,7 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
     @unittest.skipIf(not torch._dynamo.is_dynamo_supported(), "requires dynamo")
     @skipIfTorchDynamo("calls torch.compile")
     @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "bf16 GEMMs need bfloat16 support")
-    # TODO: add baddbmm once Inductor lowers aten.baddbmm.dtype (pytorch/pytorch#202009).
-    @parametrize("name", ["mm", "addmm", "bmm"])
+    @parametrize("name", list(_OUT_DTYPE_SHAPES))
     def test_out_dtype_matmul_compile(self, device, name):
         from torch.testing._internal.inductor_utils import HAS_CPU, HAS_TRITON
 
@@ -7648,7 +7647,12 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
 
         # K = 1 and the 1 x K x 1 shapes hit Inductor's mm/bmm pointwise rewrites.
         for m, k, n in [(4, 1, 3), (1, 8, 1), (5, 7, 3)]:
-            shapes = {"mm": [(m, k), (k, n)], "addmm": [(n,), (m, k), (k, n)], "bmm": [(2, m, k), (2, k, n)]}[name]
+            shapes = {
+                "mm": [(m, k), (k, n)],
+                "addmm": [(n,), (m, k), (k, n)],
+                "bmm": [(2, m, k), (2, k, n)],
+                "baddbmm": [(n,), (2, m, k), (2, k, n)],
+            }[name]
             with self.subTest(shapes=shapes):
                 torch._dynamo.reset()
                 inputs = [

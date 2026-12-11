@@ -5228,7 +5228,8 @@ def meta_index_put_(self, indices, values, accumulate=False):
     return self
 
 
-def common_meta_baddbmm_bmm(batch1, batch2, is_bmm, self_baddbmm=None, out_dtype=None):
+def _check_bmm_output_shape(batch1, batch2, out_dtype=None):
+    """Validate `batch1`/`batch2` and return `(batch, M, N)` without allocating."""
     from torch.fx.experimental.symbolic_shapes import sym_and, sym_eq
 
     torch._check(batch1.dim() == 3, lambda: "batch1 must be a 3D tensor")
@@ -5252,7 +5253,8 @@ def common_meta_baddbmm_bmm(batch1, batch2, is_bmm, self_baddbmm=None, out_dtype
         lambda: f"Expected size for first two dimensions of batch2 tensor to be: [{bs}"
         f", {contraction_size}] but got: [{batch2_sizes[0]}, {batch2_sizes[1]}].",
     )
-    if out_dtype:
+
+    if out_dtype is not None:
         # The out_dtype restriction below is a property of the in-tree CPU/CUDA/XPU
         # backends (see aten/src/ATen/native/LinearAlgebra.cpp, cuda/Blas.cpp and
         # aten/src/ATen/native/mkldnn/xpu/Blas.cpp). Out-of-tree backends (e.g.
@@ -5267,7 +5269,16 @@ def common_meta_baddbmm_bmm(batch1, batch2, is_bmm, self_baddbmm=None, out_dtype
                 out_dtype == batch1.dtype or supported_out_dtype,
                 lambda: "out_dtype must be the same as input dtype or fp32 for fp16/bf16 inputs",
             )
-        output = batch2.new_empty(output_size).to(out_dtype)
+
+    return output_size
+
+
+def common_meta_baddbmm_bmm(batch1, batch2, is_bmm, self_baddbmm=None, out_dtype=None):
+    from torch.fx.experimental.symbolic_shapes import sym_eq
+
+    output_size = _check_bmm_output_shape(batch1, batch2, out_dtype=out_dtype)
+    if out_dtype is not None:
+        output = batch2.new_empty(output_size, dtype=out_dtype)
     else:
         # TODO: handle out
         output = batch2.new_empty(output_size)

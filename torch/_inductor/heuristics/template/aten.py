@@ -5,7 +5,7 @@ from typing import Any, TYPE_CHECKING
 from torch._inductor import config as inductor_config
 from torch._inductor.heuristics.registry import register_template_heuristic
 
-from ...kernel.bmm import aten_baddbmm, aten_bmm, aten_bmm_dtype
+from ...kernel.bmm import aten_baddbmm, aten_baddbmm_dtype, aten_bmm, aten_bmm_dtype
 from ...kernel.mm import (
     aten__fp8_mm,
     aten__fp8_mm_v2,
@@ -66,6 +66,9 @@ class ATenConfigHeuristics(TemplateConfigHeuristics):
 @register_template_heuristic(aten_addmm_dtype.uid, "cuda", op_name="addmm")
 @register_template_heuristic(aten_addmm_dtype.uid, "xpu", op_name="addmm")
 @register_template_heuristic(aten_baddbmm.uid, None, op_name="baddbmm")
+@register_template_heuristic(aten_baddbmm_dtype.uid, "cpu", op_name="baddbmm")
+@register_template_heuristic(aten_baddbmm_dtype.uid, "cuda", op_name="baddbmm")
+@register_template_heuristic(aten_baddbmm_dtype.uid, "xpu", op_name="baddbmm")
 class ATenAddMMConfigHeuristics(ATenConfigHeuristics):
     def get_extra_kwargs(
         self,

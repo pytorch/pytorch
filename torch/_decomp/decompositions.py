@@ -1673,8 +1673,10 @@ def addmm(self: Tensor, mat1: Tensor, mat2: Tensor, beta: int = 1, alpha: int = 
     if not self.is_floating_point() and not self.is_complex():
         beta = int(beta)
         alpha = int(alpha)
+    from torch.fx.experimental.symbolic_shapes import guard_or_false
+
     out = alpha * torch.mm(mat1, mat2)
-    if beta == 0:
+    if guard_or_false(beta == 0):
         return out
 
     # The output of aten.addmm is contiguous, we need to match this behavior in the decomposition.
@@ -1695,13 +1697,39 @@ def addmm_dtype(
     mat1: Tensor,
     mat2: Tensor,
     out_dtype: torch.dtype,
-    beta: int = 1,
-    alpha: int = 1,
+    beta: NumberType = 1,
+    alpha: NumberType = 1,
 ):
-    out = alpha * torch.mm(mat1, mat2, out_dtype=out_dtype)
-    if beta == 0:
+    torch._check(
+        self.dtype in (out_dtype, mat1.dtype),
+        lambda: f"self dtype must match either out_dtype or mat1 dtype, but got {self.dtype}",
+    )
+    utils.check_same_device(self, mat1, mat2, allow_cpu_scalar_tensors=False)
+
+    # Same dtype: eager runs plain addmm (scales fp16 in fp32, truncates ints).
+    if out_dtype == mat1.dtype:
+        return torch.addmm(self, mat1, mat2, beta=beta, alpha=alpha)
+
+    out = torch.mm(mat1, mat2, out_dtype=out_dtype)
+    if not isinstance(alpha, numbers.Number) or alpha != 1:
+        out = out * alpha
+
+    from torch.fx.experimental.symbolic_shapes import guard_or_false
+
+    # Unbacked beta returns False without guarding; backed beta == 0 specializes.
+    if guard_or_false(beta == 0):
+        if self.device.type == "cpu":
+            # CPU eager checks self's shape for every beta; CUDA does not.
+            self.expand_as(out)
         return out
-    return out + beta * self.to(out_dtype).expand_as(out)
+
+    self.expand_as(out)
+    self = self.to(out_dtype)
+    if not isinstance(beta, numbers.Number) or beta != 1:
+        self = self * beta
+
+    # out first: the add takes its strides, so the output is contiguous like eager's.
+    return out + self
 
 
 @register_decomposition(aten._addmm_activation)
@@ -6090,21 +6118,91 @@ def register_inplace(aten_op, outplace_op):
     return inplace_op
 
 
-@register_decomposition([aten.baddbmm])
+@register_decomposition([aten.baddbmm.default, aten.baddbmm.out])
 @out_wrapper(exact_dtype=True)
 @pw_cast_for_opmath
 def baddbmm(self, batch1, batch2, beta=1, alpha=1):
     if not self.is_floating_point() and not self.is_complex():
         beta = int(beta)
         alpha = int(alpha)
+    from torch.fx.experimental.symbolic_shapes import guard_or_false
+
     result = torch.bmm(batch1, batch2)
     if not isinstance(alpha, numbers.Number) or alpha != 1:
         result = result * alpha
-    if beta == 0:
+    if guard_or_false(beta == 0):
         return result
     if not isinstance(beta, numbers.Number) or beta != 1:
         self = self * beta
     return self + result
+
+
+def _gemm_skipped_at_alpha_zero(alpha: NumberType, device: torch.device) -> bool:
+    """Whether `baddbmm.dtype` skips the GEMM when `alpha` is 0.
+
+    CUDA's cuBLAS batched GEMM does not read `batch1` and `batch2` when
+    `alpha == 0`, so inf and NaN in them do not reach the output:
+
+        alpha=0 on CUDA (non-ROCm)  True
+        alpha=0 elsewhere           False (ROCm, CPU, XPU run the GEMM)
+        unbacked SymFloat alpha     False (no guard on its value)
+    """
+    from torch.fx.experimental.symbolic_shapes import guard_or_false
+
+    return (
+        device.type == "cuda"
+        and torch.version.hip is None
+        and guard_or_false(alpha == 0)
+    )
+
+
+@register_decomposition([aten.baddbmm.dtype, aten.baddbmm.dtype_out])
+@out_wrapper(exact_dtype=True)
+def baddbmm_dtype(
+    self: Tensor,
+    batch1: Tensor,
+    batch2: Tensor,
+    out_dtype: torch.dtype,
+    beta: NumberType = 1,
+    alpha: NumberType = 1,
+):
+    torch._check(
+        self.dtype in (out_dtype, batch1.dtype),
+        lambda: f"self dtype must match either out_dtype or batch1 dtype, but got {self.dtype}",
+    )
+    utils.check_same_device(self, batch1, batch2, allow_cpu_scalar_tensors=False)
+
+    # Same dtype: eager runs plain baddbmm, which scales fp16 in fp32 and
+    # truncates alpha and beta to int for int dtypes.
+    if out_dtype == batch1.dtype:
+        return torch.baddbmm(self, batch1, batch2, beta=beta, alpha=alpha)
+
+    if _gemm_skipped_at_alpha_zero(alpha, batch1.device):
+        # Skip the GEMM like eager: inf and NaN in the batches don't propagate.
+        output_shape = torch._meta_registrations._check_bmm_output_shape(
+            batch1, batch2, out_dtype
+        )
+        result = batch1.new_zeros(output_shape, dtype=out_dtype)
+    else:
+        result = torch.bmm(batch1, batch2, out_dtype=out_dtype)
+        if not isinstance(alpha, numbers.Number) or alpha != 1:
+            result = result * alpha
+
+    # Like eager, check self's shape even when beta == 0 ignores its values.
+    self.expand_as(result)
+
+    from torch.fx.experimental.symbolic_shapes import guard_or_false
+
+    # Unbacked beta returns False without guarding; backed beta == 0 specializes.
+    if guard_or_false(beta == 0):
+        return result
+
+    self = self.to(out_dtype)
+    if not isinstance(beta, numbers.Number) or beta != 1:
+        self = self * beta
+
+    # result first: the add takes its strides, so the output is contiguous like eager's.
+    return result + self
 
 
 @register_decomposition(aten.floor_divide)
