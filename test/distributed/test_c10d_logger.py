@@ -32,10 +32,6 @@ if TEST_WITH_DEV_DBG_ASAN:
     sys.exit(0)
 
 
-def _nccl_expected_version() -> str:
-    return ".".join(str(v) for v in torch.cuda.nccl.version())
-
-
 class C10dErrorLoggerTest(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
@@ -109,8 +105,9 @@ class C10dErrorLoggerTestDevice(DistributedTestBase):
 
             if expected_backend == dist.Backend.NCCL:
                 self.assertIn("nccl_version", error_msg_dict.keys())
+                nccl_ver = torch.cuda.nccl.version()
                 self.assertEqual(
-                    _nccl_expected_version(), error_msg_dict["nccl_version"]
+                    ".".join(str(v) for v in nccl_ver), error_msg_dict["nccl_version"]
                 )
 
             # In this test case, group_size = world_size, since we don't have multiple processes on one node.
