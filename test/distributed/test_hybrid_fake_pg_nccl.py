@@ -85,14 +85,14 @@ class TestHybridFakeNCCL(_HybridNCCLSetup, MultiProcContinuousTest):
             ([2] * w, [2] * w, lambda v: 2),
             (in_splits, out_splits, lambda v: a2a_send_rows(v, me)),
         ]
+        # Earlier tests may have cached the donor index; building it must not
+        # sync either.
+        dist.get_backend_impl(None, torch.device("cuda"))._index_cache.clear()
         for in_rows, out_rows, sent in cases:
             inp = torch.cat(
                 [a2a_rows(me, j, n, device="cuda") for j, n in enumerate(in_rows)]
             )
             out = torch.zeros(sum(out_rows), 2, 3, device="cuda")
-            # The first call caches the donor index with a blocking copy.
-            dist.all_to_all_single(out, inp, out_rows, in_rows)
-            out.zero_()
             torch.cuda.set_sync_debug_mode("error")
             try:
                 dist.all_to_all_single(out, inp, out_rows, in_rows)
@@ -103,6 +103,29 @@ class TestHybridFakeNCCL(_HybridNCCLSetup, MultiProcContinuousTest):
                 for v, n in enumerate(out_rows)
             ]
             self.assertEqual(out, torch.cat(expected))
+
+    @requires_nccl()
+    @skip_if_lt_x_gpu(2)
+    def test_coalesced_future_orders_consumer(self):
+        # The sleep holds the NCCL kernel back until the host has enqueued the
+        # consumer, which must still see the simulated slots filled. The first
+        # pass creates the communicator and loads the kernels, either of which
+        # would outlast the sleep.
+        me = dist.get_rank()
+        expected = torch.cat([value(d, device="cuda") for d in self.donor])
+        cuda = torch.device("cuda")
+        side = torch.cuda.Stream()
+        for cycles in (0, 1 << 29):
+            out = torch.zeros_like(expected)
+            torch.cuda._sleep(cycles)
+            with dist._coalescing_manager(device=cuda, async_ops=True) as cm:
+                dist.all_gather_into_tensor(out, value(me, device="cuda"))
+            fut = cm.works[0].get_future()
+            with torch.cuda.stream(side):
+                fut.wait()
+                got = out.clone()
+            torch.cuda.synchronize()
+            self.assertEqual(got, expected)
 
     @requires_nccl()
     @skip_if_lt_x_gpu(2)
@@ -195,6 +218,34 @@ class TestHybridFakeMixedDevices(_HybridNCCLSetup, MultiProcContinuousTest):
             dist.broadcast_object_list(obj, src=root)
             self.assertEqual(obj, [{"rank": root}])
 
+    @requires_nccl()
+    @skip_if_lt_x_gpu(2)
+    def test_coalesced_future_with_gloo_work(self):
+        # A window with NCCL and Gloo works: the future must still order its
+        # consumer after the NCCL kernel and the post-step. A new group leaves
+        # the default group without the inner NCCL, as
+        # test_cpu_over_gloo_and_cuda_over_nccl expects. The first pass is a
+        # warm-up, as in test_coalesced_future_orders_consumer.
+        me = dist.get_rank()
+        group = dist.new_group(list(range(self.virtual_world)))
+        backend = dist.get_backend_impl(group, torch.device("cuda"))
+        expected = torch.cat([value(d, device="cuda") for d in self.donor])
+        side = torch.cuda.Stream()
+        for cycles in (0, 1 << 29):
+            out = torch.zeros_like(expected)
+            t = value(me)
+            torch.cuda._sleep(cycles)
+            backend.start_coalescing()
+            backend.all_gather_single(out, value(me, device="cuda"))
+            backend.allreduce([t])
+            fut = backend.end_coalescing().get_future()
+            with torch.cuda.stream(side):
+                fut.wait()
+                got = out.clone()
+            torch.cuda.synchronize()
+            self.assertEqual(got, expected)
+            self.assertEqual(t, sum(value(d) for d in self.donor))
+
 
 @unittest.skipIf(not TEST_MULTIGPU, "NCCL test requires 2+ GPUs")
 class TestHybridFakeCallerDevice(_HybridNCCLSetup, MultiProcContinuousTest):
@@ -208,6 +259,19 @@ class TestHybridFakeCallerDevice(_HybridNCCLSetup, MultiProcContinuousTest):
     def _init_pg(cls, rank, world_size, rdvz_file):
         os.environ["LOCAL_RANK"] = str(rank)
         super()._init_pg(rank, world_size, rdvz_file, device_index=1 - rank)
+
+    @requires_nccl()
+    @skip_if_lt_x_gpu(2)
+    def test_barrier_as_first_op_uses_caller_device(self):
+        # dist.barrier passes "cuda" without an index, from which legacy NCCL
+        # would guess the LOCAL_RANK device.
+        group = dist.new_group(list(range(self.virtual_world)))
+        dist.barrier(group=group)
+        self.assertFalse(torch._C._cuda_hasPrimaryContext(self.rank))
+        device = torch.device("cuda", 1 - self.rank)
+        t = value(dist.get_rank(), device=device)
+        dist.all_reduce(t, group=group)
+        self.assertEqual(t, sum(value(d, device=device) for d in self.donor))
 
     @requires_nccl()
     @skip_if_lt_x_gpu(2)

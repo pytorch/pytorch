@@ -214,11 +214,33 @@ class TestHybridFakeTopology(TestCase):
         self.assertEqual(child.options.real_ranks, [0, 2, 5])
         self.assertEqual(child._real, [0, 2])
 
+    def test_split_inherits_donor_policy(self):
+        pg = make_backend(0, list(range(W)), [0, 2, 5], policy="first")
+        opts = HybridFakeProcessGroup.Options()
+        opts.group_name = "child"
+        child = pg.split(dist.HashStore(), [0, 1, 2, 3], opts)
+        self.assertIsNone(opts.donor_policy)
+        self.assertEqual(child.options.donor_policy, "first")
+        self.assertEqual(child._donor, [0, 0, 2, 0])
+
     def test_unbound_device_creates_no_inner(self):
         pg = make_backend(0, list(range(4)), [0, 2], device_types=("cuda",))
+        t = value(0)
         with self.assertRaisesRegex(RuntimeError, r"bound to \['cuda'\], not cpu"):
-            pg.allreduce([value(0)])
+            pg.allreduce([t])
+        opts = dist.ReduceOptions()
+        opts.rootRank = 0
+        with self.assertRaisesRegex(RuntimeError, r"bound to \['cuda'\], not cpu"):
+            pg.reduce([t], opts)
+        # Rank 0 stands for two ranks; its tensor must not be left scaled.
+        self.assertEqual(t, value(0))
         self.assertEqual(pg._inners, {})
+
+    def test_errors_name_the_group(self):
+        pg = make_backend(0, list(range(W)), [0])
+        t = torch.zeros(2)
+        with self.assertRaisesRegex(RuntimeError, "^HybridFakeProcessGroup::alltoall"):
+            pg.alltoall([t] * (W - 1), [t] * W)
 
     def test_inner_without_work(self):
         # A blocking collective on NCCL returns no work; the post-step must
@@ -385,6 +407,12 @@ class TestHybridFakeSingleRealParity(TestCase):
 
         inp = torch.arange(24.0).reshape(12, 2)
         self._check(a2a([], []), torch.zeros(12, 2), inp)
+        # Real backends exchange channels_last rows in storage order.
+        nchw = torch.arange(12 * 3 * 2 * 2.0).reshape(12, 3, 2, 2)
+        nhwc = nchw.contiguous(memory_format=torch.channels_last)
+        self._check(a2a([], []), torch.zeros(12, 3, 2, 2), nhwc)
+        self._check(a2a([], []), torch.zeros_like(nhwc), nchw)
+        self._check(a2a([1, 2, 3, 1, 2, 3], [2] * W), torch.zeros(12, 3, 2, 2), nhwc)
         self._check(
             a2a([1, 2, 3, 1, 2, 3], [2, 2, 2, 2, 2, 2]), torch.zeros(12, 2), inp
         )
@@ -457,6 +485,46 @@ class TestHybridFakeSingleRealInit(TestCase):
         torch.multiprocessing.spawn(
             launch_worker, args=(real_ranks, free_port()), nprocs=len(real_ranks)
         )
+
+    def test_subgroup_options_inherit_unset_fields(self):
+        init_hybrid_fake_process_group(
+            W,
+            [0],
+            device_types=("cpu",),
+            rank=0,
+            store=dist.HashStore(),
+            donor_policy="first",
+        )
+        partial = HybridFakeProcessGroup.Options()
+        partial.real_ranks = [0]
+        for opts in (HybridFakeProcessGroup.Options(), partial):
+            group = dist.new_group([0, 1, 2], pg_options=opts)
+            backend = dist.get_backend_impl(group, torch.device("cpu"))
+            self.assertEqual(backend.options.real_ranks, [0])
+            self.assertEqual(backend.options.donor_policy, "first")
+            self.assertEqual(backend.options.device_types, ("cpu",))
+            self.assertIsNone(opts.donor_policy)
+        with self.assertRaisesRegex(TypeError, "got Options"):
+            dist.new_group([0, 1, 2], pg_options=FakeProcessGroup.Options())
+
+    def test_init_errors(self):
+        with mock.patch.dict(os.environ):
+            for name in ("RANK", "WORLD_SIZE", "MASTER_ADDR", "MASTER_PORT"):
+                os.environ.pop(name, None)
+            with self.assertRaisesRegex(ValueError, "variable RANK is not set"):
+                init_hybrid_fake_process_group(W, [0], device_types=("cpu",))
+            with self.assertRaisesRegex(ValueError, "variable MASTER_ADDR is not set"):
+                init_hybrid_fake_process_group(W, [0], device_types=("cpu",), rank=0)
+        with self.assertRaisesRegex(ValueError, "donor_policy must be one of"):
+            init_hybrid_fake_process_group(
+                W, [0], device_types=("cpu",), rank=0, donor_policy="last"
+            )
+        with mock.patch.dict(os.environ, {"TORCH_DIST_INIT_BARRIER": "1"}):
+            with self.assertRaisesRegex(ValueError, "TORCH_DIST_INIT_BARRIER"):
+                init_hybrid_fake_process_group(
+                    W, [0], device_types=("cpu",), rank=0, store=dist.HashStore()
+                )
+        self.assertFalse(dist.is_initialized())
 
     def test_options_required(self):
         with self.assertRaisesRegex(
@@ -726,10 +794,19 @@ class TestHybridFakeThreeReal(_HybridCollectiveTests, MultiProcContinuousTest):
         self.assertEqual(rs[0], expected)
         self.assertEqual(rs[1], expected * 3)
 
+    def test_coalesced_work_future_value(self):
+        out = torch.zeros(4 * W, dtype=torch.float64)
+        cpu = torch.device("cpu")
+        with dist._coalescing_manager(device=cpu, async_ops=True) as cm:
+            dist.all_gather_into_tensor(out, value(self.me))
+        expected = [torch.cat(self.modeled(value))]
+        self.assertEqual(cm.works[0].get_future().wait(), expected)
+
     def test_large_row_copies(self):
         with mock.patch.object(hybrid_fake_module, "_COPY_ROW_BYTES", 0):
             self.test_coalesced_gathers_and_reduce_scatters()
             self.test_reduce_scatter()
+            self.test_all_gather()
 
     def test_recv_any_source(self):
         first, last = self.real_ranks[0], self.real_ranks[-1]
