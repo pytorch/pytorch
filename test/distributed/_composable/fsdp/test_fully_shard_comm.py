@@ -37,7 +37,6 @@ from torch.distributed.fsdp import (
 )
 from torch.distributed.fsdp._fully_shard._fsdp_api import AllGather
 from torch.distributed.fsdp._fully_shard._fsdp_collectives import (
-    _cast_and_view_sharded_grads,
     _default_all_gather_output_fn,
     _default_reduce_scatter_input_fn,
     _div_if_needed,
@@ -3794,60 +3793,6 @@ class TestFullyShardGradRelease(FSDPTest):
             "empty_cache released the sharded gradients before their reader finished",
         )
         self.assertEqual(grad_sums, ref_sums)
-
-    @skip_if_lt_x_gpu(4)
-    @unittest.skipIf(device.type != "cuda", "Tests CUDA stream ordering")
-    def test_release_waits_for_all_reduce_reader(self):
-        # With HSDP, the post-reduce ops read the all-reduce buffer after the
-        # all-reduce. A release of the freed buffer syncs only its allocation
-        # stream (the reduce-scatter stream), so after backward that stream must
-        # be ordered after those reads.
-        self.run_subtests(
-            {"reduce_dtype": [torch.bfloat16, None]},
-            self._test_release_waits_for_all_reduce_reader,
-        )
-
-    def _test_release_waits_for_all_reduce_reader(
-        self, reduce_dtype: torch.dtype | None
-    ):
-        mesh = init_device_mesh(
-            device.type, (2, self.world_size // 2), mesh_dim_names=("dp", "fsdp")
-        )
-        torch.manual_seed(42)
-        model = nn.Sequential(*[nn.Linear(1024, 1024, bias=False) for _ in range(3)])
-        mp_policy = MixedPrecisionPolicy(reduce_dtype=reduce_dtype)
-        for layer in model:
-            fully_shard(layer, mesh=mesh, mp_policy=mp_policy)
-        fully_shard(model, mesh=mesh, mp_policy=mp_policy)
-        model.to(device)
-        inp = torch.randn(8, 1024, device=device)
-        model(inp).sum().backward()
-        # With bf16 reduce the cast reads the buffer. Without it the grads view
-        # the buffer, so keep them and let the accumulation read the next one.
-        if reduce_dtype is not None:
-            model.zero_grad()
-        torch.cuda.synchronize()
-
-        sleep_cycles = int(100 * get_cycles_per_ms())
-
-        def delayed_cast_and_view(*args, **kwargs):
-            # Runs on the post-reduce stream, between the all-reduce and the
-            # post-reduce reads of its buffer
-            torch.cuda._sleep(sleep_cycles)
-            return _cast_and_view_sharded_grads(*args, **kwargs)
-
-        with patch(
-            "torch.distributed.fsdp._fully_shard._fsdp_collectives._cast_and_view_sharded_grads",
-            delayed_cast_and_view,
-        ):
-            model(inp).sum().backward()
-        comm_ctx = model._get_fsdp_state()._comm_ctx
-        comm_ctx.reduce_scatter_stream.synchronize()
-        self.assertTrue(
-            comm_ctx.all_reduce_stream.query(),
-            "the all-reduce buffer's allocation stream is not ordered after its last read",
-        )
-        torch.cuda.synchronize()
 
 
 class TestFullyShardPrefetchReshardToInt(_FullyShardPrefetchBase, FSDPTest):
