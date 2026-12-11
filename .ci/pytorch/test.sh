@@ -725,7 +725,8 @@ test_python_smoke_b200() {
 }
 
 test_distributed_rdma() {
-  # Single-node, multi-NIC RDMA tests for torch.distributed._transport (NIXL, Mooncake).
+  # Single-node, multi-NIC RDMA tests for torch.distributed._ibverbs and
+  # torch.distributed._transport (NIXL, Mooncake).
   # Wheels are per CUDA major; follow the built torch so a CUDA bump fails loudly.
   local cuda_major gpu_count
   cuda_major=$(cd test && python -c "import torch; print(torch.version.cuda.split('.')[0])")
@@ -757,7 +758,7 @@ test_distributed_rdma() {
   TORCH_TEST_RDMA_DEVICES=$(IFS=,; echo "${rdma_devices[*]}")
   export TORCH_TEST_RDMA_DEVICES
 
-  # CUDA jobs exclude GENERIC test classes, which include the Mooncake tests.
+  # CUDA jobs exclude GENERIC test classes, which include the Mooncake and ibverbs tests.
   local run_test=(env PYTORCH_TEST_EXCLUDE_HW_CLASSIFICATION= python test/run_test.py)
 
   # Default UCX picks shared memory/cuda_ipc for same-host peers; UCX_TLS=rc forces RDMA.
@@ -771,6 +772,18 @@ test_distributed_rdma() {
   # MC_FORCE_HCA=1 fails instead of silently falling back to NVLink without an HCA.
   time env RUN_MOONCAKE_INTEGRATION=1 MC_FORCE_HCA=1 "${run_test[@]}" \
     --include distributed/test_transport_mooncake --verbose --upload-artifacts-while-running
+
+  # Fail loudly if runtime ibverbs/mlx5 deps are missing instead of skipping tests.
+  (cd test && python -c "
+from cuda.bindings import driver
+from torch.distributed import _ibverbs as ibverbs
+from torch.distributed._ibverbs import mlx5
+assert ibverbs.is_available(), ibverbs.unavailable_reason()
+assert ibverbs.has_dmabuf(), 'libibverbs lacks ibv_reg_dmabuf_mr'
+assert mlx5.is_available(), mlx5.unavailable_reason()
+")
+  time "${run_test[@]}" \
+    --include distributed/test_ibverbs --verbose --upload-artifacts-while-running
 
   assert_git_not_dirty
 }
