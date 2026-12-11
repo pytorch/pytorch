@@ -251,7 +251,15 @@ class TestPmSamplingWindowSizingCUDA(TestCase):
     def test_metric_union_reconfigure(self):
         # Adding/removing a consumer with a distinct metric changes the union and rebuilds the
         # session (a live in-place reconfigure segfaults); sampling must survive each grow/shrink.
-        m0, m1 = [_TEST_METRICS[0]], [_TEST_METRICS[1]]
+        # Some chips omit the DRAM throughput metric from their PM sampling catalog.
+        candidates = (*_TEST_METRICS[:2], "sm__cycles_elapsed.avg")
+        supported = supported_metrics()
+        metrics = [
+            name for name in candidates if name.split(".", 1)[0] in supported
+        ]
+        if len(metrics) < 2:
+            self.skipTest("requires two supported PM sampling metrics")
+        m0, m1 = [metrics[0]], [metrics[1]]
         sampler = PmSampler(torch.cuda.current_device())
         a = sampler.add_consumer(m0)
         self.addCleanup(a.detach)
