@@ -117,6 +117,8 @@ jobs:
 
       - name: Setup XPU
         uses: ./.github/actions/setup-xpu
+        env:
+          TEST_CONFIG: ${{ matrix.config }}
 
       - name: Calculate docker image
         id: calculate-docker-image
