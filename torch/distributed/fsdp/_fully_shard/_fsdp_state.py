@@ -3,9 +3,9 @@
 import functools
 import logging
 import warnings
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import replace
-from typing import Any, Generic, TYPE_CHECKING, TypeVar
+from typing import Any, cast, Generic, TYPE_CHECKING, TypeVar
 
 import torch
 import torch.nn as nn
@@ -19,6 +19,7 @@ from torch.distributed._composable_state import (
 )
 from torch.distributed.device_mesh import _get_device_handle
 from torch.distributed.fsdp._common_utils import collect_grad_tensors
+from torch.distributed.tensor import DTensor
 from torch.distributed.utils import _apply_to_tensors, _to_kwargs
 
 from ._fsdp_api import MixedPrecisionPolicy
@@ -68,6 +69,57 @@ class FSDPStateContext(Generic[_StateType]):
         # Optional user-provided event recorded after optimizer for the
         # all-gather streams to wait on in the root pre-forward
         self.post_optim_event: torch.Event | None = None
+        # Whether a reduction used reduce_buffers_in_current_stream, so that a
+        # sharded gradient may be on the current stream. It stays set after the
+        # option is unset. See Note [Reduce buffers on the current stream].
+        self.grads_maybe_on_current_stream: bool = False
+        # Whether a parameter has a post-accumulate-grad hook, checked at the
+        # first reduction of each backward; None before the check. Only read
+        # when grads_maybe_on_current_stream is set.
+        self.has_post_accumulate_grad_hooks: bool | None = None
+        # Parameters of the root module that FSDP does not manage, e.g. those
+        # in ignored_params
+        self.non_fsdp_params: list[nn.Parameter] = []
+        # Gradients that reduce_buffers_in_current_stream allocated on
+        # held_grads_stream, held while hooks may free them
+        self.held_grads: list[torch.Tensor] = []
+        self.held_grads_stream: torch.Stream | None = None
+
+    def check_post_accumulate_grad_hooks(self, current_stream: torch.Stream) -> None:
+        """If a parameter of the root module has a post-accumulate-grad hook,
+        holds the sharded gradients that reduce_buffers_in_current_stream
+        allocated. A hook can free any of them while FSDP's streams still read
+        or add into them."""
+        fsdp_params = [
+            fsdp_param
+            for state in self.all_states
+            for group in state._fsdp_param_groups
+            for fsdp_param in group.fsdp_params
+        ]
+        self.has_post_accumulate_grad_hooks = any(
+            fsdp_param.sharded_param._post_accumulate_grad_hooks
+            for fsdp_param in fsdp_params
+        ) or any(param._post_accumulate_grad_hooks for param in self.non_fsdp_params)
+        if self.has_post_accumulate_grad_hooks:
+            self.held_grads.extend(
+                cast(DTensor, fsdp_param.sharded_param.grad)._local_tensor
+                for fsdp_param in fsdp_params
+                if fsdp_param.sharded_grad_on_current_stream
+                and fsdp_param.sharded_param.grad is not None
+            )
+            self.held_grads_stream = current_stream
+
+    def release_held_grads(
+        self, current_stream: torch.Stream, post_reduce_events: Iterable[torch.Event]
+    ) -> None:
+        """Releases the held gradients. The current stream must have waited on
+        the last post-reduce events."""
+        stream = self.held_grads_stream
+        if stream is not None and stream != current_stream:
+            for event in post_reduce_events:
+                stream.wait_event(event)
+        self.held_grads.clear()
+        self.held_grads_stream = None
 
 
 class FSDPState(_State):
@@ -235,6 +287,15 @@ class FSDPState(_State):
         self._init_fqns()
         self._init_shared_state()
         self._validate_no_duplicate_params()
+        fsdp_params = {
+            fsdp_param.sharded_param
+            for state in self._state_ctx.all_states
+            for fsdp_param_group in state._fsdp_param_groups
+            for fsdp_param in fsdp_param_group.fsdp_params
+        }
+        self._state_ctx.non_fsdp_params = [
+            param for param in root_module.parameters() if param not in fsdp_params
+        ]
         # Run parameter group lazy inits after initializing FQNs for improved
         # error messages
         for state in self._state_ctx.all_states:
@@ -264,6 +325,7 @@ class FSDPState(_State):
             num_groups = len(state._fsdp_param_groups)
             for i, fsdp_param_group in enumerate(state._fsdp_param_groups):
                 fsdp_param_group.comm_ctx = self._comm_ctx
+                fsdp_param_group._state_ctx = self._state_ctx
                 fsdp_param_group._param_group_index = i
                 fsdp_param_group._num_param_groups = num_groups
         # The reduce-scatter input-buffer cap governs the single shared
@@ -465,23 +527,6 @@ class FSDPState(_State):
                 # until backward. Release it at every non-finalized boundary so
                 # gradient accumulation does not retain the buffer.
                 self._comm_ctx.release_all_gather_state_on_current_stream()
-                if not manual_finalization:
-                    # With reduce_buffers_in_current_stream, a state also holds
-                    # temporaries such as the reduce output. Release it here so
-                    # the next forward does not keep them. Manual finalization
-                    # releases the states in finalize_backward.
-                    states = self._comm_ctx.reduce_scatter_states
-                    for rs_state in states:
-                        if (
-                            rs_state.param_group.reduce_buffers_in_current_stream
-                            and rs_state.event is not None
-                        ):
-                            rs_state.allocation_stream.wait_event(rs_state.event)
-                    states[:] = [
-                        rs_state
-                        for rs_state in states
-                        if not rs_state.param_group.reduce_buffers_in_current_stream
-                    ]
             self._state_ctx.post_backward_final_callback_queued = False
 
     def finalize_backward(self, *, wait_for_gradient_reduction: bool = True) -> None:
@@ -573,6 +618,10 @@ class FSDPState(_State):
         current_stream = self._device_handle.current_stream()
         for event in self._comm_ctx._last_post_reduce_events.values():
             current_stream.wait_event(event)
+        if self._state_ctx.held_grads:
+            self._state_ctx.release_held_grads(
+                current_stream, self._comm_ctx._last_post_reduce_events.values()
+            )
         self._comm_ctx._last_post_reduce_events.clear()
         for state in self._state_ctx.all_states:
             for fsdp_param_group in state._fsdp_param_groups:
@@ -649,6 +698,7 @@ class FSDPState(_State):
                 self._state_ctx.manual_backward_finalization
             )
         self._state_ctx.post_backward_final_callback_queued = True
+        self._state_ctx.has_post_accumulate_grad_hooks = None
         # TODO: To support modifying the sharded parameters between forward and
         # backward, make the all-gather copy-in and all-gather streams
         # wait_stream(current_stream) here, as _root_pre_forward does. This runs
@@ -684,6 +734,10 @@ class FSDPState(_State):
         self._comm_ctx.reduce_scatter_states.clear()
         for event in self._comm_ctx._last_post_reduce_events.values():
             current_stream.wait_event(event)
+        if self._state_ctx.held_grads:
+            self._state_ctx.release_held_grads(
+                current_stream, self._comm_ctx._last_post_reduce_events.values()
+            )
         self._comm_ctx._last_post_reduce_events.clear()
         self._comm_ctx.clear_post_forward_order()
         for state in self._state_ctx.all_states:
