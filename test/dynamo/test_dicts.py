@@ -295,8 +295,10 @@ class DictTests(torch._dynamo.test_case.TestCase):
         compiled = torch.compile(fn, backend=counter, fullgraph=True)
         x = torch.ones(1)
         for _ in range(2):
-            self.assertEqual(compiled(x, mapping), (x + 1, dict.__repr__(mapping)))
-            self.assertEqual(mapping["a"], 3 if update else 1)
+            value = 3 if update else 1
+            self.assertEqual(compiled(x, mapping), (x + 1, repr({"a": value, "b": 2})))
+            self.assertEqual(list(dict.keys(mapping)), ["a", "b"])
+            self.assertEqual(mapping["a"], value)
             mapping.move_to_end(next(iter(mapping)))
         self.assertEqual(counter.frame_count, 1)
 
@@ -1379,6 +1381,36 @@ class DictTests(torch._dynamo.test_case.TestCase):
             x, keys = torch.ones(1), Frozen((1, 2))
             self.assertEqual(compiled(x, keys), fn(x, keys))
         self.assertEqual(counter.frame_count, 1)
+
+    @parametrize("make_key", [torch.Tensor, torch.nn.Parameter])
+    def test_ordered_dict_lookup_tensor_identity_key(self, make_key):
+        def fn(x, d, key):
+            return x + (key in d), x + d.get(key, 0), x + d[key]
+
+        x, key = torch.ones(1), make_key(torch.ones(1))
+        mapping = collections.OrderedDict([(key, 3)])
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(x, mapping, key), fn(x, mapping, key))
+
+    def test_ordered_dict_key_iteration_reuses_immutable_keys(self):
+        Point = collections.namedtuple("Point", "x y")
+
+        def fn(x, mapping):
+            return x + len(tuple(mapping))
+
+        x = torch.ones(1)
+        for make_key in (
+            lambda: torch.device("cpu"),
+            lambda: torch.Size([1, 2]),
+            lambda: Point(1, 2),
+        ):
+            torch._dynamo.reset()
+            counter = torch._dynamo.testing.CompileCounter()
+            run = torch.compile(fn, backend=counter, fullgraph=True)
+            for _ in range(3):
+                d = collections.OrderedDict([(make_key(), 1)])
+                self.assertEqual(run(x, d), fn(x, d))
+            self.assertEqual(counter.frame_count, 1)
 
     def test_ordered_dict_values_reuse_record_keys(self):
         Point = namedtuple("Point", "x y")

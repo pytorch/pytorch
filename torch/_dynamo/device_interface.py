@@ -772,7 +772,7 @@ class XpuInterface(DeviceInterface):
     @classmethod
     def get_multi_processor_count(cls, device: torch.types.Device = None) -> int:
         props = cls.get_device_properties(device)
-        return getattr(props, "multi_processor_count", None) or props.gpu_subslice_count
+        return getattr(props, "multi_processor_count", None) or props.xe_core_count
 
     @staticmethod
     def get_compute_capability(device: torch.types.Device = None) -> Any:

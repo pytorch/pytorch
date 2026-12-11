@@ -1002,11 +1002,15 @@ def _safe_ordered_dict_key(key: object, *, allow_mutable_identity: bool = True) 
         )
     ):
         return True
-    return kind is torch.Tensor or (
-        allow_mutable_identity
-        and type(kind) is type
-        and next(iter_mro_static_attrs(kind, "__hash__"), None) is object.__hash__
-        and next(iter_mro_static_attrs(kind, "__eq__"), None) is object.__eq__
+    return (
+        kind is torch.Tensor
+        or kind is torch.nn.Parameter
+        or (
+            allow_mutable_identity
+            and type(kind) is type
+            and next(iter_mro_static_attrs(kind, "__hash__"), None) is object.__hash__
+            and next(iter_mro_static_attrs(kind, "__eq__"), None) is object.__eq__
+        )
     )
 
 
@@ -1023,6 +1027,18 @@ def _dict_items_and_order(
     }
     if not sensitive_keys:
         return snapshot, reordered, {}
+    if any(
+        id(key) in sensitive_keys and issubclass(type(key), torch.Tensor)
+        for _, key, _ in snapshot
+    ):
+        unimplemented(
+            gb_type="OrderedDict input with a custom tensor key",
+            context="OrderedDict input snapshot",
+            explanation="Dynamo cannot replay the stored hash of this tensor subclass.",
+            hints=[*graph_break_hints.SUPPORTABLE],
+            skip_frame=True,
+            apply_to_code=False,
+        )
     if reordered:
         # Leave the entire frame eager before any keys are wrapped or hashed.
         unimplemented(
