@@ -337,9 +337,10 @@ def _record_grad_output_stream_default(
     device_index: int,
     device_type: int,
 ) -> None:
-    # No-op default. Where free is host-side bookkeeping (e.g. CUDA) the block
-    # stays mapped, so no read-before-free edge is needed. A backend whose free
-    # releases device memory registers its own impl. See foreach_reduce.
+    # No-op default. A backend whose free is a device op that needs a
+    # read-before-free edge registers its own impl. On CUDA, where a free block
+    # can also be released (unmapped), FSDPParamGroup orders the free of
+    # handed-over gradients behind the freeing stream instead (_guard_grad_frees).
     return
 
 
