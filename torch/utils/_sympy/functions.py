@@ -335,9 +335,10 @@ class FloorDiv(sympy.Function):
         try:
             gcd = simple_floordiv_gcd(base, divisor)
             if not equal_valued(gcd, 1):
+                c, f = sympy.S(gcd).primitive()
                 return FloorDiv(
-                    sympy.Add(*[t / gcd for t in sympy.Add.make_args(base)]),
-                    sympy.Add(*[t / gcd for t in sympy.Add.make_args(divisor)]),
+                    sympy.Add(*[t / c / f for t in sympy.Add.make_args(base)]),
+                    divisor / c / f,
                 )
             if isinstance(divisor, sympy.Add):
                 gcd = safe_gcd(base, divisor)
@@ -381,6 +382,14 @@ class ModularIndexing(sympy.Function):
 
         try:
             if divisor != 1:
+                gcd = simple_floordiv_gcd(base, divisor)
+                if gcd != 1:
+                    c, f = sympy.S(gcd).primitive()
+                    return ModularIndexing(
+                        sympy.Add(*[t / c / f for t in sympy.Add.make_args(base)]),
+                        divisor / c / f,
+                        modulus,
+                    )
                 gcd = safe_gcd(base, divisor)
                 if gcd != 1:
                     return ModularIndexing(

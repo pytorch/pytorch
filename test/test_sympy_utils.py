@@ -1145,26 +1145,49 @@ class TestSympySolve(TestCase):
         # negative tests
         self.assertEqual(simple_floordiv_gcd(x * y + x + y + 1, x + 1), 1)
 
+
+class TestSympyFunctions(TestCase):
     def test_floordiv_gcd_cancellation(self):
         x, y, z = sympy.symbols("x y z", integer=True, positive=True)
         self.assertEqual(FloorDiv(6 * x * y + 3 * x, 9 * x), FloorDiv(2 * y + 1, 3))
         self.assertEqual(FloorDiv(12 * x * y * z, 8 * y * z), FloorDiv(3 * x, 2))
+        self.assertEqual(FloorDiv(x * (y + 1), y + 1), x)
+        self.assertEqual(FloorDiv(2 * x * (y + 1), 2 * y + 2), x)
+        self.assertEqual(FloorDiv(x * (y + 1) + z * (y + 1), y + 1), x + z)
         self.assertEqual(FloorDiv(x * y + x + y + 1, x + 1), y + 1)
         self.assertEqual(FloorDiv(x**2 + 2 * x + 1, x + 1), x + 1)
 
-    def test_floordiv_gcd_nested_sizes(self):
+    def test_modular_indexing_gcd_cancellation(self):
+        x, y, z = sympy.symbols("x y z", integer=True, positive=True)
+        expr = ModularIndexing(2 * z * (x + 1) * (y + 1), 2 * z, 7)
+        self.assertEqual(expr.args, ((x + 1) * (y + 1), 1, 7))
+        expr = ModularIndexing(4 * x * (y + 1), 2 * y + 2, 5)
+        self.assertEqual(expr.args, (2 * x, 1, 5))
+        expr = ModularIndexing(x * y + x + y + 1, x + 1, 7)
+        self.assertEqual(expr.args, (y + 1, 1, 7))
+
+    def test_floordiv_gcd_nested_sizes_skips_simplify(self):
         s, b = sympy.symbols("s b", integer=True, positive=True)
-        h = FloorDiv(s, 4)
-        sizes = []
-        for _ in range(4):
-            p = h + PythonMod(7 - PythonMod(h, 7), 7)
-            sizes.append(p)
-            h = FloorDiv(p + 1, 2)
-        p0, p3 = sizes[0], sizes[-1]
-        self.assertEqual(FloorDiv(96 * b * p3 * p3, 96 * p0), FloorDiv(b * p3**2, p0))
 
+        def fail_simplify(expr, *args, **kwargs):
+            raise AssertionError(f"unexpected sympy.simplify({expr})")
 
-class TestSympyFunctions(TestCase):
+        original_simplify = sympy.simplify
+        try:
+            sympy.simplify = fail_simplify
+            sympy.core.cache.clear_cache()
+            h = FloorDiv(s, 4)
+            sizes = []
+            for _ in range(4):
+                p = h + PythonMod(7 - PythonMod(h, 7), 7)
+                sizes.append(p)
+                h = FloorDiv(p + 1, 2)
+            p0, p3 = sizes[0], sizes[-1]
+            expr = FloorDiv(96 * b * p3 * p3, 96 * p0)
+        finally:
+            sympy.simplify = original_simplify
+        self.assertEqual(expr.args, (b * p3**2, p0))
+
     def test_rounding_to_int_safely_canonicalizes_pytorch_integer_functions(self):
         x, y = sympy.symbols("x y")
         integer_exprs = (
