@@ -940,6 +940,7 @@ class ConstDictValueSource(ChainedSource):
 @dataclass_with_cached_hash(frozen=True)
 class NonSerializableSetGetItemSource(ChainedSource):
     index: int
+    from_set_storage: bool = True
 
     def __post_init__(self) -> None:
         from .variables import ConstantVariable
@@ -1176,6 +1177,28 @@ class ListGetItemSource(GetItemSource):
 
 
 @dataclass_with_cached_hash(frozen=True)
+class TupleStorageItemSource(ChainedSource):
+    """Read tuple storage even when a namedtuple subclass overrides its accessors."""
+
+    index: int
+
+    def reconstruct(self, codegen: "PyCodegen") -> None:
+        codegen.add_push_null(
+            lambda: codegen.load_import_from(utils.__name__, "tuple_getitem")
+        )
+        codegen(self.base)
+        codegen.append_output(codegen.create_load_const(self.index))
+        codegen.extend_output(create_call_function(2, False))
+
+    @functools.cached_property
+    def _name_template(self) -> str:
+        return f"tuple.__getitem__({{0}}, {self.index})"
+
+    def reconstruct_pycode(self, codegen: "PyCodegen") -> str:
+        return self._name_template.format(self.base.reconstruct_pycode(codegen))
+
+
+@dataclass_with_cached_hash(frozen=True)
 class TupleIteratorGetItemSource(GetItemSource):
     def reconstruct(self, codegen: "PyCodegen") -> None:
         codegen.add_push_null(
@@ -1377,6 +1400,40 @@ class ConstantSource(Source):
 
     def make_guard(self, fn: Any) -> Any:
         raise NotImplementedError
+
+
+@dataclass_with_cached_hash(frozen=True)
+class FrozenDictItemsSource(ChainedSource):
+    @property
+    def _name_template(self) -> str:
+        return "___frozendict_items({0})"
+
+    def reconstruct(self, codegen: "PyCodegen") -> None:
+        codegen.add_push_null(
+            lambda: codegen.load_import_from(utils.__name__, "frozendict_items")
+        )
+        codegen(self.base)
+        codegen.extend_output(create_call_function(1, False))
+
+    def get_value(
+        self,
+        globals: dict[str, Any],
+        locals: dict[str, Any],
+        cache: dict[Source, Any],
+        *,
+        on_error: Callable[[Source, Any, Exception], None] | None = None,
+    ) -> Any:
+        if self in cache:
+            return cache[self]
+        base_value = self.base.get_value(globals, locals, cache, on_error=on_error)
+        try:
+            value = utils.frozendict_items(base_value)
+        except Exception as error:
+            if on_error is not None:
+                on_error(self, base_value, error)
+            raise
+        cache[self] = value
+        return value
 
 
 @dataclass_with_cached_hash(frozen=True)

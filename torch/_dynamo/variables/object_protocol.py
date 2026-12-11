@@ -60,6 +60,7 @@ from ..source import (
     DictGetItemSource,
     GenericAttrSource,
     GetItemSource,
+    GlobalSource,
     is_constant_source,
     is_from_skip_guard_source,
     ObjectHashSource,
@@ -97,7 +98,7 @@ if TYPE_CHECKING:
         ExceptionVals,
         InstructionTranslatorBase,
     )
-    from .dicts import ConstDictVariable
+    from .dicts import ConstDictVariable, FrozenDictVariable
     from .lists import SliceVariable
     from .sets import BaseSetVariable, SetVariable
 
@@ -220,7 +221,12 @@ def vt_identity_compare(
     # A bound method is materialized afresh by every attribute access, so it
     # behaves the same way: `obj.m is obj.m` is False in CPython. So is a device
     # read off a tensor: `x.device is x.device` is False there too.
-    from .dicts import ConstDictVariable, DictKeysVariable, MappingProxyVariable
+    from .dicts import (
+        ConstDictVariable,
+        DictKeysVariable,
+        FrozenDictVariable,
+        MappingProxyVariable,
+    )
     from .exception import ExceptionVariable, TracebackVariable
     from .functions import (
         _WrappedSkipFunctionMethodDescriptorCommonVariable,
@@ -245,6 +251,7 @@ def vt_identity_compare(
 
     trace_created_types = (
         ConstDictVariable,
+        FrozenDictVariable,
         ListVariable,
         SetVariable,
         FrozensetVariable,
@@ -314,6 +321,25 @@ def type_is_immutable(obj_type: type, /) -> bool:
         type.__dict__["__flags__"].__get__(obj_type, type(obj_type))
         & Py_TPFLAGS_IMMUTABLETYPE
     )
+
+
+def guarded_type_name(
+    tx: "InstructionTranslatorBase", cls: type, source: Source | None
+) -> str:
+    """Read the raw ``tp_name``, including a traced write to ``__name__``."""
+    effects = tx.output.side_effects
+    if cls in effects and effects.has_pending_mutation_of_attr(
+        effects[cls], "__name__"
+    ):
+        written = effects.load_attr(effects[cls], "__name__")
+        return str.__str__(written.guard_as_python_constant())
+    name = get_type_tp_name(cls)
+    if not type_is_immutable(cls):
+        if source is None or is_constant_source(source):
+            source = GlobalSource(tx.output.install_global_by_id("type", cls))
+        guard = partial(GuardBuilder.TYPE_NAME_MATCH, name=name)
+        install_guard(source.make_guard(guard))
+    return name
 
 
 def type_disallows_instantiation(obj_type: type) -> bool:
@@ -538,6 +564,27 @@ def pydict_check(obj: VariableTracker) -> TypeIs["ConstDictVariable"]:
 
 def pydict_checkexact(obj: VariableTracker) -> TypeIs["ConstDictVariable"]:
     return obj.python_type() is dict
+
+
+# Mirror the frozen/any-dict Check and CheckExact macros in Include/cpython/dictobject.h.
+def pyfrozendict_check(obj: VariableTracker) -> TypeIs["FrozenDictVariable"]:
+    return torch._has_frozendict and issubclass(obj.python_type(), torch._frozendict)
+
+
+def pyfrozendict_checkexact(obj: VariableTracker) -> TypeIs["FrozenDictVariable"]:
+    return torch._has_frozendict and obj.python_type() is torch._frozendict
+
+
+def pyanydict_check(
+    obj: VariableTracker,
+) -> TypeIs["ConstDictVariable | FrozenDictVariable"]:
+    return pydict_check(obj) or pyfrozendict_check(obj)
+
+
+def pyanydict_checkexact(
+    obj: VariableTracker,
+) -> TypeIs["ConstDictVariable | FrozenDictVariable"]:
+    return pydict_checkexact(obj) or pyfrozendict_checkexact(obj)
 
 
 # Mirror PyODict_CheckExact in Include/cpython/odictobject.h.

@@ -252,7 +252,9 @@ class ConstantVariable(VariableTracker):
             slice_args_vars: list[VariableTracker] = [
                 ConstantVariable.create(arg) for arg in slice_args
             ]
-            return variables.SliceVariable(slice_args_vars, **kwargs)
+            return variables.SliceVariable(
+                slice_args_vars, original_value=value, **kwargs
+            )
         elif isinstance(value, (list, tuple)):
             items = []
             for i, x in enumerate(value):

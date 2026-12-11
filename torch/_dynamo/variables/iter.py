@@ -20,7 +20,7 @@ import inspect
 import itertools
 import operator
 import sys
-from collections.abc import Iterator
+from collections.abc import Iterator, Reversible
 from typing import Any, cast, TYPE_CHECKING
 
 from .. import config, graph_break_hints, polyfills, variables
@@ -951,6 +951,15 @@ class FilterVariable(IteratorVariable):
         codegen.extend_output(create_call_function(2, False))
 
 
+def _frozendict_view_iterator(
+    view: Reversible[Any], reverse: bool, position: int
+) -> Iterator[Any]:
+    iterator = reversed(view) if reverse else iter(view)
+    for _ in range(position):
+        next(iterator, None)
+    return iterator
+
+
 class DictViewIterator(IteratorVariable):
     """Base class for dict view iterators (keys, values, or items)."""
 
@@ -958,6 +967,7 @@ class DictViewIterator(IteratorVariable):
         "view_type",
         "reverse",
         "_initial_size",
+        "_frozen_position",
         *IteratorVariable._nonvar_fields,
     }
 
@@ -980,6 +990,12 @@ class DictViewIterator(IteratorVariable):
         self.owner = owner
         self._initial_size = initial_size
         self._iter = iterator
+        self._frozen_position = (
+            0
+            if isinstance(owner, variables.BaseDictViewVariable)
+            and isinstance(owner.dv_dict, variables.FrozenDictVariable)
+            else None
+        )
 
     @classmethod
     def create(
@@ -1114,6 +1130,15 @@ class DictViewIterator(IteratorVariable):
         from .sets import BaseSetVariable
 
         owner = self.owner
+        if self._frozen_position is not None:
+            codegen.add_push_null(
+                lambda: codegen.load_import_from(__name__, "_frozendict_view_iterator")
+            )
+            codegen(owner)
+            codegen.append_output(codegen.create_load_const(self.reverse))
+            codegen.append_output(codegen.create_load_const(self._frozen_position))
+            codegen.call_function(3, False)
+            return
         container = owner.dv_dict if isinstance(owner, BaseDictViewVariable) else owner
         if not isinstance(container, (ConstDictVariable, BaseSetVariable)):
             return super().reconstruct(codegen)
@@ -1166,8 +1191,12 @@ class DictViewIterator(IteratorVariable):
         # dictiter_iternextitem: https://github.com/python/cpython/blob/v3.13.3/Objects/dictobject.c#L5538-L5578
         # dictiter_iternextkey: https://github.com/python/cpython/blob/v3.13.3/Objects/dictobject.c#L5125-L5144
         # dictiter_iternextvalue: https://github.com/python/cpython/blob/v3.13.3/Objects/dictobject.c#L5248-L5267
-        # Reconstruct only fresh iterators, whose cursor is still at the beginning.
-        self.owner = None
+        if self._frozen_position is not None:
+            # Include an exhausted next() call, which releases the iterator's owner.
+            self._frozen_position += 1
+        else:
+            # Mutable containers can only reconstruct fresh iterators.
+            self.owner = None
         try:
             if self.linked_order:
                 with ordered_key_iteration("trace"):
@@ -1210,6 +1239,8 @@ class DictViewIterator(IteratorVariable):
     }
 
     def python_type(self) -> type:
+        if self.reverse:
+            return type(self._iter)
         if self.view_type == "keys":
             return type(iter({}))
         elif self.view_type == "values":
@@ -1235,8 +1266,8 @@ class DictReverseIterator(DictViewIterator):
         self, view: "variables.BaseDictViewVariable", *, modified: bool
     ) -> None:
         owner = view.dv_dict
-        if view.kv is None:
-            raise AssertionError("expected a dictionary view")
+        if view.kv is None or not isinstance(owner, variables.ConstDictVariable):
+            raise AssertionError("expected a mutable dictionary view")
         self.linked_order = view.is_ordered
         super().__init__(
             reversed(view.view_items),
@@ -1254,7 +1285,7 @@ class DictReverseIterator(DictViewIterator):
         self.invalidated = False
         if not self.linked_order:
             self.creation_keys = tuple(
-                id(key.vt) for key in dict.keys(owner.storage_items)
+                id(key.vt) for key in dict.keys(self.view.iteration_items)
             )
             self.can_rebuild_from_source = (
                 not owner.source
@@ -1263,7 +1294,7 @@ class DictReverseIterator(DictViewIterator):
             )
 
     def _check_storage_cursor(self, prior_deletions: int = 0) -> None:
-        owner = self.view.dv_dict
+        owner = cast("variables.ConstDictVariable", self.view.dv_dict)
         if (
             owner.source
             and owner.key_deletions != prior_deletions
@@ -1280,7 +1311,7 @@ class DictReverseIterator(DictViewIterator):
             )
 
     def tp_iternext_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        if not self.linked_order and self.view.dv_dict.item_count() == len(
+        if not self.linked_order and len(self.view.iteration_items) == len(
             self.creation_keys
         ):
             self._check_storage_cursor(self.initial_deletions)
@@ -1352,7 +1383,7 @@ class DictReverseIterator(DictViewIterator):
                 or (
                     (not owner.source or self.advanced_after_write)
                     and self.creation_keys
-                    != tuple(id(k.vt) for k in dict.keys(owner.storage_items))
+                    != tuple(id(k.vt) for k in dict.keys(self.view.iteration_items))
                 )
             ):
                 # The stack is restored before pending dictionary mutations are replayed.

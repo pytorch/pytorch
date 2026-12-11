@@ -78,8 +78,9 @@ from .object_protocol import (
     generic_getiter,
     mro_attr_source,
     mro_lookup,
+    pyanydict_checkexact,
     pyanyset_check,
-    pydict_checkexact,
+    pyfrozendict_checkexact,
     pyset_check,
     repr_guard,
 )
@@ -211,7 +212,7 @@ class BaseSetVariable(VariableTracker):
         *,
         bytecode_frozenset: frozenset[Any] | None = None,
         dict_seed_size: int = 0,
-        seed_mapping: "variables.ConstDictVariable | None" = None,
+        seed_mapping: "variables.ConstDictVariable | variables.FrozenDictVariable | None" = None,
         copy_source: "Source | None" = None,
         **kwargs: Any,
     ) -> None:
@@ -440,6 +441,8 @@ class BaseSetVariable(VariableTracker):
             # A bulk conversion reuses the stored hashes and pre-sizes the table.
             codegen(self.seed_mapping.source)
         else:
+            if isinstance(self.seed_mapping, variables.FrozenDictVariable):
+                self.seed_mapping.check_reconstruction()
             for key in known[: self.dict_seed_size]:
                 codegen(key.vt)
                 codegen.append_output(codegen.create_load_const(None))
@@ -712,7 +715,9 @@ class BaseSetVariable(VariableTracker):
                     "set result. Keep the key set and order stable."
                 ),
             )
-        if isinstance(other, (BaseSetVariable, ConstDictVariable)):
+        if isinstance(
+            other, (BaseSetVariable, ConstDictVariable)
+        ) or pyfrozendict_checkexact(other):
             keys = list(other.materialize_keys())
         else:
             keys = [HashableTracker(x) for x in unpack_iterable(tx, other)]
@@ -883,7 +888,7 @@ class BaseSetVariable(VariableTracker):
         # CPython copies self before removing a generic iterable or small operand.
         starts_with_copy = pyanyset_check(self) and (
             not args
-            or not (pyanyset_check(args[0]) or pydict_checkexact(args[0]))
+            or not (pyanyset_check(args[0]) or pyanydict_checkexact(args[0]))
             or (len(self.items) >> 2) > len(args[0].items)
         )
         if not starts_with_copy:
@@ -1303,14 +1308,14 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
             return None
         tx.output.side_effects.mutation(self)
         for other in args:
-            if isinstance(other, variables.ConstDictVariable) and not pydict_checkexact(
-                other
-            ):
+            if isinstance(
+                other, variables.ConstDictVariable
+            ) and not pyanydict_checkexact(other):
                 # CPython inserts keys from a dict subclass one at a time through its iterator.
                 for item in lazily_unpack(tx, other, allow_fast_path=False):
                     self._insert_key(self._hashable_key(item))
                 continue
-            if pyanyset_check(other) or pydict_checkexact(other):
+            if pyanyset_check(other) or pyanydict_checkexact(other):
                 if (
                     type(other) is FrozensetVariable
                     and other.bytecode_frozenset is not None
@@ -1320,13 +1325,15 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
                 ):
                     self.bytecode_frozenset = other.bytecode_frozenset
                 elif (
-                    pydict_checkexact(other)
+                    pyanydict_checkexact(other)
                     and self.source is None
                     and not self.original_items
                     and self.insertion_history == []
                 ):
                     self.dict_seed_size = len(other.items)
-                    if not tx.output.side_effects.is_modified(other):
+                    if pyfrozendict_checkexact(
+                        other
+                    ) or not tx.output.side_effects.is_modified(other):
                         self.seed_mapping = other
                 elif other is not self and other.items:
                     self.insertion_history = None
@@ -2016,12 +2023,7 @@ class FrozensetVariable(BaseSetVariable):  # noqa: RVT001
                         operands.append(snapshot)
                     native.append(raw)
                 else:
-                    from .dicts import ConstDictVariable
-
-                    if (
-                        isinstance(other, ConstDictVariable)
-                        and other.python_type() is dict
-                    ):
+                    if pyanydict_checkexact(other):
                         native.append(dict.fromkeys(members))
                         operands.append(
                             variables.ConstDictVariable(
@@ -2170,12 +2172,8 @@ class FrozensetVariable(BaseSetVariable):  # noqa: RVT001
             return
         codegen.add_push_null(lambda: codegen.load_import_from("builtins", "frozenset"))
         codegen.foreach([x.vt for x in self.set_items])
-        codegen.extend_output(
-            [
-                create_instruction("BUILD_LIST", arg=len(self.set_items)),
-                *create_call_function(1, False),
-            ]
-        )
+        codegen.append_output(create_instruction("BUILD_LIST", arg=len(self.set_items)))
+        codegen.extend_output(create_call_function(1, False))
 
     def copy(
         self,

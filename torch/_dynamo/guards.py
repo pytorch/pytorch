@@ -49,7 +49,11 @@ from weakref import ReferenceType
 import torch
 import torch.overrides
 import torch.utils._device
-from torch._C._dynamo import _lookup_member_descriptor, dict_has_unicode_key_table
+from torch._C._dynamo import (
+    _lookup_member_descriptor,
+    dict_has_unicode_key_table,
+    get_type_tp_name,
+)
 from torch._C._dynamo.eval_frame import _invalidate_cache_entry, code_framelocals_names
 from torch._C._dynamo.guards import (
     check_obj_id,
@@ -192,6 +196,7 @@ from .source import (
     DynamicScalarSource,
     FlattenScriptObjectSource,
     FloatTensorSource,
+    FrozenDictItemsSource,
     FSDPNNModuleSource,
     FunctoolsPartialStateSource,
     GenericAttrSource,
@@ -217,6 +222,7 @@ from .source import (
     SubclassAttrListSource,
     TorchFunctionModeStackSource,
     TupleIteratorGetItemSource,
+    TupleStorageItemSource,
     TypeDictSource,
     TypeMROSource,
     TypeSource,
@@ -241,6 +247,7 @@ from .utils import (
     dataclass_fields,
     dict_keys,
     enumerate_items_with_dict_position,
+    frozendict_items,
     get_current_stream,
     get_torch_function_mode_stack,
     get_torch_function_mode_stack_at,
@@ -690,6 +697,7 @@ def _get_closure_vars() -> dict[str, object]:
             "___namedtuple_fields": lambda x: x._fields,
             "___get_torch_function_mode_stack_at": get_torch_function_mode_stack_at,
             "___get_current_stream": get_current_stream,
+            "___get_type_tp_name": get_type_tp_name,
             "___slot_is_set": _slot_is_set,
             "___cow_tensor_matches": _cow_tensor_matches,
             "___has_no_tangent": _has_no_tangent,
@@ -700,6 +708,7 @@ def _get_closure_vars() -> dict[str, object]:
             "utils_device": torch.utils._device,
             "device": torch.device,
             "___from_numpy": from_numpy,
+            "___frozendict_items": frozendict_items,
             "___unwrap_async_collective_tensor": unwrap_async_collective_tensor,
             "___as_tensor": torch._as_tensor_fullprec,
             "torch": torch,
@@ -2003,10 +2012,15 @@ class GuardBuilder(GuardBuilderBase):
                 example_value=example_value,
                 guard_manager_enum=guard_manager_enum,
             )
-        elif istype(source, ListGetItemSource):
+        elif istype(source, (ListGetItemSource, TupleStorageItemSource)):
             if not base_guard_manager:  # to make mypy happy
                 raise AssertionError("base_guard_manager must not be None")
-            out = base_guard_manager.list_getitem_manager(
+            getitem = (
+                base_guard_manager.tuple_getitem_manager
+                if isinstance(source, TupleStorageItemSource)
+                else base_guard_manager.list_getitem_manager
+            )
+            out = getitem(
                 key=source.index,
                 source=source_name,
                 example_value=example_value,
@@ -2086,6 +2100,15 @@ class GuardBuilder(GuardBuilderBase):
                 raise AssertionError("base_guard_manager must not be None")
             out = base_guard_manager.lambda_manager(
                 python_lambda=object.__hash__,
+                source=source_name,
+                example_value=example_value,
+                guard_manager_enum=guard_manager_enum,
+            )
+        elif istype(source, FrozenDictItemsSource):
+            if base_guard_manager is None:
+                raise AssertionError("base_guard_manager must not be None")
+            out = base_guard_manager.lambda_manager(
+                python_lambda=frozendict_items,
                 source=source_name,
                 example_value=example_value,
                 guard_manager_enum=guard_manager_enum,
@@ -2590,6 +2613,24 @@ class GuardBuilder(GuardBuilderBase):
             get_verbose_code_parts(
                 code, guard, recompile_hint=f"type {t.__qualname__}"
             ),
+            guard.user_stack,
+        )
+
+    @register_guard_check_spec(
+        get_metadata_fn=lambda guard, value: _guard_create_fn_keyword(guard, "name"),
+        eval_fn=lambda value, name: (
+            issubclass(type(value), type) and get_type_tp_name(value) == name
+        ),
+    )
+    def TYPE_NAME_MATCH(self, guard: Guard, *, name: str) -> None:
+        code = f"___get_type_tp_name({self.arg_ref(guard)}) == {name!r}"
+        if code in self.already_added_code_parts:
+            return
+        self.already_added_code_parts.add(code)
+        self._set_guard_export_info(guard, [code])
+        self.get_guard_manager(guard).add_lambda_guard(  # noqa: LAMBDA_GUARD
+            lambda cls: issubclass(type(cls), type) and get_type_tp_name(cls) == name,
+            get_verbose_code_parts(code, guard),
             guard.user_stack,
         )
 
@@ -5228,6 +5269,8 @@ class GuardsStatePickler(FunctionPicklerBase):
     def _unpickle_dict_keys(cls, owner: Any, ordered: bool = False) -> Any:
         if type(owner) is list:  # older packages stored a list of keys
             owner = dict.fromkeys(owner)
+        if torch._has_frozendict and issubclass(type(owner), torch._frozendict):
+            return torch._frozendict.keys(owner)
         return (collections.OrderedDict.keys if ordered else dict.keys)(owner)
 
     @classmethod

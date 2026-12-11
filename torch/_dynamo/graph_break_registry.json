@@ -7853,6 +7853,86 @@
       ]
     }
   ],
+  "GB9539": [
+    {
+      "Gb_type": "frozendict subclass allocation",
+      "Context": "frozendict.__new__",
+      "Explanation": "Dynamo does not yet support allocating frozendict subclasses.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
+  "GB9100": [
+    {
+      "Gb_type": "frozendict operators",
+      "Context": "frozendict",
+      "Explanation": "Dynamo does not yet support these frozendict operators.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
+  "GB7038": [
+    {
+      "Gb_type": "Preexisting frozendict key with user-defined hash",
+      "Context": "type(key).__name__",
+      "Explanation": "Dynamo cannot recover the stored key hash without calling a potentially changed or side-effecting hash function.",
+      "Hints": [
+        "Construct the frozendict inside the compiled function."
+      ]
+    }
+  ],
+  "GB4292": [
+    {
+      "Gb_type": "Reconstructing frozendict with user-defined hashes",
+      "Context": "self.python_type_name()",
+      "Explanation": "Reconstruction cannot preserve stored key hashes or a cached container hash involving user-defined hash functions.",
+      "Hints": [
+        "Keep this frozendict inside the compiled region."
+      ]
+    }
+  ],
+  "GB3813": [
+    {
+      "Gb_type": "Namedtuple with instance storage in frozendict graph argument",
+      "Context": "var.python_type_name()",
+      "Explanation": "Rebuilding this namedtuple from its fields would discard its instance dictionary.",
+      "Hints": [
+        "Pass a namedtuple without an instance dictionary or call the function eagerly."
+      ]
+    }
+  ],
+  "GB8419": [
+    {
+      "Gb_type": "Nested dictionary subclass in frozendict graph argument",
+      "Context": "frozendict proxy reconstruction",
+      "Explanation": "Rebuilding this mapping from its items would discard subclass state or replay key callbacks.",
+      "Hints": [
+        "Call the function with this mapping outside the compiled region."
+      ]
+    }
+  ],
+  "GB8745": [
+    {
+      "Gb_type": "Cyclic frozendict graph argument",
+      "Context": "frozendict proxy reconstruction",
+      "Explanation": "FX cannot represent a container that contains itself in an argument.",
+      "Hints": [
+        "Call the function with this cyclic argument outside the compiled region."
+      ]
+    }
+  ],
+  "GB2001": [
+    {
+      "Gb_type": "Tuple hash cache with user-defined hashes",
+      "Context": "self.python_type_name()",
+      "Explanation": "Dynamo cannot preserve this tuple's cached hash without calling potentially side-effecting hash functions.",
+      "Hints": [
+        "Keep the tuple and its hash inside the compiled region."
+      ]
+    }
+  ],
   "GB2104": [
     {
       "Gb_type": "Default factory with unguardable call slot",

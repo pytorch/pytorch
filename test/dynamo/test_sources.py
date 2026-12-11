@@ -1,6 +1,6 @@
 # Owner(s): ["module: dynamo"]
 
-from unittest.mock import patch
+from unittest import mock
 
 import torch
 import torch._dynamo
@@ -9,6 +9,8 @@ import torch.nn as nn
 from torch._dynamo.source import (
     AttrSource,
     DictViewSource,
+    FrozenDictItemsSource,
+    GetItemSource,
     GlobalSource,
     is_from_local_source,
     LocalSource,
@@ -53,7 +55,7 @@ class SourceTests(torch._dynamo.test_case.TestCase):
             return x * 2
 
         x = torch.ones(1)
-        with patch.object(_const_stats, "steps", 0):
+        with mock.patch.object(_const_stats, "steps", 0):
             self.assertEqual(
                 torch.compile(fn, backend="eager", fullgraph=True)(x), x * 2
             )
@@ -105,7 +107,7 @@ class SourceTests(torch._dynamo.test_case.TestCase):
 
         x = torch.ones(1)
         compiled = torch.compile(fn, backend="eager", fullgraph=True)
-        with patch.object(_SlotsStats, "scale", x + 2):
+        with mock.patch.object(_SlotsStats, "scale", x + 2):
             self.assertEqual(compiled(x), fn(x))
             _SlotsStats.scale = x + 8
             self.assertEqual(compiled(x), fn(x))
@@ -126,7 +128,7 @@ class SourceTests(torch._dynamo.test_case.TestCase):
         obj = _SlotsStats()
         x = torch.ones(1)
         compiled = torch.compile(fn, backend="eager", fullgraph=True)
-        with patch.object(_SlotsStats, "scale", 3):
+        with mock.patch.object(_SlotsStats, "scale", 3):
             self.assertEqual(compiled(x, obj), fn(x, obj))
             _SlotsStats.scale = 9
             self.assertEqual(compiled(x, obj), fn(x, obj))
@@ -198,6 +200,24 @@ class SourceTests(torch._dynamo.test_case.TestCase):
         self.assertIs(type(namespace), dict)
         self.assertIs(namespace["value"], Key.value)
         self.assertIs(source.get_value(scope, {}, cache), namespace)
+
+    def test_frozendict_items_source(self):
+        mapping, key, value = object(), object(), torch.randn(2)
+        source = FrozenDictItemsSource(LocalSource("mapping"))
+        globals = {"L": {"mapping": mapping}}
+        cache = {}
+        # Exercise source resolution on Python versions without frozendict.
+        with mock.patch(
+            "torch._dynamo.source.utils.frozendict_items", return_value=[(key, value)]
+        ):
+            item_source = GetItemSource(source, 0)
+            self.assertIs(
+                GetItemSource(item_source, 0).get_value(globals, {}, cache), key
+            )
+            self.assertIs(
+                GetItemSource(item_source, 1).get_value(globals, {}, cache), value
+            )
+            self.assertIs(source.get_value(globals, {}, cache), cache[source])
 
     def test_is_local(self):
         x_src = LocalSource("x")

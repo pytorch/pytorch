@@ -166,10 +166,11 @@ def _vt_cls_modeling(vt: VariableTracker, py_type: type) -> type | None:
         if py_type not in types:
             continue
         # Constant-folding implementations cannot handle symbolic numbers.
-        # Property and weakref implementations require their specialized state.
+        # Properties, weakrefs, and frozendicts require their specialized state.
         if not isinstance(vt, subclass) and (
             isinstance(vt, variables.SymNodeVariable)
             or subclass in (variables.PropertyVariable, variables.WeakRefVariable)
+            or issubclass(subclass, variables.FrozenDictVariable)
         ):
             continue
         return subclass

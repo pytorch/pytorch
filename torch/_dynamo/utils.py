@@ -45,6 +45,7 @@ import warnings
 import weakref
 from collections import Counter, OrderedDict
 from contextlib import AbstractContextManager, contextmanager
+from contextvars import ContextVar
 from dataclasses import is_dataclass
 from types import CodeType, MethodWrapperType
 from typing import (
@@ -1670,10 +1671,74 @@ def clear_cell(cell: types.CellType) -> None:
     del cell.cell_contents
 
 
+# Frozen mappings can contain mutable values. Share their FX reconstruction only among
+# the arguments of one call, including nested containers and keyword arguments.
+frozendict_proxy_memo: ContextVar[
+    dict[int, tuple[VariableTracker, Source | None, torch.fx.Proxy | None]]
+    | None
+    | Literal[False]
+] = ContextVar("frozendict_proxy_memo", default=False)
+
+
 def proxy_args_kwargs(args: Any, kwargs: Any) -> tuple[tuple[Any, ...], dict[str, Any]]:
+    token = frozendict_proxy_memo.set(None) if torch._has_frozendict else None
     try:
+        if token is not None and not isinstance(args, (tuple, list)):
+            args = tuple(args)
         proxy_args = tuple(arg.as_proxy() for arg in args)
         proxy_kwargs = {key: arg.as_proxy() for key, arg in kwargs.items()}
+        if token is not None and (memo := frozendict_proxy_memo.get()):
+            from .variables import FrozenDictVariable
+
+            # A separate positional or keyword argument can alias a frozen mapping's value.
+            share = FrozenDictVariable.proxy_container
+            proxy_ids = {id(proxy) for _, _, proxy in memo.values()}
+
+            # FX rebuilds a literal at each use. Materialize roots that carry a frozen
+            # value or a potentially aliased container; independent literals can stay inline.
+            arguments = [
+                *zip(args, proxy_args),
+                *zip(kwargs.values(), proxy_kwargs.values()),
+            ]
+            roots: set[int] = set()
+            frozen_roots: set[int] = set()
+            first: dict[type, int] = {}
+            pending = [(i, value) for i, (_, value) in enumerate(arguments)]
+            while pending:
+                i, value = pending.pop()
+                children: Iterable[Any]
+                if id(value) in proxy_ids:
+                    frozen_roots.add(i)
+                    roots.add(i)
+                    continue
+                if isinstance(value, dict):
+                    kind, children = (
+                        dict,
+                        itertools.chain.from_iterable(dict.items(value)),
+                    )
+                elif isinstance(value, tuple):
+                    kind, children = tuple, tuple.__iter__(value)
+                elif isinstance(value, list):
+                    kind, children = list, list.__iter__(value)
+                elif isinstance(value, slice):
+                    kind, children = slice, (value.start, value.stop, value.step)
+                elif isinstance(value, range):
+                    kind, children = range, ()
+                else:
+                    continue
+                if kind in first:
+                    roots.update((i, first[kind]))
+                else:
+                    first[kind] = i
+                pending.extend((i, child) for child in children)
+            for i in sorted(roots):
+                var, value = arguments[i]
+                if id(value) not in proxy_ids:
+                    share(var, memo, sibling=i not in frozen_roots)
+            proxy_args = tuple(share(a, memo, p) for a, p in zip(args, proxy_args))
+            proxy_kwargs = {
+                k: share(kwargs[k], memo, p) for k, p in proxy_kwargs.items()
+            }
         return proxy_args, proxy_kwargs
     except NotImplementedError as e:
         from .exc import unimplemented
@@ -1686,6 +1751,9 @@ def proxy_args_kwargs(args: Any, kwargs: Any) -> tuple[tuple[Any, ...], dict[str
             hints=[],
             from_exc=e,
         )
+    finally:
+        if token is not None:
+            frozendict_proxy_memo.reset(token)
 
 
 def to_int_ms(v: float | None) -> int | None:
@@ -2946,7 +3014,7 @@ def getfile(obj: object) -> str | None:
         return None
 
 
-def is_namedtuple(obj: object) -> bool:
+def is_namedtuple(obj: object) -> TypeGuard[tuple[Any, ...]]:
     """Test if an object is a namedtuple or a torch.return_types.* quasi-namedtuple"""
     return is_namedtuple_cls(type(obj))
 
@@ -3298,6 +3366,7 @@ tuple_new = tuple.__new__
 tuple_methods = {method for method in tuple.__dict__.values() if callable(method)}
 list_methods = {method for method in list.__dict__.values() if callable(method)}
 list_getitem = list.__getitem__
+tuple_getitem = tuple.__getitem__
 
 deque_methods = {
     method for method in collections.deque.__dict__.values() if callable(method)
@@ -3661,6 +3730,12 @@ def iter_contains(
     if found is None:
         found = ConstantVariable.create(False)
     return found
+
+
+def frozendict_items(value: Any) -> list[tuple[Any, Any]]:
+    if torch._has_frozendict:
+        return list(torch._frozendict.items(value))
+    raise AssertionError("frozendict is unavailable")
 
 
 def key_is_id(
