@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import logging
+import weakref
 from dataclasses import dataclass
 from typing import Any, Literal, NamedTuple, TYPE_CHECKING
 from typing_extensions import TypeVarTuple
@@ -18,6 +19,7 @@ from torch.distributed.fsdp._common_utils import (
     collect_grad_tensors,
     replace_grad_tensors,
 )
+from torch.distributed.tensor import DTensor
 from torch.profiler import record_function
 from torch.utils.hooks import RemovableHandle
 
@@ -25,6 +27,7 @@ from ._fsdp_api import CPUOffloadPolicy, MixedPrecisionPolicy, OffloadPolicy
 from ._fsdp_collectives import (
     _default_all_gather_output_fn,
     _default_reduce_scatter_input_fn,
+    _parameter_major_all_gather,
     _wait_all_gather,
     AllGather,
     AllGatherResult,
@@ -327,12 +330,16 @@ class FSDPParamGroup:
         # - CUDA events for stream synchronization
         # Holds the all-gather output buffer, sync objects, and metadata
         self._all_gather_result: AllGatherResult | None = None
+        # The all-gather comm's parameter-major output, which the unsharded
+        # parameters view (see AllGather), chosen at lazy init before they exist
+        self._parameter_major_output: torch.Tensor | None = None
         # Holds the reduce-scatter/all-reduce view-out CUDA event that marks the end of
         # the group's post-backward (e.g. reduce-scatter, all-reduce and div), which
         # should be waited on at the end of backward
         self._post_reduce_event: torch.Event | None = None
         # Holds the reshard-after-forward CUDA event when resharding to a
-        # different world size, which should be waited on in the next unshard
+        # different world size, which should be waited on in the next unshard;
+        # also recorded after allocating and releasing a parameter-major output
         self._reshard_after_forward_event: torch.Event | None = None
 
         # Gradients awaiting all-reduce (HSDP or replication), in reduction dtype.
@@ -350,6 +357,11 @@ class FSDPParamGroup:
         # physical block while this layer's AR or hook is still in flight. See
         # AllReduceState docstring and regression test PR #180900.
         self._all_reduce_state: AllReduceState | None = None
+        # Storages handed over as sharded gradients that already have a free
+        # finalizer, so a reused comm output buffer does not get one per step
+        self._guarded_storages: weakref.WeakSet[torch.UntypedStorage] = (
+            weakref.WeakSet()
+        )
 
     # Initialization #
     def _init_mp_dtypes(self) -> None:
@@ -411,6 +423,9 @@ class FSDPParamGroup:
         # Initialize mixed precision attributes lazily in case the user changes
         # the parameter dtypes after construction time but before forward
         self._init_mp_dtypes()
+        # A pending all-gather already chose the layout it will be copied out with
+        if self._parameter_major_output is None and self._all_gather_result is None:
+            self._parameter_major_output = self._init_parameter_major_output()
         self._init_reduce_scatter_param_order()
         self._register_state_dict_hooks()
 
@@ -507,7 +522,7 @@ class FSDPParamGroup:
             return
 
         with record_function(self._with_fqn("FSDP::all_gather")):
-            self._all_gather_result = foreach_all_gather(
+            args = (
                 self.fsdp_params,
                 self._all_gather_process_group,
                 async_op,
@@ -515,6 +530,53 @@ class FSDPParamGroup:
                 self.device,
                 self._all_gather_comm,
             )
+            output = self._parameter_major_output
+            self._all_gather_result = (
+                foreach_all_gather(*args)
+                if output is None
+                else _parameter_major_all_gather(*args, output)
+            )
+
+    def _init_parameter_major_output(self) -> torch.Tensor | None:
+        comm, mesh_info = self._all_gather_comm, self.mesh_info
+        # set_custom_all_gather accepts comms that do not subclass AllGather
+        supported = getattr(comm, "supports_parameter_major_output", False)
+        if not supported or self._use_post_forward_mesh:
+            return None
+        if not isinstance(mesh_info, FSDPMeshInfo) or mesh_info.shard_mesh_size == 1:
+            return None  # FSDP never calls the all-gather comm
+        params = self.fsdp_params
+        if hasattr(params[0], "_unsharded_param"):
+            return None  # already built from FSDP's own storage
+        # Parameters can view the output only where the collective writes their
+        # unsharded data: plain Shard(0) of one dtype (mixed dtypes pack as uint8)
+        dtypes = {p.param_dtype or p.orig_dtype for p in params}
+        if len(dtypes) != 1 or any(p.fsdp_placement.dim != 0 for p in params):
+            return None
+        if any(hasattr(p._sharded_local_tensor, "fsdp_pre_all_gather") for p in params):
+            return None
+        (dtype,) = dtypes
+        world_size = mesh_info.shard_mesh_size
+        numels = [p._sharded_param_data.numel() * world_size for p in params]
+        numel = sum(numels)
+        # Allocated on the current stream, where the unsharded parameters are read
+        output = comm.allocate(
+            (numel,), dtype=dtype, device=self.device, parameter_major=True
+        )
+        layout = (output.shape, output.stride(), output.dtype, output.device)
+        if layout != ((numel,), (1,), dtype, self.device):
+            raise ValueError(
+                f"A parameter-major all-gather output must be a contiguous {dtype} "
+                f"tensor of shape ({numel},) on {self.device}, but allocate returned "
+                f"(shape, stride, dtype, device) {layout}"
+            )
+        for fsdp_param, view in zip(params, torch.split(output, numels)):
+            fsdp_param.all_gather_outputs = [view]
+            fsdp_param.all_gather_outputs_owned_by_comm = True
+        self._reshard_after_forward_event = (
+            self.device_handle.current_stream().record_event()
+        )
+        return output
 
     @_disable_functorch_if_active
     def wait_for_unshard(self):
@@ -580,6 +642,9 @@ class FSDPParamGroup:
                             tensor = tensor.view(torch.uint8)
                         tensor.copy_(all_gather_input)
 
+        elif self._parameter_major_output is not None:
+            # The collective wrote the unsharded parameters
+            _wait_all_gather(self._all_gather_result)
         else:
             with record_function(self._with_fqn("FSDP::all_gather_copy_out")):
                 foreach_all_gather_copy_out(
@@ -632,6 +697,8 @@ class FSDPParamGroup:
         if self._all_gather_result is not None:
             _wait_all_gather(self._all_gather_result)
             self._all_gather_result = None
+            # No parameter reads what the dropped all-gather wrote
+            self._release_parameter_major_output()
         if self._post_reduce_event is not None:
             current_stream.wait_event(self._post_reduce_event)
             self._post_reduce_event = None
@@ -806,6 +873,9 @@ class FSDPParamGroup:
                     if isinstance(self.mesh_info, DDPMeshInfo)
                     else []
                 )
+                new_grad_params = [
+                    p for p in fsdp_params_with_grad if p.sharded_param.grad is None
+                ]
                 partial_input = None
                 if partial_sizes:
                     rs_stream = self.comm_ctx.reduce_scatter_stream
@@ -858,6 +928,7 @@ class FSDPParamGroup:
                 self.comm_ctx._last_post_reduce_events[post_reduce_stream] = (
                     self._post_reduce_event
                 )
+                self._guard_grad_frees(new_grad_params, post_reduce_stream)
                 self.comm_ctx.reduce_scatter_states.append(
                     ReduceScatterState(
                         reduce_scatter_input,
@@ -920,6 +991,7 @@ class FSDPParamGroup:
             # then we wait here and clear the unshard
             _wait_all_gather(self._all_gather_result)
             self._all_gather_result = None
+            self._release_parameter_major_output()
         self._post_forward_indices.clear()
 
     def _get_partial_reduce_grad(self, param: FSDPParam) -> torch.Tensor | None:
@@ -1090,6 +1162,46 @@ class FSDPParamGroup:
             self.comm_ctx.reduce_scatter_stream.wait_event(all_reduce_state.event)
         self._all_reduce_state = None
 
+    def _guard_grad_frees(
+        self, fsdp_params: list[FSDPParam], post_reduce_stream: torch.Stream
+    ) -> None:
+        # User code reads the sharded gradients that this reduction set and the
+        # post-accumulate-grad hooks kept on the current stream, and frees them
+        # at a point FSDP does not control (e.g. zero_grad). The allocator
+        # returns a freed block to the stream that allocated it, so without a
+        # wait the next allocation on that stream, or a release of the block,
+        # can run before those reads finish. A storage's finalizer runs just
+        # before its free, so use it to make the allocation streams wait on the
+        # freeing stream: the reduce-scatter stream for views of the
+        # reduce-scatter output, the post-reduce stream for cast or copied grads.
+        storages: list[torch.UntypedStorage] = []
+        for fsdp_param in fsdp_params:
+            grad = fsdp_param.sharded_param.grad
+            if grad is None:
+                continue
+            local_grad = grad._local_tensor if isinstance(grad, DTensor) else grad
+            storage = local_grad.untyped_storage()
+            if local_grad.is_cpu or storage in self._guarded_storages:
+                continue
+            self._guarded_storages.add(storage)
+            storages.append(storage)
+        if not storages:
+            return
+        allocation_streams = tuple(
+            dict.fromkeys((self.comm_ctx.reduce_scatter_stream, post_reduce_stream))
+        )
+        device_handle, device = self.device_handle, self.device
+
+        # The finalizers keep this alive until the storages die, so it must not
+        # capture self or a storage
+        def wait_for_freeing_stream() -> None:
+            freeing_stream = device_handle.current_stream(device)
+            for stream in allocation_streams:
+                stream.wait_stream(freeing_stream)
+
+        for storage in storages:
+            weakref.finalize(storage, wait_for_freeing_stream).atexit = False
+
     def _backward_prefetch(self) -> None:
         if self._training_state != TrainingState.PRE_BACKWARD:
             return
@@ -1109,7 +1221,13 @@ class FSDPParamGroup:
         prev_last = order[module_start - 1]
         if prev_last.modules is self.modules:
             return
-        prev_start = max(0, module_start - (prev_last._param_group_index + 1))
+        prev_start = module_start - (prev_last._param_group_index + 1)
+        if prev_start < 0:
+            raise AssertionError(
+                f"Expected non-negative prev_start, got {prev_start} "
+                f"(module_start={module_start}, "
+                f"prev_group_idx={prev_last._param_group_index})"
+            )
         for idx in range(module_start - 1, prev_start - 1, -1):
             self._prefetch_unshard(order[idx], "backward")
 
@@ -1142,7 +1260,17 @@ class FSDPParamGroup:
                 self._all_gather_result = None
             for fsdp_param in self.fsdp_params:
                 fsdp_param.to_sharded()
+            self._release_parameter_major_output()
             self._sharded_state = ShardedState.SHARDED
+
+    def _release_parameter_major_output(self) -> None:
+        if self._parameter_major_output is None:
+            return
+        self._reshard_after_forward_event = (
+            self.device_handle.current_stream().record_event()
+        )
+        if not any(p.keep_unsharded_storage for p in self.fsdp_params):
+            self._all_gather_comm.release_output(self._parameter_major_output)
 
     def _to_sharded_post_forward(self):
         if not self.is_sharded_post_forward:

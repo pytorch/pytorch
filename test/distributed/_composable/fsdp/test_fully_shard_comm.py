@@ -74,7 +74,11 @@ from torch.distributed.tensor.experimental import implicit_replication
 from torch.distributed.tensor.parallel import ColwiseParallel, parallelize_module
 from torch.profiler import profile, ProfilerActivity
 from torch.testing import make_tensor
-from torch.testing._internal.common_cuda import SM90OrLater, TEST_CUDA, TEST_MULTIGPU
+from torch.testing._internal.common_cuda import (
+    PLATFORM_SUPPORTS_FSDP_SYMM_MEM,
+    TEST_CUDA,
+    TEST_MULTIGPU,
+)
 from torch.testing._internal.common_device_type import (
     dtypes,
     instantiate_device_type_tests,
@@ -106,6 +110,7 @@ from torch.testing._internal.common_utils import (
     requires_cuda_p2p_access,
     run_tests,
     skip_but_pass_in_sandcastle_if,
+    skipIfRocmVersionLessThan,
     skipIfTorchInductor,
     TEST_WITH_ROCM,
     TestCase,
@@ -182,31 +187,35 @@ class TestFSDPCommContext(TestCase):
         comm_ctx.all_gather_stream.wait_event.assert_not_called()
         self.assertIsNone(comm_ctx.all_gather_state)
 
+    @staticmethod
+    def _make_param_group(
+        comm_ctx: FSDPCommContext,
+        modules: tuple[object, ...],
+        index: int,
+        num_groups: int,
+    ) -> FSDPParamGroup:
+        group = FSDPParamGroup.__new__(FSDPParamGroup)
+        group.comm_ctx = comm_ctx
+        group.modules = modules
+        group._param_group_index = index
+        group._num_param_groups = num_groups
+        group._post_forward_indices = []
+        group._training_state = TrainingState.PRE_BACKWARD
+        return group
+
     def test_backward_prefetch_slices_predecessor_groups(self):
         comm_ctx = FSDPCommContext()
-
-        def make_group(
-            modules: tuple[object, ...], index: int, num_groups: int
-        ) -> FSDPParamGroup:
-            group = FSDPParamGroup.__new__(FSDPParamGroup)
-            group.comm_ctx = comm_ctx
-            group.modules = modules
-            group._param_group_index = index
-            group._num_param_groups = num_groups
-            group._post_forward_indices = []
-            group._training_state = TrainingState.PRE_BACKWARD
-            return group
-
-        s0 = make_group((object(),), 0, 1)
-        s1 = make_group((object(),), 0, 1)
+        s0 = self._make_param_group(comm_ctx, (object(),), 0, 1)
+        s1 = self._make_param_group(comm_ctx, (object(),), 0, 1)
         mod_a, mod_b, mod_c = (object(),), (object(),), (object(),)
         a0, a1, a2 = (
-            make_group(mod_a, 0, 3),
-            make_group(mod_a, 1, 3),
-            make_group(mod_a, 2, 3),
+            self._make_param_group(comm_ctx, mod_a, 0, 3),
+            self._make_param_group(comm_ctx, mod_a, 1, 3),
+            self._make_param_group(comm_ctx, mod_a, 2, 3),
         )
-        b0, b1 = make_group(mod_b, 0, 2), make_group(mod_b, 1, 2)
-        c0 = make_group(mod_c, 0, 1)
+        b0 = self._make_param_group(comm_ctx, mod_b, 0, 2)
+        b1 = self._make_param_group(comm_ctx, mod_b, 1, 2)
+        c0 = self._make_param_group(comm_ctx, mod_c, 0, 1)
 
         # Forward 0: S0 -> S1 -> S1 -> A (3 groups) -> B (2 groups) -> B -> C
         comm_ctx.mark_forward_start()
@@ -310,22 +319,10 @@ class TestFSDPCommContext(TestCase):
         # A multi-group module at index 0 has curr_index > 0 on its last group
         # while module_start == 0; it must not wrap around to order[-1].
         comm_ctx = FSDPCommContext()
-
-        def make_group(
-            modules: tuple[object, ...], index: int, num_groups: int
-        ) -> FSDPParamGroup:
-            group = FSDPParamGroup.__new__(FSDPParamGroup)
-            group.comm_ctx = comm_ctx
-            group.modules = modules
-            group._param_group_index = index
-            group._num_param_groups = num_groups
-            group._post_forward_indices = []
-            group._training_state = TrainingState.PRE_BACKWARD
-            return group
-
         mod_a = (object(),)
-        a0, a1 = make_group(mod_a, 0, 2), make_group(mod_a, 1, 2)
-        b0 = make_group((object(),), 0, 1)
+        a0 = self._make_param_group(comm_ctx, mod_a, 0, 2)
+        a1 = self._make_param_group(comm_ctx, mod_a, 1, 2)
+        b0 = self._make_param_group(comm_ctx, (object(),), 0, 1)
         for group in (a0, a1, b0):
             group._record_post_forward()
 
@@ -337,6 +334,27 @@ class TestFSDPCommContext(TestCase):
         ):
             a0._backward_prefetch()
             a1._backward_prefetch()
+        self.assertEqual(prefetched, [])
+
+    def test_backward_prefetch_raises_on_negative_prev_start(self):
+        comm_ctx = FSDPCommContext()
+        b1 = self._make_param_group(comm_ctx, (object(),), 1, 2)
+        c0 = self._make_param_group(comm_ctx, (object(),), 0, 1)
+        for group in (b1, c0):
+            group._record_post_forward()
+
+        prefetched: list[FSDPParamGroup] = []
+        with (
+            patch.object(
+                FSDPParamGroup,
+                "_prefetch_unshard",
+                staticmethod(lambda target, _: prefetched.append(target)),
+            ),
+            self.assertRaisesRegex(
+                AssertionError, "Expected non-negative prev_start, got -1"
+            ),
+        ):
+            c0._backward_prefetch()
         self.assertEqual(prefetched, [])
 
 
@@ -3748,6 +3766,172 @@ class TestFullyShardGradRelease(FSDPTest):
     def world_size(self) -> int:
         return min(4, torch.get_device_module(device).device_count())
 
+    @skip_if_lt_x_gpu(2)
+    @unittest.skipIf(device.type != "cuda", "Tests the CUDA caching allocator")
+    @skipIfRocmVersionLessThan((7, 0))
+    def test_release_waits_for_grad_reader(self):
+        # The sharded gradients come from a communication stream. With
+        # expandable segments, releasing a free block unmaps it after syncing
+        # only its allocation stream, so a release right after zero_grad must
+        # still wait for the optimizer's pending read on the current stream.
+        torch.cuda.memory._set_allocator_settings("expandable_segments:True")
+        try:
+            self.run_subtests(
+                {"reduce_dtype": [None, torch.bfloat16]},
+                self._test_release_waits_for_grad_reader,
+            )
+        finally:
+            torch.cuda.memory._set_allocator_settings("expandable_segments:False")
+
+    def _test_release_waits_for_grad_reader(self, reduce_dtype: torch.dtype | None):
+        torch.manual_seed(42)
+        model = nn.Sequential(*[nn.Linear(1024, 1024, bias=False) for _ in range(3)])
+        mp_policy = MixedPrecisionPolicy(reduce_dtype=reduce_dtype)
+        for layer in model:
+            fully_shard(layer, mp_policy=mp_policy)
+        fully_shard(model, mp_policy=mp_policy)
+        model.to(device)
+        model(torch.randn(8, 1024, device=device)).sum().backward()
+        grads = [param.grad.to_local() for param in model.parameters()]
+        # Warm up the reader's kernels, since a lazy module load syncs the
+        # device. Then release every other free block, so that the release below
+        # cannot sync the current stream first by unmapping one of its blocks.
+        ref_sums = torch.stack([grad.sum() for grad in grads])
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+
+        current_stream = torch.cuda.current_stream()
+        torch.cuda._sleep(int(500 * get_cycles_per_ms()))
+        grad_sums = torch.stack([grad.sum() for grad in grads])
+        del grads
+        model.zero_grad()
+        torch.cuda.empty_cache()
+        self.assertTrue(
+            current_stream.query(),
+            "empty_cache released the sharded gradients before their reader finished",
+        )
+        self.assertEqual(grad_sums, ref_sums)
+
+    @skip_if_lt_x_gpu(2)
+    @unittest.skipIf(device.type != "cuda", "Tests the CUDA caching allocator")
+    def test_reuse_waits_for_grad_reader(self):
+        # The allocator returns a freed block to the stream that allocated it,
+        # with regular and with expandable segments. An allocation on the
+        # reduce-scatter stream right after zero_grad gets the gradients' block,
+        # so its write must still wait for the optimizer's pending read on the
+        # current stream.
+        self.run_subtests(
+            {
+                "reduce_dtype": [None, torch.bfloat16],
+                "expandable_segments": [False, True],
+            },
+            self._test_reuse_waits_for_grad_reader,
+        )
+
+    def _test_reuse_waits_for_grad_reader(
+        self, reduce_dtype: torch.dtype | None, expandable_segments: bool
+    ):
+        torch.cuda.memory._set_allocator_settings(
+            f"expandable_segments:{expandable_segments}"
+        )
+        try:
+            torch.manual_seed(42)
+            # Large enough that each gradient block has a segment of its own, so
+            # the same-size allocations below land on the freed gradients
+            model = nn.Sequential(
+                *[nn.Linear(4096, 4096, bias=False) for _ in range(3)]
+            )
+            mp_policy = MixedPrecisionPolicy(reduce_dtype=reduce_dtype)
+            for layer in model:
+                fully_shard(layer, mp_policy=mp_policy)
+            fully_shard(model, mp_policy=mp_policy)
+            model.to(device)
+            model(torch.randn(8, 4096, device=device)).sum().backward()
+            grads = [param.grad.to_local() for param in model.parameters()]
+            block_nbytes = {
+                grad.untyped_storage().data_ptr(): grad.untyped_storage().nbytes()
+                for grad in grads
+            }
+            reduce_scatter_stream = (
+                model._get_fsdp_state()._comm_ctx.reduce_scatter_stream
+            )
+            # Warm up the reader's and the writer's kernels, since a lazy module
+            # load syncs the device. Then release every other free block, so
+            # that the allocations below get the gradients' blocks.
+            ref_sums = torch.stack([grad.sum() for grad in grads])
+            with torch.cuda.stream(reduce_scatter_stream):
+                torch.full((1,), 255, dtype=torch.uint8, device=device)
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+
+            torch.cuda._sleep(int(500 * get_cycles_per_ms()))
+            grad_sums = torch.stack([grad.sum() for grad in grads])
+            del grads
+            model.zero_grad()
+            with torch.cuda.stream(reduce_scatter_stream):
+                new_tensors = [
+                    torch.full((nbytes,), 255, dtype=torch.uint8, device=device)
+                    for nbytes in block_nbytes.values()
+                ]
+            new_ranges = [
+                (tensor.data_ptr(), tensor.data_ptr() + tensor.numel())
+                for tensor in new_tensors
+            ]
+            self.assertTrue(
+                all(
+                    any(start < ptr + nbytes and ptr < end for start, end in new_ranges)
+                    for ptr, nbytes in block_nbytes.items()
+                ),
+                "the allocations on the reduce-scatter stream did not reuse the gradients' blocks",
+            )
+            self.assertEqual(grad_sums, ref_sums)
+        finally:
+            torch.cuda.memory._set_allocator_settings("expandable_segments:False")
+
+    @skip_if_lt_x_gpu(2)
+    @unittest.skipIf(device.type != "cuda", "Tests CUDA graph capture")
+    def test_free_grads_in_graph_capture(self):
+        # Freeing the sharded gradients inside a CUDA graph capture runs their
+        # finalizers during the capture. Their wait is captured, not skipped, so
+        # it joins the reduce-scatter stream to the capture, and the capture,
+        # its replays and later eager steps must still work.
+        torch.manual_seed(42)
+        model = nn.Sequential(*[nn.Linear(1024, 1024, bias=False) for _ in range(3)])
+        for layer in model:
+            fully_shard(layer)
+        fully_shard(model)
+        model.to(device)
+        inp = torch.randn(8, 1024, device=device)
+        model(inp).sum().backward()
+        storage_refs = [
+            weakref.ref(param.grad.to_local().untyped_storage())
+            for param in model.parameters()
+        ]
+        ref_grads = [param.grad.to_local().clone() for param in model.parameters()]
+        reduce_scatter_stream = model._get_fsdp_state()._comm_ctx.reduce_scatter_stream
+        torch.cuda.synchronize()
+
+        num_replays = torch.zeros(1, device=device)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            model.zero_grad()
+            freed_in_capture = all(ref() is None for ref in storage_refs)
+            with torch.cuda.stream(reduce_scatter_stream):
+                waited_in_capture = torch.cuda.is_current_stream_capturing()
+            num_replays.add_(1)
+        self.assertTrue(freed_in_capture)
+        self.assertTrue(
+            waited_in_capture, "the finalizers skipped their wait during the capture"
+        )
+        for _ in range(3):
+            graph.replay()
+        torch.cuda.synchronize()
+        self.assertEqual(num_replays.item(), 3)
+
+        model(inp).sum().backward()
+        for param, ref_grad in zip(model.parameters(), ref_grads):
+            self.assertEqual(param.grad.to_local(), ref_grad)
+
     @skip_if_lt_x_gpu(4)
     @unittest.skipIf(device.type != "cuda", "Tests CUDA stream ordering")
     def test_release_waits_for_all_reduce_reader(self):
@@ -3931,7 +4115,7 @@ class TestFullyShardAllocFromPGValidation(FSDPTestMultiThread):
     not PLATFORM_SUPPORTS_SYMM_MEM, "SymmMem is not supported on this platform"
 )
 @requires_nccl_version((2, 28), "Need NCCL 2.28+ for CE collectives")
-@skipCUDAIf(not SM90OrLater, "requires sm90+")
+@skipCUDAIf(not PLATFORM_SUPPORTS_FSDP_SYMM_MEM, "requires sm90+")
 class TestFullyShardSymmMem(MultiProcContinuousTest):
     @classmethod
     def backend_str(cls, device) -> str | None:
@@ -4013,7 +4197,9 @@ class TestFullyShardForceSumReduction(FSDPTestContinuous):
         cls.nccl_log_dir = tempfile.TemporaryDirectory()
         os.environ["NCCL_DEBUG"] = "INFO"
         os.environ["NCCL_DEBUG_SUBSYS"] = "COLL"
-        os.environ["NCCL_DEBUG_FILE"] = cls.nccl_log_dir.name + "/nccl_log"
+        # NCCL expands %p to the pid. Ranks sharing one file would each open it
+        # with "w" and overwrite each other's lines at their own offsets.
+        os.environ["NCCL_DEBUG_FILE"] = cls.nccl_log_dir.name + "/nccl_log.%p"
         super().setUpClass()
 
     @classmethod
@@ -4028,8 +4214,12 @@ class TestFullyShardForceSumReduction(FSDPTestContinuous):
                     os.environ[k] = v
             cls.nccl_log_dir.cleanup()
 
+    @staticmethod
+    def _nccl_log_path() -> str:
+        return os.environ["NCCL_DEBUG_FILE"].replace("%p", str(os.getpid()))
+
     def _read_nccl_logs(self, offset: int) -> str:
-        with open(os.environ["NCCL_DEBUG_FILE"]) as f:
+        with open(self._nccl_log_path()) as f:
             f.seek(offset)
             return f.read()
 
@@ -4040,7 +4230,7 @@ class TestFullyShardForceSumReduction(FSDPTestContinuous):
         not TEST_CUDA, "This test verifies NCCL debug logs and is CUDA-specific"
     )
     def test_fully_shard_force_sum_reduce_scatter(self):
-        log_path = os.environ["NCCL_DEBUG_FILE"]
+        log_path = self._nccl_log_path()
         log_offset = os.path.getsize(log_path) if os.path.exists(log_path) else 0
         torch.manual_seed(42)
         model_args = ModelArgs()
@@ -4096,7 +4286,7 @@ class TestFullyShardForceSumReduction(FSDPTestContinuous):
         not TEST_CUDA, "This test verifies NCCL debug logs and is CUDA-specific"
     )
     def test_fully_shard_force_sum_both_reductions(self):
-        log_path = os.environ["NCCL_DEBUG_FILE"]
+        log_path = self._nccl_log_path()
         log_offset = os.path.getsize(log_path) if os.path.exists(log_path) else 0
         mesh = init_device_mesh(
             device.type, (2, self.world_size // 2), mesh_dim_names=("ddp", "fsdp")
@@ -4331,6 +4521,299 @@ class TestFullyShardReduceOpWorldSize1(FSDPTestContinuous):
             all_reduce_op,
         ) = _get_gradient_divide_factors(group, None, torch.float32)
         self.assertEqual(all_reduce_op, ReduceOp.SUM)
+
+
+class TestFullyShardParameterMajorAllGather(FSDPTestContinuous):
+    class GroupedAllGather(AllGather):
+        """Gathers each input with its own all_gather_into_tensor, coalesced into one
+        group, into its slice of the output, which makes the output parameter-major."""
+
+        supports_parameter_major_output = True
+
+        def __init__(self) -> None:
+            self.num_parameter_major_calls = 0
+            self.num_releases = 0
+
+        def allocate(self, size, *, dtype, device, parameter_major=False):
+            return torch.empty(*size, dtype=dtype, device=device)
+
+        def __call__(
+            self,
+            output_tensor,
+            input_tensor,
+            group,
+            async_op=False,
+            input_split_sizes=None,
+        ):
+            if input_split_sizes is None:
+                return dist.all_gather_into_tensor(
+                    output_tensor, input_tensor, group=group, async_op=async_op
+                )
+            self.num_parameter_major_calls += 1
+            sizes = [n * group.size() for n in input_split_sizes]
+            outputs = torch.split(output_tensor, sizes)
+            inputs = torch.split(input_tensor, input_split_sizes)
+            work = group.allgather_into_tensor_coalesced(list(outputs), list(inputs))
+            if async_op:
+                return work
+            work.wait()
+            return None
+
+        def release_output(self, output_tensor):
+            self.num_releases += 1
+
+    @property
+    def world_size(self) -> int:
+        return 2
+
+    def _models(self, shard_dim: int, mp_policy=None, reshard_after_forward=True):
+        torch.manual_seed(42)
+        dim = 13  # uneven across 2 ranks
+        ref_model = nn.Sequential(
+            *[
+                nn.Sequential(nn.Linear(dim, dim), nn.LayerNorm(dim), nn.ReLU())
+                for _ in range(3)
+            ],
+            nn.Linear(dim, 5),
+        ).to(device)
+        model = copy.deepcopy(ref_model)
+        kwargs: dict[str, Any] = {
+            "shard_placement_fn": lambda p: Shard(shard_dim if p.ndim > 1 else 0),
+            "reshard_after_forward": reshard_after_forward,
+        }
+        if mp_policy is not None:
+            kwargs["mp_policy"] = mp_policy
+        for m in (ref_model, model):
+            for block in list(m)[:3]:
+                fully_shard(block, **kwargs)
+            fully_shard(m, **kwargs)
+        return ref_model, model, dim
+
+    def _set_comms(self, model) -> list[GroupedAllGather]:
+        comms = [self.GroupedAllGather() for _ in range(4)]
+        for module, comm in zip([*list(model)[:3], model], comms):
+            module.set_custom_all_gather(comm)
+        return comms
+
+    def _set_slot_comms(self, model):
+        # Blocks alternate between two slots; the root, unsharded through all of
+        # forward and backward, gets a third. As in MORI's output pool, a group
+        # leases its slot from its all-gather until release_output, and the next
+        # all-gather into the slot waits for the previous holder's last use.
+        # Rank-major all-gathers get buffers of their own.
+        tensors: list[torch.Tensor | None] = [None] * 3
+        holders: list[object | None] = [None] * 3
+        last_uses: list[torch.Event | None] = [None] * 3
+
+        class SlotAllGather(self.GroupedAllGather):
+            def __init__(self, i: int) -> None:
+                super().__init__()
+                self.i = i
+
+            def allocate(self, size, *, dtype, device, parameter_major=False):
+                if not parameter_major:
+                    return super().allocate(size, dtype=dtype, device=device)
+                if tensors[self.i] is None:
+                    tensors[self.i] = torch.empty(*size, dtype=dtype, device=device)
+                return tensors[self.i]
+
+            def __call__(self, *args, **kwargs):
+                i = self.i
+                if kwargs.get("input_split_sizes") is not None:
+                    if holders[i] not in (None, self):
+                        raise RuntimeError(f"slot {i} is leased by another group")
+                    holders[i] = self
+                    if last_uses[i] is not None:
+                        torch.accelerator.current_stream().wait_event(last_uses[i])
+                return super().__call__(*args, **kwargs)
+
+            def release_output(self, output_tensor):
+                super().release_output(output_tensor)
+                i = self.i
+                if holders[i] is not self:
+                    raise RuntimeError(
+                        f"slot {i} is released by a group not holding it"
+                    )
+                holders[i] = None
+                last_uses[i] = torch.accelerator.current_stream().record_event()
+
+        for i, block in enumerate(list(model)[:3]):
+            block.set_custom_all_gather(SlotAllGather(i % 2))
+        model.set_custom_all_gather(SlotAllGather(2))
+        return tensors, holders
+
+    def _assert_parity(self, ref_model, model, dim, num_iters=3, unshard_async=False):
+        ref_optim = torch.optim.SGD(ref_model.parameters(), lr=1e-2)
+        optim = torch.optim.SGD(model.parameters(), lr=1e-2)
+        torch.manual_seed(42 + self.rank)
+        for _ in range(num_iters):
+            inp = torch.randn(4, dim, device=device)
+            losses = []
+            for m, o in ((ref_model, ref_optim), (model, optim)):
+                if unshard_async and m is model:
+                    m.unshard(async_op=True)
+                loss = m(inp).float().pow(2).sum()
+                loss.backward()
+                o.step()
+                o.zero_grad()
+                losses.append(loss.detach())
+            self.assertEqual(losses[0], losses[1], atol=0, rtol=0)
+        for ref_param, param in zip(ref_model.parameters(), model.parameters()):
+            self.assertEqual(
+                ref_param.full_tensor(), param.full_tensor(), atol=0, rtol=0
+            )
+
+    @skip_if_lt_x_gpu(2)
+    @parametrize("shard_dim", [0, 1])
+    @parametrize("reshard_after_forward", [True, False])
+    @parametrize("mixed_precision", [False, True])
+    def test_parity(self, shard_dim, reshard_after_forward, mixed_precision):
+        mp_policy = (
+            MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
+            if mixed_precision
+            else None
+        )
+        ref_model, model, dim = self._models(
+            shard_dim, mp_policy, reshard_after_forward
+        )
+        comms = self._set_comms(model)
+        self._assert_parity(ref_model, model, dim)
+        for module in [*list(model)[:3], model]:
+            group = fully_shard.state(module)._fsdp_param_group
+            output = group._parameter_major_output
+            if shard_dim == 1:
+                # Shard(1) weights make the whole group use the rank-major all-gather
+                self.assertIsNone(output)
+                continue
+            for fsdp_param in group.fsdp_params:
+                self.assertEqual(
+                    fsdp_param.unsharded_param.untyped_storage().data_ptr(),
+                    output.untyped_storage().data_ptr(),
+                )
+        num_calls = [c.num_parameter_major_calls for c in comms]
+        # Every parameter-major all-gather is released exactly once
+        self.assertEqual([c.num_releases for c in comms], num_calls)
+        self.assertEqual(all(n > 0 for n in num_calls), shard_dim == 0)
+
+    @skip_if_lt_x_gpu(2)
+    def test_explicit_async_unshard(self):
+        ref_model, model, dim = self._models(shard_dim=0)
+        self._set_comms(model)
+        self._assert_parity(ref_model, model, dim, unshard_async=True)
+
+    @skip_if_lt_x_gpu(2)
+    @parametrize("mixed_precision", [False, True])
+    @parametrize("checkpoint_blocks", [False, True])
+    def test_shared_output_slots(self, mixed_precision, checkpoint_blocks):
+        mp_policy = (
+            MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
+            if mixed_precision
+            else None
+        )
+        ref_model, model, dim = self._models(shard_dim=0, mp_policy=mp_policy)
+        if checkpoint_blocks:
+            for m in (ref_model, model):
+                for block in list(m)[:3]:
+                    checkpoint(block)
+        tensors, holders = self._set_slot_comms(model)
+        self._assert_parity(ref_model, model, dim)
+        # Blocks 0 and 2 view slot 0, through every unshard
+        for module, index in zip([*list(model)[:3], model], (0, 1, 0, 2)):
+            group = fully_shard.state(module)._fsdp_param_group
+            for fsdp_param in group.fsdp_params:
+                self.assertEqual(
+                    fsdp_param.unsharded_param.untyped_storage().data_ptr(),
+                    tensors[index].untyped_storage().data_ptr(),
+                )
+        self.assertEqual(holders, [None] * 3)
+
+    @skip_if_lt_x_gpu(2)
+    def test_overlapping_groups_cannot_share_a_slot(self):
+        # Without resharding after forward, block 0 still holds slot 0 when block 2
+        # all-gathers
+        _, model, dim = self._models(shard_dim=0, reshard_after_forward=False)
+        self._set_slot_comms(model)
+        with self.assertRaisesRegex(RuntimeError, "leased by another group"):
+            model(torch.randn(4, dim, device=device))
+
+    @skip_if_lt_x_gpu(2)
+    def test_rank_major_group_on_slot_comm(self):
+        # Block 2 keeps the rank-major layout it chose before getting slot 0's
+        # comm, so its all-gather buffers must not alias the slot that block 0's
+        # unsharded parameters, saved for backward, view
+        ref_model, model, dim = self._models(shard_dim=0)
+        model[2].unshard()
+        model[2].reshard()
+        self._set_slot_comms(model)
+        self._assert_parity(ref_model, model, dim, num_iters=2)
+        group = fully_shard.state(model[2])._fsdp_param_group
+        self.assertIsNone(group._parameter_major_output)
+
+    @skip_if_lt_x_gpu(2)
+    def test_set_comm_after_lazy_init(self):
+        # Groups keep the layout chosen at lazy init: a parameter-major comm set
+        # later gets rank-major calls, also through an explicit unshard that
+        # re-runs lazy init after the unsharded parameters exist
+        ref_model, model, dim = self._models(shard_dim=0)
+        self._assert_parity(ref_model, model, dim, num_iters=1)
+        comms = self._set_comms(model)
+        model.unshard()
+        model.reshard()
+        self._assert_parity(ref_model, model, dim, num_iters=1)
+        self.assertEqual([c.num_parameter_major_calls for c in comms], [0] * 4)
+        # ... or while an explicit unshard of the root is pending
+        ref_model, model, dim = self._models(shard_dim=0)
+        handle = model.unshard(async_op=True)
+        comms = self._set_comms(model)
+        model.unshard()
+        handle.wait()
+        model.reshard()
+        self._assert_parity(ref_model, model, dim, num_iters=1)
+        num_calls = [c.num_parameter_major_calls for c in comms]
+        self.assertEqual(num_calls[-1], 0)
+        self.assertTrue(all(n > 0 for n in num_calls[:-1]))
+
+    @skip_if_lt_x_gpu(2)
+    def test_noncontiguous_output_raises(self):
+        _, model, dim = self._models(shard_dim=0)
+
+        class StridedAllGather(self.GroupedAllGather):
+            def allocate(self, size, *, dtype, device, parameter_major=False):
+                return torch.empty((*size, 2), dtype=dtype, device=device)[..., 0]
+
+        model.set_custom_all_gather(StridedAllGather())
+        with self.assertRaisesRegex(ValueError, "must be a contiguous"):
+            model(torch.randn(4, dim, device=device))
+
+    @skip_if_lt_x_gpu(2)
+    def test_comm_without_all_gather_base_class(self):
+        class PlainAllGather:
+            def allocate(self, size, *, dtype, device):
+                return torch.empty(*size, dtype=dtype, device=device)
+
+            def __call__(self, output_tensor, input_tensor, group, async_op=False):
+                return dist.all_gather_into_tensor(
+                    output_tensor, input_tensor, group=group, async_op=async_op
+                )
+
+        ref_model, model, dim = self._models(shard_dim=0)
+        comm: Any = PlainAllGather()
+        model.set_custom_all_gather(comm)
+        self._assert_parity(ref_model, model, dim, num_iters=1)
+
+    @skip_if_lt_x_gpu(2)
+    def test_dropped_all_gather_releases_output(self):
+        ref_model, model, dim = self._models(shard_dim=0)
+        _, holders = self._set_slot_comms(model)
+        self._assert_parity(ref_model, model, dim, num_iters=1)
+        # A prefetch that backward never waits for leaves its group sharded
+        model[0].unshard(async_op=True)
+        fully_shard.state(model[0])._fsdp_param_group.finalize_backward()
+        self.assertIsNone(holders[0])
+        self._assert_parity(ref_model, model, dim, num_iters=2)
+
+
+instantiate_parametrized_tests(TestFullyShardParameterMajorAllGather)
 
 
 if __name__ == "__main__":
