@@ -379,3 +379,8 @@ When using `<cuda/ptx>` typed wrappers for PTX instructions:
 
 Before changing `torch/distributed/`, `torch/csrc/distributed/`, or
 `test/distributed/`, read and follow `torch/distributed/AGENTS.md`.
+
+# Inductor changes and reviews
+
+Before changing `torch/_inductor/` or `test/inductor/`, or reviewing such a
+change, read and follow `torch/_inductor/REVIEW.md`.
