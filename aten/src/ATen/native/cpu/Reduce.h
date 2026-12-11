@@ -4,6 +4,7 @@
 #include <ATen/Parallel.h>
 #include <c10/util/TypeList.h>
 #include <c10/core/Scalar.h>
+#include <c10/util/Exception.h>
 #include <c10/util/irange.h>
 
 #include <type_traits>
@@ -290,6 +291,8 @@ inline bool is_reduce_lastdim(TensorIteratorBase& iter) {
 
 template <typename reduce_func_t>
 void binary_kernel_reduce_lastdim(TensorIteratorBase& iter, reduce_func_t reduce_op) {
+  // is_reduce_lastdim also accepts several outputs; this loop handles one.
+  TORCH_INTERNAL_ASSERT(iter.noutputs() == 1);
   auto shape = iter.shape();
   int64_t dim_size = shape[0];
   int64_t grain_size = std::max((int64_t) 1, at::internal::GRAIN_SIZE / dim_size);
