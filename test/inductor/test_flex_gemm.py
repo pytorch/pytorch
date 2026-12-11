@@ -2673,7 +2673,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
         _, gemm, epilogue, capture_shape, error = case
         n = capture_shape[-1]
         a, b = torch.randn(2, 4, 8), torch.randn(2, 8, n)
-        operands = (torch.randn(2, 4, 5), a, b) if gemm is torch.baddbmm else (a, b)
+        operands = (torch.randn(2, 4, n), a, b) if gemm is torch.baddbmm else (a, b)
 
         def fn(capture, *operands):
             return flex_gemm(
@@ -2688,52 +2688,62 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
                 torch.randn(capture_shape), *operands
             )
 
-    @skipIfNoCuteDSL
+    @unittest.skipUnless(importlib.util.find_spec("cutlass"), "requires CuTeDSL")
     @parametrize(
         "case",
         (
-            "vector",
-            "cast_column",
-            "squeezed_row",
-            "prims_reshape",
-            "dtype_view",
-            "flattened_acc",
+            (
+                "vector",
+                (8,),
+                lambda acc, c: acc * c.view(8, 1, 1),
+                "reshape or reinterpret captures",
+            ),
+            (
+                "cast_column",
+                (8, 1),
+                lambda acc, c: acc * c.bfloat16().float().view(8, 1, 1),
+                "reshape or reinterpret captures",
+            ),
+            (
+                "squeezed_row",
+                (8, 1, 8),
+                lambda acc, c: acc * c.squeeze(1),
+                "reshape or reinterpret captures",
+            ),
+            (
+                "prims_reshape",
+                (8,),
+                lambda acc, c: acc * torch.ops.prims.reshape.default(c, [8, 1, 1]),
+                "reshape or reinterpret captures",
+            ),
+            (
+                "dtype_view",
+                (8,),
+                lambda acc, c: acc * c.view(torch.int32).float(),
+                "reshape or reinterpret captures",
+            ),
+            # Eager scales each batch; a [B, 1] capture would read as a column.
+            (
+                "flattened_acc",
+                (8, 1),
+                lambda acc, c: (acc.view(8, 64) * c).view(8, 8, 8),
+                "return GEMM-derived views directly",
+            ),
         ),
+        name_fn=lambda case: case[0],
     )
     def test_bmm_capture_rejects_axis_changing_views(self, case):
+        _, shape, epilogue, fix = case
         a, b = torch.randn(8, 8, 8), torch.randn(8, 8, 8)
-        shape = {
-            "cast_column": (8, 1),
-            "squeezed_row": (8, 1, 8),
-            "flattened_acc": (8, 1),
-        }.get(case, (8,))
 
         def fn(a, b, capture):
-            def epilogue(acc):
-                if case == "flattened_acc":
-                    # Eager scales each batch; a [B, 1] capture would read as a column.
-                    return (acc.view(8, 64) * capture).view(8, 8, 8)
-                if case == "squeezed_row":
-                    value = capture.squeeze(1)
-                elif case == "cast_column":
-                    value = capture.bfloat16().float().view(8, 1, 1)
-                elif case == "prims_reshape":
-                    value = torch.ops.prims.reshape.default(capture, [8, 1, 1])
-                elif case == "dtype_view":
-                    value = capture.view(torch.int32).float()
-                else:
-                    value = capture.view(8, 1, 1)
-                return acc * value
-
             return flex_gemm(
-                torch.bmm, (a, b), epilogue, kernel_options={"backend": "QUACK"}
+                torch.bmm,
+                (a, b),
+                lambda acc: epilogue(acc, capture),
+                kernel_options={"backend": "QUACK"},
             )
 
-        fix = (
-            "return GEMM-derived views directly"
-            if case == "flattened_acc"
-            else "reshape or reinterpret captures"
-        )
         with self.assertRaisesRegex(
             InductorError, f"preserve batch, row, and column.*{fix}"
         ):
@@ -6119,7 +6129,6 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     def test_mm_local_reduce_feeds_main_through_scaled_source(self, form):
         # A 2-point Hadamard per column pair: y0 = (x0 + x1) / sqrt(2) and
         # y1 = (x0 - x1) / sqrt(2) = (r - 2 * x1) / sqrt(2), with r the pair sum.
-        # The grouped source meets the reduced value only after a capture scale.
         m, n, k = 256, 256, 64
         odd = (torch.arange(n, device="cuda") % 2).float()[None, :]
         scale = 2**-0.5
@@ -6174,7 +6183,10 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
 
         a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
         b = torch.randn(k, n, device="cuda", dtype=torch.bfloat16)
-        actual = torch.compile(fn, backend="inductor", fullgraph=True)(a, b)
+        actual, (code,) = run_and_get_code(
+            torch.compile(fn, backend="inductor", fullgraph=True), a, b
+        )
+        self.assertPhysicalFeedMainCode(code, group)
         self.assertMatchesLowPrecisionEager(
             actual, epilogue_fn(a @ b), epilogue_fn(a.double() @ b.double()), k
         )
@@ -10074,7 +10086,6 @@ class TestFlexGemmBatchedCaptureDevice(FlexGemmTestCase):
                 (a.double() @ weight.double().t()) * gate.double() + residual.double(),
                 self.K,
             )
-        # One dynamic-batch graph serves both batch sizes.
         self.assertEqual(counter.frame_count, 1)
 
     def test_bmm_capture_terminal_dtype_view(self, device):
@@ -10117,7 +10128,7 @@ class TestFlexGemmPackedSelectDevice(FlexGemmTestCase):
     B, M, K, N = 3, 200, 64, 272
     # name: (batched, gate shape, epilogue, uses packed select)
     CASES = {
-        "bmm_row_gate": (
+        "bmm_col_gate": (
             True,
             (B, M, 1),
             lambda acc, gate: torch.where(gate, acc, -1024.0),
@@ -10129,9 +10140,9 @@ class TestFlexGemmPackedSelectDevice(FlexGemmTestCase):
             lambda acc, gate: torch.where(gate, acc, float("nan")),
             True,
         ),
-        "col_gate_signed_zero": (
+        "tile_gate_signed_zero": (
             False,
-            (M, 1),
+            (M, N),
             lambda acc, gate: torch.where(gate, acc.float(), -0.0).to(torch.bfloat16),
             True,
         ),
@@ -10213,10 +10224,10 @@ class TestFlexGemmPackedSelectDevice(FlexGemmTestCase):
         for result, reference in zip(actual, expected, strict=True):
             reference = reference.to(result.dtype)
             self.assertEqual(result, reference, atol=0, rtol=0)
-            if case == "col_gate_signed_zero":
+            if case == "tile_gate_signed_zero":
                 self.assertEqual(result.view(torch.int16), reference.view(torch.int16))
         self.assertFlexGemmGeneratedCode(code)
-        self.assertEqual("packed_bf16_select(" in code, packed)
+        self.assertEqual("flex_gemm_packed_bf16_select(" in code, packed)
 
 
 instantiate_device_type_tests(
@@ -10964,7 +10975,7 @@ class TestFlexGemmExplicitConfigDevice(FlexGemmTestCase):
             ("swapped", dict(swap_ab=True), "a", True),
             ("partial", None, "", False),
             ("k_major_b", {}, "b", False),
-            # Each CTA would hold 80 of B's N columns, 2.5 K-major TF32 atoms.
+            # Each CTA holds 80 of B's N columns (cta_n * 32 = 2560, not % 1024).
             ("k_major_b_partial_atom", dict(tile_n=160), "b", True),
             ("swapped_k_major_partial_atom", dict(tile_n=160, swap_ab=True), "", True),
             ("k_major_b_whole_atoms", dict(tile_n=128), "b", False),
