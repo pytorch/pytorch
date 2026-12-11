@@ -245,3 +245,46 @@ Route to `oncall: cpu inductor` (not generic `oncall: pt2`) when the issue is sp
 - MKLDNN-specific kernel issues
 
 Example: "[Inductor][CPU][float16] LayerNorm outputs NaN" → `oncall: cpu inductor`, NOT `oncall: pt2`
+
+---
+
+## 12. Inductor Topic Labels
+
+Once an issue gets `module: inductor`, add one inductor topic label (two at most) **only when the issue gives concrete evidence for that topic**. Topic owners subscribe to these labels, so a wrong topic pings the wrong person. When unsure, leave the issue with `module: inductor` alone; that is the general Inductor queue.
+
+Evidence that counts:
+- A feature or config the user enabled (e.g. `combo_kernels=True`, CUTLASS in `max_autotune_gemm_backends`)
+- The innermost Inductor frame in the traceback (e.g. `fx_passes/split_cat.py`, `codegen/cutedsl/`)
+- An API or op the issue is explicitly about (e.g. `torch._scaled_mm`, nested/jagged tensors)
+
+A symptom alone (wrong result, slow kernel, recompiles) is not evidence of a topic. Don't guess the root cause.
+
+Keep `module: inductor` alongside any `inductor:` label. CPU-only Inductor issues still go to `oncall: cpu inductor` without a topic label. labels.json describes what each label covers; common signals:
+
+| Signal | Label |
+|--------|-------|
+| `scheduler.py` frames, missed or bad fusion between kernels | `inductor: scheduler and fusion` |
+| `combo_kernels` | `inductor: combo kernels` |
+| `triton.mix_order_reduction`, fused layernorm/rmsnorm backward reductions | `inductor: mix order reductions` |
+| `max_autotune` Triton GEMM templates, template epilogue/prologue fusion | `inductor: templates` |
+| CUTLASS GEMM backend | `inductor: cutlass` |
+| NVGEMM backend | `inductor: nvgemm` |
+| `codegen/cutedsl/`, CuTeDSL kernels | `inductor: cutedsl backend` |
+| `torch._scaled_mm`, `_grouped_mm`, fp8 GEMM lowering | `inductor: scaled mm and grouped mm` |
+| `fx_passes/split_cat.py` | `inductor: split cat passes` |
+| `fx_passes/group_batch_fusion.py` | `inductor: group and batch fusion` |
+| `fx_passes/pad_mm.py`, `shape_padding` | `inductor: pad mm` |
+| Collective bucketing (`fx_passes/bucketing.py`, FSDP/DDP comm fusion) | `inductor: collective bucketing` |
+| `fx_passes/overlap_scheduling.py`, compute/comm overlap | `inductor: overlap scheduler` |
+| `runtime/triton_heuristics.py`, `coordinate_descent_tuning`, autotune failures | `inductor: triton autotuner` |
+| Static CUDA/Triton launcher | `inductor: triton launcher` |
+| FX graph cache, autotune cache, precompile/standalone compile artifacts | `compile-cache` |
+| Compile worker subprocesses, `compile_threads` | `inductor: compile worker pools` |
+| Missing or wrong lowering for a specific aten op (`lowering.py`) | `inductor: lowerings` |
+| `assert_size_stride` failures, `as_strided`/storage offset bugs | `inductor: views and strides` |
+| `rand`/`dropout` differences vs eager, Philox seeds | `inductor: rng` |
+| `sort`, `cumsum`, `searchsorted` and other scans | `inductor: sort and scan` |
+
+Existing labels also cover Inductor topics: `module: cuda graphs`, `module: flex attention`, `module: user triton`, `module: reinplacing`, `module: compiled streams`, `module: higher order operators` (`torch.cond`, `while_loop`, ...), `module: custom-operators`, `module: dynamic shapes`, `module: rocm` (AMD-specific Inductor issues), `module: decompositions`, `module: determinism`, `module: xpu`, `module: mps`, `module: mtia`, `module: pallas`, `topic: inductor halide backend`, and `module: aotinductor` (routes to `oncall: export`).
+
+Some topic labels have no owner yet; apply them by the same evidence rule. Issues with them are handled by the general Inductor queue until an owner subscribes.
