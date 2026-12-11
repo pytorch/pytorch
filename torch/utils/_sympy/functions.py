@@ -310,6 +310,13 @@ class FloorDiv(sympy.Function):
                 return sympy.Integer(math.floor(r))
         if isinstance(base, sympy.Integer) and isinstance(divisor, sympy.Integer):
             return sympy.Integer(int(base) // int(divisor))
+        if isinstance(base, sympy.Number) and isinstance(divisor, sympy.Number):
+            # FloorDiv over non-integer numeric operands (Float bounds from a
+            # fractional scale factor, Rational bounds, or a mix) stayed
+            # unevaluated, so ordering two of them in value_ranges min/max
+            # raised on the resulting Relational. Fold using sympy arithmetic,
+            # which also handles quotients that overflow a Python float.
+            return sympy.floor(base / divisor)
         if isinstance(base, FloorDiv):
             return FloorDiv(base.args[0], base.args[1] * divisor)
 
