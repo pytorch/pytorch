@@ -4241,6 +4241,11 @@ class UserDefinedObjectVariable(UserDefinedVariable):
     ) -> VariableTracker:
         """Handle data descriptors found on the type MRO (property, _tuplegetter, etc.)."""
 
+        get_fn = inspect.getattr_static(type(type_attr), "__get__", None)
+        if isinstance(get_fn, types.FunctionType):
+            # Honor Python __get__ overrides before builtin descriptor handling.
+            return self.invoke_descriptor_get(tx, name, type_attr, source)
+
         # TODO - Check what is this _is_c_defined_property and if this handling should be moved inside the PropertyVariable.
         if isinstance(type_attr, property) and not self._is_c_defined_property(
             type_attr
@@ -4250,6 +4255,22 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             # descriptor protocol and skip past the property wrapper.
             if self.cls_source is not None:
                 source = self.get_source_by_walking_mro(tx, name)
+
+                if get_fn is property.__get__:
+                    install_guard(source.make_guard(GuardBuilder.TYPE_MATCH))
+
+                    if type(type_attr) is not property:
+                        get_fn_source = mro_attr_source(
+                            tx,
+                            type(type_attr),
+                            TypeSource(source),
+                            "__get__",
+                        )
+
+                        if get_fn_source is not None:
+                            install_guard(
+                                get_fn_source.make_guard(GuardBuilder.ID_MATCH)
+                            )
             prop_vt = variables.PropertyVariable.create(type_attr, source)
             return prop_vt.tp_descr_get_impl(
                 tx, self, self.tp_getattro_impl(tx, "__class__")
@@ -4297,11 +4318,6 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             return tg_vt.tp_descr_get_impl(
                 tx, self, self.tp_getattro_impl(tx, "__class__")
             )
-
-        get_fn = inspect.getattr_static(type(type_attr), "__get__", None)
-        if isinstance(get_fn, types.FunctionType):
-            # User-defined data descriptor with a Python __get__.
-            return self.invoke_descriptor_get(tx, name, type_attr, source)
 
         # TODO - Check when are these called - and if we need to create new VTs.
         # Remaining C-level data descriptors (Cython attrs, etc.)
@@ -4503,12 +4519,10 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             )
 
         owner_var = VariableTracker.build(tx, type(self.value))
-        # descriptor_get_source is type(descriptor).__get__, which is already
-        # the function; it has no __func__ to unwrap.
-        get_fn = descriptor.__get__.__func__  # type: ignore[union-attr]
-        if descriptor_source is not None and self.source is None:
-            # An object constructed during tracing (see build_mro_method). Name
-            # __get__ through type(descriptor).__dict__: its code guard then sits
+        # Special methods are resolved on the type, ignoring instance attributes.
+        get_fn = inspect.getattr_static(type(descriptor), "__get__")
+        if descriptor_source is not None:
+            # Name __get__ through type(descriptor).__dict__: its code guard sits
             # on a tag-safe TypeDict source, not on a GetAttr accessor off
             # TypeSource.
             get_fn_source = mro_attr_source(
