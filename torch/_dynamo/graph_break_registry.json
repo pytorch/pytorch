@@ -4409,6 +4409,56 @@
       ]
     }
   ],
+  "GB6840": [
+    {
+      "Gb_type": "Class construction with a custom __set_name__",
+      "Context": "str(type(value))",
+      "Explanation": "Dynamo cannot replay custom class construction hooks.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
+  "GB3519": [
+    {
+      "Gb_type": "Class construction with a custom __init_subclass__",
+      "Context": "str(base)",
+      "Explanation": "Dynamo cannot replay custom class construction hooks.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
+  "GB5715": [
+    {
+      "Gb_type": "Class construction with custom __slots__",
+      "Context": "str(type(slots))",
+      "Explanation": "Dynamo cannot replay callbacks from iterating this __slots__ value during class construction.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
+  "GB0830": [
+    {
+      "Gb_type": "Class namespace dictionary with a custom key",
+      "Context": "str(type(raw_key))",
+      "Explanation": "Dynamo cannot construct an example class dictionary that can invoke user hash or equality callbacks.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
+  "GB2331": [
+    {
+      "Gb_type": "Unsupported class namespace value",
+      "Context": "str(vt)",
+      "Explanation": "Dynamo cannot construct an example class with this value in its namespace.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
   "GB0507": [
     {
       "Gb_type": "length_hint with a non-constant default",
@@ -5231,6 +5281,26 @@
       "Gb_type": "unimplemented builtin op vars() with no arguments",
       "Context": "vars: {self} {args}",
       "Explanation": "Dynamo does not know how to trace builtin operator {self.fn} with no arguments",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
+  "GB2141": [
+    {
+      "Gb_type": "Reconstruct property after clearing getter documentation",
+      "Context": "str(self.fget)",
+      "Explanation": "Dynamo cannot reconstruct this property's inferred-documentation state after its getter documentation was cleared.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
+  "GB2603": [
+    {
+      "Gb_type": "Property documentation inference from a custom accessor",
+      "Context": "str(fget)",
+      "Explanation": "Dynamo cannot reconstruct inferred property documentation without repeating this accessor's attribute callbacks.",
       "Hints": [
         "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
       ]

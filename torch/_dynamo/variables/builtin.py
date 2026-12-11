@@ -81,6 +81,8 @@ from ..utils import (
     istype,
     no_keywords,
     numpy_operator_wrapper,
+    object_delattr_ignore_descriptor,
+    object_setattr_ignore_descriptor,
     proxy_args_kwargs,
     raise_args_mismatch,
     specialize_symnode,
@@ -89,6 +91,8 @@ from ..utils import (
 )
 from .base import (
     AsPythonConstantNotImplementedError,
+    AttributeMutationNew,
+    AttrMutationKind,
     GetSet,
     Member,
     Method,
@@ -99,7 +103,12 @@ from .base import (
     VariableTracker,
 )
 from .constant import ConstantVariable
-from .dicts import ConstDictVariable, DictItemsVariable, DictKeysVariable
+from .dicts import (
+    ConstDictVariable,
+    DictItemsVariable,
+    DictKeysVariable,
+    HashableTracker,
+)
 from .lists import BaseListVariable, ListVariable, TupleIteratorVariable, TupleVariable
 from .misc import CellVariable, NullVariable
 from .object_protocol import (
@@ -1819,7 +1828,7 @@ class BuiltinVariable(TypeVariable):
         no_keywords(tx, "vars", kwargs)
         check_positional(tx, "vars", len(args), 0, 1)
         if len(args) == 0:
-            return self._call_frame_locals_snapshot(tx)
+            return self.call_locals(tx)
         # vars(obj) is obj.__dict__ if __dict__ is present else TypeError
         try:
             return args[0].tp_getattro_impl(tx, "__dict__")
@@ -1831,6 +1840,10 @@ class BuiltinVariable(TypeVariable):
     ) -> VariableTracker:
         if len(args) != 0:
             raise_observed_exception(TypeError, tx)
+        from ..symbolic_convert import InliningClassBodyInstructionTranslator
+
+        if isinstance(tx, InliningClassBodyInstructionTranslator):
+            return tx.namespace
         return self._call_frame_locals_snapshot(tx)
 
     @staticmethod
@@ -2070,6 +2083,19 @@ class BuiltinVariable(TypeVariable):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
+        if (
+            self.fn is operator.getitem
+            and len(args) == 2
+            and not kwargs
+            and isinstance(args[0], variables.UserDefinedClassVariable)
+            and args[0].value is dataclasses.InitVar
+            and type(args[0].value) is type
+        ):
+            return (
+                args[0]
+                .tp_getattro_impl(tx, "__class_getitem__")
+                .call_function(tx, args[1:], {})
+            )
         if self.fn is type and len(args) == 3:
             unimplemented(
                 gb_type="Dynamic class creation with type",
@@ -2174,6 +2200,17 @@ class BuiltinVariable(TypeVariable):
         if not torch._dynamo.config.enable_trace_load_build_class:
             fail(args, kwargs)
 
+        if check_constant_args(args[1:], kwargs):
+            const_args, const_kwargs = self.unwrap_unspec_args_kwargs(
+                list(args[1:]), kwargs
+            )
+            metaclass = const_kwargs.get("metaclass", type)
+            bases = const_args[1:]
+            if metaclass is type and all(type(base) is type for base in bases):
+                return self._trace_class_body(
+                    tx, args[0], const_args, const_kwargs, args[2:]
+                )
+
         try:
             if isinstance(args[0], variables.NestedUserFunctionVariable):
                 fn = args[0].get_function(allow_sourced_cells=True)
@@ -2201,6 +2238,348 @@ class BuiltinVariable(TypeVariable):
             return VariableTracker.build(tx, r)
         else:
             fail(args, kwargs)
+
+    def _trace_class_body(self, tx, fn, args, kwargs, base_vts):
+        # CPython evaluates the body in a separate namespace before calling type.
+        # Trace those allocations so normal side effects retain their provenance.
+        from ..symbolic_convert import InliningClassBodyInstructionTranslator
+        from .object_protocol import lookup_mro_attr, mro_attr_source
+
+        def check_subclass_hooks():
+            for base, base_vt in zip(args[1:], base_vts):
+                hook = lookup_mro_attr(tx, base, "__init_subclass__", base_vt.source)
+                raw_hook = inspect.getattr_static(base, "__init_subclass__")
+                effective_hook = hook.raw_value
+                if hook.value is not None and hook.value.is_python_constant():
+                    effective_hook = hook.value.as_python_constant()
+                if (
+                    effective_hook is not object.__dict__["__init_subclass__"]
+                    or raw_hook is not object.__dict__["__init_subclass__"]
+                ):
+                    unimplemented(
+                        gb_type="Class construction with a custom __init_subclass__",
+                        context=str(base),
+                        explanation="Dynamo cannot replay custom class construction hooks.",
+                        hints=[*graph_break_hints.SUPPORTABLE],
+                    )
+                if base_vt.source is not None:
+                    hook_source = mro_attr_source(
+                        tx, base, base_vt.source, "__init_subclass__"
+                    )
+                    if hook_source is None:
+                        raise AssertionError("Expected object's __init_subclass__")
+                    install_guard(hook_source.make_guard(GuardBuilder.ID_MATCH))
+
+        check_subclass_hooks()
+        tracer = InliningClassBodyInstructionTranslator(
+            tx,
+            fn.get_code(),
+            fn.bind_args(tx, [], {}),
+            tx.symbolic_globals,
+            tx.symbolic_torch_function_state,
+            tx.symbolic_stream_state,
+            fn,
+        )
+        tracer.inline_call_()
+        cache: dict[VariableTracker, Any] = {}
+
+        def safe_key(key):
+            if type(key) in (tuple, frozenset):
+                return all(safe_key(item) for item in key)
+            return type(key) in (
+                str,
+                int,
+                bool,
+                bytes,
+                float,
+                complex,
+                type(None),
+                type,
+            )
+
+        def example(vt: VariableTracker) -> Any:
+            # Materialize type's example namespace without executing the body again.
+            result: Any = None
+            vt = vt.realize()
+            if vt in cache:
+                return cache[vt]
+            if isinstance(vt, CellVariable):
+                result = types.CellType()
+                cache[vt] = result
+                contents = vt._current_contents(tx)
+                if contents is not None:
+                    result.cell_contents = example(contents)
+                    tx.output.side_effects.track_cell_existing(None, result, contents)
+            elif vt.source is not None:
+                result = tx.output.resolve_source_value(vt.source)
+            elif isinstance(vt, variables.UserDefinedObjectVariable):
+                if not isinstance(vt.mutation_type, AttributeMutationNew):
+                    return vt.as_python_constant()
+                result = vt.value
+                cache[vt] = result
+                for name, value in tx.output.side_effects.store_attr_mutations.get(
+                    vt, {}
+                ).items():
+                    kind = tx.output.side_effects.get_attr_mutation_kind(vt, name)
+                    if kind is AttrMutationKind.INSTANCE_DICT:
+                        if isinstance(value, variables.DeletedVariable):
+                            try:
+                                object_delattr_ignore_descriptor(result, name)
+                            except KeyError:
+                                pass
+                        else:
+                            object_setattr_ignore_descriptor(
+                                result, name, example(value)
+                            )
+                    elif isinstance(value, variables.DeletedVariable):
+                        try:
+                            object.__delattr__(result, name)
+                        except AttributeError:
+                            pass
+                    else:
+                        object.__setattr__(result, name, example(value))
+            elif isinstance(vt, ConstDictVariable):
+                result = dict[Any, Any]()
+                cache[vt] = result
+                for key, value in vt.items.items():
+                    raw_key = example(key.vt)
+                    if not safe_key(raw_key):
+                        unimplemented(
+                            gb_type="Class namespace dictionary with a custom key",
+                            context=str(type(raw_key)),
+                            explanation="Dynamo cannot construct an example class dictionary that can invoke user hash or equality callbacks.",
+                            hints=[*graph_break_hints.SUPPORTABLE],
+                        )
+                    result[raw_key] = example(value)
+            elif isinstance(vt, ListVariable):
+                result = list[Any]()
+                cache[vt] = result
+                result.extend(example(item) for item in vt.items)
+            elif isinstance(vt, TupleVariable):
+                result = tuple(example(item) for item in vt.items)
+            elif isinstance(vt, variables.MappingProxyVariable):
+                result = types.MappingProxyType(example(vt.dv_dict))
+            elif isinstance(vt, variables.NestedUserFunctionVariable):
+                result = types.FunctionType(
+                    vt.get_code(),
+                    vt.f_globals,
+                    vt.fn_name.as_python_constant(),
+                    None if vt.defaults is None else example(vt.defaults),
+                    None if vt.closure is None else example(vt.closure),
+                )
+                if vt.kwdefaults is not None:
+                    result.__kwdefaults__ = example(vt.kwdefaults)
+                if vt.annotations is not None:
+                    annotations = example(vt.annotations)
+                    if isinstance(annotations, tuple):
+                        annotations = dict(zip(annotations[::2], annotations[1::2]))
+                    result.__annotations__ = annotations
+                cache[vt] = result
+                for name, value in tx.output.side_effects.store_attr_mutations.get(
+                    vt, {}
+                ).items():
+                    if isinstance(value, variables.DeletedVariable):
+                        if name in result.__dict__ or name in ("__doc__", "__module__"):
+                            delattr(result, name)
+                    else:
+                        setattr(result, name, example(value))
+            elif isinstance(vt, variables.StaticMethodVariable):
+                result = staticmethod(example(vt.descriptor))
+            elif isinstance(vt, variables.ClassMethodVariable):
+                result = classmethod(example(vt.descriptor))
+            elif isinstance(vt, variables.TracedPropertyVariable):
+                from .descriptors import _create_traced_property
+
+                result = _create_traced_property(
+                    example(vt.fget),
+                    example(vt.fset),
+                    example(vt.fdel),
+                    example(vt.doc),
+                    vt.getter_doc,
+                )
+            else:
+                try:
+                    result = vt.as_python_constant()
+                except NotImplementedError:
+                    unimplemented(
+                        gb_type="Unsupported class namespace value",
+                        context=str(vt),
+                        explanation="Dynamo cannot construct an example class with this value in its namespace.",
+                        hints=[*graph_break_hints.SUPPORTABLE],
+                    )
+            cache[vt] = result
+            return result
+
+        namespace = {
+            key.vt.as_python_constant(): example(value)
+            for key, value in tracer.namespace.items.items()
+        }
+        if "__slots__" in namespace:
+            slots = namespace["__slots__"]
+            slots_vt = tracer.namespace.items[
+                HashableTracker(ConstantVariable.create("__slots__"))
+            ].realize()
+            if type(slots) is str:
+                slots_vt.as_python_constant()
+            elif type(slots) in (tuple, list, dict):
+                items = slots_vt.unpack_var_sequence(tx)
+                names = [item.as_python_constant() for item in items]
+                if all(type(name) is str for name in names):
+                    if type(slots) is dict:
+                        if not isinstance(slots_vt, ConstDictVariable):
+                            raise AssertionError("Expected a slots dictionary")
+                        namespace["__slots__"] = {
+                            name: slots_vt.items[
+                                HashableTracker(item)
+                            ].as_python_constant()
+                            for name, item in zip(names, items)
+                        }
+                    else:
+                        namespace["__slots__"] = type(slots)(names)
+                else:
+                    unimplemented(
+                        gb_type="Class construction with custom __slots__",
+                        context=str(type(slots)),
+                        explanation="Dynamo cannot replay callbacks from iterating this __slots__ value during class construction.",
+                        hints=[*graph_break_hints.SUPPORTABLE],
+                    )
+            else:
+                unimplemented(
+                    gb_type="Class construction with custom __slots__",
+                    context=str(type(slots)),
+                    explanation="Dynamo cannot replay callbacks from iterating this __slots__ value during class construction.",
+                    hints=[*graph_break_hints.SUPPORTABLE],
+                )
+
+        def set_name_hook(vt):
+            source = TypeSource(vt.source) if vt.source is not None else None
+            if isinstance(vt, variables.UserDefinedObjectVariable):
+                source = vt.cls_source
+            klass = vt.python_type()
+            hook = lookup_mro_attr(tx, klass, "__set_name__", source)
+            if source is not None:
+                mro_attr_source(tx, klass, source, "__set_name__")
+                install_guard(
+                    TypeMROSource(source).make_guard(GuardBuilder.SEQUENCE_LENGTH)
+                )
+            return hook
+
+        construction_hooks: list[tuple[VariableTracker, VariableTracker]] = []
+        field_names: set[str] = set()
+        for key, value_vt in tracer.namespace.items.items():
+            value = namespace[key.vt.as_python_constant()]
+            if isinstance(value_vt, variables.TracedPropertyVariable):
+                construction_hooks.append((value_vt, key.vt))
+                continue
+            hook = set_name_hook(value_vt)
+            if (
+                hook.is_missing
+                and mro_lookup(type(value), "__set_name__") is NO_SUCH_SUBOBJ
+            ):
+                continue
+            if type(value) is dataclasses.Field and isinstance(
+                value_vt, variables.UserDefinedObjectVariable
+            ):
+                default = value_vt.tp_getattro_impl(tx, "default")
+                default_hook = set_name_hook(default)
+                raw_default_hook = mro_lookup(type(value.default), "__set_name__")
+                if default_hook.is_missing and raw_default_hook is NO_SUCH_SUBOBJ:
+                    method = value_vt.tp_getattro_impl(tx, "__set_name__")
+                    construction_hooks.append((method, key.vt))
+                    field_names.add(key.vt.as_python_constant())
+                    namespace[key.vt.as_python_constant()] = None
+                    continue
+            unimplemented(
+                gb_type="Class construction with a custom __set_name__",
+                context=str(type(value)),
+                explanation="Dynamo cannot replay custom class construction hooks.",
+                hints=[*graph_break_hints.SUPPORTABLE],
+            )
+        code = compile(
+            "locals().update(_dynamo_namespace)", "<dynamo class body>", "exec"
+        )
+        body = types.FunctionType(code, {"_dynamo_namespace": namespace})
+        try:
+            result = builtins.__build_class__(
+                body, *args, **{k: v for k, v in kwargs.items() if k == "metaclass"}
+            )
+        except Exception as exc:
+            raise_observed_exception(type(exc), tx, args=list(exc.args))
+        cls_vt = VariableTracker.build(tx, result)
+        replay_namespace = bool(construction_hooks) or any(
+            (
+                isinstance(value, (ConstDictVariable, ListVariable, TupleVariable))
+                and not key.vt.is_constant_match("__static_attributes__")
+            )
+            or isinstance(value, variables.TracedPropertyVariable)
+            or (
+                isinstance(value, variables.NestedUserFunctionVariable)
+                and (
+                    value.defaults is not None
+                    or value.kwdefaults is not None
+                    or value.closure is not None
+                    or tx.output.side_effects.has_pending_mutation(value)
+                )
+            )
+            for key, value in tracer.namespace.items.items()
+        )
+        for key, value in tracer.namespace.items.items():
+            name = key.vt.as_python_constant()
+            if isinstance(value, variables.NestedUserFunctionVariable):
+                if name == "__new__":
+                    value = variables.StaticMethodVariable.create(value)
+                elif name in ("__class_getitem__", "__init_subclass__"):
+                    value = variables.ClassMethodVariable.create(value)
+            if key.vt.is_constant_match("__classcell__"):
+                tx.output.side_effects.track_object_existing(
+                    cache[value], value, AttributeMutationNew
+                )
+                tx.output.side_effects.store_cell(value, cls_vt)
+            elif (
+                replay_namespace
+                and (value.source is None or name == "__slots__" or name in field_names)
+                and (
+                    name in field_names
+                    or isinstance(
+                        value,
+                        (
+                            ConstDictVariable,
+                            ListVariable,
+                            TupleVariable,
+                            variables.NestedUserFunctionVariable,
+                            variables.StaticMethodVariable,
+                            variables.ClassMethodVariable,
+                            variables.TracedPropertyVariable,
+                        ),
+                    )
+                )
+                and not key.vt.is_constant_match("__static_attributes__")
+            ):
+                if result not in tx.output.side_effects:
+                    tx.output.side_effects.track_object_existing(
+                        result, cls_vt, AttributeMutationNew
+                    )
+                tx.output.side_effects.store_attr(cls_vt, name, value)
+        for method, name in construction_hooks:
+            if isinstance(method, variables.TracedPropertyVariable):
+                method._set_name(tx, name)
+            else:
+                method.call_function(tx, [cls_vt, name], {})
+        check_subclass_hooks()
+        subclass_kwargs = {k: v for k, v in kwargs.items() if k != "metaclass"}
+        if subclass_kwargs:
+            # CPython validates these keywords after __set_name__, but layout
+            # and slots errors above must still precede construction hooks.
+            # Native keyword errors use the receiver's current qualified name.
+            for name in ("__name__", "__qualname__"):
+                if tx.output.side_effects.has_pending_mutation_of_attr(cls_vt, name):
+                    value = tx.output.side_effects.load_attr(cls_vt, name)
+                    type.__setattr__(result, name, value.as_python_constant())
+            try:
+                super(result, result).__init_subclass__(**subclass_kwargs)
+            except Exception as exc:
+                raise_observed_exception(type(exc), tx, args=list(exc.args))
+        return cls_vt
 
     def _call_min_max(
         self,
@@ -2879,6 +3258,24 @@ class BuiltinVariable(TypeVariable):
         self, tx: "InstructionTranslatorBase", func: VariableTracker
     ) -> VariableTracker:
         return variables.ClassMethodVariable.create(func)
+
+    def call_property(self, tx, *args, **kwargs):
+        check_positional(tx, "property", len(args), 0, 4)
+        names = ("fget", "fset", "fdel", "doc")
+        values = dict(zip(names, args))
+        for name, value in kwargs.items():
+            if name not in names:
+                raise_type_error(
+                    tx, f"'{name}' is an invalid keyword argument for property()"
+                )
+            if name in values:
+                raise_type_error(
+                    tx, f"argument for property() given by name ('{name}') and position"
+                )
+            values[name] = value
+        return variables.TracedPropertyVariable.from_accessors(
+            tx, *(values.get(name, ConstantVariable.create(None)) for name in names)
+        )
 
     def call_staticmethod(
         self, tx: "InstructionTranslatorBase", func: VariableTracker
