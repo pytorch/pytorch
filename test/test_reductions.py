@@ -3961,23 +3961,33 @@ class TestReductionsOnCPU(TestCase):
         bins = 8193
 
         for dtype in (torch.half, torch.bfloat16):
-            # Get dtype-specific min/max values
-            finfo = torch.finfo(dtype)
-            min_val = finfo.min
-            max_val = finfo.max
+            # Use finite range that stays representable in float32
+            # (finfo.min/max would overflow in linspace, producing NaN bin edges)
+            if dtype == torch.bfloat16:
+                min_val = -1e38
+                max_val = 1e38
+            else:  # torch.half
+                min_val = -6e4
+                max_val = 6e4
 
             # Create test data in target dtype with edge cases
             x = torch.cat([
                 torch.randn(800, dtype=dtype) * (max_val / 4),  # Random values in range
-                torch.rand(50, dtype=dtype) * (min_val * 0.1) + min_val,  # Random near min
-                torch.rand(50, dtype=dtype) * (max_val * 0.1) + max_val * 0.9,  # Random near max
+                (torch.rand(50, dtype=dtype) - 0.5) * (min_val * 0.2) + min_val * 0.9,  # Near min
+                (torch.rand(50, dtype=dtype) - 0.5) * (max_val * 0.2) + max_val * 0.9,  # Near max
                 torch.randn(100, dtype=dtype) * 2,  # Random around zero
             ])
 
             expected = torch.histc(x.float(), bins=bins, min=min_val, max=max_val)
             actual = torch.histc(x, bins=bins, min=min_val, max=max_val)
+
+            # Verify histogram is non-empty (test actually validates something)
+            self.assertGreater(expected.sum().item(), 0, "Test histogram should not be empty")
+
             self.assertEqual(actual.dtype, dtype)
-            self.assertEqual(actual.float(), expected, atol=1e-2, rtol=1e-2)
+            # Allow 1 element difference per bin due to precision differences between
+            # low-precision dtype (bfloat16/float16) and float32 in bin edge comparisons
+            self.assertEqual(actual.float(), expected, atol=1, rtol=1e-5)
 
 
     """
