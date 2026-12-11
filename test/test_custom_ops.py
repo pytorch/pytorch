@@ -4,6 +4,7 @@
 import collections
 import contextlib
 import gc
+import inspect
 import io
 import itertools
 import os
@@ -13,6 +14,7 @@ import sys
 import tempfile
 import typing
 import unittest
+import warnings
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -1484,11 +1486,20 @@ TORCH_LIBRARY(_test_pyobject_dispatch_cpp_fallback_torch_function, m) {
                     custom_ops._destroy(f"{self.test_ns}::foo")
 
     def test_supported_param_types(self):
-        for typ in torch._library.infer_schema.SUPPORTED_PARAM_TYPES:
+        for (
+            typ,
+            schema_typ,
+        ) in torch._library.infer_schema.SUPPORTED_PARAM_TYPES.items():
+            ctx = (
+                self.assertWarnsRegex(FutureWarning, "deprecated")
+                if schema_typ in ("Tensor[]?", "Tensor?[]?")
+                else contextlib.nullcontext()
+            )
+            with ctx:
 
-            @custom_ops.custom_op(f"{TestCustomOp.test_ns}::foo")
-            def foo(x: Tensor, y: typ) -> Tensor:
-                raise NotImplementedError
+                @custom_ops.custom_op(f"{TestCustomOp.test_ns}::foo")
+                def foo(x: Tensor, y: typ) -> Tensor:
+                    raise NotImplementedError
 
             yeet = None
 
@@ -2596,6 +2607,280 @@ Dynamic shape operator
             self.assertTrue(torch._library.utils.is_tensorlist_like_type(a))
         for a in non_tensorlists:
             self.assertFalse(torch._library.utils.is_tensorlist_like_type(a))
+
+    def test_is_supported_custom_op_schema_type(self):
+        for schema_str in (
+            "foo(Tensor x) -> Tensor",
+            "foo(Tensor? x) -> Tensor?",
+            "foo(Tensor[] x) -> Tensor[]",
+            "foo(Tensor?[] x) -> Tensor?[]",
+            "foo(Tensor[2] x) -> (Tensor, Tensor[])",
+            "foo(Tensor(a!) x, Tensor(b!)[] y, Tensor(c!)?[] z) -> Tensor(a!)",
+            "foo(int a, float? b, bool[] c, str d, Scalar e, Device? f, SymInt[] g) -> int",
+            # Return types are not inspected by DispatchKeyExtractor and must not warn.
+            "foo(Tensor x) -> Tensor[][]",
+            "foo(Tensor x) -> (Tensor a, Tensor[][] b)",
+            "foo(Tensor x) -> Tensor[]?",
+            "foo(Tensor x) -> ((Tensor, Tensor))",
+        ):
+            parsed = torch._C.parse_schema(schema_str)
+            self.assertEqual(
+                torch._library.utils.find_unsupported_custom_op_schema_types(parsed),
+                [],
+            )
+
+        for schema_str, expected in (
+            (
+                "foo(Tensor[][][][] x) -> Tensor",
+                [("argument 'x'", "List[List[List[List[Tensor]]]]")],
+            ),
+            ("foo(Tensor[][] x) -> Tensor", [("argument 'x'", "List[List[Tensor]]")]),
+            (
+                "foo(Tensor[]? x) -> Tensor",
+                [("argument 'x'", "Optional[List[Tensor]]")],
+            ),
+            (
+                "foo(Tensor?[]? x) -> Tensor",
+                [("argument 'x'", "Optional[List[Optional[Tensor]]]")],
+            ),
+            (
+                "foo(Dict(str, Tensor) x) -> Tensor",
+                [("argument 'x'", "Dict[str, Tensor]")],
+            ),
+            (
+                "foo((Tensor, Tensor) x) -> Tensor",
+                [("argument 'x'", "Tuple[Tensor, Tensor]")],
+            ),
+            (
+                "foo(Union(Tensor, int) x) -> Tensor",
+                [("argument 'x'", "Union[Tensor, int]")],
+            ),
+        ):
+            self.assertEqual(
+                torch._library.utils.find_unsupported_custom_op_schema_types(
+                    schema_str
+                ),
+                expected,
+            )
+
+    def test_define_warns_for_unsupported_tensor_schema_types(self):
+        cases = (
+            (
+                "op_4d",
+                "op_4d(Tensor[][][][] x) -> Tensor",
+                "List[List[List[List[Tensor]]]]",
+            ),
+            ("op_2d", "op_2d(Tensor[][] x) -> Tensor", "List[List[Tensor]]"),
+            (
+                "op_opt_list",
+                "op_opt_list(Tensor[]? x) -> Tensor",
+                "Optional[List[Tensor]]",
+            ),
+            (
+                "op_dict",
+                "op_dict(Dict(str, Tensor) x) -> Tensor",
+                "Dict[str, Tensor]",
+            ),
+            (
+                "op_tuple",
+                "op_tuple((Tensor, Tensor) x) -> Tensor",
+                "Tuple[Tensor, Tensor]",
+            ),
+            (
+                "op_overload",
+                "op_overload.bar(Tensor[][] x) -> Tensor",
+                f"'{self.test_ns}::op_overload.bar'",
+            ),
+        )
+        with torch.library._scoped_library(self.test_ns, "FRAGMENT") as lib:
+            for op_name, schema_str, expected_substr in cases:
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always", FutureWarning)
+                    lib.define(schema_str)
+                fws = [w for w in caught if issubclass(w.category, FutureWarning)]
+                self.assertEqual(len(fws), 1)
+                self.assertIn(expected_substr, str(fws[0].message))
+                self.assertIn("deprecated", str(fws[0].message))
+                self.assertTrue(hasattr(getattr(torch.ops, self.test_ns), op_name))
+
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", FutureWarning)
+                lib.define("op_multi(Tensor[][] x, Tensor[]? y) -> Tensor[][]")
+            fws = [w for w in caught if issubclass(w.category, FutureWarning)]
+            self.assertEqual(len(fws), 1)
+            msg = str(fws[0].message)
+            self.assertIn("argument 'x'", msg)
+            self.assertIn("argument 'y'", msg)
+            self.assertNotIn("return", msg)
+
+    def test_define_does_not_warn_for_supported_schema_types(self):
+        schemas = [
+            "ok_tensor(Tensor x) -> Tensor",
+            "ok_opt(Tensor? x) -> Tensor?",
+            "ok_list(Tensor[] x) -> Tensor[]",
+            "ok_list_opt(Tensor?[] x) -> Tensor?[]",
+            "ok_fixed_list(Tensor[2] x) -> (Tensor, Tensor[])",
+            "ok_mut(Tensor(a!) x, Tensor(b!)[] y, Tensor(c!)?[] z) -> Tensor(a!)",
+            "ok_scalars(int a, float? b, bool[] c, str d, Scalar e, ScalarType? f, Device? g, SymInt[] h, Generator? gen) -> (int, float)",
+            "ok_ret_2d(Tensor x) -> Tensor[][]",
+            "ok_ret_opt_list(Tensor x) -> Tensor[]?",
+            "ok_ret_nested_tuple(Tensor x) -> ((Tensor, Tensor))",
+        ]
+        type_name = "torch.testing.OpaqueSupportedTypeTest"
+        if torch._C._is_opaque_type_registered(type_name):
+            torch._C._unregister_opaque_type(type_name)
+        torch._C._register_opaque_type(type_name)
+        self.addCleanup(torch._C._unregister_opaque_type, type_name)
+        schemas.append(f"ok_opaque({type_name} a) -> Tensor")
+
+        with torch.library._scoped_library(self.test_ns, "FRAGMENT") as lib:
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", FutureWarning)
+                for schema_str in schemas:
+                    lib.define(schema_str)
+            fws = [w for w in caught if issubclass(w.category, FutureWarning)]
+            self.assertEqual(fws, [])
+
+    def test_define_warning_as_error_and_stacklevel(self):
+        def _cur_line() -> int:
+            frame = inspect.currentframe()
+            if frame is None or frame.f_back is None:
+                raise RuntimeError("Missing caller frame")
+            return frame.f_back.f_lineno
+
+        # Warning-as-error must not leak C++ registration or _keep_alive.
+        with torch.library._scoped_library(self.test_ns, "FRAGMENT") as lib:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", FutureWarning)
+                with self.assertRaises(FutureWarning):
+                    lib.define("err_op(Tensor[][] x) -> Tensor")
+            lib.define("err_op(Tensor x) -> Tensor")
+            self.assertTrue(hasattr(getattr(torch.ops, self.test_ns), "err_op"))
+
+        qualname = f"{self.test_ns}::err_top_op"
+        keep_alive_before = len(torch.library._keep_alive)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", FutureWarning)
+            with self.assertRaises(FutureWarning):
+                torch.library.define(qualname, "(Tensor[][] x) -> Tensor")
+        self.assertEqual(len(torch.library._keep_alive), keep_alive_before)
+
+        # Overwriting an existing valid custom_op under -W error::FutureWarning
+        # must reject the new definition before deregistering the old op, so the
+        # old op remains callable.
+        from torch._library.custom_ops import OPDEF_TO_LIB
+
+        exist_qualname = f"{self.test_ns}::err_overwrite_custom"
+        valid_op = torch.library.custom_op(
+            exist_qualname,
+            lambda x: x + 1,
+            mutates_args=(),
+            schema="(Tensor x) -> Tensor",
+        )
+        old_lib = OPDEF_TO_LIB[exist_qualname]
+
+        def _cleanup_exist():
+            old_lib._destroy()
+            OPDEF_TO_LIB.pop(exist_qualname, None)
+            OPDEFS.pop(exist_qualname, None)
+
+        self.addCleanup(_cleanup_exist)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", FutureWarning)
+            with self.assertRaises(FutureWarning):
+                torch.library.custom_op(
+                    exist_qualname,
+                    lambda x: x[0][0],
+                    mutates_args=(),
+                    schema="(Tensor[][] x) -> Tensor",
+                )
+        self.assertIs(OPDEF_TO_LIB[exist_qualname], old_lib)
+        self.assertIsNotNone(old_lib.m)
+        self.assertIs(OPDEFS[exist_qualname], valid_op)
+        x = torch.tensor([1.0, 2.0])
+        self.assertEqual(valid_op(x), x + 1)
+        self.assertEqual(
+            getattr(torch.ops, self.test_ns).err_overwrite_custom(x), x + 1
+        )
+
+        # Normal warning mode emits a single FutureWarning (no duplicate) for custom_op.
+        single_warn_qualname = f"{self.test_ns}::single_warn_custom"
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", FutureWarning)
+            warn_op = torch.library.custom_op(
+                single_warn_qualname,
+                lambda x: x[0][0],
+                mutates_args=(),
+                schema="(Tensor[][] x) -> Tensor",
+            )
+
+        def _cleanup_single():
+            warn_op._lib._destroy()
+            OPDEF_TO_LIB.pop(single_warn_qualname, None)
+            OPDEFS.pop(single_warn_qualname, None)
+
+        self.addCleanup(_cleanup_single)
+        self.assertEqual(
+            len([w for w in caught if issubclass(w.category, FutureWarning)]), 1
+        )
+
+        # Invalid IMPL / mismatched namespace raise RuntimeError without warning.
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", FutureWarning)
+            with torch.library._scoped_library(self.test_ns, "IMPL") as impl_lib:
+                with self.assertRaises(RuntimeError):
+                    impl_lib.define("impl_err(Tensor[][] x) -> Tensor")
+            with torch.library._scoped_library(self.test_ns, "FRAGMENT") as frag_lib:
+                with self.assertRaises(RuntimeError):
+                    frag_lib.define("other_ns::ns_err(Tensor[][] x) -> Tensor")
+        self.assertEqual(
+            [w for w in caught if issubclass(w.category, FutureWarning)], []
+        )
+
+        # Exact user stacklevel for Library.define, torch.library.define, legacy @define.
+        with torch.library._scoped_library(self.test_ns, "FRAGMENT") as lib:
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", FutureWarning)
+                expected = _cur_line() + 1
+                lib.define("sl_lib(Tensor[][] x) -> Tensor")
+            fws = [w for w in caught if issubclass(w.category, FutureWarning)]
+            self.assertEqual(len(fws), 1)
+            self.assertEqual((fws[0].filename, fws[0].lineno), (__file__, expected))
+
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", FutureWarning)
+                expected = _cur_line() + 1
+                torch.library.define(
+                    f"{self.test_ns}::sl_top", "(Tensor[]? x) -> Tensor", lib=lib
+                )
+            fws = [w for w in caught if issubclass(w.category, FutureWarning)]
+            self.assertEqual(len(fws), 1)
+            self.assertEqual((fws[0].filename, fws[0].lineno), (__file__, expected))
+
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", FutureWarning)
+                expected = _cur_line() + 2
+
+                @torch.library.define(lib, "sl_legacy(Dict(str, Tensor) x) -> Tensor")
+                def _sl_legacy(x):
+                    return x["a"]
+
+            fws = [w for w in caught if issubclass(w.category, FutureWarning)]
+            self.assertEqual(len(fws), 1)
+            self.assertEqual((fws[0].filename, fws[0].lineno), (__file__, expected))
+
+            # Monkeypatching Library.define is respected (not bypassed).
+            orig_define = torch.library.Library.define
+            with patch.object(
+                torch.library.Library,
+                "define",
+                autospec=True,
+                side_effect=orig_define,
+            ) as mock_define:
+                torch.library.define(
+                    f"{self.test_ns}::sl_patched", "(Tensor x) -> Tensor", lib=lib
+                )
+            self.assertEqual(mock_define.call_count, 1)
 
     def test_backward_impl_on_existing_op(self):
         lib = self.lib()
@@ -4668,13 +4953,15 @@ class TestCustomOpAPI(TestCase):
 
     @skipIfTorchDynamo("recursive dynamo")
     def test_mutated_optional_list(self):
-        @torch.library.custom_op(
-            "_torch_testing::mutated_optional_list", mutates_args={"y"}
-        )
-        def g(x: Tensor, y: Optional[List[Tensor]]) -> None:
-            if y is not None:
-                y[1].copy_(x + 1)
-            return None
+        with self.assertWarnsRegex(FutureWarning, r"Optional\[List\[Tensor\]\]"):
+
+            @torch.library.custom_op(
+                "_torch_testing::mutated_optional_list", mutates_args={"y"}
+            )
+            def g(x: Tensor, y: Optional[List[Tensor]]) -> None:
+                if y is not None:
+                    y[1].copy_(x + 1)
+                return None
 
         x = torch.randn(3)
         y = [torch.randn(3), torch.randn(3)]

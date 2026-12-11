@@ -321,8 +321,18 @@ class CustomOpDef:
         self._is_out = False
         self._out_kwarg_names: tuple[str, ...] = ()
 
+        schema_str = self._name + self._schema
+        cpp_schema = _C.parse_schema(schema_str)
+        self._validate_schema(cpp_schema, schema_str)
+        utils.warn_unsupported_schema_types(
+            cpp_schema, qualname=self._qualname, stacklevel=2
+        )
         self._lib = get_library_allowing_overwrite(self._namespace, self._name)
-        self._register_to_dispatcher(self._tags)
+        self._lib._suppress_unsupported_type_warning = True
+        try:
+            self._register_to_dispatcher(self._tags)
+        finally:
+            self._lib._suppress_unsupported_type_warning = False
         self._disabled_kernel: set = set()
         self._used_triton_kernels: list[Any] = list()
         OPDEFS[self._qualname] = self
