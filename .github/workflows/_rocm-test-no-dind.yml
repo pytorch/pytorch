@@ -52,6 +52,13 @@ on:
         required: false
         type: number
         default: 1
+      td-artifact-suffix:
+        required: false
+        type: string
+        default: ""
+        description: |
+          The artifact-suffix the calling workflow passes to its own target_determination.yml job.
+          TD download is best-effort, so a mismatch silently runs without TD.
     secrets:
       HUGGING_FACE_HUB_TOKEN:
         required: false
@@ -65,16 +72,15 @@ permissions:
   contents: read
 
 jobs:
-  # This image resolution applies only to CI images built from main, not to
-  # images produced by pull requests. The GHCR mirror is the main CI image tag.
-  # The wheel still comes from this PR's build job; only the container image is
-  # the main-branch CI image. kubelet pulls the job image before any step runs,
-  # so the in-job ECR login _rocm-test.yml performs is too late here.
-  # docker-builds copies each main image it pushes to ECR onto the public GHCR
-  # mirror under the same tag, server-side, so the mirror carries the same
-  # digest. Resolve it on a CPU runner: a hash that was never mirrored fails
-  # here in seconds instead of holding a GPU until the hook's prepare_job
-  # timeout expires.
+  # The job image comes from its public GHCR mirror: kubelet pulls it before
+  # any step runs, so the in-job ECR login _rocm-test.yml performs is too late
+  # here. The wheel still comes from this PR's build job; only the container
+  # image comes from GHCR. docker-builds copies each image it pushes to ECR
+  # onto GHCR under the same tag, server-side, so the mirror carries the same
+  # digest: main and release images to ghcr.io/pytorch/trusted/ci-image,
+  # ciflow/docker ones to ghcr.io/pytorch/ci-image. Resolve it on a CPU runner:
+  # a hash that was never mirrored fails here in seconds instead of holding a
+  # GPU until the hook's prepare_job timeout expires.
   resolve-image:
     if: github.repository_owner == 'pytorch' && toJSON(fromJSON(inputs.test-matrix).include) != '[]'
     runs-on: ubuntu-24.04
@@ -89,9 +95,14 @@ jobs:
         run: |
           set -euo pipefail
 
-          repository="pytorch/ci-image"
           name="${ECR_IMAGE%:*}"
           tag="${ECR_IMAGE##*:}"
+          # Trusted images (pytorch/trusted/ci-image) are mirrored to their own
+          # GHCR package, which PR runs can't write
+          repository="pytorch/ci-image"
+          if [[ "${name}" == */trusted/ci-image ]]; then
+            repository="pytorch/trusted/ci-image"
+          fi
           if [[ "${name}" != "ci-image" && "${name}" != */ci-image ]] || [[ -z "${tag}" || "${tag}" == "${ECR_IMAGE}" ]]; then
             echo "::error::docker-image '${ECR_IMAGE}' is not a ci-image:<tag> reference; only ci-image tags are mirrored to GHCR."
             exit 1
@@ -115,7 +126,7 @@ jobs:
             sleep 30
           done
 
-          echo "::error::${image} is not on the GHCR mirror. docker-builds mirrors only images built on main and release branches, so a .ci/docker change must merge before no-dind jobs can use its image."
+          echo "::error::${image} is not on GHCR. docker-builds mirrors main and release images to ghcr.io/pytorch/trusted/ci-image and ciflow/docker images to ghcr.io/pytorch/ci-image, so the docker-builds run for this tree hasn't finished or failed."
           exit 1
 
   test:
@@ -267,6 +278,7 @@ jobs:
         uses: pytorch/pytorch/.github/actions/download-td-artifacts@main
         with:
           use-gha: ${{ steps.aws-creds.outcome != 'success' }}
+          artifact-suffix: ${{ inputs.td-artifact-suffix }}
 
       - name: Parse ref
         id: parse-ref

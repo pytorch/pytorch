@@ -511,12 +511,13 @@ static Tensor cross_entropy_loss_prob_target(
       " but got weight tensor of shape: ",
       weight.sym_sizes());
 
-  auto input = at::log_softmax(self, class_dim, self.scalar_type());
+  auto input = at::log_softmax(self, class_dim);
   Tensor target;
 
   if (label_smoothing > 0.0) {
     TORCH_CHECK(label_smoothing <= 1.0, "label_smoothing must be between 0.0 and 1.0. Got: ", label_smoothing);
-    target = target_ * (1 - label_smoothing) + label_smoothing / n_classes;
+    target = target_.to(c10::promoteTypes(input.scalar_type(), target_.scalar_type())) * (1 - label_smoothing) +
+        label_smoothing / n_classes;
   } else {
     target = target_;
   }
@@ -571,7 +572,7 @@ static Tensor cross_entropy_loss_label_smoothing(
     c10::SymInt ignore_index,
     double label_smoothing) {
     auto class_dim = self.dim() == 1 ? 0 : 1;
-    auto input = at::log_softmax(self, class_dim, self.scalar_type());
+    auto input = at::log_softmax(self, class_dim);
     auto nllloss = at::nll_loss_nd_symint(input, target, weight, reduction, ignore_index);
 
     auto n_classes = input.sym_size(class_dim);
@@ -657,7 +658,7 @@ Tensor cross_entropy_loss_symint(
   } else {
     auto class_dim = self.dim() == 1 ? 0 : 1;
     ret = at::nll_loss_nd_symint(
-        at::log_softmax(self, class_dim, self.scalar_type()),
+        at::log_softmax(self, class_dim),
         target,
         weight,
         reduction,
