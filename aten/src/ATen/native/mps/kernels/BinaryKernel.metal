@@ -295,6 +295,9 @@ struct legendre_polynomial_p_functor {
 struct heaviside_functor {
   template <typename T>
   inline T operator()(const T a, const T b) {
+    if (isnan(float(a))) {
+      return a;
+    }
     return a == 0 ? b : static_cast<T>(a > 0);
   }
 };
