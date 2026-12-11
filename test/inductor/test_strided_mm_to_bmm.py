@@ -213,6 +213,18 @@ class TestStridedMmToBmm(TestCase):
         fn = lambda h, w: F.linear(h[:, :-1, ::2], w)  # noqa: E731
         self.check(fn, h, w, rewrites=0, dtype=dtype)
 
+    @parametrize("form", ["col_stride_2", "scalar_expand"])
+    def test_strided_weight(self, device, form):
+        # with no unit stride in w, ATen's bmm would copy w.expand(B, K, M): B copies of the weight
+        x, _, b = self.inputs(device)
+        if form == "col_stride_2":
+            w = param(torch.randn(M, 2 * N, device=device))
+            fn = lambda x, w, b: token_linear(x, w[:, ::2], b)  # noqa: E731
+        else:
+            w = param(torch.tensor(0.1, device=device))
+            fn = lambda x, w, b: token_linear(x, w.expand(M, N), b)  # noqa: E731
+        self.check(fn, x, w, b, rewrites=0)
+
     def test_dynamic_batch(self, device):
         # Production exports a symbolic batch; the rewrite must not guard on it
         x, w, b = self.inputs(device)
@@ -341,7 +353,8 @@ class TestStridedMmToBmm(TestCase):
 
     @config.patch(force_shape_pad=True)
     def test_pad_mm_pads_bmm(self, device):
-        # The pass runs before pad_mm, which pads K of the bmm as it would have padded the mm's
+        # The pass runs before pad_mm, which pads K of the bmm. Padding the stride-0 weight materializes it
+        # per batch, as pad_mm already does for the bmm matmul emits with a weight that does not require grad.
         x, w, b = self.inputs(device, n=N + 1)
         code = self.check(token_linear, x, w, b, rewrites=1)
         self.assertIn("extern_kernels.bmm(", code)

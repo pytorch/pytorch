@@ -8,8 +8,9 @@ the rows of one mm whenever the weight requires grad. The rewrite needs T's lead
 batch group and a row group that each merge into one stride, and every user of the copy to be such a
 GEMM, so the copy dies. The output keeps the mm's layout, so nothing downstream changes.
 
-Runs in the joint graph before pad_mm, which then pads the bmm. In training the copy usually also feeds
-the weight gradient, so it has another user and stays.
+Runs in the joint graph before pad_mm, which may then pad the bmm; padding it materializes the expanded
+weight per batch, as for the bmm matmul emits itself with a weight that does not require grad. In training
+the copy usually also feeds the weight gradient, so it has another user and stays.
 """
 
 import itertools
@@ -176,6 +177,15 @@ def _gemms_on_copy(
             # the byte model compares sizes, so M (like K) must be static to not guard; an empty
             # GEMM has nothing to save, and the rewrite's view(-1, M) of its output would be ambiguous
             if not isinstance(M, int) or M == 0:
+                return None
+            # bmm reads w.expand(B, K, M) in place only if w is a layout cuBLAS takes as is (unit stride in
+            # M or K); otherwise the bmm lowering copies the expanded weight into a [B, K, M] buffer
+            ws0, ws1 = w.meta["val"].stride()
+            known = statically_known_true
+            if not (
+                (known(ws1 == 1) and known(ws0 >= max(1, M)))
+                or (known(ws0 == 1) and known(ws1 >= max(1, K)))
+            ):
                 return None
             if bias is not None:
                 if not isinstance(bias, torch.fx.Node):
