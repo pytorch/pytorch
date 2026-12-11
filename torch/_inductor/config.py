@@ -959,6 +959,13 @@ max_autotune_subproc_terminate_timeout_seconds = 0.0
 # If autotuning in subprocess, whether to use multiple devices
 autotune_multi_device = os.environ.get("TORCHINDUCTOR_AUTOTUNE_MULTI_DEVICE") == "1"
 
+# Treat a benchmarked template choice whose output holds NaN or Inf as failed.
+# Benchmark inputs are random and finite, so a candidate that writes
+# non-finite values computes garbage and must not win autotuning.
+autotune_reject_nonfinite_outputs = (
+    os.environ.get("TORCHINDUCTOR_AUTOTUNE_REJECT_NONFINITE_OUTPUTS", "1") == "1"
+)
+
 # should_reinplace_scatter() controls whether a chain of scatter ops in the fxgraph is
 # functionalized (scatter chain) or mutate in-place (mutation).
 # Functionalized scatter usually can be fused into a single kernel, but each threadblock
