@@ -2292,6 +2292,63 @@ class TestTiling(TestCase):
         FileCheck().check_not("ynumel").check_dag("xnumel").run(code[0])
         self.assertEqual(out, f(*inps))
 
+    def test_symbolic_inner_divisor_split(self):
+        # Split rotary embedding with a dynamic head_dim: the flattened inner
+        # var is indexed by `// head_dim` and `% head_dim`. Splitting it at the
+        # symbolic divisor gives a 2D kernel whose x index is not divided by a
+        # runtime size (the half select inside a row stays a `%`). The quotient
+        # joins the outer dims on y, so y is still divided by the head count.
+        def f(x, cos, sin):
+            b, h, t, r = cos.shape
+            x = x.reshape(b, t, h, -1).swapaxes(1, 2)
+            split_x = x.reshape(*x.shape[:-1], 2, r).float()
+            first_x, second_x = split_x[..., :1, :], split_x[..., 1:, :]
+            cos, sin = cos.unsqueeze(-2), sin.unsqueeze(-2)
+            out = split_x * cos
+            out[..., :1, :].addcmul_(-sin, second_x)
+            out[..., 1:, :].addcmul_(sin, first_x)
+            out = out.reshape(*out.shape[:-2], 2 * r)
+            return out.swapaxes(1, 2).reshape(b, t, -1).to(x.dtype)
+
+        t, h, d = 64, 4, 128
+        x = torch.randn(1, t, h * d, device=GPU_TYPE, dtype=torch.bfloat16)
+        theta = torch.rand(1, t, h, d // 2, device=GPU_TYPE)
+        cos, sin = theta.cos().swapaxes(1, 2), theta.sin().swapaxes(1, 2)
+        torch._dynamo.mark_dynamic(x, 1)
+        torch._dynamo.mark_dynamic(x, 2)
+        for freqs in (cos, sin):
+            torch._dynamo.mark_dynamic(freqs, 1)
+            torch._dynamo.mark_dynamic(freqs, 2)
+            torch._dynamo.mark_dynamic(freqs, 3)
+
+        f_c = torch.compile(f, fullgraph=True)
+        out, code = run_and_get_code(f_c, x, cos, sin)
+        FileCheck().check("ynumel").check("xnumel").check_not("xindex // ks").run(
+            code[0]
+        )
+        # head_dim can change at run time, so XBLOCK is bounded.
+        FileCheck().check("'min_xblock': 16").check("'max_xblock': 64").run(code[0])
+        self.assertEqual(out, f(x, cos, sin))
+
+    def test_symbolic_inner_divisor_split_skips_small_accesses(self):
+        # Only a small bias is indexed by `% dim`: the bulk of the traffic is
+        # contiguous, so the kernel stays 1D.
+        def f(a, b, bias):
+            bs, m, dim = a.shape
+            return ((a + b) + bias).reshape(bs, m * dim) * 0.5
+
+        a = torch.randn(2, 256, 64, device=GPU_TYPE)
+        b = torch.randn(2, 256, 64, device=GPU_TYPE)
+        bias = torch.randn(64, device=GPU_TYPE)
+        for t in (a, b):
+            torch._dynamo.mark_dynamic(t, 1)
+            torch._dynamo.mark_dynamic(t, 2)
+        torch._dynamo.mark_dynamic(bias, 0)
+
+        out, code = run_and_get_code(torch.compile(f, fullgraph=True), a, b, bias)
+        FileCheck().check_not("ynumel").run(code[0])
+        self.assertEqual(out, f(a, b, bias))
+
     def test_mutation_deps(self):
         def f(x):
             return x.add_(1)
