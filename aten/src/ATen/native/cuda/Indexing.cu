@@ -525,6 +525,9 @@ constexpr int INDEX_ADD_SORTED_FINAL_PASS_THREADS = 1024;
 constexpr int64_t INDEX_ADD_SORTED_LONG_RUN_SIZE = 8192;
 constexpr int64_t INDEX_ADD_SORTED_MIN_SORT_SIZE = 1000000;
 constexpr int64_t INDEX_ADD_SORTED_MAX_SCRATCH_BYTES = 64 * 1024 * 1024;
+// Rows loaded per step by the long-run passes. Their loops are bound by load
+// latency, so independent loads are issued together.
+constexpr int INDEX_ADD_SORTED_LONG_UNROLL = 8;
 
 template <typename index_t>
 __global__ void index_add_sorted_prepare_sort_kernel(
@@ -849,7 +852,11 @@ __global__ void index_add_sorted_long_first_pass_kernel(
     int64_t feature_offset,
     int64_t feature_count) {
   static_assert(values_per_thread == 1 || values_per_thread == 2);
-  for (int64_t chunk = blockIdx.x; chunk < max_long_chunks;
+  constexpr int kUnroll = INDEX_ADD_SORTED_LONG_UNROLL;
+  const int64_t used_long_chunks =
+      static_cast<int64_t>(long_chunk_offsets[max_segments - 1]) +
+      static_cast<int64_t>(long_chunk_counts[max_segments - 1]);
+  for (int64_t chunk = blockIdx.x; chunk < used_long_chunks;
        chunk += gridDim.x) {
     const int64_t segment = index_add_sorted_upper_bound(
                                 long_chunk_offsets, max_segments, chunk) -
@@ -886,9 +893,37 @@ __global__ void index_add_sorted_long_first_pass_kernel(
         const int64_t flat_feature = feature_offset + local_feature;
         const int64_t outer = flat_feature / inner_size;
         const int64_t feature = flat_feature % inner_size;
+        const scalar_t* outer_grad = grad + outer * num_indices * inner_size;
+        const uint32_t pair = static_cast<uint32_t>(feature / 2);
+        acc_t partial0[kUnroll] = {};
+        acc_t partial1[kUnroll] = {};
+        int64_t current = begin;
+        for (; current + kUnroll <= end; current += kUnroll) {
+          int64_t rows[kUnroll];
+#pragma unroll
+          for (int u = 0; u < kUnroll; ++u) {
+            rows[u] = static_cast<int64_t>(sorted_positions[current + u]);
+          }
+          decltype(memory::load_vector<2>(outer_grad, pair)) loaded[kUnroll];
+#pragma unroll
+          for (int u = 0; u < kUnroll; ++u) {
+            loaded[u] =
+                memory::load_vector<2>(outer_grad + rows[u] * inner_size, pair);
+          }
+#pragma unroll
+          for (int u = 0; u < kUnroll; ++u) {
+            partial0[u] += static_cast<acc_t>(loaded[u].val[0]);
+            partial1[u] += static_cast<acc_t>(loaded[u].val[1]);
+          }
+        }
         acc_t sum0 = acc_t(0);
         acc_t sum1 = acc_t(0);
-        for (int64_t current = begin; current < end; ++current) {
+#pragma unroll
+        for (int u = 0; u < kUnroll; ++u) {
+          sum0 += partial0[u];
+          sum1 += partial1[u];
+        }
+        for (; current < end; ++current) {
           const int64_t source_row =
               static_cast<int64_t>(sorted_positions[current]);
           const int64_t source_offset =
@@ -910,8 +945,32 @@ __global__ void index_add_sorted_long_first_pass_kernel(
         const int64_t flat_feature = feature_offset + local_feature;
         const int64_t outer = flat_feature / inner_size;
         const int64_t feature = flat_feature % inner_size;
+        const scalar_t* feature_grad =
+            grad + outer * num_indices * inner_size + feature;
+        acc_t partial[kUnroll] = {};
+        int64_t current = begin;
+        for (; current + kUnroll <= end; current += kUnroll) {
+          int64_t rows[kUnroll];
+#pragma unroll
+          for (int u = 0; u < kUnroll; ++u) {
+            rows[u] = static_cast<int64_t>(sorted_positions[current + u]);
+          }
+          scalar_t loaded[kUnroll];
+#pragma unroll
+          for (int u = 0; u < kUnroll; ++u) {
+            loaded[u] = feature_grad[rows[u] * inner_size];
+          }
+#pragma unroll
+          for (int u = 0; u < kUnroll; ++u) {
+            partial[u] += static_cast<acc_t>(loaded[u]);
+          }
+        }
         acc_t sum = acc_t(0);
-        for (int64_t current = begin; current < end; ++current) {
+#pragma unroll
+        for (int u = 0; u < kUnroll; ++u) {
+          sum += partial[u];
+        }
+        for (; current < end; ++current) {
           const int64_t source_row =
               static_cast<int64_t>(sorted_positions[current]);
           const int64_t source_offset =
@@ -991,8 +1050,38 @@ __global__ void index_add_sorted_long_final_pass_kernel(
       const bool active = local_feature + values_per_thread <= feature_count;
       acc_t sums[values_per_thread] = {};
       if (active) {
-        for (int64_t current = lane; current < chunk_count;
-             current += num_lanes) {
+        constexpr int kUnroll = INDEX_ADD_SORTED_LONG_UNROLL;
+        const scratch_t* run_scratch =
+            scratch + first_chunk * feature_count + local_feature;
+        acc_t unrolled[kUnroll][values_per_thread] = {};
+        int64_t current = lane;
+        for (; current + (kUnroll - 1) * num_lanes < chunk_count;
+             current += kUnroll * num_lanes) {
+          scratch_t loaded[kUnroll][values_per_thread];
+#pragma unroll
+          for (int u = 0; u < kUnroll; ++u) {
+#pragma unroll
+            for (int value = 0; value < values_per_thread; ++value) {
+              loaded[u][value] = run_scratch[
+                  (current + u * num_lanes) * feature_count + value];
+            }
+          }
+#pragma unroll
+          for (int u = 0; u < kUnroll; ++u) {
+#pragma unroll
+            for (int value = 0; value < values_per_thread; ++value) {
+              unrolled[u][value] += static_cast<acc_t>(loaded[u][value]);
+            }
+          }
+        }
+#pragma unroll
+        for (int u = 0; u < kUnroll; ++u) {
+#pragma unroll
+          for (int value = 0; value < values_per_thread; ++value) {
+            sums[value] += unrolled[u][value];
+          }
+        }
+        for (; current < chunk_count; current += num_lanes) {
           const int64_t scratch_offset =
               (first_chunk + current) * feature_count + local_feature;
 #pragma unroll
