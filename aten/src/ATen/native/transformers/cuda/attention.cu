@@ -1769,11 +1769,10 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, c10::SymInt, c10::SymInt> _efficient_
                                     seqused_k);                           // seqused_k_
 
     logsumexp = lse;
-    // With dropout, CK returns its uint64 seed/offset; the op returns int64 like
-    // the other backends. Without dropout, CK returns uninitialized int64
-    // placeholders, which nothing reads, instead of filling zeros.
-    seed_t = ck_seed_t.view(at::kLong);
-    offset_t = ck_offset_t.view(at::kLong);
+    // CK returns int64 seed/offset like the other backends. Without dropout they
+    // are uninitialized placeholders, which nothing reads, instead of zeros.
+    seed_t = ck_seed_t;
+    offset_t = ck_offset_t;
 #else
     TORCH_CHECK(false, "Attempting to use CK mem_eff_forward backend in a build that has not built CK");
 #endif

@@ -515,8 +515,8 @@ mha_varlen_bwd_ck(const at::Tensor &dout,                   // total_q x num_hea
     // host addresses.
     std::pair<uint64_t*, uint64_t*> drop_seed_offset = {nullptr, nullptr};
     if (is_dropout) {
-        drop_seed_offset.first = philox_seed.data_ptr<uint64_t>();
-        drop_seed_offset.second = philox_offset.data_ptr<uint64_t>();
+        drop_seed_offset.first = reinterpret_cast<uint64_t*>(philox_seed.data_ptr<int64_t>());
+        drop_seed_offset.second = reinterpret_cast<uint64_t*>(philox_offset.data_ptr<int64_t>());
     }
 
     // An empty batch or query sequence has no work: the grads allocated above are

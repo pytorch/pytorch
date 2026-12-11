@@ -401,14 +401,15 @@ mha_varlen_fwd_ck(const at::Tensor &q,                   // total_q x num_heads 
     // seed_t/offset_t are the philox seed/offset CK reads on the device, filled on the
     // stream from the generator's PhiloxCudaState (device pointers during CUDA graph
     // capture). They are returned so that mha_varlen_bwd_ck regenerates the same
-    // dropout mask, as separate allocations because each output of this op must own
-    // its storage.
+    // dropout mask, as separate int64 allocations (like the other backends' seed/offset)
+    // because each output of this op must own its storage; CK reads the bits as uint64.
     at::Tensor seed_t, offset_t;
     std::pair<uint64_t*, uint64_t*> drop_seed_offset = {nullptr, nullptr};
     if (has_dropout) {
-        seed_t = at::empty({}, opts.dtype(at::kUInt64));
-        offset_t = at::empty({}, opts.dtype(at::kUInt64));
-        drop_seed_offset = {seed_t.data_ptr<uint64_t>(), offset_t.data_ptr<uint64_t>()};
+        seed_t = at::empty({}, opts.dtype(at::kLong));
+        offset_t = at::empty({}, opts.dtype(at::kLong));
+        drop_seed_offset = {reinterpret_cast<uint64_t*>(seed_t.data_ptr<int64_t>()),
+                            reinterpret_cast<uint64_t*>(offset_t.data_ptr<int64_t>())};
     } else {
         seed_t = at::empty({}, at::dtype(at::kLong).device(at::kCUDA));
         offset_t = at::empty({}, at::dtype(at::kLong).device(at::kCUDA));

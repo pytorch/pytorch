@@ -397,15 +397,17 @@ mha_fwd_ck(const at::Tensor &q,                      // batch_size x seqlen_q x 
         // filled on the stream from the PhiloxCudaState, which holds device pointers
         // during CUDA graph capture, so nothing is read on the host and every replay
         // gets the generator's current values. The backward reads the same tensors.
-        // They are separate allocations because each output of this op must own its
-        // storage.
-        seed_t = at::empty({}, opts.dtype(at::kUInt64));
-        offset_t = at::empty({}, opts.dtype(at::kUInt64));
+        // They are separate int64 allocations, like the other backends' seed/offset,
+        // because each output of this op must own its storage; CK reads the bits as
+        // uint64.
+        seed_t = at::empty({}, opts.dtype(at::kLong));
+        offset_t = at::empty({}, opts.dtype(at::kLong));
+        drop_seed_offset = {reinterpret_cast<uint64_t*>(seed_t.data_ptr<int64_t>()),
+                            reinterpret_cast<uint64_t*>(offset_t.data_ptr<int64_t>())};
         hipLaunchKernelGGL(
             flash::ParsePhiloxCudaState, dim3(1), dim3(1), 0, at::cuda::getCurrentCUDAStream(),
-            philox_args, seed_t.data_ptr<uint64_t>(), offset_t.data_ptr<uint64_t>());
+            philox_args, drop_seed_offset.first, drop_seed_offset.second);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
-        drop_seed_offset = {seed_t.data_ptr<uint64_t>(), offset_t.data_ptr<uint64_t>()};
 
     } else {
         seed_t = at::empty({}, at::dtype(at::kLong).device(at::kCUDA));
