@@ -1230,9 +1230,6 @@ class TestPoolingNNDevice(NNTestCase):
             subtest(
                 ("MaxUnpool2d", (2, 2), (1, 3, 4, 5), 2**32 + 3, True),
                 name="case11",
-                # https://github.com/pytorch/pytorch/issues/197409. slowTest
-                # again, as expectedFailure would otherwise swallow its skip.
-                decorators=[expectedFailureCUDA, slowTest],
             ),
             subtest(
                 ("MaxUnpool3d", (2, 2, 2), (1, 3, 4, 5), 2**32 + 3, True),
