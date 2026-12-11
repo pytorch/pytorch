@@ -164,50 +164,54 @@ jobs:
             prefix="trusted/"
             reason="protected ref ${GITHUB_REF}"
           else
-            # Compare with main, or the release branch a PR targets. ciflow tag
-            # pushes have no base_ref, so read it from the PR. Stacked PRs
-            # target another PR's branch, whose tree no trusted build has, so
-            # they compare with main.
-            base_ref="${GITHUB_BASE_REF:-}"
-            if [[ -z "${base_ref}" && "${GITHUB_REF}" =~ ^refs/tags/ciflow/[^/]+/([0-9]+)$ ]]; then
-              pr_number="${BASH_REMATCH[1]}"
-              for attempt in 1 2 3; do
-                base_ref="$(timeout 10s gh api "repos/${GITHUB_REPOSITORY}/pulls/${pr_number}" --jq .base.ref)" && break
-                base_ref=""
-                if [[ "${attempt}" -lt 3 ]]; then
-                  sleep "${attempt}"
-                fi
-              done
-            fi
-            if [[ "${base_ref}" != "main" && "${base_ref}" != release/* ]]; then
-              base_ref="main"
+            # A trusted build of this exact .ci/docker tree means the PR can use
+            # the trusted images. Checked anonymously on GHCR, so it doesn't use
+            # the GitHub API rate limit. pytorch-linux-jammy-py3.14-clang21 is the
+            # smallest image and among the first docker-builds finishes; keep the
+            # name in sync with the docker-builds.yml matrix.
+            ghcr_tag="pytorch-linux-jammy-py3.14-clang21-${hash}"
+            ghcr_code=""
+            if ghcr_token="$(curl -sf --max-time 10 "https://ghcr.io/token?scope=repository:pytorch/trusted/ci-image:pull" | jq -r .token)"; then
+              ghcr_code="$(curl -s -I -o /dev/null -w '%{http_code}' --max-time 10 \
+                -H "Authorization: Bearer ${ghcr_token}" \
+                -H "Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json" \
+                "https://ghcr.io/v2/pytorch/trusted/ci-image/manifests/${ghcr_tag}")" || ghcr_code=""
             fi
 
-            head_sha="$(git -C pr-head rev-parse HEAD)"
-            merge_base=""
-            for attempt in 1 2 3; do
+            if [[ "${ghcr_code}" == "200" ]]; then
+              prefix="trusted/"
+              reason="ghcr.io/pytorch/trusted/ci-image:${ghcr_tag} exists"
+            else
+              # Not built yet, e.g. main's docker-builds is still running: compare
+              # with main, or the release branch a PR targets. ciflow tag pushes
+              # have no base_ref, so read it from the PR. Stacked PRs target another
+              # PR's branch, whose tree no trusted build has, so they compare with
+              # main. No retries: they don't help with the API rate limit.
+              base_ref="${GITHUB_BASE_REF:-}"
+              if [[ -z "${base_ref}" && "${GITHUB_REF}" =~ ^refs/tags/ciflow/[^/]+/([0-9]+)$ ]]; then
+                base_ref="$(timeout 10s gh api "repos/${GITHUB_REPOSITORY}/pulls/${BASH_REMATCH[1]}" --jq .base.ref)" || base_ref=""
+              fi
+              if [[ "${base_ref}" != "main" && "${base_ref}" != release/* ]]; then
+                base_ref="main"
+              fi
+
+              head_sha="$(git -C pr-head rev-parse HEAD)"
               if merge_base="$(timeout 10s gh api "repos/${GITHUB_REPOSITORY}/compare/${base_ref}...${head_sha}?per_page=1" --jq .merge_base_commit.sha)" &&
                 [[ -n "${merge_base}" ]] &&
                 timeout 60s git -C pr-head fetch --quiet --depth=1 --filter=blob:none origin "${merge_base}"; then
-                break
+                if [[ "${hash}" == "$(git -C pr-head rev-parse FETCH_HEAD:.ci/docker)" ]]; then
+                  prefix="trusted/"
+                  reason=".ci/docker unchanged since merge-base ${merge_base} with ${base_ref}"
+                else
+                  reason=".ci/docker changed since merge-base ${merge_base} with ${base_ref}"
+                fi
+              else
+                # Most PRs don't change .ci/docker, and main no longer publishes to
+                # pytorch/ci-image, so the trusted images are the likelier match.
+                prefix="trusted/"
+                reason="no merge-base with ${base_ref}"
+                echo "::warning::Could not resolve the merge-base of ${head_sha} with ${base_ref}; using pytorch/trusted/ci-image."
               fi
-              merge_base=""
-              if [[ "${attempt}" -lt 3 ]]; then
-                sleep "${attempt}"
-              fi
-            done
-
-            if [[ -z "${merge_base}" ]]; then
-              # Most PRs don't change .ci/docker, and main no longer publishes to
-              # pytorch/ci-image, so the trusted images are the likelier match.
-              prefix="trusted/"
-              reason="no merge-base with ${base_ref}"
-              echo "::warning::Could not resolve the merge-base of ${head_sha} with ${base_ref} after three attempts; using pytorch/trusted/ci-image."
-            elif [[ "${hash}" == "$(git -C pr-head rev-parse FETCH_HEAD:.ci/docker)" ]]; then
-              prefix="trusted/"
-              reason=".ci/docker unchanged since merge-base ${merge_base} with ${base_ref}"
-            else
-              reason=".ci/docker changed since merge-base ${merge_base} with ${base_ref}"
             fi
           fi
           echo "::notice::ci-docker-prefix='${prefix}' (${reason})"
