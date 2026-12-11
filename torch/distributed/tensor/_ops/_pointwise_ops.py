@@ -136,6 +136,7 @@ def _register_single_dim_pointwise(
         op,
         schema_info=schema_info,
         allow_uneven_sharding=True,
+        allow_uneven_peer_layouts=True,
         allow_unbacked_sharding=True,
         different_mesh_args=different_mesh_args,
     )(strategy_fn)
