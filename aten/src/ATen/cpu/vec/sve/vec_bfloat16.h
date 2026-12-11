@@ -266,12 +266,14 @@ convert_bfloat16_float(const Vectorized<c10::BFloat16>& a) {
   return {Vectorized<float>(x1), Vectorized<float>(x2)};
 }
 
-#if defined(TORCH_INDUCTOR_PRECOMPILE_HEADERS) && defined(__GNUC__) && \
-    !defined(__clang__) &&                                             \
-    ((__GNUC__ == 14 && __GNUC_MINOR__ < 4) ||                         \
+// AOTInductor can use PCH without the JIT PCH marker
+#if (defined(TORCH_INDUCTOR_PRECOMPILE_HEADERS) || \
+     defined(TORCH_INDUCTOR_CPP_WRAPPER)) &&      \
+    defined(__GNUC__) && !defined(__clang__) &&  \
+    ((__GNUC__ == 14 && __GNUC_MINOR__ < 4) ||    \
      (__GNUC__ == 15 && __GNUC_MINOR__ < 3))
 // GCC 14/15 can ICE when compiling AArch64 SVE intrinsics with PCH enabled
-// (GCC PR target/123457). The fix is expected in GCC 14.4 and 15.3, and is
+// (GCC PR target/123457). The fix is included in GCC 14.4 and 15.3, and is
 // backported to only some 14.3 and 15.2 packages, so conservatively guard by
 // upstream minor version.
 __attribute__((optimize("O0")))
