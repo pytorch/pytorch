@@ -38,7 +38,7 @@ import torch._C
 import torch._numpy as tnp
 import torch.utils._pytree as pytree
 from torch._dynamo.variables.lists import TupleVariable
-from torch._guards import Source
+from torch._guards import ReconstructionStatus, Source
 
 from .. import config, graph_break_hints, trace_rules, variables
 from ..bytecode_transformation import (
@@ -1656,6 +1656,21 @@ class GetAttrVariable(VariableTracker):  # noqa: RVT001
             raise NotImplementedError
         return inspect.getattr_static(step2, name)
 
+    def can_reconstruct(
+        self, codegen: "PyCodegen", *, visiting: set[int]
+    ) -> ReconstructionStatus:
+        if (
+            type(self) is not GetAttrVariable
+            or type(self.obj) is not variables.TensorVariable
+        ):
+            return ReconstructionStatus.UNKNOWN
+        if (
+            codegen.graph_output_var is None
+            and not codegen.reconstruction_graph_outputs
+        ):
+            return ReconstructionStatus.UNKNOWN
+        return codegen.can_reconstruct(self.obj, visiting=visiting)
+
     def reconstruct(self, codegen: "PyCodegen") -> None:
         codegen(self.obj)
         codegen.extend_output(codegen.create_load_attrs(self.name))
@@ -2182,6 +2197,13 @@ class NullVariable(VariableTracker):  # noqa: RVT001
 
     def __repr__(self) -> str:
         return "NullVariable"
+
+    def can_reconstruct(
+        self, codegen: "PyCodegen", *, visiting: set[int]
+    ) -> ReconstructionStatus:
+        if type(self) is not NullVariable:
+            return super().can_reconstruct(codegen, visiting=visiting)
+        return ReconstructionStatus.PROVEN
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
         codegen.append_output(create_instruction("PUSH_NULL"))
