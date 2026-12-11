@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include "ActivityTraceInterface.h"
 #include "ThrowUtil.h"
 
 #include <fmt/format.h>
@@ -29,23 +30,33 @@ class ActivityLoggerFactory {
   using FactoryFunc =
       std::function<std::unique_ptr<ActivityLogger>(const std::string& url)>;
 
-  // Add a logger factory for a protocol prefix. Returns true if a factory was
-  // already registered for the protocol and is being overwritten.
-  bool addProtocol(const std::string& protocol, FactoryFunc f) {
-    const std::string key = tolower(protocol);
+  // Add a logger factory for a protocol prefix and trace format. Returns true
+  // if a factory was already registered for the pair and is being overwritten.
+  bool addProtocol(
+      const std::string& protocol,
+      TraceFormat format,
+      FactoryFunc f) {
+    const auto key = std::make_pair(tolower(protocol), format);
     std::lock_guard<std::mutex> guard(mutex_);
     const bool overwritten = factories_.contains(key);
     factories_[key] = std::move(f);
     return overwritten;
   }
 
+  bool addProtocol(const std::string& protocol, FactoryFunc f) {
+    return addProtocol(protocol, TraceFormat::ChromeJson, std::move(f));
+  }
+
   // Create a logger, invoking the factory for the protocol specified in url
-  std::unique_ptr<ActivityLogger> makeLogger(const std::string& url) const {
+  // and the requested trace format.
+  std::unique_ptr<ActivityLogger> makeLogger(
+      const std::string& url,
+      TraceFormat format = TraceFormat::ChromeJson) const {
     const std::string protocol = extractProtocol(url);
     FactoryFunc factory;
     {
       std::lock_guard<std::mutex> guard(mutex_);
-      auto it = factories_.find(tolower(protocol));
+      auto it = factories_.find(std::make_pair(tolower(protocol), format));
       if (it != factories_.end()) {
         factory = it->second;
       }
@@ -54,6 +65,13 @@ class ActivityLoggerFactory {
     // deadlock by re-entering the registry while mutex_ is held.
     if (factory) {
       return factory(stripProtocol(url));
+    }
+    if (format == TraceFormat::Perfetto) {
+      KINETO_THROW(
+          std::invalid_argument,
+          fmt::format(
+              "No Perfetto logger registered for the {} protocol prefix",
+              protocol));
     }
     KINETO_THROW(
         std::invalid_argument,
@@ -78,7 +96,7 @@ class ActivityLoggerFactory {
     return pos == url.npos ? url : url.substr(pos + 3);
   }
 
-  std::map<std::string, FactoryFunc> factories_;
+  std::map<std::pair<std::string, TraceFormat>, FactoryFunc> factories_;
   // registerLoggerFactory is public API and can run concurrently with trace
   // saves that call makeLogger; serialize all access to factories_.
   mutable std::mutex mutex_;
