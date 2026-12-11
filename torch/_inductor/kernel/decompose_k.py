@@ -212,6 +212,8 @@ def _blackwell_decompose_k_partial_kwargs(
         "EPILOGUE_SUBTILE": config.epilogue_subtile,
         "TWO_CTAS": two_ctas,
         "FLATTEN_OUTPUT": True,
+        "USE_CLC": False,
+        "TILE_PREFETCH_DEPTH": 1,
         "tma_store": True,
         "transpose_discontiguous_tensor_descriptors_override": True,
     }
