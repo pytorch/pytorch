@@ -585,7 +585,13 @@
   - aten/src/ATen/native/quantized/cpu/**
   - aten/src/ATen/native/Convolution*.cpp
   - aten/src/ATen/native/mkldnn/**
+  - aten/src/ATen/test/vec_test_all_types.*
   - test/test_mkl*.py
+  - test/inductor/test_cpu_repro.py
+  - test/test_nn.py
+  - test/nn/test_pooling.py
+  - test/nn/test_convolution.py
+  - test/test_linalg.py
   approved_by:
   - mingfeima
   - XiaobingSuper
