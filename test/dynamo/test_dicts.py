@@ -2,6 +2,7 @@
 
 
 import collections
+import dataclasses
 import enum
 import inspect
 import itertools
@@ -5953,6 +5954,593 @@ class DunderDictVariableTests(torch._dynamo.test_case.TestCase):
         f.d, f.e = 4, 5
         fn(f, x)
         self.assertEqual(cnts.frame_count, 1)
+
+
+@instantiate_parametrized_tests
+class ClassNamespaceTests(torch._dynamo.test_case.TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    @torch._dynamo.config.patch(enable_trace_load_build_class=True)
+    def test_dataclass_generated_namespace(self):
+        def fn(x):
+            @dataclasses.dataclass
+            class C:
+                value: int
+
+            namespace = C.__dict__
+            return (
+                x + C(3).value,
+                namespace["__init__"].__name__,
+                "__eq__" in namespace,
+                C.__doc__,
+            )
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        self.assertEqual(compiled(torch.ones(1)), fn(torch.ones(1)))
+        self.assertEqual(counter.frame_count, 1)
+
+    @torch._dynamo.config.patch(enable_trace_load_build_class=True)
+    def test_dataclass_empty_signature(self):
+        def fn(x):
+            @dataclasses.dataclass
+            class C:
+                pass
+
+            return x + len(inspect.signature(C).parameters), C.__doc__
+
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(torch.ones(1)), (torch.ones(1), "C()"))
+
+    @parametrize("binding", ["unbound", "bound", "bound_no_owner"])
+    def test_generated_function_explicit_descriptor_binding(self, binding):
+        def fn(x):
+            def generated(value):
+                return value + 2
+
+            if binding == "unbound":
+                unbound = types.FunctionType.__get__(generated, None, int)
+                return unbound(x), unbound is generated
+            elif binding == "bound":
+                bound = types.FunctionType.__get__(generated, 3, int)
+            else:
+                bound = types.FunctionType.__get__(generated, 3)
+            return x + bound(), bound.__self__ == 3
+
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(torch.ones(1)), fn(torch.ones(1)))
+
+    @parametrize("case", ["missing_owner", "none_owner", "method_receiver"])
+    def test_generated_function_explicit_descriptor_errors(self, case):
+        class C:
+            def method(self):
+                return 3
+
+        obj = C()
+
+        def fn(x):
+            def generated(value):
+                return value + 2
+
+            try:
+                if case == "missing_owner":
+                    types.FunctionType.__get__(generated, None)
+                elif case == "none_owner":
+                    types.FunctionType.__get__(generated, None, None)
+                else:
+                    types.FunctionType.__get__(obj.method, None)
+            except TypeError as error:
+                return x + 1, str(error)
+            return x + 99, "missing exception"
+
+        expected = fn(torch.ones(1))
+        self.assertEqual(expected[0], torch.full((1,), 2.0))
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(torch.ones(1)), expected)
+
+    @parametrize("getter", ["attribute", "vars", "descriptor"])
+    def test_pending_writes_deletions_and_snapshot(self, getter):
+        class Base:
+            inherited = 13
+
+        class C(Base):
+            value = 1
+            removed = 2
+
+        def fn(x, cls):
+            if getter == "attribute":
+                namespace = cls.__dict__
+            elif getter == "vars":
+                namespace = vars(cls)
+            else:
+                namespace = type.__dict__["__dict__"].__get__(cls)
+            before = namespace["value"]
+            snapshot = namespace.copy()
+            cls.value = 3
+            cls.added = 4
+            del cls.removed
+            errors = 0
+            try:
+                namespace["removed"]
+            except KeyError:
+                errors += 1
+            try:
+                namespace["value"] = 99
+            except TypeError:
+                errors += 1
+            try:
+                del namespace["value"]
+            except TypeError:
+                errors += 1
+            return (
+                x + before + namespace["value"] + namespace.get("added"),
+                "removed" in namespace,
+                namespace.get("removed", 7),
+                "inherited" in namespace,
+                snapshot["value"],
+                "added" in snapshot,
+                errors,
+            )
+
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(
+            compiled(torch.ones(1), C),
+            (torch.full((1,), 9.0), False, 7, False, 1, False, 3),
+        )
+        self.assertEqual((C.value, C.added), (3, 4))
+        self.assertNotIn("removed", C.__dict__)
+
+    def test_live_views_copy_and_reinsert_order(self):
+        class C:
+            first = 1
+            middle = 2
+            last = 3
+
+        def fn(x, cls):
+            namespace = cls.__dict__
+            keys = namespace.keys()
+            values = namespace.values()
+            items = namespace.items()
+            snapshot = dict(namespace)
+            del cls.first
+            cls.first = 7
+            cls.added = 11
+            return (
+                x + namespace["first"],
+                tuple(k for k in keys if k in ("first", "middle", "last", "added")),
+                7 in values,
+                ("first", 7) in items,
+                snapshot["first"],
+                "added" in snapshot,
+                keys,
+                values,
+                items,
+            )
+
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        result = compiled(torch.ones(1), C)
+        self.assertEqual(
+            result[:6],
+            (
+                torch.full((1,), 8.0),
+                ("middle", "last", "first", "added"),
+                True,
+                True,
+                1,
+                False,
+            ),
+        )
+        self.assertEqual(
+            tuple(k for k in C.__dict__ if k in ("first", "middle", "last", "added")),
+            ("middle", "last", "first", "added"),
+        )
+        C.later = 17
+        self.assertIn("later", result[6])
+        self.assertIn(17, result[7])
+        self.assertIn(("later", 17), result[8])
+
+    def test_proxy_identity_and_escape(self):
+        class C:
+            value = 1
+
+        def fn(x, cls):
+            namespace = cls.__dict__
+            alias = namespace
+            other = cls.__dict__
+            cls.value = 3
+            return x + namespace["value"], namespace, alias, other
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        first = compiled(torch.ones(1), C)
+        second = compiled(torch.zeros(1), C)
+        self.assertEqual(first[0], torch.full((1,), 4.0))
+        self.assertEqual(second[0], torch.full((1,), 3.0))
+        for result in (first, second):
+            self.assertIs(type(result[1]), types.MappingProxyType)
+            self.assertIs(result[1], result[2])
+            self.assertIsNot(result[1], result[3])
+        self.assertIsNot(first[1], second[1])
+        C.value = 9
+        self.assertEqual(first[1]["value"], 9)
+        self.assertEqual(second[1]["value"], 9)
+        self.assertEqual(counter.frame_count, 1)
+
+    def test_reinsertion_replay_guards_initial_membership(self):
+        class C:
+            marker = 0
+
+        def fn(x, cls):
+            cls.value = 1
+            del cls.value
+            cls.value = 7
+            return x + 1
+
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(torch.ones(1), C), torch.full((1,), 2.0))
+        C.tail = 3
+        self.assertEqual(compiled(torch.ones(1), C), torch.full((1,), 2.0))
+        self.assertEqual(
+            tuple(k for k in C.__dict__ if k in ("marker", "tail", "value")),
+            ("marker", "tail", "value"),
+        )
+
+    @parametrize("kind", ["mapping", "keys", "values", "items"])
+    def test_namespace_iterator_length_hint(self, kind):
+        def make_class():
+            class C:
+                first = 1
+                last = 2
+
+            return C
+
+        def fn(x, cls):
+            namespace = cls.__dict__
+            view = namespace if kind == "mapping" else getattr(namespace, kind)()
+            iterator = iter(view)
+            initial = operator.length_hint(iterator)
+            next(iterator)
+            partial = operator.length_hint(iterator)
+            cls.added = 3
+            grown = operator.length_hint(iterator)
+            del cls.added
+            restored = operator.length_hint(iterator)
+            del cls.last
+            shrunk = operator.length_hint(iterator)
+            cls.last = 2
+            restored_again = operator.length_hint(iterator)
+            cls.first = 127
+            remaining = tuple(iterator)
+            exhausted = operator.length_hint(iterator)
+            if kind == "values":
+                replacement_seen = 127 in remaining
+            elif kind == "items":
+                replacement_seen = ("first", 127) in remaining
+            else:
+                replacement_seen = "first" in remaining
+            return (
+                x + initial * 100 + partial * 10 + exhausted,
+                (initial, partial, grown, restored, shrunk, restored_again, exhausted),
+                replacement_seen,
+                type(iterator),
+            )
+
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        expected = fn(torch.ones(1), make_class())
+        self.assertTrue(expected[2])
+        self.assertEqual(compiled(torch.ones(1), make_class()), expected)
+
+    @torch._dynamo.config.patch(enable_trace_load_build_class=True)
+    @parametrize("kind", ["mapping", "keys", "values", "items"])
+    def test_sourceless_namespace_escape_falls_back(self, kind):
+        def fn(x):
+            class C:
+                __slots__ = ()
+                value = 1
+
+            namespace = C.__dict__
+            view = namespace if kind == "mapping" else getattr(namespace, kind)()
+            return x + 1, C, view
+
+        strict = torch.compile(fn, backend="eager", fullgraph=True)
+        with self.assertRaisesRegex(
+            Unsupported, "Sourceless class namespace reconstruction"
+        ):
+            strict(torch.ones(1))
+        compiled = torch.compile(fn, backend="eager")
+        first = compiled(torch.ones(1))
+        first[1].value = 9
+        first[1].added = 17
+        second = compiled(torch.ones(1))
+        self.assertEqual(first[0], torch.full((1,), 2.0))
+        self.assertEqual(second[0], first[0])
+        self.assertIsNot(first[1], second[1])
+        self.assertIsNot(first[2], second[2])
+        self.assertEqual(second[1].value, 1)
+        self.assertNotIn("added", second[1].__dict__)
+        if kind == "mapping":
+            self.assertEqual((first[2]["value"], second[2]["value"]), (9, 1))
+        elif kind == "keys":
+            self.assertIn("added", first[2])
+            self.assertNotIn("added", second[2])
+        elif kind == "values":
+            self.assertIn(9, first[2])
+            self.assertIn(1, second[2])
+        else:
+            self.assertIn(("value", 9), first[2])
+            self.assertIn(("value", 1), second[2])
+
+    @torch._dynamo.config.patch(enable_trace_load_build_class=True)
+    def test_sourceless_slotted_namespace_inline_read(self):
+        def fn(x):
+            class C:
+                __slots__ = ()
+                value = 1
+
+            return x + C.__dict__["value"]
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        self.assertEqual(compiled(torch.ones(1)), torch.full((1,), 2.0))
+        self.assertEqual(counter.frame_count, 1)
+
+    @parametrize("stored_key", ["object", "int"])
+    @parametrize("getter", ["attribute", "descriptor"])
+    def test_namespace_stored_key_validation(self, stored_key, getter):
+        class Key:
+            pass
+
+        key = Key() if stored_key == "object" else 13
+        with self.assertWarnsRegex(RuntimeWarning, "non-string key"):
+            C = type("C", (), {key: 7, "value": 2})
+
+        def fn(x, cls):
+            namespace = (
+                cls.__dict__
+                if getter == "attribute"
+                else type.__dict__["__dict__"].__get__(cls)
+            )
+            return x + 1 + namespace["value"]
+
+        strict = torch.compile(fn, backend="eager", fullgraph=True)
+        if stored_key == "object":
+            with self.assertRaisesRegex(Unsupported, "non-const keys in mappingproxy"):
+                strict(torch.ones(1), C)
+        else:
+            self.assertEqual(strict(torch.ones(1), C), torch.full((1,), 4.0))
+        compiled = torch.compile(fn, backend="eager")
+        self.assertEqual(compiled(torch.ones(1), C), torch.full((1,), 4.0))
+
+    def test_raw_descriptor_and_metaclass_override(self):
+        calls = []
+
+        class Meta(type):
+            @property
+            def __dict__(cls):
+                calls.append("ordinary")
+                return {"override": 11}
+
+        class C(metaclass=Meta):
+            value = 1
+
+        get_dict = type.__dict__["__dict__"].__get__
+
+        def fn(x, cls):
+            namespace = get_dict(cls)
+            cls.value = 7
+            return x + namespace["value"] + cls.__dict__["override"]
+
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        for x in (torch.ones(1), torch.zeros(1)):
+            self.assertEqual(compiled(x, C), x + 18)
+        self.assertEqual(calls, ["ordinary", "ordinary"])
+
+    def test_raw_descriptor_autograd_function_owner(self):
+        class F(torch.autograd.Function):
+            tag = 7
+
+            @staticmethod
+            def forward(ctx, x):
+                return x
+
+        def fn(x):
+            namespace = type.__dict__["__dict__"].__get__(F)
+            return x + namespace["tag"]
+
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        x = torch.ones(1, requires_grad=True)
+        result = compiled(x)
+        self.assertEqual(result, fn(x))
+        self.assertEqual(torch.autograd.grad(result.sum(), x), (torch.ones_like(x),))
+
+    @parametrize("operation", ["getitem", "contains", "get"])
+    @parametrize("mutation", ["none", "overwrite", "delete"])
+    def test_nonliteral_key_lookup(self, operation, mutation):
+        class Key:
+            def __init__(self):
+                self.name = "value"
+                self.events = []
+
+            def __hash__(self):
+                self.events.append("hash")
+                return hash("value")
+
+            def __eq__(self, other):
+                self.events.append(("eq", other))
+                return other == self.name
+
+        def fn(x, cls, key):
+            namespace = cls.__dict__
+            if mutation == "overwrite":
+                cls.value = 7
+            elif mutation == "delete":
+                del cls.value
+            if operation == "getitem":
+                try:
+                    value = namespace[key]
+                except KeyError:
+                    value = 99
+            elif operation == "contains":
+                value = int(key in namespace)
+            else:
+                value = namespace.get(key, 99)
+            return x + value
+
+        class Eager:
+            value = 1
+
+        class Compiled:
+            value = 1
+
+        eager_key = Key()
+        compiled_key = Key()
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        for name in ("value", "absent", "value"):
+            for _ in range(2):
+                Eager.value = Compiled.value = 1
+                eager_key.name = compiled_key.name = name
+                eager_key.events.clear()
+                compiled_key.events.clear()
+                expected = fn(torch.ones(1), Eager, eager_key)
+                self.assertEqual(
+                    compiled(torch.ones(1), Compiled, compiled_key), expected
+                )
+                self.assertEqual(compiled_key.events, eager_key.events)
+                self.assertEqual(compiled_key.events.count("hash"), 1)
+
+    @parametrize("mutation", ["replace", "delete", "reinsert"])
+    def test_writes_before_first_namespace_getter(self, mutation):
+        class Eager:
+            first = 1
+            middle = 2
+            last = 3
+
+        class Compiled:
+            first = 1
+            middle = 2
+            last = 3
+
+        def fn(x, cls):
+            cls.first = 7
+            if mutation != "replace":
+                del cls.middle
+            if mutation == "reinsert":
+                cls.middle = 8
+            cls.added = 9
+            namespace = cls.__dict__
+            return x + namespace["first"], tuple(
+                key for key in namespace if key in ("first", "middle", "last", "added")
+            )
+
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(torch.ones(1), Compiled), fn(torch.ones(1), Eager))
+
+    def test_namespace_preserves_raw_descriptor_values(self):
+        calls = []
+
+        class Descriptor:
+            def __get__(self, obj, owner):
+                calls.append("get")
+                return 13
+
+        original = Descriptor()
+        replacement = Descriptor()
+
+        class C:
+            field = original
+
+        def fn(x, cls, descriptor):
+            namespace = cls.__dict__
+            before = namespace["field"]
+            cls.field = descriptor
+            return x + 1, before is original, namespace["field"] is descriptor
+
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(
+            compiled(torch.ones(1), C, replacement), (torch.full((1,), 2.0), True, True)
+        )
+        self.assertEqual(calls, [])
+        self.assertIs(C.__dict__["field"], replacement)
+
+    def test_type_slot_writes_do_not_enter_namespace(self):
+        class C:
+            value = 1
+
+        def fn(x, cls):
+            namespace = cls.__dict__
+            cls.__name__ = "Renamed"
+            cls.__qualname__ = "Outer.Renamed"
+            return (
+                x + namespace["value"],
+                "__name__" in namespace,
+                "__qualname__" in namespace,
+            )
+
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(
+            compiled(torch.ones(1), C), (torch.full((1,), 2.0), False, False)
+        )
+        self.assertEqual((C.__name__, C.__qualname__), ("Renamed", "Outer.Renamed"))
+
+    @parametrize("kind", ["mapping", "keys", "values", "items"])
+    def test_graph_break_namespace_falls_back(self, kind):
+        class C:
+            value = 1
+
+        def fn(x, cls):
+            y = x + 1
+            namespace = cls.__dict__
+            view = namespace if kind == "mapping" else getattr(namespace, kind)()
+            cls.value = 3
+            torch._dynamo.graph_break()
+            cls.value = 7
+            cls.added = 11
+            if kind == "mapping":
+                value = view["value"]
+            elif kind == "keys":
+                value = 7 if "added" in view else 99
+            elif kind == "values":
+                value = 7 if 7 in view else 99
+            else:
+                value = 7 if ("value", 7) in view else 99
+            return y + value, view
+
+        compiled = torch.compile(fn, backend="eager")
+        for x in (torch.ones(1), torch.zeros(1)):
+            result, view = compiled(x, C)
+            self.assertEqual(result, x + 8)
+            C.later = 17
+            if kind == "mapping":
+                self.assertEqual(view["later"], 17)
+            elif kind == "keys":
+                self.assertIn("later", view)
+            elif kind == "values":
+                self.assertIn(17, view)
+            else:
+                self.assertIn(("later", 17), view)
+
+    def test_namespace_guards_initial_state_and_class(self):
+        class C:
+            value = 1
+
+        class D:
+            value = 5
+            added = 11
+
+        def fn(x, cls):
+            namespace = cls.__dict__
+            before = namespace["value"]
+            present = "added" in namespace
+            cls.value = 3
+            return x + before, present
+
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        for cls, initial, present in ((C, 1, False), (C, 3, True), (D, 5, True)):
+            if cls is C and present:
+                C.added = 7
+            self.assertEqual(
+                compiled(torch.ones(1), cls), (torch.full((1,), initial + 1.0), present)
+            )
 
 
 instantiate_parametrized_tests(DictGuardTests)

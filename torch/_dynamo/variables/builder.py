@@ -1083,6 +1083,31 @@ class VariableBuilder:
         return UserDefinedObjectVariable(value, source=source)
 
     @staticmethod
+    def create_internal_class_namespace(
+        tx: "InstructionTranslatorBase", owner: VariableTracker
+    ) -> MappingProxyVariable:
+        """Create a live class namespace proxy for an already-built owner."""
+        from .dicts import (
+            check_mapping_proxy_keys,
+            ClassNamespaceProxyDict,
+            DunderDictVariable,
+            SideEffectsProxyDict,
+        )
+
+        owner = owner.realize()
+        namespace = SideEffectsProxyDict.get_example_value_dict(owner)
+        check_mapping_proxy_keys(namespace)
+        if owner.dict_vt is None:
+            owner.dict_vt = DunderDictVariable.create(tx, owner)
+        if not isinstance(owner.dict_vt.items, ClassNamespaceProxyDict):
+            owner.dict_vt.items = ClassNamespaceProxyDict(owner, tx)
+        result = ConstDictVariable(
+            {}, source=owner.source and TypeDictSource(owner.source), mutation_type=None
+        )
+        result.items = owner.dict_vt.items  # pyrefly: ignore[bad-assignment]
+        return MappingProxyVariable(result)
+
+    @staticmethod
     def create_internal_tensor_subclass(
         value: type[torch.Tensor], source: GlobalSource
     ) -> TensorSubclassVariable:
@@ -1417,17 +1442,9 @@ class VariableBuilder:
         # This might be suboptimal compared to dict guards. But mappingproxy is
         # not very common, so its ok to guard on all keys.
         self.install_guards(GuardBuilder.MAPPING_KEYS_CHECK)
-        all_const = all(ConstantVariable.is_literal(k) for k in value)
+        from .dicts import check_mapping_proxy_keys
 
-        if not all_const:
-            unimplemented(
-                gb_type="non-const keys in mappingproxy",
-                context=f"non-const keys: {[k for k in value.keys() if not ConstantVariable.is_literal(k)]}",  # noqa: SIM118
-                explanation="Dynamo expects mappingproxy keys to be constants.",
-                hints=[
-                    "Ensure your mappingproxy keys are constants (e.g. int, float, strings)",
-                ],
-            )
+        check_mapping_proxy_keys(value)
 
         mapping = gc.get_referents(value)[0]
         mapping_vt = VariableBuilder(self.tx, MappingProxyMappingSource(self.source))(
@@ -1445,14 +1462,6 @@ class VariableBuilder:
 
         entries = [
             (comptime, lambda self, value: ComptimeVariable()),
-            (
-                dataclasses.fields,
-                lambda self, value: LambdaVariable(
-                    _dataclasses_fields_lambda,
-                    source=self.source,
-                    **self.install_guards(GuardBuilder.CLOSURE_MATCH),
-                ),
-            ),
         ]
 
         # pyrefly: ignore [implicit-any]
@@ -4290,31 +4299,6 @@ class VariableBuilder:
                 example_strong_ref=wrapped_value,
             )
         return unspec_var
-
-
-def _dataclasses_fields_lambda(obj: VariableTracker) -> TupleVariable:
-    value = None
-    if isinstance(obj, UserDefinedObjectVariable):
-        value = obj.value
-    else:
-        unimplemented(
-            gb_type="dataclass fields failure",
-            context=f"obj: {obj}; variable type: {type(obj)}",
-            explanation=f"Dataclass fields handling fails for {obj}. Expected it to be a user-defined object.",
-            hints=[],
-        )
-    if value is None:
-        raise AssertionError("dataclasses.fields requires a non-None value")
-    items = []
-    # type: ignore[arg-type]
-    for field in dataclasses.fields(value):
-        source = None
-        if obj.source:
-            base_src = AttrSource(obj.source, "__dataclass_fields__")
-            source = DictGetItemSource(base_src, field.name)
-        items.append(UserDefinedObjectVariable(field, source=source))
-    # pyrefly: ignore [bad-argument-type]
-    return TupleVariable(items)
 
 
 def _clone_input(

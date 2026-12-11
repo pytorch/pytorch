@@ -1340,6 +1340,10 @@ class GetSetDescriptorVariable(DescriptorVariable):
         if obj is None:
             return self
         _check_descriptor_obj_type(tx, self.descriptor, obj)
+        if self.descriptor is type.__dict__["__dict__"]:
+            from .builder import VariableBuilder
+
+            return VariableBuilder.create_internal_class_namespace(tx, obj)
         # Prefer the VT's declarative table when it models this attribute
         entry = obj.lookup_tp_getset_member(attr_name)
         if entry is not None and entry.getter is not None:

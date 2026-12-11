@@ -383,16 +383,25 @@ class GenericAttrSource(ChainedSource):
 @dataclass_with_cached_hash(frozen=True)
 class TypeDictSource(ChainedSource):
     def reconstruct(self, codegen: "PyCodegen") -> None:
+        codegen.add_push_null(
+            lambda: codegen.load_import_from(
+                "torch._dynamo.utils", "get_type_dict_no_user_code"
+            )
+        )
         codegen(self.base)
-        codegen.extend_output(codegen.create_load_attrs("__dict__"))
+        codegen.extend_output(create_call_function(1, False))
+
+    def reconstruct_pycode(self, codegen: "PyCodegen") -> str:
+        return (
+            "__import__('torch')._dynamo.utils.get_type_dict_no_user_code("
+            f"{self.base.reconstruct_pycode(codegen)})"
+        )
 
     @property
     def _name_template(self) -> str:
-        # type(ob).__dict__ can return a proxy of the dict. But in the C++
-        # guard accessor, we use type->tp_dict which is a dict. So,
-        # forcefully pass a dict object to ensure that the GuardManager
-        # registers that it's working on a dict object.
-        return "dict({0}.__dict__)"
+        # The native guard accessor reads tp_dict. Supply a dict example while
+        # preserving the raw type getter's metaclass bypass.
+        return "dict(__import__('torch')._dynamo.utils.get_type_dict_no_user_code({0}))"
 
 
 # The mapping wrapped by a types.MappingProxyType. Python exposes it only
@@ -437,6 +446,9 @@ class TypeMROSource(ChainedSource):
     def reconstruct(self, codegen: "PyCodegen") -> None:
         codegen(self.base)
         codegen.extend_output(codegen.create_load_attrs("__mro__"))
+
+    def reconstruct_pycode(self, codegen: "PyCodegen") -> str:
+        return f"{self.base.reconstruct_pycode(codegen)}.__mro__"
 
     @property
     def _name_template(self) -> str:
@@ -817,6 +829,13 @@ class GetItemSource(ChainedSource):
             codegen.append_output(codegen.create_load_const(self.index))
         codegen.append_output(create_binary_subscr())
 
+    def reconstruct_pycode(self, codegen: "PyCodegen") -> str:
+        base = self.base.reconstruct_pycode(codegen)
+        if self.index_is_slice:
+            index = self.unpack_slice()
+            return f"{base}[{index.start!r}:{index.stop!r}:{index.step!r}]"
+        return f"{base}[{self.index!r}]"
+
     def unpack_slice(self) -> slice:
         if not self.index_is_slice:
             raise AssertionError("unpack_slice called but index is not a slice")
@@ -1172,6 +1191,9 @@ class TypeSource(ChainedSource):
         codegen.add_push_null(lambda: codegen.load_import_from("builtins", "type"))
         codegen(self.base)
         codegen.extend_output(create_call_function(1, False))
+
+    def reconstruct_pycode(self, codegen: "PyCodegen") -> str:
+        return f"__import__('builtins').type({self.base.reconstruct_pycode(codegen)})"
 
     @property
     def _name_template(self) -> str:

@@ -18,6 +18,7 @@ import inspect
 import itertools
 import operator
 import sys
+from collections.abc import Iterator, Mapping
 from typing import Any, TYPE_CHECKING
 
 from .. import config, graph_break_hints, polyfills, variables
@@ -931,6 +932,30 @@ class FilterVariable(IteratorVariable):
         codegen.extend_output(create_call_function(2, False))
 
 
+# Partially mirrors dictiterobject/dictiter_len bookkeeping for length hints;
+# next() mutation invalidation is not modeled here.
+# https://github.com/python/cpython/blob/73b4b1ef43d7496f51fe6d99351d5dbce719e05c/Objects/dictobject.c#L4998-L5076
+class _ClassNamespaceIterator(Iterator[Any]):
+    def __init__(self, namespace: Mapping[Any, Any], iterator: Iterator[Any]) -> None:
+        self.namespace = namespace
+        self.iterator = iterator
+        self.size = len(namespace)
+        self.remaining = self.size
+
+    def __next__(self) -> Any:
+        try:
+            value = next(self.iterator)
+        except StopIteration:
+            self.remaining = 0
+            raise
+        self.remaining = max(0, self.remaining - 1)
+        return value
+
+    def __length_hint__(self) -> int:
+        # CPython dictiter_len returns zero while the dictionary size differs.
+        return self.remaining if len(self.namespace) == self.size else 0
+
+
 class DictViewIterator(IteratorVariable):
     """Base class for dict view iterators (keys, values, or items)."""
 
@@ -946,6 +971,8 @@ class DictViewIterator(IteratorVariable):
         items: dict[HashableTracker, VariableTracker],
         **kwargs: Any,
     ) -> None:
+        from .dicts import ClassNamespaceProxyDict
+
         super().__init__(**kwargs)
         if self.view_type == "keys":
             self._iter = iter(items)
@@ -957,6 +984,8 @@ class DictViewIterator(IteratorVariable):
                     f"Expected view_type 'items', got {self.view_type!r}"
                 )
             self._iter = iter(items.items())  # type: ignore[bad-assignment]
+        if isinstance(items, ClassNamespaceProxyDict):
+            self._iter = _ClassNamespaceIterator(items, self._iter)  # type: ignore[bad-assignment]
 
     @classmethod
     def create(
