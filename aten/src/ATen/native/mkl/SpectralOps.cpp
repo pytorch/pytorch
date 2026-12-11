@@ -514,7 +514,8 @@ static Tensor& _exec_fft(Tensor& out, const Tensor& self, IntArrayRef out_sizes,
   // workspace and corrupt the heap when the innermost signal dim is not
   // unit-stride: https://github.com/pytorch/pytorch/issues/204586
   const bool is_c2c = input.is_complex() && out.is_complex();
-  if (signal_ndim > 1 && is_c2c && input.strides().back() != 1) {
+  if (signal_ndim > 1 && is_c2c && input.strides().back() != 1 &&
+    signal_size[signal_ndim] * input.element_size() > signal_size[signal_ndim - 1] * 128) {
     input = input.clone(MemoryFormat::Contiguous);
   }
 
