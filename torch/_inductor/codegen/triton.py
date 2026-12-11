@@ -62,6 +62,7 @@ from ..runtime import triton_heuristics
 from ..runtime.benchmarking import benchmarker
 from ..runtime.hints import (
     AutotuneHint,
+    DeviceProperties,
     get_warp_size,
     native_matmul_persistent_rblock,
     ReductionHint,
@@ -108,10 +109,12 @@ from ..utils import (
     prefix_is_pointwise,
     prefix_is_reduction,
     sympy_dot,
+    sympy_index_symbol,
     sympy_product,
     sympy_subs,
     TMA_ALIGNMENT,
     TRITON_FLOAT8_DTYPES,
+    triton_fp_fusion_enabled,
     triton_type,
     triton_version_uses_attrs_dict,
     upcast_compute_type,
@@ -139,6 +142,7 @@ from .common import (
     WorkspaceZeroMode,
 )
 from .simd import (
+    apply_grid_split_kernel_kwargs,
     constant_repr,
     DerivedIterationRangesRoot,
     IterationRanges,
@@ -167,9 +171,10 @@ if TYPE_CHECKING:
     from types import ModuleType
 
     from torch._inductor.dtype_propagation import DtypePropagationOpsHandler
-    from torch.fx.experimental.symbolic_shapes import ShapeEnv
+    from torch.fx.experimental.symbolic_shapes import ShapeEnv, SympyBoolean
 
     from ..ir import IRNode
+    from ..utils import VarRanges
     from .common import BlockShapeType
     from .simd_kernel_features import SIMDKernelFeatures
 
@@ -208,6 +213,64 @@ def is_sympy_integer_like(expr: object):
     return isinstance(expr, sympy.Integer) or (
         expr.is_integer and len(expr.free_symbols) == 0
     )
+
+
+_MASK_RELATIONS: dict[str, Callable[..., SympyBoolean]] = {
+    "lt": sympy.Lt,
+    "le": sympy.Le,
+    "gt": sympy.Gt,
+    "ge": sympy.Ge,
+}
+
+
+def _mask_index_expr(arg: Any) -> sympy.Expr | None:
+    if isinstance(arg, TritonCSEVariable):
+        if arg.dtype not in (torch.int32, torch.int64):
+            return None
+        return arg.index_expr
+    if isinstance(arg, bool):
+        return None
+    if isinstance(arg, int | sympy.Integer):
+        return sympy.Integer(arg)
+    if isinstance(arg, sympy.Expr) and arg.is_integer is True:
+        return arg
+    return None
+
+
+def _index_expr_fits_in_int32(expr: sympy.Expr) -> bool:
+    sizevars = V.graph.sizevars
+    expr = sympy.expand(sizevars.remove_precomputed_replacements(expr), identity=True)
+    shape_ranges = sizevars.shape_env.var_to_range
+    var_ranges = dict(shape_ranges)
+    try:
+        for var, size in V.kernel.var_ranges().items():
+            upper = bound_sympy(Max(size - 1, 0), shape_ranges).upper
+            var_ranges[var] = ValueRanges(0, upper)
+        bounds = bound_sympy(expr, var_ranges)
+    except (NotImplementedError, TypeError, ValueError):
+        return False
+    int32 = torch.iinfo(torch.int32)
+    return (
+        sympy.Ge(bounds.lower, int32.min) is sympy.true
+        and sympy.Le(bounds.upper, int32.max) is sympy.true
+    )
+
+
+def _simplify_index_with_mask_axioms(
+    index: sympy.Expr,
+    var_ranges: VarRanges,
+    mask_axioms: tuple[SympyBoolean, ...],
+) -> sympy.Expr:
+    if not mask_axioms or sympy.false in mask_axioms:
+        return index
+    simplified_index = V.graph.sizevars.simplify_with_ranges(
+        index, var_ranges, mask_axioms
+    )
+    # A mask may prove that an address is constant only on active lanes.
+    # Retain the masked address instead of selecting the unmasked constant-load path.
+    if is_sympy_integer_like(simplified_index):
+        return index
+    return simplified_index
 
 
 def _materialize_trunc_to_float_expr(
@@ -304,7 +367,7 @@ class TritonSymbols:
     }
 
     @classmethod
-    def get_block_shape(cls, expr: sympy.Expr) -> BlockShapeType:
+    def get_block_shape(cls, expr: sympy.Expr) -> Sequence[int | str]:
         # return block shape of sympy Expression
         # e.g.,
         # tmp13 = y1
@@ -400,6 +463,64 @@ class TritonSymbols:
         )
 
 
+def _reduction_start_offset() -> sympy.Expr:
+    if V.kernel.split_as_grid_reduction is not None:
+        return sympy.Symbol("rsplit_start", integer=True, nonnegative=True)
+    return sympy.Integer(0)
+
+
+# Note [Reduction run loads]
+# In a persistent mix-order kernel, a load like scale[x, r0 // 128] has the same
+# address for each run of 128 reduction elements. Instead of the full-width load
+# (the gather), we load one value per run at the run index tl.arange(0, runs) and
+# expand it to the gather's shape, so consumers are unchanged. Masks and
+# dependencies come from the original IndexingOptions. Loads that indexing()
+# already broadcast keep the gather.
+#
+# Triton does not narrow these loads itself: it loads every lane and stages the
+# tile through shared memory. The closed triton-lang/triton#11530 proposed
+# narrowing loads that are invariant along a whole dimension, which excludes runs.
+#
+# A100 (SM80) is the oldest GPU measured. The limits below were tuned on B200.
+_RUN_LOAD_MIN_CC = 80
+# Rows wider than this caused register spills and slowdowns.
+_RUN_LOAD_MAX_WIDTH = 8192
+# The minimum run length is 2 for 32-bit or wider types, 8 for BF16/FP16 upcast to
+# FP32, and 16 for other narrower types, which are expanded in their own type.
+_RUN_LOAD_MIN_RUN = 2
+_RUN_LOAD_MIN_RUN_16BIT_FLOAT = 8
+_RUN_LOAD_MIN_RUN_NARROW = 16
+
+
+def _run_load_min_run(dtype: torch.dtype) -> int:
+    upcast = config.triton.codegen_upcast_to_fp32
+    if upcast and dtype in (torch.bfloat16, torch.float16):
+        return _RUN_LOAD_MIN_RUN_16BIT_FLOAT
+    if dtype.itemsize < 4:
+        return _RUN_LOAD_MIN_RUN_NARROW
+    return _RUN_LOAD_MIN_RUN
+
+
+@dataclasses.dataclass(frozen=True)
+class ReductionRunLoad:
+    """A run load reads one value per run at index_str into a load_shape block.
+    expand() repeats values run_length times to rebuild shape, the gather's shape."""
+
+    index_str: str
+    load_shape: Sequence[int | str]
+    run_length: int
+    shape: Sequence[int | str]
+
+    def expand(self, value: str) -> str:
+        """Repeat each loaded value run_length times along the last dimension."""
+        runs_shape = ", ".join(map(str, [*self.load_shape, self.run_length]))
+        new_axis = ", ".join([":"] * len(self.load_shape) + ["None"])
+        return (
+            f"tl.reshape(tl.broadcast_to({value}[{new_axis}], [{runs_shape}]), "
+            f"[{', '.join(map(str, self.shape))}])"
+        )
+
+
 @dataclasses.dataclass
 class IndexingOptions:
     index_str: str
@@ -421,6 +542,12 @@ class IndexingOptions:
 
     def has_tmpmask(self) -> bool:
         return any(str(mask).startswith("tmp") for mask in self.mask_vars)
+
+    def load_block_shape(self) -> Sequence[int | str]:
+        """Return the block shape of tl.load(ptr + index_str)."""
+        # Use expand_shape when indexing() set it. Otherwise infer the shape from
+        # the index's variables, since a constant mask can hide it.
+        return self.expand_shape or TritonSymbols.get_block_shape(self.index)
 
     def has_rmask(self) -> bool:
         # Outside the reduction loop we ignore reduction-tree masks, matching
@@ -521,12 +648,17 @@ class BlockDescriptorOptions:
         # Compute the final shape, adjusting for special kernel types.
         final_shape = [TritonSymbols.get_block_size(tree) for tree in range_trees]
         if V.kernel.no_x_dim:
-            if range_trees[0].prefix != "x":
+            # x carries no tensor dim. It is not necessarily first: a split-as-grid
+            # kernel keeps y/z tensor dims for the dims it did not reduce.
+            x_positions = [
+                idx for idx, tree in enumerate(range_trees) if tree.prefix == "x"
+            ]
+            if len(x_positions) != 1:
                 raise AssertionError(
-                    f"expected first range tree prefix to be 'x', got "
-                    f"{range_trees[0].prefix!r}"
+                    f"expected exactly one 'x' range tree, got "
+                    f"{[tree.prefix for tree in range_trees]}"
                 )
-            final_shape.pop(0)
+            final_shape.pop(x_positions[0])
 
         # Check to see which of the final shape dimensions are included in this parameter
         # e.g. if block shape is [XBLOCK // 2, XBLOCK % 2], but the kernel shape
@@ -594,10 +726,11 @@ class BlockDescriptorOptions:
         return result
 
     def remove_roffsets(self, expr: sympy.Expr) -> sympy.Expr:
+        replacement = _reduction_start_offset()
         return sympy_subs(
             expr,
             {
-                TritonSymbols.get_block_offset_symbol(tree): sympy.S.Zero
+                TritonSymbols.get_block_offset_symbol(tree): replacement
                 for tree in V.kernel.range_trees
                 if tree.is_reduction
             },
@@ -1253,6 +1386,10 @@ class TritonCSEVariable(CSEVariable):
         super().__init__(name, bounds, dtype, shape=shape)
         # We'll use this to track which masks the variable needs when used for indirect indexing
         self.mask_vars: OrderedSet[str] = OrderedSet()
+        # Symbolic index represented by this value, when casts preserve it.
+        self.index_expr: sympy.Expr | None = None
+        # Conjunction of facts that holds on every lane where this mask is true.
+        self.mask_axioms: tuple[SympyBoolean, ...] = ()
         # Whether this value is zero when the compile-time autotune block runs the
         # kernel (see TritonKernel.load).
         self.zero_in_autotune_block = False
@@ -1281,6 +1418,29 @@ class TritonCSEVariable(CSEVariable):
                     )
                 ) is not None:
                     self.mask_vars.add(mask_name)
+
+        if not config.triton.mask_aware_index_simplification:
+            return
+
+        if name in ("and_", "logical_and"):
+            self.mask_axioms = tuple(
+                axiom
+                for arg in args
+                if isinstance(arg, TritonCSEVariable)
+                for axiom in arg.mask_axioms
+            )
+            return
+
+        relation = _MASK_RELATIONS.get(name)
+        if relation is None or len(args) != 2:
+            return
+
+        lhs = _mask_index_expr(args[0])
+        rhs = _mask_index_expr(args[1])
+        if lhs is not None and rhs is not None:
+            axiom = relation(lhs, rhs)
+            if axiom is not sympy.true:
+                self.mask_axioms = (axiom,)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -2583,6 +2743,11 @@ class TritonKernelOverrides(TritonOverrides):
         )
 
         var.mask_vars = indexing.mask_vars
+        if config.triton.mask_aware_index_simplification:
+            # Loads simplify indices before precomputed sizes are substituted.
+            var.index_expr = V.graph.sizevars.remove_precomputed_replacements(
+                indexing.index
+            )
         return var
 
     @classmethod
@@ -2600,9 +2765,9 @@ class TritonKernelOverrides(TritonOverrides):
             var = cls.index_expr(expr, dtype)
         finally:
             V.kernel._index_dtype = real_index_dtype
+        source_dtype = var.dtype
         if real_index_dtype != dtype or var.dtype != dtype:
-            index_var = var
-            var = V.kernel.cse.generate(
+            converted = V.kernel.cse.generate(
                 V.kernel.compute,
                 f"({var}).to({triton_type(dtype)})",
                 dtype=dtype,
@@ -2610,18 +2775,35 @@ class TritonKernelOverrides(TritonOverrides):
             )
             # the cast is only valid where the index expression is, and a later
             # indirect_indexing bounds assert needs that mask
-            var.mask_vars = index_var.mask_vars
+            converted.mask_vars = var.mask_vars
+            if config.triton.mask_aware_index_simplification:
+                converted.index_expr = var.index_expr
+            var = converted
+        if (
+            config.triton.mask_aware_index_simplification
+            and dtype == torch.int32
+            and (real_index_dtype == torch.int64 or source_dtype == torch.int64)
+            and not _index_expr_fits_in_int32(expr)
+        ):
+            # Preserve a symbolic index through int64-to-int32 narrowing only
+            # when the cast is statically lossless.
+            var.index_expr = None
         return var
 
     @staticmethod
     def masked(mask, body, other):
         if mask is not None and torch.version.hip is not None:
+            original_mask = mask
             mask = V.kernel.cse.generate(
                 V.kernel.compute,
                 f"{mask}.to(tl.int1)",
                 dtype=torch.bool,
                 shape=mask.shape,
             )
+            if config.triton.mask_aware_index_simplification and isinstance(
+                original_mask, TritonCSEVariable
+            ):
+                mask.mask_axioms = original_mask.mask_axioms
 
         nodes = body.graph.find_nodes(op="output")
         if not nodes:
@@ -2751,6 +2933,7 @@ class BlockParameters:
     block_shape: list[sympy.Expr] = dataclasses.field(default_factory=list)
     strides: list[sympy.Expr] = dataclasses.field(default_factory=list)
     offsets: list[sympy.Expr] = dataclasses.field(default_factory=list)
+    base_offset: sympy.Expr = sympy.S.Zero
 
     @dataclasses.dataclass
     class StrideSorter:
@@ -2851,7 +3034,7 @@ class BlockParameters:
 
     def __add__(self, other: BlockParameters) -> BlockParameters:
         """
-        Concatenates block parameters.
+        Concatenates dimension parameters and adds base offsets.
         """
         cls = type(self)
         a, b = tuple(dataclasses.asdict(x) for x in (self, other))
@@ -2866,11 +3049,12 @@ class BlockParameters:
         can be reverted.
         """
         stride_sorter = stride_sorter_cls.create(self.strides, shape_env=shape_env)
-        params = BlockParameters(
-            **{
-                key: stride_sorter.sort(val)
-                for key, val in dataclasses.asdict(self).items()
-            }
+        params = dataclasses.replace(
+            self,
+            shape=stride_sorter.sort(self.shape),
+            block_shape=stride_sorter.sort(self.block_shape),
+            strides=stride_sorter.sort(self.strides),
+            offsets=stride_sorter.sort(self.offsets),
         )
         return params, stride_sorter
 
@@ -2886,8 +3070,12 @@ class BlockParameters:
                 if not is_removable
             ]
 
-        return BlockParameters(
-            **{key: filter_dims(val) for key, val in dataclasses.asdict(self).items()},
+        return dataclasses.replace(
+            self,
+            shape=filter_dims(self.shape),
+            block_shape=filter_dims(self.block_shape),
+            strides=filter_dims(self.strides),
+            offsets=filter_dims(self.offsets),
         )
 
 
@@ -3017,7 +3205,9 @@ class TMACompatibilityChecker:
         cached = self._gfx1250_cache
         if cached is not None and cached[0] == device:
             return cached[1]
-        capable = use_gfx1250_descriptor_codegen(device)
+        capable = self.kernel.tensor_descriptor_enabled and (
+            use_gfx1250_descriptor_codegen(device)
+        )
         self._gfx1250_cache = (device, capable)
         return capable
 
@@ -3032,7 +3222,7 @@ class TMACompatibilityChecker:
         device_type = device.type
         if device_type == "cpu":
             if not (
-                config.triton.use_tensor_descriptor
+                self.kernel.tensor_descriptor_enabled
                 and has_triton_cpu_backend()
                 and has_triton_stable_tma_api()
             ):
@@ -3065,7 +3255,7 @@ class TMACompatibilityChecker:
                 )
                 or device_type == "xpu"
             )
-            and config.triton.use_tensor_descriptor
+            and self.kernel.tensor_descriptor_enabled
             and has_triton_stable_tma_api()
         ):
             log.debug(
@@ -3077,9 +3267,8 @@ class TMACompatibilityChecker:
             )
             return False
 
-        # Strict multirow reductions are forced persistent and can settle on
-        # XBLOCK=1 after the initial TMA probe. Their output store must therefore
-        # use the scalar fallback rather than a 16-byte tensor descriptor.
+        # These all settle on XBLOCK=1, so the store cannot reach TMA's 16-byte
+        # minimum and must fall back off the tensor descriptor.
         if self.for_store and (
             self.kernel.no_x_dim or self.kernel.features.has_strict_multirow_reduction()
         ):
@@ -3611,6 +3800,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         hint_override: int | None = None,
         is_combo_kernel: bool = False,
         per_subkernel_blocks: bool = False,
+        override_tensor_descriptor: bool | None = None,
+        override_host_side_tma: bool | None = None,
         **kwargs,
     ) -> None:
         self.optimize_mask: bool = optimize_mask
@@ -3621,6 +3812,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         self._in_multi_kernel = False
         self._nvgemm_pdl_enabled = False
         self.per_subkernel_blocks: bool = per_subkernel_blocks
+        self.override_tensor_descriptor = override_tensor_descriptor
+        self.override_host_side_tma = override_host_side_tma
         super().__init__(tiling, **kwargs)
         self.cse = TritonCSE(self.newvar_prefix, self.suffix)
         # Cache of values that can be reused for the prologue.
@@ -3677,6 +3870,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         if self.cooperative_reduction:
             self.init_cooperative_reduction()
 
+        self.init_split_as_grid_reduction()
+
         self.codegen_range_tree()
 
         if self.cooperative_reduction:
@@ -3699,6 +3894,18 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         return any(
             not self._is_tma_buffer_removed(name) for name in self._device_tma_buffers
         )
+
+    @property
+    def tensor_descriptor_enabled(self) -> bool:
+        if self.override_tensor_descriptor is not None:
+            return self.override_tensor_descriptor
+        return config.triton.use_tensor_descriptor
+
+    @property
+    def host_side_tma_enabled(self) -> bool:
+        if self.override_host_side_tma is not None:
+            return self.override_host_side_tma
+        return config.triton.enable_host_side_tma
 
     def _is_tma_buffer_removed(self, name: str) -> bool:
         return any(
@@ -3908,7 +4115,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         # to filter triton configs. Return false immediately to avoid
         # increasing compilation time when the mode is off.
         if not (
-            config.deterministic or config.test_configs.force_filter_reduction_configs
+            config.deterministic_mode_enabled()
+            or config.test_configs.force_filter_reduction_configs
         ):
             return False
         support_vars = index.free_symbols
@@ -3998,7 +4206,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         )
         return (
             has_triton_stable_tma_api()
-            and config.triton.enable_host_side_tma
+            and self.host_side_tma_enabled
             and indexing.constant_offset == 0
             and (static_dims or not indexing.can_lift)
             and var not in self._host_tma_non_materializable
@@ -4008,7 +4216,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
     def _prescan_host_tma_materializability(self) -> None:
         """Populate _host_tma_non_materializable_buffers with buffers that
         can't be expressed as a single host-side TMA descriptor."""
-        if not config.triton.use_tensor_descriptor:
+        if not self.tensor_descriptor_enabled:
             # Host TMA is off; mark as scanned (no bad buffers, won't change).
             self._host_tma_non_materializable_buffers = OrderedSet()
             return
@@ -4066,7 +4274,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         statically known to be a multiple of TMA_ALIGNMENT is treated as
         misaligned (conservative).
         """
-        if not config.triton.use_tensor_descriptor:
+        if not self.tensor_descriptor_enabled:
             return False
         if V.graph.get_current_device_or_throw().type != "cuda":
             return False
@@ -4142,6 +4350,34 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             self.body.writeline(
                 "rsplit_end = tl.where(rsplit_end < rnumel, rsplit_end, rnumel)"
             )
+
+    def init_split_as_grid_reduction(self):
+        """Emit per-program bounds for a split-as-grid reduction."""
+        split = self.split_as_grid_reduction
+        if split is None:
+            return
+        if not V.graph.sizevars.statically_known_equals(split, self.numels["x"]):
+            raise AssertionError("grid split factor must match the x dimension")
+        reduction_trees = [t for t in self.range_trees if t.is_reduction]
+        if len(reduction_trees) != 1:
+            raise AssertionError(
+                "split_as_grid_reduction requires exactly one reduction dimension, "
+                f"got {len(reduction_trees)}"
+            )
+        if not V.graph.sizevars.statically_known_equals(
+            reduction_trees[0].numel, self.features.reduction_numel
+        ):
+            raise AssertionError("grid split extent must match the reduction tree")
+        (x_tree,) = [t for t in self.range_trees if t.prefix == "x"]
+        self.body.splice(
+            f"""\
+            rsplit_id = {self.iteration_ranges_get_pid(x_tree)}
+            rsplit_chunk = (rnumel - 1) // {split} + 1
+            rsplit_start = rsplit_chunk * rsplit_id // RBLOCK * RBLOCK
+            rsplit_end = rsplit_chunk * (rsplit_id + 1)
+            rsplit_end = tl.where(rsplit_end < rnumel, rsplit_end, rnumel)
+            """,
+        )
 
     def init_cooperative_reduction_mask(self):
         rsplit_arange = "tl.arange(0, RSPLIT_NEXT_POWER_OF_2)"
@@ -4305,15 +4541,19 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 have_dense = False
             dense_mask_vars.add(tree.mask_name())
 
+        # Rows of a mix-order row group are G apart, so they do not form blocks.
+        contiguous_x = self.mix_order_row_groups == 1
         can_use_block_ptr = (
             block_ptr
+            and contiguous_x
             and self.allow_block_ptr
             and use_block_ptr_enabled()
             # workaround https://github.com/triton-lang/triton/issues/2821
             and self.index_dtype == "tl.int32"
         )
         can_use_tma = (
-            tma_compatibility_checker is not None
+            contiguous_x
+            and tma_compatibility_checker is not None
             and tma_compatibility_checker.can_use_tma()
             and tma_compatibility_checker.can_use_32bit_indexing()
         )
@@ -4402,17 +4642,32 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 numel = sizevars.remove_precomputed_replacements(range_tree.numel)
 
                 match_result = BlockPatternMatcher.match_mod_div_block_expr(
-                    index, index_var, numel, num_dims
+                    index, {index_var: numel}
                 )
                 if match_result is None:
                     return None
+                base_offset = match_result.offset
 
-                (
-                    dims,
-                    strides,
-                    block_index_exprs,
-                ) = match_result
+                # Check if the remainder is a constant term. Otherwise the index
+                # expression is non-affine.
+                if (
+                    base_offset.is_integer is not True
+                    or index_var in base_offset.free_symbols
+                ):
+                    return None
+
+                dims = match_result.dims[index_var]
+                strides = match_result.strides[index_var]
+                if len(dims) > num_dims:
+                    return None
+                padding = num_dims - len(dims)
+                dims = dims + [sympy.S.One] * padding
+                strides = strides + [sympy.S.Zero] * padding
                 slice_numels = BlockPatternMatcher.get_slice_numels(dims)
+                block_index_exprs = [FloorDiv(index_var, slice_numels[0])] + [
+                    ModularIndexing(index_var, divisor, dim)
+                    for divisor, dim in zip(slice_numels[1:], dims[1:])
+                ]
 
                 # Check for applicable iteration range sizes.
                 # When mapping a 1D block into an ND one, we need to know that
@@ -4468,6 +4723,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                     block_shape=block_shape,
                     strides=strides,
                     offsets=block_offsets,
+                    base_offset=base_offset,
                 )
 
             def match_block_subexpr(
@@ -4521,8 +4777,12 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                         return None
                     block_params += params
 
-                # Collect leftover terms as a constant offset.
-                offset = index_relative_to_xyr_index - sum(index_subexprs)
+                base_offset = (
+                    index_relative_to_xyr_index
+                    - sum(index_subexprs)
+                    + block_params.base_offset
+                )
+                block_params.base_offset = sympy.S.Zero
 
                 # Form the block pointer or TMA descriptor.
                 self.filter_masks(mask_vars)
@@ -4569,7 +4829,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
 
                 options = options_class.create(
                     params=block_params,
-                    constant_offset=offset,
+                    constant_offset=base_offset,
                     range_trees=range_trees,
                     mask_vars=mask_vars,
                     max_block_fn=self.max_block,
@@ -4814,7 +5074,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             # non-materializable and fall through to device-side TMA below.
             elif (
                 has_triton_stable_tma_api()
-                and config.triton.enable_host_side_tma
+                and self.host_side_tma_enabled
                 and indexing.constant_offset != 0
             ):
                 # Reject before discarding: discarding first would drop a template
@@ -4850,7 +5110,10 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 block_descriptor = self.prologue_cache[var]
             else:
                 block_ptr_line = indexing.format(var, roffset=False)
-                block_var = self.cse.try_get(block_ptr_line)
+                # Key by `name` too: the definition below is deferred on it, and
+                # in-place aliases share `var`.
+                cache_key = f"{name}:{block_ptr_line}"
+                block_var = self.cse.try_get(cache_key)
 
                 # Early return if block descriptor already exists
                 if block_var:
@@ -4864,7 +5127,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 named_var = self.cse.namedvar(
                     block_descriptor, dtype=torch.uint64, shape=[]
                 )
-                self.cse.put(block_ptr_line, named_var)
+                self.cse.put(cache_key, named_var)
 
                 line_body = DeferredLine(name, f"{block_descriptor} = {block_ptr_line}")
                 if indexing.can_lift:
@@ -5125,6 +5388,107 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             return None
 
         return tuple(shape)
+
+    def _run_loads_enabled(self) -> bool:
+        if (
+            not config.triton.mix_order_reduction_run_loads
+            or not self.mix_order_reduction
+            or not self.persistent_reduction
+            or self.cooperative_reduction
+            or config.triton.dense_indexing
+        ):
+            return False
+        # Run loads need NVIDIA SM80 or newer. XPU and ROCm are not measured yet.
+        device = V.graph.current_device
+        return (
+            device is not None
+            and device.type == "cuda"
+            and torch.version.hip is None
+            and DeviceProperties.create(device).cc >= _RUN_LOAD_MIN_CC
+        )
+
+    def _reduction_run_load(
+        self, indexing: IndexingOptions, *, dtype: torch.dtype
+    ) -> ReductionRunLoad | None:
+        """Return a ReductionRunLoad for this load, or None if it keeps the gather.
+        Only a run load emits a run index into self.body."""
+        index = indexing.index
+        if (
+            not self._run_loads_enabled()
+            or not self.inside_reduction
+            or self._load_mask is not None
+            or not indexing.has_rindex()
+            or indexing.expand_str is not None
+            or indexing.has_indirect()
+        ):
+            return None
+        # Expanding a 16-bit load whose address ignores the row slowed some kernels.
+        is_16bit_float = dtype in (torch.bfloat16, torch.float16)
+        if is_16bit_float and not index.free_symbols.intersection(
+            self.range_trees[0].var_list
+        ):
+            return None
+        tree = self.range_trees[-1]
+        numel = tree.numel
+        # The run index assumes r0_index is exactly tl.arange(0, numel).
+        if (
+            not isinstance(numel, sympy.Integer)
+            or tree.has_custom_codegen_header()
+            or tree.mask_name() in indexing.mask_vars
+            or self._get_persistent_reduction_block(numel) != numel
+        ):
+            return None
+        width = int(numel)
+        if width > _RUN_LOAD_MAX_WIDTH:
+            return None
+        r_index = tree.index_sym()
+        index = sympy_subs(
+            index,
+            {sym: e.expr for sym, e in self.range_tree_nodes.items() if e.root is tree},
+        )
+        divs = [
+            e
+            for e in index.atoms(FloorDiv, ModularIndexing)
+            if e.args[0] == r_index
+            and isinstance(e.args[1], sympy.Integer)
+            and e.args[1] > 0
+        ]
+        if not divs:
+            return None
+        # Runs tile the row, so the run length divides the width and every divisor.
+        run = math.gcd(width, *(int(e.args[1]) for e in divs))
+        if run < _run_load_min_run(dtype):
+            return None
+        runs = width // run
+        # If d is a positive multiple of run, (run*i + lane) // d == i // (d//run)
+        # for every lane of run i. The same holds inside ModularIndexing.
+        run_id = sympy.Dummy("run_id", integer=True, nonnegative=True)
+        index = index.xreplace(
+            {e: e.func(run_id, e.args[1] // run, *e.args[2:]) for e in divs}
+        )
+        if free_symbol_is_type(index, TritonSymbols.reduction_types):
+            return None
+        # expand() splits only the last (reduction) dimension, so the other
+        # dimensions must match the gather's shape.
+        ndim = self.triton_tensor_ndim()
+        row_index = sympy.Add(*(s for s in index.free_symbols if s != run_id))
+        lead_shape = [str(d) for d in TritonSymbols.get_block_shape(row_index)[:-1]]
+        lead_shape = lead_shape or ["1"] * (ndim - 1)
+        shape = indexing.load_block_shape()
+        if lead_shape != [str(d) for d in shape[:-1]]:
+            return None
+        load_shape = (*lead_shape, str(runs))
+        # Like the reduction range entries, the run index goes in self.body,
+        # which mix-order kernels emit before their row loop.
+        run_index = self.cse.generate(
+            self.body,
+            f"tl.arange(0, {runs}){self.indexing_size_str(ndim - 1)}"
+            f"{self.index_dtype_suffix()}",
+            dtype=self.get_index_dtype_as_torch_dtype(),
+            shape=("1",) * (ndim - 1) + (str(runs),),
+        )
+        index = index.xreplace({run_id: sympy_index_symbol(str(run_index))})
+        return ReductionRunLoad(self.index_to_str(index), load_shape, run, shape)
 
     GDC_WAIT = "tl.extra.cuda.gdc_wait()"
     GDC_LAUNCH = "tl.extra.cuda.gdc_launch_dependents()"
@@ -5452,6 +5816,15 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         load_counts = self._load_counts
         load_counts[name] += 1
         make_line: Callable[[str], str | DelayReplaceLine] = identity
+        if (
+            config.triton.mask_aware_index_simplification
+            and isinstance(self._load_mask, TritonCSEVariable)
+            and self._load_mask.mask_axioms
+        ):
+            index = _simplify_index_with_mask_axioms(
+                index, self.var_ranges(), self._load_mask.mask_axioms
+            )
+
         # Align a flat epilogue load with split coordinates already used in the body.
         index = self._reuse_load_index_basis(name, index)
         indirect_indexing = self.is_indirect_indexing(index)
@@ -5459,13 +5832,13 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         dtype = V.graph.get_dtype(name)
         uses_uint8_storage = use_uint8_triton_storage_for_cuda_float8_e4m3fn(dtype, var)
 
-        if config.triton.enable_host_side_tma:
+        if self.host_side_tma_enabled:
             if self._host_tma_non_materializable_buffers is None:
                 self._prescan_host_tma_materializability()
             if name in (self._host_tma_non_materializable_buffers or ()):
                 self._host_tma_non_materializable.add(var)
 
-        skip_tma = config.triton.enable_host_side_tma and self._check_buffer_alignment(
+        skip_tma = self.host_side_tma_enabled and self._check_buffer_alignment(
             name, var, dtype
         )
         tma_checker = (
@@ -5487,7 +5860,10 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             allow_reduction_invariant_indexing=True,
         )
 
+        run_load = None
         if isinstance(indexing, IndexingOptions):
+            # See Note [Reduction run loads]
+            run_load = self._reduction_run_load(indexing, dtype=dtype)
             self._record_negative_offset(name, indexing.index)
             if self._has_stride1_on_rdim(indexing.index):
                 self.has_load_with_contiguous_rdim = True
@@ -5606,16 +5982,11 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 self._reject_if_template_host_tma(var)
                 self._host_tma_non_materializable.add(var)
                 self._discard_host_tma_descriptor(var)
-                line = f"tl.load({var} + ({indexing.index_str}), {indexing.mask_str}{ep}{other}{cachemod})"
-
-                # The block shape of tl.load depends on the indexing expression.
-                # Inferring shape solely from the mask may miss cases where the mask is constant.
-                # Inferring from indexing.expand_shape alone may also fail when dense indexing is absent.
-                # so, iterate over variables in the indexexpr to accurately infer the block shape.
-                if indexing.expand_shape:
-                    shape = indexing.expand_shape
+                if run_load is not None:
+                    index_str, shape = run_load.index_str, run_load.load_shape
                 else:
-                    shape = TritonSymbols.get_block_shape(indexing.index)
+                    index_str, shape = indexing.index_str, indexing.load_block_shape()
+                line = f"tl.load({var} + ({index_str}), {indexing.mask_str}{ep}{other}{cachemod})"
 
             if (
                 dtype in (torch.float16, torch.bfloat16)
@@ -5650,6 +6021,15 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         if not isinstance(result_var, TritonCSEVariable):
             raise AssertionError(f"expected TritonCSEVariable, got {type(result_var)}")
         result_var.mask_vars = indexing.mask_vars  # type: ignore[assignment]
+
+        if run_load is not None:
+            result_var = self.cse.generate(
+                load_buffer,
+                run_load.expand(str(result_var)),
+                dtype=dtype,
+                shape=run_load.shape,
+            )
+            result_var.mask_vars = indexing.mask_vars  # type: ignore[assignment]
 
         if append_broadcast:
             bcast_operand = result_var
@@ -6104,15 +6484,17 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         # tmp0 in the triton code is either a scalar, or single-element tensor
         # so if we emit tl.sum directly, it will only give 1 instead of RBLOCK * 1
         # To avoid this, we broadcast to the expected shape first.
-        value = self._map_tuple_or_scalar(
-            lambda v: self.cse.generate(
+        def broadcast_value(v: CSEVariable) -> CSEVariable:
+            if v.shape is not None and tuple(str(s) for s in v.shape) == value_shape:
+                return v
+            return self.cse.generate(
                 self.compute,
                 f"tl.broadcast_to({v}, {dense_size_str})",
                 dtype=v.dtype,
                 shape=value_shape,
-            ),
-            value,
-        )
+            )
+
+        value = self._map_tuple_or_scalar(broadcast_value, value)
 
         arg_index_reduction_types = ("argmax", "argmin")
         arg_value_reduction_types = ("argmax_value", "argmin_value")
@@ -6262,7 +6644,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         acc_type = triton_acc_type(src_dtype)
         torch_acc_type = upcast_acc_dtype(src_dtype)
         index_dtype = (
-            self.features.select_index_dtype()
+            self.get_index_dtype_as_torch_dtype()
             if reduction_type in arg_reduction_types
             else None
         )
@@ -6421,6 +6803,13 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                         dim,
                         dtype,
                     )
+                elif self.cooperative_reduction:
+                    saved_cse = self.cse
+                    self.cse = self.cse.scoped_copy()
+                    try:
+                        result_var = self.prepare_softmax_twopass_fallback(dtype, value)
+                    finally:
+                        self.cse = saved_cse
                 else:
                     # All data is loaded to register anyway, no need to do
                     # online softmax
@@ -6739,7 +7128,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 peer_val = self.codegen_cooperative_reduction_peer_combine(
                     block_value_name, src_dtype, default
                 )
-                index_dtype = self.features.select_index_dtype()
+                index_dtype = self.get_index_dtype_as_torch_dtype()
                 peer_idx_input = f"{result_prefix}_bidx"
                 self.post_loop_combine.writeline(f"{peer_idx_input} = {block_index}")
                 peer_idx = self.codegen_cooperative_reduction_peer_combine(
@@ -7625,6 +8014,12 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 raise AssertionError(
                     "Mix order reduction requires persistent reduction"
                 )
+            # Each program visits the rows of one row group, which are G apart.
+            row_groups = self.mix_order_row_groups
+            step, split_rows = "XBLOCK", "RSPLIT_SIZE"
+            if row_groups > 1:
+                step += f" * {row_groups}"
+                split_rows += f" * {row_groups}"
             accumulators = []
             for idx, partial_accum in enumerate(self.saved_partial_accumulate):
                 reduction_type = partial_accum.reduction_type
@@ -7647,9 +8042,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                     )
                 )
             has_constant_xmask = self._has_constant_xmask()
-            self.body.writeline("split_size = min(RSPLIT_SIZE, xnumel - xoffset)")
+            self.body.writeline(f"split_size = min({split_rows}, xnumel - xoffset)")
             self.body.writeline(
-                "for _ in tl.range(0, split_size, XBLOCK, num_stages=NUM_STAGES):"
+                f"for _ in tl.range(0, split_size, {step}, num_stages=NUM_STAGES):"
             )
             with self.body.indent(offset=1):
                 # generate xmask if it's not constant
@@ -7657,11 +8052,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                     entry = self.range_trees[0]
                     self.body.writeline(f"xmask = {entry.name} < xnumel")
                 self.body.splice(self.indexing_code)
-                self.body.writelines(
-                    [
-                        "xindex += XBLOCK",
-                    ]
-                )
+                self.body.writeline(f"xindex += {step}")
                 self.body.splice(self.loads)
                 self.body.splice(self.compute)
                 self.body.splice(self.stores)
@@ -7715,10 +8106,11 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             for level, tree in enumerate(loop_trees):
                 with self.body.indent(offset=level):
                     prefix = tree.prefix
-                    loop_start = "rsplit_start" if self.cooperative_reduction else "0"
-                    loop_end = (
-                        "rsplit_end" if self.cooperative_reduction else f"{prefix}numel"
+                    partitioned = (
+                        self.cooperative_reduction or self.split_as_grid_reduction
                     )
+                    loop_start = "rsplit_start" if partitioned else "0"
+                    loop_end = "rsplit_end" if partitioned else f"{prefix}numel"
                     # Conditionalize pipelining on HIP for Triton due to
                     # reports of numerical inaccuracies on older Triton
                     if torch.version.hip and get_triton_version() > (3, 2):
@@ -7978,15 +8370,14 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 )
             )
 
-        nsplit = hint((self.numels["x"] + self.rsplit_size - 1) // self.rsplit_size)
+        nsplit = hint(self.mix_order_splits())
         for buffer_name, reduced in self.mix_order_partial_finishes(
             f"args[{idx}]",
             nsplit,
-            hint(self.numels["r0_"]),
+            hint(self.mix_order_row_groups * self.numels["r0_"]),
             self.mix_order_benchmark_rename,
         ):
-            # Like the wrapper, cast the fp32 workspace to the output dtype
-            # (its trailing .view() to the output shape is free).
+            # Time the dtype cast. Layout handling is independent of split size.
             if (dtype := V.graph.get_dtype(buffer_name)) != torch.float:
                 reduced += f".to({dtype})"
             result.writeline(reduced)
@@ -8070,9 +8461,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
     @classmethod
     def triton_meta_common(cls) -> TritonMeta:
         return {
-            "enable_fp_fusion": (
-                config.triton.enable_fp_fusion and not config.emulate_precision_casts
-            ),
+            "enable_fp_fusion": triton_fp_fusion_enabled(),
             "launch_pdl": cls._enable_pdl_codegen(),
             "disable_ftz": config.eager_numerics.disable_ftz,
         }
@@ -8094,7 +8483,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             "min_split_scan_rblock": config.triton.min_split_scan_rblock,
             "spill_threshold": config.triton.spill_threshold,
             "store_cubin": config.triton.store_cubin,
-            "deterministic": config.deterministic or config.batch_invariant,
+            "deterministic": config.deterministic_mode_enabled()
+            or config.batch_invariant,
             "batch_invariant": config.batch_invariant,
             "force_filter_reduction_configs": config.test_configs.force_filter_reduction_configs,
             "mix_order_reduction_allow_multi_stages": config.triton.mix_order_reduction_allow_multi_stages,
@@ -8102,6 +8492,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         }
 
         if config.incremental_autotune:
+            if config.incremental_autotune_reduction:
+                inductor_meta["incremental_autotune_reduction"] = True
             inductor_meta["incremental_autotune_max_dispatches"] = (
                 config.incremental_autotune_max_dispatches
             )
@@ -8152,6 +8544,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         }
         if self.mix_order_reduction:
             out["RSPLIT_SIZE"] = self.rsplit_size
+            if self.mix_order_row_groups > 1:
+                out["mix_order_row_groups"] = self.mix_order_row_groups
         if (
             config.triton.sm100_outer_reduction_r0_block_8
             and self._get_heuristic() == "reduction"
@@ -8159,7 +8553,10 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             device = V.graph.get_current_device_or_throw()
             if triton_meta_device_props(device).cc == 100:
                 out["sm100_outer_reduction_r0_block_8"] = True
-        if config.deterministic or config.test_configs.force_filter_reduction_configs:
+        if (
+            config.deterministic_mode_enabled()
+            or config.test_configs.force_filter_reduction_configs
+        ):
             out["has_loadstore_with_contiguous_rdim"] = (
                 self.has_load_with_contiguous_rdim
                 or self.has_store_with_contiguous_rdim
@@ -8524,6 +8921,15 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             # TMA probing sets tma_min_block_sizes even when the access falls
             # back to tl.load; a stale constraint regresses non-TMA kernels.
             self.inductor_meta.pop("tma_min_block_sizes", None)
+        elif self.override_tensor_descriptor:
+            # Only the baseline gets max-autotune's search and coordinate descent; a pooled TMA variant is not tuned.
+            self.inductor_meta.update(
+                max_autotune=False,
+                max_autotune_pointwise=False,
+                max_autotune_reduction=False,
+                coordinate_descent_tuning=False,
+                tma_variant=True,
+            )
 
         self._filter_pdl(self.body)
 
@@ -8794,6 +9200,10 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             # lift non-reduction stores outside loop
             self.body.writeline(line)
 
+    def index_dtype_suffix(self) -> str:
+        """Return the suffix that casts an int32 tl.arange to the index dtype."""
+        return f".to({self.index_dtype})" if self.index_dtype != "tl.int32" else ""
+
     def iteration_ranges_ranges_code(self, entry: IterationRangesRoot) -> str:
         if entry.tensor_dim is None:
             raise AssertionError("entry.tensor_dim must not be None")
@@ -8806,8 +9216,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             and self.triton_tensor_ndim() == 4
         ):
             size = ""
-        index_dtype = self.index_dtype
-        suffix = f".to({index_dtype})" if index_dtype != "tl.int32" else ""
+        suffix = self.index_dtype_suffix()
         if (
             self.cooperative_reduction
             and self.persistent_reduction
@@ -8919,6 +9328,11 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
 
         if tree.is_reduction and self.cooperative_reduction:
             max_block = max_block * self.max_rsplit()
+        if tree.prefix == "x" and self.mix_order_row_groups > 1:
+            # A step of XBLOCK rows, G apart, stays in bounds only if XBLOCK divides B.
+            # Unless fixed, XBLOCK is a power of 2 at most TRITON_MAX_MIX_ORDER_XBLOCK.
+            xblock = max_block if self.fixed_config else TRITON_MAX_MIX_ORDER_XBLOCK
+            max_block = xblock * self.mix_order_row_groups
 
         # [Note: Constant mask optimisation]
         # Optional optimization: if block divides numel exactly, we will
@@ -9069,17 +9483,29 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             code.writeline(f"{entry.name} = {self.iteration_ranges_ranges_code(entry)}")
             code.writeline(f"{x}offset = 0")
         else:
+            row_groups = self.mix_order_row_groups if x == "x" else 1
             if entry.tensor_dim is not None:
-                line = f"{x}offset + {self.iteration_ranges_ranges_code(entry)}"
+                # The rows of a mix-order row group are G apart.
+                row_stride = f"{row_groups} * " if row_groups > 1 else ""
+                ranges = self.iteration_ranges_ranges_code(entry)
+                line = f"{x}offset + {row_stride}{ranges}"
             else:
                 line = self.iteration_ranges_scalar_code(entry, f"{x}offset")
 
+            pid = self.iteration_ranges_get_pid(entry)
             block_size = (
                 f"{x.upper()}BLOCK" if not self.mix_order_reduction else "RSPLIT_SIZE"
             )
+            offset = f"{pid} * {block_size}"
+            if row_groups > 1:
+                # Program pid visits row group pid % G in split pid // G.
+                offset = (
+                    f"(({pid}) // {row_groups}) * RSPLIT_SIZE * {row_groups}"
+                    f" + ({pid}) % {row_groups}"
+                )
             code.writelines(
                 [
-                    f"{x}offset = {self.iteration_ranges_get_pid(entry)} * {block_size}",
+                    f"{x}offset = {offset}",
                     f"{entry.name} = {line}",
                 ]
             )
@@ -9249,6 +9675,39 @@ class FusedUserDefinedTritonKernel(TritonKernel):
         return "\n".join(new_src_lines)
 
 
+def template_reduction_epilogue_supported(
+    template: ir.TemplateBuffer,
+    epilogue_nodes: Sequence[BaseSchedulerNode],
+) -> bool:
+    """Whether a Triton template can host epilogue_nodes, including reductions,
+    given an output tile that fits them (see tile_fits_reduction_epilogue)."""
+    if not (
+        config.triton.template_reduction_epilogue
+        and isinstance(template, ir.TritonTemplateBuffer)
+        and len(template.get_size()) == 2
+        # Only bf16 and fp16 outputs are tested.
+        and template.get_dtype() in (torch.bfloat16, torch.float16)
+        # The JIT cpp wrapper can't import the Blackwell template's source
+        # (its docstring ends the wrapper's string literal).
+        and not V.graph.cpp_wrapper
+    ):
+        return False
+    m, n = template.get_size()
+    # Dynamic sizes are untested: the Blackwell template specializes them.
+    if not (isinstance(m, sympy.Integer) and isinstance(n, sympy.Integer)):
+        return False
+    if template.get_stride() != [n, 1]:
+        return False
+    # Arg reductions can lower to a multi-result tl.reduce, which
+    # automatic warp specialization rejects.
+    return not any(
+        isinstance(node.node, ir.ComputedBuffer)
+        and node.node.get_reduction_type() in ARG_REDUCTION_TYPES
+        for node in epilogue_nodes
+        if node.is_reduction()
+    )
+
+
 class TritonScheduling(SIMDScheduling):
     """Scheduling backend for Triton kernel code generation."""
 
@@ -9261,6 +9720,8 @@ class TritonScheduling(SIMDScheduling):
             BackendFeature.INDIRECT_INDEXING,
             BackendFeature.INPLACE_BUFFERS,
             BackendFeature.MASKED_SCATTER_WITH_INDEX,
+            BackendFeature.MIX_ORDER_REDUCTION,
+            BackendFeature.ONLINE_SOFTMAX,
             BackendFeature.SCAN,
             BackendFeature.SORT,
             BackendFeature.TRITON_TEMPLATES,
@@ -9286,6 +9747,29 @@ class TritonScheduling(SIMDScheduling):
                 [*cls.backend_features, BackendFeature.REDUCE_TO_SINGLE_ELEMENT]
             )
         return cls.backend_features
+
+    def can_fuse_template_reduction_epilogue(
+        self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
+    ) -> bool:
+        """Row reductions over a row-major template output, when some template
+        choice stores output tiles they fit. See
+        TritonTemplateKernel.codegen_tile_reduction_epilogue."""
+        template = node1.get_template_node()
+        if not isinstance(template, ir.TritonTemplateBuffer):
+            return False
+        epilogue = ir.ReductionEpilogue(node1, node2)
+        if (
+            isinstance(template, ir.MultiTemplateBuffer)
+            and template.make_kernel_render is None
+        ):
+            return any(
+                c.supports_reduction_epilogue(epilogue)
+                for c in template.choices
+                if isinstance(c, ir.TritonTemplateCallerBase)
+            )
+        return epilogue.triton_supported and epilogue.triton_tile_fits(
+            template.output_tile
+        )
 
     def codegen_comment(self, node_schedule, kernel_name=None):
         wrapper = V.graph.wrapper_code
@@ -9350,14 +9834,21 @@ class TritonScheduling(SIMDScheduling):
         # (keyed on the exact string) hits at wrapper time instead of compiling the
         # kernel twice and overwriting the same cache file.
         src_code = "\n" + textwrap.dedent(src_code).strip() + "\n"
+        optional = (
+            config.triton.autotune_tensor_descriptor != "off"
+            and isinstance(kernel, SIMDKernel)
+            and kernel.optional
+        )
         if (
-            not wrapper.defines_triton_kernels_as_code()
-            and async_compile.use_process_pool()
-        ):
+            optional or not wrapper.defines_triton_kernels_as_code()
+        ) and async_compile.use_process_pool():
             # The process pool is warm, we can shell out to workers right away. This
             # allows us to save the result in async_compile.CompiledTritonKernels,
             # so that the second time we call async_compile.triton, we do no work.
-            async_compile.triton(subs_name, src_code)
+            if optional:
+                async_compile.triton(subs_name, src_code, optional=True)
+            else:
+                async_compile.triton(subs_name, src_code)
 
         # compile-on-one-rank: the artifact may be built on one machine and run on
         # another, so the wrapper must not embed an absolute cache path (it carries the
@@ -9371,6 +9862,7 @@ class TritonScheduling(SIMDScheduling):
         metadata_comment = f"# kernel path: {kernel_path}"
         origins, detailed_origins = get_kernel_metadata(node_schedule, wrapper)
         metadata_comment += "\n" + origins + "\n" + detailed_origins
+        emit_kwargs: dict[str, Any] = {"optional": True} if optional else {}
         wrapper.emit_triton_kernel_definition(
             kernel_name,
             subs_name,
@@ -9381,6 +9873,7 @@ class TritonScheduling(SIMDScheduling):
             pin_config=not isinstance(
                 kernel, torch._inductor.select_algorithm.TritonTemplateKernel
             ),
+            **emit_kwargs,
         )
 
     def define_kernel(self, src_code, node_schedule, kernel):
@@ -9557,6 +10050,8 @@ class TritonScheduling(SIMDScheduling):
         kernel_features: SIMDKernelFeatures,
         kernel_args: list[Any],
         kernel_kwargs: dict[str, Any],
+        *,
+        allow_tma_variants: bool = False,
     ) -> list[TritonKernel]:
         is_scan = kernel_features.contains_op("scan")
         is_split_scan = is_scan and any(
@@ -9577,8 +10072,87 @@ class TritonScheduling(SIMDScheduling):
         kernel_kwargs = V.choices.triton_kernel_kwargs(
             kernel_type, kernel_features, kernel_args, kernel_kwargs
         )
+        apply_grid_split_kernel_kwargs(kernel_features, kernel_kwargs)
+        pins: list[dict[str, bool]] = []
+        if config.triton.autotune_tensor_descriptor != "off":
+            device = V.graph.get_current_device_or_throw()
+            if device.type == "cuda":
+                pins = self.tensor_descriptor_variant_pins(
+                    DeviceProperties.create(device)
+                )
+        if pins:
+            from .nv_universal_gemm.nv_universal_gemm_scheduling import (
+                NVUniversalGemmScheduling,
+            )
+
+            # Every unmeasured kernel keeps pointer loads, including a multi_kernel pool built below.
+            kernel_kwargs = {**kernel_kwargs, **pins[0]}
+            previous_nodes = V.graph.scheduler.previous_nodes
+            # Dynamic shapes cannot materialize host descriptors; PDL consumers need a single launch.
+            if (
+                not allow_tma_variants
+                or is_scan
+                or kernel_features.numel.free_symbols
+                or kernel_features.reduction_numel.free_symbols
+                # Small kernels see timing-noise picks without TMA gains.
+                or V.graph.sizevars.statically_known_leq(
+                    kernel_features.numel * kernel_features.reduction_numel, 2**23
+                )
+                or (
+                    previous_nodes is not None
+                    and NVUniversalGemmScheduling.is_pdl_enabled_template(
+                        previous_nodes[-1]
+                    )
+                )
+            ):
+                pins = []
         kernel = kernel_type(*kernel_args, **kernel_kwargs)
-        return self.add_multi_kernel_choices(kernel, kernel_args, kernel_kwargs)
+        choices = self.add_multi_kernel_choices(kernel, kernel_args, kernel_kwargs)
+        if len(choices) > 1 or not pins:
+            return choices
+        kernel._in_multi_kernel = True
+        for pin in pins[1:]:
+            variant = kernel_type(*kernel_args, **{**kernel_kwargs, **pin})
+            variant._in_multi_kernel = True
+            variant.optional = True
+            # Shared, not copied: it fills during codegen, and MultiKernel needs identical call args.
+            variant.must_keep_buffers = kernel.must_keep_buffers
+            choices.append(variant)
+        return choices
+
+    @staticmethod
+    def tensor_descriptor_variant_pins(
+        device_props: DeviceProperties,
+    ) -> list[dict[str, bool]]:
+        pool = config.triton.autotune_tensor_descriptor
+        if (
+            pool not in ("auto", "all")
+            or not config.triton.use_tensor_descriptor
+            or not (config.max_autotune or config.max_autotune_pointwise)
+            or not has_triton_stable_tma_api()
+            or device_props.type != "cuda"
+            or (
+                device_props.major is None
+                or device_props.major < 9
+                or not config.assume_aligned_inputs
+            )
+            or config.deterministic_mode_enabled()
+            or config.batch_invariant
+            or config.triton.multi_kernel > 1
+            or config.cpp_wrapper
+            or config.fx_wrapper
+        ):
+            return []
+        # Device-side TMA is opt-in under "all" (#187175, #188823).
+        pins = [
+            {"override_tensor_descriptor": False},
+            {"override_tensor_descriptor": True, "override_host_side_tma": True},
+        ]
+        if pool == "all":
+            pins.append(
+                {"override_tensor_descriptor": True, "override_host_side_tma": False}
+            )
+        return pins
 
     def add_multi_kernel_choices(
         self,
@@ -9762,6 +10336,15 @@ class TritonScheduling(SIMDScheduling):
             V.graph.removed_buffers = removed_buffers_orig
             V.graph.inplaced_to_remove = inplaced_to_remove_orig
         return total_ms, total_clone_ms, file_list
+
+
+class MTIATritonScheduling(TritonScheduling):
+    """Triton scheduling for MTIA, whose memory addressing wants load/store
+    indices affine in the loop variables."""
+
+    backend_features = OrderedSet(
+        [*TritonScheduling.backend_features, BackendFeature.PREFER_AFFINE_INDEXING]
+    )
 
 
 def debug_triton_code(node: BaseSchedulerNode) -> list[str]:

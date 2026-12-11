@@ -1339,9 +1339,9 @@ def _softmax(x: Tensor, dim: int, half_to_float: bool):
     # a contiguous tensor.
     x = x.contiguous()
     if half_to_float:
-        if x.dtype != torch.half:
+        if x.dtype not in (torch.half, torch.bfloat16):
             raise AssertionError(
-                f"half_to_float is True but x.dtype is {x.dtype}, expected torch.half"
+                f"half_to_float is True but x.dtype is {x.dtype}, expected torch.half or torch.bfloat16"
             )
     computation_dtype, result_dtype = utils.elementwise_dtypes(
         x, type_promotion_kind=utils.ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
@@ -1382,9 +1382,9 @@ def _log_softmax(x: Tensor, dim: int, half_to_float: bool):
     # returns a contiguous tensor.
     x = x.contiguous()
     if half_to_float:
-        if x.dtype != torch.half:
+        if x.dtype not in (torch.half, torch.bfloat16):
             raise AssertionError(
-                f"half_to_float is True but x.dtype is {x.dtype}, expected torch.half"
+                f"half_to_float is True but x.dtype is {x.dtype}, expected torch.half or torch.bfloat16"
             )
     computation_dtype, result_dtype = utils.elementwise_dtypes(
         x, type_promotion_kind=utils.ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
@@ -2642,7 +2642,7 @@ def batch_norm_backward(
     eps: float,
     output_mask: list[bool],
     reserve: Tensor,
-) -> tuple[Tensor, Tensor | None, Tensor | None]:
+) -> tuple[Tensor | None, Tensor | None, Tensor | None]:
     return native_batch_norm_backward(
         grad_out,
         input,
@@ -2669,7 +2669,7 @@ def native_batch_norm_backward(
     train: bool,
     eps: float,
     output_mask: list[bool],
-) -> tuple[Tensor, Tensor | None, Tensor | None]:
+) -> tuple[Tensor | None, Tensor | None, Tensor | None]:
     input_dtype = input.dtype
     if weight is not None:
         weight_dtype = weight.dtype
@@ -2730,37 +2730,38 @@ def native_batch_norm_backward(
     grad_output_sum = torch.sum(grad_out_cast, reduction_axes)  # type: ignore[arg-type]
     dot_p = torch.sum(grad_out_cast * (input_cast - mean), reduction_axes)  # type: ignore[operator]
 
-    grad_mean = _broadcast_batch_norm_backward(grad_output_sum * norm, broadcast_mask)
-    proj_scale = _broadcast_batch_norm_backward(
-        torch.mul(dot_p * norm, invstd * invstd),  # type: ignore[operator]
-        broadcast_mask,
-    )
-
-    if weight_cast is None:
-        grad_scale = _broadcast_batch_norm_backward(invstd, broadcast_mask) * 1.0  # type: ignore[arg-type]
-    else:
-        grad_scale = _broadcast_batch_norm_backward(
-            invstd * weight_cast, broadcast_mask
+    # Return None (an undefined tensor) for every output whose output_mask
+    # entry is False, like the native CPU/CUDA kernels. (The cudnn / miopen /
+    # mkldnn backward kernels ignore the mask and return all three; masked-out
+    # outputs are unused either way.)
+    grad_input = None
+    if output_mask[0]:
+        # Same op order as before the mask check, so traced graphs keep their
+        # node order.
+        grad_mean = _broadcast_batch_norm_backward(
+            grad_output_sum * norm, broadcast_mask
         )
+        proj_scale = _broadcast_batch_norm_backward(
+            torch.mul(dot_p * norm, invstd * invstd),  # type: ignore[operator]
+            broadcast_mask,
+        )
+        if weight_cast is None:
+            grad_scale = _broadcast_batch_norm_backward(invstd, broadcast_mask) * 1.0  # type: ignore[arg-type]
+        else:
+            grad_scale = _broadcast_batch_norm_backward(
+                invstd * weight_cast, broadcast_mask
+            )
+        if train:
+            proj = (input_cast - mean) * proj_scale  # type: ignore[operator]
+            grad_input = ((grad_out_cast - proj) - grad_mean) * grad_scale
+        else:
+            grad_input = grad_out_cast * grad_scale
 
-    if train:
-        proj = (input_cast - mean) * proj_scale  # type: ignore[operator]
-        grad_input = ((grad_out_cast - proj) - grad_mean) * grad_scale
-    else:
-        grad_input = grad_out_cast * grad_scale
-
-    if output_mask[1]:
-        grad_weight = dot_p * invstd
-    else:
-        grad_weight = None  # "None" doesn't work with vjp, should use zeros for vjp
-
-    if output_mask[2]:
-        grad_bias = grad_output_sum
-    else:
-        grad_bias = None  # "None" doesn't work with vjp, should use zeros for vjp
+    grad_weight = dot_p * invstd if output_mask[1] else None
+    grad_bias = grad_output_sum if output_mask[2] else None
 
     return (
-        grad_input.to(input_dtype),
+        _maybe_cast(grad_input, input_dtype),
         _maybe_cast(grad_weight, weight_dtype),
         _maybe_cast(grad_bias, weight_dtype),
     )
@@ -4059,7 +4060,7 @@ def mkldnn_one_layer_lstm(inp, hidden, params, has_biases, reverse=False):
     cx = hidden[1].unsqueeze(0)
 
     batch_sizes: list[int] = []
-    mode = 2  # third_party/ideep/include/ideep/abstract_types.hpp: ideep::rnn_kind::LSTM = 2
+    mode = 2  # aten/src/ATen/native/mkldnn/detail/IdeepUtils.h: rnn_kind::LSTM = 2
     hidden_size = hx.size(2)
     num_layers = 1
 
@@ -4594,6 +4595,16 @@ def upsample_bicubic2d_aa_vec(input, output_size, align_corners, scale_factors):
     )
 
 
+@register_decomposition(aten._upsample_inter_area2d.vec)
+@aten._upsample_inter_area2d.vec.py_impl(DispatchKey.CompositeImplicitAutograd)
+@aten._upsample_inter_area2d.vec.py_impl(DispatchKey.Autograd)
+def upsample_inter_area2d_vec(input, output_size, scale_factors):
+    osize = upsample_compute_output_size(input.size(), output_size, scale_factors)
+    scale_h = get_scale_value(scale_factors, 0)
+    scale_w = get_scale_value(scale_factors, 1)
+    return torch.ops.aten._upsample_inter_area2d(input, osize, scale_h, scale_w)
+
+
 @register_decomposition(aten._upsample_lanczos2d_aa.vec)
 @aten._upsample_lanczos2d_aa.vec.py_impl(DispatchKey.CompositeImplicitAutograd)
 @aten._upsample_lanczos2d_aa.vec.py_impl(DispatchKey.Autograd)
@@ -4649,7 +4660,7 @@ def upsample_bilinear2d(
 @register_decomposition(
     [aten.upsample_trilinear3d.default, aten.upsample_trilinear3d.out]
 )
-@out_wrapper()
+@out_wrapper(preserve_memory_format=True)
 def upsample_trilinear3d(
     input: Tensor,
     output_size: list[int],
@@ -4770,7 +4781,6 @@ def _upsample_linear(
     scales: list[float | None],
 ) -> Tensor:
     # get dimensions of original image
-    n_channels = input.shape[1]
     inp_sizes = input.shape[2:]
     n_dims = len(inp_sizes)
 
@@ -4821,10 +4831,6 @@ def _upsample_linear(
 
     # convert output to correct memory format, if necessary
     memory_format = utils.upsample_output_memory_format(input)
-
-    # following "heuristic: only use channels_last path when it's faster than the contiguous path"
-    if input.device.type == "cuda" and n_channels < 16:
-        memory_format = torch.contiguous_format
 
     if not isinstance(result, torch.Tensor):
         raise AssertionError(
@@ -5966,6 +5972,8 @@ def multilabel_margin_loss_forward(
         z = z.sum()
     else:
         z = z.sum(dim=(0, -1))
+        if len(orig_input_shape) < 2:
+            z = z.squeeze(0)
     # result
     is_target = is_target.to(input.dtype).reshape(orig_target_shape)
     return z, is_target
@@ -5994,6 +6002,8 @@ def scaled_dot_product_flash_attention_for_cpu(
     attn_mask: Tensor | None = None,
     scale: float | None = None,
 ) -> tuple[Tensor, Tensor]:
+    from torch.fx.experimental.symbolic_shapes import statically_known_true
+
     torch._check(
         torch.is_floating_point(query),
         lambda: f"query must be FP32, FP64, BF16, FP16 but got {query.dtype}",
@@ -6010,6 +6020,8 @@ def scaled_dot_product_flash_attention_for_cpu(
         lambda: "q, k, v should have the same head size",
     )
 
+    # For these 4D CPU inputs, the current math implementation returns a
+    # contiguous (and therefore dense) output of shape (N, H, L, E).
     output, attn = aten._scaled_dot_product_attention_math.default(
         query,
         key,
@@ -6021,6 +6033,7 @@ def scaled_dot_product_flash_attention_for_cpu(
         scale=scale,
         enable_gqa=query.size(1) != key.size(1),
     )
+
     # Why this change?
     # In pre-dispatch export scaled_dot_product_attention is executed via
     # * flash_attention.
@@ -6044,11 +6057,27 @@ def scaled_dot_product_flash_attention_for_cpu(
     # Really the invariant you want to maintain is:
     # pre-dispatch op-output and its decomposed representation must
     # return tensor with same view and dims
-    output = (
-        output.permute(2, 0, 1, 3)
-        .contiguous(memory_format=torch.contiguous_format)
-        .permute(1, 2, 0, 3)
+
+    # Native/meta allocate empty_like(query), so match the query's physical
+    # dim order, e.g. (L, N, H, E) for MHA and (N, L, H, E) for BERT-style inputs.
+    output_has_same_layout_as_input = all(
+        statically_known_true(actual == expected)
+        for actual, expected in zip(output.stride(), query.stride())
     )
+
+    # TODO: Preserve exact native output strides for singleton/empty dimensions.
+    # The contiguous clone below can normalize these strides; additional handling
+    # and regression tests are needed.
+    if not output_has_same_layout_as_input:
+        physical_order, _ = utils.compute_elementwise_output_logical_to_physical_perm(
+            query
+        )
+        inverse_order = utils.invert_perm(physical_order)
+        output = (
+            output.permute(physical_order)
+            .clone(memory_format=torch.contiguous_format)
+            .permute(inverse_order)
+        )
     return output, attn
 
 

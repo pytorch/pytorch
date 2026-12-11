@@ -220,9 +220,9 @@ class FSDPParam:
         DTensorSpec | None
     )  # set for DTensor params (SPMD or TP/EP)
     all_gather_outputs: list[torch.Tensor]  # 1D
-    # Set when the outputs view a custom layout's buffers, which the param group
-    # allocates and frees
-    _keep_all_gather_output_storage: bool = False
+    # Whether all_gather_outputs view a parameter-major all-gather output, which
+    # the all-gather comm owns (see AllGather)
+    all_gather_outputs_owned_by_comm: bool
     _default_all_gather_output_layouts: tuple[_AllGatherOutputLayout, ...]
     # All-gather extension attributes, describing the latest all_gather_inputs call
     _all_gather_metadata: Any | None
@@ -268,6 +268,7 @@ class FSDPParam:
             self._init_sharded_post_forward_param_metadata(param)
         self._init_extensions()
         self.all_gather_outputs: list[torch.Tensor] = []
+        self.all_gather_outputs_owned_by_comm = False
         self._param_fqn: str | None = None  # prefixed from root module
         # TODO: Remove this padding logic once DTensor pads the local tensor:
         # https://github.com/pytorch/pytorch/issues/113045
@@ -979,14 +980,6 @@ class FSDPParam:
                     f"{tuple(self._orig_size)} parameter, but it returned a tensor "
                     f"of size {tuple(unsharded_tensor.size())}"
                 )
-            if self._keep_all_gather_output_storage:
-                # Inner tensors that view the group's buffers are the group's to free
-                ptrs = {o.untyped_storage().data_ptr() for o in self.all_gather_outputs}
-                self._unsharded_inner_tensors = [
-                    t
-                    for t in self._unsharded_inner_tensors
-                    if t.untyped_storage().data_ptr() not in ptrs
-                ]
         else:
             # For the default path (no post-all-gather), the all-gather output
             # gives the unsharded parameter data directly
@@ -1186,13 +1179,11 @@ class FSDPParam:
         return _from_local_no_grad(tensor, post_forward_sharding_spec)
 
     def alloc_all_gather_outputs(self) -> None:
-        if self._keep_all_gather_output_storage:
-            return
         for tensor in self.all_gather_outputs:
             alloc_storage(tensor)
 
     def free_all_gather_outputs(self) -> None:
-        if self._keep_all_gather_output_storage:
+        if self.all_gather_outputs_owned_by_comm:
             return
         for tensor in self.all_gather_outputs:
             free_storage(tensor)
