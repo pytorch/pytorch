@@ -21,7 +21,7 @@
 
 namespace kineto {
 
-inline constexpr std::array<uint64_t, 304> kKinetoTrackEventDescriptorWords{{
+inline constexpr std::array<uint64_t, 312> kKinetoTrackEventDescriptorWords{{
 #if PERFETTO_IS_LITTLE_ENDIAN()
     0x746f7270150a3e0aULL,
     0x65667265702f736fULL,
@@ -30,8 +30,8 @@ inline constexpr std::array<uint64_t, 304> kKinetoTrackEventDescriptorWords{{
     0x746f72702e6f7474ULL,
     0x72540a0a1422736fULL,
     0x746e6576456b6361ULL,
-    0x189c1017b808062aULL,
-    0x6f72701f0a12b90aULL,
+    0x189c1017ea08062aULL,
+    0x6f72701f0a12fb0aULL,
     0x656e696b2f736f74ULL,
     0x6b636172745f6f74ULL,
     0x702e746e6576655fULL,
@@ -178,7 +178,7 @@ inline constexpr std::array<uint64_t, 304> kKinetoTrackEventDescriptorWords{{
     0x4c746e690c520048ULL,
     0x65756c6156747369ULL,
     0x756c6176050a0742ULL,
-    0x63530a0a09a02a65ULL,
+    0x63530a0a09e22a65ULL,
     0x6570795472616c61ULL,
     0x4c414353100a1412ULL,
     0x5f455059545f5241ULL,
@@ -326,7 +326,15 @@ inline constexpr std::array<uint64_t, 304> kKinetoTrackEventDescriptorWords{{
     0x4c414353160a1a12ULL,
     0x5f455059545f5241ULL,
     0x58454c504d4f4342ULL,
-    0x000000002e103233ULL,
+    0x1a0a1e122e103233ULL,
+    0x545f52414c414353ULL,
+    0x414f4c465f455059ULL,
+    0x46334d35455f3854ULL,
+    0x1c0a20122f10554eULL,
+    0x545f52414c414353ULL,
+    0x414f4c465f455059ULL,
+    0x46334d32455f3654ULL,
+    0x0000301034585f4eULL,
 #else
     0x0a3e0a1570726f74ULL,
     0x6f732f7065726665ULL,
@@ -335,8 +343,8 @@ inline constexpr std::array<uint64_t, 304> kKinetoTrackEventDescriptorWords{{
     0x74746f2e70726f74ULL,
     0x6f7322140a0a5472ULL,
     0x61636b4576656e74ULL,
-    0x2a0608b817109c18ULL,
-    0x0ab9120a1f70726fULL,
+    0x2a0608ea17109c18ULL,
+    0x0afb120a1f70726fULL,
     0x746f732f6b696e65ULL,
     0x746f5f747261636bULL,
     0x5f6576656e742e70ULL,
@@ -483,7 +491,7 @@ inline constexpr std::array<uint64_t, 304> kKinetoTrackEventDescriptorWords{{
     0x4800520c696e744cULL,
     0x69737456616c7565ULL,
     0x42070a0576616c75ULL,
-    0x652aa0090a0a5363ULL,
+    0x652ae2090a0a5363ULL,
     0x616c617254797065ULL,
     0x12140a105343414cULL,
     0x41525f545950455fULL,
@@ -631,7 +639,15 @@ inline constexpr std::array<uint64_t, 304> kKinetoTrackEventDescriptorWords{{
     0x121a0a165343414cULL,
     0x41525f545950455fULL,
     0x42434f4d504c4558ULL,
-    0x3332102e00000000ULL,
+    0x3332102e121e0a1aULL,
+    0x5343414c41525f54ULL,
+    0x5950455f464c4f41ULL,
+    0x54385f45354d3346ULL,
+    0x4e55102f12200a1cULL,
+    0x5343414c41525f54ULL,
+    0x5950455f464c4f41ULL,
+    0x54365f45324d3346ULL,
+    0x4e5f583410300000ULL,
 #endif
 }};
 struct KinetoTrackEventDescriptorView {
@@ -640,7 +656,7 @@ struct KinetoTrackEventDescriptorView {
   const uint8_t* data() const {
     return reinterpret_cast<const uint8_t*>(words);
   }
-  constexpr size_t size() const { return 2428; }
+  constexpr size_t size() const { return 2494; }
   const uint8_t* begin() const { return data(); }
   const uint8_t* end() const { return data() + size(); }
 };
