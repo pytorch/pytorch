@@ -573,6 +573,24 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
         self.assertEqual((first.__get__(obj), second.__get__(obj)), expected)
         self.assertIs(Holder.alias if rebind_first else Holder.first, second)
 
+    @parametrize("base", [dict, OrderedDict])
+    def test_slot_presence_on_dict_subclasses(self, base):
+        class Mapping(base):
+            __slots__ = ("scale",)
+
+        def fn(x, mapping):
+            return x + getattr(mapping, "scale", 3)
+
+        x, mapping = torch.ones(1), Mapping(a=1)
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        self.assertEqual(compiled(x, mapping), x + 3)
+        mapping.scale = x + 6
+        self.assertEqual(compiled(x, mapping), x + mapping.scale)
+        del mapping.scale
+        self.assertEqual(compiled(x, mapping), x + 3)
+        self.assertEqual(counter.frame_count, 2)
+
     @parametrize("kind", ["instance", "class", "metaclass", "ordered"])
     def test_defaulted_getattr_invalidation(self, kind):
         class Meta(type):
@@ -634,6 +652,35 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(
             torch.compile(fn, backend="eager", fullgraph=True)(x), expected
         )
+
+    def test_defaulted_property_shadowed_dict_on_input(self):
+        calls = []
+
+        class Owner:
+            @property
+            def __dict__(self):
+                return {}
+
+            @property
+            def field(self):
+                calls.append("field")
+                raise AttributeError("field")
+
+        def fn(x, obj):
+            return x + getattr(obj, "field", 7)
+
+        x, owner = torch.ones(1), Owner()
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        for _ in range(2):
+            calls.clear()
+            self.assertEqual(compiled(x, owner), x + 7)
+            self.assertEqual(calls, ["field"])
+        self.assertEqual(counter.frame_count, 1)
+        Owner.field = property(lambda _: 5)
+        self.assertEqual(compiled(x, owner), x + 5)
+        self.assertEqual(calls, ["field"])
+        self.assertEqual(counter.frame_count, 2)
 
     @parametrize("fallback_raises", [False, True])
     @parametrize("custom_getattribute", [False, True])
@@ -952,6 +999,7 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
             self.assertEqual(obj.calls, calls)
             obj.missing = 7
 
+    @torch._dynamo.config.patch(specialize_int=True)
     def test_shared_mro_owner_base_replacement(self):
         class Base:
             scale = 1
@@ -975,6 +1023,24 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
         Right.__bases__ = (Other,)
         self.assertEqual(compiled(x, left, right), x + 8)
         self.assertEqual(counter.frame_count, 2)
+
+    def test_builtin_mro_in_metaclass_subclasscheck(self):
+        class Meta(type):
+            def __subclasscheck__(cls, sub):
+                return int in sub.mro()
+
+            def __instancecheck__(cls, value):
+                return cls.__subclasscheck__(type(value))
+
+        class Integer(metaclass=Meta):
+            pass
+
+        def fn(x):
+            return x + isinstance(42, Integer), issubclass(float, Integer)
+
+        x = torch.ones(1)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(x), fn(x))
 
     @parametrize("delete", [False, True])
     def test_reparented_descriptor_write(self, delete):
@@ -9094,7 +9160,7 @@ class GraphModule(torch.nn.Module):
         args = (torch.ones(1), method, AlwaysEqualHashKey(hash(method)))
         compiled = torch.compile(fn, backend="eager", fullgraph=True)
         if participating:
-            reason = r"\.__self__ requires a process-local identity guard"
+            reason = "Prebound method requires a process-local identity guard"
             self.assertRaisesRegex(
                 Unsupported, reason, compiled.aot_compile, (args, {})
             )
@@ -10322,6 +10388,50 @@ class GraphModule(torch.nn.Module):
         self.assertEqual(compiled(x, receiver), fn(x, receiver))
         self.assertEqual(counter.frame_count, 1)
         self.assertEqual(counter.op_count, 2)
+
+    @parametrize("method", ["append", "__add__"])
+    def test_discarded_native_method_hash(self, method):
+        def fn(x, discard):
+            receiver = []
+            bound = getattr(receiver, method)
+            if discard:
+                hash(bound)
+                return x + 1
+            return x + 1, hash(bound)
+
+        x = torch.ones(1)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(x, True), fn(x, True))
+        with self.assertRaisesRegex(Unsupported, "stable Python identity"):
+            compiled(x, False)
+
+    def test_native_method_hash_sort_key_is_observed(self):
+        def fn(x):
+            methods = [[].append, [].append]
+            methods.sort(key=hash)
+            return x + len(methods)
+
+        x = torch.ones(1)
+        self.assertEqual(fn(x), x + 2)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        with self.assertRaisesRegex(Unsupported, "stable Python identity"):
+            compiled(x)
+
+    @torch._dynamo.config.patch(enable_trace_load_build_class=True)
+    def test_nonempty_inherited_object_format(self):
+        def fn(x):
+            class Value:
+                pass
+
+            try:
+                format(Value(), "s")
+            except TypeError as exc:
+                return x + 1, str(exc)
+            return x - 1, ""
+
+        x = torch.ones(1)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(x), fn(x))
 
     @parametrize("format_hash", [False, True])
     def test_method_hash_fallback_preserves_other_branch(self, format_hash):
