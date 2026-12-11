@@ -582,17 +582,18 @@ class TestIndexingSimplification(InductorTestCase):
         x = torch.randint(0, 255, (2, 4096, 5504), dtype=torch.uint8, device=GPU_TYPE)
 
         triton_code = run_and_get_triton_code(f, x)
-        # Make sure the 2 load uses simplified indexing rather than something like
+        # Make sure the load uses simplified indexing rather than something like
         # tl.load(in_ptr0 + ((5504*x1) + (x0 // 2)),
+        # Both stacked halves read x at the same index, so they share one load.
         numel = 2 * x.numel()
         if V.choices.use_modular_indexing(GPU_TYPE, numel=numel, kind="view_pass"):
-            self.assertEqual(2, triton_code.count("tl.load(in_ptr0 + (x2 // 2),"))
+            self.assertEqual(1, triton_code.count("tl.load(in_ptr0 + (x2 // 2),"))
         else:
             # Where indices must be affine the stacked halves are realized and
             # multiplied in place by the same kernel, which iterates them as
             # [x1, x0] with x1 = xindex // 2.
             self.assertIn("x1 = xindex // 2", triton_code)
-            self.assertEqual(2, triton_code.count("tl.load(in_ptr0 + (x1),"))
+            self.assertEqual(1, triton_code.count("tl.load(in_ptr0 + (x1),"))
         if DO_PERF_TEST:
             ms = benchmarker.benchmark_gpu(lambda: f(x))
             print(f"{ms=:.03f}")
@@ -615,7 +616,7 @@ class TestIndexingSimplification(InductorTestCase):
         # pointwise-cat view instead of loading from s*x1 + x0//2.
         numel = 2 * x.numel()
         if V.choices.use_modular_indexing(GPU_TYPE, numel=numel, kind="view_pass"):
-            self.assertEqual(2, triton_code.count("tl.load(in_ptr0 + (x2 // 2),"))
+            self.assertEqual(1, triton_code.count("tl.load(in_ptr0 + (x2 // 2),"))
 
     @unittest.skipUnless(HAS_GPU, "Need GPU for this test")
     def test_floordiv_div_sympy_is_integer_bug(self):
