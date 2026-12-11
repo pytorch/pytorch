@@ -6376,14 +6376,25 @@ class SIMDScheduling(BaseScheduling):
             per_subkernel_blocks=per_subkernel_blocks,
         )
 
-        for src_code, kernel, _ in kernel_code_list:
+        for src_code, kernel, node_group in kernel_code_list:
             kernel_name = self.define_kernel(src_code, [combo_kernel_node], kernel)
             self.codegen_comment(combo_kernel_node.snodes, kernel_name)
             log.debug("ComboKernels: generated kernel %s.", kernel_name)
-            with V.graph.wrapper_code.kernel_profile_scope(
-                kernel_name, combo_kernel_node.snodes
-            ):
-                kernel.call_kernel(kernel_name)
+            # Label the launch like codegen_nodes does. Each partition becomes its
+            # own kernel, so name it from that partition's nodes only.
+            if config.triton.cudagraph_kernel_annotations:
+                from torch._inductor.scheduler import get_fused_kernel_module_fqn
+
+                V.graph._current_kernel_module_fqn = get_fused_kernel_module_fqn(
+                    [n for pn in node_group for n in pn.get_nodes()]
+                )
+            try:
+                with V.graph.wrapper_code.kernel_profile_scope(
+                    kernel_name, combo_kernel_node.snodes
+                ):
+                    kernel.call_kernel(kernel_name)
+            finally:
+                V.graph._current_kernel_module_fqn = None
 
         self.free_buffers_in_scheduler()
 
