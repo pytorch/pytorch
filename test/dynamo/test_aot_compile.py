@@ -38,12 +38,11 @@ import torch.nn as nn
 import torch.nn.functional as F
 import torch.onnx.operators
 import torch.utils.cpp_extension
+from torch._dynamo._aot_guard_failures import _names_a_missing_global
+from torch._dynamo._aot_guard_scope import _GuardScope, _resolve_guard_scope
 from torch._dynamo.aot_compile import (
     _AOT_COMPILE_FORMAT_VERSION,
     _AOT_COMPILE_MAGIC,
-    _GuardScope,
-    _names_a_missing_global,
-    _resolve_guard_scope,
     _warn_dropped_module_dispatch,
     AOTCompiledFunction,
     AOTCompiledModel,
@@ -69,6 +68,7 @@ from torch._functorch.aot_autograd import (
     aot_export_joint_with_descriptors,
 )
 from torch._guards import tracing, TracingContext
+from torch._inductor.codecache import WritableTempFile
 from torch._inductor.runtime.runtime_utils import cache_dir
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx._graph_pickler import GraphPickler
@@ -1621,6 +1621,25 @@ class TestAOTCompile(torch._inductor.test_case.TestCase):
                 compiled_fn = torch.compiler.load_compiled_function(f)
             actual = compiled_fn(*inputs)
             self.assertEqual(expected, actual)
+
+    def test_aot_compile_reloads_a_returned_iterator(self):
+        # The bytecode rebuilds the iterator by calling builtins, which it
+        # loads through an import alias the load binds.
+        def fn(x):
+            return x + 1, iter(range(3))
+
+        x = torch.randn(3)
+        compiled_fn = torch.compile(fn, fullgraph=True, backend="eager").aot_compile(
+            ((x,), {})
+        )
+        compiled_fn.save_compiled_function(self.path())
+        torch._dynamo.reset()
+        with torch.compiler.set_stance("fail_on_recompile"):
+            with open(self.path(), "rb") as f:
+                compiled_fn = torch.compiler.load_compiled_function(f)
+            y, steps = compiled_fn(x)
+        self.assertEqual(y, x + 1)
+        self.assertEqual(list(steps), [0, 1, 2])
 
     def test_aot_compile_reloads_a_runtime_env_helper_faithfully(self):
         # A nested helper the compiled function closes over travels in the
@@ -11349,7 +11368,7 @@ from user code:
 
             # Pre-create a temp file path and remove delete=False since we control cleanup
             with (
-                tempfile.NamedTemporaryFile(suffix=".pt") as f,
+                WritableTempFile("wb", suffix=".pt") as f,
                 torch._functorch.config.patch(force_autograd_cache=True),
             ):
                 serialization_path = f.name

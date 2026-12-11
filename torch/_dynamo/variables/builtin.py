@@ -37,14 +37,13 @@ from collections.abc import Callable, Iterable, Sequence
 from typing import Any, NoReturn, TYPE_CHECKING
 
 import torch
+from torch._subclasses.fake_tensor import _FakeTensorMeta, FakeTensor, is_fake_tensor
 from torch.overrides import BaseTorchFunctionMode
 from torch.utils._python_dispatch import is_traceable_wrapper_subclass
 
 from .. import graph_break_hints, polyfills, variables
 from ..exc import (
-    handle_observed_exception,
     ObservedAttributeError,
-    ObservedTypeError,
     ObservedUserStopIteration,
     raise_observed_exception,
     raise_type_error,
@@ -54,7 +53,7 @@ from ..exc import (
     UserError,
     UserErrorType,
 )
-from ..guards import GuardBuilder, install_guard
+from ..guards import GuardBuilder, install_guard, strip_local_scope
 from ..source import (
     AttrSource,
     GetItemSource,
@@ -83,7 +82,6 @@ from ..utils import (
     proxy_args_kwargs,
     raise_args_mismatch,
     specialize_symnode,
-    str_methods,
     tensortype_to_dtype,
     unpack_iterable,
 )
@@ -99,14 +97,9 @@ from .base import (
     VariableTracker,
 )
 from .constant import ConstantVariable
-from .dicts import (
-    ConstDictVariable,
-    DictItemsVariable,
-    DictKeysVariable,
-    pydict_checkexact,
-)
+from .dicts import ConstDictVariable, DictItemsVariable, DictKeysVariable
 from .lists import BaseListVariable, ListVariable, TupleIteratorVariable, TupleVariable
-from .misc import CellVariable, NullVariable, StringFormatVariable
+from .misc import CellVariable, NullVariable
 from .object_protocol import (
     _is_skipped_constant_property,
     _NO_DEFAULT,
@@ -129,7 +122,9 @@ from .object_protocol import (
     mro_lookup,
     object_generic_setattr,
     Py_TPFLAGS_HEAPTYPE,
+    pyanyset_checkexact,
     pycallable_check,
+    pydict_checkexact,
     pyiter_check,
     pylong_as_ssize_t,
     pylong_from_base,
@@ -147,17 +142,17 @@ from .object_protocol import (
     pynumber_negative,
     pynumber_positive,
     pynumber_tobase,
+    pyobject_format,
+    pyobject_length_hint,
     pysequence_check,
     pysequence_contains,
     python_constant_richcompare_impl,
     ternary_iop,
     ternary_op,
-    type_implements_mp_length,
-    type_implements_sq_length,
     type_init,
     vt_identity_compare,
 )
-from .sets import FrozensetVariable, pyanyset_checkexact, SetVariable
+from .sets import FrozensetVariable, SetVariable
 from .tensor import (
     FakeItemVariable,
     supported_comparison_ops,
@@ -196,16 +191,6 @@ IN_PLACE_DESUGARING_MAP = {
     operator.ior: operator.or_,
     operator.ixor: operator.xor,
 }
-
-_BUILTIN_CONSTANT_FOLDABLE_METHODS: dict[type, frozenset[str]] = {
-    int: frozenset({"__new__", "from_bytes"}),
-    bool: frozenset({"__new__", "__hash__", "from_bytes"}),
-    float: frozenset({"fromhex", "hex"}),
-}
-if sys.version_info >= (3, 14):
-    _BUILTIN_CONSTANT_FOLDABLE_METHODS[float] |= frozenset({"from_number"})
-    _BUILTIN_CONSTANT_FOLDABLE_METHODS[complex] = frozenset({"from_number"})
-
 
 _HandlerCallback = Callable[
     ["InstructionTranslatorBase", typing.Any, typing.Any], VariableTracker | None
@@ -492,9 +477,19 @@ class TypeVariable(VariableTracker):
             raise_observed_exception(TypeError, tx, args=list(exc.args))
         return VariableTracker.build(tx, result)
 
+    # type_methods[] type___prepare__: a classmethod that ignores its arguments
+    def _type_prepare(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        return ConstDictVariable({}, mutation_type=ValueMutationNew())
+
     tp_methods = {
         "__instancecheck__": Method(_type_instancecheck),
         "__subclasscheck__": Method(_type_subclasscheck),
+        "__prepare__": Method(_type_prepare),
     }
 
     def tp_new_impl(
@@ -607,10 +602,12 @@ class TypeVariable(VariableTracker):
         return VariableTracker.build(tx, type.__repr__(self.as_python_constant()))
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
-        name = self.as_python_constant().__name__
-        if name in codegen.tx.f_globals:
+        fn = self.as_python_constant()
+        if fn.__module__ != "builtins":
+            raise AssertionError(f"Expected builtins module, got {fn.__module__}")
+        if fn.__name__ in codegen.tx.f_globals:
             raise AssertionError("shadowed global")
-        codegen.append_output(codegen.create_load_global(name, add=True))
+        codegen.append_output(codegen.create_load_global(fn.__name__, add=True))
 
     def tp_getattro_impl(
         self, tx: "InstructionTranslatorBase", name: str
@@ -652,8 +649,7 @@ class TypeVariable(VariableTracker):
             # staticmethod.__get__ returns the wrapped C function
             return VariableTracker.build(tx, attr, source)
         if cls_attr is not NO_SUCH_SUBOBJ:
-            none_vt = ConstantVariable.create(None)
-            result = _resolve_descriptor_get(tx, cls_attr, none_vt, self, source, name)
+            result = _resolve_descriptor_get(tx, cls_attr, None, self, source, name)
         else:
             metacls_source = self.source and TypeSource(self.source)
             metacls = VariableTracker.build(tx, type(fn), metacls_source)
@@ -769,18 +765,24 @@ _VALUE_INDEPENDENT_TYPES = frozenset(
 )
 
 # __instancecheck__ hooks that provably do not read the instance value: the
-# Protocol hook looks only at attribute presence, and the typing alias hook
-# forwards to __subclasscheck__(type(obj)). Only these may be answered from the
+# Protocol hook looks only at attribute presence, the typing alias hook
+# forwards to __subclasscheck__(type(obj)), and FakeTensor's hook reads only
+# type(obj) for anything that is not a Tensor. Only these may be answered from the
 # type alone; an arbitrary hook may read the value itself. Looked up defensively
 # because they are private: a future typing change must not turn importing
 # dynamo into an AttributeError.
 _VALUE_INDEPENDENT_INSTANCECHECKS = frozenset(
-    hook
-    for hook in (
-        getattr(getattr(typing, name, None), "__instancecheck__", None)
-        for name in ("_ProtocolMeta", "_BaseGenericAlias")
-    )
-    if hook is not None
+    [
+        *(
+            hook
+            for hook in (
+                getattr(getattr(typing, name, None), "__instancecheck__", None)
+                for name in ("_ProtocolMeta", "_BaseGenericAlias")
+            )
+            if hook is not None
+        ),
+        _FakeTensorMeta.__instancecheck__,
+    ]
 )
 
 
@@ -826,6 +828,7 @@ def _uses_custom_classinfo_check(
             ("torch.nn.parameter", "_ParameterMeta"),
             ("torch.nn.parameter", "_BufferMeta"),
             ("torch.distributed.fsdp._flat_param", "_FlatParameterMeta"),
+            ("torch._subclasses.fake_tensor", "_FakeTensorMeta"),
         }:
             return False
 
@@ -856,19 +859,6 @@ class BuiltinVariable(TypeVariable):
     _nonvar_fields = {
         "fn",
         *VariableTracker._nonvar_fields,
-    }
-
-    # __name__ -> type_getsets[] type_get_name (getset). Unlike the type-attribute
-    # readers on TypeVariable, BuiltinVariable exposes __name__ for any
-    # wrapped callable (not just types), so it never declines.
-    def _builtin_type_get_name(
-        self: "BuiltinVariable", tx: "InstructionTranslatorBase"
-    ) -> "VariableTracker | None":
-        source = self.source and AttrSource(self.source, "__name__")
-        return VariableTracker.build(tx, self.fn.__name__, source)
-
-    tp_getset = {
-        "__name__": GetSet(_builtin_type_get_name, readonly_setter),
     }
 
     @classmethod
@@ -904,7 +894,6 @@ class BuiltinVariable(TypeVariable):
             repr,
             round,
             str,
-            str.format,
             sum,
             type,
             operator.abs,
@@ -1371,40 +1360,9 @@ class BuiltinVariable(TypeVariable):
         other: VariableTracker,
         reverse: bool = False,
     ) -> VariableTracker:
-        # BuiltinVariable wraps built-in types like list, tuple, dict.
-        # type(self.fn).__or__(self.fn, other_val) delegates to CPython's
-        # _Py_union_type_or for type unions (e.g. list | tuple).
-        # https://github.com/python/cpython/blob/v3.13.0/Objects/typeobject.c#L6028-L6030 (type_as_number.nb_or = _Py_union_type_or)
-        # https://github.com/python/cpython/blob/3.13/Objects/unionobject.c#L162 (_Py_union_type_or)
-        if not isinstance(self.fn, type):
-            return VariableTracker.build(tx, NotImplemented)
-        try:
-            other_val = other.as_python_constant()
-        except NotImplementedError:
-            return VariableTracker.build(tx, NotImplemented)
-        # pyrefly: ignore[bad-argument-count]
-        result = type(self.fn).__or__(self.fn, other_val)
-        if result is NotImplemented:
-            return VariableTracker.build(tx, NotImplemented)
-        return VariableTracker.build(tx, result)
-
-    def as_proxy(self) -> Any:
-        DTYPE = {
-            bool: torch.bool,
-            int: torch.int64,
-            float: torch.float64,
-        }
-        if self.fn in DTYPE:
-            return DTYPE[self.fn]
-        return super().as_proxy()
-
-    def reconstruct(self, codegen: "PyCodegen") -> None:
-        name = self.fn.__name__
-        if self.fn.__module__ != "builtins":
-            raise AssertionError(f"Expected builtins module, got {self.fn.__module__}")
-        if name in codegen.tx.f_globals:
-            raise AssertionError("shadowed global")
-        codegen.append_output(codegen.create_load_global(name, add=True))
+        if isinstance(self.fn, type):
+            return super().nb_or_impl(tx, other, reverse)
+        return VariableTracker.build(tx, NotImplemented)
 
     def constant_args(self, *args: VariableTracker, **kwargs: VariableTracker) -> bool:
         return check_constant_args(args, kwargs)
@@ -1549,6 +1507,13 @@ class BuiltinVariable(TypeVariable):
                 args: list[VariableTracker],
                 kwargs: dict[str, VariableTracker],
             ) -> VariableTracker:
+                from ..trace_rules import is_builtin_callable
+
+                # Preserve keyword-aware initializers and exception-group __new__ validation.
+                if is_builtin_callable(fn) and not issubclass(
+                    fn, (ImportError, AttributeError, NameError, BaseExceptionGroup)
+                ):
+                    no_keywords(tx, fn.__name__, kwargs)
                 return variables.ExceptionVariable.create(fn, args, kwargs)
 
             return create_exception_class_object
@@ -2083,6 +2048,21 @@ class BuiltinVariable(TypeVariable):
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
         if self.fn is type and len(args) == 3:
+            if (
+                torch._dynamo.config.enable_trace_load_build_class
+                and not kwargs
+                and check_constant_args(args, kwargs)
+            ):
+                name, bases, ns = [a.as_python_constant() for a in args]
+                # CPython takes __module__ from the caller's globals, which here
+                # would be this file instead of the traced frame.
+                if "__name__" in tx.f_globals:
+                    ns.setdefault("__module__", tx.f_globals["__name__"])
+                try:
+                    cls = type(name, bases, ns)
+                except Exception as exc:
+                    raise_observed_exception(type(exc), tx, args=list(exc.args))
+                return VariableTracker.build(tx, cls)
             unimplemented(
                 gb_type="Dynamic class creation with type",
                 context="type(name, bases, namespace)",
@@ -2115,29 +2095,12 @@ class BuiltinVariable(TypeVariable):
             )
         return handler(tx, args, kwargs)  # type: ignore[return-value]
 
-    # object.__new__ is handled by the VariableTracker default (every type
-    # ultimately falls back to it). tuple/set/frozenset each have their own
-    # constructible VariableTracker (TupleVariable/SetVariable/
-    # FrozensetVariable) -- BuiltinVariable is only ever the receiver
-    # `__new__` was found on for them (there's no dedicated
-    # TupleBuiltinVariable/SetBuiltinVariable/FrozensetBuiltinVariable), so
-    # this is a pure lookup table, not construction logic.
-    _tp_new_delegates: dict[Callable[..., Any], type[VariableTracker]] = {
-        tuple: TupleVariable,
-        set: SetVariable,
-        frozenset: FrozensetVariable,
-    }
-
     def tp_new_impl(
         self,
         tx: "InstructionTranslatorBase",
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        target = self._tp_new_delegates.get(self.fn)
-        if target is not None:
-            # pyrefly: ignore[bad-argument-type]
-            return target.tp_new_impl(self, tx, args, kwargs)
         # T.__new__(T, ...) == T(...) holds for the immutable types with their
         # own TypeVariable subclass, not for the callables still wrapped here.
         return VariableTracker.tp_new_impl(self, tx, args, kwargs)
@@ -2164,157 +2127,7 @@ class BuiltinVariable(TypeVariable):
             setattr_hackcheck(tx, obj, getattr(object, name))
             return object_generic_setattr(tx, obj, attr, value)
 
-        if name in _BUILTIN_CONSTANT_FOLDABLE_METHODS.get(self.fn, ()):
-            if all(a.is_python_constant() for a in args) and all(
-                v.is_python_constant() for v in kwargs.values()
-            ):
-                try:
-                    fn = getattr(self.fn, name)
-                    res = fn(
-                        *(a.as_python_constant() for a in args),
-                        **{k: v.as_python_constant() for k, v in kwargs.items()},
-                    )
-                    return VariableTracker.build(tx, res)
-                except Exception as e:
-                    raise_observed_exception(
-                        type(e),
-                        tx,
-                        args=list(e.args),
-                    )
-
-        if (
-            self.fn in (set, frozenset, list, tuple, int, str, float, complex)
-            and name != "__new__"
-        ):
-            if isinstance(args[0], variables.UserDefinedObjectVariable):
-                # int.__eq__(IntEnum.A, x): constant int/float/str subclass
-                # instances fall through to the rich-comparison fold below,
-                # which calls the base slot and ignores subclass overrides.
-                if not (
-                    self.fn in (int, float, str)
-                    and name in _RICH_CMP_DUNDERS
-                    and len(args) == 2
-                    and not kwargs
-                    and all(a.is_python_constant() for a in args)
-                    and isinstance(args[0].as_python_constant(), self.fn)
-                ):
-                    return args[0].call_base_method(tx, name, args[1:], kwargs)
-            else:
-                return args[0].call_method(tx, name, args[1:], kwargs)
-
-        if (
-            name in _RICH_CMP_DUNDERS
-            and len(args) == 2
-            and not kwargs
-            and isinstance(self.fn, type)
-            and args[0].is_python_constant()
-            and args[1].is_python_constant()
-        ):
-            # Unbound rich-comparison dunder, e.g. complex.__eq__(1+1j, 2).
-            # Invoke only the left type's slot on the constants, mirroring
-            # CPython (returns NotImplemented rather than falling back to the
-            # reflected operation when the operands are incompatible).
-            lval = args[0].as_python_constant()
-            if isinstance(lval, self.fn):
-                return ConstantVariable.create(
-                    getattr(self.fn, name)(lval, args[1].as_python_constant())
-                )
-
-        if self.fn is str and len(args) >= 1:
-            resolved_fn = getattr(self.fn, name, None)
-            if resolved_fn in str_methods:
-                # Only delegate to ConstantVariable, not other types that happen to be constants
-                if isinstance(args[0], ConstantVariable):
-                    return args[0].call_method(tx, name, args[1:], kwargs)
-
-        if (
-            self.fn in (int, float, complex)
-            and args
-            and all(isinstance(a, ConstantVariable) for a in args)
-            and all(isinstance(v, ConstantVariable) for v in kwargs.values())
-        ):
-            # Unbound method on constants, e.g. float.__rsub__(3.0, 1). Only
-            # delegate for ConstantVariable, not other types that happen to be
-            # constants.
-            try:
-                res = getattr(self.fn, name)(
-                    *(a.as_python_constant() for a in args),
-                    **{k: v.as_python_constant() for k, v in kwargs.items()},
-                )
-            except Exception as e:
-                raise_observed_exception(type(e), tx, args=list(e.args))
-            return VariableTracker.build(tx, res)
-
-        if name == "__len__" and len(args) == 1 and not kwargs:
-            # type.__len__(instance) → len(instance)
-            # e.g. list.__len__(my_list) → len(my_list)
-            return generic_size(tx, args[0])
-
-        if name == "__str__" and len(args) == 1 and not kwargs:
-            return super().call_method(tx, name, args, kwargs)
-
-        if name == "__repr__" and len(args) == 1 and not kwargs:
-            return super().call_method(tx, name, args, kwargs)
-
-        if name == "__iter__" and len(args) == 1 and not kwargs:
-            # type.__iter__(instance) → iter(instance)
-            # e.g., tuple.__iter__(my_tuple) → iter(my_tuple)
-            # For builtin types called on user-defined subclasses, use the base iterator
-            return generic_getiter(tx, args[0])
-
-        if name == "__neg__" and len(args) == 1 and not kwargs:
-            # type.__neg__(instance) → neg(instance)
-            # e.g., int.__neg__(4) → neg(4)
-            return pynumber_negative(tx, args[0])
-
-        if name == "__pos__" and len(args) == 1 and not kwargs:
-            # type.__pos__(instance) → pos(instance)
-            # e.g., int.__pos__(4) → pos(4)
-            return pynumber_positive(tx, args[0])
-
-        if name == "__abs__" and len(args) == 1 and not kwargs:
-            # type.__abs__(instance) → abs(instance)
-            # e.g., int.__abs__(-4) → abs(-4)
-            return pynumber_absolute(tx, args[0])
-
-        if name == "__invert__" and len(args) == 1 and not kwargs:
-            # type.__invert__(instance) → ~instance
-            # e.g., int.__invert__(4) → ~4
-            return pynumber_invert(tx, args[0])
-
-        if (
-            isinstance(self.fn, type)
-            and name == "__hash__"
-            and len(args) == 1
-            and not kwargs
-        ):
-            arg = args[0]
-            unimplemented(
-                gb_type="Unsupported unbound builtin __hash__ call",
-                context=f"{self.fn.__name__}.__hash__({arg})",
-                explanation="Dynamo cannot safely trace this explicit builtin type's __hash__ method.",
-                hints=[
-                    "Use hash(x) if calling x's own hash implementation is intended.",
-                    *graph_break_hints.SUPPORTABLE,
-                ],
-            )
-
         return super().call_method(tx, name, args, kwargs)
-
-    def call_int(
-        self,
-        tx: "InstructionTranslatorBase",
-        arg: VariableTracker,
-        base: VariableTracker | None = None,
-    ) -> VariableTracker | None:
-        if base is None:
-            return pynumber_int(tx, arg)
-        return pylong_from_base(tx, arg, base)
-
-    def call_float(
-        self, tx: "InstructionTranslatorBase", arg: VariableTracker
-    ) -> VariableTracker | None:
-        return pynumber_float(tx, arg)
 
     def call_bin(
         self, tx: "InstructionTranslatorBase", arg: VariableTracker
@@ -2331,12 +2144,6 @@ class BuiltinVariable(TypeVariable):
     ) -> VariableTracker | None:
         return pynumber_tobase(tx, arg, 16)
 
-    def call_bool(
-        self, tx: "InstructionTranslatorBase", arg: VariableTracker
-    ) -> VariableTracker | None:
-        # Emulate PyBool_Type.tp_vectorcall which boils down to PyObject_IsTrue.
-        return generic_is_true(tx, arg)
-
     def call_hash(
         self, tx: "InstructionTranslatorBase", arg: VariableTracker
     ) -> VariableTracker:
@@ -2346,44 +2153,6 @@ class BuiltinVariable(TypeVariable):
         self, tx: "InstructionTranslatorBase", arg: VariableTracker
     ) -> VariableTracker | None:
         return generic_repr(tx, arg)
-
-    def call_str(
-        self, tx: "InstructionTranslatorBase", arg: VariableTracker
-    ) -> VariableTracker | None:
-        return generic_str(tx, arg)
-
-    def call_bytes(
-        self,
-        tx: "InstructionTranslatorBase",
-        *args: VariableTracker,
-        **kwargs: VariableTracker,
-    ) -> VariableTracker | None:
-        if not args and not kwargs:
-            return variables.ConstantVariable.create(b"")
-        if all(a.is_python_constant() for a in args) and all(
-            v.is_python_constant() for v in kwargs.values()
-        ):
-            try:
-                res = bytes(
-                    *(a.as_python_constant() for a in args),
-                    **{k: v.as_python_constant() for k, v in kwargs.items()},
-                )
-                return VariableTracker.build(tx, res)
-            except (TypeError, ValueError) as e:
-                raise_observed_exception(
-                    type(e),
-                    tx,
-                    args=list(e.args),
-                )
-        unimplemented(
-            gb_type="bytes() with non-constant arguments",
-            context=f"bytes(*{args}, **{kwargs})",
-            explanation="Attempted to call bytes() with non-constant args.",
-            hints=[
-                "Ensure that the args to bytes() are constant (int, str, etc.).",
-                *graph_break_hints.SUPPORTABLE,
-            ],
-        )
 
     def call___build_class__(self, tx, *args, **kwargs):
         def fail(args, kwargs) -> NoReturn:
@@ -2406,11 +2175,14 @@ class BuiltinVariable(TypeVariable):
             fail(args, kwargs)
 
         if check_constant_args(args[1:], kwargs):
-            const_args = [a.as_python_constant() for a in args[1:]]
+            const_args, const_kwargs = self.unwrap_unspec_args_kwargs(
+                list(args[1:]), kwargs
+            )
             try:
                 r = builtins.__build_class__(
                     fn,  # type: ignore[possibly-undefined]
                     *const_args,
+                    **const_kwargs,
                 )
             except Exception as exc:
                 # A class body that fails CPython's own validation (e.g. an
@@ -2699,25 +2471,6 @@ class BuiltinVariable(TypeVariable):
             ),
         )
 
-    def call_tuple(
-        self,
-        tx: "InstructionTranslatorBase",
-        *args: VariableTracker,
-        **kwargs: VariableTracker,
-    ) -> VariableTracker | None:
-        # ref: https://github.com/python/cpython/blob/main/Objects/abstract.c#L2004-L2078
-        no_keywords(tx, self.fn.__name__, kwargs)
-        check_positional(tx, self.fn.__name__, len(args), 0, 1)
-        if len(args) == 0:
-            return TupleVariable([], mutation_type=ValueMutationNew())
-
-        obj = args[0]
-        if isinstance(obj, TupleVariable) and obj.python_type() is tuple:
-            return obj
-
-        items = unpack_iterable(tx, args[0])
-        return TupleVariable(items, mutation_type=ValueMutationNew())
-
     def call_callable(
         self, tx: "InstructionTranslatorBase", arg: VariableTracker
     ) -> VariableTracker:
@@ -2757,60 +2510,6 @@ class BuiltinVariable(TypeVariable):
             return VariableTracker.build(tx, dir(arg.as_python_constant()))
         return None
 
-    def call_set(
-        self,
-        tx: "InstructionTranslatorBase",
-        *args: VariableTracker,
-        **kwargs: VariableTracker,
-    ) -> VariableTracker:
-        # ref: https://github.com/python/cpython/blob/main/Objects/setobject.c#L2708-L2735
-        # CPython set_init rejects keywords before unpacking positional args, so
-        # set(a=1) and set().__init__(a=1) both raise regardless of arg count.
-        no_keywords(tx, "set", kwargs)
-        check_positional(tx, "set", len(args), 0, 1)
-        if len(args) == 0:
-            return variables.SetVariable(set(), mutation_type=ValueMutationNew())
-
-        s = SetVariable([], mutation_type=ValueMutationNew())
-        s.call_method(tx, "update", [args[0]], kwargs)
-        return s
-
-    def call_frozenset(
-        self,
-        tx: "InstructionTranslatorBase",
-        *args: VariableTracker,
-        **kwargs: VariableTracker,
-    ) -> VariableTracker:
-        no_keywords(tx, "frozenset", kwargs)
-        check_positional(tx, "frozenset", len(args), 0, 1)
-        if len(args) == 0:
-            return variables.FrozensetVariable(set(), mutation_type=ValueMutationNew())
-
-        if istype(args[0], variables.FrozensetVariable):
-            # CPython: frozenset(existing_frozenset) returns the same object.
-            return args[0]
-
-        # Reuse existing HashableTracker keys from a set/frozenset/dict operand
-        # instead of re-hashing, mirroring CPython's set_update_internal fast
-        # path (do-not-rehash-dict-keys).
-        if isinstance(args[0], variables.ConstDictVariable):
-            args[0].install_dict_order_guard(tx)
-        if isinstance(
-            args[0],
-            (
-                variables.SetVariable,
-                variables.FrozensetVariable,
-                variables.DictKeySetVariable,
-                variables.OrderedSetVariable,
-                variables.ConstDictVariable,
-            ),
-        ):
-            items = list(args[0].items.keys())
-        else:
-            items = unpack_iterable(tx, args[0])
-        fs = FrozensetVariable(items, mutation_type=ValueMutationNew())
-        return fs
-
     def call_zip(
         self,
         tx: "InstructionTranslatorBase",
@@ -2849,20 +2548,17 @@ class BuiltinVariable(TypeVariable):
         *args: VariableTracker,
         **kwargs: VariableTracker,
     ) -> VariableTracker:
-        # ref: PyObject_LengthHint (Objects/abstract.c): try __len__, then
-        # __length_hint__, falling back to the supplied default for a missing
-        # slot, a TypeError raised by the slot, or a NotImplemented result.
         # `default` is positional-only, so a keyword call is rejected before
         # any argument count is looked at.
         no_keywords(tx, "_operator.length_hint", kwargs)
         check_positional(tx, "length_hint", len(args), 1, 2)
-        obj = args[0]
+        default = 0
         if len(args) == 2:
             # The C entry point takes the default as Py_ssize_t: __index__ is
             # applied and the result must fit an ssize_t before the body runs,
             # even when the default is never used.
-            default = specialize_symnode(pynumber_index(tx, args[1]))
-            if not default.is_python_constant():
+            index = specialize_symnode(pynumber_index(tx, args[1]))
+            if not index.is_python_constant():
                 unimplemented(
                     gb_type="length_hint with a non-constant default",
                     context=f"length_hint default {args[1]}",
@@ -2870,71 +2566,8 @@ class BuiltinVariable(TypeVariable):
                     "to an integer index.",
                     hints=[*graph_break_hints.SUPPORTABLE],
                 )
-            default = ConstantVariable.create(pylong_as_ssize_t(tx, default))
-        else:
-            default = ConstantVariable.create(0)
-
-        obj_type = maybe_get_python_type(obj)
-
-        if type_implements_sq_length(obj_type) or type_implements_mp_length(obj_type):
-            try:
-                return generic_size(tx, obj)
-            except ObservedTypeError:
-                # CPython clears the TypeError and falls back to __length_hint__.
-                # ObservedTypeError is only produced for TypeError itself, not for
-                # subclasses; those are rare enough to revisit if they show up.
-                handle_observed_exception(tx)
-
-        if getattr(obj_type, "__length_hint__", None) is None:
-            return default
-        try:
-            hint = obj.call_method(tx, "__length_hint__", [], {})
-        except ObservedTypeError:
-            # Ditto: a TypeError from __length_hint__ selects the default.
-            handle_observed_exception(tx)
-            return default
-
-        # Like the default, a symbolic hint is specialized so that its type and
-        # range can be checked here instead of at runtime.
-        hint = specialize_symnode(hint)
-        if hint.is_python_constant():
-            val = hint.as_python_constant()
-            if val is NotImplemented:
-                return default
-            if not isinstance(val, int):
-                if sys.version_info >= (3, 15):
-                    err_msg = f"{obj.python_qualified_name()}.__length_hint__() must return an int, not {type(val).__name__}"
-                else:
-                    err_msg = (
-                        f"__length_hint__ must be an integer, not {type(val).__name__}"
-                    )
-                raise_type_error(tx, err_msg)
-            val = pylong_as_ssize_t(tx, hint)
-            if val < 0:
-                if sys.version_info >= (3, 15):
-                    err_msg = f"{obj.python_qualified_name()}.__length_hint__() must return a non-negative int"
-                else:
-                    err_msg = "__length_hint__() should return >= 0"
-                raise_value_error(tx, err_msg)
-            # The C entry point ends in PyLong_FromSsize_t, so an int subclass
-            # such as bool is normalized to int before the caller sees it.
-            return ConstantVariable.create(int(val))
-
-        # Any other non-constant hint (e.g. a compile-time-only id()) cannot be
-        # type- or range-checked at trace time; refuse it rather than return a
-        # value CPython might reject for being negative or out of ssize_t range.
-        hint_type = maybe_get_python_type(hint)
-        if not issubclass(hint_type, int):
-            raise_type_error(
-                tx, f"__length_hint__ must be an integer, not {hint_type.__name__}"
-            )
-        unimplemented(
-            gb_type="length_hint with a non-constant result",
-            context=f"length_hint {obj} returned {hint}",
-            explanation="Dynamo cannot verify the type and range of a "
-            "non-constant __length_hint__ result.",
-            hints=[*graph_break_hints.SUPPORTABLE],
-        )
+            default = pylong_as_ssize_t(tx, index)
+        return pyobject_length_hint(tx, args[0], default)
 
     def call_getitem(
         self,
@@ -3033,8 +2666,28 @@ class BuiltinVariable(TypeVariable):
                             # torch.nn.Parameter has a meta-class that overrides __isinstance__,
                             # the isinstance check here allows us to invoke that logic.
                             return isinstance(example_val, ty)
-                        else:
-                            return issubclass(arg.python_type(), ty)
+                        if (
+                            ty is FakeTensor
+                            and arg.source is not None
+                            and arg.source.subguards_allowed()
+                            and not is_constant_source(arg.source)
+                            and not isinstance(
+                                arg, variables.UnspecializedPythonVariable
+                            )
+                            and issubclass(arg.python_type(), torch.Tensor)
+                        ):
+                            # python_type() is torch.Tensor for every tensor input,
+                            # fake or not, so check the input itself. TENSOR_MATCH
+                            # guards a Python FakeTensor's type; C++ fakes need
+                            # their own guard.
+                            real = arg.get_real_value()
+                            guard_fn = functools.partial(
+                                GuardBuilder.FAKE_TENSOR_MATCH,
+                                expected=torch._C._is_fake_tensor(real),
+                            )
+                            install_guard(arg.source.make_guard(guard_fn))
+                            return is_fake_tensor(real)
+                        return issubclass(arg.python_type(), ty)
 
                     dtypes = tensortype_to_dtype[ty]
                     # pyrefly: ignore [missing-attribute]
@@ -3338,13 +2991,16 @@ class BuiltinVariable(TypeVariable):
     def call_format(
         self,
         tx: "InstructionTranslatorBase",
-        _format_string: VariableTracker,
         *args: VariableTracker,
         **kwargs: VariableTracker,
     ) -> VariableTracker:
-        format_string = _format_string.as_python_constant()
-        format_string = str(format_string)
-        return StringFormatVariable.create(tx, format_string, list(args), kwargs)
+        no_keywords(tx, "format", kwargs)
+        check_positional(tx, "format", len(args), 1, 2)
+        spec = args[1] if len(args) == 2 else VariableTracker.build(tx, "")
+        if not issubclass(spec.python_type(), str):
+            msg = f"format() argument 2 must be str, not {spec.python_type_name()}"
+            raise_type_error(tx, msg)
+        return pyobject_format(tx, args[0], spec)
 
     def call_id(
         self, tx: "InstructionTranslatorBase", *args: VariableTracker
@@ -3856,6 +3512,11 @@ class GetAttrBuiltinVariable(BuiltinVariable):
             if not fold_constant:
                 return self._call_getattr(tx, args, kwargs)
         except Unsupported:
+            # Do not retry a dict read on a fresh constant partial.
+            if isinstance(args[0], variables.FunctoolsPartialVariable) and args[
+                1
+            ].is_constant_match("__dict__"):
+                raise
             # Replicate the constant-fold fallback from BuiltinVariable._make_handler:
             # if all args are python constants, evaluate getattr() directly rather
             # than propagating a graph break from tp_getattro_impl.
@@ -4012,9 +3673,14 @@ class ListBuiltinVariable(TypeVariable):
                     install_guard(
                         obj.source.make_guard(GuardBuilder.MAPPING_KEYS_CHECK)
                     )
-                elif not isinstance(obj, variables.UnspecializedNNModuleVariable) and (
-                    obj.tp_as_sequence.sq_length is not None
-                    or obj.tp_as_mapping.mp_length is not None
+                elif (
+                    not isinstance(obj, variables.UnspecializedNNModuleVariable)
+                    # len() raises on 0-d tensors.
+                    and not (isinstance(obj, TensorVariable) and obj.ndim == 0)
+                    and (
+                        obj.tp_as_sequence.sq_length is not None
+                        or obj.tp_as_mapping.mp_length is not None
+                    )
                 ):
                     # Iterables need not be Sized. Unsized user-defined objects
                     # are guarded through the state read while tracing iteration.
@@ -4034,6 +3700,69 @@ class ListBuiltinVariable(TypeVariable):
         # list; construction itself lives on ListVariable.
         # pyrefly: ignore[bad-argument-type]
         return ListVariable.tp_new_impl(self, tx, args, kwargs)
+
+
+def constant_fold(
+    fn: Callable[..., object],
+    tx: "InstructionTranslatorBase",
+    args: list[VariableTracker],
+    kwargs: dict[str, VariableTracker],
+) -> VariableTracker:
+    if not check_unspec_or_constant_args(args, kwargs):
+        unimplemented(
+            gb_type="constant_fold on non-constant arguments",
+            context=f"{fn.__name__}(*{args}, **{kwargs})",
+            explanation=f"Dynamo only evaluates {fn.__name__}() at trace time when all arguments are constants.",
+            hints=[*graph_break_hints.SUPPORTABLE],
+        )
+    try:
+        res = fn(
+            *(a.as_python_constant() for a in args),
+            **{k: v.as_python_constant() for k, v in kwargs.items()},
+        )
+    except Exception as e:
+        raise_observed_exception(type(e), tx, args=list(e.args))
+    return VariableTracker.build(tx, res)
+
+
+def _constant_fold_classmethod(name: str) -> Method:
+    """tp_methods entry for a classmethod of a builtin type (e.g. int.from_bytes)
+    that is evaluated at trace time on constant arguments."""
+
+    def handler(
+        self: "TypeVariable",
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        return constant_fold(getattr(self._fn, name), tx, args, kwargs)
+
+    return Method(handler)
+
+
+def _constant_fold_on_unsupported(
+    call_function: Callable[..., VariableTracker],
+) -> Callable[..., VariableTracker]:
+    """If the modeled path graph breaks on constant arguments, evaluate the call
+    at trace time instead (e.g. int() of a pybind11 enum, whose C __int__ has no
+    model)."""
+
+    @functools.wraps(call_function)
+    def wrapper(
+        self: "TypeVariable",
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        try:
+            return call_function(self, tx, args, kwargs)
+        except Unsupported as exc:
+            if not check_unspec_or_constant_args(args, kwargs):
+                raise
+            exc.remove_from_stats()
+        return constant_fold(self._fn, tx, args, kwargs)
+
+    return wrapper
 
 
 class ByteArrayBuiltinVariable(TypeVariable):
@@ -4077,23 +3806,10 @@ class ByteArrayBuiltinVariable(TypeVariable):
             raise_observed_exception(type(exc), tx, args=list(exc.args))
         return VariableTracker.build(tx, table)
 
-    tp_methods = {"maketrans": Method(maketrans)}
-
-    def _constant_fold_constructor(
-        self,
-        tx: "InstructionTranslatorBase",
-        args: list[VariableTracker],
-        kwargs: dict[str, VariableTracker],
-    ) -> VariableTracker:
-        all_args = [a.as_python_constant() for a in args]
-        all_kwargs = {k: v.as_python_constant() for k, v in kwargs.items()}
-        try:
-            result = bytearray(*all_args, **all_kwargs)
-        except TypeError as e:
-            raise_type_error(tx, str(e))
-        except ValueError as e:
-            raise_observed_exception(ValueError, tx, args=list(e.args))
-        return VariableTracker.build(tx, result)
+    tp_methods = {
+        "maketrans": Method(maketrans),
+        "fromhex": _constant_fold_classmethod("fromhex"),
+    }
 
     def call_function(
         self,
@@ -4109,12 +3825,12 @@ class ByteArrayBuiltinVariable(TypeVariable):
                 v.is_python_constant() for v in kwargs.values()
             ):
                 raise_type_error(tx, "bytearray() takes only constant arguments")
-            return self._constant_fold_constructor(tx, args, kwargs)
+            return constant_fold(self._fn, tx, args, kwargs)
 
         arg = args[0]
 
         if arg.is_python_constant():
-            return self._constant_fold_constructor(tx, args, kwargs)
+            return constant_fold(self._fn, tx, args, kwargs)
 
         try:
             unpacked = arg.unpack_var_sequence(tx)
@@ -4129,6 +3845,298 @@ class ByteArrayBuiltinVariable(TypeVariable):
             explanation="Dynamo cannot trace bytearray() with this argument type.",
             hints=[*graph_break_hints.SUPPORTABLE],
         )
+
+
+class IntBuiltinVariable(TypeVariable):
+    _fn = int
+
+    tp_methods = {
+        "from_bytes": _constant_fold_classmethod("from_bytes"),
+    }
+
+    @_constant_fold_on_unsupported
+    def call_function(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        # int(x=0, /, base=10)
+        base = kwargs.get("base")
+        for name in kwargs:
+            if name != "base":
+                raise_type_error(
+                    tx, f"int() got an unexpected keyword argument '{name}'"
+                )
+        if len(args) > 2:
+            raise_type_error(tx, f"int expected at most 2 arguments, got {len(args)}")
+        if len(args) + (base is not None) > 2:
+            raise_type_error(
+                tx, f"int() takes at most 2 arguments ({len(args) + 1} given)"
+            )
+        if not args:
+            if base is not None:
+                raise_type_error(tx, "int() missing string argument")
+            return ConstantVariable.create(0)
+        if len(args) == 2:
+            base = args[1]
+        if base is None:
+            return pynumber_int(tx, args[0])
+        res = pylong_from_base(tx, args[0], base)
+        if res is None:
+            unimplemented(
+                gb_type="int() with a base on non-constant arguments",
+                context=f"int({args[0]}, {base})",
+                explanation="Dynamo only traces int(x, base) when x and base are constants.",
+                hints=[*graph_break_hints.SUPPORTABLE],
+            )
+        return res
+
+
+class FloatBuiltinVariable(TypeVariable):
+    _fn = float
+
+    tp_methods = {"fromhex": _constant_fold_classmethod("fromhex")}
+    if sys.version_info >= (3, 14):
+        tp_methods["from_number"] = _constant_fold_classmethod("from_number")
+
+    @_constant_fold_on_unsupported
+    def call_function(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        no_keywords(tx, "float", kwargs)
+        check_positional(tx, "float", len(args), 0, 1)
+        if not args:
+            return ConstantVariable.create(0.0)
+        return pynumber_float(tx, args[0])
+
+
+class ComplexBuiltinVariable(TypeVariable):
+    _fn = complex
+
+    if sys.version_info >= (3, 14):
+        tp_methods = {"from_number": _constant_fold_classmethod("from_number")}
+
+    def call_function(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        return constant_fold(self._fn, tx, args, kwargs)
+
+
+class BoolBuiltinVariable(TypeVariable):
+    _fn = bool
+
+    tp_methods = {
+        "from_bytes": _constant_fold_classmethod("from_bytes"),
+    }
+
+    def call_function(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        no_keywords(tx, "bool", kwargs)
+        check_positional(tx, "bool", len(args), 0, 1)
+        if not args:
+            return ConstantVariable.create(False)
+        # bool(a) on a lazy constant stays lazy; generic_is_true would realize
+        # it and guard on its value.
+        result = _try_computed_lazy_constant(bool, args)
+        if result is not None:
+            return result
+        # Emulate PyBool_Type.tp_vectorcall which boils down to PyObject_IsTrue.
+        return generic_is_true(tx, args[0])
+
+
+class StrBuiltinVariable(TypeVariable):
+    _fn = str
+
+    tp_methods = {
+        "maketrans": _constant_fold_classmethod("maketrans"),
+    }
+
+    @_constant_fold_on_unsupported
+    def call_function(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        if not args and not kwargs:
+            return ConstantVariable.create("")
+        if len(args) == 1 and not kwargs:
+            # str(a) on a lazy constant stays lazy; generic_str would realize
+            # it and guard on its value.
+            result = _try_computed_lazy_constant(str, args)
+            if result is not None:
+                return result
+            return generic_str(tx, args[0])
+        return constant_fold(self._fn, tx, args, kwargs)
+
+
+class BytesBuiltinVariable(TypeVariable):
+    _fn = bytes
+
+    tp_methods = {
+        "fromhex": _constant_fold_classmethod("fromhex"),
+    }
+
+    def call_function(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        if not args and not kwargs:
+            return ConstantVariable.create(b"")
+        return constant_fold(self._fn, tx, args, kwargs)
+
+
+class TupleBuiltinVariable(TypeVariable):
+    _fn = tuple
+
+    def tp_new_impl(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        # pyrefly: ignore[bad-argument-type]
+        return TupleVariable.tp_new_impl(self, tx, args, kwargs)
+
+    def call_function(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        # ref: https://github.com/python/cpython/blob/main/Objects/abstract.c#L2004-L2078
+        no_keywords(tx, "tuple", kwargs)
+        check_positional(tx, "tuple", len(args), 0, 1)
+        if len(args) == 0:
+            return TupleVariable([], mutation_type=ValueMutationNew())
+
+        obj = args[0]
+        if isinstance(obj, TupleVariable) and obj.python_type() is tuple:
+            # CPython: tuple(exact_tuple) returns the same object, no copy.
+            return obj
+
+        items = unpack_iterable(tx, args[0])
+        return TupleVariable(items, mutation_type=ValueMutationNew())
+
+    def call_method(
+        self,
+        tx: "InstructionTranslatorBase",
+        name: str,
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        if name == "__new__" and len(args) == 2 and not kwargs:
+            if isinstance(args[0], TupleBuiltinVariable):
+                init_args = unpack_iterable(tx, args[1])
+                return variables.TupleVariable(
+                    init_args, mutation_type=ValueMutationNew()
+                )
+            return tx.output.side_effects.track_new_user_defined_object(
+                self, args[0], args[1:], tx=tx
+            )
+        return super().call_method(tx, name, args, kwargs)
+
+
+class SetBuiltinVariable(TypeVariable):
+    _fn = set
+
+    def tp_new_impl(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        # pyrefly: ignore[bad-argument-type]
+        return SetVariable.tp_new_impl(self, tx, args, kwargs)
+
+    def call_function(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        # ref: https://github.com/python/cpython/blob/main/Objects/setobject.c#L2708-L2735
+        # CPython set_init rejects keywords before unpacking positional args, so
+        # set(a=1) and set().__init__(a=1) both raise regardless of arg count.
+        no_keywords(tx, "set", kwargs)
+        check_positional(tx, "set", len(args), 0, 1)
+        if len(args) == 0:
+            return variables.SetVariable(set(), mutation_type=ValueMutationNew())
+
+        s = SetVariable([], mutation_type=ValueMutationNew())
+        s.call_method(tx, "update", [args[0]], kwargs)
+        return s
+
+
+class FrozenSetBuiltinVariable(TypeVariable):
+    _fn = frozenset
+
+    def tp_new_impl(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        # pyrefly: ignore[bad-argument-type]
+        return FrozensetVariable.tp_new_impl(self, tx, args, kwargs)
+
+    def call_function(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        no_keywords(tx, "frozenset", kwargs)
+        check_positional(tx, "frozenset", len(args), 0, 1)
+        if len(args) == 0:
+            return variables.FrozensetVariable(set(), mutation_type=ValueMutationNew())
+
+        if istype(args[0], variables.FrozensetVariable):
+            # CPython: frozenset(existing_frozenset) returns the same object.
+            return args[0]
+
+        # Reuse existing HashableTracker keys from a set/frozenset/dict operand
+        # instead of re-hashing, mirroring CPython's set_update_internal fast
+        # path (do-not-rehash-dict-keys).
+        if isinstance(args[0], variables.ConstDictVariable):
+            name = strip_local_scope(args[0].source.name) if args[0].source else "dict"
+            args[0].install_dict_order_guard(
+                tx,
+                recompile_hint=(
+                    f"`frozenset({name})` reused `{name}`'s cached key hashes while tracing, "
+                    "matching CPython's dict-to-set fast path. The traced snapshot cannot "
+                    "discover a newly added key, and it guards insertion order because the "
+                    "resulting frozenset's concrete iteration order can depend on it. Keep the "
+                    "key set and order stable to avoid this recompile."
+                ),
+            )
+        if isinstance(
+            args[0],
+            (
+                variables.SetVariable,
+                variables.FrozensetVariable,
+                variables.DictKeySetVariable,
+                variables.OrderedSetVariable,
+                variables.ConstDictVariable,
+            ),
+        ):
+            items = list(args[0].items.keys())
+        else:
+            items = unpack_iterable(tx, args[0])
+        return FrozensetVariable(items, mutation_type=ValueMutationNew())
 
 
 # pyrefly: ignore [deprecated]
