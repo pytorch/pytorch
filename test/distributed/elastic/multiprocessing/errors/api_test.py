@@ -453,6 +453,27 @@ class ApiTest(TestCase):
         self.assertEqual("ok", result)
         self.assertEqual("return_ok_fn", error_handler.record_success_fn_name)
 
+    def test_record_dumps_flight_recorder_once_and_reraises(self):
+        dump = "torch.distributed.distributed_c10d._flight_recorder_on_fatal_error"
+        with mock.patch(dump) as on_fatal_error:
+            good_fn()
+            on_fatal_error.assert_not_called()
+            with self.assertRaises(SentinelError) as raised:
+                raise_exception_fn()
+            on_fatal_error.assert_called_once_with(raised.exception)
+
+    def test_record_flight_recorder_failure_does_not_mask_the_error(self):
+        dump = "torch.distributed.distributed_c10d._flight_recorder_on_fatal_error"
+        with mock.patch(dump, side_effect=RuntimeError("dump failed")):
+            with mock.patch.dict(
+                os.environ, {"TORCHELASTIC_ERROR_FILE": self.test_error_file}
+            ):
+                with self.assertRaises(SentinelError):
+                    raise_exception_fn()
+        # The error file is still written.
+        with open(self.test_error_file) as fp:
+            self.assertIn("SentinelError", json.load(fp)["message"]["message"])
+
     def test_record_success_error_not_recorded_as_failure(self):
         # if record_success() raises, it must propagate and NOT be routed through
         # record_exception (which would misreport a successful run as a failure)
