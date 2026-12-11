@@ -3058,6 +3058,14 @@ class _TorchCompileInductorWrapper:
 
         return get_patched_config_dict(config_patches=self.config)
 
+    def tracing_config_patch(self) -> contextlib.AbstractContextManager[None]:
+        # Dynamo reads freezing while tracing, before compile_fx applies self.config.
+        if "freezing" not in self.config:
+            return contextlib.nullcontext()
+        from torch._inductor import config
+
+        return config.patch(freezing=self.config["freezing"])
+
     def reset(self) -> None:
         from torch._inductor import config
 
@@ -3081,6 +3089,11 @@ class _TorchCompileAOTInductorWrapper(_TorchCompileInductorWrapper):
         super().__init__(mode, options, dynamic, name)
         self.apply_options({"cpp_wrapper": True})
         self.apply_options({"aot_inductor.package": True})
+
+    def tracing_config_patch(self) -> contextlib.AbstractContextManager[None]:
+        # Under aot_compilation, fw_compiler_freezing returns no wrapper that
+        # drops frozen params, so the AOTI runner would receive them as None.
+        return contextlib.nullcontext()
 
     def __call__(
         self,

@@ -25,6 +25,7 @@ from torch._inductor.utils import (
 )
 from torch.testing import FileCheck
 from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_BF16, tf32_on_and_off
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import IS_FBCODE, TEST_WITH_SLOW_GRADCHECK
 
 
@@ -1330,6 +1331,58 @@ class OptimizeForInferenceTemplate(TestCase):
             num_diff_stride == 1,
             lambda msg: f"{msg}\nnum_diff_stride is {num_diff_stride}",
         )
+
+
+class FreezingCompileOptionTests(InductorTestCase):
+    def num_graph_inputs(self, model, inp, options):
+        compiled = torch.compile(model, options=options)
+        with torch.no_grad():
+            actual, graphs = run_and_get_graph_lowering(compiled, inp)
+            self.assertEqual(model(inp), actual)
+        return [len(graph.graph_input_names) for graph in graphs]
+
+    def test_option_freezes_params(self, device):
+        model = nn.Linear(8, 8, device=device)
+        inp = torch.rand(4, 8, device=device)
+        self.assertEqual(self.num_graph_inputs(model, inp, {"freezing": True}), [1])
+
+    def test_option_freezes_params_after_graph_break(self, device):
+        class Model(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.lin1 = nn.Linear(8, 8)
+                self.lin2 = nn.Linear(8, 4)
+
+            def forward(self, x):
+                x = self.lin1(x)
+                torch._dynamo.graph_break()
+                return self.lin2(x)
+
+        model = Model().to(device)
+        inp = torch.rand(4, 8, device=device)
+        self.assertEqual(self.num_graph_inputs(model, inp, {"freezing": True}), [1, 1])
+
+    def test_option_applies_only_to_its_compile(self, device):
+        model = nn.Linear(8, 8, device=device)
+        inp = torch.rand(4, 8, device=device)
+        self.assertEqual(self.num_graph_inputs(model, inp, {"freezing": True}), [1])
+        self.assertEqual(self.num_graph_inputs(model, inp, None), [3])
+        self.assertFalse(config.freezing)
+
+    def test_option_with_aoti_runs(self, device):
+        model = nn.Linear(8, 8, device=device)
+        inp = torch.rand(4, 8, device=device)
+        compiled = torch.compile(model, options={"use_aoti": True, "freezing": True})
+        with torch.no_grad():
+            self.assertEqual(compiled(inp), model(inp))
+
+
+instantiate_device_type_tests(
+    FreezingCompileOptionTests,
+    globals(),
+    only_for=("cpu", GPU_TYPE) if HAS_GPU else "cpu",
+    allow_xpu=True,
+)
 
 
 if TEST_WITH_ROCM:
