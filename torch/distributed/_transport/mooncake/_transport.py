@@ -384,6 +384,9 @@ class MooncakeTransport(Transport):
     ) -> MooncakeMemory:
         return self._call(lambda: self._register_memory(tensor), timeout)
 
+    def deserialize_remote_buffer(self, data: bytes) -> MooncakeRemoteBuffer:
+        return MooncakeRemoteBuffer.deserialize(data)
+
     def _register_memory(self, tensor: torch.Tensor) -> MooncakeMemory:
         engine = self._ensure_open()
         if not isinstance(tensor, torch.Tensor):
