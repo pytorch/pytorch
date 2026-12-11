@@ -1,6 +1,7 @@
 # Owner(s): ["module: functionalization"]
 
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -19,6 +20,7 @@ from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
 )
+from torch.testing._internal.inductor_utils import GPU_TYPE, requires_gpu
 from torch.testing._internal.logging_utils import logs_to_string
 
 
@@ -2268,6 +2270,59 @@ def forward(self, arg0_1: "f32[2][1]cpu"):
             expected = f(dout, weight, 8)
             got = torch.compile(f, fullgraph=True, dynamic=True)(dout, weight, 8)
             self.assertEqual(got, expected)
+
+
+    @requires_gpu()
+    @torch._dynamo.config.patch(automatic_dynamic_shapes=True)
+    def test_custom_op_mutation_offset_strided_view_dynamic(self):
+        # Regression test for #209109: aten.sym_storage_offset had no lowering
+        # and returned the InputBuffer layout offset (always 0),
+        # so a clone base storage was viewed at offset 0 instead of the real offset
+        with torch.library._scoped_library("mylib", "FRAGMENT") as lib:
+            torch.library.define(
+                "mylib::bump",
+                "(Tensor x, Tensor(a!) state) -> Tensor",
+                tags=torch.Tag.pt2_compliant_tag,
+                lib=lib,
+            )
+
+            @torch.library.impl("mylib::bump", GPU_TYPE, lib=lib)
+            def bump(x: torch.Tensor, state: torch.Tensor) -> torch.Tensor:
+                state.add_(1.0)
+                return x.clone()
+
+            @torch.library.register_fake("mylib::bump", lib=lib)
+            def _(x, state):
+                return torch.empty_like(x)
+
+            def make_pool():
+                storage = torch.zeros(11 + 4 * 8200, device=GPU_TYPE)
+                return torch.as_strided(
+                    storage, (4, 2, 64, 64), (8200, 4096, 64, 1), 11
+                )
+
+            def f(x, state):
+                return torch.ops.mylib.bump(x, state)
+
+            x = torch.randn(8, device=GPU_TYPE)
+            eager_pool, pool = make_pool(), make_pool()
+            eager_pool.normal_()
+            pool.copy_(eager_pool)
+            f(x, eager_pool)
+
+            # Force the non-reinplaced (clone + copy-back) path so this test
+            # keeps covering the bug even if _has_disjoint_strides learns to
+            # handle symbolic strides later
+            torch._dynamo.reset()
+            with (
+                mock.patch(
+                    "torch._inductor.fx_passes.reinplace._has_disjoint_strides",
+                    return_value=False,
+                ),
+                inductor_config.patch(fx_graph_cache=False),
+            ):
+                torch.compile(f, fullgraph=True, dynamic=True)(x, pool)
+            self.assertEqual(pool, eager_pool)
 
 
 instantiate_parametrized_tests(AutoFunctionalizeTests)
