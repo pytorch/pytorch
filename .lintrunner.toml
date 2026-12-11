@@ -229,6 +229,8 @@ exclude_patterns = [
     # Need ROCm/XPU SDK headers, which the lint image doesn't have
     'torch/csrc/profiler/kineto/libkineto/src/Roc*',
     'torch/csrc/profiler/kineto/libkineto/src/plugin/xpupti/**',
+    # Needs Perfetto headers wired into CMake in a follow-up change
+    'torch/csrc/profiler/kineto/libkineto/src/output_perfetto.*',
     'torch/csrc/distributed/**/*.cu',
     'torch/csrc/distributed/c10d/quantization/quantization_gpu.h',
     'torch/csrc/dynamo/eval_frame.h',
