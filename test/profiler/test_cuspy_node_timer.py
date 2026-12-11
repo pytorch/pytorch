@@ -4,14 +4,28 @@ consumer of Cuspy. Collection runs through Cuspy, so these need
 CUDA >= 13.5 + libcupti >= 13.5 (gated the same way as the rest of the Cuspy suite)."""
 
 import unittest
+from contextlib import nullcontext
+from unittest.mock import patch
 
 import torch
 from torch.testing._internal.common_cuda import TEST_CUDA, TEST_CUPTI, TEST_CUPTI_V13_5
 from torch.testing._internal.common_utils import (
     HardwareClassification,
+    instantiate_parametrized_tests,
+    parametrize,
     run_tests,
     TestCase,
 )
+
+
+def _without_source_node_id(kind: int):
+    from torch.profiler._cuspy.records import SOURCE_GRAPH_NODE_FIELD
+
+    return patch.dict(
+        SOURCE_GRAPH_NODE_FIELD,
+        {k: field for k, field in SOURCE_GRAPH_NODE_FIELD.items() if k != kind},
+        clear=True,
+    )
 
 
 def _capture_relu_graph() -> "torch.cuda.CUDAGraph":
@@ -34,6 +48,7 @@ def _capture_relu_graph() -> "torch.cuda.CUDAGraph":
     return g
 
 
+@instantiate_parametrized_tests
 @unittest.skipIf(not TEST_CUDA, "CUDA required")
 class TestCuspyNodeTimerCUDA(TestCase):
     """NodeTimerObserver collection through Cuspy (not via profile)."""
@@ -364,8 +379,29 @@ class TestCuspyNodeTimerCUDA(TestCase):
 
         from torch.profiler._cuspy.observers.node_timer import NodeTimerObserver
 
-        with self.assertRaisesRegex(ValueError, "key_space='source'"):
+        with (
+            _without_source_node_id(int(ActivityKind.MEMCPY2)),
+            self.assertRaisesRegex(ValueError, "key_space='source'"),
+        ):
             NodeTimerObserver(kinds=(ActivityKind.MEMCPY2,), key_space="source")
+
+    @unittest.skipIf(not TEST_CUPTI, "requires cupti bindings + generated _cupti_stubs")
+    def test_source_key_space_accepts_memcpy2_with_source_node_ids(self):
+        from cupti.cupti import ActivityKind  # pyrefly: ignore[missing-import]
+
+        from torch.profiler._cuspy.observers.base import CuspyObserver
+        from torch.profiler._cuspy.observers.node_timer import NodeTimerObserver
+        from torch.profiler._cuspy.records import SOURCE_GRAPH_NODE_FIELD
+
+        # Model a catalog with source IDs for MEMCPY2 and its implicit MEMCPY.
+        source_fields = {int(ActivityKind.MEMCPY): 100, int(ActivityKind.MEMCPY2): 101}
+        with (
+            patch.dict(SOURCE_GRAPH_NODE_FIELD, source_fields, clear=True),
+            patch.object(CuspyObserver, "__init__", return_value=None),
+        ):
+            obs = NodeTimerObserver(kinds=(ActivityKind.MEMCPY2,), key_space="source")
+
+        self.assertEqual(obs._node_fields, source_fields)
 
     @unittest.skipIf(not TEST_CUPTI_V13_5, "requires CUDA >= 13.5 + libcupti >= 13.5")
     @unittest.skipIf(torch.cuda.device_count() < 2, "requires >= 2 GPUs")
@@ -402,13 +438,8 @@ class TestCuspyNodeTimerCUDA(TestCase):
 
     @unittest.skipIf(not TEST_CUPTI_V13_5, "requires CUDA >= 13.5 + libcupti >= 13.5")
     @unittest.skipIf(torch.cuda.device_count() < 2, "requires >= 2 GPUs")
-    def test_graphed_p2p_copy_named_through_the_exec_alias(self):
-        # The case source keying cannot cover on its own: a graphed peer-to-peer copy is
-        # reported as MEMCPY2, which has no source node id, so the annotation kept on the
-        # capture graph is unreachable and only the exec-keyed alias that instantiate adds
-        # (_graph_annotations.alias_sourceless_to_exec_graph) can name the span. Selecting
-        # MEMCPY2 also gives up the source field for the batch, so this resolves by exec id
-        # alone -- and has to keep resolving after a re-instantiate moves the alias.
+    @parametrize("legacy_catalog", [True, False])
+    def test_source_keyed_graph_names_p2p_copy(self, legacy_catalog):
         from cupti.cupti import ActivityKind  # pyrefly: ignore[missing-import]
 
         from torch.cuda._graph_annotations import source_node_ids_available
@@ -418,9 +449,12 @@ class TestCuspyNodeTimerCUDA(TestCase):
             ObserverAnnotationSettings,
         )
         from torch.profiler._cuspy.observers.node_timer import NodeTimerObserver
+        from torch.profiler._cuspy.records import SOURCE_GRAPH_NODE_FIELD
 
         if not source_node_ids_available():
             self.skipTest("sourceGraphNodeId needs a CUDA driver >= 13.4")
+        if not legacy_catalog and ActivityKind.MEMCPY2 not in SOURCE_GRAPH_NODE_FIELD:
+            self.skipTest("MEMCPY2 source graph node ID requires the CUPTI 13.5.1 ABI")
 
         src = torch.randn(1024, 1024, device="cuda:0")
         dst = torch.empty(1024, 1024, device="cuda:1")
@@ -446,19 +480,25 @@ class TestCuspyNodeTimerCUDA(TestCase):
         torch.cuda.synchronize()
 
         g = torch.cuda.CUDAGraph(keep_graph=True)
-        with torch.cuda.graph(
-            g, enable_annotations=True, annotation_config={"key_by": "source"}
-        ):
-            with mark_kernels("p2pregion"):
-                body()
-        g.instantiate()
-
-        obs = NodeTimerObserver(
-            kinds=(ActivityKind.MEMCPY2,),
-            annotations=ObserverAnnotationSettings(
-                graph_annotation_resolver=default_graph_annotation_resolver
-            ),
+        catalog = (
+            _without_source_node_id(int(ActivityKind.MEMCPY2))
+            if legacy_catalog
+            else nullcontext()
         )
+        with catalog:
+            with torch.cuda.graph(
+                g, enable_annotations=True, annotation_config={"key_by": "source"}
+            ):
+                with mark_kernels("p2pregion"):
+                    body()
+            g.instantiate()
+            obs = NodeTimerObserver(
+                kinds=(ActivityKind.MEMCPY2,),
+                key_space="auto" if legacy_catalog else "source",
+                annotations=ObserverAnnotationSettings(
+                    graph_annotation_resolver=default_graph_annotation_resolver
+                ),
+            )
         if not obs.available:
             self.skipTest("Cuspy unavailable (v2 subscribe failed)")
 
@@ -472,17 +512,22 @@ class TestCuspyNodeTimerCUDA(TestCase):
             return obs.drain_annotated()
 
         try:
-            self.assertFalse(
-                obs._source_fields, "MEMCPY2 has no source field to select"
-            )
+            first_exec_alias = g._remapped_exec_id
             first = replay_and_drain()
-            g.instantiate()  # fresh exec id: the alias has to follow it
+            g.instantiate()
             second = replay_and_drain()
         finally:
             obs.close()
 
         if not any(first.values()):
             self.skipTest("driver emitted no MEMCPY2 records for the graphed copy")
+        if legacy_catalog:
+            self.assertIsNotNone(first_exec_alias)
+            self.assertIsNotNone(g._remapped_exec_id)
+            self.assertNotEqual(first_exec_alias, g._remapped_exec_id)
+        else:
+            self.assertIsNone(first_exec_alias)
+            self.assertIsNone(g._remapped_exec_id)
         self.assertGreater(len(first.get("p2pregion", [])), 0)
         self.assertGreater(len(second.get("p2pregion", [])), 0)
 
