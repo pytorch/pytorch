@@ -424,7 +424,11 @@ class SizeVarAllocator:
                 return False
             if not all(statically_known(poly.coeff_monomial(v) >= 0) for v in vs):
                 return False
-            top = sympy_subs(base, {v: var_ranges[v] - 1 for v in vs})
+            top = sympy.sympify(sympy_subs(base, {v: var_ranges[v] - 1 for v in vs}))
+            # Range ends can hold symbols with no known range (e.g. m_end in the CPP
+            # GEMM template); assume nothing about them.
+            if not top.free_symbols <= var_to_range.keys():
+                return False
             return statically_known(top < bound)
 
         def remove_zero_terms(base, divisor):
