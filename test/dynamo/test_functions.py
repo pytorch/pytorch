@@ -243,6 +243,7 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(counter.frame_count, frames)
         return compiled, counter
 
+    @torch._dynamo.config.patch(specialize_int=True)
     def test_shared_mro_owner_base_replacement(self):
         class Base:
             scale = 1
@@ -266,6 +267,24 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
         Right.__bases__ = (Other,)
         self.assertEqual(compiled(x, left, right), x + 8)
         self.assertEqual(counter.frame_count, 2)
+
+    def test_builtin_mro_in_metaclass_subclasscheck(self):
+        class Meta(type):
+            def __subclasscheck__(cls, sub):
+                return int in sub.mro()
+
+            def __instancecheck__(cls, value):
+                return cls.__subclasscheck__(type(value))
+
+        class Integer(metaclass=Meta):
+            pass
+
+        def fn(x):
+            return x + isinstance(42, Integer), issubclass(float, Integer)
+
+        x = torch.ones(1)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(x), fn(x))
 
     @parametrize("delete", [False, True])
     def test_reparented_descriptor_write(self, delete):
