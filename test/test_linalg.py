@@ -47,7 +47,7 @@ from torch.testing._internal.common_dtype import (
     all_types, all_types_and_complex_and, floating_and_complex_types, integral_types,
     floating_and_complex_types_and, floating_types_and, complex_types,
 )
-from torch.testing._internal.common_cuda import BF16X9_SUPPORTED, CDNA2OrLater, RDNA3OrLater, IS_SM90, SM80OrLater, SM90OrLater, tf32_enabled, tf32_on_and_off, \
+from torch.testing._internal.common_cuda import BF16X9_SUPPORTED, CDNA2OrLater, RDNA3OrLater, IS_SM90, PLATFORM_SUPPORTS_BF16, SM90OrLater, tf32_enabled, tf32_on_and_off, \
     _get_magma_version, _get_torch_cuda_version, TEST_MULTIGPU, PLATFORM_SUPPORTS_FP8, PLATFORM_SUPPORTS_MX_GEMM, blas_library_context, ROCM_VERSION, \
     PLATFORM_SUPPORTS_CUBLASLT_GROUPED_GEMM, gcn_arch_matches
 from torch.testing._internal.common_quantization import _group_quantize_tensor, _dynamically_quantize_per_channel, \
@@ -3592,18 +3592,19 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
                     torch.empty(shape, device=device), driver, msg)
 
     @onlyCUDA
+    @onlyCUDA
     @skipIfRocm
-    @skipCUDAIf(not torch.cuda.has_magma, "requires MAGMA")
+    @skipCUDAIfNoCusolver
     @setLinalgBackendsToDefaultFinally
-    def test_svd_driver_magma(self, device):
+    @dtypes(torch.float32, torch.complex64)
+    def test_svd_magma_backend(self, device, dtype):
+        # CUDA svd always runs cuSOLVER, so the MAGMA backend must not change the Vh layout or reject driver=
         torch.backends.cuda.preferred_linalg_library("magma")
-        msg = "keyword argument `driver=` is only supported on CUDA inputs with cuSOLVER backend"
-
-        for shape in ((2, 2), (0, 0), (2, 0), (0, 2), (0, 2, 2)):
-            A = torch.empty(shape, device=device)
-            for driver in ("gesvd", "gesvdj", "gesvda"):
-                self._assert_svd_driver_error(A, driver, msg)
-            self._assert_svd_driver_error(A, "invalid", "torch.linalg.svd: unknown svd driver")
+        for shape in ((3, 5, 4), (2, 40, 36)):
+            A = make_tensor(shape, device=device, dtype=dtype)
+            for driver in (None, "gesvd", "gesvdj"):
+                U, S, Vh = torch.linalg.svd(A, full_matrices=False, driver=driver)
+                self.assertEqual((U * S.unsqueeze(-2)) @ Vh, A, atol=1e-4, rtol=1e-4)
 
     @onlyNativeDeviceTypes
     @skipCPUIfNoLapack
@@ -6801,7 +6802,8 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
         SM75 = torch.cuda.is_available() and torch.cuda.get_device_capability() == (7, 5)
 
         if TEST_WITH_ROCM:
-            _test(17, k, n, use_transpose_a, use_transpose_b, True)
+            for m in (1, 8, 16, 17):
+                _test(m, k, n, use_transpose_a, use_transpose_b, True)
         else:
             if not use_transpose_a and use_transpose_b:
                 if SM80OrLater or SM70 or SM75:
@@ -6840,9 +6842,12 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
         def _gen_pair(m, k, n):
             return genf_int(m, k), genf_int(k, n)
 
-        self.assertRaisesRegex(RuntimeError,
-                               r"self.size\(0\) needs to be greater than 16, but got 16",
-                               lambda: torch._int_mm(*_gen_pair(16, 8, 32)))
+        if TEST_WITH_ROCM:
+            self.assertEqual(torch._int_mm(*_gen_pair(0, 8, 32)).shape, (0, 32))
+        else:
+            self.assertRaisesRegex(RuntimeError,
+                                   r"self.size\(0\) needs to be greater than 16, but got 16",
+                                   lambda: torch._int_mm(*_gen_pair(16, 8, 32)))
         self.assertRaisesRegex(RuntimeError,
                                r"self.size\(1\) needs to be greater than 0 and a multiple of 8, but got 7",
                                lambda: torch._int_mm(*_gen_pair(17, 7, 32)))
@@ -6876,14 +6881,14 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
     @parametrize("n", [48, 64])
     @decorateIf(
         unittest.skip('requires SM80 or later'),
-        lambda p: torch.device(p['device']).type == 'cuda' and (not SM80OrLater),
+        lambda p: torch.device(p['device']).type == 'cuda' and (not PLATFORM_SUPPORTS_BF16),
     )
     @decorateIf(
         unittest.skip('_convert_weight_to_int4pack_cuda is supported only for CDNA2 or later, or RDNA3 or later'),
         lambda p: TEST_WITH_ROCM and torch.device(p['device']).type == 'cuda' and (not (CDNA2OrLater() or RDNA3OrLater())),
     )
     def test__int4_mm(self, device, m, k, n):
-        if self.device_type == 'cuda' and not SM80OrLater:
+        if self.device_type == 'cuda' and not PLATFORM_SUPPORTS_BF16:
             self.skipTest("requires SM80 or later")
 
         if TEST_WITH_ROCM and self.device_type == 'cuda' and not (CDNA2OrLater() or RDNA3OrLater()):
@@ -6953,14 +6958,14 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
     @parametrize("n", [48, 64])
     @decorateIf(
         unittest.skip('requires SM80 or later'),
-        lambda p: torch.device(p['device']).type == 'cuda' and (not SM80OrLater),
+        lambda p: torch.device(p['device']).type == 'cuda' and (not PLATFORM_SUPPORTS_BF16),
     )
     @decorateIf(
         unittest.skip('_convert_weight_to_int4pack_cuda supported only for CDNA2 or later, or RDNA3 or later'),
         lambda p: TEST_WITH_ROCM and torch.device(p['device']).type == 'cuda' and (not (CDNA2OrLater() or RDNA3OrLater())),
     )
     def test_compile_int4_mm(self, device, m, k, n):
-        if self.device_type == 'cuda' and not SM80OrLater:
+        if self.device_type == 'cuda' and not PLATFORM_SUPPORTS_BF16:
             self.skipTest("requires SM80 or later")
 
         if TEST_WITH_ROCM and self.device_type == 'cuda' and not (CDNA2OrLater() or RDNA3OrLater()):
@@ -10212,6 +10217,83 @@ class TestLinalgCudaOnly(_TestLinalgMixin, TestCase):
             self.assertEqual(C.shape, (128, 96))
 
     @skipIfRocm
+    @dtypes(torch.bfloat16)
+    @parametrize("allow_splitk", [True, False])
+    @parametrize("wildcard", [False, True])
+    def test_cublaslt_cached_solution_respects_reduction_flags_tunableop(self, device, dtype, allow_splitk, wildcard):
+        if not torch.cuda.is_bf16_supported():
+            raise unittest.SkipTest("bfloat16 not supported on this CUDA device")
+
+        import subprocess
+        import sys
+        import tempfile
+        import textwrap
+
+        # Tuning under the default flags offers split-K solutions for this
+        # shape, including ones that reduce in bf16.
+        m, n, k = 64, 64, 8192
+        with tempfile.TemporaryDirectory() as results_dir:
+            script = textwrap.dedent(
+                f"""
+                import torch
+                torch.cuda.tunable.set_filename({os.path.join(results_dir, "results.csv")!r}, False)
+                torch.cuda.tunable.set_cublaslt_requested_algo_count(32)
+                torch.cuda.tunable.set_max_tuning_iterations(1)
+                torch.cuda.tunable.set_rotating_buffer_size(0)
+                torch.cuda.tunable.enable(True)
+                A = torch.randn({m}, {k}, device={device!r}, dtype={dtype})
+                B = torch.randn({k}, {n}, device={device!r}, dtype={dtype})
+                torch.mm(A, B)
+                """
+            )
+            env = dict(os.environ, PYTORCH_TUNABLEOP_VERBOSE="3", PYTORCH_TUNABLEOP_VERBOSE_FILENAME="out")
+            log = subprocess.run(
+                [sys.executable, "-c", script], capture_output=True, text=True, env=env,
+                cwd=os.path.dirname(__file__), check=True
+            ).stdout
+        (op_sig, params_sig), = parse_tunable_log(log)
+
+        def forbidden(name):
+            splitk, red = map(int, re.search(r"_splitk_(\d+)_red_(\d+)_", name).groups())
+            # Without reduced precision only red_2 (COMPUTE_TYPE) split-K is allowed, and
+            # without split-K no reduction scheme is.
+            return splitk > 1 and red not in ((0, 2) if allow_splitk else (0,))
+
+        # Candidates that failed to run during tuning would fall back on any build.
+        unsupported = set(re.findall(r"unsupported .* (Gemm_Cublaslt_\S+)", log))
+        names = sorted(n for n in set(re.findall(r"Gemm_Cublaslt_\S+", log)) - unsupported if forbidden(n))
+        if not names:
+            raise unittest.SkipTest(f"cuBLASLt offered no candidate that the flags forbid:\n{log}")
+        params_key = re.sub(r"\d+", "*", params_sig) if wildcard else params_sig
+
+        prev_bf16 = (
+            torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction,
+            torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction_split_k,
+        )
+        with self._tunableop_ctx(), blas_library_context("cublaslt"):
+            torch.cuda.tunable.tuning_enable(False)
+            try:
+                torch.cuda.tunable.wildcard_fallback_enable(wildcard)
+                with open(torch.cuda.tunable.get_filename(), "w") as file:
+                    file.writelines(f"Validator,{key},{value}\n" for key, value in torch.cuda.tunable.get_validators())
+                    file.write(f"{op_sig},{params_key},{names[0]},0.1\n")
+                self.assertTrue(torch.cuda.tunable.read_file())
+
+                A = torch.randn(m, k, device=device, dtype=dtype)
+                B = torch.randn(k, n, device=device, dtype=dtype)
+                torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = (False, allow_splitk)
+                # The forbidden solution must be rejected in favor of the untuned path.
+                warning = f"TunableOp: the cuBLASLt solution {re.escape(names[0])} uses a reduction scheme"
+                with self.assertWarnsOnceRegex(UserWarning, warning):
+                    out = torch.mm(A, B)
+                torch.cuda.tunable.enable(False)
+                ref = torch.mm(A, B)
+            finally:
+                torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = prev_bf16
+                torch.cuda.tunable.wildcard_fallback_enable(False)
+        self.assertEqual(out, ref, atol=0, rtol=0, msg=names[0])
+
+    @skipIfRocm
     @dtypes(torch.half)
     def test_cuda_graph_capture_skips_first_tuning_tunableop(self, device, dtype):
         with self._tunableop_ctx():
@@ -11503,6 +11585,99 @@ class TestLinalgCudaOnly(_TestLinalgMixin, TestCase):
             with self.assertRaisesRegex(RuntimeError, r"positive"):
                 torch.cuda.tunable.set_numerical_check_tolerances(True, -1e-5, -1e5)
 
+    @dtypes(torch.float16)
+    def test_reuse_pass_flags_python_binding_tunableop(self, device, dtype):
+        # The nearest-match and record-borrowed helpers are private and driven
+        # from Inductor, so this is the only coverage the bindings get. Both
+        # must default to off: an ordinary run never borrows a neighbour's
+        # solution, and never writes results outside a tuning pass.
+        with self._tunableop_ctx():
+            self.assertFalse(torch.cuda.tunable._nearest_match_is_enabled())
+            self.assertFalse(torch.cuda.tunable._record_borrowed_is_enabled())
+
+            # Both are process-global, so a failure between enabling and
+            # disabling them would leave them on for every later test in this
+            # process. The restore has to survive a failed assertion.
+            try:
+                torch.cuda.tunable._nearest_match_enable(True)
+                torch.cuda.tunable._record_borrowed_enable(True)
+                self.assertTrue(torch.cuda.tunable._nearest_match_is_enabled())
+                self.assertTrue(torch.cuda.tunable._record_borrowed_is_enabled())
+            finally:
+                torch.cuda.tunable._nearest_match_enable(False)
+                torch.cuda.tunable._record_borrowed_enable(False)
+
+            self.assertFalse(torch.cuda.tunable._nearest_match_is_enabled())
+            self.assertFalse(torch.cuda.tunable._record_borrowed_is_enabled())
+
+            with self.assertRaisesRegex(RuntimeError, r"bool"):
+                torch.cuda.tunable._nearest_match_enable("yes")
+            with self.assertRaisesRegex(RuntimeError, r"bool"):
+                torch.cuda.tunable._record_borrowed_enable("yes")
+
+    @dtypes(torch.float16)
+    def test_reuse_pass_kill_switch_tunableop(self, device, dtype):
+        # Setting either var to 0 forces borrowing off for the process. Both are
+        # read into a function-local static, so a fresh process is the only way
+        # to exercise them.
+        #
+        # Covers the query accessors. The same kill switch inside LookupNearest
+        # and RecordBorrowed is covered by the EnvKillSwitch case in
+        # cuda_tunable_nearest_test.cpp, which needs no Python binding.
+        import os
+        import subprocess
+        import sys
+
+        script = (
+            "import torch\n"
+            "torch.cuda.tunable._nearest_match_enable(True)\n"
+            "torch.cuda.tunable._record_borrowed_enable(True)\n"
+            "print(torch.cuda.tunable._nearest_match_is_enabled(),\n"
+            "      torch.cuda.tunable._record_borrowed_is_enabled())\n"
+        )
+
+        def run(env_overrides):
+            env = os.environ.copy()
+            # Clear both first: inheriting one already set in the ambient
+            # environment would silently invalidate the control case below.
+            env.pop("PYTORCH_TUNABLEOP_NEAREST_MATCH_ENABLED", None)
+            env.pop("PYTORCH_TUNABLEOP_RECORD_BORROWED_ENABLED", None)
+            env.update(env_overrides)
+            out = subprocess.run(
+                [sys.executable, "-c", script],
+                capture_output=True,
+                text=True,
+                env=env,
+                cwd=os.path.dirname(__file__),
+                check=True,
+            ).stdout.split()
+            return out[-2], out[-1]
+
+        # Control: without the env vars the enable calls take effect, so a
+        # False below is the kill switch and not some unrelated failure.
+        self.assertEqual(run({}), ("True", "True"))
+        self.assertEqual(
+            run({"PYTORCH_TUNABLEOP_NEAREST_MATCH_ENABLED": "0"}), ("False", "True")
+        )
+        self.assertEqual(
+            run({"PYTORCH_TUNABLEOP_RECORD_BORROWED_ENABLED": "0"}), ("True", "False")
+        )
+        # Only "0" vetoes. 1 means "leave it to the pass", which is what the
+        # script then enables, and an unparsable value warns and does the same.
+        self.assertEqual(
+            run({"PYTORCH_TUNABLEOP_NEAREST_MATCH_ENABLED": "1"}), ("True", "True")
+        )
+        self.assertEqual(
+            run({"PYTORCH_TUNABLEOP_NEAREST_MATCH_ENABLED": "no"}), ("True", "True")
+        )
+
+    def test_is_managed_tunableop(self, device):
+        # Smoke test of the is_managed() binding. Only C++ serving code turns
+        # managed mode on, so this process keeps the process-wide switch.
+        self.assertFalse(torch.cuda.tunable.is_managed())
+        with self._tunableop_ctx():
+            self.assertTrue(torch.cuda.tunable.is_enabled())
+
     @dtypes(torch.float16, torch.float32)
     def test_numerical_check_accuracy_tunableop(self, device, dtype):
         shapes = [(127, 193, 61), (251, 317, 73), (89, 149, 41)]
@@ -12713,6 +12888,65 @@ scipy_lobpcg  | {eq_err_scipy:10.2e}  | {eq_err_general_scipy:10.2e}  | {iters2:
         torch._int_mm(a_int8, b_int8, out=c_int32_result)
         self.assertEqual(c_int32_result.float(), torch.mm(a_float, b_float))
 
+    _int_mm_tiled_shapes = ((33, 1024, 256), (64, 257, 65))
+
+    @parametrize(
+        "shape",
+        [(m, 33, 7) for m in range(1, 10)]
+        + [(37, 257, 65), (9, 32, 7), *_int_mm_tiled_shapes],
+    )
+    @parametrize("broadcast_a", [False, True])
+    def test__int_mm_cpu_signed_unit_k_stride(self, device, shape, broadcast_a):
+        if shape in self._int_mm_tiled_shapes:
+            # Keep the tiling threshold independent of the CI host's thread count.
+            self.addCleanup(torch.set_num_threads, torch.get_num_threads())
+            torch.set_num_threads(1)
+
+        m, k, n = shape
+        values = torch.tensor([-128, 127, -1, 0, 1], dtype=torch.int8, device=device)
+        rows = 1 if broadcast_a else m
+        a_storage = torch.full((rows, k + 2), 127, dtype=torch.int8, device=device)
+        w_storage = torch.full((n, k + 2), 127, dtype=torch.int8, device=device)
+        a = a_storage[:, 1 : k + 1]
+        w = w_storage[:, 1 : k + 1]
+        a.copy_(values[torch.arange(rows * k, device=device).reshape(rows, k) % 5])
+        w.copy_(values[torch.arange(n * k, device=device).reshape(n, k) % 5])
+        # Two maximal positive products exceed the range of a signed int16.
+        a[:, :2] = -128
+        w[:, :2] = -128
+        a = a.expand(m, k)
+        b = w.t()
+        expected = (a.to(torch.int64)[:, :, None] * b.to(torch.int64)).sum(dim=1)
+        expected = expected.to(torch.int32)
+
+        # Exercise the fallback even on hosts that would select oneDNN.
+        with torch.backends.mkldnn.flags(enabled=False):
+            self.assertEqual(torch._int_mm(a, b), expected)
+            sentinel = -123456789
+            out_storage = torch.full(
+                (m * n + 2,), sentinel, dtype=torch.int32, device=device
+            )
+            out = out_storage[1:-1].view(m, n)
+            self.assertIs(torch._int_mm(a, b, out=out), out)
+            self.assertEqual(out, expected)
+            self.assertEqual(out_storage[0].item(), sentinel)
+            self.assertEqual(out_storage[-1].item(), sentinel)
+
+    @parametrize("m", [1, 5])
+    def test__int_mm_cpu_large_k_signed_unit_stride(self, device, m):
+        if torch.backends.cpu.get_cpu_capability() not in ("AVX2", "AVX512"):
+            self.skipTest("requires the AVX2 int_mm fallback")
+        k = 131073
+        a = torch.full((m, k), -128, dtype=torch.int8, device=device)
+        w = torch.full((2, k), -128, dtype=torch.int8, device=device)
+        # The scalar tail crosses the signed boundary in opposite directions.
+        # The first output wraps and the second returns to the S32 range.
+        w[1, -1] = 127
+        w[0, -2] = -127
+        reference = (a.to(torch.int64)[:, None, :] * w.to(torch.int64)).sum(-1)
+        with torch.backends.mkldnn.flags(enabled=False):
+            self.assertEqual(torch._int_mm(a, w.t()), reference.to(torch.int32))
+
     @parametrize("k", [16, 32])
     @parametrize("n", [16, 32])
     @parametrize("x_dtype", [torch.int8, torch.uint8])
@@ -12966,7 +13200,7 @@ class TestGroupedMM(TestCase):
                 self.assertEqual(b.grad[b_idx], b_ref.grad, **grad_tol)
             start = end
 
-    @skipCUDAIf(not SM80OrLater, "Grouped gemm supported only on SM80 or greater")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "Grouped gemm supported only on SM80 or greater")
     @parametrize("strided", [False, True])
     @parametrize("a_row_major", [False, True])
     @parametrize("b_row_major", [False, True])
@@ -13069,7 +13303,7 @@ class TestGroupedMM(TestCase):
             configs.add(f"{a_layout}{b_layout} {m}x{n}x{k} {int(waves_m) * int(waves_n)}w {wm}x{wn}x{wk} {pads}{c1}")
         self.assertEqual(configs, _GROUPED_MM_CK_TILE_CONFIGS[key])
 
-    @skipCUDAIf(not SM80OrLater, "Grouped gemm supported only on SM80 or greater")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "Grouped gemm supported only on SM80 or greater")
     @parametrize("a_shape,b_shape,offsets,a_row_major,b_row_major", [
         subtest(((25, 8192), (1, 1024, 8192), [25], True, False), name="rows_bn128"),
         subtest(((2, 49, 8192), (1024, 8192), [257, 1024], False, True), name="cols_bn256"),
@@ -13085,7 +13319,7 @@ class TestGroupedMM(TestCase):
         self.grouped_mm_helper(a, b, offs)
 
     @onlyOn(["cuda", "mps", "xpu"])
-    @skipCUDAIf(not SM80OrLater, "Grouped gemm supported only on SM80 or greater")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "Grouped gemm supported only on SM80 or greater")
     @dtypes(torch.bfloat16)
     def test_grouped_mm_large_stride_fallback(self, device, dtype):
         # Forces MPS's oversized-stride guard and jagged-column transposed fallback.
@@ -13095,7 +13329,7 @@ class TestGroupedMM(TestCase):
         offs = torch.tensor([17], device=device, dtype=torch.int32)
         self.grouped_mm_helper(a, b, offs, backward=False)
 
-    @skipCUDAIf(not SM80OrLater, "Grouped gemm supported only on SM80 or greater")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "Grouped gemm supported only on SM80 or greater")
     def test_grouped_mm_mismatched_dtypes(self, device):
         a = torch.ones(8, 16, device=device, dtype=torch.float16)
         b = torch.ones(4, 16, 16, device=device, dtype=torch.bfloat16)
@@ -13103,7 +13337,7 @@ class TestGroupedMM(TestCase):
         with self.assertRaisesRegex(RuntimeError, "same dtype"):
             F.grouped_mm(a, b, offs=offs)
 
-    @skipCUDAIf(not SM80OrLater, "Grouped gemm supported only on SM80 or greater")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "Grouped gemm supported only on SM80 or greater")
     @parametrize("a_shape,b_shape,offsets", [
         subtest(((16, 256), (32, 256), [0, 128, 128, 256]), name="2d_2d_zero_size"),
         subtest(((64, 64), (4, 32, 64), [16, 32, 48, 64]), name="2d_3d"),
@@ -13147,7 +13381,7 @@ class TestGroupedMM(TestCase):
         with mode, self.assertRaisesRegex(RuntimeError, "Expected out tensor to have dtype"):
             out_op(*fake_args, out=fake_wrong_out)
 
-    @skipCUDAIf(not SM80OrLater, "Grouped gemm supported only on SM80 or greater")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "Grouped gemm supported only on SM80 or greater")
     def test_grouped_mm_out_unaligned_width(self, device):
         a = self._make_grouped_mm_matrix((2, 8, 32), True, device, torch.float32)
         b = self._make_grouped_mm_matrix((2, 17, 32), True, device, torch.float32).transpose(-2, -1)
@@ -13195,7 +13429,7 @@ class TestGroupedMM(TestCase):
 
         self.assertEqual(torch.func.functionalize(resized)(a, b).stride(), resized(a, b).stride())
 
-    @skipCUDAIf(not SM80OrLater, "Grouped gemm supported only on SM80 or greater")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "Grouped gemm supported only on SM80 or greater")
     @parametrize("rows,cols", [(0, 16), (8, 0)])
     def test_grouped_mm_empty_result_strides(self, device, rows, cols):
         a = self._make_grouped_mm_matrix((2, rows, 32), True, device, torch.float32)
@@ -13207,7 +13441,7 @@ class TestGroupedMM(TestCase):
 
     @onlyCUDA
     @skipIfRocm(msg="ROCm builds do not pad the functional result")
-    @skipCUDAIf(not SM80OrLater, "Grouped gemm supported only on SM80 or greater")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "Grouped gemm supported only on SM80 or greater")
     @dtypes(torch.bfloat16, torch.float32, torch.float16)
     def test_grouped_mm_out_writes_in_place(self, device, dtype):
         # With default settings, fp16 runs the fused cuBLASLt kernel where it is built and supported, bf16 runs the
@@ -13247,7 +13481,7 @@ class TestGroupedMM(TestCase):
             else:
                 self.assertEqual(full_copies, [])
 
-    @skipCUDAIf(not SM80OrLater, "Grouped gemm supported only on SM80 or greater")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "Grouped gemm supported only on SM80 or greater")
     def test_grouped_mm_out_internal_overlap(self, device):
         a = self._make_grouped_mm_matrix((8, 32), True, device, torch.float32)
         b = self._make_grouped_mm_matrix((8, 32), True, device, torch.float32).transpose(-2, -1)
@@ -13261,7 +13495,7 @@ class TestGroupedMM(TestCase):
         check_out_variant(torch.ops.aten._grouped_mm.default, torch.ops.aten._grouped_mm.out)
 
     @onlyOn(["cuda", "mps", "xpu"])
-    @skipCUDAIf(not SM80OrLater, "Grouped gemm supported only on SM80 or greater")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "Grouped gemm supported only on SM80 or greater")
     @serialTest()
     @largeTensorTest("6GB")
     @largeMPSBufferTest((2**31 + 64) * torch.bfloat16.itemsize)
@@ -13281,6 +13515,14 @@ class TestGroupedMM(TestCase):
         b = storage.as_strided((2, 8, 8), (2 * stride, 8, 1))
         offs = torch.tensor([1, 2], device=device, dtype=torch.int32)
         self.grouped_mm_helper(a, b, offs, backward=False)
+
+    def test__int8_mm_large_m(self, device):
+        a = torch.randint(-8, 8, (2048, 2048), dtype=torch.float32, device=device)
+        b_int8pack = torch.randint(-128, 128, (2048, 2048), dtype=torch.int8, device=device)
+        b_scales = torch.randint(1, 4, (2048,), dtype=torch.float32, device=device)
+        ref = torch.mm(a.cpu(), b_int8pack.cpu().float().t()) * b_scales.cpu()
+        for _ in range(20):
+            self.assertEqual(torch._weight_int8pack_mm(a, b_int8pack, b_scales), ref)
 
 instantiate_device_type_tests(TestLinalgDevice, globals())
 instantiate_device_type_tests(TestLinalgSVD, globals(), allow_mps=True)

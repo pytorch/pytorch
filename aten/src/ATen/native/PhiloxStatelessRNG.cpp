@@ -80,21 +80,7 @@ void philox_distribution_kernel(
     const char* op_name,
     Tensor& self, const Tensor& key,
     const sample_func_t& sample_func, const param_func_t& param_func) {
-  TORCH_CHECK(key.scalar_type() == kUInt64,
-      op_name, ": key must have dtype uint64, got ",
-      key.scalar_type());
-  TORCH_CHECK(key.dim() >= 1 && key.size(-1) == 2,
-      op_name, ": key must have shape (2,) or (*batch, 2), got shape ",
-      key.sizes());
-  if (key.dim() > 1) {
-    TORCH_CHECK(key.dim() == self.dim() + 1,
-        op_name, ": batched key must have ndim == output ndim + 1, "
-        "got key shape ", key.sizes(), " with output shape ", self.sizes());
-    auto key_batch = key.sizes().slice(0, self.dim());
-    TORCH_CHECK(is_expandable_to(key_batch, self.sizes()),
-        op_name, ": key batch shape ", key_batch,
-        " is not broadcastable with output shape ", self.sizes());
-  }
+  philox_check_gen_args(op_name, self, key);
 
   if (self.numel() == 0) {
     return;
@@ -128,7 +114,7 @@ void philox_distribution_kernel(
   }
 
   // Generate values; each chunk is one Philox call producing epc elements.
-  auto output = self.contiguous();
+  Tensor output = self.is_contiguous() ? self : at::empty(self.sizes(), self.options());
   scalar_t* out_ptr = output.mutable_data_ptr<scalar_t>();
   const uint64_t* keys_ptr = key_flat.const_data_ptr<uint64_t>();
   constexpr int epc = elems_per_call<scalar_t>;
@@ -221,18 +207,23 @@ Tensor _philox_key_fold_in_cpu(const Tensor& key, int64_t data) {
 }
 
 Tensor _philox_key_fold_in_tensor_cpu(const Tensor& key, const Tensor& data) {
-  TORCH_CHECK(data.scalar_type() == kUInt64,
-      "_philox_key_fold_in: data must have dtype uint64, got ",
+  TORCH_CHECK(data.scalar_type() == kUInt64 || data.scalar_type() == kLong,
+      "_philox_key_fold_in: data must have dtype uint64 or int64, got ",
       data.scalar_type());
   // TODO: Relax this and allow for arbitrary data shape that broadcasts with
   // batched keys?
   TORCH_CHECK(data.numel() == 1,
       "_philox_key_fold_in: data must be a single value, got ",
       data.numel(), " elements");
-  return philox_key_fold_in_impl(key, data.const_data_ptr<uint64_t>()[0]);
+  // Read int64 as uint64, matching the int overload's remap of negative values.
+  auto* data_ptr = static_cast<const uint64_t*>(data.const_data_ptr());
+  return philox_key_fold_in_impl(key, data_ptr[0]);
 }
 
 Tensor& _philox_uniform_cpu_(Tensor& self, const Tensor& key, double low, double high) {
+  TORCH_CHECK(self.is_floating_point(),
+      "_philox_uniform_: self must be a floating point tensor, got ",
+      self.scalar_type());
   AT_DISPATCH_FLOATING_TYPES_AND2(
       kHalf, kBFloat16, self.scalar_type(), "_philox_uniform_", [&] {
     auto sample_func = [](uint64_t seed, uint64_t offset) {
@@ -266,14 +257,14 @@ Tensor& _philox_uniform_tensor_cpu_(
       self.scalar_type());
   auto lo = philox_prepare_bound("_philox_uniform_", "low", low, self, self.scalar_type());
   auto hi = philox_prepare_bound("_philox_uniform_", "high", high, self, self.scalar_type());
+  // Sample with the default [0, 1) bounds, then rescale in a second pass.
+  _philox_uniform_cpu_(self, key, 0.0, 1.0);
   auto iter = TensorIteratorConfig()
       .add_output(self)
       .add_const_input(self)
       .add_const_input(lo)
       .add_const_input(hi)
       .build();
-  // Sample with the default [0, 1) bounds, then rescale in a second pass.
-  _philox_uniform_cpu_(self, key, 0.0, 1.0);
   AT_DISPATCH_FLOATING_TYPES_AND2(
       kHalf, kBFloat16, self.scalar_type(), "_philox_uniform_", [&] {
     cpu_kernel(iter, [](scalar_t x, scalar_t lo, scalar_t hi) -> scalar_t {
@@ -284,6 +275,9 @@ Tensor& _philox_uniform_tensor_cpu_(
 }
 
 Tensor& _philox_normal_cpu_(Tensor& self, const Tensor& key, double mean, double stddev) {
+  TORCH_CHECK(self.is_floating_point(),
+      "_philox_normal_: self must be a floating point tensor, got ",
+      self.scalar_type());
   AT_DISPATCH_FLOATING_TYPES_AND2(
       kHalf, kBFloat16, self.scalar_type(), "_philox_normal_", [&] {
     using compute_t = std::conditional_t<std::is_same_v<scalar_t, double>, double, float>;
@@ -318,6 +312,7 @@ Tensor& _philox_normal_tensor_cpu_(
     constexpr auto compute_dtype = c10::CppTypeToScalarType<compute_t>::value;
     auto mu = philox_prepare_bound("_philox_normal_", "mean", mean, self, compute_dtype);
     auto sigma = philox_prepare_bound("_philox_normal_", "std", std, self, compute_dtype);
+    philox_check_gen_args("_philox_normal_", self, key);
     // Sample in compute_t so that half and bfloat16 samples aren't rounded
     // before scaling, then rescale in a second pass.
     Tensor z = self.scalar_type() == compute_dtype
