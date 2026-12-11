@@ -154,15 +154,15 @@ autograd_function_apply_13_in_2_out_no_save,instruction_count,30880,0.1
 
 
 
-runtime_overhead_inductor,instruction_count,141600,0.1
+runtime_overhead_inductor,instruction_count,154500,0.1
 
 
 
-runtime_overhead_inductor_inference_mode,instruction_count,154700,0.1
+runtime_overhead_inductor_inference_mode,instruction_count,164200,0.1
 
 
 
-runtime_overhead_inductor_requires_grad,instruction_count,165600,0.1
+runtime_overhead_inductor_requires_grad,instruction_count,181300,0.1
 
 
 
@@ -170,15 +170,15 @@ runtime_overhead_inductor_requires_grad_backward,instruction_count,107500,0.1
 
 
 
-runtime_overhead_inductor_dynamic,instruction_count,138100,0.1
+runtime_overhead_inductor_dynamic,instruction_count,149400,0.1
 
 
 
-runtime_overhead_inductor_inference_mode_dynamic,instruction_count,151600,0.1
+runtime_overhead_inductor_inference_mode_dynamic,instruction_count,160700,0.1
 
 
 
-runtime_overhead_inductor_requires_grad_dynamic,instruction_count,163300,0.1
+runtime_overhead_inductor_requires_grad_dynamic,instruction_count,179700,0.1
 
 
 
