@@ -677,9 +677,12 @@ class ScanForwardIntermediatesHandlingPolicy(enum.Enum):
     These intermediates fall into 4 categories and we want to have different policies for handling them by
     modifying the graph:
 
-    CLONE: we clone the intermediate when it is a carried input (i.e. init). In this case, this carry will be
-        replaced with new values at each forward step so we need to clone the carry as part of return (i.e. ys)
-        so as to remove the aliasing and that each step's intermediate will be stacked together and saved in backward.
+    CLONE: we clone the intermediate. This happens when the intermediate is a carried input (i.e. init): this
+        carry will be replaced with new values at each forward step so we need to clone the carry as part of
+        return (i.e. ys) so as to remove the aliasing and that each step's intermediate will be stacked together
+        and saved in backward. It also happens when the intermediate is a forward output or shares storage with
+        one, e.g. tanh saves its output for backward and that output is also the scan carry: the saved
+        intermediate must not alias the forward output.
 
     REMOVE_XS: we remove the intermediate from output when it is part of xs. Since xs is read-only, in this case,
         we can directly save them for backward to use.
@@ -813,7 +816,21 @@ class ScanAutogradImpl:
             set(xs_phs),
             set(additional_inputs_phs),
         )
-        fw_output_node_set = set(fw_outputs)
+        from torch.multiprocessing.reductions import StorageWeakRef
+
+        def _node_storage(node: Any) -> StorageWeakRef | None:
+            if not isinstance(node, torch.fx.Node):
+                return None
+            val = node.meta.get("val", None) if hasattr(node, "meta") else None
+            if isinstance(val, torch.Tensor) and val.layout == torch.strided:
+                return StorageWeakRef(val._typed_storage())
+            return None
+
+        # A saved intermediate must not alias any forward output, no matter
+        # whether it is the exact output node or a view of one.
+        fw_output_storages = {
+            storage for out in fw_outputs if (storage := _node_storage(out)) is not None
+        }
 
         if len(self.forward_intermediates_handling_policies) != 0:
             raise AssertionError(
@@ -841,17 +858,23 @@ class ScanAutogradImpl:
                     ScanForwardIntermediatesHandlingPolicy.REMOVE_ADDITIONAL_INPUTS
                 )
                 intermediate_idx_to_ph_idx[i] = ph_idx[out]
-            elif out in fw_output_node_set:
-                # The forward output is also saved for backward (e.g. the
-                # carry is the output of tanh).  scan_op requires its outputs
-                # and saved intermediates to be alias free, so save a copy.
-                self.forward_intermediates_handling_policies.append(
-                    ScanForwardIntermediatesHandlingPolicy.CLONE
-                )
             else:
-                self.forward_intermediates_handling_policies.append(
-                    ScanForwardIntermediatesHandlingPolicy.KEEP
-                )
+                storage = _node_storage(out)
+                if storage is not None and storage in fw_output_storages:
+                    # The intermediate is a forward output or shares storage
+                    # with one (e.g. the carry is the output of tanh, which
+                    # saves it for backward, or a ys value is also needed by
+                    # the backward).  scan_op requires its outputs and saved
+                    # intermediates to be alias free, so save a copy.  This
+                    # copies the data twice when out is a ys value, but
+                    # correctness needs the clone.
+                    self.forward_intermediates_handling_policies.append(
+                        ScanForwardIntermediatesHandlingPolicy.CLONE
+                    )
+                else:
+                    self.forward_intermediates_handling_policies.append(
+                        ScanForwardIntermediatesHandlingPolicy.KEEP
+                    )
 
         new_output_node = []
         real_graph_inputs = (

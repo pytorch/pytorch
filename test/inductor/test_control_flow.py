@@ -2272,17 +2272,18 @@ class ScanTests(TestCase):
         model2_out = model2(scan, *cloned_inputs)
         self.assertEqual(model1_out, model2_out)
 
+    @parametrize("device", ["cpu"] + ([GPU_TYPE] if HAS_GPU else []))
     @parametrize("dynamic", [True, False])
-    def test_scan_carry_saved_for_backward(self, dynamic):
+    def test_scan_carry_saved_for_backward(self, device, dynamic):
         # https://github.com/pytorch/pytorch/issues/195977
         # tanh's backward saves its output, which is also the carry emitted by
         # the scan.  The saved intermediate must not alias the forward output.
-        init = torch.randn(2, 4, dtype=torch.float64)
-        xs = torch.randn(5, 2, 4, dtype=torch.float64)
+        init = torch.randn(2, 4, dtype=torch.float64).to(device)
+        xs = torch.randn(5, 2, 4, dtype=torch.float64).to(device)
         self._run_test(
             model=ScanModels.TanhCarrySavedForBackward(),
             inputs=(init, xs),
-            device="cpu",
+            device=device,
             dynamic=dynamic,
             autograd=True,
         )
