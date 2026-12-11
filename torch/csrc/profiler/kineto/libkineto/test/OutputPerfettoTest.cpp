@@ -1768,6 +1768,198 @@ TEST(OutputPerfettoTest, OverheadTracksAreGroupedAndMerged) {
   EXPECT_EQ(endCount, 2);
 }
 
+namespace {
+
+void checkCounterIntervals(libkineto::ActivityType activityType) {
+  // A counter value is only valid over its own interval. The producer reports
+  // each interval's real [start, end]; the logger emits the value at the
+  // interval start (spec value_direction = FORWARDS_LOOKING, so it holds
+  // forward over the interval) and folds a closing zero in at each interval
+  // end. Where the next interval starts, the real value overwrites that zero
+  // (contiguous -> no spurious drop); where nothing is profiled (a gap, or
+  // after the last interval) the zero survives so the counter reads 0. Drives
+  // two contiguous intervals, then a gap, then one more, and checks the wire.
+  const auto traceFile = createTempTraceFile(
+      "PerfettoTraceLoggerTest.fwd_counter.", /*suffix=*/"");
+  const std::string& outputPath = traceFile.path();
+
+  PerfettoTraceLogger logger(/*packet_compression_enabled=*/false);
+  ASSERT_TRUE(logger.initializeOutputStream(outputPath));
+
+  struct Sample {
+    int64_t start;
+    int64_t end;
+    double value;
+  };
+  // A [1000,1010) and B [1010,1020) are contiguous; then a GAP [1020,1040);
+  // then C [1040,1050).
+  const std::vector<Sample> samples = {
+      {1000, 1010, 10.0}, {1010, 1020, 20.0}, {1040, 1050, 30.0}};
+  for (const auto& s : samples) {
+    libkineto::GenericTraceActivity counter;
+    counter.startTime = s.start;
+    counter.endTime = s.end;
+    counter.activityType = activityType;
+    counter.activityName = "test_counter";
+    counter.device = 1;
+    counter.addCounterValue("gpu_util", s.value);
+    logger.handleActivity(counter);
+  }
+  logger.finalizeTrace();
+
+  // First pass: resolve the descriptor iid + counter_id for "gpu_util" and
+  // confirm the spec is forward-looking.
+  uint64_t descriptorIid = 0;
+  uint32_t counterId = 0;
+  bool forwardLooking = false;
+  forEachTracePacket(outputPath, [&](const protozero::ConstBytes& pktBytes) {
+    perfetto::protos::pbzero::TracePacket_Decoder pkt(
+        pktBytes.data, pktBytes.size);
+    if (!pkt.has_interned_data()) {
+      return;
+    }
+    perfetto::protos::pbzero::InternedData_Decoder interned(
+        pkt.interned_data());
+    for (auto it = interned.gpu_counter_descriptors(); it; ++it) {
+      perfetto::protos::pbzero::InternedGpuCounterDescriptor_Decoder desc(*it);
+      if (!desc.has_gpu_id() || desc.gpu_id() != 1 ||
+          !desc.has_counter_descriptor()) {
+        continue;
+      }
+      perfetto::protos::pbzero::GpuCounterDescriptor_Decoder cd(
+          desc.counter_descriptor());
+      for (auto specIt = cd.specs(); specIt; ++specIt) {
+        perfetto::protos::pbzero::GpuCounterDescriptor_GpuCounterSpec_Decoder
+            spec(*specIt);
+        if (spec.has_name() && spec.name().ToStdString() == "gpu_util") {
+          descriptorIid = desc.iid();
+          counterId = spec.counter_id();
+          forwardLooking = spec.value_direction() ==
+              perfetto::protos::pbzero::GpuCounterDescriptor_GpuCounterSpec::
+                  VALUE_DIRECTION_FORWARDS_LOOKING;
+        }
+      }
+    }
+  });
+  ASSERT_NE(descriptorIid, 0u);
+  ASSERT_NE(counterId, 0u);
+  EXPECT_TRUE(forwardLooking)
+      << "counter spec must set value_direction=FORWARDS_LOOKING";
+
+  // Second pass: collect (timestamp, value) for our counter in file order.
+  std::vector<std::pair<uint64_t, double>> emitted;
+  forEachTracePacket(outputPath, [&](const protozero::ConstBytes& pktBytes) {
+    perfetto::protos::pbzero::TracePacket_Decoder pkt(
+        pktBytes.data, pktBytes.size);
+    if (!pkt.has_gpu_counter_event()) {
+      return;
+    }
+    perfetto::protos::pbzero::GpuCounterEvent_Decoder event(
+        pkt.gpu_counter_event());
+    if (!event.has_counter_descriptor_iid() ||
+        event.counter_descriptor_iid() != descriptorIid) {
+      return;
+    }
+    for (auto it = event.counters(); it; ++it) {
+      perfetto::protos::pbzero::GpuCounterEvent_GpuCounter_Decoder c(*it);
+      if (c.has_counter_id() && c.counter_id() == counterId &&
+          c.has_double_value()) {
+        emitted.emplace_back(pkt.timestamp(), c.double_value());
+      }
+    }
+  });
+
+  // Each activity emits its value at the interval start and a closing zero at
+  // the interval end as separate packets. Where one interval's end shares a
+  // timestamp with the next interval's start (A's zero at 1010, B's value at
+  // 1010), both packets survive -- they are not merged. Order is A.value,
+  // A.zero, B.value, B.zero, C.value, C.zero.
+  const std::vector<std::pair<uint64_t, double>> expected = {
+      {1000u, 10.0},
+      {1010u, 0.0},
+      {1010u, 20.0},
+      {1020u, 0.0},
+      {1040u, 30.0},
+      {1050u, 0.0}};
+  EXPECT_EQ(emitted, expected);
+}
+
+} // namespace
+
+TEST(
+    OutputPerfettoTest,
+    HardwareCounterValuesCoverTheirIntervalAndZeroWhenNotProfiled) {
+  checkCounterIntervals(libkineto::ActivityType::HARDWARE_COUNTERS);
+}
+
+TEST(OutputPerfettoTest, SubdeviceCounterEmitsRootGpuIdAndDomainId) {
+  const auto traceFile = createTempTraceFile(
+      "PerfettoTraceLoggerTest.subdevice_counter.", /*suffix=*/"");
+  const std::string& outputPath = traceFile.path();
+
+  constexpr int64_t kGpu = 2;
+  constexpr int64_t kSubdevice = 900002;
+
+  {
+    PerfettoTraceLogger logger(/*packet_compression_enabled=*/false);
+    ASSERT_TRUE(logger.initializeOutputStream(outputPath));
+    logger.handleTraceStart(
+        {},
+        R"({"id": 2, "name": "ACCEL_A", "vendor": "ExampleVendor"},)"
+        R"({"id": 900002, "parentId": 2, "name": "PE 0"})");
+
+    libkineto::GenericTraceActivity rootCounter;
+    rootCounter.startTime = 1000;
+    rootCounter.endTime = 1100;
+    rootCounter.activityType = libkineto::ActivityType::HARDWARE_COUNTERS;
+    rootCounter.activityName = "root_counters";
+    rootCounter.device = kGpu;
+    rootCounter.addCounterValue("hbm_bw", 42.0);
+    logger.handleActivity(rootCounter);
+
+    libkineto::GenericTraceActivity subCounter;
+    subCounter.startTime = 1000;
+    subCounter.endTime = 1100;
+    subCounter.activityType = libkineto::ActivityType::HARDWARE_COUNTERS;
+    subCounter.activityName = "pe_counters";
+    subCounter.device = kSubdevice;
+    subCounter.addCounterValue("pe_util", 0.75);
+    logger.handleActivity(subCounter);
+
+    logger.finalizeTrace();
+  }
+
+  std::optional<uint64_t> rootDescIid;
+  std::optional<uint64_t> subDescIid;
+  forEachTracePacket(outputPath, [&](const protozero::ConstBytes& pktBytes) {
+    perfetto::protos::pbzero::TracePacket_Decoder pkt(
+        pktBytes.data, pktBytes.size);
+    if (!pkt.has_interned_data()) {
+      return;
+    }
+    perfetto::protos::pbzero::InternedData_Decoder interned(
+        pkt.interned_data());
+    for (auto it = interned.gpu_counter_descriptors(); it; ++it) {
+      perfetto::protos::pbzero::InternedGpuCounterDescriptor_Decoder desc(*it);
+      ASSERT_TRUE(desc.has_gpu_id());
+      EXPECT_EQ(desc.gpu_id(), static_cast<int32_t>(kGpu));
+      if (desc.has_gpu_domain_id()) {
+        EXPECT_EQ(desc.gpu_domain_id(), static_cast<uint32_t>(kSubdevice));
+        subDescIid = desc.iid();
+      } else {
+        rootDescIid = desc.iid();
+      }
+    }
+  });
+
+  ASSERT_TRUE(rootDescIid.has_value())
+      << "root GPU counter descriptor not found";
+  ASSERT_TRUE(subDescIid.has_value())
+      << "subdevice GPU counter descriptor with gpu_domain_id not found";
+  EXPECT_NE(*rootDescIid, *subDescIid)
+      << "root and subdevice counter domains must use distinct descriptor iids";
+}
+
 TEST(OutputPerfettoTest, CpuInstantEventEmittedAsInstant) {
   // CPU_INSTANT_EVENT is a host-side point-like event (e.g. the "[memory]"
   // allocation records): it has no meaningful duration, so it must be emitted

@@ -43,8 +43,10 @@
 #include <protos/perfetto/trace/extension_descriptor.pbzero.h>
 #include <protos/perfetto/trace/gpu/gpu_counter_event.pbzero.h>
 #include <protos/perfetto/trace/gpu/gpu_interned_data.pbzero.h>
+#include <protos/perfetto/trace/gpu/gpu_render_stage_event.pbzero.h>
 #include <protos/perfetto/trace/gpu/gpu_track_event.pbzero.h>
 #include <protos/perfetto/trace/interned_data/interned_data.pbzero.h>
+#include <protos/perfetto/trace/profiling/profile_common.pbzero.h>
 #include <protos/perfetto/trace/system_info/gpu_info.pbzero.h>
 #include <protos/perfetto/trace/trace.pbzero.h>
 #include <protos/perfetto/trace/trace_packet.pbzero.h>
@@ -163,6 +165,9 @@ struct KinetoIncrementalState {
   // `PerfettoTraceLogger` only allocate the UUID; the actual
   // `TrackDescriptor` packet is gated by this set so a session that
   // attaches mid-trace still gets every descriptor it references.
+  bool gpuStaticInternedEmitted = false;
+  std::unordered_set<uint64_t> gpuHwQueueInterned;
+  std::unordered_set<uint64_t> emittedKernelIids;
   std::unordered_set<uint64_t> emittedTrackDescriptors;
   std::unordered_set<uint64_t> emittedTrackHasParent;
   std::unordered_set<uint64_t> emittedGpuCounterDescriptors;
@@ -293,6 +298,32 @@ void setRankDimension(
   dim->set_int_value(rank);
 }
 
+std::string makeGenericGpuQueueKey(
+    uint8_t kind,
+    int64_t deviceId,
+    uint64_t queueId) {
+  return std::to_string(kind) + "_" + std::to_string(deviceId) + "_" +
+      std::to_string(queueId);
+}
+
+std::string makeGenericGpuLogicalKey(
+    std::string_view apiName,
+    int64_t deviceId,
+    int64_t resourceId) {
+  return std::string(apiName) + "_" + std::to_string(deviceId) + "_" +
+      std::to_string(resourceId);
+}
+
+// Stable, process-scoped logical queue id for `(deviceId, streamId)`. Matches
+// the RFC-0054 `(gpu_id << 32) | stream` convention so companion traces (e.g.
+// in-kernel recorders) can derive the same id without out-of-band coordination.
+constexpr uint64_t makeGenericGpuLogicalQueueId(
+    int64_t deviceId,
+    int64_t resourceId) {
+  return (static_cast<uint64_t>(deviceId) << 32) |
+      static_cast<uint32_t>(resourceId);
+}
+
 template <typename TraceCtx, typename Populate>
 void emitTrackDescriptorIfNew(
     TraceCtx& ctx,
@@ -306,6 +337,50 @@ void emitTrackDescriptorIfNew(
   auto* descriptor = packet->set_track_descriptor();
   descriptor->set_uuid(uuid);
   populate(descriptor);
+}
+
+template <typename TraceCtx>
+void emitGenericGpuLogicalDescriptors(
+    TraceCtx& ctx,
+    KinetoIncrementalState& state,
+    uint64_t processUuid,
+    const std::string& apiName,
+    int64_t deviceId,
+    int64_t resourceId,
+    uint64_t apiUuid,
+    uint64_t deviceUuid,
+    uint64_t queueUuid,
+    uint64_t logicalQueueId) {
+  emitTrackDescriptorIfNew(
+      ctx,
+      state,
+      apiUuid,
+      [&](perfetto::protos::pbzero::TrackDescriptor* descriptor) {
+        descriptor->set_parent_uuid(processUuid);
+        descriptor->set_name(apiName);
+        descriptor->set_sibling_order_rank(-100);
+        setGpuTrackDescriptor(descriptor);
+      });
+  emitTrackDescriptorIfNew(
+      ctx,
+      state,
+      deviceUuid,
+      [&](perfetto::protos::pbzero::TrackDescriptor* descriptor) {
+        descriptor->set_parent_uuid(apiUuid);
+        descriptor->set_name("Device #" + std::to_string(deviceId));
+        setExplicitChildOrdering(descriptor);
+        setGpuTrackDescriptor(descriptor, static_cast<int32_t>(deviceId));
+      });
+  emitTrackDescriptorIfNew(
+      ctx,
+      state,
+      queueUuid,
+      [&](perfetto::protos::pbzero::TrackDescriptor* descriptor) {
+        descriptor->set_parent_uuid(deviceUuid);
+        descriptor->set_name("Stream #" + std::to_string(resourceId));
+        setGpuTrackDescriptor(
+            descriptor, std::nullopt, std::nullopt, logicalQueueId);
+      });
 }
 
 // Clamp a signed int64 to `uint64_t` after pinning negatives to 0.
@@ -1421,6 +1496,100 @@ std::vector<uint8_t> buildTracePreamble(
 }
 
 // The drain interval must be >= 1 or the maybeFlush modulo is undefined.
+constexpr uint64_t kGpuGraphicsContextIid = 1;
+constexpr uint64_t kGpuKernelStageIid = 1;
+constexpr uint64_t kGpuMemcpyStageIid = 2;
+constexpr uint64_t kGpuMemsetStageIid = 3;
+constexpr uint64_t kGpuCommunicationStageIid = 4;
+constexpr uint64_t kGpuUserAnnotationStageIid = 5;
+constexpr uint64_t kGpuUserAnnotationHwQueueIid = 6;
+constexpr uint64_t kGpuOtherStageIid = 7;
+
+// `kGpuGraphicsContextIid` or any of the stage iids.
+void emitGpuStaticInternedData(
+    perfetto::protos::pbzero::InternedData& interned,
+    KinetoIncrementalState& state,
+    perfetto::protos::pbzero::InternedGraphicsContext_Api graphicsContextApi) {
+  if (state.gpuStaticInternedEmitted) {
+    return;
+  }
+  state.gpuStaticInternedEmitted = true;
+
+  auto* ctx = interned.add_graphics_contexts();
+  ctx->set_iid(kGpuGraphicsContextIid);
+  ctx->set_pid(static_cast<int32_t>(libkineto::processId()));
+  // `graphicsContextApi` is resolved once in `handleTraceStart` from
+  // the GPU device name (see `PerfettoTraceLogger::graphicsContextApi_`).
+  // `UNDEFINED` is the default when detection can't tell — emitting
+  // it explicitly is equivalent to leaving the field unset.
+  ctx->set_api(graphicsContextApi);
+
+  using Cat = perfetto::protos::pbzero::
+      InternedGpuRenderStageSpecification_RenderStageCategory;
+  auto* kernel = interned.add_gpu_specifications();
+  kernel->set_iid(kGpuKernelStageIid);
+  kernel->set_name("Kernel");
+  kernel->set_category(Cat::COMPUTE);
+
+  auto* memcpy = interned.add_gpu_specifications();
+  memcpy->set_iid(kGpuMemcpyStageIid);
+  memcpy->set_name("MemoryTransfer");
+  memcpy->set_category(Cat::OTHER);
+
+  auto* memset = interned.add_gpu_specifications();
+  memset->set_iid(kGpuMemsetStageIid);
+  memset->set_name("MemorySet");
+  memset->set_category(Cat::OTHER);
+
+  auto* communication = interned.add_gpu_specifications();
+  communication->set_iid(kGpuCommunicationStageIid);
+  communication->set_name("Collective");
+  communication->set_category(Cat::OTHER);
+
+  auto* other = interned.add_gpu_specifications();
+  other->set_iid(kGpuOtherStageIid);
+  other->set_name("Other");
+  other->set_category(Cat::OTHER);
+
+  // GPU annotations with a valid device/resource pair are emitted as native
+  // TrackEvent ranges on process-scoped logical queues. Keep this fixed
+  // stage and queue only as a fallback for annotations whose queue cannot
+  // be resolved.
+  auto* userAnnotationStage = interned.add_gpu_specifications();
+  userAnnotationStage->set_iid(kGpuUserAnnotationStageIid);
+  userAnnotationStage->set_name("UserAnnotation");
+  userAnnotationStage->set_category(Cat::OTHER);
+
+  auto* userAnnotationQueue = interned.add_gpu_specifications();
+  userAnnotationQueue->set_iid(kGpuUserAnnotationHwQueueIid);
+  userAnnotationQueue->set_name("User Annotation");
+  userAnnotationQueue->set_category(Cat::OTHER);
+
+  // Emit `InternedComputeArgName` entries via the typed
+  // `GpuInternedData::add_compute_arg_names()` extension setter. Each
+}
+
+// available, `"Stream #1"` when falling back to per-(device, stream)
+// keying). Returns true if a new spec was emitted (caller may chain
+// additional per-queue interned setup); false if the iid was already
+// in the per-sequence emitted set.
+bool emitGpuHwQueueSpecIfNew(
+    perfetto::protos::pbzero::InternedData& interned,
+    KinetoIncrementalState& state,
+    uint64_t hwQueueIid,
+    const std::string& name) {
+  if (!state.gpuHwQueueInterned.insert(hwQueueIid).second) {
+    return false;
+  }
+  using Cat = perfetto::protos::pbzero::
+      InternedGpuRenderStageSpecification_RenderStageCategory;
+  auto* spec = interned.add_gpu_specifications();
+  spec->set_iid(hwQueueIid);
+  spec->set_name(name);
+  spec->set_category(Cat::COMPUTE);
+  return true;
+}
+
 constexpr size_t clampDrainInterval(size_t drainEveryNEvents) {
   return drainEveryNEvents == 0 ? size_t{1} : drainEveryNEvents;
 }
@@ -1604,14 +1773,14 @@ uint64_t PerfettoTraceLogger::getOrCreateThreadTrackUuid(
     tid = std::abs(tid);
   }
 
-  // A derived tid=0 means the thread id couldn't be resolved for this activity.
-  // tid=0 can't back a Perfetto ThreadTrack (`tid ^ process_uuid` would collide
-  // with the process track, and `MakeThreadTrack` DCHECKs tid != 0), and
-  // dropping the activity would lose it entirely. Folding it onto the process's
-  // main thread (tid == pid == deviceId, which is never zero) is the least-bad
-  // option: the frame is preserved and attributed to a real track. (Earlier
-  // dispatch already routes the other derived-tid-0 types, CUPTI OVERHEAD and
-  // GPU_USER_ANNOTATION, to a GPU lane.)
+  // A derived tid=0 means the thread id couldn't be resolved for this
+  // activity. tid=0 can't back a Perfetto ThreadTrack (`tid ^ process_uuid`
+  // would collide with the process track, and `MakeThreadTrack` DCHECKs tid
+  // != 0), and dropping the activity would lose it entirely. Folding it
+  // onto the process's main thread (tid == pid == deviceId, which is never
+  // zero) is the least-bad option: the frame is preserved and attributed to
+  // a real track. (Earlier dispatch already routes the other derived-tid-0
+  // types, CUPTI OVERHEAD and GPU_USER_ANNOTATION, to a GPU lane.)
   if (tid == 0) {
     tid = static_cast<int32_t>(deviceId);
   }
@@ -1749,11 +1918,11 @@ uint64_t PerfettoTraceLogger::emitDeviceChainDescriptors(
   }
   auto* state = ctx.GetIncrementalState();
 
-  // Collect the chain from this device up to the one that names no parent. A
-  // producer that names a parent it never registered, or that forms a cycle,
-  // stops the walk there. When `emitUnregisteredRoot` is true (or the missing
-  // parent was declared in `deviceProperties`), record that root id so the
-  // emitted hierarchy matches `rootDeviceId()`.
+  // Collect the chain from this device up to the one that names no parent.
+  // A producer that names a parent it never registered, or that forms a
+  // cycle, stops the walk there. When `emitUnregisteredRoot` is true (or
+  // the missing parent was declared in `deviceProperties`), record that
+  // root id so the emitted hierarchy matches `rootDeviceId()`.
   std::vector<std::pair<int64_t, DeviceEntry*>> deviceChain;
   std::unordered_set<int64_t> visited;
   std::optional<int64_t> unregisteredRootId;
@@ -1776,10 +1945,10 @@ uint64_t PerfettoTraceLogger::emitDeviceChainDescriptors(
     cursor = &parentIt->second;
   }
 
-  // Outermost first, so a descriptor never names a parent the reader has not
-  // seen, and so an enclosing uuid is allocated before the row below asks for
-  // it. Each track is allocated on the first activity that needs a row
-  // beneath it, so a device nothing draws on adds none.
+  // Outermost first, so a descriptor never names a parent the reader has
+  // not seen, and so an enclosing uuid is allocated before the row below
+  // asks for it. Each track is allocated on the first activity that needs a
+  // row beneath it, so a device nothing draws on adds none.
   uint64_t parentUuid = 0;
   if (unregisteredRootId) {
     parentUuid = emitPhysicalGpuRootDescriptor(ctx, *unregisteredRootId);
@@ -1837,9 +2006,9 @@ uint64_t PerfettoTraceLogger::getOrAllocateResourceTrackUuid(
 
   trace([&](TraceContext ctx) {
     auto* state = ctx.GetIncrementalState();
-    // A resource is only ever described together with every device enclosing
-    // it, so its own uuid being present means the whole chain is. A session
-    // that attaches mid-trace has none of them and walks below.
+    // A resource is only ever described together with every device
+    // enclosing it, so its own uuid being present means the whole chain is.
+    // A session that attaches mid-trace has none of them and walks below.
     if (state->emittedTrackDescriptors.contains(resource.trackUuid)) {
       return;
     }
@@ -1906,7 +2075,6 @@ void PerfettoTraceLogger::emitResourceSlice(
 // excluded intentionally; CUDA 11+ dropped support for those, and
 // no current device producing kineto traces falls in that range.
 namespace {
-
 const char* nvidiaArchitectureForComputeCapability(int major, int minor) {
   switch (major) {
     case 5:
@@ -1985,9 +2153,9 @@ GpuIdentity resolveGpuIdentity(
   return id;
 }
 
-// The `deviceProperties` key naming the device this one is a part of. An entry
-// that carries it describes a piece of hardware inside another device rather
-// than a device of its own.
+// The `deviceProperties` key naming the device this one is a part of. An
+// entry that carries it describes a piece of hardware inside another
+// device rather than a device of its own.
 constexpr const char* kParentDeviceIdKey = "parentId";
 
 // Read one integer field of a `deviceProperties` entry.
@@ -2001,18 +2169,19 @@ std::optional<int64_t> deviceIntField(
   return it->get<int64_t>();
 }
 
-// The `deviceProperties` entries of the top-level devices, each at the position
-// of its `id`, with null for an id no entry claims. Perfetto reads
-// `GpuInfo.gpus` by position as the `gpu_id` that device tracks carry, and
-// those tracks use the device's own id, which need not be its position in the
-// listing: a process that sees only device 3 lists it first. Entries without an
-// `id` take the positions no `id` claims, in listing order.
+// The `deviceProperties` entries of the top-level devices, each at the
+// position of its `id`, with null for an id no entry claims. Perfetto
+// reads `GpuInfo.gpus` by position as the `gpu_id` that device tracks
+// carry, and those tracks use the device's own id, which need not be its
+// position in the listing: a process that sees only device 3 lists it
+// first. Entries without an `id` take the positions no `id` claims, in
+// listing order.
 std::vector<const nlohmann::json*> gpuInfoEntriesById(
     const nlohmann::json& deviceProps) {
-  // Guards against a bogus id only. Positions below the highest id must exist
-  // for Perfetto to resolve that id, so a sparse listing pays one empty entry
-  // (about 2 bytes) per unclaimed position; the list never grows past the
-  // highest id present.
+  // Guards against a bogus id only. Positions below the highest id must
+  // exist for Perfetto to resolve that id, so a sparse listing pays one
+  // empty entry (about 2 bytes) per unclaimed position; the list never
+  // grows past the highest id present.
   constexpr int64_t kMaxGpuId = 1024;
   std::vector<const nlohmann::json*> entries;
   std::vector<const nlohmann::json*> entriesWithoutId;
@@ -2066,9 +2235,9 @@ void PerfettoTraceLogger::handleTraceStart(
     const std::unordered_map<std::string, std::string>& metadata,
     const std::string& deviceProperties) {
   // Resolve the distributed identity from the trace's `distributedInfo`
-  // metadata. This is the earliest point the metadata is available; it gates
-  // the rank-specific event behavior (event-id tagging, process `rank`
-  // dimension).
+  // metadata. This is the earliest point the metadata is available; it
+  // gates the rank-specific event behavior (event-id tagging, process
+  // `rank` dimension).
   distributedIdentity_ = resolveDistributedIdentity(metadata);
 
   // Merge env-var metadata (host_name, PT_PROFILER_*); caller
@@ -2111,8 +2280,9 @@ void PerfettoTraceLogger::handleTraceStart(
   }
 
   // Record the device tree the producers declared. This is the only place a
-  // device learns that it is part of another one, and it runs before the first
-  // `handleDeviceInfo`, so the whole tree is known before any row exists.
+  // device learns that it is part of another one, and it runs before the
+  // first `handleDeviceInfo`, so the whole tree is known before any row
+  // exists.
   if (parsedDeviceProps.is_array()) {
     for (const auto& dev : parsedDeviceProps) {
       if (!dev.is_object()) {
@@ -2133,12 +2303,12 @@ void PerfettoTraceLogger::handleTraceStart(
     }
   }
 
-  // Retain display names for producer-authored GPU placement anchors. GpuInfo
-  // identifies GPUs by their array index (via `gpuInfoEntriesById`, excluding
-  // subdevices), so key display names by that same `gpu_id`.
-  // TODO: Resolve process-visible CUDA/HIP ordinals through GPU UUID or PCI BDF
-  // to a unique machine-local GPU index so traces from ranks with different
-  // device visibility merge onto the correct physical GPU.
+  // Retain display names for producer-authored GPU placement anchors.
+  // GpuInfo identifies GPUs by their array index (via `gpuInfoEntriesById`,
+  // excluding subdevices), so key display names by that same `gpu_id`.
+  // TODO: Resolve process-visible CUDA/HIP ordinals through GPU UUID or PCI
+  // BDF to a unique machine-local GPU index so traces from ranks with
+  // different device visibility merge onto the correct physical GPU.
   gpuDisplayNames_.clear();
   logicalQueueApiName_.clear();
   if (parsedDeviceProps.is_array()) {
@@ -2180,12 +2350,12 @@ void PerfettoTraceLogger::handleTraceStart(
     }
   }
 
-  // Resolve the GPU API for this session from the GPU `name` / `vendor` fields
-  // in the parsed device props. Substring match: "NVIDIA" → CUDA,
+  // Resolve the GPU API for this session from the GPU `name` / `vendor`
+  // fields in the parsed device props. Substring match: "NVIDIA" → CUDA,
   // "AMD" → HIP. Anything else stays at the default `UNDEFINED` on the
   // graphics context so consumers can fall back rather than receiving a
-  // mislabelled API, while subclasses can still resolve a custom logical-queue
-  // API label from `vendor`.
+  // mislabelled API, while subclasses can still resolve a custom
+  // logical-queue API label from `vendor`.
   //
   // TODO: name-substring matching is a stopgap. Once kineto /
   // Perfetto surfaces an explicit GPU-vendor enum on its device-info
@@ -2604,6 +2774,24 @@ bool PerfettoTraceLogger::handleCustomActivity(
   return false;
 }
 
+std::optional<std::string> PerfettoTraceLogger::resolveCustomHwQueueName(
+    std::string_view /*fieldName*/,
+    int64_t /*value*/) const {
+  return std::nullopt;
+}
+
+bool PerfettoTraceLogger::shouldDropRawJsonMetadata(
+    ActivityType /*activityType*/,
+    std::string_view /*fieldName*/) const {
+  return false;
+}
+
+bool PerfettoTraceLogger::isKnownRawJsonMetadata(
+    ActivityType /*activityType*/,
+    std::string_view /*fieldName*/) const {
+  return false;
+}
+
 std::vector<std::string> PerfettoTraceLogger::extractCounterGroupNames(
     const ITraceActivity& /*activity*/) const {
   return {};
@@ -2619,6 +2807,31 @@ std::string PerfettoTraceLogger::resolveCustomLogicalQueueApiName(
   return {};
 }
 
+std::string_view PerfettoTraceLogger::customRenderStageLogicalApiName(
+    ActivityType /*activityType*/) const {
+  return {};
+}
+
+uint64_t PerfettoTraceLogger::getOrCreateHwQueueIid(const HwQueueKey& key) {
+  auto [it, inserted] = hwQueueIidByChannel_.try_emplace(key, nextHwQueueIid_);
+  if (inserted) {
+    ++nextHwQueueIid_;
+  }
+  return it->second;
+}
+
+uint64_t PerfettoTraceLogger::getOrCreateHwQueueIid(
+    const std::string& queueName) {
+  // Shares `nextHwQueueIid_` with the numeric key, so a named lane and a
+  // channel lane can never take the same iid.
+  auto [it, inserted] =
+      hwQueueIidByName_.try_emplace(queueName, nextHwQueueIid_);
+  if (inserted) {
+    ++nextHwQueueIid_;
+  }
+  return it->second;
+}
+
 uint64_t PerfettoTraceLogger::getOrCreateGenericGpuTrackUuid(
     const std::string& identity) {
   auto existing = genericGpuUuidByIdentity_.find(identity);
@@ -2626,9 +2839,9 @@ uint64_t PerfettoTraceLogger::getOrCreateGenericGpuTrackUuid(
     return existing->second;
   }
 
-  // Track UUIDs are trace-global. Namespace the semantic identity by machine
-  // and process so co-located ranks and traces merged across hosts cannot
-  // collapse unrelated GPU trees.
+  // Track UUIDs are trace-global. Namespace the semantic identity by
+  // machine and process so co-located ranks and traces merged across hosts
+  // cannot collapse unrelated GPU trees.
   for (uint32_t salt = 0;; ++salt) {
     const uint64_t uuid = fnv1a64(
         "kineto.generic_gpu.track.v1_" + std::to_string(perfettoMachineId()) +
@@ -2655,6 +2868,172 @@ uint64_t PerfettoTraceLogger::getOrCreateGenericGpuRootUuid(int64_t deviceId) {
   return it->second;
 }
 
+PerfettoTraceLogger::GenericGpuHardwareTracks PerfettoTraceLogger::
+    getOrCreateGenericGpuHardwareTracks(
+        int64_t rootDeviceId,
+        int64_t queueDeviceId,
+        uint64_t hwQueueIid,
+        const HwQueueKey& hwQueueKey) {
+  auto& byQueue = genericGpuHardwareTracksByQueue_[queueDeviceId];
+  if (auto cached = byQueue.find(hwQueueIid); cached != byQueue.end()) {
+    return cached->second;
+  }
+
+  GenericGpuHardwareTracks tracks;
+  tracks.gpuUuid = getOrCreateGenericGpuRootUuid(rootDeviceId);
+
+  if (queueDeviceId == rootDeviceId) {
+    auto [channelsIt, channelsInserted] =
+        genericGpuChannelsUuidByDevice_.try_emplace(rootDeviceId, 0);
+    if (channelsInserted) {
+      channelsIt->second = getOrCreateGenericGpuTrackUuid(
+          "hardware_channels_" + std::to_string(rootDeviceId));
+    }
+    tracks.channelsUuid = channelsIt->second;
+  }
+
+  // hw_queue_iid is scoped to the producer's trusted packet sequence and is
+  // allocated in first-seen order. Include it in the source descriptor UUID
+  // identity so the same semantic queue recorded by two sessions can bind
+  // to different sequence-local IIDs without reserving one UUID
+  // inconsistently. Equivalent sources still merge visually through normal
+  // sibling merging.
+  const std::string descriptorKey = makeGenericGpuQueueKey(
+                                        static_cast<uint8_t>(hwQueueKey.kind),
+                                        hwQueueKey.deviceId,
+                                        hwQueueKey.id) +
+      "_iid_" + std::to_string(hwQueueIid);
+  auto [queueIt, queueInserted] =
+      genericGpuHwQueueUuidByKey_.try_emplace(descriptorKey, 0);
+  if (queueInserted) {
+    queueIt->second =
+        getOrCreateGenericGpuTrackUuid("hardware_queue_" + descriptorKey);
+  }
+  tracks.queueUuid = queueIt->second;
+  byQueue.emplace(hwQueueIid, tracks);
+  return tracks;
+}
+
+std::optional<PerfettoTraceLogger::GenericGpuLogicalTrack> PerfettoTraceLogger::
+    getOrCreateGenericGpuLogicalTrack(
+        int64_t deviceId,
+        int64_t resourceId,
+        std::string_view apiNameOverride) {
+  const std::string_view apiName = !apiNameOverride.empty()
+      ? apiNameOverride
+      : std::string_view{logicalQueueApiName_};
+  if (deviceId < 0 || deviceId > std::numeric_limits<int32_t>::max() ||
+      resourceId < 0 || apiName.empty()) {
+    return std::nullopt;
+  }
+
+  for (const auto& [cachedApi, byDevice] : genericGpuLogicalTrackByStream_) {
+    if (cachedApi != apiName) {
+      continue;
+    }
+    if (const auto devIt = byDevice.find(deviceId); devIt != byDevice.end()) {
+      if (const auto cached = devIt->second.find(resourceId);
+          cached != devIt->second.end()) {
+        return cached->second;
+      }
+    }
+    break;
+  }
+
+  GenericGpuLogicalTrack track;
+  track.apiName = std::string{apiName};
+  track.deviceId = deviceId;
+  track.resourceId = resourceId;
+
+  auto [apiIt, apiInserted] =
+      genericGpuApiUuidByName_.try_emplace(track.apiName, 0);
+  if (apiInserted) {
+    apiIt->second =
+        getOrCreateGenericGpuTrackUuid("logical_api_" + track.apiName);
+  }
+  track.apiUuid = apiIt->second;
+
+  const std::string deviceKey = track.apiName + "_" + std::to_string(deviceId);
+  auto [deviceIt, deviceInserted] =
+      genericGpuLogicalDeviceUuidByKey_.try_emplace(deviceKey, 0);
+  if (deviceInserted) {
+    deviceIt->second =
+        getOrCreateGenericGpuTrackUuid("logical_device_" + deviceKey);
+  }
+  track.deviceUuid = deviceIt->second;
+
+  const std::string queueKey =
+      makeGenericGpuLogicalKey(track.apiName, deviceId, resourceId);
+  auto [queueIt, queueInserted] =
+      genericGpuLogicalQueueUuidByKey_.try_emplace(queueKey, 0);
+  if (queueInserted) {
+    queueIt->second =
+        getOrCreateGenericGpuTrackUuid("logical_queue_" + queueKey);
+  }
+  track.queueUuid = queueIt->second;
+
+  auto [logicalIdIt, logicalIdInserted] =
+      genericGpuLogicalQueueIdByKey_.try_emplace(queueKey, 0);
+  if (logicalIdInserted) {
+    uint64_t candidate = makeGenericGpuLogicalQueueId(deviceId, resourceId);
+    if (!usedGenericGpuLogicalQueueIds_.insert(candidate).second) {
+      // Another API already claimed `(deviceId, resourceId)` in a mixed
+      // capture; allocate a non-colliding id in the high-bit range.
+      do {
+        candidate =
+            (uint64_t{1} << 63) | nextOverflowGenericGpuLogicalQueueId_++;
+      } while (!usedGenericGpuLogicalQueueIds_.insert(candidate).second);
+    }
+    logicalIdIt->second = candidate;
+  }
+  track.logicalQueueId = logicalIdIt->second;
+  genericGpuLogicalTrackByStream_[track.apiName][deviceId].emplace(
+      resourceId, track);
+  return track;
+}
+
+std::optional<PerfettoTraceLogger::GenericGpuLogicalTrack> PerfettoTraceLogger::
+    findGenericGpuLogicalTrack(int64_t deviceId, int64_t resourceId) const {
+  if (deviceId < 0 || resourceId < 0) {
+    return std::nullopt;
+  }
+  if (!logicalQueueApiName_.empty()) {
+    if (const auto apiIt =
+            genericGpuLogicalTrackByStream_.find(logicalQueueApiName_);
+        apiIt != genericGpuLogicalTrackByStream_.end()) {
+      if (const auto devIt = apiIt->second.find(deviceId);
+          devIt != apiIt->second.end()) {
+        if (const auto streamIt = devIt->second.find(resourceId);
+            streamIt != devIt->second.end()) {
+          return streamIt->second;
+        }
+      }
+    }
+  }
+  const GenericGpuLogicalTrack* match = nullptr;
+  for (const auto& [api, byDevice] : genericGpuLogicalTrackByStream_) {
+    if (api == logicalQueueApiName_) {
+      continue;
+    }
+    const auto devIt = byDevice.find(deviceId);
+    if (devIt == byDevice.end()) {
+      continue;
+    }
+    const auto streamIt = devIt->second.find(resourceId);
+    if (streamIt == devIt->second.end()) {
+      continue;
+    }
+    if (match != nullptr) {
+      return std::nullopt;
+    }
+    match = &streamIt->second;
+  }
+  if (match == nullptr) {
+    return std::nullopt;
+  }
+  return *match;
+}
+
 std::string PerfettoTraceLogger::genericGpuDisplayName(int64_t deviceId) const {
   const auto propIt = gpuDisplayNames_.find(deviceId);
   if (propIt != gpuDisplayNames_.end() && !propIt->second.empty()) {
@@ -2672,17 +3051,106 @@ std::string PerfettoTraceLogger::genericGpuDisplayName(int64_t deviceId) const {
   return "GPU #" + std::to_string(deviceId + 1);
 }
 
+void PerfettoTraceLogger::emitGpuUserAnnotation(
+    const ITraceActivity& activity) {
+  const int64_t gpuId = rootDeviceId(activity.deviceId());
+  int64_t streamId = activity.resourceId();
+  class StreamMetadataVisitor final : public ITypedMetadataVisitor {
+   public:
+    std::optional<int64_t> stream;
+
+   protected:
+    void beginDict(std::string_view /*name*/) override {}
+    void endDict() override {}
+    void visitUnsupported(std::string_view /*name*/) override {}
+    void visitValue(const MetadataField<int64_t>& field, int64_t value)
+        override {
+      if (field.name == CudaMetadataFields::kStream.name && value >= 0) {
+        stream = value;
+      }
+    }
+    void visitValue(const MetadataField<double>& /*field*/, double /*value*/)
+        override {}
+    void visitValue(const MetadataField<bool>& /*field*/, bool /*value*/)
+        override {}
+    void visitValue(
+        const MetadataField<std::string>& /*field*/,
+        std::string_view /*value*/) override {}
+    void visitValue(
+        const MetadataField<std::vector<int64_t>>& /*field*/,
+        const std::vector<int64_t>& /*value*/) override {}
+    void visitValue(
+        const MetadataField<std::vector<std::string>>& /*field*/,
+        const std::vector<std::string>& /*value*/) override {}
+    void visitValue(
+        const MetadataField<RawJson>& /*field*/,
+        const RawJson& /*value*/) override {}
+    void visitValue(
+        const MetadataField<uint64_t>& /*field*/,
+        uint64_t /*value*/) override {}
+    void visitValue(
+        const MetadataField<InputShapes>& /*field*/,
+        const InputShapes& /*value*/) override {}
+  };
+  StreamMetadataVisitor streamVisitor;
+  activity.visitTypedMetadata(streamVisitor);
+  if (streamVisitor.stream.has_value()) {
+    streamId = *streamVisitor.stream;
+  }
+  // Only attach annotations to queues established by an eligible render
+  // stage (CUDA, HIP, or MTIA). This avoids misclassifying annotations from
+  // another backend in mixed-device captures.
+  const auto logicalTrack = findGenericGpuLogicalTrack(gpuId, streamId);
+  if (!logicalTrack) {
+    // Preserve the existing synthetic render-stage lane for annotations
+    // which cannot be associated with a concrete logical queue.
+    emitGpuRenderStage(
+        activity, kGpuUserAnnotationStageIid, kGpuUserAnnotationHwQueueIid);
+    return;
+  }
+
+  trace([&](TraceContext ctx) {
+    auto* state = ctx.GetIncrementalState();
+    emitGenericGpuLogicalDescriptors(
+        ctx,
+        *state,
+        processUuid_,
+        logicalTrack->apiName,
+        logicalTrack->deviceId,
+        logicalTrack->resourceId,
+        logicalTrack->apiUuid,
+        logicalTrack->deviceUuid,
+        logicalTrack->queueUuid,
+        logicalTrack->logicalQueueId);
+  });
+
+  const std::string category = toString(activity.type());
+  emitBeginEvent<CpuOpMetadataVisitor>(
+      activity, logicalTrack->queueUuid, category);
+  emitEndEvent(activity, logicalTrack->queueUuid);
+}
+
+uint64_t PerfettoTraceLogger::getOrCreateHsaQueueDisplayIndex(
+    int64_t deviceId,
+    uint64_t hsaQueue) {
+  // Per-device map so ordinals restart at 1 on each device.
+  auto& perDevice = hsaQueueDisplayIndex_[deviceId];
+  auto [it, inserted] = perDevice.try_emplace(hsaQueue, perDevice.size() + 1);
+  return it->second;
+}
+
 void PerfettoTraceLogger::handleCounterActivity(
     const ITraceActivity& activity) {
   // Counter names are discovered incrementally as activities arrive, so the
   // descriptor's spec list grows over the run. A descriptor iid cannot be
-  // reused once the spec list grows: the Perfetto SDK reader only recognizes
-  // the first descriptor presented under a given iid, so a later re-emit with
-  // more specs is ignored and events referencing the new counter_ids are
-  // dropped. So a new iid carrying the accumulated superset is minted whenever
-  // the name set grows, and later events reference it; tracks are keyed by
-  // name, so the iid change preserves counter continuity. The descriptor is
-  // re-emitted once per incremental-state window.
+  // reused once the spec list grows: the Perfetto SDK reader only
+  // recognizes the first descriptor presented under a given iid, so a later
+  // re-emit with more specs is ignored and events referencing the new
+  // counter_ids are dropped. So a new iid carrying the accumulated superset
+  // is minted whenever the name set grows, and later events reference it;
+  // tracks are keyed by name, so the iid change preserves counter
+  // continuity. The descriptor is re-emitted once per incremental-state
+  // window.
   const int64_t deviceId = activity.deviceId();
   const int64_t gpuId = rootDeviceId(deviceId);
   int64_t startTime = activity.timestamp();
@@ -2692,11 +3160,11 @@ void PerfettoTraceLogger::handleCounterActivity(
     return;
   }
   auto& registry = deviceCounters_[deviceId];
-  // The groups these counters belong to (empty == ungrouped). One field, two
-  // destinations: a name matching a reserved perfetto group becomes a
-  // `GpuCounterSpec.groups` enum, which is what consumers filter on; any other
-  // name becomes a named group, displayed verbatim under its own freshly
-  // assigned id. A counter can have one of each.
+  // The groups these counters belong to (empty == ungrouped). One field,
+  // two destinations: a name matching a reserved perfetto group becomes a
+  // `GpuCounterSpec.groups` enum, which is what consumers filter on; any
+  // other name becomes a named group, displayed verbatim under its own
+  // freshly assigned id. A counter can have one of each.
   auto groupNames = extractCounterGroupNames(activity);
   std::erase_if(
       groupNames, [](const std::string& name) { return name.empty(); });
@@ -2705,8 +3173,9 @@ void PerfettoTraceLogger::handleCounterActivity(
         registry.ids.try_emplace(nameValue.first, registry.nextCounterId);
     if (isNewCounter) {
       registry.nextCounterId++;
-      // Force a fresh descriptor iid below: the accumulated superset must be
-      // reinterned so events referencing the new counter_id are recognized.
+      // Force a fresh descriptor iid below: the accumulated superset must
+      // be reinterned so events referencing the new counter_id are
+      // recognized.
       registry.iid = 0;
       for (const auto& groupName : groupNames) {
         auto [groupIt, groupInserted] =
@@ -2774,8 +3243,8 @@ void PerfettoTraceLogger::handleCounterActivity(
                                 GpuCounterGroup>(group.groupId));
           }
         }
-        // Producer-named groups, each a separate node in the UI. Reserved ones
-        // were recorded on their member specs above.
+        // Producer-named groups, each a separate node in the UI. Reserved
+        // ones were recorded on their member specs above.
         for (const auto& [groupName, group] : registry.counterGroups) {
           if (group.groupId <= kMaxReservedCounterGroupId) {
             continue;
@@ -2818,6 +3287,26 @@ void PerfettoTraceLogger::handleActivity(const ITraceActivity& activity) {
     return;
   }
 
+  if (activity.type() == ActivityType::CONCURRENT_KERNEL ||
+      activity.type() == ActivityType::GPU_MEMCPY ||
+      activity.type() == ActivityType::GPU_MEMSET) {
+    uint64_t stageIid = kGpuKernelStageIid;
+    if (activity.type() == ActivityType::GPU_MEMCPY) {
+      stageIid = kGpuMemcpyStageIid;
+    } else if (activity.type() == ActivityType::GPU_MEMSET) {
+      stageIid = kGpuMemsetStageIid;
+    }
+    emitGpuRenderStage(activity, stageIid);
+    maybeFlush();
+    return;
+  }
+
+  if (activity.type() == ActivityType::GPU_USER_ANNOTATION) {
+    emitGpuUserAnnotation(activity);
+    maybeFlush();
+    return;
+  }
+
   if (activity.type() == ActivityType::OVERHEAD) {
     uint64_t overheadTrackUuid =
         getOrAllocateOverheadTrackUuid(activity.name());
@@ -2854,6 +3343,221 @@ void PerfettoTraceLogger::handleActivity(const ITraceActivity& activity) {
   maybeFlush();
 }
 
+void PerfettoTraceLogger::emitGpuRenderStage(
+    const ITraceActivity& activity,
+    uint64_t stageIid,
+    std::optional<uint64_t> hwQueueIidOverride) {
+  const int64_t rawDeviceId = activity.deviceId();
+  const int64_t deviceId = rootDeviceId(rawDeviceId);
+  const bool hasSubdevice = (rawDeviceId != deviceId);
+  int64_t streamId = activity.resourceId();
+  ResourceEntry* subdeviceResource = nullptr;
+  if (hasSubdevice) {
+    if (const auto devIt = devices_.find(rawDeviceId);
+        devIt != devices_.end()) {
+      if (const auto resIt = devIt->second.resources.find(streamId);
+          resIt != devIt->second.resources.end()) {
+        subdeviceResource = &resIt->second;
+      }
+    }
+  }
+  uint64_t correlationId = toU64Clamped(activity.correlationId());
+  uint64_t startNs = toU64Clamped(activity.timestamp());
+  uint64_t durationNs = toU64Clamped(activity.duration());
+  std::string name = activity.name();
+
+  const bool isKernel = (stageIid == kGpuKernelStageIid);
+  uint64_t kernelIid = 0;
+  if (isKernel) {
+    auto [it, inserted] = kernelIidByName_.try_emplace(name, nextKernelIid_);
+    if (inserted) {
+      ++nextKernelIid_;
+    }
+    kernelIid = it->second;
+  }
+  enqueuedCount_++;
+
+  HwQueueKey hwQueueKey{
+      HwQueueKey::Kind::Stream, rawDeviceId, static_cast<uint64_t>(streamId)};
+  const bool hasSubdeviceResourceName =
+      subdeviceResource != nullptr && !subdeviceResource->name.empty();
+  uint64_t hwQueueIid{};
+  if (hwQueueIidOverride) {
+    hwQueueIid = *hwQueueIidOverride;
+  } else if (hasSubdeviceResourceName) {
+    if (subdeviceResource->hwQueueIid == 0) {
+      subdeviceResource->hwQueueIid = getOrCreateHwQueueIid(
+          std::to_string(rawDeviceId) + ":" + subdeviceResource->name);
+    }
+    hwQueueIid = subdeviceResource->hwQueueIid;
+  } else {
+    hwQueueIid = getOrCreateHwQueueIid(hwQueueKey);
+  }
+
+  using ContextApi = perfetto::protos::pbzero::InternedGraphicsContext_Api;
+  const bool isHip =
+      graphicsContextApi_.load(std::memory_order_relaxed) == ContextApi::HIP;
+  const char* const hardwareQueuesGroupName = isHip ? "Queues" : "Channels";
+  std::optional<std::string> cachedQueueName;
+  auto resolveQueueName = [&]() -> const std::string& {
+    if (!cachedQueueName) {
+      if (hasSubdeviceResourceName) {
+        cachedQueueName = subdeviceResource->name;
+      } else {
+        cachedQueueName = "Stream #" + std::to_string(streamId);
+      }
+    }
+    return *cachedQueueName;
+  };
+
+  const bool hasConcreteGpu =
+      deviceId >= 0 && deviceId <= std::numeric_limits<int32_t>::max();
+  const std::optional<GenericGpuHardwareTracks> hardwareTracks =
+      hasConcreteGpu && !hwQueueIidOverride
+      ? std::make_optional(getOrCreateGenericGpuHardwareTracks(
+            deviceId, rawDeviceId, hwQueueIid, hwQueueKey))
+      : std::nullopt;
+  const std::string_view customLogicalApiName =
+      customRenderStageLogicalApiName(activity.type());
+  const bool isCustomRenderStage = !customLogicalApiName.empty();
+  const bool supportsLogicalQueue =
+      activity.type() == ActivityType::CONCURRENT_KERNEL ||
+      activity.type() == ActivityType::GPU_MEMCPY ||
+      activity.type() == ActivityType::GPU_MEMSET || isCustomRenderStage;
+  std::optional<int64_t> logicalStreamId;
+  if (!isCustomRenderStage && !hasSubdevice && streamId >= 0) {
+    logicalStreamId = streamId;
+  }
+  const std::optional<GenericGpuLogicalTrack> logicalTrack =
+      !hwQueueIidOverride && supportsLogicalQueue && logicalStreamId
+      ? getOrCreateGenericGpuLogicalTrack(
+            deviceId, *logicalStreamId, customLogicalApiName)
+      : std::nullopt;
+
+  trace([&](TraceContext ctx) {
+    auto* state = ctx.GetIncrementalState();
+
+    if (hardwareTracks &&
+        !state->emittedTrackDescriptors.contains(hardwareTracks->queueUuid)) {
+      if (hasSubdevice) {
+        const uint64_t subdeviceTrackUuid = emitDeviceChainDescriptors(
+            ctx, rawDeviceId, /*emitUnregisteredRoot=*/true);
+        emitTrackDescriptorIfNew(
+            ctx,
+            *state,
+            hardwareTracks->queueUuid,
+            [&](perfetto::protos::pbzero::TrackDescriptor* descriptor) {
+              descriptor->set_parent_uuid(subdeviceTrackUuid);
+              descriptor->set_name(resolveQueueName());
+              if (subdeviceResource != nullptr) {
+                descriptor->set_sibling_order_rank(
+                    static_cast<int32_t>(subdeviceResource->sortIndex));
+              }
+              setGpuTrackDescriptor(descriptor, std::nullopt, hwQueueIid);
+            });
+      } else {
+        emitPhysicalGpuRootDescriptor(ctx, deviceId);
+        emitTrackDescriptorIfNew(
+            ctx,
+            *state,
+            hardwareTracks->channelsUuid,
+            [&](perfetto::protos::pbzero::TrackDescriptor* descriptor) {
+              descriptor->set_parent_uuid(hardwareTracks->gpuUuid);
+              descriptor->set_name(hardwareQueuesGroupName);
+              descriptor->set_sibling_order_rank(100);
+              setGpuTrackDescriptor(descriptor);
+            });
+        emitTrackDescriptorIfNew(
+            ctx,
+            *state,
+            hardwareTracks->queueUuid,
+            [&](perfetto::protos::pbzero::TrackDescriptor* descriptor) {
+              descriptor->set_parent_uuid(hardwareTracks->channelsUuid);
+              descriptor->set_name(resolveQueueName());
+              setGpuTrackDescriptor(descriptor, std::nullopt, hwQueueIid);
+            });
+      }
+    }
+
+    if (logicalTrack) {
+      emitGenericGpuLogicalDescriptors(
+          ctx,
+          *state,
+          processUuid_,
+          logicalTrack->apiName,
+          logicalTrack->deviceId,
+          logicalTrack->resourceId,
+          logicalTrack->apiUuid,
+          logicalTrack->deviceUuid,
+          logicalTrack->queueUuid,
+          logicalTrack->logicalQueueId);
+    }
+
+    auto packet = ctx.NewTracePacket();
+    packet->set_timestamp(startNs);
+    if (!state->defaultsEmitted) {
+      packet->set_timestamp_clock_id(kClockId);
+    }
+    setSequenceFlags(packet, *state);
+
+    bool needStaticInterned = !state->gpuStaticInternedEmitted;
+    bool needHwQueueSpec = !hwQueueIidOverride.has_value() &&
+        state->gpuHwQueueInterned.find(hwQueueIid) ==
+            state->gpuHwQueueInterned.end();
+
+    InternedItem nameItem{0, false};
+    bool needKernelInterned = false;
+    if (isKernel) {
+      nameItem = internEventName(*state, name);
+      needKernelInterned = state->emittedKernelIids.find(kernelIid) ==
+          state->emittedKernelIids.end();
+    }
+
+    if (needStaticInterned || needHwQueueSpec || nameItem.isNew ||
+        needKernelInterned) {
+      auto* interned = packet->set_interned_data();
+      using Api = perfetto::protos::pbzero::InternedGraphicsContext_Api;
+      Api api =
+          static_cast<Api>(graphicsContextApi_.load(std::memory_order_relaxed));
+      emitGpuStaticInternedData(*interned, *state, api);
+      if (needHwQueueSpec) {
+        emitGpuHwQueueSpecIfNew(
+            *interned, *state, hwQueueIid, resolveQueueName());
+      }
+      if (nameItem.isNew) {
+        writeInternedEventName(*interned, nameItem.iid, name);
+      }
+      if (needKernelInterned) {
+        state->emittedKernelIids.insert(kernelIid);
+        auto* gpuInterned =
+            static_cast<perfetto::protos::pbzero::GpuInternedData*>(interned);
+        auto* kernelMsg = gpuInterned->add_compute_kernels();
+        kernelMsg->set_iid(kernelIid);
+        kernelMsg->set_demangled_name(name);
+      }
+    }
+
+    auto* event = packet->set_gpu_render_stage_event();
+    event->set_event_id(encodeRankEventId(correlationId));
+    event->set_duration(durationNs);
+    if (deviceId >= 0) {
+      event->set_gpu_id(static_cast<int32_t>(deviceId));
+    }
+    event->set_hw_queue_iid(hwQueueIid);
+    event->set_stage_iid(stageIid);
+    event->set_context(kGpuGraphicsContextIid);
+    if (logicalTrack) {
+      event->set_logical_queue_id(logicalTrack->logicalQueueId);
+    }
+    if (isKernel) {
+      event->set_name_iid(nameItem.iid);
+      event->set_kernel_iid(kernelIid);
+    } else {
+      event->set_name(name);
+    }
+  });
+}
+
 template <typename MetadataVisitor>
 void PerfettoTraceLogger::emitBeginEvent(
     const ITraceActivity& activity,
@@ -2881,8 +3585,8 @@ void PerfettoTraceLogger::emitEvent(
   // One logical emit per event, outside the Trace lambda so it
   // doesn't multi-count once per active session.
   enqueuedCount_++;
-  // Resolve the activity's metadata once, outside the lambda (the SDK invokes
-  // the lambda once per active session).
+  // Resolve the activity's metadata once, outside the lambda (the SDK
+  // invokes the lambda once per active session).
   KinetoMetadata md;
   MetadataVisitor metadataVisitor{
       md, jsonFallbackFields_, skipField ? &skipField : nullptr};
