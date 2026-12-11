@@ -1,5 +1,6 @@
 # Owner(s): ["module: inductor"]
 
+import contextlib
 import copy
 import itertools
 import os
@@ -206,6 +207,203 @@ class TestScatterOpt(TestCase):
             )
             self.check_metric()
 
+    @unittest.skipUnless(HAS_GPU, "scatter of a tensor src is rewritten on GPU only")
+    def test_scatter_src_few_indices(self):
+        M, N, K = 1024, 256, 4
+
+        def f(index, src):
+            return torch.zeros(M, N).scatter(1, index, src)
+
+        index = torch.randint(0, N, (M, K))
+        # Row 0 repeats an index: the later entry wins, as in deterministic scatter.
+        index[0] = torch.tensor([3, 3, 7, 3])
+        src = torch.randn(M, K)
+        with DeterministicGuard(True):
+            expect = f(index, src)
+            actual = torch.compile(f)(index, src)
+
+        self.assertEqual(expect, actual, atol=0, rtol=0)
+        self.assertEqual(metrics.num_matches_for_scatter_src_upon_const_tensor, 1)
+
+        # One pointwise pass: read index and src, write the output.
+        self.assertEqual(
+            metrics.num_bytes_accessed,
+            M * N * torch.float.itemsize
+            + M * K * (torch.int64.itemsize + torch.float.itemsize),
+        )
+
+    @unittest.skipUnless(HAS_GPU, "scatter of a tensor src is rewritten on GPU only")
+    def test_topk_backward_deterministic(self):
+        def f(logits):
+            weights, _ = logits.softmax(-1).topk(8)
+            return weights
+
+        logits = torch.randn(512, 128, requires_grad=True)
+        grad = torch.randn(512, 8)
+        # topk's backward is full + scatter. Rewritten, it fuses into the softmax
+        # backward instead of running ATen's deterministic scatter, which sorts.
+        with DeterministicGuard(True):
+            (expect,) = torch.autograd.grad(f(logits), logits, grad)
+            (actual,) = torch.autograd.grad(torch.compile(f)(logits), logits, grad)
+
+        self.assertEqual(expect, actual)
+        self.assertEqual(metrics.num_matches_for_scatter_src_upon_const_tensor, 1)
+
+    @unittest.skipUnless(HAS_GPU, "scatter of a tensor src is rewritten on GPU only")
+    def test_scatter_src_gating(self):
+        def f(index, src, length):
+            zeros = torch.zeros(index.shape[0], length, device=index.device)
+            return zeros.scatter(1, index, src)
+
+        mode_contexts = {
+            "default": contextlib.nullcontext,
+            "deterministic": lambda: config.patch(deterministic=True),
+            "batch_invariant": lambda: config.patch(batch_invariant=True),
+            "deterministic_algorithms": lambda: DeterministicGuard(True),
+        }
+        # mode, device, indices per row, row length, extra src columns, matches
+        cases = [
+            ("default", GPU_TYPE, 1, 64, 0, 1),
+            ("default", GPU_TYPE, 4, 64, 0, 0),
+            ("deterministic", GPU_TYPE, 4, 64, 0, 1),
+            ("batch_invariant", GPU_TYPE, 4, 64, 0, 1),
+            ("deterministic_algorithms", GPU_TYPE, 16, 64, 0, 1),
+            # Past _MAX_SCATTER_SRC_INDICES.
+            ("deterministic_algorithms", GPU_TYPE, 17, 64, 0, 0),
+            # 8 x 2**14 is _MAX_SCATTER_SRC_COMPARES; one more position is past it.
+            ("deterministic_algorithms", GPU_TYPE, 8, 2**14, 0, 1),
+            ("deterministic_algorithms", GPU_TYPE, 8, 2**14 + 1, 0, 0),
+            # src is wider than the index, so slice i of src is not index i's value.
+            ("default", GPU_TYPE, 1, 64, 1, 0),
+            ("deterministic_algorithms", "cpu", 1, 64, 0, 0),
+        ]
+        for mode, device, k, length, extra_src, matches in cases:
+            with (
+                self.subTest(
+                    mode=mode, device=device, k=k, length=length, extra_src=extra_src
+                ),
+                fresh_cache(),
+                mode_contexts[mode](),
+            ):
+                torch._dynamo.reset()
+                metrics.reset()
+
+                # Distinct indices per row: outside deterministic algorithms, eager
+                # scatter picks any of a repeated index's values.
+                index = torch.rand(4, length, device=device).argsort(-1)[:, :k]
+                src = torch.randn(4, k + extra_src, device=device)
+                actual = torch.compile(f)(index, src, length)
+
+                self.assertEqual(actual, f(index, src, length))
+                self.assertEqual(
+                    metrics.num_matches_for_scatter_src_upon_const_tensor, matches
+                )
+
+    @unittest.skipUnless(HAS_GPU, "scatter of a tensor src is rewritten on GPU only")
+    def test_scatter_src_edge_cases(self):
+        with self.subTest(case="int64_src_float_fill"), fresh_cache():
+            torch._dynamo.reset()
+            metrics.reset()
+
+            def f_int(index, src):
+                full = torch.full((4, 8), 1.5, dtype=torch.int64)
+                return full.scatter(1, index, src)
+
+            index = torch.randint(0, 8, (4, 1))
+            # Exact only in int64: a float round trip loses the low bits.
+            src = torch.full((4, 1), 2**53 + 1)
+            out = torch.compile(f_int)(index, src)
+
+            self.assertEqual(out, f_int(index, src), atol=0, rtol=0)
+            self.assertEqual(metrics.num_matches_for_scatter_src_upon_const_tensor, 1)
+
+        functions = {
+            "topk_1": lambda x: x.softmax(-1).topk(1).values.sum(),
+            "topk_4": lambda x: (x.softmax(-1).topk(4).values * torch.arange(4)).sum(),
+            "sort": lambda x: (x.sort(-1).values * torch.arange(x.shape[-1])).sum(),
+        }
+        # A dynamic row length is read through its hint for the compare cap, so more
+        # than one index per row still matches, with no guard.
+        # case, function, dims marked dynamic (None: dynamic=True), shapes of the two
+        # calls, deterministic, matches
+        cases = [
+            ("dynamic_true", "topk_1", None, ((8, 16), (16, 24)), False, 1),
+            ("dynamic_true_k4", "topk_4", None, ((8, 16), (16, 24)), True, 1),
+            ("dynamic_rows", "topk_4", (0,), ((8, 16), (16, 16)), True, 1),
+            ("dynamic_row_length", "topk_4", (1,), ((8, 16), (8, 24)), True, 1),
+            # Dynamic indices per row must not match, nor pin the size.
+            ("dynamic_indices", "sort", (1,), ((8, 16), (8, 24)), True, 0),
+        ]
+        for case, name, dynamic_dims, shapes, deterministic, matches in cases:
+            with (
+                self.subTest(case=case),
+                fresh_cache(),
+                DeterministicGuard(deterministic),
+            ):
+                torch._dynamo.reset()
+                metrics.reset()
+                counters.clear()
+
+                fn = functions[name]
+                compiled = torch.compile(fn, dynamic=dynamic_dims is None)
+                for shape in shapes:
+                    x = torch.randn(shape, requires_grad=True)
+                    x_ref = x.detach().clone().requires_grad_()
+                    for dim in dynamic_dims or ():
+                        torch._dynamo.mark_dynamic(x, dim)
+                    compiled(x).backward()
+                    fn(x_ref).backward()
+                    self.assertEqual(x.grad, x_ref.grad)
+
+                self.assertEqual(counters["stats"]["unique_graphs"], 1)
+                self.assertEqual(
+                    metrics.num_matches_for_scatter_src_upon_const_tensor, matches
+                )
+
+        # 8 indices on 16385-long rows are past _MAX_SCATTER_SRC_COMPARES. The cap
+        # rejects before the row counts are compared, so it adds no guard: 6 index
+        # rows, then 16, reuse one graph.
+        def scatter_topk(like, scores):
+            values, index = scores.topk(8)
+            return torch.zeros_like(like).scatter(1, index, values)
+
+        with (
+            self.subTest(case="max_compares_no_guard"),
+            fresh_cache(),
+            DeterministicGuard(True),
+        ):
+            torch._dynamo.reset()
+            metrics.reset()
+            counters.clear()
+            like = torch.empty(16, 2**14 + 1)
+            scores = torch.randn(16, 2**14 + 1)
+            compiled = torch.compile(scatter_topk, dynamic=True)
+            for rows in (6, 16):
+                self.assertEqual(
+                    compiled(like, scores[:rows]), scatter_topk(like, scores[:rows])
+                )
+            self.assertEqual(counters["stats"]["unique_graphs"], 1)
+            self.assertEqual(metrics.num_matches_for_scatter_src_upon_const_tensor, 0)
+
+        with (
+            self.subTest(case="unbacked_indices"),
+            fresh_cache(),
+            torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True),
+        ):
+            torch._dynamo.reset()
+            metrics.reset()
+
+            def f_unbacked(x):
+                return (x[x > 0].sort().values * 2).sum()
+
+            x = torch.randn(16, requires_grad=True)
+            x_ref = x.detach().clone().requires_grad_()
+            torch.compile(f_unbacked)(x).backward()
+            f_unbacked(x_ref).backward()
+
+            self.assertEqual(x.grad, x_ref.grad)
+            self.assertEqual(metrics.num_matches_for_scatter_src_upon_const_tensor, 0)
+
     def test_cross_entropy_loss(self):
         """
         Match full+scatter in CEL and replaces it with a pointwise.
@@ -352,7 +550,7 @@ class TestScatterOpt(TestCase):
                     metrics.num_matches_for_scatter_add_upon_zeros,
                     int(device != "cpu" and k <= 8),
                 )
-                # full + scatter keeps one index per row.
+                # full + scatter of a value keeps one index per row.
                 self.assertEqual(metrics.num_matches_for_scatter_upon_const_tensor, 0)
 
         for device, dynamic in itertools.product(devices, (False, True)):
@@ -428,7 +626,8 @@ class TestScatterOpt(TestCase):
             self.assertIn("tl.device_assert", "\n".join(code))
 
         # Inductor's scatter_add atomics are neither deterministic nor batch-invariant.
-        # Its scatter of one value is both, and full + scatter keeps one index per row.
+        # Its scatter of one value is both, so full + scatter of a value keeps one
+        # index per row.
         modes = {
             "deterministic": config.patch(deterministic=True),
             "batch_invariant": config.patch(batch_invariant=True),
@@ -565,6 +764,18 @@ class TestScatterOpt(TestCase):
                 self.assertEqual(torch.compile(g)(idx), g(idx))
                 self.assertEqual(metrics.num_matches_for_scatter_upon_const_tensor, 0)
 
+            with self.subTest(op="scatter_src", idx_dim=idx.dim()), fresh_cache():
+                torch._dynamo.reset()
+                metrics.reset()
+
+                def h(idx):
+                    return torch.zeros(()).scatter(0, idx, torch.full(idx.shape, 2.0))
+
+                self.assertEqual(torch.compile(h)(idx), h(idx))
+                self.assertEqual(
+                    metrics.num_matches_for_scatter_src_upon_const_tensor, 0
+                )
+
     @unittest.skipUnless(HAS_GPU, "scatter_add_upon_zeros runs on GPU only")
     def test_scatter_add_edge_cases(self):
         with self.subTest(case="bool_dtype"), fresh_cache():
@@ -696,22 +907,28 @@ class TestScatterOpt(TestCase):
 
         # An empty index may be wider than the output (eager skips its shape check).
         # The where would take the index's width.
-        for op in ("scatter", "scatter_add"):
+        scatters = {
+            "scatter": lambda zeros, idx, src: zeros.scatter(1, idx, 1.0),
+            "scatter_src": lambda zeros, idx, src: zeros.scatter(1, idx, src),
+            "scatter_add": lambda zeros, idx, src: zeros.scatter_add(1, idx, src),
+        }
+        for op, scatter in scatters.items():
             with self.subTest(case="empty_index_wider", op=op), fresh_cache():
                 torch._dynamo.reset()
                 metrics.reset()
 
                 def f_wide(idx, src):
-                    zeros = torch.zeros(0, 4, 5)
-                    if op == "scatter":
-                        return zeros.scatter(1, idx, 1.0)
-                    return zeros.scatter_add(1, idx, src)
+                    return scatter(torch.zeros(0, 4, 5), idx, src)
 
                 idx = torch.zeros(0, 1, 10, dtype=torch.int64)
                 src = torch.zeros(0, 1, 10)
                 self.assertEqual(torch.compile(f_wide)(idx, src), f_wide(idx, src))
-                self.assertEqual(metrics.num_matches_for_scatter_upon_const_tensor, 0)
-                self.assertEqual(metrics.num_matches_for_scatter_add_upon_zeros, 0)
+                matches = (
+                    metrics.num_matches_for_scatter_upon_const_tensor
+                    + metrics.num_matches_for_scatter_src_upon_const_tensor
+                    + metrics.num_matches_for_scatter_add_upon_zeros
+                )
+                self.assertEqual(matches, 0)
 
     def test_scatter_add_unbacked_rows_not_matched(self):
         def f_add(x, mask):
