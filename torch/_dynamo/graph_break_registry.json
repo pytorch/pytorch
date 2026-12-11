@@ -2993,6 +2993,16 @@
       ]
     }
   ],
+  "GB1266": [
+    {
+      "Gb_type": "Unmodeled generator name",
+      "Context": "str(self)",
+      "Explanation": "Dynamo does not know this generator's __name__ and __qualname__: it implements a polyfill or was created outside the compiled region.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
   "GB7312": [
     {
       "Gb_type": "failed to bind arguments when attempting to inline",

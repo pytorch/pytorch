@@ -2148,7 +2148,10 @@ class VariableBuilder:
             genfn = LocalGeneratorFunctionVariable.create(
                 VariableTracker.build(self.tx, fn)
             )
-            return genfn.call_function(self.tx, args, {})
+            gen = genfn.call_function(self.tx, args, {})
+            # fn is rebuilt from the code, so its names are not the generator's.
+            gen.gi_name = gen.gi_qualname = None
+            return gen
         elif isinstance(value, contextvars.ContextVar):
             from .misc import ContextVarVariable
 
