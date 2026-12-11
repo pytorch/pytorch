@@ -45,6 +45,7 @@ from torch._refs import (
 )
 from torch.fx.experimental.symbolic_shapes import (
     guard_or_false,
+    has_free_unbacked_symbols,
     optimization_hint,
     statically_known_true,
     sym_eq,
@@ -1015,7 +1016,11 @@ def _restride_like(
     # size-1 dims. Skip the copy when the strides already match, so the result
     # can still be fused into its consumers.
     dense = utils.is_non_overlapping_and_dense_or_false(self)
-    if dense and not statically_known_true(sym_eq(result.stride(), self.stride())):
+    if (
+        dense
+        and not has_free_unbacked_symbols(self.stride())
+        and not statically_known_true(sym_eq(result.stride(), self.stride()))
+    ):
         return prims.copy_strided(result, self.stride())
     return result.clone() if permuted else result
 
