@@ -2,6 +2,7 @@
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, cast
+from unittest import mock
 
 import torch
 from torch import nn, optim
@@ -196,6 +197,71 @@ class TestRuntimeEstimator(TestCase):
         # No accuracy check for benchmark in CI as it is highly variable
         # self.assertAlmostEqual(benchmark_accuracy, 1.0, delta=0.2)
         # self.assertAlmostEqual(roofline_accuracy, 1.0, delta=0.4)
+
+
+class TestRuntimeEstimatorDeviceSelection(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_prefers_accelerator_operand(self):
+        measured, has_tensor_operands = RuntimeEstimator._select_measured_device(
+            [torch.device("cpu"), torch.device("cuda:1")]
+        )
+        self.assertEqual(measured, torch.device("cuda:1"))
+        self.assertTrue(has_tensor_operands)
+
+    def test_cpu_and_meta_only_operands_are_not_selected(self):
+        for device in (torch.device("cpu"), torch.device("meta")):
+            measured, has_tensor_operands = RuntimeEstimator._select_measured_device(
+                [device]
+            )
+            self.assertIsNone(measured)
+            self.assertTrue(has_tensor_operands)
+
+    def test_no_tensor_operands(self):
+        measured, has_tensor_operands = RuntimeEstimator._select_measured_device([])
+        self.assertIsNone(measured)
+        self.assertFalse(has_tensor_operands)
+
+    def test_calls_device_module_with_supported_signature(self):
+        def with_device(device=None):
+            return ("with_device", device)
+
+        def without_device():
+            return ("without_device",)
+
+        self.assertEqual(
+            RuntimeEstimator._call_with_optional_device(with_device, "dev"),
+            ("with_device", "dev"),
+        )
+        self.assertEqual(
+            RuntimeEstimator._call_with_optional_device(without_device, "dev"),
+            ("without_device",),
+        )
+
+    def test_cpu_operands_do_not_create_accelerator_events(self):
+        self._assert_no_accelerator_events(torch.zeros(4))
+
+    def test_meta_operands_do_not_create_accelerator_events(self):
+        self._assert_no_accelerator_events(torch.zeros(4, device="meta"))
+
+    def _assert_no_accelerator_events(self, tensor):
+        device_module = mock.Mock()
+        with (
+            mock.patch.object(
+                RuntimeEstimator, "fake_mode", FakeTensorMode(), create=True
+            ),
+            mock.patch.object(
+                torch.accelerator,
+                "current_accelerator",
+                return_value=torch.device("cuda"),
+            ),
+            mock.patch("torch.get_device_module", return_value=device_module),
+        ):
+            with self.assertRaises(NotImplementedError):
+                RuntimeEstimator._maybe_run_and_benchmark_fallback_kernel(
+                    torch.ops.aten.neg.default, (tensor,), {}, NotImplementedError
+                )
+        device_module.Event.assert_not_called()
 
 
 instantiate_device_type_tests(

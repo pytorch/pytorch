@@ -1,4 +1,5 @@
 # Owner(s): ["module: unknown"]
+import inspect
 import logging
 from collections import defaultdict
 from typing import Any, Self, TYPE_CHECKING
@@ -104,6 +105,34 @@ class RuntimeEstimator(TorchDispatchMode):
         self.mod_bw_post_order: list[str] = []
         self.total_runtime: float = 0.0
 
+    @staticmethod
+    def _select_measured_device(devices):
+        """Return the device to time and whether any tensor operand was seen.
+
+        The first accelerator operand wins, so a leading CPU destination or index
+        does not hide an accelerator operand. ``None`` means either there was no
+        tensor operand (factory ops, fall back to the current accelerator) or
+        every operand was cpu/meta (nothing to time on an accelerator).
+        """
+        devices = list(devices)
+        measured = next((d for d in devices if d.type not in ("cpu", "meta")), None)
+        return measured, bool(devices)
+
+    @staticmethod
+    def _call_with_optional_device(fn, device):
+        """Call a device-module helper with or without the device argument.
+
+        The modules differ: ``torch.cuda.current_stream(device)`` and
+        ``torch.npu.current_stream(device)`` take a device, while
+        ``torch.mps.current_stream()`` and ``torch.mps.synchronize()`` take no
+        arguments.
+        """
+        try:
+            takes_device = bool(inspect.signature(fn).parameters)
+        except (TypeError, ValueError):
+            takes_device = True
+        return fn(device) if takes_device else fn()
+
     # Adapted from: https://github.com/pytorch/pytorch/blob/9b902b3ee3bd608a19543362b66bf06c373dd374/torch/_subclasses/fake_tensor.py#L1969
     # NB: returns fake tensors
     @classmethod
@@ -164,37 +193,31 @@ class RuntimeEstimator(TorchDispatchMode):
             # Time on the measured tensors' device: the current accelerator can
             # differ from it when several backends are visible. Prefer an
             # accelerator operand over a leading CPU/meta one.
-            measured_device = next(
-                (
-                    t.device
-                    for t in flat_args
-                    if isinstance(t, torch.Tensor)
-                    and t.device.type not in ("cpu", "meta")
-                ),
-                None,
+            measured_device, has_tensor_operands = cls._select_measured_device(
+                t.device for t in flat_args if isinstance(t, torch.Tensor)
             )
             if measured_device is None:
+                if has_tensor_operands:
+                    # cpu/meta-only operands: there is nothing to time on an
+                    # accelerator, so do not record accelerator events for them.
+                    raise orig_not_implemented_exception
                 accelerator = torch.accelerator.current_accelerator()
                 if accelerator is None:
                     raise orig_not_implemented_exception
                 measured_device = torch.device(
                     accelerator.type, torch.accelerator.current_device_index()
                 )
-            if measured_device.type in ("cpu", "meta"):
-                # These devices have no timed event API from get_device_module.
-                raise orig_not_implemented_exception
             device_module = torch.get_device_module(measured_device)
             start_event = device_module.Event(enable_timing=True)
             end_event = device_module.Event(enable_timing=True)
-            # torch.accelerator takes the device explicitly, so this also works
-            # for backends whose own current_stream()/synchronize() take no
-            # arguments (e.g. MPS).
-            stream = torch.accelerator.current_stream(measured_device)
+            stream = cls._call_with_optional_device(
+                device_module.current_stream, measured_device
+            )
             start_event.record(stream)
             for _ in range(actual_iters):
                 func(*args, **kwargs)
             end_event.record(stream)
-            torch.accelerator.synchronize(measured_device)
+            cls._call_with_optional_device(device_module.synchronize, measured_device)
             try:
                 event_time = start_event.elapsed_time(end_event)
             except RuntimeError:
