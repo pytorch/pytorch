@@ -5,20 +5,19 @@ import enum
 import inspect
 import logging
 import operator
-import sys
 import traceback
 import types
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from dataclasses import fields, is_dataclass
-from typing import Any, cast, TypeVar
-from typing_extensions import Never
+from typing import Any, cast, Never, TypeVar
 
 import torch
 import torch.fx.traceback as fx_traceback
 from torch._C import _fx_map_arg as map_arg
 from torch._library.opaque_object import is_opaque_constant_type
 from torch._logging import getArtifactLogger
+from torch._utils import normalize_path_separator
 from torch.utils._pytree import tree_map_
 from torch.utils._traceback import CapturedTraceback
 
@@ -305,7 +304,9 @@ class TracerBase:
                 for frame in user_stack_summary
                 if (
                     frame.name == "forward"
-                    or frame.filename.endswith("torch/__init__.py")
+                    or normalize_path_separator(frame.filename).endswith(
+                        "torch/__init__.py"
+                    )
                     or (frame.filename, frame.name) in _STACK_TRACE_ANCHORS
                 )
             ]
@@ -398,7 +399,8 @@ class TracerBase:
         while frame:
             frame = frame.f_back
             if frame and all(
-                not frame.f_code.co_filename.endswith(file) for file in pt_files
+                not normalize_path_separator(frame.f_code.co_filename).endswith(file)
+                for file in pt_files
             ):
                 break
 
@@ -690,14 +692,9 @@ class Proxy:
         if calling_frame is None:
             raise AssertionError("frame.f_back is None")
         inst_list = list(dis.get_instructions(calling_frame.f_code))
-        if sys.version_info >= (3, 11):
-            from bisect import bisect_left
+        from bisect import bisect_left
 
-            inst_idx = bisect_left(
-                inst_list, calling_frame.f_lasti, key=lambda x: x.offset
-            )
-        else:
-            inst_idx = calling_frame.f_lasti // 2
+        inst_idx = bisect_left(inst_list, calling_frame.f_lasti, key=lambda x: x.offset)
         inst = inst_list[inst_idx]
         if inst.opname == "UNPACK_SEQUENCE":
             return (self[i] for i in range(inst.argval))  # type: ignore[index]
@@ -718,12 +715,9 @@ class Proxy:
             if calling_frame is None:
                 raise AssertionError("frame.f_back is None")
             insts = list(dis.get_instructions(calling_frame.f_code))
-            if sys.version_info >= (3, 11):
-                from bisect import bisect_left
+            from bisect import bisect_left
 
-                cur = bisect_left(insts, calling_frame.f_lasti, key=lambda x: x.offset)
-            else:
-                cur = calling_frame.f_lasti // 2
+            cur = bisect_left(insts, calling_frame.f_lasti, key=lambda x: x.offset)
             inst = insts[cur]
 
             if inst.opname == "POP_JUMP_IF_TRUE":
