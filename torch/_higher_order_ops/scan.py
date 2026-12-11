@@ -813,6 +813,7 @@ class ScanAutogradImpl:
             set(xs_phs),
             set(additional_inputs_phs),
         )
+        fw_output_node_set = set(fw_outputs)
 
         if len(self.forward_intermediates_handling_policies) != 0:
             raise AssertionError(
@@ -840,6 +841,13 @@ class ScanAutogradImpl:
                     ScanForwardIntermediatesHandlingPolicy.REMOVE_ADDITIONAL_INPUTS
                 )
                 intermediate_idx_to_ph_idx[i] = ph_idx[out]
+            elif out in fw_output_node_set:
+                # The forward output is also saved for backward (e.g. the
+                # carry is the output of tanh).  scan_op requires its outputs
+                # and saved intermediates to be alias free, so save a copy.
+                self.forward_intermediates_handling_policies.append(
+                    ScanForwardIntermediatesHandlingPolicy.CLONE
+                )
             else:
                 self.forward_intermediates_handling_policies.append(
                     ScanForwardIntermediatesHandlingPolicy.KEEP

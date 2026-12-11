@@ -1952,6 +1952,18 @@ class ScanModels:
 
             return scan_op(combine_fn, init, xs, dim=self.dim, reverse=self.reverse)
 
+    class TanhCarrySavedForBackward(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.linear = torch.nn.Linear(4, 4, dtype=torch.float64)
+
+        def forward(self, scan_op, init, xs):
+            def combine_fn(carry, x):
+                new_carry = torch.tanh(self.linear(carry) + x)
+                return new_carry, new_carry.clone()
+
+            return scan_op(combine_fn, init, xs)
+
     class ScanConv(torch.nn.Module):
         def __init__(self, reverse, dim):
             super().__init__()
@@ -2259,6 +2271,21 @@ class ScanTests(TestCase):
         model1_out = model1(scan, *cloned_inputs)
         model2_out = model2(scan, *cloned_inputs)
         self.assertEqual(model1_out, model2_out)
+
+    @parametrize("dynamic", [True, False])
+    def test_scan_carry_saved_for_backward(self, dynamic):
+        # https://github.com/pytorch/pytorch/issues/195977
+        # tanh's backward saves its output, which is also the carry emitted by
+        # the scan.  The saved intermediate must not alias the forward output.
+        init = torch.randn(2, 4, dtype=torch.float64)
+        xs = torch.randn(5, 2, 4, dtype=torch.float64)
+        self._run_test(
+            model=ScanModels.TanhCarrySavedForBackward(),
+            inputs=(init, xs),
+            device="cpu",
+            dynamic=dynamic,
+            autograd=True,
+        )
 
     @requires_gpu
     @parametrize("device", ["cpu", GPU_TYPE])
