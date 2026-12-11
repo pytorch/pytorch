@@ -784,6 +784,8 @@ class CachingAutotuner(KernelInterface):
             [] if reset_to_zero_arg_names is None else reset_to_zero_arg_names
         )
         self.optimize_mem = optimize_mem
+        # Most bytes that bench() lets clones of mutated args take; see bench().
+        self._clone_room_limit: int | None = None
         cached_config = lookup_autotune_config(
             size_hints, fn, self.inductor_meta, heuristic_type
         )
@@ -1873,18 +1875,43 @@ class CachingAutotuner(KernelInterface):
         if with_profiler and not autograd_profiler._is_profiler_enabled:
             from torch._inductor.utils import do_bench_using_profiling
 
-            return do_bench_using_profiling(kernel_call, warmup=10, rep=40)
+            benchmark: Callable[[], float] = functools.partial(
+                do_bench_using_profiling, kernel_call, warmup=10, rep=40
+            )
+        else:
+            benchmark_kwargs = (
+                {}
+                if self.device_props.type == "cpu"
+                else {"rep": 40, "is_vetted_benchmarking": True}
+            )
+            benchmark = functools.partial(
+                benchmarker.benchmark,
+                fn=kernel_call,
+                device=self.device_props.type,
+                **benchmark_kwargs,  # type: ignore[arg-type]
+            )
 
-        benchmark_kwargs = (
-            {}
-            if self.device_props.type == "cpu"
-            else {"rep": 40, "is_vetted_benchmarking": True}
-        )
-        result = benchmarker.benchmark(
-            fn=kernel_call,
-            device=self.device_props.type,
-            **benchmark_kwargs,  # type: ignore[arg-type]
-        )
+        result = benchmark()
+
+        # The benchmark's flush buffer raises peak memory. If that made room to clone
+        # args restored from CPU, re-time once with clones and freeze `_clone_room_limit`
+        # so later configs clone the same args.
+        # TODO: copying mutated float args once outside the timed loop
+        # (pytorch/pytorch#207294) removes per-launch copies; this re-time then remains
+        # only for non-float mutated args.
+        if result != float("inf") and cpu_copies:
+            if self._clone_room_limit is None:
+                self._clone_room_limit = self._clone_room()
+
+            next_without_room = self._mutated_args_without_clone_room(*args, **kwargs)
+
+            # A strict subset: memory in use can grow between reads.
+            if len(next_without_room) < len(cpu_copies) and all(
+                name in cpu_copies for name, _ in next_without_room
+            ):
+                cpu_copies = {name: cpu_copies[name] for name, _ in next_without_room}
+                result = benchmark()
+
         # benchmarker.benchmark() only returns float("inf") when catching an
         # "invalid configuration" exception - all other exceptions are re-raised.
         # Therefore, if result is inf here, it must be due to invalid config.
@@ -1902,28 +1929,50 @@ class CachingAutotuner(KernelInterface):
         copy to cpu and restore them after each iteration. Figure out the args
         to be copied and do the copying.
         """
-        if not self.optimize_mem:
-            return {}
-
         copies = {}
-        try:
-            if torch.accelerator.current_accelerator() is None:
-                # No initialized accelerator; skip memory-optimized path
-                return {}
-            budget = (
-                torch.accelerator.max_memory_allocated()
-                - torch.accelerator.memory_allocated()
+        for name, arg in self._mutated_args_without_clone_room(*args, **kwargs):
+            required_storage_length = compute_required_storage_length(
+                arg.size(),
+                arg.stride(),
+                0,
             )
-        except RuntimeError:
-            # Possibly a custom CUDA allocator, see https://github.com/pytorch/pytorch/issues/163257
-            return {}
+            cpu_arg = torch.empty_strided(
+                (required_storage_length,),
+                (1,),
+                dtype=arg.dtype,
+                device="cpu",
+                pin_memory=True,
+            )
+            cpu_arg.copy_(
+                arg.as_strided((required_storage_length,), (1,)),
+                non_blocking=True,
+            )
+            copies[name] = (arg, cpu_arg)
+        return copies
 
-        def maybe_copy(name, arg):
+    def _mutated_args_without_clone_room(self, *args, **kwargs):
+        """List the mutated GPU args whose clones would raise the peak memory.
+
+        The smallest args take the room first, so more room only shortens the list.
+
+        Example: _clone_room() is 150 MB, and the mutated in_ptr0 and in_ptr1 are
+        120 MB and 60 MB. in_ptr1 fits and leaves 90 MB:
+            -> [("in_ptr0", in_ptr0)]
+        """
+        if not self.optimize_mem:
+            return []
+
+        budget = self._clone_room()
+        if budget is None:
+            return []
+
+        mutated_args = []
+
+        def add_if_mutated(name, arg):
             if name in self.mutated_arg_names and arg.device.type in (
                 "cuda",
                 "xpu",
             ):
-                nonlocal budget
                 if not isinstance(arg, torch.Tensor):
                     raise AssertionError(
                         f"Expected torch.Tensor for mutated arg, got {type(arg)}"
@@ -1934,29 +1983,41 @@ class CachingAutotuner(KernelInterface):
                     0,
                 )
                 size = required_storage_length * arg.element_size()
-                if size > budget:
-                    cpu_arg = torch.empty_strided(
-                        (required_storage_length,),
-                        (1,),
-                        dtype=arg.dtype,
-                        device="cpu",
-                        pin_memory=True,
-                    )
-                    cpu_arg.copy_(
-                        arg.as_strided((required_storage_length,), (1,)),
-                        non_blocking=True,
-                    )
-                    copies[name] = (arg, cpu_arg)
-                else:
-                    budget -= size
+                mutated_args.append((size, name, arg))
 
         for name, arg in zip(self.fn.arg_names, args):
-            maybe_copy(name, arg)
+            add_if_mutated(name, arg)
 
         for name, arg in kwargs.items():
-            maybe_copy(name, arg)
+            add_if_mutated(name, arg)
 
-        return copies
+        # Smallest first; args of equal size keep their order (sorted() is stable).
+        args_without_room = []
+        for size, name, arg in sorted(mutated_args, key=lambda item: item[0]):
+            if size > budget:
+                args_without_room.append((name, arg))
+            else:
+                budget -= size
+        return args_without_room
+
+    def _clone_room(self) -> int | None:
+        """Bytes that clones of mutated args can take: the room under the peak memory,
+        at most `_clone_room_limit`. None without memory counters."""
+        try:
+            if torch.accelerator.current_accelerator() is None:
+                # No initialized accelerator; skip memory-optimized path
+                return None
+            room = (
+                torch.accelerator.max_memory_allocated()
+                - torch.accelerator.memory_allocated()
+            )
+        except RuntimeError:
+            # Possibly a custom CUDA allocator, see https://github.com/pytorch/pytorch/issues/163257
+            return None
+
+        if self._clone_room_limit is not None:
+            room = min(room, self._clone_room_limit)
+        return room
 
     def restore_args_from_cpu(self, cpu_copies):
         for pair in cpu_copies.values():
