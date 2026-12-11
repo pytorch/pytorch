@@ -95,11 +95,12 @@ using PtrInfo = ska::flat_hash_map<void*, PtrUsage>;
 PtrInfo ptr_info;
 std::vector<void*> ungraphed_ptrs_defer_free_until_no_capture;
 
-// These two help setMemoryFraction limit the amount of memory
-// used by PyTorch in particular (as opposed to other libraries
-// in the same process that might be sharing the same cudaMemPool_t).
+// These track per-device memory limits configured via setMemoryFraction
+// (as opposed to other libraries in the same process that might be sharing
+// the same cudaMemPool_t).
 std::vector<size_t> pytorch_used_bytes;
 std::vector<size_t> pytorch_memory_limits;
+std::vector<bool> pytorch_memory_limit_set;
 
 // Graph-specific helpers
 
@@ -179,6 +180,7 @@ inline void lazy_init_device(c10::DeviceIndex device) {
 
     pytorch_used_bytes[device] = 0;
     pytorch_memory_limits[device] = UINT64_MAX;
+    pytorch_memory_limit_set[device] = false;
 
     devs_initialized_flags[device] = true;
   }
@@ -362,6 +364,37 @@ void mallocAsync(
     err = cudaErrorMemoryAllocation;
   } else {
     err = cudaMallocAsync(devPtr, size, stream);
+    if (err == cudaSuccess && pytorch_memory_limit_set[device] &&
+        !capture_underway) {
+      // Cross-stream frees (record_stream) are enqueued on
+      // dummy_unifying_free_streams[device] and immediately subtracted from
+      // pytorch_used_bytes, so reserved pool backing can grow past the user
+      // limit while those frees are still pending. Drain and trim once if the
+      // allocation pushed the pool's reserved memory over the configured limit.
+      cudaMemPool_t mempool = nullptr;
+      uint64_t reserved = 0;
+      const uint64_t limit = pytorch_memory_limits[device];
+      if (cudaDeviceGetDefaultMemPool(&mempool, device) == cudaSuccess &&
+          cudaMemPoolGetAttribute(
+              mempool, cudaMemPoolAttrReservedMemCurrent, &reserved) ==
+              cudaSuccess &&
+          reserved > limit) {
+        (void)cudaFreeAsync(*devPtr, stream);
+        *devPtr = nullptr;
+        cudaError_t sync_err =
+            cudaStreamSynchronize(dummy_unifying_free_streams[device].stream);
+        if (sync_err == cudaSuccess) {
+          sync_err = cudaStreamSynchronize(stream);
+        }
+        if (sync_err == cudaSuccess) {
+          uint64_t target = (limit > size) ? (limit - size) : 0;
+          (void)cudaMemPoolTrimTo(mempool, target);
+          err = cudaMallocAsync(devPtr, size, stream);
+        } else {
+          err = sync_err;
+        }
+      }
+    }
     if (err == cudaErrorMemoryAllocation) {
       // Before declaring OOM, reclaim freed-but-cached pool backing and retry
       // once. PyTorch sets the pool's releaseThreshold to UINT64_MAX, so freed
@@ -371,11 +404,16 @@ void mallocAsync(
       cudaMemPool_t mempool = nullptr;
       if (cudaDeviceGetDefaultMemPool(&mempool, device) == cudaSuccess) {
         // Sync first: cudaMemPoolTrimTo only releases backing whose frees have
-        // completed. Use the raw API rather than c10::cuda::stream_synchronize
-        // to avoid taking the GIL while holding the allocator lock. A sync
-        // failure is a device fault, not a recoverable OOM, so surface it
-        // instead of retrying.
+        // completed. Also synchronize dummy_unifying_free_streams[device] so
+        // pending record_stream frees can be reclaimed. Use the raw API rather
+        // than c10::cuda::stream_synchronize to avoid taking the GIL while
+        // holding the allocator lock. A sync failure is a device fault, not a
+        // recoverable OOM, so surface it instead of retrying.
         cudaError_t sync_err = cudaStreamSynchronize(stream);
+        if (sync_err == cudaSuccess) {
+          sync_err =
+              cudaStreamSynchronize(dummy_unifying_free_streams[device].stream);
+        }
         if (sync_err == cudaSuccess) {
           (void)cudaMemPoolTrimTo(mempool, 0);
           err = cudaMallocAsync(devPtr, size, stream);
@@ -469,6 +507,7 @@ struct CudaMallocAsyncAllocator : public CUDAAllocator {
       dummy_unifying_free_streams.resize(dev_count);
       pytorch_used_bytes.resize(dev_count);
       pytorch_memory_limits.resize(dev_count);
+      pytorch_memory_limit_set.resize(dev_count, false);
       return true;
     }(dev_count);
     (void)called;
@@ -517,14 +556,18 @@ struct CudaMallocAsyncAllocator : public CUDAAllocator {
     C10_CUDA_CHECK(cudaMemGetInfo(&device_free, &device_total));
     pytorch_memory_limits[device] =
         static_cast<uint64_t>(fraction * static_cast<double>(device_total));
+    pytorch_memory_limit_set[device] = (fraction < 1.0);
 
-    // Alternative: Instead of a manual hard limit, we could use
-    // cudaMemPoolSetAttribute(mempool, cudaMemPoolAttrReleaseThreshold,
-    // &threshold); This is a soft hint: The driver allows the pool's reserved
-    // memory to spike above threshold in regions of high cudaMallocAsync
-    // demand, but opportunistically trims reserved memory back to threshold
-    // when the memory in use is < threshold. I don't like this because it
-    // introduces performance nondeterminism.
+    cudaMemPool_t mempool = nullptr;
+    C10_CUDA_CHECK(cudaDeviceGetDefaultMemPool(&mempool, device));
+    uint64_t threshold = pytorch_memory_limit_set[device]
+        ? pytorch_memory_limits[device]
+        : UINT64_MAX;
+    C10_CUDA_CHECK(cudaMemPoolSetAttribute(
+        mempool, cudaMemPoolAttrReleaseThreshold, &threshold));
+    if (pytorch_memory_limit_set[device]) {
+      C10_CUDA_CHECK(cudaMemPoolTrimTo(mempool, pytorch_memory_limits[device]));
+    }
   }
 
   std::vector<StreamSegmentSize> getExpandableSegmentSizes(
