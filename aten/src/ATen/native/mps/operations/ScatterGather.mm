@@ -51,22 +51,6 @@ static int64_t dense_inner_size(const Tensor& output, int64_t dim) {
   return inner;
 }
 
-// Metal's [[thread_position_in_grid]] is at most a `uint`, so chunk the
-// dispatch when index.numel() exceeds UINT_MAX. Each chunk reads
-// `tid_offset` and adds it to its local thread index.
-template <typename SetArgsFn>
-static void dispatch_chunked(id<MTLComputeCommandEncoder> encoder,
-                             id<MTLComputePipelineState> pso,
-                             int64_t total,
-                             SetArgsFn set_args) {
-  const int64_t chunk_size = std::numeric_limits<uint32_t>::max();
-  for (int64_t off = 0; off < total; off += chunk_size) {
-    const int64_t this_chunk = std::min<int64_t>(chunk_size, total - off);
-    set_args(off);
-    mtl_dispatch1DJob(encoder, pso, this_chunk);
-  }
-}
-
 // In-place scatter with reduce='set'. `self` already holds the output's
 // initial contents (scatter_impl in TensorAdvancedIndexing.cpp does the
 // self->out copy before invoking the stub).
@@ -92,7 +76,7 @@ static void scatter_set_metal(const Tensor& self, int64_t dim, const Tensor& ind
         auto pso = lib.getPipelineStateForFunc(
             fmt::format("scatter_set_dense_{}_{}", scalarToMetalTypeString(self), scalarToMetalTypeString(index)));
         [encoder setComputePipelineState:pso];
-        dispatch_chunked(encoder, pso, total, [&](int64_t tid_offset) {
+        mtl_dispatch1DJobChunked(encoder, pso, total, [&](int64_t tid_offset) {
           mtl_setArgs(encoder,
                       self,
                       src,
@@ -109,7 +93,7 @@ static void scatter_set_metal(const Tensor& self, int64_t dim, const Tensor& ind
         auto pso = lib.getPipelineStateForFunc(
             fmt::format("scatter_set_{}_{}", scalarToMetalTypeString(self), scalarToMetalTypeString(index)));
         [encoder setComputePipelineState:pso];
-        dispatch_chunked(encoder, pso, total, [&](int64_t tid_offset) {
+        mtl_dispatch1DJobChunked(encoder, pso, total, [&](int64_t tid_offset) {
           mtl_setArgs(encoder,
                       self,
                       src,
@@ -159,7 +143,7 @@ static void scatter_fill_metal(const Tensor& self, int64_t dim, const Tensor& in
       auto pso = lib.getPipelineStateForFunc(
           fmt::format("scatter_set_dense_value_{}_{}", scalarToMetalTypeString(self), scalarToMetalTypeString(index)));
       [encoder setComputePipelineState:pso];
-      dispatch_chunked(encoder, pso, total, [&](int64_t tid_offset) {
+      mtl_dispatch1DJobChunked(encoder, pso, total, [&](int64_t tid_offset) {
         mtl_setArgs(encoder,
                     self,
                     mps_value,
@@ -182,7 +166,8 @@ static void dispatch_signbit_xor_long(id<MTLComputeCommandEncoder> encoder, MPSS
   TORCH_CHECK(self.is_contiguous(), "scatter_reduce(amin/amax) on int64 requires contiguous self");
   auto pso = lib.getPipelineStateForFunc("scatter_signbit_xor_long");
   [encoder setComputePipelineState:pso];
-  dispatch_chunked(encoder, pso, self.numel(), [&](int64_t tid_offset) { mtl_setArgs(encoder, self, tid_offset); });
+  mtl_dispatch1DJobChunked(
+      encoder, pso, self.numel(), [&](int64_t tid_offset) { mtl_setArgs(encoder, self, tid_offset); });
 }
 
 // Atomic Metal scatter for one of {add, prod, amin, amax}. Picks the dense
@@ -239,7 +224,7 @@ static void scatter_reduce_metal(const Tensor& self,
         auto pso = lib.getPipelineStateForFunc(
             fmt::format("scatter_{}_dense_{}_{}", op, scalarToMetalTypeString(self), scalarToMetalTypeString(index)));
         [encoder setComputePipelineState:pso];
-        dispatch_chunked(encoder, pso, dispatch_total, [&](int64_t tid_offset) {
+        mtl_dispatch1DJobChunked(encoder, pso, dispatch_total, [&](int64_t tid_offset) {
           mtl_setArgs(encoder,
                       self,
                       src,
@@ -259,7 +244,7 @@ static void scatter_reduce_metal(const Tensor& self,
                                                            scalarToMetalTypeString(index),
                                                            serial ? "_serial" : ""));
         [encoder setComputePipelineState:pso];
-        dispatch_chunked(encoder, pso, dispatch_total, [&](int64_t tid_offset) {
+        mtl_dispatch1DJobChunked(encoder, pso, dispatch_total, [&](int64_t tid_offset) {
           mtl_setArgs(encoder,
                       self,
                       src,
@@ -316,7 +301,7 @@ static void gather_metal(const Tensor& self, int64_t dim, const Tensor& index, c
         auto pso = lib.getPipelineStateForFunc(
             fmt::format("gather_dense_{}_{}", scalarToMetalTypeString(output), scalarToMetalTypeString(index)));
         [encoder setComputePipelineState:pso];
-        dispatch_chunked(encoder, pso, total, [&](int64_t tid_offset) {
+        mtl_dispatch1DJobChunked(encoder, pso, total, [&](int64_t tid_offset) {
           mtl_setArgs(encoder,
                       output,
                       self,
@@ -333,7 +318,7 @@ static void gather_metal(const Tensor& self, int64_t dim, const Tensor& index, c
         auto pso = lib.getPipelineStateForFunc(
             fmt::format("gather_strided_{}_{}", scalarToMetalTypeString(output), scalarToMetalTypeString(index)));
         [encoder setComputePipelineState:pso];
-        dispatch_chunked(encoder, pso, total, [&](int64_t tid_offset) {
+        mtl_dispatch1DJobChunked(encoder, pso, total, [&](int64_t tid_offset) {
           mtl_setArgs(encoder,
                       output,
                       self,

@@ -4,6 +4,7 @@
 #include <ATen/Dispatch_v2.h>
 #include <ATen/native/mps/OperationUtils.h>
 #include <ATen/native/mps/kernels/Indexing.h>
+#include <utility>
 
 #include <ATen/AccumulateType.h>
 #include <ATen/ExpandUtils.h>
@@ -22,6 +23,7 @@
 #include <ATen/native/TensorAdvancedIndexing.h>
 #include <c10/util/SmallVector.h>
 #include <c10/util/irange.h>
+#include <c10/util/safe_conv.h>
 #include <fmt/format.h>
 
 #ifndef AT_PER_OPERATOR_HEADERS
@@ -122,9 +124,9 @@ static void dispatch_index_kernel(TensorIteratorBase& iter,
                                              0};
     for (uint32_t idx = 0; idx < num_indices; idx++) {
       const auto& indexTensor = iter.tensor_base(idx + 2);
-      indexAB.push_back(getMTLBufferStorage(indexTensor).gpuAddress + iter_tensor_offset(iter, idx + 2));
       TORCH_CHECK(indexTensor.scalar_type() == ScalarType::Long, "index(): Expected dtype int64 for Index");
-      [computeEncoder useResource:getMTLBufferStorage(indexTensor) usage:MTLResourceUsageRead];
+      indexAB.push_back(
+          mtl_useBufferAddress(computeEncoder, indexTensor, iter_tensor_offset(iter, idx + 2), MTLResourceUsageRead));
     }
     [computeEncoder setComputePipelineState:indexSelectPSO];
     bind_iter_tensors(computeEncoder, iter, 2);
@@ -316,12 +318,6 @@ static void nonzero_impl_mps(const Tensor& self, Tensor& out_, std::optional<int
               max_elements ? "nonzero_static" : "nonzero",
               ": Expected out tensor to have scalar type Long but got scalar type ",
               out_.scalar_type());
-  TORCH_CHECK(self.device() == out_.device(),
-              "expected self and out to be on the same device, but got out on ",
-              out_.device(),
-              " and self on ",
-              self.device());
-  TORCH_CHECK(out_.is_mps());
 
   Tensor input = self.contiguous();
   const int64_t nDim = self.dim();
@@ -339,7 +335,7 @@ static void nonzero_impl_mps(const Tensor& self, Tensor& out_, std::optional<int
   // The block-scan running count is bounded by numel, so it fits uint32 (and can
   // use the fast parallel simd_shuffle scan) whenever numel <= UINT32_MAX. Only
   // genuinely >2^32-element tensors need the 64-bit scan.
-  const bool count_fits_u32 = static_cast<uint64_t>(numel) <= std::numeric_limits<uint32_t>::max();
+  const bool count_fits_u32 = std::in_range<uint32_t>(numel);
   auto pso_step2 =
       lib.getPipelineStateForFunc(fmt::format("prefix_sum_blocks_{}", index_kernel_suffix(count_fits_u32)));
 
@@ -506,7 +502,7 @@ static void flip_kernel_mps(TensorIterator& iter, const bool quantized) {
   }
 
   const auto input = iter.input(0);
-  const auto ndim = safe_downcast<uint32_t, int64_t>(iter.ndim());
+  const auto ndim = c10::safe_conv<uint32_t, int64_t>(iter.ndim(), "uint32_t");
   const bool use_direct_grid = ndim > 0 && ndim <= 3;
   const auto bit_size = getBitSizeString(input);
   const auto kernel_name = use_direct_grid ? fmt::format("flip_direct_{}", bit_size) : fmt::format("flip_{}", bit_size);
@@ -950,15 +946,16 @@ Tensor& masked_fill__mps(Tensor& self, const Tensor& mask, const Scalar& value) 
               " and self on ",
               self.device());
   TORCH_CHECK(mask.scalar_type() == kBool, "expected mask dtype to be Bool but got ", mask.scalar_type());
-  TORCH_CHECK(self.numel() <= std::numeric_limits<uint32_t>::max(),
-              "masked_fill not supported for tensors of more than 2**32 elements");
   c10::MaybeOwned<Tensor> b_mask = expand_inplace(self, mask, "masked_fill_");
   auto stream = getCurrentMPSStream();
   const bool is_dense = self.is_contiguous() && b_mask->is_contiguous();
-  const bool is_dense_broadcast = is_dense_broadcastable(mask, self);
+  // The broadcast kernel wraps a 32-bit thread index around the mask
+  const bool is_dense_broadcast = is_dense_broadcastable(mask, self) && std::in_range<uint32_t>(mask.numel());
   const auto flavor = is_dense ? "dense" : is_dense_broadcast ? "broadcast" : "strided";
+  // The strided kernel takes 64-bit positions and offsets, with slower div/mod, where 32 bits cannot address them
+  const auto idx_suffix = is_dense || is_dense_broadcast ? "" : mtlIdxSuffix(offsetsFitIn<int32_t>(self, *b_mask));
   auto fillPSO = lib.getPipelineStateForFunc(
-      fmt::format("masked_fill_scalar_{}_{}", flavor, getBitSizeString(self.scalar_type())));
+      fmt::format("masked_fill_scalar_{}_{}{}", flavor, getBitSizeString(self.scalar_type()), idx_suffix));
   dispatch_sync_with_rethrow(stream->queue(), ^() {
     @autoreleasepool {
       auto computeEncoder = stream->commandEncoder();
@@ -978,7 +975,19 @@ Tensor& masked_fill__mps(Tensor& self, const Tensor& mask, const Scalar& value) 
                     b_mask->strides(),
                     self.ndimension());
       }
-      mtl_dispatch1DJob(computeEncoder, fillPSO, self.numel());
+      // Each chunk hands the strided kernel its first thread index, or else rebinds self, and a dense mask, at its
+      // first element. It holds whole mask periods, so the broadcast kernel's wrapped mask index needs no offset
+      const int64_t period = is_dense_broadcast ? mask.numel() : 1;
+      const auto set_offset = [&](int64_t offset) {
+        if (!is_dense && !is_dense_broadcast) {
+          return mtl_setArgs<7>(computeEncoder, offset);
+        }
+        [computeEncoder setBufferOffset:(self.storage_offset() + offset) * self.element_size() atIndex:0];
+        if (is_dense) {
+          [computeEncoder setBufferOffset:b_mask->storage_offset() + offset atIndex:1];
+        }
+      };
+      mtl_dispatch1DJobChunked(computeEncoder, fillPSO, self.numel(), set_offset, UINT32_MAX / period * period);
     }
   });
 
@@ -1120,6 +1129,13 @@ static void index_fill_mps_kernel(TensorIterator& iter,
   // is where the mask's O(numel) sequential scan beats scatter's growing write-
   // conflict overhead.
   const bool use_mask = (indices_numel * 16 >= dim_size);
+  // The strided kernels index in int32 and the dense mask kernel in uint32; dense scatter uses int64
+  TORCH_CHECK(!is_dense ? offsetsFitIn<int32_t>(self) : !use_mask || std::in_range<uint32_t>(self.numel()),
+              "index_fill: MPS does not support a tensor of size ",
+              self.sizes(),
+              " and strides ",
+              self.strides(),
+              " (too large for 32-bit indexing)");
 
   auto stream = getCurrentMPSStream();
   if (use_mask) {

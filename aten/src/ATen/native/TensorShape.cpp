@@ -29,6 +29,7 @@
 #include <ATen/quantized/QTensorImpl.h>
 #include <c10/core/Contiguity.h>
 #include <c10/core/GradMode.h>
+#include <c10/core/impl/FakeTensorModeTLS.h>
 #include <c10/util/Exception.h>
 #include <c10/util/SmallVector.h>
 #include <c10/util/accumulate.h>
@@ -639,6 +640,27 @@ static void fastCatOutDim0(
   TORCH_CHECK(outBytes == totalBytes);
 }
 
+void cat_as_bytes(
+    const MaterializedITensorListRef& tensors,
+    int64_t dim,
+    const Tensor& result) {
+  std::vector<Tensor> inputs;
+  for (const Tensor& tensor : tensors) {
+    if (cat_should_skip_tensor(tensor)) {
+      continue;
+    }
+    TORCH_CHECK_NOT_IMPLEMENTED(
+        tensor.scalar_type() == result.scalar_type(),
+        "torch.cat: expected all inputs to be ",
+        result.scalar_type(),
+        ", which has no casts, but got ",
+        tensor.scalar_type());
+    inputs.push_back(tensor.unsqueeze(-1).view(kByte));
+  }
+  auto result_bytes = result.unsqueeze(-1).view(kByte);
+  at::cat_out(result_bytes, inputs, dim);
+}
+
 TORCH_IMPL_FUNC(cat_out_cpu)
 (const ITensorListRef& tensors,
  int64_t dim,
@@ -668,6 +690,11 @@ TORCH_IMPL_FUNC(cat_out_cpu)
     }
     // TODO: Add fast cat for higher dimensions and support multi-threaded fast
     // cat
+  }
+
+  if (hasNonPowerOfTwoElementSize(result.scalar_type())) {
+    cat_as_bytes(materialized, dim, result);
+    return;
   }
 
   // fast path for single thread when both inputs and result are contiguous and
@@ -1326,13 +1353,13 @@ static Tensor make_qtensor(
   return result;
 }
 
-// as_strided creates a new TensorImpl but shares the storage so for faketensor
-// we need to copy over the metadata like the device and also the faketensormode
-// pointer
+// Outside Meta kernels a view keeps its input's fake metadata. Inside a
+// kernel it is a new Meta output; see Note [C++ fake outputs inside Meta
+// kernels].
 static void maybe_copy_fake_tensor_metadata(
     const Tensor& self,
     TensorImpl* result) {
-  if (!self.is_fake()) {
+  if (!self.is_fake() || c10::impl::FakeTensorModeTLS::in_kernel_invocation()) {
     return;
   }
   auto fake_device = self.unsafeGetTensorImpl()->fake_device();

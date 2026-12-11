@@ -44,6 +44,35 @@ class DeviceInterface:
     """
 
     @staticmethod
+    def supports_pad_mm(device: torch.types.Device = None) -> bool:
+        """Whether Inductor's pad_mm pass may benchmark shapes for this device.
+
+        Opt in once the pass is benchmarked on that hardware; its Triton
+        probes must answer for the operand device. device_count and Worker
+        properties are optional -- without them the probes fall through and
+        the pad cache scopes by device type alone. Autoheuristic plans read
+        process-wide CUDA state: capability (0, 0) where no CUDA is visible.
+        """
+        return False
+
+    @staticmethod
+    def supports_decompose_mm(device: torch.types.Device = None) -> bool:
+        """Whether the decompose_mm_pass should apply its GPU thresholds to
+        mm/bmm on this device.
+
+        Receives the operand torch.device (same convention as
+        supports_pad_mm). Returning True routes mm/bmm through the GPU
+        thresholds (the exact shape rules differ between mm and bmm -- see
+        torch/_inductor/fx_passes/decompose_mem_bound_mm.py); these
+        thresholds are shared with cuda/xpu and read once at import from
+        config.post_grad_fusion_options, so an opting-in backend cannot tune
+        them separately. Returning False, the default, keeps mm/bmm out of
+        the GPU decomposition branch; CPU decomposition is gated separately
+        and does not consult this hook.
+        """
+        return False
+
+    @staticmethod
     def get_cpp_device_options(
         aot_mode: bool, compile_only: bool
     ) -> (
@@ -67,6 +96,15 @@ class DeviceInterface:
         return None
 
     class device:
+        """Device guard contract: a backend that can switch the current device
+        overrides this slot with a context manager accepting the target device
+        as a ``torch.device`` of the interface's type, an int index, or ``None``
+        (matching the ``torch.types.Device`` stub below; in-tree callers pass
+        both objects and plain indices), entering it sets that device, exiting
+        restores the previous one, like ``torch.cuda.device``. Consumers enter
+        this guard only for backends that declare the opt-in by overriding
+        ``exposes_device_guard()`` to return True."""
+
         def __new__(cls, device: torch.types.Device) -> Any:
             raise NotImplementedError
 
@@ -219,10 +257,12 @@ class DeviceInterface:
 
     @staticmethod
     def allow_tf32() -> bool:
-        """Whether the backend permits MM templates to set ALLOW_TF32.
+        """Whether the backend permits Triton GEMM templates to use TF32.
 
-        CUDA applies an additional shape threshold at the call site. bmm,
-        tl.dot input precision, and device TFLOPS do not use this method.
+        Read through ``mm_allow_tf32`` by the mm, bmm, decompose_k and B2B GEMM
+        templates; CUDA applies an additional shape threshold there. The
+        ``tl.dot`` precision of generated pointwise/reduction kernels and
+        FlexAttention, and device TFLOPS, do not use this method.
         """
         return False
 
@@ -230,6 +270,24 @@ class DeviceInterface:
     def conv_allow_tf32() -> bool:
         """Whether the backend permits conv templates to set ALLOW_TF32."""
         return torch.backends.cudnn.fp32_precision == "tf32"
+
+    @classmethod
+    def exposes_device_guard(cls) -> bool:
+        """
+        True only when the backend explicitly declares it: ``device`` is a
+        real current-device guard - a context manager switching the current
+        device on entry and restoring on exit, like ``torch.cuda.device``.
+
+        The declaration is the contract; the framework never infers it from
+        the shape of the slot. Backends must opt in by overriding this to
+        return True alongside a working guard class. Note ``torch.device``
+        is not a device guard: its context-manager protocol enters a
+        default-device TorchFunctionMode, so backends using it as the slot
+        must stay on the default False. Consumers such as the compile-time
+        device context in Inductor's compile_fx enter ``device`` only for
+        declaring backends.
+        """
+        return False
 
     @classmethod
     def get_multi_processor_count(cls, device: torch.types.Device = None) -> int:
@@ -355,12 +413,24 @@ class DeviceGuard:
 
 
 class CudaInterface(DeviceInterface):
+    @classmethod
+    def exposes_device_guard(cls) -> bool:
+        return True  # ``device`` is a real current-device guard
+
     device = torch.cuda.device  # type: ignore[assignment]
 
     # register Event and Stream class into the backend interface
     # make sure Event and Stream are implemented and inherited from the torch.Event and torch.Stream
     Event = torch.cuda.Event  # type: ignore[assignment]
     Stream = torch.cuda.Stream  # type: ignore[assignment]
+
+    @staticmethod
+    def supports_pad_mm(device: torch.types.Device = None) -> bool:
+        return True
+
+    @staticmethod
+    def supports_decompose_mm(device: torch.types.Device = None) -> bool:
+        return True
 
     @staticmethod
     def is_gpu() -> bool:
@@ -621,9 +691,21 @@ else:
 
 
 class XpuInterface(DeviceInterface):
+    @classmethod
+    def exposes_device_guard(cls) -> bool:
+        return True  # ``device`` is a real current-device guard
+
     device = torch.xpu.device  # type: ignore[assignment]
     Event = torch.xpu.Event  # type: ignore[assignment]
     Stream = torch.xpu.Stream  # type: ignore[assignment]
+
+    @staticmethod
+    def supports_pad_mm(device: torch.types.Device = None) -> bool:
+        return True
+
+    @staticmethod
+    def supports_decompose_mm(device: torch.types.Device = None) -> bool:
+        return True
 
     @staticmethod
     def is_gpu() -> bool:

@@ -4,6 +4,7 @@
 #include <ATen/mps/MPSDevice.h>
 #include <ATen/mps/MPSStream.h>
 #include <ATen/native/mps/MPSGraphSequoiaOps.h>
+#include <ATen/native/mps/operations/GemmHeuristics.h>
 #include <c10/util/env.h>
 
 namespace at::mps {
@@ -19,17 +20,16 @@ MPSDevice::~MPSDevice() {
 }
 
 MPSDevice::MPSDevice() : _mtl_device(nil) {
+  native::mps::validate_builtin_tuning();
+  // MPS backend requires macOS 15.0+, leave device nil on older OSes so that MPS is reported
+  // as unavailable and empty_mps raises MPS_ERROR_RUNTIME_TOO_LOW instead of crashing later.
+  // Use the member function, as is_macos_at_least() would recurse into getInstance()
+  if (!isMacOS13Plus(MacOSVersion::MACOS_15_0)) {
+    return;
+  }
   NSArray* devices = [MTLCopyAllDevices() autorelease];
-  for (unsigned long i = 0; i < [devices count]; i++) {
-    id<MTLDevice> device = devices[i];
-    if (![device supportsFamily:MTLGPUFamilyApple7]) {
-      // Exclude devices that does not support Metal 2.0
-      // Virtualised MPS device on MacOS 12.6 should fail this check
-      TORCH_WARN("Skipping device ", [[device name] UTF8String], " that does not support Metal 2.0");
-      continue;
-    }
-    _mtl_device = [device retain];
-    break;
+  if ([devices count] > 0) {
+    _mtl_device = [devices[0] retain];
   }
   TORCH_INTERNAL_ASSERT_DEBUG_ONLY(_mtl_device);
 }
@@ -47,6 +47,7 @@ bool MPSDevice::isMacOS13Plus(MacOSVersion version) const {
   static bool _macos_15_2_plus = is_os_version_at_least(15, 2);
   static bool _macos_26_0_plus = is_os_version_at_least(26, 0);
   static bool _macos_26_2_plus = is_os_version_at_least(26, 2);
+  static bool _macos_26_3_plus = is_os_version_at_least(26, 3);
   static bool _macos_26_4_plus = is_os_version_at_least(26, 4);
   static bool _macos_27_0_plus = is_os_version_at_least(27, 0);
   static bool _macos_27_0_1_plus = is_os_version_at_least(27, 0, 1);
@@ -62,6 +63,8 @@ bool MPSDevice::isMacOS13Plus(MacOSVersion version) const {
       return _macos_26_0_plus;
     case MacOSVersion::MACOS_26_2:
       return _macos_26_2_plus;
+    case MacOSVersion::MACOS_26_3:
+      return _macos_26_3_plus;
     case MacOSVersion::MACOS_26_4:
       return _macos_26_4_plus;
     case MacOSVersion::MACOS_27_0:
