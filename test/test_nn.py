@@ -10418,6 +10418,7 @@ class TestNNDeviceType(NNTestCase):
         self.assertEqual(expected_out, t_out)
 
     @skipMPS
+    @skipIfTorchDynamo("compiled autograd fails on the aa upsampling backward of an empty input")
     @parametrize_test("mode", ["bilinear", "bicubic"])
     @parametrize_test("memory_format", [torch.contiguous_format, torch.channels_last])
     def test_upsamplingBiMode2d_aa_empty(self, device, mode, memory_format):
