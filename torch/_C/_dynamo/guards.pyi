@@ -262,6 +262,13 @@ class GuardManager:
         verbose_code_parts: list[str],
         user_stack: traceback.StackSummary | None,
     ) -> None: ...
+    def add_native_method_match_guard(
+        self,
+        method: Any,
+        verbose_code_parts: list[str],
+        user_stack: traceback.StackSummary | None,
+        /,
+    ) -> None: ...
     def add_equals_match_guard(
         self,
         equals_val: Any,
