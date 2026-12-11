@@ -428,7 +428,7 @@ static PyObject* THPVariable_WrapWithType(
     PyTypeObject* type = reinterpret_cast<PyTypeObject*>(THPVariableClass);
     if (desired_type) {
       type = *desired_type;
-    } else if (C10_UNLIKELY(var.device().type() == c10::kXLA)) {
+    } else if (var.device().type() == c10::kXLA) [[unlikely]] {
       if (auto clazz = getPythonTensorClass(var.device())) {
         type = reinterpret_cast<PyTypeObject*>(clazz);
       }
@@ -1524,8 +1524,11 @@ py::object dispatchDTensorOp(
     if (custom_op_handler) {
       auto result = checked_vectorcall(
           custom_op_handler, py_op.ptr(), args.ptr(), kwargs.ptr());
-      stack->clear();
-      return result;
+      if (result.ptr() != Py_NotImplemented) {
+        stack->clear();
+        return result;
+      }
+      // The handler declined this call: dispatch it as if it had no handler.
     } else if (PyErr_Occurred()) {
       throw py::error_already_set();
     }
@@ -1867,40 +1870,71 @@ static bool DTensor_OpSchema_recompute_comparison_key_impl(
   for (const auto idx : c10::irange(args_to_hash.size())) {
     args_to_hash_tup[idx] = std::move(args_to_hash[idx]);
   }
-  PyObject* comparison_key = nullptr;
-  if (native_info.static_kwargkey && !native_info.static_kwargkey.is_none()) {
-    py::list static_kwargkey =
-        py::reinterpret_borrow<py::list>(native_info.static_kwargkey);
-    auto raw_kwargs_schema =
-        self_handle.attr(dtensor_interned_strings.kwargs_schema);
-    if (!PyDict_Check(raw_kwargs_schema.ptr())) {
-      PyErr_SetString(PyExc_TypeError, "self.kwargs_schema must be a dict!");
+  // Tensor kwargs (e.g. an out= buffer) always belong in the key: their specs
+  // affect sharding propagation just like tensor args do. Other kwargs belong
+  // only if named in static_kwargkey. Keep in sync with
+  // create_native_op_schema. Preserve kwargs_schema order in the key.
+  const bool has_static_kwargkey =
+      native_info.static_kwargkey && !native_info.static_kwargkey.is_none();
+  const py::object raw_kwargs_schema =
+      self_handle.attr(dtensor_interned_strings.kwargs_schema);
+  const bool kwargs_schema_is_dict = PyDict_Check(raw_kwargs_schema.ptr());
+  if (has_static_kwargkey && !kwargs_schema_is_dict) {
+    PyErr_SetString(PyExc_TypeError, "self.kwargs_schema must be a dict!");
+    return false;
+  }
+  const bool has_static_entries = has_static_kwargkey &&
+      PyList_GET_SIZE(native_info.static_kwargkey.ptr()) != 0;
+  py::tuple kwargs_to_hash_tup;
+  if (kwargs_schema_is_dict &&
+      (has_static_entries || PyDict_GET_SIZE(raw_kwargs_schema.ptr()) != 0)) {
+    py::list kwargs_entries;
+    // Snapshot the dict: membership and isinstance checks can invoke Python.
+    const auto kwargs_schema =
+        py::reinterpret_steal<py::dict>(PyDict_Copy(raw_kwargs_schema.ptr()));
+    if (!kwargs_schema) {
       return false;
     }
-    py::tuple kwargs_to_hash(static_kwargkey.size());
-    int idx = 0;
-    auto kwargs_schema = py::reinterpret_borrow<py::dict>(raw_kwargs_schema);
-    for (const auto& k : static_kwargkey) {
-      PyObject* item = PyDict_GetItemWithError(kwargs_schema.ptr(), k.ptr());
-      if (item) {
-        kwargs_to_hash[idx++] = py::reinterpret_borrow<py::object>(item);
-      } else if (PyErr_Occurred()) {
-        return false;
-      } else {
-        kwargs_to_hash[idx++] = py::none();
+    for (const auto& item : kwargs_schema) {
+      const auto name = py::reinterpret_borrow<py::object>(item.first);
+      const auto value = py::reinterpret_borrow<py::object>(item.second);
+      int is_static = 0;
+      if (has_static_kwargkey) {
+        is_static =
+            PySequence_Contains(native_info.static_kwargkey.ptr(), name.ptr());
+        if (is_static < 0) {
+          return false;
+        }
+      }
+      // Lists are not tensor kwargs: DTensor dispatch does not support Tensor[]
+      // kwargs, and create_native_op_schema does not hash them either.
+      const bool is_list = PyList_Check(value.ptr());
+      if (is_static ||
+          (!is_list && arg_type_tensor_or_tensor_list_like(value))) {
+        kwargs_entries.append(py::make_tuple(
+            name, is_list ? py::object(py::tuple(value)) : value));
       }
     }
-    comparison_key = PyTuple_Pack(
-        3,
-        self_handle.attr(dtensor_interned_strings.op).ptr(),
-        args_to_hash_tup.ptr(),
-        kwargs_to_hash.ptr());
-  } else {
-    comparison_key = PyTuple_Pack(
-        2,
-        self_handle.attr(dtensor_interned_strings.op).ptr(),
-        args_to_hash_tup.ptr());
+    // A static kwarg that was not passed hashes as None.
+    if (has_static_kwargkey) {
+      for (const auto& name :
+           py::reinterpret_borrow<py::list>(native_info.static_kwargkey)) {
+        const int is_passed = PyDict_Contains(kwargs_schema.ptr(), name.ptr());
+        if (is_passed < 0) {
+          return false;
+        }
+        if (!is_passed) {
+          kwargs_entries.append(py::make_tuple(name, py::none()));
+        }
+      }
+    }
+    kwargs_to_hash_tup = py::tuple(kwargs_entries);
   }
+  PyObject* comparison_key = PyTuple_Pack(
+      3,
+      self_handle.attr(dtensor_interned_strings.op).ptr(),
+      args_to_hash_tup.ptr(),
+      kwargs_to_hash_tup.ptr());
   if (!comparison_key) {
     return false;
   }
@@ -2487,7 +2521,7 @@ create_native_op_schema(
     idx++;
   }
 
-  // Check kwargs for device_mesh even if not used for cache key
+  // Check kwargs for device_mesh: DTensor kwargs may be the only DTensors
   if (compute_mesh.is_none()) {
     for (auto argument_it = args_kwargs.kwargs_begin();
          argument_it != args_kwargs.kwargs_end();
@@ -2503,25 +2537,36 @@ create_native_op_schema(
     }
   }
 
-  if (native_info.static_kwargkey && !native_info.static_kwargkey.is_none()) {
-    // Only kwargs named in static_kwargkey affect sharding propagation and
-    // belong in the cache key. The Python comparison key
-    // (DTensor_OpSchema_recompute_comparison_key_impl) already filters this
-    // way; the C++ fast path must match. Without this filter, step-varying
-    // scalar kwargs (e.g. the `value` arg of addcdiv_ used by AdamW bias
-    // corrections) cause unbounded cache growth.
-    py::list static_kwargkey =
-        py::reinterpret_borrow<py::list>(native_info.static_kwargkey);
+  // Tensor kwargs (e.g. an out= buffer) always belong in the cache key: their
+  // specs affect sharding propagation just like tensor args do. Other kwargs
+  // belong only if named in static_kwargkey. The Python comparison key
+  // (DTensor_OpSchema_recompute_comparison_key_impl) filters this way; the C++
+  // fast path must match. Without this filter, step-varying scalar kwargs
+  // (e.g. the `value` arg of addcdiv_ used by AdamW bias corrections) cause
+  // unbounded cache growth.
+  const bool has_static_kwargkey =
+      native_info.static_kwargkey && !native_info.static_kwargkey.is_none();
+  if (has_static_kwargkey ||
+      args_kwargs.kwargs_begin() != args_kwargs.kwargs_end()) {
     c10::SmallVector<std::string, 2> static_kwarg_names;
-    static_kwarg_names.reserve(static_kwargkey.size());
-    for (const auto& key : static_kwargkey) {
-      static_kwarg_names.push_back(py::cast<std::string>(key));
+    if (has_static_kwargkey) {
+      py::list static_kwargkey =
+          py::reinterpret_borrow<py::list>(native_info.static_kwargkey);
+      static_kwarg_names.reserve(static_kwargkey.size());
+      for (const auto& key : static_kwargkey) {
+        static_kwarg_names.push_back(py::cast<std::string>(key));
+      }
     }
 
     // Separator to disambiguate kwargs from args in comparison and hashing.
+    // Ops with a static_kwargkey always have it, the others get it before
+    // their first hashed kwarg.
     static constexpr int64_t kwargs_separator = 0x0011223344556677LL;
-    comparison_key.emplace_back(static_cast<int64_t>(kwargs_separator));
-    comparison_key_hash = hash_combine(comparison_key_hash, kwargs_separator);
+    const size_t positional_key_size = comparison_key.size();
+    if (has_static_kwargkey) {
+      comparison_key.emplace_back(static_cast<int64_t>(kwargs_separator));
+      comparison_key_hash = hash_combine(comparison_key_hash, kwargs_separator);
+    }
 
     for (auto argument_it = args_kwargs.kwargs_begin();
          argument_it != args_kwargs.kwargs_end();
@@ -2539,6 +2584,12 @@ create_native_op_schema(
                 kwarg_name) == static_kwarg_names.end()) {
           continue;
         }
+      }
+
+      if (comparison_key.size() == positional_key_size) {
+        comparison_key.emplace_back(static_cast<int64_t>(kwargs_separator));
+        comparison_key_hash =
+            hash_combine(comparison_key_hash, kwargs_separator);
       }
 
       // Rather than hash/compare the string key, we can just use the
@@ -3174,13 +3225,23 @@ static PyObject* THPVariable_is_sparse_csr(THPVariable* self, void* unused) {
   END_HANDLE_TH_ERRORS
 }
 
+// Match FakeTensor's Python properties without changing native layout queries.
+static bool is_fake_mkldnn(const at::Tensor& tensor) {
+  if (!tensor.is_fake()) {
+    return false;
+  }
+  const auto keys = tensor.unsafeGetTensorImpl()->fake_dispatch_keys();
+  return keys.has_value() && keys->has_all(c10::mkldnn_ks);
+}
+
 static PyObject* THPVariable_is_mkldnn(THPVariable* self, void* unused) {
   HANDLE_TH_ERRORS
   if (has_torch_function((PyObject*)self)) {
     return handle_torch_function_getter(self, "is_mkldnn");
   }
   auto& self_ = THPVariable_Unpack(self);
-  return torch::autograd::utils::wrap(self_.is_mkldnn());
+  return torch::autograd::utils::wrap(
+      self_.is_mkldnn() || is_fake_mkldnn(self_));
   END_HANDLE_TH_ERRORS
 }
 
@@ -3280,7 +3341,8 @@ static PyObject* THPVariable_layout(THPVariable* self, void* unused) {
     return handle_torch_function_getter(self, "layout");
   }
   auto& self_ = THPVariable_Unpack(self);
-  return torch::autograd::utils::wrap(self_.layout());
+  return torch::autograd::utils::wrap(
+      is_fake_mkldnn(self_) ? at::kMkldnn : self_.layout());
   END_HANDLE_TH_ERRORS
 }
 

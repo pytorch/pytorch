@@ -22,6 +22,7 @@ from torch._inductor.runtime.runtime_utils import triton_hash_to_path_key
 from torch._inductor.runtime.static_triton_launcher import (
     _max_tmem_columns,
     _STATIC_LAUNCHER_REGISTRY,
+    is_registered_static_launch_device,
     register_statically_launched_kernel,
     statically_launched_kernel_by_device,
     StaticallyLaunchedCudaKernel,
@@ -42,17 +43,29 @@ from torch._inductor.runtime.triton_heuristics import (
     StaticTritonCompileResult,
 )
 from torch._inductor.test_case import TestCase
-from torch.testing._internal.common_cuda import SM80OrLater, SM90OrLater
+from torch._inductor.utils import run_and_get_code
+from torch.testing import FileCheck
+from torch.testing._internal.common_cuda import (
+    PLATFORM_SUPPORTS_BF16,
+    SM80OrLater,
+    SM90OrLater,
+)
+from torch.testing._internal.common_device_type import (
+    instantiate_device_type_tests,
+    skipCUDAIf,
+    skipCUDAIfRocm,
+    skipXPUIf,
+)
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     instantiate_parametrized_tests,
     IS_WINDOWS,
     parametrize,
     skipIfRocm,
-    skipIfXpu,
 )
 from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_XPU_AND_TRITON
 from torch.testing._internal.triton_utils import requires_gpu_and_triton
-from torch.utils._triton import has_triton_cuda_tma_device
+from torch.utils._triton import has_triton_cuda_tma_device, has_triton_for_device
 
 
 if HAS_XPU_AND_TRITON:
@@ -67,6 +80,19 @@ def _patched_getitem(self, grid):
         return orig_launcher(*args, **kwargs)
 
     return launcher_with_native_code
+
+
+def _oversized_shared_mem_limits() -> tuple[int, int]:
+    """(opt-in, oversized) shared memory per block; skips if there is no
+    oversized shared memory beyond the opt-in limit (only sm_107 today)."""
+    device = torch.cuda.current_device()
+    opt_in = torch.cuda.get_device_properties(device).shared_memory_per_block_optin
+    oversized = triton.runtime.driver.active.utils.get_device_properties(device)[
+        "max_shared_mem"
+    ]
+    if oversized <= opt_in + 16384:
+        raise unittest.SkipTest("No oversized shared memory on this device")
+    return opt_in, oversized
 
 
 @instantiate_parametrized_tests
@@ -157,59 +183,45 @@ class TestStaticTritonLauncherUnit(TestCase):
             asm={"hsaco": b"hsaco"}, global_scratch_size=0, tmem_size=1024
         ).load_kernel(0)
 
-    @parametrize("retry_succeeds", [False, True])
-    @unittest.skipUnless(HAS_TRITON, "requires Triton")
-    @skipIfRocm
-    def test_tensor_memory_autotuner_retries_without_pipelining(self, retry_succeeds):
-        config = triton.Config({"NUM_STAGES": 3}, num_stages=3)
-        compile_meta = {
-            "device": 0,
-            "device_type": "cuda",
-            "signature": {0: "*fp32"},
-            "constants": {},
-        }
-        inductor_meta = {"grid_type": "FixedGrid", "fixed_grid": [1, 1, 1]}
-        impl = mock.Mock()
-        impl._load_kernel.return_value = (1, 2, 3, 4)
-
-        def compile_config(cfg):
-            tmem_size = 512 if retry_succeeds and cfg.num_stages == 1 else 513
-            kernel, _ = self._can_statically_launch(
-                "tmem_kernel", ["tmem_kernel.cubin"], tmem_size=tmem_size
-            )
-            self.assertIsInstance(kernel, StaticallyLaunchedCudaKernel)
-            kernel.C_impl = impl
-            return StaticTritonCompileResult(kernel, cfg, compile_meta, inductor_meta)
-
-        autotuner = object.__new__(CachingAutotuner)
-        autotuner.configs = [config]
-        autotuner.compile_results = []
-        autotuner.launchers = []
-        autotuner.inductor_meta = inductor_meta
-        autotuner.device_props = SimpleNamespace(type="cuda", index=0)
-        autotuner._precompile_config = mock.Mock(side_effect=compile_config)
-        autotuner._ensure_kernel_loaded = mock.Mock()
-        autotuner.get_device_interface = mock.Mock()
-        autotuner._precompile_worker()
-        self.assertIsInstance(autotuner.compile_results[0], StaticTritonCompileResult)
-        impl._load_kernel.assert_not_called()
-        with mock.patch(
-            "torch._dynamo.device_interface.DeviceGuard", return_value=nullcontext()
+    @parametrize(
+        "binary,version,is_fbtriton,uses_static_lds",
+        [
+            ("hsaco", (3, 8), True, False),
+            ("hsaco", (3, 9), False, False),
+            ("hsaco", (3, 9), True, True),
+            ("hsaco", (3, 10), False, True),
+            ("cubin", (3, 9), True, False),
+            ("cubin", (3, 10), False, False),
+        ],
+    )
+    def test_static_lds_launches_without_dynamic_shared_memory(
+        self, binary, version, is_fbtriton, uses_static_lds
+    ):
+        shared = 135040
+        with (
+            mock.patch(
+                "torch._inductor.runtime.static_triton_launcher.get_triton_version",
+                return_value=version,
+            ),
+            mock.patch(
+                "torch._inductor.runtime.static_triton_launcher.has_fbtriton",
+                return_value=is_fbtriton,
+            ),
         ):
-            if retry_succeeds:
-                autotuner._make_launchers()
-                self.assertEqual(len(autotuner.launchers), 1)
-                impl._load_kernel.assert_called_once()
-            else:
-                with self.assertRaises(OutOfResources) as error:
-                    autotuner._make_launchers()
-                self.assertEqual(error.exception.args, (513, 512, "tensor memory"))
-                self.assertEqual(autotuner.launchers, [])
-                impl._load_kernel.assert_not_called()
-        self.assertEqual(autotuner._precompile_config.call_count, 2)
-        retried_config = autotuner._precompile_config.call_args.args[0]
-        self.assertEqual(retried_config.num_stages, 1)
-        self.assertEqual(retried_config.kwargs["NUM_STAGES"], 1)
+            kernel = self._global_scratch_kernel(
+                asm={binary: binary.encode()}, global_scratch_size=0, shared=shared
+            )
+        self.assertEqual(kernel.uses_static_lds, uses_static_lds)
+        kernel.function = None
+        kernel.C_impl = mock.Mock()
+        kernel.C_impl._load_kernel.return_value = (1, 2, 3, 4)
+        kernel.load_kernel(0)
+        kernel.run(1, 1, 1, 0, 5)
+        self.assertEqual(kernel.C_impl._load_kernel.call_args.args[2], shared)
+        self.assertEqual(
+            kernel.C_impl._launch_kernel.call_args.args[5],
+            0 if uses_static_lds else shared,
+        )
 
     def _compile_result_for_repeated_launcher(self, device=0):
         kernel = self._global_scratch_kernel(global_scratch_size=0)
@@ -389,6 +401,41 @@ class TestStaticTritonLauncherUnit(TestCase):
         gc.collect()
         self.assertIsNone(owner_ref())
 
+    @parametrize("uses_static_lds", [False, True])
+    def test_build_fast_launcher_static_lds(self, uses_static_lds):
+        autotuner, launcher, kernel = self._make_autotuner_and_static_launcher(
+            "hip", StaticallyLaunchedCudaKernel
+        )
+        kernel.shared = 135040
+        kernel.uses_static_lds = uses_static_lds
+        with mock.patch("torch._C._FastCudaLauncher", create=True) as fast_launcher:
+            self.assertIsNotNone(autotuner._build_fast_launcher(launcher))
+        self.assertEqual(
+            fast_launcher.call_args.args[2], 0 if uses_static_lds else 135040
+        )
+
+    @parametrize("uses_static_lds", [False, True, None])
+    def test_make_fast_launcher_static_lds(self, uses_static_lds):
+        kernel = SimpleNamespace(
+            function="function",
+            num_warps=4,
+            shared=135040,
+            arg_tys="O",
+            has_global_scratch=False,
+            has_profile_scratch=False,
+            uses_static_lds=uses_static_lds,
+        )
+        if uses_static_lds is None:
+            del kernel.uses_static_lds
+        launcher_cls = mock.Mock()
+        with mock.patch.object(
+            _FastLauncherMixin, "_fast_launcher_cls", return_value=launcher_cls
+        ):
+            _FastLauncherMixin()._make_fast_launcher(kernel)
+        self.assertEqual(
+            launcher_cls.call_args.args[2], 0 if uses_static_lds else 135040
+        )
+
     def test_build_fast_launcher_unsupported_device(self):
         # Backends that register a static launcher of their own through
         # register_statically_launched_kernel reach _build_fast_launcher too,
@@ -405,6 +452,58 @@ class TestStaticTritonLauncherUnit(TestCase):
         for fast_launcher_cls in patches.values():
             fast_launcher_cls.assert_not_called()
 
+    def test_launcher_keeps_module_owner_alive_until_release(self):
+        """
+        Generated launchers capture ``runner=self.kernel.run``.  That closure
+        must keep the static kernel owner alive, otherwise its module could be
+        unloaded while the launcher can still be called.
+        """
+        unloaded_modules = []
+
+        class FakeImpl:
+            @staticmethod
+            def _unload_kernel(mod):
+                unloaded_modules.append(mod)
+
+        class FakeKernelOwner:
+            __del__ = StaticallyLaunchedCudaKernel.__del__
+
+            def __init__(self):
+                self.name = "fake_kernel"
+                self.module = 0xC0FFEE
+                self.function = 0xF00D
+                self.functions = {}
+                self.modules = {}
+                self.C_impl = FakeImpl
+
+            def close(self):
+                return StaticallyLaunchedCudaKernel.close(self)
+
+            def run(self, *_args, **_kwargs):
+                return None
+
+        owner = FakeKernelOwner()
+        owner_ref = weakref.ref(owner)
+
+        class FakeLauncher:
+            def __init__(self, runner):
+                self.runner = runner
+
+            def __call__(self, stream):
+                return self.runner(1, 1, 1, stream)
+
+        launcher = FakeLauncher(owner.run)
+
+        del owner
+        gc.collect()
+        self.assertIsNotNone(owner_ref())
+        self.assertEqual(unloaded_modules, [])
+
+        del launcher
+        gc.collect()
+        self.assertIsNone(owner_ref())
+        self.assertEqual(unloaded_modules, [0xC0FFEE])
+
     def test_resolve_load_device_cpu_stays_none(self):
         # CPU has no device index; its DeviceGuard is a no-op. Resolving its None to a
         # concrete index makes the guard call exchange_device, which CPU does not
@@ -419,56 +518,11 @@ class TestStaticTritonLauncherUnit(TestCase):
         with DeviceGuard(iface, _resolve_load_device(None, "cpu")):
             pass
 
-    @skipIfRocm
-    def test_global_scratch_allocation(self):
-        kernel = self._global_scratch_kernel()
-        scratch = SimpleNamespace(data_ptr=lambda: 2)
-        alloc_fn = mock.Mock(return_value=scratch)
-        launch_kernel = mock.Mock()
-        kernel.C_impl = SimpleNamespace(_launch_kernel=launch_kernel)
-
-        allocator_var = SimpleNamespace(get=lambda: alloc_fn)
-        with mock.patch(
-            "torch._inductor.runtime.static_triton_launcher._triton_allocator_var",
-            return_value=allocator_var,
-        ):
-            kernel.run(2, 3, 1, 4, 5)
-
-        alloc_fn.assert_called_once_with(192, 16, 4)
-        launch_kernel.assert_called_once_with(1, 2, 3, 1, 4, 0, "OO", (5, scratch), 4)
-
-    @skipIfRocm
-    def test_fast_launcher_rejects_global_scratch(self):
-        import types
-
-        kernel = self._global_scratch_kernel()
-
-        def launcher_body(grid_0, grid_1, grid_2, stream, *args):
-            runner(grid_0, grid_1, grid_2, stream, *args)  # noqa: F821
-
-        launcher = types.FunctionType(
-            launcher_body.__code__, {"runner": kernel.run}, "launcher"
-        )
-        launcher._is_static = True
-        autotuner = object.__new__(CachingAutotuner)
-        autotuner.inductor_meta = {"use_fast_triton_launcher": True}
-        autotuner.device_props = SimpleNamespace(type="cuda")
-        with mock.patch("torch._C._FastCudaLauncher", create=True) as fast_launcher:
-            self.assertIsNone(autotuner._build_fast_launcher(launcher))
-        fast_launcher.assert_not_called()
-
     def test_xpu_rejects_global_scratch(self):
         with self.assertRaisesRegex(
             NotImplementedError, "Global scratch not yet supported"
         ):
             self._global_scratch_kernel(StaticallyLaunchedXpuKernel)
-
-    @unittest.skipUnless(torch.version.hip, "ROCm only")
-    def test_rocm_rejects_global_scratch(self):
-        with self.assertRaisesRegex(
-            NotImplementedError, "Global scratch not yet supported"
-        ):
-            self._global_scratch_kernel()
 
     def test_register_statically_launched_kernel(self):
         # A registered device type dispatches to its kernel class.
@@ -573,6 +627,19 @@ class TestStaticTritonLauncherUnit(TestCase):
             )
         return static_kernel, metadata_group
 
+
+class TestStaticTritonLauncherUnitMetadataGroup(TestCase):
+    """How the static launcher resolves the kernel cubin from a compiled
+    kernel's metadata_group: a group with exactly one binary wins, an
+    ambiguous group (zero or two binaries) rejects the static launch, and
+    reload_cubin_path rebuilds the path under TRITON_CACHE_DIR. Both tests
+    fake the compile result and touch no accelerator.
+    """
+
+    hw_classification = HardwareClassification.GENERIC
+
+    _can_statically_launch = TestStaticTritonLauncherUnit._can_statically_launch
+
     @skipIfRocm
     def test_static_launch_takes_cubin_from_metadata_group(self):
         # Triton truncates long cache filenames, so the kernel symbol does not
@@ -633,7 +700,9 @@ class StaticLauncherTestMixin:
             except OSError:
                 pass
 
-    def write_cubin_to_tmp(self, kernel: CompiledKernel) -> str:
+    def write_cubin_to_tmp(
+        self, kernel: CompiledKernel, device: str | None = None
+    ) -> str:
         """
         Only used for tests where we don't have a cubin path.
         """
@@ -642,9 +711,12 @@ class StaticLauncherTestMixin:
         # Just used by tests for now.
         # TODO: derive cubin_path from wherever triton stores the cubin file on disk.
         binary_key = ""
+        dev = torch.device(device if device is not None else GPU_TYPE).type
         with tempfile.NamedTemporaryFile(mode="wb", delete=False) as tmp_file:
-            if GPU_TYPE == "xpu":
+            if dev == "xpu":
                 binary_key = "zebin"
+            elif dev == "npu":
+                binary_key = "npubin"
             else:
                 binary_key = "hsaco" if torch.version.hip else "cubin"
 
@@ -655,32 +727,164 @@ class StaticLauncherTestMixin:
     def _make_launcher(
         self,
         compiled_kernel: CompiledKernel,
+        device: str | None = None,
     ) -> StaticallyLaunchedCudaKernel | StaticallyLaunchedXpuKernel:
         """
         Compiles a Triton kernel with the provided *args,
         writes its cubin to the temporary file, and returns the file path.
         """
-        cubin_file = self.write_cubin_to_tmp(compiled_kernel)
+        dev = torch.device(device if device is not None else GPU_TYPE).type
+        cubin_file = self.write_cubin_to_tmp(compiled_kernel, device)
         compiled_kernel._cubin_path = cubin_file
-        result = statically_launched_kernel_by_device(compiled_kernel, GPU_TYPE)
+        result = statically_launched_kernel_by_device(compiled_kernel, dev)
         # Test reload cubin from raw here
         old_cubin_path = result.cubin_path
         if old_cubin_path is None:
             raise AssertionError
         result.cubin_path = None
         result.reload_cubin_from_raw(old_cubin_path)
-        device_interface = get_interface_for_device(GPU_TYPE)
+        device_interface = get_interface_for_device(dev)
         result.load_kernel(device_interface.current_device())
         return result
 
 
-@requires_gpu_and_triton
-class TestStaticTritonLauncher(StaticLauncherTestMixin, TestCase):
-    def test_basic(self):
-        """Verify _FastCudaLauncher correctly launches a kernel with tensor + scalar args.
+@instantiate_parametrized_tests
+class TestStaticTritonLauncherUnitCuda(TestCase):
+    """Unit tests of the CUDA/ROCm paths of CachingAutotuner and
+    StaticallyLaunchedCudaKernel, split out of TestStaticTritonLauncherUnit
+    and classified CUDA (CachingAutotuner itself is device-generic). Shared
+    helpers stay on the unit class and are delegated by reference, so nothing
+    is copied that could drift.
+    """
 
-        Compiles a simple kernel, wraps it in _FastCudaLauncher, then invokes
-        via vectorcall and checks the output tensor has the expected value.
+    hw_classification = HardwareClassification.CUDA
+
+    _global_scratch_kernel = staticmethod(
+        TestStaticTritonLauncherUnit._global_scratch_kernel
+    )
+    _can_statically_launch = TestStaticTritonLauncherUnit._can_statically_launch
+
+    @parametrize("retry_succeeds", [False, True])
+    @unittest.skipUnless(HAS_TRITON, "requires Triton")
+    @skipIfRocm
+    def test_tensor_memory_autotuner_retries_without_pipelining(self, retry_succeeds):
+        config = triton.Config({"NUM_STAGES": 3}, num_stages=3)
+        compile_meta = {
+            "device": 0,
+            "device_type": "cuda",
+            "signature": {0: "*fp32"},
+            "constants": {},
+        }
+        inductor_meta = {"grid_type": "FixedGrid", "fixed_grid": [1, 1, 1]}
+        impl = mock.Mock()
+        impl._load_kernel.return_value = (1, 2, 3, 4)
+
+        def compile_config(cfg):
+            tmem_size = 512 if retry_succeeds and cfg.num_stages == 1 else 513
+            kernel, _ = self._can_statically_launch(
+                "tmem_kernel", ["tmem_kernel.cubin"], tmem_size=tmem_size
+            )
+            self.assertIsInstance(kernel, StaticallyLaunchedCudaKernel)
+            kernel.C_impl = impl
+            return StaticTritonCompileResult(kernel, cfg, compile_meta, inductor_meta)
+
+        autotuner = object.__new__(CachingAutotuner)
+        autotuner.configs = [config]
+        autotuner.compile_results = []
+        autotuner.launchers = []
+        autotuner.inductor_meta = inductor_meta
+        autotuner.device_props = SimpleNamespace(type="cuda", index=0)
+        autotuner._precompile_config = mock.Mock(side_effect=compile_config)
+        autotuner._ensure_kernel_loaded = mock.Mock()
+        autotuner.get_device_interface = mock.Mock()
+        autotuner._precompile_worker()
+        self.assertIsInstance(autotuner.compile_results[0], StaticTritonCompileResult)
+        impl._load_kernel.assert_not_called()
+        with mock.patch(
+            "torch._dynamo.device_interface.DeviceGuard", return_value=nullcontext()
+        ):
+            if retry_succeeds:
+                autotuner._make_launchers()
+                self.assertEqual(len(autotuner.launchers), 1)
+                impl._load_kernel.assert_called_once()
+            else:
+                with self.assertRaises(OutOfResources) as error:
+                    autotuner._make_launchers()
+                self.assertEqual(error.exception.args, (513, 512, "tensor memory"))
+                self.assertEqual(autotuner.launchers, [])
+                impl._load_kernel.assert_not_called()
+        self.assertEqual(autotuner._precompile_config.call_count, 2)
+        retried_config = autotuner._precompile_config.call_args.args[0]
+        self.assertEqual(retried_config.num_stages, 1)
+        self.assertEqual(retried_config.kwargs["NUM_STAGES"], 1)
+
+    @skipIfRocm
+    def test_global_scratch_allocation(self):
+        kernel = self._global_scratch_kernel()
+        scratch = SimpleNamespace(data_ptr=lambda: 2)
+        alloc_fn = mock.Mock(return_value=scratch)
+        launch_kernel = mock.Mock()
+        kernel.C_impl = SimpleNamespace(_launch_kernel=launch_kernel)
+
+        allocator_var = SimpleNamespace(get=lambda: alloc_fn)
+        with mock.patch(
+            "torch._inductor.runtime.static_triton_launcher._triton_allocator_var",
+            return_value=allocator_var,
+        ):
+            kernel.run(2, 3, 1, 4, 5)
+
+        alloc_fn.assert_called_once_with(192, 16, 4)
+        launch_kernel.assert_called_once_with(1, 2, 3, 1, 4, 0, "OO", (5, scratch), 4)
+
+    @skipIfRocm
+    def test_fast_launcher_rejects_global_scratch(self):
+        import types
+
+        kernel = self._global_scratch_kernel()
+
+        def launcher_body(grid_0, grid_1, grid_2, stream, *args):
+            runner(grid_0, grid_1, grid_2, stream, *args)  # noqa: F821
+
+        launcher = types.FunctionType(
+            launcher_body.__code__, {"runner": kernel.run}, "launcher"
+        )
+        launcher._is_static = True
+        autotuner = object.__new__(CachingAutotuner)
+        autotuner.inductor_meta = {"use_fast_triton_launcher": True}
+        autotuner.device_props = SimpleNamespace(type="cuda")
+        with mock.patch("torch._C._FastCudaLauncher", create=True) as fast_launcher:
+            self.assertIsNone(autotuner._build_fast_launcher(launcher))
+        fast_launcher.assert_not_called()
+
+    @unittest.skipUnless(torch.version.hip, "ROCm only")
+    def test_rocm_rejects_global_scratch(self):
+        with self.assertRaisesRegex(
+            NotImplementedError, "Global scratch not yet supported"
+        ):
+            self._global_scratch_kernel()
+
+
+class TestStaticTritonLauncher(StaticLauncherTestMixin, TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def setUp(self):
+        # has_triton() is process-wide: another backend's Triton support must
+        # not let a device without Triton run these compile-on-device cases.
+        # Skip ahead of super() so the mixin's XPU JITFunction patch is not
+        # applied to a test that will not launch anything.
+        if not has_triton_for_device(self.device_type):
+            self.skipTest(f"requires Triton on {self.device_type}")
+        if not is_registered_static_launch_device(self.device_type):
+            self.skipTest(f"no static launcher registered for {self.device_type}")
+        super().setUp()
+
+    def test_basic(self, device):
+        """Verify the device-generic static launcher handles tensor + scalar args.
+
+        Compiles a simple kernel, wraps it in the device's static launcher via
+        _make_launcher, then invokes it through that launcher's C entry point
+        (_StaticCudaLauncher/_StaticXpuLauncher) and checks the output tensor
+        has the expected value.
         """
 
         @triton.jit
@@ -689,15 +893,15 @@ class TestStaticTritonLauncher(StaticLauncherTestMixin, TestCase):
             y = arg1
             tl.store(arg0, x + y)
 
-        arg0 = torch.zeros(1, dtype=torch.int32, device=GPU_TYPE)
+        arg0 = torch.zeros(1, dtype=torch.int32, device=device)
         arg1 = 5
         args = (arg0, arg1)
         compiled_kernel = simple_kernel[(1,)](*args)
-        launcher = self._make_launcher(compiled_kernel)
-        self.assertEqual(arg0, torch.tensor([5], dtype=torch.int32, device=GPU_TYPE))
+        launcher = self._make_launcher(compiled_kernel, device)
+        self.assertEqual(arg0, torch.tensor([5], dtype=torch.int32, device=device))
         self.assertEqual(launcher.arg_tys, "Oi")
-        new_arg0 = torch.zeros(1, dtype=torch.int32, device=GPU_TYPE)
-        device_interface = get_interface_for_device(GPU_TYPE)
+        new_arg0 = torch.zeros(1, dtype=torch.int32, device=device)
+        device_interface = get_interface_for_device(torch.device(device).type)
         stream = device_interface.get_raw_stream(device_interface.current_device())
 
         launcher.run(1, 1, 1, stream, new_arg0, arg1)
@@ -708,7 +912,7 @@ class TestStaticTritonLauncher(StaticLauncherTestMixin, TestCase):
     # 2. triton relies on inspect.get_source to get the type annotations
     # so I can't even use exec() to generate the test cases.
     # So we'll just make a few kernels by hand
-    def test_unsigned_integers(self):
+    def test_unsigned_integers(self, device):
         @triton.jit
         def unsigned_integers(
             arg0, arg1: tl.uint8, arg2: tl.uint16, arg3: tl.uint32, arg4: tl.uint64
@@ -717,21 +921,21 @@ class TestStaticTritonLauncher(StaticLauncherTestMixin, TestCase):
             y = arg1 + arg2 + arg3 + arg4
             tl.store(arg0, x + y)
 
-        arg0 = torch.zeros(1, dtype=torch.uint64, device=GPU_TYPE)
+        arg0 = torch.zeros(1, dtype=torch.uint64, device=device)
         # Using small numbers creates a Literal type which triton treats as a constant
         args = (arg0, 50, 50, 50, 50)
 
         compiled_kernel = unsigned_integers[1,](*args)
-        launcher = self._make_launcher(compiled_kernel)
-        self.assertEqual(arg0, torch.tensor([200], dtype=torch.uint64, device=GPU_TYPE))
+        launcher = self._make_launcher(compiled_kernel, device)
+        self.assertEqual(arg0, torch.tensor([200], dtype=torch.uint64, device=device))
         self.assertEqual(launcher.arg_tys, "OBHIK")
-        new_arg0 = torch.zeros(1, dtype=torch.uint64, device=GPU_TYPE)
-        device_interface = get_interface_for_device(GPU_TYPE)
+        new_arg0 = torch.zeros(1, dtype=torch.uint64, device=device)
+        device_interface = get_interface_for_device(torch.device(device).type)
         stream = device_interface.get_raw_stream(device_interface.current_device())
         launcher.run(1, 1, 1, stream, new_arg0, 50, 50, 50, 50)
         self.assertEqual(new_arg0, arg0)
 
-    def test_signed_integers(self):
+    def test_signed_integers(self, device):
         @triton.jit
         def signed_integers(
             arg0, arg1: tl.int8, arg2: tl.int16, arg3: tl.int32, arg4: tl.int64
@@ -740,21 +944,21 @@ class TestStaticTritonLauncher(StaticLauncherTestMixin, TestCase):
             y = arg1 + arg2 + arg3 + arg4
             tl.store(arg0, x + y)
 
-        arg0 = torch.zeros(1, dtype=torch.int64, device=GPU_TYPE)
+        arg0 = torch.zeros(1, dtype=torch.int64, device=device)
         # Using small numbers creates a Literal type which triton treats as a constant
         args = (arg0, 50, 50, 50, 50)
 
         compiled_kernel = signed_integers[1,](*args)
-        launcher = self._make_launcher(compiled_kernel)
-        self.assertEqual(arg0, torch.tensor([200], dtype=torch.int64, device=GPU_TYPE))
+        launcher = self._make_launcher(compiled_kernel, device)
+        self.assertEqual(arg0, torch.tensor([200], dtype=torch.int64, device=device))
         self.assertEqual(launcher.arg_tys, "Obhil")
-        new_arg0 = torch.zeros(1, dtype=torch.int64, device=GPU_TYPE)
-        device_interface = get_interface_for_device(GPU_TYPE)
+        new_arg0 = torch.zeros(1, dtype=torch.int64, device=device)
+        device_interface = get_interface_for_device(torch.device(device).type)
         stream = device_interface.get_raw_stream(device_interface.current_device())
         launcher.run(1, 1, 1, stream, new_arg0, 50, 50, 50, 50)
         self.assertEqual(new_arg0, arg0)
 
-    def test_float_scalars(self):
+    def test_float_scalars(self, device):
         @triton.jit
         def floats(arg0, arg1: tl.float16, arg2: tl.float32, arg3: tl.float64):
             x = tl.load(arg0)
@@ -765,17 +969,17 @@ class TestStaticTritonLauncher(StaticLauncherTestMixin, TestCase):
         # rounds this directly from fp64 to fp16; narrowing through fp32 first
         # incorrectly rounds it down to 1.0.
         scalar = float.fromhex("0x1.0020000000001p+0")
-        arg0 = torch.zeros(1, dtype=torch.float64, device=GPU_TYPE)
+        arg0 = torch.zeros(1, dtype=torch.float64, device=device)
         compiled_kernel = floats[(1,)](arg0, scalar, 1.0, 1.0)
-        launcher = self._make_launcher(compiled_kernel)
+        launcher = self._make_launcher(compiled_kernel, device)
         self.assertEqual(
             arg0,
-            torch.tensor([3.0 + 2**-10], dtype=torch.float64, device=GPU_TYPE),
+            torch.tensor([3.0 + 2**-10], dtype=torch.float64, device=device),
         )
         self.assertEqual(launcher.arg_tys, "Oefd")
 
-        new_arg0 = torch.zeros(1, dtype=torch.float64, device=GPU_TYPE)
-        device_interface = get_interface_for_device(GPU_TYPE)
+        new_arg0 = torch.zeros(1, dtype=torch.float64, device=device)
+        device_interface = get_interface_for_device(torch.device(device).type)
         stream = device_interface.get_raw_stream(device_interface.current_device())
         launcher.run(1, 1, 1, stream, new_arg0, scalar, 1.0, 1.0)
         self.assertEqual(new_arg0, arg0)
@@ -783,12 +987,9 @@ class TestStaticTritonLauncher(StaticLauncherTestMixin, TestCase):
         with self.assertRaisesRegex(OverflowError, "too large to pack"):
             launcher.run(1, 1, 1, stream, new_arg0, 65520.0, 0.0, 0.0)
 
-    @skipIfRocm
-    @unittest.skipIf(
-        not HAS_XPU_AND_TRITON and not SM80OrLater,
-        "uses bfloat16 which requires SM >= 80 or XPU",
-    )
-    def test_bfloat16_scalar(self):
+    @skipCUDAIfRocm
+    @skipCUDAIf(not SM80OrLater, "uses bfloat16 which requires SM >= 80")
+    def test_bfloat16_scalar(self, device):
         @triton.jit
         def bfloat16(arg0, arg1: tl.bfloat16, arg2: tl.float32, arg3: tl.float64):
             x = tl.load(arg0)
@@ -798,16 +999,14 @@ class TestStaticTritonLauncher(StaticLauncherTestMixin, TestCase):
         # Triton's launcher truncates the fp32 representation to bf16. A
         # round-to-nearest conversion would instead produce 1.0078125.
         scalar = float.fromhex("0x1.018p+0")
-        arg0 = torch.zeros(1, dtype=torch.float64, device=GPU_TYPE)
+        arg0 = torch.zeros(1, dtype=torch.float64, device=device)
         compiled_kernel = bfloat16[(1,)](arg0, scalar, 1.0, 1.0)
-        launcher = self._make_launcher(compiled_kernel)
-        self.assertEqual(
-            arg0, torch.tensor([3.0], dtype=torch.float64, device=GPU_TYPE)
-        )
+        launcher = self._make_launcher(compiled_kernel, device)
+        self.assertEqual(arg0, torch.tensor([3.0], dtype=torch.float64, device=device))
         self.assertEqual(launcher.arg_tys, "Oyfd")
 
-        new_arg0 = torch.zeros(1, dtype=torch.float64, device=GPU_TYPE)
-        device_interface = get_interface_for_device(GPU_TYPE)
+        new_arg0 = torch.zeros(1, dtype=torch.float64, device=device)
+        device_interface = get_interface_for_device(torch.device(device).type)
         stream = device_interface.get_raw_stream(device_interface.current_device())
         launcher.run(1, 1, 1, stream, new_arg0, scalar, 1.0, 1.0)
         self.assertEqual(new_arg0, arg0)
@@ -816,22 +1015,22 @@ class TestStaticTritonLauncher(StaticLauncherTestMixin, TestCase):
         launcher.run(1, 1, 1, stream, new_arg0, 1e300, 0.0, 0.0)
         self.assertEqual(
             new_arg0,
-            torch.tensor([float("inf")], dtype=torch.float64, device=GPU_TYPE),
+            torch.tensor([float("inf")], dtype=torch.float64, device=device),
         )
 
-    def test_basic_1arg(self):
+    def test_basic_1arg(self, device):
         @triton.jit
         def simple_kernel_1_arg(arg0):
             x = tl.load(arg0)
             tl.store(arg0, x + 1)
 
-        arg0 = torch.zeros(1, dtype=torch.int32, device=GPU_TYPE)
+        arg0 = torch.zeros(1, dtype=torch.int32, device=device)
         compiled_kernel = simple_kernel_1_arg[1,](arg0)
-        launcher = self._make_launcher(compiled_kernel)
-        self.assertEqual(arg0, torch.tensor([1], dtype=torch.int32, device=GPU_TYPE))
+        launcher = self._make_launcher(compiled_kernel, device)
+        self.assertEqual(arg0, torch.tensor([1], dtype=torch.int32, device=device))
         self.assertEqual(launcher.arg_tys, "O")
-        new_arg0 = torch.zeros(1, dtype=torch.int32, device=GPU_TYPE)
-        device_interface = get_interface_for_device(GPU_TYPE)
+        new_arg0 = torch.zeros(1, dtype=torch.int32, device=device)
+        device_interface = get_interface_for_device(torch.device(device).type)
         stream = device_interface.get_raw_stream(device_interface.current_device())
 
         launcher.run(
@@ -843,7 +1042,7 @@ class TestStaticTritonLauncher(StaticLauncherTestMixin, TestCase):
         )
         self.assertEqual(new_arg0, arg0)
 
-    def test_constexpr(self):
+    def test_constexpr(self, device):
         # Constexprs are compiled directly into the cubin file,
         # so we never need to pass it to StaticCudaLauncher.
 
@@ -853,14 +1052,14 @@ class TestStaticTritonLauncher(StaticLauncherTestMixin, TestCase):
             tl.store(arg0, x + CONSTANT)
 
         # Can't use make_launcher because constexpr needs to be constant
-        arg0 = torch.zeros(1, dtype=torch.int32, device=GPU_TYPE)
+        arg0 = torch.zeros(1, dtype=torch.int32, device=device)
         compiled_kernel = kernel_constexpr[(1,)](arg0, CONSTANT=5)
-        launcher = self._make_launcher(compiled_kernel)
+        launcher = self._make_launcher(compiled_kernel, device)
 
-        self.assertEqual(arg0, torch.tensor([5], dtype=torch.int32, device=GPU_TYPE))
+        self.assertEqual(arg0, torch.tensor([5], dtype=torch.int32, device=device))
         self.assertEqual(launcher.arg_tys, "O")
-        new_arg0 = torch.zeros(1, dtype=torch.int32, device=GPU_TYPE)
-        device_interface = get_interface_for_device(GPU_TYPE)
+        new_arg0 = torch.zeros(1, dtype=torch.int32, device=device)
+        device_interface = get_interface_for_device(torch.device(device).type)
         stream = device_interface.get_raw_stream(device_interface.current_device())
         launcher.run(
             1,
@@ -871,7 +1070,7 @@ class TestStaticTritonLauncher(StaticLauncherTestMixin, TestCase):
         )
         self.assertEqual(new_arg0, arg0)
 
-    def test_implied_constant(self):
+    def test_implied_constant(self, device):
         """xnumel is unused in this kernel, but isn't explicitly marked as a constexpr"""
 
         # This kernel was generated by inductor so it has a bunch of unused arguments. We don't change it
@@ -909,55 +1108,235 @@ class TestStaticTritonLauncher(StaticLauncherTestMixin, TestCase):
             tmp3 = triton_helpers.any(_tmp3.to(tl.int8), 1)[:, None].to(tl.int1)
             tl.store(out_ptr0 + (tl.full([XBLOCK, 1], 0, tl.int32)), tmp3, None)
 
-        arg0 = torch.tensor([0.0, 0.5, float("inf"), 5], device=GPU_TYPE)
-        arg1 = torch.tensor([False], device=GPU_TYPE)
-        arg2 = torch.tensor([False], device=GPU_TYPE)
+        arg0 = torch.tensor([0.0, 0.5, float("inf"), 5], device=device)
+        arg1 = torch.tensor([False], device=device)
+        arg2 = torch.tensor([False], device=device)
         compiled_kernel = triton_red_fused_any_isinf_0[1,](
             arg0, arg1, 1, 128, XBLOCK=1, R0_BLOCK=1
         )
-        launcher = self._make_launcher(compiled_kernel)
+        launcher = self._make_launcher(compiled_kernel, device)
 
-        device_interface = get_interface_for_device(GPU_TYPE)
+        device_interface = get_interface_for_device(torch.device(device).type)
         stream = device_interface.get_raw_stream(device_interface.current_device())
         # Don't pass in xnumel, as it is a constant
         launcher.run(1, 1, 1, stream, arg0, arg2, 128)
         self.assertEqual(arg1, arg2)
 
-    def test_kernel_no_args(self):
+    def test_kernel_no_args(self, device):
         # Just an easy way to test incompatible number of arguments
         @triton.jit
         def kernel_no_op():
             pass
 
         compiled_kernel = kernel_no_op[(1,)]()
-        launcher = self._make_launcher(compiled_kernel)
-        device_interface = get_interface_for_device(GPU_TYPE)
+        launcher = self._make_launcher(compiled_kernel, device)
+        device_interface = get_interface_for_device(torch.device(device).type)
         stream = device_interface.get_raw_stream(device_interface.current_device())
         launcher.run(1, 1, 1, stream)
 
-    def test_high_shared_mem(self):
+    def test_high_shared_mem(self, device):
         @triton.jit
         def simple_kernel(arg0, arg1):
             x = tl.load(arg0)
             y = arg1
             tl.store(arg0, x + y)
 
-        arg0 = torch.zeros(1, dtype=torch.int32, device=GPU_TYPE)
+        arg0 = torch.zeros(1, dtype=torch.int32, device=device)
         arg1 = 5
         args = (arg0, arg1)
         compiled_kernel = simple_kernel[(1,)](*args)
         # Allocate 50 KB without adding a local-accessor kernel parameter. On
         # XPU this exercises the static shared-memory argument-count path.
         compiled_kernel.shared = 50000
-        launcher = self._make_launcher(compiled_kernel)
-        self.assertEqual(arg0, torch.tensor([5], dtype=torch.int32, device=GPU_TYPE))
+        launcher = self._make_launcher(compiled_kernel, device)
+        self.assertEqual(arg0, torch.tensor([5], dtype=torch.int32, device=device))
         self.assertEqual(launcher.arg_tys, "Oi")
-        new_arg0 = torch.zeros(1, dtype=torch.int32, device=GPU_TYPE)
-        device_interface = get_interface_for_device(GPU_TYPE)
+        new_arg0 = torch.zeros(1, dtype=torch.int32, device=device)
+        device_interface = get_interface_for_device(torch.device(device).type)
         stream = device_interface.get_raw_stream(device_interface.current_device())
         launcher.slow_launch_kernel = True
         launcher.run(1, 1, 1, stream, new_arg0, arg1)
         self.assertEqual(new_arg0, arg0)
+
+    def test_too_high_shared_mem(self, device):
+        @triton.jit
+        def simple_kernel(arg0, arg1):
+            x = tl.load(arg0)
+            y = arg1
+            tl.store(arg0, x + y)
+
+        arg0 = torch.zeros(1, dtype=torch.int32, device=device)
+        arg1 = 5
+        args = (arg0, arg1)
+        compiled_kernel = simple_kernel[(1,)](*args)
+        # Allocate too much shared memory
+        compiled_kernel.shared = 99999999
+        self.assertRaisesRegex(
+            torch.OutOfMemoryError,
+            r"out of resource: simple_kernel Required: 99999999 Hardware limit:\s*\d+",
+            lambda: self._make_launcher(compiled_kernel, device),
+        )
+
+    def test_kernel_empty_tensor(self, device):
+        # Triton kernel generated by torch.compile of the following:
+        # @torch.compile()
+        # def foo(x, y):
+        #   return torch.cat(((x * 4), y + 10))
+
+        # Running with example input:
+        # torch._dynamo.decorators.mark_unbacked(t, 0)
+        # x = torch.rand(0, device=device)
+        # y = torch.rand(20, device=device)
+
+        @triton.jit
+        def triton_poi_fused_cat_0(
+            in_ptr0, in_ptr1, out_ptr0, ks0, xnumel, XBLOCK: tl.constexpr
+        ):
+            xoffset = tl.program_id(0).to(tl.int64) * XBLOCK
+            xindex = xoffset + tl.arange(0, XBLOCK)[:].to(tl.int64)
+            xmask = xindex < xnumel
+            x0 = xindex
+            tmp0 = x0
+            tmp3 = ks0
+            tmp4 = tmp0 < tmp3
+            tmp5 = tl.load(
+                in_ptr0 + (x0), xmask & tmp4, eviction_policy="evict_last", other=0.0
+            )
+            tmp6 = 4.0
+            tmp7 = tmp5 * tmp6
+            tmp8 = tl.full(tmp7.shape, 0.0, tmp7.dtype)
+            tmp9 = tl.where(tmp4, tmp7, tmp8)
+            tmp10 = tmp0 >= tmp3
+            tmp13 = tl.load(
+                in_ptr1 + (x0 + ((-1) * ks0)),
+                xmask & tmp10,
+                eviction_policy="evict_last",
+                other=0.0,
+            )
+            tmp14 = 10.0
+            tmp15 = tmp13 + tmp14
+            tmp16 = tl.full(tmp15.shape, 0.0, tmp15.dtype)
+            tmp17 = tl.where(tmp10, tmp15, tmp16)
+            tmp18 = tl.where(tmp4, tmp9, tmp17)
+            tl.store(out_ptr0 + (x0), tmp18, xmask)
+
+        arg0 = 0
+        arg1 = torch.randn(0, device=device)
+        arg2 = torch.randn(20, device=device)
+        buf0 = torch.empty(20, device=device)
+        buf1 = torch.empty(20, device=device)
+        xnumel = 20 + arg0
+        compiled_kernel = triton_poi_fused_cat_0[(1,)](
+            arg1, arg2, buf0, arg0, xnumel, XBLOCK=32
+        )
+        launcher = self._make_launcher(compiled_kernel, device)
+
+        device_interface = get_interface_for_device(torch.device(device).type)
+        stream = device_interface.get_raw_stream(device_interface.current_device())
+
+        launcher.run(1, 1, 1, stream, arg1, arg2, buf1, arg0, xnumel)
+        self.assertEqual(buf0, buf1)
+
+    def test_kernel_many_args(self, device):
+        N = 200
+        # Make 200 arguments
+        args = [f"arg_{i}" for i in range(N)]
+        decl = ", ".join(args)
+        sums = [f"    total += arg_{i}" for i in range(N)]
+        sums_str = "\n".join(sums)
+
+        template = f"""
+from torch._inductor.runtime.triton_compat import tl, triton
+@triton.jit
+def kernel_many_args(out_tensor, {decl}):
+    out = tl.load(out_tensor)
+    total = out
+{sums_str}
+    tl.store(out_tensor, total)
+        """
+
+        result = PyCodeCache.load(template.lstrip())
+
+        kernel_args = tuple(random.random() for _ in range(N))
+        buf0 = torch.zeros(1, device=device)
+        compiled_kernel = result.kernel_many_args[1,](buf0, *kernel_args)
+        launcher = self._make_launcher(compiled_kernel, device)
+        device_interface = get_interface_for_device(torch.device(device).type)
+        stream = device_interface.get_raw_stream(device_interface.current_device())
+        buf1 = torch.zeros(1, device=device)
+        launcher.run(1, 1, 1, stream, buf1, *kernel_args)
+        self.assertEqual(buf0, buf1)
+
+
+class TestStaticTritonLauncherCudaOversized(StaticLauncherTestMixin, TestCase):
+    """Oversized shared-memory handling is a CUDA-family feature:
+    `_oversized_shared_mem_limits()` reads `torch.cuda.get_device_properties`,
+    so these compile-on-device cases are CUDA-only and live outside the
+    ACCELERATOR class instead of being skip-guarded into it."""
+
+    hw_classification = HardwareClassification.CUDA
+
+    def setUp(self):
+        # PYTORCH_TESTING_DEVICE_FOR_CUSTOM re-adds matching device bases
+        # after only_for is applied, so this class can still get a
+        # PrivateUse1 variant; its tests exercise CUDA launcher limits.
+        if self.device_type != "cuda":
+            self.skipTest("CUDA-only oversized shared memory limits")
+        if not has_triton_for_device(self.device_type):
+            self.skipTest(f"requires Triton on {self.device_type}")
+        super().setUp()
+
+    @skipIfRocm
+    def test_oversized_shared_mem(self, device):
+        # Triton compiles against the oversized limit, so the static launcher
+        # must load kernels between the opt-in and oversized limits too.
+        opt_in, _ = _oversized_shared_mem_limits()
+
+        @triton.jit
+        def simple_kernel(arg0, arg1):
+            x = tl.load(arg0)
+            y = arg1
+            tl.store(arg0, x + y)
+
+        arg0 = torch.zeros(1, dtype=torch.int32, device=device)
+        arg1 = 5
+        compiled_kernel = simple_kernel[(1,)](arg0, arg1)
+        compiled_kernel.shared = opt_in + 16384
+        launcher = self._make_launcher(compiled_kernel, device)
+        new_arg0 = torch.zeros(1, dtype=torch.int32, device=device)
+        device_interface = get_interface_for_device(torch.device(device).type)
+        stream = device_interface.get_raw_stream(device_interface.current_device())
+        launcher.slow_launch_kernel = True
+        launcher.run(1, 1, 1, stream, new_arg0, arg1)
+        self.assertEqual(new_arg0, arg0)
+
+    @skipIfRocm
+    def test_too_high_oversized_shared_mem(self, device):
+        # Above the oversized limit the static launcher must still refuse the
+        # kernel. This is a separate test because Triton returns the cached
+        # CompiledKernel on a second launch, and _make_launcher cannot reuse it.
+        _, oversized = _oversized_shared_mem_limits()
+
+        @triton.jit
+        def simple_kernel(arg0, arg1):
+            x = tl.load(arg0)
+            y = arg1
+            tl.store(arg0, x + y)
+
+        arg0 = torch.zeros(1, dtype=torch.int32, device=device)
+        compiled_kernel = simple_kernel[(1,)](arg0, 5)
+        compiled_kernel.shared = oversized + 4
+        self.assertRaisesRegex(
+            RuntimeError,
+            f"out of resource: simple_kernel Required: {oversized + 4} "
+            rf"Hardware limit:\s*{oversized}",
+            lambda: self._make_launcher(compiled_kernel, device),
+        )
+
+
+@requires_gpu_and_triton
+class TestStaticTritonLauncherXpuOnly(StaticLauncherTestMixin, TestCase):
+    hw_classification = HardwareClassification.XPU
 
     @unittest.skipUnless(HAS_XPU_AND_TRITON, "XPU only")
     def test_xpu_n_spills_reported_per_lane(self):
@@ -1004,55 +1383,6 @@ class TestStaticTritonLauncher(StaticLauncherTestMixin, TestCase):
                 launcher.shared,
                 f"{launcher.arg_tys}i",
                 (arg0, 0),
-                stream,
-            )
-
-    @unittest.skipUnless(HAS_XPU_AND_TRITON, "XPU only")
-    def test_xpu_non_default_warp_size(self):
-        # The work-group size is num_warps times the kernel's compiled SIMD
-        # width; the kernel also declares its required work-group size, so
-        # launching a SIMD16 kernel at the default width of 32 fails.
-        @triton.jit
-        def arange_kernel(out, BLOCK: tl.constexpr):
-            off = tl.arange(0, BLOCK)
-            tl.store(out + off, off)
-
-        num_warps, warp_size = 4, 16
-        BLOCK = num_warps * warp_size
-        out = torch.zeros(BLOCK, dtype=torch.int32, device=GPU_TYPE)
-        compiled_kernel = arange_kernel[(1,)](
-            out, BLOCK=BLOCK, num_warps=num_warps, warp_size=warp_size
-        )
-        self.assertEqual(compiled_kernel.metadata.threads_per_warp, warp_size)
-        launcher = self._make_launcher(compiled_kernel)
-        new_out = torch.zeros_like(out)
-        device_interface = get_interface_for_device(GPU_TYPE)
-        stream = device_interface.get_raw_stream(device_interface.current_device())
-        launcher.run(1, 1, 1, stream, new_out)
-        self.assertEqual(new_out, out)
-
-    @unittest.skipUnless(HAS_XPU_AND_TRITON, "XPU only")
-    def test_xpu_launch_rejects_non_kernel_capsule(self):
-        @triton.jit
-        def simple_kernel(arg0):
-            tl.store(arg0, 1)
-
-        arg0 = torch.zeros(1, dtype=torch.int32, device=GPU_TYPE)
-        compiled_kernel = simple_kernel[(1,)](arg0)
-        launcher = self._make_launcher(compiled_kernel)
-        device_interface = get_interface_for_device(GPU_TYPE)
-        stream = device_interface.get_raw_stream(device_interface.current_device())
-
-        with self.assertRaisesRegex(ValueError, "PyCapsule"):
-            launcher.C_impl._launch_kernel(
-                None,
-                1,
-                1,
-                1,
-                launcher.num_warps,
-                launcher.shared,
-                launcher.arg_tys,
-                (arg0,),
                 stream,
             )
 
@@ -1106,202 +1436,144 @@ class TestStaticTritonLauncher(StaticLauncherTestMixin, TestCase):
                 cubin_file, "no_such_kernel", 0, device_interface.current_device()
             )
 
-    @skipIfXpu(msg="Only testing CUDA OOM behavior")
-    def test_too_high_shared_mem(self):
+    @unittest.skipUnless(HAS_XPU_AND_TRITON, "XPU only")
+    def test_xpu_load_kernel_invalid_device_raises(self):
         @triton.jit
-        def simple_kernel(arg0, arg1):
-            x = tl.load(arg0)
-            y = arg1
-            tl.store(arg0, x + y)
+        def simple_kernel(arg0):
+            tl.store(arg0, 1)
 
         arg0 = torch.zeros(1, dtype=torch.int32, device=GPU_TYPE)
-        arg1 = 5
-        args = (arg0, arg1)
-        compiled_kernel = simple_kernel[(1,)](*args)
-        # Allocate too much shared memory
-        compiled_kernel.shared = 99999999
-        self.assertRaisesRegex(
-            RuntimeError,
-            "out of resource: simple_kernel",
-            lambda: self._make_launcher(compiled_kernel),
-        )
+        compiled_kernel = simple_kernel[(1,)](arg0)
+        cubin_file = self.write_cubin_to_tmp(compiled_kernel)
+        from torch._C import _StaticXpuLauncher
 
-    def test_kernel_empty_tensor(self):
-        # Triton kernel generated by torch.compile of the following:
-        # @torch.compile()
-        # def foo(x, y):
-        #   return torch.cat(((x * 4), y + 10))
+        # 256 wraps to device 0 if narrowed before the range check.
+        for invalid_device in (-1, 256):
+            with self.subTest(device=invalid_device):
+                with self.assertRaisesRegex(
+                    RuntimeError, "device index is out of range"
+                ):
+                    _StaticXpuLauncher._load_kernel(
+                        cubin_file, "simple_kernel", 99999999, invalid_device
+                    )
 
-        # Running with example input:
-        # torch._dynamo.decorators.mark_unbacked(t, 0)
-        # x = torch.rand(0, device=GPU_TYPE)
-        # y = torch.rand(20, device=GPU_TYPE)
-
+    @unittest.skipUnless(HAS_XPU_AND_TRITON, "XPU only")
+    def test_xpu_shared_mem_limit(self):
         @triton.jit
-        def triton_poi_fused_cat_0(
-            in_ptr0, in_ptr1, out_ptr0, ks0, xnumel, XBLOCK: tl.constexpr
+        def simple_kernel(arg0):
+            tl.store(arg0, 1)
+
+        arg0 = torch.zeros(1, dtype=torch.int32, device=GPU_TYPE)
+        compiled_kernel = simple_kernel[(1,)](arg0)
+        cubin_file = self.write_cubin_to_tmp(compiled_kernel)
+        device = get_interface_for_device(GPU_TYPE).current_device()
+        limit = torch.xpu.get_device_properties(device).local_mem_size
+        from torch._C import _StaticXpuLauncher
+
+        _StaticXpuLauncher._load_kernel(cubin_file, "simple_kernel", limit, device)
+        with self.assertRaisesRegex(
+            torch.OutOfMemoryError,
+            rf"out of resource: simple_kernel Required: {limit + 1} Hardware limit:\s*{limit}",
         ):
-            xoffset = tl.program_id(0).to(tl.int64) * XBLOCK
-            xindex = xoffset + tl.arange(0, XBLOCK)[:].to(tl.int64)
-            xmask = xindex < xnumel
-            x0 = xindex
-            tmp0 = x0
-            tmp3 = ks0
-            tmp4 = tmp0 < tmp3
-            tmp5 = tl.load(
-                in_ptr0 + (x0), xmask & tmp4, eviction_policy="evict_last", other=0.0
+            _StaticXpuLauncher._load_kernel(
+                cubin_file, "simple_kernel", limit + 1, device
             )
-            tmp6 = 4.0
-            tmp7 = tmp5 * tmp6
-            tmp8 = tl.full(tmp7.shape, 0.0, tmp7.dtype)
-            tmp9 = tl.where(tmp4, tmp7, tmp8)
-            tmp10 = tmp0 >= tmp3
-            tmp13 = tl.load(
-                in_ptr1 + (x0 + ((-1) * ks0)),
-                xmask & tmp10,
-                eviction_policy="evict_last",
-                other=0.0,
-            )
-            tmp14 = 10.0
-            tmp15 = tmp13 + tmp14
-            tmp16 = tl.full(tmp15.shape, 0.0, tmp15.dtype)
-            tmp17 = tl.where(tmp10, tmp15, tmp16)
-            tmp18 = tl.where(tmp4, tmp9, tmp17)
-            tl.store(out_ptr0 + (x0), tmp18, xmask)
 
-        arg0 = 0
-        arg1 = torch.randn(0, device=GPU_TYPE)
-        arg2 = torch.randn(20, device=GPU_TYPE)
-        buf0 = torch.empty(20, device=GPU_TYPE)
-        buf1 = torch.empty(20, device=GPU_TYPE)
-        xnumel = 20 + arg0
-        compiled_kernel = triton_poi_fused_cat_0[(1,)](
-            arg1, arg2, buf0, arg0, xnumel, XBLOCK=32
+    @unittest.skipUnless(HAS_XPU_AND_TRITON, "XPU only")
+    def test_xpu_non_default_warp_size(self):
+        # The work-group size is num_warps times the kernel's compiled SIMD
+        # width; the kernel also declares its required work-group size, so
+        # launching a SIMD16 kernel at the default width of 32 fails.
+        @triton.jit
+        def arange_kernel(out, BLOCK: tl.constexpr):
+            off = tl.arange(0, BLOCK)
+            tl.store(out + off, off)
+
+        num_warps, warp_size = 4, 16
+        BLOCK = num_warps * warp_size
+        out = torch.zeros(BLOCK, dtype=torch.int32, device=GPU_TYPE)
+        compiled_kernel = arange_kernel[(1,)](
+            out, BLOCK=BLOCK, num_warps=num_warps, warp_size=warp_size
         )
+        self.assertEqual(compiled_kernel.metadata.threads_per_warp, warp_size)
         launcher = self._make_launcher(compiled_kernel)
-
+        new_out = torch.zeros_like(out)
         device_interface = get_interface_for_device(GPU_TYPE)
         stream = device_interface.get_raw_stream(device_interface.current_device())
+        launcher.run(1, 1, 1, stream, new_out)
+        self.assertEqual(new_out, out)
 
-        launcher.run(1, 1, 1, stream, arg1, arg2, buf1, arg0, xnumel)
-        self.assertEqual(buf0, buf1)
+    @unittest.skipUnless(HAS_XPU_AND_TRITON, "XPU only")
+    def test_xpu_launch_rejects_non_kernel_capsule(self):
+        @triton.jit
+        def simple_kernel(arg0):
+            tl.store(arg0, 1)
 
-    def test_kernel_many_args(self):
-        N = 200
-        # Make 200 arguments
-        args = [f"arg_{i}" for i in range(N)]
-        decl = ", ".join(args)
-        sums = [f"    total += arg_{i}" for i in range(N)]
-        sums_str = "\n".join(sums)
-
-        template = f"""
-from torch._inductor.runtime.triton_compat import tl, triton
-@triton.jit
-def kernel_many_args(out_tensor, {decl}):
-    out = tl.load(out_tensor)
-    total = out
-{sums_str}
-    tl.store(out_tensor, total)
-        """
-
-        result = PyCodeCache.load(template.lstrip())
-
-        kernel_args = tuple(random.random() for _ in range(N))
-        buf0 = torch.zeros(1, device=GPU_TYPE)
-        compiled_kernel = result.kernel_many_args[1,](buf0, *kernel_args)
+        arg0 = torch.zeros(1, dtype=torch.int32, device=GPU_TYPE)
+        compiled_kernel = simple_kernel[(1,)](arg0)
         launcher = self._make_launcher(compiled_kernel)
         device_interface = get_interface_for_device(GPU_TYPE)
         stream = device_interface.get_raw_stream(device_interface.current_device())
-        buf1 = torch.zeros(1, device=GPU_TYPE)
-        launcher.run(1, 1, 1, stream, buf1, *kernel_args)
-        self.assertEqual(buf0, buf1)
 
-    def test_launcher_keeps_module_owner_alive_until_release(self):
-        """
-        Generated launchers capture ``runner=self.kernel.run``.  That closure
-        must keep the static kernel owner alive, otherwise its module could be
-        unloaded while the launcher can still be called.
-        """
-        unloaded_modules = []
-
-        class FakeImpl:
-            @staticmethod
-            def _unload_kernel(mod):
-                unloaded_modules.append(mod)
-
-        class FakeKernelOwner:
-            __del__ = StaticallyLaunchedCudaKernel.__del__
-
-            def __init__(self):
-                self.name = "fake_kernel"
-                self.module = 0xC0FFEE
-                self.function = 0xF00D
-                self.functions = {}
-                self.modules = {}
-                self.C_impl = FakeImpl
-
-            def close(self):
-                return StaticallyLaunchedCudaKernel.close(self)
-
-            def run(self, *_args, **_kwargs):
-                return None
-
-        owner = FakeKernelOwner()
-        owner_ref = weakref.ref(owner)
-
-        class FakeLauncher:
-            def __init__(self, runner):
-                self.runner = runner
-
-            def __call__(self, stream):
-                return self.runner(1, 1, 1, stream)
-
-        launcher = FakeLauncher(owner.run)
-
-        del owner
-        gc.collect()
-        self.assertIsNotNone(owner_ref())
-        self.assertEqual(unloaded_modules, [])
-
-        del launcher
-        gc.collect()
-        self.assertIsNone(owner_ref())
-        self.assertEqual(unloaded_modules, [0xC0FFEE])
+        with self.assertRaisesRegex(ValueError, "PyCapsule"):
+            launcher.C_impl._launch_kernel(
+                None,
+                1,
+                1,
+                1,
+                launcher.num_warps,
+                launcher.shared,
+                launcher.arg_tys,
+                (arg0,),
+                stream,
+            )
 
 
-@requires_gpu_and_triton
-@torch._inductor.config.patch(
-    {"use_static_triton_launcher": True, "strict_static_triton_launcher": True}
-)
-class TestStaticTritonCompileResult(TestCase):
-    """
-    Tests static cuda launcher with torch.compile()
+class _StaticTritonCompileResultMixin:
+    """Shared setUp for the static Triton compile-result classes.
+
+    The device gates skip before super().setUp(): tearDown never runs when
+    setUp raises SkipTest, so skipping after the base setUp would leak the
+    Dynamo trace_log handler and the sparse-invariant flag it enables. The
+    config patch goes through enterContext, whose cleanup runs regardless.
     """
 
-    def test_basic_compile(self):
+    def setUp(self):
+        if not has_triton_for_device(self.device_type):
+            self.skipTest(f"requires Triton on {self.device_type}")
+        # instantiate_device_type_tests renames each test with a device
+        # suffix (e.g. ..._cuda), so the exemption has to match on prefix.
+        if not self._testMethodName.startswith("test_disable_static_triton_launcher"):
+            # Without this gate strict_static_triton_launcher below would make
+            # unregistered devices raise instead of skip.
+            if not is_registered_static_launch_device(self.device_type):
+                self.skipTest(f"no static launcher registered for {self.device_type}")
+        super().setUp()
+        config_patch = torch._inductor.config.patch(
+            {"use_static_triton_launcher": True, "strict_static_triton_launcher": True}
+        )
+        self.enterContext(config_patch)
+
+
+class TestStaticTritonCompileResult(_StaticTritonCompileResultMixin, TestCase):
+    """
+    Tests the static Triton launcher with torch.compile()
+    """
+
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def test_basic_compile(self, device):
         @torch.compile
         def foo(x, y):
             return x + y
 
-        x = torch.randn(10, device=GPU_TYPE)
-        y = torch.randn(10, device=GPU_TYPE)
-        self.assertEqual(foo(x, y), x + y)
-
-    @skipIfRocm
-    @unittest.skipIf(not SM90OrLater, "PDL requires sm90+")
-    @torch._inductor.config.patch("triton.enable_pdl", True)
-    def test_basic_compile_pdl(self):
-        @torch.compile
-        def foo(x, y):
-            return x + y
-
-        x = torch.randn(10, device=GPU_TYPE)
-        y = torch.randn(10, device=GPU_TYPE)
+        x = torch.randn(10, device=device)
+        y = torch.randn(10, device=device)
         self.assertEqual(foo(x, y), x + y)
 
     # The error gets raised on a worker, so we want to not use a separate process
     @torch._inductor.config.patch("compile_threads", 1)
-    def test_incompatible_code(self):
+    def test_incompatible_code(self, device):
         # User defined triton kernel
         @triton.jit
         def custom_kernel(arg_0, arg_1):
@@ -1314,7 +1586,7 @@ class TestStaticTritonCompileResult(TestCase):
             custom_kernel[1,](x, 5)
             return x
 
-        x = torch.randn(1, device=GPU_TYPE)
+        x = torch.randn(1, device=device)
         self.assertRaisesRegex(
             torch._inductor.exc.InductorError,
             "CannotStaticallyLaunchKernel: User defined triton kernel",
@@ -1325,7 +1597,7 @@ class TestStaticTritonCompileResult(TestCase):
     @torch._inductor.config.patch(
         {"compile_threads": 1, "static_launch_user_defined_triton_kernels": True}
     )
-    def test_static_launch_user_defined_triton_kernels(self):
+    def test_static_launch_user_defined_triton_kernels(self, device):
         # User defined triton kernel
         @triton.jit
         def custom_kernel(arg_0, arg_1):
@@ -1338,13 +1610,15 @@ class TestStaticTritonCompileResult(TestCase):
             custom_kernel[1,](x, 5)
             return x
 
-        x = torch.randn(1, device=GPU_TYPE)
+        x = torch.randn(1, device=device)
         x2 = x.clone().detach_()
         self.assertEqual(foo(x), x2 + 5)
 
-    @skipIfXpu(msg="Tests CUDA static launcher dtype validation")
+    # XPU never ran this test pre-refactor (skipIfXpu since the test was
+    # added); keeping it excluded there until the error path is verified.
+    @skipXPUIf(True, "fail-fast dtype check is not yet verified on XPU")
     @torch._inductor.config.patch({"compile_threads": 1, "fx_graph_cache": False})
-    def test_custom_op_bad_fake_dtype_fails_fast(self):
+    def test_custom_op_bad_fake_dtype_fails_fast(self, device):
         namespace = f"test_static_launcher_dtype_validation_{random.randint(0, 2**32)}"
 
         @torch.library.custom_op(f"{namespace}::bad_meta_mul", mutates_args=())
@@ -1362,8 +1636,8 @@ class TestStaticTritonCompileResult(TestCase):
             x = op(a, b)
             return x + 1
 
-        a = torch.randn(1 << 20, device=GPU_TYPE, dtype=torch.float32)
-        b = torch.randn(1 << 20, device=GPU_TYPE, dtype=torch.float32)
+        a = torch.randn(1 << 20, device=device, dtype=torch.float32)
+        b = torch.randn(1 << 20, device=device, dtype=torch.float32)
 
         self.assertRaisesRegex(
             RuntimeError,
@@ -1371,18 +1645,18 @@ class TestStaticTritonCompileResult(TestCase):
             lambda: f(a, b),
         )
 
-    def test_empty_tensor(self):
+    def test_empty_tensor(self, device):
         @torch.compile()
         def foo(x, y):
             return torch.cat(((x * 4), y + 10))
 
-        x = torch.rand(0, device=GPU_TYPE)
+        x = torch.rand(0, device=device)
         torch._dynamo.decorators.mark_unbacked(x, 0)
-        y = torch.rand(20, device=GPU_TYPE)
+        y = torch.rand(20, device=device)
         result = foo(x, y)
         self.assertEqual(result, torch.cat(((x * 4), y + 10)))
 
-    def test_any(self):
+    def test_any(self, device):
         def fn(x):
             return (
                 x.any(-1),
@@ -1392,7 +1666,7 @@ class TestStaticTritonCompileResult(TestCase):
             )
 
         compiled_fn = torch.compile(fn)
-        arg = -torch.rand(64, device=GPU_TYPE, dtype=torch.float64)
+        arg = -torch.rand(64, device=device, dtype=torch.float64)
         eager_result = fn(arg)
         compiled_result = compiled_fn(arg)
         self.assertEqual(eager_result, compiled_result)
@@ -1401,15 +1675,15 @@ class TestStaticTritonCompileResult(TestCase):
         compiled_result = compiled_fn(arg)
         self.assertEqual(eager_result, compiled_result)
 
-    def test_disable_static_triton_launcher(self):
+    def test_disable_static_triton_launcher(self, device):
         @torch.compile
         def fn(x, y):
             return torch.cat(((x * 4), y + 10))
 
-        # Test that static cuda launcher is in fact disabled
+        # Test that the static Triton launcher is in fact disabled
         with torch._inductor.config.patch("use_static_triton_launcher", False):
-            x = torch.rand(20, device=GPU_TYPE)
-            y = torch.rand(20, device=GPU_TYPE)
+            x = torch.rand(20, device=device)
+            y = torch.rand(20, device=device)
             with mock.patch(
                 "torch._inductor.runtime.triton_heuristics.StaticTritonCompileResult.make_launcher"
             ) as mocked:
@@ -1419,12 +1693,12 @@ class TestStaticTritonCompileResult(TestCase):
             self.assertEqual(result, torch.cat(((x * 4), y + 10)))
 
 
-@requires_gpu_and_triton
-class TestFastLauncher(StaticLauncherTestMixin, TestCase):
-    """Tests for the _FastCudaLauncher / _FastXpuLauncher C extensions."""
+class _FastLauncherMixin(StaticLauncherTestMixin):
+    """Helpers for building and invoking the fast launcher C extensions."""
 
-    def _fast_launcher_cls(self):
-        if GPU_TYPE == "xpu":
+    def _fast_launcher_cls(self, device: str | None = None):
+        dev = torch.device(device if device is not None else GPU_TYPE).type
+        if dev == "xpu":
             from torch._C import _FastXpuLauncher
 
             return _FastXpuLauncher
@@ -1432,54 +1706,128 @@ class TestFastLauncher(StaticLauncherTestMixin, TestCase):
 
         return _FastCudaLauncher
 
-    def _make_fast_launcher(self, kernel, arg_tys=None):
+    def _make_fast_launcher(self, kernel, arg_tys=None, device: str | None = None):
         n_scratch = 0
         if getattr(kernel, "has_global_scratch", False):
             n_scratch += 1
         if getattr(kernel, "has_profile_scratch", False):
             n_scratch += 1
-        return self._fast_launcher_cls()(
+        return self._fast_launcher_cls(device)(
             kernel.function,
             kernel.num_warps,
-            kernel.shared,
+            0 if getattr(kernel, "uses_static_lds", False) else kernel.shared,
             kernel.arg_tys if arg_tys is None else arg_tys,
             n_scratch,
         )
 
-    def _stream(self) -> int:
-        device_interface = get_interface_for_device(GPU_TYPE)
+    def _stream(self, device: str | None = None) -> int:
+        dev = torch.device(device if device is not None else GPU_TYPE).type
+        device_interface = get_interface_for_device(dev)
         return device_interface.get_raw_stream(device_interface.current_device())
 
-    def _store_sum_launcher(self):
+    def _store_sum_launcher(self, device: str | None = None):
         @triton.jit
         def simple_kernel(arg0, arg1):
             x = tl.load(arg0)
             tl.store(arg0, x + arg1)
 
-        arg0 = torch.zeros(1, dtype=torch.int32, device=GPU_TYPE)
-        return self._make_launcher(simple_kernel[(1,)](arg0, 5))
+        dev = device if device is not None else GPU_TYPE
+        arg0 = torch.zeros(1, dtype=torch.int32, device=dev)
+        return self._make_launcher(simple_kernel[(1,)](arg0, 5), dev)
 
-    def test_basic(self):
+
+class TestCudaStaticTritonCompileResult(_StaticTritonCompileResultMixin, TestCase):
+    """CUDA-only static launcher compile-result tests: oversized shared
+    memory and PDL are CUDA launcher features and must not sit in an
+    ACCELERATOR class."""
+
+    hw_classification = HardwareClassification.CUDA
+
+    def setUp(self):
+        # PYTORCH_TESTING_DEVICE_FOR_CUSTOM re-adds matching device bases
+        # after only_for is applied, so this class can still get a
+        # PrivateUse1 variant; its tests exercise CUDA launcher features.
+        if self.device_type != "cuda":
+            self.skipTest("CUDA-only static launcher features")
+        super().setUp()
+
+    @skipIfRocm
+    @torch._inductor.config.patch(
+        {
+            "compile_threads": 1,
+            "max_autotune_gemm": True,
+            "max_autotune_gemm_backends": "TRITON",
+        }
+    )
+    def test_oversized_shared_mem_mm_template(self, device):
+        # A kernel the static launcher cannot load is silently recompiled with
+        # num_stages=1 (compile_by_disabling_pipelining) and runs much slower.
+        from torch._inductor.heuristics.template.triton import (
+            CUDAMMTemplateConfigHeuristic,
+            GemmConfig,
+        )
+
+        opt_in, oversized = _oversized_shared_mem_limits()
+        # bf16 128x128x128 with 4 stages needs 262,144 B of operand buffers.
+        if not opt_in < 262144 + 1024 <= oversized:
+            raise unittest.SkipTest("Config does not fall between the two limits")
+
+        heuristic = CUDAMMTemplateConfigHeuristic()
+        a = torch.randn(1024, 1024, device=device, dtype=torch.bfloat16)
+        b = torch.randn(1024, 1024, device=device, dtype=torch.bfloat16)
+        with (
+            mock.patch.object(
+                heuristic, "mm_configs", [GemmConfig(128, 128, 128, 4, 8, group_m=8)]
+            ),
+            mock.patch.object(
+                CachingAutotuner,
+                "compile_by_disabling_pipelining",
+                side_effect=AssertionError("pipelining was disabled"),
+            ),
+        ):
+            torch._dynamo.reset()
+            out, code = run_and_get_code(torch.compile(lambda x, y: x @ y), a, b)
+        FileCheck().check("triton_tem_fused_mm").run(code[0])
+        self.assertEqual(out, a @ b)
+
+    @skipIfRocm
+    @unittest.skipIf(not SM90OrLater, "PDL requires sm90+")
+    @torch._inductor.config.patch("triton.enable_pdl", True)
+    def test_basic_compile_pdl(self, device):
+        @torch.compile
+        def foo(x, y):
+            return x + y
+
+        x = torch.randn(10, device=device)
+        y = torch.randn(10, device=device)
+        self.assertEqual(foo(x, y), x + y)
+
+
+@requires_gpu_and_triton
+class TestFastLauncher(_FastLauncherMixin, TestCase):
+    """Tests for the _FastCudaLauncher / _FastXpuLauncher C extensions."""
+
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def test_basic(self, device):
         @triton.jit
         def simple_kernel(arg0, arg1):
             x = tl.load(arg0)
             y = arg1
             tl.store(arg0, x + y)
 
-        arg0 = torch.zeros(1, dtype=torch.int32, device=GPU_TYPE)
+        arg0 = torch.zeros(1, dtype=torch.int32, device=device)
         compiled_kernel = simple_kernel[(1,)](arg0, 5)
-        launcher = self._make_launcher(compiled_kernel)
-        fast = self._make_fast_launcher(launcher)
+        launcher = self._make_launcher(compiled_kernel, device)
+        fast = self._make_fast_launcher(launcher, device=device)
 
-        new_arg0 = torch.zeros(1, dtype=torch.int32, device=GPU_TYPE)
-        device_interface = get_interface_for_device(GPU_TYPE)
+        new_arg0 = torch.zeros(1, dtype=torch.int32, device=device)
+        device_interface = get_interface_for_device(torch.device(device).type)
         stream = device_interface.get_raw_stream(device_interface.current_device())
         fast(1, 1, 1, stream, new_arg0, 5)
-        self.assertEqual(
-            new_arg0, torch.tensor([5], dtype=torch.int32, device=GPU_TYPE)
-        )
+        self.assertEqual(new_arg0, torch.tensor([5], dtype=torch.int32, device=device))
 
-    def test_float_scalars(self):
+    def test_float_scalars(self, device):
         @triton.jit
         def floats(arg0, arg1: tl.float16, arg2: tl.float32, arg3: tl.float64):
             x = tl.load(arg0)
@@ -1487,25 +1835,25 @@ class TestFastLauncher(StaticLauncherTestMixin, TestCase):
             tl.store(arg0, x + y)
 
         scalar = float.fromhex("0x1.0020000000001p+0")
-        arg0 = torch.zeros(1, dtype=torch.float64, device=GPU_TYPE)
+        arg0 = torch.zeros(1, dtype=torch.float64, device=device)
         compiled_kernel = floats[(1,)](arg0, scalar, 1.0, 1.0)
-        launcher = self._make_launcher(compiled_kernel)
-        expected = torch.tensor([3.0 + 2**-10], dtype=torch.float64, device=GPU_TYPE)
+        launcher = self._make_launcher(compiled_kernel, device)
+        expected = torch.tensor([3.0 + 2**-10], dtype=torch.float64, device=device)
         self.assertEqual(arg0, expected)
         self.assertEqual(launcher.arg_tys, "Oefd")
-        fast = self._make_fast_launcher(launcher)
+        fast = self._make_fast_launcher(launcher, device=device)
 
-        new_arg0 = torch.zeros(1, dtype=torch.float64, device=GPU_TYPE)
-        device_interface = get_interface_for_device(GPU_TYPE)
+        new_arg0 = torch.zeros(1, dtype=torch.float64, device=device)
+        device_interface = get_interface_for_device(torch.device(device).type)
         stream = device_interface.get_raw_stream(device_interface.current_device())
         fast(1, 1, 1, stream, new_arg0, scalar, 1.0, 1.0)
         self.assertEqual(new_arg0, expected)
 
     @unittest.skipIf(
-        not HAS_XPU_AND_TRITON and not SM80OrLater,
+        not HAS_XPU_AND_TRITON and not PLATFORM_SUPPORTS_BF16,
         "uses bfloat16 which requires SM >= 80 or XPU",
     )
-    def test_bfloat16_scalar(self):
+    def test_bfloat16_scalar(self, device):
         @triton.jit
         def bfloat16(arg0, arg1: tl.bfloat16, arg2: tl.float32, arg3: tl.float64):
             x = tl.load(arg0)
@@ -1513,21 +1861,21 @@ class TestFastLauncher(StaticLauncherTestMixin, TestCase):
             tl.store(arg0, x + y)
 
         scalar = float.fromhex("0x1.018p+0")
-        arg0 = torch.zeros(1, dtype=torch.float64, device=GPU_TYPE)
+        arg0 = torch.zeros(1, dtype=torch.float64, device=device)
         compiled_kernel = bfloat16[(1,)](arg0, scalar, 1.0, 1.0)
-        launcher = self._make_launcher(compiled_kernel)
-        expected = torch.tensor([3.0], dtype=torch.float64, device=GPU_TYPE)
+        launcher = self._make_launcher(compiled_kernel, device)
+        expected = torch.tensor([3.0], dtype=torch.float64, device=device)
         self.assertEqual(arg0, expected)
         self.assertEqual(launcher.arg_tys, "Oyfd")
-        fast = self._make_fast_launcher(launcher)
+        fast = self._make_fast_launcher(launcher, device=device)
 
-        new_arg0 = torch.zeros(1, dtype=torch.float64, device=GPU_TYPE)
-        device_interface = get_interface_for_device(GPU_TYPE)
+        new_arg0 = torch.zeros(1, dtype=torch.float64, device=device)
+        device_interface = get_interface_for_device(torch.device(device).type)
         stream = device_interface.get_raw_stream(device_interface.current_device())
         fast(1, 1, 1, stream, new_arg0, scalar, 1.0, 1.0)
         self.assertEqual(new_arg0, expected)
 
-    def test_multiple_tensor_args(self):
+    def test_multiple_tensor_args(self, device):
         """Verify _FastCudaLauncher handles multiple tensor pointer args correctly."""
 
         @triton.jit
@@ -1536,20 +1884,20 @@ class TestFastLauncher(StaticLauncherTestMixin, TestCase):
             y = tl.load(b)
             tl.store(out, x + y)
 
-        a = torch.tensor([3], dtype=torch.int32, device=GPU_TYPE)
-        b = torch.tensor([7], dtype=torch.int32, device=GPU_TYPE)
-        out = torch.zeros(1, dtype=torch.int32, device=GPU_TYPE)
+        a = torch.tensor([3], dtype=torch.int32, device=device)
+        b = torch.tensor([7], dtype=torch.int32, device=device)
+        out = torch.zeros(1, dtype=torch.int32, device=device)
         compiled_kernel = add_kernel[(1,)](a, b, out)
-        launcher = self._make_launcher(compiled_kernel)
-        fast = self._make_fast_launcher(launcher)
+        launcher = self._make_launcher(compiled_kernel, device)
+        fast = self._make_fast_launcher(launcher, device=device)
 
-        out2 = torch.zeros(1, dtype=torch.int32, device=GPU_TYPE)
-        device_interface = get_interface_for_device(GPU_TYPE)
+        out2 = torch.zeros(1, dtype=torch.int32, device=device)
+        device_interface = get_interface_for_device(torch.device(device).type)
         stream = device_interface.get_raw_stream(device_interface.current_device())
         fast(1, 1, 1, stream, a, b, out2)
-        self.assertEqual(out2, torch.tensor([10], dtype=torch.int32, device=GPU_TYPE))
+        self.assertEqual(out2, torch.tensor([10], dtype=torch.int32, device=device))
 
-    def test_zero_grid(self):
+    def test_zero_grid(self, device):
         """Verify zero-grid launch is a no-op (kernel does not execute)."""
 
         @triton.jit
@@ -1557,88 +1905,89 @@ class TestFastLauncher(StaticLauncherTestMixin, TestCase):
             x = tl.load(arg0)
             tl.store(arg0, x + arg1)
 
-        arg0 = torch.zeros(1, dtype=torch.int32, device=GPU_TYPE)
+        arg0 = torch.zeros(1, dtype=torch.int32, device=device)
         compiled_kernel = simple_kernel[(1,)](arg0, 5)
-        launcher = self._make_launcher(compiled_kernel)
-        fast = self._make_fast_launcher(launcher)
+        launcher = self._make_launcher(compiled_kernel, device)
+        fast = self._make_fast_launcher(launcher, device=device)
 
-        target = torch.zeros(1, dtype=torch.int32, device=GPU_TYPE)
-        device_interface = get_interface_for_device(GPU_TYPE)
+        target = torch.zeros(1, dtype=torch.int32, device=device)
+        device_interface = get_interface_for_device(torch.device(device).type)
         stream = device_interface.get_raw_stream(device_interface.current_device())
         fast(0, 1, 1, stream, target, 99)
-        self.assertEqual(target, torch.tensor([0], dtype=torch.int32, device=GPU_TYPE))
+        self.assertEqual(target, torch.tensor([0], dtype=torch.int32, device=device))
 
-    def test_wrong_arg_count(self):
+    def test_wrong_arg_count(self, device):
         """Verify the fast launcher raises RuntimeError on argument count mismatch."""
-        launcher = self._store_sum_launcher()
-        fast = self._make_fast_launcher(launcher)
+        launcher = self._store_sum_launcher(device)
+        fast = self._make_fast_launcher(launcher, device=device)
 
-        arg0 = torch.zeros(1, dtype=torch.int32, device=GPU_TYPE)
+        arg0 = torch.zeros(1, dtype=torch.int32, device=device)
         with self.assertRaises(RuntimeError):
-            fast(1, 1, 1, self._stream(), arg0)  # missing arg1
+            fast(1, 1, 1, self._stream(device), arg0)  # missing arg1
 
-    def test_too_many_args_raises_value_error(self):
+    def test_too_many_args_raises_value_error(self, device):
         """Verify the fast launcher raises ValueError when nArgs > MAX_ARGS (121)."""
-        launcher = self._store_sum_launcher()
+        launcher = self._store_sum_launcher(device)
         # 'O' is the pointer type code; 130 of them exceeds MAX_ARGS=121.
         with self.assertRaisesRegex(ValueError, "too many arguments"):
-            self._make_fast_launcher(launcher, arg_tys="O" * 130)
+            self._make_fast_launcher(launcher, arg_tys="O" * 130, device=device)
 
-    def test_keyword_arguments_rejected(self):
-        launcher = self._store_sum_launcher()
-        fast = self._make_fast_launcher(launcher)
+    def test_keyword_arguments_rejected(self, device):
+        launcher = self._store_sum_launcher(device)
+        fast = self._make_fast_launcher(launcher, device=device)
 
-        arg0 = torch.zeros(1, dtype=torch.int32, device=GPU_TYPE)
+        arg0 = torch.zeros(1, dtype=torch.int32, device=device)
         with self.assertRaisesRegex(RuntimeError, "keyword arguments"):
-            fast(1, 1, 1, self._stream(), arg0, 5, unexpected=1)
+            fast(1, 1, 1, self._stream(device), arg0, 5, unexpected=1)
 
-    def test_call_without_vectorcall(self):
+    def test_call_without_vectorcall(self, device):
         # tp_call, for callers that go through PyObject_Call.
-        launcher = self._store_sum_launcher()
-        fast = self._make_fast_launcher(launcher)
+        launcher = self._store_sum_launcher(device)
+        fast = self._make_fast_launcher(launcher, device=device)
 
-        arg0 = torch.zeros(1, dtype=torch.int32, device=GPU_TYPE)
-        type(fast).__call__(fast, 1, 1, 1, self._stream(), arg0, 5)
-        self.assertEqual(arg0, torch.tensor([5], dtype=torch.int32, device=GPU_TYPE))
+        arg0 = torch.zeros(1, dtype=torch.int32, device=device)
+        type(fast).__call__(fast, 1, 1, 1, self._stream(device), arg0, 5)
+        self.assertEqual(arg0, torch.tensor([5], dtype=torch.int32, device=device))
 
-    def test_pointer_arg_kinds(self):
+    def test_pointer_arg_kinds(self, device):
         # Pointer arguments other than a plain tensor: a raw address; a
         # Parameter, which the exact type check accepts like a plain tensor;
         # and an object with a data_ptr() method, which only the fallback that
         # calls that method can handle.
-        launcher = self._store_sum_launcher()
-        fast = self._make_fast_launcher(launcher)
-        expected = torch.tensor([5], dtype=torch.int32, device=GPU_TYPE)
+        launcher = self._store_sum_launcher(device)
+        fast = self._make_fast_launcher(launcher, device=device)
+        expected = torch.tensor([5], dtype=torch.int32, device=device)
+        stream = self._stream(device)
 
-        arg0 = torch.zeros(1, dtype=torch.int32, device=GPU_TYPE)
-        fast(1, 1, 1, self._stream(), arg0.data_ptr(), 5)
+        arg0 = torch.zeros(1, dtype=torch.int32, device=device)
+        fast(1, 1, 1, stream, arg0.data_ptr(), 5)
         self.assertEqual(arg0, expected)
 
         param = torch.nn.Parameter(
-            torch.zeros(1, dtype=torch.int32, device=GPU_TYPE), requires_grad=False
+            torch.zeros(1, dtype=torch.int32, device=device), requires_grad=False
         )
-        fast(1, 1, 1, self._stream(), param, 5)
+        fast(1, 1, 1, stream, param, 5)
         self.assertEqual(param.data, expected)
 
-        target = torch.zeros(1, dtype=torch.int32, device=GPU_TYPE)
-        fast(1, 1, 1, self._stream(), SimpleNamespace(data_ptr=target.data_ptr), 5)
+        target = torch.zeros(1, dtype=torch.int32, device=device)
+        fast(1, 1, 1, stream, SimpleNamespace(data_ptr=target.data_ptr), 5)
         self.assertEqual(target, expected)
 
-    def test_launches_are_independent(self):
+    def test_launches_are_independent(self, device):
         # Each launch must bind its own arguments, including when the same
         # launcher is reused with different ones.
-        launcher = self._store_sum_launcher()
-        fast = self._make_fast_launcher(launcher)
-        stream = self._stream()
+        launcher = self._store_sum_launcher(device)
+        fast = self._make_fast_launcher(launcher, device=device)
+        stream = self._stream(device)
 
-        first = torch.zeros(1, dtype=torch.int32, device=GPU_TYPE)
-        second = torch.zeros(1, dtype=torch.int32, device=GPU_TYPE)
+        first = torch.zeros(1, dtype=torch.int32, device=device)
+        second = torch.zeros(1, dtype=torch.int32, device=device)
         fast(1, 1, 1, stream, first, 5)
         fast(1, 1, 1, stream, second, 7)
-        self.assertEqual(first, torch.tensor([5], dtype=torch.int32, device=GPU_TYPE))
-        self.assertEqual(second, torch.tensor([7], dtype=torch.int32, device=GPU_TYPE))
+        self.assertEqual(first, torch.tensor([5], dtype=torch.int32, device=device))
+        self.assertEqual(second, torch.tensor([7], dtype=torch.int32, device=device))
 
-    def test_grid_2d(self):
+    def test_grid_2d(self, device):
         # A grid other than (1, 1, 1): catches a swapped grid dimension or a
         # work-group size the kernel was not compiled for.
         @triton.jit
@@ -1648,25 +1997,25 @@ class TestFastLauncher(StaticLauncherTestMixin, TestCase):
             tl.store(out + x * stride + y, x * 10 + y)
 
         grid_x, grid_y = 4, 3
-        out = torch.zeros(grid_x * grid_y, dtype=torch.int32, device=GPU_TYPE)
-        launcher = self._make_launcher(pid_kernel[(1, 1, 1)](out, grid_y))
-        fast = self._make_fast_launcher(launcher)
+        out = torch.zeros(grid_x * grid_y, dtype=torch.int32, device=device)
+        launcher = self._make_launcher(pid_kernel[(1, 1, 1)](out, grid_y), device)
+        fast = self._make_fast_launcher(launcher, device=device)
 
         out.zero_()
-        fast(grid_x, grid_y, 1, self._stream(), out, grid_y)
+        fast(grid_x, grid_y, 1, self._stream(device), out, grid_y)
         expected = torch.tensor(
             [x * 10 + y for x in range(grid_x) for y in range(grid_y)],
             dtype=torch.int32,
-            device=GPU_TYPE,
+            device=device,
         )
         self.assertEqual(out, expected)
 
-    def test_build_fast_launcher_launches(self):
+    def test_build_fast_launcher_launches(self, device):
         # The real _build_fast_launcher dispatch, the real C extension, and a
         # launch through the launcher it installs.
         import types
 
-        kernel = self._store_sum_launcher()
+        kernel = self._store_sum_launcher(device)
 
         def launcher_body(grid_0, grid_1, grid_2, stream, *args):
             runner(grid_0, grid_1, grid_2, stream, *args)  # noqa: F821
@@ -1677,17 +2026,24 @@ class TestFastLauncher(StaticLauncherTestMixin, TestCase):
         launcher._is_static = True
         autotuner = object.__new__(CachingAutotuner)
         autotuner.inductor_meta = {"use_fast_triton_launcher": True}
-        autotuner.device_props = SimpleNamespace(type=GPU_TYPE)
+        autotuner.device_props = SimpleNamespace(type=torch.device(device).type)
 
         fast_launcher = autotuner._build_fast_launcher(launcher)
         self.assertIsNotNone(fast_launcher)
         self.assertIsInstance(
-            fast_launcher.__globals__["runner"], self._fast_launcher_cls()
+            fast_launcher.__globals__["runner"], self._fast_launcher_cls(device)
         )
 
-        out = torch.zeros(1, dtype=torch.int32, device=GPU_TYPE)
-        fast_launcher(1, 1, 1, self._stream(), out, 5)
-        self.assertEqual(out, torch.tensor([5], dtype=torch.int32, device=GPU_TYPE))
+        out = torch.zeros(1, dtype=torch.int32, device=device)
+        fast_launcher(1, 1, 1, self._stream(device), out, 5)
+        self.assertEqual(out, torch.tensor([5], dtype=torch.int32, device=device))
+
+
+@requires_gpu_and_triton
+class TestFastLauncherXpuOnly(_FastLauncherMixin, TestCase):
+    """XPU-specific tests for the _FastXpuLauncher C extension."""
+
+    hw_classification = HardwareClassification.XPU
 
     @unittest.skipUnless(HAS_XPU_AND_TRITON, "XPU only")
     def test_xpu_static_shared_mem(self):
@@ -1774,20 +2130,21 @@ class TestFastLauncher(StaticLauncherTestMixin, TestCase):
         self.assertEqual(sys.getrefcount(capsule), refcount - 1)
 
 
-@requires_gpu_and_triton
-@torch._inductor.config.patch(
-    {
-        "use_static_triton_launcher": True,
-        "strict_static_triton_launcher": True,
-        "use_fast_triton_launcher": True,
-    }
-)
-class TestFastLauncherCompileResult(TestCase):
-    """E2E tests verifying fast launcher handling in torch.compile.
+class _FastLauncherCompileMixin:
+    def setUp(self):
+        super().setUp()
+        self._config_ctx = torch._inductor.config.patch(
+            {
+                "use_static_triton_launcher": True,
+                "strict_static_triton_launcher": True,
+                "use_fast_triton_launcher": True,
+            }
+        )
+        self._config_ctx.__enter__()
 
-    They assert both correctness (output matches eager) and that the fast
-    launcher C extension was constructed, not silently skipped.
-    """
+    def tearDown(self):
+        self._config_ctx.__exit__(None, None, None)
+        super().tearDown()
 
     def _patch_build_fast_launcher(self):
         """Context manager that tracks _build_fast_launcher calls.
@@ -1809,7 +2166,17 @@ class TestFastLauncherCompileResult(TestCase):
             CachingAutotuner, "_build_fast_launcher", tracking_build
         ), results
 
-    def test_basic_compile(self):
+
+@requires_gpu_and_triton
+class TestFastLauncherFallbackCompileResult(_FastLauncherCompileMixin, TestCase):
+    """E2E fast-launcher behavior shared by the CUDA and XPU fast launchers:
+    with the config on a fast launcher is built and results stay correct; with
+    it off the regular launcher is used.
+    """
+
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def test_basic_compile(self, device):
         """Verify torch.compile uses the fast launcher and produces correct output."""
         patcher, results = self._patch_build_fast_launcher()
         with patcher:
@@ -1818,8 +2185,8 @@ class TestFastLauncherCompileResult(TestCase):
             def foo(x, y):
                 return x + y
 
-            x = torch.randn(10, device=GPU_TYPE)
-            y = torch.randn(10, device=GPU_TYPE)
+            x = torch.randn(10, device=device)
+            y = torch.randn(10, device=device)
             self.assertEqual(foo(x, y), x + y)
             self.assertTrue(
                 any(results),
@@ -1828,10 +2195,10 @@ class TestFastLauncherCompileResult(TestCase):
             # The fast launcher replaces the cached launcher only after the
             # first launch, so the call above ran through the slow one. Launch
             # again to check the numerics the fast launcher produces.
-            x, y = torch.randn(10, device=GPU_TYPE), torch.randn(10, device=GPU_TYPE)
+            x, y = torch.randn(10, device=device), torch.randn(10, device=device)
             self.assertEqual(foo(x, y), x + y)
 
-    def test_disable_fast_launcher(self):
+    def test_disable_fast_launcher(self, device):
         """Verify disabling the config falls back to the regular launcher."""
         patcher, results = self._patch_build_fast_launcher()
         with patcher, torch._inductor.config.patch("use_fast_triton_launcher", False):
@@ -1840,8 +2207,8 @@ class TestFastLauncherCompileResult(TestCase):
             def foo(x, y):
                 return x + y
 
-            x = torch.randn(10, device=GPU_TYPE)
-            y = torch.randn(10, device=GPU_TYPE)
+            x = torch.randn(10, device=device)
+            y = torch.randn(10, device=device)
             result = foo(x, y)
             self.assertEqual(result, x + y)
             self.assertFalse(
@@ -1849,7 +2216,15 @@ class TestFastLauncherCompileResult(TestCase):
                 "no fast launcher should be built when config is disabled",
             )
 
-    @skipIfXpu(msg="Tests CUDA device-side TMA global scratch")
+
+@requires_gpu_and_triton
+class TestFastCudaLauncherCompileResult(_FastLauncherCompileMixin, TestCase):
+    """CUDA-specific fast-launcher handling: kernels that need the regular
+    static launcher must fall back from the fast launcher, not fail.
+    """
+
+    hw_classification = HardwareClassification.CUDA
+
     @unittest.skipIf(
         not has_triton_cuda_tma_device(),
         "requires Triton device-side TMA support on CUDA",
@@ -1857,7 +2232,7 @@ class TestFastLauncherCompileResult(TestCase):
     @torch._inductor.config.patch(
         {"compile_threads": 1, "static_launch_user_defined_triton_kernels": True}
     )
-    def test_device_tma_gemm_falls_back_from_fast_launcher(self):
+    def test_device_tma_gemm_falls_back_from_fast_launcher(self, device):
         """A global-scratch kernel repeatedly uses the regular static launcher."""
 
         @triton.jit
@@ -1928,7 +2303,7 @@ class TestFastLauncherCompileResult(TestCase):
         patcher, results = self._patch_build_fast_launcher()
         alloc_fn = mock.Mock(
             side_effect=lambda size, _alignment, _stream: torch.empty(
-                size, dtype=torch.uint8, device="cuda"
+                size, dtype=torch.uint8, device=device
             )
         )
         allocator_var = SimpleNamespace(get=lambda: alloc_fn)
@@ -1941,8 +2316,8 @@ class TestFastLauncherCompileResult(TestCase):
             ),
         ):
             for _ in range(3):
-                a = torch.randn((M, K), device="cuda", dtype=torch.bfloat16)
-                b = torch.randn((N, K), device="cuda", dtype=torch.bfloat16)
+                a = torch.randn((M, K), device=device, dtype=torch.bfloat16)
+                b = torch.randn((N, K), device=device, dtype=torch.bfloat16)
                 self.assertEqual(gemm(a, b), a @ b.T, atol=1e-2, rtol=1e-2)
 
         self.assertTrue(results, "_build_fast_launcher was not reached")
@@ -1953,6 +2328,38 @@ class TestFastLauncherCompileResult(TestCase):
         self.assertGreater(alloc_fn.call_count, 0)
         for call in alloc_fn.call_args_list:
             self.assertGreater(call.args[0], 0)
+
+
+instantiate_device_type_tests(
+    TestFastLauncherFallbackCompileResult,
+    globals(),
+    only_for=("cuda", "xpu"),
+    allow_xpu=True,
+)
+instantiate_device_type_tests(
+    TestFastCudaLauncherCompileResult, globals(), only_for=("cuda",)
+)
+instantiate_device_type_tests(
+    TestFastLauncher, globals(), only_for=("cuda", "xpu"), allow_xpu=True
+)
+instantiate_device_type_tests(
+    TestFastLauncherXpuOnly, globals(), only_for="xpu", allow_xpu=True
+)
+instantiate_device_type_tests(
+    TestStaticTritonCompileResult, globals(), except_for="cpu", allow_xpu=True
+)
+instantiate_device_type_tests(
+    TestCudaStaticTritonCompileResult, globals(), only_for=("cuda",)
+)
+instantiate_device_type_tests(
+    TestStaticTritonLauncher, globals(), except_for="cpu", allow_xpu=True
+)
+instantiate_device_type_tests(
+    TestStaticTritonLauncherCudaOversized, globals(), only_for=("cuda",)
+)
+instantiate_device_type_tests(
+    TestStaticTritonLauncherXpuOnly, globals(), only_for="xpu", allow_xpu=True
+)
 
 
 if __name__ == "__main__":

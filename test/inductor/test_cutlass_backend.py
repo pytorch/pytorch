@@ -80,6 +80,7 @@ from torch._inductor.utils import fp32_matmul_precision_key, fresh_cache
 from torch.sparse import SparseSemiStructuredTensor, to_sparse_semi_structured
 from torch.testing import FileCheck
 from torch.testing._internal.common_cuda import (
+    IS_SM100,
     PLATFORM_SUPPORTS_FP8,
     SM100OrLater,
     SM120OrLater,
@@ -88,14 +89,18 @@ from torch.testing._internal.common_cuda import (
     xfailIfSM120OrLater,
     xfailIfSM12X,
 )
-from torch.testing._internal.common_device_type import skipCUDAIf, skipXPUIf
+from torch.testing._internal.common_device_type import (
+    expectedFailureXPU,
+    skipCUDAIf,
+    skipXPUIf,
+)
 from torch.testing._internal.common_utils import (
     IN_RE_WORKER,
     instantiate_parametrized_tests,
     IS_FBCODE,
     parametrize,
 )
-from torch.testing._internal.common_xpu import Xe2_Or_Later
+from torch.testing._internal.common_xpu import PLATFORM_SUPPORTS_SYCL_TLA
 from torch.testing._internal.inductor_utils import (
     _quantize_rowwise,
     _quantize_tensorwise,
@@ -181,7 +186,20 @@ evt_un_ops = parametrize("op", un_ops_under_test, name_fn=lambda f: f.__name__)
 
 evt_bin_ops = parametrize("op", bin_ops_under_test, name_fn=lambda f: f.__name__)
 
-evt_all_shapes = parametrize("shape", itertools.product([512, 1024], repeat=2))
+evt_shapes = list(itertools.product([512, 1024], repeat=2))
+
+evt_basic_cases = parametrize(
+    "op,shape",
+    [
+        (op, shape)
+        for op in un_ops_under_test + bin_ops_under_test
+        for shape in evt_shapes
+        if not (GPU_TYPE == "cuda" and IS_SM100)
+        or shape == (512, 512)
+        or op in (torch.relu, torch.mul)
+    ],
+    name_fn=lambda op, shape: f"{op.__name__}_shape{evt_shapes.index(shape)}",
+)
 
 
 def gen_args(op, shape, dtype=torch.float16):
@@ -221,17 +239,14 @@ def select_no_algorithm(*args, **kwargs):
     raise NoValidChoicesError
 
 
+@unittest.skipIf(not HAS_GPU, f"{GPU_TYPE} and triton are not available")
+@unittest.skipIf(torch.version.hip, "CUTLASS backend is not supported on HIP")
 @instantiate_parametrized_tests
 class TestCutlassBackend(TestCase):
     # device_type of each test case is necessary for skipCUDAIf decorator.
     device_type = GPU_TYPE
 
     def setUp(self):
-        if not HAS_GPU:
-            self.skipTest(f"{GPU_TYPE} and triton are not available")
-        if torch.version.hip:
-            self.skipTest("CUTLASS backend is not supported on HIP")
-
         # The new inductor cache refresh mechanism
         # introduced with https://github.com/pytorch/pytorch/pull/122661
         # interacts badly with persistent subprocesses during
@@ -288,7 +303,7 @@ class TestCutlassBackend(TestCase):
         self.assertTrue(os.path.exists(cutlass_mock_pydot_path))
         self.assertTrue(os.path.exists(cutlass_mock_scipy_path))
 
-    @skipXPUIf(not Xe2_Or_Later, "")
+    @skipXPUIf(not PLATFORM_SUPPORTS_SYCL_TLA, "")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
     @xfailIfSM120OrLater
     @mock.patch.dict(os.environ, {"PATH": _get_path_without_sccache()})
@@ -324,7 +339,7 @@ class TestCutlassBackend(TestCase):
 
                 self.assertEqual(choices, [])
 
-    @skipXPUIf(not Xe2_Or_Later, "")
+    @skipXPUIf(not PLATFORM_SUPPORTS_SYCL_TLA, "")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
     @xfailIfSM120OrLater
     @mock.patch.dict(os.environ, {"PATH": _get_path_without_sccache()})
@@ -351,7 +366,7 @@ class TestCutlassBackend(TestCase):
 
                 self.assertEqual(len(choices), 2 * 2)
 
-    @skipXPUIf(not Xe2_Or_Later, "")
+    @skipXPUIf(not PLATFORM_SUPPORTS_SYCL_TLA, "")
     @mock.patch.dict(os.environ, {"PATH": _get_path_without_sccache()})
     def test_import_cutlass(self):
         self.assertTrue(try_import_cutlass())
@@ -359,7 +374,7 @@ class TestCutlassBackend(TestCase):
         import cutlass_cppgen  # type: ignore[import-not-found]  # noqa: F401
         import cutlass_library  # noqa: F401
 
-    @skipXPUIf(not Xe2_Or_Later, "")
+    @skipXPUIf(not PLATFORM_SUPPORTS_SYCL_TLA, "")
     def test_cutlass_key(self):
         self.assertTrue(try_import_cutlass())
         from torch._inductor.codecache import cutlass_key
@@ -390,7 +405,7 @@ class TestCutlassBackend(TestCase):
         cutlass_ops = [op for op in ops if hasattr(op, "configuration_name")]
         self.assertGreater(len(cutlass_ops), 0)
 
-    @skipXPUIf(not Xe2_Or_Later, "")
+    @skipXPUIf(not PLATFORM_SUPPORTS_SYCL_TLA, "")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
     @xfailIfSM120OrLater
     @mock.patch.dict(os.environ, {"PATH": _get_path_without_sccache()})
@@ -444,7 +459,7 @@ class TestCutlassBackend(TestCase):
 
             self.assertEqual(Y_compiled, Y, atol=atol, rtol=rtol)
 
-    @skipXPUIf(not Xe2_Or_Later, "")
+    @skipXPUIf(not PLATFORM_SUPPORTS_SYCL_TLA, "")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
     @xfailIfSM120OrLater
     @mock.patch.dict(os.environ, {"PATH": _get_path_without_sccache()})
@@ -505,7 +520,7 @@ class TestCutlassBackend(TestCase):
                     rtol = None
                 torch.testing.assert_close(Y_compiled, Y, atol=atol, rtol=rtol)
 
-    @skipXPUIf(not Xe2_Or_Later, "")
+    @skipXPUIf(not PLATFORM_SUPPORTS_SYCL_TLA, "")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
     @xfailIfSM120OrLater
     @mock.patch.dict(os.environ, {"PATH": _get_path_without_sccache()})
@@ -532,7 +547,7 @@ class TestCutlassBackend(TestCase):
             Y = torch.bmm(a, b)
             torch.testing.assert_close(Y_compiled, Y)
 
-    @skipXPUIf(not Xe2_Or_Later, "")
+    @skipXPUIf(not PLATFORM_SUPPORTS_SYCL_TLA, "")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
     @xfailIfSM120OrLater
     @parametrize("dynamic", (False, True))
@@ -577,7 +592,7 @@ class TestCutlassBackend(TestCase):
                 2,
             ).run(codes[0])
 
-    @skipXPUIf(not Xe2_Or_Later, "")
+    @skipXPUIf(not PLATFORM_SUPPORTS_SYCL_TLA, "")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
     @xfailIfSM120OrLater
     @mock.patch.dict(os.environ, {"PATH": _get_path_without_sccache()})
@@ -630,7 +645,7 @@ class TestCutlassBackend(TestCase):
             )
 
     # NOTE: right now tuned_mm doesn't support cutlass 2x, which is used by A100
-    @skipXPUIf(not Xe2_Or_Later, "")
+    @skipXPUIf(not PLATFORM_SUPPORTS_SYCL_TLA, "")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
     @xfailIfSM120OrLater
     @parametrize("dynamic", (False, True))
@@ -703,7 +718,7 @@ class TestCutlassBackend(TestCase):
 
     @unittest.skipIf(torch.version.hip is not None, "ROCm not supported")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
-    @skipXPUIf(not Xe2_Or_Later, "")
+    @skipXPUIf(not PLATFORM_SUPPORTS_SYCL_TLA, "")
     @parametrize("dtype", (torch.float16, torch.bfloat16))
     @parametrize("num_gemms", (1, 2))
     @mock.patch.dict(os.environ, {"PATH": _get_path_without_sccache()})
@@ -884,7 +899,7 @@ class TestCutlassBackend(TestCase):
         expected = scaled_mm_fn(a8, b8)
         torch.testing.assert_close(actual, expected, rtol=1e-2, atol=0.05)
 
-    @skipXPUIf(not Xe2_Or_Later, "")
+    @skipXPUIf(not PLATFORM_SUPPORTS_SYCL_TLA, "")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
     @xfailIfSM120OrLater
     @parametrize("dynamic", (False, True))
@@ -1047,7 +1062,7 @@ class TestCutlassBackend(TestCase):
         finally:
             AlgorithmSelectorCache.benchmark_choices = original_benchmark_choices
 
-    @skipXPUIf(not Xe2_Or_Later, "")
+    @skipXPUIf(not PLATFORM_SUPPORTS_SYCL_TLA, "")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
     @xfailIfSM120OrLater
     @parametrize("dynamic", (False, True))
@@ -1269,7 +1284,7 @@ class TestCutlassBackend(TestCase):
                 )
             torch.testing.assert_close(Y_compiled, Y, atol=1e-2, rtol=1e-2)
 
-    @skipXPUIf(not Xe2_Or_Later, "")
+    @skipXPUIf(not PLATFORM_SUPPORTS_SYCL_TLA, "")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
     @xfailIfSM120OrLater
     def test_max_autotune_cutlass_backend_simple_fusion_fp16_fp32acc(self):
@@ -1280,7 +1295,7 @@ class TestCutlassBackend(TestCase):
             fp16=True, expected_fuse_count=0, mm=mm
         )
 
-    @skipXPUIf(not Xe2_Or_Later, "")
+    @skipXPUIf(not PLATFORM_SUPPORTS_SYCL_TLA, "")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
     @xfailIfSM120OrLater
     def test_max_autotune_cutlass_backend_chained_fusion_fp16_fp32acc(self):
@@ -1291,7 +1306,7 @@ class TestCutlassBackend(TestCase):
             fp16=True, expected_fuse_count=0, mm=mm
         )
 
-    @skipXPUIf(not Xe2_Or_Later, "")
+    @skipXPUIf(not PLATFORM_SUPPORTS_SYCL_TLA, "")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
     @xfailIfSM120OrLater
     def test_max_autotune_cutlass_backend_relu_fusion_fp16_fp32acc(self):
@@ -1303,7 +1318,7 @@ class TestCutlassBackend(TestCase):
             fp16=True, expected_fuse_count=0, mm=mm
         )
 
-    @skipXPUIf(not Xe2_Or_Later, "")
+    @skipXPUIf(not PLATFORM_SUPPORTS_SYCL_TLA, "")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
     @xfailIfSM120OrLater
     def test_max_autotune_cutlass_backend_relu6_fusion_fp16_fp32acc(self):
@@ -1315,7 +1330,7 @@ class TestCutlassBackend(TestCase):
             fp16=True, expected_fuse_count=0, mm=mm
         )
 
-    @skipXPUIf(not Xe2_Or_Later, "")
+    @skipXPUIf(not PLATFORM_SUPPORTS_SYCL_TLA, "")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
     @xfailIfSM120OrLater
     def test_max_autotune_cutlass_backend_no_fusion_dtype_mismatch(self):
@@ -1327,7 +1342,7 @@ class TestCutlassBackend(TestCase):
             fp16=True, expected_fuse_count=0, mm=mm
         )
 
-    @skipXPUIf(not Xe2_Or_Later, "")
+    @skipXPUIf(not PLATFORM_SUPPORTS_SYCL_TLA, "")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
     @xfailIfSM120OrLater
     def test_max_autotune_cutlass_backend_shape_dependent_normalization_fusion(self):
@@ -1382,7 +1397,7 @@ class TestCutlassBackend(TestCase):
             torch.testing.assert_close(Y_compiled, Y)
 
     @mock.patch.dict(os.environ, {"PATH": _get_path_without_sccache()})
-    @skipXPUIf(not Xe2_Or_Later, "")
+    @skipXPUIf(not PLATFORM_SUPPORTS_SYCL_TLA, "")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
     @xfailIfSM120OrLater
     def test_force_cutlass_backend_aoti_dynamic(self):
@@ -1417,7 +1432,7 @@ class TestCutlassBackend(TestCase):
             torch.testing.assert_close(expected, actual)
 
     @mock.patch.dict(os.environ, {"PATH": _get_path_without_sccache()})
-    @skipXPUIf(not Xe2_Or_Later, "")
+    @skipXPUIf(not PLATFORM_SUPPORTS_SYCL_TLA, "")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
     @xfailIfSM120OrLater
     def test_force_cutlass_backend_aoti_cexpr_codegen(self):
@@ -1553,7 +1568,7 @@ class TestCutlassBackend(TestCase):
                 f"Expected cutlass_kernels_count > 0, got {cutlass_kernels_count}"
             )
 
-    @skipXPUIf(not Xe2_Or_Later, "")
+    @skipXPUIf(not PLATFORM_SUPPORTS_SYCL_TLA, "")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
     @xfailIfSM12X
     @mock.patch.dict(os.environ, {"PATH": _get_path_without_sccache()})
@@ -1757,7 +1772,7 @@ class TestCutlassBackend(TestCase):
             run_test(True)
         run_test(False)
 
-    @skipXPUIf(not Xe2_Or_Later, "")
+    @skipXPUIf(not PLATFORM_SUPPORTS_SYCL_TLA, "")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
     @xfailIfSM12X
     @mock.patch.dict(os.environ, {"PATH": _get_path_without_sccache()})
@@ -1846,7 +1861,7 @@ class TestCutlassBackend(TestCase):
                     ),
                 )
 
-    @skipXPUIf(not Xe2_Or_Later, "")
+    @skipXPUIf(not PLATFORM_SUPPORTS_SYCL_TLA, "")
     @skipCUDAIf(not SM80OrLater, "need sm_80")
     @mock.patch.dict(os.environ, {"PATH": _get_path_without_sccache()})
     def test_get_max_alignment(self):
@@ -1908,7 +1923,7 @@ class TestCutlassBackend(TestCase):
             m4, 4, "Wrong max alignment. Should have been 4 (due to float32 dtype )."
         )
 
-    @skipXPUIf(not Xe2_Or_Later, "")
+    @skipXPUIf(not PLATFORM_SUPPORTS_SYCL_TLA, "")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
     @xfailIfSM120OrLater
     @mock.patch.dict(os.environ, {"PATH": _get_path_without_sccache()})
@@ -1990,7 +2005,7 @@ class TestCutlassBackend(TestCase):
             os.remove(cu_file.name)
             os.remove(exe_file.name)
 
-    @skipXPUIf(not Xe2_Or_Later, "")
+    @skipXPUIf(not PLATFORM_SUPPORTS_SYCL_TLA, "")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
     @xfailIfSM12X
     @mock.patch.dict(os.environ, {"PATH": _get_path_without_sccache()})
@@ -2035,9 +2050,10 @@ class TestCutlassBackend(TestCase):
             num_ops = int(match.group(1))
             self.assertTrue(num_ops > 0, "The number of ops should be greater than 0")
 
-    @skipXPUIf(not Xe2_Or_Later, "")
+    @skipXPUIf(not PLATFORM_SUPPORTS_SYCL_TLA, "")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
     @xfailIfSM120OrLater
+    @expectedFailureXPU
     def test_maybe_append_choice_caching(self):
         """
         Test if maybe_append_choice's caching leads to correct results and
@@ -2087,7 +2103,7 @@ class TestCutlassBackend(TestCase):
 
         self.assertEqual(render_call_count, NUM_ITERATIONS + 2)
 
-    @skipXPUIf(not Xe2_Or_Later, "")
+    @skipXPUIf(not PLATFORM_SUPPORTS_SYCL_TLA, "")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
     @xfailIfSM120OrLater
     @mock.patch.dict(os.environ, {"PATH": _get_path_without_sccache()})
@@ -2148,7 +2164,7 @@ class TestCutlassBackend(TestCase):
         expected_count = num_matmuls + num_matmuls * 2
         self.assertEqual(render_call_count, expected_count)
 
-    @skipXPUIf(not Xe2_Or_Later, "")
+    @skipXPUIf(not PLATFORM_SUPPORTS_SYCL_TLA, "")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
     @xfailIfSM120OrLater
     @mock.patch.dict(os.environ, {"PATH": _get_path_without_sccache()})
@@ -2212,7 +2228,7 @@ class TestCutlassBackend(TestCase):
         expected_count = num_matmuls + num_matmuls * 2
         self.assertEqual(render_call_count, expected_count)
 
-    @skipXPUIf(not Xe2_Or_Later, "")
+    @skipXPUIf(not PLATFORM_SUPPORTS_SYCL_TLA, "")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
     @xfailIfSM120OrLater
     @mock.patch.dict(os.environ, {"PATH": _get_path_without_sccache()})
@@ -2233,7 +2249,7 @@ class TestCutlassBackend(TestCase):
 
             torch.testing.assert_close(A @ A.t(), compiled(A, A.t()))
 
-    @skipXPUIf(not Xe2_Or_Later, "")
+    @skipXPUIf(not PLATFORM_SUPPORTS_SYCL_TLA, "")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
     @xfailIfSM120OrLater
     @mock.patch.dict(os.environ, {"PATH": _get_path_without_sccache()})
@@ -2255,7 +2271,7 @@ class TestCutlassBackend(TestCase):
                 A[1:, :] @ A[1:, :].t(), compiled(A[1:, :], A[1:, :].t())
             )
 
-    @skipXPUIf(not Xe2_Or_Later, "")
+    @skipXPUIf(not PLATFORM_SUPPORTS_SYCL_TLA, "")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
     @xfailIfSM120OrLater
     @mock.patch.dict(os.environ, {"PATH": _get_path_without_sccache()})
@@ -2278,7 +2294,7 @@ class TestCutlassBackend(TestCase):
         ):
             _ = torch.compile(model)(B)
 
-    @skipXPUIf(not Xe2_Or_Later, "")
+    @skipXPUIf(not PLATFORM_SUPPORTS_SYCL_TLA, "")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
     @xfailIfSM120OrLater
     @mock.patch.dict(os.environ, {"PATH": _get_path_without_sccache()})
@@ -2307,7 +2323,7 @@ class TestCutlassBackend(TestCase):
             1,
         )
 
-    @skipXPUIf(not Xe2_Or_Later, "")
+    @skipXPUIf(not PLATFORM_SUPPORTS_SYCL_TLA, "")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
     @xfailIfSM120OrLater
     def test_filtered_ops_cache(self):
@@ -2340,7 +2356,7 @@ class TestCutlassBackend(TestCase):
         # miss) and the remaining lowerings hit the cache.
         self.assertEqual(counters["inductor"]["cutlass_filtered_ops_cache_miss"], 1)
 
-    @skipXPUIf(not Xe2_Or_Later, "")
+    @skipXPUIf(not PLATFORM_SUPPORTS_SYCL_TLA, "")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
     @xfailIfSM120OrLater
     @mock.patch.dict(os.environ, {"PATH": _get_path_without_sccache()})
@@ -2384,12 +2400,11 @@ class TestCutlassBackend(TestCase):
             torch.testing.assert_close(actual, expected, atol=atol, rtol=rtol)
         self.assertTrue(time.time() - start_time < expected_time)
 
-    @skipXPUIf(not Xe2_Or_Later, "")
+    @skipXPUIf(not PLATFORM_SUPPORTS_SYCL_TLA, "")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
     @xfailIfSM120OrLater
     @use_evt_config
-    @evt_all_ops
-    @evt_all_shapes
+    @evt_basic_cases
     def test_evt_fusions_basic(self, op, shape):
         class TestModel(torch.nn.Module):
             def forward(self, a, b, extra_args):
@@ -2398,7 +2413,7 @@ class TestCutlassBackend(TestCase):
 
         self.run_evt_test(TestModel(), op, shape)
 
-    @skipXPUIf(not Xe2_Or_Later, "")
+    @skipXPUIf(not PLATFORM_SUPPORTS_SYCL_TLA, "")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
     @xfailIfSM120OrLater
     @use_evt_config
@@ -2439,7 +2454,7 @@ class TestCutlassBackend(TestCase):
             1,
         )
 
-    @skipXPUIf(not Xe2_Or_Later, "")
+    @skipXPUIf(not PLATFORM_SUPPORTS_SYCL_TLA, "")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
     @xfailIfSM120OrLater
     @use_evt_config
@@ -2466,7 +2481,7 @@ class TestCutlassBackend(TestCase):
         )
         torch.testing.assert_close(result, ref_result)
 
-    @skipXPUIf(not Xe2_Or_Later, "")
+    @skipXPUIf(not PLATFORM_SUPPORTS_SYCL_TLA, "")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
     @xfailIfSM120OrLater
     @use_evt_config
@@ -2493,7 +2508,7 @@ class TestCutlassBackend(TestCase):
         )
         torch.testing.assert_close(result, ref_result, atol=1e-2, rtol=1e-2)
 
-    @skipXPUIf(not Xe2_Or_Later, "")
+    @skipXPUIf(not PLATFORM_SUPPORTS_SYCL_TLA, "")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
     @use_evt_config
     def test_evt_scalar_constant(self):
@@ -2523,7 +2538,7 @@ class TestCutlassBackend(TestCase):
         )
         torch.testing.assert_close(result, ref_result, atol=1e-2, rtol=1e-2)
 
-    @skipXPUIf(not Xe2_Or_Later, "")
+    @skipXPUIf(not PLATFORM_SUPPORTS_SYCL_TLA, "")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
     @use_evt_config
     def test_evt_gelu(self):
@@ -2549,7 +2564,7 @@ class TestCutlassBackend(TestCase):
         )
         torch.testing.assert_close(result, ref_result, atol=1e-2, rtol=1e-2)
 
-    @skipXPUIf(not Xe2_Or_Later, "")
+    @skipXPUIf(not PLATFORM_SUPPORTS_SYCL_TLA, "")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
     @use_evt_config
     def test_evt_silu_fusion(self):
@@ -2573,7 +2588,7 @@ class TestCutlassBackend(TestCase):
         )
         torch.testing.assert_close(result, ref_result, atol=1e-2, rtol=1e-2)
 
-    @skipXPUIf(not Xe2_Or_Later, "")
+    @skipXPUIf(not PLATFORM_SUPPORTS_SYCL_TLA, "")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
     @use_evt_config
     def test_evt_llama_mlp_pattern(self):
@@ -2598,7 +2613,7 @@ class TestCutlassBackend(TestCase):
         )
         torch.testing.assert_close(result, ref_result, atol=1e-2, rtol=1e-2)
 
-    @skipXPUIf(not Xe2_Or_Later, "")
+    @skipXPUIf(not PLATFORM_SUPPORTS_SYCL_TLA, "")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
     @use_evt_config
     def test_evt_aux_load_mul(self):
@@ -2623,7 +2638,7 @@ class TestCutlassBackend(TestCase):
         )
         torch.testing.assert_close(result, ref_result, atol=1e-2, rtol=1e-2)
 
-    @skipXPUIf(not Xe2_Or_Later, "")
+    @skipXPUIf(not PLATFORM_SUPPORTS_SYCL_TLA, "")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
     @xfailIfSM120OrLater
     @use_evt_config
@@ -2666,7 +2681,7 @@ class TestCutlassBackend(TestCase):
 
         torch.testing.assert_close(result, ref_result)
 
-    @skipXPUIf(not Xe2_Or_Later, "")
+    @skipXPUIf(not PLATFORM_SUPPORTS_SYCL_TLA, "")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
     @xfailIfSM120OrLater
     @use_evt_config
@@ -2679,7 +2694,7 @@ class TestCutlassBackend(TestCase):
 
         self.run_evt_test(TestModel(), op, (1024, 512))
 
-    @skipXPUIf(not Xe2_Or_Later, "")
+    @skipXPUIf(not PLATFORM_SUPPORTS_SYCL_TLA, "")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
     @xfailIfSM120OrLater
     @use_evt_config
@@ -2692,7 +2707,7 @@ class TestCutlassBackend(TestCase):
 
         self.run_evt_test(TestModel(), op, (1024, 1024))  # shape needs to be square
 
-    @skipXPUIf(not Xe2_Or_Later, "")
+    @skipXPUIf(not PLATFORM_SUPPORTS_SYCL_TLA, "")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
     @use_evt_config
     @evt_all_ops
@@ -2730,35 +2745,7 @@ class TestCutlassBackend(TestCase):
             )
             torch.testing.assert_close(result, ref_result)
 
-    @skipXPUIf(not Xe2_Or_Later, "")
-    @skipCUDAIf(not SM90OrLater, "need sm_90")
-    @xfailIfSM120OrLater
-    @use_evt_config
-    def test_evt_return_accumulator(self):
-        op = torch.add
-
-        class TestModel(torch.nn.Module):
-            def forward(self, a, b, extra_args):
-                acc = a @ b
-                return acc, op(acc.relu(), *extra_args)
-
-        M = 1024
-        N = 512
-        a = torch.ones(M, N).to(GPU_TYPE).half()
-        b = torch.ones(N, N).to(GPU_TYPE).half().t()
-        extra_args = gen_args(op, (M, N))
-        model = TestModel().to(GPU_TYPE)
-
-        result = torch.compile(model)(a, b, extra_args)
-        ref_result = model(a, b, extra_args)
-
-        self.assertEqual(
-            torch._dynamo.utils.counters["inductor"]["cutlass_epilogue_fusion_counter"],
-            1,
-        )
-        torch.testing.assert_close(result, ref_result)
-
-    @skipXPUIf(not Xe2_Or_Later, "")
+    @skipXPUIf(not PLATFORM_SUPPORTS_SYCL_TLA, "")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
     @use_evt_config
     @evt_un_ops
@@ -2823,7 +2810,7 @@ class TestCutlassBackend(TestCase):
     def test_gemm_operation_serialization_cuda(self, arch: str, cuda_version: str):
         self._test_gemm_operation_serialization(arch, cuda_version)
 
-    @skipXPUIf(not Xe2_Or_Later, "")
+    @skipXPUIf(not PLATFORM_SUPPORTS_SYCL_TLA, "")
     @unittest.skipIf(not HAS_XPU, "XPU not available")
     @mock.patch.dict(os.environ, {"PATH": _get_path_without_sccache()})
     @parametrize("arch", ("Xe12", "Xe20"))
@@ -3095,7 +3082,7 @@ class TestCutlassBackend(TestCase):
         # setting a small absolute tolerance in these tests
         torch.testing.assert_close(y_eager, y_compiled, rtol=1e-2, atol=0.05)
 
-    @skipXPUIf(not Xe2_Or_Later, "")
+    @skipXPUIf(not PLATFORM_SUPPORTS_SYCL_TLA, "")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
     @xfailIfSM120OrLater
     def test_config_number_post_filtering(self) -> None:

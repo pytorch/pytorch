@@ -13,7 +13,7 @@
 #include <ATen/native/TypeProperties.h>
 #include <ATen/native/mps/OperationUtils.h>
 #include <c10/metal/common.h>
-#include <c10/util/TypeCast.h>
+#include <c10/util/safe_conv.h>
 #include <fmt/format.h>
 #include <utility>
 
@@ -596,7 +596,6 @@ static std::tuple<Tensor&, Tensor&> median_with_indices_impl_mps(Tensor& values,
   TORCH_CHECK_NOT_IMPLEMENTED(supportedFloatingType(self) || isIntegralType(self.scalar_type(), /*includeBool=*/false),
                               "median_mps not implemented for ",
                               self.scalar_type());
-  checkDeviceType("median", {values, indices}, self.device().type());
   checkScalarType("median", {indices, "indices", 1}, kLong);
   checkSameType("median", {values, "values", 0}, {self, "self", 2});
 
@@ -651,7 +650,7 @@ static void median_radix_select(const Tensor& flat, const Tensor& out_val, bool 
               "median: MPS does not support tensors with ",
               flat.numel(),
               " elements");
-  const auto numel = static_cast<uint32_t>(flat.numel());
+  const auto numel = c10::safe_conv<uint32_t>(flat.numel(), "input.numel()");
   auto state = at::zeros({3}, flat.options().dtype(kLong));
   auto hist = at::zeros({257}, flat.options().dtype(kInt));
   const auto n_tgs = std::min<uint32_t>(at::ceil_div(numel, 256u), 256u);
