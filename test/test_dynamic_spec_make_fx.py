@@ -16,10 +16,16 @@ from torch.fx.experimental.dynamic_spec import (
 )
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.experimental.symbolic_shapes import (
+    free_symbols,
     free_unbacked_symbols,
     GuardOnDataDependentSymNode,
 )
-from torch.testing._internal.common_utils import run_tests, TestCase
+from torch.testing._internal.common_utils import (
+    instantiate_parametrized_tests,
+    parametrize,
+    run_tests,
+    TestCase,
+)
 
 
 def _reset_uid_counter():
@@ -616,6 +622,166 @@ class <lambda>(torch.nn.Module):
                 tracing_mode="fake",
                 dynamic_shapes=PARAMS({"x": T([VAR("Z"), STATIC])}),
             )(torch.randn(8, 3))
+
+    # ---- View + base aliasing inputs ----
+
+    @parametrize("use_no_grad", [False, True])
+    def test_view_before_base_preserves_base_spec_and_aliasing(self, use_no_grad):
+        def f(v, b):
+            return v.sum() + b.sum()
+
+        with torch.no_grad() if use_no_grad else torch.enable_grad():
+            base = torch.randn(8, 4)
+            view = base[:3]
+        self.assertTrue(view._is_view())
+
+        gm = make_fx(
+            f,
+            tracing_mode="fake",
+            dynamic_shapes={
+                "v": T([VAR("B_v", min=1, max=4), STATIC]),
+                "b": T([VAR("B_b", min=4, max=16), STATIC]),
+            },
+        )(view, base)
+
+        v_val, b_val = _user_input_placeholder_vals(gm)
+        v_d0, b_d0 = v_val.shape[0], b_val.shape[0]
+        self.assertEqual(len(free_unbacked_symbols(v_d0)), 1)
+        self.assertEqual(free_symbols(v_d0), free_unbacked_symbols(v_d0))
+        self.assertEqual(int(v_val.shape[1]), 4)
+
+        self.assertEqual(len(free_unbacked_symbols(b_d0)), 1)
+        self.assertEqual(free_symbols(b_d0), free_unbacked_symbols(b_d0))
+        self.assertEqual(int(b_val.shape[1]), 4)
+
+        # Storage aliasing between the view and base placeholders is preserved.
+        self.assertEqual(v_val.untyped_storage(), b_val.untyped_storage())
+
+        graph_repr = gm.print_readable(print_output=False)
+        self.assertIn(">= 1", graph_repr)
+        self.assertIn("<= 4", graph_repr)
+        self.assertIn(">= 4", graph_repr)
+        self.assertIn("<= 16", graph_repr)
+
+        base2 = torch.randn(10, 4)
+        view2 = base2[:2]
+        self.assertEqual(gm(view2, base2), f(view2, base2))
+
+    def test_base_before_view_preserves_specs_and_aliasing(self):
+        def f(b, v):
+            return b.sum() + v.sum()
+
+        base = torch.randn(8, 4)
+        view = base[:3]
+
+        gm = make_fx(
+            f,
+            tracing_mode="fake",
+            dynamic_shapes={
+                "b": T([VAR("B_b", min=4, max=16), STATIC]),
+                "v": T([VAR("B_v", min=1, max=4), STATIC]),
+            },
+        )(base, view)
+
+        b_val, v_val = _user_input_placeholder_vals(gm)
+        b_d0, v_d0 = b_val.shape[0], v_val.shape[0]
+        self.assertEqual(len(free_unbacked_symbols(b_d0)), 1)
+        self.assertEqual(free_symbols(b_d0), free_unbacked_symbols(b_d0))
+        self.assertEqual(int(b_val.shape[1]), 4)
+        self.assertEqual(len(free_unbacked_symbols(v_d0)), 1)
+        self.assertEqual(free_symbols(v_d0), free_unbacked_symbols(v_d0))
+        self.assertEqual(int(v_val.shape[1]), 4)
+        self.assertEqual(v_val.untyped_storage(), b_val.untyped_storage())
+
+        base2 = torch.randn(12, 4)
+        view2 = base2[:4]
+        self.assertEqual(gm(base2, view2), f(base2, view2))
+
+    def test_static_view_before_dynamic_base(self):
+        def f(v, b):
+            return v.sum() + b.sum()
+
+        base = torch.randn(8, 4)
+        view = base[:3]
+
+        gm = make_fx(
+            f,
+            tracing_mode="fake",
+            dynamic_shapes={"b": T([VAR("B_b", min=4, max=16), STATIC])},
+        )(view, base)
+
+        v_val, b_val = _user_input_placeholder_vals(gm)
+        b_d0 = b_val.shape[0]
+        self.assertEqual(v_val.shape, torch.Size([3, 4]))
+        self.assertEqual(len(free_unbacked_symbols(b_d0)), 1)
+        self.assertEqual(free_symbols(b_d0), free_unbacked_symbols(b_d0))
+        self.assertEqual(int(b_val.shape[1]), 4)
+        self.assertEqual(v_val.untyped_storage(), b_val.untyped_storage())
+
+        graph_repr = gm.print_readable(print_output=False)
+        self.assertIn(">= 4", graph_repr)
+        self.assertIn("<= 16", graph_repr)
+
+    def test_view_without_base_in_inputs(self):
+        def f(v):
+            return v.sum()
+
+        base = torch.randn(8, 4)
+        view = base[:3]
+
+        gm = make_fx(
+            f,
+            tracing_mode="fake",
+            dynamic_shapes={"v": T([VAR("B_v", min=1, max=16), STATIC])},
+        )(view)
+
+        (v_val,) = _user_input_placeholder_vals(gm)
+        v_d0 = v_val.shape[0]
+        self.assertEqual(len(free_unbacked_symbols(v_d0)), 1)
+        self.assertEqual(free_symbols(v_d0), free_unbacked_symbols(v_d0))
+        self.assertEqual(int(v_val.shape[1]), 4)
+        self.assertEqual(v_val.fake_mode.shape_env.backed_var_to_val, {})
+
+        x = torch.randn(12, 4)
+        self.assertEqual(gm(x), f(x))
+
+    def test_view_before_base_derived_dim_and_reshape(self):
+        def f(v, b):
+            return v.sum() + b.sum()
+
+        B = VAR("B", min=4, max=16)
+        base = torch.randn(8, 4)
+        view = base[:4]
+
+        gm = make_fx(
+            f,
+            tracing_mode="fake",
+            dynamic_shapes={"v": T([B // 2, STATIC]), "b": T([B, STATIC])},
+        )(view, base)
+
+        v_val, b_val = _user_input_placeholder_vals(gm)
+        self.assertEqual(len(free_unbacked_symbols(v_val.shape[0])), 1)
+        self.assertEqual(len(free_unbacked_symbols(b_val.shape[0])), 1)
+        self.assertEqual(v_val.untyped_storage(), b_val.untyped_storage())
+
+        base2 = torch.randn(10, 4)
+        view2 = base2[:5]
+        self.assertEqual(gm(view2, base2), f(view2, base2))
+
+        B2 = VAR("B2", min=2, max=16)
+        view_r = base.view(8, 2, 2)
+        gm_r = make_fx(
+            f,
+            tracing_mode="fake",
+            dynamic_shapes={"v": T([B2, 2, 2]), "b": T([B2, 4])},
+        )(view_r, base)
+        vr_val, br_val = _user_input_placeholder_vals(gm_r)
+        self.assertEqual(len(free_unbacked_symbols(vr_val.shape[0])), 1)
+        self.assertEqual(len(free_unbacked_symbols(br_val.shape[0])), 1)
+        self.assertEqual(vr_val.untyped_storage(), br_val.untyped_storage())
+
+
+instantiate_parametrized_tests(TestMakeFxDynamicSpec)
 
 
 if __name__ == "__main__":

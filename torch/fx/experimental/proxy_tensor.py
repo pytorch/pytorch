@@ -3276,7 +3276,8 @@ class _MakefxTracer:
         # and break test_not_import_sympy.
         from torch.fx.experimental.symbolic_shapes import (
             _finalize_spec_wiring,
-            _symbolic_context_from_shapes_spec,
+            _has_spec_view_base,
+            _symbolic_context_from_shapes_spec_with_view_base,
             _wire_spec_assumptions,
             _wire_spec_slot,
             _wire_tensor_spec_dims,
@@ -3289,11 +3290,18 @@ class _MakefxTracer:
 
             if isinstance(x, Tensor):
                 if leaf_spec is None:
-                    return self.fake_tensor_mode.from_tensor(x, source=source)
+                    if not _has_spec_view_base(x, tensor_specs_by_id):
+                        return self.fake_tensor_mode.from_tensor(x, source=source)
+                    ctx = _symbolic_context_from_shapes_spec_with_view_base(
+                        x, source, None, tensor_specs_by_id
+                    )
+                    return self.fake_tensor_mode.from_tensor(
+                        x, static_shapes=False, source=source, symbolic_context=ctx
+                    )
                 # leaf_spec is guaranteed to be a TensorSpec by _walk_spec.
                 tensor_spec = cast(TensorSpec, leaf_spec)
-                ctx = _symbolic_context_from_shapes_spec(
-                    x, source, tensor_spec, None, {}
+                ctx = _symbolic_context_from_shapes_spec_with_view_base(
+                    x, source, tensor_spec, tensor_specs_by_id
                 )
                 fake_x = self.fake_tensor_mode.from_tensor(
                     x, static_shapes=False, source=source, symbolic_context=ctx
@@ -3354,6 +3362,18 @@ class _MakefxTracer:
             {},
             user_spec or ShapesSpec(),
         )
+        leaf_sources: list[Source] = [
+            ConstantSource(f"input{i}") for i in range(len(flat_args))
+        ]
+        tensor_specs_by_id: dict[int, tuple[TensorSpec, Source]] = {}
+        if user_spec is not None:
+            for x, src, spec in zip(flat_args, leaf_sources, leaf_specs):
+                if (
+                    isinstance(x, Tensor)
+                    and spec is not None
+                    and id(x) not in tensor_specs_by_id
+                ):
+                    tensor_specs_by_id[id(x)] = (cast(TensorSpec, spec), src)
 
         # ``shape_env`` is None for plain fake tracing with no symbolic shapes;
         # only the spec path allocates unbacked symbols needing the guard.
@@ -3364,8 +3384,8 @@ class _MakefxTracer:
         )
         with unbacked_ctx:
             fake_leaves = [
-                fakify_leaf(x, ConstantSource(f"input{i}"), leaf_specs[i])
-                for i, x in enumerate(flat_args)
+                fakify_leaf(x, src, spec)
+                for x, src, spec in zip(flat_args, leaf_sources, leaf_specs)
             ]
 
         # Verify every spec assumption / derived check that survived input

@@ -9636,6 +9636,65 @@ def _symbolic_context_from_shapes_spec(
     )
 
 
+def _has_spec_view_base(
+    e: torch.Tensor,
+    tensor_specs_by_id: dict[int, tuple[TensorSpec, Source]],
+) -> bool:
+    """Return True if ``e`` is a view whose ``_base`` chain contains a tensor
+    present in ``tensor_specs_by_id``.
+    """
+    if not tensor_specs_by_id:
+        return False
+    seen = {id(e)}
+    cur = e
+    while cur._is_view() and cur._base is not None:
+        base = cur._base
+        if id(base) in seen:
+            return False
+        if id(base) in tensor_specs_by_id:
+            return True
+        seen.add(id(base))
+        cur = base
+    return False
+
+
+def _symbolic_context_from_shapes_spec_with_view_base(
+    e: torch.Tensor,
+    source: Source,
+    tensor_spec: TensorSpec | None,
+    tensor_specs_by_id: dict[int, tuple[TensorSpec, Source]],
+    _seen: set[int] | None = None,
+) -> StatefulSymbolicContext:
+    """Build a ``StatefulSymbolicContext`` for ``e`` from ``ShapesSpec``,
+    recursively populating ``view_base_context`` when ``e._is_view()``.
+
+    If ``e._base`` is also an input with a ``TensorSpec`` (present in
+    ``tensor_specs_by_id``), use that spec so fakifying the view first does not
+    memoize the base without its spec. Otherwise treat the base as static
+    (``tensor_spec=None``).
+    """
+    view_base_context: SymbolicContext | None = None
+    if e._is_view() and e._base is not None:
+        base = e._base
+        seen = {id(e)} if _seen is None else _seen
+        if id(base) not in seen:
+            seen.add(id(base))
+            base_entry = tensor_specs_by_id.get(id(base))
+            if base_entry is not None:
+                base_spec, base_source = base_entry
+            else:
+                from torch._dynamo.source import AttrSource
+
+                base_spec = None
+                base_source = AttrSource(source, "_base")
+            view_base_context = _symbolic_context_from_shapes_spec_with_view_base(
+                base, base_source, base_spec, tensor_specs_by_id, seen
+            )
+    return _symbolic_context_from_shapes_spec(
+        e, source, tensor_spec, view_base_context, {}
+    )
+
+
 def _wire_tensor_spec_dims(tensor_spec: TensorSpec, fake_tensor: torch.Tensor) -> None:
     """Wire each ``ShapeVar``/``IntVar`` dim of ``tensor_spec`` to the
     corresponding fake-tensor symbolic size via ``_wire_spec_slot``.
