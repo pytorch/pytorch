@@ -376,17 +376,6 @@ class DeviceOpOverrides:
     def device_guard(self, device_idx: DeviceIdx) -> str:
         raise NotImplementedError
 
-    def device_exchange_functions(self) -> tuple[str, str] | None:
-        """Return the qualified names of an (exchange, restore) function pair, or
-        None.
-
-        exchange(idx) makes idx the current device and returns the previous one;
-        restore(prev_idx) switches back. The wrapper calls them in a try/finally
-        instead of entering device_guard(), which avoids a Python context
-        manager on every call. None keeps device_guard().
-        """
-        return None
-
     def current_device_idx_expr(self) -> str:
         # Runtime expression evaluating to the current device index. Used under
         # compile-on-one-rank so the wrapper resolves its device at run time
