@@ -4170,6 +4170,18 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             return
         offset = type.__dict__["__dictoffset__"].__get__(cls)
         namespace = self.lookup_class_mro_attr("__dict__")
+        if (
+            guard_mro
+            and offset
+            and not isinstance(namespace, types.GetSetDescriptorType)
+            and self.cls_source is not None
+            and not is_constant_source(self.cls_source)
+            and not self._object_has_getattribute
+            and type(self.lookup_class_mro_attr(name)) is property
+        ):
+            # The guarded data descriptor preempts the namespace, even when
+            # its traced getter raises. HASATTR would call the getter again.
+            return
         if issubclass(cls, threading.local) and not self._object_has_getattribute:
             # A per-thread namespace is guarded when lookup_instance_dict reads it.
             return
