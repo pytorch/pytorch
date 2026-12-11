@@ -11,8 +11,9 @@ the questions below and name the scenario in the finding: what the user writes, 
   constant) needs a guard that enforces the same condition on later calls. Otherwise state added or changed after
   the first compile passes every guard and the cached graph is reused.
 - A trace-time check that something is **absent** (no extra attributes, no extra dict keys, no populated slots or
-  `__dict__` entries) needs a guard on that absence too (a `DICT_KEYS_MATCH` on the instance `__dict__`, a negative
-  `HASATTR`). Ask: if the user adds the attribute or key after the first call, does the next call recompile?
+  `__dict__` entries) needs a guard on that absence too (`DICT_KEYS_MATCH` or `NOT_PRESENT_IN_GENERIC_DICT` on the
+  instance `__dict__`). A negative `HASATTR` runs `tp_getattro`, so use it only on types with no custom `__getattr__`
+  or `__getattribute__`. Ask: if the user adds the attribute or key after the first call, does the next call recompile?
 - `EQUALS_MATCH` keeps a reference to the compile-time value, deep-copies only an exact outer `list`, `set` or
   `bytearray`, and short-circuits on identity. On a container holding mutable objects (a tuple of lists or of dicts)
   it is a by-reference guard that misses in-place mutation. Restrict it to immutable leaves or recurse.
@@ -31,12 +32,12 @@ the questions below and name the scenario in the finding: what the user writes, 
   time. Type checks and guards on user objects (`isinstance`, `__class__`, `__eq__`, `EQUALS_MATCH`) can call user
   dunders; ask for an exact-type check (`TYPE_MATCH` compares `type(value)` by identity and runs no user code) or an
   identity-only representation when they would.
-- The C++ guard accessors (`TypeDict`, `TypeMRO`) are not the only evaluation of a source: the Python side
-  (`Source.get_value`, builder checks) evaluates the source's `name()` expression, so a source written as
-  `X.__dict__` or `X.__mro__` runs metaclass descriptors there. Raw accessors alone do not make a source safe.
+- The C++ guard accessors (`TypeDictGuardAccessor`, `TypeMROGuardAccessor`) are not the only evaluation of a source:
+  the Python side (`Source.get_value`, builder checks) evaluates the source's `_name_template` expression, so a source
+  written as `X.__dict__` or `X.__mro__` runs metaclass descriptors there. Raw accessors alone do not make a source
+  safe.
 - `VariableTracker.build` on a user value runs `isinstance` checks that can call a user `__class__` property. Check
-  every early-return or cached branch the PR adds or touches (for example a cached `__slotnames__` path) with the
-  same rules as the main path.
+  every early-return or cached branch the PR adds or touches with the same rules as the main path.
 - A `SourcelessBuilder` handler lets Dynamo constant-fold a value with no guard. Check every way the handler can be
   reached with a value read from mutable, user-reachable state (class dicts, borrowed owners): mutating it later must
   recompile.
@@ -66,7 +67,7 @@ the questions below and name the scenario in the finding: what the user writes, 
   This includes trackers returned by `TorchInGraphFunctionVariable` and other callable trackers (for example a
   context-manager object returned by a torch function).
 - A sourced context-manager or wrapper tracker reloaded through its source must keep the object's saved state and
-  identity, not rebuild it from its constructor. A sourced `torch.amp.autocast` instance (other than
+  identity, not rebuild it from its constructor. For example, a sourced `torch.amp.autocast` instance (other than
   `_UnmanagedAutocast`, which is wrapped as a user-defined object) is built by `VariableBuilder` as an
   `AutocastModeVariable`, a `ContextWrappingVariable`, not as a `GenericContextWrappingVariable`: rules about sourced
   or reconstructed context managers apply to it.
@@ -108,16 +109,18 @@ the questions below and name the scenario in the finding: what the user writes, 
   extracting or breaking inside one must keep that binding.
 - When a fallback path cannot rebuild frame state faithfully (exception handlers, context managers, started
   generators, side effects), it should skip the frame rather than run with wrong semantics. A frame skip is not a
-  per-call exit: a `SkipFrame` always, and `unimplemented(..., skip_frame=True)` unless it passes
-  `apply_to_code=False`, marks the code object as skipped for every later call (and records it in caching packages).
-  Judge a new skip as disabling compilation of that function from then on.
+  per-call exit: it marks the code object as skipped for every later call (and records it in caching packages), so
+  judge a new skip as disabling compilation of that function from then on. A `SkipFrame` skips the frame being
+  converted. `unimplemented(..., skip_frame=True)` does too, unless it passes `apply_to_code=False`, but only when
+  raised in that frame: raised inside an inlined call, `inline_call_` turns it into an ordinary graph break in the
+  parent unless it also passes `preserve_skip_frame_after_inline=True`.
 - When a change alters which graph-break strategy a trace takes (comprehension extraction instead of partial-graph
   resume, or the reverse), every rule above applies to the newly chosen path: check context managers, `try`
   handlers, saved bindings, generators and side effects there, not only that exception-table entries are cleared.
 - When a fix is gated on a Python version, check whether the neighboring versions (especially the previous one)
   have the same bytecode behavior; an untested gate leaves the bug on the other versions.
 
-## Side effects, finalizers and frame evaluation
+## Side effects and finalizers
 
 - Checks that walk `side_effects.id_to_variable` or modified objects must first drop dead objects (unreachable
   `AttributeMutationNew`), as `prune_dead_object_new` does before codegen.
@@ -125,57 +128,52 @@ the questions below and name the scenario in the finding: what the user writes, 
   when `finally` / `__del__` run; compare both with eager.
   A generator with no `finally` is not effect-free: closing or dropping it also finalizes the objects its frame
   keeps alive (their `__del__` and weakref callbacks).
-- In frame evaluation, nothing that can run arbitrary Python (decref-triggered finalizers, weakref callbacks,
-  `__eq__`, cache invalidation) may run between a successful guard check and dispatch of the selected code. Hold
-  references until after dispatch, or drop them before the guards run.
 
 ## Reporting and consolidating findings in this directory
 
-The main agent applies this section when it consolidates findings and writes the review.
+Apply this section when reporting a finding and when consolidating findings.
 
-- A reviewer that finds an eager-vs-compiled difference (a wrong value, identity, exception or recompile), or a safety
-  check (cycle detection, a mutation, aliasing or type check) that some path bypasses, reports it as a defect with its
-  scenario, never as an FYI or a design note. When findings are consolidated it stays its own finding: it is not
-  merged into a refactoring suggestion, and it is not dropped because it is rare, rated low, matches neighboring code,
-  predates the PR on a path the PR now makes reachable, or is tracked in an issue or deferred by a maintainer. This
-  does not override a finding settled in this PR's conversation (see "Re-reviews converge" in the pr-review skill). If
-  its scenario was already reachable before the PR, keep it as non-blocking.
-- A cache keyed without the receiver or class its guard depends on is a soundness finding with a failure scenario,
-  not a caveat.
+- An eager-vs-compiled difference (a wrong value, identity, exception or recompile) shown with a concrete scenario,
+  including one reached through a bypassed safety check (cycle detection, a mutation, aliasing or type check), is
+  reported as a defect with that scenario, never as an FYI or a design note. It is not dropped because it is rare,
+  matches neighboring code, predates the PR on a path the PR now makes reachable, or is tracked in an issue or
+  deferred by a maintainer, and it is merged with another finding only when both share the same fix. This does not
+  override a finding settled in this PR's conversation (see "Re-reviews converge" in the pr-review skill). If its
+  scenario was already reachable before the PR, keep it as non-blocking.
+- A cache keyed without the receiver or class its guard depends on is a soundness finding when the reviewer can show
+  a call where the cached result is wrongly reused; report that call.
 
 ## Tests
 
-This guide requires tests: Dynamo bugs are mostly silent, so a missing test is a finding when the PR changes any of
-the behavior above and no test would fail if that change were reverted. Give the tests reviewer this section. Ask
-for:
+Dynamo bugs are mostly silent, so ask for a test when the PR changes any of the behavior above and no test would fail
+if that change were reverted. A missing test for the behavior the PR's title and description say it changes, or for a
+blocking defect the review raises, is blocking; other test gaps, including the test for a non-blocking defect, are
+non-blocking. Ask for:
 
-- With every defect finding, in the same finding as the fix, a regression test that reproduces its scenario and
-  compares with eager, including on error paths (a compiled `try`/`except` around the bad call) and for regressions
-  against the merge base. Use `fullgraph=True` when the scenario has no graph break or frame skip; otherwise use
-  `fullgraph=False` and assert the graph count (`CompileCounter.frame_count` counts compiled graphs) and, where frames
-  matter, `torch._dynamo.utils.counters["frames"]`. Say which existing tests of the intended behavior should stay.
-- For each guard-soundness gap and each "reject if present" check in the code, a test that changes that state after
-  the first compile and asserts a recompile and the eager result.
-- When a PR routes a new kind of value through an existing dispatch path, the combinations it newly reaches
-  (receiver origin x descriptor kind x wrapper kind) each need at least one test, including wrapped callables
-  (`torch.compile`-decorated, `lru_cache`, `functools.wraps`), not only plain functions.
+- With every defect finding, a regression test that reproduces its scenario and compares with eager, including on
+  error paths (a compiled `try`/`except` around the bad call); for a regression the PR introduces, the test passes at
+  the merge base and fails with the PR. Say which existing tests of the intended behavior should stay.
+- A test that can fail: the compiled function has to run at least one tensor op, or Dynamo skips the frame ("No ops
+  traced") and the comparison with eager passes trivially. Use `fullgraph=True` when the scenario has no graph break
+  or frame skip; otherwise use `fullgraph=False` and assert `CompileCounter.frame_count`, which counts compiled graphs.
+  `counters["frames"]["ok"]` also counts skipped frames, so it does not show that the frame compiled.
+- For each guard or source change, guard-soundness gap and "reject if present" check: a test that mutates, rebinds or
+  adds the guarded state after the first call and asserts a recompile and the eager result, not only a first-call
+  check. Keep input shapes fixed, or check the recompile reason, so automatic dynamic shapes cannot cause the
+  recompile.
+- For each newly reachable or widened path (a widened predicate, a new kind of receiver, a new lookup shortcut, a new
+  tracing route, a new kind of value through an existing dispatch path): a test on the path the PR actually changes,
+  covering the combinations it newly reaches (receiver origin x descriptor kind x wrapper kind, including
+  `torch.compile`-decorated, `lru_cache` and `functools.wraps` callables) and the edge cases its sibling path already
+  handles (nested contexts, `try` blocks, graph breaks inside the new construct, multiple dynamic shapes). A test that
+  does not exercise the changed path does not count. A test that claims to hit the sourceless path needs a freshly
+  built object, since an already-tracked object is reused with its source; for example, reaching a class through
+  `.__origin__` of a generic alias returns the class's existing sourced tracker.
 - When the docs or comments promise support the code lacks, either the support with tests (`fullgraph`, several
   dynamic shapes, each container kind) or narrower docs.
 - For bytecode or block-stack fixes, tests for the neighboring shapes (plain loops and comprehensions, nested and
   caller contexts, `try` blocks, rebinding), not only the reported repro.
-- For guard or source changes: a test that mutates, rebinds or adds the guarded state after the first call and
-  asserts a recompile (`CompileCounter`) and the eager result, not only a first-call check.
-- For each newly reachable or widened path (a widened predicate, a new kind of receiver, a new lookup shortcut, a new
-  tracing route): a test on the path the PR actually changes (`fullgraph=True` unless the path involves a graph break
-  or frame skip), including the edge cases its sibling path already handles (descriptor kinds, nested contexts, `try`
-  blocks, graph breaks inside the new construct, multiple dynamic shapes). A test that does not exercise the changed
-  path does not count, and a test that claims to hit the sourceless path needs a freshly built object, since an
-  already-tracked object is reused with its source. Reaching a class through `.__origin__` of a generic alias returns
-  the class's existing sourced tracker when Dynamo already tracks it, so such a test is on the sourced path.
-- Lifetime or cleanup tests have to go through the backend stack the change targets. `eager` and `CompileCounter`
-  return `gm.forward` and skip the AOTAutograd wrappers, so also test with `aot_eager` (for example
+- For lifetime or cleanup changes, tests through the backend stack the change targets: `eager` and `CompileCounter`
+  return `gm.forward` and skip the AOTAutograd wrappers, so also ask for `aot_eager` (for example
   `CompileCounterWithBackend("aot_eager")`).
-- Tests that start threads have to re-raise the thread's exception in the main thread; `join()` alone hides it.
-
-Missing tests for the PR's main change or for a blocking defect the review raises are blocking; other test gaps,
-including the test for a non-blocking defect, are non-blocking.
+- For tests that start threads, re-raising the thread's exception in the main thread; `join()` alone hides it.
