@@ -81,10 +81,12 @@ enum ScalarType : int32_t {
   SCALAR_TYPE_FLOAT8_E8M0FNU = 44,
   SCALAR_TYPE_FLOAT4_E2M1FN_X2 = 45,
   SCALAR_TYPE_BCOMPLEX32 = 46,
+  SCALAR_TYPE_FLOAT8_E5M3FNU = 47,
+  SCALAR_TYPE_FLOAT6_E2M3FN_X4 = 48,
 };
 
 constexpr ScalarType ScalarType_MIN = ScalarType::SCALAR_TYPE_BYTE;
-constexpr ScalarType ScalarType_MAX = ScalarType::SCALAR_TYPE_BCOMPLEX32;
+constexpr ScalarType ScalarType_MAX = ScalarType::SCALAR_TYPE_FLOAT6_E2M3FN_X4;
 
 
 PERFETTO_PROTOZERO_CONSTEXPR14_OR_INLINE
@@ -230,6 +232,12 @@ const char* ScalarType_Name(::kineto::protos::pbzero::ScalarType value) {
 
   case ::kineto::protos::pbzero::ScalarType::SCALAR_TYPE_BCOMPLEX32:
     return "SCALAR_TYPE_BCOMPLEX32";
+
+  case ::kineto::protos::pbzero::ScalarType::SCALAR_TYPE_FLOAT8_E5M3FNU:
+    return "SCALAR_TYPE_FLOAT8_E5M3FNU";
+
+  case ::kineto::protos::pbzero::ScalarType::SCALAR_TYPE_FLOAT6_E2M3FN_X4:
+    return "SCALAR_TYPE_FLOAT6_E2M3FN_X4";
   }
   return "PBZERO_UNKNOWN_ENUM_VALUE";
 }
