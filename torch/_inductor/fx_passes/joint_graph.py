@@ -167,6 +167,17 @@ def remove_no_ops(
             if is_mutated(replacement):
                 return
 
+            # Arithmetic ops (+ 0, - 0, * 1, / 1) resolve lazy conjugate/negative
+            # bits; eliminating them drops that resolution and overwrites
+            # replacement.meta["val"] with the resolved metadata below.
+            node_val = node.meta.get("val")
+            replacement_val = replacement.meta.get("val")
+            if any(
+                isinstance(val, torch.Tensor) and (val.is_conj() or val.is_neg())
+                for val in (node_val, replacement_val)
+            ):
+                return
+
             if not fake_tensors_eq(node.meta["val"], replacement.meta["val"]):
                 if fake_tensors_eq(
                     node.meta["val"],
@@ -204,11 +215,6 @@ def remove_no_ops(
                     or (isScalarValue(node.args[0]) and node.args[0] == 0)
                     else 0
                 )
-                replacement = node.args[replace_index]
-                if isinstance(replacement, torch.fx.Node):
-                    val = replacement.meta.get("val")
-                    if isinstance(val, torch.Tensor) and val.is_conj():
-                        continue
                 replace_no_op(node, replace_index)
 
         for node in graph.find_nodes(op="call_function", target=aten.sub.Tensor):
@@ -660,7 +666,11 @@ def constant_fold_uniform_value(gm: torch.fx.GraphModule):
                 continue
 
             fake_tensor = node.meta["val"]
-            if not fake_tensor.is_contiguous(memory_format=torch.contiguous_format):
+            if (
+                not fake_tensor.is_contiguous(memory_format=torch.contiguous_format)
+                or fake_tensor.is_conj()
+                or fake_tensor.is_neg()
+            ):
                 continue
 
             # TODO - not sure about lossy uint->python value->uint conversions

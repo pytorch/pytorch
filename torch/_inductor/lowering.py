@@ -1953,6 +1953,7 @@ def as_strided(
     )
     new_device = None
     new_dtype = None
+    orig_is_conj, orig_is_neg = ir._get_layout_conj_neg(x)
     if isinstance(x, TensorBox) and isinstance(x.data, ir.BaseView):
         # Note: Merging views
         # When we use as_strided, we can rewrite the size/stride/offset
@@ -1987,12 +1988,20 @@ def as_strided(
             # Unlike padding's masked negative indices, this rebase can access
             # storage before the incoming pointer, even inside a masked load.
             V.graph.inputs_with_negative_as_strided_offset.add(storage_data.get_name())
+    target_dtype = new_dtype or old_layout.dtype
+    if (orig_is_conj or orig_is_neg) and target_dtype != old_layout.dtype:
+        raise AssertionError(
+            f"as_strided cannot reinterpret tensor with lazy conj/neg bits "
+            f"from {old_layout.dtype} to {target_dtype}"
+        )
     new_layout = ir.FixedLayout(
-        new_device if new_device else old_layout.device,
-        new_dtype if new_dtype else old_layout.dtype,
+        new_device or old_layout.device,
+        target_dtype,
         [sympy.expand(s) for s in size],
         [sympy.expand(s) for s in stride],
         sympy.expand(storage_offset),
+        is_conj=orig_is_conj,
+        is_neg=orig_is_neg,
     )
     # aten.as_strided offsets are storage-relative, but a realized buffer holds only
     # what was allocated for it: whatever else the original tensor aliased is simply

@@ -55,6 +55,7 @@ from torch.fx.experimental.symbolic_shapes import (
     resolve_unbacked_bindings,
     RuntimeAssert,
     ShapeEnv,
+    statically_known_true,
     SympyBoolean,
     SymTypes,
 )
@@ -62,6 +63,7 @@ from torch.fx.node import Node
 from torch.fx.passes.reinplace import _is_view_op
 from torch.utils._mode_utils import no_dispatch
 from torch.utils._ordered_set import OrderedSet
+from torch.utils._pytree import arg_tree_leaves
 from torch.utils._sympy.numbers import int_oo
 from torch.utils._typing_utils import not_none
 
@@ -231,6 +233,69 @@ def get_user_visible_output_strides(g: Graph) -> dict[Node, tuple[int, ...]]:
 
 def _is_cpu_strided_tensor_pinned(t: torch.Tensor) -> bool:
     return t.device.type == "cpu" and t.layout == torch.strided and t.is_pinned()
+
+
+_AS_STRIDED_OPS = (
+    torch.ops.aten.as_strided.default,
+    torch.ops.aten.as_strided_copy.default,
+    torch.ops.aten.as_strided_scatter.default,
+)
+
+_NEG_VIEW_FALLBACK_USERS = (
+    *_AS_STRIDED_OPS,
+    torch.ops.aten.resolve_neg.default,
+    torch.ops.aten.set_.source_Tensor,
+    torch.ops.aten.set_.source_Storage,
+    torch.ops.aten.set_.source_Storage_storage_offset,
+)
+
+
+def _as_strided_on_offset_extern(node: Node, args: Any) -> bool:
+    """Return True if an as_strided op targets a FallbackKernel/MultiOutput
+    whose runtime tensor may already carry a nonzero storage_offset (which
+    reinterpret_tensor would add to rather than replace).
+    """
+    if node.target not in _AS_STRIDED_OPS or not node.args or not args:
+        return False
+    cur = args[0]
+    while isinstance(cur, (ir.MutableBox, ir.BaseView)):
+        cur = cur.data
+    if not isinstance(cur, (ir.FallbackKernel, ir.MultiOutput)):
+        return False
+    fx_src = node.args[0]
+    if not isinstance(fx_src, Node):
+        return False
+    src_val = fx_src.meta.get("val")
+    if not isinstance(src_val, torch.Tensor):
+        return False
+    return not statically_known_true(src_val.storage_offset() == 0)
+
+
+def _neg_view_needs_fallback(node: Node) -> bool:
+    """Return True if an in-graph aten._neg_view's lazy bit or storage offset
+    can be observed (escapes output, feeds a HOP/custom/mutable/storage op).
+    """
+    if node.target is not torch.ops.aten._neg_view.default:
+        return False
+    worklist = [node]
+    seen = OrderedSet([node])
+    while worklist:
+        cur = worklist.pop()
+        for user in cur.users:
+            if user.op == "output":
+                return True
+            target = user.target
+            if (
+                not isinstance(target, torch._ops.OpOverload)
+                or not torch._library.utils.is_builtin(target)
+                or target in _NEG_VIEW_FALLBACK_USERS
+                or target._schema.is_mutable
+            ):
+                return True
+            if _is_view_op(target) and user not in seen:
+                seen.add(user)
+                worklist.append(user)
+    return False
 
 
 def extend_user_visible_output_strides(
@@ -1154,7 +1219,11 @@ class GraphLowering(torch.fx.Interpreter):
             return ir.ConstantBuffer(
                 name=buffer_name,
                 layout=ir.FixedLayout(
-                    data.device, data.dtype, *V.graph.static_sizes_strides(data)
+                    data.device,
+                    data.dtype,
+                    *V.graph.static_sizes_strides(data),
+                    is_conj=data.is_conj(),
+                    is_neg=data.is_neg(),
                 ),
             )
 
@@ -1349,6 +1418,8 @@ class GraphLowering(torch.fx.Interpreter):
                     data.dtype,
                     *self.static_sizes_strides(data),
                     is_pinned=_is_cpu_strided_tensor_pinned(data),
+                    is_conj=data.is_conj(),
+                    is_neg=data.is_neg(),
                 ),
             )
         )
@@ -1464,7 +1535,14 @@ class GraphLowering(torch.fx.Interpreter):
             tensor = TensorBox.create(
                 DonatedBuffer(
                     name=target,
-                    layout=FixedLayout(example.device, example.dtype, sizes, strides),
+                    layout=FixedLayout(
+                        example.device,
+                        example.dtype,
+                        sizes,
+                        strides,
+                        is_conj=example.is_conj(),
+                        is_neg=example.is_neg(),
+                    ),
                 )
             )
         else:
@@ -1472,7 +1550,14 @@ class GraphLowering(torch.fx.Interpreter):
             tensor = TensorBox.create(
                 InputBuffer(
                     name=target,
-                    layout=FixedLayout(example.device, example.dtype, sizes, strides),
+                    layout=FixedLayout(
+                        example.device,
+                        example.dtype,
+                        sizes,
+                        strides,
+                        is_conj=example.is_conj(),
+                        is_neg=example.is_neg(),
+                    ),
                 )
             )
 
@@ -2142,6 +2227,12 @@ class GraphLowering(torch.fx.Interpreter):
                 and torch._library.utils.is_builtin(n.target)
                 and (
                     fallback_node_due_to_unsupported_type(n)
+                    or any(
+                        isinstance(arg, ir.IRNode) and any(ir._get_layout_conj_neg(arg))
+                        for arg in arg_tree_leaves(*args, **kwargs)  # type: ignore[possibly-undefined]
+                    )
+                    or _neg_view_needs_fallback(n)
+                    or _as_strided_on_offset_extern(n, args)  # type: ignore[possibly-undefined]
                     or CompilerBisector.disable_subsystem(
                         "inductor", "lowerings", lambda: repr(n)
                     )
