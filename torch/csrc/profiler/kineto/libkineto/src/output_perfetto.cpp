@@ -1,0 +1,2388 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * All rights reserved.
+ *
+ * This source code is licensed under the BSD-style license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+// PerfettoTraceLogger: writes `.pftrace` files in Perfetto's native
+// protobuf trace format via protozero.
+//
+// Pipeline:
+//   handle*() calls
+//       → `WriterState` (`protozero::HeapBuffered<Trace>` batch per instance)
+//       → `drainToFile()` (raw or zstd-framed `TracePacket` batches)
+//
+// Per-sequence state (interning tables, the once-per-sequence
+// SEQ_INCREMENTAL_STATE_CLEARED / process-descriptor /
+// trace_packet_defaults emission gates) lives on `WriterState`'s
+// `KinetoIncrementalState`.
+
+#include "output_perfetto.h"
+
+#ifdef KINETO_PERFETTO_AMALGAMATED
+// Amalgamated Perfetto SDK + pre-generated Kineto TrackEvent extension headers.
+#include <perfetto.h>
+#include "kineto_track_event.descriptor.h"
+#include "kineto_track_event.pbzero.h"
+#else
+// FileDescriptorSet for the kineto TrackEvent extension. Embedded in
+// the trace as an `extension_descriptor` packet so consumers can
+// reflectively parse our extension fields.
+#include "protos/kineto_track_event.descriptor.h"
+
+#include <perfetto/protozero/scattered_heap_buffer.h>
+
+// pbzero bindings for the perfetto trace protos we emit.
+#include <protos/perfetto/common/builtin_clock.pbzero.h>
+#include <protos/perfetto/common/system_info.pbzero.h>
+#include <protos/perfetto/common/trace_attributes.pbzero.h>
+#include <protos/perfetto/trace/clock_snapshot.pbzero.h>
+#include <protos/perfetto/trace/extension_descriptor.pbzero.h>
+#include <protos/perfetto/trace/gpu/gpu_track_event.pbzero.h>
+#include <protos/perfetto/trace/interned_data/interned_data.pbzero.h>
+#include <protos/perfetto/trace/trace.pbzero.h>
+#include <protos/perfetto/trace/trace_packet.pbzero.h>
+#include <protos/perfetto/trace/trace_packet_defaults.pbzero.h>
+#include <protos/perfetto/trace/trace_uuid.pbzero.h>
+#include <protos/perfetto/trace/track_event/debug_annotation.pbzero.h>
+#include <protos/perfetto/trace/track_event/process_descriptor.pbzero.h>
+#include <protos/perfetto/trace/track_event/thread_descriptor.pbzero.h>
+#include <protos/perfetto/trace/track_event/track_descriptor.pbzero.h>
+#include <protos/perfetto/trace/track_event/track_dimension.pbzero.h>
+#include <protos/perfetto/trace/track_event/track_event.pbzero.h>
+
+// Must come after the upstream pbzero headers: the generated
+// `KinetoTrackEvent` extends `perfetto::protos::pbzero::TrackEvent`
+// (see https://perfetto.dev/docs/instrumentation/extensions), which
+// `track_event.pbzero.h` defines.
+#include "protos/kineto_track_event.pbzero.h"
+#endif
+
+#include "Config.h"
+#include "EnvMetadata.h"
+#include "MetadataFieldCatalog.h"
+#include "ThreadUtil.h"
+#include "TypedMetadataJson.h"
+
+#include <fcntl.h>
+#if defined(_WIN32)
+#ifndef NOGDI
+#define NOGDI
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <io.h>
+#include <sys/stat.h>
+#include <windows.h>
+#else
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
+#if defined(__unix__) || defined(__APPLE__)
+#include <sys/utsname.h>
+#endif
+#include <unistd.h>
+#endif
+
+// Must come after <windows.h> (via wingdi.h) and <perfetto.h> — both can
+// define LOG/ERROR macros that Kineto's Logger.h #undefs before defining its
+// own logging macros.
+#include "Logger.h"
+
+#include <fmt/format.h>
+#include <nlohmann/json.hpp>
+
+#if __has_include(<zstd.h>) && !defined(KINETO_DISABLE_ZSTD)
+#define KINETO_HAS_PERFETTO_ZSTD 1
+#include <zstd.h>
+#else
+#define KINETO_HAS_PERFETTO_ZSTD 0
+#endif
+
+#include <cerrno>
+#include <climits>
+#include <cstring>
+#include <ctime>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cctype>
+#include <charconv>
+#include <chrono>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <memory>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace KINETO_NAMESPACE {
+
+// @lint-ignore CLANGTIDY facebook-hte-ShadowingClass
+struct KinetoIncrementalState {
+  // True until the first TrackEvent on this sequence has been
+  // emitted with SEQ_INCREMENTAL_STATE_CLEARED + trace_packet_defaults.
+  bool firstPacket = true;
+  // True after the process descriptor (and the typed-extension
+  // FileDescriptorSet packet) have been emitted on this sequence.
+  bool processDescriptorEmitted = false;
+  // True after trace_packet_defaults have been written; subsequent
+  // packets can omit timestamp_clock_id and the default track_uuid.
+  bool defaultsEmitted = false;
+  uint64_t defaultTrackUuid = 0;
+
+  // String interning. The iid namespace is per-sequence; counters
+  // start at 1 because Perfetto reserves 0 as "unset".
+  std::unordered_map<std::string, uint64_t> internedEventNames;
+  std::unordered_map<std::string, uint64_t> internedCategories;
+  std::unordered_map<std::string, uint64_t> internedDebugAnnotationNames;
+  std::unordered_map<std::string, uint64_t> internedDebugAnnotationStringValues;
+  uint64_t nextEventNameIid = 1;
+  uint64_t nextCategoryIid = 1;
+  uint64_t nextDebugAnnotationNameIid = 1;
+  uint64_t nextDebugAnnotationStringValueIid = 1;
+
+  // Per-sequence tracking of which track descriptor UUIDs have been
+  // emitted on this sequence. The process-wide caches on
+  // `PerfettoTraceLogger` only allocate the UUID; the actual
+  // `TrackDescriptor` packet is gated by this set so a session that
+  // attaches mid-trace still gets every descriptor it references.
+  std::unordered_set<uint64_t> emittedTrackDescriptors;
+};
+
+struct PerfettoTraceLogger::WriterState {
+  protozero::HeapBuffered<perfetto::protos::pbzero::Trace> batch;
+  size_t bufferedPackets{0};
+  uint32_t sequenceId{0};
+  uint32_t machineId{0};
+  uint64_t realtimeSampleNs{0};
+  bool firstProducerPacket{true};
+  bool traceUuidEmitted{false};
+  KinetoIncrementalState state;
+
+  perfetto::protos::pbzero::TracePacket* newProducerPacket() {
+    auto* packet = batch->add_packet();
+    packet->set_trusted_packet_sequence_id(sequenceId);
+    if (machineId != 0) {
+      packet->set_machine_id(machineId);
+    }
+    if (firstProducerPacket) {
+      packet->set_first_packet_on_sequence(true);
+      firstProducerPacket = false;
+    }
+    ++bufferedPackets;
+    return packet;
+  }
+};
+
+struct PerfettoTraceLogger::TraceContext {
+  WriterState* writer;
+  [[nodiscard]] KinetoIncrementalState* GetIncrementalState() const {
+    return &writer->state;
+  }
+  [[nodiscard]] perfetto::protos::pbzero::TracePacket* NewTracePacket() const {
+    return writer->newProducerPacket();
+  }
+};
+
+template <typename Fn>
+void PerfettoTraceLogger::trace(const Fn& fn) const {
+  if (writer_ != nullptr && outputFd_ >= 0 && !outputWriteFailed_) {
+    fn(TraceContext{writer_.get()});
+  }
+}
+
+namespace {
+
+constexpr uint32_t kServicePacketSequenceId = 1;
+
+// 64-bit FNV-1a hash matching perfetto::base::FnvHasher (so track UUIDs and
+// machine ids stay identical without depending on perfetto/ext/base).
+uint64_t fnv1a64(std::string_view input) {
+  constexpr uint64_t kFnvOffsetBasis = 0xcbf29ce484222325ULL;
+  constexpr uint64_t kFnvPrime = 0x100000001b3ULL;
+  uint64_t hash = kFnvOffsetBasis;
+  for (unsigned char c : input) {
+    hash ^= static_cast<uint64_t>(c);
+    hash *= kFnvPrime;
+  }
+  return hash;
+}
+// Sequence IDs only need to be unique within a single `.pftrace` file: raw
+// concatenation of traces from multiple processes/ranks is not supported
+// (multi-rank traces are loaded as separate files or archive entries, where
+// Trace Processor creates an independent packet reader per trace).
+// @lint-ignore CLANGTIDY facebook-avoid-non-const-global-variables
+std::atomic<uint64_t> nextProducerSequenceCounter{0};
+
+uint32_t allocateProducerSequenceId() {
+  const uint64_t n =
+      nextProducerSequenceCounter.fetch_add(1, std::memory_order_relaxed);
+  return 2U + static_cast<uint32_t>(n % 0x7ffffffdULL);
+}
+
+// Kineto timestamps are nanoseconds from system_clock (CLOCK_REALTIME).
+constexpr uint32_t kClockId = perfetto::protos::pbzero::BUILTIN_CLOCK_REALTIME;
+
+void setExplicitChildOrdering(
+    perfetto::protos::pbzero::TrackDescriptor* descriptor) {
+  descriptor->set_child_ordering(
+      perfetto::protos::pbzero::TrackDescriptor::EXPLICIT);
+}
+
+void setRankDimension(
+    perfetto::protos::pbzero::TrackDescriptor* descriptor,
+    int64_t rank) {
+  auto* dim = descriptor->add_dimensions();
+  dim->set_name("rank");
+  dim->set_int_value(rank);
+}
+
+// Clamp a signed int64 to `uint64_t` after pinning negatives to 0.
+constexpr uint64_t toU64Clamped(int64_t v) {
+  return v < 0 ? 0 : static_cast<uint64_t>(v);
+}
+
+constexpr uint64_t kNoCorrelationId = 0;
+
+using DebugAnnotation = perfetto::protos::pbzero::DebugAnnotation;
+
+struct InternedItem {
+  uint64_t iid;
+  bool isNew;
+};
+
+InternedItem intern(
+    std::unordered_map<std::string, uint64_t>& map,
+    uint64_t& nextIid,
+    const std::string& key) {
+  auto [it, isNew] = map.try_emplace(key, nextIid);
+  if (isNew) {
+    ++nextIid;
+  }
+  return {it->second, isNew};
+}
+
+InternedItem internEventName(
+    KinetoIncrementalState& state,
+    const std::string& name) {
+  return intern(state.internedEventNames, state.nextEventNameIid, name);
+}
+InternedItem internCategory(
+    KinetoIncrementalState& state,
+    const std::string& name) {
+  return intern(state.internedCategories, state.nextCategoryIid, name);
+}
+
+void writeInternedEventName(
+    perfetto::protos::pbzero::InternedData& interned,
+    uint64_t iid,
+    const std::string& name) {
+  auto* en = interned.add_event_names();
+  en->set_iid(iid);
+  en->set_name(name);
+}
+
+void writeInternedCategory(
+    perfetto::protos::pbzero::InternedData& interned,
+    uint64_t iid,
+    const std::string& name) {
+  auto* ec = interned.add_event_categories();
+  ec->set_iid(iid);
+  ec->set_name(name);
+}
+
+void writeInternedDebugAnnotationName(
+    perfetto::protos::pbzero::InternedData& interned,
+    uint64_t iid,
+    const std::string& name) {
+  auto* dn = interned.add_debug_annotation_names();
+  dn->set_iid(iid);
+  dn->set_name(name);
+}
+
+void writeInternedDebugAnnotationStringValue(
+    perfetto::protos::pbzero::InternedData& interned,
+    uint64_t iid,
+    const std::string& value) {
+  auto* sv = interned.add_debug_annotation_string_values();
+  sv->set_iid(iid);
+  sv->set_str(value);
+}
+
+// Emit one dynamically-interned `InternedComputeArgName` (the fallback
+// bucket for metadata keys without a stable `ComputeArgIid`). Routed
+// through the `GpuInternedData::add_compute_arg_names()` extension setter,
+// same as the static names in `emitGpuStaticInternedData`.
+
+#if defined(_WIN32)
+int openOutputFd(const char* path) {
+  return ::_open(
+      path, _O_WRONLY | _O_CREAT | _O_TRUNC | _O_BINARY, _S_IREAD | _S_IWRITE);
+}
+int closeOutputFd(int fd) {
+  return ::_close(fd);
+}
+#else
+int openOutputFd(const char* path) {
+  return ::open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+}
+int closeOutputFd(int fd) {
+  return ::close(fd);
+}
+#endif
+
+// Write the whole [data, size) region to fd, retrying short writes and EINTR.
+// Returns false if the region could not be fully written.
+bool writeAll(int fd, const char* data, size_t size) {
+  if (data == nullptr || size == 0) {
+    return true;
+  }
+  size_t offset = 0;
+  while (offset < size) {
+#if defined(_WIN32)
+    const size_t chunk = std::min<size_t>(
+        size - offset, static_cast<size_t>(std::numeric_limits<int>::max()));
+    const int written =
+        ::_write(fd, data + offset, static_cast<unsigned int>(chunk));
+#else
+    ssize_t written = ::write(fd, data + offset, size - offset);
+#endif
+    if (written < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      LOG(ERROR) << "PerfettoTraceLogger: failed writing trace to fd: "
+                 // @lint-ignore CLANGTIDY facebook-hte-BadCall-strerror
+                 << std::strerror(errno);
+      return false;
+    }
+    if (written == 0) {
+      // A 0-byte write on a non-zero request would spin forever; bail.
+      LOG(ERROR) << "PerfettoTraceLogger: write returned 0, aborting drain";
+      return false;
+    }
+    offset += static_cast<size_t>(written);
+  }
+  return true;
+}
+
+// Sequence-flag helper. The first packet emitted on a sequence sets
+// SEQ_INCREMENTAL_STATE_CLEARED so the consumer drops any prior interning
+// state; every packet (first or not) sets SEQ_NEEDS_INCREMENTAL_STATE
+// since we lean on interning throughout. Mutates state.firstPacket.
+template <typename PacketHandle>
+void setSequenceFlags(PacketHandle& packet, KinetoIncrementalState& state) {
+  if (state.firstPacket) {
+    packet->set_sequence_flags(
+        perfetto::protos::pbzero::TracePacket::SEQ_INCREMENTAL_STATE_CLEARED |
+        perfetto::protos::pbzero::TracePacket::SEQ_NEEDS_INCREMENTAL_STATE);
+    state.firstPacket = false;
+  } else {
+    packet->set_sequence_flags(
+        perfetto::protos::pbzero::TracePacket::SEQ_NEEDS_INCREMENTAL_STATE);
+  }
+}
+
+using ScalarType = ::kineto::protos::pbzero::ScalarType;
+
+struct DtypeNames {
+  std::string_view scalarType;
+  std::string_view typeMeta;
+  ScalarType value;
+};
+
+// PyTorch emits both stable ScalarType names and compiler-generated TypeMeta
+// names. Keep the string compatibility layer local to the writer, but map it
+// to named proto values so raw integer assignments cannot silently drift from
+// the schema contract.
+const std::unordered_map<std::string, ScalarType> kDtypeMap = [] {
+  constexpr DtypeNames kDtypes[] = {
+      {"Byte", "unsigned char", ScalarType::SCALAR_TYPE_BYTE},
+      {"Char", "signed char", ScalarType::SCALAR_TYPE_CHAR},
+      {"Short", "short", ScalarType::SCALAR_TYPE_SHORT},
+      {"Int", "int", ScalarType::SCALAR_TYPE_INT},
+      {"Long", "long", ScalarType::SCALAR_TYPE_LONG},
+      {"Half", "c10::Half", ScalarType::SCALAR_TYPE_HALF},
+      {"Float", "float", ScalarType::SCALAR_TYPE_FLOAT},
+      {"Double", "double", ScalarType::SCALAR_TYPE_DOUBLE},
+      {"ComplexHalf",
+       "c10::complex<Half>",
+       ScalarType::SCALAR_TYPE_COMPLEX_HALF},
+      {"ComplexFloat",
+       "c10::complex<float>",
+       ScalarType::SCALAR_TYPE_COMPLEX_FLOAT},
+      {"ComplexDouble",
+       "c10::complex<double>",
+       ScalarType::SCALAR_TYPE_COMPLEX_DOUBLE},
+      {"Bool", "bool", ScalarType::SCALAR_TYPE_BOOL},
+      {"QInt8", "c10::qint8", ScalarType::SCALAR_TYPE_QINT8},
+      {"QUInt8", "c10::quint8", ScalarType::SCALAR_TYPE_QUINT8},
+      {"QInt32", "c10::qint32", ScalarType::SCALAR_TYPE_QINT32},
+      {"BFloat16", "c10::BFloat16", ScalarType::SCALAR_TYPE_BFLOAT16},
+      {"QUInt4x2", "c10::quint4x2", ScalarType::SCALAR_TYPE_QUINT4X2},
+      {"QUInt2x4", "c10::quint2x4", ScalarType::SCALAR_TYPE_QUINT2X4},
+      {"Bits1x8", "c10::bits1x8", ScalarType::SCALAR_TYPE_BITS1X8},
+      {"Bits2x4", "c10::bits2x4", ScalarType::SCALAR_TYPE_BITS2X4},
+      {"Bits4x2", "c10::bits4x2", ScalarType::SCALAR_TYPE_BITS4X2},
+      {"Bits8", "c10::bits8", ScalarType::SCALAR_TYPE_BITS8},
+      {"Bits16", "c10::bits16", ScalarType::SCALAR_TYPE_BITS16},
+      {"Float8_e5m2", "c10::Float8_e5m2", ScalarType::SCALAR_TYPE_FLOAT8_E5M2},
+      {"Float8_e4m3fn",
+       "c10::Float8_e4m3fn",
+       ScalarType::SCALAR_TYPE_FLOAT8_E4M3FN},
+      {"Float8_e5m2fnuz",
+       "c10::Float8_e5m2fnuz",
+       ScalarType::SCALAR_TYPE_FLOAT8_E5M2FNUZ},
+      {"Float8_e4m3fnuz",
+       "c10::Float8_e4m3fnuz",
+       ScalarType::SCALAR_TYPE_FLOAT8_E4M3FNUZ},
+      {"UInt16", "unsigned short", ScalarType::SCALAR_TYPE_UINT16},
+      {"UInt32", "unsigned int", ScalarType::SCALAR_TYPE_UINT32},
+      {"UInt64", "unsigned long", ScalarType::SCALAR_TYPE_UINT64},
+      {"UInt1", "c10::dummy_uint1_7_t<1>", ScalarType::SCALAR_TYPE_UINT1},
+      {"UInt2", "c10::dummy_uint1_7_t<2>", ScalarType::SCALAR_TYPE_UINT2},
+      {"UInt3", "c10::dummy_uint1_7_t<3>", ScalarType::SCALAR_TYPE_UINT3},
+      {"UInt4", "c10::dummy_uint1_7_t<4>", ScalarType::SCALAR_TYPE_UINT4},
+      {"UInt5", "c10::dummy_uint1_7_t<5>", ScalarType::SCALAR_TYPE_UINT5},
+      {"UInt6", "c10::dummy_uint1_7_t<6>", ScalarType::SCALAR_TYPE_UINT6},
+      {"UInt7", "c10::dummy_uint1_7_t<7>", ScalarType::SCALAR_TYPE_UINT7},
+      {"Int1", "c10::dummy_int1_7_t<1>", ScalarType::SCALAR_TYPE_INT1},
+      {"Int2", "c10::dummy_int1_7_t<2>", ScalarType::SCALAR_TYPE_INT2},
+      {"Int3", "c10::dummy_int1_7_t<3>", ScalarType::SCALAR_TYPE_INT3},
+      {"Int4", "c10::dummy_int1_7_t<4>", ScalarType::SCALAR_TYPE_INT4},
+      {"Int5", "c10::dummy_int1_7_t<5>", ScalarType::SCALAR_TYPE_INT5},
+      {"Int6", "c10::dummy_int1_7_t<6>", ScalarType::SCALAR_TYPE_INT6},
+      {"Int7", "c10::dummy_int1_7_t<7>", ScalarType::SCALAR_TYPE_INT7},
+      {"Float8_e8m0fnu",
+       "c10::Float8_e8m0fnu",
+       ScalarType::SCALAR_TYPE_FLOAT8_E8M0FNU},
+      {"Float4_e2m1fn_x2",
+       "c10::Float4_e2m1fn_x2",
+       ScalarType::SCALAR_TYPE_FLOAT4_E2M1FN_X2},
+      {"BComplex32",
+       "c10::complex<BFloat16>",
+       ScalarType::SCALAR_TYPE_BCOMPLEX32},
+  };
+  constexpr std::pair<std::string_view, ScalarType> kTypeMetaAliases[] = {
+      {"c10::complex<c10::Half>", ScalarType::SCALAR_TYPE_COMPLEX_HALF},
+      {"c10::complex<c10::BFloat16>", ScalarType::SCALAR_TYPE_BCOMPLEX32},
+      // GCC spells several fundamental aliases differently from Clang.
+      {"short int", ScalarType::SCALAR_TYPE_SHORT},
+      {"long int", ScalarType::SCALAR_TYPE_LONG},
+      {"short unsigned int", ScalarType::SCALAR_TYPE_UINT16},
+      {"long unsigned int", ScalarType::SCALAR_TYPE_UINT64},
+  };
+
+  std::unordered_map<std::string, ScalarType> result;
+  result.reserve((std::size(kDtypes) * 3) + std::size(kTypeMetaAliases));
+  for (const auto& [scalarType, typeMeta, value] : kDtypes) {
+    result.emplace(scalarType, value);
+    std::string lowercase{scalarType};
+    std::ranges::transform(lowercase, lowercase.begin(), [](unsigned char c) {
+      return static_cast<char>(std::tolower(c));
+    });
+    result.emplace(std::move(lowercase), value);
+    result.emplace(typeMeta, value);
+  }
+  for (const auto& [name, value] : kTypeMetaAliases) {
+    result.emplace(name, value);
+  }
+  return result;
+}();
+
+// Append a tensor's (already typed) dims or strides to a packed-varint
+// payload. `PackedVarInt` is non-copyable/movable, so the caller owns it and
+// passes it by reference.
+void appendInts(
+    protozero::PackedVarInt& packed,
+    const std::vector<int64_t>& values) {
+  for (int64_t v : values) {
+    packed.Append(static_cast<uint64_t>(v));
+  }
+}
+
+// Try to parse `s` as a stringified int list (e.g. "[2, 2]", "[10, 8192]",
+// "[]"). Returns true and fills `out` on success; returns false for
+// non-int-list strings ("[True, False]", "mean", "[1, 2.5]").
+bool tryParseIntList(const std::string& s, std::vector<int64_t>& out) {
+  if (s.size() < 2 || s.front() != '[' || s.back() != ']') {
+    return false;
+  }
+  auto parsed = nlohmann::json::parse(s, nullptr, /*allow_exceptions=*/false);
+  if (!parsed.is_array()) {
+    return false;
+  }
+  out.clear();
+  out.reserve(parsed.size());
+  for (const auto& v : parsed) {
+    if (!v.is_number_integer()) {
+      return false;
+    }
+    out.push_back(v.get<int64_t>());
+  }
+  return true;
+}
+
+// Write a ScalarValue message for a JSON value. Empty strings are skipped:
+// PyTorch uses "" as a placeholder for tensor-positioned scalar slots, and
+// emitting them as zero-length string fields wastes ~2 bytes apiece.
+//
+// PyTorch's ivalueListToStr stringifies every concrete input — even pure
+// numbers, booleans, and int lists get rendered as JSON strings ("1",
+// "-100", "True", "[2, 2]"). Sniff the string content here to recover the
+// original type and route it to the typed oneof variant (sint64 / double /
+// bool / IntList). Falls back to string for anything that doesn't parse
+// cleanly (layer names, reduction modes, bool lists, mixed lists).
+void writeScalarValue(
+    ::kineto::protos::pbzero::ScalarValue& msg,
+    const std::string& s) {
+  if (s.empty()) {
+    return;
+  }
+  if (s == "True" || s == "true") {
+    msg.set_bool_value(true);
+    return;
+  }
+  if (s == "False" || s == "false") {
+    msg.set_bool_value(false);
+    return;
+  }
+  // Try int first so "1" routes to int_value rather than double_value.
+  // `from_chars` requires the whole string to be consumed (`ptr` reaches
+  // the end) so partial matches like "1abc" fall through to double / list.
+  const char* first = s.c_str();
+  const char* last = s.c_str() + s.size();
+  int64_t iv = 0;
+  if (auto r = std::from_chars(first, last, iv);
+      r.ec == std::errc{} && r.ptr == last) {
+    msg.set_int_value(iv);
+    return;
+  }
+  // Use std::strtod to be compatible with older platforms that does not support
+  // std::from_chars(..., double &)
+  errno = 0;
+  char* end = nullptr;
+  double dv = std::strtod(first, &end);
+  if (errno != ERANGE && end == last) {
+    msg.set_double_value(dv);
+    return;
+  }
+  // Stringified int lists like "[2, 2]" → packed int64 IntList submessage.
+  // (See IntList in kineto_track_event.proto for why int64 not sint64.)
+  std::vector<int64_t> intList;
+  if (tryParseIntList(s, intList)) {
+    auto* il = msg.set_int_list_value();
+    protozero::PackedVarInt packed;
+    for (int64_t v : intList) {
+      packed.Append(static_cast<uint64_t>(v));
+    }
+    il->set_values(packed);
+    return;
+  }
+  msg.set_string_value(s);
+}
+
+// Walk a JSON value and intern any strings that will be emitted as
+// DebugAnnotation.name_iid (annotation keys) or
+// DebugAnnotation.string_value_iid (string values).
+// A TrackEventMetadataVisitor supplies only scalars and flat vectors.
+//
+// For each newly assigned iid, an entry is appended to the corresponding
+// `new*` vector so the caller can write them into InternedData before the
+// TrackEvent. Existing strings already in the maps don't get re-emitted.
+//
+// Mirror of the type dispatch in populateDebugAnnotation — keep them in sync.
+void scanDebugAnnotationForInterning(
+    const std::string& key,
+    const nlohmann::json& value,
+    KinetoIncrementalState& state,
+    std::vector<std::pair<std::string, uint64_t>>& newNames,
+    std::vector<std::pair<std::string, uint64_t>>& newStrVals) {
+  if (!key.empty()) {
+    auto [it, inserted] = state.internedDebugAnnotationNames.try_emplace(
+        key, state.nextDebugAnnotationNameIid);
+    if (inserted) {
+      ++state.nextDebugAnnotationNameIid;
+      newNames.emplace_back(key, it->second);
+    }
+  }
+  if (value.is_string()) {
+    const std::string& s = value.get_ref<const std::string&>();
+    auto [it, inserted] = state.internedDebugAnnotationStringValues.try_emplace(
+        s, state.nextDebugAnnotationStringValueIid);
+    if (inserted) {
+      ++state.nextDebugAnnotationStringValueIid;
+      newStrVals.emplace_back(s, it->second);
+    }
+  } else if (value.is_array()) {
+    for (const auto& elem : value) {
+      scanDebugAnnotationForInterning("", elem, state, newNames, newStrVals);
+    }
+  }
+}
+
+// Populate a DebugAnnotation using interned ids for both the key (name_iid)
+// and string values (string_value_iid). The maps must already contain every
+// string that scanDebugAnnotationForInterning would produce — call it first
+// during the same handleActivity invocation.
+void populateDebugAnnotation(
+    DebugAnnotation& annotation,
+    const std::string& key,
+    const nlohmann::json& value,
+    const KinetoIncrementalState& state) {
+  if (!key.empty()) {
+    annotation.set_name_iid(state.internedDebugAnnotationNames.at(key));
+  }
+  if (value.is_boolean()) {
+    annotation.set_bool_value(value.get<bool>());
+    // nlohmann's is_number_integer() also matches unsigned values, so check
+    // unsigned first.
+  } else if (value.is_number_unsigned()) {
+    annotation.set_uint_value(value.get<uint64_t>());
+  } else if (value.is_number_integer()) {
+    annotation.set_int_value(value.get<int64_t>());
+  } else if (value.is_number_float()) {
+    annotation.set_double_value(value.get<double>());
+  } else if (value.is_string()) {
+    annotation.set_string_value_iid(
+        state.internedDebugAnnotationStringValues.at(
+            value.get_ref<const std::string&>()));
+  } else if (value.is_array()) {
+    for (const auto& elem : value) {
+      populateDebugAnnotation(*annotation.add_array_values(), "", elem, state);
+    }
+  }
+}
+
+// Typed CPU-op fields extracted from Kineto's metadata. Anything that
+// stays in `remaining` after extraction falls through to debug_annotations.
+struct KinetoMetadata {
+  std::optional<int64_t> evIdx;
+  std::optional<int64_t> sequenceNumber;
+  std::optional<int64_t> fwdThreadId;
+  std::optional<int64_t> recordFunctionId;
+  // CUPTI callback id for CUDA_RUNTIME / CUDA_DRIVER activities.
+  // Promoted to the typed `KinetoActivity.cbid` field; the companion
+  // `correlation` annotation is dropped entirely because
+  // `KinetoActivity.correlation_id` already carries the same value.
+  std::optional<int64_t> cbid;
+  // Per-argument tensor shapes. Each entry is a flat tensor shape or, for a
+  // TensorList argument, a list of per-tensor shapes. `emitInput` dispatches
+  // on the variant.
+  InputShapes inputDims;
+  InputShapes inputStrides;
+  std::vector<std::string> inputDtypes;
+  // Concrete scalar inputs, PyTorch-stringified per slot ("" = tensor slot).
+  // `writeScalarValue` sniffs each string back to its typed ScalarValue.
+  std::vector<std::string> concreteInputs;
+  nlohmann::json remaining;
+};
+
+// Write one TensorInput submessage on the KinetoActivity extension.
+// Always emits a TensorInput at the caller's index `i`, even if the
+// position is empty (no dims / strides / dtype / scalar). The 2-byte
+// zero-length submessage cost is the price for preserving positional
+// information in the typed extension — without it, a CPU op like
+// `aten::foo(t0, scalar, t1)` would lose the gap and round-trip as
+// `aten::foo(t0, t1, scalar)`.
+void emitInput(
+    ::kineto::protos::pbzero::KinetoActivity& kineto,
+    size_t i,
+    const InputShapes& inputDims,
+    const InputShapes& inputStrides,
+    const std::vector<std::string>& inputDtypes,
+    const std::vector<std::string>& concreteInputs) {
+  using Arg = InputShapes::value_type; // variant: flat tensor or TensorList
+  auto argAt = [](const InputShapes& s, size_t idx) -> const Arg* {
+    return idx < s.size() ? &s[idx] : nullptr;
+  };
+  auto asList = [](const Arg* a) -> const TensorListShapes* {
+    return a != nullptr ? std::get_if<TensorListShapes>(a) : nullptr;
+  };
+  auto asFlat = [](const Arg* a) -> const std::vector<int64_t>* {
+    return a != nullptr ? std::get_if<std::vector<int64_t>>(a) : nullptr;
+  };
+  const Arg* dimsArg = argAt(inputDims, i);
+  const Arg* stridesArg = argAt(inputStrides, i);
+
+  std::optional<ScalarType> dtype;
+  std::string_view typeName;
+  if (i < inputDtypes.size()) {
+    auto dtypeIt = kDtypeMap.find(inputDtypes[i]);
+    if (dtypeIt != kDtypeMap.end()) {
+      dtype = dtypeIt->second;
+    } else {
+      typeName = inputDtypes[i];
+    }
+  }
+
+  // PyTorch uses "" as a placeholder for tensor positions in concreteInputs;
+  // treat those as absent.
+  const bool hasScalar =
+      i < concreteInputs.size() && !concreteInputs[i].empty();
+
+  auto* input = kineto.add_inputs();
+  // Marker for empty positional slots so consumers can distinguish
+  // "input was present with no fields set" from "input absent". Costs
+  // 2 bytes per TensorInput; the alternative is dropping positional
+  // alignment for inputs whose other fields are all unset.
+  input->set_present(true);
+
+  const TensorListShapes* dimsList = asList(dimsArg);
+  const TensorListShapes* stridesList = asList(stridesArg);
+  if (dimsList != nullptr || stridesList != nullptr) {
+    // TensorList input (e.g. aten::cat's first arg): one nested
+    // TensorInput per tensor in the list, preserving the per-tensor
+    // `Input Dims[i][j][k]` / `Input Strides[i][j][k]` shape that a flat
+    // dims/strides list cannot. The outer flat dims/strides stay empty.
+    auto* list = input->set_tensor_list();
+    const size_t n = std::max(
+        dimsList != nullptr ? dimsList->size() : size_t{0},
+        stridesList != nullptr ? stridesList->size() : size_t{0});
+    for (size_t j = 0; j < n; ++j) {
+      auto* tensor = list->add_tensors();
+      if (dimsList != nullptr && j < dimsList->size() &&
+          !(*dimsList)[j].empty()) {
+        protozero::PackedVarInt packed;
+        appendInts(packed, (*dimsList)[j]);
+        tensor->set_dims(packed);
+      }
+      if (stridesList != nullptr && j < stridesList->size() &&
+          !(*stridesList)[j].empty()) {
+        protozero::PackedVarInt packed;
+        appendInts(packed, (*stridesList)[j]);
+        tensor->set_strides(packed);
+      }
+    }
+  } else {
+    // Plain tensor input: flat dims / strides.
+    const std::vector<int64_t>* dims = asFlat(dimsArg);
+    const std::vector<int64_t>* strides = asFlat(stridesArg);
+    if (dims != nullptr && !dims->empty()) {
+      protozero::PackedVarInt packed;
+      appendInts(packed, *dims);
+      input->set_dims(packed);
+    }
+    if (strides != nullptr && !strides->empty()) {
+      protozero::PackedVarInt packed;
+      appendInts(packed, *strides);
+      input->set_strides(packed);
+    }
+  }
+  if (dtype.has_value()) {
+    input->set_dtype(*dtype);
+  } else if (!typeName.empty()) {
+    input->set_type_name(typeName.data(), typeName.size());
+  }
+  if (hasScalar) {
+    writeScalarValue(*input->set_scalar_value(), concreteInputs[i]);
+  }
+}
+
+// Reads the metadata of a track event. Every field goes to `remaining`, the
+// debug-annotation fallback; a subclass takes or drops fields first.
+class TrackEventMetadataVisitor : public ITypedMetadataVisitor {
+ public:
+  using FieldFilter = std::function<bool(std::string_view)>;
+
+  TrackEventMetadataVisitor(
+      KinetoMetadata& info,
+      std::set<std::string>& jsonFallbackFields,
+      const FieldFilter* skipField = nullptr)
+      : info_(info),
+        jsonFallbackFields_(jsonFallbackFields),
+        skipField_(skipField) {}
+
+  [[nodiscard]] bool sawJsonFallbackField() const {
+    return sawJsonFallbackField_;
+  }
+
+ protected:
+  bool shouldSkip(std::string_view name) const {
+    return skipField_ != nullptr && *skipField_ && (*skipField_)(name);
+  }
+
+  void visitValue(const MetadataField<int64_t>& field, int64_t value) override {
+    if (shouldSkip(field.name)) {
+      return;
+    }
+    addRemaining(field.name, value);
+  }
+  void visitValue(const MetadataField<uint64_t>& field, uint64_t value)
+      override {
+    if (shouldSkip(field.name)) {
+      return;
+    }
+    addRemaining(field.name, value);
+  }
+  void visitValue(
+      const MetadataField<InputShapes>& field,
+      const InputShapes& value) override {
+    if (shouldSkip(field.name)) {
+      return;
+    }
+    std::string shapes;
+    internal::JsonTypedMetadataVisitor::appendArray(shapes, value);
+    addRemaining(field.name, shapes);
+    recordJsonFallbackField(field.name);
+  }
+  void visitValue(
+      const MetadataField<std::vector<std::string>>& field,
+      const std::vector<std::string>& value) override {
+    if (shouldSkip(field.name)) {
+      return;
+    }
+    addRemaining(field.name, value);
+  }
+  void visitValue(const MetadataField<double>& field, double value) override {
+    if (shouldSkip(field.name)) {
+      return;
+    }
+    addRemaining(field.name, value);
+  }
+  void visitValue(const MetadataField<bool>& field, bool value) override {
+    if (shouldSkip(field.name)) {
+      return;
+    }
+    addRemaining(field.name, value);
+  }
+  void visitValue(
+      const MetadataField<std::string>& field,
+      std::string_view value) override {
+    if (shouldSkip(field.name)) {
+      return;
+    }
+    addRemaining(field.name, std::string{value});
+  }
+  void visitValue(
+      const MetadataField<std::vector<int64_t>>& field,
+      const std::vector<int64_t>& value) override {
+    if (shouldSkip(field.name)) {
+      return;
+    }
+    addRemaining(field.name, value);
+  }
+  void visitValue(const MetadataField<RawJson>& field, const RawJson& value)
+      override {
+    if (shouldSkip(field.name)) {
+      return;
+    }
+    addRemaining(field.name, value.value);
+    recordJsonFallbackField(field.name);
+  }
+  void visitUnsupported(std::string_view name) override {
+    if (shouldSkip(name)) {
+      return;
+    }
+    recordJsonFallbackField(name);
+  }
+  // Track event metadata is flat; there are no nested dicts to flatten.
+  void beginDict(std::string_view /*name*/) override {}
+  void endDict() override {}
+
+  void recordJsonFallbackField(std::string_view name) {
+    if (jsonFallbackFields_.insert(std::string{name}).second) {
+      sawJsonFallbackField_ = true;
+    }
+  }
+
+  void addRemaining(std::string_view name, int64_t value) {
+    if (value >= 0) {
+      info_.remaining[std::string{name}] = static_cast<uint64_t>(value);
+    } else {
+      info_.remaining[std::string{name}] = value;
+    }
+  }
+  template <typename T>
+  void addRemaining(std::string_view name, const T& value) {
+    info_.remaining[std::string{name}] = value;
+  }
+
+  KinetoMetadata& info_;
+
+ private:
+  std::set<std::string>& jsonFallbackFields_;
+  const FieldFilter* skipField_ = nullptr;
+  bool sawJsonFallbackField_ = false;
+};
+
+// The PyTorch and CUPTI fields of a CPU op, a runtime or driver call, or a
+// CUPTI overhead record go to `KinetoActivity`.
+class CpuOpMetadataVisitor final : public TrackEventMetadataVisitor {
+ public:
+  using TrackEventMetadataVisitor::TrackEventMetadataVisitor;
+
+ protected:
+  void visitValue(const MetadataField<int64_t>& field, int64_t value) override {
+    if (field.name == GenericMetadataFields::kEvIdx.name) {
+      info_.evIdx = value;
+    } else if (field.name == GenericMetadataFields::kSequenceNumber.name) {
+      info_.sequenceNumber = value;
+    } else {
+      TrackEventMetadataVisitor::visitValue(field, value);
+    }
+  }
+
+  void visitValue(const MetadataField<uint64_t>& field, uint64_t value)
+      override {
+    if (field.name == GenericMetadataFields::kFwdThreadId.name) {
+      info_.fwdThreadId = static_cast<int64_t>(value);
+    } else if (field.name == GenericMetadataFields::kRecordFunctionId.name) {
+      info_.recordFunctionId = static_cast<int64_t>(value);
+    } else if (field.name == CudaMetadataFields::kCbid.name) {
+      info_.cbid = static_cast<int64_t>(value);
+    } else if (field.name == CudaMetadataFields::kCorrelation.name) {
+      // Dropped: duplicates KinetoActivity.correlation_id (set from the
+      // activity directly).
+    } else {
+      TrackEventMetadataVisitor::visitValue(field, value);
+    }
+  }
+
+  void visitValue(
+      const MetadataField<InputShapes>& field,
+      const InputShapes& value) override {
+    if (field.name == GenericMetadataFields::kInputDims.name) {
+      info_.inputDims = value;
+    } else if (field.name == GenericMetadataFields::kInputStrides.name) {
+      info_.inputStrides = value;
+    } else {
+      TrackEventMetadataVisitor::visitValue(field, value);
+    }
+  }
+
+  void visitValue(
+      const MetadataField<std::vector<std::string>>& field,
+      const std::vector<std::string>& value) override {
+    if (field.name == GenericMetadataFields::kInputType.name) {
+      info_.inputDtypes = value;
+    } else if (field.name == GenericMetadataFields::kConcreteInputs.name) {
+      info_.concreteInputs = value;
+    } else {
+      TrackEventMetadataVisitor::visitValue(field, value);
+    }
+  }
+
+  using TrackEventMetadataVisitor::visitValue;
+};
+
+// Build-time-baked `FileDescriptorSet` covering kineto_track_event.proto
+// (plus its `perfetto.protos.TrackEvent` stub dependency, via protoc
+// `--include_imports`).
+std::string_view kinetoExtensionDescriptorBytes() {
+  return {
+      reinterpret_cast<const char*>(
+          ::kineto::kKinetoTrackEventDescriptor.data()),
+      ::kineto::kKinetoTrackEventDescriptor.size()};
+}
+
+// User-visible process label used when no per-pid name has been
+// registered via handleDeviceInfo. Reads `/proc/self/comm` (kernel-set
+// process name, capped at TASK_COMM_LEN-1 = 15 chars). Falls back to
+// a generic label if the read fails.
+std::string getProcessName() {
+  std::ifstream comm("/proc/self/comm");
+  std::string name;
+  if (comm && std::getline(comm, name) && !name.empty()) {
+    return name;
+  }
+  return "Process";
+}
+
+// Extract `rank` and `world_size` from the `distributedInfo` trace-metadata
+// entry — a JSON blob PyTorch populates from `torch.distributed`. Returns false
+// when the entry is absent or unparsable.
+bool parseDistributedInfo(
+    const std::unordered_map<std::string, std::string>& metadata,
+    int64_t& rank,
+    int64_t& worldSize) {
+  auto it = metadata.find("distributedInfo");
+  if (it == metadata.end()) {
+    return false;
+  }
+  try {
+    auto json = nlohmann::json::parse(it->second);
+    // Tolerate a double-encoded value (a JSON string wrapping the object).
+    if (json.is_string()) {
+      json = nlohmann::json::parse(json.get<std::string>());
+    }
+    auto rankIt = json.find("rank");
+    auto wsIt = json.find("world_size");
+    if (!json.is_object() || rankIt == json.end() ||
+        !rankIt->is_number_integer() || wsIt == json.end() ||
+        !wsIt->is_number_integer()) {
+      return false;
+    }
+    rank = rankIt->get<int64_t>();
+    worldSize = wsIt->get<int64_t>();
+    return true;
+  } catch (const nlohmann::json::exception&) {
+    return false;
+  }
+}
+
+// Resolve the distributed identity from the trace's `distributedInfo`: `rank`
+// and `world_size` are authoritative, and it's a distributed run when
+// `world_size > 1`. The event-tag width is sized to `LOCAL_WORLD_SIZE` when
+// set, else the global `world_size`.
+DistributedIdentity resolveDistributedIdentity(
+    const std::unordered_map<std::string, std::string>& metadata) {
+  DistributedIdentity id;
+  int64_t rank = 0;
+  int64_t worldSize = 0;
+  if (!parseDistributedInfo(metadata, rank, worldSize) || worldSize <= 1) {
+    return id;
+  }
+
+  // LOCAL_WORLD_SIZE if it's a clean integer, else fall back to world_size.
+  int64_t localWorldSize = worldSize;
+  if (const char* env = getenv("LOCAL_WORLD_SIZE"); env != nullptr) {
+    int64_t parsed = 0;
+    const char* last = env + std::strlen(env);
+    const auto [ptr, ec] = std::from_chars(env, last, parsed);
+    if (ec == std::errc{} && ptr == last && parsed > 0) {
+      localWorldSize = parsed;
+    } else {
+      LOG(WARNING) << "PerfettoTraceLogger: LOCAL_WORLD_SIZE is set but not a "
+                      "positive integer ('"
+                   << env << "'); using world_size " << worldSize
+                   << " instead.";
+    }
+  }
+
+  id.isDistributed = true;
+  id.rank = rank;
+  id.localRank = static_cast<uint64_t>(rank % localWorldSize);
+  // Tag width: smallest number of bits that holds [0, localWorldSize).
+  while ((uint64_t{1} << id.rankBits) < static_cast<uint64_t>(localWorldSize)) {
+    ++id.rankBits;
+  }
+  return id;
+}
+
+std::string readKernelBootId() {
+#if defined(__linux__)
+  std::ifstream bootFile("/proc/sys/kernel/random/boot_id");
+  std::string bootId;
+  if (bootFile && std::getline(bootFile, bootId)) {
+    while (!bootId.empty() &&
+           (bootId.back() == '\n' || bootId.back() == '\r')) {
+      bootId.pop_back();
+    }
+    return bootId;
+  }
+#elif defined(__APPLE__)
+  char buf[64]{};
+  size_t len = sizeof(buf);
+  if (::sysctlbyname("kern.bootsessionuuid", buf, &len, nullptr, 0) == 0 &&
+      len > 1) {
+    std::string bootId(buf);
+    while (!bootId.empty() &&
+           (bootId.back() == '\n' || bootId.back() == '\r')) {
+      bootId.pop_back();
+    }
+    return bootId;
+  }
+#endif
+  return {};
+}
+
+uint32_t perfettoMachineId() {
+  // Fixed for the life of the process, so compute it once.
+  static const uint32_t kMachineId = [] {
+    const std::string bootId = readKernelBootId();
+    if (bootId.empty()) {
+#if defined(__linux__)
+      LOG(WARNING)
+          << "PerfettoTraceLogger: could not read /proc/sys/kernel/random/"
+             "boot_id; recording this rank as the host machine without "
+             "multi-machine attribution.";
+#endif
+      return uint32_t{0};
+    }
+    const auto digest = static_cast<uint32_t>(fnv1a64(bootId));
+    return digest == 0 ? uint32_t{1} : digest;
+  }();
+  return kMachineId;
+}
+
+uint64_t computeProcessTrackUuid(uint32_t machineId, int32_t pid) {
+  return (1ULL << 63) |
+      fnv1a64(fmt::format("kineto.proc:{}:{}", machineId, pid));
+}
+
+uint64_t computeThreadTrackUuid(uint64_t processUuid, int32_t tid) {
+  return (1ULL << 63) |
+      fnv1a64(fmt::format("kineto.thread:{}:{}", processUuid, tid));
+}
+
+uint64_t sampleMonotonicBootTimeNs() {
+#if defined(__linux__) && defined(CLOCK_BOOTTIME)
+  timespec ts{};
+  if (::clock_gettime(CLOCK_BOOTTIME, &ts) == 0 && ts.tv_sec >= 0 &&
+      ts.tv_nsec >= 0) {
+    return static_cast<uint64_t>(ts.tv_sec) * 1'000'000'000ULL +
+        static_cast<uint64_t>(ts.tv_nsec);
+  }
+#endif
+  const auto count = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                         std::chrono::steady_clock::now().time_since_epoch())
+                         .count();
+  return count > 0 ? static_cast<uint64_t>(count) : uint64_t{0};
+}
+
+void stampAdminPacketHeader(
+    perfetto::protos::pbzero::TracePacket* packet,
+    uint32_t machineId) {
+  packet->set_trusted_packet_sequence_id(kServicePacketSequenceId);
+  if (machineId != 0) {
+    packet->set_machine_id(machineId);
+  }
+}
+
+void emitSystemInfoPacket(
+    perfetto::protos::pbzero::Trace& trace,
+    uint32_t machineId) {
+  auto* packet = trace.add_packet();
+  stampAdminPacketHeader(packet, machineId);
+  auto* info = packet->set_system_info();
+
+#if defined(__unix__) || defined(__APPLE__)
+  struct utsname uts{};
+  if (::uname(&uts) == 0) {
+    auto* u = info->set_utsname();
+    u->set_sysname(uts.sysname);
+    u->set_version(uts.version);
+    u->set_release(uts.release);
+    u->set_machine(uts.machine);
+  }
+  const long pageSize = ::sysconf(_SC_PAGESIZE);
+  if (pageSize > 0) {
+    info->set_page_size(static_cast<uint32_t>(pageSize));
+#if defined(_SC_PHYS_PAGES)
+    const long physPages = ::sysconf(_SC_PHYS_PAGES);
+    if (physPages > 0) {
+      info->set_system_ram_bytes(
+          static_cast<uint64_t>(physPages) * static_cast<uint64_t>(pageSize));
+    }
+#elif defined(__APPLE__)
+    uint64_t memBytes = 0;
+    size_t memLen = sizeof(memBytes);
+    if (::sysctlbyname("hw.memsize", &memBytes, &memLen, nullptr, 0) == 0 &&
+        memBytes > 0) {
+      info->set_system_ram_bytes(memBytes);
+    }
+#endif
+  }
+  const long numCpus = ::sysconf(_SC_NPROCESSORS_CONF);
+  if (numCpus > 0) {
+    info->set_num_cpus(static_cast<uint32_t>(numCpus));
+  }
+#elif defined(_WIN32)
+  SYSTEM_INFO sysInfo{};
+  ::GetSystemInfo(&sysInfo);
+  if (sysInfo.dwPageSize > 0) {
+    info->set_page_size(static_cast<uint32_t>(sysInfo.dwPageSize));
+  }
+  if (sysInfo.dwNumberOfProcessors > 0) {
+    info->set_num_cpus(static_cast<uint32_t>(sysInfo.dwNumberOfProcessors));
+  }
+  MEMORYSTATUSEX memStatus{};
+  memStatus.dwLength = sizeof(memStatus);
+  if (::GlobalMemoryStatusEx(&memStatus) != 0 && memStatus.ullTotalPhys > 0) {
+    info->set_system_ram_bytes(memStatus.ullTotalPhys);
+  }
+#endif
+
+  const std::time_t nowSec = std::time(nullptr);
+  std::tm localTm{};
+#if defined(_WIN32)
+  if (::localtime_s(&localTm, &nowSec) == 0) {
+    long tzSec = 0;
+    if (::_get_timezone(&tzSec) == 0) {
+      long dstSec = 0;
+      if (localTm.tm_isdst > 0 && ::_get_dstbias(&dstSec) != 0) {
+        dstSec = 0;
+      }
+      info->set_timezone_off_mins(static_cast<int32_t>(-(tzSec + dstSec) / 60));
+    }
+  }
+#else
+  if (::localtime_r(&nowSec, &localTm) != nullptr) {
+    info->set_timezone_off_mins(static_cast<int32_t>(localTm.tm_gmtoff / 60));
+  }
+#endif
+}
+
+void emitDefaultTraceUuidPacket(
+    perfetto::protos::pbzero::Trace& trace,
+    uint32_t machineId,
+    uint32_t producerSequenceId,
+    uint64_t realtimeSampleNs) {
+  auto* packet = trace.add_packet();
+  stampAdminPacketHeader(packet, machineId);
+  const std::string seed = fmt::format(
+      "kineto.uuid:{}:{}:{}:{}",
+      machineId,
+      static_cast<int32_t>(libkineto::processId()),
+      producerSequenceId,
+      realtimeSampleNs);
+  const uint64_t msb = fnv1a64(seed);
+  const uint64_t lsb = fnv1a64(seed + ":lsb");
+  auto* uuid = packet->set_trace_uuid();
+  uuid->set_msb(static_cast<int64_t>(msb));
+  uuid->set_lsb(static_cast<int64_t>(lsb));
+}
+
+std::vector<uint8_t> buildTracePreamble(
+    uint32_t machineId,
+    uint64_t* outRealtimeSampleNs) {
+  using BuiltinClock = perfetto::protos::pbzero::BuiltinClock;
+  protozero::HeapBuffered<perfetto::protos::pbzero::Trace> trace;
+
+  uint64_t realtimeSampleNs = 0;
+  {
+    auto* packet = trace->add_packet();
+    stampAdminPacketHeader(packet, machineId);
+    packet->set_timestamp_clock_id(BuiltinClock::BUILTIN_CLOCK_BOOTTIME);
+
+    auto* snapshot = packet->set_clock_snapshot();
+    snapshot->set_primary_trace_clock(BuiltinClock::BUILTIN_CLOCK_BOOTTIME);
+    const auto addClock = [&](BuiltinClock clockId, uint64_t timestampNs) {
+      auto* clk = snapshot->add_clocks();
+      clk->set_clock_id(clockId);
+      clk->set_timestamp(timestampNs);
+    };
+
+    bool emittedPosixSnapshot = false;
+#if defined(__linux__)
+    struct ClockSpec {
+      clockid_t posixId{};
+      BuiltinClock protoId{};
+      timespec ts{};
+      bool ok{false};
+    };
+    std::array<ClockSpec, 6> clocks = {{
+        {CLOCK_BOOTTIME, BuiltinClock::BUILTIN_CLOCK_BOOTTIME},
+        {CLOCK_REALTIME_COARSE, BuiltinClock::BUILTIN_CLOCK_REALTIME_COARSE},
+        {CLOCK_MONOTONIC_COARSE, BuiltinClock::BUILTIN_CLOCK_MONOTONIC_COARSE},
+        {CLOCK_REALTIME, BuiltinClock::BUILTIN_CLOCK_REALTIME},
+        {CLOCK_MONOTONIC, BuiltinClock::BUILTIN_CLOCK_MONOTONIC},
+        {CLOCK_MONOTONIC_RAW, BuiltinClock::BUILTIN_CLOCK_MONOTONIC_RAW},
+    }};
+    for (auto& clock : clocks) {
+      clock.ok = (::clock_gettime(clock.posixId, &clock.ts) == 0) &&
+          clock.ts.tv_sec >= 0 && clock.ts.tv_nsec >= 0;
+    }
+    if (clocks[0].ok && clocks[3].ok) {
+      for (const auto& clock : clocks) {
+        if (!clock.ok) {
+          continue;
+        }
+        const uint64_t ns =
+            static_cast<uint64_t>(clock.ts.tv_sec) * 1'000'000'000ULL +
+            static_cast<uint64_t>(clock.ts.tv_nsec);
+        if (clock.protoId == BuiltinClock::BUILTIN_CLOCK_REALTIME) {
+          realtimeSampleNs = ns;
+        }
+        addClock(clock.protoId, ns);
+      }
+      emittedPosixSnapshot = true;
+    }
+#endif
+    if (!emittedPosixSnapshot) {
+      const uint64_t boot0 = sampleMonotonicBootTimeNs();
+      const auto wall = std::chrono::system_clock::now();
+      const uint64_t boot1 = sampleMonotonicBootTimeNs();
+      const uint64_t bootNs = boot0 + ((boot1 - boot0) / 2);
+      const auto wallCount =
+          std::chrono::duration_cast<std::chrono::nanoseconds>(
+              wall.time_since_epoch())
+              .count();
+      realtimeSampleNs =
+          wallCount > 0 ? static_cast<uint64_t>(wallCount) : uint64_t{0};
+
+      // Emit only BOOTTIME (primary trace clock) and REALTIME (Kineto event
+      // clock). Do not alias the same sample onto BUILTIN_CLOCK_MONOTONIC,
+      // which diverges from BOOTTIME after system suspend.
+      addClock(BuiltinClock::BUILTIN_CLOCK_BOOTTIME, bootNs);
+      addClock(BuiltinClock::BUILTIN_CLOCK_REALTIME, realtimeSampleNs);
+    }
+  }
+
+  if (outRealtimeSampleNs != nullptr) {
+    *outRealtimeSampleNs = realtimeSampleNs;
+  }
+
+  emitSystemInfoPacket(*trace.get(), machineId);
+  return trace.SerializeAsArray();
+}
+
+// The drain interval must be >= 1 or the maybeFlush modulo is undefined.
+constexpr size_t clampDrainInterval(size_t drainEveryNEvents) {
+  return drainEveryNEvents == 0 ? size_t{1} : drainEveryNEvents;
+}
+
+// Host-side compute API activity types — the set that uses
+// `gpu_correlation.render_stage_submission_event_ids` for host→device
+// correlation (so they suppress legacy `flow_ids` to avoid double-emit)
+// and that carries the `GpuTrackEvent.gpu_api` / `.gpu_correlation`
+// extension fields. Two `emitBeginEvent` sites gate on this; keeping the
+// disjunction here ensures they can't drift apart.
+bool isHostApiActivityType(libkineto::ActivityType t) {
+  return t == libkineto::ActivityType::CUDA_RUNTIME ||
+      t == libkineto::ActivityType::CUDA_DRIVER ||
+      t == libkineto::ActivityType::XPU_RUNTIME ||
+      t == libkineto::ActivityType::XPU_DRIVER ||
+      t == libkineto::ActivityType::PRIVATEUSE1_RUNTIME ||
+      t == libkineto::ActivityType::PRIVATEUSE1_DRIVER ||
+      t == libkineto::ActivityType::MTIA_RUNTIME;
+}
+
+} // namespace
+
+bool PerfettoTraceLogger::isPacketCompressionSupported() {
+  return KINETO_HAS_PERFETTO_ZSTD != 0;
+}
+
+PerfettoTraceLogger::PerfettoTraceLogger(
+    bool packet_compression_enabled,
+    size_t drain_every_n_events)
+    : packet_compression_enabled_(packet_compression_enabled),
+      drainEveryNEvents_(clampDrainInterval(drain_every_n_events)) {
+  if (drain_every_n_events == 0) {
+    LOG(WARNING) << "PerfettoTraceLogger: drain_every_n_events was 0; clamped "
+                    "to 1 to keep the drain interval valid.";
+  }
+  processUuid_ = computeProcessTrackUuid(
+      perfettoMachineId(), static_cast<int32_t>(libkineto::processId()));
+  profilerTrackUuid_ = nextUuid_++;
+}
+
+uint64_t PerfettoTraceLogger::encodeRankEventId(uint64_t correlationId) const {
+  if (correlationId == kNoCorrelationId) {
+    return kNoCorrelationId;
+  }
+  return (correlationId << distributedIdentity_.rankBits) |
+      distributedIdentity_.localRank;
+}
+
+bool PerfettoTraceLogger::initializeOutputStream(const std::string& filename) {
+  if (outputFd_ >= 0) {
+    closeOutputFd(outputFd_);
+    outputFd_ = -1;
+  }
+  writer_.reset();
+  openedOutputFileName_.clear();
+  outputWriteFailed_ = false;
+  finalized_ = false;
+
+  outputFd_ = openOutputFd(filename.c_str());
+  if (outputFd_ < 0) {
+    outputWriteFailed_ = true;
+    LOG(ERROR) << "PerfettoTraceLogger: failed to open output file "
+               << filename
+               // @lint-ignore CLANGTIDY facebook-hte-BadCall-strerror
+               << ": " << std::strerror(errno);
+    return false;
+  }
+  outputFileName_ = filename;
+  openedOutputFileName_ = filename;
+
+  auto writer = std::make_unique<WriterState>();
+  writer->sequenceId = allocateProducerSequenceId();
+  writer->machineId = perfettoMachineId();
+
+  const std::vector<uint8_t> preamble =
+      buildTracePreamble(writer->machineId, &writer->realtimeSampleNs);
+  if (!writeAll(
+          outputFd_,
+          reinterpret_cast<const char*>(preamble.data()),
+          preamble.size())) {
+    outputWriteFailed_ = true;
+    closeOutputFd(outputFd_);
+    outputFd_ = -1;
+    std::error_code ec;
+    std::filesystem::remove(openedOutputFileName_, ec);
+    openedOutputFileName_.clear();
+    outputFileName_.clear();
+    return false;
+  }
+
+  writer_ = std::move(writer);
+  return true;
+}
+
+void PerfettoTraceLogger::setOutputFileName(const std::string& jsonFileName) {
+  // Replace a trailing `.json` with `.pftrace`, preserving any suffix
+  // that follows.
+  size_t pos = jsonFileName.rfind(".json");
+  if (pos != std::string::npos) {
+    std::string suffix = jsonFileName.substr(pos + 5);
+    outputFileName_ = jsonFileName.substr(0, pos) + ".pftrace" + suffix;
+  } else {
+    outputFileName_ = jsonFileName + ".pftrace";
+  }
+}
+
+std::string PerfettoTraceLogger::finalizeOutputFile(
+    const std::string& jsonTraceFileName) {
+  std::string tempFileName = openedOutputFileName_;
+  // Derive the final .pftrace filename from the JSON trace filename.
+  setOutputFileName(jsonTraceFileName);
+  std::string finalFileName = getOutputFileName();
+  finalizeTrace();
+  openedOutputFileName_.clear();
+  if (outputWriteFailed_ || tempFileName.empty()) {
+    if (!tempFileName.empty()) {
+      std::error_code ec;
+      std::filesystem::remove(tempFileName, ec);
+    }
+    LOG(WARNING) << "PerfettoTraceLogger: discarding incomplete Perfetto trace "
+                 << finalFileName;
+    return "";
+  }
+  if (tempFileName == finalFileName) {
+    LOG(INFO) << "Wrote Perfetto trace to " << finalFileName;
+    return finalFileName;
+  }
+  try {
+    std::filesystem::rename(tempFileName, finalFileName);
+    LOG(INFO) << "Wrote Perfetto trace to " << finalFileName;
+  } catch (const std::filesystem::filesystem_error& e) {
+    LOG(WARNING) << "Failed to rename Perfetto trace from " << tempFileName
+                 << " to " << finalFileName << ": " << e.what();
+    return "";
+  }
+  return finalFileName;
+}
+
+PerfettoTraceLogger::~PerfettoTraceLogger() {
+  // Destructors must not let exceptions escape.
+  try {
+    finalizeTrace();
+  } catch (const std::exception& e) {
+    LOG(ERROR) << "PerfettoTraceLogger::~PerfettoTraceLogger: finalizeTrace "
+                  "threw: "
+               << e.what();
+  } catch (...) {
+    LOG(ERROR) << "PerfettoTraceLogger::~PerfettoTraceLogger: finalizeTrace "
+                  "threw unknown exception";
+  }
+}
+
+uint64_t PerfettoTraceLogger::getOrCreateThreadTrackUuid(
+    int64_t deviceId,
+    int64_t resourceId,
+    int32_t threadId,
+    uint64_t timestamp) {
+  int32_t tid = threadId != 0 ? threadId : static_cast<int32_t>(resourceId);
+  if (tid == INT_MIN) {
+    tid = 0;
+  } else if (tid < 0) {
+    tid = std::abs(tid);
+  }
+
+  // A derived tid=0 means the thread id couldn't be resolved for this activity.
+  // tid=0 can't back a Perfetto ThreadTrack (`tid ^ process_uuid` would collide
+  // with the process track, and `MakeThreadTrack` DCHECKs tid != 0), and
+  // dropping the activity would lose it entirely. Folding it onto the process's
+  // main thread (tid == pid == deviceId, which is never zero) is the least-bad
+  // option: the frame is preserved and attributed to a real track. (Earlier
+  // dispatch already routes the other derived-tid-0 types, CUPTI OVERHEAD and
+  // GPU_USER_ANNOTATION, to a GPU lane.)
+  if (tid == 0) {
+    tid = static_cast<int32_t>(deviceId);
+  }
+
+  // Keep the SDK thread identity for both custom tracks. A ThreadDescriptor
+  // on the custom tracks would disable sibling merging.
+  const uint64_t uuid = computeThreadTrackUuid(processUuid_, tid);
+
+  auto pid = static_cast<int32_t>(deviceId);
+
+  trace([&](TraceContext ctx) {
+    auto* state = ctx.GetIncrementalState();
+    if (!state->emittedTrackDescriptors.insert(uuid).second) {
+      return;
+    }
+    auto packet = ctx.NewTracePacket();
+    packet->set_timestamp(timestamp);
+    if (!state->defaultsEmitted) {
+      packet->set_timestamp_clock_id(kClockId);
+    }
+    auto* td = packet->set_track_descriptor();
+    td->set_uuid(uuid);
+    td->set_parent_uuid(processUuid_);
+    auto* thread = td->set_thread();
+    thread->set_pid(pid);
+    thread->set_tid(tid);
+    const auto nameIt = hostThreads_.find(resourceId);
+    if (nameIt != hostThreads_.end()) {
+      const auto& name = nameIt->second.name;
+      if (!name.empty()) {
+        thread->set_thread_name("Thread (" + name + ")");
+      }
+      // Propagate the libkineto-supplied sort hint (e.g. GPU streams
+      // get pushed below CPU threads via the kExceedMaxPid offset).
+      thread->set_legacy_sort_index(
+          static_cast<int32_t>(nameIt->second.sortIndex));
+    }
+  });
+
+  return uuid;
+}
+
+uint64_t PerfettoTraceLogger::getOrCreateHostTrackUuid(
+    uint64_t threadTrackUuid,
+    uint64_t timestamp,
+    bool isAnnotation) {
+  auto& tracks = hostTrackUuidsByThread_[threadTrackUuid];
+  auto& uuid = isAnnotation ? tracks.annotations : tracks.calls;
+  if (uuid == 0) {
+    uuid = nextUuid_++;
+  }
+  trace([&](TraceContext ctx) {
+    auto* state = ctx.GetIncrementalState();
+    if (!state->emittedTrackDescriptors.insert(uuid).second) {
+      return;
+    }
+    auto packet = ctx.NewTracePacket();
+    packet->set_timestamp(timestamp);
+    if (!state->defaultsEmitted) {
+      packet->set_timestamp_clock_id(kClockId);
+    }
+    auto* td = packet->set_track_descriptor();
+    td->set_uuid(uuid);
+    td->set_parent_uuid(threadTrackUuid);
+    // Use Perfetto's unnamed-track label so the UI uses the thread name and
+    // TID. An omitted name can instead take the name of the first slice.
+    td->set_name("[NULL]");
+    td->set_sibling_merge_behavior(
+        perfetto::protos::pbzero::TrackDescriptor::
+            SIBLING_MERGE_BEHAVIOR_BY_SIBLING_MERGE_KEY);
+    td->set_sibling_merge_key("kineto.cpu");
+  });
+  return uuid;
+}
+
+uint64_t PerfettoTraceLogger::getOrAllocateOverheadTrackUuid(
+    const std::string& name) {
+  auto [it, inserted] = overheadTrackUuidByName_.try_emplace(name, 0);
+  if (inserted) {
+    it->second = nextUuid_++;
+  }
+  uint64_t trackUuid = it->second;
+  trace([this, trackUuid](TraceContext ctx) {
+    auto* state = ctx.GetIncrementalState();
+    if (state->emittedTrackDescriptors.insert(profilerTrackUuid_).second) {
+      auto packet = ctx.NewTracePacket();
+      auto* td = packet->set_track_descriptor();
+      td->set_uuid(profilerTrackUuid_);
+      td->set_parent_uuid(processUuid_);
+      td->set_name("PyTorch Profiler");
+    }
+    if (!state->emittedTrackDescriptors.insert(trackUuid).second) {
+      return;
+    }
+    auto packet = ctx.NewTracePacket();
+    auto* td = packet->set_track_descriptor();
+    td->set_uuid(trackUuid);
+    td->set_parent_uuid(profilerTrackUuid_);
+    td->set_name("Overhead");
+    td->set_sibling_merge_behavior(
+        perfetto::protos::pbzero::TrackDescriptor::
+            SIBLING_MERGE_BEHAVIOR_BY_SIBLING_MERGE_KEY);
+    td->set_sibling_merge_key("kineto.overhead");
+  });
+  return trackUuid;
+}
+
+void PerfettoTraceLogger::handleTraceStart(
+    const std::unordered_map<std::string, std::string>& metadata,
+    const std::string& /*deviceProperties*/) {
+  distributedIdentity_ = resolveDistributedIdentity(metadata);
+
+  // Merge env-var metadata (host_name, PT_PROFILER_*); caller
+  // metadata takes precedence on collision.
+  auto combinedMetadata = libkineto::getEnvMetadata();
+  for (const auto& [k, v] : metadata) {
+    combinedMetadata[k] = v;
+  }
+
+  if (combinedMetadata.empty()) {
+    return;
+  }
+
+  trace([&](TraceContext ctx) {
+    auto traceIdIt = combinedMetadata.find("trace_id");
+    if (traceIdIt != combinedMetadata.end()) {
+      std::string_view raw = traceIdIt->second;
+      if (raw.size() >= 2 && raw.front() == '"' && raw.back() == '"') {
+        raw.remove_prefix(1);
+        raw.remove_suffix(1);
+      }
+      if (raw.size() == 32) {
+        auto parseHalf = [](std::string_view half, uint64_t* out) -> bool {
+          uint64_t v = 0;
+          // NOLINTNEXTLINE(bugprone-suspicious-stringview-data-usage)
+          auto r = std::from_chars(half.data(), half.data() + 16, v, 16);
+          if (r.ec != std::errc{} || r.ptr != half.data() + 16) {
+            return false;
+          }
+          *out = v;
+          return true;
+        };
+        uint64_t msb = 0;
+        uint64_t lsb = 0;
+        if (parseHalf(raw.substr(0, 16), &msb) &&
+            parseHalf(raw.substr(16, 16), &lsb)) {
+          auto packet = ctx.NewTracePacket();
+          auto* uuid = packet->set_trace_uuid();
+          uuid->set_msb(static_cast<int64_t>(msb));
+          uuid->set_lsb(static_cast<int64_t>(lsb));
+          ctx.writer->traceUuidEmitted = true;
+        } else {
+          LOG(WARNING) << "PerfettoTraceLogger: trace_id hex parse failed: "
+                       << raw;
+        }
+      } else {
+        LOG(WARNING)
+            << "PerfettoTraceLogger: trace_id is not 32 hex chars (got "
+            << raw.size() << "): " << raw;
+      }
+    }
+
+    bool hasOther = std::any_of(
+        combinedMetadata.begin(), combinedMetadata.end(), [](const auto& kv) {
+          return kv.first != "trace_id";
+        });
+    if (hasOther) {
+      auto packet = ctx.NewTracePacket();
+      auto* attrs = packet->set_trace_attributes();
+      for (const auto& [key, value] : combinedMetadata) {
+        if (key == "trace_id") {
+          continue;
+        }
+        std::string_view stripped = value;
+        if (stripped.size() >= 2 && stripped.front() == '"' &&
+            stripped.back() == '"') {
+          stripped.remove_prefix(1);
+          stripped.remove_suffix(1);
+        }
+        auto* attr = attrs->add_attribute();
+        attr->set_key(key);
+        int64_t parsed = 0;
+        const auto [ptr, ec] = std::from_chars(
+            stripped.data(), stripped.data() + stripped.size(), parsed);
+        const bool isInt =
+            ec == std::errc{} && ptr == stripped.data() + stripped.size();
+        if (isInt) {
+          attr->set_long_value(parsed);
+        } else {
+          attr->set_string_value(std::string(stripped));
+        }
+      }
+    }
+  });
+  maybeFlush();
+}
+
+void PerfettoTraceLogger::handleDeviceInfo(const libkineto::DeviceInfo& info) {
+  if (info.id == static_cast<int64_t>(libkineto::processId())) {
+    hostProcessName_ = info.name;
+  } else {
+    devices_[info.id].name = info.label.empty() ? info.name : info.label;
+  }
+}
+
+void PerfettoTraceLogger::handleResourceInfo(
+    const libkineto::ResourceInfo& info) {
+  if (info.deviceId == static_cast<int64_t>(libkineto::processId())) {
+    auto& thread = hostThreads_[info.id];
+    thread.name = info.name;
+    thread.sortIndex = info.sortIndex;
+  } else {
+    auto& resource = devices_[info.deviceId].resources[info.id];
+    if (resource.name != info.name) {
+      resource.name = info.name;
+      resource.hwQueueIid = 0;
+    }
+    resource.sortIndex = info.sortIndex;
+  }
+}
+
+void PerfettoTraceLogger::handleOverheadInfo(
+    const ActivityLogger::OverheadInfo& info,
+    int64_t time) {
+  trace([&](TraceContext ctx) {
+    auto* state = ctx.GetIncrementalState();
+    auto packet = ctx.NewTracePacket();
+    packet->set_timestamp(toU64Clamped(time));
+    if (!state->defaultsEmitted) {
+      packet->set_timestamp_clock_id(kClockId);
+    }
+    setSequenceFlags(packet, *state);
+
+    const std::string eventName = "Overhead: " + info.name;
+    auto name = internEventName(*state, eventName);
+    if (name.isNew) {
+      writeInternedEventName(*packet->set_interned_data(), name.iid, eventName);
+    }
+
+    auto* te = packet->set_track_event();
+    te->set_type(perfetto::protos::pbzero::TrackEvent::TYPE_INSTANT);
+    te->AppendVarInt(
+        perfetto::protos::pbzero::TrackEvent::kNameIidFieldNumber, name.iid);
+    te->set_track_uuid(processUuid_);
+  });
+  maybeFlush();
+}
+
+void PerfettoTraceLogger::handleTraceSpan(const TraceSpan& span) {
+  uint64_t trackUuid = nextUuid_++;
+  std::string label =
+      span.prefix + span.name + " (" + std::to_string(span.iteration) + ")";
+
+  const bool degenerate = span.endTime < span.startTime;
+
+  emitProcessDescriptor(toU64Clamped(span.startTime));
+
+  trace([this, trackUuid, &label, &span, degenerate](TraceContext ctx) {
+    auto* state = ctx.GetIncrementalState();
+
+    if (state->emittedTrackDescriptors.insert(profilerTrackUuid_).second) {
+      auto packet = ctx.NewTracePacket();
+      auto* td = packet->set_track_descriptor();
+      td->set_uuid(profilerTrackUuid_);
+      td->set_parent_uuid(processUuid_);
+      td->set_name("PyTorch Profiler");
+    }
+    {
+      auto packet = ctx.NewTracePacket();
+      auto* td = packet->set_track_descriptor();
+      td->set_uuid(trackUuid);
+      td->set_parent_uuid(profilerTrackUuid_);
+      td->set_name("Spans");
+      td->set_sibling_merge_behavior(
+          perfetto::protos::pbzero::TrackDescriptor::
+              SIBLING_MERGE_BEHAVIOR_BY_SIBLING_MERGE_KEY);
+      td->set_sibling_merge_key("kineto.spans");
+    }
+
+    auto name = internEventName(*state, label);
+
+    if (degenerate) {
+      auto packet = ctx.NewTracePacket();
+      packet->set_timestamp(toU64Clamped(span.startTime));
+      if (!state->defaultsEmitted) {
+        packet->set_timestamp_clock_id(kClockId);
+      }
+      setSequenceFlags(packet, *state);
+
+      if (name.isNew) {
+        writeInternedEventName(*packet->set_interned_data(), name.iid, label);
+      }
+
+      auto* te = packet->set_track_event();
+      te->set_type(perfetto::protos::pbzero::TrackEvent::TYPE_INSTANT);
+      te->AppendVarInt(
+          perfetto::protos::pbzero::TrackEvent::kNameIidFieldNumber, name.iid);
+      te->set_track_uuid(trackUuid);
+      return;
+    }
+
+    {
+      auto packet = ctx.NewTracePacket();
+      packet->set_timestamp(toU64Clamped(span.startTime));
+      if (!state->defaultsEmitted) {
+        packet->set_timestamp_clock_id(kClockId);
+      }
+      setSequenceFlags(packet, *state);
+
+      if (name.isNew) {
+        writeInternedEventName(*packet->set_interned_data(), name.iid, label);
+      }
+
+      auto* te = packet->set_track_event();
+      te->set_type(perfetto::protos::pbzero::TrackEvent::TYPE_SLICE_BEGIN);
+      te->AppendVarInt(
+          perfetto::protos::pbzero::TrackEvent::kNameIidFieldNumber, name.iid);
+      te->set_track_uuid(trackUuid);
+    }
+
+    {
+      auto packet = ctx.NewTracePacket();
+      packet->set_timestamp(toU64Clamped(span.endTime));
+      if (!state->defaultsEmitted) {
+        packet->set_timestamp_clock_id(kClockId);
+      }
+      packet->set_sequence_flags(
+          perfetto::protos::pbzero::TracePacket::SEQ_NEEDS_INCREMENTAL_STATE);
+      auto* te = packet->set_track_event();
+      te->set_type(perfetto::protos::pbzero::TrackEvent::TYPE_SLICE_END);
+      te->set_track_uuid(trackUuid);
+    }
+  });
+  maybeFlush();
+}
+
+void PerfettoTraceLogger::emitProcessDescriptor(uint64_t timestamp) {
+  auto pid = static_cast<int32_t>(libkineto::processId());
+
+  trace([&](TraceContext ctx) {
+    auto* state = ctx.GetIncrementalState();
+    if (state->processDescriptorEmitted) {
+      return;
+    }
+    state->processDescriptorEmitted = true;
+
+    {
+      auto packet = ctx.NewTracePacket();
+      packet->set_timestamp(timestamp);
+      if (!state->defaultsEmitted) {
+        packet->set_timestamp_clock_id(kClockId);
+      }
+      auto* td = packet->set_track_descriptor();
+      td->set_uuid(processUuid_);
+      setExplicitChildOrdering(td);
+      auto* proc = td->set_process();
+      proc->set_pid(pid);
+      proc->set_process_name(
+          hostProcessName_.empty() ? getProcessName() : hostProcessName_);
+      if (distributedIdentity_.isDistributed) {
+        setRankDimension(td, distributedIdentity_.rank);
+      }
+    }
+
+    {
+      auto packet = ctx.NewTracePacket();
+      auto* ext = packet->set_extension_descriptor();
+      const std::string_view descriptor = kinetoExtensionDescriptorBytes();
+      ext->AppendBytes(
+          perfetto::protos::pbzero::ExtensionDescriptor::
+              kExtensionSetFieldNumber,
+          reinterpret_cast<const uint8_t*>(descriptor.data()),
+          descriptor.size());
+    }
+  });
+}
+
+bool PerfettoTraceLogger::handleCustomActivity(
+    const ITraceActivity& /*activity*/,
+    const std::string& /*category*/) {
+  return false;
+}
+
+void PerfettoTraceLogger::handleActivity(const ITraceActivity& activity) {
+  activityCount_++;
+  std::string category = toString(activity.type());
+  emitProcessDescriptor(toU64Clamped(activity.timestamp()));
+
+  if (handleCustomActivity(activity, category)) {
+    maybeFlush();
+    return;
+  }
+
+  if (activity.type() == ActivityType::OVERHEAD) {
+    uint64_t overheadTrackUuid =
+        getOrAllocateOverheadTrackUuid(activity.name());
+    emitBeginEvent<CpuOpMetadataVisitor>(activity, overheadTrackUuid, category);
+    emitEndEvent(activity, overheadTrackUuid);
+    maybeFlush();
+    return;
+  }
+
+  if (activity.deviceId() != static_cast<int64_t>(libkineto::processId())) {
+    maybeFlush();
+    return;
+  }
+
+  const auto timestamp = toU64Clamped(activity.timestamp());
+  const auto threadTrackUuid = getOrCreateThreadTrackUuid(
+      activity.deviceId(),
+      activity.resourceId(),
+      activity.getThreadId(),
+      timestamp);
+  const auto trackUuid = getOrCreateHostTrackUuid(
+      threadTrackUuid,
+      timestamp,
+      activity.type() == ActivityType::USER_ANNOTATION);
+
+  if (activity.type() == ActivityType::CPU_INSTANT_EVENT) {
+    emitEvent<CpuOpMetadataVisitor>(
+        activity, trackUuid, category, TrackEventKind::Instant);
+  } else {
+    emitBeginEvent<CpuOpMetadataVisitor>(activity, trackUuid, category);
+    emitEndEvent(activity, trackUuid);
+  }
+  maybeFlush();
+}
+
+template <typename MetadataVisitor>
+void PerfettoTraceLogger::emitBeginEvent(
+    const ITraceActivity& activity,
+    uint64_t trackUuid,
+    const std::string& category,
+    const MetadataFieldFilter& skipField,
+    const TrackEventExtensionWriter& writeExtension) {
+  emitEvent<MetadataVisitor>(
+      activity,
+      trackUuid,
+      category,
+      TrackEventKind::SliceBegin,
+      skipField,
+      writeExtension);
+}
+
+template <typename MetadataVisitor>
+void PerfettoTraceLogger::emitEvent(
+    const ITraceActivity& activity,
+    uint64_t trackUuid,
+    const std::string& category,
+    TrackEventKind kind,
+    const MetadataFieldFilter& skipField,
+    const TrackEventExtensionWriter& writeExtension) {
+  // One logical emit per event, outside the Trace lambda so it
+  // doesn't multi-count once per active session.
+  enqueuedCount_++;
+  // Resolve the activity's metadata once, outside the lambda (the SDK invokes
+  // the lambda once per active session).
+  KinetoMetadata md;
+  MetadataVisitor metadataVisitor{
+      md, jsonFallbackFields_, skipField ? &skipField : nullptr};
+  activity.visitTypedMetadata(metadataVisitor);
+  if (metadataVisitor.sawJsonFallbackField()) {
+    LOGGER_OBSERVER_ADD_METADATA(
+        "perfetto_json_fallback_fields",
+        nlohmann::json(jsonFallbackFields_).dump());
+  }
+
+  const bool isHostApi = isHostApiActivityType(activity.type());
+
+  // Detect duplicate flow sources / terminators once per logical emit
+  // (outside the Trace lambda, which would otherwise re-fire the
+  // warning once per active session). Only applies to the inline
+  // non-host-API path: host-API launches sidestep `flow_ids` via
+  // `gpu_correlation.render_stage_submission_event_ids`, which fans
+  // out 1->N natively. Legacy `flow_ids` chain rather than fan out,
+  // so a second source or terminator on the same id silently collapses
+  // into a single chained `flow_table` row — warn so a misbehaving
+  // producer is visible.
+  if (activity.flowId() != 0) {
+    if (!isHostApi) {
+      // Keyed on `flowId` alone, not `(flowId, flowType)`: `flowType` is
+      // surfaced separately as a `__flow_type__` debug annotation and does
+      // not participate in `flow_tracker` chaining — two distinct flows
+      // sharing the same `flowId` collapse into a single chained
+      // `flow_table` row regardless of `flowType`. So `flowId` is the
+      // right dedup key for catching the actual hazard.
+      const int64_t flowId = activity.flowId();
+      const bool isSource = activity.flowStart();
+      auto& seen = isSource ? seenSourceFlowIds_ : seenTerminatingFlowIds_;
+      if (!seen.insert(flowId).second) {
+        LOG_FIRST_N(WARNING, 5)
+            << "PerfettoTraceLogger: duplicate flow "
+            << (isSource ? "source" : "terminator") << " for flow_id=" << flowId
+            << " on activity '" << activity.name()
+            << "' (type=" << static_cast<int>(activity.type())
+            << "); 1->N / N->1 flows are only supported for "
+            << "host->device correlation via `gpu_correlation."
+            << "render_stage_submission_event_ids`. Legacy `flow_ids` "
+            << "will chain rather than fan out.";
+      }
+    }
+  }
+
+  trace([&](TraceContext ctx) {
+    auto* state = ctx.GetIncrementalState();
+    auto packet = ctx.NewTracePacket();
+
+    packet->set_timestamp(toU64Clamped(activity.timestamp()));
+    setSequenceFlags(packet, *state);
+
+    if (!state->defaultsEmitted) {
+      // Per-sequence defaults: pin the clock and the most-frequently-used
+      // track (assumed to be this event's track, which for CPU-op
+      // workloads is usually the main training thread). Subsequent packets
+      // can omit timestamp_clock_id entirely and set_track_uuid only when
+      // the track differs from the default.
+      //
+      // Decoupled from `firstPacket` so we still emit defaults even when
+      // some other path (e.g. `handleTraceSpan`, `emitGpuRenderStage`)
+      // already emitted the first packet on this sequence — those paths
+      // don't benefit from a TrackEvent-shaped default, so we wait until
+      // the first `emitBeginEvent` to plant them.
+      state->defaultTrackUuid = trackUuid;
+      state->defaultsEmitted = true;
+      auto* defaults = packet->set_trace_packet_defaults();
+      defaults->set_timestamp_clock_id(kClockId);
+      auto* teDefaults = defaults->set_track_event_defaults();
+      teDefaults->set_track_uuid(state->defaultTrackUuid);
+    }
+    // No `timestamp_clock_id` here — the `trace_packet_defaults`
+    // emitted above (or by a prior emitBeginEvent on this sequence)
+    // already pins it for the rest of the sequence.
+
+    // Intern event name and category to avoid repeating strings.
+    // `category` is captured from the enclosing scope; reuse it instead of
+    // recomputing.
+    const std::string& eventName = activity.name();
+    auto name = internEventName(*state, eventName);
+    auto cat = internCategory(*state, category);
+
+    // Scan the remainder of `md` for debug_annotation interning
+    // BEFORE the track_event is opened — once `set_track_event()`
+    // runs, we can no longer write back into `interned_data`.
+    std::vector<std::pair<std::string, uint64_t>> newAnnotationNames;
+    std::vector<std::pair<std::string, uint64_t>> newAnnotationStringValues;
+    for (auto it = md.remaining.begin(); it != md.remaining.end(); ++it) {
+      scanDebugAnnotationForInterning(
+          it.key(),
+          it.value(),
+          *state,
+          newAnnotationNames,
+          newAnnotationStringValues);
+    }
+
+    // External id mirrors output_json's ChromeTraceLogger derivation:
+    // prefer linkedActivity's correlationId, fall back to own
+    // correlationId except for runtime/kernel/memcpy types where a
+    // self-link would be spurious. Surfaced as a typed extension field
+    // (kExternalId) below — no debug annotation needed for the
+    // standard CPU-op path.
+    int64_t externalId = 0;
+    const auto* linked = activity.linkedActivity();
+    if (linked != nullptr) {
+      externalId = linked->correlationId();
+    } else {
+      // The listed types are the runtime/kernel/memcpy categories whose
+      // own correlationId would self-link spuriously; every other type
+      // gets its own correlationId via the default branch.
+      // @lint-ignore CLANGTIDY clang-diagnostic-switch-enum
+      switch (activity.type()) {
+        case libkineto::ActivityType::GPU_MEMCPY:
+        case libkineto::ActivityType::GPU_MEMSET:
+        case libkineto::ActivityType::CONCURRENT_KERNEL:
+        case libkineto::ActivityType::CUDA_RUNTIME:
+        case libkineto::ActivityType::CUDA_DRIVER:
+        case libkineto::ActivityType::XPU_RUNTIME:
+        case libkineto::ActivityType::XPU_DRIVER:
+        case libkineto::ActivityType::PRIVATEUSE1_RUNTIME:
+        case libkineto::ActivityType::PRIVATEUSE1_DRIVER:
+          break;
+        default:
+          externalId = activity.correlationId();
+          break;
+      }
+    }
+
+    if (name.isNew || cat.isNew || !newAnnotationNames.empty() ||
+        !newAnnotationStringValues.empty()) {
+      auto* interned = packet->set_interned_data();
+      if (name.isNew) {
+        writeInternedEventName(*interned, name.iid, eventName);
+      }
+      if (cat.isNew) {
+        writeInternedCategory(*interned, cat.iid, category);
+      }
+      for (const auto& [annName, iid] : newAnnotationNames) {
+        writeInternedDebugAnnotationName(*interned, iid, annName);
+      }
+      for (const auto& [val, iid] : newAnnotationStringValues) {
+        writeInternedDebugAnnotationStringValue(*interned, iid, val);
+      }
+    }
+
+    auto* te = packet->set_track_event();
+    te->set_type(
+        kind == TrackEventKind::Instant
+            ? perfetto::protos::pbzero::TrackEvent::TYPE_INSTANT
+            : perfetto::protos::pbzero::TrackEvent::TYPE_SLICE_BEGIN);
+    te->AppendVarInt(
+        perfetto::protos::pbzero::TrackEvent::kNameIidFieldNumber, name.iid);
+    if (trackUuid != state->defaultTrackUuid) {
+      te->set_track_uuid(trackUuid);
+    }
+    te->AppendVarInt(
+        perfetto::protos::pbzero::TrackEvent::kCategoryIidsFieldNumber,
+        cat.iid);
+
+    // Write the typed `KinetoActivity` extension on `TrackEvent`.
+    // Carries every Kineto-specific datum we know how to type:
+    // correlation/external IDs, sequence/fwd-thread/record-function ids,
+    // input tensor metadata, and flow type. Anything we can't promote
+    // (GPU kernel block size, occupancy, queue/wait stats, etc.) still
+    // surfaces through `md.remaining` as a plain debug_annotation
+    // below. For standard CPU ops every field lives on the extension,
+    // so the activity has no debug_annotations at all.
+    const int ft = activity.flowType();
+    size_t numInputs = std::max(
+        {md.inputDims.size(),
+         md.inputStrides.size(),
+         md.inputDtypes.size(),
+         md.concreteInputs.size()});
+    bool hasKinetoExtensionData = activity.correlationId() != 0 ||
+        externalId != 0 || md.evIdx.has_value() ||
+        md.sequenceNumber.has_value() || md.fwdThreadId.has_value() ||
+        md.recordFunctionId.has_value() || md.cbid.has_value() ||
+        numInputs > 0 || (ft > 0 && ft <= 2);
+
+    if (hasKinetoExtensionData) {
+      using KinetoActivityPbz = ::kineto::protos::pbzero::KinetoActivity;
+      using KinetoTrackEventPbz = ::kineto::protos::pbzero::KinetoTrackEvent;
+      // Open the typed `KinetoTrackEvent.kineto` extension.
+      // BeginNestedMessage with the typed return type gives us a
+      // `pbzero::KinetoActivity*` for typed setter writes; the field
+      // number constant comes from the generated `KinetoTrackEvent`
+      // pbzero class. The accessor is non-null by API contract; the
+      // `kineto != nullptr` check is a safety net to satisfy the static
+      // analyzer and is never expected to fail at runtime.
+      if (auto* kineto = te->BeginNestedMessage<KinetoActivityPbz>(
+              KinetoTrackEventPbz::kKinetoFieldNumber);
+          kineto != nullptr) {
+        if (activity.correlationId() != 0) {
+          kineto->set_correlation_id(toU64Clamped(activity.correlationId()));
+        }
+        if (md.sequenceNumber) {
+          kineto->set_sequence_number(toU64Clamped(*md.sequenceNumber));
+        }
+        if (md.fwdThreadId) {
+          kineto->set_fwd_thread_id(toU64Clamped(*md.fwdThreadId));
+        }
+        if (md.recordFunctionId) {
+          kineto->set_record_function_id(toU64Clamped(*md.recordFunctionId));
+        }
+
+        for (size_t i = 0; i < numInputs; i++) {
+          emitInput(
+              *kineto,
+              i,
+              md.inputDims,
+              md.inputStrides,
+              md.inputDtypes,
+              md.concreteInputs);
+        }
+
+        if (ft > 0 && ft <= 2) {
+          kineto->set_flow_type(ft);
+        }
+        if (externalId != 0) {
+          kineto->set_external_id(toU64Clamped(externalId));
+        }
+        if (md.evIdx) {
+          kineto->set_ev_idx(toU64Clamped(*md.evIdx));
+        }
+        if (md.cbid) {
+          // cbid is a CUPTI enum id (uint32 in the proto); negatives are
+          // impossible in practice but clamp anyway so the conversion is
+          // well-defined for any int64 input.
+          kineto->set_cbid(static_cast<uint32_t>(toU64Clamped(*md.cbid)));
+        }
+      }
+    }
+
+    if (writeExtension) {
+      writeExtension(te);
+    }
+
+    // Host-side runtime / driver activities carry the `gpu_api`
+    // extension plus the submission-event-id back-pointer to the
+    // matching `GpuRenderStageEvent`. kineto's HIP backend reports
+    // HIP runtime calls under `CUDA_RUNTIME` / `CUDA_DRIVER` (see
+    // `RocprofActivity.h::type()`), so the kineto ActivityType alone
+    // doesn't distinguish CUDA from HIP. The resolved API comes from
+    // `graphicsContextApi_` (set in `handleTraceStart` from the GPU device
+    // name); we reuse the same value here so the per-event tag matches the
+    // one-shot `InternedGraphicsContext::api`. `UNDEFINED` is
+    // emitted as-is when the producer's device family doesn't map
+    // to any upstream `GpuApi` value; correlation still works
+    // because the join is on `event_id == submission_event_id`,
+    // not on `gpu_api`.
+    // Emit upstream `GpuTrackEvent` extension fields (`gpu_api`,
+    // `gpu_correlation`) on host-side CUDA / HIP API calls via the
+    // typed pbzero extension setters from `gpu_track_event.pbzero.h`.
+    // `gpu_correlation.render_stage_submission_event_ids` carries the
+    // join key from host launch TrackEvents to GPU-side
+    // `GpuRenderStageEvent` packets (`event_id == correlation_id` —
+    // the GPU side already sets `event_id = correlation_id` via
+    // `emitGpuRenderStage`). Bare non-launch API calls (cudaSetDevice
+    // etc.) still get `gpu_api` for categorisation; they have a
+    // non-zero correlation_id but no matching GPU event.
+    if (isHostApi) {
+      using GpuTrackEvent = perfetto::protos::pbzero::GpuTrackEvent;
+      using GpuApi = perfetto::protos::pbzero::GpuApi;
+      auto gpuApi = static_cast<GpuApi>(
+          graphicsContextApi_.load(std::memory_order_relaxed));
+      auto* gpuTe = static_cast<GpuTrackEvent*>(te);
+      gpuTe->set_gpu_api(gpuApi);
+      uint64_t key = encodeRankEventId(toU64Clamped(activity.correlationId()));
+      if (key != kNoCorrelationId) {
+        gpuTe->set_gpu_correlation()->add_render_stage_submission_event_ids(
+            key);
+      }
+    }
+
+    // Remaining metadata keys that weren't promoted to typed extension
+    // fields go to debug_annotations as fallback.
+    for (auto it = md.remaining.begin(); it != md.remaining.end(); ++it) {
+      populateDebugAnnotation(
+          *te->add_debug_annotations(), it.key(), it.value(), *state);
+    }
+
+    // Emit `flow_ids` / `terminating_flow_ids` inline for non-host-API
+    // activities (e.g. device-side sync primitives) where the flow is
+    // 1:1. Host-API launches are handled above by
+    // `gpu_correlation.render_stage_submission_event_ids`, which fans
+    // out 1->N natively for graph launches; emitting matching
+    // `flow_ids` there would also encode the relationship but legacy
+    // `flow_ids` semantics in Perfetto's `flow_tracker` chain multiple
+    // ends with the same id into a single chained `flow_table` row —
+    // wrong for fan-out. The GPU side never emits `flow_ids`, so
+    // suppressing them here drops the pair entirely and the join
+    // rides on `gpu_correlation` instead.
+    if (!isHostApi && activity.flowId() != 0) {
+      if (activity.flowStart()) {
+        te->add_flow_ids(activity.flowId());
+      } else {
+        te->add_terminating_flow_ids(activity.flowId());
+      }
+    }
+  });
+}
+
+void PerfettoTraceLogger::emitEndEvent(
+    const ITraceActivity& activity,
+    uint64_t trackUuid) const {
+  int64_t endTime = activity.timestamp() + activity.duration();
+  trace([&](TraceContext ctx) {
+    auto* state = ctx.GetIncrementalState();
+    auto packet = ctx.NewTracePacket();
+
+    packet->set_timestamp(toU64Clamped(endTime));
+    if (!state->defaultsEmitted) {
+      packet->set_timestamp_clock_id(kClockId);
+    }
+    // Route through setSequenceFlags so an end-event-first sequence
+    // still carries the SEQ_INCREMENTAL_STATE_CLEARED anchor (the
+    // begin event lives on its own sequence in the per-instance case,
+    // and a mid-trace consumer attaching here must see the reset to
+    // know its interning slate is empty).
+    setSequenceFlags(packet, *state);
+
+    auto* te = packet->set_track_event();
+    te->set_type(perfetto::protos::pbzero::TrackEvent::TYPE_SLICE_END);
+    if (trackUuid != state->defaultTrackUuid) {
+      te->set_track_uuid(trackUuid);
+    }
+  });
+}
+
+void PerfettoTraceLogger::maybeFlush() {
+  if ((enqueuedCount_ - drainedCount_ >= drainEveryNEvents_) ||
+      (writer_ != nullptr && writer_->bufferedPackets >= drainEveryNEvents_)) {
+    drainToFile();
+  }
+}
+
+void PerfettoTraceLogger::drainToFile() {
+  if (!writer_ || outputFd_ < 0 || outputWriteFailed_ ||
+      writer_->bufferedPackets == 0) {
+    return;
+  }
+  const std::vector<uint8_t> rawBatch = writer_->batch.SerializeAsArray();
+  writer_->batch.Reset();
+  writer_->bufferedPackets = 0;
+
+  if (rawBatch.empty()) {
+    drainedCount_ = enqueuedCount_;
+    return;
+  }
+
+#if KINETO_HAS_PERFETTO_ZSTD
+  if (packet_compression_enabled_) {
+    const size_t bound = ZSTD_compressBound(rawBatch.size());
+    std::vector<uint8_t> compressed(bound);
+    const size_t compressedSize = ZSTD_compress(
+        compressed.data(),
+        compressed.size(),
+        rawBatch.data(),
+        rawBatch.size(),
+        /*compressionLevel=*/1);
+    if (!ZSTD_isError(compressedSize)) {
+      protozero::HeapBuffered<perfetto::protos::pbzero::Trace> wrapper;
+      wrapper->add_packet()->set_zstd_compressed_packets(
+          compressed.data(), compressedSize);
+      const std::vector<uint8_t> framed = wrapper.SerializeAsArray();
+      if (!writeAll(
+              outputFd_,
+              reinterpret_cast<const char*>(framed.data()),
+              framed.size())) {
+        outputWriteFailed_ = true;
+        return;
+      }
+      drainedCount_ = enqueuedCount_;
+      return;
+    }
+    LOG(WARNING) << "PerfettoTraceLogger: ZSTD_compress failed ("
+                 << ZSTD_getErrorName(compressedSize)
+                 << "); writing batch uncompressed.";
+  }
+#endif
+
+  if (!writeAll(
+          outputFd_,
+          reinterpret_cast<const char*>(rawBatch.data()),
+          rawBatch.size())) {
+    outputWriteFailed_ = true;
+    return;
+  }
+  drainedCount_ = enqueuedCount_;
+}
+
+void PerfettoTraceLogger::finalizeTrace() {
+  if (finalized_) {
+    return;
+  }
+  finalized_ = true;
+
+  if (writer_) {
+    if (outputFd_ >= 0 && !outputWriteFailed_ && !writer_->traceUuidEmitted) {
+      emitDefaultTraceUuidPacket(
+          *writer_->batch.get(),
+          writer_->machineId,
+          writer_->sequenceId,
+          writer_->realtimeSampleNs);
+      ++writer_->bufferedPackets;
+      writer_->traceUuidEmitted = true;
+    }
+    drainToFile();
+    writer_.reset();
+  }
+  if (outputFd_ >= 0) {
+    if (closeOutputFd(outputFd_) != 0) {
+      outputWriteFailed_ = true;
+    }
+    outputFd_ = -1;
+    if (outputWriteFailed_) {
+      LOG(ERROR) << "PerfettoTraceLogger: failed writing Perfetto trace to "
+                 << outputFileName_;
+    } else {
+      LOG(INFO) << "PerfettoTraceLogger: wrote Perfetto trace to "
+                << outputFileName_;
+    }
+  }
+}
+
+} // namespace KINETO_NAMESPACE
