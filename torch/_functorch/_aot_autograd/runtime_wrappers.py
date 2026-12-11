@@ -49,9 +49,14 @@ from torch._library.opaque_object import is_custom_class
 from torch._library.utils import is_builtin
 from torch._logging import getArtifactLogger
 from torch._ops import OpOverload
-from torch._prims_common import CUDARngStateHelper
+from torch._prims_common import (
+    compute_required_storage_length,
+    CUDARngStateHelper,
+    is_contiguous_or_false,
+)
 from torch._subclasses.fake_tensor import is_fake_tensor
 from torch.fx.experimental._backward_state import BackwardState
+from torch.fx.experimental.symbolic_shapes import guard_or_false
 from torch.multiprocessing.reductions import StorageWeakRef
 from torch.types import IntLikeType
 from torch.utils._python_dispatch import (
@@ -1894,6 +1899,13 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
     base_groups: dict[int, list[int]] = field(
         default_factory=lambda: collections.defaultdict(list)
     )
+    # base_idx -> (orig_idx, traced_storage_offset) for ._base=None aliases that
+    # took the mixed-state rebuild-from-base path in merge_view_inputs. Only
+    # those aliases get runtime re-checks (storage-only groups are excluded).
+    # traced_storage_offset is an int when concrete at compile time, else None.
+    rebuild_check_groups: dict[int, list[tuple[int, int | None]]] = field(
+        default_factory=dict
+    )
     other_arg_indices: list[int] = field(default_factory=list)
     # Source indices (into aot_config.aot_autograd_arg_pos_to_source) of aliased
     # inputs whose concrete int storage_offset is baked into synthetic-base views.
@@ -1955,6 +1967,7 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
             flat_args_with_synthetic_bases,
             flat_args_descs_with_synthetic_bases,
             synthetic_base_info,
+            rebuild_check_groups,
         ) = merge_view_inputs(
             aot_config,
             flat_args,
@@ -2025,6 +2038,8 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
                 self.base_groups[base_idx].append(orig_idx)
         other_arg_entries.sort()
         self.other_arg_indices = [orig_idx for _, orig_idx in other_arg_entries]
+        # Exactly the aliases accepted through the mixed-state rebuild path.
+        self.rebuild_check_groups = rebuild_check_groups
 
         self.concrete_storage_offset_source_indices = []
         for group in self.base_groups.values():
@@ -2137,6 +2152,7 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
         from .codegen import PySourceBuilder
 
         base_groups = self.base_groups
+        rebuild_check_groups = self.rebuild_check_groups
         other_indices = self.other_arg_indices
 
         num_bases = len(base_groups)
@@ -2148,7 +2164,14 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
             args="args",
             artifact_name="synthetic_base_wrapper",
         )
-        buf.bind(torch=torch, _compiled_fn_=compiled_fn)
+        bind_kwargs: dict[str, Any] = {"torch": torch, "_compiled_fn_": compiled_fn}
+        # Only needed for mixed-state rebuild checks; avoid pulling a private
+        # helper into every synthetic-base standalone artifact.
+        if rebuild_check_groups:
+            bind_kwargs["_compute_required_storage_length_"] = (
+                compute_required_storage_length
+            )
+        buf.bind(**bind_kwargs)
 
         with buf.indent():
             buf.writeline(f"_bases = [None] * {num_bases}")
@@ -2174,6 +2197,74 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
                     )
                     buf.writeline(f"_b.set_(args[{first_orig}].untyped_storage())")
                     buf.writeline(f"_bases[{base_idx}] = _b")
+                # Re-validate mixed-state rebuild assumptions that are not
+                # TensorCheck-guarded under static shapes: base offset 0,
+                # contiguity, alias conj/neg, alias storage offset, extent.
+                rebuild_aliases = rebuild_check_groups.get(base_idx, [])
+                if rebuild_aliases:
+                    buf.writeline(f"_sb = _bases[{base_idx}]")
+                    buf.writeline(
+                        "if _sb.storage_offset() != 0 or not _sb.is_contiguous():"
+                    )
+                    with buf.indent():
+                        msg = buf.bind_value(
+                            "_sb_geom_err",
+                            "aot_autograd() input mutation on aliased views requires a "
+                            "contiguous base at storage offset 0 (got a different base "
+                            "geometry than at compile time). Clone the inputs or keep "
+                            "the base geometry stable across calls.",
+                        )
+                        buf.writeline(
+                            f"raise RuntimeError({msg} + f' base storage_offset={{_sb.storage_offset()}}, "
+                            f"is_contiguous={{_sb.is_contiguous()}}')"
+                        )
+                    for alias_i, traced_off in rebuild_aliases:
+                        buf.writeline(f"_alias = args[{alias_i}]")
+                        buf.writeline(
+                            "if _alias.is_conj() != _sb.is_conj() or "
+                            "_alias.is_neg() != _sb.is_neg():"
+                        )
+                        with buf.indent():
+                            msg = buf.bind_value(
+                                f"_conj_err_{alias_i}",
+                                f"aot_autograd() input {alias_i} has conj/neg bits that "
+                                "differ from its shared base (as_strided rebuild would "
+                                "drop them). Clone the input or keep conj/neg stable.",
+                            )
+                            buf.writeline(f"raise RuntimeError({msg})")
+                        if traced_off is not None:
+                            # gen_alias_from_base bakes the traced storage_offset
+                            # into as_strided; Dynamo TensorCheck does not guard
+                            # it under static shapes, so a later call with a
+                            # different alias offset would silently read the
+                            # wrong slice.
+                            buf.writeline(
+                                f"if _alias.storage_offset() != {traced_off}:"
+                            )
+                            with buf.indent():
+                                msg = buf.bind_value(
+                                    f"_off_err_{alias_i}",
+                                    f"aot_autograd() input {alias_i} storage_offset "
+                                    f"changed from {traced_off} since compile time; "
+                                    "the rebuilt view would read the wrong slice. "
+                                    "Clone the input or keep the offset stable.",
+                                )
+                                buf.writeline(
+                                    f"raise RuntimeError({msg} + f' got {{_alias.storage_offset()}}')"
+                                )
+                        buf.writeline(
+                            "if _compute_required_storage_length_("
+                            "_alias.size(), _alias.stride(), _alias.storage_offset()) "
+                            "> _sb.numel():"
+                        )
+                        with buf.indent():
+                            msg = buf.bind_value(
+                                f"_ext_err_{alias_i}",
+                                f"aot_autograd() input {alias_i} extends beyond its "
+                                "shared base; mutations outside the base would be "
+                                "lost. Clone the input or keep it within the base.",
+                            )
+                            buf.writeline(f"raise RuntimeError({msg})")
 
             other_items = ", ".join(f"args[{orig}]" for orig in other_indices)
             buf.writeline(f"_new_args = _bases + [{other_items}]")
@@ -2250,6 +2341,16 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
 #     // (2) a and b both don't require gradients. Create a base from the storage
 #     //     assert a._base is None and b._base is None
 #     //     base = torch.Tensor(a.storage())
+#     // (3) inference graph where some of the aliases have a ._base and the rest have
+#     //     ._base=None (e.g. an expand returned by Inductor next to a no-op view that kept
+#     //     ._base, #205159). If the shared ._base is contiguous, starts at storage offset 0
+#     //     and every alias with ._base=None lies within its numel elements (and matches its
+#     //     conj/neg bits), use it as the base. Otherwise (nonzero offset, non-contiguous
+#     //     base, mismatched conj/neg, or an alias reaching outside of it) we raise.
+#     //     A runtime check in the synthetic-base wrapper re-validates these
+#     //     properties on later calls. Under static shapes Dynamo TensorCheck
+#     //     does not guard storage_offset or ._base; under dynamic shapes
+#     //     guard_or_false may install a guard on a backed symbolic offset.
 #     a_updated, out = traced_forward(base)
 #     a.copy_(a_updated)
 #     return out
@@ -2284,9 +2385,16 @@ def merge_view_inputs(
     *,
     # The autograd case currently has more restrictions than the inference case.
     is_inference: bool,
-) -> tuple[list[Any], list[AOTInput], list[int | tuple[int, torch.Tensor]] | None]:
+) -> tuple[
+    list[Any],
+    list[AOTInput],
+    list[int | tuple[int, torch.Tensor]] | None,
+    dict[int, list[tuple[int, int | None]]],
+]:
     if fwd_inputs_descs is None:
         fwd_inputs_descs = [DummyAOTInput(i) for i in range(len(fwd_inputs))]
+    # Populated only for mixed-state rebuild-from-base aliases (not storage-only).
+    rebuild_check_groups: dict[int, list[tuple[int, int | None]]] = {}
 
     def _are_differentiable_views(view1: torch.Tensor, view2: torch.Tensor) -> bool:
         if view1 is view2:
@@ -2305,6 +2413,34 @@ def merge_view_inputs(
         if view2._base is not None and view2.dtype != view2._base.dtype:
             return False
         return True
+
+    def _rebuild_from_base_failure(
+        view: torch.Tensor, base: torch.Tensor
+    ) -> str | None:
+        # A contiguous base at storage offset 0 covers exactly elements
+        # [0, numel), so a view whose required storage length fits in numel
+        # lies within it. guard_or_false installs a guard for backed symbols
+        # (e.g. specializing a symbolic storage_offset to 0) and returns False
+        # for unbacked ones, in which case we fall back to raising.
+        # gen_alias_from_base's as_strided fallback ignores conj/neg, so those
+        # bits must match too.
+        if not guard_or_false(base.storage_offset() == 0):
+            return "synthetic base has nonzero storage offset"
+        if not is_contiguous_or_false(base):
+            return "synthetic base is not contiguous"
+        if view.is_conj() != base.is_conj() or view.is_neg() != base.is_neg():
+            return "alias and synthetic base have mismatched conj/neg bits"
+        if not guard_or_false(
+            compute_required_storage_length(
+                view.size(),
+                view.stride(),
+                # pyrefly: ignore [bad-argument-type]
+                view.storage_offset(),
+            )
+            <= base.numel()
+        ):
+            return "alias extends beyond the synthetic base"
+        return None
 
     def _format_input(idx: int) -> str:
         if (
@@ -2325,7 +2461,7 @@ def merge_view_inputs(
         )
     if not [info for info in mutated_input_info if info.mutates_data]:
         # Return early when there are no mutations.
-        return fwd_inputs, fwd_inputs_descs, None
+        return fwd_inputs, fwd_inputs_descs, None, rebuild_check_groups
     # Read once, so the two overlap guards below agree on it.
     use_partition_guard = _use_storage_overlap_partition_guard()
 
@@ -2416,9 +2552,6 @@ def merge_view_inputs(
             for i in aliased_input_indices
             if fwd_inputs[i]._base is not None
         ]
-        aliases_with_none_bases = [
-            fwd_inputs[i] for i in aliased_input_indices if fwd_inputs[i]._base is None
-        ]
         synthetic_base_desc: AOTInput
         if len(non_none_bases) == 0:
             # Case where none of the aliases have a ._base
@@ -2456,7 +2589,11 @@ def merge_view_inputs(
             synthetic_base.set_(example_alias.untyped_storage())
             synthetic_base_desc = SyntheticBaseAOTInput(fwd_inputs_descs[example_idx])
         else:
-            # Case where all of the aliases require gradients, and have the same _base.
+            # Case where the aliases with a ._base all share one real ._base, and
+            # that is the synthetic base. Aliases with ._base=None must be the
+            # synthetic base itself, except in an inference graph where they may
+            # also be views that lie within a contiguous base at storage
+            # offset 0 (see below).
             i, synthetic_base = non_none_bases[0]
             synthetic_base_desc = ViewBaseAOTInput(fwd_inputs_descs[i])
             for j, other_base in non_none_bases[1:]:
@@ -2466,24 +2603,41 @@ def merge_view_inputs(
                         f"Aliased inputs share storage but have different autograd ._base tensors: "
                         f"{_format_input(i)} and {_format_input(j)} have ._base fields that point to different tensors."
                     )
-            for alias in aliases_with_none_bases:
-                if alias is not synthetic_base:
-                    none_base_indices = [
-                        _format_input(k)
-                        for k in aliased_input_indices
-                        if fwd_inputs[k]._base is None
-                    ]
-                    has_base_indices = [
-                        _format_input(k)
-                        for k in aliased_input_indices
-                        if fwd_inputs[k]._base is not None
-                    ]
-                    raise AssertionError(
-                        f"aot_autograd() does not yet handle non-differentiable view input mutations. "
-                        f"Aliased inputs share storage but have mixed autograd ._base states: "
-                        f"{has_base_indices} have ._base set, while "
-                        f"{none_base_indices} have ._base=None (and are not the synthetic base)."
+            # In an inference graph there is no autograd graph to preserve, so a
+            # ._base=None alias (e.g. an expand returned by Inductor next to a
+            # no-op view that kept ._base, #205159) can be regenerated from
+            # synthetic_base with as_strided. That is only correct when
+            # synthetic_base is contiguous and starts at storage offset 0 (the
+            # offset that gen_alias_from_base adds is counted from the storage
+            # start), the alias lies within its numel elements, and conj/neg
+            # bits match (as_strided ignores those bits). synthetic_base is
+            # the only tensor passed to the graph, so mutations outside of it
+            # are lost. The synthetic-base runtime wrapper re-checks these
+            # properties on later calls.
+            # In training the pairwise check above already guarantees that a
+            # ._base=None alias is synthetic_base, so this is an invariant.
+            for alias_i in aliased_input_indices:
+                alias = fwd_inputs[alias_i]
+                if alias._base is not None or alias is synthetic_base:
+                    continue
+                reason = (
+                    _rebuild_from_base_failure(alias, synthetic_base)
+                    if is_inference
+                    else "mixed ._base states are not supported when tracing the joint"
+                )
+                if reason is None:
+                    off = alias.storage_offset()
+                    traced_off = off if isinstance(off, int) else None
+                    rebuild_check_groups.setdefault(len(base_args), []).append(
+                        (alias_i, traced_off)
                     )
+                    continue
+                raise AssertionError(
+                    f"aot_autograd() does not yet handle non-differentiable view input mutations. "
+                    f"Aliased inputs share storage but have mixed autograd ._base states: "
+                    f"{_format_input(alias_i)} has ._base=None and cannot be rebuilt from "
+                    f"the shared synthetic base ({reason})."
+                )
         base_args.append(synthetic_base)
         base_args_descs.append(synthetic_base_desc)
         for curr_view_idx in aliased_input_indices:
@@ -2501,7 +2655,7 @@ def merge_view_inputs(
                 f"got {len(other_args)} != {len(fwd_inputs)}"
             )
         # If no synthetic bases are necessary, just return the original inputs.
-        return fwd_inputs, fwd_inputs_descs, None
+        return fwd_inputs, fwd_inputs_descs, None, rebuild_check_groups
     else:
         from torch.fx.experimental.symbolic_shapes import SymIntEqByExpr
 
@@ -2552,6 +2706,7 @@ def merge_view_inputs(
             args_to_functionalization,
             args_to_functionalization_descs,
             post_processed_calling_convention_meta,
+            rebuild_check_groups,
         )
 
 

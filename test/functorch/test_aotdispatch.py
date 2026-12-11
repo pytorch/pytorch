@@ -4007,24 +4007,181 @@ def forward(self, arg0_1, arg1_1):
             """aot_autograd() does not yet handle non-differentiable view input mutations. Aliased inputs share storage but have different autograd ._base tensors: input 0 (a) and input 1 (b) have ._base fields that point to different tensors.""",
         )
 
-    def test_merge_view_inputs_error_mixed_base_states(self):
-        # Inference mode (no requires_grad) skips site-1, reaching site-3.
-        def make_inputs():
-            x = torch.randn(10)
-            v1 = x[0:5]  # _base = x
-            v2 = torch.empty(5)
-            v2.set_(x.untyped_storage(), 0, (5,), (1,))  # _base=None
-            return [v1, v2]
+    def test_merge_view_inputs_mixed_base_states_inference(self):
+        # https://github.com/pytorch/pytorch/issues/205159
+        # Without gradients, aliased inputs where only some have ._base set
+        # (a backend may return an alias with ._base=None next to one that kept
+        # it) are merged into the shared ._base instead of raising, as long as
+        # the ._base=None alias lies within its numel elements.
+        def f(a, b):
+            a.mul_(2)
+            return a + b[:5]
 
-        def fn(a, b):
+        def inp_callable():
+            x = torch.arange(10.0)
+            v1 = x[0:5]  # _base = x
+            v2 = x.detach()  # _base=None
+            return [x], [v1, v2]
+
+        self.verify_aot_autograd(f, inp_callable, test_mutation=True)
+        self.verify_aot_autograd(f, inp_callable, test_mutation=True, dynamic=True)
+
+    def _mixed_base_states_inputs(self, base_offset, other_offset, other_size):
+        st = torch.arange(16.0).untyped_storage()
+        x = torch.empty(0)
+        x.set_(st, base_offset, (8,), (1,))
+        v1 = x[0:4]  # _base = x
+        v2 = torch.empty(0)
+        v2.set_(st, other_offset, (other_size,), (1,))  # _base=None
+        return x, v1, v2
+
+    def test_merge_view_inputs_mixed_base_states_nonzero_offset(self):
+        # https://github.com/pytorch/pytorch/issues/205159
+        # When the shared ._base does not start at storage offset 0, regenerating
+        # the ._base=None alias from it used to count the offset twice and
+        # silently read the wrong elements. It must raise instead.
+        def f(a, b):
             a.mul_(2)
             return a + b
 
         self._check_merge_view_inputs_error(
-            fn,
-            make_inputs,
-            """aot_autograd() does not yet handle non-differentiable view input mutations. Aliased inputs share storage but have mixed autograd ._base states: ['input 0 (a)'] have ._base set, while ['input 1 (b)'] have ._base=None (and are not the synthetic base).""",
+            f,
+            lambda: self._mixed_base_states_inputs(2, 2, 4)[1:],
+            """aot_autograd() does not yet handle non-differentiable view input mutations. Aliased inputs share storage but have mixed autograd ._base states: input 1 (b) has ._base=None and cannot be rebuilt from the shared synthetic base (synthetic base has nonzero storage offset).""",
         )
+
+    def test_merge_view_inputs_mixed_base_states_non_contiguous_base(self):
+        # A non-contiguous ._base has holes: elements inside its min/max range
+        # are not written back, so mutations of an alias there would be lost.
+        # v2 fits in x.numel() and overlaps a, so only contiguity rejects it.
+        def f(a, b):
+            b.mul_(2)
+            return a + b[:2]
+
+        def make_inputs():
+            st = torch.arange(8.0).untyped_storage()
+            x = torch.empty(0)
+            x.set_(st, 0, (4,), (2,))
+            v2 = torch.empty(0)
+            v2.set_(st, 0, (4,), (1,))
+            return [x[0:2], v2]
+
+        self._check_merge_view_inputs_error(
+            f,
+            make_inputs,
+            """aot_autograd() does not yet handle non-differentiable view input mutations. Aliased inputs share storage but have mixed autograd ._base states: input 0 (b) has ._base=None and cannot be rebuilt from the shared synthetic base (synthetic base is not contiguous).""",
+        )
+
+    def test_merge_view_inputs_mixed_base_states_outside_extent(self):
+        # A ._base=None alias reaching outside of the shared ._base would be
+        # rebuilt from it and its mutations lost. It must raise instead.
+        def f(a, b):
+            b.mul_(2)
+            return a + b[:4]
+
+        self._check_merge_view_inputs_error(
+            f,
+            lambda: self._mixed_base_states_inputs(0, 2, 8)[1:],
+            """aot_autograd() does not yet handle non-differentiable view input mutations. Aliased inputs share storage but have mixed autograd ._base states: input 0 (b) has ._base=None and cannot be rebuilt from the shared synthetic base (alias extends beyond the synthetic base).""",
+        )
+
+    def test_merge_view_inputs_mixed_base_states_conj(self):
+        # gen_alias_from_base's as_strided fallback drops conj/neg bits, so a
+        # conj alias with ._base=None must not be rebuilt from a plain base.
+        def f(a, b):
+            a.mul_(2)
+            return a + b
+
+        def make_inputs():
+            x = torch.arange(4.0, dtype=torch.complex64)
+            a = x[0:2]
+            b = x[0:2].conj().detach()
+            return [a, b]
+
+        self._check_merge_view_inputs_error(
+            f,
+            make_inputs,
+            """aot_autograd() does not yet handle non-differentiable view input mutations. Aliased inputs share storage but have mixed autograd ._base states: input 1 (b) has ._base=None and cannot be rebuilt from the shared synthetic base (alias and synthetic base have mismatched conj/neg bits).""",
+        )
+
+    def test_merge_view_inputs_mixed_base_states_runtime_offset_check(self):
+        # The rebuild assumptions are checked only at trace time for the first
+        # inputs; a later call whose ._base has a nonzero storage offset must
+        # fail loudly instead of returning wrong values.
+        def f(a, b):
+            out = a + b[:5]
+            a.mul_(2)
+            return out
+
+        def make_ok():
+            x = torch.arange(10.0)
+            return [x[0:5], x.detach()]
+
+        def make_bad():
+            y = torch.empty(0)
+            y.set_(torch.arange(12.0).untyped_storage(), 2, (10,), (1,))
+            return [y[0:5], y.detach()]
+
+        torch._dynamo.reset()
+        compiled = torch.compile(f, backend="aot_eager")
+        self.assertEqual(compiled(*make_ok()), f(*make_ok()))
+        with self.assertRaisesRegex(
+            RuntimeError,
+            r"contiguous base at storage offset 0",
+        ):
+            compiled(*make_bad())
+
+    def test_merge_view_inputs_mixed_base_states_runtime_alias_offset_check(self):
+        # gen_alias_from_base bakes the traced alias storage_offset into
+        # as_strided, and TensorCheck does not guard it under static shapes.
+        # A later call that only moves the ._base=None alias must raise.
+        def f(a, b):
+            out = a + b
+            a.mul_(2)
+            return out
+
+        def make_ok():
+            x = torch.arange(10.0)
+            a = x[0:5]
+            b = torch.empty(0)
+            b.set_(x.untyped_storage(), 0, (5,), (1,))
+            return [a, b]
+
+        def make_bad():
+            x = torch.arange(10.0)
+            a = x[0:5]
+            b = torch.empty(0)
+            b.set_(x.untyped_storage(), 3, (5,), (1,))
+            return [a, b]
+
+        torch._dynamo.reset()
+        compiled = torch.compile(f, backend="aot_eager")
+        self.assertEqual(compiled(*make_ok()), f(*make_ok()))
+        with self.assertRaisesRegex(
+            RuntimeError,
+            r"storage_offset changed from 0",
+        ):
+            compiled(*make_bad())
+
+    def test_merge_view_inputs_storage_only_no_runtime_rebuild_check(self):
+        # Storage-only groups (every alias has ._base=None) must not get the
+        # mixed-state runtime rebuild checks. A conj mismatch here used to raise
+        # a misleading mixed-state RuntimeError on every call when checks were
+        # attached to all ._base=None aliases.
+        def f(a, b):
+            a.mul_(2)
+            return a.real + b.real
+
+        def make_inputs():
+            x = torch.arange(4.0, dtype=torch.complex64)
+            a = x.detach()
+            b = x.conj().detach()
+            return [a, b]
+
+        torch._dynamo.reset()
+        compiled = torch.compile(f, backend="aot_eager")
+        # Must not raise the mixed-state rebuild RuntimeError.
+        compiled(*make_inputs())
 
     def test_output_aliases_multiple_inputs_get_correct_one(self):
         # a and b are aliased, but have different shapes
