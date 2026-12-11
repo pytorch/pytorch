@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import bisect
 import collections
 import dataclasses
 import heapq
+import itertools
 import logging
+import math
 from typing import TYPE_CHECKING, TypedDict
 
 import torch
@@ -690,33 +693,24 @@ def topological_sort_lpmf(
         (ii) otherwise, pick the one with the lowest mem1 value.
     """
 
-    class NodeInfo(TypedDict):
-        indegree: int
-        memory_to_free: int
+    n = len(nodes)
+    if n == 0:
+        return []
 
-    class BufferInfo(TypedDict):
-        outdegree: int
-
-    node_info: dict[BaseSchedulerNode, NodeInfo] = dict()
-    buf_info: dict[SchedulerBuffer | FreeableInputBuffer, BufferInfo] = dict()
-
-    # compute nodes' number of unmet dependencies (for schedulability)
-    # initialize the list of nodes ready to be scheduled
-    nodes_to_schedule: OrderedSet[BaseSchedulerNode] = OrderedSet()
-    for node in nodes:
-        node_info[node] = {
-            "indegree": len(node.mpi_node.pred_nodes),
-            "memory_to_free": 0,
-        }
-        if node_info[node]["indegree"] == 0:
-            nodes_to_schedule.add(node)
+    sorted_nodes = sorted(
+        nodes, key=lambda node: (node.mpi_node.size, node.mpi_node.index)
+    )
+    sorted_sizes = [node.mpi_node.size for node in sorted_nodes]
+    node_to_rank = {node: r for r, node in enumerate(sorted_nodes)}
 
     # compute buffers' number of unmet successors (used to decide when to free)
-    for buf in list(name_to_buf.values()) + list(name_to_freeable_input_buf.values()):
-        buf_info[buf] = {
-            "outdegree": len(buf.mpi_buffer.succ_nodes)
-            + (1 if buf.get_name() in graph_outputs else 0)
-        }
+    buf_outdegree: dict[SchedulerBuffer | FreeableInputBuffer, int] = {
+        buf: len(buf.mpi_buffer.succ_nodes)
+        + (1 if buf.get_name() in graph_outputs else 0)
+        for buf in itertools.chain(
+            name_to_buf.values(), name_to_freeable_input_buf.values()
+        )
+    }
 
     # initialize memory estimations
     live_memory = sum(
@@ -735,79 +729,148 @@ def topological_sort_lpmf(
     max_memory = max(live_memory, output_memory)
     memory_gap = max_memory - live_memory
 
-    # compute the amount of memory that is allocated when a node is scheduled
-    # and the amount of memory that can be freed when a node is scheduled
-    for node in nodes:
+    # compute the amount of memory that can be freed when each node is scheduled
+    memory_to_free = [0] * n
+    for r, node in enumerate(sorted_nodes):
         # 1. if a buffer read by this node is last used by this node
         for buf in node.mpi_node.pred_buffers:
-            if buf_info[buf]["outdegree"] == 1:
-                node_info[node]["memory_to_free"] += buf.mpi_buffer.size_free
+            if buf_outdegree[buf] == 1:
+                memory_to_free[r] += buf.mpi_buffer.size_free
         # 2. if a buffer written by this node is used internally and not used later
         for buf in node.get_outputs():
-            if buf_info[buf]["outdegree"] == 0:
-                node_info[node]["memory_to_free"] += buf.mpi_buffer.size_free
+            if buf_outdegree[buf] == 0:
+                memory_to_free[r] += buf.mpi_buffer.size_free
+
+    # Iterative min-segment tree over nodes sorted by (size, index).
+    # Ready leaf r stores (size - memory_to_free, index, ready_seq, r).
+    tree_size = 1 << (n - 1).bit_length()
+    inf_entry: tuple[int | float, int, int, int] = (math.inf, 0, 0, -1)
+    tree: list[tuple[int | float, int, int, int]] = [inf_entry] * (2 * tree_size)
+    size_threshold = config.size_threshold_for_succ_based_strategy
+    indegree = [len(node.mpi_node.pred_nodes) for node in sorted_nodes]
+    is_ready = [False] * n
+    ready_seq = [0] * n
+    next_seq = 0
+    succ_heap: list[tuple[int, int, int]] = []
+
+    def _seg_update(r: int) -> None:
+        i = r + tree_size
+        tree[i] = (
+            (
+                sorted_sizes[r] - memory_to_free[r],
+                sorted_nodes[r].mpi_node.index,
+                ready_seq[r],
+                r,
+            )
+            if is_ready[r]
+            else inf_entry
+        )
+        while i > 1:
+            i >>= 1
+            left, right = tree[i << 1], tree[(i << 1) | 1]
+            best = min(left, right)
+            if tree[i] == best:
+                break
+            tree[i] = best
+
+    def _seg_query(lo: int, hi: int) -> tuple[int | float, int, int, int]:
+        res = inf_entry
+        lo += tree_size
+        hi += tree_size
+        while lo < hi:
+            if lo & 1:
+                if tree[lo] < res:
+                    res = tree[lo]
+                lo += 1
+            if hi & 1:
+                hi -= 1
+                if tree[hi] < res:
+                    res = tree[hi]
+            lo >>= 1
+            hi >>= 1
+        return res
+
+    def _leftmost_ready() -> int:
+        i = 1
+        while i < tree_size:
+            left = i << 1
+            i = left if tree[left] is not inf_entry else left + 1
+        return i - tree_size
+
+    def _mark_ready(r: int, node: BaseSchedulerNode) -> None:
+        nonlocal next_seq
+        seq = next_seq
+        next_seq += 1
+        is_ready[r] = True
+        ready_seq[r] = seq
+        _seg_update(r)
+        if size_threshold > 0:
+            min_succ = min(
+                (s.mpi_node.index for s in node.mpi_node.succ_nodes), default=n
+            )
+            heapq.heappush(succ_heap, (min_succ, seq, r))
+
+    for node in nodes:
+        r = node_to_rank[node]
+        if indegree[r] == 0:
+            _mark_ready(r, node)
 
     # schedule nodes one at a time
     schedule: list[BaseSchedulerNode] = []
-    size_threshold = config.size_threshold_for_succ_based_strategy
     num_iters: int = 0
-    while num_iters < len(nodes) and nodes_to_schedule:
+    while num_iters < n and tree[1] is not inf_entry:
         # select a node to schedule:
-        if (
-            size_threshold > 0
-            and min(node.mpi_node.size for node in nodes_to_schedule) > size_threshold
-        ):
-            selected_node = min(
-                nodes_to_schedule,
-                key=lambda node: min(
-                    (
-                        succ_node.mpi_node.index
-                        for succ_node in node.mpi_node.succ_nodes
-                    ),
-                    default=len(nodes),
-                ),
-            )
+        if size_threshold > 0 and sorted_sizes[_leftmost_ready()] > size_threshold:
+            while not is_ready[succ_heap[0][2]]:
+                heapq.heappop(succ_heap)
+            selected_rank = heapq.heappop(succ_heap)[2]
         else:
-            selected_node = min(
-                nodes_to_schedule,
-                key=lambda node: (
-                    node.mpi_node.size if node.mpi_node.size > memory_gap else 0,
-                    node.mpi_node.size - node_info[node]["memory_to_free"],
-                    node.mpi_node.index,
-                ),
-            )
-        nodes_to_schedule.remove(selected_node)
+            k = bisect.bisect_right(sorted_sizes, max(memory_gap, 0))
+            best = tree[1] if k == n else (_seg_query(0, k) if k > 0 else inf_entry)
+            if best is inf_entry:
+                r_first = _leftmost_ready()
+                best = _seg_query(
+                    r_first, bisect.bisect_right(sorted_sizes, sorted_sizes[r_first])
+                )
+            selected_rank = best[3]
+
+        is_ready[selected_rank] = False
+        _seg_update(selected_rank)
+        selected_node = sorted_nodes[selected_rank]
         schedule.append(selected_node)
         num_iters += 1
 
         # update memory usage
-        live_memory += selected_node.mpi_node.size
+        live_memory += sorted_sizes[selected_rank]
         max_memory = max(max_memory, live_memory)
-        live_memory -= node_info[selected_node]["memory_to_free"]
+        live_memory -= memory_to_free[selected_rank]
         memory_gap = max_memory - live_memory
 
-        # update successor nodes and nodes_to_schedule
+        # update successor nodes and ready set
         for succ_node in selected_node.mpi_node.succ_nodes:
-            if node_info[succ_node]["indegree"] <= 0:
-                raise AssertionError(
-                    f"expected positive indegree, got {node_info[succ_node]['indegree']}"
-                )
-            node_info[succ_node]["indegree"] -= 1
-            if node_info[succ_node]["indegree"] == 0:
-                nodes_to_schedule.add(succ_node)
+            sr = node_to_rank[succ_node]
+            if indegree[sr] <= 0:
+                raise AssertionError(f"expected positive indegree, got {indegree[sr]}")
+            indegree[sr] -= 1
+            if indegree[sr] == 0:
+                _mark_ready(sr, succ_node)
 
-        # update predecessor nodes
+        # update predecessor buffers
         for buf in selected_node.mpi_node.pred_buffers:
-            if buf_info[buf]["outdegree"] <= 0:
+            if buf_outdegree[buf] <= 0:
                 raise AssertionError(
-                    f"expected positive outdegree, got {buf_info[buf]['outdegree']}"
+                    f"expected positive outdegree, got {buf_outdegree[buf]}"
                 )
-            buf_info[buf]["outdegree"] -= 1
-            if buf_info[buf]["outdegree"] == 1:
+            buf_outdegree[buf] -= 1
+            if buf_outdegree[buf] == 1 and buf.mpi_buffer.size_free:
+                size_free = buf.mpi_buffer.size_free
                 for succ_node in buf.mpi_buffer.succ_nodes:
-                    node_info[succ_node]["memory_to_free"] += buf.mpi_buffer.size_free
+                    sr = node_to_rank[succ_node]
+                    memory_to_free[sr] += size_free
+                    if is_ready[sr]:
+                        _seg_update(sr)
 
-    if num_iters > len(nodes):
+    if num_iters > n:
         raise RuntimeError("Failed to schedule, while loop ran too long for lpmf")
 
     return schedule

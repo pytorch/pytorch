@@ -59,6 +59,67 @@ class TestFreeableInputBuf(TestCase):
         )
 
 
+class TestTopologicalSortLpmf(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    @staticmethod
+    def _make_graph(specs, edges, graph_outputs=()):
+        class FakeBuf:
+            def __init__(self, name, size):
+                self._name = name
+                self.mpi_buffer = memory.MemoryPlanningInfoForBuffer(
+                    size_alloc=size, size_free=size
+                )
+
+            def get_name(self):
+                return self._name
+
+        class FakeNode:
+            def __init__(self, idx, buf):
+                self._buf = buf
+                self.mpi_node = memory.MemoryPlanningInfoForNode(
+                    index=idx, size=buf.mpi_buffer.size_alloc
+                )
+
+            def get_outputs(self):
+                return [self._buf]
+
+        name_to_buf = {name: FakeBuf(name, sz) for name, sz in specs}
+        nodes = [FakeNode(i, name_to_buf[name]) for i, (name, _) in enumerate(specs)]
+        for src, dst in edges:
+            u, v = nodes[src], nodes[dst]
+            u.mpi_node.succ_nodes.add(v)
+            v.mpi_node.pred_nodes.add(u)
+            buf = u.get_outputs()[0]
+            buf.mpi_buffer.succ_nodes.add(v)
+            buf.mpi_buffer.succ_nodes_for_ordering.add(v)
+            v.mpi_node.pred_buffers.add(buf)
+        return nodes, {}, name_to_buf, OrderedSet(graph_outputs)
+
+    def test_empty_dynamic_free_and_size_threshold(self):
+        self.assertEqual(memory.topological_sort_lpmf([], {}, {}, OrderedSet()), [])
+
+        # Shared buffer b0 (size 100) has consumers n1 (20) and n2 (50).
+        # Scheduling n1 drops b0 outdegree to 1, dynamically raising ready node
+        # n2's memory_to_free (delta -50) so n2 beats newly ready n3 (delta -20).
+        specs = [("b0", 100), ("b1", 20), ("b2", 50), ("b3", 50), ("b4", 10)]
+        edges = [(0, 1), (0, 2), (1, 3), (2, 4)]
+        nodes, freeable, name_to_buf, gouts = self._make_graph(specs, edges, ("b4",))
+        order = memory.topological_sort_lpmf(nodes, freeable, name_to_buf, gouts)
+        self.assertEqual([n.mpi_node.index for n in order], [0, 1, 2, 4, 3])
+
+        # When all ready nodes exceed size_threshold, LPMF selects by smallest
+        # successor index (n1 -> n3 beats n0 -> n4), then resumes LPMF on small nodes.
+        specs_t = [("t0", 200), ("t1", 200), ("t2", 200), ("t3", 10), ("t4", 10)]
+        edges_t = [(0, 4), (1, 3)]
+        nodes_t, freeable_t, bufs_t, gouts_t = self._make_graph(
+            specs_t, edges_t, ("t3", "t4")
+        )
+        with config.patch("size_threshold_for_succ_based_strategy", 50):
+            order_t = memory.topological_sort_lpmf(nodes_t, freeable_t, bufs_t, gouts_t)
+        self.assertEqual([n.mpi_node.index for n in order_t], [1, 3, 0, 4, 2])
+
+
 class Foo(torch.nn.Module):
     """
     The default compiled graph is
