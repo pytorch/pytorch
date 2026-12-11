@@ -13,7 +13,9 @@ from .._work import _validate_timeout
 
 
 if TYPE_CHECKING:
-    from ._memory import NIXLMemoryView, NIXLRemoteBuffer
+    from collections.abc import Sequence
+
+    from ._memory import _StorageRegistration, NIXLMemoryView
     from ._transport import NIXLTransport
 
 
@@ -107,19 +109,22 @@ class _NIXLWork(_PollingWork):
     def __init__(
         self,
         transport: NIXLTransport,
-        local: NIXLMemoryView,
-        remote: NIXLRemoteBuffer,
-        timeout: float,
+        views: list[NIXLMemoryView],
+        timeout: float | None,
+        storages: Sequence[_StorageRegistration] = (),
     ) -> None:
         super().__init__(timeout)
         self._transport = transport
-        self._buffers = (local, remote)
+        self._views = views
+        self._storages = tuple(storages)
         self._descriptors: Any = None
         self._handle: Any = None
         self._state = "PROC"
         self._done = False
 
     def _poll(self) -> bool:
+        if self._done:
+            return True
         transport = self._transport
         if not transport._operation_lock.acquire(blocking=False):
             return False
@@ -148,9 +153,10 @@ class _NIXLWork(_PollingWork):
                 transport._closing = True
                 if self._error is None:
                     self._error = error
-            # Each Work represents one request; completed Works are never reset.
-            self._done = True
             transport._pending.pop(id(self))
+            # Lock-free readers use the recorded error and finalized bookkeeping.
+            # Publish completion last; completed Works are never reset.
+            self._done = True
             # Completion ends this Work, not the lifetime of exposed registrations.
             # unregister_memory()/close() remove the transport's retention root.
             return True

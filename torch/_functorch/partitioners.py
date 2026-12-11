@@ -30,6 +30,7 @@ from torch._functorch._activation_checkpointing.ac_logging_utils import (
 )
 from torch._functorch._aot_autograd.streams import _SYNC_OPS
 from torch._functorch._aot_autograd.utils import is_with_effects
+from torch._higher_order_ops.user_kernel_hop import is_user_kernel_functional_hop
 from torch._inductor import config as inductor_config
 from torch._inductor.custom_graph_pass import (
     CustomKnapsackSolver,
@@ -44,7 +45,7 @@ from torch._library.opaque_object import is_opaque_value
 from torch._library.utils import is_builtin
 from torch._logging import LazyString, trace_structured
 from torch._logging._internal import trace_log
-from torch._subclasses.fake_tensor import extract_tensor_metadata
+from torch._subclasses.fake_tensor import extract_tensor_metadata, is_fake_tensor
 from torch._subclasses.meta_utils import is_sparse_any
 from torch.fx.experimental._backward_state import BackwardState
 from torch.fx.experimental.proxy_tensor import is_sym_node, py_sym_types
@@ -175,7 +176,7 @@ class MinCutOptions:
 
 
 def must_recompute(node: fx.Node) -> bool:
-    return node.meta.get("recompute", None) in [
+    return node.op != "placeholder" and node.meta.get("recompute", None) in [
         CheckpointPolicy.MUST_RECOMPUTE,
         CheckpointPolicy.PREFER_RECOMPUTE,
     ]
@@ -709,7 +710,7 @@ def _extract_graph_with_inputs_outputs(
 def is_non_builtin_to_include(node: fx.Node) -> bool:
     return config.is_non_builtin_to_include and (
         (isinstance(node.target, torch._ops.OpOverload) and not is_builtin(node.target))
-        or node.target == torch.ops.higher_order.triton_kernel_wrapper_functional
+        or is_user_kernel_functional_hop(node.target)
     )
 
 
@@ -1374,11 +1375,11 @@ def _extract_fwd_bwd_modules(
     # Stamp is_static_input on primal placeholders for the backward
     # compiler; see Note: [static_input_idxs semantics] in
     # torch/_inductor/compile_fx.py. This must happen here, while primals
-    # are still 1:1 with flat forward inputs, because staticness is tracked
-    # positionally (static_lifetime_input_nodes derives from
-    # fw_metadata.static_input_indices) and the backward graph's input
-    # ordering destroys that correspondence. The meta dict is shared by
-    # reference with the extracted fwd/bwd placeholder nodes
+    # are still in joint-graph input order, because staticness is tracked
+    # positionally: static_lifetime_input_indices are positions among the
+    # joint graph's primal placeholders, effect tokens included, and the
+    # backward graph's input ordering destroys that correspondence. The meta
+    # dict is shared by reference with the extracted fwd/bwd placeholder nodes
     # (_extract_graph_with_inputs_outputs), so the stamp is visible on
     # bw_module's placeholders regardless of how saving reorders them.
     #
@@ -1700,9 +1701,7 @@ def default_partition(
     distributed_enabled = torch.distributed.is_available()
 
     def is_tensor(node: fx.Node) -> bool:
-        return "tensor_meta" in node.meta or isinstance(
-            node.meta.get("val"), torch._subclasses.FakeTensor
-        )
+        return "tensor_meta" in node.meta or is_fake_tensor(node.meta.get("val"))
 
     def is_multi_output(node: fx.Node) -> bool:
         return (
@@ -2165,12 +2164,12 @@ def functionalize_rng_ops(
         if not isinstance(candidates, tuple):
             candidates = (candidates,)
 
-        for candidate in candidates:
-            if isinstance(candidate, torch.Tensor):
-                if supports_graphsafe_rng(candidate.device):
-                    return candidate.device
+        tensor_devices = [c.device for c in candidates if isinstance(c, torch.Tensor)]
+        for device in tensor_devices:
+            if supports_graphsafe_rng(device):
+                return device
 
-        return torch.device("cpu")
+        return tensor_devices[0] if tensor_devices else torch.device("cpu")
 
     def get_sample_rng_state(device: torch.device | None) -> torch.Tensor:
         from torch._guards import detect_fake_mode
@@ -2178,10 +2177,15 @@ def functionalize_rng_ops(
         fake_mode = detect_fake_mode()
         if fake_mode is None:
             raise AssertionError("fake_mode must not be None")
+        # Sample the RNG state of the op's own device, as run_and_save_rng_state
+        # returns it; its size differs per device. The size is fixed, so keep it
+        # static: a symbolic size could alias an input dim.
         with fake_mode:
-            if device is not None and supports_graphsafe_rng(device):
-                return fake_mode.from_tensor(get_device_rng_state(device))
-            return fake_mode.from_tensor(torch.get_rng_state())
+            if device is None:
+                rng_state = torch.get_rng_state()
+            else:
+                rng_state = get_device_rng_state(device)
+            return fake_mode.from_tensor(rng_state, static_shapes=True)
 
     # Step 1 - Construct a mapping of rng node between the fwd and its counterpart in bwd.
     joint_graph_rng_ops = get_rng_ops(joint_module)
@@ -2221,8 +2225,8 @@ def functionalize_rng_ops(
     devices = OrderedSet(
         get_device(node_pair["fwd"]) for node_pair in recomputable_rng_ops_map.values()
     )
-    # pyrefly: ignore [unbound-name]
-    devices.discard(torch.device("cpu"))
+    # Devices without graphsafe RNG, cpu included, don't count towards the check below.
+    devices = OrderedSet(d for d in devices if d is None or supports_graphsafe_rng(d))
     # multiple graphsafe devices won't work with cudagraphs anyway,
     # fallback to non graphsafe rng checkpointing
     multi_graphsafe_devices = len(devices) > 1
@@ -2441,9 +2445,27 @@ def cleanup_recompute_tags(
     If there are two consecutive checkpointed blocks with no operator in
     between, we would still want to stash the tensor at the boundary of
     checkpointed blocks. The following pass makes the last output node
-    non-recomputable to allow for that.
+    non-recomputable to allow for that. It also saves the results of DTensor
+    random ops, which can't be replayed.
     """
     for node in joint_module.graph.nodes:
+        if node.target is torch._prims.rng_prims.run_dtensor_rng_op:
+            # A DTensor random op draws from the generator's current state, so
+            # rerunning it in the backward would draw different values, and
+            # functionalize_rng_ops doesn't wrap it (it has no
+            # nondeterministic_seeded tag). Save its results instead.
+            if node.meta.get("recompute") == CheckpointPolicy.MUST_RECOMPUTE:
+                raise RuntimeError(
+                    "Activation checkpointing does not support MUST_RECOMPUTE for "
+                    "a random op on a DTensor: recomputing it would draw a "
+                    "different result. Use PREFER_RECOMPUTE or MUST_SAVE for it."
+                )
+            # Both the op and its getitems: the default partitioner saves through
+            # the getitems (it skips tuple-valued nodes), and min-cut bans
+            # recomputing through the op (it ignores tags on getitems).
+            for n in (node, *node.users):
+                if must_recompute(n) and (n is node or n.target is operator.getitem):
+                    n.meta["recompute"] = CheckpointPolicy.MUST_SAVE
         if must_recompute(node):
             for user in node.users:
                 if (
@@ -2531,8 +2553,8 @@ def solve_min_cut(
                     return True
         return False
 
-    def can_fuse_into_triton_kernel_wrapper_functional(a: fx.Node, b: fx.Node) -> bool:
-        if b.target != torch.ops.higher_order.triton_kernel_wrapper_functional:
+    def can_fuse_into_user_kernel_wrapper_functional(a: fx.Node, b: fx.Node) -> bool:
+        if not is_user_kernel_functional_hop(b.target):
             return False
         mutable_arg_names = b.kwargs["tensors_to_clone"]
         for name in mutable_arg_names:  # pyrefly: ignore [not-iterable]
@@ -2551,14 +2573,12 @@ def solve_min_cut(
             return True
         if can_fuse_into_auto_functionalized(a, b):
             return True
-        if can_fuse_into_triton_kernel_wrapper_functional(a, b):
+        if can_fuse_into_user_kernel_wrapper_functional(a, b):
             return True
-        if (
-            a.target is operator.getitem
-            and a.args[0].target  # pyrefly: ignore [missing-attribute]
-            is torch.ops.higher_order.triton_kernel_wrapper_functional
+        if a.target is operator.getitem and is_user_kernel_functional_hop(
+            a.args[0].target  # pyrefly: ignore [missing-attribute]
         ):
-            # if a is the output of a user triton kernel,
+            # if a is the output of a user kernel,
             # then (by default) we will not be able to fuse b into it
             return False
         return op_types.is_fusible(a) and op_types.is_fusible(b)

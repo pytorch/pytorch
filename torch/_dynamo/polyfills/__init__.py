@@ -11,12 +11,10 @@ from __future__ import annotations
 import importlib
 import sys as py_sys
 import types
-from collections import OrderedDict
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from itertools import repeat as _repeat
-from operator import eq, ge, gt, le, lt, ne
-from typing import Any, TYPE_CHECKING, TypeGuard, TypeVar
-from typing_extensions import TypeIs
+from operator import eq, ge, gt, index as _operator_index, le, lt, ne
+from typing import Any, TYPE_CHECKING, TypeVar
 
 import torch
 
@@ -27,6 +25,7 @@ C = TypeVar("C")
 
 
 if TYPE_CHECKING:
+    import re
     from types import ModuleType
 
     from ..utils import dict_keys
@@ -36,6 +35,7 @@ if TYPE_CHECKING:
     # Put the submodules here to avoid circular imports
     from . import (
         _collections as _collections,
+        _string as _string,
         builtins as builtins,
         functools as functools,
         heapq as heapq,
@@ -81,18 +81,70 @@ def _fn_with_ctx(ctx: Any, fn: Callable[..., T], *args: Any, **kwargs: Any) -> T
         return fn(*args, **kwargs)
 
 
+# Pattern.sub/subn with a callable repl: the C regex engine cannot call a
+# traced function, so rebuild the result from finditer like pattern_subx in
+# Modules/_sre/sre.c.
+def pattern_subn(
+    pattern: re.Pattern[Any], repl: Any, string: Any, count: int = 0
+) -> tuple[Any, int]:
+    count = _operator_index(count)
+    pieces = []
+    last = n = 0
+    for m in pattern.finditer(string):
+        if count and n >= count:
+            break
+        start, end = m.span()
+        if last < start:
+            pieces.append(string[last:start])
+        item = repl(m)
+        if item is not None:
+            pieces.append(item)
+        last = end
+        n += 1
+    if last < len(string):
+        pieces.append(string[last:])
+    joiner = "" if isinstance(string, str) else b""
+    return joiner.join(pieces), n
+
+
+def pattern_sub(
+    pattern: re.Pattern[Any], repl: Any, string: Any, count: int = 0
+) -> Any:
+    return pattern_subn(pattern, repl, string, count)[0]
+
+
 def index(
-    iterator: Iterator[T],
+    seq: Sequence[T],
     item: T,
-    start: int = 0,
-    end: int | None = None,
+    *bounds: object,
     not_found_msg: str = "{!r} is not in list",
 ) -> int:
-    from itertools import islice
-
-    for i, elem in islice(enumerate(iterator), start, end):
-        if elem is item or elem == item:
-            return i
+    if not bounds:
+        for i, elem in enumerate(seq):
+            if elem is item or elem == item:
+                return i
+    else:
+        if len(bounds) > 2:
+            raise TypeError(
+                f"index expected at most 3 arguments, got {len(bounds) + 1}"
+            )
+        start, stop = (*bounds, py_sys.maxsize)[:2]
+        try:
+            start, stop = _operator_index(start), _operator_index(stop)  # type: ignore[call-overload]
+        except TypeError:
+            raise TypeError(
+                "slice indices must be integers or have an __index__ method"
+            ) from None
+        if start < 0:
+            start = max(start + len(seq), 0)
+        if stop < 0:
+            stop = max(stop + len(seq), 0)
+        i = start
+        while i < stop and i < len(seq):
+            elem = seq[i]
+            if elem is item or elem == item:
+                return i
+            i += 1
     # Callers pass the message their sequence type raises in CPython, which is
     # not uniform: list/deque repr the value, tuple ignores it.
     raise ValueError(not_found_msg.format(item))
@@ -191,14 +243,6 @@ def infer_size(a: Sequence[Any], b: Sequence[Any]) -> torch.Size:
     return torch.Size(expanded_sizes)
 
 
-def impl_IS_MAPPING(a: object) -> TypeIs[Mapping[Any, Any]]:
-    return isinstance(a, Mapping)
-
-
-def impl_MATCH_SEQUENCE(a: object) -> TypeGuard[Sequence[Any]]:
-    return isinstance(a, Sequence) and not isinstance(a, (str, bytes, bytearray))
-
-
 def _match_class_attr(obj: object, name: str, seen: set[str]) -> object:
     if name in seen:
         raise TypeError(f"{type(obj)} got multiple sub-patterns for attribute {name}")
@@ -274,14 +318,15 @@ def impl_CONTAINS_OP_fallback(a: T, b: Iterable[T]) -> bool:
     # PyObject_GetIter itself falls back to PySequence_GetItem when tp_iter is NULL.
     if hasattr(b, "__iter__"):
         for x in b:
-            if x == a:
+            if x is a or x == a:
                 return True
         return False
     if hasattr(b, "__getitem__"):
         i = 0
         while True:
             try:
-                if b.__getitem__(i) == a:
+                item = b.__getitem__(i)
+                if item is a or item == a:
                     return True
                 i += 1
             except IndexError:
@@ -369,9 +414,6 @@ def dict___eq__(d: dict[T, U], other: dict[T, U]) -> bool:
     if (dict.__len__(d) != dict.__len__(other)) or (dict.keys(d) != dict.keys(other)):
         return False
 
-    if all(isinstance(a, OrderedDict) for a in (d, other)):
-        return list(dict.items(d)) == list(dict.items(other))
-
     # CPython's dict_equal uses PyObject_RichCompareBool for value
     # comparison, which has an identity shortcut (if v is w, eq is True).
     # This matters for NaN: {k: nan} == {k: nan} is True when same nan.
@@ -420,6 +462,13 @@ def dictview_richcompare(
     return all(item in self for item in other)
 
 
+def dictview_isdisjoint(self: Iterable[T], other: Iterable[T]) -> bool:
+    """Mirrors dictviews_isdisjoint in Objects/dictobject.c, without its
+    iterate-the-shorter-operand optimization, which does not change the result.
+    """
+    return not any(item in self for item in other)
+
+
 def assert_dict_equal(
     self_: Any, d1: dict[T, U], d2: dict[T, U], msg: str | None = None
 ) -> None:
@@ -436,13 +485,6 @@ def getattr_and_trace(*args: Any, **kwargs: Any) -> Any:
 def getattr_and_trace_no_nested_graph_breaks(*args: Any, **kwargs: Any) -> Any:
     with torch._dynamo.disable_nested_graph_breaks():
         return getattr_and_trace(*args, **kwargs)
-
-
-def mapping_get(obj: Mapping[T, U], key: T, value: U | None = None, /) -> U | None:
-    try:
-        return obj.__getitem__(key)
-    except KeyError:
-        return value
 
 
 def unpack_mapping_keys_and_values(
@@ -487,7 +529,7 @@ def mutable_mapping_update(
         # Merge standard mapping with PyMapping_Items
         for key, value in data.items():
             self[key] = value
-    # FIXME: Enabling the `elif`-branch below needs too many `VariableClass.call_obj_hasattr` changes.
+    # FIXME: Enabling the `elif`-branch below needs too many `tp_getattro_impl` changes.
     #   >>> class Foo:
     #   ...     def __init__(self):
     #   ...         self.keys = lambda: ['a', 'b', 'c']  # not required to be a method

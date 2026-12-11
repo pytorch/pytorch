@@ -685,11 +685,18 @@ def binary_cross_entropy(
     weight: Tensor | None = None,
     reduction: int = Reduction.MEAN.value,
 ) -> Tensor:
-    # We cannot currently model this without introducing data-dependent control flow
-    # TORCH_CHECK(
-    #     (input_val >= 0) && (input_val <= 1),
-    #     "all elements of input should be between 0 and 1"
-    # )
+    # The ATen kernels check the [0, 1] domain per element; a pointwise
+    # decomposition has to assert on the whole tensor instead. Without this the
+    # log terms below clamp to -100 and an out-of-domain value silently returns
+    # a finite loss. _assert_async is side-effectful and won't be DCE'd.
+    aten._assert_async.msg(
+        torch.all((self >= 0) & (self <= 1)),
+        "all elements of input should be between 0 and 1",
+    )
+    aten._assert_async.msg(
+        torch.all((target >= 0) & (target <= 1)),
+        "all elements of target should be between 0 and 1",
+    )
     loss = (target - 1) * torch.maximum(
         torch.log1p(-self), self.new_full((), -100)
     ) - target * torch.maximum(torch.log(self), self.new_full((), -100))
@@ -1152,6 +1159,7 @@ def col2im(
 
 @register_decomposition(aten.native_dropout_backward)
 @out_wrapper()
+@pw_cast_for_opmath_non_tensor_args
 def native_dropout_backward(grad_output: Tensor, mask: Tensor, scale: float):
     # According to the CUDA kernel implementation we should have this test;
     # but it seems to fail tests!
@@ -1331,9 +1339,9 @@ def _softmax(x: Tensor, dim: int, half_to_float: bool):
     # a contiguous tensor.
     x = x.contiguous()
     if half_to_float:
-        if x.dtype != torch.half:
+        if x.dtype not in (torch.half, torch.bfloat16):
             raise AssertionError(
-                f"half_to_float is True but x.dtype is {x.dtype}, expected torch.half"
+                f"half_to_float is True but x.dtype is {x.dtype}, expected torch.half or torch.bfloat16"
             )
     computation_dtype, result_dtype = utils.elementwise_dtypes(
         x, type_promotion_kind=utils.ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
@@ -1374,9 +1382,9 @@ def _log_softmax(x: Tensor, dim: int, half_to_float: bool):
     # returns a contiguous tensor.
     x = x.contiguous()
     if half_to_float:
-        if x.dtype != torch.half:
+        if x.dtype not in (torch.half, torch.bfloat16):
             raise AssertionError(
-                f"half_to_float is True but x.dtype is {x.dtype}, expected torch.half"
+                f"half_to_float is True but x.dtype is {x.dtype}, expected torch.half or torch.bfloat16"
             )
     computation_dtype, result_dtype = utils.elementwise_dtypes(
         x, type_promotion_kind=utils.ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
@@ -2634,7 +2642,7 @@ def batch_norm_backward(
     eps: float,
     output_mask: list[bool],
     reserve: Tensor,
-) -> tuple[Tensor, Tensor | None, Tensor | None]:
+) -> tuple[Tensor | None, Tensor | None, Tensor | None]:
     return native_batch_norm_backward(
         grad_out,
         input,
@@ -2661,7 +2669,7 @@ def native_batch_norm_backward(
     train: bool,
     eps: float,
     output_mask: list[bool],
-) -> tuple[Tensor, Tensor | None, Tensor | None]:
+) -> tuple[Tensor | None, Tensor | None, Tensor | None]:
     input_dtype = input.dtype
     if weight is not None:
         weight_dtype = weight.dtype
@@ -2722,37 +2730,38 @@ def native_batch_norm_backward(
     grad_output_sum = torch.sum(grad_out_cast, reduction_axes)  # type: ignore[arg-type]
     dot_p = torch.sum(grad_out_cast * (input_cast - mean), reduction_axes)  # type: ignore[operator]
 
-    grad_mean = _broadcast_batch_norm_backward(grad_output_sum * norm, broadcast_mask)
-    proj_scale = _broadcast_batch_norm_backward(
-        torch.mul(dot_p * norm, invstd * invstd),  # type: ignore[operator]
-        broadcast_mask,
-    )
-
-    if weight_cast is None:
-        grad_scale = _broadcast_batch_norm_backward(invstd, broadcast_mask) * 1.0  # type: ignore[arg-type]
-    else:
-        grad_scale = _broadcast_batch_norm_backward(
-            invstd * weight_cast, broadcast_mask
+    # Return None (an undefined tensor) for every output whose output_mask
+    # entry is False, like the native CPU/CUDA kernels. (The cudnn / miopen /
+    # mkldnn backward kernels ignore the mask and return all three; masked-out
+    # outputs are unused either way.)
+    grad_input = None
+    if output_mask[0]:
+        # Same op order as before the mask check, so traced graphs keep their
+        # node order.
+        grad_mean = _broadcast_batch_norm_backward(
+            grad_output_sum * norm, broadcast_mask
         )
+        proj_scale = _broadcast_batch_norm_backward(
+            torch.mul(dot_p * norm, invstd * invstd),  # type: ignore[operator]
+            broadcast_mask,
+        )
+        if weight_cast is None:
+            grad_scale = _broadcast_batch_norm_backward(invstd, broadcast_mask) * 1.0  # type: ignore[arg-type]
+        else:
+            grad_scale = _broadcast_batch_norm_backward(
+                invstd * weight_cast, broadcast_mask
+            )
+        if train:
+            proj = (input_cast - mean) * proj_scale  # type: ignore[operator]
+            grad_input = ((grad_out_cast - proj) - grad_mean) * grad_scale
+        else:
+            grad_input = grad_out_cast * grad_scale
 
-    if train:
-        proj = (input_cast - mean) * proj_scale  # type: ignore[operator]
-        grad_input = ((grad_out_cast - proj) - grad_mean) * grad_scale
-    else:
-        grad_input = grad_out_cast * grad_scale
-
-    if output_mask[1]:
-        grad_weight = dot_p * invstd
-    else:
-        grad_weight = None  # "None" doesn't work with vjp, should use zeros for vjp
-
-    if output_mask[2]:
-        grad_bias = grad_output_sum
-    else:
-        grad_bias = None  # "None" doesn't work with vjp, should use zeros for vjp
+    grad_weight = dot_p * invstd if output_mask[1] else None
+    grad_bias = grad_output_sum if output_mask[2] else None
 
     return (
-        grad_input.to(input_dtype),
+        _maybe_cast(grad_input, input_dtype),
         _maybe_cast(grad_weight, weight_dtype),
         _maybe_cast(grad_bias, weight_dtype),
     )
@@ -2890,12 +2899,12 @@ def adaptive_avg_pool2d(input: Tensor, output_size: tuple[int, int]):
     device = input.device
     shape = input.shape
     ndim = len(shape)
-    torch._check(
+    torch._check_value(
         ndim in (3, 4),
         lambda: f"adaptive_avg_pool2d(): Expected 3D or 4D tensor, but got {ndim}",
     )
     for d in input.shape[-2:]:
-        torch._check(
+        torch._check_value(
             d != 0,
             lambda: "adaptive_avg_pool2d(): Expected input to have non-zero size for "
             f"non-batch dimensions, but input has shape {tuple(shape)}.",
@@ -4051,7 +4060,7 @@ def mkldnn_one_layer_lstm(inp, hidden, params, has_biases, reverse=False):
     cx = hidden[1].unsqueeze(0)
 
     batch_sizes: list[int] = []
-    mode = 2  # third_party/ideep/include/ideep/abstract_types.hpp: ideep::rnn_kind::LSTM = 2
+    mode = 2  # aten/src/ATen/native/mkldnn/detail/IdeepUtils.h: rnn_kind::LSTM = 2
     hidden_size = hx.size(2)
     num_layers = 1
 
@@ -4586,6 +4595,16 @@ def upsample_bicubic2d_aa_vec(input, output_size, align_corners, scale_factors):
     )
 
 
+@register_decomposition(aten._upsample_inter_area2d.vec)
+@aten._upsample_inter_area2d.vec.py_impl(DispatchKey.CompositeImplicitAutograd)
+@aten._upsample_inter_area2d.vec.py_impl(DispatchKey.Autograd)
+def upsample_inter_area2d_vec(input, output_size, scale_factors):
+    osize = upsample_compute_output_size(input.size(), output_size, scale_factors)
+    scale_h = get_scale_value(scale_factors, 0)
+    scale_w = get_scale_value(scale_factors, 1)
+    return torch.ops.aten._upsample_inter_area2d(input, osize, scale_h, scale_w)
+
+
 @register_decomposition(aten._upsample_lanczos2d_aa.vec)
 @aten._upsample_lanczos2d_aa.vec.py_impl(DispatchKey.CompositeImplicitAutograd)
 @aten._upsample_lanczos2d_aa.vec.py_impl(DispatchKey.Autograd)
@@ -4627,7 +4646,7 @@ def upsample_linear1d(
     [aten.upsample_bilinear2d.default, aten.upsample_bilinear2d.out]
 )
 @aten.upsample_bilinear2d.default.py_impl(DispatchKey.Autograd)
-@out_wrapper()
+@out_wrapper(preserve_memory_format=True)
 def upsample_bilinear2d(
     input: Tensor,
     output_size: list[int],
@@ -4641,7 +4660,7 @@ def upsample_bilinear2d(
 @register_decomposition(
     [aten.upsample_trilinear3d.default, aten.upsample_trilinear3d.out]
 )
-@out_wrapper()
+@out_wrapper(preserve_memory_format=True)
 def upsample_trilinear3d(
     input: Tensor,
     output_size: list[int],
@@ -4653,6 +4672,72 @@ def upsample_trilinear3d(
     return _upsample_linear(
         input, output_size, align_corners, [scales_d, scales_h, scales_w]
     )
+
+
+def _canonicalize_trilinear(dims: list[int], total_dim: int) -> tuple[int, ...]:
+    canonical = utils.canonicalize_dims(total_dim, dims)
+    utils.validate_no_repeating_dims(canonical)
+    return canonical
+
+
+@register_decomposition([aten._trilinear.default, aten._trilinear.out])
+@out_wrapper(exact_dtype=True)
+def _trilinear(
+    i1: Tensor,
+    i2: Tensor,
+    i3: Tensor,
+    expand1: list[int],
+    expand2: list[int],
+    expand3: list[int],
+    sumdim: list[int],
+    unroll_dim: int = 1,
+) -> Tensor:
+    result_dtype = i1.dtype
+    total_dim = i1.dim() + len(expand1)
+    torch._check(
+        unroll_dim >= 0 and unroll_dim < total_dim,
+        lambda: f"unroll_dim must be in [0,{total_dim - 1}]",
+    )
+
+    _expand1, _expand2, _expand3, _sumdim = (
+        _canonicalize_trilinear(dims, total_dim)
+        for dims in (expand1, expand2, expand3, sumdim)
+    )
+
+    dims1 = [d for d in range(total_dim) if d not in _expand1]
+    dims2 = [d for d in range(total_dim) if d not in _expand2]
+    dims3 = [d for d in range(total_dim) if d not in _expand3]
+    out_dims = [d for d in range(total_dim) if d not in _sumdim]
+
+    all_expanded = set(_expand1) & set(_expand2) & set(_expand3)
+    if unroll_dim in all_expanded or any(d in all_expanded for d in out_dims):
+        sizes = [0] * total_dim
+        for t, dims in ((i1, dims1), (i2, dims2), (i3, dims3)):
+            for axis, d in enumerate(dims):
+                sizes[d] = t.shape[axis]
+        return i1.new_zeros([sizes[d] for d in out_dims])
+
+    promoted = torch.promote_types(torch.promote_types(i1.dtype, i2.dtype), i3.dtype)
+    torch._check(
+        utils.can_safe_cast_to(cast_to=result_dtype, cast_from=promoted),
+        lambda: f"result type {promoted} can't be cast to the desired output type {result_dtype}",
+    )
+
+    opmath_dtype = utils.get_computation_dtype(promoted)
+    compute_dtype = torch.float32 if promoted == torch.bool else opmath_dtype
+    i1, i2, i3 = (t.to(compute_dtype) for t in (i1, i2, i3))
+
+    dims12 = [
+        d
+        for d in range(total_dim)
+        if (d in dims1 or d in dims2) and not (d in _sumdim and d in _expand3)
+    ]
+    result = torch.einsum(i1, dims1, i2, dims2, dims12)
+    result = torch.einsum(result, dims12, i3, dims3, out_dims)
+
+    if result_dtype == torch.bool:
+        return result != 0
+    return result.to(result_dtype)
 
 
 def _compute_scale(in_size, out_size, align_corners, scale=None):
@@ -4696,7 +4781,6 @@ def _upsample_linear(
     scales: list[float | None],
 ) -> Tensor:
     # get dimensions of original image
-    n_channels = input.shape[1]
     inp_sizes = input.shape[2:]
     n_dims = len(inp_sizes)
 
@@ -4746,11 +4830,7 @@ def _upsample_linear(
     result = vs[0]
 
     # convert output to correct memory format, if necessary
-    memory_format = utils.suggest_memory_format(input)
-
-    # following "heuristic: only use channels_last path when it's faster than the contiguous path"
-    if input.device.type == "cuda" and n_channels < 16:
-        memory_format = torch.contiguous_format
+    memory_format = utils.upsample_output_memory_format(input)
 
     if not isinstance(result, torch.Tensor):
         raise AssertionError(
@@ -5453,7 +5533,7 @@ def matmul(tensor1, tensor2, *, is_out=False):
 
 @register_decomposition([aten.upsample_bicubic2d.default, aten.upsample_bicubic2d.out])
 @aten.upsample_bicubic2d.default.py_impl(DispatchKey.Autograd)
-@out_wrapper()
+@out_wrapper(preserve_memory_format=True)
 @pw_cast_for_opmath
 def upsample_bicubic2d_default(
     input: Tensor,
@@ -5537,7 +5617,7 @@ def upsample_bicubic2d_default(
         result = _sum_tensors(c1 * c2 for (c1, c2) in zip(src_y, weights_y))
 
     # convert output to correct memory format, if necessary
-    memory_format = utils.suggest_memory_format(input)
+    memory_format = utils.upsample_output_memory_format(input)
     result = result.contiguous(memory_format=memory_format)
     return result
 
@@ -5802,6 +5882,7 @@ def multi_margin_loss(
     weight: Tensor | None = None,
     reduction: int = Reduction.MEAN.value,
 ) -> Tensor:
+    orig_target_shape = target.shape
     input = torch.atleast_2d(input)
     target = torch.atleast_1d(target)
     nframe = input.shape[0]
@@ -5838,7 +5919,9 @@ def multi_margin_loss(
     elif reduction == Reduction.SUM.value:
         return z.sum() / z.shape[1]
     else:
-        return z.mean(dim=1)
+        # Like eager, an unreduced loss has the target's shape, so a 0-d
+        # target gives a 0-d loss.
+        return z.mean(dim=1).reshape(orig_target_shape)
 
 
 @register_decomposition(aten.multilabel_margin_loss_forward)
@@ -5889,6 +5972,8 @@ def multilabel_margin_loss_forward(
         z = z.sum()
     else:
         z = z.sum(dim=(0, -1))
+        if len(orig_input_shape) < 2:
+            z = z.squeeze(0)
     # result
     is_target = is_target.to(input.dtype).reshape(orig_target_shape)
     return z, is_target
@@ -5917,6 +6002,8 @@ def scaled_dot_product_flash_attention_for_cpu(
     attn_mask: Tensor | None = None,
     scale: float | None = None,
 ) -> tuple[Tensor, Tensor]:
+    from torch.fx.experimental.symbolic_shapes import statically_known_true
+
     torch._check(
         torch.is_floating_point(query),
         lambda: f"query must be FP32, FP64, BF16, FP16 but got {query.dtype}",
@@ -5933,6 +6020,8 @@ def scaled_dot_product_flash_attention_for_cpu(
         lambda: "q, k, v should have the same head size",
     )
 
+    # For these 4D CPU inputs, the current math implementation returns a
+    # contiguous (and therefore dense) output of shape (N, H, L, E).
     output, attn = aten._scaled_dot_product_attention_math.default(
         query,
         key,
@@ -5944,6 +6033,7 @@ def scaled_dot_product_flash_attention_for_cpu(
         scale=scale,
         enable_gqa=query.size(1) != key.size(1),
     )
+
     # Why this change?
     # In pre-dispatch export scaled_dot_product_attention is executed via
     # * flash_attention.
@@ -5967,11 +6057,27 @@ def scaled_dot_product_flash_attention_for_cpu(
     # Really the invariant you want to maintain is:
     # pre-dispatch op-output and its decomposed representation must
     # return tensor with same view and dims
-    output = (
-        output.permute(2, 0, 1, 3)
-        .contiguous(memory_format=torch.contiguous_format)
-        .permute(1, 2, 0, 3)
+
+    # Native/meta allocate empty_like(query), so match the query's physical
+    # dim order, e.g. (L, N, H, E) for MHA and (N, L, H, E) for BERT-style inputs.
+    output_has_same_layout_as_input = all(
+        statically_known_true(actual == expected)
+        for actual, expected in zip(output.stride(), query.stride())
     )
+
+    # TODO: Preserve exact native output strides for singleton/empty dimensions.
+    # The contiguous clone below can normalize these strides; additional handling
+    # and regression tests are needed.
+    if not output_has_same_layout_as_input:
+        physical_order, _ = utils.compute_elementwise_output_logical_to_physical_perm(
+            query
+        )
+        inverse_order = utils.invert_perm(physical_order)
+        output = (
+            output.permute(physical_order)
+            .clone(memory_format=torch.contiguous_format)
+            .permute(inverse_order)
+        )
     return output, attn
 
 
@@ -6202,16 +6308,63 @@ def max_pool2d_with_indices_backward(
     Returns:
         Gradient w.r.t. input [B, C, H_in, W_in]
     """
+
+    # MPS: Use native kernel. scatter_add has correctness issues on macOS 14
+    # (#163327) and numerical differences on macOS 15+.
+    if grad_output.device.type == "mps":
+        return NotImplemented
+
+    if not stride:
+        stride = kernel_size
+
+    def to_pair(value):
+        if isinstance(value, IntLike):
+            return [value, value]
+        if len(value) == 1:
+            return [value[0], value[0]]
+        return list(value)
+
+    kernel_size = to_pair(kernel_size)
+    stride = to_pair(stride)
+    padding = to_pair(padding)
+    dilation = to_pair(dilation)
+
+    nonoverlap = (
+        self.dim() in (3, 4)
+        and all(p == 0 for p in padding)
+        and all(d == 1 for d in dilation)
+        and all(s >= k for s, k in zip(stride, kernel_size))
+    )
+    if nonoverlap:
+        in_height, in_width = self.shape[-2:]
+        out_height, out_width = grad_output.shape[-2:]
+        h = torch.arange(in_height, device=self.device)
+        w = torch.arange(in_width, device=self.device)
+        ph = h // stride[0]
+        pw = w // stride[1]
+        valid_h = (ph < out_height) & (h < ph * stride[0] + kernel_size[0])
+        valid_w = (pw < out_width) & (w < pw * stride[1] + kernel_size[1])
+        ph = ph.clamp(0, out_height - 1)
+        pw = pw.clamp(0, out_width - 1)
+
+        # indices is produced by max_pool2d_with_indices with the same parameters.
+        # With non-overlapping windows, an input can belong to at most one output.
+        # Index the trailing H/W dims via Ellipsis so this handles both the
+        # unbatched (C, H, W) and batched (N, C, H, W) layouts.
+        selected_indices = indices[..., ph, :][..., pw]
+        selected_grads = grad_output[..., ph, :][..., pw]
+        input_indices = h[:, None] * in_width + w[None, :]
+        grad_input = torch.where(
+            valid_h[:, None] & valid_w[None, :] & (selected_indices == input_indices),
+            selected_grads,
+            0,
+        )
+        return grad_input.contiguous(memory_format=utils.suggest_memory_format(self))
     # Use native kernel in deterministic mode
     if torch.are_deterministic_algorithms_enabled():
         return NotImplemented
 
     if grad_output.is_xpu:
-        return NotImplemented
-
-    # MPS: Use native kernel. scatter_add has correctness issues on macOS 14
-    # (#163327) and numerical differences on macOS 15+.
-    if grad_output.device.type == "mps":
         return NotImplemented
 
     # Get spatial dimensions
