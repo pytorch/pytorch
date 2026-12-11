@@ -1083,6 +1083,31 @@ class VariableBuilder:
         return UserDefinedObjectVariable(value, source=source)
 
     @staticmethod
+    def create_internal_class_namespace(
+        tx: "InstructionTranslatorBase", owner: VariableTracker
+    ) -> MappingProxyVariable:
+        """Create a live class namespace proxy for an already-built owner."""
+        from .dicts import (
+            check_mapping_proxy_keys,
+            ClassNamespaceProxyDict,
+            DunderDictVariable,
+            SideEffectsProxyDict,
+        )
+
+        owner = owner.realize()
+        namespace = SideEffectsProxyDict.get_example_value_dict(owner)
+        check_mapping_proxy_keys(namespace)
+        if owner.dict_vt is None:
+            owner.dict_vt = DunderDictVariable.create(tx, owner)
+        if not isinstance(owner.dict_vt.items, ClassNamespaceProxyDict):
+            owner.dict_vt.items = ClassNamespaceProxyDict(owner, tx)
+        result = ConstDictVariable(
+            {}, source=owner.source and TypeDictSource(owner.source), mutation_type=None
+        )
+        result.items = owner.dict_vt.items  # pyrefly: ignore[bad-assignment]
+        return MappingProxyVariable(result)
+
+    @staticmethod
     def create_internal_tensor_subclass(
         value: type[torch.Tensor], source: GlobalSource
     ) -> TensorSubclassVariable:
@@ -1417,17 +1442,9 @@ class VariableBuilder:
         # This might be suboptimal compared to dict guards. But mappingproxy is
         # not very common, so its ok to guard on all keys.
         self.install_guards(GuardBuilder.MAPPING_KEYS_CHECK)
-        all_const = all(ConstantVariable.is_literal(k) for k in value)
+        from .dicts import check_mapping_proxy_keys
 
-        if not all_const:
-            unimplemented(
-                gb_type="non-const keys in mappingproxy",
-                context=f"non-const keys: {[k for k in value.keys() if not ConstantVariable.is_literal(k)]}",  # noqa: SIM118
-                explanation="Dynamo expects mappingproxy keys to be constants.",
-                hints=[
-                    "Ensure your mappingproxy keys are constants (e.g. int, float, strings)",
-                ],
-            )
+        check_mapping_proxy_keys(value)
 
         mapping = gc.get_referents(value)[0]
         mapping_vt = VariableBuilder(self.tx, MappingProxyMappingSource(self.source))(

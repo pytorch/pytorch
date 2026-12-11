@@ -2523,6 +2523,11 @@ class NestedUserFunctionVariable(BaseUserFunctionVariable):
         c = self.closure
         return c if c is not None else ConstantVariable.create(None)
 
+    def _get_globals(self, tx: "InstructionTranslatorBase") -> VariableTracker | None:
+        if self.f_globals in tx.output.side_effects:
+            return tx.output.side_effects[self.f_globals]
+        return None
+
     tp_members = {
         "__doc__": Member(
             getset_load_or_build(lambda vt: vt.get_doc(), "__doc__"),
@@ -2533,8 +2538,7 @@ class NestedUserFunctionVariable(BaseUserFunctionVariable):
             getset_set("__module__"),
         ),
         "__closure__": Member(_get_closure, readonly_setter),
-        # func_memberlist marks these READONLY; reads keep the existing path.
-        "__globals__": Member(unmodeled_get, readonly_setter),
+        "__globals__": Member(_get_globals, readonly_setter),
         "__builtins__": Member(unmodeled_get, readonly_setter),
     }
 
@@ -3180,25 +3184,13 @@ class SkipFunctionVariable(VariableTracker):
             except Unsupported as e:
                 raise StepUnsupported(e.msg) from None
         elif self.value is types.FunctionType.__get__:
-            # function.__get__(func, obj[, cls]) produces a bound method.
-            # This is called by inspect._descriptor_get when resolving
-            # descriptors during inspect.signature().
-            # Note that function.__get__ does not use the 3rd argument. The
-            # reason it still has the 3rd argument is because descriptors follow
-            # a function signature that takes 3 arguments, and other descriptors
-            # (not function.__get__) can use the 3rd argument.
-            if len(args) in (2, 3) and not kwargs:
-                func_var = args[0]
-                obj_var = args[1]
-                if isinstance(func_var, UserFunctionVariable):
-                    return UserMethodVariable(func_var, obj_var)
-            unimplemented(
-                gb_type="unsupported function.__get__ call",
-                context=f"call_function {self}, args: {args}, kwargs: {kwargs}",
-                explanation="Dynamo only supports function.__get__(func, obj[, cls]) "
-                "where func is a user-defined function.",
-                hints=[*graph_break_hints.SUPPORTABLE],
+            from .builder import VariableBuilder
+
+            owner = VariableTracker.build(tx, types.FunctionType)
+            descriptor = VariableBuilder.create_internal_wrapper_descriptor(
+                cast(types.WrapperDescriptorType, self.value), owner=owner
             )
+            return descriptor.call_function(tx, args, kwargs)
         else:
             if config.dont_skip_tracing:
                 from .. import trace_rules
