@@ -18,9 +18,11 @@ namespace torch::distributed::ibverbs {
 namespace {
 
 #ifdef __linux__
-// Symbol versions pin the ABI of each call. IBVERBS_1.1 is the base version,
-// so we do not get the IBVERBS_1.0 compat entry points that have other struct
-// layouts.
+// Symbol versions pin the ABI of each call. IBVERBS_1.1 avoids the IBVERBS_1.0
+// compat entry points that have older struct layouts. Note that
+// ibv_query_port@IBVERBS_1.1 itself writes only the 48-byte
+// _compat_ibv_port_attr prefix (through flags), so callers zero-initialize
+// abi::ibv_port_attr and read only fields within that prefix.
 constexpr const char* kVerbsBase = "IBVERBS_1.1";
 constexpr const char* kVerbsRegMrIova2 = "IBVERBS_1.8";
 constexpr const char* kVerbsDmabuf = "IBVERBS_1.12";
