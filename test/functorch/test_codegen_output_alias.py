@@ -216,22 +216,26 @@ class TestCodegenOutputAlias(TestCase):
         """
         Training path with mixed differentiable and non-differentiable
         outputs. Exercises non-differentiable output collection in
-        _transform_raw_returns codegen and backward correctness.
+        forward finalize codegen and backward correctness.
         """
-        with self._capture_codegen_source("compiled_fn_wrapper") as xform_captured:
+        with self._capture_codegen_source(
+            "compiled_function_forward"
+        ) as xform_captured:
 
             @torch.compile(backend="aot_eager")
             def f(x, y):
-                return x * 2, y.view(-1)
+                return x * 2, y.view(-1), y * 2
 
             x = torch.randn(2, 3, requires_grad=True)
             y = torch.randn(4)
-            out1, out2 = f(x, y)
+            out1, out2, out3 = f(x, y)
 
         self.assertEqual(out1, x * 2)
         self.assertEqual(out2, y.view(-1))
+        self.assertEqual(out3, y * 2)
         self.assertTrue(out1.requires_grad)
         self.assertFalse(out2.requires_grad)
+        self.assertFalse(out3.requires_grad)
 
         out1.sum().backward()
         self.assertEqual(x.grad, torch.full((2, 3), 2.0))
@@ -239,8 +243,10 @@ class TestCodegenOutputAlias(TestCase):
         self.assertEqual(
             len(xform_captured),
             1,
-            "Expected compiled_fn_wrapper codegen artifact to be emitted",
+            "Expected compiled_function_forward codegen artifact to be emitted",
         )
+        # The aliased output (index 1) is a TensorAlias, so only out3 is marked
+        self.assertIn("ctx.mark_non_differentiable(raw_returns[2])", xform_captured[0])
 
     def test_training_path_mutation_and_alias(self):
         """
@@ -446,11 +452,11 @@ class TestCodegenOutputAlias(TestCase):
 
     def test_xform_unsafe_view_output(self):
         """
-        _transform_raw_returns codegen: when an output is a view of an
+        forward finalize codegen: when an output is a view of an
         intermediate and is the only output aliasing that intermediate
         (unsafe_view_alias), the codegen emits an _unsafe_view call.
         """
-        with self._capture_codegen_source("compiled_fn_wrapper") as captured:
+        with self._capture_codegen_source("compiled_function_forward") as captured:
 
             @torch.compile(backend="aot_eager")
             def f(x):
@@ -471,14 +477,14 @@ class TestCodegenOutputAlias(TestCase):
     @skipIfTorchDynamo("dynamo handles metadata mutations in-graph")
     def test_xform_metadata_only_mutation(self):
         """
-        _transform_raw_returns codegen: when an input has a metadata-only
+        forward finalize codegen: when an input has a metadata-only
         mutation (mutates_metadata=True, mutates_data=False), the codegen
         wraps the corresponding mutated input return in TensorAlias.
         Uses aot_function directly because dynamo handles metadata
-        mutations in-graph, so they never reach the _transform_raw_returns
+        mutations in-graph, so they never reach the forward finalize
         codegen path.
         """
-        with self._capture_codegen_source("compiled_fn_wrapper") as captured:
+        with self._capture_codegen_source("compiled_function_forward") as captured:
 
             def f(a, b):
                 a.transpose_(1, 0)
@@ -494,6 +500,33 @@ class TestCodegenOutputAlias(TestCase):
 
         self.assertEqual(len(captured), 1)
         self.assertIn("TensorAlias", captured[0])
+
+    def test_debug_assert_with_mixed_input_mutations(self):
+        """
+        With debug_assert, a graph mixing an in-graph data mutation and a
+        metadata-only mutation must not trip the mutated-input count check,
+        and the metadata-mutated input is still wrapped in TensorAlias.
+        """
+        with (
+            patch("torch._functorch.config.debug_assert", True),
+            self._capture_codegen_source("compiled_function_forward") as captured,
+        ):
+
+            def f(a, b):
+                b.mul_(2)
+                a.transpose_(0, 1)
+                return a.clone()
+
+            a = torch.randn(2, 3, requires_grad=True).add(0)
+            b = torch.randn(2, 3)
+            b_ref = b.clone()
+            out = aot_function(f, nop, keep_inference_input_mutations=True)(a, b)
+
+        self.assertEqual(b, b_ref * 2)
+        self.assertEqual(a.shape, (3, 2))
+        self.assertEqual(out.shape, (3, 2))
+        self.assertEqual(len(captured), 1)
+        self.assertIn("raw_returns[0] = TensorAlias(raw_returns[0])", captured[0])
 
     def test_cross_dtype_view_alias(self):
         """
@@ -519,14 +552,14 @@ class TestCodegenOutputAlias(TestCase):
 
     def test_xform_aliased_output_tensoralias_wrapping(self):
         """
-        _transform_raw_returns codegen: aliased outputs get wrapped in
+        forward finalize codegen: aliased outputs get wrapped in
         TensorAlias so autograd.Function doesn't treat them as regular
         tensors. Verifies the TensorAlias wrapping path for aliased
         outputs (distinct from the metadata-only mutation wrapping).
         Needs a non-view computation (x * 2) to force the autograd
         factory path; a pure view like x.view(-1) alone bypasses it.
         """
-        with self._capture_codegen_source("compiled_fn_wrapper") as captured:
+        with self._capture_codegen_source("compiled_function_forward") as captured:
 
             @torch.compile(backend="aot_eager")
             def f(x):
