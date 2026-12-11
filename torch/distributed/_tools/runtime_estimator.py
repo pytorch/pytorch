@@ -123,7 +123,7 @@ class RuntimeEstimator(TorchDispatchMode):
         """Call a device-module helper with or without the device argument.
 
         The modules differ: ``torch.cuda.current_stream(device)`` and
-        ``torch.npu.current_stream(device)`` take a device, while
+        ``torch.xpu.current_stream(device)`` take a device, while
         ``torch.mps.current_stream()`` and ``torch.mps.synchronize()`` take no
         arguments.
         """
