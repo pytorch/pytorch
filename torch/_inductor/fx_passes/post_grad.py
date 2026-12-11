@@ -17,6 +17,7 @@ from torch import fx
 from torch._decomp import register_decomposition
 from torch._decomp.decompositions import _normalize_start_end
 from torch._dynamo.utils import counters, detect_fake_mode
+from torch._functorch import config as functorch_config
 from torch._higher_order_ops.flex_gemm import _PRESERVE_FLEX_GEMM_GEMM_OP
 from torch._higher_order_ops.user_kernel_hop import (
     is_user_kernel_functional_hop,
@@ -127,6 +128,45 @@ pass_patterns = [
     PatternMatcherPass(),
     PatternMatcherPass(),
 ]
+
+
+def decompose_complex_add(graph: fx.Graph) -> None:
+    from .joint_graph import remove_no_ops
+
+    def add(a, b, alpha):
+        return a + b if alpha is None else torch.add(a, b, alpha=alpha)
+
+    def trace_add(fn, args):
+        gm = fwd_only(fn, args)
+        # The usual joint-graph pass removes the scalar adds used to resolve conjugation.
+        remove_no_ops(gm, OrderedSet(), OrderedSet())
+        gm.recompile()
+        return gm
+
+    # Forward graphs have already been retraced with ComplexTensor. Any complex
+    # adds left here, such as gradient accumulation, use interleaved storage.
+    pattern = CallFunctionVarArgs(aten.add.Tensor, users=MULTIPLE)
+    for node in graph.find_nodes(op="call_function", target=aten.add.Tensor):
+        valid, args, _ = get_fake_args_kwargs(node)
+        if not valid or len(args) != 2:
+            continue
+        x, y = args
+        if not (
+            isinstance(x, torch.Tensor)
+            and isinstance(y, torch.Tensor)
+            and x.is_complex()
+            and x.dtype == y.dtype
+            and x.device == y.device
+            and not x.is_neg()
+            and not y.is_neg()
+        ):
+            continue
+        match = pattern.match(node)
+        if isinstance(match, Match):
+            with functorch_config.patch(enable_complex_wrapper=False):
+                match.replace_by_example(
+                    add, [*node.args, node.kwargs.get("alpha")], trace_fn=trace_add
+                )
 
 
 # Note [CPU flash attention accumulation order]
@@ -408,6 +448,11 @@ def post_grad_passes(gm: torch.fx.GraphModule, is_inference: bool):
         )
 
     fake_tensor_updater = FakeTensorUpdater(gm)
+
+    if functorch_config.enable_complex_wrapper:
+        GraphTransformObserver(gm, "decompose_complex_add").apply_graph_pass(
+            decompose_complex_add
+        )
 
     for post_grad_custom_pre_pass in get_custom_graph_passes(
         config.post_grad_custom_pre_pass
