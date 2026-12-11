@@ -10,5 +10,140 @@
   },
   "nn": {
     "description": "Owns neural-network modules, module behavior, and user-facing torch.nn APIs."
+  },
+  "inductor_compile_on_one_rank": {
+    "description": "Owns Inductor PRs for: Compile-on-one-rank (CooR): compiling once on one rank and reusing artifacts across ranks; device-as-parameter codegen; compiled artifacts or cache keys that differ between ranks."
+  },
+  "inductor_compile_worker_pools": {
+    "description": "Owns Inductor PRs for: Inductor parallel compile workers: subprocess pools, compile_threads / TORCHINDUCTOR_COMPILE_THREADS, worker startup failures, hangs, crashes or leaked processes in async compile."
+  },
+  "inductor_cutedsl_backend": {
+    "description": "Owns Inductor PRs for: Inductor CuTeDSL backend (codegen/cutedsl): CuTeDSL GEMM and grouped-mm templates, epilogue emission, compile or cache failures of CuTeDSL kernels."
+  },
+  "inductor_flex_gemm": {
+    "description": "Owns Inductor PRs for: Flex GEMM in Inductor: its lowering, template search, output layout and epilogue analysis."
+  },
+  "inductor_loop_ordering": {
+    "description": "Owns Inductor PRs for: Inductor loop reordering and reindexing (loop_ordering_after_fusion): wrong or poorly coalesced iteration order, fusion missed because loop orders differ."
+  },
+  "inductor_nested_reductions": {
+    "description": "Owns Inductor PRs for: Inductor nested reductions (triton.nested_reduction): fusing a small inner reduction into an outer one, e.g. rmsnorm or block-wise amax patterns."
+  },
+  "inductor_scheduler_and_fusion": {
+    "description": "Owns Inductor PRs for: Inductor scheduler and fusion: fusion decisions and legality, missed or bad fusions, dependency tracking, node ordering, scheduler.py crashes."
+  },
+  "inductor_tiling": {
+    "description": "Owns Inductor PRs for: Inductor tiling selection for pointwise and reduction kernels (prefer_nd_tiling, 2D/3D tiling): poor tiling choice, uncoalesced access, tiling preventing fusion."
+  },
+  "inductor_complex_dtypes": {
+    "description": "Owns Inductor PRs for: Complex dtypes (complex64/complex128, view_as_real/view_as_complex) under Inductor: wrong results or lowering failures for complex tensors."
+  },
+  "inductor_collective_bucketing": {
+    "description": "Owns Inductor PRs for: Inductor collective bucketing passes (bucket_all_gathers_fx, bucket_reduce_scatters_fx, bucket_all_reduces_fx), DDP allreduce fusion and FSDP collective passes."
+  },
+  "inductor_distributed_fx_passes": {
+    "description": "Owns Inductor PRs for: Inductor distributed FX pass infrastructure: comm decomposition, in-place collective functionalization, SPMD checks and distributed pass config."
+  },
+  "inductor_comm_and_memory_reordering": {
+    "description": "Owns Inductor PRs for: Inductor reordering for compute/communication overlap and peak memory (reorder_for_compute_comm_overlap, reorder_for_peak_memory)."
+  },
+  "inductor_overlap_scheduler": {
+    "description": "Owns Inductor PRs for: Inductor overlap scheduler (fx_passes/overlap_scheduling.py), manual overlap scheduling and overlap-preserving bucketing: collectives not overlapped with compute, or wrong ordering."
+  },
+  "inductor_runtime_estimation": {
+    "description": "Owns Inductor PRs for: Inductor runtime and memory estimation for nodes and collectives, used by reordering, bucketing and overlap decisions."
+  },
+  "inductor_slice_scatter_chunking": {
+    "description": "Owns Inductor PRs for: Inductor pass rewriting full-coverage slice_scatter chains (from manual chunking) into cat or copy_ to reduce peak memory."
+  },
+  "inductor_scaled_mm_and_grouped_mm": {
+    "description": "Owns Inductor PRs for: Inductor lowering and autotune choices for torch._scaled_mm (fp8, mx formats) and grouped mm (_grouped_mm, _scaled_grouped_mm)."
+  },
+  "inductor_templates": {
+    "description": "Owns Inductor PRs for: Inductor template infrastructure: Triton GEMM/conv templates, template configs, and epilogue/prologue fusion into templates under max_autotune."
+  },
+  "inductor_tma_and_block_pointers": {
+    "description": "Owns Inductor PRs for: TMA tensor descriptors, persistent TMA matmul templates and block pointers in Inductor Triton codegen (use_block_ptr, use_tensor_descriptor, enable_persistent_tma_matmul)."
+  },
+  "inductor_split_cat_passes": {
+    "description": "Owns Inductor PRs for: Inductor split/cat normalization and simplification FX passes (split_cat_fx_passes, on by default)."
+  },
+  "inductor_group_and_batch_fusion": {
+    "description": "Owns Inductor PRs for: Inductor group and batch fusion passes (pre_grad_fusion_options / post_grad_fusion_options), batch linear and batch pointwise fusion."
+  },
+  "inductor_pdl": {
+    "description": "Owns Inductor PRs for: Programmatic dependent launch (PDL) for Inductor-generated Triton kernels (triton.enable_pdl / TORCHINDUCTOR_ENABLE_PDL)."
+  },
+  "inductor_cutlass": {
+    "description": "Owns Inductor PRs for: Inductor CUTLASS GEMM backend (max_autotune_gemm_backends containing CUTLASS): kernel generation, build/compile and cache, EVT epilogue fusion."
+  },
+  "inductor_nvgemm": {
+    "description": "Owns Inductor PRs for: Inductor NVGEMM backend: choice generation, kernel codegen and compile, epilogue fusion, vendored NVGEMM kernels."
+  },
+  "inductor_jagged_lowerings": {
+    "description": "Owns Inductor PRs for: Inductor lowerings for jagged / nested tensors (NJT, jagged layout ops)."
+  },
+  "inductor_native_matmul": {
+    "description": "Owns Inductor PRs for: Inductor native matmul (triton.native_matmul): matmuls emitted as tl.dot inside generated Triton kernels instead of extern or template calls."
+  },
+  "inductor_combo_kernels": {
+    "description": "Owns Inductor PRs for: Inductor combo kernels (combo_kernels): horizontally combining independent kernels into one launch; partitioning, codegen and grid bugs."
+  },
+  "inductor_mix_order_reductions": {
+    "description": "Owns Inductor PRs for: Inductor mix-order reductions (triton.mix_order_reduction): fusing reductions over different dims, e.g. layernorm/rmsnorm backward."
+  },
+  "inductor_pad_mm": {
+    "description": "Owns Inductor PRs for: Inductor pad-mm pass (shape_padding): padding matmul operands to aligned shapes."
+  },
+  "inductor_subgraph_compilation": {
+    "description": "Owns Inductor PRs for: Inductor nested region / subgraph compilation, pointwise subgraph lowering and subgraph autotune choices (e.g. decompose-K)."
+  },
+  "inductor_triton_autotuner": {
+    "description": "Owns Inductor PRs for: Inductor's Triton autotuner and config heuristics (runtime/triton_heuristics.py): pointwise/reduction config selection, coordinate_descent_tuning, multi-kernel selection, autotune failures."
+  },
+  "inductor_triton_launcher": {
+    "description": "Owns Inductor PRs for: Inductor Triton kernel launchers: static CUDA/Triton launcher (use_static_cuda_launcher), launcher generation and Triton version compatibility."
+  },
+  "cuda_graphs": {
+    "description": "Owns Inductor PRs for: Ability to capture and then replay streams of CUDA kernels"
+  },
+  "dynamic_shapes": {
+    "description": "Owns Inductor PRs for: Related to symbolic/dynamic shapes in torch.compile"
+  },
+  "compiled_streams": {
+    "description": "Owns Inductor PRs for: torch.compile support for CUDA streams and events (stream context managers, record/wait_stream, event ops) traced into the graph; wrong synchronization or ordering across streams under compile."
+  },
+  "custom_operators": {
+    "description": "Owns Inductor PRs for: custom operators, custom ops, custom-operators, custom-ops"
+  },
+  "reinplacing": {
+    "description": "Owns Inductor PRs for: inductor reinplacing, re-inplacing, auto-functionalization, auto functionalization, custom op"
+  },
+  "higher_order_operators": {
+    "description": "Owns Inductor PRs for: torch.cond and similar"
+  },
+  "aotinductor": {
+    "description": "Owns Inductor PRs for: aot inductor"
+  },
+  "user_triton": {
+    "description": "Owns Inductor PRs for: related to ability to directly torch.compile triton kernels"
+  },
+  "compile_cache": {
+    "description": "Owns Inductor PRs for: Compile caches: FX graph cache, AOTAutograd cache, autotune local/remote cache, standalone compile/precompile artifacts and Triton kernel bundling. Cache misses, stale or corrupted cache hits, cache-key problems, cold vs warm compile differences."
+  },
+  "inductor": {
+    "description": "Owns TorchInductor (torch/_inductor/) PRs that no more specific Inductor team covers."
+  },
+  "inductor_rocm": {
+    "description": "Owns Inductor PRs for: ROCm/HIP-specific behavior in Inductor (HIP branches in Triton codegen and heuristics, warp size, Origami GEMM heuristics, ROCm Triton lowerings)."
+  },
+  "inductor_rocm_ck": {
+    "description": "Owns Inductor PRs for: the ROCm Composable Kernel (CK / CK-tile) GEMM and conv template backend (torch/_inductor/codegen/rocm/)."
+  },
+  "inductor_amd_tdm": {
+    "description": "Owns Inductor PRs for: AMD TDM (tensor data mover) descriptors for Triton on ROCm (gfx1250), in GEMM, flex attention and generic descriptor codegen."
+  },
+  "inductor_flydsl": {
+    "description": "Owns Inductor PRs for: the FlyDSL backend on AMD (codegen/flydsl, FlyDSL GEMM, grouped GEMM and flex-attention templates, vendored FlyDSL kernels)."
   }
 }
