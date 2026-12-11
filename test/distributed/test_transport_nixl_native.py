@@ -3,6 +3,7 @@
 import asyncio
 import multiprocessing
 import os
+import tempfile
 import unittest
 
 from transport_test_utils import rdma_device
@@ -10,7 +11,8 @@ from transport_test_utils import rdma_device
 import torch
 import torch.distributed as dist
 from torch.distributed._transport import new_transport, wait_all
-from torch.distributed._transport.nixl import NIXLRemoteBuffer
+from torch.distributed._transport.nixl import NIXLRemoteBuffer, NIXLTransport
+from torch.testing._internal.common_cuda import TEST_CUDA
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
@@ -143,14 +145,16 @@ def _cuda_worker(rank, connection):
 def _multi_peer_worker(rank, connections):
     # Rank 0 reads from ranks 1 and 2 through one endpoint.
     with new_transport("nixl", "cpu", timeout=5) as transport:
-        tensor = torch.full((1024,), float(rank))
+        tensor = torch.arange(1024.0) + 1024 * rank
         memory = transport.register_memory(tensor)
         if rank == 0:
             urls = [_receive(connection) for connection in connections]
             for url in urls:
                 transport.connect(url)
             remotes = [NIXLRemoteBuffer.deserialize(_receive(c)) for c in connections]
+            extras = [NIXLRemoteBuffer.deserialize(_receive(c)) for c in connections]
             targets = [torch.zeros(1024) for _ in remotes]
+            expected = [torch.arange(1024.0) + 1024 * peer for peer in (1, 2)]
             views = [transport.register_memory(t).to_mutable_view() for t in targets]
             for _ in range(2):
                 works = [
@@ -159,14 +163,27 @@ def _multi_peer_worker(rank, connections):
                 ]
                 for work in works:
                     work.wait()
-                for value, target in enumerate(targets, 1):
-                    torch.testing.assert_close(target, torch.full_like(target, value))
+                for target, values in zip(targets, expected):
+                    torch.testing.assert_close(target, values)
                     target.zero_()
                 # Reconnecting with the same bind() bytes is a no-op.
                 transport.connect(urls[0])
+            # One batch reads from both peers; each peer's request spans two
+            # registrations, so NIXL must merge both partial metadata loads.
+            half = targets[0].nbytes // 2
+            pairs = []
+            for view, remote, extra_remote in zip(views, remotes, extras):
+                pairs += [(view[:half], remote[half:]), (view[half:], extra_remote)]
+            transport.read_batch(pairs)
+            for target, values in zip(targets, expected):
+                want = torch.cat([values[512:], -values[:512]])
+                torch.testing.assert_close(target, want)
         else:
             connections[0].send_bytes(transport.bind())
+            # Registered after bind(), so only its own partial metadata describes it.
+            extra = transport.register_memory(-tensor[:512].clone())
             connections[0].send_bytes(memory.to_remote_buffer().serialize())
+            connections[0].send_bytes(extra.to_remote_buffer().serialize())
         for connection in connections:
             connection.send_bytes(b"done")
             if _receive(connection) != b"done":
@@ -318,6 +335,91 @@ class TestNIXLNative(TestCase):
     def test_three_process_cpu_connect_rank(self):
         store = dist.TCPStore("127.0.0.1", 0, is_master=True, wait_for_workers=False)
         self._spawn(_connect_rank_worker, [(store.port,)] * 3, [])
+
+    def _check_file_storage(self, plugin, device):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            NIXLTransport(device, plugin=plugin, timeout=10) as transport,
+        ):
+            size = 1 << 20
+            path = os.path.join(directory, "storage.bin")
+            flags = os.O_RDWR | os.O_CREAT | os.O_CLOEXEC
+            if plugin == "GDS":
+                flags |= os.O_DIRECT
+            fd = os.open(path, flags, 0o600)
+            try:
+                os.ftruncate(fd, size)
+                storage = transport.register_storage("FILE", fd, size)
+            finally:
+                os.close(fd)
+            source = torch.arange(size // 4, dtype=torch.int32, device=device)
+            destination = torch.zeros_like(source)
+            if TEST_CUDA:
+                torch.cuda.synchronize()
+            source_view = transport.register_memory(source).to_view()
+            destination_view = transport.register_memory(destination).to_mutable_view()
+            storage_view = storage.to_view()
+            half = size // 2
+
+            transport.write(source_view.slice(0, half), storage_view.slice(half, half))
+            transport.write(source_view.slice(half, half), storage_view.slice(0, half))
+            transport.read(
+                destination_view.slice(0, half), storage_view.slice(half, half)
+            )
+            transport.read(
+                destination_view.slice(half, half), storage_view.slice(0, half)
+            )
+            self.assertEqual(destination, source)
+            with open(path, "rb") as reader:
+                reader.seek(half)
+                self.assertEqual(reader.read(16), source[:4].cpu().numpy().tobytes())
+
+            destination.zero_()
+            transport.write_batch(
+                [
+                    (source_view.slice(0, half), storage_view.slice(0, half)),
+                    (source_view.slice(half, half), storage_view.slice(half, half)),
+                ]
+            )
+            transport.read_batch(
+                [
+                    (destination_view.slice(0, half), storage_view.slice(0, half)),
+                    (
+                        destination_view.slice(half, half),
+                        storage_view.slice(half, half),
+                    ),
+                ]
+            )
+            self.assertEqual(destination, source)
+
+            if TEST_CUDA:
+                stream = torch.cuda.Stream()
+                destination.zero_()
+                stream.wait_stream(torch.cuda.current_stream())
+                transport.write_stream(source_view, storage_view, stream=stream)
+                transport.read_stream(destination_view, storage_view, stream=stream)
+                stream.synchronize()
+                self.assertEqual(destination, source)
+
+            with self.assertRaisesRegex(ValueError, "does not fit"):
+                transport.write(source_view.slice(0, 8), storage_view.slice(size - 4))
+            with self.assertRaisesRegex(ValueError, "notifications"):
+                transport.write(source_view, storage_view, notification=b"done")
+            transport.unregister_storage(storage)
+            with self.assertRaisesRegex(RuntimeError, "unregistered"):
+                transport.read(destination_view, storage_view)
+            with self.assertRaisesRegex(RuntimeError, "unregistered"):
+                storage.to_view()
+
+    def test_posix_file_storage(self):
+        self._check_file_storage("POSIX", "cpu")
+
+    @unittest.skipUnless(
+        TEST_CUDA and os.environ.get("TORCH_TEST_NIXL_GDS") == "1",
+        "set TORCH_TEST_NIXL_GDS=1 with CUDA and GPUDirect Storage",
+    )
+    def test_gds_file_storage(self):
+        self._check_file_storage("GDS", "cuda")
 
     def _spawn(self, worker, args, connections):
         context = multiprocessing.get_context("spawn")

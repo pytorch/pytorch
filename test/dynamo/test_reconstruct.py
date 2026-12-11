@@ -862,7 +862,12 @@ class ReconstructTest(torch._dynamo.test_case.TestCase):
 
             tensor = torch.randn(16)
             counter = torch._dynamo.testing.CompileCounter()
-            compiled = torch.compile(create_tma, backend=counter, fullgraph=fullgraph)
+            reasons = []
+            compiled = torch._dynamo.optimize(
+                counter,
+                nopython=fullgraph,
+                guard_fail_fn=lambda failure: reasons.append(failure.reason),
+            )(create_tma)
             self.assertEqual(compiled(tensor)[1].padding, "zero")
             self.assertEqual(counter.frame_count, 1)
 
@@ -883,6 +888,16 @@ class ReconstructTest(torch._dynamo.test_case.TestCase):
                 result, descriptor = compiled(tensor)
                 self.assertEqual(result, tensor + 1)
                 self.assertEqual(descriptor.padding, "zero")
+                if default_kind != "positional_length":
+                    self.assertEqual(len(reasons), 1)
+                    default_attr = (
+                        "__defaults__"
+                        if default_kind == "positional"
+                        else "__kwdefaults__"
+                    )
+                    self.assertIn(default_attr, reasons[0])
+                    self.assertIn("with 'padding' equal to its default", reasons[0])
+                    self.assertIn("reconstructed by calling from_tensor", reasons[0])
 
     @unittest.skipIf(not has_triton_package(), "requires Triton")
     @parametrize(
