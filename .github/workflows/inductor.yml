@@ -54,7 +54,6 @@ jobs:
       build-environment: linux-jammy-cuda13.2-py3.11-gcc11-sm86
       docker-image-name: ci-image:pytorch-linux-jammy-cuda13.2-cudnn9-py3-gcc11-inductor-benchmarks
       ci-docker-hash: ${{ needs.get-label-type.outputs.ci-docker-hash }}
-      ci-docker-prefix: ${{ needs.get-label-type.outputs.ci-docker-prefix }}
       cuda-arch-list: '8.6'
       runner_prefix: "${{ needs.get-label-type.outputs.label-type }}"
       lf_runners: "${{ needs.get-label-type.outputs.lf-runners }}"
@@ -96,7 +95,6 @@ jobs:
       build-environment: linux-jammy-cuda13.4-py3.11-gcc11-sm86
       docker-image-name: ci-image:pytorch-linux-jammy-cuda13.4-cudnn9-py3-gcc11-inductor-benchmarks
       ci-docker-hash: ${{ needs.get-label-type.outputs.ci-docker-hash }}
-      ci-docker-prefix: ${{ needs.get-label-type.outputs.ci-docker-prefix }}
       cuda-arch-list: '8.6'
       runner_prefix: "${{ needs.get-label-type.outputs.label-type }}"
       lf_runners: "${{ needs.get-label-type.outputs.lf-runners }}"
@@ -138,7 +136,6 @@ jobs:
       build-environment: linux-jammy-py3.11-gcc11-build
       docker-image-name: ci-image:pytorch-linux-jammy-py3-gcc11-inductor-benchmarks
       ci-docker-hash: ${{ needs.get-label-type.outputs.ci-docker-hash }}
-      ci-docker-prefix: ${{ needs.get-label-type.outputs.ci-docker-prefix }}
       runner_prefix: "${{ needs.get-label-type.outputs.label-type }}"
       lf_runners: "${{ needs.get-label-type.outputs.lf-runners }}"
       test-matrix: |
