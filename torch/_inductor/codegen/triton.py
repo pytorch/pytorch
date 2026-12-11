@@ -114,6 +114,7 @@ from ..utils import (
     sympy_subs,
     TMA_ALIGNMENT,
     TRITON_FLOAT8_DTYPES,
+    triton_fp_fusion_enabled,
     triton_type,
     triton_version_uses_attrs_dict,
     upcast_compute_type,
@@ -170,9 +171,10 @@ if TYPE_CHECKING:
     from types import ModuleType
 
     from torch._inductor.dtype_propagation import DtypePropagationOpsHandler
-    from torch.fx.experimental.symbolic_shapes import ShapeEnv
+    from torch.fx.experimental.symbolic_shapes import ShapeEnv, SympyBoolean
 
     from ..ir import IRNode
+    from ..utils import VarRanges
     from .common import BlockShapeType
     from .simd_kernel_features import SIMDKernelFeatures
 
@@ -211,6 +213,64 @@ def is_sympy_integer_like(expr: object):
     return isinstance(expr, sympy.Integer) or (
         expr.is_integer and len(expr.free_symbols) == 0
     )
+
+
+_MASK_RELATIONS: dict[str, Callable[..., SympyBoolean]] = {
+    "lt": sympy.Lt,
+    "le": sympy.Le,
+    "gt": sympy.Gt,
+    "ge": sympy.Ge,
+}
+
+
+def _mask_index_expr(arg: Any) -> sympy.Expr | None:
+    if isinstance(arg, TritonCSEVariable):
+        if arg.dtype not in (torch.int32, torch.int64):
+            return None
+        return arg.index_expr
+    if isinstance(arg, bool):
+        return None
+    if isinstance(arg, int | sympy.Integer):
+        return sympy.Integer(arg)
+    if isinstance(arg, sympy.Expr) and arg.is_integer is True:
+        return arg
+    return None
+
+
+def _index_expr_fits_in_int32(expr: sympy.Expr) -> bool:
+    sizevars = V.graph.sizevars
+    expr = sympy.expand(sizevars.remove_precomputed_replacements(expr), identity=True)
+    shape_ranges = sizevars.shape_env.var_to_range
+    var_ranges = dict(shape_ranges)
+    try:
+        for var, size in V.kernel.var_ranges().items():
+            upper = bound_sympy(Max(size - 1, 0), shape_ranges).upper
+            var_ranges[var] = ValueRanges(0, upper)
+        bounds = bound_sympy(expr, var_ranges)
+    except (NotImplementedError, TypeError, ValueError):
+        return False
+    int32 = torch.iinfo(torch.int32)
+    return (
+        sympy.Ge(bounds.lower, int32.min) is sympy.true
+        and sympy.Le(bounds.upper, int32.max) is sympy.true
+    )
+
+
+def _simplify_index_with_mask_axioms(
+    index: sympy.Expr,
+    var_ranges: VarRanges,
+    mask_axioms: tuple[SympyBoolean, ...],
+) -> sympy.Expr:
+    if not mask_axioms or sympy.false in mask_axioms:
+        return index
+    simplified_index = V.graph.sizevars.simplify_with_ranges(
+        index, var_ranges, mask_axioms
+    )
+    # A mask may prove that an address is constant only on active lanes.
+    # Retain the masked address instead of selecting the unmasked constant-load path.
+    if is_sympy_integer_like(simplified_index):
+        return index
+    return simplified_index
 
 
 def _materialize_trunc_to_float_expr(
@@ -1326,6 +1386,10 @@ class TritonCSEVariable(CSEVariable):
         super().__init__(name, bounds, dtype, shape=shape)
         # We'll use this to track which masks the variable needs when used for indirect indexing
         self.mask_vars: OrderedSet[str] = OrderedSet()
+        # Symbolic index represented by this value, when casts preserve it.
+        self.index_expr: sympy.Expr | None = None
+        # Conjunction of facts that holds on every lane where this mask is true.
+        self.mask_axioms: tuple[SympyBoolean, ...] = ()
         # Whether this value is zero when the compile-time autotune block runs the
         # kernel (see TritonKernel.load).
         self.zero_in_autotune_block = False
@@ -1354,6 +1418,29 @@ class TritonCSEVariable(CSEVariable):
                     )
                 ) is not None:
                     self.mask_vars.add(mask_name)
+
+        if not config.triton.mask_aware_index_simplification:
+            return
+
+        if name in ("and_", "logical_and"):
+            self.mask_axioms = tuple(
+                axiom
+                for arg in args
+                if isinstance(arg, TritonCSEVariable)
+                for axiom in arg.mask_axioms
+            )
+            return
+
+        relation = _MASK_RELATIONS.get(name)
+        if relation is None or len(args) != 2:
+            return
+
+        lhs = _mask_index_expr(args[0])
+        rhs = _mask_index_expr(args[1])
+        if lhs is not None and rhs is not None:
+            axiom = relation(lhs, rhs)
+            if axiom is not sympy.true:
+                self.mask_axioms = (axiom,)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -2656,6 +2743,11 @@ class TritonKernelOverrides(TritonOverrides):
         )
 
         var.mask_vars = indexing.mask_vars
+        if config.triton.mask_aware_index_simplification:
+            # Loads simplify indices before precomputed sizes are substituted.
+            var.index_expr = V.graph.sizevars.remove_precomputed_replacements(
+                indexing.index
+            )
         return var
 
     @classmethod
@@ -2673,9 +2765,9 @@ class TritonKernelOverrides(TritonOverrides):
             var = cls.index_expr(expr, dtype)
         finally:
             V.kernel._index_dtype = real_index_dtype
+        source_dtype = var.dtype
         if real_index_dtype != dtype or var.dtype != dtype:
-            index_var = var
-            var = V.kernel.cse.generate(
+            converted = V.kernel.cse.generate(
                 V.kernel.compute,
                 f"({var}).to({triton_type(dtype)})",
                 dtype=dtype,
@@ -2683,18 +2775,35 @@ class TritonKernelOverrides(TritonOverrides):
             )
             # the cast is only valid where the index expression is, and a later
             # indirect_indexing bounds assert needs that mask
-            var.mask_vars = index_var.mask_vars
+            converted.mask_vars = var.mask_vars
+            if config.triton.mask_aware_index_simplification:
+                converted.index_expr = var.index_expr
+            var = converted
+        if (
+            config.triton.mask_aware_index_simplification
+            and dtype == torch.int32
+            and (real_index_dtype == torch.int64 or source_dtype == torch.int64)
+            and not _index_expr_fits_in_int32(expr)
+        ):
+            # Preserve a symbolic index through int64-to-int32 narrowing only
+            # when the cast is statically lossless.
+            var.index_expr = None
         return var
 
     @staticmethod
     def masked(mask, body, other):
         if mask is not None and torch.version.hip is not None:
+            original_mask = mask
             mask = V.kernel.cse.generate(
                 V.kernel.compute,
                 f"{mask}.to(tl.int1)",
                 dtype=torch.bool,
                 shape=mask.shape,
             )
+            if config.triton.mask_aware_index_simplification and isinstance(
+                original_mask, TritonCSEVariable
+            ):
+                mask.mask_axioms = original_mask.mask_axioms
 
         nodes = body.graph.find_nodes(op="output")
         if not nodes:
@@ -2824,6 +2933,7 @@ class BlockParameters:
     block_shape: list[sympy.Expr] = dataclasses.field(default_factory=list)
     strides: list[sympy.Expr] = dataclasses.field(default_factory=list)
     offsets: list[sympy.Expr] = dataclasses.field(default_factory=list)
+    base_offset: sympy.Expr = sympy.S.Zero
 
     @dataclasses.dataclass
     class StrideSorter:
@@ -2924,7 +3034,7 @@ class BlockParameters:
 
     def __add__(self, other: BlockParameters) -> BlockParameters:
         """
-        Concatenates block parameters.
+        Concatenates dimension parameters and adds base offsets.
         """
         cls = type(self)
         a, b = tuple(dataclasses.asdict(x) for x in (self, other))
@@ -2939,11 +3049,12 @@ class BlockParameters:
         can be reverted.
         """
         stride_sorter = stride_sorter_cls.create(self.strides, shape_env=shape_env)
-        params = BlockParameters(
-            **{
-                key: stride_sorter.sort(val)
-                for key, val in dataclasses.asdict(self).items()
-            }
+        params = dataclasses.replace(
+            self,
+            shape=stride_sorter.sort(self.shape),
+            block_shape=stride_sorter.sort(self.block_shape),
+            strides=stride_sorter.sort(self.strides),
+            offsets=stride_sorter.sort(self.offsets),
         )
         return params, stride_sorter
 
@@ -2959,8 +3070,12 @@ class BlockParameters:
                 if not is_removable
             ]
 
-        return BlockParameters(
-            **{key: filter_dims(val) for key, val in dataclasses.asdict(self).items()},
+        return dataclasses.replace(
+            self,
+            shape=filter_dims(self.shape),
+            block_shape=filter_dims(self.block_shape),
+            strides=filter_dims(self.strides),
+            offsets=filter_dims(self.offsets),
         )
 
 
@@ -4527,17 +4642,32 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 numel = sizevars.remove_precomputed_replacements(range_tree.numel)
 
                 match_result = BlockPatternMatcher.match_mod_div_block_expr(
-                    index, index_var, numel, num_dims
+                    index, {index_var: numel}
                 )
                 if match_result is None:
                     return None
+                base_offset = match_result.offset
 
-                (
-                    dims,
-                    strides,
-                    block_index_exprs,
-                ) = match_result
+                # Check if the remainder is a constant term. Otherwise the index
+                # expression is non-affine.
+                if (
+                    base_offset.is_integer is not True
+                    or index_var in base_offset.free_symbols
+                ):
+                    return None
+
+                dims = match_result.dims[index_var]
+                strides = match_result.strides[index_var]
+                if len(dims) > num_dims:
+                    return None
+                padding = num_dims - len(dims)
+                dims = dims + [sympy.S.One] * padding
+                strides = strides + [sympy.S.Zero] * padding
                 slice_numels = BlockPatternMatcher.get_slice_numels(dims)
+                block_index_exprs = [FloorDiv(index_var, slice_numels[0])] + [
+                    ModularIndexing(index_var, divisor, dim)
+                    for divisor, dim in zip(slice_numels[1:], dims[1:])
+                ]
 
                 # Check for applicable iteration range sizes.
                 # When mapping a 1D block into an ND one, we need to know that
@@ -4593,6 +4723,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                     block_shape=block_shape,
                     strides=strides,
                     offsets=block_offsets,
+                    base_offset=base_offset,
                 )
 
             def match_block_subexpr(
@@ -4646,8 +4777,12 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                         return None
                     block_params += params
 
-                # Collect leftover terms as a constant offset.
-                offset = index_relative_to_xyr_index - sum(index_subexprs)
+                base_offset = (
+                    index_relative_to_xyr_index
+                    - sum(index_subexprs)
+                    + block_params.base_offset
+                )
+                block_params.base_offset = sympy.S.Zero
 
                 # Form the block pointer or TMA descriptor.
                 self.filter_masks(mask_vars)
@@ -4694,7 +4829,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
 
                 options = options_class.create(
                     params=block_params,
-                    constant_offset=offset,
+                    constant_offset=base_offset,
                     range_trees=range_trees,
                     mask_vars=mask_vars,
                     max_block_fn=self.max_block,
@@ -5681,6 +5816,15 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         load_counts = self._load_counts
         load_counts[name] += 1
         make_line: Callable[[str], str | DelayReplaceLine] = identity
+        if (
+            config.triton.mask_aware_index_simplification
+            and isinstance(self._load_mask, TritonCSEVariable)
+            and self._load_mask.mask_axioms
+        ):
+            index = _simplify_index_with_mask_axioms(
+                index, self.var_ranges(), self._load_mask.mask_axioms
+            )
+
         # Align a flat epilogue load with split coordinates already used in the body.
         index = self._reuse_load_index_basis(name, index)
         indirect_indexing = self.is_indirect_indexing(index)
@@ -6340,15 +6484,17 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         # tmp0 in the triton code is either a scalar, or single-element tensor
         # so if we emit tl.sum directly, it will only give 1 instead of RBLOCK * 1
         # To avoid this, we broadcast to the expected shape first.
-        value = self._map_tuple_or_scalar(
-            lambda v: self.cse.generate(
+        def broadcast_value(v: CSEVariable) -> CSEVariable:
+            if v.shape is not None and tuple(str(s) for s in v.shape) == value_shape:
+                return v
+            return self.cse.generate(
                 self.compute,
                 f"tl.broadcast_to({v}, {dense_size_str})",
                 dtype=v.dtype,
                 shape=value_shape,
-            ),
-            value,
-        )
+            )
+
+        value = self._map_tuple_or_scalar(broadcast_value, value)
 
         arg_index_reduction_types = ("argmax", "argmin")
         arg_value_reduction_types = ("argmax_value", "argmin_value")
@@ -6657,6 +6803,13 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                         dim,
                         dtype,
                     )
+                elif self.cooperative_reduction:
+                    saved_cse = self.cse
+                    self.cse = self.cse.scoped_copy()
+                    try:
+                        result_var = self.prepare_softmax_twopass_fallback(dtype, value)
+                    finally:
+                        self.cse = saved_cse
                 else:
                     # All data is loaded to register anyway, no need to do
                     # online softmax
@@ -8308,9 +8461,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
     @classmethod
     def triton_meta_common(cls) -> TritonMeta:
         return {
-            "enable_fp_fusion": (
-                config.triton.enable_fp_fusion and not config.emulate_precision_casts
-            ),
+            "enable_fp_fusion": triton_fp_fusion_enabled(),
             "launch_pdl": cls._enable_pdl_codegen(),
             "disable_ftz": config.eager_numerics.disable_ftz,
         }
