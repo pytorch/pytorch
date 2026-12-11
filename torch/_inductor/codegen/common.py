@@ -87,6 +87,14 @@ if TYPE_CHECKING:
 schedule_log = torch._logging.getArtifactLogger(__name__, "schedule")
 log = logging.getLogger(__name__)
 
+# Symbol types that rename_indexing maps to ks* kernel size arguments.
+SYMBOLIC_SIZE_TYPES = (
+    SymT.UNBACKED_INT,
+    SymT.SIZE,
+    SymT.PRECOMPUTED_SIZE,
+    SymT.UNBACKED_FLOAT,
+)
+
 
 def data_type_logger(msg: str) -> None:
     if schedule_log.isEnabledFor(logging.DEBUG):
@@ -2809,15 +2817,7 @@ class Kernel(CodeGen, Generic[CSEVariableType]):
         replacements = {
             x: self.args.size(x)
             for x in sorted_symbols
-            if symbol_is_type(
-                x,
-                (
-                    SymT.UNBACKED_INT,
-                    SymT.SIZE,
-                    SymT.PRECOMPUTED_SIZE,
-                    SymT.UNBACKED_FLOAT,
-                ),
-            )
+            if symbol_is_type(x, SYMBOLIC_SIZE_TYPES)
         }
         return sympy_subs(index, replacements)
 
