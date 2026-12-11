@@ -13,6 +13,7 @@ import torch.distributed as dist
 from torch._C._distributed_c10d import (
     AllreduceCoalescedOptions,
     AllreduceOptions,
+    BarrierOptions,
     BroadcastOptions,
     FakeWork,
     GatherOptions,
@@ -20,6 +21,7 @@ from torch._C._distributed_c10d import (
     ReduceScatterOptions,
     ScatterOptions,
 )
+from torch._prims_common import suggest_memory_format
 from torch.distributed._backends.fake import (
     _ALLGATHER_OPTS,
     _ALLREDUCE_COALESCED_OPTS,
@@ -49,11 +51,12 @@ __all__ = ["HybridFakeProcessGroup", "init_hybrid_fake_process_group"]
 
 _BACKEND_NAME = "hybrid_fake"
 _DONOR_POLICIES = ("round_robin", "first")
-# Rows of at least this many bytes are moved with one copy each, which runs at
-# memcpy bandwidth; index_select copies few large rows slowly.
+# Up to _COPY_MAX_ROWS rows of at least _COPY_ROW_BYTES each are moved with one
+# copy per row, which runs at memcpy bandwidth; CUDA index_select copies few
+# large rows slowly. Smaller or more rows go in one batched kernel
+# (index_select or _foreach_copy_), which beats one copy per row there. The
+# thresholds are tuned for CUDA; on CPU either choice is fast.
 _COPY_ROW_BYTES = 1 << 20
-# Above this many rows CUDA index_select leaves its slow small-index kernel for
-# a vectorized gather that beats one copy per row.
 _COPY_MAX_ROWS = 16
 
 
@@ -69,6 +72,17 @@ def _retarget(opts, cls, **fields):
 
 def _offsets(sizes):
     return [0, *itertools.accumulate(sizes)][:-1]
+
+
+def _copy_rows(dsts, srcs) -> None:
+    # Copy each src into its dst, by the rule above _COPY_ROW_BYTES.
+    if len(dsts) <= _COPY_MAX_ROWS and all(
+        s.numel() * s.element_size() >= _COPY_ROW_BYTES for s in srcs
+    ):
+        for dst, src in zip(dsts, srcs):
+            dst.copy_(src)
+    else:
+        torch._foreach_copy_(dsts, srcs)
 
 
 def _copy_or_tile(pairs) -> None:
@@ -93,6 +107,7 @@ class _CoalescingState:
     works: list = field(default_factory=list)
     posts: list = field(default_factory=list)
     temps: list = field(default_factory=list)
+    results: list = field(default_factory=list)
 
 
 class _DeferredWork(dist.Work):
@@ -149,6 +164,41 @@ class _DeferredWork(dist.Work):
         return fut.then(finish)
 
 
+class _CoalescedWork(_DeferredWork):
+    """
+    Work for a coalescing window: the works of the inner backends that
+    coalesced it, then those issued eagerly by the others.
+    """
+
+    def __init__(self, coalesced, eager, post, temps, result) -> None:
+        super().__init__(coalesced + eager, post, temps, result)
+        self._coalesced = coalesced
+
+    def get_future(self):
+        devices = list({t.device for t in self._result if t.is_cuda})
+        fut = torch.futures.Future(devices=devices)
+        futures = [work.get_future() for work in self._works]
+
+        def complete(_):
+            try:
+                # Legacy NCCL completes a coalesced work's future at once,
+                # without CUDA events; wait() orders the current stream after
+                # it. An eager work's completed future orders it, while its
+                # wait() could deadlock in the backend's callback thread.
+                for work in self._coalesced:
+                    work.wait()
+                for f in futures:
+                    f.wait()
+                self._finish()
+            except Exception as e:
+                fut.set_exception(e)
+                return
+            fut.set_result(self._result)
+
+        torch.futures.collect_all(futures).add_done_callback(complete)
+        return fut
+
+
 class _AnySourceWork(dist.Work):
     """An inner ``recv_anysource`` work whose source is a rank of the hybrid group."""
 
@@ -202,8 +252,8 @@ class HybridFakeProcessGroup(dist.BackendBase):
     job would use, object collectives and barrier take the same device, and
     no inner backend is created for an unbound device. NCCL is created on
     first use. Gloo is created with the group when ``Options.device_types``
-    includes ``"cpu"``, as constructing it rendezvouses every real rank of
-    the group.
+    includes ``"cpu"`` and the group has more than one real rank, as
+    constructing it rendezvouses every real rank of the group.
     """
 
     class Options(dist.BackendBase.Options):
@@ -211,11 +261,14 @@ class HybridFakeProcessGroup(dist.BackendBase):
         Options for HybridFakeProcessGroup.
 
         ``real_ranks``: sorted global ranks that run a real process.
-        ``donor_policy``: ``"round_robin"`` spreads the simulated ranks of a
-        group evenly over its real ranks; ``"first"`` maps them all to the
-        group's first real rank.
+        ``donor_policy``: ``"round_robin"`` (the default) spreads the
+        simulated ranks of a group evenly over its real ranks; ``"first"``
+        maps them all to the group's first real rank.
         ``device_types``: the device types the group's backend string binds,
         e.g. ``("cuda",)`` for ``"cuda:hybrid_fake"``; ``None`` if unknown.
+
+        A field left ``None`` is inherited from the parent group in
+        ``split()``, or from the default group by a new group.
         """
 
         __slots__ = ("real_ranks", "donor_policy", "device_types")
@@ -223,7 +276,7 @@ class HybridFakeProcessGroup(dist.BackendBase):
         def __init__(self) -> None:
             super().__init__(_BACKEND_NAME)
             self.real_ranks = None
-            self.donor_policy = "round_robin"
+            self.donor_policy = None
             self.device_types = None
 
     _options: "HybridFakeProcessGroup.Options"
@@ -240,15 +293,17 @@ class HybridFakeProcessGroup(dist.BackendBase):
     _donor_inner: list[int]
     _weight: int
     _inners: dict[str, dist.BackendBase]
-    _index_cache: dict[tuple[str, torch.device], torch.Tensor]
+    # Each index with the pinned host tensor its non-blocking upload reads.
+    _index_cache: dict[tuple[str, torch.device], tuple[torch.Tensor, torch.Tensor]]
     _coalescing: "_CoalescingState | None"
 
     def __init__(self, *args, **kwargs) -> None:
         raise TypeError(
             "HybridFakeProcessGroup cannot be constructed directly. Use "
             "init_hybrid_fake_process_group(), or init_process_group() with "
-            "backend='hybrid_fake', pg_options, and an explicit store that "
-            "spans the real processes."
+            "backend='cuda:hybrid_fake' (one entry per bound device), "
+            "pg_options with real_ranks and matching device_types, and an "
+            "explicit store that spans the real processes."
         )
 
     @staticmethod
@@ -269,10 +324,11 @@ class HybridFakeProcessGroup(dist.BackendBase):
                 "HybridFakeProcessGroup: Options.real_ranks must be sorted and "
                 f"unique, got {list(real_ranks)}"
             )
-        if options.donor_policy not in _DONOR_POLICIES:
+        policy = options.donor_policy or "round_robin"
+        if policy not in _DONOR_POLICIES:
             raise RuntimeError(
                 "HybridFakeProcessGroup: donor_policy must be one of "
-                f"{_DONOR_POLICIES}, got {options.donor_policy!r}"
+                f"{_DONOR_POLICIES}, got {policy!r}"
             )
         size = len(members)
         if rank < 0 or rank >= size:
@@ -301,9 +357,7 @@ class HybridFakeProcessGroup(dist.BackendBase):
         fakes = [i for i in range(size) if i not in pg._inner_rank]
         for j, i in enumerate(fakes):
             donor[i] = (
-                pg._real[j % len(pg._real)]
-                if options.donor_policy == "round_robin"
-                else pg._real[0]
+                pg._real[j % len(pg._real)] if policy == "round_robin" else pg._real[0]
             )
         pg._donor = donor
         pg._fakes = fakes
@@ -314,7 +368,7 @@ class HybridFakeProcessGroup(dist.BackendBase):
         pg._coalescing = None
         device_types = options.device_types
         if device_types is not None and "cpu" in device_types and len(pg._real) > 1:
-            pg._inners["cpu"] = pg._create_inner("cpu")
+            pg._inners["cpu"] = pg._create_inner(torch.device("cpu"))
         return pg
 
     @property
@@ -349,12 +403,7 @@ class HybridFakeProcessGroup(dist.BackendBase):
         if self.rank() not in ranks:
             return None
         if isinstance(opts, HybridFakeProcessGroup.Options):
-            child_opts = opts
-            if opts.real_ranks is None or opts.device_types is None:
-                child_opts = copy.copy(opts)
-                parent = self._options
-                child_opts.real_ranks = opts.real_ranks or parent.real_ranks
-                child_opts.device_types = opts.device_types or parent.device_types
+            child_opts = _inherit_options(opts, self._options)
         elif type(opts) is dist.BackendBase.Options and opts.backend == _BACKEND_NAME:
             child_opts = copy.copy(self._options)
             child_opts._timeout = opts._timeout
@@ -382,7 +431,7 @@ class HybridFakeProcessGroup(dist.BackendBase):
         device_type = tensor.device.type
         inner = self._inners.get(device_type)
         if inner is None:
-            inner = self._create_inner(device_type)
+            inner = self._create_inner(tensor.device)
             self._inners[device_type] = inner
         if (
             self._coalescing is not None
@@ -393,7 +442,8 @@ class HybridFakeProcessGroup(dist.BackendBase):
             self._coalescing.started[device_type] = inner
         return inner
 
-    def _create_inner(self, device_type: str):
+    def _create_inner(self, device: torch.device):
+        device_type = device.type
         bound = self._options.device_types
         if bound is not None and device_type not in bound:
             raise RuntimeError(
@@ -410,7 +460,13 @@ class HybridFakeProcessGroup(dist.BackendBase):
             nccl_opts._timeout = self._timeout
             nccl_opts.global_ranks_in_group = self._real_process_ranks
             nccl_opts.group_name = name
-            inner = dist.ProcessGroupNCCL(store, rank, size, nccl_opts)
+            if dist.distributed_c10d._NCCL_LEGACY_AVAILABLE:
+                # Legacy NCCL creates a communicator per tensor device.
+                inner = dist.ProcessGroupNCCL(store, rank, size, nccl_opts)
+            else:
+                # nccl2 binds one device, by default the one its global rank
+                # maps to rather than the caller's.
+                inner = dist.ProcessGroupNCCL(store, rank, size, nccl_opts, device)
         elif device_type == "cpu":
             inner = dist.ProcessGroupGloo(store, rank, size, timeout=self._timeout)
             inner.options.global_ranks_in_group = self._real_process_ranks
@@ -425,11 +481,14 @@ class HybridFakeProcessGroup(dist.BackendBase):
         return inner
 
     def _cached_index(self, name: str, values, device: torch.device) -> torch.Tensor:
-        index = self._index_cache.get((name, device))
-        if index is None:
-            index = torch.tensor(values, dtype=torch.long, device=device)
-            self._index_cache[(name, device)] = index
-        return index
+        cached = self._index_cache.get((name, device))
+        if cached is None:
+            host = torch.tensor(
+                values, dtype=torch.long, pin_memory=device.type == "cuda"
+            )
+            cached = (host.to(device, non_blocking=True), host)
+            self._index_cache[(name, device)] = cached
+        return cached[0]
 
     def _issue(self, inner, works, post=None, temps=(), result=()):
         # With no inner backend the collective is local: run it now.
@@ -446,6 +505,7 @@ class HybridFakeProcessGroup(dist.BackendBase):
             if post is not None:
                 self._coalescing.posts.append(post)
             self._coalescing.temps.extend(temps)
+            self._coalescing.results.extend(result)
             return FakeWork(list(result))
         if not works:
             if post is not None:
@@ -462,10 +522,10 @@ class HybridFakeProcessGroup(dist.BackendBase):
         state, self._coalescing = self._coalescing, None
         if state is None:
             raise RuntimeError("HybridFakeProcessGroup: end_coalescing without start")
-        works = [inner._end_coalescing() for inner in state.started.values()]
-        works = [w for w in works if w is not None] + state.works
+        coalesced = [inner._end_coalescing() for inner in state.started.values()]
+        coalesced = [w for w in coalesced if w is not None]
         posts = state.posts
-        if not works:
+        if not coalesced and not state.works:
             for post in posts:
                 post()
             return FakeWork()
@@ -474,7 +534,9 @@ class HybridFakeProcessGroup(dist.BackendBase):
             for post in posts:
                 post()
 
-        return _DeferredWork(works, post_all, state.temps, [])
+        return _CoalescedWork(
+            coalesced, state.works, post_all, state.temps, state.results
+        )
 
     # -- Reductions --
 
@@ -526,11 +588,11 @@ class HybridFakeProcessGroup(dist.BackendBase):
 
     def _check_root(self, op: str, root: int) -> None:
         if root < 0 or root >= self.size():
-            raise _invalid_argument(op, f"invalid root rank: {root}")
+            raise _invalid_argument(self, op, f"invalid root rank: {root}")
 
     def _allreduce(self, method, opts_cls, tensors, opts):
-        inner_op = self._prescale_all(tensors, opts.reduceOp)
         inner = self._inner_for(tensors[0])
+        inner_op = self._prescale_all(tensors, opts.reduceOp)
         if inner is None:
             return self._issue(None, [], result=tensors)
         inner_opts = _retarget(opts, opts_cls, reduceOp=inner_op)
@@ -571,12 +633,12 @@ class HybridFakeProcessGroup(dist.BackendBase):
                 for t in tensors:
                     _weighted_reduction(t, opts.reduceOp, self.size())
             return FakeWork(tensors)
+        inner = self._inner_for(tensors[0])
         if self.rank() == root:
             inner_op = self._prescale_all(tensors, opts.reduceOp)
             send = list(tensors)
         else:
             send, inner_op = self._prescaled(tensors, opts.reduceOp)
-        inner = self._inner_for(tensors[0])
         inner_opts = _retarget(
             opts,
             ReduceOptions,
@@ -605,9 +667,17 @@ class HybridFakeProcessGroup(dist.BackendBase):
         if device is None:
             bound = self._options.device_types
             device = torch.device("cpu" if not bound or "cpu" in bound else bound[0])
+        if device.type == "cuda" and device.index is None:
+            # dist.barrier passes the accelerator without an index; legacy NCCL
+            # would then guess a device from the process index.
+            device = torch.device("cuda", torch.cuda.current_device())
         inner = self._inner_for(torch.empty(0, device=device))
         if inner is None:
             return FakeWork()
+        if not opts.device_ids and device.index is not None:
+            opts = _retarget(
+                opts, BarrierOptions, device=device, device_ids=[device.index]
+            )
         return self._issue(inner, [inner.barrier(opts)])
 
     # -- Gathers --
@@ -666,6 +736,7 @@ class HybridFakeProcessGroup(dist.BackendBase):
     def all_gather_single_coalesced(self, outputs, inputs, opts=_ALLGATHER_OPTS):
         if len(outputs) != len(inputs):
             raise _invalid_argument(
+                self,
                 "allgather_into_tensor_coalesced",
                 "requires input/output tensor lists to have the same length",
             )
@@ -697,15 +768,15 @@ class HybridFakeProcessGroup(dist.BackendBase):
         return self._issue(inner, [work], post, srcs, outputs)
 
     def _fill_fake_slots(self, slots) -> None:
-        for v in self._fakes:
-            slots[v].copy_(slots[self._donor[v]])
+        fakes = self._fakes
+        _copy_rows([slots[v] for v in fakes], [slots[self._donor[v]] for v in fakes])
 
     @_keep_base_overloads(2, 1)
     def allgather(self, output_tensors, input_tensors, opts=_ALLGATHER_OPTS):
         outs = output_tensors[0]
         if len(outs) != self.size():
             raise _invalid_argument(
-                "allgather", "output list size must equal the group size"
+                self, "allgather", "output list size must equal the group size"
             )
         inner = self._inner_for(input_tensors[0])
         if inner is None:
@@ -742,12 +813,12 @@ class HybridFakeProcessGroup(dist.BackendBase):
         )
 
         def post():
+            fakes, d = self._fakes, self._donor
             with torch._C._AutoDispatchBelowAutograd():
-                for v in self._fakes:
-                    for output, src in zip(
-                        output_lists[v], output_lists[self._donor[v]]
-                    ):
-                        output.copy_(src)
+                _copy_rows(
+                    [t for v in fakes for t in output_lists[v]],
+                    [t for v in fakes for t in output_lists[d[v]]],
+                )
 
         return self._issue(inner, [work], post, result=result)
 
@@ -865,6 +936,7 @@ class HybridFakeProcessGroup(dist.BackendBase):
     ):
         if len(outputs) != len(inputs):
             raise _invalid_argument(
+                self,
                 "reduce_scatter_tensor_coalesced",
                 "requires input/output tensor lists to have the same length",
             )
@@ -889,12 +961,12 @@ class HybridFakeProcessGroup(dist.BackendBase):
         op = "reduce_scatter"
         if len(output_tensors) != len(input_tensors):
             raise _invalid_argument(
-                op, "requires input/output tensor lists to have the same length"
+                self, op, "requires input/output tensor lists to have the same length"
             )
         for inputs in input_tensors:
             if len(inputs) != self.size():
                 raise _invalid_argument(
-                    op, "invalid input tensor list size, must be world size"
+                    self, op, "invalid input tensor list size, must be world size"
                 )
         inner = self._inner_for(output_tensors[0])
         if inner is None:
@@ -924,7 +996,7 @@ class HybridFakeProcessGroup(dist.BackendBase):
         if output.numel() == 0:
             return
         flat_out = _flat_view(output)
-        flat_src = _flat_view(src.contiguous())
+        flat_src = _flat_view(src.contiguous(memory_format=suggest_memory_format(src)))
         out_sizes = [r * output.shape[1:].numel() for r in out_rows]
         src_sizes = [r * src.shape[1:].numel() for r in src_rows]
         if len(set(out_sizes + src_sizes)) == 1:
@@ -1031,12 +1103,12 @@ class HybridFakeProcessGroup(dist.BackendBase):
         op = "alltoall"
         for output in output_tensor:
             if not output.is_contiguous():
-                raise _invalid_argument(op, "output tensor must be contiguous")
+                raise _invalid_argument(self, op, "output tensor must be contiguous")
         inner = self._inner_for(input_tensor[0])
         if inner is None:
             mine = input_tensor[self.rank()]
             if not mine.is_contiguous():
-                raise _invalid_argument(op, "input tensor must be contiguous")
+                raise _invalid_argument(self, op, "input tensor must be contiguous")
 
             def post():
                 with torch._C._AutoDispatchBelowADInplaceOrView():
@@ -1089,30 +1161,44 @@ class HybridFakeProcessGroup(dist.BackendBase):
         return self._issue(inner, [_AnySourceWork(work, self._real)])
 
 
+def _inherit_options(opts, parent):
+    # A copy of `opts` (or fresh Options) whose unset fields come from `parent`.
+    opts = HybridFakeProcessGroup.Options() if opts is None else copy.copy(opts)
+    if parent is not None:
+        for name in HybridFakeProcessGroup.Options.__slots__:
+            if getattr(opts, name) is None:
+                setattr(opts, name, getattr(parent, name))
+    return opts
+
+
 def _create_hybrid_fake_pg(common_opts, backend_opts):
     """
     Creates a HybridFakeProcessGroup. A group created without options (e.g.
-    by new_group) inherits ``real_ranks`` and ``donor_policy`` from the
-    default group.
+    by new_group), or with options that leave fields unset, inherits
+    ``real_ranks``, ``donor_policy`` and ``device_types`` from the default
+    group.
     """
-    if not isinstance(backend_opts, HybridFakeProcessGroup.Options):
-        inherited = None
-        if dist.is_initialized():
-            default_pg = dist.distributed_c10d._get_default_group()
-            for device in default_pg._device_types:
-                backend = dist.get_backend_impl(default_pg, device)
-                if isinstance(backend, HybridFakeProcessGroup):
-                    inherited = backend.options
-                    break
-        if inherited is None:
-            raise RuntimeError(
-                "HybridFakeProcessGroup requires HybridFakeProcessGroup.Options "
-                "with real_ranks, passed as pg_options to init_process_group."
-            )
-        backend_opts = HybridFakeProcessGroup.Options()
-        backend_opts.real_ranks = inherited.real_ranks
-        backend_opts.donor_policy = inherited.donor_policy
-        backend_opts.device_types = inherited.device_types
+    if backend_opts is not None and not isinstance(
+        backend_opts, HybridFakeProcessGroup.Options
+    ):
+        raise TypeError(
+            "pg_options must be HybridFakeProcessGroup.Options, got "
+            f"{type(backend_opts).__name__}"
+        )
+    inherited = None
+    if dist.is_initialized():
+        default_pg = dist.distributed_c10d._get_default_group()
+        for device in default_pg._device_types:
+            backend = dist.get_backend_impl(default_pg, device)
+            if isinstance(backend, HybridFakeProcessGroup):
+                inherited = backend.options
+                break
+    backend_opts = _inherit_options(backend_opts, inherited)
+    if backend_opts.real_ranks is None:
+        raise RuntimeError(
+            "HybridFakeProcessGroup requires HybridFakeProcessGroup.Options "
+            "with real_ranks, passed as pg_options to init_process_group."
+        )
     members = list(common_opts.global_ranks_in_group) or list(
         range(common_opts.group_size)
     )
@@ -1141,6 +1227,16 @@ def _register_hybrid_fake_backend() -> None:
     )
 
 
+def _env(name: str, arg: str) -> str:
+    value = os.environ.get(name)
+    if value is None:
+        raise ValueError(
+            f"environment variable {name} is not set; set it (e.g. launch with "
+            f"torchrun) or pass {arg}"
+        )
+    return value
+
+
 def init_hybrid_fake_process_group(
     world_size: int,
     real_ranks,
@@ -1158,7 +1254,7 @@ def init_hybrid_fake_process_group(
 
     By default the process's virtual rank and the store come from the torchrun
     environment: process ``RANK`` (of ``WORLD_SIZE == len(real_ranks)``) plays
-    virtual rank ``real_ranks[RANK]``, and a TCPStore at
+    virtual rank ``sorted(real_ranks)[RANK]``, and a TCPStore at
     ``MASTER_ADDR:MASTER_PORT`` spans the real processes. ``rank`` (a virtual
     rank in ``real_ranks``) and ``store`` override them. As with
     ``init_process_group``, the caller sets the current accelerator device
@@ -1171,6 +1267,19 @@ def init_hybrid_fake_process_group(
     wraps the same kind of real backend the job would use, and it creates no
     CPU backend unless ``"cpu"`` is bound.
     """
+    if (
+        dist.distributed_c10d._is_barrier_after_init() == 1
+        or dist.get_debug_level() == dist.DebugLevel.DETAIL
+    ):
+        raise ValueError(
+            "TORCH_DIST_INIT_BARRIER=1 and TORCH_DISTRIBUTED_DEBUG=DETAIL are "
+            "not supported: those c10d paths assume that every one of the "
+            f"{world_size} ranks has a process"
+        )
+    if donor_policy not in _DONOR_POLICIES:
+        raise ValueError(
+            f"donor_policy must be one of {_DONOR_POLICIES}, got {donor_policy!r}"
+        )
     device_types = tuple(device_types)
     if not device_types or not set(device_types) <= {"cpu", "cuda"}:
         raise ValueError(
@@ -1186,8 +1295,8 @@ def init_hybrid_fake_process_group(
             f"{real_ranks}"
         )
     if rank is None:
-        process_rank = int(os.environ["RANK"])
-        process_world_size = int(os.environ["WORLD_SIZE"])
+        process_rank = int(_env("RANK", "rank"))
+        process_world_size = int(_env("WORLD_SIZE", "rank"))
         if process_world_size != len(real_ranks):
             raise ValueError(
                 f"WORLD_SIZE ({process_world_size}) must equal the number of "
@@ -1200,8 +1309,8 @@ def init_hybrid_fake_process_group(
         process_rank = real_ranks.index(rank)
     if store is None:
         store = dist.TCPStore(
-            os.environ["MASTER_ADDR"],
-            int(os.environ["MASTER_PORT"]),
+            _env("MASTER_ADDR", "store"),
+            int(_env("MASTER_PORT", "store")),
             len(real_ranks),
             process_rank == 0,
             timeout=timeout or dist.constants.default_pg_timeout,
