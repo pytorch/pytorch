@@ -13351,12 +13351,16 @@ class TestAutogradDeviceType(TestCase):
     @dtypes(torch.float16)
     def test_logsumexp_jvp_fp16_overflow(self, device, dtype):
         primal = torch.zeros(3, dtype=dtype, device=device)
-        tangent = torch.tensor([-61440.0, -45056.0, 32768.0], dtype=dtype, device=device)
+        tangent = torch.tensor(
+            [-61440.0, -45056.0, 32768.0], dtype=dtype, device=device
+        )
 
         _, tangent_out = torch.func.jvp(
             partial(torch.logsumexp, dim=0), (primal,), (tangent,)
         )
-        self.assertEqual(tangent_out, torch.tensor(-24576.0, dtype=dtype, device=device))
+        self.assertEqual(
+            tangent_out, torch.tensor(-24576.0, dtype=dtype, device=device)
+        )
 
         _, tangent_out = torch.func.jvp(
             partial(torch.log_softmax, dim=0), (primal,), (tangent,)

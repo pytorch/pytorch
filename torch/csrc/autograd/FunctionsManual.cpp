@@ -7565,7 +7565,8 @@ Tensor logsumexp_jvp(
     }
   }();
 
-  // Use opmath for the reductions to avoid reduced-precision overflow (#208440).
+  // Use opmath for the reductions to avoid reduced-precision overflow
+  // (#208440).
   const auto dtype = self_p.scalar_type();
   const auto opmath_dtype = at::toOpMathType(dtype);
   auto sumexp_p = self_p_exp.sum(dim, keepdim, /*dtype=*/opmath_dtype);
