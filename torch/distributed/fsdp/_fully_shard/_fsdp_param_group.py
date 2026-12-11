@@ -1,10 +1,10 @@
 # mypy: allow-untyped-defs
 from __future__ import annotations
 
+import atexit
 import contextlib
 import functools
 import logging
-import sys
 import weakref
 from dataclasses import dataclass
 from typing import Any, Literal, NamedTuple, TYPE_CHECKING
@@ -67,9 +67,10 @@ logger = logging.getLogger("torch.distributed.fsdp.fully_shard")
 _ModuleToHandleDict = dict[nn.Module, RemovableHandle]  # for state dict
 _GradInputs = TypeVarTuple("_GradInputs")
 
-# Weak references, with free callbacks, to the storages of handed-over sharded
-# gradients. Holding them here keeps each callback alive until its storage dies.
-_guarded_grad_storages: set[weakref.ref[torch.UntypedStorage]] = set()
+# Weakrefs to the storages of handed-over sharded gradients. Each keeps its free
+# callback alive; clearing them at exit keeps the callbacks out of teardown.
+_grad_free_refs: set[weakref.ref[torch.UntypedStorage]] = set()
+atexit.register(_grad_free_refs.clear)
 
 
 """
@@ -225,7 +226,7 @@ class AllReduceState(NamedTuple):
     # physical block before this layer's AR or hook finishes under slow AR,
     # causing gradient aliasing. See PR #140044, PR #180900.
     all_reduce_input: torch.Tensor
-    event: torch.Event | None  # post-reduce event, after the last read of the input
+    event: torch.Event | None  # all-reduce event
 
 
 class FSDPParamGroup:
@@ -357,11 +358,6 @@ class FSDPParamGroup:
         # physical block while this layer's AR or hook is still in flight. See
         # AllReduceState docstring and regression test PR #180900.
         self._all_reduce_state: AllReduceState | None = None
-        # (ids of the gradient allocation streams, free callback for them)
-        self._grad_free_callback: (
-            tuple[tuple[int, ...], Callable[[weakref.ref[torch.UntypedStorage]], None]]
-            | None
-        ) = None
 
     # Initialization #
     def _init_mp_dtypes(self) -> None:
@@ -647,7 +643,12 @@ class FSDPParamGroup:
         if self._post_reduce_event is not None:
             current_stream.wait_event(self._post_reduce_event)
             self._post_reduce_event = None
-        self._release_all_reduce_state()
+        if (
+            self._all_reduce_state is not None
+            and self._all_reduce_state.event is not None
+        ):
+            current_stream.wait_event(self._all_reduce_state.event)
+        self._all_reduce_state = None
         if self._reshard_after_forward_event is not None:
             self.comm_ctx.wait_all_gather_streams_on_event(
                 self._reshard_after_forward_event
@@ -841,7 +842,7 @@ class FSDPParamGroup:
                     post_reduce_stream,
                     self._post_reduce_event,
                     all_reduce_input,
-                    _,
+                    all_reduce_event,
                     self._partial_reduce_output,
                     grad_alloc_streams,
                 ) = foreach_reduce(
@@ -919,15 +920,18 @@ class FSDPParamGroup:
                         self._post_reduce_event
                     )
                 if all_reduce_input is not None:
-                    # Not the all-reduce event: the post-reduce ops (postdivide,
-                    # cast, accumulation, offload, hooks) read the input after it
+                    if self.device.type != "cpu":
+                        if all_reduce_event is None:
+                            raise AssertionError(
+                                "Expected all_reduce_event to be set for non-CPU device"
+                            )
                     self._all_reduce_state = AllReduceState(
-                        all_reduce_input, self._post_reduce_event
+                        all_reduce_input, all_reduce_event
                     )
 
     def finalize_backward(self):
         self._post_reduce_event = None
-        self._release_all_reduce_state()
+        self._all_reduce_state = None
         for fsdp_param in self.fsdp_params:
             if fsdp_param.grad_offload_event is not None:
                 fsdp_param.grad_offload_event.synchronize()
@@ -1093,7 +1097,12 @@ class FSDPParamGroup:
         if self._post_reduce_event is not None:
             self.device_handle.current_stream().wait_event(self._post_reduce_event)
             self._post_reduce_event = None
-        self._release_all_reduce_state()
+        if (
+            self._all_reduce_state is not None
+            and self._all_reduce_state.event is not None
+        ):
+            self.device_handle.current_stream().wait_event(self._all_reduce_state.event)
+        self._all_reduce_state = None
 
     def _guard_grad_frees(
         self,
@@ -1110,7 +1119,16 @@ class FSDPParamGroup:
         # allocated the gradients wait on the freeing stream.
         if not grad_alloc_streams:
             return
-        callback = None
+        device = self.device
+
+        # It must not capture self or a storage, which it would keep alive
+        def wait_for_freeing_stream(ref: weakref.ref[torch.UntypedStorage]) -> None:
+            _grad_free_refs.discard(ref)
+            event = torch.Event(device=device)
+            event.record(torch.accelerator.current_stream(device.index))
+            for stream in grad_alloc_streams:
+                event.wait(stream)
+
         last_storage = None
         for fsdp_param in fsdp_params:
             grad = fsdp_param.sharded_param.grad
@@ -1124,52 +1142,10 @@ class FSDPParamGroup:
             if storage is last_storage:
                 continue
             last_storage = storage
-            if callback is None:
-                callback = self._get_grad_free_callback(grad_alloc_streams)
-            ref = weakref.ref(storage, callback)
+            ref = weakref.ref(storage, wait_for_freeing_stream)
             # A comm that reuses its output buffer hands over a guarded storage
-            if ref not in _guarded_grad_storages:
-                _guarded_grad_storages.add(ref)
-
-    def _get_grad_free_callback(
-        self, grad_alloc_streams: tuple[torch.Stream, ...]
-    ) -> Callable[[weakref.ref[torch.UntypedStorage]], None]:
-        key = tuple(map(id, grad_alloc_streams))
-        cached = self._grad_free_callback
-        if cached is not None and cached[0] == key:
-            return cached[1]
-        # Holds the streams, so their ids stay valid as the cache key
-        allocation_streams = grad_alloc_streams
-        device, device_index = self.device, self.device.index
-        guarded, new_event = _guarded_grad_storages, torch.Event
-        current_stream = torch.accelerator.current_stream
-        is_finalizing = sys.is_finalizing
-
-        # It must not capture self or a storage, which it would keep alive. A new
-        # event per call keeps it thread-safe.
-        def wait_for_freeing_stream(ref: weakref.ref[torch.UntypedStorage]) -> None:
-            guarded.discard(ref)
-            if is_finalizing():
-                return
-            event = new_event(device=device)
-            event.record(current_stream(device_index))
-            for stream in allocation_streams:
-                event.wait(stream)
-
-        self._grad_free_callback = (key, wait_for_freeing_stream)
-        return wait_for_freeing_stream
-
-    def _release_all_reduce_state(self) -> None:
-        # The all-reduce input is allocated on the reduce-scatter stream (or, for
-        # a reused single-rank input, the current stream) and last read by the
-        # post-reduce ops. Order both possible allocation streams behind that
-        # read before dropping the reference: reuse goes through the allocation
-        # stream, and so does the sync before a release of the freed block.
-        all_reduce_state = self._all_reduce_state
-        if all_reduce_state is not None and all_reduce_state.event is not None:
-            self.device_handle.current_stream().wait_event(all_reduce_state.event)
-            self.comm_ctx.reduce_scatter_stream.wait_event(all_reduce_state.event)
-        self._all_reduce_state = None
+            if ref not in _grad_free_refs:
+                _grad_free_refs.add(ref)
 
     def _backward_prefetch(self) -> None:
         if self._training_state != TrainingState.PRE_BACKWARD:

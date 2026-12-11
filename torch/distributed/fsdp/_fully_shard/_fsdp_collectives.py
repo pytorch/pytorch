@@ -831,9 +831,9 @@ def foreach_reduce(
                 all_reduce_comm(
                     tensor=reduce_output, group=all_reduce_group, op=all_reduce_op
                 )
-                # Keep a ref to the reduce-dtype AR buffer so
-                # FSDPParamGroup._all_reduce_state can hold it across
-                # layers. This keeps the buffer off the caching
+                # Keep refs to the reduce-dtype AR buffer + completion
+                # event so FSDPParamGroup._all_reduce_state can hold them
+                # across layers. This keeps the buffer off the caching
                 # allocator's free list; otherwise the next layer's
                 # reduce-scatter can reuse the same physical block while
                 # this layer's AR is still in flight, causing cross-layer
