@@ -30,6 +30,7 @@ from collections.abc import Callable, Iterable, Iterator
 from typing import Any, cast, NoReturn, TYPE_CHECKING, TypeGuard, Union
 
 import torch
+from torch._C._dynamo import get_type_tp_name
 from torch._guards import TracingContext
 from torch.utils._pytree import MappingKey
 
@@ -42,6 +43,7 @@ from ..bytecode_transformation import (
 )
 from ..exc import (
     handle_observed_exception,
+    ObservedException,
     ObservedTypeError,
     raise_observed_exception,
     raise_type_error,
@@ -77,6 +79,7 @@ from ..utils import (
     dict_keys,
     dict_values,
     istype,
+    iter_mro_static_dicts,
     lazily_unpack,
     odict_items,
     odict_keys,
@@ -87,6 +90,7 @@ from ..utils import (
 )
 from .base import (
     _check_method_arity,
+    _compute_slotdefs,
     _flags_from_ml_flags,
     AttributeMutationExisting,
     AttributeMutationNew,
@@ -114,15 +118,20 @@ from .object_protocol import (
     binary_op,
     generic_getattr,
     generic_getitem,
+    generic_getiter,
     generic_hasattr_str,
     generic_is_true,
     generic_richcompare_bool,
     generic_setitem,
     generic_str,
+    mro_attr_source,
     mro_lookup,
     pydict_check,
+    pydict_checkexact,
+    pyodict_checkexact,
     pysequence_contains,
     repr_guard,
+    type_is_immutable,
     vt_identity_compare,
 )
 
@@ -264,6 +273,67 @@ def _new_tree_map_defaultdict(
         raise AssertionError(type(mapped))
     mapped._set_default_factory(tx, factory)
     return mapped
+
+
+def _unpack_dict_update_arg(
+    tx: "InstructionTranslatorBase",
+    item: VariableTracker,
+    mapping: VariableTracker | None = None,
+) -> list[VariableTracker]:
+    item = item.realize()
+    if istype(item, (variables.ListVariable, variables.TupleVariable)):
+        return item.items if mapping is not None else list(item.items)  # live keys
+    try:
+        iterator = generic_getiter(tx, item)
+    except ObservedException:
+        error = tx.exn_vt_stack.get_raised_exception()
+        if not issubclass(error.python_type(), TypeError):
+            raise
+        handle_observed_exception(tx)
+        if mapping is None:
+            raise_type_error(tx, "object is not iterable")
+        if sys.version_info >= (3, 15):
+            msg = f"{mapping.python_qualified_name()}.keys() must return an iterable, not {item.python_qualified_name()}"
+        else:
+            names = (get_type_tp_name(v.python_type()) for v in (mapping, item))
+            errors = "ignore" if sys.version_info >= (3, 14) else "replace"
+            owner, result = (s.encode()[:200].decode(errors=errors) for s in names)
+            msg = f"{owner}.keys() returned a non-iterable (type {result})"
+        raise_type_error(tx, msg)
+    # PySequence_Fast and PyMapping_Keys both materialize this iterator as a list.
+    return list(lazily_unpack(tx, iterator, with_length_hint=True))
+
+
+def _unpack_dict_update_pair(
+    tx: "InstructionTranslatorBase", item: VariableTracker, index: int
+) -> list[VariableTracker]:
+    try:
+        return _unpack_dict_update_arg(tx, item)
+    except ObservedException:
+        error = tx.exn_vt_stack.get_raised_exception()
+        if not issubclass(error.python_type(), TypeError):
+            raise
+        handle_observed_exception(tx)
+        context = f"dictionary update sequence element #{index} to a sequence"
+        if sys.version_info < (3, 14):
+            raise_type_error(tx, f"cannot convert {context}")
+        # CPython 3.14+ preserves the iterator error and appends its context as a note.
+        try:
+            notes = generic_getattr(tx, error, "__notes__", variables.DeletedVariable())
+            if isinstance(notes, variables.DeletedVariable):
+                notes = variables.ListVariable([], mutation_type=ValueMutationNew())
+                error.call_method(
+                    tx, "__setattr__", [ConstantVariable.create("__notes__"), notes], {}
+                )
+            if not isinstance(notes, variables.ListVariable):
+                raise_type_error(tx, "Cannot add note: __notes__ is not a list")
+            variables.ListVariable.list_append(
+                notes, tx, [ConstantVariable.create(f"Cannot convert {context}")], {}
+            )
+        except ObservedException:
+            tx.exn_vt_stack.get_raised_exception().set_context(error)
+            raise
+        tx.do_raise(error, None)
 
 
 def _is_set_or_dictview(obj: VariableTracker) -> bool:
@@ -860,10 +930,14 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         name: str,
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
+        *,
+        bound: bool = False,
     ) -> None:
         if (
             name == "__setitem__"
-            and type(self) is OrderedDictVariable
+            and istype(
+                self, (OrderedDictVariable, variables.UserDefinedOrderedDictVariable)
+            )
             and len(args) == 2
             and not kwargs
             and _is_atomic_dict_value(args[0])
@@ -881,10 +955,25 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
             if self.source and config.replay_side_effects:
                 tx.output.side_effects.track_raw_ordered_write(tx, self)
             return
-        if (
-            name in ("__init__", "__ior__", "__setitem__", "__delitem__")
-            or name in ("clear", "pop", "popitem", "setdefault", "update")
-        ) and issubclass(self.python_type(), collections.OrderedDict):
+        if issubclass(self.python_type(), collections.OrderedDict):
+            if name in ("clear", "pop", "popitem", "setdefault", "update"):
+                owner = self.python_type() if bound else dict
+                flags = _flags_from_ml_flags(dict, name)
+                _check_method_arity(self, tx, name, flags, args, kwargs, owner=owner)
+                if name == "update":
+                    check_positional(tx, name, len(args), 0, 1)
+                elif name in ("pop", "setdefault"):
+                    check_positional(tx, name, len(args), 1, 2)
+            elif name == "__init__":
+                check_positional(tx, "dict", len(args), 0, 1)
+                if not (args or kwargs):
+                    return
+            elif name in ("__ior__", "__delitem__", "__setitem__"):
+                if kwargs or len(args) != (2 if name == "__setitem__" else 1):
+                    # Even a prebound raw slot must raise its own argument error first.
+                    _compute_slotdefs(dict)[name](self, tx, args, kwargs)
+            else:
+                return
             unimplemented(
                 gb_type="dict storage mutation on OrderedDict",
                 context=f"dict.{name}",
@@ -920,7 +1009,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         if not self.source or is_constant_source(self.source):
             return
 
-        if tx.output.side_effects.is_modified(self):
+        if self.source in tx.output.side_effects.mutated_dict_sources:
             return
 
         # Reuse a previous lookup result to avoid repeating key comparisons.
@@ -1051,15 +1140,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        from . import DictBuiltinVariable
-
-        temp_dict_vt = cast(
-            ConstDictVariable,
-            DictBuiltinVariable.call_custom_dict(tx, dict, *args, **kwargs),
-        )
-        tx.output.side_effects.mutation(self)
-        self._update_items(temp_dict_vt.items)
-        return ConstantVariable.create(None)
+        return self.dict_update_common(tx, args, kwargs, method_name="dict")
 
     # NB - Both key and value are LazyVariableTrackers in the beginning. So,
     # we have to insert guards when a dict method is accessed. For this to be
@@ -1075,15 +1156,26 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         descriptor: types.MethodDescriptorType,
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
-    ) -> VariableTracker:
+        *,
+        bound: bool = False,
+    ) -> VariableTracker | None:
         # A dict-family descriptor selects its declaring type, even on an OrderedDict.
         name, owner = descriptor.__name__, descriptor.__objclass__
+        if descriptor is dict.update and not (args or kwargs):
+            return ConstantVariable.create(None)
+        if owner is dict:
+            self.check_base_dict_mutation(tx, name, args, kwargs, bound=bound)
+        if not self.is_view_descriptor(descriptor) and not (
+            name == "popitem" and (owner is dict or owner is collections.OrderedDict)
+        ):
+            return None
         cls = ConstDictVariable if owner is dict else OrderedDictVariable
         from .descriptors import _check_descriptor_obj_type
 
         _check_descriptor_obj_type(tx, descriptor, self)
         flags = _flags_from_ml_flags(owner, name)
-        _check_method_arity(self, tx, name, flags, args, kwargs)
+        receiver = self.python_type() if bound else owner
+        _check_method_arity(self, tx, name, flags, args, kwargs, owner=receiver)
         handler = cls.tp_methods[name].handler
         return cast(VariableTracker, handler(self, tx, args, kwargs))
 
@@ -1371,10 +1463,20 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
     ) -> VariableTracker | None:
         if not self.is_mutable():
             return None
-        # Mirrors CPython PyDict_Merge: if arg has keys(), iterate keys and
-        # __getitem__; else treat arg as iterable of (key, value) pairs.
-        # kwargs are always merged on top.
-        # ref: https://github.com/python/cpython/blob/60403a5409ff2c3f3b07dd2ca91a7a3e096839c7/Objects/dictobject.c#L3571
+        return self.dict_update_common(tx, args, kwargs)
+
+    def dict_update_common(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+        *,
+        method_name: str = "update",
+        fast_merge_verified: bool = False,
+    ) -> VariableTracker:
+        check_positional(tx, method_name, len(args), 0, 1)
+        if not (args or kwargs):
+            return ConstantVariable.create(None)
         name = strip_local_scope(self.source.name) if self.source else "dict"
         if self.should_reconstruct_all:
             self.install_dict_order_guard(
@@ -1399,48 +1501,30 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                     "avoids this failure."
                 )
             )
-        check_positional(tx, "update", len(args), 0, 1)
-        if args or kwargs:
-            tx.output.side_effects.mutation(self)
+        tx.output.side_effects.mutation(self)
         if args:
             other = args[0]
-            if (
-                isinstance(other, OrderedDictVariable)
-                and other.storage_only_items is not None
+            seqs = (variables.ListVariable, variables.TupleVariable)
+            if fast_merge_verified and isinstance(other, ConstDictVariable):
+                self._update_from_dict_storage(tx, other)
+            elif not fast_merge_verified and (
+                pydict_checkexact(other)
+                or pyodict_checkexact(other)
+                or (
+                    not istype(other.realize(), seqs)
+                    and generic_hasattr_str(tx, other, "keys")
+                )
             ):
-                keys = generic_getattr(tx, other, "keys").call_function(tx, [], {})
-                for key in unpack_iterable(tx, keys):
-                    value = generic_getitem(tx, other, key)
-                    self._store_item(HashableTracker(key), value)
-            elif isinstance(other, ConstDictVariable):
-                # NB - Guard on all the keys of the other dict to ensure
-                # correctness.
-                other_name = (
-                    strip_local_scope(other.source.name) if other.source else "dict"
-                )
-                other.install_dict_order_guard(
-                    tx,
-                    recompile_hint=(
-                        f"`{other_name}` was the incoming mapping for "
-                        f"`{name}.update()`; Dynamo enumerated its keys while "
-                        "tracing to generate the concrete merge writes. A newly "
-                        "added incoming key would otherwise be omitted. Keeping "
-                        "the same incoming keys in the same order avoids this "
-                        "failure."
-                    ),
-                )
-                self._update_items(other.materialize_keys())
-            elif isinstance(
-                other,
-                (variables.UserDefinedObjectVariable, MappingProxyVariable),
-            ) and generic_hasattr_str(tx, other, "keys"):
-                keys = other.call_method(tx, "keys", [], {})
-                for key in unpack_iterable(tx, keys):
-                    value = generic_getitem(tx, other, key)
-                    self._store_item(HashableTracker(key), value)
+                self.dict_merge(tx, other)
             else:
-                for idx, item in enumerate(unpack_iterable(tx, other)):
-                    pair = unpack_iterable(tx, item)
+                # Mutable iterables must retain live iteration across key hashes.
+                pairs = lazily_unpack(
+                    tx,
+                    other,
+                    allow_fast_path=fast_merge_verified or self._can_fast_merge(other),
+                )
+                for idx, item in enumerate(pairs):
+                    pair = _unpack_dict_update_pair(tx, item, idx)
                     if len(pair) != 2:
                         raise_observed_exception(
                             ValueError,
@@ -1450,10 +1534,103 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                                 f"#{idx} has length {len(pair)}; 2 is required"
                             ],
                         )
-                    self._store_item(HashableTracker(pair[0]), pair[1])
-        for k, v in kwargs.items():
-            self._store_item(HashableTracker(VariableTracker.build(tx, k)), v)
+                    self._store_item(self._lookup_key(tx, pair[0]), pair[1])
+        if kwargs:
+            items = {VariableTracker.build(tx, k): v for k, v in kwargs.items()}
+            self.dict_merge(tx, ConstDictVariable(items))
         return ConstantVariable.create(None)
+
+    def _can_fast_update(
+        self, tx: "InstructionTranslatorBase", src: VariableTracker
+    ) -> bool:
+        # A storage copy bypasses an OrderedDict source's instance keys() override.
+        return self._can_fast_merge(src) and (
+            not pyodict_checkexact(src) or src.lookup_instance_dict(tx, "keys") is None
+        )
+
+    def _can_fast_merge(self, other: VariableTracker) -> bool:
+        other = other.realize()
+        seqs = (variables.ListVariable, variables.TupleVariable)
+        exact = pydict_checkexact(self) or pyodict_checkexact(self)
+        # Dict's pair consumer is valid for mutable inner pairs; OrderedDict's differs.
+        tuple_source = type(other) is variables.TupleVariable
+        if pydict_checkexact(self) and tuple_source:
+            return True
+        if exact and istype(other, seqs) and (not self.items or tuple_source):
+            for pair in other.items:
+                pair = pair.realize()
+                if self.items and type(pair) is not variables.TupleVariable:
+                    return False
+                if not istype(pair, seqs) or len(pair.items) != 2:
+                    return False
+                if not _is_atomic_dict_value(pair.items[0]):
+                    return False
+            return True
+        # Exact containers can rehash keys; this shortcut requires scalar keys.
+        return (
+            exact
+            and isinstance(other, ConstDictVariable)
+            and (pydict_checkexact(other) or pyodict_checkexact(other))
+            and all(_is_atomic_dict_value(key.vt) for key in other.items)
+        )
+
+    def _update_from_dict_storage(
+        self, tx: "InstructionTranslatorBase", other: "ConstDictVariable"
+    ) -> None:
+        name = strip_local_scope(self.source.name) if self.source else "dict"
+        other_name = strip_local_scope(other.source.name) if other.source else "dict"
+        other.install_dict_order_guard(
+            tx,
+            recompile_hint=(
+                f"`{other_name}` was the incoming mapping for "
+                f"`{name}.update()`; Dynamo enumerated its keys while "
+                "tracing to generate the concrete merge writes. A newly "
+                "added incoming key would otherwise be omitted. Keeping "
+                "the same incoming keys in the same order avoids this "
+                "failure."
+            ),
+        )
+        self._update_items(other.materialize_keys())
+
+    def dict_merge(
+        self, tx: "InstructionTranslatorBase", other: VariableTracker
+    ) -> None:
+        if isinstance(other, ConstDictVariable):
+            obj_type = other.python_type()
+            slot = "__iter__"
+            source = getattr(other, "cls_source", None)
+            if source is not None:
+                source = mro_attr_source(tx, obj_type, source, slot, raw_metadata=True)
+            effects = tx.output.side_effects
+            iterator = NO_SUCH_SUBOBJ
+            for cls, namespace in iter_mro_static_dicts(obj_type):
+                tracked = effects.id_to_variable.get(id(cls))
+                if tracked is not None and effects.has_pending_mutation_of_attr(
+                    tracked, slot
+                ):
+                    written = effects.load_attr(tracked, slot, deleted_ok=True)
+                    if (
+                        written.get_real_python_backed_value() is not dict.__iter__
+                        or mro_lookup(obj_type, slot) is not dict.__iter__
+                    ):
+                        unimplemented(
+                            gb_type="Dictionary merge after iteration slot mutation",
+                            context=f"dict_merge: {other}",
+                            explanation="Dynamo cannot merge a dictionary after changing its type's __iter__.",
+                            hints=[*graph_break_hints.SUPPORTABLE],
+                        )
+                if slot in namespace:
+                    iterator = namespace[slot]
+                    if source and not type_is_immutable(cls):
+                        install_guard(source.make_guard(GuardBuilder.ID_MATCH))
+                    break
+            if iterator is dict.__iter__ or self._can_fast_update(tx, other):
+                self._update_from_dict_storage(tx, other)
+                return
+        keys = generic_getattr(tx, other, "keys").call_function(tx, [], {})
+        for key in _unpack_dict_update_arg(tx, keys, other):
+            value = generic_getitem(tx, other, key)
+            self._store_item(self._lookup_key(tx, key), value)
 
     def dict_setdefault(
         self,
@@ -1950,6 +2127,65 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
     ) -> list[VariableTracker]:
         return list(lazily_unpack(tx, self.tp_iter_impl(tx)))
 
+    def tp_init_impl(
+        self: ConstDictVariable,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        if len(args) > 1:
+            # CPython corrected the plural in 3.13.8 (gh-138517).
+            suffix = "s" if sys.version_info < (3, 13, 8) else ""
+            raise_type_error(
+                tx, f"expected at most 1 argument{suffix}, got {len(args)}"
+            )
+        return OrderedDictVariable.odict_update(self, tx, args, kwargs)
+
+    def odict_update(
+        self: VariableTracker,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        if len(args) > 1:
+            raise_type_error(
+                tx, f"update() takes at most 1 positional argument ({len(args)} given)"
+            )
+        if not (args or kwargs):
+            return ConstantVariable.create(None)
+        # String subclasses can observe interleaved hashing and insertion.
+        fast_keywords = all(type(key) is str for key in kwargs)
+        exact_mutable = pyodict_checkexact(self) and fast_keywords and self.is_mutable()
+        if exact_mutable and (not args or self._can_fast_update(tx, args[0])):
+            return self.dict_update_common(
+                tx, args, kwargs, fast_merge_verified=bool(args)
+            )
+        update = VariableTracker.build(tx, polyfills.odict_update)
+        if exact_mutable and args:
+            source = args[0].realize()
+            seqs = (variables.ListVariable, variables.TupleVariable)
+            generators = (variables.ZipVariable, variables.LocalGeneratorObjectVariable)
+            if istype(source, (*seqs, *generators)):
+                # A destination key's equality callback can mutate a later pair.
+                for pair in lazily_unpack(tx, source, allow_fast_path=False):
+                    pair = pair.realize()
+                    if istype(pair, seqs) and len(pair.items) == 2:
+                        generic_setitem(tx, self, *pair.items)
+                    else:
+                        tx.inline_user_function_return(
+                            update, [self, variables.TupleVariable([pair])], {}
+                        )
+                if kwargs:
+                    OrderedDictVariable.odict_update(self, tx, [], kwargs)
+                return ConstantVariable.create(None)
+        return tx.inline_user_function_return(update, [self, *args], kwargs)
+
+    def nb_inplace_or_impl(
+        self, tx: "InstructionTranslatorBase", other: VariableTracker
+    ) -> VariableTracker:
+        self.odict_update(tx, [other], {})
+        return self
+
     def tp_iter_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         from .iter import DictIterator
 
@@ -2174,6 +2410,7 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
     tp_methods = {
         "__reduce_ex__": Method(reduce_ex),
         "copy": Method(dict_copy),
+        "update": Method(odict_update),
         "move_to_end": Method(move_to_end),
         "popitem": Method(popitem),
         "keys": Method(lambda s, tx, *_: DictKeysVariable.ordered(s, tx)),

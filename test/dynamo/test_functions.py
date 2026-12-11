@@ -6903,10 +6903,6 @@ class GraphModule(torch.nn.Module):
         self.assertEqual(opt_fn(torch.ones(2)), fn(torch.ones(2)), msg=name)
 
     def test_operator_length_hint_type_error_subclass(self):
-        # CPython's PyErr_ExceptionMatches catches TypeError subclasses when
-        # deciding whether to fall back to the default, but Dynamo only tracks
-        # ObservedTypeError for TypeError itself. Subclasses therefore propagate
-        # instead of selecting the default; revisit if this shows up in practice.
         class MyTypeError(TypeError):
             pass
 
@@ -6915,14 +6911,10 @@ class GraphModule(torch.nn.Module):
                 raise MyTypeError("boom")
 
         def fn(x):
-            try:
-                return ("ok", operator.length_hint(HintRaisesSubclass(), 42)), x + 1
-            except MyTypeError as e:
-                return ("raise", type(e).__name__, str(e)), x + 1
+            return x + operator.length_hint(HintRaisesSubclass(), 42)
 
-        self.assertEqual(operator.length_hint(HintRaisesSubclass(), 42), 42)
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        self.assertEqual(opt_fn(torch.ones(2))[0], ("raise", "MyTypeError", "boom"))
+        x = torch.ones(2)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
 
     def test_operator_length_hint_bool(self):
         # _operator.length_hint is declared -> Py_ssize_t and ends in

@@ -1448,16 +1448,27 @@ def unpack_and_apply_fn(
 def lazily_unpack(
     tx: InstructionTranslatorBase,
     iterable: VariableTracker,
+    *,
+    allow_fast_path: bool = True,
+    with_length_hint: bool = False,
 ):
     from .exc import handle_observed_exception, ObservedUserStopIteration
-    from .variables.object_protocol import generic_getiter, pyiter_next
+    from .variables.object_protocol import (
+        generic_getiter,
+        pyiter_next,
+        pyobject_length_hint,
+    )
 
     iterable = iterable.realize()
-    if istype(iterable, _unpack_fast_types()):
+    # Interleaved callbacks may require observing the live iterator state.
+    if allow_fast_path and istype(iterable, _unpack_fast_types()):
         yield from iterable.unpack_var_sequence(tx)
         return
 
     iterator = generic_getiter(tx, iterable)  # type: ignore[bad-argument-type]
+    if with_length_hint:
+        # list_extend asks the iterable for its hint after obtaining its iterator.
+        pyobject_length_hint(tx, iterable, 0)
     disable_ngb = config.patch(nested_graph_breaks=False)
     while True:
         try:

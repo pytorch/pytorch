@@ -1247,7 +1247,11 @@ class SideEffects:
         )
 
     def mutation(
-        self, var: VariableTracker, *, ordered_deletion: VariableTracker | None = None
+        self,
+        var: VariableTracker,
+        *,
+        dict_contents: bool = True,
+        ordered_deletion: VariableTracker | None = None,
     ) -> None:
         if var in self.ignore_mutation_on_these_variables:
             return
@@ -1278,7 +1282,7 @@ class SideEffects:
             var.mutation_type.is_modified = True
         if var.source is not None:
             self.mutated_sources.add(var.source)
-            if isinstance(var, variables.ConstDictVariable):
+            if dict_contents and isinstance(var, variables.ConstDictVariable):
                 self.mutated_dict_sources.add(var.source)
 
     def _get_modified_vars(self) -> list[VariableTracker]:
@@ -1725,12 +1729,15 @@ class SideEffects:
 
         # NOTE: should only be called once per VT - only if a side effect actually gets codegen'd!
         def _maybe_log_side_effect(var: VariableTracker) -> None:
-            if log_side_effects and self._capture_user_stacks:
+            nonlocal logged
+            if log_side_effects and self._capture_user_stacks and not logged:
+                logged = True
                 msg = self._format_side_effect_message(var)
                 side_effect_messages.append(msg)
 
         suffixes: list[list[Instruction]] = []
         for var in modified:
+            logged = False
             # When replay_side_effects=False, only update variables with TempLocalSource
             if not config.replay_side_effects and not isinstance(
                 var.source, TempLocalSource
@@ -2345,6 +2352,16 @@ def _codegen_attribute_mutation(ctx: SideEffectReplayContext) -> None:
             _codegen_user_defined_list_mutation(ctx)
         elif isinstance(var, variables.UserDefinedDequeVariable) and contents_modified:
             _codegen_user_defined_deque_mutation(ctx)
+
+    if isinstance(var, variables.DefaultDictVariable) and var.default_factory_modified:
+        # defaultdict.__init__ writes the C member even when a subclass shadows the name.
+        cg.load_import_from("collections", "defaultdict")
+        cg.load_attr("default_factory")
+        cg.load_method("__set__")
+        cg(var)
+        cg(var.default_factory)
+        ctx.suffixes.append([*create_call_method(2), create_instruction("POP_TOP")])
+        ctx.log(var)
 
     # Applying mutations involves two steps: 1) Push all reconstructed objects
     # onto the stack. 2) Call STORE_ATTR to apply the mutations.

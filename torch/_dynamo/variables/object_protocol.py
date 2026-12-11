@@ -42,6 +42,7 @@ from ..current_scope_id import current_scope_id
 from ..exc import (
     handle_observed_exception,
     ObservedAttributeError,
+    ObservedException,
     ObservedTypeError,
     raise_attribute_error,
     raise_observed_exception,
@@ -539,6 +540,11 @@ def pydict_checkexact(obj: VariableTracker) -> TypeIs["ConstDictVariable"]:
     return obj.python_type() is dict
 
 
+# Mirror PyODict_CheckExact in Include/cpython/odictobject.h.
+def pyodict_checkexact(obj: VariableTracker) -> TypeIs["variables.OrderedDictVariable"]:
+    return obj.python_type() is collections.OrderedDict
+
+
 def pyanyset_check(obj: VariableTracker) -> TypeIs["BaseSetVariable"]:
     return issubclass(obj.python_type(), (set, frozenset))
 
@@ -664,14 +670,22 @@ def pyobject_length_hint(
     if obj.tp_as_sequence.sq_length or obj.tp_as_mapping.mp_length:
         try:
             return generic_size(tx, obj)
-        except ObservedTypeError:
+        except ObservedException:
+            if not issubclass(
+                tx.exn_vt_stack.get_raised_exception().python_type(), TypeError
+            ):
+                raise
             handle_observed_exception(tx)
 
     if mro_lookup(obj_type, "__length_hint__") is NO_SUCH_SUBOBJ:
         return ConstantVariable.create(default)
     try:
         hint = obj.call_method(tx, "__length_hint__", [], {})
-    except ObservedTypeError:
+    except ObservedException:
+        if not issubclass(
+            tx.exn_vt_stack.get_raised_exception().python_type(), TypeError
+        ):
+            raise
         handle_observed_exception(tx)
         return ConstantVariable.create(default)
 

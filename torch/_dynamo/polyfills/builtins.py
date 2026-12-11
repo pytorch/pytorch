@@ -132,6 +132,16 @@ class _SequenceIterator:
             self.exhausted = True
             raise StopIteration from None
 
+    def __length_hint__(self):
+        if self.exhausted:
+            return 0
+        # Special-method lookup ignores instance attributes and metaclass descriptors.
+        namespace = type.__dict__["__dict__"].__get__
+        mro = type.__dict__["__mro__"].__get__(type(self.iterable))
+        if any("__len__" in namespace(base) for base in mro):
+            return max(0, len(self.iterable) - self.index)
+        return NotImplemented
+
     def __setstate__(self, state) -> None:
         # CPython iter_setstate (Objects/iterobject.c): a negative index is
         # clamped to 0, and the state is only applied while the iterator is
