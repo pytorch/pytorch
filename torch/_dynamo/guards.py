@@ -673,6 +673,7 @@ def _get_closure_vars() -> dict[str, object]:
             "___odict_getitem": collections.OrderedDict.__getitem__,
             "___key_to_id": key_to_id,
             "___dict_version": dict_version,
+            "___dict_split_keys": torch._C._dynamo.dict_split_keys,
             "___dict_contains": lambda a, b: dict.__contains__(b, a),
             "___set_copy_order": _set_copy_order,
             "___ordered_dict_order": _ordered_dict_order,
@@ -2775,6 +2776,21 @@ class GuardBuilder(GuardBuilderBase):
             get_verbose_code_parts(code, guard), guard.user_stack
         )
 
+    @unsupported_guard_check_spec
+    def DEEPCOPY_MEMO_CONTAINS_ID(
+        self, guard: Guard, tokens: tuple[int, ...], present: bool
+    ) -> None:
+        # Memo tokens may come from arbitrary input computations.
+        self.guard_manager.diff_guard_root = self.guard_manager.root
+        excluded = frozenset(tokens)
+        code = [f"(id({self.arg_ref(guard)}) in {tokens!r}) == {present}"]
+        self._set_guard_export_info(guard, code)
+        self.get_guard_manager(guard).add_lambda_guard(  # noqa: LAMBDA_GUARD
+            lambda value: (id(value) in excluded) == present,
+            get_verbose_code_parts(code, guard),
+            guard.user_stack,
+        )
+
     @register_guard_check_spec(
         get_metadata_fn=lambda guard, value: value,
         eval_fn=lambda value, metadata: value is metadata,
@@ -3771,6 +3787,20 @@ class GuardBuilder(GuardBuilderBase):
         self.get_guard_manager(guard).add_mapping_keys_guard(
             value, code, guard.user_stack
         )
+
+    @register_guard_check_spec(
+        get_metadata_fn=lambda guard, value: _guard_create_fn_keyword(
+            guard, "expected"
+        ),
+        eval_fn=lambda value, expected: torch._C._dynamo.dict_split_keys(value)
+        == expected,
+    )
+    def DICT_SPLIT_KEYS(self, guard: Guard, expected: tuple[str, ...] | None) -> None:
+        code = [f"___dict_split_keys({self.arg_ref(guard)}) == {expected!r}"]
+        self.add_python_lambda_leaf_guard_to_root(
+            code, get_verbose_code_parts(code, guard)
+        )
+        self._set_guard_export_info(guard, code)
 
     @register_guard_check_spec(
         get_metadata_fn=lambda guard, value: [
@@ -6824,7 +6854,9 @@ class CheckFunctionManager:
             ):
                 continue
             elif (
-                guard_type in CheckFunctionManager.UNSUPPORTED_SERIALIZATION_GUARD_TYPES
+                guard_type == "DEEPCOPY_MEMO_CONTAINS_ID"
+                or guard_type
+                in CheckFunctionManager.UNSUPPORTED_SERIALIZATION_GUARD_TYPES
             ):
                 raise torch._dynamo.exc.PackageError(
                     f"{guard_type} guard cannot be serialized."

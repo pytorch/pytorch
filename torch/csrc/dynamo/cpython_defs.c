@@ -86,6 +86,60 @@ PyObject* THP_PyDict_LookupLayout(PyObject* self, PyObject* obj) {
   Py_RETURN_NONE;
 }
 
+// Return active shared keys in slot order for a split instance dictionary.
+PyObject* THP_PyDict_SplitKeys(PyObject* self, PyObject* obj) {
+#if IS_PYTHON_3_11_PLUS && !IS_PYTHON_3_16_PLUS
+  PyObject* names[SHARED_KEYS_MAX_SIZE] = {NULL};
+  Py_ssize_t size = -1;
+  if (PyDict_CheckExact(obj)) {
+    PyDictObject* dict = (PyDictObject*)obj;
+    Py_BEGIN_CRITICAL_SECTION(obj);
+    if (dict->ma_values != NULL) {
+    size = PyDict_GET_SIZE(obj);
+    Py_ssize_t pos = 0, i = 0;
+    PyObject* key;
+    while (PyDict_Next(obj, &pos, &key, NULL)) {
+      // get_index_from_order() in Objects/dictobject.c.
+#if IS_PYTHON_3_13_PLUS
+      uint8_t index = get_insertion_order_array(dict->ma_values)[i++];
+#else
+      uint8_t index = ((uint8_t*)dict->ma_values)[-3 - i++];
+#endif
+      names[index] = Py_NewRef(key);
+    }
+    }
+    Py_END_CRITICAL_SECTION();
+  }
+  if (size >= 0) {
+    PyObject* result = PyTuple_New(size);
+    Py_ssize_t pos = 0;
+    for (Py_ssize_t i = 0; i < SHARED_KEYS_MAX_SIZE; ++i) {
+      if (names[i] != NULL) {
+        if (result == NULL) {
+          Py_DECREF(names[i]);
+        } else {
+          PyTuple_SET_ITEM(result, pos++, names[i]);
+        }
+      }
+    }
+    return result;
+  }
+#else
+  if (!PyDict_CheckExact(obj)) {
+    Py_RETURN_NONE;
+  }
+  PyDictObject* dict = (PyDictObject*)obj;
+  int split;
+  Py_BEGIN_CRITICAL_SECTION(obj);
+  split = dict->ma_values != NULL;
+  Py_END_CRITICAL_SECTION();
+  if (split) {
+    Py_RETURN_NOTIMPLEMENTED;
+  }
+#endif
+  Py_RETURN_NONE;
+}
+
 // Include CPython header files here (.c file) as MSVC C++ compiler cannot
 // compile pycore_stackref.h. See PyTorch issue #160647
 #if IS_PYTHON_3_14_PLUS && defined(_WIN32)

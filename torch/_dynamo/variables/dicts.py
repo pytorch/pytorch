@@ -27,7 +27,7 @@ import sys
 import types
 import weakref
 from collections.abc import Callable, Iterable, Iterator
-from typing import Any, cast, NoReturn, TYPE_CHECKING, TypeGuard, Union
+from typing import Any, cast, NoReturn, TYPE_CHECKING, TypeGuard, TypeVar, Union
 
 import torch
 from torch._C._dynamo import get_type_tp_name
@@ -47,6 +47,7 @@ from ..exc import (
     ObservedTypeError,
     raise_observed_exception,
     raise_type_error,
+    TorchDynamoException,
     unimplemented,
     UnspecializeRestartAnalysis,
     Unsupported,
@@ -86,7 +87,6 @@ from ..utils import (
     odict_values,
     specialize_symnode,
     tracked_repr,
-    unpack_iterable,
 )
 from .base import (
     _check_method_arity,
@@ -336,6 +336,30 @@ def _unpack_dict_update_pair(
         tx.do_raise(error, None)
 
 
+_T = TypeVar("_T")
+
+
+def _iter_detecting_mutation(iterator: Iterator[_T]) -> Iterator[_T]:
+    while True:
+        try:
+            item = next(iterator)
+        except StopIteration:
+            return
+        except TorchDynamoException:
+            # User-exception sentinels and graph breaks also inherit RuntimeError;
+            # propagate them before handling iterator mutation errors.
+            raise
+        except RuntimeError as error:
+            unimplemented(
+                gb_type="Dictionary mutated during iteration",
+                context=str(error),
+                explanation="Dynamo cannot trace dictionary iteration that changes its keys.",
+                hints=["Avoid changing dictionary keys during iteration."],
+            )
+        # Keep user code outside the handler so its exceptions propagate.
+        yield item
+
+
 def _is_set_or_dictview(obj: VariableTracker) -> bool:
     """PyAnySet_Check(other) || PyDictViewSet_Check(other)"""
     try:
@@ -343,16 +367,6 @@ def _is_set_or_dictview(obj: VariableTracker) -> bool:
     except NotImplementedError:
         return False
     return issubclass(t, (set, frozenset, dict_keys, dict_items))
-
-
-def _check_ordered_dict_allocation(obj: VariableTracker, name: str) -> None:
-    if obj.python_type() is not collections.OrderedDict:
-        unimplemented(
-            gb_type="OrderedDict subclass allocation",
-            context=f"{obj.python_type_name()}.{name}",
-            explanation="Dynamo cannot trace allocating operations on OrderedDict subclasses.",
-            hints=[*graph_break_hints.SUPPORTABLE],
-        )
 
 
 class ConstDictVariable(VariableTracker):  # noqa: RVT001
@@ -392,6 +406,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         ]
         | None = None,
         has_reordered_keys: bool = False,
+        split_copy: tuple[Source | None, bool] | None = None,
         **kwargs: Any,
     ) -> None:
         # .clone() pass these arguments in kwargs but they're recreated a few
@@ -480,6 +495,8 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
             else None
         )
         self.has_reordered_keys = has_reordered_keys
+        # A nonempty exact dict.copy() retains its source's shared key table.
+        self.split_copy = split_copy
         # Re-entrancy guard for is_python_constant against self-referential
         # dicts. Both forms re-enter this same instance's is_python_constant, so
         # a per-instance flag suffices.
@@ -689,6 +706,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         return self.clone(
             items=new_items_hashed,
             original_items=updated_original_items,
+            split_copy=None,
             should_reconstruct_all=True,
             source=None,
             mutation_type=ValueMutationNew(),
@@ -759,6 +777,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         return self.clone(
             items=new_items_hashed,
             original_items=updated_original_items,
+            split_copy=None,
             should_reconstruct_all=True,
             source=None,
             mutation_type=ValueMutationNew(),
@@ -815,7 +834,48 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
             ConstDictVariable.install_dict_order_guard(self, codegen.tx)
         codegen.append_output(create_instruction("BUILD_MAP", arg=num_args))
 
+    def _copy_source_for_reconstruction(
+        self, tx: "InstructionTranslatorBase"
+    ) -> Source | None:
+        if self.split_copy is None:
+            return None
+        source, modified = self.split_copy
+        if source is not None:
+            if is_constant_source(source):
+                source = source.clone(OrderedDictVariable._namespace_guard_source)
+            mapping = tx.output.resolve_source_value(source)
+            if (
+                not modified
+                and type(mapping) is dict
+                and all(type(_get_literal_key(key.vt)) is str for key in self.items)
+            ):
+                # Let CPython copy the actual table, including shared slots and holes.
+                # Exact string keys cannot repeat user hash or equality callbacks.
+                install_guard(source.make_guard(GuardBuilder.TYPE_MATCH))
+                return source
+            shared = torch._C._dynamo.dict_split_keys(mapping)
+            if shared is None:
+                install_guard(
+                    source.make_guard(
+                        functools.partial(GuardBuilder.DICT_SPLIT_KEYS, expected=None)
+                    )
+                )
+                return None
+        # A deferred write can detach a split dictionary before it is copied.
+        unimplemented(
+            gb_type="Reconstructing a modified split dictionary copy",
+            context="escaping shallow dictionary copy",
+            explanation="Dynamo cannot reconstruct the shared keys after these dictionary writes.",
+            hints=["Copy the dictionary outside the compiled region."],
+            cache_eager=True,
+        )
+
     def reconstruct(self, codegen: "PyCodegen") -> None:
+        if (source := self._copy_source_for_reconstruction(codegen.tx)) is not None:
+            codegen(source)
+            codegen.load_method("copy")
+            codegen.call_method(0)
+            return
         if self._contains_self_reference() and self.source is None:
             codegen.extend_output(
                 [
@@ -831,6 +891,8 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
             self.reconstruct_kvs_into_new_dict(codegen)
 
     def reconstruct_pycode(self, codegen) -> str:
+        if (source := self._copy_source_for_reconstruction(codegen.tx)) is not None:
+            return f"{source.reconstruct_pycode(codegen)}.copy()"
         if self._contains_self_reference():
             raise NotImplementedError
         return f"{{{', '.join(f'{k.vt.reconstruct_pycode(codegen)}: {v.reconstruct_pycode(codegen)}' for k, v in self.items.items())}}}"
@@ -1166,7 +1228,8 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         if owner is dict:
             self.check_base_dict_mutation(tx, name, args, kwargs, bound=bound)
         if not self.is_view_descriptor(descriptor) and not (
-            name == "popitem" and (owner is dict or owner is collections.OrderedDict)
+            name in ("copy", "popitem")
+            and (owner is dict or owner is collections.OrderedDict)
         ):
             return None
         cls = ConstDictVariable if owner is dict else OrderedDictVariable
@@ -1258,12 +1321,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         # "cloning" case ConstDictVariable.__init__ documents/supports.
         return type(self)(items, mutation_type=ValueMutationNew())
 
-    def dict_copy(
-        self,
-        tx: "InstructionTranslatorBase",
-        args: list[VariableTracker],
-        kwargs: dict[str, VariableTracker],
-    ) -> VariableTracker:
+    def _guard_copy_order(self, tx: "InstructionTranslatorBase") -> None:
         self.install_dict_order_guard(
             tx,
             recompile_hint=(
@@ -1272,7 +1330,26 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                 "trace time."
             ),
         )
-        return self._new_dict(self.materialize_keys().copy())
+
+    def dict_copy(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        self._guard_copy_order(tx)
+        result = ConstDictVariable({}, mutation_type=ValueMutationNew())
+        if self.items:
+            # `PyDict_Copy` falls back to `PyDict_Merge` when `tp_iter` differs.
+            result.dict_merge(tx, self)
+            if self.split_copy is not None:
+                result.split_copy = self.split_copy
+            elif type(self) is ConstDictVariable and self.source:
+                result.split_copy = (
+                    self.source,
+                    tx.output.side_effects.is_modified(self),
+                )
+        return result
 
     def dict_get(
         self,
@@ -2403,8 +2480,27 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        _check_ordered_dict_allocation(self, "copy")
-        return ConstDictVariable.dict_copy(self, tx, args, kwargs)
+        self._guard_copy_order(tx)
+        if not pyodict_checkexact(self):
+            # odict_copy calls the subclass constructor, then its get/setitem hooks.
+            cls = VariableTracker.build(tx, type).call_function(tx, [self], {})
+            result = cls.call_function(tx, [], {})
+            # CPython's _odict_FOREACH walks nodes without comparing keys.
+            for key in _iter_detecting_mutation(
+                HashableTracker.iter_keys_by_identity(self.items)
+            ):
+                value = generic_getitem(tx, self, key.vt)
+                generic_setitem(tx, result, key.vt, value)
+            return result
+        if self._can_fast_merge(self):
+            return self._new_dict(self.items.copy())
+        result = self._new_dict({})
+        # Exact odict_copy hashes lookups, but inserts using the stored hashes.
+        for key in _iter_detecting_mutation(
+            HashableTracker.iter_keys_by_identity(self.items)
+        ):
+            result.items[key] = generic_getitem(tx, self, key.vt)
+        return result
 
     # ref: https://github.com/python/cpython/blob/c3aefdb9eff0734058376b96fc86d89b1a345d75/Objects/odictobject.c#L1378-L1403
     tp_methods = {
@@ -2493,29 +2589,21 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
     ) -> VariableTracker:
         # OrderedDict.__or__/__ror__ preserve the OrderedDict type, unlike
         # dict.__or__ which returns a plain dict for a subclass operand.
-        # ref: https://github.com/python/cpython/blob/3.13/Lib/collections/__init__.py#L327-L339
-        if not issubclass(other.python_type(), dict):
+        # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/odictobject.c#L896-L923
+        if not pydict_check(other):
             return ConstantVariable.create(NotImplemented)
-        if reverse:
-            odict = collections.OrderedDict
-            owner = other if issubclass(other.python_type(), odict) else self
-            cls = VariableTracker.build(tx, type).call_function(tx, [owner], {})
-            if (kind := owner.python_type()) is not odict:
-                # Subclass initialization currently merges storage directly.
-                if type(kind) is not type or other.python_type() is not dict:
-                    _check_ordered_dict_allocation(owner, "__ror__")
-                for slot in ("__getitem__", "__setitem__"):
-                    method = generic_getattr(tx, cls, slot).as_python_constant()
-                    if method is not getattr(odict, slot):
-                        _check_ordered_dict_allocation(owner, "__ror__")
-            new = cls.call_function(tx, [other], {})
-            keys = generic_getattr(tx, self, "keys").call_function(tx, [], {})
-            for key in unpack_iterable(tx, keys):
-                generic_setitem(tx, new, key, generic_getitem(tx, self, key))
+        # odict_or calls the subclass constructor, then bypasses copy/update overrides.
+        left, right = (other, self) if reverse else (self, other)
+        owner = (
+            left if issubclass(left.python_type(), collections.OrderedDict) else self
+        )
+        if owner.python_type() is collections.OrderedDict:
+            new = OrderedDictVariable({}, mutation_type=ValueMutationNew())
+            OrderedDictVariable.tp_init_impl(new, tx, [left], {})
         else:
-            _check_ordered_dict_allocation(self, "__or__")
-            new = cast(ConstDictVariable, ConstDictVariable.dict_copy(self, tx, [], {}))
-            ConstDictVariable.dict_update(new, tx, [other], {})
+            cls = VariableTracker.build(tx, type).call_function(tx, [owner], {})
+            new = cls.call_function(tx, [left], {})
+        OrderedDictVariable.odict_update(new, tx, [right], {})
         return new
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
@@ -3627,7 +3715,12 @@ class DunderDictVariable(ConstDictVariable):
             # pyrefly: ignore[no-matching-overload]
             dict(self.items),
             mutation_type=ValueMutationNew(),
-            source=None,
+            split_copy=(
+                self.source,
+                tx.output.side_effects.is_modified(self.items.item),
+            )
+            if self.items
+            else None,
         )
 
     # ref: https://github.com/python/cpython/blob/c3aefdb9eff0734058376b96fc86d89b1a345d75/Objects/dictobject.c#L5252-L5273

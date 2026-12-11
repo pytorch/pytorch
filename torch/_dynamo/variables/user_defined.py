@@ -125,6 +125,7 @@ from .base import (
     attr_getset,
     AttrMutationKind,
     GetSet,
+    maybe_get_python_type,
     Member,
     Method,
     MutationType,
@@ -159,6 +160,7 @@ from .object_protocol import (
     mappingproxy_check_mapping,
     mro_attr_source,
     mro_lookup,
+    pycallable_check,
     pydict_check,
     pynumber_as_ssize_t,
     pynumber_index,
@@ -5897,17 +5899,7 @@ class DefaultDictVariable(ConstDictVariable):
                     )
                     install_guard(slot.base.make_guard(contains))
             return val is None or callable(val)
-        # Callables (functions, builtins, classes) are supported
-        return isinstance(
-            arg,
-            (
-                variables.TypeVariable,
-                variables.functions.BaseUserFunctionVariable,
-                variables.functions.PolyfilledFunctionVariable,
-                variables.functions._WrappedSkipFunctionMethodDescriptorCommonVariable,
-                variables.UserDefinedClassVariable,
-            ),
-        )
+        return pycallable_check(maybe_get_python_type(arg))
 
     def is_python_constant(self) -> bool:
         if not self.default_factory.is_python_constant():
@@ -5995,40 +5987,21 @@ class DefaultDictVariable(ConstDictVariable):
         reverse: bool = False,
     ) -> VariableTracker:
         # ref: https://github.com/python/cpython/blob/v3.13.0/Modules/_collectionsmodule.c#L2356-L2395
-        # The C impl uses a naming convention of left/right for the two operands
-        # and swaps self/other depending on some conditions. For simplicity, we
-        # will suffix the var names with "_"
-
-        # new_defdict(self, left) calls type(self)(self.default_factory, left),
-        # then PyDict_Update(new, right). left/right are the original operands.
-        left, right = (other, self) if reverse else (self, other)
-        ret = issubclass(left.python_type(), collections.defaultdict)
-        self_, other_ = (left, right) if ret else (right, left)
-        if not isinstance(self_, DefaultDictVariable):
-            raise AssertionError(f"Expected DefaultDictVariable, got {type(self_)}")
-
-        if not pydict_check(other_):
+        if not pydict_check(other):
             return variables.ConstantVariable.create(NotImplemented)
 
-        # A UserDefinedDictVariable is now itself a ConstDictVariable (MI), so
-        # `left.items` is the storage in both cases.
-        if not isinstance(left, ConstDictVariable):
-            raise AssertionError(
-                f"Expected ConstDictVariable, got {type(left)}: {left}"
+        # The leftmost defaultdict supplies the constructor and factory.
+        left, right = (other, self) if reverse else (self, other)
+        owner = left if isinstance(left, DefaultDictVariable) else self
+        cls = VariableTracker.build(tx, type).call_function(tx, [owner], {})
+        new = cls.call_function(tx, [owner.default_factory, left], {})
+        if not isinstance(new, ConstDictVariable):
+            # PyDict_Update rejects a non-dict returned by the subclass constructor.
+            raise_observed_exception(
+                SystemError, tx, args=["bad argument to internal function"]
             )
-        items = left.materialize_keys()
-
-        new = tx.output.side_effects.track_new_user_defined_object(
-            VariableTracker.build(tx, dict),
-            VariableTracker.build(tx, collections.defaultdict),
-            [],
-            tx=tx,
-        )
-        if not isinstance(new, DefaultDictVariable):
-            raise AssertionError(f"Expected DefaultDictVariable, got {type(new)}")
-        new._set_default_factory(tx, self_.default_factory)
-        new.items.update(items)
-        new.call_method(tx, "update", [right], {})
+        tx.output.side_effects.mutation(new)
+        new.dict_merge(tx, right)
         return new
 
     def tp_init_impl(

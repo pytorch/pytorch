@@ -482,7 +482,10 @@ class GuardManagerWrapper:
                 node.mark_tag_safe_root()
 
     def populate_diff_guard_manager(self) -> None:
-        self.diff_guard_root = self.clone_with_chosen_sources(self.diff_guard_sources)
+        if self.diff_guard_root is not self.root:
+            self.diff_guard_root = self.clone_with_chosen_sources(
+                self.diff_guard_sources
+            )
 
         # Ensure that C++ side points to the updated diff guard manager.  A new
         # GuardManagerWrapper is not cached yet, so this does nothing and the

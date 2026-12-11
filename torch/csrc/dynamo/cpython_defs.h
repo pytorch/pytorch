@@ -49,6 +49,7 @@ PyObject* THP_PyObject_LookupMember(PyObject* obj, PyObject* name);
 extern const uint8_t* THP_PyOpcode_Caches;
 extern int THP_PyOpcode_Caches_size;
 void init_THPCaches();
+PyObject* THP_PyDict_SplitKeys(PyObject* self, PyObject* obj);
 
 #ifdef __cplusplus
 } // extern "C"

@@ -124,6 +124,25 @@ class HookDictionaryTests(torch._dynamo.test_case.TestCase):
         return opt(fn), counter
 
     @parametrize("mapping_type", [dict, OrderedDict])
+    @parametrize("fromkeys", [False, True])
+    def test_detached_dictionary_observes_hook_keys(self, mapping_type, fromkeys):
+        def fn(x, module):
+            hooks = module._forward_hooks
+            detached = (
+                dict.fromkeys(hooks) if fromkeys else defaultdict(int).__ror__(hooks)
+            )
+            return x + (1 in detached)
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x = torch.ones(1)
+        for keys in ((2, 3), (1, 3)):
+            module = torch.nn.Identity()
+            module._forward_hooks = mapping_type.fromkeys(keys, identity_forward_hook)
+            self.assertEqual(compiled(x, module), fn(x, module))
+        self.assertEqual(counter.frame_count, 2)
+
+    @parametrize("mapping_type", [dict, OrderedDict])
     @parametrize("subclass", [False, True])
     @parametrize(
         "op",
@@ -215,9 +234,6 @@ class HookDictionaryTests(torch._dynamo.test_case.TestCase):
             hooks.marker = marker
             return call(torch.ones(1), module), hooks.marker, hooks.get(1) is hook_arity
 
-        if mapping_type is OrderedDict and callable(mutation):
-            self.assertRaisesRegex(Unsupported, "subclass allocation", run, compiled, 2)
-            return
         for marker in (2, 2, 1):
             self.assertEqual(run(compiled, marker), run(fn, marker))
         reuse = mutation == "content" or (allocate and not populated)
@@ -277,6 +293,62 @@ class HookDictionaryTests(torch._dynamo.test_case.TestCase):
             hooks.calls = []
             self.assertEqual(call(x, module), x + 1)
             self.assertEqual(hooks.calls, [1, 1] if field == "_forward_hooks" else [])
+
+    def test_hook_subclass_union_with_foreign_new_result(self):
+        class Hooks(OrderedDict):
+            __new__ = staticmethod(lambda cls, *args, **kwargs: [])
+
+        def fn(x, module):
+            result = module._forward_hooks | {}
+            return x + (1 in result), type(result), tuple(result)
+
+        compiled, counter = self.compile_counted(fn)
+        x = torch.ones(1)
+        for keys in ((2, 3), (1, 3)):
+            module = torch.nn.Identity()
+            hooks = OrderedDict.__new__(Hooks)
+            OrderedDict.update(hooks, dict.fromkeys(keys, identity_forward_hook))
+            module._forward_hooks = hooks
+            self.assertEqual(compiled(x, module), fn(x, module))
+        self.assertEqual(counter.frame_count, 1)
+
+    def test_ordered_hook_subclass_copy_hooks(self):
+        calls = []
+
+        class Hooks(OrderedDict):
+            def __init__(self):
+                calls.append("init")
+                super().__init__()
+
+            def __getitem__(self, key):
+                calls.append(("get", key))
+                return super().__getitem__(key)
+
+            def __setitem__(self, key, value):
+                calls.append(("set", key))
+                return super().__setitem__(key, value)
+
+        def fn(x, module):
+            copied = module._forward_hooks.copy()
+            return x + 1, type(copied), tuple(copied), tuple(calls)
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x = torch.ones(1)
+        for keys in ((2, 3), (1, 3)):
+            module = torch.nn.Identity()
+            hooks = Hooks()
+            for key in keys:
+                OrderedDict.__setitem__(hooks, key, identity_forward_hook)
+            module._forward_hooks = hooks
+            calls.clear()
+            actual = compiled(x, module)
+            expected_calls = ["init"]
+            for key in keys:
+                expected_calls.extend((("get", key), ("set", key)))
+            self.assertEqual(calls, expected_calls, msg=f"keys={keys}, result={actual}")
+            self.assertEqual(actual, (x + 1, Hooks, keys, tuple(calls)))
+        self.assertEqual(counter.frame_count, 2)
 
     def test_always_call_hook(self):
         opt, cnt = self.compile_counted(lambda x, module: module(x))
@@ -622,6 +694,20 @@ class HookDictionaryTests(torch._dynamo.test_case.TestCase):
             pairs, {("_forward_hooks", id(flags)) for flags in expected_flags}
         )
         self.assertEqual(len(guards), len(pairs))
+
+    def test_hook_dict_copy_guard_keys(self):
+        def hook(module, args, output):
+            return output + 1
+
+        def fn(x, module):
+            return x + 1, module._forward_hooks.copy()
+
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        x = torch.ones(2)
+        for _ in range(2):
+            module = torch.nn.Identity()
+            module.register_forward_hook(hook)
+            self.assertEqual(compiled(x, module), fn(x, module))
 
     def test_hook_dict_move_to_end_guard_keys(self):
         def hook(module, args, output):
