@@ -318,7 +318,6 @@ dtensor_numeric_only_fails = {
     xfail("signal.windows.nuttall"),
     xfail("sparse.mm", "reduce"),
     xfail("sparse.sampled_addmm"),
-    xfail("squeeze_copy"),
     xfail("stack"),
     xfail("unsafe_chunk"),
     xfail("zeros"),
@@ -374,7 +373,6 @@ dtensor_fails_no_strategy = {
     xfail("scatter_reduce", "prod"),
     xfail("scatter_reduce", "sum"),
     xfail("searchsorted"),
-    xfail("squeeze_copy"),
     xfail("stft"),
     xfail("take"),
     xfail("to_sparse"),
@@ -945,7 +943,7 @@ class TestUnbackedDTensorOps(DTensorOpsMixin, TestCase):
     @skipOps(
         ops_dde_xfail
         | ops_unbacked_dtensor_dde
-        | (dtensor_fails_no_strategy - {xfail("squeeze_copy")})
+        | dtensor_fails_no_strategy
         | ops_unbacked_skip,
     )
     def test_unbacked_dtensor_op_db(self, dtype, op):
