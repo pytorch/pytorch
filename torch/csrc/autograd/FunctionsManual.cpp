@@ -2207,7 +2207,7 @@ Tensor var_backward(
   }
   const c10::SymFloat rnumel(_safe_size(self.sym_sizes(), dim));
   return (2 * grad * (self - self.mean(dim, /*keepdim=*/true))) /
-(rnumel - correction);
+      (rnumel - correction);
 }
 
 Tensor std_backward(
