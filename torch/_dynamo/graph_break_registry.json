@@ -2126,6 +2126,15 @@
   "GB3303": [
     {
       "Gb_type": "Unsupported unbound builtin __hash__ call",
+      "Context": "{objclass.__name__}.__hash__({obj})",
+      "Explanation": "Dynamo cannot safely trace this explicit builtin type's __hash__ method.",
+      "Hints": [
+        "Use hash(x) if calling x's own hash implementation is intended.",
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    },
+    {
+      "Gb_type": "Unsupported unbound builtin __hash__ call",
       "Context": "{self.fn.__name__}.__hash__({arg})",
       "Explanation": "Dynamo cannot safely trace this explicit builtin type's __hash__ method.",
       "Hints": [
@@ -3366,6 +3375,16 @@
       ]
     }
   ],
+  "GB5452": [
+    {
+      "Gb_type": "Prebound method requires a process-local identity guard",
+      "Context": "source.name",
+      "Explanation": "Dynamo cannot save the identity of this method's receiver.",
+      "Hints": [
+        "Pass the receiver and bind the method in the compiled function."
+      ]
+    }
+  ],
   "GB1551": [
     {
       "Gb_type": "Operation requires stable Python identity",
@@ -4196,6 +4215,17 @@
       "Context": "{type(self).__name__} has sq_inplace_repeat slot but no sq_inplace_repeat_impl override",
       "Explanation": "The type {self.python_type_name()} has an sq_inplace_repeat C slot but the corresponding VariableTracker doesn't implement sq_inplace_repeat_impl.",
       "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
+  "GB7856": [
+    {
+      "Gb_type": "dict storage mutation on OrderedDict",
+      "Context": "dict.{name}",
+      "Explanation": "Base dict writes bypass OrderedDict's linked storage.",
+      "Hints": [
+        "Use OrderedDict methods to preserve its linked storage.",
         "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
       ]
     }
@@ -7558,6 +7588,17 @@
       "Context": "module_name: {self.f_globals.get('__name__')}",
       "Explanation": "Dynamo cannot safely replay global deletes for a frame whose globals dict is not the registered module __dict__.",
       "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
+  "GB3943": [
+    {
+      "Gb_type": "Unsupported user-defined formatting",
+      "Context": "{value.python_type_name()}, {detail}",
+      "Explanation": "Dynamo cannot safely specialize this object's formatting behavior.",
+      "Hints": [
+        "Format this value outside the compiled region.",
         "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
       ]
     }

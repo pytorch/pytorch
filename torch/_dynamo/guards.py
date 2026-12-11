@@ -163,8 +163,9 @@ from torch.utils._ordered_set import OrderedSet
 from torch.utils._traceback import format_frame
 from torch.utils.weak import TensorWeakRef
 
-from . import config, convert_frame, exc
+from . import config, convert_frame, exc, graph_break_hints
 from .eval_frame import set_guard_error_hook
+from .exc import unimplemented
 from .source import (
     AttrProxySource,
     AttrSource,
@@ -272,6 +273,7 @@ if TYPE_CHECKING:
 
     from torch._C import DispatchKeySet
     from torch._dynamo.output_graph import OutputGraphCommon, OutputGraphGuardsState
+    from torch._dynamo.symbolic_convert import InstructionTranslatorBase
 
 T = TypeVar("T")
 log = logging.getLogger(__name__)
@@ -336,28 +338,115 @@ class NativeMethodMetadata(NamedTuple):
     # Pickled by reference, so it is the loading process's class.
     receiver: type
     name: str
+    receiver_id: int | None = None  # process-local instance identity
+    descriptor_owner: type | None = (
+        None  # immutable declaring class for a saved classmethod
+    )
 
 
-def _native_method_metadata(value: object) -> NativeMethodMetadata | None:
+def _bind_native_classmethod(owner: type, name: str, receiver: type) -> Any:
+    return vars(owner)[name].__get__(None, receiver)
+
+
+def _native_method_metadata(
+    value: object, *, portable: bool = True
+) -> NativeMethodMetadata | None:
     # A builtin bound to a class, like an autograd Function's ``apply``: every
     # attribute read makes a new bound object, so only equality is portable.
     if type(value) is not types.BuiltinMethodType:
         return None
     receiver = value.__self__
-    if not isinstance(receiver, type) or not _resolves_by_reference(receiver):
+    is_cls = issubclass(type(receiver), type)
+    if not portable:
+        from .variables.object_protocol import type_is_immutable
+
+        owner = receiver if is_cls else type(receiver)
+        if type(owner) is not type or not type_is_immutable(owner):
+            return None
+        kind = types.ClassMethodDescriptorType if is_cls else types.MethodDescriptorType
+        if type(inspect.getattr_static(owner, value.__name__, None)) is not kind:
+            return None
+        if not is_cls:
+            expected = NativeMethodMetadata(owner, value.__name__, id(receiver))
+            return expected if _native_method_matches(value, expected) else None
+    if not is_cls or not _resolves_by_reference(receiver):
         return None
-    if getattr(receiver, value.__name__, None) != value:
+    receiver = cast(type, receiver)
+    name = value.__name__
+    raw = inspect.getattr_static(receiver, name, None)
+    if type(raw) is types.ClassMethodDescriptorType:
+        from .variables.object_protocol import type_is_immutable
+
+        owner = raw.__objclass__
+        if (
+            type(owner) is type
+            and type_is_immutable(owner)
+            and vars(owner).get(name) is raw
+        ):
+            if _bind_native_classmethod(owner, name, receiver) == value:
+                return NativeMethodMetadata(receiver, name, descriptor_owner=owner)
+    if getattr(receiver, name, None) != value:
         return None
-    return NativeMethodMetadata(receiver, value.__name__)
+    return NativeMethodMetadata(receiver, name)
 
 
 def _native_method_matches(value: object, expected: NativeMethodMetadata) -> bool:
+    if expected.receiver_id is not None:
+        owner, name = expected.receiver, expected.name
+        if type(value) is not types.BuiltinMethodType or value.__name__ != name:
+            return False
+        receiver = value.__self__
+        if type(receiver) is not owner or id(receiver) != expected.receiver_id:
+            return False
+        return value == getattr(owner, name).__get__(receiver, owner)
     # The type check first: == would otherwise run the new value's __eq__.
     return (
         type(value) is types.BuiltinMethodType
         and value.__self__ is expected.receiver
-        and value == getattr(expected.receiver, expected.name)
+        and value.__name__ == expected.name
+        and value
+        == (
+            _bind_native_classmethod(
+                expected.descriptor_owner, expected.name, expected.receiver
+            )
+            if expected.descriptor_owner is not None
+            else getattr(expected.receiver, expected.name, None)
+        )
     )
+
+
+def _method_identity_guards_filtered(
+    tx: InstructionTranslatorBase, *, binding_only: bool = False
+) -> bool:
+    guards = tx.output.tracing_context.guards_context
+    if guards.skip_install:
+        return not (binding_only and guards.tracing_reuse_hash)
+    if tx.output.package is None and (tx.export or torch.compiler.is_exporting()):
+        # Export can call a bound method on the captured module.
+        return not binding_only
+    context = CompileContext.try_get()
+    return tx.output.package is not None or bool(context and context.is_aot_capture)
+
+
+def install_builtin_method_guard(
+    tx: InstructionTranslatorBase, source: Source, value: object = None
+) -> None:
+    filtered = _method_identity_guards_filtered(tx, binding_only=True)
+    if value is None:
+        value = tx.output.resolve_source_value(source)
+    expected = _native_method_metadata(value, portable=filtered)
+    if expected is not None:
+        create = functools.partial(GuardBuilder.NATIVE_METHOD_MATCH, expected=expected)
+        install_guard(source.make_guard(create))
+    elif filtered:
+        unimplemented(
+            gb_type="Prebound method requires a process-local identity guard",
+            context=source.name,
+            explanation="Dynamo cannot save the identity of this method's receiver.",
+            hints=[*graph_break_hints.PREBOUND_METHOD],
+        )
+    else:
+        install_guard(source.make_guard(GuardBuilder.ID_MATCH))
 
 
 def _functools_partial_state(value: Any) -> object:
@@ -2961,26 +3050,39 @@ class GuardBuilder(GuardBuilderBase):
         eval_fn=_native_method_matches,
     )
     def NATIVE_METHOD_MATCH(self, guard: Guard, expected: NativeMethodMetadata) -> None:
-        last_match: list[object] = []
-
-        def guard_fn(value: object) -> bool:
-            # The object ID_MATCH would have pinned; holding it keeps its id
-            # from being reused.
-            if last_match and value is last_match[0]:
-                return True
-            if not _native_method_matches(value, expected):
-                return False
-            last_match[:] = [value]
-            return True
-
+        if self.save_guards and expected.receiver_id is not None:
+            raise torch._dynamo.exc.PackageError(
+                f"Instance method {expected.name!r} at {guard.name} needs receiver identity. "
+                + graph_break_hints.PREBOUND_METHOD[0]
+            )
         code = (
             f"___check_native_method({self.arg_ref(guard)}, "
             f"{expected.receiver.__module__}.{expected.receiver.__qualname__}.{expected.name})"
         )
         self._set_guard_export_info(guard, [code])
-        self.get_guard_manager(guard).add_lambda_guard(
-            guard_fn, get_verbose_code_parts(code, guard), guard.user_stack
-        )
+        key = f"{code} {(id(expected.receiver), expected.receiver_id)}"
+        if key in self.already_added_code_parts:
+            return
+        self.already_added_code_parts.add(key)
+        manager = self.get_guard_manager(guard)
+        verbose = get_verbose_code_parts(code, guard)
+        method = None
+        if expected.receiver_id is not None:
+            value = self.get(guard)
+            if _native_method_matches(value, expected):
+                method = value
+        elif expected.descriptor_owner is not None:
+            method = _bind_native_classmethod(
+                expected.descriptor_owner, expected.name, expected.receiver
+            )
+        if method is not None:
+            manager.add_native_method_match_guard(method, verbose, guard.user_stack)
+        else:
+            manager.add_lambda_guard(
+                functools.partial(_native_method_matches, expected=expected),
+                verbose,
+                guard.user_stack,
+            )
 
     @register_guard_check_spec(
         get_metadata_fn=lambda guard, value: value,
@@ -4264,6 +4366,12 @@ class GuardsStatePickler(FunctionPicklerBase):
         else:
             setstate(attrs)
 
+    @staticmethod
+    def _unpickle_method_wrapper(
+        owner: type, name: str, receiver: object
+    ) -> types.MethodWrapperType:
+        return inspect.getattr_static(owner, name).__get__(receiver, type(receiver))
+
     @classmethod
     def _unpickle_count_iter(cls, item: int, step: int) -> itertools.count[int]:
         return itertools.count(item, step)
@@ -4582,6 +4690,21 @@ class GuardsStatePickler(FunctionPicklerBase):
 
         if id(obj) in self.missing_values:
             return _Missing, ("missing values",)
+
+        if type(obj) is types.BuiltinMethodType and isinstance(obj.__self__, type):
+            method = _native_method_metadata(obj)
+            if method is not None and method.descriptor_owner is not None:
+                # A saved method keeps its original binding if the subclass shadows its name.
+                return _bind_native_classmethod, (
+                    method.descriptor_owner,
+                    method.name,
+                    method.receiver,
+                )
+
+        if type(obj) is types.MethodWrapperType:
+            # Pickle's getattr(receiver, name) can select a different subclass slot.
+            args = (obj.__objclass__, obj.__name__, obj.__self__)
+            return type(self)._unpickle_method_wrapper, args
 
         if (
             issubclass(type(obj), collections.OrderedDict)
@@ -5144,7 +5267,7 @@ def _guard_value(builder: GuardBuilder, guard: Guard) -> object:
         return None
 
 
-_PORTABLE_FUNCTION_GUARD_TYPES = ("CLOSURE_MATCH", "ID_MATCH")
+_PORTABLE_FUNCTION_GUARD_TYPES = ("BUILTIN_MATCH", "CLOSURE_MATCH", "ID_MATCH")
 
 
 def _portable_function_metadata(

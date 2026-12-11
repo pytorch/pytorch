@@ -119,9 +119,10 @@ def index(
     *bounds: object,
     not_found_msg: str = "{!r} is not in list",
 ) -> int:
+    # Exact ints compare by value even when their boxed identity is unavailable.
     if not bounds:
         for i, elem in enumerate(seq):
-            if elem is item or elem == item:
+            if (type(elem) is not int and elem is item) or elem == item:
                 return i
     else:
         if len(bounds) > 2:
@@ -142,7 +143,7 @@ def index(
         i = start
         while i < stop and i < len(seq):
             elem = seq[i]
-            if elem is item or elem == item:
+            if (type(elem) is not int and elem is item) or elem == item:
                 return i
             i += 1
     # Callers pass the message their sequence type raises in CPython, which is

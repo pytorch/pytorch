@@ -1226,7 +1226,7 @@ def fullgraph_capture(
     """
     frame = _get_frame(mod, args, kwargs)
 
-    with compile_context(CompileContext(get_compile_id({}))):
+    with compile_context(CompileContext(get_compile_id({}), aot=True)):
         return _fullgraph_capture_frame(
             frame,
             constraints=constraints,
@@ -1971,6 +1971,40 @@ def _compile(
                 e, compile_id
             )
             error_tracer_output = getattr(e, "_torch_dynamo_tracer_output", None)
+            if (
+                isinstance(e, exc.GuardedFrameFallback)
+                and isinstance(error_tracer_output, DynamoTracerOutput)
+                and not (one_graph or export)
+                and not error_tracer_output.error_on_graph_break
+            ):
+                output = error_tracer_output.output_graph_for_cleanup
+                if output is not None:
+                    # Keep every guard so an eager entry cannot shadow compilable inputs.
+                    try:
+                        with dynamo_timed("build_guards", log_pt2_compile_event=True):
+                            guard = CheckFunctionManager(
+                                code, output, cache_entries, hooks.guard_fail_fn
+                            ).guard_manager
+                        guard.root.add_lambda_guard(  # noqa: LAMBDA_GUARD
+                            lambda _: not _get_error_on_graph_break(),
+                            ["not error_on_graph_break"],
+                            None,
+                        )
+                        guard.diff_guard_sources.add(guard.root.get_source())
+                        guard.populate_diff_guard_manager()
+                    except Exception:
+                        log.info(
+                            "Could not cache eager fallback for %s",
+                            code.co_name,
+                            exc_info=True,
+                        )
+                    else:
+                        eager = code.replace()
+                        orig_code_map[eager] = code
+                        CleanupManager.instance[eager] = output.cleanups
+                        output.cleanups = []
+                        entry = GuardedCode(eager, guard, compile_id, run_original=True)  # type: ignore[arg-type]
+                        e.guarded_code = entry
             tracer_output = tracer_output_for_cleanup or error_tracer_output
             if tracer_output_for_cleanup is not None:
                 tracer_output_for_cleanup._cleanup_output_graph()
@@ -2262,13 +2296,13 @@ class ConvertFrame:
                 package is not None
                 and isinstance(e, (Unsupported, UserError))
                 and e.frame_exec_strategy is None
-                and e.apply_to_code
+                and (e.apply_to_code or isinstance(e, exc.GuardedFrameFallback))
             ):
-                # Dynamo gave up on the frame and skips it from now on, so a load
-                # runs it eagerly too. A recompile limit hit sets RUN_ONLY instead
-                # and stays a coverage gap. These are exactly the soft failures
-                # Dynamo skips the frame for whatever suppress_errors says.
-                package.record_eager_fallback(code)
+                # Only a code-wide skip lets a package serve every guard miss eagerly.
+                # An input-specific eager entry stays local and leaves a gap in the capture.
+                package.record_eager_fallback(
+                    code, per_input=isinstance(e, exc.GuardedFrameFallback)
+                )
 
             # Suppress the error.  NB: It's very important to do the
             # suppression logging HERE, where the actual suppression
@@ -2283,6 +2317,8 @@ class ConvertFrame:
             else:
                 log.warning(error_msg, exc_info=True)
 
+            if isinstance(e, exc.GuardedFrameFallback) and e.guarded_code is not None:
+                return wrap_guarded_code(e.guarded_code)
             # Check if the exception overrides the default frame execution behavior.
             if isinstance(e, exc.TorchDynamoException) and (
                 e.frame_exec_strategy is not None or not e.apply_to_code

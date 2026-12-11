@@ -19,10 +19,14 @@ handled during symbolic execution, either by executing them directly when safe
 or by creating appropriate graph nodes when needed.
 """
 
+import _string  # pyrefly: ignore [missing-import]
 import abc
 import ast
 import builtins
 import contextlib
+import datetime
+import decimal
+import enum
 import functools
 import gc
 import inspect
@@ -31,12 +35,14 @@ import logging
 import math
 import operator
 import sys
+import time
 import types
 import typing
 from collections.abc import Callable, Iterable, Sequence
 from typing import Any, NoReturn, TYPE_CHECKING
 
 import torch
+from torch._C._dynamo.guards import dict_version
 from torch._custom_class_base import CustomClassBaseMeta
 from torch.overrides import BaseTorchFunctionMode
 from torch.utils._python_dispatch import is_traceable_wrapper_subclass
@@ -53,9 +59,15 @@ from ..exc import (
     UserError,
     UserErrorType,
 )
-from ..guards import GuardBuilder, install_guard, strip_local_scope
+from ..guards import (
+    _method_identity_guards_filtered,
+    GuardBuilder,
+    install_guard,
+    strip_local_scope,
+)
 from ..source import (
     AttrSource,
+    DictGetItemSource,
     GetItemSource,
     GlobalSource,
     is_constant_source,
@@ -73,6 +85,7 @@ from ..utils import (
     check_unspec_python_args,
     dict_methods,
     extract_fake_example_value,
+    get_type_mro_no_user_code,
     has_torch_function,
     is_safe_constant,
     is_torch_class,
@@ -96,12 +109,13 @@ from .base import (
     ValueMutationNew,
     VariableTracker,
 )
-from .constant import ConstantVariable
+from .constant import ConstantVariable, FakeIdVariable
 from .dicts import ConstDictVariable, DictItemsVariable, DictKeysVariable
 from .lists import BaseListVariable, ListVariable, TupleIteratorVariable, TupleVariable
-from .misc import CellVariable, NullVariable
+from .misc import CellVariable, NullVariable, StringFormatVariable
 from .object_protocol import (
     _is_skipped_constant_property,
+    _mro_entry_source,
     _NO_DEFAULT,
     _resolve_descriptor_get,
     binary_iop,
@@ -121,6 +135,7 @@ from .object_protocol import (
     generic_str,
     guard_mro_identity,
     maybe_get_python_type,
+    mro_attr_source,
     mro_lookup,
     object_generic_setattr,
     Py_TPFLAGS_HEAPTYPE,
@@ -149,6 +164,7 @@ from .object_protocol import (
     pysequence_check,
     pysequence_contains,
     python_constant_richcompare_impl,
+    repr_guard,
     ternary_iop,
     ternary_op,
     type_init,
@@ -166,6 +182,7 @@ from .tensor import (
 from .user_defined import (
     is_data_descriptor,
     setattr_hackcheck,
+    UserDefinedClassVariable,
     UserDefinedObjectVariable,
     UserDefinedVariable,
 )
@@ -858,6 +875,13 @@ def _uses_custom_classinfo_check(
             and subclasscheck is not abc.ABCMeta.__subclasscheck__
         )
     return False
+
+
+_STR_SLOTS = ("__str__", "__repr__")
+_STRUCT_TIME_TYPE = type(time.gmtime(0))
+_FORMAT_BASES = {id(b.__format__): b for b in (int, float, str, object, datetime.date)}
+_FORMAT_SLOTS = ("__format__", *_STR_SLOTS)
+_FORMAT_ATOM_IDS = {id(t) for t in (str, int, float, bool, torch.Tensor, torch.Size)}
 
 
 class BuiltinVariable(TypeVariable):
@@ -1605,6 +1629,8 @@ class BuiltinVariable(TypeVariable):
                     else:
                         raise
                 except Unsupported as exc:
+                    if fn in (format, str.format):
+                        raise  # Folding could run a formatting callback outside the tracer.
                     has_constant_handler = obj.has_constant_handler(args, kwargs)
                     if not has_constant_handler:
                         raise
@@ -2143,6 +2169,11 @@ class BuiltinVariable(TypeVariable):
             setattr_hackcheck(tx, obj, getattr(object, name))
             return object_generic_setattr(tx, obj, attr, value)
 
+        if self.fn is object and name == "__eq__" and len(args) == 2 and not kwargs:
+            same = vt_identity_compare(args[0], args[1])
+            if same is not None:
+                result = same.as_python_constant() or NotImplemented
+                return ConstantVariable.create(result)
         return super().call_method(tx, name, args, kwargs)
 
     def call_bin(
@@ -2194,6 +2225,16 @@ class BuiltinVariable(TypeVariable):
             const_args, const_kwargs = self.unwrap_unspec_args_kwargs(
                 list(args[1:]), kwargs
             )
+            if tx.output.side_effects.store_attr_mutations and any(
+                type(b) is enum.EnumMeta for b in const_args[1:]
+            ):
+                # EnumMeta may copy these slots before pending writes reach the base.
+                for base in args[2:]:
+                    if isinstance(base, UserDefinedClassVariable):
+                        for name in (*_FORMAT_SLOTS, "__float__"):
+                            if base.pending_setattr_owner(tx, name):
+                                detail = f"building {const_args[0]}, pending class mutation: {name}"
+                                self.unsupported_format(base, detail)
             try:
                 r = builtins.__build_class__(
                     fn,  # type: ignore[possibly-undefined]
@@ -2206,6 +2247,8 @@ class BuiltinVariable(TypeVariable):
                 # exception so a surrounding except can catch it, instead of
                 # escaping the compiled region.
                 raise_observed_exception(type(exc), tx, args=list(exc.args))
+            if type(r) is enum.EnumMeta:
+                tx.output.created_enum_classes[id(r)] = r
             return VariableTracker.build(tx, r)
         else:
             fail(args, kwargs)
@@ -3010,18 +3053,359 @@ class BuiltinVariable(TypeVariable):
     ) -> VariableTracker:
         return pynumber_invert(tx, a)
 
+    @classmethod
+    def check_format_slots(cls, tx, field, names):
+        if cls.has_pending_format_slots(tx, names):
+            if isinstance(owner := field._class_vt(tx), UserDefinedClassVariable):
+                for name in names:
+                    if owner.pending_setattr_owner(tx, name):
+                        cls.unsupported_format(field, f"pending class mutation: {name}")
+        typ = field.python_type()
+        if id(typ) in tx.output.created_enum_classes:
+            if _method_identity_guards_filtered(tx):
+                cls.unsupported_format(field, "Enum identity guards are filtered")
+            src = GlobalSource(tx.output.install_global_by_id("__compiled_enum", typ))
+            # EnumMeta copies slots onto new classes, including slots inherited from a base.
+            mro = get_type_mro_no_user_code(typ)
+            owners = [(b, _mro_entry_source(typ, src, i)) for i, b in enumerate(mro)]
+        else:
+            owners = ((typ, field.cls_source),) if field.cls_source else ()
+        for owner, source in owners:
+            for name in names:
+                if attr := mro_attr_source(tx, owner, source, name):
+                    install_guard(attr.make_guard(GuardBuilder.FUNCTION_MATCH))
+        return bool(owners)
+
+    @staticmethod
+    def has_pending_format_slots(tx, names=(*_FORMAT_SLOTS, "__float__")):
+        return any(
+            isinstance(owner, UserDefinedClassVariable)
+            and not attrs.keys().isdisjoint(names)
+            for owner, attrs in tx.output.side_effects.store_attr_mutations.items()
+        )
+
+    @staticmethod
+    def unsupported_format(value: VariableTracker, detail: str) -> NoReturn:
+        unimplemented(
+            gb_type="Unsupported user-defined formatting",
+            context=f"{value.python_type_name()}, {detail}",
+            explanation="Dynamo cannot safely specialize this object's formatting behavior.",
+            hints=[
+                "Format this value outside the compiled region.",
+                *graph_break_hints.SUPPORTABLE,
+            ],
+        )
+
+    def _check_time_strftime(self, tx, value):
+        # datetime imports time at the point of use. An import_source alias
+        # would keep pointing to the old module if sys.modules["time"] changes.
+        module_source = DictGetItemSource(
+            AttrSource(tx.import_source("sys"), "modules"), "time"
+        )
+        effects = tx.output.side_effects
+        if sys.modules.get("time") is not time or (
+            sys.modules in effects and effects.is_modified(effects[sys.modules])
+        ):
+            self.unsupported_format(value, "custom time module")
+        install_guard(module_source.make_guard(GuardBuilder.MODULE_MATCH))
+        module = VariableTracker.build(tx, time, module_source)
+        if issubclass(value.python_type(), datetime.date):
+            # date and datetime build their timetuple through the time module.
+            struct_time = generic_getattr(tx, module, "struct_time")
+            if struct_time.get_real_python_backed_value() is not _STRUCT_TIME_TYPE:
+                self.unsupported_format(value, "custom time.struct_time")
+        target = generic_getattr(tx, module, "strftime")
+        fn = target.get_real_python_backed_value()
+        if (
+            fn is not time.strftime
+            or type(fn) is not types.BuiltinFunctionType
+            or fn.__self__ is not time
+            or fn.__name__ != "strftime"
+        ):
+            self.unsupported_format(value, "custom time.strftime")
+
+    def _format_object(self, tx, value, spec, guarded, nonempty):
+        lookup = value.lookup_class_mro_attr
+        reject = functools.partial(self.unsupported_format, value)
+        formatter = lookup("__format__")
+        if isinstance(formatter, types.FunctionType):
+            result = value.SLOT1(tx, "__format__", spec)
+            if not issubclass(result.python_type(), str):
+                method, actual = "__format__", result.python_type_name()
+                if sys.version_info >= (3, 15):
+                    method = f"{value.python_qualified_name()}.__format__()"
+                    actual = result.python_qualified_name()
+                raise_type_error(tx, f"{method} must return a str, not {actual}")
+            return result
+        base = _FORMAT_BASES.get(id(formatter))
+        text = spec.guard_as_python_constant() if spec.is_python_constant() else None
+        if base is object and text is not None and str.__len__(text):
+            # object.__format__ rejects a nonempty spec before any __str__ call.
+            self._format_call(tx, object.__format__, value.value, text)
+        impl = lookup("__str__")
+        constant = value.is_python_constant()
+        custom_str = base and impl is not base.__repr__ and impl is not str.__str__
+        if base and text == "":
+            if base is object and torch._C._dynamo.utils.is_instancemethod(impl):
+                return StringFormatVariable.create(tx, "{}", [value], {})
+            if not constant or custom_str:
+                return generic_str(tx, value)
+        if constant:
+            if not guarded or base is None or (base is datetime.date and text != ""):
+                reject("missing or unsupported __format__ slot")
+            if text is None and not nonempty and custom_str:
+                reject("dynamic format spec may invoke __str__")
+            if base is int and (text is None or text.endswith(tuple("eEfFgG%"))):
+                self.check_format_slots(tx, value, ("__float__",))
+                if lookup("__float__") is not int.__float__:
+                    reject("custom __float__ in integer format")
+        elif base is datetime.date and (nonempty or text):
+            # date.__format__ calls strftime, which in turn calls timetuple.
+            names = ("__getattribute__", "strftime", "timetuple")
+            self.check_format_slots(tx, value, names)
+            defaults = all(lookup(n) is getattr(base, n) for n in names)
+            if not (guarded and value._dict_is_c_descriptor() and defaults):
+                reject("cannot defer a formatting callback")
+            for name in names[1:]:
+                if value.lookup_instance_dict(tx, name) is not None:
+                    reject(f"instance overrides {name}")
+                value.get_source_by_walking_mro(tx, name)
+            self._check_time_strftime(tx, value)
+            if text is None:
+                reject("cannot validate a dynamic date format spec")
+            self._format_call(tx, format, value.value, text)
+        else:
+            reject("cannot defer a formatting callback")
+        return StringFormatVariable.create(tx, "{0:{1}}", [value, spec], {})
+
+    @staticmethod
+    def _format_call(tx, fn, *args):
+        try:
+            return fn(*args)
+        except (ValueError, TypeError, IndexError, KeyError) as exc:
+            raise_observed_exception(type(exc), tx, args=list(exc.args))
+
+    @staticmethod
+    def _format_piece(text):
+        # Unicode writers append a rendered string without calling its subclass hooks.
+        if isinstance(text, UserDefinedObjectVariable):
+            return ConstantVariable.create(
+                str.__str__(typing.cast(str, text.as_python_constant()))
+            )
+        return text
+
+    def _format_dict_items(self, value):
+        storage = value.items
+        size = len(storage)
+        version = dict_version(storage)
+        for key, item in storage.items():
+            # CPython retains both objects before either repr callback runs.
+            yield key.vt
+            yield item
+            if not storage:
+                break
+            # PyDict_Next resumes at a physical slot. After keys change, that
+            # slot can differ between a sourced dictionary and its tracker.
+            if len(storage) != size or (
+                value.should_reconstruct_all and dict_version(storage) != version
+            ):
+                self.unsupported_format(value, "dictionary mutated during repr")
+
+    def _format_field(self, tx, value, spec=None, *, conv=None, nonempty=False):
+        value = value.realize()
+        const, render = ConstantVariable.create, StringFormatVariable.create
+        if isinstance(value, FakeIdVariable):
+            value.guard_as_python_constant()
+        if isinstance(value, UserDefinedObjectVariable):
+            typ, clock = value.python_type(), value.value
+            slots = {None: _FORMAT_SLOTS, "s": _STR_SLOTS}.get(conv, ("__repr__",))
+            guarded = self.check_format_slots(tx, value, slots)
+            lookup = value.lookup_class_mro_attr
+            defaults = all(lookup(n) is vars(object)[n] for n in slots)
+            native = guarded and defaults and type(typ) is type
+            if type(clock) is datetime.time or type(clock) is datetime.datetime:
+                tz = generic_getattr(tx, value, "tzinfo")
+                if not tz.is_constant_match(None):
+                    # Even a builtin timezone can hold user-defined names and offsets.
+                    zone = clock.tzinfo
+                    if (
+                        type(zone) is not datetime.timezone
+                        or type(zone.utcoffset(None)) is not datetime.timedelta
+                        or type(zone.tzname(None)) is not str
+                        or not tz.source
+                        or _method_identity_guards_filtered(tx)
+                    ):
+                        self.unsupported_format(value, "cannot defer a tzinfo callback")
+                    install_guard(tz.source.make_guard(GuardBuilder.ID_MATCH))
+                native = True
+            elif typ is decimal.Decimal or typ is datetime.date:
+                native = True
+            if spec is not None and not native:
+                return self._format_object(tx, value, spec, guarded, nonempty)
+            if spec is not None and (spec_text := spec.guard_as_python_constant()):
+                if typ in (datetime.date, datetime.time, datetime.datetime):
+                    self._check_time_strftime(tx, value)
+                if typ is decimal.Decimal and spec_text.endswith("N"):
+                    self.unsupported_format(value, "deprecated Decimal format spec")
+                # Validate before later fields or mutations, even if the result is discarded.
+                self._format_call(tx, format, clock, spec_text)
+        elif type(value) in (ListVariable, TupleVariable, ConstDictVariable):
+            if spec is not None and not spec.is_constant_match(""):
+                self.unsupported_format(value, "nonempty container format spec")
+            with repr_guard(value) as recursive:
+                opening, closing, entry = "[", "]", "{}"
+                seq = value.items
+                if type(value) is TupleVariable:
+                    opening, closing = "(", ",)" if len(seq) == 1 else ")"
+                elif type(value) is ConstDictVariable:
+                    value.install_dict_order_guard(tx)
+                    opening, closing, entry = "{{", "}}", "{}: {}"
+                    seq = self._format_dict_items(value)
+                if recursive:
+                    return const(opening[0] + "..." + closing[-1])
+                convert = "a" if conv == "a" else "r"
+                items = [self._format_field(tx, v, conv=convert) for v in seq]
+            count = len(items) // 2 if type(value) is ConstDictVariable else len(items)
+            template = opening + ", ".join([entry] * count) + closing
+            return render(
+                tx, template, [self._format_piece(item) for item in items], {}
+            )
+        elif isinstance(value, variables.GetAttrVariable):
+            obj = value.obj
+            descriptors = (types.FunctionType, types.MethodDescriptorType)
+            native = isinstance(obj, TensorVariable) and isinstance(
+                mro_lookup(obj.python_type(), value.name), descriptors
+            )
+        else:
+            typ = maybe_get_python_type(value)
+            native = isinstance(value, ConstantVariable) or id(typ) in _FORMAT_ATOM_IDS
+        if native:
+            if spec is not None:
+                return render(tx, "{0:{1}}", [value, spec], {})
+            return render(tx, f"{{!{conv}}}", [value], {})
+        if spec is not None:
+            slot = mro_lookup(maybe_get_python_type(value), "__format__")
+            if not spec.is_constant_match("") or slot is not object.__format__:
+                self.unsupported_format(value, "cannot defer a formatting callback")
+        text = (generic_str if conv in (None, "s") else generic_repr)(tx, value)
+        if conv == "a":
+            if isinstance(text, UserDefinedObjectVariable):
+                raw = self._format_piece(text)
+                # PyObject_ASCII returns the original repr when it is already ASCII.
+                if raw.as_python_constant().isascii():
+                    return text
+                text = raw
+            codec = [const("ascii"), const("backslashreplace")]
+            encoded = text.call_method(tx, "encode", codec, {})
+            return encoded.call_method(tx, "decode", [], {})
+        return text
+
+    def _expand_format(self, tx, template, args, kwargs):
+        # CPython shares positional numbering across nested format specifications.
+        position = 0
+        auto, manual = "automatic field numbering", "manual field specification"
+        render, const = StringFormatVariable.create, ConstantVariable.create
+        call = functools.partial(self._format_call, tx)
+
+        def parsed(items):
+            return iter(lambda: call(next, items, None), None)
+
+        def expand(template, depth):
+            nonlocal position
+            if depth == 0:
+                raise_value_error(tx, "Max string recursion exceeded")
+            parts: list[VariableTracker] = []
+            for literal, name, spec, conv in parsed(_string.formatter_parser(template)):
+                if literal:
+                    parts.append(const(literal))
+                if name is None:
+                    continue
+                key, path = call(_string.formatter_field_name_split, name)
+                if key == "":
+                    if position is None:
+                        raise_value_error(tx, f"cannot switch from {manual} to {auto}")
+                    key, position = position, position + 1
+                elif isinstance(key, int):
+                    if position:
+                        raise_value_error(tx, f"cannot switch from {auto} to {manual}")
+                    position = None
+                if isinstance(key, int) and key >= len(args):
+                    call(f"{{{key}}}".format, *args)  # CPython's positional index error
+                values = args if isinstance(key, int) else kwargs
+                field = call(operator.getitem, values, key)
+                for is_attr, index in parsed(path):
+                    if is_attr:
+                        field = generic_getattr(tx, field, index)
+                    else:
+                        field = generic_getitem(tx, field, const(index))
+                if conv in ("s", "r", "a"):
+                    field = self._format_field(tx, field, conv=conv)
+                elif conv and conv != "\0":
+                    call(("{!" + conv + "}").format, None)
+                fmt = expand(spec, depth - 1) if "{" in spec else const(spec)
+                nonempty = bool(spec) and not spec.startswith("{")
+                parts.append(self._format_field(tx, field, fmt, nonempty=nonempty))
+            if not parts:
+                return const("")
+            last = parts[-1]
+            if len(parts) == 1 and not isinstance(last, UserDefinedObjectVariable):
+                return last
+            pieces = [self._format_piece(part) for part in parts]
+            if (
+                isinstance(last, UserDefinedObjectVariable)
+                and pieces[-1].as_python_constant()
+            ):
+                # CPython's writer returns a nonempty final field unchanged if its buffer is empty.
+                prefix = pieces[:-1]
+                if not any(
+                    p.is_python_constant() and p.as_python_constant() for p in prefix
+                ):
+                    if not all(p.is_python_constant() for p in prefix):
+                        self.unsupported_format(
+                            last, "str subclass result depends on a dynamic prefix"
+                        )
+                    return last
+            return render(tx, "{}" * len(pieces), pieces, {})
+
+        return expand(template, 2)
+
     def call_format(
         self,
         tx: "InstructionTranslatorBase",
         *args: VariableTracker,
         **kwargs: VariableTracker,
     ) -> VariableTracker:
+        if self.fn is str.format:
+            if not args:
+                raise_type_error(tx, "unbound method str.format() needs an argument")
+            template, *fields = args
+            if template.python_type() is str and (
+                any(
+                    isinstance(v, UserDefinedObjectVariable) and v.is_python_constant()
+                    for v in itertools.chain(fields, kwargs.values())
+                )
+                or self.has_pending_format_slots(tx)
+            ):
+                return self._expand_format(
+                    tx, template.guard_as_python_constant(), fields, kwargs
+                )
+            return StringFormatVariable.create(
+                tx, template.as_python_constant(), fields, kwargs
+            )
         no_keywords(tx, "format", kwargs)
         check_positional(tx, "format", len(args), 1, 2)
         spec = args[1] if len(args) == 2 else VariableTracker.build(tx, "")
         if not issubclass(spec.python_type(), str):
             msg = f"format() argument 2 must be str, not {spec.python_type_name()}"
             raise_type_error(tx, msg)
+        if spec.python_type() is str and (
+            isinstance(args[0], (UserDefinedObjectVariable, FakeIdVariable))
+            or (
+                type(args[0]) in (ListVariable, TupleVariable, ConstDictVariable)
+                and self.has_pending_format_slots(tx)
+            )
+        ):
+            return self._format_field(tx, args[0], spec)
         return pyobject_format(tx, args[0], spec)
 
     def call_id(
@@ -3409,6 +3793,8 @@ class DictBuiltinVariable(TypeVariable):
         resolved_fn = getattr(dict, name, None)
         if resolved_fn is not None and resolved_fn in dict_methods:
             obj = args[0].realize()
+            if isinstance(obj, ConstDictVariable):
+                obj.check_base_dict_mutation(name)
             if name == "__repr__":
                 if not isinstance(obj, ConstDictVariable):
                     unimplemented(
