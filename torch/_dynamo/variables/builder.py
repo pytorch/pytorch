@@ -380,6 +380,7 @@ from .user_defined import (
     UserDefinedDequeVariable,
     UserDefinedDictVariable,
     UserDefinedExceptionClassVariable,
+    UserDefinedFrozenDictVariable,
     UserDefinedFrozensetVariable,
     UserDefinedListVariable,
     UserDefinedObjectVariable,
@@ -1296,14 +1297,25 @@ class VariableBuilder:
             # The frozen input already established that its keys are distinct.
             with ordered_key_iteration("identity"):
                 items[key_var] = value_var
+        result: VariableTracker
+        if type(value) is FrozenDictVariable._cpython_type:
+            with ordered_key_iteration("identity"):
+                result = FrozenDictVariable(
+                    items,
+                    source=self.source,
+                    reconstruction_unsafe=False,
+                    key_guards=tuple(key_guards),
+                )
+            return self.tx.output.side_effects.track_mutable(value, result)
         with ordered_key_iteration("identity"):
-            result = FrozenDictVariable(
-                items,
+            result = UserDefinedFrozenDictVariable(
+                value,
+                items=items,
                 source=self.source,
                 reconstruction_unsafe=False,
                 key_guards=tuple(key_guards),
             )
-        return self.tx.output.side_effects.track_mutable(value, result)
+        return self.tx.output.side_effects.track_object_existing(value, result)
 
     def wrap_mapping_proxy(self, value: Any) -> VariableTracker:
         self.install_guards(GuardBuilder.TYPE_MATCH)
@@ -2853,6 +2865,8 @@ class VariableBuilder:
             return self.wrap_user_defined(value)
 
     def wrap_user_defined(self, value: Any) -> VariableTracker:
+        if torch._has_frozendict and issubclass(type(value), torch._frozendict):
+            return self.wrap_frozendict(value)
         from .ctx_manager import GenericContextWrappingVariable
         from .user_defined import _CONSTANT_BASE_TYPES, is_generic_ctx_manager_cls
 

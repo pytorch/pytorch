@@ -129,6 +129,7 @@ from .object_protocol import (
     generic_richcompare_bool,
     generic_setitem,
     generic_str,
+    guarded_type_name,
     mro_attr_source,
     mro_lookup,
     pyanydict_check,
@@ -3005,17 +3006,22 @@ class FrozenDictVariable(VariableTracker):
 
     def tp_repr_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         # CPython's `frozendict_repr` wraps `anydict_repr_impl`, including cycles.
-        name = self.python_type_name()
-        if not self.items:
-            return VariableTracker.build(tx, f"{name}()")
-        with repr_guard(self) as recursive:
-            if recursive:
-                return VariableTracker.build(tx, f"{name}({{...}})")
-            items = [
-                ": ".join((tracked_repr(tx, key.vt), tracked_repr(tx, value)))
-                for key, value in self.items.items()
-            ]
-        return VariableTracker.build(tx, name + "({" + ", ".join(items) + "})")
+        content = ""
+        if self.items:
+            with repr_guard(self) as recursive:
+                if recursive:
+                    content = "{...}"
+                else:
+                    items = [
+                        ": ".join((tracked_repr(tx, key.vt), tracked_repr(tx, value)))
+                        for key, value in self.items.items()
+                    ]
+                    content = "{" + ", ".join(items) + "}"
+
+        name = guarded_type_name(
+            tx, self.python_type(), getattr(self, "cls_source", None)
+        )
+        return VariableTracker.build(tx, f"{name}({content})")
 
     def as_proxy(self) -> Any:
         if type(self) is not FrozenDictVariable:
@@ -3268,6 +3274,10 @@ class FrozenDictVariable(VariableTracker):
         hashed = self._lookup_key(tx, key)
         value = self.items.get(hashed)
         if value is None:
+            if isinstance(self, variables.UserDefinedObjectVariable):
+                result = self._maybe_call_special(tx, "__missing__", [key])
+                if result is not None:
+                    return result
             raise_observed_exception(KeyError, tx, args=[key])
         return value
 
@@ -3458,11 +3468,18 @@ class FrozenDictVariable(VariableTracker):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        return VariableTracker.build(tx, torch._frozendict).call_method(
-            tx, "fromkeys", args, kwargs
+        cls = None
+        if isinstance(self, variables.UserDefinedObjectVariable):
+            cls = VariableTracker.build(tx, self.python_type(), self.cls_source)
+        builtin = cast(
+            variables.FrozenDictBuiltinVariable,
+            VariableTracker.build(tx, torch._frozendict),
         )
+        return builtin.fromkeys(tx, args, kwargs, cls=cls)
 
     tp_methods = {
+        "__contains__": Method.from_slot(sq_contains_impl),
+        "__getitem__": Method.from_slot(mp_subscript_impl),
         "copy": Method(frozen_copy),
         "fromkeys": Method(frozen_fromkeys),
         "get": Method(ConstDictVariable.dict_get),

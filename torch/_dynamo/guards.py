@@ -178,6 +178,7 @@ from .exc import unimplemented
 from .source import (
     AttrProxySource,
     AttrSource,
+    BuiltinMemberSource,
     CallFunctionNoArgsSource,
     CallMethodItemSource,
     CellContentsSource,
@@ -2095,6 +2096,15 @@ class GuardBuilder(GuardBuilderBase):
                     example_value=example_value,
                     guard_manager_enum=guard_manager_enum,
                 )
+        elif istype(source, BuiltinMemberSource):
+            if base_guard_manager is None:
+                raise AssertionError("base_guard_manager must not be None")
+            out = base_guard_manager.lambda_manager(
+                python_lambda=source.owner.__dict__[source.member].__get__,
+                source=source_name,
+                example_value=example_value,
+                guard_manager_enum=guard_manager_enum,
+            )
         elif istype(source, ObjectHashSource):
             if base_guard_manager is None:
                 raise AssertionError("base_guard_manager must not be None")
@@ -2598,7 +2608,8 @@ class GuardBuilder(GuardBuilderBase):
             )
         t = expected_type
 
-        if t.__qualname__ != t.__name__:
+        qualname = str.__str__(type.__dict__["__qualname__"].__get__(t))
+        if qualname != str.__str__(type.__dict__["__name__"].__get__(t)):
             # A local-scope type cannot be serialized; serialize_guards raises
             # for it, naming this type rather than re-reading the value.
             guard._unserializable = t
@@ -2610,9 +2621,7 @@ class GuardBuilder(GuardBuilderBase):
 
         self.get_guard_manager(guard).add_type_match_guard(
             obj_id,
-            get_verbose_code_parts(
-                code, guard, recompile_hint=f"type {t.__qualname__}"
-            ),
+            get_verbose_code_parts(code, guard, recompile_hint=f"type {qualname}"),
             guard.user_stack,
         )
 

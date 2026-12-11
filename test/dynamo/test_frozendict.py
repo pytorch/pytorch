@@ -10,6 +10,7 @@ import types
 import unittest
 from collections import defaultdict, namedtuple, OrderedDict
 from dataclasses import dataclass, field, fields
+from functools import partial
 from unittest.mock import Mock, patch
 
 import torch
@@ -108,10 +109,11 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
             self.assertEqual(result, fn(x, module))
             self.assertEqual(result[1], (2, 9))
 
+    @parametrize("base", [dict, getattr(builtins, "frozendict", dict)])
     @parametrize("operation", ["update", "copy", "frozendict"])
-    def test_merge_cross_owner_iteration_descriptor(self, operation):
-        class Mapping(dict):
-            __iter__ = builtins.frozendict.__iter__
+    def test_merge_cross_owner_iteration_descriptor(self, base, operation):
+        class Mapping(base):
+            __iter__ = builtins.frozendict.__iter__ if base is dict else dict.__iter__
 
             def keys(self):
                 return ["b"]
@@ -124,7 +126,7 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
                 result = {}
                 result.update(mapping)
             elif operation == "copy":
-                result = dict.copy(mapping)
+                result = base.copy(mapping)
             else:
                 result = builtins.frozendict(mapping)
             return x + 1, result
@@ -147,12 +149,24 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         for keys in ((), ("a",), ("a", "b"), ("b", "a"), ("c", "d")):
             exact = builtins.frozendict.fromkeys(keys).keys()
             self.assertEqual(strict(x, exact), fn(x, exact))
-        self.assertEqual(torch.compile(fn, backend="eager")(x, view), fn(x, view))
-        torch._dynamo.reset()
-        with self.assertRaisesRegex(
-            torch._dynamo.exc.Unsupported, "Unsupported dictionary view owner"
-        ):
-            strict(x, view)
+        self.assertEqual(strict(x, view), fn(x, view))
+
+    @parametrize("explicit", [False, True])
+    def test_input_subclass_inherited_get(self, explicit):
+        class Mapping(builtins.frozendict):
+            pass
+
+        def fn(x, mapping):
+            if explicit:
+                return x + builtins.frozendict.get(mapping, "a", 0)
+            return x + mapping.get("a", 0)
+
+        x, mapping = torch.ones(1), Mapping(a=2)
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        for _ in range(2):
+            self.assertEqual(compiled(x, mapping), fn(x, mapping))
+        self.assertEqual(counter.frame_count, 1)
 
     @parametrize("key_type", [float, complex, tuple, frozenset])
     def test_input_nan_key_identity_guard(self, key_type):
@@ -174,19 +188,6 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
             mapping = builtins.frozendict({stored_key: 10})
             self.assertEqual(compiled(x, mapping), fn(x, mapping))
         self.assertEqual(counter.frame_count, 2)
-
-    def test_unmodeled_subclass_base_descriptor(self):
-        class Mapping(builtins.frozendict):
-            pass
-
-        def fn(x, owner):
-            return x + builtins.frozendict.get(owner, "a")
-
-        x, owner = torch.ones(1), Mapping(a=4)
-        self.assertEqual(torch.compile(fn, backend="eager")(x, owner), fn(x, owner))
-        torch._dynamo.reset()
-        with self.assertRaises(torch._dynamo.exc.Unsupported):
-            torch.compile(fn, backend="eager", fullgraph=True)(x, owner)
 
     def test_input_attribute_write_exception(self):
         def fn(x, mapping):
@@ -1410,7 +1411,7 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
             return mapping["a"] + 1
 
         x = torch.randn(3)
-        self.assertEqual(torch.compile(fn, backend="eager")(x), fn(x))
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
 
     @torch._dynamo.config.patch(specialize_int=False, specialize_float=False)
     @parametrize("key_type", [str, int, float])
@@ -1522,7 +1523,7 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
 
     @parametrize("mapping_type", [dict, OrderedDict, defaultdict])
     @parametrize("name", ["__eq__", "__ne__", "__or__", "__ror__"])
-    def test_dict_descriptors_frozen_subclass_fallback(self, mapping_type, name):
+    def test_dict_descriptors_frozen_subclass(self, mapping_type, name):
         class Mapping(builtins.frozendict):
             pass
 
@@ -1531,9 +1532,10 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
 
         x = torch.randn(3)
         mapping = Mapping(a=x)
-        with self.assertRaises(torch._dynamo.exc.Unsupported):
-            torch.compile(fn, backend="eager", fullgraph=True)(x, mapping)
-        self.assertEqual(torch.compile(fn, backend="eager")(x, mapping), fn(x, mapping))
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x, mapping),
+            fn(x, mapping),
+        )
 
     @parametrize("operation", [operator.setitem, operator.delitem])
     def test_immutable(self, operation):
@@ -2148,7 +2150,7 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(compiled(x), fn(x))
         self._assert_aot_hash_rejected(compiled, x)
 
-    @parametrize("base", [tuple, frozenset])
+    @parametrize("base", [tuple, frozenset, getattr(builtins, "frozendict", dict)])
     def test_aot_container_hash_override(self, base):
         class Key(base):
             def __hash__(self):
@@ -2489,8 +2491,16 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
 
     @parametrize("use_key", [False, True])
     @parametrize("graph_break", [False, True])
+    @parametrize("subclass", [False, True])
     @parametrize("metaclass", [False, True])
-    def test_custom_hash_reconstruction(self, use_key, graph_break, metaclass):
+    def test_custom_hash_reconstruction(
+        self, use_key, graph_break, subclass, metaclass
+    ):
+        class FrozenMapping(builtins.frozendict):
+            pass
+
+        mapping_type = FrozenMapping if subclass else builtins.frozendict
+
         class Value:
             def __init__(self):
                 self.value = 1
@@ -2508,7 +2518,7 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         def fn(x):
             value = ClassValue if metaclass else Value()
             value.value = 1
-            mapping = builtins.frozendict([(value, 1)] if use_key else [("a", value)])
+            mapping = mapping_type([(value, 1)] if use_key else [("a", value)])
             saved_hash = hash(mapping)
             value.value = 2
             if graph_break:
@@ -2522,7 +2532,7 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
             ):
                 torch.compile(fn, backend="eager", fullgraph=True)(x)
         result, mapping, saved_hash = torch.compile(fn, backend="eager")(x)
-        self.assertIs(type(mapping), builtins.frozendict)
+        self.assertIs(type(mapping), mapping_type)
         self.assertEqual(result, x + 1)
         self.assertEqual(hash(mapping), saved_hash)
 
@@ -2538,6 +2548,838 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
 
         x = torch.randn(3)
         self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+
+def _bound_getitem_arity_error(x, obj):
+    try:
+        builtins.frozendict.__getitem__.__get__(obj)(1, 2)
+    except TypeError as error:
+        return x + 1, str(error)
+
+
+@unittest.skipIf(not torch._has_frozendict, "requires builtins.frozendict")
+@instantiate_parametrized_tests
+class FrozenDictSubclassTests(torch._dynamo.test_case.TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def _assert_fullgraph_matches_eager(self, fn, *args):
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(*args), fn(*args))
+
+    def _check_callback_order(self, fn, compiled, args, calls, *, repeats=1):
+        calls.clear()
+        expected = fn(*args)
+        expected_calls = calls.copy()
+        for _ in range(repeats):
+            calls.clear()
+            self.assertEqual(compiled(*args), expected)
+            self.assertEqual(calls, expected_calls)
+
+    @parametrize("override", [False, True])
+    @parametrize("empty", [False, True])
+    def test_repr_and_str(self, override, empty):
+        class Frozen(builtins.frozendict):
+            pass
+
+        class Custom(Frozen):
+            def __repr__(self):
+                return "custom:" + super().__repr__()
+
+            def __str__(self):
+                return "custom str"
+
+        def fn(x, mapping):
+            return (
+                x + 1,
+                repr(mapping),
+                str(mapping),
+                builtins.frozendict.__repr__(mapping),
+            )
+
+        cls = Custom if override else Frozen
+        mapping = cls({} if empty else {"a": 1})
+        x = torch.ones(1)
+        self._assert_fullgraph_matches_eager(fn, x, mapping)
+
+    def test_repr_child_renames_frozen_subclass(self):
+        class Frozen(builtins.frozendict):
+            pass
+
+        class Rename:
+            def __repr__(self):
+                Frozen.__name__ = "Changed"
+                return "value"
+
+        def fn(x, mapping):
+            return x + 1, repr(mapping)
+
+        x = torch.ones(1)
+        mapping = Frozen(a=Rename())
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        expected = fn(x, mapping)
+        for _ in range(2):
+            Frozen.__name__ = "Frozen"
+            self.assertEqual(compiled(x, mapping), expected)
+            self.assertEqual(Frozen.__name__, "Changed")
+        self.assertEqual(counter.frame_count, 1)
+
+    def test_repr_uses_native_type_name(self):
+        class Meta(type):
+            @property
+            def __name__(cls):
+                return "spoof"
+
+        class Frozen(builtins.frozendict, metaclass=Meta):
+            pass
+
+        def fn(x, mapping):
+            return x + 1, repr(mapping), builtins.frozendict.__repr__(mapping)
+
+        x = torch.ones(1)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        for mapping in (Frozen(), Frozen(a=1)):
+            for name in ("Frozen", "Changed", "Frozen"):
+                type.__dict__["__name__"].__set__(Frozen, name)
+                self.assertEqual(compiled(x, mapping), fn(x, mapping))
+
+    @parametrize("copy", [False, True])
+    def test_constructor_preserves_key_comparisons(self, copy):
+        class Key:
+            def __init__(self):
+                self.calls = 0
+
+            def __hash__(self):
+                return 42
+
+            def __eq__(self, other):
+                self.calls += 1
+                return self.calls > 1
+
+        class Frozen(builtins.frozendict):
+            pass
+
+        def fn(x):
+            first, second = Key(), Key()
+            mapping = Frozen([(first, x), (second, x + 1)])
+            if copy:
+                mapping = mapping.copy()
+            return x + len(mapping), first.calls
+
+        x = torch.ones(1)
+        self.assertEqual(fn(x), (x + 2, 1))
+        self._assert_fullgraph_matches_eager(fn, x)
+
+    @parametrize("guard", ["type", "attribute"])
+    def test_subclass_guard(self, guard):
+        class FrozenMapping(builtins.frozendict):
+            if guard == "type":
+
+                def __getitem__(self, key):
+                    return super().__getitem__(key) + 1
+
+        def fn(mapping):
+            if guard == "type":
+                return mapping["a"] * 2
+            return mapping["a"] + (1 if mapping.tag == "first" else 2)
+
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x = torch.randn(3)
+        mapping = FrozenMapping(a=x)
+        first = builtins.frozendict(a=x) if guard == "type" else mapping
+        for tag, item in zip(("first", "second"), (first, mapping), strict=True):
+            if guard == "attribute":
+                item.tag = tag
+            self.assertEqual(compiled(item), fn(item))
+        self.assertEqual(counter.frame_count, 2)
+
+    def test_fromkeys_seed_mapping_overrides(self):
+        class Seeded(builtins.frozendict):
+            def __new__(cls, data=None):
+                return super().__new__(cls, {"seed": 5} if data is None else data)
+
+            def __iter__(self):
+                return iter(self.keys())
+
+            def keys(self):
+                return ["virtual"]
+
+            def __getitem__(self, key):
+                return 7
+
+        def fn(x):
+            result = Seeded.fromkeys(["b", "a", "b"], x)
+            return result, list(builtins.frozendict.items(result))
+
+        x = torch.randn(3)
+        result, items = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertIs(type(result), Seeded)
+        self.assertEqual(items, [("virtual", 7), ("b", x), ("a", x)])
+        self.assertEqual(items, fn(x)[1])
+
+    def test_construction_attributes_and_reconstruction(self):
+        class FrozenMapping(builtins.frozendict):
+            def __new__(cls, value):
+                return super().__new__(cls, value=value)
+
+            def __init__(self, value):
+                self.tag = "initial"
+
+        def fn(x):
+            mapping = FrozenMapping(x + 1)
+            mapping.tag = "updated"
+            return mapping, mapping.copy(), mapping.keys().mapping
+
+        x = torch.randn(3)
+        result, copied, proxy = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertIs(type(result), FrozenMapping)
+        self.assertEqual(result["value"], x + 1)
+        self.assertEqual(result.tag, "updated")
+        self.assertIs(type(copied), builtins.frozendict)
+        self.assertIs(proxy["value"], result["value"])
+
+    @parametrize("bound", [False, True])
+    @parametrize("custom_meta", [False, True])
+    def test_base_descriptor_overridden_arity(self, bound, custom_meta):
+        calls = []
+
+        class BaseMeta(type):
+            @property
+            def display_name(cls):
+                calls.append("property")
+                return type.__getattribute__(cls, "__qualname__") + ".Visible"
+
+        class Meta(BaseMeta):
+            def __getattribute__(cls, name):
+                if name == "__qualname__":
+                    calls.append("lookup")
+                    name = "display_name"
+                return type.__getattribute__(cls, name)
+
+        class Mapping(builtins.frozendict, metaclass=Meta if custom_meta else type):
+            def __getitem__(self, key):
+                return -1
+
+        def fn(x, owner):
+            try:
+                if bound:
+                    builtins.frozendict.__getitem__.__get__(owner)("a", "b")
+                else:
+                    builtins.frozendict.__getitem__(owner, "a", "b")
+            except TypeError as error:
+                return x + 1, str(error)
+            return x - 1, ""
+
+        x, owner = torch.ones(1), Mapping(a=1)
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        lookup = Meta.__getattribute__
+        for name, intercept in (
+            ("Before", False),
+            ("Before", True),
+            ("After", True),
+            ("Before", True),
+        ):
+            if custom_meta:
+                Meta.__getattribute__ = lookup if intercept else type.__getattribute__
+            Mapping.__qualname__ = name
+            self._check_callback_order(fn, compiled, (x, owner), calls)
+        expected_frames = 2 + int(custom_meta) if bound else 1
+        self.assertEqual(counter.frame_count, expected_frames)
+
+    @parametrize(
+        "lookup", ["descriptor", "class_descriptor", "fallback", "fallback_raises"]
+    )
+    def test_bound_arity_metaclass_lookup(self, lookup):
+        calls = []
+
+        class DisplayName:
+            def __get__(self, obj, owner):
+                calls.append("class" if obj is None else "metaclass")
+                return f"Visible{len(calls)}"
+
+        class Meta(type):
+            if lookup != "class_descriptor":
+                display = DisplayName()
+
+            def __getattribute__(cls, name):
+                if name == "__qualname__":
+                    calls.append("primary")
+                    if lookup in ("descriptor", "class_descriptor"):
+                        return type.__getattribute__(cls, "display")
+                    raise AttributeError(name)
+                return type.__getattribute__(cls, name)
+
+            def __getattr__(cls, name):
+                if name == "__qualname__":
+                    calls.append("fallback")
+                    if lookup == "fallback":
+                        return type.__getattribute__(cls, "display")
+                raise AttributeError(f"missing {name}")
+
+        class Mapping(builtins.frozendict, metaclass=Meta):
+            if lookup == "class_descriptor":
+                display = DisplayName()
+
+            def __getitem__(self, key):
+                return 0
+
+        def fn(x, obj):
+            try:
+                builtins.frozendict.__getitem__.__get__(obj)(1, 2)
+            except TypeError as error:
+                return x + 1, str(error)
+            except AttributeError as error:
+                return x + 2, str(error)
+
+        x, obj = torch.zeros(1), Mapping()
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        self._check_callback_order(fn, compiled, (x, obj), calls, repeats=2)
+        self.assertEqual(counter.frame_count, 1)
+        if lookup == "class_descriptor":
+
+            class MetaDisplay(DisplayName):
+                def __set__(self, instance, value):
+                    raise AssertionError
+
+            Meta.display = MetaDisplay()
+            self._check_callback_order(fn, compiled, (x, obj), calls)
+            del MetaDisplay.__set__
+            self._check_callback_order(fn, compiled, (x, obj), calls)
+
+    def test_bound_arity_qualname_string_callback(self):
+        calls = []
+
+        class Name(str):
+            __slots__ = ()
+
+            def __str__(self):
+                calls.append("str")
+                return "Visible"
+
+        name = Name("stored")
+
+        class Meta(type):
+            def __getattribute__(cls, attr):
+                if attr == "__qualname__":
+                    return name
+                return type.__getattribute__(cls, attr)
+
+        class Mapping(builtins.frozendict, metaclass=Meta):
+            def __getitem__(self, key):
+                return 0
+
+        fn = _bound_getitem_arity_error
+        x, obj = torch.ones(1), Mapping()
+        expected = fn(x, obj)
+        self.assertEqual(calls, ["str"])
+        calls.clear()
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.Unsupported,
+            "qualified name with custom string conversion",
+        ):
+            torch.compile(fn, backend="eager", fullgraph=True)(x, obj)
+        self.assertEqual(calls, [])
+        compiled = torch.compile(fn, backend="eager")
+        for _ in range(2):
+            calls.clear()
+            self.assertEqual(compiled(x, obj), expected)
+            self.assertEqual(calls, ["str"])
+
+    def test_bound_arity_raw_type_name(self):
+        class Meta(type):
+            def __getattribute__(cls, name):
+                if name == "__name__":
+                    return "spoofed"
+                if name == "__qualname__":
+                    return type.__getattribute__(cls, "__name__")
+                return type.__getattribute__(cls, name)
+
+        class Mapping(builtins.frozendict, metaclass=Meta):
+            def __getitem__(self, key):
+                return 0
+
+        fn = _bound_getitem_arity_error
+        x, obj = torch.ones(1), Mapping()
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        for name in ("Before", "After", "Before"):
+            Mapping.__name__ = name
+            self.assertEqual(compiled(x, obj), fn(x, obj))
+        self.assertEqual(counter.frame_count, 2)
+
+    @parametrize(
+        "kind",
+        [
+            "meta_property",
+            "class_property",
+            "stored_fget",
+            "missing_fget",
+            "descriptor",
+        ],
+    )
+    def test_bound_arity_descriptor_slots(self, kind):
+        calls = []
+
+        class DisplayProperty(property):
+            def __get__(self, obj, owner):
+                calls.append("get")
+                return "Visible"
+
+        class ShadowProperty(property):
+            @property
+            def fget(self):
+                return lambda cls: "Shadow"
+
+        def stored(cls):
+            calls.append("get")
+            return "Visible"
+
+        class DescriptorMeta(type):
+            def __hash__(cls):
+                calls.append("hash")
+                return type.__hash__(cls)
+
+        class DisplayDescriptor(metaclass=DescriptorMeta):
+            def __get__(self, obj, owner):
+                calls.append("get")
+                return "Visible"
+
+        class Meta(type):
+            if kind == "meta_property":
+                display = DisplayProperty(lambda cls: "fget")
+            elif kind == "stored_fget":
+                display = ShadowProperty(stored)
+            elif kind == "missing_fget":
+                display = property()
+            elif kind == "descriptor":
+                display = DisplayDescriptor()
+
+            def __getattribute__(cls, name):
+                if name == "__qualname__":
+                    try:
+                        return type.__getattribute__(cls, "display")
+                    except AttributeError as error:
+                        calls.append(str(error))
+                        raise
+                return type.__getattribute__(cls, name)
+
+        class Mapping(builtins.frozendict, metaclass=Meta):
+            if kind == "class_property":
+                display = DisplayProperty()
+
+            def __getitem__(self, key):
+                return 0
+
+        prop = Meta.__dict__.get("display")
+
+        def fn(x, obj, rename=False):
+            if rename:
+                prop.__name__ = "inside"
+                Meta.__qualname__ = "RenamedMeta"
+            return _bound_getitem_arity_error(x, obj)
+
+        x, obj = torch.ones(1), Mapping()
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        self._check_callback_order(fn, compiled, (x, obj), calls, repeats=2)
+        self.assertEqual(counter.frame_count, 1)
+        if kind == "missing_fget":
+            other = Mapping()
+            for receiver, name in ((other, "display"), (other, "renamed")):
+                Meta.__dict__["display"].__name__ = name
+                self._check_callback_order(fn, compiled, (x, receiver), calls)
+            self.assertEqual(counter.frame_count, 3)
+            calls.clear()
+            actual = compiled(x, other, True)
+            self.assertEqual(
+                calls, ["property 'inside' of 'RenamedMeta' object has no getter"]
+            )
+            self.assertEqual(actual, fn(x, other, True))
+            del prop.__name__
+            with self.assertRaisesRegex(
+                torch._dynamo.exc.Unsupported,
+                "Missing property getter with unguardable metadata",
+            ):
+                compiled(x, other)
+            self.assertEqual(torch.compile(fn, backend="eager")(x, other), fn(x, other))
+        if kind == "stored_fget":
+            property.__init__(Meta.__dict__["display"], lambda cls: "Replaced")
+            self.assertEqual(compiled(x, obj), fn(x, obj))
+            self.assertEqual(counter.frame_count, 2)
+
+    def test_overrides_and_base_descriptors(self):
+        class FrozenMapping(builtins.frozendict):
+            def __getitem__(self, key):
+                return super().__getitem__(key) + 1
+
+            def __len__(self):
+                return 10
+
+            def __contains__(self, key):
+                return False
+
+            def __missing__(self, key):
+                return 99
+
+            def __ror__(self, other):
+                return "reflected"
+
+        def fn(x, mapping):
+            return (
+                "a" in mapping,
+                builtins.frozendict.__contains__(mapping, "a"),
+                mapping["a"],
+                builtins.frozendict.__getitem__(mapping, "a"),
+                mapping["missing"],
+                len(mapping),
+                {} | mapping,
+                x + 1,
+            )
+
+        x = torch.randn(3)
+        mapping = FrozenMapping(a=x)
+        self._assert_fullgraph_matches_eager(fn, x, mapping)
+
+    @parametrize("construct", [False, True])
+    @parametrize("override_iter", [False, True])
+    def test_constructor_mapping_overrides(self, construct, override_iter):
+        class FrozenMapping(builtins.frozendict):
+            def keys(self):
+                return ["virtual"]
+
+            def __getitem__(self, key):
+                return builtins.frozendict.__getitem__(self, "a") + 1
+
+        if override_iter:
+            FrozenMapping.__iter__ = lambda self: iter(["virtual"])
+
+        def fn(x, source):
+            if construct:
+                source = FrozenMapping(a=x)
+            return (
+                builtins.frozendict(source),
+                builtins.frozendict(b=x) | source,
+                source.copy(),
+                source | {},
+                dict(source),
+            )
+
+        x = torch.randn(3)
+        source = FrozenMapping(a=x)
+        result = torch.compile(fn, backend="eager", fullgraph=True)(x, source)
+        self.assertEqual(result, fn(x, source))
+        self.assertIs(type(result[4]), dict)
+        for index in (0, 2, 3):
+            self.assertIs(type(result[index]), builtins.frozendict)
+            self.assertEqual(
+                list(result[index]), ["virtual"] if override_iter else ["a"]
+            )
+
+    def test_empty_subclass_copy(self):
+        class FrozenMapping(builtins.frozendict):
+            def __iter__(self):
+                return iter(["virtual"])
+
+            def keys(self):
+                raise RuntimeError("empty copies must not call keys")
+
+        def fn(x):
+            mapping = FrozenMapping()
+            return x + 1, mapping.copy(), mapping | {}
+
+        x = torch.randn(3)
+        self._assert_fullgraph_matches_eager(fn, x)
+
+    @parametrize("construct", [False, True])
+    def test_missing_uses_special_lookup(self, construct):
+        class FrozenMapping(builtins.frozendict):
+            def __missing__(self, key):
+                return 99
+
+            def __getattribute__(self, name):
+                if name == "__missing__":
+                    raise RuntimeError("instance lookup must not run")
+                return super().__getattribute__(name)
+
+        def fn(x, mapping):
+            if construct:
+                mapping = builtins.frozendict.__new__(FrozenMapping, a=x)
+            return x + mapping["missing"]
+
+        x = torch.randn(3)
+        mapping = FrozenMapping(a=x)
+        self._assert_fullgraph_matches_eager(fn, x, mapping)
+
+    @parametrize("name", ["keys", "values", "items"])
+    def test_base_view_reconstruction(self, name):
+        class FrozenMapping(builtins.frozendict):
+            def keys(self):
+                return ["override"]
+
+            values = items = keys
+
+        def fn(x):
+            mapping = FrozenMapping(a=x + 1)
+            return mapping, getattr(builtins.frozendict, name)(mapping)
+
+        x = torch.randn(3)
+        mapping, view = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        expected = getattr(builtins.frozendict, name)(mapping)
+        self.assertIs(type(view), type(expected))
+        self.assertEqual(list(view), list(expected))
+        self.assertIs(view.mapping["a"], mapping["a"])
+
+    @parametrize("returns_dict", [False, True])
+    def test_fromkeys_subclass_constructor_result(self, returns_dict):
+        class ReturnsDict(builtins.frozendict):
+            def __new__(cls):
+                return {}
+
+        class Seeded(builtins.frozendict):
+            def __new__(cls, data=()):
+                return super().__new__(cls, {"seed": 5} | dict(data))
+
+        def fn(x):
+            keys = ["b", "a", "b"]
+            if returns_dict:
+                return ReturnsDict.fromkeys(iter(keys), x + 1)
+            return Seeded.fromkeys(keys, x)
+
+        x = torch.randn(3)
+        result = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        expected = fn(x)
+        self.assertIs(type(result), dict if returns_dict else Seeded)
+        self.assertEqual(list(result), list(expected))
+        self.assertEqual(result, expected)
+
+    def _check_seeded_fromkeys(self, seed, run, x):
+        class Seeded(builtins.frozendict):
+            def __new__(cls, data=None):
+                return super().__new__(cls, seed() if data is None else data)
+
+        def fn(x):
+            return run(x, Seeded.fromkeys)
+
+        expected = fn(x)
+        polyfill = partial(torch._dynamo.polyfills.frozendict_fromkeys, Seeded)
+        self.assertEqual(run(x, polyfill), expected)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(x), expected)
+        return expected
+
+    @parametrize("collision_error", [False, True])
+    @parametrize(
+        "iterable_type",
+        [list, iter, dict, getattr(builtins, "frozendict", dict), set, frozenset],
+    )
+    def test_fromkeys_seed_comparisons(self, iterable_type, collision_error):
+        state = {"seed_seen": False}
+
+        class Key:
+            def __init__(self, name):
+                self.name = name
+
+            def __hash__(self):
+                return 42
+
+            def __eq__(self, other):
+                if collision_error:
+                    raise RuntimeError("seed collision")
+                if self.name == "seed":
+                    state["seed_seen"] = True
+                return self.name == "a" and other.name == "b" and not state["seed_seen"]
+
+        def seed():
+            key = Key("seed")
+            return {key: 5} if collision_error else [(key, 0)]
+
+        def run(x, fromkeys):
+            state["seed_seen"] = True
+            items = {Key("a"): 0} if collision_error else {Key("a"): 0, Key("b"): 0}
+            keys = iterable_type(items)
+            state["seed_seen"] = False
+            try:
+                result = fromkeys(keys, x)
+            except RuntimeError as error:
+                return x + 1, error.args
+            return x + len(result), [key.name for key in result]
+
+        x = torch.randn(3)
+        result = self._check_seeded_fromkeys(seed, run, x)
+        if collision_error:
+            self.assertEqual(result, (x + 1, ("seed collision",)))
+        else:
+            self.assertEqual(result, (x + 3, ["seed", "a", "b"]))
+
+    @parametrize(
+        "iterable_type", [dict, getattr(builtins, "frozendict", dict), set, frozenset]
+    )
+    def test_fromkeys_seed_preserves_key_hashes(self, iterable_type):
+        class Key:
+            def __init__(self):
+                self.calls = 0
+
+            def __hash__(self):
+                self.calls += 1
+                return 7
+
+        def run(x, fromkeys):
+            key = Key()
+            keys = iterable_type({key: 1})
+            calls = key.calls
+            result = fromkeys(keys, x)
+            return x + len(result), key.calls - calls
+
+        x = torch.randn(3)
+        result = self._check_seeded_fromkeys(lambda: {"seed": 5}, run, x)
+        self.assertEqual(result, (x + 2, 0))
+
+    @parametrize("custom_error", [False, True])
+    def test_fromkeys_seed_hash_error_context(self, custom_error):
+        class HashError(TypeError):
+            pass
+
+        error_type = HashError if custom_error else TypeError
+
+        class Key:
+            def __hash__(self):
+                raise error_type("bad hash")
+
+        def run(x, fromkeys):
+            try:
+                fromkeys(iter([Key()]), x)
+            except TypeError as error:
+                return x + 1, error.args, type(error) is error_type
+            return x - 1, (), False
+
+        x = torch.randn(3)
+        result = self._check_seeded_fromkeys(lambda: {"seed": 5}, run, x)
+        self.assertEqual((result[0], result[2]), (x + 1, True))
+        if custom_error:
+            self.assertEqual(result[1], ("bad hash",))
+        else:
+            self.assertIn("as a frozendict key (bad hash)", result[1][0])
+
+    @parametrize("instance,zero_arg", [(False, False), (True, False), (False, True)])
+    def test_fromkeys_inherited_new_init_calls(self, instance, zero_arg):
+        class FrozenMapping(builtins.frozendict):
+            calls = []
+
+            if zero_arg:
+
+                def __init__(self):
+                    self.calls.append(0)
+
+            else:
+
+                def __init__(self, *args):
+                    self.calls.append(len(args))
+
+        receiver = FrozenMapping({"seed": 1}) if instance else FrozenMapping
+        FrozenMapping.calls.clear()
+
+        def fn(x):
+            keys, value = (["a"], x) if zero_arg else (["b", "a", "b"], x + 1)
+            try:
+                return receiver.fromkeys(keys, value)
+            except TypeError:
+                return x + 1
+
+        x = torch.randn(3)
+        expected_calls = [0] if zero_arg else [0, 1]
+        expected = fn(x)
+        self.assertEqual(FrozenMapping.calls, expected_calls)
+        FrozenMapping.calls.clear()
+        result = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertEqual(FrozenMapping.calls, expected_calls)
+        if zero_arg:
+            self.assertEqual(result, x + 1)
+        else:
+            self.assertIs(type(result), FrozenMapping)
+        self.assertEqual(result, expected)
+
+    @torch._dynamo.config.patch(trace_autograd_ops=True)
+    @parametrize("construct", [False, True])
+    def test_autograd_items_override(self, construct):
+        class FrozenMapping(builtins.frozendict):
+            def items(self):
+                return [("right", self["y"]), ("left", self["x"])]
+
+        def fn(x, y, inputs):
+            if construct:
+                inputs = FrozenMapping(x=x, y=y)
+            return torch.autograd.grad((x * x + 3 * y).sum(), inputs)
+
+        x = torch.randn(3, requires_grad=True)
+        y = torch.randn(3, requires_grad=True)
+        inputs = FrozenMapping(x=x, y=y)
+        result = torch.compile(fn, backend="eager", fullgraph=True)(x, y, inputs)
+        self.assertIs(type(result), dict)
+        self.assertEqual(list(result), ["right", "left"])
+        self.assertEqual(result, fn(x, y, inputs))
+        self.assertEqual(result["right"], torch.full_like(y, 3))
+        self.assertEqual(result["left"], 2 * x)
+
+    @torch._dynamo.config.patch(trace_autograd_ops=True)
+    @parametrize("construct", [False, True])
+    @parametrize("override", ["items", "values", "both"])
+    def test_backward_mapping_overrides(self, construct, override):
+        class FrozenMapping(builtins.frozendict):
+            def items(self):
+                if override in ("items", "both"):
+                    return [("x", self["x"])]
+                return super().items()
+
+            def values(self):
+                if override in ("values", "both"):
+                    return [self["y"]]
+                return super().values()
+
+        def fn(x, y, inputs):
+            if construct:
+                inputs = FrozenMapping(x=x, y=y)
+            (x * x + 3 * y).sum().backward(inputs=inputs)
+            return x.grad, y.grad
+
+        def run(fn):
+            x = torch.randn(3, requires_grad=True)
+            y = torch.randn(3, requires_grad=True)
+            result = fn(x, y, FrozenMapping(x=x, y=y))
+            expected_x = 2 * x if override == "items" else None
+            self.assertEqual(result, (expected_x, torch.full_like(y, 3)))
+
+        run(fn)
+        run(torch.compile(fn, backend="eager", fullgraph=True))
+
+    @parametrize_pytree_module
+    def test_registered_pytree_subclass(self, pytree):
+        class FrozenMapping(builtins.frozendict):
+            pass
+
+        python_pytree.register_pytree_node(
+            FrozenMapping,
+            lambda d: (list(d.values()), list(d.keys())),
+            lambda values, keys: FrozenMapping(zip(keys, values)),
+        )
+        self.addCleanup(python_pytree._deregister_pytree_node, FrozenMapping)
+
+        def fn(x):
+            mapping = FrozenMapping(b=x + 1, a=x * 2)
+            kwargs = {"namespace": "torch"} if pytree.__name__ == "optree" else {}
+            leaves, spec = pytree.tree_flatten(mapping, **kwargs)
+            leaves = [value.sin() for value in leaves]
+            if pytree.__name__ == "optree":
+                return pytree.tree_unflatten(spec, leaves)
+            return pytree.tree_unflatten(leaves, spec)
+
+        x = torch.randn(3)
+        result = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertIs(type(result), FrozenMapping)
+        self.assertEqual(result, fn(x))
+        self.assertEqual(list(result), ["b", "a"])
 
 
 if __name__ == "__main__":
