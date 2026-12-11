@@ -276,6 +276,7 @@ exclude_patterns = [
     'c10/util/typeid.h',
     'torch/csrc/dynamo/guards.cpp',
     'torch/csrc/distributed/c10d/symm_mem/NVSHMEMSymmetricMemory.cpp',
+    'torch/headeronly/cpu/vec/vec_base.h',
     'torch/headeronly/util/bit_cast.h',
     'torch/headeronly/util/complex.h',
     'torch/headeronly/util/BFloat16-math.h',
