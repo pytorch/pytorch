@@ -172,6 +172,7 @@ def _clone_strategy_info(
         func=func,
         allow_unbacked_sharding=info.allow_unbacked_sharding,
         allow_uneven_sharding=info.allow_uneven_sharding,
+        allow_uneven_peer_layouts=info.allow_uneven_peer_layouts,
         different_mesh_args=(
             list(info.different_mesh_args)
             if info.different_mesh_args is not None
