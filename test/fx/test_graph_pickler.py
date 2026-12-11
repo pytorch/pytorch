@@ -1188,7 +1188,7 @@ class TestOptions(TestCase):
         restored.recompile()
         return data, restored
 
-    def test_all_ops_allowed_pickles_an_op_it_cannot_name_as_itself(self):
+    def test_pickle_unnamed_ops_pickles_an_op_as_itself(self):
         from torch._dynamo.utils import numpy_to_tensor_wrapper
         from torch.fx._graph_pickler import GraphPickler, Options
 
@@ -1200,8 +1200,8 @@ class TestOptions(TestCase):
         gm = torch.fx.GraphModule(torch.nn.Module(), graph)
 
         with self.assertRaisesRegex(NotImplementedError, "_triple"):
-            GraphPickler.dumps(gm)
-        _, restored = self._roundtrip(gm, Options(ops_filter=None))
+            GraphPickler.dumps(gm, Options(ops_filter=None))
+        _, restored = self._roundtrip(gm, Options(pickle_unnamed_ops=True))
         x = torch.randn(3)
         self.assertEqual(restored(x), (x * 3).sin())
 

@@ -72,14 +72,17 @@ class EagerCacheArtifact(BackendCacheArtifact[Any]):
 
     def __init__(self, key: str, content: Any) -> None:
         gm = getattr(content, "__self__", None)
-        if isinstance(gm, torch.fx.GraphModule):
+        if isinstance(gm, torch.fx.GraphModule) and content == gm.forward:
             from torch.fx._graph_pickler import GraphPickler, Options
 
-            # The artifact has to load where dill is not installed, and a served
-            # graph has no use for the fake tensors in its nodes' meta.
+            # A served graph has no use for the fake tensors in its nodes' meta.
+            # Dynamo graphs call ops GraphPickler has no name for (allow_in_graph
+            # functions, numpy wrappers), and the artifact has to load where dill
+            # is not installed.
             options = Options(
                 ops_filter=None,
                 node_metadata_key_filter=lambda key: key == "stack_trace",
+                pickle_unnamed_ops=True,
                 use_dill=False,
             )
             content = GraphPickler.dumps(gm, options)

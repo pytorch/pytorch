@@ -77,6 +77,9 @@ class Options:
     # If True, raw torch.fx.Node objects encountered during pickling will be
     # silently replaced with None instead of raising an AssertionError.
     ignore_raw_node: bool = False
+    # If True, an op the pickler has no name to save under is pickled as itself:
+    # one outside SUPPORTED_ROOTS, or one its printed name does not lead back to.
+    pickle_unnamed_ops: bool = False
     # If False, pickle with the standard library's pickler even where dill is
     # installed, so that the result loads where it is not.
     use_dill: bool = True
@@ -789,9 +792,7 @@ class _OpPickleData:
         if name.startswith(_OpFunctionPickleData.SUPPORTED_ROOTS):
             root, detail = name.split(".", 1)
             by_name = _OpFunctionPickleData(root, detail)
-        if options.ops_filter is None and (by_name is None or not by_name.finds(op)):
-            # Every op is allowed, so one outside SUPPORTED_ROOTS, or one its name
-            # does not lead back to (Dynamo's numpy wrappers), is pickled as itself.
+        if options.pickle_unnamed_ops and (by_name is None or not by_name.finds(op)):
             return _OpObjectPickleData(op)
         if by_name is None:
             # TODO: raise a BypassFxGraphCache so we will just bypass this one...
@@ -927,7 +928,7 @@ class _OpFunctionPickleData(_OpPickleData):
 
 
 class _OpObjectPickleData(_OpPickleData):
-    """An op the pickler saves like any other object: a function by reference."""
+    """An op saved as itself (Options.pickle_unnamed_ops): a function by reference."""
 
     def __init__(self, op: object) -> None:
         self.op = op
