@@ -44,6 +44,8 @@ _orig_module_getattr: Callable[..., Any] = torch.nn.Module.__getattr__
 _proxyable_classes: dict[type, None] = {}
 
 
+# The class-level default avoids a raise-and-catch AttributeError in getattr on
+# the compile_wrapper hot path; do not replace with threading.local() + getattr.
 class _FxTracingFlag(threading.local):
     flag: bool = False
 
@@ -68,14 +70,23 @@ def is_fx_tracing_warning() -> None:
     )
 
 
-@contextlib.contextmanager
-def _is_fx_tracing_context(value: bool) -> Iterator[None]:
-    previous = _is_fx_tracing_tls.flag
-    _is_fx_tracing_tls.flag = value
-    try:
-        yield
-    finally:
-        _is_fx_tracing_tls.flag = previous
+class _is_fx_tracing_context:
+    # A class rather than @contextmanager: avoids the generator's overhead.
+    __slots__ = ("value", "previous")
+
+    def __init__(self, value: bool) -> None:
+        self.value = value
+
+    def __enter__(self) -> None:
+        self.previous = _is_fx_tracing_tls.flag
+        _is_fx_tracing_tls.flag = self.value
+
+    def __exit__(self, *exc: object) -> None:
+        _is_fx_tracing_tls.flag = self.previous
+
+
+def _get_is_fx_tracing() -> bool:
+    return _is_fx_tracing_tls.flag
 
 
 def is_fx_tracing() -> bool:
