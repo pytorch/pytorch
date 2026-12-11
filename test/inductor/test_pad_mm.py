@@ -31,6 +31,7 @@ from torch.testing._internal.common_utils import (
     parametrize,
 )
 from torch.testing._internal.inductor_utils import requires_triton
+from torch.testing._internal.triton_utils import requires_cuda_and_triton
 
 
 @requires_triton()
@@ -706,15 +707,18 @@ class PadMMTest(TestCase):
         self.assertEqual(compiled.stride(), expected.stride())
 
 
-@requires_triton()
+@requires_cuda_and_triton()
 class PadMMTestOnlyCuda(TestCase):
     hw_classification = HardwareClassification.CUDA
 
-    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def setUp(self):
+        super().setUp()
+        if not is_big_gpu():
+            return self.skipTest("Need a big GPU to run tests")
+
     @fresh_cache()
     @inductor_config.patch(shape_padding=True)
     def test_addmm_beta_zero_mismatched_bias_skips_padding(self):
-
         def addmm(bias, x, weight):
             return torch.addmm(bias, x, weight, beta=0.0, alpha=0.1)
 
@@ -924,7 +928,9 @@ class PadMMDeviceAgnosticTest(TestCase):
                     tflops.assert_called_with(torch.bfloat16, other)
                     gbps.assert_called_with(other)
 
-    @parametrize("device_str", ["cuda", "cuda:1", "xpu", "mps", "privateuseone:0", "mtia"])
+    @parametrize(
+        "device_str", ["cuda", "cuda:1", "xpu", "mps", "privateuseone:0", "mtia"]
+    )
     def test_can_pad_asks_the_operand_device(self, device_str):
         # can_pad hands mat1.device -- the full device, index included -- to
         # the Triton gate, and only for a backend this pass has measured. A
