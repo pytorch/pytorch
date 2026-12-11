@@ -502,7 +502,15 @@ class TestCodegenOutputAlias(TestCase):
         self.assertIn("TensorAlias", captured[0])
 
     def test_debug_assert_with_mixed_input_mutations(self):
-        with patch("torch._functorch.config.debug_assert", True):
+        """
+        With debug_assert, a graph mixing an in-graph data mutation and a
+        metadata-only mutation must not trip the mutated-input count check,
+        and the metadata-mutated input is still wrapped in TensorAlias.
+        """
+        with (
+            patch("torch._functorch.config.debug_assert", True),
+            self._capture_codegen_source("compiled_function_forward") as captured,
+        ):
 
             def f(a, b):
                 b.mul_(2)
@@ -517,6 +525,8 @@ class TestCodegenOutputAlias(TestCase):
         self.assertEqual(b, b_ref * 2)
         self.assertEqual(a.shape, (3, 2))
         self.assertEqual(out.shape, (3, 2))
+        self.assertEqual(len(captured), 1)
+        self.assertIn("raw_returns[0] = TensorAlias(raw_returns[0])", captured[0])
 
     def test_cross_dtype_view_alias(self):
         """
