@@ -130,9 +130,9 @@ def has_flex_gemm_quack() -> bool:
     return importlib.util.find_spec("cutlass") is not None
 
 
-# QuACK epilogue captures, aux outputs and local reductions are validated for
-# these 2-D, bias-free GEMMs only; grouped_mm additionally rejects the
-# features QuACK's varlen-M path lacks.
+# QuACK aux outputs, local reductions, and 2-D-only capture forms are
+# validated for these 2-D, bias-free GEMMs only; bmm additionally supports
+# batch-aware captures, and grouped_mm rejects features varlen-M lacks.
 QUACK_EPILOGUE_FEATURE_OPS = frozenset(
     (
         torch.ops.aten.mm.default,
@@ -572,27 +572,25 @@ def normalize_flex_gemm_1d_captures(
 
 
 def validate_bmm_capture_views(
-    graph_module: torch.fx.GraphModule, gemm_node: torch.fx.Node
+    graph_module: torch.fx.GraphModule,
+    epilogue_analysis: Any,
 ) -> None:
     """Views lower as aliases, so they must preserve broadcast axes and dtype.
 
     Captures are classified by their placeholder shape, so a view that flattens
     or reorders axes would read a capture combined with it along the wrong axis.
-    GEMM-derived views returned directly from the epilogue (terminal storage
-    views) are exempt; output plans own those.
+    Terminal output storage views are exempt; output plans own those.
     """
     from ..gemm_epilogue_codegen import _cute_op_name
 
-    gemm_derived = OrderedSet([gemm_node])
-    for node in graph_module.graph.nodes:
-        if any(arg in gemm_derived for arg in node.all_input_nodes):
-            gemm_derived.add(node)
-    returned = OrderedSet(graph_module.graph.output_node().all_input_nodes)
-    view_ops = ("view", "reshape", "squeeze", "unsqueeze")
+    graph = epilogue_analysis.local_reduce.graph
+    gemm_node = epilogue_analysis.gemm
+    storage_nodes = epilogue_analysis.outputs.output_storage_nodes
+    view_ops = ("view", "reshape", "squeeze")
     for node in graph_module.graph.nodes:
         if node.op != "call_function" or _cute_op_name(node.target) not in view_ops:
             continue
-        if node in returned and node in gemm_derived:
+        if node in storage_nodes:
             continue
         source = node.args[0]
         if not isinstance(source, torch.fx.Node):
@@ -607,7 +605,7 @@ def validate_bmm_capture_views(
         ):
             fix = (
                 "return GEMM-derived views directly from the epilogue"
-                if node in gemm_derived
+                if graph.depends_on(node, gemm_node)
                 else "reshape or reinterpret captures before the FlexGEMM call"
             )
             raise NotImplementedError(
@@ -897,8 +895,6 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
         gemm_fx_node.meta["val"].shape,
     )
     bmm_captures = gemm_op is torch.ops.aten.bmm.default and bool(epilogue_args)
-    if bmm_captures:
-        validate_bmm_capture_views(subgraph.graph_module, gemm_fx_node)
     gemm_input_names = tuple(
         arg.name if isinstance(arg, torch.fx.Node) else f"gemm_arg{index}"
         for index, arg in enumerate(gemm_operand_nodes)
@@ -1075,10 +1071,12 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
         output_stride,
     )
     mainloop_scale_count = len(mainloop_scale_nodes)
-    if bmm_captures and output_transform is not None:
-        raise NotImplementedError(
-            "FlexGEMM bmm captured tensor reads require a shape-preserving main output"
-        )
+    if bmm_captures:
+        if output_transform is not None:
+            raise NotImplementedError(
+                "FlexGEMM bmm captured tensor reads require a shape-preserving main output"
+            )
+        validate_bmm_capture_views(subgraph.graph_module, epilogue_analysis)
     epilogue_arg_kinds = (
         *("scalar" for _ in range(mainloop_scale_count)),
         *infer_flex_gemm_epilogue_arg_kinds(
