@@ -830,9 +830,7 @@ class HookDictionaryTests(torch._dynamo.test_case.TestCase):
         x = torch.ones(1)
         for keys in ((2, 3), (4, 3), (1, 3), (4, 3)):
             module = torch.nn.Identity()
-            module._forward_hooks = mapping_type()
-            for key in keys:
-                module._forward_hooks[key] = identity_forward_hook
+            module._forward_hooks = mapping_type.fromkeys(keys, identity_forward_hook)
             self.assertEqual(compiled(x, module), fn(x, module))
         self.assertEqual(counter.frame_count, 3)
 

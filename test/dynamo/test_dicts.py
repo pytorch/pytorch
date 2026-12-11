@@ -241,6 +241,109 @@ class DictTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(tuple(actual), tuple(expected))
         self.assertEqual(tuple(dict.items(actual)), tuple(dict.items(expected)))
 
+    def test_move_to_end_last_flag_with_non_constant_key(self):
+        # move_to_end(key, last) must honor the flag even when the key is not
+        # a python constant; the guard used to check args[0] (the key) while
+        # reading args[1] (the flag)
+        def fn(key):
+            od = OrderedDict([("a", 1), (key, 2), ("z", 3)])
+            od.move_to_end(key, False)
+            return list(od.keys())
+
+        key = torch.tensor(1.0)
+        expected = fn(key)
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(key), expected
+        )
+
+    @parametrize("as_kwarg", [False, True])
+    def test_move_to_end_non_constant_last_flag_graph_breaks(self, as_kwarg):
+        # A non-constant `last` cannot be resolved at trace time; it must
+        # graph break instead of silently defaulting to True.
+        def fn(flag):
+            od = OrderedDict([("a", 1), ("b", 2)])
+            if as_kwarg:
+                od.move_to_end("b", last=flag)
+            else:
+                od.move_to_end("b", flag)
+            return list(od.keys())
+
+        with self.assertRaisesRegex(Unsupported, "non-constant last"):
+            torch.compile(fn, backend="eager", fullgraph=True)(torch.tensor(False))
+
+    def test_move_to_end_non_constant_last_flag_matches_eager(self):
+        # After the graph break, the resume section runs move_to_end eagerly
+        # and must agree with eager execution on the resulting key order.
+        def fn(flag):
+            od = OrderedDict([("a", 1), ("b", 2)])
+            od.move_to_end("b", flag)
+            return list(od.keys())
+
+        flag = torch.tensor(False)
+        self.assertEqual(torch.compile(fn, backend="eager")(flag), fn(flag))
+
+    @parametrize("size", [4, 2])
+    def test_move_to_end_symbool_last_flag_specializes(self, size):
+        # A SymBool `last` is guarded and specialized instead of graph breaking.
+        def fn(x):
+            od = OrderedDict([("a", 1), ("b", 2)])
+            od.move_to_end("b", x.size(0) > 3)
+            return list(od.keys())
+
+        x = torch.ones(size)
+        torch._dynamo.mark_dynamic(x, 0)
+        expected = fn(x)
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x), expected
+        )
+
+    @parametrize("as_kwarg", [False, True])
+    def test_popitem_non_constant_last_flag_graph_breaks(self, as_kwarg):
+        def fn(flag):
+            od = OrderedDict([("a", 1), ("b", 2)])
+            if as_kwarg:
+                return od.popitem(last=flag)
+            return od.popitem(flag)
+
+        with self.assertRaisesRegex(Unsupported, "non-constant last"):
+            torch.compile(fn, backend="eager", fullgraph=True)(torch.tensor(False))
+
+    def test_popitem_non_constant_last_flag_matches_eager(self):
+        def fn(flag):
+            od = OrderedDict([("a", 1), ("b", 2)])
+            return od.popitem(flag)
+
+        flag = torch.tensor(False)
+        self.assertEqual(torch.compile(fn, backend="eager")(flag), fn(flag))
+
+    @parametrize("size", [4, 2])
+    def test_popitem_symbool_last_flag_specializes(self, size):
+        # A SymBool `last` is guarded and specialized instead of graph breaking.
+        def fn(x):
+            od = OrderedDict([("a", 1), ("b", 2)])
+            od.popitem(x.size(0) > 3)
+            return list(od.keys())
+
+        x = torch.ones(size)
+        torch._dynamo.mark_dynamic(x, 0)
+        expected = fn(x)
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x), expected
+        )
+
+    @parametrize("flag", [0, 1, "", "x", None, ()])
+    def test_move_to_end_non_bool_constant_last_matches_eager(self, flag):
+        # CPython resolves `last` with PyObject_IsTrue, so non-bool constants
+        # must follow their truthiness, not the raw value.
+        def fn(flag):
+            od = OrderedDict([("a", 1), ("b", 2)])
+            od.move_to_end("b", flag)
+            return list(od.keys())
+
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(flag), fn(flag)
+        )
+
     def test_dict_repr_custom_new_input(self):
         class Mapping(dict):
             def __new__(cls, *args, **kwargs):
@@ -985,8 +1088,7 @@ class DictTests(torch._dynamo.test_case.TestCase):
                 result = exc.args, next(it, None)
             return x + 1, type(it), result
 
-        x = torch.ones(1)
-        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+        self._check_local_mapping(fn)
 
     @parametrize("consumed", [0, 1, 2, 3])
     def test_reversed_ordered_dict_view_escape(self, consumed):
@@ -1012,20 +1114,13 @@ class DictTests(torch._dynamo.test_case.TestCase):
     def test_reversed_ordered_dict_view_colliding_keys(self):
         events = []
 
-        class Key:
-            def __init__(self, name):
-                self.name = name
-
-            def __hash__(self):
-                events.append(self.name)
-                return 1
-
-            def __eq__(self, other):
-                events.append((self.name, other.name))
-                return self is other
-
         def fn(x):
-            mapping = OrderedDict([(Key("a"), x), (Key("b"), x + 1)])
+            mapping = OrderedDict(
+                [
+                    (_OrderedDictCallbackKey("a", events), x),
+                    (_OrderedDictCallbackKey("b", events), x + 1),
+                ]
+            )
             events.clear()
             it = reversed(mapping.items())
             before = tuple(events)
@@ -1445,6 +1540,105 @@ class DictTests(torch._dynamo.test_case.TestCase):
             for key in (b, a, b):
                 self.assertEqual(compare(x, mapping, key), same_key(x, mapping, key))
 
+    @parametrize(
+        "operation",
+        [
+            "set",
+            "frozenset",
+            "update",
+            "dict_update",
+            "isdisjoint",
+            "intersection",
+            "union",
+            "frozen_union",
+        ],
+    )
+    def test_ordered_dict_operand_hash_callbacks(self, operation):
+        events = []
+
+        class Key:
+            def __init__(self, value):
+                self.value = value
+
+            def __hash__(self):
+                events.append(self.value)
+                return self.value
+
+            def __eq__(self, other):
+                return self.value == other if type(other) is int else self is other
+
+        def fn(x, mapping):
+            if operation == "set":
+                result = set(mapping)
+            elif operation == "frozenset":
+                result = frozenset(mapping)
+            elif operation == "dict_update":
+                result = {}
+                result.update(mapping)
+            elif operation == "update":
+                result = set()
+                result.update(mapping)
+            elif operation == "isdisjoint":
+                return x + {2}.isdisjoint(mapping)
+            elif operation == "intersection":
+                result = {2}.intersection(mapping)
+            elif operation == "union":
+                result = {-1}.union(mapping)
+            else:
+                result = frozenset({-1}).union(mapping)
+            return x + len(result)
+
+        mapping = OrderedDict([(Key(2), 3), (Key(7), 5)])
+        x = torch.ones(1)
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        events.clear()
+        expected = fn(x, mapping)
+        calls = events.copy()
+        self.assertTrue(calls)
+        for _ in range(2):
+            events.clear()
+            self.assertEqual(compiled(x, mapping), expected)
+            self.assertEqual(events, calls)
+        self.assertEqual(counter.frame_count, 1)
+
+    @parametrize("operation", ["frozenset", "union", "frozen_union"])
+    def test_ordered_dict_operand_collision_callbacks(self, operation):
+        def fn(x, mapping):
+            if operation == "frozenset":
+                result = frozenset(mapping)
+            elif operation == "union":
+                result = {-1}.union(mapping)
+            else:
+                result = frozenset({-1}).union(mapping)
+            return x + len(result)
+
+        events = []
+        mapping = OrderedDict((_OrderedDictCallbackKey(k, events), 1) for k in "abc")
+        x = torch.ones(1)
+        events.clear()
+        expected = fn(x, mapping)
+        calls = events.copy()
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        for _ in range(2):
+            events.clear()
+            self.assertEqual(compiled(x, mapping), expected)
+            self.assertEqual(events, calls)
+        self.assertEqual(counter.frame_count, 1)
+
+    def test_ordered_dict_tensor_subclass_key_length(self):
+        class Key(torch.Tensor):
+            pass
+
+        def fn(x, mapping):
+            return x + len(mapping)
+
+        x = torch.ones(1)
+        mapping = OrderedDict([(x.as_subclass(Key), 1)])
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(x, mapping), fn(x, mapping))
+
     def test_ordered_dict_values_trace_record_hash(self):
         events = []
 
@@ -1810,13 +2004,20 @@ class DictTests(torch._dynamo.test_case.TestCase):
                 mapping["a"] = 7
                 self.assertEqual(list(it), [7])
 
-    _layouts = itertools.product((dict, OrderedDict), (OrderedDict,), (False, True))
     _views = ("keys", "values", "items", "__reversed__")
     _bindings = [(name, "unbound") for name in ("__iter__", "__eq__", "__ne__")]
     _bindings += [("keys", "input"), ("__len__", "input")]
     _bindings += list(itertools.product(_views, ("bound", "unbound")))
 
-    @parametrize("owner, kind, moved", [(dict, dict, False), *_layouts])
+    @parametrize(
+        "owner, kind, moved",
+        [(dict, dict, False)]
+        + [
+            (owner, OrderedDict, moved)
+            for owner in (dict, OrderedDict)
+            for moved in (False, True)
+        ],
+    )
     @parametrize("method, binding", _bindings)
     @parametrize("new", [False, True])
     def test_dict_view_iteration_order(self, owner, kind, method, moved, binding, new):
