@@ -601,8 +601,9 @@ def add_input_mutation_storage_overlap_partition_guard(
     Guards that the storage groups and storage-overlap partition of the tensor
     inputs match the ones seen at compile time. Only tensor inputs with a local
     or global Dynamo source are covered, deduplicated by source. Callers must
-    only call this for graphs that mutate input data; the guard is emitted on
-    both the trace path and on AOTAutogradCache hits.
+    only call this for graphs that mutate input data or whose marked inputs the
+    saved tensors hooks may see (see `mark_saved_tensors_hooks_input`); the
+    guard is emitted on both the trace path and on AOTAutogradCache hits.
     """
     tracing_context = torch._guards.TracingContext.try_get()
     if tracing_context is None:

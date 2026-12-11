@@ -2324,6 +2324,14 @@ def merge_view_inputs(
             f"got {len(fwd_inputs)} != {len(mutated_input_info)}"
         )
     if not [info for info in mutated_input_info if info.mutates_data]:
+        # Whether an unmarked input shares a marked input's storage decides
+        # whether the saved tensors hooks see the marked input, so a change
+        # recompiles.
+        if (
+            aot_config.saved_tensors_hooks_input_indices
+            and _use_storage_overlap_partition_guard()
+        ):
+            add_input_mutation_storage_overlap_partition_guard(aot_config, fwd_inputs)
         # Return early when there are no mutations.
         return fwd_inputs, fwd_inputs_descs, None
     # Read once, so the two overlap guards below agree on it.

@@ -547,6 +547,37 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
 
     @inductor_config.patch("fx_graph_remote_cache", False)
     @inductor_config.patch("fx_graph_cache", True)
+    @functorch_config.patch(
+        {"enable_autograd_cache": True, "saved_tensors_hooks_filtering_mode": "donated"}
+    )
+    def test_saved_tensors_hooks_marked_input_alias_guard_on_cache_hit(self):
+        # Like the trace path, a cache hit guards on whether an unmarked input
+        # shares the marked input's storage, which decides whether the hooks
+        # see it.
+        pack_gm = torch.fx.symbolic_trace(lambda t: t * 2)
+        unpack_gm = torch.fx.symbolic_trace(lambda t: t)
+        pack_gm.meta["saved_tensors_hooks_input_keys"] = ("test",)
+        x = torch.randn(4, 3)
+        torch._dynamo.mark_saved_tensors_hooks_input(x, "test")
+        compiled_fn = torch.compile(
+            lambda x, z, w: (x @ w).sum() + z.sum(), backend="inductor", fullgraph=True
+        )
+
+        def w_grad(z):
+            w = torch.ones(3, 2, requires_grad=True)
+            compiled_fn(x, z, w).backward()
+            return w.grad
+
+        hooked_grad = 2 * x.t() @ torch.ones(4, 2)
+        with torch.autograd.graph.saved_tensors_hooks(pack_gm, unpack_gm):
+            self.assertEqual(w_grad(torch.randn(4, 3)), hooked_grad)
+            self._clear_dynamo_and_codecache()
+            self.assertEqual(w_grad(torch.randn(4, 3)), hooked_grad)
+            self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
+            self.assertEqual(w_grad(x.view_as(x)), hooked_grad / 2)
+
+    @inductor_config.patch("fx_graph_remote_cache", False)
+    @inductor_config.patch("fx_graph_cache", True)
     @functorch_config.patch({"enable_autograd_cache": True})
     def test_basic(self):
         """
@@ -4225,6 +4256,11 @@ class AOTAutogradCachePicklerTests(torch._dynamo.test_case.TestCase):
             config_with_static_inputs, static_input_indices=[0]
         )
         self.assertNotEqual(base, self.gen_cache_key(fn, config_with_static_inputs))
+
+        config_with_marked_inputs = dataclasses.replace(
+            self.default_config(), saved_tensors_hooks_input_indices=[0]
+        )
+        self.assertNotEqual(base, self.gen_cache_key(fn, config_with_marked_inputs))
 
         config_with_backend = self.default_config()
         config_with_backend = dataclasses.replace(
