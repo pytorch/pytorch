@@ -15,8 +15,9 @@ jobs:
       fail-fast: false
       matrix:
         # 3.12 builds a cp312-abi3 wheel covering 3.12+; free-threaded builds
-        # cannot use the limited API and stay version-specific.
-        py_vers: [ "3.11", "3.12", "3.14t", "3.15t" ]
+        # cannot use the limited API and stay version-specific. rocm builds
+        # triton-windows, which has no free-threaded build.
+        py_vers: ${{ fromJSON(inputs.device == 'rocm' && '["3.11", "3.12"]' || '["3.11", "3.12", "3.14t", "3.15t"]') }}
     timeout-minutes: 40
     env:
       PY_VERS: ${{ matrix.py_vers }}
