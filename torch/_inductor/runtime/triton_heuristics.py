@@ -5446,6 +5446,17 @@ def _reduction_configs(
     return configs
 
 
+def reduction_configs_filtered_for_determinism(
+    inductor_meta: InductorMeta | dict[str, Any],
+) -> bool:
+    """True when `filter_reduction_configs_for_determinism` keeps only one config."""
+    return bool(
+        inductor_meta.get("deterministic", False)
+        or inductor_meta.get("force_filter_reduction_configs", False)
+        or inductor_meta.get("are_deterministic_algorithms_enabled")
+    )
+
+
 def filter_reduction_configs_for_determinism(
     inductor_meta: InductorMeta, configs: list[Config]
 ) -> list[Config]:
@@ -5463,13 +5474,10 @@ def filter_reduction_configs_for_determinism(
     if len(configs) == 0:
         raise AssertionError("No configs remaining after deduplication")
 
-    def _do_filter_due_to_inductor_config():
-        return (
-            inductor_meta.get("deterministic", False)
-            or inductor_meta.get("force_filter_reduction_configs", False)
-        ) or inductor_meta.get("are_deterministic_algorithms_enabled")
-
-    if not _do_filter_due_to_inductor_config() or len(configs) == 1:
+    if (
+        not reduction_configs_filtered_for_determinism(inductor_meta)
+        or len(configs) == 1
+    ):
         # no filtering happening if NOT in deterministic mode
         return configs
 
