@@ -4239,7 +4239,7 @@ For now, dynamo will explicitly graph break when it encounters user code with th
         elif isinstance(self.value, torch._ops.OpOverloadPacket) and kwargs:
             possible_out_args = self._get_mutating_kwarg_names(self.value)
             if any(name in kwargs for name in possible_out_args):
-                from ..output_graph import resolve_op_overload
+                from .._pt2_compliant_ops import resolve_op_overload
 
                 proxy_args, proxy_kwargs = proxy_args_kwargs(args, kwargs)
                 selected_overload = resolve_op_overload(

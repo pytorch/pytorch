@@ -2146,7 +2146,7 @@
   "GB3303": [
     {
       "Gb_type": "Unsupported unbound builtin __hash__ call",
-      "Context": "{self.fn.__name__}.__hash__({arg})",
+      "Context": "{objclass.__name__}.__hash__({obj})",
       "Explanation": "Dynamo cannot safely trace this explicit builtin type's __hash__ method.",
       "Hints": [
         "Use hash(x) if calling x's own hash implementation is intended.",
@@ -3375,6 +3375,16 @@
       "Explanation": "Dynamo expects exactly 2 args to builtin cast().",
       "Hints": [
         "Ensure your call to cast() has exactly 2 arguments."
+      ]
+    }
+  ],
+  "GB2319": [
+    {
+      "Gb_type": "OrderedDict input with a custom tensor key",
+      "Context": "OrderedDict input snapshot",
+      "Explanation": "Dynamo cannot replay the stored hash of this tensor subclass.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
       ]
     }
   ],

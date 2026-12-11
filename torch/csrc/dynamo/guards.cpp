@@ -2818,6 +2818,48 @@ class EQUALS_MATCH : public LeafGuard {
   PyTypeObject* _value_type;
 };
 
+class NATIVE_METHOD_MATCH : public LeafGuard {
+ public:
+  NATIVE_METHOD_MATCH(
+      RootGuardManager* root,
+      py::handle method,
+      py::object verbose_code_parts,
+      py::object user_stack)
+      : LeafGuard(root, std::move(verbose_code_parts), std::move(user_stack)) {
+    TORCH_CHECK(
+        PyCFunction_CheckExact(method.ptr()), "Expected a builtin method");
+    PyObject* receiver = PyCFunction_GET_SELF(method.ptr());
+    TORCH_CHECK(receiver, "Expected a builtin method with a receiver");
+    class_bound_ = PyType_Check(receiver);
+    // Keep the class alive without extending the lifetime of an instance.
+    owner_ = py::reinterpret_borrow<py::object>(
+        class_bound_ ? receiver
+                     : reinterpret_cast<PyObject*>(Py_TYPE(receiver)));
+    receiver_id_ = reinterpret_cast<uintptr_t>(receiver);
+    function_ = PyCFunction_GET_FUNCTION(method.ptr());
+    name_ = reinterpret_cast<PyCFunctionObject*>(method.ptr())->m_ml->ml_name;
+  }
+
+  bool check_nopybind(PyObject* value) override {
+    if (!PyCFunction_CheckExact(value)) {
+      return false;
+    }
+    PyObject* receiver = PyCFunction_GET_SELF(value);
+    return reinterpret_cast<uintptr_t>(receiver) == receiver_id_ &&
+        (class_bound_ ||
+         reinterpret_cast<PyObject*>(Py_TYPE(receiver)) == owner_.ptr()) &&
+        PyCFunction_GET_FUNCTION(value) == function_ &&
+        name_ == reinterpret_cast<PyCFunctionObject*>(value)->m_ml->ml_name;
+  }
+
+ private:
+  py::object owner_;
+  uintptr_t receiver_id_;
+  PyCFunction function_;
+  std::string name_;
+  bool class_bound_;
+};
+
 class RANGE_ITERATOR_MATCH : public LeafGuard {
  public:
   RANGE_ITERATOR_MATCH(
@@ -10047,6 +10089,18 @@ PyObject* torch_c_dynamo_guards_init() {
             SKIP_IF_GUARD_ALREADY_PRESENT("FALSE_MATCH");
             self.add_leaf_guard(std::make_shared<FALSE_MATCH>(
                 self.get_root(),
+                std::move(verbose_code_parts),
+                std::move(user_stack)));
+          })
+      .def(
+          "add_native_method_match_guard",
+          [](GuardManager& self,
+             py::handle method,
+             py::object verbose_code_parts,
+             py::object user_stack) {
+            self.add_leaf_guard(std::make_shared<NATIVE_METHOD_MATCH>(
+                self.get_root(),
+                method,
                 std::move(verbose_code_parts),
                 std::move(user_stack)));
           })

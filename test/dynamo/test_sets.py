@@ -1084,6 +1084,20 @@ class FrozensetTests(_FrozensetBase, _BaseSetTests):
         optimized = torch.compile(fn, fullgraph=True, backend="eager")
         self.assertEqual(optimized(*args), fn(*args))
 
+    def test_union_after_updating_empty_local_set(self):
+        class Frozen(frozenset):
+            pass
+
+        def fn(x, left):
+            empty, colliding = [], [-105, -218, 128, 327, -296]
+            right = set(empty)
+            right |= set(colliding)
+            return x + 1, tuple(left | right)
+
+        args = torch.ones(1), Frozen({1})
+        compiled = torch.compile(fn, backend="eager")
+        self.assertEqual(compiled(*args), fn(*args))
+
     thetype = frozenset
 
     @make_dynamo_test
