@@ -39,6 +39,7 @@ from torch.testing import FileCheck
 from torch.testing._internal.common_cuda import (
     BF16X9_SUPPORTED,
     CDNA5OrLater,
+    PLATFORM_SUPPORTS_BF16,
     RDNA3OrLater,
     SM100OrLater,
     SM120OrLater,
@@ -59,8 +60,10 @@ from torch.testing._internal.common_utils import (
     recover_orig_fp32_precision,
     run_tests,
     skipIfNoCuteDSL,
+    subtest,
     TestCase,
 )
+from torch.testing._internal.inductor_utils import HAS_CUDA_AND_TRITON
 
 
 def mx_e8m0_scale(
@@ -163,6 +166,12 @@ class TestFlexGemmRuntimeImport(TestCase):
 
     def test_quack_support_probe_requires_cutlass(self):
         with mock.patch.object(lowering.importlib.util, "find_spec", return_value=None):
+            self.assertFalse(lowering.has_flex_gemm_quack())
+        with mock.patch.object(
+            lowering.importlib.util,
+            "find_spec",
+            side_effect=lambda name: SimpleNamespace() if name == "cutlass" else None,
+        ):
             self.assertFalse(lowering.has_flex_gemm_quack())
         with mock.patch.object(
             lowering.importlib.util, "find_spec", return_value=SimpleNamespace()
@@ -2118,7 +2127,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
 
     def test_default_backend_compiled_matches_reference(self):
         def fn(a, b):
-            return flex_gemm(torch.mm, (a, b), lambda acc: acc.relu())
+            return F.flex_mm(a, b, epilogue_fn=lambda acc: acc.relu())
 
         a = torch.randn(8, 16)
         b = torch.randn(16, 12)
@@ -2132,7 +2141,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
         def epilogue_fn(acc):
             return acc.relu(), acc + 1
 
-        actual, aux = flex_gemm(torch.mm, (a, b), epilogue_fn)
+        actual, aux = F.flex_mm(a, b, epilogue_fn=epilogue_fn)
         expected, expected_aux = epilogue_fn(a @ b)
 
         torch.testing.assert_close(actual, expected)
@@ -2163,11 +2172,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
         counter = CompileCounterWithBackend("eager")
 
         def fn(x, w_t, offs):
-            return flex_gemm(
-                F.grouped_mm,
-                (x, w_t),
-                lambda acc: acc.relu(),
-                gemm_kwargs={"offs": offs},
+            return F.flex_grouped_mm(
+                x, w_t, offs=offs, epilogue_fn=lambda acc: acc.relu()
             )
 
         x, w_t, offs = self.makeGroupedMm()
@@ -2179,6 +2185,10 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             expected = F.grouped_mm(x, w_t, offs=offs).relu()
             self.assertEqual(compiled(x, w_t, offs), expected)
         self.assertEqual(counter.frame_count, 1)
+        self.assertEqual(
+            torch.compile(fn, backend="inductor", fullgraph=True)(x, w_t, offs),
+            expected,
+        )
 
     def test_grouped_mm_rejects_unsupported_forms(self):
         x, w_t, offs = self.makeGroupedMm()
@@ -2280,11 +2290,11 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return acc, to_blocked(grouped.sum(-1))
 
         def fn(x, w_t, offs):
-            return flex_gemm(
-                F.grouped_mm,
-                (x, w_t),
-                epilogue_fn,
-                gemm_kwargs={"offs": offs},
+            return F.flex_grouped_mm(
+                x,
+                w_t,
+                offs=offs,
+                epilogue_fn=epilogue_fn,
                 kernel_options={"backend": "QUACK"},
             )
 
@@ -2304,7 +2314,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             def epilogue_fn(acc):
                 return acc.relu(), acc + 1
 
-            actual, aux = flex_gemm(torch.mm, (a, b), epilogue_fn)
+            actual, aux = F.flex_mm(a, b, epilogue_fn=epilogue_fn)
 
         self.assertEqual(actual.shape, torch.Size([8, 12]))
         self.assertEqual(aux.shape, torch.Size([8, 12]))
@@ -2348,9 +2358,9 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
         def epilogue_fn(acc):
             return acc.relu()
 
-        actual = flex_gemm(torch.mm, (a, b), epilogue_fn)
+        actual = F.flex_mm(a, b, epilogue_fn=epilogue_fn)
 
-        with self.assertRaisesRegex(RuntimeError, "flex_gemm"):
+        with self.assertRaisesRegex(NotImplementedError, "torch.autograd.Function"):
             actual.sum().backward()
 
     def test_compiled_autograd_raises_on_backward(self):
@@ -2358,7 +2368,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
         b = torch.randn(16, 12, requires_grad=True)
 
         def fn(a, b):
-            return flex_gemm(torch.mm, (a, b), lambda acc: (acc.relu(), acc + 1))
+            return F.flex_mm(a, b, epilogue_fn=lambda acc: (acc.relu(), acc + 1))
 
         compiled = torch.compile(fn, backend="inductor", fullgraph=True)
         actual, aux = compiled(a, b)
@@ -2418,7 +2428,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
 
         def make(options):
             def fn(a, b):
-                return flex_gemm(torch.mm, (a, b), torch.relu, kernel_options=options)
+                return F.flex_mm(a, b, epilogue_fn=torch.relu, kernel_options=options)
 
             return torch.compile(fn, backend=counter, fullgraph=True)
 
@@ -2434,13 +2444,16 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
         make({**base, "config": {"swap_ab": False, "cluster": 2}})(a, b)
         self.assertEqual(counter.frame_count, 4)
 
-    @unittest.skipUnless(importlib.util.find_spec("cutlass"), "requires CuTeDSL")
+    @unittest.skipUnless(
+        lowering.has_flex_gemm_quack() and sys.platform != "win32",
+        "requires CuTeDSL on non-Windows",
+    )
     def test_generated_captured_arg_rejects_unsupported_shape(self):
         def fn(a, b, scale):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                lambda acc: acc * scale[0],
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=lambda acc: acc * scale[0],
                 kernel_options={"backend": "QUACK"},
             )
 
@@ -2464,10 +2477,10 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return acc, acc.float().view(m, -1, group).sum(-1) * scale
 
         def fn(a, b, scale):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                lambda acc: epilogue_fn(acc, scale),
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=lambda acc: epilogue_fn(acc, scale),
                 kernel_options={"backend": "QUACK"},
             )
 
@@ -2491,10 +2504,13 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
         m = 64
 
         def fn(a, b, scale):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                lambda acc: (acc, acc.float().view(m, -1, 16).sum(-1) * scale),
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=lambda acc: (
+                    acc,
+                    acc.float().view(m, -1, 16).sum(-1) * scale,
+                ),
                 kernel_options={"backend": "QUACK"},
             )
 
@@ -2533,11 +2549,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return acc, shifted.float()
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
@@ -2551,7 +2564,10 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             "result_type=cutlass.Int32"
         ).check("result_type=cutlass.Int32").run(code)
 
-    @unittest.skipUnless(importlib.util.find_spec("cutlass"), "requires CuTeDSL")
+    @unittest.skipUnless(
+        lowering.has_flex_gemm_quack() and sys.platform != "win32",
+        "requires CuTeDSL on non-Windows",
+    )
     def test_generated_captured_arg_rejects_addmm_scope(self):
         def fn(bias, a, b, scale):
             return flex_gemm(
@@ -2633,10 +2649,10 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
         a = torch.randn(256, 128, device="cuda", dtype=torch.bfloat16)
         b = torch.randn(128, 256, device="cuda", dtype=torch.bfloat16)
         fn = torch.compile(
-            lambda a, b: flex_gemm(
-                torch.mm,
-                (a, b),
-                torch.relu,
+            lambda a, b: F.flex_mm(
+                a,
+                b,
+                epilogue_fn=torch.relu,
                 kernel_options={"backend": "QUACK", "autotune": True},
             ),
             fullgraph=True,
@@ -2714,10 +2730,10 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return torch.relu(acc), acc.float().view(m, -1, group).abs().amax(-1)
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=epilogue_fn,
                 kernel_options={"backend": "QUACK", "autotune": True},
             )
 
@@ -2740,10 +2756,10 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
         b = torch.randn(128, 256, device="cuda", dtype=torch.bfloat16)
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                torch.relu,
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=torch.relu,
                 kernel_options={"backend": "QUACK", "autotune": True},
             )
 
@@ -2791,10 +2807,10 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
         b = torch.randn(128, 256, device="cuda", dtype=torch.bfloat16)
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                torch.sigmoid,
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=torch.sigmoid,
                 kernel_options={"backend": "QUACK", "autotune": True},
             )
 
@@ -2846,10 +2862,10 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
         b = torch.randn(64, 128, device="cuda", dtype=torch.bfloat16)
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                lambda acc: acc.relu(),
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=lambda acc: acc.relu(),
                 kernel_options={"backend": "QUACK"},
             )
 
@@ -2927,10 +2943,10 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
         a, b = self.makeRouterFp32Mm()
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                lambda acc: acc.relu(),
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=lambda acc: acc.relu(),
                 kernel_options={"backend": "QUACK"},
             )
 
@@ -2952,10 +2968,10 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
         a, b = self.makeRouterFp32Mm()
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                lambda acc: acc.relu(),
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=lambda acc: acc.relu(),
                 kernel_options={"backend": "QUACK"},
             )
 
@@ -3146,10 +3162,10 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return sum(lanes[1:], lanes[0])
 
         def fn(lhs, rhs):
-            return flex_gemm(
-                torch.mm,
-                (lhs, rhs),
-                epilogue_fn,
+            return F.flex_mm(
+                lhs,
+                rhs,
+                epilogue_fn=epilogue_fn,
                 kernel_options={
                     "backend": "QUACK",
                     "autotune": autotune,
@@ -3185,10 +3201,12 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
         b = torch.randn(64, 256, device="cuda", dtype=torch.bfloat16)
 
         def fn(lhs, rhs):
-            return flex_gemm(
-                torch.mm,
-                (lhs, rhs),
-                lambda acc: sum(acc.view(64, 64, 4).select(-1, i) for i in range(4)),
+            return F.flex_mm(
+                lhs,
+                rhs,
+                epilogue_fn=lambda acc: sum(
+                    acc.view(64, 64, 4).select(-1, i) for i in range(4)
+                ),
                 kernel_options={"backend": "QUACK", "config": {"tile_m": 64}},
             )
 
@@ -3207,11 +3225,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return (lanes[..., 0] - lanes[..., 1]).to(torch.uint8)
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.eye(m, k, device="cuda", dtype=torch.float16)
@@ -3260,11 +3275,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return (acc + 1).relu()
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         compiled = torch.compile(fn, backend="inductor", fullgraph=True, dynamic=True)
@@ -3287,10 +3299,10 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return (acc + 1).relu()
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=epilogue_fn,
                 kernel_options={
                     "backend": "QUACK",
                     "autotune": True,
@@ -3323,10 +3335,10 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return (acc + 1).relu()
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=epilogue_fn,
                 kernel_options={"backend": "QUACK", "config": {"swap_ab": True}},
             )
 
@@ -3371,10 +3383,10 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return (acc.float() * scale).relu()
 
         def fn(a, b, scale):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                lambda acc: epilogue_fn(acc, scale),
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=lambda acc: epilogue_fn(acc, scale),
                 kernel_options={"backend": "QUACK", "autotune": autotune},
             )
 
@@ -3413,10 +3425,10 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return torch.where(mask, acc_float, -acc_float)
 
         def fn(a, b, mask):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                lambda acc: epilogue_fn(acc, mask),
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=lambda acc: epilogue_fn(acc, mask),
                 kernel_options={"backend": "QUACK"},
             )
 
@@ -3447,10 +3459,10 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return torch.where(mask, centered, -centered)
 
         def fn(a, b, mask):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                lambda acc: epilogue_fn(acc, mask),
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=lambda acc: epilogue_fn(acc, mask),
                 kernel_options={"backend": "QUACK"},
             )
 
@@ -3476,10 +3488,10 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return torch.where(selector.bitwise_and(1).bool(), acc_float, -acc_float)
 
         def fn(a, b, selector):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                lambda acc: epilogue_fn(acc, selector),
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=lambda acc: epilogue_fn(acc, selector),
                 kernel_options={"backend": "QUACK"},
             )
 
@@ -3520,10 +3532,10 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return scale * acc.float()
 
         def fn(a, b, scale):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                lambda acc: epilogue_fn(acc, scale),
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=lambda acc: epilogue_fn(acc, scale),
                 kernel_options={"backend": "QUACK"},
             )
 
@@ -3555,10 +3567,10 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return main if extra_output == "none" else (main, value * 0.5)
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=epilogue_fn,
                 kernel_options={
                     "backend": "QUACK",
                     "config": {"swap_ab": swap_ab},
@@ -3586,10 +3598,10 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     )
     def test_mm_generic_integer_main_output_rejected(self, dtype):
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                lambda acc: acc.to(dtype),
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=lambda acc: acc.to(dtype),
                 kernel_options={"backend": "QUACK"},
             )
 
@@ -3617,10 +3629,12 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return acc * scale.abs()
 
         def fn(a, b, scale):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                lambda acc: epilogue_fn(acc.float(), scale).to(torch.float8_e4m3fn),
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=lambda acc: epilogue_fn(acc.float(), scale).to(
+                    torch.float8_e4m3fn
+                ),
                 kernel_options={"backend": "QUACK", "autotune": autotune},
             )
 
@@ -3651,10 +3665,10 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return (acc.float() * scale * row_scale).relu()
 
         def fn(a, b, scale, row_scale):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                lambda acc: epilogue_fn(acc, scale, row_scale),
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=lambda acc: epilogue_fn(acc, scale, row_scale),
                 kernel_options={"backend": "QUACK"},
             )
 
@@ -3690,10 +3704,10 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return acc.float() * scale, x.abs().amax(-1)
 
         def fn(a, b, scale):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                lambda acc: epilogue_fn(acc, scale),
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=lambda acc: epilogue_fn(acc, scale),
                 kernel_options={"backend": "QUACK"},
             )
 
@@ -3734,10 +3748,10 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
         _, aux_fn = case
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                lambda acc: (acc.relu(), aux_fn(acc)),
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=lambda acc: (acc.relu(), aux_fn(acc)),
                 kernel_options={"backend": "QUACK"},
             )
 
@@ -3749,10 +3763,10 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
 
     def test_generated_tuple_aux_rejects_dbias_reduction_without_contract(self):
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                lambda acc: (acc.relu(), acc.float().sum(dim=0)),
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=lambda acc: (acc.relu(), acc.float().sum(dim=0)),
                 kernel_options={"backend": "QUACK"},
             )
 
@@ -3788,11 +3802,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
                 x = acc.float().view(4, -1, 4)
                 return acc.relu(), torch.ops.aten.sum.dim_IntList(x, [], False)
 
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.randn(4, 8)
@@ -3849,11 +3860,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
                 x = acc.float().view(2, 4, -1, 4)
                 return acc.relu(), x.sum(-1)
 
-            return flex_gemm(
-                torch.bmm,
-                (a, b),
-                epilogue,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_bmm(
+                a, b, epilogue_fn=epilogue, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.randn(2, 4, 8)
@@ -3902,11 +3910,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
         _, epilogue, n, error = case
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.randn(4, 8)
@@ -3936,11 +3941,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
                 x = acc.float().view(4, -1, 4)
                 return acc.relu(), reduce_fn(x)
 
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.randn(4, 8)
@@ -3967,11 +3969,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
                 x = acc.float().view(4, -1, 4)
                 return acc.relu(), reduce_fn(x)
 
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.randn(4, 8)
@@ -4038,11 +4037,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
         _, epilogue_fn, shape, error = case
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         m, n = shape
@@ -4064,11 +4060,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
                 scale = x.sum(1, keepdim=True)
                 return (x * scale.reciprocal()).view(m, n)
 
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.randn(m, 8)
@@ -4087,11 +4080,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return main, aux
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         compiled = torch.compile(fn, backend="inductor", fullgraph=True, dynamic=True)
@@ -4112,11 +4102,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return (grouped + 1.0).view(m, n)
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
@@ -4145,11 +4132,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return grouped.select(-1, 0) - grouped.select(-1, 1)
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         compiled = torch.compile(fn, backend="inductor", fullgraph=True)
@@ -4181,11 +4165,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return lanes[..., 0] - lanes[..., 1]
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.randn(m, k, device="cuda", dtype=torch.float16)
@@ -4213,10 +4194,10 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
 
         def fn(a, b, full_bias):
             bias = full_bias[:, : b.shape[1] // 2]
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                lambda acc: epilogue(acc, bias),
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=lambda acc: epilogue(acc, bias),
                 kernel_options={"backend": "QUACK"},
             )
 
@@ -4251,10 +4232,10 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return lanes[..., 0] - lanes[..., 1]
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=epilogue_fn,
                 kernel_options={"backend": "QUACK", "config": {"tile_n": 256}},
             )
 
@@ -4282,11 +4263,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return (lanes[0] - lanes[1]).to(acc.dtype)
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.randn(m, k, device="cuda", dtype=torch.float16)
@@ -4340,8 +4318,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return (lanes[..., 0] - lanes[..., 1]) * scale
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm, (a, b), epilogue_fn, kernel_options={"backend": "QUACK"}
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         with self.assertRaisesRegex(InductorError, error):
@@ -4370,8 +4348,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return main, acc.relu(), acc.float().view(m, -1, 32).sum(-1)
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm, (a, b), epilogue_fn, kernel_options={"backend": "QUACK"}
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         actual, (code,) = run_and_get_code(torch.compile(fn, fullgraph=True), a, b)
@@ -4438,8 +4416,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return combine(gate, up, score, bias).to(acc.dtype)
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm, (a, b), epilogue_fn, kernel_options={"backend": "QUACK"}
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         actual, (code,) = run_and_get_code(torch.compile(fn, fullgraph=True), a, b)
@@ -4463,11 +4441,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return grouped.select(1, 0) + grouped.select(1, 1)
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
@@ -4493,11 +4468,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return grouped.select(-1, first) - grouped.select(-1, second)
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
@@ -4523,11 +4495,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return main, aux
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
@@ -4546,11 +4515,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return lhs + rhs
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.randn(128, 64, device="cuda", dtype=torch.bfloat16)
@@ -4593,11 +4559,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
                 return acc.relu(), reduce_fn(x)
 
             def fn(a, b):
-                return flex_gemm(
-                    torch.mm,
-                    (a, b),
-                    epilogue_fn,
-                    kernel_options={"backend": "QUACK"},
+                return F.flex_mm(
+                    a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
                 )
 
             a = torch.randn(m, 64, device="cuda", dtype=torch.bfloat16)
@@ -4629,11 +4592,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
                     return acc.relu(), x.sum(1)
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.randn(m, 64, device="cuda", dtype=torch.bfloat16)
@@ -4661,11 +4621,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
                     return acc.relu(), x.sum(1)
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         compiled = torch.compile(fn, backend="inductor", fullgraph=True, dynamic=True)
@@ -4706,11 +4663,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return acc.relu(), reduce_fn(x)
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.randn(m, 64, device="cuda", dtype=torch.bfloat16)
@@ -4735,11 +4689,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return acc.relu(), acc_f + 1, acc_f * 2
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.randn(m, 64, device="cuda", dtype=torch.bfloat16)
@@ -4769,11 +4720,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return acc.relu(), x.sum(1), (x * 0.5).view(m, n)
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.randn(m, 64, device="cuda", dtype=torch.bfloat16)
@@ -4816,11 +4764,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return acc.relu(), (x.abs().amax(1) + 1.0).sqrt()
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.randn(m, 64, device="cuda", dtype=torch.bfloat16)
@@ -4855,11 +4800,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return acc.relu(), reduced + 1.0
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.randn(m, 64, device="cuda", dtype=torch.bfloat16)
@@ -4885,11 +4827,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return acc.relu(), x.sum(1) + x.amax(1)
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.randn(m, 64, device="cuda", dtype=torch.bfloat16)
@@ -4918,11 +4857,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return acc, mx_e8m0_scale(grouped.amax(-1), rounding=rounding)
 
         def fn(lhs, rhs):
-            return flex_gemm(
-                torch.mm,
-                (lhs, rhs),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                lhs, rhs, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         (actual, scale), (code,) = run_and_get_code(
@@ -4955,11 +4891,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return acc, nvfp4_e4m3_scale(grouped.amax(-1), max_value=max_value)
 
         def fn(lhs, rhs):
-            return flex_gemm(
-                torch.mm,
-                (lhs, rhs),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                lhs, rhs, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         (actual, scale), (code,) = run_and_get_code(
@@ -4985,11 +4918,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return acc.relu(), maximum.squeeze(-1)
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
@@ -5020,11 +4950,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return first + second + third
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.ones(m, k, device="cuda", dtype=torch.bfloat16)
@@ -5064,11 +4991,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
                     pack=2,
                 )
 
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.zeros(m, k, device="cuda", dtype=torch.bfloat16)
@@ -5117,11 +5041,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
                     pack=2,
                 )
 
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.zeros(m, k, device="cuda", dtype=torch.bfloat16)
@@ -5163,11 +5084,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
                     pack=pack,
                 )
 
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.zeros(64, 64, device="cuda", dtype=torch.bfloat16)
@@ -5187,11 +5105,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return acc.relu(), mx_e8m0_scale(x.abs().amax(-1))
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.ones(m, k, device="cuda", dtype=torch.bfloat16)
@@ -5242,11 +5157,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
 
         def compile_epilogue(epilogue_fn):
             def fn(a, b):
-                return flex_gemm(
-                    torch.mm,
-                    (a, b),
-                    epilogue_fn,
-                    kernel_options={"backend": "QUACK"},
+                return F.flex_mm(
+                    a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
                 )
 
             return torch.compile(fn, backend="inductor", fullgraph=True)
@@ -5277,11 +5189,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return acc, mx_e8m0_scale(x.abs().amax(-1)).float() * 2
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.ones(m, k, device="cuda", dtype=torch.bfloat16)
@@ -5305,11 +5214,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return acc, nvfp4_e4m3_scale(x.abs().amax(-1)).float() * 2
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.ones(m, k, device="cuda", dtype=torch.bfloat16)
@@ -5334,11 +5240,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             )
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.ones(m, k, device="cuda", dtype=torch.bfloat16)
@@ -5365,11 +5268,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return (x * scale.float().reciprocal()).view(m, n)
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.zeros(m, 64, device="cuda", dtype=torch.bfloat16)
@@ -5398,11 +5298,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             )
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.zeros(m, k, device="cuda", dtype=torch.bfloat16)
@@ -5426,11 +5323,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return acc, getattr(x, reduction)(-1)
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.ones(m, k, device="cuda", dtype=torch.bfloat16)
@@ -5465,11 +5359,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
                     return x.clamp_max(1.0)
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.zeros(m, k, device="cuda", dtype=torch.bfloat16)
@@ -5504,11 +5395,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             )
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.ones(m, k, device="cuda", dtype=torch.bfloat16)
@@ -5550,11 +5438,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return acc.relu(), reduce_fn(x)
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.randn(m, 64, device="cuda", dtype=torch.bfloat16)
@@ -5580,10 +5465,10 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return acc.relu(), x.sum(1)
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=epilogue_fn,
                 kernel_options={"backend": "QUACK", "autotune": True},
             )
 
@@ -5607,10 +5492,10 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return acc.relu(), x.sum(1)
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b.mT),
-                epilogue_fn,
+            return F.flex_mm(
+                a,
+                b.mT,
+                epilogue_fn=epilogue_fn,
                 kernel_options={"backend": "QUACK", "autotune": True},
             )
 
@@ -5642,10 +5527,10 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return acc, reduced.mT.contiguous()
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=epilogue_fn,
                 kernel_options={"backend": "QUACK", "config": config},
             )
 
@@ -5669,11 +5554,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return acc.relu(), x.sum(1)
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.randn(m, 64, device="cuda", dtype=torch.bfloat16)
@@ -5697,11 +5579,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return acc.relu(), x.var(1, correction=0)
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.randn(m, 64, device="cuda", dtype=torch.bfloat16)
@@ -5722,11 +5601,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return acc.relu(), x.sum(-1)
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.randn(m, 64, device="cuda", dtype=torch.bfloat16)
@@ -5752,11 +5628,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return acc.relu(), x.sum(-1)
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.randn(m, 64, device="cuda", dtype=torch.bfloat16)
@@ -5790,11 +5663,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return acc.relu(), reduce_fn(x)
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.randn(m, 64, device="cuda", dtype=torch.bfloat16)
@@ -5821,10 +5691,10 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return acc.relu(), x.sum(-1)
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=epilogue_fn,
                 kernel_options={"backend": "QUACK", "autotune": True},
             )
 
@@ -5896,11 +5766,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return acc.relu(), aux_fn(x)
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.randn(m, 64, device="cuda", dtype=torch.bfloat16)
@@ -5934,11 +5801,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return (x * scale).view(m, n)
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.randn(m, 64, device="cuda", dtype=torch.bfloat16)
@@ -5975,11 +5839,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return (x * scale.reciprocal()).view(m, n)
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.rand(m, 64, device="cuda", dtype=torch.bfloat16)
@@ -6012,11 +5873,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return (x * scale.reciprocal()).view(m, n), scale.squeeze(1)
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.rand(m, 64, device="cuda", dtype=torch.bfloat16)
@@ -6059,11 +5917,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return (x / scale).view(m, n)
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.rand(m, 64, device="cuda", dtype=torch.bfloat16)
@@ -6100,11 +5955,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return acc.relu(), transformed
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.rand(m, 64, device="cuda", dtype=torch.bfloat16)
@@ -6139,11 +5991,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return acc.relu(), normalized
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.rand(m, 64, device="cuda", dtype=torch.bfloat16)
@@ -6178,11 +6027,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return acc.relu(), scaled.view(m, n)
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.rand(m, 64, device="cuda", dtype=torch.bfloat16)
@@ -6217,11 +6063,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return acc.relu(), centered
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.rand(m, 64, device="cuda", dtype=torch.bfloat16)
@@ -6284,11 +6127,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return acc.relu(), transformed
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.rand(m, 64, device="cuda", dtype=torch.bfloat16)
@@ -6320,11 +6160,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return (x / sum_scale + x / max_scale).view(m, n)
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.rand(m, 64, device="cuda", dtype=torch.bfloat16)
@@ -6353,11 +6190,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return (x * scale.reciprocal()).view(m, n)
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.rand(m, 64, device="cuda", dtype=torch.bfloat16)
@@ -6379,11 +6213,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
                 return (x * scale.reciprocal()).view(m, n)
 
             def fn(a, b):
-                return flex_gemm(
-                    torch.mm,
-                    (a, b),
-                    epilogue_fn,
-                    kernel_options={"backend": "QUACK"},
+                return F.flex_mm(
+                    a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
                 )
 
             return fn, epilogue_fn
@@ -6422,11 +6253,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
                 return (x * scale.reciprocal()).view(m, n)
 
             def fn(a, b):
-                return flex_gemm(
-                    torch.mm,
-                    (a, b),
-                    epilogue_fn,
-                    kernel_options={"backend": "QUACK"},
+                return F.flex_mm(
+                    a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
                 )
 
             return fn, epilogue_fn
@@ -6457,11 +6285,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return acc.relu(), aux
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.randn(m, 64, device="cuda", dtype=torch.bfloat16)
@@ -6497,11 +6322,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return acc.relu(), aux
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.rand(m, 64, device="cuda", dtype=torch.bfloat16)
@@ -6532,11 +6354,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return acc.relu(), aux
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.rand(m, 64, device="cuda", dtype=torch.bfloat16)
@@ -6569,11 +6388,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return actual, aux
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.rand(m, 64, device="cuda", dtype=torch.bfloat16)
@@ -6606,11 +6422,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return out, aux
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.rand(m, 64, device="cuda", dtype=torch.bfloat16)
@@ -6635,11 +6448,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return out, aux
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.rand(m, 64, device="cuda", dtype=torch.bfloat16)
@@ -6681,11 +6491,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return out, aux
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.rand(m, 64, device="cuda", dtype=torch.bfloat16)
@@ -6707,11 +6514,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return (x * scale.reciprocal()).view(m, n)
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.rand(m, 64, device="cuda", dtype=torch.bfloat16)
@@ -6733,11 +6537,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return (x * scale.reciprocal()).view(m, n)
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.rand(m, 64, device="cuda", dtype=torch.bfloat16)
@@ -6760,11 +6561,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return (scaled + y.sum(1, keepdim=True)).view(m, n)
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.rand(m, 64, device="cuda", dtype=torch.bfloat16)
@@ -6797,11 +6595,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return acc.relu(), normalized
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.rand(m, 64, device="cuda", dtype=torch.bfloat16)
@@ -6827,11 +6622,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return (x * x.sum(1, keepdim=True).reciprocal()).view(m, n)
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.rand(m, 64, device="cuda", dtype=torch.bfloat16)
@@ -6867,11 +6659,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return (x * scale.reciprocal()).view(m, n)
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.rand(m, k, device="cuda", dtype=torch.bfloat16)
@@ -6939,11 +6728,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return nvfp4_pack(acc.float().view(m, -1, 2))
 
         def fn(lhs, rhs):
-            return flex_gemm(
-                torch.mm,
-                (lhs, rhs),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                lhs, rhs, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         actual, (code,) = run_and_get_code(
@@ -6968,11 +6754,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return (x * scale.reciprocal()).view(m, n) * 0.5 + 1.0
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.rand(m, 64, device="cuda", dtype=torch.bfloat16)
@@ -7005,11 +6788,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return quant, scale.squeeze(1)
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.rand(m, 64, device="cuda", dtype=torch.bfloat16)
@@ -7053,11 +6833,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return (x * scale.reciprocal()).view(m, n)
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.rand(m, 64, device="cuda", dtype=torch.bfloat16)
@@ -7106,10 +6883,10 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
         )
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=epilogue_fn,
                 kernel_options={"backend": "QUACK", "config": config},
             )
 
@@ -7161,10 +6938,10 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
         )
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=epilogue_fn,
                 kernel_options={"backend": "QUACK", "config": config},
             )
 
@@ -7195,11 +6972,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return (x * scale.reciprocal()).view(m, n)
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.randn(m, 64, device="cuda", dtype=torch.bfloat16)
@@ -7234,11 +7008,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return (x * scale.reciprocal()).view(m, n), scale.squeeze(-1)
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.randn(m, 64, device="cuda", dtype=torch.bfloat16)
@@ -7285,10 +7056,10 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return (x * scale.reciprocal()).view(m, n)
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=epilogue_fn,
                 kernel_options={"backend": "QUACK", "autotune": True},
             )
 
@@ -7325,11 +7096,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return (x * scale.reciprocal()).view(m, n)
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.randn(m, 64, device="cuda", dtype=torch.bfloat16)
@@ -7361,10 +7129,10 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return (x * scale.reciprocal()).view(m, n)
 
         def fn(a, b, mask):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                lambda acc: epilogue_fn(acc, mask),
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=lambda acc: epilogue_fn(acc, mask),
                 kernel_options={"backend": "QUACK"},
             )
 
@@ -7391,11 +7159,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return (x * scale.reciprocal()).view(m, n)
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.rand(m, 64, device="cuda", dtype=torch.bfloat16)
@@ -7440,22 +7205,16 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
                     "cluster_n": 1,
                     "swap_ab": False,
                 }
-            h2, partial_mean_square = flex_gemm(
-                torch.mm,
-                (a, b1),
-                first_epilogue,
-                kernel_options=first_options,
+            h2, partial_mean_square = F.flex_mm(
+                a, b1, epilogue_fn=first_epilogue, kernel_options=first_options
             )
             rstd = (partial_mean_square.mean(-1, keepdim=True) + eps).rsqrt()
 
             def second_epilogue(acc):
                 return acc.float() * rstd
 
-            return flex_gemm(
-                torch.mm,
-                (h2, b2),
-                second_epilogue,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                h2, b2, epilogue_fn=second_epilogue, kernel_options={"backend": "QUACK"}
             )
 
         a = self.makeTensor(m, k)
@@ -7500,22 +7259,16 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
                 h2 = (acc.float() * gamma).to(torch.bfloat16)
                 return h2, x.square().mean(-1)
 
-            h2, partial_mean_square = flex_gemm(
-                torch.mm,
-                (a, b1),
-                first_epilogue,
-                kernel_options={"backend": "QUACK"},
+            h2, partial_mean_square = F.flex_mm(
+                a, b1, epilogue_fn=first_epilogue, kernel_options={"backend": "QUACK"}
             )
             rstd = (partial_mean_square.mean(-1, keepdim=True) + eps).rsqrt()
 
             def second_epilogue(acc):
                 return acc.float() * rstd
 
-            return flex_gemm(
-                torch.mm,
-                (h2, b2),
-                second_epilogue,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                h2, b2, epilogue_fn=second_epilogue, kernel_options={"backend": "QUACK"}
             )
 
         a = self.makeTensor(m, k)
@@ -7539,11 +7292,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return acc.relu(), acc.float().square() + 2.0
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.randn(128, 64, device="cuda", dtype=torch.bfloat16)
@@ -7576,11 +7326,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return acc.relu(), acc > 0
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.randn(128, 64, device="cuda", dtype=torch.bfloat16)
@@ -7697,10 +7444,10 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return (acc + 1).relu()
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=epilogue_fn,
                 kernel_options={"backend": "QUACK", "autotune": False},
             )
 
@@ -7742,10 +7489,10 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
         _, shape, epilogue_fn, kind = case
 
         def fn(a, b, w):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                lambda acc: epilogue_fn(acc, w),
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=lambda acc: epilogue_fn(acc, w),
                 kernel_options={"backend": "QUACK"},
             )
 
@@ -7800,10 +7547,10 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
 
         def fn(a, b, cap):
             tile = capture(cap)
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                lambda acc: acc.float() * tile,
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=lambda acc: acc.float() * tile,
                 kernel_options={"backend": "QUACK"},
             )
 
@@ -7824,19 +7571,19 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
         import re
 
         def inside(a, b, bias):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                lambda acc: torch.sigmoid(acc.float()) + bias[None, :],
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=lambda acc: torch.sigmoid(acc.float()) + bias[None, :],
                 kernel_options={"backend": "QUACK"},
             )
 
         def hoisted(a, b, bias):
             bias2 = bias[None, :]
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                lambda acc: torch.sigmoid(acc.float()) + bias2,
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=lambda acc: torch.sigmoid(acc.float()) + bias2,
                 kernel_options={"backend": "QUACK"},
             )
 
@@ -7869,10 +7616,12 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     @unittest.skipIf(not SM100OrLater, "SM100+ required")
     def test_mm_generated_code_reads_multiple_captured_tensor_epilogue_args(self):
         def fn(a, b, col_bias, row_scale, tile_bias):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                lambda acc: ((acc.float() + col_bias) * row_scale + tile_bias).relu(),
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=lambda acc: (
+                    (acc.float() + col_bias) * row_scale + tile_bias
+                ).relu(),
                 kernel_options={"backend": "QUACK"},
             )
 
@@ -7915,11 +7664,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
                 biased = (acc.float() + col_bias) * row_scale + tile_bias
                 return biased.relu(), acc.float() * row_scale + tile_bias
 
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         m, k, n = 128, 64, 128
@@ -7956,10 +7702,10 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return (acc + 1).relu()
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=epilogue_fn,
                 kernel_options={"backend": "QUACK", "autotune": True},
             )
 
@@ -7989,10 +7735,10 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return main, aux
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=epilogue_fn,
                 kernel_options={"backend": "QUACK", "autotune": True},
             )
 
@@ -8173,11 +7919,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return acc.relu()
 
         def fn(a, b):
-            return flex_gemm(
-                torch.bmm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_bmm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.randn(2, 128, 64, device="cuda", dtype=torch.bfloat16)
@@ -8203,11 +7946,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return acc.relu()
 
         def fn(a, b):
-            return flex_gemm(
-                torch.bmm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_bmm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = torch.randn(1, 128, 64, device="cuda", dtype=torch.bfloat16)
@@ -8233,10 +7973,10 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             return acc.relu()
 
         def fn(a, b):
-            return flex_gemm(
-                torch.bmm,
-                (a, b),
-                epilogue_fn,
+            return F.flex_bmm(
+                a,
+                b,
+                epilogue_fn=epilogue_fn,
                 kernel_options={"backend": "QUACK", "autotune": True},
             )
 
@@ -8404,11 +8144,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
         _, epilogue_fn, kernel_options, error = case
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options=kernel_options,
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options=kernel_options
             )
 
         a = torch.randn(128, 64, device="cuda", dtype=torch.bfloat16)
@@ -8434,10 +8171,10 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
         b = torch.randn(16, 12)
 
         with self.assertRaisesRegex(RuntimeError, "unsupported FlexGEMM backend"):
-            flex_gemm(
-                torch.mm,
-                (a, b),
-                lambda acc: acc.relu(),
+            F.flex_mm(
+                a,
+                b,
+                epilogue_fn=lambda acc: acc.relu(),
                 kernel_options={"backend": "CUTLASS"},
             )
 
@@ -8485,12 +8222,14 @@ class TestFlexGemmScaledMmDevice(FlexGemmTestCase):
             return shifted, shifted * 0.5
 
         def fn(a_data, b_data, a_scale, b_scale, row):
-            return flex_gemm(
-                F.scaled_mm,
-                (a_data, b_data, a_scale, b_scale),
-                lambda acc: epilogue_fn(acc, row),
-                gemm_kwargs=gemm_kwargs,
+            return F.flex_scaled_mm(
+                a_data,
+                b_data,
+                scale_a=a_scale,
+                scale_b=b_scale,
+                epilogue_fn=lambda acc: epilogue_fn(acc, row),
                 kernel_options={"backend": "QUACK", "autotune": autotune},
+                **gemm_kwargs,
             )
 
         row = torch.randn(1, n, device=device, dtype=torch.bfloat16)
@@ -8498,8 +8237,10 @@ class TestFlexGemmScaledMmDevice(FlexGemmTestCase):
         tune_context = (
             self.limitEpiModAutotune() if autotune else contextlib.nullcontext()
         )
-        compiled = torch.compile(fn, backend="inductor", fullgraph=True)
         inputs = (a, b, scale_a, scale_b, row)
+        if not autotune:
+            self.assertEqual(fn(*inputs), expected)
+        compiled = torch.compile(fn, backend="inductor", fullgraph=True)
         with tune_context:
             actual, (code,) = run_and_get_code(compiled, *inputs)
             warm = compiled(*inputs)
@@ -8535,12 +8276,14 @@ class TestFlexGemmScaledMmDevice(FlexGemmTestCase):
         def fn(a_data, b_data, a_scale, b_scale, g, other_g=None):
             # Share one FX node, not just two aliased arguments at the call site.
             b_global = g if shared_global_scale else other_g
-            return flex_gemm(
-                F.scaled_mm,
-                (a_data, b_data, [a_scale, g], [b_scale, b_global]),
-                epilogue_fn,
-                gemm_kwargs=gemm_kwargs,
+            return F.flex_scaled_mm(
+                a_data,
+                b_data,
+                scale_a=[a_scale, g],
+                scale_b=[b_scale, b_global],
+                epilogue_fn=epilogue_fn,
                 kernel_options={"backend": "QUACK", "autotune": autotune},
+                **gemm_kwargs,
             )
 
         expected = epilogue_fn(base)
@@ -8598,12 +8341,14 @@ class TestFlexGemmScaledMmDevice(FlexGemmTestCase):
             return (pairs[..., 0] - pairs[..., 1]).to(acc.dtype)
 
         def fn(a_data, b_data, a_scale, b_scale):
-            return flex_gemm(
-                F.scaled_mm,
-                (a_data, b_data, a_scale, b_scale),
-                epilogue_fn,
-                gemm_kwargs=gemm_kwargs,
+            return F.flex_scaled_mm(
+                a_data,
+                b_data,
+                scale_a=a_scale,
+                scale_b=b_scale,
+                epilogue_fn=epilogue_fn,
                 kernel_options={"backend": "QUACK", "config": config},
+                **gemm_kwargs,
             )
 
         actual, (code,) = run_and_get_code(
@@ -8640,12 +8385,14 @@ class TestFlexGemmScaledMmDevice(FlexGemmTestCase):
             return halves[:, 0, :] + halves[:, 1, :]
 
         def fn(a, b, scale_a, scale_b):
-            return flex_gemm(
-                F.scaled_mm,
-                (a, b, scale_a, scale_b),
-                epilogue_fn,
-                gemm_kwargs=gemm_kwargs,
+            return F.flex_scaled_mm(
+                a,
+                b,
+                scale_a=scale_a,
+                scale_b=scale_b,
+                epilogue_fn=epilogue_fn,
                 kernel_options={"backend": "QUACK"},
+                **gemm_kwargs,
             )
 
         with self.assertRaisesRegex(
@@ -8682,12 +8429,14 @@ class TestFlexGemmScaledMmDevice(FlexGemmTestCase):
         }
 
         def fn(a, b, scale_a, scale_b):
-            return flex_gemm(
-                F.scaled_mm,
-                (a, b, scale_a, scale_b),
-                lambda acc: acc,
-                gemm_kwargs=options,
+            return F.flex_scaled_mm(
+                a,
+                b,
+                scale_a=scale_a,
+                scale_b=scale_b,
+                epilogue_fn=lambda acc: acc,
                 kernel_options={"backend": "QUACK"},
+                **options,
             )
 
         expected = F.scaled_mm(a, b, scale_a, scale_b=scale_b, **options)
@@ -8717,12 +8466,14 @@ class TestFlexGemmScaledMmDevice(FlexGemmTestCase):
             return quantized, to_blocked(scale.squeeze(-1))
 
         def fn(a_data, b_data, a_scale, b_scale):
-            return flex_gemm(
-                F.scaled_mm,
-                (a_data, b_data, a_scale, b_scale),
-                epilogue_fn,
-                gemm_kwargs=gemm_kwargs,
+            return F.flex_scaled_mm(
+                a_data,
+                b_data,
+                scale_a=a_scale,
+                scale_b=b_scale,
+                epilogue_fn=epilogue_fn,
                 kernel_options={"backend": "QUACK", "config": config},
+                **gemm_kwargs,
             )
 
         expected, expected_scale = epilogue_fn(base)
@@ -8773,12 +8524,14 @@ class TestFlexGemmScaledMmDevice(FlexGemmTestCase):
             return (acc + 0.25).relu()
 
         def fn(a_data, a_scale):
-            return flex_gemm(
-                F.scaled_mm,
-                (a_data, b, a_scale, scale_b),
-                epilogue_fn,
-                gemm_kwargs=gemm_kwargs,
+            return F.flex_scaled_mm(
+                a_data,
+                b,
+                scale_a=a_scale,
+                scale_b=scale_b,
+                epilogue_fn=epilogue_fn,
                 kernel_options={"backend": "QUACK"},
+                **gemm_kwargs,
             )
 
         compiled = torch.compile(fn, backend="inductor", fullgraph=True)
@@ -8853,10 +8606,10 @@ class TestFlexGemmScaledMmDevice(FlexGemmTestCase):
         config = self.blockScaledConfig()
 
         def fn(a, b, weight, weight_scale):
-            activation, activation_scale = flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
+            activation, activation_scale = F.flex_mm(
+                a,
+                b,
+                epilogue_fn=epilogue_fn,
                 kernel_options={"backend": "QUACK", "config": config},
             )
             return scaled_mm(activation, weight, activation_scale, weight_scale)
@@ -8952,10 +8705,10 @@ class TestFlexGemmTransposedOutputDevice(FlexGemmTestCase):
             )
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=epilogue_fn,
                 kernel_options={"backend": "QUACK", "autotune": True},
             )
 
@@ -9039,10 +8792,10 @@ class TestFlexGemmTransposedOutputDevice(FlexGemmTestCase):
             return acc.relu(), transposed.contiguous()
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=epilogue_fn,
                 kernel_options={"backend": "QUACK", "config": config},
             )
 
@@ -9095,10 +8848,10 @@ class TestFlexGemmFastMathDevice(FlexGemmTestCase):
             return value / divisor
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=epilogue_fn,
                 kernel_options={"backend": "QUACK", "fast_math": fast_math},
             )
 
@@ -9122,10 +8875,10 @@ class TestFlexGemmFastMathDevice(FlexGemmTestCase):
 
         def compile_with_fast_math(a, b, fast_math):
             def fn(a, b):
-                return flex_gemm(
-                    torch.mm,
-                    (a, b),
-                    epilogue_fn,
+                return F.flex_mm(
+                    a,
+                    b,
+                    epilogue_fn=epilogue_fn,
                     kernel_options={"backend": "QUACK", "fast_math": fast_math},
                 )
 
@@ -9155,10 +8908,10 @@ class TestFlexGemmFastMathDevice(FlexGemmTestCase):
 
         def compile_with_fast_math(a, b, fast_math):
             def fn(a, b):
-                return flex_gemm(
-                    torch.mm,
-                    (a, b),
-                    epilogue_fn,
+                return F.flex_mm(
+                    a,
+                    b,
+                    epilogue_fn=epilogue_fn,
                     kernel_options={"backend": "QUACK", "fast_math": fast_math},
                 )
 
@@ -9189,10 +8942,10 @@ class TestFlexGemmFastMathDevice(FlexGemmTestCase):
 
         def compile_with_fast_math(a, b, fast_math):
             def fn(a, b):
-                return flex_gemm(
-                    torch.mm,
-                    (a, b),
-                    epilogue_fn,
+                return F.flex_mm(
+                    a,
+                    b,
+                    epilogue_fn=epilogue_fn,
                     kernel_options={"backend": "QUACK", "fast_math": fast_math},
                 )
 
@@ -9223,10 +8976,10 @@ class TestFlexGemmFastMathDevice(FlexGemmTestCase):
 
         def compile_with_fast_math(a, b, fast_math):
             def fn(a, b):
-                return flex_gemm(
-                    torch.mm,
-                    (a, b),
-                    epilogue_fn,
+                return F.flex_mm(
+                    a,
+                    b,
+                    epilogue_fn=epilogue_fn,
                     kernel_options={"backend": "QUACK", "fast_math": fast_math},
                 )
 
@@ -9258,10 +9011,10 @@ class TestFlexGemmFastMathDevice(FlexGemmTestCase):
             return torch.nn.functional.gelu(acc, approximate="tanh")
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=epilogue_fn,
                 kernel_options={"backend": "QUACK", "fast_math": True},
             )
 
@@ -9328,11 +9081,11 @@ class TestFlexGemmGroupedMmDevice(FlexGemmTestCase):
         x, w_t, offs = self.makeGroupedMm(seqlens, device, total_m=total_m)
 
         def fn(x, w_t, offs):
-            return flex_gemm(
-                F.grouped_mm,
-                (x, w_t),
-                F.silu,
-                gemm_kwargs={"offs": offs},
+            return F.flex_grouped_mm(
+                x,
+                w_t,
+                offs=offs,
+                epilogue_fn=F.silu,
                 kernel_options={"backend": "QUACK"},
             )
 
@@ -9351,11 +9104,11 @@ class TestFlexGemmGroupedMmDevice(FlexGemmTestCase):
             return (F.silu(gate) * up).to(acc.dtype), acc
 
         def fn(x, w_t, offs):
-            return flex_gemm(
-                F.grouped_mm,
-                (x, w_t),
-                epilogue_fn,
-                gemm_kwargs={"offs": offs},
+            return F.flex_grouped_mm(
+                x,
+                w_t,
+                offs=offs,
+                epilogue_fn=epilogue_fn,
                 kernel_options={"backend": "QUACK"},
             )
 
@@ -9396,11 +9149,11 @@ class TestFlexGemmGroupedMmDevice(FlexGemmTestCase):
             return (acc * gate + up).to(acc.dtype)
 
         def fn(x, w_t, offs):
-            return flex_gemm(
-                F.grouped_mm,
-                (x, w_t),
-                epilogue_fn,
-                gemm_kwargs={"offs": offs},
+            return F.flex_grouped_mm(
+                x,
+                w_t,
+                offs=offs,
+                epilogue_fn=epilogue_fn,
                 kernel_options={"backend": "QUACK"},
             )
 
@@ -9450,11 +9203,11 @@ class TestFlexGemmGroupedMmDevice(FlexGemmTestCase):
             return dh.to(acc.dtype), (acc.float() * act).view(rows, -1, 32).sum(-1)
 
         def fn(x, w_t, offs):
-            return flex_gemm(
-                F.grouped_mm,
-                (x, w_t),
-                epilogue_fn,
-                gemm_kwargs={"offs": offs},
+            return F.flex_grouped_mm(
+                x,
+                w_t,
+                offs=offs,
+                epilogue_fn=epilogue_fn,
                 kernel_options={"backend": "QUACK"},
             )
 
@@ -9494,11 +9247,11 @@ class TestFlexGemmGroupedMmDevice(FlexGemmTestCase):
             return (F.gelu(shifted) * gain).to(acc.dtype), shifted
 
         def fn(x, w_t, offs):
-            return flex_gemm(
-                F.grouped_mm,
-                (x, w_t),
-                epilogue_fn,
-                gemm_kwargs={"offs": offs},
+            return F.flex_grouped_mm(
+                x,
+                w_t,
+                offs=offs,
+                epilogue_fn=epilogue_fn,
                 kernel_options={
                     "backend": "QUACK",
                     "autotune": capture_dtype is torch.float16,
@@ -9554,11 +9307,11 @@ class TestFlexGemmGroupedMmDevice(FlexGemmTestCase):
             return d_gate.bfloat16(), (acc * g * sig).bfloat16()
 
         def fn(x, w_t, offs):
-            return flex_gemm(
-                F.grouped_mm,
-                (x, w_t),
-                epilogue_fn,
-                gemm_kwargs={"offs": offs},
+            return F.flex_grouped_mm(
+                x,
+                w_t,
+                offs=offs,
+                epilogue_fn=epilogue_fn,
                 kernel_options={"backend": "QUACK"},
             )
 
@@ -9573,11 +9326,11 @@ class TestFlexGemmGroupedMmDevice(FlexGemmTestCase):
         x, w_t, offs = self.makeGroupedMm((200, 0, 130, 182), device)
 
         def fn(x, w_t, offs):
-            return flex_gemm(
-                F.grouped_mm,
-                (x, w_t),
-                lambda acc: acc.relu(),
-                gemm_kwargs={"offs": offs},
+            return F.flex_grouped_mm(
+                x,
+                w_t,
+                offs=offs,
+                epilogue_fn=lambda acc: acc.relu(),
                 kernel_options={"backend": "QUACK", "autotune": True},
             )
 
@@ -9659,11 +9412,11 @@ class TestFlexGemmGroupedMmDevice(FlexGemmTestCase):
                 return (F.silu(gate) * up).to(acc.dtype)
 
         def fn(x, w_t, offs):
-            return flex_gemm(
-                F.grouped_mm,
-                (x, w_t),
-                epilogue_fn,
-                gemm_kwargs={"offs": offs},
+            return F.flex_grouped_mm(
+                x,
+                w_t,
+                offs=offs,
+                epilogue_fn=epilogue_fn,
                 kernel_options={"backend": "QUACK", "autotune": autotune},
             )
 
@@ -9712,11 +9465,11 @@ class TestFlexGemmGroupedMmDevice(FlexGemmTestCase):
             return acc.relu(), getattr(grouped, reduction)(-1)
 
         def fn(x, w_t, offs):
-            return flex_gemm(
-                F.grouped_mm,
-                (x, w_t),
-                epilogue_fn,
-                gemm_kwargs={"offs": offs},
+            return F.flex_grouped_mm(
+                x,
+                w_t,
+                offs=offs,
+                epilogue_fn=epilogue_fn,
                 kernel_options={"backend": "QUACK"},
             )
 
@@ -9764,6 +9517,7 @@ class TestFlexGemmInterleavedDevice(FlexGemmTestCase):
 
         return run_and_get_code(torch.compile(fn, fullgraph=True), *args)
 
+    @xfailIfSM120OrLater
     @parametrize(
         "case",
         (
@@ -9807,6 +9561,7 @@ class TestFlexGemmInterleavedDevice(FlexGemmTestCase):
         self.assertMatchesLowPrecisionEager(actual, eager, expected, self.K)
         self.assertWorstElementMatchesLowPrecisionEager(actual, eager, expected, self.K)
 
+    @xfailIfSM120OrLater
     @parametrize(
         "case",
         (
@@ -9866,10 +9621,10 @@ class TestFlexGemmInterleavedDevice(FlexGemmTestCase):
 
         @torch.compile(fullgraph=True, dynamic=True)
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=epilogue_fn,
                 kernel_options={"backend": "QUACK", "config": {"swap_ab": swap_ab}},
             )
 
@@ -9911,26 +9666,27 @@ class TestFlexGemmInterleavedDevice(FlexGemmTestCase):
                         result, low_precision, high_precision, self.K
                     )
 
-    def test_mm_chunked_accumulator_aux_alignment(self, device):
+    @parametrize("n", [264, subtest(272, decorators=[xfailIfSM120OrLater])])
+    def test_mm_chunked_accumulator_aux_alignment(self, device, n):
         a = self.makeTensor(self.M, self.K, device=device)
+        b = self.makeTensor(n, self.K, device=device).t()
 
         def epilogue_fn(acc):
             gate, up = acc.float().chunk(2, dim=-1)
             return (F.silu(gate) * up).to(acc.dtype), acc
 
-        for n in (264, 272):
-            b = self.makeTensor(n, self.K, device=device).t()
-            if n == 264:
-                with self.assertRaisesRegex(
-                    InductorError, "auxiliary requires 16-byte aligned halves"
-                ):
-                    self.compileMm(epilogue_fn, a, b)
-                continue
-            actual, _ = self.compileMm(epilogue_fn, a, b)
-            self.assertMatchesEpilogue(
-                actual, epilogue_fn(a @ b), epilogue_fn(a.double() @ b.double()), self.K
-            )
+        if n == 264:
+            with self.assertRaisesRegex(
+                InductorError, "auxiliary requires 16-byte aligned halves"
+            ):
+                self.compileMm(epilogue_fn, a, b)
+            return
+        actual, _ = self.compileMm(epilogue_fn, a, b)
+        self.assertMatchesEpilogue(
+            actual, epilogue_fn(a @ b), epilogue_fn(a.double() @ b.double()), self.K
+        )
 
+    @xfailIfSM120OrLater
     def test_mm_interleaved_capture_negative_select_index(self, device):
         a = self.makeTensor(self.M, self.K, device=device)
         b = self.makeTensor(self.K, self.N, device=device)
@@ -9959,6 +9715,7 @@ class TestFlexGemmInterleavedDevice(FlexGemmTestCase):
         with self.assertRaisesRegex(InductorError, "main output shape"):
             self.compileMm(epilogue_fn, a, b)
 
+    @xfailIfSM120OrLater
     def test_mm_interleaved_output_composes_with_local_reduce(self, device):
         # The grouped partials read the GEMM-shaped lanes before they are packed.
         a = self.makeTensor(self.M, self.K, device=device)
@@ -9989,6 +9746,7 @@ class TestFlexGemmInterleavedDevice(FlexGemmTestCase):
                 result, low_precision, high_precision, self.K
             )
 
+    @xfailIfSM120OrLater
     @parametrize(
         "config",
         (
@@ -10113,11 +9871,11 @@ class TestFlexGemmGroupedWgradDevice(FlexGemmTestCase):
             return acc * 0.5 + 0.125 if scalar_epilogue else acc
 
         def fn(a, b, offs):
-            return flex_gemm(
-                F.grouped_mm,
-                (a, b),
-                epilogue_fn,
-                gemm_kwargs={"offs": offs},
+            return F.flex_grouped_mm(
+                a,
+                b,
+                offs=offs,
+                epilogue_fn=epilogue_fn,
                 kernel_options={"backend": "QUACK", "autotune": autotune},
             )
 
@@ -10194,11 +9952,11 @@ class TestFlexGemmGroupedWgradDevice(FlexGemmTestCase):
             return acc * captured
 
         def fn(a, b, offs, capture):
-            return flex_gemm(
-                F.grouped_mm,
-                (a, b),
-                lambda acc: epilogue(acc, capture),
-                gemm_kwargs={"offs": offs},
+            return F.flex_grouped_mm(
+                a,
+                b,
+                offs=offs,
+                epilogue_fn=lambda acc: epilogue(acc, capture),
                 kernel_options={"backend": "QUACK"},
             )
 
@@ -10247,11 +10005,11 @@ class TestFlexGemmGroupedWgradDevice(FlexGemmTestCase):
         offs = torch.tensor([37, 128], device=device, dtype=torch.int32)
 
         def fn(x, b, offs):
-            return flex_gemm(
-                F.grouped_mm,
-                (x.mT * 0.5, b * 2),
-                lambda acc: acc,
-                gemm_kwargs={"offs": offs},
+            return F.flex_grouped_mm(
+                x.mT * 0.5,
+                b * 2,
+                offs=offs,
+                epilogue_fn=lambda acc: acc,
                 kernel_options={"backend": "QUACK"},
             )
 
@@ -10264,11 +10022,11 @@ class TestFlexGemmGroupedWgradDevice(FlexGemmTestCase):
         scale = torch.tensor(0.5, device=device)
 
         def fn(a, b, offs):
-            return flex_gemm(
-                F.grouped_mm,
-                (a, b),
-                lambda acc: (acc, acc * scale),
-                gemm_kwargs={"offs": offs},
+            return F.flex_grouped_mm(
+                a,
+                b,
+                offs=offs,
+                epilogue_fn=lambda acc: (acc, acc * scale),
                 kernel_options={"backend": "QUACK"},
             )
 
@@ -10304,11 +10062,11 @@ class TestFlexGemmGroupedWgradDevice(FlexGemmTestCase):
             return acc * 0.5 + 0.125 if scalar_epilogue else acc
 
         def fn(a, b, offs):
-            return flex_gemm(
-                F.grouped_mm,
-                (a, b),
-                epilogue_fn,
-                gemm_kwargs={"offs": offs},
+            return F.flex_grouped_mm(
+                a,
+                b,
+                offs=offs,
+                epilogue_fn=epilogue_fn,
                 kernel_options={"backend": "QUACK"},
             )
 
@@ -10330,11 +10088,11 @@ class TestFlexGemmGroupedWgradDevice(FlexGemmTestCase):
         offs = torch.zeros(experts, device=device, dtype=torch.int32)
 
         def fn(a, b, offs):
-            return flex_gemm(
-                F.grouped_mm,
-                (a, b),
-                lambda acc: acc * 0.5 + 0.125,
-                gemm_kwargs={"offs": offs},
+            return F.flex_grouped_mm(
+                a,
+                b,
+                offs=offs,
+                epilogue_fn=lambda acc: acc * 0.5 + 0.125,
                 kernel_options={"backend": "QUACK"},
             )
 
@@ -10349,11 +10107,11 @@ class TestFlexGemmGroupedWgradDevice(FlexGemmTestCase):
         offs = torch.tensor([37, 128], device=device, dtype=torch.int32)
 
         def fn(a, b, offs):
-            return flex_gemm(
-                F.grouped_mm,
-                (a, b),
-                lambda acc: acc,
-                gemm_kwargs={"offs": offs},
+            return F.flex_grouped_mm(
+                a,
+                b,
+                offs=offs,
+                epilogue_fn=lambda acc: acc,
                 kernel_options={"backend": "QUACK", "config": {"swap_ab": True}},
             )
 
@@ -10377,8 +10135,8 @@ class TestFlexGemmExplicitConfigDevice(FlexGemmTestCase):
             return torch.nn.functional.silu(gate) * up
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm, (a, b), epilogue, kernel_options={"backend": "QUACK"}
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue, kernel_options={"backend": "QUACK"}
             )
 
         counter = CompileCounterWithBackend("inductor")
@@ -10415,8 +10173,8 @@ class TestFlexGemmExplicitConfigDevice(FlexGemmTestCase):
             b = b.t().contiguous().t()
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm, (a, b), lambda acc: acc, kernel_options={"backend": "QUACK"}
+            return F.flex_mm(
+                a, b, epilogue_fn=lambda acc: acc, kernel_options={"backend": "QUACK"}
             )
 
         with self.assertRaisesRegex(
@@ -10435,10 +10193,10 @@ class TestFlexGemmExplicitConfigDevice(FlexGemmTestCase):
 
         def fn(a, b, bias):
             value = bias[None, :] if kind == "row" else bias[:, None]
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                lambda acc: acc.float() + value,
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=lambda acc: acc.float() + value,
                 kernel_options={"backend": "QUACK"},
             )
 
@@ -10457,10 +10215,10 @@ class TestFlexGemmExplicitConfigDevice(FlexGemmTestCase):
         bias = self.makeTensor(64, device=device, dtype=torch.float64)
 
         def fn(a, b, bias):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                lambda acc: acc.float() + bias.float(),
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=lambda acc: acc.float() + bias.float(),
                 kernel_options={"backend": "QUACK"},
             )
 
@@ -10493,10 +10251,10 @@ class TestFlexGemmExplicitConfigDevice(FlexGemmTestCase):
             a = a.t().contiguous().t()
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                lambda acc: acc,
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=lambda acc: acc,
                 kernel_options={"backend": "QUACK", "config": config},
             )
 
@@ -10523,10 +10281,10 @@ class TestFlexGemmExplicitConfigDevice(FlexGemmTestCase):
         config_key = self.quackConfigKey(config)
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=epilogue_fn,
                 kernel_options={"backend": "QUACK", "config": dict(config_key)},
             )
 
@@ -10558,10 +10316,10 @@ class TestFlexGemmExplicitConfigDevice(FlexGemmTestCase):
         }
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=epilogue_fn,
                 kernel_options={
                     "backend": "QUACK",
                     "config": pinned,
@@ -10596,10 +10354,10 @@ class TestFlexGemmExplicitConfigDevice(FlexGemmTestCase):
         from torch._inductor.kernel.flex_gemm.debug import flex_gemm_log
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                torch.relu,
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=torch.relu,
                 kernel_options={"backend": "QUACK", "autotune": autotune},
             )
 
@@ -10668,10 +10426,10 @@ class TestFlexGemmExplicitConfigDevice(FlexGemmTestCase):
             return F.silu(acc.float()).to(acc.dtype)
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue,
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=epilogue,
                 kernel_options={"backend": "QUACK", "autotune": True},
             )
 
@@ -10736,10 +10494,10 @@ class TestFlexGemmExplicitConfigDevice(FlexGemmTestCase):
 
         def run(swap_ab):
             def fn(a, b, col_bias, row_scale, tile_bias, scalar):
-                return flex_gemm(
-                    torch.mm,
-                    (a, b),
-                    epilogue_fn,
+                return F.flex_mm(
+                    a,
+                    b,
+                    epilogue_fn=epilogue_fn,
                     kernel_options={
                         "backend": "QUACK",
                         "config": {"swap_ab": swap_ab},
@@ -10802,10 +10560,10 @@ class TestFlexGemmExplicitConfigDevice(FlexGemmTestCase):
         )
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=epilogue_fn,
                 kernel_options={"backend": "QUACK", "config": config},
             )
 
@@ -10850,10 +10608,10 @@ class TestFlexGemmExplicitConfigDevice(FlexGemmTestCase):
         )
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=epilogue_fn,
                 kernel_options={"backend": "QUACK", "config": config},
             )
 
@@ -10891,10 +10649,10 @@ class TestFlexGemmExplicitConfigDevice(FlexGemmTestCase):
             return (main,) if lane == 0 else (main, mean.squeeze(-1) * 1.75 + 0.25)
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                lambda acc: epilogue(acc.float()),
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=lambda acc: epilogue(acc.float()),
                 kernel_options={"backend": "QUACK"},
             )
 
@@ -10952,10 +10710,10 @@ class TestFlexGemmExplicitConfigDevice(FlexGemmTestCase):
             return (grouped * partial).reshape(m, hidden), partial.squeeze(-1)
 
         def fn(a, b, scalar):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                lambda acc: epilogue(acc.float(), scalar),
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=lambda acc: epilogue(acc.float(), scalar),
                 kernel_options={"backend": "QUACK"},
             )
 
@@ -11008,10 +10766,10 @@ class TestFlexGemmExplicitConfigDevice(FlexGemmTestCase):
             return (grouped * grouped.sum(-1, keepdim=True)).reshape(m, hidden)
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue,
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=epilogue,
                 kernel_options={"backend": "QUACK", "config": {"tile_n": tile_n}},
             )
 
@@ -11060,10 +10818,10 @@ class TestFlexGemmExplicitConfigDevice(FlexGemmTestCase):
             options["config"] = {"tile_n": 128}
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                lambda acc: epilogue(acc.float()),
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=lambda acc: epilogue(acc.float()),
                 kernel_options=options,
             )
 
@@ -11124,10 +10882,10 @@ class TestFlexGemmExplicitConfigDevice(FlexGemmTestCase):
         config = {"tile_m": 128, "tile_n": 256, "cluster_m": 1, "cluster_n": 1}
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=epilogue_fn,
                 kernel_options={"backend": "QUACK", "config": config},
             )
 
@@ -11204,10 +10962,10 @@ class TestFlexGemmExplicitConfigDevice(FlexGemmTestCase):
             )
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=epilogue_fn,
                 kernel_options={"backend": "QUACK", "config": config},
             )
 
@@ -11242,10 +11000,10 @@ class TestFlexGemmExplicitConfigDevice(FlexGemmTestCase):
         )
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=epilogue_fn,
                 kernel_options={"backend": "QUACK", "config": config},
             )
 
@@ -11294,10 +11052,10 @@ class TestFlexGemmExplicitConfigDevice(FlexGemmTestCase):
         )
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=epilogue_fn,
                 kernel_options={"backend": "QUACK", "config": config},
             )
 
@@ -11328,10 +11086,10 @@ class TestFlexGemmExplicitConfigDevice(FlexGemmTestCase):
             return acc, to_blocked(grouped.amax(-1))
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=epilogue_fn,
                 kernel_options={"backend": "QUACK", "autotune": True},
             )
 
@@ -11375,10 +11133,10 @@ class TestFlexGemmExplicitConfigDevice(FlexGemmTestCase):
         )
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=epilogue_fn,
                 kernel_options={"backend": "QUACK", "config": config},
             )
 
@@ -11432,10 +11190,10 @@ class TestFlexGemmExplicitConfigDevice(FlexGemmTestCase):
                     device_capacity=torch.cuda.get_device_capability(device)[0],
                 )
             )
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=epilogue_fn,
                 kernel_options={"backend": "QUACK", "config": config},
             )
 
@@ -11466,11 +11224,8 @@ class TestFlexGemmExplicitConfigDevice(FlexGemmTestCase):
             return acc, to_blocked(grouped.amax(1))
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = self.makeTensor(m, 64, device=device)
@@ -11491,11 +11246,8 @@ class TestFlexGemmExplicitConfigDevice(FlexGemmTestCase):
             return acc, to_blocked(grouped.amax(-1)) + 1
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
-                kernel_options={"backend": "QUACK"},
+            return F.flex_mm(
+                a, b, epilogue_fn=epilogue_fn, kernel_options={"backend": "QUACK"}
             )
 
         a = self.makeTensor(m, 64, device=device)
@@ -11515,10 +11267,10 @@ class TestFlexGemmExplicitConfigDevice(FlexGemmTestCase):
             return acc.relu(), x.sum(-1)
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=epilogue_fn,
                 kernel_options={
                     "backend": "QUACK",
                     "config": {"swap_ab": True},
@@ -11570,10 +11322,10 @@ class TestFlexGemmExplicitConfigDevice(FlexGemmTestCase):
         )
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=epilogue_fn,
                 kernel_options={"backend": "QUACK", "config": config},
             )
 
@@ -11632,10 +11384,10 @@ class TestFlexGemmExplicitConfigDevice(FlexGemmTestCase):
         }[kind]
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=epilogue_fn,
                 kernel_options={
                     "backend": "QUACK",
                     "config": {"swap_ab": True},
@@ -11665,10 +11417,10 @@ class TestFlexGemmExplicitConfigDevice(FlexGemmTestCase):
             return (acc.float() + row) * col
 
         def fn(a, b, row, col):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                lambda acc: epilogue_fn(acc, row, col),
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=lambda acc: epilogue_fn(acc, row, col),
                 kernel_options={"backend": "QUACK", "autotune": True},
             )
 
@@ -11720,10 +11472,10 @@ class TestFlexGemmExplicitConfigDevice(FlexGemmTestCase):
         config = dict(config_key)
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=epilogue_fn,
                 kernel_options={"backend": "QUACK", "config": config},
             )
 
@@ -11749,10 +11501,10 @@ class TestFlexGemmExplicitConfigDevice(FlexGemmTestCase):
             return acc.relu(), partials
 
         def fn(a, b):
-            actual, partials = flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
+            actual, partials = F.flex_mm(
+                a,
+                b,
+                epilogue_fn=epilogue_fn,
                 kernel_options={"backend": "QUACK", "autotune": True},
             )
             return actual, partials.sum(-1)
@@ -11808,10 +11560,10 @@ class TestFlexGemmExplicitConfigDevice(FlexGemmTestCase):
         )
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=epilogue_fn,
                 kernel_options={"backend": "QUACK", "config": config},
             )
 
@@ -11868,10 +11620,10 @@ class TestFlexGemmExplicitConfigDevice(FlexGemmTestCase):
         config = dict(config_key)
 
         def fn(a, b):
-            return flex_gemm(
-                torch.mm,
-                (a, b),
-                epilogue_fn,
+            return F.flex_mm(
+                a,
+                b,
+                epilogue_fn=epilogue_fn,
                 kernel_options={"backend": "QUACK", "config": config},
             )
 
@@ -11889,6 +11641,373 @@ class TestFlexGemmExplicitConfigDevice(FlexGemmTestCase):
 instantiate_device_type_tests(
     TestFlexGemmExplicitConfigDevice, globals(), only_for="cuda"
 )
+
+
+class TestFlexGemmPublicAPI(TestCase):
+    def test_signature_and_option_validation(self):
+        a = torch.randn(4, 4)
+        b = torch.randn(4, 4)
+        offs = torch.tensor([4], dtype=torch.int32)
+        with self.assertRaisesRegex(TypeError, "positional argument"):
+            F.flex_mm(a, b, torch.relu)
+        with self.assertRaisesRegex(TypeError, "positional argument"):
+            F.flex_bmm(a.unsqueeze(0), b.unsqueeze(0), torch.relu)
+        with self.assertRaisesRegex(TypeError, "positional argument"):
+            F.flex_grouped_mm(a, b.unsqueeze(0), torch.relu, offs=offs)
+
+        with self.assertRaisesRegex(RuntimeError, "kernel_options must be a dict"):
+            F.flex_mm(a, b, epilogue_fn=torch.relu, kernel_options="QUACK")
+
+        sa = torch.zeros(16, 32, dtype=torch.float8_e4m3fn)
+        sb = torch.zeros(32, 16, dtype=torch.float8_e4m3fn)
+        scale = torch.ones(16, dtype=torch.float8_e8m0fnu)
+
+        # output_dtype is keyword-only so positional arg #9 cannot silently
+        # collide with F.scaled_mm's bias slot.
+        with self.assertRaisesRegex(TypeError, "positional argument"):
+            F.flex_scaled_mm(
+                sa,
+                sb,
+                scale,
+                F.ScalingType.BlockWise1x32,
+                scale,
+                F.ScalingType.BlockWise1x32,
+                F.SwizzleType.SWIZZLE_32_4_4,
+                F.SwizzleType.SWIZZLE_32_4_4,
+                None,
+                epilogue_fn=torch.relu,
+            )
+
+        with self.assertRaisesRegex(RuntimeError, "kernel_options must be a dict"):
+            F.flex_scaled_mm(
+                sa,
+                sb,
+                scale,
+                F.ScalingType.BlockWise1x32,
+                scale,
+                F.ScalingType.BlockWise1x32,
+                F.SwizzleType.SWIZZLE_32_4_4,
+                F.SwizzleType.SWIZZLE_32_4_4,
+                epilogue_fn=torch.relu,
+                kernel_options="QUACK",
+            )
+
+        # Explicit non-QUACK is rejected and caller dicts are never mutated.
+        opts = {"backend": "TRITON"}
+        with self.assertRaisesRegex(NotImplementedError, "requires backend='QUACK'"):
+            F.flex_scaled_mm(
+                sa,
+                sb,
+                scale,
+                F.ScalingType.BlockWise1x32,
+                scale,
+                F.ScalingType.BlockWise1x32,
+                F.SwizzleType.SWIZZLE_32_4_4,
+                F.SwizzleType.SWIZZLE_32_4_4,
+                epilogue_fn=torch.relu,
+                kernel_options=opts,
+            )
+        self.assertEqual(opts, {"backend": "TRITON"})
+
+        empty_opts = {}
+        with self.assertRaisesRegex(NotImplementedError, "BlockWise1x32 MXFP8"):
+            F.flex_scaled_mm(
+                sa,
+                sb,
+                scale,
+                F.ScalingType.TensorWise,
+                scale,
+                F.ScalingType.TensorWise,
+                epilogue_fn=torch.relu,
+                kernel_options=empty_opts,
+            )
+        self.assertEqual(empty_opts, {})
+
+    def test_default_backend_selection(self):
+        flex_gemm_hop_mod = importlib.import_module("torch._higher_order_ops.flex_gemm")
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        # Public wrappers default backend to AUTO without querying CUDA
+        # capability in eager mode or mutating caller dicts.
+        with FakeTensorMode():
+            a = torch.empty(8, 16, device="cuda", dtype=torch.bfloat16)
+            b = torch.empty(16, 12, device="cuda", dtype=torch.bfloat16)
+            caller_opts = {"config": {"tile_m": 128}}
+            with (
+                mock.patch.object(
+                    torch.cuda,
+                    "get_device_capability",
+                    side_effect=AssertionError("unexpected eager capability query"),
+                ),
+                mock.patch.object(
+                    torch._higher_order_ops,
+                    "flex_gemm",
+                    wraps=torch._higher_order_ops.flex_gemm,
+                ) as spy,
+            ):
+                out = F.flex_mm(
+                    a, b, epilogue_fn=torch.relu, kernel_options=caller_opts
+                )
+                self.assertEqual(out.shape, (8, 12))
+                self.assertEqual(caller_opts, {"config": {"tile_m": 128}})
+                self.assertEqual(
+                    spy.call_args.kwargs["kernel_options"],
+                    {"backend": "AUTO", "config": {"tile_m": 128}},
+                )
+
+        # AUTO resolves to QUACK on non-Windows Hopper+ NVIDIA CUDA (and
+        # unconditionally for _scaled_mm_v2), and TRITON otherwise.
+        for op, dev, win, avail, hip, cap, expected in (
+            (torch.ops.aten.mm.default, "cpu", False, True, None, (9, 0), "TRITON"),
+            (torch.ops.aten.mm.default, "cuda", False, False, None, None, "TRITON"),
+            (
+                torch.ops.aten.mm.default,
+                "cuda:2",
+                False,
+                True,
+                None,
+                AssertionError("Invalid device id"),
+                "TRITON",
+            ),
+            (torch.ops.aten.mm.default, "cuda", False, True, None, (8, 0), "TRITON"),
+            (torch.ops.aten.mm.default, "cuda", False, True, None, (9, 0), "QUACK"),
+            (torch.ops.aten.mm.default, "cuda", False, True, "6.3", (9, 4), "TRITON"),
+            (torch.ops.aten.mm.default, "cuda", True, True, None, (9, 0), "TRITON"),
+            (
+                torch.ops.aten._scaled_mm_v2.default,
+                "cpu",
+                False,
+                False,
+                None,
+                None,
+                "QUACK",
+            ),
+        ):
+            with self.subTest(op=op, dev=dev, win=win, avail=avail, hip=hip, cap=cap):
+                cap_kwargs = (
+                    {"side_effect": cap}
+                    if isinstance(cap, BaseException)
+                    else {"return_value": cap}
+                )
+                with (
+                    mock.patch.object(
+                        flex_gemm_hop_mod, "_is_windows", return_value=win
+                    ),
+                    mock.patch.object(torch.cuda, "is_available", return_value=avail),
+                    mock.patch.object(torch.version, "hip", hip),
+                    mock.patch.object(
+                        torch.cuda, "get_device_capability", **cap_kwargs
+                    ) as cap_mock,
+                ):
+                    with FakeTensorMode():
+                        arg0 = torch.empty(8, 16, device=dev, dtype=torch.bfloat16)
+                    resolved = flex_gemm_hop_mod.resolve_flex_gemm_backend(
+                        op, (arg0,), {"backend": "AUTO"}
+                    )
+                    self.assertEqual(resolved, expected)
+                    if not avail or dev == "cpu":
+                        cap_mock.assert_not_called()
+
+        # When AUTO resolves to TRITON (e.g. CPU), QUACK-only fast_math
+        # decompositions must not rewrite exact GELU into tanh GELU.
+        torch._dynamo.reset()
+        ca = torch.randn(16, 16, dtype=torch.float32)
+        cb = torch.randn(16, 16, dtype=torch.float32)
+        auto_out = torch.compile(
+            lambda x, y: F.flex_mm(
+                x, y, epilogue_fn=F.gelu, kernel_options={"fast_math": True}
+            ),
+            backend="inductor",
+            fullgraph=True,
+        )(ca, cb)
+        triton_out = torch.compile(
+            lambda x, y: F.flex_mm(
+                x,
+                y,
+                epilogue_fn=F.gelu,
+                kernel_options={"backend": "TRITON", "fast_math": True},
+            ),
+            backend="inductor",
+            fullgraph=True,
+        )(ca, cb)
+        self.assertEqual(auto_out, F.gelu(torch.mm(ca, cb)), rtol=1e-5, atol=1e-5)
+        self.assertEqual(auto_out, triton_out, rtol=1e-5, atol=1e-5)
+
+    def test_quack_unavailable_and_windows_errors(self):
+        a = torch.randn(32, 32, dtype=torch.bfloat16)
+        b = torch.randn(32, 32, dtype=torch.bfloat16)
+        s_a = torch.zeros(128, 128, dtype=torch.float8_e4m3fn)
+        s_b = torch.zeros(128, 128, dtype=torch.float8_e4m3fn).t()
+        scale = torch.ones(512, dtype=torch.float8_e8m0fnu)
+
+        def scaled_fn(x, y, sa, sb):
+            return F.flex_scaled_mm(
+                x,
+                y,
+                sa,
+                F.ScalingType.BlockWise1x32,
+                sb,
+                F.ScalingType.BlockWise1x32,
+                F.SwizzleType.SWIZZLE_32_4_4,
+                F.SwizzleType.SWIZZLE_32_4_4,
+                epilogue_fn=torch.relu,
+            )
+
+        # Windows rejects QUACK without suggesting install; scaled_mm omits TRITON.
+        torch._dynamo.reset()
+        with (
+            mock.patch.object(lowering, "is_windows", return_value=True),
+            torch._inductor.config.patch("fx_graph_cache", False),
+        ):
+            with self.assertRaisesRegex(
+                InductorError, r"not supported on Windows.*backend.*TRITON"
+            ):
+                torch.compile(
+                    lambda x, y: F.flex_mm(
+                        x,
+                        y,
+                        epilogue_fn=torch.relu,
+                        kernel_options={"backend": "QUACK"},
+                    ),
+                    backend="inductor",
+                    fullgraph=True,
+                )(a, b)
+            with self.assertRaisesRegex(
+                InductorError, r"not supported on Windows"
+            ) as cm:
+                torch.compile(scaled_fn, backend="inductor", fullgraph=True)(
+                    s_a, s_b, scale, scale
+                )
+            self.assertNotIn("TRITON", str(cm.exception))
+
+        # Missing CuTeDSL surfaces install/TRITON guidance even with config={...}
+        # and gemm_config absent, while epilogue-scope errors fire first.
+        torch._dynamo.reset()
+        with (
+            mock.patch.object(lowering, "is_windows", return_value=False),
+            mock.patch.object(lowering, "has_flex_gemm_quack", return_value=False),
+            torch._inductor.config.patch("fx_graph_cache", False),
+        ):
+            with (
+                mock.patch.dict(sys.modules, {"torch._vendor.quack.gemm_config": None}),
+                self.assertRaisesRegex(
+                    InductorError,
+                    r"nvidia-cutlass-dsl.*apache-tvm-ffi.*backend.*TRITON",
+                ),
+            ):
+                torch.compile(
+                    lambda x, y: F.flex_mm(
+                        x,
+                        y,
+                        epilogue_fn=torch.relu,
+                        kernel_options={
+                            "backend": "QUACK",
+                            "config": {"tile_m": 128},
+                        },
+                    ),
+                    backend="inductor",
+                    fullgraph=True,
+                )(a, b)
+            with self.assertRaisesRegex(
+                InductorError, r"nvidia-cutlass-dsl.*apache-tvm-ffi"
+            ) as cm:
+                torch.compile(scaled_fn, backend="inductor", fullgraph=True)(
+                    s_a, s_b, scale, scale
+                )
+            self.assertNotIn("TRITON", str(cm.exception))
+            ba = torch.randn(2, 16, 16, dtype=torch.bfloat16)
+            bb = torch.randn(2, 16, 16, dtype=torch.bfloat16)
+            with self.assertRaisesRegex(
+                InductorError, r"generic aux tuple epilogues currently support only"
+            ):
+                torch.compile(
+                    lambda x, y: F.flex_bmm(
+                        x,
+                        y,
+                        epilogue_fn=lambda acc: (acc.relu(), acc + 1.0),
+                        kernel_options={"backend": "QUACK"},
+                    ),
+                    backend="inductor",
+                    fullgraph=True,
+                )(ba, bb)
+
+
+class TestFlexGemmPublicAPIDevice(TestCase):
+    @unittest.skipIf(not HAS_CUDA_AND_TRITON, "CUDA and Triton required")
+    @recover_orig_fp32_precision
+    def test_flex_mm_default_quack_and_triton_override(self, device):
+        dtype = torch.bfloat16 if PLATFORM_SUPPORTS_BF16 else torch.float16
+        a = torch.randn(128, 64, device=device, dtype=dtype)
+        b = torch.randn(64, 128, device=device, dtype=dtype)
+        bias = torch.randn(1, 128, device=device, dtype=dtype)
+
+        def epilogue_fn(acc):
+            return (acc + bias).relu()
+
+        expects_quack = (
+            not lowering.is_windows()
+            and torch.version.hip is None
+            and torch.cuda.get_device_capability(device) >= (9, 0)
+        )
+        compiled = torch.compile(
+            lambda x, y: F.flex_mm(x, y, epilogue_fn=epilogue_fn),
+            backend="inductor",
+            fullgraph=True,
+        )
+        if expects_quack and not lowering.has_flex_gemm_quack():
+            with self.assertRaisesRegex(
+                InductorError,
+                r"nvidia-cutlass-dsl.*backend.*TRITON",
+            ):
+                compiled(a, b)
+        else:
+            actual, (code,) = run_and_get_code(compiled, a, b)
+            self.assertEqual(actual, epilogue_fn(torch.mm(a, b)), rtol=0.02, atol=0.02)
+            if expects_quack:
+                self.assertIn("flex_gemm_epilogue(", code)
+            else:
+                self.assertNotIn("flex_gemm_epilogue(", code)
+
+        if expects_quack:
+            triton_out, (triton_code,) = run_and_get_code(
+                torch.compile(
+                    lambda x, y: F.flex_mm(
+                        x,
+                        y,
+                        epilogue_fn=epilogue_fn,
+                        kernel_options={"backend": "TRITON"},
+                    ),
+                    backend="inductor",
+                    fullgraph=True,
+                ),
+                a,
+                b,
+            )
+            self.assertEqual(
+                triton_out, epilogue_fn(torch.mm(a, b)), rtol=0.02, atol=0.02
+            )
+            self.assertNotIn("flex_gemm_epilogue(", triton_code)
+
+            # Default CUDA FP32 with IEEE precision and missing CuTeDSL still
+            # reports install/TRITON guidance before the TF32 precision check.
+            torch.backends.cuda.matmul.fp32_precision = "ieee"
+            torch._dynamo.reset()
+            with (
+                mock.patch.object(lowering, "has_flex_gemm_quack", return_value=False),
+                torch._inductor.config.patch("fx_graph_cache", False),
+            ):
+                with self.assertRaisesRegex(
+                    InductorError,
+                    r"nvidia-cutlass-dsl.*apache-tvm-ffi.*backend.*TRITON",
+                ):
+                    torch.compile(
+                        lambda x, y: F.flex_mm(x, y, epilogue_fn=torch.relu),
+                        backend="inductor",
+                        fullgraph=True,
+                    )(a.float(), b.float())
+
+
+instantiate_device_type_tests(TestFlexGemmPublicAPIDevice, globals(), only_for="cuda")
 
 
 if __name__ == "__main__":
