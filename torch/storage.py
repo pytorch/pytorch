@@ -1246,6 +1246,11 @@ class TypedStorage:
         try:
             return _dtype_to_storage_type_map()[self.dtype]
         except KeyError as e:
+            if self.dtype in _new_dtypes():
+                raise RuntimeError(
+                    f"Cannot serialize TypedStorage with dtype {self.dtype}. "
+                    "Save the tensor itself with the default ZIP format."
+                ) from None
             raise KeyError(f"dtype {self.dtype} is not recognized") from e
 
     def __reduce__(self):
