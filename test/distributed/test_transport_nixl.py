@@ -3,20 +3,36 @@
 import asyncio
 import gc
 import json
+import os
+import pathlib
+import tempfile
 import threading
+import unittest
 import weakref
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import timedelta
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from transport_test_utils import TransportTestMixin
 
 import torch
-from torch.distributed._transport import new_transport, wait_all
+import torch.distributed as dist
+from torch.distributed._transport import (
+    _api,
+    MemoryView,
+    new_transport,
+    RemoteBuffer,
+    Storage,
+    StorageView,
+    wait_all,
+)
 from torch.distributed._transport.nixl import _transport as _nixl
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
+    IS_WINDOWS,
     parametrize,
     run_tests,
     TestCase,
@@ -41,6 +57,7 @@ class _Transfer:
     local: _Descriptors
     remote: _Descriptors
     remote_agent: str
+    notification: bytes = b""
 
 
 @dataclass
@@ -65,10 +82,15 @@ class _Agent:
         self.registrations = []
         self.remote_metadata = {}
         self.released = 0
+        self.notifications = {}
+        self.notification_lock = threading.Lock()
         self.agents[name] = self
 
     def create_backend(self, plugin, options):
         self.backends[plugin] = dict(options)
+
+    def get_backend_mem_types(self, plugin):
+        return ["DRAM_SEG", "VRAM_SEG", "FILE_SEG", "OBJ_SEG", "BLK_SEG"]
 
     def _metadata(self, registrations):
         entries = [
@@ -101,7 +123,7 @@ class _Agent:
     def register_memory(self, tensor, *, backends):
         if backends != list(self.backends):
             raise AssertionError("unexpected registration backend")
-        memory_type = "VRAM" if tensor.is_cuda else "DRAM"
+        memory_type = "DRAM" if tensor.device.type == "cpu" else "VRAM"
         descs = _RegistrationDescriptors(tensor, memory_type)
         self.registrations.append(descs)
         return descs
@@ -117,20 +139,21 @@ class _Agent:
     def initialize_xfer(self, operation, local, remote, remote_agent, *, backends):
         if backends != list(self.backends):
             raise AssertionError("unexpected transfer backend")
-        address, length, device_id = remote.entries[0]
+        if [e[1] for e in local.entries] != [e[1] for e in remote.entries]:
+            raise RuntimeError("descriptor lists do not match")
         registered = self.remote_metadata.get(remote_agent, set())
-        if not any(
-            start <= address
-            and address + length <= start + registered_length
-            and device_id == registered_device
-            and remote.memory_type == memory_type
-            for start, registered_length, registered_device, memory_type in registered
-        ):
-            raise RuntimeError("remote memory is absent from NIXL metadata")
+        for address, length, device_id in remote.entries:
+            if not any(
+                start <= address
+                and address + length <= start + registered_length
+                and device_id == registered_device
+                and remote.memory_type == memory_type
+                for start, registered_length, registered_device, memory_type in registered
+            ):
+                raise RuntimeError("remote memory is absent from NIXL metadata")
         return _Transfer(operation, local, remote, remote_agent)
 
-    def _view(self, descs):
-        address, length, _ = descs.entries[0]
+    def _view(self, address, length):
         for registration in self.registrations:
             tensor = registration.tensor
             offset = address - tensor.data_ptr()
@@ -138,20 +161,48 @@ class _Agent:
                 return tensor.view(torch.uint8).flatten()[offset : offset + length]
         raise RuntimeError("unknown local memory")
 
-    def transfer(self, handle):
+    def transfer(self, handle, notif_msg=b""):
+        # Like UCX, a transfer's notification is sent once the initiator sees it
+        # done: here, or in a later check_xfer_state (ai-dynamo/nixl#2439).
+        handle.notification = notif_msg
         if self.transfer_state != "DONE":
             return self.transfer_state
         peer = self.agents[handle.remote_agent]
-        local = self._view(handle.local)
-        remote = peer._view(handle.remote)
-        if handle.operation == "WRITE":
-            remote.copy_(local.clone())
-        else:
-            local.copy_(remote.clone())
+        for (address, length, _), (remote_address, _, _) in zip(
+            handle.local.entries, handle.remote.entries
+        ):
+            local = self._view(address, length)
+            remote = peer._view(remote_address, length)
+            if handle.operation == "WRITE":
+                remote.copy_(local.clone())
+            else:
+                local.copy_(remote.clone())
+        self._send_transfer_notification(handle)
         return "DONE"
 
     def check_xfer_state(self, handle):
+        if self.transfer_state == "DONE":
+            self._send_transfer_notification(handle)
         return self.transfer_state
+
+    def _send_transfer_notification(self, handle):
+        if handle.notification:
+            self.agents[handle.remote_agent]._deliver(self.name, handle.notification)
+            handle.notification = b""
+
+    def _deliver(self, sender, message):
+        with self.notification_lock:
+            self.notifications.setdefault(sender, []).append(message)
+
+    def send_notif(self, remote_agent_name, notif_msg, backend=None):
+        if remote_agent_name not in self.remote_metadata:
+            raise RuntimeError("NIXL_ERR_NOT_FOUND")
+        self.agents[remote_agent_name]._deliver(self.name, notif_msg)
+
+    def get_new_notifs(self, backends=()):
+        with self.notification_lock:
+            notifications, self.notifications = self.notifications, {}
+        return notifications
 
     def release_xfer_handle(self, handle):
         self.released += 1
@@ -187,6 +238,35 @@ class TestNIXLTransport(TransportTestMixin, TestCase):
         source = first.register_memory(tensor)
         target = second.register_memory(torch.zeros_like(tensor))
         return first, second, source, target.to_remote_buffer()
+
+    def test_device_restriction_follows_the_accelerator(self):
+        with (
+            patch.object(_nixl, "_load_backend", return_value=self.backend()),
+            patch.object(
+                torch.accelerator,
+                "current_accelerator",
+                return_value=torch.device("xpu"),
+            ),
+        ):
+            transport = new_transport("nixl", "xpu", plugin=self.plugin)
+            self.addCleanup(transport.close)
+            self.assertEqual(transport.device, torch.device("xpu"))
+            with self.assertRaisesRegex(RuntimeError, "failed to create transport"):
+                new_transport("nixl", "meta", plugin=self.plugin)
+
+    def test_device_restriction_without_an_accelerator(self):
+        with (
+            patch.object(_nixl, "_load_backend", return_value=self.backend()),
+            patch.object(torch.accelerator, "current_accelerator", return_value=None),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "failed to create transport"):
+                new_transport("nixl", "xpu", plugin=self.plugin)
+
+    @unittest.skipUnless(torch.xpu.is_available(), "requires an XPU")
+    def test_xpu_memory_is_registered_as_vram(self):
+        first, _, source, _ = self.registered_pair(torch.ones(8, device="xpu"))
+        self.assertEqual(source._registration.memory_type, "VRAM")
+        self.assertEqual(first._agent.registrations[0].memory_type, "VRAM")
 
     def test_unregister_invalidates_aliases_and_views(self):
         tensor = torch.ones(8)
@@ -237,6 +317,173 @@ class TestNIXLTransport(TransportTestMixin, TestCase):
         work.wait()
         first.unregister_memory(memory)
         self.assertFalse(first._agent.registrations)
+
+    def test_storage_is_local(self):
+        first, second, memory, peer_remote = self.registered_pair()
+        agent = first._agent
+        with patch.object(agent, "register_memory", return_value="descs") as register:
+            storage = first.register_storage("BLOCK", 7, 64)
+            with self.assertRaisesRegex(ValueError, "already registered"):
+                first.register_storage("BLOCK", 7, 64)
+            with self.assertRaisesRegex(ValueError, "memory_type"):
+                first.register_storage("VRAM", 8, 64)
+            with self.assertRaisesRegex(TypeError, "wrong type"):
+                first.register_storage("FILE", True, 64)
+            with self.assertRaisesRegex(TypeError, "wrong type"):
+                first.register_storage("BLOCK", "/dev/nvme0n1", 64)
+            with self.assertRaisesRegex(TypeError, "object key"):
+                first.register_storage("OBJ", 8, 64)
+            with self.assertRaisesRegex(ValueError, "empty"):
+                first.register_storage("OBJ", "", 64)
+            with self.assertRaisesRegex(ValueError, "non-negative"):
+                first.register_storage("FILE", -1, 64)
+            with (
+                patch.object(agent, "get_backend_mem_types", return_value=["DRAM_SEG"]),
+                self.assertRaisesRegex(NotImplementedError, "does not support FILE"),
+            ):
+                first.register_storage("FILE", 8, 64)
+            with (
+                patch.object(agent, "get_backend_mem_types", return_value=["BLK_SEG"]),
+                self.assertRaisesRegex(TypeError, "wrong type"),
+            ):
+                # Passes the plugin check: NIXL names BLOCK segments BLK_SEG.
+                first.register_storage("BLOCK", "/dev/nvme0n1", 64)
+        register.assert_called_once_with([(0, 64, 7, "")], "BLOCK", backends=["UCX"])
+        storage_view = storage.to_view()
+        self.assertIsInstance(storage, Storage)
+        self.assertNotIsInstance(memory, Storage)
+        self.assertIsInstance(storage_view, StorageView)
+        self.assertNotIsInstance(storage_view, RemoteBuffer)
+        self.assertNotIsInstance(storage_view, MemoryView)
+        self.assertNotIsInstance(peer_remote, StorageView)
+        self.assertEqual((storage.memory_type, storage.length), ("BLOCK", 64))
+        self.assertEqual(
+            (storage_view.memory_type, storage_view.offset, storage_view.length),
+            ("BLOCK", 0, 64),
+        )
+        sliced = storage_view[16:48]
+        self.assertEqual((sliced.offset, sliced.length), (16, 32))
+        other = second.register_memory(torch.ones(8)).to_view()
+        with self.assertRaisesRegex(TypeError, "not registered by this transport"):
+            second.write(other, storage_view)
+        for memory_type in ("FILE", "OBJ", "BLOCK", "FILE_SEG"):
+            forged = replace(peer_remote, memory_type=memory_type)
+            with self.assertRaisesRegex(ValueError, "unsupported remote memory type"):
+                first.write(memory.to_view(), forged)
+        with self.assertRaisesRegex(ValueError, "does not fit"):
+            first.write(memory.to_view(), storage_view.slice(40))
+        for notification in (b"done", "malformed"):
+            with self.assertRaisesRegex(ValueError, "storage transfers cannot carry"):
+                first.write(memory.to_view(), storage_view, notification=notification)
+        with patch.object(first, "_cuda_stream") as cuda_stream:
+            first.write_stream(memory.to_view(), storage_view, stream=MagicMock())
+            first.read_stream(
+                memory.to_mutable_view(), storage_view, stream=MagicMock()
+            )
+        self.assertEqual(cuda_stream.return_value.enqueue.call_count, 2)
+        transfer = cuda_stream.return_value.enqueue.call_args.args[0]
+        transfer = transfer._replace(remote=storage_view.slice(32))
+        with (
+            patch.object(first, "_cuda_stream_transfers", return_value=[transfer]),
+            self.assertRaisesRegex(RuntimeError, "CUDA stream"),
+        ):
+            first.unregister_storage(storage)
+
+        transfer = _Transfer("WRITE", None, None, "first")
+        with (
+            patch.object(agent, "initialize_xfer", return_value=transfer) as init,
+            patch.object(agent, "add_remote_agent") as add_remote_agent,
+            patch.object(agent, "transfer_state", "PROC"),
+        ):
+            work = first.write(memory.to_view(), storage_view.slice(32), async_op=True)
+            with self.assertRaisesRegex(RuntimeError, "pending transfers"):
+                first.unregister_storage(storage)
+        add_remote_agent.assert_not_called()
+        _, local, remote_descs, remote_agent = init.call_args.args
+        self.assertEqual(remote_agent, "first")
+        self.assertEqual(remote_descs, _Descriptors("BLOCK", [(32, 32, 7)]))
+        work.wait()
+
+        # Batched storage transfers coalesce into one NIXL request and block unregister.
+        batch_transfer = _Transfer("WRITE", None, None, "first")
+        with (
+            patch.object(agent, "initialize_xfer", return_value=batch_transfer) as init,
+            patch.object(agent, "add_remote_agent") as add_remote_agent,
+            patch.object(agent, "transfer_state", "PROC"),
+        ):
+            batch = first.write_batch(
+                [
+                    (memory.to_view(0, 16), storage_view.slice(0, 16)),
+                    (memory.to_view(16, 16), storage_view.slice(32, 16)),
+                ],
+                async_op=True,
+            )
+            with self.assertRaisesRegex(RuntimeError, "pending transfers"):
+                first.unregister_storage(storage)
+        add_remote_agent.assert_not_called()
+        self.assertEqual(init.call_count, 1)
+        self.assertEqual(
+            init.call_args.args[2], _Descriptors("BLOCK", [(0, 16, 7), (32, 16, 7)])
+        )
+        batch.wait()
+
+        with patch.object(agent, "deregister_memory") as deregister:
+            first.unregister_storage(storage)
+        deregister.assert_called_once_with("descs", backends=["UCX"])
+        with self.assertRaisesRegex(RuntimeError, "unregistered"):
+            storage.to_view()
+        with self.assertRaisesRegex(RuntimeError, "unregistered"):
+            storage_view.slice(1)
+        with patch.object(agent, "register_memory", return_value="descs"):
+            renewed = first.register_storage("BLOCK", 7, 64)
+        with self.assertRaisesRegex(RuntimeError, "unregistered"):
+            first.write(memory.to_view(), storage_view)
+        with self.assertRaisesRegex(TypeError, "not registered by this transport"):
+            second.unregister_storage(renewed)
+        with self.assertRaisesRegex(TypeError, "not registered by this transport"):
+            first.unregister_memory(renewed)
+        with self.assertRaisesRegex(TypeError, "not registered by this transport"):
+            first.unregister_storage(memory)
+        with patch.object(agent, "deregister_memory") as deregister:
+            first.close()
+        deregister.assert_any_call("descs", backends=["UCX"])
+        with self.assertRaisesRegex(RuntimeError, "unregistered"):
+            renewed.to_view()
+
+    @unittest.skipIf(IS_WINDOWS, "POSIX FILE fd semantics")
+    def test_storage_path_and_object_key(self):
+        first, *_ = self.registered_pair()
+        agent = first._agent
+        with (
+            tempfile.NamedTemporaryFile() as file,
+            patch.object(agent, "register_memory", return_value="descs") as register,
+            patch.object(agent, "deregister_memory"),
+        ):
+            by_path = first.register_storage("FILE", pathlib.Path(file.name), 64)
+            fd = by_path._registration.device_id
+            os.fstat(fd)
+            by_fd = first.register_storage("FILE", file.fileno(), 64)
+            dup = by_fd._registration.device_id
+            self.assertNotEqual(dup, file.fileno())
+            self.assertEqual(os.fstat(dup).st_ino, os.fstat(file.fileno()).st_ino)
+            first.unregister_storage(by_fd)
+            with self.assertRaisesRegex(OSError, "Bad file descriptor"):
+                os.fstat(dup)
+            os.fstat(file.fileno())
+            objects = [first.register_storage("OBJ", k, 64) for k in ("a", "b")]
+            with self.assertRaisesRegex(ValueError, "empty"):
+                first.register_storage("FILE", "", 64)
+            with self.assertRaisesRegex(FileNotFoundError, "missing"):
+                first.register_storage("FILE", file.name + ".missing", 64)
+            for storage in (by_path, *objects):
+                first.unregister_storage(storage)
+            with self.assertRaisesRegex(OSError, "Bad file descriptor"):
+                os.fstat(fd)
+        self.assertEqual(register.call_args_list[0].args[0], [(0, 64, fd, "")])
+        self.assertEqual(register.call_args_list[1].args[0], [(0, 64, dup, "")])
+        objects = [call.args[0][0] for call in register.call_args_list[2:]]
+        self.assertEqual([o[3] for o in objects], ["a", "b"])
+        self.assertNotEqual(objects[0][2], objects[1][2])
 
     def test_unregister_failure_can_be_retried(self):
         first, second, memory, remote = self.registered_pair()
@@ -354,6 +601,9 @@ class TestNIXLTransport(TransportTestMixin, TestCase):
             patch.object(self, "plugin", plugin.lower()),
         ):
             self.test_transport_asyncio_put_get()
+            first, second = self.make_transport_pair()
+            first.send_notification(second.peer_id, b"x").wait()
+            self.assertEqual(self._receive(second), [(first.peer_id, b"x")])
         for agent in _Agent.agents.values():
             self.assertEqual(list(agent.backends), [plugin])
             self.assertEqual(agent.registrations, [])
@@ -458,6 +708,16 @@ class TestNIXLTransport(TransportTestMixin, TestCase):
         ):
             self.assertEqual(first.write(memory.to_view(), remote), 0)
             first.read(memory.to_mutable_view(), remote, async_op=True).wait()
+        self.assertFalse(first._cuda_streams)
+
+    def test_stream_transfers_after_close_raise(self):
+        first, second, memory, remote = self.registered_pair()
+        view, mutable_view = memory.to_view(), memory.to_mutable_view()
+        first.close()
+        with self.assertRaisesRegex(RuntimeError, "closed"):
+            first.write_stream(view, remote, stream=MagicMock())
+        with self.assertRaisesRegex(RuntimeError, "closed"):
+            first.read_stream(mutable_view, remote, stream=MagicMock())
         self.assertFalse(first._cuda_streams)
 
     def test_native_setup_runs_on_calling_thread(self):
@@ -874,6 +1134,39 @@ class TestNIXLTransport(TransportTestMixin, TestCase):
         first.close()
         self.assertFalse(agent.remote_metadata)
 
+    def test_connect_rank_multiple_peers(self):
+        with patch.object(_nixl, "_load_backend", return_value=self.backend()):
+            transports = [
+                new_transport("nixl", agent_name=f"rank{rank}", plugin=self.plugin)
+                for rank in range(3)
+            ]
+        for transport in transports:
+            self.addCleanup(transport.close)
+        store = dist.HashStore()
+        calls = [(0, 1), (0, 2), (1, 0), (2, 0)]
+        with ThreadPoolExecutor(len(calls)) as pool:
+            futures = [
+                pool.submit(
+                    transports[rank].connect_rank,
+                    peer,
+                    store=store,
+                    rank=rank,
+                    tag="nixl",
+                    timeout=5,
+                )
+                for rank, peer in calls
+            ]
+            for future in futures:
+                future.result(timeout=10)
+        self.assertEqual(transports[0]._peers, {"rank1", "rank2"})
+        source = transports[0].register_memory(torch.arange(8, dtype=torch.uint8))
+        for transport in transports[1:]:
+            target = torch.zeros(8, dtype=torch.uint8)
+            remote = transport.register_memory(target).to_remote_buffer()
+            transports[0].write(source.to_view(), remote)
+            self.assertEqual(target, torch.arange(8, dtype=torch.uint8))
+            self.assertEqual(transport._peers, {"rank0"})
+
     def test_mismatched_metadata_keeps_other_peer(self):
         first, source, targets, remotes = self.connect_peers()
         with patch.object(_Agent, "transfer_state", "PROC"):
@@ -886,6 +1179,224 @@ class TestNIXLTransport(TransportTestMixin, TestCase):
         work.wait()
         first.write(source.to_view(), remotes[0])
         self.assertEqual(targets[0], torch.arange(8, dtype=torch.uint8))
+
+    def test_batch_issues_one_request_per_group(self):
+        first, second = self.make_transport_pair()
+        with patch.object(_nixl, "_load_backend", return_value=self.backend()):
+            third = new_transport("nixl", agent_name="third", plugin=self.plugin)
+        self.addCleanup(third.close)
+        first.connect(third.bind())
+        sources = [torch.arange(8, dtype=torch.uint8) + 8 * i for i in range(2)]
+        dram, vram = (first.register_memory(s).to_view() for s in sources)
+        # Another local memory type needs a descriptor list, so a request, of its own.
+        vram._memory._registration.memory_type = "VRAM"
+        targets = [torch.zeros(8, dtype=torch.uint8) for _ in range(3)]
+        peers = (second, second, third)
+        memories = [p.register_memory(t) for p, t in zip(peers, targets)]
+        remotes = [memory.to_remote_buffer() for memory in memories]
+        agent = first._agent
+        load = patch.object(agent, "add_remote_agent", wraps=agent.add_remote_agent)
+        start = patch.object(agent, "initialize_xfer", wraps=agent.initialize_xfer)
+        with load as loads, start as starts:
+            # One request spans two registrations on second, each with its metadata.
+            first.write_batch(
+                [
+                    (dram[:4], remotes[0][4:]),
+                    (dram[4:], remotes[1][:4]),
+                    (vram[:4], remotes[0][:4]),
+                    (dram, remotes[2]),
+                    (vram[:0], remotes[1]),
+                ]
+            )
+        self.assertEqual(first._pending, {})
+        self.assertEqual(loads.call_count, 3)
+        requests = [
+            (call.args[3], call.args[1].memory_type, len(call.args[1].entries))
+            for call in starts.call_args_list
+        ]
+        expected = [("second", "DRAM", 2), ("second", "VRAM", 1), ("third", "DRAM", 1)]
+        self.assertEqual(requests, expected)
+        self.assertEqual(targets[0], torch.cat([sources[1][:4], sources[0][:4]]))
+        self.assertEqual(targets[1][:4], sources[0][4:])
+        self.assertEqual(targets[1][4:].count_nonzero(), 0)
+        self.assertEqual(targets[2], sources[0])
+
+    def test_pending_batch_retains_every_view(self):
+        first, second = self.make_transport_pair()
+        memories = [first.register_memory(torch.ones(8)) for _ in range(2)]
+        remote = second.register_memory(torch.zeros(16)).to_remote_buffer()
+        pairs = [(m.to_view(), remote[32 * i :]) for i, m in enumerate(memories)]
+        with patch.object(_Agent, "transfer_state", "PROC"):
+            work = first.write_batch(pairs, async_op=True)
+            with self.assertRaisesRegex(RuntimeError, "pending transfers"):
+                first.unregister_memory(memories[1])
+        work.wait()
+        first.unregister_memory(memories[1])
+
+    @parametrize("rejected", ["second", "third"])
+    def test_batch_rejected_request(self, rejected):
+        first, source, targets, remotes = self.connect_peers()
+        pairs = [(source.to_view(), remotes[0]), (source.to_view(), remotes[1])]
+        initialize = first._agent.initialize_xfer
+
+        def reject(operation, local, remote, remote_agent, **kwargs):
+            if remote_agent == rejected:
+                raise RuntimeError("initialize failed")
+            return initialize(operation, local, remote, remote_agent, **kwargs)
+
+        start = patch.object(first._agent, "initialize_xfer", side_effect=reject)
+        with start as starts:
+            if rejected == "second":
+                # Nothing started, so the batch raises at submission.
+                with self.assertRaisesRegex(RuntimeError, "initialize failed"):
+                    first.write_batch(pairs, async_op=True)
+            else:
+                # The started request finishes before the batch reports the error.
+                work = first.write_batch(pairs, async_op=True)
+                with self.assertRaisesRegex(RuntimeError, "initialize failed"):
+                    work.wait()
+                self.assertTrue(work.is_completed())
+        # Dispatch stops at the rejected request.
+        self.assertEqual(starts.call_count, 1 if rejected == "second" else 2)
+        written = torch.arange(8, dtype=torch.uint8) * (rejected == "third")
+        self.assertEqual(targets[0], written)
+        self.assertEqual(targets[1].count_nonzero(), 0)
+        self.assertEqual((first._transfers, first._pending), ({}, {}))
+
+    @parametrize("mode", ["raises", "error_state"])
+    def test_batch_transfer_error_stops_dispatch(self, mode):
+        first, source, targets, remotes = self.connect_peers()
+        pairs = [(source.to_view(), remotes[0]), (source.to_view(), remotes[1])]
+        agent = first._agent
+
+        def fail_transfer(handle, notif_msg=b""):
+            if mode == "raises":
+                raise RuntimeError("transfer failed")
+            return "ERR"
+
+        with (
+            patch.object(
+                agent, "initialize_xfer", wraps=agent.initialize_xfer
+            ) as starts,
+            patch.object(agent, "transfer", side_effect=fail_transfer) as transfers,
+            patch.object(
+                agent, "check_xfer_state", side_effect=["PROC", "DONE"]
+            ) as checks,
+        ):
+            work = first.write_batch(pairs, async_op=True)
+            # Group 0 was posted; group 1 must not be prepared or posted.
+            self.assertEqual(starts.call_count, 1)
+            self.assertEqual(transfers.call_count, 1)
+            expected = (
+                "transfer failed" if mode == "raises" else "NIXL transfer failed: ERR"
+            )
+            with self.assertRaisesRegex(RuntimeError, expected):
+                work.wait()
+        self.assertTrue(work.is_completed())
+        self.assertEqual(checks.call_count, 2 if mode == "raises" else 0)
+        self.assertEqual(agent.released, 1)
+        self.assertEqual(targets[1].count_nonzero(), 0)
+        self.assertEqual((first._transfers, first._pending), ({}, {}))
+
+    def test_batch_lock_wait_past_deadline_starts_nothing(self):
+        first, source, targets, remotes = self.connect_peers()
+        clock = SimpleNamespace(now=0.0)
+        clock.monotonic = lambda: clock.now
+        locked = first._locked
+
+        @contextmanager
+        def slow_lock(timeout):
+            # The lock is acquired only after the batch's deadline has passed.
+            clock.now = 1.0
+            with locked(timeout):
+                yield
+
+        agent = first._agent
+        start = patch.object(agent, "initialize_xfer", wraps=agent.initialize_xfer)
+        with (
+            patch.object(_api, "time", clock),
+            patch.object(first, "_locked", slow_lock),
+            start as starts,
+        ):
+            with self.assertRaisesRegex(TimeoutError, "before dispatch"):
+                first.write_batch([(source.to_view(), remotes[0])], timeout=0.5)
+        self.assertEqual(starts.call_count, 0)
+        self.assertEqual(targets[0].count_nonzero(), 0)
+        self.assertEqual((first._transfers, first._pending), ({}, {}))
+
+    def test_batch_deadline_checked_before_each_group(self):
+        first, source, targets, remotes = self.connect_peers()
+        pairs = [(source.to_view(), remotes[0]), (source.to_view(), remotes[1])]
+        clock = SimpleNamespace(now=0.0)
+        clock.monotonic = lambda: clock.now
+        agent = first._agent
+        initialize = agent.initialize_xfer
+
+        def expire_after_first(*args, **kwargs):
+            handle = initialize(*args, **kwargs)
+            clock.now = 1.0
+            return handle
+
+        with (
+            patch.object(_api, "time", clock),
+            patch.object(
+                agent, "initialize_xfer", side_effect=expire_after_first
+            ) as starts,
+            patch.object(agent, "transfer_state", "PROC"),
+        ):
+            work = first.write_batch(pairs, async_op=True, timeout=0.5)
+            self.assertEqual(starts.call_count, 1)
+            self.assertFalse(work.is_completed())
+        with self.assertRaisesRegex(TimeoutError, "before dispatch"):
+            work.wait()
+        self.assertTrue(work.is_completed())
+        self.assertEqual(targets[1].count_nonzero(), 0)
+        self.assertEqual((first._transfers, first._pending), ({}, {}))
+
+        # Each group gets the remaining time rather than the initial timeout.
+        clock.now = 0.0
+
+        def advance_per_group(*args, **kwargs):
+            clock.now += 0.3
+            return initialize(*args, **kwargs)
+
+        with (
+            patch.object(_api, "time", clock),
+            patch.object(agent, "initialize_xfer", side_effect=advance_per_group),
+        ):
+            work = first.write_batch(pairs, async_op=True, timeout=1.0)
+        self.assertAlmostEqual(work._works[0]._timeout, 1.0)
+        self.assertAlmostEqual(work._works[1]._timeout, 0.7)
+        work.wait()
+
+        # Expiring during remote metadata loading stops before starting anything.
+        clock.now = 0.0
+        add_remote = agent.add_remote_agent
+
+        def expire_on_load(*args, **kwargs):
+            result = add_remote(*args, **kwargs)
+            clock.now = 1.0
+            return result
+
+        with (
+            patch.object(_api, "time", clock),
+            patch.object(
+                agent, "add_remote_agent", side_effect=expire_on_load
+            ) as loads,
+            patch.object(agent, "initialize_xfer", wraps=initialize) as starts,
+        ):
+            with self.assertRaisesRegex(TimeoutError, "before dispatch"):
+                first.write_batch(pairs, timeout=0.5)
+        self.assertEqual(loads.call_count, 1)
+        self.assertEqual(starts.call_count, 0)
+
+    def test_batch_checks_metadata_before_dispatch(self):
+        first, source, targets, remotes = self.connect_peers()
+        view = source.to_view()
+        wrong = replace(remotes[1], metadata=remotes[0].metadata)
+        with self.assertRaisesRegex(ValueError, "different agent"):
+            first.write_batch([(view, remotes[0]), (view, wrong)])
+        self.assertEqual(targets[0].count_nonzero(), 0)
 
     def test_peer_validation(self):
         first, second, source, remote = self.registered_pair()
@@ -921,6 +1432,57 @@ class TestNIXLTransport(TransportTestMixin, TestCase):
         self.assertEqual(check.call_count, len(states))
         self.assertEqual(first._agent.released, 1)
         self.assertEqual(first._transfers, {})
+
+    def test_transfer_notification_sent_without_waiting(self):
+        first, second, source, remote = self.registered_pair()
+        with patch.object(_Agent, "transfer_state", "PROC"):
+            work = first.write(
+                source.to_view(), remote, async_op=True, notification=b"x"
+            )
+            self.assertEqual(second.wait_notifications(timeout=0), [])
+        # Nobody waits on the write: the transport's progress thread must check
+        # it so that the notification is sent.
+        self.assertEqual(self._receive(second), [(first.peer_id, b"x")])
+        self.assertTrue(work.wait(timedelta(seconds=30)))
+
+    def test_one_blocked_waiter_polls_and_close_fails_all(self):
+        first, second = self.make_transport_pair()
+        drain = second._drain_notifications
+        drains = []
+        entered = threading.Event()
+        polled = threading.Event()
+        start = 0
+
+        def record():
+            nonlocal start
+            drain()
+            drains.append(threading.current_thread())
+            if not entered.is_set() and len(set(drains)) == 4:
+                start = len(drains)
+                entered.set()
+            if entered.is_set() and len(drains) >= start + 40:
+                polled.set()
+
+        errors = []
+
+        def blocked():
+            try:
+                second.wait_notifications(timeout=30)
+            except RuntimeError as error:
+                errors.append(error)
+
+        with patch.object(second, "_drain_notifications", record):
+            waiters = [threading.Thread(target=blocked) for _ in range(4)]
+            for waiter in waiters:
+                waiter.start()
+            self.assertTrue(entered.wait(30))
+            self.assertTrue(polled.wait(30))
+            self.assertEqual(len(set(drains[start:])), 1)
+            second.close()
+            for waiter in waiters:
+                waiter.join(30)
+                self.assertFalse(waiter.is_alive())
+        self.assertEqual([str(error) for error in errors], ["transport is closed"] * 4)
 
 
 if __name__ == "__main__":
