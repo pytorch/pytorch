@@ -2533,6 +2533,63 @@ class TestMetaKernelRegistrations(TestCase):
                 inp, dim=-1, keepdim=False, min=out_min, max=out_max
             )
 
+    @skipIfTorchDynamo("tests raw meta kernel, not dynamo")
+    @parametrize("in_dtype", [torch.float32, torch.complex64, torch.complex128])
+    @parametrize(
+        "out_dtype",
+        [
+            torch.bool,
+            torch.int64,
+            torch.float16,
+            torch.bfloat16,
+            torch.float32,
+            torch.float64,
+            torch.complex64,
+            torch.complex128,
+        ],
+    )
+    def test_abs_out_dtype_matches_eager(self, in_dtype, out_dtype):
+        # Regression test for https://github.com/pytorch/pytorch/issues/197112.
+        inp = torch.ones(3, dtype=in_dtype, device="cpu")
+        out = torch.empty(0, dtype=out_dtype, device="cpu")
+        meta_inp, meta_out = inp.to("meta"), out.to("meta")
+
+        if in_dtype == out_dtype or (
+            in_dtype.is_complex and out_dtype.is_floating_point
+        ):
+            expected = torch.abs(inp, out=out)
+            result = torch.abs(meta_inp, out=meta_out)
+            self.assertIs(result, meta_out)
+            self.assertEqual(result.dtype, expected.dtype)
+            self.assertEqual(result.shape, expected.shape)
+        else:
+            error = (
+                "result type .* can't be cast to the desired output type"
+                if in_dtype.is_complex and not out_dtype.is_complex
+                else "Found dtype .* but expected"
+            )
+            with self.assertRaisesRegex(RuntimeError, error) as eager_error:
+                torch.abs(inp, out=out)
+            message = str(eager_error.exception).splitlines()[0]
+            with self.assertRaisesRegex(RuntimeError, rf"^{re.escape(message)}(?:\n|$)"):
+                torch.abs(meta_inp, out=meta_out)
+            self.assertEqual(out.shape, (0,))
+            self.assertEqual(meta_out.shape, (0,))
+
+    @skipIfTorchDynamo("tests raw meta kernel, not dynamo")
+    def test_abs_out_shell_dtype(self):
+        inp = torch.empty(3, dtype=torch.complex64, device="meta")
+        out = torch.empty(0, dtype=torch.bits8, device="meta")
+        with self.assertRaisesRegex(RuntimeError, r"but got torch\.bits8 instead"):
+            torch.abs(inp, out=out)
+        self.assertEqual(out.shape, (0,))
+
+    @skipIfTorchDynamo("tests raw meta kernel, not dynamo")
+    def test_abs_inplace_complex_raises(self):
+        inp = torch.ones(3, dtype=torch.complex64, device="meta")
+        with self.assertRaisesRegex(RuntimeError, "In-place abs is not supported"):
+            inp.abs_()
+
     def test_grid_sampler_2d_cpu_fallback_meta(self):
         # The meta kernels' whole contract is output metadata, so compare
         # shape/stride/dtype against eager for the forward and both backward
