@@ -5,12 +5,21 @@
 #include <torch/csrc/distributed/ibverbs/IbVerbs.h>
 #include <torch/csrc/utils/pybind.h>
 
+#include <cstring>
+
 namespace torch::distributed::ibverbs {
 
 namespace {
 
 using torch::distributed::c10d::IntrusivePtrNoGilDestructor;
 using NoGil = py::call_guard<py::gil_scoped_release>;
+template <typename T>
+c10::intrusive_ptr<T> toIntrusive(
+    const IntrusivePtrNoGilDestructor<T>& holder) {
+  return holder
+      ? c10::intrusive_ptr<T>::unsafe_reclaim_from_nonowning(holder.get())
+      : c10::intrusive_ptr<T>{};
+}
 
 constexpr unsigned int kLocalWrite = 1 << 0;
 constexpr unsigned int kRemoteWrite = 1 << 1;
@@ -27,6 +36,25 @@ py::handle ibverbsErrorType;
 
 py::bytes gidBytes(const Gid& gid) {
   return py::bytes(reinterpret_cast<const char*>(gid.data()), gid.size());
+}
+
+Gid toGid(const std::string& raw) {
+  TORCH_CHECK_VALUE(
+      raw.size() == 16, "gid must have 16 bytes, but it has ", raw.size());
+  Gid gid;
+  std::memcpy(gid.data(), raw.data(), gid.size());
+  return gid;
+}
+
+QPInfo makeQpInfo(
+    uint32_t qpNum,
+    uint32_t psn,
+    uint16_t lid,
+    const std::string& gid,
+    uint8_t port,
+    uint8_t mtu) {
+  QPInfo::validate(qpNum, psn, port, mtu);
+  return QPInfo{qpNum, psn, lid, toGid(gid), port, mtu};
 }
 
 PyObject* ibverbs_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
@@ -119,6 +147,45 @@ PyObject* ibverbs_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
       .def_readonly("max_qp_init_rd_atom", &DeviceAttr::maxQpInitRdAtom)
       .def_readonly("atomic_cap", &DeviceAttr::atomicCap)
       .def_readonly("phys_port_cnt", &DeviceAttr::physPortCnt);
+
+  py::class_<QPInfo>(m, "QPInfo")
+      .def(
+          py::init(&makeQpInfo),
+          py::arg("qp_num"),
+          py::arg("psn"),
+          py::arg("lid"),
+          py::arg("gid"),
+          py::arg("port"),
+          py::arg("mtu"))
+      .def_readonly("qp_num", &QPInfo::qpNum)
+      .def_readonly("psn", &QPInfo::psn)
+      .def_readonly("lid", &QPInfo::lid)
+      .def_property_readonly(
+          "gid", [](const QPInfo& i) { return gidBytes(i.gid); })
+      .def_readonly("port", &QPInfo::port)
+      .def_readonly("mtu", &QPInfo::mtu)
+      .def("to_bytes", [](const QPInfo& i) { return py::bytes(i.toBytes()); })
+      .def_static(
+          "from_bytes",
+          [](const py::bytes& data) { return QPInfo::fromBytes(data); },
+          py::arg("data"))
+      .def(
+          "__eq__",
+          [](const QPInfo& a, const QPInfo& b) {
+            return a.qpNum == b.qpNum && a.psn == b.psn && a.lid == b.lid &&
+                a.gid == b.gid && a.port == b.port && a.mtu == b.mtu;
+          },
+          py::is_operator())
+      .def(
+          "__hash__",
+          [](const QPInfo& i) { return py::hash(py::bytes(i.toBytes())); })
+      .def("__repr__", [](const QPInfo& i) {
+        return "QPInfo(qp_num=" + std::to_string(i.qpNum) +
+            ", psn=" + std::to_string(i.psn) +
+            ", lid=" + std::to_string(i.lid) +
+            ", port=" + std::to_string(i.port) +
+            ", mtu=" + std::to_string(i.mtu) + ")";
+      });
 
   py::class_<WorkCompletion>(m, "WorkCompletion")
       .def_readonly("wr_id", &WorkCompletion::wrId)
@@ -219,6 +286,33 @@ PyObject* ibverbs_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
           py::arg("fd"),
           py::arg("access") = kMrAccess,
           NoGil())
+      .def(
+          "create_qp",
+          [](ProtectionDomain& pd,
+             const IntrusivePtrNoGilDestructor<CompletionQueue>& sendCq,
+             const IntrusivePtrNoGilDestructor<CompletionQueue>& recvCq,
+             uint32_t maxSendWr,
+             uint32_t maxRecvWr,
+             uint32_t maxSendSge,
+             uint32_t maxRecvSge,
+             uint32_t maxInlineData) {
+            return IntrusivePtrNoGilDestructor<QueuePair>(pd.createQp(
+                toIntrusive(sendCq),
+                toIntrusive(recvCq),
+                maxSendWr,
+                maxRecvWr,
+                maxSendSge,
+                maxRecvSge,
+                maxInlineData));
+          },
+          py::arg("send_cq"),
+          py::arg("recv_cq"),
+          py::arg("max_send_wr") = 256,
+          py::arg("max_recv_wr") = 256,
+          py::arg("max_send_sge") = 1,
+          py::arg("max_recv_sge") = 1,
+          py::arg("max_inline_data") = 0,
+          NoGil())
       .def("__enter__", [](py::object self) { return self; })
       .def("__exit__", [](ProtectionDomain& pd, py::args) {
         py::gil_scoped_release release;
@@ -250,6 +344,25 @@ PyObject* ibverbs_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
       .def("__exit__", [](CompletionQueue& cq, py::args) {
         py::gil_scoped_release release;
         cq.close();
+      });
+
+  py::class_<QueuePair, IntrusivePtrNoGilDestructor<QueuePair>>(m, "QueuePair")
+      .def_property_readonly("closed", &QueuePair::closed)
+      .def("close", &QueuePair::close, NoGil())
+      .def_property_readonly("qp_num", &QueuePair::qpNum)
+      .def_property_readonly(
+          "state", py::cpp_function(&QueuePair::state, NoGil()))
+      .def(
+          "local_info",
+          &QueuePair::localInfo,
+          py::arg("port"),
+          py::arg("gid_index"),
+          py::arg("psn") = 0,
+          NoGil())
+      .def("__enter__", [](py::object self) { return self; })
+      .def("__exit__", [](QueuePair& qp, py::args) {
+        py::gil_scoped_release release;
+        qp.close();
       });
 
   initialized = true;
