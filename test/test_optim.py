@@ -1106,6 +1106,31 @@ class TestOptimRenewed(TestCase):
 
     @onlyAccelerator
     @skipMPS
+    @largeTensorTest("72GB")
+    @serialTest()
+    @optims(
+        [optim for optim in optim_db if optim.optim_cls is torch.optim.Muon],
+        dtypes=[torch.bfloat16],
+    )
+    def test_foreach_large_tensor_muon(self, device, dtype, optim_info):
+        # Exercise 2**32 elements without crossing INT32_MAX in either dimension.
+        for optim_input in optim_info.optim_inputs_func(device=device):
+            param = torch.zeros((4, 2**30), device=device, dtype=dtype)
+            param.grad = torch.ones_like(param)
+            optimizer = optim_info.optim_cls(
+                [param], foreach=True, **optim_input.kwargs
+            )
+            optimizer.step()
+
+            # Zero weights make a missing update visible even with weight decay.
+            lo, hi = (x.item() for x in torch.aminmax(param))
+            self.assertTrue(math.isfinite(lo), msg=optim_input.desc)
+            self.assertEqual(lo, hi, msg=optim_input.desc)
+            self.assertLess(hi, 0.0, msg=optim_input.desc)
+            del optimizer, param
+
+    @onlyAccelerator
+    @skipMPS
     @optims(
         [optim for optim in optim_db if "foreach" in optim.supported_impls],
         dtypes=[torch.float32],
