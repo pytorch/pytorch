@@ -66,8 +66,8 @@ struct ibv_device_attr {
   uint8_t phys_port_cnt;
 };
 
-// The exported ibv_query_port fills only the fields up to and including
-// link_layer (struct _compat_ibv_port_attr). The tail is for size only.
+// The exported ibv_query_port@IBVERBS_1.1 fills the fields up to and including
+// flags (48-byte struct _compat_ibv_port_attr). The tail is for size only.
 struct ibv_port_attr {
   int state;
   int max_mtu;
