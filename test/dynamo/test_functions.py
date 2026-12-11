@@ -7638,6 +7638,36 @@ class GraphModule(torch.nn.Module):
         self.assertEqual(out, x + 1)
         self.assertEqual(flags, [True, (9, 9, 9), True, True, True])
 
+    def test_cell_type_new(self):
+        @torch.compile(backend="eager", fullgraph=True)
+        def fn(x):
+            c = types.CellType(1)
+            e = types.CellType()
+            try:
+                e.cell_contents
+            except ValueError:
+                empty_err = True
+            return x + c.cell_contents, empty_err
+
+        x = torch.ones(3)
+        out, empty_err = fn(x)
+        self.assertEqual(out, x + 1)
+        self.assertTrue(empty_err)
+
+    def test_method_sees_function_doc_write(self):
+        class Foo:
+            def a(self):
+                pass
+
+        @torch.compile(backend="eager", fullgraph=True)
+        def fn(x, cls, obj):
+            cls.a.__doc__ = "doc"
+            return x + 1, obj.a.__doc__
+
+        _, doc = fn(torch.ones(3), Foo, Foo())
+        self.assertEqual(doc, "doc")
+        self.assertEqual(Foo.a.__doc__, "doc")
+
     def test_disable_on_method_still_graph_breaks(self):
         """`torch.compiler.disable` on a method must keep skipping inlining.
 
