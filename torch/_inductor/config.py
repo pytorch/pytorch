@@ -669,12 +669,24 @@ incremental_autotune_max_dispatches = int(
     os.getenv("TORCHINDUCTOR_INCREMENTAL_AUTOTUNE_MAX_DISPATCHES", 200)
 )
 
+
 # Keep the template cudaGraph_t alive after CUDA Graph Trees finishes recording,
 # instead of destroying it at capture_end. Costs the memory of the graph's node
 # structure, and is what makes an already-instantiated graph mutable: the node
 # handles cuGraphExecKernelNodeSetParams takes must come from the template the
 # exec was instantiated from.
-cudagraph_keep_graph: bool = os.environ.get("TORCHINDUCTOR_CUDAGRAPH_KEEP_GRAPH") == "1"
+#
+# Implied by incremental autotuning's in-graph tuning, which mutates recorded
+# graphs to try configs (see runtime/fb/incremental/_cudagraph.py), except on
+# ROCm, where that tuning cannot run.
+def _cudagraph_keep_graph_default() -> bool:
+    return os.environ.get("TORCHINDUCTOR_CUDAGRAPH_KEEP_GRAPH") == "1" or (
+        os.environ.get("TORCHINDUCTOR_INCREMENTAL_AUTOTUNE_CUDAGRAPH_TUNING") == "1"
+        and not torch.version.hip
+    )
+
+
+cudagraph_keep_graph: bool = _cudagraph_keep_graph_default()
 
 inductor_default_autotune_warmup = int(
     os.getenv("TORCHINDUCTOR_DEFAULT_AUTOTUNE_WARMUP", 25)
@@ -3829,6 +3841,8 @@ _cache_config_ignore_prefix: list[str] = [
     "_pre_fusion_custom_pass",
     # CUDAGraphPolicy only affects post_compile, not compiled output
     "cudagraph_policy",
+    # only affects CUDA Graph Trees recording at runtime, not compiled output
+    "cudagraph_keep_graph",
     # tests assume that changes here don't invalidate cache
     "force_disable_cudagraph_TESTING_ONLY",
     # timing affects cache structure, not cache content
