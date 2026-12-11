@@ -1198,6 +1198,12 @@ class CppOverrides(OpOverrides):
 CppOverrides._initialize_pointwise_overrides("cpp")
 
 
+def _vec_exp_method(x: CppCSEVariable) -> str:
+    """The Vectorized method that computes exp of x: exp_u20 for float with
+    cpp.vec_exp_u20, else exp."""
+    return "exp_u20" if config.cpp.vec_exp_u20 and x.dtype == torch.float else "exp"
+
+
 class CppVecOverrides(CppOverrides):
     """Map element-wise ops to aten vectorization C++"""
 
@@ -1337,9 +1343,7 @@ class CppVecOverrides(CppOverrides):
 
     @staticmethod
     def exp(x):
-        if config.cpp.vec_exp_u20 and x.dtype == torch.float:
-            return f"{x}.exp_u20()"
-        return f"{x}.exp()"
+        return f"{x}.{_vec_exp_method(x)}()"
 
     @staticmethod
     def exp2(x):
@@ -1678,10 +1682,10 @@ class CppVecOverrides(CppOverrides):
                 f"unrecognized config cpp.inject_relu_bug_TESTING_ONLY = {bug!r}"
             )
 
-    # TODO: this seems to be dead
     @staticmethod
     def sigmoid(x):
-        return f"decltype({x})(1)/(decltype({x})(1) + {x}.neg().exp())"
+        exp = _vec_exp_method(x)
+        return f"decltype({x})(1)/(decltype({x})(1) + {x}.neg().{exp}())"
 
     @staticmethod
     def neg(x):
