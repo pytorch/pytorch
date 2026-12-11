@@ -5528,21 +5528,30 @@ def empty_like(
             memory_format=memory_format,
         )
 
-    # Like eager, copy a dense input's strides exactly, including those of size-1 dims.
-    if utils.is_non_overlapping_and_dense_or_false(a):
-        return torch.empty_strided(
-            a.shape,
-            a.stride(),
-            dtype=dtype,
-            layout=layout,
-            device=device,
-            pin_memory=pin_memory,
-            requires_grad=requires_grad,
-        )
-
     logical_to_physical_perm, _ = (
         utils.compute_elementwise_output_logical_to_physical_perm(a)
     )
+    if utils.is_non_overlapping_and_dense_or_false(a):
+        from torch.fx.experimental.symbolic_shapes import guard_or_false
+
+        # Like eager, copy a dense input's strides exactly. The permutation
+        # ignores size-1 dims, so only use empty_strided when that differs.
+        permuted_strides = utils.make_contiguous_strides_for(
+            utils.apply_perm(a.shape, logical_to_physical_perm)
+        )
+        strides = utils.apply_perm(
+            permuted_strides, utils.invert_perm(logical_to_physical_perm)
+        )
+        if builtins.any(guard_or_false(x != y) for x, y in zip(strides, a.stride())):
+            return torch.empty_strided(
+                a.shape,
+                a.stride(),
+                dtype=dtype,
+                layout=layout,
+                device=device,
+                pin_memory=pin_memory,
+                requires_grad=requires_grad,
+            )
     # identity perm is [2, 1, 0]
     return torch.empty_permuted(
         a.shape,

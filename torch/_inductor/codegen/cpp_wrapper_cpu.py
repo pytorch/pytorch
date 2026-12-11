@@ -218,6 +218,7 @@ class DeferredCpuTritonCallWrapper:
         kernel_arg_names: list[str],
         grid_arg_names: list[str],
         signature: dict[str, Any],
+        num_cpu_threads: int = 1,
     ) -> None:
         # The launcher uses literal `args[i]` indices over the *original*
         # signature, so constexpr slots must be padded (nullptr) to keep
@@ -240,14 +241,13 @@ class DeferredCpuTritonCallWrapper:
         grid_y = grid_arg_names[1] if len(grid_arg_names) > 1 else "1"
         grid_z = grid_arg_names[2] if len(grid_arg_names) > 2 else "1"
 
-        # TODO: thread `num_cpu_threads` from inductor_meta (autotune support).
         prefix.splice(f"""
             void* args_arr[] = {{ {args_arr_str} }};
             {launcher_member}(
                 static_cast<uint32_t>({grid_x}),
                 static_cast<uint32_t>({grid_y}),
                 static_cast<uint32_t>({grid_z}),
-                /*num_cpu_threads=*/1,
+                /*num_cpu_threads=*/{num_cpu_threads},
                 args_arr,
                 {kernel_member});
             """)
@@ -265,6 +265,7 @@ class DeferredCpuTritonCallWrapper:
             )
 
         signature = info["signature"]
+        num_cpu_threads = info["num_cpu_threads"]
         wrapper_arg_names, kernel_arg_names, grid_arg_names = self._resolve_arg_names()
 
         prefix = wrapper.prefix
@@ -276,7 +277,13 @@ class DeferredCpuTritonCallWrapper:
                 info["launcher_so_path"],
                 info["kernel_symbol"],
             )
-            self._generate_launch(prefix, kernel_arg_names, grid_arg_names, signature)
+            self._generate_launch(
+                prefix,
+                kernel_arg_names,
+                grid_arg_names,
+                signature,
+                num_cpu_threads=num_cpu_threads,
+            )
         prefix.writeline("}")
 
         # Register .so artifacts so the AOTI packager picks them up.

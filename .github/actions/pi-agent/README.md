@@ -145,3 +145,7 @@ supply replacement prose.
 
 Distributed issues are routed in the same pass: the plan picks one `oncall: distributed`
 sub-queue (and module labels for parallelisms), and the apply step adds the parent queue.
+
+On `main`, issue triage uses the read-only `pytorch-triage` App for GitHub API
+reads, including the cross-run artifact download. If token minting fails, reads
+fall back to `GITHUB_TOKEN`, which also handles all issue writes.
