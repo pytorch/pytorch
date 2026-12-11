@@ -263,6 +263,12 @@ class TestCutlassBackend(TestCase):
                 old_disable_fresh_cache_envvar
             )
         torch.random.manual_seed(1234)
+        if GPU_TYPE == "xpu":
+            driver = torch.xpu.get_device_properties().driver_version
+            # Workaround for a driver issue in older XPU drivers.
+            if tuple(map(int, re.findall(r"\d+", driver))) < (1, 18, 40196, 15):
+                igc_flag = {"IGC_EnableVectorizer": "0"}
+                self.enterContext(mock.patch.dict(os.environ, igc_flag))
 
     def tearDown(self):
         super().tearDown()
