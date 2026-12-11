@@ -10,6 +10,7 @@ compilation, including:
 """
 
 import _collections  # type: ignore[import-not-found]
+import collections
 import functools
 import inspect
 import sys
@@ -463,13 +464,21 @@ class MethodWrapperVariable(VariableTracker):  # noqa: RVT001
                 return args[0].tp_getattro_impl(tx, descriptor.__name__)
 
         desc = self.descriptor
-        obj, name = self.obj, desc.__name__
+        obj, name = self.obj.realize(), desc.__name__
+        if desc is collections.defaultdict.__init__ and isinstance(
+            obj, variables.DefaultDictVariable
+        ):
+            return variables.DefaultDictVariable.tp_init_impl(obj, tx, args, kwargs)
         if desc.__objclass__ is dict and isinstance(obj, variables.ConstDictVariable):
-            obj.check_base_dict_mutation(tx, name, args, kwargs)
+            obj.check_base_dict_mutation(tx, name, args, kwargs, bound=True)
+            if desc is dict.__init__:
+                return variables.ConstDictVariable.tp_init_impl(obj, tx, args, kwargs)
             if self.descriptor is dict.__setitem__ and isinstance(
                 obj, variables.OrderedDictVariable
             ):
-                return obj.mp_ass_subscript_impl(tx, args[0], args[1])
+                return variables.ConstDictVariable.mp_ass_subscript_impl(
+                    obj, tx, args[0], args[1]
+                )
         if inspect.getattr_static(obj.python_type(), name) is not desc:
             return super().call_function(tx, args, kwargs)
         sd = self.obj.lookup_slotdefs(self.descriptor.__name__)
@@ -593,11 +602,10 @@ class MethodDescriptorVariable(DescriptorVariable):
         name, objclass = self.descriptor.__name__, self.descriptor.__objclass__
         _check_descriptor_obj_type(tx, self.descriptor, obj)
         obj = obj.realize()
-        if objclass is dict and isinstance(obj, variables.ConstDictVariable):
-            obj.check_base_dict_mutation(tx, name, rest, kwargs)
         if isinstance(obj, variables.ConstDictVariable):
-            if obj.is_view_descriptor(self.descriptor):
-                return obj.call_method_descriptor(tx, self.descriptor, rest, kwargs)
+            result = obj.call_method_descriptor(tx, self.descriptor, rest, kwargs)
+            if result is not None:
+                return result
 
         if vt_cls := _vt_cls_modeling(obj, objclass):
             if meth := vt_cls._lookup_tp_table(name, "tp_methods"):
@@ -931,8 +939,11 @@ class BoundBuiltinMethodVariable(VariableTracker):  # noqa: RVT001
             fn = VariableTracker.build(tx, descriptor)
             return fn.call_function(tx, [obj, *args], kwargs)
         if isinstance(obj, variables.ConstDictVariable):
-            if obj.is_view_descriptor(descriptor):
-                return obj.call_method_descriptor(tx, descriptor, args, kwargs)
+            result = obj.call_method_descriptor(
+                tx, descriptor, args, kwargs, bound=True
+            )
+            if result is not None:
+                return result
         if mro_lookup(obj.python_type(), name) is descriptor:
             # Nothing overrides it, so name lookup reaches the same C method.
             return obj.call_method(tx, name, args, kwargs)
