@@ -979,6 +979,9 @@ reinplace_scatter_chain_threshold = int(
     os.environ.get("TORCHINDUCTOR_REINPLACE_SCATTER_CHAIN_THRESHOLD", "-1")
 )
 
+# Group disjoint row writes for long select_scatter chains on CUDA.
+group_select_scatter = True
+
 # Number of benchmark runs for collective operations
 collective_benchmark_nruns = int(
     os.environ.get("TORCHINDUCTOR_COLLECTIVE_BENCHMARK_NRUNS", "50")

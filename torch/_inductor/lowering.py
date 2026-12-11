@@ -4479,6 +4479,88 @@ def arange_start_step(
     )
 
 
+def _grouped_select_scatter_strategy(numel, row_width, num_updates, dtype):
+    # For short FP32 chains the A800 crossover tracks total output size:
+    # per-element masking is cheap until it covers about 256 KiB of output.
+    if dtype == torch.float32 and num_updates <= 16:
+        if row_width <= 1 or numel <= 1024:
+            return "native"
+        return "masked" if numel < 64 * 1024 else "segmented"
+
+    # Bound the number of masks and retain the wide-row path for other dtypes.
+    return "segmented" if num_updates >= 16 and row_width >= 4096 else "native"
+
+
+def _masked_grouped_select_scatter(base, sources, dim, indices):
+    base_loader = base.make_loader()
+    dtype = base.get_dtype()
+    loaders = [to_dtype(src, dtype).make_loader() for src in sources]
+    zero = 0 if is_integer_type(base) else 0.0
+
+    def inner_fn(idx):
+        row = ops.index_expr(idx[dim], torch.int64)
+        masks = [ops.eq(row, ops.constant(pos, torch.int64)) for pos in indices]
+        keep_base = ops.logical_not(functools.reduce(ops.or_, masks))
+        value = ops.masked(keep_base, lambda: base_loader(idx), zero)
+        src_idx = [*idx[:dim], *idx[dim + 1 :]]
+        for mask, loader in zip(masks, loaders):
+            src_value = ops.masked(mask, lambda loader=loader: loader(src_idx), zero)
+            value = ops.where(mask, src_value, value)
+        return value
+
+    return Pointwise.create(
+        device=base.get_device_or_error(),
+        dtype=dtype,
+        inner_fn=inner_fn,
+        ranges=list(base.get_size()),
+    )
+
+
+def grouped_select_scatter(base, sources, dim, indices):
+    # Collapsing the FX chain hides repeated uses of the same row producer.
+    source_uses = Counter(map(id, sources))
+    for src in sources:
+        if (uses := source_uses.pop(id(src), 0)) > 1:
+            src.mark_reuse(uses)
+
+    if (
+        _grouped_select_scatter_strategy(
+            base.get_numel(), base.get_size()[1], len(indices), base.get_dtype()
+        )
+        == "masked"
+    ):
+        return _masked_grouped_select_scatter(base, sources, dim, indices)
+
+    # The FX pass has checked static, disjoint indices on a contiguous base.
+    pieces = []
+    start = 0
+    for pos, src in sorted(zip(indices, sources), key=operator.itemgetter(0)):
+        if start < pos:
+            pieces.append(slice_(base, dim, start, pos))
+        pieces.append(unsqueeze(to_dtype(src, base.get_dtype()), dim))
+        start = pos + 1
+    extent = base.get_size()[dim]
+    if start < extent:
+        pieces.append(slice_(base, dim, start, extent))
+
+    return TensorBox(
+        ir.ConcatKernel.create(
+            pieces,
+            dim,
+            group_pointwise_writes=True,
+            required_stride=ir.FlexibleLayout.contiguous_strides(base.get_size()),
+        )
+    )
+
+
+grouped_select_scatter._inductor_lowering_function = True
+grouped_select_scatter._inductor_lowering_output_metadata_fn = (
+    lambda base, sources, dim, indices: aten.select_scatter.default(
+        base, sources[-1], dim, indices[-1]
+    )
+)
+
+
 @register_lowering(aten.select_scatter, type_promotion_kind=None)
 def select_scatter(x, src, dim: int, index: int):
     src = to_dtype(src, x.get_dtype())
