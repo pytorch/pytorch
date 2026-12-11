@@ -1,14 +1,15 @@
 #include <torch/csrc/distributed/ibverbs/python_ibverbs.h>
 
 #include <torch/csrc/Exceptions.h>
+#include <torch/csrc/distributed/c10d/py/IntrusivePtrNoGilDestructor.hpp>
 #include <torch/csrc/distributed/ibverbs/IbVerbs.h>
-#include <torch/csrc/distributed/ibverbs/SharedPtrNoGilDestructor.h>
 #include <torch/csrc/utils/pybind.h>
 
 namespace torch::distributed::ibverbs {
 
 namespace {
 
+using torch::distributed::c10d::IntrusivePtrNoGilDestructor;
 using NoGil = py::call_guard<py::gil_scoped_release>;
 
 constexpr unsigned int kLocalWrite = 1 << 0;
@@ -69,7 +70,7 @@ PyObject* ibverbs_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
       .def(
           "open_device",
           [](const std::string& name) {
-            return SharedPtrNoGilDestructor<Context>(Context::open(name));
+            return IntrusivePtrNoGilDestructor<Context>(Context::open(name));
           },
           py::arg("name"),
           NoGil());
@@ -80,7 +81,7 @@ PyObject* ibverbs_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
       .def(
           "open",
           [](const DeviceInfo& d) {
-            return SharedPtrNoGilDestructor<Context>(Context::open(d.name));
+            return IntrusivePtrNoGilDestructor<Context>(Context::open(d.name));
           },
           NoGil())
       .def("__repr__", [](const DeviceInfo& d) {
@@ -119,7 +120,7 @@ PyObject* ibverbs_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
       .def_readonly("atomic_cap", &DeviceAttr::atomicCap)
       .def_readonly("phys_port_cnt", &DeviceAttr::physPortCnt);
 
-  py::class_<Context, SharedPtrNoGilDestructor<Context>>(m, "Context")
+  py::class_<Context, IntrusivePtrNoGilDestructor<Context>>(m, "Context")
       .def_property_readonly("name", &Context::name)
       .def_property_readonly("closed", &Context::closed)
       .def("close", &Context::close, NoGil())
@@ -140,7 +141,7 @@ PyObject* ibverbs_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
       .def(
           "alloc_pd",
           [](Context& c) {
-            return SharedPtrNoGilDestructor<ProtectionDomain>(c.allocPd());
+            return IntrusivePtrNoGilDestructor<ProtectionDomain>(c.allocPd());
           },
           NoGil())
       .def("__enter__", [](py::object self) { return self; })
@@ -154,12 +155,12 @@ PyObject* ibverbs_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
         return "Context(name='" + c.name() + "')";
       });
 
-  py::class_<ProtectionDomain, SharedPtrNoGilDestructor<ProtectionDomain>>(
+  py::class_<ProtectionDomain, IntrusivePtrNoGilDestructor<ProtectionDomain>>(
       m, "ProtectionDomain")
       .def_property_readonly(
           "context",
           [](const ProtectionDomain& pd) {
-            return SharedPtrNoGilDestructor<Context>(pd.context());
+            return IntrusivePtrNoGilDestructor<Context>(pd.context());
           })
       .def_property_readonly("closed", &ProtectionDomain::closed)
       .def("close", &ProtectionDomain::close, NoGil())
@@ -169,7 +170,7 @@ PyObject* ibverbs_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
              uint64_t addr,
              size_t length,
              unsigned int access) {
-            return SharedPtrNoGilDestructor<MemoryRegion>(
+            return IntrusivePtrNoGilDestructor<MemoryRegion>(
                 pd.regMr(addr, length, access));
           },
           py::arg("addr"),
@@ -184,7 +185,7 @@ PyObject* ibverbs_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
              uint64_t iova,
              int fd,
              unsigned int access) {
-            return SharedPtrNoGilDestructor<MemoryRegion>(
+            return IntrusivePtrNoGilDestructor<MemoryRegion>(
                 pd.regDmabufMr(offset, length, iova, fd, access));
           },
           py::arg("offset"),
@@ -199,7 +200,7 @@ PyObject* ibverbs_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
         pd.close();
       });
 
-  py::class_<MemoryRegion, SharedPtrNoGilDestructor<MemoryRegion>>(
+  py::class_<MemoryRegion, IntrusivePtrNoGilDestructor<MemoryRegion>>(
       m, "MemoryRegion")
       .def_property_readonly("closed", &MemoryRegion::closed)
       .def("close", &MemoryRegion::close, NoGil())
