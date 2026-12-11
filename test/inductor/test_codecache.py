@@ -5655,6 +5655,77 @@ class TestAutotuneCache(TestCase):
         self.assertEqual(len(cache2.puts), 1)
         self.assertEqual(cache2.puts[0][1], {"entry2.best_config": {"ctx": 2}})
 
+    @requires_triton()
+    def test_read_best_keeps_bundled_entry_intact(self):
+        from triton import Config
+
+        from torch._guards import compile_context, CompileContext
+        from torch._inductor.remote_cache import (
+            RemoteCache,
+            RemoteCacheBackend,
+            RemoteCacheJsonSerde,
+        )
+        from torch._inductor.runtime.autotune_cache import (
+            AutotuneCache,
+            AutotuneCacheBundler,
+        )
+
+        entry = {
+            "XBLOCK": 64,
+            "num_warps": 4,
+            "num_stages": 1,
+            "configs_hash": "test_hash",
+        }
+
+        class LocalBackend(RemoteCacheBackend[bytes]):
+            def _get(self, key):
+                return json.dumps(entry).encode()
+
+            def _put(self, key, data):
+                pass
+
+        class FakeBundledCache:
+            def __init__(self):
+                self.puts = []
+
+            def get(self, key):
+                return None
+
+            def put(self, key, data):
+                self.puts.append((key, data))
+
+        bundled_cache = FakeBundledCache()
+        inductor_meta = {
+            "autotune_local_cache": True,
+            "backend_hash": "backend",
+            "bundled_autotune_remote_cache": True,
+            "is_fbcode": False,
+        }
+        cache = AutotuneCache(
+            "test_hash",
+            local_cache=(
+                RemoteCache(LocalBackend(), RemoteCacheJsonSerde()),
+                "/tmp/cache/aa/entry.best_config",
+            ),
+        )
+        with (
+            mock.patch(
+                "torch._inductor.runtime.autotune_cache.create_cache",
+                return_value=bundled_cache,
+            ),
+            compile_context(CompileContext(None)),
+        ):
+            AutotuneCacheBundler.begin_compile(inductor_meta, code_hash="code")
+            best = cache.read_best(
+                inductor_meta, [Config({"XBLOCK": 64}, num_warps=4, num_stages=1)]
+            )
+            AutotuneCacheBundler.end_compile()
+
+        self.assertIsNotNone(best)
+        self.assertEqual(best.kwargs, {"XBLOCK": 64})
+        self.assertEqual(len(bundled_cache.puts), 1)
+        self.assertEqual(list(bundled_cache.puts[0][1].values()), [entry])
+
     @config.patch({"bundled_autotune_remote_cache": True})
     def test_autotune_cache_bundler_runs_in_saved_compile_context(self):
         from torch._guards import compile_context, CompileContext
