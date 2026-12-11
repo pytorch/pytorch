@@ -4067,7 +4067,11 @@ def _precompile_header(
         preprocessor = CppBuilder(
             name=str(preprocessing_header)[:-4],  # strip off the .hpp extension
             sources=str(preprocessing_header),
-            BuildOption=CppTorchDeviceOptions(**compile_command, preprocessing=True),
+            BuildOption=CppTorchDeviceOptions(
+                **compile_command,
+                preprocessing=True,
+                extra_flags=("-DTORCH_INDUCTOR_USE_PCH",),
+            ),
         )
         preprocessor.build()
 
