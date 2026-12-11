@@ -2337,6 +2337,63 @@ def forward(self, primals_1, primals_2):
         inp = [torch.ones(2, 2, requires_grad=True)]
         self.verify_aot_autograd(f, inp, test_mutation=False)
 
+    def test_view_of_custom_autograd_function_output_aliasing_input(self):
+        class Foo(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x):
+                return x.view_as(x)
+
+            @staticmethod
+            def backward(ctx, gx):
+                return gx * 100.0
+
+        for name, f in (
+            ("unsqueeze", lambda x: Foo.apply(x).unsqueeze(0)),
+            ("unsqueeze_expand", lambda x: Foo.apply(x).unsqueeze(0).expand(2, -1)),
+        ):
+            with self.subTest(name):
+                inp = [torch.ones(3, requires_grad=True)]
+                self.verify_aot_autograd(f, inp, test_mutation=False)
+
+    def test_mark_dirty_custom_autograd_function_output_still_aliases_input(self):
+        class Dirty(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x):
+                x.mul_(2)
+                ctx.mark_dirty(x)
+                return x
+
+            @staticmethod
+            def backward(ctx, gx):
+                return gx * 2
+
+        def view_of_dirty(x):
+            return Dirty.apply(x).view(-1)
+
+        def relu_after_dirty(x):
+            Dirty.apply(x)
+            x.relu_()
+            return x
+
+        for f in (view_of_dirty, relu_after_dirty):
+            for compile_fn in (
+                lambda f: aot_function(f, nop),
+                lambda f: torch.compile(f, backend="aot_eager"),
+            ):
+                with self.subTest(f.__name__):
+                    base_ref = torch.randn(3, requires_grad=True)
+                    x_ref = base_ref * 1
+                    x_cmp = base_ref.detach().clone().requires_grad_() * 1
+                    out_ref = f(x_ref)
+                    out_cmp = compile_fn(f)(x_cmp)
+                    self.assertEqual(out_cmp, out_ref)
+                    self.assertEqual(x_cmp, x_ref)
+                    self.assertEqual(
+                        out_cmp.untyped_storage().data_ptr(),
+                        x_cmp.untyped_storage().data_ptr(),
+                    )
+                    self.assertEqual(out_cmp is x_cmp, out_ref is x_ref)
+
     def test_input_mutation_requires_grad_detach(self):
         # Here, "a" requires grad, and gets mutated, so we append a copy_() to the end of the graph.
         # Its mutation doesn't take part in autograd though, because we mutated a detach'd view.
@@ -15890,6 +15947,7 @@ FAILING_CACHE_TESTS = (
     "test_backward_mutation_data",  # Custom Autograd Function
     # "test_backward_mutation_metadata",  # Custom Autograd Function
     "test_input_output_aliase_custom_autograd_function",
+    "test_view_of_custom_autograd_function_output_aliasing_input",
     # Not a bypass: effect tokens fail under the cache, even without aliased
     # inputs.
     "test_input_mutation_aliases_other_input_effect_tokens",
