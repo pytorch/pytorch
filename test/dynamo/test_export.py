@@ -13,6 +13,7 @@ import os
 import subprocess
 import sys
 import unittest
+from collections import defaultdict, OrderedDict
 from collections.abc import Sequence
 from enum import Enum
 from unittest.mock import patch
@@ -3503,6 +3504,29 @@ def forward(self, x):
         test_inp = (torch.ones(1, 2, 3),)
         test_inp_v2 = (torch.ones(1, 2, 3),)
         self.assertEqual(gm(*test_inp), Foo()(*test_inp_v2))
+
+    @unittest.skipIf(not torch._has_frozendict, "requires builtin frozendict")
+    def test_mismatched_frozendict_dynamic_shapes(self):
+        class Add(torch.nn.Module):
+            def forward(self, data):
+                return data["a"][0] + data["b"][0]
+
+        x = torch.ones(2)
+        inputs = (torch._frozendict(a=[x, x], b=(x,)),)
+        # Match keys rather than positions when diagnosing the shorter list.
+        for mapping in (
+            dict,
+            OrderedDict,
+            functools.partial(defaultdict, None),
+            torch._frozendict,
+        ):
+            with self.subTest(mapping=mapping):
+                shapes = (mapping(b=(None,), a=[None]),)
+                with self.assertRaisesRegex(
+                    UserError,
+                    r"`inputs\[0\]\['a'\]` has 2 elements",
+                ):
+                    torch.export.export(Add(), inputs, dynamic_shapes=shapes)
 
     def test_round_dynamic_shapes(self):
         def f(x):
