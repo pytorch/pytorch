@@ -1245,17 +1245,17 @@ class FSDPModule:
         without manual backward finalization, the current stream waits for the
         last reductions before the next forward, which can reduce overlap with
         a separate reduce-scatter group.
-        Some buffers stay on FSDP's streams: all of them with CPU offload, or
-        with post-accumulate-grad hooks (e.g. optimizer in backward) and no
-        all-reduce or all-reduce hook; the reduce-scatter output of an HSDP
-        backward that skips the all-reduce; with an all-reduce or all-reduce
-        hook, the copies unless they become new gradients and there are no
-        post-accumulate-grad hooks; and the cast buffer of a run where every
-        parameter needs padding.
+        Some buffers stay on FSDP's streams: all of them with CPU offload or
+        post-accumulate-grad hooks (e.g. optimizer in backward); the
+        reduce-scatter output of an HSDP backward that skips the all-reduce;
+        with an all-reduce or all-reduce hook, the copies unless they become
+        new gradients; and the cast buffer of a run where every parameter
+        needs padding.
         The sharded gradients then belong to the current stream: if you use
         them on another stream, make the current stream wait on that stream
-        before dropping them. While a later backward adds into the gradients that this option
-        allocated, FSDP holds them, even if this is unset later.
+        before dropping them. While a later backward adds into the gradients
+        that this option allocated, FSDP holds them, even if this is unset
+        later.
 
         This helps when the sharded gradients are created after the activation
         peak, e.g. in eager mode with gradient accumulation and deferred
