@@ -282,8 +282,8 @@ class TORCH_API ProcessGroupXCCL : public ::c10d::Backend {
   std::string_view getCommName() const {
     return name_;
   }
-  // oneCCL library version (onecclGetVersion); empty until initXcclResources()
-  // reads it at bootstrap.
+  // The packed onecclGetVersion() integer, as a string; empty until
+  // initXcclResources() reads it at bootstrap, and if onecclGetVersion fails.
   std::string_view getBackendVersion() const {
     return backend_version_;
   }

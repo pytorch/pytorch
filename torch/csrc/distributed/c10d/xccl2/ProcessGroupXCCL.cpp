@@ -469,7 +469,9 @@ void ProcessGroupXCCL::initXcclResources() {
       "XCCL commCount failed");
 
   xccl_api_->setVersionInfo();
-  backend_version_ = std::to_string(xccl_api_->getVersion());
+  if (xccl_api_->getVersion() >= 0) {
+    backend_version_ = std::to_string(xccl_api_->getVersion());
+  }
   TC_LOG(INFO, this) << "XCCL Version: " << xccl_api_->getVersion()
                      << " (Major: " << xccl_api_->getMajorVersion()
                      << " Minor: " << xccl_api_->getMinorVersion()
@@ -698,8 +700,8 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::sendImpl(
   // As in nccl2, issue the single op inside a group. Measured on 4 XPUs, an
   // ungrouped blocking send/recv hangs even for a lone pair while the other
   // ranks move on to a collective, and for exchange and ring patterns; the
-  // same patterns complete when grouped (see test_c10d_xccl2.py's
-  // ProcessGroupXCCL2P2PTest).
+  // same patterns complete when grouped (see the send/recv tests in
+  // test_c10d_xccl2.py).
   XCCL_CHECK(
       xccl_api_,
       xccl_comm_,
