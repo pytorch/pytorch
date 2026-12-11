@@ -1247,7 +1247,7 @@ def parse_cmd_line_args():
     parser.add_argument('--import-slow-tests', type=str, nargs='?', const=DEFAULT_SLOW_TESTS_FILE)
     parser.add_argument('--import-disabled-tests', type=str, nargs='?', const=DEFAULT_DISABLED_TESTS_FILE)
     parser.add_argument('--rerun-disabled-tests', action='store_true')
-    parser.add_argument('--pytest-single-test', type=str, nargs=1)
+    parser.add_argument('--pytest-single-test', type=str, action='append')
     parser.add_argument('--showlocals', action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument('--hw-classification', nargs='+', choices=[e.name for e in HardwareClassification], type=str.upper, default=None)
 
@@ -1493,8 +1493,9 @@ def get_pytest_test_cases(argv: list[str]) -> list[str]:
 
     test_collector_plugin = TestCollectorPlugin()
     import pytest
+    args = PYTEST_SINGLE_TEST + argv[1:] if PYTEST_SINGLE_TEST else argv
     pytest.main(
-        [arg for arg in argv if arg != '-vv'] + ['--collect-only', '-qq', '--use-main-module'],
+        [arg for arg in args if arg != '-vv'] + ['--collect-only', '-qq', '--use-main-module'],
         plugins=[test_collector_plugin]
     )
     return test_collector_plugin.tests
