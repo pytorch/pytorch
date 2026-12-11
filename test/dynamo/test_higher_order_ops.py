@@ -7436,9 +7436,29 @@ class ActivationCheckpointingTests(torch._dynamo.test_case.TestCase):
     def test_subgraph_hops_fallthrough_conj_and_neg(self):
         from torch._C import DispatchKey
         from torch._dynamo.testing import AotEagerAndRecordGraphs
+        from torch._higher_order_ops._invoke_quant import (
+            invoke_quant,
+            invoke_quant_packed,
+        )
+        from torch._higher_order_ops.associative_scan import associative_scan_op
+        from torch._higher_order_ops.cond import cond_op
+        from torch._higher_order_ops.foreach_map import _foreach_map, foreach_map
+        from torch._higher_order_ops.hints_wrap import hints_wrapper
         from torch._higher_order_ops.inline_asm_elementwise import (
             inline_asm_elementwise,
         )
+        from torch._higher_order_ops.invoke_subgraph import invoke_subgraph
+        from torch._higher_order_ops.local_map import local_map_hop
+        from torch._higher_order_ops.map import map_impl
+        from torch._higher_order_ops.scan import scan_op
+        from torch._higher_order_ops.strict_mode import strict_mode_op
+        from torch._higher_order_ops.switch import switch_op
+        from torch._higher_order_ops.while_loop import (
+            while_loop_op,
+            while_loop_stack_output_op,
+        )
+        from torch._higher_order_ops.wrap import tag_activation_checkpoint
+        from torch._inductor.fx_passes.control_dependencies import control_deps
 
         # Opaque-kernel HOPs must NOT fall through Conjugate / Negative:
         # passing a lazy neg-bit tensor must fail loudly instead of silently
@@ -7458,6 +7478,41 @@ class ActivationCheckpointingTests(torch._dynamo.test_case.TestCase):
                 constraints="=f,f",
                 dtype=torch.float32,
             )
+
+        # Every opted-in subgraph HOP must fall through Conjugate and Negative.
+        subgraph_hops = (
+            invoke_subgraph,
+            cond_op,
+            while_loop_op,
+            while_loop_stack_output_op,
+            scan_op,
+            associative_scan_op,
+            map_impl,
+            strict_mode_op,
+            switch_op,
+            tag_activation_checkpoint,
+            hints_wrapper,
+            local_map_hop,
+            control_deps,
+            invoke_quant,
+            invoke_quant_packed,
+            _foreach_map,
+        )
+        for hop in subgraph_hops:
+            self.assertFalse(
+                hop.non_fallthrough_keys.has(DispatchKey.Conjugate),
+                f"{hop.name()} should fall through DispatchKey.Conjugate",
+            )
+            self.assertFalse(
+                hop.non_fallthrough_keys.has(DispatchKey.Negative),
+                f"{hop.name()} should fall through DispatchKey.Negative",
+            )
+
+        # Verify eager BaseHOP execution (foreach_map) on conj/neg operands.
+        c = torch.randn(4, 4, dtype=torch.complex64)
+        out_foreach = foreach_map(lambda x: x * 2.0, [torch.conj(c), c._neg_view()])
+        self.assertEqual(out_foreach[0], torch.conj(c) * 2.0)
+        self.assertEqual(out_foreach[1], c._neg_view() * 2.0)
 
         # Subgraph HOPs (e.g. cond) safely fall through Conjugate and Negative.
         def fn_conj(pred, c):

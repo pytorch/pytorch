@@ -56,8 +56,6 @@ class Wrap(HigherOrderOperator):
 
 
 wrap = Wrap()
-wrap.fallthrough(DispatchKey.Conjugate)
-wrap.fallthrough(DispatchKey.Negative)
 
 
 class InductorCompiledCode(HigherOrderOperator):
@@ -258,8 +256,6 @@ class WrapWithSetGradEnabled(HigherOrderOperator):
 
 
 wrap_with_set_grad_enabled = WrapWithSetGradEnabled()
-wrap_with_set_grad_enabled.fallthrough(DispatchKey.Conjugate)
-wrap_with_set_grad_enabled.fallthrough(DispatchKey.Negative)
 
 
 class WrapWithAutocast(HigherOrderOperator):
@@ -290,8 +286,6 @@ class WrapWithAutocast(HigherOrderOperator):
 
 
 wrap_with_autocast = WrapWithAutocast()
-wrap_with_autocast.fallthrough(DispatchKey.Conjugate)
-wrap_with_autocast.fallthrough(DispatchKey.Negative)
 
 
 # This HOP allows you to bypass dynamo tracing of the wrapper function while
@@ -374,8 +368,6 @@ class WrapActivationCheckpoint(HigherOrderOperator):
 
 
 wrap_activation_checkpoint = WrapActivationCheckpoint()
-wrap_activation_checkpoint.fallthrough(DispatchKey.Conjugate)
-wrap_activation_checkpoint.fallthrough(DispatchKey.Negative)
 
 
 class TagActivationCheckpoint(HigherOrderOperator):

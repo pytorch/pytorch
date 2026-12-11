@@ -198,6 +198,8 @@ class LocalMapHOP(HigherOrderOperator):
 
 
 local_map_hop = LocalMapHOP()
+local_map_hop.fallthrough(DispatchKey.Conjugate)
+local_map_hop.fallthrough(DispatchKey.Negative)
 
 # Registers dispatches for SAC
 redirect_to_mode(local_map_hop, _CachingTorchDispatchMode)

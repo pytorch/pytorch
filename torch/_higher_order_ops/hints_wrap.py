@@ -67,6 +67,8 @@ class HintsWrapper(HigherOrderOperator):
 
 
 hints_wrapper = HintsWrapper()
+hints_wrapper.fallthrough(DispatchKey.Conjugate)
+hints_wrapper.fallthrough(DispatchKey.Negative)
 
 
 @hints_wrapper.py_impl(DispatchKey.CompositeExplicitAutograd)

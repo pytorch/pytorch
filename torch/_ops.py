@@ -335,7 +335,7 @@ _higher_order_ops: dict[str, "HigherOrderOperator"] = {}
 # intentionally omitted: opaque-kernel HOPs (e.g. inline_asm_elementwise,
 # user Triton/delegate wrappers) read raw storage without resolving math bits.
 # Subgraph HOPs whose inner ops dispatch through ATen opt into Conjugate and
-# Negative fallthrough explicitly.
+# Negative fallthrough explicitly (or via BaseHOP.__init__).
 _HIGHER_ORDER_OP_DEFAULT_FALLTHROUGH_DISPATCH_KEYS = [
     DispatchKey.PythonDispatcher,  # type: ignore[attr-defined]
     DispatchKey.PythonTLSSnapshot,  # type: ignore[attr-defined]

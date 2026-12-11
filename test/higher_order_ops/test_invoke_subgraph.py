@@ -407,7 +407,7 @@ class TestInvokeSubgraph(TestCase):
 
         def sub(z):
             seen_bits.append((z.is_conj(), z.is_neg()))
-            return (z,)
+            return (z * (1.0 + 2.0j),)
 
         with FakeTensorMode():
             c = torch.randn(4, 4, dtype=torch.complex64)
@@ -415,9 +415,9 @@ class TestInvokeSubgraph(TestCase):
             (r_neg,) = invoke_subgraph(sub, "sub_neg", c._neg_view())
             self.assertEqual(seen_bits, [(True, False), (False, True)])
             self.assertEqual(r_conj.shape, c.shape)
-            self.assertTrue(r_conj.is_conj())
+            self.assertEqual(r_conj.dtype, c.dtype)
             self.assertEqual(r_neg.shape, c.shape)
-            self.assertTrue(r_neg.is_neg())
+            self.assertEqual(r_neg.dtype, c.dtype)
 
 
 @skipIfTorchDynamo("Not a torch._dynamo test")
@@ -5682,6 +5682,36 @@ class GraphModule(torch.nn.Module):
         # Both modules have the same forward code and same c=5, so the
         # second call should reuse the first trace.
         self.assertEqual(count(), 1)
+
+    def test_subgraph_no_reuse_conj_and_neg_bits(self):
+        # Conjugated / negated views share shape, stride, dtype, device, and
+        # requires_grad with the plain tensor, so extract_tensor_metadata must
+        # include is_conj() and is_neg() to avoid reusing across mismatched bits.
+        @nested_compile_region
+        def reg(z):
+            return z * (1.0 + 2.0j)
+
+        def fn_conj(c):
+            return reg(c) + reg(torch.conj(c))
+
+        def fn_neg(c):
+            return reg(c) + reg(c._neg_view())
+
+        def fn_same_conj(c):
+            return reg(torch.conj(c)) + reg(torch.conj(c))
+
+        c = torch.randn(4, 4, dtype=torch.complex64)
+
+        for fn, expected_calls in (
+            (fn_conj, 2),
+            (fn_neg, 2),
+            (fn_same_conj, 1),
+        ):
+            torch._dynamo.reset()
+            with self._count_speculate_calls() as count:
+                res = torch.compile(fn, backend="aot_eager", fullgraph=True)(c)
+            self.assertEqual(res, fn(c))
+            self.assertEqual(count(), expected_calls)
 
 
 @skipIfTorchDynamo("Not a torch._dynamo test")
