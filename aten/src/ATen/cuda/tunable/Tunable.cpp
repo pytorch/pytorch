@@ -8,8 +8,10 @@
 // Copyright (c) Advanced Micro Devices, Inc.
 //
 
+#include <ATen/TunableOpExecution.h>
 #include <ATen/core/functional.h>
 #include <ATen/cuda/CUDAContextLight.h>
+#include <ATen/cuda/tunable/GemmLdRules.h>
 #include <ATen/cuda/tunable/Tunable.h>
 #include <c10/util/Exception.h>
 #include <c10/util/StringUtil.h>
@@ -25,6 +27,7 @@
 
 #include <algorithm>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -49,6 +52,34 @@
 namespace at::cuda::tunable {
 
 namespace {
+
+// Hard kill switches for compile-time borrowing, read once at startup. Env-only
+// and separate from the mutable policy members: fixed before main(), so unlike
+// those it cannot let one caller's policy change what other callers see.
+// Checked at the point of action so it holds even for a caller that never
+// consults IsNearestMatchEnabled()/IsRecordBorrowedEnabled().
+//
+// Both follow PYTORCH_TUNABLEOP_HIPBLASLT_ENABLED: unset leaves the decision to
+// the reuse pass, 0 forces the feature off for the whole process, 1 defers to
+// the pass as well, and check_env warns on anything else. NEAREST_MATCH_ENABLED
+// governs borrowing, RECORD_BORROWED_ENABLED governs recording a borrow, in
+// memory as well as in the results file. Both are kept out of the user-facing
+// table in README.md: the mechanism they govern has no public entry point yet,
+// and documenting them there would promise a contract before there is a feature
+// to attach it to. Add them when it goes public.
+bool NearestMatchDisabledByEnv() {
+  static const bool disabled =
+      !c10::utils::check_env("PYTORCH_TUNABLEOP_NEAREST_MATCH_ENABLED")
+           .value_or(true);
+  return disabled;
+}
+
+bool RecordBorrowedDisabledByEnv() {
+  static const bool disabled =
+      !c10::utils::check_env("PYTORCH_TUNABLEOP_RECORD_BORROWED_ENABLED")
+           .value_or(true);
+  return disabled;
+}
 
 // Matches a tunableop params signature against a wildcard pattern. Both
 // strings are split on '_' and compared token-by-token; '*' in the pattern
@@ -89,6 +120,65 @@ bool matches_wildcard_pattern(
 TuningContext* getTuningContext() {
   static TuningContext tuning_context;
   return &tuning_context;
+}
+
+ResultEntry ServingTunableOpResults::Lookup(
+    const std::string& op, const std::string& params) const {
+  const auto found = results_.find(op);
+  if (found == results_.end()) {
+    return ResultEntry::Null();
+  }
+  const auto row = found->second.find(params);
+  return row == found->second.end() ? ResultEntry::Null() : row->second;
+}
+
+size_t ServingTunableOpResults::GetSize() const {
+  size_t count = 0;
+  for (const auto& entry : results_) {
+    count += entry.second.size();
+  }
+  return count;
+}
+
+std::shared_ptr<const ServingTunableOpResults> LoadServingTunableOpResults(
+    const std::string& filename) {
+  TORCH_CHECK(at::IsManagedTunableOp(),
+      "LoadServingTunableOpResults requires managed TunableOp");
+  TuningContext reader;
+  if (!reader.ReadFile(filename)) {
+    return nullptr;
+  }
+  ResultsMap results = reader.GetTuningResultsManager().Dump();
+  size_t wildcard_rows = 0;
+  for (auto& [op, rows] : results) {
+    for (auto row = rows.begin(); row != rows.end();) {
+      if (row->first.find('*') != std::string::npos) {
+        row = rows.erase(row);
+        ++wildcard_rows;
+      } else {
+        ++row;
+      }
+    }
+  }
+  if (wildcard_rows > 0) {
+    TUNABLE_LOG1("ignoring ", wildcard_rows, " wildcard rows in ", filename,
+        "; managed TunableOp uses exact matches only");
+  }
+  auto table = std::make_shared<const ServingTunableOpResults>(std::move(results));
+  return table->GetSize() == 0 ? nullptr : table;
+}
+
+ResultEntry LookupServingTunableOpResult(
+    const std::string& op, const std::string& params) {
+  const auto& binding = at::GetTunableOpBinding();
+  if (!binding || !binding->results ||
+      binding->permission != at::TunableOpPermission::Enabled) {
+    return ResultEntry::Null();
+  }
+  const auto result = binding->results->Lookup(op, params);
+  TUNABLE_LOG3("serving selection generation=", binding->generation,
+      " op=", op, " params=", params, " solution=", result.GetKey());
+  return result;
 }
 
 std::ostream& operator<<(std::ostream& stream, const ResultEntry& entry) {
@@ -170,6 +260,79 @@ ResultEntry TuningResultsManager::LookupWildcardFallback(
   }
   return ResultEntry::Null();
 }
+
+ResultEntry TuningResultsManager::LookupNearest(const std::string& op_signature,
+    const std::string& params_signature) {
+  // No runtime-flag gate here. TunableOp dispatch resolves shapes through
+  // Lookup and never reaches this, so calling it is itself the opt-in; the
+  // reuse pass is the only caller and already decides whether borrowing
+  // applies. The env kill switch and managed mode are honoured regardless of
+  // the caller.
+  if (at::IsManagedTunableOp() || NearestMatchDisabledByEnv()) {
+    return ResultEntry::Null();
+  }
+
+  const GemmShape q = ParseGemmShape(SplitUnderscore(params_signature));
+  if (!q.ok) {
+    TUNABLE_LOG3("unparsable params_signature, no nearest match for ", op_signature, ",", params_signature);
+    return ResultEntry::Null();
+  }
+
+  // Copy out under the lock, then parse and match without it: splitting each
+  // candidate signature allocates, and by design the query is not memoized, so
+  // holding lock_ for the whole scan would serialize every concurrent
+  // Lookup/Add on string parsing.
+  std::vector<std::pair<std::string, ResultEntry>> candidates;
+  {
+    std::scoped_lock l{lock_};
+    auto kernel_map_it = results_.find(op_signature);
+    if (kernel_map_it == results_.cend()) {
+      return ResultEntry::Null();
+    }
+    candidates.reserve(kernel_map_it->second.size());
+    for (const auto& [cand_sig, cand_result] : kernel_map_it->second) {
+      candidates.emplace_back(cand_sig, cand_result);
+    }
+  }
+
+  // Deliberately not memoized: the result is unmeasured for this shape, and the
+  // caller is expected to validate it and persist the outcome instead.
+  const ResultEntry* best = nullptr;
+  std::string best_sig;
+  int64_t best_delta = std::numeric_limits<int64_t>::max();
+  for (const auto& [cand_sig, cand_result] : candidates) {
+    // Normal tuning records Default when it wins, so Default entries sit in the
+    // map alongside specialized ones. Borrowing exists to find a specialized
+    // kernel worth validating: a near Default would otherwise mask a farther
+    // specialized donor, and the validator would then benchmark Default against
+    // Default and persist it. Missing here is cheap -- the caller already falls
+    // back to Default when there is no match.
+    if (cand_result == ResultEntry::Default()) {
+      continue;
+    }
+    int64_t delta = 0;
+    if (!NearestLargerMatch(q, ParseGemmShape(SplitUnderscore(cand_sig)), delta)) {
+      continue;
+    }
+    // Deterministic across builds: the map iterates in hash order, so an
+    // absolute-delta tie between donors rounding different dims must not
+    // depend on it. Lexicographically smallest signature wins ties.
+    if (delta < best_delta || (delta == best_delta && (best == nullptr || cand_sig < best_sig))) {
+      best = &cand_result;
+      best_sig = cand_sig;
+      best_delta = delta;
+    }
+  }
+
+  if (best == nullptr) {
+    TUNABLE_LOG3("no nearest match for ", op_signature, ",", params_signature);
+    return ResultEntry::Null();
+  }
+  TUNABLE_LOG3("nearest match for ", op_signature, ",", params_signature, " -> ", *best,
+      " from ", best_sig, " (delta ", best_delta, ")");
+  return *best;
+}
+
 void TuningResultsManager::AddImpl(const std::string& op_signature,
     const std::string& params_signature,
     ResultEntry best,
@@ -188,7 +351,10 @@ void TuningResultsManager::AddImpl(const std::string& op_signature,
   TUNABLE_LOG2(op_signature, "(", params_signature, ") -> ", it->second);
 }
 
-void TuningResultsManager::Add(const std::string& op_signature, const std::string& params_signature, ResultEntry best) {
+void TuningResultsManager::AddAndMaybePersist(const std::string& op_signature,
+    const std::string& params_signature,
+    ResultEntry best,
+    bool force_persist) {
   bool is_new = false;
   ResultEntry inserted = ResultEntry::Null();
 
@@ -202,17 +368,20 @@ void TuningResultsManager::Add(const std::string& op_signature, const std::strin
       inserted = km.at(params_signature);  // snapshot for I/O after unlocking
     }
   }
-   if (!is_new) return;  // only write once per unique (op, params)
+  if (!is_new) return;  // only write once per unique (op, params)
 
-   TuningContext* ctx = getTuningContext();
-  if (ctx->IsTuningEnabled() && !ctx->IsRecordUntunedEnabled()) {
-    InitRealtimeAppend(ctx->GetFilename(), ctx->GetTuningResultsValidator().GetAllValidators());
-
-    if (is_new && realtime_out_ && realtime_out_->good()) {
-      AppendResultLine(op_signature, params_signature, inserted);
-    }
+  TuningContext* ctx = getTuningContext();
+  const auto validators = ctx->GetTuningResultsValidator().GetAllValidators();
+  std::scoped_lock fl{realtime_file_mutex_};
+  if (force_persist ||
+      (ctx->IsTunableOpEnabled() && ctx->IsTuningEnabled() && !ctx->IsRecordUntunedEnabled())) {
+    InitRealtimeAppendLocked(ctx->GetFilename(), validators);
+    AppendResultLineLocked(op_signature, params_signature, inserted);
   }
+}
 
+void TuningResultsManager::Add(const std::string& op_signature, const std::string& params_signature, ResultEntry best) {
+  AddAndMaybePersist(op_signature, params_signature, std::move(best), /*force_persist=*/false);
 }
 
 void TuningResultsManager::RecordUntuned( std::ofstream& untuned_file, const std::string& op_signature,
@@ -248,6 +417,25 @@ void TuningResultsManager::RecordUntuned( std::ofstream& untuned_file, const std
   }
 }
 
+void TuningResultsManager::RecordBorrowed(const std::string& op_signature,
+    const std::string& params_signature,
+    ResultEntry entry) {
+  // Honoured for every caller, not just one that remembers to ask. Drops the
+  // record entirely, map included, rather than only skipping the file write:
+  // a kill switch that still mutated shared state would be a worse contract
+  // than one that does nothing. A managed process never writes results.
+  if (at::IsManagedTunableOp() || RecordBorrowedDisabledByEnv()) {
+    return;
+  }
+  // Otherwise always persists, and deliberately reads none of the mutable
+  // tuning flags: the reuse pass runs with tuning off and suppresses
+  // RecordUntuned for this shape precisely so it can record the borrow here,
+  // and nothing bulk-writes results_ at process exit. Keeping the override
+  // local to this entry point means recording a borrow cannot change what any
+  // other Add() caller writes.
+  AddAndMaybePersist(op_signature, params_signature, std::move(entry), /*force_persist=*/true);
+}
+
 void TuningResultsManager::ClearUntuned() {
   std::scoped_lock l{lock_};
   untuned_results_.clear();
@@ -264,9 +452,7 @@ void TuningResultsManager::ClearAll() {
   CloseRealtimeAppend();
 }
 
-void TuningResultsManager::InitRealtimeAppend(const std::string& filename, const std::unordered_map<std::string, std::string>& validators) {
-  std::scoped_lock fl{realtime_file_mutex_};
-
+void TuningResultsManager::InitRealtimeAppendLocked(const std::string& filename, const std::unordered_map<std::string, std::string>& validators) {
   if (realtime_out_ && realtime_out_->good() && realtime_filename_ == filename) {
     return;
   }
@@ -310,9 +496,7 @@ void TuningResultsManager::InitRealtimeAppend(const std::string& filename, const
   realtime_filename_ = filename;
 }
 
-void TuningResultsManager::AppendResultLine(const std::string& op_sig, const std::string& param_sig, const ResultEntry& result) {
-  std::scoped_lock fl{realtime_file_mutex_};
-
+void TuningResultsManager::AppendResultLineLocked(const std::string& op_sig, const std::string& param_sig, const ResultEntry& result) {
   if(!realtime_out_ || !realtime_out_->good()) {
     return;
   }
@@ -594,6 +778,8 @@ TuningContext::TuningContext() :
     enable_{false},
     tuning_enable_{true},
     record_untuned_enable_{false},
+    nearest_match_enable_{false},
+    record_borrowed_enable_{false},
     manager_initialized_{false},
     numerics_check_enable_{false},
     max_tuning_duration_ms_{30},
@@ -626,16 +812,27 @@ TuningContext::~TuningContext() {
 }
 
 void TuningContext::EnableTunableOp(bool value) {
+  if (at::IsManagedTunableOp()) {
+    TORCH_WARN_ONCE("EnableTunableOp (torch.cuda.tunable.enable) has no effect "
+        "in managed TunableOp mode; each call's TunableOpExecutionBinding decides.");
+  }
+  at::detail::SetLegacyTunableOpRequested(value);
   enable_ = value;
   if (value) {
     TUNABLE_LOG1("Enable TunableOp");
   }
   else {
     TUNABLE_LOG1("Disable TunableOp");
+    manager_.CloseRealtimeAppend();
   }
 }
 
 bool TuningContext::IsTunableOpEnabled() const {
+  if (at::IsManagedTunableOp()) {
+    const auto& binding = at::GetTunableOpBinding();
+    return binding && binding->permission == at::TunableOpPermission::Enabled &&
+        binding->results && binding->device == c10::cuda::current_device();
+  }
   static const bool eval = c10::utils::get_env("PYTORCH_TUNABLEOP_ENABLED") == "1";
   if (eval) {
     return true;
@@ -644,19 +841,29 @@ bool TuningContext::IsTunableOpEnabled() const {
 }
 
 void TuningContext::EnableTuning(bool value) {
+  if (at::IsManagedTunableOp()) {
+    TORCH_WARN_ONCE("EnableTuning (torch.cuda.tunable.tuning_enable) has no effect "
+        "in managed TunableOp mode; a managed process never tunes.");
+  }
   tuning_enable_ = value;
   if (value) {
     TUNABLE_LOG1("Enable Tuning for TunableOp");
   }
   else {
     TUNABLE_LOG1("Disable Tuning for TunableOp");
+    manager_.CloseRealtimeAppend();
   }
 }
 
 void TuningContext::EnableRecordUntuned(bool value) {
+  if (at::IsManagedTunableOp()) {
+    TORCH_WARN_ONCE("EnableRecordUntuned (torch.cuda.tunable.record_untuned_enable) "
+        "has no effect in managed TunableOp mode; a managed process never records untuned GEMMs.");
+  }
   record_untuned_enable_ = value;
   if (value) {
     TUNABLE_LOG1("Enable Record Untuned for TunableOp");
+    manager_.CloseRealtimeAppend();
   } else {
     TUNABLE_LOG1("Disable Record Untuned for TunableOp");
     TUNABLE_LOG1("Closing Untuned GEMM Results File");
@@ -666,10 +873,17 @@ void TuningContext::EnableRecordUntuned(bool value) {
 }
 
 void TuningContext::EnableWildcardFallback(bool value) {
+  if (at::IsManagedTunableOp()) {
+    TORCH_WARN_ONCE("EnableWildcardFallback (torch.cuda.tunable.wildcard_fallback_enable) "
+        "has no effect in managed TunableOp mode; lookups use exact matches only.");
+  }
   wildcard_fallback_enabled_ = value;
 }
 
 bool TuningContext::IsWildcardFallbackEnabled() const {
+  if (at::IsManagedTunableOp()) {
+    return false;
+  }
   static const bool eval = c10::utils::get_env("PYTORCH_TUNABLEOP_WILDCARD_FALLBACK") == "1";
   if (eval) {
     return true;
@@ -678,6 +892,9 @@ bool TuningContext::IsWildcardFallbackEnabled() const {
 }
 
 bool TuningContext::IsTuningEnabled() const {
+  if (at::IsManagedTunableOp()) {
+    return false;
+  }
   static const bool eval = c10::utils::get_env("PYTORCH_TUNABLEOP_TUNING") == "0";
   if (eval) {
     return false;
@@ -686,6 +903,9 @@ bool TuningContext::IsTuningEnabled() const {
 }
 
 bool TuningContext::IsRecordUntunedEnabled() const {
+  if (at::IsManagedTunableOp()) {
+    return false;
+  }
   static const bool eval = c10::utils::get_env("PYTORCH_TUNABLEOP_RECORD_UNTUNED") == "1";
   if (eval) {
     return true;
@@ -710,6 +930,56 @@ std::ofstream& TuningContext::GetUntunedFile(){
     untuned_file_ = std::ofstream(filename, std::ios::out | std::ios::app);
   }
   return untuned_file_;
+}
+
+void TuningContext::EnableNearestMatch(bool value) {
+  if (at::IsManagedTunableOp()) {
+    TORCH_WARN_ONCE("EnableNearestMatch has no effect in managed TunableOp mode; "
+        "lookups use exact matches only.");
+  }
+  nearest_match_enable_ = value;
+  if (value) {
+    TUNABLE_LOG1("Enable Nearest Match for TunableOp");
+  } else {
+    TUNABLE_LOG1("Disable Nearest Match for TunableOp");
+  }
+}
+
+bool TuningContext::IsNearestMatchEnabled() const {
+  if (at::IsManagedTunableOp()) {
+    return false;
+  }
+  // Same kill switch LookupNearest itself applies, so the pass's own check and
+  // the enforcement point cannot disagree. The member is the reuse pass's policy.
+  if (NearestMatchDisabledByEnv()) {
+    return false;
+  }
+  return nearest_match_enable_;
+}
+
+void TuningContext::EnableRecordBorrowed(bool value) {
+  if (at::IsManagedTunableOp()) {
+    TORCH_WARN_ONCE("EnableRecordBorrowed has no effect in managed TunableOp mode; "
+        "a managed process never writes results.");
+  }
+  record_borrowed_enable_ = value;
+  if (value) {
+    TUNABLE_LOG1("Enable Record Borrowed for TunableOp");
+  } else {
+    TUNABLE_LOG1("Disable Record Borrowed for TunableOp");
+  }
+}
+
+bool TuningContext::IsRecordBorrowedEnabled() const {
+  if (at::IsManagedTunableOp()) {
+    return false;
+  }
+  // Kill switch mirroring IsNearestMatchEnabled above; RecordBorrowed applies
+  // the same one itself.
+  if (RecordBorrowedDisabledByEnv()) {
+    return false;
+  }
+  return record_borrowed_enable_;
 }
 
 
@@ -878,6 +1148,9 @@ int TuningContext::GetRotatingBufferSize() const {
 }
 
 TuningResultsManager& TuningContext::GetTuningResultsManager() {
+  if (at::IsManagedTunableOp()) {
+    return manager_;
+  }
   c10::call_once(manager_init_once_, [this]() {
     manager_initialized_ = true;
     if (GetFilename().empty()) {
@@ -906,44 +1179,54 @@ TuningResults TuningContext::GetTuningResults() {
 }
 
 TuningStatus TuningContext::LoadTuningResults(const TuningResults& tr) {
-  TORCH_CHECK(GetTuningResultsValidator().ValidateAll(tr.validators));
+  TORCH_CHECK(
+      GetTuningResultsValidator().ValidateAll(tr.validators) != FAIL,
+      "LoadTuningResults: tuning results failed validation; "
+      "set PYTORCH_TUNABLEOP_VERBOSE=1 for details");
   GetTuningResultsManager().Load(tr.results);
   return OK;
 }
 
 void TuningContext::SetFilename(const std::string& filename, bool insert_device_ordinal) {
-  filename_ = filename;
-
-  if (filename_.empty()) {
-    return;
+  if (at::IsManagedTunableOp()) {
+    TORCH_WARN_ONCE("SetFilename (torch.cuda.tunable.set_filename) has no effect "
+        "on managed calls; load their results with LoadServingTunableOpResults.");
   }
+  std::string new_filename = filename;
 
-  if (insert_device_ordinal) {
+  if (!new_filename.empty() && insert_device_ordinal) {
     // differentiate filename based on device ordinal to avoid
     // use case of one process per device writing to same file
     std::string device = c10::str(int(c10::cuda::current_device()));
 
     // does filename contain %d to insert device ordinal in specific location?
     const std::string TOKEN("%d");
-    std::size_t found = filename_.find(TOKEN);
+    std::size_t found = new_filename.find(TOKEN);
     if (found != std::string::npos) {
-      filename_.replace(found, TOKEN.length(), device);
+      new_filename.replace(found, TOKEN.length(), device);
     }
     else {
       // no %d present, so append device ordinal before final '.'
-      found = filename_.rfind('.');
+      found = new_filename.rfind('.');
       if (found != std::string::npos) {
-        filename_.insert(found, device);
+        new_filename.insert(found, device);
       }
       else {
         // all else fails, just append
-        filename_.append(device);
+        new_filename.append(device);
       }
     }
   }
+
+  {
+    std::scoped_lock l{filename_mutex_};
+    filename_ = std::move(new_filename);
+  }
+  manager_.CloseRealtimeAppend();
 }
 
 std::string TuningContext::GetFilename() const {
+  std::scoped_lock l{filename_mutex_};
   return filename_;
 }
 

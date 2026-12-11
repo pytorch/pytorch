@@ -214,7 +214,7 @@ def can_pad(
     # In deterministic mode, we can't safely benchmark - disallow padding
     # Check this after other basic checks so force_shape_pad/autoheuristic can override
     if (
-        torch._inductor.config.deterministic
+        torch._inductor.config.deterministic_mode_enabled()
         and not torch._inductor.config.force_shape_pad
         and not torch._inductor.config.use_autoheuristic("pad_mm")
     ):
@@ -802,7 +802,7 @@ def _should_pad(
                 return ah_should_pad
 
         # AH didn't make a decision, so if we're in deterministic mode, we should return false
-        if torch._inductor.config.deterministic:
+        if torch._inductor.config.deterministic_mode_enabled():
             return False
 
         if ori_time is None:
@@ -1045,19 +1045,8 @@ def bmm_replace(mat1: Tensor, mat2: Tensor) -> Tensor:
 
 
 @functools.cache
-def _pad_mm_init(input_device: torch.device | None = None) -> None:
+def _pad_mm_init(device: str) -> None:
     from .joint_graph import patterns
-
-    if input_device:
-        device = str(input_device)
-    else:
-        if torch.cuda.is_available():
-            # workaround https://github.com/pytorch/pytorch/issues/97894
-            device = "cuda"
-        elif torch.xpu.is_available():
-            device = "xpu"
-        else:
-            device = "cpu"
 
     # sizes/values don't actually matter for initial trace
     # once we get a possible match we re-trace with the actual values and verify the match still holds

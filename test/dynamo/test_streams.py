@@ -18,6 +18,7 @@ from torch._dynamo.device_interface import (
 )
 from torch._dynamo.graph_bytecode_inputs import (
     CURRENT_STREAM_INDEX,
+    get_external_object_by_index,
     index_to_external_object_weakref,
     reset_user_object_tracking,
     store_user_object_weakrefs,
@@ -34,6 +35,7 @@ from torch.testing._internal.common_utils import (
     parametrize,
     requires_accelerator,
     requires_cuda,
+    requires_multigpu,
     requires_xpu,
     TEST_WITH_ROCM,
 )
@@ -210,6 +212,35 @@ class TestStreamsGeneric(torch._dynamo.test_case.TestCase):
         # The old getitem_out should have been erased; add_node now uses new_gi
         self.assertNotIn(getitem_out, set(graph.nodes))
         self.assertIn(new_gi, add_node.all_input_nodes)
+
+    def test_control_deps_does_not_keep_dead_nodes_alive(self) -> None:
+        # E.g. the unused forward outputs of a joint backward invoke_subgraph,
+        # which its partitioned backward subgraph no longer returns.
+        from torch._functorch._aot_autograd.streams import (
+            set_stream,
+            wrap_all_sync_nodes_with_control_deps,
+        )
+        from torch._inductor.fx_passes.control_dependencies import control_deps
+
+        graph = torch.fx.Graph()
+        inp = graph.placeholder("inp")
+        inp.meta["val"] = torch.ones(1)
+        dead = graph.call_function(torch.ops.aten.mul.Tensor, (inp, 2))
+        dead.meta["val"] = torch.ones(1)
+        live = graph.call_function(torch.ops.aten.add.Tensor, (inp, 1))
+        live.meta["val"] = torch.ones(1)
+        for node in (dead, live):
+            set_stream(node, 1)
+        graph.call_function(torch.ops.streams.record_event.default, (0, 1))
+        graph.output(live)
+        gm = torch.fx.GraphModule({}, graph)
+
+        wrap_all_sync_nodes_with_control_deps(gm)
+
+        (ctrl,) = graph.find_nodes(op="call_function", target=control_deps)
+        self.assertEqual(ctrl.args[0], (live,))
+        self.assertNotIn(dead, set(graph.nodes))
+        graph.lint()
 
     def test_registered_device_stream_event_in_graph_classes(self):
         class TestStream(torch.Stream):
@@ -751,6 +782,90 @@ class TestStreamsGeneric(torch._dynamo.test_case.TestCase):
             torch.compile(fn, backend="eager", fullgraph=True)(
                 torch.ones(2, 2, device="cpu")
             )
+
+    def _record_reconstructed_types(self):
+        """Build a (seen, record) pair where record appends the runtime type of
+        each argument. record is dynamo-disabled so it runs eagerly on whatever
+        the graph actually reconstructed instead of being traced."""
+        seen = []
+
+        @torch._dynamo.disable
+        def record(*objs):
+            seen.extend(type(obj) for obj in objs)
+
+        return seen, record
+
+    def _allow_in_graph_classes(self, *classes):
+        original = UserDefinedClassVariable._in_graph_classes
+        return patch.object(
+            UserDefinedClassVariable,
+            "_in_graph_classes",
+            staticmethod(lambda: original() | set(classes)),
+        )
+
+    def test_stream_event_subclass_preserved_across_graph_break(self):
+        # A stream/event created inside the graph is rebuilt from emitted
+        # bytecode in the resumed frame. The subclass has to survive that
+        # rebuild: backends downcast the result to their own stream/event type.
+        class MyStream(torch.Stream):
+            pass
+
+        class MyEvent(torch.Event):
+            pass
+
+        seen, record = self._record_reconstructed_types()
+
+        def fn(x):
+            stream = MyStream()
+            event = MyEvent()
+            torch._dynamo.graph_break()
+            record(stream, event)
+            return x + 1
+
+        with self._allow_in_graph_classes(MyStream, MyEvent):
+            compiled = torch.compile(fn, backend="eager", fullgraph=False)
+            x = torch.ones(2, 2)
+            self.assertEqual(compiled(x), x + 1)
+
+        self.assertEqual(seen, [MyStream, MyEvent])
+
+    def test_stream_subclass_change_recompiles_and_reconstructs(self):
+        class FirstStream(torch.Stream):
+            pass
+
+        class SecondStream(torch.Stream):
+            pass
+
+        class MyEvent(torch.Event):
+            pass
+
+        seen, record = self._record_reconstructed_types()
+        stream_cls = FirstStream
+
+        def fn(x):
+            stream = stream_cls()
+            event = MyEvent()
+            torch._dynamo.graph_break()
+            record(stream, event)
+            return x + 1
+
+        counter = torch._dynamo.testing.CompileCounter()
+        with self._allow_in_graph_classes(FirstStream, SecondStream, MyEvent):
+            compiled = torch.compile(fn, backend=counter, fullgraph=False)
+            x = torch.ones(2, 2)
+            self.assertEqual(compiled(x), x + 1)
+            frame_count = counter.frame_count
+            self.assertEqual(compiled(x), x + 1)
+            self.assertEqual(counter.frame_count, frame_count)
+            self.assertEqual(seen, [FirstStream, MyEvent] * 2)
+
+            # Rebinding the cell must invalidate the guard, and the rebuilt
+            # graph must reconstruct the new subclass rather than the old one.
+            stream_cls = SecondStream
+            self.assertEqual(compiled(x), x + 1)
+            self.assertGreater(counter.frame_count, frame_count)
+
+        self.assertEqual(seen[-2:], [SecondStream, MyEvent])
 
 
 @requires_accelerator
@@ -2477,6 +2592,101 @@ class GraphModule(torch.nn.Module):
             "Expected control_deps nodes in backward graph for stream synchronization",
         )
 
+    def test_nested_compile_region_backward_cross_stream_grad(self, device) -> None:
+        # Both regions produce a gradient for x and they are summed on the side
+        # stream, so the default-stream gradient needs a sync_dealloc.
+        side = torch.Stream(device=device)
+
+        @torch.compiler.nested_compile_region
+        def region(x, w):
+            return torch.nn.functional.silu(x @ w) + x * 0.25
+
+        def fn(x, w1, w2):
+            a = region(x, w1)
+            e0 = torch.Event(device=device)
+            e0.record()
+            with side:
+                side.wait_event(e0)
+                b = region(x, w2)
+                e1 = torch.Event(device=device)
+                e1.record()
+            torch.accelerator.current_stream(device).wait_event(e1)
+            return a + b
+
+        inps = [
+            torch.randn(8, 16, device=device, requires_grad=True),
+            torch.randn(16, 16, device=device, requires_grad=True),
+            torch.randn(16, 16, device=device, requires_grad=True),
+        ]
+        ref_inps = [inp.detach().clone().requires_grad_() for inp in inps]
+        fn(*ref_inps).sum().backward()
+        actual, _, _, bw_graphs = extract_graph(fn, *inps)
+        actual.sum().backward()
+        torch.accelerator.synchronize()
+        self.assertEqual([inp.grad for inp in inps], [inp.grad for inp in ref_inps])
+
+        (bw_gm,) = bw_graphs
+        record_op = torch.ops.streams.record_event.default
+        record_event_streams = {
+            node.args[0]: node.args[1]
+            for gm in bw_gm.modules()
+            if isinstance(gm, torch.fx.GraphModule)
+            for node in gm.graph.find_nodes(op="call_function", target=record_op)
+        }
+        dealloc_op = torch.ops.streams.sync_dealloc.default
+        (sync_dealloc,) = bw_gm.graph.find_nodes(op="call_function", target=dealloc_op)
+        event, stream, _ = sync_dealloc.args
+        # The allocating (default) stream must wait for the side stream that
+        # recorded the event after the last use.
+        current = torch.accelerator.current_stream(device)
+        recording_stream = record_event_streams[event]
+        self.assertEqual(get_external_object_by_index(stream), current)
+        self.assertEqual(get_external_object_by_index(recording_stream), side)
+
+    def test_sync_dealloc_waits_on_allocating_stream(self, device) -> None:
+        # The default stream's timeline is only built after the a -> b dealloc
+        # inserted its unannotated sync_dealloc, which the walk for c can stop
+        # on. c's wait must still be on c's (default) stream.
+        import itertools
+
+        from torch._functorch._aot_autograd import streams
+
+        graph = torch.fx.Graph()
+        inp = graph.placeholder("inp")
+        inp.meta["val"] = torch.ones(4, device=device)
+        big = graph.placeholder("big")
+        big.meta["val"] = torch.ones(1024, 1024, device=device)
+
+        def bwd_node(target, args, stream, shape):
+            node = graph.call_function(target, args)
+            node.meta["partitioner_tag"] = "is_backward"
+            node.meta["val"] = torch.empty(shape, device=device)
+            if stream is not None:
+                streams.set_stream(node, stream)
+            return node
+
+        a = bwd_node(torch.ops.aten.mul.Tensor, (big, 2), 1, (1024, 1024))
+        c = bwd_node(torch.ops.aten.mul.Tensor, (inp, 2), None, (4,))
+        b = bwd_node(torch.ops.aten.add.Tensor, (a, 1), 2, (1024, 1024))
+        d = bwd_node(torch.ops.aten.mm.default, (big, big), 1, (1024, 1024))
+        e = bwd_node(torch.ops.aten.add.Tensor, (d, c), 1, (1024, 1024))
+        graph.output((b, e))
+        gm = torch.fx.GraphModule({}, graph)
+
+        events = itertools.count(100)
+        with (
+            patch.object(streams, "new_event", side_effect=lambda: next(events)),
+            patch.object(streams, "get_current_stream", return_value=0),
+        ):
+            streams.sync_deallocations(gm)
+
+        dealloc_op = torch.ops.streams.sync_dealloc.default
+        waits = {
+            node.args[2]: node.args[1]
+            for node in graph.find_nodes(op="call_function", target=dealloc_op)
+        }
+        self.assertEqual(waits, {a: 1, c: 0})
+
     def test_record_stream(self, device):
         backend = torch._dynamo.testing.EagerAndRecordGraphs()
 
@@ -3251,6 +3461,9 @@ class <lambda>(torch.nn.Module):
             return z0, z
 
         inp = (torch.ones(2, 2, device=device), torch.ones(2, 2, device=device))
+        # The inputs are filled on the current stream and first read on s,
+        # which does not wait for it.
+        torch.accelerator.synchronize()
         expected = fn(*inp)
         (
             actual,
@@ -3276,6 +3489,9 @@ class <lambda>(torch.nn.Module):
             return z
 
         inp = (torch.ones(2, 2, device=device), torch.ones(2, 2, device=device))
+        # The inputs are filled on the current stream and first read on s,
+        # which does not wait for it.
+        torch.accelerator.synchronize()
         expected = fn(*inp)
         (
             actual,
@@ -3325,6 +3541,9 @@ class <lambda>(torch.nn.Module):
             return z0, z
 
         inp = (torch.ones(2, 2, device=device), torch.ones(2, 2, device=device))
+        # The inputs are filled on the current stream and first read on s,
+        # which does not wait for it.
+        torch.accelerator.synchronize()
         expected = fn(*inp)
         (
             actual,
@@ -3337,6 +3556,139 @@ class <lambda>(torch.nn.Module):
         graph_str = print_graph(fw_graphs[0])
         self.assertIn("sync_dealloc", graph_str)
         self.assertIn("record_event", graph_str)
+
+    @parametrize("preexisting", (True, False))
+    def test_del_global_multi_stream_sync_dealloc(self, device, preexisting):
+        def fn(x, y):
+            global _stream_del_global_sync_dealloc
+            s = torch.Stream(device=device)
+            e = torch.Event(device=device)
+            _stream_del_global_sync_dealloc = x
+            if preexisting:
+                z0 = _stream_del_global_sync_dealloc + 1
+            else:
+                z0 = x + 1
+            with s:
+                z = torch.add(x, y)
+                e.record()
+            e.wait()
+            del _stream_del_global_sync_dealloc
+            return z0, z
+
+        inp = (torch.ones(2, 2, device=device), torch.ones(2, 2, device=device))
+        torch.accelerator.synchronize()
+        expected = fn(*inp)
+        _name = "_stream_del_global_sync_dealloc"
+        with patch.dict(globals(), {_name: inp[0]} if preexisting else {}):
+            self.assertEqual(_name in globals(), preexisting)
+            (
+                actual,
+                _,
+                fw_graphs,
+                _,
+            ) = extract_graph(fn, *inp)
+            self.assertEqual(len(fw_graphs), 1)
+            self.assertEqual(expected, actual)
+            graph_str = print_graph(fw_graphs[0])
+            self.assertIn("sync_dealloc", graph_str)
+            self.assertIn("record_event", graph_str)
+            self.assertNotIn(_name, globals())
+
+    # The deleted pre-existing tensor's dealloc is not synced: tracking its
+    # identity would need a guard on the tensor, which globals do not carry.
+    @unittest.expectedFailure
+    def test_del_global_preexisting_tensor_sync_dealloc(self, device):
+        def fn(x, y):
+            global _stream_del_global_preexisting
+            s = torch.Stream(device=device)
+            e = torch.Event(device=device)
+            z0 = _stream_del_global_preexisting + 1
+            with s:
+                z = torch.add(_stream_del_global_preexisting, y)
+                e.record()
+            e.wait()
+            del _stream_del_global_preexisting
+            return z0, z
+
+        inp = (torch.ones(2, 2, device=device), torch.ones(2, 2, device=device))
+        # The inputs are filled on the current stream and first read on s,
+        # which does not wait for it.
+        torch.accelerator.synchronize()
+        with patch.dict(globals(), {"_stream_del_global_preexisting": inp[0]}):
+            expected = fn(*inp)
+            self.assertNotIn("_stream_del_global_preexisting", globals())
+            globals()["_stream_del_global_preexisting"] = inp[0]
+
+            (
+                actual,
+                _,
+                fw_graphs,
+                _,
+            ) = extract_graph(fn, *inp)
+            self.assertEqual(len(fw_graphs), 1)
+            self.assertEqual(expected, actual)
+            graph_str = print_graph(fw_graphs[0])
+            self.assertIn("sync_dealloc", graph_str)
+            self.assertNotIn("_stream_del_global_preexisting", globals())
+
+    def test_del_global_same_stream_no_sync_dealloc(self, device):
+        def fn(x, y):
+            global _stream_del_global
+            s = torch.Stream(device=device)
+            e = torch.Event(device=device)
+            with s:
+                _stream_del_global = x
+                z = torch.add(_stream_del_global, y)
+                del _stream_del_global
+                e.record()
+            e.wait()
+            return z
+
+        inp = (torch.ones(2, 2, device=device), torch.ones(2, 2, device=device))
+        # The inputs are filled on the current stream and first read on s,
+        # which does not wait for it.
+        torch.accelerator.synchronize()
+        expected = fn(*inp)
+        with patch.dict(globals(), {"_stream_del_global": inp[0]}):
+            (
+                actual,
+                _,
+                fw_graphs,
+                _,
+            ) = extract_graph(fn, *inp)
+            self.assertEqual(len(fw_graphs), 1)
+            self.assertEqual(expected, actual)
+            graph_str = print_graph(fw_graphs[0])
+            self.assertNotIn("sync_dealloc", graph_str)
+
+    def test_del_global_crossfile_multi_stream_sync_dealloc(self, device):
+        try:
+            from . import mock_store_global_crossfile_inline as mod
+        except ImportError:
+            import mock_store_global_crossfile_inline as mod
+
+        def fn(x, y):
+            return mod.store_then_delete_multi_stream_tensor_fn(x, y, device)
+
+        inp = (torch.ones(2, 2, device=device), torch.ones(2, 2, device=device))
+        # The inputs are filled on the current stream and first read on s,
+        # which does not wait for it.
+        torch.accelerator.synchronize()
+        expected = fn(*inp)
+        with patch.dict(
+            mod.__dict__, {"store_then_delete_multi_stream_tensor_value": inp[0]}
+        ):
+            (
+                actual,
+                _,
+                fw_graphs,
+                _,
+            ) = extract_graph(fn, *inp)
+            self.assertEqual(len(fw_graphs), 1)
+            self.assertEqual(expected, actual)
+            graph_str = print_graph(fw_graphs[0])
+            self.assertIn("sync_dealloc", graph_str)
+            self.assertIn("record_event", graph_str)
 
     def test_del_subscr_multi_stream_sync_dealloc(self, device):
         def fn(x, y):
@@ -3352,6 +3704,9 @@ class <lambda>(torch.nn.Module):
             return z0, z
 
         inp = (torch.ones(2, 2, device=device), torch.ones(2, 2, device=device))
+        # The inputs are filled on the current stream and first read on s,
+        # which does not wait for it.
+        torch.accelerator.synchronize()
         expected = fn(*inp)
         (
             actual,
@@ -3798,6 +4153,91 @@ class TestStreamsCUDASpecific(torch._dynamo.test_case.TestCase):
         x = torch.zeros(1, device="cuda")
         compiled = torch.compile(fn_cuda_stream, backend="eager", fullgraph=True)
         self.assertEqual(compiled(x), fn_cuda_stream(x))
+
+    @requires_multigpu
+    def test_cuda_current_stream_other_device(self):
+        def fn(x):
+            return torch.cuda.current_stream(1)
+
+        def key(s):
+            return s.device_index, s.stream_id
+
+        x = torch.zeros(1, device="cuda:0")
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        self.assertEqual(key(compiled(x)), key(fn(x)))
+        s = torch.cuda.Stream(device=1)
+        with torch.cuda.stream(s):
+            self.assertEqual(key(compiled(x)), key(s))
+        self.assertEqual(counter.frame_count, 1, "stream switch must not recompile")
+
+        # In-graph uses must reference the minted registry slot, not slot 0
+        # (a returned stream is rebuilt from its source and never reads it).
+        idxs = []
+
+        def backend(gm, *args):
+            for n in gm.graph.nodes:
+                if n.op == "call_function" and "synchronize_stream" in str(n.target):
+                    idxs.append(n.args[0])
+            return gm.forward
+
+        def fn_sync(x):
+            torch.cuda.current_stream(1).synchronize()
+            torch.cuda.current_stream().synchronize()
+            return x + 1
+
+        torch.compile(fn_sync, backend=backend, fullgraph=True)(x)
+        self.assertEqual(len(idxs), 2)
+        self.assertNotEqual(idxs[0], CURRENT_STREAM_INDEX)
+        self.assertEqual(idxs[1], CURRENT_STREAM_INDEX)
+
+    @requires_multigpu
+    def test_cuda_current_stream_queries_distinct_objects(self):
+        """Separate current_stream(1) queries return distinct objects, as in eager."""
+
+        def fn(x, side):
+            a = torch.cuda.current_stream(1)
+            with torch.cuda.stream(side):
+                b = torch.cuda.current_stream(1)
+            return x + 1, a is b, a == b, a, b
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        with torch.cuda.device(0):
+            side = torch.cuda.Stream(device=0)
+            x = torch.zeros(1, device="cuda:0")
+            result = compiled(x, side)
+        eager = fn(x, side)
+        self.assertEqual(result[0], eager[0])
+        self.assertFalse(result[1])
+        self.assertTrue(result[2])
+        self.assertIsNot(result[3], result[4])
+        # Compare by (device_index, stream_id): the compiled side rebuilds
+        # streams as plain torch.Stream, which torch.cuda.Stream == rejects.
+        for got, exp in zip(result[3:], eager[3:]):
+            self.assertEqual(
+                (got.device_index, got.stream_id), (exp.device_index, exp.stream_id)
+            )
+
+    def test_cuda_current_stream_no_index_inside_stream_context(self):
+        """An indexless device argument means the current stream of the
+        tracked device: inside a stream context entered in the compiled
+        function, that is the context's stream."""
+
+        def fn(x, s, arg):
+            with torch.cuda.stream(s):
+                return torch.cuda.current_stream(arg), x + 1
+
+        s = torch.cuda.Stream()
+        x = torch.zeros(2, device="cuda")
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        for name, arg in (("str", "cuda"), ("torch.device", torch.device("cuda"))):
+            with self.subTest(form=name):
+                got = compiled(x, s, arg)[0]
+                self.assertEqual(
+                    (got.device_index, got.stream_id),
+                    (s.device_index, s.stream_id),
+                )
 
     def test_cuda_current_stream_with_entered_stream(self):
         """Verify that torch.cuda.current_stream().cuda_stream returns the

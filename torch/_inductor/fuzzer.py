@@ -458,6 +458,7 @@ MODULE_DEFAULTS: dict[str, ConfigType] = {
         "cpp.cxx": DEFAULT,  # Out of Scope
         "TYPE_CHECKING": DEFAULT,  # Not a config
         "max_autotune_pointwise": DEFAULT,  # Timing
+        "max_autotune_reduction": DEFAULT,  # Timing
         "max_autotune_gemm": DEFAULT,  # Timing, re-enable when autotune speed improvements merged.
         "max_autotune_gemm_backends": DEFAULT,  # Timing
         "max_autotune_conv_backends": DEFAULT,  # Timing
@@ -716,12 +717,17 @@ class ConfigFuzzer:
         """
         Tests a config by calling the function produced by the factory function.
         """
-        original_handler = signal.signal(signal.SIGALRM, self.timeout_handler)
-        signal.alarm(self.test_timeout)
+        has_alarm = hasattr(signal, "SIGALRM")
+        original_handler = (
+            signal.signal(signal.SIGALRM, self.timeout_handler) if has_alarm else None
+        )
+        if has_alarm:
+            signal.alarm(self.test_timeout)
         print(f"Testing config {config}")
         config_tuple = tuple(config.keys())
         if ret := results.lookup(config_tuple):
-            signal.signal(signal.SIGALRM, original_handler)
+            if has_alarm:
+                signal.signal(signal.SIGALRM, original_handler)
             return ret
 
         def print_config() -> None:
@@ -741,7 +747,8 @@ class ConfigFuzzer:
             print_traceback: bool,
             exc: Exception | None,
         ) -> Status:
-            signal.signal(signal.SIGALRM, original_handler)
+            if has_alarm:
+                signal.signal(signal.SIGALRM, original_handler)
             print(f"{message} with config combination:")
             print_config()
             if exc:
