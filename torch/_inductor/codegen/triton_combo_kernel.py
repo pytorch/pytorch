@@ -1817,6 +1817,25 @@ class ComboKernel(Kernel):
 
         return code.getvalue()
 
+    def benchmark_index_highs(self) -> dict[str, int]:
+        """Buffers every sub-kernel that uses them fills with random indices,
+        as in TritonKernel.benchmark_index_highs, mapped to the smallest high."""
+        highs: dict[str, int] = {}
+        zero_buffers = OrderedSet[str]()
+        for sub_kernel in self.sub_kernels:
+            sub_highs = sub_kernel.benchmark_index_highs()
+            args = sub_kernel.args
+            for name in (
+                *args.input_buffers,
+                *args.output_buffers,
+                *args.inplace_buffers,
+            ):
+                if name in sub_highs:
+                    highs[name] = min(highs.get(name, sub_highs[name]), sub_highs[name])
+                else:
+                    zero_buffers.add(name)
+        return {name: high for name, high in highs.items() if name not in zero_buffers}
+
     def codegen_kernel_benchmark(self, num_gb: float) -> IndentedBuffer:
         """
         Generates Python code for benchmarking this combo kernel.
@@ -1830,6 +1849,7 @@ class ComboKernel(Kernel):
         """
         result = IndentedBuffer()
         _argdefs, call_args, signature, _ = self.args.python_argdefs()
+        index_highs = self.benchmark_index_highs()
         result.writelines(["", "", "def get_args():"])
         with result.indent():
             name_cnt = itertools.count()
@@ -1840,8 +1860,13 @@ class ComboKernel(Kernel):
                 if buf:
                     size = V.graph.sizevars.optimization_hints(buf.get_size())
                     stride = V.graph.sizevars.optimization_hints(buf.get_stride())
+                    int_high = (
+                        f", int_high={index_highs[arg_name]}"
+                        if arg_name in index_highs
+                        else ""
+                    )
                     result.writeline(
-                        f"{var_name} = rand_strided({size}, {stride}, device='{coor_device_str(buf.get_device())}', dtype={buf.get_dtype()})"
+                        f"{var_name} = rand_strided({size}, {stride}, device='{coor_device_str(buf.get_device())}', dtype={buf.get_dtype()}{int_high})"
                     )
                 elif arg_name in V.graph.constants:
                     # note that random seed is put in V.graph.constants

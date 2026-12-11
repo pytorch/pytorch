@@ -549,6 +549,127 @@ class TestKernelBenchmark(TestCase):
             f"print_performance(fn, times=times, repeat=repeat, device='{GPU_TYPE}')"
         ).run(src)
 
+    def get_benchmark_int_args(self, templates_only=False):
+        """Integer tensors that the get_args() of each compiled kernel creates."""
+
+        def is_template(mod):
+            with open(mod.__file__) as f:
+                return "@triton_heuristics.template" in f.read()
+
+        int_args = []
+        for mod in PyCodeCache.modules:
+            if (
+                hasattr(mod, "get_args")
+                and not hasattr(mod, "benchmark_compiled_module")
+                and (not templates_only or is_template(mod))
+            ):
+                int_args += [
+                    a
+                    for a in mod.get_args()
+                    if isinstance(a, torch.Tensor)
+                    and not a.dtype.is_floating_point
+                    and a.dtype != torch.bool
+                ]
+        return int_args
+
+    def test_get_args_random_indices_for_gather(self):
+        # A gather benchmarked on all-zero indices reads one row from cache.
+        @torch.compile
+        def f(table, idx, idx2):
+            return table.index_select(0, idx) + torch.nn.functional.embedding(
+                idx2, table
+            )
+
+        table = torch.randn(1000, 64, device=GPU_TYPE)
+        idx = torch.randint(0, 1000, (4096,), device=GPU_TYPE)
+        idx2 = torch.randint(0, 1000, (4096,), device=GPU_TYPE, dtype=torch.int32)
+        f(table, idx, idx2)
+        int_args = self.get_benchmark_int_args()
+        self.assertEqual(len(int_args), 2)
+        for a in int_args:
+            self.assertTrue(0 <= a.min() and a.max() < 1000)
+            self.assertGreater(a.unique().numel(), 1)
+
+    def test_get_args_random_indices_smallest_size(self):
+        # The same indices into two tables are drawn below the smaller size.
+        @torch.compile
+        def f(big, small, idx):
+            return big[idx] + small[idx]
+
+        big = torch.randn(1000, 8, device=GPU_TYPE)
+        small = torch.randn(10, 8, device=GPU_TYPE)
+        idx = torch.randint(0, 10, (4096,), device=GPU_TYPE)
+        f(big, small, idx)
+        (a,) = self.get_benchmark_int_args()
+        self.assertTrue(0 <= a.min() and a.max() < 10)
+        self.assertGreater(a.unique().numel(), 1)
+
+    @unittest.skipIf(not IS_BIG_GPU, "templates need a big GPU")
+    @config.patch(
+        max_autotune=True,
+        max_autotune_gemm_backends="TRITON",
+        benchmark_template_fusion=False,
+    )
+    def test_get_args_random_indices_in_template_epilogue(self):
+        @torch.compile
+        def f(a, b, table, idx):
+            return torch.relu(a @ b) + table[idx]
+
+        a = torch.randn(256, 64, device=GPU_TYPE)
+        b = torch.randn(64, 64, device=GPU_TYPE)
+        table = torch.randn(1000, 64, device=GPU_TYPE)
+        idx = torch.randint(0, 1000, (256,), device=GPU_TYPE)
+        f(a, b, table, idx)
+        (a,) = self.get_benchmark_int_args(templates_only=True)
+        self.assertTrue(0 <= a.min() and a.max() < 1000)
+        self.assertGreater(a.unique().numel(), 1)
+
+    def test_get_args_computed_index_keeps_zeros(self):
+        # idx + 1 can leave the range for an element that is inside it.
+        @torch.compile
+        def f(table, idx):
+            return table[idx + 1]
+
+        table = torch.randn(1000, 8, device=GPU_TYPE)
+        idx = torch.randint(0, 999, (4096,), device=GPU_TYPE)
+        f(table, idx)
+        int_args = self.get_benchmark_int_args()
+        self.assertGreater(len(int_args), 0)
+        for a in int_args:
+            self.assertEqual(a.count_nonzero(), 0)
+
+    def test_get_args_searchsorted_sorter_keeps_zeros(self):
+        # The search reads seq[sorter[i]] itself, unchecked.
+        @torch.compile
+        def f(seq, v, sorter, big):
+            return torch.searchsorted(seq, v, sorter=sorter) + big[sorter]
+
+        seq = torch.randn(16, device=GPU_TYPE)
+        sorter = seq.argsort()
+        v = torch.randn(16, device=GPU_TYPE)
+        big = torch.randn(1 << 20, device=GPU_TYPE)
+        f(seq, v, sorter, big)
+        int_args = self.get_benchmark_int_args()
+        self.assertGreater(len(int_args), 0)
+        for a in int_args:
+            self.assertEqual(a.count_nonzero(), 0)
+
+    def test_get_args_jagged_offsets_keep_zeros(self):
+        # Offsets must stay non-decreasing; random ones read past the values.
+        @torch.compile
+        def f(values, offsets):
+            return torch.ops.aten._jagged_to_padded_dense_forward(
+                values, [offsets], [16]
+            )
+
+        values = torch.randn(100, 8, device=GPU_TYPE)
+        offsets = torch.tensor([0, 10, 50, 100], device=GPU_TYPE)
+        f(values, offsets)
+        int_args = self.get_benchmark_int_args()
+        self.assertGreater(len(int_args), 0)
+        for a in int_args:
+            self.assertEqual(a.count_nonzero(), 0)
+
 
 if __name__ == "__main__":
     if HAS_GPU:
