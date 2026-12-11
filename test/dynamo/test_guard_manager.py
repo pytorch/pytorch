@@ -784,6 +784,27 @@ class RelationalAliasGuardTests(torch._dynamo.test_case.TestCase):
 
 
 class GuardManagerTests(torch._dynamo.test_case.TestCase):
+    def test_native_method_match(self):
+        receiver = []
+        count = sys.getrefcount(receiver)
+        guard = RootGuardManager()
+        guard.add_native_method_match_guard(receiver.count, ["count"], None)
+        self.assertEqual(sys.getrefcount(receiver), count)
+        self.assertTrue(guard.check(receiver.count))
+        self.assertFalse(guard.check([].count))
+        self.assertFalse(guard.check(receiver.index))
+        self.assertFalse(guard.check(mock.ANY))
+
+        guard = RootGuardManager()
+        guard.add_native_method_match_guard(dict.fromkeys, ["fromkeys"], None)
+        self.assertTrue(guard.check(dict.fromkeys))
+        self.assertFalse(guard.check(OrderedDict.fromkeys))
+
+        guard = RootGuardManager()
+        guard.add_native_method_match_guard(OrderedDict.fromkeys, ["fromkeys"], None)
+        base_method = dict.__dict__["fromkeys"].__get__(None, OrderedDict)
+        self.assertFalse(guard.check(base_method))
+
     hw_classification = HardwareClassification.GENERIC
 
     def test_empty_dict_identity_guard(self):
