@@ -44,6 +44,7 @@ from torch._subclasses.fake_tensor import (
     FakeTensor,
     in_kernel_invocation_manager,
     is_fake_tensor,
+    is_python_fake_tensor,
     maybe_get_fake_constant,
     maybe_get_fake_device,
     maybe_get_fake_dispatch_keys,
@@ -2155,7 +2156,7 @@ def _(
     return new_kwargs["input"]
 
 
-# same with multi_device_op_default, but return the input
+# same with multi_device_op_default, but return out
 @register_op_impl(aten.copy.out)
 @register_op_impl(aten.slice_scatter.out)
 def multi_device_op_out(
@@ -2168,7 +2169,7 @@ def multi_device_op_out(
         func, args=args, kwargs=kwargs, normalize_to_only_use_kwargs=True
     )
 
-    return new_kwargs["input"]
+    return new_kwargs["out"]
 
 
 @register_op_impl(aten.index_put.default)
@@ -2457,7 +2458,7 @@ def _fake_alias(
 def fake_alias(
     fake_mode: FakeTensorMode, func: OpOverload, x: FakeTensor
 ) -> FakeTensor | object:
-    if not isinstance(x, FakeTensor):  # noqa: ISINSTANCE_FAKE_TENSOR
+    if not is_python_fake_tensor(x):
         return NotImplemented
     return _fake_alias(fake_mode, x)
 
@@ -2538,6 +2539,14 @@ def make_fast_binary_impl(
             return slow("native fast path fallback")
 
         count_label("attempt fast")
+
+        if (
+            type_promotion_kind == ELEMENTWISE_TYPE_PROMOTION_KIND.ALWAYS_BOOL
+            and torch.fx.experimental._config.backed_size_oblivious
+        ):
+            # Workaround for https://github.com/pytorch/pytorch/issues/206411;
+            # remove once infer_size handles backed size-1 broadcasts.
+            return slow("backed size oblivious")
 
         # Fast path (based off of TensorIterator fast path).
         # Unfortunately, there is no way to easily deduplicate
@@ -2711,6 +2720,12 @@ def get_fast_op_impls() -> dict[OpOverload, Callable[..., Any]]:
         make_fast_binary_impl(
             torch._refs.div,
             type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT,
+        )
+    )
+    register_fast_op_impl(torch.ops.aten.ne.Tensor)(
+        make_fast_binary_impl(
+            torch._refs.ne,
+            type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.ALWAYS_BOOL,
         )
     )
     register_fast_op_impl(torch.ops.aten.detach.default)(fast_detach)

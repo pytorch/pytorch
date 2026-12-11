@@ -63,6 +63,32 @@ def get_padded_stride(shape, alignment_bytes, pad_output, itemsize):
     return tuple(new_strides)
 
 
+class PaddingAlignmentTest(TestCase):
+    @parametrize(
+        "dtype,alignment_bytes",
+        [
+            (torch.float16, 1),
+            (torch.float32, 1),
+            (torch.float32, 2),
+            (torch.float64, 1),
+            (torch.float64, 4),
+            (torch.complex128, 1),
+            (torch.complex128, 8),
+        ],
+    )
+    def test_sub_element_alignment_preserves_strides(self, dtype, alignment_bytes):
+        strides = [7, 1]
+        with config.patch(
+            padding_alignment_bytes=alignment_bytes, padding_stride_threshold=0
+        ):
+            padded = list(ir.Layout._pad_strides(strides, [3, 7], dtype))
+            self.assertEqual(strides, padded)
+            self.assertEqual(config.padding_alignment_bytes, alignment_bytes)
+
+
+instantiate_parametrized_tests(PaddingAlignmentTest)
+
+
 class LinearAndSoftmax(nn.Module):
     """
     It's very common that a transformer model will do a matmul and then

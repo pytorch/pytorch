@@ -47,7 +47,6 @@ from torch.testing._internal.common_device_type import (
     skipCPUIf,
     skipCUDAIf,
     skipMeta,
-    skipXPUIf,
 )
 from torch.testing._internal.common_dtype import floating_types_and_half
 from torch.testing._internal.common_utils import (
@@ -2211,6 +2210,14 @@ class TestNestedTensorDeviceType(NestedTensorTestCase):
             torch.nn.functional.softmax(nt_contiguous, -1),
             torch.nn.functional.softmax(nt_noncontiguous, -1),
         )
+
+    @onlyCUDA
+    @dtypes(torch.half, torch.bfloat16)
+    def test_softmax_dtype_float(self, device, dtype):
+        nt = random_nt(device, dtype, 4, (4, 4))
+        y = torch.nn.functional.softmax(nt, -1, dtype=torch.float)
+        self.assertEqual(y.dtype, torch.float)
+        self.assertEqual(y, torch.nn.functional.softmax(nt.to(torch.float), -1))
 
     def _test_bmm(self, device, dtype):
         # error case: not 3D tensors
@@ -7528,7 +7535,6 @@ torch.cuda.synchronize()
     # TODO: Remove these when ViewNestedFromBuffer, etc. are deprecated.
     @skipIfTorchDynamo("compiles internally")
     @skipCUDAIf(not SM70OrLater, "GPU capability is < SM70")
-    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/3093")
     @parametrize("use_legacy_api", [True, False])
     @skipCPUIf(True, "SDPA Math NT fallback causes failure: see issue #133644")
     @unittest.skipIf(
@@ -7551,6 +7557,15 @@ torch.cuda.synchronize()
         max_seqlen_value = 28
 
         torch.manual_seed(0)
+
+        # XPU has no fused SDPA kernel for nested inputs
+        if torch.device(device).type == "xpu":
+            sdp_backends = [torch.nn.attention.SDPBackend.MATH]
+        else:
+            sdp_backends = [
+                torch.nn.attention.SDPBackend.FLASH_ATTENTION,
+                torch.nn.attention.SDPBackend.EFFICIENT_ATTENTION,
+            ]
 
         class mha(torch.nn.Module):
             def __init__(self, use_legacy_api) -> None:
@@ -7581,12 +7596,7 @@ torch.cuda.synchronize()
                 k = key.view(bs, -1, n_heads, d_head).transpose(1, 2)
                 v = value.view(bs, -1, n_heads, d_head).transpose(1, 2)
 
-                with torch.nn.attention.sdpa_kernel(
-                    [
-                        torch.nn.attention.SDPBackend.FLASH_ATTENTION,
-                        torch.nn.attention.SDPBackend.EFFICIENT_ATTENTION,
-                    ]
-                ):
+                with torch.nn.attention.sdpa_kernel(sdp_backends):
                     attn_output = torch.nn.functional.scaled_dot_product_attention(
                         q,
                         k,
