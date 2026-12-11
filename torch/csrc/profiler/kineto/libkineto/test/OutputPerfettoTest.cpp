@@ -24,6 +24,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <system_error>
 #include <tuple>
 #include <vector>
 
@@ -54,7 +55,12 @@
 #include "TestUtils.h"
 #include "ThreadUtil.h"
 #include "TraceSpan.h"
+#include "include/Config.h"
 #include "output_perfetto.h"
+#include "src/ActivityLoggerFactory.h"
+#include "src/ActivityProfilerController.h"
+#include "src/ActivityTrace.h"
+#include "src/output_membuf.h"
 
 using namespace KINETO_NAMESPACE;
 using namespace libkineto::test;
@@ -4524,4 +4530,223 @@ TEST(
   EXPECT_EQ(
       renderStageGpuId,
       std::optional<int32_t>{static_cast<int32_t>(kUnknownParentId)});
+}
+
+TEST(OutputPerfettoTest, ActivityTraceSavePerfettoWritesToExactPath) {
+  const auto traceFile = createTempTraceFile(
+      "OutputPerfettoTest.activity_trace.", /*suffix=*/".pftrace");
+  const std::string& outputPath = traceFile.path();
+
+  Config cfg;
+  auto memLogger = std::make_unique<MemoryTraceLogger>(cfg);
+  memLogger->handleTraceStart({}, "");
+
+  const int32_t kPid = processId();
+  memLogger->handleDeviceInfo(DeviceInfo(kPid, 0, "cpu", "CPU"), 0);
+  memLogger->handleResourceInfo(
+      ResourceInfo(/*id=*/77, /*sortIndex=*/0, /*deviceId=*/kPid, "worker_t"),
+      0);
+
+  auto buffers = std::make_unique<ActivityBuffers>();
+  auto cpuBuf = std::make_unique<CpuTraceBuffer>();
+  cpuBuf->span = TraceSpan(1000, 3000, "PyTorch Profiler");
+  GenericTraceActivity act(
+      cpuBuf->span, ActivityType::CPU_OP, "aten::add_perfetto_save");
+  act.startTime = 1200;
+  act.endTime = 2400;
+  act.device = kPid;
+  act.resource = 77;
+  act.threadId = 77;
+  memLogger->handleGenericActivity(act);
+  buffers->cpu.push_back(std::move(cpuBuf));
+  memLogger->finalizeTrace(cfg, std::move(buffers), 3000);
+
+  ActivityLoggerFactory factory;
+  factory.addProtocol(
+      "file", TraceFormat::Perfetto, [](const std::string& path) {
+        return std::unique_ptr<ActivityLogger>(new PerfettoTraceLogger(
+            path, /*packet_compression_enabled=*/false));
+      });
+
+  ActivityTrace trace(std::move(memLogger), factory);
+  trace.save(outputPath, TraceFormat::Perfetto);
+
+  ASSERT_TRUE(std::filesystem::exists(outputPath));
+  EXPECT_FALSE(std::filesystem::exists(outputPath + ".tmp"));
+
+  bool foundOpName = false;
+  forEachTracePacket(outputPath, [&](const protozero::ConstBytes& pktBytes) {
+    perfetto::protos::pbzero::TracePacket_Decoder pkt(
+        pktBytes.data, pktBytes.size);
+    if (!pkt.has_interned_data()) {
+      return;
+    }
+    perfetto::protos::pbzero::InternedData_Decoder interned(
+        pkt.interned_data());
+    for (auto it = interned.event_names(); it; ++it) {
+      perfetto::protos::pbzero::EventName_Decoder ev(*it);
+      if (ev.has_name() &&
+          ev.name().ToStdString() == "aten::add_perfetto_save") {
+        foundOpName = true;
+      }
+    }
+  });
+  EXPECT_TRUE(foundOpName)
+      << "ActivityTrace::save(Perfetto) must emit GenericTraceActivity slices";
+}
+
+TEST(
+    OutputPerfettoTest,
+    ActivityTraceSavePerfettoReportsWriteErrorOnMissingDir) {
+  Config cfg;
+  auto memLogger = std::make_unique<MemoryTraceLogger>(cfg);
+  memLogger->handleTraceStart({}, "");
+  memLogger->finalizeTrace(cfg, std::make_unique<ActivityBuffers>(), 0);
+
+  ActivityLoggerFactory factory;
+  factory.addProtocol(
+      "file", TraceFormat::Perfetto, [](const std::string& path) {
+        return std::unique_ptr<ActivityLogger>(new PerfettoTraceLogger(
+            path, /*packet_compression_enabled=*/false));
+      });
+
+  ActivityTrace trace(std::move(memLogger), factory);
+  EXPECT_THROW(
+      trace.save(
+          "/kineto-test-nonexistent-dir/trace.pftrace", TraceFormat::Perfetto),
+      std::system_error);
+}
+
+TEST(OutputPerfettoTest, ActivityTraceSavePerfettoRejectsEmptyPath) {
+  Config cfg;
+  auto memLogger = std::make_unique<MemoryTraceLogger>(cfg);
+  memLogger->handleTraceStart({}, "");
+  memLogger->finalizeTrace(cfg, std::make_unique<ActivityBuffers>(), 0);
+
+  ActivityLoggerFactory factory;
+  factory.addProtocol(
+      "file", TraceFormat::Perfetto, [](const std::string& path) {
+        return std::unique_ptr<ActivityLogger>(new PerfettoTraceLogger(
+            path, /*packet_compression_enabled=*/false));
+      });
+
+  ActivityTrace trace(std::move(memLogger), factory);
+  for (const std::string& emptyUrl :
+       {std::string(""), std::string("file://")}) {
+    try {
+      trace.save(emptyUrl, TraceFormat::Perfetto);
+      FAIL() << "expected std::system_error for empty URL '" << emptyUrl << "'";
+    } catch (const std::system_error& err) {
+      EXPECT_EQ(err.code(), std::make_error_code(std::errc::invalid_argument));
+    }
+  }
+}
+
+TEST(OutputPerfettoTest, BaseActivityTraceInterfaceRejectsUnsupportedFormat) {
+  class LegacyJsonOnlyTrace : public ActivityTraceInterface {
+   public:
+    using ActivityTraceInterface::save;
+    void save(const std::string& path) override {
+      savedPath = path;
+    }
+    std::string savedPath;
+  };
+
+  LegacyJsonOnlyTrace trace;
+  trace.save("/tmp/legacy.json", TraceFormat::ChromeJson);
+  EXPECT_EQ(trace.savedPath, "/tmp/legacy.json");
+  EXPECT_THROW(
+      trace.save("/tmp/legacy.pftrace", TraceFormat::Perfetto),
+      std::invalid_argument);
+}
+
+#ifdef KINETO_HAS_PERFETTO
+TEST(
+    OutputPerfettoTest,
+    ActivityProfilerControllerRegistersFilePerfettoFactory) {
+  const auto traceFile = createTempTraceFile(
+      "OutputPerfettoTest.controller_factory.", /*suffix=*/".pftrace");
+  const std::string& outputPath = traceFile.path();
+
+  auto logger = ActivityProfilerController::loggerFactory().makeLogger(
+      "file://" + outputPath, TraceFormat::Perfetto);
+  ASSERT_NE(logger, nullptr);
+
+  Config cfg;
+  logger->handleTraceStart({}, "");
+  GenericTraceActivity act;
+  act.startTime = 1000;
+  act.endTime = 2000;
+  act.activityType = ActivityType::CPU_OP;
+  act.activityName = "controller_factory_op";
+  act.device = processId();
+  act.resource = 42;
+  act.threadId = 42;
+  logger->handleGenericActivity(act);
+  logger->finalizeTrace(cfg, std::make_unique<ActivityBuffers>(), 2000);
+
+  EXPECT_FALSE(logger->writeError());
+  ASSERT_TRUE(std::filesystem::exists(outputPath));
+  EXPECT_GT(std::filesystem::file_size(outputPath), 0u);
+}
+#endif
+
+TEST(OutputPerfettoTest, CStringPathConstructorBindsToPathNotBool) {
+  const auto traceFile = createTempTraceFile(
+      "OutputPerfettoTest.cstr_ctor.", /*suffix=*/".pftrace");
+  const std::string& outputPath = traceFile.path();
+
+  Config cfg;
+  PerfettoTraceLogger logger(
+      outputPath.c_str(), /*packet_compression_enabled=*/false);
+  logger.handleTraceStart({}, "");
+  logger.finalizeTrace(cfg, std::make_unique<ActivityBuffers>(), 0);
+
+  EXPECT_FALSE(logger.writeError());
+  ASSERT_TRUE(std::filesystem::exists(outputPath));
+  EXPECT_FALSE(std::filesystem::exists(outputPath + ".tmp"));
+  EXPECT_GT(std::filesystem::file_size(outputPath), 0u);
+}
+
+TEST(OutputPerfettoTest, FinalizeTraceCleansUpTempFileOnRenameFailure) {
+  const auto tempDir =
+      createTempTraceFile("OutputPerfettoTest.rename_fail_dir.", /*suffix=*/"");
+  const std::string dirPath = tempDir.path();
+  std::error_code ec;
+  std::filesystem::remove(dirPath, ec);
+  ASSERT_TRUE(std::filesystem::create_directory(dirPath, ec)) << ec.message();
+
+  Config cfg;
+  {
+    PerfettoTraceLogger logger(dirPath, /*packet_compression_enabled=*/false);
+    logger.handleTraceStart({}, "");
+    logger.finalizeTrace(cfg, std::make_unique<ActivityBuffers>(), 0);
+
+    EXPECT_TRUE(logger.writeError());
+    EXPECT_FALSE(std::filesystem::exists(dirPath + ".tmp"))
+        << "failed rename must clean up the temporary .tmp file";
+  }
+
+  std::filesystem::remove(dirPath, ec);
+}
+
+TEST(OutputPerfettoTest, DestructorCleansUpOrphanedTempFileWithoutFinalize) {
+  const auto traceFile = createTempTraceFile(
+      "OutputPerfettoTest.destructor_orphan.", /*suffix=*/".pftrace");
+  const std::string& outputPath = traceFile.path();
+  std::error_code ec;
+  std::filesystem::remove(outputPath, ec);
+
+  {
+    PerfettoTraceLogger logger(
+        outputPath, /*packet_compression_enabled=*/false);
+    logger.handleTraceStart({}, "");
+    ASSERT_TRUE(std::filesystem::exists(outputPath + ".tmp"));
+    // Destroy without calling 3-arg finalizeTrace(config, ...).
+  }
+
+  EXPECT_FALSE(std::filesystem::exists(outputPath + ".tmp"))
+      << "destructor must remove unfinished .tmp file";
+  EXPECT_FALSE(std::filesystem::exists(outputPath))
+      << "unfinalized trace must not be published to the final path";
 }
