@@ -45,7 +45,7 @@ import unittest
 import unittest.mock as mock
 import weakref
 from dataclasses import dataclass
-from types import CellType, CodeType, FunctionType, ModuleType
+from types import CellType, CodeType, FunctionType
 from typing import Any, cast, NoReturn
 from weakref import ReferenceType
 
@@ -78,9 +78,9 @@ from torch.utils._typing_utils import not_none
 
 from . import config, decorators, exc, graph_break_hints, trace_rules
 from ._cprofile import maybe_cprofile
+from ._has_tensor_in_frame import has_tensor_in_frame
 from ._preserve_global_state import preserve_global_state
 from ._recompile_reasons import get_and_maybe_log_recompilation_reasons
-from ._torch_patcher import TorchPatcher
 from .backends.registry import _is_registered_backend
 from .bytecode_analysis import remove_dead_code
 from .bytecode_transformation import (
@@ -101,7 +101,6 @@ from .eval_frame import (
     _get_cache_entries_for_region,
     _get_total_cache_entry_count,
     add_skip_reason,
-    always_optimize_code_objects,
     Constraint,
     dynamo_tls,
     get_eval_frame_isolate_recompiles_id,
@@ -142,7 +141,6 @@ from .symbolic_convert import (
     LocalState,
     SpeculationLog,
 )
-from .trace_rules import is_numpy
 from .types import ConvertFrameReturn, FrameAction, FrameExecStrategy, wrap_guarded_code
 from .utils import (
     _get_error_on_graph_break,
@@ -157,8 +155,6 @@ from .utils import (
     get_hook_for_recompile_user_context,
     get_metrics_context,
     increment_frame,
-    is_namedtuple,
-    istype,
     LazyString,
     orig_code_map,
     reset_graph_break_dup_checker,
@@ -167,13 +163,6 @@ from .utils import (
     write_record_to_file,
 )
 from .variables.torch_function import torch_function_mode_stack_state_mgr
-
-
-np: ModuleType | None
-try:
-    import numpy as np
-except ModuleNotFoundError:
-    np = None
 
 
 if typing.TYPE_CHECKING:
@@ -311,77 +300,6 @@ def nonrecursive_disable_skip(
             skip_reason="tracing is non-recursively disabled for this frame",
         )
     return None
-
-
-@TorchPatcher.suppress_torch_distributed_warnings
-def has_tensor_in_frame(frame: DynamoFrameType) -> bool:
-    """Check if the frame has torch.* related bits"""
-    # Check if the function was decorated using torch._dynamo.optimize
-    if frame.f_code in always_optimize_code_objects:
-        return True
-
-    # Check if there is global import of torch.*
-    for co_name in frame.f_code.co_names:
-        if co_name in frame.f_globals:
-            obj = frame.f_globals[co_name]
-            if isinstance(obj, ModuleType) and (
-                obj.__name__.startswith("torch.") or obj is torch
-            ):
-                return True
-            # ... or a global import of numpy.*
-            if np and config.trace_numpy and (obj is np or is_numpy(obj)):
-                return True
-
-    seen_ids: dict[int, bool] = {}
-
-    def has_tensor(obj: object) -> bool:
-        """Recursively check if the obj has a tensor"""
-        obj_id = id(obj)
-        if obj_id in seen_ids:
-            return seen_ids[obj_id]
-        seen_ids[obj_id] = False
-
-        if isinstance(obj, (torch.Tensor, torch.nn.Module)) or (
-            istype(obj, type) and issubclass(obj, torch.nn.Module)
-        ):
-            seen_ids[obj_id] = True
-            return seen_ids[obj_id]
-        elif (
-            config.trace_numpy
-            and np
-            and (istype(obj, np.ndarray) or isinstance(obj, np.generic))
-        ):
-            seen_ids[obj_id] = True
-            return seen_ids[obj_id]
-        elif istype(obj, (list, tuple)):
-            seen_ids[obj_id] = any(has_tensor(v) for v in obj)
-            return seen_ids[obj_id]
-        elif istype(obj, dict):
-            # Some packages like pytest can be updated during runtime. So, make a
-            # copy of values to avoid issues like "RuntimeError: dictionary
-            # changed size during iteration"
-            values = list(obj.values())
-            seen_ids[obj_id] = any(has_tensor(v) for v in values)
-            return seen_ids[obj_id]
-        elif istype(obj, (str, int, float, type(None), bool)):
-            seen_ids[obj_id] = False
-            return seen_ids[obj_id]
-        elif is_namedtuple(obj) and hasattr(obj, "_fields"):
-            seen_ids[obj_id] = any(has_tensor(getattr(obj, v)) for v in obj._fields)
-            return seen_ids[obj_id]
-        else:
-            # if config.debug:
-            #     print(
-            #         f"Assuming that object of type {type(obj)} does not have a tensor"
-            #     )
-            return False
-
-    # Check if the passed arguments are of type Tensor
-    for value in frame.f_locals.values():
-        if has_tensor(value):
-            return True
-
-    return False
 
 
 def exception_handler(
