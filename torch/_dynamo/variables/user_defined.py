@@ -2627,9 +2627,12 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         # rebuild through python_type(), i.e. the user subclass.
         return VariableTracker.as_proxy(self)
 
-    def guard_as_python_constant(self) -> object:
+    def guard_as_python_constant(self, recompile_hint: str | None = None) -> object:
         if self.source:
-            install_guard(self.source.make_guard(GuardBuilder.ID_MATCH))
+            install_guard(
+                self.source.make_guard(GuardBuilder.ID_MATCH),
+                recompile_hint=recompile_hint,
+            )
             return self.value
         return super().guard_as_python_constant()
 

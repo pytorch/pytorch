@@ -1052,8 +1052,22 @@ class UserFunctionVariable(BaseUserFunctionVariable):
                 # handed, and nothing guards type(obj).m, so rebinding the
                 # method on the class is not detected. guard_as_python_constant
                 # does install ID_MATCH on the receiver itself.
+                receiver_source = fn_var.im_self.source
+                receiver_ref = (
+                    repr(strip_local_scope(receiver_source.name))
+                    if receiver_source is not None
+                    else "the method's receiver"
+                )
+                operation = f"nonstrict_trace({fn_var.get_qualname()})"
                 return SourcelessBuilder.create_internal_torch_function(
-                    fn_var.guard_as_python_constant(),
+                    fn_var.guard_as_python_constant(
+                        recompile_hint=(
+                            f"Dynamo traced {operation} by capturing its receiver "
+                            f"{receiver_ref} as a Python object. "
+                            "It guarded that object's identity because another instance "
+                            "could change the method's behavior, even with the same arguments."
+                        )
+                    ),
                     kind=variables.torch.AllowInGraphKind.NONSTRICT_TRACE,
                 )
 
@@ -2014,13 +2028,15 @@ class UserMethodVariable(BaseUserFunctionVariable):  # noqa: RVT001
             "Python codegen not implemented for sourceless UserMethodVariable"
         )
 
-    def guard_as_python_constant(self) -> Any:
+    def guard_as_python_constant(self, recompile_hint: str | None = None) -> Any:
         # A bound method is rebuilt on every attribute access, so it has no
         # stable identity and as_python_constant() declines. Call sites that
         # need a real callable (comptime, checkpoint's context_fn) can still
         # have one by binding the guarded receiver, which is what the
         # equivalent functools.partial(func, obj) already does here.
-        return self.get_function().__get__(self.im_self.guard_as_python_constant())
+        return self.get_function().__get__(
+            self.im_self.guard_as_python_constant(recompile_hint=recompile_hint)
+        )
 
     def python_type(self) -> type[types.MethodType]:
         return types.MethodType
@@ -2653,15 +2669,23 @@ class NestedUserFunctionVariable(BaseUserFunctionVariable):
                 # its source, guards, and identity) via load_cell. Only the
                 # __build_class__ path opts in; as_python_constant
                 # conversions must stay strict.
+                cell_source = cell_contents.source
                 if not (
                     isinstance(cell_contents, UserDefinedObjectVariable)
-                    and cell_contents.source is not None
+                    and cell_source is not None
                     and not tx.output.side_effects.is_modified(cell_contents)
                 ):
                     raise ClosureConversionError(
                         "failed to convert closure cell to Python constant"
                     )
-                value = cell_contents.guard_as_python_constant()
+                value = cell_contents.guard_as_python_constant(
+                    recompile_hint=(
+                        f"Dynamo used {strip_local_scope(cell_source.name)!r} "
+                        "as a closure value while tracing this class definition. "
+                        "It guarded the captured object's identity because replacing "
+                        "it could change the class attributes or behavior."
+                    )
+                )
                 cell = make_cell(value)
                 tx.output.side_effects.track_cell_existing(None, cell, cell_contents)
                 cells.append(cell)
@@ -4189,12 +4213,18 @@ class FunctoolsPartialVariable(VariableTracker):
             **{k: v.as_python_constant() for k, v in self.keywords.items()},
         )
 
-    def guard_as_python_constant(self) -> Any:
+    def guard_as_python_constant(self, recompile_hint: str | None = None) -> Any:
         """Similar to as_python_constant(), but add ID_MATCH guards to try to force things to become constants"""
         result = functools.partial(
-            self.func.guard_as_python_constant(),
-            *[v.guard_as_python_constant() for v in self.args],
-            **{k: v.guard_as_python_constant() for k, v in self.keywords.items()},
+            self.func.guard_as_python_constant(recompile_hint=recompile_hint),
+            *[
+                v.guard_as_python_constant(recompile_hint=recompile_hint)
+                for v in self.args
+            ],
+            **{
+                k: v.guard_as_python_constant(recompile_hint=recompile_hint)
+                for k, v in self.keywords.items()
+            },
         )
         # Preserve cache_hash for SAC context_fn caching
         if self.original_cache_hash is not None:
@@ -4496,9 +4526,26 @@ class DynamoTritonHOPifier(TritonHOPifier):
         configs = unpack_iterable(tx, configs)
 
         # guard_as_python_constant inserts guards for Dynamo to check if the configs object changed.
-        configs = [config.guard_as_python_constant() for config in configs]
+        concrete_configs = []
+        for config in configs:
+            config_source = config.source
+            config_ref = (
+                repr(strip_local_scope(config_source.name))
+                if config_source is not None
+                else "a returned config"
+            )
+            concrete_configs.append(
+                config.guard_as_python_constant(
+                    recompile_hint=(
+                        f"Dynamo used {config_ref} while building a Triton autotuner "
+                        "from the configs returned by pruning. It guarded the "
+                        "config object's identity because replacing it could change "
+                        "which kernel configuration runs."
+                    )
+                )
+            )
 
-        return configs
+        return concrete_configs
 
     def maybe_unpack_heuristic_result(self, result: VariableTracker) -> Any:
         if not result.is_python_constant():
@@ -4506,7 +4553,19 @@ class DynamoTritonHOPifier(TritonHOPifier):
                 "@triton.heuristics must return constant values because configs can only contain constant values."
             )
 
-        return result.guard_as_python_constant()
+        result_source = result.source
+        result_ref = (
+            repr(strip_local_scope(result_source.name))
+            if result_source is not None
+            else "the heuristic result"
+        )
+        return result.guard_as_python_constant(
+            recompile_hint=(
+                f"Dynamo used {result_ref} from @triton.heuristics as a constant "
+                "kernel configuration value while tracing. It guarded the object's "
+                "identity because replacing it could change the selected configuration."
+            )
+        )
 
     # We need to override call_getitem here so that we can add the source in the case
     # where we call the triton kernel with a grid

@@ -225,6 +225,54 @@ def deque_length_hints():
 class FunctionTests(torch._dynamo.test_case.TestCase):
     hw_classification = HardwareClassification.GENERIC
 
+    def test_nonstrict_bound_receiver_install_hint(self):
+        class Box:
+            def method(self, x):
+                return x + 1
+
+        def fn(x, box):
+            return torch._dynamo.nonstrict_trace(box.method)(x)
+
+        failures = []
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: failures.append(failure.reason)
+        )(fn)
+        x = torch.ones(1)
+        self.assertEqual(compiled(x, Box()), x + 1)
+        self.assertEqual(compiled(x, Box()), x + 1)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("___check_obj_id", failures[0])
+        self.assertIn("nonstrict_trace", failures[0])
+        self.assertIn("capturing its receiver", failures[0])
+
+    @torch._dynamo.config.patch(enable_trace_load_build_class=True)
+    def test_class_closure_object_install_hint(self):
+        class Box:
+            def __init__(self, value):
+                self.value = value
+
+        def fn(x, box):
+            class Inner:
+                shared = box
+
+                def method(self):
+                    return self.shared.value
+
+            return x + Inner().method()
+
+        failures = []
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: failures.append(failure.reason)
+        )(fn)
+        x = torch.ones(1)
+        self.assertEqual(compiled(x, Box(2)), x + 2)
+        self.assertEqual(compiled(x, Box(2)), x + 2)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("___check_obj_id", failures[0])
+        self.assertIn(
+            "closure value while tracing this class definition", failures[0]
+        )
+
     def test_skipped_builtin_recompile_hint(self):
         import time
 
