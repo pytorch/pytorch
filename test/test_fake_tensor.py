@@ -37,6 +37,7 @@ from torch._higher_order_ops.scan import scan
 from torch._subclasses.fake_tensor import (
     _CacheKeyState,
     _check_for_subclass_arg,
+    _destination_backend_unavailable,
     CppFakeTensorMode,
     DynamicOutputShapeException,
     extract_tensor_metadata,
@@ -1170,6 +1171,102 @@ class TestFakeTensor(_TestFakeTensorHelpers, TestCase):
             self.assertTrue(
                 statically_known_true(out.shape[3] == (x.shape[3] - 3) // 2 + 1)
             )
+
+    def test_destination_backend_unavailable(self):
+        to_copy = torch.ops.aten._to_copy.default
+        device_put = torch.ops.prims.device_put.default
+        real = torch.zeros(2)
+        # Only device conversions are consulted, and cpu/meta need no init.
+        self.assertFalse(_destination_backend_unavailable(to_copy, (real,), {}))
+        self.assertFalse(
+            _destination_backend_unavailable(
+                to_copy, (real,), {"device": torch.device("cpu")}
+            )
+        )
+        self.assertFalse(
+            _destination_backend_unavailable(
+                to_copy, (real,), {"device": torch.device("meta")}
+            )
+        )
+        self.assertFalse(
+            _destination_backend_unavailable(
+                torch.ops.aten.add.Tensor, (real, real), {}
+            )
+        )
+        # A device type the parser accepts but no backend serves keeps the
+        # historical behavior: without an is_available() answer nothing is
+        # assumed, so const prop still runs for such destinations.
+        self.assertFalse(
+            _destination_backend_unavailable(
+                to_copy, (real,), {"device": torch.device("ipu")}
+            )
+        )
+        # A backend that reports itself unusable is skipped, positionally or by
+        # keyword.
+        with patch.object(torch.cuda, "is_available", return_value=False):
+            self.assertTrue(
+                _destination_backend_unavailable(
+                    to_copy, (real,), {"device": torch.device("cuda")}
+                )
+            )
+            self.assertTrue(
+                _destination_backend_unavailable(
+                    device_put, (real, torch.device("cuda")), {}
+                )
+            )
+            self.assertTrue(
+                _destination_backend_unavailable(
+                    device_put, (real,), {"device": torch.device("cuda")}
+                )
+            )
+            self.assertFalse(
+                _destination_backend_unavailable(
+                    torch.ops.aten.add.Tensor, (real, real), {}
+                )
+            )
+        with patch.object(torch.cuda, "is_available", return_value=True):
+            self.assertFalse(
+                _destination_backend_unavailable(
+                    to_copy, (real,), {"device": torch.device("cuda")}
+                )
+            )
+
+    @skipIfCppFakeTensor("the destination check lives in the Python dispatch path")
+    def test_to_unavailable_destination_skips_const_prop(self):
+        # A usable accelerator elsewhere on the machine must not make the mode
+        # run a device conversion for real. Converting to a backend this build
+        # cannot initialize has to yield a fake tensor, the same way it does
+        # when no accelerator is available at all. `_avoid_device_init` and
+        # `is_available` are patched so the test discriminates on any host.
+        # See https://github.com/pytorch/pytorch/issues/201733.
+        if torch._functorch.config.fake_tensor_propagate_real_tensors:
+            self.skipTest("propagate_real_tensors runs the real device conversion")
+        real = torch.zeros(2)
+        with (
+            patch(
+                "torch._subclasses.fake_tensor._avoid_device_init",
+                return_value=False,
+            ),
+            patch.object(torch.cuda, "is_available", return_value=False),
+        ):
+            with FakeTensorMode(allow_non_fake_inputs=True):
+                # A real input takes the numbers-as-tensors const-prop path.
+                moved = real.to("cuda:0")
+                self.checkType(moved, "cuda", [2])
+                self.assertIsNone(moved.constant)
+                # A lifted constant takes the fake-inputs const-prop path. Only
+                # tensors within CONSTANT_NUMEL_LIMIT become constants, so keep
+                # this to one element and assert the precondition.
+                const = torch.tensor([1.0])
+                self.assertIsNotNone(const.constant)
+                const_moved = const.to("cuda:0")
+                self.checkType(const_moved, "cuda", [1])
+                self.assertIsNone(const_moved.constant)
+                put = torch.ops.prims.device_put.default(
+                    const, torch.device("cuda:0")
+                )
+                self.checkType(put, "cuda", [1])
+                self.assertIsNone(put.constant)
 
     @skipIfCppFakeTensor("no unspecified fake-device index support")
     def test_conv_allows_unspecified_fake_device_index(self):
