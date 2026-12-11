@@ -671,15 +671,7 @@ class NVUniversalGemmCaller(ChoiceCaller):
 
     def _kernel_launch_checks(self):
         """Launch requirements shared by dense, block-scaled and grouped GEMM."""
-        from cutlass.operators.providers.cutedsl.gemm.sm100_contiguous_offset_2d3d_dense_gemm import (
-            ContiguousOffset2D3DGemmDenseOperator,
-        )
-        from cutlass.operators.providers.cutedsl.gemm.sm100_dense_blockscaled_static_persistent import (
-            PersistentDenseBlockScaledGemmOperator,
-        )
-        from cutlass.operators.providers.cutedsl.gemm.sm100_persistent import (
-            PersistentDenseGemmOperator,
-        )
+        import sys
 
         from torch._inductor.kernel.vendored_templates.cutedsl.wrappers.dense_blockscaled_gemm_kernel import (
             VendoredDenseBlockScaledGemmEFC,
@@ -737,19 +729,48 @@ class NVUniversalGemmCaller(ChoiceCaller):
             for size, stride, _, _, offset in geometry
             for value in (*size, *stride, offset)
         )
-        providers = {
+        # Optional provider modules are already loaded if this kernel came
+        # from one of them. Recognize audited classes under both SDK layouts.
+        prefix = "cutlass.operators.providers.cutedsl."
+        external_providers = {
             GemmVariant.GEMM: (
-                PersistentDenseGemmOperator,
-                VendoredDenseGemmEFCOperator,
+                ("gemm.sm100_persistent", "PersistentDenseGemmOperator"),
+                ("gemm.sm100_persistent", "Sm100PersistentDenseGemmOperator"),
             ),
             GemmVariant.SCALED_GEMM: (
-                PersistentDenseBlockScaledGemmOperator,
+                (
+                    "gemm.sm100_dense_blockscaled_static_persistent",
+                    "PersistentDenseBlockScaledGemmOperator",
+                ),
+                (
+                    "gemm.sm100_blockscaled_static_persistent",
+                    "Sm100BlockscaledStaticPersistentOperator",
+                ),
+            ),
+            GemmVariant.GROUPED_GEMM: (
+                (
+                    "gemm.sm100_contiguous_offset_2d3d_dense_gemm",
+                    "ContiguousOffset2D3DGemmDenseOperator",
+                ),
+                (
+                    "index_ptr_grouped_gemm.sm100_contiguous_offset_2d3d_dense_gemm",
+                    "Sm100ContiguousOffset2D3DDenseGemmOperator",
+                ),
+            ),
+        }
+        vendored_providers = {
+            GemmVariant.GEMM: (VendoredDenseGemmEFCOperator,),
+            GemmVariant.SCALED_GEMM: (
                 VendoredDenseBlockScaledGemmKernel,
                 VendoredDenseBlockScaledGemmEFC,
             ),
-            GemmVariant.GROUPED_GEMM: (ContiguousOffset2D3DGemmDenseOperator,),
+            GemmVariant.GROUPED_GEMM: (),
         }
-        audited = type(self.kernel) in providers[self.variant]
+        kernel_type = type(self.kernel)
+        audited = kernel_type in vendored_providers[self.variant] or any(
+            kernel_type is getattr(sys.modules.get(prefix + module), name, None)
+            for module, name in external_providers[self.variant]
+        )
         clc = audited and getattr(self.kernel.impl, "use_clc_dynamic_scheduler", False)
         if symbolic:
             # supports() only saw hinted examples and runtime launches skip it
