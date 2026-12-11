@@ -27,11 +27,11 @@ if _HAS_BINDINGS:
         DeviceAttr,
         get_device_list,
         has_dmabuf as _has_dmabuf,
+        IbVerbsError,
         MemoryRegion,
         open_device,
         PortAttr,
         ProtectionDomain,
-        IbVerbsError,
         unavailable_reason as _unavailable_reason,
     )
 else:
