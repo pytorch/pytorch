@@ -1,4 +1,5 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates
+import math
 from collections.abc import Callable
 
 import torch
@@ -17,12 +18,26 @@ aten = torch.ops.aten
 prims = torch.ops.prims
 
 
+# Partial rules for a pointwise op: a fixed list, or a callable that picks them
+# from the op's args_schema (e.g. by the value of a Python scalar arg). Contract
+# for a callable: every value it reads from args_schema must be part of the
+# sharding cache key (see static_argnum in _register_single_dim_pointwise),
+# otherwise a cached strategy computed for one value is reused for another.
+# List ops (foreach / fused) do not key on their scalars, so they cannot use a
+# callable.
+_PartialExtraRules = list[list[Placement]] | Callable[[ArgsType], list[list[Placement]]]
+
+
 def _common_pointwise_single_dim_strategy(
-    partial_extra_rules: list[list[Placement | _ShardingPlaceholder]] | None = None,
+    partial_extra_rules: _PartialExtraRules | None = None,
 ) -> Callable[
     [OpOverload, ArgsType, KwargsType], list[list[Placement | _ShardingPlaceholder]]
 ]:
     """Factory for single-dim strategies that add partial placement rules.
+
+    ``partial_extra_rules`` may be a callable of ``args_schema`` (see
+    ``_PartialExtraRules``); every value it reads must be in the sharding cache
+    key.
 
     Returns strategies shaped [output, *args] only.  Tensor kwarg placements
     (e.g. ``out``, ``lr``) are appended by the wrapper in
@@ -61,17 +76,22 @@ def _common_pointwise_single_dim_strategy(
                 else:
                     shard_placements.append(Replicate())
             placements.append(shard_placements)
-        if partial_extra_rules:
+        rules = (
+            partial_extra_rules(args_schema)
+            if callable(partial_extra_rules)
+            else partial_extra_rules
+        )
+        if rules:
             n_tensors = len(tensor_arg_metas)
             expected_len = num_outputs + n_tensors
-            for rule in partial_extra_rules:
+            for rule in rules:
                 # Filter rather than assert: some ops (e.g. mul.Tensor) mix
                 # unary rules (len 2, for scalar promotion) and binary rules
                 # (len 3, for tensor-tensor), so mismatched lengths are expected.
                 # see _MUL_RULES to see how _UNARY_LINEAR_RULES handles the
                 # scalar promotion case
                 if len(rule) == expected_len:
-                    placements.append(rule)
+                    placements.append([*rule])
         return placements
 
     return strategy
@@ -96,13 +116,25 @@ _specially_registered_ops: set[OpOverload] = set()
 
 def _register_single_dim_pointwise(
     op: OpOverload,
-    partial_extra_rules: list[list[Placement]] | None = None,
+    partial_extra_rules: _PartialExtraRules | None = None,
     static_argnum: int = 0,
 ) -> None:
+    """Register a pointwise single-dim strategy for op.
+
+    static_argnum: non-tensor args from this index on are part of the sharding
+    cache key (ignored for list ops, which key on none of their scalars). A
+    callable partial_extra_rules may only read args in the key, so it is
+    rejected for list ops.
+    """
     if partial_extra_rules is not None:
         _specially_registered_ops.add(op)
+    if callable(partial_extra_rules) and _is_list_op(op):
+        raise AssertionError(
+            f"{op}: callable partial_extra_rules read the op's scalar args, but "
+            "list ops do not key the sharding cache on them"
+        )
     inner_fn = _common_pointwise_single_dim_strategy(
-        partial_extra_rules=partial_extra_rules  # pyrefly: ignore[bad-argument-type]
+        partial_extra_rules=partial_extra_rules
     )
 
     # Wrap to append tensor kwarg placements in schema declaration order.
@@ -215,10 +247,27 @@ _MUL_RULES: list[list[Placement]] = [
     [Partial("avg"), Replicate(), Partial("avg")],
 ]
 
+
+# (a + b) / d = a/d + b/d. With IEEE special values this fails for d = 0
+# ((2 + -1) / 0 = inf, but 2/0 + -1/0 = inf - inf = nan); a Replicate tensor
+# divisor's values are not known during propagation, and this is accepted as a
+# known gap (inf vs nan for a zero divisor), so the partial passes through.
 _DIV_RULES: list[list[Placement]] = [
     [Partial("sum"), Partial("sum"), Replicate()],
     [Partial("avg"), Partial("avg"), Replicate()],
 ]
+
+
+def _div_scalar_partial_rules(args_schema: ArgsType) -> list[list[Placement]]:
+    # The scalar divisor is known (and in the cache key) for div.Scalar, so a
+    # zero divisor reduces the partial first instead of giving nan. Only for
+    # the out-of-place op: in-place div_.Scalar cannot change self's placement,
+    # so it keeps the static rules (the same accepted gap as div_.Tensor).
+    divisor = args_schema[1]
+    if isinstance(divisor, (bool, int, float, complex)) and divisor != 0:
+        return _UNARY_LINEAR_RULES
+    return []
+
 
 for op in binary_mul_ops:
     _register_single_dim_pointwise(op, _UNARY_LINEAR_RULES + _MUL_RULES)
@@ -242,8 +291,15 @@ scalar_linear_ops = [
     aten._foreach_mul_.ScalarList,
 ]
 
+# div.Scalar keys the sharding cache on its scalar, so it can drop the partial
+# rules for a zero divisor. div_.Scalar is in-place, so reducing first is not
+# possible and it keeps them, as do the foreach ops, which do not key on their
+# scalars (optimizers pass new ones every step, which would grow the cache).
 for op in scalar_linear_ops:
-    _register_single_dim_pointwise(op, _UNARY_LINEAR_RULES, static_argnum=1)
+    rules: _PartialExtraRules = (
+        _div_scalar_partial_rules if op == aten.div.Scalar else _UNARY_LINEAR_RULES
+    )
+    _register_single_dim_pointwise(op, rules, static_argnum=1)
 
 
 # Non-decreasing unary ops: f(max(a,b)) = max(f(a),f(b)).
@@ -379,15 +435,41 @@ _NEG_RULES: list[list[Placement]] = _UNARY_LINEAR_RULES + _NON_INCREASING_RULES
 for op in neg_ops:
     _register_single_dim_pointwise(op, _NEG_RULES)
 
-# xlog1py(x, y) = x * log1p(y). Linear in x with y replicated:
-# (a+b)*log1p(y) = a*log1p(y) + b*log1p(y).
+
+# xlog1py(x, y) = x * log1p(y) (and 0 where x == 0) is linear in x for a fixed
+# y with a finite log1p(y): (a+b)*log1p(y) = a*log1p(y) + b*log1p(y). Like div,
+# a Replicate tensor y passes the partial through; y = -1 (log1p = -inf),
+# y < -1 or y = +inf (log1p = nan / inf) can turn mixed-sign terms into nan, a
+# known gap.
 _XLOG1PY_RULES: list[list[Placement]] = [
     [Partial("sum"), Partial("sum"), Replicate()],
     [Partial("avg"), Partial("avg"), Replicate()],
 ]
 
-for op in [aten.special_xlog1py.default, aten.special_xlog1py.other_scalar]:
-    _register_single_dim_pointwise(op, _XLOG1PY_RULES)
+
+def _xlog1py_scalar_partial_rules(args_schema: ArgsType) -> list[list[Placement]]:
+    # A scalar y is known (and in the cache key), so the partial passes through
+    # only when log1p(y) is finite, i.e. -1 < y < inf. Otherwise, e.g. for
+    # y = -2 and locals [1, -1], the pass-through gives nan + nan instead of
+    # xlog1py(0, -2) = 0.
+    # The kernel rounds y to the compute dtype before log1p, so check the
+    # rounded value: e.g. float32 -0.99999999 and bf16 -0.999 round to -1.
+    x, y = args_schema[0], args_schema[1]
+    if not isinstance(y, (int, float)) or not isinstance(x, TensorMeta):
+        return []
+    compute_dtype = torch.result_type(torch.empty((), dtype=x.dtype), y)
+    if not compute_dtype.is_floating_point:
+        return []
+    y_rounded = torch.tensor(y, dtype=compute_dtype).item()
+    if -1 < y_rounded < math.inf:
+        return _UNARY_LINEAR_RULES
+    return []
+
+
+_register_single_dim_pointwise(aten.special_xlog1py.default, _XLOG1PY_RULES)
+_register_single_dim_pointwise(
+    aten.special_xlog1py.other_scalar, _xlog1py_scalar_partial_rules
+)
 
 
 # All-partial-preserving unary ops: P(x)->P(x) for all x.
