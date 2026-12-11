@@ -1217,5 +1217,37 @@ class TestInitOptimState(TestCase):
         self.assertEqual(sorted(osd["state"].keys()), ["bias", "weight"])
 
 
+class TestFlattenOptimNestedState(TestCase):
+    def test_nested_int_keys(self) -> None:
+        # Shampoo-like state with int keys at nested levels.
+        class NestedStateOptimizer(Optimizer):
+            def step(self, closure=None) -> None:
+                for group in self.param_groups:
+                    for param in group["params"]:
+                        state = self.state[param]
+                        if not state:
+                            state["factors"] = {
+                                0: torch.zeros_like(param),
+                                1: {"inner": {7: torch.zeros_like(param)}},
+                            }
+                        state["factors"][0].add_(param.grad)
+                        state["factors"][1]["inner"][7].add_(param.grad)
+
+        model = nn.Linear(2, 2, bias=False)
+        optim = NestedStateOptimizer(model.parameters(), {"lr": 0.1})
+        model(torch.rand(2)).sum().backward()
+        optim.step()
+        optim.zero_grad()
+
+        options = StateDictOptions(flatten_optimizer_state_dict=True)
+        osd = get_optimizer_state_dict(model, optim, options=options)
+        new_optim = NestedStateOptimizer(model.parameters(), {"lr": 0.1})
+        set_optimizer_state_dict(model, new_optim, osd, options=options)
+        self.assertEqual(new_optim.state_dict(), optim.state_dict())
+        # step() looks up the nested state by its original int keys.
+        model(torch.rand(2)).sum().backward()
+        new_optim.step()
+
+
 if __name__ == "__main__":
     run_tests()
