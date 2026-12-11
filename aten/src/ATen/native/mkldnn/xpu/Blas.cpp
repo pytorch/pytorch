@@ -4,12 +4,15 @@
 #include <ATen/native/mkldnn/xpu/detail/oneDNN.h>
 #include <ATen/native/xpu/Blas.h>
 #include <torch/library.h>
+#include <algorithm>
+#include <limits>
 #ifndef AT_PER_OPERATOR_HEADERS
 
 #include <ATen/Functions.h>
 #include <ATen/NativeFunctions.h>
 #else
 #include <ATen/ops/_addmm_activation_native.h>
+#include <ATen/ops/_int_mm.h>
 #include <ATen/ops/addmm_native.h>
 #include <ATen/ops/addmv_native.h>
 #include <ATen/ops/baddbmm_native.h>
@@ -22,10 +25,34 @@
 #include <ATen/ops/relu.h>
 #include <ATen/ops/scalar_tensor_native.h>
 #include <ATen/ops/tensordot.h>
+#include <ATen/ops/zeros.h>
 #endif
 
 namespace at::native {
 namespace xpu {
+
+// Keep each int8 dot-product chunk within float's exact-integer range because
+// the XPU int8 GEMM path may convert its accumulator to float. The chunk size
+// is derived from the largest int8 product and float's significand precision.
+constexpr int64_t kMaxExactFloatInteger = int64_t{1}
+    << std::numeric_limits<float>::digits;
+constexpr int64_t kMaxInt8Product =
+    -static_cast<int64_t>(std::numeric_limits<int8_t>::min()) *
+    -static_cast<int64_t>(std::numeric_limits<int8_t>::min());
+constexpr int64_t kInt8ReductionChunkSize =
+    kMaxExactFloatInteger / kMaxInt8Product;
+
+static Tensor integer_mm(const Tensor& mat1, const Tensor& mat2) {
+  Tensor result = at::zeros({mat1.size(0), mat2.size(1)}, mat1.options());
+  for (int64_t offset = 0; offset < mat1.size(1);
+       offset += kInt8ReductionChunkSize) {
+    int64_t end = std::min(offset + kInt8ReductionChunkSize, mat1.size(1));
+    auto lhs = mat1.slice(1, offset, end).view(at::kChar);
+    auto rhs = mat2.slice(0, offset, end).view(at::kChar);
+    result.add_(at::_int_mm(lhs, rhs).to(mat1.scalar_type()));
+  }
+  return result;
+}
 
 // result = beta * self + alpha * (mat1 * mat2)
 Tensor& addmm_out(
@@ -85,6 +112,18 @@ Tensor& addmm_out(
       "must be greater or equal to the number of dimensions in the tensor (",
       self.dim(),
       ")");
+
+  if (mat1.scalar_type() == kChar || mat1.scalar_type() == kByte) {
+    bool is_unsigned = mat1.scalar_type() == kByte;
+    int64_t alpha_int = is_unsigned ? alpha.to<uint8_t>() : alpha.to<int8_t>();
+    int64_t beta_int = is_unsigned ? beta.to<uint8_t>() : beta.to<int8_t>();
+    Tensor value = integer_mm(mat1, mat2).mul_(alpha_int);
+    if (beta_int != 0) {
+      value.add_(self.expand(result_shape), beta_int);
+    }
+    result.copy_(value);
+    return result;
+  }
 
   // Bypass OneDNN optimization path for float64 due to lack of full double
   // precision support.
@@ -199,6 +238,11 @@ Tensor& mm_out(const Tensor& self, const Tensor& mat2, Tensor& result) {
   if (self.is_complex()) {
     at::native::mm_complex_out_xpu(self, mat2, result);
 
+    return result;
+  }
+
+  if (self.scalar_type() == kChar || self.scalar_type() == kByte) {
+    result.copy_(integer_mm(self, mat2));
     return result;
   }
 
