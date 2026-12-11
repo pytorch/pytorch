@@ -166,10 +166,10 @@ jobs:
           else
             # A trusted build of this exact .ci/docker tree means the PR can use
             # the trusted images. Checked anonymously on GHCR, so it doesn't use
-            # the GitHub API rate limit. pytorch-linux-jammy-py3.14-clang21 is the
-            # smallest image and among the first docker-builds finishes; keep the
-            # name in sync with the docker-builds.yml matrix.
-            ghcr_tag="pytorch-linux-jammy-py3.14-clang21-${hash}"
+            # the GitHub API rate limit. The linter image's name doesn't carry a
+            # Python or compiler version, so it rarely changes; keep it in sync
+            # with the docker-builds.yml matrix.
+            ghcr_tag="pytorch-linux-jammy-linter-${hash}"
             ghcr_code=""
             if ghcr_token="$(curl -sf --max-time 10 "https://ghcr.io/token?scope=repository:pytorch/trusted/ci-image:pull" | jq -r .token)"; then
               ghcr_code="$(curl -s -I -o /dev/null -w '%{http_code}' --max-time 10 \
