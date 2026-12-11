@@ -20,6 +20,7 @@ import torch
 from torch._dynamo.testing import rand_strided
 from torch._inductor.runtime.triton_compat import HAS_WARP_SPEC
 from torch._inductor.utils import clone_preserve_strides
+from torch.testing._internal.common_cuda import SM80OrLater
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     IS_LINUX,
@@ -27,12 +28,14 @@ from torch.testing._internal.common_utils import (
     parametrize,
     runOnRocm,
     skipIfRocm,
+    subtest,
 )
 from torch.testing._internal.inductor_utils import (
     GPU_TYPE,
     HAS_GPU_AND_TRITON,
     requires_gpu_with_enough_memory,
 )
+from torch.testing._internal.triton_utils import requires_cuda_and_triton
 
 
 try:
@@ -65,6 +68,7 @@ from torch._inductor.runtime.tiling import block_to_prefix, get_max_block
 from torch._inductor.runtime.triton_helpers import math as tl_math
 from torch._inductor.runtime.triton_heuristics import (
     _check_max_grid_x,
+    _could_dynamic_scale_rblock,
     _enforce_native_matmul_config_min_xblock,
     _enforce_reduction_config_block_minimums,
     _find_names,
@@ -3818,6 +3822,396 @@ class TestROCmReductionHeuristic(TestCase):
                 )
                 # fp32 accumulation over up to 1M rows: reorder error ~1e-6 of sqrt(m)
                 torch.testing.assert_close(fn(x, y), ref, rtol=1e-3, atol=1e-2)
+
+
+@instantiate_parametrized_tests
+class TestDynamicScalePersistentWarps(TestCase):
+    """Tests for dynamic num_warps scaling on 1-warp XBLOCK=1 persistent reductions."""
+
+    @staticmethod
+    def _cuda_device_props(
+        cc=103, major=10, multi_processor_count=152, max_threads=2048
+    ):
+        return DeviceProperties(
+            type="cuda",
+            index=0,
+            multi_processor_count=multi_processor_count,
+            cc=cc,
+            major=major,
+            regs_per_multiprocessor=65536,
+            max_threads_per_multi_processor=max_threads,
+            max_threads_per_block=1024,
+            warp_size=32,
+        )
+
+    @staticmethod
+    def _fake_tuner(props, configs, compile_results, inductor_meta=None):
+        return types.SimpleNamespace(
+            heuristic_type=HeuristicType.PERSISTENT_REDUCTION,
+            device_props=props,
+            size_hints={"x": 16384, "r0_": 1024},
+            inductor_meta=(
+                {"dynamic_scale_rblock": True}
+                if inductor_meta is None
+                else inductor_meta
+            ),
+            configs=configs,
+            compile_results=compile_results,
+        )
+
+    @parametrize(
+        "hints,meta,dev_type,cfgs_kind,expected",
+        [
+            subtest(
+                ({"x": 16384, "r0_": 1024}, {}, "cuda", "1w_xb1", True),
+                name="eligible_1w_xb1",
+            ),
+            subtest(
+                ({"x": 16384, "r0_": 1024}, {}, "cuda", None, False),
+                name="configs_none_excluded",
+            ),
+            subtest(
+                ({"x": 16384, "r0_": 1024}, {}, "cuda", "1w_xb2", False),
+                name="xblock_gt_1_skips_cache",
+            ),
+            subtest(
+                ({"x": 16384, "r0_": 1024}, {}, "cuda", "4w_xb1", False),
+                name="multi_warp_skips_cache",
+            ),
+            subtest(
+                (
+                    {"x": 16384, "r0_": 1024},
+                    {"deterministic": True},
+                    "cuda",
+                    "1w_xb1",
+                    False,
+                ),
+                name="deterministic",
+            ),
+            subtest(
+                (
+                    {"x": 16384, "r0_": 1024},
+                    {"strict_reduction_rblock": 1},
+                    "cuda",
+                    "1w_xb1",
+                    False,
+                ),
+                name="strict_reduction_rblock",
+            ),
+            subtest(
+                (
+                    {"x": 16384, "r0_": 1024},
+                    {"dynamic_scale_rblock": False},
+                    "cuda",
+                    "1w_xb1",
+                    False,
+                ),
+                name="disabled",
+            ),
+            subtest(
+                (
+                    {"x": 16384, "r0_": 1024},
+                    {"RSPLIT_SIZE": 16},
+                    "cuda",
+                    "1w_xb1",
+                    False,
+                ),
+                name="rsplit",
+            ),
+            subtest(
+                (
+                    {"x": 16384, "r0_": 1024},
+                    {"no_x_dim": True},
+                    "cuda",
+                    "1w_xb1",
+                    False,
+                ),
+                name="no_x_dim",
+            ),
+            subtest(
+                (
+                    {"x": 16384, "r0_": 1024},
+                    {"combo_grid_meta": {"num_kernels": 2}},
+                    "cuda",
+                    "1w_xb1",
+                    False,
+                ),
+                name="combo_shared_block",
+            ),
+            subtest(
+                ({"x": 1024, "y": 64, "r0_": 1024}, {}, "cuda", "1w_xb1", False),
+                name="2d_tiled_y",
+            ),
+            subtest(
+                (None, {}, "cuda", "1w_xb1", False),
+                name="none_hints",
+            ),
+            subtest(
+                ({"x": 16384, "r0_": 1024}, {}, "hip", "1w_xb1", False),
+                name="hip_excluded",
+            ),
+        ],
+    )
+    def test_persistent_warp_eligibility(
+        self, hints, meta, dev_type, cfgs_kind, expected
+    ):
+        if dev_type == "cuda":
+            device_prop = self._cuda_device_props()
+        else:
+            device_prop = DeviceProperties(
+                type="hip",
+                index=0,
+                multi_processor_count=304,
+                cc="gfx942",
+                major=9,
+                regs_per_multiprocessor=65536,
+                max_threads_per_multi_processor=2048,
+                warp_size=64,
+            )
+
+        configs_by_kind = {
+            None: None,
+            "1w_xb1": [triton.Config({"XBLOCK": 1}, num_warps=1, num_stages=1)],
+            "1w_xb2": [triton.Config({"XBLOCK": 2}, num_warps=1, num_stages=1)],
+            "4w_xb1": [triton.Config({"XBLOCK": 1}, num_warps=4, num_stages=1)],
+        }
+        self.assertEqual(
+            _could_dynamic_scale_rblock(
+                size_hints=hints,
+                heuristic_type=HeuristicType.PERSISTENT_REDUCTION,
+                device_prop=device_prop,
+                inductor_meta=meta,
+                configs=configs_by_kind[cfgs_kind],
+            ),
+            expected,
+        )
+
+    @parametrize(
+        "xblock,num_warps,expected",
+        [
+            (8, 8, False),
+            (2, 1, False),
+            (1, 1, True),
+        ],
+    )
+    def test_persistent_warp_warm_start_uses_compile_results(
+        self, xblock, num_warps, expected
+    ):
+        props = self._cuda_device_props()
+        cfg = triton.Config({"XBLOCK": xblock}, num_warps=num_warps, num_stages=1)
+        fake_tuner = self._fake_tuner(
+            props, configs=None, compile_results=[types.SimpleNamespace(config=cfg)]
+        )
+        self.assertEqual(
+            CachingAutotuner._could_rblock_scale.func(fake_tuner), expected
+        )
+
+    @parametrize(
+        "xnumel,xblock,num_warps,n_regs,n_spills,cc_key,has_existing_4w,expected",
+        [
+            subtest(
+                (16384, 1, 1, 128, 0, "sm103", False, []),
+                name="at_2x_reg_limit_128_skips",
+            ),
+            subtest(
+                (16384, 1, 1, 129, 0, "sm103", False, [4]),
+                name="above_2x_reg_limit_129_scales_to_4",
+            ),
+            subtest(
+                (64, 1, 1, 168, 2, "sm103", False, [4]),
+                name="mild_spills_scales_to_4",
+            ),
+            subtest(
+                (64, 1, 1, 255, 68, "sm103", False, [8]),
+                name="heavy_spills_above_threshold_scales_to_8",
+            ),
+            subtest(
+                (16384, 1, 1, 195, 0, "sm103", True, []),
+                name="dedupes_existing_target_config",
+            ),
+            subtest(
+                (128, 1, 1, 240, 0, "sm103", False, []),
+                name="low_grid_no_spills_skips",
+            ),
+            subtest(
+                (16384, 1, 1, 200, 0, "sm86", False, []),
+                name="sm86_cap16_200_regs_skips",
+            ),
+            subtest(
+                (16384, 1, 1, 170, 0, "sm89", False, []),
+                name="sm89_cap24_170_regs_skips",
+            ),
+            subtest(
+                (16384, 1, 1, 171, 0, "sm89", False, [4]),
+                name="sm89_cap24_171_regs_scales_to_4",
+            ),
+            subtest(
+                (16384, 1, 1, 160, 0, "sm101", False, []),
+                name="sm101_cap24_160_regs_skips",
+            ),
+            subtest(
+                (16384, 2, 1, 240, 0, "sm103", False, []),
+                name="xblock_gt_1_skips",
+            ),
+            subtest(
+                (16384, 1, 2, 240, 0, "sm103", False, []),
+                name="multi_warp_skips",
+            ),
+            subtest(
+                (16384, 1, 1, 0, 0, "sm103", False, []),
+                name="zero_regs_skips",
+            ),
+        ],
+    )
+    def test_persistent_warp_scale_candidates(
+        self,
+        xnumel,
+        xblock,
+        num_warps,
+        n_regs,
+        n_spills,
+        cc_key,
+        has_existing_4w,
+        expected,
+    ):
+        device_props_by_cc = {
+            "sm103": self._cuda_device_props(),
+            "sm86": self._cuda_device_props(
+                cc=86, major=8, multi_processor_count=80, max_threads=1536
+            ),
+            "sm89": self._cuda_device_props(
+                cc=89, major=8, multi_processor_count=58, max_threads=1536
+            ),
+            "sm101": self._cuda_device_props(
+                cc=101, major=10, multi_processor_count=64, max_threads=1536
+            ),
+        }
+        cfg = triton.Config({"XBLOCK": xblock}, num_warps=num_warps, num_stages=1)
+        kernel = types.SimpleNamespace(n_regs=n_regs, n_spills=n_spills)
+        compile_results = [types.SimpleNamespace(config=cfg, kernel=kernel)]
+        if has_existing_4w:
+            compile_results.append(
+                types.SimpleNamespace(
+                    config=triton.Config({"XBLOCK": 1}, num_warps=4, num_stages=1),
+                    kernel=types.SimpleNamespace(n_regs=48, n_spills=0),
+                )
+            )
+
+        fake_self = types.SimpleNamespace(
+            heuristic_type=HeuristicType.PERSISTENT_REDUCTION,
+            device_props=device_props_by_cc[cc_key],
+            size_hints={"x": xnumel, "r0_": 1024},
+            inductor_meta={},
+            compile_results=compile_results,
+            _ensure_kernel_loaded=lambda: None,
+        )
+        fake_self._iter_persistent_warp_scale_candidates = types.MethodType(
+            CachingAutotuner._iter_persistent_warp_scale_candidates, fake_self
+        )
+        got = [
+            candidate.num_warps
+            for candidate in CachingAutotuner._iter_rblock_scale_candidates(fake_self)
+        ]
+        self.assertEqual(got, expected)
+
+    def test_dynamic_scale_rblock_skips_compile_failure(self):
+        """A speculative warp scale-up that hits OutOfResources/PTXASError is skipped."""
+        from torch._inductor.runtime.triton_compat import OutOfResources, PTXASError
+
+        base_result = types.SimpleNamespace(
+            config=triton.Config({"XBLOCK": 1}, num_warps=1, num_stages=1),
+            kernel=types.SimpleNamespace(n_regs=200, n_spills=0),
+        )
+        scaled_cfg = triton.Config({"XBLOCK": 1}, num_warps=4, num_stages=1)
+
+        for err in (
+            OutOfResources(1 << 20, 1 << 16, "shared memory"),
+            PTXASError("ptxas failed"),
+        ):
+            make_launchers_called = False
+
+            def _fail_precompile(_cfg, err=err):
+                raise err
+
+            def _mark_make_launchers():
+                nonlocal make_launchers_called
+                make_launchers_called = True
+
+            fake_tuner = types.SimpleNamespace(
+                autotune_cache_info=None,
+                compile_results=[base_result],
+                _could_rblock_scale=True,
+                _iter_rblock_scale_candidates=lambda: iter([scaled_cfg]),
+                _precompile_config=_fail_precompile,
+                _make_launchers=_mark_make_launchers,
+            )
+            CachingAutotuner._dynamic_scale_rblock(fake_tuner)
+            self.assertEqual(fake_tuner.compile_results, [base_result])
+            self.assertTrue(make_launchers_called)
+
+    @requires_cuda_and_triton
+    @skipIfRocm
+    @unittest.skipIf(not SM80OrLater, "requires CUDA SM80+")
+    def test_persistent_warp_scaling_end_to_end(self):
+        def heavy_layernorm(x, residual, weight, bias):
+            summed = x.float() + residual.float()
+            var, mean = torch.var_mean(summed, dim=-1, correction=0, keepdim=True)
+            rstd = torch.rsqrt(var + 1e-5)
+            out = ((summed - mean) * rstd * weight.float() + bias.float()).to(x.dtype)
+            return out, summed.to(x.dtype), mean, rstd
+
+        x = torch.randn(16384, 1024, device=GPU_TYPE, dtype=torch.bfloat16)
+        residual = torch.randn(16384, 1024, device=GPU_TYPE, dtype=torch.bfloat16)
+        weight = torch.randn(1024, device=GPU_TYPE, dtype=torch.bfloat16)
+        bias = torch.randn(1024, device=GPU_TYPE, dtype=torch.bfloat16)
+        orig_iter = CachingAutotuner._iter_rblock_scale_candidates
+        scaled_warps: list[int] = []
+        chosen_warps: list[int] = []
+        orig_bench_one = CachingAutotuner.bench
+
+        def spy_iter(autotuner):
+            if autotuner.heuristic_type != HeuristicType.PERSISTENT_REDUCTION:
+                yield from orig_iter(autotuner)
+                return
+            # Register-bound, single-SM profile so candidate generation does not
+            # depend on the runner GPU model or exact ptxas register count.
+            real_props = autotuner.device_props
+            autotuner.device_props = real_props._replace(
+                multi_processor_count=1,
+                regs_per_multiprocessor=32 * 32 * 8,
+            )
+            try:
+                candidates = list(orig_iter(autotuner))
+            finally:
+                autotuner.device_props = real_props
+            scaled_warps.extend(cfg.num_warps for cfg in candidates)
+            yield from candidates
+
+        def force_scaled_winner(autotuner, launcher, *args, **kwargs):
+            elapsed = orig_bench_one(autotuner, launcher, *args, **kwargs)
+            if autotuner.heuristic_type == HeuristicType.PERSISTENT_REDUCTION:
+                # Favor the higher-num_warps launcher so autotune_to_one_config
+                # keeps it open and assertEqual validates its real output.
+                if launcher.config.num_warps > 1:
+                    chosen_warps.append(launcher.config.num_warps)
+                    return 0.001
+                return 1.0
+            return elapsed
+
+        with (
+            fresh_cache(),
+            config.patch({"dynamic_scale_rblock": True, "deterministic": False}),
+            patch.object(CachingAutotuner, "_iter_rblock_scale_candidates", spy_iter),
+            patch.object(CachingAutotuner, "bench", force_scaled_winner),
+        ):
+            torch._dynamo.reset()
+            out = torch.compile(heavy_layernorm)(x, residual, weight, bias)
+
+        ref = heavy_layernorm(x, residual, weight, bias)
+        for actual, expected in zip(out, ref):
+            self.assertEqual(actual, expected)
+        self.assertTrue(any(num_warps > 1 for num_warps in scaled_warps), scaled_warps)
+        self.assertTrue(any(num_warps > 1 for num_warps in chosen_warps), chosen_warps)
 
 
 if __name__ == "__main__":
