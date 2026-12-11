@@ -376,6 +376,11 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(fn(x), expected)
         self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
 
+    def _allow_in_graph(self, fn):
+        torch.compiler.allow_in_graph(fn)
+        self.addCleanup(torch._dynamo.trace_rules._allowed_callable_ids.remove, id(fn))
+        return fn
+
     @parametrize("backend", ["eager", "aot_eager", "export"])
     @parametrize("construct", [False, True])
     def test_allowed_function_argument(self, backend, construct):
@@ -417,7 +422,7 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
 
     @parametrize("outer", [dict, list, tuple])
     def test_allowed_function_outer_alias(self, outer):
-        @torch.compiler.allow_in_graph
+        @self._allow_in_graph
         def consume(x, direct, left, *, right):
             return (
                 x
@@ -438,17 +443,14 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         left = envelope()
         counter = CompileCounter()
         compiled = torch.compile(fn, backend=counter, fullgraph=True)
-        try:
-            for shared in (True, False, True):
-                right = left if shared else envelope()
-                args = (x, direct, left, right)
-                self.assertEqual(compiled(*args), fn(*args))
-            self.assertEqual(counter.frame_count, 2)
-        finally:
-            torch._dynamo.trace_rules._allowed_callable_ids.remove(id(consume))
+        for shared in (True, False, True):
+            right = left if shared else envelope()
+            args = (x, direct, left, right)
+            self.assertEqual(compiled(*args), fn(*args))
+        self.assertEqual(counter.frame_count, 2)
 
     def test_allowed_function_slice_and_sibling_aliases(self):
-        @torch.compiler.allow_in_graph
+        @self._allow_in_graph
         def consume(x, left, right, *, first, second):
             return (
                 x
@@ -484,7 +486,7 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(counter.frame_count, 3)
 
     def test_allowed_function_argument_identity(self):
-        @torch.compiler.allow_in_graph
+        @self._allow_in_graph
         def consume(x, left, *, nested):
             return x + (left is nested["right"])
 
@@ -494,18 +496,15 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         x = torch.ones(1)
         counter = CompileCounter()
         compiled = torch.compile(fn, backend=counter, fullgraph=True)
-        try:
-            for shared in (False, True, False, True):
-                left = builtins.frozendict(a=1)
-                right = left if shared else builtins.frozendict(a=1)
-                self.assertEqual(compiled(x, left, right), fn(x, left, right))
-            self.assertEqual(counter.frame_count, 2)
-        finally:
-            torch._dynamo.trace_rules._allowed_callable_ids.remove(id(consume))
+        for shared in (False, True, False, True):
+            left = builtins.frozendict(a=1)
+            right = left if shared else builtins.frozendict(a=1)
+            self.assertEqual(compiled(x, left, right), fn(x, left, right))
+        self.assertEqual(counter.frame_count, 2)
 
     @parametrize("child_type", [list, dict, tuple, range, slice])
     def test_allowed_function_shared_value(self, child_type):
-        @torch.compiler.allow_in_graph
+        @self._allow_in_graph
         def consume(x, direct, left, *, right, tail):
             return (
                 x
@@ -521,21 +520,16 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         x = torch.ones(1)
         counter = CompileCounter()
         compiled = torch.compile(fn, backend=counter, fullgraph=True)
-        try:
-            for shared in (False, True, False, True):
-                values = {0: x} if child_type is dict else [x]
-                if child_type in (range, slice):
-                    values = 3
-                first = child_type(values)
-                other = first if shared else child_type(values)
-                left = builtins.frozendict(a=first, b=other)
-                right = builtins.frozendict(a=other)
-                self.assertEqual(
-                    compiled(x, other, left, right), fn(x, other, left, right)
-                )
-            self.assertEqual(counter.frame_count, 2)
-        finally:
-            torch._dynamo.trace_rules._allowed_callable_ids.remove(id(consume))
+        for shared in (False, True, False, True):
+            values = {0: x} if child_type is dict else [x]
+            if child_type in (range, slice):
+                values = 3
+            first = child_type(values)
+            other = first if shared else child_type(values)
+            left = builtins.frozendict(a=first, b=other)
+            right = builtins.frozendict(a=other)
+            self.assertEqual(compiled(x, other, left, right), fn(x, other, left, right))
+        self.assertEqual(counter.frame_count, 2)
 
     @parametrize(
         "child_type",
@@ -546,7 +540,7 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         ],
     )
     def test_allowed_function_typed_tuple_alias(self, child_type):
-        @torch.compiler.allow_in_graph
+        @self._allow_in_graph
         def consume(x, direct, mapping):
             left, right = mapping["left"], mapping["right"]
             return (
@@ -566,15 +560,12 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         x = torch.ones(1)
         counter = CompileCounter()
         compiled = torch.compile(fn, backend=counter, fullgraph=True)
-        try:
-            for shared in (False, True, False, True):
-                left = make_child()
-                right = left if shared else make_child()
-                mapping = builtins.frozendict(left=left, right=right)
-                self.assertEqual(compiled(x, right, mapping), fn(x, right, mapping))
-            self.assertEqual(counter.frame_count, 2)
-        finally:
-            torch._dynamo.trace_rules._allowed_callable_ids.remove(id(consume))
+        for shared in (False, True, False, True):
+            left = make_child()
+            right = left if shared else make_child()
+            mapping = builtins.frozendict(left=left, right=right)
+            self.assertEqual(compiled(x, right, mapping), fn(x, right, mapping))
+        self.assertEqual(counter.frame_count, 2)
 
     def test_allowed_function_namedtuple_field_override(self):
         class Point(_Point):
@@ -587,14 +578,10 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
             def __getitem__(self, index):
                 return tuple.__getitem__(self, index) + 20
 
-        @torch.compiler.allow_in_graph
+        @self._allow_in_graph
         def read(x, mapping):
             p = mapping["point"]
             return x + tuple.__getitem__(p, 0), x + p.x, x + p[0]
-
-        self.addCleanup(
-            torch._dynamo.trace_rules._allowed_callable_ids.remove, id(read)
-        )
 
         def fn(x, mapping):
             return read(x, mapping)
@@ -617,7 +604,7 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         class PointWithState(_Point, metaclass=Meta if spoof_layout else type):
             pass
 
-        @torch.compiler.allow_in_graph
+        @self._allow_in_graph
         def consume(x, mapping):
             return x + getattr(mapping["child"], "offset", 0)
 
@@ -627,28 +614,20 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         point = PointWithState(2, 3)
         point.offset = 7
         x, mapping = torch.ones(1), builtins.frozendict(child=point)
-        try:
-            with self.assertRaisesRegex(
-                torch._dynamo.exc.Unsupported, "Namedtuple with instance storage"
-            ):
-                torch.compile(fn, backend="eager", fullgraph=True)(x, mapping)
-            self.assertEqual(
-                torch.compile(fn, backend="eager")(x, mapping), fn(x, mapping)
-            )
-        finally:
-            torch._dynamo.trace_rules._allowed_callable_ids.remove(id(consume))
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.Unsupported, "Namedtuple with instance storage"
+        ):
+            torch.compile(fn, backend="eager", fullgraph=True)(x, mapping)
+        self.assertEqual(torch.compile(fn, backend="eager")(x, mapping), fn(x, mapping))
 
     def test_allowed_function_independent_stateful_tuple(self):
         class PointWithState(_Point):
             pass
 
-        @torch.compiler.allow_in_graph
+        @self._allow_in_graph
         def read(x, mapping, point, other):
             return x + mapping["value"] + point.x + other[0]
 
-        self.addCleanup(
-            torch._dynamo.trace_rules._allowed_callable_ids.remove, id(read)
-        )
         x = torch.ones(1)
         point = PointWithState(2, 3)
         point.tag = 7
@@ -659,7 +638,7 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(strict(*args), read(*args))
 
     def test_allowed_function_nested_dict_order(self):
-        @torch.compiler.allow_in_graph
+        @self._allow_in_graph
         def consume(x, mapping):
             return x + (next(iter(mapping["child"])) == "a")
 
@@ -669,18 +648,15 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         x = torch.ones(1)
         counter = CompileCounter()
         compiled = torch.compile(fn, backend=counter, fullgraph=True)
-        try:
-            for keys in ("ab", "ba", "ab"):
-                mapping = builtins.frozendict(child=dict.fromkeys(keys, x))
-                self.assertEqual(compiled(x, mapping), fn(x, mapping))
-            self.assertEqual(counter.frame_count, 2)
-        finally:
-            torch._dynamo.trace_rules._allowed_callable_ids.remove(id(consume))
+        for keys in ("ab", "ba", "ab"):
+            mapping = builtins.frozendict(child=dict.fromkeys(keys, x))
+            self.assertEqual(compiled(x, mapping), fn(x, mapping))
+        self.assertEqual(counter.frame_count, 2)
 
     @parametrize("child_type", [OrderedDict, defaultdict])
     @parametrize("outer", [False, True])
     def test_allowed_function_nested_dict_subclass(self, child_type, outer):
-        @torch.compiler.allow_in_graph
+        @self._allow_in_graph
         def consume(x, mapping):
             child = mapping if outer else mapping["child"]
             if outer and type(child["a"]) is not builtins.frozendict:
@@ -709,32 +685,27 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
 
         x = torch.ones(1)
         strict = torch.compile(fn, backend="eager", fullgraph=True)
-        try:
-            if not outer:
-                self.assertEqual(strict(x), fn(x))
-            child = make_child(x)
-            mapping = child if outer else builtins.frozendict(child=child)
+        if not outer:
+            self.assertEqual(strict(x), fn(x))
+        child = make_child(x)
+        mapping = child if outer else builtins.frozendict(child=child)
+        self.assertEqual(strict(x, mapping), fn(x, mapping))
+        if child_type is OrderedDict:
+            child.move_to_end("a")
             self.assertEqual(strict(x, mapping), fn(x, mapping))
-            if child_type is OrderedDict:
-                child.move_to_end("a")
-                self.assertEqual(strict(x, mapping), fn(x, mapping))
-                child.offset = 5
-            else:
-                child.default_factory = int
-                self.assertEqual(strict(x, mapping), fn(x, mapping))
-                child.default_factory = lambda: None
-            with self.assertRaisesRegex(
-                torch._dynamo.exc.Unsupported, "Nested dictionary subclass"
-            ):
-                strict(x, mapping)
-            self.assertEqual(
-                torch.compile(fn, backend="eager")(x, mapping), fn(x, mapping)
-            )
-        finally:
-            torch._dynamo.trace_rules._allowed_callable_ids.remove(id(consume))
+            child.offset = 5
+        else:
+            child.default_factory = int
+            self.assertEqual(strict(x, mapping), fn(x, mapping))
+            child.default_factory = lambda: None
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.Unsupported, "Nested dictionary subclass"
+        ):
+            strict(x, mapping)
+        self.assertEqual(torch.compile(fn, backend="eager")(x, mapping), fn(x, mapping))
 
     def test_allowed_function_cyclic_value(self):
-        @torch.compiler.allow_in_graph
+        @self._allow_in_graph
         def consume(x, mapping):
             return x + (mapping is mapping["link"][0])
 
@@ -745,19 +716,12 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         mapping = builtins.frozendict(link=link)
         link.append(mapping)
         x = torch.ones(1)
-        try:
-            with self.assertRaisesRegex(
-                torch._dynamo.exc.Unsupported, "Cyclic frozendict"
-            ):
-                torch.compile(fn, backend="eager", fullgraph=True)(x, mapping)
-            self.assertEqual(
-                torch.compile(fn, backend="eager")(x, mapping), fn(x, mapping)
-            )
-        finally:
-            torch._dynamo.trace_rules._allowed_callable_ids.remove(id(consume))
+        with self.assertRaisesRegex(torch._dynamo.exc.Unsupported, "Cyclic frozendict"):
+            torch.compile(fn, backend="eager", fullgraph=True)(x, mapping)
+        self.assertEqual(torch.compile(fn, backend="eager")(x, mapping), fn(x, mapping))
 
     def test_allowed_function_argument_mutable_value(self):
-        @torch.compiler.allow_in_graph
+        @self._allow_in_graph
         def consume(mapping):
             return mapping["items"][-1]
 
@@ -769,12 +733,7 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
             return first + consume(mapping)
 
         x = torch.ones(1)
-        try:
-            self.assertEqual(
-                torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x)
-            )
-        finally:
-            torch._dynamo.trace_rules._allowed_callable_ids.remove(id(consume))
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
 
     @parametrize("instance", [False, True])
     def test_sourceless_custom_key_hash(self, instance):
@@ -2142,6 +2101,12 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         ):
             torch.compile(fn, backend="eager", fullgraph=True)(torch.ones(1))
 
+    def _assert_aot_hash_rejected(self, compiled, *args):
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.Unsupported, "Process-dependent frozendict hash"
+        ):
+            compiled.aot_compile((args, {}))
+
     @parametrize(
         "access",
         [
@@ -2183,10 +2148,7 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         x = torch.tensor(0)
         compiled = torch.compile(fn, backend="eager", fullgraph=True)
         self.assertEqual(compiled(x), fn(x))
-        with self.assertRaisesRegex(
-            torch._dynamo.exc.Unsupported, "Process-dependent frozendict hash"
-        ):
-            compiled.aot_compile(((x,), {}))
+        self._assert_aot_hash_rejected(compiled, x)
 
     @parametrize("base", [tuple, frozenset, getattr(builtins, "frozendict", dict)])
     def test_aot_container_hash_override(self, base):
@@ -2200,10 +2162,7 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         args = (torch.tensor(0), Key({1: 1}))
         compiled = torch.compile(fn, backend="eager", fullgraph=True)
         self.assertEqual(compiled(*args), fn(*args))
-        with self.assertRaisesRegex(
-            torch._dynamo.exc.Unsupported, "Process-dependent frozendict hash"
-        ):
-            compiled.aot_compile((args, {}))
+        self._assert_aot_hash_rejected(compiled, *args)
 
     def test_aot_process_dependent_hash_comparison(self):
         def fn(x):
@@ -2212,10 +2171,7 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
             return x + (first == second)
 
         compiled = torch.compile(fn, backend="eager", fullgraph=True)
-        with self.assertRaisesRegex(
-            torch._dynamo.exc.Unsupported, "Process-dependent frozendict hash"
-        ):
-            compiled.aot_compile(((torch.tensor(0),), {}))
+        self._assert_aot_hash_rejected(compiled, torch.tensor(0))
 
     def test_aot_frozen_hash_of_computed_integer(self):
         def fn(x):
@@ -2225,10 +2181,7 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         x = torch.tensor(0)
         compiled = torch.compile(fn, backend="eager", fullgraph=True)
         self.assertEqual(compiled(x), fn(x))
-        with self.assertRaisesRegex(
-            torch._dynamo.exc.Unsupported, "Process-dependent frozendict hash"
-        ):
-            compiled.aot_compile(((x,), {}))
+        self._assert_aot_hash_rejected(compiled, x)
 
     @parametrize("portable", [False, True])
     def test_dataclass_hash_field_selection(self, portable):
@@ -2251,10 +2204,7 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         x = torch.tensor(0)
         compiled = torch.compile(fn, backend="eager", fullgraph=True)
         if salted:
-            with self.assertRaisesRegex(
-                torch._dynamo.exc.Unsupported, "Process-dependent frozendict hash"
-            ):
-                compiled.aot_compile(((x,), {}))
+            self._assert_aot_hash_rejected(compiled, x)
         else:
             self.assertEqual(compiled.aot_compile(((x,), {}))(x), fn(x))
 
@@ -2268,10 +2218,7 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         args = (torch.tensor(0), _PropertyHashBox(1))
         compiled = torch.compile(fn, backend="eager", fullgraph=True)
         self.assertEqual(compiled(*args), fn(*args))
-        with self.assertRaisesRegex(
-            torch._dynamo.exc.Unsupported, "Process-dependent frozendict hash"
-        ):
-            compiled.aot_compile((args, {}))
+        self._assert_aot_hash_rejected(compiled, *args)
 
     @parametrize("shadow", [False, True])
     def test_aot_dataclass_hash_class_attribute(self, shadow):
@@ -2287,10 +2234,7 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         if shadow:
             self.assertEqual(compiled.aot_compile(((x,), {}))(x), fn(x))
         else:
-            with self.assertRaisesRegex(
-                torch._dynamo.exc.Unsupported, "Process-dependent frozendict hash"
-            ):
-                compiled.aot_compile(((x,), {}))
+            self._assert_aot_hash_rejected(compiled, x)
 
     @parametrize("origin", ["input", "computed", "nested_computed"])
     def test_aot_dataclass_hash_field_origin(self, origin):
@@ -2306,10 +2250,7 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         if origin == "input":
             self.assertEqual(compiled.aot_compile((args, {}))(*args), fn(*args))
         else:
-            with self.assertRaisesRegex(
-                torch._dynamo.exc.Unsupported, "Process-dependent frozendict hash"
-            ):
-                compiled.aot_compile((args, {}))
+            self._assert_aot_hash_rejected(compiled, *args)
 
     @parametrize("conditional", [False, True])
     def test_aot_custom_dataclass_hash(self, conditional):
@@ -2330,10 +2271,7 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         x = torch.tensor(0)
         compiled = torch.compile(fn, backend="eager", fullgraph=True)
         self.assertEqual(compiled(x, key), fn(x, key))
-        with self.assertRaisesRegex(
-            torch._dynamo.exc.Unsupported, "Process-dependent frozendict hash"
-        ):
-            compiled.aot_compile(((x, key), {}))
+        self._assert_aot_hash_rejected(compiled, x, key)
 
     @parametrize("case", ["inherited", "metadata", "identity"])
     def test_selected_dataclass_hash(self, case):
@@ -2612,10 +2550,30 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
 
 
+def _bound_getitem_arity_error(x, obj):
+    try:
+        builtins.frozendict.__getitem__.__get__(obj)(1, 2)
+    except TypeError as error:
+        return x + 1, str(error)
+
+
 @unittest.skipIf(not torch._has_frozendict, "requires builtins.frozendict")
 @instantiate_parametrized_tests
 class FrozenDictSubclassTests(torch._dynamo.test_case.TestCase):
     hw_classification = HardwareClassification.GENERIC
+
+    def _assert_fullgraph_matches_eager(self, fn, *args):
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(*args), fn(*args))
+
+    def _check_callback_order(self, fn, compiled, args, calls, *, repeats=1):
+        calls.clear()
+        expected = fn(*args)
+        expected_calls = calls.copy()
+        for _ in range(repeats):
+            calls.clear()
+            self.assertEqual(compiled(*args), expected)
+            self.assertEqual(calls, expected_calls)
 
     @parametrize("override", [False, True])
     @parametrize("empty", [False, True])
@@ -2641,10 +2599,7 @@ class FrozenDictSubclassTests(torch._dynamo.test_case.TestCase):
         cls = Custom if override else Frozen
         mapping = cls({} if empty else {"a": 1})
         x = torch.ones(1)
-        self.assertEqual(
-            torch.compile(fn, backend="eager", fullgraph=True)(x, mapping),
-            fn(x, mapping),
-        )
+        self._assert_fullgraph_matches_eager(fn, x, mapping)
 
     def test_repr_child_renames_frozen_subclass(self):
         class Frozen(builtins.frozendict):
@@ -2713,39 +2668,30 @@ class FrozenDictSubclassTests(torch._dynamo.test_case.TestCase):
 
         x = torch.ones(1)
         self.assertEqual(fn(x), (x + 2, 1))
-        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+        self._assert_fullgraph_matches_eager(fn, x)
 
-    def test_subclass_type_guard(self):
+    @parametrize("guard", ["type", "attribute"])
+    def test_subclass_guard(self, guard):
         class FrozenMapping(builtins.frozendict):
-            def __getitem__(self, key):
-                return super().__getitem__(key) + 1
+            if guard == "type":
+
+                def __getitem__(self, key):
+                    return super().__getitem__(key) + 1
 
         def fn(mapping):
-            return mapping["a"] * 2
+            if guard == "type":
+                return mapping["a"] * 2
+            return mapping["a"] + (1 if mapping.tag == "first" else 2)
 
         counter = CompileCounter()
         compiled = torch.compile(fn, backend=counter, fullgraph=True)
         x = torch.randn(3)
-        for mapping_type in (builtins.frozendict, FrozenMapping):
-            mapping = mapping_type(a=x)
-            self.assertEqual(compiled(mapping), fn(mapping))
-        self.assertEqual(counter.frame_count, 2)
-
-    def test_subclass_attribute_guard(self):
-        class FrozenMapping(builtins.frozendict):
-            pass
-
-        def fn(mapping):
-            if mapping.tag == "first":
-                return mapping["a"] + 1
-            return mapping["a"] + 2
-
-        counter = CompileCounter()
-        compiled = torch.compile(fn, backend=counter, fullgraph=True)
-        mapping = FrozenMapping(a=torch.randn(3))
-        for tag in ("first", "second"):
-            mapping.tag = tag
-            self.assertEqual(compiled(mapping), fn(mapping))
+        mapping = FrozenMapping(a=x)
+        first = builtins.frozendict(a=x) if guard == "type" else mapping
+        for tag, item in zip(("first", "second"), (first, mapping), strict=True):
+            if guard == "attribute":
+                item.tag = tag
+            self.assertEqual(compiled(item), fn(item))
         self.assertEqual(counter.frame_count, 2)
 
     def test_fromkeys_seed_mapping_overrides(self):
@@ -2838,12 +2784,7 @@ class FrozenDictSubclassTests(torch._dynamo.test_case.TestCase):
             if custom_meta:
                 Meta.__getattribute__ = lookup if intercept else type.__getattribute__
             Mapping.__qualname__ = name
-            calls.clear()
-            expected = fn(x, owner)
-            expected_calls = calls.copy()
-            calls.clear()
-            self.assertEqual(compiled(x, owner), expected)
-            self.assertEqual(calls, expected_calls)
+            self._check_callback_order(fn, compiled, (x, owner), calls)
         expected_frames = 2 + int(custom_meta) if bound else 1
         self.assertEqual(counter.frame_count, expected_frames)
 
@@ -2893,14 +2834,9 @@ class FrozenDictSubclassTests(torch._dynamo.test_case.TestCase):
                 return x + 2, str(error)
 
         x, obj = torch.zeros(1), Mapping()
-        expected = fn(x, obj)
-        expected_calls = calls.copy()
         counter = CompileCounter()
         compiled = torch.compile(fn, backend=counter, fullgraph=True)
-        for _ in range(2):
-            calls.clear()
-            self.assertEqual(compiled(x, obj), expected)
-            self.assertEqual(calls, expected_calls)
+        self._check_callback_order(fn, compiled, (x, obj), calls, repeats=2)
         self.assertEqual(counter.frame_count, 1)
         if lookup == "class_descriptor":
 
@@ -2909,15 +2845,9 @@ class FrozenDictSubclassTests(torch._dynamo.test_case.TestCase):
                     raise AssertionError
 
             Meta.display = MetaDisplay()
-            for data_descriptor in (True, False):
-                if not data_descriptor:
-                    del MetaDisplay.__set__
-                calls.clear()
-                expected = fn(x, obj)
-                expected_calls = calls.copy()
-                calls.clear()
-                self.assertEqual(compiled(x, obj), expected)
-                self.assertEqual(calls, expected_calls)
+            self._check_callback_order(fn, compiled, (x, obj), calls)
+            del MetaDisplay.__set__
+            self._check_callback_order(fn, compiled, (x, obj), calls)
 
     def test_bound_arity_qualname_string_callback(self):
         calls = []
@@ -2941,12 +2871,7 @@ class FrozenDictSubclassTests(torch._dynamo.test_case.TestCase):
             def __getitem__(self, key):
                 return 0
 
-        def fn(x, obj):
-            try:
-                builtins.frozendict.__getitem__.__get__(obj)(1, 2)
-            except TypeError as error:
-                return x + 1, str(error)
-
+        fn = _bound_getitem_arity_error
         x, obj = torch.ones(1), Mapping()
         expected = fn(x, obj)
         self.assertEqual(calls, ["str"])
@@ -2976,12 +2901,7 @@ class FrozenDictSubclassTests(torch._dynamo.test_case.TestCase):
             def __getitem__(self, key):
                 return 0
 
-        def fn(x, obj):
-            try:
-                builtins.frozendict.__getitem__.__get__(obj)(1, 2)
-            except TypeError as error:
-                return x + 1, str(error)
-
+        fn = _bound_getitem_arity_error
         x, obj = torch.ones(1), Mapping()
         counter = CompileCounter()
         compiled = torch.compile(fn, backend=counter, fullgraph=True)
@@ -3059,31 +2979,18 @@ class FrozenDictSubclassTests(torch._dynamo.test_case.TestCase):
             if rename:
                 prop.__name__ = "inside"
                 Meta.__qualname__ = "RenamedMeta"
-            try:
-                builtins.frozendict.__getitem__.__get__(obj)(1, 2)
-            except TypeError as error:
-                return x + 1, str(error)
+            return _bound_getitem_arity_error(x, obj)
 
         x, obj = torch.ones(1), Mapping()
-        expected = fn(x, obj)
-        expected_calls = calls.copy()
         counter = CompileCounter()
         compiled = torch.compile(fn, backend=counter, fullgraph=True)
-        for _ in range(2):
-            calls.clear()
-            self.assertEqual(compiled(x, obj), expected)
-            self.assertEqual(calls, expected_calls)
+        self._check_callback_order(fn, compiled, (x, obj), calls, repeats=2)
         self.assertEqual(counter.frame_count, 1)
         if kind == "missing_fget":
             other = Mapping()
             for receiver, name in ((other, "display"), (other, "renamed")):
                 Meta.__dict__["display"].__name__ = name
-                calls.clear()
-                expected = fn(x, receiver)
-                expected_calls = calls.copy()
-                calls.clear()
-                self.assertEqual(compiled(x, receiver), expected)
-                self.assertEqual(calls, expected_calls)
+                self._check_callback_order(fn, compiled, (x, receiver), calls)
             self.assertEqual(counter.frame_count, 3)
             calls.clear()
             actual = compiled(x, other, True)
@@ -3134,10 +3041,7 @@ class FrozenDictSubclassTests(torch._dynamo.test_case.TestCase):
 
         x = torch.randn(3)
         mapping = FrozenMapping(a=x)
-        self.assertEqual(
-            torch.compile(fn, backend="eager", fullgraph=True)(x, mapping),
-            fn(x, mapping),
-        )
+        self._assert_fullgraph_matches_eager(fn, x, mapping)
 
     @parametrize("construct", [False, True])
     @parametrize("override_iter", [False, True])
@@ -3187,7 +3091,7 @@ class FrozenDictSubclassTests(torch._dynamo.test_case.TestCase):
             return x + 1, mapping.copy(), mapping | {}
 
         x = torch.randn(3)
-        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+        self._assert_fullgraph_matches_eager(fn, x)
 
     @parametrize("construct", [False, True])
     def test_missing_uses_special_lookup(self, construct):
@@ -3207,10 +3111,7 @@ class FrozenDictSubclassTests(torch._dynamo.test_case.TestCase):
 
         x = torch.randn(3)
         mapping = FrozenMapping(a=x)
-        self.assertEqual(
-            torch.compile(fn, backend="eager", fullgraph=True)(x, mapping),
-            fn(x, mapping),
-        )
+        self._assert_fullgraph_matches_eager(fn, x, mapping)
 
     @parametrize("name", ["keys", "values", "items"])
     def test_base_view_reconstruction(self, name):
@@ -3231,51 +3132,50 @@ class FrozenDictSubclassTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(list(view), list(expected))
         self.assertIs(view.mapping["a"], mapping["a"])
 
-    def test_fromkeys_non_frozen_constructor_result(self):
-        class Mapping(builtins.frozendict):
+    @parametrize("returns_dict", [False, True])
+    def test_fromkeys_subclass_constructor_result(self, returns_dict):
+        class ReturnsDict(builtins.frozendict):
             def __new__(cls):
                 return {}
 
-        def fn(x):
-            return Mapping.fromkeys(iter(["b", "a", "b"]), x + 1)
-
-        x = torch.randn(3)
-        result = torch.compile(fn, backend="eager", fullgraph=True)(x)
-        self.assertIs(type(result), dict)
-        self.assertEqual(list(result), ["b", "a"])
-        self.assertEqual(result, fn(x))
-
-    def test_fromkeys_preserves_initial_contents(self):
         class Seeded(builtins.frozendict):
             def __new__(cls, data=()):
                 return super().__new__(cls, {"seed": 5} | dict(data))
 
         def fn(x):
-            return Seeded.fromkeys(["b", "a", "b"], x)
+            keys = ["b", "a", "b"]
+            if returns_dict:
+                return ReturnsDict.fromkeys(iter(keys), x + 1)
+            return Seeded.fromkeys(keys, x)
 
         x = torch.randn(3)
         result = torch.compile(fn, backend="eager", fullgraph=True)(x)
-        self.assertIs(type(result), Seeded)
-        self.assertEqual(list(result), ["seed", "b", "a"])
-        self.assertEqual(result, fn(x))
+        expected = fn(x)
+        self.assertIs(type(result), dict if returns_dict else Seeded)
+        self.assertEqual(list(result), list(expected))
+        self.assertEqual(result, expected)
 
-    def _check_seeded_fromkeys(self, cls, run, x):
+    def _check_seeded_fromkeys(self, seed, run, x):
+        class Seeded(builtins.frozendict):
+            def __new__(cls, data=None):
+                return super().__new__(cls, seed() if data is None else data)
+
         def fn(x):
-            return run(x, cls.fromkeys)
+            return run(x, Seeded.fromkeys)
 
         expected = fn(x)
-        polyfill = partial(torch._dynamo.polyfills.frozendict_fromkeys, cls)
+        polyfill = partial(torch._dynamo.polyfills.frozendict_fromkeys, Seeded)
         self.assertEqual(run(x, polyfill), expected)
-        self.assertEqual(
-            torch.compile(fn, backend="eager", fullgraph=True)(x), expected
-        )
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(x), expected)
         return expected
 
+    @parametrize("collision_error", [False, True])
     @parametrize(
         "iterable_type",
         [list, iter, dict, getattr(builtins, "frozendict", dict), set, frozenset],
     )
-    def test_fromkeys_seed_comparison_order(self, iterable_type):
+    def test_fromkeys_seed_comparisons(self, iterable_type, collision_error):
         state = {"seed_seen": False}
 
         class Key:
@@ -3286,26 +3186,33 @@ class FrozenDictSubclassTests(torch._dynamo.test_case.TestCase):
                 return 42
 
             def __eq__(self, other):
+                if collision_error:
+                    raise RuntimeError("seed collision")
                 if self.name == "seed":
                     state["seed_seen"] = True
                 return self.name == "a" and other.name == "b" and not state["seed_seen"]
 
-        class Seeded(builtins.frozendict):
-            def __new__(cls, data=None):
-                if data is None:
-                    data = [(Key("seed"), 0)]
-                return super().__new__(cls, data)
+        def seed():
+            key = Key("seed")
+            return {key: 5} if collision_error else [(key, 0)]
 
         def run(x, fromkeys):
             state["seed_seen"] = True
-            keys = iterable_type({Key("a"): 0, Key("b"): 0})
+            items = {Key("a"): 0} if collision_error else {Key("a"): 0, Key("b"): 0}
+            keys = iterable_type(items)
             state["seed_seen"] = False
-            result = fromkeys(keys, x)
+            try:
+                result = fromkeys(keys, x)
+            except RuntimeError as error:
+                return x + 1, error.args
             return x + len(result), [key.name for key in result]
 
         x = torch.randn(3)
-        result = self._check_seeded_fromkeys(Seeded, run, x)
-        self.assertEqual(result, (x + 3, ["seed", "a", "b"]))
+        result = self._check_seeded_fromkeys(seed, run, x)
+        if collision_error:
+            self.assertEqual(result, (x + 1, ("seed collision",)))
+        else:
+            self.assertEqual(result, (x + 3, ["seed", "a", "b"]))
 
     @parametrize(
         "iterable_type", [dict, getattr(builtins, "frozendict", dict), set, frozenset]
@@ -3319,10 +3226,6 @@ class FrozenDictSubclassTests(torch._dynamo.test_case.TestCase):
                 self.calls += 1
                 return 7
 
-        class Seeded(builtins.frozendict):
-            def __new__(cls, data=None):
-                return super().__new__(cls, {"seed": 5} if data is None else data)
-
         def run(x, fromkeys):
             key = Key()
             keys = iterable_type({key: 1})
@@ -3331,36 +3234,8 @@ class FrozenDictSubclassTests(torch._dynamo.test_case.TestCase):
             return x + len(result), key.calls - calls
 
         x = torch.randn(3)
-        result = self._check_seeded_fromkeys(Seeded, run, x)
+        result = self._check_seeded_fromkeys(lambda: {"seed": 5}, run, x)
         self.assertEqual(result, (x + 2, 0))
-
-    @parametrize(
-        "iterable_type",
-        [list, iter, dict, getattr(builtins, "frozendict", dict), set, frozenset],
-    )
-    def test_fromkeys_seed_comparison_error(self, iterable_type):
-        class Key:
-            def __hash__(self):
-                return 42
-
-            def __eq__(self, other):
-                raise RuntimeError("seed collision")
-
-        class Seeded(builtins.frozendict):
-            def __new__(cls, data=None):
-                return super().__new__(cls, {Key(): 5} if data is None else data)
-
-        def run(x, fromkeys):
-            keys = iterable_type({Key(): 0})
-            try:
-                fromkeys(keys, x)
-            except RuntimeError as error:
-                return x + 1, error.args
-            return x - 1, ()
-
-        x = torch.randn(3)
-        result = self._check_seeded_fromkeys(Seeded, run, x)
-        self.assertEqual(result, (x + 1, ("seed collision",)))
 
     @parametrize("custom_error", [False, True])
     def test_fromkeys_seed_hash_error_context(self, custom_error):
@@ -3373,10 +3248,6 @@ class FrozenDictSubclassTests(torch._dynamo.test_case.TestCase):
             def __hash__(self):
                 raise error_type("bad hash")
 
-        class Seeded(builtins.frozendict):
-            def __new__(cls, data=None):
-                return super().__new__(cls, {"seed": 5} if data is None else data)
-
         def run(x, fromkeys):
             try:
                 fromkeys(iter([Key()]), x)
@@ -3385,60 +3256,50 @@ class FrozenDictSubclassTests(torch._dynamo.test_case.TestCase):
             return x - 1, (), False
 
         x = torch.randn(3)
-        result = self._check_seeded_fromkeys(Seeded, run, x)
-        self.assertEqual(result[0], x + 1)
-        self.assertTrue(result[2])
+        result = self._check_seeded_fromkeys(lambda: {"seed": 5}, run, x)
+        self.assertEqual((result[0], result[2]), (x + 1, True))
         if custom_error:
             self.assertEqual(result[1], ("bad hash",))
         else:
             self.assertIn("as a frozendict key (bad hash)", result[1][0])
 
-    @parametrize("instance", [False, True])
-    def test_fromkeys_inherited_new_init_calls(self, instance):
+    @parametrize("instance,zero_arg", [(False, False), (True, False), (False, True)])
+    def test_fromkeys_inherited_new_init_calls(self, instance, zero_arg):
         class FrozenMapping(builtins.frozendict):
             calls = []
 
-            def __init__(self, *args):
-                self.calls.append(len(args))
+            if zero_arg:
+
+                def __init__(self):
+                    self.calls.append(0)
+
+            else:
+
+                def __init__(self, *args):
+                    self.calls.append(len(args))
 
         receiver = FrozenMapping({"seed": 1}) if instance else FrozenMapping
         FrozenMapping.calls.clear()
 
         def fn(x):
-            return receiver.fromkeys(["b", "a", "b"], x + 1)
-
-        x = torch.randn(3)
-        expected = fn(x)
-        self.assertEqual(FrozenMapping.calls, [0, 1])
-        FrozenMapping.calls.clear()
-        result = torch.compile(fn, backend="eager", fullgraph=True)(x)
-        self.assertEqual(FrozenMapping.calls, [0, 1])
-        self.assertIs(type(result), FrozenMapping)
-        self.assertEqual(result, expected)
-
-    def test_fromkeys_inherited_new_zero_arg_init(self):
-        class FrozenMapping(builtins.frozendict):
-            calls = []
-
-            def __init__(self):
-                self.calls.append(0)
-
-        def fn(x):
+            keys, value = (["a"], x) if zero_arg else (["b", "a", "b"], x + 1)
             try:
-                FrozenMapping.fromkeys(["a"], x)
+                return receiver.fromkeys(keys, value)
             except TypeError:
                 return x + 1
-            return x - 1
 
         x = torch.randn(3)
+        expected_calls = [0] if zero_arg else [0, 1]
         expected = fn(x)
-        self.assertEqual(expected, x + 1)
-        self.assertEqual(FrozenMapping.calls, [0])
+        self.assertEqual(FrozenMapping.calls, expected_calls)
         FrozenMapping.calls.clear()
-        self.assertEqual(
-            torch.compile(fn, backend="eager", fullgraph=True)(x), expected
-        )
-        self.assertEqual(FrozenMapping.calls, [0])
+        result = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertEqual(FrozenMapping.calls, expected_calls)
+        if zero_arg:
+            self.assertEqual(result, x + 1)
+        else:
+            self.assertIs(type(result), FrozenMapping)
+        self.assertEqual(result, expected)
 
     @torch._dynamo.config.patch(trace_autograd_ops=True)
     @parametrize("construct", [False, True])

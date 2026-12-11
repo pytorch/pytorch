@@ -33,6 +33,7 @@ from torch._C._dynamo.guards import (
     ORDERED_DICT_ORDER_MATCH,
     RelationalGuard,
     RootGuardManager,
+    SLOT_PRESENCE,
     TupleGetItemGuardAccessor,
     TypeDictGuardAccessor,
     TypeGuardAccessor,
@@ -265,12 +266,14 @@ class GuardManagerWrapper:
                 for accessor, mgr in zip(accessors, child_mgrs)
             )
 
-        def ordered_dict_tag_safe(node: GuardManager) -> bool:
-            # Subclass type changes do not update dictionary version tags.
+        def dict_leaf_guards_tag_safe(node: GuardManager) -> bool:
+            # Subclass type and slot changes do not update dictionary version tags.
+            kind = node.get_type_of_guarded_value()
             return (
-                node.get_type_of_guarded_value() is collections.OrderedDict
+                kind is dict
+                or kind is collections.OrderedDict
                 or not any(
-                    isinstance(guard, ORDERED_DICT_ORDER_MATCH)
+                    isinstance(guard, (ORDERED_DICT_ORDER_MATCH, SLOT_PRESENCE))
                     for guard in node.get_leaf_guards()
                 )
             )
@@ -317,7 +320,7 @@ class GuardManagerWrapper:
             if ordinary_children or has_unoptimized_relational_guard:
                 return tag_safe_roots, True
 
-            is_subtree_tag_safe = ordered_dict_tag_safe(node)
+            is_subtree_tag_safe = dict_leaf_guards_tag_safe(node)
             for key_mgr, val_mgr in node.get_key_value_managers().values():
                 if key_mgr:
                     is_subtree_tag_safe &= key_mgr.is_tag_safe()
@@ -382,7 +385,7 @@ class GuardManagerWrapper:
                 is_subtree_tag_safe = all(
                     isinstance(accessor, DictGetItemGuardAccessor) and mgr.is_tag_safe()
                     for accessor, mgr in zip(accessors, child_mgrs)
-                ) and ordered_dict_tag_safe(node)
+                ) and dict_leaf_guards_tag_safe(node)
                 if is_subtree_tag_safe:
                     node.mark_tag_safe()
             elif issubclass(node.get_type_of_guarded_value(), torch.nn.Module):

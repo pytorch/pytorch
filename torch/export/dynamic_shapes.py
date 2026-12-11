@@ -16,6 +16,7 @@ from torch.utils._pytree import (
     keystr,
     MappingKey,
     SequenceKey,
+    STANDARD_DICT_TYPES,
     SUPPORTED_NODES,
     tree_iter,
     tree_map,
@@ -650,14 +651,13 @@ def _tree_map_with_path(
                     "Must provide a tree_name when there might be a mismatch"
                 ) from None
 
-            mapping_types = (
-                (dict, torch._frozendict) if torch._has_frozendict else (dict,)
-            )
+            def _mapping_keys(type_, context):
+                return context[1] if type_ is defaultdict else context
 
             def _key(type_, context, i):
                 # derive a PyTree key given the type, context, and child # of a TreeSpec
-                if type_ in mapping_types:
-                    return MappingKey(context[i])
+                if type_ in STANDARD_DICT_TYPES:
+                    return MappingKey(_mapping_keys(type_, context)[i])
                 if type_ in (list, tuple):
                     if context is not None:
                         raise AssertionError(
@@ -689,8 +689,8 @@ def _tree_map_with_path(
                         f"but `dynamic_shapes{rendered_path}` is not"
                     )
                 mapping = (
-                    treespec.type in mapping_types
-                    and other_treespec.type in mapping_types
+                    treespec.type in STANDARD_DICT_TYPES
+                    and other_treespec.type in STANDARD_DICT_TYPES
                 )
                 if not mapping and treespec.type != other_treespec.type:
                     raise_mismatch_error(
@@ -704,15 +704,17 @@ def _tree_map_with_path(
                     )
                 if mapping:
                     # context, children could be out of order
-                    if set(treespec.context) != set(other_treespec.context):
-                        raise_mismatch_error(
-                            f"`{tree_name}{rendered_path}` has keys {treespec.context}, "
-                            f"but `dynamic_shapes{rendered_path}` has keys {other_treespec.context}"
-                        )
-                    _remap = dict(
-                        zip(other_treespec.context, other_treespec.children())
+                    keys = _mapping_keys(treespec.type, treespec.context)
+                    other_keys = _mapping_keys(
+                        other_treespec.type, other_treespec.context
                     )
-                    other_children = [_remap[k] for k in treespec.context]
+                    if set(keys) != set(other_keys):
+                        raise_mismatch_error(
+                            f"`{tree_name}{rendered_path}` has keys {keys}, "
+                            f"but `dynamic_shapes{rendered_path}` has keys {other_keys}"
+                        )
+                    _remap = dict(zip(other_keys, other_treespec.children()))
+                    other_children = [_remap[k] for k in keys]
                 else:
                     other_children = other_treespec.children()
                 for i, (child, other_child) in enumerate(
