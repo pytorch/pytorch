@@ -44,6 +44,7 @@ from typing import (
     cast,
     Literal,
     NamedTuple,
+    NoReturn,
     NotRequired,
     Optional,
     TYPE_CHECKING,
@@ -61,6 +62,7 @@ import torch.nn
 import torch.utils._pytree as pytree
 from torch import fx, Tensor
 from torch._C._dynamo import guards
+from torch._dynamo import graph_break_hints
 from torch._dynamo.exc import ShortenTraceback, TensorifyScalarRestartAnalysis
 from torch._guards import (
     CompileContext,
@@ -73,6 +75,7 @@ from torch._guards import (
 from torch._library.fake_class_registry import FakeScriptObject
 from torch._library.opaque_object import is_custom_class
 from torch._subclasses.fake_tensor import (
+    CppFakeTensorMode,
     maybe_get_fake_device,
     maybe_get_item_memo,
     maybe_set_fake_device,
@@ -95,6 +98,8 @@ from torch.utils._ordered_set import OrderedSet
 from torch.utils._python_dispatch import is_traceable_wrapper_subclass
 
 from . import config, exc, logging as torchdynamo_logging, variables
+from ._pt2_compliant_ops import check_pt2_compliant_op
+from ._source_range_format import get_instruction_source_311
 from .backends.registry import CompiledFn, CompilerFn
 from .bytecode_transformation import (
     create_binary_slice,
@@ -165,7 +170,6 @@ from .utils import (
     counters,
     dynamo_timed,
     get_chromium_event_logger,
-    get_instruction_source_311,
     get_locals_to_steal,
     get_static_address_type,
     get_unique_name_wrt,
@@ -1066,6 +1070,27 @@ class OutputGraph(OutputGraphCommon):
         self.attr_source_cache: dict[tuple[Source, str], AttrSource] = {}
         self._cached_replayed_side_effect_source_refs: tuple[str, ...] | None = None
 
+    # TODO(follow-up): replace this break with real support, ordering the
+    # module-object access against the replayed global delete.
+    def deleted_global_access_unsupported(self, context: str) -> NoReturn:
+        unimplemented(
+            gb_type="DELETE_GLOBAL with a module namespace access",
+            context=context,
+            explanation=(
+                "A module object or module __dict__ access in the same trace as a "
+                "global delete would race the delete, which is replayed after "
+                "the graph. Eager resume has to order them instead."
+            ),
+            hints=[*graph_break_hints.SUPPORTABLE],
+        )
+
+    def check_deleted_global_access(self, globals_dict: Any, name: str | None) -> None:
+        """Graph-break if this trace deleted `name` from `globals_dict`; with
+        name=None (a view of the whole dict), if it deleted any name."""
+        entry = self.side_effects.deleted_globals_by_dict.get(id(globals_dict))
+        if entry is not None and (name is None or name in entry[1]):
+            self.deleted_global_access_unsupported(f"name: {name}")
+
     def track_generator(self, gen: "LocalGeneratorObjectVariable") -> None:
         self.local_generators.append(gen)
 
@@ -1317,10 +1342,12 @@ class OutputGraph(OutputGraphCommon):
         self,
         fn: Callable[..., Any],
         args: tuple[Any, ...],
-        ctor_arg_sources: tuple[Source | None, ...] | None = None,
+        ctor_arg_sources: tuple[Source | VariableTracker | None, ...] | None = None,
     ) -> VariableTracker:
         """
         call fn(*args) before the graph runs and turn the result into a fake input.
+        Each arg is codegen'd from its entry in ctor_arg_sources (a Source, or a
+        VariableTracker that reconstructs it), or as a constant if that is None.
         """
         example_value = fn(*args)
         varname = self.new_var()
@@ -1342,7 +1369,11 @@ class OutputGraph(OutputGraphCommon):
         cg.store(varname)
         self.pregraph_bytecode.extend(cg.get_instructions())
         source = SyntheticLocalSource(varname)
-        self.synthetic_source_ctor_info[source] = (fn, args, ctor_arg_sources)
+        # invoke_subgraph re-creates synthetic inputs from these sources, which it
+        # can't do for a VariableTracker.
+        if not any(isinstance(s, VariableTracker) for s in ctor_arg_sources or ()):
+            sources = cast(tuple[Source | None, ...] | None, ctor_arg_sources)
+            self.synthetic_source_ctor_info[source] = (fn, args, sources)
         result = VariableTracker.build(self.root_tx, example_value, source)
         # Realize the VT because we will delete the guards on it in the next line.
         result = result.realize()
@@ -1711,7 +1742,7 @@ class OutputGraph(OutputGraphCommon):
         return self
 
     @property
-    def fake_mode(self) -> torch._subclasses.FakeTensorMode:
+    def fake_mode(self) -> torch._subclasses.FakeTensorMode | CppFakeTensorMode:
         if self.tracing_context.fake_mode is None:
             raise AssertionError("tracing_context.fake_mode must not be None")
         return self.tracing_context.fake_mode
@@ -3116,7 +3147,7 @@ class OutputGraph(OutputGraphCommon):
         is enabled, otherwise None.
         """
         with torch._guards.TracingContext.clear_frame():
-            from .decorators import disable
+            from .eval_frame import _disable_compiled_graph
 
             if not self.should_exit:
                 raise AssertionError(
@@ -3373,7 +3404,7 @@ class OutputGraph(OutputGraphCommon):
 
                 compiled_fn = _tf_subclass_disabled_wrapper
 
-            compiled_fn = disable(
+            compiled_fn = _disable_compiled_graph(
                 compiled_fn, reason="do not trace Dynamo-compiled graph"
             )
 
@@ -3389,7 +3420,7 @@ class OutputGraph(OutputGraphCommon):
                     check_fn_source = inspect.getsource(specialization.check_fn).strip()
                     # Required because the LABDA_GUARD API requires a root guard manager
                     unused_root_guard_manager = RootGuardManager()
-                    check_fn = guards.LAMBDA_GUARD(  # type: ignore[attr-defined]
+                    check_fn = guards.LAMBDA_GUARD(  # type: ignore[attr-defined]  # noqa: LAMBDA_GUARD
                         unused_root_guard_manager,
                         specialization.check_fn,
                         [check_fn_source],
@@ -4065,103 +4096,6 @@ class DynamoTracerOutput:
             # FakeTensorMode -> ShapeEnv -> TrackedFake -> FakeTensor cycle.
             if tc.fake_mode and tc.fake_mode.shape_env:
                 tc.fake_mode.shape_env.tracked_fakes = None
-
-
-err_epilogue = (
-    "With the current config, we will graph break "
-    "(and fall back to eager-mode PyTorch) on all ops "
-    "that have do not have the 'pt2_compliant_tag'. "
-    "Please see the following doc for how to mark this op as PT2 compliant "
-    "https://pytorch.org/tutorials/advanced/custom_ops_landing_page.html"
-)
-
-
-def resolve_op_overload(
-    output_graph: OutputGraph,
-    target: torch._ops.OpOverloadPacket,
-    args: Any,
-    kwargs: Any,
-) -> torch._ops.OpOverload:
-    overloads = tuple(target.overloads())
-    if len(overloads) == 1:
-        return getattr(target, overloads[0])
-
-    args, kwargs = torch.fx.node.map_aggregate(
-        (args, kwargs),
-        lambda arg: arg.node if isinstance(arg, torch.fx.Proxy) else arg,
-    )
-    args, kwargs = torch._dynamo.utils.get_fake_values_from_nodes(
-        output_graph.current_tx, (args, kwargs), False
-    )
-    try:
-        overload = torch._C._jit_resolve_packet(
-            target._qualified_op_name, *args, **kwargs
-        )
-    except RuntimeError as e:
-        unimplemented(
-            gb_type="Error when attempting to resolve op packet",
-            context="",
-            explanation=str(e),
-            hints=[],
-        )
-    return getattr(target, overload)
-
-
-def check_pt2_compliant_op(
-    output_graph: OutputGraph, kind: str, target: Any, args: Any, kwargs: Any
-) -> None:
-    if kind != "call_function":
-        return
-
-    def encountered_compliant_op(target: torch._ops.OpOverload) -> None:
-        if target.namespace in {"prim", "prims", "aten"}:
-            return
-        output_graph.compliant_custom_ops.add(target)
-
-    def encountered_non_compliant_op(target: torch._ops.OpOverload, msg: str) -> None:
-        output_graph.non_compliant_ops.add(target)
-        if config.only_allow_pt2_compliant_ops:
-            unimplemented(
-                gb_type="Encountered non-PT2-compliant op",
-                context="",
-                explanation=msg + " " + err_epilogue,
-                hints=[],
-            )
-
-    if isinstance(target, torch._ops.OpOverload):
-        if torch.Tag.pt2_compliant_tag in target.tags:
-            encountered_compliant_op(target)
-            return
-        encountered_non_compliant_op(
-            target,
-            f"Encountered the torch.ops.OpOverload {target} that is not PT2 compliant.",
-        )
-        return
-
-    if isinstance(target, torch._ops.OpOverloadPacket):
-        overloads = tuple(target.overloads())
-        op = resolve_op_overload(output_graph, target, args, kwargs)
-        if len(overloads) == 1:
-            if torch.Tag.pt2_compliant_tag in op.tags:
-                encountered_compliant_op(op)
-                return
-            encountered_non_compliant_op(
-                op,
-                f"Encountered the non-overloaded "
-                f"torch.ops.OpOverloadPacket {target} "
-                f"that is not PT2 compliant. ",
-            )
-            return
-
-        if torch.Tag.pt2_compliant_tag in op.tags:
-            encountered_compliant_op(op)
-        else:
-            encountered_non_compliant_op(
-                op,
-                f"Encountered the torch.ops.OpOverloadPacket {target} "
-                f"which resolves to the overload ({op._overloadname}) that is "
-                f"not PT2 compliant.",
-            )
 
 
 _compile_id_counter = itertools.count()

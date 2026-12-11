@@ -98,6 +98,18 @@ try:
     from quantization.fx.test_numeric_suite_fx import TestFXNumericSuiteCoreAPIsModels  # noqa: F401
 except ImportError as e:
     log.warning(e)
+try:
+    from quantization.fx.test_numeric_suite_fx import TestFXNumericSuiteCoreAPIsAcceleratorCUDA  # noqa: F401
+except ImportError as e:
+    log.warning(e)
+try:
+    from quantization.fx.test_numeric_suite_fx import TestFXNumericSuiteCoreAPIsAcceleratorMPS  # noqa: F401
+except ImportError as e:
+    log.warning(e)
+try:
+    from quantization.fx.test_numeric_suite_fx import TestFXNumericSuiteCoreAPIsAcceleratorXPU  # noqa: F401
+except ImportError as e:
+    log.warning(e)
 
 # Test the model report module
 try:
@@ -122,8 +134,6 @@ try:
     from quantization.bc.test_backward_compatibility import TestSerialization  # noqa: F401
 except ImportError as e:
     log.warning(e)
-
-from quantization.jit.test_deprecated_jit_quant import TestDeprecatedJitQuantized  # noqa: F401
 
 # AO Migration tests
 from quantization.ao_migration.test_quantization import TestAOMigrationQuantization  # noqa: F401

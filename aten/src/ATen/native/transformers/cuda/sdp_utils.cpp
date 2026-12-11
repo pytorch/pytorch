@@ -14,9 +14,8 @@
 #include <c10/util/irange.h>
 #include <array>
 #include <c10/util/Exception.h>
-#include <c10/util/string_view.h>
-
 #include <algorithm>
+#include <string_view>
 #include <vector>
 
 #if AT_CUDNN_ENABLED()
@@ -29,6 +28,7 @@
 #include <c10/core/SymBool.h>
 #include <c10/core/SymInt.h>
 #include <cstdint>
+#include <limits>
 
 #if USE_ROCM
 #if defined(USE_FLASH_ATTENTION) || defined(USE_MEM_EFF_ATTENTION)
@@ -169,7 +169,7 @@ inline int aotriton_max_hdim() {
     // Do not lift the cap on an AOTriton bump alone; hdim > 256 has to be
     // revalidated on gfx11xx hardware first.
     auto dprops = at::cuda::getCurrentDeviceProperties();
-    const c10::basic_string_view<char> arch(dprops->gcnArchName);
+    const std::string_view arch(dprops->gcnArchName);
     if (arch.starts_with("gfx11")) {
       return 256;
     }
@@ -700,10 +700,16 @@ bool check_cudnn_dropout(sdp_params const& params, bool debug) {
   return true;
 }
 
-#ifndef USE_ROCM
 bool check_flash_attention_grid_size(sdp_params const& params, bool debug) {
   // Flash forward and backward auxiliary kernels put batch/heads in grid.y/z.
+#ifdef USE_ROCM
+  if (!is_gfx12_or_later()) {
+    return true;
+  }
+  constexpr int64_t max_grid_size = kGfx12MaxGridYZ;
+#else
   constexpr int64_t max_grid_size = 65535;
+#endif
   const auto batch_size = params.query.sym_size(0);
   const auto num_heads = params.query.sym_size(1);
   if (!(TORCH_GUARD_OR_FALSE(batch_size.sym_le(max_grid_size)) &&
@@ -718,7 +724,6 @@ bool check_flash_attention_grid_size(sdp_params const& params, bool debug) {
   }
   return true;
 }
-#endif
 
 bool check_cudnn_tensor_shapes(sdp_params const& params, bool debug) {
   constexpr int64_t max_cudnn_dim_size = 65535;
@@ -802,6 +807,27 @@ bool check_cudnn_tensor_shapes(sdp_params const& params, bool debug) {
     }
     return false;
   }
+  // cuDNN can produce NaNs in the query gradient for masked SDPA on SM100/103
+  // with both head dimensions 256 and fewer than 128 keys. Treat unknown
+  // symbolic sizes as potentially affected. See #206817.
+  const auto* query_dprops =
+      at::cuda::getDeviceProperties(params.query.get_device());
+  if (head_dim_limit == 256 && (query_dprops->major == 10 &&
+      (query_dprops->minor == 0 ||
+       query_dprops->minor == 3)) &&
+      params.attn_mask.has_value() &&
+      params.query.requires_grad() && at::GradMode::is_enabled() &&
+      TORCH_GUARD_OR_TRUE(d_qk.sym_eq(256)) &&
+      TORCH_GUARD_OR_TRUE(d_v.sym_eq(256)) &&
+      TORCH_GUARD_OR_TRUE(s_k.sym_ge(2)) &&
+      TORCH_GUARD_OR_TRUE(s_k.sym_lt(128))) {
+    if (debug) {
+      TORCH_WARN(
+          "cuDNN SDPA on SM100/103 can produce NaNs in the query gradient with "
+          "an attention mask, head dimensions of 256, and fewer than 128 keys.");
+    }
+    return false;
+  }
   if (!(TORCH_GUARD_OR_FALSE((d_qk % 8).sym_eq(0)) &&
         TORCH_GUARD_OR_FALSE((d_v % 8).sym_eq(0)))) {
     if (debug) {
@@ -833,9 +859,14 @@ bool check_cudnn_tensor_shapes(sdp_params const& params, bool debug) {
       return false;
     }
   }
-  if (!TORCH_GUARD_OR_FALSE(s_k.sym_ne(1))) {
+  // cuDNN >= 9.14.0 supports s_k == 1 in forward only; backward still fails (see #138529).
+  if ((input_requires_grad(params) || cudnn_version < 91400) &&
+      !TORCH_GUARD_OR_FALSE(s_k.sym_ne(1))) {
     if (debug) {
-      TORCH_WARN_ONCE("cudnn SDPA does not support key/value sequence length 1.");
+      TORCH_WARN(
+          "cudnn SDPA does not support key/value sequence length 1 ",
+          cudnn_version < 91400 ? "with cuDNN < 9.14.0."
+                                : "with gradients enabled.");
     }
     return false;
   }
@@ -1086,6 +1117,17 @@ bool check_cudnn_deterministic(const sdp_params& params, bool debug) {
 
 } // namespace
 
+#ifdef USE_ROCM
+bool is_gfx12_or_later() {
+  // On ROCm, major is the gfx major version, e.g. 9 for gfx942, 12 for gfx1201.
+  return at::cuda::getCurrentDeviceProperties()->major >= 12;
+}
+
+int64_t rocm_max_grid_yz() {
+  return is_gfx12_or_later() ? kGfx12MaxGridYZ : std::numeric_limits<int64_t>::max();
+}
+#endif
+
 // See #193893 and #194927 for reasoning
 // TODO: Remove this and all associated calls/imports when fixed
 bool is_cudnn_attention_decode_disabled() {
@@ -1229,9 +1271,7 @@ bool can_use_flash_attention(sdp_params const& params, bool debug) {
   if (has_only_dense_inputs(params)) {
     constexpr auto dense_constraints = std::to_array<bool (*)(sdp_params const&, bool)>({
         check_batch_size_and_num_heads_dense<backend_supports_grouped_query_attention, true, true /*supports_mqa*/>,
-#ifndef USE_ROCM
         check_flash_attention_grid_size,
-#endif
         check_nonzero_sequence_lengths_dense,
         check_last_dim_stride_equals_1_dense<true /*ignore_singleton_dim=*/>});
     for (auto& constraint : dense_constraints) {
@@ -1291,16 +1331,20 @@ bool can_use_mem_efficient_attention(sdp_params const& params, bool debug) {
   }
   if (has_only_dense_inputs(params)) {
 #ifdef USE_ROCM
-    constexpr bool supports_gqa = false;
-    constexpr bool supports_mqa = false;
+    // AOTriton infers Hq/Hk from the tensors; the CK backend requires Hq == Hk.
+    const bool is_ck =
+        at::globalContext().getROCmFAPreferredBackend() == at::ROCmFABackend::Ck;
+    const auto check_num_heads = is_ck
+        ? check_batch_size_and_num_heads_dense<false, true, false>
+        : check_batch_size_and_num_heads_dense<true, true, true>;
 #else
-    constexpr bool supports_gqa = true;
-    constexpr bool supports_mqa = true;
+    const auto check_num_heads =
+        check_batch_size_and_num_heads_dense<true, true, true>;
 #endif
-    constexpr auto dense_constraints = std::to_array<bool (*)(sdp_params const&, bool)>({
+    const auto dense_constraints = std::to_array<bool (*)(sdp_params const&, bool)>({
         check_nonzero_sequence_lengths_dense,
         check_last_dim_stride_equals_1_dense<false /*ignore_singleton_dim=*/>,
-        check_batch_size_and_num_heads_dense<supports_gqa, true, supports_mqa>,
+        check_num_heads,
         check_data_ptr_alignment_mem_efficient});
     for (auto& constraint : dense_constraints) {
       if (!constraint(params, debug)) {

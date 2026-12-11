@@ -10,12 +10,15 @@ import torch
 import torch._dynamo.test_case
 import torch._dynamo.testing
 import torch._dynamo.utils
+import torch.autograd.forward_ad as fwAD
 from torch._dynamo.testing import AotEagerAndRecordGraphs
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
+    skipIfCppFakeTensor,
 )
 from torch.testing._internal.triton_utils import HAS_GPU, requires_gpu
+from torch.testing._internal.two_tensor import TwoTensor
 from torch.utils._debug_mode import DebugMode
 
 
@@ -225,6 +228,18 @@ class ContextMarkAndSave(torch.autograd.Function):
         return grad_output
 
 
+class InplaceDouble(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        ctx.mark_dirty(x)
+        x.mul_(2)
+        return x
+
+    @staticmethod
+    def backward(ctx, grad):
+        return grad * 2
+
+
 class ModuleWithGradFunc(torch.nn.Module):
     def __init__(self, func):
         super().__init__()
@@ -373,31 +388,63 @@ class AutogradFunctionTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(opt_fn(x), x + 1)
         self.assertEqual(cnt.frame_count, 2)
 
-    def test_apply_guards_setup_context_identity(self):
+    @parametrize(
+        "overridden,expected_call",
+        (
+            (False, "uses the inherited setup_context"),
+            (True, "uses a custom setup_context"),
+        ),
+    )
+    @parametrize("grad_enabled", (False, True))
+    def test_apply_guards_setup_context_identity(
+        self, overridden, expected_call, grad_enabled
+    ):
         class Function(torch.autograd.Function):
             @staticmethod
-            def forward(ctx, x):
-                return x + 1
+            def forward(ctx_or_x, x=None):
+                return (ctx_or_x if x is None else x) + 1
 
             @staticmethod
             def backward(ctx, grad_output):
                 return grad_output
 
+        if overridden:
+
+            def setup_context(ctx, inputs, output):
+                pass
+
+            Function.setup_context = staticmethod(setup_context)
+
         def fn(x):
             return Function.apply(x)
 
         x = torch.randn(2, requires_grad=True)
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        self.assertEqual(opt_fn(x), x + 1)
+        failures = []
+        opt_fn = torch._dynamo.optimize(
+            "eager",
+            nopython=True,
+            guard_fail_fn=lambda failure: failures.append(failure.reason),
+        )(fn)
+        with torch.set_grad_enabled(grad_enabled):
+            self.assertEqual(opt_fn(x), x + 1)
 
-        inherited = torch.autograd.Function.setup_context
-        replacement = types.FunctionType(inherited.__code__, inherited.__globals__)
-        Function.setup_context = staticmethod(replacement)
-        with torch._dynamo.config.patch(error_on_recompile=True):
-            with self.assertRaisesRegex(
-                torch._dynamo.exc.RecompileError, "setup_context"
-            ):
-                opt_fn(x)
+            original = Function.setup_context
+            replacement = types.FunctionType(original.__code__, original.__globals__)
+            Function.setup_context = staticmethod(replacement)
+            with torch._dynamo.config.patch(error_on_recompile=True):
+                with self.assertRaisesRegex(
+                    torch._dynamo.exc.RecompileError, "setup_context"
+                ):
+                    opt_fn(x)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("___check_obj_id(Function.setup_context", failures[0])
+        self.assertIn(
+            "(HINT: This torch.autograd.Function.apply call",
+            failures[0],
+        )
+        self.assertIn("torch.autograd.function.FunctionCtx", failures[0])
+        self.assertIn(expected_call, failures[0])
+        self.assertIn("torch.no_grad()", failures[0])
 
     def test_apply_override_not_routed_to_autograd_function(self):
         class Function(torch.autograd.Function):
@@ -1147,6 +1194,74 @@ class AutogradFunctionTests(torch._dynamo.test_case.TestCase):
         ):
             torch.compile(fn, backend="eager", fullgraph=True)(x)
 
+    # apply() inlines forward() when grad mode is off or no input requires grad.
+    @parametrize("backend", ("eager", "aot_eager", "inductor"))
+    @parametrize("grad_mode", ("no_grad", "inference_mode", "enable_grad"))
+    def test_mark_dirty_without_grad(self, backend, grad_mode):
+        def fn(x, weight):
+            for _ in range(3):
+                x = InplaceDouble.apply(x)
+            # fairscale's RowParallelLinear all_reduces its linear output in place.
+            return x, InplaceDouble.apply(torch.nn.functional.linear(x, weight))
+
+        x, weight = torch.randn(4), torch.randn(3, 4)
+        cnt = torch._dynamo.testing.CompileCounterWithBackend(backend)
+        opt_fn = torch.compile(fn, backend=cnt, fullgraph=True)
+        with getattr(torch, grad_mode)():
+            ref = fn(x.clone(), weight)
+            res = opt_fn(x, weight)
+        self.assertEqual(res, ref)
+        self.assertIs(res[0], x)
+        self.assertEqual(cnt.frame_count, 1)
+
+    @parametrize("backend", ("eager", "aot_eager", "inductor"))
+    def test_mark_dirty_without_grad_parameter(self, backend):
+        def fn(param):
+            with torch.no_grad():
+                InplaceDouble.apply(param)
+
+        param = torch.nn.Parameter(torch.ones(4))
+        cnt = torch._dynamo.testing.CompileCounterWithBackend(backend)
+        torch.compile(fn, backend=cnt, fullgraph=True)(param)
+        self.assertEqual(param, torch.full((4,), 2.0))
+        self.assertEqual(cnt.frame_count, 1)
+
+    def test_mark_dirty_without_grad_export(self):
+        class Mod(torch.nn.Module):
+            def forward(self, x):
+                return InplaceDouble.apply(x.sin())
+
+        x = torch.randn(4)
+        ep = torch.export.export(Mod(), (x,), strict=True)
+        self.assertEqual(ep.module()(x), Mod()(x))
+
+    @parametrize("requires_grad", (False, True))
+    def test_mark_dirty_live_ctx_graph_breaks(self, requires_grad):
+        class Inplace(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x):
+                torch._dynamo.graph_break()
+                ctx.mark_dirty(x)
+                x.mul_(2)
+                return x
+
+            @staticmethod
+            def backward(ctx, grad):
+                return grad * 2
+
+        def fn(x):
+            y = x.clone()
+            return y, Inplace.apply(y)
+
+        x = torch.ones(4, requires_grad=requires_grad)
+        torch._dynamo.utils.counters.clear()
+        y, out = torch.compile(fn, backend="eager")(x)
+        # The break makes apply() run eagerly, so the resumed forward() gets the
+        # live C++ ctx, which only CPython can mark dirty.
+        self.assertIs(out, y)
+        breaks = torch._dynamo.utils.counters["graph_break"]
+        self.assertTrue(any("context `mark_dirty`" in gb for gb in breaks))
+
     def test_multi_output(self):
         torch._dynamo.utils.counters.clear()
         cnt = torch._dynamo.testing.CompileCounter()
@@ -1334,12 +1449,12 @@ class GraphModule(torch.nn.Module):
         return (getitem,)
 
     class bwd_body_0(torch.nn.Module):
-        def forward(self, grad: "f32[]", l_weird_b: "f32[]", l_weird_c: "f32[]"):
+        def forward(self, grad_outs: "f32[]", intermediate_l_weird_b: "f32[]", intermediate_l_weird_c: "f32[]"):
             _set_grad_enabled = torch._C._set_grad_enabled(False);  _set_grad_enabled = None
 
-            mul: "f32[]" = grad * l_weird_b;  l_weird_b = None
-            mul_1: "f32[]" = mul * l_weird_c;  mul = l_weird_c = None
-            mul_2: "f32[]" = grad * 2;  grad = None
+            mul: "f32[]" = grad_outs * intermediate_l_weird_b;  intermediate_l_weird_b = None
+            mul_1: "f32[]" = mul * intermediate_l_weird_c;  mul = intermediate_l_weird_c = None
+            mul_2: "f32[]" = grad_outs * 2;  grad_outs = None
 
             _set_grad_enabled_1 = torch._C._set_grad_enabled(True);  _set_grad_enabled_1 = None
             return (None, None, mul_1, mul_2)
@@ -1853,15 +1968,15 @@ class GraphModule(torch.nn.Module):
         return (getitem,)
 
     class bwd_body_0(torch.nn.Module):
-        def forward(self, y: "f32[5, 4]", l_weight_: "f32[4, 3]", l_x_: "f32[5, 3]"):
+        def forward(self, grad_y: "f32[5, 4]", intermediate_l_weight_: "f32[4, 3]", intermediate_l_x_: "f32[5, 3]"):
             _set_grad_enabled = torch._C._set_grad_enabled(False);  _set_grad_enabled = None
 
-            contiguous: "f32[5, 4]" = y.contiguous();  y = None
+            contiguous: "f32[5, 4]" = grad_y.contiguous();  grad_y = None
 
-            grad_x: "f32[5, 3]" = contiguous.matmul(l_weight_);  l_weight_ = None
+            grad_x: "f32[5, 3]" = contiguous.matmul(intermediate_l_weight_);  intermediate_l_weight_ = None
 
             transpose: "f32[4, 5]" = contiguous.transpose(0, 1);  contiguous = None
-            grad_weight: "f32[4, 3]" = transpose.matmul(l_x_);  transpose = l_x_ = None
+            grad_weight: "f32[4, 3]" = transpose.matmul(intermediate_l_x_);  transpose = intermediate_l_x_ = None
 
             _set_grad_enabled_1 = torch._C._set_grad_enabled(True);  _set_grad_enabled_1 = None
             return (grad_weight, grad_x)
@@ -2240,11 +2355,11 @@ class GraphModule(torch.nn.Module):
         return (getitem, getitem_1)
 
     class bwd_body_0(torch.nn.Module):
-        def forward(self, grad1: "f32[]", grad2: "f32[]"):
+        def forward(self, grad_out1: "f32[]", grad_out2: "f32[]"):
             _set_grad_enabled = torch._C._set_grad_enabled(False);  _set_grad_enabled = None
 
-            cos: "f32[]" = grad1.cos();  grad1 = None
-            mul: "f32[]" = grad2 * 0.0;  grad2 = None
+            cos: "f32[]" = grad_out1.cos();  grad_out1 = None
+            mul: "f32[]" = grad_out2 * 0.0;  grad_out2 = None
 
             _set_grad_enabled_1 = torch._C._set_grad_enabled(True);  _set_grad_enabled_1 = None
             return (cos, mul)
@@ -2689,14 +2804,14 @@ class GraphModule(torch.nn.Module):
         return (add,)
 
     class bwd_body_0(torch.nn.Module):
-        def forward(self, grad_a: "f32[s17, 8]", grad_b: "f32[s17, 8]", s17: "Sym(s17)", a: "f32[s17, 8]", arg: "f32[s17, 8]", result: "f32[s17, 8]"):
+        def forward(self, grad_result: "f32[s17, 8]", grad_out: "f32[s17, 8]", intermediate_s17: "Sym(s17)", intermediate_a: "f32[s17, 8]", intermediate_arg: "f32[s17, 8]", intermediate_result: "f32[s17, 8]"):
             _set_grad_enabled = torch._C._set_grad_enabled(False);  _set_grad_enabled = None
 
-            mul: "f32[s17, 8]" = a * grad_b;  a = grad_b = None
+            mul: "f32[s17, 8]" = intermediate_a * grad_out;  intermediate_a = grad_out = None
             mul_1: "f32[s17, 8]" = mul * 2;  mul = None
-            add: "f32[s17, 8]" = mul_1 + arg;  mul_1 = arg = None
-            mul_2: "f32[s17, 8]" = grad_a * 3;  grad_a = None
-            add_1: "f32[s17, 8]" = result + mul_2;  result = mul_2 = None
+            add: "f32[s17, 8]" = mul_1 + intermediate_arg;  mul_1 = intermediate_arg = None
+            mul_2: "f32[s17, 8]" = grad_result * 3;  grad_result = None
+            add_1: "f32[s17, 8]" = intermediate_result + mul_2;  intermediate_result = mul_2 = None
 
             _set_grad_enabled_1 = torch._C._set_grad_enabled(True);  _set_grad_enabled_1 = None
             return (None, add, None, add_1)
@@ -2822,11 +2937,11 @@ class GraphModule(torch.nn.Module):
         return (add_1,)
 
     class bwd_body_0(torch.nn.Module):
-        def forward(self, unused_0, unused_1, grad_b: "f32[8, 8]", a: "f32[8, 8]"):
+        def forward(self, grad_a, grad_b, grad_out: "f32[8, 8]", intermediate_a: "f32[8, 8]"):
             _set_grad_enabled = torch._C._set_grad_enabled(False);  _set_grad_enabled = None
 
-            mul: "f32[8, 8]" = grad_b * 2
-            mul_1: "f32[8, 8]" = a * grad_b;  a = grad_b = None
+            mul: "f32[8, 8]" = grad_out * 2
+            mul_1: "f32[8, 8]" = intermediate_a * grad_out;  intermediate_a = grad_out = None
             mul_2: "f32[8, 8]" = mul_1 * 3;  mul_1 = None
 
             _set_grad_enabled_1 = torch._C._set_grad_enabled(True);  _set_grad_enabled_1 = None
@@ -2893,10 +3008,10 @@ class GraphModule(torch.nn.Module):
         return (sin,)
 
     class bwd_body_0(torch.nn.Module):
-        def forward(self, grad_out: "f32[8, 8]"):
+        def forward(self, grad_view_as: "f32[8, 8]"):
             _set_grad_enabled = torch._C._set_grad_enabled(False);  _set_grad_enabled = None
             _set_grad_enabled_1 = torch._C._set_grad_enabled(True);  _set_grad_enabled_1 = None
-            return (grad_out,)
+            return (grad_view_as,)
 
     class fwd_body_0(torch.nn.Module):
         def forward(self, l_x_: "f32[8, 8]"):
@@ -2984,11 +3099,11 @@ class GraphModule(torch.nn.Module):
         return (add_2,)
 
     class bwd_body_0(torch.nn.Module):
-        def forward(self, grad_output: "f32[4, 4]", output_data: "f32[4, 4]"):
+        def forward(self, grad_out: "f32[4, 4]", grad_out_1: "f32[4, 4]"):
             _set_grad_enabled = torch._C._set_grad_enabled(False);  _set_grad_enabled = None
 
-            mul: "f32[4, 4]" = grad_output * 4;  mul = None
-            mul_1: "f32[4, 4]" = grad_output * 2;  grad_output = None
+            mul: "f32[4, 4]" = grad_out * 4;  mul = None
+            mul_1: "f32[4, 4]" = grad_out * 2;  grad_out = None
 
             _set_grad_enabled_1 = torch._C._set_grad_enabled(True);  _set_grad_enabled_1 = None
             return (None, None, mul_1)
@@ -3585,6 +3700,27 @@ class GraphModule(torch.nn.Module):
         self.assertEqual(res, ref)
 
 
+class SinWithZeroJvp(torch.autograd.Function):
+    """Custom rules deliberately return zeros so that dropping one is visible."""
+
+    @staticmethod
+    def forward(x):
+        return torch.sin(x)
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        ctx.save_for_forward(*inputs)
+        ctx.save_for_backward(*inputs)
+
+    @staticmethod
+    def backward(ctx, grad):
+        return torch.zeros_like(grad)
+
+    @staticmethod
+    def jvp(ctx, dx):
+        return torch.zeros_like(dx)
+
+
 class AutogradFunctionFunctorchTests(torch._dynamo.test_case.TestCase):
     """Tests for autograd.Function compatibility with torch.func transforms.
 
@@ -3793,8 +3929,294 @@ class AutogradFunctionFunctorchTests(torch._dynamo.test_case.TestCase):
             opt_fn = torch.compile(fn, backend="aot_eager", fullgraph=True)
             self.assertEqual(opt_fn(x), expected)
 
+    @parametrize("backend", ["eager", "aot_eager"])
+    def test_jvp_custom_rule_matches_eager(self, backend):
+        """https://github.com/pytorch/pytorch/issues/192985
+
+        The custom jvp returns zeros rather than the true derivative of sin, so
+        dropping it is directly observable in the tangent.
+        """
+
+        def fn(x, dx):
+            return torch.func.jvp(SinWithZeroJvp.apply, (x,), (dx,))[1]
+
+        x, dx = torch.randn(4), torch.randn(4)
+        expected = fn(x, dx)
+        self.assertEqual(expected, torch.zeros(4))
+
+        torch._dynamo.utils.counters.clear()
+        actual = torch.compile(fn, backend=backend)(x, dx)
+
+        self.assertEqual(actual, expected)
+        # The value is only right because apply() broke; assert the mechanism
+        # so a silently-inlined forward() cannot pass this test.
+        breaks = torch._dynamo.utils.counters["graph_break"]
+        self.assertTrue(any("custom `jvp`" in gb for gb in breaks))
+
+    def test_jvp_custom_rule_fullgraph_raises(self):
+        """A dropped custom jvp must be loud, never a silently wrong tangent."""
+
+        def fn(x, dx):
+            return torch.func.jvp(SinWithZeroJvp.apply, (x,), (dx,))[1]
+
+        opt_fn = torch.compile(fn, backend="aot_eager", fullgraph=True)
+        with self.assertRaisesRegex(torch._dynamo.exc.Unsupported, "custom `jvp`"):
+            opt_fn(torch.randn(4), torch.randn(4))
+
+    def test_dual_level_custom_jvp_matches_eager(self):
+        """Same drop via bare forward_ad.dual_level(), with no functorch layer."""
+
+        def fn(x, dx):
+            with fwAD.dual_level():
+                out = SinWithZeroJvp.apply(fwAD.make_dual(x, dx))
+                return fwAD.unpack_dual(out).tangent
+
+        x, dx = torch.randn(4), torch.randn(4)
+        expected = fn(x, dx)
+        self.assertEqual(expected, torch.zeros(4))
+
+        actual = torch.compile(fn, backend="aot_eager")(x, dx)
+        self.assertEqual(actual, expected)
+
+    def test_custom_jvp_without_forward_ad_does_not_graph_break(self):
+        """A custom jvp is irrelevant without forward AD, so it must not break."""
+
+        def fn(x):
+            return SinWithZeroJvp.apply(x) * 2
+
+        cnt = torch._dynamo.testing.CompileCounterWithBackend("aot_eager")
+        x = torch.randn(4)
+        actual = torch.compile(fn, backend=cnt, fullgraph=True)(x)
+
+        self.assertEqual(actual, torch.sin(x) * 2)
+        self.assertEqual(cnt.frame_count, 1)
+
+    def test_custom_jvp_under_func_grad_uses_custom_backward(self):
+        """Reverse mode never consults jvp, so the custom backward must win."""
+
+        def fn(x):
+            return SinWithZeroJvp.apply(x).sum()
+
+        opt_fn = torch.compile(torch.func.grad(fn), backend="aot_eager")
+        self.assertEqual(opt_fn(torch.randn(4)), torch.zeros(4))
+
+    def test_custom_jvp_recompiles_when_dual_level_entered_later(self):
+        """A graph compiled without forward AD must not be reused under it.
+
+        The break decision reads ambient forward-AD state, so the artifact from
+        the first call would otherwise still inline forward() and drop the jvp.
+        """
+
+        def fn(x):
+            return SinWithZeroJvp.apply(x)
+
+        opt_fn = torch.compile(fn, backend="aot_eager")
+        x, dx = torch.randn(4), torch.randn(4)
+        opt_fn(x)
+
+        with fwAD.dual_level():
+            actual = fwAD.unpack_dual(opt_fn(fwAD.make_dual(x, dx))).tangent
+            expected = fwAD.unpack_dual(fn(fwAD.make_dual(x, dx))).tangent
+
+        self.assertEqual(expected, torch.zeros(4))
+        self.assertEqual(actual, expected)
+
+    def test_custom_jvp_plain_input_under_dual_level_does_not_graph_break(self):
+        """A dual level live at frame entry must not break when no input is dual."""
+
+        def fn(x):
+            return SinWithZeroJvp.apply(x) * 2
+
+        x = torch.ones(4)
+        with fwAD.dual_level():
+            actual = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertEqual(actual, fn(x))
+
+    def test_custom_jvp_recompiles_when_input_becomes_dual(self):
+        """A graph traced with a plain input under a live level must not be
+        reused for a dual input at that same level."""
+
+        def fn(x):
+            return SinWithZeroJvp.apply(x)
+
+        opt_fn = torch.compile(fn, backend="aot_eager")
+        x, dx = torch.randn(4), torch.randn(4)
+
+        with fwAD.dual_level():
+            opt_fn(x)
+            actual = fwAD.unpack_dual(opt_fn(fwAD.make_dual(x, dx))).tangent
+
+        self.assertEqual(actual, torch.zeros(4))
+
+    def test_enter_dual_level_custom_jvp_matches_eager(self):
+        """Dynamo inlines enter_dual_level(), so the global level stays -1."""
+
+        def fn(x, dx):
+            fwAD.enter_dual_level()
+            out = fwAD.unpack_dual(SinWithZeroJvp.apply(fwAD.make_dual(x, dx)))
+            fwAD.exit_dual_level()
+            return out.tangent.clone()
+
+        x, dx = torch.randn(4), torch.randn(4)
+        expected = fn(x, dx)
+        self.assertEqual(expected, torch.zeros(4))
+
+        with self.assertRaisesRegex(torch._dynamo.exc.Unsupported, "custom `jvp`"):
+            torch.compile(fn, backend="eager", fullgraph=True)(x, dx)
+        self.assertEqual(torch.compile(fn, backend="eager")(x, dx), expected)
+
+    def test_custom_jvp_on_non_dual_input_does_not_graph_break(self):
+        """A live dual level alone must not break when no tangent reaches apply."""
+
+        c = torch.randn(4)
+
+        def f(x):
+            return x.cos() + SinWithZeroJvp.apply(c)
+
+        def fn(x, dx):
+            return torch.func.jvp(f, (x,), (dx,))
+
+        x, dx = torch.randn(4), torch.randn(4)
+        actual = torch.compile(fn, backend="aot_eager", fullgraph=True)(x, dx)
+        self.assertEqual(actual, fn(x, dx))
+
+    def test_custom_jvp_with_forward_grad_disabled_does_not_graph_break(self):
+        """With forward grad off, make_dual is a no-op, so no tangent reaches apply."""
+
+        def fn(x, dx):
+            with fwAD.dual_level(), fwAD._set_fwd_grad_enabled(False):
+                out = SinWithZeroJvp.apply(fwAD.make_dual(x, dx))
+                return fwAD.unpack_dual(out).primal
+
+        x, dx = torch.randn(4), torch.randn(4)
+        actual = torch.compile(fn, backend="aot_eager", fullgraph=True)(x, dx)
+        self.assertEqual(actual, torch.sin(x))
+
+    def test_custom_jvp_under_vmap(self):
+        """The tangent check must not dispatch _unpack_dual on a BatchedTensor."""
+
+        class F(SinWithZeroJvp):
+            generate_vmap_rule = True
+
+        x, dx = torch.randn(3, 4), torch.randn(3, 4)
+        opt_fn = torch.compile(torch.vmap(F.apply), backend="aot_eager", fullgraph=True)
+        self.assertEqual(opt_fn(x), torch.sin(x))
+
+        def fn(x, dx):
+            return torch.func.jvp(torch.vmap(F.apply), (x,), (dx,))[1]
+
+        self.assertEqual(fn(x, dx), torch.zeros(3, 4))
+        self.assertEqual(torch.compile(fn, backend="aot_eager")(x, dx), fn(x, dx))
+
+    @skipIfCppFakeTensor("no nested tensor support")
+    def test_custom_jvp_on_subclass_without_alias(self):
+        """A tensor that cannot be unpacked cannot hold a tangent, so it neither
+        crashes the tangent check nor fails its own guard."""
+
+        def nested():
+            return torch.nested.nested_tensor(
+                [torch.randn(2, 3), torch.randn(1, 3)], layout=torch.jagged
+            )
+
+        def fn(t):
+            return SinWithZeroJvp.apply(t) * 2
+
+        njt = nested()
+        actual = torch.compile(fn, backend="eager", fullgraph=True)(njt)
+        self.assertEqual(actual, fn(njt))
+
+        def g(n, t):
+            return SinWithZeroJvp.apply(t) * 2, n * 2
+
+        n, t = nested(), torch.ones(2)
+        with fwAD.dual_level():
+            actual = torch.compile(g, backend="eager")(n, t)
+        self.assertEqual(actual, g(n, t))
+
+    def test_custom_jvp_on_subclass_rejecting_alias(self):
+        """Unpacking dispatches aten.alias, which a subclass may reject with
+        any exception, not only RuntimeError."""
+
+        class NoAlias(TwoTensor):
+            @staticmethod
+            def __tensor_unflatten__(inner, meta, outer_size, outer_stride):
+                return NoAlias(inner["a"], inner["b"], outer_size, outer_stride)
+
+            @classmethod
+            def __torch_dispatch__(cls, func, types, args, kwargs):
+                if func is torch.ops.aten.alias.default:
+                    raise KeyError(func)
+                return super().__torch_dispatch__(func, types, args, kwargs)
+
+        def fn(t):
+            return SinWithZeroJvp.apply(t) * 2
+
+        t = NoAlias(torch.randn(4), torch.randn(4))
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(t), fn(t))
+
+    def test_custom_jvp_vmap_of_compiled_under_dual_level(self):
+        """The guard must unwrap a BatchedTensor input the same way the trace
+        check does, and see a tangent on a layer under it."""
+
+        class F(SinWithZeroJvp):
+            generate_vmap_rule = True
+
+        def fn(x):
+            return F.apply(x) * 2
+
+        x, dx = torch.randn(3, 4), torch.randn(3, 4)
+        with fwAD.dual_level():
+            actual = torch.vmap(torch.compile(fn, backend="eager"))(x)
+        self.assertEqual(actual, fn(x))
+
+        opt_fn = torch.compile(fn, backend="eager")
+        actual = torch.func.jvp(torch.vmap(opt_fn), (x,), (dx,))[1]
+        self.assertEqual(actual, torch.zeros(3, 4))
+
+    def test_custom_jvp_after_forward_grad_re_enabled_at_same_level(self):
+        """Re-enabling forward grad at an unchanged dual level must stay correct.
+
+        The dual level guard passes across both calls, and no guard covers
+        forward grad mode, so had the predicate consulted that flag the warm-up
+        would have cached a graph with forward() inlined and the second call
+        would have returned cos(x)*dx instead of the custom rule's zeros.
+        """
+
+        def fn(x):
+            return SinWithZeroJvp.apply(x)
+
+        opt_fn = torch.compile(fn, backend="aot_eager")
+        x, dx = torch.randn(4), torch.randn(4)
+
+        with fwAD.dual_level():
+            with fwAD._set_fwd_grad_enabled(False):
+                opt_fn(x)
+            actual = fwAD.unpack_dual(opt_fn(fwAD.make_dual(x, dx))).tangent
+            expected = fwAD.unpack_dual(fn(fwAD.make_dual(x, dx))).tangent
+
+        self.assertEqual(expected, torch.zeros(4))
+        self.assertEqual(actual, expected)
+
+    def test_custom_jvp_backward_mode_still_uses_custom_backward(self):
+        """The reverse-mode path must be untouched by the forward-AD fix.
+
+        A custom jvp already graph breaks when inputs require grad, so this
+        falls back to eager; what matters is that the custom backward wins.
+        """
+
+        def fn(t):
+            return SinWithZeroJvp.apply(t).sum()
+
+        xg = torch.randn(4).requires_grad_()
+        with self.assertRaisesRegex(torch._dynamo.exc.Unsupported, "custom `jvp`"):
+            torch.compile(fn, backend="aot_eager", fullgraph=True)(xg)
+
+        torch.compile(fn, backend="aot_eager")(xg).backward()
+        self.assertEqual(xg.grad, torch.zeros(4))
+
 
 instantiate_parametrized_tests(AutogradFunctionTests)
+instantiate_parametrized_tests(AutogradFunctionFunctorchTests)
 
 
 if __name__ == "__main__":

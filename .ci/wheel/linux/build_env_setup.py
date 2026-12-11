@@ -2,17 +2,16 @@
 """GPU/toolchain environment setup (runs once before any wheel is built).
 
 The manywheel builder image (.ci/docker/manywheel/Dockerfile_2_28) is
-expected to ship the heavy build dependencies (CUDA, cuDNN, NCCL, MAGMA,
+expected to ship the heavy build dependencies (CUDA, cuDNN, NCCL,
 cuSPARSELt, MKL, plus the standard OS package set). This script:
 
   * Installs the two packages historically added at wheel-build time
     (zip, openssl) to match the legacy build_common.sh contract.
-  * Falls back to running install_cuda.sh / install_magma.sh /
-    install_mkl.sh if CUDA, MAGMA, or MKL is missing, so the script
-    remains usable on a lean manylinux base.
+  * Falls back to running install_cuda.sh / install_mkl.sh if CUDA or
+    MKL is missing, so the script remains usable on a lean manylinux base.
   * Wires the symlinks/env to target the requested CUDA version.
 
-Build-flag exports (USE_CUDA, TH_BINARY_BUILD, ...) are written to the file
+Build-flag exports (USE_CUDA, USE_MAGMA, ...) are written to the file
 given by --env-out; the caller (build.sh) sources it so the values reach
 the wheel build subprocess. Without that handoff exports made here die
 with this process.
@@ -47,9 +46,8 @@ CUDA_BUILD_ENV_STATIC: dict[str, str] = {
     # and to bundle NVPL on aarch64 -- keep it explicit even though CMake
     # would auto-detect.
     "USE_CUDA": "1",
-    "NCCL_ROOT_DIR": "/usr/local/cuda",
-    "CUDNN_ROOT_DIR": "/usr/local/cuda",
-    "TH_BINARY_BUILD": "1",
+    "NCCL_ROOT": "/usr/local/cuda",
+    "CUDNN_ROOT": "/usr/local/cuda",
     "INSTALL_TEST": "0",
     "USE_STATIC_CUDNN": "0",
     "USE_STATIC_NCCL": "0",
@@ -87,6 +85,10 @@ TORCH_CUDA_ARCH_LIST_TABLE: dict[str, dict[str, set[int]]] = {
         "aarch64": {80, 90, 100, 110, 120},
     },
     "13.4": {
+        "x86_64": {75, 80, 86, 90, 100, 120},
+        "aarch64": {80, 90, 100, 110, 120},
+    },
+    "13.5": {
         "x86_64": {75, 80, 86, 90, 100, 120},
         "aarch64": {80, 90, 100, 110, 120},
     },
@@ -150,20 +152,17 @@ def cuda_build_env(cuda_version: str, arch: str) -> dict[str, str]:
         "TORCH_NVCC_FLAGS": nvcc_flags,
         "TORCH_CUDA_ARCH_LIST": torch_cuda_arch_list(cuda_version, arch),
     }
-    if arch == "aarch64":
-        # Pre-built MAGMA tarballs are x86-only.
-        env["USE_MAGMA"] = "0"
+    # cuSOLVER and custom kernels have replaced MAGMA in every CUDA linalg op
+    env["USE_MAGMA"] = "0"
     return env
 
 
 CPU_BUILD_ENV: dict[str, str] = {
-    "TH_BINARY_BUILD": "1",
     "USE_CUDA": "0",
 }
 
 # XPU builds source the oneAPI environment and enable SYCL/MKL/XCCL.
 XPU_BUILD_ENV: dict[str, str] = {
-    "TH_BINARY_BUILD": "1",
     "USE_CUDA": "0",
     "USE_STATIC_MKL": "1",
     "USE_ONEMKL": "1",
@@ -176,7 +175,6 @@ XPU_BUILD_ENV: dict[str, str] = {
 # build_rocm.sh. ROCM_HOME is also read by repair_wheel.py to configure RPATHs.
 ROCM_BUILD_ENV_STATIC: dict[str, str] = {
     "BUILD_DEBUG_INFO": "0",
-    "TH_BINARY_BUILD": "1",
     "USE_STATIC_CUDNN": "1",
     "USE_STATIC_NCCL": "1",
     "ATEN_STATIC_CUDA": "1",
@@ -298,7 +296,7 @@ def cuda_version_from_env() -> str:
 
 
 def install_cuda_toolkit(cuda_version: str) -> None:
-    """Stage install_cuda.sh + its required siblings, then run install_cuda + install_magma."""
+    """Stage install_cuda.sh + its required siblings, then run install_cuda."""
     root = repo_root()
     docker_common = root / ".ci/docker/common"
     pins = root / ".ci/docker/ci_commit_pins"
@@ -313,14 +311,10 @@ def install_cuda_toolkit(cuda_version: str) -> None:
 
         subprocess.run(["bash", "install_cuda.sh", cuda_version], cwd=stage, check=True)
 
-    subprocess.run(
-        ["bash", str(docker_common / "install_magma.sh"), cuda_version], check=True
-    )
     print(f"CUDA {cuda_version} toolkit installation complete")
 
 
 def setup_cuda(cuda_version: str) -> None:
-    arch = platform.machine()
     cuda_dir = Path(f"/usr/local/cuda-{cuda_version}")
 
     if not cuda_dir.is_dir():
@@ -332,23 +326,6 @@ def setup_cuda(cuda_version: str) -> None:
         if symlink.is_symlink() or symlink.exists():
             symlink.unlink()
         symlink.symlink_to(cuda_dir)
-
-    if arch != "aarch64" and not (cuda_dir / "magma").is_dir():
-        print("MAGMA not found, installing...")
-        subprocess.run(
-            [
-                "bash",
-                str(repo_root() / ".ci/docker/common/install_magma.sh"),
-                cuda_version,
-            ],
-            check=True,
-        )
-
-    if arch != "aarch64":
-        magma_link = Path("/usr/local/magma")
-        if magma_link.is_symlink() or magma_link.exists():
-            magma_link.unlink()
-        magma_link.symlink_to(cuda_dir / "magma")
 
     create_cudnn_unversioned_symlinks()
     verify_cudnn()

@@ -134,6 +134,11 @@ class CacheEntry {
   StepCallbacks getActiveCallbacks();
   std::optional<StepCallbacks> getActiveCallbacksUnlessEmpty();
 
+  // Whether any callback could run for this scope, without sampling.
+  bool hasCallbacks() const {
+    return !callbacks_.empty();
+  }
+
   // Full rebuild. (E.g. during registration)
   void update(const std::vector<RecordFunctionCallback>& callbacks);
 
@@ -172,10 +177,17 @@ class LocalCallbackManager {
   LocalCallbackManager();
 
  public:
+  ~LocalCallbackManager();
+  LocalCallbackManager(const LocalCallbackManager&) = delete;
+  LocalCallbackManager& operator=(const LocalCallbackManager&) = delete;
+  LocalCallbackManager(LocalCallbackManager&&) = delete;
+  LocalCallbackManager& operator=(LocalCallbackManager&&) = delete;
+
   const RecordFunctionTLS& getTLS() const;
   StepCallbacks getActiveCallbacks(const RecordScope scope);
   std::optional<StepCallbacks> getActiveCallbacksUnlessEmpty(
       const RecordScope scope);
+  bool hasCallbacks(const RecordScope scope);
 
   void setTLS(const RecordFunctionTLS& tls);
   void seed(uint32_t seed);
@@ -186,6 +198,10 @@ class LocalCallbackManager {
 
  private:
   void rebuildActiveCallbacksIfNeeded();
+
+  // Keeps detail::num_callback_sources counting this thread while it has
+  // thread-local callbacks.
+  void updateCallbackSourceCount();
 
   void rebuild_all(const GlobalCallbackManager::snapshot_t& global_snapshot);
 
@@ -204,6 +220,7 @@ class LocalCallbackManager {
   size_t global_version_{GlobalCallbackManager::NoVersion};
   std::array<CacheEntry, NumRecordScopes> active_callbacks_;
   std::mt19937 generator_;
+  bool counted_as_callback_source_{false};
 };
 
 // ============================================================================
@@ -229,6 +246,7 @@ CallbackHandle GlobalCallbackManager::addCallback(RecordFunctionCallback cb) {
   ++version_;
   auto handle = next_unique_callback_handle();
   global_callbacks_.emplace_back(cb, handle);
+  ++detail::num_callback_sources;
   return handle;
 }
 
@@ -251,6 +269,8 @@ void GlobalCallbackManager::removeCallback(CallbackHandle handle) {
   std::lock_guard<std::mutex> guard(update_mutex_);
   if (extractCallback(global_callbacks_, handle).has_value()) {
     ++version_;
+    --detail::num_callback_sources;
+    TORCH_INTERNAL_ASSERT_DEBUG_ONLY(detail::num_callback_sources >= 0);
   } else {
     LOG(WARNING) << "Requested callback is not found";
   }
@@ -259,6 +279,9 @@ void GlobalCallbackManager::removeCallback(CallbackHandle handle) {
 void GlobalCallbackManager::clearCallbacks() {
   std::lock_guard<std::mutex> guard(update_mutex_);
   ++version_;
+  detail::num_callback_sources -=
+      static_cast<int64_t>(global_callbacks_.size());
+  TORCH_INTERNAL_ASSERT_DEBUG_ONLY(detail::num_callback_sources >= 0);
   global_callbacks_.clear();
 }
 
@@ -286,7 +309,7 @@ void CacheEntry::getActiveCallbacksImpl() {
   // reaches zero at the start of this function something has gone wrong.
   TORCH_INTERNAL_ASSERT(sampling_countdown_ > 0, sampling_countdown_);
 
-  if (C10_UNLIKELY(!(--sampling_countdown_))) {
+  if (!(--sampling_countdown_)) [[unlikely]] {
     // Use inferred steps to update sampled callbacks.
     for (auto& i : callbacks_) {
       if (i.tries_left_ > 0) {
@@ -314,7 +337,7 @@ StepCallbacks CacheEntry::getActiveCallbacks() {
 
 std::optional<StepCallbacks> CacheEntry::getActiveCallbacksUnlessEmpty() {
   getActiveCallbacksImpl();
-  if (C10_LIKELY(active_callbacks_.empty())) {
+  if (active_callbacks_.empty()) [[likely]] {
     return std::nullopt;
   }
   return active_callbacks_;
@@ -366,6 +389,13 @@ int CacheEntry::sampleTries(double p) const {
 // ============================================================================
 // == LocalCallbackManager: Implementation ====================================
 // ============================================================================
+
+// Set when this thread's LocalCallbackManager is destroyed. A thread_local
+// destroyed after it, such as a profiler's state in ThreadLocalDebugInfo, can
+// still remove or toggle the callbacks it added; those calls must not reach the
+// destroyed manager. Trivially destructible, so it outlives every thread_local.
+thread_local bool local_callback_manager_destroyed = false;
+
 LocalCallbackManager& LocalCallbackManager::get() {
 #if defined(C10_PREFER_CUSTOM_THREAD_LOCAL_STORAGE)
   static c10::ThreadLocal<LocalCallbackManager> manager;
@@ -383,13 +413,30 @@ LocalCallbackManager::LocalCallbackManager() {
   rebuild_all(GlobalCallbackManager::get().getSnapshot());
 }
 
+LocalCallbackManager::~LocalCallbackManager() {
+  local_callback_manager_destroyed = true;
+  if (counted_as_callback_source_) {
+    --detail::num_callback_sources;
+    TORCH_INTERNAL_ASSERT_DEBUG_ONLY(detail::num_callback_sources >= 0);
+  }
+}
+
+void LocalCallbackManager::updateCallbackSourceCount() {
+  const bool has_callbacks = !registered_callbacks_.sorted_tls_callbacks_.empty();
+  if (has_callbacks != counted_as_callback_source_) {
+    counted_as_callback_source_ = has_callbacks;
+    detail::num_callback_sources += has_callbacks ? 1 : -1;
+    TORCH_INTERNAL_ASSERT_DEBUG_ONLY(detail::num_callback_sources >= 0);
+  }
+}
+
 const RecordFunctionTLS& LocalCallbackManager::getTLS() const {
   return registered_callbacks_;
 }
 
 void LocalCallbackManager::rebuildActiveCallbacksIfNeeded() {
   const auto global_version = GlobalCallbackManager::get().version();
-  if (C10_UNLIKELY(global_version != global_version_)) {
+  if (global_version != global_version_) [[unlikely]] {
     rebuild_all(GlobalCallbackManager::get().getSnapshot());
   }
 }
@@ -407,8 +454,14 @@ std::optional<StepCallbacks> LocalCallbackManager::
       .getActiveCallbacksUnlessEmpty();
 }
 
+bool LocalCallbackManager::hasCallbacks(const RecordScope scope) {
+  rebuildActiveCallbacksIfNeeded();
+  return active_callbacks_[static_cast<size_t>(scope)].hasCallbacks();
+}
+
 void LocalCallbackManager::setTLS(const RecordFunctionTLS& tls) {
   registered_callbacks_ = tls;
+  updateCallbackSourceCount();
   rebuild_all(GlobalCallbackManager::get().getSnapshot());
 }
 
@@ -421,6 +474,7 @@ CallbackHandle LocalCallbackManager::addCallback(
   auto handle = next_unique_callback_handle();
   auto& callbacks = registered_callbacks_.sorted_tls_callbacks_;
   callbacks.emplace_back(callback, handle);
+  updateCallbackSourceCount();
   rebuild_callback_scopes(
       GlobalCallbackManager::get().getSnapshot(), callbacks.back().callback_);
   return handle;
@@ -443,6 +497,7 @@ bool LocalCallbackManager::removeCallback(CallbackHandle handle) {
   auto& callbacks = registered_callbacks_.sorted_tls_callbacks_;
   auto callback = extractCallback(callbacks, handle);
   if (callback.has_value()) {
+    updateCallbackSourceCount();
     rebuild_callback_scopes(
         GlobalCallbackManager::get().getSnapshot(), *callback);
   }
@@ -451,6 +506,7 @@ bool LocalCallbackManager::removeCallback(CallbackHandle handle) {
 
 void LocalCallbackManager::clearCallbacks() {
   registered_callbacks_.sorted_tls_callbacks_.clear();
+  updateCallbackSourceCount();
   rebuild_all(GlobalCallbackManager::get().getSnapshot());
 }
 
@@ -629,8 +685,24 @@ StepCallbacks getStepCallbacks(RecordScope scope) {
 }
 
 std::optional<StepCallbacks> getStepCallbacksUnlessEmpty(RecordScope scope) {
+  if (detail::num_callback_sources.load(std::memory_order_relaxed) == 0)
+      [[likely]] {
+    return std::nullopt;
+  }
+  return detail::getStepCallbacksUnlessEmptySlow(scope);
+}
+
+namespace detail {
+std::atomic<int64_t> num_callback_sources{0};
+
+std::optional<StepCallbacks> getStepCallbacksUnlessEmptySlow(RecordScope scope) {
   return LocalCallbackManager::get().getActiveCallbacksUnlessEmpty(scope);
 }
+
+bool hasCallbacksForScopeSlow(RecordScope scope) {
+  return LocalCallbackManager::get().hasCallbacks(scope);
+}
+} // namespace detail
 
 const RecordFunctionTLS& get_record_function_tls_() {
   return LocalCallbackManager::get().getTLS();
@@ -668,20 +740,26 @@ CallbackHandle addGlobalCallback(RecordFunctionCallback cb) {
   return GlobalCallbackManager::get().addCallback(cb);
 }
 
+// Once this thread's LocalCallbackManager is gone, so are its thread-local
+// callbacks; only global ones are left to act on.
+
 void removeCallback(CallbackHandle handle) {
-  if (!LocalCallbackManager::get().removeCallback(handle)) {
+  if (local_callback_manager_destroyed ||
+      !LocalCallbackManager::get().removeCallback(handle)) {
     GlobalCallbackManager::get().removeCallback(handle);
   }
 }
 
 void disableCallback(CallbackHandle handle) {
-  if (!LocalCallbackManager::get().setCallbackEnabled(handle, false)) {
+  if (local_callback_manager_destroyed ||
+      !LocalCallbackManager::get().setCallbackEnabled(handle, false)) {
     GlobalCallbackManager::get().setCallbackEnabled(handle, false);
   }
 }
 
 void reenableCallback(CallbackHandle handle) {
-  if (!LocalCallbackManager::get().setCallbackEnabled(handle, true)) {
+  if (local_callback_manager_destroyed ||
+      !LocalCallbackManager::get().setCallbackEnabled(handle, true)) {
     GlobalCallbackManager::get().setCallbackEnabled(handle, true);
   }
 }

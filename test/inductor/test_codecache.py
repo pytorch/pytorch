@@ -59,6 +59,7 @@ from torch._inductor.codecache import (
     TensorMetadata,
     TensorMetadataAndValues,
 )
+from torch._inductor.codegen.cpp import CppScheduling
 from torch._inductor.codegen.cuda import compile_utils as cuda_compile_utils
 from torch._inductor.codegen.cuda.compile_utils import cuda_compile_command
 from torch._inductor.cpp_builder import normalize_path_separator
@@ -81,6 +82,7 @@ from torch._inductor.utils import clear_caches, fresh_cache
 from torch._library import capture_triton
 from torch._subclasses import FakeTensorMode
 from torch._subclasses.fake_tensor import maybe_get_fake_mode
+from torch._utils_internal import get_file_path
 from torch.compiler._cache import (
     CacheArtifact,
     CacheArtifactFactory,
@@ -90,17 +92,21 @@ from torch.compiler._cache import (
 )
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from torch.testing._internal.common_cuda import (
+    PLATFORM_SUPPORTS_INDUCTOR_GPU_CODEGEN,
     SM80OrLater,
     TEST_MULTIGPU,
     with_tf32_off,
 )
 from torch.testing._internal.common_device_type import largeTensorTest
 from torch.testing._internal.common_utils import (
+    decorateIf,
     instantiate_parametrized_tests,
     IS_FBCODE,
     IS_SANDCASTLE,
+    IS_WINDOWS,
     parametrize,
     skipIfCppFakeTensor,
+    skipIfWindowsXPU,
 )
 from torch.testing._internal.inductor_utils import (
     GPU_TYPE,
@@ -135,6 +141,19 @@ torch._dynamo.config.fake_tensor_cache_crosscheck_enabled = True
 
 
 STATIC_LAUNCHER_DEVICES = ("cuda", "xpu")
+
+
+_skip_if_gpu_unavailable = decorateIf(
+    unittest.skip(f"requires {GPU_TYPE}"),
+    lambda params: params["device"] == GPU_TYPE and (not HAS_GPU),
+)
+_skip_if_cuda_bfloat16_unsupported = decorateIf(
+    unittest.skip("requires SM80 or later"),
+    lambda params: params["device"] == "cuda"
+    and torch.version.hip is None
+    and (params["dtype"] == torch.bfloat16)
+    and (not SM80OrLater),
+)
 
 
 @instantiate_parametrized_tests
@@ -232,7 +251,11 @@ class TestCacheKeyStrategy(TestCase):
 
         fake_strategy = FakeStrategy()
         device_properties = types.SimpleNamespace(
-            name="test-gpu", gcnArchName="test-gcn"
+            name="test-gpu",
+            gcnArchName="test-gcn",
+            major=10,
+            minor=3,
+            multi_processor_count=152,
         )
 
         CacheBase.get_system.cache_clear()
@@ -258,11 +281,37 @@ class TestCacheKeyStrategy(TestCase):
         self.assertEqual(
             fake_strategy.value,
             {
-                "device": {"name": "test-gpu"},
+                "device": {"name": "sm_103-152"},
                 "version": {"triton": None, "cuda": "test-cuda"},
             },
         )
         self.assertTrue(fake_strategy.sort_keys)
+
+    def test_cache_base_get_system_ignores_cuda_product_name(self):
+        def system_hash(name, multi_processor_count):
+            properties = types.SimpleNamespace(
+                name=name,
+                major=10,
+                minor=3,
+                multi_processor_count=multi_processor_count,
+            )
+            CacheBase.get_system.cache_clear()
+            with (
+                mock.patch("torch._inductor.runtime.triton_compat.HAS_TRITON", False),
+                mock.patch.object(torch.cuda, "current_device", return_value=0),
+                mock.patch.object(
+                    torch.cuda, "get_device_properties", return_value=properties
+                ),
+                mock.patch.object(torch.version, "cuda", "test-cuda"),
+            ):
+                return CacheBase.get_system()["hash"]
+
+        try:
+            base = system_hash("NVIDIA GB300", 152)
+            self.assertEqual(system_hash("NVIDIA GB300 Max-Q", 152), base)
+            self.assertNotEqual(system_hash("NVIDIA GB300", 148), base)
+        finally:
+            CacheBase.get_system.cache_clear()
 
     def test_device_interface_cache_system_info(self):
         self.assertIsNone(DeviceInterface.get_cache_system_info())
@@ -280,7 +329,13 @@ class TestCacheKeyStrategy(TestCase):
                 cls.calls += 1
                 return cls.info
 
-        fake_properties = types.SimpleNamespace(name="test-gpu", gcnArchName="test-gcn")
+        fake_properties = types.SimpleNamespace(
+            name="test-gpu",
+            gcnArchName="test-gcn",
+            major=10,
+            minor=3,
+            multi_processor_count=152,
+        )
         CacheBase.get_system.cache_clear()
         try:
             with (
@@ -322,7 +377,7 @@ class TestCacheKeyStrategy(TestCase):
                 self.assertEqual(
                     first_payload,
                     {
-                        "device": {"name": "test-gpu"},
+                        "device": {"name": "sm_103-152"},
                         "version": {"triton": None, "cuda": "test-cuda"},
                         "device_interfaces": {"fake": {"runtime": "1"}},
                     },
@@ -335,7 +390,7 @@ class TestCacheKeyStrategy(TestCase):
                     base["hash"],
                     SYSTEM_CACHE_KEY_STRATEGY.key_from_json(
                         {
-                            "device": {"name": "test-gpu"},
+                            "device": {"name": "sm_103-152"},
                             "version": {"triton": None, "cuda": "test-cuda"},
                         }
                     ),
@@ -782,6 +837,25 @@ class TestFxGraphCache(TestCase):
         self.assertEqual(counters["inductor"]["fxgraph_cache_miss"], 1)
         self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 1)
 
+    def test_lookup_graph_preserves_positional_evaluate_guards(self) -> None:
+        shape_env = mock.Mock()
+        evaluate_guards = mock.Mock()
+        with (
+            mock.patch.object(FxGraphCache, "_get_shape_env", return_value=shape_env),
+            mock.patch.object(
+                FxGraphCache,
+                "find_guarded_entry",
+                return_value=(None, None, {}),
+            ) as find_entry,
+        ):
+            graph, cache_info = FxGraphCache._lookup_graph(
+                "key", [], True, None, mock.sentinel.constants, evaluate_guards
+            )
+
+        self.assertIsNone(graph)
+        self.assertEqual(cache_info, {})
+        self.assertIs(find_entry.call_args.args[3], evaluate_guards)
+
     def _check_cpu_thread_count_cache_key_no_input(self, return_expr):
         script = textwrap.dedent(
             f"""
@@ -882,6 +956,17 @@ class TestFxGraphCache(TestCase):
             any("example_inputs[0]" in line for line in cache_payloads[0]["components"])
         )
 
+    @_skip_if_gpu_unavailable
+    @_skip_if_cuda_bfloat16_unsupported
+    @decorateIf(
+        unittest.skip("Static triton launcher requires cuda/xpu and triton bundling"),
+        lambda params: params["use_static_triton_launcher"]
+        and (
+            not (
+                params["device"] in STATIC_LAUNCHER_DEVICES and params["bundle_triton"]
+            )
+        ),
+    )
     @requires_triton()
     @config.patch({"fx_graph_cache": True})
     @config.patch({"fx_graph_remote_cache": False})
@@ -1144,6 +1229,17 @@ class TestFxGraphCache(TestCase):
             torch.set_default_dtype(old_dtype)
             FxGraphCache.clear()
 
+    @_skip_if_gpu_unavailable
+    @_skip_if_cuda_bfloat16_unsupported
+    @decorateIf(
+        unittest.skip("Static cuda launcher requires cuda and triton bundling"),
+        lambda params: params["use_static_triton_launcher"]
+        and (
+            not (
+                params["device"] in STATIC_LAUNCHER_DEVICES and params["bundle_triton"]
+            )
+        ),
+    )
     @requires_triton()
     @config.patch({"fx_graph_remote_cache": True})
     @parametrize("device", (GPU_TYPE, "cpu"))
@@ -1215,6 +1311,8 @@ class TestFxGraphCache(TestCase):
         for k in global_stats.fx_graph.cache:
             self.assertRegex(k, r"pt2:fx-graph-v1::[0-9a-z]{52}:c[0-9]+")
 
+    @_skip_if_gpu_unavailable
+    @_skip_if_cuda_bfloat16_unsupported
     @requires_triton()
     @config.patch(
         {
@@ -1307,6 +1405,8 @@ class TestFxGraphCache(TestCase):
             self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 1)
             self.assertEqual(counters["inductor"]["fxgraph_lookup_write_file"], 1)
 
+    @_skip_if_gpu_unavailable
+    @_skip_if_cuda_bfloat16_unsupported
     @requires_triton()
     @config.patch(
         {
@@ -1777,6 +1877,7 @@ class TestFxGraphCache(TestCase):
         _, cache_info = artifacts
         self.assertEqual(len(cache_info.test_artifacts), 1)
 
+    @_skip_if_gpu_unavailable
     @requires_triton()
     @config.patch({"fx_graph_cache": True})
     @config.patch({"fx_graph_remote_cache": False})
@@ -1817,6 +1918,14 @@ class TestFxGraphCache(TestCase):
         # And the results should be the same.
         self.assertEqual(grads1, grads2)
 
+    @_skip_if_gpu_unavailable
+    @decorateIf(
+        unittest.skip("requires CUDA SM80 or later"),
+        lambda params: params["device"] == "cuda"
+        and torch.version.hip is None
+        and (params["dtype"] == torch.bfloat16)
+        and (not SM80OrLater),
+    )
     @largeTensorTest("64GB", device=GPU_TYPE, inductor=True)
     @config.patch({"fx_graph_cache": True})
     @config.patch({"fx_graph_remote_cache": False})
@@ -1872,6 +1981,8 @@ class TestFxGraphCache(TestCase):
 
             self.assertEqual(res1, res2)
 
+    @_skip_if_gpu_unavailable
+    @_skip_if_cuda_bfloat16_unsupported
     @config.patch({"fx_graph_cache": True})
     @config.patch({"fx_graph_remote_cache": False})
     @parametrize("device", (GPU_TYPE, "cpu"))
@@ -2000,6 +2111,7 @@ class TestFxGraphCache(TestCase):
 
         self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 1)
 
+    @_skip_if_gpu_unavailable
     @config.patch({"fx_graph_cache": True})
     @config.patch({"fx_graph_remote_cache": False})
     @parametrize("device", (GPU_TYPE, "cpu"))
@@ -2873,6 +2985,13 @@ class TestFxGraphCache(TestCase):
         # without any additional cache misses or dynamo recompilations.
         self.assertEqual(counters["inductor"]["fxgraph_cache_miss"], 0)
 
+    @_skip_if_gpu_unavailable
+    @decorateIf(
+        unittest.skip("mkldnn tensors unsupported"),
+        lambda params: params["device"] == "cpu"
+        and torch.backends.mkldnn.is_available()
+        and torch.ops.mkldnn._is_mkldnn_fp16_supported(),
+    )
     @config.patch({"fx_graph_cache": True})
     @config.patch({"fx_graph_remote_cache": False})
     @config.patch({"freezing": True})
@@ -2982,6 +3101,11 @@ class TestStandaloneCompile(TestCase):
 
         return inner
 
+    @_skip_if_gpu_unavailable
+    @decorateIf(
+        unittest.skip("AOT mode does not support unpacked format"),
+        lambda params: params["is_aot"] and params["format"] == "unpacked",
+    )
     @config.patch({"fx_graph_cache": True})
     @config.patch({"fx_graph_remote_cache": False})
     @functorch_config.patch({"enable_autograd_cache": True})
@@ -3017,7 +3141,9 @@ class TestStandaloneCompile(TestCase):
         eager_out = f(x)
 
         with (
-            tempfile.TemporaryDirectory() as temp_dir,
+            # On Windows a loaded DLL can't be deleted; the CPU kernel or Triton .pyd
+            # in this cache dir stays loaded (CPython never unloads extension modules).
+            tempfile.TemporaryDirectory(ignore_cleanup_errors=IS_WINDOWS) as temp_dir,
             config.patch(graph_partition=graph_partition),
         ):
             path = (
@@ -3184,7 +3310,9 @@ class TestStandaloneCompile(TestCase):
         x = torch.randn(2, 4)
         eager_out = mod(x).detach()
 
-        with tempfile.TemporaryDirectory() as temp_dir:
+        # On Windows a loaded DLL can't be deleted; the CPU kernel .pyd loaded from
+        # this cache dir stays loaded (CPython never unloads extension modules).
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=IS_WINDOWS) as temp_dir:
             with fresh_cache():
                 gm, args, kwargs = self.capture(mod)(x)
                 if kwargs:
@@ -3208,6 +3336,7 @@ class TestStandaloneCompile(TestCase):
                 )
                 self.assertEqual(mod.bias.grad, torch.full_like(mod.bias, x.shape[0]))
 
+    @_skip_if_gpu_unavailable
     @config.patch({"fx_graph_cache": True})
     @config.patch({"fx_graph_remote_cache": False})
     @functorch_config.patch({"enable_autograd_cache": True})
@@ -3224,7 +3353,9 @@ class TestStandaloneCompile(TestCase):
 
         eager_out = f(x)
 
-        with tempfile.TemporaryDirectory() as temp_dir:
+        # On Windows a loaded DLL can't be deleted; the CPU kernel or Triton .pyd
+        # in this cache dir stays loaded (CPython never unloads extension modules).
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=IS_WINDOWS) as temp_dir:
             with fresh_cache():
                 gm, args, kwargs = self.capture(f)(x)
                 if kwargs:
@@ -3816,6 +3947,29 @@ class _TestCustomPartitionerFn(CustomPartitionerFn):
 
 
 class TestFxGraphCacheHashing(TestCase):
+    def test_hash_aten_c_shim_ops(self):
+        from torch._inductor.codegen.common import get_device_op_overrides
+
+        with mock.patch.object(
+            get_device_op_overrides("cpu"), "get_aten_c_shim_ops"
+        ) as hook:
+            hook.return_value = {"aten.mul.Tensor": {}, "aten.add.Tensor": {}}
+            details1 = FxGraphHashDetails(None, [], {}, [])
+            hook.return_value = {"aten.add.Tensor": {}, "aten.mul.Tensor": {}}
+            details2 = FxGraphHashDetails(None, [], {}, [])
+            hook.return_value = {}
+            details3 = FxGraphHashDetails(None, [], {}, [])
+            hook.return_value = {"aten.mul.Tensor": {"v2": {"new_args": []}}}
+            details4 = FxGraphHashDetails(None, [], {}, [])
+            hook.return_value = {"aten.mul.Tensor": {"v3": {"new_args": []}}}
+            details5 = FxGraphHashDetails(None, [], {}, [])
+
+        gm = torch.fx.GraphModule({}, torch.fx.Graph())
+        pickler = FxGraphCachePickler(gm)
+        self.assertEqual(pickler.dumps(details1), pickler.dumps(details2))
+        self.assertNotEqual(pickler.dumps(details1), pickler.dumps(details3))
+        self.assertNotEqual(pickler.dumps(details4), pickler.dumps(details5))
+
     def _fx_graph_cache_key(self, gm, example_inputs):
         details = FxGraphHashDetails(gm, example_inputs, cast(Any, {}), [])
         return FxGraphCachePickler(gm).get_key(details)
@@ -4234,6 +4388,49 @@ class TestFxGraphCacheHashing(TestCase):
         data = pickler.dumps(large)
         self.assertIsInstance(pickle.loads(data), TensorMetadata)
 
+    def test_backend_inline_constant_limit(self):
+        """
+        A backend's 1-D inline limit decides both the cache key and the lowering.
+        """
+        param = torch.nn.Parameter(torch.rand(4))
+        param._is_frozen_param = True
+        gm = torch.fx.GraphModule({}, torch.fx.Graph())
+        gm._has_frozen_params = True
+        gm._frozen_param0 = param
+
+        def fn(x):
+            return x * torch.tensor([0.5, 1.0, 1.5, 2.0])
+
+        x = torch.rand(3, 4)
+        add_tensor_constant = GraphLowering.add_tensor_constant
+        for limit, inlined in ((None, True), (0, False)):
+            override = (
+                mock.patch.object(
+                    CppScheduling, "max_inline_constant_numel", return_value=limit
+                )
+                if limit is not None
+                else nullcontext()
+            )
+            with (
+                self.subTest(limit=limit),
+                override,
+                mock.patch.object(
+                    GraphLowering,
+                    "add_tensor_constant",
+                    autospec=True,
+                    side_effect=add_tensor_constant,
+                ) as add,
+                fresh_cache(),
+            ):
+                self.assertEqual(GraphLowering.can_inline_constant(param), inlined)
+                key = pickle.loads(FxGraphCachePickler(gm).dumps(param))
+                self.assertIsInstance(
+                    key, TensorMetadataAndValues if inlined else TensorMetadata
+                )
+                torch._dynamo.reset()
+                self.assertEqual(torch.compile(fn)(x), fn(x))
+                self.assertEqual(add.called, not inlined)
+
     def test_hash_fake_tensors(self):
         """
         Test hashing (pickling) FakeTensors with various characteristics.
@@ -4387,6 +4584,75 @@ class TestFxGraphCacheHashing(TestCase):
             pickler.dumps(details1),
             pickler.dumps(details2),
         )
+
+    def test_hash_installs_tlx_before_reading_choices_class(self):
+        from torch._inductor.choices import InductorChoices
+        from torch._inductor.heuristics.template import tlx
+        from torch._inductor.virtualized import _choices, threadlocal, V
+
+        class ModelChoices(InductorChoices):
+            def uuid(self):
+                return "model"
+
+        class TLXChoices(InductorChoices):
+            def uuid(self):
+                return "tlx"
+
+        class OtherChoices(InductorChoices):
+            def uuid(self):
+                return "other"
+
+        def fake_install():
+            config.inductor_choices_class = TLXChoices
+
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        graph.output((graph.call_function(torch.ops.aten.sin.default, (x,)),))
+        gm = torch.fx.GraphModule({}, graph)
+        inputs = [torch.randn(2)]
+
+        def key(choices_class, tlx_mode):
+            with config.patch(
+                {"inductor_choices_class": choices_class, "triton.tlx_mode": tlx_mode}
+            ):
+                return compiled_fx_graph_hash(gm, inputs, {}, [])[0]
+
+        prior = getattr(threadlocal, _choices._key, None)
+        if prior is not None:
+            delattr(threadlocal, _choices._key)
+        try:
+            with mock.patch.object(tlx, "_install"):
+                no_install_key = key(ModelChoices, "allow")
+            with mock.patch.object(tlx, "_install", side_effect=fake_install):
+                # No choices handler yet, as when all earlier graphs hit the cache:
+                # the key must already name the class TLX installs.
+                tlx_key = key(ModelChoices, "allow")
+                self.assertEqual(tlx_key, key(TLXChoices, "allow"))
+                self.assertNotEqual(tlx_key, no_install_key)
+                # Hashing must not create the handler, or it would stay on the
+                # thread and ignore a later compile's inductor_choices_class.
+                self.assertFalse(hasattr(threadlocal, _choices._key))
+                with config.patch(
+                    {"inductor_choices_class": OtherChoices, "triton.tlx_mode": None}
+                ):
+                    self.assertIsInstance(V.choices, OtherChoices)
+            delattr(threadlocal, _choices._key)
+            # A handler created while TLX was off is left alone: the key must not
+            # install TLX, since the lowering keeps using that handler.
+            with config.patch(
+                {"inductor_choices_class": ModelChoices, "triton.tlx_mode": None}
+            ):
+                self.assertIsInstance(V.choices, ModelChoices)
+            with mock.patch.object(
+                tlx, "_install", side_effect=fake_install
+            ) as install:
+                self.assertEqual(key(ModelChoices, "allow"), no_install_key)
+                install.assert_not_called()
+        finally:
+            if hasattr(threadlocal, _choices._key):
+                delattr(threadlocal, _choices._key)
+            if prior is not None:
+                setattr(threadlocal, _choices._key, prior)
 
     def test_hash_config_changes(self):
         """
@@ -5152,6 +5418,7 @@ class TestCudaCompileCommand(TestCase):
                 ["/usr/lib/x86_64-linux-gnu"],
             )
 
+    @unittest.skipIf(IS_WINDOWS, "LD_LIBRARY_PATH and libcuda.so.1 are Linux-only")
     def test_cuda_driver_lib_dirs_from_ld_library_path(self):
         with tempfile.TemporaryDirectory() as cuda_dir:
             open(os.path.join(cuda_dir, "libcuda.so.1"), "w").close()
@@ -5208,6 +5475,10 @@ class TestCudaCompileCommand(TestCase):
         self.assertIn("-lcudart", flags)
 
     @requires_cuda_and_triton
+    @unittest.skipIf(
+        IS_WINDOWS,
+        "CUTLASS nvcc compile command (_cuda_lib_options) only supports Linux",
+    )
     def test_cuda_compile_command(self):
         cmd_no_extra_args: str = cuda_compile_command(
             ["abc.cu", "def.cu"], "output", "so"
@@ -5435,7 +5706,11 @@ class TestAutotuneCache(TestCase):
         self.assertIsNone(graph._compile_context)
 
     @requires_gpu_and_triton
-    @unittest.skipIf(not HAS_XPU_AND_TRITON and not SM80OrLater, "Requires SM80+")
+    @unittest.skipIf(
+        not HAS_XPU_AND_TRITON and not PLATFORM_SUPPORTS_INDUCTOR_GPU_CODEGEN,
+        "Requires SM80+",
+    )
+    @skipIfWindowsXPU(msg="https://github.com/intel/torch-xpu-ops/issues/6167")
     @config.patch({"use_static_triton_launcher": True})
     @config.patch({"fx_graph_cache": True})
     @config.patch({"fx_graph_remote_cache": False})
@@ -5484,7 +5759,10 @@ class TestAutotuneCache(TestCase):
             self.assertRegex(k, r"triton:[0-9a-f]{64}::[0-9a-f]{64}:c[0-9]+")
 
     @requires_gpu_and_triton
-    @unittest.skipIf(not HAS_XPU_AND_TRITON and not SM80OrLater, "Requires SM80+")
+    @unittest.skipIf(
+        not HAS_XPU_AND_TRITON and not PLATFORM_SUPPORTS_INDUCTOR_GPU_CODEGEN,
+        "Requires SM80+",
+    )
     @config.patch({"fx_graph_cache": False})
     @config.patch({"fx_graph_remote_cache": False})
     @config.patch({"autotune_local_cache": False})
@@ -5525,7 +5803,10 @@ class TestAutotuneCache(TestCase):
             self.assertRegex(k, r"triton:[0-9a-f]{64}::[0-9a-f]{64}:c[0-9]+")
 
     @requires_gpu_and_triton
-    @unittest.skipIf(not HAS_XPU_AND_TRITON and not SM80OrLater, "Requires SM80+")
+    @unittest.skipIf(
+        not HAS_XPU_AND_TRITON and not PLATFORM_SUPPORTS_INDUCTOR_GPU_CODEGEN,
+        "Requires SM80+",
+    )
     @config.patch({"fx_graph_cache": False})
     @config.patch({"fx_graph_remote_cache": False})
     @config.patch({"autotune_local_cache": True})
@@ -5578,7 +5859,9 @@ class TestAutotuneCache(TestCase):
 
         # Check that the cache entries seem reasonable
         for k in global_stats.autotune_local.cache:
-            self.assertRegex(k, r"tmp[^/]*/([^/]{2})/[^/]{64}\.best_config")
+            self.assertRegex(
+                normalize_path_separator(k), r"tmp[^/]*/([^/]{2})/[^/]{64}\.best_config"
+            )
         for k in global_stats.bundled_autotune.cache:
             self.assertRegex(k, r"pt2:bundled-autotune-v1::[0-9a-z]{64}:c[0-9]+")
         for k in global_stats.triton.cache:
@@ -5586,7 +5869,10 @@ class TestAutotuneCache(TestCase):
 
     @requires_triton()
     @requires_gpu_and_triton
-    @unittest.skipIf(not HAS_XPU_AND_TRITON and not SM80OrLater, "Requires SM80+")
+    @unittest.skipIf(
+        not HAS_XPU_AND_TRITON and not PLATFORM_SUPPORTS_INDUCTOR_GPU_CODEGEN,
+        "Requires SM80+",
+    )
     @config.patch({"fx_graph_cache": False})
     @config.patch({"fx_graph_remote_cache": False})
     @config.patch({"bundled_autotune_remote_cache": False})
@@ -5650,7 +5936,10 @@ class TestAutotuneCache(TestCase):
 
 class TestRemoteAOTAutogradCache(TestCase):
     @requires_gpu()
-    @unittest.skipIf(not HAS_XPU_AND_TRITON and not SM80OrLater, "Requires SM80+")
+    @unittest.skipIf(
+        not HAS_XPU_AND_TRITON and not PLATFORM_SUPPORTS_INDUCTOR_GPU_CODEGEN,
+        "Requires SM80+",
+    )
     @config.patch({"fx_graph_cache": False})
     @config.patch({"fx_graph_remote_cache": True})
     @torch._functorch.config.patch({"enable_autograd_cache": False})
@@ -5689,7 +5978,10 @@ class TestRemoteAOTAutogradCache(TestCase):
             self.assertRegex(k, r"pt2:fx-graph-v1::[0-9a-z]{52}:c[0-9]+")
 
     @requires_gpu_and_triton
-    @unittest.skipIf(not HAS_XPU_AND_TRITON and not SM80OrLater, "Requires SM80+")
+    @unittest.skipIf(
+        not HAS_XPU_AND_TRITON and not PLATFORM_SUPPORTS_INDUCTOR_GPU_CODEGEN,
+        "Requires SM80+",
+    )
     @config.patch({"fx_graph_cache": False})
     @config.patch({"fx_graph_remote_cache": True})
     @torch._functorch.config.patch({"enable_autograd_cache": False})
@@ -5863,6 +6155,31 @@ class TestCppCodeCacheKey(TestCase):
                 with fresh_cache(), self._torch_root(root), scope():
                     keys.append(self._key())
             self.assertNotEqual(keys[0], keys[1])
+
+    def test_key_tracks_link_flags_of_a_split_build(self):
+        # With optimized code, cpp.extra_ldflags reach only the separate link.
+        from torch.compiler import _runtime_cache
+
+        for scope in (nullcontext, _runtime_cache.capture_scope):
+            keys = set()
+            for flags in ([], ["-Wl,--defsym,a=1"], ["-Wl,--defsym,a=2"]):
+                with (
+                    fresh_cache(),
+                    scope(),
+                    config.patch({"cpp.extra_ldflags": flags}),
+                ):
+                    CppCodeCache.load_async(
+                        self.CODE,
+                        optimized_code="// optimized\n",
+                        needs_vec_isa=False,
+                        kernel_needs_vec_isa=False,
+                    )
+                    if scope is nullcontext:
+                        (key,) = CppCodeCache.cache
+                    else:
+                        (key,) = _runtime_cache._capture.cpp_kernels
+                    keys.add(key)
+            self.assertEqual(len(keys), 3)
 
     def test_frozen_key_tracks_torch_build(self):
         from torch.compiler._runtime_cache import capture_scope
@@ -6114,7 +6431,7 @@ class TestVecISACheckBuild(TestCase):
 
         env = cpu_vec_isa.VecISA._build_probe_env()
 
-        torch_lib = os.path.join(os.path.dirname(torch.__file__), "lib")
+        torch_lib = os.path.join(get_file_path("torch"), "lib")
         value = env.get("LD_LIBRARY_PATH", "")
         self.assertEqual(
             value.split(os.pathsep)[0],
@@ -6136,7 +6453,7 @@ class TestVecISACheckBuild(TestCase):
         compiler = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
         if compiler is None:
             raise unittest.SkipTest("no C compiler available")
-        torch_lib = os.path.join(os.path.dirname(torch.__file__), "lib")
+        torch_lib = os.path.join(get_file_path("torch"), "lib")
         if not os.path.isfile(os.path.join(torch_lib, "libc10.so")):
             raise unittest.SkipTest("libc10.so not found in torch lib dir")
 
@@ -6686,6 +7003,97 @@ class TestAutotuneCacheExtraOptions(TestCase):
         mock_local_backend.put.assert_called_once()
         saved_data = mock_local_backend.put.call_args[0][1]
         self.assertNotIn("extra_options", saved_data)
+
+
+@instantiate_parametrized_tests
+class TestAutotuneCacheClusterShape(TestCase):
+    @staticmethod
+    def _configs():
+        from triton import Config
+
+        # Set as an attribute, so the code that only reads ctas_per_cga runs with
+        # any Triton; rebuilding a Config with it needs a Triton that has it. A
+        # list, as users write it, which triton.Config keeps as given.
+        plain = Config({"XBLOCK": 128}, num_warps=4, num_stages=1)
+        clustered = Config({"XBLOCK": 128}, num_warps=4, num_stages=1)
+        clustered.ctas_per_cga = [2, 1, 1]
+        return [plain, clustered]
+
+    @staticmethod
+    def _cache(configs, directory, coordinate_descent_tuning=False):
+        from torch._inductor.runtime.autotune_cache import AutotuneCache
+        from torch._inductor.runtime.triton_heuristics import hash_configs
+
+        inductor_meta = {
+            "autotune_local_cache": True,
+            "autotune_remote_cache": False,
+            "is_fbcode": False,
+            "coordinate_descent_tuning": coordinate_descent_tuning,
+        }
+        filename = os.path.join(directory, "kernel.py")
+        cache = AutotuneCache.create(inductor_meta, filename, hash_configs(configs))
+        return cache, inductor_meta
+
+    @requires_triton()
+    @parametrize("winner", [0, 1])
+    def test_cache_hit_matches_ctas_per_cga(self, winner):
+        configs = self._configs()
+        with tempfile.TemporaryDirectory() as directory:
+            cache, inductor_meta = self._cache(configs, directory)
+            self.assertIsNotNone(cache)
+            cache.save(configs[winner], time_taken_ns=1000)
+            result = cache.read_best(inductor_meta, configs)
+        self.assertIs(result, configs[winner])
+
+    @requires_triton()
+    def test_cache_saves_ctas_per_cga_only_when_set(self):
+        from torch._inductor.runtime.autotune_cache import AutotuneCache
+
+        saved = []
+        for cfg in self._configs():
+            cache = AutotuneCache.__new__(AutotuneCache)
+            cache.configs_hash = "test_hash"
+            backend = mock.MagicMock()
+            cache.local_cache = (backend, "test_key")
+            cache.remote_cache = None
+            with mock.patch(
+                "torch._inductor.runtime.autotune_cache.AutotuneCacheBundler"
+            ):
+                cache.save(cfg, time_taken_ns=1000)
+            saved.append(backend.put.call_args[0][1])
+        self.assertNotIn("ctas_per_cga", saved[0])
+        self.assertEqual(saved[1]["ctas_per_cga"], [2, 1, 1])
+
+    @requires_triton()
+    def test_coordesc_cache_hit_keeps_ctas_per_cga(self):
+        from torch._inductor.runtime.triton_compat import _triton_config_has
+
+        if not _triton_config_has("ctas_per_cga"):
+            raise unittest.SkipTest("triton.Config has no ctas_per_cga")
+        configs = self._configs()
+        with tempfile.TemporaryDirectory() as directory:
+            cache, inductor_meta = self._cache(configs, directory, True)
+            self.assertIsNotNone(cache)
+            cache.save(configs[1], time_taken_ns=1000, found_by_coordesc=True)
+            result = cache.read_best(inductor_meta, configs)
+        self.assertIsInstance(result.ctas_per_cga, tuple)
+        self.assertEqual(result.ctas_per_cga, (2, 1, 1))
+
+    @requires_triton()
+    def test_configs_differing_in_ctas_per_cga_or_maxnreg_stay_distinct(self):
+        from triton import Config
+
+        from torch._inductor.runtime.triton_heuristics import (
+            hash_configs,
+            unique_configs,
+        )
+
+        plain, clustered = self._configs()
+        capped = Config({"XBLOCK": 128}, num_warps=4, num_stages=1)
+        capped.maxnreg = 64
+        configs = [plain, clustered, capped]
+        self.assertEqual(unique_configs(configs), configs)
+        self.assertEqual(len({hash_configs([cfg]) for cfg in configs}), 3)
 
 
 if __name__ == "__main__":

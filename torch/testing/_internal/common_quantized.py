@@ -7,6 +7,7 @@ import functools
 import numpy as np
 import torch
 from torch import Tensor
+from torch.nn.functional import SwizzleType
 from contextlib import contextmanager
 from torch.testing._internal.common_utils import TEST_WITH_TSAN, IS_PPC, IS_MACOS, IS_WINDOWS, IS_ARM64
 
@@ -522,13 +523,50 @@ def from_blocked(input, input_scales, blocksize) -> torch.Tensor:
 
     return output_scales
 
-def from_blocked_format(x_mxfp8, scales_unswizzled, blocksize=32):
+def from_blocked_format(
+    x_mxfp8,
+    scales_unswizzled,
+    blocksize=32,
+    swizzle_type: SwizzleType = SwizzleType.NO_SWIZZLE,
+):
+    if swizzle_type == SwizzleType.SWIZZLE_32_4_4:
+        scales_unswizzled = from_blocked(
+            x_mxfp8, scales_unswizzled.flatten(), blocksize
+        )
+    elif swizzle_type != SwizzleType.NO_SWIZZLE:
+        raise ValueError(f"unsupported MXFP swizzle type: {swizzle_type}")
+
     # expand scales
-    scales = torch.repeat_interleave(scales_unswizzled, blocksize, dim=1)
+    scales = torch.repeat_interleave(scales_unswizzled, blocksize, dim=-1)
 
     # de-scale and convert
     x_f32 = x_mxfp8.to(torch.float) * scales.to(torch.float)
     return x_f32.to(torch.bfloat16)
+
+def from_blocked_3d(input, input_scales, blocksize) -> torch.Tensor:
+    output = []
+    for matrix, scales in zip(input, input_scales, strict=True):
+        output.append(from_blocked(matrix, scales.flatten(), blocksize))
+    return torch.stack(output)
+
+def to_mx_swizzled_gfx1250(input_matrix, block_size: int = 32) -> torch.Tensor:
+    """Reorder (rows, K/block_size) scales into the gfx1250 SWIZZLE_128 order.
+
+    Groups of ``128 // block_size`` K-scales are stored together. block_size
+    is 32 for MX and 16 for NVFP4. This is not the gfx950 32x8 tile.
+    """
+    rows, kblocks = input_matrix.shape
+    dimk = 128 // block_size
+    padded_kblocks = ceil_div(kblocks, dimk) * dimk
+    padded = input_matrix
+    if padded_kblocks != kblocks:
+        padded = torch.zeros(
+            (rows, padded_kblocks),
+            device=input_matrix.device,
+            dtype=input_matrix.dtype,
+        )
+        padded[:, :kblocks] = input_matrix
+    return padded.view(rows, padded_kblocks // dimk, dimk).permute(1, 0, 2).flatten()
 
 def to_blocked(input_matrix, swizzle_32_8: bool = False) -> torch.Tensor:
     """
@@ -539,10 +577,8 @@ def to_blocked(input_matrix, swizzle_32_8: bool = False) -> torch.Tensor:
 
     Args:
         input_matrix: Input tensor of shape (H, W)
-        swizzle_32_8: build the gfx950 32x8-tiled layout that hipBLASLt calls
-            BLK32_UE8M0_32_8 instead of the default one. Pass
-            `rocm_mx_swizzle(mat_dtype)` to follow whichever layout the current
-            device takes for the data these scales belong to.
+        swizzle_32_8: build the gfx950 32x8 tile. gfx1250 uses
+            `to_mx_swizzled_gfx1250` instead.
 
     Returns:
         Flattened tensor of 32*ceil_div(H,128) * 16*ceil_div(W,4) elements, or
@@ -610,6 +646,45 @@ def _bfloat16_to_float4_e2m1fn_x2(x):
     return x
 
 
+# exponent and mantissa bits of `torch.float6_e2m3fn_x4`
+FP6_E2M3_EBITS, FP6_E2M3_MBITS = 2, 3
+
+
+def pack_uint6(codes: Tensor) -> Tensor:
+    """Packs 6-bit codes (uint8, [..., 4n]) into bytes (uint8, [..., 3n]).
+
+    Each group of 3 bytes is a little-endian 24-bit word whose bits [6i, 6i + 6)
+    hold code i of the group, which is the `torch.float6_e2m3fn_x4` layout.
+    """
+    if codes.shape[-1] % 4 != 0:
+        raise AssertionError(f"Expected shape[-1] to be divisible by 4, got {codes.shape[-1]}")
+    c = codes.to(torch.int32).unflatten(-1, (-1, 4))
+    word = c[..., 0] | c[..., 1] << 6 | c[..., 2] << 12 | c[..., 3] << 18
+    packed = torch.stack([(word >> (8 * k)) & 0xFF for k in range(3)], dim=-1)
+    return packed.to(torch.uint8).flatten(-2)
+
+
+def unpack_uint6(packed: Tensor) -> Tensor:
+    """Inverse of `pack_uint6`: bytes (uint8, [..., 3n]) to codes (uint8, [..., 4n])."""
+    if packed.shape[-1] % 3 != 0:
+        raise AssertionError(f"Expected shape[-1] to be divisible by 3, got {packed.shape[-1]}")
+    b = packed.to(torch.int32).unflatten(-1, (-1, 3))
+    word = b[..., 0] | b[..., 1] << 8 | b[..., 2] << 16
+    codes = torch.stack([(word >> (6 * i)) & 0x3F for i in range(4)], dim=-1)
+    return codes.to(torch.uint8).flatten(-2)
+
+
+def _float32_to_float6_e2m3fn_x4(x: Tensor) -> Tensor:
+    """Rounds to nearest even, saturating at +-7.5, and packs along the last dim."""
+    codes = _f32_to_floatx_unpacked(x, FP6_E2M3_EBITS, FP6_E2M3_MBITS)
+    return pack_uint6(codes).view(torch.float6_e2m3fn_x4)
+
+
+def _float6_e2m3fn_x4_to_float32(x: Tensor) -> Tensor:
+    codes = unpack_uint6(x.unsqueeze(-1).view(torch.uint8).flatten(-2))
+    return _floatx_unpacked_to_f32(codes, FP6_E2M3_EBITS, FP6_E2M3_MBITS)
+
+
 def data_to_nvfp4_scale(x, block_size=16):
     """Compute per-block E4M3 scales for NVFP4 test inputs."""
     orig_shape = x.shape
@@ -655,13 +730,34 @@ def _e8m0_scale_to_reciprocal_fp32(
     ).to(torch.uint8)
     return reciprocal_e8m0_biased.view(torch.float8_e8m0fnu).to(torch.float32)
 
+
+# RCEIL
+def _to_mx_rceil(
+    data_hp: torch.Tensor,
+    max_abs: torch.Tensor,
+    max_pos: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    # copied from
+    # https://github.com/pytorch/ao/blob/3972ed015091f659418dedf12edb980a8ca56b53/torchao/prototype/mx_formats/mx_tensor.py#L160
+
+    descale = max_abs * (1.0 / max_pos)
+    exponent = _f32_to_e8m0_rceil(descale)
+    rcp_fp32 = _e8m0_scale_to_reciprocal_fp32(exponent)
+    # Scale the data
+    data_lp = data_hp * rcp_fp32
+    return exponent, data_lp
+
+
 # This function is extracted from https://github.com/pytorch/ao/blob/v0.12.0/torchao/prototype/mx_formats/mx_tensor.py#L142
 def to_mxfp(
     data_hp: torch.Tensor,
     block_size: int = 32,
     format: str = "mxfp8",
+    swizzle_type: SwizzleType = SwizzleType.NO_SWIZZLE,
 ):
-    if data_hp.dtype not in (torch.bfloat16, torch.float):
+    if swizzle_type not in (SwizzleType.NO_SWIZZLE, SwizzleType.SWIZZLE_32_4_4):
+        raise ValueError(f"unsupported MXFP swizzle type: {swizzle_type}")
+    if data_hp.dtype not in (torch.bfloat16, torch.float16, torch.float):
         raise AssertionError(f"{data_hp.dtype} is not supported yet")
     if data_hp.shape[-1] % block_size != 0:
         raise AssertionError(
@@ -687,22 +783,6 @@ def to_mxfp(
         F4E2M1_MAX = 6.
         max_pos = F4E2M1_MAX
 
-    # RCEIL
-    def _to_mx_rceil(
-        data_hp: torch.Tensor,
-        max_abs: torch.Tensor,
-        max_pos: float,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        # copied from
-        # https://github.com/pytorch/ao/blob/3972ed015091f659418dedf12edb980a8ca56b53/torchao/prototype/mx_formats/mx_tensor.py#L160
-
-        descale = max_abs * (1.0 / max_pos)
-        exponent = _f32_to_e8m0_rceil(descale)
-        rcp_fp32 = _e8m0_scale_to_reciprocal_fp32(exponent)
-        # Scale the data
-        data_lp = data_hp * rcp_fp32
-        return exponent, data_lp
-
     scale_e8m0_biased, data_lp = _to_mx_rceil(data_hp, max_abs, max_pos)
 
     # cast to target dtype
@@ -718,7 +798,41 @@ def to_mxfp(
 
     scale_e8m0_biased = scale_e8m0_biased.view(torch.float8_e8m0fnu)
     scale_e8m0_biased = scale_e8m0_biased.squeeze(-1)
+    if swizzle_type == SwizzleType.SWIZZLE_32_4_4:
+        if scale_e8m0_biased.dim() != 2:
+            raise ValueError("swizzled MXFP scales require a 2D input")
+        scale_e8m0_biased = to_blocked(scale_e8m0_biased).unsqueeze(0)
     return scale_e8m0_biased, data_lp
+
+
+def mxfp8_32x32_swizzle_f(x):
+    *lead, d1, d2 = x.shape
+    n1, n2 = d1 // 32, d2 // 32
+    x_b = (
+        x.reshape(*lead, n1, 32, n2, 32)
+        .transpose(-3, -2)
+        .contiguous()
+        .reshape(*lead, n1, n2, 32 * 32)
+    )
+    x_b = x_b.to(torch.float32)
+    amax = x_b.abs().amax(dim=-1, keepdim=True)  # (..., n1, n2, 1)
+
+    F8E4M3_MAX = torch.finfo(torch.float8_e4m3fn).max  # 448.0
+    scale_e8m0, qdata_b = _to_mx_rceil(x_b, amax, F8E4M3_MAX)
+    qdata_b = qdata_b.to(torch.float8_e4m3fn)
+
+    qdata = (
+        qdata_b.reshape(*lead, n1, n2, 32, 32)
+        .transpose(-3, -2)
+        .contiguous()
+        .reshape(*lead, d1, d2)
+    )
+
+    # expand and swizzle scale
+    scale_e8m0 = scale_e8m0.squeeze(-1).repeat_interleave(32, dim=0)
+    scale_e8m0 = to_blocked(scale_e8m0).view(torch.float8_e8m0fnu).unsqueeze(0)
+
+    return qdata, scale_e8m0
 
 # Source: https://github.com/pytorch/ao/blob/568c1932a16ae9f30d48da214a88dc0013e98ed8/torchao/prototype/moe_training/utils.py#L310
 def generate_jagged_offs(E, M, multiple_of=16, dtype=torch.int32, device="cuda"):
@@ -756,3 +870,10 @@ def generate_jagged_offs(E, M, multiple_of=16, dtype=torch.int32, device="cuda")
     selected_values, _ = torch.sort(selected_values)
 
     return selected_values.to(dtype).to(device)
+
+
+def to_mnk4(scales):
+    outer, inner = scales.shape
+    padded = torch.nn.functional.pad(scales, (0, -inner % 4, 0, -outer % 4))
+    packed = padded.reshape(padded.shape[0], padded.shape[1] // 4, 4).permute(1, 0, 2)
+    return packed.contiguous().flatten().to(torch.float8_e8m0fnu)

@@ -1387,7 +1387,7 @@ void LLVMCodeGenImpl::visit(const RampPtr& v) {
           llvm::dyn_cast<llvm::ConstantInt>(stride)) {
     std::vector<llvm::Constant*> vals = {
         llvm::ConstantInt::get(base->getType(), 0)};
-    for (int i = 1; i < lanes; ++i) {
+    for ([[maybe_unused]] const auto _ : c10::irange(1, lanes)) {
       vals.push_back(llvm::ConstantExpr::getAdd(vals.back(), const_stride));
     }
 
@@ -1420,7 +1420,7 @@ void LLVMCodeGenImpl::visit(const RampPtr& v) {
   }
 
   value_ = llvm::UndefValue::get(vecType);
-  for (int i = 0; i < lanes; ++i) {
+  for (const auto i : c10::irange(lanes)) {
     value_ = irb_.CreateInsertElement(value_, base, i);
     base = irb_.CreateAdd(base, stride);
   }
@@ -2170,7 +2170,7 @@ void LLVMCodeGenImpl::visit(const IntrinsicsPtr& v) {
         SIMD_UNARY_MATH_CASE(kFloor, "floorf", FloatTy_)
         SIMD_UNARY_MATH_CASE(kCeil, "ceilf", FloatTy_)
         SIMD_UNARY_MATH_CASE(kTrunc, "truncf", FloatTy_)
-        SIMD_UNARY_MATH_CASE(kRound, "nearbyint", FloatTy_)
+        SIMD_UNARY_MATH_CASE(kRound, "nearbyintf", FloatTy_)
         SIMD_UNARY_MATH_CASE(kErf, "erff", FloatTy_)
         SIMD_UNARY_MATH_CASE(kErfc, "erfcf", FloatTy_)
         SIMD_UNARY_MATH_CASE(kTan, "tanf", FloatTy_)
@@ -2311,7 +2311,7 @@ void LLVMCodeGenImpl::visit(const IntrinsicsPtr& v) {
   } else if (call_simd_lanes == 1) {
     llvm::Type* vecType = params[0]->getType();
     value_ = llvm::UndefValue::get(vecType);
-    for (int i = 0; i < lanes; ++i) {
+    for (const auto i : c10::irange(lanes)) {
       std::vector<llvm::Value*> call_operands;
       for (auto p : params) {
         call_operands.push_back(irb_.CreateExtractElement(p, i));
@@ -2905,7 +2905,11 @@ void LLVMCodeGenImpl::optimize(llvm::Module& M) {
   // Take a look at the PassBuilder constructor parameters for more
   // customization, e.g. specifying a TargetMachine or various debugging
   // options.
+#if LLVM_VERSION_MAJOR >= 24
+  llvm::PassBuilder PB(M.getContext(), &TM);
+#else
   llvm::PassBuilder PB(&TM);
+#endif
 
 #if LLVM_VERSION_MAJOR >= 18 && LLVM_VERSION_MAJOR < 19
   TM.registerPassBuilderCallbacks(PB, false);

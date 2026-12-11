@@ -58,6 +58,7 @@ from tools.stats.import_test_stats import (
 )
 from tools.stats.upload_metrics import add_global_metric, emit_metric
 from tools.testing.discover_tests import (
+    COMPILER_TEST_PREFIXES,
     CPP_TEST_PATH,
     CPP_TEST_PREFIX,
     CPP_TESTS_DIR,
@@ -73,6 +74,7 @@ from tools.testing.target_determination.heuristics.utils import (
     get_pr_number,
     td_enabled_default,
 )
+from tools.testing.target_determination.scorer import scorer_cut, TD_RESULTS_PATH
 from tools.testing.test_run import TestRun
 from tools.testing.test_selections import (
     calculate_shards,
@@ -129,10 +131,12 @@ NUM_PYTEST_RERUNS = int(os.getenv("PYTORCH_NUM_PYTEST_RERUNS", "2"))
 NUM_PROCESS_RETRIES = int(os.getenv("PYTORCH_NUM_PROCESS_RETRIES", "2"))
 DISTRIBUTED_TEST_PREFIX = "distributed"
 INDUCTOR_TEST_PREFIX = "inductor"
-# The periodic config hosts slow-gated tests (test.sh sets
-# PYTORCH_TEST_WITH_SLOW for it), so it gets slow's per-file timeout budget.
+# The periodic configs host slow-gated tests (test.sh sets
+# PYTORCH_TEST_WITH_SLOW for them), so they get slow's per-file timeout budget.
 IS_SLOW = (
-    "slow" in TEST_CONFIG or "slow" in BUILD_ENVIRONMENT or TEST_CONFIG == "periodic"
+    "slow" in TEST_CONFIG
+    or "slow" in BUILD_ENVIRONMENT
+    or TEST_CONFIG in ("periodic", "periodic_daily")
 )
 IS_S390X = platform.machine() == "s390x"
 
@@ -230,6 +234,11 @@ ROCM_BLOCKLIST = [
 if TEST_WITH_ROCM and isRocmArchAnyOf(("gfx1100",)):
     # Some autotune tests on gfx1100 are hanging, disable for now
     ROCM_BLOCKLIST.append("inductor/test_max_autotune")
+    # TestOrigami drives the same max-autotune GEMM compiles as the
+    # hanging test_max_autotune cases. Keep off gfx1100 until verified there
+    # with a direct run of test/inductor/test_origami.py (this blocklist entry
+    # also filters an explicit --include), then drop this line.
+    ROCM_BLOCKLIST.append("inductor/test_origami")
     # ROCm 7.2 gfx1100 started timing out due to these
     ROCM_BLOCKLIST.append("inductor/test_torchinductor_dynamic_shapes")
     ROCM_BLOCKLIST.append("inductor/test_torchinductor_opinfo")
@@ -265,10 +274,6 @@ S390X_BLOCKLIST = [
     # these tests fail when mkldnn is not available
     "inductor/test_custom_post_grad_passes",
     "inductor/test_mkldnn_pattern_matcher",
-    "test_metal",
-    # lacks quantization support
-    "onnx/test_models_quantized_onnxruntime",
-    "onnx/test_pytorch_onnx_onnxruntime",
     # sysctl -n hw.memsize is not available
     "test_mps",
     # https://github.com/pytorch/pytorch/issues/102078
@@ -291,7 +296,6 @@ S390X_BLOCKLIST = [
     "fx/test_z3_gradual_types",
     "test_proxy_tensor",
     # depends on torchvision
-    "onnx/test_utility_funs",
     # crash on s390x that needs investigation
     "test_schema_check",
     "test_meta",
@@ -300,8 +304,60 @@ S390X_BLOCKLIST = [
 ]
 
 XPU_BLOCKLIST = [
-    "test_autograd",
-    "profiler/test_memory_profiler",
+    # Not applicable to XPU, tracked by
+    # https://github.com/intel/torch-xpu-ops/issues/5205
+    "distributed/rpc/cuda/test_tensorpipe_agent",
+    "distributed/rpc/test_faulty_agent",
+    "distributed/rpc/test_share_memory",
+    "distributed/rpc/test_tensorpipe_agent",
+    "distributed/test_c10d_fault_tolerance",
+    "distributed/test_c10d_gloo",
+    "distributed/test_c10d_nccl2",
+    "distributed/test_c10d_spawn_gloo",
+    "distributed/test_c10d_spawn_ucc",
+    "distributed/test_c10d_window",
+    "distributed/test_ce_colls",
+    "distributed/test_cupy_as_tensor",
+    "distributed/test_nccl",
+    "distributed/test_nvshmem",
+    "distributed/test_p2p_ipc",
+    "distributed/test_shmem_triton",
+    "distributed/test_token_switch",
+    "functorch/test_control_flow_cuda_initialization",
+    "inductor/test_ck_backend",
+    "inductor/test_custom_op_autotune",
+    "inductor/test_cutedsl_grouped_mm",
+    "inductor/test_cutedsl_template",
+    "inductor/test_cutlass_backend",
+    "inductor/test_cutlass_evt",
+    "inductor/test_cutlass_fallback",
+    "inductor/test_flex_gemm",
+    "inductor/test_halide",
+    "inductor/test_inductor_annotations",
+    "inductor/test_nv_universal_gemm",
+    "inductor/test_origami",
+    "inductor/test_pallas",
+    "nn/attention/test_fa4",
+    "python_native/test_quack_vendor",
+    "python_native/test_topk_cutedsl",
+    "quantization/core/test_quantized_tensor",
+    "quantization/core/test_workflow_module",
+    "quantization/core/test_workflow_ops",
+    "quantization/fx/test_numeric_suite_fx",
+    "test_cpp_extensions_mtia_backend",
+    "test_cpp_extensions_stream_and_event",
+    "test_cuda",
+    "test_cuda_compatibility",
+    "test_cuda_expandable_segments",
+    "test_cuda_graph_debug",
+    "test_cuda_graph_utils",
+    "test_cuda_nvml_based_avail",
+    "test_cuda_primary_ctx",
+    "test_cuda_sanitizer",
+    "test_functionalization_of_rng_ops",
+    "test_jiterator",
+    "test_sparse_semi_structured",
+    "test_stateless_rng",
 ]
 
 XPU_TEST = [
@@ -316,12 +372,10 @@ RUN_PARALLEL_BLOCKLIST = [
     "test_cpp_extensions_stream_and_event",
     "test_cpp_extensions_mtia_backend",
     "test_jit_disabled",
-    "test_mobile_optimizer",
     "test_multiprocessing",
     "test_multiprocessing_spawn",
     "test_namedtuple_return_api",
     "test_overrides",
-    "test_show_pickle",
     "test_tensorexpr",
     "test_cuda_primary_ctx",
     "test_gpu_trace",
@@ -339,7 +393,6 @@ RUN_PARALLEL_BLOCKLIST = [
 CI_SERIAL_LIST = [
     "test_nn",
     "test_fake_tensor",
-    "test_cpp_api_parity",
     "test_reductions",
     "test_fx_backends",
     "test_cpp_extensions_jit",
@@ -380,15 +433,6 @@ XDIST_SERIAL_CPU_LIST = [
     "test_torch",
 ]
 XDIST_SERIAL_FILES = XDIST_SERIAL_LIST + XDIST_SERIAL_CPU_LIST
-# A subset of onnx tests that cannot run in parallel due to high memory usage.
-ONNX_SERIAL_LIST = [
-    "onnx/test_models",
-    "onnx/test_models_quantized_onnxruntime",
-    "onnx/test_models_onnxruntime",
-    "onnx/test_custom_ops",
-    "onnx/test_utility_funs",
-]
-
 # A subset of our TEST list that validates PyTorch's ops, modules, and autograd function as expected
 CORE_TEST_LIST = [
     "test_autograd",
@@ -398,7 +442,6 @@ CORE_TEST_LIST = [
     "test_ops",
     "test_ops_gradients",
     "test_ops_fwd_gradients",
-    "test_ops_jit",
     "test_torch",
 ]
 
@@ -423,6 +466,10 @@ if dist.is_available():
     if dist.is_nccl_available() and num_gpus > 0:
         DISTRIBUTED_TESTS_CONFIG["nccl"] = {
             "WORLD_SIZE": f"{num_gpus}",
+        }
+    if dist.is_xccl_available() and torch.xpu.device_count() > 0:
+        DISTRIBUTED_TESTS_CONFIG["xccl"] = {
+            "WORLD_SIZE": f"{torch.xpu.device_count()}",
         }
     if dist.is_gloo_available():
         DISTRIBUTED_TESTS_CONFIG["gloo"] = {
@@ -455,12 +502,6 @@ or `conda install ninja`. Alternatively, disable said tests with
 
 PYTORCH_COLLECT_COVERAGE = bool(os.environ.get("PYTORCH_COLLECT_COVERAGE"))
 
-JIT_EXECUTOR_TESTS = [
-    "test_jit_profiling",
-    "test_jit_legacy",
-    "test_jit_fuser_legacy",
-]
-
 INDUCTOR_TESTS = [test for test in TESTS if test.startswith(INDUCTOR_TEST_PREFIX)]
 DISTRIBUTED_TESTS = [test for test in TESTS if test.startswith(DISTRIBUTED_TEST_PREFIX)]
 TORCH_EXPORT_TESTS = [test for test in TESTS if test.startswith("export")]
@@ -469,6 +510,7 @@ AOT_DISPATCH_TESTS = [
 ]
 FUNCTORCH_TESTS = [test for test in TESTS if test.startswith("functorch")]
 DYNAMO_CORE_TESTS = [test for test in TESTS if test.startswith("dynamo")]
+COMPILER_TESTS = [test for test in TESTS if test.startswith(COMPILER_TEST_PREFIXES)]
 CPYTHON_TESTS = [test for test in TESTS if "cpython" in test]
 ONNX_TESTS = [test for test in TESTS if test.startswith("onnx")]
 QUANTIZATION_TESTS = [test for test in TESTS if test.startswith("test_quantization")]
@@ -563,10 +605,9 @@ def _torchci_report_args(
 
 def _torchci_reports_default() -> str | None:
     # Every pytorch/pytorch CI job writes reports by default; upload-test-artifacts
-    # uploads this folder. Not XPU builds until their CI image has pyzes, which lets
-    # the writer count XPU devices with Level Zero Sysman instead of the runtime.
+    # uploads this folder.
     in_pytorch_ci = IS_CI and os.environ.get("GITHUB_REPOSITORY") == "pytorch/pytorch"
-    if not in_pytorch_ci or torch.version.xpu:
+    if not in_pytorch_ci:
         return None
     return str(REPO_ROOT / "test/torchci-reports")
 
@@ -1128,7 +1169,6 @@ def run_gloo_test(test_module, test_directory, options):
         (
             "ProcessGroupGlooTest",
             "ProcessGroupGlooLazyInitTest",
-            "ProcessGroupGlooFRTest",
             "DistributedDataParallelTest",
         ),
     )
@@ -1659,6 +1699,7 @@ CUSTOM_HANDLERS = {
     "test_cuda_primary_ctx": run_test_with_subprocess,
     "test_cuda_nvml_based_avail": run_test_with_subprocess,
     "test_gpu_trace": run_test_with_subprocess,
+    "profiler/test_kineto_registration": run_test_with_subprocess,
     "test_cpp_extensions_aot_no_ninja": test_cpp_extensions_aot_no_ninja,
     "test_cpp_extensions_aot_ninja": test_cpp_extensions_aot_ninja,
     "distributed/test_distributed_spawn": test_distributed,
@@ -1757,6 +1798,11 @@ def parse_args():
         ),
     )
     parser.add_argument(
+        "--compiler-tests",
+        action="store_true",
+        help="Run compiler, export, higher-order operator, and tracing test suites.",
+    )
+    parser.add_argument(
         "--functorch",
         "--functorch",
         action="store_true",
@@ -1837,7 +1883,7 @@ def parse_args():
         type=os.path.abspath,
         default=_torchci_reports_default(),
         metavar="DIR",
-        help="write test run reports to DIR (default in pytorch/pytorch CI, except on XPU builds: test/torchci-reports)",
+        help="write test run reports to DIR (default in pytorch/pytorch CI: test/torchci-reports)",
     )
     parser.add_argument(
         "-i",
@@ -1923,11 +1969,6 @@ def parse_args():
         choices=range(1, 65),
         metavar="N",
         help="run non-serial tests with N pytest-xdist workers",
-    )
-    parser.add_argument(
-        "--exclude-jit-executor",
-        action="store_true",
-        help="exclude tests that are run for a specific jit config",
     )
     parser.add_argument(
         "--exclude-torch-export-tests",
@@ -2025,8 +2066,6 @@ def must_serial(file: str | ShardedTest) -> bool:
         or file in RUN_PARALLEL_BLOCKLIST
         or file in CI_SERIAL_LIST
         or file in XDIST_SERIAL_FILES
-        or file in JIT_EXECUTOR_TESTS
-        or file in ONNX_SERIAL_LIST
         or NUM_PROCS == 1
     )
 
@@ -2075,7 +2114,7 @@ def can_run_in_pytest(test):
 
 
 def get_selected_tests(options) -> list[str]:
-    selected_tests = options.include
+    selected_tests = options.include[:]
 
     # filter if there's JIT only and distributed only test options
     if options.jit:
@@ -2140,10 +2179,11 @@ def get_selected_tests(options) -> list[str]:
         selected_tests = [
             "test_ops",
             "test_mps",
-            "test_metal",
             "test_modules",
             "test_linalg",
             "test_scaled_matmul_cuda",
+            "test_stream",
+            "quantization/core/experimental/test_floatx",
             "nn/test_convolution",
             "nn/test_dropout",
             "nn/test_pooling",
@@ -2175,9 +2215,6 @@ def get_selected_tests(options) -> list[str]:
         options.exclude.extend(onnx_tests)
 
     # process exclusion
-    if options.exclude_jit_executor:
-        options.exclude.extend(JIT_EXECUTOR_TESTS)
-
     if options.exclude_distributed_tests:
         options.exclude.extend(DISTRIBUTED_TESTS)
 
@@ -2231,7 +2268,10 @@ def get_selected_tests(options) -> list[str]:
 
         # Disable tests on Windows for SM89 and later - tests failing in ci
         # Enable tests after fixing the failures
-        if SM89OrLater:
+        # Windows ROCm reports a gfx version as its device capability and took these
+        # blocklists before SM*OrLater became NVIDIA-only; keep that.
+        rocm_gpu = TEST_WITH_ROCM and TEST_CUDA
+        if SM89OrLater or rocm_gpu:
             WINDOWS_BLOCKLIST.extend(
                 [
                     # Windows fatal exception / access violation
@@ -2262,7 +2302,7 @@ def get_selected_tests(options) -> list[str]:
 
         # Disable tests on Windows for SM120 and later - tests failing in ci
         # Enable tests after fixing the failures
-        if SM120OrLater:
+        if SM120OrLater or (rocm_gpu and isRocmArchAnyOf(("gfx120", "gfx1250"))):
             WINDOWS_BLOCKLIST.extend(
                 [
                     # test_api fails on Windows SM120+. Triage pending.
@@ -2314,7 +2354,16 @@ def get_selected_tests(options) -> list[str]:
         ]
 
     selected_tests = [parse_test_module(x) for x in selected_tests]
+    if options.compiler_tests:
+        selected_tests = [test for test in selected_tests if test in COMPILER_TESTS]
     return selected_tests
+
+
+def get_test_times_job_key() -> str | None:
+    job_name = os.environ.get("JOB_NAME")
+    if job_name is None or job_name == "":
+        return os.environ.get("BUILD_ENVIRONMENT")
+    return get_job_base_name(job_name)
 
 
 def load_test_times_from_file(file: str) -> dict[str, Any]:
@@ -2330,12 +2379,11 @@ def load_test_times_from_file(file: str) -> dict[str, Any]:
         test_times_file = cast(dict[str, Any], json.load(f))
     raw_job_name = os.environ.get("JOB_NAME")
     build_env = os.environ.get("BUILD_ENVIRONMENT")
-    job_name = raw_job_name
-    if job_name is None or job_name == "":
-        # If job name isn't available, use build environment as a backup
-        job_name = build_env
-    else:
-        job_name = get_job_base_name(job_name)
+    job_name = get_test_times_job_key()
+    if job_name and job_name not in test_times_file:
+        # The nightly rocm-preview jobs never land on the commits the test-infra
+        # stats queries sample, so use the times of the matching ROCm build env.
+        job_name = job_name.replace("-rocm-preview-", "-rocm-")
     test_config = os.environ.get("TEST_CONFIG")
     print_to_stderr(f"JOB_NAME={raw_job_name}")
     print_to_stderr(f"BUILD_ENVIRONMENT={build_env}")
@@ -2477,7 +2525,10 @@ def run_tests(
         "multigpu": "multigpu",
         "not-multigpu": "not multigpu",
     }.get(getattr(options, "multigpu_filter", None))
-    periodic_marker = "periodic" if TEST_CONFIG == "periodic" else None
+    periodic_marker = {
+        "periodic": "periodic and not periodic_daily",
+        "periodic_daily": "periodic_daily",
+    }.get(TEST_CONFIG)
 
     # Orthogonal min-GPU threshold on the `multigpu` tests, applied by a pytest
     # plugin (see test/conftest.py). 0 disables it, so it is a no-op unless a
@@ -2682,7 +2733,6 @@ def main():
 
     test_directory = str(REPO_ROOT / "test")
     selected_tests = get_selected_tests(options)
-
     test_prioritizations = import_results()
     if len(test_prioritizations.get_all_tests()) == 0:
         options.enable_td = False
@@ -2737,11 +2787,26 @@ def main():
         else "Running all tests"
     )
     include, exclude = test_prioritizations.get_top_per_tests(percent_to_run)
+    scorer_info = None
+    if options.enable_td:
+        include, exclude, scorer_info = scorer_cut(
+            TD_RESULTS_PATH,
+            include,
+            exclude,
+            test_file_times_dict,
+            get_test_times_job_key() or "",
+            TEST_CONFIG,
+        )
+        print_to_stderr(f"TD scorer cut: {json.dumps(scorer_info)}")
 
     test_batch = TestBatch("tests to run", include, False)
     test_batch_exclude = TestBatch("excluded", exclude, True)
     if IS_CI:
-        gen_ci_artifact([x.to_json() for x in include], [x.to_json() for x in exclude])
+        gen_ci_artifact(
+            [x.to_json() for x in include],
+            [x.to_json() for x in exclude],
+            scorer_info,
+        )
 
     print_to_stderr(f"Running parallel tests on {NUM_PROCS} processes")
     print_to_stderr(test_batch)
