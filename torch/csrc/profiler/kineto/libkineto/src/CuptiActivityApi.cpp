@@ -12,6 +12,10 @@
 #include <mutex>
 #include <thread>
 
+#ifndef _WIN32
+#include <unistd.h>
+#endif
+
 #include "DeviceUtil.h"
 #include "Logger.h"
 
@@ -197,7 +201,7 @@ std::unique_ptr<CuptiActivityBufferMap> CuptiActivityApi::activityBuffers() {
   }
   // Can't hold mutex_ during this call, since bufferCompleted
   // will be called by libcupti and mutex_ is acquired there.
-  CUPTI_CALL(cuptiActivityFlushAll(CUPTI_ACTIVITY_FLAG_FLUSH_FORCED));
+  flushCupti(CUPTI_ACTIVITY_FLAG_FLUSH_FORCED);
   if (VLOG_IS_ON(1)) {
     flushOverhead =
         duration_cast<microseconds>(system_clock::now() - t1).count();
@@ -245,7 +249,7 @@ const std::pair<int, size_t> CuptiActivityApi::processActivities(
 }
 
 void CuptiActivityApi::flushActivities() {
-  CUPTI_CALL(cuptiActivityFlushAll(0));
+  flushCupti(0);
 }
 
 void CuptiActivityApi::clearActivities() {
@@ -261,7 +265,7 @@ void CuptiActivityApi::clearActivities() {
   }
   // Can't hold mutex_ during this call, since bufferCompleted
   // will be called by libcupti and mutex_ is acquired there.
-  CUPTI_CALL(cuptiActivityFlushAll(0));
+  flushCupti(0);
   // FIXME: We might want to make sure we reuse
   // the same memory during warmup and tracing.
   // Also, try to use the amount of memory required
@@ -330,6 +334,11 @@ void CuptiActivityApi::bufferCompleted(
 void CuptiActivityApi::enableCuptiActivities(
     const std::set<ActivityType>& selected_activities,
     bool enablePerThreadBuffers) {
+#ifndef _WIN32
+  int32_t noOwner = 0;
+  cuptiPid_.compare_exchange_strong(noOwner, static_cast<int32_t>(getpid()));
+#endif
+
   // Lazily support re-init of CUPTI Callbacks, if they were finalized before.
   auto& cbapi = CuptiCallbackApi::singleton();
   if ((tracingEnabled_ == 0u) && !cbapi.initSuccess() && cuptiLazyInit_()) {
@@ -379,16 +388,56 @@ void CuptiActivityApi::enableCuptiActivities(
       externalCorrelationEnabled_.store(true, std::memory_order_relaxed);
     }
     if (activity == CUDA_SYNC) {
+      // Cases (build-time CUDA; runtime CUPTI and driver versions)
+      //
+      // CUDA build < 13.0, runtime CUPTI < 12.9 ->
+      // CUPTI_ACTIVITY_KIND_SYNCHRONIZATION includes both sync and events
+      //
+      // CUDA build < 13.0, runtime CUPTI >= 12.9 -> no explicit CUDA_EVENT
+      // capture, so stream-wait correlation is lost. CUPTI 12.9 event capture
+      // can hang.
+      //
+      // CUDA build >= 13.0, either runtime CUPTI or driver CUDA support < 13.4
+      // -> enable CUDA_EVENT and explicitly disable device timestamps
+      //
+      // CUDA build >= 13.0, runtime CUPTI >= 13.4 and driver CUDA support >=
+      // 13.4 -> device timestamps can be enabled
+
 #if CUDA_VERSION >= 13000
-      CUPTI_CALL(cuptiActivityEnableCudaEventDeviceTimestamps(true));
+      // Get the driver version so we can check for 13.4+
+      int driverVersion = 0;
+      CUDA_CALL(cudaDriverGetVersion(&driverVersion));
+      // The timestamp-control API requires a CUDA 13.0+ build; CUPTI 12.9 event
+      // capture can hang.
+      const bool success =
+          CUPTI_CALL(cuptiActivityEnable(CUPTI_ACTIVITY_KIND_CUDA_EVENT)) ==
+          CUPTI_SUCCESS;
+      cudaEventActivityEnabled_.store(success, std::memory_order_relaxed);
+      // At least CUPTI 13.4 and CUDA 13.4 driver support are required for
+      // timestamps; NVIDIA is not backporting fix
+      CUPTI_CALL(cuptiActivityEnableCudaEventDeviceTimestamps(
+          cudaEventDeviceTimestampsSupported(cuptiVersion, driverVersion)));
 #endif
       CUPTI_CALL(cuptiActivityEnable(CUPTI_ACTIVITY_KIND_SYNCHRONIZATION));
     }
     if (activity == CUDA_RUNTIME) {
       CUPTI_CALL(cuptiActivityEnable(CUPTI_ACTIVITY_KIND_RUNTIME));
 #if (CUDART_VERSION >= 12050)
+      // Disabling an API's records also drops its external correlation, which
+      // links GPU work to CPU ops. Only disable frequent runtime and driver
+      // APIs that don't launch GPU work.
       CUPTI_CALL(cuptiActivityEnableRuntimeApi(
           CUPTI_RUNTIME_TRACE_CBID_cudaGetDevice_v3020, 0));
+      CUPTI_CALL(cuptiActivityEnableRuntimeApi(
+          CUPTI_RUNTIME_TRACE_CBID_cudaSetDevice_v3020, 0));
+      CUPTI_CALL(cuptiActivityEnableRuntimeApi(
+          CUPTI_RUNTIME_TRACE_CBID_cudaGetLastError_v3020, 0));
+      CUPTI_CALL(cuptiActivityEnableRuntimeApi(
+          CUPTI_RUNTIME_TRACE_CBID_cudaEventCreate_v3020, 0));
+      CUPTI_CALL(cuptiActivityEnableRuntimeApi(
+          CUPTI_RUNTIME_TRACE_CBID_cudaEventCreateWithFlags_v3020, 0));
+      CUPTI_CALL(cuptiActivityEnableRuntimeApi(
+          CUPTI_RUNTIME_TRACE_CBID_cudaEventDestroy_v3020, 0));
 #endif
     }
     if (activity == CUDA_DRIVER) {
@@ -400,6 +449,13 @@ void CuptiActivityApi::enableCuptiActivities(
           CUPTI_DRIVER_TRACE_CBID_cuDevicePrimaryCtxGetState, 0));
       CUPTI_CALL(cuptiActivityEnableDriverApi(
           CUPTI_DRIVER_TRACE_CBID_cuCtxGetCurrent, 0));
+      CUPTI_CALL(cuptiActivityEnableDriverApi(
+          CUPTI_DRIVER_TRACE_CBID_cuKernelGetFunction, 0));
+      CUPTI_CALL(cuptiActivityEnableDriverApi(
+          CUPTI_DRIVER_TRACE_CBID_cuKernelGetName, 0));
+      CUPTI_CALL(cuptiActivityEnableDriverApi(
+          CUPTI_DRIVER_TRACE_CBID_cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags,
+          0));
 #endif
     }
     if (activity == OVERHEAD) {
@@ -428,6 +484,10 @@ void CuptiActivityApi::disableCuptiActivities(
           cuptiActivityDisable(CUPTI_ACTIVITY_KIND_EXTERNAL_CORRELATION));
     }
     if (activity == CUDA_SYNC) {
+      if (cudaEventActivityEnabled_) {
+        CUPTI_CALL(cuptiActivityDisable(CUPTI_ACTIVITY_KIND_CUDA_EVENT));
+        cudaEventActivityEnabled_.store(false, std::memory_order_relaxed);
+      }
       CUPTI_CALL(cuptiActivityDisable(CUPTI_ACTIVITY_KIND_SYNCHRONIZATION));
     }
     if (activity == CUDA_RUNTIME) {
@@ -444,7 +504,7 @@ void CuptiActivityApi::disableCuptiActivities(
 }
 
 void CuptiActivityApi::teardownContext() {
-  if (!tracingEnabled_) {
+  if (!tracingEnabled_ || inForkedChild()) {
     return;
   }
   if (tearingDown_) {
@@ -478,7 +538,7 @@ void CuptiActivityApi::teardownContext() {
       }
 
       // Force Flush before finalize
-      CUPTI_CALL(cuptiActivityFlushAll(CUPTI_ACTIVITY_FLAG_FLUSH_FORCED));
+      flushCupti(CUPTI_ACTIVITY_FLAG_FLUSH_FORCED);
 
       LOG(INFO) << "  CUPTI subscriber before finalize:"
                 << cbapi.getCuptiSubscriber();
@@ -503,6 +563,23 @@ void CuptiActivityApi::teardownContext() {
     });
     teardownThread.detach();
   }
+}
+
+bool CuptiActivityApi::inForkedChild() const {
+#ifdef _WIN32
+  return false;
+#else
+  const int32_t owner = cuptiPid_.load();
+  return owner != 0 && owner != static_cast<int32_t>(getpid());
+#endif
+}
+
+void CuptiActivityApi::flushCupti(uint32_t flag) {
+  if (inForkedChild()) {
+    VLOG(1) << "Forked process: skipping the CUPTI flush";
+    return;
+  }
+  CUPTI_CALL(cuptiActivityFlushAll(flag));
 }
 
 } // namespace KINETO_NAMESPACE
