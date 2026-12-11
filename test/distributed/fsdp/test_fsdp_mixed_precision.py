@@ -660,7 +660,7 @@ class TestFSDPMixedPrecisionSharded(TestFSDPMixedPrecision):
             model = TransformerWithSharedParams.init(
                 self.process_group,
                 FSDPInitMode.NO_FSDP,
-                DEVICEInitMode.DEVICE_NEVER,
+                DEVICEInitMode.DEVICE_BEFORE,
                 {"mixed_precision": mp_config},
             )
             fsdp_model = FSDP(model, mixed_precision=mp_config, device_id=device)
@@ -901,7 +901,7 @@ class TestFSDPMixedPrecisionSharded(TestFSDPMixedPrecision):
             model = TransformerWithSharedParams.init(
                 self.process_group,
                 FSDPInitMode.RECURSIVE,
-                DEVICEInitMode.DEVICE_NEVER,
+                DEVICEInitMode.DEVICE_BEFORE,
                 {"mixed_precision": mp_config, "device_id": device},
             )
             inp = model.get_input(device)
@@ -1024,7 +1024,7 @@ class TestFSDPMixedPrecisionSharded(TestFSDPMixedPrecision):
             model = TransformerWithSharedParams.init(
                 self.process_group,
                 FSDPInitMode.RECURSIVE,
-                DEVICEInitMode.DEVICE_NEVER,
+                DEVICEInitMode.DEVICE_BEFORE,
                 {"mixed_precision": mp_config, "device_id": device},
             )
             # Patch reduce_scatter to add validation for mixed precision types.
