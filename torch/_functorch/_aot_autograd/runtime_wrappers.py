@@ -2318,6 +2318,51 @@ def merge_view_inputs(
             name = fwd_inputs_descs[idx].expr()
         return f"input {idx} ({name})"
 
+    def _synthetic_base_error(
+        aliased_input_indices: list[int], non_none_bases: list[tuple[int, Tensor]]
+    ) -> str | None:
+        # These checks are transitive, so we don't need to check every pair.
+        for idx1, idx2 in zip(
+            aliased_input_indices, aliased_input_indices[1:], strict=False
+        ):
+            view1 = fwd_inputs[idx1]
+            view2 = fwd_inputs[idx2]
+            # The "inputs that are aliased but have different differentiable bases" case
+            # is more complicated and hopefully pretty rare. Not currently handled.
+            if not is_inference and not _are_differentiable_views(view1, view2):
+                return (
+                    f"aot_autograd() does not yet handle non-differentiable view input mutations. "
+                    f"{_format_input(idx1)} and {_format_input(idx2)} share storage but are "
+                    f"not differentiable views of each other."
+                )
+            # Regenerating views when reinterpreting complex / real tensors seems non-trivial,
+            # not handling for now
+            if not _same_dtype_views(view1, view2):
+                return "aot_autograd() does not yet handle input mutations on views with different dtypes."
+        if not non_none_bases:
+            return None
+        i, base = non_none_bases[0]
+        for j, other_base in non_none_bases[1:]:
+            if other_base is not base:
+                return (
+                    f"aot_autograd() does not yet handle non-differentiable view input mutations. "
+                    f"Aliased inputs share storage but have different autograd ._base tensors: "
+                    f"{_format_input(i)} and {_format_input(j)} have ._base fields that point to different tensors."
+                )
+        none_base_indices = [
+            k for k in aliased_input_indices if fwd_inputs[k]._base is None
+        ]
+        if any(fwd_inputs[k] is not base for k in none_base_indices):
+            has_base_names = [_format_input(k) for k, _ in non_none_bases]
+            none_base_names = [_format_input(k) for k in none_base_indices]
+            return (
+                f"aot_autograd() does not yet handle non-differentiable view input mutations. "
+                f"Aliased inputs share storage but have mixed autograd ._base states: "
+                f"{has_base_names} have ._base set, while "
+                f"{none_base_names} have ._base=None (and are not the synthetic base)."
+            )
+        return None
+
     if len(fwd_inputs) != len(mutated_input_info):
         raise AssertionError(
             f"expected len(fwd_inputs) == len(mutated_input_info), "
@@ -2390,35 +2435,14 @@ def merge_view_inputs(
         # we need to replace this set of aliased inputs with a single synthetic base.
         # For now, I'm banning a bunch of cases. We expect dynamo to properly detect these cases
         # and error out. We can fix them later.
-        # These checks are transitive, so we don't need to check every pair.
-        for idx1, idx2 in zip(
-            aliased_input_indices, aliased_input_indices[1:], strict=False
-        ):
-            view1 = fwd_inputs[idx1]
-            view2 = fwd_inputs[idx2]
-            # The "inputs that are aliased but have different differentiable bases" case
-            # is more complicated and hopefully pretty rare. Not currently handled.
-            if not is_inference:
-                if not _are_differentiable_views(view1, view2):
-                    raise AssertionError(
-                        f"aot_autograd() does not yet handle non-differentiable view input mutations. "
-                        f"{_format_input(idx1)} and {_format_input(idx2)} share storage but are "
-                        f"not differentiable views of each other."
-                    )
-            # Regenerating views when reinterpreting complex / real tensors seems non-trivial,
-            # not handling for now
-            if not _same_dtype_views(view1, view2):
-                raise AssertionError(
-                    "aot_autograd() does not yet handle input mutations on views with different dtypes."
-                )
         non_none_bases = [
             (i, fwd_inputs[i]._base)
             for i in aliased_input_indices
             if fwd_inputs[i]._base is not None
         ]
-        aliases_with_none_bases = [
-            fwd_inputs[i] for i in aliased_input_indices if fwd_inputs[i]._base is None
-        ]
+        error = _synthetic_base_error(aliased_input_indices, non_none_bases)
+        if error is not None:
+            raise AssertionError(error)
         synthetic_base_desc: AOTInput
         if len(non_none_bases) == 0:
             # Case where none of the aliases have a ._base
@@ -2459,31 +2483,6 @@ def merge_view_inputs(
             # Case where all of the aliases require gradients, and have the same _base.
             i, synthetic_base = non_none_bases[0]
             synthetic_base_desc = ViewBaseAOTInput(fwd_inputs_descs[i])
-            for j, other_base in non_none_bases[1:]:
-                if other_base is not synthetic_base:
-                    raise AssertionError(
-                        f"aot_autograd() does not yet handle non-differentiable view input mutations. "
-                        f"Aliased inputs share storage but have different autograd ._base tensors: "
-                        f"{_format_input(i)} and {_format_input(j)} have ._base fields that point to different tensors."
-                    )
-            for alias in aliases_with_none_bases:
-                if alias is not synthetic_base:
-                    none_base_indices = [
-                        _format_input(k)
-                        for k in aliased_input_indices
-                        if fwd_inputs[k]._base is None
-                    ]
-                    has_base_indices = [
-                        _format_input(k)
-                        for k in aliased_input_indices
-                        if fwd_inputs[k]._base is not None
-                    ]
-                    raise AssertionError(
-                        f"aot_autograd() does not yet handle non-differentiable view input mutations. "
-                        f"Aliased inputs share storage but have mixed autograd ._base states: "
-                        f"{has_base_indices} have ._base set, while "
-                        f"{none_base_indices} have ._base=None (and are not the synthetic base)."
-                    )
         base_args.append(synthetic_base)
         base_args_descs.append(synthetic_base_desc)
         for curr_view_idx in aliased_input_indices:
