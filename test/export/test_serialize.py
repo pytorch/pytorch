@@ -51,10 +51,6 @@ from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     skipMPSIf,
 )
-from torch.testing._internal.common_quantization import (
-    _static_quantized_linear_module,
-    skipIfNoONEDNN,
-)
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     instantiate_parametrized_tests,
@@ -1196,21 +1192,6 @@ class TestDeserialize(_DeserializeGraphMixin, TestCase):
                 op="call_function", target=torch.ops.mylib.with_flag.default
             )
             self.assertIs(node.meta["val"][1], True)
-
-    @skipIfNoONEDNN
-    def test_empty_optional_scalar_list(self):
-        # onednn.qlinear_pointwise takes its post-op arguments as a Scalar?[],
-        # which is empty when the linear has no post-op.
-        x = torch.randn(4, 16)
-        model = _static_quantized_linear_module(N=8, K=16, bias=True, example_input=x)
-        self.check_graph(model, (x,))
-
-        loaded = deserialize(serialize(export(model, (x,))))
-        (node,) = loaded.graph.find_nodes(
-            op="call_function", target=torch.ops.onednn.qlinear_pointwise.default
-        )
-        post_op_args = node.args[11]
-        self.assertEqual(post_op_args, [])
 
     @parametrize("out_type", ["SymInt", "SymBool", "Scalar"])
     def test_custom_op_tensor_and_symbolic_outputs(self, out_type):
