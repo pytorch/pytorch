@@ -2396,7 +2396,7 @@ class CppKernel(Kernel):
             if self.call_ranges is None:
                 raise AssertionError("expected self.call_ranges is not None")
             reduction_size = functools.reduce(
-                operator.mul, self.call_ranges[self.reduction_depth :]
+                operator.mul, self.call_ranges[self.reduction_depth :], 1
             )
 
             # chunk size to balance accuracy and performance
@@ -2512,7 +2512,7 @@ class CppKernel(Kernel):
         if self.need_use_acc_helper(reduction_type, dtype, True):
             # use cascade_helper for vec kernel
             reduction_size = functools.reduce(
-                operator.mul, self.ranges[self.reduction_depth :]
+                operator.mul, self.ranges[self.reduction_depth :], 1
             )
             # use welford_helper/cascade_helper for vec kernel
             if reduction_type == "welford_reduce":
@@ -2542,7 +2542,7 @@ class CppKernel(Kernel):
             else:
                 if self.reduction_depth is None:
                     raise AssertionError("expected self.reduction_depth is not None")
-                index = self.itervars[self.reduction_depth]
+                index = (self.itervars[self.reduction_depth:] or [sympy.S.Zero])[0]
                 for i in range(self.reduction_depth + 1, len(self.itervars)):
                     index = index * self.ranges[i] + self.itervars[i]
             self.stores.writeline(
@@ -3338,7 +3338,7 @@ class CppVecKernel(CppKernel):
             if self.reduction_depth is None:
                 raise AssertionError("expected self.reduction_depth is not None")
             reduction_size = functools.reduce(
-                operator.mul, self.ranges[self.reduction_depth :]
+                operator.mul, self.ranges[self.reduction_depth :], 1
             )
             if reduction_type == "welford_reduce":
                 helper_val = self.welford_helper_cse.generate(
@@ -3407,7 +3407,7 @@ class CppVecKernel(CppKernel):
             else:
                 if self.reduction_depth is None:
                     raise AssertionError("expected self.reduction_depth is not None")
-                index = self.itervars[self.reduction_depth]
+                index = (self.itervars[self.reduction_depth:] or [sympy.S.Zero])[0]
                 for i in range(self.reduction_depth + 1, len(self.itervars)):
                     index = index * self.ranges[i] + self.itervars[i]
                 index_horizontal_reduction = horizontal_reduction
