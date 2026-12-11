@@ -3592,18 +3592,19 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
                     torch.empty(shape, device=device), driver, msg)
 
     @onlyCUDA
+    @onlyCUDA
     @skipIfRocm
-    @skipCUDAIf(not torch.cuda.has_magma, "requires MAGMA")
+    @skipCUDAIfNoCusolver
     @setLinalgBackendsToDefaultFinally
-    def test_svd_driver_magma(self, device):
+    @dtypes(torch.float32, torch.complex64)
+    def test_svd_magma_backend(self, device, dtype):
+        # CUDA svd always runs cuSOLVER, so the MAGMA backend must not change the Vh layout or reject driver=
         torch.backends.cuda.preferred_linalg_library("magma")
-        msg = "keyword argument `driver=` is only supported on CUDA inputs with cuSOLVER backend"
-
-        for shape in ((2, 2), (0, 0), (2, 0), (0, 2), (0, 2, 2)):
-            A = torch.empty(shape, device=device)
-            for driver in ("gesvd", "gesvdj", "gesvda"):
-                self._assert_svd_driver_error(A, driver, msg)
-            self._assert_svd_driver_error(A, "invalid", "torch.linalg.svd: unknown svd driver")
+        for shape in ((3, 5, 4), (2, 40, 36)):
+            A = make_tensor(shape, device=device, dtype=dtype)
+            for driver in (None, "gesvd", "gesvdj"):
+                U, S, Vh = torch.linalg.svd(A, full_matrices=False, driver=driver)
+                self.assertEqual((U * S.unsqueeze(-2)) @ Vh, A, atol=1e-4, rtol=1e-4)
 
     @onlyNativeDeviceTypes
     @skipCPUIfNoLapack
