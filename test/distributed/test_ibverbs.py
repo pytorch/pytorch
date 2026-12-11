@@ -29,6 +29,7 @@ class TestIbVerbsLoader(TestCase):
         self.assertTrue(
             issubclass(ibverbs.IbVerbsError, torch.distributed.DistNetworkError)
         )
+        self.assertEqual(ibverbs.IbVerbsError.__module__, "torch.distributed._ibverbs")
         for name in ibverbs.__all__:
             self.assertTrue(hasattr(ibverbs, name), f"missing export {name}")
         reason = ibverbs.unavailable_reason()
@@ -41,30 +42,37 @@ class TestIbVerbsLoader(TestCase):
                 self.assertIn("libibverbs", reason)
 
     @unittest.skipIf(
-        not hasattr(torch._C, "_ibverbs_init"), "needs the ibverbs bindings"
+        not hasattr(torch._C, "_ibverbs_init") or sys.platform != "linux",
+        "needs the Linux ibverbs bindings",
     )
     def test_library_without_verbs_symbols(self):
-        try:
-            with open("/proc/self/maps") as f:
-                paths = {line.split()[-1] for line in f}
-        except OSError:
-            paths = set()
-        libc = [p for p in paths if p.endswith("/libc.so.6")]
-        if not libc:
-            self.skipTest("needs /proc/self/maps and glibc")
+        dummy_lib = getattr(torch._C, "__file__", None)
+        if not dummy_lib or not os.path.exists(dummy_lib):
+            self.skipTest("needs a shared library path for torch._C")
         code = (
+            "import torch\n"
+            "try:\n"
+            "    with open('/proc/self/maps') as f:\n"
+            "        if any('libibverbs.so.1' in line for line in f):\n"
+            "            print('PRELOADED')\n"
+            "            raise SystemExit(0)\n"
+            "except OSError:\n"
+            "    pass\n"
             "from torch.distributed import _ibverbs as ibverbs\n"
             "print(ibverbs.is_available(), ibverbs.has_dmabuf())\n"
             "print(ibverbs.unavailable_reason())\n"
         )
         with tempfile.TemporaryDirectory() as tmp:
-            # libc has no verbs symbols, so it stands in for a wrong libibverbs.
-            os.symlink(libc[0], os.path.join(tmp, "libibverbs.so.1"))
+            # torch._C has no verbs symbols, so it stands in for a wrong libibverbs.
+            os.symlink(dummy_lib, os.path.join(tmp, "libibverbs.so.1"))
             old = os.environ.get("LD_LIBRARY_PATH")
             env = {**os.environ, "LD_LIBRARY_PATH": f"{tmp}:{old}" if old else tmp}
             cmd = [sys.executable, "-c", code]
             out = subprocess.check_output(cmd, env=env, text=True)
-        flags, reason = out.splitlines()[-2:]
+        lines = out.splitlines()
+        if lines and lines[-1] == "PRELOADED":
+            self.skipTest("libibverbs.so.1 is already loaded at import torch")
+        flags, reason = lines[-2:]
         self.assertEqual(flags, "False False")
         self.assertIn("does not have these IBVERBS_1.1 symbols", reason)
 
