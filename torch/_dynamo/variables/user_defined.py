@@ -119,6 +119,7 @@ from ..utils import (
 from .base import (
     AsPythonConstantNotImplementedError,
     attr_getset,
+    AttributeMutationNew,
     AttrMutationKind,
     GetSet,
     Member,
@@ -514,6 +515,11 @@ class UserDefinedClassVariable(UserDefinedVariable):
                 explanation="Dynamo does not support mutating attributes of "
                 "classes owned by torch.",
                 hints=[*graph_break_hints.SUPPORTABLE],
+            )
+        if self.source is None and self.value not in tx.output.side_effects:
+            # Preserve pending metadata when type(obj) or MRO lookup rebuilds this class.
+            tx.output.side_effects.track_object_existing(
+                self.value, self, AttributeMutationNew
             )
         return super().tp_setattro_impl(tx, name, value)
 
@@ -2013,7 +2019,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
                 VariableTracker.build(
                     tx, polyfills.instantiate_user_defined_class_object
                 ),
-                [self, *arg_new],
+                [self, ConstantVariable.create(None), *arg_new],
                 kwargs,
             )
         elif is_namedtuple_cls(self.value):
@@ -2043,7 +2049,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
                     VariableTracker.build(
                         tx, polyfills.instantiate_user_defined_class_object
                     ),
-                    [self, *args],
+                    [self, ConstantVariable.create(None), *args],
                     kwargs,
                 )
         elif self.value is torch.Size:
@@ -2269,6 +2275,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
         elif SideEffects.cls_supports_mutation_side_effects(self.value) and (
             self.source or torch._dynamo.config.enable_trace_load_build_class
         ):
+            init: VariableTracker = ConstantVariable.create(None)
             if self.value.__new__ is object.__new__:
                 # Graph-break before inlining the class-instantiation polyfill
                 # for extension types where object.__new__ cannot allocate an
@@ -2287,12 +2294,23 @@ class UserDefinedClassVariable(UserDefinedVariable):
                         ),
                         hints=[*graph_break_hints.SUPPORTABLE],
                     )
+                owner = self.pending_setattr_owner(tx, "__init__")
+                if owner is not None:
+                    pending_init = tx.output.side_effects.load_attr(owner, "__init__")
+                    if isinstance(
+                        pending_init,
+                        (
+                            variables.UserFunctionVariable,
+                            variables.NestedUserFunctionVariable,
+                        ),
+                    ):
+                        init = pending_init
             with do_not_convert_to_tracable_parameter():
                 result = tx.inline_user_function_return(
                     VariableTracker.build(
                         tx, polyfills.instantiate_user_defined_class_object
                     ),
-                    [self, *args],
+                    [self, init, *args],
                     kwargs,
                 )
                 return result

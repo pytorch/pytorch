@@ -4325,6 +4325,70 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         obj2.z = True
         self.assertEqual(opt_fn(obj2), -2)
 
+    @parametrize("frozen", [False, True])
+    @parametrize("input_kind", ["class", "instance", "new_instance"])
+    def test_dataclass_fields_reconstruction(self, frozen, input_kind):
+        @dataclasses.dataclass(frozen=frozen)
+        class Base:
+            a: int
+
+        @dataclasses.dataclass(frozen=frozen)
+        class C(Base):
+            b: int
+            class_var: typing.ClassVar[int] = 3
+            init_var: dataclasses.InitVar[int] = 4
+
+        def fn(x, obj):
+            if input_kind == "new_instance":
+                obj = C(1, 2)
+            return x + 1, dataclasses.fields(obj)
+
+        obj = C if input_kind == "class" else C(1, 2)
+        expected_fields = dataclasses.fields(C)
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        for x in (torch.ones(1), torch.zeros(1)):
+            result, result_fields = compiled(x, obj)
+            self.assertEqual(result, x + 1)
+            self.assertEqual([field.name for field in result_fields], ["a", "b"])
+            for actual, expected in zip(result_fields, expected_fields):
+                self.assertIs(actual, expected)
+        self.assertEqual(counter.frame_count, 1)
+
+    def test_dataclass_fields_metadata_guards(self):
+        @dataclasses.dataclass
+        class C:
+            a: int = 1
+            b: int = 2
+
+        def fn(x):
+            return x + sum(field.default for field in dataclasses.fields(C))
+
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x = torch.ones(1)
+        self.assertEqual(compiled(x), x + 3)
+        C.__dataclass_fields__["a"].default = 10
+        self.assertEqual(compiled(x), x + 12)
+        C.__dataclass_fields__["b"]._field_type = dataclasses._FIELD_INITVAR
+        self.assertEqual(compiled(x), x + 10)
+        self.assertEqual(compiled(x), x + 10)
+        self.assertEqual(counter.frame_count, 3)
+
+    @torch._dynamo.config.patch(enable_trace_load_build_class=True)
+    def test_dataclass_fields_defined_in_compile(self):
+        def fn(x):
+            @dataclasses.dataclass
+            class C:
+                a: int
+
+            class_fields = dataclasses.fields(C)
+            return x + len(class_fields), tuple(field.name for field in class_fields)
+
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        x = torch.ones(1)
+        self.assertEqual(compiled(x), fn(x))
+
     def test_dataclass_local_hasattr(self):
         cnt = CompileCounter()
         x = torch.randn(10)
@@ -18796,41 +18860,32 @@ A.last
         else:
             self.assertEqual(ctx_manager.foo, 1)
 
-    def test_sourced_untracked_mutation_reports_dynamo_bug(self):
+    def test_dataclass_fields_mutation_is_tracked(self):
         @dataclasses.dataclass
         class C:
             foo: int
 
-        # Pins the reporting path, not desired behavior: _dataclasses_fields_lambda
-        # is missing track_object_existing.
         field = dataclasses.fields(C)[0]
 
         def fn(obj, x):
-            dataclasses.fields(obj)[0].name = "bar"
-            return x + 1
+            selected = dataclasses.fields(obj)[0]
+            selected.name = "bar"
+            value = 1 if obj.__dataclass_fields__["foo"].name == "bar" else 2
+            return x + value, selected
 
         x = torch.ones(1)
-        with self.assertLogs(logger="torch._dynamo", level="WARNING") as logs:
-            result = torch.compile(fn, backend="eager", fullgraph=False)(C(1), x)
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        result, result_field = compiled(C(1), x)
         self.assertEqual(result, x + 1)
-        self.assertTrue(
-            any(
-                "Attribute mutation on a sourced but untracked user-defined object"
-                in record.getMessage()
-                for record in logs.records
-            )
-        )
+        self.assertIs(result_field, field)
         self.assertEqual(field.name, "bar")
-
         field.name = "foo"
-        torch._dynamo.reset()
-        with self.assertRaises(torch._dynamo.exc.Unsupported) as ctx:
-            torch.compile(fn, backend="eager", fullgraph=True)(C(1), x)
-        self.assertEqual(
-            ctx.exception.gb_type,
-            "Attribute mutation on a sourced but untracked user-defined object",
-        )
-        self.assertEqual(field.name, "foo")
+        result, result_field = compiled(C(2), x)
+        self.assertEqual(result, x + 1)
+        self.assertIs(result_field, field)
+        self.assertEqual(field.name, "bar")
+        self.assertEqual(counter.frame_count, 1)
 
     def test_enum_member_attribute_mutation_is_tracked(self):
         class E(enum.Enum):

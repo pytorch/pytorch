@@ -1445,14 +1445,6 @@ class VariableBuilder:
 
         entries = [
             (comptime, lambda self, value: ComptimeVariable()),
-            (
-                dataclasses.fields,
-                lambda self, value: LambdaVariable(
-                    _dataclasses_fields_lambda,
-                    source=self.source,
-                    **self.install_guards(GuardBuilder.CLOSURE_MATCH),
-                ),
-            ),
         ]
 
         # pyrefly: ignore [implicit-any]
@@ -4290,31 +4282,6 @@ class VariableBuilder:
                 example_strong_ref=wrapped_value,
             )
         return unspec_var
-
-
-def _dataclasses_fields_lambda(obj: VariableTracker) -> TupleVariable:
-    value = None
-    if isinstance(obj, UserDefinedObjectVariable):
-        value = obj.value
-    else:
-        unimplemented(
-            gb_type="dataclass fields failure",
-            context=f"obj: {obj}; variable type: {type(obj)}",
-            explanation=f"Dataclass fields handling fails for {obj}. Expected it to be a user-defined object.",
-            hints=[],
-        )
-    if value is None:
-        raise AssertionError("dataclasses.fields requires a non-None value")
-    items = []
-    # type: ignore[arg-type]
-    for field in dataclasses.fields(value):
-        source = None
-        if obj.source:
-            base_src = AttrSource(obj.source, "__dataclass_fields__")
-            source = DictGetItemSource(base_src, field.name)
-        items.append(UserDefinedObjectVariable(field, source=source))
-    # pyrefly: ignore [bad-argument-type]
-    return TupleVariable(items)
 
 
 def _clone_input(
