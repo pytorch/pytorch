@@ -909,6 +909,53 @@ class TestFlexGemmRuntimeHelpers(TestCase):
             GroupedMainStore("main", 2, min_fragment_n=64).supports_config(sm90)
         )
 
+    @unittest.skipUnless(importlib.util.find_spec("cutlass"), "requires CuTeDSL")
+    def test_grouped_reduce_sm90_legality(self):
+        _skip_unless_quack_deps(self, block_copy=True)
+        from torch._inductor.kernel.flex_gemm.quack_ops.grouped_reduce import (
+            GroupedLocalReduce,
+            GroupedLocalReduceFeed,
+        )
+        from torch._vendor.quack.gemm_config import GemmConfig
+
+        pingpong = GemmConfig(
+            tile_m=128, tile_n=128, cluster_m=2, pingpong=True, device_capacity=9
+        )
+        coop = dataclasses.replace(
+            pingpong, tile_n=256, cluster_m=1, cluster_n=2, pingpong=False
+        )
+
+        def feed(group):
+            return GroupedLocalReduceFeed("r", axis=0, group=group, combine="max")
+
+        def sink(axis, group):
+            return GroupedLocalReduce("r", axis=axis, group=group)
+
+        sm120 = dataclasses.replace(coop, tile_n=128, cluster_n=1, device_capacity=12)
+        sm100 = dataclasses.replace(sm120, device_capacity=10)
+        split_n = dataclasses.replace(coop, tile_m=192, tile_n=192)
+        for op, cfg, expected in (
+            # WGMMA threads own rows r and r + 8; in-pass feed shuffles 8 row lanes.
+            (feed(8), coop, True),
+            (feed(16), coop, False),
+            (feed(8), sm120, True),
+            (feed(16), sm120, False),
+            (feed(32), sm100, True),
+            # Wide M sinks stitch warps inside one 64-row (pingpong/SM120) or 128-row (coop) subtile.
+            (sink(0, 16), pingpong, True),
+            (sink(0, 64), pingpong, True),
+            (sink(0, 128), pingpong, False),
+            (sink(0, 128), coop, True),
+            (sink(0, 64), sm120, True),
+            (sink(0, 128), sm120, False),
+            # N sinks fold interleaved column runs; cooperative N-split tiles are unsupported.
+            (sink(1, 4), coop, True),
+            (sink(1, 128), coop, True),
+            (sink(1, 32), split_n, False),
+        ):
+            self.assertEqual(op.supports_config(cfg), expected)
+        self.assertIn("axis-0 groups <= 8", feed(16).config_support_error([coop]))
+
     def test_post_grad_addmm_fusion_preserves_flex_gemm_body_mm(self):
         from torch._higher_order_ops.flex_gemm import mark_flex_gemm_body_gemm_node
         from torch._inductor.fx_passes.post_grad import is_valid_addmm_fusion
@@ -10174,6 +10221,114 @@ class TestFlexGemmSm90GroupedMainDevice(FlexGemmTestCase):
         a = self.makeTensor(128, 64, dtype=dtype)
         b = self.makeTensor(64, n, dtype=dtype)
         with self.assertRaisesRegex(Exception, error):
+            torch.compile(fn, fullgraph=True)(a, b)
+
+    def test_paired_fragment_reduction_names_sm90_limit(self):
+        # Only the paired main store rejects this on SM90, so its message survives.
+        m, k, n = 256, 64, 512
+
+        def epilogue_fn(acc):
+            lanes = acc.float().view(m, n // 2, 2)
+            y = (lanes[..., 0] * lanes[..., 1]).view(m, -1, 2)
+            r = y.amax(-1, keepdim=True)
+            return (y - r).view(m, n // 2).to(acc.dtype), r.squeeze(-1)
+
+        def fn(a, b):
+            return flex_gemm(
+                torch.mm, (a, b), epilogue_fn, kernel_options={"backend": "QUACK"}
+            )
+
+        a, b = self.makeTensor(m, k), self.makeTensor(k, n)
+        with self.assertRaisesRegex(Exception, "paired fragment reductions require"):
+            torch.compile(fn, fullgraph=True)(a, b)
+
+    @parametrize(
+        "case",
+        (
+            # (name, axis, group, feeds_main, stores, tile_m, tile_n, pingpong)
+            ("m_feed_8", 0, 8, True, True, 128, 128, True),
+            ("m_store_16", 0, 16, False, True, 128, 128, True),
+            # Warp stitch inside a 64-row pingpong / 128-row cooperative subtile.
+            ("m_store_64_pingpong", 0, 64, False, True, 128, 128, True),
+            ("m_store_128_coop", 0, 128, False, True, 256, 128, False),
+            # Interleaved column runs: lane pair, full subtile, subtile combine.
+            ("n_store_4", 1, 4, False, True, 128, 128, True),
+            ("n_store_32", 1, 32, False, True, 256, 128, False),
+            ("n_store_128", 1, 128, False, True, 128, 256, False),
+            ("n_feed_store_16", 1, 16, True, True, 128, 128, True),
+        ),
+        name_fn=lambda case: case[0],
+    )
+    # amax is idempotent, so it hides a lane combined with itself or twice; sum does not.
+    @parametrize("op", ("amax", "sum"))
+    def test_grouped_reduce_matches_reference(self, case, op):
+        _, axis, group, feeds_main, stores, tile_m, tile_n, pingpong = case
+        config = {"tile_m": tile_m, "tile_n": tile_n, "pingpong": pingpong}
+        m, k, n = 512, 256, 1024
+        a, b = self.makeTensor(m, k), self.makeTensor(k, n)
+
+        def epilogue_fn(acc):
+            shape = (m // group, group, n) if axis == 0 else (m, n // group, group)
+            x = acc.float().view(shape)
+            r = getattr(x, op)(axis + 1, keepdim=True)
+            main = (x - r).view(m, n).to(acc.dtype) if feeds_main else acc
+            return (main, r.squeeze(axis + 1)) if stores else main
+
+        def fn(a, b):
+            options = {"backend": "QUACK", "config": config}
+            return flex_gemm(torch.mm, (a, b), epilogue_fn, kernel_options=options)
+
+        def outputs(result):
+            return result if stores else (result,)
+
+        actual, (code,) = run_and_get_code(torch.compile(fn, fullgraph=True), a, b)
+        low = outputs(epilogue_fn(a @ b))
+        high = outputs(epilogue_fn(a.double() @ b.double()))
+        for out, lo, hi in zip(outputs(actual), low, high, strict=True):
+            self.assertMatchesLowPrecisionEager(out, lo, hi, k)
+        self.assertIn("flex_gemm_epilogue(", code)
+
+    def test_grouped_reduce_logsumexp_n_matches_reference(self):
+        # Exercises GroupedLocalReduceWithFinalizeArg's column-lane butterfly on SM90.
+        m, k, n, group = 256, 128, 512, 16
+        a, b = self.makeTensor(m, k), self.makeTensor(k, n)
+
+        def epilogue_fn(acc):
+            x = acc.float().view(m, n // group, group)
+            return acc, torch.logsumexp(x, dim=-1)
+
+        def fn(a, b):
+            return flex_gemm(
+                torch.mm,
+                (a, b),
+                epilogue_fn,
+                kernel_options={
+                    "backend": "QUACK",
+                    "config": {"tile_m": 128, "tile_n": 128, "pingpong": True},
+                },
+            )
+
+        actual, (code,) = run_and_get_code(torch.compile(fn, fullgraph=True), a, b)
+        low = epilogue_fn(a @ b)
+        high = epilogue_fn(a.double() @ b.double())
+        for out, lo, hi in zip(actual, low, high, strict=True):
+            self.assertMatchesLowPrecisionEager(out, lo, hi, k)
+        self.assertIn("flex_gemm_epilogue(", code)
+
+    def test_feed_main_rejects_m_group_spanning_thread_rows(self):
+        m, k, n = 256, 64, 256
+
+        def epilogue_fn(acc):
+            x = acc.float().view(m // 16, 16, n)
+            return (x - x.amax(1, keepdim=True)).view(m, n).to(acc.dtype)
+
+        def fn(a, b):
+            return flex_gemm(
+                torch.mm, (a, b), epilogue_fn, kernel_options={"backend": "QUACK"}
+            )
+
+        a, b = self.makeTensor(m, k), self.makeTensor(k, n)
+        with self.assertRaisesRegex(Exception, "axis-0 groups <= 8"):
             torch.compile(fn, fullgraph=True)(a, b)
 
 
