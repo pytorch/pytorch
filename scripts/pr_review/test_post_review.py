@@ -2515,6 +2515,17 @@ class TestActivityDuringTheReviewAsksForAFreshOne(unittest.TestCase):
         self.assertEqual(gh.posted(), [])
         self.assertIn("gave a finding a thumbs-down", gh.asked()[0])
 
+    def test_a_thumbs_down_on_a_finding_by_the_other_login_counts(self):
+        app = post_review.AUTHORS[1]
+        gh = LateFake(
+            reviews=[old_review(5, author=app)],
+            comments=[{**finding(50, downvotes=1), "user": {"login": app}}],
+            reactions={50: [thumbs_down(PR_AUTHOR, AFTER)]},
+        )
+        late(gh)
+        self.assertEqual(gh.posted(), [])
+        self.assertIn("gave a finding a thumbs-down", gh.asked()[0])
+
     def test_activity_before_the_read_posts_the_review(self):
         gh = LateFake(
             issue_comments=[said(PR_AUTHOR, BEFORE)],
@@ -2594,6 +2605,10 @@ class TestActivityDuringTheReviewAsksForAFreshOne(unittest.TestCase):
             ("@pytorchbot merge\nThanks, fixed.", True),
             ("Fixed. @pytorchbot merge", True),
             ("@pytorchbotx merge", True),
+            ("@pytorchbot I think finding 2 is wrong, fp32 is deliberate", True),
+            ("@pytorchbot, see above", True),
+            ("@pytorchbot", True),
+            ("@pytorchbot rebase -b main\n@pytorchbot label ciflow/trunk", False),
             ("", False),
             (" \n ", False),
             (None, False),
@@ -2607,6 +2622,21 @@ class TestActivityDuringTheReviewAsksForAFreshOne(unittest.TestCase):
             "body": post_review.rerun_body(SHA, ["the PR author commented"]),
         }
         earlier = {**old_review(5), "submitted_at": "2026-11-24T20:00:00Z"}
+        gh = LateFake(
+            issue_comments=[request, said(PR_AUTHOR, AFTER)], reviews=[earlier]
+        )
+        late(gh)
+        self.assertEqual(len(gh.posted()), 1)
+        self.assertEqual(len(gh.asked()), 1)
+
+    def test_only_once_in_a_row_across_logins(self):
+        app = post_review.AUTHORS[1]
+        request = {
+            "user": {"login": app},
+            "created_at": "2026-11-24T20:30:00Z",
+            "body": post_review.rerun_body(SHA, ["the PR author commented"]),
+        }
+        earlier = {**old_review(5, author=app), "submitted_at": "2026-11-24T20:00:00Z"}
         gh = LateFake(
             issue_comments=[request, said(PR_AUTHOR, AFTER)], reviews=[earlier]
         )

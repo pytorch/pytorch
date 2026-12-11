@@ -1408,9 +1408,15 @@ def withdraw_opted_out(gh: GitHub, pr: int, author: str, opt_out: str) -> None:
 # in a row. The first line of the request carries this tag.
 RERUN_TAG = "<!-- hardened-pr-review-rerun -->"
 # A line that is a pytorch-bot command (`@pytorchbot merge`, ...). A comment
-# made only of such lines says nothing to the review. Matched line by line with
-# an anchored pattern, so any comment is checked in linear time.
-_COMMAND_LINE = re.compile(r"[ \t]*@pytorch(?:merge)?bot\b", re.IGNORECASE)
+# made only of such lines says nothing to the review; a reply that only starts
+# with the mention ("@pytorchbot I think finding 2 is wrong") does. Matched
+# line by line with an anchored pattern, so any comment is checked in linear
+# time.
+_COMMAND_LINE = re.compile(
+    r"[ \t]*@pytorch(?:merge)?bot[ \t]+"
+    r"(?:merge|revert|rebase|label|drci|review|cherry-pick|help)(?=[ \t]|$)",
+    re.IGNORECASE,
+)
 # Findings whose thumbs-downs are read back, newest first; one call each.
 MAX_REACTION_READS = 20
 
@@ -1433,6 +1439,12 @@ def _spoke(body: object) -> bool:
         return False
     lines = [line for line in body.splitlines() if line.strip()]
     return bool(lines) and not all(_COMMAND_LINE.match(line) for line in lines)
+
+
+def _posted_by_us(item: dict, author: str) -> bool:
+    """Whether this workflow posted a comment, as `author` or an earlier login.
+    Unlike `is_ours`, for comments that do not start with MARKER."""
+    return login(item) == author or login(item) in AUTHORS
 
 
 def late_activity(gh: GitHub, pr: int, author: str, fetched_at: str) -> list[str]:
@@ -1482,7 +1494,7 @@ def late_activity(gh: GitHub, pr: int, author: str, fetched_at: str) -> list[str
 
     def note(obj: dict, what: str, says: bool = True) -> None:
         login = human_login(obj)
-        if not login or login == author:
+        if not login or login == author or login in AUTHORS:
             return
         who = role(login) if says else None
         if who and f"{who} {what}" not in seen:
@@ -1502,12 +1514,7 @@ def late_activity(gh: GitHub, pr: int, author: str, fetched_at: str) -> list[str
                 _spoke(r.get("body")) or r.get("state") == "CHANGES_REQUESTED",
             )
     # This workflow's reviews, whose inline comments are its findings.
-    ours = {
-        r.get("id")
-        for r in reviews
-        if (r.get("user") or {}).get("login") == author
-        and (r.get("body") or "").startswith(MARKER)
-    }
+    ours = {r.get("id") for r in reviews if is_ours(r, author)}
     inline = gh.paged(f"/repos/{gh.repo}/pulls/{pr}/comments")
     for c in inline:
         if after(c.get("created_at")):
@@ -1518,7 +1525,7 @@ def late_activity(gh: GitHub, pr: int, author: str, fetched_at: str) -> list[str
         (
             c
             for c in inline
-            if (c.get("user") or {}).get("login") == author
+            if _posted_by_us(c, author)
             and c.get("pull_request_review_id") in ours
             and isinstance(c.get("id"), int)
             and ((c.get("reactions") or {}).get("-1") or 0) > 0
@@ -1541,8 +1548,7 @@ def rerun_requested(gh: GitHub, pr: int, author: str) -> bool:
     asked = [
         _when(c.get("created_at"))
         for c in gh.paged(f"/repos/{gh.repo}/issues/{pr}/comments")
-        if (c.get("user") or {}).get("login") == author
-        and (c.get("body") or "").startswith(RERUN_TAG)
+        if _posted_by_us(c, author) and (c.get("body") or "").startswith(RERUN_TAG)
     ]
     asked = [a for a in asked if a is not None]
     if not asked:
@@ -1550,8 +1556,7 @@ def rerun_requested(gh: GitHub, pr: int, author: str) -> bool:
     posted = [
         _when(r.get("submitted_at"))
         for r in gh.paged(f"/repos/{gh.repo}/pulls/{pr}/reviews")
-        if (r.get("user") or {}).get("login") == author
-        and (r.get("body") or "").startswith(MARKER)
+        if is_ours(r, author)
     ]
     posted = [p for p in posted if p is not None]
     return not posted or max(asked) > max(posted)
