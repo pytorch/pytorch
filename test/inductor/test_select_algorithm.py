@@ -65,6 +65,7 @@ from torch.testing._internal.common_utils import (
     TEST_XPU,
 )
 from torch.testing._internal.inductor_utils import (
+    GPU_TYPE,
     IS_H100,
     MockExternalTemplateBuffer,
     patch_lowering,
@@ -1008,6 +1009,8 @@ class TestSelectAlgorithmGeneric(TestCase):
 class TestBenchmarkChoiceFailures(TestCase):
     """A choice whose kernel fails in a compile-pool worker is handled like the
     same failure in process; a broken pool is still re-raised."""
+
+    hw_classification = HardwareClassification.GENERIC
 
     def _benchmark(self, exc):
         good, bad = unittest.mock.Mock(), unittest.mock.Mock()
@@ -2201,6 +2204,8 @@ class TestTemplateRender(TestCase):
 class TestSmallBmmTemplate(TestCase):
     """Default-mode Triton bmm choice for small matrices (bmm_small_template)."""
 
+    hw_classification = HardwareClassification.CUDA
+
     def setUp(self):
         super().setUp()
         if not is_big_gpu():
@@ -2459,5 +2464,4 @@ instantiate_device_type_tests(
 
 
 if __name__ == "__main__":
-    if HAS_GPU and is_big_gpu():
-        run_tests()
+    run_tests()
