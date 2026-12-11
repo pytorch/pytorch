@@ -7683,15 +7683,16 @@ def meta_quantize_tensor(
         )
         from torch._native.ops.quantize_tensor.triton_impl import _validate_blockscaled_xpu
 
-        block_size = _validate_blockscaled_xpu(
+        axes, block_shape = _validate_blockscaled_xpu(
             input,
+            dim,
             scaling_type,
             qdata_dtype,
             scaling_algorithm,
             swizzle_type,
             scaling_type_use_square_block_size,
         )
-        return infer_blockscaled_outputs(input, dim, qdata_dtype, block_size)
+        return infer_blockscaled_outputs(input, axes, qdata_dtype, block_shape)
 
     from torch._native.ops.quantize_tensor.blockscaled_tma.blockscaled_tma_layout import (
         _get_quant_block_size,
@@ -7733,18 +7734,24 @@ def meta_quantize_tensor_dual(
     scaling_type_use_square_block_size: bool = False,
 ) -> list[torch.Tensor]:
     if device_hint(input) == "xpu":
+        from torch._native.ops.quantize_tensor.blockscaled_triton.blockscaled_triton_impl import (
+            infer_blockscaled_outputs,
+        )
+        from torch._native.ops.quantize_tensor.triton_impl import _validate_blockscaled_xpu
+
+        axes, block_shape = _validate_blockscaled_xpu(
+            input,
+            dim,
+            scaling_type,
+            qdata_dtype,
+            scaling_algorithm,
+            swizzle_type,
+            scaling_type_use_square_block_size,
+            dual=True,
+        )
         return [
-            output
-            for axes in (dim, dim[::-1])
-            for output in meta_quantize_tensor(
-                input,
-                axes,
-                scaling_type,
-                qdata_dtype,
-                scaling_algorithm,
-                swizzle_type,
-                scaling_type_use_square_block_size,
-            )
+            *infer_blockscaled_outputs(input, axes, qdata_dtype, block_shape),
+            *infer_blockscaled_outputs(input, (axes[1], axes[0]), qdata_dtype, block_shape),
         ]
 
     from torch._native.ops.quantize_tensor.blockscaled_tma.blockscaled_tma_layout import (

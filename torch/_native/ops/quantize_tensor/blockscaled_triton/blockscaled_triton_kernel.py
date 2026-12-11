@@ -83,7 +83,7 @@ def _quantize_blockscaled_kernel(
 
 
 @triton.jit
-def _quantize_blockscaled_dual_kernel(
+def _quantize_blockscaled_tiled_kernel(
     Input,
     QData,
     Scales,
@@ -95,8 +95,10 @@ def _quantize_blockscaled_dual_kernel(
     col_stride,
     batch_shape,
     batch_strides,
-    BLOCK_SIZE: tl.constexpr,
+    BLOCK_ROWS: tl.constexpr,
+    BLOCK_COLS: tl.constexpr,
     QDATA_DTYPE: tl.constexpr,
+    DUAL: tl.constexpr,
 ):
     row_tiles = tl.full((), row_tiles, tl.int64)
     col_tiles = tl.full((), col_tiles, tl.int64)
@@ -104,28 +106,34 @@ def _quantize_blockscaled_dual_kernel(
     tile_col = tile % col_tiles
     tile_row = (tile // col_tiles) % row_tiles
     batch = tile // (row_tiles * col_tiles)
-    row = tile_row * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    col = tile_col * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    row = tile_row * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)
+    col = tile_col * BLOCK_COLS + tl.arange(0, BLOCK_COLS)
     offset = _batch_offset(batch, batch_shape, batch_strides)
 
     values = tl.load(
         Input + offset + row[:, None] * row_stride + col[None, :] * col_stride
     ).to(tl.float32)
     magnitude = _magnitude_bits(values)
-    rows = row_tiles * BLOCK_SIZE
-    cols = col_tiles * BLOCK_SIZE
+    rows = row_tiles * BLOCK_ROWS
+    cols = col_tiles * BLOCK_COLS
     out_row = batch * rows + row
     out_col = batch * cols + col
 
-    scale, reciprocal, nonfinite = _e8m0_scale(tl.max(magnitude, axis=1), QDATA_DTYPE)
-    qbytes = _quantize_qbytes(values, reciprocal[:, None], nonfinite[:, None], QDATA_DTYPE)
+    row_max = tl.max(magnitude, axis=1)
+    if DUAL:
+        scale, reciprocal, nonfinite = _e8m0_scale(row_max, QDATA_DTYPE)
+        qbytes = _quantize_qbytes(values, reciprocal[:, None], nonfinite[:, None], QDATA_DTYPE)
+    else:
+        scale, reciprocal, nonfinite = _e8m0_scale(tl.max(row_max, axis=0), QDATA_DTYPE)
+        qbytes = _quantize_qbytes(values, reciprocal, nonfinite, QDATA_DTYPE)
     tl.store(QData + out_row[:, None] * cols + col[None, :], qbytes)
     tl.store(Scales + out_row * col_tiles + tile_col, scale)
 
-    scale, reciprocal, nonfinite = _e8m0_scale(tl.max(magnitude, axis=0), QDATA_DTYPE)
-    qbytes = _quantize_qbytes(values, reciprocal[None, :], nonfinite[None, :], QDATA_DTYPE)
-    tl.store(QDataReverse + out_col[None, :] * rows + row[:, None], qbytes)
-    tl.store(ScalesReverse + out_col * row_tiles + tile_row, scale)
+    if DUAL:
+        scale, reciprocal, nonfinite = _e8m0_scale(tl.max(magnitude, axis=0), QDATA_DTYPE)
+        qbytes = _quantize_qbytes(values, reciprocal[None, :], nonfinite[None, :], QDATA_DTYPE)
+        tl.store(QDataReverse + out_col[None, :] * rows + row[:, None], qbytes)
+        tl.store(ScalesReverse + out_col * row_tiles + tile_row, scale)
 
 
 def quantize_blockscaled(
@@ -152,29 +160,39 @@ def quantize_blockscaled(
         )
 
 
-def quantize_blockscaled_dual(
+def quantize_blockscaled_tiled(
     input: torch.Tensor,
     qdata: torch.Tensor,
     scales: torch.Tensor,
-    qdata_reverse: torch.Tensor,
-    scales_reverse: torch.Tensor,
-    block_size: int,
+    tile_shape: tuple[int, int],
+    *,
+    qdata_reverse: torch.Tensor | None = None,
+    scales_reverse: torch.Tensor | None = None,
 ) -> None:
+    from math import prod
+
     rows, cols = input.shape[-2:]
+    block_rows, block_cols = tile_shape
+    row_blocks = rows // block_rows
+    col_blocks = cols // block_cols
+    batch_shape = input.shape[:-2]
+    num_tiles = prod(batch_shape) * row_blocks * col_blocks
     with torch.get_device_module(input.device).device(input.device):
-        _quantize_blockscaled_dual_kernel[(input.numel() // (block_size * block_size),)](
+        _quantize_blockscaled_tiled_kernel[(num_tiles,)](
             ConstTensorWrapper(input),
             qdata.view(torch.uint8),
             scales.view(torch.uint8),
-            qdata_reverse.view(torch.uint8),
-            scales_reverse.view(torch.uint8),
-            rows // block_size,
-            cols // block_size,
+            qdata_reverse.view(torch.uint8) if qdata_reverse is not None else None,
+            scales_reverse.view(torch.uint8) if scales_reverse is not None else None,
+            row_blocks,
+            col_blocks,
             input.stride(-2),
             input.stride(-1),
-            input.shape[:-2],
+            batch_shape,
             input.stride()[:-2],
-            block_size,
+            block_rows,
+            block_cols,
             _QDATA_TYPES[qdata.dtype],
+            qdata_reverse is not None,
             enable_fp_fusion=False,
         )

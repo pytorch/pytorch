@@ -7381,7 +7381,7 @@ def quantize_tensor(
 
     On CUDA, this implementation requires an NVIDIA SM100 or newer GPU and the optional
     ``nvidia-cutlass-dsl`` and ``apache-tvm-ffi`` packages. On XPU, it requires
-    Triton with XPU support and only supports ``NO_SWIZZLE`` without square scaling.
+    Triton with XPU support and uses ``NO_SWIZZLE``.
 
     Args:
         input (Tensor): Tensor with at least two dimensions and dtype
@@ -7406,8 +7406,7 @@ def quantize_tensor(
           modify the size of the local region corresponding to a single scale
           value to be a square (for example, modify ``1x32`` to be ``32x32``).
           Note that the output scale size is still controlled by ``scaling_type``
-          and ``swizzle_type``. If this flag is ``True``, currently only
-          ``SwizzleType.SWIZZLE_32_4_4`` is supported. Default: ``False``.
+          and ``swizzle_type``. Default: ``False``.
 
     Returns:
         tuple[Tensor, Tensor]: Quantized data in the logical input shape and

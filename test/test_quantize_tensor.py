@@ -369,6 +369,53 @@ class TestMXFP8ReferenceNumerics(TestCase):
         elif not TEST_CUTEDSL or not PLATFORM_SUPPORTS_MXFP8_CAST:
             self.skipTest("requires NVIDIA MXFP8 cast with CuTeDSL")
 
+    @parametrize("dim", ((0, 1), (1, 0)))
+    def test_xpu_compact_square_scaling(self, dim, device):
+        if self.device_type != "xpu":
+            self.skipTest("compact square scaling is only supported on XPU")
+        self._require_mxfp8_cast(device)
+        x = torch.full((64, 96), 1.0, device=device)
+        x[0, 0] = 480
+        kwargs = {**_MXFP8_NO_SWIZZLE_KWARGS, "dim": dim}
+        square = {**kwargs, "scaling_type_use_square_block_size": True}
+        qdata, scales = F.quantize_tensor(x, **square)
+        _, plain_scales = F.quantize_tensor(x, **kwargs)
+        if dim == (0, 1):
+            self.assertEqual(scales.shape, (64, 3))
+            self.assertEqual(scales.stride(), (3, 1))
+            sample = (1, 0)
+        else:
+            self.assertEqual(scales.shape, (2, 96))
+            self.assertEqual(scales.stride(), (1, 2))
+            sample = (0, 1)
+        self.assertEqual(scales.view(torch.uint8)[sample].item(), 128)
+        self.assertEqual(plain_scales.view(torch.uint8)[sample].item(), 119)
+        expected = torch.full(scales.shape, 119, dtype=torch.uint8)
+        if dim == (0, 1):
+            expected[:32, 0] = 128
+        else:
+            expected[0, :32] = 128
+        self.assertEqual(scales.view(torch.uint8).cpu(), expected)
+        self.assertEqual(qdata.float()[1, 1].item(), 0.5)
+        self.assertEqual(qdata.float()[32, 32].item(), 256.0)
+        operand = qdata if dim == (0, 1) else qdata.t()
+        operand_scales = scales if dim == (0, 1) else scales.t()
+        recipe = F.ScalingType.BlockWise1x32
+        out = F.scaled_mm(
+            operand, operand.t(), operand_scales, recipe, operand_scales, recipe
+        )
+        decoded = operand.float() * operand_scales.float().repeat_interleave(32, dim=-1)
+        self.assertEqual(out, (decoded @ decoded.t()).to(out.dtype))
+        with FakeTensorMode() as mode:
+            fake = F.quantize_tensor(mode.from_tensor(x), **square)
+        for result, meta in zip((qdata, scales), fake, strict=True):
+            self.assertEqual(result.shape, meta.shape)
+            self.assertEqual(result.stride(), meta.stride())
+        with self.assertRaisesRegex(ValueError, "does not yet support 32x32"):
+            F.quantize_tensor_dual(x, **square)
+        with self.assertRaisesRegex(ValueError, "must be divisible by 32"):
+            F.quantize_tensor(x.narrow(dim[0], 0, 33), **square)
+
     def _default_swizzle(self):
         if self.device_type == "xpu":
             return SwizzleType.NO_SWIZZLE
@@ -1332,7 +1379,7 @@ class TestMXFP8ReferenceNumerics(TestCase):
 
     @parametrize("transposed,square", ((False, False), (True, False), (False, True)))
     def test_quantize_tensor_compile(self, transposed, square, device):
-        swizzle = SwizzleType.SWIZZLE_32_4_4 if square else self._default_swizzle()
+        swizzle = self._default_swizzle()
         self._require_mxfp8_cast(device, swizzle)
         data = torch.randn((160, 160), dtype=torch.bfloat16, device=device)
         api_input = data.t() if transposed else data

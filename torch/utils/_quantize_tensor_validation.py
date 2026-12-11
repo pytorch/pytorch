@@ -53,12 +53,26 @@ def _validate_mxfp8_inputs(
 
     if quant_format != _TensorQuantFormat.MXFP8:
         raise AssertionError(f"Unsupported {quant_format=}")
+    torch._check_value(
+        input.layout == torch.strided,
+        lambda: "quantize_tensor requires a strided input",
+    )
     axes = normalize_quantize_dim(dim, input.ndim)
     swizzled = swizzle_type == SwizzleType.SWIZZLE_32_4_4.value
     if dual:
+        from torch._subclasses.fake_tensor import maybe_get_fake_device
+
+        device = maybe_get_fake_device(input) or input.device
+        xpu = device.type == "xpu"
         torch._check_value(
-            swizzled,
-            lambda: "dual mxfp8 quantization currently requires SWIZZLE_32_4_4",
+            swizzle_type == SwizzleType.NO_SWIZZLE.value
+            if xpu
+            else swizzled,
+            lambda: (
+                "dual mxfp8 quantization on XPU requires NO_SWIZZLE"
+                if xpu
+                else "dual mxfp8 quantization currently requires SWIZZLE_32_4_4"
+            ),
         )
         torch._check_value(
             not square,
@@ -98,5 +112,10 @@ def _quantize_tensor_dual_validate_inputs(
     scaling_type_use_square_block_size: bool,
 ) -> tuple[int, int]:
     return _validate_mxfp8_inputs(
-        quant_format, input, dim, swizzle_type, scaling_type_use_square_block_size, True
+        quant_format,
+        input,
+        dim,
+        swizzle_type,
+        scaling_type_use_square_block_size,
+        True,
     )

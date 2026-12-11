@@ -1,6 +1,8 @@
 import torch
 from torch.utils._quantize_tensor_validation import (
     _get_quant_format,
+    _quantize_tensor_dual_validate_inputs,
+    _quantize_tensor_validate_inputs,
     _TensorQuantFormat,
 )
 
@@ -13,12 +15,15 @@ from .blockscaled_triton.blockscaled_triton_impl import (
 
 def _validate_blockscaled_xpu(
     input: torch.Tensor,
+    dim: list[int],
     scaling_type: int,
     qdata_dtype: torch.dtype,
     scaling_algorithm: int,
     swizzle_type: int,
     scaling_type_use_square_block_size: bool,
-) -> int:
+    *,
+    dual: bool = False,
+) -> tuple[tuple[int, int], tuple[int, int]]:
     from torch.nn.functional import SwizzleType
 
     quant_format = _get_quant_format(qdata_dtype, scaling_algorithm, scaling_type)
@@ -29,18 +34,19 @@ def _validate_blockscaled_xpu(
         lambda: "quantize_tensor supports only fp16, bf16, and fp32 input",
     )
     torch._check_value(
-        input.layout == torch.strided,
-        lambda: "quantize_tensor on XPU requires a strided input",
-    )
-    torch._check_value(
         swizzle_type == SwizzleType.NO_SWIZZLE.value,
         lambda: "quantize_tensor on XPU requires NO_SWIZZLE",
     )
-    torch._check_value(
-        not scaling_type_use_square_block_size,
-        lambda: "quantize_tensor on XPU does not support square scaling",
-    )
-    return 32
+    square = scaling_type_use_square_block_size
+    if dual:
+        axes = _quantize_tensor_dual_validate_inputs(
+            quant_format, input, dim, swizzle_type, square
+        )
+    else:
+        axes = _quantize_tensor_validate_inputs(
+            quant_format, input, dim, swizzle_type, square
+        )
+    return axes, (32, 32) if square else (1, 32)
 
 
 def _quantize_tensor_xpu_impl(
@@ -52,15 +58,16 @@ def _quantize_tensor_xpu_impl(
     swizzle_type: int,
     scaling_type_use_square_block_size: bool = False,
 ) -> list[torch.Tensor]:
-    block_size = _validate_blockscaled_xpu(
+    axes, block_shape = _validate_blockscaled_xpu(
         input,
+        dim,
         scaling_type,
         qdata_dtype,
         scaling_algorithm,
         swizzle_type,
         scaling_type_use_square_block_size,
     )
-    return _blockscaled_impl(input, dim, qdata_dtype, block_size)
+    return _blockscaled_impl(input, axes, qdata_dtype, block_shape)
 
 
 def _quantize_tensor_dual_xpu_impl(
@@ -72,15 +79,17 @@ def _quantize_tensor_dual_xpu_impl(
     swizzle_type: int,
     scaling_type_use_square_block_size: bool = False,
 ) -> list[torch.Tensor]:
-    block_size = _validate_blockscaled_xpu(
+    axes, block_shape = _validate_blockscaled_xpu(
         input,
+        dim,
         scaling_type,
         qdata_dtype,
         scaling_algorithm,
         swizzle_type,
         scaling_type_use_square_block_size,
+        dual=True,
     )
-    return _blockscaled_impl_dual(input, dim, qdata_dtype, block_size)
+    return _blockscaled_impl_dual(input, axes, qdata_dtype, block_shape)
 
 
 def register_to_dispatch() -> None:
