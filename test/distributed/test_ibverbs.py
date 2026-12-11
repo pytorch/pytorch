@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 import torch
@@ -18,6 +19,8 @@ from torch.cuda._utils import _HAS_CUDA_BINDINGS as HAS_CUDA_BINDINGS
 from torch.distributed import _ibverbs as ibverbs
 from torch.testing._internal.common_utils import (
     HardwareClassification,
+    instantiate_parametrized_tests,
+    parametrize,
     run_tests,
     TEST_WITH_ROCM,
     TestCase,
@@ -27,6 +30,7 @@ from torch.testing._internal.common_utils import (
 PORT = 1
 SYSFS = "/sys/class/infiniband"
 # Settings of the fabric under test. The defaults work in loopback.
+TRAFFIC_CLASS = int(os.environ.get("TORCH_IBVERBS_TEST_TC", "0"))
 GID_INDEX = os.environ.get("TORCH_IBVERBS_TEST_GID_INDEX")
 
 
@@ -82,9 +86,22 @@ def _gid_index(ctx: "ibverbs.Context") -> int:
     return best
 
 
+def _poll(test: TestCase, cq: "ibverbs.CompletionQueue", count: int = 1):
+    completions = []
+    deadline = time.monotonic() + 10
+    while len(completions) < count:
+        completions += cq.poll(count - len(completions))
+        if time.monotonic() > deadline:
+            test.fail(f"waited 10 s for {count} completions, got {len(completions)}")
+    for wc in completions:
+        test.assertEqual(wc.status, ibverbs.WCStatus.SUCCESS, wc.status_str)
+    return completions
+
+
 class Endpoint:
     def __init__(self, name: str) -> None:
         self.ctx = ibverbs.open_device(name)
+        self.gid_index = _gid_index(self.ctx)
         self.pd = self.ctx.alloc_pd()
         self.send_cq = self.ctx.create_cq(64)
         self.recv_cq = self.ctx.create_cq(64)
@@ -104,6 +121,28 @@ class Endpoint:
     def close(self) -> None:
         for obj in (*self.mrs, self.qp, self.send_cq, self.recv_cq, self.pd, self.ctx):
             obj.close()
+
+
+def _connect(a: Endpoint, b: Endpoint) -> None:
+    for local, remote in ((a, b), (b, a)):
+        local.qp.to_init(PORT)
+        local.qp.to_rtr(
+            remote.qp.local_info(PORT, remote.gid_index),
+            local.gid_index,
+            traffic_class=TRAFFIC_CLASS,
+        )
+        local.qp.to_rts()
+
+
+def _endpoints(test: TestCase, pair: str) -> tuple[Endpoint, Endpoint]:
+    if pair == "two_nics" and len(DEVICES) < 2:
+        test.skipTest("needs two active RDMA devices")
+    names = (DEVICES[0], DEVICES[1] if pair == "two_nics" else DEVICES[0])
+    a, b = Endpoint(names[0]), Endpoint(names[1])
+    test.addCleanup(b.close)
+    test.addCleanup(a.close)
+    _connect(a, b)
+    return a, b
 
 
 class TestIbVerbsLoader(TestCase):
@@ -238,6 +277,84 @@ class TestIbVerbs(TestCase):
         self.assertGreater(attr.max_qp, 0)
         self.assertGreater(attr.max_qp_rd_atom, 0)
 
+    def test_qp_states(self):
+        a = Endpoint(DEVICES[0])
+        b = Endpoint(DEVICES[0])
+        self.addCleanup(b.close)
+        self.addCleanup(a.close)
+        self.assertEqual(a.qp.state, ibverbs.QPState.RESET)
+        a.qp.to_init(PORT)
+        self.assertEqual(a.qp.state, ibverbs.QPState.INIT)
+        a.qp.to_rtr(
+            b.qp.local_info(PORT, b.gid_index), a.gid_index, traffic_class=TRAFFIC_CLASS
+        )
+        self.assertEqual(a.qp.state, ibverbs.QPState.RTR)
+        a.qp.to_rts()
+        self.assertEqual(a.qp.state, ibverbs.QPState.RTS)
+
+    @parametrize("pair", ["one_nic", "two_nics"])
+    def test_write_and_read(self, pair):
+        a, b = _endpoints(self, pair)
+        src = torch.arange(4096, dtype=torch.int32)
+        dst = torch.zeros(4096, dtype=torch.int32)
+        back = torch.zeros(4096, dtype=torch.int32)
+        src_mr, dst_mr, back_mr = a.register(src), b.register(dst), a.register(back)
+        a.qp.post_write(
+            1, src.data_ptr(), src.nbytes, src_mr.lkey, dst.data_ptr(), dst_mr.rkey
+        )
+        self.assertEqual(_poll(self, a.send_cq)[0].wr_id, 1)
+        self.assertEqual(dst, src)
+        a.qp.post_read(
+            2, back.data_ptr(), back.nbytes, back_mr.lkey, dst.data_ptr(), dst_mr.rkey
+        )
+        self.assertEqual(_poll(self, a.send_cq)[0].opcode, ibverbs.WCOpcode.RDMA_READ)
+        self.assertEqual(back, src)
+
+    @parametrize("pair", ["one_nic", "two_nics"])
+    def test_write_with_imm(self, pair):
+        a, b = _endpoints(self, pair)
+        src = torch.full((1024,), 7, dtype=torch.int64)
+        dst = torch.zeros(1024, dtype=torch.int64)
+        src_mr, dst_mr = a.register(src), b.register(dst)
+        b.qp.post_recv(5)
+        a.qp.post_write(
+            6,
+            src.data_ptr(),
+            src.nbytes,
+            src_mr.lkey,
+            dst.data_ptr(),
+            dst_mr.rkey,
+            imm=0xABCD1234,
+        )
+        _poll(self, a.send_cq)
+        (wc,) = _poll(self, b.recv_cq)
+        self.assertEqual(wc.wr_id, 5)
+        self.assertEqual(wc.opcode, ibverbs.WCOpcode.RECV_RDMA_WITH_IMM)
+        self.assertEqual(wc.imm_data, 0xABCD1234)
+        self.assertEqual(wc.byte_len, src.nbytes)
+        self.assertEqual(dst, src)
+        # A zero-length write with immediate carries only the signal.
+        b.qp.post_recv(7)
+        a.qp.post_write(8, 0, 0, 0, dst.data_ptr(), dst_mr.rkey, imm=1)
+        _poll(self, a.send_cq)
+        self.assertEqual(_poll(self, b.recv_cq)[0].imm_data, 1)
+
+    @parametrize("pair", ["one_nic", "two_nics"])
+    def test_fetch_add(self, pair):
+        a, b = _endpoints(self, pair)
+        counter = torch.tensor([5], dtype=torch.int64)
+        old = torch.zeros(1, dtype=torch.int64)
+        counter_mr, old_mr = b.register(counter), a.register(old)
+        for i, expected in enumerate((5, 12, 19)):
+            a.qp.post_fetch_add(
+                i, old.data_ptr(), old_mr.lkey, counter.data_ptr(), counter_mr.rkey, 7
+            )
+            self.assertEqual(
+                _poll(self, a.send_cq)[0].opcode, ibverbs.WCOpcode.FETCH_ADD
+            )
+            self.assertEqual(old.item(), expected)
+        self.assertEqual(counter.item(), 26)
+
     def test_close_order(self):
         ctx = ibverbs.open_device(DEVICES[0])
         pd = ctx.alloc_pd()
@@ -275,7 +392,8 @@ class TestIbVerbs(TestCase):
         cq = ctx.create_cq(16)
         qp = pd.create_qp(cq, cq)
         del ctx, pd, cq
-        self.assertGreater(qp.qp_num, 0)
+        qp.to_init(PORT)
+        self.assertEqual(qp.state, ibverbs.QPState.INIT)
         del qp
 
     def test_bad_arguments(self):
@@ -320,6 +438,15 @@ class TestIbVerbs(TestCase):
                 pd.create_qp(other_cq, other_cq)
         qp = pd.create_qp(cq, cq)
         self.addCleanup(qp.close)
+        with self.assertRaisesRegex(ValueError, "8-byte aligned"):
+            qp.post_fetch_add(0, 0, 0, 4, 0, 1)
+        qp.to_init(PORT)
+        remote = qp.local_info(PORT, _gid_index(ctx))
+        with self.assertRaises(ibverbs.IbVerbsError) as e:
+            qp.to_rtr(remote, sgid_index=250)
+        self.assertIn(e.exception.errno, (errno.EINVAL, errno.ENODATA))
+        self.assertIn("ibv_modify_qp (RTR) failed", str(e.exception))
+        self.assertIn("GID index", str(e.exception))
 
 
 @unittest.skipIf(not DEVICES, "needs an active RDMA device")
@@ -329,11 +456,12 @@ class TestIbVerbs(TestCase):
 class TestIbVerbsCudaMemory(TestCase):
     hw_classification = HardwareClassification.CUDA
 
-    def test_dmabuf_cuda_memory(self):
+    @parametrize("pair", ["one_nic", "two_nics"])
+    def test_dmabuf_cuda_memory(self, pair):
         if not ibverbs.has_dmabuf():
             self.skipTest("libibverbs has no ibv_reg_dmabuf_mr")
         # DMA-BUF export needs memory from cuMemCreate with RDMA support.
-        # Register allocator cleanups before Endpoint so MRs close before
+        # Register allocator cleanups before _endpoints so MRs close before
         # empty_cache() frees the backing expandable segment.
         orig_alloc_conf = torch._C._accelerator_getAllocatorSettings()
         if "expandable_segments:True" not in orig_alloc_conf:
@@ -349,13 +477,30 @@ class TestIbVerbsCudaMemory(TestCase):
                 torch._C._accelerator_setAllocatorSettings,
                 orig_alloc_conf or "expandable_segments:False",
             )
-        ep = Endpoint(DEVICES[0])
-        self.addCleanup(ep.close)
+        a, b = _endpoints(self, pair)
+        src = torch.arange(1 << 16, dtype=torch.float32)
         gpu = torch.zeros(1 << 16, dtype=torch.float32, device="cuda")
+        back = torch.zeros(1 << 16, dtype=torch.float32)
         torch.cuda.synchronize()
-        gpu_mr = ep.register(gpu)
+        src_mr, gpu_mr, back_mr = a.register(src), b.register(gpu), a.register(back)
         self.assertEqual(gpu_mr.iova, gpu.data_ptr())
         self.assertEqual(gpu_mr.length, gpu.nbytes)
+        a.qp.post_write(
+            1, src.data_ptr(), src.nbytes, src_mr.lkey, gpu.data_ptr(), gpu_mr.rkey
+        )
+        _poll(self, a.send_cq)
+        self.assertEqual(gpu.cpu(), src)
+        gpu.mul_(2)
+        torch.cuda.synchronize()
+        a.qp.post_read(
+            2, back.data_ptr(), back.nbytes, back_mr.lkey, gpu.data_ptr(), gpu_mr.rkey
+        )
+        _poll(self, a.send_cq)
+        self.assertEqual(back, src * 2)
+
+
+instantiate_parametrized_tests(TestIbVerbs)
+instantiate_parametrized_tests(TestIbVerbsCudaMemory)
 
 
 if __name__ == "__main__":
