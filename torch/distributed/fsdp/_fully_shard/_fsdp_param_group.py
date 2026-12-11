@@ -1100,6 +1100,7 @@ class FSDPParamGroup:
             and self._all_reduce_state.event is not None
         ):
             self.device_handle.current_stream().wait_event(self._all_reduce_state.event)
+        self._all_reduce_state = None
 
     def _guard_grad_frees(
         self, fsdp_params: list[FSDPParam], post_reduce_stream: torch.Stream
@@ -1140,7 +1141,6 @@ class FSDPParamGroup:
 
         for storage in storages:
             weakref.finalize(storage, wait_for_freeing_stream).atexit = False
-        self._all_reduce_state = None
 
     def _backward_prefetch(self) -> None:
         if self._training_state != TrainingState.PRE_BACKWARD:
