@@ -60,7 +60,7 @@ class TestShardingSpec(TestCase):
         self.assertEqual(0, get_chunked_dim_size(5, 2, 3))
 
     def test_get_chunk_sharding_params(self):
-        ranks = [f"rank:{i}/cpu:{i}" for i in range(4)]
+        ranks = [f"rank:{i}/cpu" for i in range(4)]
         spec = ChunkShardingSpec(
             dim=0,
             placements=ranks,
@@ -86,12 +86,12 @@ class TestShardingSpec(TestCase):
             ShardMetadata(
                 shard_offsets=[0, 0],
                 shard_sizes=[5, 5],
-                placement="cpu:0",
+                placement="cpu",
             ),
             ShardMetadata(
                 shard_offsets=[5, 0],
                 shard_sizes=[10, 5],
-                placement="cpu:1",
+                placement="cpu",
             ),
         ]
         spec = _infer_sharding_spec_from_shards_metadata(shards_metadata)
@@ -102,12 +102,12 @@ class TestShardingSpec(TestCase):
             ShardMetadata(
                 shard_offsets=[0],
                 shard_sizes=[16],
-                placement="cpu:0",
+                placement="cpu",
             ),
             ShardMetadata(
                 shard_offsets=[16],
                 shard_sizes=[9],
-                placement="cpu:1",
+                placement="cpu",
             ),
         ]
         spec = _infer_sharding_spec_from_shards_metadata(shards_metadata)
@@ -118,22 +118,22 @@ class TestShardingSpec(TestCase):
             ShardMetadata(
                 shard_offsets=[0, 0],
                 shard_sizes=[5, 5],
-                placement="rank:0/cpu:0",
+                placement="rank:0/cpu",
             ),
             ShardMetadata(
                 shard_offsets=[5, 0],
                 shard_sizes=[5, 5],
-                placement="rank:1/cpu:1",
+                placement="rank:1/cpu",
             ),
             ShardMetadata(
                 shard_offsets=[0, 5],
                 shard_sizes=[5, 5],
-                placement="rank:2/cpu:2",
+                placement="rank:2/cpu",
             ),
             ShardMetadata(
                 shard_offsets=[5, 5],
                 shard_sizes=[5, 5],
-                placement="rank:3/cpu:3",
+                placement="rank:3/cpu",
             ),
         ]
         spec = _infer_sharding_spec_from_shards_metadata(shards_metadata)
@@ -180,12 +180,12 @@ class TestShardingSpec(TestCase):
             ShardMetadata(
                 shard_offsets=[0, 0],
                 shard_sizes=[5, 5],
-                placement="cpu:0",
+                placement="cpu",
             ),
             ShardMetadata(
                 shard_offsets=[5, 0],
                 shard_sizes=[5, 5],
-                placement="cpu:1",
+                placement="cpu",
             ),
         ]
         validate_non_overlapping_shards_metadata(shards)
@@ -194,12 +194,12 @@ class TestShardingSpec(TestCase):
             ShardMetadata(
                 shard_offsets=[0, 0],
                 shard_sizes=[5, 5],
-                placement="cpu:0",
+                placement="cpu",
             ),
             ShardMetadata(
                 shard_offsets=[4, 0],
                 shard_sizes=[5, 5],
-                placement="cpu:1",
+                placement="cpu",
             ),
         ]
         with self.assertRaisesRegex(ValueError, "overlap"):
@@ -209,12 +209,12 @@ class TestShardingSpec(TestCase):
             ShardMetadata(
                 shard_offsets=[0, 0],
                 shard_sizes=[5, 5],
-                placement="cpu:0",
+                placement="cpu",
             ),
             ShardMetadata(
                 shard_offsets=[0, 4],
                 shard_sizes=[5, 5],
-                placement="cpu:1",
+                placement="cpu",
             ),
         ]
         with self.assertRaisesRegex(ValueError, "overlap"):
@@ -224,12 +224,12 @@ class TestShardingSpec(TestCase):
             ShardMetadata(
                 shard_offsets=[5, 0, 5],
                 shard_sizes=[5, 5, 5],
-                placement="cpu:0",
+                placement="cpu",
             ),
             ShardMetadata(
                 shard_offsets=[5, 5, 5],
                 shard_sizes=[5, 5, 5],
-                placement="cpu:1",
+                placement="cpu",
             ),
         ]
         validate_non_overlapping_shards_metadata(shards)
@@ -238,12 +238,12 @@ class TestShardingSpec(TestCase):
             ShardMetadata(
                 shard_offsets=[5, 0, 5],
                 shard_sizes=[5, 5, 5],
-                placement="cpu:0",
+                placement="cpu",
             ),
             ShardMetadata(
                 shard_offsets=[5, 4, 5],
                 shard_sizes=[5, 5, 5],
-                placement="cpu:1",
+                placement="cpu",
             ),
         ]
         with self.assertRaisesRegex(ValueError, "overlap"):
@@ -253,12 +253,12 @@ class TestShardingSpec(TestCase):
             ShardMetadata(
                 shard_offsets=[5, 0, 5],
                 shard_sizes=[5, 5, 5],
-                placement="cpu:0",
+                placement="cpu",
             ),
             ShardMetadata(
                 shard_offsets=[5, 4, 9],
                 shard_sizes=[5, 5, 5],
-                placement="cpu:1",
+                placement="cpu",
             ),
         ]
         with self.assertRaisesRegex(ValueError, "overlap"):
@@ -268,22 +268,22 @@ class TestShardingSpec(TestCase):
             ShardMetadata(
                 shard_offsets=[0, 0],
                 shard_sizes=[5, 5],
-                placement="cpu:0",
+                placement="cpu",
             ),
             ShardMetadata(
                 shard_offsets=[0, 5],
                 shard_sizes=[5, 5],
-                placement="cpu:1",
+                placement="cpu",
             ),
             ShardMetadata(
                 shard_offsets=[5, 0],
                 shard_sizes=[5, 5],
-                placement="cpu:1",
+                placement="cpu",
             ),
             ShardMetadata(
                 shard_offsets=[5, 5],
                 shard_sizes=[5, 5],
-                placement="cpu:3",
+                placement="cpu",
             ),
         ]
         validate_non_overlapping_shards_metadata(shards)
@@ -292,12 +292,12 @@ class TestShardingSpec(TestCase):
             ShardMetadata(
                 shard_offsets=[0, 0],
                 shard_sizes=[5, 5],
-                placement="cpu:0",
+                placement="cpu",
             ),
             ShardMetadata(
                 shard_offsets=[5, 5],
                 shard_sizes=[5, 5],
-                placement="cpu:1",
+                placement="cpu",
             ),
         ]
         validate_non_overlapping_shards_metadata(shards)
@@ -306,22 +306,22 @@ class TestShardingSpec(TestCase):
             ShardMetadata(
                 shard_offsets=[0, 0, 0],
                 shard_sizes=[5, 5, 5],
-                placement="cpu:0",
+                placement="cpu",
             ),
             ShardMetadata(
                 shard_offsets=[5, 0, 0],
                 shard_sizes=[5, 5, 5],
-                placement="cpu:1",
+                placement="cpu",
             ),
             ShardMetadata(
                 shard_offsets=[10, 0, 0],
                 shard_sizes=[5, 5, 5],
-                placement="cpu:2",
+                placement="cpu",
             ),
             ShardMetadata(
                 shard_offsets=[10, 3, 0],
                 shard_sizes=[5, 5, 5],
-                placement="cpu:3",
+                placement="cpu",
             ),
         ]
         with self.assertRaisesRegex(ValueError, "overlap"):
@@ -336,12 +336,12 @@ class TestShardingSpec(TestCase):
                 ShardMetadata(
                     shard_offsets=[0, 0],
                     shard_sizes=[5, 5],
-                    placement="cpu:0",
+                    placement="cpu",
                 ),
                 ShardMetadata(
                     shard_offsets=[5, 0],
                     shard_sizes=[5, 5],
-                    placement="cpu:1",
+                    placement="cpu",
                 ),
             ]
         )
@@ -354,22 +354,22 @@ class TestShardingSpec(TestCase):
                 ShardMetadata(
                     shard_offsets=[0, 0],
                     shard_sizes=[3, 3],
-                    placement="cpu:0",
+                    placement="cpu",
                 ),
                 ShardMetadata(
                     shard_offsets=[0, 3],
                     shard_sizes=[3, 3],
-                    placement="cpu:1",
+                    placement="cpu",
                 ),
                 ShardMetadata(
                     shard_offsets=[3, 0],
                     shard_sizes=[3, 3],
-                    placement="cpu:2",
+                    placement="cpu",
                 ),
                 ShardMetadata(
                     shard_offsets=[3, 3],
                     shard_sizes=[3, 3],
-                    placement="cpu:3",
+                    placement="cpu",
                 ),
             ]
         )
@@ -381,22 +381,22 @@ class TestShardingSpec(TestCase):
                 ShardMetadata(
                     shard_offsets=[0, 0],
                     shard_sizes=[2, 4],
-                    placement="cpu:0",
+                    placement="cpu",
                 ),
                 ShardMetadata(
                     shard_offsets=[0, 4],
                     shard_sizes=[4, 2],
-                    placement="cpu:1",
+                    placement="cpu",
                 ),
                 ShardMetadata(
                     shard_offsets=[2, 0],
                     shard_sizes=[4, 4],
-                    placement="cpu:2",
+                    placement="cpu",
                 ),
                 ShardMetadata(
                     shard_offsets=[4, 4],
                     shard_sizes=[2, 2],
-                    placement="cpu:3",
+                    placement="cpu",
                 ),
             ]
         )
@@ -407,13 +407,13 @@ class TestShardingSpec(TestCase):
             ShardMetadata(shard_offsets=[0], shard_sizes=[1], placement="cuda:foo")
 
         with self.assertRaisesRegex(ValueError, "same number of elements"):
-            ShardMetadata(shard_offsets=[0, 0], shard_sizes=[1], placement="cpu:0")
+            ShardMetadata(shard_offsets=[0, 0], shard_sizes=[1], placement="cpu")
 
         with self.assertRaisesRegex(ValueError, "shard_offsets should be >=0"):
-            ShardMetadata(shard_offsets=[-1, 0], shard_sizes=[1, 1], placement="cpu:0")
+            ShardMetadata(shard_offsets=[-1, 0], shard_sizes=[1, 1], placement="cpu")
 
         with self.assertRaisesRegex(ValueError, "shard_sizes should be >= 0"):
-            ShardMetadata(shard_offsets=[0, 0], shard_sizes=[-1, 1], placement="cpu:0")
+            ShardMetadata(shard_offsets=[0, 0], shard_sizes=[-1, 1], placement="cpu")
 
         with self.assertRaisesRegex(ValueError, "Empty shard list provided"):
             EnumerableShardingSpec([])
@@ -449,12 +449,12 @@ class TestShardingSpec(TestCase):
                 ShardMetadata(
                     shard_offsets=[0, 0],
                     shard_sizes=[5, 5],
-                    placement="cpu:0",
+                    placement="cpu",
                 ),
                 ShardMetadata(
                     shard_offsets=[5, 0],
                     shard_sizes=[5, 5],
-                    placement="cpu:1",
+                    placement="cpu",
                 ),
             ]
         )
@@ -467,12 +467,12 @@ class TestShardingSpec(TestCase):
                 ShardMetadata(
                     shard_offsets=[0, 0],
                     shard_sizes=[5, 5],
-                    placement="cpu:0",
+                    placement="cpu",
                 ),
                 ShardMetadata(
                     shard_offsets=[5, 0],
                     shard_sizes=[5, 5],
-                    placement="cpu:1",
+                    placement="cpu",
                 ),
             ]
         )
@@ -485,12 +485,12 @@ class TestShardingSpec(TestCase):
                 ShardMetadata(
                     shard_offsets=[0, 0],
                     shard_sizes=[5, 5],
-                    placement="cpu:0",
+                    placement="cpu",
                 ),
                 ShardMetadata(
                     shard_offsets=[5, 5],
                     shard_sizes=[5, 5],
-                    placement="cpu:1",
+                    placement="cpu",
                 ),
             ]
         )
