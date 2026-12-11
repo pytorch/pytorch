@@ -576,6 +576,7 @@ class TestFullyShardMemory(FSDPTestContinuous):
         sleep_cycles = int(100 * get_cycles_per_ms())
         # (data_ptr, nbytes) of the storages that the hooks free
         freed_storages: list[tuple[int, int]] = []
+        checked_storages: list[int] = []
         reusable_storages: list[int] = []
         kept: list[torch.Tensor] = []
 
@@ -592,6 +593,7 @@ class TestFullyShardMemory(FSDPTestContinuous):
                 current_stream = torch.cuda.current_stream().cuda_stream
                 segments = torch.cuda.memory_snapshot()
                 for ptr, nbytes in freed_storages:
+                    checked_storages.append(ptr)
                     for segment in segments:
                         offset = ptr - segment["address"]
                         if not 0 <= offset < segment["total_size"]:
@@ -704,7 +706,10 @@ class TestFullyShardMemory(FSDPTestContinuous):
             return tensors
 
         expected = run(reduce_buffers_in_current_stream=False)
+        checked_storages.clear()
         actual = run(reduce_buffers_in_current_stream=True)
+        # The option-on run must have checked some freed gradient blocks
+        self.assertGreater(len(checked_storages), 0)
         self.assertEqual(reusable_storages, [])
         self.assertEqual(actual.keys(), expected.keys())
         for name, tensor in expected.items():
@@ -768,7 +773,7 @@ class TestFullyShardMemory(FSDPTestContinuous):
             overwrites.append(torch.full((nbytes // 4,), 777.0, device=device_type))
         torch.cuda.synchronize()
         for tensor in overwrites:
-            self.assertTrue(torch.all(tensor == 777.0))
+            self.assertEqual(tensor, torch.full_like(tensor, 777.0))
 
     # This test is CUDA-specific because it relies on torch.cuda._sleep.
     @skip_if_lt_x_gpu(2)
@@ -890,7 +895,8 @@ class TestFullyShardMemory(FSDPTestContinuous):
             expected = run(reduce_buffers_in_current_stream=False)
             actual = run(reduce_buffers_in_current_stream=True)
         torch.cuda.synchronize()
-        self.assertTrue(all(torch.all(fill == 777.0) for fill in fills))
+        for fill in fills:
+            self.assertEqual(fill, torch.full_like(fill, 777.0))
         for name, tensor in expected.items():
             self.assertEqual(actual[name], tensor, msg=f"{name} differs")
 

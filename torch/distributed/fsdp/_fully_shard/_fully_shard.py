@@ -1235,11 +1235,12 @@ class FSDPModule:
         the dtype cast and padding copies, and the sharded gradients that FSDP
         creates can reuse memory that the current stream freed, e.g.
         activations. FSDP holds these buffers until the current stream waits
-        for the reduction to finish. Without an all-reduce, a buffer that does
-        not become a gradient, e.g. a cast copy that is accumulated into an
-        existing gradient, stays alive as long as FSDP retains the
-        reduce-scatter input (see :meth:`set_reduce_scatter_max_input_buffers`),
-        by default until the next FSDP module's reduction. This can raise peak
+        for the reduction to finish. Without an all-reduce or an all-reduce
+        hook, a buffer that does not become a gradient, e.g. a cast copy that
+        is accumulated into an existing gradient, stays alive as long as FSDP
+        retains the reduce-scatter input (see
+        :meth:`set_reduce_scatter_max_input_buffers`), by default until the next
+        FSDP module's reduction. This can raise peak
         active memory by one module's reduce buffers per retained input. After
         a non-last microbatch backward, the buffers of the last reductions stay
         alive through the next forward.
@@ -1257,7 +1258,9 @@ class FSDPModule:
         another stream, make the current stream wait on that stream before
         dropping them. Before FSDP waits for the reduction, only
         post-accumulate-grad hooks of the root module's parameters may free
-        them.
+        them. With several FSDP roots, e.g. one per pipeline stage, a hook on
+        another root must not free them before this root waits for its
+        reduction.
 
         This helps when the sharded gradients are created after the activation
         peak, e.g. in eager mode with gradient accumulation and deferred

@@ -838,8 +838,9 @@ def foreach_reduce(
     # freed, e.g. activations, when a state holds them until the current stream
     # waits on the post-reduce event:
     # - Without an all-reduce or an all-reduce hook, the ReduceScatterState
-    #   holds them all. It is released at the next group's post_backward or
-    #   when FSDP waits for the reduction.
+    #   holds them all. It is released at a later group's post_backward that
+    #   finds set_reduce_scatter_max_input_buffers states retained (by default
+    #   the next one), or when FSDP waits for the reduction.
     # - With an all-reduce or an all-reduce hook, and no partial reduce, the
     #   AllReduceState holds the reduce output, as on the comm streams. It also
     #   holds the copies when they become the gradients (all grads None),
