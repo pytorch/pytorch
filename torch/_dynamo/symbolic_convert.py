@@ -40,7 +40,6 @@ import operator
 import re
 import sys
 import threading
-import time
 import traceback
 import types
 import unittest
@@ -50,7 +49,7 @@ from typing import Any, cast, NoReturn, TYPE_CHECKING, TypeAlias, TypeVar
 
 import torch
 import torch._logging
-from torch._dynamo.dynamo_profiler import DynamoProfilerState, FunctionTraceTiming
+from torch._dynamo.dynamo_profiler import profile_inline_call
 from torch._dynamo.exc import (
     FakeTensorObservedException,
     get_dynamo_observed_exception,
@@ -74,6 +73,7 @@ from . import (
 )
 from ._exception_stack import ExceptionStack, pygen_fetch_stopiteration_value, Segment
 from ._source_range_format import get_instruction_source_311
+from ._tensor_computation_trace import format_tensor_computation_trace
 from .bytecode_analysis import (
     get_indexof,
     JUMP_OPNAMES,
@@ -522,7 +522,8 @@ class BlockStackEntry:
     with_context: ContextWrappingVariable | GenericContextWrappingVariable | None = None
 
     def can_restore(self) -> bool:
-        return self.with_context is not None
+        ctx = self.with_context
+        return ctx is not None and ctx.supports_graph_breaks()
 
     def resume_fn(self) -> ReenterWith:
         if self.stack_index is None:
@@ -678,92 +679,6 @@ explain = False
 #   2. log_graph_break should be called as soon as Unsupported is caught and we determined we want to partial compile.
 #      This always happens on the first compilation, NOT the restart handling this graph
 #   3. Any compile_subgraph call should be preceded immediately by a log in the form of "... triggered compile".
-
-
-def get_node_source_info(n: torch.fx.Node) -> str:
-    """Extract the innermost user source location from an FX node's stack trace."""
-    st = n.meta.get("stack_trace", "") or getattr(n, "stack_trace", "")
-    if not st:
-        return ""
-    trace_lines = st.strip().split("\n")
-    last_file_idx = -1
-    for i, line in enumerate(trace_lines):
-        if line.strip().startswith("File "):
-            last_file_idx = i
-    if last_file_idx < 0:
-        return ""
-    file_line = trace_lines[last_file_idx].strip()
-    code = ""
-    if last_file_idx + 1 < len(trace_lines):
-        code = trace_lines[last_file_idx + 1].strip()
-    return f"{file_line}" + (f", code: {code}" if code else "")
-
-
-def format_tensor_computation_trace(value: VariableTracker, max_lines: int = 20) -> str:
-    """Walk the FX graph backwards from a TensorVariable to show how it was
-    computed, with user source locations. Graph inputs (placeholders) are always
-    shown first, followed by operations in dataflow order ending at the branch
-    condition."""
-    if not isinstance(value, TensorVariable):
-        return ""
-    try:
-        node = value.proxy.node
-
-        # Collect operations and placeholders separately so placeholders (root
-        # cause) always appear first regardless of traversal order.
-        op_blocks: list[list[str]] = []
-        placeholder_blocks: list[list[str]] = []
-        visited: set[str] = set()
-
-        def fmt_arg(a: object) -> str:
-            return a.name if isinstance(a, torch.fx.Node) else repr(a)
-
-        def walk(n: torch.fx.Node) -> None:
-            if n.name in visited:
-                return
-            visited.add(n.name)
-            source = get_node_source_info(n)
-
-            if n.op == "placeholder":
-                block = []
-                if source:
-                    block.append(f"# {source}")
-                block.append(f"{n.name}: graph input ({n.target})")
-                placeholder_blocks.append(block)
-                return
-
-            if n.op == "call_function" and len(op_blocks) < max_lines:
-                target_name = getattr(n.target, "__name__", str(n.target))
-                args_str = ", ".join(fmt_arg(a) for a in n.args)
-                block = []
-                if source:
-                    block.append(f"# {source}")
-                block.append(f"{n.name} = {target_name}({args_str})")
-                op_blocks.append(block)
-
-                for a in n.args:
-                    if isinstance(a, torch.fx.Node):
-                        walk(a)
-
-        walk(node)
-
-        if not op_blocks and not placeholder_blocks:
-            return ""
-
-        # Placeholders first (root cause), then ops in dataflow order (reversed
-        # from the DFS collection order) ending at the branch condition.
-        all_lines: list[str] = []
-        for block in placeholder_blocks + list(reversed(op_blocks)):
-            all_lines.extend(block)
-            all_lines.append("")
-
-        return (
-            "\n\n  The branch condition involves a tensor computed as follows:\n"
-            + "\n".join(f"    {line}" for line in all_lines)
-        )
-    except Exception:
-        log.debug("format_tensor_computation_trace failed", exc_info=True)
-        return ""
 
 
 def generic_jump(
@@ -1709,6 +1624,16 @@ class InstructionTranslatorBase(
 
         if (
             not self.stack
+            # Entry RESUME does no user work; defer only to an unprotected immediate successor.
+            # A protected successor cannot checkpoint, so retain this frame's entry checkpoint.
+            and not (
+                inst.opname == "RESUME"
+                and inst.arg == 0
+                and not self.block_stack
+                and inst.exn_tab_entry is None
+                and self.instruction_pointer < len(self.instructions)
+                and self.next_instruction.exn_tab_entry is None
+            )
             and self.should_compile_partial_graph()
             and self.is_non_empty_graph()
         ):
@@ -5145,10 +5070,14 @@ class InstructionTranslatorBase(
         self.push(VariableTracker.build(self, self._common_constants[inst.arg]))
 
     def is_non_empty_graph(self) -> bool:
-        if self.output.count_calls() > 1:
-            # perf optimization only
-            self.is_non_empty_graph = lambda: True  # type: ignore[method-assign]
-            return True
+        calls = 0
+        for node in self.output.graph.nodes:
+            if "call" in node.op:
+                calls += 1
+                if calls > 1:
+                    # perf optimization only
+                    self.is_non_empty_graph = lambda: True  # type: ignore[method-assign]
+                    return True
         return False
 
     def format_frame_summary(
@@ -5902,68 +5831,6 @@ _binary_op_lookup = [
     )
     for opname, _ in dis._nb_ops  # type: ignore[attr-defined]
 ]
-
-
-@contextlib.contextmanager
-def profile_inline_call(
-    output: OutputGraph,
-    code: types.CodeType,
-    get_inline_depth: Callable[[], int],
-) -> Generator[None, None, None]:
-    """
-    Context manager for profiling inline calls.
-
-    Args:
-        output: The OutputGraph containing profiler_state
-        code: The code object being inlined (for timing metadata)
-        get_inline_depth: Callable that returns inline_depth (called after work completes)
-
-    Yields:
-        None (profiling happens around the with block)
-    """
-    if not config.dynamo_profiler:
-        yield
-        return
-
-    if output.profiler_state is None:
-        output.profiler_state = DynamoProfilerState()
-
-    caller_info = output.profiler_state.get_current_caller()
-    call_stack = output.profiler_state.get_call_stack()
-
-    output.profiler_state.push(
-        code.co_name, code.co_filename, code.co_firstlineno, time.time_ns()
-    )
-
-    trace_success = False
-    try:
-        yield
-        trace_success = True
-    finally:
-        stack_entry = output.profiler_state.pop()
-        trace_end_ns = time.time_ns()
-
-        if trace_success and stack_entry is not None:
-            inline_depth = get_inline_depth()
-            cumtime_ns = trace_end_ns - stack_entry.start_time_ns
-            tottime_ns = cumtime_ns - stack_entry.child_time_ns
-
-            timing = FunctionTraceTiming(
-                func_name=stack_entry.func_name,
-                filename=stack_entry.filename,
-                firstlineno=stack_entry.firstlineno,
-                cumtime_ns=cumtime_ns,
-                tottime_ns=tottime_ns,
-                bytecode_count=len(code.co_code),
-                inline_depth=inline_depth,
-                caller_func_name=caller_info[0] if caller_info else None,
-                caller_filename=caller_info[1] if caller_info else None,
-                caller_firstlineno=caller_info[2] if caller_info else None,
-                is_primitive_call=stack_entry.is_primitive_call,
-                call_stack=call_stack,
-            )
-            output.profiler_state.record_timing(timing)
-            output.profiler_state.add_child_time(cumtime_ns)
 
 
 class InliningInstructionTranslator(InstructionTranslatorBase):
