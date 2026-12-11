@@ -7381,7 +7381,7 @@ def quantize_tensor(
 
     On CUDA, this implementation requires an NVIDIA SM100 or newer GPU and the optional
     ``nvidia-cutlass-dsl`` and ``apache-tvm-ffi`` packages. On XPU, it requires
-    Triton with XPU support and uses ``NO_SWIZZLE``.
+    Triton with XPU support. The hardware support may expand in the future.
 
     Args:
         input (Tensor): Tensor with at least two dimensions and dtype
