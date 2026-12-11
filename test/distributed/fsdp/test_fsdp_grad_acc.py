@@ -82,6 +82,30 @@ class _GradAccConfigs:
         return "[" + ",".join(config.__repr__() for config in self.configs) + "]"
 
 
+class _UnusedParamChild(torch.nn.Module):
+    """Child module whose parameter is used on every microbatch."""
+
+    def __init__(self):
+        super().__init__()
+        self.w = torch.nn.Parameter(torch.zeros(8, dtype=torch.float64))
+
+    def forward(self, b):
+        return (self.w * b).sum()
+
+
+class _UnusedParamRoot(torch.nn.Module):
+    """Root module with a head parameter owned by the root FSDP instance."""
+
+    def __init__(self, wrap):
+        super().__init__()
+        self.head = torch.nn.Parameter(torch.zeros(8, dtype=torch.float64))
+        self.child = wrap(_UnusedParamChild())
+
+    def forward(self, a, b):
+        out = self.child(b)
+        return out + (self.head * a).sum() if a else out
+
+
 class TestGradAcc(FSDPTestContinuous):
     """Tests ``FullyShardedDataParallel``'s gradient accumulation via both its
     ``no_sync()`` context manager and without the context manager."""
@@ -311,6 +335,35 @@ class TestGradAcc(FSDPTestContinuous):
             configs=configs.configs,
             use_orig_params=use_orig_params,
         )
+
+    @skip_if_lt_x_gpu(2)
+    @parametrize("use_orig_params", [False, True])
+    def test_unused_root_param_grad_not_dropped(self, use_orig_params: bool):
+        """
+        Tests that the gradient accumulated by a root-owned parameter is
+        not dropped when a later microbatch does not use it (gh #207010).
+        """
+        device = torch.device(device_type)
+
+        def run_sequence(scales):
+            def wrap(m):
+                return FSDP(m, device_id=device, use_orig_params=use_orig_params)
+
+            model = wrap(_UnusedParamRoot(wrap))
+            for a in scales:
+                model(float(a), 10.0).backward()
+            grad = [
+                p.grad for n, p in model.named_parameters() if "child" not in n
+            ][0]
+            return None if grad is None else set(grad.tolist())
+
+        for scales, expected in [
+            ([1, 100], {101.0}),
+            ([1, 0], {1.0}),
+            ([0, 100], {100.0}),
+            ([1, 0, 100], {101.0}),
+        ]:
+            self.assertEqual(run_sequence(scales), expected)
 
 
 instantiate_device_type_tests(TestGradAcc, globals(), allow_xpu=True)
