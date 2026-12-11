@@ -1842,7 +1842,11 @@ class GuardBuilder(GuardBuilderBase):
             attr_source = AttrSource(guard.originating_source, attr_name)  # type: ignore[assignment]
         # Copy the stack info
         new_guard = Guard(
-            attr_source, guard_fn, stack=guard.stack, user_stack=guard.user_stack
+            attr_source,
+            guard_fn,
+            stack=guard.stack,
+            user_stack=guard.user_stack,
+            recompile_hint=guard.recompile_hint,
         )
         new_guard.create(self)
 

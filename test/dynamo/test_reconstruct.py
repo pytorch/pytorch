@@ -769,9 +769,12 @@ class ReconstructTest(torch._dynamo.test_case.TestCase):
 
                 tensor = torch.randn(16)
                 counter = torch._dynamo.testing.CompileCounter()
-                compiled = torch.compile(
-                    create_tma, backend=counter, fullgraph=fullgraph
-                )
+                reasons = []
+                compiled = torch._dynamo.optimize(
+                    counter,
+                    nopython=fullgraph,
+                    guard_fail_fn=lambda failure: reasons.append(failure.reason),
+                )(create_tma)
                 self.assertEqual(compiled(tensor)[1].padding, "zero")
                 self.assertEqual(counter.frame_count, 1)
                 factory = CodeDescriptor.from_tensor.__func__
@@ -788,6 +791,9 @@ class ReconstructTest(torch._dynamo.test_case.TestCase):
                         result, descriptor = compiled(tensor)
                         self.assertEqual(result, tensor + 1)
                         self.assertEqual(descriptor.padding, "zero")
+                        self.assertEqual(len(reasons), 1)
+                        self.assertIn(".__code__", reasons[0])
+                        self.assertIn("guarded the factory's code", reasons[0])
                 finally:
                     factory.__code__ = original_code
 
@@ -874,6 +880,12 @@ class ReconstructTest(torch._dynamo.test_case.TestCase):
                     self.assertIn(default_attr, reasons[0])
                     self.assertIn("with 'padding' equal to its default", reasons[0])
                     self.assertIn("reconstructed by calling from_tensor", reasons[0])
+                else:
+                    self.assertEqual(len(reasons), 1)
+                    self.assertIn("__defaults__", reasons[0])
+                    self.assertIn(
+                        "guarded the number of positional defaults", reasons[0]
+                    )
 
     @unittest.skipIf(not has_triton_package(), "requires Triton")
     @parametrize(
@@ -1218,9 +1230,12 @@ class ReconstructTest(torch._dynamo.test_case.TestCase):
                     return tensor + 1, FactoryA.from_tensor(tensor, [16])
 
                 counter = torch._dynamo.testing.CompileCounter()
-                compiled = torch.compile(
-                    create_from_class, backend=counter, fullgraph=True
-                )
+                reasons = []
+                compiled = torch._dynamo.optimize(
+                    counter,
+                    nopython=True,
+                    guard_fail_fn=lambda failure: reasons.append(failure.reason),
+                )(create_from_class)
 
                 self.assertIsInstance(compiled(x)[1], FactoryA)
                 self.assertEqual(counter.frame_count, 1)
@@ -1229,6 +1244,10 @@ class ReconstructTest(torch._dynamo.test_case.TestCase):
                     Unsupported, "TMA descriptor class is not importable"
                 ):
                     compiled(x)
+                self.assertEqual(len(reasons), 1)
+                self.assertIn(
+                    "reconstructs this TMA descriptor by importing", reasons[0]
+                )
 
     @unittest.skipIf(not has_triton_package(), "requires Triton")
     @parametrize("is_classmethod", [False, True])
@@ -1377,9 +1396,12 @@ class ReconstructTest(torch._dynamo.test_case.TestCase):
                     return tensor + 1, factory(tensor, [16])
 
                 counter = torch._dynamo.testing.CompileCounter()
-                compiled = torch.compile(
-                    create_tma, backend=counter, fullgraph=fullgraph
-                )
+                reasons = []
+                compiled = torch._dynamo.optimize(
+                    counter,
+                    nopython=fullgraph,
+                    guard_fail_fn=lambda failure: reasons.append(failure.reason),
+                )(create_tma)
                 x = torch.randn(16)
                 self.assertIs(type(compiled(x)[1]), FactoryA)
                 self.assertEqual(counter.frame_count, 1)
@@ -1406,6 +1428,11 @@ class ReconstructTest(torch._dynamo.test_case.TestCase):
                         result, descriptor = compiled(x)
                         self.assertEqual(result, x + 1)
                         self.assertIs(type(descriptor), FactoryA)
+                        self.assertEqual(len(reasons), 1)
+                        if replace_owner:
+                            self.assertIn("class that method is bound to", reasons[0])
+                        else:
+                            self.assertIn("guarded that factory's identity", reasons[0])
 
     @unittest.skipIf(not has_triton_package(), "requires Triton")
     def test_tma_stable_inherited_staticmethod_owner(self):

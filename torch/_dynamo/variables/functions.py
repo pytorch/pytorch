@@ -652,7 +652,15 @@ class UserFunctionVariable(BaseUserFunctionVariable):
 
     @classmethod
     def create_with_source(cls, value: Any, source: Any) -> "UserFunctionVariable":
-        install_guard(source.make_guard(GuardBuilder.CLOSURE_MATCH))
+        install_guard(
+            source.make_guard(GuardBuilder.CLOSURE_MATCH),
+            recompile_hint=(
+                f"Dynamo resolved {strip_local_scope(source.name)!r} as a Python "
+                "function and guarded its code while preparing to trace it. "
+                "Changing its __code__ can recompile even when tracing only "
+                "looked up the function and never called it."
+            ),
+        )
         return cls(value, source=source)
 
     def __init__(
@@ -2283,7 +2291,17 @@ def invoke_and_store_as_constant(
             return cast("TensorVariable", x).get_real_value()
         if isinstance(x, UserDefinedObjectVariable):
             if x.source is not None:
-                install_guard(x.make_guard(GuardBuilder.ID_MATCH))
+                call_name = getattr(fn, "__qualname__", name)
+                install_guard(
+                    x.make_guard(GuardBuilder.ID_MATCH),
+                    recompile_hint=(
+                        f"Dynamo evaluated {call_name!r} during tracing with the object "
+                        f"at {strip_local_scope(x.source.name)!r} and stored the "
+                        "result for compiled execution. It guards that object's "
+                        "identity because a different instance could produce a "
+                        "different result, even if the two objects compare equal."
+                    ),
+                )
             return x.value
         try:
             return x.as_python_constant()
@@ -2974,7 +2992,16 @@ class SkipFunctionVariable(VariableTracker):
             # These descriptors are not guaranteed to return the same object on
             # attribute lookup. They are unlikely to be changed, so we can skip
             # guarding them.
-            install_guard(source.make_guard(GuardBuilder.CLOSURE_MATCH))
+            detail = "code" if type(value) is types.FunctionType else "identity"
+            install_guard(
+                source.make_guard(GuardBuilder.CLOSURE_MATCH),
+                recompile_hint=(
+                    f"Dynamo treated {strip_local_scope(source.name)!r} as a "
+                    f"skipped callable and did not trace its body. It guarded its "
+                    f"{detail} so a different implementation cannot reuse that "
+                    "tracing decision."
+                ),
+            )
         return cls(value, source=source)
 
     def call_function(
@@ -4750,7 +4777,14 @@ def _get_tma_descriptor_import_path(
         tx.import_source(descriptor_module), descriptor_class
     )
     # The class may already be tracked under another source, so build can reuse it.
-    install_guard(descriptor_source.make_guard(GuardBuilder.ID_MATCH))
+    install_guard(
+        descriptor_source.make_guard(GuardBuilder.ID_MATCH),
+        recompile_hint=(
+            f"Dynamo reconstructs this TMA descriptor by importing {descriptor_path}. "
+            "It guarded the class at that path so compiled code cannot "
+            "reconstruct a different descriptor class if the name is rebound."
+        ),
+    )
     VariableTracker.build(tx, descriptor_type, descriptor_source).realize()
 
     reconstruction_factory = descriptor_type.from_tensor
@@ -4777,11 +4811,32 @@ def _get_tma_descriptor_import_path(
     factory_source = AttrSource(descriptor_source, "from_tensor")
     if isinstance(factory, types.MethodType):
         install_guard(
-            AttrSource(factory_source, "__self__").make_guard(GuardBuilder.ID_MATCH)
+            AttrSource(factory_source, "__self__").make_guard(GuardBuilder.ID_MATCH),
+            recompile_hint=(
+                f"Dynamo reconstructs {descriptor_path} through its bound "
+                "from_tensor method. It guarded the class that method is bound "
+                "to because rebinding the method to another class could change "
+                "the reconstructed descriptor."
+            ),
         )
         factory_source = AttrSource(factory_source, "__func__")
-    install_guard(factory_source.make_guard(GuardBuilder.FUNCTION_MATCH))
-    install_guard(factory_source.make_guard(GuardBuilder.CLOSURE_MATCH))
+    install_guard(
+        factory_source.make_guard(GuardBuilder.FUNCTION_MATCH),
+        recompile_hint=(
+            f"Dynamo reconstructs {descriptor_path} by calling from_tensor "
+            "with the tensor and block shape. It guarded that factory's identity "
+            "because replacing the method could change how the descriptor is built."
+        ),
+    )
+    install_guard(
+        factory_source.make_guard(GuardBuilder.CLOSURE_MATCH),
+        recompile_hint=(
+            f"Dynamo reconstructs {descriptor_path} by calling from_tensor "
+            "with the tensor and block shape. It guarded the factory's code "
+            "because changing its code in place can change the descriptor "
+            "without replacing the method object."
+        ),
+    )
     return descriptor_module, descriptor_class
 
 
@@ -4834,7 +4889,14 @@ class CreateTMADescriptorStableVariable(VariableTracker):
             install_guard(
                 AttrSource(factory_source, "__defaults__").make_guard(
                     GuardBuilder.SEQUENCE_LENGTH
-                )
+                ),
+                recompile_hint=(
+                    f"Dynamo reconstructs {descriptor_module}.{descriptor_class} "
+                    "by calling from_tensor with only the tensor and block shape. "
+                    "It guarded the number of positional defaults because that "
+                    "count determines which optional parameter receives each "
+                    "default, even if this call supplied those values explicitly."
+                ),
             )
         for name, default_index in supplied_options:
             if default_index is None:
