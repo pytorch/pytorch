@@ -15,6 +15,7 @@ import tempfile
 import time
 import unittest
 from datetime import timedelta
+from unittest import mock
 
 import torch
 import torch.distributed as dist
@@ -822,6 +823,83 @@ class AbstractFlightRecorderHookTest:
         self.assertIn("pg_config", dump)
         names = [e["profiling_name"] for e in dump["entries"]]
         self.assertIn(self._name("all_reduce"), names)
+        hook.remove()
+
+    def test_restart_dumps_to_its_own_file(self):
+        # A torchelastic restart must not overwrite the first attempt's dump.
+        pg = self._init_pg()
+        hook = self._fr_hook(pg)
+        dist.all_reduce(torch.ones(4, device=self.device))
+        if self.device_type == "cuda":
+            torch.cuda.synchronize()
+        with mock.patch.dict(os.environ, {"TORCHELASTIC_RESTART_COUNT": "2"}):
+            torch._C._distributed_c10d._dump_fr_trace_file(
+                self.rank, backend=self.backend_name
+            )
+        prefix = os.environ["TORCH_FR_DUMP_TEMP_FILE"]
+        restart_file = os.path.join(
+            os.path.dirname(prefix),
+            f"restart2.{os.path.basename(prefix)}{self.rank}",
+        )
+        with open(restart_file, "rb") as f:
+            self.assertIn("entries", pickle.load(f))
+        self.assertFalse(os.path.exists(self._dump_file_name()))
+        hook.remove()
+
+    def test_dump_replaces_the_file_whole(self):
+        pg = self._init_pg()
+        hook = self._fr_hook(pg)
+        t = torch.ones(4, device=self.device)
+        dist.all_reduce(t)
+        if self.device_type == "cuda":
+            torch.cuda.synchronize()
+        dump = torch._C._distributed_c10d._dump_fr_trace_file
+        dump(self.rank, backend=self.backend_name)
+        dist.broadcast(t, src=0)
+        if self.device_type == "cuda":
+            torch.cuda.synchronize()
+        dump(self.rank, backend=self.backend_name)
+        with open(self._dump_file_name(), "rb") as f:
+            names = [e["profiling_name"] for e in pickle.load(f)["entries"]]
+        self.assertIn(self._name("broadcast"), names)
+        dirname, basename = os.path.split(self._dump_file_name())
+        self.assertEqual(
+            [n for n in os.listdir(dirname) if n.startswith(f".{basename}.")], []
+        )
+        hook.remove()
+
+    def test_failed_dump_keeps_the_previous_one(self):
+        pg = self._init_pg()
+        hook = self._fr_hook(pg)
+        dist.all_reduce(torch.ones(4, device=self.device))
+        if self.device_type == "cuda":
+            torch.cuda.synchronize()
+        with open(self._dump_file_name(), "wb") as f:
+            f.write(b"previous")
+        dirname, basename = os.path.split(self._dump_file_name())
+        os.mkdir(os.path.join(dirname, f".{basename}.0.tmp"))
+        torch._C._distributed_c10d._dump_fr_trace_file(
+            self.rank, backend=self.backend_name
+        )
+        with open(self._dump_file_name(), "rb") as f:
+            self.assertEqual(f.read(), b"previous")
+        hook.remove()
+
+    def test_dump_through_a_symlink_keeps_it(self):
+        pg = self._init_pg()
+        hook = self._fr_hook(pg)
+        dist.all_reduce(torch.ones(4, device=self.device))
+        if self.device_type == "cuda":
+            torch.cuda.synchronize()
+        real = self._dump_file_name() + ".real"
+        open(real, "wb").close()
+        os.symlink(real, self._dump_file_name())
+        torch._C._distributed_c10d._dump_fr_trace_file(
+            self.rank, backend=self.backend_name
+        )
+        self.assertTrue(os.path.islink(self._dump_file_name()))
+        with open(real, "rb") as f:
+            self.assertIn("entries", pickle.load(f))
         hook.remove()
 
     def test_control_plane_dump_file(self):
