@@ -135,7 +135,15 @@ def _maybe_run_with_interpreter(fn):
         # Running graph with interpreter is needed for propagating the stack_trace
         def graph_with_interpreter(*args):
             with fx_traceback.preserve_node_meta():
-                return torch.fx.Interpreter(fn).run(*args)
+                interpreter = torch.fx.Interpreter(fn)
+                if getattr(fn, "_boxed_call", False):
+                    boxed_args = (
+                        args[0]
+                        if len(args) == 1 and isinstance(args[0], list)
+                        else list(args)
+                    )
+                    return interpreter.boxed_run(boxed_args)
+                return interpreter.run(*args)
 
         maybe_interpreted_fn = graph_with_interpreter
     return maybe_interpreted_fn
@@ -1419,16 +1427,20 @@ class SubgraphCallableWrapper:
     invoke_subgraph would bypass the dispatch cache entirely.
     """
 
-    def __init__(self, fn, subgraph):
+    def __init__(self, fn, subgraph, *, boxed_call=None):
         self.fn = fn
         self.subgraph = subgraph
-        self._boxed_call = getattr(subgraph, "_boxed_call", False)
+        self._boxed_call = (
+            getattr(subgraph, "_boxed_call", False)
+            if boxed_call is None
+            else boxed_call
+        )
 
     def __hash__(self):
         return id(self.subgraph)
 
     def __call__(self, *args, **kwargs):
-        return self.fn(*args, **kwargs)
+        return _maybe_run_with_interpreter(self.fn)(*args, **kwargs)
 
 
 class FunctionalizeCtxWrapper(SubgraphCallableWrapper):
@@ -1465,7 +1477,7 @@ class FunctionalizeCtxWrapper(SubgraphCallableWrapper):
             if self._boxed_call:
                 # Not all callers respect _boxed_call (e.g. reenter_make_fx).
                 functionalized = self.ctx.functionalize(
-                    append_mutated_inputs(self.subgraph)
+                    append_mutated_inputs(_maybe_run_with_interpreter(self.subgraph))
                 )
                 if len(args) == 1 and isinstance(args[0], list):
                     return functionalized(args[0])

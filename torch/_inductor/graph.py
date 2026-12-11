@@ -565,6 +565,7 @@ class GraphLowering(torch.fx.Interpreter):
         )
 
         self.current_node: torch.fx.Node = None  # type: ignore[assignment]
+        self.inherited_mempool: tuple[int, int] | None = None
         self.lists: dict[str, list[str]] = {}
         self.mutated_inputs: OrderedSet[str] = OrderedSet()
         self.mutated_input_idxs: list[int] = []
@@ -2021,13 +2022,11 @@ class GraphLowering(torch.fx.Interpreter):
         """Get the user-annotated stream index from FX node metadata."""
         return n.meta.get("custom", {}).get("stream")
 
-    @staticmethod
-    def _get_node_mempool(n: torch.fx.Node) -> tuple[int, int] | None:
-        """Get the user-annotated CUDA MemPool from FX node metadata."""
-        custom = n.meta.get("custom", {})
-        if "mempool" not in custom:
-            return None
-        return custom["mempool"], custom["mempool_device"]
+    def _get_node_mempool(self, n: torch.fx.Node) -> tuple[int, int] | None:
+        """Return the pool to enter explicitly when lowering this node."""
+        mempool = torch.fx.traceback._get_mempool_annotation(n.meta)
+        # See Note [CUDA MemPool inheritance in subgraphs].
+        return None if mempool == self.inherited_mempool else mempool
 
     def _realize_inputs_at_context_boundaries(self, n: torch.fx.Node) -> None:
         """Realize IR inputs that are in a different stream or mempool context.
@@ -3397,6 +3396,36 @@ class SubgraphLowering(GraphLowering):
     def __init__(self, parent: GraphLowering, *args: Any, **kwargs: Any) -> None:
         self.parent = parent
         super().__init__(*args, **kwargs)
+        # Note [CUDA MemPool inheritance in subgraphs]
+        # The caller wraps the HOP in its current pool. Lowering treats body
+        # nodes tagged with the captured ambient pool like untagged nodes so
+        # both inherit the caller's pool for allocation and optimization.
+        # Other pool annotations still select their own pools.
+        #
+        # Dynamo's nested_compile_region tracing records the capture pool in
+        # GraphModule.meta["captured_mempool"] as (mempool, mempool_device).
+        # An explicit None means capture had no pool: retracing clears the
+        # caller's annotation for newly created nodes. AOT preserves the key
+        # through retracing and partitioning. The invoke_subgraph node mirrors
+        # it so Inductor can restore it after FX module reconstruction.
+        #
+        # A missing key means there is no capture record, as with other HOPs
+        # and bodies extracted by graph deduplication. Lowering uses the output
+        # node's annotation and then the parent's call-site annotation.
+        meta = cast(torch.fx.GraphModule, self.module).meta
+        caller = parent.current_node
+        if "captured_mempool" in meta:
+            self.inherited_mempool = meta["captured_mempool"]
+        elif caller is not None and "captured_mempool" in caller.meta:
+            self.inherited_mempool = caller.meta["captured_mempool"]
+        else:
+            self.inherited_mempool = torch.fx.traceback._get_mempool_annotation(
+                self.graph.output_node().meta
+            )
+            if self.inherited_mempool is None and caller is not None:
+                self.inherited_mempool = torch.fx.traceback._get_mempool_annotation(
+                    caller.meta
+                )
         # Donation indices use the parent graph's placeholder ordering, not ours.
         self.bw_donated_idxs = None
 

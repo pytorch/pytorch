@@ -137,6 +137,54 @@ class TestInvokeSubgraph(TestCase):
         num_hops = len([n for n in joint.graph.nodes if n.target is hop])
         self.assertEqual(num_hops, 2)
 
+    def test_captured_mempool_survives_wrapping_and_module_rebuild(self):
+        from torch._higher_order_ops.utils import SubgraphCallableWrapper
+        from torch._inductor.compile_fx import _propagate_invoke_subgraph_metadata
+        from torch.fx.experimental.proxy_tensor import make_fx
+        from torch.fx.traceback import annotate, preserve_node_meta
+
+        def body(x):
+            return x.sin(), x.cos()
+
+        x = torch.randn(4)
+        original = make_fx(body)(x)
+        original.meta["captured_mempool"] = None
+        (original_cos,) = original.graph.find_nodes(
+            op="call_function", target=torch.ops.aten.cos.default
+        )
+        original_cos.meta["custom"] = {"mempool": 2, "mempool_device": 0}
+        wrapped = FunctionalCallableWithEpilogue(
+            SubgraphCallableWrapper(original, original)
+        )
+        hop = torch._higher_order_ops.invoke_subgraph
+
+        def fn(x):
+            return hop(wrapped, "subgraph_0", x)
+
+        with preserve_node_meta(), annotate({"mempool": 1, "mempool_device": 0}):
+            gm = make_fx(fn)(x)
+
+        (call,) = gm.graph.find_nodes(op="call_function", target=hop)
+        self.assertIsNone(call.meta["captured_mempool"])
+        self.assertEqual(call.meta["custom"]["mempool"], 1)
+        name = call.args[0].target
+        subgraph = gm.get_submodule(name)
+        self.assertIsNone(subgraph.meta["captured_mempool"])
+        (sin,) = subgraph.graph.find_nodes(
+            op="call_function", target=torch.ops.aten.sin.default
+        )
+        self.assertNotIn("mempool", sin.meta.get("custom", {}))
+        (cos,) = subgraph.graph.find_nodes(
+            op="call_function", target=torch.ops.aten.cos.default
+        )
+        self.assertEqual(cos.meta["custom"]["mempool"], 2)
+
+        rebuilt = torch.fx.GraphModule(subgraph, subgraph.graph)
+        setattr(gm, name, rebuilt)
+        _propagate_invoke_subgraph_metadata(gm)
+        self.assertIsNone(rebuilt.meta["captured_mempool"])
+        self.assertEqual(gm(x), body(x))
+
     def test_graph_module_pickle_roundtrip(self):
         # Unpickling re-traces the GraphModule with Proxy operands (the path the
         # FX/AOTAutograd caches load through). The region must come back as an

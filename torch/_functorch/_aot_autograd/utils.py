@@ -731,23 +731,25 @@ def _is_backward_node_with_seq_nr(node: torch.fx.Node) -> bool:
 
 
 def _collect_fwd_nodes_from_subgraph(
-    fx_g: torch.fx.GraphModule, fwd_seq_nr_to_node: dict[str, torch.fx.Node]
+    fx_g: torch.fx.GraphModule,
+    fwd_seq_nr_to_node: dict[str, torch.fx.Node],
+    local_fwd_nodes: dict[str, torch.fx.Node] | None,
 ) -> None:
-    """Collect forward nodes from a single subgraph into the global mapping."""
+    """Collect forward nodes for global metadata and subgraph-local pool lookup."""
     for node in fx_g.graph.nodes:
         if not _is_forward_node_with_seq_nr(node):
             continue
         seq_nr = node.meta["seq_nr"]
-        if seq_nr in fwd_seq_nr_to_node:
-            # If we already saw an op with the current `seq_nr`, that means
-            # that the current op did not create an autograd node, and there
-            # is no corresponding backward node, so we skip.
-            continue
-        fwd_seq_nr_to_node[seq_nr] = node
+        # Later ops with the same sequence number did not create an autograd node.
+        fwd_seq_nr_to_node.setdefault(seq_nr, node)
+        if local_fwd_nodes is not None:
+            local_fwd_nodes.setdefault(seq_nr, node)
 
 
 def _copy_metadata_to_bw_nodes_in_subgraph(
-    fx_g: torch.fx.GraphModule, fwd_seq_nr_to_node: dict[str, torch.fx.Node]
+    fx_g: torch.fx.GraphModule,
+    fwd_seq_nr_to_node: dict[str, torch.fx.Node],
+    local_fwd_nodes: dict[str, torch.fx.Node] | None,
 ) -> None:
     """Copy metadata from forward nodes to backward nodes in a single subgraph."""
     for node in fx_g.graph.nodes:
@@ -769,14 +771,23 @@ def _copy_metadata_to_bw_nodes_in_subgraph(
             node.meta["fwd_nn_module_stack"] = fwd_node.meta.get("nn_module_stack")
             node.meta["fwd_source_fn_stack"] = fwd_node.meta.get("source_fn_stack")
             # TODO: better to change to a specific field of custom?
-            custom = fwd_node.meta.get("custom")
-            if custom is not None:
-                # Merge rather than overwrite so bw-only keys survive
-                # fw keys win on conflict.
-                node.meta["custom"] = {
-                    **node.meta.get("custom", {}),
-                    **copy.deepcopy(custom),
-                }
+            custom = copy.deepcopy(fwd_node.meta.get("custom") or {})
+            if local_fwd_nodes is not None and fwd_node.graph is not node.graph:
+                # See Note [CUDA MemPool inheritance in subgraphs].
+                # A sequence number can match a caller's node (e.g. for a
+                # passthrough gradient clone). Only the body's forward nodes
+                # can supply a pool annotation for its backward operations.
+                local_fwd = local_fwd_nodes.get(node.meta["seq_nr"])
+                local_custom: dict[str, Any] = (
+                    local_fwd.meta.get("custom", {}) if local_fwd is not None else {}
+                )
+                for key in torch.fx.traceback._MEMPOOL_ANNOTATION_KEYS:
+                    custom.pop(key, None)
+                    if key in local_custom:
+                        custom[key] = local_custom[key]
+            if custom:
+                # Merge rather than overwrite so bw-only keys survive.
+                node.meta["custom"] = {**node.meta.get("custom", {}), **custom}
 
 
 def copy_fwd_metadata_to_bw_nodes(fx_g: torch.fx.GraphModule) -> None:
@@ -803,10 +814,16 @@ def copy_fwd_metadata_to_bw_nodes(fx_g: torch.fx.GraphModule) -> None:
     # Build a global mapping of seq_nr to forward nodes across all subgraphs
     fwd_seq_nr_to_node: dict[str, torch.fx.Node] = {}
 
-    # First pass: collect all forward nodes from all subgraphs
+    # Build both mappings in the same forward walk.
+    local_fwd_nodes: dict[torch.fx.GraphModule, dict[str, torch.fx.Node]] = {}
     for submod in fx_g.modules():
         if isinstance(submod, torch.fx.GraphModule):
-            _collect_fwd_nodes_from_subgraph(submod, fwd_seq_nr_to_node)
+            local_nodes = (
+                local_fwd_nodes.setdefault(submod, {})
+                if "captured_mempool" in submod.meta
+                else None
+            )
+            _collect_fwd_nodes_from_subgraph(submod, fwd_seq_nr_to_node, local_nodes)
 
     if annotation_log.isEnabledFor(logging.DEBUG):
         for k, v in fwd_seq_nr_to_node.items():
@@ -816,7 +833,9 @@ def copy_fwd_metadata_to_bw_nodes(fx_g: torch.fx.GraphModule) -> None:
     # using the global forward mapping
     for submod in fx_g.modules():
         if isinstance(submod, torch.fx.GraphModule):
-            _copy_metadata_to_bw_nodes_in_subgraph(submod, fwd_seq_nr_to_node)
+            _copy_metadata_to_bw_nodes_in_subgraph(
+                submod, fwd_seq_nr_to_node, local_fwd_nodes.get(submod)
+            )
 
 
 def register_buffer_assignment_hook(
