@@ -181,6 +181,7 @@ if TYPE_CHECKING:
 
     from torch._C._profiler import _RecordFunctionFast
     from torch._guards import CompileId
+    from torch._inductor.heuristics.triton_codegen.reduction_rules import RankedConfig
     from torch.utils._debug_mode import _TritonKernelCall
 
     LauncherType = Any
@@ -5555,6 +5556,80 @@ def filter_reduction_configs_for_determinism(
     return configs
 
 
+# The group's 1-warp start is raced only for rows of at most this many elements
+# (size hint).
+_RULE_GROUP_ONE_WARP_MAX_R = 64
+
+
+def _ranked_to_config(template: Config, pick: RankedConfig) -> Config:
+    candidate = copy.deepcopy(template)
+    candidate.kwargs = {
+        **{
+            k: v for k, v in candidate.kwargs.items() if k not in ("XBLOCK", "R0_BLOCK")
+        },
+        "XBLOCK": pick.XBLOCK,
+    }
+    if pick.R0_BLOCK is not None:
+        candidate.kwargs["R0_BLOCK"] = pick.R0_BLOCK
+    candidate.num_warps = pick.num_warps
+    candidate.num_stages = 1
+    return candidate
+
+
+def _add_reduction_group_starts(
+    configs: list[Config],
+    *,
+    size_hints: dict[str, int],
+    inductor_meta: InductorMeta,
+    triton_meta: TritonMeta,
+    persistent: bool,
+) -> list[Config]:
+    """With ``reduction_rule_group``, add configs inside the rule's R0_BLOCK
+    group to ``configs`` so the first call races them against Inductor's own.
+    Batch-invariant kernels keep their candidates: the starts depend on the
+    row count, which their candidates must not."""
+    if (
+        not inductor_meta.get("reduction_rule_group")
+        or inductor_meta.get("batch_invariant")
+        or inductor_meta.get("combo_grid_meta")
+        or not configs
+        or triton_meta.get("native_matmul")
+        or inductor_meta.get("RSPLIT_SIZE")
+    ):
+        return configs
+    from torch._inductor.heuristics.triton_codegen import reduction_rules
+
+    device = triton_meta["device"]
+    signature = triton_meta.get("signature", {})
+    if device.type != "cuda" or not reduction_rules.supported(
+        size_hints, signature, device.cc
+    ):
+        return configs
+    extra_warps = reduction_rules._GROUP_START_EXTRA_WARPS
+    if _RULE_GROUP_ONE_WARP_MAX_R and size_hints["r0_"] > _RULE_GROUP_ONE_WARP_MAX_R:
+        extra_warps = tuple(w for w in extra_warps if w != 1)
+    warp_size = device.warp_size_or_default
+    starts = reduction_rules.group_starts(
+        size_hints["x"],
+        size_hints["r0_"],
+        persistent,
+        warp_size,
+        extra_warps,
+    )
+    # Match _check_max_grid_x: CUDA bounds grid-X blocks at 2**31 - 1.
+    starts = [
+        s for s in starts if (size_hints["x"] + s.XBLOCK - 1) // s.XBLOCK <= 2147483647
+    ]
+    if not starts:
+        return configs
+    strict_rblock = inductor_meta.get("strict_reduction_rblock")
+    if strict_rblock is not None and starts[0].R0_BLOCK not in (None, strict_rblock):
+        return configs
+    return unique_configs(
+        [*configs, *(_ranked_to_config(configs[0], s) for s in starts)]
+    )
+
+
 def reduction(
     size_hints,
     reduction_hint=False,
@@ -5602,6 +5677,13 @@ def reduction(
         inductor_meta=inductor_meta,
         triton_meta=triton_meta,
         num_dynamic=num_dynamic,
+    )
+    configs = _add_reduction_group_starts(
+        configs,
+        size_hints=size_hints,
+        inductor_meta=inductor_meta,
+        triton_meta=triton_meta,
+        persistent=False,
     )
 
     configs = _maybe_filter_configs_for_tma_restrictions(inductor_meta, configs)
@@ -5714,6 +5796,13 @@ def persistent_reduction(
 
     configs = _persistent_reduction_configs(
         size_hints, reduction_hint, inductor_meta, triton_meta
+    )
+    configs = _add_reduction_group_starts(
+        configs,
+        size_hints=size_hints,
+        inductor_meta=inductor_meta,
+        triton_meta=triton_meta,
+        persistent=True,
     )
 
     # This key is not added to the inductor meta as its clear from the heuristic
