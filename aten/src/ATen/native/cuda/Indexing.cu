@@ -1985,8 +1985,13 @@ void index_add_cuda_impl(const Tensor& self, int64_t dim, const Tensor& index, c
     return;
   }
 #if defined(USE_ROCM)
-  if (index_add_sorted_rocm(result, dim, index, source, alpha)) {
-    return;
+  // The sorted path allocates all temporaries before any kernel writes to
+  // result, so on OOM the stock kernels (no temporaries) can still run.
+  try {
+    if (index_add_sorted_rocm(result, dim, index, source, alpha)) {
+      return;
+    }
+  } catch (const c10::OutOfMemoryError&) {
   }
 #endif
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
