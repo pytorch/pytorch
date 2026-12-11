@@ -291,6 +291,7 @@ static PyObject* MPSModule_setStream_wrap(
           &stream_id,
           &device_index,
           &device_type)) {
+    return nullptr;
   }
   TORCH_CHECK(
       static_cast<c10::DeviceType>(device_type) == c10::kMPS,
