@@ -194,7 +194,19 @@ def simple_floordiv_gcd(p: sympy.Basic, q: sympy.Basic) -> sympy.Basic:
     to find that x*y + x + y + 1 is divisible by x + 1. More generally,
     when q is of the form q1 + q2 (instead of being already factored) it
     might be necessary to fall back on sympy.gcd.
+
+    To cancel the gcd, divide by the parts from _simple_floordiv_gcd_parts
+    rather than by n*e: SymPy may merge n into an Add factor of e
+    (e.g. 2*(y + 1) becomes 2*y + 2), which then no longer cancels.
     """
+    n, factors = _simple_floordiv_gcd_parts(p, q)
+    return functools.reduce(operator.mul, factors, n)  # type: ignore[return-value]
+
+
+def _simple_floordiv_gcd_parts(
+    p: sympy.Basic, q: sympy.Basic
+) -> tuple[int, list[sympy.Basic]]:
+    """Returns the integer gcd n and the common Mul factors e of simple_floordiv_gcd."""
 
     def integer_coefficient(x: sympy.Basic) -> int:
         integer_coefficients: list[int] = [
@@ -210,17 +222,17 @@ def simple_floordiv_gcd(p: sympy.Basic, q: sympy.Basic) -> sympy.Basic:
         )
         return functools.reduce(math.gcd, integer_factors)
 
-    gcd: int = math.gcd(integer_factor(p), integer_factor(q))
-    p, q = p / gcd, q / gcd  # type: ignore[operator, assignment]  # remove in py3.12
+    n: int = math.gcd(integer_factor(p), integer_factor(q))
+    p, q = p / n, q / n  # type: ignore[operator, assignment]  # remove in py3.12
 
     base_splits: list[tuple[sympy.Basic, ...]] = list(
         map(sympy.Mul.make_args, sympy.Add.make_args(p))
     )
     divisor_split: tuple[sympy.Basic, ...] = sympy.Mul.make_args(q)
-    for x in divisor_split:
-        if all(x in base_split for base_split in base_splits):
-            gcd = gcd * x  # type: ignore[operator]  # remove in py3.12
-    return gcd  # type: ignore[return-value]  # remove in py3.12
+    factors = [
+        x for x in divisor_split if all(x in base_split for base_split in base_splits)
+    ]
+    return n, factors
 
 
 # It would be nice to have assertions on whether or not inputs is_integer
@@ -333,19 +345,16 @@ class FloorDiv(sympy.Function):
                 )
 
         try:
-            gcd = simple_floordiv_gcd(base, divisor)
-            if not equal_valued(gcd, 1):
-                c, f = sympy.S(gcd).primitive()
-                return FloorDiv(
-                    sympy.Add(*[t / c / f for t in sympy.Add.make_args(base)]),
-                    divisor / c / f,
-                )
+            n, factors = _simple_floordiv_gcd_parts(base, divisor)
+            if not equal_valued(functools.reduce(operator.mul, factors, n), 1):
+                for d in (n, *factors):
+                    base = sympy.Add(*[t / d for t in sympy.Add.make_args(base)])
+                    divisor = divisor / d
+                return FloorDiv(base, divisor)
             if isinstance(divisor, sympy.Add):
                 gcd = safe_gcd(base, divisor)
                 if not equal_valued(gcd, 1):
-                    return FloorDiv(
-                        sympy.cancel(base / gcd), sympy.cancel(divisor / gcd)
-                    )
+                    return FloorDiv(sympy.quo(base, gcd), sympy.quo(divisor, gcd))
         except sympy.PolynomialError:
             pass  # https://github.com/pytorch/pytorch/issues/108276
 
@@ -382,20 +391,16 @@ class ModularIndexing(sympy.Function):
 
         try:
             if divisor != 1:
-                gcd = simple_floordiv_gcd(base, divisor)
-                if gcd != 1:
-                    c, f = sympy.S(gcd).primitive()
-                    return ModularIndexing(
-                        sympy.Add(*[t / c / f for t in sympy.Add.make_args(base)]),
-                        divisor / c / f,
-                        modulus,
-                    )
+                n, factors = _simple_floordiv_gcd_parts(base, divisor)
+                if not equal_valued(functools.reduce(operator.mul, factors, n), 1):
+                    for d in (n, *factors):
+                        base = sympy.Add(*[t / d for t in sympy.Add.make_args(base)])
+                        divisor = divisor / d
+                    return ModularIndexing(base, divisor, modulus)
                 gcd = safe_gcd(base, divisor)
-                if gcd != 1:
+                if not equal_valued(gcd, 1):
                     return ModularIndexing(
-                        sympy.cancel(base / gcd),
-                        sympy.cancel(divisor / gcd),
-                        modulus,
+                        sympy.quo(base, gcd), sympy.quo(divisor, gcd), modulus
                     )
         except sympy.PolynomialError:
             pass  # https://github.com/pytorch/pytorch/issues/108276

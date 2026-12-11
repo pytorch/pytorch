@@ -1153,6 +1153,8 @@ class TestSympyFunctions(TestCase):
         self.assertEqual(FloorDiv(12 * x * y * z, 8 * y * z), FloorDiv(3 * x, 2))
         self.assertEqual(FloorDiv(x * (y + 1), y + 1), x)
         self.assertEqual(FloorDiv(2 * x * (y + 1), 2 * y + 2), x)
+        self.assertEqual(FloorDiv(x * (2 * y + 2), 2 * y + 2), x)
+        self.assertEqual(FloorDiv(4 * x * (y + 1) * (z + 1), (y + 1) * (z + 1) * 2), 2 * x)
         self.assertEqual(FloorDiv(x * (y + 1) + z * (y + 1), y + 1), x + z)
         self.assertEqual(FloorDiv(x * y + x + y + 1, x + 1), y + 1)
         self.assertEqual(FloorDiv(x**2 + 2 * x + 1, x + 1), x + 1)
@@ -1163,6 +1165,8 @@ class TestSympyFunctions(TestCase):
         self.assertEqual(expr.args, ((x + 1) * (y + 1), 1, 7))
         expr = ModularIndexing(4 * x * (y + 1), 2 * y + 2, 5)
         self.assertEqual(expr.args, (2 * x, 1, 5))
+        expr = ModularIndexing(x * (2 * y + 2), 2 * y + 2, 5)
+        self.assertEqual(expr.args, (x, 1, 5))
         expr = ModularIndexing(x * y + x + y + 1, x + 1, 7)
         self.assertEqual(expr.args, (y + 1, 1, 7))
 
