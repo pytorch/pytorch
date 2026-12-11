@@ -91,6 +91,7 @@ from trymerge import (
     get_native_stack_prs,
     get_prs_to_merge,
     get_topmost_docker_pr,
+    GH_GET_PR_APPROVAL_FRESHNESS_QUERY,
     gh_get_pr_info,
     gh_get_team_members,
     GH_PR_REVIEWS_FRAGMENT,
@@ -5761,11 +5762,12 @@ class TestApprovalFreshness(TestCase):
                     self.check("reviewer")
                 else:
                     self.assertStale("reviewer")
-        self.answer["reviews"]["nodes"] = [
-            review("reviewer"),
-            review("reviewer", OLD_HEAD, state="COMMENTED"),
-        ]
-        self.check("reviewer")
+
+    def test_comments_cannot_push_an_approval_out_of_the_window(self) -> None:
+        self.assertIn(
+            "reviews(last: 100, states: [APPROVED, CHANGES_REQUESTED, DISMISSED])",
+            GH_GET_PR_APPROVAL_FRESHNESS_QUERY,
+        )
 
     def test_an_approval_missing_its_commit_or_time_is_stale(self) -> None:
         for node in (review("reviewer", None), review("reviewer", at=None)):
@@ -5824,6 +5826,28 @@ class TestApprovalFreshnessCallSites(TestCase):
                 self.gate.assert_called_with(pr)
                 starting.assert_not_called()
                 pr.merge_into.assert_not_called()
+
+    @mock.patch("trymerge.GitHubPR")
+    @mock.patch("trymerge.gh_add_labels")
+    @mock.patch("trymerge.check_for_sev")
+    @mock.patch("trymerge.get_prs_to_merge", return_value=[])
+    @mock.patch("trymerge.post_starting_merge_comment")
+    @mock.patch("trymerge.ensure_mergeable_labels")
+    @mock.patch("trymerge.find_matching_merge_rule")
+    def test_every_retry_checks_the_refetched_pr_before_its_rule(
+        self, rule: Any, *args: Any
+    ) -> None:
+        pr = mock.MagicMock(spec=GitHubPR)
+        pr.org, pr.project, pr.pr_num = "pytorch", "pytorch", 1
+        pr.get_labels.return_value = []
+        pr.last_commit_sha.return_value = FRESH_HEAD
+        args[-1].return_value = pr
+        self.gate.side_effect = [None, MergeRuleFailedError("stale")]
+        with self.assertRaisesRegex(MergeRuleFailedError, "stale"):
+            merge(pr, mock.MagicMock(spec=GitRepo), comment_id=1, dry_run=True)
+        self.assertEqual(self.gate.call_count, 2)
+        rule.assert_called_once()
+        pr.merge_into.assert_not_called()
 
     @mock.patch("trymerge.find_matching_merge_rule")
     @mock.patch("trymerge.can_skip_internal_checks", return_value=False)

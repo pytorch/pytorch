@@ -465,7 +465,7 @@ query ($owner: String!, $name: String!, $number: Int!) {
         __typename
         login
       }
-      reviews(last: 100) {
+      reviews(last: 100, states: [APPROVED, CHANGES_REQUESTED, DISMISSED]) {
         nodes {
           author {
             login
@@ -2578,7 +2578,7 @@ def check_approval_freshness(pr: GitHubPR) -> None:
             latest = {
                 review["author"]["login"]: review
                 for review in info["reviews"]["nodes"]
-                if review and review.get("author") and review["state"] != "COMMENTED"
+                if review and review.get("author")
             }
             for login in approvers:
                 review = latest.get(login) or {}
@@ -4067,6 +4067,7 @@ def merge(
             raise RuntimeError(
                 "New commits were pushed while merging. Please rerun the merge command."
             )
+        check_approval_freshness(pr)
         try:
             required_checks = []
             failed_rule_message = None
