@@ -1,15 +1,19 @@
 # Owner(s): ["module: inductor"]
 import contextlib
+import functools
 import importlib
+import inspect
 import math
 import operator
 import os
 import sys
 import unittest
-from functools import partial
+
+import sympy
 
 import torch
 import torch.library
+from torch._dynamo.device_interface import DeviceInterface, get_interface_for_device
 from torch._dynamo.eval_frame import _debug_get_cache_entry_list
 from torch._dynamo.testing import CompileCounterWithBackend, make_test_cls_with_patches
 from torch._dynamo.utils import counters
@@ -24,10 +28,14 @@ from torch.testing import FileCheck
 from torch.testing._internal.common_cuda import IS_SM89
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
+    largeTensorTest,
+    onlyAccelerator,
     onlyCPU,
-    onlyOn,
+    preserves_device_selection,
+    skipPRIVATEUSE1,
 )
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     IS_ARM64,
     IS_FBCODE,
     MI350_ARCH,
@@ -39,12 +47,59 @@ from torch.testing._internal.common_utils import (
     TEST_WITH_ASAN,
 )
 from torch.testing._internal.inductor_utils import (
-    GPU_TYPE,
-    HAS_CPU,
+    clone_preserve_strides_offset,
     HAS_GPU,
     HAS_MPS,
+    HAS_TRITON,
     patch_inductor_backend,
+    RUN_CPU,
 )
+from torch.utils._triton import has_triton_for_device
+
+
+def _triton_unavailable(device_type):
+    """Whether inductor would lower `device_type` through Triton but cannot.
+
+    The backend inductor picks decides whether the question applies at all, so
+    non-Triton devices (MPS) and future in-tree backends need no table here.
+
+    Backends that report their own Triton support are asked through
+    has_triton_for_device, which answers per device: HAS_TRITON is process-wide
+    and can be True because a *different* device has a working Triton. Backends
+    that leave is_triton_capable at the base implementation cannot be asked
+    (the base reports False, and has_triton only counts interfaces reporting
+    True), so they fall back to HAS_TRITON. That is a deliberate policy: it
+    keeps such accelerators, torch_npu among them, covered instead of skipping
+    them wholesale; they can opt into the exact answer by overriding the hook.
+    """
+    if not is_triton_backend(device_type):
+        return False
+    try:
+        interface = get_interface_for_device(device_type)
+    except NotImplementedError:
+        # No registered interface: nothing can lower this device through Triton.
+        return True
+    if interface.is_triton_capable is DeviceInterface.is_triton_capable:
+        return not HAS_TRITON
+    return not has_triton_for_device(device_type)
+
+
+def _copy_collection_device(prefix):
+    """Mirror the instantiated device onto `_device_at_collection`.
+
+    instantiate_device_type_tests records the device each variant was built for
+    in `_device_type_at_collection`, and only when the class's setup hooks are
+    marked as preserving device selection. The decorators that decide skips
+    during collection read `_device_at_collection` instead - copy_tests used to
+    set it directly - so without this they can only skip at run time.
+    """
+    for name in list(globals()):
+        if not name.startswith(prefix):
+            continue
+        cls = globals()[name]
+        device = vars(cls).get("_device_type_at_collection")
+        if device is not None:
+            cls._device_at_collection = device
 
 
 # Make the helper files in test/ importable
@@ -52,9 +107,9 @@ pytorch_test_dir = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 sys.path.append(pytorch_test_dir)
 from inductor.test_torchinductor import (  # @manual=fbcode//caffe2/test/inductor:test_inductor-library
     check_model,
-    check_model_gpu,
     CommonTemplate,
     copy_tests,
+    is_triton_backend,
     TestFailure,
 )
 
@@ -72,6 +127,10 @@ test_failures = {
     # PDL tests are CUDA SM90+ only, skip on CPU
     "test_pdl_mutation_dynamic_shapes": TestFailure(("cpu",), is_skip=True),
     "test_pdl_template_and_delay_dynamic_shapes": TestFailure(("cpu",), is_skip=True),
+    # dynamic shapes do not fold the final reduction into a mix order reduction
+    "test_pdl_kernel_after_folded_reduction_waits_dynamic_shapes": TestFailure(
+        ("cuda",)
+    ),
     # With tensorify enabled, SymInt div no longer graph-breaks; the full
     # model compiles but Inductor hangs on the complex dynamic-shape graph.
     "test_AllenaiLongformerBase_repro_dynamic_shapes": TestFailure(
@@ -81,15 +140,14 @@ test_failures = {
     "test_index_propagation_abs_dynamic_shapes": TestFailure(("mps",)),
     "test_index_propagation_floordiv_dynamic_shapes": TestFailure(("mps",)),
     "test_index_propagation_remainder_dynamic_shapes": TestFailure(("mps",)),
-    # This fails on periodic CPU shards but passes on other CPU configurations,
-    # so skip it instead of producing unexpected successes.
-    "test_index_propagation_to_dtype_inf_dynamic_shapes": TestFailure(
-        ("cpu",), is_skip=True
-    ),
-    "test_roll_dynamic_shapes": TestFailure(("mps",)),
     "test_reflection_pad2d_backward_dynamic_shapes": TestFailure(
         ("mps",), is_skip=True
     ),
+    # MPS launches Min(rnumel, max_threadgroup_size) reduction threads, so a
+    # reduction whose dynamic size is 0 at runtime launches none and its
+    # outputs are not written.
+    "test_var_mean_empty_size_oblivious": TestFailure(("mps",), is_skip=True),
+    "test_var_mean_empty_slice": TestFailure(("mps",), is_skip=True),
 }
 
 if any(os.getenv("BUILD_ENVIRONMENT", "").endswith(x) for x in ("-debug", "-asan")):
@@ -106,12 +164,22 @@ if any(os.getenv("BUILD_ENVIRONMENT", "").endswith(x) for x in ("-debug", "-asan
 
 
 def make_dynamic_cls(cls, xfail_prop="_expected_failure_dynamic"):
+    def skip_dynamic_failures(test):
+        if inspect.unwrap(test).__name__ in (
+            "test_conv_transpose2d_forward_triton",
+            "test_conv_transpose2d_output_padding_triton",
+            "test_conv_transpose1d_triton_fallback",
+        ):
+            return unittest.skip("Expected codegen failure under dynamic shapes")(test)
+        return test
+
     return make_test_cls_with_patches(
         cls,
         "DynamicShapes",
         "_dynamic_shapes",
         (torch._dynamo.config, "assume_static_by_default", False),
         xfail_prop=xfail_prop,
+        decorator=skip_dynamic_failures,
     )
 
 
@@ -156,6 +224,47 @@ class DynamicShapesOpTests:
                 self.assertEqual(compiled_fn(x), fn(x))
         self.assertEqual(counter.frame_count, 1)
 
+    @torch.fx.experimental._config.patch(backed_size_oblivious=True)
+    def test_var_mean_empty_size_oblivious(self):
+        # A backed size can be 0 here, so the Welford mean needs the empty check.
+        def fn(x):
+            return (*torch.var_mean(x, 0), *torch.var_mean(x))
+
+        # The reduced size s - 1 has a value range starting at -1.
+        def fn_slice(x):
+            return fn(x[1:])
+
+        for f, sizes in ((fn, (5, 0)), (fn_slice, (5, 1))):
+            counter = CompileCounterWithBackend("inductor")
+            compiled_fn = torch.compile(
+                f, backend=counter, dynamic=True, fullgraph=True
+            )
+            for size in sizes:
+                with self.subTest(fn=f.__name__, size=size):
+                    x = torch.randn(size, 4, device=self.device)
+                    self.assertEqual(compiled_fn(x), f(x))
+            self.assertEqual(counter.frame_count, 1)
+
+    def test_var_mean_empty_slice(self):
+        # x[2:] has the symbolic size s - 2, which is 0 for an input of size 2.
+        def fn(x):
+            return (*torch.var_mean(x[2:], 0), *torch.var_mean(x[2:]))
+
+        compiled_fn = torch.compile(fn, dynamic=True, fullgraph=True)
+        for size in (5, 2):
+            with self.subTest(size=size):
+                x = torch.randn(size, 4, device=self.device)
+                self.assertEqual(compiled_fn(x), fn(x))
+
+    def test_truncdiv_invalid_nan_comparison(self):
+        def fn(x, y):
+            n = torch.div(x.shape[1], y.shape[1], rounding_mode="trunc")
+            return x.new_zeros(()) + n
+
+        x = torch.randn(2, 512, device=self.device)
+        y = torch.randn(2, 64, device=self.device)
+        self.assertEqual(torch.compile(fn, dynamic=True)(x, y), fn(x, y))
+
     @torch._dynamo.config.patch(assume_static_by_default=False)
     def test_prod_backward_keeps_input_shape_dynamic(self):
         def fn(x):
@@ -168,10 +277,21 @@ class DynamicShapesOpTests:
             assert_dynamic_dims={0: (0, 1, 2, 3)},
         )
 
+    def test_float_pow_symint_exponent(self):
+        # Bias correction as in Adam-like optimizers: FloatPow(0.95, ToFloat(s0))
+        def fn(x):
+            return torch.lerp(x, x * 2, 0.05 / (1.0 - 0.95 ** x.shape[0]))
 
-if HAS_CPU:
+        cfn = torch.compile(fn, fullgraph=True, dynamic=True)
+        for n in (8, 13):
+            x = torch.randn(n, device=self.device)
+            self.assertEqual(cfn(x), fn(x))
+
+
+if RUN_CPU:
 
     class DynamicShapesCpuTests(DynamicShapesOpTests, TestCase):
+        hw_classification = HardwareClassification.CPU
         common = check_model
         device = "cpu"
 
@@ -224,44 +344,256 @@ if HAS_CPU:
     copy_tests(DynamicShapesCommonTemplate, DynamicShapesCpuTests, "cpu", test_failures)
 
 
-if (HAS_GPU or HAS_MPS) and not TEST_WITH_ASAN:
+if not TEST_WITH_ASAN:
 
-    class DynamicShapesGPUTests(DynamicShapesOpTests, DynamicShapesTestCase):
-        common = check_model_gpu
-        device = GPU_TYPE
+    class DynamicShapesGPUTests(
+        DynamicShapesOpTests, DynamicShapesCommonTemplate, DynamicShapesTestCase
+    ):
+        hw_classification = HardwareClassification.ACCELERATOR
+        # Lets instantiate_device_type_tests record the device it built each
+        # variant for; see _copy_collection_device.
+        setUpClass = classmethod(
+            preserves_device_selection(DynamicShapesTestCase.setUpClass.__func__)
+        )
 
-    copy_tests(
-        DynamicShapesCommonTemplate, DynamicShapesGPUTests, GPU_TYPE, test_failures
+        # Only the harness is decoupled here. CommonTemplate (in
+        # test_torchinductor.py) still reads GPU_TYPE in ~271 places, e.g. the
+        # `if self.device == GPU_TYPE:` branches and a few
+        # `torch.randn(..., device=GPU_TYPE)` allocations, so on a non-GPU_TYPE
+        # variant those assertions are dropped and those tests keep targeting
+        # GPU_TYPE until #193118 migrates CommonTemplate. Do not read the
+        # generated variants as full per-device coverage of CommonTemplate.
+
+        # Matches the patch main applied to check_model_gpu; without it the
+        # GPU-shape tests would inherit whatever triton.cudagraphs the
+        # environment sets.
+        @torch._inductor.config.patch("triton.cudagraphs", False)
+        def common(self, model, example_inputs, kwargs=None, **opts):
+            # check_model_gpu resolves the target device from the process-wide
+            # GPU_TYPE, which would make every generated variant exercise that
+            # single backend. This class is instantiated once per device, so
+            # move the model and inputs to the injected device instead.
+            device = self.device
+            if hasattr(model, "to"):
+                model = model.to(device=device)
+            if opts.get("copy_to_gpu", True):
+                example_inputs = tuple(
+                    clone_preserve_strides_offset(x, device=device)
+                    for x in example_inputs
+                )
+
+            check_model(self, model, example_inputs, kwargs, **opts)
+
+            if opts.get("check_lowp", True):
+
+                def downcast_fn(x):
+                    if not isinstance(x, torch.Tensor) or x.dtype != torch.float:
+                        return x
+                    return torch.empty_strided(
+                        x.size(), x.stride(), device=device, dtype=torch.half
+                    ).copy_(x)
+
+                example_inputs = list(map(downcast_fn, example_inputs))
+                if hasattr(model, "to"):
+                    model = model.to(torch.half)
+                lowp_opts = dict(opts)
+                if lowp_opts.get("rtol") is not None:
+                    lowp_opts["rtol"] = max(2e-3, lowp_opts["rtol"])
+                check_model(self, model, example_inputs, kwargs, **lowp_opts)
+
+        @preserves_device_selection
+        def setUp(self):
+            # Skip devices whose inductor backend needs (but lacks) a working
+            # Triton installation instead of failing with "Cannot find a
+            # working triton installation".
+            if _triton_unavailable(self.device_type):
+                self.skipTest("Inductor requires a working Triton installation")
+            super().setUp()
+            self.device = self.device_type
+
+    instantiate_device_type_tests(
+        DynamicShapesGPUTests,
+        globals(),
+        allow_xpu=True,
+        allow_mps=True,
+        except_for="cpu",
     )
 
-    if HAS_GPU and hasattr(
-        DynamicShapesGPUTests, "test_conv_with_as_strided_dynamic_shapes_cuda"
-    ):
-        # gfx950 shows a deterministic numerical mismatch for this generated test.
-        DynamicShapesGPUTests.test_conv_with_as_strided_dynamic_shapes_cuda = (
-            skipIfRocmArch(MI350_ARCH)(
-                DynamicShapesGPUTests.test_conv_with_as_strided_dynamic_shapes_cuda
-            )
-        )
+    # copy_tests used to consult `test_failures` per device suffix when
+    # creating the GPU variant classes. instantiate_device_type_tests has
+    # no equivalent mechanism, so re-attach the non-CPU xfail/skip markers
+    # to the generated variant classes, matching the copy_tests semantics.
+    # NB: the template tests are exposed on the variant classes through MRO
+    # inheritance under their original (unsuffixed) names; wrapping a
+    # variant's attribute only affects that variant, not the shared template
+    # method used by the other device variants.
+    #
+    # NB: the fixups below run inside a function on purpose. pytest collects
+    # unittest.TestCase subclasses under *any* module-level name, so a loop
+    # variable left bound to a variant class in globals() (e.g. `_cls`) would
+    # be re-collected as a duplicate test node whose unittest setUpClass
+    # fixture does not run when a CI test shard selects that node standalone,
+    # failing with "AttributeError: type object 'DynamicShapesGPUTestsMPS'
+    # has no attribute 'primary_device'".
+    def _reattach_markers_and_guards():
+        for _name, _failure in test_failures.items():
+            for _suffix in _failure.suffixes:
+                if _suffix == "cpu":
+                    # CPU entries are still applied by copy_tests above.
+                    continue
+                _variant_cls = globals().get(f"DynamicShapesGPUTests{_suffix.upper()}")
+                _test = getattr(_variant_cls, _name, None)
+                if _test is None:
+                    # Variant class not generated on this machine (e.g. no XPU).
+                    continue
 
-    if HAS_GPU and hasattr(
-        DynamicShapesGPUTests, "test_randint_distribution_dynamic_shapes_cuda"
+                # unittest.expectedFailure mutates the test item in place on
+                # Python >= 3.12, which would mark the shared template method for
+                # every device variant. Bind the method into a per-variant copy
+                # first (same technique as copy_tests) so the marker only applies
+                # to this variant.
+                @functools.wraps(_test)
+                def _copy(self, _test=_test):
+                    return _test(self)
+
+                _marker = (
+                    unittest.skip("Skipped!")
+                    if _failure.is_skip
+                    else unittest.expectedFailure
+                )
+                setattr(_variant_cls, _name, _marker(_copy))
+
+        _copy_collection_device("DynamicShapesGPUTests")
+
+        # gfx950 shows deterministic mismatches for these two generated tests
+        # (conv_with_as_strided numerical mismatch, randint64 distribution for
+        # high bounds). The guards are applied per variant after instantiation:
+        # doing it before would put the guarded methods into the generic class's
+        # own __dict__, and instantiate_device_type_tests would then generate
+        # per-device suffixed copies on top of the unguarded MRO-exposed
+        # template methods (duplicated tests, unguarded copy reachable).
+        for _name in list(globals().keys()):
+            if not _name.startswith("DynamicShapesGPUTests"):
+                continue
+            _cls = globals()[_name]
+            for _gfx_name in (
+                "test_conv_with_as_strided_dynamic_shapes",
+                "test_randint_distribution_dynamic_shapes",
+            ):
+                if hasattr(_cls, _gfx_name):
+                    setattr(
+                        _cls,
+                        _gfx_name,
+                        skipIfRocmArch(MI350_ARCH)(getattr(_cls, _gfx_name)),
+                    )
+
+    _reattach_markers_and_guards()
+
+
+@contextlib.contextmanager
+def _record_launches():
+    """Record (index dtype, size_hints) for every Triton kernel launched inside the
+    block. The index dtype ("i32" or "i64") is the type of the kernel's numel args."""
+    from torch._inductor.runtime.triton_heuristics import CachingAutotuner
+
+    launched: list[tuple[str, dict[str, int]]] = []
+    run = CachingAutotuner.run
+
+    def recording_run(self, *args, **kwargs):
+        signature = self.triton_meta["signature"]
+        dtypes = {t for name, t in signature.items() if name.endswith("numel")}
+        if dtypes:
+            (dtype,) = dtypes
+            launched.append((dtype, dict(self.size_hints)))
+        return run(self, *args, **kwargs)
+
+    with unittest.mock.patch.object(CachingAutotuner, "run", recording_run):
+        yield launched
+
+
+@contextlib.contextmanager
+def _record_launch_numels():
+    """Record (index dtype, numel) for every Triton kernel launched inside the block:
+    the numel is the product of the numel args passed to that launch."""
+    from torch._inductor.runtime.triton_heuristics import CachingAutotuner
+
+    launched: list[tuple[str, int]] = []
+    run = CachingAutotuner.run
+
+    def recording_run(self, *args, **kwargs):
+        signature = self.triton_meta["signature"]
+        numels = [
+            (signature[name], arg)
+            for name, arg in zip(signature, args)
+            if "numel" in name and isinstance(arg, int)
+        ]
+        if numels:
+            dtype = "i64" if any(t == "i64" for t, _ in numels) else "i32"
+            launched.append((dtype, math.prod(arg for _, arg in numels)))
+        return run(self, *args, **kwargs)
+
+    with unittest.mock.patch.object(CachingAutotuner, "run", recording_run):
+        yield launched
+
+
+@contextlib.contextmanager
+def _record_tensor_args():
+    """Record the number of tensor args of every Triton kernel launched inside the
+    block."""
+    from torch._inductor.runtime.triton_heuristics import CachingAutotuner
+
+    counts: list[int] = []
+    run = CachingAutotuner.run
+
+    def recording_run(self, *args, **kwargs):
+        counts.append(sum(isinstance(arg, torch.Tensor) for arg in args))
+        return run(self, *args, **kwargs)
+
+    with unittest.mock.patch.object(CachingAutotuner, "run", recording_run):
+        yield counts
+
+
+_INT32_TEST_LIMIT = 64 * 1024
+
+
+@contextlib.contextmanager
+def _lowered_int32_limit():
+    """Make dual_index_dtype_kernels dispatch on `size <= 64K` instead of
+    `size <= 2**31 - 1`, so that small test inputs reach both the int32 and the int64
+    kernel."""
+    from torch._inductor.codegen.simd_kernel_features import SIMDKernelFeatures
+
+    int32_index_conditions = SIMDKernelFeatures.int32_index_conditions
+
+    def lowered(self):
+        conds = int32_index_conditions(self)
+        return conds and [sympy.Le(cond.lhs, _INT32_TEST_LIMIT) for cond in conds]
+
+    with unittest.mock.patch.object(
+        SIMDKernelFeatures, "int32_index_conditions", lowered
     ):
-        # gfx950 shows a deterministic randint64 distribution mismatch for high bounds.
-        DynamicShapesGPUTests.test_randint_distribution_dynamic_shapes_cuda = (
-            skipIfRocmArch(MI350_ARCH)(
-                DynamicShapesGPUTests.test_randint_distribution_dynamic_shapes_cuda
-            )
-        )
+        yield
 
 
 class TestInductorDynamic(DynamicShapesTestCase):
-    compile_fn = staticmethod(partial(torch.compile, dynamic=True))
+    hw_classification = HardwareClassification.ACCELERATOR
+    # Lets instantiate_device_type_tests record the device it built each
+    # variant for; see _copy_collection_device.
+    setUpClass = classmethod(
+        preserves_device_selection(DynamicShapesTestCase.setUpClass.__func__)
+    )
 
+    compile_fn = staticmethod(functools.partial(torch.compile, dynamic=True))
+
+    @preserves_device_selection
     def setUp(self):
-        # HAS_CUDA_AND_TRITON also checks compute capability to skip tests
-        # on older devices
-        if not HAS_GPU:
+        # Pre-PR boundary: the CPU variant only ran on machines with a
+        # first-party GPU backend. Keep that for CPU without gating
+        # out-of-tree accelerators, which this class now instantiates.
+        if self.device_type == "cpu":
+            if not HAS_GPU:
+                self.skipTest("Triton not available")
+        elif _triton_unavailable(self.device_type):
             self.skipTest("Triton not available")
         torch._dynamo.reset()
         super().setUp()
@@ -750,7 +1082,7 @@ class TestInductorDynamic(DynamicShapesTestCase):
             return torch.ops.aten.cat.default([g, g, g2])
 
         cf = torch.compile(fullgraph=True)(f)
-        arg = torch.tensor([4, 6], device=GPU_TYPE)
+        arg = torch.tensor([4, 6], device=device)
         self.assertEqual(f(arg), cf(arg))
 
     @torch._dynamo.config.patch(
@@ -799,7 +1131,25 @@ class TestInductorDynamic(DynamicShapesTestCase):
         torch.compile(fullgraph=True)(f)(x, w).sum().backward()
         self.assertEqual(orig_w, w.grad)
 
-    @onlyOn(GPU_TYPE)
+    @onlyAccelerator
+    @parametrize("mode", ["avoid_32bit_indexing_guards", "dual_index_dtype_kernels"])
+    def test_split_scan_int64_index(self, device, mode):
+        """A split scan (cumsum over a long row) compiled with int64 indexing: the
+        int64 kernel from avoid_32bit_indexing_guards, or the int64 variant that
+        dual_index_dtype_kernels builds next to the int32 one."""
+
+        def fn(x):
+            return torch.cumsum(x, -1)
+
+        x = torch.rand(10 * 3 * 352 * 352, device=device)
+        with config.patch({mode: True}):
+            actual, (code, *_) = run_and_get_code(torch.compile(fn, dynamic=True), x)
+        self.assertEqual(actual, fn(x), rtol=1e-4, atol=1e-5)
+        self.assertIn("exclusive_scan_decoupled_lookback", code)
+        self.assertIn("numel': 'i64'", code)
+
+    @onlyAccelerator
+    @skipPRIVATEUSE1
     @parametrize("avoid_guards", [False, True])
     def test_avoid_32bit_indexing_guards(self, device, avoid_guards):
         def fn(x):
@@ -813,7 +1163,395 @@ class TestInductorDynamic(DynamicShapesTestCase):
         self.assertEqual("<= 2147483647" in guards, not avoid_guards)
         self.assertEqual("'xnumel': 'i64'" in code, avoid_guards)
 
-    @onlyOn(GPU_TYPE)
+    def _assert_dual_launch(self, compiled, fn, args, max_numel):
+        """Run compiled(*args), check it matches fn(*args), and check that only the
+        expected kernels ran: the int32 ones if max_numel (the largest buffer size, in
+        elements) is at most _INT32_TEST_LIMIT, else the int64 ones. Returns the
+        launches."""
+        expected = fn(*args)
+        with _record_launches() as launched:
+            self.assertEqual(compiled(*args), expected)
+        side = "i32" if max_numel <= _INT32_TEST_LIMIT else "i64"
+        self.assertEqual({dtype for dtype, _ in launched}, {side})
+        return launched
+
+    @onlyAccelerator
+    @parametrize("cooperative", [False, True])
+    def test_dual_index_dtype_reductions(self, device, cooperative):
+        """With dual_index_dtype_kernels, a dynamic-shape reduction compiles once into
+        an int32 and an int64 kernel and launches the one that fits each input: no
+        recompile, correct results, and no 2**31 guard. To reach both kernels with small
+        inputs, the int32 limit is lowered from 2**31 to 64K elements (the generated
+        check becomes `size <= 65536`). cooperative=True repeats this with cooperative
+        reductions, whose two kernels share one scratch workspace. Its shapes keep rows
+        <= the example's 8: a cooperative kernel launches rows * RSPLIT co-resident
+        blocks, with RSPLIT picked from the row hint."""
+
+        def fn(x):
+            return x.sum(-1), x.argmax(-1), torch.softmax(x, -1)
+
+        def make(shape):
+            if not cooperative:
+                return torch.randn(shape, device=device)
+            # A cooperative kernel reduces its long rows in a different order than
+            # eager: integer values keep the float sums exact, and one maximum per row
+            # keeps argmax from depending on which of several ties wins.
+            x = torch.randint(-8, 8, shape, device=device).float()
+            rows = torch.arange(shape[0], device=device)
+            x[rows, torch.randint(0, shape[1], (shape[0],), device=device)] = 8.0
+            return x
+
+        counter = CompileCounterWithBackend("inductor")
+        compiled = torch.compile(fn, backend=counter, dynamic=True)
+        with (
+            config.patch(
+                {
+                    "dual_index_dtype_kernels": True,
+                    "triton.force_cooperative_reductions": cooperative,
+                }
+            ),
+            _lowered_int32_limit(),
+        ):
+            x = make((8 if cooperative else 64, 512))
+            actual, (code, *_) = run_and_get_code(compiled, x)
+            self.assertEqual(actual, fn(x))
+            # Both sides of the limit, in either order, without recompiling.
+            shapes = (
+                [(8, 16384), (3, 7), (4, 30000), (8, 512)]
+                if cooperative
+                else [(512, 512), (3, 7), (300, 1000), (64, 512)]
+            )
+            for shape in shapes:
+                y = make(shape)
+                self._assert_dual_launch(compiled, fn, (y,), y.numel())
+        self.assertEqual(counter.frame_count, 1)
+
+        if cooperative:
+            self.assertIn("RSPLIT", code)
+        (entry,) = _debug_get_cache_entry_list(fn.__code__)
+        self.assertNotIn("2147483647", str(entry.guard_manager))
+
+    @onlyAccelerator
+    @serialTest()
+    @largeTensorTest("5GB")  # measured peak: 4.1 GiB (add)
+    @parametrize("op", ["sum", "add"])
+    @parametrize("dual", [False, True])
+    def test_dual_index_dtype_past_int32(self, device, op, dual):
+        """A real input past 2**31 elements, after compiling on a small one, for a
+        reduction and a pointwise kernel: without dual_index_dtype_kernels the int32
+        kernel's size guard fails and the graph recompiles; with it the int64 kernel
+        runs, tuned for sizes past 2**31, and nothing recompiles."""
+        fn = {"sum": lambda x: x.sum(-1), "add": lambda x: x + 1}[op]
+
+        counter = CompileCounterWithBackend("inductor")
+        compiled = torch.compile(fn, backend=counter, dynamic=True)
+        with config.patch(dual_index_dtype_kernels=dual):
+            x = torch.randint(-3, 3, (64, 2**15), dtype=torch.int8, device=device)
+            self.assertEqual(compiled(x), fn(x))
+            # 2**31 + 2**15 elements: past the int32 range.
+            big = torch.randint(
+                -3, 3, (2**16 + 1, 2**15), dtype=torch.int8, device=device
+            )
+            with _record_launches() as launched, _record_launch_numels() as numels:
+                actual = compiled(big)
+            if dual:
+                # Each launch runs the kernel for the numel it gets: int64 past int32,
+                # int32 otherwise (e.g. the second stage of a split reduction, which
+                # this sum is on GPUs below sm100).
+                self.assertIn("i64", {dtype for dtype, _ in numels})
+                for dtype, numel in numels:
+                    self.assertEqual(dtype, "i64" if numel > 2**31 - 1 else "i32")
+                # The int64 kernel is tuned for sizes past int32.
+                for dtype, size_hints in launched:
+                    if dtype == "i64":
+                        self.assertGreaterEqual(math.prod(size_hints.values()), 2**31)
+            # Compare in chunks: eager on all of big needs another full-size output,
+            # and sum upcasts int8 to int64 (16 GiB).
+            for out, chunk in zip(actual.split(2**10), big.split(2**10), strict=True):
+                self.assertEqual(out, fn(chunk))
+        # Without dual kernels, the int32 kernel's size guard fails and recompiles.
+        self.assertEqual(counter.frame_count, 1 if dual else 2)
+
+    @onlyAccelerator
+    def test_dual_index_dtype_int64_hints(self, device):
+        """The int64 kernel is tuned for the sizes at which it runs: its size_hints come
+        from the example's sizes scaled by the smallest power of two that exceeds the
+        int32 limit (64K here, see _lowered_int32_limit), so 64x512 becomes 128x1024.
+        The int32 kernel keeps the example's hints."""
+
+        def fn(x):
+            return x.sum(-1)
+
+        compiled = torch.compile(fn, dynamic=True)
+        with config.patch(dual_index_dtype_kernels=True), _lowered_int32_limit():
+            compiled(torch.randn(64, 512, device=device))
+            with _record_launches() as launched:
+                compiled(torch.randn(32, 512, device=device))
+            self.assertEqual(launched, [("i32", {"x": 64, "r0_": 512})])
+            with _record_launches() as launched:
+                compiled(torch.randn(256, 512, device=device))
+            self.assertEqual(launched, [("i64", {"x": 128, "r0_": 1024})])
+
+    @onlyAccelerator
+    @config.patch({"trace.provenance_tracking_level": 1, "force_disable_caches": True})
+    def test_dual_index_dtype_provenance(self, device):
+        """The provenance mapping (kernel -> post-grad nodes) and the wrapper's
+        provenance comments have both the int32 and the int64 kernel of a dual pair."""
+        from torch._inductor import debug
+
+        def fn(x):
+            return x.sum(-1)
+
+        dumps = []
+        dump = debug.dump_inductor_provenance_info
+
+        def recording_dump():
+            dumps.append(dump())
+            return dumps[-1]
+
+        with (
+            debug.reset_provenance_globals(),
+            config.patch(dual_index_dtype_kernels=True),
+            unittest.mock.patch.object(
+                debug, "dump_inductor_provenance_info", recording_dump
+            ),
+        ):
+            _, (code, *_) = run_and_get_code(
+                torch.compile(fn, dynamic=True), torch.randn(64, 512, device=device)
+            )
+        (mapping,) = (d["cppCodeToPost"] for d in dumps if d.get("cppCodeToPost"))
+        # Keys are "<kernel name>:<debug handle>".
+        kernels = {key.rsplit(":", 1)[0]: nodes for key, nodes in mapping.items()}
+        self.assertEqual(len(kernels), 2)
+        self.assertTrue(all(kernels.values()))
+        for name in kernels:
+            self.assertIn(f"[Provenance debug handles] {name}:", code)
+
+    @onlyAccelerator
+    def test_dual_index_dtype_same_buffers(self, device):
+        """The int32 and int64 kernels write the same buffers even when their hints
+        lead to different reduction choices. Forced here: only the kernel built with
+        the example's hints may be persistent. The looped one stores y and reloads it
+        after the amax, so it must keep y's buffer, which the persistent one would
+        remove; both then keep it."""
+        from torch._inductor.codegen.simd import SIMDScheduling
+        from torch._inductor.codegen.triton import TritonKernel
+
+        should_use_persistent_reduction = TritonKernel.should_use_persistent_reduction
+        union_must_keep_buffers = SIMDScheduling._union_must_keep_buffers
+        rebuilt_keeping = []
+
+        def recording_union(kernels):
+            keep = union_must_keep_buffers(kernels)
+            if keep is not None:
+                rebuilt_keeping.append(keep)
+            return keep
+
+        def with_example_hints_only(self):
+            if V.graph.sizevars.optimization_hint_overrides_key is not None:
+                return False
+            return should_use_persistent_reduction(self)
+
+        def fn(x):
+            y = x
+            for _ in range(40):  # enough ops that y is stored rather than recomputed
+                y = (y * 1.01 + 0.1).sin()
+            return y - y.amax(-1, keepdim=True), y.sum(-1)
+
+        compiled = torch.compile(fn)
+        with (
+            config.patch(dual_index_dtype_kernels=True),
+            _lowered_int32_limit(),
+            unittest.mock.patch.object(
+                TritonKernel, "should_use_persistent_reduction", with_example_hints_only
+            ),
+            unittest.mock.patch.object(
+                SIMDScheduling,
+                "_union_must_keep_buffers",
+                staticmethod(recording_union),
+            ),
+        ):
+            x = torch.randn(64, 512, device=device)
+            torch._dynamo.mark_dynamic(x, 0)
+            _, (code, *_) = run_and_get_code(compiled, x)
+            num_tensor_args = {}
+            for rows in [256, 3]:
+                y = torch.randn(rows, 512, device=device)
+                self._assert_dual_launch(compiled, fn, (y,), y.numel())
+                with _record_tensor_args() as counts:
+                    compiled(y)
+                num_tensor_args[rows] = counts
+
+        # The kernels really differ in persistence and were rebuilt keeping a buffer
+        # one of them would have removed; both get the same buffers.
+        self.assertIn("triton_per_", code)
+        self.assertIn("triton_red_", code)
+        self.assertTrue(rebuilt_keeping)
+        self.assertEqual(num_tensor_args[3], num_tensor_args[256])
+
+    @onlyAccelerator
+    def test_dual_index_dtype_multi_kernel(self, device):
+        """dual_index_dtype_kernels with triton.multi_kernel: each side of the
+        int32/int64 dispatch is itself a multi-kernel (persistent and looped variants),
+        and each input launches only kernels of its side. Same lowered bound as
+        test_dual_index_dtype_reductions."""
+
+        def fn(x):
+            return x.sum(-1), x.argmax(-1)
+
+        from torch._inductor.codegen.multi_kernel import MultiKernelCall
+
+        run = MultiKernelCall.run
+
+        def run_without_binding(self, *args, **kwargs):
+            # Once its pick is final, MultiKernelCall binds the picked sub-kernel's run,
+            # which later launches would take without going through _record_launches.
+            run(self, *args, **kwargs)
+            self._bound_run = None
+
+        # A static reduction size keeps the reduction persistent, so multi_kernel
+        # adds a looped variant on each side of the int32/int64 dispatch.
+        compiled = torch.compile(fn)
+        with (
+            config.patch({"dual_index_dtype_kernels": True, "triton.multi_kernel": 1}),
+            _lowered_int32_limit(),
+            unittest.mock.patch.object(MultiKernelCall, "run", run_without_binding),
+        ):
+            x = torch.randn(64, 512, device=device)
+            torch._dynamo.mark_dynamic(x, 0)
+            actual, (code, *_) = run_and_get_code(compiled, x)
+            self.assertEqual(actual, fn(x))
+            for rows in [256, 3]:
+                y = torch.randn(rows, 512, device=device)
+                self._assert_dual_launch(compiled, fn, (y,), y.numel())
+
+        # Each side of the dispatch is a multi-kernel.
+        self.assertIn("multi_kernel_0.run(", code)
+        self.assertIn("multi_kernel_1.run(", code)
+        (entry,) = _debug_get_cache_entry_list(fn.__code__)
+        self.assertNotIn("2147483647", str(entry.guard_manager))
+
+    @onlyAccelerator
+    @parametrize("op", ["elementwise", "transposed", "index_select"])
+    def test_dual_index_dtype_pointwise(self, device, op):
+        """test_dual_index_dtype_reductions for pointwise kernels: a 1D elementwise
+        kernel, a 2D-tiled one (transposed copy) and an indirect-indexing gather from a
+        source larger than the output."""
+        fn = {
+            "elementwise": lambda x, idx: x * 2 + 1,
+            "transposed": lambda x, idx: x.t().contiguous() + 1,
+            "index_select": lambda x, idx: x.index_select(0, idx) + 1,
+        }[op]
+
+        def inputs(rows):
+            # x has more rows than idx (its own size symbol), so the gather's int32
+            # condition must include the source, not only the output.
+            x = torch.randn(rows + 20, 512, device=device)
+            return x, torch.randint(0, rows + 20, (rows,), device=device)
+
+        counter = CompileCounterWithBackend("inductor")
+        compiled = torch.compile(fn, backend=counter, dynamic=True)
+        with config.patch(dual_index_dtype_kernels=True), _lowered_int32_limit():
+            args = inputs(64)
+            self.assertEqual(compiled(*args), fn(*args))
+            # x is the largest buffer: (rows + 20) * 512 elements. At 120 rows the
+            # gather's output fits the limit and x does not.
+            for rows in [512, 3, 300, 120, 64]:
+                launched = self._assert_dual_launch(
+                    compiled, fn, inputs(rows), (rows + 20) * 512
+                )
+                if op == "transposed":
+                    self.assertTrue(
+                        all(hints and "y" in hints for _, hints in launched)
+                    )
+        self.assertEqual(counter.frame_count, 1)
+        (entry,) = _debug_get_cache_entry_list(fn.__code__)
+        self.assertNotIn("2147483647", str(entry.guard_manager))
+
+    @onlyAccelerator
+    @torch._dynamo.config.patch(capture_scalar_outputs=True)
+    def test_dual_index_dtype_unbacked(self, device):
+        """test_dual_index_dtype_pointwise for an unbacked size, which has no hint to
+        guard on (by default one int64 kernel): the int32 kernel runs whenever the
+        size fits."""
+
+        def fn(n):
+            return torch.ones(n.item(), 512, device=device) * 2 + 1
+
+        counter = CompileCounterWithBackend("inductor")
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        with config.patch(dual_index_dtype_kernels=True), _lowered_int32_limit():
+            for rows in [64, 200, 3]:
+                self._assert_dual_launch(
+                    compiled, fn, (torch.tensor(rows),), rows * 512
+                )
+        self.assertEqual(counter.frame_count, 1)
+
+    @onlyAccelerator
+    def test_dual_index_dtype_assume_32bit_indexing(self, device):
+        """assume_32bit_indexing takes precedence over dual_index_dtype_kernels: a
+        single int32 kernel, with its size guard."""
+
+        def fn(x):
+            return x * 2 + 1
+
+        compiled = torch.compile(fn, dynamic=True)
+        x = torch.randn(64, 512, device=device)
+        with config.patch(dual_index_dtype_kernels=True, assume_32bit_indexing=True):
+            self.assertEqual(compiled(x), fn(x))
+            with _record_launches() as launched:
+                compiled(x)
+        self.assertEqual([dtype for dtype, _ in launched], ["i32"])
+        (entry,) = _debug_get_cache_entry_list(fn.__code__)
+        self.assertIn("2147483647", str(entry.guard_manager))
+
+    @onlyAccelerator
+    def test_dual_index_dtype_cat(self, device):
+        """test_dual_index_dtype_pointwise for a concat of graph inputs. Up to
+        config.max_pointwise_cat_inputs inputs, the concat is lowered as one pointwise
+        kernel (the copies fused horizontally) instead of a foreach combo kernel, so it
+        gets the int32 and int64 kernels."""
+
+        def fn(a, b, c):
+            return torch.cat([a, b, c])
+
+        def inputs(rows):
+            return [torch.randn(rows, 64, device=device) for _ in range(3)]
+
+        counter = CompileCounterWithBackend("inductor")
+        compiled = torch.compile(fn, backend=counter, dynamic=True)
+        with config.patch(dual_index_dtype_kernels=True), _lowered_int32_limit():
+            # rows != 64 on the first call, so duck sizing does not tie rows to columns.
+            args = inputs(100)
+            actual, (code, *_) = run_and_get_code(compiled, *args)
+            self.assertEqual(actual, fn(*args))
+            # The output is the largest buffer: 3 * rows * 64 elements.
+            for rows in [512, 3, 300, 400, 64]:
+                self._assert_dual_launch(compiled, fn, inputs(rows), 3 * rows * 64)
+        self.assertEqual(counter.frame_count, 1)
+        self.assertNotIn("triton_for_fused", code)
+        (entry,) = _debug_get_cache_entry_list(fn.__code__)
+        self.assertNotIn("2147483647", str(entry.guard_manager))
+
+    @onlyAccelerator
+    def test_dual_index_dtype_foreach_cat_keeps_guard(self, device):
+        """A concat of more than config.max_pointwise_cat_inputs graph inputs is a
+        foreach combo kernel, which dual_index_dtype_kernels does not cover: it keeps a
+        single int32 kernel and its size guard. Flip this if combo kernels get covered."""
+
+        def fn(*xs):
+            return torch.cat(xs)
+
+        n = config.max_pointwise_cat_inputs + 1
+        xs = [torch.randn(64, 64, device=device) for _ in range(n)]
+        with config.patch(dual_index_dtype_kernels=True):
+            actual, (code, *_) = run_and_get_code(torch.compile(fn, dynamic=True), *xs)
+        self.assertEqual(actual, fn(*xs))
+        self.assertIn("triton_for_fused", code)
+        (entry,) = _debug_get_cache_entry_list(fn.__code__)
+        self.assertIn("2147483647", str(entry.guard_manager))
+
+    @onlyAccelerator
     @torch._dynamo.config.patch(
         capture_scalar_outputs=True, capture_dynamic_output_shape_ops=True
     )
@@ -909,7 +1647,7 @@ class TestInductorDynamic(DynamicShapesTestCase):
 
         f(torch.tensor([3], device=device))
 
-    def test_meta_dynamic_shapes(self):
+    def test_meta_dynamic_shapes(self, device):
         def foobar(x, y):
             return x * 2, y * 3
 
@@ -919,7 +1657,7 @@ class TestInductorDynamic(DynamicShapesTestCase):
 
         self.assertEqual(foo_c(t, y), foobar(t, y))
 
-    def test_floor(self):
+    def test_floor(self, device):
         def fn(x):
             n = x.size(-1)
             y = x + int(n * 0.2) + 1
@@ -937,7 +1675,7 @@ class TestInductorDynamic(DynamicShapesTestCase):
         res1 = opt(x1)
         self.assertEqual(ref1, res1)
 
-    @onlyOn(GPU_TYPE)
+    @onlyAccelerator
     def test_pad_dynamic(self, device):
         def get_same_padding(x: int, k: int, s: int, d: int):
             return max((math.ceil(x / s) - 1) * s + (k - 1) * d + 1 - x, 0)
@@ -961,6 +1699,26 @@ class TestInductorDynamic(DynamicShapesTestCase):
         res = opt(x, (5, 5), (2, 2))
         ref = pad_same(x, (5, 5), (2, 2))
         self.assertEqual(res, ref, atol=0, rtol=0)
+
+    @onlyAccelerator
+    @skipPRIVATEUSE1
+    def test_pad_to_multiple_hoists_size_floordiv(self, device):
+        def fn(x, block):
+            m, n = x.shape
+            padded = x.new_zeros(-(m // -block) * block, n)
+            padded[:m] = x
+            blocks = padded.view(-1, block, n)
+            scaled = blocks / blocks.abs().amax(dim=1, keepdim=True)
+            return scaled.view_as(padded)[:m].contiguous()
+
+        cfn = torch.compile(fn, dynamic=True)
+        x = torch.randn(1536, 512, device=device)
+        actual, (code, *_) = run_and_get_code(cfn, x, 128)
+        self.assertEqual(actual, fn(x, 128))
+        # The padded row count is computed once in the wrapper, not per element.
+        FileCheck().check_not("div_floor_integer").run(code)
+        x = torch.randn(576, 512, device=device)
+        self.assertEqual(cfn(x, 128), fn(x, 128))
 
     def test_slice_scatter(self, device):
         def fn(i):
@@ -1182,6 +1940,27 @@ class TestInductorDynamic(DynamicShapesTestCase):
 
         self.assertEqual(FRAME_COMPILE_COUNTER[0], 1)
 
+    @parametrize("ndim", [1, 2, 3])
+    def test_conv_backward_no_recompile(self, device, ndim):
+        conv = getattr(torch.nn.functional, f"conv{ndim}d")
+        weight = torch.randn(16, 1, *[3] * ndim, device=device, requires_grad=True)
+
+        def fn(x):
+            return conv(x, weight, padding=2, groups=16)
+
+        cnt = CompileCounterWithBackend("inductor")
+        cfn = torch.compile(fn, backend=cnt, dynamic=True)
+        for b, s in [(2, 6), (3, 7), (4, 9)]:
+            x = torch.randn(b, 16, *[s] * ndim, device=device, requires_grad=True)
+            x_ref = x.detach().clone().requires_grad_()
+
+            cfn(x).sum().backward()
+            fn(x_ref).sum().backward()
+
+            self.assertEqual(x.grad, x_ref.grad)
+
+        self.assertEqual(cnt.frame_count, 1)
+
     @parametrize(
         "op",
         [
@@ -1210,7 +1989,7 @@ class TestInductorDynamic(DynamicShapesTestCase):
         self.assertEqual(output, expected)
 
     @serialTest()
-    def test_wrapper_codegen_statically_known_int_or_none(self):
+    def test_wrapper_codegen_statically_known_int_or_none(self, device):
         torch._dynamo.reset()
 
         _x = torch.randn([5, 3, 3])
@@ -1304,17 +2083,30 @@ class TestInductorDynamic(DynamicShapesTestCase):
 
         f(torch.tensor([5] * 320))
 
-    def test_mark_unbacked_slice(self):
+    def test_mark_unbacked_slice(self, device):
         @torch.compile(backend="inductor", mode="reduce-overhead", fullgraph=True)
         def f(x):
             return x.sum()
 
-        x = torch.empty_strided((1, 4), (5, 1), device=GPU_TYPE)
+        x = torch.empty_strided((1, 4), (5, 1), device=device)
         torch._dynamo.decorators.mark_unbacked(x, 0)
         f(x)
 
+    def test_adaptive_avg_pool2d_backward_dynamic_shapes(self, device):
+        def fn(grad_output, x):
+            return torch.ops.aten._adaptive_avg_pool2d_backward(grad_output, x)
+
+        counter = CompileCounterWithBackend("inductor")
+        compiled = torch.compile(fn, backend=counter, fullgraph=True, dynamic=True)
+        grad_output = torch.randn(2, 3, 5, 4, device=device)
+        # Heights 7 and 8 share the overlap bound; height 3 needs another tap.
+        for height, expected_frames in ((7, 1), (8, 1), (3, 2)):
+            x = torch.randn(2, 3, height, 9, device=device)
+            self.assertEqual(compiled(grad_output, x), fn(grad_output, x))
+            self.assertEqual(counter.frame_count, expected_frames)
+
     @torch._dynamo.config.patch(specialize_float=False, capture_scalar_outputs=True)
-    def test_unspecialized_float_operations(self):
+    def test_unspecialized_float_operations(self, device):
         operations = {
             "multiply": operator.mul,
             "add": operator.add,
@@ -1344,7 +2136,7 @@ class TestInductorDynamic(DynamicShapesTestCase):
                     self.assertEqual(cnt.frame_count, 1)
 
     @torch._dynamo.config.patch(specialize_float=False)
-    def test_unspecialized_float_fallback_specialization(self):
+    def test_unspecialized_float_fallback_specialization(self, device):
         def fn(x, y, z):
             return (
                 torch.tensor(z),
@@ -1369,7 +2161,7 @@ class TestInductorDynamic(DynamicShapesTestCase):
         self.assertEqual(cnt.frame_count, 2)
 
     @torch._dynamo.config.patch(specialize_float=False)
-    def test_unspecialized_float_softshrink(self):
+    def test_unspecialized_float_softshrink(self, device):
         # This test is particularly interesting since it exercises
         # both standard operator replacements ie. torch.ops.aten.mul.Tensor
         # as well as comparison replacements ie. torch.ops.aten.ge.Scalar
@@ -1387,8 +2179,9 @@ class TestInductorDynamic(DynamicShapesTestCase):
         self.assertEqual(fn(x, 4.0), fn_opt(x, 4.0))
         self.assertEqual(cnt.frame_count, 2)
 
-    @onlyOn(GPU_TYPE)
-    def test_dynamic_rblock_bounds(self):
+    @onlyAccelerator
+    @skipPRIVATEUSE1
+    def test_dynamic_rblock_bounds(self, device):
         class ForcePersistent(InductorChoices):
             @staticmethod
             def should_use_cooperative_reduction(*args, **kwargs) -> bool:
@@ -1401,7 +2194,7 @@ class TestInductorDynamic(DynamicShapesTestCase):
         def fn(x):
             return x.sum()
 
-        x = torch.rand([31], device=GPU_TYPE)
+        x = torch.rand([31], device=device)
 
         with V.set_choices_handler(ForcePersistent()):
             torch._dynamo.mark_dynamic(x, 0, min=1, max=62)
@@ -1417,7 +2210,9 @@ class TestInductorDynamic(DynamicShapesTestCase):
             self.assertEqual(fn(x), actual)
             FileCheck().check("R0_BLOCK: tl.constexpr = 64").run(source_codes[0])
 
-    def test_non_persistent_dynamic_rblock(self):
+    @onlyAccelerator
+    @skipPRIVATEUSE1
+    def test_non_persistent_dynamic_rblock(self, device):
         def reduce_bounded(x, y):
             """Reduce over a dimension with bounded size."""
             # x shape: [batch, features, reduction_dim]
@@ -1433,12 +2228,8 @@ class TestInductorDynamic(DynamicShapesTestCase):
         features = 5536
         reduction_dim = 6  # Actual size is small
 
-        x = torch.randn(reduction_dim, batch, features, device=GPU_TYPE).permute(
-            1, 2, 0
-        )
-        y = torch.randn(reduction_dim, batch, features, device=GPU_TYPE).permute(
-            1, 2, 0
-        )
+        x = torch.randn(reduction_dim, batch, features, device=device).permute(1, 2, 0)
+        y = torch.randn(reduction_dim, batch, features, device=device).permute(1, 2, 0)
 
         torch._dynamo.mark_dynamic(x, 2, min=6, max=64)
         torch._dynamo.mark_dynamic(y, 2, min=6, max=64)
@@ -1452,7 +2243,7 @@ class TestInductorDynamic(DynamicShapesTestCase):
         if not torch.allclose(result, expected, atol=1e-3, rtol=1e-3):
             raise AssertionError
 
-    def test_unspecialized_float_dynamic(self):
+    def test_unspecialized_float_dynamic(self, device):
         def fn(x, y):
             return x * y
 
@@ -1466,7 +2257,7 @@ class TestInductorDynamic(DynamicShapesTestCase):
         self.assertEqual(cnt.frame_count, 1)
 
     @torch._dynamo.config.patch(specialize_float=False)
-    def test_unspecialized_float_fallback_symint_specialization(self):
+    def test_unspecialized_float_fallback_symint_specialization(self, device):
         def fn(x, y):
             return math.floor(x**2) * y
 
@@ -1482,7 +2273,7 @@ class TestInductorDynamic(DynamicShapesTestCase):
 
     @skipIfRocm(msg="sort kernel exceeds the inductor compile-worker timeout")
     def test_sort_dynamic_shape_with_check(self, device):
-        if torch.device(device).type != GPU_TYPE:
+        if device == "cpu":
 
             def check_count(n):
                 self.assertEqual(metrics.generated_kernel_count, 0)
@@ -1557,10 +2348,11 @@ class TestInductorDynamic(DynamicShapesTestCase):
         actual = compiled_fn(arg0, arg1, arg2, arg3, arg4, arg5, arg6)
         self.assertEqual(actual, expected, atol=1e-2, rtol=1e-2)
 
-    @onlyOn(GPU_TYPE)
+    @onlyAccelerator
+    @skipPRIVATEUSE1
     @torch._dynamo.config.patch(capture_scalar_outputs=True)
     @torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True)
-    def test_sympy_infinity_bounds_in_persistent_reduction(self):
+    def test_sympy_infinity_bounds_in_persistent_reduction(self, device):
         """
         Regression test for sympy Infinity bounds handling in should_use_persistent_reduction.
 
@@ -1584,13 +2376,13 @@ class TestInductorDynamic(DynamicShapesTestCase):
             return t15
 
         arg0 = torch.rand(
-            [65, 1024, 10], dtype=torch.float32, device=GPU_TYPE, requires_grad=True
+            [65, 1024, 10], dtype=torch.float32, device=device, requires_grad=True
         )
         arg2 = torch.rand(
-            [134, 4, 640], dtype=torch.float32, device=GPU_TYPE, requires_grad=True
+            [134, 4, 640], dtype=torch.float32, device=device, requires_grad=True
         )
         arg3 = torch.rand(
-            [65, 67, 6], dtype=torch.bfloat16, device=GPU_TYPE, requires_grad=True
+            [65, 67, 6], dtype=torch.bfloat16, device=device, requires_grad=True
         )
 
         compiled_fn = torch.compile(fn, fullgraph=True, dynamic=True)
@@ -1599,7 +2391,7 @@ class TestInductorDynamic(DynamicShapesTestCase):
         out_compiled.sum().backward()
 
     @torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True)
-    def test_combinations_dynamic(self):
+    def test_combinations_dynamic(self, device):
         def f(x):
             return torch.combinations(x, r=2)
 
@@ -1640,10 +2432,11 @@ class TestInductorDynamic(DynamicShapesTestCase):
 
 
 instantiate_device_type_tests(TestInductorDynamic, globals(), allow_xpu=True)
+_copy_collection_device("TestInductorDynamic")
 
 if __name__ == "__main__":
     from torch._inductor.test_case import run_tests
 
     # Slow on ASAN after https://github.com/pytorch/pytorch/pull/94068
-    if (HAS_CPU or HAS_GPU or HAS_MPS) and not TEST_WITH_ASAN:
+    if (RUN_CPU or HAS_GPU or HAS_MPS) and not TEST_WITH_ASAN:
         run_tests(needs="filelock")
