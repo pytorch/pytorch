@@ -2771,8 +2771,8 @@ class FakeTensorMode(TorchDispatchMode, metaclass=abc.ABCMeta):
         else:
             self.static_shapes = shape_env is None
 
-        # This is temporarily patched to True in Dynamo to grandfather in some
-        # places where we unconditionally allow scalar outputs, TO BE REMOVED
+        # Inductor temporarily enables this while tracing and replaying the
+        # compiler-generated loops in scan and map lowering.
         self.allow_scalar_outputs = False
 
         self._allow_unsafe_data_ptr_access = (

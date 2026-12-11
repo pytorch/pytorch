@@ -1,5 +1,6 @@
 # mypy: allow-untyped-decorators
 # mypy: allow-untyped-defs
+import contextlib
 import functools
 import itertools
 import logging
@@ -93,7 +94,7 @@ from ..utils import (
     is_view,
     OPTIMUS_EXCLUDE_POST_GRAD,
 )
-from ..virtualized import V
+from ..virtualized import NullHandler, V
 from .b2b_gemm import B2B_GEMM_PASS
 from .control_dependencies import control_deps, preserve_node_ordering
 from .ddp_fusion import fuse_ddp_communication
@@ -808,6 +809,22 @@ def _unbound_shape_symbol_bindings(graph: fx.Graph, node: fx.Node) -> list[fx.No
     return [defs[s] for s in sorted(defs, key=lambda s: s.name)]
 
 
+@contextlib.contextmanager
+def _allow_scalar_outputs_temporarily() -> Iterator[None]:
+    """Allow reading the internal loop counter while tracing the lowering."""
+    fake_mode = V.fake_mode
+    if fake_mode is None or isinstance(fake_mode, NullHandler):
+        yield
+        return
+
+    previous = fake_mode.allow_scalar_outputs
+    fake_mode.allow_scalar_outputs = True
+    try:
+        yield
+    finally:
+        fake_mode.allow_scalar_outputs = previous
+
+
 def decompose_map_to_while_loop(gm: torch.fx.GraphModule):
     """This is similar to decompose_scan_to_while_loop."""
     graph_pass = PatternMatcherPass()
@@ -907,9 +924,12 @@ def decompose_map_to_while_loop(gm: torch.fx.GraphModule):
         lower_to_while_loop_args, tree_spec = pytree.tree_flatten(
             (fx_xs, fx_additional_inputs, fx_shape_symbols)
         )
-        match.replace_by_example(
-            lower_to_while_loop, lower_to_while_loop_args, run_functional_passes=False
-        )
+        with _allow_scalar_outputs_temporarily():
+            match.replace_by_example(
+                lower_to_while_loop,
+                lower_to_while_loop_args,
+                run_functional_passes=False,
+            )
 
     graph_pass.apply(gm)
 
@@ -1140,11 +1160,12 @@ def decompose_scan_to_while_loop(gm: torch.fx.GraphModule):
                 _unbound_shape_symbol_bindings(gm.graph, cur_node),
             )
         )
-        match.replace_by_example(
-            lower_to_while_loop,
-            lower_to_while_loop_args,
-            run_functional_passes=False,
-        )
+        with _allow_scalar_outputs_temporarily():
+            match.replace_by_example(
+                lower_to_while_loop,
+                lower_to_while_loop_args,
+                run_functional_passes=False,
+            )
 
     graph_pass.apply(gm)
 

@@ -2188,6 +2188,34 @@ class ScanModels:
 
 
 class ScanTests(TestCase):
+    @parametrize("device", ["cpu"] + ([GPU_TYPE] if HAS_GPU else []))
+    @parametrize("requires_grad", [False, True])
+    @torch._dynamo.config.patch("capture_scalar_outputs", False)
+    def test_scan_without_scalar_capture(self, device, requires_grad):
+        def fn(init, xs, weight):
+            def combine(carry, elem):
+                next_carry = (carry @ weight + elem).sin()
+                return next_carry, next_carry + elem
+
+            return scan(combine, init, xs)
+
+        init = torch.randn(4, 4, device=device, requires_grad=requires_grad)
+        eager_init = init.detach().clone().requires_grad_(requires_grad)
+        xs = torch.randn(3, 4, 4, device=device)
+        weight = torch.randn(4, 4, device=device)
+        # fullgraph=True would implicitly enable scalar capture.
+        counter = torch._dynamo.testing.CompileCounterWithBackend("inductor")
+        with torch.set_grad_enabled(requires_grad):
+            actual = torch.compile(fn, backend=counter)(init, xs, weight)
+            expected = fn(eager_init, xs, weight)
+            self.assertEqual(counter.frame_count, 1)
+            self.assertEqual(actual, expected)
+            if requires_grad:
+                loss_fn(actual).backward()
+                loss_fn(expected).backward()
+                self.assertIsNotNone(eager_init.grad)
+                self.assertEqual(init.grad, eager_init.grad)
+
     def _run_test(
         self,
         model,
@@ -2563,6 +2591,29 @@ class MapModels:
 
 
 class MapTests(TestCase):
+    @parametrize("device", ["cpu"] + ([GPU_TYPE] if HAS_GPU else []))
+    @parametrize("requires_grad", [False, True])
+    @torch._dynamo.config.patch("capture_scalar_outputs", False)
+    def test_map_without_scalar_capture(self, device, requires_grad):
+        def fn(xs, weight):
+            return torch._higher_order_ops.map(lambda x, w: (x @ w).sin(), xs, weight)
+
+        xs = torch.randn(3, 4, 4, device=device, requires_grad=requires_grad)
+        eager_xs = xs.detach().clone().requires_grad_(requires_grad)
+        weight = torch.randn(4, 4, device=device)
+        # fullgraph=True would implicitly enable scalar capture.
+        counter = torch._dynamo.testing.CompileCounterWithBackend("inductor")
+        with torch.set_grad_enabled(requires_grad):
+            actual = torch.compile(fn, backend=counter)(xs, weight)
+            expected = fn(eager_xs, weight)
+            self.assertEqual(counter.frame_count, 1)
+            self.assertEqual(actual, expected)
+            if requires_grad:
+                loss_fn(actual).backward()
+                loss_fn(expected).backward()
+                self.assertIsNotNone(eager_xs.grad)
+                self.assertEqual(xs.grad, eager_xs.grad)
+
     def _run_test(
         self,
         model,
