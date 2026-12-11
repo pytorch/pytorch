@@ -3023,6 +3023,74 @@ class TestFlyDSLMXFPDevice(TestCase):
 
 instantiate_device_type_tests(TestFlyDSLMXFPDevice, globals(), only_for="cuda")
 
+
+@unittest.skipIf(
+    not torch.version.hip or not flydsl_utils.runtime_available(),
+    "requires ROCm and FlyDSL",
+)
+class TestFlyDSLFullTileDevice(TestCase):
+    def setUp(self):
+        super().setUp()
+        if torch.cuda.get_device_properties().gcnArchName.split(":")[0] != "gfx950":
+            self.skipTest("requires gfx950")
+        torch.manual_seed(2026)
+
+    @largeTensorTest("1GB", device="cuda")
+    @parametrize("dtype", (torch.bfloat16, torch.float16))
+    def test_full_tile_refill_waits_for_lds_reads(self, device, dtype):
+        import flydsl.compiler as flyc
+        import flydsl.expr as fx
+
+        from torch._inductor.kernel.vendored_templates.flydsl.kernels.gemm_gfx950 import (
+            GEMM_DTYPE_BF16,
+            GEMM_DTYPE_FP16,
+            gemm_gfx950,
+            make_gemm_gfx950_param,
+        )
+
+        # The main loop refills the LDS stage that the previous iteration read.
+        # This small tile puts many workgroups on each CU, so an LDS read still
+        # queued at the barrier can return the refilled data (K tile kt + 2
+        # instead of kt) unless the barrier waits for LDS reads.
+        # Inputs in {-1, 0, 1} keep every output exact.
+        m = n = 4096
+        k = 1024
+        param = make_gemm_gfx950_param(
+            dtype_id=GEMM_DTYPE_BF16 if dtype == torch.bfloat16 else GEMM_DTYPE_FP16,
+            tile_m=64,
+            tile_n=64,
+            tile_k=64,
+            stages=2,
+            m_waves=2,
+            n_waves=2,
+            group_m=0,
+            use_half_tile_interleaved=False,
+            a_is_transposed=False,
+            b_is_transposed=True,
+        )
+        a = torch.randint(-1, 2, (m, k), device=device).to(dtype)
+        b = torch.randint(-1, 2, (n, k), device=device).to(dtype).t()
+        expected = (a.double() @ b.double()).to(dtype)
+        out = torch.empty(m, n, device=device, dtype=dtype)
+        args = [flyc.from_torch_tensor(t).mark_layout_dynamic() for t in (out, a, b)]
+        args.extend((param, fx.Stream(torch.cuda.current_stream(device).cuda_stream)))
+        launch = flyc.compile(gemm_gfx950, *args)
+        bad_launches = torch.zeros((), dtype=torch.int64, device=device)
+        launches = 500
+        for _ in range(launches):
+            out.fill_(float("nan"))
+            launch(*args)
+            bad_launches += (out != expected).any()
+        bad_launches = bad_launches.item()
+        self.assertEqual(
+            bad_launches,
+            0,
+            msg=f"{bad_launches} of {launches} launches are not exact",
+        )
+
+
+instantiate_device_type_tests(TestFlyDSLFullTileDevice, globals(), only_for="cuda")
+
 if __name__ == "__main__":
     from torch._inductor.test_case import run_tests
 
