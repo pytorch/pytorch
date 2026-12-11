@@ -760,6 +760,80 @@ class WhileLoopStackOutputOp(HigherOrderOperator):
 # while_loop(cond_fn, body_fn, (idx, init_grad_carries, init_grad_additional_inputs,), (fw_additional_inputs, fw_inps))
 
 
+def _carries_needing_grad(
+    body_fn: Callable,
+    carries: tuple,
+    additional_inputs: tuple,
+    differentiable: list[bool],
+    include_key_set: torch._C.DispatchKeySet,
+    exclude_key_set: torch._C.DispatchKeySet,
+) -> list[bool]:
+    """Which carries need grad once the body has run until nothing changes.
+
+    One body step runs on fake tensors with the forward's dispatch keys (e.g.
+    autocast), like materialize_as_graph traces the body: no compute, no RNG,
+    no user modes, and no autocast cache entries.
+    """
+    from torch._dispatch.python import suspend_functionalization
+    from torch._subclasses.functional_tensor import disable_functional_mode
+    from torch.fx.experimental.proxy_tensor import disable_autocast_cache
+
+    needs_grad = [
+        isinstance(carry, torch.Tensor) and carry.requires_grad for carry in carries
+    ]
+    if all(needs or not diff for needs, diff in zip(needs_grad, differentiable)):
+        return needs_grad
+
+    fake_mode = _find_or_create_fake_mode()
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(suspend_functionalization())
+        stack.enter_context(disable_functional_mode())
+        stack.enter_context(torch.utils._python_dispatch._disable_current_modes())
+        # Force the forward's keys first: pushing the fake mode afterwards turns
+        # the Python key back on for it.
+        stack.enter_context(
+            torch._C._ForceDispatchKeyGuard(include_key_set, exclude_key_set)
+        )
+        stack.enter_context(fake_mode)
+        stack.enter_context(disable_autocast_cache())
+        stack.enter_context(torch.enable_grad())
+        # Data-dependent ops in the body create unbacked symbols that no traced
+        # output uses.
+        if fake_mode.shape_env is not None:
+            stack.enter_context(fake_mode.shape_env.ignore_fresh_unbacked_symbols())
+
+        def to_fake(t):
+            # Only metadata and requires_grad matter; bool tensors too.
+            if not isinstance(t, torch.Tensor):
+                return t
+            return torch.empty_strided(
+                t.size(),
+                t.stride(),
+                dtype=t.dtype,
+                device=t.device,
+                requires_grad=t.requires_grad,
+            )
+
+        with disable_proxy_modes_tracing():
+            fake_carries = [to_fake(carry) for carry in carries]
+            fake_additional_inputs = [to_fake(inp) for inp in additional_inputs]
+        while True:
+            probe = [
+                carry.detach().requires_grad_(needs)
+                if isinstance(carry, torch.Tensor) and diff
+                else carry
+                for carry, needs, diff in zip(fake_carries, needs_grad, differentiable)
+            ]
+            outs = body_fn(*probe, *fake_additional_inputs)
+            updated = [
+                needs or (isinstance(out, torch.Tensor) and out.requires_grad)
+                for needs, out in zip(needs_grad, outs)
+            ]
+            if updated == needs_grad:
+                return needs_grad
+            needs_grad = updated
+
+
 class WhileLoopAutogradOp(torch.autograd.Function):
     @staticmethod
     # pyrefly: ignore [bad-override]
@@ -883,38 +957,14 @@ class WhileLoopAutogradOp(torch.autograd.Function):
         # an additional input) after some iterations, and its gradient has to flow
         # through the replay. Find those carries as a fixpoint over one body step,
         # so carries that never reach anything with grad keep requires_grad=False.
-        # The probe runs with the forward's dispatch keys (e.g. autocast), and only
-        # while some differentiable carry still lacks grad. The Python and Fake keys
-        # are left out: the forward's modes are gone by backward, so the probe runs
-        # the body eagerly, as invoke_leaf_function's forward does.
-        probe_keys = ctx._fw_include_key_set
-        for key in (DispatchKey.PythonDispatcher, DispatchKey.Python, DispatchKey.Fake):
-            if probe_keys.has(key):
-                probe_keys = probe_keys.remove(key)
-        carry_needs_grad = [carry.requires_grad for carry in ctx.carries]
-        while any(
-            differentiable and not needs_grad
-            for differentiable, needs_grad in zip(
-                carries_tensor_masks, carry_needs_grad
-            )
-        ):
-            probe = [
-                carry.detach().requires_grad_(needs_grad)
-                for carry, needs_grad in zip(ctx.carries, carry_needs_grad)
-            ]
-            with (
-                torch._C._ForceDispatchKeyGuard(probe_keys, ctx._fw_exclude_key_set),
-                torch.enable_grad(),
-            ):
-                outs = ctx.fw_body_fn(*probe, *ctx.additional_inputs)
-            updated = [
-                needs_grad or (isinstance(out, torch.Tensor) and out.requires_grad)
-                for needs_grad, out in zip(carry_needs_grad, outs)
-            ]
-            del probe, outs
-            if updated == carry_needs_grad:
-                break
-            carry_needs_grad = updated
+        carry_needs_grad = _carries_needing_grad(
+            ctx.fw_body_fn,
+            ctx.carries,
+            ctx.additional_inputs,
+            carries_tensor_masks,
+            ctx._fw_include_key_set,
+            ctx._fw_exclude_key_set,
+        )
         for fw_carry, needs_grad in zip(fw_carries, carry_needs_grad):
             fw_carry.requires_grad_(needs_grad)
 

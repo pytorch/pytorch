@@ -12243,7 +12243,8 @@ class GraphModule(torch.nn.Module):
                 return i < 2
 
             def body_fn(i, x, z):
-                return i + 1, x * 2, z * 2
+                # torch.ones has no tensor argument, so only a mode sees it.
+                return i + 1, x * 2, z * 2 + torch.ones(3)
 
             return torch._higher_order_ops.while_loop(
                 cond_fn, body_fn, (torch.tensor(0), x, z)
@@ -12259,7 +12260,7 @@ class GraphModule(torch.nn.Module):
         _, x_out, z_out = fn(x, z)
         (grad,) = torch.autograd.grad(x_out.sum(), (x,))
         self.assertEqual(grad, torch.full_like(x, 4.0))
-        self.assertEqual(z_out, z * 4)
+        self.assertEqual(z_out, z * 4 + 3)
 
     @parametrize("backend", ["none", "aot_eager"])
     @parametrize("dtype", [torch.float32, torch.complex64])
@@ -12365,9 +12366,73 @@ class GraphModule(torch.nn.Module):
         (grad_exp,) = torch.autograd.grad(out_exp.float().sum(), (W,))
         self.assertEqual(grad, grad_exp, atol=1e-2, rtol=1e-2)
 
-    def test_while_loop_autograd_backward_outside_debug_mode(self):
-        # The forward ran under a dispatch mode that lets the HOP through; its
-        # Python key must not be forced on in backward, where the mode is gone.
+    def test_while_loop_autograd_probe_with_bool_carry(self):
+        # x starts without grad and picks it up from w; the bool carry rides along.
+        w = torch.tensor(2.0, requires_grad=True)
+        out = torch._higher_order_ops.while_loop(
+            lambda i, b, x: i < 2,
+            lambda i, b, x: (i + 1, ~b, x * w),
+            (torch.tensor(0), torch.tensor(True), torch.tensor(1.0)),
+        )[2]
+        (grad,) = torch.autograd.grad(out, (w,))
+        self.assertEqual(grad, torch.tensor(4.0))
+
+    @torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True)
+    def test_while_loop_autograd_probe_with_data_dependent_shape(self):
+        # The body's nonzero makes an unbacked symbol that only the backward
+        # probe sees, which must not be left pending in the compiled backward.
+        def f(x, z):
+            def body_fn(i, x, z):
+                return i + 1, x * 2, z + torch.nonzero(x).shape[0]
+
+            return torch._higher_order_ops.while_loop(
+                lambda i, x, z: i < 2, body_fn, (torch.tensor(0), x, z)
+            )
+
+        x = torch.ones(3, requires_grad=True)
+        out = torch.compile(f, backend="aot_eager", fullgraph=True)(x, torch.ones(3))
+        (grad,) = torch.autograd.grad(out[1].sum(), (x,))
+        self.assertEqual(grad, torch.full_like(x, 4.0))
+
+    def test_while_loop_autograd_amp_training_matches_unrolled(self):
+        # Backward must not leave autocast casts behind: a cached bf16 copy of W
+        # would make the next forward use the weights from before the update.
+        torch.manual_seed(0)
+        W0 = torch.randn(4, 4) * 0.5
+        h0 = torch.randn(2, 4, dtype=torch.bfloat16)
+
+        def while_fn(W):
+            return torch._higher_order_ops.while_loop(
+                lambda i, h: i < 3, lambda i, h: (i + 1, h @ W), (torch.tensor(0), h0)
+            )[1]
+
+        def unrolled_fn(W):
+            h = h0
+            for _ in range(3):
+                h = h @ W
+            return h
+
+        losses = []
+        for fn in (while_fn, unrolled_fn):
+            W = W0.clone().requires_grad_(True)
+            opt = torch.optim.SGD([W], lr=0.1)
+            fn_losses = []
+            for _ in range(3):
+                with torch.autocast("cpu", dtype=torch.bfloat16):
+                    out = fn(W)
+                loss = out.float().pow(2).sum()
+                fn_losses.append(loss.detach())
+                opt.zero_grad()
+                loss.backward()
+                opt.step()
+            losses.append(torch.stack(fn_losses))
+        self.assertEqual(losses[0], losses[1], atol=2e-2, rtol=2e-2)
+
+    @unittest.skipIf(not torch.distributed.is_available(), "requires distributed")
+    @parametrize("backend", ["none", "aot_eager"])
+    def test_while_loop_autograd_backward_outside_debug_mode(self, backend):
+        # The forward ran under a dispatch mode that lets the HOP through; the
+        # backward runs after the mode has exited.
         from torch.utils._debug_mode import DebugMode
 
         W = torch.randn(4, 4, requires_grad=True)
@@ -12376,10 +12441,14 @@ class GraphModule(torch.nn.Module):
         def body_fn(i, h):
             return i + 1, h @ W + torch.ones(4)
 
-        with DebugMode():
-            out = torch._higher_order_ops.while_loop(
+        def f(h):
+            return torch._higher_order_ops.while_loop(
                 lambda i, h: i < 2, body_fn, (torch.tensor(0), h)
             )[1]
+
+        fn = f if backend == "none" else torch.compile(f, backend=backend)
+        with DebugMode():
+            out = fn(h)
         out_exp = h
         for _ in range(2):
             out_exp = body_fn(0, out_exp)[1]
