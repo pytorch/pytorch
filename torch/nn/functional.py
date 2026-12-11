@@ -4,9 +4,17 @@ import dataclasses
 import enum
 import importlib
 import math
+import typing as _typing
 import warnings
 from collections.abc import Callable
-from typing import Any as _Any, Optional, TYPE_CHECKING
+from typing import (
+    Any as _Any,
+    cast as _cast,
+    Optional,
+    TYPE_CHECKING,
+    TypedDict as _TypedDict,
+    TypeVar as _TypeVar,
+)
 
 import torch
 from torch import _VF, sym_int as _sym_int, Tensor
@@ -914,7 +922,11 @@ def max_pool3d_with_indices(
     if stride is None:
         stride = torch.jit.annotate(list[int], [])
     if not torch.jit.is_scripting():
-        if input.is_cuda and torch.are_deterministic_algorithms_enabled():
+        # Check the device first; FX functional-tracing tests expect bool() on a
+        # Proxy here to raise a control-flow error.
+        if (input.is_cuda or input.is_xpu) and (
+            torch.are_deterministic_algorithms_enabled()
+        ):
             return importlib.import_module(
                 "torch._decomp.decompositions"
             ).max_pool3d_with_indices(
@@ -4299,7 +4311,7 @@ def l1_loss(
     Returns:
         Tensor: L1 loss (optionally weighted).
     """
-    if has_torch_function_variadic(input, target):
+    if has_torch_function_variadic(input, target, weight):
         return handle_torch_function(
             l1_loss,
             (input, target, weight),
@@ -4308,6 +4320,7 @@ def l1_loss(
             size_average=size_average,
             reduce=reduce,
             reduction=reduction,
+            weight=weight,
         )
     if target.size() != input.size():
         warnings.warn(
@@ -5360,11 +5373,11 @@ def interpolate(  # noqa: F811
             )
         # Two levels are necessary to prevent TorchScript from touching
         # are_deterministic_algorithms_enabled.
-        # Use the native path only for non-HIP CUDA; preserve fallbacks elsewhere.
+        # Use the native path on CUDA and ROCm; preserve fallbacks elsewhere.
         if not torch.jit.is_scripting():
             if (
                 not input.is_cpu
-                and not (input.is_cuda and torch.version.hip is None)
+                and not input.is_cuda
                 and torch.are_deterministic_algorithms_enabled()
             ):
                 # Use slow decomp whose backward will be in terms of index_put
@@ -6572,8 +6585,8 @@ scaled_dot_product_attention = _add_docstr(
             - `Memory-Efficient Attention`_
             - A PyTorch implementation defined in C++ matching the above formulation
 
-        The function may call optimized kernels for improved performance when using the CUDA backend.
-        For all other backends, the PyTorch implementation will be used.
+        The function may call optimized kernels for improved performance when using the CUDA, XPU, CPU or MPS backends,
+        and falls back to the PyTorch implementation otherwise.
 
         All implementations are enabled by default. Scaled dot product attention attempts to automatically select the
         most optimal implementation based on the inputs. In order to provide more fine-grained control over what implementation
@@ -6584,6 +6597,11 @@ scaled_dot_product_attention = _add_docstr(
             - :func:`torch.backends.cuda.enable_flash_sdp`: Globally enables or disables FlashAttention.
             - :func:`torch.backends.cuda.enable_mem_efficient_sdp`: Globally enables or disables  Memory-Efficient Attention.
             - :func:`torch.backends.cuda.enable_math_sdp`: Globally enables or disables  the PyTorch C++ implementation.
+
+        Despite their ``torch.backends.cuda`` namespace, these global toggles also affect CPU, XPU and MPS.
+        CPU only implements FlashAttention and the C++ implementation, and MPS only Memory-Efficient Attention
+        (which also serves FlashAttention requests) and the C++ implementation, so the other toggles have no
+        effect there.
 
         Each of the fused kernels has specific input limitations. If the user requires the use of a specific fused implementation,
         disable the PyTorch C++ implementation using :func:`torch.nn.attention.sdpa_kernel`.
@@ -7648,7 +7666,8 @@ def scaled_addmm(
     matrix with shape ``(mat1.size(0), mat2.size(1))`` and dtype ``float16``, ``bfloat16``, or
     ``float32``. The result has the dtype of ``input``; there is no separate
     output dtype. CUDA recipes are supported when their selected implementation
-    uses cuBLASLt; non-cuBLAS fallbacks and ROCm are not supported.
+    uses cuBLASLt; non-cuBLAS fallbacks and ROCm are not supported. XPU is also
+    supported, with MX and NVFP4 scales in ``SwizzleType.NO_SWIZZLE`` layout.
 
     Args:
         input: Matrix accumulated into the scaled matrix product.
@@ -7845,3 +7864,324 @@ def scaled_grouped_mm(
     )
 
     return out
+
+
+_T_flex_gemm = _TypeVar("_T_flex_gemm", bound=Tensor | tuple[Tensor, ...])
+
+
+class FlexGemmKernelOptions(_TypedDict, total=False):
+    r"""Options controlling FlexGEMM backend selection and code generation.
+
+    .. warning::
+        This API is currently in beta and its keys and semantics may change
+        in future releases.
+
+    Pass a plain ``dict`` matching this schema as ``kernel_options`` to
+    :func:`flex_mm`, :func:`flex_bmm`, :func:`flex_scaled_mm`, or
+    :func:`flex_grouped_mm` (all keys are optional). Use this class as a type
+    annotation rather than constructing ``FlexGemmKernelOptions(...)`` inside
+    a :func:`torch.compile` region.
+    """
+
+    # TODO: Add "NVGEMM" to FlexGemmKernelOptions once verified across more inputs.
+    backend: _typing.Literal["AUTO", "QUACK", "TRITON"]
+    r"""Execution backend for compiled FlexGEMM lowering.
+
+    Defaults to ``"AUTO"``, which resolves during compilation (AOT tracing /
+    Inductor lowering) to ``"QUACK"`` on non-Windows Hopper+
+    (:math:`SM \ge 90`) NVIDIA CUDA
+    devices and ``"TRITON"`` otherwise for :func:`flex_mm`, :func:`flex_bmm`,
+    and :func:`flex_grouped_mm`, and always to ``"QUACK"`` for
+    :func:`flex_scaled_mm`.
+
+    If ``"QUACK"`` is selected (by default or explicitly) and CuTeDSL
+    (``nvidia-cutlass-dsl`` and ``apache-tvm-ffi``) is not installed,
+    :func:`torch.compile` fails with an Inductor error wrapping
+    :class:`NotImplementedError` advising to install CuTeDSL (or, for
+    :func:`flex_mm`, :func:`flex_bmm`, and :func:`flex_grouped_mm`, to pass
+    ``kernel_options={"backend": "TRITON"}``). ``"QUACK"`` is not supported
+    on Windows. CUDA ``"QUACK"`` supports ``float32`` GEMMs only on
+    SM100--SM11x in TF32 and requires
+    ``torch.set_float32_matmul_precision("high")``
+    (``torch.backends.cuda.matmul.fp32_precision == "tf32"``); on SM90/SM12x
+    or IEEE ``float32``, pass ``kernel_options={"backend": "TRITON"}`` (it
+    does not silently fall back to ``"TRITON"``).
+    """
+
+    autotune: bool
+    r"""Enable backend kernel autotuning when supported (used by ``"QUACK"``; ignored by ``"TRITON"``)."""
+
+    fast_math: bool
+    r"""Enable fast-math approximations for supported epilogue operations (used by ``"QUACK"``; ignored by ``"TRITON"``)."""
+
+    config: dict[str, _Any]
+    r"""Explicit backend kernel configuration overrides forwarded directly to
+    the ``"QUACK"`` backend (for example ``tile_m``, ``tile_n``, ``cluster_m``,
+    ``cluster_n``).
+
+    .. note::
+        Backend-specific config keys are experimental and have no backwards
+        compatibility guarantees.
+    """
+
+
+def _call_flex_gemm(
+    gemm_op: _Any,
+    gemm_args: tuple[_Any, ...],
+    epilogue_fn: Callable[[Tensor], _T_flex_gemm],
+    kernel_options: FlexGemmKernelOptions | None,
+    *,
+    gemm_kwargs: dict[str, _Any] | None = None,
+) -> _T_flex_gemm:
+    if kernel_options is not None and not isinstance(kernel_options, dict):
+        raise RuntimeError(
+            f"kernel_options must be a dict, got {type(kernel_options).__name__}"
+        )
+    resolved: dict[str, _Any] = (
+        dict(kernel_options) if kernel_options is not None else {}
+    )
+    resolved.setdefault("backend", "AUTO")
+    return _cast(
+        _T_flex_gemm,
+        torch._higher_order_ops.flex_gemm(
+            gemm_op,
+            gemm_args,
+            epilogue_fn,
+            gemm_kwargs=gemm_kwargs,
+            kernel_options=resolved,
+        ),
+    )
+
+
+def flex_mm(
+    mat_a: Tensor,
+    mat_b: Tensor,
+    *,
+    epilogue_fn: Callable[[Tensor], _T_flex_gemm],
+    kernel_options: FlexGemmKernelOptions | None = None,
+) -> _T_flex_gemm:
+    r"""Matrix multiply with a custom fusible epilogue: ``epilogue_fn(torch.mm(mat_a, mat_b))``.
+
+    .. warning::
+        This function is currently in beta and its API may change in future
+        releases.
+
+    Under :func:`torch.compile` with the ``"QUACK"`` backend, Inductor fuses
+    supported ``epilogue_fn`` graphs directly into the GEMM kernel epilogue
+    (evaluating on the FP32 accumulator before casting, without materializing
+    the intermediate GEMM output in global memory). With ``"TRITON"``, lowering
+    falls through to ordinary Inductor compilation. In eager mode, this
+    executes the unfused dense reference ``epilogue_fn(torch.mm(mat_a, mat_b))``
+    on the rounded GEMM output.
+
+    ``epilogue_fn`` takes the single GEMM accumulator tensor and returns either
+    a single output :class:`~torch.Tensor` or a tuple of tensors (for example,
+    fused reductions or pre-activation values). Captured tensors commonly match
+    the GEMM output shape ``[M, N]`` or broadcast as ``[1, N]``, ``[M, 1]``,
+    ``[1, 1]``, or 1-D ``[N]`` (and ``w[:, None]`` for ``[M, 1]``).
+
+    .. note::
+        Autograd is not built into FlexGEMM. Calling ``.backward()`` on
+        outputs requiring gradients raises :class:`NotImplementedError` (in
+        eager mode, tensors captured only by ``epilogue_fn`` detach silently
+        instead). Wrap forward and backward passes in a custom
+        :class:`torch.autograd.Function` when training.
+
+    Args:
+        mat_a (Tensor): Left 2-D matrix of shape ``[M, K]``.
+        mat_b (Tensor): Right 2-D matrix of shape ``[K, N]``.
+        epilogue_fn (Callable[[Tensor], Tensor | tuple[Tensor, ...]]): Pure
+            PyTorch function applied to the GEMM output tensor.
+        kernel_options (FlexGemmKernelOptions, optional): Backend and kernel
+            configuration options. See :class:`FlexGemmKernelOptions` for
+            default backend selection.
+
+    Returns:
+        Tensor | tuple[Tensor, ...]: Output tensor (or tuple of tensors)
+        returned by ``epilogue_fn``.
+
+    Example::
+
+        >>> # xdoctest: +SKIP("requires NVIDIA SM90+ and CuTeDSL")
+        >>> a = torch.randn(128, 256, device="cuda", dtype=torch.bfloat16)
+        >>> b = torch.randn(256, 128, device="cuda", dtype=torch.bfloat16)
+        >>> bias = torch.randn(128, device="cuda", dtype=torch.bfloat16)
+        >>> fn = torch.compile(
+        ...     lambda x, y: torch.nn.functional.flex_mm(
+        ...         x, y, epilogue_fn=lambda acc: torch.relu(acc + bias)
+        ...     )
+        ... )
+        >>> out = fn(a, b)
+    """
+    return _call_flex_gemm(torch.mm, (mat_a, mat_b), epilogue_fn, kernel_options)
+
+
+def flex_bmm(
+    mat_a: Tensor,
+    mat_b: Tensor,
+    *,
+    epilogue_fn: Callable[[Tensor], _T_flex_gemm],
+    kernel_options: FlexGemmKernelOptions | None = None,
+) -> _T_flex_gemm:
+    r"""Batched matrix multiply with a custom fusible epilogue: ``epilogue_fn(torch.bmm(mat_a, mat_b))``.
+
+    .. warning::
+        This function is currently in beta and its API may change in future
+        releases.
+
+    Under :func:`torch.compile` with ``"QUACK"``, Inductor fuses supported
+    epilogues into the batched GEMM epilogue (evaluating on the FP32
+    accumulator); ``"TRITON"`` lowers through ordinary Inductor compilation.
+    In eager mode, this runs the unfused dense reference
+    ``epilogue_fn(torch.bmm(mat_a, mat_b))``.
+
+    With the ``"QUACK"`` backend, ``flex_bmm`` supports pointwise epilogues on
+    the GEMM accumulator; captured tensor reads, auxiliary outputs, and fused
+    reductions are currently supported only on :func:`flex_mm`,
+    :func:`flex_scaled_mm`, and :func:`flex_grouped_mm`. See :func:`flex_mm`
+    for autograd behavior.
+
+    Args:
+        mat_a (Tensor): Left 3-D tensor of shape ``[B, M, K]``.
+        mat_b (Tensor): Right 3-D tensor of shape ``[B, K, N]``.
+        epilogue_fn (Callable[[Tensor], Tensor | tuple[Tensor, ...]]): Pure
+            PyTorch function applied to the batched GEMM output tensor.
+        kernel_options (FlexGemmKernelOptions, optional): Backend and kernel
+            configuration options. See :class:`FlexGemmKernelOptions` for
+            default backend selection.
+
+    Returns:
+        Tensor | tuple[Tensor, ...]: Output tensor (or tuple of tensors)
+        returned by ``epilogue_fn``.
+    """
+    return _call_flex_gemm(torch.bmm, (mat_a, mat_b), epilogue_fn, kernel_options)
+
+
+def flex_scaled_mm(
+    mat_a: Tensor,
+    mat_b: Tensor,
+    scale_a: Tensor | list[Tensor],
+    scale_recipe_a: ScalingType | list[ScalingType],
+    scale_b: Tensor | list[Tensor],
+    scale_recipe_b: ScalingType | list[ScalingType],
+    swizzle_a: SwizzleType | list[SwizzleType] | None = None,
+    swizzle_b: SwizzleType | list[SwizzleType] | None = None,
+    *,
+    output_dtype: torch.dtype = torch.bfloat16,
+    epilogue_fn: Callable[[Tensor], _T_flex_gemm],
+    kernel_options: FlexGemmKernelOptions | None = None,
+) -> _T_flex_gemm:
+    r"""Scaled matrix multiply with a custom fusible epilogue.
+
+    .. warning::
+        This function is currently in beta and its API may change in future
+        releases.
+
+    Computes ``epilogue_fn(scaled_mm(mat_a, mat_b, ...))`` and fuses
+    ``epilogue_fn`` into the scaled GEMM epilogue under :func:`torch.compile`.
+    In eager mode, this runs the unfused dense reference via :func:`scaled_mm`.
+
+    The first eight arguments match :func:`scaled_mm` (without ``bias`` --
+    express bias addition inside ``epilogue_fn`` instead -- and with
+    ``output_dtype`` keyword-only so positional calls cannot collide with
+    ``scaled_mm``'s ``bias`` slot). Currently supported recipes are MXFP8
+    (``ScalingType.BlockWise1x32``) and NVFP4 (``ScalingType.BlockWise1x16``,
+    with optional ``ScalingType.TensorWise`` scales using
+    ``SwizzleType.NO_SWIZZLE``), with ``SwizzleType.SWIZZLE_32_4_4`` on both
+    block scales. Execution requires ``backend="QUACK"`` (which ``"AUTO"``
+    selects by default); compiled execution requires a non-Windows
+    SM100--SM11x NVIDIA GPU with CuTeDSL installed.
+
+    See :func:`flex_mm` for ``epilogue_fn`` capture/multi-output rules and
+    autograd behavior.
+
+    Args:
+        mat_a (Tensor): First quantized 2-D operand.
+        mat_b (Tensor): Second quantized 2-D operand.
+        scale_a (Tensor | list[Tensor]): Decoding scale tensor(s) for ``mat_a``.
+        scale_recipe_a (ScalingType | list[ScalingType]): Scaling recipe for
+            ``mat_a``.
+        scale_b (Tensor | list[Tensor]): Decoding scale tensor(s) for ``mat_b``.
+        scale_recipe_b (ScalingType | list[ScalingType]): Scaling recipe for
+            ``mat_b``.
+        swizzle_a (SwizzleType | list[SwizzleType], optional): Scale swizzle
+            pattern for ``scale_a`` (required for all currently supported
+            recipes; default ``None`` preserves :func:`scaled_mm` parity).
+        swizzle_b (SwizzleType | list[SwizzleType], optional): Scale swizzle
+            pattern for ``scale_b`` (required for all currently supported
+            recipes; default ``None`` preserves :func:`scaled_mm` parity).
+        output_dtype (torch.dtype, optional): Output dtype of the scaled GEMM
+            passed to ``epilogue_fn``. Default: ``torch.bfloat16``.
+        epilogue_fn (Callable[[Tensor], Tensor | tuple[Tensor, ...]]): Pure
+            PyTorch function applied to the scaled GEMM output tensor.
+        kernel_options (FlexGemmKernelOptions, optional): Backend and kernel
+            configuration options. Defaults to ``{"backend": "AUTO"}``
+            (resolving to ``"QUACK"``).
+
+    Returns:
+        Tensor | tuple[Tensor, ...]: Output tensor (or tuple of tensors)
+        returned by ``epilogue_fn``.
+    """
+    return _call_flex_gemm(
+        scaled_mm,
+        (mat_a, mat_b, scale_a, scale_b),
+        epilogue_fn,
+        kernel_options,
+        gemm_kwargs={
+            "scale_recipe_a": scale_recipe_a,
+            "scale_recipe_b": scale_recipe_b,
+            "swizzle_a": swizzle_a,
+            "swizzle_b": swizzle_b,
+            "output_dtype": output_dtype,
+        },
+    )
+
+
+def flex_grouped_mm(
+    mat_a: Tensor,
+    mat_b: Tensor,
+    *,
+    offs: Tensor,
+    epilogue_fn: Callable[[Tensor], _T_flex_gemm],
+    kernel_options: FlexGemmKernelOptions | None = None,
+) -> _T_flex_gemm:
+    r"""Grouped matrix multiply with a custom fusible epilogue.
+
+    .. warning::
+        This function is currently in beta and its API may change in future
+        releases.
+
+    Computes ``epilogue_fn(grouped_mm(mat_a, mat_b, offs=offs))``, fusing
+    supported epilogues into the grouped GEMM epilogue under ``"QUACK"`` (and
+    lowering through ordinary Inductor compilation under ``"TRITON"``).
+    In eager mode, this runs the unfused dense reference
+    ``epilogue_fn(grouped_mm(mat_a, mat_b, offs=offs))``. With ``"QUACK"``,
+    operands must be matching ``bfloat16`` or ``float16``: variable-length-M
+    expects 2-D k-major ``mat_a`` (``stride(-1) == 1``) and 3-D ``mat_b``;
+    variable-length-K expects 2-D m-major ``mat_a`` (``stride(-2) == 1``) and
+    2-D n-major ``mat_b`` (``stride(-1) == 1``), producing shape
+    ``[num_groups, M, N]`` with support for full-shape captures of that rank.
+    See :func:`flex_mm` for general epilogue rules and autograd behavior.
+
+    Args:
+        mat_a (Tensor): Left operand (2-D for variable-length M or K).
+        mat_b (Tensor): Right operand (3-D for variable-length M, or 2-D for
+            variable-length K).
+        offs (Tensor): 1-D ``int32`` cumulative group end-offset tensor.
+        epilogue_fn (Callable[[Tensor], Tensor | tuple[Tensor, ...]]): Pure
+            PyTorch function applied to the grouped GEMM output tensor.
+        kernel_options (FlexGemmKernelOptions, optional): Backend and kernel
+            configuration options. See :class:`FlexGemmKernelOptions` for
+            default backend selection.
+
+    Returns:
+        Tensor | tuple[Tensor, ...]: Output tensor (or tuple of tensors)
+        returned by ``epilogue_fn``.
+    """
+    return _call_flex_gemm(
+        grouped_mm,
+        (mat_a, mat_b),
+        epilogue_fn,
+        kernel_options,
+        gemm_kwargs={"offs": offs},
+    )
