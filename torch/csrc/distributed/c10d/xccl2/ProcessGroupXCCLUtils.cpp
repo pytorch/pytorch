@@ -222,12 +222,12 @@ void ProcessGroupXCCL::checkWorkQueue() {
   // a surviving process re-detects the same failed work on every tick.
   switch (status) {
     case WorkXCCL::WorkStatus::TIMEDOUT:
-      if (comm_state_.exchange(CommState::TIMEOUT) == CommState::NORMAL) {
+      if (comm_state_->exchange(CommState::TIMEOUT) == CommState::NORMAL) {
         runAbortHooks();
       }
       break;
     case WorkXCCL::WorkStatus::ERROR:
-      if (comm_state_.exchange(CommState::ERROR) == CommState::NORMAL) {
+      if (comm_state_->exchange(CommState::ERROR) == CommState::NORMAL) {
         runAbortHooks();
       }
       break;
@@ -271,12 +271,12 @@ void ProcessGroupXCCL::timeoutWatchdog() noexcept {
       if (shutdown_) {
         break;
       }
-      if (comm_state_ != CommState::NORMAL &&
+      if (*comm_state_ != CommState::NORMAL &&
           abort_process_on_timeout_or_error_) {
         // Do not abort the XCCL communicator here: it is not safe to call
         // XCCL operations from multiple threads at the same time.
         abortProcess(
-            comm_state_ == CommState::TIMEOUT
+            *comm_state_ == CommState::TIMEOUT
                 ? "timeout - timeout watchdog detected operation timeout"
                 : "error - timeout watchdog detected operation error");
       }
@@ -300,7 +300,7 @@ void ProcessGroupXCCL::checkAndAbortIfTimedOutOrError() {
   // First, check work queue status
   checkWorkQueue();
 
-  if (comm_state_ == CommState::TIMEOUT) {
+  if (*comm_state_ == CommState::TIMEOUT) {
     // NOTE: nccl2 aborts the communicator here before reporting the timeout.
     // oneCCL has no abort (onecclCommAbort is CCL_C_NOT_IMPLEMENTED), so the
     // communicator is left as-is and the timeout is reported directly. When
@@ -311,7 +311,7 @@ void ProcessGroupXCCL::checkAndAbortIfTimedOutOrError() {
     } else {
       TORCH_CHECK(false, "XCCL operation timed out");
     }
-  } else if (comm_state_ == CommState::ERROR) {
+  } else if (*comm_state_ == CommState::ERROR) {
     throwAsyncError(false);
   }
 }
