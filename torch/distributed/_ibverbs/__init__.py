@@ -21,6 +21,7 @@ if _HAS_BINDINGS:
     if not torch._C._ibverbs_init():
         raise RuntimeError("Failed to initialize torch.distributed._ibverbs")
     from torch._C._distributed_ibverbs import (
+        CompletionQueue,
         Context,
         DEFAULT_MR_ACCESS,
         DEFAULT_QP_ACCESS,
@@ -34,6 +35,7 @@ if _HAS_BINDINGS:
         PortAttr,
         ProtectionDomain,
         unavailable_reason as _unavailable_reason,
+        WorkCompletion,
     )
 else:
     DEFAULT_QP_ACCESS = int(
@@ -56,6 +58,8 @@ __all__ = [
     "MTU",
     "PortState",
     "IbVerbsError",
+    "WCOpcode",
+    "WCStatus",
     "has_dmabuf",
     "is_available",
     "unavailable_reason",
@@ -63,12 +67,14 @@ __all__ = [
 
 if _HAS_BINDINGS:
     __all__ += [
+        "CompletionQueue",
         "Context",
         "Device",
         "DeviceAttr",
         "MemoryRegion",
         "PortAttr",
         "ProtectionDomain",
+        "WorkCompletion",
         "get_device_list",
         "open_device",
     ]
@@ -95,6 +101,43 @@ class LinkLayer(IntEnum):
     UNSPECIFIED = 0
     INFINIBAND = 1
     ETHERNET = 2
+
+
+class WCStatus(IntEnum):
+    SUCCESS = 0
+    LOC_LEN_ERR = 1
+    LOC_QP_OP_ERR = 2
+    LOC_EEC_OP_ERR = 3
+    LOC_PROT_ERR = 4
+    WR_FLUSH_ERR = 5
+    MW_BIND_ERR = 6
+    BAD_RESP_ERR = 7
+    LOC_ACCESS_ERR = 8
+    REM_INV_REQ_ERR = 9
+    REM_ACCESS_ERR = 10
+    REM_OP_ERR = 11
+    RETRY_EXC_ERR = 12
+    RNR_RETRY_EXC_ERR = 13
+    LOC_RDD_VIOL_ERR = 14
+    REM_INV_RD_REQ_ERR = 15
+    REM_ABORT_ERR = 16
+    INV_EECN_ERR = 17
+    INV_EEC_STATE_ERR = 18
+    FATAL_ERR = 19
+    RESP_TIMEOUT_ERR = 20
+    GENERAL_ERR = 21
+    TM_ERR = 22
+    TM_RNDV_INCOMPLETE = 23
+
+
+class WCOpcode(IntEnum):
+    SEND = 0
+    RDMA_WRITE = 1
+    RDMA_READ = 2
+    COMP_SWAP = 3
+    FETCH_ADD = 4
+    RECV = 1 << 7
+    RECV_RDMA_WITH_IMM = (1 << 7) + 1
 
 
 def is_available() -> bool:

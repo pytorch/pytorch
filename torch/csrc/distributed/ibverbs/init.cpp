@@ -120,6 +120,23 @@ PyObject* ibverbs_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
       .def_readonly("atomic_cap", &DeviceAttr::atomicCap)
       .def_readonly("phys_port_cnt", &DeviceAttr::physPortCnt);
 
+  py::class_<WorkCompletion>(m, "WorkCompletion")
+      .def_readonly("wr_id", &WorkCompletion::wrId)
+      .def_readonly("status", &WorkCompletion::status)
+      .def_readonly("opcode", &WorkCompletion::opcode)
+      .def_readonly("vendor_err", &WorkCompletion::vendorErr)
+      .def_readonly("byte_len", &WorkCompletion::byteLen)
+      .def_readonly("imm_data", &WorkCompletion::immData)
+      .def_readonly("qp_num", &WorkCompletion::qpNum)
+      .def_readonly("wc_flags", &WorkCompletion::wcFlags)
+      .def_property_readonly("status_str", &WorkCompletion::statusStr)
+      .def("__repr__", [](const WorkCompletion& w) {
+        return "WorkCompletion(wr_id=" + std::to_string(w.wrId) +
+            ", status=" + std::to_string(w.status) +
+            ", opcode=" + std::to_string(w.opcode) +
+            ", byte_len=" + std::to_string(w.byteLen) + ")";
+      });
+
   py::class_<Context, IntrusivePtrNoGilDestructor<Context>>(m, "Context")
       .def_property_readonly("name", &Context::name)
       .def_property_readonly("closed", &Context::closed)
@@ -143,6 +160,14 @@ PyObject* ibverbs_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
           [](Context& c) {
             return IntrusivePtrNoGilDestructor<ProtectionDomain>(c.allocPd());
           },
+          NoGil())
+      .def(
+          "create_cq",
+          [](Context& c, int cqe) {
+            return IntrusivePtrNoGilDestructor<CompletionQueue>(
+                c.createCq(cqe));
+          },
+          py::arg("cqe"),
           NoGil())
       .def("__enter__", [](py::object self) { return self; })
       .def(
@@ -213,6 +238,18 @@ PyObject* ibverbs_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
       .def("__exit__", [](MemoryRegion& mr, py::args) {
         py::gil_scoped_release release;
         mr.close();
+      });
+
+  py::class_<CompletionQueue, IntrusivePtrNoGilDestructor<CompletionQueue>>(
+      m, "CompletionQueue")
+      .def_property_readonly("closed", &CompletionQueue::closed)
+      .def("close", &CompletionQueue::close, NoGil())
+      .def_property_readonly("cqe", &CompletionQueue::cqe)
+      .def("poll", &CompletionQueue::poll, py::arg("max_entries") = 16, NoGil())
+      .def("__enter__", [](py::object self) { return self; })
+      .def("__exit__", [](CompletionQueue& cq, py::args) {
+        py::gil_scoped_release release;
+        cq.close();
       });
 
   initialized = true;
