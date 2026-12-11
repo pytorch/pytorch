@@ -5,6 +5,7 @@ import contextlib
 import itertools
 import math
 from typing import cast
+from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
@@ -23,6 +24,12 @@ from torch.distributed.tensor._dtensor_spec import (
     ShardOrderEntry,
     TensorMeta,
 )
+from torch.distributed.tensor._op_schema import (
+    OpSchema,
+    OpSpec,
+    OpStrategy,
+    RuntimeSchemaInfo,
+)
 from torch.distributed.tensor._ops._view_ops import (
     _ViewShardingPropagator,
     Broadcast,
@@ -30,12 +37,15 @@ from torch.distributed.tensor._ops._view_ops import (
     Flatten,
     InputDim,
     propagate_shape_and_sharding,
+    register_op_strategy_map,
     Repeat,
     Singleton,
     Split,
     view_groups,
 )
-from torch.distributed.tensor.debug import CommDebugMode
+from torch.distributed.tensor._redistribute import redistribute_local_tensor
+from torch.distributed.tensor.debug import _clear_sharding_prop_cache, CommDebugMode
+from torch.distributed.tensor.experimental import register_sharding
 from torch.distributed.tensor.placement_types import (
     _MaskPartial,
     _StridedShard,
@@ -57,6 +67,7 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
     LocalDTensorContinuousTestBase,
     make_full_tensor,
     map_local_tensor_for_rank,
+    op_strategy_context,
     patched_distribute_tensor,
 )
 from torch.utils import _pytree as pytree
@@ -2998,6 +3009,144 @@ class TestViewOps(DTensorContinuousTestBase):
         self.assertEqual(result.placements, (Shard(2), Shard(1)))
         self.assertEqual(result.full_tensor(), x.squeeze())
 
+    def test_squeeze_copy_keeps_local_size_one_and_empty_dims(self):
+        """squeeze_copy squeezes only global singletons and does not alias its input.
+
+        Covers local-size-1 shards (n and 2n - 1 rows on n ranks), size-0 dims,
+        65-dim inputs (beyond ``.dims``) and a sharded global singleton.
+        """
+        aten = torch.ops.aten
+        n = self.world_size
+        dev = self.device_type
+        mesh = init_device_mesh(dev, (n,))
+        s0, s1, s2, r = Shard(0), Shard(1), Shard(2), Replicate()
+        high_rank = (1,) * 64
+        cases = [
+            (torch.randn(n, 1, 3, device=dev), s0, aten.squeeze_copy.default, (), s0),
+            (torch.randn(n, 1, 3, device=dev), s0, aten.squeeze_copy.dim, (0,), s0),
+            (
+                torch.randn(n, 1, 3, device=dev),
+                s0,
+                aten.squeeze_copy.dims,
+                ([0, 1],),
+                s0,
+            ),
+            (
+                torch.randn(2 * n - 1, 1, 3, device=dev),
+                s0,
+                aten.squeeze_copy.default,
+                (),
+                s0,
+            ),
+            (
+                torch.randn(3, 1, 2 * n - 1, device=dev),
+                s2,
+                aten.squeeze_copy.dim,
+                (2,),
+                s2,
+            ),
+            (torch.randn(1, n, 1, device=dev), s1, aten.squeeze_copy.dims, ([0],), s0),
+            (torch.randn(0, 4, device=dev), s0, aten.squeeze_copy.dim, (0,), s0),
+            (torch.randn(0, 4, device=dev), s1, aten.squeeze_copy.default, (), s1),
+            (torch.randn(0, 1, 4, device=dev), s0, aten.squeeze_copy.default, (), s0),
+            (torch.randn(4, 0, device=dev), s1, aten.squeeze_copy.dims, ([0, 1],), s1),
+            (torch.randn(1, 0, device=dev), r, aten.squeeze_copy.dims, ([0, 1],), r),
+            (
+                torch.randn(2, *high_rank, device=dev),
+                r,
+                aten.squeeze_copy.default,
+                (),
+                r,
+            ),
+            (
+                torch.randn(2, *high_rank, device=dev),
+                r,
+                aten.squeeze_copy.dim,
+                (-1,),
+                r,
+            ),
+        ]
+        for x, placement, op, args, out_placement in cases:
+            with self.subTest(op=str(op), shape=x.shape[:3], placement=placement):
+                dt = distribute_tensor(x, mesh, [placement])
+                with CommDebugMode() as comm_mode:
+                    result = op(dt, *args)
+                self.assertEqual(comm_mode.get_total_counts(), 0)
+                expected = op(x, *args)
+                full_res = result.full_tensor()
+                self.assertEqual(result.placements, (out_placement,))
+                self.assertEqual(result.to_local().ndim, expected.ndim)
+                self.assertEqual(result.shape, expected.shape)
+                self.assertEqual(full_res.shape, expected.shape)
+                self.assertEqual(full_res.flatten(), expected.flatten())
+                result.to_local().zero_()
+                self.assertEqual(dt.full_tensor().flatten(), x.flatten())
+
+        high_rank_ops = ((aten.squeeze_copy.default, ()), (aten.squeeze_copy.dim, (0,)))
+        for op, args in high_rank_ops:
+            x = torch.randn(n, *high_rank, device=dev)
+            dt = distribute_tensor(x, mesh, [Shard(0)])
+            with self.subTest(op=str(op), shape=x.shape[:3], placement=Shard(0)):
+                result = op(dt, *args)
+                expected = op(x, *args)
+                full_res = result.full_tensor()
+                self.assertEqual(result.placements, (Replicate(),))
+                self.assertEqual(result.shape, expected.shape)
+                self.assertEqual(result.to_local().shape, expected.shape)
+                self.assertEqual(full_res.shape, expected.shape)
+                self.assertEqual(full_res.flatten(), expected.flatten())
+
+        # Replicated >64-dim squeeze_.default/dim also skips .dims (ATen bitset limit);
+        # sharded >64-dim strict squeeze_.dim raises redistribution error instead of
+        # ATen's bitset error (squeeze.{default,dim} decompose to .dims in FakeTensor).
+        x_high = torch.randn(2, *high_rank, device=dev)
+        for op, args in ((aten.squeeze_.default, ()), (aten.squeeze_.dim, (-1,))):
+            dt_high_r = distribute_tensor(x_high.clone(), mesh, [Replicate()])
+            res = op(dt_high_r, *args)
+            expected_high = op(x_high.clone(), *args)
+            full_high = res.full_tensor()
+            self.assertEqual(res.shape, expected_high.shape)
+            self.assertEqual(res.to_local().shape, expected_high.shape)
+            self.assertEqual(full_high.shape, expected_high.shape)
+            self.assertEqual(full_high.flatten(), expected_high.flatten())
+        dt_high_s = distribute_tensor(
+            torch.randn(n, *high_rank, device=dev), mesh, [Shard(0)]
+        )
+        with self.assertRaisesRegex(RuntimeError, "sharded dimension"):
+            aten.squeeze_.dim(dt_high_s, 0)
+
+        propagator = DTensor._op_dispatcher.sharding_propagator
+        for x_fp, pl, op, args in (
+            (torch.randn(4, 1, 3, device=dev), r, aten.squeeze_copy.default, ()),
+            (torch.randn(n, 1, 3, device=dev), s0, aten.squeeze_copy.dim, (1,)),
+            (torch.randn(n, 1, 3, device=dev), s0, aten.squeeze.dim, (1,)),
+        ):
+            dt_fp = distribute_tensor(x_fp, mesh, [pl])
+            schema = OpSchema(
+                op, (dt_fp._spec, *args), {}, propagator.op_to_schema_info.get(op)
+            )
+            out_sharding = propagator.propagate_op_sharding_non_cached(schema)
+            self.assertFalse(out_sharding.needs_redistribute)
+            self.assertFalse(out_sharding.use_val_from_redistribute_schema)
+
+        x = torch.randn(1, 4, device=dev)
+        dt = distribute_tensor(x, mesh, [Shard(0)])
+        for args in ((), (0,), ([0],)):
+            with self.subTest(args=args):
+                with self.assertRaisesRegex(RuntimeError, "sharded dimension"):
+                    aten.squeeze(dt, *args)
+                result = aten.squeeze_copy(dt, *args)
+                self.assertEqual(result.placements, (Replicate(),))
+                self.assertEqual(result.full_tensor(), x.squeeze(*args))
+
+        with self.assertRaisesRegex(ValueError, "replicate_out_of_order_shards"):
+            register_op_strategy_map(
+                aten.squeeze_copy.default,
+                torch.squeeze,
+                strict_view=True,
+                replicate_out_of_order_shards=True,
+            )
+
     def test_views_of_mask_partial(self):
         """Views adjust _MaskPartial mask_ndim without extra communication when possible."""
         aten = torch.ops.aten
@@ -3035,16 +3184,19 @@ class TestViewOps(DTensorContinuousTestBase):
         index_2d = (torch.arange(4 * n, device=dev) % n).reshape(4 * n, 1)
         index_3d = (torch.arange(8 * m, device=dev) % m).reshape(2, 4 * m, 1)
 
-        # Prefix-preserving views (squeeze, squeeze_, unsqueeze, view, reshape,
-        # and masked-prefix flatten/unflatten) update mask_ndim and keep
-        # _MaskPartial with zero communication on the view itself.
+        # Prefix-preserving views (squeeze, squeeze_, squeeze_copy, unsqueeze,
+        # view, reshape, and masked-prefix flatten/unflatten) update mask_ndim
+        # and keep _MaskPartial with zero communication on the view itself.
         follow_cases = [
+            (lambda: embed(weight, idx_1x2), lambda t: aten.squeeze_copy.dim(t, 0), 1),
             (lambda: embed(weight, idx_1x2), lambda t: aten.squeeze.default(t), 1),
             (lambda: embed(weight, idx_1x2), lambda t: aten.squeeze.dim(t, 0), 1),
             (lambda: embed(weight, idx_1x2), lambda t: aten.squeeze.dims(t, [0, 2]), 1),
             (lambda: embed(weight, idx_1x2), lambda t: aten.squeeze_.dim(t, 0), 1),
             (lambda: embed(weight, idx_1x2), lambda t: aten.squeeze.dim(t, 1), 2),
+            (lambda: embed(weight, idx_1x2), lambda t: aten.squeeze_copy.dims(t, [1, 2]), 2),
             (lambda: embed(weight, idx_1), lambda t: aten.squeeze.dim(t, 0), 0),
+            (lambda: embed(weight, idx_1), lambda t: aten.squeeze_copy.dim(t, 0), 0),
             (lambda: embed(weight, idx_1x2), lambda t: t.squeeze(0).unsqueeze(0), 2),
             (lambda: embed(weight, idx_1x2), lambda t: t.view(2, 4), 1),
             (lambda: embed(weight, idx_1x2), lambda t: t.view(2, 4).view(1, 2, 4), 2),
@@ -3055,9 +3207,10 @@ class TestViewOps(DTensorContinuousTestBase):
             (lambda: embed(weight, idx_2x3), lambda t: t.flatten(0, 1).unflatten(0, (2, 3)), 2),
             (lambda: embed(weight, idx_2x3), lambda t: t.view(3, 2, 4), 2),
             (lambda: embed(torch.randn(2 * n, 1, device=dev), idx_1x2), lambda t: aten.squeeze.dim(t, -1), 2),
-            (lambda: embed(weight_2d, torch.tensor([[1], [6]], device=dev), mesh_2d, ([r, s0], [s0, r])), lambda t: aten.squeeze.default(t), 1),
-            (lambda: gather(torch.randn(4 * n, n, device=dev), 1, index_2d, ([s0, s1], [s0, r])), lambda t: aten.squeeze.default(t), 1),
-            (lambda: gather(torch.randn(2, 4 * m, m, device=dev), 2, index_3d, ([s0, s2], [s0, r])), lambda t: aten.squeeze.dim(t, 2), 2),
+            (lambda: embed(torch.randn(2 * n, 1, device=dev), idx_1x2), lambda t: aten.squeeze_copy.dim(t, -1), 2),
+            (lambda: embed(weight_2d, torch.tensor([[1], [6]], device=dev), mesh_2d, ([r, s0], [s0, r])), lambda t: aten.squeeze_copy.default(t), 1),
+            (lambda: gather(torch.randn(4 * n, n, device=dev), 1, index_2d, ([s0, s1], [s0, r])), lambda t: aten.squeeze_copy.default(t), 1),
+            (lambda: gather(torch.randn(2, 4 * m, m, device=dev), 2, index_3d, ([s0, s2], [s0, r])), lambda t: aten.squeeze_copy.dim(t, 2), 2),
         ]  # fmt: skip
         for i, (make, fn, expected_mask_ndim) in enumerate(follow_cases):
             with self.subTest(follow_case=i):
@@ -3163,12 +3316,13 @@ class TestViewOps(DTensorContinuousTestBase):
         self.assertEqual(vc_4_0.full_tensor(), full_empty.view(4, 0))
 
         empty_1_0 = torch.empty((1, 0), dtype=torch.long, device=dev)
-        emb_1_0, full_1_0 = embed(weight, empty_1_0)
-        with CommDebugMode() as comm_mode:
-            res_1_0 = aten.squeeze.dim(emb_1_0, 0)
-        self.assertEqual(comm_mode.get_total_counts(), 0)
-        self.assertIsInstance(res_1_0.placements[0], _MaskPartial)
-        self.assertEqual(res_1_0.full_tensor(), full_1_0.squeeze(0))
+        for op in (aten.squeeze.dim, aten.squeeze_copy.dim):
+            emb_1_0, full_1_0 = embed(weight, empty_1_0)
+            with CommDebugMode() as comm_mode:
+                res_1_0 = op(emb_1_0, 0)
+            self.assertEqual(comm_mode.get_total_counts(), 0)
+            self.assertIsInstance(res_1_0.placements[0], _MaskPartial)
+            self.assertEqual(res_1_0.full_tensor(), full_1_0.squeeze(0))
 
         # Redistributing a sharded masked dim on another mesh dim must also
         # reduce _MaskPartial (both when mask_ndim is known and when None) so
@@ -3183,21 +3337,21 @@ class TestViewOps(DTensorContinuousTestBase):
                 )
                 mask_em.mask_buffer.materialize_mask(local_em != local_em)
                 spec_em = DTensorSpec(mesh_2d, (s1, mask_em), src_em._spec.tensor_meta)
-                res_em = aten.view_copy.default(
-                    DTensor(local_em, spec_em, requires_grad=False), (4 * m,)
+                res_em = aten.squeeze_copy.default(
+                    DTensor(local_em, spec_em, requires_grad=False)
                 )
                 self.assertFalse(has_mask(res_em))
-                self.assertEqual(res_em.full_tensor(), x_em.view(4 * m))
+                self.assertEqual(res_em.full_tensor(), x_em.squeeze())
 
         # Two independent _MaskPartials on a 2D (2, m) mesh: both masks follow
         # squeeze with zero view comms when mask_ndim is set, and both reduce
-        # cleanly on view_copy when mask_ndim is None.
+        # cleanly on squeeze_copy when mask_ndim is None.
         mesh_ab = init_device_mesh(dev, (2, m), mesh_dim_names=("a", "b"))
         mesh_ab["a", "b"]._flatten()
-        for set_ndim, fn_2m in (
-            (True, lambda t: aten.squeeze.dim(t, 0)),
-            (True, lambda t: aten.view_copy.default(t, (8,))),
-            (False, lambda t: aten.view_copy.default(t, (8,))),
+        for set_ndim, op in (
+            (True, aten.squeeze.dim),
+            (True, aten.squeeze_copy.dim),
+            (False, aten.squeeze_copy.dim),
         ):
             expected_2m = torch.arange(1.0, 9.0, device=dev).reshape(1, 8)
             local_2m = map_local_tensor_for_rank(
@@ -3224,7 +3378,7 @@ class TestViewOps(DTensorContinuousTestBase):
             meta_2m = TensorMeta(expected_2m.shape, expected_2m.stride(), torch.float)
             spec_2m = DTensorSpec(mesh_ab, tuple(placements_2m), meta_2m)
             with CommDebugMode() as comm_mode:
-                res_2m = fn_2m(DTensor(local_2m, spec_2m, requires_grad=False))
+                res_2m = op(DTensor(local_2m, spec_2m, requires_grad=False), 0)
             if set_ndim:
                 self.assertEqual(comm_mode.get_total_counts(), 0)
                 self.assertTrue(
@@ -3235,7 +3389,212 @@ class TestViewOps(DTensorContinuousTestBase):
                 )
             else:
                 self.assertFalse(has_mask(res_2m))
-            self.assertEqual(res_2m.full_tensor(), fn_2m(expected_2m))
+            self.assertEqual(res_2m.full_tensor(), expected_2m.squeeze(0))
+
+    def test_squeeze_ops_under_register_sharding(self):
+        """Under register_sharding, squeeze ops get the rule's plans and the dims rewrite.
+
+        Omitting schema_info when registering a .dim/.dims squeeze strategy infers
+        RuntimeSchemaInfo(1); an explicit schema_info excluding the dim arg raises.
+        """
+        aten = torch.ops.aten
+        families = (
+            (aten.squeeze_copy.default, aten.squeeze_copy.dim, aten.squeeze_copy.dims),
+            (aten.squeeze.default, aten.squeeze.dim, aten.squeeze.dims),
+        )
+        dev = self.device_type
+        mesh = init_device_mesh(dev, (self.world_size,))
+        x = torch.randn(self.world_size, 1, device=dev)
+        dt = distribute_tensor(x, mesh, [Shard(0)])
+        propagator = DTensor._op_dispatcher.sharding_propagator
+        s0, r = Shard(0), Replicate()
+        calls = []
+
+        def rule(x_spec, *dims):
+            calls.append(dims)
+            return [([s0], [s0, *[None] * len(dims)]), ([r], [r, *[None] * len(dims)])]
+
+        def replicate(x_spec, *dims):
+            return [([r], [r, *[None] * len(dims)])]
+
+        try:
+            with (
+                patch.dict(propagator.op_strategy_funcs),
+                patch.dict(propagator.op_to_schema_info),
+            ):
+                for ops in families:
+                    for op in ops:
+                        register_sharding(op)(rule)
+                    _clear_sharding_prop_cache()
+                    calls.clear()
+                    dims_0, dims_1 = (ops[2], ([0],)), (ops[2], ([1],))
+                    for op, args in ((ops[0], ()), (ops[1], (1,)), dims_1, dims_0):
+                        result = op(dt, *args)
+                        self.assertEqual(result.shape, op(x, *args).shape)
+                        self.assertEqual(result.to_local().ndim, result.ndim)
+                        self.assertEqual(result.full_tensor(), op(x, *args))
+                    self.assertEqual(len(calls), 4)
+
+                    # When a register_sharding rule forces a redistribute on .dims
+                    # (needs_pytree=True flattens suggestion_schema), the dims
+                    # rewrite still reads unflattened dims for non-empty, empty,
+                    # and multi-dim lists.
+                    register_sharding(ops[2])(replicate)
+                    _clear_sharding_prop_cache()
+                    for dims in ([0], [], [0, 1], [1], (1,), ()):
+                        result = ops[2](dt, dims)
+                        self.assertEqual(result.placements, (r,))
+                        self.assertEqual(result.shape, ops[2](x, dims).shape)
+                        self.assertEqual(result.to_local().ndim, result.ndim)
+                        self.assertEqual(result.full_tensor(), ops[2](x, dims))
+
+                ops = families[0]
+
+                mesh_2d = init_device_mesh(dev, (2, self.world_size // 2))
+                weight = torch.arange(24.0, device=dev).reshape(8, 3)
+                indices = torch.tensor([[1], [6]], device=dev)
+                for op, args in ((ops[0], ()), (ops[1], (0,))):
+                    register_sharding(op)(replicate)
+                    _clear_sharding_prop_cache()
+                    embedded = aten.embedding.default(
+                        distribute_tensor(weight, mesh_2d, [r, s0]),
+                        distribute_tensor(indices, mesh_2d, [s0, r]),
+                    )
+                    self.assertIsInstance(embedded.placements[1], _MaskPartial)
+                    result = op(embedded, *args)
+                    self.assertEqual(result.placements, (r, r))
+                    self.assertEqual(result.full_tensor(), op(weight[indices], *args))
+        finally:
+            _clear_sharding_prop_cache()
+
+        def keep_shard(op_schema):
+            spec = op_schema.args_schema[0].strategies[0].output_spec
+            out = DTensorSpec(spec.mesh, spec.placements)
+            return OpStrategy(
+                [OpSpec(output_specs=out, input_specs=(spec,), redistribute_cost=[[0]])]
+            )
+
+        # op_strategy_context omits schema_info, so register_op_strategy infers
+        # RuntimeSchemaInfo(1) for .dim/.dims squeeze ops; both [0] and [1] get
+        # distinct cache keys and local dims rewrites.
+        with op_strategy_context(ops[2], keep_shard):
+            for dims in ([0], [1]):
+                result = ops[2](dt, dims)
+                expected = ops[2](x, dims)
+                self.assertEqual(result.shape, expected.shape)
+                self.assertEqual(result.to_local().ndim, expected.ndim)
+                self.assertEqual(result.full_tensor(), expected)
+
+        # An explicit schema_info that excludes the dim arg must raise even on
+        # an unsharded dim like [1] so it cannot poison the sharding cache before
+        # a sharded dim call like [0].
+        with op_strategy_context(
+            ops[2], keep_shard, schema_info=RuntimeSchemaInfo(static_argnum=2)
+        ):
+            for dims in ([1], [0]):
+                with self.assertRaisesRegex(RuntimeError, "RuntimeSchemaInfo"):
+                    ops[2](dt, dims)
+
+        self.assertNotIn(aten.squeeze_copy.default, propagator.op_to_schema_info)
+        self.assertNotIn(aten.squeeze.default, propagator.op_to_schema_info)
+
+    def test_squeeze_copy_of_ordered_and_strided_shards(self):
+        """squeeze_copy keeps local-size-1 dims of out-of-order and strided shards."""
+        aten = torch.ops.aten
+        mesh = init_device_mesh(self.device_type, (2, self.world_size // 2))
+
+        def local_shard(t, spec):
+            meta = TensorMeta(t.shape, t.stride(), t.dtype)
+            replicated = DTensorSpec(mesh, (Replicate(),) * 2, tensor_meta=meta)
+            return redistribute_local_tensor(t, replicated, spec)
+
+        order = {"shard_order": (ShardOrderEntry(tensor_dim=0, mesh_dims=(1, 0)),)}
+        listed = {"use_strided_shard_as_shard_order": False}
+        unlisted = {"use_strided_shard_as_shard_order": True}
+        s00, rs0 = (Shard(0), Shard(0)), (Replicate(), Shard(0))
+        strided_0 = (Replicate(), _StridedShard(0, split_factor=2))
+        strided_1 = (Shard(0), _StridedShard(1, split_factor=2))
+        sq, sq_dim = aten.squeeze_copy.default, aten.squeeze_copy.dim
+        cases = [
+            ((8, 1), s00, order, sq_dim, (0,), rs0),
+            ((8, 1), s00, order, sq, (), rs0),
+            ((9, 1), strided_0, listed, sq, (), strided_0),
+            ((2, 6, 1), strided_1, unlisted, sq_dim, (0,), strided_1),
+        ]
+        results = []
+        for shape, placements, spec_kwargs, op, args, out_placements in cases:
+            x = torch.arange(float(math.prod(shape)), device=self.device_type)
+            x = x.reshape(shape)
+            meta = TensorMeta(x.shape, x.stride(), x.dtype)
+            spec = DTensorSpec(mesh, placements, tensor_meta=meta, **spec_kwargs)
+            dt = DTensor(local_shard(x, spec), spec, requires_grad=False)
+            results.append((op(dt, *args), op(x, *args), out_placements))
+        for i, (result, expected, out_placements) in enumerate(results):
+            with self.subTest(case=i):
+                self.assertEqual(result.shape, expected.shape)
+                self.assertEqual(result.placements, out_placements)
+                self.assertEqual(result.to_local(), local_shard(expected, result._spec))
+
+    def test_compiled_squeeze_copy_sharded_dynamic(self):
+        """Compiled dynamic squeeze_copy keeps sharded dims whose local size may be 1."""
+        aten = torch.ops.aten
+        n = self.world_size
+        mesh = init_device_mesh(self.device_type, (n,))
+        fns = (
+            lambda t: aten.squeeze_copy.default(t),
+            lambda t: aten.squeeze_copy.dim(t, 0),
+        )
+        for i, fn in enumerate(fns):
+            torch._dynamo.reset()
+            compiled = torch.compile(fn, backend="eager", fullgraph=True, dynamic=True)
+            for rows in (2 * n, n):
+                with self.subTest(fn=i, rows=rows):
+                    x = torch.arange(float(rows), device=self.device_type).reshape(
+                        rows, 1
+                    )
+                    result = compiled(distribute_tensor(x, mesh, [Shard(0)]))
+                    self.assertEqual(result.placements, (Shard(0),))
+                    self.assertEqual(result.full_tensor(), fn(x))
+
+    def test_compiled_squeeze_copy_of_unbacked_dims(self):
+        """Compiled squeeze_copy keeps dims whose unbacked size may not be 1."""
+        aten = torch.ops.aten
+        n = self.world_size
+        meshes = (
+            (init_device_mesh(self.device_type, (n,)), [Replicate()]),
+            (init_device_mesh(self.device_type, (2, n // 2)), [Replicate(), Shard(2)]),
+        )
+        for mesh, placements in meshes:
+            torch._dynamo.reset()
+            compiled = torch.compile(
+                lambda t: aten.squeeze_copy.default(t) + 1,
+                backend="aot_eager",
+                fullgraph=True,
+                dynamic=True,
+            )
+            for size in (8, 1):
+                with self.subTest(placements=placements, size=size):
+                    x = torch.randn(size, 1, 4, device=self.device_type)
+                    dt = distribute_tensor(x, mesh, placements)
+                    torch._dynamo.decorators.mark_unbacked(dt, 0)
+                    result = compiled(dt)
+                    self.assertEqual(result.to_local().ndim, result.ndim)
+                    self.assertEqual(result.full_tensor(), x.squeeze(1) + 1)
+
+        mesh = init_device_mesh(self.device_type, (n,))
+        x = torch.randn(4, *(1,) * 64, device=self.device_type)
+        dt = distribute_tensor(x, mesh, [Replicate()])
+        torch._dynamo.decorators.mark_unbacked(dt, 0)
+        torch._dynamo.reset()
+        compiled = torch.compile(
+            lambda t: aten.squeeze_copy.default(t) + 1,
+            backend="aot_eager",
+            fullgraph=True,
+            dynamic=True,
+        )
+        result = compiled(dt)
+        self.assertEqual(result.to_local().ndim, result.ndim)
+        self.assertEqual(result.full_tensor(), x.flatten() + 1)
 
     def test_storage_offset_slice(self):
         """
@@ -3652,11 +4011,15 @@ class TestViewOps(DTensorContinuousTestBase):
 
 
 instantiate_parametrized_tests(TestViewOps)
+
+
 TestViewOpsWithLocalTensor = create_local_tensor_test_class(
     TestViewOps,
     skipped_tests=[
         # Comparing data pointers is not supported for local tensor
         "test_dtensor_view_op_uneven",
+        # mark_unbacked does not support LocalTensor.
+        "test_compiled_squeeze_copy_of_unbacked_dims",
         # These tests use ShapeEnv directly, not local tensor tests
         "test_view_groups_unbacked_symint",
         "test_view_groups_unbacked_sharding_propagation",

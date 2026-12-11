@@ -14,9 +14,13 @@ from torch._ops import OpOverload
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.distributed._functional_collectives import _are_we_tracing
 from torch.distributed.device_mesh import DeviceMesh
-from torch.distributed.tensor._decompositions import DecompShardingStrategy
+from torch.distributed.tensor._decompositions import (
+    _infer_schema_info_from_op,
+    DecompShardingStrategy,
+)
 from torch.distributed.tensor._dtensor_spec import DTensorSpec, TensorMeta
 from torch.distributed.tensor._op_schema import (
+    _SQUEEZE_DIMS_MAX_NDIM,
     OpInfo,
     OpSchema,
     OpSpec,
@@ -36,13 +40,34 @@ from torch.distributed.tensor._utils import (
     compute_local_stride,
     try_find_mesh_from_args,
 )
-from torch.distributed.tensor.placement_types import _StridedShard, Shard
+from torch.distributed.tensor.placement_types import (
+    _is_shard_like,
+    _StridedShard,
+    Shard,
+)
 from torch.utils._pytree import tree_map
 
 
 aten = torch.ops.aten
 
 log = logging.getLogger(__name__)
+
+
+def _squeeze_candidate_dims(
+    op: OpOverload, args_schema: Sequence[object], ndim: int
+) -> tuple[int, ...]:
+    """Return normalized candidate dims targeted by a squeeze/squeeze_/squeeze_copy op."""
+    if op in (
+        aten.squeeze.default,
+        aten.squeeze_.default,
+        aten.squeeze_copy.default,
+    ):
+        return tuple(range(ndim))
+    if op in (aten.squeeze.dim, aten.squeeze_.dim, aten.squeeze_copy.dim):
+        d = cast(int, args_schema[1])
+        return (d if d >= 0 else d + ndim,)
+    dims = cast(Sequence[int], args_schema[1])
+    return tuple(d if d >= 0 else d + ndim for d in dims)
 
 
 def _propagate_use_strided_shard_flag(
@@ -434,6 +459,9 @@ class ShardingPropagator:
             aten.squeeze_.default: aten.squeeze_.dims,
             aten.squeeze_.dim: aten.squeeze_.dims,
             aten.squeeze_.dims: aten.squeeze_.dims,
+            aten.squeeze_copy.default: aten.squeeze_copy.dims,
+            aten.squeeze_copy.dim: aten.squeeze_copy.dims,
+            aten.squeeze_copy.dims: aten.squeeze_copy.dims,
         }
 
     def register_sharding_prop_rule(
@@ -446,6 +474,13 @@ class ShardingPropagator:
         Register a sharding propagation rule for an operator.
         """
         self.op_to_rules[op_overload] = rule_func
+        if (
+            schema_info is None
+            and op_overload in self.squeeze_op_to_dims_variant
+            and len(op_overload._schema.arguments) > 1
+            and op_overload not in self.op_to_schema_info
+        ):
+            schema_info = _infer_schema_info_from_op(op_overload)
         if schema_info is not None:
             self.op_to_schema_info[op_overload] = schema_info
 
@@ -459,6 +494,13 @@ class ShardingPropagator:
         Register a strategy over a single mesh-dim, relying on infra to automatically expand to the full mesh.
         """
         self.op_single_dim_strategy_funcs[op_overload] = strategy_info
+        if (
+            schema_info is None
+            and op_overload in self.squeeze_op_to_dims_variant
+            and len(op_overload._schema.arguments) > 1
+            and op_overload not in self.op_to_schema_info_for_single_dim_strategy
+        ):
+            schema_info = _infer_schema_info_from_op(op_overload)
         if schema_info is not None:
             self.op_to_schema_info_for_single_dim_strategy[op_overload] = schema_info
 
@@ -514,6 +556,13 @@ class ShardingPropagator:
         `RuntimeSchemaInfo(static_argnum=2)`.
         """
         self.op_strategy_funcs[op_overload] = strategy_func
+        if (
+            schema_info is None
+            and op_overload in self.squeeze_op_to_dims_variant
+            and len(op_overload._schema.arguments) > 1
+            and op_overload not in self.op_to_schema_info
+        ):
+            schema_info = _infer_schema_info_from_op(op_overload)
         if schema_info is not None:
             self.op_to_schema_info[op_overload] = schema_info
 
@@ -885,7 +934,9 @@ class ShardingPropagator:
                 # rewrite squeeze to use only globally-singleton dims
                 if op_schema.op in self.squeeze_op_to_dims_variant:
                     schema = suggestion_schema or op_schema
-                    adjusted = self._adjust_squeeze_to_global_singletons(schema)
+                    adjusted = self._adjust_squeeze_to_global_singletons(
+                        schema, op_schema
+                    )
                     if adjusted is not None:
                         suggestion_schema = adjusted
                         needs_redistribute = True
@@ -1081,46 +1132,86 @@ class ShardingPropagator:
 
         return OpSchema(schema.op, tuple(expected_input_schema), schema.kwargs_schema)
 
-    def _adjust_squeeze_to_global_singletons(self, schema: OpSchema) -> OpSchema | None:
-        """
-        Rewrite squeeze ops to squeeze.dims with only globally-singleton dims.
-        Fixes bug where sharded dims with local size 1 get incorrectly squeezed.
-        Returns None if no rewrite is needed (already squeeze.dims with correct args).
-        """
-        from torch.fx.experimental.symbolic_shapes import guard_or_false
+    def _can_rewrite_squeeze_local_call(self, op: OpOverload) -> bool:
+        """Whether dispatch can run a squeeze op's local call with rewritten dims.
 
+        The rewritten dims are cached with the plan, so the dims of ``.dim`` and
+        ``.dims`` must be in the cache key.
+        """
+        if len(op._schema.arguments) == 1:
+            return True
+        info = self.op_to_schema_info.get(op)
+        if info is None:
+            info = self.op_to_schema_info_for_single_dim_strategy.get(op)
+        return info is not None and info.static_argnum <= 1
+
+    def _adjust_squeeze_to_global_singletons(
+        self, schema: OpSchema, orig_schema: OpSchema | None = None
+    ) -> OpSchema | None:
+        """
+        Rewrite squeeze ops (incl. squeeze_ and squeeze_copy) to their .dims variant
+        with only globally-singleton dims so sharded dims with local size 1 are not
+        squeezed. Returns None when no rewrite is needed (no candidate dim is sharded
+        or unbacked, or the op already targets .dims with the same dims), or when
+        ndim > _SQUEEZE_DIMS_MAX_NDIM (where .dims is unsupported and dim_squeeze
+        handles kept target dims via NewDim). Raises RuntimeError if the op's dims
+        are absent from the sharding cache key.
+
+        ``orig_schema`` carries the unflattened non-tensor args (needed when
+        ``schema`` was flattened by ``_inplace_rewrap_schema_suggestion`` under
+        ``needs_pytree=True``).
+        """
+        if orig_schema is None:
+            orig_schema = schema
+        if not self._can_rewrite_squeeze_local_call(orig_schema.op):
+            raise RuntimeError(
+                f"{orig_schema.op} requires RuntimeSchemaInfo(static_argnum<=1) "
+                "so squeezed dims are included in the sharding cache key."
+            )
         input_spec = cast(DTensorSpec, schema.args_schema[0])
         tensor_meta = input_spec.tensor_meta
         if tensor_meta is None:
             raise RuntimeError("squeeze requires tensor metadata")
         global_shape = tensor_meta.shape
         ndim = len(global_shape)
+        if ndim > _SQUEEZE_DIMS_MAX_NDIM:
+            return None
 
-        def normalize(d: int) -> int:
-            return d if d >= 0 else d + ndim
+        from torch.fx.experimental.symbolic_shapes import (
+            guard_or_false,
+            has_free_unbacked_symbols,
+        )
 
-        def is_singleton(d: int) -> bool:
-            nd = normalize(d)
-            return 0 <= nd < ndim and guard_or_false(global_shape[nd] == 1)
-
-        # guard_or_false: conservatively keep dims when size is symbolic/unknown
-        if schema.op in (aten.squeeze.default, aten.squeeze_.default):
-            target_dims = tuple(
-                i for i, s in enumerate(global_shape) if guard_or_false(s == 1)
+        candidate_dims = _squeeze_candidate_dims(
+            orig_schema.op, orig_schema.args_schema, ndim
+        )
+        sharded_dims = {
+            p.dim
+            for p in input_spec.placements
+            if _is_shard_like(p)  # type: ignore[union-attr]
+        }
+        # Only rewrite when a candidate dim can differ locally from its global
+        # size (sharded) or is an unbacked SymInt whose runtime value could be
+        # 1 after DTensor committed to keeping the dim in output tensor_meta.
+        if not any(
+            0 <= d < ndim
+            and (
+                d in sharded_dims
+                or (
+                    isinstance(global_shape[d], torch.SymInt)
+                    and has_free_unbacked_symbols(global_shape[d])
+                )
             )
-        elif schema.op in (aten.squeeze.dim, aten.squeeze_.dim):
-            dim = normalize(schema.args_schema[1])  # type: ignore[arg-type]
-            target_dims = (dim,) if is_singleton(dim) else ()
-        else:
-            dims = cast(Sequence[int], schema.args_schema[1])
-            target_dims = tuple(  # type: ignore[union-attr]
-                normalize(d) for d in dims if is_singleton(d)
-            )
+            for d in candidate_dims
+        ):
+            return None
 
-        dims_variant = self.squeeze_op_to_dims_variant[schema.op]
-        # Skip rewrite if already targeting the right op with the same dims
-        if schema.op == dims_variant and len(schema.args_schema) > 1:
-            existing_dims = schema.args_schema[1]
-            if existing_dims == target_dims:
-                return None
+        target_dims = tuple(
+            d
+            for d in candidate_dims
+            if 0 <= d < ndim and guard_or_false(global_shape[d] == 1)
+        )
+        dims_variant = self.squeeze_op_to_dims_variant[orig_schema.op]
+        if orig_schema.op == dims_variant and candidate_dims == target_dims:
+            return None
         return OpSchema(dims_variant, (input_spec, target_dims), {})

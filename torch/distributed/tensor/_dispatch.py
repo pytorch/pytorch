@@ -656,17 +656,24 @@ class OpDispatcher:
         debug_mode = get_active_debug_mode()
 
         # NOTE: it's very rare that we need to reshard kwargs so we intentionally skip it
+        reshard_tree_spec = None
         if op_info.args_tree_spec is not None:
-            flatten_args_schema_to_reshard = tuple(
-                pytree.tree_leaves(suggested_input_schema.args_schema)
-            )
+            if use_val_from_redistribute_schema:
+                flat_reshard, reshard_tree_spec = pytree.tree_flatten(
+                    suggested_input_schema.args_schema
+                )
+                flatten_args_schema_to_reshard = tuple(flat_reshard)
+            else:
+                flatten_args_schema_to_reshard = tuple(
+                    pytree.tree_leaves(suggested_input_schema.args_schema)
+                )
         else:
             flatten_args_schema_to_reshard = suggested_input_schema.args_schema
 
         new_local_args: list[object] = []
         for i, arg_spec in enumerate(op_info.flat_args_schema):
-            reshard_arg_spec = flatten_args_schema_to_reshard[i]
             if isinstance(arg_spec, DTensorSpec):
+                reshard_arg_spec = flatten_args_schema_to_reshard[i]
                 local_tensor = cast(torch.Tensor, op_info.local_args[i])
                 if arg_spec != reshard_arg_spec:
                     redistribute_context = (
@@ -697,19 +704,18 @@ class OpDispatcher:
                 else:
                     new_local_args.append(local_tensor)
             else:
-                if use_val_from_redistribute_schema:
-                    # args can be updated for view related ops, we refer to the
-                    # update in redistribute_schema.
-                    new_local_args.append(reshard_arg_spec)
-                else:
-                    new_local_args.append(arg_spec)
+                new_local_args.append(arg_spec)
 
-        # Append extra non-tensor args from rewritten schema (e.g., dims tuple).
+        # Take the non-tensor args from redistribute_schema, which view related
+        # ops update and squeeze ops rewrite to another overload whose (flattened)
+        # args can differ in number; the tensors keep their positions.
         if use_val_from_redistribute_schema:
-            for i in range(
-                len(op_info.flat_args_schema), len(flatten_args_schema_to_reshard)
-            ):
-                new_local_args.append(flatten_args_schema_to_reshard[i])
+            new_local_args = [
+                new_local_args[i] if isinstance(arg, DTensorSpec) else arg
+                for i, arg in enumerate(flatten_args_schema_to_reshard)
+            ]
+            if reshard_tree_spec is not None:
+                op_info.args_tree_spec = reshard_tree_spec
 
         op_info.local_args = tuple(new_local_args)
 
