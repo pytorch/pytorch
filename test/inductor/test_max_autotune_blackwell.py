@@ -2645,6 +2645,41 @@ class TestBlackwellTMALoadFusion(TestCase):
         not has_datacenter_blackwell_tma_device(),
         "Need Blackwell with device-side TMA support in Triton",
     )
+    def test_blackwell_mm_reduction_epilogue_tma_load_input_unaligned(self):
+        """A full-tile input whose data pointer isn't 16-byte aligned (a slice
+        one element into a buffer) keeps tl.load: a TMA descriptor needs an
+        aligned base, and the graph sees the input at layout offset 0."""
+        M, N, K = 1000, 128, 128
+        grad = torch.randint(-1, 2, (M * N + 1,), device=GPU_TYPE).bfloat16()
+        grad = grad[1:].view(M, N)
+        weight = torch.randint(1, 3, (N,), device=GPU_TYPE).bfloat16()
+
+        def fn(a, b):
+            c = (a @ b).float()
+            rstd = torch.rsqrt(c.pow(2).mean(-1, keepdim=True) + 1e-6)
+            xhat = c * rstd
+            g = grad.float() * weight.float()
+            return rstd * (g - xhat * (g * xhat).mean(-1, keepdim=True))
+
+        kernels, code = self._run_reduction(
+            fn,
+            M,
+            K,
+            N,
+            BlackwellGPUGemmConfig(128, 128, 64, 2, 8),
+            tol=1e-5,
+            **{
+                "triton.template_reduction_epilogue": True,
+                "triton.enable_tma_load_for_template_epilogue": True,
+            },
+        )
+        self.assertEqual([k.split("_fused")[0] for k in kernels], ["triton_tem"])
+        self.assertEqual(len(re.findall(r"\.load\(\[", code)), 0, code)
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
     @parametrize(
         "case",
         ("stat_by_column", "stat_shifted_row", "wide_n", "wide_n_stats", "subtiled"),
