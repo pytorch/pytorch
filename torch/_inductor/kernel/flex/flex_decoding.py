@@ -282,7 +282,9 @@ def create_flex_decoding_kernel(*args, out_dtype: torch.dtype, **kwargs):
 
     kernel_options.setdefault("SM_SCALE", scale)
     if "SPLIT_KV" not in kernel_options:
-        kernel_options["SPLIT_KV"] = get_split_k(B, Hkv, seq_len_kv, device)
+        kernel_options["SPLIT_KV"] = V.choices.get_flex_decode_split_kv(
+            get_split_k(B, Hkv, seq_len_kv, device), seq_len_kv, device.type
+        )
     MAX_SPLIT_KV = kernel_options["SPLIT_KV"]
 
     # create config dependent intermediate buffers
@@ -308,7 +310,15 @@ def create_flex_decoding_kernel(*args, out_dtype: torch.dtype, **kwargs):
         FlexibleLayout.contiguous_strides(buf_ACC_shape),
     )
 
-    set_head_dim_values(kernel_options, qk_head_dim, v_head_dim, V.graph.sizevars)
+    set_head_dim_values(
+        kernel_options,
+        qk_head_dim,
+        v_head_dim,
+        V.graph.sizevars,
+        allow_head_dim_tiling=V.choices.use_flex_head_dim_tiling(
+            head_dim, dtype, device.type, decode=True
+        ),
+    )
 
     # Mark SPARSE_Q_BLOCK_SIZE as static: the default BLOCK_M below depends on it.
     SPARSE_Q_BLOCK_SIZE = V.graph.sizevars.guard_int(SPARSE_Q_BLOCK_SIZE)

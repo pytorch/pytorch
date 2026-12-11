@@ -563,7 +563,17 @@ def flex_attention(
             empty(0, device=query.get_device()) for _ in range(2)
         )
 
-    set_head_dim_values(kernel_options, qk_head_dim, v_head_dim, V.graph.sizevars)
+    set_head_dim_values(
+        kernel_options,
+        qk_head_dim,
+        v_head_dim,
+        V.graph.sizevars,
+        allow_head_dim_tiling=V.choices.use_flex_head_dim_tiling(
+            V.graph.sizevars.guard_int(qk_head_dim),
+            query.get_dtype(),
+            query.get_device().type,
+        ),
+    )
 
     choices: list[Any] = []
 
@@ -610,6 +620,7 @@ def flex_attention(
         ),
         score_mod_reads_buffers=bool(score_mod_other_buffers),
         kernel_options=MappingProxyType(dict(kernel_options)),
+        inputs_tma_compatible=can_use_tma(query, key, value),
     )
     configs = V.choices.refine_flex_attention_fwd_configs(unrefined_configs, context)
     if unrefined_configs and not configs:
