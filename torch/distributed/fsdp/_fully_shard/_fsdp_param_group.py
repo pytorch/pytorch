@@ -333,7 +333,7 @@ class FSDPParamGroup:
         self.unshard_async_op: bool = False
         # Whether to allocate the gradient reduction buffers on the current
         # stream, see Note [Reduce buffers on the current stream]
-        self.reduce_buffers_in_current_stream: bool = False
+        self.reduce_buffers_in_current_stream: bool = True
         # Whether to unshard in backward: can be overridden by the user if the
         # parameters in this group are not needed for backward (e.g. embedding)
         self.unshard_in_backward: bool = True
