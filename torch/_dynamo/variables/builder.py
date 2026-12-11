@@ -137,6 +137,7 @@ from ..source import (
     DictSubclassGetItemSource,
     DynamicScalarSource,
     FloatTensorSource,
+    FrozenDictItemsSource,
     FunctoolsPartialStateSource,
     GetItemSource,
     GlobalSource,
@@ -160,6 +161,7 @@ from ..source import (
     Source,
     SubclassAttrListSource,
     TupleIteratorGetItemSource,
+    TupleStorageItemSource,
     TypeDictSource,
     TypeMROSource,
     UnspecializedBuiltinNNModuleSource,
@@ -175,6 +177,7 @@ from ..utils import (
     dict_keys,
     enumerate_items_with_dict_position,
     find_bound_builtin_method_descriptor,
+    frozendict_items,
     get_fake_value,
     get_locals_to_steal,
     get_static_address_type,
@@ -199,7 +202,6 @@ from ..utils import (
     list_reverseiterator_backing_list,
     list_reverseiterator_len,
     module_hook_attrs,
-    namedtuple_fields,
     odict_values,
     proxy_args_kwargs,
     range_iterator,
@@ -245,9 +247,11 @@ from .descriptors import (
     WrapperDescriptorVariable,
 )
 from .dicts import (
+    _contains_nan,
     ConstDictVariable,
     DictKeysVariable,
     DictValuesVariable,
+    FrozenDictVariable,
     MappingProxyVariable,
     NNModuleGlobalHooksDictVariable,
     NNModuleGlobalHooksOrderedDictVariable,
@@ -1088,7 +1092,9 @@ class VariableBuilder:
             if dup_guard is not None:
                 self.install_guards(dup_guard)
             elif (
-                isinstance(result, NNModuleGlobalHooksDictVariable)
+                isinstance(
+                    result, (NNModuleGlobalHooksDictVariable, FrozenDictVariable)
+                )
                 or isinstance(result, ConstDictVariable)
                 and any(
                     isinstance(source, AttrSource)
@@ -1193,6 +1199,9 @@ class VariableBuilder:
             (types.MappingProxyType, cls.wrap_mapping_proxy),
         ]
 
+        if torch._has_frozendict:
+            entries.append((torch._frozendict, cls.wrap_frozendict))
+
         if trace_numpy and np:
             # pyrefly: ignore [bad-argument-type]
             entries.append((np.ndarray, cls.wrap_numpy_ndarray))
@@ -1249,6 +1258,51 @@ class VariableBuilder:
             source=self.source,
             mutation_type=AttributeMutationExisting(),
         )
+
+    def wrap_frozendict(self, value: Any) -> VariableTracker:
+        self.install_guards(GuardBuilder.TYPE_MATCH)
+        snapshot = FrozenDictItemsSource(self.source)
+        install_guard(snapshot.make_guard(GuardBuilder.SEQUENCE_LENGTH))
+        items = {}
+        key_guards = []
+        for i, (key, value_item) in enumerate(frozendict_items(value)):
+            if FrozenDictVariable._has_unsafe_hash(key):
+                unimplemented(
+                    gb_type="Preexisting frozendict key with user-defined hash",
+                    context=type(key).__name__,
+                    explanation="Dynamo cannot recover the stored key hash without calling a potentially changed or side-effecting hash function.",
+                    hints=["Construct the frozendict inside the compiled function."],
+                )
+            pair_source = ListGetItemSource(snapshot, i)
+            key_source = GetItemSource(pair_source, 0)
+            guard = key_source.make_guard(
+                GuardBuilder.EQUALS_MATCH
+                if ConstantVariable.is_literal(key) and not _contains_nan(key)
+                else GuardBuilder.ID_MATCH
+            )
+            if type(key) is tuple or type(key) is frozenset:
+                # An aggregate can share children. Keep its stored hash and defer
+                # inspecting its contents until the mapping's keys are observed.
+                key_guards.append(guard)
+                lazy_key = LazyVariableTracker.create(key, key_source, tx=self.tx)
+                key_var = HashableTracker.from_stored_hash(lazy_key, hash(key))
+            else:
+                install_guard(guard)
+                key_var = HashableTracker(VariableBuilder(self.tx, key_source)(key))
+            value_var = LazyVariableTracker.create(
+                value_item, GetItemSource(pair_source, 1), tx=self.tx
+            )
+            # The frozen input already established that its keys are distinct.
+            with ordered_key_iteration("identity"):
+                items[key_var] = value_var
+        with ordered_key_iteration("identity"):
+            result = FrozenDictVariable(
+                items,
+                source=self.source,
+                reconstruction_unsafe=False,
+                key_guards=tuple(key_guards),
+            )
+        return self.tx.output.side_effects.track_mutable(value, result)
 
     def wrap_mapping_proxy(self, value: Any) -> VariableTracker:
         self.install_guards(GuardBuilder.TYPE_MATCH)
@@ -1396,17 +1450,16 @@ class VariableBuilder:
             self.install_guards(GuardBuilder.SEQUENCE_LENGTH)
             output: list[VariableTracker] = [
                 LazyVariableTracker.create(
-                    getattr(value, name),
-                    source=AttrSource(self.source, name),
-                    tx=self.tx,
+                    item, source=TupleStorageItemSource(self.source, i), tx=self.tx
                 )
-                for name in namedtuple_fields(type(value))
+                for i, item in enumerate(tuple.__iter__(value))
             ]
 
             result = UserDefinedTupleVariable.get_vt_cls(type(value))(
                 value,
                 source=self.source,
                 items=output,
+                original_tuple=value,
             )
             return self.tx.output.side_effects.track_object_existing(value, result)
         elif istype(value, (dict, collections.defaultdict, collections.OrderedDict)):
@@ -1587,7 +1640,9 @@ class VariableBuilder:
             items = [
                 LazyVariableTracker.create(
                     v,
-                    source=NonSerializableSetGetItemSource(self.source, i),
+                    source=NonSerializableSetGetItemSource(
+                        self.source, i, from_set_storage=set_var_cls is SetVariable
+                    ),
                     tx=self.tx,
                 )
                 for i, v in enumerate(L)
@@ -2738,7 +2793,7 @@ class VariableBuilder:
                 dict_source = MappingProxyMappingSource(self.source)
                 owner = gc.get_referents(value)[0]
                 dict_vt = VariableBuilder(self.tx, dict_source)(owner)
-                if not isinstance(dict_vt, ConstDictVariable):
+                if not isinstance(dict_vt, (ConstDictVariable, FrozenDictVariable)):
                     unimplemented(
                         gb_type="Unsupported dictionary view owner",
                         context=dict_vt.python_type_name(),
@@ -2840,7 +2895,7 @@ class VariableBuilder:
     ) -> VariableTracker:
         if config.specialize_int and type(value) is torch.Size:
             self.install_guards(GuardBuilder.CONSTANT_MATCH)
-            return ConstantVariable.create(value=value)
+            return ConstantVariable.create(value=value, original_tuple=value)
 
         # One can index a tensor with a list/tuple. Therefore, we need to
         # have a stricter match.
@@ -2855,7 +2910,9 @@ class VariableBuilder:
             and self.source.guard_source.is_unspecialized_nn_module()
         ):
             self.install_guards(GuardBuilder.CONSTANT_MATCH)
-            return TupleVariable([ConstantVariable.create(item) for item in value])
+            return TupleVariable(
+                [ConstantVariable.create(item) for item in value], original_tuple=value
+            )
 
         list_source = self.get_source()
         first_item_source = None
@@ -2975,6 +3032,10 @@ class VariableBuilder:
                 maxlen=ConstantVariable.create(value.maxlen),
                 source=self.source,
             )
+        elif type(value) is tuple:
+            result = TupleVariable(output, original_tuple=value, source=self.source)
+        elif type(value) is torch.Size:
+            result = SizeVariable(output, original_tuple=value, source=self.source)
         else:
             # type: ignore[arg-type]
             result = BaseListVariable.cls_for_instance(value)(
@@ -3043,9 +3104,11 @@ class VariableBuilder:
         ]
         self.install_guards(GuardBuilder.TYPE_MATCH)
         if isinstance(value, slice):
-            return SliceVariable(items, self.tx, source=self.source)
+            return SliceVariable(
+                items, self.tx, original_value=value, source=self.source
+            )
         else:
-            return RangeVariable(items, source=self.source)
+            return RangeVariable(items, original_value=value, source=self.source)
 
     def mark_static_input(self, value: torch.Tensor, guard: bool) -> None:
         from ..decorators import mark_static_address
@@ -6022,11 +6085,13 @@ class SourcelessBuilder:
             )
         elif is_namedtuple(value):
             output = [
-                SourcelessBuilder.create(tx, getattr(value, name))
-                for name in namedtuple_fields(type(value))
+                SourcelessBuilder.create(tx, item) for item in tuple.__iter__(value)
             ]
             return UserDefinedTupleVariable.get_vt_cls(type(value))(
-                value, items=output, mutation_type=ValueMutationNew()
+                value,
+                items=output,
+                original_tuple=value,
+                mutation_type=ValueMutationNew(),
             )
         elif (
             isinstance(value, torch.SymInt)
@@ -6039,7 +6104,9 @@ class SourcelessBuilder:
                 SourcelessBuilder.create(tx, getattr(value, k))
                 for k in ("start", "stop", "step")
             ]
-            return SliceVariable(items, tx)  # pyrefly: ignore[bad-argument-type]
+            return SliceVariable(
+                items, tx, original_value=value
+            )  # pyrefly: ignore[bad-argument-type]
         elif isinstance(value, torch.nn.parallel.distributed.DistributedDataParallel):
             return UnspecializedNNModuleVariable(value)
         # A sourceless context manager cannot safely replay mutations.
@@ -6076,6 +6143,22 @@ class SourcelessBuilder:
         return ConstantVariable.create(value=value)
 
     @staticmethod
+    def wrap_frozendict(tx: "InstructionTranslatorBase", value: Any) -> VariableTracker:
+        items = {}
+        for key, item in frozendict_items(value):
+            if FrozenDictVariable._has_unsafe_hash(key):
+                unimplemented(
+                    gb_type="Preexisting frozendict key with user-defined hash",
+                    context=type(key).__name__,
+                    explanation="Dynamo cannot recover the stored key hash without calling a potentially changed or side-effecting hash function.",
+                    hints=["Construct the frozendict inside the compiled function."],
+                )
+            items[SourcelessBuilder.create(tx, key)] = SourcelessBuilder.create(
+                tx, item
+            )
+        return FrozenDictVariable(items)
+
+    @staticmethod
     def make_type_handlers() -> dict[
         type, Callable[["InstructionTranslatorBase", Any], VariableTracker]
     ]:
@@ -6095,17 +6178,19 @@ class SourcelessBuilder:
             {create(tx, k): create(tx, v) for k, v in value.items()},
             mutation_type=ValueMutationNew(),
         )
+        if torch._has_frozendict:
+            handlers[torch._frozendict] = SourcelessBuilder.wrap_frozendict
         handlers[list] = lambda tx, value: ListVariable(
             [create(tx, x) for x in value], mutation_type=ValueMutationNew()
         )
         handlers[tuple] = lambda tx, value: TupleVariable(
-            [create(tx, x) for x in value]
+            [create(tx, x) for x in value], original_tuple=value
         )
         handlers[bytearray] = lambda tx, value: ByteArrayVariable(
             bytearray(value), mutation_type=ValueMutationNew()
         )
         handlers[torch.Size] = lambda tx, value: SizeVariable(
-            [create(tx, x) for x in value]
+            [create(tx, x) for x in value], original_tuple=value
         )
         handlers[collections.OrderedDict] = lambda tx, value: OrderedDictVariable(
             {create(tx, k): create(tx, v) for k, v in value.items()},

@@ -160,9 +160,11 @@ from .object_protocol import (
     mappingproxy_check_mapping,
     mro_attr_source,
     mro_lookup,
+    pyanydict_checkexact,
     pycallable_check,
     pydict_check,
-    pydict_checkexact,
+    pyfrozendict_check,
+    pyfrozendict_checkexact,
     pynumber_as_ssize_t,
     pynumber_index,
     repr_guard,
@@ -5993,6 +5995,10 @@ class DefaultDictVariable(ConstDictVariable):
         reverse: bool = False,
     ) -> VariableTracker:
         # ref: https://github.com/python/cpython/blob/v3.13.0/Modules/_collectionsmodule.c#L2356-L2395
+        if pyfrozendict_check(other):
+            return variables.FrozenDictVariable.frozen_deferred_operator(
+                other, tx, [], {}
+            )
         if not pydict_check(other):
             return variables.ConstantVariable.create(NotImplemented)
 
@@ -6150,10 +6156,13 @@ class UserDefinedFrozensetVariable(UserDefinedObjectVariable, FrozensetVariable)
             # than re-hashing every element.
             if init_args:
                 arg = init_args[0]
-                if isinstance(arg, (SetVariable, ConstDictVariable)):
+                if isinstance(
+                    arg, (SetVariable, ConstDictVariable)
+                ) or pyfrozendict_checkexact(arg):
                     items = list(arg.materialize_keys())
-                    if pydict_checkexact(arg):
-                        arg.install_dict_order_guard(tx)
+                    if pyanydict_checkexact(arg):
+                        if isinstance(arg, ConstDictVariable):
+                            arg.install_dict_order_guard(tx)
                         kwargs["dict_seed_size"] = len(items)
                 else:
                     items = unpack_iterable(tx, arg)

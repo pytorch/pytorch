@@ -289,6 +289,7 @@ _SHAPE_BEARING_GUARD_TYPES = frozenset(
         "TENSOR_STORAGE_DISJOINT",
         "TUPLE_ITERATOR_LEN",
         "TYPE_MATCH",
+        "TYPE_NAME_MATCH",
     }
 )
 

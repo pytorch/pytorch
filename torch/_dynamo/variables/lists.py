@@ -100,6 +100,7 @@ if TYPE_CHECKING:
     from torch._dynamo.symbolic_convert import InstructionTranslatorBase
 
     from .functions import UserFunctionVariable
+    from .hashable import HashableTracker
 
 
 def _cpython_has_simple_slice_bug() -> bool:
@@ -793,7 +794,16 @@ class RangeVariable(BaseListVariable):  # noqa: RVT001
     _cpython_type = range
     _index_not_found_msg = "sequence.index(x): x not in sequence"
 
-    def __init__(self, items: list[VariableTracker], **kwargs: Any) -> None:
+    _nonvar_fields = {"original_value", *BaseListVariable._nonvar_fields}
+
+    def __init__(
+        self,
+        items: list[VariableTracker],
+        *,
+        original_value: range | None = None,
+        **kwargs: Any,
+    ) -> None:
+        self.original_value = original_value
         items_to_map = items
         start = variables.ConstantVariable.create(0)
         stop = None
@@ -2011,22 +2021,50 @@ class TupleVariable(BaseListVariable):  # noqa: RVT001
     def python_type(self) -> type[tuple]:  # type: ignore[type-arg]
         return tuple
 
-    _nonvar_fields = {"bytecode_constant", *BaseListVariable._nonvar_fields}
+    _nonvar_fields = {
+        "original_tuple",
+        "bytecode_constant",
+        "cached_key_items",
+        *BaseListVariable._nonvar_fields,
+    }
 
     def __init__(
         self,
         items: list[VariableTracker],
         *,
+        original_tuple: tuple[Any, ...] | None = None,
         bytecode_constant: tuple[Any, ...] | None = None,
+        cached_key_items: list["HashableTracker"] | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(items, **kwargs)
+        self.original_tuple = original_tuple
         self.bytecode_constant = bytecode_constant
+        self.cached_key_items = cached_key_items
 
     def clone(self, **kwargs: Any) -> VariableTracker:
         if "items" in kwargs:
-            kwargs["bytecode_constant"] = None
+            kwargs.update(
+                original_tuple=None, bytecode_constant=None, cached_key_items=None
+            )
         return super().clone(**kwargs)
+
+    def check_hash_cache(self, items: list[VariableTracker] | None = None) -> None:
+        if variables.FrozenDictVariable._has_user_hash(
+            self.items if items is None else items
+        ):
+            unimplemented(
+                gb_type="Tuple hash cache with user-defined hashes",
+                context=self.python_type_name(),
+                explanation="Dynamo cannot preserve this tuple's cached hash without calling potentially side-effecting hash functions.",
+                hints=["Keep the tuple and its hash inside the compiled region."],
+                skip_frame=True,
+            )
+
+    def as_proxy(self) -> Any:
+        if self.cached_key_items is not None:
+            self.check_hash_cache()
+        return super().as_proxy()
 
     def as_python_constant(self) -> Any:
         if self.bytecode_constant is not None:
@@ -2034,9 +2072,11 @@ class TupleVariable(BaseListVariable):  # noqa: RVT001
         return super().as_python_constant()
 
     def identity_token(self) -> object:
+        if self.original_tuple is not None:
+            return self.original_tuple
         if self.bytecode_constant is not None:
             return self.bytecode_constant
-        return self if self.items else ()
+        return () if type(self) is TupleVariable and not self.items else self
 
     def __repr__(self) -> str:
         return f"{self.__class__.__name__}(length={len(self.items)})"
@@ -2099,6 +2139,8 @@ class TupleVariable(BaseListVariable):  # noqa: RVT001
         )
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
+        if self.cached_key_items is not None:
+            self.check_hash_cache()
         codegen.foreach(self.items)
         codegen.append_output(create_build_tuple(len(self.items)))
 
@@ -3434,12 +3476,18 @@ class SliceVariable(VariableTracker):  # noqa: RVT001
     # PySlice_Type: https://github.com/python/cpython/blob/v3.13.0/Objects/sliceobject.c#L689
     _cpython_type = slice
 
+    _nonvar_fields = {"original_value", *VariableTracker._nonvar_fields}
+
     def __init__(
         self,
         items: list[VariableTracker],
         tx: Optional["InstructionTranslatorBase"] = None,
+        *,
+        original_value: slice | None = None,
+        tensor_items: tuple[VariableTracker, ...] | None = None,
         **kwargs: Any,
     ) -> None:
+        self.original_value = original_value
         items_to_map = items
         start, stop, step = [variables.ConstantVariable.create(None)] * 3
 
@@ -3454,27 +3502,19 @@ class SliceVariable(VariableTracker):  # noqa: RVT001
 
         # Convert TensorVariable to SymIntVariable by calling .item()
         # This decomposes a[:t] to u=t.item(); a[:u] at the dynamo level
-        if start.is_tensor():
+        self.items: tuple[VariableTracker, ...] = (start, stop, step)
+        self.tensor_items = tensor_items
+        if start.is_tensor() or stop.is_tensor() or step.is_tensor():
             if tx is None:
                 raise AssertionError(
                     "tx is required when slice indices are TensorVariables"
                 )
-            start = start.call_method(tx, "item", [], {})
-        if stop.is_tensor():
-            if tx is None:
-                raise AssertionError(
-                    "tx is required when slice indices are TensorVariables"
-                )
-            stop = stop.call_method(tx, "item", [], {})
-        if step.is_tensor():
-            if tx is None:
-                raise AssertionError(
-                    "tx is required when slice indices are TensorVariables"
-                )
-            step = step.call_method(tx, "item", [], {})
-
-        self.items = (start, stop, step)
-
+            # A slice passed as an object still exposes the original tensor members.
+            self.tensor_items = self.items
+            self.items = tuple(
+                item.call_method(tx, "item", [], {}) if item.is_tensor() else item
+                for item in self.items
+            )
         super().__init__(**kwargs)
 
     def debug_repr(self) -> str:
