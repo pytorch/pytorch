@@ -1957,7 +1957,19 @@ def _codegen_const_dict_or_set_mutation(ctx: SideEffectReplayContext) -> None:
 
         cg(var.source)  # type: ignore[attr-defined]
         cg.load_method("update")
-        cg(var, allow_cache=False)  # Don't codegen via source
+        if (
+            type(var) is variables.SetVariable
+            and var.source is not None
+            and var.insertion_history is not None
+            and not var.dict_seed_size
+            and len(var.items) == len(var.original_items) + len(var.insertion_history)
+            and all(_is_atomic_dict_value(key.vt) for key in var.items)
+        ):
+            # A bulk set update can resize the table even when most keys already exist.
+            cg(variables.TupleVariable([key.vt for key in var.insertion_history]))
+            clear = False
+        else:
+            cg(var, allow_cache=False)  # Don't codegen via source
         ctx.suffixes.append([*create_call_method(1), create_instruction("POP_TOP")])
         if clear:
             cg(var.source)  # type: ignore[attr-defined]

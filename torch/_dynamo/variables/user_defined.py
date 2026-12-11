@@ -162,6 +162,7 @@ from .object_protocol import (
     mro_lookup,
     pycallable_check,
     pydict_check,
+    pydict_checkexact,
     pynumber_as_ssize_t,
     pynumber_index,
     repr_guard,
@@ -1484,11 +1485,16 @@ class UserDefinedClassVariable(UserDefinedVariable):
             items = mro.unpack_var_sequence(tx)
             return variables.ListVariable(items, mutation_type=ValueMutationNew())
         elif name == "fromkeys" and issubclass(self.value, dict):
-            if not issubclass(self.value, collections.OrderedDict):
-                no_keywords(tx, f"{self.value.__name__}.fromkeys", kwargs)
-                check_positional(tx, "fromkeys", len(args), 1, 2)
+            if issubclass(self.value, collections.OrderedDict):
+                return tx.inline_user_function_return(
+                    VariableTracker.build(tx, polyfills.odict_fromkeys),
+                    [self, *args],
+                    kwargs,
+                )
+            no_keywords(tx, f"{self.value.__name__}.fromkeys", kwargs)
+            check_positional(tx, "fromkeys", len(args), 1, 2)
             return variables.DictBuiltinVariable.call_custom_dict_fromkeys(
-                tx, self, *args, **kwargs
+                tx, self, *args
             )
         elif self.value is collections.OrderedDict and name == "move_to_end":
             return args[0].call_method(tx, name, [*args[1:]], kwargs)
@@ -6110,7 +6116,9 @@ class UserDefinedSetVariable(UserDefinedObjectVariable, SetVariable):
         # set in CPython, not the subclass.  Also avoids SetVariable._new_set's
         # type(self)(items), which would misfire on this class's (value, items)
         # constructor.
-        return SetVariable(list(items), mutation_type=ValueMutationNew())
+        result = SetVariable(list(items), mutation_type=ValueMutationNew())
+        result.insertion_history = None
+        return result
 
 
 class UserDefinedFrozensetVariable(UserDefinedObjectVariable, FrozensetVariable):
@@ -6144,6 +6152,9 @@ class UserDefinedFrozensetVariable(UserDefinedObjectVariable, FrozensetVariable)
                 arg = init_args[0]
                 if isinstance(arg, (SetVariable, ConstDictVariable)):
                     items = list(arg.materialize_keys())
+                    if pydict_checkexact(arg):
+                        arg.install_dict_order_guard(tx)
+                        kwargs["dict_seed_size"] = len(items)
                 else:
                     items = unpack_iterable(tx, arg)
             else:
@@ -6222,16 +6233,26 @@ class UserDefinedFrozensetVariable(UserDefinedObjectVariable, FrozensetVariable)
         keys = tuple(self.items)
         if len(keys) <= 1:
             return self._new_set(keys)
-        order = _set_copy_order(self.value)
+        order = _set_copy_order(self.value, ())
         if order is None:
             raise AssertionError("expected the immutable frozenset copy order")
         if not self.uses_stored_member_hashes:
             install_guard(
                 self.make_guard(
-                    functools.partial(GuardBuilder.SET_COPY_ORDER, order=order)
+                    functools.partial(
+                        GuardBuilder.SET_COPY_ORDER,
+                        insertions=(),
+                        order=order,
+                        pop_offsets=(),
+                        pop_order=False,
+                        freeze=False,
+                    )
                 )
             )
-        return self._new_set(keys[i] for i in order)
+        result = self._new_set(keys[i] for i in order)
+        # Copy provenance indexes the source slots when replaying later set operations.
+        result.original_items = self.original_items
+        return result
 
     def install_set_contains_guard(
         self, tx: "InstructionTranslatorBase", key: HashableTracker, contains: bool
@@ -6268,7 +6289,9 @@ class UserDefinedFrozensetVariable(UserDefinedObjectVariable, FrozensetVariable)
         # The operand already deduplicated these keys. Rebuilding the tracker must
         # not compare colliding members again.
         with ordered_key_iteration("identity"):
-            return FrozensetVariable(list(items), mutation_type=ValueMutationNew())
+            result = FrozensetVariable(list(items), mutation_type=ValueMutationNew())
+        result.insertion_history = None
+        return result
 
 
 class UserDefinedListVariable(UserDefinedObjectVariable, ListVariable):

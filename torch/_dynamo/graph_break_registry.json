@@ -3094,6 +3094,16 @@
       ]
     }
   ],
+  "GB8943": [
+    {
+      "Gb_type": "Unsupported dictionary storage",
+      "Context": "str(type(other))",
+      "Explanation": "Dynamo cannot access this dictionary's stored keys and values.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
   "GB6956": [
     {
       "Gb_type": "Sourceless _DecoratorContextManager method reconstruction unsupported",
@@ -3559,6 +3569,34 @@
       "Explanation": "Dynamo could not create a proxy for an argument in the call to Tensor.{name}(). This usually means an unsupported type was passed as an argument to a tensor method.",
       "Hints": [
         "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
+  "GB5686": [
+    {
+      "Gb_type": "Unsupported split dictionary comparison layout",
+      "Context": "context",
+      "Explanation": "Dynamo cannot access this dictionary's stored keys and values.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    },
+    {
+      "Gb_type": "Unsupported split dictionary comparison layout",
+      "Context": "split dictionary comparison on an unsupported Python version",
+      "Explanation": "Dynamo cannot access this dictionary's stored keys and values.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
+  "GB6624": [
+    {
+      "Gb_type": "Split dictionary mutation during comparison",
+      "Context": "split dictionary comparison after a deferred mutation",
+      "Explanation": "Dynamo cannot trace dictionary iteration that changes its keys.",
+      "Hints": [
+        "Avoid changing dictionary keys during iteration."
       ]
     }
   ],
@@ -7854,6 +7892,16 @@
         "Run this OrderedDict operation outside the compiled region.",
         "For builtin view or reverse iteration behavior, call `OrderedDict.{operation}(mapping)`.",
         "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
+  "GB2995": [
+    {
+      "Gb_type": "Set insertion order after untracked mutations",
+      "Context": "self.python_type_name()",
+      "Explanation": "Dynamo cannot reproduce the iteration order of this set after mutation.",
+      "Hints": [
+        "Iterate over the set before modifying it."
       ]
     }
   ],

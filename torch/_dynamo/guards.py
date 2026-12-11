@@ -676,6 +676,8 @@ def _get_closure_vars() -> dict[str, object]:
             "___dict_split_keys": torch._C._dynamo.dict_split_keys,
             "___dict_contains": lambda a, b: dict.__contains__(b, a),
             "___set_copy_order": _set_copy_order,
+            "___set_literal_order_matches": torch._C._dynamo.guards.set_literal_order_matches,
+            "___set_layout_matches": _set_layout_matches,
             "___ordered_dict_order": _ordered_dict_order,
             "___tuple_iterator_len": tuple_iterator_len,
             "___normalize_count_iter": normalize_count_iter,
@@ -1039,6 +1041,45 @@ def code_framelocals_names_reversed_cached(code: types.CodeType) -> list[str]:
     return list(reversed(code_framelocals_names(code)))
 
 
+def _ordered_dict_key_signature(
+    value: collections.OrderedDict[Any, Any],
+    key_id: Callable[[object], int] = id,
+) -> list[tuple[type[Any] | None, Any]]:
+    from .variables.constant import ConstantVariable
+    from .variables.dicts import _contains_nan
+
+    # NaN-containing keys and nonliteral keys require identity matching.
+    return [
+        (type(key), key)
+        if ConstantVariable.is_literal(key) and not _contains_nan(key)
+        else (None, key_id(key))
+        for _, key, _ in enumerate_items_with_dict_position(value)
+    ]
+
+
+def _ordered_dict_keys_match(
+    value: Any,
+    signature: list[tuple[type[Any] | None, Any]],
+) -> bool:
+    if not issubclass(type(value), collections.OrderedDict):
+        return False
+    try:
+        keys = [key for _, key, _ in enumerate_items_with_dict_position(value)]
+    except InvalidOrderedDict:
+        return False
+    if len(keys) != len(signature):
+        return False
+    for key, (key_type, expected) in zip(keys, signature):
+        if key_type is None:
+            if id(key) != expected:
+                return False
+        elif key is not expected and (
+            type(key) is not key_type or not constants_identical(key, expected)
+        ):
+            return False
+    return True
+
+
 def _nn_module_hook_membership(hooks: Any, flags: Any) -> tuple[bool, ...] | None:
     if not issubclass(type(hooks), dict) or not issubclass(type(flags), dict):
         return None
@@ -1087,11 +1128,64 @@ def _snapshot_class_dict_keys(value: dict[Any, Any]) -> dict[Any, Any]:
     return keys_only
 
 
-def _set_copy_order(value: object) -> tuple[int, ...] | None:
+def _set_items_tuple(value: set[Any] | frozenset[Any]) -> tuple[Any, ...]:
+    return tuple(set_base_iter(value))
+
+
+def _safe_set_replay_key(key: object) -> bool:
+    return any(type(key) is t for t in (int, str, bytes, bool, type(None)))
+
+
+def _replay_set_mutations(
+    target: set[T], insertions: tuple[T, ...], pop_offsets: tuple[int, ...]
+) -> None:
+    # A pop advances CPython's finger, even when a later insertion fills an earlier slot.
+    start = 0
+    for stop in pop_offsets:
+        target.update(insertions[start:stop])
+        target.pop()
+        start = stop
+    target.update(insertions[start:])
+
+
+def _set_copy_order(
+    value: object,
+    insertions: tuple[object, ...],
+    pop_offsets: tuple[int, ...] = (),
+    pop_order: bool = False,
+    freeze: bool = False,
+) -> tuple[int, ...] | None:
     if not isinstance(value, (set, frozenset)):
         return None
+    copied = set(value)
     positions = {id(key): index for index, key in enumerate(set_base_iter(value))}
-    return tuple(positions[id(key)] for key in set(value))
+    original_size = len(positions)
+    if insertions:
+        # Replaying insertions must never call user hash or equality methods.
+        if not all(
+            _safe_set_replay_key(key) for key in itertools.chain(copied, insertions)
+        ):
+            return None
+        positions.update(
+            (id(key), original_size + i) for i, key in enumerate(insertions)
+        )
+    try:
+        _replay_set_mutations(copied, insertions, pop_offsets)
+    except KeyError:
+        return None
+    if len(copied) != original_size + len(insertions) - len(pop_offsets):
+        return None
+    if freeze:
+        return tuple(positions[id(key)] for key in frozenset(copied))
+    if pop_order:
+        return tuple(positions[id(copied.pop())] for _ in range(len(copied)))
+    return tuple(positions[id(key)] for key in copied)
+
+
+def _set_layout_matches(value: object, hashes: tuple[int, ...]) -> bool:
+    from .variables.hashable import RawHash
+
+    return torch._C._dynamo.guards.same_set_layout(value, set(map(RawHash, hashes)))
 
 
 def _is_ordered_dict(value: object) -> bool:
@@ -1284,6 +1378,7 @@ class GuardBuilder(GuardBuilderBase):
         self.guard_tree_values: dict[int, Any] = {}
         # Transient manager IDs select order sources; loading rebuilds their dictionary IDs.
         self.dict_guard_manager_ids: set[int] = set()
+        self.ordered_literal_set_sources: set[Source] = set()
         # The plain tuples an EQUALS_MATCH reads whole, keyed by id and holding
         # the value so the id stays live; see Note [Reconstructing a function a
         # guard is rooted at] in GuardsStatePickler. Save-path only.
@@ -2141,8 +2236,19 @@ class GuardBuilder(GuardBuilderBase):
         elif istype(source, NonSerializableSetGetItemSource):
             if not base_guard_manager:
                 raise AssertionError("base_guard_manager must not be None")
-            out = base_guard_manager.set_getitem_manager(
-                index=source.index,
+            if isinstance(base_example_value, (set, frozenset)):
+                # All positions share one traversal, even when their leaf guards differ.
+                items_manager = base_guard_manager.lambda_manager(
+                    python_lambda=_set_items_tuple,
+                    source=f"tuple(set_base_iter({base_source_name}))",
+                    example_value=(),
+                    guard_manager_enum=GuardManagerType.GUARD_MANAGER,
+                )
+                getitem = items_manager.tuple_getitem_manager
+            else:
+                getitem = base_guard_manager.set_getitem_manager
+            out = getitem(
+                source.index,
                 source=source_name,
                 example_value=example_value,
                 guard_manager_enum=guard_manager_enum,
@@ -3098,6 +3204,10 @@ class GuardBuilder(GuardBuilderBase):
         # See Note [Reconstructing a function a guard is rooted at] in
         # GuardsStatePickler: a plain tuple this guard compares whole must be
         # carried verbatim by the serializer.
+        if guard.originating_source in self.ordered_literal_set_sources:
+            # The selected order guard checks the exact set type and all keys.
+            self._set_guard_export_info(guard, [f"{ref} == {val!r}"])
+            return
         if self.save_guards and type(val) is tuple:
             self.value_guarded_containers[id(val)] = val
         if np:
@@ -3243,7 +3353,10 @@ class GuardBuilder(GuardBuilderBase):
         get_metadata_fn=lambda guard, value: value,
         eval_fn=lambda value, metadata: constants_identical(value, metadata),
     )
-    def CONSTANT_MATCH(self, guard: Guard) -> None:
+    def CONSTANT_MATCH(self, guard: Guard, set_item: int | str | None = None) -> None:
+        if set_item is not None:
+            # Unpickling the example set can change its iteration order.
+            self.src_get_value_cache[guard.originating_source] = set_item
         val = self.get(guard)
         if istype(val, bool):
             self.BOOL_MATCH(guard)
@@ -3803,27 +3916,17 @@ class GuardBuilder(GuardBuilderBase):
         self._set_guard_export_info(guard, code)
 
     @register_guard_check_spec(
-        get_metadata_fn=lambda guard, value: [
-            id(key) for key in collections.OrderedDict.keys(value)
-        ],
-        eval_fn=lambda value, metadata: [
-            id(key) for key in collections.OrderedDict.keys(value)
-        ]
-        == metadata,
+        get_metadata_fn=lambda guard, value: _ordered_dict_key_signature(value),
+        eval_fn=_ordered_dict_keys_match,
     )
     def ORDERED_DICT_KEYS_MATCH(self, guard: Guard) -> None:
-        key_ids = [
-            self.id_ref(key, guard.name)
-            for key in collections.OrderedDict.keys(self.get(guard))
-        ]
+        value = self.get(guard)
+        key_signature = _ordered_dict_key_signature(
+            value, lambda key: self.id_ref(key, guard.name)
+        )
 
         def guard_fn(value: collections.OrderedDict[Any, Any]) -> bool:
-            return collections.OrderedDict.__len__(value) == len(key_ids) and all(
-                id(current) == expected
-                for current, expected in zip(
-                    collections.OrderedDict.keys(value), key_ids
-                )
-            )
+            return _ordered_dict_keys_match(value, key_signature)
 
         code = [f"___check_order({self.arg_ref(guard)})"]
         self.add_python_lambda_leaf_guard_to_root(
@@ -3886,11 +3989,61 @@ class GuardBuilder(GuardBuilderBase):
         )
 
     @register_guard_check_spec(
-        get_metadata_fn=lambda guard, value: _guard_create_fn_keyword(guard, "order"),
-        eval_fn=lambda value, order: _set_copy_order(value) == order,
+        get_metadata_fn=lambda guard, value: (
+            _guard_create_fn_keyword(guard, "expected"),
+            _guard_create_fn_keyword(guard, "frozen"),
+        ),
+        eval_fn=lambda value,
+        metadata: torch._C._dynamo.guards.set_literal_order_matches(value, *metadata),
     )
-    def SET_COPY_ORDER(self, guard: Guard, order: tuple[int, ...]) -> None:
-        code = [f"___set_copy_order({self.arg_ref(guard)}) == {order!r}"]
+    def SET_LITERAL_ORDER(
+        self, guard: Guard, expected: tuple[int | str, ...], frozen: bool
+    ) -> None:
+        code = [
+            f"___set_literal_order_matches({self.arg_ref(guard)}, {expected!r}, {frozen})"
+        ]
+        self._set_guard_export_info(guard, code)
+        self.add_python_lambda_leaf_guard_to_root(
+            code, get_verbose_code_parts(code, guard)
+        )
+
+    @register_guard_check_spec(
+        get_metadata_fn=lambda guard, value: (
+            _guard_create_fn_keyword(guard, "insertions"),
+            _guard_create_fn_keyword(guard, "order"),
+            _guard_create_fn_keyword(guard, "pop_offsets"),
+            _guard_create_fn_keyword(guard, "pop_order"),
+            _guard_create_fn_keyword(guard, "freeze"),
+        ),
+        eval_fn=lambda value, metadata: _set_copy_order(
+            value, metadata[0], *metadata[2:]
+        )
+        == metadata[1],
+    )
+    def SET_COPY_ORDER(
+        self,
+        guard: Guard,
+        insertions: tuple[object, ...],
+        order: tuple[int, ...],
+        pop_offsets: tuple[int, ...],
+        pop_order: bool,
+        freeze: bool,
+    ) -> None:
+        code = [
+            f"___set_copy_order({self.arg_ref(guard)}, {insertions!r}, "
+            f"{pop_offsets!r}, {pop_order}, {freeze}) == {order!r}"
+        ]
+        self._set_guard_export_info(guard, code)
+        self.add_python_lambda_leaf_guard_to_root(
+            code, get_verbose_code_parts(code, guard)
+        )
+
+    @register_guard_check_spec(
+        get_metadata_fn=lambda guard, value: _guard_create_fn_keyword(guard, "hashes"),
+        eval_fn=_set_layout_matches,
+    )
+    def SET_LAYOUT(self, guard: Guard, hashes: tuple[int, ...]) -> None:
+        code = [f"___set_layout_matches({self.arg_ref(guard)}, {hashes!r})"]
         self._set_guard_export_info(guard, code)
         self.add_python_lambda_leaf_guard_to_root(
             code, get_verbose_code_parts(code, guard)
@@ -6601,6 +6754,7 @@ class CheckFunctionManager:
         if not justknobs_check("pytorch/compiler:guard_nn_modules"):
             log.warning("guard_nn_modules is turned off using justknobs killswitch")
 
+        has_explicit_guard_filter = guard_filter_fn is not None
         # TODO Be more explicit about the behavior for the users.
         if torch._dynamo.config.caching_precompile:
             _guard_filter_fn = guard_filter_fn or (lambda gs: [True for g in gs])
@@ -6636,7 +6790,29 @@ class CheckFunctionManager:
                         ret.append(True)
                 return ret
 
-        sorted_guards = sorted(guards or (), key=Guard.sort_key)
+        selected_guards: Iterable[Guard] = guards or ()
+        if has_explicit_guard_filter:
+            # Filters can select individual positions, including on guard serialization.
+            # Present the same CONSTANT_MATCH sources as the unfused check.
+            expanded = []
+            for guard in selected_guards:
+                if guard.inner_create_fn() is GuardBuilder.SET_LITERAL_ORDER:
+                    expected = _guard_create_fn_keyword(guard, "expected")
+                    expanded.extend(
+                        guard.with_source(
+                            NonSerializableSetGetItemSource(
+                                guard.originating_source, i
+                            ),
+                            create_fn=functools.partial(
+                                GuardBuilder.CONSTANT_MATCH, set_item=item
+                            ),
+                        )
+                        for i, item in enumerate(expected)
+                    )
+                else:
+                    expanded.append(guard)
+            selected_guards = expanded
+        sorted_guards = sorted(selected_guards, key=Guard.sort_key)
         if save_guards and any(
             guard.create_fn_name() == "ORDERED_DICT_STORED_HASHES"
             for guard in sorted_guards
@@ -7125,6 +7301,12 @@ class CheckFunctionManager:
             runtime_global_scope=self.runtime_global_scope,
             guard_filter_fn=guard_filter_fn,
         )
+
+        builder.ordered_literal_set_sources = {
+            guard.originating_source
+            for guard in sorted_guards
+            if guard.inner_create_fn() is GuardBuilder.SET_LITERAL_ORDER
+        }
 
         # Break retain cycle. See test_release_scope_memory
         def cleanup_builder(weak_b: weakref.ref[GuardBuilder]) -> None:

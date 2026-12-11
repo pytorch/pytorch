@@ -27,14 +27,26 @@ from torch.utils._ordered_set import OrderedSet
 
 from .. import variables
 from ..bytecode_transformation import create_call_function, create_instruction
-from ..exc import raise_observed_exception, raise_type_error, unimplemented_identity
-from ..guards import _set_copy_order, GuardBuilder, install_guard, strip_local_scope
+from ..exc import (
+    raise_observed_exception,
+    raise_type_error,
+    unimplemented,
+    unimplemented_identity,
+)
+from ..guards import (
+    _replay_set_mutations,
+    _safe_set_replay_key,
+    _set_copy_order,
+    _set_layout_matches,
+    GuardBuilder,
+    install_guard,
+    strip_local_scope,
+)
 from ..source import (
     ConstDictKeySource,
     is_constant_source,
     is_from_local_source,
     NonSerializableSetGetItemSource,
-    Source,
     TypeSource,
 )
 from ..utils import (
@@ -67,6 +79,7 @@ from .object_protocol import (
     mro_attr_source,
     mro_lookup,
     pyanyset_check,
+    pydict_checkexact,
     pyset_check,
     repr_guard,
 )
@@ -75,6 +88,7 @@ from .object_protocol import (
 if TYPE_CHECKING:
     from torch._dynamo.codegen import PyCodegen
     from torch._dynamo.symbolic_convert import InstructionTranslatorBase
+    from torch._guards import Source
 
 
 # [Adding a new supported class within the keys of SetVariable]
@@ -161,6 +175,9 @@ class BaseSetVariable(VariableTracker):
         # removed elements look reachable.  Here the mismatch is even wider --
         # reconstruct emits set_items and never consults original_items at all.
         "original_items",
+        "seed_mapping",
+        "insertion_history",
+        "bytecode_frozenset",
         *VariableTracker._nonvar_fields,
     }
 
@@ -172,11 +189,15 @@ class BaseSetVariable(VariableTracker):
                 return VariableTracker.build(tx, f"{name}(...)")
             if not self.items:
                 return VariableTracker.build(tx, f"{name}()")
+            # CPython snapshots the keys before calling any element's __repr__.
             keys = (
-                tuple(self.items)
+                tuple(self._iteration_items(tx))
                 if self.copy_source
+                or self.dict_seed_size
                 or isinstance(self, FrozensetVariable)
                 and self.union_operands
+                or type(self) is FrozensetVariable
+                and self.source
                 else self.set_items
             )
             items = ", ".join(tracked_repr(tx, item.vt) for item in keys)
@@ -188,10 +209,15 @@ class BaseSetVariable(VariableTracker):
         self,
         items: Iterable[VariableTracker | HashableTracker],
         *,
+        bytecode_frozenset: frozenset[Any] | None = None,
+        dict_seed_size: int = 0,
+        seed_mapping: "variables.ConstDictVariable | None" = None,
         copy_source: "Source | None" = None,
         **kwargs: Any,
     ) -> None:
         # .clone() passes these arguments in kwargs but they're recreated below
+        kwargs.pop("insertion_history", None)
+        kwargs.pop("pop_offsets", None)
         if "original_items" in kwargs:
             kwargs.pop("original_items")
         if "should_reconstruct_all" in kwargs:
@@ -219,7 +245,12 @@ class BaseSetVariable(VariableTracker):
         self.should_reconstruct_all = (
             not is_from_local_source(self.source) if self.source else True
         )
+        self.bytecode_frozenset = bytecode_frozenset
+        self.seed_mapping = seed_mapping
+        self.dict_seed_size = dict_seed_size
         self.copy_source = copy_source
+        self.insertion_history: list[HashableTracker] | None = []
+        self.pop_offsets: tuple[int, ...] = ()
         self.original_items = dict.fromkeys(
             hashable_items, BaseSetVariable._default_value()
         )
@@ -248,9 +279,27 @@ class BaseSetVariable(VariableTracker):
         return key
 
     def _insert_key(self, key: HashableTracker) -> None:
+        previous_size = len(self.items)
         store_item(self.items, key, BaseSetVariable._default_value())
+        if self.insertion_history is not None and len(self.items) > previous_size:
+            if previous_size + len(self.pop_offsets) == len(self.original_items) + len(
+                self.insertion_history
+            ):
+                self.insertion_history.append(key)
+            else:
+                # A removal before an insertion can change the probe sequence.
+                self.insertion_history = None
+
+    def _clear_items(self) -> None:
+        if self.pop_offsets:
+            # Replacing the table discards the holes left by the recorded pops.
+            self.insertion_history = None
+        self.items.clear()
+        invalidate_key_summary(self.items)
 
     def _update_items(self, items: dict[HashableTracker, VariableTracker]) -> None:
+        if items:
+            self.insertion_history = None
         if guard_key_collisions(self.items, items) is None:
             self.items.update(items)
         else:
@@ -285,7 +334,7 @@ class BaseSetVariable(VariableTracker):
     def unpack_var_sequence(
         self, tx: "InstructionTranslatorBase"
     ) -> list[VariableTracker]:
-        return [x.vt for x in self.items]
+        return [x.vt for x in self._iteration_items(tx)]
 
     def clone(self, **kwargs: Any) -> VariableTracker:
         from torch._dynamo.variables.base import AttributeMutationNew, ValueMutationNew
@@ -332,10 +381,275 @@ class BaseSetVariable(VariableTracker):
             )
         except Exception as exc:
             raise_observed_exception(type(exc), tx, args=list(exc.args))
-        return VariableTracker.build(tx, res)
+        result = VariableTracker.build(tx, res)
+        if isinstance(result, BaseSetVariable):
+            result.insertion_history = None
+        return result
+
+    def _copy_insertions(self) -> tuple[object, ...] | None:
+        if self.insertion_history is None:
+            return None
+        values = []
+        for key in self.insertion_history:
+            if not ConstantVariable.is_constant_vt(key.vt):
+                return None
+            values.append(key.vt.value)
+        return tuple(values)
+
+    def _reconstruct_mutations(
+        self, codegen: "PyCodegen", insertions: tuple[HashableTracker, ...]
+    ) -> None:
+        start = 0
+        for index, stop in enumerate((*self.pop_offsets, len(insertions))):
+            if stop > start:
+                codegen.foreach([key.vt for key in insertions[start:stop]])
+                codegen.append_output(
+                    create_instruction("BUILD_TUPLE", arg=stop - start)
+                )
+                codegen.append_output(create_instruction("SET_UPDATE", arg=1))
+            if index < len(self.pop_offsets):
+                codegen.dup_top()
+                codegen.load_method("pop")
+                codegen.call_method(0)
+                codegen.pop_top()
+            start = stop
+
+    def _reconstruct_dict_seed(self, codegen: "PyCodegen") -> bool:
+        if self.insertion_history is None:
+            return False
+        if not self.dict_seed_size and self.seed_mapping is None:
+            return False
+        known = (*self.original_items, *self.insertion_history)
+        if len(known) < self.dict_seed_size or len(known) != len(self.items) + len(
+            self.pop_offsets
+        ):
+            return False
+        insertions = known[self.dict_seed_size :]
+        rebuild_seed = self.seed_mapping is None or self.seed_mapping.source is None
+        if (insertions or self.pop_offsets and rebuild_seed) and not all(
+            ConstantVariable.is_constant_vt(key.vt)
+            and _safe_set_replay_key(key.vt.value)
+            for key in known
+        ):
+            # A removed local key may no longer be reconstructible. Re-emitting an
+            # addition could also repeat user hash or equality callbacks.
+            return False
+        ctor = "frozenset" if isinstance(self, FrozensetVariable) else "set"
+        codegen.add_push_null(lambda: codegen.load_import_from("builtins", ctor))
+        if self.seed_mapping is not None and self.seed_mapping.source:
+            # A bulk conversion reuses the stored hashes and pre-sizes the table.
+            codegen(self.seed_mapping.source)
+        else:
+            for key in known[: self.dict_seed_size]:
+                codegen(key.vt)
+                codegen.append_output(codegen.create_load_const(None))
+            codegen.append_output(
+                create_instruction("BUILD_MAP", arg=self.dict_seed_size)
+            )
+        codegen.extend_output(create_call_function(1, False))
+        self._reconstruct_mutations(codegen, insertions)
+        return True
+
+    def _reconstruct_copy(self, codegen: "PyCodegen") -> bool:
+        if self.copy_source is None:
+            return False
+        insertions = self._copy_insertions()
+        if insertions is None or len(self.items) + len(self.pop_offsets) != len(
+            self.original_items
+        ) + len(insertions):
+            return False
+        if (
+            insertions
+            and _set_copy_order(
+                codegen.tx.output.resolve_source_value(self.copy_source),
+                insertions,
+                self.pop_offsets,
+            )
+            is None
+        ):
+            return False
+        # The source can contain holes that a sequence of insertions cannot reproduce.
+        frozen = isinstance(self, FrozensetVariable)
+        if frozen:
+            codegen.add_push_null(
+                lambda: codegen.load_import_from("builtins", "frozenset")
+            )
+        codegen.add_push_null(lambda: codegen.load_import_from("builtins", "set"))
+        codegen(self.copy_source)
+        codegen.extend_output(create_call_function(1, False))
+        self._reconstruct_mutations(codegen, tuple(self.insertion_history or ()))
+        if frozen:
+            codegen.extend_output(create_call_function(1, False))
+        return True
 
     def materialize_keys(self) -> dict[HashableTracker, VariableTracker]:
         return self.items
+
+    def record_set_copy(
+        self, tx: "InstructionTranslatorBase", operand: "BaseSetVariable"
+    ) -> None:
+        # A bulk copy can retain slots or compact the table. Its input iteration
+        # order alone is insufficient to distinguish the two layouts.
+        if (
+            operand.copy_source
+            and operand.insertion_history is not None
+            and len(operand.original_items) + len(operand.insertion_history)
+            == len(operand.items) + len(operand.pop_offsets)
+            and (
+                isinstance(self, FrozensetVariable)
+                or not (operand.insertion_history or operand.pop_offsets)
+            )
+        ):
+            # A frozenset copy compacts the table after replaying the mutable operand's history.
+            self.copy_source = operand.copy_source
+            self.original_items = operand.original_items.copy()
+            self.insertion_history = operand.insertion_history.copy()
+            self.pop_offsets = operand.pop_offsets
+        elif operand.source and (
+            isinstance(operand, FrozensetVariable)
+            or not tx.output.side_effects.is_modified(operand)
+        ):
+            self.copy_source = operand.source
+            self.insertion_history = []
+        else:
+            self.insertion_history = None
+
+    def _iteration_items(
+        self, tx: "InstructionTranslatorBase"
+    ) -> dict[HashableTracker, VariableTracker]:
+        if self.copy_source is not None or self.dict_seed_size:
+            keys = list(self.fromkeys_keys(tx))
+            if any(a is not b for a, b in zip(keys, self.items)):
+                # SetIterator observes mutations through this same backing dictionary.
+                with ordered_key_iteration("identity"):
+                    self.items.clear()
+                    self.items.update(dict.fromkeys(keys, self._default_value()))
+        elif self.source and type(self) is FrozensetVariable:
+            self.install_set_order_guard(tx)
+        return self.items
+
+    def fromkeys_keys(
+        self, tx: "InstructionTranslatorBase", *, pop_order: bool = False
+    ) -> Iterable[HashableTracker]:
+        if isinstance(self, FrozensetVariable) and self.union_operands:
+            return self.items
+        self.install_set_order_guard(tx)
+        if len(self.items) <= 1 or (
+            type(self) is FrozensetVariable and self.bytecode_frozenset is not None
+        ):
+            return self.items
+        if self.copy_source and (added_keys := self._copy_insertions()) is not None:
+            # After the last insertion, filtering removed slots preserves both orders.
+            # Reuse the same guard for any number of consecutive pops.
+            freeze = isinstance(self, FrozensetVariable) and bool(
+                added_keys or self.pop_offsets
+            )
+            pop_offsets = (
+                self.pop_offsets
+                if freeze
+                else tuple(
+                    offset for offset in self.pop_offsets if offset < len(added_keys)
+                )
+            )
+            pop_order = pop_order and bool(pop_offsets)
+            order = _set_copy_order(
+                tx.output.resolve_source_value(self.copy_source),
+                added_keys,
+                pop_offsets,
+                pop_order,
+                freeze,
+            )
+            if order is not None:
+                install_guard(
+                    self.copy_source.make_guard(
+                        functools.partial(
+                            GuardBuilder.SET_COPY_ORDER,
+                            insertions=added_keys,
+                            pop_offsets=pop_offsets,
+                            pop_order=pop_order,
+                            freeze=freeze,
+                            order=order,
+                        )
+                    )
+                )
+                known = (*self.original_items, *(self.insertion_history or ()))
+                with ordered_key_iteration("identity"):
+                    return [known[i] for i in order if known[i] in self.items]
+        if self.source and self.insertion_history == []:
+            # Removing individual keys preserves the relative order of surviving input slots.
+            with ordered_key_iteration("identity"):
+                if all(key in self.original_items for key in self.items):
+                    return self.items
+        if self.bytecode_frozenset is not None and self.insertion_history is not None:
+            # SET_UPDATE copies a folded literal using CPython's bulk sizing.
+            literal = self.bytecode_frozenset
+            replay = set(literal)
+            by_id = {id(raw): key for raw, key in zip(literal, self.insertion_history)}
+            for key in self.insertion_history[len(literal) :]:
+                if not ConstantVariable.is_constant_vt(key.vt):
+                    break
+                if not _safe_set_replay_key(key.vt.value):
+                    break
+                raw = key.vt.value
+                replay.add(raw)
+                by_id[id(raw)] = key
+            else:
+                with ordered_key_iteration("identity"):
+                    return dict.fromkeys(
+                        by_id[id(raw)] for raw in replay if by_id[id(raw)] in self.items
+                    )
+        elif self.copy_source is None and self.insertion_history is not None:
+            known = [*self.original_items, *self.insertion_history]
+            with ordered_key_iteration("identity"):
+                present = set(iter(self.items))
+                if (
+                    len(present) <= len(known)
+                    and present.issubset(known)
+                    and not any(key._hash_is_identity for key in known)
+                ):
+                    # An input can have holes or a larger table after earlier removals.
+                    # Verify both its slot layout and the positions of colliding keys.
+                    insertions = self.insertion_history
+                    if self.dict_seed_size:
+                        # CPython pre-sizes an empty set before inserting dictionary keys.
+                        shadow = set(dict.fromkeys(known[: self.dict_seed_size]))
+                        insertions = known[self.dict_seed_size :]
+                    else:
+                        shadow = set(iter(self.original_items))
+                    if self.source:
+                        hashes = tuple(hash(key) for key in self.original_items)
+                        source = tx.output.resolve_source_value(self.source)
+                        if not _set_layout_matches(source, hashes) or not all(
+                            a is b for a, b in zip(shadow, self.original_items)
+                        ):
+                            shadow = None
+                        else:
+                            install_guard(
+                                self.make_guard(
+                                    functools.partial(
+                                        GuardBuilder.SET_LAYOUT, hashes=hashes
+                                    )
+                                )
+                            )
+                    if shadow is not None:
+                        _replay_set_mutations(
+                            shadow, tuple(insertions), self.pop_offsets
+                        )
+                        for key in known:
+                            if key not in present:
+                                shadow.discard(key)
+                        if pop_order:
+                            return [shadow.pop() for _ in range(len(shadow))]
+                        return shadow
+        unimplemented(
+            gb_type="Set insertion order after untracked mutations",
+            context=self.python_type_name(),
+            explanation="Dynamo cannot reproduce the iteration order of this set after mutation.",
+            hints=["Iterate over the set before modifying it."],
+            skip_frame=True,
+            preserve_skip_frame_after_inline=True,
+            apply_to_code=False,
+        )
 
     def _iter_operand_keys(
         self, tx: "InstructionTranslatorBase", other: VariableTracker
@@ -409,7 +723,9 @@ class BaseSetVariable(VariableTracker):
         # Build a fresh set of the same concrete type (set / frozenset /
         # OrderedSet). list() preserves insertion order, which matters for
         # OrderedSet.
-        return type(self)(list(items), mutation_type=ValueMutationNew())
+        result = type(self)(list(items), mutation_type=ValueMutationNew())
+        result.insertion_history = None
+        return result
 
     def _copy_set(self) -> "BaseSetVariable":
         return self._new_set(self.items)
@@ -498,6 +814,8 @@ class BaseSetVariable(VariableTracker):
     ) -> VariableTracker:
         from .dicts import OrderedDictVariable
 
+        if not args and pyanyset_check(self):
+            return BaseSetVariable.copy(self, tx, [], {})
         fast = self._try_fast_set_method(tx, "intersection", args, kwargs)
         if fast is not None:
             return fast
@@ -562,13 +880,22 @@ class BaseSetVariable(VariableTracker):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        fast = self._try_fast_set_method(tx, "difference", args, kwargs)
-        if fast is not None:
-            return fast
+        # CPython copies self before removing a generic iterable or small operand.
+        starts_with_copy = pyanyset_check(self) and (
+            not args
+            or not (pyanyset_check(args[0]) or pydict_checkexact(args[0]))
+            or (len(self.items) >> 2) > len(args[0].items)
+        )
+        if not starts_with_copy:
+            fast = self._try_fast_set_method(tx, "difference", args, kwargs)
+            if fast is not None:
+                return fast
         out_items = dict(self.items)
         for other in args:
             for key in self._operand_keys(tx, other):
                 out_items.pop(key, None)
+        if starts_with_copy and len(out_items) == len(self.items):
+            return BaseSetVariable.copy(self, tx, [], {})
         return self._new_set(out_items)
 
     def symmetric_difference(
@@ -620,10 +947,8 @@ class BaseSetVariable(VariableTracker):
         if isinstance(self, FrozensetVariable) and self.union_operands:
             return self._merge_frozen(tx, [])
         result = set_copy(self)
-        if isinstance(self, FrozensetVariable) and (
-            self.copy_source or self.input_members is not None
-        ):
-            result.copy_source = self.copy_source or self.source
+        if pyanyset_check(self):
+            result.record_set_copy(tx, self)
         return result
 
     def getitem_const(
@@ -636,7 +961,61 @@ class BaseSetVariable(VariableTracker):
 
         if self.source and not is_constant_source(self.source):
             tx.output.guard_on_key_order.add(self.source)
-        return SetIterator.create(self.items, owner=self)
+        return SetIterator.create(self._iteration_items(tx), owner=self)
+
+    def install_set_order_guard(self, tx: "InstructionTranslatorBase") -> None:
+        from .dicts import _contains_nan, _get_literal_key
+
+        order_source = self.copy_source or self.source
+        if not order_source or is_constant_source(order_source):
+            return
+        if any(
+            guard.inner_create_fn() is GuardBuilder.SET_LITERAL_ORDER
+            for guard in tx.output.guards.get_guards_for_source(order_source)
+        ):
+            return
+        value = tx.output.resolve_source_value(order_source)
+        if (type(value) is set or type(value) is frozenset) and all(
+            type(item) is int or type(item) is str for item in value
+        ):
+            install_guard(
+                order_source.make_guard(
+                    functools.partial(
+                        GuardBuilder.SET_LITERAL_ORDER,
+                        expected=tuple(value),
+                        frozen=type(value) is frozenset,
+                    )
+                )
+            )
+            return
+        # Literal sets guard membership as a whole. Reading their iteration order
+        # also needs positional guards, including before any traced mutations.
+        for index, key in enumerate(self.original_items):
+            source = NonSerializableSetGetItemSource(order_source, index)
+            if _contains_nan(_get_literal_key(key.vt)):
+                # CONSTANT_MATCH accepts any NaN; iteration observes its identity.
+                install_guard(source.make_guard(GuardBuilder.ID_MATCH))
+            elif key.vt.source == source and type(key.vt) in (
+                variables.TupleVariable,
+                FrozensetVariable,
+            ):
+                # Tuple equality accepts 1, True and 1.0 interchangeably. Guard the
+                # typed leaves when iteration exposes this member of a literal frozenset.
+                pending: list[VariableTracker] = [key.vt]
+                while pending:
+                    item = pending.pop()
+                    if type(item) is variables.TupleVariable:
+                        install_guard(item.make_guard(GuardBuilder.TYPE_MATCH))
+                        install_guard(item.make_guard(GuardBuilder.SEQUENCE_LENGTH))
+                        pending.extend(item.items)
+                    else:
+                        install_guard(item.make_guard(GuardBuilder.CONSTANT_MATCH))
+            elif key.vt.source is None:
+                value = key.vt.as_python_constant()
+                if ConstantVariable.is_literal(value):
+                    install_guard(source.make_guard(GuardBuilder.CONSTANT_MATCH))
+                else:
+                    VariableTracker.build(tx, value, source, realize=True)
 
     def nb_or_impl(
         self,
@@ -810,6 +1189,8 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
         )
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
+        if self._reconstruct_copy(codegen) or self._reconstruct_dict_seed(codegen):
+            return
         keys = (
             self.items
             if self.sequential_version is not None
@@ -844,14 +1225,21 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        try:
+        if not self.items:
+            raise_observed_exception(KeyError, tx, args=["pop from an empty set"])
+        if self.copy_source is not None or self.dict_seed_size:
+            key = next(iter(self.fromkeys_keys(tx, pop_order=bool(self.pop_offsets))))
+            if self.insertion_history is not None and len(self.items) + len(
+                self.pop_offsets
+            ) == len(self.original_items) + len(self.insertion_history):
+                seed_insertions = 0 if self.copy_source else self.dict_seed_size
+                self.pop_offsets += (len(self.insertion_history) - seed_insertions,)
+        else:
             key = self.set_items.pop()
-        except KeyError as e:
-            raise_observed_exception(KeyError, tx, args=list(e.args))
         self.should_reconstruct_all = True
         tx.output.side_effects.mutation(self)
-        # Reuse the selected key's cached hash for deletion.
-        self.items.pop(key)
+        with ordered_key_iteration("identity"):
+            self.items.pop(key)
         invalidate_key_summary(self.items)
         return key.vt
 
@@ -867,8 +1255,7 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
             kept = {k: v for k, v in kept.items() if k in other_keys}
         tx.output.side_effects.mutation(self)
         self.should_reconstruct_all = True
-        self.items.clear()
-        invalidate_key_summary(self.items)
+        self._clear_items()
         self._update_items(kept)
         return ConstantVariable.create(None)
 
@@ -878,7 +1265,10 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
+        if not args:
+            return ConstantVariable.create(None)
         tx.output.side_effects.mutation(self)
+        self.insertion_history = None
         self.should_reconstruct_all = True
         for other in args:
             for key in self._operand_keys(tx, other):
@@ -899,8 +1289,7 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
         new_items.update({k: v for k, v in other.items() if k not in self.items})
         tx.output.side_effects.mutation(self)
         self.should_reconstruct_all = True
-        self.items.clear()
-        invalidate_key_summary(self.items)
+        self._clear_items()
         self._update_items(new_items)
         return ConstantVariable.create(None)
 
@@ -910,19 +1299,45 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker | None:
-        from .dicts import OrderedDictVariable
-
         if not self.is_mutable():
             return None
         tx.output.side_effects.mutation(self)
         for other in args:
-            keys = (
-                self._iter_operand_keys(tx, other)
-                if isinstance(other, OrderedDictVariable)
-                else self._operand_keys(tx, other)
-            )
-            for key in keys:
+            if isinstance(other, variables.ConstDictVariable) and not pydict_checkexact(
+                other
+            ):
+                # CPython inserts keys from a dict subclass one at a time through its iterator.
+                for item in lazily_unpack(tx, other, allow_fast_path=False):
+                    self._insert_key(self._hashable_key(item))
+                continue
+            if pyanyset_check(other) or pydict_checkexact(other):
+                if (
+                    type(other) is FrozensetVariable
+                    and other.bytecode_frozenset is not None
+                    and self.source is None
+                    and not self.original_items
+                    and self.insertion_history == []
+                ):
+                    self.bytecode_frozenset = other.bytecode_frozenset
+                elif (
+                    pydict_checkexact(other)
+                    and self.source is None
+                    and not self.original_items
+                    and self.insertion_history == []
+                ):
+                    self.dict_seed_size = len(other.items)
+                    if not tx.output.side_effects.is_modified(other):
+                        self.seed_mapping = other
+                elif other is not self and other.items:
+                    self.insertion_history = None
+            for key in self._operand_keys(tx, other):
                 self._insert_key(key)
+            if (
+                self.insertion_history is not None
+                and len(self.insertion_history) < self.dict_seed_size
+            ):
+                # Equality changed since the dictionary was constructed.
+                self.insertion_history = None
         return ConstantVariable.create(None)
 
     def remove(
@@ -969,8 +1384,7 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
     ) -> VariableTracker:
         self.should_reconstruct_all = True
         tx.output.side_effects.mutation(self)
-        self.items.clear()
-        invalidate_key_summary(self.items)
+        self._clear_items()
         return ConstantVariable.create(None)
 
     def tp_init_impl(
@@ -983,8 +1397,7 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
 
         temp_set_vt = SetBuiltinVariable().call_function(tx, args, kwargs)  # noqa: RVT001
         tx.output.side_effects.mutation(self)
-        self.items.clear()
-        invalidate_key_summary(self.items)
+        self._clear_items()
         self._update_items(temp_set_vt.items)  # type: ignore[missing-attribute]
         return ConstantVariable.create(None)
 
@@ -1009,6 +1422,7 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
         tx.output.side_effects.mutation(self)
         # Removal-only, so has_new_items() alone would miss it and the
         # mutation replay would be skipped (difference_update sets this too).
+        self.insertion_history = None
         self.should_reconstruct_all = True
         guard_key_collisions(self.items, other.items)
         for k in list(other.items.keys()):  # type: ignore[missing-attribute]
@@ -1386,6 +1800,7 @@ class FrozensetVariable(BaseSetVariable):  # noqa: RVT001
     # PyFrozenSet_Type: https://github.com/python/cpython/blob/v3.13.0/Objects/setobject.c#L2526
     _cpython_type = frozenset
     input_members: list[VariableTracker] | None = None
+
     union_table: frozenset[object] | None = None
     union_operands: tuple[VariableTracker, ...] | None = None
 
@@ -1414,10 +1829,23 @@ class FrozensetVariable(BaseSetVariable):  # noqa: RVT001
                 )
 
     def _tracks_frozen_table(self) -> bool:
-        return (
-            self.input_members is not None
-            or self.copy_source is not None
-            or self.union_operands is not None
+        if self.input_members is not None or self.union_operands is not None:
+            return True
+        if (
+            self.copy_source is None
+            or self.insertion_history != []
+            or len(self.original_items) != len(self.items)
+        ):
+            return False
+        from ..symbolic_convert import InstructionTranslator
+
+        return issubclass(
+            type(
+                InstructionTranslator.current_tx().output.resolve_source_value(
+                    self.copy_source
+                )
+            ),
+            frozenset,
         )
 
     def _concrete_table(self, tx: "InstructionTranslatorBase") -> frozenset[object]:
@@ -1430,10 +1858,15 @@ class FrozensetVariable(BaseSetVariable):  # noqa: RVT001
             return frozenset()
         install_guard(source.make_guard(GuardBuilder.ID_MATCH))
         value = cast(frozenset[object], tx.output.resolve_source_value(source))
-        return frozenset.__or__(value, frozenset()) if self.copy_source else value
+        if self.copy_source:
+            self._iteration_items(tx)
+            return frozenset.__or__(value, frozenset())
+        return value
 
     def _contains_key(self, key: HashableTracker) -> bool:
-        if self.copy_source is None and self.union_table is None:
+        if self.union_table is None and (
+            not self.copy_source or not self._tracks_frozen_table()
+        ):
             return super()._contains_key(key)
         from ..symbolic_convert import InstructionTranslator
 
@@ -1547,7 +1980,11 @@ class FrozensetVariable(BaseSetVariable):  # noqa: RVT001
                                 other.make_guard(
                                     functools.partial(
                                         GuardBuilder.SET_COPY_ORDER,
-                                        order=_set_copy_order(value),
+                                        insertions=(),
+                                        pop_offsets=(),
+                                        pop_order=False,
+                                        freeze=False,
+                                        order=_set_copy_order(value, ()),
                                     )
                                 )
                             )
@@ -1659,6 +2096,8 @@ class FrozensetVariable(BaseSetVariable):  # noqa: RVT001
         return (
             not self.union_operands
             and self.copy_source is None
+            and self.seed_mapping is None
+            and not self.dict_seed_size
             and super().is_python_constant()
         )
 
@@ -1694,12 +2133,11 @@ class FrozensetVariable(BaseSetVariable):  # noqa: RVT001
             return VariableTracker.tp_new_impl(self, tx, args, kwargs)
         # frozenset_new: https://github.com/python/cpython/blob/v3.13.3/Objects/setobject.c
         cls = args[0].as_python_constant()
-        if cls is frozenset or cls.__init__ is frozenset.__init__:
+        if cls is frozenset:
+            return args[0].call_function(tx, args[1:], kwargs)
+        if cls.__init__ is frozenset.__init__:
             no_keywords(tx, "frozenset", kwargs)
         check_positional(tx, cls.__name__, len(args) - 1, 0, 1)
-        if cls is frozenset:
-            init_args = unpack_iterable(tx, args[1]) if len(args) > 1 else []
-            return FrozensetVariable(init_args, mutation_type=ValueMutationNew())
         return tx.output.side_effects.track_new_user_defined_object(
             self, args[0], args[1:], tx=tx
         )
@@ -1728,12 +2166,9 @@ class FrozensetVariable(BaseSetVariable):  # noqa: RVT001
             codegen.foreach(self.union_operands)
             codegen.extend_output(create_call_function(len(self.union_operands), False))
             return
-        codegen.add_push_null(lambda: codegen.load_import_from("builtins", "frozenset"))
-        if self.copy_source:
-            # Bulk copying the original table preserves its stored hashes and identities.
-            codegen(self.copy_source)
-            codegen.extend_output(create_call_function(1, False))
+        if self._reconstruct_copy(codegen) or self._reconstruct_dict_seed(codegen):
             return
+        codegen.add_push_null(lambda: codegen.load_import_from("builtins", "frozenset"))
         codegen.foreach([x.vt for x in self.set_items])
         codegen.extend_output(
             [
@@ -1752,41 +2187,12 @@ class FrozensetVariable(BaseSetVariable):  # noqa: RVT001
             return self
         return BaseSetVariable.copy(self, tx, args, kwargs)
 
-    def difference(
-        self,
-        tx: "InstructionTranslatorBase",
-        args: list[VariableTracker],
-        kwargs: dict[str, VariableTracker],
-    ) -> VariableTracker:
-        if not args and not kwargs and self._tracks_frozen_table():
-            return BaseSetVariable.copy(self, tx, [], {})
-        r = BaseSetVariable.difference(self, tx, args, kwargs)
-        return FrozensetVariable(r.items)  # type: ignore[attr-defined]
-
-    def intersection(
-        self,
-        tx: "InstructionTranslatorBase",
-        args: list[VariableTracker],
-        kwargs: dict[str, VariableTracker],
-    ) -> VariableTracker:
-        r = BaseSetVariable.intersection(self, tx, args, kwargs)
-        return FrozensetVariable(r.items)  # type: ignore[attr-defined]
-
-    def symmetric_difference(
-        self,
-        tx: "InstructionTranslatorBase",
-        args: list[VariableTracker],
-        kwargs: dict[str, VariableTracker],
-    ) -> VariableTracker:
-        r = BaseSetVariable.symmetric_difference(self, tx, args, kwargs)
-        return FrozensetVariable(r.items)  # type: ignore[attr-defined]
-
     tp_methods = {
         "__contains__": Method.from_slot(BaseSetVariable.sq_contains_impl),
         "copy": Method(copy),
-        "difference": Method(difference),
-        "intersection": Method(intersection),
-        "symmetric_difference": Method(symmetric_difference),
+        "difference": Method(BaseSetVariable.difference),
+        "intersection": Method(BaseSetVariable.intersection),
+        "symmetric_difference": Method(BaseSetVariable.symmetric_difference),
         "union": Method(BaseSetVariable.union),
         "issubset": Method(BaseSetVariable.issubset),
         "issuperset": Method(BaseSetVariable.issuperset),
@@ -1834,8 +2240,6 @@ class FrozensetVariable(BaseSetVariable):  # noqa: RVT001
         if isinstance(self, variables.UserDefinedFrozensetVariable) and isinstance(
             self.source, ConstDictKeySource
         ):
-            from .object_protocol import mro_attr_source
-
             if self.cls_source is not None:
                 slot = mro_attr_source(
                     tx, self.python_type(), self.cls_source, "__hash__"

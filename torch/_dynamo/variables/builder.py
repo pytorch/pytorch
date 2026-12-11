@@ -1479,7 +1479,11 @@ class VariableBuilder:
                         key = HashableTracker(key_vt, _literal_key=(k, key_hash))
                     else:
                         # OrderedDict replay uses the actual key, while value reads use its name.
-                        key_source = ConstDictKeySource(base, i) if ordered else None
+                        key_source = (
+                            ConstDictKeySource(base, i)
+                            if ordered or type(k) is frozenset
+                            else None
+                        )
                         key = ConstantVariable.create(k, source=key_source)
                 else:
                     source_key = ConstDictKeySource(base, i)
