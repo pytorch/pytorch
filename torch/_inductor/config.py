@@ -2436,9 +2436,9 @@ class triton:
     Config specific to codegen/triton.py
     """
 
-    # With max-autotune, benchmark one-pass against one structural OUTER plan at
-    # first use instead of selecting the plan directly; unsupported AOT/C++
-    # wrappers then keep the ordinary one-pass reduction.
+    # Benchmark one-pass against one structural OUTER plan at first use instead
+    # of selecting the plan directly; unsupported AOT/C++ wrappers then keep the
+    # ordinary one-pass reduction.
     autotune_experimental_large_output_outer_reductions = (
         os.environ.get(
             "TORCHINDUCTOR_AUTOTUNE_EXPERIMENTAL_LARGE_OUTPUT_OUTER_REDUCTIONS",

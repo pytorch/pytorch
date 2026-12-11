@@ -49,6 +49,7 @@ from torch._inductor.heuristics.triton_codegen.reduction import (
     ROCmReductionHeuristic,
     XPUReductionHeuristic,
 )
+from torch._inductor.ir import Reduction
 from torch._inductor.runtime.hints import (
     AttrsDescriptorWrapper,
     AutotuneHint,
@@ -919,6 +920,59 @@ class TestTritonHeuristics(TestCase):
             ]
 
         self.assertEqual(configs("*bf16"), configs("*fp32"))
+
+    def test_large_output_outer_plan_few_outputs(self):
+        split = Reduction._experimental_large_output_outer_split_factor
+        # Static depths where R/64 is a legal split keep at least 128 rows.
+        self.assertEqual(split(2048, 16384, 148), 16)
+        self.assertEqual(split(1536, 16384, 148), 8)
+        self.assertEqual(split(1024, 16384, 148), 8)
+        self.assertEqual(split(2048, 34816, 148), 16)
+        self.assertEqual(split(4096, 9472, 148), 32)
+        self.assertEqual(split(4096, 9472, 148, reduction_numel_is_static=False), 56)
+        self.assertEqual(split(1088, 16384, 148), 16)
+        self.assertEqual(split(5247, 9472, 148), 56)
+
+        # Few outputs (under two 128-wide one-pass CTAs per SM): split at any
+        # depth of at least 1024, aligned or not.
+        should_use = Reduction._should_use_experimental_large_output_outer_plan
+        self.assertTrue(should_use(2048, 16384, 16, num_sm=148))
+        self.assertTrue(should_use(13184, 13312, 16, num_sm=148))
+        self.assertTrue(should_use(1024, 16384, 16, num_sm=148))
+        self.assertFalse(should_use(2048, 16384, 16))
+        self.assertFalse(should_use(1023, 16384, 16, num_sm=148))
+        self.assertFalse(should_use(2048, 37888, 16, num_sm=148))
+        self.assertFalse(should_use(2048, 16384, 1, num_sm=148))
+
+        # The plan's X128/R8/one-warp first stage is offered without
+        # max-autotune too.
+        sm100 = DeviceProperties(
+            type="cuda",
+            index=0,
+            multi_processor_count=148,
+            cc=100,
+            major=10,
+            regs_per_multiprocessor=65536,
+            max_threads_per_multi_processor=2048,
+            max_threads_per_block=1024,
+            warp_size=32,
+        )
+
+        def outer_configs(max_autotune):
+            return {
+                (c.kwargs["XBLOCK"], c.kwargs["R0_BLOCK"], c.num_warps)
+                for c in _reduction_configs(
+                    size_hints={"x": 16384, "r0_": 256},
+                    inductor_meta={
+                        "max_autotune": max_autotune,
+                        "reduction_hint": ReductionHint.OUTER,
+                    },
+                    triton_meta={"device": sm100},
+                )
+            }
+
+        self.assertIn((128, 8, 1), outer_configs(max_autotune=False))
+        self.assertIn((128, 8, 1), outer_configs(max_autotune=True))
 
     def test_reduction_min_block_preserves_tile_product(self):
         cfg = _enforce_reduction_config_block_minimums(

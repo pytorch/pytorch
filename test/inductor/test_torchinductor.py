@@ -21510,6 +21510,74 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
 
     @config.patch(
         {
+            "max_autotune": False,
+            "compile_threads": 1,
+            "force_disable_caches": True,
+            "triton.autotune_experimental_large_output_outer_reductions": False,
+        }
+    )
+    @skipIfRocm
+    @skipIfXpu
+    @xfail_if_mps
+    def test_experimental_large_outer_reduction_plan_without_max_autotune(self):
+        if self.device == "cpu":
+            self.skipTest("Skip for CPU device")
+        if torch.cuda.get_device_capability()[0] < 10:
+            self.skipTest("experimental large OUTER plan is restricted to SM100+")
+        num_sm = torch.cuda.get_device_properties(self.device).multi_processor_count
+        if 16384 >= 2 * 128 * num_sm:
+            self.skipTest("needs fewer than two 128-wide one-pass CTAs per SM")
+
+        # Few outputs at an aligned depth, tiled in 2D (no broadcast read).
+        x, y, z, w = (
+            torch.randn(2048, 16384, device=self.device, dtype=torch.bfloat16)
+            for _ in range(4)
+        )
+
+        def f(x, y, z, w):
+            return (x.float() * y.float() + z.float() * w.float()).sum(dim=0)
+
+        expected = f(x, y, z, w)
+        actual, source_codes = run_and_get_code(
+            torch.compile(f, fullgraph=True), x, y, z, w
+        )
+        self.assertEqual(expected, actual, atol=1e-2, rtol=1e-3)
+        code = source_codes[0]
+        from torch._inductor.ir import Reduction
+
+        split = Reduction._experimental_large_output_outer_split_factor(
+            2048, 16384, num_sm
+        )
+        self.assertGreater(split, 1)
+        self.assertNotIn("ReductionHint.OUTER_NO_SPLIT", code)
+        self.assertIn(f"r0_numel = {2048 // split}", code)
+        self.assertIn(f"r0_numel = {split}", code)
+
+        # A cheap producer keeps the one-pass reduction.
+        def simple(x):
+            return x.float().sum(dim=0)
+
+        actual_simple, simple_source_codes = run_and_get_code(
+            torch.compile(simple, fullgraph=True), x
+        )
+        self.assertEqual(simple(x), actual_simple, atol=1e-2, rtol=1e-3)
+        simple_code = simple_source_codes[0]
+        self.assertIn("ReductionHint.OUTER_NO_SPLIT", simple_code)
+        self.assertEqual(simple_code.count("@triton_heuristics.reduction("), 1)
+
+        # Autotune mode benchmarks the plan against one-pass at first use.
+        torch._dynamo.reset()
+        with config.patch(
+            {"triton.autotune_experimental_large_output_outer_reductions": True}
+        ):
+            actual_autotuned, autotuned_source_codes = run_and_get_code(
+                torch.compile(f, fullgraph=True), x, y, z, w
+            )
+        self.assertEqual(expected, actual_autotuned, atol=1e-2, rtol=1e-3)
+        self.assertIn("async_compile.multi_kernel_plan(", autotuned_source_codes[0])
+
+    @config.patch(
+        {
             "max_autotune": True,
             "compile_threads": 1,
             "force_disable_caches": True,
