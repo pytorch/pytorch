@@ -4,7 +4,6 @@ from __future__ import annotations
 import contextlib
 import functools
 import logging
-import weakref
 from dataclasses import dataclass
 from typing import Any, Literal, NamedTuple, TYPE_CHECKING
 from typing_extensions import TypeVarTuple
@@ -356,11 +355,6 @@ class FSDPParamGroup:
         # physical block while this layer's AR or hook is still in flight. See
         # AllReduceState docstring and regression test PR #180900.
         self._all_reduce_state: AllReduceState | None = None
-        # Storages of handed-over sharded gradients whose free foreach_reduce
-        # already orders, so a reused comm output buffer is not guarded per step
-        self._guarded_storages: weakref.WeakSet[torch.UntypedStorage] = (
-            weakref.WeakSet()
-        )
 
     # Initialization #
     def _init_mp_dtypes(self) -> None:
@@ -920,7 +914,6 @@ class FSDPParamGroup:
                     self.force_sum_reduction_for_comms,
                     prepare_reduce_scatter_inputs=self._prepare_reduce_scatter_inputs,
                     all_reduce_comm=self._all_reduce_comm,
-                    guarded_grad_storages=self._guarded_storages,
                 )
                 self.comm_ctx._last_post_reduce_events[post_reduce_stream] = (
                     self._post_reduce_event
