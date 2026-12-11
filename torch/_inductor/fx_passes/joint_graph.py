@@ -709,17 +709,25 @@ def constant_fold_uniform_value(gm: torch.fx.GraphModule):
                 if _has_self_referential_shape(shapes, node):
                     continue
 
+                # A shape node may come after `node` in the graph. Insert the
+                # new full after it, and skip if a user of `node` precedes it.
+                shape_nodes = [s for s in shapes if isinstance(s, torch.fx.Node)]
+                anchor = max([node, *shape_nodes])
+                if any(user < anchor for user in node.users):
+                    continue
+
                 # zeros and ones just get traced into full, so we insert those
-                new_node = graph.call_function(
-                    aten.full.default,
-                    args=(shapes, value),
-                    kwargs={
-                        "dtype": fake_tensor.dtype,
-                        "layout": torch.strided,
-                        "device": rank_agnostic_device(graph, fake_tensor.device),
-                        "pin_memory": node.kwargs.get("pin_memory", False),
-                    },
-                )
+                with graph.inserting_after(anchor):
+                    new_node = graph.call_function(
+                        aten.full.default,
+                        args=(shapes, value),
+                        kwargs={
+                            "dtype": fake_tensor.dtype,
+                            "layout": torch.strided,
+                            "device": rank_agnostic_device(graph, fake_tensor.device),
+                            "pin_memory": node.kwargs.get("pin_memory", False),
+                        },
+                    )
 
                 new_node.meta.update(node.meta)
                 node.replace_all_uses_with(new_node)
