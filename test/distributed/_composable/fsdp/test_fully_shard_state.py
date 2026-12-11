@@ -1,11 +1,19 @@
 # Owner(s): ["oncall: distributed"]
 
 import copy
+from unittest import mock
 
+import torch
+import torch._dynamo.testing
 import torch.nn as nn
 from torch.distributed.fsdp import FSDPModule, fully_shard
+from torch.distributed.fsdp._fully_shard._fsdp_common import _dynamo_disable
 from torch.testing._internal.common_fsdp import FSDPTestMultiThread, MLP
-from torch.testing._internal.common_utils import HardwareClassification, run_tests
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    run_tests,
+    TestCase,
+)
 
 
 class TestFullyShardState(FSDPTestMultiThread):
@@ -77,6 +85,26 @@ class TestFullyShardState(FSDPTestMultiThread):
         fully_shard(model)
         with self.assertRaisesRegex(AssertionError, "FSDP does not support deepcopy"):
             copy.deepcopy(model)
+
+
+class TestFSDPDynamoDisable(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_disabled_hook_built_once(self):
+        hook = _dynamo_disable(lambda x: x + 1)
+        with mock.patch.object(
+            torch._dynamo, "disable", wraps=torch._dynamo.disable
+        ) as disable:
+            for _ in range(3):
+                self.assertEqual(hook(torch.ones(2)), torch.full((2,), 2.0))
+        self.assertEqual(disable.call_count, 1)
+
+    def test_disabled_hook_graph_breaks(self):
+        hook = _dynamo_disable(lambda x: x + 1)
+        counter = torch._dynamo.testing.CompileCounter()
+        fn = torch.compile(lambda x: hook(x * 2) * 3, backend=counter)
+        self.assertEqual(fn(torch.ones(2)), torch.full((2,), 9.0))
+        self.assertEqual(counter.frame_count, 2)
 
 
 if __name__ == "__main__":

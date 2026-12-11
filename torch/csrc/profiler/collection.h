@@ -59,11 +59,13 @@ struct TORCH_API RawTensorMetadata : RawTensorMetadataBase {
   RawTensorMetadata& operator=(const RawTensorMetadata&) = default;
   RawTensorMetadata& operator=(RawTensorMetadata&&) noexcept = default;
   ~RawTensorMetadata() = default;
-  explicit RawTensorMetadata(const at::Tensor& t);
+  explicit RawTensorMetadata(const at::Tensor& t, bool with_weak_ref = true);
 
-  // Wrap `weak_self_` in `std::optional` and split device into components to
-  // keep struct default constructable. (which the std::array initializer needs)
-  std::optional<WeakTensor> weak_self_;
+  // `weak_self_` is only set with profile_memory, where tensor IDs need
+  // TensorImpl addresses to stay unique for the whole session.
+  WeakTensor weak_self_;
+  // Split device into components to keep struct default constructable. (which
+  // the std::array initializer needs)
   c10::DeviceType device_type_{c10::DeviceType::CPU};
   c10::DeviceIndex device_index_{-1};
 };
@@ -95,6 +97,11 @@ using op_input_t = std::variant<
     c10::IValue,
     std::nullopt_t>;
 
+struct DecodedInputs {
+  std::vector<op_input_t> shapes;
+  std::vector<op_input_t> concrete;
+};
+
 // Parsed op-argument metadata (shapes, dtypes, concrete inputs). Shared by the
 // KinetoEvent constructor and the Kineto metadata producers.
 struct OpArgData {
@@ -106,9 +113,7 @@ struct OpArgData {
   std::vector<shape> strides;
 };
 
-TORCH_API OpArgData parseArgData(
-    const std::vector<op_input_t>& input_shapes,
-    const std::vector<op_input_t>& concreteInputs);
+TORCH_API OpArgData parseArgData(const DecodedInputs& inputs);
 
 // ============================================================================
 // == ExtraFields =============================================================
@@ -156,8 +161,7 @@ struct ExtraFields<EventType::TorchOp> : TorchOpBasicFields {
       TorchOpBasicFields&& f,
       uint64_t correlation_id,
       c10::time_t end_time_ns,
-      std::vector<op_input_t>&& inputs,
-      std::vector<op_input_t>&& concrete_inputs,
+      DecodedInputs&& inputs,
       jit_stack_t&& jit_stack,
       jit_modules_t&& jit_modules,
       extra_args_t&& extra_args,
@@ -170,7 +174,6 @@ struct ExtraFields<EventType::TorchOp> : TorchOpBasicFields {
         correlation_id_{correlation_id},
         end_time_ns_{end_time_ns},
         inputs_{std::move(inputs)},
-        concrete_inputs_{std::move(concrete_inputs)},
         jit_stack_{std::move(jit_stack)},
         jit_modules_{std::move(jit_modules)},
         extra_args_{std::move(extra_args)},
@@ -181,8 +184,7 @@ struct ExtraFields<EventType::TorchOp> : TorchOpBasicFields {
         perf_event_counters_{std::move(perf_event_counters)} {}
   uint64_t correlation_id_;
   c10::time_t end_time_ns_;
-  std::vector<op_input_t> inputs_;
-  std::vector<op_input_t> concrete_inputs_;
+  DecodedInputs inputs_;
   jit_stack_t jit_stack_;
   jit_modules_t jit_modules_;
   extra_args_t extra_args_;
@@ -459,9 +461,11 @@ struct KinetoObserverContext : public at::ObserverContext {
     c10::approx_time_t end_time_{
         std::numeric_limits<c10::approx_time_t>::min()};
 
-    bool allow_tf32_cublas_;
     std::unique_ptr<perf_counters_t> counters_;
-    collective_meta_t* collective_meta_{};
+    // Only set for NCCL ops and ops called with kwargs. They're held here
+    // because TorchOpStorage's lists store an entry for every op.
+    std::unique_ptr<collective_meta_t> collective_meta_;
+    std::unique_ptr<kwinputs_t> kwinputs_;
   };
 
   explicit KinetoObserverContext(Event* event) : event_{event} {}
@@ -476,11 +480,9 @@ struct KinetoObserverContext : public at::ObserverContext {
   // down and event_ freed, so the exit drops without touching event_.
   uint64_t session_generation_{0};
 
-  // True if begin_op pushed an external correlation id for this op. The
-  // matching pop must run on every exit path (including teardown /
-  // stale-session early exits), or the id leaks onto the device profiling
-  // backend's per-thread correlation stack, which is not reset across profiler
-  // sessions.
+  // True if begin_op pushed an external correlation id for this op. Every exit
+  // path pops it to keep the backend's per-thread correlation stack balanced,
+  // except global exits after the exit hook, since Kineto may be destroyed.
   bool pushed_correlation_id_{false};
 };
 
@@ -493,20 +495,16 @@ constexpr int SCALAR_LIST_LENGTH_LIMIT = 30;
 // contiguous AppendOnlyList so that we no longer create vectors for shapes
 // and dtypes on every op. Those vectors can be created during
 // post-processing.
-// It splits the data into two categories: input shapes and concrete inputs.
 class InputOutputEncoder final {
  public:
-  void push(c10::ArrayRef<const c10::IValue> values);
+  void push(c10::ArrayRef<const c10::IValue> values, bool with_weak_refs);
 
   // Used during post-processing to unpack the encoded data.
-  // Each method returns a "supplier" lambda which takes no arguments;
-  // invoking the lambda once will return a list of args that represent
-  // the inputs for one op.
-  // The data is split into two streams: "input shapes" and "concrete inputs".
+  // Returns a decoder lambda which takes no arguments; invoking the lambda once
+  // returns the shape and concrete input views for one op.
   // Note: "auto" only works because these are only used in collection.cpp,
   // where they are implemented.
-  auto getInputShapeGenerator();
-  auto getConcreteInputGenerator();
+  auto getInputDecoder();
 
   bool isSupportedScalarList(const c10::IValue& list_candidate);
 
@@ -522,20 +520,16 @@ class InputOutputEncoder final {
     TERMINATOR
   };
 
-  enum class IOType { Shapes, ConcreteInputs, None };
-
  private:
-  void push(const at::Tensor& t);
-
-  // Implementation detail for getInputShapeGenerator and
-  // getConcreteInputGenerator
-  auto getIValueGenerator(const IOType& io_type);
+  void push(const at::Tensor& t, bool with_weak_ref);
 
   AppendOnlyList<Tag, IO_ENCODER_DEFAULT_BLOCK_SIZE> tags_;
   AppendOnlyList<RawTensorMetadata, IO_ENCODER_DEFAULT_BLOCK_SIZE>
       tensor_metadata_;
   AppendOnlyList<int64_t, IO_ENCODER_DEFAULT_BLOCK_SIZE> tensor_sizes_strides_;
   AppendOnlyList<c10::IValue, IO_ENCODER_DEFAULT_BLOCK_SIZE> ivalues_;
+  AppendOnlyList<c10::TypePtr, IO_ENCODER_DEFAULT_BLOCK_SIZE>
+      scalar_list_types_;
 };
 
 using perf_profiler_t = torch::profiler::impl::linux_perf::PerfProfiler;
@@ -636,15 +630,16 @@ class TORCH_API ThreadLocalSubqueue {
     // with_flops
     AppendOnlyList<extra_args_t, BlockSize> extra_args_;
 
-    // report collective communication metadata
-    AppendOnlyList<collective_meta_t, BlockSize> collective_meta_;
-
-    // report kwinputs
-    AppendOnlyList<kwinputs_t, BlockSize> kwinputs_;
-
     // ProfilerState::KINETO_GPU_FALLBACK or
     // ProfilerState::KINETO_PRIVATEUSE1_FALLBACK
     AppendOnlyList<FallbackPair, BlockSize> device_fallback_;
+
+    // Read once per profiling session and reported for every op. Changing the
+    // setting during a session isn't reflected in its events.
+    bool allow_tf32_cublas_ =
+        at::globalContext().float32Precision(
+            at::Float32Backend::CUDA,
+            at::Float32Op::MATMUL) == at::Float32Precision::TF32;
   } torch_ops_;
 
   // reportBackendEventToActiveKinetoProfiler
@@ -673,6 +668,7 @@ class TORCH_API ThreadLocalSubqueue {
 class TORCH_API RecordQueue {
  public:
   RecordQueue(ProfilerConfig config, std::set<ActivityType> activities);
+  ~RecordQueue();
 
   bool tracePython() const;
   bool getPythonGcEvents() const;

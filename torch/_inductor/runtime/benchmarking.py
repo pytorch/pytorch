@@ -1,13 +1,15 @@
 import contextlib
 import functools
 import inspect
+import logging
+import threading
 import time
 from collections.abc import Callable, Iterator
 from functools import cached_property, wraps
 from itertools import chain
 from statistics import median
-from typing import Any, Concatenate
-from typing_extensions import ParamSpec, Self, TypeVar
+from typing import Any, Concatenate, Self
+from typing_extensions import ParamSpec, TypeVar
 
 import torch
 import torch._inductor.config as inductor_config
@@ -16,10 +18,11 @@ from torch._dynamo.device_interface import get_interface_for_device
 from torch._dynamo.utils import counters
 from torch.utils._debug_mode import DebugMode
 from torch.utils._ordered_set import OrderedSet
+from torch.utils._triton import has_triton, triton_compile_iq_collect_enabled
 
 
+log = logging.getLogger(__name__)
 logger = torch._logging.getArtifactLogger(__name__, "benchmarking")
-GPU_BENCHMARK_DEVICE_TYPES = ("cuda", "xpu", "mtia")
 _CALLABLE_PROFILE_EVENT_NAME = "_CALLABLE"
 
 
@@ -30,16 +33,9 @@ T = TypeVar("T")
 
 
 def _get_default_gpu_device_type() -> str:
-    avail_gpus = [
-        device_type
-        for device_type in GPU_BENCHMARK_DEVICE_TYPES
-        if getattr(torch, device_type).is_available()
-    ]
-    if len(avail_gpus) > 1:
-        raise AssertionError(
-            f"expected at most one available GPU type, got {avail_gpus}"
-        )
-    return "cuda" if len(avail_gpus) == 0 else avail_gpus.pop()
+    from torch._inductor.utils import get_gpu_type
+
+    return get_gpu_type()
 
 
 def _normalize_gpu_device_type(device_type: str | torch.device | None) -> str:
@@ -160,7 +156,7 @@ def may_distort_benchmarking_result(fn: Callable[..., Any]) -> Callable[..., Any
 
 
 def may_ban_benchmarking() -> None:
-    if torch._inductor.config.deterministic:
+    if torch._inductor.config.deterministic_mode_enabled():
         raise RuntimeError("""In the deterministic mode of Inductor, we will avoid those
         benchmarkings that would cause non-deterministic results. Only benchmarkings in the vetted
         scenarios are allowed. Examples include autotuning for triton configs of pointwise kernels.
@@ -174,13 +170,41 @@ def may_ban_benchmarking() -> None:
         """)
 
 
+@functools.cache
+def _triton_benchmarking_context() -> Callable[
+    [], contextlib.AbstractContextManager[Any]
+]:
+    # fbtriton's compile_iq collector skips launches inside this context, so it only collects
+    # the autotune winner. Only looked up when collection is enabled. The result is cached, so
+    # TRITON_COMPILE_IQ_COLLECT is read once per process.
+    if triton_compile_iq_collect_enabled():
+        try:
+            from triton.magnon.collector import benchmarking
+
+            return benchmarking
+        except ImportError as e:
+            log.warning(
+                "TRITON_COMPILE_IQ_COLLECT is enabled but triton.magnon.collector.benchmarking "
+                "is unavailable (%s); compile_iq will also collect autotune candidates.",
+                e,
+            )
+    return contextlib.nullcontext
+
+
 def time_and_count(
     fn: Callable[Concatenate[Any, P], T],
 ) -> Callable[Concatenate[Any, P], T]:
     """
-    Wraps `fn` to increment the appropriate dynamo counters. It is expected that `fn`
-    is a method of `Benchmarker` or one of its subclasses; typing limitations prevent
-    us from declaring this directly.
+    Wraps `fn` to increment the appropriate dynamo counters and to run it inside the
+    compile_iq benchmarking context (see `_triton_benchmarking_context`), so fbtriton's
+    collector skips the candidate launches it makes. It is expected that `fn` is a method
+    of `Benchmarker` or one of its subclasses; typing limitations prevent us from
+    declaring this directly.
+
+    NOTE: A new benchmarking entry point that is not wrapped with this decorator (or
+    does not enter `_triton_benchmarking_context()()` itself, as
+    `torch._inductor.utils.do_bench_using_profiling` does) leaks its candidate launches
+    into compile_iq collection.
 
     NOTE: If you're tempted to add a dynamo_timed call here, this function can be
     called enough that the dynamo_timed overhead is not negligible.
@@ -190,7 +214,8 @@ def time_and_count(
     def wrapper(self: Any, *args: P.args, **kwargs: P.kwargs) -> T:
         fn_qual_name = f"{self.__class__.__name__}.{fn.__name__}"
         counters["inductor"][f"benchmarking.{fn_qual_name}"] += 1
-        return fn(self, *args, **kwargs)
+        with _triton_benchmarking_context()():
+            return fn(self, *args, **kwargs)
 
     return wrapper
 
@@ -200,6 +225,18 @@ class Benchmarker:
     A device-agnostic benchmarking utility for measuring the runtime of
     inductor generated callables.
     """
+
+    def __init__(self: Self) -> None:
+        # Depth is nonzero only while timing a captured graph's replay, so
+        # benchmark_gpu does not graph-capture the replay. Benchmarks nested in
+        # the warmup (e.g. a callable autotuning on first launch) still take the
+        # graph path. Thread-local because parallel tuning threads share the
+        # benchmarker.
+        self._cudagraph_benchmark_state = threading.local()
+
+    @property
+    def _in_cudagraph_benchmark(self: Self) -> bool:
+        return getattr(self._cudagraph_benchmark_state, "depth", 0) > 0
 
     def infer_device(self, *fn_args: Any, **fn_kwargs: Any) -> torch.device:
         inferred_device: torch.device | None = None
@@ -359,6 +396,7 @@ class Benchmarker:
         self: Self,
         _callable: Callable[[], Any],
         grad_to_none: list[torch.Tensor] | None = None,
+        cudagraph_unroll: int | None = None,
         **kwargs: Any,
     ) -> float:
         """Benchmark a GPU callable using CUDA graph capture and replay.
@@ -373,7 +411,15 @@ class Benchmarker:
                 for x in grad_to_none:
                     x.grad = None
 
-        n_iters = max(1, inductor_config.autotune_cudagraph_benchmarking_iters)
+        if cudagraph_unroll is None:
+            # Preserve the historical config behavior: invalid global values
+            # fall back to one replay. Per-call overrides are a stricter API
+            # and reject invalid values below.
+            n_iters = max(1, inductor_config.autotune_cudagraph_benchmarking_iters)
+        else:
+            n_iters = cudagraph_unroll
+            if n_iters < 1:
+                raise ValueError("cudagraph_unroll must be at least 1")
 
         # Warmup
         torch.cuda.synchronize()
@@ -400,7 +446,12 @@ class Benchmarker:
         torch.cuda.synchronize()
 
         # grad clearing is captured in the graph, don't pass it through.
-        result = self.benchmark_gpu(cuda_graph.replay, **kwargs)
+        previous_depth = getattr(self._cudagraph_benchmark_state, "depth", 0)
+        self._cudagraph_benchmark_state.depth = previous_depth + 1
+        try:
+            result = self.benchmark_gpu(cuda_graph.replay, **kwargs)
+        finally:
+            self._cudagraph_benchmark_state.depth = previous_depth
         if isinstance(result, list):
             return [t / n_iters for t in result]  # type: ignore[return-value]
         return result / n_iters
@@ -566,11 +617,144 @@ class TritonBenchmarker(Benchmarker):
             raise
 
 
-class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
-    def __init__(self: Self) -> None:
-        super().__init__()
-        self._in_cudagraph_benchmark = False
+# Infinity Cache (MALL) bytes by gfx target, used when HSA cannot be queried or
+# reports no cache beyond L2.
+# RDNA sizes are for the largest SKU of each target. Unlisted targets get 0 (L2 only).
+_ROCM_MALL_SIZE_FALLBACK = {
+    "gfx906": 0,  # MI50/MI60
+    "gfx908": 0,  # MI100
+    "gfx90a": 0,  # MI200
+    "gfx942": 256 * 1024 * 1024,  # MI300X
+    "gfx950": 256 * 1024 * 1024,  # MI350X
+    "gfx1250": 192 * 1024 * 1024,  # GL2, the MALL equivalent
+    "gfx1030": 128 * 1024 * 1024,  # RX 6800/6900
+    "gfx1031": 96 * 1024 * 1024,  # RX 6700
+    "gfx1032": 32 * 1024 * 1024,  # RX 6600
+    "gfx1100": 96 * 1024 * 1024,  # RX 7900
+    "gfx1101": 64 * 1024 * 1024,  # RX 7800/7700
+    "gfx1102": 32 * 1024 * 1024,  # RX 7600
+    "gfx1151": 32 * 1024 * 1024,  # Ryzen AI Max (Strix Halo)
+    "gfx1200": 32 * 1024 * 1024,  # RX 9060
+    "gfx1201": 64 * 1024 * 1024,  # RX 9070, Radeon AI PRO R9700
+}
 
+
+def _hsa_cache_beyond_l2(uuid: bytes) -> int | None:
+    """Bytes of the outermost cache beyond L2 that HSA reports for the GPU agent
+    whose UUID is `uuid`. 0 if HSA reports an L2 but no L3/L4. None if HSA is not
+    loaded or fails, reports no L2 (no cache topology), or no agent or more than
+    one agent has this UUID.
+
+    torch's ROCm device properties do not include the Infinity Cache, but HSA's
+    HSA_AGENT_INFO_CACHE_SIZE lists every cache level (L1, L2, L3, L4).
+    TODO: read it from the device properties once torch exposes the last-level
+    cache size there.
+    """
+    import ctypes
+    import os
+
+    hsa_agent_info_device, hsa_agent_info_cache_size = 17, 18
+    hsa_amd_agent_info_uuid, hsa_device_type_gpu = 0xA011, 1
+    if len(uuid) != 16 or uuid == b"0" * 16:
+        return None
+    try:
+        # Use the HSA runtime HIP already loaded; never load a second copy.
+        hsa = ctypes.CDLL("libhsa-runtime64.so.1", mode=os.RTLD_NOLOAD)
+    except (OSError, AttributeError):  # not loaded, or no RTLD_NOLOAD
+        return None
+    if hsa.hsa_init() != 0:
+        return None
+    found: list[int] = []
+
+    # hsa_agent_t is a struct holding one uint64, passed by value like a uint64.
+    @ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p)
+    def visit(agent: int, _: Any) -> int:
+        handle = ctypes.c_uint64(agent)
+        dev_type = ctypes.c_uint32()
+        name = ctypes.create_string_buffer(21)
+        if (
+            hsa.hsa_agent_get_info(
+                handle, hsa_agent_info_device, ctypes.byref(dev_type)
+            )
+            or dev_type.value != hsa_device_type_gpu
+            or hsa.hsa_agent_get_info(handle, hsa_amd_agent_info_uuid, name)
+            or name.raw[:20] != b"GPU-" + uuid
+        ):
+            return 0
+        sizes = (ctypes.c_uint32 * 4)()
+        if hsa.hsa_agent_get_info(handle, hsa_agent_info_cache_size, sizes) == 0:
+            # No L2 means the cache topology was not reported; use the fallback.
+            found.append((sizes[3] or sizes[2]) if sizes[1] else -1)
+        return 0
+
+    try:
+        status = hsa.hsa_iterate_agents(visit, None)
+    finally:
+        hsa.hsa_shut_down()
+    if status != 0 or len(found) != 1 or found[0] < 0:
+        return None
+    return found[0]
+
+
+def _is_rocm_device(device_type: str | torch.device | None) -> bool:
+    return bool(torch.version.hip) and _normalize_gpu_device_type(device_type) == "cuda"
+
+
+@functools.cache
+def _rocm_mall_size(device: int) -> int:
+    """Infinity Cache (MALL) bytes of ROCm device `device`: queried from HSA, else
+    (including when HSA reports none) looked up by gfx target, else 0."""
+    props = torch.cuda.get_device_properties(device)
+    try:
+        # torch's stub types uuid as str, but on ROCm it is a _CUuuid with .bytes
+        size = _hsa_cache_beyond_l2(bytes(getattr(props.uuid, "bytes", b"")))
+    except Exception:
+        log.debug("HSA cache-size query failed", exc_info=True)
+        size = None
+    if size:
+        return size
+    arch = get_interface_for_device("cuda").get_compute_capability(device)
+    return _ROCM_MALL_SIZE_FALLBACK.get(str(arch).removesuffix("-strict"), 0)
+
+
+@functools.cache
+def _rocm_read_kernel() -> Any:
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _read(in_ptr, out_ptr, n, BLOCK: tl.constexpr):  # type: ignore[no-untyped-def]
+        pid = tl.program_id(0)
+        acc = tl.zeros([BLOCK], dtype=tl.float32)
+        for start in range(pid * BLOCK, n, tl.num_programs(0) * BLOCK):
+            offs = start + tl.arange(0, BLOCK)
+            acc += tl.load(in_ptr + offs, mask=offs < n, other=0.0)
+        tl.store(out_ptr + pid, tl.sum(acc))
+
+    return _read
+
+
+def _rocm_read_flush(buffer: torch.Tensor, passes: int) -> Callable[[], None]:
+    """Return a flush that reads all of `buffer` `passes` times with plain loads.
+
+    ATen's vectorized loads are nontemporal on gfx942 (MI300), so they do not
+    allocate in the Infinity Cache and a buffer.sum() flush evicts nothing there.
+    Triton's default loads do allocate.
+    """
+    kernel = _rocm_read_kernel()
+    props = torch.cuda.get_device_properties(buffer.device)
+    grid = (props.multi_processor_count * 8,)
+    partials = torch.empty(grid, dtype=torch.float32, device=buffer.device)
+    n = buffer.numel()
+
+    def flush() -> None:
+        for _ in range(passes):
+            kernel[grid](buffer, partials, n, BLOCK=2048, num_warps=8)
+
+    return flush
+
+
+class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
     @cached_property
     def L2_cache_size(self: Self) -> int:
         """Get the L2 cache size, in bytes, of the current device."""
@@ -593,6 +777,21 @@ class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
                 return cache_size
         return 256 * 1024 * 1024
 
+    def get_flush_size(
+        self: Self, device_type: str | torch.device | None = None
+    ) -> int:
+        """Bytes to flush between timed runs so each starts with cold caches.
+
+        On ROCm, L2_cache_size is the per-XCD L2 (4 MB on MI300X/MI350X) and the
+        Infinity Cache (MALL) behind it is not in torch's device properties, so add
+        it. Flushing only the L2 leaves operands warm in the MALL, which misranks
+        autotune choices.
+        """
+        cache_size = self.get_device_cache_size(device_type)
+        if not _is_rocm_device(device_type):
+            return cache_size
+        return cache_size + _rocm_mall_size(torch.cuda.current_device())
+
     def get_event_pairs(
         self: Self, iters: int, device_type: str | torch.device | None = None
     ) -> list[tuple[Any, Any]]:
@@ -612,30 +811,12 @@ class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
         self: Self, event_pairs: list[tuple[Any, Any]]
     ) -> float:
         """Get the minimum timing, in milliseconds, for a group of event pairs."""
-        return min(
-            [
-                start_event.elapsed_time(end_event)
-                for start_event, end_event in event_pairs
-            ]
-        )
-
-    @time_and_count
-    def benchmark_gpu_with_cuda_graph(
-        self: Self,
-        _callable: Callable[[], Any],
-        grad_to_none: list[torch.Tensor] | None = None,
-        **kwargs: Any,
-    ) -> float:
-        # Prevent benchmark_gpu from re-entering this method
-        # when autotune_cudagraph_benchmarking is enabled.
-        self._in_cudagraph_benchmark = True
-        try:
-            result = super().benchmark_gpu_with_cuda_graph(
-                _callable, grad_to_none=grad_to_none, **kwargs
-            )
-        finally:
-            self._in_cudagraph_benchmark = False
-        return result
+        timings = [start.elapsed_time(end) for start, end in event_pairs]
+        if not (torch._utils.IS_WINDOWS and torch.version.hip):
+            return min(timings)
+        # HIP event timers on Windows can report non-positive elapsed times;
+        # drop them so a bogus sample cannot win an autotune ranking.
+        return min((t for t in timings if t > 0), default=float("inf"))
 
     @may_distort_benchmarking_result
     @time_and_count
@@ -662,7 +843,8 @@ class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
         - estimation_iters: Optionally, the number of iterations to run `_callable`
         during runtime estimation.
         - memory_warmup_iters: Optionally, the number of iterations to flush the L2
-        cache before starting benchmarking.
+        cache before starting benchmarking. On ROCm with Triton each flush reads
+        the buffer twice, so half as many (rounded up) flushes run.
         - benchmark_iters: Optionally, the number of iterations to run `_callable`
         during the benchmarking.
         - max_benchmark_duration: Optionally, the maximum duration of the benchmarking,
@@ -720,13 +902,50 @@ class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
         _callable()
         device_interface.synchronize()
 
+        read_flush = _is_rocm_device(device_type) and has_triton()
+        # Only the read flush covers the Infinity Cache; zero_() flushes just the L2.
+        buffer_size_bytes = (
+            self.get_flush_size(device_type)
+            if read_flush
+            else self.get_device_cache_size(device_type)
+        )
+        # On XPU, zeroing a last-level-cache-sized buffer can finish before the
+        # host has launched `_callable`, leaking launch latency into the event
+        # timing. A larger flush buffer keeps the device busy longer.
+        # See https://github.com/pytorch/pytorch/issues/189144
+        if device_type == "xpu":
+            buffer_size_bytes = max(buffer_size_bytes, 64 * 1024 * 1024)
         # see https://github.com/triton-lang/triton/pull/840 for why `dtype=torch.int`
+        # (CUDA). On ROCm, flush by reading the buffer instead: zero_() leaves it
+        # dirty in the L2 / Infinity Cache and the timed call then pays the
+        # write-back. Read it with a Triton kernel, since ATen's loads skip the
+        # Infinity Cache on MI300 (see _rocm_read_flush). Read it twice: one pass
+        # does not evict operands the callable has just reused from the Infinity
+        # Cache. Without Triton, fall back to zero_().
         buffer = torch.empty(
-            self.get_device_cache_size(device_type) // 4,
-            dtype=torch.int,
+            buffer_size_bytes // 4,
+            dtype=torch.float32 if read_flush else torch.int,
             device=device_type,
         )
         buffer.zero_()
+        flush: Callable[[], Any]
+        if read_flush:
+            passes = 2
+            try:
+                flush = _rocm_read_flush(buffer, passes)
+                # compile and launch once, so a Triton failure falls back here
+                flush()
+            except Exception:
+                log.warning(
+                    "Triton read flush failed; falling back to zero_()", exc_info=True
+                )
+                flush = buffer.zero_
+            else:
+                # each flush is two buffer passes; run about as many passes in the
+                # warmup as the zero_() flush did
+                memory_warmup_iters = -(-memory_warmup_iters // passes)
+        else:
+            flush = buffer.zero_
 
         # estimate the runtime of `_callable`
         event_pairs = self.get_event_pairs(estimation_iters, device_type=device_type)
@@ -735,7 +954,7 @@ class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
             if grad_to_none is not None:
                 for x in grad_to_none:
                     x.grad = None
-            buffer.zero_()
+            flush()
             start_event.record()
             _callable()
             end_event.record()
@@ -750,7 +969,7 @@ class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
 
         # do the memory warmup
         for _ in range(memory_warmup_iters):
-            buffer.zero_()
+            flush()
 
         # benchmark `_callable`
         event_pairs = self.get_event_pairs(benchmark_iters, device_type=device_type)
@@ -759,7 +978,7 @@ class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
             if grad_to_none is not None:
                 for x in grad_to_none:
                     x.grad = None
-            buffer.zero_()
+            flush()
             start_event.record()
             _callable()
             end_event.record()
@@ -767,7 +986,7 @@ class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
 
         # explicitly delete the buffer, sometimes helps memory
         # footprint metrics in OSS Inductor performance benchmarks
-        del buffer
+        del flush, buffer
 
         # Return based on the requested mode
         if return_mode == "all":

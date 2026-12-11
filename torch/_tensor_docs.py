@@ -1087,6 +1087,44 @@ In-place version of :meth:`~Tensor.clamp`
 )
 
 add_docstr_all(
+    "clamp_max",
+    r"""
+clamp_max(max) -> Tensor
+
+See :func:`torch.clamp_max`.
+""",
+)
+
+add_docstr_all(
+    "clamp_max_",
+    r"""
+clamp_max_(max) -> Tensor
+
+In-place version of :meth:`~Tensor.clamp_max`.
+Broadcasting must not change the shape of the tensor being modified.
+""",
+)
+
+add_docstr_all(
+    "clamp_min",
+    r"""
+clamp_min(min) -> Tensor
+
+See :func:`torch.clamp_min`.
+""",
+)
+
+add_docstr_all(
+    "clamp_min_",
+    r"""
+clamp_min_(min) -> Tensor
+
+In-place version of :meth:`~Tensor.clamp_min`.
+Broadcasting must not change the shape of the tensor being modified.
+""",
+)
+
+add_docstr_all(
     "clip",
     r"""
 clip(min=None, max=None) -> Tensor
@@ -1154,6 +1192,9 @@ Copies the elements from :attr:`src` into :attr:`self` tensor and returns
 The :attr:`src` tensor must be :ref:`broadcastable <broadcasting-semantics>`
 with the :attr:`self` tensor. It may be of a different data type or reside on a
 different device.
+
+See :ref:`cuda-device-to-host-copies` for guidance on repeated CUDA-to-CPU
+transfers and reusing CPU buffers.
 
 Args:
     src (Tensor): the source tensor to copy from
@@ -1278,6 +1319,9 @@ Returns a copy of this object in CPU memory.
 
 If this object is already in CPU memory,
 then no copy is performed and the original object is returned.
+
+See :ref:`cuda-device-to-host-copies` for guidance on repeated CUDA-to-CPU
+transfers and reusing CPU buffers.
 
 Args:
     {memory_format}
@@ -2477,7 +2521,7 @@ add_docstr_all(
     r"""
 index_put(indices, values, accumulate=False) -> Tensor
 
-Out-place version of :meth:`~Tensor.index_put_`.
+Out-of-place version of :meth:`~Tensor.index_put_`.
 """,
 )
 
@@ -3025,7 +3069,7 @@ add_docstr_all(
     r"""
 log_normal_(mean=1, std=2, *, generator=None)
 
-Fills :attr:`self` tensor with numbers samples from the log-normal distribution
+Fills :attr:`self` tensor with numbers sampled from the log-normal distribution
 parameterized by the given mean :math:`\mu` and standard deviation
 :math:`\sigma`. Note that :attr:`mean` and :attr:`std` are the mean and
 standard deviation of the underlying normal distribution, and not of the
@@ -3614,7 +3658,7 @@ add_docstr_all(
     r"""
 normal_(mean=0, std=1, *, generator=None) -> Tensor
 
-Fills :attr:`self` tensor with elements samples from the normal distribution
+Fills :attr:`self` tensor with elements sampled from the normal distribution
 parameterized by :attr:`mean` and :attr:`std`.
 """,
 )
@@ -5122,6 +5166,9 @@ to(*args, **kwargs) -> Tensor
 Performs Tensor dtype and/or device conversion. A :class:`torch.dtype` and :class:`torch.device` are
 inferred from the arguments of ``self.to(*args, **kwargs)``.
 
+See :ref:`cuda-device-to-host-copies` for guidance on repeated CUDA-to-CPU
+transfers and reusing CPU buffers.
+
 .. note::
 
     If the ``self`` Tensor already
@@ -6110,6 +6157,9 @@ must be true:
 
     * ``self.dim()`` must be greater than 0.
     * ``self.stride(-1)`` must be 1.
+    * One of the two element sizes must divide the other (for example, the
+      3-byte ``torch.float6_e2m3fn_x4`` can be viewed as ``torch.uint8`` but
+      not as ``torch.int16``).
 
 Additionally, if the element size of :attr:`dtype` is greater than that of
 ``self.dtype``, the following conditions must be true as well:
@@ -6127,6 +6177,17 @@ If any of the above conditions are not met, an error is thrown.
 
     This overload is not supported by TorchScript, and using it in a Torchscript
     program will cause undefined behavior.
+
+.. warning::
+
+    Viewing a tensor as ``torch.bool`` reinterprets its bytes without
+    converting them. A ``torch.bool`` tensor must only contain the byte values
+    ``0`` (``False``) and ``1`` (``True``). If any byte of the viewed data has
+    another value, the behavior of operations on the returned tensor is
+    undefined: depending on the operation, device and memory layout, such bytes
+    may be preserved as-is or normalized to ``1``, and eager mode and
+    :func:`torch.compile` may give different results. To convert values to
+    booleans, use :meth:`~Tensor.bool` (or ``self != 0``) instead.
 
 
 Args:

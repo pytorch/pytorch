@@ -7,6 +7,7 @@ import enum
 import functools
 import importlib.machinery
 import importlib.util
+import io
 import itertools
 import math
 import os
@@ -25,6 +26,10 @@ import zipfile
 from unittest import mock
 
 import torch
+import torch._dynamo._capture_patches as capture_patches
+import torch._dynamo._guard_facts as guard_facts
+import torch._dynamo._library_modules as library_modules
+import torch._dynamo._risky_drops as risky_drops
 import torch._dynamo.precompile_package as precompile_package
 import torch._inductor.test_case
 import torch.nn.functional as F
@@ -54,6 +59,68 @@ from torch.testing._internal.common_utils import (
 
 def _user_op(x):
     return x + 1
+
+
+def _act(x):
+    return x.relu()
+
+
+_relu = _act
+
+
+def _act(x):
+    return x.sigmoid()
+
+
+_sigmoid = _act
+
+
+_RAW_DESCRIPTOR_TARGET = list.count
+_RAW_DESCRIPTOR_VALUES = [0, 0, 0, 1, 1, 1, 1, 1]
+
+
+def _call_raw_method_descriptor(x):
+    return x + _RAW_DESCRIPTOR_TARGET(_RAW_DESCRIPTOR_VALUES, 1)
+
+
+def _call_raw_classmethod_descriptor(x):
+    return x + len(_RAW_DESCRIPTOR_TARGET(dict, ("a", "b")))
+
+
+def _through_act(x):
+    return _act(x) + 1
+
+
+# Never registered in sys.modules, so no process can unpickle it by reference.
+_unregistered = types.ModuleType("_unregistered")
+_unregistered.SCALE = 1
+
+
+_ALIAS = typing.List  # noqa: UP006
+
+
+def _through_alias(x):
+    return x + 1 if _ALIAS is typing.List else x - 1  # noqa: UP006
+
+
+def _without_module_globals(fn):
+    """A copy of fn whose globals no importable module owns, so a guard on it
+    cannot be rebuilt by value in another process and the default filter drops
+    it."""
+    return types.FunctionType(fn.__code__, dict(fn.__globals__), fn.__name__)
+
+
+def _unportable_op(x):
+    return x + 1
+
+
+_unportable_op = _without_module_globals(_unportable_op)
+
+
+class _Doubling(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        return x * 2
 
 
 def _stack(*filenames):
@@ -157,7 +224,7 @@ _NOT_LIBRARY_MODULES = {
     # With no install root known, only _INSTALL_DIR_NAMES catches this one.
     "under_an_install_dir": ("graphlib", {"__file__": os.path.join(_STDLIB_ROOT, "site-packages", "graphlib", "__init__.py")}, ()),
     # No site-packages component: only the _install_roots exclusion catches this one.
-    "under_a_nested_install_root": ("graphlib", {"__file__": os.path.join(_STDLIB_ROOT, "vendored", "graphlib", "__init__.py")}, (precompile_package._norm(os.path.join(_STDLIB_ROOT, "vendored")),)),
+    "under_a_nested_install_root": ("graphlib", {"__file__": os.path.join(_STDLIB_ROOT, "vendored", "graphlib", "__init__.py")}, (library_modules._norm(os.path.join(_STDLIB_ROOT, "vendored")),)),
     "no_file_no_spec": ("graphlib", {}, None),
     # Evidence in neither direction, and a top-level name needs some. The test
     # judges this row from _STDLIB_ROOT, where the real graphlib.py sits, so an
@@ -215,6 +282,34 @@ _RISKY_DROP_CASES = {
 
 
 class TestPrecompilePackage(torch._inductor.test_case.TestCase):
+    @parametrize("caching_precompile", (False, True))
+    @parametrize("descriptor_kind", ("method", "classmethod"))
+    def test_raw_descriptor_guard_survives_serialization(
+        self, caching_precompile, descriptor_kind
+    ):
+        if descriptor_kind == "method":
+            initial = list.count
+            replacement = list.index
+            fn = _call_raw_method_descriptor
+        else:
+            initial = dict.__dict__["fromkeys"]
+            replacement = int.__dict__["from_bytes"]
+            fn = _call_raw_classmethod_descriptor
+
+        module = sys.modules[__name__]
+        x = torch.tensor(0)
+        with mock.patch.object(module, "_RAW_DESCRIPTOR_TARGET", initial):
+            with torch._dynamo.config.patch(caching_precompile=caching_precompile):
+                compiled = _aot_compile(fn, x)
+                _, kept = _kept_types(compiled)
+                self.assertIn("BUILTIN_MATCH", kept)
+                data = AOTCompiledFunction.serialize(compiled).serialized_data
+            loaded = AOTCompiledFunction.deserialize(data, guard_globals=globals())
+            self.assertTrue(loaded.guard_check(x))
+            self.assertEqual(loaded(x), fn(x))
+            with mock.patch.object(module, "_RAW_DESCRIPTOR_TARGET", replacement):
+                self.assertFalse(loaded.guard_check(x))
+
     def test_default_guard_filter_drops_the_unserializable_types(self):
         filter_fn = precompile_package.default_guard_filter_fn
         unsupported = CheckFunctionManager.UNSUPPORTED_SERIALIZATION_GUARD_TYPES
@@ -276,9 +371,33 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         keep = precompile_package.default_guard_filter_fn(entries)
         self.assertEqual(list(zip(rows, keep)), [(row, True) for row in rows])
 
+    def test_default_guard_filter_keeps_a_class_bound_builtin(self):
+        class LocalFn(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x):
+                return x
+
+        rows = [
+            ("ID_MATCH", _Doubling.apply, True),
+            ("CLOSURE_MATCH", _Doubling.apply, True),
+            ("ID_MATCH", LocalFn.apply, False),
+            ("CLOSURE_MATCH", LocalFn.apply, False),
+        ]
+        entries = [_entry(GlobalSource("apply"), v, t) for t, v, _ in rows]
+        keep = precompile_package.default_guard_filter_fn(entries)
+        self.assertEqual(list(keep), [k for _, _, k in rows])
+
+    def test_default_guard_filter_keeps_a_typing_alias(self):
+        # typing.List pickles as the global typing.List; typing.List[int] is
+        # not a global of typing, so it is dropped before any reduction.
+        rows = [(typing.List, True), (typing.List[int], False)]  # noqa: UP006
+        entries = [_entry(GlobalSource("_ALIAS"), v, "ID_MATCH") for v, _ in rows]
+        keep = precompile_package.default_guard_filter_fn(entries)
+        self.assertEqual(list(keep), [k for _, k in rows])
+
     def test_default_guard_filter_through_serialize_guards(self):
         def fn(x):
-            return _user_op(x) + len(x.shape)
+            return _unportable_op(x) + len(x.shape)
 
         seen = []
         x = torch.randn(3)
@@ -293,15 +412,17 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         # pickles, so a kept CLOSURE_MATCH would have thrown above.
         len_slot = f"G['{builtins_key}']['len']"
         verdicts = {(e.guard_type, e.name): keep for e, keep in seen}
-        self.assertIs(verdicts.get(("CLOSURE_MATCH", "G['_user_op']")), False)
+        self.assertIs(verdicts.get(("CLOSURE_MATCH", "G['_unportable_op']")), False)
         self.assertIs(verdicts.get(("BUILTIN_MATCH", len_slot)), True)
         self.assertEqual(kept, {t for (t, _), keep in verdicts.items() if keep})
         data = AOTCompiledFunction.serialize(compiled).serialized_data
         loaded = AOTCompiledFunction.deserialize(data)
         self.assertEqual(loaded(x), fn(x))
-        # What the dropped guard would have noticed: with _user_op rebound the
-        # loaded artifact still passes its guards and serves the old graph.
-        with mock.patch.object(sys.modules[__name__], "_user_op", lambda x: x - 1):
+        # What the dropped guard would have noticed: with _unportable_op rebound
+        # the loaded artifact still passes its guards and serves the old graph.
+        with mock.patch.object(
+            sys.modules[__name__], "_unportable_op", lambda x: x - 1
+        ):
             self.assertEqual(fn(x), x)
             self.assertTrue(loaded.guard_check(x))
             self.assertEqual(loaded(x), x + 2)
@@ -313,6 +434,34 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
             with self.assertRaisesRegex(RuntimeError, failed_on_len):
                 loaded(x)
         self.assertTrue(loaded.guard_check(x))
+
+    def test_default_guard_filter_keeps_a_module_function_by_code(self):
+        # A function in a module's globals keeps its CLOSURE_MATCH, which is
+        # serialized as a check of the function's code against the loading
+        # process's module, so the rebinding a dropped guard misses fails it.
+        def fn(x):
+            return _user_op(x) + len(x.shape)
+
+        seen = []
+        x = torch.randn(3)
+        compiled = _aot_compile(fn, x, seen=seen)
+        _, kept = _kept_types(compiled)
+        verdicts = {(e.guard_type, e.name): keep for e, keep in seen}
+        self.assertIs(verdicts.get(("CLOSURE_MATCH", "G['_user_op']")), True)
+        kept_by_filter = {t for (t, _), keep in verdicts.items() if keep}
+        self.assertEqual(
+            kept, kept_by_filter - {"CLOSURE_MATCH"} | {"FUNCTION_CODE_MATCH"}
+        )
+        data = AOTCompiledFunction.serialize(compiled).serialized_data
+        scope = dict(globals())
+        loaded = AOTCompiledFunction.deserialize(data, guard_globals=scope)
+        self.assertEqual(loaded(x), fn(x))
+        with mock.patch.dict(scope, {"_user_op": lambda x: x - 1}):
+            self.assertFalse(loaded.guard_check(x))
+        # An equal but distinct code object stands in for another process's.
+        copy = types.FunctionType(_user_op.__code__.replace(), globals())
+        with mock.patch.dict(scope, {"_user_op": copy}):
+            self.assertTrue(loaded.guard_check(x))
 
     def test_default_guard_filter_keeps_the_pytree_registry_keys_match(self):
         # The DICT_KEYS_MATCH on SUPPORTED_NODES reaches the filter as the
@@ -340,17 +489,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
                 pytree._deregister_pytree_node(cls)
 
         def register(cls):
-            # The Python registry only, as _deregister_pytree_node is, so the
-            # class does not stay in the optree registry register_pytree_node
-            # also writes. The name is only a registry key here, so the <locals>
-            # in it is harmless; it must be unique because nameless registrations
-            # share one slot of SERIALIZED_TYPE_TO_PYTHON_TYPE, so the first
-            # deregistration deletes it and the next raises KeyError after it has
-            # already dropped its class from SUPPORTED_NODES.
-            name = f"{__name__}.{cls.__qualname__}"
-            pytree._private_register_pytree_node(
-                cls, lambda n: ([], None), lambda c, _: cls(), serialized_type_name=name
-            )
+            pytree.register_pytree_node(cls, lambda n: ([], None), lambda c, _: cls())
             self.addCleanup(deregister, cls)
 
         class Node:
@@ -375,14 +514,39 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         state, kept = _kept_types(compiled)
         data = AOTCompiledFunction.serialize(compiled).serialized_data
         control = _aot_compile(fn_tree, x, guard_filter_fn=dropping)
-        control_state, control_kept = _kept_types(control)
-        # The kept keys-match is all that tells the two artifacts' guards apart:
-        # one type name and one guard more, the count because a set of type names
-        # hides a second divergence in a type that keeps another instance.
+        control_state, _ = _kept_types(control)
+        # The kept keys-match is all that tells the two artifacts' guards apart
+        # beyond the identity guards on objects a load resolves by reference
+        # (G['pytree'], two of its classes and torch), which the pre-check's type
+        # tests drop. Counted per type, because a set of type names hides a
+        # second divergence in a type that keeps another instance.
         self.assertIn("DICT_KEYS_MATCH", kept)
-        self.assertEqual(kept ^ control_kept, {"DICT_KEYS_MATCH"})
-        n_control = len(control_state.output_graph.guards)
-        self.assertEqual(len(state.output_graph.guards), n_control + 1)
+        counts = collections.Counter(
+            g.create_fn_name() for g in state.output_graph.guards
+        )
+        control_counts = collections.Counter(
+            g.create_fn_name() for g in control_state.output_graph.guards
+        )
+        # pytree's classes are TreeSpec and typing.Any, which is a class only
+        # from Python 3.11 on; before that it is a _SpecialForm, guarded by an
+        # ID_MATCH that is kept because it pickles as the global typing.Any.
+        any_is_class = isinstance(pytree.Any, type)
+        class_matches, id_matches = (2, 2) if any_is_class else (1, 3)
+        # The code checks are on the traced pytree functions (tree_flatten,
+        # tree_is_leaf, _get_node_type and dict's flatten_fn) and on TreeSpec's
+        # __init__ and __post_init__, which run on the TreeSpec built during
+        # tracing and are resolved through its class's MRO.
+        self.assertEqual(
+            counts - control_counts,
+            {
+                "DICT_KEYS_MATCH": 1,
+                "MODULE_MATCH": 1,
+                "CLASS_MATCH": class_matches,
+                "ID_MATCH": id_matches,
+                "FUNCTION_CODE_MATCH": 6,
+            },
+        )
+        self.assertEqual(control_counts - counts, {})
         control_data = AOTCompiledFunction.serialize(control).serialized_data
         # A node registered before load is baked into either artifact's guards.
         register(Extra)
@@ -487,17 +651,17 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         # its own interpreter or patches rather than what a sibling left, and
         # again at exit, so a patched answer outlives no test.
         for name in ("_stdlib_roots", "_install_roots", "_torch_roots"):
-            roots = getattr(precompile_package, name)
+            roots = getattr(library_modules, name)
             roots.cache_clear()
             self.addCleanup(roots.cache_clear)
 
     def test_roots_locate_the_stdlib_install_and_torch_dirs(self):
         self._clear_root_caches()
-        stdlib = precompile_package._stdlib_roots()
-        install = precompile_package._install_roots()
-        torch_roots = precompile_package._torch_roots()
+        stdlib = library_modules._stdlib_roots()
+        install = library_modules._install_roots()
+        torch_roots = library_modules._torch_roots()
         self.assertTrue(stdlib and install and torch_roots)
-        norm, within = precompile_package._norm, precompile_package._within
+        norm, within = library_modules._norm, library_modules._within
         # The sets nest one way only: purelib sits inside a stdlib root (conda)
         # or platstdlib (venv; platlib on a lib64 build) and must survive the
         # exclusion, while on Windows getsitepackages() names the prefix the
@@ -520,7 +684,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         # CPython absolutizes a __file__ but never resolves symlinks, so a
         # module imported through a linked prefix lies under the real root only
         # after realpath; abspath alone would put it outside every root.
-        norm, within = precompile_package._norm, precompile_package._within
+        norm, within = library_modules._norm, library_modules._within
         with tempfile.TemporaryDirectory() as tmp:
             real, link = os.path.join(tmp, "real"), os.path.join(tmp, "link")
             os.mkdir(real)
@@ -539,7 +703,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         # sys._base_executable as home, so the child's base_prefix, sysconfig's
         # stdlib and sys._stdlib_dir all stay on the farm). realpath of any file
         # lands in the store, which none of those sources name.
-        norm, within = precompile_package._norm, precompile_package._within
+        norm, within = library_modules._norm, library_modules._within
         with tempfile.TemporaryDirectory() as tmp:
             store = os.path.join(tmp, "store", "lib", "python3.12")
             farm = os.path.join(tmp, "profile", "lib", "python3.12")
@@ -560,7 +724,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
                 mock.patch.object(sysconfig, "get_paths", return_value=paths),
             ):
                 self._clear_root_caches()
-                stdlib = precompile_package._stdlib_roots()
+                stdlib = library_modules._stdlib_roots()
             self.assertIn(norm(farm), stdlib)
             self.assertIn(norm(store), stdlib)
             self.assertTrue(within(norm(farm_os), stdlib))
@@ -571,7 +735,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         # itself, a file rather than a directory: a third party bundled into it
         # is waived with the stdlib, which the docstring records, and an isdir
         # gate on the root would silently drop it.
-        norm, within = precompile_package._norm, precompile_package._within
+        norm, within = library_modules._norm, library_modules._within
         with tempfile.TemporaryDirectory() as tmp:
             archive = os.path.join(tmp, "library.zip")
             with zipfile.ZipFile(archive, "w") as zf:
@@ -579,7 +743,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
                 zf.writestr("queue.py", "")
             with mock.patch.object(os, "__file__", os.path.join(archive, "os.py")):
                 self._clear_root_caches()
-                stdlib = precompile_package._stdlib_roots()
+                stdlib = library_modules._stdlib_roots()
             self.assertIn(norm(archive), stdlib)
             self.assertTrue(within(norm(os.path.join(archive, "queue.py")), stdlib))
 
@@ -595,7 +759,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         # config vars whenever sys.prefix moves away from the value it cached
         # (GH-126789), which would import a _sysconfigdata for the patched
         # platform however early this test primed it.
-        stdlib_roots, norm = precompile_package._stdlib_roots, precompile_package._norm
+        stdlib_roots, norm = library_modules._stdlib_roots, library_modules._norm
         sysconfig.get_paths()
         # abspath here and in the fabricated roots below: drive-qualified on
         # Windows, where 3.13's isabs rejects a bare \x and the code drops it.
@@ -624,9 +788,9 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         purelib = os.path.join(venv, "site-packages")
         paths = dict(sysconfig.get_paths())
         paths.update(stdlib=base, platstdlib=venv, purelib=purelib, platlib=purelib)
-        stdlib_roots = precompile_package._stdlib_roots
-        install_roots = precompile_package._install_roots
-        norm, within = precompile_package._norm, precompile_package._within
+        stdlib_roots = library_modules._stdlib_roots
+        install_roots = library_modules._install_roots
+        norm, within = library_modules._norm, library_modules._within
         with (
             mock.patch.object(sysconfig, "get_paths", return_value=paths),
             mock.patch.object(sys, "_stdlib_dir", frozen, create=True),
@@ -675,7 +839,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         sibling = os.path.join(prefix, "lib64", "python3")
         paths = dict(sysconfig.get_paths())
         paths.update(stdlib=stdlib, platstdlib=stdlib, purelib=purelib, platlib=platlib)
-        norm, within = precompile_package._norm, precompile_package._within
+        norm, within = library_modules._norm, library_modules._within
         with (
             mock.patch.object(sysconfig, "get_paths", return_value=paths),
             mock.patch.object(os, "__file__", os.path.join(stdlib, "os.py")),
@@ -684,8 +848,8 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
             mock.patch.object(site, "getsitepackages", return_value=[sibling]),
         ):
             self._clear_root_caches()
-            stdlib_found = precompile_package._stdlib_roots()
-            install = precompile_package._install_roots()
+            stdlib_found = library_modules._stdlib_roots()
+            install = library_modules._install_roots()
         self.assertEqual(stdlib_found, (norm(stdlib),))
         self.assertTrue(within(norm(platlib), stdlib_found))
         self.assertFalse(within(norm(purelib), stdlib_found))
@@ -706,12 +870,12 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         # rather than extended for the same reason it is read through getattr in
         # a try: the old-virtualenv site.py this survives does not define it.
         self._clear_root_caches()
-        above = os.path.dirname(precompile_package._stdlib_roots()[0])
+        above = os.path.dirname(library_modules._stdlib_roots()[0])
         with mock.patch.object(site, "getsitepackages", return_value=[above]):
             self._clear_root_caches()
-            stdlib = precompile_package._stdlib_roots()
-            install = precompile_package._install_roots()
-        norm, within = precompile_package._norm, precompile_package._within
+            stdlib = library_modules._stdlib_roots()
+            install = library_modules._install_roots()
+        norm, within = library_modules._norm, library_modules._within
         self.assertNotIn(norm(above), install)
         # Containment, not equality: no layout sysconfig and site can produce
         # puts an install root ON a stdlib root, so the stronger property holds
@@ -734,7 +898,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         eq = os.path.abspath(os.path.join(os.sep, "eqbuild", "lib", "python3.12"))
         paths = dict(sysconfig.get_paths())
         paths.update(stdlib=eq, platstdlib=eq, purelib=eq, platlib=eq)
-        norm, within = precompile_package._norm, precompile_package._within
+        norm, within = library_modules._norm, library_modules._within
         with (
             mock.patch.object(sysconfig, "get_paths", return_value=paths),
             mock.patch.object(os, "__file__", os.path.join(eq, "os.py")),
@@ -744,8 +908,8 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
             mock.patch.object(site, "getusersitepackages", return_value=None),
         ):
             self._clear_root_caches()
-            stdlib = precompile_package._stdlib_roots()
-            install = precompile_package._install_roots()
+            stdlib = library_modules._stdlib_roots()
+            install = library_modules._install_roots()
         self.assertEqual(stdlib, (norm(eq),))
         self.assertEqual(install, (norm(eq),))
         self.assertTrue(within(norm(os.path.join(eq, "third_party.py")), install))
@@ -755,11 +919,11 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         # both name the farm, whose subdirectories are real while every module
         # in them is a link into the store, so a root resolved as a directory
         # stays on the farm and matches no torch file a consumer resolves.
-        torch_roots, norm = precompile_package._torch_roots, precompile_package._norm
+        torch_roots, norm = library_modules._torch_roots, library_modules._norm
         with tempfile.TemporaryDirectory() as tmp:
             store = os.path.join(tmp, "store", "torch")
             farm = os.path.join(tmp, "farm", "torch")
-            for rel in (("_dynamo", "precompile_package.py"), ("nn", "functional.py")):
+            for rel in (("_dynamo", "_library_modules.py"), ("nn", "functional.py")):
                 os.makedirs(os.path.join(store, rel[0]), exist_ok=True)
                 os.makedirs(os.path.join(farm, rel[0]), exist_ok=True)
                 open(os.path.join(store, *rel), "w").close()
@@ -767,17 +931,17 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
                     os.symlink(os.path.join(store, *rel), os.path.join(farm, *rel))
                 except (OSError, NotImplementedError):
                     self.skipTest("symlinks unavailable")
-            own = os.path.join(farm, "_dynamo", "precompile_package.py")
+            own = os.path.join(farm, "_dynamo", "_library_modules.py")
             stub = types.SimpleNamespace(__path__=[farm])
             with (
-                mock.patch.object(precompile_package, "__file__", own),
+                mock.patch.object(library_modules, "__file__", own),
                 mock.patch.dict(sys.modules, {"torch": stub}),
             ):
                 self._clear_root_caches()
                 roots = torch_roots()
             self.assertEqual(roots, tuple(sorted((norm(farm), norm(store)))))
             functional = norm(os.path.join(farm, "nn", "functional.py"))
-            self.assertTrue(precompile_package._within(functional, roots))
+            self.assertTrue(library_modules._within(functional, roots))
 
     def test_torch_roots_drop_a_link_that_flattens_this_files_depth(self):
         # The resolved spelling is two levels up from where this file resolves,
@@ -786,15 +950,15 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         # grandparent, which holds unrelated code, a torch root and waive every
         # dropped guard over that code; the spelling is skipped instead, so the
         # patched file lies under no torch root and its guards are kept.
-        torch_roots, norm = precompile_package._torch_roots, precompile_package._norm
+        torch_roots, norm = library_modules._torch_roots, library_modules._norm
         with tempfile.TemporaryDirectory() as tmp:
             base = os.path.join(tmp, "exp")
             farm = os.path.join(base, "site-packages", "torch")
             for sub in ((farm, "_dynamo"), (base, "patchdir"), (base, "my_project")):
                 os.makedirs(os.path.join(*sub))
-            target = os.path.join(base, "patchdir", "precompile_package.py")
+            target = os.path.join(base, "patchdir", "_library_modules.py")
             open(target, "w").close()
-            own = os.path.join(farm, "_dynamo", "precompile_package.py")
+            own = os.path.join(farm, "_dynamo", "_library_modules.py")
             try:
                 os.symlink(target, own)
             except (OSError, NotImplementedError):
@@ -803,14 +967,14 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
             open(mymod, "w").close()
             stub = types.SimpleNamespace(__path__=[farm])
             with (
-                mock.patch.object(precompile_package, "__file__", own),
+                mock.patch.object(library_modules, "__file__", own),
                 mock.patch.dict(sys.modules, {"torch": stub}),
             ):
                 self._clear_root_caches()
                 roots = torch_roots()
             self.assertEqual(roots, (norm(farm),))
-            self.assertFalse(precompile_package._within(norm(mymod), roots))
-            self.assertFalse(precompile_package._within(norm(own), roots))
+            self.assertFalse(library_modules._within(norm(mymod), roots))
+            self.assertFalse(library_modules._within(norm(own), roots))
 
     def test_roots_drop_a_relative_interpreter_path(self):
         # A venv whose pyvenv.cfg home is relative, or a relative PYTHONHOME,
@@ -836,9 +1000,9 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
             mock.patch.object(site, "getusersitepackages", return_value=user_site),
         ):
             self._clear_root_caches()
-            stdlib = precompile_package._stdlib_roots()
-            install = precompile_package._install_roots()
-        norm = precompile_package._norm
+            stdlib = library_modules._stdlib_roots()
+            install = library_modules._install_roots()
+        norm = library_modules._norm
         self.assertEqual(stdlib, (os.path.dirname(norm(os.__file__)),))
         self.assertEqual(install, ())
 
@@ -853,8 +1017,8 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
             mock.patch.object(site, "getusersitepackages", return_value=user_site),
         ):
             self._clear_root_caches()
-            install = precompile_package._install_roots()
-        norm = precompile_package._norm
+            install = library_modules._install_roots()
+        norm = library_modules._norm
         self.assertIn(norm(sysconfig.get_paths()["purelib"]), install)
         self.assertIn(norm(user_site), install)
 
@@ -868,13 +1032,13 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
             mock.patch.object(site, "getusersitepackages", return_value=None),
         ):
             self._clear_root_caches()
-            install = precompile_package._install_roots()
-        norm = precompile_package._norm
+            install = library_modules._install_roots()
+        norm = library_modules._norm
         self.assertIn(norm(extra), install)
         self.assertIn(norm(sysconfig.get_paths()["purelib"]), install)
 
     def test_torch_roots_trust_torch_path_only_when_this_file_is_in_it(self):
-        torch_roots, norm = precompile_package._torch_roots, precompile_package._norm
+        torch_roots, norm = library_modules._torch_roots, library_modules._norm
         own = norm(os.path.dirname(torch.__file__))
         # abspath: drive-qualified on Windows, where 3.13's isabs rejects \x
         bogus = os.path.abspath(os.path.join(os.sep, "elsewhere", "torch"))
@@ -883,7 +1047,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         # __path__ names and two levels up from where this file resolves. They
         # are one directory on a plain checkout and two in a per-file symlink
         # farm (a Buck link-tree), so the expectation carries both.
-        resolved = norm(precompile_package.__file__)
+        resolved = norm(library_modules.__file__)
         anchored = {own, os.path.dirname(os.path.dirname(resolved))}
         self._clear_root_caches()
         with mock.patch.dict(sys.modules, {"torch": stub}):
@@ -900,13 +1064,13 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
             stub.__path__ = None
             torch_roots.cache_clear()
             self.assertEqual(set(torch_roots()), anchored)
-        with mock.patch.object(precompile_package, "__file__", None):
+        with mock.patch.object(library_modules, "__file__", None):
             torch_roots.cache_clear()
             self.assertEqual(torch_roots(), ())  # frozen: no directory to anchor to
 
     def test_classify_file_places_a_path_by_the_roots_it_lies_under(self):
-        classify, norm = precompile_package._classify_file, precompile_package._norm
-        patch_module = functools.partial(mock.patch.object, precompile_package)
+        classify, norm = library_modules._classify_file, library_modules._norm
+        patch_module = functools.partial(mock.patch.object, library_modules)
         paths = sysconfig.get_paths()
         stdlib_root = paths["stdlib"]
         stdlib_graphlib = os.path.join(stdlib_root, "graphlib.py")
@@ -928,8 +1092,8 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         # judged already by the torch-arm row, so the cache is cleared first.
         platlib_torch = os.path.join(paths["platlib"], "torch")
         installed_torch = norm(os.path.join(platlib_torch, "__init__.py"))
-        install_roots = precompile_package._install_roots()
-        self.assertTrue(precompile_package._within(installed_torch, install_roots))
+        install_roots = library_modules._install_roots()
+        self.assertTrue(library_modules._within(installed_torch, install_roots))
         classify.cache_clear()
         with patch_module("_torch_roots", return_value=(norm(platlib_torch),)):
             self.assertIs(classify(installed_torch, False), True)
@@ -1035,13 +1199,13 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
                 self.assertIs(classify(unresolved, True), True)
 
     def test_located_reads_the_file_from_the_module_dict(self):
-        located, machinery = precompile_package._located, importlib.machinery
+        located, machinery = library_modules._located, importlib.machinery
         builtin, frozen = machinery.BuiltinImporter, machinery.FrozenImporter
         stdlib_root = sysconfig.get_paths()["stdlib"]
         installed = os.path.join(stdlib_root, "site-packages", "graphlib.py")
         self._clear_root_caches()
-        self.addCleanup(precompile_package._classify_file.cache_clear)
-        precompile_package._classify_file.cache_clear()
+        self.addCleanup(library_modules._classify_file.cache_clear)
+        library_modules._classify_file.cache_clear()
         graphlib = types.ModuleType("graphlib")
         graphlib.__file__ = installed
         self.assertIs(located(graphlib, "graphlib", True), False)
@@ -1134,7 +1298,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         frozen_zip.__loader__ = frozen
         with mock.patch.object(sys, "frozen", True, create=True):
             self.assertIs(located(frozen_zip, "zipimport", True), True)
-        precompile_package._classify_file.cache_clear()
+        library_modules._classify_file.cache_clear()
         # Built in or frozen, the table is keyed on the full dotted name, and
         # looked up under the caller's name, not the module's __name__ (the
         # sys.modules entry for os.path is posixpath).
@@ -1182,7 +1346,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         module = types.ModuleType(name)
         module.__dict__.update(attrs)
         if install_roots is None:
-            install_roots = precompile_package._install_roots()
+            install_roots = library_modules._install_roots()
         if shape == "relative_file":
             self.addCleanup(os.chdir, os.getcwd())
             os.chdir(_STDLIB_ROOT)
@@ -1190,27 +1354,27 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         # row, so a verdict another test left for a row's file would be read back
         # under the wrong roots; the torch roots must be read off the real torch
         # before a row replaces sys.modules['torch'].
-        self.addCleanup(precompile_package._classify_file.cache_clear)
-        precompile_package._classify_file.cache_clear()
-        precompile_package._torch_roots()
+        self.addCleanup(library_modules._classify_file.cache_clear)
+        library_modules._classify_file.cache_clear()
+        library_modules._torch_roots()
         with (
             mock.patch.dict(sys.modules, {name: module}),
             mock.patch.object(
-                precompile_package, "_install_roots", return_value=install_roots
+                library_modules, "_install_roots", return_value=install_roots
             ),
         ):
-            self.assertFalse(precompile_package._is_library_module(name))
+            self.assertFalse(library_modules._is_library_module(name))
 
     @parametrize("name", _LIBRARY_NAMES)
     def test_library_module_keeps_the_waiver_for_the_real_library(self, name):
-        precompile_package._classify_file.cache_clear()
+        library_modules._classify_file.cache_clear()
         self.assertTrue(
-            precompile_package._is_library_module(name), f"{name} lost its waiver"
+            library_modules._is_library_module(name), f"{name} lost its waiver"
         )
 
     def test_library_module_needs_location_evidence_only_at_the_top(self):
-        is_library = precompile_package._is_library_module
-        self.addCleanup(precompile_package._classify_file.cache_clear)
+        is_library = library_modules._is_library_module
+        self.addCleanup(library_modules._classify_file.cache_clear)
         with mock.patch.dict(sys.modules):
             sys.modules.pop("graphlib", None)
             self.assertFalse(is_library("graphlib"))  # a stdlib name, not imported
@@ -1230,10 +1394,10 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         name, attrs, _ = _NOT_LIBRARY_MODULES["under_a_nested_install_root"]
         vendored = types.ModuleType(name)
         vendored.__dict__.update(attrs)
-        precompile_package._classify_file.cache_clear()
+        library_modules._classify_file.cache_clear()
         with (
             mock.patch.dict(sys.modules, {name: vendored}),
-            mock.patch.object(precompile_package, "_install_roots", return_value=()),
+            mock.patch.object(library_modules, "_install_roots", return_value=()),
         ):
             self.assertTrue(is_library(name))
         # On 3.11+ a frozen stdlib module also carries an absolute __file__, so
@@ -1248,11 +1412,11 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         # A frozen torch leaves _torch_roots nothing to anchor to, and then a
         # torch name is waived on its name alone, imported or not: the one
         # waiver with no location evidence behind it, recorded here as chosen.
-        with mock.patch.object(precompile_package, "_torch_roots", return_value=()):
+        with mock.patch.object(library_modules, "_torch_roots", return_value=()):
             self.assertTrue(is_library("torch.never_imported"))
 
     def test_reads_a_builtin_keys_on_where_the_read_comes_from(self):
-        reads_a_builtin = precompile_package._reads_a_builtin
+        reads_a_builtin = risky_drops._reads_a_builtin
         self.assertTrue(reads_a_builtin(DictGetItemSource(_BUILTINS_DICT, "len"), len))
         # A builtin parked in a slot, a user table keyed by a builtin's name and
         # user code injected into builtins are all reads from a slot; the lint
@@ -1338,11 +1502,10 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
             and value.__name__ == name
             and not reads_a_builtin(DictGetItemSource(_BUILTINS_DICT, name), value)
         ]
-        heap_types = ["ExceptionGroup"] if sys.version_info >= (3, 11) else []
-        self.assertEqual(refused, heap_types)
+        self.assertEqual(refused, ["ExceptionGroup"])
 
     def test_dynamo_synthesized_covers_only_the_resume_function_list(self):
-        synthesized = precompile_package._is_dynamo_synthesized
+        synthesized = risky_drops._is_dynamo_synthesized
         resume_fns = LocalSource("__nested_resume_fns")
         entry = GetItemSource(resume_fns, 0)
         self.assertTrue(synthesized(resume_fns))
@@ -1368,7 +1531,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         self.assertFalse(synthesized(LocalSource("x")))
 
     def test_alias_module_and_owning_module(self):
-        alias_module = precompile_package._dynamo_alias_module
+        alias_module = risky_drops._dynamo_alias_module
         self.assertIs(alias_module("__import_torch_dot_nn_dot_functional"), F)
         # A user global is no alias even when its tail past the prefix length
         # names a module; an unknown tail and a torch_package module, which
@@ -1384,14 +1547,14 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         self.assertEqual(alias, "__import_mypkg_dot_sub_dot_mod")
         with mock.patch.dict(sys.modules, {"mypkg.sub.mod": collided}):
             self.assertIs(alias_module(alias), collided)
-        owning_module = precompile_package._owning_module
+        owning_module = library_modules._owning_module
         self.assertEqual(owning_module(F), "torch.nn.functional")
         self.assertEqual(owning_module(F.gelu), "torch._C._nn")
         self.assertIsNone(owning_module(3))
         self.assertIsNone(owning_module(types.SimpleNamespace(__module__=3)))
 
     def test_defined_where_read_needs_the_name_and_the_file(self):
-        defined_where_read = precompile_package._defined_where_read
+        defined_where_read = risky_drops._defined_where_read
         self.assertTrue(defined_where_read(_user_op, "_user_op", _HERE))
         # Paths are compared normalized, so another spelling of the file matches.
         unnormalized = os.path.join(
@@ -1435,7 +1598,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         self.assertTrue(defined_where_read(forked["_user_op"], "_user_op", _HERE))
 
     def test_defined_where_read_takes_the_file_off_the_code_object(self):
-        defined_where_read = precompile_package._defined_where_read
+        defined_where_read = risky_drops._defined_where_read
         # functools.wraps copies __module__ along with __name__ and __qualname__,
         # so a wrapper minted in another file claims this one; its code object
         # does not. A C-implemented wrapper has no code object and is not
@@ -1483,7 +1646,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         self.assertFalse(defined_where_read(fake, "_user_op", _HERE))
 
     def test_defined_where_read_refuses_a_pseudo_filename(self):
-        defined_where_read = precompile_package._defined_where_read
+        defined_where_read = risky_drops._defined_where_read
 
         # A co_filename is not always a path: an exec-generated frame records
         # <string>, and so does a def exec'd under it, so realpath would resolve
@@ -1512,7 +1675,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         self.assertFalse(defined_where_read(nul_op, "_user_op", _HERE))
 
     def test_defined_where_read_judges_a_class_by_its_own_methods(self):
-        defined_where_read = precompile_package._defined_where_read
+        defined_where_read = risky_drops._defined_where_read
         # A class has no code object; its methods tell. A class statement
         # compiled its defs in this file under its own qualname prefix, and a
         # class with no such def fails closed.
@@ -1593,7 +1756,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         self.assertFalse(defined_where_read(Model.ns, "precompile_package_test", _HERE))
 
     def test_defined_where_read_refuses_a_class_minted_for_the_file(self):
-        defined_where_read = precompile_package._defined_where_read
+        defined_where_read = risky_drops._defined_where_read
         # namedtuple and type() (make_dataclass from 3.12) stamp __module__
         # from the calling frame under a BARE __qualname__, so a class a
         # library mints for this file claims it exactly like a class statement
@@ -1649,7 +1812,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         self.assertFalse(defined_where_read(imported["Point"], "Point", _HERE))
 
     def test_defined_where_read_skips_the_compiler_annotate_function(self):
-        defined_where_read = precompile_package._defined_where_read
+        defined_where_read = risky_drops._defined_where_read
 
         # On 3.14 the compiler stores the PEP 649 annotate function of an
         # annotated class body in its __dict__, compiled in this file, under
@@ -1677,8 +1840,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         # stores the function under its own name, is pinned last.
         def minted(key, qualname):
             code = _user_op.__code__.replace(co_name=qualname.rpartition(".")[2])
-            if sys.version_info >= (3, 11):
-                code = code.replace(co_qualname=qualname)
+            code = code.replace(co_qualname=qualname)
             fn = types.FunctionType(code, globals(), "__annotate__")
             fn.__qualname__ = qualname
             return type("Cfg", (), {key: fn})
@@ -1714,7 +1876,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
             fn, backend="eager", options={"guard_filter_fn": record}
         )
         compiled(torch.ones(2))
-        reads_a_builtin = precompile_package._reads_a_builtin
+        reads_a_builtin = risky_drops._reads_a_builtin
         self.assertTrue(
             any(reads_a_builtin(e.orig_guard.originating_source, e.value) for e in seen)
         )
@@ -1725,9 +1887,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         }
         alias = "__import_torch_dot_nn_dot_modules_dot_linear"
         self.assertIn(alias, aliases)
-        self.assertIs(
-            precompile_package._dynamo_alias_module(alias), torch.nn.modules.linear
-        )
+        self.assertIs(risky_drops._dynamo_alias_module(alias), torch.nn.modules.linear)
 
         class Act:
             def __call__(self, v):
@@ -1750,7 +1910,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
             outer, backend="eager", options={"guard_filter_fn": record}
         )
         compiled(torch.ones(2), Act())
-        synthesized = precompile_package._is_dynamo_synthesized
+        synthesized = risky_drops._is_dynamo_synthesized
         verdicts: dict[str, dict[str, bool]] = collections.defaultdict(dict)
         for e in seen:
             r = root(e)
@@ -1792,7 +1952,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
             _entry(AttrSource(GlobalSource("__import_torch_dot__dynamo_dot_config"), "verbose"), False),  # from torch._dynamo.config import verbose, inlined: recovered from the alias, still a config module
         ]  # fmt: skip
         with mock.patch.dict(sys.modules, {"mypkg.layers": layers}):
-            namespaces = precompile_package._module_namespaces(entries)
+            namespaces = risky_drops._module_namespaces(entries)
         self.assertEqual(
             set(namespaces),
             {
@@ -1820,8 +1980,8 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
             (GlobalSource("config"), torch._dynamo.config),
         ]
         entries = [_entry(s, m) for s, m in modules] + [entry]
-        namespaces = precompile_package._module_namespaces(entries)
-        self.assertEqual(precompile_package._is_risky_drop(entry, namespaces), risky)
+        namespaces = risky_drops._module_namespaces(entries)
+        self.assertEqual(risky_drops._is_risky_drop(entry, namespaces), risky)
 
     def test_risky_drop_sees_the_slot_behind_a_nested_resume(self):
         # With nested_graph_breaks the callee's locals reach the caller's resume
@@ -1861,8 +2021,8 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
                     fn, backend="eager", options={"guard_filter_fn": record}
                 )
                 compiled(torch.ones(2))
-            namespaces = precompile_package._module_namespaces(seen)
-            is_risky = precompile_package._is_risky_drop
+            namespaces = risky_drops._module_namespaces(seen)
+            is_risky = risky_drops._is_risky_drop
             verdicts = {
                 e.orig_guard.originating_source.name: is_risky(e, namespaces)
                 for e in seen
@@ -1879,14 +2039,14 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         # what makes the never-drop claim enforceable:
         # a guard type added to GuardBuilder fails here until someone triages
         # it into exactly one of the four sets.
-        from torch._dynamo.guards import GuardBuilder
-        from torch._dynamo.precompile_package import (
+        from torch._dynamo._guard_facts import (
             _IDENTITY_GUARD_TYPES,
             _INVARIANT_DROPPABLE_GUARD_TYPES,
             _NOOP_GUARD_TYPES,
             _SHAPE_BEARING_GUARD_TYPES,
             _UNMODELLED_GUARD_TYPES,
         )
+        from torch._dynamo.guards import GuardBuilder
 
         # dir() rather than vars(): a guard method added on GuardBuilderBase or
         # a future mixin is a GuardBuilder guard type too.
@@ -1906,7 +2066,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
             sorted(guard_types - classified),
             [],
             "unclassified GuardBuilder guard type(s): add each to exactly one "
-            "policy set in torch/_dynamo/precompile_package.py (KEPT until then)",
+            "policy set in torch/_dynamo/_guard_facts.py (KEPT until then)",
         )
         self.assertEqual(
             sorted(classified - guard_types),
@@ -1923,7 +2083,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         # EMPTY_NN_MODULE_HOOKS_DICT emits nothing under the default config and
         # a SEQUENCE_LENGTH on the hook dicts otherwise, so whether a report may
         # treat it as a marker depends on the config the frame compiled under.
-        from torch._dynamo.precompile_package import _is_noop_guard_type
+        from torch._dynamo._guard_facts import _is_noop_guard_type
 
         self.assertTrue(_is_noop_guard_type("GRAD_MODE"))
         self.assertFalse(_is_noop_guard_type("TENSOR_MATCH"))
@@ -1936,7 +2096,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         # Both directions matter: anything run-varying that survives makes the
         # committed report churn, and anything meaningful that is erased makes
         # two variants guarding different values render one fact.
-        from torch._dynamo.precompile_package import _normalize
+        from torch._dynamo._guard_facts import _normalize
 
         cases = {
             "___check_obj_id(G['fn'], 140311678493200), type=<class 'function'>": "___check_obj_id(G['fn'], <id>), type=<class 'function'>",
@@ -1961,7 +2121,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         # both the same digest, _object_identity names them identically, and the
         # guard that split the two compilations is reported as an invariant of
         # each.
-        from torch._dynamo.precompile_package import _code_fingerprint, _stable_consts
+        from torch._dynamo._guard_facts import _code_fingerprint, _stable_consts
 
         pairs = {
             "tuple const": (lambda x: x * (1, 2), lambda x: x * (1, 3)),
@@ -1998,11 +2158,11 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         # has to agree in a fresh interpreter; within one process any two calls
         # trivially agree, which is why the positive case above cannot catch a
         # regression that puts an address back (repr of an arbitrary const).
-        from torch._dynamo.precompile_package import _code_fingerprint
+        from torch._dynamo._guard_facts import _code_fingerprint
 
         src = "lambda x: (x * 2, 'a', (lambda y: y + 1), x in {1, 2})"
         probe = (
-            "from torch._dynamo.precompile_package import _code_fingerprint;"
+            "from torch._dynamo._guard_facts import _code_fingerprint;"
             f"print(_code_fingerprint(compile({src!r}, '<p>', 'eval')))"
         )
         out = subprocess.run(
@@ -2013,7 +2173,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         )
 
     def test_object_identity_puts_the_digest_before_the_truncation_point(self):
-        from torch._dynamo.precompile_package import _code_fingerprint, _object_identity
+        from torch._dynamo._guard_facts import _code_fingerprint, _object_identity
 
         self.assertEqual(
             _object_identity(torch.nn.functional), "is module torch.nn.functional"
@@ -2036,7 +2196,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
     def test_value_fingerprint_dispatches_on_the_guard_type(self):
         from torch.compiler._precompile_types import GuardFact
 
-        fingerprint = precompile_package._value_fingerprint
+        fingerprint = guard_facts._value_fingerprint
         src = LocalSource("x")
         x = torch.zeros(2, 3)
         with torch.inference_mode():
@@ -2053,7 +2213,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         self.assertEqual(fingerprint(_entry(LocalSource("n"), 1, "TYPE_MATCH")), "")
         self.assertEqual(
             fingerprint(_entry(_OWN, _user_op, "ID_MATCH")),
-            precompile_package._object_identity(_user_op),
+            guard_facts._object_identity(_user_op),
         )
         grad_mode = _entry(src, None, "GRAD_MODE", has_value=False)
         with torch.no_grad():
@@ -2079,11 +2239,13 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
             )
             for v in rendered
         ]
-        ordered = sorted(facts, key=precompile_package._fact_order)
+        ordered = sorted(facts, key=guard_facts._fact_order)
         self.assertEqual([f.value for f in ordered], sorted(rendered))
 
     def test_saved_hooks_fingerprint_mirrors_what_the_guard_stores(self):
-        fingerprint = precompile_package._saved_hooks_fingerprint
+        from torch._dynamo.guards import _saved_tensors_hooks_fingerprint
+
+        fingerprint = guard_facts._saved_hooks_fingerprint
         self.assertEqual(fingerprint(), "hooks=None")
         # The guard stores None for hooks it cannot inline, so plain-Python
         # hooks are one value to it and must be one value here.
@@ -2097,13 +2259,14 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         unpack = torch.fx.symbolic_trace(identity)
         with torch.autograd.graph.saved_tensors_hooks(pack, unpack):
             rendered = fingerprint()
-        # Named by rendered graph, never by address: two GraphModules with one
-        # code read the same here although the guard compares their ids.
-        digest = precompile_package._hash_text(pack.code)
+        digest = _saved_tensors_hooks_fingerprint((pack, unpack))[0][:12]
         self.assertEqual(rendered, f"hooks=({digest}, {digest})")
+        next(iter(pack.graph.nodes)).meta["user_cache_hash"] = "v2"
+        with torch.autograd.graph.saved_tensors_hooks(pack, unpack):
+            self.assertNotEqual(fingerprint(), rendered)
 
     def test_wont_generalize_cancels_pins_only_within_a_frame(self):
-        from torch._dynamo.precompile_package import (
+        from torch._dynamo._guard_facts import (
             _pins_a_value,
             _SHAPE_BEARING_GUARD_TYPES,
             _VALUE_EQUALITY_GUARD_TYPES,
@@ -2190,7 +2353,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         self.assertEqual(_wont_generalize({("TENSOR_MATCH", "x")}, guard_sets), ())
 
     def test_varying_guard_slots_are_the_differing_and_present_in_some_ones(self):
-        from torch._dynamo.precompile_package import _varying_guard_slots
+        from torch._dynamo._guard_facts import _varying_guard_slots
         from torch.compiler._precompile_types import GuardFact
 
         def fact(guard_type, source, code=(), value="", enforced=True):
@@ -2246,6 +2409,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         )
 
     def test_summarize_reads_the_frame_lists_off_the_entry(self):
+        from torch._dynamo._capture_summary import _summarize
         from torch._dynamo.package import (
             _DynamoCacheEntry,
             _DynamoCodeCacheEntry,
@@ -2253,7 +2417,6 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
             SerializedCode,
             SourceInfo,
         )
-        from torch._dynamo.precompile_package import _summarize
         from torch.compiler._precompile_types import GuardFact
 
         def entry(
@@ -2353,9 +2516,190 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         self.assertEqual(summary.wont_generalize, ("mode",))
         self.assertEqual(summary.capture_errors, ("boom",))
 
+    def test_precompile_session_captures_variants_and_summarizes(self):
+        def step(model, x):
+            y = model(x)
+            torch._dynamo.graph_break()
+            return y.sum(dim=0) + y.shape[0] * _unregistered.SCALE
+
+        model = torch.nn.Linear(4, 4)
+        x2, x3 = torch.ones(2, 4), torch.ones(3, 4)
+        session = precompile_package.precompile_capture(step, backend="eager")
+        with session as call:
+            self.assertEqual(call(model, x2), step(model, x2))
+            self.assertEqual(call(model, x3), step(model, x3))
+            summary = session.summary()
+        # The entry and its continuation, recompiled for the second shape; the
+        # default filter's drops (the unregistered module's MODULE_MATCH) are
+        # reported, and the MODULE_MATCH on torch, which a load resolves by
+        # reference, is kept.
+        self.assertTrue(summary.complete, str(summary))
+        self.assertEqual((summary.frames, summary.resume_functions), (2, 1))
+        self.assertGreaterEqual(summary.guarded_codes, 3)
+        self.assertIn(("MODULE_MATCH", "G['_unregistered']"), summary.dropped_guards)
+        self.assertIn(("MODULE_MATCH", "G['torch']"), summary.kept_guards)
+        self.assertIn(
+            ("CLOSURE_MATCH", "G['torch']._dynamo.graph_break"), summary.kept_guards
+        )
+        self.assertTrue(summary.kept_guards)
+        self.assertEqual(summary.risky_dropped_guards, ())
+        with self.assertRaisesRegex(PackageError, "not active"):
+            call(model, x2)
+        with self.assertRaisesRegex(PackageError, "cannot be re-entered"):
+            with session:
+                pass
+        # A call that raised is a capture error, and the summary is not complete.
+        failed = precompile_package.precompile_capture(step, backend="eager")
+        with failed as call:
+            with self.assertRaises(RuntimeError):
+                call(model, torch.ones(2, 5))
+        self.assertFalse(failed.summary().complete)
+        self.assertEqual(len(failed.summary().capture_errors), 1)
+        # A second session on the same function compiles into its own cache
+        # region rather than serving the first one's entries.
+        second = precompile_package.precompile_capture(step, backend="eager")
+        with second as call:
+            call(model, x2)
+        self.assertGreaterEqual(second.summary().guarded_codes, 2)
+        # A custom filter's drop the default filter would have kept is risky:
+        # nothing here can say what the caller gave up.
+        custom = precompile_package.precompile_capture(
+            step,
+            backend="eager",
+            guard_filter_fn=lambda es: [e.guard_type != "TENSOR_MATCH" for e in es],
+        )
+        with custom as call:
+            call(model, x2)
+        self.assertIn(("TENSOR_MATCH", "x"), custom.summary().risky_dropped_guards)
+        with self.assertRaisesRegex(PackageError, "partial"):
+            precompile_package.precompile_capture(functools.partial(step, model))
+        with self.assertRaisesRegex(PackageError, "CALLS the model"):
+            precompile_package.precompile_capture(model)
+        with self.assertRaisesRegex(PackageError, "bound method"):
+            precompile_package.precompile_capture(model.forward)
+
+    def test_a_dropped_guard_that_tells_variants_apart_is_risky(self):
+        # The default filter drops the CLOSURE_MATCH on _act when the def bound
+        # there has no module globals. The static shapes recompile either way; a
+        # dropped slot that held a different def in each variant cannot pick
+        # between them at serve time.
+        def capture(acts):
+            session = precompile_package.precompile_capture(
+                _through_act, backend="eager", dynamic=False
+            )
+            with session as call:
+                for n, act in enumerate(acts):
+                    with mock.patch.object(sys.modules[__name__], "_act", act):
+                        call(torch.ones(2 + n))
+            return session.summary()
+
+        slot = ("CLOSURE_MATCH", "G['_act']")
+        relu, sigmoid = (
+            _without_module_globals(_relu),
+            _without_module_globals(_sigmoid),
+        )
+        same = capture([relu, relu])
+        self.assertIn(slot, same.dropped_guards)
+        self.assertGreaterEqual(same.guarded_codes, 2)
+        self.assertNotIn(slot, same.risky_dropped_guards)
+        self.assertIn(slot, capture([relu, sigmoid]).risky_dropped_guards)
+        # Defs in a module's globals are told apart by code at serve time.
+        kept = capture([_relu, _sigmoid])
+        self.assertNotIn(slot, kept.dropped_guards)
+        self.assertIn(slot, kept.kept_guards)
+
+    def test_an_identity_guard_on_a_typing_alias_is_kept(self):
+        # typing.List pickles as the global typing.List, so its ID_MATCH is
+        # serialized rather than dropped as a risky drop that trips the gate.
+        session = precompile_package.precompile_capture(_through_alias, backend="eager")
+        with session as call:
+            self.assertEqual(call(torch.ones(2)), torch.full((2,), 2.0))
+        summary = session.summary()
+        slot = ("ID_MATCH", "G['_ALIAS']")
+        self.assertIn(slot, summary.kept_guards)
+        self.assertNotIn(slot, summary.dropped_guards)
+        self.assertEqual(summary.risky_dropped_guards, ())
+        session.snapshot_artifact()
+
+    @parametrize("backend", ["eager", "inductor"])
+    def test_precompile_session_renders_behind_the_gates(self, backend):
+        # Under inductor every backend graph is a bundled entry the session takes
+        # out of PrecompileContext, so the second render still finds the
+        # variants the first one collected.
+        from torch._precompile import _parse_artifact_metadata
+
+        def step(model, x):
+            y = model(x)
+            torch._dynamo.graph_break()
+            return y.sum(dim=0) + y.shape[0] * _unregistered.SCALE
+
+        model = torch.nn.Linear(4, 4)
+        session = precompile_package.precompile_capture(step, backend=backend)
+        with session as call:
+            call(model, torch.ones(2, 4))
+            # Rendering mid-block leaves the session able to capture more.
+            python_code, _ = session.snapshot_artifact()
+            self.assertEqual(len(_parse_artifact_metadata(python_code)["FRAMES"]), 2)
+            call(model, torch.ones(3, 4))
+        summary = session.summary()
+        python_code, cache = session.snapshot_artifact()
+        meta = _parse_artifact_metadata(python_code)
+        self.assertEqual(meta["TRACER"], "dynamo")
+        self.assertEqual(meta["FN_NAME"], step.__qualname__)
+        self.assertEqual(sum(n for _, n in meta["FRAMES"]), summary.guarded_codes)
+        # The default policy renders a capture that dropped harmless guards.
+        self.assertTrue(summary.dropped_guards)
+        self.assertFalse(summary.risky_dropped_guards)
+        self.assertEqual(
+            meta["DROPPED_GUARDS"], [list(s) for s in summary.dropped_guards]
+        )
+        blob = torch.load(io.BytesIO(cache), weights_only=True)
+        self.assertEqual((blob["backend"], blob["tracer"]), (backend, "dynamo"))
+
+    def test_precompile_session_snapshot_refuses_behind_the_gates(self):
+        from torch._precompile import _parse_artifact_metadata
+
+        def step(model, x):
+            y = model(x)
+            torch._dynamo.graph_break()
+            return y.sum(dim=0) + y.shape[0]
+
+        model = torch.nn.Linear(4, 4)
+        # A session that never ran its callable has nothing to render, and one
+        # whose call raised is refused as incomplete unless the caller accepts it.
+        empty = precompile_package.precompile_capture(step, backend="eager")
+        with empty:
+            pass
+        with self.assertRaisesRegex(PackageError, "no compiled code"):
+            empty.snapshot_artifact()
+        failed = precompile_package.precompile_capture(step, backend="eager")
+        with failed as call:
+            call(model, torch.ones(2, 4))
+            with self.assertRaises(RuntimeError):
+                call(model, torch.ones(2, 5))
+        with self.assertRaisesRegex(PackageError, "captured call raised"):
+            failed.snapshot_artifact()
+        python_code, _ = failed.snapshot_artifact(require_complete=False)
+        self.assertEqual(_parse_artifact_metadata(python_code)["TRACER"], "dynamo")
+        # The risky-drop gate is on by default; a custom filter's drop is risky.
+        default = precompile_package.default_guard_filter_fn
+        custom = precompile_package.precompile_capture(
+            step,
+            backend="eager",
+            guard_filter_fn=lambda es: [
+                keep and e.name != "x" for keep, e in zip(default(es), es)
+            ],
+        )
+        with custom as call:
+            call(model, torch.ones(2, 4))
+        with self.assertRaisesRegex(PackageError, "can affect dispatch"):
+            custom.snapshot_artifact()
+        custom.snapshot_artifact(require_no_risky_drops=False)
+
     def test_capture_config_is_scoped_per_entry_and_per_thread(self):
         import torch._functorch.config as functorch_config
-        from torch._dynamo.precompile_package import _capture_config
+        import torch._inductor.config as inductor_config
+        from torch._dynamo._capture_patches import _capture_config
 
         def flags():
             return (
@@ -2363,9 +2707,11 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
                 functorch_config.bypass_autograd_cache_key,
                 functorch_config.force_non_lazy_backward_lowering,
                 torch._dynamo.config.allow_empty_graphs,
+                inductor_config.triton.autotune_at_compile_time,
+                inductor_config.triton.multi_kernel,
             )
 
-        ambient = (False, False, False, False)
+        ambient, captured = (False,) * 5 + (1,), (True,) * 5 + (0,)
         with (
             functorch_config.patch(
                 bundled_autograd_cache=False,
@@ -2373,21 +2719,35 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
                 force_non_lazy_backward_lowering=False,
             ),
             torch._dynamo.config.patch(allow_empty_graphs=False),
+            inductor_config.patch(
+                {
+                    "triton.autotune_at_compile_time": False,
+                    "triton.multi_kernel": 1,
+                }
+            ),
         ):
             self.assertEqual(flags(), ambient)
-            with _capture_config(training=False):
-                self.assertEqual(flags(), (True, True, False, True))
-                # The inner scope's training wins while it is open, and the
-                # outer scope's setting comes back when it closes.
-                with _capture_config(training=True):
-                    self.assertEqual(flags(), (True, True, True, True))
-                self.assertEqual(flags(), (True, True, False, True))
-            self.assertEqual(flags(), ambient)
+            torch._logging._internal.warning_once.cache_clear()
+            with self.assertLogs(capture_patches.log, "WARNING") as logs:
+                with _capture_config(lowers_kernels=True):
+                    self.assertEqual(flags(), captured)
+                self.assertEqual(flags(), ambient)
 
-            with self.assertRaisesRegex(RuntimeError, "boom"):
-                with _capture_config(training=True):
-                    raise RuntimeError("boom")
-            self.assertEqual(flags(), ambient)
+                with self.assertRaisesRegex(RuntimeError, "boom"):
+                    with _capture_config(lowers_kernels=True):
+                        raise RuntimeError("boom")
+                self.assertEqual(flags(), ambient)
+            self.assertEqual(len(logs.records), 2)
+            self.assertIn("autotune_at_compile_time=False", logs.output[0])
+            self.assertIn("multi_kernel=1 to 0", logs.output[1])
+            with (
+                self.assertLogs(capture_patches.log, "WARNING") as logs,
+                inductor_config.patch("triton.multi_kernel", 2),
+                _capture_config(lowers_kernels=True),
+            ):
+                self.assertEqual(inductor_config.triton.multi_kernel, 0)
+            self.assertEqual(len(logs.records), 1)
+            self.assertIn("multi_kernel=2 to 0", logs.output[0])
 
             # Config values are per thread, so a worker entering the scope
             # patches only itself and the main thread stays ambient.
@@ -2396,7 +2756,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
 
             def hold():
                 seen.append(flags())
-                with _capture_config(training=False):
+                with _capture_config(lowers_kernels=True):
                     seen.append(flags())
                     entered.set()
                     release.wait(10)
@@ -2409,34 +2769,56 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
             release.set()
             worker.join(10)
             self.assertFalse(worker.is_alive())
-            self.assertEqual(seen[1], (True, True, False, True))
+            self.assertEqual(seen[1], captured)
             self.assertEqual(seen[0], seen[2])
             self.assertNotEqual(seen[0], seen[1])
 
+    def test_eager_capture_keeps_triton_config_silently(self):
+        import torch._inductor.config as inductor_config
+
+        def fn(x):
+            return (
+                x + 1,
+                inductor_config.triton.autotune_at_compile_time,
+                inductor_config.triton.multi_kernel,
+            )
+
+        ambient = {
+            "triton.autotune_at_compile_time": False,
+            "triton.multi_kernel": 1,
+        }
+        session = precompile_package.precompile_capture(fn, backend="eager")
+        with inductor_config.patch(ambient):
+            torch._logging._internal.warning_once.cache_clear()
+            with self.assertNoLogs(capture_patches.log, "WARNING"):
+                with session as call:
+                    _, *seen = call(torch.ones(2))
+        self.assertEqual(seen, [False, 1])
+
     def test_capture_config_refuses_disabled_caches_and_honours_strict(self):
         import torch._functorch.config as functorch_config
+        from torch._dynamo._capture_patches import _capture_config
         from torch._dynamo.exc import PackageError
-        from torch._dynamo.precompile_package import _capture_config
 
         # Backends reach the artifact through the bundled AOTAutograd cache, so
         # a capture with caches forced off would record nothing; say so up front.
         with torch.compiler.config.patch(force_disable_caches=True):
             with self.assertRaisesRegex(PackageError, "force_disable_caches"):
-                with _capture_config(training=False):
+                with _capture_config(lowers_kernels=True):
                     pass
 
         with functorch_config.patch(strict_autograd_cache=False):
             with torch._dynamo.config.patch(strict_precompile=False):
-                with _capture_config(training=False):
+                with _capture_config(lowers_kernels=True):
                     self.assertFalse(functorch_config.strict_autograd_cache)
             with torch._dynamo.config.patch(strict_precompile=True):
-                with _capture_config(training=False):
+                with _capture_config(lowers_kernels=True):
                     self.assertTrue(functorch_config.strict_autograd_cache)
             self.assertFalse(functorch_config.strict_autograd_cache)
 
     def test_allow_empty_graphs_convert_frame_keeps_a_no_op_frame_compilable(self):
+        from torch._dynamo._capture_patches import _AllowEmptyGraphsConvertFrame
         from torch._dynamo.convert_frame import ConvertFrame
-        from torch._dynamo.precompile_package import _AllowEmptyGraphsConvertFrame
         from torch._dynamo.testing import CompileCounter
 
         def fn(x, flag):
@@ -2470,9 +2852,9 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         self.assertFalse(torch._dynamo.config.allow_empty_graphs)
 
     def test_allow_empty_graphs_convert_frame_refuses_a_ddp_optimizer_frame(self):
+        from torch._dynamo._capture_patches import _AllowEmptyGraphsConvertFrame
         from torch._dynamo.hooks import Hooks
         from torch._dynamo.package import CompilePackage
-        from torch._dynamo.precompile_package import _AllowEmptyGraphsConvertFrame
         from torch._dynamo.testing import CompileCounter
         from torch.nn.parallel import DistributedDataParallel
 
@@ -2523,9 +2905,9 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
     def test_allow_empty_graphs_convert_frame_reverts_the_flag_when_the_compile_raises(
         self,
     ):
+        from torch._dynamo._capture_patches import _AllowEmptyGraphsConvertFrame
         from torch._dynamo.convert_frame import ConvertFrame
         from torch._dynamo.hooks import Hooks
-        from torch._dynamo.precompile_package import _AllowEmptyGraphsConvertFrame
 
         seen = []
 
