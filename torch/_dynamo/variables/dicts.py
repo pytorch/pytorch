@@ -23,7 +23,7 @@ import gc
 import sys
 import types
 import weakref
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from typing import Any, cast, TYPE_CHECKING, Union
 
 from torch.utils._pytree import MappingKey
@@ -58,6 +58,7 @@ from ..utils import (
     dict_items,
     dict_keys,
     dict_values,
+    get_type_dict_no_user_code,
     istype,
     tracked_repr,
     unpack_iterable,
@@ -489,6 +490,9 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         codegen.append_output(create_instruction("BUILD_MAP", arg=num_args))
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
+        if isinstance(self.items, ClassNamespaceProxyDict):
+            self.items.reconstruct(codegen)
+            return
         if self._contains_self_reference() and self.source is None:
             codegen.extend_output(
                 [
@@ -620,6 +624,11 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
 
         if not self.source:
             return
+
+        if isinstance(self.items, ClassNamespaceProxyDict):
+            name = _get_literal_key(key.vt)
+            if name in self.items.side_effects_table():
+                return
 
         if tx.output.side_effects.is_modified(self):
             return
@@ -1638,6 +1647,11 @@ class MappingProxyVariable(VariableTracker):  # noqa: RVT001
         return self.dv_dict.unpack_var_sequence(tx)
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
+        if isinstance(self.dv_dict, ConstDictVariable) and isinstance(
+            self.dv_dict.items, ClassNamespaceProxyDict
+        ):
+            self.dv_dict.items.reconstruct(codegen)
+            return
         # load types.MappingProxyType
         if self.source:
             msg = (
@@ -1719,6 +1733,10 @@ class MappingProxyVariable(VariableTracker):  # noqa: RVT001
         raise_type_error(tx, msg)
 
     def _check_class_attr_mutation(self, tx: "InstructionTranslatorBase") -> None:
+        if isinstance(self.dv_dict, ConstDictVariable) and isinstance(
+            self.dv_dict.items, ClassNamespaceProxyDict
+        ):
+            return
         # The wrapped mapping is built from the real object, so it does not see
         # class attribute writes made earlier in the trace until they replay.
         side_effects = tx.output.side_effects
@@ -1826,7 +1844,10 @@ class DictViewVariable(VariableTracker):
     def reconstruct(self, codegen: "PyCodegen") -> None:
         if self.kv is None:
             raise AssertionError("kv must not be None for reconstruct")
-        codegen(self.dv_dict)
+        if isinstance(self.dv_dict.items, ClassNamespaceProxyDict):
+            self.dv_dict.items.reconstruct(codegen)
+        else:
+            codegen(self.dv_dict)
         codegen.load_method(self.kv)
         codegen.call_method(0)
 
@@ -2170,7 +2191,7 @@ class SideEffectsProxyDict(collections.abc.MutableMapping[kV, VariableTracker]):
     """
 
     @staticmethod
-    def get_example_value_dict(vt: VariableTracker) -> dict[str, object]:
+    def get_example_value_dict(vt: VariableTracker) -> Mapping[str, object]:
         if istype(vt, variables.NestedUserFunctionVariable):
             # NestedUserFunctionVariable is created with MAKE_FUNCTION and its
             # __dict__ starts empty. Any mutation will actually be recorded in
@@ -2194,7 +2215,9 @@ class SideEffectsProxyDict(collections.abc.MutableMapping[kV, VariableTracker]):
         else:
             value = vt.get_real_python_backed_value()
             if value is not NO_SUCH_SUBOBJ:
-                if isinstance(vt, variables.UserDefinedObjectVariable):
+                if isinstance(value, type):
+                    return get_type_dict_no_user_code(value)
+                elif isinstance(vt, variables.UserDefinedObjectVariable):
                     return vt._getattr_static("__dict__")  # type: ignore[bad-return]
                 else:
                     return object.__getattribute__(value, "__dict__")
@@ -2352,6 +2375,106 @@ class SideEffectsProxyDict(collections.abc.MutableMapping[kV, VariableTracker]):
         for k, v in self.item_dict.items():
             if k not in d:
                 yield Hasher(ConstantVariable.create(k))
+
+
+class ClassNamespaceProxyDict(SideEffectsProxyDict):
+    """The live tp_dict view behind a class mappingproxy."""
+
+    _type_slots = frozenset(("__name__", "__qualname__", "__bases__"))
+
+    def side_effects_table(self) -> dict[str, VariableTracker]:
+        return {
+            name: value
+            for name, value in self.side_effects.store_attr_mutations.get(
+                self.item, {}
+            ).items()
+            if name not in self._type_slots
+        }
+
+    def copy(self) -> dict[HashableTracker, VariableTracker]:
+        return {key: self[key] for key in self}
+
+    def reconstruct(self, codegen: "PyCodegen") -> None:
+        if self.item.source is None:
+            unimplemented(
+                gb_type="Sourceless class namespace reconstruction",
+                context="owner.source is None",
+                explanation="Dynamo cannot reconstruct a live namespace for a class created inside the compiled region.",
+                hints=[
+                    "Move the class definition outside the compiled region or inspect its namespace inside it.",
+                ],
+            )
+        if codegen.tx.output.compile_subgraph_reason.graph_break:
+            unimplemented(
+                gb_type="Class namespace crossing a graph break",
+                context="class namespace reconstruction for graph-break resume",
+                explanation="Dynamo cannot preserve the class owner of a live namespace when resuming after a graph break.",
+                hints=[
+                    "Keep the namespace inspection and class attribute writes in the same compiled region.",
+                ],
+            )
+        codegen.add_push_null(
+            lambda: codegen.load_import_from(
+                "torch._dynamo.utils", "get_type_dict_no_user_code"
+            )
+        )
+        codegen(self.item)
+        codegen.extend_output(create_call_function(1, False))
+
+    def __reversed__(self) -> Iterator[HashableTracker]:
+        return reversed(list(self))
+
+    def _maybe_unwrap_key(self, key: kV) -> str:
+        if isinstance(key, HashableTracker):
+            literal = _get_literal_key(key.vt)
+            if literal is NO_SUCH_SUBOBJ:
+                return {stored: stored.vt.as_python_constant() for stored in self}[key]
+            return literal
+        return key
+
+    def __getitem__(self, key: kV) -> VariableTracker:
+        name = self._maybe_unwrap_key(key)
+        pending = self.side_effects_table()
+        value = pending[name] if name in pending else self.item_dict[name]
+        if isinstance(value, variables.DeletedVariable):
+            raise KeyError(name)
+        return value
+
+    def __contains__(self, key: kV) -> bool:
+        try:
+            name = self._maybe_unwrap_key(key)
+        except KeyError:
+            return False
+        pending = self.side_effects_table()
+        if name in pending:
+            return not isinstance(pending[name], variables.DeletedVariable)
+        return name in self.item_dict
+
+    def __iter__(self) -> Iterator[HashableTracker]:
+        pending = self.side_effects_table()
+        reinserted = self.side_effects.class_dict_reinsertions.get(self.item, set())
+        for name in self.item_dict:
+            if name not in reinserted and not isinstance(
+                pending.get(name), variables.DeletedVariable
+            ):
+                yield HashableTracker(ConstantVariable.create(name))
+        for name, value in pending.items():
+            if (name not in self.item_dict or name in reinserted) and not isinstance(
+                value, variables.DeletedVariable
+            ):
+                yield HashableTracker(ConstantVariable.create(name))
+
+
+def check_mapping_proxy_keys(value: Mapping[Any, Any]) -> None:
+    if not all(ConstantVariable.is_literal(key) for key in value):
+        unimplemented(
+            gb_type="non-const keys in mappingproxy",
+            context=f"non-const keys: {[k for k in value.keys() if not ConstantVariable.is_literal(k)]}",  # noqa: SIM118
+            explanation="Dynamo expects mappingproxy keys to be constants.",
+            hints=[
+                "Ensure your mappingproxy keys are constants (e.g. int, float, strings)",
+            ],
+        )
 
 
 class DunderDictVariable(ConstDictVariable):
