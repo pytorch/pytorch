@@ -531,6 +531,52 @@ def from_blocked(input, input_scales, blocksize) -> torch.Tensor:
 
     return output_scales
 
+
+def _assert_quantized_semantics(
+    actual_data: torch.Tensor,
+    actual_scales: torch.Tensor,
+    names: tuple[str, ...],
+    expected_data: torch.Tensor,
+    expected_scales: torch.Tensor,
+    *,
+    normalize_fp8_nan: bool = False,
+) -> None:
+    r"""Compare quantized bytes and report mismatches by semantic case name.
+
+    ``normalize_fp8_nan`` rewrites actual E4M3 data bytes 0xff to 0x7f
+    before comparison. Expected NaN data bytes must be 0x7f.
+    Scale bytes are always compared exactly.
+    """
+    actual_data = actual_data.view(torch.uint8).cpu()
+    actual_scales = actual_scales.view(torch.uint8).cpu()
+    if actual_data.shape != expected_data.shape:
+        raise AssertionError(f"data shape {actual_data.shape} != {expected_data.shape}")
+    if actual_scales.shape != expected_scales.shape:
+        raise AssertionError(f"scale shape {actual_scales.shape} != {expected_scales.shape}")
+
+    errors = []
+    for case_idx, case_name in enumerate(names):
+        actual_scale = actual_scales[case_idx]
+        expected_scale = expected_scales[case_idx]
+        if not torch.equal(actual_scale, expected_scale):
+            errors.append(
+                f"scale mismatch for {case_name}: "
+                f"actual={actual_scale.tolist()}, expected={expected_scale.tolist()}"
+            )
+
+        actual = actual_data[case_idx]
+        expected = expected_data[case_idx]
+        actual_normalized = torch.where(actual == 0xFF, 0x7F, actual) if normalize_fp8_nan else actual
+        if not torch.equal(actual_normalized, expected):
+            errors.append(
+                f"data mismatch for {case_name}: "
+                f"actual={actual.tolist()}, expected={expected.tolist()}"
+            )
+
+    if errors:
+        raise AssertionError("\n" + "\n".join(errors))
+
+
 def from_blocked_format(
     qdata,
     scales_unswizzled,
@@ -676,6 +722,82 @@ def data_to_nvfp4_scale(x, block_size=16):
     max_abs = torch.amax(torch.abs(x), 1) + 1e-12
     scale = (max_abs / 6.0).clamp(max=torch.finfo(torch.float8_e4m3fn).max)
     return scale.to(torch.float8_e4m3fn).reshape(orig_shape[0], -1)
+
+
+def to_nvfp4(
+    data_hp: torch.Tensor,
+    precalculated_scale: torch.Tensor,
+    swizzle_type: SwizzleType = SwizzleType.NO_SWIZZLE,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    r"""to_nvfp4(data_hp, precalculated_scale, swizzle_type=SwizzleType.NO_SWIZZLE) -> tuple[Tensor, Tensor]
+
+    Reference NVFP4 quantization with a supplied decoding scale. For input
+    ``(*batch, M, K)``, each ``(M, K)`` matrix is a plane. A 1D input of
+    shape ``(K,)`` is a single row. Blocks contain 16 values along the last
+    dimension. Reconstruction is approximately
+    ``qdata * block_scale * precalculated_scale`` after unpacking the FP4 data.
+
+    Args:
+        data_hp (Tensor): FP32, FP16, or BF16 input with at least one dimension
+          and last dimension divisible by 16.
+        precalculated_scale (Tensor): FP32 decoding scale on the input device.
+          Its shape must broadcast exactly to ``(*data_hp.shape[:-1], K // 16)``.
+          For example, ``(1, 1, 1)`` adds an axis to the block scales of a 2D
+          input and is rejected. A scalar supplies one scale for all planes,
+          and ``(*batch, 1, 1)`` supplies one per matrix plane.
+          The scale is typically derived from ``amax(abs(plane)) / (448 * 6)``,
+          which can yield zero, a positive value, positive infinity, or NaN.
+          A zero outer scale on an all-zero plane gives zero block scales and
+          signed-zero FP4 values. Results are unspecified for negative scales
+          and for a zero scale on a nonzero plane.
+        swizzle_type (SwizzleType, optional): ``NO_SWIZZLE`` for compact scales,
+          or ``SWIZZLE_32_4_4`` for a 2D input. Default: ``NO_SWIZZLE``.
+
+    Returns:
+        tuple[Tensor, Tensor]: ``(scales, qdata)``, opposite to
+          :func:`torch.nn.functional.quantize_tensor`. Scales have E4M3 dtype
+          and compact shape ``(*data_hp.shape[:-1], K // 16)``, or swizzled
+          shape ``(1, L)`` with ``L = 512 * ceil(M / 128) * ceil(K / 64)``.
+          Packed FP4 data has the input shape with the last dimension halved.
+    """
+    # TODO(future PR): Migrate other NVFP4 reference callsites to this helper.
+    if swizzle_type not in (SwizzleType.NO_SWIZZLE, SwizzleType.SWIZZLE_32_4_4):
+        raise ValueError(f"unsupported NVFP4 swizzle type: {swizzle_type}")
+    if data_hp.dtype not in (torch.float32, torch.float16, torch.bfloat16):
+        raise ValueError(f"unsupported NVFP4 input dtype: {data_hp.dtype}")
+    if data_hp.ndim == 0 or data_hp.shape[-1] % 16 != 0:
+        raise ValueError("NVFP4 input must have a last dimension divisible by 16")
+    if swizzle_type == SwizzleType.SWIZZLE_32_4_4 and data_hp.ndim != 2:
+        raise ValueError("swizzled NVFP4 reference requires a 2D input")
+    if precalculated_scale.dtype != torch.float32:
+        raise ValueError("NVFP4 precalculated_scale must have dtype float32")
+    if precalculated_scale.device != data_hp.device:
+        raise ValueError("NVFP4 precalculated_scale must be on the input device")
+    shape = data_hp.shape
+    scale_shape = (*shape[:-1], shape[-1] // 16)
+    try:
+        broadcast_shape = torch.broadcast_shapes(precalculated_scale.shape, scale_shape)
+    except RuntimeError as error:
+        raise ValueError(f"NVFP4 precalculated_scale must broadcast to {scale_shape}") from error
+    if broadcast_shape != scale_shape:
+        raise ValueError(f"NVFP4 precalculated_scale must broadcast to {scale_shape}")
+    blocks = data_hp.float().reshape(*shape[:-1], shape[-1] // 16, 16)
+    reciprocal_outer = precalculated_scale.abs().reciprocal().clamp(
+        max=torch.finfo(torch.float32).max
+    )
+    scales = (
+        ((blocks.abs().amax(-1) / 6) * reciprocal_outer)
+        .clamp(max=448)
+        .to(torch.float8_e4m3fn)
+    )
+    reciprocal = (reciprocal_outer / scales.float()).clamp(
+        max=torch.finfo(torch.float32).max
+    )
+    values = blocks * reciprocal.unsqueeze(-1)
+    qdata = _float32_to_float4_e2m1fn_x2(values.reshape(shape))
+    if swizzle_type == SwizzleType.SWIZZLE_32_4_4:
+        scales = to_blocked(scales).unsqueeze(0)
+    return scales, qdata
 
 
 E8M0_EXPONENT_NAN_VAL = 255
