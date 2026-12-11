@@ -33,7 +33,9 @@ from torch._inductor.fx_utils import FakeTensorUpdater, get_node_storage
 from torch._inductor.graph import GraphLowering
 from torch._inductor.test_case import run_tests, TestCase as InductorTestCase
 from torch._inductor.virtualized import V
-from torch._subclasses.fake_tensor import is_fake_tensor
+from torch._subclasses.fake_tensor import FakeTensorMode, is_fake_tensor
+from torch.fx.experimental.symbolic_shapes import ShapeEnv
+from torch.fx.passes.fake_tensor_prop import FakeTensorProp
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
@@ -175,6 +177,57 @@ def boo(x: torch.Tensor) -> None:
 
 
 class TestReinplacingPassCorrectness(InductorTestCase):
+    @parametrize("symbolic", (False, True))
+    @parametrize("cpp_wrapper", (False, True))
+    def test_sym_storage_offset_lowering(self, symbolic, cpp_wrapper):
+        def f(state, values):
+            offset = aten.sym_storage_offset.default(state)
+            view = aten.as_strided.default(values, (2,), (1,), offset)
+            return (aten.clone.default(view),)
+
+        storage = torch.arange(16.0)
+        values = torch.arange(16.0)
+        fake_mode = FakeTensorMode(shape_env=ShapeEnv())
+        fake_state = fake_mode.from_tensor(storage[3:11:2], static_shapes=not symbolic)
+        offset = fake_state.storage_offset()
+        self.assertEqual(isinstance(offset, torch.SymInt), symbolic)
+        examples = [fake_state, fake_mode.from_tensor(values, static_shapes=True)]
+        gm = torch.fx.symbolic_trace(f)
+        FakeTensorProp(gm, fake_mode).propagate(*examples)
+        with V.set_fake_mode(fake_mode):
+            compiled = compile_fx_inner(gm, examples, cpp_wrapper=cpp_wrapper)
+        for start in (3, 5) if symbolic else (3,):
+            args = (storage[start : start + 8 : 2], values)
+            self.assertEqual(compiled(list(args)), f(*args), atol=0, rtol=0)
+
+    @unittest.skipUnless(HAS_GPU and GPU_TYPE == "cuda", "requires CUDA")
+    def test_mutable_custom_op_copy_back_preserves_symbolic_storage_offset(self):
+        @torch.library.custom_op(
+            "_reinplacing::bump_offset_view", mutates_args={"state"}
+        )
+        def bump(x: Tensor, state: Tensor) -> Tensor:
+            state.add_(1.0)
+            return x.clone()
+
+        @bump.register_fake
+        def _(x, state):
+            return torch.empty_like(x)
+
+        def f(x, state):
+            return bump(x, state)
+
+        def make_pool():
+            storage = torch.zeros(11 + 4 * 8220, device=GPU_TYPE)
+            return torch.as_strided(storage, (4, 2, 64, 64), (8220, 4096, 64, 1), 11)
+
+        x = torch.randn(8, device=GPU_TYPE)
+        expected, actual = make_pool(), make_pool()
+        expected.normal_()
+        actual.copy_(expected)
+        f(x, expected)
+        torch.compile(f, fullgraph=True, dynamic=True)(x, actual)
+        self.assertEqual(actual, expected)
+
     def setUp(self):
         ReinplaceCounters.clear()
         return super().setUp()
