@@ -1074,7 +1074,8 @@ class TestPatternMatcher(TestCase):
 
         x = torch.randn(8, device=GPU_TYPE, dtype=torch.float64)
         gm = make_fx(fn)(x)
-        joint_graph.joint_graph_passes(gm)
+        with inductor_config.patch(emulate_precision_casts=False):
+            joint_graph.joint_graph_passes(gm)
         self.assertEqual(count_calls(gm.graph), 2)
 
     def _run_reuse_dtype_conversions(

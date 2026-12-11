@@ -215,12 +215,15 @@ class TestRoundedConversionInductor(_RoundedConversionTestMixin, TestCase):
     @dtypes(torch.float16, torch.bfloat16)
     def test_float64_scalar_operands(self, device, dtype):
         # Eager's mul reads a float64 CPU scalar in the op math type (float32),
-        # and converts a float64 0-dim tensor on the device to dtype first.
+        # also where CUDA graphs move it to the device first.
         x = torch.randn(4096, device=device, dtype=dtype)
-        for scalar_device in dict.fromkeys(("cpu", device)):
-            with self.subTest(scalar_device=scalar_device):
-                t = torch.tensor(0.1000061, dtype=torch.float64, device=scalar_device)
-                actual = torch.compile(torch.mul, fullgraph=True)(x, t)
+        t = torch.tensor(0.1000061, dtype=torch.float64)
+        for mode in (None, "reduce-overhead"):
+            with self.subTest(mode=mode):
+                torch._dynamo.reset()
+                fn = torch.compile(torch.mul, mode=mode, fullgraph=True)
+                for _ in range(3):  # CUDA graphs record from the third call
+                    actual = fn(x, t)
                 self.assertSameValues(actual, x * t)
 
     def test_inputs_taken_by_other_devices(self, device):
@@ -660,8 +663,8 @@ class TestRoundedConversionInductorCUDAOnly(_RoundedConversionTestMixin, TestCas
 
         x = torch.randn(4, 64, device="cuda", dtype=torch.float64) * 100
         actual, (code,) = run_and_get_code(torch.compile(fn, fullgraph=True), x)
-        self.assertIn("_triton_helper_fn", code)
-        self.assertIn('"to_odd"', code)
+        helper = code[code.index("def _triton_helper_fn") :]
+        self.assertIn('"to_odd"', helper[: helper.index("@triton.jit")])
         self.assertEqual(actual, fn(x), atol=0, rtol=0)
 
 
