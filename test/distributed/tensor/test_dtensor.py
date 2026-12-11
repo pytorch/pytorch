@@ -1970,6 +1970,18 @@ class TestMixedPartialTypes(TestCase):
         redistribute_local_tensor(tensor, current_spec, target_spec)
 
 
+class ImplicitReplicationTest(TestCase):
+    def test_nested_implicit_replication(self):
+        dispatcher = DTensor._op_dispatcher
+        self.assertFalse(dispatcher._allow_implicit_replication)
+        with implicit_replication():
+            with implicit_replication():
+                pass
+            # Exiting the inner context must not disable the outer one
+            self.assertTrue(dispatcher._allow_implicit_replication)
+        self.assertFalse(dispatcher._allow_implicit_replication)
+
+
 class DTensorStorageOffsetTest(TestCase):
     def setUp(self):
         super().setUp()
