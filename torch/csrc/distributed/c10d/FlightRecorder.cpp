@@ -1,5 +1,6 @@
 #include <c10/util/FileSystem.h>
 #include <torch/csrc/distributed/c10d/FlightRecorderDetail.hpp>
+#include <torch/csrc/distributed/c10d/hooks/FlightRecorderHook.hpp>
 #include <atomic>
 #include <filesystem>
 #include <fstream>
@@ -98,13 +99,12 @@ DebugInfoWriter& DebugInfoWriter::getWriter(int rank) {
         defaultLocation.string().c_str());
     // Prefix restarted attempts (restart<n>.) so they do not overwrite attempt
     // 0.
-    const auto attempt = c10::utils::get_env("TORCHELASTIC_RESTART_COUNT");
-    if (attempt && !attempt->empty() && *attempt != "0" &&
-        attempt->find_first_not_of("0123456789") == std::string::npos) {
+    const auto attempt = FlightRecorderHook::restartAttempt();
+    if (attempt > 0) {
       const std::filesystem::path path(fileNamePrefix);
       fileNamePrefix =
           (path.parent_path() /
-           c10::str("restart", *attempt, ".", path.filename().string()))
+           c10::str("restart", attempt, ".", path.filename().string()))
               .string();
     }
     bool useDynamicFileName =

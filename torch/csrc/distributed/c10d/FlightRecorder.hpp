@@ -363,6 +363,10 @@ static std::vector<std::string> TORCH_FR_COORD_CHECK_MILSEC = {
     "TORCH_FR_COORD_CHECK_MILSEC",
     "TORCH_NCCL_COORD_CHECK_MILSEC"};
 
+// Whether FlightRecorderHook dumps the trace on SIGTERM (POSIX only).
+static std::vector<std::string> TORCH_FR_DUMP_ON_SIGTERM = {
+    "TORCH_FR_DUMP_ON_SIGTERM"};
+
 // Backend name of the default FlightRecorder<c10::Event> instance, i.e. the
 // process-wide singleton FlightRecorder<c10::Event>::get() returns. That is
 // the instance gloo's ops are recorded into, so leaving the backend unnamed
