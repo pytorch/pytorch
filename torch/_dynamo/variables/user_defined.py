@@ -4140,7 +4140,11 @@ class UserDefinedObjectVariable(UserDefinedVariable):
     ) -> None:
         cls = type(self.value)
         guard_mro = _can_guard_lookup_hooks(cls)
-        if self.cls_source and (guard_mro or not self.source):
+        if (
+            self.cls_source
+            and not is_constant_source(self.cls_source)
+            and (guard_mro or not self.source)
+        ):
             # A new instance has only a class source to guard changes to its lookup hooks.
             if not self.source:
                 _guard_getattribute(tx, cls, self.cls_source)
@@ -4749,12 +4753,18 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         ):
             namespace = self.value.__dict__
             attrs = AttrSource(self.source, "__dict__")
-            if name in namespace:
-                source = DictGetItemSource(attrs, name)
-                return VariableTracker.build(tx, namespace[name], source)
+            present = name in namespace
             if not is_constant_source(self.source):
-                guard = functools.partial(GuardBuilder.DICT_NOT_CONTAINS, key=name)
-                install_guard(attrs.make_guard(guard))
+                check = (
+                    GuardBuilder.DICT_CONTAINS
+                    if present
+                    else GuardBuilder.DICT_NOT_CONTAINS
+                )
+                install_guard(attrs.make_guard(functools.partial(check, key=name)))
+            if present:
+                return VariableTracker.build(
+                    tx, namespace[name], DictGetItemSource(attrs, name)
+                )
             return None
 
         if hasattr(self.value, "__dict__") and name in self.value.__dict__:

@@ -1237,7 +1237,49 @@ class RelationalAliasGuardTests(torch._dynamo.test_case.TestCase):
 
 
 class GuardManagerTests(torch._dynamo.test_case.TestCase):
+    def test_native_method_match(self):
+        receiver = []
+        count = sys.getrefcount(receiver)
+        guard = RootGuardManager()
+        guard.add_native_method_match_guard(receiver.count, ["count"], None)
+        self.assertEqual(sys.getrefcount(receiver), count)
+        self.assertTrue(guard.check(receiver.count))
+        self.assertFalse(guard.check([].count))
+        self.assertFalse(guard.check(receiver.index))
+        self.assertFalse(guard.check(mock.ANY))
+
+        guard = RootGuardManager()
+        guard.add_native_method_match_guard(dict.fromkeys, ["fromkeys"], None)
+        self.assertTrue(guard.check(dict.fromkeys))
+        self.assertFalse(guard.check(OrderedDict.fromkeys))
+
+        guard = RootGuardManager()
+        guard.add_native_method_match_guard(OrderedDict.fromkeys, ["fromkeys"], None)
+        base_method = dict.__dict__["fromkeys"].__get__(None, OrderedDict)
+        self.assertFalse(guard.check(base_method))
+
     hw_classification = HardwareClassification.GENERIC
+
+    def test_native_slot_presence(self):
+        class Holder:
+            __slots__ = ("value",)
+
+        def unexpected(self):
+            raise AssertionError("a guard must not invoke the replacement property")
+
+        obj = Holder()
+        present = RootGuardManager()
+        present.add_slot_presence_guard("value", True, ["slot present"], None)
+        absent = RootGuardManager()
+        absent.add_slot_presence_guard("value", False, ["slot absent"], None)
+        self.assertFalse(present.check(obj))
+        self.assertTrue(absent.check(obj))
+        obj.value = None
+        self.assertTrue(present.check(obj))
+        self.assertFalse(absent.check(obj))
+        Holder.value = property(unexpected)
+        self.assertFalse(present.check(obj))
+        self.assertFalse(absent.check(obj))
 
     def test_empty_dict_identity_guard(self):
         mapping = {}
