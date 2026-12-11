@@ -1783,11 +1783,6 @@ class UserDefinedClassVariable(UserDefinedVariable):
                     TypeError, tx, args=["instance must not be None"]
                 )
             return variables.MethodTypeVariable(*args)
-        elif self.value is types.CellType and len(args) <= 1 and not kwargs:
-            cell = tx.output.side_effects.track_cell_new()
-            if args:
-                tx.output.side_effects.store_cell(cell, args[0])
-            return cell
         elif self.value is weakref.ref:
             if len(args) > 1:
                 callback = args[1]
@@ -4365,7 +4360,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             # A.m.__defaults__ is seen by a.m, before or after a.m is read.
             se = tx.output.side_effects
             if fn_source and type_attr in se:
-                fn_vt = VariableTracker.build(tx, type_attr, fn_source).realize()
+                fn_vt = VariableTracker.build(tx, type_attr, fn_source)
             else:
                 from .. import trace_rules
 
