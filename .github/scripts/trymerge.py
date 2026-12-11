@@ -449,6 +449,46 @@ query ($owner: String!, $name: String!, $number: Int!, $cursor: String!) {
 """
 )
 
+# Apps that pytorch/test-infra's stripApprovalBot trusts as if they had write access
+# (hasWritePermissions in torchci/lib/bot/utils.ts), by their GraphQL login.
+TRUSTED_WRITE_BOT_LOGINS = frozenset(
+    {"dependabot", "facebook-github-tools", "meta-codesync"}
+)
+
+# Kept out of GH_GET_PR_INFO_QUERY, whose text keys test_trymerge.py's recorded fixtures.
+GH_GET_PR_APPROVAL_FRESHNESS_QUERY = """
+query ($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      headRefOid
+      author {
+        __typename
+        login
+      }
+      reviews(last: 100) {
+        nodes {
+          author {
+            login
+          }
+          state
+          submittedAt
+          commit {
+            oid
+          }
+        }
+      }
+      timelineItems(last: 1, itemTypes: [REOPENED_EVENT]) {
+        nodes {
+          ... on ReopenedEvent {
+            createdAt
+          }
+        }
+      }
+    }
+  }
+}
+"""
+
 GH_GET_REPO_SUBMODULES = """
 query ($owner: String!, $name: String!) {
   repository(owner: $owner, name: $name) {
@@ -1072,6 +1112,8 @@ class GitHubPR:
         self.comments: list[GitHubComment] | None = None
         self._authors: list[tuple[str, str]] | None = None
         self._reviews: list[tuple[str, str]] | None = None
+        self._stale_approvers: set[str] = set()
+        self._approval_freshness_checked = False
         self.merge_base: str | None = None
         self.submodules: list[str] | None = None
 
@@ -1214,7 +1256,11 @@ class GitHubPR:
         return list(reviews.items())
 
     def get_approved_by(self) -> list[str]:
-        return [login for (login, state) in self._get_reviews() if state == "APPROVED"]
+        return [
+            login
+            for (login, state) in self._get_reviews()
+            if state == "APPROVED" and login not in self._stale_approvers
+        ]
 
     def get_changes_requested_by(self) -> list[str]:
         return [
@@ -1682,6 +1728,7 @@ class GitHubPR:
         classification_wait: ClassificationWaitWindow | None = None,
     ) -> None:
         skip_internal_checks = can_skip_internal_checks(self, comment_id)
+        check_approval_freshness(self)
         # Raises exception if matching rule is not found
         (
             merge_rule,
@@ -2279,6 +2326,7 @@ def check_stacked_pr_merge_rule(
     startup failure, or a failure Dr.CI does not excuse, refuses and a pending check
     waits."""
     try:
+        check_approval_freshness(pr)
         _, pending, failing, _ = find_matching_merge_rule(
             pr,
             repo,
@@ -2473,6 +2521,88 @@ def check_greenlight_reviewed_head_sha(
 def get_topmost_docker_pr(prs: list[GitHubPR]) -> GitHubPR | None:
     """Find the highest docker-affecting PR in a bottom-to-top stack."""
     return next((pr for pr in reversed(prs) if pr.is_docker_affecting()), None)
+
+
+def _author_has_write_permissions(
+    org: str, project: str, author: dict[str, Any] | None
+) -> bool:
+    login = (author or {}).get("login")
+    if not login:
+        return False
+    # An App can share a user's login, so it never takes that user's permission.
+    if author is not None and author.get("__typename") == "Bot":
+        return normalize_login(login) in TRUSTED_WRITE_BOT_LOGINS
+    quoted = urllib.parse.quote(login, safe="")
+    try:
+        info = gh_fetch_json_dict(
+            f"{GITHUB_API_URL}/repos/{org}/{project}/collaborators/{quoted}/permission"
+        )
+    except HTTPError as err:
+        if err.code == 404:
+            return False
+        raise
+    return info.get("permission") in ("admin", "write")
+
+
+def check_approval_freshness(pr: GitHubPR) -> None:
+    """Drop the approvals pytorch/test-infra's stripApprovalBot would have dismissed.
+
+    When the author of a PR lacks write access, that bot dismisses every approval once
+    the PR is reopened or gets new commits. It runs on a webhook, so a merge command
+    sent right after a push can race it, and a failed run leaves the approvals in place.
+    Here such an approval counts only if it reviewed the current head and came after
+    the PR was last reopened. GitHub moves an approval to the new head on a rebase
+    that keeps the diff, so `merge -r` keeps it.
+    """
+    if pr._approval_freshness_checked:
+        return
+    approvers = pr.get_approved_by()
+    if approvers:
+        rc = gh_graphql(
+            GH_GET_PR_APPROVAL_FRESHNESS_QUERY,
+            owner=pr.org,
+            name=pr.project,
+            number=pr.pr_num,
+        )
+        info = ((rc.get("data") or {}).get("repository") or {}).get("pullRequest")
+        if info is None:
+            raise RuntimeError(f"Could not read the reviews of PR #{pr.pr_num}")
+        if not _author_has_write_permissions(pr.org, pr.project, info.get("author")):
+            head_sha = pr.last_commit_sha()
+            if info.get("headRefOid") != head_sha:
+                raise RuntimeError(
+                    "New commits were pushed while merging. Please rerun the merge command."
+                )
+            # GitHub's DateTime is UTC ISO 8601 ("2026-01-02T03:04:05Z"): it orders as text.
+            reopened = [n["createdAt"] for n in info["timelineItems"]["nodes"] if n]
+            latest = {
+                review["author"]["login"]: review
+                for review in info["reviews"]["nodes"]
+                if review and review.get("author") and review["state"] != "COMMENTED"
+            }
+            for login in approvers:
+                review = latest.get(login) or {}
+                submitted = review.get("submittedAt")
+                if (
+                    review.get("state") != "APPROVED"
+                    or (review.get("commit") or {}).get("oid") != head_sha
+                    or not submitted
+                    or (reopened and submitted <= reopened[-1])
+                ):
+                    pr._stale_approvers.add(login)
+    pr._approval_freshness_checked = True
+    if not pr._stale_approvers:
+        return
+    stale = ", ".join(sorted(pr._stale_approvers))
+    if not pr.get_approved_by():
+        raise MergeRuleFailedError(
+            f"PR #{pr.pr_num} has no current approval: its author does not have write "
+            f"access, and the approval of {stale} predates new commits or a reopen of "
+            "the PR. Please ask for a review of the latest changes."
+        )
+    print(
+        f"PR #{pr.pr_num}: ignoring approvals by {stale}: new commits or a reopen came after"
+    )
 
 
 def check_docker_builds_ready(pr: GitHubPR) -> None:
@@ -3876,6 +4006,7 @@ def merge(
     stacked_prs = get_prs_to_merge(repo, pr, native_stack)
 
     check_for_sev(pr.org, pr.project, skip_mandatory_checks)
+    check_approval_freshness(pr)
 
     if skip_mandatory_checks:
         post_starting_merge_comment(pr, stacked_prs, explainer, comment_id, dry_run)
