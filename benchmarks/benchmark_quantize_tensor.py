@@ -9,7 +9,11 @@ import torch
 from torch._inductor.utils import do_bench_using_profiling
 from torch.nn import functional as F
 from torch.nn.functional import SwizzleType
-from torch.testing._internal.common_quantized import mxfp8_32x32_swizzle_f, to_mxfp
+from torch.testing._internal.common_quantized import (
+    mxfp8_32x32_swizzle_f,
+    to_mxfp,
+    to_nvfp4,
+)
 
 
 _KERNELS = {
@@ -23,6 +27,10 @@ _KERNELS = {
     "mxfp4_dim_m_swizzle": ((-1, -2), False, True),
     "mxfp4_dim_km_swizzle": ("dual", False, True),
     "mxfp4_dim_k": ((-2, -1), False, False),
+    "nvfp4_dim_k_swizzle": ((-2, -1), False, True),
+    "nvfp4_dim_m_swizzle": ((-1, -2), False, True),
+    "nvfp4_dim_km_swizzle": ("dual", False, True),
+    "nvfp4_dim_k": ((-2, -1), False, False),
 }
 _DTYPES = {
     "bfloat16": torch.bfloat16,
@@ -49,15 +57,18 @@ def _parse_sizes(value, name):
     return sizes
 
 
-def _reference_dim_k(input, square, swizzled, qformat):
+def _reference_dim_k(input, square, swizzled, qformat, plane_scale=None):
     if square:
         return mxfp8_32x32_swizzle_f(input)
     swizzle_type = SwizzleType.SWIZZLE_32_4_4 if swizzled else SwizzleType.NO_SWIZZLE
-    scales, qdata = to_mxfp(input, format=qformat, swizzle_type=swizzle_type)
+    if qformat == "nvfp4":
+        scales, qdata = to_nvfp4(input, plane_scale, swizzle_type)
+    else:
+        scales, qdata = to_mxfp(input, format=qformat, swizzle_type=swizzle_type)
     return qdata, scales
 
 
-def _reference(input, dim: int, square, swizzled, qformat):
+def _reference(input, dim: int, square, swizzled, qformat, plane_scale=None):
     if input.ndim != 2 or dim not in (-2, -1, 0, 1):
         raise ValueError(f"unsupported quantization dim: {dim}")
     dim %= 2
@@ -65,10 +76,10 @@ def _reference(input, dim: int, square, swizzled, qformat):
         if not swizzled:
             raise ValueError("dim-m benchmark reference requires swizzled scales")
         qdata, scales = _reference_dim_k(
-            input.t().contiguous(), square, swizzled, qformat
+            input.t().contiguous(), square, swizzled, qformat, plane_scale
         )
         return qdata.t(), scales.t()
-    return _reference_dim_k(input, square, swizzled, qformat)
+    return _reference_dim_k(input, square, swizzled, qformat, plane_scale)
 
 
 def _benchmark_one(kernel, M, K, dtype, warmup, rep):
@@ -76,17 +87,34 @@ def _benchmark_one(kernel, M, K, dtype, warmup, rep):
     input = torch.randn(M, K, dtype=dtype, device="cuda")
     selection, square, swizzled = _KERNELS[kernel]
     qformat = kernel.split("_", 1)[0]
-    qdata_dtype = torch.float4_e2m1fn_x2 if qformat == "mxfp4" else torch.float8_e4m3fn
+    qdata_dtype = (
+        torch.float4_e2m1fn_x2 if qformat in ("mxfp4", "nvfp4") else torch.float8_e4m3fn
+    )
     swizzle_type = SwizzleType.SWIZZLE_32_4_4 if swizzled else SwizzleType.NO_SWIZZLE
     quantize = F.quantize_tensor_dual if selection == "dual" else F.quantize_tensor
+    plane_scale = (
+        input.float().abs().amax().reshape(1) / (6 * 448)
+        if qformat == "nvfp4"
+        else None
+    )
+    precalculated_scale = (
+        ([plane_scale], [plane_scale])
+        if qformat == "nvfp4" and selection == "dual"
+        else ([plane_scale] if qformat == "nvfp4" else None)
+    )
 
     def run():
         return quantize(
             input,
             dim=(-2, -1) if selection == "dual" else selection,
             qdata_dtype=qdata_dtype,
-            scaling_algorithm=F.ScalingAlgorithm.MXFP_E8M0_RU,
-            scaling_type=F.ScalingType.BlockWise1x32,
+            scaling_algorithm=F.ScalingAlgorithm.NVFP4_E4M3_RN
+            if qformat == "nvfp4"
+            else F.ScalingAlgorithm.MXFP_E8M0_RU,
+            scaling_type=F.ScalingType.BlockWise1x16
+            if qformat == "nvfp4"
+            else F.ScalingType.BlockWise1x32,
+            precalculated_scale=precalculated_scale,
             swizzle_type=swizzle_type,
             scaling_type_use_square_block_size=square,
         )
@@ -95,11 +123,13 @@ def _benchmark_one(kernel, M, K, dtype, warmup, rep):
     torch.cuda.synchronize()
     if selection == "dual":
         expected = (
-            *_reference(input, -1, square, swizzled, qformat),
-            *_reference(input, -2, square, swizzled, qformat),
+            *_reference(input, -1, square, swizzled, qformat, plane_scale),
+            *_reference(input, -2, square, swizzled, qformat, plane_scale),
         )
     else:
-        expected = _reference(input, selection[-1], square, swizzled, qformat)
+        expected = _reference(
+            input, selection[-1], square, swizzled, qformat, plane_scale
+        )
     if len(outputs) != len(expected):
         raise AssertionError(f"expected {len(expected)} outputs, got {len(outputs)}")
     for index, (output, reference) in enumerate(zip(outputs, expected)):
@@ -142,7 +172,7 @@ def _print_table(headers, rows):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Benchmark CUDA MXFP quantization")
+    parser = argparse.ArgumentParser(description="Benchmark CUDA tensor quantization")
     parser.add_argument(
         "--kernel",
         default="mxfp8_dim_k_swizzle",
@@ -191,9 +221,9 @@ def main():
         parser.error(str(exc))
 
     if not torch.cuda.is_available() or torch.version.hip is not None:
-        parser.error("MXFP8 TMA quantization requires an NVIDIA CUDA GPU")
+        parser.error("TMA quantization requires an NVIDIA CUDA GPU")
     if torch.cuda.get_device_capability() < (10, 0):
-        parser.error("MXFP8 TMA quantization requires CUDA capability 10.0 or newer")
+        parser.error("TMA quantization requires CUDA capability 10.0 or newer")
 
     device = torch.cuda.get_device_name()
     profiler_scratch = torch.empty(1, dtype=torch.int32, device="cuda")

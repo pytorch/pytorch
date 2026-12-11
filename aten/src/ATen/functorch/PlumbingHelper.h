@@ -7,6 +7,7 @@
 #include <ATen/Tensor.h>
 #include <ATen/functorch/BatchedTensorImpl.h>
 #include <ATen/functorch/DynamicLayer.h>
+#include <type_traits>
 
 // NOTE: [vmap plumbing]
 //
@@ -45,6 +46,12 @@ TORCH_API bool isBatchedAtLevel(ITensorListRef tensors, int64_t level);
 TORCH_API bool isBatchedAtLevel(const c10::List<std::optional<Tensor>>& maybe_tensors, int64_t level);
 TORCH_API bool isBatchedAtLevel(const Tensor& tensor, int64_t level);
 TORCH_API bool isBatchedAtLevel(const std::optional<Tensor>& maybe_tensor, int64_t level);
+
+template <typename T>
+  requires std::is_same_v<T, TensorList>
+bool isBatchedAtLevel(const std::optional<T>& maybe_tensors, int64_t level) {
+  return maybe_tensors.has_value() && isBatchedAtLevel(*maybe_tensors, level);
+}
 
 // Convenience helper. Returns true if any tensor is batched at level
 TORCH_API bool areAnyBatchedAtLevel(ArrayRef<std::optional<Tensor>> maybe_tensors, int64_t level);
