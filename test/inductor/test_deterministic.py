@@ -13,7 +13,7 @@ import torch._inductor.config as inductor_config
 from torch._dynamo.utils import counters
 from torch._inductor.runtime.triton_heuristics import CachingAutotuner
 from torch._inductor.test_case import run_tests, TestCase
-from torch._inductor.utils import fresh_cache
+from torch._inductor.utils import fresh_cache, run_and_get_code
 from torch.testing._internal.common_utils import (
     DeterministicGuard,
     instantiate_parametrized_tests,
@@ -302,6 +302,57 @@ class DeterministicTest(TestCase):
             compiled_out = compiled()
 
             torch.testing.assert_close(eager, compiled_out)
+
+    @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
+    @inductor_config.patch(
+        {
+            "batch_invariant": True,
+            "triton.mix_order_reduction": True,
+        }
+    )
+    @parametrize("dynamic", [True, False])
+    def test_mix_order_reduction_batch_invariance(self, dynamic):
+        # MixOrderReduction.can_fuse is disabled under batch_invariant so
+        # RMSNorm backward never emits MixOrderReductionGrid and matches bitwise
+        # between large and small batches.
+        torch.manual_seed(42)
+        weight = torch.randn(
+            128, device=GPU_TYPE, dtype=torch.float32, requires_grad=True
+        )
+        x_full = torch.randn(2048, 32, 128, device=GPU_TYPE, dtype=torch.float32)
+        grad_out = torch.randn(2048, 32, 128, device=GPU_TYPE, dtype=torch.float32)
+
+        def fn(x, weight):
+            return torch.nn.functional.rms_norm(x, (128,), weight, 1e-5)
+
+        torch._dynamo.reset()
+        compiled = torch.compile(fn, fullgraph=True, dynamic=dynamic)
+
+        x_large = x_full.clone().requires_grad_(True)
+        if dynamic:
+            torch._dynamo.mark_dynamic(x_large, 0)
+        (grad_large,), codes = run_and_get_code(
+            lambda: torch.autograd.grad(
+                compiled(x_large, weight), (x_large,), (grad_out,)
+            )
+        )
+        self.assertFalse(any("MixOrderReductionGrid" in code for code in codes))
+
+        if not dynamic:
+            torch._dynamo.reset()
+            compiled = torch.compile(fn, fullgraph=True, dynamic=False)
+
+        x_small = x_full[:16].contiguous().requires_grad_(True)
+        if dynamic:
+            torch._dynamo.mark_dynamic(x_small, 0)
+        (grad_small,) = torch.autograd.grad(
+            compiled(x_small, weight), (x_small,), (grad_out[:16].contiguous(),)
+        )
+        self.assertEqual(
+            grad_small.view(torch.int32),
+            grad_large[:16].view(torch.int32),
+            msg=f"RMSNorm bwd dx broke batch invariance (dynamic={dynamic})",
+        )
 
     @skipIfRocm(msg="https://github.com/pytorch/pytorch/issues/180681")
     @unittest.skipIf(IS_FBCODE, "Skipping run2run determinism test in fbcode")
