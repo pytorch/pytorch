@@ -384,6 +384,8 @@ class InductorMeta(typing.TypedDict, total=False):
     host_tma_descriptor_args: dict[str, dict[str, typing.Any]]
     tiling_scores: typing.Any
     min_xblock: int
+    # xmask dropped when xnumel is a multiple of max_xblock; every launched XBLOCK must be <= max_xblock.
+    max_xblock: int
     min_rblock: int
     persistent_reduction: bool
     native_matmul_persistent_rblock: int

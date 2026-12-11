@@ -33,6 +33,7 @@ from torch.testing._internal.inductor_utils import (
     HAS_GPU_AND_TRITON,
     requires_gpu_with_enough_memory,
 )
+from torch.testing._internal.triton_utils import requires_cuda_and_triton
 
 
 try:
@@ -3818,6 +3819,387 @@ class TestROCmReductionHeuristic(TestCase):
                 )
                 # fp32 accumulation over up to 1M rows: reorder error ~1e-6 of sqrt(m)
                 torch.testing.assert_close(fn(x, y), ref, rtol=1e-3, atol=1e-2)
+
+
+class TestPerKernelMaxXblock(TestCase):
+    @staticmethod
+    def _dummy_triton_meta():
+        from torch._inductor.runtime.hints import DeviceProperties
+
+        return {
+            "signature": {"in_ptr0": "*fp32", "xnumel": "i32", "XBLOCK": "constexpr"},
+            "device": DeviceProperties(
+                type="cuda",
+                index=0,
+                multi_processor_count=108,
+                cc=90,
+                major=9,
+                regs_per_multiprocessor=65536,
+                max_threads_per_multi_processor=2048,
+                max_threads_per_block=1024,
+                warp_size=32,
+                xcc_count=None,
+            ),
+            "constants": {},
+            "configs": [{}],
+        }
+
+    @staticmethod
+    def _make_fake_jit_fn(fn):
+        class _FakeJitFn:
+            def __init__(self, inner):
+                self.fn = inner
+                self.__name__ = inner.__name__
+                self.src = "def dummy(in_ptr0, xnumel, XBLOCK): pass"
+
+        return _FakeJitFn(fn)
+
+    def test_enforce_max_xblock_filters_and_clamps(self):
+        from torch._inductor.runtime.triton_heuristics import (
+            _enforce_max_xblock,
+            Config,
+        )
+
+        configs = [
+            Config({"XBLOCK": 512}, num_warps=4, num_stages=1),
+            Config({"XBLOCK": 2048}, num_warps=8, num_stages=1),
+        ]
+        filtered = _enforce_max_xblock(configs, 1024)
+        self.assertEqual([cfg.kwargs["XBLOCK"] for cfg in filtered], [512])
+
+        all_above_cap = [Config({"XBLOCK": 4096}, num_warps=8, num_stages=1)]
+        clamped = _enforce_max_xblock(all_above_cap, 1024)
+        self.assertEqual([cfg.kwargs["XBLOCK"] for cfg in clamped], [1024])
+        # Clamping must not mutate the caller's Config object.
+        self.assertEqual(all_above_cap[0].kwargs["XBLOCK"], 4096)
+
+    def test_cached_autotune_enforces_max_xblock(self):
+        from torch._inductor.runtime.hints import HeuristicType
+        from torch._inductor.runtime.triton_heuristics import cached_autotune, Config
+
+        def dummy(in_ptr0, xnumel, XBLOCK):
+            pass
+
+        configs = [
+            Config({"XBLOCK": 512}, num_warps=4, num_stages=1),
+            Config({"XBLOCK": 2048}, num_warps=8, num_stages=1),
+        ]
+        with patch(
+            "torch._inductor.runtime.triton_heuristics.CachingAutotuner.precompile",
+            lambda self, *args, **kwargs: None,
+        ):
+            tuner = cached_autotune(
+                size_hints={"x": 8192},
+                configs=configs,
+                triton_meta=self._dummy_triton_meta(),
+                heuristic_type=HeuristicType.POINTWISE,
+                inductor_meta={"kernel_name": "k_cap", "max_xblock": 1024},
+            )(self._make_fake_jit_fn(dummy))
+        self.assertEqual([cfg.kwargs["XBLOCK"] for cfg in tuner.configs], [512])
+
+    def test_pinned_and_lookup_configs_reject_xblock_above_max_xblock(self):
+        from torch._inductor.runtime.hints import HeuristicType, KERNEL_CONFIGS_NAME
+        from torch._inductor.runtime.triton_heuristics import cached_autotune, Config
+
+        def dummy(in_ptr0, xnumel, XBLOCK):
+            pass
+
+        configs = [Config({"XBLOCK": 512}, num_warps=4, num_stages=1)]
+        with patch(
+            "torch._inductor.runtime.triton_heuristics.CachingAutotuner.precompile",
+            lambda self, *args, **kwargs: None,
+        ):
+            # Hand-edited pinned KERNEL_CONFIGS > max_xblock raises ValueError.
+            dummy_globals = dict(dummy.__globals__)
+            dummy_globals[KERNEL_CONFIGS_NAME] = {
+                "k_pinned": {"XBLOCK": 2048, "num_warps": 4, "num_stages": 1}
+            }
+            pinned_fn = types.FunctionType(dummy.__code__, dummy_globals, "dummy")
+            with self.assertRaisesRegex(ValueError, "exceeds max_xblock=1024"):
+                cached_autotune(
+                    size_hints={"x": 8192},
+                    configs=list(configs),
+                    triton_meta=self._dummy_triton_meta(),
+                    heuristic_type=HeuristicType.POINTWISE,
+                    inductor_meta={"kernel_name": "k_pinned", "max_xblock": 1024},
+                )(self._make_fake_jit_fn(pinned_fn))
+
+            # Stale autotune_lookup_table entry > max_xblock raises RuntimeError.
+            with patch(
+                "torch._inductor.runtime.triton_heuristics.lookup_autotune_config",
+                lambda *args, **kwargs: Config(
+                    {"XBLOCK": 2048}, num_warps=4, num_stages=1
+                ),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "exceeds max_xblock=1024"):
+                    cached_autotune(
+                        size_hints={"x": 8192},
+                        configs=list(configs),
+                        triton_meta=self._dummy_triton_meta(),
+                        heuristic_type=HeuristicType.POINTWISE,
+                        inductor_meta={"kernel_name": "k_lut", "max_xblock": 1024},
+                    )(self._make_fake_jit_fn(dummy))
+
+    def test_coordesc_tuner_respects_max_xblock(self):
+        from torch._inductor.runtime.coordinate_descent_tuner import CoordescTuner
+
+        tuner = CoordescTuner(
+            size_hints={"x": 16384},
+            inductor_meta={"max_xblock": 1024},
+        )
+        self.assertEqual(tuner.get_config_max("x"), 1024)
+
+    @skipIfRocm
+    def test_cuda_heuristic_max_xblock_matches_heuristics(self):
+        """Each CUDA_HEURISTIC_MAX_XBLOCK entry is the largest XBLOCK its heuristic picks."""
+        from torch._inductor.codegen.triton import CUDA_HEURISTIC_MAX_XBLOCK
+        from torch._inductor.heuristics.triton_codegen.pointwise import (
+            PointwiseHeuristic,
+        )
+        from torch._inductor.heuristics.triton_codegen.reduction import (
+            ReductionHeuristic,
+        )
+
+        pointwise = PointwiseHeuristic()
+        reduction = ReductionHeuristic()
+        triton_meta = {
+            "device": DeviceProperties(
+                type="cuda",
+                index=0,
+                multi_processor_count=132,
+                cc=90,
+                major=9,
+                regs_per_multiprocessor=65536,
+                max_threads_per_multi_processor=2048,
+                max_threads_per_block=1024,
+                warp_size=32,
+            )
+        }
+        observed_max_xblock = dict.fromkeys(CUDA_HEURISTIC_MAX_XBLOCK, 0)
+
+        def record(kind, configs):
+            xblock = max(cfg.kwargs.get("XBLOCK", 1) for cfg in configs)
+            observed_max_xblock[kind] = max(observed_max_xblock[kind], xblock)
+
+        reduction_hints = (
+            ReductionHint.INNER,
+            ReductionHint.OUTER,
+            ReductionHint.OUTER_TINY,
+            ReductionHint.DEFAULT,
+        )
+        for max_autotune in (False, True):
+            for x in (1 << 10, 1 << 16, 1 << 24):
+                pointwise_meta = {"max_autotune_pointwise": max_autotune}
+                for kind, size_hints in (
+                    ("pointwise_1d", {"x": x}),
+                    ("pointwise_2d", {"y": 2, "x": x}),
+                    ("pointwise_3d", {"z0_": 2, "y": 2, "x": x}),
+                ):
+                    configs = pointwise.get_configs(
+                        size_hints,
+                        1024,
+                        triton_config,
+                        [],
+                        inductor_meta=pointwise_meta,
+                    )
+                    record(kind, configs)
+
+                for rnumel in (1, 2, 16, 4096):
+                    for reduction_hint in reduction_hints:
+                        meta = {
+                            "reduction_hint": reduction_hint,
+                            "max_autotune_reduction": max_autotune,
+                            "num_load": 2,
+                            "num_reduction": 1,
+                        }
+                        configs = reduction.get_configs(
+                            size_hints={"x": x, "r0_": rnumel},
+                            inductor_meta=meta,
+                            triton_meta=triton_meta,
+                        )
+                        record("looped_reduction", configs)
+
+                        # A y tree only appears under config.triton.tile_reductions.
+                        tiling_scores = {"y": 1.0, "x": 1000.0, "r0_": 1.0}
+                        configs = reduction.get_configs(
+                            size_hints={"y": 2, "x": x, "r0_": rnumel},
+                            inductor_meta=meta | {"tiling_scores": tiling_scores},
+                            triton_meta=triton_meta,
+                        )
+                        record("tiled_looped_reduction", configs)
+
+                        configs = reduction.get_persistent_configs(
+                            size_hints={"x": x, "r0_": rnumel},
+                            reduction_hint=reduction_hint,
+                            inductor_meta={"max_autotune_reduction": max_autotune},
+                            triton_meta=triton_meta,
+                        )
+                        if rnumel >= 4:
+                            record("persistent_reduction", configs)
+                        else:
+                            record("persistent_reduction_small_rnumel", configs)
+
+        self.assertEqual(observed_max_xblock, CUDA_HEURISTIC_MAX_XBLOCK)
+
+    @requires_cuda_and_triton
+    @skipIfRocm
+    @requires_gpu_with_enough_memory(2 * 1024**3)
+    def test_max_xblock_drops_xmask_for_dynamic_pointwise(self):
+        from torch._inductor.utils import run_and_get_code
+
+        def residual_sum(states, weights):
+            return (states * weights).sum(dim=1)
+
+        states = torch.randn(16, 7, 7168, device="cuda", dtype=torch.float32)
+        weights = torch.randn(16, 7, 1, device="cuda", dtype=torch.float32)
+        torch._dynamo.mark_dynamic(states, 0)
+        torch._dynamo.mark_dynamic(weights, 0)
+        compiled_fn = torch.compile(
+            residual_sum, fullgraph=True, options={"coordinate_descent_tuning": True}
+        )
+        out, codes = run_and_get_code(compiled_fn, states, weights)
+        self.assertEqual(out, residual_sum(states, weights))
+        code = "\n".join(codes)
+        self.assertIn("'max_xblock': 1024", code)
+        self.assertIn("xmask = tl.full([XBLOCK], True, tl.int1)", code)
+        self.assertNotIn("xmask = xindex < xnumel", code)
+
+        for tokens in (1, 3, 7, 17):
+            test_states = torch.randn(
+                tokens, 7, 7168, device="cuda", dtype=torch.float32
+            )
+            test_weights = torch.randn(tokens, 7, 1, device="cuda", dtype=torch.float32)
+            self.assertEqual(
+                compiled_fn(test_states, test_weights),
+                residual_sum(test_states, test_weights),
+            )
+
+    @requires_cuda_and_triton
+    @skipIfRocm
+    @requires_gpu_with_enough_memory(2 * 1024**3)
+    def test_max_xblock_drops_xmask_for_dynamic_persistent_reduction(self):
+        from torch._inductor.utils import run_and_get_code
+
+        def combine(routed, indices, scores):
+            return (routed[indices] * scores.unsqueeze(-1)).sum(dim=1)
+
+        routed = torch.randn(16 * 8, 2048, device="cuda", dtype=torch.float32)
+        indices = torch.randint(0, 16 * 8, (16, 8), device="cuda", dtype=torch.int64)
+        scores = torch.randn(16, 8, device="cuda", dtype=torch.float32)
+        torch._dynamo.mark_dynamic(routed, 0)
+        torch._dynamo.mark_dynamic(indices, 0)
+        torch._dynamo.mark_dynamic(scores, 0)
+        compiled_fn = torch.compile(combine, fullgraph=True)
+        out, codes = run_and_get_code(compiled_fn, routed, indices, scores)
+        self.assertEqual(out, combine(routed, indices, scores))
+        code = "\n".join(codes)
+        self.assertIn("'max_xblock': 2048", code)
+        self.assertIn("xmask = tl.full([XBLOCK], True, tl.int1)", code)
+        self.assertNotIn("xmask = xindex < xnumel", code)
+
+        for tokens in (1, 3, 7, 17):
+            test_routed = torch.randn(
+                tokens * 8, 2048, device="cuda", dtype=torch.float32
+            )
+            test_indices = torch.randint(
+                0, tokens * 8, (tokens, 8), device="cuda", dtype=torch.int64
+            )
+            test_scores = torch.randn(tokens, 8, device="cuda", dtype=torch.float32)
+            self.assertEqual(
+                compiled_fn(test_routed, test_indices, test_scores),
+                combine(test_routed, test_indices, test_scores),
+            )
+
+    @requires_cuda_and_triton
+    @skipIfRocm
+    @requires_gpu_with_enough_memory(2 * 1024**3)
+    def test_max_xblock_drops_xmask_for_static_looped_reduction(self):
+        from torch._inductor.utils import run_and_get_code
+
+        values = torch.randn(512, 8192, device="cuda", dtype=torch.float32)
+        out, codes = run_and_get_code(
+            torch.compile(lambda tensor: tensor.sum(dim=1), fullgraph=True), values
+        )
+        self.assertEqual(out, values.sum(dim=1), atol=1e-4, rtol=1e-4)
+        code = "\n".join(codes)
+        self.assertIn("'max_xblock': 512", code)
+        self.assertNotIn("xmask = xindex < xnumel", code)
+
+    @requires_cuda_and_triton
+    @skipIfRocm
+    @requires_gpu_with_enough_memory(2 * 1024**3)
+    def test_max_xblock_respects_2d_pointwise_heuristic_floor(self):
+        from torch._inductor.utils import run_and_get_code
+
+        # 2D pointwise with y=2, x=3072 keeps 2048 floor (does not clip to 1024).
+        lhs = torch.randn(2, 3072, device="cuda", dtype=torch.float32)
+        rhs = torch.randn(3072, 2, device="cuda", dtype=torch.float32)
+        out, codes = run_and_get_code(
+            torch.compile(lambda a, b: a + b.t(), fullgraph=True), lhs, rhs
+        )
+        self.assertEqual(out, lhs + rhs.t())
+        self.assertNotIn("'max_xblock': 1024", "\n".join(codes))
+
+    @requires_cuda_and_triton
+    @skipIfRocm
+    @requires_gpu_with_enough_memory(2 * 1024**3)
+    def test_max_xblock_skipped_for_non_multiple_and_split_scan(self):
+        from torch._inductor.utils import run_and_get_code
+
+        def residual_sum(states, weights):
+            return (states * weights).sum(dim=1)
+
+        # Non-multiple dynamic dim (7000) keeps dynamic xmask and sets no max_xblock.
+        states = torch.randn(16, 7, 7000, device="cuda", dtype=torch.float32)
+        weights = torch.randn(16, 7, 1, device="cuda", dtype=torch.float32)
+        torch._dynamo.mark_dynamic(states, 0)
+        torch._dynamo.mark_dynamic(weights, 0)
+        out, codes = run_and_get_code(
+            torch.compile(residual_sum, fullgraph=True), states, weights
+        )
+        self.assertEqual(out, residual_sum(states, weights))
+        code = "\n".join(codes)
+        self.assertNotIn("max_xblock", code)
+        self.assertIn("xmask = xindex < xnumel", code)
+
+        # Split scan (XBLOCK fixed at 1) with xnumel=1024 sets no max_xblock.
+        torch._dynamo.reset()
+        scan_input = torch.randn(4096, 1024, device="cuda", dtype=torch.float32)
+        out_scan, codes_scan = run_and_get_code(
+            torch.compile(lambda tensor: tensor.cumsum(0), fullgraph=True), scan_input
+        )
+        self.assertEqual(out_scan, scan_input.cumsum(0), atol=1e-3, rtol=1e-3)
+        code_scan = "\n".join(codes_scan)
+        self.assertIn("SplitScanGrid", code_scan)
+        self.assertNotIn("max_xblock", code_scan)
+
+    @requires_cuda_and_triton
+    @skipIfRocm
+    @requires_gpu_with_enough_memory(2 * 1024**3)
+    def test_max_xblock_raises_when_min_xblock_exceeds_cap(self):
+        from torch._inductor.codegen.triton import TritonKernel
+
+        orig_meta = TritonKernel.inductor_meta_per_kernel
+
+        def meta_with_high_min_xblock(kernel):
+            kernel.min_xblock = 2048
+            return orig_meta(kernel)
+
+        states = torch.randn(16, 7, 7168, device="cuda", dtype=torch.float32)
+        weights = torch.randn(16, 7, 1, device="cuda", dtype=torch.float32)
+        torch._dynamo.mark_dynamic(states, 0)
+        torch._dynamo.mark_dynamic(weights, 0)
+        with (
+            patch.object(
+                TritonKernel, "inductor_meta_per_kernel", meta_with_high_min_xblock
+            ),
+            self.assertRaisesRegex(
+                Exception, "min_xblock=2048 exceeds max_xblock=1024"
+            ),
+        ):
+            torch.compile(lambda a, b: (a * b).sum(dim=1), fullgraph=True)(
+                states, weights
+            )
 
 
 if __name__ == "__main__":

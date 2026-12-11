@@ -781,6 +781,13 @@ class CachingAutotuner(KernelInterface):
             size_hints, fn, self.inductor_meta, heuristic_type
         )
         self.configs = [cached_config] if cached_config else configs
+        if (max_xblock := self.inductor_meta.get("max_xblock")) is not None:
+            for cfg in self.configs:
+                if cfg.kwargs.get("XBLOCK", 1) > max_xblock:
+                    raise RuntimeError(
+                        f"Config XBLOCK={cfg.kwargs['XBLOCK']} exceeds max_xblock={max_xblock} "
+                        f"for kernel {self.inductor_meta.get('kernel_name')!r}"
+                    )
 
         self.heuristic_type = heuristic_type
         self.custom_kernel = custom_kernel
@@ -4123,6 +4130,8 @@ def cached_autotune(
         configs = _enforce_reduction_config_block_minimums(
             configs, size_hints, inductor_meta
         )
+    if (max_xblock := inductor_meta.get("max_xblock")) is not None:
+        configs = _enforce_max_xblock(configs, max_xblock)
     configs = unique_configs(configs)
     shared = {
         "filename": filename,
@@ -4151,6 +4160,13 @@ def cached_autotune(
         if pinned is None:
             return unpinned()(fn)
         config = config_from_dict(pinned)
+        if (
+            max_xblock := inductor_meta.get("max_xblock")
+        ) is not None and config.kwargs.get("XBLOCK", 1) > max_xblock:
+            raise ValueError(
+                f"Pinned XBLOCK={config.kwargs['XBLOCK']} exceeds max_xblock={max_xblock} "
+                f"for kernel {name!r}"
+            )
         meta = {k: v for k, v in inductor_meta.items() if k not in _RETUNING_META}
         # A copy of triton_meta, which _cached_autotune pops from and the fallback reuses.
         kernel = _cached_autotune(
@@ -4410,6 +4426,31 @@ def _enforce_native_matmul_config_min_xblock(
         adjusted_configs.append(cfg)
 
     return unique_configs(adjusted_configs)
+
+
+def _enforce_max_xblock(configs: list[Config], max_xblock: int) -> list[Config]:
+    """Filter or clamp configs so every launched `XBLOCK <= max_xblock`.
+
+    Drops configs above `max_xblock` when valid ones remain; clamps all configs
+    to `max_xblock` only when every candidate exceeds the cap (e.g. custom or
+    `max_autotune` config lists):
+
+        XBLOCKs [512, 2048], max_xblock=1024  -> [512]
+        XBLOCKs [2048, 4096], max_xblock=1024 -> [1024, 1024]
+    """
+    valid = [cfg for cfg in configs if cfg.kwargs.get("XBLOCK", 1) <= max_xblock]
+    if len(valid) == len(configs):
+        return configs
+
+    if valid:
+        return valid
+
+    clamped: list[Config] = []
+    for cfg in configs:
+        new_cfg = copy.deepcopy(cfg)
+        new_cfg.kwargs["XBLOCK"] = max_xblock
+        clamped.append(new_cfg)
+    return clamped
 
 
 def _enforce_reduction_config_block_minimums(
