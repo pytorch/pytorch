@@ -90,6 +90,9 @@ from torch.fx.experimental.symbolic_shapes import (
     is_symbolic,
     ShapeEnv,
     Specialization,
+    StatelessSymbolicContext,
+    SubclassSymbolicContext,
+    SymbolicContext,
     SYMPY_INTERP,
     uninteresting_files,
 )
@@ -730,6 +733,28 @@ class OutputGraphCommon(OutputGraphGuardsState):
         # when building guards, so technically necessary to include here.
         # It is unclear whether we should include packaging altogether.
         raise NotImplementedError
+
+
+def _without_view_base_context(context: SymbolicContext) -> SymbolicContext:
+    """Copy `context` without view base contexts, so a view's `_base` gets new symbols.
+
+    Dynamo does not guard `_base`, so a later call can pass a different base:
+
+        traced:     x = torch.randn(4, 6)[:, :3]    x._base context: static (4, 6)
+        later call: x = torch.randn(32, 6)[:, :3]   x._base (32, 6) fails that context
+    """
+    if isinstance(context, SubclassSymbolicContext):
+        return dataclasses.replace(
+            context,
+            view_base_context=None,
+            inner_contexts={
+                attr: _without_view_base_context(inner)
+                for attr, inner in context.inner_contexts.items()
+            },
+        )
+    if isinstance(context, StatelessSymbolicContext):
+        return dataclasses.replace(context, view_base_context=None)
+    return context
 
 
 def is_noop_graph(gm: torch.fx.GraphModule) -> bool:
@@ -3451,6 +3476,41 @@ class OutputGraph(OutputGraphCommon):
                             shape_env.replace(arg.example.node.expr), i
                         )
 
+                # The backed integer symbols among them, hinted with each call's sizes.
+                hinted_size_inputs = [
+                    (symbol, i)
+                    for symbol, i in size_input_index.items()
+                    if isinstance(symbol, sympy.Symbol)
+                    and isinstance(
+                        shape_env.backed_var_to_val.get(symbol), sympy.Integer
+                    )
+                ]
+
+                # A specialization can compile on a later call, from tensors Dynamo never
+                # fakified. Without their symbolic contexts, AOTAutograd would make every
+                # dim dynamic, including the dims that are static in this graph.
+                symbolic_contexts: list[SymbolicContext | None] = []
+                for arg in self.graphargs:
+                    context = (
+                        self.tracing_context.tensor_to_context.get(arg.example)
+                        if isinstance(arg.example, torch.Tensor)
+                        else None
+                    )
+                    symbolic_contexts.append(
+                        _without_view_base_context(context)
+                        if context is not None
+                        else None
+                    )
+
+                # Size inputs keep their traced symbols too. A new symbol would not
+                # equal the tensor dims it was read from: `y[x.shape[0]:]` would lose
+                # x's size.
+                traced_size_inputs = [
+                    (i, arg.example, arg.source)
+                    for i, arg in enumerate(self.graphargs)
+                    if isinstance(arg.example, torch.SymInt)
+                ]
+
                 for specialization in specializations:
                     marked_symbol = shape_env.source_to_var.get(
                         specialization.source.name
@@ -3522,25 +3582,95 @@ class OutputGraph(OutputGraphCommon):
                             specialization,
                         ) in specialization_guards:
                             if check_fn(read_size(args)):
-                                if specialization in specialization_cache:
-                                    return specialization_cache[specialization](
-                                        *args, **kwargs
-                                    )
-
-                                with self.shape_env.patch_source_specialization(
-                                    specialization.source, specialization.check_fn
-                                ):
-                                    # Modify gm so AOTAutogradCache key changes per specialization
-                                    gm.meta["specialization"] = specialization
-                                    example_inputs: list[Tensor] = list(args)
-                                    with tracing(self.tracing_context):
-                                        specialization_cache[specialization] = (
-                                            self.call_user_compiler(gm, example_inputs)
-                                        )
-
-                                return specialization_cache[specialization](
-                                    *args, **kwargs
+                                compiled_specialization = specialization_cache.get(
+                                    specialization
                                 )
+                                if compiled_specialization is not None:
+                                    return compiled_specialization(*args, **kwargs)
+
+                                from .convert_frame import (
+                                    _clear_fake_mode_weakrefs,
+                                    _should_clear_compile_context_weakrefs,
+                                    compile_lock,
+                                )
+
+                                with compile_lock:
+                                    compiled_specialization = specialization_cache.get(
+                                        specialization
+                                    )
+                                    if compiled_specialization is None:
+                                        # Hint with the sizes that selected the specialization,
+                                        # so a range like `s > N` is not compiled and tuned for
+                                        # the generic graph's sizes.
+                                        size_hints = {
+                                            symbol: args[i]
+                                            for symbol, i in hinted_size_inputs
+                                        }
+
+                                        with self.shape_env.patch_source_specialization(
+                                            specialization.source,
+                                            specialization.check_fn,
+                                            hints=size_hints,
+                                        ):
+                                            # Modify gm so AOTAutogradCache key changes per specialization
+                                            gm.meta["specialization"] = specialization
+                                            example_inputs: list[Any] = list(args)
+
+                                            for (
+                                                i,
+                                                traced_size,
+                                                source,
+                                            ) in traced_size_inputs:
+                                                # Hint with this call's value, like the tensor dims.
+                                                example_inputs[i] = (
+                                                    self.shape_env.create_symintnode(
+                                                        traced_size.node.expr,
+                                                        hint=args[i],
+                                                        source=source,
+                                                    )
+                                                )
+
+                                            for arg, context in zip(
+                                                args, symbolic_contexts
+                                            ):
+                                                if context is not None:
+                                                    self.tracing_context.tensor_to_context[
+                                                        arg
+                                                    ] = context
+
+                                            try:
+                                                with tracing(self.tracing_context):
+                                                    compiled_specialization = (
+                                                        self.call_user_compiler(
+                                                            gm, example_inputs
+                                                        )
+                                                    )
+                                                specialization_cache[specialization] = (
+                                                    compiled_specialization
+                                                )
+                                            finally:
+                                                # Drop this call's weak refs, as the end of a Dynamo
+                                                # compile does: they make torch.utils.swap_tensors
+                                                # raise on this call's tensors and parameters.
+                                                for arg, context in zip(
+                                                    args, symbolic_contexts
+                                                ):
+                                                    if context is not None:
+                                                        self.tracing_context.tensor_to_context.pop(
+                                                            arg, None
+                                                        )
+
+                                                if (
+                                                    self.compiler_fn is not None
+                                                    and _should_clear_compile_context_weakrefs(
+                                                        self.compiler_fn
+                                                    )
+                                                ):
+                                                    _clear_fake_mode_weakrefs(
+                                                        self.tracing_context.fake_mode
+                                                    )
+
+                                return compiled_specialization(*args, **kwargs)
                         return compiled_fn(*args, **kwargs)
 
                     installed_fn = specialized_dispatch

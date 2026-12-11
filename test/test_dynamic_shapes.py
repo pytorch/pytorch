@@ -7984,6 +7984,178 @@ class ShapeEnvAxiomCacheInvalidationTest(TestCase):
             )
 
 
+class ShapeEnvPatchedHintCacheTest(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    @skipIfTorchDynamo("directly exercises ShapeEnv caches")
+    def test_patched_hints_refresh_cached_hints(self):
+        from torch._dynamo.source import ConstantSource
+
+        shape_env = ShapeEnv()
+        source = ConstantSource("rows")
+        s0 = shape_env.create_symbol(4, source=source, dynamic_dim=DimDynamic.DYNAMIC)
+        u0 = shape_env.create_unbacked_symint().node.expr
+        # The specialization repeats known axioms, so it adds none.
+        known = shape_env.get_implications(shape_env.simplify(sympy.Gt(s0, 2)))
+        shape_env.axioms.update(dict(known))
+
+        def cached_hints():
+            return (
+                shape_env._maybe_evaluate_static(s0, compute_hint=True),
+                shape_env.guarding_hint_or_throw(s0),
+                shape_env.size_hint(s0 + 1),
+                shape_env.optimization_hint(s0 + u0) - shape_env.optimization_hint(u0),
+            )
+
+        self.assertEqual(cached_hints(), (4, 4, 5, 4))
+        with shape_env.patch_source_specialization(
+            source, lambda s: s > 2, hints={s0: 32}
+        ):
+            self.assertEqual(cached_hints(), (32, 32, 33, 32))
+        self.assertEqual(cached_hints(), (4, 4, 5, 4))
+
+    @skipIfTorchDynamo("directly exercises ShapeEnv caches")
+    def test_each_patch_decides_with_its_own_axioms_and_hints(self):
+        from torch._dynamo.source import ConstantSource
+
+        shape_env = ShapeEnv()
+        source = ConstantSource("rows")
+        s0 = shape_env.create_symbol(4, source=source, dynamic_dim=DimDynamic.DYNAMIC)
+        # Dynamo freezes the ShapeEnv once the generic graph's guards are built.
+        shape_env.freeze()
+
+        # Per patch: s0 > 16 by evaluate_expr and by a runtime assert, s0's replacement.
+        # The first patch decides s0 > 16 from its hint, which adds a guard on s0.
+        decisions = []
+        for check_fn, hint in (
+            (lambda s: s > 20, 32),
+            (lambda s: s < 10, 8),
+            (lambda s: s == 32, 32),
+        ):
+            with shape_env.patch_source_specialization(
+                source, check_fn, hints={s0: hint}
+            ):
+                self.assertTrue(shape_env.specialization_axioms)
+                decisions.append(
+                    (
+                        bool(shape_env.evaluate_expr(sympy.Gt(s0, 16))),
+                        shape_env.guard_or_defer_runtime_assert(
+                            sympy.Gt(s0, 16), "rows > 16"
+                        ),
+                        shape_env.replacements.get(s0),
+                    )
+                )
+        self.assertEqual(
+            decisions, [(True, True, None), (False, False, None), (True, True, 32)]
+        )
+        # The restore leaves no guard and no FX graph cache key part behind.
+        self.assertEqual(shape_env.guards, [])
+        self.assertFalse(shape_env.specialization_axioms)
+        self.assertTrue(shape_env.frozen)
+
+    @skipIfTorchDynamo("directly exercises ShapeEnv replacement hinting")
+    def test_patched_hints_derive_replaced_symbols(self):
+        from torch._dynamo.source import ConstantSource
+
+        shape_env = ShapeEnv(duck_shape=False)
+        source0 = ConstantSource("s0")
+        s0 = shape_env.create_symbol(4, source=source0, dynamic_dim=DimDynamic.DYNAMIC)
+        s1 = shape_env.create_symbol(
+            5, source=ConstantSource("s1"), dynamic_dim=DimDynamic.DYNAMIC
+        )
+        s2 = shape_env.create_symbol(
+            10, source=ConstantSource("s2"), dynamic_dim=DimDynamic.DYNAMIC
+        )
+        s_half = shape_env.create_symbol(
+            2, source=ConstantSource("s_half"), dynamic_dim=DimDynamic.DYNAMIC
+        )
+        s_div = shape_env.create_symbol(
+            2, source=ConstantSource("s_div"), dynamic_dim=DimDynamic.DYNAMIC
+        )
+        s_denom = shape_env.create_symbol(
+            2, source=ConstantSource("s_denom"), dynamic_dim=DimDynamic.DYNAMIC
+        )
+        s_float = shape_env.create_symbol(
+            2.0, source=ConstantSource("s_float"), dynamic_dim=DimDynamic.DYNAMIC
+        )
+
+        # Insert s2 before s1 to exercise chained replacement resolution regardless of order.
+        shape_env.replacements[s2] = 2 * s1
+        shape_env.replacements[s1] = s0 + 1
+        shape_env.replacements[s_half] = s0 / 2
+        shape_env.replacements[s_div] = FloorDiv(s0, s_denom)
+        shape_env.replacements[s_float] = 2 * s0
+        shape_env.freeze()
+
+        with shape_env.patch_source_specialization(
+            source0, lambda s: s == 15, hints={s0: 15, s_denom: 0}
+        ):
+            # Path compression narrows s2 to [32, 32]; its derived hint must match.
+            self.assertEqual(shape_env.replace(s2), 32)
+            self.assertEqual(shape_env.backed_var_to_val[s1], 16)
+            self.assertEqual(shape_env.backed_var_to_val[s2], 32)
+            # Non-integer (15/2), division-by-zero, and float symbols keep their hints.
+            self.assertEqual(shape_env.backed_var_to_val[s_half], 2)
+            self.assertEqual(shape_env.backed_var_to_val[s_div], 2)
+            self.assertEqual(shape_env.backed_var_to_val[s_float], sympy.Float(2.0))
+
+        self.assertEqual(shape_env.backed_var_to_val[s0], 4)
+        self.assertEqual(shape_env.backed_var_to_val[s1], 5)
+        self.assertEqual(shape_env.backed_var_to_val[s2], 10)
+        self.assertEqual(shape_env.backed_var_to_val[s_denom], 2)
+
+    @skipIfTorchDynamo("directly exercises ShapeEnv state restoration")
+    def test_patch_restores_deferred_asserts_ranges_and_error_state(self):
+        from torch._dynamo.source import ConstantSource
+
+        # Deferred runtime asserts and cached equality graphs must not leak out of a patch.
+        shape_env = ShapeEnv(prefer_deferred_runtime_asserts_over_guards=True)
+        source = ConstantSource("rows")
+        s0 = shape_env.create_symbol(4, source=source, dynamic_dim=DimDynamic.DYNAMIC)
+        shape_env.freeze()
+
+        with shape_env.patch_source_specialization(
+            source, lambda s: s > 20, hints={s0: 32}
+        ):
+            shape_env.guard_or_defer_runtime_assert(sympy.Gt(s0, 16), "rows > 16")
+            self.assertEqual(shape_env.num_deferred_runtime_asserts, 1)
+
+        self.assertEqual(shape_env.num_deferred_runtime_asserts, 0)
+        self.assertEqual(shape_env.deferred_runtime_asserts, {})
+        self.assertIsNone(shape_env._equality_graph)
+        self.assertIsNone(shape_env._unbacked_replacements)
+
+        # constrain_symbol_range's LRU cache must clear so later patches still narrow ranges.
+        shape_env2 = ShapeEnv()
+        source2 = ConstantSource("rows2")
+        s1 = shape_env2.create_symbol(4, source=source2, dynamic_dim=DimDynamic.DYNAMIC)
+        with shape_env2.patch_source_specialization(
+            source2, lambda s: s > 20, hints={s1: 32}
+        ):
+            shape_env2.constrain_symbol_range(s1, 21, 100)
+            self.assertEqual(shape_env2.var_to_range[s1], ValueRanges(21, 100))
+
+        with shape_env2.patch_source_specialization(
+            source2, lambda s: s > 10, hints={s1: 25}
+        ):
+            shape_env2.constrain_symbol_range(s1, 21, 100)
+            self.assertEqual(shape_env2.var_to_range[s1], ValueRanges(21, 100))
+
+        # If _set_backed_hints fails, earlier mutations in patch_source_specialization roll back.
+        shape_env3 = ShapeEnv()
+        source3 = ConstantSource("rows3")
+        shape_env3.create_symbol(4, source=source3, dynamic_dim=DimDynamic.DYNAMIC)
+        with self.assertRaises(KeyError):
+            with shape_env3.patch_source_specialization(
+                source3, lambda s: s == 32, hints={sympy.Symbol("unknown"): 32}
+            ):
+                pass
+        self.assertEqual(shape_env3.replacements, {})
+        self.assertEqual(shape_env3.axioms, {})
+        self.assertFalse(shape_env3.specialization_axioms)
+        self.assertFalse(shape_env3.frozen)
+
+
 class ShapeEnvFallbackCacheTest(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
