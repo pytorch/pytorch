@@ -2259,6 +2259,10 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
 
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8 or IS_WINDOWS, f8_msg)
     @parametrize("wrap_v2", [True, False])
+    # CUDA rejects bias when the scaled matmul output dtype is float32.
+    @skipCUDAIf(True, "FP32 output with bias is not supported on CUDA")
+    # MPS rejects FP32 output with bias and has no legacy _scaled_mm kernel.
+    @skipMPS
     def test_scaled_mm_row_wise_fp32_out_with_bias(self, wrap_v2, device):
         M, K, N = 16, 32, 48
         input_dtype = e4m3_type
