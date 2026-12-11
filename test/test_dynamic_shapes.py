@@ -5402,6 +5402,44 @@ def forward(self, arg0_1: "i64[2][1]cpu", arg1_1: "Sym(u2)", arg2_1: "Sym(u3)", 
 
     @fresh_cache()
     @torch._dynamo.config.patch("capture_scalar_outputs", True)
+    def test_unbacked_chained_slice(self):
+        # https://github.com/pytorch/pytorch/issues/207456
+        # The first data-dependent slice's storage offset does not appear in
+        # the final output metadata, but it is still a fresh unbacked symbol.
+        def f(x, xs):
+            u0, u1 = xs.tolist()
+            return x[:, :, u0 : u0 + 4, :][:, :, :, u1 : u1 + 2]
+
+        x = torch.randn(4, 8, 8, 8)
+        fn = torch.compile(f, fullgraph=True, backend="inductor")
+        for xs in (
+            torch.tensor([1, 0]),
+            torch.tensor([4, 0]),
+            torch.tensor([-6, -6]),
+        ):
+            self.assertTrue(torch.allclose(fn(x, xs), f(x, xs)))
+
+    @fresh_cache()
+    @torch._dynamo.config.patch("capture_scalar_outputs", True)
+    def test_unbacked_chained_select(self):
+        # https://github.com/pytorch/pytorch/issues/207456
+        # A data-dependent select's storage offset is dropped by the following
+        # data-dependent slice, so there is no value to bind to it.
+        def f(x, xs):
+            u0, u1 = xs.tolist()
+            return x[u0, u1 : u1 + 2]
+
+        x = torch.randn(4, 8, 8)
+        fn = torch.compile(f, fullgraph=True, backend="inductor")
+        for xs in (
+            torch.tensor([1, 0]),
+            torch.tensor([3, 6]),
+            torch.tensor([-2, -6]),
+        ):
+            self.assertTrue(torch.allclose(fn(x, xs), f(x, xs)))
+
+    @fresh_cache()
+    @torch._dynamo.config.patch("capture_scalar_outputs", True)
     @torch._inductor.config.patch("cpp_wrapper", True)
     def test_unbacked_slice_with_step_cpp_wrapper(self):
         self.test_unbacked_slice_with_step()
