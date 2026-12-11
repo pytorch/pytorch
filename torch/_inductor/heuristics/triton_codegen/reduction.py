@@ -222,6 +222,7 @@ class ReductionHeuristic(CodegenConfigHeuristics):
         from torch._inductor.runtime.triton_heuristics import (
             _enforce_native_matmul_config_min_xblock,
             get_total_reduction_numel,
+            is_deterministic_mode,
             make_matmul_triton_config,
             triton_config_reduction,
             triton_native_bmm_configs,
@@ -341,6 +342,21 @@ class ReductionHeuristic(CodegenConfigHeuristics):
                 1, sm103_r0, num_warps=max(sm103_r0 // (warp_size * 16), 1)
             )
 
+        extra_configs: list[Config] = []
+        if (
+            triton_meta["device"].cc in (100, 103)  # B200/GB200, B300/GB300
+            and "y" not in size_hints
+            and not is_deterministic_mode(inductor_meta)
+        ):
+            # Autotuning config derived from comprehensively benchmarking inductor
+            # kernels in 13 top ads models on GB300
+            if reduction_hint == ReductionHint.INNER:
+                extra_configs.append(make_config(8, 128, num_warps=8))
+            elif reduction_hint == ReductionHint.OUTER:
+                extra_configs.append(make_config(32, 32, num_warps=2))
+            elif reduction_hint == ReductionHint.DEFAULT:
+                extra_configs.append(make_config(8, 256, num_warps=2))
+
         tiny_config = make_config(
             2 * (256 // rnumel) if rnumel <= 256 else 1,
             min(rnumel, MAX_R0_BLOCK),
@@ -433,11 +449,11 @@ class ReductionHeuristic(CodegenConfigHeuristics):
             if sm103_config is not None:
                 # Adding B300/GB300 config as autotuning option
                 inner_configs.append(sm103_config)
-            return configs + inner_configs
+            return configs + inner_configs + extra_configs
         elif reduction_hint == ReductionHint.OUTER:
-            return configs + [outer_config]
+            return configs + [outer_config] + extra_configs
         elif reduction_hint == ReductionHint.OUTER_TINY:
-            return configs + [tiny_config]
+            return configs + [tiny_config] + extra_configs
 
         result_configs = (
             configs
@@ -450,6 +466,7 @@ class ReductionHeuristic(CodegenConfigHeuristics):
                 make_config(64, 4, num_warps=8),
             ]
             + scalar_acc_configs
+            + extra_configs
         )
 
         return self._finalize_configs(
@@ -467,6 +484,7 @@ class ReductionHeuristic(CodegenConfigHeuristics):
         """Generate persistent reduction autotuning configs."""
         from torch._inductor.runtime.triton_heuristics import (
             get_total_reduction_numel,
+            is_deterministic_mode,
             make_matmul_triton_config,
             triton_config_reduction,
             triton_config_tiled_reduction,
@@ -652,6 +670,25 @@ class ReductionHeuristic(CodegenConfigHeuristics):
             configs = configs[-1:]
         elif reduction_hint == ReductionHint.OUTER_TINY:
             configs = tiny_configs
+
+        if (
+            triton_meta["device"].cc in (100, 103)  # B200/GB200, B300/GB300
+            and reduction_hint == ReductionHint.INNER
+            and "y" not in size_hints
+            and not is_deterministic_mode(inductor_meta)
+        ):
+            # Autotuning config derived from comprehensively benchmarking inductor
+            # kernels in 13 top ads models on GB300
+            configs = configs + [
+                triton_config_reduction(
+                    size_hints,
+                    1,
+                    rnumel,
+                    num_warps=1,
+                    min_num_warps=1,
+                    warp_size=warp_size,
+                )
+            ]
 
         if max_autotune_enabled and "y" not in size_hints:
             configs = unique_configs(
@@ -1033,16 +1070,10 @@ class XPUReductionHeuristic(ReductionHeuristic):
     ) -> list[Config]:
         from torch._inductor.runtime.triton_heuristics import triton_config_reduction
 
-        # TODO(Intel): CUDA uses num_warps = 1 to disable shared memory.
-        # We apply different configurations from #168335.
-        # We currently let cost model in Triton to decide whether to use
-        # shared memory.
-        loads_and_stores = inductor_meta.get("num_load", 0) + inductor_meta.get(
-            "num_store", 0
-        )
-        x_block = 8
-        if xnumel // x_block < 128 or loads_and_stores >= 5:
-            x_block = 1
+        # XBLOCK=8 vs 1 depends on rnumel and register pressure in ways a static
+        # rule has not captured. let autotune pick the best one to avoid regression.
+        # TODO(Intel): deterministic mode currently falls back to XBLOCK=1
+        # Need to design an XPU heuristic for persistent inner reductions.
         return [
             triton_config_reduction(
                 size_hints,
@@ -1054,4 +1085,5 @@ class XPUReductionHeuristic(ReductionHeuristic):
                 reduction_hint=None,
                 warp_size=warp_size,
             )
+            for x_block in (8, 1)
         ]

@@ -5459,11 +5459,13 @@ def forward(self, L_x_ : torch.Tensor, s77 : torch.SymInt, s27 : torch.SymInt):
     cos = l_x_.cos();  l_x_ = None
     return (cos,)""",
         )
+        from torch._subclasses.fake_tensor import get_fake_mode, is_fake_tensor
+
         for node in graph.graph.nodes:
-            if "example_value" in node.meta and isinstance(
-                node.meta["example_value"], torch._subclasses.fake_tensor.FakeTensor
+            if "example_value" in node.meta and is_fake_tensor(
+                node.meta["example_value"]
             ):
-                shape_env = node.meta["example_value"].fake_mode.shape_env
+                shape_env = get_fake_mode(node.meta["example_value"]).shape_env
                 lower_ranges = [val.lower for val in shape_env.var_to_range.values()]
                 self.assertTrue(lower_ranges == [4, 2])
 
