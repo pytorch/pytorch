@@ -4344,7 +4344,8 @@ class TestPrecompileNumerics(TestCase):
             out = next(
                 arg for arg in args if isinstance(arg, torch.Tensor) and arg is not x
             )
-            payload, tuning = _runtime_cache._freeze_triton_kernel("source", [kernel])
+            frozen = _runtime_cache._freeze_triton_kernel("source", [kernel])
+            payload, tuning, _ = frozen
             self.assertTrue(tuning)
             _runtime_cache._frozen_triton_kernels["source"] = payload
             with (
@@ -8767,7 +8768,7 @@ class TestPrecompileRuntimeCache(TestCase):
         original_launchers = kernel.launchers
         original_fn = kernel.fn.fn
         with mock.patch.object(StaticTritonCompileResult, "reload_cubin_path"):
-            payload, _ = _freeze_triton_kernel("source", [unexecuted, kernel])
+            payload, *_ = _freeze_triton_kernel("source", [unexecuted, kernel])
         saved = pickle.loads(payload)
         self.assertEqual(saved.cache_key, "source")
         self.assertEqual(saved.kernel.compile_results[0].config.kwargs, {"XBLOCK": 64})
@@ -8841,8 +8842,8 @@ class TestPrecompileRuntimeCache(TestCase):
         # A sibling that finished tuning, recorded later and never fast-path cached.
         tuned = _static_runtime_kernel(256)
         tuned._cached_launcher = None
-        payload, tuning = _freeze_triton_kernel("source", [kernel])
-        sibling, sibling_tuning = _freeze_triton_kernel("source", [kernel, tuned])
+        payload, tuning, _ = _freeze_triton_kernel("source", [kernel])
+        sibling, sibling_tuning, _ = _freeze_triton_kernel("source", [kernel, tuned])
         saved = pickle.loads(payload).kernel
         blocks = [result.config.kwargs["XBLOCK"] for result in saved.compile_results]
         self.assertEqual(blocks, [32, 64, 128])
@@ -8866,7 +8867,10 @@ class TestPrecompileRuntimeCache(TestCase):
     @unittest.skipUnless(HAS_TRITON, "requires Triton")
     def test_static_export_keeps_unlaunched_candidates(self):
         from torch._inductor.runtime.triton_heuristics import CachingAutotunerPlugin
-        from torch.compiler._runtime_cache import _freeze_triton_kernel
+        from torch.compiler._runtime_cache import (
+            _freeze_triton_kernel,
+            _freeze_triton_kernels,
+        )
 
         class Tuning(CachingAutotunerPlugin):
             def tunes_prebuilt_launchers(self, autotuner):
@@ -8884,11 +8888,12 @@ class TestPrecompileRuntimeCache(TestCase):
         kernel._cached_launcher = None
         kernel._plugins = [Tuning()]
         kernel.inductor_meta["coordinate_descent_tuning"] = True
-        payload, tuning = _freeze_triton_kernel("source", [kernel])
+        payload, tuning, untuned = _freeze_triton_kernel("source", [kernel])
         saved = pickle.loads(payload).kernel
         blocks = [result.config.kwargs["XBLOCK"] for result in saved.compile_results]
         self.assertEqual(blocks, [32, 64, 128])
         self.assertTrue(tuning)
+        self.assertFalse(untuned)
         self.assertFalse(saved.inductor_meta["coordinate_descent_tuning"])
         self.assertIs(kernel.launchers, launchers)
         self.assertEqual(len(launchers), 3)
@@ -8899,17 +8904,22 @@ class TestPrecompileRuntimeCache(TestCase):
             _freeze_triton_kernel("source", [kernel])
         (instance,) = cm.exception.sources[0]["instances"]
         self.assertEqual(instance["reason"], "launcher_count_not_one")
-        with self.assertLogs("torch.compiler._runtime_cache", "WARNING") as logs:
-            payload, tuning = _freeze_triton_kernel(
-                "source", [kernel], tunes_at_replay=True
-            )
-        self.assertIn("first of its 3 candidate configs", logs.output[0])
+        frozen = _freeze_triton_kernel("source", [kernel], tunes_at_replay=True)
+        payload, tuning, untuned = frozen
         saved = pickle.loads(payload).kernel
         blocks = [result.config.kwargs["XBLOCK"] for result in saved.compile_results]
         self.assertEqual(blocks, [32])
         self.assertFalse(tuning)
+        self.assertTrue(untuned)
         self.assertFalse(saved.inductor_meta["coordinate_descent_tuning"])
         self.assertEqual(len(launchers), 3)
+        # The export warns once for all of them, not once per kernel.
+        tuned = _static_runtime_kernel(32)
+        kernels = {"one": [kernel], "two": [kernel], "tuned": [tuned]}
+        with self.assertLogs("torch.compiler._runtime_cache", "WARNING") as logs:
+            _freeze_triton_kernels(kernels, tunes_at_replay=True)
+        (warning,) = logs.output
+        self.assertIn("2 of 3 Triton sources with their first candidate", warning)
         # A kernel compiled for no plugin stays refused.
         kernel._plugins = []
         with self.assertRaises(RuntimeError) as cm:
@@ -9738,7 +9748,7 @@ class TestPrecompileRuntimeCache(TestCase):
                     side_effect=check_live_kernel,
                 ),
             ):
-                payload, _ = _runtime_cache._freeze_triton_kernel("source", [kernel])
+                payload, *_ = _runtime_cache._freeze_triton_kernel("source", [kernel])
         saved = pickle.loads(payload).kernel
         self.assertEqual(saved.compile_results[0].kernel.cubin_raw, b"from disk")
         self.assertIsNone(live_binary.cubin_raw)
