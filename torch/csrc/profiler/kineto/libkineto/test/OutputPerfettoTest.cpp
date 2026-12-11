@@ -59,6 +59,56 @@
 using namespace KINETO_NAMESPACE;
 using namespace libkineto::test;
 
+namespace {
+
+// CPU-side activities and their ResourceInfo entries throughout this
+// file carry `deviceId == processId()`. This matches what real kineto
+// producers deliver: `GenericActivityProfiler::processActivity`
+// normalizes any CPU activity with `deviceId == 0` to `processId()`
+// (= `processId()` on Linux). `PerfettoTraceLogger::handleActivity` relies on
+// the same contract: an activity with any other deviceId is device work, and
+// it never draws on a host thread track.
+
+// Drives a single PerfettoTraceLogger session that emits one
+// recognizable thread name, then returns the raw bytes of the
+// produced .pftrace. Used by the compression tests to assert whether
+// the recognizable name is or isn't present as a raw substring.
+std::vector<uint8_t> emitTraceWithThreadName(
+    const std::string& outputPath,
+    const std::string& threadName,
+    bool packetCompressionEnabled) {
+  {
+    PerfettoTraceLogger logger(packetCompressionEnabled);
+    EXPECT_TRUE(logger.initializeOutputStream(outputPath));
+
+    const int32_t kPid = processId();
+    libkineto::ResourceInfo resource{
+        /*id=*/42,
+        /*sortIndex=*/0,
+        /*deviceId=*/kPid,
+        /*name=*/threadName};
+    logger.handleResourceInfo(resource);
+
+    libkineto::GenericTraceActivity act;
+    act.startTime = 1000;
+    act.endTime = 2000;
+    act.activityType = libkineto::ActivityType::CPU_OP;
+    act.activityName = "kineto_test_op";
+    act.device = kPid;
+    act.resource = 42;
+    act.threadId = 100;
+    logger.handleActivity(act);
+
+    logger.finalizeTrace();
+  }
+
+  std::ifstream f(outputPath, std::ios::binary);
+  return {
+      (std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>()};
+}
+
+} // namespace
+
 TEST(OutputPerfettoTest, GetOutputFileNameEmptyByDefault) {
   PerfettoTraceLogger logger(/*packet_compression_enabled=*/false);
   EXPECT_EQ(logger.getOutputFileName(), "");
@@ -85,8 +135,271 @@ TEST(OutputPerfettoTest, SetOutputFileNameAppendsPftraceWhenNoJson) {
   EXPECT_EQ(logger.getOutputFileName(), "/tmp/trace.pftrace");
 }
 
+TEST(OutputPerfettoTest, FormatsPerfettoThreadNames) {
+  // Disable packet compression so the pbzero decoders below can walk
+  // top-level TracePackets directly instead of decoding the
+  // zstd_compressed_packets field. Compression is exercised separately below.
+  const auto traceFile =
+      createTempTraceFile("PerfettoTraceLoggerTest.", /*suffix=*/"");
+  const std::string& outputPath = traceFile.path();
+
+  constexpr const char* kResourceName = "kineto_test_thread_a1b2c3";
+  constexpr const char* kNamedThread = "Thread (kineto_test_thread_a1b2c3)";
+  const int32_t kPid = processId();
+  {
+    PerfettoTraceLogger logger(/*packet_compression_enabled=*/false);
+    ASSERT_TRUE(logger.initializeOutputStream(outputPath));
+
+    logger.handleResourceInfo(libkineto::ResourceInfo{
+        /*id=*/42,
+        /*sortIndex=*/0,
+        /*deviceId=*/kPid,
+        /*name=*/kResourceName});
+    libkineto::GenericTraceActivity act;
+    act.startTime = 1000;
+    act.endTime = 2000;
+    act.activityType = libkineto::ActivityType::CPU_OP;
+    act.activityName = "kineto_test_op";
+    act.device = kPid;
+    act.resource = 42;
+    act.threadId = 100;
+    logger.handleActivity(act);
+
+    // No ResourceInfo exists for this activity, so leave its Perfetto thread
+    // name unset and let the system track naming apply.
+    act.resource = 43;
+    act.threadId = 101;
+    logger.handleActivity(act);
+
+    logger.finalizeTrace();
+  }
+
+  std::ifstream f(outputPath, std::ios::binary);
+  std::vector<uint8_t> data(
+      (std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  ASSERT_FALSE(data.empty()) << "no trace bytes were written";
+
+  std::map<int32_t, std::optional<std::string>> threadNames;
+  protozero::ProtoDecoder dec(data.data(), data.size());
+  for (auto field = dec.ReadField(); field.valid(); field = dec.ReadField()) {
+    if (field.id() != 1) {
+      continue;
+    }
+    const auto pktBytes = field.as_bytes();
+    perfetto::protos::pbzero::TracePacket_Decoder pkt(
+        pktBytes.data, pktBytes.size);
+    if (!pkt.has_track_descriptor()) {
+      continue;
+    }
+    perfetto::protos::pbzero::TrackDescriptor_Decoder track(
+        pkt.track_descriptor());
+    if (!track.has_thread()) {
+      continue;
+    }
+    perfetto::protos::pbzero::ThreadDescriptor_Decoder thread(track.thread());
+    if (!thread.has_tid()) {
+      continue;
+    }
+    threadNames[static_cast<int32_t>(thread.tid())] = thread.has_thread_name()
+        ? std::optional<std::string>(thread.thread_name().ToStdString())
+        : std::nullopt;
+  }
+
+  ASSERT_TRUE(threadNames.contains(100));
+  EXPECT_EQ(threadNames.at(100), kNamedThread);
+  ASSERT_TRUE(threadNames.contains(101));
+  EXPECT_FALSE(threadNames.at(101).has_value());
+}
+
+TEST(OutputPerfettoTest, MultipleInstancesCoexist) {
+  // Drive two PerfettoTraceLogger instances through fully overlapping
+  // event-handling sequences and verify each instance writes only its own
+  // packets and track descriptors to its own output file, without sharing
+  // mutable per-trace state across instances.
+  //
+  // Compression off so the pbzero decoders below can walk TracePackets
+  // directly without decoding `zstd_compressed_packets`.
+  const auto fileA = createTempTraceFile("PerfettoTraceLoggerTest.A.", "");
+  const auto fileB = createTempTraceFile("PerfettoTraceLoggerTest.B.", "");
+  const std::string& pathA = fileA.path();
+  const std::string& pathB = fileB.path();
+
+  constexpr const char* kThreadA = "kineto_test_thread_A_aaa111";
+  constexpr const char* kThreadB = "kineto_test_thread_B_bbb222";
+
+  const int32_t kPid = processId();
+  {
+    PerfettoTraceLogger a(/*packet_compression_enabled=*/false);
+    PerfettoTraceLogger b(/*packet_compression_enabled=*/false);
+    // Both sessions are alive concurrently from this point on.
+    ASSERT_TRUE(a.initializeOutputStream(pathA));
+    ASSERT_TRUE(b.initializeOutputStream(pathB));
+
+    // Use the same (deviceId, resourceId) so A's and B's track
+    // descriptors land at the same routing key — if per-instance state leaked
+    // between loggers, both files would receive both names.
+    // (The activities' threadIds differ, which surfaces as different
+    // ThreadDescriptor.tid values, but the assertion below is on
+    // thread_name only, which comes from the per-logger ResourceInfo.)
+    libkineto::ResourceInfo rA{
+        /*id=*/1,
+        /*sortIndex=*/0,
+        /*deviceId=*/kPid,
+        /*name=*/kThreadA};
+    libkineto::ResourceInfo rB{
+        /*id=*/1,
+        /*sortIndex=*/0,
+        /*deviceId=*/kPid,
+        /*name=*/kThreadB};
+    a.handleResourceInfo(rA);
+    b.handleResourceInfo(rB);
+
+    libkineto::GenericTraceActivity actA;
+    actA.startTime = 1000;
+    actA.endTime = 2000;
+    actA.activityType = libkineto::ActivityType::CPU_OP;
+    actA.activityName = "kineto_test_op_A";
+    actA.device = kPid;
+    actA.resource = 1;
+    actA.threadId = 100;
+    a.handleActivity(actA);
+
+    libkineto::GenericTraceActivity actB;
+    actB.startTime = 1000;
+    actB.endTime = 2000;
+    actB.activityType = libkineto::ActivityType::CPU_OP;
+    actB.activityName = "kineto_test_op_B";
+    actB.device = kPid;
+    actB.resource = 1;
+    actB.threadId = 200;
+    b.handleActivity(actB);
+
+    a.finalizeTrace();
+    b.finalizeTrace();
+  }
+
+  // Collect every thread_name appearing in any TrackDescriptor in the
+  // given trace file.
+  auto threadNamesIn = [](const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    std::vector<uint8_t> data(
+        (std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    std::set<std::string> names;
+    protozero::ProtoDecoder dec(data.data(), data.size());
+    for (auto field = dec.ReadField(); field.valid(); field = dec.ReadField()) {
+      if (field.id() != 1) {
+        continue;
+      }
+      const auto pktBytes = field.as_bytes();
+      perfetto::protos::pbzero::TracePacket_Decoder pkt(
+          pktBytes.data, pktBytes.size);
+      if (!pkt.has_track_descriptor()) {
+        continue;
+      }
+      const auto td = pkt.track_descriptor();
+      perfetto::protos::pbzero::TrackDescriptor_Decoder tdd(td.data, td.size);
+      if (!tdd.has_thread()) {
+        continue;
+      }
+      const auto th = tdd.thread();
+      perfetto::protos::pbzero::ThreadDescriptor_Decoder thd(th.data, th.size);
+      if (thd.has_thread_name()) {
+        names.insert(thd.thread_name().ToStdString());
+      }
+    }
+    return names;
+  };
+
+  const std::set<std::string> namesInA = threadNamesIn(pathA);
+  const std::set<std::string> namesInB = threadNamesIn(pathB);
+  const std::string formattedThreadA = "Thread (" + std::string(kThreadA) + ")";
+  const std::string formattedThreadB = "Thread (" + std::string(kThreadB) + ")";
+
+  EXPECT_TRUE(namesInA.count(formattedThreadA))
+      << "A's .pftrace is missing A's thread_name";
+  EXPECT_FALSE(namesInA.count(formattedThreadB))
+      << "A's .pftrace leaked B's thread_name (cross-talk between sessions)";
+  EXPECT_TRUE(namesInB.count(formattedThreadB))
+      << "B's .pftrace is missing B's thread_name";
+  EXPECT_FALSE(namesInB.count(formattedThreadA))
+      << "B's .pftrace leaked A's thread_name (cross-talk between sessions)";
+}
+
 namespace {
 
+// Helper: returns true iff `needle` appears anywhere in `haystack`.
+// Used to assert whether a recognizable string survived as a raw
+// substring or got hidden inside a zstd-compressed packet.
+bool containsBytes(
+    const std::vector<uint8_t>& haystack,
+    const std::string& needle) {
+  if (needle.empty() || haystack.size() < needle.size()) {
+    return false;
+  }
+  return !std::ranges::search(haystack, needle).empty();
+}
+
+} // namespace
+
+TEST(OutputPerfettoTest, PacketCompressionDisabledLeavesRawStrings) {
+  // With compression off, the writer emits raw TracePackets directly to the
+  // file, so our recognizable thread name survives as a raw substring in
+  // the file bytes.
+  const auto traceFile = createTempTraceFile(
+      "PerfettoTraceLoggerTest.uncompressed.", /*suffix=*/"");
+  const std::string& outputPath = traceFile.path();
+  constexpr const char* kThreadName = "kineto_test_thread_uncompressed_zzz999";
+
+  const std::vector<uint8_t> data = emitTraceWithThreadName(
+      outputPath, kThreadName, /*packetCompressionEnabled=*/false);
+
+  ASSERT_FALSE(data.empty()) << "no trace bytes were written";
+  EXPECT_TRUE(containsBytes(data, kThreadName))
+      << "uncompressed .pftrace should contain the thread name verbatim";
+}
+
+TEST(OutputPerfettoTest, PacketCompressionEnabledUsesZstd) {
+  if (!PerfettoTraceLogger::isPacketCompressionSupported()) {
+    GTEST_SKIP() << "PerfettoTraceLogger was built without ZSTD compression";
+  }
+  // With compression on, the writer wraps groups of packets into
+  // `zstd_compressed_packets` fields, so our recognizable thread name no
+  // longer appears as a raw substring in the file bytes.
+  const auto traceFile =
+      createTempTraceFile("PerfettoTraceLoggerTest.compressed.", /*suffix=*/"");
+  const std::string& outputPath = traceFile.path();
+  constexpr const char* kThreadName = "kineto_test_thread_compressed_qqq000";
+
+  const std::vector<uint8_t> data = emitTraceWithThreadName(
+      outputPath, kThreadName, /*packetCompressionEnabled=*/true);
+
+  ASSERT_FALSE(data.empty()) << "no trace bytes were written";
+  EXPECT_FALSE(containsBytes(data, kThreadName))
+      << "compressed .pftrace should not contain the thread name verbatim — "
+      << "if it does, compression is not actually being applied";
+
+  bool sawZstdCompressedPackets = false;
+  protozero::ProtoDecoder trace(data.data(), data.size());
+  for (auto field = trace.ReadField(); field.valid();
+       field = trace.ReadField()) {
+    if (field.id() != 1) {
+      continue;
+    }
+    const auto packetBytes = field.as_bytes();
+    perfetto::protos::pbzero::TracePacket_Decoder packet(
+        packetBytes.data, packetBytes.size);
+    EXPECT_FALSE(packet.has_compressed_packets())
+        << "trace unexpectedly contains legacy deflate packets";
+    sawZstdCompressedPackets |= packet.has_zstd_compressed_packets();
+  }
+  EXPECT_TRUE(sawZstdCompressedPackets)
+      << "trace does not contain any zstd-compressed packets";
+}
+
+namespace {
+
+// Reads `path` and invokes `fn(packet_bytes)` for every TracePacket
+// (field 1) in the resulting Trace proto. Compression must be off so
 // packets are individually addressable from the top-level decoder.
 template <typename Fn>
 void forEachTracePacket(const std::string& path, Fn fn) {
@@ -106,8 +419,224 @@ void forEachTracePacket(const std::string& path, Fn fn) {
 // `fieldId` inside `blob`, or an empty ConstBytes if absent. Used to
 // pull extension fields (e.g. GpuTrackEvent.gpu_correlation at field
 // 3000) out of a TrackEvent blob since the typed Decoder caps its
+// MAX_FIELD_ID well below the extension range.
+protozero::ConstBytes findExtensionField(
+    const protozero::ConstBytes& blob,
+    uint32_t fieldId) {
+  protozero::ProtoDecoder dec(blob.data, blob.size);
+  for (auto field = dec.ReadField(); field.valid(); field = dec.ReadField()) {
+    if (field.id() == fieldId) {
+      return field.as_bytes();
+    }
+  }
+  return {nullptr, 0};
+}
+
+// Returns the first varint with id `fieldId` inside `blob`, or
+// nullopt if absent. Used to read extension scalars (e.g. gpu_api at
+// field 3001).
+std::optional<uint64_t> findExtensionVarint(
+    const protozero::ConstBytes& blob,
+    uint32_t fieldId) {
+  protozero::ProtoDecoder dec(blob.data, blob.size);
+  for (auto field = dec.ReadField(); field.valid(); field = dec.ReadField()) {
+    if (field.id() == fieldId) {
+      return field.as_uint64();
+    }
+  }
+  return std::nullopt;
+}
 
 } // namespace
+
+TEST(OutputPerfettoTest, EmitsAllTypeMetaDtypesAsScalarTypeEnums) {
+  const auto traceFile =
+      createTempTraceFile("PerfettoTraceLoggerTest.dtypes.", /*suffix=*/"");
+  const std::string& outputPath = traceFile.path();
+
+  {
+    PerfettoTraceLogger logger(/*packet_compression_enabled=*/false);
+    ASSERT_TRUE(logger.initializeOutputStream(outputPath));
+
+    libkineto::GenericTraceActivity op;
+    op.startTime = 1000;
+    op.endTime = 2000;
+    op.activityType = libkineto::ActivityType::CPU_OP;
+    op.activityName = "aten::dtype_test";
+    op.device = processId();
+    op.resource = 777;
+    op.threadId = 777;
+    op.id = 1;
+    op.addMetadata(
+        libkineto::GenericMetadataFields::kInputType,
+        std::vector<std::string>{
+            "unsigned char",
+            "signed char",
+            "short",
+            "int",
+            "long",
+            "c10::Half",
+            "float",
+            "double",
+            "c10::complex<Half>",
+            "c10::complex<float>",
+            "c10::complex<double>",
+            "bool",
+            "c10::qint8",
+            "c10::quint8",
+            "c10::qint32",
+            "c10::BFloat16",
+            "c10::quint4x2",
+            "c10::quint2x4",
+            "c10::bits1x8",
+            "c10::bits2x4",
+            "c10::bits4x2",
+            "c10::bits8",
+            "c10::bits16",
+            "c10::Float8_e5m2",
+            "c10::Float8_e4m3fn",
+            "c10::Float8_e5m2fnuz",
+            "c10::Float8_e4m3fnuz",
+            "unsigned short",
+            "unsigned int",
+            "unsigned long",
+            "c10::dummy_uint1_7_t<1>",
+            "c10::dummy_uint1_7_t<2>",
+            "c10::dummy_uint1_7_t<3>",
+            "c10::dummy_uint1_7_t<4>",
+            "c10::dummy_uint1_7_t<5>",
+            "c10::dummy_uint1_7_t<6>",
+            "c10::dummy_uint1_7_t<7>",
+            "c10::dummy_int1_7_t<1>",
+            "c10::dummy_int1_7_t<2>",
+            "c10::dummy_int1_7_t<3>",
+            "c10::dummy_int1_7_t<4>",
+            "c10::dummy_int1_7_t<5>",
+            "c10::dummy_int1_7_t<6>",
+            "c10::dummy_int1_7_t<7>",
+            "c10::Float8_e8m0fnu",
+            "c10::Float4_e2m1fn_x2",
+            "c10::complex<BFloat16>"});
+
+    logger.handleActivity(op);
+    logger.finalizeTrace();
+  }
+
+  std::vector<uint64_t> emittedDtypes;
+  forEachTracePacket(outputPath, [&](const protozero::ConstBytes& pktBytes) {
+    perfetto::protos::pbzero::TracePacket_Decoder pkt(
+        pktBytes.data, pktBytes.size);
+    if (!pkt.has_track_event()) {
+      return;
+    }
+    auto te = pkt.track_event();
+    auto kineto = findExtensionField(te, /*fieldId=*/3092);
+    if (kineto.size == 0) {
+      return;
+    }
+    protozero::ProtoDecoder inputs(kineto.data, kineto.size);
+    for (auto field = inputs.ReadField(); field.valid();
+         field = inputs.ReadField()) {
+      if (field.id() != 5) {
+        continue;
+      }
+      const auto dtype = findExtensionVarint(field.as_bytes(), /*fieldId=*/3);
+      if (dtype.has_value()) {
+        emittedDtypes.push_back(*dtype);
+      }
+    }
+  });
+
+  std::vector<uint64_t> expectedDtypes;
+  for (uint64_t dtype = 0; dtype <= 46; ++dtype) {
+    expectedDtypes.push_back(dtype);
+  }
+  EXPECT_EQ(emittedDtypes, expectedDtypes);
+}
+
+TEST(OutputPerfettoTest, EmitsTensorListInputFromTypedMetadata) {
+  const auto traceFile = createTempTraceFile(
+      "PerfettoTraceLoggerTest.typed_tensorlist.", /*suffix=*/"");
+  const std::string& outputPath = traceFile.path();
+
+  {
+    PerfettoTraceLogger logger(/*packet_compression_enabled=*/false);
+    ASSERT_TRUE(logger.initializeOutputStream(outputPath));
+
+    libkineto::GenericTraceActivity op;
+    op.startTime = 1000;
+    op.endTime = 2000;
+    op.activityType = libkineto::ActivityType::CPU_OP;
+    op.activityName = "aten::cat";
+    op.device = processId();
+    op.resource = 777;
+    op.threadId = 777;
+    op.id = 1;
+    namespace fields = libkineto::GenericMetadataFields;
+    // arg 0: a TensorList of two [2, 2] tensors; arg 1: a scalar slot (empty).
+    op.addMetadata(
+        fields::kInputDims,
+        libkineto::InputShapes{
+            libkineto::TensorListShapes{{2, 2}, {2, 2}},
+            std::vector<int64_t>{}});
+    op.addMetadata(
+        fields::kInputStrides,
+        libkineto::InputShapes{
+            libkineto::TensorListShapes{{4, 1}, {4, 1}},
+            std::vector<int64_t>{}});
+    op.addMetadata(
+        fields::kInputType, std::vector<std::string>{"TensorList", "Scalar"});
+
+    logger.handleActivity(op);
+    logger.finalizeTrace();
+  }
+
+  bool foundTensorList = false;
+  int tensorCount = 0;
+  int tensorsWithStrides = 0;
+  forEachTracePacket(outputPath, [&](const protozero::ConstBytes& pktBytes) {
+    perfetto::protos::pbzero::TracePacket_Decoder pkt(
+        pktBytes.data, pktBytes.size);
+    if (!pkt.has_track_event()) {
+      return;
+    }
+    auto te = pkt.track_event();
+    auto kineto = findExtensionField(te, /*fieldId=*/3092);
+    if (kineto.size == 0) {
+      return;
+    }
+    protozero::ProtoDecoder inputs(kineto.data, kineto.size);
+    for (auto f = inputs.ReadField(); f.valid(); f = inputs.ReadField()) {
+      if (f.id() != 5) {
+        continue;
+      }
+      auto input = f.as_bytes();
+      auto tl = findExtensionField(input, /*fieldId=*/6); // tensor_list
+      if (tl.size == 0) {
+        continue;
+      }
+      foundTensorList = true;
+      protozero::ProtoDecoder tensors(tl.data, tl.size);
+      for (auto tf = tensors.ReadField(); tf.valid();
+           tf = tensors.ReadField()) {
+        if (tf.id() != 1) {
+          continue;
+        }
+        ++tensorCount;
+        auto tensor = tf.as_bytes();
+        if (findExtensionField(tensor, /*fieldId=*/2).size > 0) {
+          ++tensorsWithStrides;
+        }
+      }
+    }
+  });
+
+  EXPECT_TRUE(foundTensorList)
+      << "typed InputShapes should emit a nested TensorInput.tensor_list";
+  EXPECT_EQ(tensorCount, 2) << "tensor_list should hold one entry per tensor";
+  EXPECT_EQ(tensorsWithStrides, 2)
+      << "each nested tensor should carry its own strides";
+}
 
 // -----------------------------------------------------------------
 // Producer-protocol conformance tests — each test asserts one of the
@@ -825,4 +1354,345 @@ TEST(OutputPerfettoTest, TraceSpanEmitsParentedSliceBeginEnd) {
       << "SLICE_BEGIN timestamp doesn't match the input span.startTime";
   EXPECT_EQ(endTimestamp, 2500u)
       << "SLICE_END timestamp doesn't match the input span.endTime";
+}
+
+TEST(OutputPerfettoTest, OverheadTracksAreGroupedAndMerged) {
+  const auto traceFile = emitRepresentativeTrace("overhead");
+  const std::string& outputPath = traceFile.path();
+
+  uint64_t processUuid = 0;
+  uint64_t profilerGroupUuid = 0;
+  std::set<uint64_t> overheadTrackUuids;
+  int beginCount = 0;
+  int endCount = 0;
+  forEachTracePacket(outputPath, [&](const protozero::ConstBytes& pktBytes) {
+    perfetto::protos::pbzero::TracePacket_Decoder packet(
+        pktBytes.data, pktBytes.size);
+    if (packet.has_track_descriptor()) {
+      perfetto::protos::pbzero::TrackDescriptor_Decoder track(
+          packet.track_descriptor());
+      if (track.has_process()) {
+        processUuid = track.uuid();
+      } else if (
+          track.has_name() &&
+          track.name().ToStdString() == "PyTorch Profiler" &&
+          track.has_parent_uuid() && track.parent_uuid() == processUuid) {
+        profilerGroupUuid = track.uuid();
+      } else if (
+          track.has_name() && track.name().ToStdString() == "Overhead" &&
+          track.has_parent_uuid() && track.parent_uuid() == profilerGroupUuid &&
+          track.has_sibling_merge_key() &&
+          track.sibling_merge_key().ToStdString() == "kineto.overhead") {
+        EXPECT_EQ(
+            track.sibling_merge_behavior(),
+            perfetto::protos::pbzero::TrackDescriptor::
+                SIBLING_MERGE_BEHAVIOR_BY_SIBLING_MERGE_KEY);
+        overheadTrackUuids.insert(track.uuid());
+      }
+    }
+    if (!packet.has_track_event()) {
+      return;
+    }
+    perfetto::protos::pbzero::TrackEvent_Decoder event(packet.track_event());
+    if (!event.has_track_uuid() ||
+        !overheadTrackUuids.contains(event.track_uuid())) {
+      return;
+    }
+    beginCount +=
+        event.type() == perfetto::protos::pbzero::TrackEvent::TYPE_SLICE_BEGIN;
+    endCount +=
+        event.type() == perfetto::protos::pbzero::TrackEvent::TYPE_SLICE_END;
+  });
+
+  EXPECT_NE(profilerGroupUuid, 0u);
+  EXPECT_EQ(overheadTrackUuids.size(), 2u);
+  EXPECT_EQ(beginCount, 2);
+  EXPECT_EQ(endCount, 2);
+}
+
+TEST(OutputPerfettoTest, CpuInstantEventEmittedAsInstant) {
+  // CPU_INSTANT_EVENT is a host-side point-like event (e.g. the "[memory]"
+  // allocation records): it has no meaningful duration, so it must be emitted
+  // as a single TYPE_INSTANT TrackEvent with no matching end. A
+  // TYPE_SLICE_BEGIN/END pair would give it a spurious duration (the bug this
+  // guards).
+  const auto traceFile =
+      createTempTraceFile("PerfettoTraceLoggerTest.instant.", /*suffix=*/"");
+  const std::string& outputPath = traceFile.path();
+
+  const int32_t kPid = processId();
+  {
+    PerfettoTraceLogger logger(/*packet_compression_enabled=*/false);
+    ASSERT_TRUE(logger.initializeOutputStream(outputPath));
+
+    libkineto::GenericTraceActivity op;
+    // A non-zero start/end span that must NOT surface as a duration.
+    op.startTime = 1000;
+    op.endTime = 2000;
+    op.activityType = libkineto::ActivityType::CPU_INSTANT_EVENT;
+    op.activityName = "[memory]";
+    // CPU activities carry deviceId == processId() (see file-top note).
+    op.device = kPid;
+    op.resource = 777;
+    op.threadId = 777;
+    logger.handleActivity(op);
+    logger.finalizeTrace();
+  }
+
+  int instantCount = 0;
+  int sliceBeginCount = 0;
+  int sliceEndCount = 0;
+  forEachTracePacket(outputPath, [&](const protozero::ConstBytes& pktBytes) {
+    perfetto::protos::pbzero::TracePacket_Decoder pkt(
+        pktBytes.data, pktBytes.size);
+    if (!pkt.has_track_event()) {
+      return;
+    }
+    auto teBlob = pkt.track_event();
+    perfetto::protos::pbzero::TrackEvent_Decoder te(teBlob.data, teBlob.size);
+    switch (te.type()) {
+      case perfetto::protos::pbzero::TrackEvent::TYPE_INSTANT:
+        ++instantCount;
+        break;
+      case perfetto::protos::pbzero::TrackEvent::TYPE_SLICE_BEGIN:
+        ++sliceBeginCount;
+        break;
+      case perfetto::protos::pbzero::TrackEvent::TYPE_SLICE_END:
+        ++sliceEndCount;
+        break;
+      default:
+        break;
+    }
+  });
+
+  EXPECT_EQ(instantCount, 1)
+      << "CPU_INSTANT_EVENT should emit exactly one TYPE_INSTANT TrackEvent";
+  EXPECT_EQ(sliceBeginCount, 0)
+      << "an instant event must not emit a TYPE_SLICE_BEGIN";
+  EXPECT_EQ(sliceEndCount, 0)
+      << "an instant event must not emit a TYPE_SLICE_END";
+}
+
+TEST(OutputPerfettoTest, LargeBurstDrainsWithoutDroppingPackets) {
+  // Pin a short drain interval and emit thousands of activities across many
+  // consecutive drains to verify every emitted op survives in the output
+  // without dropping packets or corrupting incremental state.
+  constexpr int kNumOps = 4000;
+  const auto traceFile =
+      createTempTraceFile("PerfettoTraceLoggerTest.burst.", /*suffix=*/"");
+  const std::string& outputPath = traceFile.path();
+  const int32_t kPid = processId();
+  {
+    PerfettoTraceLogger logger(
+        /*packet_compression_enabled=*/false,
+        /*drain_every_n_events=*/8);
+    ASSERT_TRUE(logger.initializeOutputStream(outputPath));
+    for (int i = 0; i < kNumOps; ++i) {
+      libkineto::GenericTraceActivity op;
+      op.startTime = 1000 + (static_cast<int64_t>(i) * 10);
+      op.endTime = op.startTime + 5;
+      op.activityType = libkineto::ActivityType::CPU_OP;
+      op.activityName = "burst_op";
+      op.device = kPid;
+      op.resource = 100;
+      op.threadId = 100;
+      op.id = i;
+      logger.handleActivity(op);
+    }
+    logger.finalizeTrace();
+  }
+
+  int sliceBeginCount = 0;
+  forEachTracePacket(outputPath, [&](const protozero::ConstBytes& pktBytes) {
+    perfetto::protos::pbzero::TracePacket_Decoder pkt(
+        pktBytes.data, pktBytes.size);
+    if (!pkt.has_track_event()) {
+      return;
+    }
+    auto teBlob = pkt.track_event();
+    perfetto::protos::pbzero::TrackEvent_Decoder te(teBlob.data, teBlob.size);
+    if (te.type() == perfetto::protos::pbzero::TrackEvent::TYPE_SLICE_BEGIN) {
+      ++sliceBeginCount;
+    }
+  });
+  EXPECT_EQ(sliceBeginCount, kNumOps)
+      << "not all emitted ops survived the drain (a chunk was dropped): "
+      << "expected " << kNumOps << ", got " << sliceBeginCount;
+}
+
+TEST(OutputPerfettoTest, CpuAnnotationsMergeVisuallyWithoutSharingStack) {
+  using Descriptor = perfetto::protos::pbzero::TrackDescriptor;
+  using Event = perfetto::protos::pbzero::TrackEvent;
+  const auto file =
+      createTempTraceFile("PerfettoTraceLoggerTest.host_merge.", "");
+  const int32_t pid = processId();
+  {
+    PerfettoTraceLogger logger(/*packet_compression_enabled=*/false);
+    ASSERT_TRUE(logger.initializeOutputStream(file.path()));
+    const auto emit = [&](ActivityType type,
+                          const char* name,
+                          int32_t tid,
+                          int64_t start,
+                          int64_t end) {
+      libkineto::GenericTraceActivity activity;
+      activity.activityType = type;
+      activity.activityName = name;
+      activity.device = pid;
+      activity.resource = tid;
+      activity.threadId = tid;
+      activity.startTime = start;
+      activity.endTime = end;
+      logger.handleActivity(activity);
+    };
+    logger.handleResourceInfo(libkineto::ResourceInfo{
+        /*id=*/pid,
+        /*sortIndex=*/0,
+        /*deviceId=*/pid,
+        /*name=*/"training"});
+    for (int32_t tid : {pid, pid + 1}) {
+      emit(ActivityType::PYTHON_FUNCTION, "python", tid, 1000, 3000);
+      emit(ActivityType::CPU_OP, "op", tid, 1200, 1500);
+      emit(ActivityType::USER_ANNOTATION, "ProfilerStep#1", tid, 2000, 5000);
+      emit(ActivityType::USER_ANNOTATION, "forward", tid, 2500, 4000);
+    }
+    logger.finalizeTrace();
+  }
+
+  std::map<uint64_t, int32_t> threadTids;
+  std::map<uint64_t, std::vector<uint64_t>> sourceTracks;
+  using Endpoint = std::pair<int32_t, uint64_t>;
+  std::map<uint64_t, std::vector<Endpoint>> endpoints;
+  uint64_t defaultTrackUuid = 0;
+  forEachTracePacket(file.path(), [&](const protozero::ConstBytes& bytes) {
+    perfetto::protos::pbzero::TracePacket_Decoder packet(
+        bytes.data, bytes.size);
+    if (packet.has_trace_packet_defaults()) {
+      perfetto::protos::pbzero::TracePacketDefaults_Decoder defaults(
+          packet.trace_packet_defaults());
+      perfetto::protos::pbzero::TrackEventDefaults::Decoder events(
+          defaults.track_event_defaults());
+      defaultTrackUuid = events.track_uuid();
+    }
+    if (packet.has_track_descriptor()) {
+      Descriptor::Decoder descriptor(packet.track_descriptor());
+      if (descriptor.has_thread()) {
+        perfetto::protos::pbzero::ThreadDescriptor_Decoder thread(
+            descriptor.thread());
+        if (thread.tid() == pid) {
+          EXPECT_EQ(thread.thread_name().ToStdString(), "Thread (training)");
+        } else if (thread.tid() == pid + 1) {
+          EXPECT_FALSE(thread.has_thread_name());
+        }
+        threadTids.emplace(descriptor.uuid(), thread.tid());
+      } else if (
+          descriptor.has_sibling_merge_key() &&
+          descriptor.sibling_merge_key().ToStdString() == "kineto.cpu") {
+        EXPECT_EQ(descriptor.name().ToStdString(), "[NULL]");
+        EXPECT_EQ(
+            descriptor.sibling_merge_behavior(),
+            Descriptor::SIBLING_MERGE_BEHAVIOR_BY_SIBLING_MERGE_KEY);
+        sourceTracks[descriptor.parent_uuid()].push_back(descriptor.uuid());
+      }
+    }
+    if (packet.has_track_event()) {
+      Event::Decoder event(packet.track_event());
+      if (event.type() == Event::TYPE_SLICE_BEGIN ||
+          event.type() == Event::TYPE_SLICE_END) {
+        const auto uuid =
+            event.has_track_uuid() ? event.track_uuid() : defaultTrackUuid;
+        endpoints[uuid].emplace_back(event.type(), packet.timestamp());
+      }
+    }
+  });
+
+  ASSERT_EQ(sourceTracks.size(), 2);
+  EXPECT_EQ(endpoints.size(), 4);
+  std::set<int32_t> tids;
+  for (const auto& [parent, tracks] : sourceTracks) {
+    ASSERT_TRUE(threadTids.contains(parent));
+    tids.insert(threadTids.at(parent));
+    ASSERT_EQ(tracks.size(), 2);
+    EXPECT_NE(tracks[0], tracks[1]);
+    EXPECT_FALSE(endpoints.contains(parent));
+    EXPECT_EQ(
+        endpoints[tracks[0]],
+        (std::vector<Endpoint>{
+            {Event::TYPE_SLICE_BEGIN, 1000},
+            {Event::TYPE_SLICE_END, 3000},
+            {Event::TYPE_SLICE_BEGIN, 1200},
+            {Event::TYPE_SLICE_END, 1500}}));
+    EXPECT_EQ(
+        endpoints[tracks[1]],
+        (std::vector<Endpoint>{
+            {Event::TYPE_SLICE_BEGIN, 2000},
+            {Event::TYPE_SLICE_END, 5000},
+            {Event::TYPE_SLICE_BEGIN, 2500},
+            {Event::TYPE_SLICE_END, 4000}}));
+  }
+  EXPECT_EQ(tids, (std::set<int32_t>{pid, pid + 1}));
+}
+
+TEST(OutputPerfettoTest, UnresolvedTidEventsFoldOntoMainThread) {
+  // A CPU activity whose thread id can't be resolved derives tid=0. tid=0 can't
+  // back a Perfetto ThreadTrack, so rather than dropping the activity it folds
+  // onto the process's main thread (tid == pid) — the least-bad way to preserve
+  // it on a real track.
+  const auto traceFile =
+      createTempTraceFile("PerfettoTraceLoggerTest.tid0.", /*suffix=*/"");
+  const std::string& outputPath = traceFile.path();
+  const int32_t kPid = processId();
+  {
+    PerfettoTraceLogger logger(/*packet_compression_enabled=*/false);
+    ASSERT_TRUE(logger.initializeOutputStream(outputPath));
+
+    libkineto::GenericTraceActivity act;
+    act.startTime = 1000;
+    act.endTime = 2000;
+    act.activityType = libkineto::ActivityType::CPU_OP;
+    act.activityName = "tid0_op";
+    act.device = kPid;
+    act.resource = 0; // no resource id -> derived tid stays 0
+    act.threadId = 0; // unresolved thread id
+    logger.handleActivity(act);
+
+    logger.finalizeTrace();
+  }
+
+  bool foundMainThreadTrack = false;
+  int sliceBeginCount = 0;
+  int sliceEndCount = 0;
+  forEachTracePacket(outputPath, [&](const protozero::ConstBytes& pktBytes) {
+    perfetto::protos::pbzero::TracePacket_Decoder pkt(
+        pktBytes.data, pktBytes.size);
+    if (pkt.has_track_descriptor()) {
+      auto tdBlob = pkt.track_descriptor();
+      perfetto::protos::pbzero::TrackDescriptor_Decoder tdd(
+          tdBlob.data, tdBlob.size);
+      if (tdd.has_thread()) {
+        auto th = tdd.thread();
+        perfetto::protos::pbzero::ThreadDescriptor_Decoder thd(
+            th.data, th.size);
+        if (thd.has_tid() && thd.tid() == kPid) {
+          foundMainThreadTrack = true;
+        }
+      }
+    }
+    if (pkt.has_track_event()) {
+      auto teBlob = pkt.track_event();
+      perfetto::protos::pbzero::TrackEvent_Decoder te(teBlob.data, teBlob.size);
+      if (te.type() == perfetto::protos::pbzero::TrackEvent::TYPE_SLICE_BEGIN) {
+        ++sliceBeginCount;
+      } else if (
+          te.type() == perfetto::protos::pbzero::TrackEvent::TYPE_SLICE_END) {
+        ++sliceEndCount;
+      }
+    }
+  });
+
+  EXPECT_TRUE(foundMainThreadTrack)
+      << "the tid=0 activity should fold onto the main-thread track (tid == pid)";
+  EXPECT_EQ(sliceBeginCount, 1)
+      << "the tid=0 activity must be emitted (not dropped) as one slice begin";
+  EXPECT_EQ(sliceEndCount, 1)
+      << "the tid=0 activity's slice end must be emitted";
 }
