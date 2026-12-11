@@ -370,10 +370,13 @@ class TestCutlassSubprocessRouting(TestCase):
         self.assertEqual(result, float("inf"))
         mock_process.restart.assert_not_called()
 
-    def _benchmark_request_writing(self, value, reject):
+    def _benchmark_request_writing(self, value, reject, writes_out=True):
         from torch._inductor.autotune_process import BenchmarkRequest
 
         class _FillRequest(BenchmarkRequest):
+            def run_fn_writes_out(self):
+                return writes_out
+
             def make_run_fn(self, *input_tensors, out):
                 if value is None:  # a candidate that never writes its output
                     return lambda: None
@@ -405,6 +408,11 @@ class TestCutlassSubprocessRouting(TestCase):
         )
         self.assertEqual(self._benchmark_request_writing(None, True), float("inf"))
         self.assertEqual(self._benchmark_request_writing(float("nan"), False), 1.0)
+        # A choice that returns a new tensor (e.g. decompose-K, an extern op
+        # without an out variant) leaves ``out`` untouched and is not checked.
+        self.assertEqual(
+            self._benchmark_request_writing(None, True, writes_out=False), 1.0
+        )
 
     def test_cutlass_ordered_after_triton_in_subprocess(self):
         """benchmark_in_sub_process orders Triton before CUTLASS."""

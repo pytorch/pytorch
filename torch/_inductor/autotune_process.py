@@ -752,6 +752,11 @@ class BenchmarkRequest:
     across process boundaries. Do not put CUDA Tensors in here!
     """
 
+    def run_fn_writes_out(self) -> bool:
+        """Whether make_run_fn's callable writes its result into ``out``, so the
+        output can be checked for non-finite values."""
+        return False
+
     def __init__(
         self,
         kernel_name: str,
@@ -885,9 +890,11 @@ class BenchmarkRequest:
             input_tensors = tuple(x.to_tensor() for x in self.input_tensor_meta)
             out = self.output_tensor_meta.to_tensor()
 
-        check_output = getattr(
-            self, "reject_nonfinite_outputs", False
-        ) and _nonfinite_checkable(out)
+        check_output = (
+            self.run_fn_writes_out()
+            and getattr(self, "reject_nonfinite_outputs", False)
+            and _nonfinite_checkable(out)
+        )
         if check_output:
             # Poison the output so that a region the candidate never writes
             # shows up as non-finite too.
@@ -1198,6 +1205,9 @@ class TritonBenchmarkRequest(BenchmarkRequest):
     across process boundaries. Do not put CUDA Tensors in here!
     """
 
+    def run_fn_writes_out(self) -> bool:
+        return True
+
     def __init__(
         self,
         kernel_name: str,
@@ -1422,6 +1432,9 @@ class ExternKernelBenchmarkRequest(BenchmarkRequest):
         if cudagraph_unroll is not None:
             self.cudagraph_unroll = cudagraph_unroll
         self.cudagraph_cold_cache_input_indices = cudagraph_cold_cache_input_indices
+
+    def run_fn_writes_out(self) -> bool:
+        return self.has_out_variant
 
     def make_run_fn(
         self, *input_tensors: torch.Tensor, out: torch.Tensor
