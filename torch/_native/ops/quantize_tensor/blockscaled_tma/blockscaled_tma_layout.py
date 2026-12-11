@@ -466,7 +466,7 @@ def _build_blockscaled_tma_spec(
     M, K = (layout.shape[1], layout.shape[3]) if is_batched else layout.shape
     B_product = layout.shape[0] * layout.shape[2] if is_batched else 1
 
-    if is_nvfp4:
+    if is_nvfp4 and dual:
         slow_axis, fast_axis = layout.matrix_axes
         if do_dim_k and K % 32 != 0:
             raise ValueError(

@@ -61,12 +61,14 @@ class _BlockscaledTma:
         is_batched: bool,
         quant_block_size: tuple[int, int],
         qdata_dtype: type[cutlass.Numeric],
+        use_tma_store: bool,
     ) -> None:
         if quant_block_size not in ((1, 32), _NVFP4_BLOCK_SIZE):
             raise AssertionError(
                 f"unsupported quantization block size: {quant_block_size}"
             )
         self.qdata_dtype = qdata_dtype
+        self.use_tma_store = use_tma_store
         self.is_nvfp4 = quant_block_size == _NVFP4_BLOCK_SIZE
         self.input_element_type = input_element_type
         self.tile_m_size = tile_m_size
@@ -88,6 +90,7 @@ class _BlockscaledTma:
         output_k_tma_tensor: cute.Tensor | None,
         output_m_tma_atom: cute.CopyAtom | None,
         output_m_tma_tensor: cute.Tensor | None,
+        output_gmem: cute.Tensor | None,
         mScaleKLogical: cute.Tensor | None,
         mScaleMLogical: cute.Tensor | None,
         mPlaneScaleK: cute.Tensor | None,
@@ -125,6 +128,9 @@ class _BlockscaledTma:
           7. if do_dim_k, store scales from registers to global memory
           8. wait for each issuing warp's TMA reads from shared memory to complete
 
+        When packed NVFP4 rows are too narrow for TMA alignment, write qdata
+        directly from registers in one 64-bit word per quantization block.
+
         """
 
         input_element_type = self.input_element_type
@@ -137,6 +143,7 @@ class _BlockscaledTma:
         is_scale_swizzled = cutlass.const_expr(self.is_scale_swizzled)
         scale_group_size = cutlass.const_expr(self.quant_block_size[1])
         is_nvfp4 = cutlass.const_expr(self.is_nvfp4)
+        use_tma_store = cutlass.const_expr(self.use_tma_store)
         qdata_dtype = self.qdata_dtype
         is_packed_fp4_qdata = cutlass.const_expr(qdata_dtype == cutlass.Float4E2M1FN)
         qdata_k_divisor = 2 if cutlass.const_expr(is_packed_fp4_qdata) else 1
@@ -174,7 +181,7 @@ class _BlockscaledTma:
         input_storage = smem.allocate_array(
             input_element_type, tile_m_size * tile_k_size, byte_alignment=1024
         )
-        if cutlass.const_expr(do_dim_m):
+        if cutlass.const_expr(use_tma_store and do_dim_m):
             output_m_storage = smem.allocate_array(
                 qdata_storage_element_type,
                 tile_m_size * tile_k_size // qdata_k_divisor,
@@ -228,7 +235,7 @@ class _BlockscaledTma:
             cute.group_modes(gInput, 0, tma_rank),
         )
 
-        if cutlass.const_expr(do_dim_k):
+        if cutlass.const_expr(use_tma_store and do_dim_k):
             sOutputK = cute.make_tensor(
                 cute.recast_ptr(
                     input_storage,
@@ -265,7 +272,7 @@ class _BlockscaledTma:
                 cute.group_modes(gOutputK, 0, tma_rank),
             )
 
-        if cutlass.const_expr(do_dim_m):
+        if cutlass.const_expr(use_tma_store and do_dim_m):
             sOutputM = cute.make_tensor(
                 cute.recast_ptr(
                     output_m_storage,  # pyrefly: ignore[unbound-name]
@@ -307,6 +314,16 @@ class _BlockscaledTma:
                 mScaleKLogical = mScaleKLogical[(None, None, batch_idx)]
             if cutlass.const_expr(do_dim_m):
                 mScaleMLogical = mScaleMLogical[(None, None, batch_idx)]
+
+        if cutlass.const_expr(not use_tma_store and is_batched):
+            output_gmem = output_gmem[
+                (
+                    None,
+                    None,
+                    batch_idx % inner_batch_size,
+                    batch_idx // inner_batch_size,
+                )
+            ]
 
         # kick off input data TMA
         if warp == 0:
@@ -396,27 +413,38 @@ class _BlockscaledTma:
                         cutlass.Uint8
                     )
 
-                rQMVector = cute.tiled_divide(rQM, (smem_store_elements,))
-                sQMVector = cute.tiled_divide(
-                    # pyrefly: ignore[unbound-name]
-                    sOutputM[(tidx, None)],
-                    (smem_store_elements,),
-                )
-                for vec in cutlass.range_constexpr(
-                    qdata_storage_elements_per_32 // smem_store_elements
-                ):
-                    cute.copy(
-                        smem_store_atom,
-                        rQMVector[(None, vec)],
-                        sQMVector[
-                            (
-                                None,
-                                row_block
-                                * (qdata_storage_elements_per_32 // smem_store_elements)
-                                + vec,
-                            )
-                        ],
+                if cutlass.const_expr(use_tma_store):
+                    rQMVector = cute.tiled_divide(rQM, (smem_store_elements,))
+                    sQMVector = cute.tiled_divide(
+                        # pyrefly: ignore[unbound-name]
+                        sOutputM[(tidx, None)],
+                        (smem_store_elements,),
                     )
+                    for vec in cutlass.range_constexpr(
+                        qdata_storage_elements_per_32 // smem_store_elements
+                    ):
+                        cute.copy(
+                            smem_store_atom,
+                            rQMVector[(None, vec)],
+                            sQMVector[
+                                (
+                                    None,
+                                    row_block
+                                    * (
+                                        qdata_storage_elements_per_32
+                                        // smem_store_elements
+                                    )
+                                    + vec,
+                                )
+                            ],
+                        )
+                elif output_row_m < K:
+                    # Each NVFP4 block occupies one aligned 64-bit output word.
+                    packed = cute.recast_tensor(rQM, cutlass.Uint64)
+                    for group in cutlass.range_constexpr(groups_per_row_block):
+                        col = scale_col_m + row_block * groups_per_row_block + group
+                        if col < M // scale_group_size:
+                            output_gmem[(output_row_m, col)] = packed[group]
 
             use_full_tile_m = cutlass.const_expr(not needs_boundary_masking) or (
                 (tile_m_idx < M // tile_m_size) & (tile_k_idx < K // tile_k_size)
@@ -467,10 +495,7 @@ class _BlockscaledTma:
                     scale_group_size if is_square_scaling else rows_per_stage_k
                 )
             tidfrgInputK = cute.composition(sInput, data_k_tv_layout)
-            # pyrefly: ignore[unbound-name]
-            tidfrgOutputK = cute.composition(sOutputK, output_k_tv_layout)
             thrInputGroupsK = tidfrgInputK[(tidx, None)]
-            thrOutputGroupsK = tidfrgOutputK[(tidx, None)]
             rScaleK = cute.make_rmem_tensor(iters, cutlass.Uint8)
             rQK = cute.make_rmem_tensor(
                 qdata_storage_elements_per_group * iters,
@@ -503,23 +528,30 @@ class _BlockscaledTma:
                 rQGroupsK[(None, it)].store(qdata_k)
                 rScaleK[it] = scale_k.to(rScaleK.element_type)
 
-            # All input reads must finish before the aliased qK view overwrites the input tile.
-            cute.arch.sync_threads()
-            rQKVector = cute.tiled_divide(rQK, (smem_store_elements,))
-            sGroupKVector = cute.tiled_divide(thrOutputGroupsK, (smem_store_elements,))
-            for vec in cutlass.range_constexpr(
-                qdata_storage_elements_per_group * iters // smem_store_elements
-            ):
-                cute.copy(
-                    smem_store_atom,
-                    rQKVector[(None, vec)],
-                    sGroupKVector[(None, vec)],
+            if cutlass.const_expr(use_tma_store):
+                # All input reads must finish before the aliased qK view overwrites the input tile.
+                cute.arch.sync_threads()
+                # pyrefly: ignore[unbound-name]
+                tidfrgOutputK = cute.composition(sOutputK, output_k_tv_layout)
+                thrOutputGroupsK = tidfrgOutputK[(tidx, None)]
+                rQKVector = cute.tiled_divide(rQK, (smem_store_elements,))
+                sGroupKVector = cute.tiled_divide(
+                    thrOutputGroupsK, (smem_store_elements,)
                 )
+                for vec in cutlass.range_constexpr(
+                    qdata_storage_elements_per_group * iters // smem_store_elements
+                ):
+                    cute.copy(
+                        smem_store_atom,
+                        rQKVector[(None, vec)],
+                        sGroupKVector[(None, vec)],
+                    )
 
-        # Publish all enabled qdata writes before launching their TMA transfers.
-        cute.arch.fence_proxy("async.shared", space="cta")
-        cute.arch.sync_threads()
-        if cutlass.const_expr(do_dim_k):
+        if cutlass.const_expr(use_tma_store):
+            # Publish all enabled qdata writes before launching their TMA transfers.
+            cute.arch.fence_proxy("async.shared", space="cta")
+            cute.arch.sync_threads()
+        if cutlass.const_expr(use_tma_store and do_dim_k):
             # kick off dim-k TMA qdata store
             if warp == 0:
                 if cutlass.const_expr(is_batched):
@@ -538,7 +570,7 @@ class _BlockscaledTma:
                     tOutputgK[output_k_tile],  # pyrefly: ignore[unbound-name]
                 )
                 cute.arch.cp_async_bulk_commit_group()
-        if cutlass.const_expr(do_dim_m):
+        if cutlass.const_expr(use_tma_store and do_dim_m):
             if warp == 0:
                 if cutlass.const_expr(is_batched):
                     output_m_tile = (
@@ -569,6 +601,14 @@ class _BlockscaledTma:
                     # pyrefly: ignore[unbound-name]
                     tile_k_idx * groups_per_row_k + (tidx % threads_per_row_k) * iters
                 )
+                if cutlass.const_expr(not use_tma_store):
+                    # pyrefly: ignore[unbound-name]
+                    packed = cute.recast_tensor(rQK, cutlass.Uint64)
+                    if input_row_k < M:
+                        for it in cutlass.range_constexpr(iters):
+                            col = scale_col_k + it
+                            if col < K // scale_group_size:
+                                output_gmem[(input_row_k, col)] = packed[it]
                 if cutlass.const_expr(not is_scale_swizzled):
                     compact_scale_cols = K // scale_group_size
                     if use_full_tile_k and compact_scale_cols % iters == 0:
@@ -663,10 +703,10 @@ class _BlockscaledTma:
 
         # TMA store groups are thread-local. Drain each issuing warp before the CTA's shared-memory
         # source buffers go out of scope; the read-only wait need not wait for global writes.
-        if cutlass.const_expr(do_dim_k):
+        if cutlass.const_expr(use_tma_store and do_dim_k):
             if warp == 0:
                 cute.arch.cp_async_bulk_wait_group(0, read=True)
-        if cutlass.const_expr(do_dim_m):
+        if cutlass.const_expr(use_tma_store and do_dim_m):
             if warp == 0:
                 cute.arch.cp_async_bulk_wait_group(0, read=True)
 
@@ -695,6 +735,7 @@ class _BlockscaledTma:
         is_scale_swizzled = cutlass.const_expr(self.is_scale_swizzled)
         scale_group_size = cutlass.const_expr(self.quant_block_size[1])
         is_nvfp4 = cutlass.const_expr(self.is_nvfp4)
+        use_tma_store = cutlass.const_expr(self.use_tma_store)
         qdata_dtype = self.qdata_dtype
         is_packed_fp4_qdata = cutlass.const_expr(qdata_dtype == cutlass.Float4E2M1FN)
         qdata_k_divisor = 2 if cutlass.const_expr(is_packed_fp4_qdata) else 1
@@ -834,14 +875,18 @@ class _BlockscaledTma:
                 )
             else:
                 output_k_tma_smem_layout = output_k_smem_layout
-            output_k_tma_atom, output_k_tma_tensor = cpasync.make_tiled_tma_atom(
-                cpasync.CopyBulkTensorTileS2GOp(),
-                mOutputK,
-                output_k_tma_smem_layout,
-                (tile_m_size, tile_k_size // qdata_k_divisor, 1, 1)
-                if cutlass.const_expr(is_batched)
-                else (tile_m_size, tile_k_size // qdata_k_divisor),
-            )
+            if cutlass.const_expr(use_tma_store):
+                output_k_tma_atom, output_k_tma_tensor = cpasync.make_tiled_tma_atom(
+                    cpasync.CopyBulkTensorTileS2GOp(),
+                    mOutputK,
+                    output_k_tma_smem_layout,
+                    (tile_m_size, tile_k_size // qdata_k_divisor, 1, 1)
+                    if cutlass.const_expr(is_batched)
+                    else (tile_m_size, tile_k_size // qdata_k_divisor),
+                )
+            else:
+                output_k_tma_atom = None
+                output_k_tma_tensor = None
 
             if cutlass.const_expr(is_scale_swizzled):
                 s_num_row_blk_k = cute.ceil_div(M, 128)
@@ -1004,14 +1049,18 @@ class _BlockscaledTma:
                 )
             else:
                 output_m_tma_smem_layout = output_m_smem_layout
-            output_m_tma_atom, output_m_tma_tensor = cpasync.make_tiled_tma_atom(
-                cpasync.CopyBulkTensorTileS2GOp(),
-                mOutputM,
-                output_m_tma_smem_layout,
-                (tile_k_size, tile_m_size // qdata_k_divisor, 1, 1)
-                if cutlass.const_expr(is_batched)
-                else (tile_k_size, tile_m_size // qdata_k_divisor),
-            )
+            if cutlass.const_expr(use_tma_store):
+                output_m_tma_atom, output_m_tma_tensor = cpasync.make_tiled_tma_atom(
+                    cpasync.CopyBulkTensorTileS2GOp(),
+                    mOutputM,
+                    output_m_tma_smem_layout,
+                    (tile_k_size, tile_m_size // qdata_k_divisor, 1, 1)
+                    if cutlass.const_expr(is_batched)
+                    else (tile_k_size, tile_m_size // qdata_k_divisor),
+                )
+            else:
+                output_m_tma_atom = None
+                output_m_tma_tensor = None
 
             s_num_row_blk_m = cute.ceil_div(K, 128)
             s_num_col_blk_m = cute.ceil_div(M, scale_group_size * 4)
@@ -1035,6 +1084,11 @@ class _BlockscaledTma:
             output_m_tma_tensor = None
             mScaleMLogical = None
 
+        output_gmem = None
+        if cutlass.const_expr(not use_tma_store):
+            output = mOutputK if cutlass.const_expr(do_dim_k) else mOutputM
+            output_gmem = cute.recast_tensor(output, cutlass.Uint64)
+
         kernel = self.kernel(
             input_tma_atom,
             input_tma_tensor,
@@ -1042,6 +1096,7 @@ class _BlockscaledTma:
             output_k_tma_tensor,
             output_m_tma_atom,
             output_m_tma_tensor,
+            output_gmem,
             mScaleKLogical,
             mScaleMLogical,
             mPlaneScaleK,
@@ -1079,15 +1134,16 @@ class _BlockscaledTma:
 
 
 def _make_dynamic_matrix_fake(
-    dtype: type[cutlass.Numeric], is_batched: bool
+    dtype: type[cutlass.Numeric], is_batched: bool, divisibility: int = 16
 ) -> cute.Tensor:
-    r"""_make_dynamic_matrix_fake(dtype, is_batched) -> cute.Tensor
+    r"""_make_dynamic_matrix_fake(dtype, is_batched, divisibility=16) -> cute.Tensor
 
-    Match a 16-byte-aligned matrix with a stride-1, 16-divisible inner axis.
+    Match a 16-byte-aligned matrix with a stride-1 inner axis and
+    the requested divisibility for its width and outer strides.
     For batched matrices, ``_blockscaled_tma_impl_on_current_device`` permutes
     canonical (B0, rows, B1, cols) operands with ``permute(1, 3, 2, 0)``.
     The fake matches (rows, cols, B1, B0), with stride 1 along cols and
-    16-divisible strides elsewhere. For the input this is (M, K, B1, B0);
+    the same divisibility elsewhere. For the input this is (M, K, B1, B0);
     the kernel reads the batch count from ``mInput.shape[2] * mInput.shape[3]``.
     """
     if is_batched:
@@ -1095,22 +1151,22 @@ def _make_dynamic_matrix_fake(
             dtype,
             (
                 cute.sym_int64(),
-                cute.sym_int64(divisibility=16),
+                cute.sym_int64(divisibility=divisibility),
                 cute.sym_int64(),
                 cute.sym_int64(),
             ),
             stride=(
-                cute.sym_int64(divisibility=16),
+                cute.sym_int64(divisibility=divisibility),
                 1,
-                cute.sym_int64(divisibility=16),
-                cute.sym_int64(divisibility=16),
+                cute.sym_int64(divisibility=divisibility),
+                cute.sym_int64(divisibility=divisibility),
             ),
             assumed_align=16,
         )
     return cute.runtime.make_fake_tensor(
         dtype,
-        (cute.sym_int64(), cute.sym_int64(divisibility=16)),
-        stride=(cute.sym_int64(divisibility=16), 1),
+        (cute.sym_int64(), cute.sym_int64(divisibility=divisibility)),
+        stride=(cute.sym_int64(divisibility=divisibility), 1),
         assumed_align=16,
     )
 
@@ -1148,6 +1204,7 @@ def _blockscaled_tma_compile_log_key(
     quant_block_size: tuple[int, int],
     qdata_dtype: torch.dtype,
     plane_scale_rank: int,
+    use_tma_store: bool,
 ) -> str:
     return (
         f"dtype={input_dtype} orientation={quant_orientation} "
@@ -1155,7 +1212,7 @@ def _blockscaled_tma_compile_log_key(
         f"masking={needs_boundary_masking} rounding=RTNE "
         f"square={is_square_scaling} scale_swizzled={is_scale_swizzled} "
         f"is_batched={is_batched} quant_block_size={quant_block_size} qdata_dtype={qdata_dtype} "
-        f"plane_scale_rank={plane_scale_rank}"
+        f"plane_scale_rank={plane_scale_rank} use_tma_store={use_tma_store}"
     )
 
 
@@ -1176,6 +1233,7 @@ def _compile_blockscaled_tma(
     quant_block_size: tuple[int, int],
     qdata_dtype: torch.dtype,
     plane_scale_rank: int,
+    use_tma_store: bool,
 ) -> Callable[..., None]:
     input_element_type = torch2cute[input_dtype]
     qdata_types = {
@@ -1200,11 +1258,15 @@ def _compile_blockscaled_tma(
         is_batched,
         quant_block_size,
         qdata_element_type,
+        use_tma_store,
     )
 
     mInput = _make_dynamic_matrix_fake(input_element_type, is_batched)
+    output_divisibility = 16 if use_tma_store else 8
     mOutputK = (
-        _make_dynamic_matrix_fake(qdata_storage_element_type, is_batched)
+        _make_dynamic_matrix_fake(
+            qdata_storage_element_type, is_batched, output_divisibility
+        )
         if do_dim_k
         else None
     )
@@ -1218,7 +1280,9 @@ def _compile_blockscaled_tma(
         else None
     )
     mOutputM = (
-        _make_dynamic_matrix_fake(qdata_storage_element_type, is_batched)
+        _make_dynamic_matrix_fake(
+            qdata_storage_element_type, is_batched, output_divisibility
+        )
         if do_dim_m
         else None
     )
