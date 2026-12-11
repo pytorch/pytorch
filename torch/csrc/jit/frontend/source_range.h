@@ -33,7 +33,12 @@ struct TORCH_API StringCordView {
   }
 
   size_t find(const std::string& tok, size_t start) const;
-  size_t find_regex(const std::string& tok, size_t start) const;
+  // Returns the absolute position of the first match at or after `start`;
+  // `match_length`, if given, receives the length of the match.
+  size_t find_regex(
+      const std::string& tok,
+      size_t start,
+      size_t* match_length = nullptr) const;
   StringCordView substr(size_t start, size_t size) const;
 
   char at(size_t index) const {
@@ -201,7 +206,8 @@ struct TORCH_API StringCordView {
       if (auto* pit = std::get_if<IteratorImpl>(&repr_)) {
         *pit += num;
       } else {
-        fast_repr().it += num;
+        auto& it = fast_repr().it;
+        it += std::min<size_t>(num, fast_repr().str->pieces_[0].end() - it);
       }
       return *this;
     }
