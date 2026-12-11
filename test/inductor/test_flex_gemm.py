@@ -2612,7 +2612,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
         _, gemm, epilogue, capture_shape, error = case
         n = capture_shape[-1]
         a, b = torch.randn(2, 4, 8), torch.randn(2, 8, n)
-        operands = (torch.randn(2, 4, 5), a, b) if gemm is torch.baddbmm else (a, b)
+        operands = (torch.randn(2, 4, n), a, b) if gemm is torch.baddbmm else (a, b)
 
         def fn(capture, *operands):
             return flex_gemm(
@@ -2627,52 +2627,62 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
                 torch.randn(capture_shape), *operands
             )
 
-    @skipIfNoCuteDSL
+    @unittest.skipUnless(importlib.util.find_spec("cutlass"), "requires CuTeDSL")
     @parametrize(
         "case",
         (
-            "vector",
-            "cast_column",
-            "squeezed_row",
-            "prims_reshape",
-            "dtype_view",
-            "flattened_acc",
+            (
+                "vector",
+                (8,),
+                lambda acc, c: acc * c.view(8, 1, 1),
+                "reshape or reinterpret captures",
+            ),
+            (
+                "cast_column",
+                (8, 1),
+                lambda acc, c: acc * c.bfloat16().float().view(8, 1, 1),
+                "reshape or reinterpret captures",
+            ),
+            (
+                "squeezed_row",
+                (8, 1, 8),
+                lambda acc, c: acc * c.squeeze(1),
+                "reshape or reinterpret captures",
+            ),
+            (
+                "prims_reshape",
+                (8,),
+                lambda acc, c: acc * torch.ops.prims.reshape.default(c, [8, 1, 1]),
+                "reshape or reinterpret captures",
+            ),
+            (
+                "dtype_view",
+                (8,),
+                lambda acc, c: acc * c.view(torch.int32).float(),
+                "reshape or reinterpret captures",
+            ),
+            # Eager scales each batch; a [B, 1] capture would read as a column.
+            (
+                "flattened_acc",
+                (8, 1),
+                lambda acc, c: (acc.view(8, 64) * c).view(8, 8, 8),
+                "return GEMM-derived views directly",
+            ),
         ),
+        name_fn=lambda case: case[0],
     )
     def test_bmm_capture_rejects_axis_changing_views(self, case):
+        _, shape, epilogue, fix = case
         a, b = torch.randn(8, 8, 8), torch.randn(8, 8, 8)
-        shape = {
-            "cast_column": (8, 1),
-            "squeezed_row": (8, 1, 8),
-            "flattened_acc": (8, 1),
-        }.get(case, (8,))
 
         def fn(a, b, capture):
-            def epilogue(acc):
-                if case == "flattened_acc":
-                    # Eager scales each batch; a [B, 1] capture would read as a column.
-                    return (acc.view(8, 64) * capture).view(8, 8, 8)
-                if case == "squeezed_row":
-                    value = capture.squeeze(1)
-                elif case == "cast_column":
-                    value = capture.bfloat16().float().view(8, 1, 1)
-                elif case == "prims_reshape":
-                    value = torch.ops.prims.reshape.default(capture, [8, 1, 1])
-                elif case == "dtype_view":
-                    value = capture.view(torch.int32).float()
-                else:
-                    value = capture.view(8, 1, 1)
-                return acc * value
-
             return flex_gemm(
-                torch.bmm, (a, b), epilogue, kernel_options={"backend": "QUACK"}
+                torch.bmm,
+                (a, b),
+                lambda acc: epilogue(acc, capture),
+                kernel_options={"backend": "QUACK"},
             )
 
-        fix = (
-            "return GEMM-derived views directly"
-            if case == "flattened_acc"
-            else "reshape or reinterpret captures"
-        )
         with self.assertRaisesRegex(
             InductorError, f"preserve batch, row, and column.*{fix}"
         ):
@@ -9922,7 +9932,6 @@ class TestFlexGemmBatchedCaptureDevice(FlexGemmTestCase):
                 (a.double() @ weight.double().t()) * gate.double() + residual.double(),
                 self.K,
             )
-        # One dynamic-batch graph serves both batch sizes.
         self.assertEqual(counter.frame_count, 1)
 
     def test_bmm_capture_terminal_dtype_view(self, device):
