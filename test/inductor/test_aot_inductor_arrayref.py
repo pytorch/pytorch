@@ -412,6 +412,7 @@ CPU_TEST_FAILURES = {
     "test_simple_embed_kernel_binary_True_max_autotune_True": fail_stack_allocation(
         is_skip=True
     ),
+    "test_const_graph_autotune_opt_in": fail_stack_allocation(is_skip=True),
     # When running test_seq with test_issue_140766, the process segfaults
     "test_seq": fail_stack_allocation(is_skip=True),
     # Non-dense constant outputs are rejected; see
