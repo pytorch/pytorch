@@ -248,6 +248,29 @@ class InplacePaddingTest(TestCase):
         self.assertEqual(act_mm, ref_mm, atol=1e-2, rtol=1e-2)
         self.assertEqual(num_inplace_padding(), 0)
 
+    def test_skip_pad_twice(self):
+        """
+        Padding x in place a second time would replace its padded size with the
+        smaller one, so the first pad's last row would be written past x's
+        allocation. Only the first pad is done in place.
+        """
+
+        def f(x, w1, w2):
+            x = x + 1
+            p1 = aten.constant_pad_nd(x, (0, 23, 0, 0), 1.5)
+            p2 = aten.constant_pad_nd(x, (0, 3, 0, 0), 0.0)
+            return p1 @ w1, p2 @ w2
+
+        # The row stride of x + 1 is padded to 1344.
+        M, K = 64, 1321
+        x = torch.randn(M, K, device=GPU_TYPE)
+        w1 = torch.randn(K + 23, 32, device=GPU_TYPE)
+        w2 = torch.randn(K + 3, 32, device=GPU_TYPE)
+        ref = f(x, w1, w2)
+        act = torch.compile(f)(x, w1, w2)
+        self.assertEqual(act, ref, atol=1e-2, rtol=1e-2)
+        self.assertEqual(num_inplace_padding(), 1)
+
     def test_mutating_padding_output(self):
         """
         Inplace padding does not take effect since the `aten.add_` op

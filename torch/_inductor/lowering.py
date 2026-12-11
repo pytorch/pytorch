@@ -5917,10 +5917,13 @@ def inplace_constant_pad_nd(
     x.freeze_layout()
 
     _, layout = ir.as_storage_and_layout(x)
-    # The slack past each row must belong to x's own allocation. A NonOwningLayout
-    # buffer (e.g. a cat input written into its slice of the cat output) shares
-    # rows with other buffers, and buffer_to_padded_size has no effect on it.
-    if not isinstance(layout, ir.FixedLayout):
+    # The slack past each row must belong to x's own allocation, sized by
+    # buffer_to_padded_size. A NonOwningLayout buffer (e.g. a cat input written into
+    # its slice of the cat output) shares rows with other buffers, a comm buffer is
+    # allocated without the padding, and a second pad of x would overwrite the
+    # first one's padded size.
+    bufname = x.data.data.name
+    if type(layout) is not ir.FixedLayout or bufname in V.graph.buffer_to_padded_size:
         return None
     strides = layout.stride
     if strides[1] != 1:
@@ -5939,7 +5942,6 @@ def inplace_constant_pad_nd(
     if stride0 < rowsize + npad:
         return None
 
-    bufname = x.data.data.name
     padded_size = [layout.size[0], layout.size[1] + npad]
     V.graph.buffer_to_padded_size[bufname] = padded_size
     resized_x = as_strided(
