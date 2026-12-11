@@ -6680,9 +6680,12 @@ def _order_reduction_epilogue_candidates(
     an RMSNorm of the output); a narrower one stores partials that the
     wrapper reduces after the kernel. So when the fastest choice that hosts
     the epilogue needs partials, the fastest one within tie of it whose tile
-    spans N goes first. Returns the order and the choice moved first, if any:
-    it is benchmarked even if its unfused time alone exceeds the unfused
-    total. A fusion that loses keeps the fastest unfused choice."""
+    spans N goes first; failing that, a 2-CTA choice gives way to the fastest
+    1-CTA one, whose fused kernel may still win. Returns the order and the
+    choice moved first, if any: it is benchmarked even if its unfused time
+    alone exceeds the unfused total, as a fused 1-CTA kernel can still beat a
+    2-CTA template plus a separate reduction. A fusion that loses keeps the
+    fastest unfused choice."""
     # Only Triton choices are moved, and only behind a Triton fastest host:
     # another backend's fastest host keeps its place.
     hosting_any = [(choice, ms) for choice, ms in choice_timings if hosts(choice)]
@@ -6703,12 +6706,14 @@ def _order_reduction_epilogue_candidates(
         )
 
     best, best_ms = hosting[0]
-    if in_tile(best):
-        return list(choice_timings), None
-    first = next(
-        (c for c, ms in hosting if in_tile(c) and ms <= best_ms * (1 + tie)),
-        None,
-    )
+    first: ir.TritonTemplateCallerBase | None = None
+    if not in_tile(best):
+        first = next(
+            (c for c, ms in hosting if in_tile(c) and ms <= best_ms * (1 + tie)),
+            None,
+        )
+        if first is None and best.output_two_ctas:
+            first = next((c for c, _ in hosting if not c.output_two_ctas), None)
     if first is None:
         return list(choice_timings), None
     return sorted(choice_timings, key=lambda item: item[0] is not first), first
@@ -9160,6 +9165,25 @@ class Scheduler:
                 )
                 return partners if ms * pref < unfused_ms + partners_ms else None
 
+            def reduction_epilogue_fallbacks(
+                tried: OrderedSet[ir.ChoiceCaller],
+            ) -> list[torch._inductor.select_algorithm.TritonTemplateCaller]:
+                """The untried Triton choices that host the reduction epilogue,
+                fastest first and 1-CTA before 2-CTA: a 2-CTA choice's fused
+                epilogue can spill where a 1-CTA one doesn't."""
+                hosting = [
+                    choice
+                    for choice, _ in sorted(
+                        choice_timings.items(), key=operator.itemgetter(1)
+                    )
+                    if isinstance(
+                        choice, torch._inductor.select_algorithm.TritonTemplateCaller
+                    )
+                    and choice not in tried
+                    and choice_supports_fusion(choice)
+                ]
+                return sorted(hosting, key=lambda c: c.output_two_ctas)
+
             def benchmark_when_ready() -> bool:
                 nonlocal choice_timings, future_choices, ms1, min_choice, multi_node
                 nonlocal pref
@@ -9287,6 +9311,31 @@ class Scheduler:
                             if should_fuse_epilogue:
                                 ms_fused_choice = choice
                                 break
+
+                if (
+                    benchmark_template_fusion
+                    and reduction_epilogue
+                    and consumer_fusion
+                    and min_ms_fused == float("inf")
+                ):
+                    # Every benchmarked candidate failed fused (it spilled, or
+                    # didn't compile). Benchmark the next ones until one doesn't,
+                    # up to a few, so compile time grows only in this case.
+                    fallbacks = reduction_epilogue_fallbacks(
+                        OrderedSet(c for c, _, _ in future_choices)
+                    )
+                    for fallback in fallbacks[:3]:
+                        choice, ms_fused = benchmark_epilogue_tma_plans(fallback)
+                        if ms_fused < float("inf"):
+                            # pyrefly: ignore [missing-attribute]
+                            with multi_node.swap_as_triton_caller(choice):
+                                ms_fused += deferred_epilogue_ms(
+                                    # pyrefly: ignore [missing-attribute]
+                                    multi_node.output_tile
+                                )
+                            new_timings[choice] = ms_fused
+                            min_ms_fused, ms_fused_choice = ms_fused, choice
+                            break
 
                 if benchmark_template_fusion:
                     log_fusion(min_ms_fused, ms1, ms2, pref)
