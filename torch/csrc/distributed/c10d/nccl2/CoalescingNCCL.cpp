@@ -18,6 +18,14 @@
 namespace c10d::nccl2 {
 
 namespace {
+// Overrides the DefaultNcclApi data call `name`, whose parameter list `params`
+// names the communicator `comm`: a window on it holds the call, made with
+// `args`.
+#define HELD_NCCL_CALL(name, params, args)                               \
+  ncclResult_t name params override {                                    \
+    return issue(comm, [=, this] { return DefaultNcclApi::name args; }); \
+  }
+
 // Holds the NCCL calls of the operations issued in a coalescing window. The
 // window makes them in one group when it closes, and none if it is cancelled,
 // so nothing of a window is in NCCL while its body runs. A process group
@@ -35,182 +43,144 @@ class CoalescingNcclApi final : public DefaultNcclApi {
     std::erase_if(windows_, [&](const auto& w) { return w.second == held; });
   }
 
-  ncclResult_t send(
-      const void* buff,
-      size_t count,
-      ncclDataType_t type,
-      int peer,
-      ncclComm_t comm,
-      cudaStream_t stream) override {
-    return issue(comm, [=, this] {
-      return DefaultNcclApi::send(buff, count, type, peer, comm, stream);
-    });
-  }
-  ncclResult_t recv(
-      void* buff,
-      size_t count,
-      ncclDataType_t type,
-      int peer,
-      ncclComm_t comm,
-      cudaStream_t stream) override {
-    return issue(comm, [=, this] {
-      return DefaultNcclApi::recv(buff, count, type, peer, comm, stream);
-    });
-  }
-  ncclResult_t broadcast(
-      const void* send,
-      void* recv,
-      size_t count,
-      ncclDataType_t type,
-      int root,
-      ncclComm_t comm,
-      cudaStream_t stream,
-      const MaterializedCollectiveConfig& config) override {
-    return issue(comm, [=, this] {
-      return DefaultNcclApi::broadcast(
-          send, recv, count, type, root, comm, stream, config);
-    });
-  }
-  ncclResult_t bcast(
-      void* buff,
-      size_t count,
-      ncclDataType_t type,
-      int root,
-      ncclComm_t comm,
-      cudaStream_t stream,
-      const MaterializedCollectiveConfig& config) override {
-    return issue(comm, [=, this] {
-      return DefaultNcclApi::bcast(
-          buff, count, type, root, comm, stream, config);
-    });
-  }
-  ncclResult_t allReduce(
-      const void* send,
-      void* recv,
-      size_t count,
-      ncclDataType_t type,
-      ncclRedOp_t op,
-      ncclComm_t comm,
-      cudaStream_t stream,
-      const MaterializedCollectiveConfig& config) override {
-    return issue(comm, [=, this] {
-      return DefaultNcclApi::allReduce(
-          send, recv, count, type, op, comm, stream, config);
-    });
-  }
-  ncclResult_t reduce(
-      const void* send,
-      void* recv,
-      size_t count,
-      ncclDataType_t type,
-      ncclRedOp_t op,
-      int root,
-      ncclComm_t comm,
-      cudaStream_t stream,
-      const MaterializedCollectiveConfig& config) override {
-    return issue(comm, [=, this] {
-      return DefaultNcclApi::reduce(
-          send, recv, count, type, op, root, comm, stream, config);
-    });
-  }
-  ncclResult_t allGather(
-      const void* send,
-      void* recv,
-      size_t count,
-      ncclDataType_t type,
-      ncclComm_t comm,
-      cudaStream_t stream,
-      const MaterializedCollectiveConfig& config) override {
-    return issue(comm, [=, this] {
-      return DefaultNcclApi::allGather(
-          send, recv, count, type, comm, stream, config);
-    });
-  }
-  ncclResult_t reduceScatter(
-      const void* send,
-      void* recv,
-      size_t count,
-      ncclDataType_t type,
-      ncclRedOp_t op,
-      ncclComm_t comm,
-      cudaStream_t stream,
-      const MaterializedCollectiveConfig& config) override {
-    return issue(comm, [=, this] {
-      return DefaultNcclApi::reduceScatter(
-          send, recv, count, type, op, comm, stream, config);
-    });
-  }
-  ncclResult_t allToAll(
-      const void* send,
-      void* recv,
-      size_t count,
-      ncclDataType_t type,
-      ncclComm_t comm,
-      cudaStream_t stream,
-      const MaterializedCollectiveConfig& config) override {
-    return issue(comm, [=, this] {
-      return DefaultNcclApi::allToAll(
-          send, recv, count, type, comm, stream, config);
-    });
-  }
-  ncclResult_t gather(
-      const void* send,
-      void* recv,
-      size_t count,
-      ncclDataType_t type,
-      int root,
-      ncclComm_t comm,
-      cudaStream_t stream,
-      const MaterializedCollectiveConfig& config) override {
-    return issue(comm, [=, this] {
-      return DefaultNcclApi::gather(
-          send, recv, count, type, root, comm, stream, config);
-    });
-  }
+  HELD_NCCL_CALL(
+      send,
+      (const void* buff,
+       size_t count,
+       ncclDataType_t type,
+       int peer,
+       ncclComm_t comm,
+       cudaStream_t stream),
+      (buff, count, type, peer, comm, stream))
+  HELD_NCCL_CALL(
+      recv,
+      (void* buff,
+       size_t count,
+       ncclDataType_t type,
+       int peer,
+       ncclComm_t comm,
+       cudaStream_t stream),
+      (buff, count, type, peer, comm, stream))
+  HELD_NCCL_CALL(
+      broadcast,
+      (const void* send,
+       void* recv,
+       size_t count,
+       ncclDataType_t type,
+       int root,
+       ncclComm_t comm,
+       cudaStream_t stream,
+       const MaterializedCollectiveConfig& config),
+      (send, recv, count, type, root, comm, stream, config))
+  HELD_NCCL_CALL(
+      bcast,
+      (void* buff,
+       size_t count,
+       ncclDataType_t type,
+       int root,
+       ncclComm_t comm,
+       cudaStream_t stream,
+       const MaterializedCollectiveConfig& config),
+      (buff, count, type, root, comm, stream, config))
+  HELD_NCCL_CALL(
+      allReduce,
+      (const void* send,
+       void* recv,
+       size_t count,
+       ncclDataType_t type,
+       ncclRedOp_t op,
+       ncclComm_t comm,
+       cudaStream_t stream,
+       const MaterializedCollectiveConfig& config),
+      (send, recv, count, type, op, comm, stream, config))
+  HELD_NCCL_CALL(
+      reduce,
+      (const void* send,
+       void* recv,
+       size_t count,
+       ncclDataType_t type,
+       ncclRedOp_t op,
+       int root,
+       ncclComm_t comm,
+       cudaStream_t stream,
+       const MaterializedCollectiveConfig& config),
+      (send, recv, count, type, op, root, comm, stream, config))
+  HELD_NCCL_CALL(
+      allGather,
+      (const void* send,
+       void* recv,
+       size_t count,
+       ncclDataType_t type,
+       ncclComm_t comm,
+       cudaStream_t stream,
+       const MaterializedCollectiveConfig& config),
+      (send, recv, count, type, comm, stream, config))
+  HELD_NCCL_CALL(
+      reduceScatter,
+      (const void* send,
+       void* recv,
+       size_t count,
+       ncclDataType_t type,
+       ncclRedOp_t op,
+       ncclComm_t comm,
+       cudaStream_t stream,
+       const MaterializedCollectiveConfig& config),
+      (send, recv, count, type, op, comm, stream, config))
+  HELD_NCCL_CALL(
+      allToAll,
+      (const void* send,
+       void* recv,
+       size_t count,
+       ncclDataType_t type,
+       ncclComm_t comm,
+       cudaStream_t stream,
+       const MaterializedCollectiveConfig& config),
+      (send, recv, count, type, comm, stream, config))
+  HELD_NCCL_CALL(
+      gather,
+      (const void* send,
+       void* recv,
+       size_t count,
+       ncclDataType_t type,
+       int root,
+       ncclComm_t comm,
+       cudaStream_t stream,
+       const MaterializedCollectiveConfig& config),
+      (send, recv, count, type, root, comm, stream, config))
   // A reduce operation made for a held call is destroyed after that call.
-  ncclResult_t redOpDestroy(ncclRedOp_t op, ncclComm_t comm) override {
-    return issue(
-        comm, [=, this] { return DefaultNcclApi::redOpDestroy(op, comm); });
-  }
-  ncclResult_t putSignal(
-      const void* buff,
-      size_t count,
-      ncclDataType_t type,
-      int peer,
-      ncclWindow_t win,
-      size_t offset,
-      int sig,
-      int ctx,
-      unsigned int flags,
-      ncclComm_t comm,
-      cudaStream_t stream) override {
-    return issue(comm, [=, this] {
-      return DefaultNcclApi::putSignal(
-          buff, count, type, peer, win, offset, sig, ctx, flags, comm, stream);
-    });
-  }
-  ncclResult_t signal(
-      int peer,
-      int sig,
-      int ctx,
-      unsigned int flags,
-      ncclComm_t comm,
-      cudaStream_t stream) override {
-    return issue(comm, [=, this] {
-      return DefaultNcclApi::signal(peer, sig, ctx, flags, comm, stream);
-    });
-  }
-  ncclResult_t waitSignal(
-      int peer,
-      int sig,
-      int ctx,
-      int count,
-      ncclComm_t comm,
-      cudaStream_t stream) override {
-    return issue(comm, [=, this] {
-      return DefaultNcclApi::waitSignal(peer, sig, ctx, count, comm, stream);
-    });
-  }
+  HELD_NCCL_CALL(redOpDestroy, (ncclRedOp_t op, ncclComm_t comm), (op, comm))
+  HELD_NCCL_CALL(
+      putSignal,
+      (const void* buff,
+       size_t count,
+       ncclDataType_t type,
+       int peer,
+       ncclWindow_t win,
+       size_t offset,
+       int sig,
+       int ctx,
+       unsigned int flags,
+       ncclComm_t comm,
+       cudaStream_t stream),
+      (buff, count, type, peer, win, offset, sig, ctx, flags, comm, stream))
+  HELD_NCCL_CALL(
+      signal,
+      (int peer,
+       int sig,
+       int ctx,
+       unsigned int flags,
+       ncclComm_t comm,
+       cudaStream_t stream),
+      (peer, sig, ctx, flags, comm, stream))
+  HELD_NCCL_CALL(
+      waitSignal,
+      (int peer,
+       int sig,
+       int ctx,
+       int count,
+       ncclComm_t comm,
+       cudaStream_t stream),
+      (peer, sig, ctx, count, comm, stream))
 
  private:
   template <typename Call>
@@ -228,6 +198,7 @@ class CoalescingNcclApi final : public DefaultNcclApi {
   std::mutex mutex_;
   std::unordered_map<ncclComm_t, std::vector<NcclCall>*> windows_;
 };
+#undef HELD_NCCL_CALL
 
 // Null for an injected NcclApi, whose calls are made as they are issued.
 CoalescingNcclApi* callHolder(const std::shared_ptr<NcclApi>& api) {
@@ -253,23 +224,6 @@ class CoalescedOpWork final : public WorkNCCL {
     if (!queued_) {
       WorkNCCL::synchronize();
     }
-  }
-  c10::intrusive_ptr<c10::ivalue::Future> getFuture() override {
-    if (!queued_ || future_) {
-      return WorkNCCL::getFuture();
-    }
-    // Completed by launch() or failed by fail(), so only once the window has
-    // closed: a wait on it inside the window does not return.
-    std::vector<c10::Device> devices;
-    for (const auto& tensor : outputs_) {
-      if (tensor.device().type() != c10::DeviceType::CPU) {
-        devices.push_back(tensor.device());
-        break;
-      }
-    }
-    future_ = c10::make_intrusive<c10::ivalue::Future>(
-        c10::ListType::create(c10::TensorType::get()), devices);
-    return future_;
   }
   c10::intrusive_ptr<c10::ivalue::Future> getFutureResult() override {
     return queued_ ? state_->futureWorkResult : WorkNCCL::getFutureResult();
@@ -306,9 +260,7 @@ class CoalescedOpWork final : public WorkNCCL {
     if (future_ && error) {
       future_->setError(error);
     } else if (future_) {
-      // On the stream of the kernels and copies, as WorkNCCL::getFuture() does.
-      c10::cuda::CUDAStreamGuard guard(state_->stream);
-      future_->markCompleted(c10::IValue(outputs_));
+      completeFuture();
     }
     return error;
   }
@@ -320,12 +272,12 @@ class CoalescedOpWork final : public WorkNCCL {
     state_->setTerminalStatus(
         timed_out ? WorkStatus::TIMEDOUT : WorkStatus::ERROR,
         "NCCL coalescing window closed without launching");
+    // Created if absent, so that a future requested later fails too.
+    auto future = getFuture();
     queued_ = false;
     state_->releaseEphemeralTimeout();
     state_->publishResult();
-    if (future_) {
-      future_->setError(state_->exception());
-    }
+    future->setError(state_->exception());
   }
 
   // The NCCL calls of the operation, in the order it issued them.
@@ -354,6 +306,12 @@ class CoalescedOpWork final : public WorkNCCL {
   void copyOutput(const at::Tensor& dst, const at::Tensor& src) override {
     copies_.emplace_back(dst, src);
   }
+  void completeFuture() override {
+    // Left to launch(): a wait on the future inside the window does not return.
+    if (!queued_) {
+      WorkNCCL::completeFuture();
+    }
+  }
 
  private:
   std::atomic<bool> queued_{true};
@@ -372,6 +330,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::createCoalescedOpWork(
     const std::vector<at::Tensor>& inputs) {
   // What an operation that failed while issuing had left.
   held_nccl_calls_.clear();
+  held_factors_.clear();
   if (auto* holder = callHolder(nccl_api_)) {
     holder->hold(nccl_comm_, &held_nccl_calls_);
   }
@@ -399,6 +358,10 @@ bool ProcessGroupNCCL::queueCoalescedOpWork(
   std::ranges::move(
       std::exchange(held_nccl_calls_, {}),
       std::back_inserter(static_cast<CoalescedOpWork&>(*work).calls));
+  auto& shelf = *work->inputTensors_;
+  std::lock_guard<std::mutex> lock(shelf.mutex);
+  std::ranges::move(
+      std::exchange(held_factors_, {}), std::back_inserter(shelf.tensors));
   // Once for a work that the tensors of a *_coalesced call share.
   if (group_pending_works_.empty() || group_pending_works_.back() != work) {
     group_pending_works_.push_back(work);

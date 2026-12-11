@@ -339,7 +339,7 @@ class TORCH_API Backend : public torch::CustomClassHolder {
   }
 
   // Discard a coalescing window whose body failed.
-  virtual void cancelCoalescing() {}
+  virtual void cancelCoalescing() noexcept {}
 
   // Subclasses must override this method to return the backend name
   virtual const std::string getBackendName() const {

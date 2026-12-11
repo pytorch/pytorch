@@ -141,6 +141,8 @@ class WorkNCCL : public c10d::Work {
   virtual void recordEnd();
   // Copies a result into the caller's tensor after the collective.
   virtual void copyOutput(const at::Tensor& dst, const at::Tensor& src);
+  // Completes the future that getFuture() has created.
+  virtual void completeFuture();
 
   friend class ProcessGroupNCCL;
   friend class WorkNCCLQueue;

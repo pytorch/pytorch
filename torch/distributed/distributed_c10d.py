@@ -3538,13 +3538,14 @@ def _coalescing_manager(
        with `ReduceOp.PRODUCT`.
     """
     group = group or _get_default_group()
-    op_list = _world.pg_coalesce_state.setdefault(group, [])
-    if op_list:
+    if _world.pg_coalesce_state.get(group):
         raise ValueError(
             "ProcessGroup has non-empty op list at the start of coalescing"
         )
     if device:
         group._start_coalescing(device)
+    # After the start, which may raise: collectives are collected from here on.
+    _world.pg_coalesce_state.setdefault(group, [])
     cm = _CoalescingManager()
     try:
         try:
@@ -3581,6 +3582,8 @@ def _finish_coalescing(
             )
         config = op_list[0].config
         if any(op.config != config for op in op_list):
+            if device:
+                group._end_coalescing(device)
             raise RuntimeError(
                 "Coalescing manager requires all collectives to use the same config"
             )

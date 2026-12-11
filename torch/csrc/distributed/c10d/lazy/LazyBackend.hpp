@@ -112,7 +112,7 @@ class LazyBackend : public Backend {
     coalescing_active_ = false;
     return primary_->endCoalescing();
   }
-  void cancelCoalescing() override {
+  void cancelCoalescing() noexcept override {
     coalescing_active_ = false;
     primary_->cancelCoalescing();
   }

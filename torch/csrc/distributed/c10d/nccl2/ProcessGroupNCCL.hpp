@@ -784,6 +784,8 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   // The NCCL calls of the operation being issued. Its work takes them when
   // the operation has issued them all.
   std::vector<NcclCall> held_nccl_calls_;
+  // Its tensor PREMUL_SUM factors: NCCL reads one when the kernel runs.
+  std::vector<at::Tensor> held_factors_;
   // Set during a *_coalesced call. In a window its tensors share the one work
   // the call returns, which this holds once the first tensor has created it.
   std::optional<c10::intrusive_ptr<WorkNCCL>> coalesced_call_work_;

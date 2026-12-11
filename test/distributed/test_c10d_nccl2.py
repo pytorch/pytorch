@@ -1001,6 +1001,7 @@ class ProcessGroupNCCL2CoalescingTest(MultiProcContinuousTest):
     def test_other_group_in_device_window(self, device) -> None:
         device = torch.device(torch.device(device).type, self.rank)
         other = dist.new_group(device_id=device)
+        self.addCleanup(dist.destroy_process_group, other)
         tensors = [torch.ones(4, device=device) for _ in range(2)]
         expected = torch.full_like(tensors[0], self.world_size)
         with dist._coalescing_manager(device=device):
@@ -1021,6 +1022,7 @@ class ProcessGroupNCCL2CoalescingTest(MultiProcContinuousTest):
         output = torch.zeros(1, device=device).expand_as(source)
         reduced = torch.ones_like(source)
         pg._start_coalescing(device)
+        self.addCleanup(pg._cancel_coalescing, device)
         pg.allgather([[output] * self.world_size], [source])
         good = pg.allreduce([reduced])
         with self.assertRaisesRegex(RuntimeError, "single memory location"):
@@ -1033,9 +1035,27 @@ class ProcessGroupNCCL2CoalescingTest(MultiProcContinuousTest):
 
     @requires_nccl()
     @skip_if_lt_x_gpu(2)
+    def test_window_keeps_premul_sum_factor(self, device) -> None:
+        device = torch.device(torch.device(device).type, self.rank)
+        pg = dist.distributed_c10d._get_default_group()
+        tensor = torch.ones(4, device=device)
+        pg._start_coalescing(device)
+        self.addCleanup(pg._cancel_coalescing, device)
+        allocated = torch.cuda.memory_allocated(device)
+        op = dist._make_nccl_premul_sum(torch.full((1,), 0.5, device=device))
+        dist.all_reduce(tensor, op=op)
+        del op
+        # NCCL reads the factor when the kernel runs, so the window keeps it.
+        self.assertGreater(torch.cuda.memory_allocated(device), allocated)
+        pg._end_coalescing(device).wait()
+        self.assertEqual(tensor, torch.full_like(tensor, 0.5 * self.world_size))
+
+    @requires_nccl()
+    @skip_if_lt_x_gpu(2)
     def test_window_fails_on_rejected_call(self, device) -> None:
         device = torch.device(torch.device(device).type, self.rank)
         pg = dist.new_group(device_id=device)
+        self.addCleanup(dist.destroy_process_group, pg)
         tensor = torch.ones(4, device=device)
         pg._start_coalescing(device)
         work = pg.allreduce([tensor])
@@ -1055,15 +1075,18 @@ class ProcessGroupNCCL2CoalescingTest(MultiProcContinuousTest):
     def test_coalescing_error_cancels_window(self, device, backend) -> None:
         device = torch.device(torch.device(device).type, self.rank)
         pg = dist.new_group(backend=backend, device_id=device)
+        self.addCleanup(dist.destroy_process_group, pg)
         tensor = torch.ones(32, device=device)
         invalid = torch.ones(4, 2, device=device).t()
         with self.assertRaisesRegex(RuntimeError, "Unsupported tensor data type"):
             with dist._coalescing_manager(group=pg, device=device):
                 dist.all_reduce(tensor, group=pg)
                 # Queued in the backend, and discarded with the window.
-                pg.allreduce([tensor])
+                work = pg.allreduce([tensor])
                 dist.broadcast(tensor.short(), src=0, group=pg)
         self.assertNotIn(pg, dist.distributed_c10d._world.pg_coalesce_state)
+        with self.assertRaisesRegex(RuntimeError, "closed without launching"):
+            work.get_future().wait()
         # The window is cancelled, so this launches.
         dist.all_reduce(tensor, group=pg)
         self.assertEqual(tensor, torch.full_like(tensor, self.world_size))

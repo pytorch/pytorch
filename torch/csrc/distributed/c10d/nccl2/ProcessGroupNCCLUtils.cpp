@@ -295,6 +295,10 @@ ProcessGroupNCCL::RedOpRAII ProcessGroupNCCL::getNcclReduceOp(
     case ::c10d::ReduceOp::BXOR:
       C10_THROW_ERROR(ValueError, "Cannot use ReduceOp.BXOR with NCCL");
     case ::c10d::ReduceOp::PREMUL_SUM:
+      if (auto factor = getPreMulSumFactor(op);
+          coalescing_active_ && std::holds_alternative<at::Tensor>(factor)) {
+        held_factors_.push_back(std::get<at::Tensor>(factor));
+      }
       return RedOpRAII(op, comm, getNcclDataType(tensor), nccl_api_);
     case ::c10d::ReduceOp::AVG:
       return ncclAvg;

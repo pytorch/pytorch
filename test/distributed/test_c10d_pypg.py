@@ -443,6 +443,24 @@ class TestPyProcessGroup(TestCase):
         with self.assertRaisesRegex(ValueError, "body failed"):
             with _coalescing_manager(pg, torch.device("cpu")):
                 raise ValueError("body failed")
+        # A Python backend cannot cancel, so a config mismatch closes the window.
+        with self.assertRaisesRegex(RuntimeError, "same config"):
+            with _coalescing_manager(pg, torch.device("cpu")):
+                dist.all_reduce(torch.ones(2), group=pg)
+                dist.all_reduce(torch.ones(2), group=pg, config={"value": 1})
+        self.assertEqual(pg.end_coalescing_count, 1)
+
+    def test_coalescing_manager_start_error(self):
+        class PG(CoalescingProcessGroup):
+            def start_coalescing(self, device):
+                raise RuntimeError("no start")
+
+        pg = PG(0, 1)
+        with self.assertRaisesRegex(RuntimeError, "no start"):
+            with _coalescing_manager(pg, torch.device("cpu")):
+                pass
+        # No op list is left behind to swallow later collectives.
+        self.assertNotIn(pg, dist.distributed_c10d._world.pg_coalesce_state)
 
     def test_abort_shutdown(self) -> None:
         # verify this are noops

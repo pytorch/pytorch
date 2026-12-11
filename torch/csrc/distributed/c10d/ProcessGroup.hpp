@@ -222,7 +222,7 @@ class TORCH_API ProcessGroup : public torch::CustomClassHolder {
 
   // Discard a coalescing window whose body failed. A process group without a
   // backend for the device has nothing to discard.
-  virtual void cancelCoalescing(c10::DeviceType deviceType) {
+  virtual void cancelCoalescing(c10::DeviceType deviceType) noexcept {
     if (hasBackendForDeviceType(deviceType)) {
       getBackend(deviceType)->cancelCoalescing();
     }
