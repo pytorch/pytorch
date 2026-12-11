@@ -14,9 +14,9 @@ if _HAS_BINDINGS:
         DeviceAttr,
         get_device_list,
         has_dmabuf as _has_dmabuf,
+        IbVerbsError,
         open_device,
         PortAttr,
-        IbVerbsError,
         unavailable_reason as _unavailable_reason,
     )
 else:
