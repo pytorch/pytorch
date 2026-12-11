@@ -1,6 +1,5 @@
 # Owner(s): ["module: dynamo"]
 
-
 import collections
 import contextlib
 import copy
@@ -30,6 +29,8 @@ import torch.nn
 import torch.utils._pytree as pytree
 import torch.utils.checkpoint
 from torch._dynamo import variables
+from torch._dynamo.comptime import comptime
+from torch._dynamo.eval_frame import _debug_get_cache_entry_list
 from torch._dynamo.exc import UncapturedHigherOrderOpError, Unsupported
 from torch._dynamo.source import LocalSource
 from torch._dynamo.testing import same
@@ -7489,6 +7490,1164 @@ class DictTests(torch._dynamo.test_case.TestCase):
 
         x = torch.ones(1)
         self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    @parametrize("operation", [operator.eq, operator.ne])
+    def test_ordered_dict_comparison_collisions(self, operation):
+        class Key:
+            def __init__(self, value, calls):
+                self.value, self.calls = value, calls
+
+            def __hash__(self):
+                return 42
+
+            def __eq__(self, other):
+                self.calls[0] += 1
+                return self.value == other.value
+
+        def fn(x):
+            calls = [0]
+            left = OrderedDict((Key(i, calls), i) for i in range(2))
+            right = OrderedDict((Key(i, calls), i) for i in range(2))
+            calls[0] = 0
+            result = operation(left, right)
+            return x + result, calls[0]
+
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    @parametrize("equal", [False, True])
+    def test_ordered_dict_input_comparison_preserves_key_hashes(self, equal):
+        def fn(left, right):
+            return next(iter(dict.values(left))) + (left == right)
+
+        key = _CountingHashKey()
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        for value in (torch.ones(1), torch.zeros(1)):
+            left = OrderedDict([(key, value)])
+            right = OrderedDict([(key, value if equal else None)])
+            key.calls = 0
+            expected = fn(left, right)
+            self.assertEqual(key.calls, 0)
+            self.assertEqual(compiled(left, right), expected)
+            self.assertEqual(key.calls, 0)
+            self.assertEqual(counter.frame_count, 1)
+
+    @parametrize("same_order", [False, True])
+    def test_ordered_dict_comparison_uses_linked_order(self, same_order):
+        def fn(x, left, right):
+            return x + (left == right)
+
+        left = OrderedDict(a=1, b=2)
+        right = OrderedDict(b=2, a=1) if same_order else left.copy()
+        left.move_to_end("a")
+        x = torch.ones(1)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(x, left, right), fn(x, left, right))
+
+    @parametrize("mapping_type", [dict, OrderedDict, defaultdict])
+    @parametrize("operation", [operator.eq, operator.ne])
+    def test_input_comparison_compares_missing_key_once(self, mapping_type, operation):
+        class Key:
+            def __init__(self):
+                self.calls = 0
+
+            def __hash__(self):
+                return 42
+
+            def __eq__(self, other):
+                self.calls += 1
+                return False
+
+        def fn(x, left, right, stored):
+            stored.calls = 0
+            result = operation(left, right)
+            return x + stored.calls, result
+
+        stored, probe = Key(), Key()
+        left, right = mapping_type(), mapping_type()
+        left[probe] = right[stored] = 1
+        x = torch.ones(1)
+        expected = (x + 1, operation is operator.ne)
+        self.assertEqual(fn(x, left, right, stored), expected)
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x, left, right, stored),
+            expected,
+        )
+
+    @parametrize(
+        "mapping_type",
+        [dict, OrderedDict, defaultdict],
+    )
+    def test_equality_preserves_key_hashes(self, mapping_type):
+        def fn(x):
+            key = _CountingHashKey()
+            left, right = mapping_type(), mapping_type()
+            left[key] = right[key] = x
+            calls = key.calls
+            result = left == right, left != right
+            return x + 1, result, key.calls - calls
+
+        x = torch.randn(3)
+        expected = fn(x)
+        self.assertEqual(expected[1:], ((True, False), 0))
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x), expected
+        )
+
+    @parametrize("base", [False, True])
+    def test_ordered_dict_base_comparison(self, base):
+        def fn(x):
+            left = OrderedDict(a=1, b=2)
+            right = OrderedDict(b=2, a=1)
+            if base:
+                return x + dict.__eq__(left, right), x + dict.__ne__(left, right)
+            return x + (left == right), x + (left != right)
+
+        x = torch.randn(3)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    @parametrize("mapping_type", [dict, OrderedDict])
+    @parametrize("operation", [operator.eq, operator.ne])
+    def test_dict_comparison_reordered_inputs(self, mapping_type, operation):
+        class State:
+            calls = 0
+
+        class Value:
+            def __init__(self, state, equal):
+                self.state = state
+                self.equal = equal
+
+            def __eq__(self, other):
+                self.state.calls += 1
+                return self.equal
+
+        def fn(x, left, right, state):
+            state.calls = 0
+            result = operation(left, right)
+            return x + state.calls, result
+
+        state = State()
+        left = mapping_type(a=Value(state, False), b=Value(state, True))
+        right = mapping_type(a=Value(state, True), b=Value(state, True))
+        if mapping_type is OrderedDict:
+            left.move_to_end("a")
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x = torch.ones(1)
+        for count in (1, 2):
+            expected = fn(x, left, right, state)
+            self.assertEqual(expected, (x + count, operation is operator.ne))
+            self.assertEqual(compiled(x, left, right, state), expected)
+            self.assertEqual(counter.frame_count, count)
+            left["a"] = left.pop("a")
+
+    @parametrize("operation", [operator.eq, operator.ne])
+    @parametrize("copy", [False, True])
+    def test_split_dict_comparison_order(self, operation, copy):
+        class Holder:
+            pass
+
+        class Value:
+            def __init__(self, name, calls):
+                self.name, self.calls = name, calls
+
+            def __eq__(self, other):
+                self.calls.append(self.name)
+                return False
+
+        def fn(x, left):
+            if copy:
+                left = left.copy()
+            return x + operation(left, {"a": 0, "b": 0})
+
+        primer = Holder()
+        primer.a = primer.b = 0
+        x = torch.ones(1)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        for split in (False, True, False, True):
+            holder, calls = Holder(), []
+            left = vars(holder) if split else {}
+            left["b"] = Value("b", calls)
+            left["a"] = Value("a", calls)
+            expected = fn(x, left)
+            expected_calls = calls.copy()
+            calls.clear()
+            self.assertEqual(compiled(x, left), expected)
+            self.assertEqual(calls, expected_calls)
+
+    @parametrize("local", [False, True])
+    def test_instance_namespace_comparison_order(self, local):
+        class Holder:
+            pass
+
+        class Value:
+            def __init__(self, name, calls):
+                self.name, self.calls = name, calls
+
+            def __eq__(self, other):
+                self.calls.append(self.name)
+                return False
+
+        def populate(holder, calls):
+            holder.b = Value("b", calls)
+            holder.a = Value("a", calls)
+
+        def fn(x, holder, calls):
+            if local:
+                holder = Holder()
+                populate(holder, calls)
+                left = vars(holder)
+            else:
+                left = vars(holder).copy()
+            return x + (left == {"a": 0, "b": 0})
+
+        primer = Holder()
+        primer.a = primer.b = 0
+        x = torch.ones(1)
+        holder, calls = Holder(), []
+        populate(holder, calls)
+        expected = fn(x, holder, calls)
+        self.assertEqual(calls, ["a"])
+        calls.clear()
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x, holder, calls),
+            expected,
+        )
+        self.assertEqual(calls, ["a"])
+
+    def test_split_comparison_guard_for_unreached_value(self):
+        class Value:
+            def __init__(self, calls):
+                self.calls = calls
+
+            def __eq__(self, other):
+                self.calls.append("a")
+                return False
+
+        class Holder:
+            pass
+
+        def fn(x, left):
+            return x + (left == {"a": 0, "b": 0})
+
+        x = torch.ones(1)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        with patch.object(
+            dicts_variables.GuardBuilder, "DICT_SPLIT_KEYS", side_effect=AssertionError
+        ):
+            self.assertEqual(compiled(x, {"b": 1, "a": 1}), x)
+        primer, holder, calls = Holder(), Holder(), []
+        primer.a = primer.b = 0
+        holder.b, holder.a = 1, Value(calls)
+        self.assertEqual(compiled(x, vars(holder)), x)
+        self.assertEqual(calls, ["a"])
+
+    @parametrize("mutation", ["popitem", "temporary_key", "callback"])
+    def test_split_dict_comparison_after_mutation(self, mutation):
+        class Holder:
+            pass
+
+        class Value:
+            def __init__(self, name, left, calls):
+                self.name, self.left, self.calls = name, left, calls
+
+            def __eq__(self, other):
+                self.calls.append(self.name)
+                if mutation == "callback" and self.name == "a":
+                    self.left["extra"] = 1
+                return True
+
+        def fn(x, left):
+            if mutation == "popitem":
+                key, value = left.popitem()
+                left[key] = value
+            elif mutation == "temporary_key":
+                left[0] = 1
+                del left[0]
+            return x + (left == {"a": 0, "b": 0})
+
+        primer = Holder()
+        primer.a = primer.b = 0
+        x = torch.ones(1)
+
+        def observe(run):
+            holder, calls = Holder(), []
+            left = vars(holder)
+            for key in ("b", "a"):
+                left[key] = Value(key, left, calls)
+            return run(x, left), list(left), calls
+
+        self.assertEqual(observe(torch.compile(fn, backend="eager")), observe(fn))
+
+    @parametrize("operation", [operator.eq, operator.ne])
+    def test_ordered_dict_comparison_storage_order(self, operation):
+        def fn(x):
+            left = OrderedDict(a=1, b=x)
+            left.move_to_end("a")
+            return x + operation(left, OrderedDict(a=2, b=x + 1))
+
+        x = torch.randn(3)
+        self.assertEqual(fn(x), x + (operation is operator.ne))
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    @parametrize("name", ["__eq__", "__ne__"])
+    @parametrize("mapping_type", [dict, OrderedDict])
+    def test_dict_comparison_unknown_python_type(self, name, mapping_type):
+        def fn(x):
+            return x + 1, getattr(mapping_type, name)(
+                mapping_type(), comptime
+            ) is NotImplemented
+
+        x = torch.ones(1)
+        counter = torch._dynamo.testing.CompileCounter()
+        self.assertEqual(fn(x), (x + 1, True))
+        self.assertEqual(
+            torch.compile(fn, backend=counter, fullgraph=True)(x), (x + 1, True)
+        )
+        self.assertEqual(counter.frame_count, 1)
+
+    @parametrize("operation", [operator.eq, operator.ne])
+    @parametrize("key_type", [str, int])
+    def test_ordered_dict_comparison_literal_keys_no_recompile(
+        self, operation, key_type
+    ):
+        def fn(x, left, right):
+            return x + operation(left, right)
+
+        def keys():
+            return [key_type(str(i).encode().decode()) for i in (12345, 67890)]
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x = torch.ones(2)
+        for _ in range(3):
+            left = OrderedDict.fromkeys(keys(), 1)
+            right = OrderedDict.fromkeys(keys(), 1)
+            self.assertEqual(compiled(x, left, right), fn(x, left, right))
+        self.assertEqual(counter.frame_count, 1)
+
+    @parametrize("name", ["__eq__", "__ne__"])
+    def test_dict_comparison_unsupported_storage(self, name):
+        class DictModule(torch.nn.Module, dict):
+            __hash__ = object.__hash__
+
+            def __init__(self):
+                torch.nn.Module.__init__(self)
+                dict.__init__(self, a=1)
+
+        def fn(x, mapping):
+            return x + getattr(dict, name)({"a": 1}, mapping)
+
+        x = torch.randn(3)
+        mapping = DictModule()
+        with self.assertRaisesRegex(Unsupported, "Unsupported dictionary storage"):
+            torch.compile(fn, backend="eager", fullgraph=True)(x, mapping)
+        self.assertEqual(torch.compile(fn, backend="eager")(x, mapping), fn(x, mapping))
+
+    @parametrize("operation", [operator.eq, operator.ne])
+    def test_ordered_dict_comparison_reordered_inputs(self, operation):
+        def fn(x, left, right):
+            return x + operation(left, right)
+
+        left = OrderedDict(a=1, b=2)
+        right = OrderedDict(a=1, b=2)
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x = torch.randn(3)
+
+        def check(frames):
+            self.assertEqual(compiled(x, left, right), fn(x, left, right))
+            self.assertEqual(counter.frame_count, frames)
+
+        check(1)
+        check(1)
+        right.move_to_end("a")
+        check(2)
+        left.move_to_end("a")
+        check(3)
+
+    @parametrize("operation", [operator.eq, operator.ne])
+    @parametrize("mutation_side", ["left", "right"])
+    @parametrize("mutation_call", [3, 4])
+    @parametrize("comparison_result", [False, True])
+    def test_ordered_dict_comparison_mutates_key_order(
+        self, operation, mutation_side, mutation_call, comparison_result
+    ):
+        class State:
+            def __init__(self):
+                self.calls = 0
+                self.mapping = None
+                self.key = None
+
+        class Key:
+            def __init__(self, value, state):
+                self.value = value
+                self.state = state
+
+            def __hash__(self):
+                return self.value
+
+            def __eq__(self, other):
+                self.state.calls += 1
+                if self.state.calls == mutation_call:
+                    self.state.mapping.move_to_end(self.state.key)
+                    return comparison_result
+                return self.value == other.value
+
+        def fn(x):
+            state = State()
+            left_first, right_first = Key(1, state), Key(1, state)
+            left = OrderedDict([(left_first, 1), (Key(2, state), 2)])
+            right = OrderedDict([(right_first, 1), (Key(2, state), 2)])
+            state.mapping, state.key = (
+                (left, left_first) if mutation_side == "left" else (right, right_first)
+            )
+            try:
+                result = operation(left, right)
+            except RuntimeError:
+                result = 50
+            return x + result, state.calls
+
+        x = torch.randn(3)
+        expected = fn(x)
+        # CPython python/cpython#119004 added mutation detection, backported to 3.12.7.
+        if sys.version_info >= (3, 12, 7):
+            self.assertEqual(expected, (x + 50, mutation_call))
+        else:
+            self.assertEqual(expected, (x + (operation is operator.ne), mutation_call))
+        with self.assertRaisesRegex(Unsupported, "Dictionary mutated during iteration"):
+            torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertEqual(torch.compile(fn, backend="eager")(x), expected)
+
+    @parametrize("operation", [operator.eq, operator.ne])
+    def test_equality_mutates_dictionary(self, operation):
+        class Value:
+            def __init__(self, mapping):
+                self.mapping = mapping
+
+            def __eq__(self, other):
+                self.mapping.pop("b", None)
+                return True
+
+        def fn(x):
+            left = {}
+            left["a"] = Value(left)
+            left["b"] = 1
+            right = {"a": Value({}), "b": 1}
+            return x + operation(left, right), len(left)
+
+        x = torch.randn(3)
+        with self.assertRaisesRegex(Unsupported, "Dictionary mutated during iteration"):
+            torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertEqual(torch.compile(fn, backend="eager")(x), fn(x))
+
+    @parametrize("mapping_type", [dict, OrderedDict])
+    @parametrize("operation", [operator.eq, operator.ne])
+    def test_comparison_value_grows_right_dictionary(self, mapping_type, operation):
+        class Value:
+            def __init__(self, mapping):
+                self.mapping = mapping
+
+            def __eq__(self, other):
+                self.mapping["b"] = 1
+                return True
+
+        def fn(x):
+            right = mapping_type()
+            left = mapping_type(a=Value(right))
+            right["a"] = Value({})
+            result = operation(left, right)
+            return x + result, tuple(right)
+
+        x = torch.randn(3)
+        expected = fn(x)
+        self.assertEqual(
+            expected,
+            (x + ((mapping_type is dict) == (operation is operator.eq)), ("a", "b")),
+        )
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x), expected
+        )
+
+    @parametrize("name", ["__eq__", "__ne__"])
+    def test_comparison_input_dict_with_custom_new(self, name):
+        class Mapping(dict):
+            def __new__(cls, *args, **kwargs):
+                return super().__new__(cls)
+
+        def fn(x, mapping):
+            return x + getattr(dict, name)({"a": 1}, mapping)
+
+        x = torch.randn(3)
+        mapping = Mapping(a=1)
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x, mapping),
+            fn(x, mapping),
+        )
+
+    @parametrize("operation", [operator.eq, operator.ne])
+    @parametrize("reverse", [False, True])
+    def test_dict_comparison_deleted_attribute(self, operation, reverse):
+        class Object:
+            def __init__(self):
+                self.a = 1
+
+        def fn(x):
+            left, right = Object(), Object()
+            del right.a
+            right.b = 1
+            result = (
+                operation(vars(right), vars(left))
+                if reverse
+                else operation(vars(left), vars(right))
+            )
+            return x + result, result
+
+        x = torch.randn(3)
+        expected = fn(x)
+        self.assertEqual(
+            expected, (x + (operation is operator.ne), operation is operator.ne)
+        )
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x), expected
+        )
+
+    @parametrize("operation", [operator.eq, operator.ne])
+    def test_dict_comparison_deletes_attribute(self, operation):
+        class Object:
+            pass
+
+        class Value:
+            def __init__(self, target, calls):
+                self.target, self.calls = target, calls
+
+            def __eq__(self, other):
+                self.calls.append("compare")
+                del self.target.b
+                return True
+
+        def make_input():
+            left, right, calls = Object(), Object(), []
+            left.a, left.b = Value(left, calls), 1
+            right.a, right.b = 2, 1
+            return left, right, calls
+
+        def fn(x, left, right, calls):
+            result = operation(vars(left), vars(right))
+            return x + result, tuple(vars(left)), calls
+
+        x = torch.ones(1)
+        expected = (x + (operation is operator.eq), ("a",), ["compare"])
+        self.assertEqual(fn(x, *make_input()), expected)
+        self.assertEqual(torch.compile(fn, backend="eager")(x, *make_input()), expected)
+
+    @parametrize("name", ["__eq__", "__ne__"])
+    @parametrize(
+        "args, kwargs", [(({},), {}), (({}, {}, {}), {}), (({}, {}), {"extra": 1})]
+    )
+    def test_dict_base_comparison_argument_errors(self, name, args, kwargs):
+        def fn(x):
+            operation = getattr(dict, name)
+            try:
+                operation(*args, **kwargs)
+            except TypeError as error:
+                return x + 1, type(error)
+            return x - 1, "missing error"
+
+        x = torch.randn(3)
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x), (x + 1, TypeError)
+        )
+
+    @parametrize("mapping_type", [dict, OrderedDict])
+    @parametrize("operation", [operator.eq, operator.ne])
+    @parametrize("raises", [False, True])
+    def test_self_comparison_visits_colliding_keys(
+        self, mapping_type, operation, raises
+    ):
+        class Key:
+            def __init__(self):
+                self.calls = 0
+                self.active = False
+
+            def __hash__(self):
+                return 0
+
+            def __eq__(self, other):
+                if self.active:
+                    self.calls += 1
+                    if raises:
+                        raise ValueError("key equality")
+                return self is other
+
+        def fn(x):
+            a, b, c = Key(), Key(), Key()
+            mapping = mapping_type.fromkeys((a, b, c))
+            a.active = b.active = c.active = True
+            try:
+                result = operation(mapping, mapping)
+            except ValueError:
+                result = 4
+            return x + result, a.calls, b.calls, c.calls
+
+        x = torch.ones(1)
+        expected = fn(x)
+        self.assertEqual(expected[1:], (1, 0, 0) if raises else (2, 1, 0))
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x), expected
+        )
+
+    def test_fromkeys_sparse_storage_comparisons(self):
+        class Key:
+            def __init__(self, index):
+                self.index = index
+                self.calls = 0
+                self.active = False
+
+            def __hash__(self):
+                return 42
+
+            def __eq__(self, other):
+                if not self.active:
+                    return False
+                self.calls += 1
+                return self.calls > 2
+
+        def fn(x):
+            keys = [Key(index) for index in range(6)]
+            source = dict.fromkeys(keys)
+            keys[0].active = True
+            result = dict.fromkeys(source, x)
+            return (
+                x + len(result),
+                keys[0].calls,
+                tuple(key.index for key in result),
+                all(key is keys[key.index] for key in result),
+                all(value is x for value in result.values()),
+            )
+
+        x = torch.ones(1)
+        expected = (x + 3, 5, (0, 1, 2), True, True)
+        self.assertEqual(fn(x), expected)
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x), expected
+        )
+
+    @parametrize("mapping_type", [dict, OrderedDict, defaultdict])
+    def test_fromkeys_preserves_key_comparisons(self, mapping_type):
+        class Key:
+            def __init__(self):
+                self.calls = 0
+
+            def __hash__(self):
+                return 42
+
+            def __eq__(self, other):
+                self.calls += 1
+                return self.calls > 1
+
+        def fn(x):
+            first, second = Key(), Key()
+            keys = {first: 1, second: 2}
+            first.calls = 0
+            result = mapping_type.fromkeys(keys, x)
+            return x + len(result), first.calls
+
+        x = torch.ones(1)
+        self.assertEqual(fn(x), (x + 2, 2 if mapping_type is OrderedDict else 1))
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    @parametrize("mapping_type", [dict, OrderedDict, defaultdict])
+    @parametrize("iterable_type", [dict, set, frozenset])
+    def test_fromkeys_key_hashes(self, mapping_type, iterable_type):
+        def fn(x):
+            key = _CountingHashKey()
+            keys = iterable_type({key: 1})
+            calls = key.calls
+            result = mapping_type.fromkeys(keys, x)
+            return x + len(result), key.calls - calls
+
+        x = torch.randn(3)
+        expected = fn(x)
+        self.assertEqual(expected[1], int(mapping_type in (OrderedDict, defaultdict)))
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x), expected
+        )
+
+    @parametrize("iterable_type", [set, frozenset])
+    @parametrize("nested", [False, True])
+    @parametrize("mixed", [False, True])
+    def test_fromkeys_nan_input_order(self, iterable_type, nested, mixed):
+        values = [float("nan") for _ in range(64)]
+        keys = [(value,) for value in values] if nested else values
+        extra = [object()] if mixed else []
+        for left, right in itertools.combinations(keys, 2):
+            first = iterable_type([left, right, *extra])
+            second = iterable_type([right, left, *extra])
+            first_order = tuple(map(id, first))
+            second_order = tuple(map(id, second))
+            # Swap the NaNs alone so an unrelated type guard cannot force the recompile.
+            if first_order != second_order and (
+                not extra
+                or first_order.index(id(extra[0])) == second_order.index(id(extra[0]))
+            ):
+                break
+        else:
+            self.fail("Expected colliding NaNs with different iteration order")
+
+        def fn(x, keys):
+            return x + 1, tuple(dict.fromkeys(keys))
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x = torch.ones(1)
+        for keys in (first, second):
+            result, order = compiled(x, keys)
+            self.assertEqual(result, x + 1)
+            for actual, expected in zip(order, keys, strict=True):
+                if isinstance(expected, tuple):
+                    self.assertIs(actual[0], expected[0])
+                else:
+                    self.assertIs(actual, expected)
+        self.assertEqual(counter.frame_count, 2)
+
+    @parametrize("mapping_type", [dict, OrderedDict, defaultdict])
+    def test_comparison_input_tensor_alias(self, mapping_type):
+        def fn(x, mapping):
+            return x + 1, {"a": x} == mapping, {"a": x} != mapping
+
+        x = torch.randn(3)
+        mapping = mapping_type(a=x)
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x, mapping),
+            fn(x, mapping),
+        )
+
+    @parametrize("local", [True, False])
+    def test_fromkeys_set_add_order(self, local):
+        def fn(x, keys):
+            if local:
+                keys = set()
+                keys.add(7)
+            keys.add(1)
+            keys.add(2)
+            keys.difference_update()
+            result = dict.fromkeys(keys)
+            return x + next(iter(result)), tuple(result)
+
+        x = torch.ones(1)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        for _ in range(2):
+            self.assertEqual(compiled(x, {7}), fn(x, {7}))
+
+    def test_fromkeys_set_add_after_external_removals(self):
+        def fn(x, keys):
+            keys.add(2)
+            result = dict.fromkeys(keys)
+            return x + next(iter(result)), tuple(result)
+
+        def make_keys():
+            keys = {9, 1}
+            keys.remove(9)
+            return keys
+
+        x = torch.ones(1)
+        compiled = torch.compile(fn, backend="eager")
+        self.assertEqual(compiled(x, {1}), fn(x, {1}))
+        self.assertEqual(compiled(x, make_keys()), fn(x, make_keys()))
+
+    @parametrize(
+        "op",
+        [
+            "intersection_update",
+            "difference_update",
+            "symmetric_difference_update",
+            "update",
+            "copy",
+            "set",
+            "frozenset",
+        ],
+    )
+    def test_fromkeys_bulk_set_layout(self, op):
+        def fn(x, keys, other):
+            if op == "copy":
+                keys = keys.copy()
+            elif op == "set":
+                keys = set(keys)
+            elif op == "frozenset":
+                keys = frozenset(keys)
+            else:
+                getattr(keys, op)(other)
+            result = dict.fromkeys(keys)
+            return x + next(iter(result)), tuple(result)
+
+        values, operand = {
+            "intersection_update": ((1, 0, 8), (1, 8)),
+            "difference_update": ((0, 1, 2, 16), (0, 2)),
+            "symmetric_difference_update": ((0, 1), (0, 8)),
+            "update": ((0, 1), (0, 2, 16)),
+        }.get(op, ((7, 2, 9, 17, 81), ()))
+        x = torch.ones(1)
+        self.assertEqual(
+            torch.compile(fn, backend="eager")(x, set(values), set(operand)),
+            fn(x, set(values), set(operand)),
+        )
+
+    @parametrize("set_type", [set, frozenset])
+    @parametrize("subclass", [False, True])
+    def test_fromkeys_set_copy_order(self, set_type, subclass):
+        class SetSubclass(set_type):
+            def __iter__(self):
+                raise AssertionError("bulk copies must bypass subclass iteration")
+
+        def fn(x, keys):
+            copies = (
+                set(keys),
+                frozenset(keys),
+                frozenset.__new__(frozenset, keys),
+                keys.difference(()),
+                keys.copy(),
+            )
+            return x + 1, [tuple(dict.fromkeys(keys)) for keys in copies]
+
+        kind = SetSubclass if subclass else set_type
+        x = torch.ones(1)
+        keys = kind((38, 88, 444, 428))
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x, keys), fn(x, keys)
+        )
+
+    def test_fromkeys_frozen_after_set_copy_insertion(self):
+        def fn(x, keys):
+            copied = set(keys)
+            copied.add(76)
+            frozen = frozenset(copied)
+            return x + len(frozen), tuple(frozen), tuple(dict.fromkeys(frozen)), frozen
+
+        values = (20, 7, 15, 12)
+        keys = set(values)
+        x = torch.ones(1)
+        expected = fn(x, keys)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        for _ in range(2):
+            actual = compiled(x, keys)
+            self.assertEqual(actual, expected)
+            self.assertEqual(tuple(actual[-1]), tuple(expected[-1]))
+
+    def test_fromkeys_set_copy_compaction(self):
+        def fn(x, keys):
+            copied = keys.copy()
+            frozen = frozenset(keys)
+            return (
+                x + 1,
+                tuple(dict.fromkeys(copied)),
+                tuple(dict.fromkeys(iter(copied))),
+                tuple(copied.copy()),
+                repr(copied),
+                tuple(frozen),
+                copied,
+                frozen,
+            )
+
+        # Insert colliding keys in a fixed order before creating the hole.
+        compact, sparse = (set(seq) for seq in ((51, 19), (61, 51, 19)))
+        sparse.remove(61)
+        self.assertEqual(tuple(compact), tuple(sparse))
+        self.assertNotEqual(tuple(compact.copy()), tuple(sparse.copy()))
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x = torch.ones(1)
+        for keys in (compact, sparse, sparse):
+            actual, expected = compiled(x, keys), fn(x, keys)
+            self.assertEqual(actual, expected)
+            for found, wanted in zip(actual[-2:], expected[-2:]):
+                self.assertIs(type(found), type(wanted))
+                self.assertEqual(tuple(found), tuple(wanted))
+        self.assertEqual(counter.frame_count, 2)
+
+    def test_set_copy_iteration_before_pop(self):
+        def fn(x, keys):
+            first, second = keys.copy(), keys.copy()
+            first.add(39)
+            second.add(39)
+            tuple(first)
+            return x + 1, [(first.pop(), second.pop()) for _ in range(len(first))]
+
+        x = torch.ones(1)
+        insertion_order = (71, 43, 80, 8)
+        keys = set(insertion_order)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(x, keys), fn(x, keys))
+
+    @parametrize("dict_seed", [False, True])
+    def test_set_pop_add_pop(self, dict_seed):
+        def fn(x, seed):
+            keys = set(seed) if dict_seed else seed.copy()
+            first = keys.pop()
+            keys.add(48 if dict_seed else 16)
+            second = keys.pop()
+            return x + first, second, tuple(keys), repr(keys), keys
+
+        members = (2, 29, 4, 10, 22, 25) if dict_seed else (12, 28, 2, 6, 27)
+        seed = dict.fromkeys(members) if dict_seed else set(members)
+        x = torch.ones(1)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        for _ in range(2):
+            actual, expected = compiled(x, seed), fn(x, seed)
+            self.assertEqual(actual[:-1], expected[:-1])
+            self.assertEqual(tuple(actual[-1]), tuple(expected[-1]))
+            self.assertEqual(
+                [actual[-1].pop() for _ in range(len(actual[-1]))],
+                [expected[-1].pop() for _ in range(len(expected[-1]))],
+            )
+
+    @parametrize("dict_seed", [False, True])
+    @parametrize("same_key", [False, True])
+    def test_set_pop_then_reinsert(self, dict_seed, same_key):
+        def fn(x, seed):
+            keys = set(seed) if dict_seed else seed.copy()
+            popped = keys.pop()
+            keys.add(popped if same_key else 1)
+            return x + popped, repr(keys), keys
+
+        members = (True, 9, 17)
+        seed = dict.fromkeys(members) if dict_seed else set(members)
+        x = torch.ones(1)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        actual, expected = compiled(x, seed), fn(x, seed)
+        self.assertEqual(actual[:-1], expected[:-1])
+        while expected[-1]:
+            found, wanted = actual[-1].pop(), expected[-1].pop()
+            self.assertIs(type(found), type(wanted))
+            self.assertEqual(found, wanted)
+
+    def test_escape_set_after_popping_local_dict_key(self):
+        class Key:
+            def __hash__(self):
+                return 0
+
+        def fn(x):
+            keys = set({Key(): x, 2: x, 3: x})
+            keys.pop()
+            return x + 1, keys
+
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    def test_sourced_frozenset_repr(self):
+        def fn(x, keys):
+            return x + 1, repr(keys)
+
+        x, counter = torch.ones(1), torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        for members in ((1, 46, 73), (-1, -2), (-2, -1), (-1, -2)):
+            keys = frozenset(members)
+            self.assertEqual(compiled(x, keys), fn(x, keys))
+        self.assertEqual(counter.frame_count, 3)
+
+    @parametrize("nested", [None, tuple, frozenset])
+    def test_observe_frozenset_key(self, nested):
+        def fn(x, mapping):
+            key = next(iter(mapping))
+            item = next(iter(key))
+            if nested is not None:
+                item = next(iter(item))
+            return x + 1, type(item).__name__, repr(item), repr(key)
+
+        x = torch.ones(1)
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        for members in ((True,), (1,), (1.0,), (-1, -2), (-2, -1), (True,), (-1, -2)):
+            key = frozenset(members if nested is None else [nested(members)])
+            mapping = dict.fromkeys([key])
+            self.assertEqual(compiled(x, mapping), fn(x, mapping))
+        self.assertEqual(counter.frame_count, 5)
+
+    def test_lookup_nested_frozenset_key_ignores_iteration_order(self):
+        lookup = frozenset([frozenset([-1, -2])])
+
+        def fn(x, mapping):
+            return x + (lookup in mapping)
+
+        x, counter = torch.ones(1), torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        for members in ((-1, -2), (-2, -1), (-1, -2)):
+            mapping = dict.fromkeys([frozenset([frozenset(members)])])
+            self.assertEqual(compiled(x, mapping), fn(x, mapping))
+        self.assertEqual(counter.frame_count, 1)
+
+    def test_set_copy_iteration_after_add(self):
+        def fn(x, keys):
+            copied = keys.copy()
+            copied.add(22)
+            return x + next(iter(copied)), tuple(copied), repr(copied), copied
+
+        # The inputs and their copies iterate identically until the insertion resizes the table.
+        first, second = (set(seq) for seq in ((56, -74, 8, 46), (46, 56, -74, 8)))
+        self.assertEqual(tuple(first), tuple(second))
+        self.assertEqual(tuple(first.copy()), tuple(second.copy()))
+        x = torch.ones(1)
+        self.assertNotEqual(fn(x, first)[1], fn(x, second)[1])
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        for keys in (first, second, first):
+            actual, expected = compiled(x, keys), fn(x, keys)
+            self.assertEqual(actual, expected)
+            self.assertEqual(tuple(actual[-1]), tuple(expected[-1]))
+        self.assertEqual(counter.frame_count, 2)
+
+    @parametrize("bulk", [False, True])
+    def test_set_copy_then_mutate_input(self, bulk):
+        def fn(x, keys):
+            copied = keys.copy()
+            if bulk:
+                keys.remove(19)
+                keys.update({777: None})
+            else:
+                keys.add(777)
+            return x + 1, keys, copied
+
+        def make_keys(sparse):
+            keys = set((61, 51, 19) if sparse else (51, 19))
+            keys.discard(61)
+            return keys
+
+        x = torch.ones(1)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        for sparse in (False, True):
+            keys = make_keys(sparse)
+            actual, expected = compiled(x, keys), fn(x, make_keys(sparse))
+            self.assertEqual(actual, expected)
+            self.assertIs(actual[1], keys)
+            self.assertEqual(tuple(actual[1]), tuple(expected[1]))
+            self.assertEqual(tuple(actual[2]), tuple(expected[2]))
+
+    def test_fromkeys_set_order_guard_traversals(self):
+        def fn(x, keys):
+            first, second = dict.fromkeys(keys), dict.fromkeys(keys)
+            return x + next(iter(first)) + next(iter(second))
+
+        x = torch.ones(1)
+        keys = set(range(64))
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(x, keys), fn(x, keys))
+        (entry,) = _debug_get_cache_entry_list(compiled._torchdynamo_orig_callable)
+        guards = str(entry.guard_manager)
+        self.assertEqual(guards.count("LAMBDA_GUARD: ___set_literal_order_matches"), 1)
+        self.assertNotIn("SetGetItemGuardAccessor", guards)
+
+    @parametrize("set_type", [set, frozenset])
+    def test_fromkeys_set_from_dict(self, set_type):
+        def fn(x, mapping):
+            result = dict.fromkeys(set_type(mapping))
+            return x + next(iter(result)), tuple(result)
+
+        x = torch.ones(1)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        keys = (7, 2, 9, 17, 81)
+        for sequence in (keys, keys[::-1]):
+            mapping = dict.fromkeys(sequence)
+            self.assertEqual(compiled(x, mapping), fn(x, mapping))
+
+    def test_fromkeys_set_from_overridden_mapping_iterator(self):
+        class ReverseKeys(OrderedDict):
+            def __iter__(self):
+                yield from reversed(self.keys())
+
+        def fn(x, mapping):
+            return x + 1, tuple(dict.fromkeys(set(mapping)))
+
+        x = torch.ones(1)
+        modulus = sys.hash_info.modulus
+        mapping = ReverseKeys.fromkeys((0, modulus, 2 * modulus))
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        for key in (0, modulus):
+            mapping.move_to_end(key)
+            self.assertEqual(compiled(x, mapping), fn(x, mapping))
+
+    def test_frozenset_subclass_new_mapping_layout(self):
+        class Keys(frozenset):
+            pass
+
+        def fn(x, mapping):
+            keys = frozenset.__new__(Keys, mapping)
+            return x + next(iter(keys)), tuple(keys), keys
+
+        x = torch.ones(1)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        for key_order in ((38, 88, 444, 428), (428, 444, 88, 38)):
+            mapping = dict.fromkeys(key_order)
+            actual, expected = compiled(x, mapping), fn(x, mapping)
+            self.assertEqual(actual[:2], expected[:2])
+            self.assertIs(type(actual[2]), Keys)
+            self.assertEqual(tuple(actual[2]), tuple(expected[2]))
+
+    @parametrize("set_type", [set, frozenset])
+    def test_set_conversion_observable_order(self, set_type):
+        def fn(x, mapping):
+            keys = set_type(mapping)
+            return x + next(iter(keys)), tuple(keys), keys
+
+        x = torch.ones(1)
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        for value in (1, 2):
+            mapping = dict.fromkeys((38, 88, 444, 428), value)
+            actual, expected = compiled(x, mapping), fn(x, mapping)
+            self.assertEqual(actual[:2], expected[:2])
+            self.assertIs(type(actual[2]), set_type)
+            self.assertEqual(tuple(actual[2]), tuple(expected[2]))
+        self.assertEqual(counter.frame_count, 1)
+
+    def test_fromkeys_folded_set_literal(self):
+        def fn(x):
+            keys = {7, 2, 9, 17, 81}
+            keys.add(17)
+            keys.add(-1)
+            keys.add(-2)
+            result = dict.fromkeys(keys)
+            return x + next(iter(result)), tuple(result)
+
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    def test_fromkeys_mutated_set_order(self):
+        def fn(x, keys):
+            keys.remove(0)
+            result = dict.fromkeys(keys)
+            return x + len(result), tuple(result)
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x = torch.ones(1)
+        for keys in ([0, -1, -2], [0, -2, -1]):
+            self.assertEqual(compiled(x, set(keys)), fn(x, set(keys)))
+        self.assertEqual(counter.frame_count, 2)
+
+    @parametrize("iterable_type", [dict, set, frozenset])
+    def test_fromkeys_input_key_guard(self, iterable_type):
+        def fn(x, mapping):
+            result = dict.fromkeys(mapping)
+            return x + len(result), tuple(result)
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x = torch.randn(3)
+        for mapping in (
+            {},
+            {1: 1},
+            {1: 2},
+            {1: 1, 2: 2},
+            {2: 2, 1: 1},
+            {3: 1, 4: 2},
+            {-1: 1, -2: 2},
+            {-2: 2, -1: 1},
+        ):
+            mapping = iterable_type(mapping)
+            self.assertEqual(compiled(x, mapping), fn(x, mapping))
+        self.assertEqual(counter.frame_count, 7 if iterable_type is dict else 6)
 
     @parametrize("operation", ["popitem", "del", "pop"])
     @parametrize("mapping_type", [dict, OrderedDict])

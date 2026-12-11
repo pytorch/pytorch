@@ -1633,6 +1633,10 @@ class TestGuardSerializationBase(torch._inductor.test_case.TestCase):
             self.assertTrue(any(ret))
             return ret
 
+        selected_filter = guard_filter_fn if guard_type is not None else None
+        if callable(guard_type):
+            selected_filter = guard_type
+
         ref_gm = None
         loaded_gm = None
 
@@ -1682,13 +1686,13 @@ class TestGuardSerializationBase(torch._inductor.test_case.TestCase):
                 ref_gm = CheckFunctionManager(
                     self._frame_state.f_code,
                     tracer.output,
-                    guard_filter_fn=guard_filter_fn,
+                    guard_filter_fn=selected_filter,
                 ).guard_manager
 
                 check_fn_manager = CheckFunctionManager(
                     self._frame_state.f_code,
                     tracer.output,
-                    guard_filter_fn=guard_filter_fn,
+                    guard_filter_fn=selected_filter,
                     save_guards=True,
                 )
                 guards_state = check_fn_manager.guards_state
@@ -6850,6 +6854,121 @@ class TestGuardSerialization(TestGuardSerializationBase):
         self._test_check_fn(
             ref, loaded, {"mp": types.MappingProxyType({"a": torch.randn(3, 2)})}, False
         )
+
+    @parametrize("guard_type", [None, "CONSTANT_MATCH"])
+    def test_set_literal_order_after_round_trip(self, guard_type):
+        def fn(x, keys):
+            return x + next(iter(dict.fromkeys(keys)))
+
+        class IntSubclass(int):
+            def __eq__(self, other):
+                raise AssertionError("set order guard called subclass equality")
+
+            __hash__ = int.__hash__
+
+        x = torch.ones(1)
+        keys, reordered = (set(seq) for seq in ((-1, -2, 1), (-2, -1, 1)))
+        ref, loaded = self._test_serialization(guard_type, fn, x, keys)
+        self._test_check_fn(ref, loaded, {"x": x, "keys": keys}, True)
+        for invalid in (
+            reordered,
+            {-1, -2, True},
+            frozenset(keys),
+        ):
+            self._test_check_fn(ref, loaded, {"x": x, "keys": invalid}, False)
+        if guard_type is None:
+            inputs = {"x": x, "keys": {-1, -2, IntSubclass(1)}}
+            self._test_check_fn(ref, loaded, inputs, False)
+            with torch._dynamo.config.patch(caching_precompile=True):
+                reloaded = torch._dynamo.package.load_guard_manager(
+                    load_guards_state(self._cached_guards_state),
+                    self._cached_f_code,
+                    fn.__globals__,
+                )
+            self._test_check_fn(ref, reloaded, {"x": x, "keys": keys}, True)
+            self._test_check_fn(ref, reloaded, {"x": x, "keys": reordered}, False)
+
+    def test_filter_set_literal_order_by_position(self):
+        def fn(x, keys):
+            return x + next(iter(dict.fromkeys(keys)))
+
+        def second_position(guards):
+            return [g.orig_guard.name == "___set_getitem(L['keys'], 1)" for g in guards]
+
+        x = torch.ones(1)
+        seq = (38, 88, 444, 428)
+        keys = set(seq)
+        observed = tuple(keys)[1]
+        different = {0, observed}
+        self.assertEqual(tuple(different)[1], observed)
+        ref, loaded = self._test_serialization(second_position, fn, x, keys)
+        self._test_check_fn(ref, loaded, {"x": x, "keys": different}, True)
+        self._test_check_fn(ref, loaded, {"x": x, "keys": {1, 2}}, False)
+
+    @parametrize("freeze", [False, True])
+    def test_set_copy_order_after_insertion_round_trip(self, freeze):
+        def fn(x, keys):
+            copied = keys.copy()
+            copied.add(22)
+            return x + (next(iter(frozenset(copied))) if freeze else tuple(copied)[2])
+
+        x = torch.ones(1)
+        first, second = (set(seq) for seq in ((56, -74, 8, 46), (46, 56, -74, 8)))
+        self.assertNotEqual(fn(x, first), fn(x, second))
+        ref, loaded = self._test_serialization("SET_COPY_ORDER", fn, x, first)
+        self._test_check_fn(ref, loaded, {"x": x, "keys": first}, True)
+        self._test_check_fn(ref, loaded, {"x": x, "keys": second}, False)
+
+    def test_set_copy_pop_cursor_after_round_trip(self):
+        def fn(x, keys):
+            copied = keys.copy()
+            copied.pop()
+            copied.add(114)
+            return x + copied.pop()
+
+        # Both copies iterate identically before and after the insertion, but their
+        # next pops differ because the previously occupied slots were different.
+        first, second = (set(seq) for seq in ((124, 44, 68), (44, 124, 68)))
+        x = torch.ones(1)
+        self.assertNotEqual(fn(x, first), fn(x, second))
+        ref, loaded = self._test_serialization("SET_COPY_ORDER", fn, x, first)
+        self._test_check_fn(ref, loaded, {"x": x, "keys": first}, True)
+        self._test_check_fn(ref, loaded, {"x": x, "keys": second}, False)
+
+    def test_set_layout_after_round_trip(self):
+        def fn(x, keys):
+            keys.add(2)
+            order = tuple(dict.fromkeys(keys))
+            # The harness traces after its eager call; restore the original set.
+            keys.clear()
+            keys.add(1)
+            return x + order[0]
+
+        x = torch.ones(1)
+        ref, loaded = self._test_serialization("SET_LAYOUT", fn, x, {1})
+        self._test_check_fn(ref, loaded, {"x": x, "keys": {1}}, True)
+        keys = {9, 1}
+        keys.remove(9)
+        self.assertEqual(tuple(keys), (1,))
+        self._test_check_fn(ref, loaded, {"x": x, "keys": keys}, False)
+
+    def test_ordered_dict_keys_match(self):
+        keys = ("layer.0.weight", "layer.1.weight")
+
+        def fn(x, mapping):
+            return x + (mapping == collections.OrderedDict.fromkeys(keys, 1))
+
+        x = torch.randn(3)
+        mapping = collections.OrderedDict.fromkeys(keys, 1)
+        ref, loaded = self._test_serialization(
+            "ORDERED_DICT_KEYS_MATCH", fn, x, mapping
+        )
+        fresh = collections.OrderedDict.fromkeys(
+            [key.encode().decode() for key in keys], 1
+        )
+        self._test_check_fn(ref, loaded, {"x": x, "mapping": fresh}, True)
+        fresh.move_to_end(keys[0])
+        self._test_check_fn(ref, loaded, {"x": x, "mapping": fresh}, False)
 
     def test_dict_keys_match(self):
         def fn(x):

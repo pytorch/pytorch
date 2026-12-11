@@ -86,12 +86,35 @@ PyObject* THP_PyDict_LookupLayout(PyObject* self, PyObject* obj) {
   Py_RETURN_NONE;
 }
 
-// Return active shared keys in slot order for a split instance dictionary.
+// dict_equal visits active values by shared slot index, not insertion order.
 PyObject* THP_PyDict_SplitKeys(PyObject* self, PyObject* obj) {
 #if IS_PYTHON_3_11_PLUS && !IS_PYTHON_3_16_PLUS
   PyObject* names[SHARED_KEYS_MAX_SIZE] = {NULL};
   Py_ssize_t size = -1;
-  if (PyDict_CheckExact(obj)) {
+  if (PyType_Check(obj)) {
+    // A local instance has no runtime dictionary to guard at frame entry.
+    // Its class's existing shared slots have fixed positions.
+    PyTypeObject* cls = (PyTypeObject*)obj;
+    if (!PyType_HasFeature(cls, Py_TPFLAGS_HEAPTYPE) ||
+        !PyType_HasFeature(cls, Py_TPFLAGS_MANAGED_DICT)) {
+      Py_RETURN_NOTIMPLEMENTED;
+    }
+    PyDictKeysObject* keys = ((PyHeapTypeObject*)cls)->ht_cached_keys;
+    if (keys == NULL) {
+      Py_RETURN_NOTIMPLEMENTED;
+    }
+#ifdef Py_GIL_DISABLED
+    PyMutex_Lock(&keys->dk_mutex);
+#endif
+    size = keys->dk_nentries;
+    PyDictUnicodeEntry* entries = DK_UNICODE_ENTRIES(keys);
+    for (Py_ssize_t i = 0; i < size; ++i) {
+      names[i] = Py_NewRef(entries[i].me_key);
+    }
+#ifdef Py_GIL_DISABLED
+    PyMutex_Unlock(&keys->dk_mutex);
+#endif
+  } else if (PyDict_CheckExact(obj)) {
     PyDictObject* dict = (PyDictObject*)obj;
     Py_BEGIN_CRITICAL_SECTION(obj);
     if (dict->ma_values != NULL) {
@@ -125,6 +148,9 @@ PyObject* THP_PyDict_SplitKeys(PyObject* self, PyObject* obj) {
     return result;
   }
 #else
+  if (PyType_Check(obj)) {
+    Py_RETURN_NOTIMPLEMENTED;
+  }
   if (!PyDict_CheckExact(obj)) {
     Py_RETURN_NONE;
   }

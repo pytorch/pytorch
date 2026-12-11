@@ -240,7 +240,9 @@ def _key_has_user_hash_or_eq(
     )
 
 
-def _is_atomic_dict_value(value: VariableTracker) -> bool:
+def _is_atomic_dict_value(
+    value: VariableTracker, kinds: tuple[type, ...] = _ATOMIC_DICT_TYPES
+) -> bool:
     # Type identity avoids user metaclass hash and equality callbacks.
     value = value.unwrap()
     if isinstance(value, variables.LazyVariableTracker):
@@ -249,7 +251,7 @@ def _is_atomic_dict_value(value: VariableTracker) -> bool:
         value_type = type(value.value)
     else:
         return False
-    return any(value_type is kind for kind in _ATOMIC_DICT_TYPES)
+    return any(value_type is kind for kind in kinds)
 
 
 def _new_tree_map_defaultdict(
@@ -1965,28 +1967,195 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
     def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
         raise_type_error(tx, f"unhashable type: '{self.python_type_name()}'")
 
-    def tp_richcompare_impl(
-        self, tx: "InstructionTranslatorBase", other: VariableTracker, op: str
-    ) -> VariableTracker:
-        # dict_richcompare: https://github.com/python/cpython/blob/e76aa128fe/Objects/dictobject.c#L4198
-        # Only supports eq/ne; returns NotImplemented for ordering.
-        from .builder import SourcelessBuilder
-
-        if op not in ("__eq__", "__ne__"):
-            return ConstantVariable.create(NotImplemented)
-        # Unwrap UserDefinedDictVariable to its base ConstDictVariable.
-        # This is correct because CPython's dict_equal operates on the
-        # internal C struct directly (ma_used, dk_entries, _Py_dict_lookup)
-        # -- it never calls __getitem__ or __len__ on dict subclasses.
-        # https://github.com/python/cpython/blob/e76aa128fe/Objects/dictobject.c#L4125-L4185
-        if not isinstance(other, ConstDictVariable):
-            return ConstantVariable.create(NotImplemented)
-        eq_result = SourcelessBuilder.create(tx, polyfills.dict___eq__).call_function(
-            tx, [self, other], {}
+    def _comparison_items(
+        self, tx: "InstructionTranslatorBase", other: "ConstDictVariable"
+    ) -> Iterator[tuple[HashableTracker, VariableTracker]]:
+        items = (
+            dict.items(self.items)
+            if isinstance(self.items, dict)
+            else self.items.items()
         )
-        if op == "__ne__":
-            return VariableTracker.build(tx, not eq_result.as_python_constant())
-        return eq_result
+        source = self.split_copy[0] if self.split_copy is not None else self.source
+        local_items = (
+            self.items
+            if self.source is None and isinstance(self.items, SideEffectsProxyDict)
+            else None
+        )
+        if (
+            (source is None and local_items is None and self.split_copy is None)
+            # namespace_new always allocates an ordinary dictionary with PyDict_New.
+            or (
+                local_items is not None
+                and isinstance(local_items.item, variables.SimpleNamespaceVariable)
+            )
+            or self.python_type() is not dict
+            or len(self.items) < 2
+            or not all(_is_atomic_dict_value(key.vt, (str,)) for key in self.items)
+        ):
+            yield from _iter_detecting_mutation(iter(items))
+            return
+
+        # Exact scalar comparisons have neither callbacks nor ordering-dependent errors.
+        # Guard even an unreached value: a different layout can visit it first.
+        operands = [
+            operand
+            for mapping in (self, other)
+            for key, value in (
+                dict.items(mapping.items)
+                if isinstance(mapping.items, dict)
+                else mapping.items.items()
+            )
+            for operand in (key.vt, value)
+        ]
+        if all(
+            _is_atomic_dict_value(v, (*_ATOMIC_DICT_TYPES, float, complex))
+            for v in operands
+        ):
+            for operand in operands:
+                if operand.source and not is_constant_source(operand.source):
+                    install_guard(operand.source.make_guard(GuardBuilder.TYPE_MATCH))
+            yield from _iter_detecting_mutation(iter(items))
+            return
+
+        if local_items is not None:
+            # A fresh instance can share slots allocated by earlier instances of its class.
+            target = local_items.item
+            if (
+                type(target) is variables.UserDefinedObjectVariable
+                and not tx.output.side_effects.has_pending_mutation_of_attr(
+                    target, "__dict__", AttrMutationKind.GENERIC_SETATTR
+                )
+                and not local_items.item_dict
+            ):
+                source = target.cls_source
+        shared = NotImplemented
+        if source is not None:
+            if is_constant_source(source):
+                source = source.clone(OrderedDictVariable._namespace_guard_source)
+            shared = torch._C._dynamo.dict_split_keys(
+                tx.output.resolve_source_value(source)
+            )
+        if source is None or shared is NotImplemented:
+            if source is None:
+                context = "local instance dictionary with unknown shared key order"
+            else:
+                context = "split dictionary comparison on an unsupported Python version"
+            unimplemented(
+                gb_type="Unsupported split dictionary comparison layout",
+                context=context,
+                explanation="Dynamo cannot access this dictionary's stored keys and values.",
+                hints=[*graph_break_hints.SUPPORTABLE],
+            )
+        install_guard(
+            source.make_guard(
+                functools.partial(GuardBuilder.DICT_SPLIT_KEYS, expected=shared)
+            )
+        )
+        if shared is None:
+            yield from _iter_detecting_mutation(iter(items))
+            return
+
+        # A write can detach an instance dictionary from its shared table. The live
+        # input snapshot describes the layout only until the first deferred mutation.
+        effects = tx.output.side_effects
+        target = (
+            self.items.item if isinstance(self.items, SideEffectsProxyDict) else self
+        )
+        keys = {_get_literal_key(key.vt): key for key in self.items}
+
+        def check_layout() -> None:
+            modified = (
+                self.split_copy[1]
+                if self.split_copy is not None
+                else effects.is_modified(target)
+            )
+            if local_items is not None:
+                # Writes to existing shared slots keep their positions. A new name can
+                # detach the dictionary; a callback can also change its active keys.
+                modified = (
+                    tx.output.side_effects.has_pending_mutation_of_attr(
+                        local_items.item, "__dict__", AttrMutationKind.GENERIC_SETATTR
+                    )
+                    or not local_items.side_effects_table().keys() <= shared_names
+                    or keys.keys() != {_get_literal_key(key.vt) for key in self.items}
+                )
+            elif self.split_copy is not None:
+                modified = (
+                    modified
+                    or self.key_deletions
+                    or len(self.items) != len(shared)
+                    or keys.keys() != shared_names
+                )
+            if modified:
+                unimplemented(
+                    gb_type="Split dictionary mutation during comparison",
+                    context="split dictionary comparison after a deferred mutation",
+                    explanation="Dynamo cannot trace dictionary iteration that changes its keys.",
+                    hints=["Avoid changing dictionary keys during iteration."],
+                    skip_frame=True,
+                )
+
+        shared_names = (
+            set(shared)
+            if local_items is not None or self.split_copy is not None
+            else set()
+        )
+        check_layout()
+        for name in shared:
+            if local_items is not None and name not in keys:
+                continue
+            key = keys[name]
+            yield key, self.items[key]
+            check_layout()
+
+    def tp_richcompare_impl(
+        self,
+        tx: "InstructionTranslatorBase",
+        other: VariableTracker,
+        op: str,
+    ) -> VariableTracker:
+        try:
+            if op not in ("__eq__", "__ne__") or not pydict_check(other):
+                return ConstantVariable.create(NotImplemented)
+        except NotImplementedError:
+            # Internal trackers such as ComptimeVariable may not expose a Python type.
+            return ConstantVariable.create(NotImplemented)
+        if self is other and (
+            isinstance(self, NNModuleHooksDictVariable)
+            and all(_is_atomic_dict_value(key.vt) for key in dict.__iter__(self.items))
+        ):
+            # Hook IDs can vary without changing an exact integer's self-comparison.
+            return ConstantVariable.create(op == "__eq__")
+        if not isinstance(other, ConstDictVariable):
+            unimplemented(
+                gb_type="Unsupported dictionary storage",
+                context=str(type(other)),
+                explanation="Dynamo cannot access this dictionary's stored keys and values.",
+                hints=[*graph_break_hints.SUPPORTABLE],
+            )
+        for mapping in (self, other):
+            mapping.install_dict_keys_match_guard()
+        if len(self.items) != len(other.items):
+            return ConstantVariable.create(op == "__ne__")
+        if self.source:
+            # Value comparisons can have order-dependent side effects.
+            tx.output.guard_on_key_order.add(self.source)
+        guard_key_collisions(self.items, other.items)
+        for key, value in self._comparison_items(tx, other):
+            # Native equality reuses each key's insertion-time hash.
+            other_value = other.items.get(key)
+            if other_value is None or isinstance(
+                other_value, variables.DeletedVariable
+            ):
+                # Keep the missing-key hint without repeating key comparisons.
+                other.install_dict_contains_guard(tx, key, key_present=False)
+                return ConstantVariable.create(op == "__ne__")
+            equal = generic_richcompare_bool(
+                tx, value.realize(), other_value.realize(), "__eq__"
+            )
+            if not specialize_symnode(generic_is_true(tx, equal)).as_python_constant():
+                return ConstantVariable.create(op == "__ne__")
+        return ConstantVariable.create(op == "__eq__")
 
     def tp_getattro_impl(self, tx: "InstructionTranslatorBase", name: str):
         if type(self) is OrderedDictVariable:  # its instance dict can shadow methods
@@ -2520,19 +2689,46 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
     def tp_richcompare_impl(
         self, tx: "InstructionTranslatorBase", other: VariableTracker, op: str
     ) -> VariableTracker:
-        # odict_richcompare: https://github.com/python/cpython/blob/v3.13.0/Objects/odictobject.c#L1595-L1625
-        # Runs dict_richcompare first; only an OrderedDict on both sides adds
-        # the key-order check, so dict.__eq__(od1, od2) stays order-insensitive.
-        result = super().tp_richcompare_impl(tx, other, op)
-        if op not in ("__eq__", "__ne__") or not isinstance(other, OrderedDictVariable):
+        result = ConstDictVariable.tp_richcompare_impl(self, tx, other, op)
+        if (
+            op not in ("__eq__", "__ne__")
+            or self is other
+            or not isinstance(other, OrderedDictVariable)
+        ):
             return result
-        if result.as_python_constant() is (op == "__ne__"):
+        # Distinct hook dictionaries need key guards even when dict equality
+        # fails: replacing their IDs can make them equal on the next call.
+        for mapping in (self, other):
+            if mapping.source:
+                install_guard(mapping.make_guard(GuardBuilder.ORDERED_DICT_KEYS_MATCH))
+        if result.as_python_constant() == (op == "__ne__"):
             return result
-        self.install_dict_order_guard(tx)
-        other.install_dict_order_guard(tx)
-        left = variables.TupleVariable([key.vt for key in self.items])
-        right = variables.TupleVariable([key.vt for key in other.items])
-        return generic_richcompare_bool(tx, left, right, op)
+        # CPython's odict_richcompare checks key order only after dict equality.
+        # Lagging iterators detect mutations even after the last pair or a false
+        # comparison. Identity-only iteration avoids tracing internal key lookups.
+        mutation_checks = tuple(
+            _iter_detecting_mutation(
+                HashableTracker.iter_keys_by_identity(iter(mapping.items))
+            )
+            for mapping in (self, other)
+        )
+        pairs = zip(
+            HashableTracker.iter_keys_by_identity(self.items),
+            HashableTracker.iter_keys_by_identity(other.items),
+        )
+        for left, right in _iter_detecting_mutation(pairs):
+            equal = generic_richcompare_bool(tx, left.vt, right.vt, "__eq__")
+            is_equal = specialize_symnode(
+                generic_is_true(tx, equal)
+            ).as_python_constant()
+            for iterator in mutation_checks:
+                next(iterator)
+            if not is_equal:
+                return ConstantVariable.create(op == "__ne__")
+        # Value comparisons can change either size before key comparison starts.
+        return ConstantVariable.create(
+            (len(self.items) == len(other.items)) == (op == "__eq__")
+        )
 
     def as_python_constant(self) -> "collections.OrderedDict[Any, Any]":
         return collections.OrderedDict(super().as_python_constant())

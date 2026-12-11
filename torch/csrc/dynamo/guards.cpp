@@ -7479,6 +7479,66 @@ class ListGetItemGuardAccessor : public GuardAccessor {
   Py_ssize_t _index{-1};
 };
 
+// Compare only exact builtins so a guard never invokes user equality.
+static bool set_literal_order_matches(
+    py::handle value,
+    py::tuple expected,
+    bool frozen) {
+  if (frozen ? !PyFrozenSet_CheckExact(value.ptr())
+             : !PySet_CheckExact(value.ptr())) {
+    return false;
+  }
+  auto* set = reinterpret_cast<PySetObject*>(value.ptr());
+  auto size = PyTuple_GET_SIZE(expected.ptr());
+  bool matches = true;
+  Py_BEGIN_CRITICAL_SECTION(value.ptr());
+  if (set->used != size) {
+    matches = false;
+  } else {
+    Py_ssize_t pos = 0;
+    for (Py_ssize_t i = 0; i <= set->mask; ++i) {
+      const auto& entry = set->table[i];
+      if (entry.key == nullptr || entry.hash == -1) {
+        continue;
+      }
+      auto* key = entry.key;
+      auto* want = PyTuple_GET_ITEM(expected.ptr(), pos++);
+      if (Py_TYPE(key) != Py_TYPE(want) ||
+          !(PyLong_CheckExact(key) || PyUnicode_CheckExact(key)) ||
+          (key != want && !py_equals(key, want, /*false_on_error=*/true))) {
+        matches = false;
+        break;
+      }
+    }
+  }
+  Py_END_CRITICAL_SECTION();
+  return matches;
+}
+
+// Iteration order after an insertion also depends on unused and dummy slots.
+static bool same_set_layout(py::handle left, py::handle right) {
+  if (!PySet_CheckExact(left.ptr()) || !PySet_CheckExact(right.ptr())) {
+    return false;
+  }
+  auto* a = reinterpret_cast<PySetObject*>(left.ptr());
+  auto* b = reinterpret_cast<PySetObject*>(right.ptr());
+  bool matches = false;
+  Py_BEGIN_CRITICAL_SECTION2(left.ptr(), right.ptr());
+  if (a->mask == b->mask && a->fill == b->fill && a->used == b->used) {
+    matches = true;
+    for (Py_ssize_t i = 0; i <= a->mask; ++i) {
+      const auto& x = a->table[i];
+      const auto& y = b->table[i];
+      if ((x.key == nullptr) != (y.key == nullptr) || x.hash != y.hash) {
+        matches = false;
+        break;
+      }
+    }
+  }
+  Py_END_CRITICAL_SECTION2();
+  return matches;
+}
+
 static PyObject* set_getitem_new_ref(PyObject* obj, Py_ssize_t index) {
   if (index < 0) {
     return nullptr;
@@ -9524,6 +9584,8 @@ PyObject* torch_c_dynamo_guards_init() {
       i = (i * 5 + 1 + perturb) & mask;
     }
   });
+  py_m.def("same_set_layout", &same_set_layout);
+  py_m.def("set_literal_order_matches", &set_literal_order_matches);
   py_m.def("ordered_dict_key_hashes", [](py::handle value) {
     return ordered_dict_snapshot<std::pair<py::object, Py_hash_t>>(
         value, false);

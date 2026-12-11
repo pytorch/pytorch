@@ -141,6 +141,7 @@ from .object_protocol import (
     mro_lookup,
     object_generic_setattr,
     Py_TPFLAGS_HEAPTYPE,
+    pyanyset_check,
     pyanyset_checkexact,
     pycallable_check,
     pydict_checkexact,
@@ -3770,12 +3771,16 @@ class DictBuiltinVariable(TypeVariable):
         check_positional(tx, "fromkeys", len(args), 1, 2)
         # Mirrors the stored-hash fast path in CPython's _PyDict_FromKeys.
         if pydict_checkexact(args[0]) or pyanyset_checkexact(args[0]):
+            if isinstance(args[0], ConstDictVariable):
+                args[0].install_dict_order_guard(tx)
+                keys = args[0].materialize_keys()
+            else:
+                keys = args[0].fromkeys_keys(tx)
             value = args[1] if len(args) == 2 else ConstantVariable.create(None)
-            return ConstDictVariable(
-                dict.fromkeys(args[0].materialize_keys(), value),
-                mutation_type=ValueMutationNew(),
-            )
-        return DictBuiltinVariable.call_custom_dict_fromkeys(tx, self, *args, **kwargs)
+            result = ConstDictVariable({}, mutation_type=ValueMutationNew())
+            result.items = dict.fromkeys(keys, value)
+            return result
+        return DictBuiltinVariable.call_custom_dict_fromkeys(tx, self, *args)
 
     tp_methods = {
         "fromkeys": Method(fromkeys),
@@ -3874,12 +3879,11 @@ class DictBuiltinVariable(TypeVariable):
         user_cls: VariableTracker,
         /,
         *args: VariableTracker,
-        **kwargs: VariableTracker,
     ) -> VariableTracker:
         return tx.inline_user_function_return(
             VariableTracker.build(tx, polyfills.dict_fromkeys),
             [user_cls, *args],
-            kwargs,
+            {},
         )
 
 
@@ -4515,6 +4519,10 @@ class SetBuiltinVariable(TypeVariable):
         if len(args) == 0:
             return variables.SetVariable(set(), mutation_type=ValueMutationNew())
 
+        if pyanyset_check(args[0]):
+            s = SetVariable(args[0].items, mutation_type=ValueMutationNew())
+            s.record_set_copy(tx, args[0])
+            return s
         s = SetVariable([], mutation_type=ValueMutationNew())
         s.call_method(tx, "update", [args[0]], kwargs)
         # A bulk merge can populate an empty table without changing its version.
@@ -4598,6 +4606,18 @@ class FrozenSetBuiltinVariable(TypeVariable):
             or (isinstance(args[0], ConstantVariable) and type(args[0].value) is str)
         ):
             result.sequential_version = dict_version(result.items)
+        elif (
+            isinstance(args[0], variables.ConstDictVariable)
+            and pydict_checkexact(args[0])
+            and len(result.items) == len(items)
+        ):
+            result.dict_seed_size = len(items)
+            if not tx.output.side_effects.is_modified(args[0]):
+                result.seed_mapping = args[0]
+        elif pyanyset_check(args[0]):
+            result.record_set_copy(tx, args[0])
+        elif isinstance(args[0], variables.ConstDictVariable):
+            result.insertion_history = None
         return result
 
 
