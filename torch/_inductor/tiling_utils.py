@@ -893,6 +893,10 @@ def _analyze_memory_coalescing_impl(
                 continue
 
             tiling_factor = solve_for_tiling(single_var_expr)
+            if tiling_factor is not None:
+                # Identity is used to prevent expansion, but it is not
+                # comparable, so unwrap it before converting to int below.
+                tiling_factor = tiling_factor.replace(Identity, lambda x: x)
 
             if (
                 tiling_factor is None
