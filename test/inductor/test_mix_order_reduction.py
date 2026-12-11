@@ -46,6 +46,7 @@ from torch.testing._internal.common_utils import (
     parametrize,
     recover_orig_fp32_precision,
     skipIfXpu,
+    subtest,
 )
 from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_GPU
 from torch.utils._ordered_set import OrderedSet
@@ -2034,6 +2035,17 @@ def _row_groups_norm_bwd(x, w, dy):
     return dy * w - x * row, t.sum(0)
 
 
+def _row_groups_norm_bwd_of_cat(parts, x, std, w):
+    """Return a norm backward's dx, dw and the product p that dw reduces, for dy the
+    concat of parts. The row kernel stores p, which dw would load."""
+    dy = torch.cat(parts, 1)
+    xhat = x / std
+    g = dy * w
+    row = (xhat * g).sum(-1, keepdim=True)
+    p = dy * xhat
+    return (g - xhat * row / x.shape[-1]) / std, p.sum(0), p
+
+
 @torch.library.custom_op("_mix_order_reduction::double_", mutates_args={"x"})
 def _double_(x: torch.Tensor) -> None:
     x.mul_(2)
@@ -2113,6 +2125,13 @@ class MixOrderReductionRowGroupsTest(TestBase):
     def norm_inputs(self, B, G, F, dtype=torch.float):
         x, dy = (torch.randn(B, G, F, device=GPU_TYPE, dtype=dtype) for _ in range(2))
         return x, torch.randn(G, F, device=GPU_TYPE, dtype=dtype), dy
+
+    def cat_inputs(self, B, G=16, F=128):
+        # The parts of dy split its G groups.
+        parts = [torch.randn(B, G // 4, F, device=GPU_TYPE) for _ in range(4)]
+        x = torch.randn(B, G, F, device=GPU_TYPE)
+        std = torch.rand(B, G, 1, device=GPU_TYPE) + 0.5
+        return parts, x, std, torch.randn(G, F, device=GPU_TYPE)
 
     @parametrize(
         "shape, bias",
@@ -2499,6 +2518,100 @@ class MixOrderReductionRowGroupsTest(TestBase):
         x = torch.randn(4096, 16, 128, device=GPU_TYPE)
         with self.returns("has_dependent_outer_reduction", True, both_column_sums):
             self.check_row_groups(f, (x,), 0)
+
+    @parametrize(
+        "case, forwards",
+        (
+            subtest(("dw", [True]), name="dw"),
+            # B and F leave the masks live, where p is nan. dw is not split.
+            subtest(("masked", [True]), name="masked"),
+            # dw pairs first, and db joins it.
+            subtest(("bias", [True, True]), name="dw_then_db"),
+            # db pairs first, and dw joins it.
+            subtest(("bias", [False, True]), name="db_then_dw"),
+        ),
+    )
+    def test_row_groups_forwarded_tile(self, case, forwards):
+        # dw loads p where the row side stores it, so the kernel reuses the stored
+        # value and drops the store. The kernel stores only dx.
+        def f(parts, x, std, w):
+            dx, dw, _ = _row_groups_norm_bwd_of_cat(parts, x, std, w)
+            return (dx, dw, torch.cat(parts, 1).sum(0)) if case == "bias" else (dx, dw)
+
+        if case == "masked":
+            args = self.cat_inputs(8191, F=100)
+            for a in (*args[0], args[1], args[2]):
+                torch._dynamo.mark_dynamic(a, 0)
+        else:
+            # With these sizes, the pairs form in the orders above.
+            args = self.cat_inputs(8192 if forwards[0] else 16384)
+        pairs = []
+        init = FusedMixOrderReductions.__init__
+
+        def spy(node, *args, **kwargs):
+            init(node, *args, **kwargs)
+            pairs.append(bool(node.forwarded_buffers))
+
+        with (
+            mock.patch.object(FusedMixOrderReductions, "__init__", spy),
+            inductor_config.patch(split_reductions=case != "masked"),
+        ):
+            (kernel,) = self.check_row_groups(f, args, 1)
+        # Whether each pair, as it forms and grows, forwards p.
+        self.assertEqual(pairs, forwards)
+        self.assertEqual(len(re.findall(r"tl\.store\((?:in_)?out_ptr", kernel)), 1)
+        if case == "masked":
+            self.assertIn("xmask = xindex < xnumel", kernel)
+            self.assertIn("r0_mask = r0_index < r0_numel", kernel)
+        self.assertEqual(metrics.generated_kernel_count, 1)
+
+    @parametrize(
+        "shape, lowered",
+        (
+            ((4096, 16, 128), {"FORWARDING_MIN_TILE_BYTES": 0}),  # p has 32 MiB
+            ((16384, 8, 128), {"FORWARDING_MIN_ROW_GROUPS": 1}),  # 8 groups
+        ),
+    )
+    def test_row_groups_forwarding_thresholds(self, shape, lowered):
+        # Below row_groups_profitable's minimums for forwarding p, the row kernel stays
+        # an ordinary one. With the minimum lowered, dw fuses.
+        def f(*args):
+            return _row_groups_norm_bwd_of_cat(*args)[:2]
+
+        args = self.cat_inputs(*shape)
+        # Calls with tile_bytes are for pairs that forward p.
+        with self.returns(
+            "row_groups_profitable", False, lambda *args, tile_bytes=0: tile_bytes > 0
+        ):
+            self.check_row_groups(f, args, 0)
+        torch._dynamo.reset()
+        metrics.reset()
+        with mock.patch.multiple(MixOrderReduction, **lowered):
+            self.check_row_groups(f, args, 1)
+
+    @parametrize("reason", ("graph_output", "outer_epilogue", "shifted", "through_mm"))
+    def test_row_groups_tile_not_forwarded(self, reason):
+        # p is not forwarded if it is used after the kernel, by a graph output or an
+        # outer-side pointwise node, or if dw loads other elements than stored or
+        # depends on the row side through a node outside the kernel.
+        def f(parts, x, std, w):
+            dx, dw, p = _row_groups_norm_bwd_of_cat(parts, x, std, w)
+            if reason == "graph_output":
+                return dx, dw, p
+            if reason == "outer_epilogue":
+                return dx, dw * p[0]
+            if reason == "shifted":
+                return dx, p.roll(1, 2).sum(0)
+            B, G, F = x.shape
+            z = torch.mm(dx.view(B * G, F), w.t() @ w).view(B, G, F)
+            return dx, (p * z).sum(0)
+
+        def reads_row_side(row_nodes, outer_nodes):
+            row_ops = OrderedSet().union(*(n.get_operation_names() for n in row_nodes))
+            return any(n.ancestors & row_ops for n in outer_nodes)
+
+        with self.returns("forwarded_tiles", None, reads_row_side):
+            self.check_row_groups(f, self.cat_inputs(8192), 0)
 
     def test_row_groups_group_major_rows_not_fused(self):
         # Rows b * G + g of x and dy are at g * B + b in memory.
