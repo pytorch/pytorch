@@ -6,6 +6,7 @@ import unittest
 
 import torch
 from torch.testing._internal.common_device_type import (
+    expectedFailureCUDA,
     expectedFailureMPS,
     expectedFailureXPU,
     instantiate_device_type_tests,
@@ -73,8 +74,8 @@ class TestStream(TestCase):
 
     @parametrize(
         "use_generic_stream",
-        # `torch.xpu.Stream` does not support comparison to `torch.Stream`
-        [subtest(True, decorators=[expectedFailureXPU]), False],
+        # `torch.(xpu|cuda).Stream` do not support comparison to `torch.Stream`
+        [subtest(True, decorators=[expectedFailureXPU, expectedFailureCUDA]), False],
     )
     def test_stream(self, device, use_generic_stream):
         m = torch.get_device_module(device)
@@ -82,7 +83,7 @@ class TestStream(TestCase):
         s1 = self._get_user_stream(use_generic_stream)
         self.assertNotEqual(s0, s1)
 
-        if self.device_type == "cuda":
+        if self.device_type == "cuda" and not use_generic_stream:
             self.assertEqual(m.default_stream().cuda_stream, 0)
             self.assertNotEqual(s0.cuda_stream, 0)
 
