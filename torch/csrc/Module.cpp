@@ -145,7 +145,7 @@
 #ifdef USE_C10D
 #include <torch/csrc/distributed/autograd/python_autograd.h>
 #include <torch/csrc/distributed/c10d/c10d.h>
-#include <torch/csrc/distributed/rdma/rdma.h>
+#include <torch/csrc/distributed/ibverbs/ibverbs.h>
 #include <torch/csrc/distributed/rpc/rpc.h>
 #include <torch/csrc/distributed/rpc/testing/testing.h>
 #endif
@@ -2613,7 +2613,7 @@ PyObject* initModule() {
   THPUtils_addPyMethodDefs(
       methods, torch::distributed::rpc::testing::python_functions());
   THPUtils_addPyMethodDefs(
-      methods, torch::distributed::rdma::python_functions());
+      methods, torch::distributed::ibverbs::python_functions());
 #endif
 #endif
 
