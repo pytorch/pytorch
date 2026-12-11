@@ -328,6 +328,14 @@ if [[ "$BUILD_ENVIRONMENT" == *xpu* ]]; then
   source /opt/intel/oneapi/pti/latest/env/vars.sh
   # Check XPU status before testing
   timeout 30 xpu-smi discovery || true
+  if [[ "$TEST_CONFIG" == distributed ]]; then
+    # Shows whether these devices have Xe Link, which oneCCL needs to see to
+    # stop warning that the devices are connected over PCIe
+    echo "ZE_AFFINITY_MASK=${ZE_AFFINITY_MASK:-}"
+    timeout 60 xpu-smi topology -m || timeout 60 sudo -E xpu-smi topology -m || true
+    timeout 60 xpu-smi health -l || timeout 60 sudo -E xpu-smi health -l || true
+    compgen -G "/sys/bus/auxiliary/devices/*iaf*" || echo "No Xe Link (iaf) fabric devices visible"
+  fi
 fi
 
 # JIT C++ extensions require ninja (installed from requirements-ci.txt).

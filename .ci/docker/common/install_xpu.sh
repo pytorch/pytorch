@@ -160,6 +160,8 @@ function install_ubuntu_omix() {
 
     # Install OMIX (includes GPU driver + oneAPI DLE components)
     apt-get install -y intel-omix-dev
+    # oneCCL needs libnl to read the Xe Link fabric topology
+    apt-get install -y --no-install-recommends libnl-genl-3-200
 
     # OMIX no longer ships Intel MPI, which provided the libfabric oneCCL needs
     # to create communicators. Pinned to match generate_binary_build_matrix.py.
