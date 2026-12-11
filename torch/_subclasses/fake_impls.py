@@ -1684,6 +1684,11 @@ def slice_forward(
             raise AssertionError("Must have shape_env to create symint")
         storage_offset = shape_env.create_unbacked_symint()
         torch._check(storage_offset >= 0)
+        # aten.slice computes the real offset at runtime; this symbol only
+        # describes the view.  Chained slices can drop it from the metadata
+        # that is finally returned, and an unbacked symbol that is not
+        # returned has no value to bind, so let the binding check ignore it.
+        shape_env.ignorable_fresh_unbacked_symbols.append(storage_offset.node._expr)
 
     sizes[dim] = new_size  # type: ignore[unsupported-operation]
     strides[dim] = new_stride

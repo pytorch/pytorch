@@ -4955,6 +4955,27 @@ class TestFakeTensorProp(TestCase):
         self.assertEqual(nnz_range.lower, 0)
         self.assertEqual(nnz_range.upper, 30)
 
+    def test_chained_data_dependent_slice_bounds(self):
+        # https://github.com/pytorch/pytorch/issues/207456
+        # Slicing two dimensions with data-dependent bounds runs both slices
+        # while computing one output.  The first slice's symbolic storage
+        # offset is not part of the final metadata; it must not fail the
+        # pending unbacked symbol check.
+        from torch.fx.experimental.symbolic_shapes import compute_unbacked_bindings
+
+        shape_env = ShapeEnv()
+        with FakeTensorMode(shape_env=shape_env):
+            x = torch.randn(4, 8, 8, 8)
+            with shape_env.ignore_fresh_unbacked_symbols():
+                # Stands in for a data-dependent value bound earlier.
+                start = shape_env.create_unbacked_symint()
+            y = x[:, :, start : start + 4, :]
+            out = y[:, :, :, start : start + 2]
+            compute_unbacked_bindings(shape_env, out)
+
+        self.assertIsInstance(out.size(2), torch.SymInt)
+        self.assertIsInstance(out.size(3), torch.SymInt)
+
     def test_nonzero_numpy_arity_matches_eager(self):
         # Normal dispatch decomposes this CIA op before fake mode sees it; the
         # fake rule is only used when export preserves the op, so call it directly.
