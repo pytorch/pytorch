@@ -2977,6 +2977,54 @@ class triton:
         os.environ.get("TORCHINDUCTOR_SM100_OUTER_REDUCTION_R0_BLOCK_8", "0") == "1"
     )
 
+    # Extra autotuning configs for generated Triton kernels, as plain data rules
+    # parsed by torch._inductor.kernel_configs.kernel_config_rules and read by the
+    # default InductorChoices.extra_kernel_configs.
+    #
+    # Recommended setting for B300/GB300 (compute capability 10.3), derived from
+    # comprehensively benchmarking the inductor kernels of 13 top internal Ads
+    # ranking models on GB300. Every kernel was timed over a grid of block sizes
+    # and warp counts. For each kernel type, the 3 configs below and the one that
+    # heuristics/triton_codegen adds by default on compute capability 10.0 and
+    # 10.3 are the 4 configs that saved the most kernel time in total; the 3 are
+    # listed in order of added saving. They are not on by default because every
+    # added config is compiled before autotuning, which lengthens cold compiles.
+    # Enable them per model by setting this option to:
+    #   {"version": 1, "rules": [
+    #       {"kind": "REDUCTION", "hint": "INNER", "configs": [
+    #           {"block": {"x": 1, "r0_": 4096}, "num_warps": 16},
+    #           {"block": {"x": 1, "r0_": 2048}, "num_warps": 4},
+    #           {"block": {"x": 1, "r0_": 2048}, "num_warps": 16}]},
+    #       {"kind": "REDUCTION", "hint": "OUTER", "configs": [
+    #           {"block": {"x": 64, "r0_": 8}, "num_warps": 2},
+    #           {"block": {"x": 8, "r0_": 128}, "num_warps": 4},
+    #           {"block": {"x": 128, "r0_": 8}, "num_warps": 2}]},
+    #       {"kind": "REDUCTION", "hint": "DEFAULT", "configs": [
+    #           {"block": {"x": 32, "r0_": 16}, "num_warps": 4},
+    #           {"block": {"x": 2, "r0_": 1024}, "num_warps": 2},
+    #           {"block": {"x": 128, "r0_": 8}, "num_warps": 2}]},
+    #       {"kind": "PERSISTENT_REDUCTION", "hint": "INNER", "configs": [
+    #           {"block": {"x": 4}, "num_warps": 1},
+    #           {"block": {"x": 8}, "num_warps": 1},
+    #           {"block": {"x": 1}, "num_warps": 2}]},
+    #       {"kind": "POINTWISE", "ndim": 1, "configs": [
+    #           {"block": {"x": 4096}, "num_warps": 4},
+    #           {"block": {"x": 128}, "num_warps": 4},
+    #           {"block": {"x": 512}, "num_warps": 4}]},
+    #       {"kind": "POINTWISE", "hint": "SQUARE", "ndim": 2, "configs": [
+    #           {"block": {"x": 32, "y": 16}, "num_warps": 16},
+    #           {"block": {"x": 64, "y": 64}, "num_warps": 8},
+    #           {"block": {"x": 64, "y": 32}, "num_warps": 16}]},
+    #       {"kind": "POINTWISE", "hint": "DEFAULT", "ndim": 2, "configs": [
+    #           {"block": {"x": 64, "y": 64}, "num_warps": 4},
+    #           {"block": {"x": 32, "y": 64}, "num_warps": 4},
+    #           {"block": {"x": 64, "y": 16}, "num_warps": 4}]},
+    #   ]}
+    extra_kernel_configs: dict[str, Any] = {}
+    # Raise instead of warning when extra_kernel_configs or an
+    # InductorChoices.extra_kernel_configs override targets another API version.
+    strict_kernel_config_version: bool = False
+
 
 class aot_inductor:
     """

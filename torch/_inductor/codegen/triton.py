@@ -57,6 +57,12 @@ from .. import config, dependencies, ir, metrics, utils
 from ..async_compile import AsyncCompile
 from ..codecache import code_hash, get_path, PyCodeCache, write_atomic
 from ..debug import set_kernel_post_grad_provenance_tracing
+from ..kernel_configs import (
+    KERNEL_CONFIG_API_VERSION,
+    KernelDescriptor,
+    KernelKind,
+    version_mismatch,
+)
 from ..ops_handler import DefaultHandler
 from ..runtime import triton_heuristics
 from ..runtime.benchmarking import benchmarker
@@ -66,6 +72,7 @@ from ..runtime.hints import (
     get_warp_size,
     native_matmul_persistent_rblock,
     ReductionHint,
+    TileHint,
     TRITON_MAX_BLOCK,
     TRITON_MAX_MIX_ORDER_XBLOCK,
     TRITON_MAX_RSPLIT,
@@ -8289,6 +8296,59 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             return "reduction"
         return "pointwise"
 
+    def _add_extra_kernel_configs(
+        self,
+        size_hints: dict[str, int],
+        hint: ReductionHint | TileHint | None,
+        triton_meta: TritonMeta,
+        kernel_meta: dict[str, Any],
+    ) -> None:
+        """Ask V.choices for extra configs and pass them to the runtime heuristic
+        as plain Triton kwargs in inductor_meta["extra_autotune_configs"]."""
+        kind = {
+            "pointwise": KernelKind.POINTWISE,
+            "reduction": KernelKind.REDUCTION,
+            "persistent_reduction": KernelKind.PERSISTENT_REDUCTION,
+        }.get(self._get_heuristic())
+        # Native matmul kernels need XBLOCK >= min_xblock, which extras don't know.
+        if kind is None or self.is_native_matmul:
+            return
+        from ..choices import InductorChoices
+
+        hook = V.choices.extra_kernel_configs
+        owner = getattr(hook, "__self__", V.choices)
+        overridden = getattr(type(owner), "extra_kernel_configs", None) is not (
+            InductorChoices.extra_kernel_configs
+        )
+        version = owner.kernel_config_api_version
+        if overridden and version != KERNEL_CONFIG_API_VERSION:
+            version_mismatch(f"{type(owner).__name__} targets version {version}")
+            return
+        kernel = KernelDescriptor(
+            kind=kind,
+            hint=hint,
+            size_hints=dict(size_hints),
+            device=triton_meta["device"],
+            num_loads=kernel_meta["num_load"],
+            num_stores=kernel_meta["num_store"],
+            num_reductions=kernel_meta["num_reduction"],
+        )
+        configs = []
+        for c in hook(kernel):
+            if frozenset(c.block) != kernel.block_prefixes:
+                raise ValueError(
+                    f"extra kernel config {c} must set block sizes for exactly "
+                    f"{sorted(kernel.block_prefixes)}"
+                )
+            blocks = {
+                f"{prefix.upper()}BLOCK": size for prefix, size in c.block.items()
+            }
+            configs.append(
+                {**blocks, "num_warps": c.num_warps, "num_stages": c.num_stages}
+            )
+        if configs:
+            self.inductor_meta["extra_autotune_configs"] = configs
+
     @classmethod
     def gen_driver_setup(cls, device_type: str) -> str:
         """
@@ -8842,6 +8902,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             """
         elif self.inside_reduction:
             reduction_hint = self.features.get_reduction_hint(self.tiling_scores)
+            self._add_extra_kernel_configs(
+                size_hints, reduction_hint, triton_meta, final_kernel_meta
+            )
             heuristics_line = f"""
                 @triton_heuristics.{self._get_heuristic()}(
                     size_hints={size_hints!r},
@@ -8854,6 +8917,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             """
         else:
             hint = select_tile_hint(size_hints, signature)
+            self._add_extra_kernel_configs(
+                size_hints, hint, triton_meta, final_kernel_meta
+            )
             tile_hint = f"tile_hint=TileHint.{hint.name}," if hint is not None else ""
             heuristics_line = f"""
                 @triton_heuristics.{self._get_heuristic()}(
