@@ -42,6 +42,7 @@ class PointwiseHeuristic(CodegenConfigHeuristics):
         hinted_configs: list[Any],
         tile_hint: TileHint | None = None,
         inductor_meta: dict[str, Any] | None = None,
+        triton_meta: dict[str, Any] | None = None,
     ) -> list[Any]:
         inductor_meta = inductor_meta or {}
         n = len(size_hints)
@@ -52,7 +53,12 @@ class PointwiseHeuristic(CodegenConfigHeuristics):
                 xblock = min(2 * bs, size_hints["x"])
                 return [Config({"XBLOCK": xblock}, num_warps=2, num_stages=1)]
             return self._configs_1d(
-                size_hints, bs, hinted_configs, triton_config_fn, inductor_meta
+                size_hints,
+                bs,
+                hinted_configs,
+                triton_config_fn,
+                inductor_meta,
+                triton_meta,
             )
         if n == 2:
             return self._configs_2d(
@@ -70,14 +76,62 @@ class PointwiseHeuristic(CodegenConfigHeuristics):
         raise NotImplementedError(f"size_hints: {size_hints}")
 
     def _configs_1d(
-        self, size_hints, bs, hinted_configs, triton_config_fn, inductor_meta
+        self,
+        size_hints,
+        bs,
+        hinted_configs,
+        triton_config_fn,
+        inductor_meta,
+        triton_meta: dict[str, Any] | None = None,
     ):
-        if not inductor_meta.get("autotune_pointwise", True) and not (
-            inductor_meta.get("max_autotune")
-            or inductor_meta.get("max_autotune_pointwise")
+        """Return 1D candidate configs: 1024/4 and 512/8, plus hinted configs (or `bs` alone without autotune).
+
+        On sm_103, a `data_movement_16bit` copy kernel gets one config with 16 elements
+        per thread (XBLOCK=2048, 4 warps). The default 8 per thread moves one 16-byte
+        vector of bf16: too few bytes in flight on sm_103 when the data is in L2.
+        GB300, bf16 cat [4096, 64, 64] + [4096, 64, 32] on dim 2:
+
+            config                                   data in L2    L2 flushed
+            XBLOCK=1024, 4 warps (8 per thread)       14.6 us        23.7 us
+            XBLOCK=2048, 4 warps (16 per thread)      11.1 us        23.6 us
+
+        Autotune flushes L2 before timing, so the two configs tie and the pick follows
+        candidate order. One config makes the pick deterministic. max_autotune also
+        times the default configs, after this one.
+        `config.triton.sm103_copy_kernel_xblock_2048` turns this off.
+        """
+        max_autotune = inductor_meta.get("max_autotune") or inductor_meta.get(
+            "max_autotune_pointwise"
+        )
+        configs_16_per_thread = []
+        device = (triton_meta or {}).get("device")
+        if (
+            device is not None
+            and device.type == "cuda"
+            and device.cc == 103
+            and inductor_meta.get("data_movement_16bit")
+            and not hinted_configs
         ):
+            # 16 elements per thread at 4 warps: XBLOCK=2048 with 32-thread warps.
+            xblock = 16 * 4 * device.warp_size_or_default
+
+            # Larger blocks mean fewer programs. The hint rounds numel up to a power
+            # of 2 (up to 2x), so 8 programs per SM at the hint keep 4 or more per SM
+            # at the real numel.
+            if (
+                device.multi_processor_count > 0
+                and size_hints["x"] // xblock >= 8 * device.multi_processor_count
+            ):
+                configs_16_per_thread = [
+                    triton_config_fn(size_hints, xblock, num_warps=4)
+                ]
+                if not max_autotune:
+                    return configs_16_per_thread
+
+        if not max_autotune and not inductor_meta.get("autotune_pointwise", True):
             return [triton_config_fn(size_hints, bs)]
         return [
+            *configs_16_per_thread,
             triton_config_fn(size_hints, bs, num_elements_per_warp=256),
             triton_config_fn(size_hints, bs // 2, num_elements_per_warp=64),
             *hinted_configs,
@@ -137,10 +191,16 @@ class ROCmPointwiseHeuristic(PointwiseHeuristic):
     """
 
     def _configs_1d(
-        self, size_hints, bs, hinted_configs, triton_config_fn, inductor_meta
+        self,
+        size_hints,
+        bs,
+        hinted_configs,
+        triton_config_fn,
+        inductor_meta,
+        triton_meta: dict[str, Any] | None = None,
     ):
         configs = super()._configs_1d(
-            size_hints, bs, hinted_configs, triton_config_fn, inductor_meta
+            size_hints, bs, hinted_configs, triton_config_fn, inductor_meta, triton_meta
         )
         if len(configs) > 1:
             configs.extend(
@@ -204,10 +264,16 @@ class XPUPointwiseHeuristic(PointwiseHeuristic):
     """Pointwise configs for XPU devices."""
 
     def _configs_1d(
-        self, size_hints, bs, hinted_configs, triton_config_fn, inductor_meta
+        self,
+        size_hints,
+        bs,
+        hinted_configs,
+        triton_config_fn,
+        inductor_meta,
+        triton_meta: dict[str, Any] | None = None,
     ):
         configs = super()._configs_1d(
-            size_hints, bs, hinted_configs, triton_config_fn, inductor_meta
+            size_hints, bs, hinted_configs, triton_config_fn, inductor_meta, triton_meta
         )
         if len(configs) > 1:
             configs.append(

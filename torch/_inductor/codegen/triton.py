@@ -8429,6 +8429,39 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             out["RSPLIT_SIZE"] = self.rsplit_size
             if self.mix_order_row_groups > 1:
                 out["mix_order_row_groups"] = self.mix_order_row_groups
+
+        # 1D copies of 16-bit data on sm_103 (cat, clone, casts): see PointwiseHeuristic._configs_1d.
+        if (
+            config.triton.sm103_copy_kernel_xblock_2048
+            and self._get_heuristic() == "pointwise"
+            and len(get_pointwise_prefixes(self.numels)) == 1
+            and not self.atomic_add_found
+            and not self.min_elem_per_thread
+            and self.features.only_moves_data()
+        ):
+            device = V.graph.get_current_device_or_throw()
+            device_props = triton_meta_device_props(device)
+            if device_props.type == "cuda" and device_props.cc == 103:
+                arg_names = self.args.live_output_buffers() | OrderedSet(
+                    name
+                    for name in self.args.input_buffers
+                    if name not in self.args.inplace_buffers
+                )
+                dtypes = [V.graph.get_dtype(name) for name in arg_names]
+
+                # Only 16-bit or smaller tensors: a 4-byte tensor already moves 32 bytes per
+                # thread at the default 8 elements per thread. Skip 1-byte floats (fp8):
+                # fp8 casts emit extra conversion ops, and fnuz types skip min_elem_per_thread.
+                if (
+                    any(dtype.itemsize == 2 for dtype in dtypes)
+                    and all(dtype.itemsize <= 2 for dtype in dtypes)
+                    and not any(
+                        dtype.is_floating_point and dtype.itemsize == 1
+                        for dtype in dtypes
+                    )
+                ):
+                    out["data_movement_16bit"] = True
+
         if (
             config.triton.sm100_outer_reduction_r0_block_8
             and self._get_heuristic() == "reduction"

@@ -48,12 +48,15 @@ from torch._inductor.graph import GraphLowering
 from torch._inductor.runtime.hints import AutotuneHint, DeviceProperties
 from torch._inductor.test_case import TestCase as InductorTestCase
 from torch._inductor.utils import (
+    fresh_cache,
+    get_code,
     get_importable_constexpr_types,
     is_triton_fp8_dtype_supported,
     run_and_get_code,
     run_and_get_kernels,
 )
 from torch._inductor.virtualized import ops, V
+from torch.testing._internal.common_cuda import SM80OrLater
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     IS_WINDOWS,
@@ -1828,6 +1831,99 @@ def helper(x):
         _, code = run_and_get_code(torch.compile(fn), x)
         code_str = " ".join(code)
         self.assertIn("tt.pointer_range", code_str)
+
+    @unittest.skipUnless(HAS_GPU_AND_TRITON, "requires GPU and Triton")
+    def test_data_movement_16bit_inductor_meta(self):
+        dtype16 = torch.bfloat16 if SM80OrLater else torch.float16
+        a = torch.randn(64, 8, 128, device=GPU_TYPE, dtype=dtype16)
+        b = torch.randn(64, 8, 64, device=GPU_TYPE, dtype=dtype16)
+        weight = torch.randn(128, 128, device=GPU_TYPE, dtype=dtype16)
+        mask = torch.rand(512, 128, device=GPU_TYPE) > 0.5
+        # int32, so the gather cases are rejected for the gather, not for an 8-byte index.
+        index = torch.randperm(64, device=GPU_TYPE, dtype=torch.int32)[:32]
+        values = torch.randn(32, 8, 128, device=GPU_TYPE, dtype=dtype16)
+        cases = {
+            "cat": (lambda x, y: torch.cat([x, y], dim=2), (a, b), True),
+            "fp32 to 16-bit": (lambda x: x.to(dtype16), (a.float(),), False),
+            "in-place where": (
+                lambda m, x, w: torch.where(m, 0.0, x @ w),
+                (mask, a.view(512, 128), weight),
+                True,
+            ),
+            "fp32 cat": (
+                lambda x, y: torch.cat([x, y], dim=2),
+                (a.float(), b.float()),
+                False,
+            ),
+            "math": (lambda x: x * 2 + 1, (a,), False),
+            "2D transpose": (lambda x: x.transpose(1, 2).contiguous(), (a,), False),
+            "gather": (lambda x, i: x[i], (a, index), False),
+            "embedding": (
+                lambda x, i: torch.nn.functional.embedding(i, x),
+                (a.view(64, 1024), index),
+                False,
+            ),
+            "fp32 gather, int16 index": (
+                lambda x, i: x[i.int()],
+                (a.float(), index.short()),
+                False,
+            ),
+            "index_put_ accumulate": (
+                lambda x, i, v: x.index_put_((i,), v, accumulate=True),
+                (a, index, values),
+                False,
+            ),
+            "16-bit to fp64": (lambda x: x.double(), (a,), False),
+        }
+        if is_triton_fp8_dtype_supported(torch.float8_e5m2, GPU_TYPE):
+            cases["16-bit to fp8"] = (lambda x: x.to(torch.float8_e5m2), (a,), False)
+            cases["16-bit fp8 round-trip"] = (
+                lambda x: x.to(torch.float8_e5m2).to(dtype16),
+                (a,),
+                False,
+            )
+
+        from torch._inductor.codegen import triton as triton_codegen
+
+        real_props = triton_codegen.triton_meta_device_props
+        with (
+            inductor_config.patch("compile_threads", 1),
+            patch.object(
+                triton_codegen,
+                "triton_meta_device_props",
+                lambda device: real_props(device)._replace(type="cuda", cc=103),
+            ),
+            fresh_cache(),
+        ):
+            for name, (fn, inputs, expected) in cases.items():
+                with self.subTest(name):
+                    code = " ".join(
+                        get_code(torch.compile(fn, fullgraph=True), *inputs)
+                    )
+
+                    self.assertEqual("'data_movement_16bit': True" in code, expected)
+                    if name == "in-place where":
+                        # The where kernel must write into the mm output, an in-place buffer.
+                        self.assertIn("in_out_ptr0", code)
+
+            fn, inputs, _ = cases["cat"]
+            with inductor_config.patch("triton.sm103_copy_kernel_xblock_2048", False):
+                code = " ".join(get_code(torch.compile(fn, fullgraph=True), *inputs))
+            self.assertNotIn("'data_movement_16bit'", code)
+
+        # Non-sm_103 devices must not emit data_movement_16bit in inductor_meta.
+        fn, inputs, _ = cases["cat"]
+        with (
+            inductor_config.patch("compile_threads", 1),
+            patch.object(
+                triton_codegen,
+                "triton_meta_device_props",
+                lambda device: real_props(device)._replace(type="cuda", cc=90),
+            ),
+            fresh_cache(),
+        ):
+            code = " ".join(get_code(torch.compile(fn, fullgraph=True), *inputs))
+        self.assertNotIn("'data_movement_16bit'", code)
 
     def _pointwise_kernel(self, numel=12):
         with self._graph.set_current_device(torch.device("cpu")):

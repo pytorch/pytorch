@@ -34,6 +34,31 @@ _INNER_REDUCTION_RATIO = 32
 _SMALL_INNER_REDUCTION_RATIO = 16
 _SMALL_INNER_REDUCTION_MAX_RBLOCK = 512
 
+# Ops of kernels that only copy, select or cast values (cat, clone, x.to(dtype)).
+# The comparisons build cat's masks. Gathers (indirect_indexing) stay out:
+# their loads are not coalesced.
+_DATA_MOVEMENT_OPS = OrderedSet(
+    [
+        "load",
+        "store",
+        "output",
+        "constant",
+        "index_expr",
+        "masked",
+        "where",
+        "lt",
+        "le",
+        "gt",
+        "ge",
+        "eq",
+        "ne",
+        "and_",
+        "or_",
+        "to_dtype",
+        "to_dtype_bitcast",
+    ]
+)
+
 
 def tiling_scores_suggest_inner_reduction(
     tiling_scores: dict[str, sympy.Expr], reduction_numel: sympy.Expr
@@ -202,6 +227,11 @@ class SIMDKernelFeatures:
     def contains_op(self, op_name: str) -> bool:
         """True if V.ops.{op_name} is used in node_schedule"""
         return bool(self.op_counts().get(op_name))
+
+    def only_moves_data(self) -> bool:
+        """True if every active op in node_schedule is in `_DATA_MOVEMENT_OPS`: `torch.cat` is, `x * 2` is not."""
+        active_ops = [op for op, count in self.op_counts().items() if count > 0]
+        return bool(active_ops) and all(op in _DATA_MOVEMENT_OPS for op in active_ops)
 
     def get_mutations(self) -> OrderedSet[str]:
         mutations: OrderedSet[str] = OrderedSet()

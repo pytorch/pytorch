@@ -3291,6 +3291,12 @@ class ComboKernelTestsMaxAutotune(TestCase):
                 2,
             ),
             (
+                "different data_movement_16bit",
+                ("inductor_meta_1", "data_movement_16bit"),
+                True,
+                2,
+            ),
+            (
                 "different tiling_scores",
                 ("inductor_meta_1", "tiling_scores"),
                 {"x": 8, "r0_": 1},

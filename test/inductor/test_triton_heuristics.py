@@ -537,6 +537,59 @@ class TestTritonHeuristics(TestCase):
         self.assertEqual(configs[0].kwargs["XBLOCK"], 2048)
         self.assertEqual(configs[0].num_warps, 2)
 
+    @parametrize(
+        "cc,multi_processor_count,numel,autotune_hints,uses_16_per_thread",
+        [
+            (103, 152, 1 << 24, (), True),
+            # Negative controls keep the configs of a kernel without the flag.
+            (100, 152, 1 << 24, (), False),  # sm_100
+            (103, 152, 1 << 20, (), False),  # 512 programs: under 8 per SM
+            (103, 16, 1 << 16, (), False),  # 16-SM MIG slice: 2 programs per SM
+            # 4 per SM at the hint, but numel 2^16 + 1 launches 33 programs: 2 per SM
+            (103, 16, 1 << 17, (), False),
+            (103, 16, 1 << 18, (), True),  # 8 programs per SM at the hint
+            (103, 0, 1 << 24, (), False),  # SM count unknown
+            (103, 152, 1 << 24, (AutotuneHint.ONE_ELEMENT_PER_THREAD,), False),
+        ],
+    )
+    def test_pointwise_1d_data_movement_16bit(
+        self, cc, multi_processor_count, numel, autotune_hints, uses_16_per_thread
+    ):
+        device = DeviceProperties(
+            type="cuda",
+            index=0,
+            multi_processor_count=multi_processor_count,
+            cc=cc,
+            warp_size=32,
+        )
+
+        def xblock_and_warps(inductor_meta):
+            configs = pointwise(
+                {"x": numel},
+                triton_meta={"device": device},
+                inductor_meta={"autotune_hints": autotune_hints, **inductor_meta},
+                return_configs=True,
+            )
+            return [(config.kwargs["XBLOCK"], config.num_warps) for config in configs]
+
+        flagged = xblock_and_warps({"data_movement_16bit": True})
+        flagged_max_autotune = xblock_and_warps(
+            {"data_movement_16bit": True, "max_autotune": True}
+        )
+
+        # max_autotune times the 16-per-thread config and the default configs.
+        if uses_16_per_thread:
+            self.assertEqual(flagged, [(2048, 4)])
+            self.assertEqual(
+                flagged_max_autotune,
+                [(2048, 4), *xblock_and_warps({"max_autotune": True})],
+            )
+        else:
+            self.assertEqual(flagged, xblock_and_warps({}))
+            self.assertEqual(
+                flagged_max_autotune, xblock_and_warps({"max_autotune": True})
+            )
+
     def test_native_matmul_config_block_numel_limit(self):
         device = DeviceProperties(
             type="cuda",
