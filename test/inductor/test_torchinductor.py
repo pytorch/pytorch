@@ -14963,7 +14963,12 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
                 4,
             )
 
-    @skip_if_cpu
+    # CUDA-only: these assert on Triton rand4x/rand_eager codegen. MPS reaches
+    # xfail_if_mps, which requires the body to raise, and XPU emits different code.
+    @skip_if_device(
+        lambda device: device != "cuda" and not is_mps_backend(device),
+        "Only valid for CUDA!",
+    )
     @xfail_if_mps  # Only works for Triton on CUDA
     @config.patch(use_rand4x=True)
     def test_randn_uses_randn4x(self):
@@ -14977,7 +14982,12 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         self.assertEqual(code.count("triton_helpers.randn4x"), 1)
         self.assertEqual(code.count("tl.randn"), 0)
 
-    @skip_if_cpu
+    # CUDA-only: these assert on Triton rand4x/rand_eager codegen. MPS reaches
+    # xfail_if_mps, which requires the body to raise, and XPU emits different code.
+    @skip_if_device(
+        lambda device: device != "cuda" and not is_mps_backend(device),
+        "Only valid for CUDA!",
+    )
     @xfail_if_mps  # Only works for Triton on CUDA
     @config.patch(use_rand4x=True)
     def test_rand4x_falls_back_in_reduction(self):
@@ -14990,7 +15000,12 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         self.assertEqual(code.count("triton_helpers.rand4x"), 0)
         self.assertEqual(code.count("tl.rand("), 1)
 
-    @skip_if_cpu
+    # CUDA-only: these assert on Triton rand4x/rand_eager codegen. MPS reaches
+    # xfail_if_mps, which requires the body to raise, and XPU emits different code.
+    @skip_if_device(
+        lambda device: device != "cuda" and not is_mps_backend(device),
+        "Only valid for CUDA!",
+    )
     @xfail_if_mps  # Only works for Triton on CUDA
     @config.patch(align_random_eager=True, use_rand4x=True)
     def test_align_random_eager_skips_rand4x(self):
@@ -15005,7 +15020,12 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         self.assertEqual(code.count("triton_helpers.rand_eager_kernel"), 1)
         self.assertEqual(code.count("tl.rand("), 0)
 
-    @skip_if_cpu
+    # CUDA-only: these assert on Triton rand4x/rand_eager codegen. MPS reaches
+    # xfail_if_mps, which requires the body to raise, and XPU emits different code.
+    @skip_if_device(
+        lambda device: device != "cuda" and not is_mps_backend(device),
+        "Only valid for CUDA!",
+    )
     @xfail_if_mps  # Only works for Triton on CUDA
     @config.patch(align_random_eager=True)
     def test_align_random_eager_randn(self):
