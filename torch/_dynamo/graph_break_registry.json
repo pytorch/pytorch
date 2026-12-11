@@ -1636,6 +1636,16 @@
       "Hints": []
     }
   ],
+  "GB8455": [
+    {
+      "Gb_type": "method-wrapper comparison with undecidable identity",
+      "Context": "{self} {op} {other}",
+      "Explanation": "Dynamo cannot tell at trace time whether the two method-wrappers share the descriptor and the bound object.",
+      "Hints": [
+        "This graph break may be difficult to debug. Please report an issue to PyTorch for assistance."
+      ]
+    }
+  ],
   "GB0095": [
     {
       "Gb_type": "Set Exception object `__traceback__` attribute to not-`None`",
@@ -5393,6 +5403,14 @@
     }
   ],
   "GB0279": [
+    {
+      "Gb_type": "torch.fx.traceback.annotate escaped from compiled region",
+      "Context": "str(self)",
+      "Explanation": "Dynamo can only reconstruct an escaped torch.fx.traceback.annotate context when every annotation value is a constant it can embed in bytecode.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    },
     {
       "Gb_type": "torch.fx.traceback.annotate escaped from compiled region",
       "Context": "str(self)",

@@ -736,15 +736,20 @@ class MetalKernel(SIMDKernel):
             atomic_type = f"c10::metal::AtomicType<{dtype_str}>"
             cast_var = f"reinterpret_cast<device {atomic_type}::type *>({var})"
             line = f"{atomic_type}::atomic_add({cast_var}, {self.index_to_str(index)}, {cast_val});"
-            # Past the reduction every thread holds the same value, so only one may accumulate it
-            if self.features.is_reduction() and not self.inside_reduction:
-                reduction_dim = next(t for t in self.range_trees if t.is_reduction)
-                line = f"if ({reduction_dim.name} == 0) {line}"
         else:
             raise RuntimeError(f"Unimplemented store mode {mode}")
         if self.inside_reduction:
             self.compute.writeline(DeferredLine(name, line))
         else:
+            if self.features.is_reduction() and self.max_threadgroup_size > 1:
+                # Past the reduction all lanes hold the same value, so only lane 0 stores.
+                # In-place stores wait until every lane has loaded the old value.
+                if self.mutations and not self.stores:
+                    self.stores.writeline(
+                        "threadgroup_barrier(metal::mem_flags::mem_device);"
+                    )
+                reduction_dim = next(t for t in self.range_trees if t.is_reduction)
+                line = f"if ({reduction_dim.name} == 0) {line}"
             self.stores.writeline(DeferredLine(name, line))
 
     def store_reduction(self, name: str, index: sympy.Expr, value: CSEVariable) -> None:
