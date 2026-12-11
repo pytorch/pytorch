@@ -12,6 +12,7 @@ import operator
 import os
 import pickle
 import random
+import re
 import subprocess
 import sys
 import tempfile
@@ -6334,6 +6335,56 @@ Done""",
                     out = MyFunc.apply(inp, inp, False)
                     out.backward()
             self.assertIn("MyFunc.apply", str(w[0].message))
+
+    def test_anomaly_detect_nan_reports_grad_metadata(self):
+        class MyFunc(Function):
+            @staticmethod
+            def forward(ctx, inp):
+                return inp.sum(0, keepdim=True).double(), inp.sum(0, keepdim=True)
+
+            @staticmethod
+            def backward(ctx, gO1, gO2):
+                gI = gO1.float().expand(10).clone()
+                gI[0] = float("nan")
+                return gI
+
+        inp = torch.rand(10, requires_grad=True)
+        out1, out2 = MyFunc.apply(inp)
+        msg = (
+            "Function 'MyFuncBackward' returned nan values in its 0th output.\n"
+            "  grad_outputs (inputs of the backward function): "
+            "[(shape=[1], dtype=Double, device=cpu), (shape=[1], dtype=Float, device=cpu)]\n"
+            "  grad_inputs (outputs of the backward function): "
+            "[(shape=[10], dtype=Float, device=cpu)]"
+        )
+        with self.assertRaisesRegex(RuntimeError, re.escape(msg)):
+            with detect_anomaly():
+                (out1.sum() + out2.sum()).backward()
+
+        # An output that does not contribute to the loss has an undefined
+        # gradient when the node runs, before the Function materializes it
+        class MyFuncUndefined(Function):
+            @staticmethod
+            def forward(ctx, inp):
+                return inp.sum(0, keepdim=True), inp.sum(0, keepdim=True)
+
+            @staticmethod
+            def backward(ctx, gO1, gO2):
+                gI = gO1.expand(10).clone()
+                gI[0] = float("nan")
+                return gI
+
+        inp = torch.rand(10, requires_grad=True)
+        out1, _ = MyFuncUndefined.apply(inp)
+        with self.assertRaisesRegex(
+            RuntimeError,
+            re.escape(
+                "grad_outputs (inputs of the backward function): "
+                "[(shape=[1], dtype=Float, device=cpu), undefined]"
+            ),
+        ):
+            with detect_anomaly():
+                out1.sum().backward()
 
     def test_calculate_shape_util(self):
         out = torch.randn(10, 5, requires_grad=True)
@@ -13347,6 +13398,35 @@ class TestAutogradForwardMode(TestCase):
 # Generic device type autograd tests.
 class TestAutogradDeviceType(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
+
+    @skipIfTorchDynamo("tests anomaly checking in the eager autograd engine")
+    @parametrize("prehook", [True, False])
+    @parametrize("check_nan", [True, False])
+    def test_anomaly_check_nan_changed_by_hook(self, device, prehook, check_nan):
+        def set_check_nan(*grads):
+            torch.autograd.set_detect_anomaly(True, check_nan=check_nan)
+
+        with torch.autograd.set_detect_anomaly(True, check_nan=not check_nan):
+            inp = torch.ones(1, device=device, dtype=torch.float32, requires_grad=True)
+            out = inp * float("nan")
+            if prehook:
+                out.grad_fn.register_prehook(set_check_nan)
+            else:
+                out.grad_fn.register_hook(set_check_nan)
+
+            if check_nan:
+                grad = f"(shape=[1], dtype=Float, device={inp.device})"
+                incoming = f"[{grad}]" if prehook else "unavailable"
+                message = (
+                    "Function 'MulBackward0' returned nan values in its 0th output.\n"
+                    f"  grad_outputs (inputs of the backward function): {incoming}\n"
+                    f"  grad_inputs (outputs of the backward function): [{grad}"
+                )
+                with self.assertRaisesRegex(RuntimeError, re.escape(message)):
+                    out.backward()
+            else:
+                out.backward()
+                self.assertEqual(inp.grad, torch.full_like(inp, float("nan")))
 
     @parametrize("shape,dim", [((0,), None), ((3, 0), 1), ((0, 3), 0)])
     def test_mean_empty_double_backward(self, device, shape, dim):
