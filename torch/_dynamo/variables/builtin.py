@@ -168,6 +168,7 @@ from .object_protocol import (
     ternary_iop,
     ternary_op,
     type_init,
+    type_is_immutable,
     vt_identity_compare,
 )
 from .sets import FrozensetVariable, SetVariable
@@ -702,6 +703,17 @@ class TypeVariable(VariableTracker):
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
         cls = self.as_python_constant()
+        if (
+            name == "mro"
+            and not args
+            and not kwargs
+            and type(cls) is type
+            and type_is_immutable(cls)
+            and inspect.getattr_static(cls, name) is type.mro
+        ):
+            # The builtin metaclass recomputes the same MRO and returns a fresh list.
+            items = self._type_get_mro(tx).unpack_var_sequence(tx)
+            return ListVariable(items, mutation_type=ValueMutationNew())
         if name == "__init__" and args and isinstance(cls, type):
             # `cls.__init__(obj, ...)` is an unbound slot wrapper call: obj is
             # the receiver and cls's own __init__ applies to it.
@@ -3130,6 +3142,9 @@ class BuiltinVariable(TypeVariable):
             return result
         base = _FORMAT_BASES.get(id(formatter))
         text = spec.guard_as_python_constant() if spec.is_python_constant() else None
+        if base is object and text is not None and str.__len__(text):
+            # object.__format__ rejects a nonempty spec before any __str__ call.
+            self._format_call(tx, object.__format__, value.value, text)
         impl = lookup("__str__")
         constant = value.is_python_constant()
         custom_str = base and impl is not base.__repr__ and impl is not str.__str__
