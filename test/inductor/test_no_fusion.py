@@ -1,0 +1,123 @@
+# Owner(s): ["module: inductor"]
+import torch
+from torch._inductor import config, metrics
+from torch._inductor.codecache import FxGraphCachePickler, FxGraphHashDetails
+from torch._inductor.test_case import run_tests, TestCase
+from torch._inductor.utils import fresh_cache, is_big_gpu, run_and_get_code
+from torch.testing._internal.inductor_utils import (
+    GPU_TYPE,
+    HAS_CPU,
+    HAS_GPU_AND_TRITON,
+)
+
+
+def compile_and_count_kernels(fn, *args):
+    torch._dynamo.reset()
+    metrics.reset()
+    with fresh_cache():
+        out = torch.compile(fn)(*args)
+    return out, metrics.generated_kernel_count
+
+
+class NoFusionTestsMixin:
+    device: str
+
+    def test_pointwise_chain(self):
+        def fn(x):
+            return torch.relu(x * 2).sum(1)
+
+        x = torch.randn(32, 64, device=self.device)
+        _, fused = compile_and_count_kernels(fn, x)
+        with config.patch(no_fusion=True):
+            out, unfused = compile_and_count_kernels(fn, x)
+        self.assertEqual(fused, 1)
+        self.assertEqual(unfused, 3)
+        self.assertEqual(out, fn(x))
+
+    def test_mm_bias_activation(self):
+        # The scale keeps the bias add from being folded into an addmm.
+        def fn(x, w, b):
+            return torch.relu((x @ w) * 2 + b)
+
+        args = (
+            torch.randn(64, 32, device=self.device),
+            torch.randn(32, 16, device=self.device),
+            torch.randn(16, device=self.device),
+        )
+        _, fused = compile_and_count_kernels(fn, *args)
+        with config.patch(no_fusion=True):
+            out, unfused = compile_and_count_kernels(fn, *args)
+        # The pointwise ops after the extern mm share one kernel by default.
+        self.assertEqual(fused, 1)
+        self.assertEqual(unfused, 3)
+        self.assertEqual(out, fn(*args))
+
+    def test_numerics(self):
+        def fn(x, y):
+            a = torch.softmax(x * 0.5, dim=-1)
+            b = torch.nn.functional.layer_norm(a + y, (x.shape[-1],))
+            c = torch.nn.functional.gelu(b).sum(0, keepdim=True)
+            return torch.cat([b.t().contiguous().t(), c - b.mean()], 0)
+
+        args = (
+            torch.randn(16, 32, device=self.device),
+            torch.randn(16, 32, device=self.device),
+        )
+        with config.patch(no_fusion=True):
+            out, _ = compile_and_count_kernels(fn, *args)
+        self.assertEqual(out, fn(*args))
+
+
+class NoFusionCacheKeyTest(TestCase):
+    def test_cache_key(self):
+        with config.patch(no_fusion=False):
+            default = FxGraphHashDetails(None, [], {}, [])
+        with config.patch(no_fusion=True):
+            no_fusion = FxGraphHashDetails(None, [], {}, [])
+        pickler = FxGraphCachePickler(torch.fx.GraphModule({}, torch.fx.Graph()))
+        self.assertNotEqual(pickler.dumps(default), pickler.dumps(no_fusion))
+
+
+if HAS_CPU:
+
+    class NoFusionCpuTests(NoFusionTestsMixin, TestCase):
+        device = "cpu"
+
+
+if HAS_GPU_AND_TRITON:
+
+    class NoFusionGpuTests(NoFusionTestsMixin, TestCase):
+        device = GPU_TYPE
+
+        @config.patch(max_autotune=True, max_autotune_gemm_backends="TRITON")
+        def test_template_epilogue_not_fused(self):
+            if not is_big_gpu():
+                self.skipTest("Triton GEMM templates need a big GPU")
+
+            def fn(x, w, b):
+                return torch.relu(x @ w + b)
+
+            args = (
+                torch.randn(256, 256, device=self.device),
+                torch.randn(256, 256, device=self.device),
+                torch.randn(256, device=self.device),
+            )
+
+            def num_kernels():
+                torch._dynamo.reset()
+                with fresh_cache():
+                    _, codes = run_and_get_code(torch.compile(fn), *args)
+                return sum(code.count("@triton.jit") for code in codes)
+
+            fused = num_kernels()
+            with config.patch(no_fusion=True):
+                unfused = num_kernels()
+            # The template kernel computes the bias add and the relu as its
+            # epilogue by default; with no_fusion they are separate kernels.
+            self.assertEqual(fused, 1)
+            self.assertEqual(unfused, 3)
+
+
+if __name__ == "__main__":
+    if HAS_CPU or HAS_GPU_AND_TRITON:
+        run_tests()

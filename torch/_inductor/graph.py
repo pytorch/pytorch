@@ -2395,6 +2395,18 @@ class GraphLowering(torch.fx.Interpreter):
                     if curr.has_large_inner_fn(threshold=100):
                         result.realize()
 
+            # With fusion disabled, give every op its own buffer instead of
+            # inlining it into its consumers. Views and inputs are not
+            # Pointwise/Reduction in a StorageBox, so they are left alone.
+            if (
+                config.no_fusion
+                and is_call_function
+                and isinstance(result, TensorBox)
+                and isinstance(result.data, StorageBox)
+                and isinstance(result.data.data, (Pointwise, Reduction))
+            ):
+                result.realize()
+
         assign_origin_node(result, n)
         self.register_users_of(result)
 
