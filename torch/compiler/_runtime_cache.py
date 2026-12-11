@@ -531,6 +531,9 @@ def _freeze_triton_kernel(
         saved.prepare_for_pickle()
         saved.compile_results = saved_results
         saved._reload_kernel = None
+        if untuned:
+            name = saved.inductor_meta.get("kernel_name", "unknown_kernel")
+            log.debug("precompile froze %s with its first candidate config", name)
         if tuning or untuned:
             # Serving must not tune (and so compile) new configs.
             saved.inductor_meta = {
