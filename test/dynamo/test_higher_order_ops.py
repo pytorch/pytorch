@@ -1495,6 +1495,67 @@ class GraphModule(torch.nn.Module):
         x = torch.zeros([])
         self._assert_wrap_fallback(f, (x,))
 
+    def test_side_effect_set_new_attr_outer_obj_in_checkpoint(self):
+        # Creating an attribute on an outer-scope object can't be undone before
+        # the HOP exits, so it's an unsafe side effect.
+        obj = Obj()
+
+        def f(x):
+            def g(x):
+                obj.val = 1
+                return x.sin()
+
+            return torch.utils.checkpoint.checkpoint(g, x, use_reentrant=False).cos()
+
+        x = torch.randn(4, requires_grad=True)
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.Unsupported, "HOP: Unsafe side effect"
+        ):
+            torch.compile(f, backend="eager", fullgraph=True)(x)
+
+        # Without fullgraph, checkpoint breaks the graph and the trailing cos()
+        # still compiles.
+        torch._dynamo.reset()
+        cnt = CompileCounter()
+        out = torch.compile(f, backend=cnt)(x)
+        self.assertEqual(out, x.sin().cos())
+        self.assertEqual(obj.val, 1)
+        self.assertEqual(cnt.frame_count, 1)
+        self.assertEqual(cnt.op_count, 1)
+
+    def test_side_effect_set_attr_outer_obj_getattr_raises_in_checkpoint(self):
+        # Dynamo reads the old value before the store, but Python's setattr
+        # doesn't, so the KeyError from that read must not reach `except KeyError`.
+        class RaisesKeyError:
+            def __getattr__(self, name):
+                raise KeyError(name)
+
+        obj = RaisesKeyError()
+
+        def f(x):
+            def g(x):
+                try:
+                    obj.val = 1
+                except KeyError:
+                    return x * 100.0
+                return x.sin()
+
+            return torch.utils.checkpoint.checkpoint(g, x, use_reentrant=False).cos()
+
+        x = torch.randn(4, requires_grad=True)
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.Unsupported, "HOP: Unsafe side effect"
+        ):
+            torch.compile(f, backend="eager", fullgraph=True)(x)
+
+        torch._dynamo.reset()
+        cnt = CompileCounter()
+        out = torch.compile(f, backend=cnt)(x)
+        self.assertEqual(out, x.sin().cos())
+        self.assertEqual(obj.val, 1)
+        self.assertEqual(cnt.frame_count, 1)
+        self.assertEqual(cnt.op_count, 1)
+
     def test_side_effect_set_existing_attr_nonlocal_obj(self):
         def f(x):
             def h(x):

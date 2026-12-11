@@ -52,7 +52,13 @@ from .bytecode_transformation import (
     Instruction,
 )
 from .codegen import PyCodegen
-from .exc import collapse_resume_frames, get_stack_above_dynamo, unimplemented
+from .exc import (
+    collapse_resume_frames,
+    get_stack_above_dynamo,
+    handle_observed_exception,
+    ObservedException,
+    unimplemented,
+)
 from .source import AttrSource, GlobalSource, LocalCellSource, Source, TempLocalSource
 from .utils import (
     is_frozen_dataclass,
@@ -353,10 +359,12 @@ class SideEffects:
     ) -> bool:
         """Record an attribute mutation for deferred validation.
 
-        Returns True if successfully deferred, False if we cannot read the
-        original value (tp_getattro_impl raises NotImplementedError) or the
-        original is not a python constant — caller should fall back to
-        check_allowed_side_effect.
+        Returns True if deferred. Returns False (caller falls back to
+        `check_allowed_side_effect`) when:
+        (a) `tp_getattro_impl` raises `NotImplementedError`,
+        (b) reading the attribute raises an observed exception (e.g. a missing
+            attribute), or
+        (c) the original value is not a Python constant.
         """
         key = (id(item), name)
         if not value.is_python_constant():
@@ -375,6 +383,13 @@ class SideEffects:
                 original_vt = item.tp_getattro_impl(tx, name)  # type: ignore[arg-type]
             except NotImplementedError:
                 return False
+            except ObservedException:
+                # Python's setattr never does this read, so an error from it
+                # (a missing attribute, a user __getattr__ raising KeyError)
+                # must not reach user code.
+                handle_observed_exception(tx)
+                return False
+
             if not original_vt.is_python_constant():
                 return False
             original = original_vt.as_python_constant()
