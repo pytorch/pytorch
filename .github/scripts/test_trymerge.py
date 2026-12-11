@@ -24,7 +24,7 @@ from io import BytesIO, StringIO
 from itertools import pairwise
 from types import MethodType
 from typing import Any, TYPE_CHECKING
-from unittest import main, mock, TestCase
+from unittest import addModuleCleanup, main, mock, TestCase
 from urllib.error import HTTPError, URLError
 
 from github_utils import gh_fetch_url, gh_graphql, GHGraphQLError, GitHubComment
@@ -73,6 +73,7 @@ from trymerge import (
     _revlist_to_prs,
     can_skip_internal_checks,
     categorize_checks,
+    check_approval_freshness,
     check_greenlight_reviewed_head_sha,
     check_native_stack_mergeability,
     check_stacked_pr_merge_rule,
@@ -90,6 +91,7 @@ from trymerge import (
     get_native_stack_prs,
     get_prs_to_merge,
     get_topmost_docker_pr,
+    GH_GET_PR_APPROVAL_FRESHNESS_QUERY,
     gh_get_pr_info,
     gh_get_team_members,
     GH_PR_REVIEWS_FRAGMENT,
@@ -5594,6 +5596,293 @@ class TestFetchUrlTimeout(TestCase):
         )
         gh_fetch_url(url, reader=lambda conn: None)
         self.assertEqual(mock_urlopen.call_args.kwargs, {})
+
+
+FRESHNESS_GATE = mock.MagicMock()
+
+
+def setUpModule() -> None:
+    # The freshness gate makes its own GitHub calls, which the recorded fixtures do not
+    # hold; tests that drive a merge get a no-op, and TestApprovalFreshness covers it.
+    patcher = mock.patch("trymerge.check_approval_freshness", FRESHNESS_GATE)
+    patcher.start()
+    addModuleCleanup(patcher.stop)
+
+
+FRESH_HEAD = "a" * 40
+OLD_HEAD = "b" * 40
+BEFORE = "2026-01-01T00:00:00Z"
+AFTER = "2026-01-02T00:00:00Z"
+
+
+def freshness_pr(*approvers: str) -> GitHubPR:
+    info = {
+        "commits": {"nodes": [{"commit": {"oid": FRESH_HEAD}}]},
+        "reviews": {
+            "nodes": [{"author": {"login": a}, "state": "APPROVED"} for a in approvers],
+            "pageInfo": {"hasPreviousPage": False},
+        },
+    }
+    with mock.patch("trymerge.gh_get_pr_info", return_value=info):
+        return GitHubPR("pytorch", "pytorch", 1)
+
+
+def review(login: str, oid: str | None = FRESH_HEAD, **kw: Any) -> dict[str, Any]:
+    return {
+        "author": {"login": login},
+        "state": kw.get("state", "APPROVED"),
+        "submittedAt": kw.get("at", AFTER),
+        "commit": None if oid is None else {"oid": oid},
+    }
+
+
+class TestApprovalFreshness(TestCase):
+    def setUp(self) -> None:
+        self.answer: dict[str, Any] = {
+            "headRefOid": FRESH_HEAD,
+            "author": {"__typename": "User", "login": "contributor"},
+            "reviews": {"nodes": []},
+            "timelineItems": {"nodes": []},
+        }
+        graphql = mock.patch(
+            "trymerge.gh_graphql",
+            side_effect=lambda *a, **k: {
+                "data": {"repository": {"pullRequest": self.answer}}
+            },
+        )
+        self.graphql = graphql.start()
+        self.addCleanup(graphql.stop)
+        fetch = mock.patch(
+            "trymerge.gh_fetch_json_dict", return_value={"permission": "read"}
+        )
+        self.fetch = fetch.start()
+        self.addCleanup(fetch.stop)
+        print_patch = mock.patch("builtins.print")
+        print_patch.start()
+        self.addCleanup(print_patch.stop)
+
+    def check(self, *approvers: str) -> GitHubPR:
+        pr = freshness_pr(*approvers)
+        check_approval_freshness(pr)
+        return pr
+
+    def assertStale(self, *approvers: str) -> None:
+        with self.assertRaisesRegex(MergeRuleFailedError, "no current approval"):
+            self.check(*approvers)
+
+    def test_a_write_author_keeps_an_approval_of_an_older_head(self) -> None:
+        self.answer["reviews"]["nodes"] = [review("maintainer", OLD_HEAD)]
+        for permission in ("admin", "write"):
+            with self.subTest(permission=permission):
+                self.fetch.return_value = {"permission": permission}
+                pr = self.check("maintainer")
+                self.assertEqual(pr.get_approved_by(), ["maintainer"])
+        self.assertTrue(
+            self.fetch.call_args.args[0].endswith(
+                "/repos/pytorch/pytorch/collaborators/contributor/permission"
+            )
+        )
+
+    def test_trusted_apps_count_as_writers_without_a_lookup(self) -> None:
+        self.answer["reviews"]["nodes"] = [review("maintainer", OLD_HEAD)]
+        for login in ("dependabot", "meta-codesync", "facebook-github-tools"):
+            with self.subTest(login=login):
+                self.answer["author"] = {"__typename": "Bot", "login": login}
+                self.check("maintainer")
+        self.fetch.assert_not_called()
+
+    def test_an_app_never_takes_the_permission_of_a_same_named_user(self) -> None:
+        self.answer["author"] = {"__typename": "Bot", "login": "maintainer"}
+        self.answer["reviews"]["nodes"] = [review("reviewer", OLD_HEAD)]
+        self.fetch.return_value = {"permission": "admin"}
+        self.assertStale("reviewer")
+        self.fetch.assert_not_called()
+
+    def test_a_user_named_like_a_trusted_app_is_looked_up(self) -> None:
+        self.answer["author"] = {"__typename": "User", "login": "dependabot"}
+        self.answer["reviews"]["nodes"] = [review("reviewer", OLD_HEAD)]
+        self.assertStale("reviewer")
+        self.fetch.assert_called_once()
+
+    def test_a_non_writer_needs_an_approval_of_the_head(self) -> None:
+        authors: list[Any] = [
+            {"permission": "read"},
+            {"permission": "none"},
+            HTTPError("url", 404, "Not Found", {}, None),  # type: ignore[arg-type]
+        ]
+        for outcome in authors:
+            with self.subTest(outcome=outcome):
+                self.fetch.side_effect = (
+                    outcome if isinstance(outcome, Exception) else None
+                )
+                self.fetch.return_value = outcome
+                self.answer["reviews"]["nodes"] = [review("reviewer")]
+                self.assertEqual(self.check("reviewer").get_approved_by(), ["reviewer"])
+                self.answer["reviews"]["nodes"] = [review("reviewer", OLD_HEAD)]
+                self.assertStale("reviewer")
+
+    def test_a_ghost_author_has_no_write_access(self) -> None:
+        self.answer["author"] = None
+        self.answer["reviews"]["nodes"] = [review("reviewer", OLD_HEAD)]
+        self.assertStale("reviewer")
+        self.fetch.assert_not_called()
+
+    def test_an_approval_must_come_after_the_last_reopen(self) -> None:
+        self.answer["timelineItems"]["nodes"] = [{"createdAt": AFTER}]
+        for at in (BEFORE, AFTER):
+            with self.subTest(at=at):
+                self.answer["reviews"]["nodes"] = [review("reviewer", at=at)]
+                self.assertStale("reviewer")
+        self.answer["reviews"]["nodes"] = [
+            review("reviewer", at="2026-01-03T00:00:00Z")
+        ]
+        self.check("reviewer")
+
+    def test_a_stale_approval_is_dropped_while_a_fresh_one_stays(self) -> None:
+        self.answer["reviews"]["nodes"] = [
+            review("maintainer", OLD_HEAD),
+            review("other"),
+        ]
+        pr = self.check("maintainer", "other")
+        self.assertEqual(pr.get_approved_by(), ["other"])
+
+    def test_the_latest_review_decides(self) -> None:
+        cases = {
+            "dismissed since": [
+                review("reviewer"),
+                review("reviewer", state="DISMISSED"),
+            ],
+            "re-approved": [review("reviewer", OLD_HEAD), review("reviewer")],
+            "not in the last 100": [],
+        }
+        for name, nodes in cases.items():
+            with self.subTest(name):
+                self.answer["reviews"]["nodes"] = nodes
+                if name == "re-approved":
+                    self.check("reviewer")
+                else:
+                    self.assertStale("reviewer")
+
+    def test_comments_cannot_push_an_approval_out_of_the_window(self) -> None:
+        self.assertIn(
+            "reviews(last: 100, states: [APPROVED, CHANGES_REQUESTED, DISMISSED])",
+            GH_GET_PR_APPROVAL_FRESHNESS_QUERY,
+        )
+
+    def test_an_approval_missing_its_commit_or_time_is_stale(self) -> None:
+        for node in (review("reviewer", None), review("reviewer", at=None)):
+            with self.subTest(node=node):
+                self.answer["reviews"]["nodes"] = [node]
+                self.assertStale("reviewer")
+
+    def test_a_head_that_moved_while_merging_refuses(self) -> None:
+        self.answer["headRefOid"] = OLD_HEAD
+        self.answer["reviews"]["nodes"] = [review("reviewer")]
+        with self.assertRaisesRegex(RuntimeError, "New commits were pushed"):
+            self.check("reviewer")
+
+    def test_unreadable_answers_refuse(self) -> None:
+        self.fetch.side_effect = HTTPError("url", 500, "boom", {}, None)  # type: ignore[arg-type]
+        with self.assertRaises(HTTPError):
+            self.check("reviewer")
+        self.answer = None  # type: ignore[assignment]
+        with self.assertRaisesRegex(RuntimeError, "Could not read the reviews"):
+            self.check("reviewer")
+
+    def test_no_approval_makes_no_call(self) -> None:
+        self.check()
+        self.graphql.assert_not_called()
+
+    def test_every_check_reads_github_again(self) -> None:
+        self.answer["reviews"]["nodes"] = [review("reviewer")]
+        pr = self.check("reviewer")
+        self.answer["timelineItems"]["nodes"] = [{"createdAt": "2026-01-03T00:00:00Z"}]
+        with self.assertRaisesRegex(MergeRuleFailedError, "no current approval"):
+            check_approval_freshness(pr)
+        self.assertEqual(self.graphql.call_count, 2)
+
+
+class TestApprovalFreshnessCallSites(TestCase):
+    def setUp(self) -> None:
+        self.gate = FRESHNESS_GATE
+        self.gate.reset_mock()
+        self.gate.side_effect = MergeRuleFailedError("stale")
+        self.addCleanup(setattr, self.gate, "side_effect", None)
+
+    @mock.patch("trymerge.gh_add_labels")
+    @mock.patch("trymerge.check_for_sev")
+    @mock.patch("trymerge.get_prs_to_merge", return_value=[])
+    @mock.patch("trymerge.post_starting_merge_comment")
+    def test_merge_refuses_before_it_starts(self, starting: Any, *args: Any) -> None:
+        for force in (False, True):
+            with self.subTest(force=force):
+                pr = mock.MagicMock(spec=GitHubPR)
+                pr.org, pr.project, pr.pr_num = "pytorch", "pytorch", 1
+                pr.get_labels.return_value = []
+                with self.assertRaisesRegex(MergeRuleFailedError, "stale"):
+                    merge(
+                        pr,
+                        mock.MagicMock(spec=GitRepo),
+                        comment_id=1,
+                        dry_run=True,
+                        skip_mandatory_checks=force,
+                    )
+                self.gate.assert_called_with(pr)
+                starting.assert_not_called()
+                pr.merge_into.assert_not_called()
+
+    @mock.patch("trymerge.GitHubPR")
+    @mock.patch("trymerge.gh_add_labels")
+    @mock.patch("trymerge.check_for_sev")
+    @mock.patch("trymerge.get_prs_to_merge", return_value=[])
+    @mock.patch("trymerge.post_starting_merge_comment")
+    @mock.patch("trymerge.ensure_mergeable_labels")
+    @mock.patch("trymerge.find_matching_merge_rule")
+    def test_every_retry_checks_the_refetched_pr_before_its_rule(
+        self, rule: Any, *args: Any
+    ) -> None:
+        pr = mock.MagicMock(spec=GitHubPR)
+        pr.org, pr.project, pr.pr_num = "pytorch", "pytorch", 1
+        pr.get_labels.return_value = []
+        pr.last_commit_sha.return_value = FRESH_HEAD
+        refetched = mock.MagicMock(spec=GitHubPR)
+        refetched.org, refetched.project, refetched.pr_num = "pytorch", "pytorch", 1
+        refetched.last_commit_sha.return_value = FRESH_HEAD
+        args[-1].return_value = refetched
+        self.gate.side_effect = [None, MergeRuleFailedError("stale")]
+        with self.assertRaisesRegex(MergeRuleFailedError, "stale"):
+            merge(pr, mock.MagicMock(spec=GitRepo), comment_id=1, dry_run=True)
+        self.assertEqual(
+            self.gate.call_args_list, [mock.call(pr), mock.call(refetched)]
+        )
+        rule.assert_called_once()
+        refetched.merge_into.assert_not_called()
+
+    @mock.patch("trymerge.find_matching_merge_rule")
+    @mock.patch("trymerge.can_skip_internal_checks", return_value=False)
+    def test_merge_into_checks_the_pr_before_its_rule(
+        self, _skip: Any, rule: Any
+    ) -> None:
+        pr = mock.MagicMock(spec=GitHubPR)
+        with self.assertRaisesRegex(MergeRuleFailedError, "stale"):
+            GitHubPR.merge_into(pr, mock.MagicMock(spec=GitRepo), comment_id=1)
+        self.gate.assert_called_once_with(pr)
+        rule.assert_not_called()
+
+    @mock.patch("trymerge.find_matching_merge_rule")
+    def test_a_lower_stacked_pr_is_checked_and_named(self, rule: Any) -> None:
+        pr = mock.MagicMock(spec=GitHubPR)
+        pr.pr_num = 1001
+        with self.assertRaisesRegex(MergeRuleFailedError, "stacked PR #1001"):
+            check_stacked_pr_merge_rule(
+                pr,
+                mock.MagicMock(spec=GitRepo),
+                skip_mandatory_checks=True,
+                skip_internal_checks=False,
+                ignore_current_checks=None,
+            )
+        self.gate.assert_called_once_with(pr)
+        rule.assert_not_called()
 
 
 if __name__ == "__main__":
