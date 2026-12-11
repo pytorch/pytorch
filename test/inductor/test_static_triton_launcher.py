@@ -6,6 +6,7 @@ import random
 import shutil
 import sys
 import tempfile
+import threading
 import unittest
 import weakref
 from contextlib import nullcontext
@@ -409,6 +410,40 @@ class TestStaticTritonLauncherUnit(TestCase):
         self.assertEqual(
             fast_launcher.call_args.args[2], 0 if uses_static_lds else 135040
         )
+
+    def test_build_fast_launcher_device_agnostic(self):
+        # A compile-on-one-rank kernel has one loaded function per device. The
+        # fast launcher binds the current device's and gets kernel.run for
+        # launches under any other context.
+        autotuner, launcher, kernel = self._make_autotuner_and_static_launcher(
+            "cuda", StaticallyLaunchedCudaKernel
+        )
+        kernel.function = None
+        kernel.device_agnostic = True
+        kernel.functions = {1: 0xBEEF}
+        with (
+            mock.patch.object(kernel, "_current_device", return_value=1),
+            mock.patch.object(torch.version, "hip", None),
+            mock.patch("torch._C._FastCudaLauncher", create=True) as fast_launcher,
+        ):
+            self.assertIsNotNone(autotuner._build_fast_launcher(launcher))
+        self.assertEqual(fast_launcher.call_args.args[0], 0xBEEF)
+        self.assertEqual(fast_launcher.call_args.kwargs, {"fallback": kernel.run})
+
+    def test_build_fast_launcher_device_agnostic_not_loaded(self):
+        autotuner, launcher, kernel = self._make_autotuner_and_static_launcher(
+            "cuda", StaticallyLaunchedCudaKernel
+        )
+        kernel.function = None
+        kernel.device_agnostic = True
+        kernel.functions = {0: 0xBEEF}
+        with (
+            mock.patch.object(kernel, "_current_device", return_value=1),
+            mock.patch.object(torch.version, "hip", None),
+            mock.patch("torch._C._FastCudaLauncher", create=True) as fast_launcher,
+        ):
+            self.assertIsNone(autotuner._build_fast_launcher(launcher))
+        fast_launcher.assert_not_called()
 
     @parametrize("uses_static_lds", [False, True, None])
     def test_make_fast_launcher_static_lds(self, uses_static_lds):
@@ -1702,7 +1737,9 @@ class _FastLauncherMixin(StaticLauncherTestMixin):
 
         return _FastCudaLauncher
 
-    def _make_fast_launcher(self, kernel, arg_tys=None, device: str | None = None):
+    def _make_fast_launcher(
+        self, kernel, arg_tys=None, device: str | None = None, **kwargs
+    ):
         n_scratch = 0
         if getattr(kernel, "has_global_scratch", False):
             n_scratch += 1
@@ -1714,6 +1751,7 @@ class _FastLauncherMixin(StaticLauncherTestMixin):
             0 if getattr(kernel, "uses_static_lds", False) else kernel.shared,
             kernel.arg_tys if arg_tys is None else arg_tys,
             n_scratch,
+            **kwargs,
         )
 
     def _stream(self, device: str | None = None) -> int:
@@ -1944,6 +1982,36 @@ class TestFastLauncher(_FastLauncherMixin, TestCase):
         arg0 = torch.zeros(1, dtype=torch.int32, device=device)
         type(fast).__call__(fast, 1, 1, 1, self._stream(device), arg0, 5)
         self.assertEqual(arg0, torch.tensor([5], dtype=torch.int32, device=device))
+
+    def test_fallback_under_another_context(self, device):
+        # A launcher built with a fallback launches the kernel under the
+        # context it was built in and forwards the call under any other one.
+        # A new thread has no current context until it makes a CUDA call.
+        if torch.device(device).type != "cuda":
+            self.skipTest("_FastCudaLauncher only")
+        launcher = self._store_sum_launcher(device)
+        fallback = mock.Mock(return_value=None)
+        fast = self._make_fast_launcher(launcher, device=device, fallback=fallback)
+        stream = self._stream(device)
+        expected = torch.tensor([5], dtype=torch.int32, device=device)
+
+        arg0 = torch.zeros(1, dtype=torch.int32, device=device)
+        fast(1, 1, 1, stream, arg0, 5)
+        self.assertEqual(arg0, expected)
+        fallback.assert_not_called()
+
+        thread = threading.Thread(target=fast, args=(1, 1, 1, stream, arg0, 7))
+        thread.start()
+        thread.join()
+        fallback.assert_called_once_with(1, 1, 1, stream, arg0, 7)
+        self.assertEqual(arg0, expected)
+
+    def test_fallback_must_be_callable(self, device):
+        if torch.device(device).type != "cuda":
+            self.skipTest("_FastCudaLauncher only")
+        launcher = self._store_sum_launcher(device)
+        with self.assertRaisesRegex(ValueError, "fallback"):
+            self._make_fast_launcher(launcher, device=device, fallback=5)
 
     def test_pointer_arg_kinds(self, device):
         # Pointer arguments other than a plain tensor: a raw address; a
@@ -2324,6 +2392,42 @@ class TestFastCudaLauncherCompileResult(_FastLauncherCompileMixin, TestCase):
         self.assertGreater(alloc_fn.call_count, 0)
         for call in alloc_fn.call_args_list:
             self.assertGreater(call.args[0], 0)
+
+    @skipIfRocm
+    @torch.compiler.config.patch(compile_on_one_rank=True)
+    def test_compile_on_one_rank(self, device):
+        """Kernels compiled without a device index still get the fast launcher."""
+        built = []
+        original = CachingAutotuner._build_fast_launcher
+
+        def tracking_build(autotuner, launcher):
+            built.append(original(autotuner, launcher))
+            return built[-1]
+
+        @torch.compile
+        def foo(x, y):
+            return x + y
+
+        devices = [device]
+        if torch.cuda.device_count() > 1:
+            devices.append("cuda:0" if torch.device(device).index == 1 else "cuda:1")
+
+        with mock.patch.object(
+            CachingAutotuner, "_build_fast_launcher", tracking_build
+        ):
+            # The second device reuses the kernel, whose fast launcher is bound
+            # to the first device's context and has to fall back.
+            for dev in devices:
+                with torch.cuda.device(dev):
+                    for _ in range(3):
+                        x, y = torch.randn(10, device=dev), torch.randn(10, device=dev)
+                        self.assertEqual(foo(x, y), x + y)
+
+        (fast_launcher,) = built
+        self.assertTrue(fast_launcher._static_kernel_owner.device_agnostic)
+        self.assertEqual(
+            len(fast_launcher._static_kernel_owner.functions), len(devices)
+        )
 
 
 instantiate_device_type_tests(
