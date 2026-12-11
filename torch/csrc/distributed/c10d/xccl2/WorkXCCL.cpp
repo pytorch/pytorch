@@ -369,8 +369,9 @@ void WorkXCCL::synchronizeInternal() {
 
   // Synchronous barrier: host-block until prior current-stream work completes.
   // Callers use barrier() to flush async device work, which a stream-ordered
-  // wait alone would not do.
-  if (hostBlocking_) {
+  // wait alone would not do. As in nccl2, skip it while the stream is being
+  // captured into a graph: there is nothing to wait for on the host then.
+  if (hostBlocking_ && !current_stream.is_capturing()) {
     current_stream.synchronize();
   }
 

@@ -234,7 +234,8 @@ class WorkXCCL : public c10d::Work {
     const std::chrono::steady_clock::time_point create_time;
 
     std::atomic<WorkStatus> status_{WorkStatus::NOT_STARTED};
-    // Guards checkStatus(), the only writer of status_.
+    // Guards checkStatus() and setStatusIfPending(), the only writers of
+    // status_.
     std::mutex check_status_mutex;
     mutable std::mutex exception_mutex;
     std::exception_ptr exception_ptr;

@@ -142,9 +142,18 @@ void XCCLCachingAllocatorHook::deregisterComm(ProcessGroupXCCL* comm) {
   if (!registeredComms_.count(comm)) {
     return;
   }
+  // Runs on teardown paths, e.g. after a failed split, where a throw would
+  // replace the error being reported. It would also skip the erase below and
+  // leave this hook holding a pointer to a comm that is going away.
   for (const auto& [addr, mem_info] : registeredMemMap_) {
     if (mem_info.device == comm->getDevice().index()) {
-      comm->deregister_address(addr);
+      try {
+        comm->deregister_address(addr);
+      } catch (const std::exception& e) {
+        TC_LOG(WARNING) << "Failed to deregister segment " << addr
+                        << " from XCCL comm '" << comm->getCommName()
+                        << "': " << e.what();
+      }
     }
   }
   registeredComms_.erase(comm);
