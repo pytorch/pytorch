@@ -2391,6 +2391,11 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
             self.assertEqual(len(risky), 1, verdicts)
             self.assertTrue(risky[0].startswith(root), verdicts)
 
+    def test_receiver_alias_guard_policy(self):
+        guard = "BUILTIN_METHOD_RECEIVER_ALIAS"
+        self.assertIn(guard, guard_facts._SHAPE_BEARING_GUARD_TYPES)
+        self.assertNotIn(guard, guard_facts._INVARIANT_DROPPABLE_GUARD_TYPES)
+
     def test_guard_policy_classification_is_total(self):
         # A guard type in no set is KEPT, so a drop policy can only ever
         # drop what _INVARIANT_DROPPABLE_GUARD_TYPES names. This test is

@@ -327,6 +327,25 @@ class Guard:
         else:
             return self.create_fn
 
+    def with_source(
+        self,
+        source: Source,
+        /,
+        *,
+        create_fn: Callable[[GuardBuilderBase, Guard], None] | None = None,
+    ) -> Guard:
+        """Copy a guard for rebuilding, without derived export metadata or cached hash."""
+        return dataclasses.replace(
+            self,
+            originating_source=source,
+            create_fn=self.create_fn if create_fn is None else create_fn,
+            guard_types=None,
+            code_list=None,
+            obj_weakref=None,
+            guarded_class_weakref=None,
+            _hash=None,
+        )
+
     @property
     def name(self) -> str:
         return self.originating_source.name

@@ -5,7 +5,7 @@ A failure that is exactly a missing top-level global gets advice to define it
 (``_names_a_missing_global``), unless the name is one Dynamo minted into the
 guard scope itself (``_MINTED_GLOBAL_PREFIXES``). A guard tree that raised is
 quoted as what it meant to raise (``_unwrapped_raise``, ``_raise_text``), with
-``_STALE_AFTER_THROW`` as the caveat a no-match report attaches.
+``_STATE_CHANGED_AFTER_RAISE`` as the caveat a no-match report attaches.
 """
 
 import re
@@ -13,15 +13,11 @@ import re
 from .symbolic_convert import UNNAMED_SCOPE_PREFIX as _UNNAMED_SCOPE_PREFIX
 
 
-# What a raise can cost the tree it came out of, as the no-match report's caveat
-# states it. Phrased for one tree or several, since the report's caveat names
-# every tree it rests on. Hedged, because only a throw skips the reset on
-# check_nopybind_template's exits: a tree that returns with an error set (the
-# SystemError _unwrapped_raise reads through) reset on its way out, and neither
-# the last-resort veto nor this clause tells the two apart.
-_STALE_AFTER_THROW = (
-    "a C++ throw out of a tree can leave that tree's relational guard state "
-    "stale, so its next check can reject a call it fits or accept one it does not"
+# Native relational guards reset on every exit, including C++ exceptions.
+# A guard can still run user code that changes the state checked by a retry.
+_STATE_CHANGED_AFTER_RAISE = (
+    "guard checks can execute user code that changes the guarded state, "
+    "so a later rejection need not describe the original call"
 )
 
 
