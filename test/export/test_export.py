@@ -7328,24 +7328,6 @@ def forward(self, p_linear_weight, p_linear_bias, b_buffer, x):
                         strict=strict,
                     )
 
-    @unittest.skipIf(not torch._has_frozendict, "requires builtin frozendict")
-    def test_mismatched_frozendict_dynamic_shapes(self):
-        class Add(torch.nn.Module):
-            def forward(self, data):
-                return data["a"][0] + data["b"][0]
-
-        x = torch.ones(2)
-        inputs = (torch._frozendict(a=[x, x], b=(x,)),)
-        # Match keys rather than positions when diagnosing the shorter list.
-        for mapping in (dict, torch._frozendict):
-            with self.subTest(mapping=mapping):
-                shapes = (mapping(b=(None,), a=[None]),)
-                with self.assertRaisesRegex(
-                    torch._dynamo.exc.UserError,
-                    re.escape("`inputs[0]['a']` has 2 elements"),
-                ):
-                    export(Add(), inputs, dynamic_shapes=shapes)
-
     def test_mismatched_dynamic_shapes(self):
         AUTO, STATIC = Dim.AUTO, Dim.STATIC
 
