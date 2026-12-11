@@ -22,7 +22,7 @@ from typing import (
     TypeAlias,
     TypeVar,
 )
-from typing_extensions import ParamSpec, Self
+from typing_extensions import deprecated, ParamSpec, Self
 
 import numpy
 
@@ -2441,6 +2441,7 @@ def _nccl_reduce_scatter(
 def _rocm_is_backward_pass() -> _bool: ...
 def _cuda_tunableop_enable(val: _bool) -> None: ...
 def _cuda_tunableop_is_enabled() -> _bool: ...
+def _cuda_tunableop_is_managed() -> _bool: ...
 def _cuda_tunableop_tuning_enable(val: _bool) -> None: ...
 def _cuda_tunableop_tuning_is_enabled() -> _bool: ...
 def _cuda_tunableop_wildcard_fallback_enable(val: _bool) -> None: ...
@@ -2794,8 +2795,13 @@ class _XpuDeviceProperties:
     has_subgroup_2d_block_io: _bool
     is_integrated_gpu: _bool
     total_memory: _int
-    gpu_subslice_count: _int
     xe_core_count: _int
+    @property
+    @deprecated(
+        "gpu_subslice_count is deprecated, use xe_core_count instead.",
+        category=None,
+    )
+    def gpu_subslice_count(self) -> _int: ...
     architecture: _int
     type: str
     uuid: Any

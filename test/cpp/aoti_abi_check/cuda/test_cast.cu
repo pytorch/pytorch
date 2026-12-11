@@ -38,7 +38,7 @@ using torch::headeronly::convert_with_rounding;
 using torch::headeronly::Float8_e4m3fn;
 using torch::headeronly::Float8_e8m0fnu;
 using torch::headeronly::Half;
-using torch::headeronly::RoundingMode;
+using torch::headeronly::FloatRoundingMode;
 
 constexpr int kModes = 4;
 // Per input: round_to_odd_float, convert<Half>, then convert_with_rounding to
@@ -70,7 +70,7 @@ __host__ __device__ void round_all(double x, uint32_t* out) {
   const float f = static_cast<float>(x);
   uint32_t* o = out + 2;
   for (int m = 0; m < kModes; ++m) {
-    const auto mode = static_cast<RoundingMode>(m);
+    const auto mode = static_cast<FloatRoundingMode>(m);
     *o++ = bits(convert_with_rounding<Half>(x, mode));
     *o++ = bits(convert_with_rounding<Half>(f, mode));
     *o++ = bits(convert_with_rounding<BFloat16>(x, mode));
