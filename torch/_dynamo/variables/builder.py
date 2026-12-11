@@ -1346,12 +1346,26 @@ class VariableBuilder:
             )
             return self.tx.output.side_effects.track_object_existing(value, result)
         elif istype(value, (dict, collections.defaultdict, collections.OrderedDict)):
-            self.install_guards(GuardBuilder.TYPE_MATCH)
             hook_api = torch.nn.modules.module
-            global_flags = istype(value, (dict, collections.OrderedDict)) and (
+            global_hooks = istype(value, (dict, collections.OrderedDict)) and (
                 value is hook_api._global_forward_hooks_with_kwargs
                 or value is hook_api._global_forward_hooks_always_called
+                or value is hook_api._global_forward_pre_hooks
+                or value is hook_api._global_forward_hooks
+                or value is hook_api._global_backward_pre_hooks
+                or value is hook_api._global_backward_hooks
             )
+            if not (
+                global_hooks
+                and config.skip_nnmodule_hook_guards
+                and isinstance(self.source, AttrSource)
+                and self.source.member.startswith("_global_")
+                and self.source.member.removeprefix("_global") in module_hook_attrs
+                and isinstance(self.source.base, GlobalSource)
+                and self.tx.output.import_sources.get(self.source.base.global_name)
+                == hook_api.__name__
+            ):
+                self.install_guards(GuardBuilder.TYPE_MATCH)
             snapshot, reordered = _dict_items_and_order(value, self.get_source())
             all_const = all(ConstantVariable.is_literal(k) for _, k, _ in snapshot)
 
@@ -1407,7 +1421,7 @@ class VariableBuilder:
 
             result = _build_dict_items(snapshot, build_key_value, reordered=reordered)
 
-            if global_flags:
+            if global_hooks:
                 flags_cls = (
                     NNModuleGlobalHooksOrderedDictVariable
                     if istype(value, collections.OrderedDict)

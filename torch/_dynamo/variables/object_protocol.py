@@ -2709,6 +2709,7 @@ def mro_attr_source(
     name: str,
     *,
     plain_class_attribute: bool = False,
+    raw_metadata: bool = False,
 ) -> "DictGetItemSource | None":
     r"""Source naming the raw descriptor *name* resolves to in ``klass.__mro__``.
 
@@ -2719,6 +2720,8 @@ def mro_attr_source(
 
     Guards absence in every skipped class, including a complete MRO miss.
     Returns None on a complete miss; callers decide whether that is an error.
+    Use raw_metadata for instance lookup that reads type dictionaries directly,
+    even if the metaclass customizes ordinary class attribute access.
     """
     mro = get_type_mro_no_user_code(klass)
     constant_root = is_constant_source(klass_source)
@@ -2749,7 +2752,7 @@ def mro_attr_source(
                 guard_mro_attribute_dispatch(tx, klass, klass_source)
             seen.add(id(klass))
     for idx, (base, namespace) in enumerate(iter_mro_static_dicts(klass)):
-        if not constant_root:
+        if not constant_root and not raw_metadata:
             direct = not idx and base is klass
             attr = None
             if has_custom_metaclass_accessor(base, "__dict__"):
