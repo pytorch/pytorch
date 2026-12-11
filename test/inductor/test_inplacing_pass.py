@@ -1237,6 +1237,57 @@ class TestReinplacingPassCorrectness(InductorTestCase):
         ):
             self.assertEqual(updater.incremental_update(), 0)
 
+    @parametrize(
+        "foreach_op",
+        [
+            subtest(lambda xs: torch._foreach_add(xs, 1), name="add_scalar"),
+            subtest(lambda xs: torch._foreach_mul(xs, 2.0), name="mul_scalar"),
+            subtest(lambda xs: torch._foreach_div(xs, 4.0), name="div_scalar"),
+        ],
+    )
+    @parametrize("sources", [(0, 1), (1, 1), (1, 0), (0, 0)])
+    def test_foreach_copyback_requires_matching_input_position(
+        self, foreach_op, sources
+    ):
+        def f(x, y):
+            results = foreach_op([x, y])
+            x.copy_(results[sources[0]])
+            y.copy_(results[sources[1]])
+
+        inputs = (torch.arange(4.0), torch.full((4,), 10.0))
+        expected = [t.clone() for t in inputs]
+        f(*expected)
+        gm = make_fx(f, tracing_mode="fake")(*inputs)
+        foreach = next(n for n in gm.graph.nodes if n.target in inplaceable_foreach_ops)
+        inplace_target = inplaceable_foreach_ops[foreach.target].inplace_op
+
+        reinplace_inplaceable_ops_core(gm.graph)
+
+        self.assertEqual(foreach.target is inplace_target, sources == (0, 1))
+        gm.graph.lint()
+        gm.recompile()
+        actual = [t.clone() for t in inputs]
+        gm(*actual)
+        self.assertEqual(actual, expected)
+
+    @parametrize("swap", [False, True])
+    def test_foreach_cross_input_copyback_e2e(self, swap):
+        def f(x, y):
+            if swap:
+                a, b = torch._foreach_add([x, y], 1)
+                x.copy_(b)
+                y.copy_(a)
+            else:
+                torch._foreach_add_([x, y], 1)
+                x.copy_(y)
+
+        inputs = (torch.zeros(4, device=device), torch.full((4,), 10.0, device=device))
+        expected = [t.clone() for t in inputs]
+        f(*expected)
+        actual = [t.clone() for t in inputs]
+        torch.compile(f, fullgraph=True)(*actual)
+        self.assertEqual(actual, expected)
+
     @unittest.skipIf(not dist.is_available(), "distributed is not available")
     @inductor_config.patch({"_collective.auto_select": False})
     @parametrize("non_contiguous", [False, True])

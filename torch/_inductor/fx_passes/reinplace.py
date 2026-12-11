@@ -788,7 +788,10 @@ def reinplace_inplaceable_ops_core(
                     is_user_kernel_functional_hop(src.args[0].target)
                     and src.args[0].kwargs["kwargs"][src.args[1]] == node.args[0]
                 )
-                or (src.args[0].target in inplaceable_foreach_ops)
+                or (
+                    src.args[0].target in inplaceable_foreach_ops
+                    and src.args[0].args[0][src.args[1]] is dst
+                )
                 or (src.args[0].target is torch.ops.higher_order.auto_functionalized)
             ):
                 src = src.args[0]
