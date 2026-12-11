@@ -6,18 +6,20 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-// Real CUPTI and CUDA: needs one GPU.
+// Real CUPTI and CUDA: needs one GPU. TEARDOWN_CUPTI=1 for the whole process.
 // The tests use the CuptiActivityApi singleton, because the CUPTI callbacks
 // reach Kineto only through it.
 
 #include <cuda_runtime_api.h>
 #include <gtest/gtest.h>
 #include <signal.h> // NOLINT(modernize-deprecated-headers) kill
-#include <stdlib.h> // NOLINT(modernize-deprecated-headers) unsetenv
+#include <stdlib.h> // NOLINT(modernize-deprecated-headers) setenv
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <chrono>
+#include <future>
 #include <set>
 #include <thread>
 
@@ -29,7 +31,10 @@ using namespace std::chrono_literals;
 
 namespace {
 
+using State = CuptiActivityApi::LifecycleState;
+
 constexpr int kMemsets = 4;
+constexpr auto kTimeout = 10s;
 // Bounds a hang only: the child normally exits in milliseconds.
 constexpr auto kChildTimeout = 60s;
 
@@ -41,8 +46,7 @@ const std::set<ActivityType>& traceKinds() {
 class CuptiTeardownTest : public ::testing::Test {
  protected:
   static void SetUpTestSuite() {
-    // These tests are about the flush alone, not about CUPTI teardown.
-    ASSERT_EQ(unsetenv("TEARDOWN_CUPTI"), 0);
+    ASSERT_EQ(setenv("TEARDOWN_CUPTI", "1", 1), 0);
 
     int devices = 0;
     hasGpu_ = cudaGetDeviceCount(&devices) == cudaSuccess && devices > 0;
@@ -62,9 +66,23 @@ class CuptiTeardownTest : public ::testing::Test {
     return CuptiActivityApi::singleton();
   }
 
-  static void startTrace() {
-    api().setMaxBufferSize(64 * 1024 * 1024);
-    api().enableCuptiActivities(traceKinds());
+  // The start of a trace runs on another thread. This thread makes no CUDA
+  // call meanwhile, so an acquire() that waits for the next CUDA API exit
+  // callback (a deadlock in a single-threaded app) times out.
+  static bool startTraceWithTimeout() {
+    auto started = std::async(std::launch::async, [] {
+      EXPECT_TRUE(api().acquire());
+      api().enableCuptiActivities(traceKinds());
+    });
+
+    if (started.wait_for(kTimeout) == std::future_status::ready) {
+      return true;
+    }
+    // Release the thread before we fail.
+    EXPECT_EQ(cudaFree(nullptr), cudaSuccess);
+    started.wait();
+
+    return false;
   }
 
   static void runMemsets() {
@@ -92,7 +110,22 @@ class CuptiTeardownTest : public ::testing::Test {
   // What the profiler does at the end of a trace.
   static void resetTrace() {
     api().clearActivities();
-    api().teardownContext();
+    api().release();
+  }
+
+  // Runs one trace around kMemsets memset calls and returns how many memset
+  // records it got, or -1 if the start of the trace blocked.
+  static int traceAndCountRecordedMemsets() {
+    api().setMaxBufferSize(64 * 1024 * 1024);
+
+    if (!startTraceWithTimeout()) {
+      ADD_FAILURE() << "the start of the trace blocked";
+      return -1;
+    }
+
+    runMemsets();
+
+    return stopAndCountMemsets();
   }
 
   // Returns the exit status of the child, or -1 if it did not exit in time.
@@ -122,11 +155,125 @@ void* CuptiTeardownTest::devBuf_ = nullptr;
 
 } // namespace
 
+// torch.profiler schedule(wait=0, repeat>=2), two back-to-back sync traces,
+// and a sync prepare that cancels an on-demand trace: the end of trace N arms
+// cuptiFinalize for the next CUDA API exit, and trace N+1 starts before any
+// CUDA call. The first CUDA call of trace N+1 must not finalize CUPTI.
+TEST_F(CuptiTeardownTest, NextTraceCancelsPendingTeardown) {
+  ASSERT_EQ(traceAndCountRecordedMemsets(), kMemsets);
+  resetTrace();
+  ASSERT_EQ(api().lifecycleState(), State::TeardownPending);
+  const auto subscriber = CuptiCallbackApi::singleton().getCuptiSubscriber();
+
+  EXPECT_EQ(traceAndCountRecordedMemsets(), kMemsets)
+      << "CUPTI was finalized inside the trace";
+  // The teardown was cancelled, not run and followed by a resubscribe: the
+  // trace still holds CUPTI, through the subscriber it had before.
+  EXPECT_EQ(api().lifecycleState(), State::InUse);
+  EXPECT_TRUE(CuptiCallbackApi::singleton().initSuccess());
+  EXPECT_EQ(CuptiCallbackApi::singleton().getCuptiSubscriber(), subscriber);
+
+  resetTrace();
+  EXPECT_EQ(api().lifecycleState(), State::TeardownPending);
+}
+
+// With no new trace, the teardown still finalizes CUPTI at the next CUDA API
+// exit, and the next trace resubscribes.
+TEST_F(CuptiTeardownTest, IdleTeardownFinalizesAndNextTraceReinits) {
+  ASSERT_EQ(traceAndCountRecordedMemsets(), kMemsets);
+  resetTrace();
+  ASSERT_EQ(api().lifecycleState(), State::TeardownPending);
+
+  ASSERT_EQ(cudaFree(nullptr), cudaSuccess);
+  EXPECT_EQ(api().lifecycleState(), State::Idle)
+      << "CUPTI was not finalized at the API exit";
+  EXPECT_FALSE(CuptiCallbackApi::singleton().initSuccess());
+
+  EXPECT_EQ(traceAndCountRecordedMemsets(), kMemsets);
+  EXPECT_TRUE(CuptiCallbackApi::singleton().initSuccess());
+  resetTrace();
+}
+
+// toggleCollectionDynamic(true) on another thread runs enableCuptiActivities()
+// with no profiler lock while this thread ends a trace. The toggle must not
+// take CUPTI back for a trace that ended, and an armed teardown must keep its
+// callback domains on, so that the next CUDA API exit finalizes CUPTI.
+TEST_F(CuptiTeardownTest, EnableOnAnotherThreadDuringTeardown) {
+  constexpr int kRounds = 50;
+
+  for (int round = 0; round < kRounds; ++round) {
+    ASSERT_EQ(traceAndCountRecordedMemsets(), kMemsets) << "round " << round;
+
+    std::atomic<bool> go{false};
+    std::thread toggler([&] {
+      while (!go.load()) {
+      }
+
+      api().enableCuptiActivities(traceKinds());
+    });
+
+    go = true;
+    resetTrace();
+    toggler.join();
+
+    api().disableCuptiActivities(traceKinds());
+    api().clearActivities();
+
+    ASSERT_EQ(api().lifecycleState(), State::TeardownPending)
+        << "round " << round << ": the toggle changed the lifecycle state";
+    ASSERT_EQ(cudaFree(nullptr), cudaSuccess);
+    EXPECT_EQ(api().lifecycleState(), State::Idle)
+        << "round " << round << ": teardown armed with its domains off";
+  }
+}
+
+// torch.profiler test_forked_process: the parent ends a trace, so a teardown
+// is armed, and then forks. The child runs a CPU-only trace and makes no CUDA
+// call. The child gets a copy of the Kineto CUPTI state but not the CUPTI
+// threads, so a CUPTI flush or finalize in the child waits forever.
+TEST_F(CuptiTeardownTest, ForkedChildWithPendingTeardownFinishesCpuTrace) {
+  ASSERT_EQ(traceAndCountRecordedMemsets(), kMemsets);
+  resetTrace();
+  ASSERT_EQ(api().lifecycleState(), State::TeardownPending);
+
+  const pid_t child = fork();
+  ASSERT_NE(child, -1);
+
+  if (child == 0) {
+    // Child branch
+    const std::set<ActivityType> cpuOnly{ActivityType::CPU_OP};
+
+    if (!api().acquire()) {
+      _exit(2);
+    }
+    api().enableCuptiActivities(cpuOnly);
+    api().disableCuptiActivities(cpuOnly);
+    api().activityBuffers();
+
+    resetTrace();
+
+    const auto state = api().lifecycleState();
+    _exit(
+        state != State::TeardownPending && state != State::Finalizing ? 0 : 1);
+  } else {
+    // Parent branch
+    EXPECT_EQ(waitForChild(child), 0)
+        << "the child did not finish its CPU-only trace (-1: it hung)";
+
+    // The parent keeps its teardown, and the next trace cancels it.
+    EXPECT_EQ(api().lifecycleState(), State::TeardownPending);
+    EXPECT_EQ(traceAndCountRecordedMemsets(), kMemsets);
+    EXPECT_TRUE(CuptiCallbackApi::singleton().initSuccess());
+    resetTrace();
+  }
+}
+
 // The parent forks during a GPU trace (for example a DataLoader worker), so
 // CUPTI holds Kineto buffers. The child runs a CPU-only trace and a toggle
 // (flushActivities). Each of them flushes CUPTI when buffers are in flight.
 TEST_F(CuptiTeardownTest, ForkedChildDuringGpuTraceFinishesCpuTrace) {
-  startTrace();
+  api().setMaxBufferSize(64 * 1024 * 1024);
+  ASSERT_TRUE(startTraceWithTimeout());
   runMemsets();
 
   const pid_t child = fork();
@@ -136,6 +283,9 @@ TEST_F(CuptiTeardownTest, ForkedChildDuringGpuTraceFinishesCpuTrace) {
     // Child branch
     const std::set<ActivityType> cpuOnly{ActivityType::CPU_OP};
 
+    if (!api().acquire()) {
+      _exit(2);
+    }
     api().enableCuptiActivities(cpuOnly);
     api().flushActivities();
     api().disableCuptiActivities(cpuOnly);
