@@ -589,13 +589,13 @@ def _preserve_bf16x9_matmul(arg_index, arg_name):
     return decorator
 
 
-@register_decomposition([aten.bmm])
+# Only .default: these rewrites return the input dtype. tuned_bmm lowers aten.bmm.dtype.
+@register_decomposition([aten.bmm.default])
 @_preserve_bf16x9_matmul(0, "self")
 @pw_cast_for_opmath
 def bmm(
     self: torch.Tensor,
     batch2: torch.Tensor,
-    out_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
     # Outer-product specialization: [B, M, 1] x [B, 1, N] -> [B, M, N].
     # This avoids introducing a reduction and maps directly to broadcasted mul.
@@ -687,13 +687,13 @@ def addmm(
     return NotImplemented
 
 
-@register_decomposition([aten.mm])
+# Only .default: these rewrites return the input dtype. tuned_mm lowers aten.mm.dtype.
+@register_decomposition([aten.mm.default])
 @_preserve_bf16x9_matmul(0, "self")
 @pw_cast_for_opmath
 def mm(
     self: torch.Tensor,
     input2: torch.Tensor,
-    out_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
     # Our matrix vector multiplies only achieve peak bandwidth with coordinate descent tuning.
     # todo: Look into why and fix it (hopefully)

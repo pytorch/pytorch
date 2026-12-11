@@ -270,6 +270,10 @@ def tuned_bmm(mat1, mat2, out_dtype=None, *, layout=None):
     if all(x.get_device().type == "cpu" for x in [mat1, mat2]):
         # decompose to small ops when memory bound
         if mat1.get_size()[1] == 1 or mat2.get_size()[2] == 1:
+            if out_dtype is not None:
+                # Multiply in out_dtype: bf16 products are exact in fp32, rounded in bf16.
+                mat1 = L.to_dtype(mat1, out_dtype)
+                mat2 = L.to_dtype(mat2, out_dtype)
             mat1 = L.unsqueeze(mat1, -1)
             mat2 = L.unsqueeze(mat2, 1)
             # L.sum_ promotes integers to int64 (mirroring torch.sum), but
@@ -362,8 +366,8 @@ def tuned_bmm(mat1, mat2, out_dtype=None, *, layout=None):
     aten_handler: ExternKernelChoice = aten_bmm
     aten_extra_kwargs = {}
     if out_dtype:
-        if mat1.get_device().type not in ("cuda", "xpu"):
-            raise AssertionError("out_dtype is only supported for CUDA or XPU")
+        if mat1.get_device().type not in ("cpu", "cuda", "xpu"):
+            raise AssertionError("out_dtype is only supported for CPU, CUDA or XPU")
         aten_handler = aten_bmm_dtype
         aten_extra_kwargs = {"out_dtype": out_dtype}
 
@@ -404,11 +408,16 @@ def tuned_bmm(mat1, mat2, out_dtype=None, *, layout=None):
         )
     )
 
+    # TODO: enable the templates below for out_dtype once each has out_dtype coverage;
+    # tuned_mm skips them the same way.
+
     # The shared-A specialisation carries an extra BLOCK_Q dimension that the
     # shared mm config heuristics do not know about, so its choices are added
     # directly here. They autotune against aten and the stock template as usual.
-    if use_triton_template(layout, check_max_autotune=False) and _use_bmm_shared_a(
-        mat1, mat2, layout
+    if (
+        out_dtype is None
+        and use_triton_template(layout, check_max_autotune=False)
+        and _use_bmm_shared_a(mat1, mat2, layout)
     ):
         log.info(
             "bmm_shared_a: offering specialised choices for bmm batch=%s m=%s n=%s k=%s",
@@ -427,7 +436,8 @@ def tuned_bmm(mat1, mat2, out_dtype=None, *, layout=None):
     _, is_nonzero = _is_static_problem(layout)
     batch_stride_largest_or_zero = is_batch_stride_largest_or_zero(mat1, mat2, layout)
     if (
-        batch_stride_largest_or_zero
+        out_dtype is None
+        and batch_stride_largest_or_zero
         and is_nonzero
         and use_cutlass_template(layout, m, n, k)
         and _use_cutlass_for_op(name)
@@ -438,7 +448,7 @@ def tuned_bmm(mat1, mat2, out_dtype=None, *, layout=None):
             choices, layout, kernel_inputs.nodes()
         )  # type: ignore[arg-type]
 
-    if use_cpp_bmm_template(layout, mat1, mat2):
+    if out_dtype is None and use_cpp_bmm_template(layout, mat1, mat2):
         from ..codegen.cpp_bmm_template import CppBmmTemplate
 
         CppBmmTemplate.add_choices(
@@ -447,10 +457,14 @@ def tuned_bmm(mat1, mat2, out_dtype=None, *, layout=None):
             kernel_inputs.nodes(),
         )
 
-    if use_ck_gemm_template(layout, m, n, k):
+    if out_dtype is None and use_ck_gemm_template(layout, m, n, k):
         CKGemmTemplate.add_ck_gemm_choices(choices, layout, kernel_inputs.nodes())
 
-    if is_nonzero and use_nv_universal_gemm_template(layout, m, n, k, mat1, mat2):
+    if (
+        out_dtype is None
+        and is_nonzero
+        and use_nv_universal_gemm_template(layout, m, n, k, mat1, mat2)
+    ):
         from ..codegen.nv_universal_gemm import add_nv_universal_gemm_choices
 
         add_nv_universal_gemm_choices(choices, layout, kernel_inputs)

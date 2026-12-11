@@ -7395,6 +7395,276 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
         with self.assertRaisesRegex(RuntimeError, "expected .* and .* to have the same dtype, but got:"):
             torch.mm(a, b)
 
+    # Input shapes of the out_dtype overloads: (bias,) mat1, mat2. The bias broadcasts.
+    _OUT_DTYPE_SHAPES = {
+        "mm": [(5, 7), (7, 3)],
+        "addmm": [(3,), (5, 7), (7, 3)],
+        "bmm": [(2, 5, 7), (2, 7, 3)],
+        "baddbmm": [(3,), (2, 5, 7), (2, 7, 3)],
+    }
+
+    @staticmethod
+    def _call_matmul(name, *args, **kwargs):
+        """Call `torch.<name>`, with beta=0.3 and alpha=1.7 for addmm and baddbmm.
+
+        Neither is a power of two, so a scale applied before upcasting to out_dtype shows up as rounding error.
+
+        Example:
+            _call_matmul("addmm", bias, mat1, mat2, out_dtype=torch.float32)
+            # -> torch.addmm(bias, mat1, mat2, out_dtype=torch.float32, beta=0.3, alpha=1.7)
+        """
+        if name in ("addmm", "baddbmm"):
+            kwargs = {"beta": 0.3, "alpha": 1.7, **kwargs}
+        return getattr(torch, name)(*args, **kwargs)
+
+    @onlyNativeDeviceTypes
+    @parametrize("name", list(_OUT_DTYPE_SHAPES))
+    @dtypes(torch.bfloat16, torch.half, torch.float32, torch.complex64)
+    def test_out_dtype_matmul_forward(self, device, dtype, name):
+        if dtype == torch.bfloat16 and self.device_type == "cuda" and not PLATFORM_SUPPORTS_BF16:
+            self.skipTest("bf16 GEMMs need bfloat16 support")
+
+        # fp16/bf16 inputs can write fp32; other dtypes only allow out_dtype == dtype.
+        out_dtype = torch.float32 if dtype in (torch.bfloat16, torch.half) else dtype
+        shapes = self._OUT_DTYPE_SHAPES[name]
+        inputs = [make_tensor(shape, dtype=dtype, device=device, low=-2, high=2) for shape in shapes]
+        # A transposed mat2 covers a non-contiguous operand.
+        inputs[-1] = inputs[-1].mT.contiguous().mT
+        result = self._call_matmul(name, *inputs, out_dtype=out_dtype)
+
+        # Upcasting fp16/bf16 is exact, so the reference is the regular op in out_dtype.
+        expected = self._call_matmul(name, *[t.to(out_dtype) for t in inputs])
+        self.assertEqual(result, expected)
+
+        out = torch.full_like(result, float("nan"))
+        self._call_matmul(name, *inputs, out_dtype=out_dtype, out=out)
+        self.assertEqual(out, result)
+
+        # Strided mat1 and transposed out= exercise layout handling and CPU upcasting.
+        strided_inputs = list(inputs)
+        strided_mat1 = torch.empty((*inputs[-2].shape[:-1], inputs[-2].shape[-1] * 2), dtype=dtype, device=device)
+        strided_mat1[..., ::2] = inputs[-2]
+        strided_inputs[-2] = strided_mat1[..., ::2]
+        transposed_out = torch.empty(result.mT.shape, dtype=out_dtype, device=device).mT
+        self._call_matmul(name, *strided_inputs, out_dtype=out_dtype, out=transposed_out)
+        self.assertEqual(transposed_out, expected)
+
+        # Forward AD: the tangent has out_dtype, like the result. The second case makes only mat2 dual,
+        # so the other inputs have zero tangents.
+        tangents = [make_tensor(t.shape, dtype=dtype, device=device, low=-2, high=2) for t in inputs]
+        for used_tangents in (tangents, [None] * (len(inputs) - 1) + tangents[-1:]):
+            with fwAD.dual_level():
+                duals = [
+                    primal if tangent is None else fwAD.make_dual(primal, tangent)
+                    for primal, tangent in zip(inputs, used_tangents)
+                ]
+                tangent = fwAD.unpack_dual(self._call_matmul(name, *duals, out_dtype=out_dtype)).tangent
+            _, expected_tangent = torch.func.jvp(
+                partial(self._call_matmul, name),
+                tuple(t.to(out_dtype) for t in inputs),
+                tuple(
+                    (torch.zeros_like(primal) if tangent is None else tangent).to(out_dtype)
+                    for primal, tangent in zip(inputs, used_tangents)
+                ),
+            )
+            self.assertEqual(tangent, expected_tangent)
+
+        if name in ("addmm", "baddbmm"):
+            # A bias in out_dtype is accepted too, and beta=0 ignores it, NaN included.
+            bias, *mats = inputs
+            result = self._call_matmul(name, bias.to(out_dtype), *mats, out_dtype=out_dtype)
+            self.assertEqual(result, expected)
+
+            nan_bias = torch.full_like(bias, float("nan"))
+            result = self._call_matmul(name, nan_bias, *mats, out_dtype=out_dtype, beta=0)
+            self.assertEqual(result, self._call_matmul(name, *[t.to(out_dtype) for t in inputs], beta=0))
+
+            # out= may be the bias itself. On CPU the bias may also broadcast (a row, a column or a strided
+            # row), or be a broadcast view of out=: out= then grows to the result's shape. CUDA's
+            # baddbmm.dtype_out needs a full-size out=.
+            make_bias = partial(make_tensor, dtype=out_dtype, device=device, low=-2, high=2)
+            full = make_bias(result.shape)
+            # (bias, out=) pairs.
+            bias_and_outs = [(full, full)]
+            if self.device_type == "cpu":
+                column_shape = (*result.shape[:-1], 1)
+                row, column = make_bias(bias.shape), make_bias(column_shape)
+                strided_row = make_bias(2 * result.shape[-1])[::2]
+                column_out = make_bias(column_shape)
+                bias_and_outs += [
+                    (row, row),
+                    (column, column),
+                    (strided_row, strided_row),
+                    (column_out.expand(result.shape), column_out),
+                ]
+            for bias_in, bias_out in bias_and_outs:
+                expected_bias_out = self._call_matmul(name, bias_in, *[t.to(out_dtype) for t in mats])
+                with warnings.catch_warnings():
+                    # Resizing a non-empty out= warns.
+                    warnings.filterwarnings(
+                        "ignore",
+                        message="An output with one or more elements was resized",
+                    )
+                    self._call_matmul(name, bias_in, *mats, out_dtype=out_dtype, out=bias_out)
+                self.assertEqual(bias_out, expected_bias_out)
+
+    @onlyNativeDeviceTypes
+    def test_baddbmm_out_dtype_bias_aliases_out(self, device):
+        # The bias is a view of out= that copying it into out= would overwrite while reading it.
+        batch1 = make_tensor((2, 4, 3), dtype=torch.half, device=device, low=-2, high=2)
+        batch2 = make_tensor((2, 3, 4), dtype=torch.half, device=device, low=-2, high=2)
+        for make_bias in (lambda out: out.transpose(1, 2), lambda out: out[0].t()):
+            out = make_tensor((2, 4, 4), dtype=torch.float32, device=device, low=-2, high=2)
+            bias = make_bias(out)
+            expected = self._call_matmul("baddbmm", bias.clone(), batch1.float(), batch2.float())
+            self._call_matmul("baddbmm", bias, batch1, batch2, out_dtype=torch.float32, out=out)
+            self.assertEqual(out, expected)
+
+    @onlyNativeDeviceTypes
+    @parametrize("name", list(_OUT_DTYPE_SHAPES))
+    def test_out_dtype_matmul_errors(self, device, name):
+        fp32_inputs = [make_tensor(shape, dtype=torch.float32, device=device) for shape in self._OUT_DTYPE_SHAPES[name]]
+        msg = "out_dtype must be the same as input dtype or fp32 for fp16/bf16 inputs"
+        with self.assertRaisesRegex(RuntimeError, msg):
+            self._call_matmul(name, *fp32_inputs, out_dtype=torch.bfloat16)
+
+        half_inputs = [t.half() for t in fp32_inputs]
+        out = torch.empty_like(self._call_matmul(name, *half_inputs))
+        msg = "out_dtype must be the same as the dtype of the provided out tensor"
+        with self.assertRaisesRegex(RuntimeError, msg):
+            self._call_matmul(name, *half_inputs, out_dtype=torch.float32, out=out)
+
+        if name in ("addmm", "baddbmm"):
+            _, *half_mats = half_inputs
+            double_bias = fp32_inputs[0].double()
+            with self.assertRaisesRegex(RuntimeError, "self dtype must match either out_dtype or"):
+                self._call_matmul(name, double_bias, *half_mats, out_dtype=torch.float32)
+
+        if name == "baddbmm":
+            # A bias that does not broadcast raises, also with beta=0, which does not read it.
+            _, *half_batches = half_inputs
+            bad_bias = make_tensor((4,), dtype=torch.float32, device=device)
+            with self.assertRaisesRegex(RuntimeError, "must match the existing size"):
+                self._call_matmul(name, bad_bias, *half_batches, out_dtype=torch.float32, beta=0)
+
+    @onlyNativeDeviceTypes
+    @parametrize("name", list(_OUT_DTYPE_SHAPES))
+    @dtypes(torch.float64, torch.complex128)
+    def test_out_dtype_matmul_gradcheck(self, device, dtype, name):
+        inputs = [
+            make_tensor(shape, dtype=dtype, device=device, requires_grad=True) for shape in self._OUT_DTYPE_SHAPES[name]
+        ]
+
+        def fn(*args):
+            return self._call_matmul(name, *args, out_dtype=dtype)
+
+        self.assertTrue(torch.autograd.gradcheck(fn, inputs, check_forward_ad=True))
+        self.assertTrue(torch.autograd.gradgradcheck(fn, inputs, check_fwd_over_rev=True))
+
+    @onlyNativeDeviceTypes
+    @parametrize("name", list(_OUT_DTYPE_SHAPES))
+    @dtypes(torch.bfloat16, torch.half)
+    def test_out_dtype_matmul_double_backward(self, device, dtype, name):
+        if dtype == torch.bfloat16 and self.device_type == "cuda" and not PLATFORM_SUPPORTS_BF16:
+            self.skipTest("bf16 GEMMs need bfloat16 support")
+
+        # First and second derivatives (create_graph=True) match the regular op on fp32 copies of the inputs.
+        inputs = [
+            make_tensor(shape, dtype=dtype, device=device, low=-2, high=2, requires_grad=True)
+            for shape in self._OUT_DTYPE_SHAPES[name]
+        ]
+        fp32_inputs = [t.detach().float().requires_grad_() for t in inputs]
+        result = self._call_matmul(name, *inputs, out_dtype=torch.float32)
+        grad_out = make_tensor(result.shape, dtype=torch.float32, device=device, low=-2, high=2)
+        # The loss is linear in the first gradients, so rounding them to dtype doesn't change the second ones.
+        # Its weights are dtype values, so the backward through that rounding is exact too.
+        loss_weights = [make_tensor(t.shape, dtype=dtype, device=device, low=-2, high=2).float() for t in inputs]
+
+        def first_and_second_grads(args, out):
+            first = torch.autograd.grad(out, args, grad_out, create_graph=True)
+            loss = sum((grad * weight).sum() for grad, weight in zip(first, loss_weights))
+            second = torch.autograd.grad(loss, args, materialize_grads=True)
+            return first, second
+
+        first, second = first_and_second_grads(inputs, result)
+        expected_first, expected_second = first_and_second_grads(fp32_inputs, self._call_matmul(name, *fp32_inputs))
+        self.assertEqual(first, [grad.to(dtype) for grad in expected_first])
+        self.assertEqual(second, [grad.to(dtype) for grad in expected_second])
+
+    @onlyNativeDeviceTypes
+    @skipIfTorchDynamo("grad_dtype not supported in compile")
+    @parametrize("name", list(_OUT_DTYPE_SHAPES))
+    @dtypes(torch.bfloat16, torch.half)
+    def test_out_dtype_matmul_backward_precision(self, device, dtype, name):
+        if dtype == torch.bfloat16 and self.device_type == "cuda" and not PLATFORM_SUPPORTS_BF16:
+            self.skipTest("bf16 GEMMs need bfloat16 support")
+
+        # Backward runs in out_dtype (fp32). The activations share a large mean and the grad sums to
+        # zero over tokens, so the weight gradient cancels: rounding the grad to bf16 first would give
+        # ~6e-2 relative error.
+        tokens, hidden, outputs = 256, 16, 8
+        batch = (2,) if name in ("bmm", "baddbmm") else ()
+        x = make_tensor(*batch, tokens, hidden, dtype=dtype, device=device, low=19, high=21, requires_grad=True)
+        weight = make_tensor(*batch, hidden, outputs, dtype=dtype, device=device, low=-2, high=2, requires_grad=True)
+        # Keep the weight gradient in fp32; x.grad uses the default, x's dtype.
+        weight.grad_dtype = torch.float32
+        has_bias = name in ("addmm", "baddbmm")
+        inputs = (x, weight)
+        if has_bias:
+            # A full-size bias: its gradient is beta * grad_out, kept in fp32 like the weight's.
+            bias = make_tensor(*batch, tokens, outputs, dtype=dtype, device=device, low=-2, high=2, requires_grad=True)
+            bias.grad_dtype = torch.float32
+            inputs = (bias, x, weight)
+
+        grad_out = make_tensor(*batch, tokens, outputs, dtype=torch.float64, device=device, low=-2, high=2)
+        grad_out = (grad_out - grad_out.mean(-2, keepdim=True)).float()
+        self._call_matmul(name, *inputs, out_dtype=torch.float32).backward(grad_out)
+
+        alpha = 1.7 if has_bias else 1
+        expected_weight_grad = alpha * x.double().mT @ grad_out.double()
+        self.assertEqual(weight.grad.dtype, torch.float32)
+        relative_error = (weight.grad.double() - expected_weight_grad).norm() / expected_weight_grad.norm()
+        self.assertLess(relative_error.item(), 1e-4)
+
+        expected_x_grad = alpha * grad_out.double() @ weight.double().mT
+        self.assertEqual(x.grad, expected_x_grad.to(dtype))
+
+        if has_bias:
+            self.assertEqual(bias.grad, 0.3 * grad_out)
+
+    @onlyNativeDeviceTypes
+    @unittest.skipIf(not torch._dynamo.is_dynamo_supported(), "requires dynamo")
+    @skipIfTorchDynamo("calls torch.compile")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "bf16 GEMMs need bfloat16 support")
+    # TODO: add baddbmm once Inductor lowers aten.baddbmm.dtype (pytorch/pytorch#202009).
+    @parametrize("name", ["mm", "addmm", "bmm"])
+    def test_out_dtype_matmul_compile(self, device, name):
+        from torch.testing._internal.inductor_utils import HAS_CPU, HAS_TRITON
+
+        if self.device_type == "cuda" and not HAS_TRITON:
+            self.skipTest("Inductor CUDA requires Triton")
+        if self.device_type == "cpu" and not HAS_CPU:
+            self.skipTest("Inductor CPU requires a working C++ compiler")
+
+        # K = 1 and the 1 x K x 1 shapes hit Inductor's mm/bmm pointwise rewrites.
+        for m, k, n in [(4, 1, 3), (1, 8, 1), (5, 7, 3)]:
+            shapes = {"mm": [(m, k), (k, n)], "addmm": [(n,), (m, k), (k, n)], "bmm": [(2, m, k), (2, k, n)]}[name]
+            with self.subTest(shapes=shapes):
+                torch._dynamo.reset()
+                inputs = [
+                    make_tensor(shape, dtype=torch.bfloat16, device=device, requires_grad=True) for shape in shapes
+                ]
+
+                def fn(*args):
+                    return self._call_matmul(name, *args, out_dtype=torch.float32)
+
+                expected = fn(*inputs)
+                expected_grads = torch.autograd.grad(expected.sum(), inputs)
+                result = torch.compile(fn, backend="inductor", fullgraph=True)(*inputs)
+                grads = torch.autograd.grad(result.sum(), inputs)
+                self.assertEqual(result, expected)
+                self.assertEqual(grads, expected_grads)
+
     @onlyNativeDeviceTypes
     @dtypes(torch.float32, torch.float64)
     def test_strided_mm_bmm(self, device, dtype):

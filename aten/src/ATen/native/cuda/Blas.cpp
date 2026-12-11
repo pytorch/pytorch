@@ -1211,6 +1211,7 @@ Tensor _bmm_dtype_cuda(const Tensor& batch1, const Tensor& batch2, const at::Sca
 
 Tensor& _bmm_out_dtype_cuda(const Tensor& batch1, const Tensor& batch2, const at::ScalarType out_dtype, Tensor &out) {
   baddbmm_bmm_out_dtype_checks(batch1, batch2, 0.0, 1.0, out_dtype);
+  TORCH_CHECK(out_dtype == out.scalar_type(), "out_dtype must be the same as the dtype of the provided out tensor");
   Scalar beta(0.0);
   Scalar alpha(1.0);
   {
@@ -1221,16 +1222,29 @@ Tensor& _bmm_out_dtype_cuda(const Tensor& batch1, const Tensor& batch2, const at
 }
 
 Tensor _baddbmm_dtype_cuda(const Tensor& self, const Tensor& batch1, const Tensor& batch2, const at::ScalarType out_dtype, const Scalar& beta, const Scalar& alpha) {
-  TORCH_CHECK(self.scalar_type() == out_dtype || self.scalar_type() == batch1.dtype(),
-  "self dtype must match either out_dtype or batch1 dtype");
   Tensor out = at::empty({batch1.size(0), batch1.size(1), batch2.size(2)}, batch1.options().dtype(out_dtype));
   return _baddbmm_out_dtype_cuda(self, batch1, batch2, out_dtype, beta, alpha, out);
 }
 
 Tensor& _baddbmm_out_dtype_cuda(const Tensor& self, const Tensor& batch1, const Tensor& batch2, const at::ScalarType out_dtype, const Scalar& beta, const Scalar& alpha, Tensor &out) {
   baddbmm_bmm_out_dtype_checks(batch1, batch2, beta, alpha, out_dtype, out);
-  // We need to copy the tensor
-  out.copy_(self);
+  TORCH_CHECK(out_dtype == out.scalar_type(), "out_dtype must be the same as the dtype of the provided out tensor");
+  TORCH_CHECK(
+      self.scalar_type() == out_dtype || self.scalar_type() == batch1.dtype(),
+      "self dtype must match either out_dtype or batch1 dtype");
+
+  // Check self's shape for every beta. With beta == 0 the gemm ignores out's values, so self (even NaN) is not copied.
+  auto expanded_self = expand_size(self, out.sizes(), "baddbmm");
+  if (beta.toComplexDouble() != 0.0 && !out.is_same(self)) {
+    // Clone a self that shares out's memory (e.g. out[0].t()): the copy
+    // would overwrite it while reading it.
+    if (out.is_alias_of(self)) {
+      expanded_self =
+          c10::MaybeOwned<Tensor>::owned(self.clone().expand(out.sizes()));
+    }
+    out.copy_(*expanded_self);
+  }
+
   {
     baddbmm_out_cuda_impl(out, out, batch1, batch2, beta, alpha);
   }

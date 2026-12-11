@@ -1061,12 +1061,14 @@
 - func: baddbmm.dtype(Tensor self, Tensor batch1, Tensor batch2, ScalarType out_dtype, *, Scalar beta=1, Scalar alpha=1) -> Tensor
   variants: function
   dispatch:
+    CPU: _baddbmm_dtype_cpu
     CUDA: _baddbmm_dtype_cuda
     XPU: _baddbmm_dtype_xpu
 
 - func: baddbmm.dtype_out(Tensor self, Tensor batch1, Tensor batch2, ScalarType out_dtype, *, Scalar beta=1, Scalar alpha=1, Tensor(a!) out) -> Tensor(a!)
   variants: function
   dispatch:
+    CPU: _baddbmm_out_dtype_cpu
     CUDA: _baddbmm_out_dtype_cuda
     XPU: _baddbmm_out_dtype_xpu
 
@@ -1379,12 +1381,14 @@
 - func: bmm.dtype(Tensor self, Tensor mat2, ScalarType out_dtype) -> Tensor
   variants: function
   dispatch:
+    CPU: _bmm_dtype_cpu
     CUDA: _bmm_dtype_cuda
     XPU: _bmm_dtype_xpu
 
 - func: bmm.dtype_out(Tensor self, Tensor mat2, ScalarType out_dtype, *, Tensor(a!) out) -> Tensor(a!)
   variants: function
   dispatch:
+    CPU: _bmm_out_dtype_cpu
     CUDA: _bmm_out_dtype_cuda
     XPU: _bmm_out_dtype_xpu
 
@@ -4161,11 +4165,13 @@
 
 - func: mm.dtype(Tensor self, Tensor mat2, ScalarType out_dtype) -> Tensor
   dispatch:
+    CPU: _mm_dtype_cpu
     CUDA: _mm_dtype_cuda
     XPU: _mm_dtype_xpu
 
 - func: mm.dtype_out(Tensor self, Tensor mat2, ScalarType out_dtype, *, Tensor(a!) out) -> Tensor(a!)
   dispatch:
+    CPU: _mm_dtype_out_cpu
     CUDA: _mm_dtype_out_cuda
     XPU: _mm_dtype_out_xpu
 
@@ -7101,11 +7107,13 @@
 
 - func: addmm.dtype(Tensor self, Tensor mat1, Tensor mat2, ScalarType out_dtype, *, Scalar beta=1, Scalar alpha=1) -> Tensor
   dispatch:
+    CPU: _addmm_dtype_cpu
     CUDA: _addmm_dtype_cuda
     XPU: _addmm_dtype_xpu
 
 - func: addmm.dtype_out(Tensor self, Tensor mat1, Tensor mat2, ScalarType out_dtype, *, Scalar beta=1, Scalar alpha=1, Tensor(a!) out) -> Tensor(a!)
   dispatch:
+    CPU: _addmm_dtype_out_cpu
     CUDA: _addmm_dtype_out_cuda
     XPU: _addmm_dtype_out_xpu
 
