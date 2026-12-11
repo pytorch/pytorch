@@ -15,6 +15,7 @@ from torch._inductor.codegen.simd_kernel_features import SIMDKernelFeatures
 from torch._inductor.codegen.triton import texpr
 from torch._inductor.codegen.wrapper import pexpr
 from torch._inductor.dependencies import MemoryDep
+from torch._inductor.ir import FixedLayout
 from torch._inductor.runtime.benchmarking import benchmarker
 from torch._inductor.sizevars import (
     join_dimensions,
@@ -67,6 +68,23 @@ REDUCTION_DEPENDENT_LOAD = r"tl\.load\([^\n]*r0_"
 
 @instantiate_parametrized_tests
 class TestIndexingSimplification(InductorTestCase):
+    @parametrize("lower", [0, 64])
+    def test_fixed_layout_symbolic_stride(self, lower):
+        sizevars = SizeVarAllocator()
+        shape_env = sizevars.shape_env
+        width = shape_env.create_unbacked_symint().node.expr
+        shape_env.constrain_symbol_range(width, lower, 128)
+        stride = Max(1, width)
+        i, j = sympy.symbols("i j", integer=True, nonnegative=True)
+
+        with V.set_graph_handler(SimpleNamespace(sizevars=sizevars)):
+            layout = FixedLayout(
+                torch.device("cpu"), torch.float32, (4, width), (stride, sympy.S.One)
+            )
+            expected = width if lower == 64 else stride
+            self.assertEqual(layout.stride, (expected, sympy.S.One))
+            self.assertEqual(layout.make_indexer()([i, j]), i * expected + j)
+
     def test_simplify_index_in_vec_range(self):
         i = sympy.Symbol("i", integer=True, nonnegative=True)
 
