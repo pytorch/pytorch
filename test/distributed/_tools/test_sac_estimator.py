@@ -72,12 +72,24 @@ class TestSACEstimatorTradeoffStats(TestCase):
 
     def test_display_modulewise_sac_stats_with_zero_totals(self):
         """Formatting the trade-off percentages must not divide by zero."""
-        estimator = self._estimator_with_zero_totals([0.0], [32])
-        estimator.pwlf_sac_tradeoff_curve()
-        with redirect_stdout(io.StringIO()) as out:
-            estimator.display_modulewise_sac_stats()
-        self.assertIn("Module: Foo", out.getvalue())
-        self.assertIn("0.0000", out.getvalue())
+        cases = (
+            ([0.0], [32], r"1\.0000\s+32\s+0\.0000\s+0\.0"),
+            ([1.0], [0], r"0\.0000\s+0\s+1\.0000\s+1\.0"),
+        )
+        for runtimes, memory, row_pattern in cases:
+            with self.subTest(runtimes=runtimes, memory=memory):
+                estimator = self._estimator_with_zero_totals(runtimes, memory)
+                estimator.pwlf_sac_tradeoff_curve()
+                with redirect_stdout(io.StringIO()) as out:
+                    estimator.display_modulewise_sac_stats()
+                text = out.getvalue()
+                self.assertIn("Module: Foo", text)
+                tradeoff = text.split("AC Trade-off for Module: Foo", 1)[1]
+                rows = [
+                    line for line in tradeoff.splitlines() if line.startswith("{0}")
+                ]
+                self.assertEqual(len(rows), 1)
+                self.assertRegex(rows[0], row_pattern)
 
 
 class TestSACEstimator(TestCase):

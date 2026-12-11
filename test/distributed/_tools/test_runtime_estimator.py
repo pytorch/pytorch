@@ -6,7 +6,7 @@ from unittest import mock
 
 import torch
 from torch import nn, optim
-from torch._subclasses.fake_tensor import FakeTensorMode
+from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
 from torch.distributed._tools.runtime_estimator import RuntimeEstimator
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
@@ -199,6 +199,10 @@ class TestRuntimeEstimator(TestCase):
         # self.assertAlmostEqual(roofline_accuracy, 1.0, delta=0.4)
 
 
+class _NotMeasurable(NotImplementedError):
+    """Unmeasurable path marker, so a stray NotImplementedError cannot match."""
+
+
 class TestRuntimeEstimatorDeviceSelection(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
@@ -246,6 +250,7 @@ class TestRuntimeEstimatorDeviceSelection(TestCase):
 
     def _assert_no_accelerator_events(self, tensor):
         device_module = mock.Mock()
+        not_measurable = _NotMeasurable("cpu/meta-only operands are not measurable")
         with (
             mock.patch.object(
                 RuntimeEstimator, "fake_mode", FakeTensorMode(), create=True
@@ -257,11 +262,39 @@ class TestRuntimeEstimatorDeviceSelection(TestCase):
             ),
             mock.patch("torch.get_device_module", return_value=device_module),
         ):
-            with self.assertRaises(NotImplementedError):
+            with self.assertRaisesRegex(_NotMeasurable, "cpu/meta-only"):
                 RuntimeEstimator._maybe_run_and_benchmark_fallback_kernel(
-                    torch.ops.aten.neg.default, (tensor,), {}, NotImplementedError
+                    torch.ops.aten.neg.default,
+                    (tensor,),
+                    {},
+                    not_measurable,
                 )
         device_module.Event.assert_not_called()
+
+    def test_elapsed_time_failure_records_zero_runtime(self):
+        event = mock.Mock()
+        event.elapsed_time.side_effect = RuntimeError("events not completed")
+        device_module = mock.Mock()
+        device_module.Event.return_value = event
+        with FakeTensorMode() as fake_mode:
+            fake = torch.randn(4)
+            with (
+                mock.patch.object(
+                    RuntimeEstimator, "fake_mode", fake_mode, create=True
+                ),
+                mock.patch.object(
+                    RuntimeEstimator,
+                    "_select_measured_device",
+                    return_value=(torch.device("cuda:0"), True),
+                ),
+                mock.patch("torch.get_device_module", return_value=device_module),
+            ):
+                res, mean_op_time = RuntimeEstimator._benchmark_estimate(
+                    torch.ops.aten.neg.default, (fake,), {}
+                )
+        self.assertEqual(mean_op_time, 0.0)
+        self.assertIsInstance(res, FakeTensor)
+        event.elapsed_time.assert_called_once()
 
 
 instantiate_device_type_tests(
