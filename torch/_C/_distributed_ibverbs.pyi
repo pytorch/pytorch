@@ -195,5 +195,61 @@ class QueuePair:
     @property
     def state(self) -> int: ...
     def local_info(self, port: int, gid_index: int, psn: int = 0) -> QPInfo: ...
+    def to_init(
+        self, port: int = 1, access: int = ..., pkey_index: int = 0
+    ) -> None: ...
+    def to_rtr(
+        self,
+        remote: QPInfo,
+        sgid_index: int,
+        mtu: int | None = None,
+        hop_limit: int = 255,
+        traffic_class: int = 0,
+        max_dest_rd_atomic: int | None = None,
+        min_rnr_timer: int = 12,
+        sl: int = 0,
+    ) -> None: ...
+    def to_rts(
+        self,
+        psn: int = 0,
+        timeout: int = 14,
+        retry_cnt: int = 7,
+        rnr_retry: int = 7,
+        max_rd_atomic: int | None = None,
+    ) -> None: ...
+    def post_write(
+        self,
+        wr_id: int,
+        local_addr: int,
+        length: int,
+        lkey: int,
+        remote_addr: int,
+        rkey: int,
+        imm: int | None = None,
+        signaled: bool = True,
+    ) -> None: ...
+    def post_read(
+        self,
+        wr_id: int,
+        local_addr: int,
+        length: int,
+        lkey: int,
+        remote_addr: int,
+        rkey: int,
+        signaled: bool = True,
+    ) -> None: ...
+    def post_fetch_add(
+        self,
+        wr_id: int,
+        local_addr: int,
+        lkey: int,
+        remote_addr: int,
+        rkey: int,
+        add: int,
+        signaled: bool = True,
+    ) -> None: ...
+    def post_recv(
+        self, wr_id: int, addr: int = 0, length: int = 0, lkey: int = 0
+    ) -> None: ...
     def __enter__(self) -> Self: ...
     def __exit__(self, *args: object) -> None: ...

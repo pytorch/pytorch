@@ -359,6 +359,76 @@ PyObject* ibverbs_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
           py::arg("gid_index"),
           py::arg("psn") = 0,
           NoGil())
+      .def(
+          "to_init",
+          &QueuePair::toInit,
+          py::arg("port") = 1,
+          py::arg("access") = kQpAccess,
+          py::arg("pkey_index") = 0,
+          NoGil())
+      .def(
+          "to_rtr",
+          &QueuePair::toRtr,
+          py::arg("remote"),
+          py::arg("sgid_index"),
+          py::arg("mtu") = std::nullopt,
+          py::arg("hop_limit") = 255,
+          py::arg("traffic_class") = 0,
+          py::arg("max_dest_rd_atomic") = std::nullopt,
+          py::arg("min_rnr_timer") = 12,
+          py::arg("sl") = 0,
+          NoGil())
+      .def(
+          "to_rts",
+          &QueuePair::toRts,
+          py::arg("psn") = 0,
+          py::arg("timeout") = 14,
+          py::arg("retry_cnt") = 7,
+          py::arg("rnr_retry") = 7,
+          py::arg("max_rd_atomic") = std::nullopt,
+          NoGil())
+      .def(
+          "post_write",
+          &QueuePair::postWrite,
+          py::arg("wr_id"),
+          py::arg("local_addr"),
+          py::arg("length"),
+          py::arg("lkey"),
+          py::arg("remote_addr"),
+          py::arg("rkey"),
+          py::arg("imm") = std::nullopt,
+          py::arg("signaled") = true,
+          NoGil())
+      .def(
+          "post_read",
+          &QueuePair::postRead,
+          py::arg("wr_id"),
+          py::arg("local_addr"),
+          py::arg("length"),
+          py::arg("lkey"),
+          py::arg("remote_addr"),
+          py::arg("rkey"),
+          py::arg("signaled") = true,
+          NoGil())
+      .def(
+          "post_fetch_add",
+          &QueuePair::postFetchAdd,
+          py::arg("wr_id"),
+          py::arg("local_addr"),
+          py::arg("lkey"),
+          py::arg("remote_addr"),
+          py::arg("rkey"),
+          py::arg("add"),
+          py::arg("signaled") = true,
+          NoGil())
+      .def(
+          "post_recv",
+          &QueuePair::postRecv,
+          py::arg("wr_id"),
+          py::arg("addr") = 0,
+          py::arg("length") = 0,
+          py::arg("lkey") = 0,
+          NoGil())
       .def("__enter__", [](py::object self) { return self; })
       .def("__exit__", [](QueuePair& qp, py::args) {
         py::gil_scoped_release release;
