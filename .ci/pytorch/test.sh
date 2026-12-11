@@ -725,7 +725,7 @@ test_python_smoke_b200() {
 }
 
 test_distributed_rdma() {
-  # Single-node, multi-NIC RDMA tests for torch.distributed._rdma and
+  # Single-node, multi-NIC RDMA tests for torch.distributed._ibverbs and
   # torch.distributed._transport (NIXL, Mooncake).
   # Wheels are per CUDA major; follow the built torch so a CUDA bump fails loudly.
   local cuda_major gpu_count
@@ -758,7 +758,7 @@ test_distributed_rdma() {
   TORCH_TEST_RDMA_DEVICES=$(IFS=,; echo "${rdma_devices[*]}")
   export TORCH_TEST_RDMA_DEVICES
 
-  # CUDA jobs exclude GENERIC test classes, which include the Mooncake and RDMA verbs tests.
+  # CUDA jobs exclude GENERIC test classes, which include the Mooncake and ibverbs tests.
   local run_test=(env PYTORCH_TEST_EXCLUDE_HW_CLASSIFICATION= python test/run_test.py)
 
   # Default UCX picks shared memory/cuda_ipc for same-host peers; UCX_TLS=rc forces RDMA.
@@ -773,17 +773,17 @@ test_distributed_rdma() {
   time env RUN_MOONCAKE_INTEGRATION=1 MC_FORCE_HCA=1 "${run_test[@]}" \
     --include distributed/test_transport_mooncake --verbose --upload-artifacts-while-running
 
-  # Fail loudly if runtime RDMA verbs/mlx5 deps are missing instead of skipping tests.
+  # Fail loudly if runtime ibverbs/mlx5 deps are missing instead of skipping tests.
   (cd test && python -c "
 from cuda.bindings import driver
-from torch.distributed import _rdma as rdma
-from torch.distributed._rdma import mlx5
-assert rdma.is_available(), rdma.unavailable_reason()
-assert rdma.has_dmabuf(), 'libibverbs lacks ibv_reg_dmabuf_mr'
+from torch.distributed import _ibverbs as ibverbs
+from torch.distributed._ibverbs import mlx5
+assert ibverbs.is_available(), ibverbs.unavailable_reason()
+assert ibverbs.has_dmabuf(), 'libibverbs lacks ibv_reg_dmabuf_mr'
 assert mlx5.is_available(), mlx5.unavailable_reason()
 ")
   time "${run_test[@]}" \
-    --include distributed/test_rdma --verbose --upload-artifacts-while-running
+    --include distributed/test_ibverbs --verbose --upload-artifacts-while-running
 
   assert_git_not_dirty
 }
@@ -840,6 +840,7 @@ test_h100_symm_mem() {
   # Disable NVLink Switch features (not available on AWS H100 instances)
   export NVSHMEM_DISABLE_NVLS=1
   export NCCL_NVLS_ENABLE=0
+  python test/run_test.py --cpp --verbose -i cpp/CUDASymmetricMemoryPeerSetupTest
   _run_fabric_handle_tests
 }
 
@@ -1074,15 +1075,6 @@ test_inductor_shard() {
     --include inductor/test_torchinductor inductor/test_torchinductor_opinfo inductor/test_aot_inductor inductor/test_cpu_select_algorithm \
     --shard "$1" "$NUM_TEST_SHARDS" \
     --verbose
-
-  # ROCm origami GEMM tests: rocm.origami / max_autotune are read once at config
-  # import (env-var-driven, see torch/_inductor/config.py); without these set
-  # before the process starts, the test_origami.py test class self-skips. Run
-  # only on shard 1 to avoid duplicate execution across shards.
-  if [[ "$BUILD_ENVIRONMENT" == *rocm* ]] && [[ "$1" -eq 1 ]]; then
-    TORCHINDUCTOR_MAX_AUTOTUNE=1 TORCHINDUCTOR_ORIGAMI=1 \
-      python test/run_test.py --include inductor/test_origami --verbose
-  fi
 }
 
 test_inductor_aoti_cpp() {
@@ -2226,6 +2218,8 @@ test_distributed() {
         MPICMD="${MPIEXEC} -np 2 $TORCH_BIN_DIR/ProcessGroupMPITest"
         eval "$MPICMD"
       fi
+      python test/run_test.py --cpp --verbose -i cpp/StoreExchangeTest
+      python test/run_test.py --cpp --verbose -i cpp/CUDASymmetricMemoryPeerSetupTest
     fi
     python test/run_test.py --cpp --verbose -i cpp/ProcessGroupGlooTest
     python test/run_test.py --cpp --verbose -i cpp/NCCLDevCommManagerTest
