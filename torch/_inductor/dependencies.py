@@ -114,10 +114,11 @@ class MemoryDep(Dep):
             )
 
         # ignore broadcast for now since broadcast causes extra 0 strides
-        # which makes it hard to decide the correct loop orders.
-        if self.num_vars != len(self.index.free_symbols):
+        # which makes it hard to decide the correct loop orders. Check the loop vars
+        # rather than counting free symbols: size symbols can appear in the index.
+        if not OrderedSet(self.var_names).issubset(self.index.free_symbols):
             return None
-        if other.num_vars != len(other.index.free_symbols):
+        if not OrderedSet(other.var_names).issubset(other.index.free_symbols):
             return None
 
         # bail out if any size is 0 or 1
