@@ -1699,6 +1699,99 @@ def forward(self, primals_0, primals_1, amax, log, tangents_0):
             ignore_empty_lines=True,
         )
 
+    @torch._dynamo.config.patch(inline_single_use_invoke_subgraph=False)
+    def test_regional_inductor_conj_and_neg_view_operands(self):
+        # Regression test: Inductor codegen must fall back to ATen for ops
+        # touching lazy conj/neg view bits rather than reading raw storage.
+        from torch._inductor.decomposition import select_decomp_table
+
+        nested_config = get_invoke_subgraph_compile_options()
+        nested_config_with_decomps = get_invoke_subgraph_compile_options(
+            decompositions=dict(select_decomp_table())
+        )
+
+        @torch.compiler.nested_compile_region(options=nested_config)
+        def scale3(x):
+            return x * 3
+
+        @torch.compiler.nested_compile_region(options=nested_config)
+        def double_neg_scale3(x):
+            return x._neg_view() * 3
+
+        @torch.compiler.nested_compile_region(options=nested_config)
+        def complex_scale(z):
+            return z * (1.0 + 2.0j)
+
+        @torch.compiler.nested_compile_region(options=nested_config_with_decomps)
+        def complex_real_imag(z):
+            return z.real * 3.0 + z.imag * 5.0
+
+        backend = aot_autograd(
+            fw_compiler=regional_inductor_invoke_subgraph,
+            bw_compiler=regional_inductor_invoke_subgraph,
+        )
+
+        # Inference and training with torch._neg_view (including double toggle and mixed plain+neg)
+        for fn in (
+            lambda x: scale3(torch._neg_view(x)),
+            lambda x: double_neg_scale3(torch._neg_view(x)),
+            lambda x: scale3(x) * 2.0 + scale3(torch._neg_view(x)),
+        ):
+            for requires_grad in (False, True):
+                x_ref = torch.tensor([1.0, 2.0, 3.0], requires_grad=requires_grad)
+                out_ref = fn(x_ref)
+                if requires_grad:
+                    out_ref.sum().backward()
+
+                x = x_ref.detach().clone().requires_grad_(requires_grad)
+                torch._dynamo.reset()
+                out = torch.compile(fn, backend=backend, fullgraph=True)(x)
+                if requires_grad:
+                    out.sum().backward()
+                    self.assertEqual(x.grad, x_ref.grad)
+                self.assertEqual(out, out_ref)
+
+        # Complex conjugate and combined conj+neg operands (forward + backward)
+        for fn in (
+            lambda c: complex_scale(torch.conj(c)),
+            lambda c: complex_scale(torch.conj(c)._neg_view()),
+            lambda c: complex_real_imag(torch.conj(c)),
+            lambda c: complex_real_imag(torch.conj(c)._neg_view()),
+        ):
+            c_ref = torch.tensor([1.0 + 2.0j, 3.0 + 4.0j], requires_grad=True)
+            out_ref = fn(c_ref)
+            loss_ref = out_ref.abs().sum() if out_ref.is_complex() else out_ref.sum()
+            loss_ref.backward()
+
+            c = c_ref.detach().clone().requires_grad_(True)
+            torch._dynamo.reset()
+            out = torch.compile(fn, backend=backend, fullgraph=True)(c)
+            loss = out.abs().sum() if out.is_complex() else out.sum()
+            loss.backward()
+            self.assertEqual(out, out_ref)
+            self.assertEqual(c.grad, c_ref.grad)
+
+        # Also verify top-level backend="inductor" on neg / conj+neg inputs and
+        # non-contiguous view_as_complex on a negated real tensor.
+        for fn, arg in (
+            (lambda x: x * 3, torch._neg_view(torch.tensor([1.0, 2.0, 3.0]))),
+            (
+                lambda x: x._neg_view() * 3,
+                torch._neg_view(torch.tensor([1.0, 2.0, 3.0])),
+            ),
+            (
+                lambda z: z.real * 3.0 + z.imag * 5.0,
+                torch.conj(torch.tensor([1.0 + 2.0j, 3.0 + 4.0j]))._neg_view(),
+            ),
+            (
+                lambda x: torch.view_as_complex(x).real * 3.0,
+                torch._neg_view(torch.randn(2, 4, 2).transpose(0, 1)),
+            ),
+        ):
+            torch._dynamo.reset()
+            out = torch.compile(fn, backend="inductor", fullgraph=True)(arg)
+            self.assertEqual(out, fn(arg))
+
 
 @skipIfTorchDynamo("Not a suitable dynamo wrapped test")
 class TestRegionalOutputCode(torch._inductor.test_case.TestCase):

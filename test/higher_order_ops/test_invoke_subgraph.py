@@ -366,10 +366,15 @@ class TestInvokeSubgraph(TestCase):
         self.assertEqual(x.grad, x_ref.grad)
         self.assertEqual(w.grad, w_ref.grad)
 
+    @torch._dynamo.config.patch(inline_single_use_invoke_subgraph=False)
     def test_mixed_conj_and_neg_operands_same_region(self):
         @nested_compile_region
         def reg(z):
             return z * (1.0 + 2.0j)
+
+        @nested_compile_region
+        def reg_real_imag(z):
+            return z.real * 3.0 + z.imag * 5.0
 
         def fn_conj(c):
             return reg(c) + reg(torch.conj(c))
@@ -377,25 +382,30 @@ class TestInvokeSubgraph(TestCase):
         def fn_neg(c):
             return reg(c) + reg(c._neg_view())
 
+        def fn_conj_real_imag(c):
+            return reg_real_imag(torch.conj(c)) + reg_real_imag(
+                torch.conj(c)._neg_view()
+            )
+
         hop = torch.ops.higher_order.invoke_subgraph
-        for fn in (fn_conj, fn_neg):
+        for fn in (fn_conj, fn_neg, fn_conj_real_imag):
             z_ref = torch.randn(4, 4, dtype=torch.complex64, requires_grad=True)
             out_ref = fn(z_ref)
-            out_ref.abs().sum().backward()
+            loss_ref = out_ref.abs().sum() if out_ref.is_complex() else out_ref.sum()
+            loss_ref.backward()
 
             z = z_ref.detach().clone().requires_grad_(True)
             torch._dynamo.reset()
             backend = AotEagerAndRecordGraphs()
             cfn = torch.compile(fn, backend=backend, fullgraph=True)
             out = cfn(z)
-            out.abs().sum().backward()
+            loss = out.abs().sum() if out.is_complex() else out.sum()
+            loss.backward()
 
-            self.assertTrue(
-                any(n.target is hop for n in backend.fw_graphs[0].graph.nodes)
-            )
-            self.assertTrue(
-                any(n.target is hop for n in backend.bw_graphs[0].graph.nodes)
-            )
+            fw_hops = [n for n in backend.fw_graphs[0].graph.nodes if n.target is hop]
+            bw_hops = [n for n in backend.bw_graphs[0].graph.nodes if n.target is hop]
+            self.assertEqual(len(fw_hops), 2)
+            self.assertEqual(len(bw_hops), 2)
             self.assertEqual(out, out_ref)
             self.assertEqual(z.grad, z_ref.grad)
 

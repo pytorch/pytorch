@@ -3037,6 +3037,12 @@ def unsupported_input_tensor(t: torch.Tensor, node=None):
         _warn_complex_not_supported()
         return True
 
+    if t.is_neg() or t.is_conj():
+        # Inductor codegen reads raw storage without respecting lazy
+        # conjugate/negative bits (e.g. aten.clone lowers to a plain copy),
+        # so fall back to ATen for any op whose inputs or outputs carry them.
+        return True
+
     if t.is_meta:
         return True
 
@@ -3131,10 +3137,6 @@ def fallback_node_due_to_unsupported_type(node: torch.fx.Node, allow_cpu_inputs=
     ) or is_user_kernel_functional_hop(node.target):
         return False
 
-    # Custom fallback lowering
-    if node.target is aten.view_as_complex.default:
-        return False
-
     if node.op == "placeholder":
         return False
 
@@ -3166,6 +3168,11 @@ def fallback_node_due_to_unsupported_type(node: torch.fx.Node, allow_cpu_inputs=
     for arg in pytree.arg_tree_leaves(*node.args, **node.kwargs):
         if check_skip_condition(arg, is_output=False):
             return True
+
+    # Custom fallback lowering (handles complex output via require_contiguous,
+    # so still fall back directly when the input itself is unsupported, e.g. is_neg).
+    if node.target is aten.view_as_complex.default:
+        return False
 
     return check_skip_condition(node, is_output=True)
 

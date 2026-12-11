@@ -703,13 +703,18 @@ def _from_fun(t):
 
     if isinstance(t, torch.Tensor):
         if t.dtype != torch.bool:
-            return torch.empty_strided(
+            res = torch.empty_strided(
                 t.size(),
                 t.stride(),
                 dtype=t.dtype,
                 requires_grad=t.requires_grad,
                 device=t.device,
             )
+            if t.is_conj():
+                torch._C._set_conj(res, True)
+            if t.is_neg():
+                torch._C._set_neg(res, True)
+            return res
         else:
             # clone of a functional tensor produces a functional tensor
             # but we want to avoid it so we clone a non-functional version
