@@ -7,7 +7,6 @@
 #include <ATen/cpu/vec/vec_base.h>
 #include <c10/util/complex.h>
 #include <c10/util/irange.h>
-#include <torch/headeronly/util/Exception.h>
 #if defined(CPU_CAPABILITY_AVX512)
 #define SLEEF_STATIC_LIBS
 #include <sleef.h>
@@ -450,21 +449,13 @@ class Vectorized<c10::complex<double>> {
         _mm512_mask_set1_epi64(zero_vector, mask, 0xFFFFFFFFFFFFFFFF));
   }
   Vectorized<c10::complex<double>> operator<(
-      const Vectorized<c10::complex<double>>& other [[maybe_unused]]) const {
-    STD_TORCH_CHECK(false, "not supported for complex numbers");
-  }
+      const Vectorized<c10::complex<double>>&) const = delete;
   Vectorized<c10::complex<double>> operator<=(
-      const Vectorized<c10::complex<double>>& other [[maybe_unused]]) const {
-    STD_TORCH_CHECK(false, "not supported for complex numbers");
-  }
+      const Vectorized<c10::complex<double>>&) const = delete;
   Vectorized<c10::complex<double>> operator>(
-      const Vectorized<c10::complex<double>>& other [[maybe_unused]]) const {
-    STD_TORCH_CHECK(false, "not supported for complex numbers");
-  }
+      const Vectorized<c10::complex<double>>&) const = delete;
   Vectorized<c10::complex<double>> operator>=(
-      const Vectorized<c10::complex<double>>& other [[maybe_unused]]) const {
-    STD_TORCH_CHECK(false, "not supported for complex numbers");
-  }
+      const Vectorized<c10::complex<double>>&) const = delete;
 
   Vectorized<c10::complex<double>> eq(
       const Vectorized<c10::complex<double>>& other) const;
