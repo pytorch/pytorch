@@ -43,14 +43,13 @@ from typing import Any, NoReturn, TYPE_CHECKING
 
 import torch
 from torch._C._dynamo.guards import dict_version
+from torch._custom_class_base import CustomClassBaseMeta
 from torch.overrides import BaseTorchFunctionMode
 from torch.utils._python_dispatch import is_traceable_wrapper_subclass
 
 from .. import graph_break_hints, polyfills, variables
 from ..exc import (
-    handle_observed_exception,
     ObservedAttributeError,
-    ObservedTypeError,
     ObservedUserStopIteration,
     raise_observed_exception,
     raise_type_error,
@@ -161,14 +160,13 @@ from .object_protocol import (
     pynumber_positive,
     pynumber_tobase,
     pyobject_format,
+    pyobject_length_hint,
     pysequence_check,
     pysequence_contains,
     python_constant_richcompare_impl,
     repr_guard,
     ternary_iop,
     ternary_op,
-    type_implements_mp_length,
-    type_implements_sq_length,
     type_init,
     vt_identity_compare,
 )
@@ -498,9 +496,19 @@ class TypeVariable(VariableTracker):
             raise_observed_exception(TypeError, tx, args=list(exc.args))
         return VariableTracker.build(tx, result)
 
+    # type_methods[] type___prepare__: a classmethod that ignores its arguments
+    def _type_prepare(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        return ConstDictVariable({}, mutation_type=ValueMutationNew())
+
     tp_methods = {
         "__instancecheck__": Method(_type_instancecheck),
         "__subclasscheck__": Method(_type_subclasscheck),
+        "__prepare__": Method(_type_prepare),
     }
 
     def tp_new_impl(
@@ -788,6 +796,15 @@ _VALUE_INDEPENDENT_INSTANCECHECKS = frozenset(
         for name in ("_ProtocolMeta", "_BaseGenericAlias")
     )
     if hook is not None
+)
+
+
+# Preserve constant folding for the tensor and Torch custom-class metaclasses.
+# Inlining the latter can reach a native superclass check through super().
+_FOLDED_INSTANCECHECKS = (
+    type(torch.nn.Parameter).__instancecheck__,
+    type(torch.nn.Buffer).__instancecheck__,
+    CustomClassBaseMeta.__instancecheck__,
 )
 
 
@@ -2064,6 +2081,21 @@ class BuiltinVariable(TypeVariable):
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
         if self.fn is type and len(args) == 3:
+            if (
+                torch._dynamo.config.enable_trace_load_build_class
+                and not kwargs
+                and check_constant_args(args, kwargs)
+            ):
+                name, bases, ns = [a.as_python_constant() for a in args]
+                # CPython takes __module__ from the caller's globals, which here
+                # would be this file instead of the traced frame.
+                if "__name__" in tx.f_globals:
+                    ns.setdefault("__module__", tx.f_globals["__name__"])
+                try:
+                    cls = type(name, bases, ns)
+                except Exception as exc:
+                    raise_observed_exception(type(exc), tx, args=list(exc.args))
+                return VariableTracker.build(tx, cls)
             unimplemented(
                 gb_type="Dynamic class creation with type",
                 context="type(name, bases, namespace)",
@@ -2566,20 +2598,17 @@ class BuiltinVariable(TypeVariable):
         *args: VariableTracker,
         **kwargs: VariableTracker,
     ) -> VariableTracker:
-        # ref: PyObject_LengthHint (Objects/abstract.c): try __len__, then
-        # __length_hint__, falling back to the supplied default for a missing
-        # slot, a TypeError raised by the slot, or a NotImplemented result.
         # `default` is positional-only, so a keyword call is rejected before
         # any argument count is looked at.
         no_keywords(tx, "_operator.length_hint", kwargs)
         check_positional(tx, "length_hint", len(args), 1, 2)
-        obj = args[0]
+        default = 0
         if len(args) == 2:
             # The C entry point takes the default as Py_ssize_t: __index__ is
             # applied and the result must fit an ssize_t before the body runs,
             # even when the default is never used.
-            default = specialize_symnode(pynumber_index(tx, args[1]))
-            if not default.is_python_constant():
+            index = specialize_symnode(pynumber_index(tx, args[1]))
+            if not index.is_python_constant():
                 unimplemented(
                     gb_type="length_hint with a non-constant default",
                     context=f"length_hint default {args[1]}",
@@ -2587,71 +2616,8 @@ class BuiltinVariable(TypeVariable):
                     "to an integer index.",
                     hints=[*graph_break_hints.SUPPORTABLE],
                 )
-            default = ConstantVariable.create(pylong_as_ssize_t(tx, default))
-        else:
-            default = ConstantVariable.create(0)
-
-        obj_type = maybe_get_python_type(obj)
-
-        if type_implements_sq_length(obj_type) or type_implements_mp_length(obj_type):
-            try:
-                return generic_size(tx, obj)
-            except ObservedTypeError:
-                # CPython clears the TypeError and falls back to __length_hint__.
-                # ObservedTypeError is only produced for TypeError itself, not for
-                # subclasses; those are rare enough to revisit if they show up.
-                handle_observed_exception(tx)
-
-        if getattr(obj_type, "__length_hint__", None) is None:
-            return default
-        try:
-            hint = obj.call_method(tx, "__length_hint__", [], {})
-        except ObservedTypeError:
-            # Ditto: a TypeError from __length_hint__ selects the default.
-            handle_observed_exception(tx)
-            return default
-
-        # Like the default, a symbolic hint is specialized so that its type and
-        # range can be checked here instead of at runtime.
-        hint = specialize_symnode(hint)
-        if hint.is_python_constant():
-            val = hint.as_python_constant()
-            if val is NotImplemented:
-                return default
-            if not isinstance(val, int):
-                if sys.version_info >= (3, 15):
-                    err_msg = f"{obj.python_qualified_name()}.__length_hint__() must return an int, not {type(val).__name__}"
-                else:
-                    err_msg = (
-                        f"__length_hint__ must be an integer, not {type(val).__name__}"
-                    )
-                raise_type_error(tx, err_msg)
-            val = pylong_as_ssize_t(tx, hint)
-            if val < 0:
-                if sys.version_info >= (3, 15):
-                    err_msg = f"{obj.python_qualified_name()}.__length_hint__() must return a non-negative int"
-                else:
-                    err_msg = "__length_hint__() should return >= 0"
-                raise_value_error(tx, err_msg)
-            # The C entry point ends in PyLong_FromSsize_t, so an int subclass
-            # such as bool is normalized to int before the caller sees it.
-            return ConstantVariable.create(int(val))
-
-        # Any other non-constant hint (e.g. a compile-time-only id()) cannot be
-        # type- or range-checked at trace time; refuse it rather than return a
-        # value CPython might reject for being negative or out of ssize_t range.
-        hint_type = maybe_get_python_type(hint)
-        if not issubclass(hint_type, int):
-            raise_type_error(
-                tx, f"__length_hint__ must be an integer, not {hint_type.__name__}"
-            )
-        unimplemented(
-            gb_type="length_hint with a non-constant result",
-            context=f"length_hint {obj} returned {hint}",
-            explanation="Dynamo cannot verify the type and range of a "
-            "non-constant __length_hint__ result.",
-            hints=[*graph_break_hints.SUPPORTABLE],
-        )
+            default = pylong_as_ssize_t(tx, index)
+        return pyobject_length_hint(tx, args[0], default)
 
     def call_getitem(
         self,
@@ -2832,6 +2798,7 @@ class BuiltinVariable(TypeVariable):
                 isinstance(instancecheck, types.FunctionType)
                 and instancecheck is not abc.ABCMeta.__instancecheck__
                 and instancecheck not in _VALUE_INDEPENDENT_INSTANCECHECKS
+                and instancecheck not in _FOLDED_INSTANCECHECKS
             ):
                 if arg_type is member:
                     return VariableTracker.build(tx, True)
@@ -3422,9 +3389,12 @@ class BuiltinVariable(TypeVariable):
         if not issubclass(spec.python_type(), str):
             msg = f"format() argument 2 must be str, not {spec.python_type_name()}"
             raise_type_error(tx, msg)
-        if (
+        if spec.python_type() is str and (
             isinstance(args[0], (UserDefinedObjectVariable, FakeIdVariable))
-            and spec.python_type() is str
+            or (
+                type(args[0]) in (ListVariable, TupleVariable, ConstDictVariable)
+                and self.has_pending_format_slots(tx)
+            )
         ):
             return self._format_field(tx, args[0], spec)
         return pyobject_format(tx, args[0], spec)
@@ -4501,8 +4471,10 @@ class SetBuiltinVariable(TypeVariable):
 
         s = SetVariable([], mutation_type=ValueMutationNew())
         s.call_method(tx, "update", [args[0]], kwargs)
-        if type(args[0]) in (ListVariable, TupleVariable) or (
-            isinstance(args[0], ConstantVariable) and type(args[0].value) is str
+        # A bulk merge can populate an empty table without changing its version.
+        if s.items and (
+            type(args[0]) in (ListVariable, TupleVariable)
+            or (isinstance(args[0], ConstantVariable) and type(args[0].value) is str)
         ):
             s.sequential_version = dict_version(s.items)
         return s
@@ -4564,8 +4536,10 @@ class FrozenSetBuiltinVariable(TypeVariable):
         else:
             items = unpack_iterable(tx, args[0])
         result = FrozensetVariable(items, mutation_type=ValueMutationNew())
-        if type(args[0]) in (ListVariable, TupleVariable) or (
-            isinstance(args[0], ConstantVariable) and type(args[0].value) is str
+        # A bulk merge can populate an empty table without changing its version.
+        if result.items and (
+            type(args[0]) in (ListVariable, TupleVariable)
+            or (isinstance(args[0], ConstantVariable) and type(args[0].value) is str)
         ):
             result.sequential_version = dict_version(result.items)
         return result
