@@ -3035,6 +3035,13 @@ class FakeTensorMode(TorchDispatchMode):
             # so we need to handle things a little different depending on
             # whether we're tracing or not.
             is_tracing,
+            # The fake conv impl picks its output memory format from the conv
+            # backend, which depends on these flags, and torch.export disables
+            # them while tracing. Key every op on them, not just the conv ops:
+            # composite ops (e.g. conv2d under inference mode) and HOPs can
+            # reach conv internally and get cached under their own key.
+            torch._C._get_cudnn_enabled(),
+            torch._C._get_mkldnn_enabled(),
         ]
         if state.known_symbols:
             # If there are symbols then include the epoch - this is really more
