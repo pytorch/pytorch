@@ -7454,21 +7454,43 @@ class ActivationCheckpointingTests(torch._dynamo.test_case.TestCase):
         from torch._higher_order_ops.strict_mode import strict_mode_op
         from torch._higher_order_ops.switch import switch_op
         from torch._higher_order_ops.while_loop import (
+            while_loop,
             while_loop_op,
             while_loop_stack_output_op,
         )
         from torch._higher_order_ops.wrap import tag_activation_checkpoint
+        from torch._inductor.compile_fx import compile_fx_inner
         from torch._inductor.fx_passes.control_dependencies import control_deps
+        from torch._subclasses.fake_tensor import FakeTensorMode
+        from torch.fx import Graph, GraphModule
+        from torch.utils.checkpoint import checkpoint
 
-        # Opaque-kernel HOPs must NOT fall through Conjugate / Negative:
-        # passing a lazy neg-bit tensor must fail loudly instead of silently
-        # reading un-negated storage.
-        self.assertTrue(
-            inline_asm_elementwise.non_fallthrough_keys.has(DispatchKey.Conjugate)
+        torch.manual_seed(0)
+
+        # Opaque-kernel HOPs and HOPs whose tracing/Inductor lowerings do not
+        # yet preserve conj/neg bits must stay fail-closed.
+        fail_closed_hops = (
+            inline_asm_elementwise,
+            _foreach_map,
+            invoke_quant,
+            invoke_quant_packed,
+            associative_scan_op,
+            while_loop_op,
+            while_loop_stack_output_op,
+            scan_op,
+            map_impl,
+            local_map_hop,
         )
-        self.assertTrue(
-            inline_asm_elementwise.non_fallthrough_keys.has(DispatchKey.Negative)
-        )
+        for hop in fail_closed_hops:
+            self.assertTrue(
+                hop.non_fallthrough_keys.has(DispatchKey.Conjugate),
+                f"{hop.name()} must stay fail-closed for DispatchKey.Conjugate",
+            )
+            self.assertTrue(
+                hop.non_fallthrough_keys.has(DispatchKey.Negative),
+                f"{hop.name()} must stay fail-closed for DispatchKey.Negative",
+            )
+
         neg_x = torch.randn(4, dtype=torch.complex64).conj().imag
         self.assertTrue(neg_x.is_neg())
         with self.assertRaisesRegex(NotImplementedError, "DispatchKey.Negative"):
@@ -7478,25 +7500,31 @@ class ActivationCheckpointingTests(torch._dynamo.test_case.TestCase):
                 constraints="=f,f",
                 dtype=torch.float32,
             )
+        with self.assertRaisesRegex(NotImplementedError, "DispatchKey.Negative"):
+            foreach_map(lambda x: x * 2.0, [neg_x])
+        neg_contig = torch._neg_view(torch.tensor([1.0, 2.0, 3.0]))
+        torch._dynamo.reset()
+        with self.assertRaisesRegex(Exception, "DispatchKey.Negative"):
+            torch.compile(
+                lambda x: while_loop(
+                    lambda i, a: i < 2,
+                    lambda i, a: (i + 1, a * 2.0),
+                    (torch.tensor(0), x),
+                )[1],
+                backend="inductor",
+                fullgraph=True,
+            )(neg_contig)
 
-        # Every opted-in subgraph HOP must fall through Conjugate and Negative.
+        # Only subgraph HOPs verified sound across eager, tracing, and Inductor
+        # opt into Conjugate and Negative fallthrough.
         subgraph_hops = (
             invoke_subgraph,
             cond_op,
-            while_loop_op,
-            while_loop_stack_output_op,
-            scan_op,
-            associative_scan_op,
-            map_impl,
-            strict_mode_op,
             switch_op,
-            tag_activation_checkpoint,
+            strict_mode_op,
             hints_wrapper,
-            local_map_hop,
+            tag_activation_checkpoint,
             control_deps,
-            invoke_quant,
-            invoke_quant_packed,
-            _foreach_map,
         )
         for hop in subgraph_hops:
             self.assertFalse(
@@ -7508,45 +7536,297 @@ class ActivationCheckpointingTests(torch._dynamo.test_case.TestCase):
                 f"{hop.name()} should fall through DispatchKey.Negative",
             )
 
-        # Verify eager BaseHOP execution (foreach_map) on conj/neg operands.
-        c = torch.randn(4, 4, dtype=torch.complex64)
-        out_foreach = foreach_map(lambda x: x * 2.0, [torch.conj(c), c._neg_view()])
-        self.assertEqual(out_foreach[0], torch.conj(c) * 2.0)
-        self.assertEqual(out_foreach[1], c._neg_view() * 2.0)
-
-        # Subgraph HOPs (e.g. cond) safely fall through Conjugate and Negative.
-        def fn_conj(pred, c):
+        # cond: conj / neg / conj+neg operands (forward + backward) under both
+        # AotEagerAndRecordGraphs and Inductor.
+        def fn_cond_conj(pred, c):
             return torch.cond(
                 pred, lambda x: x * 2.0, lambda x: x * 3.0, (torch.conj(c),)
             )
 
-        def fn_neg(pred, c):
+        def fn_cond_neg(pred, c):
             return torch.cond(
                 pred, lambda x: x * 2.0, lambda x: x * 3.0, (c._neg_view(),)
             )
 
+        def fn_cond_conj_real_imag(pred, c):
+            return torch.cond(
+                pred,
+                lambda x: x.real * 2.0 + x.imag * 5.0,
+                lambda x: x.real * 3.0 + x.imag * 7.0,
+                (torch.conj(c)._neg_view(),),
+            )
+
         cond_hop = torch.ops.higher_order.cond
-        for fn in (fn_conj, fn_neg):
+        for fn in (fn_cond_conj, fn_cond_neg, fn_cond_conj_real_imag):
             for pred_val in (True, False):
                 z_ref = torch.randn(4, 4, dtype=torch.complex64, requires_grad=True)
                 pred = torch.tensor(pred_val)
                 out_ref = fn(pred, z_ref)
-                out_ref.abs().sum().backward()
+                loss_ref = (
+                    out_ref.abs().sum() if out_ref.is_complex() else out_ref.sum()
+                )
+                loss_ref.backward()
 
-                z = z_ref.detach().clone().requires_grad_(True)
+                for use_inductor in (False, True):
+                    z = z_ref.detach().clone().requires_grad_(True)
+                    torch._dynamo.reset()
+                    backend = "inductor" if use_inductor else AotEagerAndRecordGraphs()
+                    out = torch.compile(fn, backend=backend, fullgraph=True)(pred, z)
+                    loss = out.abs().sum() if out.is_complex() else out.sum()
+                    loss.backward()
+
+                    if not use_inductor:
+                        self.assertTrue(
+                            any(
+                                n.target is cond_hop
+                                for n in backend.fw_graphs[0].graph.nodes
+                            )
+                        )
+                        self.assertTrue(
+                            any(
+                                n.target is cond_hop
+                                for n in backend.bw_graphs[0].graph.nodes
+                            )
+                        )
+                    self.assertEqual(out, out_ref)
+                    self.assertEqual(z.grad, z_ref.grad)
+
+        # cond & switch: non-contiguous/expanded neg & conj+neg inputs and
+        # branch outputs carrying is_neg (preserving is_neg in _merge_output,
+        # failing closed on mismatched is_neg, and preserving is_neg across
+        # Switch.create output stride coercion).
+        tr_neg = torch._neg_view(torch.arange(6.0).reshape(2, 3)).t()
+        exp_neg = torch._neg_view(torch.tensor([1.0, 2.0, 3.0])).expand(4, 3)
+        tr_conj = torch.conj(
+            torch.tensor([[1.0 + 2.0j, 3.0 + 4.0j], [5.0 + 6.0j, 7.0 + 8.0j]])
+        ).t()
+        exp_conj_neg = (
+            torch.conj(torch.tensor([1.0 + 2.0j, 3.0 + 4.0j]))._neg_view().expand(4, 2)
+        )
+        for fn, args in (
+            (
+                lambda p, x: torch.cond(p, lambda a: a * 2.0, lambda a: a * 3.0, (x,)),
+                (torch.tensor(True), tr_neg),
+            ),
+            (
+                lambda p, x: torch.cond(p, lambda a: a * 2.0, lambda a: a * 3.0, (x,)),
+                (torch.tensor(False), exp_neg),
+            ),
+            (
+                lambda i, z: torch.ops.higher_order.switch(
+                    i,
+                    [
+                        lambda a: a.real * 2.0 + a.imag * 5.0,
+                        lambda a: a.real * 3.0 + a.imag * 7.0,
+                    ],
+                    (z,),
+                ),
+                (torch.tensor(1), tr_conj),
+            ),
+            (
+                lambda i, z: torch.ops.higher_order.switch(
+                    i,
+                    [
+                        lambda a: a.real * 2.0 + a.imag * 5.0,
+                        lambda a: a.real * 3.0 + a.imag * 7.0,
+                    ],
+                    (z,),
+                ),
+                (torch.tensor(0), exp_conj_neg),
+            ),
+            (
+                lambda p, x: (
+                    torch.cond(
+                        p,
+                        lambda a: torch._neg_view(a * 2.0),
+                        lambda a: torch._neg_view(a * 3.0),
+                        (x,),
+                    )
+                    + 1.0
+                ),
+                (torch.tensor(True), torch.tensor([1.0, 2.0])),
+            ),
+            (
+                lambda p, x: torch.cond(
+                    p,
+                    lambda a: torch._neg_view(a * 2.0),
+                    lambda a: torch._neg_view(a * 3.0),
+                    (x,),
+                ).sum(),
+                (torch.tensor(True), torch.tensor([1.0, 2.0])),
+            ),
+            (
+                lambda i, x: torch.ops.higher_order.switch(
+                    i,
+                    [
+                        lambda a: torch._neg_view(a * 2.0),
+                        lambda a: torch._neg_view(a * 3.0),
+                    ],
+                    (x,),
+                ).sum(),
+                (torch.tensor(0), torch.tensor([1.0, 2.0])),
+            ),
+            (
+                lambda p, z: (
+                    torch.cond(
+                        p,
+                        lambda a: torch.conj(a * 2.0).imag,
+                        lambda a: torch.conj(a * 3.0).imag,
+                        (z,),
+                    )
+                    * 5.0
+                ),
+                (torch.tensor(True), torch.tensor(1.0 + 2.0j)),
+            ),
+        ):
+            torch._dynamo.reset()
+            out = torch.compile(fn, backend="inductor", fullgraph=True)(*args)
+            self.assertEqual(out, fn(*args))
+
+        # Mismatched is_neg across cond branches must fail closed.
+        torch._dynamo.reset()
+        with self.assertRaisesRegex(Exception, "is_neg"):
+            torch.compile(
+                lambda p, x: torch.cond(
+                    p,
+                    lambda a: torch._neg_view(a * 2.0),
+                    lambda a: a * 3.0,
+                    (x,),
+                ).sum(),
+                backend="inductor",
+                fullgraph=True,
+            )(torch.tensor(True), torch.tensor([1.0, 2.0]))
+
+        # Switch.create output stride coercion (conv2d channels_last -> NCHW)
+        # must preserve is_neg on branch outputs.
+        w4d = torch.randn(2, 2, 1, 1)
+        x4d = torch.randn(1, 2, 4, 4)
+        for post_fn in (
+            lambda y: y.sum(),
+            lambda y: (y._neg_view() * 3.0).sum(),
+        ):
+            fn_sw = lambda p, x, w: post_fn(  # noqa: E731
+                torch.cond(
+                    p,
+                    lambda a, b: torch._neg_view(torch.nn.functional.conv2d(a, b)),
+                    lambda a, b: torch._neg_view(
+                        torch.nn.functional.conv2d(a, b) * 2.0
+                    ),
+                    (x, w),
+                )
+            )
+            torch._dynamo.reset()
+            out = torch.compile(fn_sw, backend="inductor", fullgraph=True)(
+                torch.tensor(True), x4d, w4d
+            )
+            self.assertEqual(out, fn_sw(torch.tensor(True), x4d, w4d))
+
+        # switch training with conj+neg real/imag under Inductor.
+        z_sw_ref = torch.tensor([1.0 + 2.0j, 3.0 + 4.0j], requires_grad=True)
+        fn_sw_bwd = lambda i, z: torch.ops.higher_order.switch(  # noqa: E731
+            i,
+            [
+                lambda a: a.real * 2.0 + a.imag * 5.0,
+                lambda a: a.real * 3.0 + a.imag * 7.0,
+            ],
+            (torch.conj(z)._neg_view(),),
+        )
+        out_sw_ref = fn_sw_bwd(torch.tensor(0), z_sw_ref)
+        out_sw_ref.sum().backward()
+        z_sw = z_sw_ref.detach().clone().requires_grad_(True)
+        torch._dynamo.reset()
+        out_sw = torch.compile(fn_sw_bwd, backend="inductor", fullgraph=True)(
+            torch.tensor(0), z_sw
+        )
+        out_sw.sum().backward()
+        self.assertEqual(out_sw, out_sw_ref)
+        self.assertEqual(z_sw.grad, z_sw_ref.grad)
+
+        # tag_activation_checkpoint: forward + backward under Inductor on neg
+        # and conj+neg operands.
+        for fn_ckpt, x_ckpt_ref in (
+            (
+                lambda x: checkpoint(
+                    lambda a: a * 3.0 + 1.0, torch._neg_view(x), use_reentrant=False
+                ),
+                torch.tensor([1.0, 2.0, 3.0], requires_grad=True),
+            ),
+            (
+                lambda z: checkpoint(
+                    lambda a: a.real * 3.0 + a.imag * 5.0,
+                    torch.conj(z)._neg_view(),
+                    use_reentrant=False,
+                ),
+                torch.tensor([1.0 + 2.0j, 3.0 + 4.0j], requires_grad=True),
+            ),
+        ):
+            out_ckpt_ref = fn_ckpt(x_ckpt_ref)
+            out_ckpt_ref.sum().backward()
+            x_ckpt = x_ckpt_ref.detach().clone().requires_grad_(True)
+            torch._dynamo.reset()
+            out_ckpt = torch.compile(fn_ckpt, backend="inductor", fullgraph=True)(
+                x_ckpt
+            )
+            out_ckpt.sum().backward()
+            self.assertEqual(out_ckpt, out_ckpt_ref)
+            self.assertEqual(x_ckpt.grad, x_ckpt_ref.grad)
+
+        # strict_mode and hints_wrapper: eager + aot_eager on contiguous,
+        # transposed, expanded neg, conj, and conj+neg operands.
+        for arg in (
+            torch._neg_view(torch.tensor([1.0, 2.0, 3.0])),
+            tr_neg,
+            exp_neg,
+            torch.conj(torch.tensor([1.0 + 2.0j, 3.0 + 4.0j])),
+            torch.conj(torch.tensor([1.0 + 2.0j, 3.0 + 4.0j]))._neg_view(),
+        ):
+            for fn_wrap in (
+                lambda x: torch.ops.higher_order.strict_mode(lambda a: a * 3.0, (x,)),
+                lambda x: hints_wrapper(lambda a: a * 3.0, (x,), {}, hints={"test": 1}),
+            ):
+                ref_wrap = fn_wrap(arg)
                 torch._dynamo.reset()
-                backend = AotEagerAndRecordGraphs()
-                out = torch.compile(fn, backend=backend, fullgraph=True)(pred, z)
-                out.abs().sum().backward()
+                out_wrap = torch.compile(fn_wrap, backend="aot_eager", fullgraph=True)(
+                    arg
+                )
+                self.assertEqual(out_wrap, ref_wrap)
 
-                self.assertTrue(
-                    any(n.target is cond_hop for n in backend.fw_graphs[0].graph.nodes)
-                )
-                self.assertTrue(
-                    any(n.target is cond_hop for n in backend.bw_graphs[0].graph.nodes)
-                )
-                self.assertEqual(out, out_ref)
-                self.assertEqual(z.grad, z_ref.grad)
+        # control_deps: direct Inductor lowering on contiguous, transposed,
+        # expanded neg, and conj+neg operands.
+        real_dep_in = torch.tensor([10.0, 20.0])
+        for real_x in (
+            torch._neg_view(torch.tensor([1.0, 2.0, 3.0])),
+            tr_neg,
+            exp_neg,
+            torch.conj(torch.tensor([1.0 + 2.0j, 3.0 + 4.0j]))._neg_view(),
+        ):
+            with FakeTensorMode() as fm:
+                fx_x = fm.from_tensor(real_x)
+                fx_dep = fm.from_tensor(real_dep_in)
+                sg = Graph()
+                sp = sg.placeholder("a")
+                sp.meta["val"] = fx_x
+                sn = sg.call_function(torch.ops.aten.mul.Tensor, (sp, 3.0))
+                sn.meta["val"] = torch.ops.aten.mul.Tensor(fx_x, 3.0)
+                sg.output(sn)
+                sgm = GraphModule({}, sg)
+
+                g = Graph()
+                p_dep = g.placeholder("dep")
+                p_dep.meta["val"] = fx_dep
+                p_x = g.placeholder("x")
+                p_x.meta["val"] = fx_x
+                dep_op = g.call_function(torch.ops.aten.add.Tensor, (p_dep, 1.0))
+                dep_op.meta["val"] = torch.ops.aten.add.Tensor(fx_dep, 1.0)
+                get_sg = g.get_attr("sg")
+                cd = g.call_function(control_deps, ((dep_op,), get_sg, p_x))
+                cd.meta["val"] = sn.meta["val"]
+                g.output((cd, dep_op))
+                gm = GraphModule({"sg": sgm}, g)
+                compiled = compile_fx_inner(gm, [fx_dep, fx_x])
+            out_cd, out_dep = compiled([real_dep_in, real_x])
+            self.assertEqual(out_cd, real_x * 3.0)
+            self.assertEqual(out_dep, real_dep_in + 1.0)
 
     def test_cond_with_kwargs(self):
         from torch._higher_order_ops.cond import cond_op

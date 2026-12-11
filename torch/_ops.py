@@ -333,9 +333,11 @@ _higher_order_ops: dict[str, "HigherOrderOperator"] = {}
 
 # DispatchKey.Conjugate, DispatchKey.Negative, and DispatchKey.ZeroTensor are
 # intentionally omitted: opaque-kernel HOPs (e.g. inline_asm_elementwise,
-# user Triton/delegate wrappers) read raw storage without resolving math bits.
-# Subgraph HOPs whose inner ops dispatch through ATen opt into Conjugate and
-# Negative fallthrough explicitly (or via BaseHOP.__init__).
+# user Triton/delegate wrappers) read raw storage without resolving math bits,
+# and HOPs whose tracing or Inductor lowerings do not yet preserve conj/neg
+# bits (e.g. BaseHOP subclasses, associative_scan, while_loop, scan, map,
+# local_map) stay fail-closed. Only subgraph HOPs verified sound across eager,
+# tracing, and Inductor opt into Conjugate and Negative fallthrough explicitly.
 _HIGHER_ORDER_OP_DEFAULT_FALLTHROUGH_DISPATCH_KEYS = [
     DispatchKey.PythonDispatcher,  # type: ignore[attr-defined]
     DispatchKey.PythonTLSSnapshot,  # type: ignore[attr-defined]

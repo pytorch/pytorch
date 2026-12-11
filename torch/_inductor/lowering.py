@@ -3140,10 +3140,6 @@ def fallback_node_due_to_unsupported_type(node: torch.fx.Node, allow_cpu_inputs=
     if node.op == "placeholder":
         return False
 
-    # We should be able to remove this special case once `disable_cpp_codegen` is killed.
-    if node.target is aten.lift_fresh_copy.default:
-        return False
-
     def check_skip_condition(inp_out_node, is_output):
         if not isinstance(inp_out_node, torch.fx.Node):
             return False
@@ -3168,6 +3164,11 @@ def fallback_node_due_to_unsupported_type(node: torch.fx.Node, allow_cpu_inputs=
     for arg in pytree.arg_tree_leaves(*node.args, **node.kwargs):
         if check_skip_condition(arg, is_output=False):
             return True
+
+    # We should be able to remove this special case once `disable_cpp_codegen` is killed.
+    # Keep after the input loop so unsupported inputs (e.g. is_neg/is_conj) still fall back.
+    if node.target is aten.lift_fresh_copy.default:
+        return False
 
     # Custom fallback lowering (handles complex output via require_contiguous,
     # so still fall back directly when the input itself is unsupported, e.g. is_neg).

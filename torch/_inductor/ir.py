@@ -417,6 +417,70 @@ def get_stride_order(
     return out
 
 
+def _get_layout_conj_neg(x: IRNode) -> tuple[bool, bool]:
+    """Return (is_conj, is_neg) tracked on the underlying Layout of ``x``."""
+    cur: IRNode = x
+    while isinstance(cur, (TensorBox, StorageBox, BaseView)):
+        if isinstance(cur, ReinterpretView):
+            layout = cur.get_layout()
+            return layout.is_conj, layout.is_neg
+        cur = cur.data
+    if is_storage_and_layout(cur):
+        layout = cur.get_layout()
+        if isinstance(layout, MutationLayoutSHOULDREMOVE):
+            layout = layout.real_layout()
+        if isinstance(layout, Layout):
+            return layout.is_conj, layout.is_neg
+    return False, False
+
+
+def _toggle_conj_neg(x: IRNode, *, conj: bool = False, neg: bool = False) -> TensorBox:
+    """Wrap ``x`` with zero-copy ATen ``_conj`` / ``_neg_view`` fallbacks."""
+    cur: IRNode = x
+    for should_toggle, op in (
+        (conj, torch.ops.aten._conj.default),
+        (neg, torch.ops.aten._neg_view.default),
+    ):
+        if not should_toggle:
+            continue
+        realized = ExternKernel.realize_input(cur)
+        if not is_storage_and_layout(realized):
+            raise AssertionError(f"Expected storage_and_layout, got {type(realized)}")
+        _, old_layout = as_storage_and_layout(realized, freeze=True)
+        if isinstance(old_layout, MutationLayoutSHOULDREMOVE):
+            old_layout = old_layout.real_layout()
+        new_layout = FixedLayout(
+            old_layout.device,
+            old_layout.dtype,
+            old_layout.size,
+            old_layout.stride,
+            is_pinned=old_layout.is_pinned,
+            is_conj=(
+                (not old_layout.is_conj)
+                if op is torch.ops.aten._conj.default
+                else old_layout.is_conj
+            ),
+            is_neg=(
+                (not old_layout.is_neg)
+                if op is torch.ops.aten._neg_view.default
+                else old_layout.is_neg
+            ),
+        )
+        packed = FallbackKernel(
+            new_layout,
+            op,
+            [realized],
+            [],
+            lambda tensor_args, _: (list(tensor_args), {}),
+        )
+        if config.assume_unaligned_fallback_output or is_unaligned(realized):
+            V.graph.unaligned_buffers.add(packed.get_name())
+        cur = TensorBox.create(packed)
+    if not isinstance(cur, TensorBox):
+        return TensorBox.create(cur)
+    return cur
+
+
 @overload
 def ir_node_to_tensor(x: None, replace_symbols_with_hints: bool = False) -> None: ...
 
@@ -458,6 +522,11 @@ def ir_node_to_tensor(
         t = torch.empty_strided(
             size=size, stride=stride, dtype=dtype, device=device
         ).zero_()
+        is_conj, is_neg = _get_layout_conj_neg(x)
+        if is_conj:
+            torch._C._set_conj(t, True)
+        if is_neg:
+            torch._C._set_neg(t, True)
     return t
 
 
@@ -594,6 +663,8 @@ def try_match_insignificant_strides(
         new_stride,
         old_layout.offset,
         old_layout.is_pinned,
+        is_conj=old_layout.is_conj,
+        is_neg=old_layout.is_neg,
     )
     return TensorBox(ReinterpretView(data=storage, layout=new_layout))
 
@@ -4250,6 +4321,8 @@ class ExpandView(BaseView):
                 new_stride,
                 old_layout.offset,
                 old_layout.is_pinned,
+                is_conj=old_layout.is_conj,
+                is_neg=old_layout.is_neg,
             )
             return ReinterpretView(data=storage, layout=new_layout)
 
@@ -4305,6 +4378,8 @@ class PermuteView(BaseView):
                 [old_layout.stride[i] for i in dims],
                 old_layout.offset,
                 old_layout.is_pinned,
+                is_conj=old_layout.is_conj,
+                is_neg=old_layout.is_neg,
             )
             return ReinterpretView(data=storage, layout=new_layout)
 
@@ -4388,6 +4463,8 @@ class SqueezeView(BaseView):
                 new_stride,
                 old_layout.offset,
                 old_layout.is_pinned,
+                is_conj=old_layout.is_conj,
+                is_neg=old_layout.is_neg,
             )
             return ReinterpretView(data=storage, layout=new_layout)
 
@@ -4511,6 +4588,8 @@ class View(GenericView):
                 new_stride,
                 old_layout.offset,
                 old_layout.is_pinned,
+                is_conj=old_layout.is_conj,
+                is_neg=old_layout.is_neg,
             )
             return ReinterpretView(data=storage, layout=new_layout)
 
@@ -4604,6 +4683,8 @@ class View(GenericView):
                 new_stride,
                 old_layout.offset,
                 old_layout.is_pinned,
+                is_conj=old_layout.is_conj,
+                is_neg=old_layout.is_neg,
             )
             return ReinterpretView(data=storage, layout=new_layout)
 
@@ -5033,6 +5114,8 @@ class DtypeView(BaseView):
                 old_layout.stride,
                 old_layout.offset,
                 old_layout.is_pinned,
+                is_conj=old_layout.is_conj,
+                is_neg=old_layout.is_neg,
             )
             return ReinterpretView(data=storage, layout=new_layout)
         return DtypeView(data=x, target_dtype=new_dtype)
@@ -5186,6 +5269,8 @@ class SliceView(View):
                 new_stride,
                 old_layout.offset + old_layout.stride[dim] * start,
                 old_layout.is_pinned,
+                is_conj=old_layout.is_conj,
+                is_neg=old_layout.is_neg,
             )
             return ReinterpretView(data=storage, layout=new_layout)
 
@@ -5303,6 +5388,8 @@ class Layout(OutputSpec):
         stride: Sequence[Expr] | None = None,
         offset: Expr = Integer(0),
         is_pinned: bool = False,
+        is_conj: bool = False,
+        is_neg: bool = False,
     ) -> None:
         if stride is None:
             stride = FlexibleLayout.contiguous_strides(size)
@@ -5317,6 +5404,8 @@ class Layout(OutputSpec):
         self._stride = stride
         self._offset = offset
         self.is_pinned = is_pinned
+        self.is_conj = is_conj
+        self.is_neg = is_neg
         # is_pinned implies cpu
         if not ((not self.is_pinned) or (self.device.type == "cpu")):
             raise AssertionError("Only CPU tensors can be pinned")
@@ -5354,9 +5443,12 @@ class Layout(OutputSpec):
         is_pinned_str = ""
         if self.is_pinned:
             is_pinned_str = f", is_pinned={self.is_pinned}"
+        is_conj_str = ", is_conj=True" if self.is_conj else ""
+        is_neg_str = ", is_neg=True" if self.is_neg else ""
         return (
             f"{type(self).__name__}('{self.device.type}{device_index_str}', {self.dtype}, "
-            f"size={self.size}, stride={self.stride}{offset}{is_pinned_str})"
+            f"size={self.size}, stride={self.stride}{offset}{is_pinned_str}"
+            f"{is_conj_str}{is_neg_str})"
         )
 
     __repr__ = __str__
@@ -5366,13 +5458,18 @@ class Layout(OutputSpec):
 
     def get_example(self) -> torch.Tensor:
         with V.fake_mode:
-            return torch.empty_strided(
+            t = torch.empty_strided(
                 convert_shape_to_symint(self.size),
                 convert_shape_to_symint(self.stride),
                 dtype=self.dtype,
                 device=self.device,
                 pin_memory=self.is_pinned,
             )
+            if self.is_conj:
+                torch._C._set_conj(t, True)
+            if self.is_neg:
+                torch._C._set_neg(t, True)
+            return t
 
     def is_contiguous(self) -> bool:
         return is_contiguous_strides_for_shape(self.stride, self.size)
@@ -5586,6 +5683,8 @@ class Layout(OutputSpec):
             self.stride,
             self.offset,
             self.is_pinned,
+            is_conj=self.is_conj,
+            is_neg=self.is_neg,
         )
 
     def make_indexer(self) -> Callable[[Sequence[Expr]], Expr]:
@@ -5602,6 +5701,8 @@ class Layout(OutputSpec):
             and self.stride == other.stride
             and self.offset == other.offset
             and self.is_pinned == other.is_pinned
+            and self.is_conj == other.is_conj
+            and self.is_neg == other.is_neg
         )
 
     def storage_size(self) -> Expr:
@@ -5771,6 +5872,8 @@ class FlexibleLayout(Layout):
             new_stride,
             self.offset,
             self.is_pinned,
+            is_conj=self.is_conj,
+            is_neg=self.is_neg,
         )
 
     def as_exact_strides(
@@ -5787,6 +5890,8 @@ class FlexibleLayout(Layout):
             new_stride,
             self.offset,
             self.is_pinned,
+            is_conj=self.is_conj,
+            is_neg=self.is_neg,
         )
 
     def as_fill_order(self, order: Sequence[int]) -> FixedLayout:
@@ -5800,6 +5905,8 @@ class FlexibleLayout(Layout):
             new_stride,
             self.offset,
             self.is_pinned,
+            is_conj=self.is_conj,
+            is_neg=self.is_neg,
         )
 
     def as_same_order(self, stride: Sequence[_IntLike]) -> FixedLayout:
@@ -5813,6 +5920,8 @@ class FlexibleLayout(Layout):
             new_stride,
             self.offset,
             self.is_pinned,
+            is_conj=self.is_conj,
+            is_neg=self.is_neg,
         )
 
     def get_initial_free_symbol_uses(self) -> dict[tuple[str, bool], sympy.Symbol]:
@@ -5868,6 +5977,9 @@ class NonOwningLayout(Layout):
             layout.dtype,
             layout.size,
             layout.stride,
+            is_pinned=layout.is_pinned,
+            is_conj=layout.is_conj,
+            is_neg=layout.is_neg,
         )
         self.view = view
 
@@ -5930,6 +6042,8 @@ class CommBufferLayout(FixedLayout):
             stride=fixed.stride,
             offset=fixed.offset,
             is_pinned=fixed.is_pinned,
+            is_conj=fixed.is_conj,
+            is_neg=fixed.is_neg,
         )
         self.comm_buffer_type = comm_buffer_type
         self.group_name = group_name
@@ -8340,6 +8454,52 @@ class ExternKernel(InputsKernel):
 
     @staticmethod
     def copy_input(x: IRNode) -> TensorBox:
+        is_conj, is_neg = _get_layout_conj_neg(x)
+        if is_conj or is_neg:
+            # Pointwise codegen reads raw storage without respecting lazy
+            # conjugate/negative bits. Copy via ATen copy_ on a fresh buffer
+            # while preserving the lazy view bits via unflip/reflip.
+            can_realize_without_copy = is_storage_and_layout(x)
+            if not can_realize_without_copy and isinstance(x, TensorBox):
+                can_realize_without_copy = isinstance(
+                    x.data, (StorageBox, ReinterpretView)
+                )
+            if not can_realize_without_copy and isinstance(x, (BaseView, TensorBox)):
+                inner = x.data if isinstance(x, TensorBox) else x
+                if isinstance(inner, BaseView) and is_storage_and_layout(
+                    inner.unwrap_view()
+                ):
+                    try:
+                        x = TensorBox.create(
+                            ExternKernel.convert_to_reinterpret_view(inner)
+                        )
+                        can_realize_without_copy = True
+                    except NotImplementedError:
+                        pass
+            if can_realize_without_copy:
+                src = _toggle_conj_neg(x, conj=is_conj, neg=is_neg)
+                dst = torch._inductor.lowering.empty_strided(
+                    src.get_size(),
+                    FlexibleLayout.contiguous_strides(src.get_size()),
+                    dtype=src.get_dtype(),
+                    device=src.get_device_or_error(),
+                )
+                InplaceCopyFallback.create(dst, src)
+                return _toggle_conj_neg(dst, conj=is_conj, neg=is_neg)
+            if not is_conj and not x.get_dtype().is_complex:
+                pw = Pointwise.create(
+                    device=x.get_device(),
+                    dtype=x.get_dtype(),
+                    inner_fn=x.make_loader(),
+                    ranges=x.get_size(),
+                    origin_node=x.get_origin_node(),
+                    traceback=x.get_traceback(),
+                )
+                pw.realize()
+                return _toggle_conj_neg(pw, neg=True)
+            raise NotImplementedError(
+                "copy_input on non-strided view of complex/conjugated tensor"
+            )
         pw = Pointwise.create(
             device=x.get_device(),
             dtype=x.get_dtype(),
@@ -8598,6 +8758,7 @@ class ExternKernel(InputsKernel):
             )
             raise NotImplementedError
 
+        is_conj, is_neg = _get_layout_conj_neg(x_unwrap_view)
         return ReinterpretView(
             data=x.data,
             layout=FixedLayout(
@@ -8607,6 +8768,8 @@ class ExternKernel(InputsKernel):
                 stride=strides,
                 offset=offset,
                 is_pinned=False,
+                is_conj=is_conj,
+                is_neg=is_neg,
             ),
         )
 
@@ -8796,6 +8959,13 @@ class ExternKernel(InputsKernel):
             except NotImplementedError:
                 pass
 
+        is_conj, is_neg = _get_layout_conj_neg(x)
+        if is_conj or is_neg:
+            # Unflip lazy conj/neg view bits before slicing or copying so that
+            # ATen copy_ (InplaceCopyFallback) copies raw storage into the
+            # target strides, then restore the exact view bits below.
+            x = _toggle_conj_neg(x, conj=is_conj, neg=is_neg)
+
         # Preserve ExpandView representation that would be lost during copy_input
         # Without representation of the expand in inductor IR, in codegen we end up
         # launching a grid for the full size tensor and doing redundant computation
@@ -8816,9 +8986,10 @@ class ExternKernel(InputsKernel):
             for dim in expanded_dims:
                 x = torch._inductor.lowering.slice_(x, dim, 0, 1)
 
-        if x.get_dtype().is_complex:
-            # Triton signature codegen has no complex pointer dtype, so avoid
-            # materializing complex layout constraints through a pointwise copy.
+        if x.get_dtype().is_complex or is_conj or is_neg:
+            # Triton signature codegen has no complex pointer dtype, and
+            # pointwise copy_input reads raw storage without respecting lazy
+            # conj/neg bits, so materialize layout constraints via ATen copy_.
             if exact_strides is not None:
                 layout = FlexibleLayout(
                     x.get_device_or_error(), x.get_dtype(), x.get_size()
@@ -8869,7 +9040,10 @@ class ExternKernel(InputsKernel):
                 )
             x = torch._inductor.lowering.expand(x, orig_size)
             # the expand will sometimes may change insignificant strides, so match them back
-            return try_match_insignificant_strides(x, exact_strides)
+            x = try_match_insignificant_strides(x, exact_strides)
+
+        if is_conj or is_neg:
+            x = _toggle_conj_neg(x, conj=is_conj, neg=is_neg)
 
         return x
 
@@ -11000,6 +11174,8 @@ class FallbackKernel(ExternKernelAlloc):
             convert_shape_to_inductor(output.size()),
             convert_shape_to_inductor(output.stride()),
             is_pinned=is_pinned,
+            is_conj=output.is_conj(),
+            is_neg=output.is_neg(),
         )
 
     @classmethod
@@ -12233,14 +12409,18 @@ class InvokeSubgraph(ExternKernel):
                 if device is None:
                     raise AssertionError("Expected device is not None")
 
+                out_layout = output.get_layout()
+                out_is_conj, out_is_neg = _get_layout_conj_neg(output)
                 return MultiOutput(
                     FixedLayout(
                         device=device,
                         dtype=output.get_dtype(),
                         size=output.get_size(),
                         stride=output.get_stride(),
-                        offset=output.get_layout().offset,
-                        is_pinned=output.get_layout().is_pinned,
+                        offset=out_layout.offset,
+                        is_pinned=out_layout.is_pinned,
+                        is_conj=out_is_conj,
+                        is_neg=out_is_neg,
                     ),
                     invoke_subgraph,  # type: ignore[has-type]
                     [(list, ind)],
@@ -12423,6 +12603,8 @@ class Switch(ExternKernel):
                     raise AssertionError((i, r_o, b_o))
                 if r_o.get_layout().offset != b_o.get_layout().offset:
                     raise AssertionError((i, r_o, b_o))
+                if _get_layout_conj_neg(r_o) != _get_layout_conj_neg(b_o):
+                    raise AssertionError((i, r_o, b_o))
 
         # Determine device from operands and predicate
         # The predicate can be on a different device (e.g., CPU for control flow)
@@ -12460,6 +12642,8 @@ class Switch(ExternKernel):
                     stride=[_maybe_expr(sz) for sz in merged_output.stride()],
                     offset=output.get_layout().offset,
                     is_pinned=output.get_layout().is_pinned,
+                    is_conj=_get_layout_conj_neg(output)[0],
+                    is_neg=_get_layout_conj_neg(output)[1],
                 ),
                 switch,
                 [(list, i)],
@@ -12470,6 +12654,14 @@ class Switch(ExternKernel):
                 zip(ref_outputs, V.graph.current_node.meta["val"])
             )
         ]
+
+        for i, out in enumerate(outputs):
+            if any(
+                not isinstance(b_outputs[i], ShapeAsConstantBuffer)
+                and b_outputs[i].get_name() in branch.graph.unaligned_buffers  # type: ignore[union-attr]
+                for branch, b_outputs in zip(branches, branch_outputs)
+            ):
+                V.graph.unaligned_buffers.add(out.get_name())
 
         switch.outputs = outputs  # type: ignore[assignment]
 

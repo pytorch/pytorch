@@ -1702,8 +1702,16 @@ def forward(self, primals_0, primals_1, amax, log, tangents_0):
     @torch._dynamo.config.patch(inline_single_use_invoke_subgraph=False)
     def test_regional_inductor_conj_and_neg_view_operands(self):
         # Regression test: Inductor codegen must fall back to ATen for ops
-        # touching lazy conj/neg view bits rather than reading raw storage.
+        # touching lazy conj/neg view bits rather than reading raw storage, and
+        # preserve conj/neg bits across layout coercion and FallbackKernel meta.
+        import operator
+
+        from torch._inductor.compile_fx import compile_fx_inner
         from torch._inductor.decomposition import select_decomp_table
+        from torch._subclasses.fake_tensor import FakeTensorMode
+        from torch.fx import Graph, GraphModule
+
+        torch.manual_seed(0)
 
         nested_config = get_invoke_subgraph_compile_options()
         nested_config_with_decomps = get_invoke_subgraph_compile_options(
@@ -1731,14 +1739,29 @@ def forward(self, primals_0, primals_1, amax, log, tangents_0):
             bw_compiler=regional_inductor_invoke_subgraph,
         )
 
-        # Inference and training with torch._neg_view (including double toggle and mixed plain+neg)
-        for fn in (
-            lambda x: scale3(torch._neg_view(x)),
-            lambda x: double_neg_scale3(torch._neg_view(x)),
-            lambda x: scale3(x) * 2.0 + scale3(torch._neg_view(x)),
+        # Inference and training with torch._neg_view (including double toggle,
+        # mixed plain+neg, transposed, and expanded views).
+        for fn, x_base in (
+            (lambda x: scale3(torch._neg_view(x)), torch.tensor([1.0, 2.0, 3.0])),
+            (
+                lambda x: double_neg_scale3(torch._neg_view(x)),
+                torch.tensor([1.0, 2.0, 3.0]),
+            ),
+            (
+                lambda x: scale3(x) * 2.0 + scale3(torch._neg_view(x)),
+                torch.tensor([1.0, 2.0, 3.0]),
+            ),
+            (
+                lambda x: double_neg_scale3(torch._neg_view(x).t()),
+                torch.arange(6.0).reshape(2, 3),
+            ),
+            (
+                lambda x: double_neg_scale3(torch._neg_view(x).expand(4, 3)),
+                torch.tensor([1.0, 2.0, 3.0]),
+            ),
         ):
             for requires_grad in (False, True):
-                x_ref = torch.tensor([1.0, 2.0, 3.0], requires_grad=requires_grad)
+                x_ref = x_base.detach().clone().requires_grad_(requires_grad)
                 out_ref = fn(x_ref)
                 if requires_grad:
                     out_ref.sum().backward()
@@ -1771,6 +1794,44 @@ def forward(self, primals_0, primals_1, amax, log, tangents_0):
             self.assertEqual(out, out_ref)
             self.assertEqual(c.grad, c_ref.grad)
 
+        # InvokeSubgraph stride coercion (conv2d channels_last -> NCHW) on
+        # _neg_view operands must preserve is_neg under both top-level Inductor
+        # and regional_inductor_invoke_subgraph (forward + backward).
+        @torch.compiler.nested_compile_region
+        def ind_sum(x):
+            return x.sum()
+
+        @torch.compiler.nested_compile_region
+        def ind_double_neg_sum(x):
+            return (x._neg_view() * 3.0).sum()
+
+        w4d_base = torch.randn(2, 2, 1, 1)
+        x4d_base = torch.randn(1, 2, 4, 4)
+        for comp_backend, reg_fn in (
+            ("inductor", ind_sum),
+            ("inductor", ind_double_neg_sum),
+            (backend, double_neg_scale3),
+        ):
+            for requires_grad in (False, True):
+                fn_conv = lambda x, w: reg_fn(  # noqa: E731
+                    torch._neg_view(torch.nn.functional.conv2d(x, w))
+                )
+                x_ref = x4d_base.detach().clone().requires_grad_(requires_grad)
+                w_ref = w4d_base.detach().clone().requires_grad_(requires_grad)
+                out_ref = fn_conv(x_ref, w_ref)
+                if requires_grad:
+                    out_ref.sum().backward()
+
+                x = x4d_base.detach().clone().requires_grad_(requires_grad)
+                w = w4d_base.detach().clone().requires_grad_(requires_grad)
+                torch._dynamo.reset()
+                out = torch.compile(fn_conv, backend=comp_backend, fullgraph=True)(x, w)
+                if requires_grad:
+                    out.sum().backward()
+                    self.assertEqual(x.grad, x_ref.grad)
+                    self.assertEqual(w.grad, w_ref.grad)
+                self.assertEqual(out, out_ref)
+
         # Also verify top-level backend="inductor" on neg / conj+neg inputs and
         # non-contiguous view_as_complex on a negated real tensor.
         for fn, arg in (
@@ -1791,6 +1852,64 @@ def forward(self, primals_0, primals_1, amax, log, tangents_0):
             torch._dynamo.reset()
             out = torch.compile(fn, backend="inductor", fullgraph=True)(arg)
             self.assertEqual(out, fn(arg))
+
+        # Direct FX lowering: expanded resolve_neg / resolve_conj must propagate
+        # conj/neg bits through ir_node_to_tensor (top-level and invoke_subgraph),
+        # and lift_fresh_copy must fall back on is_neg inputs.
+        exp_neg = torch._neg_view(torch.tensor([1.0, 2.0, 3.0])).expand(4, 3)
+        exp_conj = torch.conj(torch.tensor([1.0 + 2.0j, 3.0 + 4.0j])).expand(4, 2)
+        for op, real_x in (
+            (torch.ops.aten.resolve_neg.default, exp_neg),
+            (torch.ops.aten.resolve_conj.default, exp_conj),
+            (
+                torch.ops.aten.lift_fresh_copy.default,
+                torch._neg_view(torch.tensor([1.0, 2.0, 3.0])),
+            ),
+        ):
+            ref = op(real_x)
+            with FakeTensorMode() as fm:
+                fake_x = fm.from_tensor(real_x)
+                fake_out = op(fake_x)
+                g = Graph()
+                p = g.placeholder("x")
+                p.meta["val"] = fake_x
+                n = g.call_function(op, (p,))
+                n.meta["val"] = fake_out
+                g.output((n,))
+                gm = GraphModule({}, g)
+                compiled = compile_fx_inner(gm, [fake_x])
+            out = compiled([real_x])[0]
+            self.assertEqual(out, ref)
+            self.assertEqual(out.stride(), ref.stride())
+
+        # Expanded resolve_neg inside invoke_subgraph under Inductor.
+        ref_res = torch.ops.aten.resolve_neg.default(exp_neg)
+        with FakeTensorMode() as fm:
+            fx_x = fm.from_tensor(exp_neg)
+            sg = Graph()
+            sp = sg.placeholder("a")
+            sp.meta["val"] = fx_x
+            sn = sg.call_function(torch.ops.aten.resolve_neg.default, (sp,))
+            sn.meta["val"] = torch.ops.aten.resolve_neg.default(fx_x)
+            sg.output((sn,))
+            sgm = GraphModule({}, sg)
+
+            g = Graph()
+            p = g.placeholder("x")
+            p.meta["val"] = fx_x
+            get_sg = g.get_attr("sg")
+            inv = g.call_function(
+                torch.ops.higher_order.invoke_subgraph, (get_sg, "sg_res_neg", p)
+            )
+            inv.meta["val"] = (sn.meta["val"],)
+            gi = g.call_function(operator.getitem, (inv, 0))
+            gi.meta["val"] = sn.meta["val"]
+            g.output((gi,))
+            gm = GraphModule({"sg": sgm}, g)
+            compiled = compile_fx_inner(gm, [fx_x])
+        out_res = compiled([exp_neg])[0]
+        self.assertEqual(out_res, ref_res)
+        self.assertEqual(out_res.stride(), ref_res.stride())
 
 
 @skipIfTorchDynamo("Not a suitable dynamo wrapped test")

@@ -415,8 +415,6 @@ class ScanOp(HigherOrderOperator):
 
 
 scan_op = ScanOp()
-scan_op.fallthrough(DispatchKey.Conjugate)
-scan_op.fallthrough(DispatchKey.Negative)
 
 
 def generic_scan(operator, init, xs, dim=0, additional_inputs=()):

@@ -354,6 +354,7 @@ class TestInvokeSubgraph(TestCase):
 
         x = x_ref.detach().clone().requires_grad_(True)
         w = w_ref.detach().clone().requires_grad_(True)
+        torch._dynamo.reset()
         backend = AotEagerAndRecordGraphs()
         cfn = torch.compile(fn, backend=backend, fullgraph=True)
         out = cfn(x, w)
@@ -388,6 +389,7 @@ class TestInvokeSubgraph(TestCase):
             )
 
         hop = torch.ops.higher_order.invoke_subgraph
+        torch.manual_seed(0)
         for fn in (fn_conj, fn_neg, fn_conj_real_imag):
             z_ref = torch.randn(4, 4, dtype=torch.complex64, requires_grad=True)
             out_ref = fn(z_ref)
@@ -5710,6 +5712,7 @@ class GraphModule(torch.nn.Module):
         def fn_same_conj(c):
             return reg(torch.conj(c)) + reg(torch.conj(c))
 
+        torch.manual_seed(0)
         c = torch.randn(4, 4, dtype=torch.complex64)
 
         for fn, expected_calls in (

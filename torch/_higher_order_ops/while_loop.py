@@ -138,8 +138,6 @@ class WhileLoopOp(HigherOrderOperator):
 
 
 while_loop_op = WhileLoopOp()
-while_loop_op.fallthrough(DispatchKey.Conjugate)
-while_loop_op.fallthrough(DispatchKey.Negative)
 
 
 def while_loop(cond_fn, body_fn, carried_inputs):
@@ -1001,8 +999,6 @@ class WhileLoopAutogradOp(torch.autograd.Function):
 
 
 while_loop_stack_output_op = WhileLoopStackOutputOp()
-while_loop_stack_output_op.fallthrough(DispatchKey.Conjugate)
-while_loop_stack_output_op.fallthrough(DispatchKey.Negative)
 
 while_loop_stack_output_op.py_impl(DispatchKey.CompositeExplicitAutograd)(
     functools.partial(while_loop_dense, stack_output=True)

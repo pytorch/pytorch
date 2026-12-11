@@ -69,8 +69,6 @@ class BaseHOP(HigherOrderOperator, abc.ABC):
         self.py_impl(DispatchKey.CompositeExplicitAutograd)(
             self._call_CompositeExplicitAutograd
         )
-        self.fallthrough(DispatchKey.Conjugate)
-        self.fallthrough(DispatchKey.Negative)
 
     def __call__(self, subgraph, *operands, **kwargs):
         if not isinstance(

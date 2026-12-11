@@ -148,8 +148,6 @@ class AssociativeScanOp(HigherOrderOperator):
 
 
 associative_scan_op = AssociativeScanOp()
-associative_scan_op.fallthrough(DispatchKey.Conjugate)
-associative_scan_op.fallthrough(DispatchKey.Negative)
 
 
 def associative_scan(

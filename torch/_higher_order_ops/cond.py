@@ -500,6 +500,7 @@ def _merge_output(
         "dim",
         "is_quantized",
         "is_conj",
+        "is_neg",
         "is_sparse",
         "storage_offset",
     }
@@ -707,9 +708,12 @@ def _merge_output(
     )
 
     with mode:
-        return torch.empty_strided(
+        res = torch.empty_strided(
             merged_size, merged_stride, dtype=a.dtype, device=a.device
         )
+        if a.is_neg():
+            torch._C._set_neg(res, True)
+        return res
 
 
 @cond_op.py_functionalize_impl

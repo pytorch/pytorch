@@ -107,8 +107,6 @@ class MapImpl(HigherOrderOperator):
 
 
 map_impl = MapImpl()
-map_impl.fallthrough(DispatchKey.Conjugate)
-map_impl.fallthrough(DispatchKey.Negative)
 
 
 def map(
