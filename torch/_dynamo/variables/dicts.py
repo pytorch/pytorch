@@ -47,6 +47,7 @@ from ..exc import (
     unimplemented,
     UnspecializeRestartAnalysis,
     Unsupported,
+    UserError,
 )
 from ..guards import (
     _ordered_dict_unique_enum_key,
@@ -169,6 +170,35 @@ def _guard_nan_key(key: VariableTracker, *, site_orig: str | None = None) -> Non
                 "hash differently because CPython uses object identity."
             ),
         )
+
+
+def _resolve_last_flag(tx: "InstructionTranslatorBase", flag: VariableTracker) -> bool:
+    # CPython resolves `last` with PyObject_IsTrue; generic_is_true mirrors that
+    # (constants, nb_bool, __len__, truthy). A SymBool flag is guarded and
+    # specialized. Truthiness that cannot be resolved at trace time graph
+    # breaks loudly instead of silently defaulting to True.
+    result = generic_is_true(tx, flag)
+    if isinstance(result, variables.SymNodeVariable):
+        try:
+            return bool(result.evaluate_expr())
+        except UserError:
+            pass
+    elif result.is_python_constant():
+        return result.as_python_constant()
+    unimplemented(
+        gb_type="OrderedDict move_to_end/popitem with non-constant last",
+        context="OrderedDict.move_to_end/popitem",
+        explanation=(
+            "Dynamo cannot determine the truthiness of the `last` argument "
+            "at trace time. CPython resolves `last` with PyObject_IsTrue and "
+            "the truthiness decides which end of the OrderedDict to operate "
+            f"on. Flag type: {flag.python_type_name()}."
+        ),
+        hints=[
+            "Pass a compile-time constant for the `last` argument.",
+            *graph_break_hints.SUPPORTABLE,
+        ],
+    )
 
 
 def _key_has_user_hash_or_eq(
@@ -1285,7 +1315,15 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
             tx.output.side_effects.mutation(self)
         if args:
             other = args[0]
-            if isinstance(other, ConstDictVariable):
+            if (
+                isinstance(other, OrderedDictVariable)
+                and other.storage_only_items is not None
+            ):
+                keys = generic_getattr(tx, other, "keys").call_function(tx, [], {})
+                for key in unpack_iterable(tx, keys):
+                    value = generic_getitem(tx, other, key)
+                    self._store_item(HashableTracker(key), value)
+            elif isinstance(other, ConstDictVariable):
                 # NB - Guard on all the keys of the other dict to ensure
                 # correctness.
                 other_name = (
@@ -1940,10 +1978,10 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
             raise_observed_exception(KeyError, tx)
 
         last = True
-        if len(args) == 2 and args[0].is_python_constant():
-            last = args[1].as_python_constant()
-        if "last" in kwargs and kwargs["last"].is_python_constant():
-            last = kwargs["last"].as_python_constant()
+        if len(args) == 2:
+            last = _resolve_last_flag(tx, args[1])
+        if "last" in kwargs:
+            last = _resolve_last_flag(tx, kwargs["last"])
 
         self.items.move_to_end(self._hashable_key(args[0]), last=last)
         return ConstantVariable.create(None)
@@ -1961,10 +1999,10 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
             )
 
         last = True
-        if len(args) == 1 and args[0].is_python_constant():
-            last = args[0].as_python_constant()
-        if "last" in kwargs and kwargs["last"].is_python_constant():
-            last = kwargs["last"].as_python_constant()
+        if len(args) == 1:
+            last = _resolve_last_flag(tx, args[0])
+        if "last" in kwargs:
+            last = _resolve_last_flag(tx, kwargs["last"])
 
         k, v = self.items.popitem(last=last)
         invalidate_key_summary(self.items)

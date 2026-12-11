@@ -4813,6 +4813,32 @@ class TestGuardSerialization(TestGuardSerializationBase):
                 collections.OrderedDict([(_Mode.FAST, 5)]),
             )
 
+    def test_ordered_dict_lookup_layout_cannot_be_filtered_when_saving(self):
+        class Key:
+            def __init__(self, query=False):
+                self.query = query
+
+            def __hash__(self):
+                return 7
+
+            def __eq__(self, other):
+                return self is other or other.query
+
+        def fn(x, mapping, key):
+            return x + mapping[key]
+
+        a, b, removed, query = Key(), Key(), Key(), Key(query=True)
+        normal = collections.OrderedDict([(a, 5), (b, 8)])
+        shifted = collections.OrderedDict([(removed, 0), (a, 5)])
+        del shifted[removed]
+        shifted[b] = 8
+        x = torch.ones(1)
+        self.assertEqual(fn(x, normal, query), x + 5)
+        self.assertEqual(fn(x, shifted, query), x + 8)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        with self.assertRaisesRegex(PackageError, "ORDERED_DICT_STORED_HASHES"):
+            compiled.aot_compile(((x, normal, query), {}))
+
     @parametrize("reordered", [False, True])
     def test_native_ordered_dict_order(self, reordered):
         def install_order_guard(ctx):

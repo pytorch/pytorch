@@ -1054,6 +1054,20 @@ def _reject_reuse(reason: str, *args: object, exc_info: bool = False) -> bool:
     return False
 
 
+def _range_implies_shape_guard(env: ShapeEnv, expr: sympy.Basic) -> bool:
+    # A bound on one symbol only needs the corresponding interval endpoint.
+    if isinstance(expr, (sympy.Ge, sympy.Gt, sympy.Le, sympy.Lt)):
+        if isinstance(expr.rhs, sympy.Symbol) and isinstance(expr.lhs, sympy.Integer):
+            expr = expr.reversed
+        if isinstance(expr.lhs, sympy.Symbol) and isinstance(expr.rhs, sympy.Integer):
+            bounds = env.var_to_range[expr.lhs]
+            endpoint = (
+                bounds.lower if isinstance(expr, (sympy.Ge, sympy.Gt)) else bounds.upper
+            )
+            return expr.func(endpoint, expr.rhs) is sympy.true
+    return env.bound_sympy(expr).lower is sympy.true
+
+
 def _shape_guards_match(env: ShapeEnv, match: SubgraphReuseMatch) -> bool:
     for predicate in match.entry.shape_guards:
         try:
@@ -1063,7 +1077,7 @@ def _shape_guards_match(env: ShapeEnv, match: SubgraphReuseMatch) -> bool:
         if expr == predicate:
             continue
         if expr.free_symbols <= env.var_to_range.keys():
-            if env.bound_sympy(expr).lower is sympy.true:
+            if _range_implies_shape_guard(env, expr):
                 continue
             if env.has_guarding_hint(expr) and env.guarding_hint_or_throw(expr):
                 match.pending_shape_guards.append(expr)
