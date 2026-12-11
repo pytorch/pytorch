@@ -2948,8 +2948,14 @@ class TritonTemplateKernel(TritonKernel):
                 if dep.name in produced or dep.name in inputs:
                     continue
                 buf = V.graph.try_get_buffer(dep.name)
-                if buf is not None and self._is_full_tile_tma_layout(
-                    dep.name, layout := buf.get_layout()
+                # A graph input's data pointer may be unaligned (e.g. a slice)
+                # with a layout offset of 0; only is_unaligned knows.
+                if (
+                    buf is not None
+                    and not ir.is_unaligned(buf)
+                    and self._is_full_tile_tma_layout(
+                        dep.name, layout := buf.get_layout()
+                    )
                 ):
                     inputs[dep.name] = staged * layout.dtype.itemsize
         return list(inputs.items())
