@@ -1620,11 +1620,9 @@ class TestBlackwellAutoWSConfigs(TestCase):
     @parametrize("num_warps", (2, 4))
     @parametrize("use_meta_ws", (False, True))
     @parametrize("supported", (False, True))
-    @parametrize("enabled", (False, True))
-    def test_smem_operand_ring_first(self, num_warps, use_meta_ws, supported, enabled):
+    def test_smem_operand_ring_first(self, num_warps, use_meta_ws, supported):
         # autoWS configs ask the memory planner to grow the MMA operand ring
-        # before the epilogue staging ring, when the Triton build supports it,
-        # unless the config turns it off (it is on by default).
+        # before the epilogue staging ring, when the Triton build supports it.
         mat1, mat2 = mock.Mock(), mock.Mock()
         mat1.get_dtype.return_value = torch.bfloat16
         mat2.get_dtype.return_value = torch.bfloat16
@@ -1640,11 +1638,7 @@ class TestBlackwellAutoWSConfigs(TestCase):
             "FLATTEN": False,
             "USE_META_WS": use_meta_ws,
         }
-        self.assertTrue(config.triton.blackwell_persistent_smem_operand_ring_first)
         with (
-            config.patch(
-                {"triton.blackwell_persistent_smem_operand_ring_first": enabled}
-            ),
             mock.patch.dict(BaseHeuristicSingleton._instances, clear=True),
             mock.patch(
                 "torch._inductor.heuristics.template.triton.has_smem_operand_ring_first",
@@ -1672,7 +1666,7 @@ class TestBlackwellAutoWSConfigs(TestCase):
         # num_warps < 4 turns warp specialization off for the config.
         self.assertEqual(
             configs[0]["SMEM_OPERAND_RING_FIRST"],
-            enabled and use_meta_ws and supported and num_warps >= 4,
+            use_meta_ws and supported and num_warps >= 4,
         )
 
 
