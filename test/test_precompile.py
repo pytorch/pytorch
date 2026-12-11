@@ -5093,6 +5093,66 @@ class TestPrecompileDynamoCapture(TestCase):
         self.assertEqual(y, fn(self.model, self.x2))
         self._serve_in_fresh_process([((self.x2,), {}, y)], mode=mode)
 
+    def test_assume_constant_result_tensor_frame_is_bypassed(self):
+        name = f"precompile_assume_const_{uuid.uuid4().hex}"
+        with open(os.path.join(self.dir, name + ".py"), "w") as f:
+            f.write(
+                "import torch\n"
+                "\n"
+                "@torch._dynamo.assume_constant_result\n"
+                "def get_const():\n"
+                "    return torch.ones(4)\n"
+                "\n"
+                "def helper(x):\n"
+                "    return x.sin() + get_const()\n"
+                "\n"
+                "def step(x):\n"
+                "    y = x + 1\n"
+                "    torch._dynamo.graph_break()\n"
+                "    return helper(y)\n"
+            )
+        self.addCleanup(sys.modules.pop, name, None)
+        importlib.invalidate_caches()
+        step = importlib.import_module(name).step
+
+        x = torch.randn(4)
+        expected = step(x)
+        # The frame that installs the tensor constant cannot be packaged; with
+        # require_complete on, the capture names it rather than serving it as
+        # plain Python.
+        with self.assertRaisesRegex(PrecompileError, "bypassed"):
+            with self._capture(step, backend="eager") as cap:
+                self.assertEqual(cap(x), expected)
+        tracer = DynamoTracer(require_complete=False)
+        with self._capture(step, tracer=tracer, backend="eager") as cap:
+            self.assertEqual(cap(x), expected)
+            summary = cap.summary()
+        self.assertTrue(summary.bypassed, str(summary))
+        # The bypassed continuation has no variant to serve, so in a fresh
+        # process the loaded artifact refuses a call that reaches it instead of
+        # running it as plain Python.
+        script = (
+            "import importlib, sys, torch\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "importlib.import_module(sys.argv[2])\n"
+            "f = torch.compiler.precompile.load(sys.argv[3], sys.argv[4])\n"
+            "try:\n"
+            "    f(torch.ones(4))\n"
+            "except Exception as e:\n"
+            "    assert 'no variant of it to serve' in str(e), str(e)\n"
+            "else:\n"
+            "    raise AssertionError('expected a refusal')\n"
+            "print('refused')\n"
+        )
+        out = subprocess.run(
+            [sys.executable, "-c", script, self.dir, name, self.artifact, self.cache],
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("refused", out.stdout)
+
     def test_capture_takes_pathlike_paths(self):
         import pathlib
 

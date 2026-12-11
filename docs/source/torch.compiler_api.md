@@ -106,7 +106,7 @@ on by default, raise `PrecompileError` instead of writing:
 
 | Gate | Refuses to write when | Turning it off means |
 |---|---|---|
-| `require_complete` | a capture call raised, nothing compiled to a graph, a frame ran but produced no guarded code, or a frame was bypassed because its guards could not be serialized | The partial artifact is written, and `PrecompileSummary` lists the gaps. A frame that only dispatches to compiled children is harmless; a call that needs a missing frame is a miss. |
+| `require_complete` | a capture call raised, nothing compiled to a graph, a frame ran but produced no guarded code, or a frame was bypassed because its guards could not be serialized or it used a construct a package cannot carry (for example an `assume_constant_result` tensor constant) | The partial artifact is written, and `PrecompileSummary` lists the gaps. A frame that only dispatches to compiled children is harmless; a call that needs a missing frame is a miss. |
 | `require_no_risky_drops` | a guard the serializer had to drop told captured variants apart, sits on a slot configuration chooses (an attribute, closure cell or aliased import holding a function), or was discarded by your `guard_filter_fn` | No load checks that slot, so a different value in the serving process silently selects the wrong variant instead of raising. Safe only when the capture and the serving process run the same code and configuration. |
 
 Turning a gate off does not make serving more forgiving: it moves the failure from the
