@@ -4,6 +4,7 @@ import abc
 import builtins
 import collections
 import collections.abc
+import contextlib
 import copy
 import dataclasses
 import dis
@@ -4138,6 +4139,124 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         opt_fn = torch.compile(fn, backend=cnts)
         self.assertTrue(same(opt_fn(obj, x), fn(obj, x)))
 
+    def test_user_getattribute_getattr_no_retry(self):
+        calls = []
+
+        class C:
+            attr = 3
+
+            def __getattribute__(self, name):
+                if name == "attr":
+                    calls.append("getattribute")
+                    raise AttributeError("getter rejected attr")
+                return object.__getattribute__(self, name)
+
+            def __getattr__(self, name):
+                calls.append("getattr")
+                return 7
+
+        def fn(x, obj):
+            return x + obj.attr + getattr(obj, "attr")
+
+        x = torch.ones(2)
+        self.assertEqual(fn(x, C()), x + 14)
+        expected_calls = ["getattribute", "getattr"] * 2
+        self.assertEqual(calls, expected_calls)
+        calls.clear()
+
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        for i in range(2):
+            self.assertEqual(compiled(x, C()), x + 14)
+            self.assertEqual(calls, expected_calls * (i + 1))
+
+    @parametrize("new_instance", [False, True])
+    def test_user_getattr_after_descriptor_attribute_error(self, new_instance):
+        calls = []
+
+        class C:
+            @property
+            def attr(self):
+                calls.append("descriptor")
+                raise AttributeError("descriptor rejected attr")
+
+            def __getattr__(self, name):
+                calls.append("getattr")
+                return 7
+
+        def fn(x, obj):
+            instance = C() if new_instance else obj
+            return x + instance.attr + getattr(instance, "attr")
+
+        x = torch.ones(2)
+        self.assertEqual(fn(x, C()), x + 14)
+        expected_calls = ["descriptor", "getattr"] * 2
+        self.assertEqual(calls, expected_calls)
+        calls.clear()
+
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        for i in range(2):
+            self.assertEqual(compiled(x, C()), x + 14)
+            self.assertEqual(calls, expected_calls * (i + 1))
+
+    def test_user_getattribute_preserves_attribute_error(self):
+        class C:
+            attr = 3
+
+            def __getattribute__(self, name):
+                if name == "attr":
+                    raise AttributeError("getter rejected attr", name=name, obj=self)
+                return object.__getattribute__(self, name)
+
+        def fn(x, obj):
+            try:
+                return x + obj.attr, (), None, False
+            except AttributeError as error:
+                return x + 1, error.args, error.name, error.obj is obj
+
+        x = torch.ones(2)
+        expected = (x + 1, ("getter rejected attr",), "attr", True)
+        self.assertEqual(fn(x, C()), expected)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(x, C()), expected)
+
+    @parametrize("override_getattribute", [False, True])
+    def test_user_getattr_preserves_attribute_error(self, override_getattribute):
+        calls = []
+
+        class C:
+            def __getattr__(self, name):
+                calls.append("getattr")
+                raise AttributeError("hook rejected attr", name=name, obj=self)
+
+        if override_getattribute:
+
+            def getattribute(self, name):
+                if name == "attr":
+                    calls.append("getattribute")
+                    raise AttributeError("getter rejected attr")
+                return object.__getattribute__(self, name)
+
+            C.__getattribute__ = getattribute
+
+        def fn(x, obj):
+            try:
+                return x + obj.attr, (), None, False
+            except AttributeError as error:
+                return x + 1, error.args, error.name, error.obj is obj
+
+        x = torch.ones(2)
+        expected = (x + 1, ("hook rejected attr",), "attr", True)
+        self.assertEqual(fn(x, C()), expected)
+        expected_calls = (
+            ["getattribute", "getattr"] if override_getattribute else ["getattr"]
+        )
+        self.assertEqual(calls, expected_calls)
+        calls.clear()
+
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(x, C()), expected)
+        self.assertEqual(calls, expected_calls)
+
     def test_nn_module_getattr(self):
         class MyMod(torch.nn.Module):
             def __init__(self) -> None:
@@ -4413,6 +4532,1291 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         self.assertEqual(result.b, x - 1)
         self.assertEqual(cnt.frame_count, 1)
         self.assertEqual(cnt.op_count, 2)
+
+    @torch._dynamo.config.patch(enable_trace_load_build_class=True)
+    def test_dataclass_instance_pending_class_metadata(self):
+        def fn(x):
+            @dataclasses.dataclass
+            class C:
+                a: int
+
+            obj = C(3)
+            fields = dataclasses.fields(obj)
+            return (
+                x + dataclasses.asdict(obj)["a"] + dataclasses.replace(obj, a=4).a,
+                fields[0] is C.__dataclass_fields__["a"],
+                obj.__match_args__,
+            )
+
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        for x in (torch.ones(2), torch.zeros(2)):
+            self.assertEqual(compiled(x), fn(x))
+
+    @parametrize("inherited", [False, True])
+    def test_class_pending_attribute_deletion(self, inherited):
+        class Base:
+            attr = 7
+
+        class C(Base):
+            attr = 3
+
+        if not inherited:
+            del Base.attr
+
+        def fn(x):
+            del C.attr
+            return x + getattr(C, "attr", 11), hasattr(C, "attr")
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x = torch.ones(2)
+        for _ in range(2):
+            C.attr = 3
+            self.assertEqual(compiled(x), (x + (7 if inherited else 11), inherited))
+            self.assertNotIn("attr", C.__dict__)
+        self.assertEqual(counter.frame_count, 1)
+
+    @parametrize("access_class", [False, True])
+    @parametrize("initially_inherited", [False, True])
+    def test_class_pending_deletion_hasattr_membership(
+        self, access_class, initially_inherited
+    ):
+        class Base:
+            pass
+
+        class C(Base):
+            attr = 3
+
+        if initially_inherited:
+            Base.attr = 7
+        obj = C()
+
+        def fn(x):
+            del C.attr
+            return x + hasattr(C if access_class else obj, "attr")
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x = torch.ones(2)
+        self.assertEqual(compiled(x), x + initially_inherited)
+        self.assertEqual(counter.frame_count, 1)
+        if initially_inherited:
+            del Base.attr
+        else:
+            Base.attr = 7
+        for _ in range(2):
+            C.attr = 3
+            self.assertEqual(compiled(x), x + (not initially_inherited))
+            self.assertEqual(counter.frame_count, 2)
+            self.assertNotIn("attr", C.__dict__)
+
+    def test_class_pending_deletion_hasattr_descriptor_type(self):
+        class Base:
+            attr = 7
+
+        class C(Base):
+            attr = 3
+
+        class Descriptor:
+            __get__ = None
+
+        def fn(x):
+            del C.attr
+            return x + hasattr(C, "attr")
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter)
+        x = torch.ones(2)
+        self.assertEqual(compiled(x), x + 1)
+        self.assertEqual(counter.frame_count, 1)
+        Base.attr = Descriptor()
+        C.attr = 3
+        with self.assertRaisesRegex(TypeError, "'NoneType' object is not callable"):
+            compiled(x)
+
+    def test_class_pending_function_descriptor(self):
+        class C:
+            pass
+
+        def fn(x):
+            def method(self, value):
+                return value + 1
+
+            C.method = method
+            return C.method is method, hasattr(C, "method"), C().method(x)
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        for x in (torch.ones(2), torch.zeros(2)):
+            self.assertEqual(compiled(x), (True, True, x + 1))
+        self.assertEqual(counter.frame_count, 1)
+
+    @parametrize("access_class", [False, True])
+    def test_instance_pending_class_callable_descriptor_getter(self, access_class):
+        events = []
+
+        class Getter:
+            def __call__(self, descriptor, instance, owner):
+                events.append(("call", descriptor, instance, owner))
+                return 3
+
+            def __get__(self, instance, owner):
+                events.append(("get", instance, owner))
+                return lambda *args: 99
+
+        class Descriptor:
+            __get__ = Getter()
+
+        class Base:
+            pass
+
+        class C(Base):
+            pass
+
+        descriptor = Descriptor()
+        obj = C()
+
+        def fn(x):
+            Base.attr = descriptor
+            return x + (C.attr if access_class else obj.attr)
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        for x in (torch.ones(2), torch.zeros(2)):
+            events.clear()
+            self.assertEqual(compiled(x), x + 3)
+            self.assertEqual(
+                events, [("call", descriptor, None if access_class else obj, C)]
+            )
+            self.assertIs(Base.__dict__["attr"], descriptor)
+        self.assertEqual(counter.frame_count, 1)
+        self.assertEqual(counter.op_count, 1)
+
+    @parametrize("construct_inside", [False, True])
+    def test_instance_pending_class_descriptor_get_rebind(self, construct_inside):
+        class Descriptor:
+            def __get__(self, instance, owner):
+                return 1
+
+        class C:
+            pass
+
+        obj = C()
+        descriptor = Descriptor()
+
+        def fn(x):
+            C.attr = Descriptor() if construct_inside else descriptor
+            return x + obj.attr
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x = torch.ones(2)
+        self.assertEqual(compiled(x), x + 1)
+        self.assertEqual(counter.frame_count, 1)
+
+        def replacement(self, instance, owner):
+            return 9
+
+        Descriptor.__get__ = replacement
+        for x in (torch.ones(2), torch.zeros(2)):
+            self.assertEqual(compiled(x), x + 9)
+            self.assertIsInstance(C.__dict__["attr"], Descriptor)
+        self.assertEqual(counter.frame_count, 2)
+        self.assertEqual(counter.op_count, 2)
+
+    @parametrize("wrapper_kind", ["lru_cache", "inline"])
+    @parametrize("pending", [False, True])
+    def test_instance_pending_class_unbound_wrapper_method(self, wrapper_kind, pending):
+        def target(self, value):
+            return value + self.marker
+
+        if wrapper_kind == "lru_cache":
+            wrapper = functools.lru_cache(0)(target)
+        else:
+
+            @functools.wraps(target)
+            def wrapper(*args, **kwargs):
+                return target(*args, **kwargs)
+
+            wrapper._torchdynamo_inline = target
+
+        class C:
+            marker = 7
+
+        obj = C()
+        obj.marker = 19
+        if not pending:
+            C.attr = wrapper
+
+        def fn(x):
+            if pending:
+                C.attr = wrapper
+            bound = obj.attr
+            alias = bound
+            return (
+                bound(x),
+                bound is alias,
+                C.attr is wrapper,
+                bound.__self__ is obj,
+                bound.__func__ is wrapper,
+                bound.__func__,
+                bound.__self__,
+            )
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        for x in (torch.ones(2), torch.zeros(2)):
+            result = compiled(x)
+            self.assertEqual(result[:-2], (x + 19, True, True, True, True))
+            self.assertIs(result[-2], wrapper)
+            self.assertIs(result[-1], obj)
+            self.assertIs(C.attr, wrapper)
+            self.assertIs(obj.attr.__self__, obj)
+            self.assertIs(obj.attr.__func__, wrapper)
+        self.assertEqual(counter.frame_count, 1)
+        self.assertEqual(counter.op_count, 1)
+
+    @parametrize("receiver_hash", ["stable", "raising", "unhashable"])
+    @parametrize("new_receiver", [False, True])
+    def test_instance_pending_class_plain_method_hash(
+        self, receiver_hash, new_receiver
+    ):
+        events = []
+
+        class C:
+            def __hash__(self):
+                events.append("hash")
+                if receiver_hash == "raising":
+                    raise RuntimeError("method hash must ignore receiver __hash__")
+                return 17
+
+            def __eq__(self, other):
+                events.append("eq")
+                return True
+
+        if receiver_hash == "unhashable":
+            C.__hash__ = None
+
+        def target(self):
+            return 7
+
+        C.attr = target
+        obj, other = C(), C()
+
+        def fn(x):
+            C.attr = target
+            receiver = C() if new_receiver else obj
+            first = receiver.attr
+            independent = receiver.attr
+            return (
+                x + ({first: 7}.get(independent, 99) + len(events)),
+                hash(first) == hash(independent),
+                first.__hash__() == hash(independent),
+                independent in {first},
+                first == independent,
+                first == other.attr,
+            )
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        for x in (torch.ones(2), torch.zeros(2)):
+            self.assertEqual(compiled(x), (x + 7, True, True, True, True, False))
+            self.assertEqual(events, [])
+        self.assertEqual(counter.frame_count, 1)
+        self.assertEqual(counter.op_count, 1)
+
+        def escape_hash(x):
+            C.attr = target
+            receiver = C() if new_receiver else obj
+            return x + 1, hash(receiver.attr)
+
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.Unsupported, "Reconstruction of FakeIdVariable"
+        ):
+            torch.compile(escape_hash, backend="eager", fullgraph=True)(torch.ones(2))
+
+    @parametrize("tensor_closure", [False, True])
+    def test_instance_pending_class_nested_method_hash(self, tensor_closure):
+        class C:
+            pass
+
+        obj = C()
+
+        def fn(x):
+            payload = x if tensor_closure else 3
+
+            def factory():
+                def target(self):
+                    return payload
+
+                return target
+
+            target = factory()
+            distinct = factory()
+            C.attr = target
+            C.alias = target
+            C.distinct = distinct
+            first = obj.attr
+            independent = obj.attr
+            alias = obj.alias
+            other = obj.distinct
+            return (
+                x + {first: 7}.get(independent, 99),
+                hash(first) == hash(independent),
+                first == independent,
+                first.__eq__(independent),
+                independent in {first},
+                C.attr is target,
+                (
+                    first == alias,
+                    alias == first,
+                    first != alias,
+                    alias != first,
+                    first.__eq__(alias),
+                    alias.__eq__(first),
+                    first.__ne__(alias),
+                    alias.__ne__(first),
+                    first == other,
+                    other == first,
+                    first != other,
+                    other != first,
+                    first.__eq__(other),
+                    other.__eq__(first),
+                    first.__ne__(other),
+                    other.__ne__(first),
+                ),
+            )
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        for x in (torch.ones(2), torch.zeros(2)):
+            self.assertEqual(
+                compiled(x),
+                (
+                    x + 7,
+                    True,
+                    True,
+                    True,
+                    True,
+                    True,
+                    (
+                        True,
+                        True,
+                        False,
+                        False,
+                        True,
+                        True,
+                        False,
+                        False,
+                        False,
+                        False,
+                        True,
+                        True,
+                        False,
+                        False,
+                        True,
+                        True,
+                    ),
+                ),
+            )
+            stored = C.__dict__["attr"]
+            distinct = C.__dict__["distinct"]
+            self.assertIs(C.__dict__["alias"], stored)
+            self.assertIsNot(distinct, stored)
+            self.assertIs(distinct.__code__, stored.__code__)
+            if tensor_closure:
+                self.assertIs(stored(obj), x)
+                self.assertIs(distinct(obj), x)
+            else:
+                self.assertEqual(stored(obj), 3)
+                self.assertEqual(distinct(obj), 3)
+        self.assertEqual(counter.frame_count, 1)
+        self.assertEqual(counter.op_count, 1)
+
+    @parametrize("wrapper_kind", ["lru_cache", "inline"])
+    @parametrize("new_receiver", [False, True])
+    def test_instance_pending_class_wrapper_method_identity_hash(
+        self, wrapper_kind, new_receiver
+    ):
+        events = []
+
+        class C:
+            def __hash__(self):
+                events.append("hash")
+                raise RuntimeError("method hash must ignore receiver __hash__")
+
+            def __eq__(self, other):
+                events.append("eq")
+                return True
+
+        def target(self):
+            return 7
+
+        if wrapper_kind == "lru_cache":
+            wrapper = functools.lru_cache(0)(target)
+        else:
+
+            @functools.wraps(target)
+            def wrapper(*args, **kwargs):
+                return target(*args, **kwargs)
+
+            wrapper._torchdynamo_inline = target
+
+        wrapper.__doc__ = "wrapper protocol doc"
+        wrapper.__name__ = "wrapped_name"
+        C.plain = target
+        obj, other = C(), C()
+
+        def fn(x):
+            C.attr = wrapper
+            receiver = C() if new_receiver else obj
+            first = receiver.attr
+            alias = first
+            independent = receiver.attr
+            return (
+                x + {first: 1}.get(independent, 99),
+                first is alias,
+                first is independent,
+                first is wrapper,
+                first is C.attr,
+                first == independent,
+                first == other.attr,
+                first != other.attr,
+                first == receiver.plain,
+                receiver.plain == first,
+                hash(first) == hash(independent),
+                independent in {first},
+                first.__eq__(independent),
+                first.__ne__(independent),
+                first.__eq__(other.attr),
+                first.__eq__(wrapper) is NotImplemented,
+                first.__eq__(receiver.plain),
+                first.__hash__() == hash(independent),
+                first.__doc__,
+                first.__name__,
+            )
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        for x in (torch.ones(2), torch.zeros(2)):
+            self.assertEqual(
+                compiled(x),
+                (
+                    x + 1,
+                    True,
+                    False,
+                    False,
+                    False,
+                    True,
+                    False,
+                    True,
+                    False,
+                    False,
+                    True,
+                    True,
+                    True,
+                    False,
+                    False,
+                    True,
+                    False,
+                    True,
+                    "wrapper protocol doc",
+                    "wrapped_name",
+                ),
+            )
+            self.assertEqual(events, [])
+        self.assertEqual(counter.frame_count, 1)
+        self.assertEqual(counter.op_count, 1)
+
+        def escape_hash(x):
+            C.attr = wrapper
+            receiver = C() if new_receiver else obj
+            return x + 1, hash(receiver.attr)
+
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.Unsupported, "Reconstruction of FakeIdVariable"
+        ):
+            torch.compile(escape_hash, backend="eager", fullgraph=True)(torch.ones(2))
+
+    @parametrize("wrapper_kind", ["lru_cache", "inline"])
+    @parametrize("lookup", ["static", "inherited", "pending"])
+    @torch._dynamo.config.patch(generate_pycode=True)
+    def test_instance_pending_class_wrapper_func_pycode(self, wrapper_kind, lookup):
+        def target(self):
+            return 7
+
+        if wrapper_kind == "lru_cache":
+            wrapper = functools.lru_cache(0)(target)
+        else:
+
+            @functools.wraps(target)
+            def wrapper(*args, **kwargs):
+                return target(*args, **kwargs)
+
+            wrapper._torchdynamo_inline = target
+
+        class Base:
+            pass
+
+        class C(Base):
+            pass
+
+        if lookup == "static":
+            C.attr = wrapper
+        elif lookup == "inherited":
+            Base.attr = wrapper
+        obj = C()
+
+        def fn(x):
+            if lookup == "pending":
+                C.attr = wrapper
+            return x + 1, obj.attr.__func__
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        for x in (torch.ones(2), torch.zeros(2)):
+            result, raw = compiled(x)
+            self.assertEqual(result, x + 1)
+            self.assertIs(raw, wrapper)
+        self.assertEqual(counter.frame_count, 1)
+        self.assertEqual(counter.op_count, 1)
+
+    @parametrize("wrapper_kind", ["lru_cache", "inline"])
+    @parametrize("graph_break", [False, True])
+    @parametrize("generate_pycode", [False, True])
+    def test_instance_pending_class_unbound_wrapper_method_escape(
+        self, wrapper_kind, graph_break, generate_pycode
+    ):
+        def target(self, value):
+            return value + self.marker
+
+        if wrapper_kind == "lru_cache":
+            wrapper = functools.lru_cache(0)(target)
+        else:
+
+            @functools.wraps(target)
+            def wrapper(*args, **kwargs):
+                return target(*args, **kwargs)
+
+            wrapper._torchdynamo_inline = target
+
+        class C:
+            marker = 7
+
+        obj = C()
+        obj.marker = 19
+
+        def fn(x):
+            C.attr = wrapper
+            bound = obj.attr
+            alias = bound
+            result = x + 1
+            if graph_break:
+                torch._dynamo.graph_break()
+            return result + 1, bound, alias, obj.attr
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=not graph_break)
+        retained = []
+        with torch._dynamo.config.patch(generate_pycode=generate_pycode):
+            for x in (torch.ones(2), torch.zeros(2)):
+                result, bound, alias, independent = compiled(x)
+                self.assertEqual(result, x + 2)
+                self.assertIs(bound, alias)
+                self.assertIsNot(bound, independent)
+                for method in (bound, independent):
+                    self.assertIsInstance(method, types.MethodType)
+                    self.assertIs(method.__self__, obj)
+                    self.assertIs(method.__func__, wrapper)
+                self.assertIs(C.attr, wrapper)
+                C.attr = lambda self, value: value - 99
+                retained.extend((bound, independent))
+                for method in retained:
+                    self.assertEqual(method(x), x + 19)
+        self.assertIsNot(retained[0], retained[2])
+        self.assertEqual(counter.frame_count, 2 if graph_break else 1)
+        self.assertEqual(counter.op_count, 2)
+
+    @parametrize("wrapper_kind", ["lru_cache", "inline"])
+    def test_instance_pending_class_bound_wrapper_method(self, wrapper_kind):
+        def wrap(fn):
+            if wrapper_kind == "lru_cache":
+                return functools.lru_cache(0)(fn)
+
+            @functools.wraps(fn)
+            def wrapper(*args, **kwargs):
+                return fn(*args, **kwargs)
+
+            wrapper._torchdynamo_inline = fn
+            return wrapper
+
+        class Donor:
+            marker = 7
+
+            @wrap
+            def method(self):
+                return self.marker
+
+        class Receiver:
+            marker = 19
+
+        donor = Donor()
+        receiver = Receiver()
+
+        def fn(x):
+            bound = donor.method
+            Receiver.attr = bound
+            return x + receiver.attr(), receiver.attr is bound
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        for x in (torch.ones(2), torch.zeros(2)):
+            self.assertEqual(compiled(x), (x + 7, True))
+            self.assertIs(Receiver.attr.__self__, donor)
+        self.assertEqual(counter.frame_count, 1)
+
+    @parametrize("new_instance", [False, True])
+    def test_instance_pending_class_attribute(self, new_instance):
+        class C:
+            pass
+
+        obj = C()
+
+        def fn(x, value):
+            instance = C() if new_instance else obj
+            C.attr = value
+            first = instance.attr
+            C.attr = value + 1
+            return x + first + instance.attr, first is value, hasattr(instance, "attr")
+
+        self.assertNotIn("attr", C.__dict__)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        x = torch.ones(2)
+        value = torch.full((2,), 3.0)
+        result, alias, present = compiled(x, value)
+        self.assertEqual(result, x + value + value + 1)
+        self.assertTrue(alias)
+        self.assertTrue(present)
+        self.assertEqual(C.attr, value + 1)
+        self.assertEqual(compiled(x, value)[0], result)
+
+    @torch._dynamo.config.patch(enable_trace_load_build_class=True)
+    @parametrize("delete_base", [False, True])
+    def test_instance_pending_class_deletion(self, delete_base):
+        def fn(x):
+            class Root:
+                attr = 1
+
+            class Base(Root):
+                attr = 2
+
+            class C(Base):
+                pass
+
+            obj = C()
+            before = obj.attr
+            if delete_base:
+                del Base.attr
+            else:
+                C.attr = 3
+                del C.attr
+            return x + before + obj.attr
+
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        x = torch.ones(2)
+        self.assertEqual(compiled(x), fn(x))
+
+    def test_instance_pending_class_attribute_aliases(self):
+        class C:
+            pass
+
+        obj = C()
+
+        def fn(x):
+            C.attr = [x + 1]
+            return obj.attr, obj.attr
+
+        self.assertNotIn("attr", C.__dict__)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        x = torch.ones(2)
+        first, first_alias = compiled(x)
+        second, second_alias = compiled(x)
+        self.assertIs(first, first_alias)
+        self.assertIs(second, second_alias)
+        self.assertIsNot(first, second)
+        self.assertIs(C.attr, second)
+        self.assertEqual(first, [x + 1])
+        self.assertEqual(second, [x + 1])
+
+    @parametrize("override_getattribute", [False, True])
+    def test_instance_pending_class_deletion_fallback(self, override_getattribute):
+        class C:
+            attr = 2
+
+            def __getattr__(self, name):
+                return 5
+
+        if override_getattribute:
+
+            def getattribute(self, name):
+                return object.__getattribute__(self, name)
+
+            C.__getattribute__ = getattribute
+        obj = C()
+
+        def fn(x):
+            before = obj.attr
+            del C.attr
+            return x + before + obj.attr
+
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(torch.ones(2)), torch.full((2,), 8.0))
+        self.assertNotIn("attr", C.__dict__)
+
+    @parametrize("data_descriptor", [False, True])
+    @parametrize("dynamic_setattr", [False, True])
+    def test_instance_pending_class_descriptor(self, data_descriptor, dynamic_setattr):
+        class Meta(type):
+            def __getattr__(cls, name):
+                if dynamic_setattr and name == "__set__":
+                    return lambda *args: None
+                raise AttributeError(name)
+
+        class Descriptor(metaclass=Meta):
+            def __init__(self):
+                self.calls = 0
+
+            def __get__(self, obj, owner):
+                self.calls += 1
+                return 7
+
+        class DataDescriptor(Descriptor):
+            def __set__(self, obj, value):
+                pass
+
+        descriptor = DataDescriptor() if data_descriptor else Descriptor()
+
+        class C:
+            pass
+
+        obj = C()
+
+        def fn(x):
+            obj.__dict__["attr"] = 13
+            C.attr = descriptor
+            return x + obj.attr + obj.attr
+
+        self.assertNotIn("attr", C.__dict__)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        expected = torch.full((2,), 15.0 if data_descriptor else 27.0)
+        self.assertEqual(compiled(torch.ones(2)), expected)
+        self.assertEqual(descriptor.calls, 2 if data_descriptor else 0)
+        self.assertIs(C.__dict__["attr"], descriptor)
+        self.assertEqual(compiled(torch.ones(2)), expected)
+        self.assertEqual(descriptor.calls, 4 if data_descriptor else 0)
+
+    @parametrize("use_super", [False, True])
+    @parametrize("new_instance", [False, True])
+    def test_instance_pending_class_explicit_getattribute(
+        self, use_super, new_instance
+    ):
+        class C:
+            attr = 2
+
+            def __getattr__(self, name):
+                return 5
+
+        class D(C):
+            def read(self):
+                return super().__getattribute__("attr")
+
+        obj = D() if use_super else C()
+
+        def fn(x):
+            del C.attr
+            instance = (D() if use_super else C()) if new_instance else obj
+            try:
+                if use_super:
+                    instance.read()
+                else:
+                    object.__getattribute__(instance, "attr")
+            except AttributeError:
+                return x + 1
+            return x - 1
+
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        x = torch.ones(2)
+        self.assertEqual(compiled(x), x + 1)
+
+    def test_instance_pending_class_explicit_getattribute_shadowing(self):
+        class Base:
+            pass
+
+        class C(Base):
+            pass
+
+        def fn(x):
+            Base.attr = 7
+            return x + object.__getattribute__(C(), "attr")
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x = torch.ones(2)
+        self.assertEqual(compiled(x), x + 7)
+        self.assertEqual(counter.frame_count, 1)
+        C.attr = 11
+        self.assertEqual(compiled(x), x + 11)
+        self.assertEqual(counter.frame_count, 2)
+        self.assertEqual(compiled(x), x + 11)
+        self.assertEqual(counter.frame_count, 2)
+
+    def test_instance_pending_class_explicit_descriptor_owner(self):
+        class C:
+            marker = 7
+
+        class Descriptor:
+            def __get__(self, obj, owner):
+                return owner().marker
+
+        descriptor = Descriptor()
+
+        def fn(x):
+            C.attr = descriptor
+            instance = C()
+            return x + object.__getattribute__(instance, "attr")
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        for x in (torch.ones(2), torch.zeros(2)):
+            self.assertEqual(compiled(x), x + 7)
+        self.assertEqual(counter.frame_count, 1)
+
+    @parametrize("method_kind", ["function", "staticmethod", "classmethod", "property"])
+    def test_instance_pending_class_method(self, method_kind):
+        class C:
+            value = 7
+
+        obj = C()
+        descriptor = property(lambda instance: instance.value)
+
+        def fn(x):
+            def method(self):
+                return self.value
+
+            if method_kind == "staticmethod":
+                C.attr = staticmethod(lambda: 7)
+            elif method_kind == "classmethod":
+                C.attr = classmethod(method)
+            elif method_kind == "property":
+                C.attr = descriptor
+            else:
+                C.attr = method
+            return x + (obj.attr if method_kind == "property" else obj.attr())
+
+        self.assertNotIn("attr", C.__dict__)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(torch.ones(2)), torch.full((2,), 8.0))
+
+    def test_instance_pending_class_mro_shadowing(self):
+        class Root:
+            attr = 1
+
+        class Base(Root):
+            pass
+
+        class C(Base):
+            pass
+
+        def fn(x):
+            Root.attr = 7
+            return x + C().attr
+
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x = torch.ones(2)
+        self.assertEqual(compiled(x), x + 7)
+        Base.attr = 4
+        self.assertEqual(compiled(x), x + 4)
+        self.assertEqual(counter.frame_count, 2)
+
+    @parametrize("read_bound", [False, True])
+    def test_instance_pending_class_bound_method(self, read_bound):
+        class Donor:
+            value = 7
+
+            def method(self):
+                return self.value
+
+        class C:
+            value = 19
+
+        donor = Donor()
+        bound = donor.method
+        obj = C()
+
+        def fn(x):
+            assigned = donor.method if read_bound else bound
+            C.attr = assigned
+            return x + obj.attr(), obj.attr, obj.attr is assigned
+
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        x = torch.ones(2)
+        for _ in range(2):
+            result, method, alias = compiled(x)
+            self.assertEqual(result, x + 7)
+            if not read_bound:
+                self.assertIs(method, bound)
+            self.assertIs(method.__self__, donor)
+            self.assertIs(method.__func__, bound.__func__)
+            self.assertTrue(alias)
+            self.assertIs(C.attr, method)
+
+    @parametrize("function_source", ["closure", "class", "nested"])
+    def test_instance_pending_class_captured_method(self, function_source):
+        class C:
+            value = 7
+
+        class Donor:
+            pass
+
+        def first(self):
+            return self.value
+
+        def second(self):
+            return self.value + 20
+
+        obj = C()
+        Donor.func = first
+
+        def fn(x):
+            if function_source == "nested":
+
+                def method(self):
+                    return self.value
+
+                C.attr = method
+            else:
+                C.attr = Donor.func if function_source == "class" else first
+            saved = obj.attr
+            separate = obj.attr
+            C.attr = second
+            if function_source == "class":
+                Donor.func = second
+            return x + saved(), saved, separate, saved
+
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        x = torch.ones(2)
+        one = compiled(x)
+        Donor.func = first
+        two = compiled(x + 1)
+        for output, value in ((one, x), (two, x + 1)):
+            result, method, separate, alias = output
+            self.assertEqual(result, value + 7)
+            self.assertIs(method.__self__, obj)
+            self.assertIs(method.__func__, separate.__func__)
+            if function_source != "nested":
+                self.assertIs(method.__func__, first)
+            self.assertIs(method, alias)
+            self.assertIsNot(method, separate)
+        self.assertIsNot(one[1], two[1])
+        self.assertIs(C.attr, second)
+
+    @expectedFailureDynamic
+    @torch._dynamo.config.patch(generate_pycode=True)
+    def test_instance_pending_class_method_pycode(self):
+        class C:
+            value = 7
+
+        def first(self):
+            return self.value
+
+        def second(self):
+            return self.value + 20
+
+        obj = C()
+
+        def fn(x):
+            C.attr = first
+            saved = obj.attr
+            C.attr = second
+            value = x + 1
+            torch._dynamo.graph_break()
+            return value + saved(), saved
+
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter)
+        x = torch.ones(2)
+        result, method = compiled(x)
+        self.assertEqual(result, x + 8)
+        self.assertIs(method.__self__, obj)
+        self.assertIs(method.__func__, first)
+        self.assertIs(C.attr, second)
+        self.assertEqual(counter.frame_count, 2)
+
+    @parametrize("shadow_class", [False, True])
+    def test_instance_pending_class_custom_mro(self, shadow_class):
+        class Prefix:
+            pass
+
+        class Root:
+            pass
+
+        class Meta(type):
+            def mro(cls):
+                return (Prefix, cls, Root, object)
+
+        class C(metaclass=Meta):
+            pass
+
+        obj = C()
+
+        def fn(x):
+            if shadow_class:
+                Root.attr = 7
+            else:
+                C.attr = 7
+            value = obj.attr
+            if not shadow_class:
+                del C.attr
+            return x + value
+
+        self.assertNotIn("attr", Prefix.__dict__)
+        self.assertNotIn("attr", C.__dict__)
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x = torch.ones(2)
+        self.assertEqual(compiled(x), x + 7)
+        if shadow_class:
+            C.attr = 4
+        else:
+            self.assertNotIn("attr", C.__dict__)
+            Prefix.attr = 4
+        self.assertEqual(compiled(x), x + 4)
+        self.assertEqual(counter.frame_count, 2)
+
+    def test_instance_pending_class_deleted_hasattr_instance_shadowing(self):
+        class C:
+            attr = 2
+
+        obj = C()
+
+        def fn(x):
+            del C.attr
+            return x + (7 if hasattr(obj, "attr") else 3)
+
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x = torch.ones(2)
+        self.assertEqual(compiled(x), x + 3)
+        self.assertNotIn("attr", C.__dict__)
+        C.attr = 2
+        obj.attr = 4
+        self.assertEqual(compiled(x), x + 7)
+        self.assertNotIn("attr", C.__dict__)
+        self.assertEqual(counter.frame_count, 2)
+
+    def test_instance_pending_class_add_delete_inherited(self):
+        class Base:
+            attr = 4
+
+        class C(Base):
+            pass
+
+        obj = C()
+
+        def fn(x):
+            C.attr = 7
+            value = obj.attr
+            del C.attr
+            return x + value + obj.attr
+
+        self.assertNotIn("attr", C.__dict__)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        x = torch.ones(2)
+        for _ in range(2):
+            self.assertEqual(compiled(x), x + 11)
+            self.assertNotIn("attr", C.__dict__)
+            self.assertEqual(Base.attr, 4)
+
+    @parametrize("initially_present", [False, True])
+    def test_instance_pending_class_add_delete_membership(self, initially_present):
+        class Base:
+            attr = 4
+
+        class C(Base):
+            pass
+
+        if initially_present:
+            C.attr = 1
+        obj = C()
+
+        def fn(x):
+            C.attr = 7
+            before = obj.attr
+            del C.attr
+            return x + before + obj.attr
+
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x = torch.ones(2)
+        self.assertEqual(compiled(x), x + 11)
+        self.assertNotIn("attr", C.__dict__)
+        if not initially_present:
+            C.attr = 99
+        self.assertEqual(compiled(x), x + 11)
+        self.assertNotIn("attr", C.__dict__)
+        self.assertEqual(counter.frame_count, 2)
+        self.assertEqual(compiled(x), x + 11)
+        self.assertNotIn("attr", C.__dict__)
+        self.assertEqual(counter.frame_count, 2)
+
+    @parametrize("consumer", ["absence", "mro", "replay"])
+    def test_instance_pending_class_custom_metadata(self, consumer):
+        events = []
+
+        class Meta(type):
+            if consumer == "mro":
+
+                @property
+                def __mro__(cls):
+                    events.append("mro")
+                    return ()
+
+            else:
+
+                @property
+                def __dict__(cls):
+                    events.append("dict")
+                    return {}
+
+        class Base:
+            pass
+
+        class C(Base, metaclass=Meta):
+            pass
+
+        obj = C()
+
+        def fn(x):
+            if consumer == "replay":
+                C.attr = 7
+                del C.attr
+                return x + 1
+            Base.attr = 7
+            return x + obj.attr
+
+        x = torch.ones(2)
+        expected = fn(x)
+        self.assertEqual(events, [])
+        if consumer != "replay":
+            del Base.attr
+        self.assertNotIn("attr", torch._dynamo.utils.get_type_dict_no_user_code(C))
+        self.assertNotIn("attr", Base.__dict__)
+        # The opaque-class classifier independently reads cls.__mro__ before
+        # instance lookup. Isolate that existing probe for the MRO-source case.
+        classifier = (
+            mock.patch(
+                "torch._library.opaque_object._resolve_opaque_type_info",
+                return_value=None,
+            )
+            if consumer == "mro"
+            else contextlib.nullcontext()
+        )
+        with classifier:
+            with self.assertRaisesRegex(
+                Unsupported, "Custom metaclass metadata access"
+            ):
+                torch.compile(fn, backend="eager", fullgraph=True)(x)
+            self.assertEqual(events, [])
+            self.assertNotIn("attr", torch._dynamo.utils.get_type_dict_no_user_code(C))
+            self.assertNotIn("attr", Base.__dict__)
+            compiled = torch.compile(fn, backend="eager")
+            self.assertEqual(compiled(x), expected)
+            self.assertEqual(events, [])
+            self.assertEqual(compiled(x), expected)
+            self.assertEqual(events, [])
+            self.assertNotIn("attr", torch._dynamo.utils.get_type_dict_no_user_code(C))
+
+    def test_instance_pending_class_unused_custom_metadata(self):
+        events = []
+
+        class Meta(type):
+            @property
+            def __dict__(cls):
+                events.append("dict")
+                return {}
+
+        class C(metaclass=Meta):
+            pass
+
+        obj = C()
+
+        def fn(x):
+            C.attr = 7
+            return x + obj.attr
+
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        x = torch.ones(2)
+        self.assertEqual(compiled(x), x + 7)
+        self.assertEqual(compiled(x), x + 7)
+        self.assertEqual(events, [])
+        self.assertEqual(torch._dynamo.utils.get_type_dict_no_user_code(C)["attr"], 7)
+
+    def test_instance_pending_class_instance_shadowing(self):
+        class C:
+            pass
+
+        obj = C()
+
+        def fn(x):
+            C.attr = 7
+            return x + obj.attr
+
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x = torch.ones(2)
+        self.assertEqual(compiled(x), x + 7)
+        obj.attr = 4
+        self.assertEqual(compiled(x), x + 4)
+        self.assertEqual(counter.frame_count, 2)
+
+    def test_instance_pending_class_replaces_data_descriptor(self):
+        class C:
+            @property
+            def attr(self):
+                return 2
+
+        obj = C()
+
+        def fn(x):
+            C.attr = 7
+            obj.__dict__["attr"] = 13
+            return x + obj.attr
+
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(torch.ones(2)), torch.full((2,), 14.0))
+
+    def test_instance_pending_class_mro_reassignment(self):
+        class Base:
+            attr = 1
+
+        class Other:
+            attr = 5
+
+        class C(Base):
+            pass
+
+        def fn(x):
+            Base.attr = 7
+            return x + C().attr
+
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x = torch.ones(2)
+        self.assertEqual(compiled(x), x + 7)
+        C.__bases__ = (Other,)
+        self.assertEqual(compiled(x), x + 5)
+        self.assertEqual(counter.frame_count, 2)
 
     def test_catch_watchings1(self):
         cnt = CompileCounter()

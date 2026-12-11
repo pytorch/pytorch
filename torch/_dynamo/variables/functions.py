@@ -44,6 +44,7 @@ from typing import Any, cast, Literal, Never, Optional, TYPE_CHECKING, TypeVar
 from weakref import WeakKeyDictionary
 
 import torch
+from torch._C._dynamo import get_type_tp_name
 from torch._dynamo.exc import get_stack_above_dynamo
 from torch._guards import Source
 from torch._utils import normalize_path_separator
@@ -506,6 +507,20 @@ def _set_qualname(
 
 
 class BaseUserFunctionVariable(VariableTracker):
+    def tp_descr_get_impl(
+        self,
+        tx: "InstructionTranslatorBase",
+        obj: VariableTracker | None,
+        owner: VariableTracker,
+    ) -> VariableTracker:
+        # CPython installs func_descr_get as PyFunction_Type.tp_descr_get:
+        # https://github.com/python/cpython/blob/73b4b1ef43/Objects/funcobject.c#L1076-L1084
+        # UserFunctionVariable and NestedUserFunctionVariable both represent
+        # PyFunctionObject, so this slot belongs on BaseUserFunctionVariable.
+        if obj is None:
+            return self
+        return UserMethodVariable(self, obj)
+
     def self_args(self) -> list[VariableTracker]:
         return []
 
@@ -947,21 +962,6 @@ class UserFunctionVariable(BaseUserFunctionVariable):
             _set_type_params,
         ),
     }
-
-    def tp_descr_get_impl(
-        self,
-        tx: "InstructionTranslatorBase",
-        obj: VariableTracker | None,
-        owner: VariableTracker,
-    ) -> VariableTracker:
-        # Mirrors func_descr_get which calls PyMethod_New to bind
-        # the function to an instance, and returns the function itself when
-        # there is no instance.
-        # https://github.com/python/cpython/blob/3.13/Objects/funcobject.c#L1119
-        if obj is None:
-            return self
-        source = obj.source and AttrSource(obj.source, self.fn.__name__)
-        return UserMethodVariable(self, obj, source=source)
 
     def call_function(
         self,
@@ -1952,7 +1952,7 @@ class UserMethodVariable(BaseUserFunctionVariable):  # noqa: RVT001
         return isinstance(fn_vt, UserFunctionVariable) and fn_vt.is_constant
 
     def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
-        # CPython method_hash: hash(self) ^ hash(func)
+        # CPython method_hash: GenericHash(self) ^ hash(func)
         # https://github.com/python/cpython/blob/e76aa128fe/Objects/classobject.c#L304
         if self.source:
             real_val = tx.output.resolve_source_value(self.source)
@@ -1960,12 +1960,40 @@ class UserMethodVariable(BaseUserFunctionVariable):  # noqa: RVT001
         # Sourceless: compute method_hash from components.
         from .object_protocol import generic_hash_impl
 
-        self_hash, self_fake = generic_hash_impl(tx, self.im_self)
-        func_hash = hash(self.get_function())
-        h = self_hash ^ func_hash
+        receiver = self.im_self.get_real_python_backed_value()
+        if receiver is NO_SUCH_SUBOBJ and self.im_self.source:
+            receiver = tx.output.resolve_source_value(self.im_self.source)
+        receiver_hash = (
+            id(self.im_self)
+            if receiver is NO_SUCH_SUBOBJ
+            else object.__hash__(receiver)
+        )
+        func_hash, _ = generic_hash_impl(tx, self.im_func)
+        h = receiver_hash ^ func_hash
         if h == -1:
             h = -2
-        return h, self_fake
+        is_fake = True
+        if (
+            isinstance(self.im_self, variables.UserDefinedClassVariable)
+            and self.im_self.source
+            and self.im_func.source
+            and isinstance(
+                self.im_func.get_real_python_backed_value(), types.FunctionType
+            )
+        ):
+            # Preserve hashing a constructed classmethod with a sourced owner.
+            # Unlike an instance, the class already supports identity guarding.
+            install_guard(
+                self.im_self.source.make_guard(GuardBuilder.CLASS_MATCH),
+                recompile_hint=(
+                    "Dynamo computed a bound method's hash using the identity of "
+                    f"receiver class {get_type_tp_name(self.im_self.value)!r} "
+                    f"({self.im_self.source.name}). Replacing that class can change the hash "
+                    "and invalidate dictionary or set lookups."
+                ),
+            )
+            is_fake = False
+        return h, is_fake
 
     def tp_richcompare_impl(
         self, tx: "InstructionTranslatorBase", other: VariableTracker, op: str
@@ -1978,7 +2006,20 @@ class UserMethodVariable(BaseUserFunctionVariable):  # noqa: RVT001
         if op not in ("__eq__", "__ne__") or not isinstance(other, UserMethodVariable):
             return variables.ConstantVariable.create(NotImplemented)
 
-        if self.get_function() is not other.get_function():
+        same_function = self.im_func is other.im_func
+        if not same_function:
+            if isinstance(self.im_func, NestedUserFunctionVariable) or isinstance(
+                other.im_func, NestedUserFunctionVariable
+            ):
+                # Each traced function creation has a fresh allocation marker;
+                # clones preserve it without materializing the closure.
+                same_function = (
+                    self.im_func.mutation_type is not None
+                    and self.im_func.mutation_type is other.im_func.mutation_type
+                )
+            else:
+                same_function = self.get_function() is other.get_function()
+        if not same_function:
             equal = False
         else:
             from .object_protocol import vt_identity_compare
@@ -2006,15 +2047,21 @@ class UserMethodVariable(BaseUserFunctionVariable):  # noqa: RVT001
     def get_source(self) -> Source | None:
         return self.im_func.get_source()
 
+    def reconstruct(self, codegen: "PyCodegen") -> None:
+        codegen.add_push_null(lambda: codegen.load_import_from("types", "MethodType"))
+        codegen(self.im_func)
+        codegen(self.im_self)
+        codegen.extend_output(create_call_function(2, False))
+
     def reconstruct_pycode(self, codegen):
         # `source` denotes the bound method itself, which is the expression
         # that regenerates it. im_func's source is the plain function and
         # would drop the binding.
         if self.source:
             return self.source.reconstruct_pycode(codegen)
-        raise NotImplementedError(
-            "Python codegen not implemented for sourceless UserMethodVariable"
-        )
+        fn = self.im_func.reconstruct_pycode(codegen)
+        obj = self.im_self.reconstruct_pycode(codegen)
+        return f"__import__('types').MethodType({fn}, {obj})"
 
     def guard_as_python_constant(self) -> Any:
         # A bound method is rebuilt on every attribute access, so it has no
@@ -3447,8 +3494,25 @@ class WrapperUserFunctionVariable(BaseUserFunctionVariable):
         self.wrapper_obj = wrapper_obj
         self.attr_to_trace = attr_to_trace
 
+    def tp_descr_get_impl(
+        self,
+        tx: "InstructionTranslatorBase",
+        obj: VariableTracker | None,
+        owner: VariableTracker,
+    ) -> VariableTracker:
+        if obj is None:
+            return self
+        return WrapperUserMethodVariable.create(self, obj)
+
     def python_type(self) -> type:
         return type(self.wrapper_obj)
+
+    def reconstruct_pycode(self, codegen):
+        if self.source:
+            return self.source.reconstruct_pycode(codegen)
+        raise NotImplementedError(
+            "Python codegen not implemented for sourceless WrapperUserFunctionVariable"
+        )
 
     def get_name(self) -> str:
         return self.wrapper_obj.__name__
@@ -3631,6 +3695,11 @@ class WrapperUserMethodVariable(BaseUserFunctionVariable):
 
     _cpython_type = types.MethodType
 
+    tp_members = {
+        "__self__": Member(lambda s, _: s.obj, readonly_setter),
+        "__func__": Member(lambda s, _: s.fn, readonly_setter),
+    }
+
     @staticmethod
     def create(
         fn: WrapperUserFunctionVariable,
@@ -3653,6 +3722,66 @@ class WrapperUserMethodVariable(BaseUserFunctionVariable):
     def python_type(self) -> type:
         return types.MethodType
 
+    def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
+        # method_hash uses PyObject_GenericHash, ignoring receiver __hash__.
+        receiver = self.obj.get_real_python_backed_value()
+        if receiver is NO_SUCH_SUBOBJ and self.obj.source:
+            receiver = tx.output.resolve_source_value(self.obj.source)
+        receiver_hash = (
+            id(self.obj) if receiver is NO_SUCH_SUBOBJ else object.__hash__(receiver)
+        )
+        h = receiver_hash ^ hash(self.fn.wrapper_obj)
+        return (-2 if h == -1 else h), True
+
+    def tp_richcompare_impl(
+        self, tx: "InstructionTranslatorBase", other: VariableTracker, op: str
+    ) -> VariableTracker:
+        from .object_protocol import generic_richcompare_bool, vt_identity_compare
+
+        if op not in ("__eq__", "__ne__"):
+            return ConstantVariable.create(NotImplemented)
+        if isinstance(other, WrapperUserMethodVariable):
+            fn, obj = other.fn, other.obj
+        elif isinstance(other, UserMethodVariable):
+            fn, obj = other.im_func, other.im_self
+        else:
+            return ConstantVariable.create(NotImplemented)
+
+        if not generic_richcompare_bool(tx, self.fn, fn, "__eq__").as_python_constant():
+            return ConstantVariable.create(op == "__ne__")
+        same_obj = vt_identity_compare(self.obj, obj)
+        if same_obj is None:
+            unimplemented(
+                gb_type="method comparison with undecidable receiver",
+                context=f"{self} {op} {other}",
+                explanation="Dynamo cannot tell at trace time whether the "
+                "two bound methods share a receiver.",
+                hints=[*graph_break_hints.DIFFICULT],
+            )
+        equal = same_obj.as_python_constant()
+        return ConstantVariable.create(equal if op == "__eq__" else not equal)
+
+    def reconstruct(self, codegen: "PyCodegen") -> None:
+        codegen.add_push_null(lambda: codegen.load_import_from("types", "MethodType"))
+        codegen(self.fn)
+        codegen(self.obj)
+        codegen.extend_output(create_call_function(2, False))
+
+    def reconstruct_pycode(self, codegen):
+        if self.source:
+            return self.source.reconstruct_pycode(codegen)
+        fn = self.fn.reconstruct_pycode(codegen)
+        obj = self.obj.reconstruct_pycode(codegen)
+        return f"__import__('types').MethodType({fn}, {obj})"
+
+    def tp_descr_get_impl(
+        self,
+        tx: "InstructionTranslatorBase",
+        obj: VariableTracker | None,
+        owner: VariableTracker,
+    ) -> VariableTracker:
+        return self
+
     def self_args(self) -> list[VariableTracker]:
         return [self.obj]
 
@@ -3668,6 +3797,8 @@ class WrapperUserMethodVariable(BaseUserFunctionVariable):
     def tp_getattro_impl(
         self, tx: "InstructionTranslatorBase", name: str
     ) -> VariableTracker:
+        if any(name in t.__dict__ for t in types.MethodType.__mro__):
+            return super().tp_getattro_impl(tx, name)
         return self.fn.tp_getattro_impl(tx, name)
 
     def get_function(self):
@@ -3687,7 +3818,7 @@ class WrapperUserMethodVariable(BaseUserFunctionVariable):
         return self.fn.call_function(tx, self.self_args() + list(args), kwargs)
 
     def get_real_python_backed_value(self) -> object:
-        return self.fn.get_real_python_backed_value()
+        return NO_SUCH_SUBOBJ
 
 
 def _traceable_collective_remaps() -> dict[Any, Any]:
