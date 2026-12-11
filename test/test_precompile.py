@@ -7818,8 +7818,9 @@ class TestTritonRuntimeCacheTransportDevice(TestCase):
 
         from torch.compiler._triton_runtime_cache import export_runtime_cache
 
+        # Windows cannot delete Triton's loaded extension module.
         with (
-            tempfile.TemporaryDirectory() as tmp,
+            tempfile.TemporaryDirectory(ignore_cleanup_errors=IS_WINDOWS) as tmp,
             _triton_cache_namespace(tmp),
             triton.knobs.autotuning.scope(),
         ):
