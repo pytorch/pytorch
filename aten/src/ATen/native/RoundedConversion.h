@@ -15,7 +15,7 @@ namespace at::native {
 
 // Checks the arguments of _to_dtype_rounded, in the same order as its meta
 // function.
-TORCH_API c10::RoundingMode check_to_dtype_rounded(
+TORCH_API c10::FloatRoundingMode check_to_dtype_rounded(
     const TensorBase& self,
     ScalarType dtype,
     std::string_view round);
@@ -26,7 +26,7 @@ using to_dtype_rounded_fn = void (*)(
     TensorIteratorBase&,
     torch::headeronly::detail::FloatFormat dst,
     ScalarType bits_dtype,
-    c10::RoundingMode);
+    c10::FloatRoundingMode);
 DECLARE_DISPATCH(to_dtype_rounded_fn, to_dtype_rounded_stub)
 
 } // namespace at::native
