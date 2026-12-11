@@ -1054,14 +1054,23 @@ static int dict_version_watch_callback(
   return 0;
 }
 
+static uint64_t unmatched_dict_version() {
+  return dict_version_state.withLock(
+      [](DictVersionState& state) -> uint64_t { return state.next_id++; });
+}
+
 #endif
 
 static uint64_t get_dict_version_unchecked(PyObject* dict) {
 #if IS_PYTHON_3_12_PLUS
 
-  TORCH_CHECK(
-      !PyDict_Watch(dict_version_watcher_id, dict),
-      "failed to add version watcher to dict!");
+  if (!PyDict_Check(dict)) {
+    return unmatched_dict_version();
+  }
+  if (PyDict_Watch(dict_version_watcher_id, dict) != 0) {
+    PyErr_Clear();
+    return unmatched_dict_version();
+  }
   return dict_version_state.withLock([&](DictVersionState& state) -> uint64_t {
     auto [it, inserted] = state.map.try_emplace(dict, state.next_id);
     if (inserted) {

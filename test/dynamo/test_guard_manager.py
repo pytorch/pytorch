@@ -694,6 +694,25 @@ user_stack=None)
         self.assertFalse(guard({"a": 1, "b": 2}))
         self.assertFalse(guard({}))
 
+    @unittest.skipIf(
+        sys.version_info < (3, 12), "dict version watchers need Python 3.12+"
+    )
+    def test_dict_tag_on_non_dict_value_fails_guard(self):
+        inner = {"b": 1}
+        root = RootGuardManager()
+        manager = root.dict_getitem_manager("a", "L['a']", inner, default_mgr_enum)
+        manager.dict_getitem_manager(
+            "b", "L['a']['b']", 1, default_mgr_enum
+        ).add_equals_match_guard(1, ["L['a']['b'] == 1"], None)
+
+        self.assertTrue(root.check({"a": inner}))
+        for value in ([1], None, (1,), "b", torch.ones(1)):
+            self.assertFalse(root.check({"a": value}))
+            self.assertFalse(root.check_verbose({"a": value}).result)
+        self.assertTrue(root.check({"a": inner}))
+        self.assertTrue(root.check({"a": {"b": 1}}))
+        self.assertFalse(root.check({"a": {"b": 2}}))
+
     def test_dynamic_indices_guard(self):
         root = RootGuardManager()
 
