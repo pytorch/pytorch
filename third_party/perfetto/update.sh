@@ -6,42 +6,65 @@
 # version, then stamps the version into README.md from the regenerated files.
 #
 # Usage:
-#   ./update.sh <tag>     # download the release zip for <tag>
+#   ./update.sh <tag>                   # download release zip for <tag>
+#   ./update.sh --checkout <dir>        # run tools/gen_amalgamated with GPU extension protos
 #
-# Example:
-#   ./update.sh v56.1
+# Examples:
+#   ./update.sh v60.0
+#   ./update.sh --checkout /path/to/perfetto
 set -euo pipefail
 
-if [[ $# -ne 1 ]]; then
+if [[ $# -eq 2 && "$1" == "--checkout" ]]; then
+  CHECKOUT="$2"
+  MODE="checkout"
+elif [[ $# -eq 1 && "$1" != --* ]]; then
+  TAG="$1"
+  MODE="release"
+else
   # Print the leading comment block (usage), stopping at the first non-comment line.
   sed -n '2,/^[^#]/p' "$0" | sed -E '/^[^#]/d; s/^# ?//'
   exit 1
 fi
 
-TAG="$1"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SDK_DIR="$HERE/sdk"
 README="$HERE/README.md"
 
 mkdir -p "$SDK_DIR"
 
-# Download the prebuilt amalgamation release zip.
-TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
-ZIP_URL="https://github.com/google/perfetto/releases/download/$TAG/perfetto-cpp-sdk-src.zip"
-echo "Downloading $ZIP_URL"
-curl -fsSL "$ZIP_URL" -o "$TMP/sdk.zip"
-unzip -q "$TMP/sdk.zip" -d "$TMP/sdk"
-H="$(find "$TMP/sdk" -name perfetto.h -print -quit)"
-CC="$(find "$TMP/sdk" -name perfetto.cc -print -quit)"
-if [[ -z "$H" || -z "$CC" ]]; then
-  echo "could not find perfetto.h / perfetto.cc in release zip" >&2
-  exit 1
+if [[ "$MODE" == "checkout" ]]; then
+  echo "Generating amalgamation from $CHECKOUT"
+  (
+    cd "$CHECKOUT"
+    tools/gen_amalgamated --output "$SDK_DIR/perfetto" \
+      //:libperfetto_client_experimental \
+      //include/perfetto/protozero:protozero \
+      //protos/perfetto/config:zero \
+      //protos/perfetto/trace:zero \
+      //protos/perfetto/trace/gpu:gpu_track_event_zero \
+      //protos/perfetto/trace/gpu:gpu_interned_data_zero
+  )
+  rm -f "$SDK_DIR/perfetto_c.h" "$SDK_DIR/perfetto_c.cc"
+  cp "$CHECKOUT/LICENSE" "$HERE/LICENSE"
+else
+  # Download the prebuilt amalgamation release zip.
+  TMP="$(mktemp -d)"
+  trap 'rm -rf "$TMP"' EXIT
+  ZIP_URL="https://github.com/google/perfetto/releases/download/$TAG/perfetto-cpp-sdk-src.zip"
+  echo "Downloading $ZIP_URL"
+  curl -fsSL "$ZIP_URL" -o "$TMP/sdk.zip"
+  unzip -q "$TMP/sdk.zip" -d "$TMP/sdk"
+  H="$(find "$TMP/sdk" -name perfetto.h -print -quit)"
+  CC="$(find "$TMP/sdk" -name perfetto.cc -print -quit)"
+  if [[ -z "$H" || -z "$CC" ]]; then
+    echo "could not find perfetto.h / perfetto.cc in release zip" >&2
+    exit 1
+  fi
+  cp "$H" "$SDK_DIR/perfetto.h"
+  cp "$CC" "$SDK_DIR/perfetto.cc"
+  echo "Fetching LICENSE for $TAG"
+  curl -fsSL "https://raw.githubusercontent.com/google/perfetto/$TAG/LICENSE" -o "$HERE/LICENSE"
 fi
-cp "$H" "$SDK_DIR/perfetto.h"
-cp "$CC" "$SDK_DIR/perfetto.cc"
-echo "Fetching LICENSE for $TAG"
-curl -fsSL "https://raw.githubusercontent.com/google/perfetto/$TAG/LICENSE" -o "$HERE/LICENSE"
 
 # Derive the exact version stamp from the regenerated amalgamation so the README
 # always matches the vendored files rather than the requested tag.
