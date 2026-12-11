@@ -5356,11 +5356,13 @@ class TestFakeTensorDispatchCache(_TestFakeTensorDispatchCacheHelpers, TestCase)
     @unittest.skipIf(not torch.backends.mkldnn.is_available(), "requires mkldnn")
     def test_cache_conv_respects_mkldnn_flag(self):
         # mkldnn decides the output layout of a channels_last_3d conv3d on CPU.
+        # Grouped, because aarch64 builds without ACL use mkldnn only for
+        # grouped convs.
         def conv3d():
             with FakeTensorMode():
                 x = torch.empty(2, 4, 4, 4, 4).to(memory_format=torch.channels_last_3d)
-                w = torch.empty(4, 4, 3, 3, 3)
-                return torch.nn.functional.conv3d(x, w).stride()
+                w = torch.empty(4, 2, 3, 3, 3)
+                return torch.nn.functional.conv3d(x, w, groups=2).stride()
 
         enabled, disabled = self._check_cache_respects_flag(
             lambda: torch.backends.mkldnn.flags(enabled=False), conv3d
