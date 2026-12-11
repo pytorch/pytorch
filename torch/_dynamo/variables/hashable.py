@@ -691,6 +691,8 @@ class HashableTracker:
                     stored_hash = self._sourced_tuple_hash(tx, tup, tup.source)
                 items = tup.cached_key_items
                 if items is None:
+                    if tup.cached_hash is not None:
+                        tup.check_hash_cache()
                     if _pure_tuples is None or stored_hash is not None:
                         _pure_tuples = {}
                     cached = _inside_cached_key or stored_hash is not None
@@ -766,6 +768,8 @@ class HashableTracker:
     def _sourced_tuple_hash(
         tx: "InstructionTranslatorBase", tup: "variables.TupleVariable", source: Source
     ) -> int | None:
+        from .object_protocol import has_unsafe_hash
+
         value = tup.original_tuple
         if (
             type(tup) is variables.TupleVariable
@@ -775,7 +779,7 @@ class HashableTracker:
                 and source.from_set_storage
             )
             and value is not None
-            and variables.FrozenDictVariable._has_unsafe_hash(value)
+            and has_unsafe_hash(value)
             and not _method_identity_guards_filtered(tx)
         ):
             # Dict or set insertion cached this hash. Pickle can rebuild the tuple

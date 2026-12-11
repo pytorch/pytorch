@@ -332,6 +332,7 @@ from .nn_module import (
     UnspecializedBuiltinNNModuleVariable,
     UnspecializedNNModuleVariable,
 )
+from .object_protocol import has_unsafe_hash
 from .optimizer import OptimizerVariable
 from .script_object import CustomClassObjectVariable, CustomClassVariable
 from .sdpa import SDPAParamsVariable
@@ -1266,7 +1267,7 @@ class VariableBuilder:
         items = {}
         key_guards = []
         for i, (key, value_item) in enumerate(frozendict_items(value)):
-            if FrozenDictVariable._has_unsafe_hash(key):
+            if has_unsafe_hash(key):
                 unimplemented(
                     gb_type="Preexisting frozendict key with user-defined hash",
                     context=type(key).__name__,
@@ -6146,7 +6147,7 @@ class SourcelessBuilder:
     def wrap_frozendict(tx: "InstructionTranslatorBase", value: Any) -> VariableTracker:
         items = {}
         for key, item in frozendict_items(value):
-            if FrozenDictVariable._has_unsafe_hash(key):
+            if has_unsafe_hash(key):
                 unimplemented(
                     gb_type="Preexisting frozendict key with user-defined hash",
                     context=type(key).__name__,
