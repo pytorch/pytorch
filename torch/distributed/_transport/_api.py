@@ -112,8 +112,9 @@ class MutableMemoryView(MemoryView, Protocol):
 class RemoteBuffer(Protocol):
     """A backend-defined wire descriptor, excluding tensor contents/native handles.
 
-    Exchange ``serialize()`` bytes and reconstruct them with the matching backend
-    descriptor class's ``deserialize()``. Decoders validate their schema and
+    Exchange ``serialize()`` bytes and reconstruct them with
+    ``Transport.deserialize_remote_buffer()`` (or the matching backend
+    descriptor class's ``deserialize()``). Decoders validate their schema and
     version without executing code or importing classes named by the payload.
     Descriptors grant memory access: exchange them only with authorized peers.
     """
@@ -545,6 +546,18 @@ class Transport(ABC):
         Backends without this operation raise ``NotImplementedError``.
         """
         raise NotImplementedError("transport does not support memory unregistration")
+
+    def deserialize_remote_buffer(self, data: bytes) -> RemoteBuffer:
+        """Reconstruct a remote buffer descriptor from ``RemoteBuffer.serialize()`` bytes.
+
+        Decoders validate their schema and version without executing code or
+        importing classes named by the payload. Raises ``TypeError`` if ``data``
+        is not ``bytes``, ``ValueError`` if malformed or for another backend,
+        and ``NotImplementedError`` if unsupported by this transport.
+        """
+        raise NotImplementedError(
+            "transport does not support remote buffer deserialization"
+        )
 
     def register_storage(
         self,
