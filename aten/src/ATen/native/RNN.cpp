@@ -164,6 +164,7 @@ bool use_mkldnn(const Tensor& input, TensorList params, TensorList hx, bool trai
 #else
   (void)params;
   (void)hx;
+  (void)train;
   return false;
 #endif
 }
