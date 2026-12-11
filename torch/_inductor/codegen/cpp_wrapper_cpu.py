@@ -179,7 +179,7 @@ class DeferredCpuTritonCallWrapper:
             "const std::optional<std::string>& cubin_dir_ = std::nullopt"
         )
 
-        prefix.writeline(f"static __attribute__((noinline)) void {self.wrapper_name}(")
+        prefix.writeline(f"static AOTI_NOINLINE void {self.wrapper_name}(")
         with prefix.indent():
             for i, param in enumerate(param_lines):
                 comma = "," if i < len(param_lines) - 1 else ""
@@ -193,18 +193,23 @@ class DeferredCpuTritonCallWrapper:
         launcher_so: str,
         kernel_symbol: str,
     ) -> None:
-        # `std::call_once` keeps init thread-safe under concurrent first calls.
+        # Check the per-instance `kernels_` members rather than a function-static
+        # `std::once_flag`: an `AOTInductorModelContainer` with `num_runtimes > 1`
+        # (such as `FbAOTInductorModel` on CPU) holds multiple `AOTInductorModel`
+        # instances, each with its own `kernels_` struct, and a static `once_flag`
+        # leaves every instance after the first with null function pointers.
         kernel_member = f"kernels_.{self.kernel_name}_kernel_fn"
         launcher_member = f"kernels_.{self.kernel_name}_launcher_fn"
         prefix.splice(f"""
             using namespace torch::aot_inductor;
-            static std::once_flag {self.kernel_name}_init_flag;
-            std::call_once({self.kernel_name}_init_flag, [&]() {{
+            if ({kernel_member} == nullptr) {{
                 {kernel_member} = loadCpuTritonKernel(
                     "{kernel_so}", "{kernel_symbol}", cubin_dir_);
+            }}
+            if ({launcher_member} == nullptr) {{
                 {launcher_member} = loadCpuTritonLauncher(
                     "{launcher_so}", cubin_dir_);
-            }});
+            }}
             """)
 
     def _generate_launch(
@@ -213,6 +218,7 @@ class DeferredCpuTritonCallWrapper:
         kernel_arg_names: list[str],
         grid_arg_names: list[str],
         signature: dict[str, Any],
+        num_cpu_threads: int = 1,
     ) -> None:
         # The launcher uses literal `args[i]` indices over the *original*
         # signature, so constexpr slots must be padded (nullptr) to keep
@@ -235,14 +241,13 @@ class DeferredCpuTritonCallWrapper:
         grid_y = grid_arg_names[1] if len(grid_arg_names) > 1 else "1"
         grid_z = grid_arg_names[2] if len(grid_arg_names) > 2 else "1"
 
-        # TODO: thread `num_cpu_threads` from inductor_meta (autotune support).
         prefix.splice(f"""
             void* args_arr[] = {{ {args_arr_str} }};
             {launcher_member}(
                 static_cast<uint32_t>({grid_x}),
                 static_cast<uint32_t>({grid_y}),
                 static_cast<uint32_t>({grid_z}),
-                /*num_cpu_threads=*/1,
+                /*num_cpu_threads=*/{num_cpu_threads},
                 args_arr,
                 {kernel_member});
             """)
@@ -260,6 +265,7 @@ class DeferredCpuTritonCallWrapper:
             )
 
         signature = info["signature"]
+        num_cpu_threads = info["num_cpu_threads"]
         wrapper_arg_names, kernel_arg_names, grid_arg_names = self._resolve_arg_names()
 
         prefix = wrapper.prefix
@@ -271,7 +277,13 @@ class DeferredCpuTritonCallWrapper:
                 info["launcher_so_path"],
                 info["kernel_symbol"],
             )
-            self._generate_launch(prefix, kernel_arg_names, grid_arg_names, signature)
+            self._generate_launch(
+                prefix,
+                kernel_arg_names,
+                grid_arg_names,
+                signature,
+                num_cpu_threads=num_cpu_threads,
+            )
         prefix.writeline("}")
 
         # Register .so artifacts so the AOTI packager picks them up.
@@ -1645,6 +1657,7 @@ class CppWrapperCpu(PythonWrapperCodegen):
         )
         prefix.writeline("#endif")
         prefix.writeline("#include <mutex>")
+        prefix.writeline("#include <torch/csrc/inductor/aoti_runtime/utils.h>")
         prefix.writeline(
             "#include <torch/csrc/inductor/aoti_runtime/cpu_triton_runtime_wrappers.h>"
         )

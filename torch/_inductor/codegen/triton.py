@@ -114,6 +114,7 @@ from ..utils import (
     sympy_subs,
     TMA_ALIGNMENT,
     TRITON_FLOAT8_DTYPES,
+    triton_fp_fusion_enabled,
     triton_type,
     triton_version_uses_attrs_dict,
     upcast_compute_type,
@@ -2884,6 +2885,7 @@ class BlockParameters:
     block_shape: list[sympy.Expr] = dataclasses.field(default_factory=list)
     strides: list[sympy.Expr] = dataclasses.field(default_factory=list)
     offsets: list[sympy.Expr] = dataclasses.field(default_factory=list)
+    base_offset: sympy.Expr = sympy.S.Zero
 
     @dataclasses.dataclass
     class StrideSorter:
@@ -2984,7 +2986,7 @@ class BlockParameters:
 
     def __add__(self, other: BlockParameters) -> BlockParameters:
         """
-        Concatenates block parameters.
+        Concatenates dimension parameters and adds base offsets.
         """
         cls = type(self)
         a, b = tuple(dataclasses.asdict(x) for x in (self, other))
@@ -2999,11 +3001,12 @@ class BlockParameters:
         can be reverted.
         """
         stride_sorter = stride_sorter_cls.create(self.strides, shape_env=shape_env)
-        params = BlockParameters(
-            **{
-                key: stride_sorter.sort(val)
-                for key, val in dataclasses.asdict(self).items()
-            }
+        params = dataclasses.replace(
+            self,
+            shape=stride_sorter.sort(self.shape),
+            block_shape=stride_sorter.sort(self.block_shape),
+            strides=stride_sorter.sort(self.strides),
+            offsets=stride_sorter.sort(self.offsets),
         )
         return params, stride_sorter
 
@@ -3019,8 +3022,12 @@ class BlockParameters:
                 if not is_removable
             ]
 
-        return BlockParameters(
-            **{key: filter_dims(val) for key, val in dataclasses.asdict(self).items()},
+        return dataclasses.replace(
+            self,
+            shape=filter_dims(self.shape),
+            block_shape=filter_dims(self.block_shape),
+            strides=filter_dims(self.strides),
+            offsets=filter_dims(self.offsets),
         )
 
 
@@ -4587,17 +4594,32 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 numel = sizevars.remove_precomputed_replacements(range_tree.numel)
 
                 match_result = BlockPatternMatcher.match_mod_div_block_expr(
-                    index, index_var, numel, num_dims
+                    index, {index_var: numel}
                 )
                 if match_result is None:
                     return None
+                base_offset = match_result.offset
 
-                (
-                    dims,
-                    strides,
-                    block_index_exprs,
-                ) = match_result
+                # Check if the remainder is a constant term. Otherwise the index
+                # expression is non-affine.
+                if (
+                    base_offset.is_integer is not True
+                    or index_var in base_offset.free_symbols
+                ):
+                    return None
+
+                dims = match_result.dims[index_var]
+                strides = match_result.strides[index_var]
+                if len(dims) > num_dims:
+                    return None
+                padding = num_dims - len(dims)
+                dims = dims + [sympy.S.One] * padding
+                strides = strides + [sympy.S.Zero] * padding
                 slice_numels = BlockPatternMatcher.get_slice_numels(dims)
+                block_index_exprs = [FloorDiv(index_var, slice_numels[0])] + [
+                    ModularIndexing(index_var, divisor, dim)
+                    for divisor, dim in zip(slice_numels[1:], dims[1:])
+                ]
 
                 # Check for applicable iteration range sizes.
                 # When mapping a 1D block into an ND one, we need to know that
@@ -4653,6 +4675,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                     block_shape=block_shape,
                     strides=strides,
                     offsets=block_offsets,
+                    base_offset=base_offset,
                 )
 
             def match_block_subexpr(
@@ -4706,8 +4729,12 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                         return None
                     block_params += params
 
-                # Collect leftover terms as a constant offset.
-                offset = index_relative_to_xyr_index - sum(index_subexprs)
+                base_offset = (
+                    index_relative_to_xyr_index
+                    - sum(index_subexprs)
+                    + block_params.base_offset
+                )
+                block_params.base_offset = sympy.S.Zero
 
                 # Form the block pointer or TMA descriptor.
                 self.filter_masks(mask_vars)
@@ -4754,7 +4781,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
 
                 options = options_class.create(
                     params=block_params,
-                    constant_offset=offset,
+                    constant_offset=base_offset,
                     range_trees=range_trees,
                     mask_vars=mask_vars,
                     max_block_fn=self.max_block,
@@ -6400,15 +6427,17 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         # tmp0 in the triton code is either a scalar, or single-element tensor
         # so if we emit tl.sum directly, it will only give 1 instead of RBLOCK * 1
         # To avoid this, we broadcast to the expected shape first.
-        value = self._map_tuple_or_scalar(
-            lambda v: self.cse.generate(
+        def broadcast_value(v: CSEVariable) -> CSEVariable:
+            if v.shape is not None and tuple(str(s) for s in v.shape) == value_shape:
+                return v
+            return self.cse.generate(
                 self.compute,
                 f"tl.broadcast_to({v}, {dense_size_str})",
                 dtype=v.dtype,
                 shape=value_shape,
-            ),
-            value,
-        )
+            )
+
+        value = self._map_tuple_or_scalar(broadcast_value, value)
 
         arg_index_reduction_types = ("argmax", "argmin")
         arg_value_reduction_types = ("argmax_value", "argmin_value")
@@ -6717,6 +6746,13 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                         dim,
                         dtype,
                     )
+                elif self.cooperative_reduction:
+                    saved_cse = self.cse
+                    self.cse = self.cse.scoped_copy()
+                    try:
+                        result_var = self.prepare_softmax_twopass_fallback(dtype, value)
+                    finally:
+                        self.cse = saved_cse
                 else:
                     # All data is loaded to register anyway, no need to do
                     # online softmax
@@ -8368,9 +8404,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
     @classmethod
     def triton_meta_common(cls) -> TritonMeta:
         return {
-            "enable_fp_fusion": (
-                config.triton.enable_fp_fusion and not config.emulate_precision_casts
-            ),
+            "enable_fp_fusion": triton_fp_fusion_enabled(),
             "launch_pdl": cls._enable_pdl_codegen(),
             "disable_ftz": config.eager_numerics.disable_ftz,
         }
