@@ -10,6 +10,7 @@ import inspect
 import io
 import itertools
 import pickle
+import random
 import re
 import subprocess
 import sys
@@ -43,6 +44,7 @@ from torch._subclasses.fake_tensor import (
     FakeTensorConverter,
     FakeTensorDeviceMismatchError,
     FakeTensorMode,
+    get_fake_mode,
     in_kernel_invocation_manager,
     is_fake_tensor,
     maybe_get_fake_constant,
@@ -53,6 +55,8 @@ from torch._subclasses.fake_tensor import (
     maybe_get_item_memo,
     maybe_get_real_tensor,
     MetadataMismatchError,
+    set_fake_constant,
+    set_fake_device,
     unset_fake_temporarily,
     UnsupportedOperatorException,
 )
@@ -253,6 +257,44 @@ class TestFakeTensor(_TestFakeTensorHelpers, TestCase):
                 getattr(aten, f"_foreach_{op_name}{'_' if inplace else ''}").Tensor(
                     self=inputs, tensor1=inputs, tensor2=inputs, scalars=scalars
                 )
+
+    @skipIfTorchDynamo("Dynamo wraps a MagicMock(spec=Tensor) local as a tensor")
+    def test_fake_check_on_tensor_lookalike(self):
+        # These pass isinstance(obj, Tensor) through __class__ but are not Tensors
+        t = torch.empty(2)
+        for obj in (unittest.mock.MagicMock(spec=torch.Tensor), weakref.proxy(t)):
+            self.assertNotIsInstance(obj, FakeTensor)
+            self.assertFalse(is_fake_tensor(obj))
+
+    @parametrize("cpp", [False, True])
+    def test_get_fake_mode(self, cpp):
+        cfg = torch._dynamo.config.patch(use_cpp_fake_tensor=cpp)
+        with cfg, FakeTensorMode() as mode:
+            x = mode.from_tensor(torch.empty(2))
+        self.assertIs(get_fake_mode(x), mode)
+        with self.assertRaisesRegex(AttributeError, "not a fake tensor"):
+            get_fake_mode(torch.empty(2))
+
+    @parametrize("cpp", [False, True])
+    def test_set_fake_constant(self, cpp):
+        c = torch.ones(2)
+        cfg = torch._dynamo.config.patch(use_cpp_fake_tensor=cpp)
+        with cfg, FakeTensorMode() as mode:
+            x = mode.from_tensor(torch.empty(2))
+        set_fake_constant(x, c)
+        self.assertIs(maybe_get_fake_constant(x), c)
+        with self.assertRaisesRegex(AttributeError, "not a fake tensor"):
+            set_fake_constant(torch.empty(2), c)
+
+    @parametrize("cpp", [False, True])
+    def test_set_fake_device(self, cpp):
+        cfg = torch._dynamo.config.patch(use_cpp_fake_tensor=cpp)
+        with cfg, FakeTensorMode() as mode:
+            x = mode.from_tensor(torch.empty(2))
+        set_fake_device(x, torch.device("cuda:0"))
+        self.assertEqual(maybe_get_fake_device(x), torch.device("cuda:0"))
+        with self.assertRaisesRegex(AttributeError, "not a fake tensor"):
+            set_fake_device(torch.empty(2), torch.device("cuda:0"))
 
     def test_sparse_compressed_tensor_creation(self):
         def csr():
@@ -788,6 +830,45 @@ class TestFakeTensor(_TestFakeTensorHelpers, TestCase):
             self.assertEqual(cnt.frame_count, 2)
             self.assertIs(type(f(torch.randn(2))), MyParam)
             self.assertEqual(cnt.frame_count, 2)
+        finally:
+            torch._dynamo.reset()
+
+    @skipIfTorchDynamo("uses torch.compile")
+    @parametrize("cpp", [False, True])
+    def test_compile_isinstance_fake_tensor(self, cpp):
+        # isinstance(x, FakeTensor) must match eager for a fake input, and a graph
+        # traced for a real input must not be reused for a fake one
+        def fn(x):
+            return x + 1, isinstance(x, FakeTensor)
+
+        cnt = torch._dynamo.testing.CompileCounter()
+        f = torch.compile(fn, backend=cnt, fullgraph=True)
+        try:
+            with torch._dynamo.config.patch(use_cpp_fake_tensor=cpp):
+                self.assertFalse(f(torch.randn(2))[1])
+                with FakeTensorMode():
+                    self.assertTrue(f(torch.randn(2))[1])
+                self.assertEqual(cnt.frame_count, 2)
+                self.assertFalse(f(torch.randn(2))[1])
+                self.assertEqual(cnt.frame_count, 2)
+                # An ndarray input is a TensorVariable too, but is never fake
+                self.assertFalse(f(np.ones(2))[1])
+
+                # Values traced as tensors whose source cannot be guarded
+                @torch._dynamo.assume_constant_result
+                def const():
+                    return torch.ones(2)
+
+                def g(x):
+                    p = torch.nn.Parameter(x)
+                    return (
+                        isinstance(const(), FakeTensor),
+                        isinstance(p, FakeTensor),
+                        isinstance(random.random(), FakeTensor),
+                    )
+
+                g_c = torch.compile(g, backend="eager", fullgraph=True)
+                self.assertEqual(g_c(torch.randn(2)), g(torch.randn(2)))
         finally:
             torch._dynamo.reset()
 
@@ -5246,6 +5327,22 @@ class _TestFakeTensorDispatchCacheHelpers:
         else:
             self.assertNotIn(reason, info.bypasses)
 
+    def _check_cache_respects_flag(self, flag_disabled, run):
+        """
+        Run ``run`` (which returns an output stride) with a backend flag
+        enabled, disabled, then enabled again, and assert the last call is not
+        served the entry cached while the flag was disabled. torch.export
+        disables these flags while tracing (#208994). Returns the enabled and
+        disabled strides.
+        """
+        FakeTensorMode.cache_clear()
+        enabled = run()
+        FakeTensorMode.cache_clear()
+        with flag_disabled():
+            disabled = run()
+        self.assertEqual(run(), enabled)
+        return enabled, disabled
+
 
 # The dispatch cache is a Python FakeTensorMode feature with no C++ equivalent.
 class TestFakeTensorDispatchCache(_TestFakeTensorDispatchCacheHelpers, TestCase):
@@ -5336,6 +5433,22 @@ class TestFakeTensorDispatchCache(_TestFakeTensorDispatchCacheHelpers, TestCase)
             y = torch.randn(4, 3)
             z = fm.from_tensor(t)
             self._test_cache_key(fm, x, y, z)
+
+    @unittest.skipIf(not torch.backends.mkldnn.is_available(), "requires mkldnn")
+    def test_cache_conv_respects_mkldnn_flag(self):
+        # mkldnn decides the output layout of a channels_last_3d conv3d on CPU.
+        # Grouped, because aarch64 builds without ACL use mkldnn only for
+        # grouped convs.
+        def conv3d():
+            with FakeTensorMode():
+                x = torch.empty(2, 4, 4, 4, 4).to(memory_format=torch.channels_last_3d)
+                w = torch.empty(4, 2, 3, 3, 3)
+                return torch.nn.functional.conv3d(x, w, groups=2).stride()
+
+        enabled, disabled = self._check_cache_respects_flag(
+            lambda: torch.backends.mkldnn.flags(enabled=False), conv3d
+        )
+        self.assertNotEqual(enabled, disabled)
 
     def test_cache_key_constants(self):
         with FakeTensorMode() as fm:
@@ -6306,6 +6419,33 @@ class TestFakeTensorDispatchCacheDevice(_TestFakeTensorDispatchCacheHelpers, Tes
                 f"expected DifferentDeviceTensor, got {type(fake_wrapped_a)}"
             )
         self.assertFalse(fake_wrapped_a.inner_tensor.is_cpu)
+
+    def test_cache_conv_respects_cudnn_flag(self, device):
+        # cuDNN decides the output layout of a channels_last conv. Under
+        # inference mode, conv2d is cached under its own key rather than as
+        # aten.convolution, so cover both.
+        def conv():
+            with FakeTensorMode():
+                x = torch.empty_strided((2, 2, 2, 2), (8, 1, 4, 2), device=device)
+                w = torch.empty(2, 2, 1, 1, device=device)
+                return torch.nn.functional.conv2d(x, w).stride()
+
+        def conv_inference_mode():
+            with torch.inference_mode():
+                return conv()
+
+        # MIOpen only suggests channels_last when PYTORCH_MIOPEN_SUGGEST_NHWC is set.
+        uses_cudnn = (
+            self.device_type == "cuda"
+            and torch.backends.cudnn.is_available()
+            and torch.version.hip is None
+        )
+        for run in (conv, conv_inference_mode):
+            enabled, disabled = self._check_cache_respects_flag(
+                lambda: torch.backends.cudnn.flags(enabled=False), run
+            )
+            if uses_cudnn:
+                self.assertNotEqual(enabled, disabled)
 
 
 instantiate_device_type_tests(
