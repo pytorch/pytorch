@@ -169,7 +169,7 @@ class XpuProfilerTest(TestCase):
             config.flush()
             reports = run("init-first", KINETO_LOG_LEVEL="0", KINETO_CONFIG=config.name)
         self.assertEqual(len(reports), 1, reports)
-        self.assertIn("during warmup", reports[0])
+        self.assertIn("from warmup", reports[0])
 
     @unittest.skipIf(not TEST_XPU, "test requires XPU")
     def test_profiler_overhead(self):

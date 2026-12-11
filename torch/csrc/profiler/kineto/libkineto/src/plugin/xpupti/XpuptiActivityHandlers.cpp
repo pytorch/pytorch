@@ -49,6 +49,10 @@ constexpr bool isDeviceWork(ActivityType type) {
 
 } // namespace
 
+bool XpuptiActivityProfilerSession::isLaunch(ActivityType type) {
+  return type == ActivityType::XPU_RUNTIME || type == ActivityType::XPU_DRIVER;
+}
+
 // =========== Session Private Methods ============= //
 void XpuptiActivityProfilerSession::removeCorrelatedPtiActivities(
     const ITraceActivity* act1) {
@@ -89,9 +93,18 @@ inline bool XpuptiActivityProfilerSession::outOfRange(
     counts.records++;
     counts.deviceWork += deviceWork;
     if (outOfRange) {
-      auto& dropped = act->timestamp() < captureWindowStartTime_ ? counts.warmup
-                                                                 : counts.late;
-      dropped.add(*act, deviceWork);
+      const bool beforeWindow = act->timestamp() < captureWindowStartTime_;
+      const auto end = act->timestamp() + act->duration();
+      if (deviceWork) {
+        droppedDeviceWork_.push_back(
+            {act->correlationId(), act->timestamp(), end, beforeWindow});
+      } else {
+        (beforeWindow ? counts.warmup : counts.misplaced)
+            .add(act->timestamp(), end, false);
+        if (isLaunch(act->type())) {
+          droppedLaunches_.emplace(act->correlationId(), beforeWindow);
+        }
+      }
     }
   }
   if (outOfRange) {

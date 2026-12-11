@@ -866,17 +866,21 @@ TEST_F(XpuptiActivityHandlersTest, WarmupRecordsAreOnlyADebugNote) {
         LoggerOutputType::ERROR}) {
     EXPECT_TRUE(log.messages(level, "profiling window").empty());
   }
-  const auto notes = log.messages(LoggerOutputType::VERBOSE, "during warmup");
+  const auto notes = log.messages(LoggerOutputType::VERBOSE, "from warmup");
   ASSERT_EQ(notes.size(), 1);
   EXPECT_NE(
       notes[0].find("2 of 3 XPU trace records (2 of 3 kernels, memory copies "
-                    "and fills) started before the profiling window [100, "
-                    "500] ns"),
+                    "and fills) came from warmup and were dropped"),
+      std::string::npos)
+      << notes[0];
+  EXPECT_NE(
+      notes[0].find("against the profiling window [100, 500] ns."),
       std::string::npos)
       << notes[0];
   EXPECT_NE(notes[0].find("span [10, 150] ns"), std::string::npos) << notes[0];
 }
 
+// With no launch record, device work is placed by where its device time starts.
 TEST_F(XpuptiActivityHandlersTest, DeviceWorkOnlyInWarmupIsNotAnError) {
   auto first = kernelRecord(10, 20, 1);
   auto second = kernelRecord(30, 40, 2);
@@ -889,7 +893,7 @@ TEST_F(XpuptiActivityHandlersTest, DeviceWorkOnlyInWarmupIsNotAnError) {
   for (auto level : {LoggerOutputType::WARNING, LoggerOutputType::ERROR}) {
     EXPECT_TRUE(log.messages(level, "profiling window").empty());
   }
-  EXPECT_EQ(log.messages(LoggerOutputType::VERBOSE, "during warmup").size(), 1);
+  EXPECT_EQ(log.messages(LoggerOutputType::VERBOSE, "from warmup").size(), 1);
 }
 
 TEST_F(XpuptiActivityHandlersTest, LateRecordsWarnOncePerTrace) {
@@ -910,8 +914,8 @@ TEST_F(XpuptiActivityHandlersTest, LateRecordsWarnOncePerTrace) {
   ASSERT_EQ(warnings.size(), 1);
   EXPECT_NE(
       warnings[0].find("2 of 3 XPU trace records (2 of 3 kernels, memory "
-                       "copies and fills) ended after the profiling window "
-                       "[100, 500] ns"),
+                       "copies and fills) belong to the profiled steps but "
+                       "fell outside the profiling window [100, 500] ns"),
       std::string::npos)
       << warnings[0];
   EXPECT_NE(warnings[0].find("span [450, 700] ns"), std::string::npos)
@@ -971,19 +975,188 @@ TEST_F(XpuptiActivityHandlersTest, WarmupAndLateLeavingNoneIsAnError) {
   LogCapture log;
   auto session = processAndGetSession(100, 500);
 
-  EXPECT_EQ(log.messages(LoggerOutputType::VERBOSE, "during warmup").size(), 1);
+  EXPECT_EQ(log.messages(LoggerOutputType::VERBOSE, "from warmup").size(), 1);
   const auto errors = log.messages(LoggerOutputType::ERROR, "profiling window");
   ASSERT_EQ(errors.size(), 1);
   EXPECT_NE(
       errors[0].find("1 of 2 XPU trace records (1 of 2 kernels"),
       std::string::npos)
       << errors[0];
-  EXPECT_NE(
-      errors[0].find("; 1 more started before the window, during warmup."),
-      std::string::npos)
+  EXPECT_NE(errors[0].find("; 1 more came from warmup."), std::string::npos)
       << errors[0];
   EXPECT_TRUE(
       log.messages(LoggerOutputType::WARNING, "profiling window").empty());
+}
+
+pti_view_record_api runtimeRecord(
+    uint64_t start,
+    uint64_t end,
+    uint32_t correlationId) {
+  pti_view_record_api record{};
+  record._view_kind._view_kind = PTI_VIEW_RUNTIME_API;
+  record._start_timestamp = start;
+  record._end_timestamp = end;
+  record._process_id = 1;
+  record._thread_id = 7;
+  record._correlation_id = correlationId;
+  record._api_id = 84;
+  record._api_group = static_cast<pti_api_group_id>(1);
+  return record;
+}
+
+// The launch and its device work arrive in either order.
+class LaunchOrderTest : public XpuptiActivityHandlersTest,
+                        public ::testing::WithParamInterface<bool> {
+ protected:
+  void addLaunchAndWork(
+      const pti_view_record_api& launch,
+      const KN::pti_view_record_kernel_t& work) {
+    if (GetParam()) {
+      mockApi_.records.push_back(&launch._view_kind);
+      mockApi_.records.push_back(&work._view_kind);
+    } else {
+      mockApi_.records.push_back(&work._view_kind);
+      mockApi_.records.push_back(&launch._view_kind);
+    }
+  }
+};
+
+INSTANTIATE_TEST_SUITE_P(
+    Order,
+    LaunchOrderTest,
+    ::testing::Bool(),
+    [](const auto& info) { return info.param ? "LaunchFirst" : "WorkFirst"; });
+
+TEST_P(LaunchOrderTest, WorkLaunchedInWindowButTimedBeforeItWarns) {
+  auto launch = runtimeRecord(150, 160, 1);
+  auto early = kernelRecord(50, 60, 1);
+  auto inside = kernelRecord(200, 300, 2);
+  addLaunchAndWork(launch, early);
+  mockApi_.records.push_back(&inside._view_kind);
+
+  LogCapture log;
+  auto session = processAndGetSession(100, 500);
+
+  EXPECT_TRUE(log.messages(LoggerOutputType::VERBOSE, "from warmup").empty());
+  EXPECT_TRUE(
+      log.messages(LoggerOutputType::ERROR, "profiling window").empty());
+  const auto warnings =
+      log.messages(LoggerOutputType::WARNING, "profiling window");
+  ASSERT_EQ(warnings.size(), 1);
+  EXPECT_NE(
+      warnings[0].find("1 of 3 XPU trace records (1 of 2 kernels, memory "
+                       "copies and fills) belong to the profiled steps"),
+      std::string::npos)
+      << warnings[0];
+  EXPECT_NE(warnings[0].find("span [50, 60] ns"), std::string::npos)
+      << warnings[0];
+}
+
+TEST_P(LaunchOrderTest, AllWorkLaunchedInWindowButTimedBeforeItIsAnError) {
+  auto launch = runtimeRecord(150, 160, 1);
+  auto early = kernelRecord(50, 60, 1);
+  addLaunchAndWork(launch, early);
+
+  LogCapture log;
+  auto session = processAndGetSession(100, 500);
+
+  EXPECT_TRUE(log.messages(LoggerOutputType::VERBOSE, "from warmup").empty());
+  const auto errors = log.messages(LoggerOutputType::ERROR, "profiling window");
+  ASSERT_EQ(errors.size(), 1);
+  EXPECT_NE(
+      errors[0].find("1 of 2 XPU trace records (1 of 1 kernels"),
+      std::string::npos)
+      << errors[0];
+  EXPECT_NE(
+      errors[0].find("no XPU kernels, memory copies or fills."),
+      std::string::npos)
+      << errors[0];
+}
+
+TEST_P(LaunchOrderTest, WorkLaunchedBeforeWindowIsWarmup) {
+  // Its device time decides nothing: before the window or after it.
+  auto launch = runtimeRecord(50, 55, 1);
+  auto early = kernelRecord(60, 70, 1);
+  auto secondLaunch = runtimeRecord(60, 65, 2);
+  auto late = kernelRecord(600, 700, 2);
+  auto inside = kernelRecord(200, 300, 3);
+  addLaunchAndWork(launch, early);
+  addLaunchAndWork(secondLaunch, late);
+  mockApi_.records.push_back(&inside._view_kind);
+
+  LogCapture log;
+  auto session = processAndGetSession(100, 500);
+
+  for (auto level : {LoggerOutputType::WARNING, LoggerOutputType::ERROR}) {
+    EXPECT_TRUE(log.messages(level, "profiling window").empty());
+  }
+  const auto notes = log.messages(LoggerOutputType::VERBOSE, "from warmup");
+  ASSERT_EQ(notes.size(), 1);
+  EXPECT_NE(
+      notes[0].find("4 of 5 XPU trace records (2 of 3 kernels"),
+      std::string::npos)
+      << notes[0];
+}
+
+TEST_P(LaunchOrderTest, LevelZeroOnlyLaunchPlacesWork) {
+  // Work submitted to Level Zero directly has no runtime record, even while
+  // the runtime view is traced.
+  auto launch = runtimeRecord(150, 160, 1);
+  launch._view_kind._view_kind = PTI_VIEW_DRIVER_API;
+  auto early = kernelRecord(50, 60, 1);
+  addLaunchAndWork(launch, early);
+
+  LogCapture log;
+  auto session = processAndGetSession(100, 500);
+
+  EXPECT_TRUE(log.messages(LoggerOutputType::VERBOSE, "from warmup").empty());
+  EXPECT_EQ(
+      log.messages(LoggerOutputType::ERROR, "profiling window").size(), 1);
+}
+
+TEST_P(LaunchOrderTest, WorkOfALaunchPastTheWindowIsMisplaced) {
+  auto launch = runtimeRecord(450, 600, 1);
+  auto early = kernelRecord(50, 60, 1);
+  auto inside = kernelRecord(200, 300, 2);
+  addLaunchAndWork(launch, early);
+  mockApi_.records.push_back(&inside._view_kind);
+
+  LogCapture log;
+  auto session = processAndGetSession(100, 500);
+
+  EXPECT_TRUE(log.messages(LoggerOutputType::VERBOSE, "from warmup").empty());
+  const auto warnings =
+      log.messages(LoggerOutputType::WARNING, "profiling window");
+  ASSERT_EQ(warnings.size(), 1);
+  EXPECT_NE(
+      warnings[0].find("2 of 3 XPU trace records (1 of 2 kernels"),
+      std::string::npos)
+      << warnings[0];
+}
+
+TEST_F(XpuptiActivityHandlersTest, MemoryCopyIsPlacedByItsLaunch) {
+  auto launch = runtimeRecord(150, 160, 1);
+  KN::pti_view_record_memcpy_t copy{};
+  copy._view_kind._view_kind = PTI_VIEW_DEVICE_GPU_MEM_COPY;
+  copy._name = "zeCommandListAppendMemoryCopy(M2D)";
+  copy._start_timestamp = 50;
+  copy._end_timestamp = 60;
+  copy._thread_id = 7;
+  copy._correlation_id = 1;
+  copy._sycl_queue_id = 64;
+  copy._bytes = 1024;
+  mockApi_.records = {&copy._view_kind, &launch._view_kind};
+
+  LogCapture log;
+  auto session = processAndGetSession(100, 500);
+
+  EXPECT_TRUE(log.messages(LoggerOutputType::VERBOSE, "from warmup").empty());
+  const auto errors = log.messages(LoggerOutputType::ERROR, "profiling window");
+  ASSERT_EQ(errors.size(), 1);
+  EXPECT_NE(
+      errors[0].find("1 of 2 XPU trace records (1 of 1 kernels"),
+      std::string::npos)
+      << errors[0];
 }
 
 TEST_F(XpuptiActivityHandlersTest, OtherErrorsAreSummarizedOnce) {
