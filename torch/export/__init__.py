@@ -250,7 +250,7 @@ def export(
             if getattr(t, "_dynamo_batch_invariant_dims", None):
                 return True
             if is_traceable_wrapper_subclass(t):
-                attrs, _ = type(t).__tensor_flatten__(t)
+                attrs, _ = t.__tensor_flatten__()
                 return any(_tensor_marked(getattr(t, a)) for a in attrs)
             return False
 
