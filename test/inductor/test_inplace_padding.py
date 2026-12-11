@@ -199,6 +199,78 @@ class InplacePaddingTest(TestCase):
 
         self.assertEqual(num_inplace_padding(), 1)
 
+    @inductor_config.patch(comprehensive_padding=False)
+    def test_skip_pad_cat_input(self):
+        """
+        g is computed directly into its slice of the cat output, so the slack
+        after each of its rows is the next row of the cat (a's data).
+        Padding g inplace would overwrite a there.
+        """
+
+        def f(x, idx, a, w):
+            g = torch.index_select(x, 0, idx)
+            c = torch.cat([g, a], dim=1)
+            p = aten.constant_pad_nd(g, (0, 7, 0, 0), 0.0)
+            return c, p @ w
+
+        M, K, A = 64, 1321, 158
+        x = torch.randn(M, K, device=GPU_TYPE)
+        idx = torch.randperm(M, device=GPU_TYPE)
+        a = torch.randn(M, A, device=GPU_TYPE)
+        w = torch.randn(K + 7, 32, device=GPU_TYPE)
+        check_model(self, f, (x, idx, a, w), atol=1e-2, rtol=1e-2)
+
+        self.assertEqual(num_inplace_padding(), 0)
+
+    @inductor_config.patch(force_shape_pad=True)
+    def test_skip_pad_cat_input_pad_mm(self):
+        """
+        x2 is computed directly into its slice of the cat output, so the
+        slack after each of its rows is the next row of the cat (x1's data).
+        Padding x2 inplace would overwrite x1 there.
+        """
+
+        def f(a, b, ia, ib, w):
+            x1 = a.index_select(1, ia)
+            x2 = b.index_select(1, ib)
+            return torch.cat([x1, x2], 1), x2 @ w
+
+        M, K1, K2, N = 1024, 16, 1321, 512
+        a = torch.randn(M, 64, device=GPU_TYPE)
+        b = torch.randn(M, 1500, device=GPU_TYPE)
+        ia = torch.randperm(64, device=GPU_TYPE)[:K1]
+        ib = torch.randperm(1500, device=GPU_TYPE)[:K2]
+        w = torch.randn(K2, N, device=GPU_TYPE)
+
+        ref_cat, ref_mm = f(a, b, ia, ib, w)
+        act_cat, act_mm = torch.compile(f)(a, b, ia, ib, w)
+        self.assertEqual(act_cat, ref_cat, atol=0, rtol=0)
+        self.assertEqual(act_mm, ref_mm, atol=1e-2, rtol=1e-2)
+        self.assertEqual(num_inplace_padding(), 0)
+
+    def test_skip_pad_twice(self):
+        """
+        Padding x in place a second time would replace its padded size with the
+        smaller one, so the first pad's last row would be written past x's
+        allocation. Only the first pad is done in place.
+        """
+
+        def f(x, w1, w2):
+            x = x + 1
+            p1 = aten.constant_pad_nd(x, (0, 23, 0, 0), 1.5)
+            p2 = aten.constant_pad_nd(x, (0, 3, 0, 0), 0.0)
+            return p1 @ w1, p2 @ w2
+
+        # The row stride of x + 1 is padded to 1344.
+        M, K = 64, 1321
+        x = torch.randn(M, K, device=GPU_TYPE)
+        w1 = torch.randn(K + 23, 32, device=GPU_TYPE)
+        w2 = torch.randn(K + 3, 32, device=GPU_TYPE)
+        ref = f(x, w1, w2)
+        act = torch.compile(f)(x, w1, w2)
+        self.assertEqual(act, ref, atol=1e-2, rtol=1e-2)
+        self.assertEqual(num_inplace_padding(), 1)
+
     def test_mutating_padding_output(self):
         """
         Inplace padding does not take effect since the `aten.add_` op
