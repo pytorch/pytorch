@@ -1,0 +1,5 @@
+# GreenLight settings: https://github.com/pytorch/test-infra/blob/main/greenlight/REPOS.md
+status_comment: drci
+safety: pytorchbot
+eligibility: merge_rules
+mode: active

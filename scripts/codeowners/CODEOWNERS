@@ -1482,6 +1482,7 @@
 # /.claude/
 # /.github/actions/pi-agent/
 # /.github/copilot-instructions.md
+/.github/greenlight/ @jeanschmidt @ezyang @drisspg @albanD
 # /.github/pi/
 # /.github/workflows/claude-autorevert-advisor.yml
 # /.github/workflows/claude-code.yml

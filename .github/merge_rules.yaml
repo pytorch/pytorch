@@ -186,6 +186,19 @@
   - Lint
   - pull
 
+- name: GreenLight config and policy
+  patterns:
+  - .github/greenlight/**
+  approved_by:
+  - jeanschmidt
+  - ezyang
+  - drisspg
+  - albanD
+  mandatory_checks_name:
+  - EasyCLA
+  - Lint
+  - pull
+
 - name: OSS CI / Runners
   patterns:
   - .github/arc.yaml
@@ -268,6 +281,7 @@
   - .ci/**
   - scripts/**
   - tools/**
+  - '-.github/greenlight/**'
   approved_by:
   - alband
   - huydhn
@@ -916,6 +930,7 @@
 - name: Metamates
   patterns:
   - '*'
+  - '-.github/greenlight/**'
   approved_by:
   - aditvenk
   - aelavender
@@ -988,6 +1003,7 @@
 - name: Greenlight Review Bot
   patterns:
   - '*'
+  - '-.github/greenlight/**'
   approved_by:
   - pytorchgreenlight
   mandatory_checks_name:
@@ -998,6 +1014,7 @@
 - name: Core Reviewers
   patterns:
   - '*'
+  - '-.github/greenlight/**'
   approved_by:
   - mruberry
   - lezcano
