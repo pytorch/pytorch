@@ -53,6 +53,14 @@ class ScalingAlgorithm(enum.IntEnum):
     :math:`2^{-127}` (byte ``0x00``), because E8M0 has no zero encoding.
     """
 
+    NVFP4_E4M3_RN = 1
+    r"""NVFP4 E4M3 nearest-even scaling for 1x16 blocks with supplied outer scales.
+
+    Take one sixth of the block's maximum absolute value and multiply it
+    by the reciprocal of the supplied decoding scale. Cap the result at
+    448 and round to E4M3. The rounded block scale can be subnormal or zero.
+    """
+
 
 if TYPE_CHECKING:
     from torch.nn.modules.linear_cross_entropy_options import LinearCrossEntropyOptions
@@ -7312,11 +7320,7 @@ def _expand_single_value(v: _Any | list[_Any] | None) -> list[_Any]:
 
 
 def _list_or_empty(l: list[_Any] | None) -> list[_Any]:
-    """Convert None to a list for native_functions list arguments.
-
-    native_functions cannot pass std::optional<ArrayRef<T>>, but can pass an
-    empty vector, so None arguments for lists must be converted explicitly.
-    """
+    r"""Convert ``None`` to an empty list for a non-optional native list argument."""
     return l if l else []
 
 
@@ -7335,21 +7339,16 @@ def quantize_tensor(
     scaling_algorithm: ScalingAlgorithm,
     swizzle_type: SwizzleType,
     scaling_type_use_square_block_size: bool = False,
+    precalculated_scale: list[Tensor] | None = None,
 ) -> tuple[Tensor, Tensor]:
-    r"""quantize_tensor(input, *, dim, scaling_type, qdata_dtype, scaling_algorithm, swizzle_type, scaling_type_use_square_block_size=False) -> tuple[Tensor, Tensor]
+    r"""quantize_tensor(input, *, dim, scaling_type, qdata_dtype, scaling_algorithm, swizzle_type, scaling_type_use_square_block_size=False, precalculated_scale=None) -> tuple[Tensor, Tensor]
 
     Subdivide ``input`` into 2D regions of ``scaling_type`` along the axes
     specified in ``dim``, then quantize according to ``scaling_algorithm``
     and ``qdata_dtype`` and return ``(qdata, scale)`` for use with
     :func:`scaled_mm`.
-    Currently supported formats: ``mxfp8``. See the code samples at the bottom
-    of this docblock for how to configure supported formats.
-
-    A swizzled scale layout is modeled as packed ``[1, L]`` over the requested
-    quantization dims, with ``L`` being swizzle-specific.  For example, for an input
-    of shape ``(B, M, K)`` and ``dim=(1, 2)`` and
-    ``swizzle_type=SwizzleType.SWIZZLE_32_4_4``, the output scale shape will be
-    ``(B, 1, ceil_div(M, 128) * ceil_div(K, 128) * 32 * 16)``.
+    Currently supported formats: ``mxfp8``, ``mxfp4``, and ``nvfp4``. See the code samples
+    below for how to configure supported formats.
 
     Both outputs preserve the axis positions of the input. For both outputs,
     the quantization axes from ``dim`` form contiguous slices when viewed
@@ -7385,38 +7384,66 @@ def quantize_tensor(
 
     Args:
         input (Tensor): Tensor with at least two dimensions and dtype
-          ``float16``, ``bfloat16``, or ``float32``.
+          ``float16``, ``bfloat16``, or ``float32``. NVFP4 currently requires
+          the quantized axis to be divisible by 32.
         dim (tuple[int, int]): Ordered outer and inner quantization axes.
         scaling_type (ScalingType): The size of the local region corresponding to
           a single inner scale, as well as the layout of the output inner scale.
-          Currently supported values: ``ScalingType.BlockWise1x32``.
+          Currently supported values: ``ScalingType.BlockWise1x32`` for MXFP
+          and ``ScalingType.BlockWise1x16`` for NVFP4.
         qdata_dtype (:class:`torch.dtype`): The dtype of the resulting quantized
-          data. Currently supported values: ``torch.float8_e4m3fn``. Special value
-          handling is format dependent. For example, for ``mxfp8`` an input
+          data. Currently supported values: ``torch.float8_e4m3fn`` and
+          ``torch.float4_e2m1fn_x2``. Special value handling is format dependent.
+          For example, for ``mxfp8`` an input
           ``NaN`` or ``Inf`` makes every quantized value sharing its scale ``NaN``;
-          all-zero blocks quantize to zero.
+          all-zero blocks quantize to zero. For ``mxfp4``, an input ``NaN`` or
+          ``Inf`` produces a NaN scale and quantized values of +6 throughout
+          the block (packed bytes ``0x77``).
         scaling_algorithm (ScalingAlgorithm): The algorithm to convert from a
           local region of the ``input`` (with its size specified by ``scaling_type``)
           to the inner scale and inverse inner scale corresponding to that region.
-          Currently supported values: ``ScalingAlgorithm.MXFP_E8M0_RU``.
+          Currently supported values: ``ScalingAlgorithm.MXFP_E8M0_RU`` and
+          ``ScalingAlgorithm.NVFP4_E4M3_RN``.
         swizzle_type (SwizzleType): The swizzle to apply to output inner scale.
           Currently supported values: ``SwizzleType.NO_SWIZZLE`` and
           ``SwizzleType.SWIZZLE_32_4_4``.
         scaling_type_use_square_block_size (bool, optional): When ``True``,
           modify the size of the local region corresponding to a single scale
           value to be a square (for example, modify ``1x32`` to be ``32x32``).
+          Square scaling is supported only for ``mxfp8``.
           Note that the output scale size is still controlled by ``scaling_type``
           and ``swizzle_type``. If this flag is ``True``, currently only
           ``SwizzleType.SWIZZLE_32_4_4`` is supported. Default: ``False``.
 
+        precalculated_scale (list[Tensor], optional): Supplied decoding scales.
+          NVFP4 requires a list containing one FP32 tensor.
+          Each tensor must be on the input device and broadcastable to ``input``,
+          with singleton dimensions along both axes in ``dim``. For example,
+          ``(B, 1, 1)`` supplies one scale per plane for input ``(B, M, K)``
+          and ``dim=(1, 2)``. Reconstruction is ``qdata * block_scale * supplied_scale``;
+          the same supplied scale can be used with :func:`scaled_mm`.
+          The usual supplied scale is the maximum absolute value in the plane
+          divided by ``6 * 448``. The supplied outer scale must be nonnegative
+          or NaN. The result is unspecified for nonfinite scales and for a
+          zero scale on a nonzero plane.
+          MXFP formats require ``None``. Default: ``None``.
+
     Returns:
-        tuple[Tensor, Tensor]: Quantized data in the logical input shape and
-          scales with the dtype and layout honoring the ``scaling_algorithm``,
-          ``scaling_type``, and ``swizzle_type`` settings. For example, for
-          ``mxfp8`` on a 2D tensor with ``dim=(0, 1)``, unswizzled scales have
-          shape ``(rows, cols // 32)``; swizzled scales have shape ``(1, L)``, where
-          ``L = 512 * ceil(rows / 128) * ceil(cols / 128)``. Batch axes retain
-          their positions in both results.
+        tuple[Tensor, Tensor]: Quantized data and block scales. Batch axes
+          retain their positions in both outputs. For FP4 (MXFP4 and NVFP4),
+          each qdata element packs two values along ``dim[1]``, first value
+          in the low nibble, halving that axis. For input ``(M, K)`` and
+          ``dim=(0, 1)``, packed qdata has shape ``(M, K // 2)`` and strides
+          ``(K // 2, 1)``. With ``dim=(1, 0)``, it has shape ``(M // 2, K)``
+          and strides ``(1, M // 2)``.
+
+          In the selected axis order ``(outer, inner)``, MXFP scales have
+          dtype ``torch.float8_e8m0fnu`` and compact shape
+          ``(outer, inner // 32)``. NVFP4 scales have dtype
+          ``torch.float8_e4m3fn`` and compact shape ``(outer, inner // 16)``.
+          With ``SwizzleType.SWIZZLE_32_4_4``, both use shape ``(1, L)``.
+          For MXFP, ``L = 512 * ceil(outer / 128) * ceil(inner / 128)``.
+          For NVFP4, ``L = 512 * ceil(outer / 128) * ceil(inner / 64)``.
 
     Examples::
 
@@ -7441,6 +7468,23 @@ def quantize_tensor(
         >>> # mxfp8 dim-k with unswizzled scales
         >>> plain_kwargs = {**mxfp8_kwargs, "swizzle_type": F.SwizzleType.NO_SWIZZLE}
         >>> qdata_plain, scale_plain = F.quantize_tensor(x, dim=(-2, -1), **plain_kwargs)
+        >>> # mxfp4 uses the same scale configuration and packs two values per element
+        >>> mxfp4_kwargs = dict(
+        ...     scaling_type=F.ScalingType.BlockWise1x32,
+        ...     qdata_dtype=torch.float4_e2m1fn_x2,
+        ...     scaling_algorithm=F.ScalingAlgorithm.MXFP_E8M0_RU,
+        ...     swizzle_type=F.SwizzleType.SWIZZLE_32_4_4,
+        ... )
+        >>> qdata_fp4, scale_fp4 = F.quantize_tensor(x, dim=(-2, -1), **mxfp4_kwargs)
+        >>> plane_scale = x.float().abs().amax(dim=(-2, -1), keepdim=True) / (6 * 448)
+        >>> nvfp4_kwargs = dict(
+        ...     scaling_type=F.ScalingType.BlockWise1x16,
+        ...     qdata_dtype=torch.float4_e2m1fn_x2,
+        ...     scaling_algorithm=F.ScalingAlgorithm.NVFP4_E4M3_RN,
+        ...     swizzle_type=F.SwizzleType.SWIZZLE_32_4_4,
+        ...     precalculated_scale=[plane_scale],
+        ... )
+        >>> qdata_fp4, scale_fp4 = F.quantize_tensor(x, dim=(-2, -1), **nvfp4_kwargs)
     """
     # TODO(future PR): add torch.export support for the native quantization op.
     outputs = torch.ops.aten._quantize_tensor.default(
@@ -7451,6 +7495,7 @@ def quantize_tensor(
         scaling_algorithm=getattr(scaling_algorithm, "value", scaling_algorithm),
         swizzle_type=swizzle_type.value,
         scaling_type_use_square_block_size=scaling_type_use_square_block_size,
+        precalculated_scale=precalculated_scale,
     )
     return outputs[0], outputs[1]
 
@@ -7464,8 +7509,9 @@ def quantize_tensor_dual(
     scaling_algorithm: ScalingAlgorithm,
     swizzle_type: SwizzleType,
     scaling_type_use_square_block_size: bool = False,
+    precalculated_scale: list[Tensor] | tuple[list[Tensor], list[Tensor]] | None = None,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-    r"""quantize_tensor_dual(input, *, dim, scaling_type, qdata_dtype, scaling_algorithm, swizzle_type, scaling_type_use_square_block_size=False) -> tuple[Tensor, Tensor, Tensor, Tensor]
+    r"""quantize_tensor_dual(input, *, dim, scaling_type, qdata_dtype, scaling_algorithm, swizzle_type, scaling_type_use_square_block_size=False, precalculated_scale=None) -> tuple[Tensor, Tensor, Tensor, Tensor]
 
     Subdivide ``input`` into 2D regions of ``scaling_type`` along the axes
     specified in ``dim`` as well as ``dim[::-1]``, then quantize according to
@@ -7483,37 +7529,69 @@ def quantize_tensor_dual(
 
     Args:
         input (Tensor): Tensor with at least two dimensions and dtype
-          ``float16``, ``bfloat16``, or ``float32``.
+          ``float16``, ``bfloat16``, or ``float32``. NVFP4 currently requires
+          both selected axes to be divisible by 32.
         dim (tuple[int, int]): Ordered outer and inner quantization axes.
         scaling_type (ScalingType): The size of the local region corresponding to
           a single inner scale, as well as the layout of the output inner scale.
-          Currently supported values: ``ScalingType.BlockWise1x32``.
+          Currently supported values: ``ScalingType.BlockWise1x32`` for MXFP
+          and ``ScalingType.BlockWise1x16`` for NVFP4.
         qdata_dtype (:class:`torch.dtype`): The dtype of the resulting quantized
-          data. Currently supported values: ``torch.float8_e4m3fn``. Special value
-          handling is format dependent. For example, for ``mxfp8`` an input
+          data. Currently supported values: ``torch.float8_e4m3fn`` and
+          ``torch.float4_e2m1fn_x2``. Special value handling is format dependent.
+          For example, for ``mxfp8`` an input
           ``NaN`` or ``Inf`` makes every quantized value sharing its scale ``NaN``;
-          all-zero blocks quantize to zero.
+          all-zero blocks quantize to zero. For ``mxfp4``, an input ``NaN`` or
+          ``Inf`` produces a NaN scale and quantized values of +6 throughout
+          the block (packed bytes ``0x77``).
         scaling_algorithm (ScalingAlgorithm): The algorithm to convert from a
           local region of the ``input`` (with its size specified by ``scaling_type``)
           to the inner scale and inverse inner scale corresponding to that region.
-          Currently supported values: ``ScalingAlgorithm.MXFP_E8M0_RU``.
+          Currently supported values: ``ScalingAlgorithm.MXFP_E8M0_RU`` and
+          ``ScalingAlgorithm.NVFP4_E4M3_RN``.
         swizzle_type (SwizzleType): The swizzle to apply to output inner scale.
           Currently supported values: ``SwizzleType.SWIZZLE_32_4_4``.
         scaling_type_use_square_block_size (bool, optional): When ``True``,
           modify the size of the local region corresponding to a single scale
           value to be a square (for example, modify ``1x32`` to be ``32x32``).
+          Square scaling is supported only for ``mxfp8``.
           Note that the output scale size is still controlled by ``scaling_type``
-          and ``swizzle_type``. Note: currently only ``False`` is supported.
-          Default: ``False``.
+          and ``swizzle_type``. Default: ``False``.
+
+        precalculated_scale (list[Tensor] or tuple[list[Tensor], list[Tensor]], optional):
+          Supplied decoding scales. For NVFP4, pass one list to share a scale
+          across both orientations, or a pair of lists for the first and
+          reverse outputs, in that order. Each list must contain one FP32 tensor.
+          Each tensor must be on the input device and broadcastable to ``input``,
+          with singleton dimensions along both axes in ``dim``. For example,
+          ``(B, 1, 1)`` supplies one scale per plane for input ``(B, M, K)``
+          and ``dim=(1, 2)``. Reconstruction is ``qdata * block_scale * supplied_scale``;
+          the same supplied scale can be used with :func:`scaled_mm`.
+          The supplied outer scale must be nonnegative or NaN. The result is
+          unspecified for nonfinite scales and for a zero scale on a nonzero
+          plane. See :func:`quantize_tensor` for how to compute the supplied scale.
+          MXFP formats require ``None``. Default: ``None``.
 
     Returns:
         tuple[Tensor, Tensor, Tensor, Tensor]: ``(qdata, scale, qdata_reverse, scale_reverse)``.
+          With square scaling, ``qdata`` and ``qdata_reverse`` contain identical
+          values with different strides; the scale tensors retain their respective
+          swizzled layouts.
           For example, for input of shape ``(M, K)`` and the
           ``mxfp8`` format, both quantized tensors have shape ``(M, K)``.
           When ``dim=(0, 1)``, the dim-K result is contiguous; the dim-M result has strides
           ``(1, M)``. Their E8M0 scales have shapes ``(1, L)`` and
           ``(L, 1)``, respectively, where
-          ``L = 512 * ceil(M / 128) * ceil(K / 128)``.
+          ``L = 512 * ceil(M / 128) * ceil(K / 128)``. For ``mxfp4`` and
+          ``dim=(0, 1)``, qdata shapes are ``(M, K // 2)`` and ``(M // 2, K)``,
+          with strides ``(K // 2, 1)`` and ``(1, M // 2)``. Each packs pairs
+          along its quantized axis, first value in the low nibble; the scale
+          shapes are unchanged. NVFP4 uses the same qdata packing as MXFP4
+          and returns ``torch.float8_e4m3fn`` block scales. In the axis order of
+          each result pair, the scale shape is ``(1, L)``, with
+          ``L = 512 * ceil(outer / 128) * ceil(inner / 64)``. The reverse pair
+          uses ``dim[::-1]`` for ``(outer, inner)``. Reversing ``dim`` reverses
+          the result pairs.
 
     Examples::
 
@@ -7529,7 +7607,27 @@ def quantize_tensor_dual(
         ... )
         >>> # mxfp8 dim-km with swizzled scales
         >>> qdata_k, scale_k, qdata_m, scale_m = F.quantize_tensor_dual(x, dim=(-2, -1), **mxfp8_kwargs)
+        >>> mxfp4_kwargs = dict(
+        ...     scaling_type=F.ScalingType.BlockWise1x32,
+        ...     qdata_dtype=torch.float4_e2m1fn_x2,
+        ...     scaling_algorithm=F.ScalingAlgorithm.MXFP_E8M0_RU,
+        ...     swizzle_type=F.SwizzleType.SWIZZLE_32_4_4,
+        ... )
+        >>> qdata_k, scale_k, qdata_m, scale_m = F.quantize_tensor_dual(x, dim=(-2, -1), **mxfp4_kwargs)
+        >>> plane_scale = x.float().abs().amax(dim=(-2, -1), keepdim=True) / (6 * 448)
+        >>> nvfp4_kwargs = dict(
+        ...     scaling_type=F.ScalingType.BlockWise1x16,
+        ...     qdata_dtype=torch.float4_e2m1fn_x2,
+        ...     scaling_algorithm=F.ScalingAlgorithm.NVFP4_E4M3_RN,
+        ...     swizzle_type=F.SwizzleType.SWIZZLE_32_4_4,
+        ...     precalculated_scale=[plane_scale],
+        ... )
+        >>> qdata_k, scale_k, qdata_m, scale_m = F.quantize_tensor_dual(x, dim=(-2, -1), **nvfp4_kwargs)
     """
+    # Import here so symbolic tracing sees the helper patched by torch.fx.wrap.
+    from torch.utils._quantize_tensor_validation import _split_precalculated_scales
+
+    first_scales, reverse_scales = _split_precalculated_scales(precalculated_scale)
     outputs = torch.ops.aten._quantize_tensor_dual.default(
         input,
         dim=dim,
@@ -7538,6 +7636,8 @@ def quantize_tensor_dual(
         scaling_algorithm=getattr(scaling_algorithm, "value", scaling_algorithm),
         swizzle_type=swizzle_type.value,
         scaling_type_use_square_block_size=scaling_type_use_square_block_size,
+        precalculated_scale0=first_scales,
+        precalculated_scale1=reverse_scales,
     )
     return outputs[0], outputs[1], outputs[2], outputs[3]
 

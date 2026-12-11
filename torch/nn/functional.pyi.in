@@ -716,6 +716,7 @@ def quantize_tensor(
     scaling_algorithm: ScalingAlgorithm,
     swizzle_type: SwizzleType,
     scaling_type_use_square_block_size: bool = False,
+    precalculated_scale: list[Tensor] | None = None,
 ) -> tuple[Tensor, Tensor]: ...
 
 __all__ += ["quantize_tensor"]
@@ -729,6 +730,7 @@ def quantize_tensor_dual(
     scaling_algorithm: ScalingAlgorithm,
     swizzle_type: SwizzleType,
     scaling_type_use_square_block_size: bool = False,
+    precalculated_scale: list[Tensor] | tuple[list[Tensor], list[Tensor]] | None = None,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]: ...
 
 __all__ += ["quantize_tensor_dual"]
@@ -847,6 +849,7 @@ __all__ += ["ScalingType"]
 
 class ScalingAlgorithm(IntEnum):
     MXFP_E8M0_RU = 0
+    NVFP4_E4M3_RN = 1
 
 __all__ += ["ScalingAlgorithm"]
 
