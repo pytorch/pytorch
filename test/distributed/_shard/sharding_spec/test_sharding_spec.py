@@ -26,7 +26,7 @@ from torch.distributed._shard.sharding_spec._internals import (
 )
 from torch.testing._internal.common_cuda import TEST_MULTIGPU
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
-from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
+from torch.testing._internal.common_distributed import skip_if_lt_x_gpu, TEST_SKIPS
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     run_tests,
@@ -643,14 +643,15 @@ class TestCustomShardingSpec(ShardedTensorTestBase):
     def setUp(self):
         # Skip before the workers are spawned when this variant's default c10d
         # backend is not built, e.g. a CUDA build without NCCL; that is the skip
-        # the removed @requires_nccl() used to provide. #208727 moves this into
-        # the shared with_comms fixture, so drop the local copy once it lands.
+        # the removed @requires_nccl() used to provide.
+        # TODO(#208727): drop this override once the shared with_comms fixture
+        # performs the availability check and skip.
         try:
-            backend = torch.distributed.get_default_backend_for_device(self.device_type)
+            backend = self.backend(self.device_type)
         except ValueError:
-            self.skipTest(f"No default backend for device {self.device_type}")
+            self.skipTest(TEST_SKIPS["backend_unavailable"].message)
         if not torch.distributed.is_backend_available(backend):
-            self.skipTest(f"Backend {backend} is not available")
+            self.skipTest(TEST_SKIPS["backend_unavailable"].message)
         super().setUp()
 
     @with_comms(init_rpc=False)
