@@ -850,9 +850,9 @@ class ReconstructTest(torch._dynamo.test_case.TestCase):
             if default_kind == "keyword":
                 factory.__kwdefaults__["padding"] = "nan"
             elif default_kind == "positional_length":
-                factory.__defaults__ = ("zero", "nan", False)
+                factory.__defaults__ = ("zero", "nan", *factory.__defaults__[1:])
             else:
-                factory.__defaults__ = ("nan", False)
+                factory.__defaults__ = ("nan", *factory.__defaults__[1:])
 
             self.assertEqual(create_tma(tensor)[1].padding, "zero")
             if fullgraph:
@@ -1063,7 +1063,7 @@ class ReconstructTest(torch._dynamo.test_case.TestCase):
                     return
 
                 self.assertEqual(compiled(tensor)[1].padding, "zero")
-                original.__defaults__ = ("nan", False)
+                original.__defaults__ = ("nan", *original.__defaults__[1:])
                 result, descriptor = compiled(tensor)
                 self.assertEqual(result, tensor + 1)
                 self.assertEqual(descriptor.padding, "zero" if explicit else "nan")
