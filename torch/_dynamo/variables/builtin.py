@@ -68,6 +68,7 @@ from ..guards import (
 from ..source import (
     AttrSource,
     DictGetItemSource,
+    get_item_source_base,
     GetItemSource,
     GlobalSource,
     is_constant_source,
@@ -3432,12 +3433,24 @@ class BuiltinVariable(TypeVariable):
                 guard_type = arg.get_id_guard_type()
                 if guard_type is not None:
                     install_guard(arg.source.make_guard(guard_type))
-            return VariableTracker.build(tx, real_id)
+            result = VariableTracker.build(tx, real_id)
+        else:
+            from .builder import SourcelessBuilder
 
-        from .builder import SourcelessBuilder
-
-        token = arg.identity_token() if type(arg) is TupleVariable else arg
-        return SourcelessBuilder.create_internal_fake_id(id(token), obj=arg)
+            token = arg.identity_token() if type(arg) is TupleVariable else arg
+            result = SourcelessBuilder.create_internal_fake_id(id(token), obj=arg)
+        if (legacy := polyfills.copy.legacy_deepcopy) is not None:
+            if tx.f_globals is legacy.__globals__ or isinstance(
+                arg, (ConstDictVariable, ListVariable)
+            ):
+                scope = None
+            elif real_id is not None and arg.source is not None:
+                scope = get_item_source_base(arg.source)
+            else:
+                return result
+            with contextlib.suppress(NotImplementedError):
+                tx.output.deepcopy_id_types[result] = (arg.python_type(), scope)
+        return result
 
     def call_deepcopy(
         self, tx: "InstructionTranslatorBase", x: VariableTracker
@@ -3798,11 +3811,32 @@ class DictBuiltinVariable(TypeVariable):
             return self.tp_new_impl(tx, args, kwargs)
 
         resolved_fn = getattr(dict, name, None)
+        if isinstance(resolved_fn, types.WrapperDescriptorType):
+            if not args:
+                from .builder import VariableBuilder
+
+                wrapper = VariableBuilder.create_internal_wrapper_descriptor(
+                    resolved_fn, self
+                )
+                return wrapper.call_function(tx, args, kwargs)
+            if not issubclass(args[0].python_type(), resolved_fn.__objclass__):
+                raise_type_error(
+                    tx,
+                    f"descriptor '{name}' requires a 'dict' object "
+                    f"but received a '{args[0].python_type_name()}'",
+                )
         if resolved_fn is not None and resolved_fn in dict_methods:
             obj = args[0].realize()
             if isinstance(obj, ConstDictVariable):
                 obj.check_base_dict_mutation(tx, name, args[1:], kwargs)
-            if name in (*_RICH_CMP_DUNDERS, "__repr__", "__iter__"):
+            if name in (
+                *_RICH_CMP_DUNDERS,
+                "__repr__",
+                "__iter__",
+                "__len__",
+                "__or__",
+                "__ror__",
+            ):
                 if not isinstance(obj, ConstDictVariable):
                     unimplemented(
                         gb_type="Unsupported builtin dictionary storage operation",

@@ -1256,6 +1256,9 @@ class SideEffects:
         if var in self.ignore_mutation_on_these_variables:
             return
 
+        if type(var) is variables.ConstDictVariable and var.split_copy is not None:
+            var.split_copy = (var.split_copy[0], True)
+
         if self.raw_ordered_write is not None:
             output = self.output_graph_weakref()
             # Names are monotonic, including nodes that graph cleanup later removes.

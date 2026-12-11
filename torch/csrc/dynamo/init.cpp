@@ -447,6 +447,7 @@ void _register_functions(PyObject* mod) {
           nullptr},
       PyMethodDef{
           "get_type_slots", PYC_FN(_get_type_slots), METH_FASTCALL, nullptr},
+      PyMethodDef{"dict_split_keys", THP_PyDict_SplitKeys, METH_O, nullptr},
       PyMethodDef{
           "get_type_tp_name",
           PYC_FN(_get_type_tp_name),

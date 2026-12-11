@@ -7742,6 +7742,17 @@
       ]
     }
   ],
+  "GB4655": [
+    {
+      "Gb_type": "Legacy deepcopy memo requires identity guards",
+      "Context": "copy.deepcopy",
+      "Explanation": "The deepcopy memo may already contain a replacement for this mapping key. Checking this requires a guard on the key's identity.",
+      "Hints": [
+        "Copy the mapping outside the captured region.",
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
   "GB3039": [
     {
       "Gb_type": "OrderedDict subclass allocation",
@@ -7784,6 +7795,26 @@
       ]
     }
   ],
+  "GB0580": [
+    {
+      "Gb_type": "Dictionary mutated during iteration",
+      "Context": "str(error)",
+      "Explanation": "Dynamo cannot trace dictionary iteration that changes its keys.",
+      "Hints": [
+        "Avoid changing dictionary keys during iteration."
+      ]
+    }
+  ],
+  "GB4061": [
+    {
+      "Gb_type": "Unsupported OrderedDict union result",
+      "Context": "new.python_type_name()",
+      "Explanation": "Dynamo cannot yet update a non-dictionary returned by an OrderedDict subclass constructor.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
   "GB2104": [
     {
       "Gb_type": "Default factory with unguardable call slot",
@@ -7801,6 +7832,16 @@
       "Explanation": "Dynamo cannot preserve this iterator's position after a key deletion.",
       "Hints": [
         "Perform the dictionary mutation outside the compiled region."
+      ]
+    }
+  ],
+  "GB4561": [
+    {
+      "Gb_type": "Reconstructing a modified split dictionary copy",
+      "Context": "escaping shallow dictionary copy",
+      "Explanation": "Dynamo cannot reconstruct the shared keys after these dictionary writes.",
+      "Hints": [
+        "Copy the dictionary outside the compiled region."
       ]
     }
   ],
