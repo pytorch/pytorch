@@ -553,6 +553,21 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
             self.assertEqual(out.full_tensor(), x + y)
 
     @with_comms
+    def test_uneven_peer_layout_only_for_pointwise(self):
+        # Copying a same-shaped input's uneven layout onto a Replicate input is
+        # only accepted for pointwise ops. linalg_cross allows uneven sharding
+        # but is not pointwise, so with a Shard(0) input that has empty shards
+        # it keeps gathering instead of sharding the Replicate input.
+        device_mesh = self.build_device_mesh()
+        a = torch.tensor([[1.0, 2.0, 3.0]], device=self.device_type)
+        b = torch.tensor([[-2.0, 0.5, 4.0]], device=self.device_type)
+        da = distribute_tensor(a, device_mesh, [Shard(0)])
+        db = distribute_tensor(b, device_mesh, [Replicate()])
+        out = torch.linalg.cross(da, db, dim=1)
+        self.assertEqual(out.placements, (Replicate(),))
+        self.assertEqual(out.full_tensor(), torch.linalg.cross(a, b, dim=1))
+
+    @with_comms
     def test_mul_div_scalar_partial(self):
         aten = torch.ops.aten
         mesh = self.build_device_mesh()
