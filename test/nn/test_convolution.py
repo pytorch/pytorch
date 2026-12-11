@@ -4541,6 +4541,39 @@ class TestConvolutionNNCUDA(NNTestCase):
                 self.assertEqual(output, expected)
                 self.assertEqual(grad_weight, expected_grad)
 
+    @skipCUDAIfNoCudnn
+    @skipCUDAIfRocm
+    @serialTest()
+    @parametrize_test("benchmark", [False, True])
+    def test_cudnn_conv_cached_plan_survives_workspace_oom(self, device, benchmark):
+        # Keep heuristic and benchmark runs on separate cache keys.
+        x = torch.randn(1 + benchmark, 384, 4, 182, 322, device=device)
+        w = torch.randn(384, 384, 3, 3, 3, device=device)
+        x = x.contiguous(memory_format=torch.channels_last_3d)
+        w = w.contiguous(memory_format=torch.channels_last_3d)
+        # With TF32 allowed, the top plan for this shape needs a large workspace
+        # and the low-workspace fallback gives different results.
+        with cudnn.flags(
+            enabled=True, benchmark=benchmark, deterministic=True, allow_tf32=True
+        ):
+            expected = F.conv3d(x, w)
+            torch.cuda.empty_cache()
+            orig = torch.cuda.get_per_process_memory_fraction(device)
+            total = torch.cuda.get_device_properties(device).total_memory
+            # Room for the output, but not for a large workspace.
+            budget = expected.nbytes + 8 * 1024**2
+            fraction = (torch.cuda.memory_reserved(device) + budget) / total
+            torch.cuda.set_per_process_memory_fraction(fraction, device)
+            try:
+                squeezed = F.conv3d(x, w)
+            finally:
+                torch.cuda.set_per_process_memory_fraction(orig, device)
+            if torch.equal(squeezed, expected):
+                self.skipTest("the cached plan's workspace fit, no fallback ran")
+            del squeezed
+            # The fallback plan must not replace the cached one.
+            self.assertEqual(F.conv3d(x, w), expected, atol=0, rtol=0)
+
     @onlyCUDA
     @skipCUDAIfNoCudnn
     @skipCUDAIfRocm
