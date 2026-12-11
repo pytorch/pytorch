@@ -3,6 +3,8 @@
 import logging
 from torch.testing._internal.common_utils import run_tests
 
+log = logging.getLogger(__name__)
+
 # Quantization core tests. These include tests for
 # - quantized kernels
 # - quantized functional operators
@@ -20,6 +22,14 @@ from quantization.core.test_quantized_op import TestDynamicQuantizedOps  # noqa:
 from quantization.core.test_quantized_op import TestComparatorOps  # noqa: F401
 from quantization.core.test_quantized_op import TestPadding  # noqa: F401
 from quantization.core.test_quantized_op import TestQuantizedEmbeddingOps  # noqa: F401
+try:
+    from quantization.core.test_quantized_op import TestQuantizedMaxPool2dPT2EDeviceCPU  # noqa: F401
+except ImportError as e:
+    log.warning(e)
+try:
+    from quantization.core.test_quantized_op import TestQuantizedMaxPool2dPT2EDeviceXPU  # noqa: F401
+except ImportError as e:
+    log.warning(e)
 # 2. Quantized Functional/Workflow Ops
 from quantization.core.test_quantized_functional import TestQuantizedFunctionalOps  # noqa: F401
 from quantization.core.test_workflow_ops import TestFakeQuantizeOps  # noqa: F401
@@ -59,8 +69,6 @@ from quantization.eager.test_numeric_suite_eager import TestNumericSuiteEager  #
 from quantization.eager.test_equalize_eager import TestEqualizeEager  # noqa: F401
 from quantization.eager.test_bias_correction_eager import TestBiasCorrectionEager  # noqa: F401
 
-
-log = logging.getLogger(__name__)
 # FX GraphModule Graph Mode Quantization. Tests for the functionality of APIs and different features implemented
 # using fx quantization.
 try:
@@ -73,6 +81,14 @@ except ImportError as e:
     # In FBCode we separate FX out into a separate target for the sake of dev
     # velocity. These are covered by a separate test target `quantization_fx`
     log.warning(e)
+try:
+    from quantization.fx.test_quantize_fx import TestQuantizeFxDeviceCUDA  # noqa: F401
+except ImportError as e:
+    log.warning(e)
+try:
+    from quantization.fx.test_quantize_fx import TestQuantizeFxDeviceXPU  # noqa: F401
+except ImportError as e:
+    log.warning(e)
 
 try:
     from quantization.fx.test_numeric_suite_fx import TestFXGraphMatcher  # noqa: F401
@@ -80,6 +96,18 @@ try:
     from quantization.fx.test_numeric_suite_fx import TestFXNumericSuiteCoreAPIs  # noqa: F401
     from quantization.fx.test_numeric_suite_fx import TestFXNumericSuiteNShadows  # noqa: F401
     from quantization.fx.test_numeric_suite_fx import TestFXNumericSuiteCoreAPIsModels  # noqa: F401
+except ImportError as e:
+    log.warning(e)
+try:
+    from quantization.fx.test_numeric_suite_fx import TestFXNumericSuiteCoreAPIsAcceleratorCUDA  # noqa: F401
+except ImportError as e:
+    log.warning(e)
+try:
+    from quantization.fx.test_numeric_suite_fx import TestFXNumericSuiteCoreAPIsAcceleratorMPS  # noqa: F401
+except ImportError as e:
+    log.warning(e)
+try:
+    from quantization.fx.test_numeric_suite_fx import TestFXNumericSuiteCoreAPIsAcceleratorXPU  # noqa: F401
 except ImportError as e:
     log.warning(e)
 
@@ -106,8 +134,6 @@ try:
     from quantization.bc.test_backward_compatibility import TestSerialization  # noqa: F401
 except ImportError as e:
     log.warning(e)
-
-from quantization.jit.test_deprecated_jit_quant import TestDeprecatedJitQuantized  # noqa: F401
 
 # AO Migration tests
 from quantization.ao_migration.test_quantization import TestAOMigrationQuantization  # noqa: F401

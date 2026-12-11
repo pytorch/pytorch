@@ -31,6 +31,7 @@ from torch._dynamo.utils import dynamo_timed
 from torch._inductor import config, exc
 from torch._inductor.cpu_vec_isa import invalid_vec_isa, VecISA
 from torch._inductor.runtime.runtime_utils import cache_dir
+from torch._utils import normalize_path_separator
 from torch.torch_version import TorchVersion
 from torch.utils._ordered_set import OrderedSet
 
@@ -462,12 +463,10 @@ def get_cpp_compiler(device_type: str | None = None) -> str:
     if _IS_WINDOWS:
         compiler = os.environ.get("CXX")
         if compiler is None:
-            if device_type is not None:
-                device_type = _normalize_device_type(device_type)
+            # Windows ROCm torch is built with clang-cl; cl-built CPU kernels crash
+            # in its Sleef (misaligned __m512 arguments).
             compiler = (
-                _get_rocm_clang_cl_windows()
-                if device_type == "cuda" and torch.version.hip is not None
-                else "cl"
+                _get_rocm_clang_cl_windows() if torch.version.hip is not None else "cl"
             )
         compiler = normalize_path_separator(compiler)
         check_compiler_exist_windows(compiler)
@@ -506,7 +505,10 @@ def convert_cubin_to_obj(
     ld: str,
     objcopy: str,
 ) -> str:
-    obj_file = cubin_file + ".o"
+    # Several kernels can map to one cubin file, so name the object, which
+    # carries kernel-specific symbols, after the kernel.
+    ext = os.path.splitext(cubin_file)[1]
+    obj_file = os.path.join(os.path.dirname(cubin_file), f"{kernel_name}{ext}.o")
     # Convert .cubin to .o
     cmd = f"{ld} -r -b binary -z noexecstack -o {obj_file} {cubin_file}"
     subprocess.run(cmd.split(), capture_output=True, text=True, check=True)
@@ -794,8 +796,16 @@ def _remove_dir(path_dir: str) -> None:
 def _run_compile_cmd(cmd_line: str, cwd: str) -> None:
     cmd = shlex.split(cmd_line)
     try:
+        # This runs on compile-pool threads. Without env=, the child execs with the
+        # live C environ, which a concurrent os.environ insert on another thread can
+        # reallocate and free, so the compiler may start without PATH.
         subprocess.run(
-            cmd, cwd=cwd, check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
+            cmd,
+            cwd=cwd,
+            env=os.environ.copy(),
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
         )
     except subprocess.CalledProcessError as e:
         output = e.stdout.decode(*SUBPROCESS_DECODE_ARGS)
@@ -817,12 +827,6 @@ def _run_compile_cmd(cmd_line: str, cwd: str) -> None:
 def run_compile_cmd(cmd_line: str, cwd: str) -> None:
     with dynamo_timed("compile_file"):
         _run_compile_cmd(cmd_line, cwd)
-
-
-def normalize_path_separator(orig_path: str) -> str:
-    if _IS_WINDOWS:
-        return orig_path.replace(os.sep, "/")
-    return orig_path
 
 
 class BuildOptionsBase:
@@ -1044,7 +1048,7 @@ def _get_ffast_math_flags() -> list[str]:
     return flags
 
 
-def _get_inductor_debug_symbol_cflags() -> tuple[list[str], list[str]]:
+def _get_inductor_debug_symbol_cflags(cpp_compiler: str) -> tuple[list[str], list[str]]:
     """
     When we turn on generate debug symbol.
     On Windows, it should create a [module_name].pdb file. It helps debug by WinDBG.
@@ -1054,7 +1058,8 @@ def _get_inductor_debug_symbol_cflags() -> tuple[list[str], list[str]]:
     ldflags: list[str] = []
 
     if _IS_WINDOWS:
-        cflags = ["ZI", "_DEBUG"]
+        # clang-cl rejects /ZI and /_DEBUG.
+        cflags = ["Z7"] if _is_clang(cpp_compiler) else ["ZI", "_DEBUG"]
         ldflags = ["DEBUG", "ASSEMBLYDEBUG ", "OPT:REF", "OPT:ICF"]
     else:
         cflags.append("g")
@@ -1188,7 +1193,7 @@ def _get_optimization_cflags(
             cflags += ["O0"]
 
     if should_add_debug_symbol_flags:
-        debug_cflags, debug_ldflags = _get_inductor_debug_symbol_cflags()
+        debug_cflags, debug_ldflags = _get_inductor_debug_symbol_cflags(cpp_compiler)
         cflags += debug_cflags
         ldflags += debug_ldflags
 
@@ -1271,6 +1276,12 @@ def get_cpp_options(
         ldflags.append("flto=thin")
 
     passthrough_args.append(" ".join(extra_flags))
+    # Linux only. One argument per list: the builder drops repeated arguments,
+    # which would separate a repeated flag such as -mllvm from its value.
+    if _IS_LINUX and config.cpp.extra_cflags:
+        passthrough_args.append(" ".join(config.cpp.extra_cflags))
+    if _IS_LINUX and do_link and config.cpp.extra_ldflags:
+        passthrough_args.append(" ".join(config.cpp.extra_ldflags))
 
     if config.aot_inductor.cross_target_platform == "windows":
         passthrough_args.extend(["-static-libstdc++", "-static-libgcc"])
@@ -1821,6 +1832,13 @@ def get_caching_allocator_macro() -> list[str]:
     return macros
 
 
+def get_force_inline_welford_macro() -> list[str]:
+    # Read by the Welford helpers in torch/csrc/inductor/cpp_prefix.h.
+    if config.cpp.force_inline_welford:
+        return ["TORCH_INDUCTOR_FORCE_INLINE_WELFORD"]
+    return []
+
+
 def get_cpp_torch_options(
     cpp_compiler: str,
     vec_isa: VecISA,
@@ -1881,6 +1899,7 @@ def get_cpp_torch_options(
 
     mmap_self_macros = get_mmap_self_macro(use_mmap_weights, use_mmap_weights_external)
     caching_allocator_macros = get_caching_allocator_macro()
+    force_inline_welford_macros = get_force_inline_welford_macro()
 
     definitions = (
         torch_cpp_wrapper_definitions
@@ -1889,6 +1908,7 @@ def get_cpp_torch_options(
         + fb_macro_passthrough_args
         + mmap_self_macros
         + caching_allocator_macros
+        + force_inline_welford_macros
     )
     include_dirs = (
         sys_libs_include_dirs
@@ -1898,6 +1918,22 @@ def get_cpp_torch_options(
     )
     cflags = sys_libs_cflags + omp_cflags
     ldflags = sys_libs_ldflags + omp_ldflags
+    # Unless the compiler asks the linker to link as needed, as Ubuntu's GCC
+    # does by default, the OpenMP added above makes the linker record libgomp
+    # even when the model calls no OpenMP function. The shared library then
+    # fails to load without torch on a machine that has no libgomp. Dropping
+    # libraries nothing references cannot drop one the model uses. Links with
+    # libtorch are left alone, because a library there can matter without
+    # being referenced, when its static initializers register something. A
+    # static library is linked later by the program that uses it, so there
+    # the program's own link flags decide.
+    if (
+        _IS_LINUX
+        and aot_mode
+        and not config.aot_inductor.link_libtorch
+        and config.aot_inductor.cross_target_platform is None
+    ):
+        ldflags.append("Wl,--as-needed")
     libraries_dirs = python_libraries_dirs + torch_libraries_dirs + omp_lib_dir_paths
     libraries = torch_libraries + omp_lib
     passthrough_args = (
@@ -2345,6 +2381,9 @@ def get_cpp_torch_device_options(
         # referenced, because a static initializer in it registers something.
         if _IS_MACOS and aot_mode and not link_libtorch:
             ldflags.append("Wl,-dead_strip_dylibs")
+
+    if device_type == "mtia":
+        definitions.append(" USE_MTIA")
 
     if config.is_fbcode():
         include_dirs.append(build_paths.sdk_include)
@@ -3085,12 +3124,11 @@ class CppBuilder:
                 )
 
     def save_link_cmd_to_cmake(self, cmake_path: str) -> None:
-        lflags = " ".join(self._build_option.get_ldflags())
         libs = " ".join(self._build_option.get_libraries())
         contents = textwrap.dedent(
             f"""
             # Add linker flags
-            target_link_options({self._target_name} PRIVATE {lflags})
+            target_link_options({self._target_name} PRIVATE {self._ldflags_args})
 
             # Add libraries
             target_link_libraries({self._target_name} PRIVATE {libs})
@@ -3107,8 +3145,12 @@ class CppBuilder:
 
 def run_asm_build_object(src: str, target: str, cwd: str) -> None:
     def get_asm_compiler() -> str:
-        if _IS_WINDOWS:
+        if _IS_WINDOWS and src.endswith(".asm"):
             ASM_CC = "ml64"
+        elif _IS_WINDOWS:
+            # Windows ROCm emits GNU assembly and assembles it with ROCm clang.
+            clang_dir = os.path.dirname(_get_rocm_clang_cl_windows())
+            ASM_CC = normalize_path_separator(os.path.join(clang_dir, "clang.exe"))
         else:
             ASM_CC = get_cpp_compiler()
             # Intel compiler is not support to compile asm, switch to gcc.
@@ -3117,7 +3159,7 @@ def run_asm_build_object(src: str, target: str, cwd: str) -> None:
         return ASM_CC
 
     def get_command_line(asm_cc: str, src: str, target: str) -> str:
-        if _IS_WINDOWS:
+        if asm_cc == "ml64":
             # Format reference:
             # https://learn.microsoft.com/en-us/cpp/assembler/masm/ml-and-ml64-command-line-reference?view=msvc-170
             cmd = f"{asm_cc} {src} /c /Fo {target}"  # codespell:ignore /Fo
