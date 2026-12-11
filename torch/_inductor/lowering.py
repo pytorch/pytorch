@@ -2717,11 +2717,87 @@ def cat(inputs, dim=0):
         horizontal_fuse_cat = (
             all(should_lower_cat_input(inp) for inp in inputs) and not fusable_reduction
         )
+        if horizontal_fuse_cat:
+            groups = innermost_cat_slice_groups(
+                inputs, dim, dtype, has_pointwise_consumer=fuse_pointwise_use
+            )
+            if groups is not None:
+                return innermost_concat_kernel(groups, dim)
 
         if not has_multi_consumers and (fuse_pointwise_use or horizontal_fuse_cat):
             return pointwise_cat(inputs, dim)
 
     return TensorBox(ir.ConcatKernel.create(inputs, dim))
+
+
+def _has_gather(x: object, seen: OrderedSet[int] | None = None) -> bool:
+    if seen is None:
+        seen = OrderedSet()
+    obj_id = id(x)
+    if obj_id in seen or len(seen) >= 64:
+        return False
+    seen.add(obj_id)
+    if isinstance(x, TensorBox):
+        return _has_gather(x.data, seen)
+    if isinstance(x, ir.BaseView):
+        return _has_gather(x.unwrap_view(), seen)
+    if isinstance(x, (ir.StorageBox, ir.ComputedBuffer)):
+        return _has_gather(x.data, seen)
+    if not isinstance(x, ir.Pointwise):
+        return False
+    return "indirect_indexing" in x.inner_fn_opcount().used_ops or any(
+        _has_gather(V.graph.get_buffer(read), seen) for read in x.get_read_names()
+    )
+
+
+def innermost_cat_slice_groups(
+    inputs, dim, dtype, *, has_pointwise_consumer: bool
+) -> list[list[TensorBox]] | None:
+    """
+    ConcatKernel slices for a cat that V.choices.use_concat_kernel_for_cat
+    takes, or None when it keeps the pointwise cat.
+    An input narrower than `pointwise_cat_innermost_dim_min_slice_bytes` per row
+    joins its neighbor in a pointwise cat, so no kernel writes sub-sector pieces
+    of a row.
+    """
+    if config.force_pointwise_cat or not V.choices.use_concat_kernel_for_cat(
+        inputs[0].get_device(),
+        dim=dim,
+        ndim=len(inputs[0].get_size()),
+        num_inputs=len(inputs),
+        num_gather_inputs=sum(_has_gather(x) for x in inputs),
+        numel=sum((x.get_numel() for x in inputs), sympy.S.Zero),
+        has_pointwise_consumer=has_pointwise_consumer,
+    ):
+        return None
+    min_width = max(
+        1, config.pointwise_cat_innermost_dim_min_slice_bytes // dtype.itemsize
+    )
+
+    def is_narrow(x):
+        return not V.graph.sizevars.statically_known_geq(x.get_size()[dim], min_width)
+
+    groups: list[list[TensorBox]] = []
+    pending: list[TensorBox] = []
+    for x in inputs:
+        if is_narrow(x):
+            pending.append(x)
+            continue
+        groups.append([*pending, x] if pending and not groups else [x])
+        if pending and len(groups) > 1:
+            groups[-2].extend(pending)
+        pending = []
+    if pending:
+        if groups:
+            groups[-1].extend(pending)
+        else:
+            groups.append(pending)
+    return groups if len(groups) > 1 else None
+
+
+def innermost_concat_kernel(groups: list[list[TensorBox]], dim: int) -> TensorBox:
+    slices = [g[0] if len(g) == 1 else pointwise_cat(g, dim) for g in groups]
+    return TensorBox(ir.ConcatKernel.create(slices, dim))
 
 
 @register_lowering(aten.diagonal, type_promotion_kind=None)

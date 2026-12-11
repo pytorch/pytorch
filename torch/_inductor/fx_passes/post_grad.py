@@ -58,7 +58,11 @@ from ..fx_utils import (
     same_tensor_meta,
 )
 from ..kernel.symmetric_mm import quack_symmetric_mm
-from ..lowering import lowerings as L
+from ..lowering import (
+    innermost_cat_slice_groups,
+    innermost_concat_kernel,
+    lowerings as L,
+)
 from ..pattern_matcher import (
     _return_true,
     Arg,
@@ -1391,6 +1395,108 @@ def pointless_cumsum_replacement(
     match.nodes = [match.output_node()]
     # pyrefly: ignore [bad-argument-type]
     match.replace_by_example(repl, list(shape))
+
+
+_GATHER_OPS = OrderedSet(
+    [
+        aten.embedding.default,
+        aten.index.Tensor,
+        aten.index_select.default,
+        aten.gather.default,
+        aten._unsafe_index.Tensor,
+    ]
+)
+
+
+def _cat_additional_pointwise_ops(op: torch._ops.OpOverload) -> bool:
+    return op in (aten.cat.default, aten.constant_pad_nd.default)
+
+
+def _fx_has_gather(n: object, budget: list[int]) -> bool:
+    """A gather reached from ``n`` through pointwise ops and views (what Inductor
+    inlines into a pointwise cat input)."""
+    if not isinstance(n, torch.fx.Node) or n.op != "call_function" or budget[0] <= 0:
+        return False
+    budget[0] -= 1
+    if n.target in _GATHER_OPS:
+        return True
+    t = n.target
+    if not isinstance(t, torch._ops.OpOverload) or not (
+        torch.Tag.pointwise in t.tags or t.is_view or _cat_additional_pointwise_ops(t)
+    ):
+        return False
+    return any(_fx_has_gather(a, budget) for a in n.all_input_nodes)
+
+
+def _cat_cvt_has_pointwise_consumer(cvt_node: torch.fx.Node) -> bool:
+    return bool(cvt_node.users) and all(
+        is_pointwise_use(u, _cat_additional_pointwise_ops) for u in cvt_node.users
+    )
+
+
+def _is_cat_convert_sink(match: Match) -> bool:
+    """Only cats that V.choices.use_concat_kernel_for_cat lowers as a
+    ConcatKernel (as lowering.innermost_cat_slice_groups asks it); others keep
+    their own lowering."""
+    if not config.cat_sink_convert_element_type or config.force_pointwise_cat:
+        return False
+    cat_node = next(n for n in match.nodes if n.target is aten.cat.default)
+    cvt_node = match.output_node()
+    cat_val = cat_node.meta["val"]
+    src, dst = cat_val.dtype, cvt_node.meta["val"].dtype
+    if not (src.is_floating_point and dst.is_floating_point and src != dst):
+        return False
+    if config.cat_sink_convert_element_type_all_cats:
+        return cat_val.device.type == "cuda" and torch.version.hip is None
+    inputs = cat_node.args[0]
+    dim = cat_node.args[1] if len(cat_node.args) > 1 else cat_node.kwargs.get("dim", 0)
+    if not isinstance(inputs, (list, tuple)) or not isinstance(dim, int):
+        return False
+    return V.choices.use_concat_kernel_for_cat(
+        cat_val.device,
+        dim=dim % cat_val.dim(),
+        ndim=cat_val.dim(),
+        num_inputs=len(inputs),
+        num_gather_inputs=sum(_fx_has_gather(x, [64]) for x in inputs),
+        numel=cat_val.numel(),
+        has_pointwise_consumer=_cat_cvt_has_pointwise_consumer(cvt_node),
+    )
+
+
+@register_lowering_pattern(
+    CallFunction(
+        prims.convert_element_type.default,
+        CallFunction(aten.cat.default, Arg(), Arg(), _users=1),
+        Arg(),
+    ),
+    extra_check=_is_cat_convert_sink,
+)
+def cat_convert_sink(match: Match, inputs, dim, dtype):
+    """
+    convert_element_type(cat(xs, dim), dtype) -> cat([convert_element_type(x, dtype)], dim)
+    for cats that lower as a wide innermost-dim ConcatKernel; any other cat is
+    lowered exactly as without this pattern.
+
+    The cat dtype is applied first, so each element is rounded exactly as before.
+    """
+    cat_node = next(n for n in match.nodes if n.target is aten.cat.default)
+    cat_dtype = cat_node.meta["val"].dtype
+    cvt = L[prims.convert_element_type.default]
+    sunk = [cvt(cvt(x, cat_dtype), dtype) for x in inputs]
+    if config.cat_sink_convert_element_type_all_cats:
+        return L[aten.cat](sunk, dim)
+    dim = dim % len(sunk[0].get_size())
+    groups = innermost_cat_slice_groups(
+        sunk,
+        dim,
+        dtype,
+        has_pointwise_consumer=_cat_cvt_has_pointwise_consumer(match.output_node()),
+    )
+    if groups is not None:
+        return innermost_concat_kernel(groups, dim)
+    with V.graph.set_current_node(cat_node), V.set_current_node(cat_node):
+        cat = L[aten.cat](inputs, dim)
+    return cvt(cat, dtype)
 
 
 _cat_1 = CallFunction(aten.cat, Arg(), 1, _users=2)

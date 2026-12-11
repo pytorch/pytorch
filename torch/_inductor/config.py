@@ -1314,6 +1314,30 @@ max_pointwise_cat_inputs = 8
 # force concat to be generated as a pointwise op with masked loads
 force_pointwise_cat = False
 
+# Wide innermost-dim cats of gathers. InductorChoices.use_concat_kernel_for_cat
+# decides whether a cat that would be one horizontally fused pointwise kernel is
+# lowered as a ConcatKernel instead (each input computed into its own slice).
+# Its default uses the thresholds below. A pointwise cat evaluates every input's
+# masked load and index math for each output element, which is slow when many
+# inputs are gathers. CUDA only (not ROCm).
+# Innermost-dim cats with more inputs than this can take the ConcatKernel rule;
+# None turns the rule off.
+max_pointwise_cat_inputs_innermost_dim: int | None = 4
+# Smaller cats keep the single fused kernel (launch overhead dominates).
+pointwise_cat_innermost_dim_min_numel = 2**20
+# Narrower inputs stay in a pointwise cat with a neighbor slice.
+pointwise_cat_innermost_dim_min_slice_bytes = 64
+# Only cats with this many gather (indirect-indexing) inputs: cats of plain
+# pointwise inputs are already near bandwidth-bound as one kernel.
+pointwise_cat_innermost_dim_min_gather_inputs = 3
+# convert_element_type(cat(xs)) -> cat([convert_element_type(x)]) for the cats
+# that take the ConcatKernel rule above, so each slice is written in the target
+# dtype. Values are unchanged (the conversion is elementwise).
+cat_sink_convert_element_type = True
+# Sink it into every float cat instead. Off: it also changes how cats that are
+# not wide are lowered, which speeds up some graphs and slows down others.
+cat_sink_convert_element_type_all_cats = False
+
 # Lower a cat input that is all of an already-laid-out computed buffer through
 # ConcatKernel, so its copy can fuse into the producer instead of being re-read
 # by a pointwise cat. Off by default: profitability depends on the destination

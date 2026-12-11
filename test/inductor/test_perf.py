@@ -10,9 +10,11 @@ import torch._inductor.config as config
 import torch.autograd
 from torch._dynamo.device_interface import get_interface_for_device
 from torch._inductor import metrics
+from torch._inductor.choices import InductorChoices
 from torch._inductor.compile_fx import compile_fx, compile_fx_inner
 from torch._inductor.test_case import TestCase as InductorTestCase
 from torch._inductor.utils import run_and_get_code
+from torch._inductor.virtualized import V
 
 ########################
 # Explanation of Tests #
@@ -331,6 +333,303 @@ class NumBytesMetricTests(TestCase):
 
         inp = (T(10, 10), T(10, 10))
         self.assertExpectedInline(count_numel(f, *inp), """400""")
+
+    @unittest.skipIf(torch.version.hip is not None, "wide-cat rules are CUDA only")
+    @requires_gpu_and_triton
+    @config.patch(fx_graph_cache=False)
+    def test_cat_innermost_dim_many_gather_inputs(self):
+        def f(*args):
+            idxs, tables = args[:6], args[6:]
+            cols = [torch.nn.functional.embedding(i, t) for i, t in zip(idxs, tables)]
+            return torch.cat(cols, dim=1).to(torch.bfloat16)
+
+        n = 2**16
+        inp = [TI(n, mx=16, dtype=torch.int64) for _ in range(6)]
+        inp += [T(16, 32) for _ in range(6)]
+        expected = f(*inp)
+
+        def pointwise_cat_selects(**patches):
+            torch._dynamo.reset()
+            with config.patch(patches):
+                out, code = run_and_get_code(torch.compile(f), *inp)
+            self.assertEqual(out, expected, atol=0, rtol=0)
+            src = "".join(code)
+            return src.count("tl.where")
+
+        # Each input is computed into its own bf16 slice: no masked select chain.
+        self.assertEqual(pointwise_cat_selects(), 0)
+        self.assertGreaterEqual(
+            pointwise_cat_selects(max_pointwise_cat_inputs_innermost_dim=None), 5
+        )
+        # Small cats keep the single fused kernel.
+        self.assertGreaterEqual(
+            pointwise_cat_selects(pointwise_cat_innermost_dim_min_numel=2**30), 5
+        )
+        # Explicit force_pointwise_cat overrides both cat_convert_sink and lowering.
+        self.assertGreaterEqual(pointwise_cat_selects(force_pointwise_cat=True), 5)
+
+    @unittest.skipIf(torch.version.hip is not None, "wide-cat rules are CUDA only")
+    @requires_gpu_and_triton
+    @config.patch(fx_graph_cache=False)
+    def test_cat_concat_kernel_choices_override(self):
+        calls = []
+
+        class FixedChoice(InductorChoices):
+            def __init__(self, use_concat_kernel):
+                super().__init__()
+                self.use_concat_kernel = use_concat_kernel
+
+            def use_concat_kernel_for_cat(self, device, **kwargs):
+                calls.append(kwargs)
+                return self.use_concat_kernel
+
+        def f(*args):
+            idxs, tables = args[:6], args[6:]
+            cols = [torch.nn.functional.embedding(i, t) for i, t in zip(idxs, tables)]
+            return torch.cat(cols, dim=1).to(torch.bfloat16)
+
+        # Below the default size threshold: only the override decides.
+        inp = [TI(1024, mx=16, dtype=torch.int64) for _ in range(6)]
+        inp += [T(16, 32) for _ in range(6)]
+        expected = f(*inp)
+
+        def pointwise_cat_selects(use_concat_kernel):
+            torch._dynamo.reset()
+            calls.clear()
+            with V.set_choices_handler(FixedChoice(use_concat_kernel)):
+                out, code = run_and_get_code(torch.compile(f), *inp)
+            self.assertEqual(out, expected, atol=0, rtol=0)
+            self.assertIn(
+                {
+                    "dim": 1,
+                    "ndim": 2,
+                    "num_inputs": 6,
+                    "num_gather_inputs": 6,
+                    "numel": 6 * 32 * 1024,
+                    "has_pointwise_consumer": False,
+                },
+                calls,
+            )
+            return "".join(code).count("tl.where")
+
+        self.assertEqual(pointwise_cat_selects(True), 0)
+        self.assertGreaterEqual(pointwise_cat_selects(False), 5)
+
+    @unittest.skipIf(torch.version.hip is not None, "wide-cat rules are CUDA only")
+    @requires_gpu_and_triton
+    @config.patch(fx_graph_cache=False)
+    def test_cat_innermost_dim_narrow_inputs(self):
+        # Narrow inputs join a neighbor's slice instead of getting a kernel that
+        # writes a few bytes per row.
+        widths = [64, 1, 1, 64, 64, 1, 64]
+
+        def f(*args):
+            idxs, tables = args[: len(widths)], args[len(widths) :]
+            cols = [torch.nn.functional.embedding(i, t) for i, t in zip(idxs, tables)]
+            return torch.cat(cols, dim=1).to(torch.bfloat16)
+
+        n = 2**16
+        inp = [TI(n, mx=16, dtype=torch.int64) for _ in widths]
+        inp += [T(16, w) for w in widths]
+        out, code = run_and_get_code(torch.compile(f), *inp)
+        self.assertEqual(out, f(*inp), atol=0, rtol=0)
+        self.assertLessEqual("".join(code).count("@triton.jit"), 4)
+
+    def test_cat_concat_kernel_default_choice(self):
+        def choice(
+            device: str | None = "cuda",
+            *,
+            dim: int = 1,
+            ndim: int = 2,
+            num_inputs: int = 7,
+            num_gather_inputs: int = 5,
+            numel: int = 2**22,
+            has_pointwise_consumer: bool = False,
+        ) -> bool:
+            dev = None if device is None else torch.device(device)
+            return InductorChoices().use_concat_kernel_for_cat(
+                dev,
+                dim=dim,
+                ndim=ndim,
+                num_inputs=num_inputs,
+                num_gather_inputs=num_gather_inputs,
+                numel=numel,
+                has_pointwise_consumer=has_pointwise_consumer,
+            )
+
+        with patch.object(torch.version, "hip", None):
+            self.assertTrue(choice())
+            self.assertFalse(choice("cpu"))
+            self.assertFalse(choice(None))
+            self.assertFalse(choice(dim=0))
+            self.assertFalse(choice(num_inputs=4))
+            self.assertFalse(choice(num_gather_inputs=2))
+            self.assertFalse(choice(numel=2**19))
+            self.assertFalse(choice(has_pointwise_consumer=True))
+            with config.patch(max_pointwise_cat_inputs_innermost_dim=None):
+                self.assertFalse(choice())
+        with patch.object(torch.version, "hip", "6.4.0"):
+            self.assertFalse(choice())
+
+    @requires_gpu_and_triton
+    @unittest.skipIf(torch.version.hip is None, "ROCm only")
+    @config.patch(fx_graph_cache=False)
+    def test_cat_innermost_dim_rocm_keeps_pointwise_cat(self):
+        # ROCm keeps the single pointwise cat.
+        widths = [32, 1, 32, 32, 32, 32]
+
+        def f(*args):
+            idxs, tables = args[: len(widths)], args[len(widths) :]
+            cols = [torch.nn.functional.embedding(i, t) for i, t in zip(idxs, tables)]
+            return torch.cat(cols, dim=1).to(torch.bfloat16)
+
+        n = 2**16
+        inp = [TI(n, mx=16, dtype=torch.int64) for _ in widths]
+        inp += [T(16, w) for w in widths]
+        out, code = run_and_get_code(torch.compile(f), *inp)
+        self.assertEqual(out, f(*inp), atol=0, rtol=0)
+        src = "".join(code)
+        self.assertGreaterEqual(src.count("tl.where"), 5)
+
+    @requires_gpu_and_triton
+    @config.patch(fx_graph_cache=False)
+    def test_cat_innermost_dim_plain_inputs_stay_pointwise(self):
+        def f(*args):
+            return torch.cat([a.sigmoid() for a in args], dim=1).to(torch.bfloat16)
+
+        inp = [T(2**16, 64) for _ in range(6)]
+        out, code = run_and_get_code(torch.compile(f), *inp)
+        self.assertEqual(out, f(*inp))
+        self.assertGreaterEqual("".join(code).count("tl.where"), 5)
+
+    @requires_gpu_and_triton
+    @config.patch(fx_graph_cache=False)
+    def test_cat_sink_convert_element_type_only_wide_cats(self):
+        # A cast after a cat that does not take the wide-cat ConcatKernel rule
+        # (two inputs here, one of them also an output) is lowered as with the
+        # rule turned off: same kernels, same values.
+        def f(x):
+            p = torch.nn.functional.pad(x, (0, 6))
+            return p, torch.cat([p, p.pow(2)], dim=1).to(torch.bfloat16)
+
+        x = T(64, 250)
+
+        def compiled_code(max_inputs):
+            torch._dynamo.reset()
+            with config.patch(max_pointwise_cat_inputs_innermost_dim=max_inputs):
+                out, code = run_and_get_code(torch.compile(f), x)
+            self.assertEqual(out, f(x), atol=0, rtol=0)
+            return "".join(code)
+
+        on, off = compiled_code(4), compiled_code(None)
+        self.assertEqual(on.count("@triton.jit"), off.count("@triton.jit"))
+        self.assertEqual(on.count("tl.store"), off.count("tl.store"))
+        # opt-in: sink into every float cat (values unchanged)
+        with config.patch(cat_sink_convert_element_type_all_cats=True):
+            compiled_code(4)
+
+    @unittest.skipIf(torch.version.hip is not None, "wide-cat rules are CUDA only")
+    @requires_gpu_and_triton
+    @config.patch(fx_graph_cache=False)
+    def test_cat_concat_kernel_gather_behind_realized_buffer(self):
+        # Gathers realized into intermediate buffers before a pointwise op still
+        # match between the FX pattern check and the IR lowering check.
+        calls = []
+
+        class RecordingChoice(InductorChoices):
+            def use_concat_kernel_for_cat(self, device, **kwargs):
+                calls.append(kwargs)
+                return super().use_concat_kernel_for_cat(device, **kwargs)
+
+        def f(*args):
+            idxs, tables = args[:6], args[6:]
+            cols = []
+            for i, t in zip(idxs, tables):
+                e = torch.nn.functional.embedding(i, t)
+                cols.append((e + 1.0) * (e - 1.0))
+            return torch.cat(cols, dim=1).to(torch.bfloat16)
+
+        n = 2**16
+        inp = [TI(n, mx=16, dtype=torch.int64) for _ in range(6)]
+        inp += [T(16, 32) for _ in range(6)]
+        expected = f(*inp)
+
+        torch._dynamo.reset()
+        with (
+            config.patch(realize_opcount_threshold=1, realize_reads_threshold=1),
+            V.set_choices_handler(RecordingChoice()),
+        ):
+            out, code = run_and_get_code(torch.compile(f), *inp)
+        self.assertEqual(out, expected, atol=0, rtol=0)
+        self.assertGreaterEqual(len(calls), 2)
+        for call in calls:
+            self.assertEqual(call["num_gather_inputs"], 6)
+        self.assertEqual("".join(code).count("tl.where"), 0)
+
+        # Padded gathers (constant_pad_nd) are also counted identically by FX and IR.
+        def f_pad(*args):
+            idxs, tables = args[:6], args[6:]
+            cols = [
+                torch.nn.functional.pad(torch.nn.functional.embedding(i, t), (0, 4))
+                for i, t in zip(idxs, tables)
+            ]
+            return torch.cat(cols, dim=1).to(torch.bfloat16)
+
+        torch._dynamo.reset()
+        calls.clear()
+        with V.set_choices_handler(RecordingChoice()):
+            out_pad, code_pad = run_and_get_code(torch.compile(f_pad), *inp)
+        self.assertEqual(out_pad, f_pad(*inp), atol=0, rtol=0)
+        outer_calls = [c for c in calls if c["num_inputs"] == 6]
+        self.assertGreaterEqual(len(outer_calls), 2)
+        for call in outer_calls:
+            self.assertEqual(call["num_gather_inputs"], 6)
+        # Each pad emits 1 tl.where; a single pointwise cat adds >= 5 more.
+        self.assertLessEqual("".join(code_pad).count("tl.where"), 6)
+
+    @unittest.skipIf(torch.version.hip is not None, "wide-cat rules are CUDA only")
+    @requires_gpu_and_triton
+    @config.patch(fx_graph_cache=False)
+    def test_cat_convert_sink_pointwise_vs_nonfused_consumer(self):
+        calls = []
+
+        class RecordingChoice(InductorChoices):
+            def use_concat_kernel_for_cat(self, device, **kwargs):
+                calls.append(kwargs)
+                return super().use_concat_kernel_for_cat(device, **kwargs)
+
+        def f_relu(*args):
+            idxs, tables = args[:6], args[6:]
+            cols = [torch.nn.functional.embedding(i, t) for i, t in zip(idxs, tables)]
+            return torch.cat(cols, dim=1).to(torch.bfloat16).relu()
+
+        def f_mm(*args):
+            idxs, tables, w = args[:6], args[6:12], args[12]
+            cols = [torch.nn.functional.embedding(i, t) for i, t in zip(idxs, tables)]
+            return torch.cat(cols, dim=1).to(torch.bfloat16) @ w
+
+        n = 2**16
+        base_inp = [TI(n, mx=16, dtype=torch.int64) for _ in range(6)]
+        base_inp += [T(16, 32) for _ in range(6)]
+        w = T(6 * 32, 16, dtype=torch.bfloat16)
+
+        torch._dynamo.reset()
+        calls.clear()
+        with V.set_choices_handler(RecordingChoice()):
+            out_relu, code_relu = run_and_get_code(torch.compile(f_relu), *base_inp)
+        self.assertEqual(out_relu, f_relu(*base_inp), atol=0, rtol=0)
+        self.assertTrue(calls)
+        self.assertTrue(all(c["has_pointwise_consumer"] for c in calls))
+        self.assertGreaterEqual("".join(code_relu).count("tl.where"), 5)
+
+        torch._dynamo.reset()
+        calls.clear()
+        with V.set_choices_handler(RecordingChoice()):
+            out_mm, code_mm = run_and_get_code(torch.compile(f_mm), *base_inp, w)
+        self.assertEqual(out_mm, f_mm(*base_inp, w))
+        self.assertGreaterEqual(len(calls), 2)
+        self.assertTrue(all(not c["has_pointwise_consumer"] for c in calls))
+        self.assertEqual("".join(code_mm).count("tl.where"), 0)
 
     def test_index(self):
         def f(a, b):
