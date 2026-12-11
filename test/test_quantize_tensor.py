@@ -2091,6 +2091,7 @@ class TestQuantizeTensorMeta(TestCase):
                 "broadcast",
             )
         ]
+        + [("shared", case) for case in ("empty", "extra_level")]
         + [
             (orientation, case)
             for orientation in ("single", "first")
@@ -2103,11 +2104,16 @@ class TestQuantizeTensorMeta(TestCase):
         levels = [scale]
         name = "precalculated_scale"
         if orientation != "single":
-            name += f" for the {orientation} output"
+            output = "first" if orientation == "shared" else orientation
+            name += f" for the {output} output"
         dim = (1, 2)
         if case == "missing":
             levels = None
-            message = f"NVFP4 requires {name} to be supplied"
+            message = (
+                f"NVFP4 requires {name} to be supplied"
+                if orientation == "single"
+                else "precalculated_scale must be a single list .* or a pair of lists"
+            )
         elif case == "empty":
             levels = []
             message = f"{name} must contain exactly one tensor for NVFP4; got 0"
@@ -2143,6 +2149,8 @@ class TestQuantizeTensorMeta(TestCase):
 
         if orientation == "single":
             fn, precalculated_scale = F.quantize_tensor, levels
+        elif orientation == "shared":
+            fn, precalculated_scale = F.quantize_tensor_dual, levels
         elif orientation == "first":
             fn, precalculated_scale = F.quantize_tensor_dual, (levels, [scale])
         else:
@@ -2159,20 +2167,22 @@ class TestQuantizeTensorMeta(TestCase):
                 precalculated_scale=precalculated_scale,
             )
 
-    @parametrize("case", ("empty_list", "two_scales", "short_tuple", "long_tuple"))
+    @parametrize("case", ("short_tuple", "long_tuple", "tensor_pair", "nontensor_list"))
     def test_nvfp4_dual_scale_structure(self, case):
         input = torch.empty((64, 96), device="meta", dtype=torch.bfloat16)
         scale = torch.empty((), device="meta")
         scales = {
-            "empty_list": [],
-            "two_scales": [scale, scale],
             "short_tuple": ([scale],),
             "long_tuple": ([scale], [scale], [scale]),
+            "tensor_pair": (scale, scale),
+            "nontensor_list": ([scale], [None]),
         }
-        with self.assertRaisesRegex(
-            ValueError,
-            "precalculated_scale must be a single list .* or a pair of lists",
-        ):
+        message = (
+            "precalculated_scale lists must contain tensors"
+            if case == "nontensor_list"
+            else "precalculated_scale must be a single list .* or a pair of lists"
+        )
+        with self.assertRaisesRegex(ValueError, message):
             F.quantize_tensor_dual(
                 input,
                 **{
@@ -2182,7 +2192,8 @@ class TestQuantizeTensorMeta(TestCase):
                 precalculated_scale=scales[case],
             )
 
-    def test_mxfp8_dual_shared_scale_error(self):
+    @parametrize("empty", (True, False))
+    def test_mxfp8_dual_shared_scale_error(self, empty):
         input = torch.empty((64, 96), device="meta", dtype=torch.bfloat16)
         with self.assertRaisesRegex(
             ValueError, "^MXFP quantization does not use precalculated_scale$"
@@ -2191,7 +2202,7 @@ class TestQuantizeTensorMeta(TestCase):
                 input,
                 **_MXFP8_KWARGS,
                 swizzle_type=SwizzleType.SWIZZLE_32_4_4,
-                precalculated_scale=[torch.empty((), device="meta")],
+                precalculated_scale=[] if empty else [torch.empty((), device="meta")],
             )
 
     def test_quantize_tensor_argument_names(self):

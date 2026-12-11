@@ -111,10 +111,17 @@ def _split_precalculated_scales(
 ) -> tuple[list[torch.Tensor] | None, list[torch.Tensor] | None]:
     if precalculated_scale is None:
         return None, None
-    if isinstance(precalculated_scale, list) and len(precalculated_scale) == 1:
-        return precalculated_scale, precalculated_scale
+    if isinstance(precalculated_scale, list):
+        precalculated_scale = (precalculated_scale, precalculated_scale)
     if isinstance(precalculated_scale, tuple) and len(precalculated_scale) == 2:
-        return precalculated_scale
+        for scales in precalculated_scale:
+            if not isinstance(scales, list):
+                break
+            for scale in scales:
+                if not isinstance(scale, torch.Tensor):
+                    raise ValueError("precalculated_scale lists must contain tensors")
+        else:
+            return precalculated_scale
     raise ValueError(
         "precalculated_scale must be a single list [scale] shared by both "
         "orientations or a pair of lists ([scale_first], [scale_reverse])"

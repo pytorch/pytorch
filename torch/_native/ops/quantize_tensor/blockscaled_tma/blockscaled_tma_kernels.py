@@ -21,6 +21,7 @@ else:
 
 from .blockscaled_tma_layout import _get_qdata_storage_dtype
 from .blockscaled_tma_plan import (
+    _NVFP4_BLOCK_SIZE,
     _QUANT_ORIENTATION_DIM_K,
     _QUANT_ORIENTATION_DIM_KM,
     _QUANT_ORIENTATION_DIM_M,
@@ -60,14 +61,13 @@ class _BlockscaledTma:
         is_batched: bool,
         quant_block_size: tuple[int, int],
         qdata_dtype: type[cutlass.Numeric],
-        is_nvfp4: bool,
     ) -> None:
-        if quant_block_size not in ((1, 32), (1, 16)):
+        if quant_block_size not in ((1, 32), _NVFP4_BLOCK_SIZE):
             raise AssertionError(
                 f"unsupported quantization block size: {quant_block_size}"
             )
         self.qdata_dtype = qdata_dtype
-        self.is_nvfp4 = is_nvfp4
+        self.is_nvfp4 = quant_block_size == _NVFP4_BLOCK_SIZE
         self.input_element_type = input_element_type
         self.tile_m_size = tile_m_size
         self.tile_k_size = tile_k_size
@@ -1152,7 +1152,6 @@ def _blockscaled_tma_compile_log_key(
     is_batched: bool,
     quant_block_size: tuple[int, int],
     qdata_dtype: torch.dtype,
-    is_nvfp4: bool,
     plane_scale_rank: int,
 ) -> str:
     return (
@@ -1161,7 +1160,7 @@ def _blockscaled_tma_compile_log_key(
         f"masking={needs_boundary_masking} rounding=RTNE "
         f"square={is_square_scaling} scale_swizzled={is_scale_swizzled} "
         f"is_batched={is_batched} quant_block_size={quant_block_size} qdata_dtype={qdata_dtype} "
-        f"is_nvfp4={is_nvfp4} plane_scale_rank={plane_scale_rank}"
+        f"plane_scale_rank={plane_scale_rank}"
     )
 
 
@@ -1181,7 +1180,6 @@ def _compile_blockscaled_tma(
     is_batched: bool,
     quant_block_size: tuple[int, int],
     qdata_dtype: torch.dtype,
-    is_nvfp4: bool,
     plane_scale_rank: int,
 ) -> Callable[..., None]:
     input_element_type = torch2cute[input_dtype]
@@ -1207,7 +1205,6 @@ def _compile_blockscaled_tma(
         is_batched,
         quant_block_size,
         qdata_element_type,
-        is_nvfp4,
     )
 
     mInput = _make_dynamic_matrix_fake(input_element_type, is_batched)
@@ -1240,8 +1237,8 @@ def _compile_blockscaled_tma(
             assumed_align=4,
         )
 
-    mPlaneScaleK = plane_scale_fake() if is_nvfp4 and do_dim_k else None
-    mPlaneScaleM = plane_scale_fake() if is_nvfp4 and do_dim_m else None
+    mPlaneScaleK = plane_scale_fake() if operation.is_nvfp4 and do_dim_k else None
+    mPlaneScaleM = plane_scale_fake() if operation.is_nvfp4 and do_dim_m else None
     return cute.compile(
         operation,
         mInput,

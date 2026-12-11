@@ -8,6 +8,7 @@ import torch
 _QUANT_ORIENTATION_DIM_K = 0
 _QUANT_ORIENTATION_DIM_M = 1
 _QUANT_ORIENTATION_DIM_KM = 2
+_NVFP4_BLOCK_SIZE = (1, 16)
 
 _DIM_K_TILE_M_SIZE_128 = 128
 _DIM_K_MAX_TILE_K_SIZE_128 = 128
@@ -40,10 +41,9 @@ def select_blockscaled_tma_plan(
     quant_orientation_id: int,
     is_square_scaling: bool,
     quant_block_size: tuple[int, int],
-    is_nvfp4: bool,
 ) -> BlockscaledTmaPlan:
     """Select the existing B200-tuned tile, cluster, masking, and grid policy."""
-    if quant_block_size not in ((1, 32), (1, 16)):
+    if quant_block_size not in ((1, 32), _NVFP4_BLOCK_SIZE):
         raise AssertionError(f"unsupported quantization block size: {quant_block_size}")
     if quant_orientation_id not in (
         _QUANT_ORIENTATION_DIM_K,
@@ -56,6 +56,7 @@ def select_blockscaled_tma_plan(
     do_dim_k = quant_orientation_id != _QUANT_ORIENTATION_DIM_M
     do_dim_m = quant_orientation_id != _QUANT_ORIENTATION_DIM_K
     scale_group_size = quant_block_size[1]
+    is_nvfp4 = quant_block_size == _NVFP4_BLOCK_SIZE
 
     # The unmasked kernel assumes both matrix dimensions are divisible by 128.
     padded_M = _ceil_div(M, 128) * 128

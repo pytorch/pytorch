@@ -5,7 +5,6 @@ from torch.utils._quantize_tensor_validation import (
     _get_quant_format,
     _quantize_tensor_dual_validate_inputs,
     _quantize_tensor_validate_inputs,
-    _TensorQuantFormat,
     _validate_precalculated_scales,
 )
 
@@ -56,7 +55,6 @@ def _quantize_tensor_impl(
             is_scale_swizzled,
             quant_block_size=quant_block_size,
             qdata_dtype=qdata_dtype,
-            is_nvfp4=quant_format == _TensorQuantFormat.NVFP4,
             plane_scales=tuple(precalculated_scale or ()),
         )
     )
@@ -120,7 +118,6 @@ def _quantize_tensor_dual_impl(
         is_square_scaling=scaling_type_use_square_block_size,
         quant_block_size=quant_block_size,
         qdata_dtype=qdata_dtype,
-        is_nvfp4=quant_format == _TensorQuantFormat.NVFP4,
         plane_scales=plane_scales,
     )
     return list((*outputs[2:], *outputs[:2]) if axes != ordered else outputs)

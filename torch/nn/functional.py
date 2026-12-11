@@ -7423,8 +7423,9 @@ def quantize_tensor(
           and ``dim=(1, 2)``. Reconstruction is ``qdata * block_scale * supplied_scale``;
           the same supplied scale can be used with :func:`scaled_mm`.
           The usual supplied scale is the maximum absolute value in the plane
-          divided by ``6 * 448``. Supplied scales must be finite and
-          nonnegative. A zero scale is supported only for an all-zero plane.
+          divided by ``6 * 448``. The supplied outer scale must be nonnegative
+          or NaN. The result is unspecified for nonfinite scales and for a
+          zero scale on a nonzero plane.
           MXFP formats require ``None``. Default: ``None``.
 
     Returns:
@@ -7566,9 +7567,9 @@ def quantize_tensor_dual(
           ``(B, 1, 1)`` supplies one scale per plane for input ``(B, M, K)``
           and ``dim=(1, 2)``. Reconstruction is ``qdata * block_scale * supplied_scale``;
           the same supplied scale can be used with :func:`scaled_mm`.
-          Supplied scales must be finite and nonnegative. A zero scale is
-          supported only for an all-zero plane. See :func:`quantize_tensor`
-          for how to compute the supplied scale.
+          The supplied outer scale must be nonnegative or NaN. The result is
+          unspecified for nonfinite scales and for a zero scale on a nonzero
+          plane. See :func:`quantize_tensor` for how to compute the supplied scale.
           MXFP formats require ``None``. Default: ``None``.
 
     Returns:
@@ -7623,6 +7624,7 @@ def quantize_tensor_dual(
         ... )
         >>> qdata_k, scale_k, qdata_m, scale_m = F.quantize_tensor_dual(x, dim=(-2, -1), **nvfp4_kwargs)
     """
+    # Import here so symbolic tracing sees the helper patched by torch.fx.wrap.
     from torch.utils._quantize_tensor_validation import _split_precalculated_scales
 
     first_scales, reverse_scales = _split_precalculated_scales(precalculated_scale)

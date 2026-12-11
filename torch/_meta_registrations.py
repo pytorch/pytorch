@@ -50,7 +50,6 @@ from torch.utils._quantize_tensor_validation import (
     _get_quant_format,
     _quantize_tensor_dual_validate_inputs,
     _quantize_tensor_validate_inputs,
-    _TensorQuantFormat,
     _validate_precalculated_scales,
 )
 
@@ -7709,7 +7708,6 @@ def meta_quantize_tensor(
         False,
         quant_block_size=quant_block_size,
         qdata_dtype=qdata_dtype,
-        is_nvfp4=quant_format == _TensorQuantFormat.NVFP4,
     )
 
 
@@ -7766,7 +7764,6 @@ def meta_quantize_tensor_dual(
         True,
         quant_block_size=quant_block_size,
         qdata_dtype=qdata_dtype,
-        is_nvfp4=quant_format == _TensorQuantFormat.NVFP4,
     )
 
 
