@@ -198,8 +198,11 @@ jobs:
             done
 
             if [[ -z "${merge_base}" ]]; then
+              # Most PRs don't change .ci/docker, and main no longer publishes to
+              # pytorch/ci-image, so the trusted images are the likelier match.
+              prefix="trusted/"
               reason="no merge-base with ${base_ref}"
-              echo "::warning::Could not resolve the merge-base of ${head_sha} with ${base_ref} after three attempts; using pytorch/ci-image."
+              echo "::warning::Could not resolve the merge-base of ${head_sha} with ${base_ref} after three attempts; using pytorch/trusted/ci-image."
             elif [[ "${hash}" == "$(git -C pr-head rev-parse FETCH_HEAD:.ci/docker)" ]]; then
               prefix="trusted/"
               reason=".ci/docker unchanged since merge-base ${merge_base} with ${base_ref}"
