@@ -1400,6 +1400,8 @@ class TritonCSEVariable(CSEVariable):
         # Whether this value is zero when the compile-time autotune block runs the
         # kernel (see TritonKernel.load).
         self.zero_in_autotune_block = False
+        # Whether out-of-bounds lanes from this load (or casts of it) are zero.
+        self.zero_padded = False
         if dtype is None:
             raise AssertionError("TritonCSEVariable must have dtype")
         if shape is None:
@@ -1412,6 +1414,7 @@ class TritonCSEVariable(CSEVariable):
         elif name == "to_dtype" and isinstance(args[0], TritonCSEVariable):
             # A cast leaves zero as it is.
             self.zero_in_autotune_block = args[0].zero_in_autotune_block
+            self.zero_padded = args[0].zero_padded
         for arg in args:
             if isinstance(arg, TritonCSEVariable):
                 self.mask_vars.update(arg.mask_vars)
@@ -1863,11 +1866,9 @@ class TritonOverrides(OpOverrides):
                 return False
 
             # Skip if the variable is already zeroed outside the mask
-            # (e.g., from tl.load(..., other=0.0))
-            # TODO : track the value of outside of mask region with cse
-            for k, v in V.kernel.cse._cache.items():
-                if v == var and "tl.load" in k and "other=0.0" in k:
-                    return False
+            # (e.g., from tl.load(..., other=0.0) or a zero-padded descriptor load)
+            if isinstance(var, TritonCSEVariable) and var.zero_padded:
+                return False
 
             return True
 
@@ -1926,6 +1927,8 @@ class TritonOverrides(OpOverrides):
 
             TODO : eventually we want to remove this function when lazy broadcasting arrives
             """
+
+            initial_shape = triton_shape_dims(initial_shape)
 
             # Triton 3d dot is slower than 2d dot, so we want to keep block shape in 2d
             # by fixing Z0_BLOCK=1 in the autotune config
@@ -5950,6 +5953,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
 
         append_broadcast = None
         shape: BlockShapeType = None
+        zero_padded = False
 
         if should_unwrap_unspec_arg(name):
             line = var
@@ -5964,6 +5968,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
 
         else:
             if isinstance(indexing, (BlockPtrOptions, TensorDescriptorOptions)):
+                other_is_zero = other in (", other=0.0", ", other=0")
+                zero_padded = other_is_zero or not indexing.has_mask()
                 block_descriptor, other = self.codegen_block_ptr(
                     name, var, indexing, other
                 )
@@ -5986,6 +5992,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 append_broadcast = indexing.expand_str
                 shape = ()
             else:
+                zero_padded = other in (", other=0.0", ", other=0")
                 self._reject_if_template_host_tma(var)
                 self._host_tma_non_materializable.add(var)
                 self._discard_host_tma_descriptor(var)
@@ -6028,6 +6035,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         if not isinstance(result_var, TritonCSEVariable):
             raise AssertionError(f"expected TritonCSEVariable, got {type(result_var)}")
         result_var.mask_vars = indexing.mask_vars  # type: ignore[assignment]
+        result_var.zero_padded = zero_padded
 
         if run_load is not None:
             result_var = self.cse.generate(
