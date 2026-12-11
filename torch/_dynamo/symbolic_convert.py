@@ -6467,8 +6467,6 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
         qualname = getattr(cls, "__qualname__", None)
         if (
             not isinstance(mod_name, str)
-            # A loading process's __main__ is a different program.
-            or mod_name == "__main__"
             or "torch_package" in mod_name
             or not isinstance(qualname, str)
             or not FunctionPicklerBase._fqn_resolves(cls)
@@ -6477,10 +6475,11 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
         mod = sys.modules.get(mod_name)
         # install() imports the module by name and raises if it cannot, so
         # skip one the import system did not load (no __spec__), such as a
-        # types.ModuleType registered in sys.modules by hand.
-        if (
-            not isinstance(mod, types.ModuleType)
-            or getattr(mod, "__spec__", None) is None
+        # types.ModuleType registered in sys.modules by hand. A script's
+        # __main__ has no __spec__ but always imports; a loading process whose
+        # __main__ lacks the class leaves the key unbound and misses.
+        if not isinstance(mod, types.ModuleType) or (
+            mod_name != "__main__" and getattr(mod, "__spec__", None) is None
         ):
             return None
         src: Source = self.import_source(mod_name, mod)

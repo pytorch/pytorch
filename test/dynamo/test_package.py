@@ -1765,6 +1765,61 @@ print(eval(f"bbmod.{name}.{path}") is code)
         package.uninstall()
         self.assertFalse(names & fn.__globals__.keys())
 
+    def test_caching_precompile_namedtuple_in_main_script(self):
+        # A script's namedtuple lives in __main__, which has no __spec__. Saving
+        # and reloading in one process (the #204094 repro) and in a fresh run of
+        # the same script must hit; a script whose __main__ lacks the class must
+        # recompile instead of failing to load the package.
+        script = """
+import sys
+from collections import namedtuple
+
+import torch
+from torch._dynamo.precompile_context import PrecompileContext
+
+mode = sys.argv[1]
+Point = namedtuple("Point", ["x"])
+cls = Point
+if mode == "missing":
+    del Point
+    cls = namedtuple("Point", ["x"])
+
+
+def fn(cls, t):
+    return t + cls(1).x
+
+
+t = torch.ones(1)
+with torch._dynamo.config.patch(caching_precompile=True):
+    if mode == "save":
+        torch.compile(fn)(cls, t)
+        PrecompileContext.save_to_dynamo_cache()
+        torch._dynamo.reset()
+    stance = "default" if mode == "missing" else "fail_on_recompile"
+    with torch.compiler.set_stance(stance):
+        out = torch.compile(fn)(cls, t)
+print(out.item(), torch._dynamo.utils.counters["frames"]["total"])
+"""
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "nt_script.py")
+            with open(path, "w") as f:
+                f.write(script)
+            env = {**os.environ, "TORCHINDUCTOR_CACHE_DIR": os.path.join(d, "cache")}
+            results = {}
+            for mode in ("save", "load", "missing"):
+                out = subprocess.run(
+                    [sys.executable, "-bb", path, mode],
+                    cwd=d,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(out.returncode, 0, out.stderr)
+                results[mode] = out.stdout.split()
+        self.assertEqual(results["save"], ["2.0", "1"])
+        self.assertEqual(results["load"], ["2.0", "0"])
+        self.assertEqual(results["missing"], ["2.0", "1"])
+
     @parametrize("case", ["locals_namedtuple", "locals_typing", "specless_module"])
     def test_non_importable_namedtuple_leaves_unnamed_scope_unbound(self, case):
         # A loading process cannot import these classes by name, so no

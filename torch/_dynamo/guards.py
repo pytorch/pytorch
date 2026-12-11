@@ -4901,9 +4901,11 @@ def _is_nested_named_tuple_type(obj: object) -> bool:
     if not hasattr(obj, "_fields"):
         return False
     # collections.namedtuple called in a function gives a top-level-looking
-    # qualname that is not a global of __module__.
-    resolves = FunctionPicklerBase._fqn_resolves(obj)
-    return obj.__qualname__ != obj.__name__ or not resolves
+    # qualname that is not a global of __module__, and a loading process's
+    # __main__ is a different program.
+    if obj.__qualname__ != obj.__name__ or obj.__module__ == "__main__":
+        return True
+    return not FunctionPicklerBase._fqn_resolves(obj)
 
 
 def _is_registered_custom_op_def(value: object) -> bool:
