@@ -252,7 +252,6 @@ class Library:
         self._registration_handles: list[torch._library.utils.RegistrationHandle] = []
         self.kind = kind
         self.dispatch_key = dispatch_key
-        self._suppress_unsupported_type_warning = False
         # Use a finalizer to setup the "destructor" instead of __del__.
         # Python __del__ can lead to weird things (globals and locals may already
         # be gone when __del__ actually gets called!). finalizers help the
@@ -302,6 +301,8 @@ class Library:
         *,
         tags: torch.Tag | Sequence[torch.Tag] = (),
         _stacklevel: int = 1,
+        _warn_unsupported_types: bool = True,
+        _parsed_schema: torch._C.FunctionSchema | None = None,
     ) -> str:
         # This is added because we also want to disallow PURE_FUNCTION alias analysis which is a valid
         # AliasAnalysis type in C++
@@ -319,13 +320,18 @@ class Library:
         )
 
         schema = _resolve_opaque_type_names_in_schema(schema)
-        parsed_schema: torch._C.FunctionSchema | None
-        try:
-            parsed_schema = torch._C.parse_schema(schema)
-        except RuntimeError:
-            # Defer invalid schema syntax errors to self.m.define so C++
-            # produces the canonical error message.
-            parsed_schema = None
+        parsed_schema = _parsed_schema
+        if parsed_schema is None and (
+            _warn_unsupported_types
+            or torch.Tag.out in tags
+            or torch.Tag.inplace in tags
+        ):
+            try:
+                parsed_schema = torch._C.parse_schema(schema)
+            except RuntimeError:
+                # Defer invalid schema syntax errors to self.m.define so C++
+                # produces the canonical error message.
+                parsed_schema = None
 
         if torch.Tag.out in tags:
             _validate_out_schema(parsed_schema if parsed_schema is not None else schema)
@@ -335,7 +341,7 @@ class Library:
             )
 
         if (
-            not self._suppress_unsupported_type_warning
+            _warn_unsupported_types
             and parsed_schema is not None
             and self.kind != "IMPL"
             and (

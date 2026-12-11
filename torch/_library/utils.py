@@ -200,6 +200,10 @@ def is_tensor_like_type(typ: Any) -> bool:
     return typ == _C.TensorType.get() or typ == _C.OptionalType(_C.TensorType.get())
 
 
+# Tensor-bearing input types inspected by DispatchKeyExtractor::isDispatchType
+# in aten/src/ATen/core/dispatch/DispatchKeyExtractor.h. Note that
+# is_supported_custom_op_schema_type also temporarily exempts Tensor[]? and
+# Tensor?[]? (via is_tensorlist_like_type) while infer_schema still emits them.
 SUPPORTED_CUSTOM_OP_TENSOR_SCHEMA_TYPES: tuple[str, ...] = (
     "Tensor",
     "Tensor?",
@@ -216,35 +220,107 @@ def _contains_tensor_type(typ: Any) -> bool:
 
 
 # should be torch._C.JitType but that annotation is busted
-def is_supported_custom_op_schema_type(typ: Any) -> bool:
-    """Return whether a parsed input schema type is supported by the dispatcher.
+def _format_schema_type(typ: Any) -> str:
+    """Format a parsed ``torch._C.JitType`` in PyTorch operator schema syntax."""
+    if isinstance(typ, _C.TensorType):
+        return "Tensor"
+    if isinstance(typ, _C.OptionalType):
+        return f"{_format_schema_type(typ.getElementType())}?"
+    if isinstance(typ, _C.ListType):
+        return f"{_format_schema_type(typ.getElementType())}[]"
+    if isinstance(typ, _C.TupleType):
+        elems = [_format_schema_type(t) for t in typ.elements()]
+        if len(elems) == 1:
+            return f"({elems[0]},)"
+        return f"({', '.join(elems)})"
+    if isinstance(typ, _C.DictType):
+        return (
+            f"Dict({_format_schema_type(typ.getKeyType())}, "
+            f"{_format_schema_type(typ.getValueType())})"
+        )
+    if isinstance(typ, _C.UnionType):
+        union_elems = ", ".join(
+            _format_schema_type(t)
+            for t in typ.containedTypes()  # type: ignore[attr-defined]
+        )
+        return f"Union({union_elems})"
+    if isinstance(typ, _C.NumberType):
+        return "Scalar"
+    if isinstance(typ, _C.FutureType):
+        return f"Future({_format_schema_type(typ.getElementType())})"
+    if isinstance(typ, _C.RRefType):
+        return f"RRef({_format_schema_type(typ.getElementType())})"
+    if isinstance(typ, _C.AwaitType):
+        return f"Await({_format_schema_type(typ.getElementType())})"
+    return str(typ)
 
-    Matches the tensor-bearing input types handled by
+
+# should be torch._C.JitType but that annotation is busted
+def _migration_hint_for_unsupported_type(typ: Any) -> str:
+    inner = typ.getElementType() if isinstance(typ, _C.OptionalType) else typ
+    if isinstance(inner, _C.ListType):
+        elem = inner.getElementType()
+        if isinstance(elem, _C.OptionalType):
+            elem = elem.getElementType()
+        if isinstance(elem, _C.ListType):
+            return (
+                "flatten nested tensor lists (e.g., Tensor[][]) into a flat "
+                "Tensor[] plus an int[] of lengths/splits"
+            )
+        return (
+            "replace lists of composite tensor containers with separate "
+            "Tensor[] arguments"
+        )
+    if isinstance(inner, _C.TupleType):
+        return (
+            "unpack tensor tuples (e.g., (Tensor, Tensor)) into separate "
+            "Tensor or Tensor[] arguments"
+        )
+    if isinstance(inner, _C.DictType):
+        return (
+            "pass tensor dicts (e.g., Dict(str, Tensor)) as separate key "
+            "(str[]) and value (Tensor[]) arguments"
+        )
+    if isinstance(inner, _C.UnionType):
+        return (
+            "split Union types containing Tensor into separate operator "
+            "overloads or optional Tensor? arguments"
+        )
+    supported = ", ".join(SUPPORTED_CUSTOM_OP_TENSOR_SCHEMA_TYPES)
+    return (
+        f"replace unsupported tensor containers with supported input types "
+        f"({supported})"
+    )
+
+
+# should be torch._C.JitType but that annotation is busted
+def is_supported_custom_op_schema_type(typ: Any) -> bool:
+    """Return whether a parsed input schema type is allowed without deprecation warning.
+
     ``DispatchKeyExtractor::isDispatchType`` / ``makeBitsetForDispatchArgs``
-    in ``aten/src/ATen/core/dispatch/DispatchKeyExtractor.h``:
-    ``Tensor``, ``Tensor?``, ``Tensor[]``, and ``Tensor?[]``.
+    in ``aten/src/ATen/core/dispatch/DispatchKeyExtractor.h`` only inspects
+    ``Tensor``, ``Tensor?``, ``Tensor[]``, and ``Tensor?[]``. ``Tensor[]?`` and
+    ``Tensor?[]?`` (covered by ``is_tensorlist_like_type``) are temporarily
+    exempted here because ``infer_schema`` still emits them for
+    ``Optional[Sequence[Tensor]]`` / ``Optional[Sequence[Optional[Tensor]]]``.
     Non-tensor types are treated as supported here.
     """
     if not _contains_tensor_type(typ):
         return True
-    tensor_type = _C.TensorType.get()
-    return (
-        typ == tensor_type
-        or typ == _C.OptionalType(tensor_type)
-        or typ == _C.ListType(tensor_type)
-        or typ == _C.ListType(_C.OptionalType(tensor_type))
-    )
+    return is_tensor_like_type(typ) or is_tensorlist_like_type(typ)
 
 
 def find_unsupported_custom_op_schema_types(
     schema: str | _C.FunctionSchema,
 ) -> list[tuple[str, str]]:
-    """Return ``(location, type_str)`` pairs for unsupported tensor-bearing input arguments."""
+    """Return ``(location, schema_type_str)`` pairs for unsupported tensor-bearing input arguments."""
     parsed = _C.parse_schema(schema) if isinstance(schema, str) else schema
     unsupported: list[tuple[str, str]] = []
     for arg in parsed.arguments:
         if not is_supported_custom_op_schema_type(arg.type):
-            unsupported.append((f"argument '{arg.name}'", str(arg.type)))
+            unsupported.append(
+                (f"argument '{arg.name}'", _format_schema_type(arg.type))
+            )
     return unsupported
 
 
@@ -255,17 +331,30 @@ def warn_unsupported_schema_types(
     stacklevel: int = 1,
 ) -> None:
     """Emit a ``FutureWarning`` if ``schema`` has unsupported tensor-bearing input arguments."""
-    unsupported = find_unsupported_custom_op_schema_types(schema)
+    parsed = _C.parse_schema(schema) if isinstance(schema, str) else schema
+    unsupported: list[tuple[str, str, Any]] = []
+    for arg in parsed.arguments:
+        if not is_supported_custom_op_schema_type(arg.type):
+            unsupported.append(
+                (f"argument '{arg.name}'", _format_schema_type(arg.type), arg.type)
+            )
     if not unsupported:
         return
-    details = ", ".join(f"{loc} ({typ})" for loc, typ in unsupported)
+    details = ", ".join(f"{loc} ({typ_str})" for loc, typ_str, _ in unsupported)
+    hints = list(
+        dict.fromkeys(
+            _migration_hint_for_unsupported_type(typ) for _, _, typ in unsupported
+        )
+    )
+    migration = "; ".join(hints)
     supported = ", ".join(SUPPORTED_CUSTOM_OP_TENSOR_SCHEMA_TYPES)
-    op_desc = qualname if qualname is not None else str(schema)
+    op_desc = qualname if qualname is not None else str(parsed)
     warnings.warn(
         f"Registering operator '{op_desc}' with unsupported tensor-bearing "
         f"input argument type(s): {details}. "
-        f"PyTorch's dispatcher only extracts dispatch keys from the following "
-        f"tensor-bearing input schema types: {supported}. "
+        f"PyTorch's dispatcher ignores dispatch keys of tensors inside these "
+        f"containers (DispatchKeyExtractor only inspects: {supported}). "
+        f"To migrate: {migration}. "
         f"Using unsupported tensor-bearing input types in custom operator schemas is "
         f"deprecated and will be removed in a future release.",
         FutureWarning,
