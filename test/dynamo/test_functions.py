@@ -335,6 +335,7 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
         with torch.compiler.set_stance(skip_guard_eval_unsafe=True):
             self.assertEqual([compiled(x, p) for p in cases], [fn(x, p) for p in cases])
 
+    @torch._dynamo.config.patch(specialize_int=True)
     def test_shared_mro_owner_base_replacement(self):
         class Base:
             scale = 1
@@ -358,6 +359,24 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
         Right.__bases__ = (Other,)
         self.assertEqual(compiled(x, left, right), x + 8)
         self.assertEqual(counter.frame_count, 2)
+
+    def test_builtin_mro_in_metaclass_subclasscheck(self):
+        class Meta(type):
+            def __subclasscheck__(cls, sub):
+                return int in sub.mro()
+
+            def __instancecheck__(cls, value):
+                return cls.__subclasscheck__(type(value))
+
+        class Integer(metaclass=Meta):
+            pass
+
+        def fn(x):
+            return x + isinstance(42, Integer), issubclass(float, Integer)
+
+        x = torch.ones(1)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(x), fn(x))
 
     @parametrize("delete", [False, True])
     def test_reparented_descriptor_write(self, delete):
@@ -9214,6 +9233,50 @@ class GraphModule(torch.nn.Module):
         self.assertEqual(compiled(x, receiver), fn(x, receiver))
         self.assertEqual(counter.frame_count, 1)
         self.assertEqual(counter.op_count, 2)
+
+    @parametrize("method", ["append", "__add__"])
+    def test_discarded_native_method_hash(self, method):
+        def fn(x, discard):
+            receiver = []
+            bound = getattr(receiver, method)
+            if discard:
+                hash(bound)
+                return x + 1
+            return x + 1, hash(bound)
+
+        x = torch.ones(1)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(x, True), fn(x, True))
+        with self.assertRaisesRegex(Unsupported, "stable Python identity"):
+            compiled(x, False)
+
+    def test_native_method_hash_sort_key_is_observed(self):
+        def fn(x):
+            methods = [[].append, [].append]
+            methods.sort(key=hash)
+            return x + len(methods)
+
+        x = torch.ones(1)
+        self.assertEqual(fn(x), x + 2)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        with self.assertRaisesRegex(Unsupported, "stable Python identity"):
+            compiled(x)
+
+    @torch._dynamo.config.patch(enable_trace_load_build_class=True)
+    def test_nonempty_inherited_object_format(self):
+        def fn(x):
+            class Value:
+                pass
+
+            try:
+                format(Value(), "s")
+            except TypeError as exc:
+                return x + 1, str(exc)
+            return x - 1, ""
+
+        x = torch.ones(1)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(x), fn(x))
 
     @parametrize("format_hash", [False, True])
     def test_method_hash_fallback_preserves_other_branch(self, format_hash):
