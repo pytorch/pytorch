@@ -2899,8 +2899,9 @@ def _build_multigraph_python_source(
     if mode == "installed":
         # load(allow_serve_time_compiles=True) flips this to True before exec.
         buf.writeline("_ALLOW_SERVE_TIME_COMPILES = False")
-        # What a serve-time compile is configured with: the capture's options, or
-        # None when they have no literal form (a custom pass), which load() refuses.
+        # What a serve-time compile is configured with: the capture's options and
+        # CUDA graph settings, or None when the options have no literal form (a
+        # custom pass), which load() refuses.
         options = dict(inductor_options or {})
         try:
             recordable = ast.literal_eval(repr(options)) == options
@@ -4113,6 +4114,8 @@ def capture(
     on its first calls. ``triton.cudagraph_trees`` is read when ``capture()``
     is called (``mode`` and ``options`` over ``torch._inductor.config``), holds
     for every captured call and is the one the loaded graphs are wrapped by.
+    ``triton.cudagraphs`` is read then too, and a value taken from
+    ``torch._inductor.config`` likewise holds for every captured call.
     :func:`load` lists the CUDA graph settings that stay the loading
     process's.
 
@@ -4312,13 +4315,12 @@ def load(
     (``cudagraph_policy``, which can decline to wrap a graph,
     ``triton.cudagraph_capture_sizes``, the rerecord limits,
     ``triton.cudagraph_or_error``, the warmup and sync knobs, ...) are the
-    loading process's, as for a :func:`torch.compile` cache hit. So is a
-    serve-time compile (``allow_serve_time_compiles``, below), which takes the
-    capture's ``mode`` or ``options`` and otherwise the loading process's
-    config. Loading does not apply :func:`torch.compile`'s CUPTI workaround
-    for CUDA graphs (a serve-time compile whose ``mode`` or ``options`` turn
-    them on does): when profiling repeatedly on CUDA older than 12.6, set
-    ``DISABLE_CUPTI_LAZY_REINIT=1`` and ``TEARDOWN_CUPTI=0`` yourself.
+    loading process's, as for a :func:`torch.compile` cache hit. Loading does
+    not apply :func:`torch.compile`'s CUPTI workaround for CUDA graphs
+    (``allow_serve_time_compiles``, below, does when the capture's
+    ``triton.cudagraphs`` was on): when profiling repeatedly on CUDA older
+    than 12.6, set ``DISABLE_CUPTI_LAZY_REINIT=1`` and ``TEARDOWN_CUPTI=0``
+    yourself.
 
     Frozen C++ kernels are keyed by their build command with the PyTorch install
     taken out, so they serve a host that installed the same PyTorch build
@@ -4335,9 +4337,19 @@ def load(
     refusal: a call no captured variant covers compiles with the artifact's
     backend and the capture's ``mode`` or ``options`` (recorded in the
     artifact's ``INDUCTOR_OPTIONS``), as ``torch.compile`` would, under the
-    process-wide stance like any other compile. An artifact whose options are
-    not all Python literals (such as a custom pass) refuses the flag. The
-    captured variants are still served first and do not count toward
+    process-wide stance like any other compile. ``INDUCTOR_OPTIONS`` also
+    holds ``triton.cudagraphs`` and ``triton.cudagraph_trees`` as the capture
+    resolved them when ``capture()`` was called (its options over
+    ``torch._inductor.config``), so a miss is lowered under the capture's two
+    settings, on or off, wherever it took them from and whatever the loading
+    process's own say. Dynamo traces the miss under the loading process's
+    config, though, and a ``graph_partition`` the capture's options did not
+    set is the loading process's too. So where a miss is lowered with CUDA
+    graphs and unpartitioned, turn ``triton.cudagraphs`` on in the loading
+    process as well, or a Python float argument becomes a CPU scalar input
+    that keeps the serve-time graph out of CUDA graphs. An artifact whose
+    options are not all Python literals (such as a custom pass) refuses the
+    flag. The captured variants are still served first and do not count toward
     ``torch._dynamo.config.recompile_limit``, so each frame gets
     that many serve-time compiles on top of them; a missed call past the limit
     runs eagerly instead of compiling.
