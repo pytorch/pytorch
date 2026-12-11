@@ -2324,6 +2324,16 @@ def sample_inputs_pca_lowrank(op_info, device, dtype, requires_grad=False, **kwa
         s1.kwargs['center'] = False
         s2.kwargs['center'] = True
         yield s1
+
+        # Centering random factors can leave a nearly rank-deficient matrix.
+        # Use orthogonal factors with distinct singular values for the centered sample.
+        a, (b,) = s2.input, s2.args
+        with torch.no_grad():
+            a = torch.linalg.qr(a - a.mean(dim=-2, keepdim=True)).Q.contiguous()
+            b = torch.linalg.qr(b).Q.contiguous()
+            a[..., 0].mul_(2)
+        s2.input = a.requires_grad_(requires_grad)
+        s2.args = (b.requires_grad_(requires_grad),)
         yield s2
 
 def np_sinc_with_fp16_as_fp32(x):
