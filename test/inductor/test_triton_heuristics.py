@@ -44,10 +44,12 @@ except ImportError:
     raise unittest.SkipTest("requires triton")  # noqa: B904
 
 from torch._inductor import config
+from torch._inductor.heuristics.triton_codegen import reduction_rules
 from torch._inductor.heuristics.triton_codegen.reduction import (
     ROCmReductionHeuristic,
     XPUReductionHeuristic,
 )
+from torch._inductor.runtime import triton_heuristics
 from torch._inductor.runtime.hints import (
     AttrsDescriptorWrapper,
     AutotuneHint,
@@ -85,8 +87,10 @@ from torch._inductor.runtime.triton_heuristics import (
     GridExpr,
     GridND,
     make_matmul_triton_config,
+    persistent_reduction,
     pointwise,
     PrecomputedGrid,
+    reduction,
     template,
     triton_config,
     triton_config_reduction,
@@ -1891,6 +1895,371 @@ class TestTritonHeuristics(TestCase):
 
             self.assertEqual(compiled(x), fn(x))
             self.assertEqual(len(benchmark_calls), 1)
+
+    @staticmethod
+    def _cuda_device(cc=100):
+        return DeviceProperties(
+            type="cuda",
+            index=0,
+            multi_processor_count=148,
+            cc=cc,
+            major=cc // 10,
+            regs_per_multiprocessor=65536,
+            max_threads_per_multi_processor=2048,
+            max_threads_per_block=1024,
+            warp_size=32,
+        )
+
+    @staticmethod
+    def _reduction_rule_meta(**inductor_meta):
+        signature = {
+            "in_ptr0": "*fp32",
+            "out_ptr0": "*fp32",
+            "xnumel": "i32",
+            "r0_numel": "i32",
+            "XBLOCK": "constexpr",
+            "R0_BLOCK": "constexpr",
+        }
+        return {"num_load": 1, "num_store": 1, **inductor_meta}, signature
+
+    def _group_configs(self, size_hints, persistent=False, **meta):
+        inductor_meta, signature = self._reduction_rule_meta(**meta)
+        fn = persistent_reduction if persistent else reduction
+        return fn(
+            dict(size_hints),
+            ReductionHint.OUTER,
+            triton_meta={"device": self._cuda_device(), "signature": signature},
+            inductor_meta=inductor_meta,
+            return_configs=True,
+        )
+
+    @staticmethod
+    def _keys(configs):
+        return [
+            (c.kwargs["XBLOCK"], c.kwargs.get("R0_BLOCK"), c.num_warps) for c in configs
+        ]
+
+    def test_reduction_rule_group_r0_and_starts(self):
+        self.assertEqual(reduction_rules.group_r0(4096, 100000), 4096)
+        self.assertEqual(reduction_rules.group_r0(1 << 20, 100000), 32)
+        self.assertEqual(reduction_rules.group_r0(4096, 100), 128)
+        self.assertEqual(
+            reduction_rules.group_starts(4096, 128, persistent=False),
+            [
+                reduction_rules.RankedConfig(16, 128, 4),
+                reduction_rules.RankedConfig(16, 128, 1),
+                reduction_rules.RankedConfig(16, 128, 16),
+            ],
+        )
+        # A 64-element tile cannot use more than 2 warps.
+        self.assertEqual(
+            [
+                c.num_warps
+                for c in reduction_rules.group_starts(4, 16, persistent=False)
+            ],
+            [1, 2],
+        )
+        self.assertFalse(reduction_rules.supported({"x": 4096}, {}, 100))
+        self.assertFalse(reduction_rules.supported({"x": 4096, "r0_": 0}, {}, 100))
+        # HIP grid limit: 2**28 / 64 * 16 * 64 == 2**32 > 2**31 - 1 is skipped.
+        hip = DeviceProperties(
+            type="hip",
+            index=0,
+            multi_processor_count=304,
+            cc="gfx942",
+            major=9,
+            regs_per_multiprocessor=65536,
+            max_threads_per_multi_processor=2048,
+            max_threads_per_block=1024,
+            warp_size=64,
+        )
+        meta, sig = self._reduction_rule_meta(reduction_rule_group=True)
+        cfgs = reduction(
+            {"x": 1 << 28, "r0_": 32},
+            ReductionHint.OUTER,
+            triton_meta={"device": hip, "signature": sig},
+            inductor_meta=meta,
+            return_configs=True,
+        )
+        self.assertNotIn((64, 32, 16), self._keys(cfgs))
+
+    def test_reduction_rule_group_adds_starts_only_when_enabled(self):
+        hints = {"x": 4096, "r0_": 128}
+        default = self._group_configs(hints)
+        with (
+            patch.object(triton_heuristics, "_RULE_GROUP_ONLY_BELOW", 0),
+            patch.object(triton_heuristics, "_RULE_GROUP_ONE_WARP_MAX_R", 0),
+        ):
+            grouped = self._group_configs(hints, reduction_rule_group=True)
+        self.assertTrue(
+            {(16, 128, 4), (16, 128, 1), (16, 128, 16)} <= set(self._keys(grouped))
+        )
+        self.assertEqual(
+            [triton_config_to_hashable(c) for c in grouped[: len(default)]],
+            [triton_config_to_hashable(c) for c in default],
+        )
+
+    def test_reduction_rule_group_one_warp_max_r(self):
+        hints = {"x": 4096, "r0_": 128}
+        with patch.object(triton_heuristics, "_RULE_GROUP_ONLY_BELOW", 0):
+            keys = self._keys(self._group_configs(hints, reduction_rule_group=True))
+            self.assertIn((16, 128, 16), keys)
+            self.assertNotIn((16, 128, 1), keys)
+            with patch.object(triton_heuristics, "_RULE_GROUP_ONE_WARP_MAX_R", 128):
+                keys = self._keys(self._group_configs(hints, reduction_rule_group=True))
+            self.assertIn((16, 128, 1), keys)
+
+    def test_reduction_rule_group_only_below(self):
+        hints = {"x": 4096, "r0_": 128}
+        for persistent in (False, True):
+            with patch.object(
+                triton_heuristics, "_RULE_GROUP_ONLY_BELOW", 4096 * 128 + 1
+            ):
+                only = self._group_configs(hints, persistent, reduction_rule_group=True)
+            base = reduction_rules.group_starts(4096, 128, persistent)[0]
+            self.assertEqual(
+                self._keys(only),
+                [(base.XBLOCK, only[0].kwargs.get("R0_BLOCK"), base.num_warps)],
+            )
+            with patch.object(triton_heuristics, "_RULE_GROUP_ONLY_BELOW", 4096 * 128):
+                raced = self._group_configs(
+                    hints, persistent, reduction_rule_group=True
+                )
+            self.assertGreater(len(raced), 1)
+
+    def test_pick_best_launcher_prefers_rule_group(self):
+        from torch._inductor.runtime.triton_compat import Config
+
+        inductor_meta, signature = self._reduction_rule_meta(reduction_rule_group=True)
+
+        class Launcher:
+            def __init__(self, r0, warps=4):
+                self.config = Config({"XBLOCK": 16, "R0_BLOCK": r0}, num_warps=warps)
+
+        outside, inside = Launcher(64), Launcher(128)
+        tuner = types.SimpleNamespace(
+            inductor_meta={**inductor_meta, "reduction_rule_group_r0": 128},
+            heuristic_type=HeuristicType.REDUCTION,
+        )
+        tuner._rule_group_r0 = lambda: CachingAutotuner._rule_group_r0(tuner)
+
+        def pick(t_outside, t_inside):
+            timings = {outside: t_outside, inside: t_inside}
+            return CachingAutotuner._pick_best_launcher(tuner, timings)
+
+        self.assertIs(pick(1.0, 1.05), inside)
+        self.assertIs(pick(1.0, 1.2), outside)
+        tuner.inductor_meta = inductor_meta
+        self.assertIs(pick(1.0, 1.05), outside)
+
+    def test_rule_group_r0_is_recorded_with_the_starts(self):
+        from torch._inductor.runtime.triton_heuristics import (
+            _add_reduction_group_starts,
+        )
+
+        hints = {"x": 4096, "r0_": 128}
+        inductor_meta, signature = self._reduction_rule_meta(reduction_rule_group=True)
+        triton_meta = {"device": self._cuda_device(), "signature": signature}
+        reduction(
+            dict(hints),
+            ReductionHint.OUTER,
+            triton_meta=triton_meta,
+            inductor_meta=inductor_meta,
+            return_configs=True,
+        )
+        self.assertEqual(inductor_meta["reduction_rule_group_r0"], 128)
+        tuner = types.SimpleNamespace(
+            inductor_meta=inductor_meta, heuristic_type=HeuristicType.REDUCTION
+        )
+        self.assertEqual(CachingAutotuner._rule_group_r0(tuner), 128)
+        # Kernels that get no starts have no group, so the first-call pick and
+        # IA's ref ignore it: native matmul, persistent reductions, and combo
+        # kernels with per-subkernel blocks (no size hints).
+        configs = self._group_configs(hints)
+        for meta, extra, persistent in (
+            ({}, {"native_matmul": True}, False),
+            ({}, {}, True),
+        ):
+            meta = {**inductor_meta, **meta}
+            del meta["reduction_rule_group_r0"]
+            _add_reduction_group_starts(
+                configs,
+                size_hints=hints,
+                inductor_meta=meta,
+                triton_meta={**triton_meta, **extra},
+                persistent=persistent,
+            )
+            self.assertNotIn("reduction_rule_group_r0", meta)
+        tuner.inductor_meta = {}
+        self.assertIsNone(CachingAutotuner._rule_group_r0(tuner))
+        tuner.inductor_meta = inductor_meta
+        tuner.heuristic_type = HeuristicType.PERSISTENT_REDUCTION
+        self.assertIsNone(CachingAutotuner._rule_group_r0(tuner))
+        self.assertFalse(reduction_rules.supported(None, signature, 100))
+
+    def test_rule_group_graph_iters(self):
+        tuner = types.SimpleNamespace(
+            inductor_meta={"reduction_rule_group_applied": True},
+            heuristic_type=HeuristicType.PERSISTENT_REDUCTION,
+            device_props=types.SimpleNamespace(type="cuda"),
+        )
+        self.assertEqual(CachingAutotuner._rule_group_graph_iters(tuner), 16)
+        tuner.heuristic_type = HeuristicType.POINTWISE
+        self.assertEqual(CachingAutotuner._rule_group_graph_iters(tuner), 0)
+        tuner.heuristic_type = HeuristicType.REDUCTION
+        self.assertEqual(CachingAutotuner._rule_group_graph_iters(tuner), 16)
+        tuner.inductor_meta = {
+            "reduction_rule_group_applied": True,
+            "coordinate_descent_tuning": True,
+        }
+        self.assertEqual(CachingAutotuner._rule_group_graph_iters(tuner), 0)
+        tuner.inductor_meta = {"reduction_rule_group": True}
+        self.assertEqual(CachingAutotuner._rule_group_graph_iters(tuner), 0)
+
+    def test_graph_capture_failure_times_kernel_eagerly(self):
+        calls = []
+
+        class Benchmarker:
+            def benchmark(self, fn, device, **kwargs):
+                calls.append("eager")
+                return 0.05
+
+            def benchmark_gpu_with_cuda_graph(self, fn, cudagraph_unroll, **kwargs):
+                calls.append("graph")
+                raise RuntimeError("capture failed")
+
+        tuner = types.SimpleNamespace(
+            custom_kernel=False,
+            inductor_meta={"reduction_rule_group_applied": True},
+            benchmark_failure_reasons={},
+            get_device_interface=lambda: None,
+            copy_args_to_cpu_if_needed=dict,
+            device_props=types.SimpleNamespace(type="cuda"),
+            _rule_group_graph_iters=lambda: 16,
+            _graph_failed=False,
+            _graph_timing=None,
+            lock=contextlib.nullcontext(),
+            fn=types.SimpleNamespace(__name__="k"),
+        )
+        launcher = types.SimpleNamespace(n_spills=0)
+        with (
+            patch.object(triton_heuristics, "benchmarker", Benchmarker()),
+            patch.object(triton_heuristics, "_RULE_GROUP_GRAPH_MAX_US", 0),
+            self.assertLogs(triton_heuristics.log, "WARNING"),
+        ):
+            self.assertEqual(CachingAutotuner.bench(tuner, launcher), 0.05)
+            self.assertEqual(CachingAutotuner.bench(tuner, launcher), 0.05)
+        self.assertEqual(calls, ["graph", "eager", "eager"])
+
+    def test_cpu_copies_forces_eager_for_whole_race(self):
+        modes = []
+
+        class Benchmarker:
+            def benchmark(self, fn, device, **kwargs):
+                modes.append("eager")
+                return 0.005
+
+            def benchmark_gpu_with_cuda_graph(self, fn, cudagraph_unroll, **kwargs):
+                modes.append("graph")
+                return 0.001
+
+        copy_calls = [0]
+
+        def copy_args(*args, **kwargs):
+            copy_calls[0] += 1
+            return {0: None} if copy_calls[0] == 1 else {}
+
+        tuner = types.SimpleNamespace(
+            custom_kernel=False,
+            inductor_meta={"reduction_rule_group_applied": True},
+            benchmark_failure_reasons={},
+            get_device_interface=lambda: None,
+            copy_args_to_cpu_if_needed=copy_args,
+            restore_args_from_cpu=lambda copies, *a, **kw: None,
+            device_props=types.SimpleNamespace(type="cuda"),
+            _rule_group_graph_iters=lambda: 16,
+            _graph_failed=False,
+            _graph_timing=None,
+            lock=contextlib.nullcontext(),
+            fn=types.SimpleNamespace(__name__="k"),
+        )
+        launcher = types.SimpleNamespace(n_spills=0)
+        with (
+            patch.object(triton_heuristics, "benchmarker", Benchmarker()),
+            patch.object(triton_heuristics, "_RULE_GROUP_GRAPH_MAX_US", 0),
+        ):
+            CachingAutotuner.bench(tuner, launcher)
+            self.assertTrue(tuner._graph_failed)
+            CachingAutotuner.bench(tuner, launcher)
+        self.assertEqual(modes, ["eager", "eager"])
+
+    def test_graph_capture_failure_reruns_race_eagerly(self):
+        class Launcher:
+            def __init__(self, config):
+                self.config = config
+
+        graph = {"a": 1.0, "b": 2.0, "c": 3.0}
+        eager = {"a": 9.0, "b": 8.0, "c": 7.0}
+
+        def race(fail, **kwargs):
+            launchers = [Launcher(name) for name in graph]
+            closed, benched = [], []
+
+            def bench(launcher):
+                name = launcher.config
+                benched.append(name)
+                if name == fail:
+                    tuner._graph_failed = True
+                if tuner._graph_failed:
+                    return eager[name]
+                return graph[name]
+
+            tuner = types.SimpleNamespace(
+                inductor_meta={"kernel_name": "k"},
+                compile_id=None,
+                is_backward=False,
+                launchers=launchers,
+                _rule_group_r0=lambda: None,
+                _rule_group_graph_iters=lambda: 16,
+                _graph_failed=False,
+                _graph_timing=None,
+                bench=bench,
+                _close_static_launcher=lambda launcher: closed.append(launcher.config),
+                coordesc_tuner=types.SimpleNamespace(
+                    cache_benchmark_result=lambda config, timing: None
+                ),
+                reset_to_zero_args=lambda: None,
+                benchmark_failure_reasons={},
+                fn=types.SimpleNamespace(__name__="k"),
+            )
+            tuner._benchmark_all_configs = functools.partial(
+                CachingAutotuner._benchmark_all_configs, tuner
+            )
+            timings = CachingAutotuner.benchmark_all_configs(tuner, **kwargs)
+            return {k.config: v for k, v in timings.items()}, closed, benched
+
+        # Losers stay loaded while graph timing may still fail.
+        self.assertEqual(race(None), (graph, [], ["a", "b", "c"]))
+        # A capture failure at "b" reruns the race eagerly, closing losers.
+        self.assertEqual(race("b"), (eager, ["a", "b"], ["a", "b", "c", "a", "b", "c"]))
+        # Incremental autotuning keeps every launcher.
+        self.assertEqual(race("b", keep_launchers=True)[1], [])
+
+    def test_reduction_rule_group_keeps_batch_invariant_candidates(self):
+        # Codegen sets deterministic along with batch_invariant.
+        invariant = {"batch_invariant": True, "deterministic": True}
+        rule = {"reduction_rule_group": True}
+        for persistent, r in ((True, 64), (True, 1024), (False, 8192)):
+            picks = set()
+            for x in (1, 2, 16, 256, 4096):
+                hints = {"x": x, "r0_": r}
+                meta = {**invariant, **rule}
+                grouped = self._group_configs(hints, persistent, **meta)
+                default = self._group_configs(hints, persistent, **invariant)
+                self.assertEqual(self._keys(grouped), self._keys(default))
+                picks.add(tuple(self._keys(grouped)))
+            if persistent:
+                self.assertEqual(len(picks), 1)
 
 
 _PLUGIN_FACTORY_PATH = (
