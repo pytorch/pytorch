@@ -19414,6 +19414,346 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         )
         self.common(fn_to_contiguous, (x_cl,), exact_stride=True, check_lowp=False)
 
+    @skip_if_cpu
+    @skip_if_not_triton
+    def test_view_dtype_differing_bitwidth_fused_pointwise(self):
+        if sys.byteorder != "little":
+            self.skipTest("lane order is little-endian")
+
+        from torch._inductor.utils import (
+            device_supports_fp64,
+            is_triton_fp8_dtype_supported,
+        )
+
+        device = torch.device(self.device)
+        bf16_a = torch.randn(16, 64, device=self.device, dtype=torch.bfloat16)
+        bf16_a[0, 0] = -0.0
+        bf16_a[0, 1] = float("nan")
+        bf16_a[0, 2] = float("-inf")
+        bf16_a[0, 3] = float("inf")
+        # Signaling, negative and custom-payload NaNs: bit moves must keep them.
+        bf16_nans = torch.tensor([0x7F81, 0xFFC1, 0x7FFF, 0x7FC1], dtype=torch.int32)
+        bf16_a.view(torch.int16)[0, 4:8] = bf16_nans.to(torch.int16)
+
+        fp16_a = torch.randn(16, 64, device=self.device, dtype=torch.float16)
+        fp16_nans = torch.tensor([0x7C01, 0xFC01, 0x7FFF, 0x7E01], dtype=torch.int32)
+        fp16_a.view(torch.int16)[0, 4:8] = fp16_nans.to(torch.int16)
+
+        # int32 words that hold bf16_a's NaN payloads.
+        i32_nans = bf16_a[:, 2:34].contiguous().view(torch.int32)
+        bf16_b = torch.randn(16, 64, device=self.device, dtype=torch.bfloat16)
+        bf16_b[0, 0] = -0.0
+        i32_vals = torch.randint(
+            -(2**31), 2**31 - 1, (16, 32), device=self.device, dtype=torch.int32
+        )
+        i64_vals = torch.randint(
+            -(2**62), 2**62 - 1, (16, 16), device=self.device, dtype=torch.int64
+        )
+        u8_vals = torch.randint(0, 256, (16, 64), device=self.device, dtype=torch.uint8)
+        u16_vals = torch.randint(
+            0, 65535, (16, 64), device=self.device, dtype=torch.uint16
+        )
+        u32_vals = torch.randint(
+            0, 2**31, (16, 32), device=self.device, dtype=torch.uint32
+        )
+        u64_vals = torch.randint(
+            0, 2**31, (16, 16), device=self.device, dtype=torch.uint64
+        )
+        f32_vals = torch.randn(16, 32, device=self.device, dtype=torch.float32)
+
+        def check_triton_fusion(codes, expect_fused):
+            if config.cpp_wrapper:
+                return
+            call_idx = codes[0].find("def call(")
+            self.assertNotEqual(call_idx, -1)
+            call_body = codes[0][call_idx:]
+            if expect_fused:
+                self.assertNotIn("aten.view.dtype", call_body)
+                self.assertEqual(codes[0].count("@triton.jit"), 1)
+            else:
+                self.assertIn("aten.view.dtype", call_body)
+
+        cases = [
+            (
+                "bf16_to_i32",
+                lambda x, y: (x + y).view(torch.int32) ^ 0x12345678,
+                (bf16_a, bf16_b),
+            ),
+            (
+                "u8_to_i32",
+                lambda x: (x ^ 0x55).view(torch.int32) ^ 0x12345678,
+                (u8_vals,),
+            ),
+            (
+                "u8_to_i64",
+                lambda x: (x ^ 0x55).view(torch.int64) ^ 0x12345678,
+                (u8_vals,),
+            ),
+            ("f32_to_i64", lambda x: (x * 2.0).view(torch.int64) ^ 0x1234, (f32_vals,)),
+            (
+                "i32_to_bf16",
+                lambda words, bias: (words + 1).view(torch.bfloat16) + bias,
+                (i32_vals, bf16_a),
+            ),
+            (
+                "i32_to_u8",
+                lambda words: (words + 1).view(torch.uint8) ^ 0x55,
+                (i32_vals,),
+            ),
+            (
+                "i64_to_u8",
+                lambda words: (words + 1).view(torch.uint8) ^ 0x55,
+                (i64_vals,),
+            ),
+            (
+                "roundtrip",
+                lambda x, y: ((x + y).view(torch.int32) ^ 0x00010001).view(
+                    torch.bfloat16
+                )
+                + x,
+                (bf16_a, bf16_b),
+            ),
+            # 5-input unpack verifies graph_reuse=False keeps 1-kernel fusion.
+            (
+                "unpack_5reads",
+                lambda w1, w2, w3, w4, w5: (w1 + w2 + w3 + w4 + w5).view(torch.uint8)
+                ^ 3,
+                (i32_vals, i32_vals + 1, i32_vals + 2, i32_vals + 3, i32_vals + 4),
+            ),
+            # Non-contiguous slice input fuses copy + pack + xor into 1 kernel.
+            (
+                "noncontig_slice",
+                lambda x: x[:, 2:].view(torch.int32) ^ 1,
+                (bf16_a,),
+            ),
+            (
+                "fp16_noncontig_slice",
+                lambda x: x[:, 2:].view(torch.int32) ^ 1,
+                (fp16_a,),
+            ),
+            (
+                "i32_to_bf16_to_i16",
+                lambda words: (words ^ 1).view(torch.bfloat16).view(torch.int16) ^ 1,
+                (i32_nans,),
+            ),
+            # Unsigned int16/32/64 pack and unpack.
+            ("u16_slice_to_i32", lambda x: x[:, 2:].view(torch.int32) ^ 1, (u16_vals,)),
+            (
+                "i32_to_u16_to_i16",
+                lambda words: (words ^ 1).view(torch.uint16).view(torch.int16) ^ 1,
+                (i32_vals,),
+            ),
+            ("u32_slice_to_i64", lambda x: x[:, 2:].view(torch.int64) ^ 1, (u32_vals,)),
+            ("u64_slice_to_i32", lambda x: x[:, 2:].view(torch.int32) ^ 1, (u64_vals,)),
+            # e8m0 MX scales and fp4 packed bytes.
+            (
+                "e8m0_slice_to_i32",
+                lambda x: x[:, 4:].view(torch.int32) ^ 1,
+                (u8_vals.view(torch.float8_e8m0fnu),),
+            ),
+            (
+                "i32_to_e8m0_to_u8",
+                lambda words: (words ^ 1).view(torch.float8_e8m0fnu).view(torch.uint8)
+                ^ 1,
+                (i32_vals,),
+            ),
+            (
+                "fp4_slice_to_i32",
+                lambda x: x[:, 4:].view(torch.int32) ^ 1,
+                (u8_vals.view(torch.float4_e2m1fn_x2),),
+            ),
+            (
+                "i32_to_fp4_to_u8",
+                lambda words: (words ^ 1).view(torch.float4_e2m1fn_x2).view(torch.uint8)
+                ^ 1,
+                (i32_vals,),
+            ),
+        ]
+        if device_supports_fp64(device):
+            f64_vals = torch.randn(16, 16, device=self.device, dtype=torch.float64)
+            cases.extend(
+                [
+                    (
+                        "f32_to_f64",
+                        lambda x: (x * 2.0).view(torch.float64) + 1.0,
+                        (f32_vals,),
+                    ),
+                    (
+                        "f64_to_f32",
+                        lambda x: (x * 2.0).view(torch.float32) + 1.0,
+                        (f64_vals,),
+                    ),
+                ]
+            )
+        for fp8_dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+            if is_triton_fp8_dtype_supported(fp8_dtype, device):
+                fp8_vals = torch.randn(
+                    16, 64, device=self.device, dtype=torch.float32
+                ).to(fp8_dtype)
+                cases.extend(
+                    [
+                        (
+                            f"{fp8_dtype}_pack_i32",
+                            lambda x, dt=fp8_dtype: (x.float() * 2)
+                            .to(dt)
+                            .view(torch.int32)
+                            ^ 1,
+                            (fp8_vals,),
+                        ),
+                        (
+                            f"i32_unpack_{fp8_dtype}",
+                            lambda words, dt=fp8_dtype: (words ^ 1).view(dt).float()
+                            + 1.0,
+                            (i32_vals,),
+                        ),
+                    ]
+                )
+
+        for name, fn, args in cases:
+            torch._dynamo.reset()
+            expected = fn(*args)
+            actual, codes = run_and_get_code(torch.compile(fn), *args)
+            self.assertEqual(actual.dtype, expected.dtype, msg=name)
+            self.assertEqual(actual.shape, expected.shape, msg=name)
+            self.assertEqual(
+                actual.contiguous().view(torch.uint8),
+                expected.contiguous().view(torch.uint8),
+                msg=f"bitwise mismatch for {name}",
+            )
+            check_triton_fusion(codes, expect_fused=True)
+
+        # Dynamic shapes: verify fusion AND execution on a second shape.
+        for fn, args1, args2 in [
+            (
+                lambda x, y: (x + y).view(torch.int32) ^ 0x1234,
+                (bf16_a, bf16_b),
+                (bf16_a[:8, :32].contiguous(), bf16_b[:8, :32].contiguous()),
+            ),
+            (
+                lambda words, bias: (words + 1).view(torch.bfloat16) + bias,
+                (i32_vals, bf16_a),
+                (i32_vals[:8, :16].contiguous(), bf16_a[:8, :32].contiguous()),
+            ),
+        ]:
+            torch._dynamo.reset()
+            compiled = torch.compile(fn, dynamic=True)
+            out1, codes1 = run_and_get_code(compiled, *args1)
+            self.assertEqual(
+                out1.contiguous().view(torch.uint8),
+                fn(*args1).contiguous().view(torch.uint8),
+            )
+            check_triton_fusion(codes1, expect_fused=True)
+            out2 = compiled(*args2)
+            self.assertEqual(
+                out2.contiguous().view(torch.uint8),
+                fn(*args2).contiguous().view(torch.uint8),
+            )
+
+        # Controls that must keep the zero-cost aten.view.dtype metadata view:
+        # already-realized input, terminal output view, heavy transcendental unpack,
+        # 2-read 8-bit pack, multi-user unrealized pack producer, and bool.
+        def multi_user_pack(x, y):
+            summed = x + y
+            return summed.view(torch.int32) ^ 1, summed * 2
+
+        def multi_user_pack_behind_view(x, y):
+            summed = x + y
+            return summed.reshape(-1).view(torch.int32) ^ 1, summed * 2
+
+        controls = [
+            ("realized_input", lambda x: x.view(torch.int32) ^ 0x12345678, (bf16_a,)),
+            (
+                "terminal_output",
+                lambda words: (words + 1).view(torch.uint8),
+                (i32_vals,),
+            ),
+            (
+                "heavy_unpack",
+                lambda x, y: (x.sin() * y.cos()).view(torch.uint8) ^ 1,
+                (f32_vals, f32_vals + 0.5),
+            ),
+            (
+                "heavy_unpack_behind_reshape",
+                lambda x, y: (x.sin() * y.cos()).reshape(-1).view(torch.uint8) ^ 1,
+                (f32_vals, f32_vals + 0.5),
+            ),
+            (
+                "unpack_u8_noncontig_slice",
+                lambda words: words[:, 4:].view(torch.uint8) ^ 0x55,
+                (i32_vals,),
+            ),
+            (
+                "pack_u8_2reads",
+                lambda x, y: (x ^ y).view(torch.int32) ^ 1,
+                (u8_vals, u8_vals ^ 0xAA),
+            ),
+            (
+                "bool_excluded",
+                lambda words: (words ^ 1).view(torch.bool) ^ True,
+                (i32_vals,),
+            ),
+        ]
+        for name, fn, args in controls:
+            torch._dynamo.reset()
+            expected = fn(*args)
+            actual, codes = run_and_get_code(torch.compile(fn), *args)
+            self.assertEqual(
+                actual.contiguous().view(torch.uint8),
+                expected.contiguous().view(torch.uint8),
+                msg=name,
+            )
+            check_triton_fusion(codes, expect_fused=False)
+
+        for name, fn in (
+            ("multi_user_pack", multi_user_pack),
+            ("multi_user_pack_behind_view", multi_user_pack_behind_view),
+        ):
+            torch._dynamo.reset()
+            (actual_packed, actual_other), codes = run_and_get_code(
+                torch.compile(fn), bf16_a, bf16_b
+            )
+            expected_packed, expected_other = fn(bf16_a, bf16_b)
+            self.assertEqual(
+                actual_packed.contiguous().view(torch.uint8),
+                expected_packed.contiguous().view(torch.uint8),
+                msg=name,
+            )
+            self.assertEqual(
+                actual_other.contiguous().view(torch.uint8),
+                expected_other.contiguous().view(torch.uint8),
+                msg=name,
+            )
+            check_triton_fusion(codes, expect_fused=False)
+
+        # Returned sibling views stay on the metadata view path.
+        def sibling_alias(x, y):
+            summed = x + y
+            return summed.view(torch.int32), summed.view(torch.int16)
+
+        torch._dynamo.reset()
+        (out_i32, out_i16), codes_alias = run_and_get_code(
+            torch.compile(sibling_alias), bf16_a, bf16_b
+        )
+        ref_i32, ref_i16 = sibling_alias(bf16_a, bf16_b)
+        self.assertEqual(out_i32.view(torch.uint8), ref_i32.view(torch.uint8))
+        self.assertEqual(out_i16.view(torch.uint8), ref_i16.view(torch.uint8))
+        check_triton_fusion(codes_alias, expect_fused=False)
+
+        # In-place mutation through view must remain visible to producer consumers.
+        def mutated_view(x, y):
+            summed = x + y
+            viewed = summed.view(torch.int32)
+            viewed.zero_()
+            return summed + 1
+
+        torch._dynamo.reset()
+        expected_mut = mutated_view(bf16_a, bf16_b)
+        actual_mut = torch.compile(mutated_view)(bf16_a, bf16_b)
+        self.assertEqual(
+            actual_mut.contiguous().view(torch.uint8),
+            expected_mut.contiguous().view(torch.uint8),
+        )
+
     @torch._dynamo.config.patch(capture_scalar_outputs=True)
     def test_split_with_sizes_with_unbacked_symints(self):
         @torch.compile()
