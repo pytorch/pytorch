@@ -7750,6 +7750,7 @@ def meta_quantize_tensor(
         swizzle_type == SwizzleType.SWIZZLE_32_4_4.value,
         False,
         quant_block_size=quant_block_size,
+        qdata_dtype=qdata_dtype,
     )
 
 
@@ -7788,6 +7789,7 @@ def meta_quantize_tensor_dual(
         True,
         True,
         quant_block_size=quant_block_size,
+        qdata_dtype=qdata_dtype,
     )
 
 
