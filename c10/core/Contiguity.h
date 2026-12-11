@@ -52,15 +52,22 @@ inline static bool _is_contiguous_or_false(
   // there. And we want to ensure we return true in both cases.
   c10::SymInt expected_stride = 1;
   c10::SymInt expected_stride_max = 1;
+  const auto is_nested = [](const c10::SymInt& s) {
+    return s.is_heap_allocated() && s.toSymNodeImplUnowned()->is_nested_int();
+  };
+  const bool has_nested_int =
+      std::any_of(sizes.begin(), sizes.end(), is_nested);
   // NB: make sure we do signed arithmetic
   for (int64_t d = int64_t(sizes.size()) - 1; d >= 0; d--) {
     const auto& size_d = sizes[d];
     // A dim of size 1 is contiguous for any stride, so when the stride already
-    // statically matches, the size question decides nothing and must not add a
-    // guard. Ask it only when the stride does not match.
-    const bool stride_matches =
-        TORCH_STATICALLY_KNOWN_TRUE(sym_eq(strides[d], expected_stride)) ||
-        TORCH_STATICALLY_KNOWN_TRUE(sym_eq(strides[d], expected_stride_max));
+    // statically matches, its size does not change the result and we do not
+    // guard on size_d == 1 here. Not done when any size is a nested int: a
+    // nested int can only be multiplied by a concrete size, so a symbolic
+    // singleton must be skipped by the size check instead.
+    const bool stride_matches = !has_nested_int &&
+        (TORCH_STATICALLY_KNOWN_TRUE(sym_eq(strides[d], expected_stride)) ||
+         TORCH_STATICALLY_KNOWN_TRUE(sym_eq(strides[d], expected_stride_max)));
     if (!stride_matches) {
       if (TORCH_GUARD_OR_FALSE(sym_eq(size_d, 1))) {
         continue;

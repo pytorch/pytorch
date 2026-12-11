@@ -4446,6 +4446,25 @@ class TestGuardsExpressions(TestCase):
         moved = check(16, lambda c: ((3, c, 8), (8, 8, 1)))
         self.assertExpectedInline(str(moved), """(True, ['Eq(8, 8*((s97//16)))'])""")
 
+    def test_is_contiguous_or_false_nested_int_symbolic_singleton(self):
+        shape_env = ShapeEnv()
+        chunks = create_symint(shape_env, 16) // 16
+        ragged = torch._C._get_nested_int(1, 1)
+        ragged_stride = torch._C._get_nested_int(1, 8)
+
+        self.assertTrue(
+            torch._C._is_contiguous_or_false(
+                (3, chunks, ragged, 8),
+                (ragged_stride, ragged_stride, 8, 1),
+            )
+        )
+        self.assertTrue(
+            torch._C._is_contiguous_or_false(
+                (3, ragged, chunks, 8),
+                (ragged_stride, 8, 8, 1),
+            )
+        )
+
     def test_remove_symbols_without_guarding(self):
         from torch._functorch.partitioners import _remove_symbols_without_guarding
 
