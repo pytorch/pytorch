@@ -384,7 +384,7 @@ def _assert_bitwise_eq(a: torch.Tensor, b: torch.Tensor) -> None:
     torch.testing.assert_close(a.view(torch.uint8), b.view(torch.uint8), rtol=0, atol=0)
 
 
-class TestMXFPReferenceDevice(TestCase):
+class TestMXFPReferenceNumericsDevice(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
     def test_f32_to_e8m0_rceil(self, device):
@@ -446,7 +446,7 @@ class TestMXFPReferenceDevice(TestCase):
         )
 
 
-class TestMXFPReferenceNumerics(TestCase):
+class TestMXFPReferenceNumericsCudaOnly(TestCase):
     hw_classification = HardwareClassification.CUDA
 
     @parametrize("qdata_dtype", (torch.float8_e4m3fn, torch.float4_e2m1fn_x2))
@@ -1868,9 +1868,11 @@ class TestQuantizeTensorMeta(TestCase):
 
 
 instantiate_device_type_tests(
-    TestMXFPReferenceDevice, globals(), except_for="cpu", allow_xpu=True
+    TestMXFPReferenceNumericsDevice, globals(), except_for="cpu", allow_xpu=True
 )
-instantiate_device_type_tests(TestMXFPReferenceNumerics, globals(), only_for="cuda")
+instantiate_device_type_tests(
+    TestMXFPReferenceNumericsCudaOnly, globals(), only_for="cuda"
+)
 
 if __name__ == "__main__":
     run_tests()
