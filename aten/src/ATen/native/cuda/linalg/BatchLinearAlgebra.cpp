@@ -728,8 +728,11 @@ static void lu_factor(const Tensor& input, const Tensor& pivots, const Tensor& i
 
   const auto lu_factor_cusolver = [batch_size, m, n](const Tensor& input, const Tensor& pivots, const Tensor& infos, bool compute_pivots) {
 #ifdef USE_ROCM
-    // FIXME: this heuristic is likely incorrect for ROCM.
-    if (m != n || (batch_size == 1 || m >= 512)) {
+    // A square batch of 2 at 512 and above is slower on batched hipBLAS than
+    // on the per-matrix hipSOLVER loop (MI350). Leave that case on the loop.
+    // A square batch of 3 or more uses batched hipBLAS. Smaller batches of 2
+    // already did, and stay there.
+    if (m != n || batch_size == 1 || (batch_size == 2 && m >= 512)) {
       lu_factor_looped_cusolver(input, pivots, infos, compute_pivots);
     } else {
       lu_factor_batched_cublas(input, pivots, infos, compute_pivots);
