@@ -309,17 +309,30 @@ def query_key_value_clones(query: torch.Tensor, key: torch.Tensor, value: torch.
 def _is_rocm_ck_fa():
     return TEST_WITH_ROCM and torch.backends.cuda.preferred_rocm_fa_library() == torch._C._ROCmFABackend.Ck
 
-def _get_ck_mem_eff_drop_mask(batch_size, n_heads, q_len, kv_len, p, seed, offset, device):
-    # CK mem-efficient attention runs the CK flash forward, so the flash debug mask (CK's random
-    # bytes) generated from the same seed/offset is the dropout mask mem-efficient attention applied.
-    q = torch.zeros(batch_size, n_heads, q_len, 64, device=device, dtype=torch.float16)
-    k = torch.zeros(batch_size, n_heads, kv_len, 64, device=device, dtype=torch.float16)
-    gen = torch.cuda.default_generators[q.device.index]
-    with torch.random.fork_rng(devices=[q.device]):
-        gen.manual_seed(seed)
-        gen.set_offset(offset)
-        dbug_mask = torch.ops.aten._scaled_dot_product_flash_attention(q, k, k, p, return_debug_mask=True)[-1]
-    return (dbug_mask <= int((1.0 - p) * 255.0)).to(torch.float32)
+def _ck_dropout_keep_mask(randval, p):
+    # CK reports the random byte it drew for each element and keeps the element when that byte is
+    # <= int((1 - p) * 255).
+    return randval <= int((1.0 - p) * 255.0)
+
+def _get_mem_eff_drop_mask(batch_size, n_heads, q_len, kv_len, p, seed, offset, device, head_dim, dtype):
+    if _is_rocm_ck_fa():
+        # CK mem-efficient attention runs the CK flash forward, so the flash debug mask (CK's random
+        # bytes) generated from the same seed/offset and shapes is the dropout mask mem-efficient
+        # attention applied. CK has no fp32 kernels, so fp32 callers get the fp16 mask.
+        mask_dtype = torch.float16 if dtype == torch.float32 else dtype
+        q = torch.zeros(batch_size, n_heads, q_len, head_dim, device=device, dtype=mask_dtype)
+        k = torch.zeros(batch_size, n_heads, kv_len, head_dim, device=device, dtype=mask_dtype)
+        gen = torch.cuda.default_generators[q.device.index]
+        with torch.random.fork_rng(devices=[q.device]):
+            gen.manual_seed(seed)
+            gen.set_offset(offset)
+            dbug_mask = torch.ops.aten._scaled_dot_product_flash_attention(q, k, k, p, return_debug_mask=True)[-1]
+        return _ck_dropout_keep_mask(dbug_mask, p).to(torch.float32)
+    mask = torch.empty((batch_size, n_heads, q_len, kv_len), device=device, dtype=torch.float32)
+    rand_uniform = torch._fill_mem_eff_dropout_mask_(mask, p, seed, offset)
+    # On ROCM _fill_mem_eff_dropout_mask fills 0.5 if (prng > p) otherwise -0.5 to the tensor
+    tester_p = p if not TEST_WITH_ROCM else 0.0
+    return (rand_uniform > tester_p).to(torch.float32)
 
 def get_platform_specific_sdpa():
     ret = []
@@ -6077,15 +6090,6 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
     def test_mem_efficient_attention_vs_math_ref_grads(self, device, batch_size: int, seq_len_q: int, seq_len_k: int,
                                                        head_dim: int, is_causal: bool, dropout_p: float, dtype: torch.dtype,
                                                        scale: str):
-        def _get_mem_eff_drop_mask(batch_size, n_heads, q_len, kv_len, p, seed, offset, device=device):
-            if _is_rocm_ck_fa():
-                return _get_ck_mem_eff_drop_mask(batch_size, n_heads, q_len, kv_len, p, seed, offset, device)
-            mask = torch.empty((batch_size, n_heads, q_len, kv_len), device=device, dtype=torch.float32)
-            rand_uniform = torch._fill_mem_eff_dropout_mask_(mask, p, seed, offset)
-            # On ROCM _fill_mem_eff_dropout_mask fills 0.5 if (prng > p) otherwise -0.5 to the tensor
-            tester_p = p if not TEST_WITH_ROCM else 0.0
-            mask = (rand_uniform > tester_p).to(torch.float32)
-            return mask
         if max(seq_len_q, seq_len_k) >= 2048 and torch.accelerator.get_memory_info()[1] < 40 * 2**30:
             self.skipTest("Reference implementation OOM")
         if dropout_p > 0.0 and seq_len_q > 1024:
@@ -6124,7 +6128,8 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
         else:
             # Create the dropout_mask
             torch.manual_seed(seed)
-            dropout_mask = _get_mem_eff_drop_mask(batch_size, n_heads, seq_len_q, seq_len_k, dropout_p, seed, 0, device=device)
+            dropout_mask = _get_mem_eff_drop_mask(batch_size, n_heads, seq_len_q, seq_len_k, dropout_p, seed, 0, device,
+                                                  head_dim, dtype)
             # High Precision Math Reference
             with tf32_off():
                 out_ref = torch.ops.aten._scaled_dot_product_attention_math(
@@ -6204,15 +6209,6 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
                                                                  dropout_p: float, dtype: torch.dtype,
                                                                  scale: str):
 
-        def _get_mem_eff_drop_mask(batch_size, n_heads, q_len, kv_len, p, seed, offset, device=device):
-            if _is_rocm_ck_fa():
-                return _get_ck_mem_eff_drop_mask(batch_size, n_heads, q_len, kv_len, p, seed, offset, device)
-            mask = torch.empty((batch_size, n_heads, q_len, kv_len), device=device, dtype=torch.float32)
-            rand_uniform = torch._fill_mem_eff_dropout_mask_(mask, p, seed, offset)
-            # On ROCM _fill_mem_eff_dropout_mask fills 0.5 if (prng > p) otherwise -0.5 to the tensor
-            tester_p = p if not TEST_WITH_ROCM else 0.0
-            mask = (rand_uniform > tester_p).to(torch.float32)
-            return mask
         if max(seq_len_q, seq_len_k) >= 2048 and torch.accelerator.get_memory_info()[1] < 40 * 2**30:
             self.skipTest("Reference implementation OOM")
         if dropout_p > 0.0 and seq_len_q > 1024:
@@ -6255,8 +6251,8 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
         else:
             # Create the dropout_mask
             torch.manual_seed(seed)
-            dropout_mask = _get_mem_eff_drop_mask(batch_size, n_heads, seq_len_q,
-                                                  seq_len_k, dropout_p, seed, 0, device=device)
+            dropout_mask = _get_mem_eff_drop_mask(batch_size, n_heads, seq_len_q, seq_len_k, dropout_p, seed, 0, device,
+                                                  head_dim, dtype)
             # High Precision Math Reference
             with tf32_off():
                 out_ref = torch.ops.aten._scaled_dot_product_attention_math(
@@ -6628,9 +6624,7 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
                 )[:, :, :sq, :sk]
                 # CK cannot be handed a dropout mask, so recover the one it used
                 # from the randval it reported -- same threshold as the sweep above.
-                dropout_mask = (
-                    softmax_mask <= int((1.0 - dropout_p) * 255.0)
-                ).to(torch.float32)
+                dropout_mask = _ck_dropout_keep_mask(softmax_mask, dropout_p).to(torch.float32)
                 self.assertEqual(
                     tuple(dropout_mask.shape), (batch, heads, sq, sk), name
                 )
@@ -6843,7 +6837,7 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
             # This is necessary because CK doesn't support passing in custom dropout masks
             # So we use this logic to ensure we are comparing apples to apples.
             if TEST_WITH_CK:
-                dropout_mask = (softmax_mask <= int((1.0 - dropout_p) * 255.0)).to(torch.float32)
+                dropout_mask = _ck_dropout_keep_mask(softmax_mask, dropout_p).to(torch.float32)
 
             # High Precision Math Reference
             with tf32_off():
@@ -6939,23 +6933,13 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
                                                          dropout_p: float,
                                                          dtype: torch.dtype,
                                                          fused_kernel: SDPBackend):
-        def _get_mem_eff_drop_mask(batch_size, n_heads, q_len, kv_len, dropout_p, seed, offset, device=device):
-            if _is_rocm_ck_fa():
-                return _get_ck_mem_eff_drop_mask(batch_size, n_heads, q_len, kv_len, dropout_p, seed, offset, device)
-            mask = torch.empty((batch_size, n_heads, q_len, kv_len), device=device, dtype=torch.float32)
-            rand_uniform = torch._fill_mem_eff_dropout_mask_(mask, dropout_p, seed, offset)
-            # On ROCM _fill_mem_eff_dropout_mask fills 0.5 if (prng > p) otherwise -0.5 to the tensor
-            tester_p = dropout_p if not TEST_WITH_ROCM else 0.0
-            mask = (rand_uniform > tester_p).to(torch.float32)
-            return mask
-
         def get_dropout_mask(output, fused_kernel, batch_size, n_heads, q_len, kv_len, dropout_p, device=device):
             if fused_kernel == SDPBackend.EFFICIENT_ATTENTION:
                 output_seed, output_offset = output_tuple[2], output_tuple[3]
                 output_seed = output_seed.item()
                 output_offset = output_offset.item()
-                return _get_mem_eff_drop_mask(batch_size, n_heads, q_len, kv_len,
-                                              dropout_p, output_seed, output_offset, device=device)
+                return _get_mem_eff_drop_mask(batch_size, n_heads, q_len, kv_len, dropout_p, output_seed, output_offset,
+                                              device, head_dim, dtype)
             else:
                 # Build dropout_mask
                 dbug_mask = output_tuple[-1]
@@ -6970,7 +6954,7 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
                 dropout_mask = softmax_mask >= 0
                 # CK returns its random bytes, not a signed softmax; match CK's keep rule as the dense test does.
                 if _is_rocm_ck_fa():
-                    dropout_mask = softmax_mask <= int((1.0 - dropout_p) * 255.0)
+                    dropout_mask = _ck_dropout_keep_mask(softmax_mask, dropout_p)
                 return dropout_mask
 
         if fused_kernel == SDPBackend.FLASH_ATTENTION and is_causal and seq_len_q != seq_len_k:
@@ -7363,7 +7347,7 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
             dropout_mask = softmax_mask >= 0
             # CK returns its random bytes, not a signed softmax; match CK's keep rule as the dense test does.
             if _is_rocm_ck_fa():
-                dropout_mask = softmax_mask <= int((1.0 - dropout_p) * 255.0)
+                dropout_mask = _ck_dropout_keep_mask(softmax_mask, dropout_p)
             nt_stack = [
                 dropout_mask[batch, :, :seq_lens_q[batch], :seq_lens_kv[batch]]
                 for batch in range(batch_size)
