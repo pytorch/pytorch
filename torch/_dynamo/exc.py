@@ -567,8 +567,11 @@ class TritonUnavailableError(RuntimeError):
 def get_dynamo_observed_exception(exc_type: type[Exception]) -> type[ObservedException]:
     if exc_type not in observed_exception_map:
         name = getattr(exc_type, "__name__", str(exc_type))
+        base = ObservedException
+        if issubclass(exc_type, AttributeError):
+            base = ObservedAttributeError
         observed_exception_map[exc_type] = type(  # type: ignore[assignment]
-            f"Observed{name}Error", (ObservedException,), {}
+            f"Observed{name}Error", (base,), {}
         )
     # pyrefly: ignore [bad-index]
     return observed_exception_map[exc_type]

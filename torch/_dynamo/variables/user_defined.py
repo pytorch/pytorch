@@ -4118,7 +4118,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
     }
 
     def generic_getattr(
-        self, tx: "InstructionTranslatorBase", name: str
+        self, tx: "InstructionTranslatorBase", name: str, *, call_getattr: bool = False
     ) -> VariableTracker:
         """Dynamo implementation of CPython's PyObject_GenericGetAttr.
 
@@ -4169,6 +4169,17 @@ class UserDefinedObjectVariable(UserDefinedVariable):
 
         # Step 2: Data descriptors on the type take priority over instance dict.
         if type_attr is not NO_SUCH_SUBOBJ and is_data_descriptor(type_attr):
+            if (
+                call_getattr
+                and istype(type_attr, property)
+                and isinstance(self, variables.UnspecializedNNModuleVariable)
+                and not self._is_c_defined_property(type_attr)
+            ):
+                out = variables.nn_module.module_property_getattr(
+                    tx, self, self.cls_source, name, type_attr
+                )
+                if out is not None:
+                    return out
             return self.resolve_data_descriptor(tx, name, type_attr, source)
 
         # Step 3: Instance __dict__ — return as-is, no descriptor invocation.
@@ -4267,7 +4278,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                 # Pass through to __getattr__ if __getattribute__ fails
                 handle_observed_exception(tx)
 
-        return self.generic_getattr(tx, name)
+        return self.generic_getattr(tx, name, call_getattr=True)
 
     def resolve_data_descriptor(
         self,
@@ -4385,6 +4396,17 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             _is_method_type(type_attr)
             or getattr(type_attr, "_torchdynamo_disable", False)
         ):
+            if can_use_mro_source and isinstance(
+                self, variables.NNModuleHooksDictVariable
+            ):
+                # Pin the class attribute selected by the MRO lookup.
+                selected = self.get_source_by_walking_mro(tx, name)
+                if ConstDictVariable.is_view_descriptor(type_attr):
+                    install_guard(selected.make_guard(GuardBuilder.BUILTIN_MATCH))
+                elif not isinstance(type_attr, types.FunctionType):
+                    install_guard(selected.make_guard(GuardBuilder.ID_MATCH))
+                elif can_guard_class_function_code(tx, type_attr):
+                    install_guard(selected.make_guard(GuardBuilder.CLOSURE_MATCH))
             return variables.CallMethodVariable(self, name, source=source)
 
         if isinstance(type_attr, staticmethod):
@@ -4607,8 +4629,23 @@ class UserDefinedObjectVariable(UserDefinedVariable):
     def call_getattr_fallback(
         self, tx: "InstructionTranslatorBase", name: str
     ) -> VariableTracker | None:
-        getattr_fn = self._check_for_getattr()
-        if isinstance(getattr_fn, types.FunctionType):
+        pending = None
+        effects = tx.output.side_effects
+        if any(
+            "__getattr__" in changes
+            for changes in effects.store_attr_mutations.values()
+        ):
+            cls = VariableTracker.build(
+                tx, self.value_type, self.cls_source, realize=True
+            )
+            if isinstance(cls, UserDefinedClassVariable) and (
+                owner := cls.pending_setattr_owner(tx, "__getattr__")
+            ):
+                pending = effects.load_attr(owner, "__getattr__")
+                if hasattr(pending.python_type(), "__get__"):
+                    pending = pending.tp_descr_get_impl(tx, self, cls)
+        getattr_fn = self._check_for_getattr() if pending is None else None
+        if pending is not None or isinstance(getattr_fn, types.FunctionType):
             if not self._object_has_getattribute:
                 if self.cls_source is not None and not is_constant_source(
                     self.cls_source
@@ -4623,7 +4660,9 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                     and name not in self.value.__dict__
                 ):
                     install_not_in_instance_dict_guard(self.source, name)
-            if (
+            if pending is not None:
+                out = pending.call_function(tx, [ConstantVariable.create(name)], {})
+            elif (
                 getattr_fn is unpatched_nn_module_getattr
                 and isinstance(self, variables.UnspecializedNNModuleVariable)
                 and istype(self.value._parameters, dict)  # type: ignore[attr-defined]
@@ -4641,7 +4680,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                 out = self.bind_class_function(
                     tx,
                     "__getattr__",
-                    getattr_fn,
+                    cast(types.FunctionType, getattr_fn),
                     method_source=new_source,
                     fn_source=new_source and AttrSource(new_source, "__func__"),
                 ).call_function(tx, [variables.ConstantVariable.create(name)], {})
@@ -5508,7 +5547,9 @@ class UserDefinedDictVariable(UserDefinedObjectVariable, ConstDictVariable):
     def __init__(
         self,
         value: object,
-        items: dict[VariableTracker, VariableTracker] | None = None,
+        items: dict[VariableTracker, VariableTracker]
+        | dict[HashableTracker, VariableTracker]
+        | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(value, items=items if items is not None else {}, **kwargs)

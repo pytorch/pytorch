@@ -11,6 +11,7 @@ import traceback
 import types
 import unittest
 from copy import deepcopy
+from dataclasses import FrozenInstanceError
 from functools import partial, update_wrapper
 from typing import NamedTuple
 from unittest.mock import patch
@@ -1200,6 +1201,7 @@ def temporary_tensor_subclass(torch_function=None):
     return TensorProxy
 
 
+@instantiate_parametrized_tests
 class NNModuleTests(torch._dynamo.test_case.TestCase):
     hw_classification = HardwareClassification.GENERIC
 
@@ -1850,6 +1852,115 @@ class NNModuleTests(torch._dynamo.test_case.TestCase):
             res3 = opt_mod(x)
             self.assertTrue(torch.allclose(ref3, res3))
             self.assertEqual(cnt.frame_count, ifdynstaticdefault(2, 1))
+
+    @parametrize("doubled", [False, True])
+    @parametrize("error", [None, AttributeError, FrozenInstanceError])
+    @parametrize("specialize", [False, True])
+    def test_registered_attribute_custom_registry(self, doubled, error, specialize):
+        class Registry(dict):
+            if doubled:
+
+                def __getitem__(self, name):
+                    return super().__getitem__(name) * 2
+
+        class HiddenWeight(Registry):
+            def __contains__(self, name):
+                return name != "weight" and super().__contains__(name)
+
+        def missing(self):
+            if self.update_weight:
+                self._buffers["weight"] += 1
+            raise error
+
+        class Base(torch.nn.Module):
+            weight = property(missing if error else None)
+
+        class Model(Base):
+            def forward(self, x):
+                if self.update_weight:
+                    self._buffers["weight"] = x + 11
+                return x + self.weight + self.offset
+
+        model = Model()
+        model.torchdynamo_force_dynamic = not specialize
+        model.update_weight = False
+        weight, offset = torch.nn.Parameter(torch.tensor(5.0)), torch.tensor(3.0)
+        model._parameters = Registry(weight=weight)
+        model._buffers = Registry(offset=offset)
+        model.__dict__["weight"] = 17
+        x = torch.ones(1)
+        exported = torch._dynamo.export(model)(x).graph_module
+        self.assertEqual(len(exported.graph.find_nodes(op="placeholder")), 1)
+        self.assertEqual(exported(x), model(x))
+        with torch.no_grad():
+            weight.add_(1)
+            offset.add_(2)
+        self.assertEqual(exported(x), model(x))
+        compiled = torch.compile(model, backend="eager", fullgraph=True)
+        model._buffers["weight"] = offset
+        for registry in (Registry, HiddenWeight, Registry):
+            model._parameters = registry(model._parameters)
+            model.update_weight = registry is HiddenWeight
+            self.assertEqual(compiled(x), model(x))
+
+        def fallback(self, name):
+            return 13 if name == "weight" else torch.nn.Module.__getattr__(self, name)
+
+        model.__dict__["__getattr__"] = lambda _: 31
+
+        @torch.compile(backend="eager", fullgraph=True)
+        def replace_hook(x):
+            Model.__getattr__ = fallback
+            return model(x)
+
+        self.assertEqual(replace_hook(x), x + 13 + model.offset)
+        self.assertEqual(compiled(x), model(x))
+        for cls, getter in ((Base, lambda _: 7), (Model, lambda _: 9)):
+            cls.weight = property(getter)
+            self.assertEqual(compiled(x), model(x))
+
+    @parametrize("specialize", [False, True])
+    @parametrize("through_child_hook", [False, True])
+    def test_registered_attribute_lookup_precedence(
+        self, specialize, through_child_hook
+    ):
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                try:
+                    value = self.value
+                except AttributeError:
+                    return x
+                if isinstance(value, torch.nn.Module):
+                    return value(x) + 7
+                return x + (1 if value is None else value)
+
+        model = Model()
+        model.register_buffer("value", torch.tensor(2.0))
+        model._modules["value"] = torch.nn.Identity()
+        model.torchdynamo_force_dynamic = not specialize
+        counter = torch._dynamo.testing.CompileCounter()
+        target = model
+        if through_child_hook:
+            model.register_forward_hook(lambda mod, args, output: output.clone())
+            target = torch.nn.Sequential(model)
+        compiled = torch.compile(target, backend=counter, fullgraph=True)
+        x = torch.ones(1)
+        for _ in range(2):
+            self.assertEqual(compiled(x), x + 2)
+        self.assertEqual(counter.frame_count, 1)
+        model._parameters["value"] = torch.nn.Parameter(torch.tensor(5.0))
+        registries = (model._parameters, model._buffers, model._modules)
+        for registry, expected in zip(registries, (5, 2, 7), strict=True):
+            self.assertEqual(compiled(x), x + expected)
+            del registry["value"]
+        model.register_buffer("value", None)
+        self.assertEqual(compiled(x), x + 1)
+        del model._buffers["value"]
+        self.assertEqual(compiled(x), x)
+        self.assertEqual(counter.frame_count, 5)
+        for value, expected in ((9, 9), (None, 1)):
+            Model.value = property(lambda _, value=value: value)
+            self.assertEqual(compiled(x), x + expected)
 
 
 class NNModuleTestsDevice(torch._dynamo.test_case.TestCase):
@@ -2944,6 +3055,80 @@ class OptimizedModuleTest(torch._dynamo.test_case.TestCase):
         opt_f = torch.compile(f, backend="eager", fullgraph=True)
         x = torch.randn(10)
         self.assertEqual(f(x), opt_f(x))
+
+    def test_specialized_module_instance_dict_lookup(self):
+        class Storage(dict):
+            def get(self, name, default=None):
+                return 29 if name == "scale" else super().get(name, default)
+
+            def __contains__(self, name):
+                if name == "scale":
+                    raise AssertionError("attribute lookup called __contains__")
+                return super().__contains__(name)
+
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                return x + self.scale
+
+        model = Model()
+        model.scale = 7
+        model.torchdynamo_force_dynamic = False
+        model.__dict__ = Storage(vars(model))
+        x = torch.ones(1)
+        self.assertEqual(
+            torch.compile(model, backend="eager", fullgraph=True)(x), model(x)
+        )
+        self.assertEqual(torch._dynamo.export(model)(x).graph_module(x), model(x))
+
+    def test_specialized_module_overridden_getattr_on_registered_parameter(self):
+        class Mod(torch.nn.Module):
+            def __getattr__(self, name):
+                if name == "weight":
+                    return 17
+                return super().__getattr__(name)
+
+            def forward(self, x):
+                return x + self.weight + self.bias
+
+        mod = Mod()
+        mod._parameters["weight"] = torch.nn.Parameter(torch.tensor(3.0))
+        mod.bias = torch.nn.Parameter(torch.tensor(5.0))
+        mod.torchdynamo_force_dynamic = False
+        opt = torch.compile(mod, backend="eager", fullgraph=True)
+        x = torch.ones(1)
+        self.assertEqual(opt(x), mod(x))
+        self.assertEqual(opt(x), mod(x))
+
+    @parametrize("dynamic", [False, True])
+    def test_module_pending_getattr_on_registered_parameter(self, dynamic):
+        class Mod(torch.nn.Module):
+            def __getattr__(self, name):
+                if name == "weight":
+                    return 17
+                return super().__getattr__(name)
+
+        def replacement(self, name):
+            if name == "weight":
+                return 29
+            return torch.nn.Module.__getattr__(self, name)
+
+        def fn(x, mod):
+            type(mod).__getattr__ = replacement
+            return x + mod.weight
+
+        mod = Mod()
+        mod.torchdynamo_force_dynamic = dynamic
+        mod._parameters["weight"] = torch.nn.Parameter(torch.tensor(3.0))
+        original = Mod.__getattr__
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x = torch.ones(1)
+        expected = fn(x, mod)
+        for _ in range(2):
+            Mod.__getattr__ = original
+            self.assertEqual(compiled(x, mod), expected)
+            self.assertIs(Mod.__getattr__, replacement)
+        self.assertEqual(counter.frame_count, 1)
 
     def test_specialized_module_partial_staticmethod(self):
         def get_value(mod, scale):

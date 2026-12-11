@@ -1809,14 +1809,21 @@ class DictTests(torch._dynamo.test_case.TestCase):
 
         d = ReversedDict(d)
 
-        @torch.compile(backend="eager")
         def fn(x, d):
             # Forces side effects attribute reapplication logic
             d.sample = 1
             d["baz"] = 4
             return x * d["foo"] * d["bar"]
 
-        fn(torch.randn(4), d)
+        # Replay must resolve builtin operations independently of the frame's globals.
+        frame_globals = {**fn.__globals__, "type": None, "dict": None}
+        fn = types.FunctionType(fn.__code__, frame_globals)
+        counter = torch._dynamo.testing.CompileCounter()
+        fn = torch.compile(fn, backend=counter, fullgraph=True)
+        self.assertEqual(fn(torch.ones(4), d), torch.full((4,), 2.0))
+        self.assertEqual(counter.frame_count, 1)
+        self.assertEqual(list(dict.items(d)), [("foo", 1), ("bar", 2), ("baz", 4)])
+        self.assertEqual(d.sample, 1)
         # This is intentional because the dict is mutated, so we will have a recompilation.
         fn(torch.randn(4), d)
         with unittest.mock.patch("torch._dynamo.config.error_on_recompile", True):

@@ -1312,19 +1312,21 @@ class GuardBuilder(GuardBuilderBase):
 
         accessor_info = NNModuleAttrAccessorInfo(False, None, None)
 
-        if attr_name in mod_dict:
-            accessor_info = NNModuleAttrAccessorInfo(True, attr_name, None)
-        elif "_parameters" in mod_dict and attr_name in mod_dict["_parameters"]:
-            accessor_info = NNModuleAttrAccessorInfo(True, "_parameters", attr_name)
-        elif "_buffers" in mod_dict and attr_name in mod_dict["_buffers"]:
-            accessor_info = NNModuleAttrAccessorInfo(True, "_buffers", attr_name)
-        elif (
-            attr_name not in all_class_attribute_names
-            and "_modules" in mod_dict
-            and attr_name in mod_dict["_modules"]
-        ):
-            # Check test_attr_precedence test - instance attributes always take precedence unless its an nn.Module.
-            accessor_info = NNModuleAttrAccessorInfo(True, "_modules", attr_name)
+        # Generic attribute lookup bypasses overrides on the instance dictionary.
+        if type(mod_dict) is dict:
+            if attr_name in mod_dict:
+                accessor_info = NNModuleAttrAccessorInfo(True, attr_name, None)
+            elif "_parameters" in mod_dict and attr_name in mod_dict["_parameters"]:
+                accessor_info = NNModuleAttrAccessorInfo(True, "_parameters", attr_name)
+            elif "_buffers" in mod_dict and attr_name in mod_dict["_buffers"]:
+                accessor_info = NNModuleAttrAccessorInfo(True, "_buffers", attr_name)
+            elif (
+                attr_name not in all_class_attribute_names
+                and "_modules" in mod_dict
+                and attr_name in mod_dict["_modules"]
+            ):
+                # Check test_attr_precedence test - instance attributes always take precedence unless its an nn.Module.
+                accessor_info = NNModuleAttrAccessorInfo(True, "_modules", attr_name)
 
         if not accessor_info.present_in_generic_dict:
             # The attribute can be accessed by __getattribute__ call, so rely on
@@ -6503,8 +6505,11 @@ class CheckFunctionManager:
                         mro_guard_values.setdefault(
                             source, type(value)(range(len(value)))
                         )
-                elif FunctionPicklerBase._is_literal(value) or isinstance(
-                    value, enum.Enum
+                elif (
+                    FunctionPicklerBase._is_literal(value)
+                    or isinstance(value, enum.Enum)
+                    or guard.create_fn is GuardBuilder.BUILTIN_MATCH
+                    and isinstance(value, types.MethodDescriptorType)
                 ):
                     mro_guard_values[source] = value
             if isinstance(guard.originating_source, ShapeEnvSource):
