@@ -4963,6 +4963,7 @@ class PythonWrapperCodegen(CodeGen):
         metadata: str | None = None,
         pin_config: bool = False,
         optional: bool = False,
+        assertion_fallback: bool = False,
     ) -> None:
         """Bind ``kernel_name`` to a launchable Triton kernel at module scope.
 
@@ -4977,7 +4978,11 @@ class PythonWrapperCodegen(CodeGen):
             self.define_kernel(
                 kernel_name,
                 self.async_compile_triton_body(
-                    subs_name, src_code, device_type, optional=optional
+                    subs_name,
+                    src_code,
+                    device_type,
+                    optional=optional,
+                    assertion_fallback=assertion_fallback,
                 ),
                 metadata,
             )
@@ -4994,12 +4999,16 @@ class PythonWrapperCodegen(CodeGen):
         kernel_key = get_hash(src_code.strip())
         kernel_file = f"{kernel_key}.py"
         if async_compile.AsyncCompile.use_process_pool():
-            async_compile.AsyncCompile().triton(subs_name, src_code)
+            fallback_kwargs: dict[str, Any] = (
+                {"assertion_fallback": True} if assertion_fallback else {}
+            )
+            async_compile.AsyncCompile().triton(subs_name, src_code, **fallback_kwargs)
         autotune_body = (
             self.async_compile_triton_body(
                 subs_name,
                 _escape_triton_kernel_source_for_wrapper(src_code),
                 device_type,
+                assertion_fallback=assertion_fallback,
             )
             if config.triton.autotune_at_compile_time
             else None
@@ -5064,12 +5073,16 @@ class PythonWrapperCodegen(CodeGen):
         src_code: str,
         device_type: str,
         optional: bool = False,
+        assertion_fallback: bool = False,
     ) -> str:
         compile_wrapper = IndentedBuffer()
         compile_wrapper.writeline(f"async_compile.triton({subs_name!r}, '''")
         compile_wrapper.splice(src_code, strip=True)
         optional_arg = ", optional=True" if optional else ""
-        compile_wrapper.writeline(f"''', device_str='{device_type}'{optional_arg})")
+        fallback_arg = ", assertion_fallback=True" if assertion_fallback else ""
+        compile_wrapper.writeline(
+            f"''', device_str='{device_type}'{optional_arg}{fallback_arg})"
+        )
         return compile_wrapper.getvalue()
 
     @cache_on_self

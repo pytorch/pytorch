@@ -57,6 +57,7 @@ from ..remote_cache import (
     RemoteCache,
     RemoteCacheJsonSerde,
 )
+from .benchmark_file_cache import digest, record_winner, record_write
 from .hints import InductorMeta, KERNEL_CONFIGS_NAME
 from .triton_compat import Config, HAS_WARP_SPEC
 
@@ -185,7 +186,7 @@ class AutotuneCache:
             recorder.record(data)
 
     # Read the best config options from the most local cache and return it.
-    def _read(self) -> dict[str, JsonDataTy] | None:
+    def _read(self) -> tuple[dict[str, JsonDataTy] | None, str | None]:
         if local_cache := self.local_cache:
             cache, key = local_cache
             AutotuneCacheBundler.sync()
@@ -202,26 +203,32 @@ class AutotuneCache:
                 AutotuneCacheBundler.put(key, best_config)
                 self._record_artifact(best_config)
                 if best_config:
-                    return best_config
+                    return best_config, key
 
         if remote_cache := self.remote_cache:
             cache, key = remote_cache
             if best_config := cache.get(key):
                 if isinstance(best_config, dict):
                     self._record_artifact(best_config)
-                    return best_config
+                    return best_config, None
 
-        return None
+        return None, None
 
     # Read the best config options from the most local cache and figure out
     # which `configs` represents that option.
     def read_best(
         self, inductor_meta: _InductorMetaTy, configs: list[Config]
     ) -> Config | None:
-        if best := self._read():
-            return _load_cached_autotuning(
+        best, path = self._read()
+        if best is not None:
+            result = _load_cached_autotuning(
                 best, self.configs_hash, configs, inductor_meta
             )
+            if path is not None:
+                record_winner(path, result is not None, "stock_candidate_admission")
+            return result
+        if self.local_cache is not None:
+            record_winner(self.local_cache[1], False, "missing")
         return None
 
     # Set up local filesystem caching information
@@ -325,6 +332,52 @@ class AutotuneCache:
                 log.warning("Warning, failed to recreate remote cache after pickling")
                 self.remote_cache = None
 
+    @staticmethod
+    def _assertion_fallback_key(key: str) -> str:
+        filename = os.path.basename(key)
+        identity = digest(f"assertion_first_config:{filename}".encode())
+        return os.path.join(os.path.dirname(key), f"{identity}.best_config")
+
+    def _assertion_fallback_record(self, config: Config) -> JsonDataTy:
+        data = _serialize_best_config(config, self.configs_hash, 0, False, None)
+        data.pop("time_taken_ms")
+        data.pop("triton_cache_hash")
+        data["assertion_first_config"] = True
+        return data
+
+    def read_assertion_fallback(self, first_config: Config) -> bool:
+        if self.local_cache is None:
+            return False
+        cache, key = self.local_cache
+        key = self._assertion_fallback_key(key)
+        try:
+            saved = cache.get(key)
+        except (OSError, ValueError):
+            record_winner(key, False, "assertion_fallback_unreadable")
+            return False
+        accepted = self._assertion_fallback_record(first_config) == saved
+        record_winner(
+            key,
+            accepted,
+            "assertion_fallback_candidate"
+            if saved is not None
+            else "assertion_fallback_missing",
+        )
+        return accepted
+
+    def save_assertion_fallback(self, config: Config) -> None:
+        if self.local_cache is not None:
+            cache, key = self.local_cache
+            key = self._assertion_fallback_key(key)
+            try:
+                cache.put(key, self._assertion_fallback_record(config))
+            except OSError:
+                log.warning(
+                    "Unable to save assertion fallback at %s", key, exc_info=True
+                )
+                return
+            record_write(key)
+
     # Save the config in the caches
     def save(
         self,
@@ -346,6 +399,7 @@ class AutotuneCache:
             cache, key = local_cache
             # pyrefly: ignore [bad-argument-type]
             cache.put(key, data)
+            record_write(key)
             # pyrefly: ignore [bad-argument-type]
             AutotuneCacheBundler.put(key, data)
 
