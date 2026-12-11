@@ -358,6 +358,8 @@ XPU_BLOCKLIST = [
     "test_jiterator",
     "test_sparse_semi_structured",
     "test_stateless_rng",
+    # hangs in oneCCL subgroup init
+    "distributed/fsdp/test_fsdp_hybrid_shard",
 ]
 
 XPU_TEST = [
@@ -785,6 +787,10 @@ def run_test(
         # than THRESHOLD, but estimates can run several times low.
         else THRESHOLD * 6
         if options.pytest_xdist_workers is not None and test_file in XDIST_SERIAL_FILES
+        # XPU distributed has no recorded test times yet, and XCCL has no
+        # watchdog to abort a collective stuck on a dead or stalled peer.
+        else THRESHOLD * 6
+        if options.xpu and options.distributed_tests
         else None
     )
     print_to_stderr(f"Executing {command} ... [{datetime.now()}]")
