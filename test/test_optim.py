@@ -864,6 +864,7 @@ class TestOptimRenewed(TestCase):
 
         optim_inputs = optim_info.optim_inputs_func(device=device, dtype=dtype)
         optim_cls = optim_info.optim_cls
+        is_muon = optim_cls.__name__ == "Muon"
         for optim_input in optim_inputs:
             models, optimizers = [], []
             kwargs = deepcopy(optim_input.kwargs)
@@ -878,17 +879,16 @@ class TestOptimRenewed(TestCase):
 
                 torch.manual_seed(1)
                 model = torch.nn.Sequential(
-                    torch.nn.Linear(2, 3),
+                    torch.nn.Linear(2, 3, bias=not is_muon),
                     torch.nn.Sigmoid(),
-                    torch.nn.Linear(3, 1),
+                    torch.nn.Linear(3, 1, bias=not is_muon),
                     torch.nn.Sigmoid(),
                 )
                 model.to(dtype=dtype, device=device)
 
-                if optim_cls.__name__ == "Muon":
-                    # Muon only accepts 2D parameters, so filter out the 1D
-                    # biases.
-                    params = [p for p in model.parameters() if p.ndim == 2]
+                if is_muon:
+                    # Muon only accepts 2D parameters
+                    params = list(model.parameters())
                 else:
                     # foreach/fused optimizers should be tested with a
                     # zero_size tensor as its last param.
