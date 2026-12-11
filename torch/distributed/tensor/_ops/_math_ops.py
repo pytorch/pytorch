@@ -19,6 +19,7 @@ from torch.distributed.tensor._ops._pointwise_ops import (
     _common_pointwise_single_dim_strategy,
 )
 from torch.distributed.tensor._ops.single_dim_strategy import (
+    _BASE_OP_ONLY_FULL_MESH_FILTERS,
     _ShardingPlaceholder,
     register_single_dim_strategy,
 )
@@ -402,22 +403,18 @@ LINEAR_REDUCTION_OP_MAP = {
     aten.any.default: "sum",
     aten.any.dim: "sum",
     aten.any.dims: "sum",
-    aten.any.out: "sum",
     aten.sum.default: "sum",
     aten.sum.dim_IntList: "sum",
     prims.sum.default: "sum",
     # These are only valid when there is no padding
     aten.prod.default: "product",
     aten.prod.dim_int: "product",
-    aten.prod.int_out: "product",
     prims.prod.default: "product",
     aten.max.default: "max",
     aten.min.default: "min",
     aten.amax.default: "max",
-    aten.amax.out: "max",
     prims.amax.default: "max",
     aten.amin.default: "min",
-    aten.amin.out: "min",
     prims.amin.default: "min",
     aten.nansum.default: "sum",
 }
@@ -438,13 +435,11 @@ NON_LINEAR_BOOL_REDUCTION_OPS = [
     aten.any.default,
     aten.any.dim,
     aten.any.dims,
-    aten.any.out,
 ]
 
 MEAN_REDUCTION_OPS = [
     aten.mean.default,
     aten.mean.dim,
-    aten.mean.out,
 ]
 
 ARGMAX_ARGMIN_OPS = {
@@ -774,6 +769,11 @@ def _argmax_argmin_full_mesh_strategy_filter(
             if not target_placement.is_replicate():
                 return False
     return True
+
+
+# argmax.out / argmin.out go through the normal dispatch path, not
+# argminmax_handler, so they must not inherit this filter.
+_BASE_OP_ONLY_FULL_MESH_FILTERS.add(_argmax_argmin_full_mesh_strategy_filter)
 
 
 @register_single_dim_strategy(
