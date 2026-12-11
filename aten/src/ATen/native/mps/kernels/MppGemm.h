@@ -14,8 +14,8 @@
 #include <c10/metal/common.h>
 
 // fp32 partial blocks are exchanged through threadgroup memory this many
-// floats (16 KB) at a time, so the exchange never grows the threadgroup's
-// memory past that.
+// floats (16 KB) at a time, or one K group's blocks at a time when those
+// take more.
 C10_METAL_CONSTEXPR int32_t kMppGemmReduceSlotFloats = 4096;
 // Bytes of a row of C mpp_gemm_reduce stores at once.
 C10_METAL_CONSTEXPR int32_t kMppGemmRowStoreBytes = 16;
@@ -66,7 +66,7 @@ enum class MppGemmConstant : uint32_t {
   pace, // an MppGemmPace
   pace_every, // steps between paces
   aligned, // M and N are multiples of the tile: no edge handling
-  k_aligned, // aligned and every split's K is a multiple of KC * k_groups
+  k_aligned, // aligned and every split's K is k_iters * KC * k_groups
   count
 };
 
@@ -87,9 +87,9 @@ constant int fc_pace
     [[function_constant(static_cast<uint32_t>(MppGemmConstant::pace))]];
 constant int fc_pace_every
     [[function_constant(static_cast<uint32_t>(MppGemmConstant::pace_every))]];
-constant int fc_aligned
+constant bool fc_aligned
     [[function_constant(static_cast<uint32_t>(MppGemmConstant::aligned))]];
-constant int fc_k_aligned
+constant bool fc_k_aligned
     [[function_constant(static_cast<uint32_t>(MppGemmConstant::k_aligned))]];
 constant auto fc_staged = static_cast<MppGemmStage>(fc_stage);
 constant auto fc_pacing = static_cast<MppGemmPace>(fc_pace);
@@ -116,8 +116,8 @@ using TgTensor = tensor<threadgroup T, Ext, tensor_inline>;
 
 // One stored operand: `rows` rows of the product dimension (M for A, N for B)
 // by `k` of K, with K along the storage rows (KM, i.e. A transposed or B not)
-// or along the columns. row0 is the storage row this batch plane (and K split,
-// when K runs along rows) starts at.
+// or along the columns. base is the batch plane; row0 is the storage row the K
+// split starts at when K runs along rows.
 template <typename T, bool KM>
 struct Operand {
   device T* base;
@@ -201,7 +201,9 @@ struct Block {
     const int split = tile.plane % p.splits, batch = tile.plane / p.splits;
     const int k_begin = split * p.k_chunk;
     const int K = split == p.splits - 1 ? p.K - k_begin : p.k_chunk;
-    const int ra = batch * p.a_plane_rows, rb = batch * p.b_plane_rows;
+    // MPP indexes a tensor in 32 bits, so batch planes are stepped to here.
+    const int64_t a0 = int64_t(batch) * p.a_plane_rows * p.lda;
+    const int64_t b0 = int64_t(batch) * p.b_plane_rows * p.ldb;
     const bool active = fc_aligned || (m_off < p.M && n_off < p.N);
     // Shift an edge-straddling block back inside so static slices apply,
     // unless C aliases bias (in-place addmm) where overlapping writes race.
@@ -210,16 +212,16 @@ struct Block {
       n_off = n_off + TN > p.N && p.N >= TN ? p.N - TN : n_off;
     }
     return Block{
-        {const_cast<device T*>(A) + (TA ? 0 : k_begin),
+        {const_cast<device T*>(A) + a0 + (TA ? 0 : k_begin),
          p.lda,
          p.M,
          K,
-         ra + (TA ? k_begin : 0)},
-        {const_cast<device T*>(B) + (TB ? k_begin : 0),
+         TA ? k_begin : 0},
+        {const_cast<device T*>(B) + b0 + (TB ? k_begin : 0),
          p.ldb,
          p.N,
          K,
-         rb + (TB ? 0 : k_begin)},
+         TB ? 0 : k_begin},
         p.M,
         p.N,
         K,
@@ -233,6 +235,18 @@ struct Block {
   }
   bool inside() const {
     return in_m && in_n;
+  }
+  // Leading steps of K group `group` that run on static slices; the rest
+  // handle an edge of M, N or K.
+  template <int KC>
+  int static_steps(int group, int groups, int k_iters) const {
+    if (fc_k_aligned) {
+      return k_iters;
+    }
+    const int whole_k = K - group * KC;
+    const int steps =
+        inside() && whole_k >= KC ? (whole_k - KC) / (groups * KC) + 1 : 0;
+    return min(steps, k_iters);
   }
   template <int KW>
   auto a_block(thread const DeviceTensor<T>& whole_a, int kk) const {
@@ -252,7 +266,7 @@ inline void load_bias(
     constant MppGemmParams& p) {
   device const T* plane = bias + p.bias_plane * blk.batch;
   device const T* src =
-      plane + int64_t(blk.m_off) * p.bias_rs + blk.n_off * p.bias_cs;
+      plane + int64_t(blk.m_off) * p.bias_rs + int64_t(blk.n_off) * p.bias_cs;
   if (p.bias_cs == 1 && blk.inside()) {
     res.load(
         DeviceTensor<T>(
@@ -270,7 +284,9 @@ inline void load_bias(
   for (ushort i = 0; i < res.get_capacity(); ++i) {
     if (res.is_valid_element(i)) {
       const auto idx = res.get_multidimensional_index(i);
-      res[i] = src[idx[1] * p.bias_rs + idx[0] * p.bias_cs];
+      if (blk.m_off + idx[1] < blk.M && blk.n_off + idx[0] < blk.N) {
+        res[i] = src[int64_t(idx[1]) * p.bias_rs + int64_t(idx[0]) * p.bias_cs];
+      }
     }
   }
 }
@@ -441,6 +457,38 @@ inline void accumulate_edge_step(
   op.run(vA, vB, acc);
 }
 
+// Keeps the simdgroups of a threadgroup in step. Lead pacing is lock-free:
+// each simdgroup publishes its finished step count and periodically waits
+// until all simdgroups are within kPaceLead steps.
+struct Pacer {
+  threadgroup atomic_int* done; // finished steps of each simdgroup
+  int simdgroups;
+  ushort sgid, lane;
+  bool lead_paced; // MppGemmPace::Lead with more than kPaceLead steps to run
+
+  void publish(int steps) const {
+    if (lead_paced && lane == 0) {
+      atomic_store_explicit(&done[sgid], steps, memory_order_relaxed);
+    }
+  }
+  void wait_lead(int it) const {
+    if (int(lane) < simdgroups) {
+      while (atomic_load_explicit(&done[lane], memory_order_relaxed) <=
+             it - kPaceLead) {
+      }
+    }
+    simdgroup_barrier(mem_flags::mem_none);
+  }
+  void wait(int it) const {
+    if (lead_paced && it >= kPaceLead && it % fc_pace_every == 0) {
+      wait_lead(it);
+    } else if (
+        fc_pacing == MppGemmPace::Barrier && it && it % fc_pace_every == 0) {
+      threadgroup_barrier(mem_flags::mem_none);
+    }
+  }
+};
+
 } // namespace mpp_gemm
 
 // C = alpha A B + beta bias, KC of K per step.
@@ -510,52 +558,35 @@ kernel void mpp_gemm_stepped(
   auto reg_a = op.template get_left_input_cooperative_tensor<T, T, float>();
   auto reg_b = op.template get_right_input_cooperative_tensor<T, T, float>();
 
-  // Lock-free pacing: each simdgroup publishes its finished step count and
-  // periodically waits until all simdgroups are within kPaceLead steps.
-  threadgroup atomic_int* done = reinterpret_cast<threadgroup atomic_int*>(tgm);
   const bool leads = fc_pacing == MppGemmPace::Lead;
   threadgroup float* scratch = tgm + (leads ? kMppGemmMaxSimdgroups : 0);
-  const bool paced = leads && p.k_iters > kPaceLead;
-  if (paced && lane == 0) {
-    atomic_store_explicit(&done[sgid], 0, memory_order_relaxed);
-  }
-  auto steps = [&](int it_begin, int it_end, auto inside) {
+  const Pacer pacer{
+      reinterpret_cast<threadgroup atomic_int*>(tgm),
+      blocks * groups,
+      sgid,
+      lane,
+      leads && p.k_iters > kPaceLead};
+  pacer.publish(0);
+  auto static_step = [&](int kk) {
+    accumulate_step<KC, T>(op, acc, reg_a, reg_b, blk, whole_a, whole_b, kk);
+  };
+  auto edge_step = [&](int kk) {
+    accumulate_edge_step<KC, T>(op, op_tail, acc, blk, whole_a, whole_b, kk);
+  };
+  auto steps = [&](int it_begin, int it_end, auto step) {
     for (int it = it_begin; it < it_end; ++it) {
-      if (paced && it >= kPaceLead && it % fc_pace_every == 0) {
-        if (int(lane) < blocks * groups) {
-          while (atomic_load_explicit(&done[lane], memory_order_relaxed) <=
-                 it - kPaceLead) {
-          }
-        }
-        simdgroup_barrier(mem_flags::mem_none);
-      } else if (
-          fc_pacing == MppGemmPace::Barrier && it && it % fc_pace_every == 0) {
-        threadgroup_barrier(mem_flags::mem_none);
-      }
+      pacer.wait(it);
       const int kk = (it * groups + group) * KC;
       if (fc_k_aligned || (blk.active && kk < blk.K)) {
-        if constexpr (decltype(inside)::value) {
-          accumulate_step<KC, T>(
-              op, acc, reg_a, reg_b, blk, whole_a, whole_b, kk);
-        } else {
-          accumulate_edge_step<KC, T>(
-              op, op_tail, acc, blk, whole_a, whole_b, kk);
-        }
+        step(kk);
       }
-      if (paced && lane == 0) {
-        atomic_store_explicit(&done[sgid], it + 1, memory_order_relaxed);
-      }
+      pacer.publish(it + 1);
     }
   };
-  if (fc_k_aligned) {
-    steps(0, p.k_iters, true_type());
-  } else {
-    const int whole_k = blk.K - group * KC;
-    const int static_iters =
-        blk.inside() && whole_k >= KC ? (whole_k - KC) / (groups * KC) + 1 : 0;
-    steps(0, min(static_iters, p.k_iters), true_type());
-    steps(min(static_iters, p.k_iters), p.k_iters, false_type());
-  }
+  const int static_iters =
+      blk.template static_steps<KC>(group, groups, p.k_iters);
+  steps(0, static_iters, static_step);
+  steps(static_iters, p.k_iters, edge_step);
 
   auto res =
       op.template get_destination_cooperative_tensor<SliceA, SliceB, T>();
@@ -614,8 +645,8 @@ kernel void mpp_gemm_reduce(
     v[j] *= p.alpha;
   }
   if (p.beta != 0.0f) {
-    device const T* b =
-        bias + p.bias_plane * batch + int64_t(m) * p.bias_rs + n0 * p.bias_cs;
+    device const T* b = bias + p.bias_plane * batch + int64_t(m) * p.bias_rs +
+        int64_t(n0) * p.bias_cs;
     for (int j = 0; j < cols; ++j) {
       v[j] += p.beta * float(b[j * p.bias_cs]);
     }
