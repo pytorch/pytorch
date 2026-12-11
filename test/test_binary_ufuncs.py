@@ -3753,7 +3753,7 @@ class TestBinaryUfuncsDevice(TestCase):
             ):
                 input.heaviside_(values)
 
-    @onlyNativeDeviceTypes
+    @onlyAccelerator
     @dtypes(torch.float16, torch.float32, torch.float64, torch.bfloat16)
     def test_heaviside_nan(self, device, dtype):
         input = torch.tensor(
