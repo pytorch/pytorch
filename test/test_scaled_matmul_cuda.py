@@ -1153,8 +1153,10 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
     @unittest.skipIf(not PLATFORM_SUPPORTS_MXFP8_GROUPED_GEMM, mxfp8_grouped_mm_skip_msg)
     @parametrize("G", [1, 4, 16])
     @parametrize("M", [2048, 2049])
-    @parametrize("N", [8192])
-    @parametrize("K", [16640])
+    # Smaller on MPS: each threadgroup loops over all of K, and long-running threadgroups get the command buffer
+    # aborted by the macOS GPU watchdog on shared CI runners
+    @parametrize("N", [1024 if torch.backends.mps.is_available() else 8192])
+    @parametrize("K", [2080 if torch.backends.mps.is_available() else 16640])
     @parametrize("format", ["mxfp8"] + (["nvfp4", "mxfp4"] if torch.version.cuda else ["nvfp4"] if torch.backends.mps.is_available() else []))
     @parametrize("use_out", [False, True])
     def test_mxfp8_nvfp4_scaled_grouped_mm_2d_2d(self, G, M, N, K, format, use_out, device):
@@ -1234,9 +1236,10 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
     @unittest.skipIf(not PLATFORM_SUPPORTS_MXFP8_GROUPED_GEMM, mxfp8_grouped_mm_skip_msg)
     @parametrize("G", [1, 4, 16])
     # The decode-sized M, with no more rows than groups, takes the MPS few rows kernels
-    @parametrize("M", [16640, subtest(16, decorators=[onlyMPS])])
-    @parametrize("N", [8192])
-    @parametrize("K", [4096])
+    @parametrize("M", [2080 if torch.backends.mps.is_available() else 16640, subtest(16, decorators=[onlyMPS])])
+    # Smaller on MPS to stay clear of the macOS GPU watchdog, see test_mxfp8_nvfp4_scaled_grouped_mm_2d_2d
+    @parametrize("N", [1024 if torch.backends.mps.is_available() else 8192])
+    @parametrize("K", [1024 if torch.backends.mps.is_available() else 4096])
     @parametrize("format", ["mxfp8"] + (["nvfp4", "mxfp4"] if torch.version.cuda or torch.version.xpu else ["nvfp4"] if torch.backends.mps.is_available() else []))
     @parametrize("use_out", [False, True])
     def test_mxfp8_scaled_grouped_mm_2d_3d(self, G, M, N, K, format, use_out, device):
