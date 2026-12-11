@@ -3,6 +3,7 @@
 
 from torch.testing._internal.common_utils import (
     HardwareClassification,
+    parametrize,
     run_tests,
     skipIfTorchDynamo,
     TestCase,
@@ -17,6 +18,7 @@ import operator
 from collections.abc import Iterable
 from torch.multiprocessing.reductions import StorageWeakRef
 from torch.nn.utils import stateless
+from torch.testing._internal.common_dtype import float8_types
 from torch.testing._internal.common_device_type import instantiate_device_type_tests, skipOps, skip, xfail
 from torch.testing._internal.common_methods_invocations import op_db
 from torch._subclasses.fake_tensor import DynamicOutputShapeException, DataDependentOutputException, FakeTensorMode, is_fake_tensor
@@ -28,7 +30,7 @@ from torch.fx.experimental.symbolic_shapes import (
 )
 from torch.testing._internal.custom_op_db import custom_op_db
 from torch.testing._internal.hop_db import hop_db
-from torch.testing._internal.common_device_type import ops
+from torch.testing._internal.common_device_type import OpDTypes, ops
 import torch.testing._internal.optests as optests
 from torch._C import _disabled_torch_function_impl
 from torch.fx.experimental.proxy_tensor import (
@@ -2359,6 +2361,7 @@ make_fx_failures = {
 
     # data-dependent control flow
     skip('item'),
+    xfail('nn.functional.one_hot'),  # num_classes=-1 reads the maximum input value
     xfail('cov'),
     xfail('nn.functional.gaussian_nll_loss'),
     xfail('corrcoef'),
@@ -2377,17 +2380,20 @@ make_fx_failures = {
 }
 
 only_real_tensor_failures = {
+    xfail('istft'),  # checks the window envelope with aten.equal
     xfail('narrow'),
     xfail('tensor_split'),
 }
 
 only_fake_tensor_failures = {
+    xfail('istft'),  # aten.equal is data-dependent
     xfail('tensor_split'),
 }
 
 fake_tensor_failures = set()
 
 symbolic_tensor_failures = {
+    xfail('unravel_index', dtypes=(torch.int64,)),  # incorrect result for a dimension of INT64_MAX
     xfail('geqrf', ''),  # aten.geqrf.default - couldn't find symbolic meta function/decomposition
     xfail('nn.functional.ctc_loss'),  # aten._ctc_loss.Tensor - couldn't find symbolic meta function/decomposition
 }
@@ -2403,6 +2409,7 @@ inplace_symbolic_tensor_failures = {
 }
 
 out_symbolic_tensor_failures = {
+    xfail('torch._scaled_mm'),  # aten._scaled_mm.out has no fake implementation
     # Cast error details: Unable to cast (...) to Tensor
     #
     # This happens because the test is set up to call the out variant using the `out` kwarg:
@@ -2463,8 +2470,9 @@ def _test_make_fx_helper(self, device, dtype, op, tracing_mode, inplace=False, o
             kwargs['out'] = expected
 
         try:
+            # The input randomizer uses uniform_, which has no float8 kernel.
             optests.make_fx_check(fn, args, kwargs, tracing_mode, self.assertEqual,
-                                  randomize_data=True)
+                                  randomize_data=dtype not in float8_types())
         except DynamicOutputShapeException:
             self.skipTest("Dynamic output shape operation in trace")
 
@@ -2488,20 +2496,29 @@ filtered_hop_db = [op for op in hop_db if op.name != "auto_functionalize"]
 class TestProxyTensorOpInfo(TestCase):
     hw_classification = HardwareClassification.CPU
 
-    @ops(op_db + filtered_hop_db + custom_op_db, allowed_dtypes=(torch.float,))
+    @ops(op_db + filtered_hop_db + custom_op_db, dtypes=OpDTypes.any_one)
     @skipOps(make_fx_failures.union(only_real_tensor_failures))
     def test_make_fx_exhaustive(self, device, dtype, op):
         _test_make_fx_helper(self, device, dtype, op, "real")
 
-    @ops(op_db + filtered_hop_db + custom_op_db, allowed_dtypes=(torch.float,))
+    @ops(op_db + filtered_hop_db + custom_op_db, dtypes=OpDTypes.any_one)
     @skipOps(make_fx_failures.union(fake_tensor_failures, only_fake_tensor_failures))
     def test_make_fx_fake_exhaustive(self, device, dtype, op):
         _test_make_fx_helper(self, device, dtype, op, "fake")
 
-    @ops(op_db + filtered_hop_db + custom_op_db, allowed_dtypes=(torch.float,))
+    @ops(op_db + filtered_hop_db + custom_op_db, dtypes=OpDTypes.any_one)
     @skipOps(make_fx_failures | fake_tensor_failures | symbolic_tensor_failures)
     def test_make_fx_symbolic_exhaustive(self, device, dtype, op):
         _test_make_fx_helper(self, device, dtype, op, "symbolic")
+
+    # Complex abs returns a real tensor, and sum promotes boolean and integral inputs.
+    @ops(
+        [op for op in op_db if op.name in ("abs", "sum")],
+        allowed_dtypes=(torch.bool, torch.int32, torch.cfloat),
+    )
+    @parametrize("tracing_mode", ("real", "fake", "symbolic"))
+    def test_make_fx_dtype_promotion(self, device, dtype, op, tracing_mode):
+        _test_make_fx_helper(self, device, dtype, op, tracing_mode)
 
     def test_histogram_dynamic_symbolic_shape(self, device):
         def fn(value):
@@ -2521,14 +2538,14 @@ class TestProxyTensorOpInfo(TestCase):
                 torch.randn(5, device=device), torch.randn(4, device=device)
             )
 
-    @ops([op for op in op_db + custom_op_db if op.get_inplace()], allowed_dtypes=(torch.float,))
+    @ops([op for op in op_db + custom_op_db if op.get_inplace()], dtypes=OpDTypes.any_one)
     @skipOps(make_fx_failures | fake_tensor_failures | symbolic_tensor_failures | inplace_symbolic_tensor_failures)
     def test_make_fx_symbolic_exhaustive_inplace(self, device, dtype, op):
         if not op.get_inplace():
             self.skipTest("No inplace variable for this op")
         _test_make_fx_helper(self, device, dtype, op, "symbolic", inplace=True)
 
-    @ops([op for op in op_db + custom_op_db if op.supports_out], allowed_dtypes=(torch.float,))
+    @ops([op for op in op_db + custom_op_db if op.supports_out], dtypes=OpDTypes.any_one)
     @skipOps(make_fx_failures | fake_tensor_failures | symbolic_tensor_failures | out_symbolic_tensor_failures)
     def test_make_fx_symbolic_exhaustive_out(self, device, dtype, op):
         if not op.supports_out:
