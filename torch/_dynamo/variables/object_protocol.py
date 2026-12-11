@@ -19,6 +19,7 @@ import threading
 import types
 import typing
 from collections.abc import Callable, Generator
+from dataclasses import dataclass
 from functools import lru_cache, partial
 from typing import NoReturn, TYPE_CHECKING
 from typing_extensions import TypeIs
@@ -45,7 +46,7 @@ from ..exc import (
     UnhandledDescriptorError,
     unimplemented,
 )
-from ..guards import GuardBuilder, install_guard
+from ..guards import GuardBuilder, install_guard, install_not_in_instance_dict_guard
 from ..source import (
     AttrSource,
     DictGetItemSource,
@@ -66,6 +67,7 @@ from ..utils import (
 )
 from .base import (
     AsPythonConstantNotImplementedError,
+    AttributeMutationNew,
     AttrMutationKind,
     GetSet,
     graph_break_on_untracked_vt,
@@ -129,6 +131,7 @@ def vt_identity_compare(
     from .functions import (
         _WrappedSkipFunctionMethodDescriptorCommonVariable,
         UserMethodVariable,
+        WrapperUserMethodVariable,
     )
     from .lists import ListVariable
     from .sets import (
@@ -158,6 +161,7 @@ def vt_identity_compare(
         TracebackVariable,
         ExceptionVariable,
         UserMethodVariable,
+        WrapperUserMethodVariable,
         _WrappedSkipFunctionMethodDescriptorCommonVariable,
         CurrentDeviceVariable,
     )
@@ -2412,6 +2416,142 @@ def mro_lookup(py_type: type, name: str) -> object:
     return NO_SUCH_SUBOBJ
 
 
+@dataclass
+class MROLookupResult:
+    raw_value: object = NO_SUCH_SUBOBJ
+    value: VariableTracker | None = None
+    source: Source | None = None
+    modified: bool = False
+
+    @property
+    def is_missing(self) -> bool:
+        return self.raw_value is NO_SUCH_SUBOBJ and self.value is None
+
+    def python_type(self) -> type:
+        if self.value is not None:
+            return self.value.python_type()
+        if self.source is not None:
+            install_guard(
+                self.source.make_guard(GuardBuilder.TYPE_MATCH),
+                recompile_hint=(
+                    f"Dynamo specialized class attribute {self.source.name} to type "
+                    f"{get_type_tp_name(type(self.raw_value))!r}. "
+                    "Changing its type can change descriptor binding and which value "
+                    "the lookup returns."
+                ),
+            )
+        return type(self.raw_value)
+
+    def get_value(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+        if self.value is not None:
+            return self.value
+        if self.is_missing:
+            raise AssertionError("cannot wrap a missing MRO entry")
+        return VariableTracker.build(tx, self.raw_value, self.source)
+
+
+def lookup_mro_attr(
+    tx: "InstructionTranslatorBase",
+    klass: type,
+    name: str,
+    klass_source: Source | None = None,
+) -> MROLookupResult:
+    """Read effective class namespaces, including writes deferred by tracing.
+
+    Raw entries stay unwrapped until used, preserving descriptor factories and
+    compiler-selected method implementations. Pending entries retain their VT.
+    """
+    side_effects = tx.output.side_effects
+    modified = False
+    absent = []
+    for idx, (base, namespace) in enumerate(iter_mro_static_dicts(klass)):
+        base_vt = side_effects.id_to_variable.get(id(base))
+        base_source = (
+            _mro_entry_source(klass, klass_source, idx)
+            if klass_source is not None
+            else None
+        )
+        direct = not idx and base is klass
+        if base_vt is not None and side_effects.has_pending_mutation_of_attr(
+            base_vt, name
+        ):
+            value = side_effects.load_attr(base_vt, name, deleted_ok=True)
+            modified = True
+            if base_source is not None and not direct:
+                _check_metaclass_metadata_access(klass, "__mro__", name)
+                install_guard(
+                    base_source.make_guard(GuardBuilder.CLASS_MATCH),
+                    recompile_hint=(
+                        f"Dynamo traced a change to attribute {str.__repr__(name)} "
+                        f"on base class {get_type_tp_name(base)!r} of "
+                        f"{get_type_tp_name(klass)!r}. The base must stay at the "
+                        "same position in the inheritance order so the change "
+                        "affects the same attribute lookup."
+                    ),
+                )
+            if isinstance(value, variables.DeletedVariable):
+                continue
+            result = MROLookupResult(value=value, modified=True)
+        elif name in namespace:
+            source = None
+            if modified and base_source is not None:
+                _check_metaclass_metadata_access(base, "__dict__", name)
+                if not direct:
+                    _check_metaclass_metadata_access(klass, "__mro__", name)
+                namespace_source = TypeDictSource(base_source)
+                install_guard(
+                    namespace_source.make_guard(
+                        partial(GuardBuilder.DICT_CONTAINS, key=name)
+                    ),
+                    recompile_hint=(
+                        f"Dynamo found attribute {str.__repr__(name)} directly in "
+                        f"class {get_type_tp_name(base)!r} while looking up "
+                        f"{get_type_tp_name(klass)!r} after a traced class change. "
+                        "Removing it can select a different inherited value or descriptor."
+                    ),
+                )
+                source = DictGetItemSource(namespace_source, name)
+            result = MROLookupResult(
+                raw_value=namespace[name], source=source, modified=modified
+            )
+        else:
+            absent.append((base, base_source, direct))
+            continue
+        break
+    else:
+        result = MROLookupResult(modified=modified)
+    if modified:
+        for base, base_source, direct in absent:
+            if base_source is not None:
+                _check_metaclass_metadata_access(base, "__dict__", name)
+                if not direct:
+                    _check_metaclass_metadata_access(klass, "__mro__", name)
+                install_guard(
+                    TypeDictSource(base_source).make_guard(
+                        partial(GuardBuilder.DICT_NOT_CONTAINS, key=name)
+                    ),
+                    recompile_hint=(
+                        f"Dynamo skipped class {get_type_tp_name(base)!r} while "
+                        f"looking up attribute {str.__repr__(name)} on "
+                        f"{get_type_tp_name(klass)!r} because it was absent from "
+                        "the class's own dictionary. Adding it can change which "
+                        "value or descriptor the lookup finds."
+                    ),
+                )
+    return result
+
+
+def _check_metaclass_metadata_access(klass: type, attr: str, name: str) -> None:
+    if has_custom_metaclass_accessor(klass, attr):
+        unimplemented(
+            gb_type="Custom metaclass metadata access",
+            context=f"metadata={attr}, name={name}",
+            explanation="Dynamo cannot safely construct a class metadata source "
+            "through custom metaclass accessors.",
+            hints=[*graph_break_hints.SUPPORTABLE],
+        )
+
+
 def _mro_entry_source(klass: type, klass_source: Source, idx: int) -> Source:
     r"""Source for ``klass.__mro__[idx]``.
 
@@ -2467,19 +2607,9 @@ def mro_attr_source(
     for idx, (base, namespace) in enumerate(iter_mro_static_dicts(klass)):
         if not is_constant_source(klass_source):
             direct = not idx and base is klass
-            attr = None
-            if has_custom_metaclass_accessor(base, "__dict__"):
-                attr = "__dict__"
-            elif not direct and has_custom_metaclass_accessor(klass, "__mro__"):
-                attr = "__mro__"
-            if attr is not None:
-                unimplemented(
-                    gb_type="Custom metaclass metadata access",
-                    context=f"metadata={attr}, name={name}",
-                    explanation="Dynamo cannot safely construct a class metadata source "
-                    "through custom metaclass accessors.",
-                    hints=[*graph_break_hints.SUPPORTABLE],
-                )
+            _check_metaclass_metadata_access(base, "__dict__", name)
+            if not direct:
+                _check_metaclass_metadata_access(klass, "__mro__", name)
         if name not in namespace:
             continue
 
@@ -2693,17 +2823,25 @@ def object_generic_getattr(
       6. __getattr__ fallback -> obj.call_getattr_fallback(tx, name)
       7. AttributeError
     """
-    from .user_defined import is_data_descriptor
-
     py_type = obj.python_type()
     source = obj.source and AttrSource(obj.source, name)
 
     # Step 1: MRO walk.
-    type_attr = mro_lookup(py_type, name)
+    class_source = TypeSource(obj.source) if obj.source else None
+    if class_source is None and isinstance(obj.mutation_type, AttributeMutationNew):
+        class_source = obj.mutation_type.cls_source
+    lookup = lookup_mro_attr(tx, py_type, name, class_source)
+    type_attr = lookup.raw_value
+    attr_type = lookup.python_type()
+    is_descriptor = (
+        not lookup.is_missing and mro_lookup(attr_type, "__get__") is not NO_SUCH_SUBOBJ
+    )
 
     # Step 2: Data descriptor takes priority over instance dict.
-    if type_attr is not NO_SUCH_SUBOBJ and is_data_descriptor(type_attr):
-        class_vt = VariableTracker.build(tx, py_type)
+    if is_descriptor and type_implements_tp_descr_set(attr_type):
+        class_vt = VariableTracker.build(tx, py_type, class_source)
+        if lookup.modified:
+            return lookup.get_value(tx).tp_descr_get_impl(tx, obj, class_vt)
         result = _resolve_descriptor_get(tx, type_attr, obj, class_vt, source, name)
         if result is not None:
             return result
@@ -2717,8 +2855,29 @@ def object_generic_getattr(
     if instance_result is not None:
         return instance_result
 
+    if (
+        lookup.modified
+        and obj.source
+        and py_type.__dictoffset__
+        and not tx.output.side_effects.has_pending_mutation_of_attr(obj, name)
+    ):
+        install_not_in_instance_dict_guard(
+            obj.source,
+            name,
+            recompile_hint=(
+                f"Dynamo looked up attribute {str.__repr__(name)} on "
+                f"{obj.source.name} (type {get_type_tp_name(py_type)!r}) "
+                "after a class change while the instance dictionary had no such entry. "
+                "Adding an instance "
+                "attribute can override class lookup and change the result."
+            ),
+        )
+
     # Step 4: Non-data descriptor with __get__.
-    if type_attr is not NO_SUCH_SUBOBJ and hasattr(type(type_attr), "__get__"):
+    if is_descriptor:
+        if lookup.modified:
+            class_vt = VariableTracker.build(tx, py_type, class_source)
+            return lookup.get_value(tx).tp_descr_get_impl(tx, obj, class_vt)
         # If the VT dispatches this method through call_method (a hand-written
         # override or a tp_methods entry), return a CallMethodVariable that
         # dispatches through call_method instead of inlining the resolved
@@ -2730,7 +2889,7 @@ def object_generic_getattr(
         ):
             return variables.CallMethodVariable(obj, name, source=source)
 
-        class_vt = VariableTracker.build(tx, py_type)
+        class_vt = VariableTracker.build(tx, py_type, class_source)
         result = _resolve_descriptor_get(tx, type_attr, obj, class_vt, source, name)
         if result is not None:
             return result
@@ -2740,8 +2899,15 @@ def object_generic_getattr(
         )
 
     # Step 5: Plain class variable (no __get__).
-    if type_attr is not NO_SUCH_SUBOBJ:
+    if not lookup.is_missing:
+        if lookup.modified:
+            return lookup.get_value(tx)
         return VariableTracker.build(tx, type_attr, source)
+
+    if lookup.modified:
+        raise_attribute_error(
+            tx, f"'{py_type.__name__}' object has no attribute '{name}'"
+        )
 
     # Step 6: __getattr__ fallback.
     getattr_result = obj.call_getattr_fallback(tx, name)
@@ -2779,39 +2945,22 @@ def generic_getattr(
     to obj.tp_getattro_impl(tx, name).  On NotImplementedError, falls back
     to GetAttrVariable (deferred resolution).
     """
-    from .user_defined import is_data_descriptor
-
     # NOTE [Tensor "grad" and "_grad" attr]
     if obj.is_tensor() and name == "_grad":
         name = "grad"
 
     # Side effects: check for pending attribute mutations.
     if tx.output.side_effects.has_pending_mutation_of_attr(obj, name):
-        if not isinstance(obj, variables.UserDefinedObjectVariable):
+        if not isinstance(obj, variables.UserDefinedObjectVariable) and not issubclass(
+            obj.python_type(), type
+        ):
             is_module = isinstance(obj, variables.PythonModuleVariable)
             value = tx.output.side_effects.load_attr(obj, name, deleted_ok=is_module)
             if isinstance(value, variables.DeletedVariable):
                 if default is _NO_DEFAULT:
                     raise_observed_exception(AttributeError, tx)
                 return default  # type: ignore[return-value]
-            # A pending store of a descriptor onto a class lands in cls.__dict__,
-            # so reading it back has to run tp_descr_get the way type_getattro
-            # does -- otherwise `C.h = staticmethod(f); type(C.h)` reports
-            # staticmethod instead of function.
-            if isinstance(
-                value, (variables.StaticMethodVariable, variables.ClassMethodVariable)
-            ):
-                return value.tp_descr_get_impl(tx, obj, obj)
             return value
-        if tx.output.side_effects.has_pending_mutation_of_attr(
-            obj, name, AttrMutationKind.INSTANCE_DICT
-        ):
-            value = tx.output.side_effects.load_attr(obj, name, deleted_ok=True)
-            type_attr = obj.lookup_class_mro_attr(name)
-            if not isinstance(value, variables.DeletedVariable) and (
-                type_attr is NO_SUCH_SUBOBJ or not is_data_descriptor(type_attr)
-            ):
-                return value
 
     # Handle default for getattr(obj, name, default).
     if default is not _NO_DEFAULT:
@@ -2896,7 +3045,13 @@ def generic_hasattr_str(
                 and inspect.getattr_static(obj.value, name, NO_SUCH_SUBOBJ)
                 is NO_SUCH_SUBOBJ
             )
-            if obj.source and not found_by_user_getattr:
+            lookup = lookup_mro_attr(
+                tx,
+                obj.python_type(),
+                name,
+                TypeSource(obj.source) if obj.source else None,
+            )
+            if obj.source and not found_by_user_getattr and not lookup.modified:
                 install_guard(
                     obj.source.make_guard(
                         functools.partial(GuardBuilder.HASATTR, attr=name)
@@ -2907,7 +3062,10 @@ def generic_hasattr_str(
         tx.exn_vt_stack.clear_current_exception()
         # No CPython analogue. A False answer rests on the attribute staying
         # absent, and nothing else guards that.
-        if obj.source:
+        lookup = lookup_mro_attr(
+            tx, obj.python_type(), name, TypeSource(obj.source) if obj.source else None
+        )
+        if obj.source and not lookup.modified:
             install_guard(
                 obj.source.make_guard(
                     functools.partial(GuardBuilder.HASATTR, attr=name)
