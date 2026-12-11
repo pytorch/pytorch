@@ -1642,8 +1642,6 @@ py::object dispatchDTensorOp(
   const auto& schema_arguments = schema.arguments();
   // Inplace ops end in '_' and have a writable first positional argument.
   // Inplace takes precedence over writable keyword-only arguments.
-  // Keep in sync with OpSchema.is_inplace_op/is_out_variant_op in
-  // torch/distributed/tensor/_op_schema.py.
   const bool is_inplace_op = !operator_name.name.empty() &&
       operator_name.name.back() == '_' && !schema_arguments.empty() &&
       !schema_arguments.front().kwarg_only() &&

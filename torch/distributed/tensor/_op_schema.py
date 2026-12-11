@@ -581,8 +581,6 @@ class OpSchema:
 
     def is_inplace_op(self) -> bool:
         # Inplace ops end in "_" and have a writable first positional argument.
-        # Keep in sync with dispatchDTensorOp in
-        # torch/csrc/autograd/python_variable.cpp.
         schema = self.op._schema
         if not schema.name.endswith("_"):
             return False
