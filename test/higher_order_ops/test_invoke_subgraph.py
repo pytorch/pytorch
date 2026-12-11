@@ -5222,18 +5222,7 @@ class GraphModule(torch.nn.Module):
                 return Box(children[0], mode.mode)
             return Box(children[0], 2 if mode is first else 5)
 
-        pytree.register_pytree_node(Box, flatten, unflatten)
-        self.addCleanup(self._cleanup_pytree_registration, Box)
-
-        @nested_compile_region
-        def region(x, box):
-            return x + box.mode + box.value
-
-        def fn(x, a, b):
-            return region(x, box=a), region(x, box=b), region(x, box=a)
-
-        x = torch.ones(1)
-        self._reuse_runner(fn)(x, Box(x, 2), Box(x, 5), traces=2)
+        self._check_pytree_context_reuse(Box, flatten, unflatten, 2, 5, traces=2)
 
     def test_subgraph_reuse_kwargs_skips_unrelated_mutations(self):
         @nested_compile_region
@@ -5299,6 +5288,24 @@ class GraphModule(torch.nn.Module):
 
         self._reuse_runner(fn)(torch.ones(1), traces=2)
 
+    def _check_pytree_context_reuse(
+        self, box_type, flatten, unflatten, first, second, *, traces
+    ):
+        pytree.register_pytree_node(box_type, flatten, unflatten)
+        self.addCleanup(self._cleanup_pytree_registration, box_type)
+
+        @nested_compile_region
+        def region(x, box):
+            return x + box.mode + box.value
+
+        def fn(x, a, b):
+            return region(x, box=a), region(x, box=b), region(x, box=a)
+
+        x = torch.ones(1)
+        self._reuse_runner(fn)(
+            x, box_type(x, first), box_type(x, second), traces=traces
+        )
+
     @parametrize("cyclic", [False, True])
     def test_subgraph_reuse_pytree_context_aliases(self, cyclic):
         @dataclass
@@ -5318,18 +5325,9 @@ class GraphModule(torch.nn.Module):
             left, right = context["pair"]
             return Box(children[0], 2 if left is right else 5)
 
-        pytree.register_pytree_node(Box, flatten, unflatten)
-        self.addCleanup(self._cleanup_pytree_registration, Box)
-
-        @nested_compile_region
-        def region(x, box):
-            return x + box.mode + box.value
-
-        def fn(x, a, b):
-            return region(x, box=a), region(x, box=b), region(x, box=a)
-
-        x = torch.ones(1)
-        self._reuse_runner(fn)(x, Box(x, 2), Box(x, 5), traces=3 if cyclic else 2)
+        self._check_pytree_context_reuse(
+            Box, flatten, unflatten, 2, 5, traces=3 if cyclic else 2
+        )
 
     @parametrize("context_kind", ["set", "frozenset", "sparse", "nested"])
     def test_subgraph_reuse_pytree_set_context_order(self, context_kind):
@@ -5360,18 +5358,9 @@ class GraphModule(torch.nn.Module):
                 context = context[0]
             return Box(children[0], next(iter(context)))
 
-        pytree.register_pytree_node(Box, flatten, unflatten)
-        self.addCleanup(self._cleanup_pytree_registration, Box)
-
-        @nested_compile_region
-        def region(x, box):
-            return x + box.mode + box.value
-
-        def fn(x, a, b):
-            return region(x, box=a), region(x, box=b), region(x, box=a)
-
-        x = torch.ones(1)
-        self._reuse_runner(fn)(x, Box(x, first), Box(x, second), traces=2)
+        self._check_pytree_context_reuse(
+            Box, flatten, unflatten, first, second, traces=2
+        )
 
     def test_subgraph_reuse_dataclass_pytree_arg(self):
         """Reuse must work for args that are registered pytree dataclasses.

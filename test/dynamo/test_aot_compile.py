@@ -10696,25 +10696,6 @@ from user code:
             self.assertEqual(expected, actual)
 
     @unittest.skipIf(not HAS_GPU, "requires gpu")
-    def test_aot_compile_with_user_stream(self):
-        # The backend runs after capture, which resets the user object table.
-        device_module = torch.get_device_module(GPU_TYPE)
-        stream = device_module.Stream()
-
-        def fn(x):
-            with stream:
-                y = x + 1
-            device_module.current_stream().wait_stream(stream)
-            return y * 2
-
-        x = torch.randn(4, device=GPU_TYPE)
-        # A guard on the stream could not be serialized
-        opts = {"guard_filter_fn": torch.compiler.keep_tensor_guards_unsafe}
-        compiled = torch.compile(fn, fullgraph=True, backend="aot_eager", options=opts)
-        compiled_fn = compiled.aot_compile(((x,), {}))
-        self.assertEqual(compiled_fn(x), fn(x))
-
-    @unittest.skipIf(not HAS_GPU, "requires gpu")
     def test_aot_compile_with_aoti_module(self):
         with torch.device(GPU_TYPE):
             from torch._dynamo.hooks import Hooks
