@@ -332,6 +332,97 @@ class TestInvokeSubgraph(TestCase):
 
         self.assertIn("invoke_subgraph", traced.code)
 
+    def test_conj_and_neg_view_operands_training(self):
+        """Regression test for #209143: lazily-conjugated / negated tensor
+        operands must fall through DispatchKey.Conjugate and DispatchKey.Negative
+        on HigherOrderOperators during forward/backward tracing and execution."""
+
+        @nested_compile_region
+        def reg(x, w):
+            h = x @ w
+            c = torch.view_as_complex(h.reshape(h.shape[0], -1, 2).contiguous())
+            c2 = c * torch.conj(c) + c * (0.5 + 0.3j)
+            return torch.view_as_real(c2).reshape_as(h)
+
+        def fn(x, w):
+            return reg(x, w) + reg(x * 0.5, w)
+
+        torch.manual_seed(0)
+        x_ref = torch.randn(8, 16, requires_grad=True)
+        w_ref = torch.randn(16, 16, requires_grad=True)
+        out_ref = fn(x_ref, w_ref)
+        out_ref.sum().backward()
+
+        x = x_ref.detach().clone().requires_grad_(True)
+        w = w_ref.detach().clone().requires_grad_(True)
+        cfn = torch.compile(fn, backend="aot_eager")
+        out = cfn(x, w)
+        out.sum().backward()
+
+        self.assertEqual(out, out_ref)
+        self.assertEqual(x.grad, x_ref.grad)
+        self.assertEqual(w.grad, w_ref.grad)
+
+    def test_mixed_conj_and_neg_operands_same_region(self):
+        @nested_compile_region
+        def reg(z):
+            return z * (1.0 + 2.0j)
+
+        def fn_conj(c):
+            return reg(c) + reg(torch.conj(c))
+
+        def fn_neg(c):
+            return reg(c) + reg(c._neg_view())
+
+        for fn in (fn_conj, fn_neg):
+            z_ref = torch.randn(4, 4, dtype=torch.complex64, requires_grad=True)
+            out_ref = fn(z_ref)
+            out_ref.abs().sum().backward()
+
+            z = z_ref.detach().clone().requires_grad_(True)
+            torch._dynamo.reset()
+            cfn = torch.compile(fn, backend="aot_eager")
+            out = cfn(z)
+            out.abs().sum().backward()
+
+            self.assertEqual(out, out_ref)
+            self.assertEqual(z.grad, z_ref.grad)
+
+    def test_fake_tensor_and_cond_with_conj_and_neg_operands(self):
+        from torch._higher_order_ops.invoke_subgraph import invoke_subgraph
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        def sub(z):
+            return (torch.ops.aten._conj.default(z) * 2,)
+
+        with FakeTensorMode():
+            c = torch.randn(4, 4, dtype=torch.complex64)
+            (r_conj,) = invoke_subgraph(sub, "sub_conj", torch.conj(c))
+            (r_neg,) = invoke_subgraph(sub, "sub_neg", c._neg_view())
+            self.assertEqual(r_conj.shape, c.shape)
+            self.assertFalse(r_conj.is_conj())
+            self.assertEqual(r_neg.shape, c.shape)
+            self.assertFalse(r_neg.is_neg())
+
+        def fn_cond(pred, c):
+            return torch.cond(
+                pred, lambda x: x * 2.0, lambda x: x * 3.0, (torch.conj(c),)
+            )
+
+        for pred_val in (True, False):
+            z_ref = torch.randn(4, 4, dtype=torch.complex64, requires_grad=True)
+            pred = torch.tensor(pred_val)
+            out_ref = fn_cond(pred, z_ref)
+            out_ref.abs().sum().backward()
+
+            z = z_ref.detach().clone().requires_grad_(True)
+            torch._dynamo.reset()
+            out = torch.compile(fn_cond, backend="aot_eager")(pred, z)
+            out.abs().sum().backward()
+
+            self.assertEqual(out, out_ref)
+            self.assertEqual(z.grad, z_ref.grad)
+
 
 @skipIfTorchDynamo("Not a torch._dynamo test")
 @torch._dynamo.config.patch(canonicalize_output_graph_node_order=True)
