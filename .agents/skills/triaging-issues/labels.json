@@ -167,6 +167,10 @@
       "description": "Compilation mechanism or time spent in (re)compilation, tracing, startup"
     },
     {
+      "name": "compile-cache",
+      "description": "Compile caches: FX graph cache, AOTAutograd cache, autotune local/remote cache, standalone compile/precompile artifacts and Triton kernel bundling. Cache misses, stale or corrupted cache hits, cache-key problems, cold vs warm compile differences."
+    },
+    {
       "name": "module: compiled autograd",
       "description": "Issues in the compiled autograd subsystem (torch/csrc/autograd/compiled_autograd.*, torch/_dynamo/compiled_autograd.py). This is the system that compiles the autograd backward graph with Dynamo+Inductor. Do NOT apply just because 'autograd' appears in the issue — use 'module: aotdispatch' for AOTAutograd tracing/partitioning issues, and 'module: autograd' for eager autograd issues."
     },
@@ -221,6 +225,10 @@
     {
       "name": "module: cuda graphs",
       "description": "Ability to capture and then replay streams of CUDA kernels"
+    },
+    {
+      "name": "module: compiled streams",
+      "description": "torch.compile support for CUDA streams and events (stream context managers, record/wait_stream, event ops) traced into the graph; wrong synchronization or ordering across streams under compile."
     },
     {
       "name": "module: CUDACachingAllocator",
@@ -445,6 +453,314 @@
     {
       "name": "module: inductor",
       "description": "Issues in the TorchInductor code generation backend (torch/_inductor/). Covers kernel codegen, scheduling, fusion, and inductor-specific caching (TORCHINDUCTOR_* env vars). Do NOT apply just because the user mentions 'inductor cache' or 'torch.compile' — if the traceback points to _aot_autograd/ or _functorch/, use 'module: aotdispatch' instead."
+    },
+    {
+      "name": "inductor: compile on one rank",
+      "description": "Compile-on-one-rank (CooR): compiling once on one rank and reusing artifacts across ranks; device-as-parameter codegen; compiled artifacts or cache keys that differ between ranks."
+    },
+    {
+      "name": "inductor: compile worker pools",
+      "description": "Inductor parallel compile workers: subprocess pools, compile_threads / TORCHINDUCTOR_COMPILE_THREADS, worker startup failures, hangs, crashes or leaked processes in async compile."
+    },
+    {
+      "name": "inductor: cutedsl backend",
+      "description": "Inductor CuTeDSL backend (codegen/cutedsl): CuTeDSL GEMM and grouped-mm templates, epilogue emission, compile or cache failures of CuTeDSL kernels."
+    },
+    {
+      "name": "inductor: flex gemm",
+      "description": "Flex GEMM in Inductor: its lowering, template search, output layout and epilogue analysis."
+    },
+    {
+      "name": "inductor: loop ordering",
+      "description": "Inductor loop reordering and reindexing (loop_ordering_after_fusion): wrong or poorly coalesced iteration order, fusion missed because loop orders differ."
+    },
+    {
+      "name": "inductor: nested reductions",
+      "description": "Inductor nested reductions (triton.nested_reduction): fusing a small inner reduction into an outer one, e.g. rmsnorm or block-wise amax patterns."
+    },
+    {
+      "name": "inductor: scheduler and fusion",
+      "description": "Inductor scheduler and fusion: fusion decisions and legality, missed or bad fusions, dependency tracking, node ordering, scheduler.py crashes."
+    },
+    {
+      "name": "inductor: tiling",
+      "description": "Inductor tiling selection for pointwise and reduction kernels (prefer_nd_tiling, 2D/3D tiling): poor tiling choice, uncoalesced access, tiling preventing fusion."
+    },
+    {
+      "name": "inductor: complex dtypes",
+      "description": "Complex dtypes (complex64/complex128, view_as_real/view_as_complex) under Inductor: wrong results or lowering failures for complex tensors."
+    },
+    {
+      "name": "inductor: collective bucketing",
+      "description": "Inductor collective bucketing passes (bucket_all_gathers_fx, bucket_reduce_scatters_fx, bucket_all_reduces_fx), DDP allreduce fusion and FSDP collective passes."
+    },
+    {
+      "name": "inductor: distributed fx passes",
+      "description": "Inductor distributed FX pass infrastructure: comm decomposition, in-place collective functionalization, SPMD checks and distributed pass config."
+    },
+    {
+      "name": "inductor: comm and memory reordering",
+      "description": "Inductor reordering for compute/communication overlap and peak memory (reorder_for_compute_comm_overlap, reorder_for_peak_memory)."
+    },
+    {
+      "name": "inductor: overlap scheduler",
+      "description": "Inductor overlap scheduler (fx_passes/overlap_scheduling.py), manual overlap scheduling and overlap-preserving bucketing: collectives not overlapped with compute, or wrong ordering."
+    },
+    {
+      "name": "inductor: runtime estimation",
+      "description": "Inductor runtime and memory estimation for nodes and collectives, used by reordering, bucketing and overlap decisions."
+    },
+    {
+      "name": "inductor: slice scatter chunking",
+      "description": "Inductor pass rewriting full-coverage slice_scatter chains (from manual chunking) into cat or copy_ to reduce peak memory."
+    },
+    {
+      "name": "inductor: scaled mm and grouped mm",
+      "description": "Inductor lowering and autotune choices for torch._scaled_mm (fp8, mx formats) and grouped mm (_grouped_mm, _scaled_grouped_mm)."
+    },
+    {
+      "name": "inductor: templates",
+      "description": "Inductor template infrastructure: Triton GEMM/conv templates, template configs, and epilogue/prologue fusion into templates under max_autotune."
+    },
+    {
+      "name": "inductor: tma and block pointers",
+      "description": "TMA tensor descriptors, persistent TMA matmul templates and block pointers in Inductor Triton codegen (use_block_ptr, use_tensor_descriptor, enable_persistent_tma_matmul)."
+    },
+    {
+      "name": "inductor: split cat passes",
+      "description": "Inductor split/cat normalization and simplification FX passes (split_cat_fx_passes, on by default)."
+    },
+    {
+      "name": "inductor: group and batch fusion",
+      "description": "Inductor group and batch fusion passes (pre_grad_fusion_options / post_grad_fusion_options), batch linear and batch pointwise fusion."
+    },
+    {
+      "name": "inductor: pdl",
+      "description": "Programmatic dependent launch (PDL) for Inductor-generated Triton kernels (triton.enable_pdl / TORCHINDUCTOR_ENABLE_PDL)."
+    },
+    {
+      "name": "inductor: cutlass",
+      "description": "Inductor CUTLASS GEMM backend (max_autotune_gemm_backends containing CUTLASS): kernel generation, build/compile and cache, EVT epilogue fusion."
+    },
+    {
+      "name": "inductor: nvgemm",
+      "description": "Inductor NVGEMM backend: choice generation, kernel codegen and compile, epilogue fusion, vendored NVGEMM kernels."
+    },
+    {
+      "name": "inductor: jagged lowerings",
+      "description": "Inductor lowerings for jagged / nested tensors (NJT, jagged layout ops)."
+    },
+    {
+      "name": "inductor: native matmul",
+      "description": "Inductor native matmul (triton.native_matmul): matmuls emitted as tl.dot inside generated Triton kernels instead of extern or template calls."
+    },
+    {
+      "name": "inductor: combo kernels",
+      "description": "Inductor combo kernels (combo_kernels): horizontally combining independent kernels into one launch; partitioning, codegen and grid bugs."
+    },
+    {
+      "name": "inductor: mix order reductions",
+      "description": "Inductor mix-order reductions (triton.mix_order_reduction): fusing reductions over different dims, e.g. layernorm/rmsnorm backward."
+    },
+    {
+      "name": "inductor: pad mm",
+      "description": "Inductor pad-mm pass (shape_padding): padding matmul operands to aligned shapes."
+    },
+    {
+      "name": "inductor: subgraph compilation",
+      "description": "Inductor nested region / subgraph compilation, pointwise subgraph lowering and subgraph autotune choices (e.g. decompose-K)."
+    },
+    {
+      "name": "inductor: triton autotuner",
+      "description": "Inductor's Triton autotuner and config heuristics (runtime/triton_heuristics.py): pointwise/reduction config selection, coordinate_descent_tuning, multi-kernel selection, autotune failures."
+    },
+    {
+      "name": "inductor: triton launcher",
+      "description": "Inductor Triton kernel launchers: static CUDA/Triton launcher (use_static_cuda_launcher), launcher generation and Triton version compatibility."
+    },
+    {
+      "name": "inductor: autotune subprocess",
+      "description": "max_autotune precompilation and the autotune subprocess pool (autotune_in_subproc): benchmark worker crashes, hangs, CUDA errors isolated in subprocess autotuning."
+    },
+    {
+      "name": "inductor: compile-time benchmarking",
+      "description": "Timing done while compiling to choose between options: max_autotune template/extern choice benchmarking (select_algorithm, autotune_process), benchmark-based fusion decisions (benchmark_fusion, benchmark_epilogue_fusion), and the Benchmarker utility they use (runtime/benchmarking.py). Autotune picking a slower kernel, noisy or failing autotune timings."
+    },
+    {
+      "name": "inductor: runtime benchmarking",
+      "description": "Timing of compiled code when it runs: first-call Triton config benchmarking and coordinate_descent_tuning, and the benchmark harness in generated output code (benchmark_compiled_module, per-kernel benchmarks, running output_code.py directly)."
+    },
+    {
+      "name": "inductor: autotune selection",
+      "description": "Inductor choice selection for max_autotune (select_algorithm, choice callers, template enablement, lookup table): which backends/templates are considered and why."
+    },
+    {
+      "name": "inductor: autoheuristic",
+      "description": "AutoHeuristic learned heuristics infrastructure (autoheuristic_use / collection modes)."
+    },
+    {
+      "name": "inductor: async compile",
+      "description": "Async and out-of-process compile: compiling FX graphs or kernels in the background or in a separate process (async compile modes, out-of-process FX compile)."
+    },
+    {
+      "name": "inductor: bitwise fidelity",
+      "description": "Matching eager numerics bit-for-bit or closely: strict/eager numerics modes, reduction ordering, emulate_precision_casts, upcasting/downcasting differences vs eager."
+    },
+    {
+      "name": "inductor: batch invariance",
+      "description": "Batch-invariant mode (config.batch_invariant): results for a row must not depend on batch size or other rows; implies deterministic choices."
+    },
+    {
+      "name": "inductor: collective lowerings",
+      "description": "Lowerings for c10d functional collectives (all_reduce, all_gather, reduce_scatter, wait_tensor) in Inductor."
+    },
+    {
+      "name": "inductor: compile_fx pipeline",
+      "description": "compile_fx entry and inner compile pipeline: graph partitioning hooks, forward/backward compile, inference vs training paths, compile_fx crashes before lowering."
+    },
+    {
+      "name": "inductor: control dependencies",
+      "description": "Control-dependency ops (control_deps HOP) and their handling in post-grad passes and scheduling."
+    },
+    {
+      "name": "inductor: cpp builder",
+      "description": "Inductor C++ build toolchain (cpp_builder): compiler/linker flags, include paths, nvcc options, C++ compile failures for cpp_wrapper and AOTI builds."
+    },
+    {
+      "name": "inductor: dependency analysis",
+      "description": "Inductor read/write dependency analysis (dependencies.py) and the fake tensor metadata updater for FX passes."
+    },
+    {
+      "name": "inductor: dtype and numerics",
+      "description": "Dtype promotion, low-precision (fp16/bf16/fp8) legalization and per-op numerics in Inductor lowerings: wrong output dtype, overflow, precision loss from lowering."
+    },
+    {
+      "name": "inductor: mutation and effects ir",
+      "description": "Mutation, aliasing and side-effect tracking in Inductor IR (mutated buffers, effectful ops, ordering of mutations)."
+    },
+    {
+      "name": "inductor: extern kernels and fallbacks",
+      "description": "Extern kernel IR and codegen (calls into aten/library kernels from generated code) and fallback policy: which ops fall back to eager (make_fallback, implicit fallbacks), Inductor custom prims."
+    },
+    {
+      "name": "inductor: fx pass infra",
+      "description": "Inductor FX pass infrastructure: pass config, custom pass API (post_grad_custom_pre_pass etc.) and FX graph utilities."
+    },
+    {
+      "name": "inductor: fx ir wrapper",
+      "description": "FX-IR wrapper backend (wrapper_fxir): emitting the Inductor wrapper as an FX graph, buffer lifecycle in that backend."
+    },
+    {
+      "name": "inductor: gemm lowerings",
+      "description": "Lowerings for mm, bmm, addmm, baddbmm, conv and decompose-K that generate autotune choices; extern vs template GEMM selection."
+    },
+    {
+      "name": "inductor: graph lowering",
+      "description": "GraphLowering driver (graph.py): FX node to IR lowering loop, constants, runtime asserts, buffer realization; crashes in graph.py run_node."
+    },
+    {
+      "name": "inductor: index analysis",
+      "description": "Index expression propagation and simplification, value ranges and index dtype analysis."
+    },
+    {
+      "name": "inductor: layout constraints",
+      "description": "Input alignment assumptions, layout constraints for ops (needs_fixed_stride_order etc.) and preserving output strides to match eager."
+    },
+    {
+      "name": "inductor: ir",
+      "description": "Core Inductor IR (ir.py): IR nodes, LoopBody, layouts and views; crashes inside IR construction."
+    },
+    {
+      "name": "inductor: joint graph passes",
+      "description": "Joint-graph passes: constant-based no-op removal, redundant view/convert removal, joint-graph patterns run before partitioning."
+    },
+    {
+      "name": "inductor: kernel provenance",
+      "description": "Kernel naming and provenance tracking (mapping generated kernels back to FX nodes / source lines)."
+    },
+    {
+      "name": "inductor: lowerings",
+      "description": "Operator lowerings (lowering.py): pointwise, indexing/scatter, pooling/upsample, reductions, foreach. Missing lowering or wrong result for a specific aten op."
+    },
+    {
+      "name": "inductor: memory planning",
+      "description": "Buffer reuse and memory planning in generated code: buffer reuse bugs, unexpected peak memory from the wrapper's allocation plan."
+    },
+    {
+      "name": "inductor: micro pipeline tp",
+      "description": "Micro-pipeline tensor parallel pass (fused all_gather/reduce_scatter + matmul via symmetric memory)."
+    },
+    {
+      "name": "inductor: noop removal",
+      "description": "No-op removal pass: ops removed as no-ops (e.g. identity views, x + 0) and resulting aliasing issues."
+    },
+    {
+      "name": "inductor: pattern matcher",
+      "description": "Inductor pattern matcher engine (pattern_matcher.py): pattern tracing, serialization, replacement failures."
+    },
+    {
+      "name": "inductor: post grad passes",
+      "description": "Post-grad pass driver and rewrites (fx_passes/post_grad.py)."
+    },
+    {
+      "name": "inductor: pre grad passes",
+      "description": "Pre-grad pass pipeline and pre-grad patterns (fx_passes/pre_grad.py; discouraged, use at your own risk)."
+    },
+    {
+      "name": "inductor: python wrapper",
+      "description": "Python wrapper codegen (codegen/wrapper.py): the generated call() function, buffer allocation, kernel launches; errors in output_code.py."
+    },
+    {
+      "name": "inductor: rng",
+      "description": "Random number generation under Inductor: rand/randn/dropout lowerings, replace_random, Philox seeds and offsets, RNG differences vs eager."
+    },
+    {
+      "name": "inductor: atomic contention",
+      "description": "Partitioned scatter to reduce atomic contention in scatter_add / index_put with accumulate."
+    },
+    {
+      "name": "inductor: reductions",
+      "description": "Reduction codegen and policy: split/persistent/cooperative reductions, Triton reduction and scan codegen, reduction configs."
+    },
+    {
+      "name": "inductor: test infra",
+      "description": "Inductor test utilities and the config fuzzer (not bugs found by fuzzing; those use topic: fuzzer plus the relevant topic)."
+    },
+    {
+      "name": "inductor: runtime cache",
+      "description": "Runtime cache backends, cache key encoders and memoizers used by Inductor at runtime."
+    },
+    {
+      "name": "inductor: runtime debug checks",
+      "description": "Runtime debug checks and support utilities in generated code (assert checks, NaN checks, debug utilities)."
+    },
+    {
+      "name": "inductor: sdpa pattern fusion",
+      "description": "Inductor pattern rewrite of hand-written attention (matmul-softmax-matmul) into scaled_dot_product_attention (fuse_attention.py)."
+    },
+    {
+      "name": "inductor: triton codegen",
+      "description": "Triton kernel codegen (codegen/triton.py): load/store indexing, masks, range trees, index dtype; invalid or failing generated Triton code."
+    },
+    {
+      "name": "inductor: triton pointwise ops",
+      "description": "Triton pointwise op codegen, printer and dtype handling (libdevice/math ops, bucketize, casts)."
+    },
+    {
+      "name": "inductor: sort and scan",
+      "description": "sort, argsort, median, isin, searchsorted, cumsum/cumprod and other scans under Inductor (scan IR, split-scan codegen)."
+    },
+    {
+      "name": "inductor: views and strides",
+      "description": "as_strided, storage offsets, view/reinterpret handling and size/stride asserts (assert_size_stride failures) in Inductor."
+    },
+    {
+      "name": "inductor: aot autograd boundary",
+      "description": "Inductor/AOTAutograd boundary: donated buffers, saved activations, input mutation/aliasing metadata, static inputs and output strides handed between them."
+    },
+    {
+      "name": "inductor: layout and padding",
+      "description": "channels_last layout optimization and padding (comprehensive_padding, pad_channels_last, inplace_padding)."
     },
     {
       "name": "module: infallible views",
@@ -1125,6 +1441,10 @@
     {
       "name": "topic: fuzzer",
       "description": ""
+    },
+    {
+      "name": "topic: inductor halide backend",
+      "description": "Inductor Halide backend (cpu_backend/cuda_backend='halide', off by default): Halide codegen, compile and runtime."
     },
     {
       "name": "triage review",
