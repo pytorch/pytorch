@@ -9410,6 +9410,15 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         self.assertTrue(same(b_grad, torch.tensor([0.0, 0.0])))
         self.assertEqual(cnts.frame_count, 1)
 
+    @parametrize("cls", [torch.nn.Parameter, torch.nn.Buffer, torch.Generator])
+    def test_torch_metaclass_instancecheck_on_traced_list(self, cls):
+        def fn(x):
+            value = [x]
+            return x + (2 if isinstance(value, cls) else 1)
+
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
     def test_torch_nn_parameter_isinstance(self):
         def fn(x):
             a = torch.nn.Parameter(torch.rand(2, 3))

@@ -47,10 +47,12 @@ from torch._dynamo.source import (
     GetItemSource,
     GlobalSource,
     LocalSource,
+    TypeMROSource,
     TypeSource,
 )
 from torch._dynamo.types import GuardFilterEntry
 from torch._guards import ChainedSource, Guard
+from torch.compiler.precompile import capture
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
@@ -281,7 +283,365 @@ _RISKY_DROP_CASES = {
 }  # fmt: skip
 
 
+class _MROChoice(enum.Enum):
+    FIRST = 1
+    SECOND = 2
+
+
+class _MROBase:
+    scale = 1
+
+
+class _MROOther:
+    scale = 7
+
+
+class _MROLeft(_MROBase):
+    pass
+
+
+class _MRORight(_MROBase):
+    pass
+
+
+class _MROList(list):
+    pass
+
+
+class _MRODict(dict):
+    pass
+
+
+class _MROTupleTypes:
+    class Base(typing.NamedTuple):
+        field: int
+        scale = 1
+
+
+class _MROTupleInput(_MROTupleTypes.Base):
+    pass
+
+
+class _DispatchPoint(collections.namedtuple("_DispatchPoint", ("x", "y"))):
+    __slots__ = ()
+    scale = 1
+
+
+def _dispatch_scale(x, point):
+    return x + point.scale
+
+
+def _dispatch_scale_and_missing(x, point):
+    return x + point.scale + getattr(point, "missing", 1)
+
+
+def _original_getattr(self, name):
+    raise AttributeError(name)
+
+
+class _DynamicMROInput(type("_DynamicMROBase", (), {"scale": 1})):
+    pass
+
+
+class _OtherDynamicMROInput(_DynamicMROInput.__base__):
+    pass
+
+
+def _mro_sum(x, left, right):
+    return x + left.scale + right.scale
+
+
+class _MROCheckMeta(type):
+    def __instancecheck__(cls, obj):
+        return type(obj).__base__.__name__ == "_DynamicMROBase"
+
+
+class _MROCheck(metaclass=_MROCheckMeta):
+    __instancecheck__ = None  # special method lookup bypasses the class namespace
+
+
+def _check_mro_hook(x, obj):
+    return x + (3 if isinstance(obj, (int, _MROCheck)) else 5)
+
+
+def _is_base_instance(x, obj):
+    return x + (3 if isinstance(obj, _MROBase) else 5)
+
+
+def _is_base_subclass(x, klass):
+    return x + (3 if issubclass(klass, _MROBase) else 5)
+
+
 class TestPrecompilePackage(torch._inductor.test_case.TestCase):
+    @parametrize("change", ["getattribute", "add_getattr", "replace_getattr"])
+    def test_inline_base_attribute_dispatch_before_reload(self, change):
+        point = _DispatchPoint(1, 2)
+        x = torch.ones(1)
+        fn = _dispatch_scale_and_missing if change == "add_getattr" else _dispatch_scale
+        if change == "replace_getattr":
+            _DispatchPoint.__base__.__getattr__ = _original_getattr
+            self.addCleanup(delattr, _DispatchPoint.__base__, "__getattr__")
+        compiled = _aot_compile(fn, x, point)
+        data = AOTCompiledFunction.serialize(compiled).serialized_data
+        self.assertTrue(compiled.guard_check(x, point))
+        self.assertEqual(compiled(x, point), fn(x, point))
+
+        def replacement(self, name):
+            if name in ("scale", "missing"):
+                return 7
+            return object.__getattribute__(self, name)
+
+        new_base = collections.namedtuple("Replacement", ("x", "y"))
+        hook = "__getattribute__" if change == "getattribute" else "__getattr__"
+        setattr(new_base, hook, replacement)
+        self.addCleanup(setattr, _DispatchPoint, "__bases__", _DispatchPoint.__bases__)
+        _DispatchPoint.__bases__ = (new_base,)
+        self.assertFalse(compiled.guard_check(x, point))
+        loaded = AOTCompiledFunction.deserialize(data, guard_globals=globals())
+        self.assertFalse(loaded.guard_check(x, point))
+
+    @parametrize("instance_type", [_MROBase, _MROLeft])
+    @parametrize(
+        "kind", ["scalar", "tuple", "list", "dict", "set", "attribute", "enum", "class"]
+    )
+    def test_class_attribute_changed_before_reload(self, instance_type, kind):
+        def fn(x, obj):
+            if kind in ("tuple", "list", "dict"):
+                return x + obj.scale[0]
+            if kind == "set":
+                return x + len(obj.scale)
+            if kind == "attribute":
+                return x + obj.scale[0].value
+            if kind == "class":
+                return x + (1 if obj.scale is _MROLeft else 7)
+            if kind == "enum":
+                return x + (1 if obj.scale is _MROChoice.FIRST else 7)
+            return x + obj.scale
+
+        x, obj = torch.ones(1), instance_type()
+        initial, changed = {
+            "scalar": (1, 7),
+            "tuple": ((1, threading.Lock()), (7, None)),
+            "list": ([1, threading.Lock()], [7, None]),
+            "dict": ({0: 1, 1: threading.Lock()}, {0: 7, 1: None}),
+            "set": ({threading.Lock()}, {threading.Lock(), threading.Lock()}),
+            "attribute": (
+                (types.SimpleNamespace(value=1),),
+                (types.SimpleNamespace(value=7),),
+            ),
+            "enum": (_MROChoice.FIRST, _MROChoice.SECOND),
+            "class": (_MROLeft, _MRORight),
+        }[kind]
+        with mock.patch.object(_MROBase, "scale", initial):
+            compiled = _aot_compile(fn, x, obj)
+            data = AOTCompiledFunction.serialize(compiled).serialized_data
+            with mock.patch.object(_MROBase, "scale", changed):
+                self.assertFalse(compiled.guard_check(x, obj))
+                loaded = AOTCompiledFunction.deserialize(data, guard_globals=globals())
+                self.assertFalse(loaded.guard_check(x, obj))
+            self.assertTrue(loaded.guard_check(x, obj))
+            self.assertEqual(loaded(x, obj), fn(x, obj))
+
+    def test_custom_instancecheck_requires_nonportable_mro(self):
+        x, obj = torch.ones(1), _DynamicMROInput()
+        compiled = torch.compile(_check_mro_hook, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(x, obj), x + 3)
+        with self.assertRaisesRegex(PackageError, "requires importable MRO bases"):
+            _aot_compile(_check_mro_hook, x, obj)
+        self.addCleanup(
+            setattr, _DynamicMROInput, "__bases__", _DynamicMROInput.__bases__
+        )
+        _DynamicMROInput.__bases__ = (_MROOther,)
+        self.assertEqual(compiled(x, obj), x + 5)
+
+    @parametrize("check_subclass", [False, True])
+    def test_folded_type_check_after_reparent(self, check_subclass):
+        x = torch.ones(1)
+        fn, arg = (
+            (_is_base_subclass, _MROLeft)
+            if check_subclass
+            else (_is_base_instance, _MROLeft())
+        )
+        compiled = _aot_compile(fn, x, arg)
+        data = AOTCompiledFunction.serialize(compiled).serialized_data
+        self.addCleanup(setattr, _MROLeft, "__bases__", _MROLeft.__bases__)
+        _MROLeft.__bases__ = (_MROOther,)
+        self.assertEqual(fn(x, arg), x + 5)
+        self.assertFalse(compiled.guard_check(x, arg))
+        loaded = AOTCompiledFunction.deserialize(data, guard_globals=globals())
+        self.assertFalse(loaded.guard_check(x, arg))
+        _MROLeft.__bases__ = (_MROBase,)
+        self.assertTrue(loaded.guard_check(x, arg))
+        self.assertEqual(loaded(x, arg), x + 3)
+
+    def test_class_attribute_type_changed_before_nested_reload(self):
+        calls = []
+
+        class Replacement:
+            @property
+            def child(self):
+                calls.append("child")
+                raise RuntimeError("unexpected child lookup")
+
+        def fn(x, obj):
+            return x + (7 if hasattr(obj.scale.child, "flag") else 3)
+
+        x, obj, holder = torch.ones(1), _MROLeft(), _MROOther()
+        holder.child = _MROOther()
+        with mock.patch.object(_MROBase, "scale", holder):
+            compiled = _aot_compile(fn, x, obj)
+            data = AOTCompiledFunction.serialize(compiled).serialized_data
+            with mock.patch.object(_MROBase, "scale", Replacement()):
+                self.assertFalse(compiled.guard_check(x, obj))
+                loaded = AOTCompiledFunction.deserialize(data, guard_globals=globals())
+                self.assertFalse(loaded.guard_check(x, obj))
+                self.assertEqual(calls, [])
+            self.assertTrue(loaded.guard_check(x, obj))
+            self.assertEqual(loaded(x, obj), fn(x, obj))
+
+    @parametrize("present", [False, True])
+    @parametrize("nested", [False, True])
+    def test_class_attribute_presence_changed_before_reload(self, present, nested):
+        def fn(x, obj):
+            value = obj.scale.child if nested else obj.scale
+            return x + (7 if hasattr(value, "flag") else 3)
+
+        absent, flagged = _MROOther(), _MROOther()
+        flagged.flag = True
+        initial, changed = (flagged, absent) if present else (absent, flagged)
+        if nested:
+            left, right = _MROOther(), _MROOther()
+            left.child, right.child = initial, changed
+            initial, changed = left, right
+        x, obj = torch.ones(1), _MROLeft()
+        with mock.patch.object(_MROBase, "scale", initial):
+            compiled = _aot_compile(fn, x, obj)
+            data = AOTCompiledFunction.serialize(compiled).serialized_data
+            with mock.patch.object(_MROBase, "scale", changed):
+                loaded = AOTCompiledFunction.deserialize(data, guard_globals=globals())
+                self.assertFalse(loaded.guard_check(x, obj))
+            with mock.patch.object(_MROBase, "scale", initial):
+                del _MROBase.scale
+                self.assertFalse(compiled.guard_check(x, obj))
+                loaded = AOTCompiledFunction.deserialize(data, guard_globals=globals())
+                self.assertFalse(loaded.guard_check(x, obj))
+            self.assertTrue(loaded.guard_check(x, obj))
+            self.assertEqual(loaded(x, obj), fn(x, obj))
+
+    @parametrize("kind", [collections.deque, _MROList, _MRODict])
+    def test_class_collection_length_changed_before_reload(self, kind):
+        def fn(x, obj):
+            return x + len(obj.scale)
+
+        x, obj = torch.ones(1), _MROLeft()
+        with mock.patch.object(_MROBase, "scale", kind({0: None})):
+            if issubclass(kind, dict):
+                with self.assertRaisesRegex(
+                    PackageError, "class attribute dictionary keys"
+                ):
+                    _aot_compile(fn, x, obj)
+                return
+            compiled = _aot_compile(fn, x, obj)
+            data = AOTCompiledFunction.serialize(compiled).serialized_data
+            with mock.patch.object(_MROBase, "scale", kind({0: None, 1: None})):
+                self.assertFalse(compiled.guard_check(x, obj))
+                loaded = AOTCompiledFunction.deserialize(data, guard_globals=globals())
+                self.assertFalse(loaded.guard_check(x, obj))
+            self.assertTrue(loaded.guard_check(x, obj))
+            self.assertEqual(loaded(x, obj), fn(x, obj))
+
+    @parametrize("kind", [dict, collections.OrderedDict, collections.defaultdict])
+    @parametrize("iterate", [False, True])
+    def test_class_dictionary_keys_changed_before_reload(self, kind, iterate):
+        def fn(x, obj):
+            if iterate:
+                for key in obj.scale:
+                    x = x * 10 + obj.scale[key]
+                return x
+            return x + len(obj.scale)
+
+        if kind is collections.OrderedDict and (
+            sys.version_info >= (3, 16)
+            or not torch._dynamo.utils._ORDERED_DICT_MUTATIONS_LOCKED
+        ):
+            self.skipTest("This runtime cannot snapshot a nonempty OrderedDict")
+        x, obj = torch.ones(1), _MROLeft()
+        mapping = kind(a=1 if iterate else threading.Lock(), b=2)
+        if kind is collections.defaultdict:
+            mapping.default_factory = int
+        if kind is collections.OrderedDict:
+            # Linked iteration order can differ from dict storage order at capture.
+            mapping.move_to_end("a")
+        with mock.patch.object(_MROBase, "scale", mapping):
+            compiled = _aot_compile(fn, x, obj)
+            data = AOTCompiledFunction.serialize(compiled).serialized_data
+            mapping["c"] = 3
+            loaded = AOTCompiledFunction.deserialize(data, guard_globals=globals())
+            self.assertFalse(loaded.guard_check(x, obj))
+            del mapping["c"]
+            self.assertTrue(loaded.guard_check(x, obj))
+            self.assertEqual(loaded(x, obj), fn(x, obj))
+            if iterate:
+                if kind is collections.OrderedDict:
+                    mapping.move_to_end("b")
+                else:
+                    mapping["a"] = mapping.pop("a")
+                self.assertFalse(loaded.guard_check(x, obj))
+                loaded = AOTCompiledFunction.deserialize(data, guard_globals=globals())
+                self.assertFalse(loaded.guard_check(x, obj))
+
+    @parametrize("base", [_MROBase, _MROLeft])
+    def test_mro_guard_survives_serialization(self, base):
+        x, left, right = torch.ones(1), _MROLeft(), _MRORight()
+        self.addCleanup(setattr, _MRORight, "__bases__", _MRORight.__bases__)
+        _MRORight.__bases__ = (base,)
+        compiled = _aot_compile(_mro_sum, x, left, right)
+        data = AOTCompiledFunction.serialize(compiled).serialized_data
+        loaded = AOTCompiledFunction.deserialize(data, guard_globals=globals())
+        self.assertTrue(loaded.guard_check(x, left, right))
+        self.assertEqual(loaded(x, left, right), x + 2)
+
+        _MRORight.__bases__ = (_MROOther,)
+        self.assertFalse(loaded.guard_check(x, left, right))
+        reloaded = AOTCompiledFunction.deserialize(data, guard_globals=globals())
+        self.assertFalse(reloaded.guard_check(x, left, right))
+        _MRORight.__bases__ = (base,)
+        self.assertTrue(reloaded.guard_check(x, left, right))
+
+    def test_importable_nested_named_tuple_base(self):
+        x, obj = torch.ones(1), _MROTupleInput(0)
+        compiled = _aot_compile(_mro_sum, x, obj, obj)
+        data = AOTCompiledFunction.serialize(compiled).serialized_data
+        loaded = AOTCompiledFunction.deserialize(data, guard_globals=globals())
+        self.assertTrue(loaded.guard_check(x, obj, obj))
+        self.assertEqual(loaded(x, obj, obj), x + 2)
+
+    def test_reparent_shared_nonimportable_base_before_reload(self):
+        x, left, right = torch.ones(1), _DynamicMROInput(), _OtherDynamicMROInput()
+        compiled = _aot_compile(_mro_sum, x, left, right)
+        data = AOTCompiledFunction.serialize(compiled).serialized_data
+        self.addCleanup(
+            setattr, _OtherDynamicMROInput, "__bases__", _OtherDynamicMROInput.__bases__
+        )
+        _OtherDynamicMROInput.__bases__ = (type("_DynamicMROBase", (), {"scale": 7}),)
+        self.assertEqual(_mro_sum(x, left, right), x + 8)
+        self.assertFalse(compiled.guard_check(x, left, right))
+        loaded = AOTCompiledFunction.deserialize(data, guard_globals=globals())
+        self.assertFalse(loaded.guard_check(x, left, right))
+
+    @parametrize("obj", [_DynamicMROInput(), _DispatchPoint(1, 2)])
+    def test_default_precompile_nonreferenceable_base(self, obj):
+        x = torch.ones(1)
+        with tempfile.TemporaryDirectory() as directory:
+            artifact = os.path.join(directory, "mro.py")
+            cache = os.path.join(directory, "mro.cache")
+            with capture(
+                _mro_sum, artifact_path=artifact, cache_path=cache, backend="eager"
+            ) as compiled:
+                self.assertEqual(compiled(x, obj, obj), x + 2)
+            self.assertTrue(os.path.isfile(artifact))
+            self.assertTrue(os.path.isfile(cache))
+
     @parametrize("caching_precompile", (False, True))
     @parametrize("descriptor_kind", ("method", "classmethod"))
     def test_raw_descriptor_guard_survives_serialization(
@@ -531,7 +891,8 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         # from Python 3.11 on; before that it is a _SpecialForm, guarded by an
         # ID_MATCH that is kept because it pickles as the global typing.Any.
         any_is_class = isinstance(pytree.Any, type)
-        class_matches, id_matches = (2, 2) if any_is_class else (1, 3)
+        # The object entry in TreeSpec's MRO also needs a class identity guard.
+        class_matches, id_matches = (3, 2) if any_is_class else (2, 3)
         # The code checks are on the traced pytree functions (tree_flatten,
         # tree_is_leaf, _get_node_type and dict's flatten_fn) and on TreeSpec's
         # __init__ and __post_init__, which run on the TreeSpec built during
@@ -568,16 +929,11 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         self.assertTrue(loaded_control.guard_check(x))
 
     def test_default_guard_filter_keeps_local_type_guards_for_a_loud_refusal(self):
-        # A local-scope class passes the filter (the TYPE_MATCH on L['obj'] is
-        # kept) and serialization refuses it, naming the class. The filter keeps
-        # the guard so the refusal is loud rather than an artifact that never
-        # checks the type. For a plain instance the pickler refuses anyway, so
-        # dropping the TYPE_MATCH only moves the refusal from serialize_guards'
-        # pre-check to reducer_override; for an nn.Module of a local class it
-        # does not (the instance is rebuilt as a plain torch.nn.Module), so
-        # there the kept TYPE_MATCH is the only refusal: drop it and the
-        # artifact ships, and serves the local class's graph to a module of
-        # another class.
+        # The default filter keeps the local class's TYPE_MATCH and MRO guards,
+        # so serialization refuses it. Dropping TYPE_MATCH alone still refuses
+        # a plain instance in reducer_override. The module control also drops
+        # the MRO length guard: it loads as base Module and otherwise fails that
+        # snapshot before exposing the deliberately missing type protection.
         def drop_type_match(entries):
             # The control: the pre-check's type tests minus every TYPE_MATCH.
             return [
@@ -585,16 +941,18 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
             ]
 
         def drop_local_type_match(entries):
-            # The narrow control: minus only the TYPE_MATCHes the pre-check
-            # refuses, on a type whose qualname is not its name (guards.py's own
-            # test, in TYPE_MATCH's _unserializable and in reducer_override). It
-            # is narrow so that the only guard the module case below loses is the
-            # one on the module's own type.
             def local_type_match(e):
                 t = type(e.value)
                 return e.guard_type == "TYPE_MATCH" and t.__qualname__ != t.__name__
 
-            return [not local_type_match(e) and _pre_check_accepts(e) for e in entries]
+            # The control must also drop the MRO length: local nn.Module instances
+            # load as base Module objects, so that snapshot otherwise rejects both types.
+            return [
+                not local_type_match(e)
+                and not isinstance(e.orig_guard.originating_source, TypeMROSource)
+                and _pre_check_accepts(e)
+                for e in entries
+            ]
 
         # Not assertRaises: it stores the exception with its traceback cleared.
         # Both paths raise through guards.py's raise_local_type_error with one
@@ -2695,6 +3053,31 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         with self.assertRaisesRegex(PackageError, "can affect dispatch"):
             custom.snapshot_artifact()
         custom.snapshot_artifact(require_no_risky_drops=False)
+
+    def test_non_mro_guard_name_does_not_get_mro_advice(self):
+        # The dictionary key looks like an MRO access in the rendered guard name.
+        def step(x, classes):
+            return x + (1 if classes["key.__mro__[0]"] is _MROBase else 2)
+
+        name = "classes['key.__mro__[0]']"
+        default = precompile_package.default_guard_filter_fn
+        session = precompile_package.precompile_capture(
+            step,
+            backend="eager",
+            guard_filter_fn=lambda entries: [
+                keep and entry.name != name
+                for keep, entry in zip(default(entries), entries)
+            ],
+        )
+        x = torch.ones(1)
+        with session as call:
+            self.assertEqual(call(x, {"key.__mro__[0]": _MROBase}), x + 1)
+        self.assertEqual(
+            session.summary().risky_dropped_guards, (("CLASS_MATCH", name),)
+        )
+        with self.assertRaisesRegex(PackageError, "can affect dispatch") as error:
+            session.snapshot_artifact()
+        self.assertNotIn("module-level metaclasses", str(error.exception))
 
     def test_capture_config_is_scoped_per_entry_and_per_thread(self):
         import torch._functorch.config as functorch_config

@@ -260,6 +260,7 @@ _SHAPE_BEARING_GUARD_TYPES = frozenset(
         "HASATTR",
         "LIST_REVERSEITERATOR_LEN",
         "MAPPING_KEYS_CHECK",
+        "MRO_IDENTITY",
         "NATIVE_METHOD_MATCH",
         "NONE_MATCH",
         "NOT_NONE_MATCH",

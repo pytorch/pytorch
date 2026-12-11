@@ -27,7 +27,7 @@ from .guards import strip_local_scope
 
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Iterable, Mapping, Sequence
     from typing import Any
 
     from .package import _DynamoCacheEntry
@@ -141,19 +141,28 @@ def _summarize(
     )
 
 
-def _check_no_risky_drops(summary: PrecompileSummary) -> None:
+def _check_no_risky_drops(
+    summary: PrecompileSummary, nonportable_classes: Iterable[str]
+) -> None:
     """The ``require_no_risky_drops`` gate of a session's snapshot."""
     if summary.risky_dropped_guards:
+        risky = set(summary.risky_dropped_guards)
+        class_advice = (
+            " Keep guarded classes, including mutable MRO bases, importable under "
+            "stable qualified names, with module-level metaclasses."
+            if any(("CLASS_MATCH", name) in risky for name in nonportable_classes)
+            else ""
+        )
         raise PackageError(
             f"Precompilation dropped guard(s) that can affect dispatch on "
             f"{[n for _, n in summary.risky_dropped_guards]}. Each of those names "
             f"a slot whose value differed between captured variants, a "
-            f"configuration-dependent identity slot, or a guard discarded by a "
+            f"configuration-dependent identity slot, a mutable MRO base, or a guard discarded by a "
             f"custom filter. Nothing checks it at load time, so a different value "
             f"can silently select the wrong graph instead of recompiling. Make the "
             f"value reachable through a serializable guard, pin both machines to "
             f"the same value, or pass require_no_risky_drops=False to accept the "
-            f"risk explicitly."
+            f"risk explicitly.{class_advice}"
         )
 
 
@@ -220,6 +229,7 @@ class _GuardLedger:
         self.keep_frames: dict[tuple[str, str], set[tuple[str, str, int]]] = {}
         self.drop_frames: dict[tuple[str, str], set[tuple[str, str, int]]] = {}
         self.risky_drop_frames: dict[tuple[str, str], set[tuple[str, str, int]]] = {}
+        self.nonportable_class_drops: set[tuple[tuple[str, str, int], str]] = set()
         # (co_name, co_filename, co_firstlineno) -> one fact set per compilation
         self.guard_sets: dict[tuple[str, str, int], list[frozenset[_GuardFact]]] = {}
 
@@ -251,6 +261,12 @@ class _GuardLedger:
                 self.keep_frames.setdefault(slot, set()).add(key)
             else:
                 self.drop_frames.setdefault(slot, set()).add(key)
+                if (
+                    not by_default
+                    and entry.guard_type == "CLASS_MATCH"
+                    and entry.has_value
+                ):
+                    self.nonportable_class_drops.add((key, slot[1]))
                 rendered = " ; ".join(_render_code(entry.code_parts))
                 if rendered:
                     self.dropped_code.setdefault(slot, rendered)

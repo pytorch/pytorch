@@ -17,6 +17,7 @@ program state, tensor properties, or control flow.
 
 from __future__ import annotations
 
+import _thread
 import builtins
 import collections
 import contextlib
@@ -846,6 +847,24 @@ def _ordered_dict_order(value: object) -> tuple[int, ...] | None:
         return None
 
 
+def _snapshot_class_dict_keys(value: dict[Any, Any]) -> dict[Any, Any]:
+    # A loaded class resolves by reference. Rebuild its dictionary manager with
+    # the captured keys, leaving each guarded value to its own source.
+    if type(value) is collections.OrderedDict:
+        items = list(enumerate_items_with_dict_position(value))
+        keys: list[Any] = [None] * len(items)
+        for index, key, _ in items:
+            keys[index] = key
+        snapshot = collections.OrderedDict.fromkeys(keys)
+        for _, key, _ in items:
+            snapshot.move_to_end(key)
+        return snapshot
+    keys_only = dict.fromkeys(value)
+    if type(value) is collections.defaultdict:
+        return collections.defaultdict(value.default_factory, keys_only)
+    return keys_only
+
+
 class GuardBuilder(GuardBuilderBase):
     def __init__(
         self,
@@ -908,6 +927,7 @@ class GuardBuilder(GuardBuilderBase):
         # the value so the id stays live; see Note [Reconstructing a function a
         # guard is rooted at] in GuardsStatePickler. Save-path only.
         self.value_guarded_containers: dict[int, Any] = {}
+        self.hasattr_results: dict[Guard, bool] = {}
         self.saved_tensors_hooks_fingerprint: object = _LIVE_SAVED_TENSORS_HOOKS
         self.save_guards = save_guards
         self.guard_filter_fn = guard_filter_fn
@@ -919,6 +939,11 @@ class GuardBuilder(GuardBuilderBase):
         self.key_order_guarded_dict_ids = set()
         if self.check_fn_manager.output_graph is None:
             raise AssertionError("check_fn_manager.output_graph must not be None")
+        # An order-sensitive manager must use the same example as its saved key guards.
+        if self.check_fn_manager.output_graph.mro_guard_values:
+            self.src_get_value_cache.update(
+                self.check_fn_manager.output_graph.mro_guard_values
+            )
         for source in self.check_fn_manager.output_graph.guard_on_key_order:
             dict_obj = self.get(source)
             self.key_order_guarded_dict_ids.add(id(dict_obj))
@@ -931,6 +956,7 @@ class GuardBuilder(GuardBuilderBase):
         # Save the guard managers to avoid repeatedly traversing sources.
         self._cached_guard_managers: dict[str, GuardManager] = {}
         self._cached_duplicate_input_guards: set[tuple[str, str]] = set()
+        self._pinned_immutable_types: dict[Source, type] = {}
         self.object_aliasing_guard_codes: list[tuple[str, str]] = []
         self.guard_nn_modules = config.guard_nn_modules and justknobs_check(
             "pytorch/compiler:guard_nn_modules"
@@ -1830,6 +1856,29 @@ class GuardBuilder(GuardBuilderBase):
 
         return name
 
+    def _cache_missing_guard_example(
+        self, source: Source, *, expected_type: type | None = None
+    ) -> None:
+        # Reload can rebuild a guard from its saved metadata when its source is gone.
+        # Cache missing ancestors too, since accessors are built from the root down.
+        try:
+            value = self.get(source)
+        except (AttributeError, IndexError, KeyError):
+            while (
+                isinstance(source, ChainedSource)
+                and source not in self.src_get_value_cache
+            ):
+                self.src_get_value_cache[source] = None
+                source = source.base
+        else:
+            if (
+                expected_type is not None
+                and type(value) is not expected_type
+                and maybe_get_fake_pytype(value) is not expected_type
+            ):
+                # The type guard rejects this parent before runtime looks up its children.
+                self.src_get_value_cache[source] = None
+
     def _guard_on_attribute(
         self,
         guard: Guard,
@@ -1855,7 +1904,9 @@ class GuardBuilder(GuardBuilderBase):
         ),
         eval_fn=lambda value, metadata: hasattr(value, metadata[0]) == metadata[1],
     )
-    def HASATTR(self, guard: Guard, attr: str | None = None) -> None:
+    def HASATTR(
+        self, guard: Guard, attr: str | None = None, *, expected: bool | None = None
+    ) -> None:
         if attr is None:
             raise AssertionError("attr must not be None for HASATTR guard")
         source = guard.originating_source
@@ -1863,7 +1914,11 @@ class GuardBuilder(GuardBuilderBase):
             source = source.base
 
         ref = self.arg_ref(guard)
-        val = hasattr(self.get(guard), attr)
+        if expected is not None:
+            self._cache_missing_guard_example(guard.originating_source)
+        val = hasattr(self.get(guard), attr) if expected is None else expected
+        if self.save_guards:
+            self.hasattr_results[guard] = val
         code = None
         if val:
             code = f"hasattr({ref}, {attr!r})"
@@ -1878,7 +1933,16 @@ class GuardBuilder(GuardBuilderBase):
         )
 
         base_manager = self.get_guard_manager_from_source(source)
-        if val:
+        if expected is True:
+            # A class attribute can disappear before reload. This accessor checks
+            # presence alone, so its child needs no example of the attribute value.
+            base_manager.getattr_manager(
+                attr=attr,
+                source=guard.name,
+                example_value=None,
+                guard_manager_enum=GuardManagerType.GUARD_MANAGER,
+            )
+        elif val:
             # Just install a getattr manager. GetAttrGuardAccessor itself
             # acts as hasattr guard.
             attr_source = AttrSource(source, attr)
@@ -1934,7 +1998,9 @@ class GuardBuilder(GuardBuilderBase):
         mod_dict_source = f"{guard.name}.__dict__"
         mod_generic_dict_manager = base_manager.get_generic_dict_manager(
             source=mod_dict_source,
-            example_value=self._get_generic_dict_manager_example_value(val.__dict__),
+            example_value=self._get_generic_dict_manager_example_value(
+                val.__dict__ if val is not None else None
+            ),
             guard_manager_enum=GuardManagerType.GUARD_MANAGER,
         )
 
@@ -1950,10 +2016,16 @@ class GuardBuilder(GuardBuilderBase):
         get_metadata_fn=lambda guard, value: type(value),
         eval_fn=lambda value, metadata: type(value) is metadata,
     )
-    def TYPE_MATCH(self, guard: Guard) -> None:
+    def TYPE_MATCH(self, guard: Guard, *, expected_type: type | None = None) -> None:
         # ___check_type_id is same as `id(type(x)) == y`
-        value = self.get(guard)
-        t = maybe_get_fake_pytype(value) or type(value)
+        if expected_type is None:
+            value = self.get(guard)
+            expected_type = maybe_get_fake_pytype(value) or type(value)
+        else:
+            self._cache_missing_guard_example(
+                guard.originating_source, expected_type=expected_type
+            )
+        t = expected_type
 
         if t.__qualname__ != t.__name__:
             # A local-scope type cannot be serialized; serialize_guards raises
@@ -2062,6 +2134,12 @@ class GuardBuilder(GuardBuilderBase):
         if code in self.already_added_code_parts:
             return
         self._set_guard_export_info(guard, [code])
+        source = guard.originating_source
+        if isinstance(source, TypeDictSource):
+            owner = self._pinned_immutable_types.get(source.base)
+            if owner is not None and key not in get_type_dict_no_user_code(owner):
+                # The retained class guard pins this immutable namespace after filtering.
+                return
         reason = (
             f"Dictionary {dict_ref} must not contain key {key!r}; Dynamo specialized "
             "the compiled code on this key being absent."
@@ -2771,6 +2849,28 @@ class GuardBuilder(GuardBuilderBase):
                 f"{guard.name} is not a class, but CLASS_MATCH is used"
             )
         self.id_match_unchecked(guard)
+        from .variables.object_protocol import type_is_immutable
+
+        if type_is_immutable(val):
+            self._pinned_immutable_types[guard.originating_source] = val
+
+    @register_guard_check_spec(
+        get_metadata_fn=lambda guard, value: tuple(map(id, value)),
+        eval_fn=lambda value, expected: tuple(map(id, value)) == expected,
+    )
+    def MRO_IDENTITY(self, guard: Guard) -> None:
+        mro = self.get(guard)
+        self.SEQUENCE_LENGTH(guard)
+        for index, base in enumerate(mro):
+            if self.save_guards and not _resolves_by_reference(base):
+                raise torch._dynamo.exc.PackageError(
+                    f"Guarding the class hierarchy at {guard.name} requires importable MRO bases"
+                )
+            entry = GetItemSource(guard.originating_source, index).make_guard(
+                GuardBuilder.CLASS_MATCH
+            )
+            self.CLASS_MATCH(entry)
+            self._set_guard_export_info(guard, entry.code_list or [])
 
     @register_guard_check_spec(
         get_metadata_fn=lambda guard, value: value,
@@ -2882,23 +2982,33 @@ class GuardBuilder(GuardBuilderBase):
         get_metadata_fn=lambda guard, value: _sequence_length(value),
         eval_fn=lambda value, metadata: _sequence_length(value) == metadata,
     )
-    def SEQUENCE_LENGTH(self, guard: Guard) -> None:
+    def SEQUENCE_LENGTH(
+        self,
+        guard: Guard,
+        *,
+        length: int | None = None,
+        expected_type: type | None = None,
+    ) -> None:
         # This guard is used to check length of PySequence objects like list,
         # tuple, collections.deque etc
         ref = self.arg_ref(guard)
-        value = self.get(guard)
-        length = _sequence_length(value)
+        if expected_type is None:
+            expected_type = type(self.get(guard))
+        if length is None:
+            length = _sequence_length(self.get(guard))
 
-        if not issubclass(type(value), dict):
-            # C++ DICT_LENGTH checks for type
-            self.TYPE_MATCH(guard)
+        if not issubclass(expected_type, dict) and not istype(
+            guard.originating_source, TypeMROSource
+        ):
+            # DICT_LENGTH checks its type; TypeMROSource reads the always-tuple tp_mro.
+            self.TYPE_MATCH(guard, expected_type=expected_type)
 
         code = []
-        if issubclass(type(value), dict):
+        if issubclass(expected_type, dict):
             code.append(f"dict.__len__({ref}) == {length}")
-        elif isinstance(value, set):
+        elif issubclass(expected_type, set):
             code.append(f"set.__len__({ref}) == {length}")
-        elif isinstance(value, frozenset):
+        elif issubclass(expected_type, frozenset):
             code.append(f"frozenset.__len__({ref}) == {length}")
         elif length == 0:
             code.append(f"not {ref}")
@@ -2906,7 +3016,7 @@ class GuardBuilder(GuardBuilderBase):
             code.append(f"len({ref}) == {length}")
 
         self._set_guard_export_info(guard, code)
-        if issubclass(type(value), dict):
+        if issubclass(expected_type, dict):
             self.get_guard_manager(guard).add_dict_length_check_guard(
                 length,
                 get_verbose_code_parts(code, guard),
@@ -4406,6 +4516,10 @@ class GuardsStatePickler(FunctionPicklerBase):
         if id(obj) in self.empty_values:
             return type(obj).__new__, (type(obj),)
 
+        if obj is _thread.LockType:
+            # Before Python 3.13 the type is named _thread.lock but only exposed as LockType.
+            return "LockType"
+
         if obj is dict_keys:
             return type, (dict[Any, Any]().keys(),)
 
@@ -4599,6 +4713,8 @@ class GuardsStatePickler(FunctionPicklerBase):
             return obj._torch_unpickler, (obj._torch_handler_name,)
 
         elif _is_nested_named_tuple_type(obj):
+            if id(obj) in self.guard_tree_values and _resolves_by_reference(obj):
+                return NotImplemented
             return type(self)._unpickle_named_tuple_type, (obj.__name__, obj._fields)
 
         elif isinstance(obj, (torch.SymInt, torch.SymFloat, torch.SymBool)):
@@ -4619,9 +4735,10 @@ class GuardsStatePickler(FunctionPicklerBase):
         elif isinstance(
             obj, (types.MethodDescriptorType, types.ClassMethodDescriptorType)
         ):
+            from .variables.object_protocol import type_is_immutable
+
             owner = obj.__objclass__
-            flags = type.__dict__["__flags__"].__get__(owner, type(owner))
-            if not flags & (1 << 8):  # Py_TPFLAGS_IMMUTABLETYPE
+            if not type_is_immutable(owner):
                 raise torch._dynamo.exc.PackageError(
                     f"Cannot serialize {type(obj).__name__} with a mutable owner"
                 )
@@ -4900,8 +5017,7 @@ def _resolves_by_reference(value: object) -> bool:
             and getattr(owner, value.name, None) is value
         )
     if _is_nested_named_tuple_type(value):
-        # GuardsStatePickler.reducer_override rebuilds it as a fresh class.
-        return False
+        return type(value) is type and FunctionPicklerBase._fqn_resolves(value)
     if isinstance(value, type) and type(value).__qualname__ != type(value).__name__:
         # GuardsStatePickler.reducer_override refuses a nested or local metaclass.
         return False
@@ -5453,8 +5569,68 @@ class CheckFunctionManager:
                 used_local_vars.add(name)
 
         output_graph_guards_state = output_graph.dump_guards_state()
-        # Only serialize the global variables that are actually used in guards.
+
+        def is_class_attribute_source(source: Source) -> bool:
+            while isinstance(source, ChainedSource):
+                if isinstance(source, DictGetItemSource) and isinstance(
+                    source.base, TypeDictSource
+                ):
+                    return True
+                source = source.base
+            return False
+
+        mro_guard_values: dict[Source, object] = {}
         for guard in sorted_guards:
+            source = guard.originating_source
+            if (
+                guard.create_fn is GuardBuilder.CLASS_MATCH
+                and isinstance(source, GetItemSource)
+                and isinstance(source.base, TypeMROSource)
+            ):
+                mro_guard_values[source] = builder.get(guard)
+            elif guard.create_fn is GuardBuilder.MRO_IDENTITY:
+                mro_guard_values[source] = builder.get(guard)
+            elif is_class_attribute_source(source):
+                # On reload a class resolves by reference. Save each guarded element
+                # independently so that unread or cyclic siblings need not be pickled.
+                value = builder.get(guard)
+                if guard.create_fn in (
+                    GuardBuilder.CLASS_MATCH,
+                    GuardBuilder.CONSTANT_MATCH,
+                    GuardBuilder.EQUALS_MATCH,
+                    GuardBuilder.FUNCTION_MATCH,
+                ):
+                    mro_guard_values[source] = value
+                elif (
+                    type(value) is dict
+                    or type(value) is collections.defaultdict
+                    or type(value) is collections.OrderedDict
+                ):
+                    if source not in mro_guard_values:
+                        mro_guard_values[source] = _snapshot_class_dict_keys(value)
+                elif (
+                    issubclass(type(value), dict)
+                    and guard.create_fn is GuardBuilder.DICT_KEYS_MATCH
+                ):
+                    raise torch._dynamo.exc.PackageError(
+                        "Cannot serialize class attribute dictionary keys for a dict subclass"
+                    )
+                elif (
+                    type(value) is tuple or type(value) is list
+                ) and source not in mro_guard_values:
+                    items = [None] * len(value)
+                    mro_guard_values[source] = (
+                        tuple(items) if type(value) is tuple else items
+                    )
+                elif type(value) is set or type(value) is frozenset:
+                    if guard.create_fn is GuardBuilder.SEQUENCE_LENGTH:
+                        mro_guard_values.setdefault(
+                            source, type(value)(range(len(value)))
+                        )
+                elif FunctionPicklerBase._is_literal(value) or isinstance(
+                    value, enum.Enum
+                ):
+                    mro_guard_values[source] = value
             if isinstance(guard.originating_source, ShapeEnvSource):
                 if not self.shape_code_parts:
                     raise AssertionError(
@@ -5482,7 +5658,23 @@ class CheckFunctionManager:
 
             return x
 
-        def portable_create_fn(x: Callable[..., None]) -> Callable[..., None]:
+        def portable_create_fn(guard: Guard) -> Callable[..., None]:
+            x: Callable[..., None] = guard.create_fn
+            source = guard.originating_source
+            if guard in builder.hasattr_results and is_class_attribute_source(source):
+                return functools.partial(x, expected=builder.hasattr_results[guard])
+            if x is GuardBuilder.TYPE_MATCH and is_class_attribute_source(source):
+                value = builder.get(guard)
+                return functools.partial(
+                    x, expected_type=maybe_get_fake_pytype(value) or type(value)
+                )
+            if x is GuardBuilder.SEQUENCE_LENGTH and (
+                isinstance(source, TypeMROSource) or is_class_attribute_source(source)
+            ):
+                value = builder.get(guard)
+                return functools.partial(
+                    x, length=_sequence_length(value), expected_type=type(value)
+                )
             if x is GuardBuilder.AUTOGRAD_SAVED_TENSORS_HOOKS:
                 fingerprint = builder.saved_tensors_hooks_fingerprint
                 if fingerprint is _LIVE_SAVED_TENSORS_HOOKS:
@@ -5492,6 +5684,7 @@ class CheckFunctionManager:
                 return functools.partial(x, hooks_fingerprint=fingerprint)
             return normalize_create_fn(x)
 
+        # Only serialize the global variables that are actually used in guards.
         global_scope_state = {
             k: v
             for k, v in output_graph_guards_state.global_scope.items()
@@ -5513,13 +5706,14 @@ class CheckFunctionManager:
                 if k in used_local_vars or k in self.additional_used_local_vars
             },
             global_scope=global_scope_state,
+            mro_guard_values=mro_guard_values,
             _guards=torch._guards.GuardsSet(
                 OrderedSet(
                     dataclasses.replace(
                         guard,
                         obj_weakref=None,
                         guarded_class_weakref=None,
-                        create_fn=portable_create_fn(guard.create_fn),
+                        create_fn=portable_create_fn(guard),
                     )
                     for guard in sorted_guards
                 )

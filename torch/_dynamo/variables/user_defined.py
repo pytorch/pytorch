@@ -1074,10 +1074,16 @@ class UserDefinedClassVariable(UserDefinedVariable):
             and not is_torch_class(self.value)
             and name not in ("__get__", "__set__", "__delete__")
         ):
+            # A constant root keeps its attribute source; its MRO cannot be guarded.
+            descriptor_source = (
+                self.get_source_by_walking_mro(tx, name)
+                if self.source is not None and not is_constant_source(self.source)
+                else source
+            )
             return VariableBuilder.create_internal_wrapper_descriptor(
                 cls_attr,
                 owner=self._descriptor_defining_class_vt(tx, cls_attr),
-                source=source,
+                source=descriptor_source,
             )
 
         # https://github.com/python/cpython/blob/3.13/Objects/descrobject.c#L140-L141
@@ -1086,10 +1092,15 @@ class UserDefinedClassVariable(UserDefinedVariable):
             and not is_torch_class(self.value)
             and name not in ("__get__", "__set__", "__delete__")
         ):
+            descriptor_source = (
+                self.get_source_by_walking_mro(tx, name)
+                if self.source is not None and not is_constant_source(self.source)
+                else source
+            )
             return VariableBuilder.create_internal_method_descriptor(
                 cls_attr,
                 owner=self._descriptor_defining_class_vt(tx, cls_attr),
-                source=source,
+                source=descriptor_source,
             )
 
         # User-defined descriptor with Python __get__.
@@ -3972,7 +3983,11 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         return key in self.value.__dict__
 
     def get_source_by_walking_mro(
-        self, tx: "InstructionTranslatorBase", name: str
+        self,
+        tx: "InstructionTranslatorBase",
+        name: str,
+        *,
+        plain_class_attribute: bool = False,
     ) -> DictGetItemSource:
         if self.cls_source is None:
             raise AssertionError("cls_source must not be None for MRO walk")
@@ -3999,7 +4014,13 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                     )
                 )
 
-            out_source = mro_attr_source(tx, type(self.value), self.cls_source, name)
+            out_source = mro_attr_source(
+                tx,
+                type(self.value),
+                self.cls_source,
+                name,
+                plain_class_attribute=plain_class_attribute,
+            )
             if out_source is not None:
                 return out_source
 
@@ -4478,7 +4499,14 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         # Plain class variable (or MethodType, C-level non-data descriptor
         # without __get__, etc.).
         if can_use_mro_source:
-            source = self.get_source_by_walking_mro(tx, name)
+            source = self.get_source_by_walking_mro(
+                tx,
+                name,
+                plain_class_attribute=(
+                    not self._object_has_getattribute
+                    and mro_lookup(type(type_attr), "__get__") is NO_SUCH_SUBOBJ
+                ),
+            )
         return VariableTracker.build(tx, type_attr, source)
 
     def invoke_descriptor_get(
