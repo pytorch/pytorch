@@ -592,7 +592,7 @@ class _RuntimeCompiledFnInvoker:
     def run(self, args: list[Any], *, on_before_call: Callable[[], None]) -> list[Any]:
         with self.first_invocation_ctx():
             if self.trace_joint:
-                args_ = list(args) if self.indices_of_inps_to_detach else args
+                args_ = list(args)
                 # See Note [Detaching inputs that never need gradients]
                 for idx in self.indices_of_inps_to_detach:
                     if isinstance(args_[idx], torch.Tensor):
@@ -886,13 +886,10 @@ def _codegen_compiled_fn_invocation(
     disable_amp: bool,
 ) -> None:
     buf.emit("with _first_ctx_():", indent=1)
-    call_args = "args"
     # trace_joint is known at codegen time. Only the joint/training path needs
     # forced view replay; inference wrappers should not touch this TLS state.
     if trace_joint:
-        if indices_of_inps_to_detach:
-            call_args = "args_"
-            buf.emit("args_ = list(args)", indent=2)
+        buf.emit("args_ = list(args)", indent=2)
         for idx in indices_of_inps_to_detach:
             buf.emit(
                 f"if isinstance(args_[{idx}], torch.Tensor): "
@@ -913,10 +910,10 @@ def _codegen_compiled_fn_invocation(
         if disable_amp:
             buf.add_global("_DisableAutocast_", torch._C._DisableAutocast)
             buf.emit("with _DisableAutocast_():", indent=3)
-            buf.emit(f"all_outs = _compiled_fn_({call_args})", indent=4)
+            buf.emit("all_outs = _compiled_fn_(args_)", indent=4)
             _codegen_normalize_as_list(buf, "all_outs", indent_level=4)
         else:
-            buf.emit(f"all_outs = _compiled_fn_({call_args})", indent=3)
+            buf.emit("all_outs = _compiled_fn_(args_)", indent=3)
             _codegen_normalize_as_list(buf, "all_outs", indent_level=3)
         buf.emit("finally:", indent=2)
         buf.emit(
@@ -2321,7 +2318,9 @@ def merge_view_inputs(
             name = fwd_inputs_descs[idx].expr()
         return f"input {idx} ({name})"
 
-    def _synthetic_base_error(aliased_input_indices: list[int]) -> str | None:
+    def _synthetic_base_error(
+        aliased_input_indices: list[int], non_none_bases: list[tuple[int, Tensor]]
+    ) -> str | None:
         # These checks are transitive, so we don't need to check every pair.
         for idx1, idx2 in zip(
             aliased_input_indices, aliased_input_indices[1:], strict=False
@@ -2340,11 +2339,6 @@ def merge_view_inputs(
             # not handling for now
             if not _same_dtype_views(view1, view2):
                 return "aot_autograd() does not yet handle input mutations on views with different dtypes."
-        non_none_bases = [
-            (i, fwd_inputs[i]._base)
-            for i in aliased_input_indices
-            if fwd_inputs[i]._base is not None
-        ]
         if not non_none_bases:
             return None
         i, base = non_none_bases[0]
@@ -2441,14 +2435,14 @@ def merge_view_inputs(
         # we need to replace this set of aliased inputs with a single synthetic base.
         # For now, I'm banning a bunch of cases. We expect dynamo to properly detect these cases
         # and error out. We can fix them later.
-        error = _synthetic_base_error(aliased_input_indices)
-        if error is not None:
-            raise AssertionError(error)
         non_none_bases = [
             (i, fwd_inputs[i]._base)
             for i in aliased_input_indices
             if fwd_inputs[i]._base is not None
         ]
+        error = _synthetic_base_error(aliased_input_indices, non_none_bases)
+        if error is not None:
+            raise AssertionError(error)
         synthetic_base_desc: AOTInput
         if len(non_none_bases) == 0:
             # Case where none of the aliases have a ._base
@@ -3426,11 +3420,11 @@ def _codegen_save_from_forward(fw_metadata: ViewAndMutationMeta) -> Callable[...
     )
 
     with buf.indent():
+        buf.writeline(f"_vc = fw_outs[{slice_src(vc_slice)}]")
+        buf.writeline(f"_no_vc = fw_outs[{slice_src(no_vc_slice)}]")
         buf.writeline(f"_symints = fw_outs[{slice_src(symints_slice)}]")
         buf.writeline(f"_opaque = fw_outs[{slice_src(opaque_slice)}]")
         if config.debug_assert:
-            buf.writeline(f"_vc = fw_outs[{slice_src(vc_slice)}]")
-            buf.writeline(f"_no_vc = fw_outs[{slice_src(no_vc_slice)}]")
             checks = (
                 ("_vc", "isinstance(x, torch.Tensor)", "tensors_saved_with_vc_check to be Tensors"),
                 ("_no_vc", "isinstance(x, torch.Tensor)", "tensors_saved_no_vc_check to be Tensors"),
@@ -3450,9 +3444,8 @@ def _codegen_save_from_forward(fw_metadata: ViewAndMutationMeta) -> Callable[...
         for i, graph_input in enumerate(is_graph_input):
             name = f"_t{i}"
             names.append(name)
-            # Saved tensors with and without VC checks are contiguous; see
-            # ViewAndMutationMeta.tensors_saved_for_backwards_slice
-            buf.writeline(f"{name} = fw_outs[{fw_metadata.num_forward + i}]")
+            src = f"_vc[{i}]" if i < num_vc_check else f"_no_vc[{i - num_vc_check}]"
+            buf.writeline(f"{name} = {src}")
             if not graph_input:
                 buf.writeline(f"if {name}._is_view():")
                 with buf.indent():

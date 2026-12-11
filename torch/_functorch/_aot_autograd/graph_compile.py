@@ -2191,7 +2191,7 @@ def _categorize_saved_tensors_for_backward(
     if fw_metadata.act_input_paths:
         # AsyncCollectiveTensor inputs are only waited on inside the compiled
         # forward, so the caller's tensor may be an unwaited wrapper.
-        input_idx = {}
+        input_idx: dict[str, int] = {}
     elif inner_meta is fw_metadata:
         input_idx = {n.name: i for i, n in enumerate(placeholders)}
     else:
