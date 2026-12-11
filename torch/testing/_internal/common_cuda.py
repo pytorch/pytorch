@@ -443,6 +443,16 @@ def evaluate_platform_supports_mx_gemm():
         return True
     return False
 
+def evaluate_platform_supports_mxfp4_gemm():
+    if IS_WINDOWS or not torch.cuda.is_available():
+        return False
+    if torch.version.hip:
+        return evaluate_platform_supports_mx_gemm()
+    return (
+        "USE_MSLK" in torch.__config__.show()
+        and torch.cuda.get_device_capability()[0] in (10, 11)
+    )
+
 def evaluate_platform_supports_mxfp8_cast():
     if torch.cuda.is_available():
         if torch.version.hip:
@@ -513,6 +523,7 @@ def evaluate_platform_supports_fp8_sparse():
     return False
 
 PLATFORM_SUPPORTS_MX_GEMM: bool = LazyVal(lambda: evaluate_platform_supports_mx_gemm())
+PLATFORM_SUPPORTS_MXFP4_GEMM: bool = LazyVal(lambda: evaluate_platform_supports_mxfp4_gemm())
 PLATFORM_SUPPORTS_MXFP8_CAST: bool = LazyVal(lambda: evaluate_platform_supports_mxfp8_cast())
 PLATFORM_SUPPORTS_FP8: bool = LazyVal(lambda: evaluate_platform_supports_fp8())
 PLATFORM_SUPPORTS_FP8_SPARSE: bool = LazyVal(lambda: evaluate_platform_supports_fp8_sparse())
