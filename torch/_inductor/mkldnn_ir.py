@@ -5,7 +5,11 @@ from typing import Any, Optional
 import sympy
 
 import torch
-from torch._prims_common import make_channels_last_strides_for, StrideType
+from torch._prims_common import (
+    make_channels_last_strides_for,
+    StrideType,
+    suggest_memory_format,
+)
 from torch.utils._ordered_set import OrderedSet
 
 from .ir import (
@@ -198,23 +202,28 @@ def _prepare_convolution_fusion_create(
 
     # We won't do weight prepack for Conv if dynamic_shapes or if is xpu.
     # In static shape cases, since weight is prepacked, we'll always force output to be channels last in the Conv kernel.
-    # In dynamic shape cases, for input with channels = 1, like tensor of size (s0, 1, 28, 28) and stride (784, 784, 28, 1),
+    # In CPU dynamic shape cases, for input with channels = 1, like tensor of size (s0, 1, 28, 28) and stride (784, 784, 28, 1),
     # x = cls.require_stride_order(x, req_stride_order) where req_stride_order is in the channels last order
     # won't change the stride of this tensor since stride for dimensions of size 1 is ignored. While in Conv kernel,
     # this tensor is considered as channels first and the output will be in contiguous format.
     # To align the behavior of the Conv kernel, we set the output_stride in such case to be contiguous instead of channels last.
     dynamic_shapes = not all(isinstance(i, int) for i in (output_size))
-    if (
-        dynamic_shapes or get_device_type(x) == "xpu"
-    ) and is_contiguous_storage_and_layout(x):
-        output_stride: StrideType = FlexibleLayout.contiguous_strides(output_size)
-    # Currently we don't support channel last for the situation that stride of input's batch dim is 0,
-    # eg. input_size = (1, 1280, 64, 64), but input_stride=(0, 1, 81920, 1280).
-    # So we use NCHW here instead.
-    # Different with cpu, cpu conv always use channels_last for convolution when weight is prepacked,
-    # but xpu does not do the prepack, so the problem exposed here is only for xpu.
-    # TODO support channels_last for such zero stride input.
-    elif get_device_type(x) == "xpu" and x.get_stride()[0] == 0:
+    output_stride: StrideType
+    if get_device_type(x) == "xpu":
+        # Without weight prepack the XPU kernel picks the layout itself, with
+        # xpu_conv_use_channels_last: channels last if x or the weight is.
+        # require_stride_order leaves the strides of size-1 dims alone, so x can
+        # still be channels first. Size hints keep an unbacked batch size from
+        # classifying a channels-last x as contiguous.
+        with V.graph.fake_mode:
+            x_fake = ir_node_to_tensor(x, replace_symbols_with_hints=True)
+        x_format = suggest_memory_format(x_fake)
+        w_format = suggest_memory_format(weight_fake)
+        if x_format == w_format == torch.contiguous_format:
+            output_stride = FlexibleLayout.contiguous_strides(output_size)
+        else:
+            output_stride = make_channels_last_strides_for(output_size)
+    elif dynamic_shapes and is_contiguous_storage_and_layout(x):
         output_stride = FlexibleLayout.contiguous_strides(output_size)
     else:
         output_stride = make_channels_last_strides_for(output_size)
