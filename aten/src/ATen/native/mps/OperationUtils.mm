@@ -872,8 +872,12 @@ id<MTLLibrary> MetalShaderLibrary::compileLibrary(const std::string& src) {
 
 std::pair<id<MTLComputePipelineState>, id<MTLFunction>> MetalShaderLibrary::getLibraryPipelineState(
     const std::string& fname,
-    id<MTLLibrary> lib) {
+    id<MTLLibrary> lib,
+    const std::vector<MetalFunctionConstant>& constants) {
   auto key = lib ? fmt::format("{}:{}", reinterpret_cast<void*>(lib), fname) : fname;
+  for (const auto& constant : constants) {
+    std::visit([&](auto value) { fmt::format_to(std::back_inserter(key), ":{}", value); }, constant);
+  }
   {
     std::lock_guard guard(cache_mutex);
     auto found_cpl = cplMap.find(key);
@@ -886,8 +890,24 @@ std::pair<id<MTLComputePipelineState>, id<MTLFunction>> MetalShaderLibrary::getL
     lib = getLibraryForFunc(fname);
   }
   NSError* error = nil;
-  id<MTLFunction> func = [lib newFunctionWithName:[NSString stringWithUTF8String:fname.c_str()]];
+  auto name = [NSString stringWithUTF8String:fname.c_str()];
+  id<MTLFunction> func = [lib newFunctionWithName:name];
   TORCH_CHECK(func, "Failed to create function state object for: ", fname);
+  const auto expected = [[func functionConstantsDictionary] count];
+  if (expected > 0 || !constants.empty()) {
+    [func release];
+    TORCH_CHECK(expected == constants.size(), fname, " has ", expected, " function constants, got ", constants.size());
+    auto values = [[MTLFunctionConstantValues new] autorelease];
+    for (const auto i : c10::irange(constants.size())) {
+      if (const auto* flag = std::get_if<bool>(&constants[i])) {
+        [values setConstantValue:flag type:MTLDataTypeBool atIndex:i];
+      } else {
+        [values setConstantValue:&std::get<int32_t>(constants[i]) type:MTLDataTypeInt atIndex:i];
+      }
+    }
+    func = [lib newFunctionWithName:name constantValues:values error:&error];
+    TORCH_CHECK(func, "Failed to specialize ", fname, ", error: ", [[error description] UTF8String]);
+  }
   auto cpl = [[lib device] newComputePipelineStateWithFunction:func error:&error];
   TORCH_CHECK(cpl, "Failed to created pipeline state object, error: ", [[error description] UTF8String]);
 
