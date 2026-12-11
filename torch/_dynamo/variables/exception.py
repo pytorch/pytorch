@@ -30,7 +30,7 @@ from .base import (
     unmodeled_setter,
     VariableTracker,
 )
-from .constant import ConstantVariable
+from .constant import CONSTANT_VARIABLE_NONE, ConstantVariable
 from .object_protocol import generic_repr, generic_str
 
 
@@ -43,6 +43,8 @@ if TYPE_CHECKING:
 
 
 class FrameSummaryVariable(VariableTracker):
+    _cpython_type = traceback.FrameSummary
+
     def __init__(self, frame_summary: traceback.FrameSummary, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self.frame_summary = frame_summary
@@ -527,7 +529,10 @@ def _set_kwarg_attr(name: str) -> Setter:
     def setter(
         self, tx: "InstructionTranslatorBase", val: VariableTracker | None
     ) -> VariableTracker:
-        self._attrs[name] = val if val is not None else ConstantVariable.create(None)
+        if val is None:
+            self._attrs.pop(name, None)
+        else:
+            self._attrs[name] = val
         return ConstantVariable.create(None)
 
     return setter
@@ -549,26 +554,40 @@ class _KwargAttrExceptionVariable(ExceptionVariable):
         mutation_type: MutationType | None = None,
     ) -> None:
         init_kwargs = dict(init_kwargs) if init_kwargs else {}
-        none = variables.ConstantVariable.create(None)
-        self._attrs = {name: init_kwargs.pop(name, none) for name in self._kwarg_attrs}
+        self._attrs = {
+            name: init_kwargs.pop(name)
+            for name in self._kwarg_attrs
+            if name in init_kwargs
+        }
         super().__init__(exc_type, args, init_kwargs, source, mutation_type)
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
         super().reconstruct(codegen)
         for name, val in self._attrs.items():
-            if not val.is_constant_none():
-                codegen.dup_top()
-                codegen(val)
-                codegen.extend_output(codegen.rot_n(2))
-                codegen.store_attr(name)
+            codegen.dup_top()
+            codegen(val)
+            codegen.extend_output(codegen.rot_n(2))
+            codegen.store_attr(name)
 
 
 class AttributeErrorVariable(_KwargAttrExceptionVariable):
     # https://docs.python.org/3/library/exceptions.html#AttributeError
     _kwarg_attrs = ("name", "obj")
+
+    def set_attribute_error_context(self, name: str, obj: VariableTracker) -> None:
+        # CPython only augments an exception if neither slot was set, even to None.
+        if not self._attrs:
+            self._attrs.update(name=ConstantVariable.create(name), obj=obj)
+
     tp_members = {
-        "name": Member(lambda s, _: s._attrs["name"], _set_kwarg_attr("name")),
-        "obj": Member(lambda s, _: s._attrs["obj"], _set_kwarg_attr("obj")),
+        "name": Member(
+            lambda s, _: s._attrs.get("name", CONSTANT_VARIABLE_NONE),
+            _set_kwarg_attr("name"),
+        ),
+        "obj": Member(
+            lambda s, _: s._attrs.get("obj", CONSTANT_VARIABLE_NONE),
+            _set_kwarg_attr("obj"),
+        ),
     }
 
 
@@ -576,5 +595,8 @@ class NameErrorVariable(_KwargAttrExceptionVariable):
     # https://docs.python.org/3/library/exceptions.html#NameError
     _kwarg_attrs = ("name",)
     tp_members = {
-        "name": Member(lambda s, _: s._attrs["name"], _set_kwarg_attr("name")),
+        "name": Member(
+            lambda s, _: s._attrs.get("name", CONSTANT_VARIABLE_NONE),
+            _set_kwarg_attr("name"),
+        ),
     }

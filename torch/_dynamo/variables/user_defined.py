@@ -63,6 +63,7 @@ from ..exc import (
 from ..graph_bytecode_inputs import get_external_object_by_index
 from ..guards import (
     _set_copy_order,
+    _slot_is_set,
     GuardBuilder,
     install_guard,
     install_not_in_instance_dict_guard,
@@ -147,10 +148,13 @@ from .exception import ExceptionVariable
 from .hashable import HashableTracker, ordered_key_iteration
 from .lists import DequeVariable, ListVariable, TupleVariable
 from .object_protocol import (
+    _can_guard_lookup_hooks,
+    _guard_getattribute,
     _mro_entry_source,
     _resolve_descriptor_get,
     generic_is_true,
     guard_mro_absent,
+    guard_slot_bindings,
     is_nb_not_implemented,
     mappingproxy_check_mapping,
     mro_attr_source,
@@ -185,11 +189,7 @@ def _safe_c_slots() -> OrderedSet[object]:
     """C slot wrappers known to be safe to call at trace time.
 
     Covers tp_hash and tp_richcompare slots for C extension types, used by
-    UDOV's tp_hash_impl and tp_richcompare_impl MRO walks, and the
-    __getattribute__ wrappers of builtin types whose tp_getattro is
-    PyObject_GenericGetAttr, used by object_generic_getattr. A C type that
-    sets the slot explicitly gets its own wrapper, so identity with
-    object.__getattribute__ is not enough.
+    UDOV's tp_hash_impl and tp_richcompare_impl MRO walks.
     """
     global _SAFE_C_SLOTS
     if _SAFE_C_SLOTS is None:
@@ -211,25 +211,6 @@ def _safe_c_slots() -> OrderedSet[object]:
             for dunder in ("__eq__", "__ne__", "__lt__", "__le__", "__gt__", "__ge__"):
                 if hasattr(tp, dunder):
                     _SAFE_C_SLOTS.add(getattr(tp, dunder))
-        for tp in (
-            object,
-            list,
-            tuple,
-            dict,
-            set,
-            frozenset,
-            collections.deque,
-            range,
-            str,
-            bytes,
-            bytearray,
-            int,
-            float,
-            complex,
-            slice,
-            torch.Size,
-        ):
-            _SAFE_C_SLOTS.add(tp.__getattribute__)
     return _SAFE_C_SLOTS
 
 
@@ -4109,12 +4090,21 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         ]
         # Pending per-key writes target the old dict; replay would apply them
         # to the new one.
-        if names:
+        # Resuming at the assignment would reload the source object's original
+        # namespace, so a rebound source requires running the whole frame eagerly.
+        rebound = isinstance(
+            value, variables.DunderDictVariable
+        ) and se.has_pending_mutation_of_attr(
+            value.items.item, "__dict__", AttrMutationKind.GENERIC_SETATTR
+        )
+        if names or rebound:
             unimplemented(
                 gb_type="Replacing an instance dictionary with pending mutations",
-                context=f"pending mutations={names}",
-                explanation="Dynamo cannot preserve mutations of the previous instance dictionary.",
+                context=f"source __dict__ rebound={rebound}, pending target writes={names}",
+                explanation="Dynamo cannot replay the dictionary replacement and pending mutations in order.",
                 hints=[*graph_break_hints.SUPPORTABLE],
+                skip_frame=rebound,
+                preserve_skip_frame_after_inline=rebound,
             )
         self.dict_vt = None
         store_attr_mutation(tx, self, "__dict__", value)
@@ -4125,6 +4115,72 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         "__dict__": GetSet(_get_dict, _set_dict),
     }
 
+    def slot_state(
+        self, tx: "InstructionTranslatorBase", name: str, storage: str
+    ) -> tuple[bool | None, VariableTracker | None]:
+        effects = tx.output.side_effects
+        if effects.has_pending_mutation_of_attr(
+            self, storage, AttrMutationKind.GENERIC_SETATTR
+        ):
+            value = effects.load_attr(self, storage, deleted_ok=True)
+            return not isinstance(value, variables.DeletedVariable), value
+        present = _slot_is_set(self.value, name)
+        if present is not None and self.source and not is_constant_source(self.source):
+            guard = functools.partial(
+                GuardBuilder.SLOT_PRESENCE, name=name, present=present
+            )
+            install_guard(self.source.make_guard(guard))
+        return present, None
+
+    def guard_attribute_absence(
+        self, tx: "InstructionTranslatorBase", name: str
+    ) -> None:
+        cls = type(self.value)
+        guard_mro = _can_guard_lookup_hooks(cls)
+        if (
+            self.cls_source
+            and not is_constant_source(self.cls_source)
+            and (guard_mro or not self.source)
+        ):
+            # A new instance has only a class source to guard changes to its lookup hooks.
+            if not self.source:
+                _guard_getattribute(tx, cls, self.cls_source)
+            mro_attr_source(tx, cls, self.cls_source, name, raw_metadata=True)
+            mro_attr_source(tx, cls, self.cls_source, "__getattr__", raw_metadata=True)
+        effects = tx.output.side_effects
+        if not self.source or is_constant_source(self.source):
+            return
+        if any(
+            effects.has_pending_mutation_of_attr(self, attr)
+            for attr in (name, "__dict__")
+        ):
+            return
+        offset = type.__dict__["__dictoffset__"].__get__(cls)
+        namespace = self.lookup_class_mro_attr("__dict__")
+        if (
+            guard_mro
+            and offset
+            and not isinstance(namespace, types.GetSetDescriptorType)
+            and self.cls_source is not None
+            and not is_constant_source(self.cls_source)
+            and not self._object_has_getattribute
+            and type(self.lookup_class_mro_attr(name)) is property
+        ):
+            # The guarded data descriptor preempts the namespace, even when
+            # its traced getter raises. HASATTR would call the getter again.
+            return
+        if issubclass(cls, threading.local) and not self._object_has_getattribute:
+            # A per-thread namespace is guarded when lookup_instance_dict reads it.
+            return
+        if not guard_mro or (
+            offset and not isinstance(namespace, types.GetSetDescriptorType)
+        ):
+            guard = functools.partial(GuardBuilder.HASATTR, attr=name)
+            install_guard(self.source.make_guard(guard))
+        elif offset and name not in object.__getattribute__(self.value, "__dict__"):
+            # Guard ordinary instance storage without re-running a user getter.
+            install_not_in_instance_dict_guard(self.source, name)
+
     def generic_getattr(
         self, tx: "InstructionTranslatorBase", name: str, *, call_getattr: bool = False
     ) -> VariableTracker:
@@ -4134,10 +4190,11 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         - tp_getattro_impl (for objects without a custom __getattribute__)
         - SuperVariable.call_method (when super().__getattribute__() resolves
           to object.__getattribute__)
+        - call_base_method for an explicit object.__getattribute__ call
 
         The algorithm: MRO walk → data descriptor → instance __dict__ →
         non-data descriptor / plain class attr → dynamic fallback →
-        __getattr__ → AttributeError.
+        __getattr__ → AttributeError. Only tp_getattro_impl opts into the __getattr__ hook.
         """
         source: Source | None = AttrSource(self.source, name) if self.source else None
 
@@ -4190,7 +4247,52 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                 )
                 if out is not None:
                     return out
-            return self.resolve_data_descriptor(tx, name, type_attr, source)
+            if isinstance(type_attr, types.MemberDescriptorType):
+                effects = tx.output.side_effects
+                storage = type_attr.__name__
+                if writes := effects.attr_mutation_kinds.get(self):
+                    # Only STORE_ATTR replay can resolve a later binding to this slot.
+                    pending = [
+                        key
+                        for key, kind in writes.items()
+                        if kind is AttrMutationKind.GENERIC_SETATTR
+                    ]
+                    if pending and (self.source or name != storage):
+                        guard_slot_bindings(
+                            tx,
+                            self.value_type,
+                            self.cls_source,
+                            name,
+                            storage,
+                            *pending,
+                        )
+                    if self.lookup_class_mro_attr(storage) is not type_attr:
+                        storage = name
+                present, pending = self.slot_state(tx, name, storage)
+                if effects.store_attr_mutations:
+                    keys = {name, storage, "__getattribute__"}
+                    if call_getattr and present is False:
+                        keys.add("__getattr__")
+                    effects.check_slot_mutations(self.value_type, keys)
+                if present is False:
+                    self.guard_attribute_absence(tx, name)
+                    if call_getattr:
+                        fallback = self.call_getattr_fallback(tx, name)
+                        if fallback is not None:
+                            return fallback
+                if pending is not None:
+                    name = storage
+                elif present and name != type_attr.__name__ and self.source:
+                    source = GenericAttrSource(self.source, name)
+                    return VariableTracker.build(
+                        tx, type_attr.__get__(self.value), source
+                    )
+            try:
+                return self.resolve_data_descriptor(tx, name, type_attr, source)
+            except ObservedAttributeError as exc:
+                if not call_getattr:
+                    raise
+                return self._getattr_after_error(tx, name, exc)
 
         # Step 3: Instance __dict__ — return as-is, no descriptor invocation.
         ordered = isinstance(self, UserDefinedOrderedDictVariable)
@@ -4224,7 +4326,12 @@ class UserDefinedObjectVariable(UserDefinedVariable):
 
         # Step 4-5: Non-data descriptor or plain class attribute.
         if type_attr is not NO_SUCH_SUBOBJ:
-            return self.resolve_type_attr(tx, name, type_attr, source)
+            try:
+                return self.resolve_type_attr(tx, name, type_attr, source)
+            except ObservedAttributeError as exc:
+                if not call_getattr:
+                    raise
+                return self._getattr_after_error(tx, name, exc)
 
         # Step 5b: Dynamic fallback for attributes that exist on the live
         # object but aren't visible to the static MRO walk or instance
@@ -4257,22 +4364,12 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                 pass
 
         # Step 6: __getattr__ fallback.
-        result = self.call_getattr_fallback(tx, name)
+        result = self.call_getattr_fallback(tx, name) if call_getattr else None
         if result is not None:
-            if (
-                self.source
-                and self._object_has_getattribute
-                and isinstance(self, variables.UnspecializedNNModuleVariable)
-                and hasattr(self.value, "__dict__")
-                and name not in self.value.__dict__
-            ):
-                # A pending deletion in the traced code can reach here with the
-                # name still in the live dict; guarding absence then would fail
-                # on the frame it was created.
-                install_not_in_instance_dict_guard(self.source, name)
             return result
 
         # Step 7: AttributeError.
+        self.guard_attribute_absence(tx, name)
         raise_observed_exception(
             AttributeError,
             tx,
@@ -4309,9 +4406,8 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                     self,
                     source=new_source,
                 ).call_function(tx, [VariableTracker.build(tx, name)], {})
-            except ObservedAttributeError:
-                # Pass through to __getattr__ if __getattribute__ fails
-                handle_observed_exception(tx)
+            except ObservedAttributeError as exc:
+                return self._getattr_after_error(tx, name, exc)
 
         return self.generic_getattr(tx, name, call_getattr=True)
 
@@ -4353,7 +4449,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                 return result
             md_vt = variables.MemberDescriptorVariable.create(type_attr, source)
             return md_vt.tp_descr_get_impl(
-                tx, self, self.tp_getattro_impl(tx, "__class__")
+                tx, self, self.tp_getattro_impl(tx, "__class__"), from_attribute=True
             )
 
         if isinstance(type_attr, types.GetSetDescriptorType):
@@ -4572,7 +4668,11 @@ class UserDefinedObjectVariable(UserDefinedVariable):
 
         # Plain class variable (or MethodType, C-level non-data descriptor
         # without __get__, etc.).
-        if can_use_mro_source:
+        if not self.source and self.cls_source is not None:
+            source = mro_attr_source(
+                tx, type(self.value), self.cls_source, name, raw_metadata=True
+            )
+        elif can_use_mro_source:
             source = self.get_source_by_walking_mro(
                 tx,
                 name,
@@ -4655,6 +4755,27 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                 return dict_vt.getitem(name)
             return None
 
+        if (
+            self.source
+            and issubclass(self.value_type, threading.local)
+            and not self._object_has_getattribute
+        ):
+            namespace = self.value.__dict__
+            attrs = AttrSource(self.source, "__dict__")
+            present = name in namespace
+            if not is_constant_source(self.source):
+                check = (
+                    GuardBuilder.DICT_CONTAINS
+                    if present
+                    else GuardBuilder.DICT_NOT_CONTAINS
+                )
+                install_guard(attrs.make_guard(functools.partial(check, key=name)))
+            if present:
+                return VariableTracker.build(
+                    tx, namespace[name], DictGetItemSource(attrs, name)
+                )
+            return None
+
         if hasattr(self.value, "__dict__") and name in self.value.__dict__:
             subobj = self.value.__dict__[name]
             source = self.maybe_wrap_nn_module_source_for_instance(tx, name, source)
@@ -4662,8 +4783,20 @@ class UserDefinedObjectVariable(UserDefinedVariable):
 
         return None
 
+    def _getattr_after_error(
+        self, tx: "InstructionTranslatorBase", name: str, exc: ObservedAttributeError
+    ) -> VariableTracker:
+        result = self.call_getattr_fallback(tx, name, exc=exc)
+        if result is None:
+            raise exc
+        return result
+
     def call_getattr_fallback(
-        self, tx: "InstructionTranslatorBase", name: str
+        self,
+        tx: "InstructionTranslatorBase",
+        name: str,
+        *,
+        exc: ObservedAttributeError | None = None,
     ) -> VariableTracker | None:
         pending = None
         effects = tx.output.side_effects
@@ -4677,10 +4810,14 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             if isinstance(cls, UserDefinedClassVariable) and (
                 owner := cls.pending_setattr_owner(tx, "__getattr__")
             ):
+                if exc is not None:
+                    handle_observed_exception(tx)
                 pending = effects.load_attr(owner, "__getattr__")
                 if hasattr(pending.python_type(), "__get__"):
                     pending = pending.tp_descr_get_impl(tx, self, cls)
         getattr_fn = self._check_for_getattr() if pending is None else None
+        if exc is not None and getattr_fn is not None:
+            handle_observed_exception(tx)
         if pending is not None or isinstance(getattr_fn, types.FunctionType):
             if not self._object_has_getattribute:
                 if self.cls_source is not None and not is_constant_source(
@@ -4692,8 +4829,11 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                 if (
                     self.source
                     and not is_constant_source(self.source)
-                    and hasattr(self.value, "__dict__")
-                    and name not in self.value.__dict__
+                    and isinstance(
+                        self.lookup_class_mro_attr("__dict__"),
+                        types.GetSetDescriptorType,
+                    )
+                    and name not in object.__getattribute__(self.value, "__dict__")
                 ):
                     install_not_in_instance_dict_guard(self.source, name)
             if pending is not None:
@@ -4732,6 +4872,17 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                     out.set_nn_module_stack_source(  # type: ignore[attr-defined]
                         AttrSource(self.get_nn_module_stack_source(), name)  # type: ignore[attr-defined]
                     )
+            if (
+                self.source
+                and self._object_has_getattribute
+                and isinstance(self, variables.UnspecializedNNModuleVariable)
+                and hasattr(self.value, "__dict__")
+                and name not in self.value.__dict__
+            ):
+                # A pending deletion in the traced code can reach here with the
+                # name still in the live dict; guarding absence then would fail
+                # on the frame it was created.
+                install_not_in_instance_dict_guard(self.source, name)
             return out
 
         elif getattr_fn is not None:

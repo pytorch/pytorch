@@ -32,7 +32,7 @@ import textwrap
 import traceback
 import weakref
 from collections.abc import Generator
-from types import CellType, SimpleNamespace
+from types import CellType, MemberDescriptorType, SimpleNamespace
 from typing import Any, NoReturn, TYPE_CHECKING
 
 import torch
@@ -275,6 +275,8 @@ class SideEffects:
             ],
         ]
         | None = None,
+        *,
+        mutated_dict_sources: OrderedSet[Source] | None = None,
     ) -> None:
         super().__init__()
         self.output_graph_weakref = weakref.ref(output_graph)
@@ -309,6 +311,10 @@ class SideEffects:
         # Sources mutated during tracing: AttrSource for attribute
         # mutations, var.source for value mutations (list/dict/etc).
         self.mutated_sources: OrderedSet[Source] = OrderedSet()
+        # An escaping namespace iterator must see any aliased dictionary writes.
+        self.mutated_dict_sources: OrderedSet[Source] = (
+            mutated_dict_sources or OrderedSet()
+        )
 
         # Deferred side-effect checking for nullified attribute mutations.
         # Maps (vt_id, attr_name) → (original_value, current_value).
@@ -453,6 +459,7 @@ class SideEffects:
         result = self.__class__(
             output_graph=ref,
             id_to_variable=dict(self.id_to_variable),
+            mutated_dict_sources=self.mutated_dict_sources.copy(),
             store_attr_mutations={
                 k: dict(v) for k, v in self.store_attr_mutations.items()
             },
@@ -757,6 +764,35 @@ class SideEffects:
         return self.is_attribute_mutation(item) and bool(
             self.store_attr_mutations.get(item)
         )
+
+    def check_slot_mutations(
+        self, cls: type, names: set[str], *, write: bool = False
+    ) -> None:
+        for base, namespace in utils.iter_mro_static_dicts(cls):
+            if base in self:
+                changes = self.store_attr_mutations.get(self[base], {})
+                for name in names & changes.keys():
+                    if write and not isinstance(
+                        changes[name], variables.MemberDescriptorVariable
+                    ):
+                        # A delete can uncover an inherited slot behind a plain attribute.
+                        bindings = utils.iter_mro_static_attrs(cls, name)
+                        if not any(
+                            type(attr) is MemberDescriptorType for attr in bindings
+                        ):
+                            continue
+                    unimplemented(
+                        gb_type="Slot lookup after a class mutation",
+                        context=f"slot={name}",
+                        explanation="Dynamo cannot resolve a slot while its descriptor or lookup hook has a pending class write.",
+                        hints=[
+                            "Move the class write outside the compiled region.",
+                            *graph_break_hints.SUPPORTABLE,
+                        ],
+                    )
+            names.difference_update(namespace)
+            if not names:
+                break
 
     def has_pending_mutation_of_attr(
         self,
@@ -1072,11 +1108,24 @@ class SideEffects:
         # Avoid VT cycles from e.g., recursive function.
         visited: set[VariableTracker] = set()
         live_new_objects: set[VariableTracker] = set()
+        # Writes to a new object remain observable through its assigned __dict__.
+        namespace_owners: dict[VariableTracker, list[VariableTracker]] = {}
+        for owner, attrs in self.store_attr_mutations.items():
+            if (
+                isinstance(owner.mutation_type, AttributeMutationNew)
+                and len(attrs) > 1
+                and "__dict__" in attrs
+            ):
+                namespace_owners.setdefault(attrs["__dict__"].unwrap(), []).append(
+                    owner
+                )
 
         def visit(var: VariableTracker) -> None:
             if var in visited:
                 return
             visited.add(var)
+            if var in namespace_owners:
+                VariableTracker.visit(visit, namespace_owners[var])  # noqa: F821
             # Object may have been mutated, store this mutation.
             if isinstance(var.mutation_type, AttributeMutationNew):
                 live_new_objects.add(var)
@@ -1229,6 +1278,8 @@ class SideEffects:
             var.mutation_type.is_modified = True
         if var.source is not None:
             self.mutated_sources.add(var.source)
+            if isinstance(var, variables.ConstDictVariable):
+                self.mutated_dict_sources.add(var.source)
 
     def _get_modified_vars(self) -> list[VariableTracker]:
         return [var for var in self.id_to_variable.values() if self.is_modified(var)]
@@ -2311,6 +2362,11 @@ def _codegen_attribute_mutation(ctx: SideEffectReplayContext) -> None:
     side_effect_occurred = False
     for name, value in reversed(side_effects.store_attr_mutations.get(var, {}).items()):
         mutation_kind = side_effects.get_attr_mutation_kind(var, name)
+        if mutation_kind is AttrMutationKind.GENERIC_SETATTR and isinstance(
+            var, variables.UserDefinedObjectVariable
+        ):
+            # STORE_ATTR resolves the slot again when replaying the deferred write.
+            side_effects.check_slot_mutations(var.value_type, {name}, write=True)
         if isinstance(var, variables.NewGlobalVariable):
             if not isinstance(var.source, GlobalSource):  # type: ignore[attr-defined]
                 raise AssertionError(

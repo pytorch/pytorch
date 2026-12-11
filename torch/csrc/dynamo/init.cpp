@@ -581,6 +581,15 @@ void initDynamoBindings(PyObject* torch) {
   _register_functions(dynamo);
 
   auto dynamo_module = py::handle(dynamo).cast<py::module>();
+  dynamo_module.def(
+      "_lookup_member_descriptor",
+      [](py::handle obj, py::handle name) -> py::object {
+        if (PyObject* member =
+                THP_PyObject_LookupMember(obj.ptr(), name.ptr())) {
+          return py::reinterpret_steal<py::object>(member);
+        }
+        return py::none();
+      });
   dynamo_module.def("is_generic_getattr", [](const py::type& type) {
     return reinterpret_cast<PyTypeObject*>(type.ptr())->tp_getattro ==
         PyObject_GenericGetAttr;

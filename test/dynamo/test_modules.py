@@ -1879,7 +1879,7 @@ class NNModuleTests(torch._dynamo.test_case.TestCase):
             def forward(self, x):
                 if self.update_weight:
                     self._buffers["weight"] = x + 11
-                return x + self.weight + self.offset
+                return x + getattr(self, "weight", 10) + self.offset
 
         model = Model()
         model.torchdynamo_force_dynamic = not specialize
@@ -1887,7 +1887,6 @@ class NNModuleTests(torch._dynamo.test_case.TestCase):
         weight, offset = torch.nn.Parameter(torch.tensor(5.0)), torch.tensor(3.0)
         model._parameters = Registry(weight=weight)
         model._buffers = Registry(offset=offset)
-        model.__dict__["weight"] = 17
         x = torch.ones(1)
         exported = torch._dynamo.export(model)(x).graph_module
         self.assertEqual(len(exported.graph.find_nodes(op="placeholder")), 1)
@@ -1896,7 +1895,15 @@ class NNModuleTests(torch._dynamo.test_case.TestCase):
             weight.add_(1)
             offset.add_(2)
         self.assertEqual(exported(x), model(x))
-        compiled = torch.compile(model, backend="eager", fullgraph=True)
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(model, backend=counter, fullgraph=True)
+        self.assertEqual(compiled(x), model(x))
+        model.__dict__["weight"] = 17  # The data descriptor still wins.
+        self.assertEqual(compiled(x), model(x))
+        self.assertEqual(counter.frame_count, 1)
+        del model._parameters["weight"]
+        self.assertEqual(compiled(x), x + 10 + model.offset)
+        model._parameters["weight"] = weight
         model._buffers["weight"] = offset
         for registry in (Registry, HiddenWeight, Registry):
             model._parameters = registry(model._parameters)
@@ -1918,6 +1925,36 @@ class NNModuleTests(torch._dynamo.test_case.TestCase):
         for cls, getter in ((Base, lambda _: 7), (Model, lambda _: 9)):
             cls.weight = property(getter)
             self.assertEqual(compiled(x), model(x))
+
+    @parametrize("specialize", [False, True])
+    def test_export_direct_attribute_custom_registry(self, specialize):
+        class Parameters(dict):
+            def __contains__(self, name):
+                return name != "weight" and super().__contains__(name)
+
+        class Buffers(dict):
+            def __getitem__(self, name):
+                return 2 * super().__getitem__(name)
+
+        class Model(torch.nn.Module):
+            @property
+            def weight(self):
+                raise AttributeError
+
+            def forward(self, x):
+                return x + self.weight
+
+        model = Model()
+        model.torchdynamo_force_dynamic = not specialize
+        model._parameters = Parameters(weight=torch.nn.Parameter(torch.tensor(5.0)))
+        weight = torch.tensor(3.0)
+        model._buffers = Buffers(weight=weight)
+        model.__dict__["weight"] = 17
+        x = torch.ones(1)
+        self.assertEqual(model(x), x + 6)
+        exported = torch._dynamo.export(model)(x).graph_module
+        weight.add_(1)
+        self.assertEqual(exported(x), model(x))
 
     @parametrize("specialize", [False, True])
     @parametrize("through_child_hook", [False, True])

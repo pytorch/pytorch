@@ -636,7 +636,7 @@ class BaseSetVariable(VariableTracker):
 
         if self.source and not is_constant_source(self.source):
             tx.output.guard_on_key_order.add(self.source)
-        return SetIterator.create(self.items)
+        return SetIterator.create(self.items, owner=self)
 
     def nb_or_impl(
         self,
@@ -1162,9 +1162,9 @@ class OrderedSetVariable(BaseSetVariable):  # noqa: RVT001
         pass
 
     def tp_iter_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        from .iter import SetIterator
+        from .iter import DictKeysIterator
 
-        return SetIterator.create(self.items)
+        return DictKeysIterator.create(self.items, owner=self)
 
     def debug_repr(self) -> str:
         if not self.items:
@@ -1810,7 +1810,7 @@ class FrozensetVariable(BaseSetVariable):  # noqa: RVT001
 
             if self.source and not is_constant_source(self.source):
                 tx.output.guard_on_key_order.add(self.source)
-            return SetIterator.from_stored_members(self.input_members)
+            return SetIterator.from_stored_members(self.input_members, self)
         return super().tp_iter_impl(tx)
 
     def unpack_var_sequence(
