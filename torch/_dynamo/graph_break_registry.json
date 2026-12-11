@@ -7983,6 +7983,16 @@
       ]
     }
   ],
+  "GB5476": [
+    {
+      "Gb_type": "Missing property getter with unguardable metadata",
+      "Context": "property.__get__",
+      "Explanation": "Cannot guard the raw names used to format the AttributeError.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
   "GB9366": [
     {
       "Gb_type": "Unsupported OrderedDict instance state",
@@ -8012,6 +8022,16 @@
       "Explanation": "The hash can differ in the loading process. Embedding its value would change the result.",
       "Hints": [
         "Pass the computed hash as an input to the compiled function."
+      ]
+    }
+  ],
+  "GB9997": [
+    {
+      "Gb_type": "Bound method qualified name with custom string conversion",
+      "Context": "formatting a bound builtin method",
+      "Explanation": "Guarding this string would invoke its __str__ callback again.",
+      "Hints": [
+        "Format the bound method outside the compiled region."
       ]
     }
   ],

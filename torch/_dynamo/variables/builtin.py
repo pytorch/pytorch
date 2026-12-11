@@ -68,6 +68,7 @@ from ..guards import (
 from ..source import (
     AttrSource,
     DictGetItemSource,
+    GenericAttrSource,
     get_item_source_base,
     GetItemSource,
     GlobalSource,
@@ -636,12 +637,73 @@ class TypeVariable(VariableTracker):
         codegen.append_output(codegen.create_load_global(fn.__name__, add=True))
 
     def tp_getattro_impl(
-        self, tx: "InstructionTranslatorBase", name: str
+        self: VariableTracker, tx: "InstructionTranslatorBase", name: str
     ) -> VariableTracker:
         fn = self.as_python_constant()
         source = self.source and AttrSource(self.source, name)
+        if isinstance(self, variables.UserDefinedClassVariable):
+            # An explicit type.__getattribute__ bypasses the metaclass's override.
+            meta_attr = mro_lookup(type(fn), name)
+            get = mro_lookup(type(meta_attr), "__get__")
+            meta_source = self.source and TypeSource(self.source)
+            descriptor_source = meta_source and mro_attr_source(
+                tx, type(fn), meta_source, name, raw_metadata=True
+            )
+            descr_type = type(meta_attr)
+            descr_cls_source = descriptor_source and TypeSource(descriptor_source)
+            if descriptor_source and descr_cls_source:
+                install_guard(descriptor_source.make_guard(GuardBuilder.TYPE_MATCH))
+                if not type_is_immutable(descr_type):
+                    for slot in ("__get__", "__set__", "__delete__"):
+                        slot_source = mro_attr_source(
+                            tx, descr_type, descr_cls_source, slot, raw_metadata=True
+                        )
+                        if slot_source:
+                            check = functools.partial(
+                                GuardBuilder.DICT_CONTAINS, key=slot
+                            )
+                            install_guard(slot_source.base.make_guard(check))
+            if not is_data_descriptor(meta_attr):
+                # A non-data or absent metaclass descriptor yields to the class MRO.
+                cls_source = self.source and mro_attr_source(
+                    tx, fn, self.source, name, raw_metadata=True
+                )
+                class_attr = self.resolve_class_mro_attr(tx, name, cls_source)
+                if class_attr is not None:
+                    return class_attr
+            is_property = issubclass(descr_type, property)
+            if is_property or type(get) is types.FunctionType:
+                metacls = VariableTracker.build(tx, type(fn), meta_source)
+                get_source = descr_cls_source and mro_attr_source(
+                    tx, descr_type, descr_cls_source, "__get__", raw_metadata=True
+                )
+                if is_property and get is property.__get__:
+                    if get_source and not type_is_immutable(descr_type):
+                        install_guard(
+                            get_source.make_guard(GuardBuilder.FUNCTION_MATCH)
+                        )
+                    prop = variables.PropertyVariable.create(
+                        typing.cast(property, meta_attr), descriptor_source
+                    )
+                    return prop.tp_descr_get_impl(tx, self, metacls)
+                descriptor = VariableTracker.build(tx, meta_attr, descriptor_source)
+                return VariableTracker.build(tx, get, get_source).call_function(
+                    tx, [descriptor, self, metacls], {}
+                )
+            if (
+                name in UserDefinedClassVariable.tp_getset
+                and meta_attr is type.__dict__[name]
+            ):
+                # Both the read and its guard must bypass the metaclass's __getattribute__.
+                if tx.output.side_effects.has_pending_mutation_of_attr(self, name):
+                    return tx.output.side_effects.load_attr(self, name)
+                source = self.source and GenericAttrSource(self.source, name)
+                return VariableTracker.build(tx, meta_attr.__get__(fn), source)
         try:
-            attr = getattr(fn, name)
+            if isinstance(self, variables.UserDefinedClassVariable):
+                attr = type.__getattribute__(fn, name)
+            else:
+                attr = getattr(fn, name)
         except AttributeError as e:
             raise_observed_exception(AttributeError, tx, args=list(e.args))
         if is_torch_class(fn):
@@ -3944,6 +4006,38 @@ class FrozenDictBuiltinVariable(TypeVariable):
         storage.dict_update(tx, args, kwargs, container_name="frozendict")
         return variables.FrozenDictVariable.create(storage)
 
+    def tp_new_impl(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        if not args:
+            raise_type_error(tx, "frozendict.__new__(): not enough arguments")
+        receiver_type = args[0].python_type()
+        if not issubclass(receiver_type, type):
+            source = TypeSource(args[0].source) if args[0].source else None
+            name = guarded_type_name(tx, receiver_type, source)
+            raise_type_error(
+                tx,
+                f"frozendict.__new__(X): X is not a type object ({name})",
+            )
+        cls = args[0].as_python_constant()
+        if not issubclass(cls, self._fn):
+            name = guarded_type_name(tx, cls, args[0].source)
+            raise_type_error(
+                tx,
+                f"frozendict.__new__({name}): {name} is not a subtype of frozendict",
+            )
+        result = self.call_function(tx, args[1:], kwargs)
+        if not isinstance(result, variables.FrozenDictVariable):
+            raise AssertionError(f"Expected FrozenDictVariable, got {type(result)}")
+        if cls is self._fn:
+            return variables.FrozenDictVariable.create(result.storage)
+        return tx.output.side_effects.track_new_user_defined_object(
+            self, args[0], [result], tx=tx
+        )
+
     def call_method(
         self,
         tx: "InstructionTranslatorBase",
@@ -3957,32 +4051,8 @@ class FrozenDictBuiltinVariable(TypeVariable):
             # Bypass builtin classification for typing semantics.  # noqa: RVT001
             return variables.TypingVariable(self._fn).mp_subscript_impl(tx, args[0])
         if name == "__new__":
-            if not args:
-                raise_type_error(tx, "frozendict.__new__(): not enough arguments")
-            receiver_type = args[0].python_type()
-            if not issubclass(receiver_type, type):
-                source = TypeSource(args[0].source) if args[0].source else None
-                name = guarded_type_name(tx, receiver_type, source)
-                raise_type_error(
-                    tx,
-                    f"frozendict.__new__(X): X is not a type object ({name})",
-                )
-            cls = args[0].as_python_constant()
-            if not issubclass(cls, self._fn):
-                name = guarded_type_name(tx, cls, args[0].source)
-                raise_type_error(
-                    tx,
-                    f"frozendict.__new__({name}): {name} is not a subtype of frozendict",
-                )
-            if cls is not self._fn:
-                unimplemented(
-                    gb_type="frozendict subclass allocation",
-                    context="frozendict.__new__",
-                    explanation="Dynamo does not yet support allocating frozendict subclasses.",
-                    hints=[*graph_break_hints.SUPPORTABLE],
-                )
-            result = self.call_function(tx, args[1:], kwargs)
-            return variables.FrozenDictVariable.create(result.storage)
+            return self.tp_new_impl(tx, args, kwargs)
+
         if name == "fromkeys":
             return self.fromkeys(tx, args, kwargs)
         return super().call_method(tx, name, args, kwargs)
@@ -3992,12 +4062,14 @@ class FrozenDictBuiltinVariable(TypeVariable):
         tx: "InstructionTranslatorBase",
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
+        *,
+        cls: VariableTracker | None = None,
     ) -> VariableTracker:
         no_keywords(tx, "frozendict.fromkeys", kwargs)
         check_positional(tx, "fromkeys", len(args), 1, 2)
         return tx.inline_user_function_return(
             VariableTracker.build(tx, polyfills.frozendict_fromkeys),
-            [self, *args],
+            [self if cls is None else cls, *args],
             kwargs,
         )
 

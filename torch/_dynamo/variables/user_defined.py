@@ -144,7 +144,7 @@ from .constant import (
     IntConstantVariable,
     StrConstantVariable,
 )
-from .dicts import ConstDictVariable, OrderedDictVariable
+from .dicts import ConstDictVariable, FrozenDictVariable, OrderedDictVariable
 from .exception import ExceptionVariable
 from .hashable import HashableTracker, ordered_key_iteration
 from .lists import DequeVariable, ListVariable, TupleVariable
@@ -404,7 +404,7 @@ def is_pydantic_dataclass_cls(value: object) -> bool:
 # Types whose instances are data descriptors (have __get__ + (__set__ or __delete__)).
 # CPython invokes data descriptors found on the type MRO *before* checking
 # the instance __dict__.  This set is used by is_data_descriptor for a fast
-# O(1) check before falling back to the generic hasattr probe.
+# O(1) check before walking a descriptor type's MRO.
 KNOWN_DATA_DESCRIPTOR_TYPES: frozenset[type] = frozenset(
     {
         property,
@@ -422,10 +422,11 @@ _type_getattribute = type.__getattribute__
 def is_data_descriptor(obj: object) -> bool:
     """Return True if *obj* is a data descriptor (has __get__ and (__set__ or __delete__))."""
     tp = type(obj)
-    if tp in KNOWN_DATA_DESCRIPTOR_TYPES:
+    if type(tp) is type and tp in KNOWN_DATA_DESCRIPTOR_TYPES:
         return True
-    return hasattr(tp, "__get__") and (
-        hasattr(tp, "__set__") or hasattr(tp, "__delete__")
+    return mro_lookup(tp, "__get__") is not NO_SUCH_SUBOBJ and (
+        mro_lookup(tp, "__set__") is not NO_SUCH_SUBOBJ
+        or mro_lookup(tp, "__delete__") is not NO_SUCH_SUBOBJ
     )
 
 
@@ -632,6 +633,8 @@ class UserDefinedClassVariable(UserDefinedVariable):
             collections.deque.__new__,
             types.SimpleNamespace.__new__,
         }
+        if torch._has_frozendict:
+            c_new_fns.add(torch._frozendict.__new__)
         return c_new_fns.union(exceptions)
 
     @staticmethod
@@ -806,32 +809,9 @@ class UserDefinedClassVariable(UserDefinedVariable):
         if meta_attr is not NO_SUCH_SUBOBJ and is_data_descriptor(meta_attr):
             return self.resolve_meta_data_descriptor(tx, name, meta_attr, source)
 
-        # Check for pending mutations from setattr on the class or a base
-        # during tracing.
-        owner = self.pending_setattr_owner(tx, name)
-        if owner is not None:
-            value = tx.output.side_effects.load_attr(owner, name)
-            # The store sits in owner.__dict__, so a descriptor is bound to this
-            # class, as in step 4 below.
-            if isinstance(
-                value, (variables.StaticMethodVariable, variables.ClassMethodVariable)
-            ):
-                return value.tp_descr_get_impl(tx, self, self)
-            if isinstance(value, UserDefinedVariable) and (
-                mro_lookup(value.python_type(), "__get__") is not NO_SUCH_SUBOBJ
-            ):
-                none = variables.ConstantVariable.create(None)
-                return value.call_method(tx, "__get__", [none, self], {})
-            return value
-
-        # Step 3-5: Class MRO lookup.
-        cls_attr = self.lookup_cls_mro_attr(name)
-        if cls_attr is not NO_SUCH_SUBOBJ:
-            if hasattr(type(cls_attr), "__get__"):
-                # Step 4: Descriptor — invoke __get__(None, cls).
-                return self.resolve_cls_descriptor(tx, name, cls_attr, source)
-            # Step 5: Plain attribute.
-            return self.resolve_cls_plain_attr(tx, name, cls_attr, source)
+        class_attr = self.resolve_class_mro_attr(tx, name, source)
+        if class_attr is not None:
+            return class_attr
 
         # Step 6: Metaclass non-data descriptor or plain attr.
         # For C-level descriptors with proper VTs, invoke tp_descr_get to
@@ -869,6 +849,38 @@ class UserDefinedClassVariable(UserDefinedVariable):
             tx,
             args=[f"type object '{self.value.__name__}' has no attribute '{name}'"],
         )
+
+    def resolve_class_mro_attr(
+        self, tx: "InstructionTranslatorBase", name: str, source: Source | None
+    ) -> VariableTracker | None:
+        # Check for pending mutations from setattr on the class or a base
+        # during tracing.
+        owner = self.pending_setattr_owner(tx, name)
+        if owner is not None:
+            value = tx.output.side_effects.load_attr(owner, name)
+            # The store sits in owner.__dict__, so a descriptor is bound to this
+            # class, as in step 4 below.
+            if isinstance(
+                value, (variables.StaticMethodVariable, variables.ClassMethodVariable)
+            ):
+                return value.tp_descr_get_impl(tx, self, self)
+            if isinstance(value, UserDefinedVariable) and (
+                mro_lookup(value.python_type(), "__get__") is not NO_SUCH_SUBOBJ
+            ):
+                none = variables.ConstantVariable.create(None)
+                return value.call_method(tx, "__get__", [none, self], {})
+            return value
+
+        # Step 3-5: Class MRO lookup.
+        cls_attr = self.lookup_cls_mro_attr(name)
+        if cls_attr is not NO_SUCH_SUBOBJ:
+            if mro_lookup(type(cls_attr), "__get__") is not NO_SUCH_SUBOBJ:
+                # Step 4: Descriptor — invoke __get__(None, cls).
+                return self.resolve_cls_descriptor(tx, name, cls_attr, source)
+            # Step 5: Plain attribute.
+            return self.resolve_cls_plain_attr(tx, name, cls_attr, source)
+
+        return None
 
     def resolve_meta_data_descriptor(
         self,
@@ -1018,11 +1030,13 @@ class UserDefinedClassVariable(UserDefinedVariable):
 
         # property_descr_get with obj=NULL returns self.
         # https://github.com/python/cpython/blob/3.13/Objects/descrobject.c#L1662-L1663
-        if isinstance(cls_attr, property):
+        if isinstance(cls_attr, property) and (
+            mro_lookup(type(cls_attr), "__get__") is property.__get__
+        ):
             descriptor_source = (
                 self.get_source_by_walking_mro(tx, name)
-                if self.source is not None
-                else None
+                if self.source is not None and not isinstance(source, DictGetItemSource)
+                else source
             )
             return variables.PropertyVariable.create(cls_attr, descriptor_source)
 
@@ -1101,12 +1115,9 @@ class UserDefinedClassVariable(UserDefinedVariable):
         # torch.FloatStorage.dtype).
         get_fn = inspect.getattr_static(type(cls_attr), "__get__", None)
         if isinstance(get_fn, types.FunctionType):
-            if source and (
-                self.value.__module__.startswith("torch.")
-                or self.value.__module__ == "torch"
-            ):
+            if source and is_torch_class(self.value):
                 return VariableTracker.build(tx, cls_attr, source)
-            return self.invoke_cls_descriptor_get(tx, name, cls_attr, source)
+            return self.invoke_cls_descriptor_get(tx, name, cls_attr, get_fn, source)
 
         # TODO(tp_descr_get) - C-level descriptors not matched above (e.g.
         # instancemethod, or wrapper/method descriptors on torch classes that
@@ -1149,6 +1160,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
         tx: "InstructionTranslatorBase",
         name: str,
         descriptor: object,
+        get_fn: types.FunctionType,
         source: Source | None,
     ) -> VariableTracker:
         """Trace a class-MRO descriptor's __get__(None, cls) call."""
@@ -1158,8 +1170,18 @@ class UserDefinedClassVariable(UserDefinedVariable):
         descriptor_source = None
         descriptor_get_source = None
         if self.source:
-            descriptor_source = self.get_source_by_walking_mro(tx, name)
-            descriptor_get_source = AttrSource(TypeSource(descriptor_source), "__get__")
+            descriptor_source = (
+                source
+                if isinstance(source, DictGetItemSource)
+                else self.get_source_by_walking_mro(tx, name)
+            )
+            descriptor_get_source = mro_attr_source(
+                tx,
+                type(descriptor),
+                TypeSource(descriptor_source),
+                "__get__",
+                raw_metadata=True,
+            )
             descriptor_var = VariableTracker.build(tx, descriptor, descriptor_source)
         else:
             descriptor_var = VariableBuilder.create_internal_user_defined_object(
@@ -1169,9 +1191,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
         none_var = ConstantVariable.create(None)
         return variables.UserMethodVariable(
             VariableBuilder.create_internal_user_function(
-                # descriptor_get_source is type(descriptor).__get__, which is
-                # already the function; it has no __func__ to unwrap.
-                descriptor.__get__.__func__,  # type: ignore[union-attr]
+                get_fn,
                 source=descriptor_get_source,
             ),
             descriptor_var,
@@ -1384,6 +1404,8 @@ class UserDefinedClassVariable(UserDefinedVariable):
         list,
         object,
     }
+    if torch._has_frozendict:
+        _new_slot_owners_with_choke_points.add(torch._frozendict)
 
     @staticmethod
     def new_slot_owner(cls: type) -> type:
@@ -1555,6 +1577,17 @@ class UserDefinedClassVariable(UserDefinedVariable):
             and name == "__enter__"
         ):
             return args[0].enter(tx)
+        elif (
+            torch._has_frozendict
+            and issubclass(self.value, torch._frozendict)
+            and name == "fromkeys"
+            and self.lookup_cls_mro_attr(name) is torch._frozendict.__dict__[name]
+        ):
+            builtin = cast(
+                variables.FrozenDictBuiltinVariable,
+                VariableTracker.build(tx, torch._frozendict),
+            )
+            return builtin.fromkeys(tx, args, kwargs, cls=self)
 
         # Unbound C method call on a builtin iterator type: the pure-Python
         # Lib/operator.py::length_hint resolves `type(obj).__length_hint__` and
@@ -6176,6 +6209,33 @@ class UserDefinedSetVariable(UserDefinedObjectVariable, SetVariable):
         result = SetVariable(list(items), mutation_type=ValueMutationNew())
         result.insertion_history = None
         return result
+
+
+class UserDefinedFrozenDictVariable(UserDefinedObjectVariable, FrozenDictVariable):
+    _nonvar_fields = {
+        *UserDefinedObjectVariable._nonvar_fields,
+        *FrozenDictVariable._nonvar_fields,
+    }
+
+    if torch._has_frozendict:
+        _base_methods = {
+            method for method in torch._frozendict.__dict__.values() if callable(method)
+        } | {object.__init__}
+
+    def __init__(
+        self, value: object, items=None, init_args=None, **kwargs: Any
+    ) -> None:
+        if items is None and init_args:
+            initial = init_args[0]
+            if not isinstance(initial, FrozenDictVariable):
+                raise AssertionError(
+                    f"Expected FrozenDictVariable, got {type(initial)}"
+                )
+            kwargs["raw_storage"] = initial.storage
+        super().__init__(value, items=items, init_args=init_args, **kwargs)
+
+    def sq_length_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+        return self.mp_length_impl(tx)
 
 
 class UserDefinedFrozensetVariable(UserDefinedObjectVariable, FrozensetVariable):

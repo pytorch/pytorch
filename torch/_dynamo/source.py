@@ -354,6 +354,30 @@ class CellContentsSource(AttrSource):
 
 
 @dataclass_with_cached_hash(frozen=True)
+class BuiltinMemberSource(ChainedSource):
+    """An explicit builtin field read, bypassing subclass attribute hooks."""
+
+    owner: type
+    member: str
+
+    def reconstruct(self, codegen: "PyCodegen") -> None:
+        codegen.load_import_from("builtins", self.owner.__name__)
+        codegen.append_output(codegen.create_load_attr("__dict__"))
+        codegen.append_output(codegen.create_load_const(self.member))
+        codegen.append_output(create_binary_subscr())
+        codegen.load_method("__get__")
+        codegen(self.base)
+        codegen.call_method(1)
+
+    @functools.cached_property
+    def _name_template(self) -> str:
+        return (
+            f"__import__('builtins').{self.owner.__name__}.__dict__"
+            f"[{self.member!r}].__get__({{0}})"
+        )
+
+
+@dataclass_with_cached_hash(frozen=True)
 class GenericAttrSource(ChainedSource):
     member: str
 
