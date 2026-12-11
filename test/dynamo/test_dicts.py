@@ -208,6 +208,21 @@ class DictTests(torch._dynamo.test_case.TestCase):
         flag = torch.tensor(False)
         self.assertEqual(torch.compile(fn, backend="eager")(flag), fn(flag))
 
+    @parametrize("size", [4, 2])
+    def test_move_to_end_symbool_last_flag_specializes(self, size):
+        # A SymBool `last` is guarded and specialized instead of graph breaking.
+        def fn(x):
+            od = OrderedDict([("a", 1), ("b", 2)])
+            od.move_to_end("b", x.size(0) > 3)
+            return list(od.keys())
+
+        x = torch.ones(size)
+        torch._dynamo.mark_dynamic(x, 0)
+        expected = fn(x)
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x), expected
+        )
+
     @parametrize("as_kwarg", [False, True])
     def test_popitem_non_constant_last_flag_graph_breaks(self, as_kwarg):
         def fn(flag):
@@ -226,6 +241,21 @@ class DictTests(torch._dynamo.test_case.TestCase):
 
         flag = torch.tensor(False)
         self.assertEqual(torch.compile(fn, backend="eager")(flag), fn(flag))
+
+    @parametrize("size", [4, 2])
+    def test_popitem_symbool_last_flag_specializes(self, size):
+        # A SymBool `last` is guarded and specialized instead of graph breaking.
+        def fn(x):
+            od = OrderedDict([("a", 1), ("b", 2)])
+            od.popitem(x.size(0) > 3)
+            return list(od.keys())
+
+        x = torch.ones(size)
+        torch._dynamo.mark_dynamic(x, 0)
+        expected = fn(x)
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x), expected
+        )
 
     @parametrize("flag", [0, 1, "", "x", None, ()])
     def test_move_to_end_non_bool_constant_last_matches_eager(self, flag):
