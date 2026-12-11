@@ -413,6 +413,36 @@ class RecompileUxTests(torch._dynamo.test_case.TestCase):
 
         self.assertEqual(res, inp + 3)
 
+    def test_pytree_constant_recompile_hint(self):
+        import dataclasses
+
+        import torch.utils._pytree as pytree
+
+        @dataclasses.dataclass(frozen=True)
+        class Spec:
+            scale: int
+
+        pytree.register_constant(Spec)
+        self.addCleanup(pytree._deregister_pytree_node, Spec)
+
+        def fn(spec, x):
+            return x * spec.scale
+
+        reasons = []
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: reasons.append(failure.reason)
+        )(fn)
+        x = torch.randn(2)
+        compiled(Spec(1), x)
+        self.assertEqual(compiled(Spec(2), x), fn(Spec(2), x))
+
+        self.assertEqual(len(reasons), 1)
+        self.assertIn("spec == ", reasons[0])
+        self.assertIn(
+            "(HINT: Spec is registered with torch.utils._pytree.register_constant, so Dynamo treats this object as a compile-time constant and recompiles when it is replaced by an object that does not compare equal to the one seen during compilation. If its fields are expected to change between calls, it probably should not be registered as a constant.)",
+            reasons[0],
+        )
+
 
 class RecompileLimitKwargTests(torch._dynamo.test_case.TestCase):
     @staticmethod
