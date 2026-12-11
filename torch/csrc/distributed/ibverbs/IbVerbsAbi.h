@@ -94,13 +94,27 @@ struct ibv_port_attr {
   uint32_t active_speed_ex;
 };
 
-struct ibv_pd;
-struct ibv_mr;
+struct ibv_pd {
+  ibv_context* context;
+  uint32_t handle;
+};
+
+struct ibv_mr {
+  ibv_context* context;
+  ibv_pd* pd;
+  void* addr;
+  size_t length;
+  uint32_t handle;
+  uint32_t lkey;
+  uint32_t rkey;
+};
 
 struct ibv_cq;
 
 struct ibv_qp_init_attr;
 struct ibv_qp_attr;
 struct ibv_qp;
+
+constexpr unsigned int IBV_ACCESS_RELAXED_ORDERING = 1 << 20;
 
 } // namespace torch::distributed::ibverbs::abi

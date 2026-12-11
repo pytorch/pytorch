@@ -2,6 +2,7 @@
 
 #include <c10/util/intrusive_ptr.h>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -76,6 +77,11 @@ struct DeviceAttr {
 
 TORCH_API std::vector<DeviceInfo> getDeviceList();
 
+class ProtectionDomain;
+class MemoryRegion;
+
+// Each object keeps its parent alive. close() frees the verbs object now and
+// fails while children that depend on it are still open.
 class TORCH_API Context : public c10::intrusive_ptr_target {
  public:
   static c10::intrusive_ptr<Context> open(const std::string& name);
@@ -92,8 +98,11 @@ class TORCH_API Context : public c10::intrusive_ptr_target {
   PortAttr queryPort(uint8_t port);
   Gid queryGid(uint8_t port, int index);
   DeviceAttr queryDevice();
+  c10::intrusive_ptr<ProtectionDomain> allocPd();
 
   abi::ibv_context* handle();
+  abi::ibv_context* acquireChild();
+  void removeChild();
 
  private:
   Context(std::string name, abi::ibv_context* ctx);
@@ -101,6 +110,73 @@ class TORCH_API Context : public c10::intrusive_ptr_target {
   const std::string name_;
   std::mutex mutex_;
   abi::ibv_context* ctx_;
+  std::atomic<int> children_{0};
+};
+
+class TORCH_API ProtectionDomain : public c10::intrusive_ptr_target {
+ public:
+  ProtectionDomain(c10::intrusive_ptr<Context> context, abi::ibv_pd* pd);
+  ~ProtectionDomain() override;
+  ProtectionDomain(const ProtectionDomain&) = delete;
+  ProtectionDomain& operator=(const ProtectionDomain&) = delete;
+
+  const c10::intrusive_ptr<Context>& context() const {
+    return context_;
+  }
+  bool closed();
+  void close();
+
+  c10::intrusive_ptr<MemoryRegion> regMr(
+      uint64_t addr,
+      size_t length,
+      unsigned int access);
+  c10::intrusive_ptr<MemoryRegion> regDmabufMr(
+      uint64_t offset,
+      size_t length,
+      uint64_t iova,
+      int fd,
+      unsigned int access);
+
+  abi::ibv_pd* handle();
+  abi::ibv_pd* acquireChild();
+  void removeChild();
+
+ private:
+  const c10::intrusive_ptr<Context> context_;
+  std::mutex mutex_;
+  abi::ibv_pd* pd_;
+  std::atomic<int> children_{0};
+};
+
+class TORCH_API MemoryRegion : public c10::intrusive_ptr_target {
+ public:
+  MemoryRegion(
+      c10::intrusive_ptr<ProtectionDomain> pd,
+      abi::ibv_mr* mr,
+      uint64_t iova);
+  ~MemoryRegion() override;
+  MemoryRegion(const MemoryRegion&) = delete;
+  MemoryRegion& operator=(const MemoryRegion&) = delete;
+
+  bool closed();
+  void close();
+  // The address of the region in work requests, local and remote. For a
+  // DMA-BUF region, libibverbs sets addr() to the DMA-BUF offset instead.
+  uint64_t iova() const {
+    return iova_;
+  }
+  uint64_t addr();
+  size_t length();
+  uint32_t lkey();
+  uint32_t rkey();
+
+ private:
+  abi::ibv_mr* checked();
+
+  const c10::intrusive_ptr<ProtectionDomain> pd_;
+  const uint64_t iova_;
+  std::mutex mutex_;
+  abi::ibv_mr* mr_;
 };
 
 } // namespace torch::distributed::ibverbs

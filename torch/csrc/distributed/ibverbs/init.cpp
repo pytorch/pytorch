@@ -12,6 +12,17 @@ namespace {
 using torch::distributed::c10d::IntrusivePtrNoGilDestructor;
 using NoGil = py::call_guard<py::gil_scoped_release>;
 
+constexpr unsigned int kLocalWrite = 1 << 0;
+constexpr unsigned int kRemoteWrite = 1 << 1;
+constexpr unsigned int kRemoteRead = 1 << 2;
+constexpr unsigned int kRemoteAtomic = 1 << 3;
+constexpr unsigned int kRelaxedOrdering = abi::IBV_ACCESS_RELAXED_ORDERING;
+constexpr unsigned int kQpAccess =
+    kLocalWrite | kRemoteWrite | kRemoteRead | kRemoteAtomic;
+// Without relaxed ordering, NIC writes into GPU memory on GB200 can stall
+// behind each other and overflow the RoCE receive buffer.
+constexpr unsigned int kMrAccess = kQpAccess | kRelaxedOrdering;
+
 py::handle ibverbsErrorType;
 
 py::bytes gidBytes(const Gid& gid) {
@@ -48,6 +59,9 @@ PyObject* ibverbs_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
       PyErr_SetObject(ibverbsErrorType.ptr(), args.ptr());
     }
   });
+
+  m.attr("DEFAULT_QP_ACCESS") = kQpAccess;
+  m.attr("DEFAULT_MR_ACCESS") = kMrAccess;
 
   m.def("is_available", &isAvailable)
       .def("unavailable_reason", &unavailableReason)
@@ -124,6 +138,12 @@ PyObject* ibverbs_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
           py::arg("port"),
           py::arg("index"))
       .def("query_device", &Context::queryDevice, NoGil())
+      .def(
+          "alloc_pd",
+          [](Context& c) {
+            return IntrusivePtrNoGilDestructor<ProtectionDomain>(c.allocPd());
+          },
+          NoGil())
       .def("__enter__", [](py::object self) { return self; })
       .def(
           "__exit__",
@@ -133,6 +153,66 @@ PyObject* ibverbs_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
           })
       .def("__repr__", [](Context& c) {
         return "Context(name='" + c.name() + "')";
+      });
+
+  py::class_<ProtectionDomain, IntrusivePtrNoGilDestructor<ProtectionDomain>>(
+      m, "ProtectionDomain")
+      .def_property_readonly(
+          "context",
+          [](const ProtectionDomain& pd) {
+            return IntrusivePtrNoGilDestructor<Context>(pd.context());
+          })
+      .def_property_readonly("closed", &ProtectionDomain::closed)
+      .def("close", &ProtectionDomain::close, NoGil())
+      .def(
+          "reg_mr",
+          [](ProtectionDomain& pd,
+             uint64_t addr,
+             size_t length,
+             unsigned int access) {
+            return IntrusivePtrNoGilDestructor<MemoryRegion>(
+                pd.regMr(addr, length, access));
+          },
+          py::arg("addr"),
+          py::arg("length"),
+          py::arg("access") = kMrAccess,
+          NoGil())
+      .def(
+          "reg_dmabuf_mr",
+          [](ProtectionDomain& pd,
+             uint64_t offset,
+             size_t length,
+             uint64_t iova,
+             int fd,
+             unsigned int access) {
+            return IntrusivePtrNoGilDestructor<MemoryRegion>(
+                pd.regDmabufMr(offset, length, iova, fd, access));
+          },
+          py::arg("offset"),
+          py::arg("length"),
+          py::arg("iova"),
+          py::arg("fd"),
+          py::arg("access") = kMrAccess,
+          NoGil())
+      .def("__enter__", [](py::object self) { return self; })
+      .def("__exit__", [](ProtectionDomain& pd, py::args) {
+        py::gil_scoped_release release;
+        pd.close();
+      });
+
+  py::class_<MemoryRegion, IntrusivePtrNoGilDestructor<MemoryRegion>>(
+      m, "MemoryRegion")
+      .def_property_readonly("closed", &MemoryRegion::closed)
+      .def("close", &MemoryRegion::close, NoGil())
+      .def_property_readonly("iova", &MemoryRegion::iova)
+      .def_property_readonly("addr", &MemoryRegion::addr)
+      .def_property_readonly("length", &MemoryRegion::length)
+      .def_property_readonly("lkey", &MemoryRegion::lkey)
+      .def_property_readonly("rkey", &MemoryRegion::rkey)
+      .def("__enter__", [](py::object self) { return self; })
+      .def("__exit__", [](MemoryRegion& mr, py::args) {
+        py::gil_scoped_release release;
+        mr.close();
       });
 
   initialized = true;
