@@ -55,10 +55,29 @@
 // writes the trace to disk when the backend detects a timeout or an error, and
 // is the single trigger for a dump-on-failure: backends do not dump themselves,
 // they only run their abort hooks.
+//
+// The rank that never issued a failed collective, often the culprit of a hang,
+// sees no failure. So, like stock ProcessGroupNCCL, the first abort hook to
+// fire also broadcasts a dump signal through the global store, and one thread
+// per process dumps on a new signal. On a TCPStore it waits for the signal on a
+// connection of its own; on other stores it polls every
+// TORCH_FR_COORD_CHECK_MILSEC. All groups are assumed to share one root store.
+//
+// An error that ends the process -- one that reaches torch.distributed.
+// elastic's @record, gloo's failed collectives included -- is dumped and
+// signalled the same way, and the process then waits for the other ranks to
+// dump before the launcher stops them; see onFatalError.
+//
+// Launchers SIGTERM the other workers as soon as one fails. With
+// TORCH_FR_DUMP_ON_SIGTERM=1 (off by default; POSIX only) the first attach()
+// that can dump also installs a SIGTERM handler that dumps, unless already
+// dumped, and then lets the signal take its previous course.
 
 #pragma once
 
 #include <atomic>
+#include <chrono>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -99,6 +118,25 @@ class TORCH_API FlightRecorderHook
   // Detach from the process group. Idempotent.
   void remove();
 
+  // Lets this process dump and broadcast again after a failure the backend
+  // survived (nccl2 calls it after reconfiguring); earlier signals are
+  // ignored. The no-argument form rearms every backend. Reads the store and
+  // may wait up to TORCH_FR_WAIT_TIMEOUT_DUMP_MILSEC: call without the GIL.
+  static void rearm(const Backend& backend);
+  static void rearm();
+
+  // Called at interpreter exit, without the GIL: waits (bounded) for dumps in
+  // progress; later dumps skip stack traces.
+  static void atInterpreterExit();
+
+  // Called by torch.distributed.elastic's @record on an error the process is
+  // about to exit with. Dumps and signals the other ranks as an abort hook
+  // does, then waits until TORCH_FR_WAIT_TIMEOUT_DUMP_MILSEC after this
+  // process's signal, as nccl2 does before aborting, so they can dump before
+  // the launcher stops them. Returns false if this hook cannot dump. Call
+  // without the GIL.
+  bool onFatalError(const std::string& reason);
+
  private:
   // The backend serving one device type of the group. A group can mix
   // backends ("cpu:gloo,cuda:nccl2"), so the recorder instance, the comm_lib
@@ -122,6 +160,8 @@ class TORCH_API FlightRecorderHook
   struct InflightOp {
     FlightRecorder<c10::Event>::TraceIdentifier trace_id;
     FlightRecorder<c10::Event>* recorder = nullptr;
+    // Points into targets_ or default_target_, which outlive the op.
+    const BackendTarget* target = nullptr;
     HookOpName name = HookOpName::UNKNOWN;
     bool timed = false;
     c10::intrusive_ptr<Work> work;
@@ -147,9 +187,11 @@ class TORCH_API FlightRecorderHook
   // Claims the entry of an op out of inflight_, so exactly one caller retires
   // it. The caller drops the Work it holds, outside mutex_.
   std::optional<InflightOp> takeInflightLocked(int64_t op_id);
-  // Dumps the trace to disk, at most once per process. Deliberately takes no
-  // hook lock; see the definition.
+  // Dumps the trace to disk, at most once per arming (see rearm()).
+  // Deliberately takes no hook lock; see the definition.
   void onAbort();
+  // Null: every backend.
+  static void rearm(const Backend* backend);
 
   c10::intrusive_ptr<ProcessGroup> pg_;
   int64_t hook_id_;
@@ -158,10 +200,18 @@ class TORCH_API FlightRecorderHook
   // Whether attach() got an abort hook registered; false for backends that
   // have none (gloo), whose unregister call would throw just as loudly.
   bool abort_hook_registered_{false};
+  // The backend the abort hook is on, and the arming it last fired in (guarded
+  // by the dump mutex); see onAbort.
+  const Backend* abort_backend_{nullptr};
+  std::optional<uint64_t> failed_generation_;
   size_t pg_id_;
   // Cap on inflight_, see onPre.
   size_t max_inflight_{0};
   std::shared_ptr<ProcessGroupStatus> pg_status_;
+  // The group's store without its prefix, which carries the dump signal.
+  c10::intrusive_ptr<Store> global_store_;
+  bool polls_dump_signal_{false};
+  bool sigterm_candidate_{false};
 
   // Sequencing and the op_id -> in-flight-op map. The mutex guards against
   // concurrent collectives from multiple threads (the hooks fire on the issuing
@@ -191,5 +241,17 @@ class TORCH_API FlightRecorderHook
   // getFutureResult() failed unexpectedly; warn only once.
   std::atomic<bool> warned_future_result_{false};
 };
+
+// Whether FlightRecorderHook wrote this process's dump for the current arming.
+// An on-demand dump to the same file (fr_dump_file, without stack traces)
+// would replace it with a worse one.
+TORCH_API bool flightRecorderHookDumped();
+
+// Runs `write` unless flightRecorderHookDumped(), serialized with the hook's
+// dumps, and returns whether it ran. `write` runs on its own thread, waited
+// for up to TORCH_FR_WAIT_TIMEOUT_DUMP_MILSEC and then left running, so it
+// must not refer to the caller's locals. Rethrows what `write` threw.
+TORCH_API bool runUnlessFlightRecorderHookDumped(
+    const std::function<void()>& write);
 
 } // namespace c10d
