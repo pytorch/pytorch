@@ -760,6 +760,12 @@ const std::unordered_map<std::string, ScalarType> kDtypeMap = [] {
       {"BComplex32",
        "c10::complex<BFloat16>",
        ScalarType::SCALAR_TYPE_BCOMPLEX32},
+      {"Float8_e5m3fnu",
+       "c10::Float8_e5m3fnu",
+       ScalarType::SCALAR_TYPE_FLOAT8_E5M3FNU},
+      {"Float6_e2m3fn_x4",
+       "c10::Float6_e2m3fn_x4",
+       ScalarType::SCALAR_TYPE_FLOAT6_E2M3FN_X4},
   };
   constexpr std::pair<std::string_view, ScalarType> kTypeMetaAliases[] = {
       {"c10::complex<c10::Half>", ScalarType::SCALAR_TYPE_COMPLEX_HALF},
