@@ -141,7 +141,8 @@ stream, so they can reuse memory freed there, e.g. by activations. The
 ``set_reduce_buffers_in_current_stream`` docstring lists the buffers that stay
 on FSDP's streams. The collectives still run on their own streams.
 ``set_reduce_buffers_in_current_stream(False)`` allocates them on FSDP's
-communication streams instead.
+communication streams instead, except that the gradients of a single-rank group
+can view current-stream buffers.
 
 To control the size of each communication group, choose which modules to wrap:
 wrapping more fine-grained modules produces smaller, more overlappable groups

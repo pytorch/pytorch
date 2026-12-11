@@ -576,7 +576,8 @@ class TestFullyShardMemory(FSDPTestContinuous):
         sleep_cycles = int(100 * get_cycles_per_ms())
         # (data_ptr, nbytes) of the storages that the hooks free
         freed_storages: list[tuple[int, int]] = []
-        checked_storages: list[int] = []
+        # Freed storages in current-stream segments
+        current_stream_storages: list[int] = []
         reusable_storages: list[int] = []
         kept: list[torch.Tensor] = []
 
@@ -593,20 +594,20 @@ class TestFullyShardMemory(FSDPTestContinuous):
                 current_stream = torch.cuda.current_stream().cuda_stream
                 segments = torch.cuda.memory_snapshot()
                 for ptr, nbytes in freed_storages:
-                    checked_storages.append(ptr)
                     for segment in segments:
                         offset = ptr - segment["address"]
-                        if not 0 <= offset < segment["total_size"]:
+                        if (
+                            not 0 <= offset < segment["total_size"]
+                            or segment["stream"] != current_stream
+                        ):
                             continue
+                        current_stream_storages.append(ptr)
                         (block,) = (
                             b
                             for b in segment["blocks"]
                             if 0 <= ptr - b["address"] < b["size"]
                         )
-                        if (
-                            segment["stream"] == current_stream
-                            and block["state"] != "active_allocated"
-                        ):
+                        if block["state"] != "active_allocated":
                             reusable_storages.append(ptr)
                     kept.append(torch.full((nbytes // 4,), 777.0, device=grad.device))
                 freed_storages.clear()
@@ -706,10 +707,13 @@ class TestFullyShardMemory(FSDPTestContinuous):
             return tensors
 
         expected = run(reduce_buffers_in_current_stream=False)
-        checked_storages.clear()
+        current_stream_storages.clear()
         actual = run(reduce_buffers_in_current_stream=True)
-        # The option-on run must have checked some freed gradient blocks
-        self.assertGreater(len(checked_storages), 0)
+        if hook_kind != "optimizer_step":
+            # The hooks free gradients that a backward without hooks
+            # allocated on the current stream. With optimizer_step, the hook
+            # exists in both backwards, so no gradient is on the current stream.
+            self.assertGreater(len(current_stream_storages), 0)
         self.assertEqual(reusable_storages, [])
         self.assertEqual(actual.keys(), expected.keys())
         for name, tensor in expected.items():
