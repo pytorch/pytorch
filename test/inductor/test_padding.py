@@ -11,6 +11,7 @@ from torch._dynamo.device_interface import get_interface_for_device
 from torch._dynamo.testing import rand_strided, reduce_to_scalar_loss
 from torch._inductor import config, ir, metrics
 from torch._inductor.fx_passes import pad_mm as pad_mm_pass
+from torch._inductor.graph import mark_nodes_dislike_padding
 from torch._inductor.runtime.benchmarking import benchmarker
 from torch._inductor.test_case import run_tests, TestCase
 from torch._inductor.utils import ceildiv, run_and_get_code
@@ -87,6 +88,28 @@ class PaddingAlignmentTest(TestCase):
 
 
 instantiate_parametrized_tests(PaddingAlignmentTest)
+
+
+class DislikePaddingTest(TestCase):
+    def test_decomposed_convolution(self):
+        """Nodes decomposed from aten.convolution keep their inputs dense. A reduction
+        decomposed from aten.convolution_backward (the grad_bias sum) may still be padded."""
+        aten = torch.ops.aten
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        grad_output = graph.placeholder("grad_output")
+        padded = graph.call_function(aten.constant_pad_nd.default, (x, [3, 0]))
+        tap = graph.call_function(aten.mul.Tensor, (padded, 2.0))
+        tap.meta["original_aten"] = aten.convolution.default
+        grad_bias = graph.call_function(aten.sum.dim_IntList, (grad_output, [0, 2]))
+        grad_bias.meta["original_aten"] = aten.convolution_backward.default
+        graph.output((tap, grad_bias))
+
+        with config.patch(comprehensive_padding=True):
+            mark_nodes_dislike_padding(graph, {})
+        self.assertIs(tap.meta.get("dislike_padding"), True)
+        self.assertIs(padded.meta.get("dislike_padding"), True)
+        self.assertIs(grad_bias.meta.get("dislike_padding", False), False)
 
 
 class LinearAndSoftmax(nn.Module):
