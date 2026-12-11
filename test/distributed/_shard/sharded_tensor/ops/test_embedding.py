@@ -7,6 +7,7 @@ import torch.distributed as dist
 from torch.distributed._shard import shard_parameter
 from torch.distributed._shard.sharding_spec import ChunkShardingSpec
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
+from torch.testing._internal.common_distributed import TEST_SKIPS
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     run_tests,
@@ -50,6 +51,17 @@ def _chunk_sharding_specs(sharding_dim, device_type):
 class TestShardedEmbedding(ShardedTensorTestBase):
     world_size = TEST_GPU_NUM
     hw_classification = HardwareClassification.ACCELERATOR
+
+    def setUp(self):
+        # TODO(#208727): drop once the shared with_comms fixture skips a variant
+        # whose backend is unmapped or not built.
+        try:
+            backend = self.backend(self.device_type)
+        except ValueError:
+            self.skipTest(TEST_SKIPS["backend_unavailable"].message)
+        if not dist.is_backend_available(backend):
+            self.skipTest(TEST_SKIPS["backend_unavailable"].message)
+        super().setUp()
 
     def _run_sharded_embedding(
         self,
