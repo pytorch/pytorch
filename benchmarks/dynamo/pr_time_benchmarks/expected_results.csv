@@ -106,7 +106,7 @@ diffusion_dit_hierarchical_dynamic,compile_time_instruction_count,12350000000,0.
 
 
 
-float_args,compile_time_instruction_count,476400000,0.1
+float_args,compile_time_instruction_count,487600000,0.1
 
 
 
@@ -154,15 +154,15 @@ autograd_function_apply_13_in_2_out_no_save,instruction_count,30880,0.1
 
 
 
-runtime_overhead_inductor,instruction_count,141600,0.1
+runtime_overhead_inductor,instruction_count,133800,0.1
 
 
 
-runtime_overhead_inductor_inference_mode,instruction_count,154700,0.1
+runtime_overhead_inductor_inference_mode,instruction_count,147100,0.1
 
 
 
-runtime_overhead_inductor_requires_grad,instruction_count,165600,0.1
+runtime_overhead_inductor_requires_grad,instruction_count,157200,0.1
 
 
 
@@ -170,15 +170,15 @@ runtime_overhead_inductor_requires_grad_backward,instruction_count,107500,0.1
 
 
 
-runtime_overhead_inductor_dynamic,instruction_count,138100,0.1
+runtime_overhead_inductor_dynamic,instruction_count,130800,0.1
 
 
 
-runtime_overhead_inductor_inference_mode_dynamic,instruction_count,151600,0.1
+runtime_overhead_inductor_inference_mode_dynamic,instruction_count,144200,0.1
 
 
 
-runtime_overhead_inductor_requires_grad_dynamic,instruction_count,163300,0.1
+runtime_overhead_inductor_requires_grad_dynamic,instruction_count,155600,0.1
 
 
 
