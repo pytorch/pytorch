@@ -3055,21 +3055,6 @@ class GuardBuilder(GuardBuilderBase):
                 f"Instance method {expected.name!r} at {guard.name} needs receiver identity. "
                 + graph_break_hints.PREBOUND_METHOD[0]
             )
-        last_match: weakref.ReferenceType[object] | None = None
-
-        def guard_fn(value: object) -> bool:
-            nonlocal last_match
-            if value is not None and last_match is not None and value is last_match():
-                return True
-            if not _native_method_matches(value, expected):
-                return False
-            if (
-                expected.receiver_id is not None
-                or expected.descriptor_owner is not None
-            ):
-                last_match = weakref.ref(value)
-            return True
-
         code = (
             f"___check_native_method({self.arg_ref(guard)}, "
             f"{expected.receiver.__module__}.{expected.receiver.__qualname__}.{expected.name})"
@@ -3079,9 +3064,25 @@ class GuardBuilder(GuardBuilderBase):
         if key in self.already_added_code_parts:
             return
         self.already_added_code_parts.add(key)
-        self.get_guard_manager(guard).add_lambda_guard(  # noqa: LAMBDA_GUARD
-            guard_fn, get_verbose_code_parts(code, guard), guard.user_stack
-        )
+        manager = self.get_guard_manager(guard)
+        verbose = get_verbose_code_parts(code, guard)
+        method = None
+        if expected.receiver_id is not None:
+            value = self.get(guard)
+            if _native_method_matches(value, expected):
+                method = value
+        elif expected.descriptor_owner is not None:
+            method = _bind_native_classmethod(
+                expected.descriptor_owner, expected.name, expected.receiver
+            )
+        if method is not None:
+            manager.add_native_method_match_guard(method, verbose, guard.user_stack)
+        else:
+            manager.add_lambda_guard(  # noqa: LAMBDA_GUARD
+                functools.partial(_native_method_matches, expected=expected),
+                verbose,
+                guard.user_stack,
+            )
 
     @register_guard_check_spec(
         get_metadata_fn=lambda guard, value: value,
