@@ -254,9 +254,7 @@ class TestPmSamplingWindowSizingCUDA(TestCase):
         # Some chips omit the DRAM throughput metric from their PM sampling catalog.
         candidates = (*_TEST_METRICS[:2], "sm__cycles_elapsed.avg")
         supported = supported_metrics()
-        metrics = [
-            name for name in candidates if name.split(".", 1)[0] in supported
-        ]
+        metrics = [name for name in candidates if name.split(".", 1)[0] in supported]
         if len(metrics) < 2:
             self.skipTest("requires two supported PM sampling metrics")
         m0, m1 = [metrics[0]], [metrics[1]]
