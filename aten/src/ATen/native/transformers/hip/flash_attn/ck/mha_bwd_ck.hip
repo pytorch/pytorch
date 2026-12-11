@@ -339,6 +339,11 @@ mha_bwd_ck(const at::Tensor &dout,                   // batch_size x seqlen_q x 
     if (is_causal) { window_size_right = 0; }
 
     bool is_dropout = p_dropout > 0.0;
+    // CK loads the seed/offset through these tensors' pointers on the device.
+    TORCH_CHECK(!is_dropout || (philox_seed.is_cuda() && philox_offset.is_cuda()),
+                "CK flash attention backward with dropout needs philox_seed and philox_offset on the "
+                "GPU (the tensors the forward returned), got ", philox_seed.device(), " and ",
+                philox_offset.device());
     auto stream = at::cuda::getCurrentCUDAStream().stream();
 
     auto q_dtype = q.dtype();
