@@ -4829,6 +4829,12 @@ def scaled(model, x, scale):
     return model(x).sin() * scale
 
 
+def writes_into_zeros(model, x):
+    padded = torch.zeros(2, 4)
+    padded[:, :3] = x[:, :3]
+    return model(padded.flip(1))
+
+
 def reads_version(model, x):
     # Dynamo records the _version read as prims::_tensor_version.
     y = model(x) + 0
@@ -5249,6 +5255,12 @@ class TestPrecompileDynamoCapture(TestCase):
         # Rebuilding the iterator calls a builtin or a module attribute, loaded
         # through a global the serving process has to bind as well.
         self._capture_and_serve(fn_name, mode)
+
+    @skipIfCrossRef
+    def test_an_eager_graph_is_served_as_traced(self):
+        # Retracing the graph's source at load would run torch.zeros there, and
+        # flip would read that constant instead of what x is written into.
+        self._capture_and_serve("writes_into_zeros")
 
     @skipIfCrossRef
     def test_a_frame_of_the_scripts_main_module_is_served_installed(self):
