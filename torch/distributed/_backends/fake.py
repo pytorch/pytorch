@@ -28,8 +28,8 @@ from torch._prims_common import suggest_memory_format
 __all__ = ["FakeProcessGroup", "FakeStore"]
 
 
-def _invalid_argument(op: str, msg: str):
-    return RuntimeError(f"FakeProcessGroup::{op}: {msg}")
+def _invalid_argument(pg, op: str, msg: str):
+    return RuntimeError(f"{type(pg).__name__}::{op}: {msg}")
 
 
 def _check_split_sizes(split_sizes, tensor: torch.Tensor, group_size: int) -> None:
@@ -51,21 +51,23 @@ def _check_gather_args(pg, output_tensors, input_tensors, root: int) -> None:
     op = "gather"
     size = pg.size()
     if root < 0 or root >= size:
-        raise _invalid_argument(op, f"invalid root rank: {root}")
+        raise _invalid_argument(pg, op, f"invalid root rank: {root}")
     if len(input_tensors) != 1:
-        raise _invalid_argument(op, "requires a single-element input tensor list")
+        raise _invalid_argument(pg, op, "requires a single-element input tensor list")
     if pg.rank() != root:
         if output_tensors:
-            raise _invalid_argument(op, "requires empty output on non-root")
+            raise _invalid_argument(pg, op, "requires empty output on non-root")
         return
     if len(output_tensors) != 1:
         raise _invalid_argument(
+            pg,
             op,
             "requires a single-element output list containing a list with "
             f"{size} tensors.",
         )
     if len(output_tensors[0]) != size:
         raise _invalid_argument(
+            pg,
             op,
             f"Incorrect output list size {len(output_tensors[0])}. Output "
             f"list size should be {size}, same as size of the process group.",
@@ -76,21 +78,23 @@ def _check_scatter_args(pg, output_tensors, input_tensors, root: int) -> None:
     op = "scatter"
     size = pg.size()
     if root < 0 or root >= size:
-        raise _invalid_argument(op, f"invalid root rank: {root}")
+        raise _invalid_argument(pg, op, f"invalid root rank: {root}")
     if len(output_tensors) != 1:
-        raise _invalid_argument(op, "requires a single-element output tensor list")
+        raise _invalid_argument(pg, op, "requires a single-element output tensor list")
     if pg.rank() != root:
         if input_tensors:
-            raise _invalid_argument(op, "requires empty input on non-root")
+            raise _invalid_argument(pg, op, "requires empty input on non-root")
         return
     if len(input_tensors) != 1:
         raise _invalid_argument(
+            pg,
             op,
             "requires a single-element input list containing a list with "
             f"{size} tensors.",
         )
     if len(input_tensors[0]) != size:
         raise _invalid_argument(
+            pg,
             op,
             f"Incorrect input list size {len(input_tensors[0])}. Input "
             f"list size should be {size}, same as size of the process group.",
@@ -100,12 +104,13 @@ def _check_scatter_args(pg, output_tensors, input_tensors, root: int) -> None:
 def _check_allgather_coalesced_args(pg, output_lists, input_list) -> None:
     op = "allgather_coalesced"
     if not input_list:
-        raise _invalid_argument(op, "requires non-empty input tensor list")
+        raise _invalid_argument(pg, op, "requires non-empty input tensor list")
     if len(output_lists) != pg.size():
-        raise _invalid_argument(op, "output lists should be equal to world size")
+        raise _invalid_argument(pg, op, "output lists should be equal to world size")
     for output_list in output_lists:
         if len(output_list) != len(input_list):
             raise _invalid_argument(
+                pg,
                 op,
                 f"invalid output size: (expected length {len(input_list)}, "
                 f"got {len(output_list)})",
@@ -132,12 +137,14 @@ def _check_alltoall_args(pg, output_tensor, input_tensor) -> None:
     size = pg.size()
     if len(input_tensor) != size:
         raise _invalid_argument(
+            pg,
             op,
             f"input tensor list size {len(input_tensor)} does not match "
             f"world size {size}",
         )
     if len(output_tensor) != size:
         raise _invalid_argument(
+            pg,
             op,
             f"output tensor list size {len(output_tensor)} does not match "
             f"world size {size}",
@@ -510,6 +517,7 @@ class FakeProcessGroup(dist.BackendBase):
         self._check_collective_error()
         if len(outputs) != len(inputs):
             raise _invalid_argument(
+                self,
                 "allgather_into_tensor_coalesced",
                 "requires input/output tensor lists to have the same length",
             )
@@ -552,13 +560,13 @@ class FakeProcessGroup(dist.BackendBase):
         op = "reduce_scatter"
         if len(output_tensors) != len(input_tensors):
             raise _invalid_argument(
-                op, "requires input/output tensor lists to have the same length"
+                self, op, "requires input/output tensor lists to have the same length"
             )
         with torch._C._AutoDispatchBelowADInplaceOrView():
             for output, inputs in zip(output_tensors, input_tensors):
                 if len(inputs) != self.size():
                     raise _invalid_argument(
-                        op, "invalid input tensor list size, must be world size"
+                        self, op, "invalid input tensor list size, must be world size"
                     )
                 output.copy_(inputs[self.rank()])
                 if self._uniform_ranks():
@@ -588,6 +596,7 @@ class FakeProcessGroup(dist.BackendBase):
         self._check_collective_error()
         if len(outputs) != len(inputs):
             raise _invalid_argument(
+                self,
                 "reduce_scatter_tensor_coalesced",
                 "requires input/output tensor lists to have the same length",
             )
@@ -656,12 +665,14 @@ class FakeProcessGroup(dist.BackendBase):
             mine = input_tensor[self.rank()]
             if not mine.is_contiguous():
                 raise _invalid_argument(
+                    self,
                     op,
                     "input tensor must be contiguous under simulate_uniform_ranks",
                 )
             for output in output_tensor:
                 if not output.is_contiguous():
                     raise _invalid_argument(
+                        self,
                         op,
                         "output tensor must be contiguous under simulate_uniform_ranks",
                     )
