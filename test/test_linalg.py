@@ -9,6 +9,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 import numpy as np
 
 import os
+import sys
 import unittest
 from unittest import mock
 import itertools
@@ -12596,6 +12597,17 @@ class TestLinalgCpuOnly(_TestLinalgMixin, TestCase):
         t = torch.rand(3000, 3000, device=device, dtype=dtype)
         y = torch.linalg.eigh(t)
         self.assertEqual(y.eigenvalues.shape, (3000,))
+
+    @skipCPUIfNoLapack
+    @unittest.skipIf(sys.platform != "darwin", "Apple Accelerate-specific regression")
+    def test_cholesky_upper_large_float64_macos(self, device):
+        # Regression test for https://github.com/pytorch/pytorch/issues/208544.
+        n = 1536
+        A = torch.randn(n, n, dtype=torch.float64, device=device)
+        A = A @ A.mT + n * torch.eye(n, dtype=torch.float64, device=device)
+        self.assertEqual(
+            torch.linalg.cholesky(A, upper=True), torch.linalg.cholesky(A).mT
+        )
 
     def test_norm_complexhalf(self, device):
         def gen_error_message(input_size, ord, keepdim, dim=None):
