@@ -35,6 +35,7 @@ from torch._inductor.autotune_process import (
     _TestBenchmarkRequest,
     _TestCodeCacheBenchmarkRequest,
     _TestEnvBenchmarkRequest,
+    _TestMemoryBenchmarkRequest,
     _visible_devices_env_vars,
     AsyncAutotuner,
     AutotuneProcessPool,
@@ -6240,6 +6241,62 @@ class TestTuningProcess(TestCase):
         finally:
             for p in procs:
                 p.shutdown()
+
+    @config.patch({"autotune_subproc_release_memory_when_idle": True})
+    def test_tuning_subproc_releases_cached_memory_when_idle(self):
+        p = TuningProcess(None)
+        nbytes = 64 * 1024 * 1024
+
+        p.put(_TestMemoryBenchmarkRequest(nbytes).benchmark)
+        self.assertGreaterEqual(p.get(), nbytes)
+
+        # Back-to-back jobs, as within one autotuning batch, keep the cache.
+        p.put(_TestMemoryBenchmarkRequest().benchmark)
+        self.assertGreaterEqual(p.get(), nbytes)
+
+        # Once idle, the sub-process hands the memory back to the device.
+        time.sleep(3)
+        p.put(_TestMemoryBenchmarkRequest().benchmark)
+        self.assertEqual(p.get(), 0)
+        p.shutdown()
+
+    @config.patch({"autotune_subproc_release_memory_when_idle": False})
+    def test_tuning_subproc_keeps_cached_memory_when_release_disabled(self):
+        p = TuningProcess(None)
+        nbytes = 64 * 1024 * 1024
+
+        p.put(_TestMemoryBenchmarkRequest(nbytes).benchmark)
+        self.assertGreaterEqual(p.get(), nbytes)
+
+        time.sleep(3)
+        p.put(_TestMemoryBenchmarkRequest().benchmark)
+        self.assertGreaterEqual(p.get(), nbytes)
+        p.shutdown()
+
+    @config.patch({"autotune_subproc_release_memory_when_idle": True})
+    def test_tuning_subproc_skips_idle_release_on_windows(self):
+        # On Windows select() only accepts sockets, so waiting on the child's pipe raises.
+        windows_selector = mock.MagicMock()
+        windows_selector.return_value.select.side_effect = OSError("not a socket")
+        to_child_r, to_child_w = os.pipe()
+        to_parent_r, to_parent_w = os.pipe()
+        with (
+            os.fdopen(to_child_r, "rb") as child_read,
+            os.fdopen(to_child_w, "wb") as parent_write,
+            os.fdopen(to_parent_r, "rb") as parent_read,
+            os.fdopen(to_parent_w, "wb") as child_write,
+            mock.patch("torch._inductor.autotune_process.IS_WINDOWS", True),
+            mock.patch("selectors.DefaultSelector", windows_selector),
+        ):
+            for job in (
+                _TestBenchmarkRequest(1.0).benchmark,
+                _TestBenchmarkRequest(2.0).benchmark,
+                None,
+            ):
+                TuningProcess.send(job, parent_write)
+            TuningProcess.process_main(child_read, child_write)
+            results = [TuningProcess.recv(parent_read)[0] for _ in range(2)]
+        self.assertEqual(results, [1.0, 2.0])
 
 
 class TestTuningProcessPool(TestCase):
