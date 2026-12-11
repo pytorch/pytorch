@@ -21982,6 +21982,63 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
 
     @xfail_if_triton_cpu
     @requires_cuda_and_triton
+    @parametrize("dtype", [torch.float32, torch.bfloat16])
+    @torch._dynamo.config.patch(specialize_float=False, assume_static_by_default=False)
+    @config.patch(
+        {"emulate_precision_casts": True, "eager_numerics.division_rounding": True}
+    )
+    def test_tensorify_alpha_lerp_addcmul_fma_bitwise_equal(self, dtype):
+        """Tensorified add/sub(alpha=), lerp, and addcmul/addcdiv(value=) preserve eager CUDA FMA bits."""
+        from torch._dynamo.testing import CompileCounterWithBackend
+
+        atol = 1e-5 if TEST_WITH_ROCM else 0
+        rtol = 1e-5 if TEST_WITH_ROCM else 0
+        a = torch.randn(64, 64, device=GPU_TYPE, dtype=dtype)
+        b = torch.randn(64, 64, device=GPU_TYPE, dtype=dtype)
+        c = torch.randn(64, 64, device=GPU_TYPE, dtype=dtype)
+
+        for backend in ("inductor", "aot_eager"):
+            for op in (
+                lambda x, y, z, s: torch.add(x, y, alpha=s),
+                lambda x, y, z, s: torch.sub(x, y, alpha=s),
+                lambda x, y, z, s: torch.addcmul(x, y, z, value=s),
+                lambda x, y, z, s: x.addcdiv(y, z.abs() + 1.0, value=s),
+                lambda x, y, z, s: torch.lerp(x, y, s),
+            ):
+                torch._dynamo.reset()
+                cnt = CompileCounterWithBackend(backend)
+                compiled = torch.compile(op, backend=cnt)
+                for s in (0.9, -0.7, 0.0123):
+                    self.assertEqual(
+                        compiled(a, b, c, s), op(a, b, c, s), atol=atol, rtol=rtol
+                    )
+                self.assertEqual(cnt.frame_count, 1)
+
+    @xfail_if_triton_cpu
+    @requires_cuda_and_triton
+    @parametrize("backend", ["aot_eager", "inductor"])
+    @torch._dynamo.config.patch(capture_scalar_outputs=True)
+    def test_tensorify_cross_device_item_preserves_cpu_device(self, backend):
+        """CPU ops consuming a CUDA `.item()` scalar keep CPU output device and match eager."""
+        scalar = torch.tensor(0.5, device=GPU_TYPE)
+        for shape in ((), (4,)):
+            for op in (
+                lambda a, b, c, s: torch.add(a, b, alpha=s.item()),
+                lambda a, b, c, s: a.clone().add_(1.0, alpha=s.item()),
+                lambda a, b, c, s: torch.addcmul(a, b, c, value=s.item()),
+                lambda a, b, c, s: a.addcdiv(b, c.abs() + 1.0, value=s.item()),
+                lambda a, b, c, s: torch.lerp(a, b, s.item()),
+                lambda a, b, c, s: a * s.item(),
+            ):
+                torch._dynamo.reset()
+                a, b, c = torch.randn(shape), torch.randn(shape), torch.randn(shape)
+                out = torch.compile(op, backend=backend)(a, b, c, scalar)
+                ref = op(a, b, c, scalar)
+                self.assertEqual(out.device, torch.device("cpu"))
+                self.assertEqual(out, ref)
+
+    @xfail_if_triton_cpu
+    @requires_cuda_and_triton
     @config.patch({"emulate_precision_casts": True})
     def test_addcmul_fma_uses_fma_instruction(self):
         """Test that addcmul generates code using FMA instruction."""

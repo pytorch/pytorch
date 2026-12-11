@@ -1368,6 +1368,356 @@ else:
             self.assertEqual(x.grad, x_ref.grad)
         self.assertEqual(cnt.frame_count, 1)
 
+    @parametrize("backend", ["inductor", "aot_eager"])
+    @torch._dynamo.config.patch(specialize_float=False, assume_static_by_default=False)
+    def test_unspecialized_float_alpha_lerp_fma_tensorify(self, backend):
+        # Optimizer ops (`add_/sub_` with `alpha=`, `lerp_`, `addcmul_/addcdiv_`
+        # with `value=`) must tensorify dynamic floats without recompiling.
+        def opt_step(p, g, m, v, lr, wd, b1, b2):
+            p.mul_(1.0 - lr * wd)
+            m.lerp_(g, 1.0 - b1)
+            v.mul_(b2).addcmul_(g, g, value=1.0 - b2)
+            p.addcdiv_(m, v.sqrt().add_(1e-8), value=-lr)
+            p.add_(g, alpha=-lr)
+            p.sub_(g, alpha=lr * 0.5)
+            p.add_(1.0, alpha=lr)
+            return p, m, v
+
+        cnt = CompileCounterWithBackend(backend)
+        fn_opt = torch.compile(opt_step, backend=cnt)
+        # Vary every scalar (lr, wd, b1, b2) across steps so baked constants fail.
+        for lr, wd, b1, b2 in (
+            (0.01, 0.01, 0.9, 0.999),
+            (0.02, 0.02, 0.85, 0.995),
+            (0.005, 0.005, 0.92, 0.99),
+            (0.001, 0.015, 0.88, 0.998),
+        ):
+            base_tensors = (
+                torch.randn(8, 8),
+                torch.randn(8, 8),
+                torch.randn(8, 8),
+                torch.randn(8, 8).abs() + 0.1,
+            )
+            args_ref = (*tuple(t.clone() for t in base_tensors), lr, wd, b1, b2)
+            args_opt = (*tuple(t.clone() for t in base_tensors), lr, wd, b1, b2)
+            for ref, out in zip(opt_step(*args_ref), fn_opt(*args_opt)):
+                self.assertEqual(out, ref)
+        self.assertEqual(cnt.frame_count, 1)
+
+    @parametrize("backend", ["inductor", "aot_eager"])
+    @torch._dynamo.config.patch(
+        specialize_float=False,
+        assume_static_by_default=False,
+        capture_scalar_outputs=True,
+    )
+    def test_unspecialized_float_addcdiv_value_and_item_lerp_tensorify(self, backend):
+        # aten.addcdiv reaches the pass when Dynamo does not decompose it (method
+        # form, or addcdiv_ without Dynamo decompositions). A lerp weight from
+        # .item() is an unbacked float that crosses +-0.5 here.
+        p, m = torch.randn(8), torch.randn(8)
+        v = torch.randn(8).abs() + 0.1
+        for fn, make_scalar, dynamo_config in (
+            (lambda p, m, v, s: p.addcdiv(m, v, value=s), float, {}),
+            (
+                lambda p, m, v, s: p.clone().addcdiv_(m, v, value=s),
+                float,
+                {"enable_dynamo_decompositions": False},
+            ),
+            (lambda p, m, v, s: torch.lerp(p, m, s.item()), torch.tensor, {}),
+        ):
+            torch._dynamo.reset()
+            cnt = CompileCounterWithBackend(backend)
+            fn_opt = torch.compile(fn, backend=cnt)
+            with torch._dynamo.config.patch(dynamo_config):
+                for s in (0.1, 0.8, -0.7):
+                    scalar = make_scalar(s)
+                    self.assertEqual(fn_opt(p, m, v, scalar), fn(p, m, v, scalar))
+            self.assertEqual(cnt.frame_count, 1)
+
+    @parametrize("backend", ["aot_eager", "inductor"])
+    @torch._dynamo.config.patch(specialize_float=False, assume_static_by_default=False)
+    def test_unspecialized_float_alpha_addcmul_edges(self, backend):
+        # Mixed-dtype precision, fp16 underflow/overflow, complex fallback,
+        # mod expression (NotImplementedError), SymInt kwarg fallback, and bf16 lerp.
+        for fn, args_list, expects_tensorify in (
+            (
+                lambda a, b, s: torch.add(a, b, alpha=s),
+                [
+                    (
+                        torch.zeros(4, dtype=torch.float64),
+                        torch.full((4,), 1e30, dtype=torch.float32),
+                        s,
+                    )
+                    for s in (1e20, 2e20)
+                ],
+                True,
+            ),
+            (
+                lambda a, b, s: a.add_(b, alpha=s),
+                [
+                    (
+                        torch.zeros(4, dtype=torch.float32),
+                        torch.full((4,), 1e-4, dtype=torch.float16),
+                        s,
+                    )
+                    for s in (-1e-4, -2e-4)
+                ],
+                True,
+            ),
+            (
+                lambda a, b, s: torch.add(a, b, alpha=s),
+                [
+                    (
+                        torch.zeros(4, dtype=torch.complex64),
+                        torch.ones(4, dtype=torch.bfloat16),
+                        s,
+                    )
+                    for s in (0.5, 1.5)
+                ],
+                False,
+            ),
+            (
+                lambda a, b, c, s: torch.addcmul(a, b, c, value=s),
+                [
+                    (
+                        torch.zeros(4, dtype=torch.float32),
+                        torch.full((4,), 1e-4, dtype=torch.float16),
+                        torch.full((4,), 1e-2, dtype=torch.float16),
+                        s,
+                    )
+                    for s in (1e-4, 2e-4)
+                ],
+                True,
+            ),
+            (
+                lambda a, b, s: torch.add(a, b, alpha=s % 0.3),
+                [(torch.randn(4), torch.randn(4), s) for s in (0.5, 0.8)],
+                False,
+            ),
+            (
+                lambda x, s: torch.add(x, s, alpha=x.shape[0]),
+                [(torch.randn(4), s) for s in (0.5, 1.5)],
+                False,
+            ),
+            (
+                lambda a, b, s: torch.lerp(a, b, s),
+                [
+                    (
+                        torch.randn(8, dtype=torch.bfloat16),
+                        torch.randn(8, dtype=torch.bfloat16),
+                        s,
+                    )
+                    for s in (0.143, 0.771, -0.65)
+                ],
+                True,
+            ),
+        ):
+            torch._dynamo.reset()
+            cnt = CompileCounterWithBackend(backend)
+            cfn = torch.compile(fn, backend=cnt)
+            for args in args_list:
+                ref = fn(
+                    *(x.clone() if isinstance(x, torch.Tensor) else x for x in args)
+                )
+                out = cfn(
+                    *(x.clone() if isinstance(x, torch.Tensor) else x for x in args)
+                )
+                self.assertEqual(out, ref)
+            if expects_tensorify:
+                self.assertEqual(cnt.frame_count, 1)
+            else:
+                self.assertGreater(cnt.frame_count, 1)
+
+    @torch._dynamo.config.patch(specialize_float=False, assume_static_by_default=False)
+    def test_unspecialized_float_alpha_addcmul_autograd(self):
+        # Autograd backward for add/sub with alpha= and addcmul with value=.
+        for op in (
+            lambda a, b, c, s: torch.add(a, b, alpha=-s),
+            lambda a, b, c, s: torch.sub(a, b, alpha=s),
+            lambda a, b, c, s: torch.addcmul(a, b, c, value=s),
+        ):
+            torch._dynamo.reset()
+            cnt = CompileCounterWithBackend("inductor")
+            fn_opt = torch.compile(op, backend=cnt)
+            for s in (0.1, 0.25, 0.5):
+                a = torch.randn(4, 4, requires_grad=True)
+                b = torch.randn(4, 4, requires_grad=True)
+                c = (torch.randn(4, 4).abs() + 1.0).requires_grad_(True)
+                ar, br, cr = (
+                    t.detach().clone().requires_grad_(True) for t in (a, b, c)
+                )
+                out = fn_opt(a, b, c, s)
+                ref = op(ar, br, cr, s)
+                self.assertEqual(out, ref)
+                out.sum().backward()
+                ref.sum().backward()
+                self.assertEqual(a.grad, ar.grad)
+                self.assertEqual(b.grad, br.grad)
+                self.assertEqual(c.grad, cr.grad)
+            self.assertEqual(cnt.frame_count, 1)
+
+        # Dual SymFloat (positional arg + alpha) in bf16: compute_dtype=fp32 upcast
+        # keeps higher precision than eager's bf16 scalar round (up to 1 bf16 ULP).
+        torch._dynamo.reset()
+        cnt = CompileCounterWithBackend("inductor")
+        fn_both = torch.compile(
+            lambda x, s1, s2: torch.add(x, s1, alpha=s2), backend=cnt
+        )
+        for s in (0.2, 0.4, 0.6):
+            x = torch.randn(4, 4, dtype=torch.bfloat16)
+            self.assertEqual(
+                fn_both(x, s * 2.0, -s),
+                torch.add(x, s * 2.0, alpha=-s),
+                atol=1e-2,
+                rtol=2e-2,
+            )
+        self.assertEqual(cnt.frame_count, 1)
+
+    @torch._dynamo.config.patch(specialize_float=False, assume_static_by_default=False)
+    def test_unspecialized_float_guard_kinds_tensorify(self):
+        # Integer-valued Eq guard (int(s * 10) == 3) and inequality guards
+        # (if lr > 0.0, softshrink range checks) must still tensorify without
+        # per-value recompilation.
+        for fn_guard, vals in (
+            (
+                lambda x, s: x * s if int(s * 10) == 3 else x - s,
+                (0.31, 0.32, 0.33, 0.34, 0.35),
+            ),
+            (lambda x, s: x / s if s > 0.0 else x, (0.1, 0.2, 0.3, 0.4, 0.5)),
+            (
+                lambda x, s: torch.add(x, x, alpha=-s) if s > 0.0 else x,
+                (0.1, 0.2, 0.3, 0.4, 0.5),
+            ),
+            (
+                lambda x, s: torch.nn.functional.softshrink(x, s),
+                (0.1, 0.2, 0.3, 0.4, 0.5),
+            ),
+        ):
+            torch._dynamo.reset()
+            cnt = CompileCounterWithBackend("inductor")
+            cfn = torch.compile(fn_guard, backend=cnt)
+            x = torch.randn(4)
+            for s in vals:
+                self.assertEqual(cfn(x, s), fn_guard(x, s))
+            self.assertLessEqual(cnt.frame_count, 2)
+
+    @torch._dynamo.config.patch(specialize_float=False, assume_static_by_default=False)
+    def test_unspecialized_float_lerp_shape_derived_weights(self):
+        # Pure shape-derived SymFloat weights fall back to _lerp_scalar cleanly,
+        # and mixed shape+float weights stay accurate across the +-0.5 threshold.
+        for fn_shape_lerp in (
+            lambda x, y: torch.lerp(x, y, x.shape[0] / 100),
+            lambda x, y: torch.lerp(x, y, 1 / x.shape[0]),
+        ):
+            torch._dynamo.reset()
+            cfn = torch.compile(fn_shape_lerp, backend="inductor")
+            for n in (4, 6, 8):
+                xs, ys = torch.randn(n, 4), torch.randn(n, 4)
+                self.assertEqual(cfn(xs, ys), fn_shape_lerp(xs, ys))
+
+        for fn_mixed_lerp in (
+            lambda x, y, s: torch.lerp(x, y, (x.shape[0] % 7) / 10 + s),
+            lambda x, y, s: torch.lerp(x, y, x.shape[0] * s / 8),
+        ):
+            torch._dynamo.reset()
+            cfn = torch.compile(fn_mixed_lerp, backend="inductor")
+            for n, s in ((4, 0.1), (6, 0.2), (8, 0.8)):
+                xs, ys = torch.randn(n, 4), torch.randn(n, 4)
+                self.assertEqual(cfn(xs, ys, s), fn_mixed_lerp(xs, ys, s))
+
+    @parametrize("backend", ["aot_eager", "inductor"])
+    @torch._dynamo.config.patch(specialize_float=False, assume_static_by_default=False)
+    def test_unspecialized_float_lerp_preserves_strides(self, backend):
+        # Branchless lerp lowering preserves start's strides for channels_last
+        # and transposed/permuted inputs in both orders.
+        for start_channels_last in (True, False):
+            torch._dynamo.reset()
+            cfn = torch.compile(lambda a, b, s: torch.lerp(a, b, s), backend=backend)
+            for s in (0.1, 0.3, 0.8):
+                start = torch.randn(2, 3, 4, 5)
+                end = torch.randn(2, 3, 4, 5)
+                if start_channels_last:
+                    start = start.to(memory_format=torch.channels_last)
+                else:
+                    end = end.to(memory_format=torch.channels_last)
+                out = cfn(start, end, s)
+                ref = torch.lerp(start, end, s)
+                self.assertEqual(out, ref)
+                self.assertEqual(out.stride(), ref.stride())
+                if not start_channels_last:
+                    self.assertEqual(out.view(-1), ref.view(-1))
+
+        # Transposed end: start is contiguous so out.view(-1) must succeed.
+        torch._dynamo.reset()
+        cfn_t = torch.compile(lambda a, b, s: torch.lerp(a, b.t(), s), backend=backend)
+        for s in (0.1, 0.3, 0.8):
+            start = torch.randn(4, 5)
+            end = torch.randn(5, 4)
+            out = cfn_t(start, end, s)
+            ref = torch.lerp(start, end.t(), s)
+            self.assertEqual(out, ref)
+            self.assertEqual(out.stride(), ref.stride())
+            self.assertEqual(out.view(-1), ref.view(-1))
+
+    @torch._dynamo.config.patch(specialize_float=False)
+    @inductor_config.patch("fx_graph_cache", True)
+    @inductor_config.patch("fx_graph_remote_cache", False)
+    @inductor_config.patch("force_disable_caches", False)
+    @functorch_config.patch({"enable_autograd_cache": True})
+    def test_unspecialized_float_lerp_grad_cache_soundness(self):
+        # lerp backward guards weight in ShapeEnv via weight.toDouble() (#194976),
+        # and no-grad lerp crossing +-0.5 must stay branchless in 2 frames with caches on.
+        with fresh_cache():
+            for fn in (
+                lambda a, b, s: torch.lerp(a, b, s),
+                lambda a, b, s: (a * 1.0).lerp_(b, 1.0 - s),
+            ):
+                torch._dynamo.reset()
+                cfn = torch.compile(fn, backend="inductor")
+                for s in (0.1, 0.2, 0.3, 0.6, 0.9):
+                    a = torch.randn(4, 4, requires_grad=True)
+                    b = torch.randn(4, 4, requires_grad=True)
+                    ar = a.detach().clone().requires_grad_(True)
+                    br = b.detach().clone().requires_grad_(True)
+                    out = cfn(a, b, s)
+                    ref = fn(ar, br, s)
+                    self.assertEqual(out, ref)
+                    out.sum().backward()
+                    ref.sum().backward()
+                    self.assertEqual(a.grad, ar.grad)
+                    self.assertEqual(b.grad, br.grad)
+
+            # No-grad lerp and in-place lerp_ crossing +-0.5 with caches ON.
+            torch._dynamo.reset()
+            cnt = CompileCounterWithBackend("inductor")
+            c_lerp = torch.compile(lambda a, b, s: torch.lerp(a, b, s), backend=cnt)
+            a_big = torch.tensor([1e30])
+            b_one = torch.tensor([1.0])
+            for s in (0.1, 0.2, 0.3, 1.0, -0.8, 0.7):
+                self.assertEqual(c_lerp(a_big, b_one, s), torch.lerp(a_big, b_one, s))
+            self.assertLessEqual(cnt.frame_count, 2)
+
+            torch._dynamo.reset()
+            cnt_ip = CompileCounterWithBackend("inductor")
+            c_lerp_ip = torch.compile(lambda a, b, s: a.lerp_(b, s), backend=cnt_ip)
+            for s in (0.1, 0.2, 0.3, 1.0, -0.8, 0.7):
+                x_ip = torch.tensor([1e30])
+                ref_ip = x_ip.clone().lerp_(b_one, s)
+                self.assertEqual(c_lerp_ip(x_ip, b_one, s), ref_ip)
+            self.assertLessEqual(cnt_ip.frame_count, 2)
+
+            # Mixed shape+float weight crossing 0.5 with AOTAutogradCache enabled
+            # (same shape on both calls so the second call hits AOTAutogradCache
+            # if _lerp_scalar emits an unguarded branch on weight >= 0.5).
+            torch._dynamo.reset()
+            c_mix = torch.compile(
+                lambda x, y, s: torch.lerp(x, y, x.shape[0] * s / 8), backend="inductor"
+            )
+            for n, s in ((8, 0.125), (8, 1.0)):
+                xm = torch.full((n,), 1e30)
+                ym = torch.ones(n)
+                self.assertEqual(c_mix(xm, ym, s), torch.lerp(xm, ym, n * s / 8))
+
     @torch._dynamo.config.patch(specialize_float=False)
     @inductor_config.patch("fx_graph_cache", True)
     @inductor_config.patch("fx_graph_remote_cache", False)
