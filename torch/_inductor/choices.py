@@ -303,7 +303,9 @@ class InductorChoices:
 
         Default is a no-op. Subclasses may override to inject additional
         autotuning candidates. Backward calls provide sixteen input nodes, four
-        subgraphs, and the output buffers in ``mutated_inputs``.
+        subgraphs, and the output buffers in ``mutated_inputs``. The output
+        buffers (dq and dv in ``mutated_inputs``, dk in ``layout``) may be wider
+        than the inputs when the backward HOP is called with ``grad_dtype``.
         """
         return choices
 
@@ -418,7 +420,6 @@ class InductorChoices:
             return True
         # Since the following backends are not using get_mm_configs yet through the singular call,
         if not (config.max_autotune or config.max_autotune_gemm):
-            # no danger of using other backends than ATEN
             if not config.max_autotune_allow_flexible_layouts and op_name not in [
                 # The historical implementation for mm and addmm allowed had flexible layouts in the
                 # not max-autotune world
@@ -427,7 +428,12 @@ class InductorChoices:
             ]:
                 # TODO: deprecate this by migrating users to the new behavior
                 return True
-            return False
+            # Templates need a fixed layout. Only extern choices can keep a
+            # flexible one.
+            return any(
+                not isinstance(ktc.template, ExternKernelChoice)
+                for ktc in adjusted_choices
+            )
 
         if not config.max_autotune_allow_flexible_layouts:
             # we always need to fix the layout
@@ -578,6 +584,14 @@ class InductorChoices:
     ) -> ChoiceCaller:
         """Hook to override the autotuning best choice after benchmarking."""
         return best_choice
+
+    def extern_choice_preference(self, timings: dict[ChoiceCaller, float]) -> float:
+        """Factor by which another choice must beat the fastest ExternKernelCaller
+        choice of an autotuned op, given the op's benchmark ``timings``. It applies
+        at autotuning selection, in ``MultiTemplateBuffer.get_min_choice`` and in
+        the MultiTemplateBuffer fusion decisions; values <= 1.0 disable it. The
+        default is config.max_autotune_extern_gemm_preference."""
+        return config.max_autotune_extern_gemm_preference
 
     def multi_template_fusion_decision(
         self,
@@ -779,7 +793,7 @@ class InductorChoices:
 
         # If multi_kernel is enabled, we do more aggressive persistent reduction.
         # This may result in some persistent reductions slower than the
-        # corresponding non-persistent reductions. MultiKernel will do benchmarking
+        # corresponding non-persistent reductions. BenchmarkedMultiKernel will do benchmarking
         # to pick the faster one.
         if config.triton.multi_kernel:
             threshold *= 16
