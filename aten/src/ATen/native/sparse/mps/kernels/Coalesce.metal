@@ -80,9 +80,9 @@ kernel void coalesce_with_positions_kernel(
   }
 
   for (uint elem = 0; elem < value_size; elem++) {
-    c10::metal::accum_t<T> sum = 0;
+    c10::metal::opmath_t<T> sum = 0;
     for (uint j = gid; j < end; j++) {
-      sum += in_values[j * value_size + elem];
+      sum += static_cast<c10::metal::opmath_t<T>>(in_values[j * value_size + elem]);
     }
     out_values[out_pos * value_size + elem] = static_cast<T>(sum);
   }
