@@ -440,6 +440,7 @@
   - aten/src/ATen/native/native_functions.yaml
   - aten/src/ATen/mps/**
   - aten/src/ATen/native/mps/**
+  - aten/src/ATen/native/sparse/mps/**
   - c10/metal/**
   approved_by:
   - malfet
