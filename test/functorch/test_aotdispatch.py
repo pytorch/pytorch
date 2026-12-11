@@ -3910,6 +3910,207 @@ def forward(self, add, tangents_1):
         # buf is the only saved tensor, and the second arg.
         self.assertEqual(recorded, [{0: 1}])
 
+    @functorch_config.patch(debug_assert=True)
+    @parametrize("keep_input_mutations", [False, True])
+    @parametrize("update_uses_grad", [False, True])
+    @parametrize("base_requires_grad", [False, True])
+    def test_backward_mutation_aliased_inputs(
+        self, keep_input_mutations, update_uses_grad, base_requires_grad
+    ):
+        # buf is mutated only in the backward and y aliases it, so they are
+        # merged into a synthetic base. The mutation must stay in the backward.
+        class Fn(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x, buf, y):
+                ctx.save_for_backward(buf, y)
+                return x * 2
+
+            @staticmethod
+            def backward(ctx, grad):
+                buf, y = ctx.saved_tensors
+                before = y.clone()
+                buf.add_(grad if update_uses_grad else 1)
+                return grad * 2 + (y - before), None, None
+
+        def fn(x, buf, y):
+            return Fn.apply(x, buf, y)
+
+        def make_inputs():
+            x = torch.ones(4, requires_grad=True)
+            buf = torch.zeros(4, requires_grad=base_requires_grad) * 1
+            return x, buf, buf.view(-1)
+
+        compiled_fn = aot_function(
+            fn, nop, keep_inference_input_mutations=keep_input_mutations
+        )
+        ref_args, args = make_inputs(), make_inputs()
+        counters.clear()
+        ref_out, out = fn(*ref_args), compiled_fn(*args)
+        self.assertEqual(counters["aot_autograd"]["backward_mutation_retrace"], 1)
+        self.assertEqual(ref_out, out)
+        self.assertEqual(ref_args, args)
+        ref_out.sum().backward()
+        out.sum().backward()
+        self.assertEqual(ref_args, args)
+        self.assertEqual(ref_args[0].grad, args[0].grad)
+
+        args = make_inputs()
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "aot_autograd does not support input mutations with requires_grad in backward for create_graph=True",
+        ):
+            torch.autograd.grad(compiled_fn(*args).sum(), args[0], create_graph=True)
+
+    @functorch_config.patch(debug_assert=True)
+    @parametrize(
+        "aliasing",
+        ["leaf_and_view", "detach", "dtype_view", "duplicate", "duplicate_mutated"],
+    )
+    def test_backward_mutation_aliased_inputs_no_synthetic_base(self, aliasing):
+        # These aliased inputs can't be merged into a synthetic base, so when
+        # one is mutated only in the backward they stay separate inputs. That is
+        # correct here because no alias is read after the mutation.
+        class Fn(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x, buf, y):
+                ctx.save_for_backward(y if aliasing == "duplicate_mutated" else buf)
+                return x * 2 + y.sum()
+
+            @staticmethod
+            def backward(ctx, grad):
+                (mutated,) = ctx.saved_tensors
+                mutated.add_(1)
+                return grad * 2, None, None
+
+        def fn(x, buf, y):
+            return Fn.apply(x, buf, y)
+
+        def make_inputs():
+            x = torch.ones(4, requires_grad=True)
+            buf = torch.zeros(4, requires_grad=aliasing == "leaf_and_view")
+            if aliasing == "leaf_and_view":
+                y = buf.view(-1)
+            elif aliasing == "detach":
+                y = buf.detach()
+            elif aliasing == "dtype_view":
+                y = buf.view(torch.int32)
+            else:
+                y = buf
+            return x, buf, y
+
+        compiled_fn = aot_function(fn, nop)
+        ref_args, args = make_inputs(), make_inputs()
+        counters.clear()
+        ref_out, out = fn(*ref_args), compiled_fn(*args)
+        # A retrace would trace the same graph, so it is skipped.
+        self.assertEqual(counters["aot_autograd"]["backward_mutation_retrace"], 0)
+        self.assertEqual(ref_out, out)
+        self.assertEqual(ref_args, args)
+        ref_out.sum().backward()
+        out.sum().backward()
+        self.assertEqual(ref_args, args)
+        self.assertEqual([a.grad for a in ref_args[:2]], [a.grad for a in args[:2]])
+
+    @functorch_config.patch(debug_assert=True)
+    def test_backward_mutation_aliased_inputs_requires_grad_view(self):
+        # y requires grad but its base b doesn't, so y regenerated from a
+        # synthetic base would lose its grad; b and y stay separate inputs.
+        class Fn(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, b, y):
+                ctx.save_for_backward(b)
+                return y * 2
+
+            @staticmethod
+            def backward(ctx, grad):
+                (b,) = ctx.saved_tensors
+                b.add_(1)
+                return None, grad * 2
+
+        def fn(b, y):
+            return Fn.apply(b, y)
+
+        def make_inputs():
+            b = torch.zeros(4)
+            return b, b.view(-1).requires_grad_()
+
+        compiled_fn = aot_function(fn, nop)
+        ref_args, args = make_inputs(), make_inputs()
+        ref_out, out = fn(*ref_args), compiled_fn(*args)
+        self.assertEqual(ref_out, out)
+        ref_out.sum().backward()
+        out.sum().backward()
+        self.assertEqual(ref_args, args)
+        self.assertEqual(ref_args[1].grad, args[1].grad)
+
+    def test_backward_mutation_aliased_inputs_with_forward_synthetic_base(self):
+        # a and a_view get a synthetic base for the forward mutation, which
+        # reorders the inputs that the joint trace reports buf's index in.
+        class Fn(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x, buf, y):
+                ctx.save_for_backward(buf, y)
+                return x * 2
+
+            @staticmethod
+            def backward(ctx, grad):
+                buf, y = ctx.saved_tensors
+                before = y.clone()
+                buf.add_(1)
+                return grad * 2 + (y - before), None, None
+
+        def fn(x, a, a_view, buf, y):
+            a.add_(1)
+            return Fn.apply(x, buf, y) + a_view
+
+        def make_inputs():
+            a, buf = torch.zeros(4), torch.zeros(4)
+            x = torch.ones(4, requires_grad=True)
+            return x, a, a.view(-1), buf, buf.view(-1)
+
+        compiled_fn = aot_function(fn, nop)
+        ref_args, args = make_inputs(), make_inputs()
+        ref_out, out = fn(*ref_args), compiled_fn(*args)
+        self.assertEqual(ref_out, out)
+        self.assertEqual(ref_args, args)
+        ref_out.sum().backward()
+        out.sum().backward()
+        self.assertEqual(ref_args, args)
+        self.assertEqual(ref_args[0].grad, args[0].grad)
+
+    def test_backward_mutation_aliased_inputs_effect_tokens(self):
+        # The synthetic base built for buf and y on the retrace has to keep the
+        # effect token of torch.linalg.inv (aten::_linalg_check_errors).
+        class Fn(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x, buf, y):
+                ctx.save_for_backward(buf, y)
+                return x * 2
+
+            @staticmethod
+            def backward(ctx, grad):
+                buf, y = ctx.saved_tensors
+                before = y.clone()
+                buf.add_(1)
+                return grad * 2 + (y - before), None, None
+
+        def fn(x, buf, y, m):
+            return Fn.apply(x, buf, y) + torch.linalg.inv(m).sum()
+
+        def make_inputs():
+            buf = torch.zeros(4)
+            x = torch.ones(4, requires_grad=True)
+            return x, buf, buf.view(-1), torch.eye(2) * 2
+
+        compiled_fn = aot_function(fn, nop)
+        ref_args, args = make_inputs(), make_inputs()
+        ref_out, out = fn(*ref_args), compiled_fn(*args)
+        self.assertEqual(ref_out, out)
+        ref_out.sum().backward()
+        out.sum().backward()
+        self.assertEqual(ref_args, args)
+        self.assertEqual(ref_args[0].grad, args[0].grad)
+
     # Partially addresses https://github.com/pytorch/pytorch/issues/106457
     def test_input_mutation_false_aliasing(self):
         def f(a, b):
