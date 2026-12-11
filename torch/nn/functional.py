@@ -2194,7 +2194,6 @@ def _get_softmax_dim(name: str, ndim: int, stacklevel: int) -> int:
 def softmin(
     input: Tensor,
     dim: int | None = None,
-    _stacklevel: int = 3,
     dtype: DType | None = None,
 ) -> Tensor:
     r"""Apply a softmin function.
@@ -2212,11 +2211,9 @@ def softmin(
           is performed. This is useful for preventing data type overflows. Default: None.
     """
     if has_torch_function_unary(input):
-        return handle_torch_function(
-            softmin, (input,), input, dim=dim, _stacklevel=_stacklevel, dtype=dtype
-        )
+        return handle_torch_function(softmin, (input,), input, dim=dim, dtype=dtype)
     if dim is None:
-        dim = _get_softmax_dim("softmin", input.dim(), _stacklevel)
+        dim = _get_softmax_dim("softmin", input.dim(), 3)
     if dtype is None:
         ret = (-input).softmax(dim)
     else:
@@ -2227,7 +2224,6 @@ def softmin(
 def softmax(
     input: Tensor,
     dim: int | None = None,
-    _stacklevel: int = 3,
     dtype: DType | None = None,
 ) -> Tensor:
     r"""Apply a softmax function.
@@ -2255,11 +2251,9 @@ def softmax(
 
     """
     if has_torch_function_unary(input):
-        return handle_torch_function(
-            softmax, (input,), input, dim=dim, _stacklevel=_stacklevel, dtype=dtype
-        )
+        return handle_torch_function(softmax, (input,), input, dim=dim, dtype=dtype)
     if dim is None:
-        dim = _get_softmax_dim("softmax", input.dim(), _stacklevel)
+        dim = _get_softmax_dim("softmax", input.dim(), 3)
     if dtype is None:
         ret = input.softmax(dim)
     else:
@@ -2344,7 +2338,6 @@ def gumbel_softmax(
 def log_softmax(
     input: Tensor,
     dim: int | None = None,
-    _stacklevel: int = 3,
     dtype: DType | None = None,
 ) -> Tensor:
     r"""Apply a softmax followed by a logarithm.
@@ -2363,11 +2356,9 @@ def log_softmax(
           is performed. This is useful for preventing data type overflows. Default: None.
     """
     if has_torch_function_unary(input):
-        return handle_torch_function(
-            log_softmax, (input,), input, dim=dim, _stacklevel=_stacklevel, dtype=dtype
-        )
+        return handle_torch_function(log_softmax, (input,), input, dim=dim, dtype=dtype)
     if dim is None:
-        dim = _get_softmax_dim("log_softmax", input.dim(), _stacklevel)
+        dim = _get_softmax_dim("log_softmax", input.dim(), 3)
     if dtype is None:
         ret = input.log_softmax(dim)
     else:

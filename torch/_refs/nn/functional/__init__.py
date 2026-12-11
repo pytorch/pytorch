@@ -461,7 +461,6 @@ def selu(a: TensorLikeType, inplace: bool = False) -> TensorLikeType:
 def softmax(
     a: TensorLikeType,
     dim: int | None = None,
-    _stacklevel: int = 3,  # for compat when using TorchRefsMode(strict=True)
     dtype: torch.dtype | None = None,
 ) -> TensorLikeType:
     # The error is for compat with regular PyTorch, which has this behavior
@@ -476,7 +475,6 @@ def softmax(
 def softmin(
     a: TensorLikeType,
     dim: int | None = None,
-    _stacklevel: int = 3,  # for compat when using TorchRefsMode(strict=True)
     dtype: torch.dtype | None = None,
 ) -> TensorLikeType:
     # The error is for compat with regular PyTorch, which has this behavior
@@ -687,7 +685,6 @@ def smooth_l1_loss(
 def log_softmax(
     a: TensorLikeType,
     dim: int | None = None,
-    _stacklevel: int = 3,  # for compat when using TorchRefsMode(strict=True)
     dtype: torch.dtype | None = None,
 ) -> TensorLikeType:
     # The error is for compat with regular PyTorch, which has this behavior

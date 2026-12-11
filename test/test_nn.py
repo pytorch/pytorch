@@ -5383,6 +5383,20 @@ tensor(..., device='meta', size=(1,), requires_grad=True)""")
         self.assertEqual(F.softmin(x, 1), F.softmax(-x, 1))
         self.assertEqual(F.softmin(x, 0), F.softmax(-x, 0))
 
+    def test_softmax_stacklevel_removed(self):
+        # The private _stacklevel argument is gone, and the implicit dim warning
+        # still points at the caller of the functional.
+        x = torch.randn(2, 16)
+        for func in (F.softmax, F.softmin, F.log_softmax):
+            with self.assertRaises(TypeError):
+                func(x, 0, _stacklevel=3)
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                func(x)
+            self.assertEqual(len(caught), 1)
+            self.assertIn("Implicit dimension choice", str(caught[0].message))
+            self.assertEqual(os.path.basename(caught[0].filename), "test_nn.py")
+
     def test_adaptive_log_softmax(self):
         # args validation
         with self.assertRaises(ValueError):
