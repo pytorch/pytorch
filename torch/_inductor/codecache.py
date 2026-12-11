@@ -26,7 +26,8 @@ import textwrap
 import threading
 import warnings
 from bisect import bisect_right
-from collections.abc import Set as AbstractSet
+from collections.abc import Mapping, Set as AbstractSet
+from concurrent.futures import TimeoutError as FuturesTimeoutError, wait as futures_wait
 from copy import copy
 from ctypes import c_void_p, CDLL, cdll
 from datetime import timedelta
@@ -41,14 +42,25 @@ from types import (
     MethodType,
     ModuleType,
 )
-from typing import Any, cast, Generic, Literal, NoReturn, TYPE_CHECKING, TypeVar
-from typing_extensions import override, Self, TypedDict
+from typing import (
+    Any,
+    cast,
+    Generic,
+    Literal,
+    NoReturn,
+    NotRequired,
+    Self,
+    TYPE_CHECKING,
+    TypeVar,
+)
+from typing_extensions import override, TypedDict
 
 import torch
 import torch._library.opaque_object as opaque_object
 import torch.distributed as dist
 from torch import SymInt, Tensor
 from torch._dynamo.device_interface import (
+    DeviceInterface,
     get_interface_for_device,
     get_registered_device_interfaces,
 )
@@ -63,6 +75,7 @@ from torch._inductor import config, config_comms, exc, metrics
 from torch._inductor.codegen.common import (
     custom_backend_codegen_configs,
     custom_backend_passes,
+    device_op_overrides_dict,
     init_backend_registration,
 )
 from torch._inductor.codegen.cuda import compile_utils as cuda_compile_utils
@@ -72,6 +85,7 @@ from torch._inductor.codegen.rocm.compile_command import (
 )
 from torch._inductor.compile_worker.utils import in_toplevel_process
 from torch._inductor.cpp_builder import (
+    _get_rocm_clang_cl_windows,
     _LINKER_SCRIPT,
     _set_gpu_runtime_env,
     _TORCH_PATH,
@@ -106,9 +120,11 @@ from torch._inductor.utils import (
     clear_on_fresh_cache,
     determine_aoti_mmap_flags,
     fp32_matmul_precision_key,
+    get_cpp_wrapper_header_device,
     is_linux,
     is_windows,
     parallel_num_threads,
+    strict_constraint_symbols,
     XPU_KERNEL_FORMAT,
 )
 from torch._library.fake_class_registry import FakeScriptObject
@@ -144,12 +160,16 @@ from .cache_key import (
     FX_GRAPH_CACHE_KEY_STRATEGY,
     SYSTEM_CACHE_KEY_STRATEGY,
 )
-from .output_code import CompiledFxGraph
+from .output_code import (
+    annotate_fx_graph_runnable,
+    CompiledFxGraph,
+    fx_graph_runnable_metadata,
+)
 from .remote_cache import cache_stats, create_cache
 from .runtime import autotune_cache
 from .runtime.autotune_cache import AutotuneCacheBundler
 from .triton_bundler import TritonBundler
-from .virtualized import V
+from .virtualized import prepare_choices_class_for_cache_key, V
 
 
 T = TypeVar("T")
@@ -157,6 +177,8 @@ T = TypeVar("T")
 
 class SystemDeviceInfo(TypedDict):
     name: str | None
+    # The XCC count depends on the compute partition mode, not on the arch.
+    xcc_count: NotRequired[int | None]
 
 
 class SystemVersionInfo(TypedDict, total=False):
@@ -355,6 +377,7 @@ class CacheBase:
                 version_info["cuda"] = torch.version.cuda
             else:
                 device_info["name"] = device_properties.gcnArchName
+                device_info["xcc_count"] = getattr(device_properties, "xcc_count", None)
                 version_info["hip"] = torch.version.hip
             hash_input["device"] = device_info
         except (AssertionError, RuntimeError):
@@ -507,6 +530,10 @@ class PersistentCache(CacheBase):
             self.update_local_cache(local_cache)
 
         return timings
+
+
+# Placeholder that is patched with the real bytes of large constants.
+_CONSTS_MAGIC_NUMBER = 0x1234567899ABCDEF
 
 
 def get_lock_dir() -> str:
@@ -671,6 +698,15 @@ def extract_tensor_metadata_for_cache_key(t: Tensor) -> TensorMetadata:
     meta = extract_tensor_metadata(t)
     if not hasattr(t, "_is_inductor_static"):
         meta = dataclasses.replace(meta, storage_offset=0, storage_bytes=None)
+
+    # compile-on-one-rank: the index is the compiling rank's, and every rank is on
+    # its own accelerator, so keeping it here means no rank can ever hit another's
+    # cache entry. This is the only place the device index reaches the key -- the
+    # graph hashed alongside it is the AOT one, which is already device-agnostic.
+    from torch.fx.experimental.proxy_tensor import _coor_device_index_is_current
+
+    if _coor_device_index_is_current(meta.device):
+        meta = dataclasses.replace(meta, device=torch.device(meta.device.type))
 
     return meta
 
@@ -1065,16 +1101,6 @@ def torch_key() -> bytes:
         from libfb.py import parutil
 
         return parutil.get_file_contents("torch/src_hash.txt").rstrip().encode("ascii")
-
-
-# Bound at import so tests that mock.patch torch_key/triton_key don't break it.
-_cache_key_prefetchers = (torch_key.prefetch, triton_key.prefetch)  # type: ignore[attr-defined]
-
-
-def prefetch_cache_keys() -> None:
-    """Start computing torch_key and triton_key in a background thread."""
-    for prefetch in _cache_key_prefetchers:
-        prefetch()
 
 
 def get_inductor_root() -> str:
@@ -1569,20 +1595,21 @@ class FxGraphHashDetails:
                     device_types.add(factory_device)
         return device_types
 
-    @classmethod
-    def _mm_template_allow_tf32(
-        cls, gm: torch.fx.GraphModule | None, example_inputs: Sequence[InputType]
+    @staticmethod
+    def _template_allow_tf32(
+        device_types: OrderedSet[str],
+        allow_tf32: Callable[[type[DeviceInterface]], bool],
     ) -> tuple[tuple[str, bool], ...]:
         # NotImplementedError means this device has no DeviceInterface.
-        # allow_tf32() itself is not caught: a broken implementation should
+        # allow_tf32 itself is not caught: a broken implementation should
         # fail the compile instead of being cached as ALLOW_TF32=False.
         flags: list[tuple[str, bool]] = []
-        for device_type in sorted(cls._graph_device_types(gm, example_inputs)):
+        for device_type in sorted(device_types):
             try:
                 iface = get_interface_for_device(device_type)
             except NotImplementedError:
                 continue
-            flags.append((device_type, bool(iface.allow_tf32())))
+            flags.append((device_type, bool(allow_tf32(iface))))
         return tuple(flags)
 
     def __init__(
@@ -1632,6 +1659,7 @@ class FxGraphHashDetails:
             triton_kernel_wrapper_mutation,
         )
         from torch._inductor.codegen.wrapper import (
+            user_defined_triton_kernel_specialization,
             user_defined_triton_kernel_transitive_closure_source_code,
         )
 
@@ -1669,12 +1697,38 @@ class FxGraphHashDetails:
                             kernel
                         )
                     )
+                    do_not_specialize, alignment_exclusions = (
+                        user_defined_triton_kernel_specialization(kernel)
+                    )
                     constant_args = kernel_side_table.get_constant_args(
                         node.kwargs["constant_args_idx"]
                     )
                     self.user_defined_triton_source.append(
-                        (kernel_source, constant_args, configs)
+                        (
+                            kernel_source,
+                            do_not_specialize,
+                            alignment_exclusions,
+                            constant_args,
+                            configs,
+                        )
                     )
+
+        # When cudagraph_kernel_annotations is on, the per-call-site nn.Module FQN
+        # is baked into the generated wrapper. nn_module_stack lives in node.meta,
+        # which is excluded from gm's reduce (see above), so include it in the key
+        # explicitly -- otherwise structurally-identical call sites (e.g. repeated
+        # transformer layers) share a cache entry and all bake the first site's FQN.
+        if config.triton.cudagraph_kernel_annotations and gm is not None:
+            self.fqn_annotations: list[tuple[str, tuple[str, ...]]] = []
+            for module in gm.modules():
+                if not isinstance(module, torch.fx.GraphModule):
+                    continue
+                for node in module.graph.nodes:
+                    stack = node.meta.get("nn_module_stack")
+                    if stack:
+                        self.fqn_annotations.append(
+                            (node.name, tuple(v[0] for v in stack.values()))
+                        )
 
         no_tensor_inputs = not any(isinstance(x, torch.Tensor) for x in example_inputs)
         # This device index is usually already encoded by the device of the inputs
@@ -1709,6 +1763,7 @@ class FxGraphHashDetails:
         self.provenance_tracking_to_timeline = (
             config.trace.provenance_tracking_to_timeline
         )
+        self.provenance_profiler_markers = config.trace.provenance_profiler_markers
 
         # Factory ops with dtype=None are lowered using the ambient default dtype,
         # so cached code compiled under one default dtype is not valid under another.
@@ -1724,7 +1779,24 @@ class FxGraphHashDetails:
         # precision string is already in cuda_matmul_settings; this records the
         # resolved flag for every device in the graph so other backends
         # invalidate the FX graph cache when their flag changes.
-        self.mm_template_allow_tf32 = self._mm_template_allow_tf32(gm, example_inputs)
+        device_types = self._graph_device_types(gm, example_inputs)
+        self.mm_template_allow_tf32 = self._template_allow_tf32(
+            device_types, lambda iface: iface.allow_tf32()
+        )
+        # The conv templates follow DeviceInterface.conv_allow_tf32, which no
+        # other field here covers.
+        self.conv_template_allow_tf32 = self._template_allow_tf32(
+            device_types, lambda iface: iface.conv_allow_tf32()
+        )
+        # mm_allow_tf32 adds no hint guard for dims under a strict user min/max,
+        # and neither the key nor the replayed guards record those constraints.
+        # Without this, an entry compiled with a plain mark_dynamic would replay
+        # its guard onto a constrained dim and raise ConstraintViolationError.
+        shape_env = FxGraphCache._get_shape_env()
+        if shape_env is not None and (
+            strict_syms := strict_constraint_symbols(shape_env)
+        ):
+            self.strict_constraint_symbols = sorted(str(s) for s in strict_syms)
 
         # compile-on-one-rank changes wrapper and kernel codegen (runtime device
         # resolution, DeviceProperties(index=None)) even for graphs that contain no
@@ -1735,25 +1807,13 @@ class FxGraphHashDetails:
 
         self.compile_on_one_rank = _coor_enabled()
 
-        # Include cudagraph annotation in cache key only when it changes
-        # behavior. When both fwd and bwd are overridden to the same value,
-        # normalize to a simple boolean (equivalent to flipping the config).
-        # When fwd and bwd differ, include the full annotation.
-        if gm is not None:
-            annotation = gm.meta.get("cudagraph_annotation")
-            if annotation is not None:
-                default = config.triton.cudagraphs
-                if annotation.fwd == annotation.bwd and annotation.fwd is not None:
-                    if annotation.fwd != default:
-                        self.cudagraph_override = annotation.fwd
-                elif (annotation.fwd is not None and annotation.fwd != default) or (
-                    annotation.bwd is not None and annotation.bwd != default
-                ):
-                    self.cudagraph_annotation = annotation
-
         # Also hash on various system info (including the triton compiler version).
         self.torch_version = torch_key()
         self.system_info = CacheBase.get_system()
+        # With triton.tlx_mode set, the first V.choices access installs TLX, which
+        # replaces config.inductor_choices_class; do that before snapshotting the
+        # config.
+        prepare_choices_class_for_cache_key()
         self.inductor_config = config.save_config_portable(
             ignore_private_configs=False, readonly_values=True
         )
@@ -1793,6 +1853,13 @@ class FxGraphHashDetails:
 
         # Register inductor backends and custom passes and get their UUIDs.
         init_backend_registration()
+        from torchgen.aoti.fallback_ops import inductor_fallback_ops
+
+        shim_tables = {"": inductor_fallback_ops}
+        for device, overrides in device_op_overrides_dict.items():
+            if (ops := overrides.get_aten_c_shim_ops()) is not None:
+                shim_tables[device] = dict(ops)
+        self.aten_c_shim_ops = json.dumps(shim_tables, sort_keys=True)
         self.custom_backend_passes = tuple(
             map(self._get_custom_pass_detail, custom_backend_passes.values())
         )
@@ -1964,57 +2031,67 @@ class GuardedCache(Generic[T]):
         remote_cache: RemoteCache[JsonDataTy] | None,
         key: str,
     ) -> Generator[tuple[T, bytes, bool], None, None]:
+        """
+        Yield (entry, pickled_content, is_local) for every entry stored under
+        `key`: all local entries first, then the remote one, if any. Entries that
+        fail to load are logged and skipped.
+        """
         if local:
-            subdir = cls._get_tmp_dir_for_key(key)
-            try:
-                names = sorted(os.listdir(subdir))
-            except FileNotFoundError:
-                # Nothing was ever written for this key, or another process cleared
-                # the cache out from under us. The local cache root is shared across
-                # processes, so checking os.path.exists() first would only narrow the
-                # race, not close it. Either way there are no candidates: a miss.
-                names = []
-            except OSError:
-                # Anything else (a bad mode on the cache dir, a dead mount) is not a
-                # race and is worth surfacing, but it still leaves no candidates.
-                log.warning(
-                    "%s unable to list cache entries", cls.__name__, exc_info=True
-                )
-                names = []
-            for path in names:
-                if path.startswith("."):
-                    continue  # Skip temp files from concurrent write_atomic() calls
-                try:
-                    with open(os.path.join(subdir, path), "rb") as f:
-                        content = f.read()
-                        yield pickle.loads(content), content, True
-                except FileNotFoundError:
-                    continue  # Raced with a concurrent cache clear
-                except Exception:
-                    log.warning(
-                        "%s unable to load compiled graph",
-                        cls.__name__,
-                        exc_info=True,
-                    )
-
+            yield from cls._iterate_local_candidates(key)
         if remote_cache:
+            yield from cls._iterate_remote_candidates(remote_cache, key)
+
+    @classmethod
+    def _iterate_local_candidates(
+        cls: type[GuardedCache[T]], key: str
+    ) -> Generator[tuple[T, bytes, bool], None, None]:
+        subdir = cls._get_tmp_dir_for_key(key)
+        try:
+            names = sorted(os.listdir(subdir))
+        except FileNotFoundError:
+            # Nothing was ever written for this key, or another process cleared
+            # the cache out from under us. The local cache root is shared across
+            # processes, so checking os.path.exists() first would only narrow the
+            # race, not close it. Either way there are no candidates: a miss.
+            names = []
+        except OSError:
+            # Anything else (a bad mode on the cache dir, a dead mount) is not a
+            # race and is worth surfacing, but it still leaves no candidates.
+            log.warning("%s unable to list cache entries", cls.__name__, exc_info=True)
+            names = []
+        for path in names:
+            if path.startswith("."):
+                continue  # Skip temp files from concurrent write_atomic() calls
             try:
-                if (cache_data := remote_cache.get(key)) is not None:
-                    if not isinstance(cache_data, dict):
-                        raise AssertionError(
-                            f"Expected dict from remote cache, got {type(cache_data)}"
-                        )
-                    data = cache_data["data"]
-                    if not isinstance(data, (str, bytes)):
-                        raise AssertionError(
-                            f"Expected str or bytes for cache data, got {type(data)}"
-                        )
-                    content = base64.b64decode(data)
-                    yield pickle.loads(content), content, False
+                with open(os.path.join(subdir, path), "rb") as f:
+                    content = f.read()
+                    yield pickle.loads(content), content, True
+            except FileNotFoundError:
+                continue  # Raced with a concurrent cache clear
             except Exception:
                 log.warning(
                     "%s unable to load compiled graph", cls.__name__, exc_info=True
                 )
+
+    @classmethod
+    def _iterate_remote_candidates(
+        cls: type[GuardedCache[T]], remote_cache: RemoteCache[JsonDataTy], key: str
+    ) -> Generator[tuple[T, bytes, bool], None, None]:
+        try:
+            if (cache_data := remote_cache.get(key)) is not None:
+                if not isinstance(cache_data, dict):
+                    raise AssertionError(
+                        f"Expected dict from remote cache, got {type(cache_data)}"
+                    )
+                data = cache_data["data"]
+                if not isinstance(data, (str, bytes)):
+                    raise AssertionError(
+                        f"Expected str or bytes for cache data, got {type(data)}"
+                    )
+                content = base64.b64decode(data)
+                yield pickle.loads(content), content, False
+        except Exception:
+            log.warning("%s unable to load compiled graph", cls.__name__, exc_info=True)
 
     @classmethod
     def find_guarded_entry(
@@ -2037,16 +2114,14 @@ class GuardedCache(Generic[T]):
             hints: List of symint hints paired with evaluate_guards
 
         Returns:
-            A tuple of (graph, pickled_content) if found, or (None, None) if not found
+            A tuple of (entry, pickled_content, cache_info). entry and
+            pickled_content are None if no candidate passed its guards.
         """
         graph = None
         pickled_content = None
         result_status = "full_miss"
         sample_guards_expr = None
         in_local = False
-
-        # Iterate over any entries in the subdir for this key and evaluate
-        # guards to determine whether there's a hit.
 
         for candidate, content, in_local in cls.iterate_over_candidates(
             local, remote_cache, key
@@ -2055,28 +2130,20 @@ class GuardedCache(Generic[T]):
                 raise AssertionError(
                     f"Cache candidate {type(candidate)} missing 'guards_expr' attribute"
                 )
-            if not candidate.guards_expr:  # type: ignore[attr-defined]
-                # No guards to evaluate, so this is a hit.
-                graph = candidate
-                pickled_content = content
-                result_status = "hit"
-                break
-
-            # Evaluate the guard expression in the current context.
-            # If there's not a cache hit, we don't want the evaluation to
-            # affect the current env, e.g., cause the creation of new guards,
-            # so we evaluate with the hints instead of the symbols.
-            hit = bool(evaluate_guards(candidate.guards_expr, hints))  # type: ignore[attr-defined]
-            if hit:
-                graph = candidate
-                pickled_content = content
-                result_status = "hit"
-                sample_guards_expr = candidate.guards_expr
-                break
-            else:
-                # At least one guard missed, log this
-                result_status = "guard_miss"
-                sample_guards_expr = candidate.guards_expr
+            guards_expr = candidate.guards_expr  # type: ignore[attr-defined]
+            if guards_expr:
+                # If there's not a cache hit, we don't want the evaluation to
+                # affect the current env, e.g., cause the creation of new guards,
+                # so we evaluate with the hints instead of the symbols.
+                sample_guards_expr = guards_expr
+                if not evaluate_guards(guards_expr, hints):
+                    result_status = "guard_miss"
+                    continue
+            # No guards to evaluate, or they all passed: a hit.
+            graph = candidate
+            pickled_content = content
+            result_status = "hit"
+            break
 
         info: CacheInfo = {"cache_status_detailed": result_status}
         if sample_guards_expr is not None:
@@ -2227,6 +2294,7 @@ class FxGraphCache(GuardedCache[CompiledFxGraph]):
         graph: CompiledFxGraph,
         cache_info: CacheInfo,
         constants: CompiledFxGraphConstants,
+        fx_kwargs: Mapping[str, Any] | None = None,
     ) -> tuple[CompiledFxGraph | None, CacheInfo]:
         """
         Cache specific post compile steps that need to run if we find a graph in the cache
@@ -2279,14 +2347,17 @@ class FxGraphCache(GuardedCache[CompiledFxGraph]):
 
         output_code_log.debug("Output code: \n%s", code)
         output_code_log.debug("Output code written to: %s", artifact_path)
-        # On cache hit, use artifact path as filename
+        current_fx_kwargs = cast(
+            "_CompileFxKwargs",
+            {**graph.fx_kwargs, "graph_id": None, **(fx_kwargs or {})},
+        )
+        graph.fx_kwargs = current_fx_kwargs
         trace_structured(
             "artifact",
-            metadata_fn=lambda: {
-                "name": "fx_graph_runnable",
-                "encoding": "string",
-            },
-            payload_fn=lambda: graph.runnable_graph_str,
+            metadata_fn=lambda: fx_graph_runnable_metadata(current_fx_kwargs),
+            payload_fn=lambda: annotate_fx_graph_runnable(
+                graph.runnable_graph_str, current_fx_kwargs
+            ),
         )
         trace_structured(
             "inductor_post_grad_graph",
@@ -2334,6 +2405,7 @@ class FxGraphCache(GuardedCache[CompiledFxGraph]):
         constants: CompiledFxGraphConstants,
         evaluate_guards: Callable[[str, list[int] | list[torch.SymInt]], bool]
         | None = None,
+        fx_kwargs: Mapping[str, Any] | None = None,
     ) -> tuple[CompiledFxGraph | None, CacheInfo]:
         """
         Lookup a compiled graph in the cache by key. On a hit, return the
@@ -2372,12 +2444,7 @@ class FxGraphCache(GuardedCache[CompiledFxGraph]):
 
         # Validate extern_libs (e.g. libdevice) match the current env.
         if graph.extern_libs_key is not None:
-            try:
-                backend = torch.utils._triton.triton_backend()
-                current = torch.utils._triton._extern_libs_key(backend)
-            except Exception:
-                current = None
-            if current != graph.extern_libs_key:
+            if FxGraphCache._current_extern_libs_key() != graph.extern_libs_key:
                 cache_info["cache_status_detailed"] = "guard_miss"
                 return None, cache_info
 
@@ -2394,7 +2461,21 @@ class FxGraphCache(GuardedCache[CompiledFxGraph]):
                 "fx graph cache key %s post-load guards: %s", key, shape_env.guards
             )
 
-        return FxGraphCache.cache_hit_post_compile(graph, cache_info, constants)
+        return FxGraphCache.cache_hit_post_compile(
+            graph, cache_info, constants, fx_kwargs
+        )
+
+    @staticmethod
+    def _current_extern_libs_key() -> str | None:
+        """
+        Fingerprint of the extern libs (e.g. libdevice) the current Triton backend
+        links against, or None if it can't be computed (e.g. no Triton backend).
+        """
+        try:
+            backend = torch.utils._triton.triton_backend()
+            return torch.utils._triton._extern_libs_key(backend)
+        except Exception:
+            return None
 
     @staticmethod
     def _write_to_local_cache(key: str, content: bytes) -> None:
@@ -2437,13 +2518,8 @@ class FxGraphCache(GuardedCache[CompiledFxGraph]):
         compiled_graph.guards_expr = shape_env.produce_guards_expression(
             placeholders=symints, guards=guards
         )
-        try:
-            backend = torch.utils._triton.triton_backend()
-            compiled_graph.extern_libs_key = torch.utils._triton._extern_libs_key(
-                backend
-            )
-        except Exception:
-            pass
+        if (extern_libs_key := FxGraphCache._current_extern_libs_key()) is not None:
+            compiled_graph.extern_libs_key = extern_libs_key
         disk_compiled_graph = copy(compiled_graph)
         disk_compiled_graph.prepare_for_serialization()
 
@@ -2560,6 +2636,7 @@ class FxGraphCache(GuardedCache[CompiledFxGraph]):
         constants: CompiledFxGraphConstants,
         evaluate_guards: Callable[[str, list[int] | list[torch.SymInt]], bool]
         | None = None,
+        fx_kwargs: Mapping[str, Any] | None = None,
     ) -> tuple[CompiledFxGraph | None, CacheInfo]:
         """
         Lookup the graph with the given key, and return results and metadata.
@@ -2567,7 +2644,13 @@ class FxGraphCache(GuardedCache[CompiledFxGraph]):
         differently from FXGraphCache.
         """
         compiled_graph, cache_info = FxGraphCache._lookup_graph(
-            key, example_inputs, local, remote_cache, constants, evaluate_guards
+            key=key,
+            example_inputs=example_inputs,
+            local=local,
+            remote_cache=remote_cache,
+            constants=constants,
+            evaluate_guards=evaluate_guards,
+            fx_kwargs=fx_kwargs,
         )
         cache_info: CacheInfo = {
             **cache_info,
@@ -2962,8 +3045,13 @@ class AotCodeCompiler:
                 symbol_prefix = "_"
             elif platform == "win32":
                 symbol_prefix = ""
-                # ASM build is not supported on Windows, force use CPP build.
-                use_asm_build = False
+                if torch.version.hip is None:
+                    # ASM build is not supported on Windows, force use CPP build.
+                    use_asm_build = False
+                elif graph.mutated_buffers & OrderedSet(graph.constants.keys()):
+                    section_attr = '.data, "dw"'
+                else:
+                    section_attr = '.rdata, "dr"'
             else:
                 raise RuntimeError(f"Unsupported platform: {platform}")
 
@@ -2981,10 +3069,15 @@ class AotCodeCompiler:
                 symbol_prefix: str,
                 is_large_consts: bool,
             ) -> tuple[str, str]:
+                start = f"{symbol_prefix}_binary_constants_bin_start"
+                end = f"{symbol_prefix}_binary_constants_bin_end"
+                if platform == "win32":
+                    # MSVC-mangled names of the uint8_t[] arrays in model_base.h.
+                    start, end = f'"?{start}@@3PAEA"', f'"?{end}@@3PAEA"'
                 consts_asm = f"\t.section\t{section_attr}\n"
                 consts_asm += f"\t.balign {align_bytes}\n"
-                consts_asm += f"\t.globl\t{symbol_prefix}_binary_constants_bin_start\n"
-                consts_asm += f"{symbol_prefix}_binary_constants_bin_start:\n"
+                consts_asm += f"\t.globl\t{start}\n"
+                consts_asm += f"{start}:\n"
                 if not is_large_consts:
                     for c in consts:
                         consts_asm += f"\t.byte {c}\n"
@@ -2993,15 +3086,15 @@ class AotCodeCompiler:
                     if not consts:
                         consts_asm += "\t.space 1\n"
                 else:
-                    consts_asm += "\t.quad 0x1234567899abcdef\n"
+                    consts_asm += f"\t.quad {_CONSTS_MAGIC_NUMBER:#x}\n"
                     consts_asm += f"\t.space {len(consts) - 8}\n"
-                consts_asm += f".globl\t{symbol_prefix}_binary_constants_bin_end\n"
-                consts_asm += f"{symbol_prefix}_binary_constants_bin_end:\n"
+                consts_asm += f".globl\t{end}\n"
+                consts_asm += f"{end}:\n"
                 return consts_asm, "weights.S"
 
             # Use c++ to convert consts to object file can support more compilers, such as msvc and icx.
             def format_consts_to_cpp(
-                consts: bytes | bytearray, align_bytes: int, symbol_prefix: str
+                consts: bytes | bytearray, align_bytes: int
             ) -> tuple[str, str]:
                 consts_size = len(consts)
                 asan_attr = """#if defined(__clang__) || defined (__GNUC__)\t\n\
@@ -3013,7 +3106,9 @@ class AotCodeCompiler:
 ATTRIBUTE_NO_SANITIZE_ADDRESS\t\n"""
                 const_cpp = asan_attr
                 const_cpp += f"alignas({align_bytes}) extern "
-                const_cpp += f"unsigned char {symbol_prefix}_binary_constants_bin_start[{consts_size}] = {{\t\n"
+                const_cpp += (
+                    f"unsigned char _binary_constants_bin_start[{consts_size}] = {{\t\n"
+                )
                 count_bytes = 0
                 for c in consts:
                     const_cpp += f"{c}, "
@@ -3021,7 +3116,7 @@ ATTRIBUTE_NO_SANITIZE_ADDRESS\t\n"""
                     if count_bytes % 16 == 0:
                         const_cpp += "\t\n"
                 const_cpp += "};\t\n"
-                const_cpp += f"alignas({align_bytes}) extern unsigned char * {symbol_prefix}_binary_constants_bin_end;\t\n"
+                const_cpp += f"alignas({align_bytes}) extern unsigned char * _binary_constants_bin_end;\t\n"
                 return const_cpp, "weights.cpp"
 
             def get_zero_consts_asm_code(
@@ -3080,9 +3175,7 @@ end
                         ALIGN_BYTES, symbol_prefix
                     )
                 else:
-                    consts_code, code_ext = format_consts_to_cpp(
-                        consts, ALIGN_BYTES, symbol_prefix
-                    )
+                    consts_code, code_ext = format_consts_to_cpp(consts, ALIGN_BYTES)
 
             _, consts_s = write(
                 consts_code,
@@ -3104,21 +3197,27 @@ end
                 BuildOption=object_build_options,
             )
             consts_o = object_builder.get_target_file_path()
-            if use_asm_build is False and is_zero_size_consts:
+            if (use_asm_build is False and is_zero_size_consts) or (
+                use_asm_build and platform == "win32"
+            ):
                 run_asm_build_object(str(consts_s), consts_o, str(consts_s.parent))
             else:
                 object_builder.build()
 
             if is_large_consts and use_asm_build:
+                magic = _CONSTS_MAGIC_NUMBER.to_bytes(8, sys.byteorder)
                 with open(consts_o, "r+b") as f:
-                    f.seek(0)
-                    hdr = f.read(1024)
-                    # Search for magic number and write the actual data over it
-                    start_idx = (
-                        hdr.find(b"\xef\xcd\xab\x99\x78\x56\x34\x12")
-                        if sys.byteorder == "little"
-                        else hdr.find(b"\x12\x34\x56\x78\x99\xab\xcd\xef")
-                    )
+                    if platform == "win32":
+                        # COFF section data may start past the first 1024 bytes.
+                        import mmap
+
+                        with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+                            start_idx = mm.find(magic)
+                    else:
+                        f.seek(0)
+                        hdr = f.read(1024)
+                        # Search for magic number and write the actual data over it
+                        start_idx = hdr.find(magic)
                     if start_idx == -1:
                         raise AssertionError(
                             "Magic number not found in constants header"
@@ -3516,9 +3615,8 @@ end
             cubins_o = []
             asm_files = []
             fatbin_cmds: list[tuple[str, str, str | None, str | None]] = []
-            if not _IS_WINDOWS:
+            if not _IS_WINDOWS or torch.version.hip is not None:
                 cubins_to_embed: list[tuple[str, str]] = []
-                ld, objcopy = get_ld_and_objcopy(use_relative_path)
                 kernels = getattr(V.graph.wrapper_code, "_kernel_name_to_body", {})
                 for kernel_name, value in CudaKernelParamCache.cache.items():
                     if kernel_name not in kernels:
@@ -3613,7 +3711,18 @@ end
                     ):
                         list(pool.map(_compile_fatbin, fatbin_cmds))
 
-                if cubins_to_embed:
+                if cubins_to_embed and _IS_WINDOWS:
+                    rocm_clang = os.path.join(
+                        os.path.dirname(_get_rocm_clang_cl_windows()), "clang.exe"
+                    )
+                    cubins_o.append(
+                        batch_convert_cubins_to_obj(
+                            cubins_to_embed,
+                            os.path.dirname(output_so),
+                            cpp_compiler=rocm_clang,
+                        )
+                    )
+                elif cubins_to_embed:
                     # Batch all cubins into a single .o using .incbin assembly.
                     # This replaces N * 3 subprocess calls (ld + 2x objcopy per
                     # cubin) with a single compiler invocation.
@@ -3629,6 +3738,7 @@ end
                             "Batched cubin embedding failed, "
                             "falling back to per-cubin objcopy"
                         )
+                        ld, objcopy = get_ld_and_objcopy(use_relative_path)
                         for cubin_file, kernel_name in cubins_to_embed:
                             cubins_o.append(
                                 convert_cubin_to_obj(
@@ -3999,7 +4109,7 @@ def _get_cpp_prefix_header(device: str) -> str | None:
 def _get_cpp_wrapper_header(device: str, aot_mode: bool = False) -> str:
     """Given a device type (and optionally whether we're in AOT Inductor mode), returns
     the path to the cpp_wrapper header file to be precompiled."""
-    base_device = device.split(":", maxsplit=1)[0]
+    base_device = get_cpp_wrapper_header_device(device.split(":", maxsplit=1)[0])
     is_array_ref = config.aot_inductor.allow_stack_allocation and base_device == "cpu"
     return (
         "torch/csrc/inductor/"
@@ -4029,12 +4139,16 @@ class CppCodeCache:
     # Shared by subclasses and never cleared: a key hashes the source and build
     # command, and every miss rewrites its entry for the current cache directory.
     _binary_paths: dict[str, str] = {}
+    # Each kernel's relocatable key, by its host key: computed only for a capture or
+    # a replay, once per kernel.
+    _relocatable_keys: dict[str, str] = {}
 
     @staticmethod
     def cache_clear() -> None:
         from torch.compiler._runtime_cache import clear_cpp_kernels
 
         CppCodeCache.cache.clear()
+        CppCodeCache._relocatable_keys.clear()
         clear_cpp_kernels()
 
     cpp_compile_command_flags: dict[str, Any] = {}
@@ -4146,9 +4260,37 @@ class CppCodeCache:
         main_cmd_line = get_hashable_command_line(main_build_option)
         optimized_cmd_line = get_hashable_command_line(optimized_build_option)
 
-        key, main_path = write(
-            main_code, "main.cpp", extra=f"{optimized_code} {main_cmd_line}"
+        from torch.compiler._runtime_cache import (
+            capturing,
+            has_frozen_cpp_kernel,
+            has_frozen_cpp_kernels,
+            record_cpp_kernel,
+            restore_cpp_kernel,
         )
+
+        # With optimized code, the main source is only compiled, so its command
+        # line lacks the flags that reach only the link.
+        link_flags = (
+            " " + " ".join(config.cpp.extra_ldflags) if config.cpp.extra_ldflags else ""
+        )
+
+        # Both keys come from here; only the command line passed in differs.
+        def kernel_key(cmd_line: str) -> str:
+            return get_hash(
+                main_code.strip(), f"{optimized_code} {cmd_line}{link_flags}"
+            )
+
+        key, main_path = write(main_code, "main.cpp", key=kernel_key(main_cmd_line))
+
+        # The key a capture freezes this kernel's binary under, and a replay finds it
+        # by, on a host that may put torch elsewhere. The source and any cache-dir
+        # path in the command stay in it (see _relocatable_command_line). The binary
+        # itself stays under key, which this host's paths tell apart.
+        def relocatable_key() -> str:
+            if key not in cls._relocatable_keys:
+                relocated = _relocatable_command_line(main_cmd_line)
+                cls._relocatable_keys[key] = kernel_key(relocated)
+            return cls._relocatable_keys[key]
 
         # Don't bother writing if the argument is empty.
         if optimized_code:
@@ -4160,12 +4302,9 @@ class CppCodeCache:
             optimized_path = os.devnull
 
         if key not in cls.cache:
-            from torch.compiler._runtime_cache import (
-                has_frozen_cpp_kernel,
-                restore_cpp_kernel,
-            )
             from torch.utils._filelock import FileLock
 
+            replaying = has_frozen_cpp_kernels()
             lock_path = os.path.join(get_lock_dir(), key + ".lock")
             future: Future[Any] | None = None
             lib = None
@@ -4175,7 +4314,7 @@ class CppCodeCache:
             if (
                 config.cpp_cache_precompile_headers
                 and not _IS_WINDOWS
-                and not has_frozen_cpp_kernel(key)
+                and not (replaying and has_frozen_cpp_kernel(relocatable_key()))
             ):
                 if header := cls._get_uncompiled_header(device_type):
                     main_build_option.precompiled_header = _precompile_header(
@@ -4241,7 +4380,8 @@ class CppCodeCache:
                 )
 
             cls._binary_paths[key] = binary_path
-            restore_cpp_kernel(key, binary_path)
+            if replaying:
+                restore_cpp_kernel(relocatable_key(), binary_path)
 
             def load_fn() -> Any:
                 nonlocal lib
@@ -4267,14 +4407,61 @@ class CppCodeCache:
 
             cls.cache[key] = load_fn
 
-        from torch.compiler._runtime_cache import record_cpp_kernel
-
-        record_cpp_kernel(key, cls._binary_paths[key], cls.cache[key])
+        # Checked only now, so a capture that opened while the kernel loaded has it.
+        if capturing():
+            record_cpp_kernel(relocatable_key(), cls._binary_paths[key], cls.cache[key])
         return cls.cache[key]
 
     @classmethod
     def load(cls, *args: Any, **kwargs: Any) -> Any:
         return cls.load_async(*args, **kwargs)()
+
+
+def _relocatable_command_line(cmd: str) -> str:
+    """Key a C++ build by what it compiles, not by where this host put torch.
+
+    A precompile replay looks a frozen binary up by this key on a host that may
+    extract torch somewhere else. The torch trees are the ones torch's own -I and -L
+    flags point into: cpp_extension's, which follows torch_parent, and
+    cpp_builder's, which follows this package, when they differ. A tree is only
+    replaced as whole path components. The install path also told torch builds
+    apart, so torch_key() stands in for it. torch_key() hashes the version and the
+    Python sources but not the C++ headers or libraries, which is why this key only
+    names a frozen binary: what this host builds is stored under the key with its
+    own paths. A replay restores a frozen binary to that location too, so the
+    capture and replay hosts must run the same torch build.
+
+    Only these trees move. The Inductor cache dir stays in the key, and so does
+    the kernel's source, which the key also hashes. A path into the cache dir is
+    recorded as is in the binary, whether the command links a library there (the
+    Halide runtime, CUTLASS or CK kernels) or the source names a file there (a GPU
+    cpp_wrapper wrapper's cubin path). So a replay whose cache dir is at the same
+    path restores such a kernel, which then needs those files there, and one whose
+    cache dir is elsewhere rebuilds it. The Python, compiler, CUDA and other SDK
+    paths stay too, even when they sit next to torch, so the hosts must keep those
+    at the same paths, as a packaged job whose torch is extracted per launch next
+    to a fixed interpreter does.
+    """
+    from torch._inductor import cpp_builder
+    from torch.utils import cpp_extension
+
+    # get_command_line() normalizes the separators, so normalize the roots the same.
+    torch_trees = OrderedSet(
+        normalize_path_separator(path)
+        for path in (cpp_extension._TORCH_PATH, cpp_builder._TORCH_PATH)
+    )
+    # A tree starts a path (after a separator, a quote, or a -I or -L flag) and ends
+    # a path component.
+    start = r"(?:^|(?<=[\s'\":;,=])|(?<=-I)|(?<=-L))"
+    end = r"(?=[/\\\s'\":;,=]|$)"
+    # Longest first, so a tree nested in another is replaced before its parent.
+    for tree in sorted(torch_trees, key=len, reverse=True):
+        if len(tree) > 1:
+            cmd = re.sub(start + re.escape(tree) + end, "<torch>", cmd)
+    # The builder quotes a path only when it needs quoting, which says where this
+    # host put torch, not what it builds.
+    cmd = re.sub(r"(['\"])(<torch>[^'\"\s]*)\1", r"\2", cmd)
+    return f"{cmd} torch_key={torch_key().hex()}"
 
 
 def _worker_compile_cpp(
@@ -5027,6 +5214,18 @@ def _worker_task_halide(lockfile: str, jobs: list[partial[Any]]) -> None:
 def touch(filename: str) -> None:
     with open(filename, "a"):
         pass
+
+
+def exec_from_cache_file(code: str, name: str) -> dict[str, Any]:
+    """Exec ``code`` as module ``name`` from a file in the cache dir, which a
+    module-level Triton kernel needs: @triton.jit reads its source back from it."""
+    # write() keeps a file already at its path, so key on the exact text (not the
+    # stripped default) and apart from PyCodeCache's modules, which may be hand-edited:
+    # the file the kernels read their lines from must hold exactly the code being run.
+    _, path = write(code, "py", key=get_hash(code, "exec_from_cache_file"))
+    namespace: dict[str, Any] = {"__name__": name, "__file__": path}
+    exec(compile(code, path, "exec"), namespace)
+    return namespace
 
 
 @clear_on_fresh_cache
@@ -5813,11 +6012,10 @@ class LambdaFuture(CodeCacheFuture):
 
     def result(self, timeout: float | None = None) -> Callable[..., Any]:
         if timeout is not None and self.future is not None:
-            # Wait on the underlying cross-process future with the caller's
-            # timeout; raises concurrent.futures.TimeoutError if it does not
-            # resolve in time. result_fn will then consume the completed
-            # future without blocking further.
-            self.future.result(timeout=timeout)
+            # Wait on the underlying cross-process future; result_fn owns any failure from it.
+            _, not_done = futures_wait((self.future,), timeout=timeout)
+            if not_done:
+                raise FuturesTimeoutError
         return self.result_fn()
 
 
@@ -5834,16 +6032,21 @@ class StaticAutotunerFuture(CodeCacheFuture):
         # We don't store the source code on the CachingAutotuner itself
         # since it can be very large.
         self.reload_kernel_from_src: Callable[[], Any] | None = None
+        # A multi-kernel and wait() can resolve the same future; precompile it once.
+        self._resolved = False
 
     def result(self, timeout: float | None = None) -> CachingAutotuner:
         # timeout is accepted for interface parity with other CodeCacheFuture
         # subclasses; this work is synchronous in-process and has no pending
         # future to wait on.
+        if self._resolved:
+            return self.static_autotuner
         if self.reload_kernel_from_src is None:
             raise AssertionError(
                 "reload_kernel_from_src must be set before calling result()"
             )
         with dynamo_timed("StaticAutotunerFuture.warm_precompile"):
+            self.static_autotuner.restore_after_unpickle(old_values=None)
             self.static_autotuner.recheck_autotune_cache(
                 reload_kernel_from_src=self.reload_kernel_from_src
             )
@@ -5852,4 +6055,5 @@ class StaticAutotunerFuture(CodeCacheFuture):
                 reload_kernel=self.reload_kernel_from_src,
                 static_triton_bundle_key=None,  # no need to save again
             )
+            self._resolved = True
             return self.static_autotuner

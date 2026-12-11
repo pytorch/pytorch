@@ -219,6 +219,34 @@ class TestRegisterSharding(DTensorTestBase):
                 propagator.op_to_schema_info.pop(op, None)
                 _clear_sharding_prop_cache()
 
+    @with_comms
+    def test_register_sharding_bool_float_args_in_cache_key(self):
+        @torch.library.custom_op("test_dtensor::bool_float_args", mutates_args=())
+        def bool_float_op(x: torch.Tensor, flag: bool, *, alpha: float) -> torch.Tensor:
+            return x.clone()
+
+        @bool_float_op.register_fake
+        def _(x, flag, *, alpha):
+            return x.clone()
+
+        @register_sharding(torch.ops.test_dtensor.bool_float_args.default)
+        def bool_float_args_sharding(x, flag, *, alpha):
+            placement = Replicate() if flag or alpha > 0 else Shard(0)
+            return [([placement], [placement, None])]
+
+        mesh = self.build_device_mesh()
+        x = torch.randn(4, 4, device=self.device_type)
+        x_dt = distribute_tensor(x, mesh, [Shard(0)])
+
+        # Each call differs from the previous one only in a bool or a float arg.
+        for flag, alpha, expected in (
+            (True, 0.0, Replicate()),
+            (False, 0.0, Shard(0)),
+            (False, 1.0, Replicate()),
+        ):
+            result = torch.ops.test_dtensor.bool_float_args(x_dt, flag, alpha=alpha)
+            self.assertEqual(result.placements, (expected,))
+
 
 if __name__ == "__main__":
     run_tests()

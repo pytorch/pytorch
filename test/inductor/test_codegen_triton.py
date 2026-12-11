@@ -7,7 +7,7 @@ import unittest
 from collections import namedtuple, OrderedDict
 from enum import Enum, IntEnum
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import sympy
 
@@ -23,9 +23,13 @@ from torch._inductor.codegen.simd_kernel_features import SIMDKernelFeatures
 from torch._inductor.codegen.triton import (
     _materialize_trunc_to_float_expr,
     BlockParameters,
+    BlockPtrOptions,
     FixedTritonConfig,
     get_triton_reduction_function,
     IndexingOptions,
+    ReductionRunLoad,
+    TensorDescriptorOptions,
+    texpr,
     TMACompatibilityChecker,
     TritonCSEVariable,
     TritonKernel,
@@ -52,6 +56,7 @@ from torch._inductor.utils import (
 from torch._inductor.virtualized import ops, V
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
+    IS_WINDOWS,
     parametrize,
 )
 from torch.testing._internal.inductor_utils import (
@@ -61,10 +66,113 @@ from torch.testing._internal.inductor_utils import (
     HAS_GPU_AND_TRITON,
     TRITON_HAS_CPU,
 )
-from torch.utils._sympy.functions import FloorDiv, TruncToFloat, TruncToInt
+from torch.utils._ordered_set import OrderedSet
+from torch.utils._sympy.functions import (
+    CeilToInt,
+    FloorDiv,
+    FloorToInt,
+    Identity,
+    ModularIndexing,
+    TruncToFloat,
+    TruncToInt,
+)
 from torch.utils._sympy.symbol import make_symbol, SymT
 from torch.utils._sympy.value_ranges import ValueRanges
 from torch.utils._triton import has_triton_package
+
+
+if has_triton_package():
+    import triton
+    import triton as triton_alias
+    import triton.language as tl
+    from triton import jit as triton_jit
+
+    @triton.jit(
+        noinline=True,
+        debug=True,
+        do_not_specialize=["x"],
+    )
+    def noinline_helper_for_codegen(x, out, n_elements, BLOCK_SIZE: tl.constexpr):
+        pid = tl.program_id(axis=0)
+        offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        mask = offsets < n_elements
+        values = tl.load(x + offsets, mask=mask)
+        tl.store(out + offsets, values + 1, mask=mask)
+
+    @triton.jit
+    def root_for_noinline_helper(x, out, n_elements, BLOCK_SIZE: tl.constexpr):
+        noinline_helper_for_codegen(x, out, n_elements, BLOCK_SIZE)
+
+    @triton.jit(noinline=True, debug=True)
+    def root_decorator_for_codegen(x, out, n_elements, BLOCK_SIZE: tl.constexpr):
+        offsets = tl.arange(0, BLOCK_SIZE)
+        mask = offsets < n_elements
+        values = tl.load(x + offsets, mask=mask)
+        tl.store(out + offsets, values + 1, mask=mask)
+
+    @triton.jit(
+        do_not_specialize=["specialization_value"],
+        do_not_specialize_on_alignment=["multiple_of_16"],
+    )
+    def root_specialization_for_codegen(
+        x,
+        out,
+        specialization_value,
+        multiple_of_16,
+        n_elements,
+        BLOCK_SIZE: tl.constexpr,
+    ):
+        offsets = tl.arange(0, BLOCK_SIZE)
+        mask = offsets < n_elements
+        values = tl.load(x + offsets, mask=mask)
+        tl.store(
+            out + offsets,
+            values + specialization_value + multiple_of_16,
+            mask=mask,
+        )
+
+    NOINLINE_FOR_CODEGEN = True
+
+    @triton_jit(noinline=NOINLINE_FOR_CODEGEN, debug=True)
+    def aliased_jit_helper_for_codegen(x):
+        return x + 1
+
+    @triton.jit
+    def root_for_aliased_jit_helper(x, out, n_elements, BLOCK_SIZE: tl.constexpr):
+        pid = tl.program_id(axis=0)
+        offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        mask = offsets < n_elements
+        values = aliased_jit_helper_for_codegen(tl.load(x + offsets, mask=mask))
+        tl.store(out + offsets, values, mask=mask)
+
+    @triton_alias.jit(noinline=True, debug=True)
+    def module_aliased_jit_helper_for_codegen(x):
+        return x + 1
+
+    @triton.jit
+    def root_for_module_aliased_jit_helper(
+        x, out, n_elements, BLOCK_SIZE: tl.constexpr
+    ):
+        pid = tl.program_id(axis=0)
+        offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        mask = offsets < n_elements
+        values = module_aliased_jit_helper_for_codegen(tl.load(x + offsets, mask=mask))
+        tl.store(out + offsets, values, mask=mask)
+
+    def repr_for_codegen(*args, **kwargs):
+        return "repr"
+
+    @triton.jit(repr=repr_for_codegen)
+    def global_option_jit_helper_for_codegen(x):
+        return x + 1
+
+    @triton.jit
+    def root_for_global_option_jit_helper(x, out, n_elements, BLOCK_SIZE: tl.constexpr):
+        pid = tl.program_id(axis=0)
+        offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        mask = offsets < n_elements
+        values = global_option_jit_helper_for_codegen(tl.load(x + offsets, mask=mask))
+        tl.store(out + offsets, values, mask=mask)
 
 
 try:
@@ -425,6 +533,11 @@ class TestCodegenTriton(InductorTestCase):
             self.assertEqual(get_importable_constexpr_types([{"values": [1, 2]}]), [])
         repr_mock.assert_not_called()
 
+    def test_importable_constexpr_types_skip_namedtuple(self):
+        # NamedTuples go through namedtuple_helpers, not user-module imports.
+        Pair = namedtuple("Pair", ["x", "y"])
+        self.assertEqual(get_importable_constexpr_types([Pair(1, 2)]), [])
+
     def test_importable_constexpr_types_reserved_name_error(self):
         with self.assertRaisesRegex(ImportError, "import name tl.*reserved"):
             get_importable_constexpr_types([TritonLanguageShadowConfig(offset=2)])
@@ -761,6 +874,52 @@ def helper(x):
         self.assertNotIn("uses_device_tma", metadata)
         self.assertNotIn("tma_min_block_sizes", metadata)
 
+    @inductor_config.patch("triton.enable_host_side_tma", False)
+    def test_tensor_descriptor_reuse_scoped_to_owning_buffer(self):
+        # In-place aliases share a kernel arg, but each descriptor definition is
+        # deferred on the buffer that created it. Removing one alias must not drop
+        # a non-lifted definition that a live alias uses.
+        xnumel = sympy.Integer(16)
+        rnumel = sympy.Integer(7168)
+        with self._graph.set_current_device(torch.device("cpu")):
+            kernel = TritonKernel(
+                {"x": xnumel, "r0_": rnumel},
+                features=SIMDKernelFeatures([], xnumel, rnumel),
+                override_persistent_reduction=False,
+                override_cooperative_reduction=False,
+            )
+        block_sizes = TritonSymbols.block_sizes
+        params = BlockParameters(
+            shape=[xnumel, rnumel],
+            block_shape=[block_sizes[SymT.XBLOCK], block_sizes[SymT.R0_INDEX]],
+            strides=[rnumel, sympy.Integer(1)],
+            offsets=[sympy.Integer(0), sympy.Integer(0)],
+        )
+        options = TensorDescriptorOptions(
+            params=params,
+            constant_offset=sympy.Integer(0),
+            order=[1, 0],
+            mask_vars=OrderedSet(),
+            broadcast_shape=params.block_shape,
+            broadcasting_dims=[False, False],
+            final_shape=params.block_shape,
+            stride_sorter=BlockParameters.IdentityStrideSorter([7168, 1], [0, 1]),
+            _boundary_check=[],
+        )
+
+        with (
+            V.set_kernel_handler(kernel),
+            patch.object(self._graph, "get_dtype", return_value=torch.float32),
+        ):
+            kernel.codegen_block_ptr("buf0", "in_out_ptr0", options)
+            live, _ = kernel.codegen_block_ptr("buf1", "in_out_ptr0", options)
+            reused, _ = kernel.codegen_block_ptr("buf1", "in_out_ptr0", options)
+            kernel.inplaced_to_remove.add("buf0")
+            body = kernel.body.getvalue()
+
+        self.assertEqual(reused, live)
+        self.assertIn(f"{live} = tl.make_tensor_descriptor(in_out_ptr0", body)
+
     @parametrize(
         "split_size,fixed_config,error",
         (
@@ -817,6 +976,31 @@ def helper(x):
 
         self.assertFalse(kernel.no_x_dim)
         self.assertEqual(kernel.fixed_config["RSPLIT_SIZE"], 18)
+
+    @parametrize("base_offset", [0, 16])
+    def test_mod_div_block_indexing_with_constant_residual(self, base_offset):
+        self._stack.enter_context(self._graph.set_current_device(torch.device("cpu")))
+        xnumel = sympy.Integer(16)
+        kernel = TritonKernel(
+            {"x": xnumel},
+            features=SIMDKernelFeatures([], xnumel, sympy.S.One),
+            override_index_dtype=torch.int32,
+        )
+        with (
+            V.set_kernel_handler(kernel),
+            patch(
+                "torch._inductor.codegen.triton.use_block_ptr_enabled",
+                return_value=True,
+            ),
+        ):
+            x = kernel.range_trees[0].full_range().symbol()
+            index = 128 * FloorDiv(x, 4) + ModularIndexing(16 * x + 8, 1, 64)
+            options = kernel.indexing(index + base_offset, block_ptr=True)
+
+        self.assertIsInstance(options, BlockPtrOptions)
+        self.assertEqual(options.params.shape, [4, 4])
+        self.assertEqual(options.params.strides, [128, 16])
+        self.assertEqual(options.constant_offset, base_offset + 8)
 
     def test_reduction_invariant_load_indexing(self):
         self._stack.enter_context(self._graph.set_current_device(torch.device("cuda")))
@@ -1024,6 +1208,92 @@ def helper(x):
                 self.assertIsInstance(options, IndexingOptions)
                 self.assertEqual(expected_narrowing, options.reduction_axes_omitted)
 
+    def test_reduction_run_load_guards(self):
+        xnumel = sympy.Integer(65)
+        props = DeviceProperties(
+            type="cuda", index=0, multi_processor_count=1, cc=80, major=8, warp_size=32
+        )
+        eligible = dict(
+            cc=80, persistent=True, width=128, cooperative=False, dense_indexing=False
+        )
+
+        def run_load(index, expand_str=None, shape=None):
+            options = IndexingOptions("", OrderedSet(), expand_str, True, index, shape)
+            return V.kernel._reduction_run_load(options, dtype=torch.float32)
+
+        # The first case is eligible. Each later case changes one condition.
+        for change in (
+            {},
+            {"cc": 75},
+            {"persistent": False},
+            {"width": 96},
+            {"width": "symbolic"},
+            {"cooperative": True},
+            {"dense_indexing": True},
+        ):
+            case = SimpleNamespace(**{**eligible, **change})
+            symbolic = case.width == "symbolic"
+            rnumel = sympy.Integer(128 if symbolic else case.width)
+            with (
+                self.subTest(**(change or {"eligible": True})),
+                self._graph.set_current_device(torch.device("cuda")),
+                patch.object(torch.version, "hip", None),
+                patch.object(
+                    DeviceProperties, "create", return_value=props._replace(cc=case.cc)
+                ),
+                inductor_config.patch(
+                    {
+                        "triton.dense_indexing": case.dense_indexing,
+                        "triton.mix_order_reduction_run_loads": True,
+                    }
+                ),
+            ):
+                kernel = TritonKernel(
+                    {"x": xnumel, "r0_": rnumel},
+                    features=SIMDKernelFeatures([], xnumel, rnumel),
+                    override_persistent_reduction=case.persistent,
+                    override_cooperative_reduction=case.cooperative,
+                )
+                kernel.mix_order_reduction = True
+                s0 = sympy.Symbol("s0", integer=True, positive=True)
+                with (
+                    V.set_kernel_handler(kernel),
+                    patch.object(
+                        kernel.range_trees[-1], "numel", s0 if symbolic else rnumel
+                    ),
+                ):
+                    x, r = (tree.full_range().symbol() for tree in kernel.range_trees)
+                    run = FloorDiv(r, 16)
+                    setup = kernel.body.getvalue()
+                    loads = [
+                        run_load(8 * x + run),
+                        # 48 does not divide 128, so runs are gcd(128, 48) = 16 long.
+                        run_load(8 * x + FloorDiv(r, 48)),
+                        # ModularIndexing(r, 1, 8) gives runs of 1, below the minimum.
+                        run_load(8 * x + run + ModularIndexing(r, 1, 8)),
+                        # A bare r0 term changes the address within a run.
+                        run_load(8 * x + run + r),
+                        # indexing() already broadcast this address.
+                        run_load(8 * x + run, expand_str="[XBLOCK, R0_BLOCK]"),
+                        # expand() cannot rebuild this shape. No run index is emitted.
+                        run_load(8 * x + FloorDiv(r, 32), shape=("1", "R0_BLOCK")),
+                    ]
+                if change:
+                    self.assertEqual(loads, [None] * 6)
+                    # Rejected loads emit nothing.
+                    self.assertEqual(kernel.body.getvalue(), setup)
+                    continue
+                # Both run loads read one lane per run of 16 at tmp0 = tl.arange(0, 8).
+                # The rejected loads emit nothing.
+                self.assertEqual(
+                    kernel.body.getvalue(), setup + "tmp0 = tl.arange(0, 8)[None, :]\n"
+                )
+                expected = [
+                    ReductionRunLoad(index, ("XBLOCK", "8"), 16, ("XBLOCK", "R0_BLOCK"))
+                    for index in ("tmp0 + 8*x0", "8*x0 + (tmp0 // 3)")
+                ]
+                self.assertEqual(loads, expected + [None] * 4)
+
     def test_reduction_invariant_load_indexing_unknown_mask(self):
         self._stack.enter_context(self._graph.set_current_device(torch.device("cuda")))
         xnumel = sympy.Integer(65)
@@ -1229,6 +1499,21 @@ def helper(x):
             ),
         )
 
+        _check_divisibility(
+            (0,),
+            triton_utils.config_of(
+                [SizeArg("A", sixteen), SizeArg("B", sixteen)],
+                divisible_by_16_exclusions=(1,),
+            ),
+        )
+        self.assertEqual(
+            triton_utils.equal_1_arg_indices(
+                [SizeArg("A", sympy.S.One), SizeArg("B", sympy.S.One)],
+                exclusions=(1,),
+            ),
+            (0,),
+        )
+
     def test_config_of_sizearg_with_check_constraint(self):
         from torch.utils._sympy.functions import Mod
 
@@ -1415,6 +1700,69 @@ def helper(x):
             sympy.Float(0.5) + TruncToFloat(s0),
         )
 
+    def test_rounding_to_int_printer_dispatches_sympy_composite(self):
+        x = sympy.Symbol("x")
+        expr = CeilToInt(2 * FloorToInt(x))
+        self.assertIs(expr.func, CeilToInt)
+
+        with V.set_kernel_handler(SimpleNamespace(index_dtype="tl.int32")):
+            self.assertEqual(
+                texpr(expr),
+                "triton_helpers.rounding_to_int(2*triton_helpers.rounding_to_int(x, tl.int32, 'floor'), tl.int32, 'ceil')",
+            )
+
+    def test_trunc_to_float_printer_uses_helper(self):
+        expr = TruncToFloat(sympy.Symbol("x", integer=True))
+        with patch(
+            "torch._inductor.codegen.triton.TritonPrinter._get_scalar_float_type",
+            return_value="tl.float64",
+        ):
+            self.assertEqual(
+                texpr(expr),
+                "triton_helpers.trunc_to_float(x, tl.float64)",
+            )
+
+    @parametrize("scheduled", [False, True])
+    @parametrize(
+        "shape, stride, expected",
+        [
+            ((32, 32), (32, 1), True),
+            ((2**30 - 1,), (1,), True),
+            ((2**30,), (1,), False),
+            ((2,), (2**30,), False),
+        ],
+    )
+    def test_constant_pointer_range_survives_scheduling(
+        self, scheduled, shape, stride, expected
+    ):
+        self._graph.constants["weight"] = torch.empty_strided(
+            shape, stride, dtype=torch.float16, device="meta"
+        )
+        scheduler = Mock()
+        scheduler.get_buffer_layout.side_effect = KeyError("weight")
+        arg = TensorArg(name="in_ptr0", buffer="weight", dtype=torch.float16)
+
+        with patch.object(self._graph, "scheduler", scheduler if scheduled else None):
+            self.assertEqual(triton_utils._is_tensor_within_2gb(arg), expected)
+
+    @parametrize("scheduled", [False, True])
+    @parametrize(
+        "storage_numel, expected",
+        [(2**30 - 1, True), (2**30, False), (2**30 + 1, False)],
+    )
+    def test_constant_pointer_range_checks_backing_storage(
+        self, scheduled, storage_numel, expected
+    ):
+        self._graph.constants["weight"] = torch.empty(
+            storage_numel, dtype=torch.float16, device="meta"
+        )[:32]
+        scheduler = Mock()
+        scheduler.get_buffer_layout.side_effect = KeyError("weight")
+        arg = TensorArg(name="in_ptr0", buffer="weight", dtype=torch.float16)
+
+        with patch.object(self._graph, "scheduler", scheduler if scheduled else None):
+            self.assertEqual(triton_utils._is_tensor_within_2gb(arg), expected)
+
     @inductor_config.patch("triton.emit_pointer_range_32", True)
     def test_config_of_emit_pointer_range_32_enabled(self):
         from torch._inductor.utils import (
@@ -1481,6 +1829,182 @@ def helper(x):
         code_str = " ".join(code)
         self.assertIn("tt.pointer_range", code_str)
 
+    def _pointwise_kernel(self, numel=12):
+        with self._graph.set_current_device(torch.device("cpu")):
+            return TritonKernel(
+                {"x": sympy.Integer(numel)},
+                features=SIMDKernelFeatures([], sympy.Integer(numel)),
+            )
+
+    def test_record_negative_offset_non_hip(self):
+        kernel = self._pointwise_kernel()
+        self._graph.inputs_with_negative_as_strided_offset.add("arg0")
+        with (
+            patch.object(torch.version, "hip", None),
+            patch.object(
+                sympy, "expand", side_effect=AssertionError("unexpected expand")
+            ),
+        ):
+            kernel._record_negative_offset("arg0", sympy.Integer(-6))
+        self.assertFalse(kernel.negative_offset_found)
+
+    @parametrize("rebased", [False, True])
+    @parametrize("index", [-6, None])
+    def test_record_negative_offset_rebase(self, rebased, index):
+        kernel = self._pointwise_kernel()
+        if rebased:
+            self._graph.inputs_with_negative_as_strided_offset.add("arg0")
+        # None stands for an index only known at runtime, as in bucketize.
+        index = None if index is None else sympy.Integer(index)
+        with patch.object(torch.version, "hip", "test"):
+            kernel._record_negative_offset("arg0", index)
+        self.assertEqual(kernel.negative_offset_found, rebased)
+
+    @parametrize("precomputed", [False, True])
+    def test_record_negative_offset_symbolic_rebase(self, precomputed):
+        kernel = self._pointwise_kernel()
+        size = make_symbol(SymT.SIZE, 0)
+        self._graph.sizevars.shape_env.var_to_range[size] = ValueRanges(6, 12)
+        self._graph.inputs_with_negative_as_strided_offset.add("arg0")
+        offset = size + 1
+        if precomputed:
+            offset = self._graph.sizevars.lookup_precomputed_size(offset)
+        with kernel, patch.object(torch.version, "hip", "test"):
+            x = kernel.range_trees[0].full_range().symbol()
+            # x + offset - 2 has a negative term but is at least 5, which only
+            # the bounds analysis on the replaced precomputed size can show.
+            for index in (x + offset, x + offset - 2):
+                kernel._record_negative_offset("arg0", index)
+                self.assertFalse(kernel.negative_offset_found)
+            kernel._record_negative_offset("arg0", x - offset)
+            self.assertTrue(kernel.negative_offset_found)
+
+    def test_record_negative_offset_constant_identity(self):
+        kernel = self._pointwise_kernel()
+        self._graph.inputs_with_negative_as_strided_offset.add("arg0")
+        with patch.object(torch.version, "hip", "test"):
+            kernel._record_negative_offset("arg0", Identity(sympy.Integer(-6)) + 1)
+        self.assertTrue(kernel.negative_offset_found)
+
+    def test_record_negative_offset_store_to_mutated_input(self):
+        kernel = self._pointwise_kernel()
+        self._graph.inputs_with_negative_as_strided_offset.add("arg0")
+        scheduler = MagicMock(mutation_real_name={"buf0": "arg0"})
+        with (
+            patch.object(self._graph, "scheduler", scheduler),
+            patch.object(torch.version, "hip", "test"),
+        ):
+            kernel._record_negative_offset("buf0", sympy.Integer(-6))
+        self.assertTrue(kernel.negative_offset_found)
+
+    @parametrize("hip", [None, "test"])
+    @parametrize("offset", [0, 6, 7])
+    def test_negative_as_strided_rebase_marker(self, hip, offset):
+        from torch._inductor.lowering import as_strided
+
+        x = ir.TensorBox.create(
+            ir.InputBuffer(
+                name="arg0",
+                layout=ir.FixedLayout(
+                    torch.device("cpu"), torch.float32, [sympy.Integer(6)]
+                ),
+            )
+        )
+        self._graph.graph_input_storage_offsets["arg0"] = sympy.Integer(6)
+        with patch.object(torch.version, "hip", hip):
+            as_strided(x, [sympy.Integer(6)], [sympy.Integer(1)], offset)
+        self.assertEqual(
+            "arg0" in self._graph.inputs_with_negative_as_strided_offset,
+            hip is not None and offset < 6,
+        )
+
+    @unittest.skipUnless(torch.version.hip is not None, "pointer_range_32 is HIP-only")
+    @unittest.skipUnless(HAS_GPU_AND_TRITON, "requires GPU and Triton")
+    @inductor_config.patch("triton.emit_pointer_range_32", True)
+    @parametrize(
+        "case", ["pad", "as_strided", "masked_as_strided", "elementwise", "cat"]
+    )
+    def test_pointer_range_negative_rebase(self, case):
+        self._skip_unless_annotation_is_literal()
+
+        def fn(x):
+            if case == "pad":
+                return torch.nn.functional.pad(x, (64, 64)) + 1
+            if case == "as_strided":
+                return x.as_strided((12,), (1,), 0) + 1
+            if case == "masked_as_strided":
+                return (
+                    torch.nn.functional.pad(x.as_strided((12,), (1,), 0), (64, 64)) + 1
+                )
+            if case == "cat":
+                return torch.cat((x, x)) + 1
+            return x + 1
+
+        # Padding a shifted input is safe; padding an explicitly rebased view
+        # still has active negative lanes relative to that same input pointer.
+        x = torch.arange(12, device=GPU_TYPE, dtype=torch.float32)[6:]
+        actual, code = run_and_get_code(torch.compile(fn, fullgraph=True), x)
+        self.assertEqual(actual, fn(x))
+        self.assertEqual(
+            " ".join(code).count("tt.pointer_range"),
+            0 if case in ("as_strided", "masked_as_strided") else 2,
+        )
+
+    @unittest.skipUnless(torch.version.hip is not None, "pointer_range_32 is HIP-only")
+    @unittest.skipUnless(HAS_GPU_AND_TRITON, "requires GPU and Triton")
+    @inductor_config.patch("triton.emit_pointer_range_32", True)
+    @parametrize("op", ["fill", "copy"])
+    def test_pointer_range_negative_rebase_store(self, op):
+        self._skip_unless_annotation_is_literal()
+
+        def fn(x, y):
+            view = x.as_strided((12,), (1,), 0)
+            if op == "fill":
+                view.fill_(3.0)
+            else:
+                view.copy_(y)
+
+        # The kernel only stores through the rebased view; the whole storage,
+        # including the six elements before ``x``, must be written.
+        y = torch.arange(100, 112, device=GPU_TYPE, dtype=torch.float32)
+        expected = torch.arange(12, device=GPU_TYPE, dtype=torch.float32)
+        fn(expected[6:], y)
+        actual = torch.arange(12, device=GPU_TYPE, dtype=torch.float32)
+        _, code = run_and_get_code(torch.compile(fn, fullgraph=True), actual[6:], y)
+        self.assertEqual(actual, expected)
+        self.assertEqual(" ".join(code).count("tt.pointer_range"), 0)
+
+    @unittest.skipUnless(torch.version.hip is not None, "pointer_range_32 is HIP-only")
+    @unittest.skipUnless(HAS_GPU_AND_TRITON, "requires GPU and Triton")
+    @inductor_config.patch("triton.emit_pointer_range_32", True)
+    @parametrize("op", ["bucketize", "searchsorted_2d", "searchsorted_sorter"])
+    def test_pointer_range_negative_rebase_lookup(self, op):
+        self._skip_unless_annotation_is_literal()
+
+        def fn(x, values, boundaries):
+            view = x.as_strided((12,), (1,), 0)
+            if op == "bucketize":
+                return torch.bucketize(values, view)
+            if op == "searchsorted_2d":
+                return torch.searchsorted(view.view(2, 6), values.view(2, -1))
+            return torch.searchsorted(boundaries, values, sorter=view)
+
+        # The binary search reads the six storage elements before ``x``. For
+        # the sorter case they hold the order of the descending boundaries.
+        storage = torch.arange(18, device=GPU_TYPE)
+        if op == "searchsorted_sorter":
+            storage[:12] = torch.arange(11, -1, -1, device=GPU_TYPE)
+        else:
+            storage = storage.float()
+        x = storage[6:]
+        values = torch.linspace(-1, 12, 512, device=GPU_TYPE)
+        boundaries = torch.arange(11, -1, -1, device=GPU_TYPE, dtype=torch.float32)
+        actual, code = run_and_get_code(
+            torch.compile(fn, fullgraph=True), x, values, boundaries
+        )
+        self.assertEqual(actual, fn(x, values, boundaries))
+        self.assertEqual(" ".join(code).count("tt.pointer_range"), 0)
+
     def _skip_unless_annotation_is_literal(self):
         """Only the V4 descriptor puts ``tt.pointer_range`` in the generated code.
 
@@ -1499,6 +2023,45 @@ def helper(x):
             self.skipTest(
                 "tt.pointer_range is only literal with the V4 attrs descriptor"
             )
+
+    @unittest.skipUnless(torch.version.hip is not None, "pointer_range_32 is HIP-only")
+    @unittest.skipUnless(HAS_GPU_AND_TRITON, "requires GPU and Triton")
+    @inductor_config.patch({"freezing": True, "triton.emit_pointer_range_32": True})
+    def test_constant_pointer_range_in_generated_code(self):
+        self._skip_unless_annotation_is_literal()
+
+        class Module(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer(
+                    "weight", torch.randn(32, 32, device=GPU_TYPE, dtype=torch.float16)
+                )
+
+            def forward(self, x):
+                return x + self.weight
+
+        x = torch.randn(32, 32, device=GPU_TYPE, dtype=torch.float32)
+        with torch.no_grad():
+            _, kernels = run_and_get_kernels(
+                torch.compile(Module().eval(), fullgraph=True), x, remove_quote=True
+            )
+        self.assertEqual(len(kernels), 1)
+        meta = next(
+            keyword.value
+            for node in ast.walk(ast.parse(kernels[0]))
+            if isinstance(node, ast.Call)
+            for keyword in node.keywords
+            if keyword.arg == "triton_meta"
+        )
+        meta = {key.value: value for key, value in zip(meta.keys, meta.values)}
+        signature = ast.literal_eval(meta["signature"])
+        configs = ast.literal_eval(meta["configs"])
+        # Only the frozen weight has an fp16 pointer; input and output are fp32.
+        weight_indices = [
+            idx for idx, dtype in enumerate(signature.values()) if dtype == "*fp16"
+        ]
+        self.assertEqual(len(weight_indices), 1)
+        self.assertIn(["tt.pointer_range", 32], configs[0][(weight_indices[0],)])
 
     @staticmethod
     def _flex_inputs(requires_grad=False):
@@ -1672,11 +2235,13 @@ def helper(x):
 
     @unittest.skipUnless(has_triton_package(), "requires Triton package")
     def test_fp8_dtype_support_matrix(self):
-        self.assertFalse(
-            is_triton_fp8_dtype_supported(
-                torch.float8_e4m3fn, triton_backend="cuda", triton_arch=80
+        # The pinned Triton lists fp8e4nv from sm89 on; triton-windows on every arch.
+        if not IS_WINDOWS:
+            self.assertFalse(
+                is_triton_fp8_dtype_supported(
+                    torch.float8_e4m3fn, triton_backend="cuda", triton_arch=80
+                )
             )
-        )
         self.assertTrue(
             is_triton_fp8_dtype_supported(
                 torch.float8_e4m3fn, triton_backend="cuda", triton_arch=89
@@ -1849,6 +2414,209 @@ def helper(x):
         _, code = run_and_get_code(torch.compile(fn), x, y)
         code_str = " ".join(code)
         self.assertNotIn("tt.pointer_range", code_str)
+
+    @unittest.skipUnless(has_triton_package(), "requires Triton")
+    def test_user_defined_triton_kernel_omits_root_jit_decorator(self):
+        from torch._inductor.codegen.wrapper import (
+            user_defined_triton_kernel_transitive_closure_source_code,
+        )
+
+        source = user_defined_triton_kernel_transitive_closure_source_code(
+            root_decorator_for_codegen
+        )
+        self.assertNotIn("@triton.jit", source)
+        self.assertIn("def root_decorator_for_codegen", source)
+        self.assertNotIn("noinline=True", source)
+        self.assertNotIn("debug=True", source)
+
+    @parametrize("specialization_value", (1, 16))
+    @unittest.skipUnless(
+        HAS_GPU_AND_TRITON or (HAS_CPU and TRITON_HAS_CPU),
+        "requires CPU or GPU Triton",
+    )
+    def test_user_defined_triton_kernel_honors_root_specialization_options(
+        self, specialization_value
+    ):
+        from torch._inductor.codegen import wrapper
+
+        def fn(x):
+            out = torch.empty_like(x)
+            root_specialization_for_codegen[(1,)](
+                x,
+                out,
+                specialization_value,
+                16,
+                x.numel(),
+                BLOCK_SIZE=128,
+            )
+            return out
+
+        device = GPU_TYPE if HAS_GPU_AND_TRITON else "cpu"
+        x = torch.randn(64, device=device)
+        with patch.object(wrapper, "config_of", wraps=wrapper.config_of) as config_of:
+            result, code = run_and_get_code(torch.compile(fn), x)
+
+        self.assertEqual(result, x + specialization_value + 16)
+        user_config_call = next(
+            call
+            for call in config_of.call_args_list
+            if call.kwargs.get("pointer_range_override") == ()
+        )
+        self.assertEqual(user_config_call.kwargs["equal_to_1_exclusions"], (2,))
+        self.assertEqual(user_config_call.kwargs["divisible_by_16_exclusions"], (2, 3))
+        if specialization_value == 1:
+            code_str = " ".join(code)
+            self.assertIn("'specialization_value': 'i32'", code_str)
+            self.assertNotIn("'specialization_value': 'constexpr'", code_str)
+
+    @unittest.skipUnless(has_triton_package(), "requires Triton")
+    def test_user_defined_triton_cache_keys_include_root_specialization(self):
+        from torch._functorch._aot_autograd.autograd_cache import (
+            AOTAutogradCacheDetails,
+        )
+        from torch._higher_order_ops.triton_kernel_wrap import (
+            kernel_side_table,
+            triton_kernel_wrapper_mutation,
+        )
+        from torch._inductor.codecache import FxGraphHashDetails
+
+        graph = torch.fx.Graph()
+        kernel_idx = kernel_side_table.add_kernel(root_specialization_for_codegen)
+        constant_args_idx = kernel_side_table.add_constant_args({})
+        graph.call_function(
+            triton_kernel_wrapper_mutation,
+            kwargs={
+                "kernel_idx": kernel_idx,
+                "constant_args_idx": constant_args_idx,
+                "grid": [(1,)],
+                "tma_descriptor_metadata": {},
+                "kwargs": {},
+            },
+        )
+        graph.output(None)
+        gm = torch.fx.GraphModule({}, graph)
+
+        fx_details = FxGraphHashDetails(gm, [], {}, [])
+        self.assertEqual(fx_details.user_defined_triton_source[0][1:3], ((2,), (2, 3)))
+
+        aot_details = object.__new__(AOTAutogradCacheDetails)
+        with patch.object(
+            AOTAutogradCacheDetails,
+            "_iter_triton_kernels_from_node",
+            return_value=[root_specialization_for_codegen],
+        ):
+            aot_sources = aot_details.get_triton_source_codes_from_gm(gm)
+        self.assertEqual(aot_sources[0][1:], ((2,), (2, 3)))
+
+    @unittest.skipUnless(
+        HAS_GPU_AND_TRITON or (HAS_CPU and TRITON_HAS_CPU),
+        "requires CPU or GPU Triton",
+    )
+    def test_user_defined_triton_kernel_without_alignment_specialization_metadata(
+        self,
+    ):
+        from torch._inductor.codegen.wrapper import PythonWrapperCodegen
+
+        def fn(x):
+            out = torch.empty_like(x)
+            root_decorator_for_codegen[(1,)](
+                x,
+                out,
+                x.numel(),
+                BLOCK_SIZE=128,
+            )
+            return out
+
+        define_kernel = PythonWrapperCodegen.define_user_defined_triton_kernel
+
+        def define_kernel_without_alignment_metadata(self, kernel, *args, **kwargs):
+            # Older Triton KernelParam instances predate this attribute. Remove
+            # it only during Inductor codegen so current Triton can capture the HOP.
+            alignment_options = [
+                getattr(param, "do_not_specialize_on_alignment", False)
+                for param in kernel.params
+            ]
+            try:
+                for param in kernel.params:
+                    del param.do_not_specialize_on_alignment
+                return define_kernel(self, kernel, *args, **kwargs)
+            finally:
+                for param, alignment_option in zip(kernel.params, alignment_options):
+                    param.do_not_specialize_on_alignment = alignment_option
+
+        device = GPU_TYPE if HAS_GPU_AND_TRITON else "cpu"
+        x = torch.randn(64, device=device)
+        with patch.object(
+            PythonWrapperCodegen,
+            "define_user_defined_triton_kernel",
+            define_kernel_without_alignment_metadata,
+        ):
+            result, _ = run_and_get_code(torch.compile(fn), x)
+
+        self.assertEqual(result, x + 1)
+
+    @unittest.skipUnless(
+        HAS_GPU_AND_TRITON or (HAS_CPU and TRITON_HAS_CPU),
+        "requires CPU or GPU Triton",
+    )
+    def test_user_defined_triton_kernel_preserves_helper_noinline(self):
+        from torch._inductor.codegen.wrapper import (
+            user_defined_triton_kernel_transitive_closure_source_code,
+        )
+
+        source = user_defined_triton_kernel_transitive_closure_source_code(
+            root_for_noinline_helper
+        )
+        decorator_idx = source.index("@triton.jit(")
+        helper_idx = source.index("def noinline_helper_for_codegen")
+        self.assertLess(decorator_idx, helper_idx)
+        self.assertIn("noinline=True", source)
+        self.assertNotIn("debug=True", source)
+        self.assertNotIn("do_not_specialize", source)
+
+        def fn(x):
+            out = torch.empty_like(x)
+            n_elements = x.numel()
+            root_for_noinline_helper[(1,)](x, out, n_elements, BLOCK_SIZE=128)
+            return out
+
+        device = GPU_TYPE if HAS_GPU_AND_TRITON else "cpu"
+        x = torch.randn(64, device=device)
+        result, _ = run_and_get_code(torch.compile(fn), x)
+        self.assertEqual(result, x + 1)
+
+    @unittest.skipUnless(has_triton_package(), "requires Triton")
+    def test_user_defined_triton_kernel_preserves_aliased_helper_noinline(self):
+        from torch._inductor.codegen.wrapper import (
+            user_defined_triton_kernel_transitive_closure_source_code,
+        )
+
+        test_cases = (
+            (root_for_aliased_jit_helper, "def aliased_jit_helper_for_codegen"),
+            (
+                root_for_module_aliased_jit_helper,
+                "def module_aliased_jit_helper_for_codegen",
+            ),
+        )
+        for root, helper_def in test_cases:
+            source = user_defined_triton_kernel_transitive_closure_source_code(root)
+            decorator_idx = source.index("@triton.jit(")
+            helper_idx = source.index(helper_def)
+            self.assertLess(decorator_idx, helper_idx)
+            self.assertIn("noinline=True", source)
+            self.assertNotIn("debug=True", source)
+
+    @unittest.skipUnless(has_triton_package(), "requires Triton")
+    def test_user_defined_triton_kernel_ignores_root_only_helper_option(self):
+        from torch._inductor.codegen.wrapper import (
+            user_defined_triton_kernel_transitive_closure_source_code,
+        )
+
+        source = user_defined_triton_kernel_transitive_closure_source_code(
+            root_for_global_option_jit_helper
+        )
+        self.assertIn("@triton.jit\ndef global_option_jit_helper_for_codegen", source)
+        self.assertNotIn("repr=", source)
 
     @unittest.skipUnless(
         HAS_GPU_AND_TRITON or (HAS_CPU and TRITON_HAS_CPU),
@@ -2125,6 +2893,70 @@ def helper(x):
             repr(hints),
             "(AutotuneHint.ONE_ELEMENT_PER_THREAD, AutotuneHint.SCALAR_ACCUMULATORS)",
         )
+
+    @parametrize("persistent_reduction", [False, True])
+    def test_reduction_skips_identity_broadcast(self, persistent_reduction):
+        xnumel, rnumel = sympy.Integer(64), sympy.Integer(128)
+        expected = "tl.broadcast_to(tmp0, [XBLOCK, R0_BLOCK])"
+        with patch.object(
+            self._graph,
+            "get_current_device_or_throw",
+            return_value=torch.device("cpu"),
+        ):
+            for shape, expect_broadcast in (
+                (("XBLOCK", "R0_BLOCK"), False),
+                (["XBLOCK", "R0_BLOCK"], False),
+                ((1, 1), True),
+                (("XBLOCK", 1), True),
+            ):
+                with self.subTest(shape=shape):
+                    kernel = TritonKernel(
+                        {"x": xnumel, "r0_": rnumel},
+                        features=SIMDKernelFeatures([], xnumel, rnumel),
+                        override_persistent_reduction=persistent_reduction,
+                        override_cooperative_reduction=False,
+                    )
+                    kernel.inside_reduction = True
+                    value = TritonCSEVariable(
+                        "tmp0", ValueRanges.unknown(), torch.float32, shape=shape
+                    )
+                    with V.set_kernel_handler(kernel):
+                        kernel.reduction(torch.float32, torch.float32, "sum", value)
+                    code = kernel.compute.getvalue()
+                    if expect_broadcast:
+                        self.assertIn(expected, code)
+                    else:
+                        self.assertNotIn("tl.broadcast_to(", code)
+
+    @parametrize("cooperative_reduction", [False, True])
+    def test_softmax_fallback_scopes_cse(self, cooperative_reduction):
+        xnumel, rnumel = sympy.Integer(64), sympy.Integer(128)
+        with patch.object(
+            self._graph,
+            "get_current_device_or_throw",
+            return_value=torch.device("cpu"),
+        ):
+            kernel = TritonKernel(
+                {"x": xnumel, "r0_": rnumel},
+                features=SIMDKernelFeatures([], xnumel, rnumel),
+                override_persistent_reduction=True,
+                override_cooperative_reduction=cooperative_reduction,
+            )
+            cse = kernel.cse
+            with kernel:
+                value = kernel.cse.newvar(
+                    dtype=torch.float32, shape=("XBLOCK", "R0_BLOCK")
+                )
+                vmax, _ = kernel.reduction(
+                    torch.float32, torch.float32, "online_softmax_reduce", value
+                )
+                ops.exp(ops.sub(value, vmax))
+            self.assertIs(kernel.cse, cse)
+            expression = f" = {value} - {vmax}\n"
+            self.assertEqual(
+                kernel.compute.getvalue().count(expression),
+                2 if cooperative_reduction else 1,
+            )
 
 
 if __name__ == "__main__":

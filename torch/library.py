@@ -20,6 +20,7 @@ from torch._library.custom_ops import (
 )
 from torch._library.effects import EffectType
 from torch._library.infer_schema import infer_schema
+from torch._library.opaque_object import _resolve_opaque_type_names_in_schema
 from torch._library.triton import triton_op, wrap_triton
 from torch._ops import OpOverload
 from torch.types import _dtype
@@ -241,6 +242,7 @@ class Library:
 
         f = sys._getframe(1)
         filename, lineno = f.f_code.co_filename, f.f_lineno
+        self._site = f"{filename}:{lineno}"
         self.m: Any | None = torch._C._dispatch_library(
             kind, ns, dispatch_key, filename, lineno
         )
@@ -254,7 +256,7 @@ class Library:
         # Python __del__ can lead to weird things (globals and locals may already
         # be gone when __del__ actually gets called!). finalizers help the
         # situation because it lets us capture references and keeps them alive
-        weakref.finalize(
+        self._finalizer = weakref.finalize(
             self,
             _del_library,
             _impls,
@@ -305,6 +307,7 @@ class Library:
             getattr(torch.ops, self.ns), packet_name
         )
 
+        schema = _resolve_opaque_type_names_in_schema(schema)
         if torch.Tag.out in tags:
             _validate_out_schema(schema)
         if torch.Tag.inplace in tags:
@@ -602,15 +605,10 @@ class Library:
         self._registration_handles.append(handle)
 
     def _destroy(self):
-        if self.m is not None:
-            self.m.reset()
+        # Runs _del_library now and only once, so a later GC of this object
+        # can't evict the torch.ops entry or _defs name of an op since redefined.
+        self._finalizer()
         self.m = None
-        for handle in self._registration_handles:
-            handle.destroy()
-        self._registration_handles.clear()
-        global _impls
-        _impls -= self._op_impls
-        _clear_torch_ops_cache(self._op_defs)
 
 
 def _clear_torch_ops_cache(op_defs):
@@ -715,6 +713,8 @@ def define(qualname, schema, *, lib=None, tags=()):
         schema (str): The schema of the operator. E.g. "(Tensor x) -> Tensor"
             for an op that accepts one Tensor and returns one Tensor. It does
             not contain the operator name (that is passed in ``qualname``).
+            A type may name an imported subclass of a registered opaque type,
+            e.g. an ``enum.Enum`` subclass; it is parsed as the registered type.
         lib (Optional[Library]): If provided, the lifetime of this operator
             will be tied to the lifetime of the Library object.
         tags (Tag | Sequence[Tag]): one or more torch.Tag to apply to this
@@ -746,9 +746,11 @@ def define(qualname, schema, *, lib=None, tags=()):
             f"to be instance of str, got {type(qualname)}"
         )
     namespace, name = torch._library.utils.parse_namespace(qualname)
+    caller = None
     if lib is None:
         lib = Library(namespace, "FRAGMENT")
         _keep_alive.append(lib)
+        caller = (torch._library.utils.caller_module(), lib._site)
     if not NAMELESS_SCHEMA.fullmatch(schema):
         raise ValueError(
             f"define(qualname, schema, ...): expected schema "
@@ -756,6 +758,8 @@ def define(qualname, schema, *, lib=None, tags=()):
             f'got "{schema}"'
         )
     lib.define(name + schema, alias_analysis="", tags=tags)
+    if caller is not None:
+        torch._library.utils.REGISTRATION_CALLERS[qualname, ""] = caller
 
 
 @define.register
@@ -952,6 +956,10 @@ def _impl(
         else:
             for key in keys:
                 use_lib.impl(qualname, func, key)
+        if lib is None:
+            caller = (torch._library.utils.caller_module(), use_lib._site)
+            for key in keys:
+                torch._library.utils.REGISTRATION_CALLERS[qualname, key] = caller
 
     if func is None:
         return register_

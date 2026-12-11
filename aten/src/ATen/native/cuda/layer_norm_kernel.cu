@@ -1,12 +1,14 @@
 #define TORCH_ASSERT_ONLY_METHOD_OPERATORS
 #include <ATen/native/layer_norm.h>
 
+#include <algorithm>
 #include <tuple>
 #include <type_traits>
 
 #include <ATen/core/Tensor.h>
 #include <ATen/AccumulateType.h>
 #include <ATen/Dispatch.h>
+#include <ATen/ceil_div.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/cuda/detail/IndexUtils.cuh>
 #include <ATen/native/cuda/block_reduce.cuh>
@@ -28,6 +30,7 @@
 
 #ifdef USE_ROCM
 #include <ATen/cuda/detail/ROCmMacros.cuh>
+#include <ATen/cuda/detail/ROCmArch.h>
 #endif
 
 
@@ -188,9 +191,10 @@ WelfordDataLN cuWelfordCombine(
 #else
       auto coef = fn_rcp(count); //NB we don't use --use_fast_math, but this is emulation, 1./count goes to intrinsic, `* coef` is multiplication, instead of slow fp division
 #endif
-      auto nA = dataA.count * coef;
       auto nB = dataB.count * coef;
-      mean = nA*dataA.mean + nB*dataB.mean;
+      // Welford increment, not a weighted average of the two means: the rounding
+      // of nA and nB does not guarantee nA+nB == 1, even with an exact reciprocal.
+      mean = (dataA.count == U(0)) ? dataB.mean : dataA.mean + delta * nB;
       sigma2 = dataA.sigma2 + dataB.sigma2 + delta * delta * dataA.count * nB;
     } else {
       mean = U(0);
@@ -372,6 +376,91 @@ __global__ void vectorized_layer_norm_kernel(
   T* Y){
     vectorized_layer_norm_kernel_impl<T, T_ACC, rms_norm>(N, eps, X, gamma, beta, mean, rstd, Y);
   }
+
+#ifdef USE_ROCM
+// gfx1250 rms_norm only: rows of at most one warp of vectors, one warp per row, blockDim.y warps per block and
+// kRowsPerWarp rows in flight per warp, so that the loads and reductions of several rows overlap. Each lane keeps its
+// vector of the row in registers and loads gamma once. Every row goes through the operations of
+// vectorized_layer_norm_kernel<T, T_ACC, true> for such a row (which runs in one warp on wave32) in the same order,
+// each rounded on its own (contraction is off), so the results are bitwise identical to that kernel;
+// test_layer_norm_vectorized_row_shapes compares the two.
+template <typename T, typename T_ACC, int kRowsPerWarp>
+__global__ void vectorized_rms_norm_warp_per_row_kernel(
+  const int64_t M,
+  const int N,
+  T_ACC eps,
+  const  T* __restrict__ X,
+  const  T* gamma,
+  T_ACC* rstd,
+  T* Y){
+#if defined(__gfx1250__) || defined(__gfx1250_strict__) || defined(__SPIRV__)
+  if constexpr (!std::is_same_v<T, double>) {
+    #pragma clang fp contract(off)
+    using vec_t = aligned_vector<T, vec_size>;
+    using acc_t = acc_type<T, true>;
+    const int lane = threadIdx.x;
+    const bool has_vec = lane < N / vec_size;
+    const vec_t * gamma_vec = (gamma != nullptr) ? reinterpret_cast<const vec_t*>(gamma) : nullptr;
+    vec_t gamma_val;
+    if (gamma_vec != nullptr && has_vec) {
+      gamma_val = gamma_vec[lane];
+    }
+    const int64_t num_warps = static_cast<int64_t>(gridDim.x) * blockDim.y;
+    for (int64_t first_row = static_cast<int64_t>(blockIdx.x) * blockDim.y + threadIdx.y; first_row < M;
+         first_row += num_warps * kRowsPerWarp) {
+      vec_t data[kRowsPerWarp];
+      acc_t sum_sq[kRowsPerWarp];
+      #pragma unroll
+      for (int k = 0; k < kRowsPerWarp; k++) {
+        const int64_t row = first_row + k * num_warps;
+        sum_sq[k] = 0.f;
+        if (has_vec && row < M) {
+          data[k] = reinterpret_cast<const vec_t*>(X + row * N)[lane];
+          #pragma unroll
+          for (int ii=0; ii < vec_size; ii++){
+            const acc_t v = static_cast<acc_t>(data[k].val[ii]);
+            sum_sq[k] = sum_sq[k] + v * v;
+          }
+        }
+      }
+      for (int offset = (C10_WARP_SIZE >> 1); offset > 0; offset >>= 1) {
+        #pragma unroll
+        for (int k = 0; k < kRowsPerWarp; k++) {
+          sum_sq[k] = sum_sq[k] + WARP_SHFL_DOWN(sum_sq[k], offset);
+        }
+      }
+      #pragma unroll
+      for (int k = 0; k < kRowsPerWarp; k++) {
+        const int64_t row = first_row + k * num_warps;
+        if (row < M) {
+          const T_ACC rstd_val = c10::cuda::compat::rsqrt(WARP_SHFL(sum_sq[k], 0) / float(N) + eps);
+          if (has_vec) {
+            vec_t out;
+            if (gamma_vec != nullptr) {
+              #pragma unroll
+              for (int ii=0; ii < vec_size; ii++){
+                out.val[ii] = static_cast<T_ACC>(gamma_val.val[ii]) * (rstd_val * static_cast<T_ACC>(data[k].val[ii]));
+              }
+            } else {
+              #pragma unroll
+              for (int ii=0; ii < vec_size; ii++){
+                out.val[ii] = rstd_val * static_cast<T_ACC>(data[k].val[ii]);
+              }
+            }
+            reinterpret_cast<vec_t*>(Y + row * N)[lane] = out;
+          }
+          if (lane == 0) {
+            rstd[row] = rstd_val;
+          }
+        }
+      }
+    }
+  }
+#else
+  CUDA_KERNEL_ASSERT_MSG(false, "Fatal! vectorized_rms_norm_warp_per_row_kernel is gfx1250-only");
+#endif
+}
+#endif
 
 
 template<typename T, typename T_ACC, bool rms_norm>
@@ -678,8 +767,6 @@ blockReduceGammaBetaBackwardsHelper(
     const T* __restrict__ X,
     const T_ACC* __restrict__ mean,
     const T_ACC* __restrict__ rstd,
-    T* __restrict__ dg,
-    T* __restrict__ db,
     T_ACC &dg_sum,
     T_ACC &db_sum
 ) {
@@ -747,8 +834,6 @@ blockReduceGammaBetaBackwardsWithChecks(
     const T* __restrict__ X,
     const T_ACC* __restrict__ mean,
     const T_ACC* __restrict__ rstd,
-    T* __restrict__ dg,
-    T* __restrict__ db,
     T_ACC &dg_sum,
     T_ACC &db_sum
 ) {
@@ -758,10 +843,10 @@ blockReduceGammaBetaBackwardsWithChecks(
     int64_t M_end = M_start + rows_per_block_y - 1;
     if (!check_y || M_end < M) {
       blockReduceGammaBetaBackwardsHelper<T, T_ACC, block_dim_x, block_dim_y, rows_per_block_y, check_x, false, rms_norm>
-      (M_start, M, N, dY, X, mean, rstd, dg, db, dg_sum, db_sum);
+      (M_start, M, N, dY, X, mean, rstd, dg_sum, db_sum);
     } else {
       blockReduceGammaBetaBackwardsHelper<T, T_ACC, block_dim_x, block_dim_y, rows_per_block_y, check_x, true, rms_norm>
-      (M_start, M, N, dY, X, mean, rstd, dg, db, dg_sum, db_sum);
+      (M_start, M, N, dY, X, mean, rstd, dg_sum, db_sum);
     }
   }
 }
@@ -784,7 +869,9 @@ blockReduceGammaBetaBackwardsWithChecks(
 // case we don't need to check for boundary conditions which can provide
 // a further speedup by not needing instructions to check for edge cases
 // and not needing predicate registers.
-template <typename T, typename T_ACC,
+// T_OUT is the type of dg/db: T for final gradients, T_ACC for the per-block
+// partial sums of the huge-M path so they are not rounded before the final sum.
+template <typename T, typename T_ACC, typename T_OUT,
 unsigned int block_dim_x, unsigned int block_dim_y,
 unsigned int rows_per_block_y,
 bool skip_block_reduction,
@@ -801,8 +888,8 @@ __launch_bounds__(block_dim_x * block_dim_y)
     const T* __restrict__ X,
     const T_ACC* __restrict__ mean,
     const T_ACC* __restrict__ rstd,
-    T* __restrict__ dg,
-    T* __restrict__ db) {
+    T_OUT* __restrict__ dg,
+    T_OUT* __restrict__ db) {
 
   // This assert is a compile-time check only.
   constexpr int rows_per_thread_y = rows_per_block_y / block_dim_y;
@@ -821,7 +908,7 @@ __launch_bounds__(block_dim_x * block_dim_y)
     // can skip boundary condition checks that waste instruction issue slots.
     blockReduceGammaBetaBackwardsWithChecks
           <T, T_ACC, block_dim_x, block_dim_y, rows_per_block_y, false, false, rms_norm>
-          (M, N, dY, X, mean, rstd, dg, db, dg_sum, db_sum);
+          (M, N, dY, X, mean, rstd, dg_sum, db_sum);
   } else {
     // In the general case we need to check boundary conditions in the M
     // dimension. However, we can still avoid boundary checks in the N dimension
@@ -829,11 +916,11 @@ __launch_bounds__(block_dim_x * block_dim_y)
     if (blockIdx.x * block_dim_x + block_dim_x - 1 < N) {
       blockReduceGammaBetaBackwardsWithChecks
           <T, T_ACC, block_dim_x, block_dim_y, rows_per_block_y, false, true, rms_norm>
-          (M, N, dY, X, mean, rstd, dg, db, dg_sum, db_sum);
+          (M, N, dY, X, mean, rstd, dg_sum, db_sum);
     } else {
       blockReduceGammaBetaBackwardsWithChecks
           <T, T_ACC, block_dim_x, block_dim_y, rows_per_block_y, true, true, rms_norm>
-          (M, N, dY, X, mean, rstd, dg, db, dg_sum, db_sum);
+          (M, N, dY, X, mean, rstd, dg_sum, db_sum);
     }
   }
 
@@ -905,7 +992,7 @@ __launch_bounds__(block_dim_x * block_dim_y)
   }
 }
 
-template<typename T, typename T_ACC,
+template<typename T, typename T_ACC, typename T_OUT,
 int block_dim_x, int block_dim_y,
 int rows_per_block_y,
 bool skip_block_reduction,
@@ -922,10 +1009,10 @@ void LaunchAndCheckGammaBetaBackwardKernel(
   const T_ACC* rstd_data,
   int64_t M,
   int64_t N,
-  T* dgamma_data,
-  T* dbeta_data) {
+  T_OUT* dgamma_data,
+  T_OUT* dbeta_data) {
 if (aligned_grid) {
-    GammaBetaBackwardCUDAKernelTemplate<T, T_ACC, block_dim_x, block_dim_y, rows_per_block_y, skip_block_reduction, true, rms_norm>
+    GammaBetaBackwardCUDAKernelTemplate<T, T_ACC, T_OUT, block_dim_x, block_dim_y, rows_per_block_y, skip_block_reduction, true, rms_norm>
         <<<blocks, threads, shmem_sz, cuda_stream>>>(
             M,
             N,
@@ -936,7 +1023,7 @@ if (aligned_grid) {
             dgamma_data,
             dbeta_data);
   } else {
-    GammaBetaBackwardCUDAKernelTemplate<T, T_ACC, block_dim_x, block_dim_y, rows_per_block_y, skip_block_reduction, false, rms_norm>
+    GammaBetaBackwardCUDAKernelTemplate<T, T_ACC, T_OUT, block_dim_x, block_dim_y, rows_per_block_y, skip_block_reduction, false, rms_norm>
         <<<blocks, threads, shmem_sz, cuda_stream>>>(
             M,
             N,
@@ -977,12 +1064,12 @@ void ConfigureAndLaunchGammaBetaBackwardKernel(
   if constexpr (block_dim_y == 1) {
     // There is only 1 y-thread per column.
     // The accumulated result is the full per column sum; skip the block reduction.
-    LaunchAndCheckGammaBetaBackwardKernel<T, T_ACC, block_dim_x, block_dim_y, rows_per_block_y, true, rms_norm>(
+    LaunchAndCheckGammaBetaBackwardKernel<T, T_ACC, T, block_dim_x, block_dim_y, rows_per_block_y, true, rms_norm>(
       aligned_grid, blocks, threads, shmem_sz, cuda_stream, dY_data, X_data, mean_data, rstd_data, M, N, dgamma_data, dbeta_data);
   } else {
     // block_dim_y > 1: multiple y-threads working on each column.
     // Need to perform block reduction to get the final result.
-    LaunchAndCheckGammaBetaBackwardKernel<T, T_ACC, block_dim_x, block_dim_y, rows_per_block_y, false, rms_norm>(
+    LaunchAndCheckGammaBetaBackwardKernel<T, T_ACC, T, block_dim_x, block_dim_y, rows_per_block_y, false, rms_norm>(
       aligned_grid, blocks, threads, shmem_sz, cuda_stream, dY_data, X_data, mean_data, rstd_data, M, N, dgamma_data, dbeta_data);
   }
 
@@ -1016,7 +1103,7 @@ void LaunchGammaBetaBackwardCUDAKernel(
     // We launch multiple blocks in the y-dimension, and compute partial sums for the
     // gradient in the first pass (skip_block_reduction=true). Then we do a .sum(0) to
     // do a final reduction.
-    // Although we launch 2 kernels, we can get up to a 10x speedup for large M.
+    // Although we launch extra kernels, we can get up to a 10x speedup for large M.
     constexpr int block_dim_y = 1;
     constexpr int rows_per_block_y = 32;
     bool aligned_grid = (M % rows_per_block_y == 0) && (N % block_dim_x == 0);
@@ -1029,29 +1116,31 @@ void LaunchGammaBetaBackwardCUDAKernel(
     blocks.y = std::min<unsigned int>(max_grid_size / blocks.x, blocks.y);
     Tensor dgamma_blocks;
     Tensor dbeta_blocks;
-    T * dgamma_blocks_ptr = nullptr;
-    T * dbeta_blocks_ptr = nullptr;
+    T_ACC * dgamma_blocks_ptr = nullptr;
+    T_ACC * dbeta_blocks_ptr = nullptr;
     // The kernel writes N columns per row via dg[thread_y * N + thread_x];
     // dgamma->size(-1) is only the last normalized dim, and is 0 for an
-    // undefined tensor.
+    // undefined tensor. Partials stay in T_ACC: rounding them to a reduced
+    // precision T loses cancellation between blocks and can overflow fp16.
+    constexpr auto acc_dtype = c10::CppTypeToScalarType<T_ACC>::value;
     if (dgamma->defined()) {
-      dgamma_blocks = at::empty({blocks.y * threads.y, N}, dgamma->options());
-      dgamma_blocks_ptr = dgamma_blocks.data_ptr<T>();
+      dgamma_blocks = at::empty({blocks.y * threads.y, N}, dgamma->options().dtype(acc_dtype));
+      dgamma_blocks_ptr = dgamma_blocks.data_ptr<T_ACC>();
     }
     if (dbeta->defined() && !rms_norm) {
-      dbeta_blocks = at::empty({blocks.y * threads.y, N}, dbeta->options());
-      dbeta_blocks_ptr = dbeta_blocks.data_ptr<T>();
+      dbeta_blocks = at::empty({blocks.y * threads.y, N}, dbeta->options().dtype(acc_dtype));
+      dbeta_blocks_ptr = dbeta_blocks.data_ptr<T_ACC>();
     }
-    LaunchAndCheckGammaBetaBackwardKernel<T, T_ACC, block_dim_x, block_dim_y, rows_per_block_y, /*skip_block_reduction=*/true, rms_norm>(
+    LaunchAndCheckGammaBetaBackwardKernel<T, T_ACC, T_ACC, block_dim_x, block_dim_y, rows_per_block_y, /*skip_block_reduction=*/true, rms_norm>(
       aligned_grid, blocks, threads, 0, cuda_stream, dY_data, X_data, mean_data, rstd_data, M, N, dgamma_blocks_ptr, dbeta_blocks_ptr);
 
     // sum(0) is flat {N}; the gradient itself may be multi-dim.
     if (dgamma_blocks.defined()) {
-      *dgamma = dgamma_blocks.sum(0).view_as(*dgamma);
+      *dgamma = dgamma_blocks.sum(0).view_as(*dgamma).to(dgamma->scalar_type());
     }
     if constexpr (!rms_norm){
       if (dbeta_blocks.defined()) {
-        *dbeta = dbeta_blocks.sum(0).view_as(*dbeta);
+        *dbeta = dbeta_blocks.sum(0).view_as(*dbeta).to(dbeta->scalar_type());
       }
     }
   } else {
@@ -1086,6 +1175,97 @@ void LaunchGammaBetaBackwardCUDAKernel(
   }
 }
 
+#ifdef USE_ROCM
+// Long rows take the largest block when it still leaves every thread at least
+// kLongRowMinVecsPerThread vectors to accumulate before the cross-warp
+// reduction, and while there are few enough rows (one block each) per SM:
+// kLongRowMaxRowsPerSM at kLongRowMinVecsPerThread vectors per thread
+// (N = 32768), growing with the row length up to kLongRowMaxRowsPerSMCap. With
+// more rows the default launch already fills the GPU and its shorter
+// cross-warp reduction is faster.
+constexpr int kLongRowMinVecsPerThread = 8;
+constexpr int kLongRowMaxRowsPerSM = 4;
+constexpr int kLongRowMaxRowsPerSMCap = 6;
+
+// Rows of at most one warp of vectors, where the default launch gives every row
+// its own one-warp block, and more rows than one block of the warp-per-row
+// kernel takes.
+static inline bool can_use_warp_per_row_rms_norm(
+    int64_t M,
+    int N,
+    const cudaDeviceProp& props) {
+  return N / vec_size <= props.warpSize && M > num_threads() / props.warpSize;
+}
+
+// A warp of vectorized_rms_norm_warp_per_row_kernel takes 2 or 4 rows at a time
+// (at most 2 for float, whose vectors take twice the registers) when the grid
+// still has kWarpPerRowMinWarpsPerSM warps per SM.
+constexpr int kWarpPerRowMinWarpsPerSM = 48;
+
+// Requires can_use_warp_per_row_rms_norm(M, N, props). Packs
+// num_threads() / warp_size rows into one block, one row per warp.
+template <typename T, typename T_ACC>
+static inline void launch_warp_per_row_rms_norm_kernel(
+    int N,
+    int64_t M,
+    T_ACC eps,
+    const T* X_data,
+    const T* gamma_data,
+    T* Y_data,
+    T_ACC* rstd_data,
+    const cudaDeviceProp& props) {
+  const int warp_size = props.warpSize;
+  const int rows_per_block = num_threads() / warp_size;
+  const int64_t min_warps =
+      static_cast<int64_t>(kWarpPerRowMinWarpsPerSM) * props.multiProcessorCount;
+  // ROCm rejects gridDim.x * blockDim.x above UINT32_MAX; the kernel strides
+  // over the remaining rows.
+  const int64_t max_blocks = std::numeric_limits<uint32_t>::max() / warp_size;
+  const dim3 threads(warp_size, rows_per_block, 1);
+  auto stream = at::cuda::getCurrentCUDAStream().stream();
+  auto launch = [&](auto rows_per_warp_c) {
+    constexpr int rows_per_warp = decltype(rows_per_warp_c)::value;
+    const dim3 blocks(static_cast<uint32_t>(std::min<int64_t>(
+        at::ceil_div<int64_t>(M, rows_per_block * rows_per_warp), max_blocks)));
+    vectorized_rms_norm_warp_per_row_kernel<T, T_ACC, rows_per_warp>
+        <<<blocks, threads, 0, stream>>>(
+            M, N, eps, X_data, gamma_data, rstd_data, Y_data);
+  };
+  if constexpr (std::is_same_v<T, at::Half> || std::is_same_v<T, at::BFloat16>) {
+    if (M >= 4 * min_warps) {
+      launch(std::integral_constant<int, 4>{});
+    } else if (M >= 2 * min_warps) {
+      launch(std::integral_constant<int, 2>{});
+    } else {
+      launch(std::integral_constant<int, 1>{});
+    }
+  } else if constexpr (std::is_same_v<T, float>) {
+    if (M >= 2 * min_warps) {
+      launch(std::integral_constant<int, 2>{});
+    } else {
+      launch(std::integral_constant<int, 1>{});
+    }
+  } else {
+    launch(std::integral_constant<int, 1>{});
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+static inline bool can_use_long_row_layer_norm(
+    int64_t M,
+    int N,
+    const cudaDeviceProp& props) {
+  const int64_t vecs_per_thread = N / vec_size / props.maxThreadsPerBlock;
+  const int64_t max_rows_per_sm = std::min<int64_t>(
+      vecs_per_thread * kLongRowMaxRowsPerSM / kLongRowMinVecsPerThread,
+      kLongRowMaxRowsPerSMCap);
+  return vecs_per_thread >= kLongRowMinVecsPerThread &&
+      M <= max_rows_per_sm * props.multiProcessorCount;
+}
+#endif
+
+// max_threads_per_row / warp_size must be a power of two: the cross-warp tree in
+// compute_stats halves blockDim.y.
 template <typename T, typename T_ACC, bool rms_norm = false>
 void launch_vectorized_layer_norm_kernel(
   int N,
@@ -1096,7 +1276,8 @@ void launch_vectorized_layer_norm_kernel(
   const T* beta_data,
   T* Y_data,
   T_ACC* mean_data,
-  T_ACC* rstd_data
+  T_ACC* rstd_data,
+  int max_threads_per_row = num_threads()
 ) {
     //constexpr int alignment = 16; //currently unused to make sure float and half results are bw accurate
     auto stream = at::cuda::getCurrentCUDAStream().stream();
@@ -1104,7 +1285,7 @@ void launch_vectorized_layer_norm_kernel(
     // Only N / vec_size threads have a vector to read. For narrow rows (e.g. per-head
     // q/k norms) launch just enough warps to cover them, instead of idle warps that
     // still take part in the cross-warp reduction.
-    int threads_y = num_threads() / warp_size;
+    int threads_y = max_threads_per_row / warp_size;
     while (threads_y > 1 && (threads_y / 2) * warp_size >= N / vec_size) {
       threads_y /= 2;
     }
@@ -1188,6 +1369,47 @@ void LayerNormKernelImplInternal(
   if ((std::is_same_v<T, float> || std::is_same_v<T, at::Half> || std::is_same_v<T, at::BFloat16>) &&
   N <= static_cast<int64_t>(1ULL << std::numeric_limits<float>::digits) && N % num_vec_elems == 0 &&
   can_vec_X && can_vec_Y && can_vec_gamma && can_vec_beta) {
+#ifdef USE_ROCM
+    const c10::DeviceIndex device_index = X.device().index();
+    if (at::cuda::detail::is_gfx1250(device_index)) {
+      const cudaDeviceProp& props = *at::cuda::getDeviceProperties(device_index);
+      // Narrow rows, rms_norm only: the default launch gives each row its own
+      // one-warp block, whose short work leaves it bound by block dispatch and
+      // by the latency of the row's load and reduction (layer_norm's longer
+      // per-row work is not). The host gate must not pass a device outside
+      // the device gate of vectorized_rms_norm_warp_per_row_kernel
+      // (__gfx1250__, __gfx1250_strict__ or __SPIRV__), whose stub asserts.
+      if constexpr (rms_norm) {
+        if (can_use_warp_per_row_rms_norm(M, static_cast<int>(N), props)) {
+          launch_warp_per_row_rms_norm_kernel<T, T_ACC>(
+              static_cast<int>(N),
+              M,
+              eps,
+              X_data,
+              gamma_data,
+              Y_data,
+              rstd_data,
+              props);
+          return;
+        }
+      }
+      // Both ops: long rows take the largest block per row.
+      if (can_use_long_row_layer_norm(M, static_cast<int>(N), props)) {
+        launch_vectorized_layer_norm_kernel<T, T_ACC, rms_norm>(
+            static_cast<int>(N),
+            M,
+            eps,
+            X_data,
+            gamma_data,
+            beta_data,
+            Y_data,
+            mean_data,
+            rstd_data,
+            props.maxThreadsPerBlock);
+        return;
+      }
+    }
+#endif
     launch_vectorized_layer_norm_kernel<T, T_ACC, rms_norm>(static_cast<int>(N), M, eps, X_data, gamma_data, beta_data, Y_data, mean_data, rstd_data);
   } else {
   cudaStream_t cuda_stream = at::cuda::getCurrentCUDAStream();
@@ -1717,6 +1939,10 @@ void LayerNormBackwardKernelImplInternal(
   cudaStream_t cuda_stream = at::cuda::getCurrentCUDAStream();
   const int warp_size = at::cuda::warp_size();
   if (dX_data != nullptr) {
+    // One thread per vec_size elements, rounded up to whole warps because BlockReduceSum reduces warp by warp; the
+    // extra threads in the last warp add zeros. Keep nshared sized for num_threads(), not threads_per_row: after the
+    // reduction, thread 0 writes buf[1], which would be past the end of a one-warp block's single slot.
+    const int threads_per_row = std::min<int64_t>(at::round_up<int64_t>(at::ceil_div<int64_t>(N, vec_size), warp_size), num_threads());
 #ifdef USE_ROCM
     if (M >= 32768) {
       const uint64_t maxGridY = at::cuda::getCurrentDeviceProperties()->maxGridSize[1];
@@ -1739,7 +1965,7 @@ void LayerNormBackwardKernelImplInternal(
     } else {
       const dim3 blocks(M);
       int nshared = (num_threads()/warp_size) * sizeof(T_ACC);
-      layer_norm_grad_input_kernel<T, T_ACC, rms_norm><<<blocks, num_threads(), nshared, cuda_stream>>>(dY_data,
+      layer_norm_grad_input_kernel<T, T_ACC, rms_norm><<<blocks, threads_per_row, nshared, cuda_stream>>>(dY_data,
       X_data, mean_data, rstd_data, gamma_data, dX_data, N);
       C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
@@ -1754,11 +1980,11 @@ void LayerNormBackwardKernelImplInternal(
     bool bAlignedBuffers = can_vectorize(dY_data, alignment) && can_vectorize(X_data, alignment) &&
       can_vectorize(gamma_data, alignment) && can_vectorize(dX_data, alignment);
     if (bAlignedBuffers && bTargetDataTypes && bVectorSizeMultiple) {
-      layer_norm_grad_input_kernel_vectorized<T, T_ACC, rms_norm><<<blocks, num_threads(), nshared, cuda_stream>>>(dY_data,
+      layer_norm_grad_input_kernel_vectorized<T, T_ACC, rms_norm><<<blocks, threads_per_row, nshared, cuda_stream>>>(dY_data,
           X_data, mean_data, rstd_data, gamma_data, dX_data, N);
       C10_CUDA_KERNEL_LAUNCH_CHECK();
     } else {
-      layer_norm_grad_input_kernel<T, T_ACC, rms_norm><<<blocks, num_threads(), nshared, cuda_stream>>>(dY_data,
+      layer_norm_grad_input_kernel<T, T_ACC, rms_norm><<<blocks, threads_per_row, nshared, cuda_stream>>>(dY_data,
           X_data, mean_data, rstd_data, gamma_data, dX_data, N);
       C10_CUDA_KERNEL_LAUNCH_CHECK();
     }

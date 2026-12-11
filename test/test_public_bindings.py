@@ -12,6 +12,7 @@ from collections.abc import Callable
 import torch
 from torch._utils_internal import get_file_path_2  # @manual
 from torch.testing._internal.common_utils import (
+    IS_FBCODE,
     IS_JETSON,
     IS_MACOS,
     IS_WINDOWS,
@@ -25,6 +26,27 @@ log = logging.getLogger(__name__)
 
 
 class TestPublicBindings(TestCase):
+    def test_retired_torchscript_exports(self):
+        for name in (
+            "fork",
+            "freeze",
+            "interface",
+            "load",
+            "optimize_for_inference",
+            "save",
+            "script",
+            "script_method",
+            "set_fusion_strategy",
+            "trace",
+            "trace_module",
+            "wait",
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(
+                    name in torch.jit.__all__, IS_FBCODE and name != "script_method"
+                )
+                self.assertEqual(hasattr(torch.jit, name), IS_FBCODE)
+
     def test_no_new_reexport_callables(self):
         """
         This test aims to stop the introduction of new re-exported callables into
@@ -265,10 +287,10 @@ class TestPublicBindings(TestCase):
         "Inductor/Distributed modules hard fail on windows and macos",
     )
     @skipIfTorchDynamo("Broken and not relevant for now")
-    def test_modules_can_be_imported(self):
+    def test_modules_can_be_imported(self) -> None:
         failures = []
 
-        def onerror(modname):
+        def onerror(modname: str) -> None:
             failures.append(
                 (modname, ImportError("exception occurred importing package"))
             )
@@ -288,6 +310,7 @@ class TestPublicBindings(TestCase):
         # do not get imported by public code.
         # DO NOT add public modules here.
         private_allowlist = {
+            "torch._nccl_ep",  # Loaded by torch.distributed._token_switch._import_nccl_ep.
             "torch._inductor.codegen.cutlass.cuda_kernel",
             "torch._native.flydsl.intrinsics",  # depends on flydsl
             # TODO(#133647): Remove the onnx._internal entries after
@@ -347,9 +370,6 @@ class TestPublicBindings(TestCase):
             "torch.testing._internal.distributed.rpc.examples.reinforcement_learning_rpc_test",
             "torch.testing._internal.distributed.rpc.faulty_agent_rpc_test",
             "torch.testing._internal.distributed.rpc.faulty_rpc_agent_test_fixture",
-            "torch.testing._internal.distributed.rpc.jit.dist_autograd_test",
-            "torch.testing._internal.distributed.rpc.jit.rpc_test",
-            "torch.testing._internal.distributed.rpc.jit.rpc_test_faulty",
             "torch.testing._internal.distributed.rpc.rpc_agent_test_fixture",
             "torch.testing._internal.distributed.rpc.rpc_test",
             "torch.testing._internal.distributed.rpc.tensorpipe_rpc_agent_test_fixture",
@@ -381,6 +401,7 @@ class TestPublicBindings(TestCase):
             "torch._inductor.kernel.vendored_templates.flydsl.kernels.mxfp8_buffer_ops",  # depends on flydsl
             "torch._inductor.kernel.vendored_templates.flydsl.kernels.mxfp8_gemm_utils",  # depends on flydsl
             "torch._inductor.kernel.vendored_templates.flydsl.kernels.mxfp8_grouped_gemm_gfx950",  # depends on flydsl
+            "torch._inductor.kernel.vendored_templates.flydsl.kernels.mxfp8_wgrad_gfx950",  # depends on flydsl
             "torch._inductor.runtime.triton_helpers",
             "torch.ao.pruning._experimental.data_sparsifier.lightning.callbacks.data_sparsity",
             "torch.backends._coreml.preprocess",
@@ -430,12 +451,21 @@ class TestPublicBindings(TestCase):
             # aren't available in CPU-only CI. Registrations are no-ops when the
             # runtime is missing, so it's safe to skip them here.
             cuda_dep_prefixes = (
+                "torch._native.ops.pointwise.kernel",
+                "torch._native.ops.pointwise.ops",
+                "torch._native.ops.pointwise.tma",
+                "torch._native.ops.pointwise.transpose_copy",
+                "torch._native.ops.pointwise.transpose_tma",
+                "torch._native.ops.pointwise._packing",
+                "torch._native.ops.pointwise._transpose",
+                "torch._native.ops.rng.cutedsl_kernels",
                 "torch._native.cutedsl.",
                 "torch._native.ops.reductions.traits",
                 "torch._native.ops.foreach_mm.",
                 "torch._native.ops.linear_cross_entropy.fused_grad_logits_kernel",
                 "torch._native.ops.norm.rmsnorm_kernels",
                 "torch._native.ops.polar.",
+                "torch._native.ops.quantize_tensor.blockscaled_tma.",
                 "torch._native.ops.reductions.kernel_general",
                 "torch._native.ops.reductions.kernel_rowtile",
                 "torch._native.ops.reductions.tile",

@@ -29,9 +29,10 @@ from torch._dynamo.testing import CompileCounterWithBackend, normalize_gm
 from torch._higher_order_ops.inline_asm_elementwise import inline_asm_elementwise
 from torch._inductor import config, metrics
 from torch._inductor.exc import InductorError
+from torch._inductor.runtime.hints import DeviceProperties, get_warp_size
 from torch._inductor.runtime.triton_compat import HAS_WARP_SPEC
 from torch._inductor.test_case import TestCase as InductorTestCase
-from torch._inductor.utils import run_and_get_code
+from torch._inductor.utils import fresh_cache, run_and_get_code
 from torch.nn.attention import SDPBackend
 from torch.nn.attention.experimental._paged_attention import PagedAttention
 from torch.nn.attention.flex_attention import (
@@ -71,6 +72,7 @@ from torch.testing._internal.common_device_type import (
     IS_FLEX_ATTENTION_CUDA_PLATFORM_SUPPORTED as TEST_ON_CUDA,
     IS_FLEX_ATTENTION_XPU_PLATFORM_SUPPORTED as TEST_ON_XPU,
     largeTensorTest,
+    preserves_device_selection,
     skipCPUIf,
     skipCUDAIf,
     skipMPSIf,
@@ -78,10 +80,12 @@ from torch.testing._internal.common_device_type import (
 )
 from torch.testing._internal.common_quantized import _snr
 from torch.testing._internal.common_utils import (
+    decorateIf,
     IS_LINUX,
     isRocmArchAnyOf,
     MI200_ARCH,
     serialTest,
+    skipIfCppFakeTensor,
     skipIfRocm,
     skipIfRocmArch,
     TEST_MULTIACCELERATOR,
@@ -233,6 +237,11 @@ def expected_not_implemented_on_mps(test_func):
         self.fail("expected NotImplementedError on MPS but test passed")
 
     return wrapper
+
+
+def _assert_xcc_remapped(code, num_xccs):
+    checker = FileCheck().check(f"NUM_XCCS : tl.constexpr = {num_xccs}")
+    checker.check("tl.program_id(0) % NUM_XCCS").run(code)
 
 
 def rmse(ref, res):
@@ -881,8 +890,9 @@ def _descriptor_load_pattern(operand):
 
 def _pointer_load_pattern(operand):
     # load_checked_2d is defined unconditionally in every generated kernel, so
-    # only an operand-qualified call establishes the fallback.
-    return rf"\bload_checked_2d\(\s*{operand.upper()}\s*,"
+    # only an operand-qualified call establishes the fallback. A kernel defined at
+    # module level calls it by a name suffixed with the kernel's own.
+    return rf"\bload_checked_2d(?:_\w+)?\(\s*{operand.upper()}\s*,"
 
 
 def _check_int64_decode_narrows_coordinates(
@@ -932,7 +942,7 @@ def _check_int64_decode_narrows_coordinates(
 
 @unittest.skipUnless(
     running_on_tdm_device(),
-    "requires gfx1250 with ROCm 7.14+ and TDM-capable Triton",
+    "requires gfx1250/gfx1250-strict with ROCm 7.14+ and TDM-capable Triton",
 )
 class TestFlexAttentionTDMEndToEnd(InductorTestCase):
     # Neither length divides any default tile, so every descriptor block has a
@@ -1309,12 +1319,10 @@ class TestFlexAttentionTDMEndToEnd(InductorTestCase):
 
 @large_tensor_test_class("2GB", device=test_device[0])
 class TestFlexAttention(InductorTestCase):
-    def setUp(self):
-        super().setUp()
-        skipCPUIf(
-            LONG_COMPILATION_ON_CPU,
-            "skip UT for CPU due to long compilation time found in CI",
-        )
+    setUp = preserves_device_selection(InductorTestCase.setUp)
+    setUpClass = classmethod(
+        preserves_device_selection(InductorTestCase.setUpClass.__func__)
+    )
 
     def _check_equal(
         self,
@@ -2295,9 +2303,9 @@ class TestFlexAttention(InductorTestCase):
         self.run_test_with_paged_attention(*inputs)
 
     @supported_platform
-    @dtypes(*device_configs["cpu"].dtypes)
-    @dtypesIfCUDA(*device_configs["cuda"].dtypes)
-    @dtypesIfXPU(*device_configs["xpu"].dtypes)
+    @dtypes(*device_configs["cpu"].dtypes_fast)
+    @dtypesIfCUDA(*device_configs["cuda"].dtypes_fast)
+    @dtypesIfXPU(*device_configs["xpu"].dtypes_fast)
     @common_utils.parametrize("score_mod", test_score_mods)
     @common_utils.parametrize("BLOCK_SIZE", test_block_size)
     def test_builtin_score_mods_different_block_size(
@@ -3482,6 +3490,34 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
         self.run_test(score_mod_scale, dtype, device=device)
 
     @supported_platform
+    @common_utils.parametrize("op", ["scatter", "index_put", "setitem", "index_fill"])
+    def test_captured_buffer_mutated_by_index_write(self, device, op):
+        # score_mod must read the mask after the write, not the zeros it started from
+        q, k, v = (torch.randn(1, 1, 2, 16, device=device) for _ in range(3))
+        idx = torch.tensor([[0, 1], [0, 1]], device=device)
+
+        def attention(q, k, v, idx):
+            mask = torch.zeros(2, 2, dtype=torch.bool, device=device)
+            rows = torch.arange(2, device=device)[:, None]
+            if op == "scatter":
+                mask = mask.scatter(-1, idx, True)
+            elif op == "index_put":
+                mask = mask.index_put((rows, idx), torch.tensor(True, device=device))
+            elif op == "setitem":
+                mask[rows, idx] = True
+            else:
+                mask = mask.index_fill(1, idx[0], True)
+
+            def score_mod(score, b, h, q_idx, kv_idx):
+                return torch.where(mask[q_idx, kv_idx], score, -float("inf"))
+
+            return flex_attention(q, k, v, score_mod=score_mod)
+
+        expected = attention(q, k, v, idx)
+        actual = torch.compile(attention, fullgraph=True)(q, k, v, idx)
+        self.assertEqual(actual, expected, atol=5e-3, rtol=0)
+
+    @supported_platform
     @skip_on_cpu
     @dtypes(torch.float16)
     @dtypesIfCUDA(torch.float16)
@@ -3800,6 +3836,383 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
         torch.testing.assert_close(out_only, out_legacy, atol=1e-6, rtol=1e-6)
         torch.testing.assert_close(aux_lse.lse, lse_legacy, atol=1e-6, rtol=1e-6)
 
+    @supported_platform
+    @skip_on_cpu
+    @expected_not_implemented_on_mps
+    @common_utils.parametrize("backend", ["eager", "TRITON", "TRITON_DECODE"])
+    def test_out_dtype_fp32_exact_delta(self, device, backend):
+        # https://github.com/pytorch/pytorch/issues/201017: the exact dQ is zero, but
+        # the exact output 1 + 2**-8 is not representable in bf16.
+        q = torch.zeros(1, 1, 1, 16, device=device, dtype=torch.bfloat16)
+        k = torch.ones(1, 1, 2, 16, device=device, dtype=torch.bfloat16)
+        v = torch.ones(1, 1, 2, 16, device=device, dtype=torch.bfloat16)
+        v[:, :, 1:, :] = 129 / 128
+        q, k, v = (t.requires_grad_() for t in (q, k, v))
+        if backend == "eager":
+            flex = flex_attention
+        else:
+            flex = functools.partial(
+                torch.compile(flex_attention, fullgraph=True),
+                kernel_options={"BACKEND": backend},
+            )
+
+        out = flex(q, k, v, scale=0.25, out_dtype=torch.float32)
+        self.assertEqual(out.dtype, torch.float32)
+        self.assertEqual(out, torch.full_like(out, 1 + 2**-8), atol=0, rtol=0)
+        # grad_out rounds to 1 in bf16; the backward must use the rounded value throughout.
+        out.backward(torch.full_like(out, 1 + 2**-10))
+        self.assertEqual(q.grad, torch.zeros_like(q), atol=0, rtol=0)
+        self.assertEqual(k.grad, torch.zeros_like(k), atol=0, rtol=0)
+        self.assertEqual(v.grad, torch.full_like(v, 0.5), atol=0, rtol=0)
+
+    @supported_platform
+    @skip_on_cpu
+    @expected_not_implemented_on_mps
+    @common_utils.parametrize("backend", ["eager", "TRITON", "TRITON_DECODE"])
+    @common_utils.parametrize("dtype", [torch.bfloat16, torch.float16])
+    def test_out_dtype_fp32_matches_reference(self, device, backend, dtype):
+        if backend == "eager":
+            flex = flex_attention
+        else:
+            flex = functools.partial(
+                torch.compile(flex_attention, fullgraph=True),
+                kernel_options={"BACKEND": backend},
+            )
+        q_len = 1 if backend == "TRITON_DECODE" else 256
+        q, k, v = (
+            torch.randn(2, 4, s, 64, device=device, dtype=dtype, requires_grad=True)
+            for s in (q_len, 256, 256)
+        )
+        q_ref, k_ref, v_ref = query_key_value_clones(q, k, v)
+        q_gold, k_gold, v_gold = query_key_value_clones(q, k, v, torch.float64)
+
+        out = flex(q, k, v, out_dtype=torch.float32)
+        self.assertEqual(out.dtype, torch.float32)
+        ref_out = flex_attention(q_ref, k_ref, v_ref)
+        golden_out = flex_attention(q_gold, k_gold, v_gold)
+        # Skipping the final rounding to the input dtype makes the output measurably
+        # more accurate (the error ratio is ~0.65-0.7 on random inputs).
+        out_default = flex(q, k, v)
+        self.assertLess(rmse(golden_out, out), 0.9 * rmse(golden_out, out_default))
+
+        grad_out = torch.randn_like(ref_out)
+        out.backward(grad_out.float())
+        ref_out.backward(grad_out)
+        golden_out.backward(grad_out.to(golden_out.device, torch.float64))
+        self._check_out_and_grad(
+            golden_out,
+            ref_out,
+            out,
+            q_gold,
+            q_ref,
+            q,
+            k_gold,
+            k_ref,
+            k,
+            v_gold,
+            v_ref,
+            v,
+        )
+
+    @supported_platform
+    @skip_on_cpu
+    @skipUnless(PLATFORM_SUPPORTS_FP8, "FP8 is not supported on this platform")
+    @skip_on_mps  # requires PLATFORM_SUPPORTS_FP8
+    @common_utils.parametrize(
+        "query_dtype,out_dtype",
+        [
+            (e4m3_type, torch.bfloat16),
+            (e4m3_type, torch.float32),
+            (torch.bfloat16, torch.float32),
+        ],
+        name_fn=lambda query_dtype, out_dtype: f"{query_dtype}_to_{out_dtype}".replace(
+            "torch.", ""
+        ),
+    )
+    def test_out_dtype_fp8_inputs(self, device, query_dtype, out_dtype):
+        q = torch.zeros(1, 1, 256, 64, device=device, dtype=query_dtype)
+        k = torch.zeros(1, 1, 32, 64, device=device, dtype=e4m3_type)
+        v = torch.ones(1, 1, 32, 64, device=device)
+        v[:, :, :9] = 1.125
+        v = v.to(e4m3_type)
+
+        for flex in (flex_attention, torch.compile(flex_attention, fullgraph=True)):
+            out = flex(q, k, v, out_dtype=out_dtype)
+            # Uniform attention averages nine values of 1.125 and 23 ones; the result
+            # is not representable in fp8.
+            self.assertEqual(out.dtype, out_dtype)
+            self.assertEqual(out, torch.full_like(out, 1 + 9 / 256), atol=0, rtol=0)
+
+    @supported_platform
+    @skip_on_cpu
+    @expected_not_implemented_on_mps
+    @common_utils.parametrize("compile", [True, False])
+    def test_out_dtype_autocast(self, device, compile):
+        # The out_dtype rule applies to the query dtype after autocast.
+        q, k, v = (
+            torch.randn(1, 2, 256, 64, device=device, requires_grad=True)
+            for _ in range(3)
+        )
+        flex = (
+            torch.compile(flex_attention, fullgraph=True) if compile else flex_attention
+        )
+        with torch.autocast(device, dtype=torch.bfloat16):
+            out = flex(q, k, v, out_dtype=torch.float32)
+            # bf16 is narrower than the fp32 inputs but valid after autocast.
+            out_bf16 = flex(q, k, v, out_dtype=torch.bfloat16)
+        self.assertEqual(out.dtype, torch.float32)
+        self.assertEqual(out_bf16.dtype, torch.bfloat16)
+        expected = flex(*(t.bfloat16() for t in (q, k, v)), out_dtype=torch.float32)
+        self.assertEqual(out, expected)
+        out.sum().backward()
+        self.assertEqual(q.grad.dtype, torch.float32)
+
+    @supported_platform
+    @skip_on_cpu
+    @expected_not_implemented_on_mps
+    @common_utils.parametrize(
+        "out_dtype",
+        [None, torch.float32],
+        name_fn=lambda out_dtype: str(out_dtype).replace("torch.", ""),
+    )
+    def test_lse_only_backward(self, device, out_dtype):
+        # Differentiating only the logsumexp gives the backward grad_out=None.
+        q, k, v = (
+            torch.randn(1, 2, 256, 64, device=device, dtype=torch.bfloat16)
+            for _ in range(3)
+        )
+
+        def lse_sum(q, k, v):
+            _, aux = flex_attention(
+                q, k, v, out_dtype=out_dtype, return_aux=AuxRequest(lse=True)
+            )
+            return aux.lse.sum()
+
+        inputs = [t.requires_grad_() for t in (q, k, v)]
+        grads = torch.autograd.grad(lse_sum(*inputs), inputs)
+        grads_compiled = torch.autograd.grad(
+            torch.compile(lse_sum, fullgraph=True)(*inputs), inputs
+        )
+        for grad, grad_compiled in zip(grads, grads_compiled):
+            self.assertEqual(grad_compiled, grad, atol=2e-2, rtol=2e-2)
+        self.assertEqual(grads_compiled[2], torch.zeros_like(v), atol=0, rtol=0)
+
+    @supported_platform
+    @skip_on_cpu
+    @skip_on_mps
+    @common_utils.parametrize("with_grad_lse", [False, True])
+    @common_utils.parametrize("seq_major_lse", [False, True])
+    def test_backward_hop_strided_logsumexp(self, device, with_grad_lse, seq_major_lse):
+        # Calling the backward HOP on a sequence shard of full-length tensors (as
+        # ring context parallelism does) passes logsumexp as a strided view.
+        # seq_major_lse also stores LSE as [B, S, H], so its sequence stride is H.
+        B, H, S, D, shard = 1, 4, 512, 64, 128
+        q, k, v, grad_out = (
+            torch.randn(B, H, S, D, device=device, dtype=torch.bfloat16)
+            for _ in range(4)
+        )
+        full_mask = create_block_mask(noop_mask, None, None, S, S, device=device)
+        out, lse = flex_attention_fwd(q, k, v, _identity, full_mask, D**-0.5)
+        if seq_major_lse:
+            lse = lse.transpose(1, 2).contiguous().transpose(1, 2)
+        grad_lse = torch.randn_like(lse)
+        block_mask = create_block_mask(
+            noop_mask, None, None, shard, shard, device=device
+        )
+
+        def backward(q, k, v, out, lse, grad_out, grad_lse):
+            return torch.ops.higher_order.flex_attention_backward(
+                q,
+                k,
+                v,
+                out,
+                lse,
+                grad_out,
+                grad_lse if with_grad_lse else None,
+                _identity,
+                None,
+                block_mask.as_tuple(),
+                D**-0.5,
+                {},
+                (),
+                (),
+            )[:3]
+
+        inputs = [
+            t[:, :, shard : 2 * shard] for t in (q, k, v, out, lse, grad_out, grad_lse)
+        ]
+        self.assertFalse(inputs[4].is_contiguous())
+        compiled = torch.compile(backward, fullgraph=True)
+        expected = compiled(*(t.contiguous() for t in inputs))
+        # Same values, only the input layout differs. Not bitwise: the delta
+        # reduction may fuse differently (ROCm differs by 1 ulp); a wrong LSE
+        # offset is off by ~6e-2.
+        for grad, grad_expected in zip(compiled(*inputs), expected):
+            self.assertEqual(grad, grad_expected, atol=1e-4, rtol=1e-2)
+
+    @supported_platform
+    @skip_on_mps
+    def test_out_dtype_hop_kwarg(self, device):
+        from torch._dynamo.testing import EagerAndRecordGraphs
+
+        q = torch.randn(1, 1, 128, 16, device=device, dtype=torch.bfloat16)
+        backend = EagerAndRecordGraphs()
+        flex = torch.compile(flex_attention, backend=backend, fullgraph=True)
+        flex(q, q, q)
+        flex(q, q, q, out_dtype=torch.float32)
+        hop_kwargs = [
+            node.kwargs
+            for graph in backend.graphs
+            for node in graph.graph.nodes
+            if node.target is torch.ops.higher_order.flex_attention
+        ]
+        self.assertEqual(
+            hop_kwargs, [{"out_dtype": None}, {"out_dtype": torch.float32}]
+        )
+
+    @supported_platform
+    @skip_on_mps
+    def test_out_dtype_invalid(self, device):
+        bf16 = torch.randn(1, 1, 16, 16, device=device, dtype=torch.bfloat16)
+        fp32 = bf16.float()
+        msg = (
+            "out_dtype must be the query dtype or a wider float16, bfloat16, or float32"
+        )
+        with self.assertRaisesRegex(ValueError, msg):
+            flex_attention(bf16, bf16, bf16, out_dtype=torch.float16)
+        with self.assertRaisesRegex(ValueError, msg):
+            flex_attention(fp32, fp32, fp32, out_dtype=torch.bfloat16)
+        if device == "cpu":
+            msg, kernel_options = "not supported on cpu", None
+        else:
+            msg, kernel_options = "BACKEND='FLASH'", {"BACKEND": "FLASH"}
+        with self.assertRaisesRegex(torch._inductor.exc.InductorError, msg):
+            torch.compile(flex_attention, fullgraph=True)(
+                bf16,
+                bf16,
+                bf16,
+                out_dtype=torch.float32,
+                kernel_options=kernel_options,
+            )
+
+    @supported_platform
+    @skip_on_cpu
+    @skip_on_mps
+    @common_utils.parametrize("compile", [True, False])
+    @common_utils.parametrize(
+        "kv_batch,kv_heads",
+        [(2, 4), (2, 2), (1, 4)],
+        name_fn=lambda kv_batch, kv_heads: f"Bkv{kv_batch}_Hkv{kv_heads}",
+    )
+    def test_grad_dtype_fp32(self, device, compile, kv_batch, kv_heads):
+        # Hq=4 and Bq=2: kv_heads=2 is GQA, kv_batch=1 broadcasts K/V over the batch.
+        dtype = torch.bfloat16
+        q = torch.randn(2, 4, 256, 64, device=device, dtype=dtype)
+        k, v = (
+            torch.randn(kv_batch, kv_heads, 256, 64, device=device, dtype=dtype)
+            for _ in range(2)
+        )
+        grad_out = torch.randn_like(q)
+        # The public API broadcasts K/V over the batch only for a per-batch block mask.
+        block_mask = create_block_mask(_causal_mask, 2, None, 256, 256, device)
+        scale = 64**-0.5
+        out, lse = flex_attention_fwd(q, k, v, _identity, block_mask, scale)
+
+        def backward(grad_dtype):
+            return torch.ops.higher_order.flex_attention_backward(
+                q, k, v, out, lse, grad_out, None, _identity, None,
+                block_mask.as_tuple(), scale, {}, (), (),
+                grad_dtype=grad_dtype,
+            )[:3]  # fmt: skip
+
+        if compile:
+            backward = torch.compile(backward, fullgraph=True)
+        grads = backward(None)
+        grads_fp32 = backward(torch.float32)
+
+        q_gold, k_gold, v_gold = (t.double().requires_grad_() for t in (q, k, v))
+        out_gold = flex_attention(
+            q_gold, k_gold, v_gold, block_mask=block_mask, enable_gqa=kv_heads != 4
+        )
+        grads_gold = torch.autograd.grad(
+            out_gold, (q_gold, k_gold, v_gold), grad_out.double()
+        )
+        for grad, grad_fp32, grad_gold in zip(grads, grads_fp32, grads_gold):
+            self.assertEqual(grad.dtype, dtype)
+            self.assertEqual(grad_fp32.dtype, torch.float32)
+            self.assertEqual(grad_fp32.shape, grad.shape)
+            self.assertEqual(grad_fp32.stride(), grad.stride())
+            # Skipping the final rounding to bf16 makes every gradient more accurate.
+            self.assertLess(
+                rmse(grad_gold, grad_fp32), 0.9 * rmse(grad_gold, grad), msg="grad"
+            )
+            if compile and kv_batch == 2:
+                # The kernel accumulates in fp32 (GQA heads included) and only the
+                # store changes, so rounding the fp32 gradient reproduces the default.
+                self.assertEqual(grad_fp32.to(dtype), grad, atol=0, rtol=0)
+
+    @supported_platform
+    @skip_on_mps
+    def test_grad_dtype_hop_kwarg(self, device):
+        from torch._dynamo.testing import EagerAndRecordGraphs
+
+        q = torch.randn(1, 1, 128, 16, device=device, dtype=torch.bfloat16)
+        block_mask = create_block_mask(noop_mask, None, None, 128, 128, device)
+        out, lse = flex_attention_fwd(q, q, q, _identity, block_mask, 0.25)
+
+        def backward(grad_dtype):
+            return torch.ops.higher_order.flex_attention_backward(
+                q, q, q, out, lse, q, None, _identity, None,
+                block_mask.as_tuple(), 0.25, {}, (), (),
+                grad_dtype=grad_dtype,
+            )  # fmt: skip
+
+        recorder = EagerAndRecordGraphs()
+        compiled = torch.compile(backward, backend=recorder, fullgraph=True)
+        compiled(None)
+        self.assertEqual(compiled(torch.float32)[0].dtype, torch.float32)
+        hop_kwargs = [
+            node.kwargs
+            for graph in recorder.graphs
+            for node in graph.graph.nodes
+            if node.target is torch.ops.higher_order.flex_attention_backward
+        ]
+        self.assertEqual(
+            hop_kwargs, [{"grad_dtype": None}, {"grad_dtype": torch.float32}]
+        )
+
+    @supported_platform
+    @skip_on_mps
+    def test_grad_dtype_invalid(self, device):
+        block_mask = create_block_mask(noop_mask, None, None, 16, 16, device)
+
+        def backward(x, grad_dtype, kernel_options):
+            # The forward runs outside the compiled region so only the backward is lowered.
+            out, lse = flex_attention_fwd(x, x, x, _identity, block_mask, 0.25)
+
+            def bwd(x, out, lse):
+                return torch.ops.higher_order.flex_attention_backward(
+                    x, x, x, out, lse, x, None, _identity, None,
+                    block_mask.as_tuple(), 0.25, kernel_options, (), (),
+                    grad_dtype=grad_dtype,
+                )  # fmt: skip
+
+            return bwd, (x, out, lse)
+
+        bf16 = torch.randn(1, 1, 16, 16, device=device, dtype=torch.bfloat16)
+        msg = "grad_dtype must be the query dtype or a wider float16, bfloat16, or float32"
+        for x, grad_dtype in ((bf16, torch.float16), (bf16.float(), torch.bfloat16)):
+            bwd, args = backward(x, grad_dtype, {})
+            with self.assertRaisesRegex(ValueError, msg):
+                bwd(*args)
+        if device == "cpu":
+            msg, kernel_options = "not supported on cpu", {}
+        else:
+            msg, kernel_options = "BACKEND='FLASH'", {"BACKEND": "FLASH"}
+        bwd, args = backward(bf16, torch.float32, kernel_options)
+        with self.assertRaisesRegex(torch._inductor.exc.InductorError, msg):
+            torch.compile(bwd, fullgraph=True)(*args)
+
     @unittest.skipIf(
         IS_LINUX or TEST_WITH_ROCM or TEST_WITH_SLOW,
         "https://github.com/pytorch/pytorch/issues/162464",
@@ -3888,6 +4301,29 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
             flex_output = flex_attention(q, k, v)
             torch.testing.assert_close(sdpa_output, flex_output, atol=atol, rtol=rtol)
             self.assertEqual(flex_output.dtype, torch.float16)
+
+    @supported_platform
+    @skip_on_cpu
+    @skip_on_mps
+    def test_autocast_mixed_dtype_backward(self, device):
+        q = torch.randn(
+            1, 1, 128, 64, device=device, dtype=torch.float16, requires_grad=True
+        )
+        k = torch.randn(
+            1, 1, 128, 64, device=device, dtype=torch.float32, requires_grad=True
+        )
+        v = torch.randn(
+            1, 1, 128, 64, device=device, dtype=torch.float32, requires_grad=True
+        )
+
+        with torch.autocast(device_type=device, dtype=torch.float16):
+            output = flex_attention(q, k, v)
+            self.assertEqual(output.dtype, torch.float16)
+
+        output.sum().backward()
+        for tensor in (q, k, v):
+            self.assertIsNotNone(tensor.grad)
+            self.assertEqual(tensor.grad.dtype, tensor.dtype)
 
     @supported_platform
     @dtypes(*device_configs["cpu"].dtypes_fast)
@@ -4690,9 +5126,9 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
 
     @supported_platform
     @common_utils.parametrize("score_mod", test_score_mods)
-    @dtypes(*device_configs["cpu"].dtypes)
-    @dtypesIfCUDA(*device_configs["cuda"].dtypes)
-    @dtypesIfXPU(*device_configs["xpu"].dtypes)
+    @dtypes(*device_configs["cpu"].dtypes_fast)
+    @dtypesIfCUDA(*device_configs["cuda"].dtypes_fast)
+    @dtypesIfXPU(*device_configs["xpu"].dtypes_fast)
     @common_utils.parametrize("head_dims", [(D, D // 2), (D // 2, D)])
     def test_non_equal_head_dims(self, device, dtype, score_mod, head_dims):
         qk_d, v_d = head_dims
@@ -4700,6 +5136,36 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
         self.run_test_with_paged_attention(
             score_mod, dtype, device, B, H, S, qk_d, B, H, S, V_D=v_d
         )
+
+    @supported_platform
+    @dtypes(*device_configs["cpu"].dtypes)
+    @dtypesIfCUDA(*device_configs["cuda"].dtypes)
+    @dtypesIfXPU(*device_configs["xpu"].dtypes)
+    @common_utils.parametrize(
+        "BLOCK_SIZE,head_dims",
+        [
+            (128, (D, D // 2)),
+            (256, (D // 2, D)),
+            ((128, 256), (D, D // 2)),
+            ((256, 128), (D // 2, D)),
+        ],
+    )
+    def test_block_size_and_head_dims_all_dtypes(
+        self,
+        device,
+        dtype: torch.dtype,
+        BLOCK_SIZE: int | tuple[int, int],
+        head_dims: tuple[int, int],
+    ):
+        # The score_mod sweeps over block sizes and head dims use fast dtypes;
+        # keep one score_mod across all dtypes for these config-selection inputs.
+        qk_d, v_d = head_dims
+        block_mask = create_block_mask(
+            noop_mask, B, H, S, S, BLOCK_SIZE=BLOCK_SIZE, device=device
+        )
+        inputs = (_rel_causal, dtype, device, B, H, S, qk_d, B, H, S)
+        self.run_test(*inputs, V_D=v_d, block_mask=block_mask)
+        self.run_test_with_paged_attention(*inputs, V_D=v_d, block_mask=block_mask)
 
     @supported_platform
     @skip_on_cpu
@@ -5251,6 +5717,11 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
         for eager, compiled in zip(eager_grads, compiled_grads):
             torch.testing.assert_close(eager, compiled, atol=9e-3, rtol=0)
 
+    @decorateIf(
+        unittest.skip("paged attention captures the page table; not supported on MPS"),
+        lambda params: params["mode"] == "paged_attention"
+        and _is_mps_device(params["device"]),
+    )
     @supported_platform
     @skip_on_cpu
     @common_utils.parametrize("mode", ["eager", "inductor", "paged_attention"])
@@ -5529,6 +6000,213 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
             kernel_options={"BLOCK_M": 16},
         )
         FileCheck().check("BLOCK_M : tl.constexpr = 16").run(code[0])
+
+    @supported_platform
+    @skip_on_cpu
+    @skip_on_mps  # asserts Triton "NUM_XCCS : tl.constexpr" in generated code
+    def test_xcc_remap(self, device):
+        # 2 * 5 * cdiv(448, BLOCK_M) programs is not a multiple of 3 for any
+        # power-of-two BLOCK_M in 16..128, so some XCCs get one program fewer.
+        q, k, v = (torch.randn(2, 5, 448, 64, device=device) for _ in range(3))
+        block_mask = create_block_mask(
+            lambda b, h, q, kv: q >= kv, None, None, 448, 448, device=device
+        )
+
+        def run(num_xccs):
+            compiled = torch.compile(flex_attention, fullgraph=True)
+            options = {"NUM_XCCS": num_xccs}
+            return run_and_get_code(
+                compiled, q, k, v, block_mask=block_mask, kernel_options=options
+            )
+
+        out, code = run(3)
+        _assert_xcc_remapped(code[0], 3)
+        ref, code = run(0)
+        FileCheck().check_not("NUM_XCCS : tl.constexpr").run(code[0])
+        self.assertEqual(out, ref)
+        # The decode kernel has no remap and must not receive NUM_XCCS.
+        compiled = torch.compile(flex_attention, fullgraph=True)
+        options = {"NUM_XCCS": 3}
+        _, code = run_and_get_code(compiled, q[:, :, :1], k, v, kernel_options=options)
+        FileCheck().check("SPLIT_KV : tl.constexpr").run(code[0])
+        FileCheck().check_not("NUM_XCCS : tl.constexpr").run(code[0])
+
+    @supported_platform
+    @skip_on_cpu
+    @skip_on_mps  # asserts Triton "NUM_XCCS : tl.constexpr" in generated code
+    def test_xcc_remap_backward(self, device):
+        # With batch 5, 2 kv heads and GQA 2, 5 * 2 * (2 * cdiv(400, BLOCK_M2) +
+        # cdiv(272, BLOCK_N1)) programs is not a multiple of 3 for any
+        # power-of-two block sizes in 16..128. Batch != kv heads, so a decode
+        # that confuses the batch and head counts is caught.
+        q = torch.randn(5, 4, 400, 64, device=device, requires_grad=True)
+        k, v = (
+            torch.randn(5, 2, 272, 64, device=device, requires_grad=True)
+            for _ in range(2)
+        )
+        block_mask = create_block_mask(
+            lambda b, h, q, kv: q >= kv, None, None, 400, 272, device=device
+        )
+
+        def run(num_xccs):
+            compiled = torch.compile(flex_attention, fullgraph=True)
+            options = {"NUM_XCCS": num_xccs}
+
+            def fwd_bwd():
+                kwargs = {"enable_gqa": True, "kernel_options": options}
+                out = compiled(q, k, v, block_mask=block_mask, **kwargs)
+                return torch.autograd.grad(out.sum(), (q, k, v))
+
+            return run_and_get_code(fwd_bwd)
+
+        grads, code = run(3)
+        self.assertEqual(len(code), 2)
+        for c in code:
+            _assert_xcc_remapped(c, 3)
+        ref, code = run(0)
+        FileCheck().check_not("NUM_XCCS : tl.constexpr").run("\n".join(code))
+        self.assertEqual(grads, ref)
+
+    @supported_platform
+    @skip_on_cpu
+    @skip_on_mps  # asserts Triton "NUM_XCCS : tl.constexpr" in generated code
+    def test_xcc_remap_dynamic_batch(self, device):
+        block_mask = create_block_mask(
+            lambda b, h, q, kv: q >= kv, None, None, 448, 448, device=device
+        )
+
+        def make_inputs(batch):
+            inputs = [
+                torch.randn(batch, 4, 448, 64, device=device, requires_grad=True)
+                for _ in range(3)
+            ]
+            for t in inputs:
+                torch._dynamo.mark_dynamic(t, 0)
+            return inputs
+
+        def fwd_bwd(fn, num_xccs, q, k, v):
+            options = {"NUM_XCCS": num_xccs}
+            out = fn(q, k, v, block_mask=block_mask, kernel_options=options)
+            return out, torch.autograd.grad(out.sum(), (q, k, v))
+
+        remapped = torch.compile(flex_attention, fullgraph=True)
+        small, large = make_inputs(2), make_inputs(5)
+        res_small, code = run_and_get_code(fwd_bwd, remapped, 3, *small)
+        self.assertEqual(len(code), 2)
+        for c in code:
+            _assert_xcc_remapped(c, 3)
+        # Batch 5 reuses the batch-2 graphs: the grid-size guard does not force
+        # a recompile on the batch.
+        with torch._dynamo.config.patch(error_on_recompile=True):
+            res_large = fwd_bwd(remapped, 3, *large)
+
+        reference = torch.compile(flex_attention, fullgraph=True)
+        self.assertEqual(res_small, fwd_bwd(reference, 0, *small))
+        self.assertEqual(res_large, fwd_bwd(reference, 0, *large))
+
+    @supported_platform
+    @skip_on_cpu
+    @skip_on_mps  # asserts Triton "NUM_XCCS : tl.constexpr" in generated code
+    def test_xcc_remap_grid_limit_guard(self, device):
+        from torch._inductor.kernel.flex import flex_attention as flex_lowering
+
+        block_mask = create_block_mask(
+            lambda b, h, q, kv: q >= kv, None, None, 448, 448, device=device
+        )
+        options = {"NUM_XCCS": 3, "BLOCK_M": 64, "BLOCK_N": 64, "num_warps": 4}
+
+        def make_inputs(batch):
+            inputs = [torch.randn(batch, 4, 448, 64, device=device) for _ in range(3)]
+            for t in inputs:
+                torch._dynamo.mark_dynamic(t, 0)
+            return inputs
+
+        def run(fn, batch):
+            inputs = make_inputs(batch)
+            return fn(*inputs, block_mask=block_mask, kernel_options=options)
+
+        # cdiv(448, 64) * 4 heads programs of 4 warps per batch element. A limit
+        # between batch 2 and batch 5 remaps batch 2, and the guard on the
+        # flattened grid must then recompile batch 5 rather than reuse it.
+        limit = 3 * 7 * 4 * 4 * get_warp_size(torch.device(device))
+        compiled = torch.compile(flex_attention, fullgraph=True)
+        with mock.patch.object(flex_lowering, "_MAX_GRID_WORK_ITEMS", limit):
+            _, code = run_and_get_code(run, compiled, 2)
+            _assert_xcc_remapped(code[0], 3)
+            with torch._dynamo.config.patch(error_on_recompile=True):
+                with self.assertRaises(torch._dynamo.exc.RecompileError):
+                    run(compiled, 5)
+
+    @supported_platform
+    @skip_on_cpu
+    @skip_on_mps  # asserts Triton "NUM_XCCS : tl.constexpr" in generated code
+    def test_xcc_remap_default(self, device):
+        from torch._inductor.kernel.flex import flex_attention as flex_lowering
+
+        q, k, v = (
+            torch.randn(2, 4, 256, 64, device=device, requires_grad=True)
+            for _ in range(3)
+        )
+
+        def fwd_bwd():
+            out = torch.compile(flex_attention, fullgraph=True)(q, k, v)
+            return torch.autograd.grad(out.sum(), (q, k, v))
+
+        remap_by_default = False
+        xcc_count = None
+        if torch.version.hip is not None and torch.device(device).type == "cuda":
+            props = torch.cuda.get_device_properties(device)
+            remap_by_default = props.gcnArchName.split(":")[0] in ("gfx942", "gfx950")
+            xcc_count = props.xcc_count
+
+        # A stubbed count shows the default is read from the device, not assumed.
+        class ThreeXccs:
+            @staticmethod
+            def create(device):
+                return DeviceProperties.create(device)._replace(xcc_count=3)
+
+        for count, props_cls in ((xcc_count, DeviceProperties), (3, ThreeXccs)):
+            patched = mock.patch.object(flex_lowering, "DeviceProperties", props_cls)
+            with fresh_cache(), patched:
+                _, code = run_and_get_code(fwd_bwd)
+            self.assertEqual(len(code), 2)
+            for c in code:
+                if remap_by_default and count is not None and count > 1:
+                    _assert_xcc_remapped(c, count)
+                else:
+                    FileCheck().check_not("NUM_XCCS : tl.constexpr").run(c)
+
+    @supported_platform
+    @skip_on_cpu
+    @skip_on_mps  # asserts Triton "NUM_XCCS : tl.constexpr" in generated code
+    def test_xcc_remap_fewer_programs_than_xccs(self, device):
+        # 2 forward and 2 + 2 backward programs, fewer than NUM_XCCS=8.
+        q, k, v = (
+            torch.randn(1, 1, 128, 64, device=device, requires_grad=True)
+            for _ in range(3)
+        )
+        blocks = {"fwd_BLOCK_M": 64, "fwd_BLOCK_N": 64, "bwd_BLOCK_M1": 32}
+        blocks |= {"bwd_BLOCK_N1": 64, "bwd_BLOCK_M2": 64, "bwd_BLOCK_N2": 32}
+
+        def run(num_xccs):
+            compiled = torch.compile(flex_attention, fullgraph=True)
+
+            def fwd_bwd():
+                options = {**blocks, "NUM_XCCS": num_xccs}
+                out = compiled(q, k, v, kernel_options=options)
+                return torch.autograd.grad(out.sum(), (q, k, v))
+
+            return run_and_get_code(fwd_bwd)
+
+        grads, code = run(8)
+        self.assertEqual(len(code), 2)
+        for c in code:
+            _assert_xcc_remapped(c, 8)
+        ref, _ = run(0)
+        self.assertEqual(grads, ref)
+        # One XCC needs no remap.
+        _, code = run(1)
+        FileCheck().check_not("NUM_XCCS : tl.constexpr").run("\n".join(code))
 
     @supported_platform
     @skip_on_cpu
@@ -6146,6 +6824,21 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
             )
 
     @supported_platform
+    def test_num_xccs_rejects_invalid(self, device):
+        q, k, v = (torch.randn(1, 1, 4, 8, device=device) for _ in range(3))
+        for name in ("NUM_XCCS", "fwd_NUM_XCCS", "bwd_NUM_XCCS"):
+            _apply_kernel_options(q, k, v, False, {name: 8})
+            for value in (-1, True, 2.0, "8"):
+                with self.assertRaisesRegex(
+                    ValueError, f"^{name} must be a non-negative int"
+                ):
+                    _apply_kernel_options(q, k, v, False, {name: value})
+        # Rejected before lowering, also on paths that don't use NUM_XCCS.
+        compiled = torch.compile(flex_attention)
+        with self.assertRaisesRegex(ValueError, "^bwd_NUM_XCCS must be"):
+            compiled(q, k, v, kernel_options={"bwd_NUM_XCCS": -1})
+
+    @supported_platform
     @skip_on_cpu
     def test_block_mask_non_divisible(self, device):
         seq = torch.arange(1023, device=device) // 128
@@ -6588,6 +7281,83 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
         torch.testing.assert_close(out_eager, out_compiled, atol=3e-3, rtol=2e-3)
 
     @supported_platform
+    @skip_on_cpu
+    @expected_not_implemented_on_mps  # no backward
+    def test_direct_hops_dynamic_kv_heads(self, device):
+        # Direct HOP calls skip the public API's mark_static on the head dims, so
+        # automatic dynamic shapes make Hkv symbolic after the first recompile.
+        # GQA_SHARED_HEADS is a template constexpr and must still be a concrete int.
+        kernel_options = {
+            "BACKEND": "AUTO",
+            "PRESCALE_QK": False,
+            "ROWS_GUARANTEED_SAFE": False,
+            "BLOCKS_ARE_CONTIGUOUS": False,
+            "WRITE_DQ": True,
+            "OUTPUT_LOGSUMEXP": True,
+            "OUTPUT_MAX": False,
+        }
+        kv_len = 256
+        scale = 0.125
+
+        def fwd(q, k, v, block_mask):
+            return flex_attention_hop(
+                q, k, v, _identity, block_mask, scale, kernel_options
+            )[:2]
+
+        def bwd(q, k, v, out, lse, grad_out, block_mask):
+            return torch.ops.higher_order.flex_attention_backward(
+                q,
+                k,
+                v,
+                out,
+                lse,
+                grad_out,
+                None,
+                _identity,
+                None,
+                block_mask,
+                scale,
+                kernel_options,
+                (),
+                (),
+            )[:3]
+
+        # q_len=64 is decode-eligible: decode runs while the GQA ratio is static and
+        # falls back to the main template once Hkv (and so the ratio) is symbolic.
+        q_len = 64
+        block_mask = create_block_mask(
+            _causal_mask, 1, None, q_len, kv_len, device=device
+        ).as_tuple()
+        fwd_counter = CompileCounterWithBackend("inductor")
+        bwd_counter = CompileCounterWithBackend("inductor")
+        fwd_compiled = torch.compile(fwd, backend=fwd_counter, fullgraph=True)
+        bwd_compiled = torch.compile(bwd, backend=bwd_counter, fullgraph=True)
+        for kv_heads in (8, 4, 2):
+            q = torch.randn(2, 8, q_len, 64, device=device)
+            k, v = (
+                torch.randn(2, kv_heads, kv_len, 64, device=device) for _ in range(2)
+            )
+            grad_out = torch.randn_like(q)
+            with torch.no_grad(), temp_float32_matmul_precision("highest"):
+                out, lse = fwd(q, k, v, block_mask)
+                self.assertEqual(
+                    fwd_compiled(q, k, v, block_mask),
+                    (out, lse),
+                    atol=2e-3,
+                    rtol=2e-3,
+                )
+                self.assertEqual(
+                    bwd_compiled(q, k, v, out, lse, grad_out, block_mask),
+                    bwd(q, k, v, out, lse, grad_out, block_mask),
+                    atol=2e-3,
+                    rtol=2e-3,
+                )
+        # Hkv=8 compiles statically; Hkv=4 makes Hkv symbolic and guards on the
+        # ratio 2, so Hkv=2 (ratio 4) must recompile rather than reuse that kernel.
+        self.assertEqual(fwd_counter.frame_count, 3)
+        self.assertEqual(bwd_counter.frame_count, 3)
+
+    @supported_platform
     def test_dynamic_shapes_with_max_autotune(self, device):
         make_tensor = functools.partial(
             torch.ones,
@@ -6854,7 +7624,7 @@ class GraphModule(torch.nn.Module):
 
         mask_fn_0 = self.mask_fn_0
         score_mod_0 = self.score_mod_0
-        flex_attention = torch.ops.higher_order.flex_attention(l_query_, l_key_, l_value_, score_mod_0, (128, 128, l_block_mask_kv_num_blocks, l_block_mask_kv_indices, l_block_mask_full_kv_num_blocks, l_block_mask_full_kv_indices, l_block_mask_q_num_blocks, l_block_mask_q_indices, l_block_mask_full_q_num_blocks, l_block_mask_full_q_indices, None, None, None, None, 128, 128, mask_fn_0), 0.5, {'BACKEND': 'AUTO', 'PRESCALE_QK': False, 'ROWS_GUARANTEED_SAFE': False, 'BLOCKS_ARE_CONTIGUOUS': False, 'WRITE_DQ': True, 'OUTPUT_LOGSUMEXP': True, 'OUTPUT_MAX': False}, (), ());  l_query_ = l_key_ = l_value_ = score_mod_0 = l_block_mask_kv_num_blocks = l_block_mask_kv_indices = l_block_mask_full_kv_num_blocks = l_block_mask_full_kv_indices = l_block_mask_q_num_blocks = l_block_mask_q_indices = l_block_mask_full_q_num_blocks = l_block_mask_full_q_indices = mask_fn_0 = None
+        flex_attention = torch.ops.higher_order.flex_attention(l_query_, l_key_, l_value_, score_mod_0, (128, 128, l_block_mask_kv_num_blocks, l_block_mask_kv_indices, l_block_mask_full_kv_num_blocks, l_block_mask_full_kv_indices, l_block_mask_q_num_blocks, l_block_mask_q_indices, l_block_mask_full_q_num_blocks, l_block_mask_full_q_indices, None, None, None, None, 128, 128, mask_fn_0), 0.5, {'BACKEND': 'AUTO', 'PRESCALE_QK': False, 'ROWS_GUARANTEED_SAFE': False, 'BLOCKS_ARE_CONTIGUOUS': False, 'WRITE_DQ': True, 'OUTPUT_LOGSUMEXP': True, 'OUTPUT_MAX': False}, (), (), out_dtype = None);  l_query_ = l_key_ = l_value_ = score_mod_0 = l_block_mask_kv_num_blocks = l_block_mask_kv_indices = l_block_mask_full_kv_num_blocks = l_block_mask_full_kv_indices = l_block_mask_q_num_blocks = l_block_mask_q_indices = l_block_mask_full_q_num_blocks = l_block_mask_full_q_indices = mask_fn_0 = None
         getitem: "f64[2, 2, 128, 4]" = flex_attention[0];  flex_attention = None
         return (getitem,)
 
@@ -6893,7 +7663,7 @@ class GraphModule(torch.nn.Module):
         fw_graph0 = self.fw_graph0
         joint_graph0 = self.joint_graph0
         mask_graph0 = self.mask_graph0
-        flex_attention_backward = torch.ops.higher_order.flex_attention_backward(primals_2, primals_1, primals_3, getitem_2, getitem_3, tangents_1, None, fw_graph0, joint_graph0, (1, 1, full, full_default, None, None, convert_element_type_1, convert_element_type, None, None, None, None, None, None, 1073741824, 1073741824, mask_graph0), 0.5, {'BACKEND': 'AUTO', 'PRESCALE_QK': False, 'ROWS_GUARANTEED_SAFE': False, 'BLOCKS_ARE_CONTIGUOUS': False, 'WRITE_DQ': True, 'OUTPUT_LOGSUMEXP': True, 'OUTPUT_MAX': False}, (), ());  primals_2 = primals_1 = primals_3 = getitem_2 = getitem_3 = tangents_1 = fw_graph0 = joint_graph0 = full = full_default = convert_element_type_1 = convert_element_type = mask_graph0 = None
+        flex_attention_backward = torch.ops.higher_order.flex_attention_backward(primals_2, primals_1, primals_3, getitem_2, getitem_3, tangents_1, None, fw_graph0, joint_graph0, (1, 1, full, full_default, None, None, convert_element_type_1, convert_element_type, None, None, None, None, None, None, 1073741824, 1073741824, mask_graph0), 0.5, {'BACKEND': 'AUTO', 'PRESCALE_QK': False, 'ROWS_GUARANTEED_SAFE': False, 'BLOCKS_ARE_CONTIGUOUS': False, 'WRITE_DQ': True, 'OUTPUT_LOGSUMEXP': True, 'OUTPUT_MAX': False}, (), (), grad_dtype = None);  primals_2 = primals_1 = primals_3 = getitem_2 = getitem_3 = tangents_1 = fw_graph0 = joint_graph0 = full = full_default = convert_element_type_1 = convert_element_type = mask_graph0 = None
         getitem_5: "f64[2, 2, 128, 4]" = flex_attention_backward[0]
         getitem_6: "f64[2, 2, 128, 4]" = flex_attention_backward[1]
         getitem_7: "f64[2, 2, 128, 4]" = flex_attention_backward[2];  flex_attention_backward = None
@@ -6917,6 +7687,100 @@ class GraphModule(torch.nn.Module):
             return full_default
 """.replace("GPU_TYPE", torch.device(device).type),
         )
+
+    @supported_platform
+    @skip_on_cpu
+    @skip_on_mps
+    def test_forward_refine_hook_receives_lowering_context(self, device):
+        from torch._inductor.choices import InductorChoices
+        from torch._inductor.virtualized import V
+
+        class RecordingChoices(InductorChoices):
+            def __init__(self):
+                self.contexts = []
+
+            def refine_flex_attention_fwd_configs(self, configs, context):
+                self.contexts.append(context)
+                return configs
+
+        def lowering_context(query, key, value, **kwargs):
+            choices = RecordingChoices()
+            torch._dynamo.reset()
+            with (
+                config.patch(force_disable_caches=True),
+                V.set_choices_handler(choices),
+            ):
+                torch.compile(flex_attention, fullgraph=True)(
+                    query, key, value, **kwargs
+                )
+            self.assertEqual(len(choices.contexts), 1)
+            return choices.contexts[0]
+
+        # Distinct sizes so that swapped context fields fail.
+        dense = lowering_context(
+            torch.randn(3, 4, 128, 64, device=device, dtype=torch.float16),
+            torch.randn(3, 2, 256, 64, device=device, dtype=torch.float16),
+            torch.randn(3, 2, 256, 32, device=device, dtype=torch.float16),
+            enable_gqa=True,
+        )
+        self.assertEqual(
+            (
+                dense.batch_size,
+                dense.num_heads,
+                dense.num_kv_heads,
+                dense.seq_len_q,
+                dense.seq_len_kv,
+                dense.qk_head_dim,
+                dense.v_head_dim,
+                dense.qk_head_dim_rounded,
+                dense.v_head_dim_rounded,
+            ),
+            (3, 4, 2, 128, 256, 64, 32, 64, 32),
+        )
+        self.assertTrue(dense.is_noop_block_mask)
+        self.assertTrue(dense.inputs_contiguous)
+        self.assertFalse(dense.score_mod_reads_buffers)
+        self.assertEqual(
+            (dense.dtype, dense.key_dtype, dense.value_dtype), (torch.float16,) * 3
+        )
+
+        query, key, value = (
+            torch.randn(1, 2, 256, 64, device=device, dtype=torch.float16)
+            for _ in range(3)
+        )
+
+        def causal(b, h, q_idx, kv_idx):
+            return q_idx >= kv_idx
+
+        # A block mask with the query's batch also allows broadcasting K/V.
+        block_mask = create_block_mask(causal, 2, 1, 256, 256, device=device)
+        masked = lowering_context(
+            torch.randn(2, 2, 256, 64, device=device, dtype=torch.float16),
+            key,
+            value,
+            block_mask=block_mask,
+        )
+        self.assertFalse(masked.is_noop_block_mask)
+        self.assertEqual((masked.batch_size, masked.kv_batch_size), (2, 1))
+
+        bias = torch.randn(256, device=device, dtype=torch.float16)
+
+        def add_bias(score, b, h, q_idx, kv_idx):
+            return score + bias[kv_idx]
+
+        self.assertTrue(
+            lowering_context(
+                query, key, value, score_mod=add_bias
+            ).score_mod_reads_buffers
+        )
+
+        transposed = (
+            torch.randn(1, 256, 2, 64, device=device, dtype=torch.float16).transpose(
+                1, 2
+            )
+            for _ in range(3)
+        )
+        self.assertFalse(lowering_context(*transposed).inputs_contiguous)
 
     @supported_platform
     @skip_on_cpu
@@ -7138,12 +8002,15 @@ class GraphModule(torch.nn.Module):
 
         choices = RecordingChoices()
         torch._dynamo.reset()
+        # V.set_choices_handler is thread-local; keep the lazily compiled
+        # backward on this thread instead of the reused autograd device thread.
         with (
             config.patch(
                 force_disable_caches=True,
                 inductor_choices_class=lambda: choices,
             ),
             V.set_choices_handler(choices),
+            torch.autograd.set_multithreading_enabled(False),
         ):
             torch.compile(compiled_attention, fullgraph=True)(
                 query, key, value, score_bias
@@ -7618,6 +8485,8 @@ class GraphModule(torch.nn.Module):
             kernel_options,
             score_mod_other_buffers=(),
             mask_mod_other_buffers=(),
+            *,
+            out_dtype=None,
         ):
             inner_q, inner_k, inner_v = query.elem, key.elem, value.elem
             out, lse, max_scores = flex_attention_hop(
@@ -7630,6 +8499,7 @@ class GraphModule(torch.nn.Module):
                 kernel_options,
                 score_mod_other_buffers,
                 mask_mod_other_buffers,
+                out_dtype=out_dtype,
             )
             return (
                 AsStridedErrorTensor(out),
@@ -7782,6 +8652,7 @@ class GraphModule(torch.nn.Module):
         ):
             attention(query, key, value, return_lse=True)
 
+    @skipIfCppFakeTensor("no nested tensor support")
     @supported_platform
     @skip_on_cpu
     @skip_on_xpu
@@ -8629,6 +9500,11 @@ class GraphModule(torch.nn.Module):
 
 
 class TestBlockMask(InductorTestCase):
+    setUpClass = classmethod(
+        preserves_device_selection(InductorTestCase.setUpClass.__func__)
+    )
+
+    @preserves_device_selection
     def setUp(self):
         super().setUp()
 
@@ -10077,13 +10953,6 @@ BlockMask(shape=(1,s1,s2048,s2048),ssparsity=46.88%,s
 
 @large_tensor_test_class("2GB", device=test_device[0])
 class TestPagedAttention(InductorTestCase):
-    def setUp(self):
-        super().setUp()
-        skipCPUIf(
-            LONG_COMPILATION_ON_CPU,
-            "skip UT for CPU due to long compilation time found in CI",
-        )
-
     def _check_equal(
         self,
         golden_out: torch.Tensor,
@@ -10589,15 +11458,29 @@ supports_learnable_bias = unittest.skipUnless(
 )
 
 
+def _skip_rocm_flaky_learnable_bias(test_name):
+    return common_utils.decorateIf(
+        unittest.skip(
+            "Flaky on ROCm: https://github.com/pytorch/pytorch/issues/167271 and https://github.com/pytorch/pytorch/issues/167296"
+        ),
+        lambda p: TEST_WITH_ROCM
+        and (
+            p["params"].batch_size,
+            p["params"].num_heads,
+            p["params"].seq_length,
+            p["params"].head_dim,
+            p["params"].dtype,
+            p["mode"],
+        )
+        in ROCM_FLAKY_LEARNABLE_BIAS_CASES[test_name],
+    )
+
+
 @supports_learnable_bias
 @large_tensor_test_class("2GB", device=test_device[0])
 class TestLearnableBiases(InductorTestCase):
     def setUp(self):
         super().setUp()
-        skipCPUIf(
-            LONG_COMPILATION_ON_CPU,
-            "skip UT for CPU due to long compilation time found in CI",
-        )
         self.dtype = torch.float32
         self.atol = 3e-2
         self.rtol = 3e-2
@@ -10680,6 +11563,7 @@ class TestLearnableBiases(InductorTestCase):
         ):
             self._gold_check(eager, compiled, gold, name)
 
+    @_skip_rocm_flaky_learnable_bias("relative_1d_bias")
     @skip_on_cpu
     @common_utils.parametrize(
         "params", get_params(device_configs["cuda"].dtypes), name_fn=lambda x: f"{x}"
@@ -10998,6 +11882,7 @@ class TestLearnableBiases(InductorTestCase):
             (query, key, value, bias),
         )
 
+    @_skip_rocm_flaky_learnable_bias("symmetric_bias")
     @skip_on_cpu
     @common_utils.parametrize(
         "params", get_params(device_configs["cuda"].dtypes), name_fn=lambda x: f"{x}"
@@ -11071,6 +11956,7 @@ class TestLearnableBiases(InductorTestCase):
             (query, key, value, bias),
         )
 
+    @_skip_rocm_flaky_learnable_bias("head_specific_gate")
     @skip_on_cpu
     @common_utils.parametrize(
         "params", get_params(device_configs["cuda"].dtypes), name_fn=lambda x: f"{x}"
@@ -11787,6 +12673,19 @@ instantiate_device_type_tests(
     allow_xpu=True,
     allow_mps=True,
 )
+
+if LONG_COMPILATION_ON_CPU:
+    for name in (
+        "TestFlexAttentionCPU",
+        "TestPagedAttentionCPU",
+        "TestLearnableBiasesCPU",
+    ):
+        if name in globals() and not getattr(
+            globals()[name], "__unittest_skip__", False
+        ):
+            unittest.skip("skip UT for CPU due to long compilation time found in CI")(
+                globals()[name]
+            )
 
 
 if __name__ == "__main__":

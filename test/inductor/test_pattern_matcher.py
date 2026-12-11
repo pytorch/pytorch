@@ -47,11 +47,10 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.experimental.symbolic_shapes import DimDynamic, ShapeEnv
 from torch.testing import FileCheck
-from torch.testing._internal.common_cuda import SM80OrLater, xfailIfSM89
+from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_BF16, xfailIfSM89
 from torch.testing._internal.common_device_type import skipCUDAIf
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
-    IS_LINUX,
     parametrize,
     subtest,
 )
@@ -173,7 +172,7 @@ class TestPatternMatcher(TestCase):
                 ref[indices], test[indices]
             )  # also checks that dtype is correct
 
-    @skipCUDAIf(not SM80OrLater, "need sm_80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "need sm_80")
     @inductor_config.patch(
         {
             "benchmark_template_fusion": False,
@@ -272,7 +271,7 @@ class TestPatternMatcher(TestCase):
         self.assertEqual(f(inp), f_replaced(inp))
         self.assertEqual(count, 2)
 
-    @skipCUDAIf(not SM80OrLater, "need sm_80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "need sm_80")
     @inductor_config.patch(
         {
             "benchmark_template_fusion": False,
@@ -319,7 +318,7 @@ class TestPatternMatcher(TestCase):
             self._test_fused_int_mm_mul_impl(fn1, args, True)
             self._test_fused_int_mm_mul_impl(fn2, args, True)
 
-    @skipCUDAIf(not SM80OrLater, "need sm_80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "need sm_80")
     @inductor_config.patch(
         {
             "benchmark_template_fusion": False,
@@ -366,7 +365,7 @@ class TestPatternMatcher(TestCase):
                 "triton_tem" if not extern_mm else "extern_kernels.mm"
             ).run(code)
 
-    @skipCUDAIf(not SM80OrLater, "need sm_80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "need sm_80")
     @inductor_config.patch(
         {
             "benchmark_fusion": False,
@@ -402,7 +401,7 @@ class TestPatternMatcher(TestCase):
         for args in args_list:
             self._test_mixed_impl(fn, args, True, False)
 
-    @skipCUDAIf(not SM80OrLater, "need sm_80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "need sm_80")
     @inductor_config.patch(
         {
             "benchmark_fusion": False,
@@ -426,7 +425,7 @@ class TestPatternMatcher(TestCase):
         )
         self._test_mixed_impl(fn, args, True, False, rtol=0.16, atol=1e-4)
 
-    @skipCUDAIf(not SM80OrLater, "need sm_80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "need sm_80")
     @inductor_config.patch(
         {
             "benchmark_fusion": False,
@@ -458,7 +457,7 @@ class TestPatternMatcher(TestCase):
         for args in args_list:
             self._test_mixed_impl(fn, args, True, False)
 
-    @skipCUDAIf(not SM80OrLater, "need sm_80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "need sm_80")
     @inductor_config.patch(
         {
             "benchmark_fusion": False,
@@ -496,7 +495,7 @@ class TestPatternMatcher(TestCase):
         for args in args_list:
             self._test_mixed_impl(fn, args, True, False)
 
-    @skipCUDAIf(not SM80OrLater, "need sm_80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "need sm_80")
     @unittest.skipIf(not IS_BIG_GPU, "templates require big gpu")
     def test_mixed_mm_gating(self):
         def fn(a, b):
@@ -3204,7 +3203,8 @@ class TestPatternMatcher(TestCase):
         test, (code,) = run_and_get_code(my_func_static, *inputs)
         self.assertTrue("static_scaled_int8_quant" not in code)
 
-    def test_nested_replacement_args_do_not_percolate_tags(self):
+    @parametrize("symint_layout", ["none", "flat", "nested"])
+    def test_nested_replacement_args_do_not_percolate_tags(self, symint_layout):
         class DummyMatch:
             def __init__(self, outputs):
                 self.nodes = outputs
@@ -3224,7 +3224,7 @@ class TestPatternMatcher(TestCase):
         graph.output(old)
         gm = torch.fx.GraphModule(torch.nn.Module(), graph)
 
-        def replacement(args):
+        def replacement(args, *shape):
             a, b = args
             return torch.mul(a, b)
 
@@ -3233,11 +3233,16 @@ class TestPatternMatcher(TestCase):
         old.meta["recompute"] = torch.utils.checkpoint.CheckpointPolicy.PREFER_RECOMPUTE
         old.meta["ac_graph_id"] = 1
 
+        args = [(sin, y)]
+        if symint_layout != "none":
+            symint = ShapeEnv().create_unbacked_symint()
+            args.append(symint if symint_layout == "flat" else (symint,))
+
         ReplacementPatternEntry.replace_with_graph(
             DummyMatch([old]),
             gm.graph,
             replacement_gm,
-            args=[(sin, y)],
+            args=args,
         )
 
         self.assertFalse(
@@ -3251,6 +3256,11 @@ class TestPatternMatcher(TestCase):
         graph_str = str(gm.graph)
         self.assertIn("torch.mul", graph_str)
         self.assertIn("operator.getitem", graph_str)
+        gm.graph.lint()
+        for node in gm.graph.nodes:
+            if node.op == "call_function" and node is not sin:
+                self.assertEqual(node.meta["recompute"], old.meta["recompute"])
+                self.assertEqual(node.meta["ac_graph_id"], old.meta["ac_graph_id"])
 
     def test_fwd_only_generate_original_aten_meta(self):
         def f(x):
@@ -4479,5 +4489,5 @@ class TestPatternMatcherLogging(LoggingTestCase):
 
 
 if __name__ == "__main__":
-    if IS_LINUX and HAS_GPU:
+    if HAS_GPU:
         run_tests()

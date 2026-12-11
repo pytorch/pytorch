@@ -16,7 +16,6 @@ import secrets
 import sys
 import tempfile
 from collections.abc import Callable, Iterator
-from enum import Enum
 from itertools import chain, count
 from typing import Any, cast, Literal, Protocol, TYPE_CHECKING
 
@@ -58,6 +57,8 @@ from .. import async_compile, config, debug as inductor_debug, ir
 from ..codecache import get_hash, output_code_log
 from ..ir import IRNode, ReinterpretView
 from ..runtime import triton_heuristics
+from ..runtime.hints import KERNEL_CONFIGS_NAME
+from ..runtime.namedtuple_helpers import namedtuple_type
 from ..stream_constants import DEFAULT_STREAM, DEFAULT_STREAM_IDX, STREAM_NAME_TEMPLATE
 from ..stream_utils import (
     COOR_DEVICE_IDX_VAR,
@@ -77,9 +78,9 @@ from ..utils import (
     IndentedBuffer,
     is_codegen_graph_partition_subgraph,
     is_gpu,
-    is_using_cudagraph_partition,
     LineContext,
     make_codegen_buffer,
+    sanitize_constexpr_for_repr,
     sympy_product,
     sympy_str,
     sympy_subs,
@@ -118,6 +119,10 @@ if TYPE_CHECKING:
 
 
 log = logging.getLogger(__name__)
+
+# The autotune block's dict of whether each kernel it keeps at its first config would
+# have had a config choice to make.
+KEPT_KERNELS_HAD_CHOICES = "kept_kernels_had_choices"
 
 pexpr = PythonPrinter().doprint
 
@@ -311,20 +316,9 @@ def _rewrite_symbol_solution_for_int_codegen(expr: sympy.Expr) -> sympy.Expr:
 
 
 def _sanitize_for_repr(obj: object) -> object:
-    """Convert Enum values to their underlying value for valid Python repr in code generation."""
-    if isinstance(obj, Enum):
-        return _sanitize_for_repr(obj.value)
-    repr_children = get_constexpr_repr_children(obj)
-    if repr_children is not None:
-        children = tuple(_sanitize_for_repr(child) for child in repr_children.values)
-        # Rebuilding arbitrary attrs, pydantic, and container subclasses can
-        # invoke user code, so preserve the original when sanitization is a no-op.
-        if all(
-            child is original for child, original in zip(children, repr_children.values)
-        ):
-            return obj
-        return repr_children.rebuild(children)
-    return obj
+    # Infrastructure NamedTuples such as DeviceProperties must retain their
+    # runtime methods. Only user constexpr constants need structural aliases.
+    return sanitize_constexpr_for_repr(obj, canonicalize_namedtuples=False)
 
 
 ReuseKey = tuple[torch.device, torch.dtype, str, bool, int, tuple[int, int] | None]
@@ -609,6 +603,83 @@ def user_defined_kernel_grid_fn_code(
     return fn_name, output.getvalue()
 
 
+def _triton_jit_decorator_for_helper(symbol) -> str:
+    # Triton helper calls only consume noinline from the callee; launch and
+    # specialization options belong to the root kernel compiled by Inductor.
+    noinline = getattr(symbol, "noinline", False)
+    return "@triton.jit(noinline=True)" if noinline else "@triton.jit"
+
+
+def _collect_namedtuple_types(
+    value: Any, seen: OrderedSet[type] | None = None
+) -> list[type]:
+    """Return NamedTuple types referenced by ``value``, dependencies first.
+
+    Used so generated Triton modules can eval ``triton_meta={...!r}`` when a
+    user passes a NamedTuple as a ``tl.constexpr`` (see #192288).
+    """
+    if seen is None:
+        seen = OrderedSet()
+    result: list[type] = []
+    visited: OrderedSet[int] = OrderedSet()
+
+    def visit(obj: Any) -> None:
+        if id(obj) in visited:
+            return
+        visited.add(id(obj))
+        repr_children = get_constexpr_repr_children(obj)
+        if repr_children is not None:
+            for child in repr_children.values:
+                visit(child)
+        if pytree.is_namedtuple_instance(obj):
+            cls = type(obj)
+            if cls not in seen:
+                seen.add(cls)
+                result.append(cls)
+
+    visit(value)
+    return result
+
+
+def codegen_namedtuple_defs(constants: dict[str, Any]) -> str:
+    """Emit NamedTuple defs so ``repr`` of constexpr constants can eval.
+
+    Always reconstructs via ``namedtuple_helpers.namedtuple_type`` (never
+    ``from user_module import ...``): generated sources are cached and may be
+    reloaded on another machine, and classes defined in
+    ``compile_tasks.<hash>`` are not pickle-safe across compile workers.
+    """
+    types: list[type] = []
+    seen: OrderedSet[type] = OrderedSet()
+    for value in constants.values():
+        types.extend(_collect_namedtuple_types(value, seen))
+
+    if not types:
+        return ""
+
+    buf = IndentedBuffer()
+    lines: list[str] = []
+    emitted: OrderedSet[str] = OrderedSet()
+    for cls in types:
+        name = cls.__name__
+        fields = tuple(cls._fields)
+        alias = namedtuple_type(name, fields).__qualname__
+        if alias in emitted:
+            continue
+        emitted.add(alias)
+        lines.append(f"{alias} = namedtuple_type({name!r}, {fields!r})")
+
+    buf.writeline(
+        "from torch._inductor.runtime.namedtuple_helpers import namedtuple_type"
+    )
+    # Type definitions do not reference each other. Keep source deterministic
+    # even when constexpr values contain sets.
+    for line in sorted(lines):
+        buf.writeline(line)
+    buf.newline()
+    return buf.getvalue()
+
+
 @dataclasses.dataclass(frozen=True)
 class TritonKernelSource:
     """A source fragment and the kernel-global names that refer to its symbols.
@@ -630,7 +701,6 @@ def user_defined_triton_kernel_transitive_closure(
 
     epilogue_fusion: Optional[(fused epilogue node, modified kernel src code)]
     """
-
     # Also include any possible kernel being called indirectly
     from triton import JITFunction  # type: ignore[name-defined, attr-defined]
     from triton.language import constexpr  # type: ignore[name-defined]
@@ -703,7 +773,7 @@ def user_defined_triton_kernel_transitive_closure(
                 if isinstance(symbol, JITFunction):
                     source = IndentedBuffer()
                     source.newline()
-                    source.writeline("@triton.jit")
+                    source.splice(_triton_jit_decorator_for_helper(symbol), strip=True)
                     source.splice(symbol.src, strip=True)
                     add_source_module(symbol, source, symbol_name)
                     symbols_included.add(symbol_name)
@@ -826,6 +896,28 @@ def user_defined_triton_kernel_transitive_closure_source_code(
     return render_user_defined_triton_kernel_transitive_closure(source_modules)
 
 
+def user_defined_triton_kernel_specialization(
+    kernel,
+) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """Return root specialization controls that affect Inductor codegen.
+
+    The generated closure source omits the root decorator, so cache-key callers
+    must record this metadata separately.
+    """
+    do_not_specialize = tuple(p.num for p in kernel.params if p.do_not_specialize)
+    # Older Triton KernelParam instances predate do_not_specialize_on_alignment.
+    do_not_specialize_on_alignment = tuple(
+        p.num
+        for p in kernel.params
+        if getattr(p, "do_not_specialize_on_alignment", False)
+    )
+    # do_not_specialize disables both value and alignment specialization.
+    alignment_exclusions = tuple(
+        OrderedSet(do_not_specialize + do_not_specialize_on_alignment)
+    )
+    return do_not_specialize, alignment_exclusions
+
+
 def _rename_kernel_module_globals(src: str, kernel_name: str, subs_name: str) -> str:
     """Make what a kernel's source binds at its top level unique to the kernel.
 
@@ -834,9 +926,11 @@ def _rename_kernel_module_globals(src: str, kernel_name: str, subs_name: str) ->
     closure) gets a ``_<kernel_name>`` suffix, as does every import after the first
     def, which a user kernel's closure emits (``from triton.language import exp as
     op``). The imports above it are the common kernel header, the same in every
-    kernel. A name is renamed only where it refers to the global, so a parameter or
-    local that shares it keeps its name: autotune configs and launches pass parameters
-    by name.
+    kernel, and a repeat of one of them after the first def keeps its name: a
+    template that defines ``@triton.jit`` helpers above ``def_kernel`` gets the header
+    again where ``def_kernel`` is. A name is renamed only where it refers to the
+    global, so a parameter or local that shares it keeps its name: autotune configs
+    and launches pass parameters by name.
     """
     defs = re.findall(r"^def (\w+)\(", src, re.MULTILINE)
     assigns = re.search(r"^\w+\s*(:[^=\n]*)?=", src, re.MULTILINE)
@@ -848,6 +942,7 @@ def _rename_kernel_module_globals(src: str, kernel_name: str, subs_name: str) ->
     tree = ast.parse(src)
     renames: dict[str, str] = {}
     aliases: list[ast.alias] = []
+    header: OrderedSet[str] = OrderedSet()
     seen_def = False
     for stmt in tree.body:
         if isinstance(stmt, ast.FunctionDef):
@@ -856,12 +951,16 @@ def _rename_kernel_module_globals(src: str, kernel_name: str, subs_name: str) ->
         elif isinstance(stmt, (ast.Assign, ast.AnnAssign)):
             targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
             renames.update((t.id, "") for t in targets if isinstance(t, ast.Name))
-        elif isinstance(stmt, (ast.Import, ast.ImportFrom)) and seen_def:
-            # `import a.b` binds `a`, which cannot be renamed in place; the closure
-            # only emits aliased imports (`from a import b as c`, `import a.b as c`).
-            bound = [a for a in stmt.names if a.asname or "." not in a.name]
-            aliases += bound
-            renames.update((a.asname or a.name, "") for a in bound)
+        elif isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            if not seen_def:
+                header.add(ast.unparse(stmt))
+            elif ast.unparse(stmt) not in header:
+                # `import a.b` binds `a`, which cannot be renamed in place; the
+                # closure only emits aliased imports (`from a import b as c`,
+                # `import a.b as c`).
+                bound = [a for a in stmt.names if a.asname or "." not in a.name]
+                aliases += bound
+                renames.update((a.asname or a.name, "") for a in bound)
     for name in renames:
         renames[name] = kernel_name if name == subs_name else f"{name}_{kernel_name}"
     # ast column offsets are in UTF-8 bytes, so edit the lines as bytes.
@@ -905,6 +1004,95 @@ def _escape_triton_kernel_source_for_wrapper(src: str) -> str:
         # So we need to add backslash here.
         src = src.replace('"""', '\\"\\"\\"')
     return src.replace("'''", "\\'\\'\\'")
+
+
+class _LineIfNamesUsed(DeferredLineBase):
+    """A line emitted only if the module uses one of ``names``: by default the names
+    the import or binding on it binds.
+
+    Which bindings a graph needs is not known when write_header runs, before anything
+    is lowered, and several are only ever emitted by interpolation
+    (``empty_strided_{device.type}``) or via ``repr()`` (``device(...)``, ``inf``), so
+    the question is asked of the finished module rather than at each use site.
+    """
+
+    def __init__(
+        self,
+        line: str,
+        names: tuple[str, ...],
+        wrapper: PythonWrapperCodegen,
+        binds: bool,
+    ) -> None:
+        super().__init__(line)
+        self.names = names
+        self.wrapper = wrapper
+        # Whether ``names`` are the ones the line binds, so only its right-hand side,
+        # not the whole line, is a use.
+        self.binds = binds
+
+    def __call__(self) -> str | None:
+        if self.wrapper.scanning_for_uses:
+            # Absent from the text being scanned, so that a line is not a use of its
+            # own names: `aten = torch.ops.aten` is not a use of aten.
+            return None
+        used = self.wrapper.used_names
+        return self.line if used is None or not used.isdisjoint(self.names) else None
+
+    def _new_line(self, line: str) -> _LineIfNamesUsed:
+        return _LineIfNamesUsed(line, self.names, self.wrapper, self.binds)
+
+
+class _OmittedFromScan(DeferredLineBase):
+    """A block of the module that is not looked at for uses of the preamble's names:
+    a module-level kernel, which brings its own imports, or a subgraph's code, which
+    reported its uses when it was generated."""
+
+    def __init__(self, line: str, wrapper: PythonWrapperCodegen) -> None:
+        super().__init__(line)
+        self.wrapper = wrapper
+
+    def __call__(self) -> str | None:
+        return None if self.wrapper.scanning_for_uses else self.line
+
+    def _new_line(self, line: str) -> _OmittedFromScan:
+        # IndentedBuffer re-indents or slices a line as a whole, which would apply to
+        # only the first line of the block.
+        if line != self.line:
+            raise AssertionError("a block omitted from the scan must stay at indent 0")
+        return _OmittedFromScan(line, self.wrapper)
+
+
+class _KernelConfigs(DeferredLineBase):
+    """``KERNEL_CONFIGS``: the config compile-time autotuning chose for each module-level
+    kernel, which the kernel launches with when the module is run on its own (see
+    cached_autotune).
+
+    It is written ahead of the kernels, which read it when they are defined, but is only
+    known once the autotune block has run, after every kernel, subgraphs' included, has
+    been emitted.
+    """
+
+    def __init__(self, wrapper: PythonWrapperCodegen) -> None:
+        super().__init__("")
+        self.wrapper = wrapper
+
+    def __call__(self) -> str | None:
+        configs = self.wrapper.kernel_configs
+        if self.wrapper.scanning_for_uses or not configs:
+            return None
+        pinned = {name: cfg for name, cfg in configs.items() if cfg is not None}
+        rows = "".join(f"    {name!r}: {cfg!r},\n" for name, cfg in pinned.items())
+        return (
+            "# The config each kernel below launches with when this file is run on its own,\n"
+            "# chosen at compile time: by autotuning, or the first config of a kernel with a\n"
+            "# device assert that autotuning inputs could trip. A kernel missing here\n"
+            "# autotunes on its first launch, as does one whose config does not fit the GPU\n"
+            "# (after a retry with pipelining off).\n"
+            f"{KERNEL_CONFIGS_NAME} = {{\n{rows}}}"
+        )
+
+    def _new_line(self, line: str) -> _KernelConfigs:
+        return _KernelConfigs(self.wrapper)
 
 
 @dataclasses.dataclass
@@ -975,6 +1163,22 @@ class WrapperLine:
 
     def codegen_fx(self, converter: FxConverter) -> FxConversionFunc:
         raise NotImplementedError(f"FX codegen not yet supported for type {type(self)}")
+
+
+@dataclasses.dataclass
+class ProfilerMarkerLine(WrapperLine):
+    marker: str
+
+    def codegen(self, code: IndentedBuffer) -> None:
+        # No `_is_profiler_enabled` guard: that Python flag stays False for
+        # on-demand (Kineto daemon) sessions, while _RecordFunctionFast checks
+        # the native profiler state and does nothing when no profiler is active.
+        code.writeline(
+            f"with torch._C._profiler._RecordFunctionFast({self.marker!r}): pass"
+        )
+
+    def codegen_fx(self, converter: FxConverter) -> FxConversionFunc:
+        return converter._generate_profiler_marker
 
 
 @dataclasses.dataclass
@@ -1056,6 +1260,74 @@ class CommentLine(WrapperLine):
 
 
 @dataclasses.dataclass
+class SizeAssertLine(WrapperLine):
+    wrapper: PythonWrapperCodegen
+    name: str
+    size: list[sympy.Expr]
+    stride: list[sympy.Expr]
+    op_name: str | None = None
+
+    def codegen(self, code: IndentedBuffer) -> None:
+        size_str = self.wrapper.codegen_python_shape_tuple(self.size)
+        stride_str = self.wrapper.codegen_python_shape_tuple(self.stride)
+        if self.op_name is not None:
+            code.writeline(
+                f"assert_size_stride({self.name}, {size_str}, {stride_str}, {self.op_name!r})"
+            )
+        else:
+            code.writeline(f"assert_size_stride({self.name}, {size_str}, {stride_str})")
+
+    @staticmethod
+    def codegen_fx(converter: FxConverter) -> FxConversionFunc:
+        return converter._generate_assert_size_stride
+
+
+@dataclasses.dataclass
+class NanAssertLine(WrapperLine):
+    """
+    Checks for both NaN and Inf values.  This matches the existing behavior of
+    PythonWrapperCodegen.codegen_input_nan_asserts() which checks both despite
+    the config flag being named ``nan_asserts``.
+    """
+
+    wrapper: PythonWrapperCodegen
+    name: str
+    tensor_name: str | None = None
+
+    def codegen(self, code: IndentedBuffer) -> None:
+        if self.tensor_name is None:
+            code.writeline(f"assert not {self.name}.isnan().any().item()")
+            code.writeline(f"assert not {self.name}.isinf().any().item()")
+        else:
+            nan_msg = f"{self.tensor_name} contains NaN"
+            inf_msg = f"{self.tensor_name} contains Inf"
+            code.writeline(f"assert not {self.name}.isnan().any().item(), {nan_msg!r}")
+            code.writeline(f"assert not {self.name}.isinf().any().item(), {inf_msg!r}")
+
+    @staticmethod
+    def codegen_fx(converter: FxConverter) -> FxConversionFunc:
+        return converter._generate_nan_assert
+
+
+@dataclasses.dataclass
+class ScalarAssertLine(WrapperLine):
+    wrapper: PythonWrapperCodegen
+    scalar: sympy.Basic
+    msg: str
+    output_name: str
+
+    def codegen(self, code: IndentedBuffer) -> None:
+        sizevar = self.wrapper.codegen_python_sizevar(self.scalar, simplify=False)
+        code.writeline(f"if not ({sizevar}):")
+        code.writeline(f"    raise RuntimeError({repr(self.msg)})")
+        code.writeline(f"{self.output_name} = None")
+
+    @staticmethod
+    def codegen_fx(converter: FxConverter) -> FxConversionFunc:
+        return converter._generate_scalar_assert
+
+
+@dataclasses.dataclass
 class DynamicScalarLine(WrapperLine):
     wrapper: PythonWrapperCodegen
     node: ir.DynamicScalar
@@ -1101,10 +1373,18 @@ def _coor_device_idx_ref(device_idx: int) -> int | str:
     return _COOR_DEVICE_IDX_VAR if _coor_enabled() else device_idx
 
 
+EXCHANGE_DEVICE = "_exchange_device"
+MAYBE_EXCHANGE_DEVICE = "_maybe_exchange_device"
+
+
 @dataclasses.dataclass
 class EnterDeviceContextManagerLine(WrapperLine):
     device_idx: int
     last_seen_device_guard_index: int | None
+    # Set when the device has exchange functions, which replace device_guard():
+    # the variable holding the previous device, which the matching
+    # ExitDeviceContextManagerLine restores. None means device_guard() is used.
+    prev_device_var: str | None = None
 
     def codegen(self, code: IndentedBuffer) -> None:
         if V.graph.cpp_wrapper:
@@ -1142,7 +1422,11 @@ class EnterDeviceContextManagerLine(WrapperLine):
                 )
             else:
                 idx = self.device_idx
-            code.writeline(f"with {V.graph.device_ops.device_guard(idx)}:")
+            if self.prev_device_var is not None:
+                code.writeline(f"{self.prev_device_var} = {EXCHANGE_DEVICE}({idx})")
+                code.writeline("try:")
+            else:
+                code.writeline(f"with {V.graph.device_ops.device_guard(idx)}:")
             code.do_indent()
             code.writeline(V.graph.device_ops.set_device(idx))
 
@@ -1150,10 +1434,17 @@ class EnterDeviceContextManagerLine(WrapperLine):
         return converter._generate_enter_device_context_manager
 
 
+@dataclasses.dataclass
 class ExitDeviceContextManagerLine(WrapperLine):
+    prev_device_var: str | None = None
+
     def codegen(self, code: IndentedBuffer) -> None:
         if not V.graph.cpp_wrapper:
             code.do_unindent()
+            if self.prev_device_var is not None:
+                code.writeline("finally:")
+                with code.indent():
+                    code.writeline(f"{MAYBE_EXCHANGE_DEVICE}({self.prev_device_var})")
 
     def codegen_fx(self, converter: FxConverter) -> FxConversionFunc:
         return converter._generate_exit_device_context_manager
@@ -1392,6 +1683,99 @@ class KernelCallLine(WrapperLine):
 
 
 @dataclasses.dataclass
+class AnnotatedKernelCallLine(WrapperLine):
+    """Wraps a KernelCallLine with mark_kernels for per-kernel CUDA graph FQN annotation."""
+
+    inner: KernelCallLine
+    module_fqn: str
+
+    def codegen(self, code: IndentedBuffer) -> None:
+        code.writeline(
+            "with _graph_annotations.mark_kernels("
+            f"{{'module_name': {self.module_fqn!r}}}):"
+        )
+        with code.indent():
+            self.inner.codegen(code)
+
+    def codegen_fx(self, converter: FxConverter) -> FxConversionFunc:
+        return self.inner.codegen_fx(converter)
+
+
+@dataclasses.dataclass
+class AnnotatedExternKernelBlock(WrapperLine):
+    """Wraps extern kernel codegen lines with mark_kernels for per-kernel CUDA graph FQN annotation."""
+
+    inner_lines: list[Any]
+    module_fqn: str
+
+    def codegen(self, code: IndentedBuffer) -> None:
+        code.writeline(
+            "with _graph_annotations.mark_kernels("
+            f"{{'module_name': {self.module_fqn!r}}}):"
+        )
+        with code.indent():
+            start = len(code._lines)
+            for line in self.inner_lines:
+                if isinstance(line, WrapperLine):
+                    # pyrefly: ignore [missing-attribute]
+                    line.codegen(code)
+                else:
+                    code.writeline(line)
+            # An empty (or comment-only) with-body is a SyntaxError.
+            if all(
+                isinstance(x, str) and (not x.strip() or x.lstrip().startswith("#"))
+                for x in code._lines[start:]
+            ):
+                code.writeline("pass")
+
+
+@dataclasses.dataclass
+class ConditionalKernelDispatchLine(WrapperLine):
+    """Launches the first kernel whose condition holds, as an `if`/`elif`/`else` chain.
+
+    For example, with choices
+    `[("s0*s1 <= 2147483647", [<launch of k_i32>]), (None, [<launch of k_i64>])]`:
+
+        if s0*s1 <= 2147483647:
+            k_i32.run(...)
+        else:
+            k_i64.run(...)
+
+    Only the last condition is None, so some branch always launches.
+    """
+
+    wrapper: PythonWrapperCodegen
+    # One (condition, lines) per branch, highest priority first. The condition is
+    # Python over the wrapper's size symbols, or None for the final `else`. The lines
+    # are wrapper lines not yet generated (see ConditionalMultiKernel.call_kernel);
+    # codegen generates them indented under their branch.
+    choices: list[tuple[str | None, list[Line]]]
+
+    def __post_init__(self) -> None:
+        conds = [cond for cond, _ in self.choices]
+        if conds[-1] is not None or None in conds[:-1]:
+            raise AssertionError(f"only the last condition may be None: {conds}")
+
+    def codegen(self, code: IndentedBuffer) -> None:
+        for i, (cond, lines) in enumerate(self.choices):
+            if cond is None:
+                code.writeline("else:")
+            else:
+                code.writeline(f"{'if' if i == 0 else 'elif'} {cond}:")
+            with code.indent():
+                for line in lines:
+                    if isinstance(line, WrapperLine):
+                        line.codegen(code)
+                    else:
+                        code.writeline(line)
+
+    def codegen_fx(self, converter: FxConverter) -> FxConversionFunc:
+        raise NotImplementedError(
+            "ConditionalKernelDispatchLine is not supported by the FX wrapper"
+        )
+
+
+@dataclasses.dataclass
 class KernelDefinitionLine(WrapperLine):
     wrapper: PythonWrapperCodegen
     kernel_name: str
@@ -1490,11 +1874,6 @@ class ExitDeviceContextManagerWithStreamInfoLine(ExitDeviceContextManagerLine):
     """
 
     num_streams: int = 1
-
-    def codegen(self, code: IndentedBuffer) -> None:
-        """Generate context exit code."""
-        if not V.graph.cpp_wrapper:
-            code.do_unindent()
 
 
 @dataclasses.dataclass
@@ -2028,14 +2407,19 @@ class UnbackedSymbolDefsLine(WrapperLine):
 class AssertSizeStrideLine(WrapperLine):
     wrapper: PythonWrapperCodegen
     name: str
-    size: str
-    stride: str
+    size: Sequence[Expr]
+    stride: Sequence[Expr]
     op_name: str = "input"
     dtype: torch.dtype | None = None
 
     def codegen(self, code: IndentedBuffer) -> None:
         self.wrapper._codegen_assert_size_stride(
-            code, self.name, self.size, self.stride, self.op_name, self.dtype
+            code,
+            self.name,
+            self.wrapper.codegen_shape_tuple(self.size),
+            self.wrapper.codegen_shape_tuple(self.stride),
+            self.op_name,
+            self.dtype,
         )
 
     @staticmethod
@@ -2046,12 +2430,21 @@ class AssertSizeStrideLine(WrapperLine):
 @dataclasses.dataclass
 class GroupedAssertSizeStrideLine(WrapperLine):
     wrapper: PythonWrapperCodegen
-    asserts: list[tuple[str, str, str]]
+    asserts: list[tuple[str, Sequence[Expr], Sequence[Expr]]]
     op_name: str = "input"
 
     def codegen(self, code: IndentedBuffer) -> None:
         self.wrapper._codegen_assert_size_stride_grouped(
-            code, self.asserts, self.op_name
+            code,
+            [
+                (
+                    name,
+                    self.wrapper.codegen_shape_tuple(size),
+                    self.wrapper.codegen_shape_tuple(stride),
+                )
+                for name, size, stride in self.asserts
+            ],
+            self.op_name,
         )
 
     @staticmethod
@@ -2152,7 +2545,9 @@ class PythonWrapperCodegen(CodeGen):
     def __init__(self):
         super().__init__()
         self._last_default_stream_device: int | None = None
-        self._pending_input_asserts: dict[str, tuple[str, str]] = {}
+        self._pending_input_asserts: dict[
+            str, tuple[Sequence[Expr], Sequence[Expr]]
+        ] = {}
         self._pending_alignment_copies: OrderedSet[str] = OrderedSet()
         # Inputs read on more than one stream get a copy_if_misaligned per
         # consuming stream (each cloning a preserved copy of the original), so
@@ -2183,7 +2578,26 @@ class PythonWrapperCodegen(CodeGen):
         # Cache keys of the kernel modules whose benchmark harness
         # emit_triton_kernel_definition cut from the module-level kernel.
         self.kernel_harness_modules: list[str] = []
+        # The names the finished module uses, which decide each _LineIfNamesUsed; None
+        # until _generate scans the module, and until then every such line is emitted.
+        self.used_names: OrderedSet[str] | None = None
+        self.scanning_for_uses = False
+        # The lines write_if_used wrote. The FX wrapper writes this header too but has
+        # its own _generate, which never scans, so it keeps every line.
+        self.conditional_lines: list[_LineIfNamesUsed] = []
+        # The names each subgraph uses, which the subgraph's own scan adds, since the
+        # root splices its code in unscanned.
+        self.names_used_unscanned: OrderedSet[str] = OrderedSet()
+        # Each module-level kernel that reads its launch config from KERNEL_CONFIGS, and
+        # that config, which generate_and_run_autotune_block fills in.
+        self.kernel_configs: dict[str, dict[str, Any] | None] = {}
+        # kernel_autotune_names across the root and its subgraphs: the kernels whose
+        # config the autotune block chooses.
+        self.kernel_autotune_names_all_graphs: OrderedSet[str] = OrderedSet()
         self.kernel_autotune_names: OrderedSet[str] = OrderedSet()
+        # The device type of each kernel, across the root and its subgraphs, that the
+        # autotune block keeps at its first config because of its device asserts.
+        self.kernels_kept_for_asserts: dict[str, str] = {}
         # Kernel argument name -> cached tensor and its lifetime/storage metadata.
         self.kernel_autotune_example_arg_cache: dict[str, AutotuneExampleArg] = {}
         # Base buffer name -> generated backing tensor and its last consuming kernel.
@@ -2218,6 +2632,9 @@ class PythonWrapperCodegen(CodeGen):
         self.move_begin = "std::move(" if V.graph.cpp_wrapper else ""
         self.move_end = ")" if V.graph.cpp_wrapper else ""
         self.last_seen_device_guard_index: int | None = None
+        # Number of device guards currently open. Guards can nest, so each level
+        # gets its own EnterDeviceContextManagerLine.prev_device_var.
+        self._device_guard_depth = 0
         # [device-as-parameter] CooR harness render mode, resolved once and cached:
         # None = unresolved, False = compile-on-one-rank off, else the current accelerator.
         self._coor_current_accelerator: torch.device | Literal[False] | None = None
@@ -2245,6 +2662,10 @@ class PythonWrapperCodegen(CodeGen):
         if not is_codegen_graph_partition_subgraph(self):
             # See [Note: Removed Graph Partition Arguments]
             self.write_prefix()
+
+        # Queue before kernel codegen; partition prefixes are written afterwards.
+        if config.size_asserts and not V.graph.is_const_graph:
+            self.codegen_input_size_asserts()
 
         self.write_kernel_autotune_defs_header()
 
@@ -2275,6 +2696,15 @@ class PythonWrapperCodegen(CodeGen):
         self.multi_kernel_state = MultiKernelState()
         self.already_codegened_subgraphs: OrderedSet[str] = OrderedSet()
         self.allocated_workspaces: dict[str, Any] = {}
+        # True inside capture_lines(). While set, generate_workspace_allocation and
+        # generate_workspace_deallocation write nothing: the captured lines go into
+        # a branch of a dispatch line (ConditionalKernelDispatchLine), and the caller
+        # allocates and frees the workspaces once around it instead. They cannot live
+        # inside a branch: memory planning only sees top-level lines, and a per-graph
+        # workspace (e.g. cooperative-reduction semaphores) is allocated by the first
+        # kernel that needs it and reused by later ones, so it must not be in a
+        # branch that may not run.
+        self._capturing_lines = False
 
         # intermediate tensor value printing utility
         self.debug_printer = DebugPrinterManager(
@@ -2314,6 +2744,138 @@ class PythonWrapperCodegen(CodeGen):
     def write_constant(self, name: str, hashed: str) -> None:
         self.header.writeline(f"{name} = None  # {hashed}")
 
+    def _preamble_imports(self) -> tuple[str, ...]:
+        return (
+            "from ctypes import c_void_p, c_long, c_int",
+            "import torch",
+            "import math",
+            "import random",
+            "import os",
+            "import tempfile",
+            "from math import inf, nan",
+            "from cmath import nanj",
+            "from torch._inductor.hooks import run_intermediate_hooks",
+            "from torch._inductor.utils import maybe_profile",
+            "from torch._inductor.codegen.memory_planning import _align as align",
+            "from torch import device, empty_strided",
+            "from torch._inductor.select_algorithm import extern_kernels",
+        )
+
+    def _preamble_bindings(self) -> tuple[str, ...]:
+        guards = "torch._C._dynamo.guards"
+        return (
+            "aten = torch.ops.aten",
+            "inductor_ops = torch.ops.inductor",
+            "_quantized = torch.ops._quantized",
+            f"assert_size_stride = {guards}.assert_size_stride",
+            f"assert_size_stride_grouped = {guards}.assert_size_stride_grouped",
+            f"assert_alignment = {guards}.assert_alignment",
+            f"empty_strided_cpu = {guards}._empty_strided_cpu",
+            f"empty_strided_cpu_pinned = {guards}._empty_strided_cpu_pinned",
+            f"empty_strided_cuda = {guards}._empty_strided_cuda",
+            f"empty_strided_xpu = {guards}._empty_strided_xpu",
+            f"empty_strided_mtia = {guards}._empty_strided_mtia",
+            f"empty_strided_mps = {guards}._empty_strided_mps",
+            f"reinterpret_tensor = {guards}._reinterpret_tensor",
+            f"alloc_from_pool = {guards}._alloc_from_pool",
+            "async_compile = AsyncCompile()",
+        )
+
+    def write_if_used(
+        self, buf: IndentedBuffer, line: str, names: tuple[str, ...] | None = None
+    ) -> None:
+        """Write a line that is kept only if the module uses a name in ``names``, by
+        default the names the import or binding on it binds. A kept line uses the names
+        it reads: a binding's right-hand side, or all of a line given ``names``."""
+        binds = names is None
+        if names is None:
+            names = self._names_bound_by(line)
+            if "torch" in names:
+                # The rest of the preamble is written in terms of it.
+                buf.writeline(line)
+                return
+        self.conditional_lines.append(_LineIfNamesUsed(line, names, self, binds))
+        buf.writeline(self.conditional_lines[-1])
+
+    @staticmethod
+    def _names_bound_by(line: str) -> tuple[str, ...]:
+        """The names bound by ``line``: ``x = ...``, ``import a.b[ as c], ...`` or
+        ``from m import a[ as b], ...`` on a single line."""
+        if m := re.fullmatch(r"(\w+) = .+", line):
+            return (m.group(1),)
+        if m := re.fullmatch(r"(import|from [\w.]+ import) ([\w., ]+)", line):
+            names = []
+            for item in m.group(2).split(","):
+                target, _, alias = item.strip().partition(" as ")
+                # `import a.b` binds `a`.
+                name = alias or target.split(".")[0]
+                if re.fullmatch(r"\w+", name):
+                    names.append(name)
+            if len(names) == m.group(2).count(",") + 1:
+                return tuple(names)
+        raise AssertionError(
+            f"cannot tell what {line!r} binds; write it with an explicit `names`"
+        )
+
+    def write_omitted_from_scan(self, buf: IndentedBuffer, code: str) -> None:
+        """Splice ``code`` into ``buf`` as one line, so that leaving it out of the scan
+        costs nothing per line of it."""
+        block = IndentedBuffer()
+        block.splice(code)
+        text = block.getvalue().rstrip("\n")
+        # Written as lines of their own: splice takes a line's leading whitespace,
+        # newlines included, as its indent.
+        code_start = len(text) - len(text.lstrip("\n"))
+        buf.writelines([""] * code_start)
+        if text:
+            buf.writeline(_OmittedFromScan(text[code_start:], self))
+
+    def needs_use_scan(self) -> bool:
+        """Whether _generate scans the finished module for uses of the preamble's names."""
+        return bool(self.conditional_lines)
+
+    def names_used_in(self, module: IndentedBuffer) -> OrderedSet[str]:
+        """The names ``module`` uses, leaving out what write_omitted_from_scan wrote."""
+        self.scanning_for_uses = True
+        try:
+            text = module.getvalue()
+        finally:
+            self.scanning_for_uses = False
+        # Each kernel's provenance comment names its source ops ("Original ATen:
+        # [aten.mul, ...]"), so whole-line comments are not uses. Trailing comments and
+        # strings still count, which can only keep a line.
+        return OrderedSet(
+            word
+            for line in text.splitlines()
+            if not line.lstrip().startswith("#")
+            for word in re.findall(r"\w+", line)
+        )
+
+    def scan_for_used_names(self, module: IndentedBuffer) -> None:
+        """Record which names ``module``, the finished wrapper, uses."""
+        used = self.names_used_in(module) | self.names_used_unscanned
+        if self.kernel_sources:
+            # Run as a script, the module compiles its module-level kernels, which the
+            # scan leaves out, at async_compile.wait.
+            used.add("async_compile")
+        # A kept line uses the names it reads, which another line may bind:
+        # `async_compile = AsyncCompile()`.
+        reads = []
+        for line in self.conditional_lines:
+            text = line.line.partition(" = ")[2] if line.binds else line.line
+            reads.append((line.names, re.findall(r"(?<![.\w])\w+", text)))
+        while (
+            new := OrderedSet(
+                word
+                for names, words in reads
+                if not used.isdisjoint(names)
+                for word in words
+            )
+            - used
+        ):
+            used |= new
+        self.used_names = used
+
     def write_header(self) -> None:
         """Write the header section of the generated Python wrapper code."""
         context = torch._guards.TracingContext.try_get()
@@ -2324,63 +2886,33 @@ class PythonWrapperCodegen(CodeGen):
         if int(config.aot_inductor.debug_intermediate_value_printer) > 0:
             inductor_debug_utils = "from torch._inductor.codegen.debug_utils import _print_debugging_tensor_value_info"
         elif torch._inductor.config.test_configs.track_memory_lifecycle:
-            inductor_debug_utils = "from torch._inductor.runtime.debug_utils import tracked_empty_strided\n"
+            inductor_debug_utils = (
+                "from torch._inductor.runtime.debug_utils import tracked_empty_strided"
+            )
 
-        self.imports.splice(
-            f"""
-                {aot_config_comment}
-                from ctypes import c_void_p, c_long, c_int
-                import torch
-                import math
-                import random
-                import os
-                import tempfile
-                from math import inf, nan
-                from cmath import nanj
-                from torch._inductor.hooks import run_intermediate_hooks
-                from torch._inductor.utils import maybe_profile
-                from torch._inductor.codegen.memory_planning import _align as align
-                from torch import device, empty_strided
-                from {async_compile.__name__} import AsyncCompile
-                from torch._inductor.select_algorithm import extern_kernels
-                {inductor_debug_utils}
-            """,
-            strip=True,
-        )
-        self.header.splice(
-            """
-                aten = torch.ops.aten
-                inductor_ops = torch.ops.inductor
-                _quantized = torch.ops._quantized
-                assert_size_stride = torch._C._dynamo.guards.assert_size_stride
-                assert_size_stride_grouped = torch._C._dynamo.guards.assert_size_stride_grouped
-                assert_alignment = torch._C._dynamo.guards.assert_alignment
-                empty_strided_cpu = torch._C._dynamo.guards._empty_strided_cpu
-                empty_strided_cpu_pinned = torch._C._dynamo.guards._empty_strided_cpu_pinned
-                empty_strided_cuda = torch._C._dynamo.guards._empty_strided_cuda
-                empty_strided_xpu = torch._C._dynamo.guards._empty_strided_xpu
-                empty_strided_mtia = torch._C._dynamo.guards._empty_strided_mtia
-                reinterpret_tensor = torch._C._dynamo.guards._reinterpret_tensor
-                alloc_from_pool = torch.ops.inductor._alloc_from_pool
-                async_compile = AsyncCompile()
-            """,
-            strip=True,
-        )
+        if aot_config_comment:
+            self.imports.writeline(aot_config_comment)
+        for line in self._preamble_imports():
+            self.write_if_used(self.imports, line)
+        async_compile_import = f"from {async_compile.__name__} import AsyncCompile"
+        self.write_if_used(self.imports, async_compile_import)
+        if inductor_debug_utils:
+            self.imports.writeline(inductor_debug_utils)
+        for line in self._preamble_bindings():
+            self.write_if_used(self.header, line)
         try:
             # Only add empty_strided_p2p() if distributed and SymmetricMemory
             # is available
             from torch._C._distributed_c10d import _SymmetricMemory  # noqa: F401
 
-            self.header.splice(
-                """
-                empty_strided_p2p = torch._C._distributed_c10d._SymmetricMemory.empty_strided_p2p
-                """,
-                strip=True,
-            )
+            p2p = "torch._C._distributed_c10d._SymmetricMemory.empty_strided_p2p"
+            self.write_if_used(self.header, f"empty_strided_p2p = {p2p}")
         except (AttributeError, ImportError):
             pass
         if config.annotate_training:
             self.header.writeline("from torch.cuda import nvtx")
+        if config.triton.cudagraph_kernel_annotations:
+            self.header.writeline("from torch.cuda import _graph_annotations")
         if config.triton.proton_profiling:
             self.header.writeline("import triton.profiler as proton")
             self.header.writeline("import triton.profiler.language as pl")
@@ -2462,18 +2994,17 @@ class PythonWrapperCodegen(CodeGen):
 
     @cache_on_self
     def write_triton_header_once(self) -> None:
-        import_str = f"""
-            import triton
-            import triton.language as tl
-            from {triton_heuristics.__name__} import start_graph, end_graph
-            """
+        graph_utils = f"from {triton_heuristics.__name__} import start_graph, end_graph"
+        triton_imports = ("import triton", "import triton.language as tl", graph_utils)
         if config.triton.autotune_at_compile_time:
-            self.kernel_autotune_calls.splice(import_str)
+            self.kernel_autotune_calls.writeline("")
+            self.kernel_autotune_calls.writelines(triton_imports)
             self.kernel_autotune_calls.writeline(
                 V.graph.device_ops.import_get_raw_stream_as("get_raw_stream")
             )
         if not V.graph.cpp_wrapper:
-            self.imports.splice(import_str, strip=True)
+            for line in triton_imports:
+                self.write_if_used(self.imports, line)
             self.imports.writeline(
                 V.graph.device_ops.import_get_raw_stream_as("get_raw_stream")
             )
@@ -2552,28 +3083,57 @@ class PythonWrapperCodegen(CodeGen):
             # comparing strides for 0 size tensor is tricky. Ignore them for now.
             if sympy_product(buf.get_size()) == 0:
                 continue
-            size = self.codegen_shape_tuple(buf.get_size())
-            stride = self.codegen_shape_tuple(buf.get_stride())
-            self._pending_input_asserts[name] = (size, stride)
+            self._codegen_input_size_assert(name, buf)
+
+    def _codegen_input_size_assert(self, name: str, buf: ir.IRNode) -> None:
+        self._pending_input_asserts[name] = (
+            tuple(buf.get_size()),
+            tuple(buf.get_stride()),
+        )
 
     def codegen_input_nan_asserts(self) -> None:
         self.prefix.writeline("# make sure graph inputs are not nan/inf")
         for name, buf in self.get_graph_inputs().items():
             if isinstance(buf, (sympy.Basic, ir.TorchBindObject)):
                 continue
-            line = f"assert not {name}.isnan().any().item()"
-            self.prefix.writeline(line)
-            line = f"assert not {name}.isinf().any().item()"
-            self.prefix.writeline(line)
+            self._codegen_input_nan_assert(name)
+
+    def _codegen_input_nan_assert(self, name: str) -> None:
+        NanAssertLine(self, name).codegen(self.prefix)
+
+    def codegen_nan_assert(self, name: str, tensor_name: str | None = None) -> None:
+        if V.graph.cpp_wrapper:
+            self.writeline(
+                f'AOTI_TORCH_ERROR_CODE_CHECK(aoti_torch_check_inf_and_nan("{tensor_name or name}", {name}));'
+            )
+        else:
+            self.writeline(NanAssertLine(self, name, tensor_name))
+
+    def codegen_scalar_assert(
+        self,
+        scalar: sympy.Basic,
+        msg: str,
+        output_name: str,
+        symbol: sympy.Symbol | None,
+    ) -> None:
+        if V.graph.cpp_wrapper:
+            symbol_str = (
+                f"std::to_string({symbol})"
+                if symbol is not None
+                else f'std::string("{scalar}")'
+            )
+            sizevar = self.codegen_cpp_sizevar(scalar, simplify=False)
+            self.writeline(
+                f'if (!({sizevar})) {{ throw std::runtime_error("Expected {msg} but received " + {symbol_str}); }}'
+            )
+        else:
+            self.writeline(ScalarAssertLine(self, scalar, msg, output_name))
 
     def write_async_compile_wait(self) -> None:
-        self.prefix.splice(
-            """
-
-            async_compile.wait(globals())
-            del async_compile
-            """
-        )
+        # None of these lines is a use of async_compile: a module that compiles nothing
+        # has no need of them.
+        for line in ("", "", "async_compile.wait(globals())", "del async_compile"):
+            self.write_if_used(self.prefix, line, ("async_compile",))
 
     def write_args(self, input_names: list[str]):
         lhs = ", ".join(input_names)
@@ -2583,7 +3143,7 @@ class PythonWrapperCodegen(CodeGen):
         self.prefix.writeline("args.clear()")
 
     def write_launcher_fn_call_get_indent(self) -> int:
-        if config.graph_partition:
+        if V.graph.partition_plan.uses_graph_partition:
             self.prefix.splice(
                 """
                 class Runner:
@@ -2633,17 +3193,15 @@ class PythonWrapperCodegen(CodeGen):
 
             self.codegen_inputs()
 
-            # avoid duplicating asserts for both partition functions and
-            # the call function when using cudagraph partition
+            # Under cudagraph partitioning, leave NaN/alignment checks to partitions
+            # to avoid duplicates; call()-only inputs do not get these checks.
             if not (
-                is_using_cudagraph_partition()
-                and (not is_codegen_graph_partition_subgraph(self))
+                V.graph.partition_plan.cudagraphs_per_partition
+                and not is_codegen_graph_partition_subgraph(self)
             ):
-                self.codegen_input_size_and_nan_asserts()
+                self.codegen_input_alignment_and_nan_asserts()
 
-    def codegen_input_size_and_nan_asserts(self) -> None:
-        if config.size_asserts:
-            self.codegen_input_size_asserts()
+    def codegen_input_alignment_and_nan_asserts(self) -> None:
         if config.alignment_asserts_inputs:
             self.codegen_input_alignment_asserts()
         if config.nan_asserts:
@@ -2666,12 +3224,12 @@ class PythonWrapperCodegen(CodeGen):
                 self.write_assert_alignment(name, GPU_ALIGN_BYTES, "input")
         self.lines.extend(body)
 
-    # Input size/stride assertions are deferred from the top of call() to just
-    # before the first kernel that uses each input. This avoids a block of N
-    # sequential assert calls (~1 us each) on the critical path before the first
-    # GPU kernel launch. Called from the scheduler codegen loop.
+    # Input size/stride assertions are deferred from the start of each wrapper
+    # function to just before the first kernel that uses each input. This avoids
+    # a block of N sequential assert calls (~1 us each) on the critical path
+    # before the first GPU kernel launch. Called from the scheduler codegen loop.
     def codegen_deferred_input_asserts(self, input_names: Iterable[str]) -> None:
-        grouped_asserts: list[tuple[str, str, str]] = []
+        grouped_asserts: list[tuple[str, Sequence[Expr], Sequence[Expr]]] = []
         for name in input_names:
             if name in self._pending_input_asserts:
                 size, stride = self._pending_input_asserts.pop(name)
@@ -2685,13 +3243,15 @@ class PythonWrapperCodegen(CodeGen):
     def write_assert_size_stride(
         self,
         name: str,
-        size: str,
-        stride: str,
+        size: Sequence[Expr],
+        stride: Sequence[Expr],
         op_name: str,
         dtype: torch.dtype | None = None,
     ) -> None:
         """Queue an assert_size_stride for emission during replay."""
-        self.writeline(AssertSizeStrideLine(self, name, size, stride, op_name, dtype))
+        self.writeline(
+            AssertSizeStrideLine(self, name, tuple(size), tuple(stride), op_name, dtype)
+        )
 
     def _codegen_assert_size_stride(
         self,
@@ -2738,7 +3298,9 @@ class PythonWrapperCodegen(CodeGen):
         )
 
     def write_assert_size_stride_grouped(
-        self, asserts: list[tuple[str, str, str]], op_name: str
+        self,
+        asserts: list[tuple[str, Sequence[Expr], Sequence[Expr]]],
+        op_name: str,
     ) -> None:
         """Queue a grouped assert_size_stride for emission during replay."""
         self.writeline(GroupedAssertSizeStrideLine(self, asserts, op_name))
@@ -2838,21 +3400,22 @@ class PythonWrapperCodegen(CodeGen):
         self.write_get_raw_stream_header()
         name = get_raw_stream_name(device_idx)
         if config.triton.autotune_at_compile_time:
-            # compile-on-one-rank: resolve at runtime so the autotune block matches the
-            # rank-agnostic call() body (see codegen_device_guard_enter).
-            autotune_idx = (
-                V.graph.device_ops.current_device_idx_expr()
-                if _coor_enabled()
-                else device_idx
-            )
-            self.kernel_autotune_calls.writeline(
-                f"{name} = get_raw_stream({autotune_idx})"
-            )
+            self._write_autotune_get_raw_stream(name, device_idx)
             if V.graph.cpp_wrapper:
                 # For cpp wrapper, no need to continue codegen for the main body
                 return name
         self.writeline(f"{name} = get_raw_stream({_coor_device_idx_ref(device_idx)})")
         return name
+
+    def _write_autotune_get_raw_stream(self, name: str, device_idx: int) -> None:
+        # compile-on-one-rank: resolve at runtime so the autotune block matches the
+        # rank-agnostic call() body (see codegen_device_guard_enter).
+        autotune_idx = (
+            V.graph.device_ops.current_device_idx_expr()
+            if _coor_enabled()
+            else device_idx
+        )
+        self.kernel_autotune_calls.writeline(f"{name} = get_raw_stream({autotune_idx})")
 
     def get_codegened_graph(self):
         return self.codegened_graph_stack[-1]
@@ -2904,6 +3467,14 @@ class PythonWrapperCodegen(CodeGen):
         num_streams: int = 1,
         stream_idx_to_user_obj_idx: dict[int, int] | None = None,
     ) -> None:
+        exchange_fns = V.graph.device_ops.device_exchange_functions()
+        if exchange_fns is not None and not V.graph.cpp_wrapper:
+            # Bind the functions to module globals once, so call() does not look
+            # up torch._C attributes on every run.
+            for name, fn in zip((EXCHANGE_DEVICE, MAYBE_EXCHANGE_DEVICE), exchange_fns):
+                self.add_import_once(f"{name} = {fn}")
+        prev_device_var = self._device_guard_prev_var()
+        self._device_guard_depth += 1
         if num_streams > 1:
             if stream_idx_to_user_obj_idx is None:
                 raise AssertionError("expected stream_idx_to_user_obj_idx to be set")
@@ -2919,15 +3490,18 @@ class PythonWrapperCodegen(CodeGen):
                 EnterDeviceContextManagerWithStreamInfoLine(
                     device_idx,
                     self.last_seen_device_guard_index,
-                    num_streams,
-                    stream_idx_to_user_obj_idx,
+                    prev_device_var=prev_device_var,
+                    num_streams=num_streams,
+                    stream_idx_to_user_obj_idx=stream_idx_to_user_obj_idx,
                     setup_stream_cache=setup_stream_cache,
                 ),
             )
         else:
             self.writeline(
                 EnterDeviceContextManagerLine(
-                    device_idx, self.last_seen_device_guard_index
+                    device_idx,
+                    self.last_seen_device_guard_index,
+                    prev_device_var=prev_device_var,
                 )
             )
         if config.triton.autotune_at_compile_time:
@@ -2947,19 +3521,35 @@ class PythonWrapperCodegen(CodeGen):
             if is_codegen_graph_partition_subgraph(self):
                 # Need get_raw_stream for subgraph
                 self.write_get_raw_stream_header()
-            self.kernel_autotune_calls.writeline(
-                f"{get_raw_stream_name(device_idx)} = get_raw_stream({autotune_idx})"
+            self._write_autotune_get_raw_stream(
+                get_raw_stream_name(device_idx), device_idx
             )
         self.last_seen_device_guard_index = device_idx
         self._num_streams: int = num_streams
 
+    def _device_guard_prev_var(self) -> str | None:
+        """Return the name of the variable that holds the previous device for
+        the innermost open device guard, or None if guards use device_guard()."""
+        if (
+            V.graph.cpp_wrapper
+            or V.graph.device_ops.device_exchange_functions() is None
+        ):
+            return None
+        return f"_prev_device_{self._device_guard_depth}"
+
     def codegen_device_guard_exit(self) -> None:
+        self._device_guard_depth -= 1
+        prev_device_var = self._device_guard_prev_var()
         if hasattr(self, "_num_streams") and self._num_streams > 1:
             self.writeline(
-                ExitDeviceContextManagerWithStreamInfoLine(self._num_streams)
+                ExitDeviceContextManagerWithStreamInfoLine(
+                    prev_device_var=prev_device_var, num_streams=self._num_streams
+                )
             )
         else:
-            self.writeline(ExitDeviceContextManagerLine())
+            self.writeline(
+                ExitDeviceContextManagerLine(prev_device_var=prev_device_var)
+            )
         if config.triton.autotune_at_compile_time:
             self.kernel_autotune_calls.do_unindent()
 
@@ -3047,7 +3637,7 @@ class PythonWrapperCodegen(CodeGen):
         return
 
     def generate_after_suffix(self, result: IndentedBuffer) -> None:
-        if config.graph_partition:
+        if V.graph.partition_plan.uses_graph_partition:
             all_partition_name_list = ", ".join(self.all_partition_names) + (
                 "," if len(self.all_partition_names) == 1 else ""
             )
@@ -3087,6 +3677,7 @@ class PythonWrapperCodegen(CodeGen):
         self.writeline(ExternKernelAllocLine(self, node))
         if isinstance(node.layout, ir.Layout):
             node.codegen_size_asserts(self)
+        self.codegen_free_unused_outputs(node)
 
     def _generate_extern_kernel_alloc_helper(self, extern_kernel, args):
         # If it's a NoneLayout then the extern_kernel should essentially be
@@ -3190,7 +3781,9 @@ class PythonWrapperCodegen(CodeGen):
         call = f"{fn}({args})"
         return call
 
-    def _generate_tma_descriptor_call_stable(self, desc, apply_size_hints=False):
+    def _generate_tma_descriptor_call_stable(
+        self, desc, apply_size_hints=False, tensor_ref: str | None = None
+    ):
         block_shape = desc.block_shape
         if apply_size_hints:
             block_shape = V.graph.sizevars.optimization_hints(block_shape)
@@ -3202,7 +3795,8 @@ class PythonWrapperCodegen(CodeGen):
             self.kernel_autotune_calls.writeline(import_line)
         prefix = f"{desc.descriptor_module}.{desc.descriptor_class}"
         fn = f"{prefix}.from_tensor"
-        tensor_ref = self._tma_descriptor_tensor_ref(desc, apply_size_hints)
+        if tensor_ref is None:
+            tensor_ref = self._tma_descriptor_tensor_ref(desc, apply_size_hints)
         args = f"{tensor_ref}, {block_shape}"
         call = f"{fn}({args})"
         return call
@@ -3312,10 +3906,31 @@ class PythonWrapperCodegen(CodeGen):
             return self._generate(is_inference)
 
     def get_wrapper_call_indent(self) -> int:
-        if config.graph_partition:
+        if V.graph.partition_plan.uses_graph_partition:
             return 2
         else:
             return 1
+
+    @contextlib.contextmanager
+    def capture_lines(
+        self,
+    ) -> Iterator[list[Line]]:
+        """Collect the lines written inside the block instead of emitting them.
+
+        Workspace allocations and frees inside the block write nothing (see
+        _capturing_lines), and any other memory-planning line raises.
+        """
+        captured: list[Line] = []
+        outer_lines, self.lines = self.lines, captured
+        outer_capturing, self._capturing_lines = self._capturing_lines, True
+        try:
+            yield captured
+        finally:
+            self.lines = outer_lines
+            self._capturing_lines = outer_capturing
+        for line in captured:
+            if isinstance(line, (MemoryPlanningLine, FreeLine)):
+                raise AssertionError(f"cannot capture a memory-planning line: {line}")
 
     @contextlib.contextmanager
     def set_writeline(
@@ -3347,8 +3962,9 @@ class PythonWrapperCodegen(CodeGen):
         kernel_defs = self.multi_kernel_state.kernel_defs
         if config.triton.autotune_at_compile_time:
             self.kernel_autotune_defs.splice(kernel_defs)
-        else:
-            self.header.splice(kernel_defs)
+            if V.graph.cpp_wrapper:
+                return
+        self.header.splice(kernel_defs)
 
     def _generate(self, is_inference):
         if config.profile_bandwidth:
@@ -3435,6 +4051,8 @@ class PythonWrapperCodegen(CodeGen):
         self.generate_end(result)
 
         self.add_benchmark_harness(result)
+        if self.needs_use_scan():
+            self.scan_for_used_names(result)
 
         return (
             result.getvaluewithlinemap(),
@@ -3446,13 +4064,17 @@ class PythonWrapperCodegen(CodeGen):
         Compose self.kernel_autotune_defs and self.kernel_autotune_calls into a single block of
         code and execute it to trigger Triton kernel compilation and auto-tuning
         """
+        from ..runtime.triton_heuristics import CachingAutotuner, config_to_dict
+
         self.kernel_autotune_defs.splice(
             """
             async_compile.wait(globals())
             del async_compile
         """
         )
-        scope = {}  # type: ignore[var-annotated]
+        if self.kernels_kept_for_asserts:
+            self.kernel_autotune_defs.writeline(f"{KEPT_KERNELS_HAD_CHOICES} = {{}}")
+        scope: dict[str, Any] = {}
         if config.triton.autotune_at_compile_time and V.graph.autotuning_inputs:
             scope = {
                 self.get_autotuning_input_name(idx): v  # type: ignore[attr-defined]
@@ -3489,6 +4111,46 @@ class PythonWrapperCodegen(CodeGen):
                 exec(tuning_code, scope)
             except Exception as e:
                 raise RuntimeError(f"Failed to run autotuning code block: {e}") from e
+        untuned = [
+            name
+            for name, had_choices in scope.get(KEPT_KERNELS_HAD_CHOICES, {}).items()
+            if had_choices
+        ]
+        if untuned:
+            message = (
+                "Did not autotune %d Triton kernel(s) at compile time, because they have "
+                "device-side asserts that the generated autotuning inputs could trip. "
+                "They use their first config and may run slower."
+            )
+            # The C++ wrapper builds CPU Triton kernels only in this block, so turning
+            # it off is not an option for them.
+            if not V.graph.cpp_wrapper or all(
+                self.kernels_kept_for_asserts[name] != "cpu" for name in untuned
+            ):
+                message += (
+                    " To tune them on real inputs, set "
+                    "torch._inductor.config.triton.autotune_at_compile_time=False "
+                    "(AOTInductor then tunes them on the example inputs, torch.compile "
+                    "on the first call)."
+                )
+            log.warning(message, len(untuned))
+        # Only the kernels whose config the block chose: async_compile precompiles
+        # every kernel, so one launcher alone does not show that a config was chosen.
+        for name in self.kernel_configs.keys() & self.kernel_autotune_names_all_graphs:
+            kernel = scope.get(name)
+            if isinstance(kernel, CachingAutotuner) and len(kernel.launchers) == 1:
+                launched = kernel.launchers[0].config
+                row = config_to_dict(launched)
+                # A third-party backend's options, which config_from_dict restores.
+                if extra_options := getattr(launched, "extra_options", None):
+                    row["extra_options"] = extra_options
+                # A row the module could not read back, such as one holding an enum, is
+                # left out, so that its kernel tunes on first launch. So is a config with
+                # fields a row does not carry.
+                carried = launched.num_ctas == 1 and launched.pre_hook is None
+                with contextlib.suppress(ValueError, SyntaxError, TypeError):
+                    if carried and ast.literal_eval(repr(row)) == row:
+                        self.kernel_configs[name] = row
 
     def memory_plan(self):
         from .memory_planning import MemoryPlanner
@@ -3627,7 +4289,7 @@ class PythonWrapperCodegen(CodeGen):
         ):
             return
         else:
-            if torch._inductor.config.graph_partition:
+            if V.graph.partition_plan.uses_graph_partition:
                 pass
             else:
                 raise AssertionError(f"Unknown value type: {type(value)}")
@@ -4147,7 +4809,7 @@ class PythonWrapperCodegen(CodeGen):
                     )
                     add_expr_input(
                         name,
-                        f"torch.cuda.default_generators[{gen_idx}].graphsafe_get_state()",
+                        f"torch.{value.device.type}.default_generators[{gen_idx}].graphsafe_get_state()",
                     )
                 elif isinstance(value, ir.OpaqueObjectState):
                     output.writeline(f"{name} = None")
@@ -4287,7 +4949,10 @@ class PythonWrapperCodegen(CodeGen):
         body = self._format_kernel_definition(
             kernel_name, kernel_body, metadata=metadata, standalone=standalone
         )
-        self.header.splice(body)
+        if not standalone:
+            self.header.splice(body)
+            return
+        self.write_omitted_from_scan(self.header, body)
 
     def emit_triton_kernel_definition(
         self,
@@ -4296,20 +4961,31 @@ class PythonWrapperCodegen(CodeGen):
         src_code: str,
         device_type: str,
         metadata: str | None = None,
+        pin_config: bool = False,
+        optional: bool = False,
     ) -> None:
         """Bind ``kernel_name`` to a launchable Triton kernel at module scope.
 
-        The default form hands the kernel to AsyncCompile as a source string, which is
-        what lets compilation fan out to the worker pool. When
-        ``defines_triton_kernels_as_code()`` the kernel is defined as code instead.
+        The python wrapper defines the kernel as code. Wrappers that consume a kernel's
+        ``async_compile.triton(...)`` source themselves get that string form instead.
+        With ``pin_config``, set for an inductor-generated kernel, the module run on its
+        own launches the kernel with the config compile-time autotuning chose
+        (KERNEL_CONFIGS). An ``optional`` kernel keeps the string form, so AsyncCompile
+        returns its compile failure for MultiKernelCall to drop instead of raising it.
         """
-        if not self.defines_triton_kernels_as_code():
+        if optional or not self.defines_triton_kernels_as_code():
             self.define_kernel(
                 kernel_name,
-                self.async_compile_triton_body(subs_name, src_code, device_type),
+                self.async_compile_triton_body(
+                    subs_name, src_code, device_type, optional=optional
+                ),
                 metadata,
             )
             return
+        if "\\" in src_code:
+            # The string form compiles what its ''' literal decodes to, and codegen
+            # escapes for that (inline asm doubles its backslashes), so decode it here.
+            src_code = ast.literal_eval(f"'''{src_code}'''")
         # When inductor loads this module, the def binds the kernel AsyncCompile built
         # from this source rather than compiling itself in process, so the worker pool
         # can start on it now, as it does for a string kernel. It gets the source the
@@ -4337,14 +5013,15 @@ class PythonWrapperCodegen(CodeGen):
             self.kernel_harness_modules.append(kernel_key)
         if "if __name__ == '__main__':" in src_code:
             raise AssertionError(f"kernel {kernel_name} kept its benchmark harness")
-        # The string form passes filename=__file__ from its own module, which is named by
-        # the hash of this source, and the autotune cache keys on that basename. Here
-        # __file__ is the wrapper, which every kernel shares, so name the module the
-        # string form would have used, in the wrapper's directory.
+        # The string form passes filename=__file__ from its own module, which
+        # AsyncCompile writes to cache_dir()/<hash[1:3]>/<hash>.py for this source's
+        # hash, and the autotune cache keeps the kernel's .best_config beside it. Here
+        # __file__ is the wrapper, which a loader may put anywhere, so name that file.
         if "filename=__file__" in src_code:
-            path = f"os.path.join(os.path.dirname(__file__), {kernel_file!r})"
+            path = f"os.path.join(cache_dir(), {kernel_file[1:3]!r}, {kernel_file!r})"
             src_code = src_code.replace("filename=__file__", f"filename={path}")
-            src_code = f"import os\n{src_code}"
+            runtime_utils = "torch._inductor.runtime.runtime_utils"
+            src_code = f"import os\nfrom {runtime_utils} import cache_dir\n{src_code}"
         # src_code is already a complete module: the triton imports, the
         # @triton_heuristics.* decorator that builds the CachingAutotuner, and the
         # @triton.jit def. Spliced at module level it binds kernel_name to the same
@@ -4356,6 +5033,16 @@ class PythonWrapperCodegen(CodeGen):
         # defs and constants. In one shared namespace the later binding would win for
         # all of them, so _rename_kernel_module_globals makes each kernel-unique.
         src_code = _rename_kernel_module_globals(src_code, kernel_name, subs_name)
+        if pin_config and config.triton.autotune_at_compile_time:
+            # The autotune block below chooses this kernel's config, and the module
+            # launches it with that one rather than tuning again on first launch:
+            # cached_autotune looks the kernel up in its module's KERNEL_CONFIGS.
+            if not self.kernel_configs:
+                # Here rather than in write_header, which a subclass may replace. The
+                # root's header comes before every kernel, subgraphs' included.
+                root = self.get_root_graph()
+                root.header.writeline(_KernelConfigs(root))
+            self.kernel_configs[kernel_name] = None
         self.define_kernel(
             kernel_name,
             src_code,
@@ -4369,21 +5056,34 @@ class PythonWrapperCodegen(CodeGen):
         )
 
     def defines_triton_kernels_as_code(self) -> bool:
-        # Off until module-level kernels compile as fast as string ones; tests patch it.
-        return False
+        return True
 
     @staticmethod
     def async_compile_triton_body(
-        subs_name: str, src_code: str, device_type: str
+        subs_name: str,
+        src_code: str,
+        device_type: str,
+        optional: bool = False,
     ) -> str:
         compile_wrapper = IndentedBuffer()
         compile_wrapper.writeline(f"async_compile.triton({subs_name!r}, '''")
         compile_wrapper.splice(src_code, strip=True)
-        compile_wrapper.writeline(f"''', device_str='{device_type}')")
+        optional_arg = ", optional=True" if optional else ""
+        compile_wrapper.writeline(f"''', device_str='{device_type}'{optional_arg})")
         return compile_wrapper.getvalue()
 
+    @cache_on_self
+    def get_root_graph(self) -> PythonWrapperCodegen:
+        root: PythonWrapperCodegen | SubgraphPythonWrapperCodegen = self
+        while isinstance(root, SubgraphPythonWrapperCodegen):
+            root = root.parent_wrapper
+
+        if not isinstance(root, PythonWrapperCodegen):
+            raise AssertionError(f"expected PythonWrapperCodegen, got {type(root)}")
+        return root
+
     def define_subgraph_launcher_fn(self, name: str, subgraph_code):
-        self.subgraph_definitions.splice(subgraph_code.value)
+        self.write_omitted_from_scan(self.subgraph_definitions, subgraph_code.value)
 
     @classmethod
     def _get_triton_info_kernel_cls(cls):
@@ -4437,7 +5137,6 @@ class PythonWrapperCodegen(CodeGen):
         signature: list[KernelArgType] = []
         constants: dict[str, Any] = {}
         arg_indices: list[int] = []
-        equal_to_1_args: list[str] = []
 
         def add_to_signature(idx, arg):
             signature.append(arg)
@@ -4453,6 +5152,9 @@ class PythonWrapperCodegen(CodeGen):
                 if arg.name in kwargs:
                     # the arg may not appear in kwargs if it is an autotuned arg.
                     # in this case, it will be added in triton_heuristics after autotuning.
+                    # Keep NamedTuple constexprs as-is; codegen_namedtuple_defs emits
+                    # their type into the generated module so triton_meta={...!r} evals
+                    # (see #192288). Do not substitute a non-tuple stand-in.
                     constants[arg.name] = kwargs[arg.name]
 
             else:
@@ -4482,6 +5184,11 @@ class PythonWrapperCodegen(CodeGen):
 
         arg_names = [p.name for p in kernel.params]
         constexprs = [p.num for p in kernel.params if p.is_constexpr]
+        # Root decorator text is omitted from generated source, but the original
+        # JITFunction parameters still carry Triton's specialization controls.
+        do_not_specialize, alignment_exclusions = (
+            user_defined_triton_kernel_specialization(kernel)
+        )
         for idx, key in enumerate(arg_names):
             if idx in constexprs:
                 add_arg(idx, ConstexprArg(name=key), is_constexpr=True)
@@ -4533,11 +5240,13 @@ class PythonWrapperCodegen(CodeGen):
                         ),
                     )
                 else:
-                    equals_1 = isinstance(
-                        arg, (int, sympy.Integer)
-                    ) and V.graph.sizevars.statically_known_equals(
-                        arg,
-                        1,  # type: ignore[arg-type]
+                    equals_1 = (
+                        isinstance(arg, (int, sympy.Integer))
+                        and idx not in do_not_specialize
+                        and V.graph.sizevars.statically_known_equals(
+                            arg,
+                            1,  # type: ignore[arg-type]
+                        )
                     )
                     add_arg(idx, SizeArg(key, arg), equals_1=equals_1)
 
@@ -4547,6 +5256,7 @@ class PythonWrapperCodegen(CodeGen):
             indices=arg_indices,
             argdefs=[ArgName(x) for x in kernel.arg_names],
             use_fp64_for_python_float=False,
+            equal_to_1_exclusions=do_not_specialize,
         )
         device = V.graph.get_current_device_or_throw()
         device_props = triton_meta_device_props(device)
@@ -4560,15 +5270,14 @@ class PythonWrapperCodegen(CodeGen):
             # causes CUDA errors in test_aot_inductor.test_triton_kernel_with_none_input.
             # https://github.com/pytorch/pytorch/issues/120478#issuecomment-1962822307
             # https://github.com/triton-lang/triton/blob/231efe9ed2d200be0f69a07c298e4342b08efe3d/python/triton/runtime/jit.py#L384
-            "constants": {
-                **constants,
-                **dict.fromkeys(equal_to_1_args, 1),
-            },
+            "constants": constants,
             "configs": [
                 config_of(
                     signature,
                     indices=arg_indices,
                     pointer_range_override=(),
+                    divisible_by_16_exclusions=alignment_exclusions,
+                    equal_to_1_exclusions=do_not_specialize,
                 )
             ],
         }
@@ -4657,6 +5366,11 @@ class PythonWrapperCodegen(CodeGen):
                 arg_names[i] for i in constexprs
             ]
 
+        # Prepare constants before both cache-key construction and type discovery.
+        sanitized_constants = sanitize_constexpr_for_repr(triton_meta["constants"])
+        triton_meta["constants"] = cast(dict[str, Any], sanitized_constants)
+        triton_meta = cast("TritonMeta", _sanitize_for_repr(triton_meta))
+
         # Distinguish between different functions using function id
         cache_key: Any = [id(kernel.fn)]
         if len(configs) > 0:
@@ -4694,11 +5408,12 @@ class PythonWrapperCodegen(CodeGen):
         triton_info_kernel_cls = self._get_triton_info_kernel_cls()
         inductor_meta.update(triton_info_kernel_cls.inductor_meta_common())
 
-        as_code = self.defines_triton_kernels_as_code()
         compile_wrapper = IndentedBuffer()
-        if not as_code:
-            compile_wrapper.writeline(f"async_compile.triton({subs_name!r}, '''")
         compile_wrapper.splice(triton_info_kernel_cls.gen_common_triton_imports())
+        # NamedTuple tl.constexpr values stringify with stable aliases; emit the
+        # type so triton_meta={triton_meta!r} can eval in this module (#192288).
+        if namedtuple_defs := codegen_namedtuple_defs(triton_meta.get("constants", {})):
+            compile_wrapper.splice(namedtuple_defs)
         for type_spec in get_importable_constexpr_types(
             triton_meta.get("constants", {}).values()
         ):
@@ -4709,14 +5424,12 @@ class PythonWrapperCodegen(CodeGen):
         if config.triton.proton_profiling:
             compile_wrapper.writeline('pl.enable_semantic("triton")')
 
-        # Sanitize triton_meta to convert Enum values for valid Python repr
-        sanitized_triton_meta = _sanitize_for_repr(triton_meta)
         compile_wrapper.splice(
             f"""
             @triton_heuristics.user_autotune(
                 configs={[*map(config_to_dict, configs)]!r},
                 inductor_meta={inductor_meta!r},
-                triton_meta={sanitized_triton_meta!r},
+                triton_meta={triton_meta!r},
                 filename=__file__,
                 custom_kernel=True,
             )
@@ -4734,15 +5447,21 @@ class PythonWrapperCodegen(CodeGen):
         _, lineno = inspect.getsourcelines(kernel.fn)
         srcfile = inspect.getsourcefile(kernel.fn)
         metadata = f"# Original path: {srcfile}:{lineno}"
-        if as_code:
-            compile_wrapper.splice(kernel_src)
+        compile_wrapper.splice(kernel_src)
+        # The string form compiles what its ''' literal decodes to, and
+        # emit_triton_kernel_definition decodes a module-level kernel the same way, so
+        # both take the whole source escaped: the meta reprs as well as the kernel.
+        src_code = _escape_triton_kernel_source_for_wrapper(compile_wrapper.getvalue())
+        if self.defines_triton_kernels_as_code():
             self.emit_triton_kernel_definition(
-                name, subs_name, compile_wrapper.getvalue(), device_type, metadata
+                name, subs_name, src_code, device_type, metadata
             )
         else:
-            compile_wrapper.splice(_escape_triton_kernel_source_for_wrapper(kernel_src))
-            compile_wrapper.writeline(f"''', device_str='{device_type}')")
-            self.define_kernel(name, compile_wrapper.getvalue(), metadata)
+            string_form = IndentedBuffer()
+            string_form.writeline(f"async_compile.triton({subs_name!r}, '''")
+            string_form.splice(src_code)
+            string_form.writeline(f"''', device_str='{device_type}')")
+            self.define_kernel(name, string_form.getvalue(), metadata)
         # Add to the cache for the next use
         self.user_defined_kernel_cache[cache_key] = (name, triton_meta, inductor_meta)
         return name, triton_meta, inductor_meta, extra_launcher_call_args
@@ -4781,6 +5500,8 @@ class PythonWrapperCodegen(CodeGen):
         self.writeline(f"{arg.inner} = {pexpr(arg.inner_expr)}")
 
     def generate_workspace_allocation(self, ws: WorkspaceArg):
+        if self._capturing_lines:
+            return
         name = ws.get_name()
         line = AllocateLine(self, ws)
         if ws.zero_mode == WorkspaceZeroMode.UNINITIALIZED:
@@ -4828,6 +5549,8 @@ class PythonWrapperCodegen(CodeGen):
                 )
 
     def generate_workspace_deallocation(self, ws: WorkspaceArg):
+        if self._capturing_lines:
+            return
         if ws.zero_mode != WorkspaceZeroMode.ZERO_PER_GRAPH:
             self.writeline(FreeIfNotReusedLine(self, ws))
 
@@ -5244,28 +5967,36 @@ class PythonWrapperCodegen(CodeGen):
 
         device = device or V.graph.get_current_device_or_throw()
         current_stream_idx = V.graph.scheduler.current_stream_idx
-        self.writeline(
-            KernelCallLine(
-                self,
-                kernel_name=kernel_name,
-                call_args=call_args,
-                # pyrefly: ignore [bad-argument-type]
-                raw_keys=raw_keys,
-                # pyrefly: ignore [bad-argument-type]
-                raw_args=raw_args,
-                # pyrefly: ignore [bad-argument-type]
-                arg_types=arg_types,
-                triton=triton,
-                # pyrefly: ignore [bad-argument-type]
-                triton_meta=triton_meta,
-                inductor_meta=inductor_meta,
-                device=device,
-                graph_name=V.graph.name,
-                # pyrefly: ignore [bad-argument-type]
-                original_fxnode_name=original_fxnode_name,
-                current_stream_idx=current_stream_idx,
-            )
+        kernel_line = KernelCallLine(
+            self,
+            kernel_name=kernel_name,
+            call_args=call_args,
+            # pyrefly: ignore [bad-argument-type]
+            raw_keys=raw_keys,
+            # pyrefly: ignore [bad-argument-type]
+            raw_args=raw_args,
+            # pyrefly: ignore [bad-argument-type]
+            arg_types=arg_types,
+            triton=triton,
+            # pyrefly: ignore [bad-argument-type]
+            triton_meta=triton_meta,
+            inductor_meta=inductor_meta,
+            device=device,
+            graph_name=V.graph.name,
+            # pyrefly: ignore [bad-argument-type]
+            original_fxnode_name=original_fxnode_name,
+            current_stream_idx=current_stream_idx,
         )
+        module_fqn = V.graph._current_kernel_module_fqn
+        if (
+            module_fqn
+            and config.triton.cudagraph_kernel_annotations
+            and not V.graph.cpp_wrapper
+            and not V.graph.fx_wrapper
+        ):
+            self.writeline(AnnotatedKernelCallLine(kernel_line, module_fqn))
+        else:
+            self.writeline(kernel_line)
 
     def _generate_kernel_call_helper(
         self,
@@ -5302,6 +6033,8 @@ class PythonWrapperCodegen(CodeGen):
             # LRU-cached stream0 variable which captured the default stream.
             self.write_get_raw_stream_header()
             stream_name = "raw_stream"
+            if config.triton.autotune_at_compile_time:
+                self._write_autotune_get_raw_stream(stream_name, device.index)
             self.writeline(
                 f"{stream_name} = get_raw_stream({_coor_device_idx_ref(device.index)})"
             )
@@ -5318,10 +6051,38 @@ class PythonWrapperCodegen(CodeGen):
 
         self.write_triton_header_once()
 
-        if (
+        autotune_in_block = (
             config.triton.autotune_at_compile_time
             and kernel_name not in self.kernel_autotune_names
+        )
+        if (
+            autotune_in_block
+            and inductor_meta
+            and inductor_meta.get("asserts_need_real_inputs")
         ):
+            # The block runs kernels on generated tensors, which need not hold
+            # what the asserts check (an index computed from zeros can be out of
+            # range), and a failed device assert leaves the device unusable. So
+            # the kernel keeps its first config: the C++ wrapper needs its binary
+            # now, and a Python module launches it from KERNEL_CONFIGS, because a
+            # precompiled module must not tune when it runs. A multi-kernel has no
+            # row and picks its sub-kernel at its first launch, which is why
+            # precompile turns multi-kernels off.
+            log.info(
+                "Skipping compile-time autotuning for kernel %s, which has device asserts.",
+                kernel_name,
+            )
+            # A kernel the root and a subgraph both call is kept once, so that the
+            # second call does not overwrite whether it had choices.
+            if kernel_name not in self.kernels_kept_for_asserts and (
+                V.graph.cpp_wrapper or not kernel_name.startswith("multi_kernel_")
+            ):
+                self.kernel_autotune_calls.writeline(
+                    f"{KEPT_KERNELS_HAD_CHOICES}[{kernel_name!r}] = "
+                    f"{kernel_name}.use_first_config(stream={stream_name})"
+                )
+                self.kernels_kept_for_asserts[kernel_name] = device.type
+        elif autotune_in_block:
             # Create example args for autotune in a separate epilogue
             if not (arg_types is not None and len(call_args) == len(arg_types)):
                 raise AssertionError("call_args and arg_types do not match")
@@ -5418,6 +6179,21 @@ class PythonWrapperCodegen(CodeGen):
                     triton_input = self.get_autotuning_input_name(  # type: ignore[attr-defined]
                         autotune_args[raw_key]
                     )
+
+                # The captured sample input of a TMA argument is the descriptor's
+                # underlying tensor, not the descriptor the kernel expects.
+                if triton_input and isinstance(raw_arg, ir.TMADescriptor):
+                    if isinstance(raw_arg, ir.TMADescriptorStable):
+                        desc_call = self._generate_tma_descriptor_call_stable(
+                            raw_arg, apply_size_hints=True, tensor_ref=triton_input
+                        )
+                        self.kernel_autotune_calls.writeline(f"{arg} = {desc_call}")
+                        triton_input = arg
+                    else:
+                        # Experimental descriptors take explicit dims, which are
+                        # size hints here and may not match the sample tensor, so
+                        # fall back to a synthetic tensor and descriptor.
+                        triton_input = None
 
                 if triton_input:
                     arg_str = triton_input
@@ -5532,7 +6308,9 @@ class PythonWrapperCodegen(CodeGen):
                         "<del_call>",
                     )
                 )
+        if autotune_in_block:
             self.kernel_autotune_names.add(kernel_name)
+            self.kernel_autotune_names_all_graphs.add(kernel_name)
             if V.graph.cpp_wrapper:
                 # For cpp wrapper, no need to continue codegen for the main body
                 return
@@ -5630,42 +6408,27 @@ class PythonWrapperCodegen(CodeGen):
             allocation_shape
         )
         codegen_stride_tuple = self.codegen_python_shape_tuple(stride)
+        sizes = f"{codegen_allocation_shape_tuple}, {codegen_stride_tuple}"
+        # The fast paths allocate plain TensorImpls, which reinterpret_tensor can view
+        fast = False
         if torch._inductor.config.test_configs.track_memory_lifecycle:
-            out = (
-                f"{name} = tracked_empty_strided("
-                f"{codegen_allocation_shape_tuple}, "
-                f"{codegen_stride_tuple}, "
-                f"dtype={dtype}, "
-                f"device='{device.type}', "
-                f"name='{name}')"
-            )
+            alloc = f"tracked_empty_strided({sizes}, dtype={dtype}, device='{device.type}', name='{name}')"
         elif device.type == "cpu" and is_pinned:
-            out = (
-                f"{name} = empty_strided_cpu_pinned("
-                f"{codegen_allocation_shape_tuple}, "
-                f"{codegen_stride_tuple}, "
-                f"{dtype})"
-            )
-        elif device.type in ("cpu", "cuda", "xpu", "mtia"):
+            alloc, fast = f"empty_strided_cpu_pinned({sizes}, {dtype})", True
+        elif device.type in ("cpu", "cuda", "xpu", "mtia", "mps"):
             # optimized path for faster allocations, saving ~2us versus the stuff below
-            out = (
-                f"{name} = empty_strided_{device.type}("
-                f"{codegen_allocation_shape_tuple}, "
-                f"{codegen_stride_tuple}, "
-                f"{dtype})"
-            )
+            alloc, fast = f"empty_strided_{device.type}({sizes}, {dtype})", True
         # all other devices:
         else:
-            out = (
-                f"{name} = empty_strided("
-                f"{codegen_allocation_shape_tuple}, "
-                f"{codegen_stride_tuple}, "
-                f"device='{device.type}', dtype={dtype})"
-            )
-        if codegen_shape_tuple != codegen_allocation_shape_tuple:
-            # need an extra as_strided call
-            out = out + f".as_strided({codegen_shape_tuple}, {codegen_stride_tuple})"
-        return out
+            alloc = f"empty_strided({sizes}, device='{device.type}', dtype={dtype})"
+        if codegen_shape_tuple == codegen_allocation_shape_tuple:
+            return f"{name} = {alloc}"
+        view = f"{codegen_shape_tuple}, {codegen_stride_tuple}"
+        if fast:
+            # A fresh tensor has offset 0, so this matches as_strided at far lower cost
+            return f"{name} = reinterpret_tensor({alloc}, {view})"
+        # as_strided preserves backend-specific TensorImpl subclasses
+        return f"{name} = {alloc}.as_strided({view})"
 
     def make_comment(self, line):
         self.writeline(CommentLine(line))
@@ -5679,6 +6442,10 @@ class PythonWrapperCodegen(CodeGen):
     def make_free_by_names(self, names_to_del: list[str]):
         return f"del {', '.join(name for name in names_to_del)}"
 
+    def codegen_free_unused_outputs(self, node: ir.ExternKernelAlloc) -> None:
+        # The Python wrapper drops unused outputs when it deletes the result tuple.
+        pass
+
     def codegen_exact_buffer_reuse(self, old_name: str, new_name: str, del_line: str):
         return f"{self.declare_maybe_reference}{new_name} = {old_name}{del_line}{self.ending}  {self.comment} reuse"
 
@@ -5688,9 +6455,15 @@ class PythonWrapperCodegen(CodeGen):
         debug_handle: int | None = None,
     ):
         if debug_handle is not None:
-            self.writeline(
+            self.make_comment(
                 f"{self.comment} [Provenance debug handles] {kernel_name}:{debug_handle}"
             )
+            if config.trace.provenance_profiler_markers and not V.graph.cpp_wrapper:
+                self.writeline(
+                    ProfilerMarkerLine(
+                        f"inductor_provenance:{kernel_name}:{debug_handle}"
+                    )
+                )
 
     def make_buffer_reuse(self, old: BufferLike, new: BufferLike, delete_old: bool):
         if old.get_dtype() != new.get_dtype():
@@ -6086,12 +6859,7 @@ class PythonWrapperCodegen(CodeGen):
                 if inductor_config_patches
                 else contextlib.nullcontext()
             )
-            # do not graph partition inside subgraph bodies
-            with (
-                ctx,
-                config.patch("graph_partition", False),
-                V.set_graph_handler(subgraph.graph),
-            ):
+            with ctx, V.set_graph_handler(subgraph.graph):
                 # Call the codegen of subgraph recursively
                 subgraph_code, _ = subgraph.graph.codegen()
             subgraph_name = subgraph.graph.name
@@ -6431,6 +7199,15 @@ class SubgraphPythonWrapperCodegen(PythonWrapperCodegen):
         # This subgraph's kernels are spliced into the root module.
         self.kernel_sources = root.kernel_sources
         self.kernel_harness_modules = root.kernel_harness_modules
+        self.multi_kernel_state = MultiKernelState(parent_wrapper.multi_kernel_state)
+        # Its code goes into the root unscanned, so it reports its own uses. The set is
+        # the root's, as kernel_sources is, so that a nested subgraph reports straight to
+        # the root rather than through each parent; a name reported for code the root
+        # does not splice in can only keep a preamble line, never drop one.
+        self.names_used_unscanned = root.names_used_unscanned
+        self.kernel_configs = root.kernel_configs
+        self.kernel_autotune_names_all_graphs = root.kernel_autotune_names_all_graphs
+        self.kernels_kept_for_asserts = root.kernels_kept_for_asserts
 
     def set_launcher_fn_name(self) -> None:
         # This sets up the name of the function containing the launcher code of
@@ -6443,6 +7220,20 @@ class SubgraphPythonWrapperCodegen(PythonWrapperCodegen):
 
     def add_benchmark_harness(self, output):
         pass
+
+    def needs_use_scan(self) -> bool:
+        # The root needs this subgraph's uses even if it writes no conditional line.
+        return True
+
+    def scan_for_used_names(self, module: IndentedBuffer) -> None:
+        """Add the names ``module``, this subgraph's code, uses to the set shared with
+        the root, which splices that code in unscanned. Unlike the root's scan, it sets
+        no ``used_names``: it keeps or drops no line of its own."""
+        if self.conditional_lines:
+            # Only the root keeps or drops them; this scan never would.
+            name = self.subgraph_name
+            raise AssertionError(f"subgraph {name} wrote a line kept only if used")
+        self.names_used_unscanned |= self.names_used_in(module)
 
     def benchmark_compiled_module(self, output):
         pass
@@ -6549,16 +7340,6 @@ class SubgraphPythonWrapperCodegen(PythonWrapperCodegen):
         #         V.graph.device_ops.import_get_raw_stream_as("get_raw_stream")
         #     )
         self.parent_wrapper.write_get_raw_stream_header_once()
-
-    @cache_on_self
-    def get_root_graph(self) -> PythonWrapperCodegen:
-        root: PythonWrapperCodegen | SubgraphPythonWrapperCodegen = self
-        while isinstance(root, SubgraphPythonWrapperCodegen):
-            root = root.parent_wrapper
-
-        if not isinstance(root, PythonWrapperCodegen):
-            raise AssertionError(f"expected PythonWrapperCodegen, got {type(root)}")
-        return root
 
     def generate_and_run_autotune_block(self):
         # Only execute auto-tuning block in the main graph
