@@ -37,6 +37,7 @@ if TYPE_CHECKING:
         _collections as _collections,
         _string as _string,
         builtins as builtins,
+        copy as copy,
         functools as functools,
         heapq as heapq,
         io as io,

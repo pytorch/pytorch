@@ -1444,6 +1444,16 @@
       ]
     }
   ],
+  "GB0381": [
+    {
+      "Gb_type": "OrderedDict keys changed during stored hash capture",
+      "Context": "OrderedDict input snapshot",
+      "Explanation": "Dynamo cannot match the captured keys to their stored hashes.",
+      "Hints": [
+        "Keep the input OrderedDict stable during tracing."
+      ]
+    }
+  ],
   "GB9193": [
     {
       "Gb_type": "Call to a time function",
@@ -2503,6 +2513,16 @@
       ]
     }
   ],
+  "GB2697": [
+    {
+      "Gb_type": "Unsupported OrderedDict lookup layout",
+      "Context": "OrderedDict input snapshot",
+      "Explanation": "Dynamo cannot replay the input OrderedDict's key comparisons using its reconstructed lookup table.",
+      "Hints": [
+        "Construct the OrderedDict inside the compiled function."
+      ]
+    }
+  ],
   "GB9374": [
     {
       "Gb_type": "Reordered OrderedDict input with callback-sensitive keys",
@@ -3364,6 +3384,16 @@
       "Explanation": "Dynamo expects exactly 2 args to builtin cast().",
       "Hints": [
         "Ensure your call to cast() has exactly 2 arguments."
+      ]
+    }
+  ],
+  "GB2319": [
+    {
+      "Gb_type": "OrderedDict input with a custom tensor key",
+      "Context": "OrderedDict input snapshot",
+      "Explanation": "Dynamo cannot replay the stored hash of this tensor subclass.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
       ]
     }
   ],
@@ -5578,6 +5608,15 @@
     {
       "Gb_type": "Copying an OrderedDict with instance attributes",
       "Context": "OrderedDict.__reduce_ex__",
+      "Explanation": "The OrderedDict has instance attributes, or a pending write could affect them. Dynamo cannot preserve those attributes during reduction.",
+      "Hints": [
+        "Reduce or copy the OrderedDict outside the compiled region.",
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    },
+    {
+      "Gb_type": "Copying an OrderedDict with instance attributes",
+      "Context": "OrderedDict.__reduce_ex__",
       "Explanation": "The OrderedDict has instance attributes, or a pending dictionary write could have modified them. Dynamo cannot preserve this state when tracing the copy.",
       "Hints": [
         "Copy the OrderedDict outside the compiled region."
@@ -7645,12 +7684,54 @@
       ]
     }
   ],
+  "GB3039": [
+    {
+      "Gb_type": "OrderedDict subclass allocation",
+      "Context": "{obj.python_type_name()}.{name}",
+      "Explanation": "Dynamo cannot trace allocating operations on OrderedDict subclasses.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
+  "GB1160": [
+    {
+      "Gb_type": "Unsupported dictionary view owner",
+      "Context": "dict_vt.python_type_name()",
+      "Explanation": "Dynamo cannot access this dictionary view's owner storage.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
   "GB2104": [
     {
       "Gb_type": "Default factory with unguardable call slot",
       "Context": "factory type: {cls}",
       "Explanation": "Dynamo cannot guard this factory's mutable call slot.",
       "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
+  "GB4143": [
+    {
+      "Gb_type": "Reverse dictionary iteration after key deletion",
+      "Context": "reverse iterator over input dictionary storage",
+      "Explanation": "Dynamo cannot preserve this iterator's position after a key deletion.",
+      "Hints": [
+        "Perform the dictionary mutation outside the compiled region."
+      ]
+    }
+  ],
+  "GB9366": [
+    {
+      "Gb_type": "Unsupported OrderedDict instance state",
+      "Context": "operation",
+      "Explanation": "Dynamo cannot preserve the instance namespace for {operation} ({detail}).",
+      "Hints": [
+        "Run this OrderedDict operation outside the compiled region.",
+        "For builtin view or reverse iteration behavior, call `OrderedDict.{operation}(mapping)`.",
         "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
       ]
     }

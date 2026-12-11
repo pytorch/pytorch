@@ -14,10 +14,12 @@ handling of iterator operations during code transformation and optimization.
 """
 
 import collections
+import gc
 import inspect
 import itertools
 import operator
 import sys
+from collections.abc import Iterator
 from typing import Any, TYPE_CHECKING
 
 from .. import config, graph_break_hints, polyfills, variables
@@ -28,6 +30,8 @@ from ..bytecode_transformation import (
 )
 from ..exc import (
     handle_observed_exception,
+    ObservedException,
+    ObservedRuntimeError,
     ObservedUserStopIteration,
     raise_observed_exception,
     raise_type_error,
@@ -38,7 +42,7 @@ from ..exc import (
 from ..utils import raise_args_mismatch, tracked_repr, unpack_iterable
 from .base import Method, ValueMutationNew, VariableTracker
 from .constant import ConstantVariable
-from .hashable import HashableTracker
+from .hashable import HashableTracker, ordered_key_iteration
 from .object_protocol import generic_getiter, pyiter_next
 
 
@@ -940,44 +944,51 @@ class DictViewIterator(IteratorVariable):
     }
 
     view_type: str = "keys"
+    linked_order = False
 
     def __init__(
         self,
-        items: dict[HashableTracker, VariableTracker],
+        iterator: Iterator[Any],
+        *,
+        view_type: str,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
-        if self.view_type == "keys":
-            self._iter = iter(items)
-        elif self.view_type == "values":
-            self._iter = iter(items.values())  # type: ignore[bad-assignment]
-        else:
-            if self.view_type != "items":
-                raise AssertionError(
-                    f"Expected view_type 'items', got {self.view_type!r}"
-                )
-            self._iter = iter(items.items())  # type: ignore[bad-assignment]
+        self.view_type = view_type
+        self._iter = iterator
 
     @classmethod
     def create(
-        cls, items: dict[HashableTracker, VariableTracker]
+        cls, items: dict[HashableTracker, VariableTracker], *, ordered: bool = False
     ) -> "DictViewIterator":
-        return cls(items)
+        iterator_cls = OrderedDictIterator if ordered else cls
+        if not iterator_cls.linked_order and isinstance(items, dict):
+            view = getattr(dict, cls.view_type)(items)
+        else:
+            view = items if cls.view_type == "keys" else getattr(items, cls.view_type)()
+        return iterator_cls(iter(view), view_type=cls.view_type)
 
     def tp_iternext_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         # dictiter_iternextitem: https://github.com/python/cpython/blob/v3.13.3/Objects/dictobject.c#L5538-L5578
         # dictiter_iternextkey: https://github.com/python/cpython/blob/v3.13.3/Objects/dictobject.c#L5125-L5144
         # dictiter_iternextvalue: https://github.com/python/cpython/blob/v3.13.3/Objects/dictobject.c#L5248-L5267
         try:
-            item = next(self._iter)
+            if self.linked_order:
+                with ordered_key_iteration("trace"):
+                    item = next(self._iter)
+            else:
+                item = next(self._iter)
 
             if self.view_type == "keys":
                 return item.vt
-            elif self.view_type == "values":
-                return item  # type: ignore[bad-return]
-            else:  # items
-                k, v = item  # type: ignore[not-iterable]
+            elif self.view_type == "items":
+                k, v = item
                 return VariableTracker.build(tx, (k.vt, v))
+            return item
+        except TorchDynamoException:
+            raise
+        except KeyError as e:
+            raise_observed_exception(KeyError, tx, args=[e.args[0].vt])
         except (RuntimeError, StopIteration) as e:
             raise_observed_exception(
                 type(e),
@@ -1011,6 +1022,171 @@ class DictViewIterator(IteratorVariable):
             return type(iter({}.items()))
 
 
+class DictReverseIterator(DictViewIterator):
+    _cpython_type = (
+        type(reversed({}.keys())),
+        type(reversed({}.values())),
+        type(reversed({}.items())),
+    )
+
+    @classmethod
+    def from_view(
+        cls, tx: "InstructionTranslatorBase", view: "variables.BaseDictViewVariable"
+    ) -> "DictReverseIterator":
+        return cls(view, modified=tx.output.side_effects.is_modified(view.dv_dict))
+
+    def __init__(
+        self, view: "variables.BaseDictViewVariable", *, modified: bool
+    ) -> None:
+        owner = view.dv_dict
+        if view.kv is None:
+            raise AssertionError("expected a dictionary view")
+        self.linked_order = view.is_ordered
+        super().__init__(
+            reversed(view.view_items),
+            view_type=view.kv,
+            mutation_type=ValueMutationNew(),
+        )
+        self.view = view
+        self.advance_count = 0
+        self.advanced_after_write = False
+        self.initial_deletions = owner.key_deletions
+        self.linked_size = len(owner.items) if self.linked_order else None
+        self.exhausted = False
+        self.invalidated = False
+        if not self.linked_order:
+            self.creation_keys = tuple(
+                id(key.vt) for key in dict.keys(owner.storage_items)
+            )
+            self.can_rebuild_from_source = (
+                not owner.source
+                or not modified
+                or self.creation_keys == tuple(map(id, owner.original_items))
+            )
+
+    def _check_storage_cursor(self, prior_deletions: int = 0) -> None:
+        owner = self.view.dv_dict
+        if (
+            owner.source
+            and owner.key_deletions != prior_deletions
+            and not (self.exhausted or self.invalidated)
+        ):
+            # A compact tracker dict has no record of holes in the input's entry array.
+            # Replaying pending writes before resuming the iterator can also erase them.
+            unimplemented(
+                gb_type="Reverse dictionary iteration after key deletion",
+                context="reverse iterator over input dictionary storage",
+                explanation="Dynamo cannot preserve this iterator's position after a key deletion.",
+                hints=["Perform the dictionary mutation outside the compiled region."],
+                cache_eager=True,
+            )
+
+    def tp_iternext_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+        if not self.linked_order and self.view.dv_dict.item_count() == len(
+            self.creation_keys
+        ):
+            self._check_storage_cursor(self.initial_deletions)
+        try:
+            item = super().tp_iternext_impl(tx)
+        except ObservedException as exc:
+            if self.linked_order:
+                self.exhausted = True
+                owner = self.view.dv_dict
+                retained = tx.output.cleared_ordered_dict_iterators
+                # The node lookup clears only the cursor. The value lookup also
+                # releases the owner, as does advancing a cleared cursor.
+                refs = gc.get_referents(self._iter)
+                if any(ref is owner.items for ref in refs) and not any(
+                    isinstance(ref, HashableTracker) for ref in refs
+                ):
+                    retained[owner].add(self)
+                elif owner in retained:
+                    retained[owner].discard(self)
+            elif isinstance(exc, ObservedUserStopIteration):
+                self.exhausted = True
+            elif isinstance(exc, ObservedRuntimeError):
+                self.invalidated = True
+            raise
+        self.advance_count += 1
+        self.advanced_after_write |= tx.output.side_effects.is_modified(
+            self.view.dv_dict
+        )
+        return item
+
+    def python_type(self) -> type:
+        return type(self._iter)
+
+    def reconstruct(self, codegen: "PyCodegen") -> None:
+        owner = self.view.dv_dict
+        advance_count = self.advance_count
+        if self in codegen.tx.output.cleared_ordered_dict_iterators.get(owner, ()):
+            if type(owner) is not variables.OrderedDictVariable or owner.source:
+                raise NotImplementedError
+            codegen(owner)
+            codegen.pop_top()
+            codegen(self)
+            return
+        if self.linked_order:
+            from .dicts import _is_atomic_dict_value
+
+            # Replaying next() on an OrderedDict can call user hash or equality again.
+            if not (self.exhausted or self.invalidated):
+                if owner.source and codegen.tx.output.side_effects.is_modified(owner):
+                    raise NotImplementedError
+                # Returning the last key clears the cursor but retains its owner until next().
+                if advance_count == self.linked_size:
+                    advance_count = len(owner.items)
+                if advance_count and not all(
+                    _is_atomic_dict_value(k.vt) for k in dict.keys(owner.items)
+                ):
+                    raise NotImplementedError
+                try:
+                    # A move followed by its inverse still invalidates a pending iterator.
+                    with ordered_key_iteration("identity"):
+                        self._iter.__reduce__()
+                except RuntimeError:
+                    raise NotImplementedError from None
+        else:
+            self._check_storage_cursor()
+            if not self.exhausted and (
+                self.invalidated
+                or not self.can_rebuild_from_source
+                or (
+                    (not owner.source or self.advanced_after_write)
+                    and self.creation_keys
+                    != tuple(id(k.vt) for k in dict.keys(owner.storage_items))
+                )
+            ):
+                # The stack is restored before pending dictionary mutations are replayed.
+                # Reversing the owner at that point would start at the wrong position.
+                super().reconstruct(codegen)
+        codegen.add_push_null(
+            lambda: codegen.load_import_from(__name__, "_restore_dict_reverse_iterator")
+        )
+        if self.linked_order and (self.exhausted or self.invalidated):
+            # This iterator already released its owner.
+            codegen(ConstantVariable.create(None))
+        else:
+            codegen(self.view)
+        codegen(ConstantVariable.create(advance_count))
+        codegen(ConstantVariable.create(self.exhausted))
+        codegen.call_function(3, False)
+
+
+def _restore_dict_reverse_iterator(view, advance_count: int, exhausted: bool):
+    if view is None:
+        it = reversed(collections.OrderedDict())
+        next(it, None)
+        return it
+    it = reversed(view)
+    if exhausted:
+        collections.deque(it, maxlen=0)
+    else:
+        for _ in range(advance_count):
+            next(it)
+    return it
+
+
 class DictIterator(DictViewIterator):
     _cpython_type = type(iter({}))
     view_type = "keys"
@@ -1034,7 +1210,8 @@ class DictItemsIterator(DictViewIterator):
 _ORDERED_DICT_ITERATOR_TYPE = type(iter(collections.OrderedDict().items()))
 
 
-class OrderedDictItemsIterator(DictViewIterator):
+class OrderedDictIterator(DictViewIterator):
+    linked_order = True
     _cpython_type = _ORDERED_DICT_ITERATOR_TYPE
     view_type = "items"
 
@@ -1042,6 +1219,16 @@ class OrderedDictItemsIterator(DictViewIterator):
         return _ORDERED_DICT_ITERATOR_TYPE
 
 
+_SET_ITERATOR_TYPE = type(iter(set()))
+
+
 class SetIterator(DictViewIterator):
-    _cpython_type = type(iter(set()))
+    _cpython_type = _SET_ITERATOR_TYPE
     view_type = "keys"
+
+    @classmethod
+    def from_stored_members(cls, members: list[VariableTracker]) -> "SetIterator":
+        return cls(iter(members), view_type="elements")
+
+    def python_type(self) -> type:
+        return _SET_ITERATOR_TYPE

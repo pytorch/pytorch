@@ -109,7 +109,9 @@ def _namedtuple_pickle_code(
     return template.__new__.__code__, template.__getnewargs__.__code__
 
 
-def _pickle_state(value: object, *, base: type = object) -> _PickleState:
+def _pickle_state(
+    value: object, *, base: type = object, view_only: bool = False
+) -> _PickleState:
     """Which state reconstruction can inspect beyond explicitly guarded values."""
     cls = type(value)
     lookup = inspect.getattr_static
@@ -143,7 +145,9 @@ def _pickle_state(value: object, *, base: type = object) -> _PickleState:
         return _PickleState.OPAQUE
     if issubclass(cls, dict):
         dict_base = collections.OrderedDict if ordered else dict
-        methods = ("__new__", "__setitem__") + (("__init__",) if ordered else ())
+        methods = ("__new__", "__setitem__")
+        if ordered and not view_only:
+            methods += ("__init__",)
         if any(lookup(cls, name) is not getattr(dict_base, name) for name in methods):
             return _PickleState.OPAQUE
     protocol_base = collections.OrderedDict if ordered else base
@@ -212,14 +216,14 @@ def _is_shared_constant(value: Any) -> bool:
     return FunctionPicklerBase._is_literal(value)
 
 
-def _can_prune_dict_values(value: object) -> bool:
+def _can_prune_dict_values(value: object, *, view_only: bool = False) -> bool:
     cls = type(value)
     if cls is dict or cls is collections.defaultdict:
         return cls is dict or cls not in copyreg.dispatch_table
     base = collections.OrderedDict if issubclass(cls, collections.OrderedDict) else dict
     return (
         issubclass(cls, dict)
-        and _pickle_state(value) is _PickleState.DEFAULT
+        and _pickle_state(value, view_only=view_only) is _PickleState.DEFAULT
         and inspect.getattr_static(cls, "__slots__", None) is None
         and inspect.getattr_static(value, "items") is base.items
     )

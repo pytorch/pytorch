@@ -18,6 +18,7 @@ from torch._guards import Source
 from .source import (
     AttrSource,
     ConstDictKeySource,
+    ConstDictValueSource,
     DefaultsSource,
     DictGetItemSource,
     DictSubclassGetItemSource,
@@ -100,7 +101,9 @@ def _raise_if_unavailable_guard_source(
             unavailable = isinstance(error, (LookupError, TypeError)) and (
                 base_value is None or _has_builtin_getitem(base_value)
             )
-    elif isinstance(source, (ConstDictKeySource, ListGetItemSource)):
+    elif isinstance(
+        source, (ConstDictKeySource, ConstDictValueSource, ListGetItemSource)
+    ):
         unavailable = isinstance(error, (LookupError, TypeError))
     elif isinstance(source, NonSerializableSetGetItemSource):
         unavailable = isinstance(error, (LookupError, TypeError)) and (

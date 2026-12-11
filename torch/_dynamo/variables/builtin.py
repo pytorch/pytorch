@@ -111,6 +111,7 @@ from .base import (
 )
 from .constant import ConstantVariable, FakeIdVariable
 from .dicts import ConstDictVariable, DictItemsVariable, DictKeysVariable
+from .hashable import ordered_key_iteration
 from .lists import BaseListVariable, ListVariable, TupleIteratorVariable, TupleVariable
 from .misc import CellVariable, NullVariable, StringFormatVariable
 from .object_protocol import (
@@ -171,7 +172,7 @@ from .object_protocol import (
     type_is_immutable,
     vt_identity_compare,
 )
-from .sets import FrozensetVariable, SetVariable
+from .sets import FrozensetVariable, iter_ordered_dict_set_keys, SetVariable
 from .tensor import (
     FakeItemVariable,
     supported_comparison_ops,
@@ -3801,7 +3802,7 @@ class DictBuiltinVariable(TypeVariable):
             obj = args[0].realize()
             if isinstance(obj, ConstDictVariable):
                 obj.check_base_dict_mutation(name)
-            if name == "__repr__":
+            if name in (*_RICH_CMP_DUNDERS, "__repr__", "__iter__"):
                 if not isinstance(obj, ConstDictVariable):
                     unimplemented(
                         gb_type="Unsupported builtin dictionary storage operation",
@@ -4486,6 +4487,12 @@ class SetBuiltinVariable(TypeVariable):
 
         s = SetVariable([], mutation_type=ValueMutationNew())
         s.call_method(tx, "update", [args[0]], kwargs)
+        # A bulk merge can populate an empty table without changing its version.
+        if s.items and (
+            type(args[0]) in (ListVariable, TupleVariable)
+            or (isinstance(args[0], ConstantVariable) and type(args[0].value) is str)
+        ):
+            s.sequential_version = dict_version(s.items)
         return s
 
 
@@ -4516,6 +4523,16 @@ class FrozenSetBuiltinVariable(TypeVariable):
             # CPython: frozenset(existing_frozenset) returns the same object.
             return args[0]
 
+        if isinstance(args[0], variables.OrderedDictVariable):
+            # Insert each key before advancing the iterator, just as CPython does.
+            contents = SetVariable([], mutation_type=ValueMutationNew())
+            for key in iter_ordered_dict_set_keys(tx, args[0]):
+                contents._insert_key(key)
+            with ordered_key_iteration("identity"):
+                return FrozensetVariable(
+                    contents.items, mutation_type=ValueMutationNew()
+                )
+
         # Reuse existing HashableTracker keys from a set/frozenset/dict operand
         # instead of re-hashing, mirroring CPython's set_update_internal fast
         # path (do-not-rehash-dict-keys).
@@ -4544,7 +4561,14 @@ class FrozenSetBuiltinVariable(TypeVariable):
             items = list(args[0].items.keys())
         else:
             items = unpack_iterable(tx, args[0])
-        return FrozensetVariable(items, mutation_type=ValueMutationNew())
+        result = FrozensetVariable(items, mutation_type=ValueMutationNew())
+        # A bulk merge can populate an empty table without changing its version.
+        if result.items and (
+            type(args[0]) in (ListVariable, TupleVariable)
+            or (isinstance(args[0], ConstantVariable) and type(args[0].value) is str)
+        ):
+            result.sequential_version = dict_version(result.items)
+        return result
 
 
 # pyrefly: ignore [deprecated]

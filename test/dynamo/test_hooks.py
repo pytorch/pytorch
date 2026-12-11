@@ -123,14 +123,15 @@ class HookDictionaryTests(torch._dynamo.test_case.TestCase):
         opt = torch._dynamo.optimize(counter, nopython=True, guard_export_fn=record)
         return opt(fn), counter
 
+    @parametrize("mapping_type", [dict, OrderedDict])
     @parametrize("subclass", [False, True])
     @parametrize(
         "op",
         ["forward", "forward_kwargs", "call_values", "unpack", "empty_unpack"]
         + ["keys", "values", "items", "len_keys"],
     )
-    def test_hook_dict_iteration_order(self, op, subclass):
-        kind = type("HookDict", (dict,), {}) if subclass else dict
+    def test_hook_dict_iteration_order(self, mapping_type, op, subclass):
+        kind = type("HookDict", (mapping_type,), {}) if subclass else mapping_type
 
         def fn(x, module):
             if op in ("forward", "forward_kwargs"):
@@ -159,21 +160,30 @@ class HookDictionaryTests(torch._dynamo.test_case.TestCase):
         if op == "empty_unpack":
             return
         hooks = module._forward_hooks
-        module._forward_hooks = kind(reversed(hooks.items()))
+        if mapping_type is OrderedDict:
+            hooks.move_to_end(next(iter(hooks)))
+        else:
+            module._forward_hooks = kind(reversed(hooks.items()))
         self.assertEqual(compiled(x, module), fn(x, module))
         # Plain keys retain storage positions, so returned IDs need no order specialization.
-        self.assertEqual(counter.frame_count, 1 if op in ("len_keys", "keys") else 2)
+        reusable = op == "len_keys" or (op == "keys" and mapping_type is dict)
+        self.assertEqual(counter.frame_count, 1 if reusable else 2)
+        if op == "forward" and kind is OrderedDict:
+            module.register_forward_pre_hook(lambda m, args: args)
+            dict.clear(hooks)
+            self.assertRaisesRegex(
+                Unsupported, "storage differs from linked keys", compiled, x, module
+            )
         if op == "forward" and kind is dict:
             for callback in (add_one, add_two):
                 module._forward_hooks = UserDict({1: callback})
                 self.assertEqual(compiled(x, module), module(x))
             self.assertEqual(counter.frame_count, 4)
 
+    @parametrize("mapping_type", [dict, OrderedDict])
     @parametrize("populated", [False, True])
     @parametrize(
-        "mapping_type, mutation",
-        [(kind, op) for kind in (dict, OrderedDict) for op in ("attr", "content")]
-        + [(dict, op) for op in ("reverse", lambda h: h.copy(), lambda h: h | {})],
+        "mutation", ["attr", "content", "reverse", lambda h: h.copy(), lambda h: h | {}]
     )
     def test_hook_subclass_operations(self, mapping_type, populated, mutation):
         Hooks = type("Hooks", (mapping_type,), {"marker": 3})
@@ -205,6 +215,9 @@ class HookDictionaryTests(torch._dynamo.test_case.TestCase):
             hooks.marker = marker
             return call(torch.ones(1), module), hooks.marker, hooks.get(1) is hook_arity
 
+        if mapping_type is OrderedDict and callable(mutation):
+            self.assertRaisesRegex(Unsupported, "subclass allocation", run, compiled, 2)
+            return
         for marker in (2, 2, 1):
             self.assertEqual(run(compiled, marker), run(fn, marker))
         reuse = mutation == "content" or (allocate and not populated)
@@ -454,6 +467,8 @@ class HookDictionaryTests(torch._dynamo.test_case.TestCase):
         [
             subtest((lambda hooks: hooks.items(), list, 1), name="items"),
             subtest((lambda hooks: hooks.keys(), list, 1), name="keys"),
+            subtest((lambda hooks: hooks.keys(), repr, 2), name="keys_repr"),
+            subtest((lambda hooks: hooks.items(), repr, 2), name="items_repr"),
             subtest((dict.items, list, 1), name="dict_items"),
             subtest((iter, list, 1), name="iter"),
             subtest((iter, tuple, 1), name="tuple"),

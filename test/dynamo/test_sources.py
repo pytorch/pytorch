@@ -8,7 +8,7 @@ import torch._dynamo.test_case
 import torch.nn as nn
 from torch._dynamo.source import (
     AttrSource,
-    DictKeysSource,
+    DictViewSource,
     GlobalSource,
     is_from_local_source,
     LocalSource,
@@ -65,6 +65,20 @@ class SourceTests(torch._dynamo.test_case.TestCase):
 
         x = torch.ones(1)
         self.assertEqual(torch.compile(fn, backend="eager")(x), fn(x))
+
+    def test_constant_result_property_and_local_alias(self):
+        def constant_first(x, obj):
+            return x * _get_const_stats().offset + obj.offset
+
+        def local_first(x, obj):
+            return x * obj.offset + _get_const_stats().offset
+
+        x, other = torch.tensor(3), _SlotsStats()
+        other.steps = 7
+        for fn, fullgraph in ((constant_first, False), (local_first, True)):
+            compiled = torch.compile(fn, backend="eager", fullgraph=fullgraph)
+            for obj in (_const_stats, other, _const_stats):
+                self.assertEqual(compiled(x, obj), fn(x, obj))
 
     def test_constant_result_inherited_staticmethod(self):
         class Base:
@@ -163,7 +177,7 @@ class SourceTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(raw.get_value(scope, {}, {}), (Child, object))
 
     def test_dict_keys_snapshot_cannot_create_guards(self):
-        source = DictKeysSource(LocalSource("mapping"))
+        source = DictViewSource(LocalSource("mapping"), "keys")
         with self.assertRaisesRegex(NotImplementedError, "codegen-only"):
             source.make_guard(lambda _: None)
 

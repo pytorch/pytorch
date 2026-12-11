@@ -307,6 +307,10 @@ class WrapperDescriptorVariable(DescriptorVariable):
             )
         if vt_cls is not None and sd is not None:
             impl = getattr(vt_cls, sd.impl)
+            if self.descriptor is object.__getattribute__ and isinstance(
+                obj, variables.UserDefinedOrderedDictVariable
+            ):
+                impl = type(obj).generic_getattr
             return sd.wrapper(obj, tx, impl, rest, kwargs)
         return self.owner.call_method(
             tx, self.descriptor.__name__, [obj, *rest], kwargs
@@ -571,6 +575,9 @@ class MethodDescriptorVariable(DescriptorVariable):
         obj = obj.realize()
         if objclass is dict and isinstance(obj, variables.ConstDictVariable):
             obj.check_base_dict_mutation(name)
+        if isinstance(obj, variables.ConstDictVariable):
+            if obj.is_view_descriptor(self.descriptor):
+                return obj.call_method_descriptor(tx, self.descriptor, rest, kwargs)
 
         if vt_cls := _vt_cls_modeling(obj, objclass):
             if meth := vt_cls._lookup_tp_table(name, "tp_methods"):
@@ -903,6 +910,9 @@ class BoundBuiltinMethodVariable(VariableTracker):  # noqa: RVT001
             # graph, so a tensor subclass override never runs.
             fn = VariableTracker.build(tx, descriptor)
             return fn.call_function(tx, [obj, *args], kwargs)
+        if isinstance(obj, variables.ConstDictVariable):
+            if obj.is_view_descriptor(descriptor):
+                return obj.call_method_descriptor(tx, descriptor, args, kwargs)
         if mro_lookup(obj.python_type(), name) is descriptor:
             # Nothing overrides it, so name lookup reaches the same C method.
             return obj.call_method(tx, name, args, kwargs)

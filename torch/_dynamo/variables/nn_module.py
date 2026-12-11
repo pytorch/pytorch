@@ -54,6 +54,7 @@ from ..mutation_guard import GenerationTracker
 from ..source import (
     AttrSource,
     ConstDictKeySource,
+    ConstDictValueSource,
     DictGetItemSource,
     FSDPNNModuleSource,
     GetItemSource,
@@ -117,7 +118,7 @@ def _build_hooks_dict(
     *,
     lazy_ids: bool,
     flags: bool,
-) -> VariableTracker:
+) -> "variables.ConstDictVariable":
     cls: type[dict[Any, Any]] = type(hooks)
     if cls is not dict and cls is not collections.OrderedDict:
         ordered = issubclass(cls, collections.OrderedDict)
@@ -1884,21 +1885,37 @@ class UnspecializedNNModuleVariable(UserDefinedObjectVariable):
                 source_key = ConstDictKeySource(hooks_dict_source, i)
                 # Internal hashing keeps IDs dynamic; explicit user hashing guards them.
                 key_vt = LazyVariableTracker.create(k, source_key, tx=tx)
-                key = (
-                    HashableTracker.lazy_int_key(key_vt)
-                    if type(k) is int
-                    else HashableTracker(key_vt)
-                )
+                if id(k) in stored_hashes:
+                    key = HashableTracker.from_stored_hash(key_vt, stored_hashes[id(k)])
+                elif type(k) is int:
+                    key = HashableTracker.lazy_int_key(key_vt)
+                else:
+                    key = HashableTracker(key_vt)
 
                 # Read values by storage position so equivalent modules can reuse graphs.
-                source_value = DictGetItemSource(hooks_dict_source, source_key)
+                source_value = (
+                    ConstDictValueSource(hooks_dict_source, i)
+                    if stored_hashes
+                    else DictGetItemSource(hooks_dict_source, source_key)
+                )
                 value = LazyVariableTracker.create(v, source_value, tx=tx)
                 return key, value
 
-            from .builder import _build_dict_items, _dict_items_and_order
+            from .builder import (
+                _build_dict_items,
+                _check_ordered_dict_layout,
+                _dict_items_and_order,
+            )
 
-            snapshot, reordered = _dict_items_and_order(hooks_dict, hooks_dict_source)
-            result = _build_dict_items(snapshot, build_key_value, reordered=reordered)
+            snapshot, reordered, stored_hashes = _dict_items_and_order(
+                hooks_dict, hooks_dict_source
+            )
+            result = _build_dict_items(
+                snapshot,
+                build_key_value,
+                reordered=reordered,
+                stored_hashes=stored_hashes,
+            )
 
             result_vt = _build_hooks_dict(
                 hooks_dict,
@@ -1907,6 +1924,8 @@ class UnspecializedNNModuleVariable(UserDefinedObjectVariable):
                 lazy_ids=True,
                 flags=name.endswith(("with_kwargs", "always_called")),
             )
+            if stored_hashes:
+                _check_ordered_dict_layout(hooks_dict, result_vt)
             return _track_hooks_dict(tx, hooks_dict, result_vt)
         return super().tp_getattro_impl(tx, name)
 
