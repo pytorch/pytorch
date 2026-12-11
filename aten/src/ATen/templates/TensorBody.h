@@ -428,10 +428,8 @@ class TORCH_API Tensor: public TensorBase {
   ///     ``at::Tensor::grad``. All other Tensors will be ignored. If not
   ///     provided, the gradient is accumulated into all the leaf Tensors
   ///     that were used to compute the current tensor.
-  ///     When inputs are provided and a given input is not a leaf,
-  ///     the current implementation will call its grad_fn (even though it is not strictly needed to get this gradients).
-  ///     It is an implementation detail on which the user should not rely.
-  ///     See https://github.com/pytorch/pytorch/pull/60521#issuecomment-867061780 for more details.
+  ///     For a non-leaf input, backward runs its grad_fn only if another
+  ///     requested gradient needs it.
   void backward(const Tensor & gradient={}, std::optional<bool> retain_graph=std::nullopt, bool create_graph=false, std::optional<TensorList> inputs=std::nullopt) const {
     // NB: Adding this wrapper to _backward here because we'd like our
     // 'backwards' api to accept the 'inputs' argument optionally. Since code gen

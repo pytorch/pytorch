@@ -598,10 +598,10 @@ class Tensor(torch._C.TensorBase):
 
         .. note::
 
-            When ``inputs`` are provided and a given input is not a leaf,
-            the current implementation will call its grad_fn (though it is not strictly needed to get this gradients).
-            It is an implementation detail on which the user should not rely.
-            See https://github.com/pytorch/pytorch/pull/60521#issuecomment-867061780 for more details.
+            When a non-leaf Tensor is passed in ``inputs``, backward runs its
+            ``grad_fn`` only if another requested gradient needs it. Hooks on
+            that node run only when it executes. Hooks registered on the
+            Tensor run when its gradient is computed.
 
         Args:
             gradient (Tensor, optional): The gradient of the function

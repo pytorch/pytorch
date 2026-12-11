@@ -112,10 +112,11 @@ struct GraphTask : std::enable_shared_from_this<GraphTask> {
     };
 
     bool should_execute() const {
-      return needed_ || captures_;
+      return needed_ || needed_for_hooks_ || captures_;
     }
 
     bool needed_ = false;
+    bool needed_for_hooks_ = false;
     std::unique_ptr<std::vector<Capture>> captures_;
   };
   // exec_info_ is safe to read without synchronization
