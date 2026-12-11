@@ -855,6 +855,9 @@ class InvokeSubgraphReuseEntry:
     # (old arg sources → new arg sources) to rewrite captured variable sources
     # for the current invocation.
     arg_sources: list[Source | None]
+    # 1-1 mapping to flat_vts: index of the first leaf holding the same tensor
+    # or object. See get_arg_alias_pattern in invoke_subgraph.py.
+    arg_alias_pattern: tuple[int, ...]
     # Number of user-visible outputs (from the function return value).
     # The graph may have additional outputs from side-effect intermediates;
     # stamp_out_subgraph uses this to return only the user-visible slice.
