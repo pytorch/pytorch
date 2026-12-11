@@ -30,6 +30,7 @@ from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     onlyAccelerator,
     onlyCPU,
+    onlyCUDA,
     onlyNativeDeviceTypes,
     ops,
     skip,
@@ -1378,6 +1379,33 @@ class DecompOneOffTests(TestCase):
         self.assertIs(op(x, output_size, align_corners, out=expected), expected)
         self.assertIs(ref(x, output_size, align_corners, out=actual), actual)
         self.assertEqual(actual, expected, exact_stride=True)
+
+    @onlyCUDA
+    @parametrize(
+        "mode",
+        ["nearest", "nearest-exact", "linear", "bilinear", "bicubic", "trilinear"],
+    )
+    def test_upsample_vec_autocast(self, device, mode):
+        # CUDA autocast runs upsampling in float32 but is registered only for the
+        # .default overloads, which F.interpolate reaches through .vec.
+        spatial_dims = {"linear": 1, "trilinear": 3}.get(mode, 2)
+        x = torch.randn(
+            2, 3, *[4] * spatial_dims, device=device, dtype=torch.bfloat16
+        ).requires_grad_()
+
+        def fn(t):
+            return torch.nn.functional.interpolate(t, scale_factor=0.5, mode=mode)
+
+        torch._dynamo.reset()
+        compiled = torch.compile(fn, backend="aot_eager_decomp_partition")
+        with torch.autocast(device, dtype=torch.bfloat16):
+            expected = fn(x)
+            actual = compiled(x)
+        self.assertEqual(expected.dtype, torch.float32)
+        self.assertEqual(actual, expected)
+        self.assertEqual(
+            torch.autograd.grad(actual.sum(), x), torch.autograd.grad(expected.sum(), x)
+        )
 
     @onlyNativeDeviceTypes
     @skipIfCrossRef
