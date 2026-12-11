@@ -1316,6 +1316,11 @@ def needs_upcast_to_float32(arg: Any) -> bool:
     )
 
 
+# Integer dtypes whose buffers the kernel benchmark harness may fill with random
+# indices. Values stay below 2**31, so a cast between the two keeps them.
+_BENCHMARK_INDEX_DTYPES = (torch.int32, torch.int64)
+
+
 class TritonCSEVariable(CSEVariable):
     def __init__(
         self,
@@ -1330,6 +1335,10 @@ class TritonCSEVariable(CSEVariable):
         # Whether this value is zero when the compile-time autotune block runs the
         # kernel (see TritonKernel.load).
         self.zero_in_autotune_block = False
+        # The integer buffer whose elements this value is, as loaded or cast to
+        # another index dtype, so the kernel benchmark harness can fill that
+        # buffer with valid indices (see TritonKernel.benchmark_index_highs).
+        self.index_source: str | None = None
         if dtype is None:
             raise AssertionError("TritonCSEVariable must have dtype")
         if shape is None:
@@ -1339,9 +1348,13 @@ class TritonCSEVariable(CSEVariable):
         if name == "indirect_indexing":
             # Wrapping a negative index leaves a zero index as it is.
             self.zero_in_autotune_block = args[0].zero_in_autotune_block
+            # and a non-negative one too.
+            self.index_source = args[0].index_source
         elif name == "to_dtype" and isinstance(args[0], TritonCSEVariable):
             # A cast leaves zero as it is.
             self.zero_in_autotune_block = args[0].zero_in_autotune_block
+            if self.dtype in _BENCHMARK_INDEX_DTYPES:
+                self.index_source = args[0].index_source
         for arg in args:
             if isinstance(arg, TritonCSEVariable):
                 self.mask_vars.update(arg.mask_vars)
@@ -2570,6 +2583,18 @@ class TritonKernelOverrides(TritonOverrides):
         # because the libdevice registrations are populated during lowerings
         self._setup_libdevice_routing()
 
+    def indirect_indexing(
+        self,
+        var: CSEVariable,
+        size: sympy.Expr | int,
+        check: bool = True,
+        wrap_neg: bool = True,
+    ) -> sympy.Symbol:
+        symbol = super().indirect_indexing(var, size, check, wrap_neg)
+        if isinstance(V.kernel, TritonKernel):
+            V.kernel.record_benchmark_index(symbol, var, size)
+        return symbol
+
     @classmethod
     @functools.cache
     def _setup_libdevice_routing(cls):
@@ -3754,6 +3779,17 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         # Whether a device assert can fail on the generated inputs of the
         # compile-time autotune block, so that the block must not launch it.
         self.asserts_need_real_inputs = False
+        # For the kernel benchmark harness (benchmark_index_highs): the integer
+        # buffer and sizes behind each indirect index, each access through one
+        # with the lengths of the loop variables there, and the buffers (or, if
+        # None, all of them) that must keep zeros.
+        self._benchmark_index_sources: dict[
+            sympy.Symbol, tuple[str, list[sympy.Expr]]
+        ] = {}
+        self._benchmark_accesses: list[
+            tuple[str, sympy.Expr, dict[str, sympy.Expr]]
+        ] = []
+        self._benchmark_zero_buffers: OrderedSet[str] | None = OrderedSet()
         self.triton_meta: TritonMeta | None = None
 
         if self.inside_reduction:
@@ -5134,7 +5170,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         if not isinstance(expr, sympy.Expr):
             raise AssertionError(f"expected sympy.Expr, got {type(expr)}")
         # A check on an index that is zero in the autotune block passes there,
-        # unless the size can be zero. Any other index can be out of range there,
+        # unless the size can be zero. The kernel benchmark harness may instead
+        # draw it below the smallest size it indexes, which passes too (see
+        # benchmark_index_highs). Any other index can be out of range there,
         # and is then read out of bounds even if the assert is compiled out.
         index_var = self.cse.varname_map.get(str(expr))
         if not (
@@ -5713,6 +5751,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         indirect_indexing = self.is_indirect_indexing(index)
         original_index = index
         dtype = V.graph.get_dtype(name)
+        self._record_benchmark_access(name, index)
         uses_uint8_storage = use_uint8_triton_storage_for_cuda_float8_e4m3fn(dtype, var)
 
         if self.host_side_tma_enabled:
@@ -5956,6 +5995,15 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             and self._is_zero_in_autotune_block(name)
         ):
             result_var.zero_in_autotune_block = True
+        # Masked-off lanes of a load with an `other` value hold that value, and
+        # a buffer this kernel wrote holds what it wrote, not the generated input.
+        if (
+            not self._load_other
+            and not indirect_indexing
+            and dtype in _BENCHMARK_INDEX_DTYPES
+            and name not in self.store_buffer_names
+        ):
+            result_var.index_source = name
         return result_var
 
     @staticmethod
@@ -5972,6 +6020,133 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             and not graph.get_dtype(name).is_floating_point
         )
 
+    def keep_benchmark_zeros(self, name: str | None = None) -> None:
+        """Keep zeros in the kernel benchmark harness for integer buffer `name`,
+        or for every buffer if None (see benchmark_index_highs)."""
+        if name is None:
+            self._benchmark_zero_buffers = None
+        elif self._benchmark_zero_buffers is not None:
+            self._benchmark_zero_buffers.add(name)
+
+    def record_benchmark_index(
+        self, symbol: sympy.Symbol, var: CSEVariable, size: sympy.Expr | int
+    ) -> None:
+        """Note, for benchmark_index_highs, which integer buffer's elements the
+        indirect index `symbol` is, and the size it indexes."""
+        source = getattr(var, "index_source", None)
+        if source is None:
+            # A computed index such as offsets[i] + j can leave the range even
+            # when each element is in it.
+            self.keep_benchmark_zeros()
+            return
+        self._benchmark_index_sources.setdefault(symbol, (source, []))[1].append(
+            sympy.sympify(size)
+        )
+
+    def _record_benchmark_access(self, name: str, index: sympy.Expr) -> None:
+        if not self.is_indirect_indexing(index):
+            return
+        # Take the lengths now, by name: a template swaps its range trees
+        # between subgraphs and renames their entries (e.g. to idx_m).
+        lengths = {str(var): length for var, length in self.var_ranges().items()}
+        for tree in self.range_trees:
+            for entry in tree.nodes.values():
+                lengths[entry.name] = entry.length
+        self._benchmark_accesses.append((name, index, lengths))
+
+    def benchmark_index_highs(self) -> dict[str, int]:
+        """Integer buffers that the kernel benchmark harness (get_args) fills
+        with random indices in [0, high), mapped to high.
+
+        Integer buffers are otherwise zeros, so a gather such as index_select or
+        embedding reads a single row, from cache, and its benchmark flatters it,
+        e.g. fusing it into a GEMM template's epilogue. A buffer qualifies when
+        every indirect index of the kernel is some buffer's elements, high is the
+        smallest size its elements index, and every access through them stays
+        inside its buffer for any element in [0, high). The bounds checks of
+        those indices then pass on the generated inputs, as they do on zeros.
+        Kernels with a computed index, e.g. into a jagged tensor, keep zeros.
+        """
+        sources = self._benchmark_index_sources
+        if not sources or self._benchmark_zero_buffers is None:
+            return {}
+        try:
+            return self._benchmark_index_highs(sources)
+        except Exception:
+            # Inputs for benchmarking must never fail the compile: keep zeros.
+            log.debug("benchmark_index_highs failed", exc_info=True)
+            return {}
+
+    def _benchmark_index_highs(
+        self, sources: dict[sympy.Symbol, tuple[str, list[sympy.Expr]]]
+    ) -> dict[str, int]:
+        sizevars = V.graph.sizevars
+
+        def hint(expr: sympy.Expr) -> int:
+            return sizevars.optimization_hint_with_override(
+                expr, hint_override=self.hint_override
+            )
+
+        highs: dict[str, int] = {}
+        for source, sizes in sources.values():
+            high = min(hint(size) for size in sizes)
+            highs[source] = min(highs.get(source, high), high, 2**31 - 1)
+        # A buffer with high <= 1 keeps its zeros.
+        index_ranges = {
+            symbol: ValueRanges(0, max(highs[source] - 1, 0))
+            for symbol, (source, _) in sources.items()
+        }
+
+        zero_buffers = OrderedSet(self._benchmark_zero_buffers)
+        for name, index, lengths in self._benchmark_accesses:
+            symbols = [s for s in index.free_symbols if symbol_is_type(s, SymT.TMP)]
+            if any(s not in sources for s in symbols):
+                return {}
+            ranges: dict[sympy.Symbol, ValueRanges[Any]] = dict(index_ranges)
+            for s in index.free_symbols:
+                if s.name in lengths and (length := hint(lengths[s.name])) > 0:
+                    ranges.setdefault(s, ValueRanges(0, length - 1))
+            if not self._benchmark_access_in_bounds(name, index, ranges, hint):
+                zero_buffers.update(sources[s][0] for s in symbols)
+        return {
+            source: high
+            for source, high in highs.items()
+            if high > 1
+            and source not in zero_buffers
+            and V.graph.get_dtype(source) in _BENCHMARK_INDEX_DTYPES
+        }
+
+    @staticmethod
+    def _benchmark_access_in_bounds(
+        name: str,
+        index: sympy.Expr,
+        ranges: dict[sympy.Symbol, ValueRanges[Any]],
+        hint: Callable[[sympy.Expr], int],
+    ) -> bool:
+        """Whether `index` stays inside buffer `name`, as get_args allocates it,
+        for every value of the symbols in `ranges`."""
+        if (buf := V.graph.try_get_buffer(name)) is not None:
+            size, stride = buf.get_size(), buf.get_stride()
+        elif (const := V.graph.constants.get(name)) is not None:
+            size, stride = const.size(), const.stride()
+        else:
+            return False
+        extent = torch._prims_common.compute_required_storage_length(
+            [hint(s) for s in size], [hint(s) for s in stride], 0
+        )
+        # Sizes take their hints, as in get_args. Any other symbol without a
+        # range leaves the bound unknown.
+        sizes = {
+            s: hint(s)
+            for s in index.free_symbols
+            if s not in ranges and symbol_is_type(s, (SymT.SIZE, SymT.UNBACKED_INT))
+        }
+        bounds = bound_sympy(sympy_subs(index, sizes), ranges)
+        try:
+            return bool(bounds.lower >= 0) and bool(bounds.upper < extent)
+        except TypeError:
+            return False
+
     def store(
         self, name: str, index: sympy.Expr, value: CSEVariable, mode: StoreMode = None
     ) -> None:
@@ -5982,6 +6157,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         var = self.args.output(name)
         original_index = index
         dtype = V.graph.get_dtype(name)
+        self._record_benchmark_access(name, index)
 
         buffer_misaligned = self._check_buffer_alignment(name, var, dtype)
 
@@ -6082,6 +6258,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             self.inductor_meta_common()
         ):
             self.asserts_need_real_inputs = True
+        # The condition can hold on zeros only.
+        self.keep_benchmark_zeros()
         self.compute.writeline(f"tl.device_assert({cond}, {repr(msg)})")
 
     def guard_cooperative_store(self, name, buffer):
@@ -6127,8 +6305,10 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
 
         # The search reads both lookup tensors at offsets known only at runtime.
         self._record_negative_offset(boundaries[0], None)
+        self.keep_benchmark_zeros(boundaries[0])
         if sorter:
             self._record_negative_offset(sorter[0], None)
+            self.keep_benchmark_zeros(sorter[0])
 
         boundaries_ptr = self.args.input(boundaries[0])
         boundary_size = self.index_to_str(boundaries[1])
@@ -7323,6 +7503,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
     ):
         if not self.inside_reduction:
             raise AssertionError("expected inside_reduction")
+        self._record_benchmark_access(name, index)
         self.inside_reduction = False
         dtype = V.graph.get_dtype(name)
         var = self.args.output(name)
@@ -8122,6 +8303,12 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         result = IndentedBuffer()
         _argdefs, call_args, signature, _ = self.args.python_argdefs()
 
+        # Index buffers get random valid indices rather than zeros.
+        index_highs = self.benchmark_index_highs()
+
+        def int_high(name: str) -> str:
+            return f", int_high={index_highs[name]}" if name in index_highs else ""
+
         result.writelines(["", "", "def get_args():"])
         with result.indent():
             name_cnt = itertools.count()
@@ -8139,7 +8326,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                         hint_override=self.hint_override,
                     )
                     result.writeline(
-                        f"{var_name} = rand_strided({size}, {stride}, device='{coor_device_str(buf.get_device())}', dtype={buf.get_dtype()})"
+                        f"{var_name} = rand_strided({size}, {stride}, device='{coor_device_str(buf.get_device())}', dtype={buf.get_dtype()}{int_high(arg_name)})"
                     )
                 elif arg_name in V.graph.constants:
                     # note that random seed is put in V.graph.constants
@@ -8153,7 +8340,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                         hint_override=self.hint_override,
                     )
                     result.writeline(
-                        f"{var_name} = rand_strided({size}, {stride}, device='{coor_device_str(const_tensor.device)}', dtype={const_tensor.dtype})"  # type: ignore[arg-type]
+                        f"{var_name} = rand_strided({size}, {stride}, device='{coor_device_str(const_tensor.device)}', dtype={const_tensor.dtype}{int_high(arg_name)})"  # type: ignore[arg-type]
                     )
                 elif isinstance(arg_sig, SizeArg):
                     symval_hint = V.graph.sizevars.optimization_hint_with_override(
