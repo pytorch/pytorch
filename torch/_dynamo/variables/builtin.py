@@ -1780,6 +1780,9 @@ class BuiltinVariable(TypeVariable):
         *args: VariableTracker,
         **kwargs: VariableTracker,
     ) -> VariableTracker | None:
+        if not torch._dynamo.config.enable_trace_load_build_class:
+            return None
+
         func_builder = getattr(dataclasses, "_FuncBuilder", None)
         if (
             func_builder is None
