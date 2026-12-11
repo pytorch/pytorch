@@ -1033,8 +1033,8 @@ class CompileTestCPU(TestCase):
         def func(arg: torch.Tensor) -> list[torch.Tensor]:
             return [
                 funcol.wait_tensor(funcol.reduce(arg + 1, 1, "sum", "0")),
-                funcol.wait_tensor(funcol.gather(arg + 2, 1, "0")),
-                funcol.wait_tensor(funcol.scatter(arg + 3, 1, "0")),
+                funcol.wait_tensor(funcol.gather_single(arg + 2, 1, "0")),
+                funcol.wait_tensor(funcol.scatter_single(arg + 3, 1, "0")),
             ]
 
         arg = torch.rand(4, 4)

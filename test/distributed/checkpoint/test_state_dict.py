@@ -1145,6 +1145,31 @@ class TestStateDict(DTensorContinuousTestBase, VerifyStateDictMixin):
             _test_multi,
         )
 
+    @with_comms
+    @skip_if_lt_x_gpu(2)
+    def test_stateless_optimizer_full_state_dict(self) -> None:
+        # SGD without momentum has no per-parameter state.
+        model = nn.Linear(4, 4, device=device_type)
+
+        def _test_stateless(broadcast_from_rank0):
+            optim = torch.optim.SGD(model.parameters(), lr=0.1)
+            options = StateDictOptions(
+                full_state_dict=True, broadcast_from_rank0=broadcast_from_rank0
+            )
+            optim_state_dict = get_optimizer_state_dict(model, optim, options=options)
+
+            new_optim = torch.optim.SGD(model.parameters(), lr=0.2)
+            set_optimizer_state_dict(
+                model, new_optim, optim_state_dict, options=options
+            )
+            self.assertEqual(optim.param_groups, new_optim.param_groups)
+            self.assertEqual(optim.state, new_optim.state)
+
+        self.run_subtests(
+            {"broadcast_from_rank0": [False, True]},
+            _test_stateless,
+        )
+
 
 class TestNoComm(MultiProcessTestCase):
     def setUp(self) -> None:
