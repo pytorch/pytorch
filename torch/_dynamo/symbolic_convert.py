@@ -5875,11 +5875,7 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
                 hints=[],
             )
 
-        if isinstance(
-            func, (UserFunctionVariable, UserMethodVariable)
-        ) and inspect.getattr_static(
-            func.get_function(), "_torchdynamo_disable", False
-        ):
+        if func.is_compiler_disabled():
             msg = inspect.getattr_static(
                 func.get_function(), "_torchdynamo_disable_msg", None
             )
