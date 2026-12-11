@@ -831,6 +831,22 @@ class ComboKernelTests(TestCase):
         FileCheck().check("make_tensor_descriptor").run(code[0])
 
     @requires_gpu_and_triton
+    def test_split_scans_stay_out_of_combo_kernels(self):
+        # Two independent large cumsums: each is a split scan, which only runs
+        # across many blocks as a standalone TritonSplitScanKernel.
+        def fn(a, b):
+            return a.cumsum(0), b.cumsum(0)
+
+        inps = [
+            torch.randint(0, 3, (1_000_000,), device=GPU_TYPE),
+            torch.randint(0, 3, (2_000_000,), device=GPU_TYPE),
+        ]
+        out_compiled, code = run_and_get_code(torch.compile(fn), *inps)
+        self.assertEqual(fn(*inps), out_compiled)
+        self.assertEqual(code[0].count("triton_heuristics.split_scan"), 2)
+        self.assertNotIn("combo_grid_meta", code[0])
+
+    @requires_gpu_and_triton
     def test_sort_in_combo_kernel_forces_persistent_reduction(self):
         # ops.sort only works under persistent reduction. Combo kernel codegen
         # must override the persistent_reduction heuristic for sort sub-kernels,
