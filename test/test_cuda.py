@@ -2959,6 +2959,24 @@ raise RuntimeError("device assert did not fire")
         counted = t.bincount(minlength=65536)
         self.assertEqual(torch.sum(counted), 10)
 
+    def test_bincount_single_sync(self):
+        # GPU tracing stays active for the lifetime of the process.
+        script = """
+from unittest.mock import Mock
+
+import torch
+import torch.cuda._gpu_trace as gpu_trace
+
+tensor = torch.tensor([0, 1, 1, 3], device="cuda", dtype=torch.int64)
+stream = torch.cuda.current_stream()
+sync = Mock()
+torch._C._activate_gpu_trace()
+gpu_trace.register_callback_for_stream_synchronization(sync)
+tensor.bincount()
+sync.assert_called_once_with(stream.native_handle)
+"""
+        subprocess.run([sys.executable, "-c", script], check=True)
+
     @largeTensorTest("18GB", "cuda")
     @serialTest()
     def test_bincount_int32_overflow(self):
