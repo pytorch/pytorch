@@ -410,6 +410,27 @@ class SizeVarAllocator:
             )
             return bool(evaluated)
 
+        def statically_known_lt_over_ranges(base, bound):
+            """base < bound for all values of the range vars. var_to_range records a
+            symbolic range end as inf, so also try a base that is linear with
+            nonnegative coefficients in the range vars at the top of their ranges."""
+            if statically_known(base < bound):
+                return True
+            vs = [v for v in base.free_symbols if v in var_ranges]
+            if not vs or not base.is_polynomial(*vs):
+                return False
+            poly = sympy.Poly(base, *vs)
+            if poly.total_degree() > 1:
+                return False
+            if not all(statically_known(poly.coeff_monomial(v) >= 0) for v in vs):
+                return False
+            top = sympy.sympify(sympy_subs(base, {v: var_ranges[v] - 1 for v in vs}))
+            # Range ends can hold symbols with no known range (e.g. m_end in the CPP
+            # GEMM template); assume nothing about them.
+            if not top.free_symbols <= var_to_range.keys():
+                return False
+            return statically_known(top < bound)
+
         def remove_zero_terms(base, divisor):
             """Symbols smaller than the divisor are zero"""
             if not statically_known(base >= 0):
@@ -449,9 +470,9 @@ class SizeVarAllocator:
                 ) and self.statically_known_multiple_of(inner_modulus, period):
                     return ModularIndexing(inner_base, inner_divisor * divisor, modulus)
 
-            can_remove_mod = statically_known(base >= 0) and statically_known(
-                base < modulus * divisor
-            )
+            can_remove_mod = statically_known(
+                base >= 0
+            ) and statically_known_lt_over_ranges(base, modulus * divisor)
 
             if can_remove_mod:
                 return FloorDiv(base, divisor)
