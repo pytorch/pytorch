@@ -6404,6 +6404,30 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
         ):
             self.check_model(Model(), example_inputs)
 
+    def test_conv_channels_last_input_layout(self):
+        # torch.export disables cuDNN while tracing. The conv output layout
+        # Inductor plans must still match the channels_last output cuDNN
+        # returns at runtime, or batch_norm reads it as NCHW (#208994).
+        if self.device != "cuda":
+            raise unittest.SkipTest("requires cuDNN")
+
+        class Model(torch.nn.Module):
+            def forward(self, x, w, bn_w, bn_b):
+                h = torch.nn.functional.conv2d(
+                    x.contiguous(memory_format=torch.channels_last), w
+                )
+                return torch.nn.functional.batch_norm(
+                    h, None, None, bn_w, bn_b, training=True
+                )
+
+        example_inputs = (
+            torch.randn(2, 2, 2, 2, device=self.device),
+            torch.randn(2, 2, 1, 1, device=self.device),
+            torch.randn(2, device=self.device),
+            torch.randn(2, device=self.device),
+        )
+        self.check_model(Model(), example_inputs)
+
     def test_zero_size_weight(self):
         class Model(torch.nn.Module):
             def __init__(self, channel, r=8):
