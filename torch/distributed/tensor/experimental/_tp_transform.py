@@ -2,7 +2,7 @@
 import copy
 import operator
 from collections.abc import Sequence
-from typing import Any, cast
+from typing import Any, cast, TYPE_CHECKING
 
 import torch
 from torch._subclasses.fake_tensor import is_fake_tensor
@@ -15,16 +15,30 @@ from torch.distributed.tensor._op_schema import (
     OutputSpecType,
 )
 from torch.distributed.tensor._redistribute import redistribute_local_tensor
+from torch.distributed.tensor._sharding_prop import _squeeze_candidate_dims
 from torch.distributed.tensor.parallel.style import ColwiseParallel, ParallelStyle
-from torch.distributed.tensor.placement_types import Placement, Replicate, Shard
+from torch.distributed.tensor.placement_types import (
+    _is_shard_like,
+    _MaskPartial,
+    _StridedShard,
+    Placement,
+    Replicate,
+    Shard,
+)
 from torch.export import ExportedProgram
 from torch.export.exported_program import ExportGraphSignature
 from torch.fx import GraphModule
 from torch.fx.experimental.proxy_tensor import make_fx
-from torch.fx.node import Node
+from torch.fx.node import Argument, Node
 from torch.fx.passes.infra.pass_base import PassBase, PassResult
 from torch.fx.passes.shape_prop import _extract_tensor_metadata
 from torch.utils import _pytree as pytree
+
+
+if TYPE_CHECKING:
+    import sympy
+
+    from torch.utils._sympy.value_ranges import ValueRanges
 
 
 __all__ = ["tensor_parallel_transformation"]
@@ -59,6 +73,7 @@ def tensor_parallel_transformation(
             state_dict,
             exported_program.graph_signature,
             parallel_strategies,
+            range_constraints=exported_program.range_constraints,
         )(gm)
         if res is None:
             raise AssertionError
@@ -82,6 +97,7 @@ class _TensorParallelTransformPass(PassBase):
         state_dict: dict[str, torch.Tensor],
         graph_signature: ExportGraphSignature,
         parallel_strategies: dict[str, ParallelStyle],
+        range_constraints: "dict[sympy.Symbol, ValueRanges] | None" = None,
     ) -> None:
         super().__init__()
         self.rank = rank
@@ -89,6 +105,7 @@ class _TensorParallelTransformPass(PassBase):
         self.state_dict: dict[str, torch.Tensor] = state_dict
         self.graph_signature = graph_signature
         self.parallel_strategies = parallel_strategies
+        self.range_constraints = range_constraints
 
     def call(self, graph_module) -> PassResult:
         gm = copy.deepcopy(graph_module)
@@ -97,7 +114,11 @@ class _TensorParallelTransformPass(PassBase):
             list(self.state_dict.keys()), self.parallel_strategies
         )
         placement_strategies = _mark_sharding(
-            gm, self.graph_signature, self.mesh, parameter_placements
+            gm,
+            self.graph_signature,
+            self.mesh,
+            parameter_placements,
+            range_constraints=self.range_constraints,
         )
         _partitioner(gm)
         _shard_state_dict(
@@ -186,6 +207,7 @@ def _mark_sharding(
     graph_signature: ExportGraphSignature,
     mesh: DeviceMesh,
     parameter_placements: dict[str, Placement],
+    range_constraints: "dict[sympy.Symbol, ValueRanges] | None" = None,
 ) -> dict[Node, OpSpec]:
     """
     Mark the sharding strategy for each node in the graph module.
@@ -239,8 +261,19 @@ def _mark_sharding(
                         op_schema,
                     )
                 else:
-                    output_sharding = DTensor._op_dispatcher.sharding_propagator.propagate_op_sharding(  # type: ignore[assignment]
-                        op_schema,
+                    if _op_schema_has_symint(op_schema):
+                        output_sharding = (
+                            sharding_propagator.propagate_op_sharding_non_cached(
+                                op_schema
+                            )
+                        )
+                    else:
+                        output_sharding = cast(
+                            OutputSharding,
+                            sharding_propagator.propagate_op_sharding(op_schema),
+                        )
+                    _apply_rewritten_args(
+                        node, output_sharding, op_schema, range_constraints
                     )
                 redistribute_schema = cast(
                     OutputSharding, output_sharding
@@ -278,6 +311,139 @@ def _mark_sharding(
     return placement_strategies
 
 
+def _op_schema_has_symint(op_schema: OpSchema) -> bool:
+    """Return whether ``op_schema`` carries any symbolic scalar, shape, stride, or placement."""
+
+    def has_sym(arg: object) -> bool:
+        if isinstance(arg, (torch.SymInt, torch.SymFloat, torch.SymBool)):
+            return True
+        if isinstance(arg, DTensorSpec):
+            meta = arg.tensor_meta
+            if meta is not None and (
+                any(isinstance(s, torch.SymInt) for s in meta.shape)
+                or any(isinstance(s, torch.SymInt) for s in meta.stride)
+            ):
+                return True
+            for p in arg.placements:
+                if isinstance(p, _StridedShard) and isinstance(
+                    p.split_factor, torch.SymInt
+                ):
+                    return True
+                if (
+                    isinstance(p, _MaskPartial)
+                    and p.offset_shape is not None
+                    and any(isinstance(s, torch.SymInt) for s in p.offset_shape)
+                ):
+                    return True
+            return False
+        if isinstance(arg, (list, tuple)):
+            return any(has_sym(x) for x in arg)
+        if isinstance(arg, dict):
+            return any(has_sym(v) for v in arg.values())
+        return False
+
+    return any(has_sym(a) for a in op_schema.args_schema) or (
+        bool(op_schema.kwargs_schema)
+        and any(has_sym(v) for v in op_schema.kwargs_schema.values())
+    )
+
+
+def _symint_could_be_one(
+    size: object,
+    range_constraints: "dict[sympy.Symbol, ValueRanges] | None",
+) -> bool:
+    if not isinstance(size, torch.SymInt):
+        return False
+    if range_constraints is None:
+        return True
+    from torch.utils._sympy.value_ranges import bound_sympy
+
+    expr = size.node.expr
+    if any(sym not in range_constraints for sym in expr.free_symbols):
+        return True
+    vr = bound_sympy(expr, range_constraints)
+    return bool(vr.lower <= 1 and 1 <= vr.upper)
+
+
+def _apply_rewritten_args(
+    node: Node,
+    output_sharding: OutputSharding,
+    op_schema: OpSchema,
+    range_constraints: "dict[sympy.Symbol, ValueRanges] | None" = None,
+) -> None:
+    """
+    Make ``node`` call the op and non-tensor args that sharding propagation rewrote
+    for local shards (e.g. squeeze dims or view shapes), as DTensor dispatch does.
+    Raises ``NotImplementedError`` when rewritten args contain symbolic values, or
+    when a squeeze op targets a symbolic dim whose range may include 1 and either
+    would be frozen by a ``.dims`` rewrite or precedes a sharded dim whose index
+    would shift at runtime.
+    """
+    schema = output_sharding.redistribute_schema
+    sharding_propagator = DTensor._op_dispatcher.sharding_propagator
+    if op_schema.op in sharding_propagator.squeeze_op_to_dims_variant:
+        post_spec = cast(
+            DTensorSpec,
+            schema.args_schema[0] if schema is not None else op_schema.args_schema[0],
+        )
+        if post_spec.tensor_meta is not None:
+            global_shape = post_spec.tensor_meta.shape
+            ndim = len(global_shape)
+            candidate_dims = _squeeze_candidate_dims(
+                op_schema.op, op_schema.args_schema, ndim
+            )
+            sharded_dims = {
+                p.dim
+                for p in post_spec.placements
+                if _is_shard_like(p)  # type: ignore[union-attr]
+            }
+            for d in candidate_dims:
+                if 0 <= d < ndim and _symint_could_be_one(
+                    global_shape[d], range_constraints
+                ):
+                    if output_sharding.use_val_from_redistribute_schema or any(
+                        k > d for k in sharded_dims
+                    ):
+                        raise NotImplementedError(
+                            f"{node}: {op_schema.op} with symbolic candidate dim {d} "
+                            f"whose range may include 1 (shape={global_shape}, "
+                            f"placements={post_spec.placements}) is not supported in "
+                            "tensor_parallel_transformation."
+                        )
+
+    if not output_sharding.use_val_from_redistribute_schema or schema is None:
+        return
+
+    def has_spec(arg: object) -> bool:
+        return pytree.tree_any(lambda a: isinstance(a, DTensorSpec), arg)
+
+    def has_symbolic_non_spec(arg: object) -> bool:
+        if has_spec(arg):
+            return False
+        return pytree.tree_any(
+            lambda a: isinstance(a, (torch.SymInt, torch.SymFloat, torch.SymBool)), arg
+        )
+
+    if any(has_symbolic_non_spec(a) for a in schema.args_schema) or any(
+        has_symbolic_non_spec(v) for v in schema.kwargs_schema.values()
+    ):
+        raise NotImplementedError(
+            f"{node}: rewriting local args to symbolic values "
+            f"({schema.args_schema}, {schema.kwargs_schema}) is not supported in "
+            "tensor_parallel_transformation."
+        )
+
+    node.target = schema.op
+    node.args = tuple(
+        node.args[i] if has_spec(arg) else cast(Argument, arg)
+        for i, arg in enumerate(schema.args_schema)
+    )
+    node.kwargs = {
+        k: node.kwargs[k] if has_spec(v) else cast(Argument, v)
+        for k, v in schema.kwargs_schema.items()
+    }
+
+
 def _get_output_spec_from_output_sharding(
     output_sharding: OutputSharding,
 ) -> DTensorSpec:
@@ -292,8 +458,9 @@ def _get_output_spec_from_output_sharding(
             raise AssertionError
         if output_sharding.output_spec[0] is None:
             raise AssertionError
-        output_sharding.output_spec[0].tensor_meta = None
-        return output_sharding.output_spec[0]
+        spec = copy.copy(output_sharding.output_spec[0])
+        spec.tensor_meta = None
+        return spec
 
 
 def _create_placement_strategy(
@@ -496,8 +663,12 @@ def _insert_reshard_gm(
     """
     Transform the graph for tensor redistribution.
     """
-    input_arg_spec.tensor_meta = input_arg.meta["tensor_meta"]
-    desired_spec.tensor_meta = input_arg.meta["tensor_meta"]
+    input_arg_spec = input_arg_spec.shallow_copy_with_tensor_meta(
+        input_arg.meta["tensor_meta"]
+    )
+    desired_spec = desired_spec.shallow_copy_with_tensor_meta(
+        input_arg.meta["tensor_meta"]
+    )
     input_arg_tensor = input_arg.meta["val"]
 
     # insert reshard operation
@@ -568,11 +739,9 @@ def _get_op_schema(node: Node, placement_strategies: dict[Node, OpSpec]) -> OpSc
     args_schema_list = pytree.tree_map_only(
         Node, lambda arg: placement_strategies[arg].output_specs, node.args
     )
-    # Use the op's registered RuntimeSchemaInfo, as DTensor dispatch does:
-    # needs_pytree lets propagation see the specs of tensors inside list args
-    # (e.g. cat, index.Tensor), and static_argnum / static_kwargkey put the
-    # non-tensor args into the sharding cache key (otherwise permute(w, [1, 0])
-    # and permute(w, [0, 1]) share one cached output sharding).
+    # Use the op's registered RuntimeSchemaInfo, as DTensor dispatch does, so
+    # needs_pytree lets propagation see tensor specs inside list args (e.g.
+    # cat, index.Tensor) and static_argnum / static_kwargkey match dispatch.
     sharding_propagator = DTensor._op_dispatcher.sharding_propagator
     schema_info = sharding_propagator.op_to_schema_info.get(op)
     if schema_info is None:
