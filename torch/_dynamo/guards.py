@@ -1930,13 +1930,13 @@ class GuardBuilder(GuardBuilderBase):
             # Epilogue guards are run after all the other guards have finished.
             # If epilogue guards contain a getattr or getitem access, one of the
             # other guards would fail preventing the epilogue guards to run.
-            self.guard_manager.root.add_epilogue_lambda_guard(  # noqa: LAMBDA_GUARD
+            self.guard_manager.root.add_epilogue_lambda_guard(
                 guard_fn,
                 verbose_code_parts,
                 None,
             )
         else:
-            self.guard_manager.root.add_lambda_guard(guard_fn, verbose_code_parts, None)  # noqa: LAMBDA_GUARD
+            self.guard_manager.root.add_lambda_guard(guard_fn, verbose_code_parts, None)
 
     # Warning: use this with care!  This lets you access what the current
     # value of the value you are guarding on is.  You probably don't want
@@ -2364,7 +2364,7 @@ class GuardBuilder(GuardBuilderBase):
 
         code = f"___cow_tensor_matches({self.arg_ref(guard)}, {expected!r})"
         self._set_guard_export_info(guard, [code])
-        self.get_guard_manager(guard).add_lambda_guard(  # noqa: LAMBDA_GUARD
+        self.get_guard_manager(guard).add_lambda_guard(
             guard_fn,
             get_verbose_code_parts(code, guard),
             guard.user_stack,
@@ -2398,7 +2398,7 @@ class GuardBuilder(GuardBuilderBase):
     def NO_TANGENT_MATCH(self, guard: Guard) -> None:
         code = f"___has_no_tangent({self.arg_ref(guard)})"
         self._set_guard_export_info(guard, [code])
-        self.get_guard_manager(guard).add_lambda_guard(  # noqa: LAMBDA_GUARD
+        self.get_guard_manager(guard).add_lambda_guard(
             _has_no_tangent, get_verbose_code_parts(code, guard), guard.user_stack
         )
 
@@ -2529,8 +2529,11 @@ class GuardBuilder(GuardBuilderBase):
 
         # TODO(anijain2305) - Consider this moving this guard to C++
         compare_fn = torch._functorch.pyfunctorch.compare_functorch_state
-        fn = functools.partial(compare_fn, states)
-        self.guard_manager.root.add_lambda_guard_no_args(  # noqa: LAMBDA_GUARD
+
+        def fn(x: object) -> bool:
+            return compare_fn(states)
+
+        self.guard_manager.root.add_lambda_guard(
             fn, get_verbose_code_parts(code, guard), guard.user_stack
         )
 
@@ -2590,7 +2593,7 @@ class GuardBuilder(GuardBuilderBase):
         self._set_guard_export_info(guard, code)
         last: list[tuple[tuple[weakref.ref[Any], ...], bool]] = []
 
-        def fn() -> bool:
+        def fn(x: object) -> bool:
             hooks = get_hooks()
             if not are_inline_hooks(hooks):
                 return hooks_fingerprint is None
@@ -2605,7 +2608,7 @@ class GuardBuilder(GuardBuilderBase):
             last[:] = [(tuple(weakref.ref(h) for h in hooks), result)]
             return result
 
-        self.guard_manager.root.add_lambda_guard_no_args(  # noqa: LAMBDA_GUARD
+        self.guard_manager.root.add_lambda_guard(
             fn, get_verbose_code_parts(code, guard), guard.user_stack
         )
 
@@ -2667,7 +2670,7 @@ class GuardBuilder(GuardBuilderBase):
                 return x.__tensor_flatten__()[1] == original_metadata
 
         global_name = f"___check_metadata_{id(metadata_checker)}_c{CompileContext.current_compile_id()}"
-        self.get_guard_manager(guard).add_lambda_guard(  # noqa: LAMBDA_GUARD
+        self.get_guard_manager(guard).add_lambda_guard(
             metadata_checker,
             get_verbose_code_parts(global_name, guard, recompile_hint=reason),
             guard.user_stack,
@@ -2686,7 +2689,7 @@ class GuardBuilder(GuardBuilderBase):
             return check_dtensor_spec(x, expected)
 
         code = f"__dtensor_spec_{id(guard_fn)}"
-        self.get_guard_manager(guard).add_lambda_guard(  # noqa: LAMBDA_GUARD
+        self.get_guard_manager(guard).add_lambda_guard(
             guard_fn, get_verbose_code_parts(code, guard), guard.user_stack
         )
 
@@ -2707,7 +2710,7 @@ class GuardBuilder(GuardBuilderBase):
             return check_opaque_obj(x, original_values)
 
         global_name = f"___check_opaque_guard_fn_{id(opaque_guard_checker)}_c{CompileContext.current_compile_id()}"
-        self.get_guard_manager(guard).add_lambda_guard(  # noqa: LAMBDA_GUARD
+        self.get_guard_manager(guard).add_lambda_guard(
             opaque_guard_checker,
             get_verbose_code_parts(global_name, guard),
             guard.user_stack,
@@ -2859,7 +2862,7 @@ class GuardBuilder(GuardBuilderBase):
 
         relation = "==" if expected else "!="
         code = f"{ref} {relation} ___get_current_stream(torch.device('{device_type}'))"
-        self.get_guard_manager(guard).add_lambda_guard(  # noqa: LAMBDA_GUARD
+        self.get_guard_manager(guard).add_lambda_guard(
             guard_fn, get_verbose_code_parts(code, guard), guard.user_stack
         )
         self._set_guard_export_info(guard, [code])
@@ -2900,7 +2903,7 @@ class GuardBuilder(GuardBuilderBase):
         def check_fn(x: object) -> bool:
             return convert(x) == base_value
 
-        self.get_guard_manager(guard).add_lambda_guard(  # noqa: LAMBDA_GUARD
+        self.get_guard_manager(guard).add_lambda_guard(
             check_fn,
             get_verbose_code_parts(code, guard),
             guard.user_stack,
@@ -3039,7 +3042,7 @@ class GuardBuilder(GuardBuilderBase):
             f"{expected.qualified_name()})"
         )
         self._set_guard_export_info(guard, [code])
-        self.get_guard_manager(guard).add_lambda_guard(  # noqa: LAMBDA_GUARD
+        self.get_guard_manager(guard).add_lambda_guard(
             guard_fn, get_verbose_code_parts(code, guard), guard.user_stack
         )
 
@@ -3078,7 +3081,7 @@ class GuardBuilder(GuardBuilderBase):
         if method is not None:
             manager.add_native_method_match_guard(method, verbose, guard.user_stack)
         else:
-            manager.add_lambda_guard(  # noqa: LAMBDA_GUARD
+            manager.add_lambda_guard(
                 functools.partial(_native_method_matches, expected=expected),
                 verbose,
                 guard.user_stack,
@@ -3222,7 +3225,7 @@ class GuardBuilder(GuardBuilderBase):
 
         code = [f"___normalize_count_iter({ref}) == {normalized_count_iter}"]
         self._set_guard_export_info(guard, code)
-        self.get_guard_manager(guard).add_lambda_guard(  # noqa: LAMBDA_GUARD
+        self.get_guard_manager(guard).add_lambda_guard(
             guard_fn, get_verbose_code_parts(code, guard), guard.user_stack
         )
 
@@ -3247,7 +3250,7 @@ class GuardBuilder(GuardBuilderBase):
 
         code = [f"___list_reverseiterator_len({ref}) == {length}"]
         self._set_guard_export_info(guard, code)
-        self.get_guard_manager(guard).add_lambda_guard(  # noqa: LAMBDA_GUARD
+        self.get_guard_manager(guard).add_lambda_guard(
             guard_fn, get_verbose_code_parts(code, guard), guard.user_stack
         )
 
@@ -3540,8 +3543,16 @@ class GuardBuilder(GuardBuilderBase):
         annotation = output_graph.fx_annotation
         code = [f"torch.fx.traceback._get_current_annotation() == {annotation!r}"]
         self._set_guard_export_info(guard, code)
-        self.guard_manager.root.add_fx_annotation_guard(
-            annotation, get_verbose_code_parts(code, guard), guard.user_stack
+
+        get_annotation = torch.fx.traceback._get_current_annotation
+
+        # If == raises (e.g. multi-element tensor values), LAMBDA_GUARD treats it
+        # as a guard failure, so the frame recompiles.
+        def fn(x: object) -> bool:
+            return get_annotation() == annotation
+
+        self.guard_manager.root.add_lambda_guard(
+            fn, get_verbose_code_parts(code, guard), guard.user_stack
         )
 
     # Global state guard — not source-specific, checked separately at runtime.
