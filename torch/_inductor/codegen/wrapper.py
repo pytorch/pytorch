@@ -4073,8 +4073,9 @@ class PythonWrapperCodegen(CodeGen):
         ]
         if untuned:
             message = (
-                "Did not autotune %d Triton kernel(s) at compile time, because they have "
-                "device-side asserts that the generated autotuning inputs could trip. "
+                "Did not autotune %d Triton kernel(s) at compile time, because the "
+                "generated autotuning inputs could trip their device-side asserts or "
+                "send their data-dependent memory accesses out of bounds. "
                 "They use their first config and may run slower."
             )
             # The C++ wrapper builds CPU Triton kernels only in this block, so turning
@@ -6017,14 +6018,16 @@ class PythonWrapperCodegen(CodeGen):
         ):
             # The block runs kernels on generated tensors, which need not hold
             # what the asserts check (an index computed from zeros can be out of
-            # range), and a failed device assert leaves the device unusable. So
+            # range), and a failed device assert leaves the device unusable. A user
+            # kernel that indexes memory with loaded data can fault the same way. So
             # the kernel keeps its first config: the C++ wrapper needs its binary
             # now, and a Python module launches it from KERNEL_CONFIGS, because a
             # precompiled module must not tune when it runs. A multi-kernel has no
             # row and picks its sub-kernel at its first launch, which is why
             # precompile turns multi-kernels off.
             log.info(
-                "Skipping compile-time autotuning for kernel %s, which has device asserts.",
+                "Skipping compile-time autotuning for kernel %s, which could fault "
+                "on generated inputs.",
                 kernel_name,
             )
             # A kernel the root and a subgraph both call is kept once, so that the
