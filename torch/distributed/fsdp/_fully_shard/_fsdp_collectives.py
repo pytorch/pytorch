@@ -728,7 +728,6 @@ def foreach_reduce(
     *,
     prepare_reduce_scatter_inputs: Callable = _default_reduce_scatter_input_fn,
     all_reduce_comm: AllReduce = DefaultAllReduce(),
-    guarded_grad_storages: weakref.WeakSet[torch.UntypedStorage] | None = None,
 ) -> tuple[
     torch.Tensor | list[torch.Tensor],
     torch.Event,
@@ -740,9 +739,7 @@ def foreach_reduce(
 ]:
     """
     ``unsharded_grads`` owns the references to the gradients computed by
-    autograd, so clearing the list frees the gradients. With
-    ``guarded_grad_storages``, the free of each new sharded gradient is ordered
-    behind the stream that frees it (see ``_guard_grad_free``). A single-rank group
+    autograd, so clearing the list frees the gradients. A single-rank group
     with no all-reduce, no all-reduce hook, the default reduce-scatter input fn,
     and no CPU offload skips the reduce-scatter buffers. It returns a list of
     reduce-dtype gradients in place of the reduce-scatter input.
@@ -791,7 +788,6 @@ def foreach_reduce(
             reduce_dtype,
             device,
             div_factors,
-            guarded_grad_storages,
         )
     device_handle = _get_device_handle(device.type)
     current_stream = device_handle.current_stream()
@@ -927,12 +923,14 @@ def foreach_reduce(
             reduce_output, fsdp_params, padded_sharded_numels, current_stream
         )
         # Uncast gradients view reduce_output, which a skipped reduce-scatter
-        # without all-reduce allocated on the current stream
+        # without all-reduce allocated on the current stream. Cast or copied
+        # gradients were allocated on the post-reduce stream.
         reduce_output_stream = (
             current_stream
             if reduce_output is reduce_scatter_input
             else reduce_scatter_stream
         )
+        reduce_output_ptr = reduce_output.untyped_storage().data_ptr()
 
         # Accumulate the reduced gradients in each parameter's sharded dtype.
         for fsdp_param, new_sharded_grad in zip(fsdp_params, sharded_grads):
@@ -971,17 +969,14 @@ def foreach_reduce(
                     # Record an event on which to block the CPU thread to
                     # ensure that the D2H copy finishes before the optimizer
                     fsdp_param.grad_offload_event = post_reduce_stream.record_event()
-            elif not to_accumulate_grad and guarded_grad_storages is not None:
-                views_reduce_output = (
-                    new_sharded_grad.untyped_storage().data_ptr()
-                    == reduce_output.untyped_storage().data_ptr()
+            elif not to_accumulate_grad:
+                grad_ptr = new_sharded_grad.untyped_storage().data_ptr()
+                allocation_stream = (
+                    reduce_output_stream
+                    if grad_ptr == reduce_output_ptr
+                    else post_reduce_stream
                 )
-                _guard_grad_free(
-                    new_sharded_grad,
-                    reduce_output_stream if views_reduce_output else post_reduce_stream,
-                    current_stream,
-                    guarded_grad_storages,
-                )
+                _guard_grad_free(new_sharded_grad, allocation_stream, current_stream)
             _accumulate_sharded_grad(fsdp_param, new_sharded_grad)
         post_reduce_event = post_reduce_stream.record_event()
     # The RS output is allocated in the RS stream and used in the default
@@ -1010,7 +1005,6 @@ def _reduce_single_rank(
     reduce_dtype: torch.dtype,
     device: torch.device,
     div_factors: list[float],
-    guarded_grad_storages: weakref.WeakSet[torch.UntypedStorage] | None,
 ) -> tuple[
     list[torch.Tensor], torch.Event, torch.Stream, torch.Event, None, None, None
 ]:
@@ -1048,13 +1042,9 @@ def _reduce_single_rank(
             ):
                 # Allocated in the reduce-scatter stream and used in the current one
                 record_grad_output_stream(new_sharded_grad, current_stream)
-                if guarded_grad_storages is not None:
-                    _guard_grad_free(
-                        new_sharded_grad,
-                        reduce_scatter_stream,
-                        current_stream,
-                        guarded_grad_storages,
-                    )
+                _guard_grad_free(
+                    new_sharded_grad, reduce_scatter_stream, current_stream
+                )
             _accumulate_sharded_grad(fsdp_param, new_sharded_grad)
         # The copies can be the sharded gradients, which the hooks may read on
         # this stream, so keep them alive until the hooks finish
@@ -1070,11 +1060,13 @@ def _reduce_single_rank(
     )
 
 
+# Storages of handed-over sharded gradients that already have a free finalizer,
+# so a comm output buffer reused across steps gets only one
+_guarded_grad_storages: weakref.WeakSet[torch.UntypedStorage] = weakref.WeakSet()
+
+
 def _guard_grad_free(
-    grad: torch.Tensor,
-    allocation_stream: torch.Stream,
-    consumer_stream: torch.Stream,
-    guarded_storages: weakref.WeakSet[torch.UntypedStorage],
+    grad: torch.Tensor, allocation_stream: torch.Stream, consumer_stream: torch.Stream
 ) -> None:
     """
     Orders the free of a sharded gradient, allocated on ``allocation_stream``
@@ -1088,9 +1080,9 @@ def _guard_grad_free(
     if grad.is_cpu or allocation_stream == consumer_stream:
         return
     storage = grad.untyped_storage()
-    if storage in guarded_storages:
+    if storage in _guarded_grad_storages:
         return
-    guarded_storages.add(storage)
+    _guarded_grad_storages.add(storage)
     device = grad.device
 
     # The finalizer keeps this alive until the storage dies, so it must not
