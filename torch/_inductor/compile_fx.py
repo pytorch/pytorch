@@ -3668,6 +3668,14 @@ def _compile_fx_main(
             with V.set_fake_mode(fake_mode), compiled_autograd._disable(), context():
                 return inference_compiler(unlifted_gm, example_inputs_)
 
+        is_compiled_autograd = (
+            torch._dynamo.compiled_autograd.compiled_autograd_enabled
+            or torch._dynamo.compiled_autograd.in_compiled_autograd_region
+            or torch._dynamo.config.compiled_autograd
+        )
+        if tracing_context is not None:
+            tracing_context.is_compiled_autograd = is_compiled_autograd
+
         with (
             V.set_fake_mode(fake_mode),
             torch._guards.tracing(tracing_context),

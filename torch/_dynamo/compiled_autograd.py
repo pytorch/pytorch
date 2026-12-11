@@ -451,6 +451,12 @@ class AutogradCompilerInstance:
                         "torch.compile does not currently support higher order gradients."
                     )
 
+        if metadata.num_graphsafe_rng_states > 0:
+            raise NotImplementedError(
+                "CompiledAutograd does not support graphsafe_rng_functionalization. "
+                "Set torch._functorch.config.graphsafe_rng_functionalization = False."
+            )
+
         @torch._dynamo.allow_in_graph  # type: ignore[misc]
         def call_aot_bwd_prologue(
             ctx_saved_tensors: Sequence[torch.Tensor],

@@ -2231,12 +2231,22 @@ def functionalize_rng_ops(
     # fallback to non graphsafe rng checkpointing
     multi_graphsafe_devices = len(devices) > 1
 
+    # When CompiledAutograd is active, graphsafe RNG is not supported; fall back to seed/offset RNG.
+    aot_config = getattr(joint_module, "_aot_config", None)
+    is_compiled_autograd = (
+        (aot_config.is_compiled_autograd if aot_config is not None else False)
+        or torch._dynamo.compiled_autograd.compiled_autograd_enabled
+        or torch._dynamo.compiled_autograd.in_compiled_autograd_region
+        or torch._dynamo.config.compiled_autograd
+    )
+
     # this changes numerics, so if fallback_random is set we will not use it
     # pyrefly: ignore [unbound-name]
     ind_config = torch._inductor.config
     use_rng_graphsafe_rng_functionalization = (
         config.graphsafe_rng_functionalization
         and not multi_graphsafe_devices
+        and not is_compiled_autograd
         and (
             not ind_config.fallback_random
             or ind_config.test_configs.graphsafe_rng_func_ignores_fallback_random

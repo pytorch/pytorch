@@ -4451,6 +4451,41 @@ class CompiledAutograd1(torch.nn.Module):
             fn, count=[1, 5], compiler_fn=make_compiler_fn(fullgraph=False)
         )
 
+    @requires_cuda_and_triton
+    @parametrize("backend", ("aot_eager", "inductor"))
+    def test_checkpoint_rng_compiled_autograd(self, backend):
+        # https://github.com/pytorch/pytorch/issues/206753
+        def op(x, w):
+            return (x @ w) * torch.empty_like(x).uniform_(0.1, 0.9)
+
+        def fn(x, w):
+            return torch.utils.checkpoint.checkpoint(op, x, w, use_reentrant=False)
+
+        device = "cuda"
+        # 1. Run without compiled autograd under seed/offset RNG
+        with torch._functorch.config.patch(graphsafe_rng_functionalization=False):
+            torch._dynamo.reset()
+            torch.manual_seed(123)
+            x1 = (torch.randn(16, 32, device=device) * 0.15).requires_grad_(True)
+            w1 = (torch.randn(32, 32, device=device) * 0.15).requires_grad_(True)
+            cf1 = torch.compile(fn, backend=backend)
+            out1 = cf1(x1, w1)
+            out1.sum().backward()
+
+        # 2. Run with compiled autograd
+        torch._dynamo.reset()
+        torch.manual_seed(123)
+        x2 = (torch.randn(16, 32, device=device) * 0.15).requires_grad_(True)
+        w2 = (torch.randn(32, 32, device=device) * 0.15).requires_grad_(True)
+        cf2 = torch.compile(fn, backend=backend)
+        with compiled_autograd._enable(lambda gm: torch.compile(gm, backend=backend)):
+            out2 = cf2(x2, w2)
+            out2.sum().backward()
+
+        self.assertEqual(out1, out2)
+        self.assertEqual(x1.grad, x2.grad)
+        self.assertEqual(w1.grad, w2.grad)
+
     def test_dont_dce_side_effects(self):
         class SideEffectfulBackward(torch.autograd.Function):
             @staticmethod
