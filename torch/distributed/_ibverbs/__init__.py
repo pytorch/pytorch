@@ -65,7 +65,6 @@ __all__ = [
     "WCStatus",
     "has_dmabuf",
     "is_available",
-    "register_cuda_memory",
     "unavailable_reason",
 ]
 
@@ -182,33 +181,41 @@ def has_dmabuf() -> bool:
     return _HAS_BINDINGS and _has_dmabuf()
 
 
-def register_cuda_memory(
+def _register_cuda_memory(
     pd: "ProtectionDomain",
     tensor: torch.Tensor,
     access: int = DEFAULT_MR_ACCESS,
 ) -> "MemoryRegion":
-    """Export a contiguous CUDA tensor as a DMA-BUF and register it on ``pd``.
+    """Private helper to export a contiguous CUDA tensor as a DMA-BUF and register it on ``pd``.
 
-    The caller must keep ``tensor`` alive while the returned memory region is
-    in use. ``DEFAULT_MR_ACCESS`` grants local write, remote read/write/atomic,
-    and relaxed ordering; pass a narrower ``AccessFlags`` mask to restrict
-    remote access.
+    Kept private (for tests and internal use) until MemPool caching-allocator
+    hook registration lands in a follow-up. The caller must keep ``tensor``
+    alive while the returned memory region is in use. ``DEFAULT_MR_ACCESS``
+    grants local write, remote read/write/atomic, and relaxed ordering; pass a
+    narrower ``AccessFlags`` mask to restrict remote access.
     """
     if not tensor.is_cuda or not tensor.is_contiguous():
-        raise ValueError("register_cuda_memory needs a contiguous CUDA tensor")
+        raise ValueError("_register_cuda_memory needs a contiguous CUDA tensor")
     ptr = tensor.data_ptr()
     length = tensor.nbytes
     if length == 0:
-        raise ValueError("register_cuda_memory needs a tensor that is not empty")
+        raise ValueError("_register_cuda_memory needs a tensor that is not empty")
     if not has_dmabuf():
         raise IbVerbsError(
             errno.ENOSYS,
             "ibv_reg_dmabuf_mr is not available (needs libibverbs with "
             "ibv_reg_dmabuf_mr@IBVERBS_1.12)",
         )
-    from cuda.bindings import driver
+    from torch.cuda._utils import (
+        _check_cuda_bindings,
+        _cuda_bindings_driver as driver,
+        _HAS_CUDA_BINDINGS,
+    )
 
-    from torch.cuda._utils import _check_cuda_bindings
+    if not _HAS_CUDA_BINDINGS or driver is None:
+        raise RuntimeError(
+            "_register_cuda_memory requires NVIDIA CUDA with cuda.bindings installed"
+        )
 
     # The DMA-BUF range must start and end on a host page boundary.
     base = ptr & ~(mmap.PAGESIZE - 1)
@@ -222,7 +229,8 @@ def register_cuda_memory(
                 0,
             ),
             msg="cuMemGetHandleForAddressRange failed. DMA-BUF export of PyTorch"
-            " memory needs PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True or a"
+            " memory needs PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True, a"
+            " VMM-backed MemPool (e.g. symm_mem.get_mempool_allocator), or a"
             " symmetric memory allocation (symm_mem.empty)",
         )
     try:
