@@ -4,6 +4,7 @@ import sys
 import types
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import sympy
 
@@ -12,7 +13,14 @@ from torch._dynamo.source import ConstantSource
 from torch._inductor import config
 from torch._inductor.codegen.cpp import cexpr
 from torch._inductor.codegen.simd_kernel_features import SIMDKernelFeatures
-from torch._inductor.codegen.triton import texpr
+from torch._inductor.codegen.triton import (
+    _index_expr_fits_in_int32,
+    _simplify_index_with_mask_axioms,
+    texpr,
+    TritonCSEVariable,
+    TritonKernel,
+    TritonKernelOverrides,
+)
 from torch._inductor.codegen.wrapper import pexpr
 from torch._inductor.dependencies import MemoryDep
 from torch._inductor.runtime.benchmarking import benchmarker
@@ -54,6 +62,7 @@ from torch.utils._sympy.functions import (
     RoundToInt,
 )
 from torch.utils._sympy.numbers import int_oo
+from torch.utils._sympy.value_ranges import ValueRanges
 
 
 # int64_t is long long on MacOS, but long on 64-bit Linux
@@ -67,6 +76,293 @@ REDUCTION_DEPENDENT_LOAD = r"tl\.load\([^\n]*r0_"
 
 @instantiate_parametrized_tests
 class TestIndexingSimplification(InductorTestCase):
+    def test_mask_axioms_simplify_guarded_modular_indexing(self):
+        sizevars = SizeVarAllocator()
+        i = sympy.Symbol("i", integer=True, nonnegative=True)
+        r = sympy.Symbol("r", integer=True, nonnegative=True)
+        modulus = sympy.Symbol("modulus", integer=True, positive=True)
+        base = i + 64 * r
+        bound = 64 * modulus
+        ranges = {i: 64, r: 1024}
+        axiom = sympy.Lt(base, bound)
+
+        direct = ModularIndexing(base, 1, bound)
+        quotient = ModularIndexing(base, 64, modulus)
+        self.assertEqual(sizevars.simplify_with_ranges(direct, ranges), direct)
+        self.assertEqual(
+            sizevars.simplify_with_ranges(quotient, ranges),
+            ModularIndexing(r, 1, modulus),
+        )
+        self.assertEqual(
+            sizevars.simplify_with_ranges(direct, ranges, (axiom,)),
+            base,
+        )
+        self.assertEqual(
+            sizevars.simplify_with_ranges(quotient, ranges, (axiom,)),
+            r,
+        )
+
+        unrelated = sympy.Lt(base, 64 * (modulus + 1))
+        self.assertEqual(
+            sizevars.simplify_with_ranges(direct, ranges, (unrelated,)),
+            direct,
+        )
+        self.assertEqual(
+            sizevars.simplify_with_ranges(direct, ranges, (sympy.false,)),
+            direct,
+        )
+
+        loop = sympy.Symbol("loop", integer=True)
+        group = sympy.Symbol("group", integer=True)
+        extent = sympy.Symbol("extent", integer=True)
+        captured_base = loop + group * FloorDiv(68 * extent + 1446, 1447)
+        captured_bound = 68 * extent
+        captured_ranges = {loop: 68, group: 1447}
+        captured_axiom = sympy.Lt(captured_base, captured_bound)
+        self.assertEqual(
+            sizevars.simplify_with_ranges(
+                ModularIndexing(captured_base, 1, captured_bound),
+                captured_ranges,
+                (captured_axiom,),
+            ),
+            captured_base,
+        )
+        self.assertEqual(
+            sizevars.simplify_with_ranges(
+                ModularIndexing(captured_base, 68, extent),
+                captured_ranges,
+                (captured_axiom,),
+            ),
+            FloorDiv(captured_base, 68),
+        )
+        negative_base = loop - 1
+        self.assertEqual(
+            sizevars.simplify_with_ranges(
+                ModularIndexing(negative_base, 1, captured_bound),
+                captured_ranges,
+                (sympy.Lt(negative_base, captured_bound),),
+            ),
+            ModularIndexing(negative_base, 1, captured_bound),
+        )
+
+    def test_mask_axiom_simplification_uses_ranges_cache(self):
+        sizevars = SizeVarAllocator()
+        index = sympy.Symbol("index", integer=True, nonnegative=True)
+        extent = sympy.Symbol("extent", integer=True, positive=True)
+        expr = ModularIndexing(index, 1, extent)
+        ranges = {index: 1024}
+        axiom = sympy.Lt(index, extent)
+
+        with patch.object(
+            sizevars,
+            "_simplify_with_ranges",
+            wraps=sizevars._simplify_with_ranges,
+        ) as simplify:
+            self.assertEqual(
+                sizevars.simplify_with_ranges(expr, ranges, (axiom,)),
+                index,
+            )
+            first_call_count = simplify.call_count
+            self.assertEqual(
+                sizevars.simplify_with_ranges(expr, ranges, (axiom,)),
+                index,
+            )
+            self.assertEqual(simplify.call_count, first_call_count)
+
+        unrelated_axiom = sympy.Lt(index, extent + 1)
+        self.assertEqual(
+            sizevars.simplify_with_ranges(expr, ranges, (unrelated_axiom,)),
+            expr,
+        )
+
+    def test_triton_cse_variable_tracks_mask_axioms(self):
+        i = sympy.Symbol("i", integer=True, nonnegative=True)
+        modulus = sympy.Symbol("modulus", integer=True, positive=True)
+        lhs = TritonCSEVariable("tmp0", ValueRanges.unknown(), torch.int32, shape=(1,))
+        lhs.index_expr = i
+        rhs = TritonCSEVariable("tmp1", ValueRanges.unknown(), torch.int32, shape=(1,))
+        rhs.index_expr = modulus
+        predicate = TritonCSEVariable(
+            "tmp2", ValueRanges.unknown(), torch.bool, shape=(1,)
+        )
+        predicate.update_on_args("lt", (lhs, rhs), {})
+        self.assertEqual(predicate.mask_axioms, ())
+
+        with config.patch({"triton.mask_aware_index_simplification": True}):
+            predicate.update_on_args("lt", (lhs, rhs), {})
+            self.assertEqual(predicate.mask_axioms, (sympy.Lt(i, modulus),))
+
+            other = TritonCSEVariable(
+                "tmp3", ValueRanges.unknown(), torch.bool, shape=(1,)
+            )
+            other.mask_axioms = (sympy.Ge(i, 0),)
+            for name in ("and_", "logical_and"):
+                with self.subTest(name=name):
+                    conjunction = TritonCSEVariable(
+                        "tmp4", ValueRanges.unknown(), torch.bool, shape=(1,)
+                    )
+                    conjunction.update_on_args(name, (predicate, other), {})
+                    self.assertEqual(
+                        conjunction.mask_axioms,
+                        (sympy.Lt(i, modulus), sympy.Ge(i, 0)),
+                    )
+
+            narrowed = TritonCSEVariable(
+                "tmp5", ValueRanges.unknown(), torch.float32, shape=(1,)
+            )
+            narrowed.index_expr = i
+            rejected = TritonCSEVariable(
+                "tmp6", ValueRanges.unknown(), torch.bool, shape=(1,)
+            )
+            rejected.update_on_args("lt", (narrowed, rhs), {})
+            self.assertEqual(rejected.mask_axioms, ())
+
+            non_integer = TritonCSEVariable(
+                "tmp7", ValueRanges.unknown(), torch.bool, shape=(1,)
+            )
+            non_integer.update_on_args("lt", (lhs, sympy.Rational(1, 2)), {})
+            self.assertEqual(non_integer.mask_axioms, ())
+
+            always_true = TritonCSEVariable(
+                "tmp8", ValueRanges.unknown(), torch.bool, shape=(1,)
+            )
+            always_true.update_on_args("le", (lhs, lhs), {})
+            self.assertEqual(always_true.mask_axioms, ())
+
+            always_false = TritonCSEVariable(
+                "tmp9", ValueRanges.unknown(), torch.bool, shape=(1,)
+            )
+            always_false.update_on_args("lt", (lhs, lhs), {})
+            self.assertEqual(always_false.mask_axioms, (sympy.false,))
+
+            bool_bound = TritonCSEVariable(
+                "tmp10", ValueRanges.unknown(), torch.bool, shape=(1,)
+            )
+            bool_bound.update_on_args("lt", (lhs, True), {})
+            self.assertEqual(bool_bound.mask_axioms, ())
+
+    def test_mask_axioms_simplify_load_index(self):
+        sizevars = SizeVarAllocator()
+        loop = sympy.Symbol("loop", integer=True)
+        group = sympy.Symbol("group", integer=True)
+        extent = sympy.Symbol("extent", integer=True)
+        base = loop + group * FloorDiv(68 * extent + 1446, 1447)
+        bound = 68 * extent
+        index = ModularIndexing(base, 1, bound)
+        ranges = {loop: 68, group: 1447}
+        axiom = sympy.Lt(base, bound)
+
+        with V.set_graph_handler(SimpleNamespace(sizevars=sizevars)):
+            self.assertEqual(
+                _simplify_index_with_mask_axioms(index, ranges, (axiom,)),
+                base,
+            )
+
+            with patch.object(
+                sizevars,
+                "simplify_with_ranges",
+                return_value=sympy.Integer(0),
+            ):
+                self.assertEqual(
+                    _simplify_index_with_mask_axioms(index, ranges, (axiom,)),
+                    index,
+                )
+
+            with patch.object(sizevars, "simplify_with_ranges") as simplify:
+                self.assertEqual(
+                    _simplify_index_with_mask_axioms(index, ranges, (sympy.false,)),
+                    index,
+                )
+                simplify.assert_not_called()
+
+    def test_mask_index_int32_narrowing_uses_kernel_ranges(self):
+        sizevars = SizeVarAllocator()
+        xnumel = sympy.Integer(128)
+        rnumel = sympy.Integer(1)
+        with V.set_graph_handler(SimpleNamespace(sizevars=sizevars)):
+            kernel = TritonKernel(
+                {"x": xnumel, "r0_": rnumel},
+                features=SIMDKernelFeatures([], xnumel, rnumel),
+                override_persistent_reduction=False,
+                override_cooperative_reduction=False,
+            )
+
+            with V.set_kernel_handler(kernel):
+                x_index = kernel.range_trees[0].full_range().symbol()
+                self.assertTrue(_index_expr_fits_in_int32(x_index))
+                self.assertFalse(_index_expr_fits_in_int32(x_index + 2**31))
+                kernel._index_dtype = torch.int64
+                with config.patch({"triton.mask_aware_index_simplification": True}):
+                    narrowed = TritonKernelOverrides.value_expr(x_index, torch.int32)
+                    out_of_range = TritonKernelOverrides.value_expr(
+                        x_index + 2**31, torch.int32
+                    )
+                self.assertEqual(narrowed.index_expr, x_index)
+                self.assertIsNone(out_of_range.index_expr)
+
+    @unittest.skipIf(not HAS_CUDA_AND_TRITON, "requires CUDA and Triton")
+    @config.patch({"force_disable_caches": True})
+    def test_mask_aware_index_simplification_removes_split_reduction_mod(self):
+        def fn(x):
+            return x.sum()
+
+        x = torch.randn(5803, 68, device=GPU_TYPE)
+        torch._dynamo.mark_dynamic(x, 0)
+
+        def compile_kernels(enabled):
+            with config.patch({"triton.mask_aware_index_simplification": enabled}):
+                compiled = torch.compile(fn, fullgraph=True)
+                result, kernels = run_and_get_kernels(compiled, x)
+            return result, kernels
+
+        native, native_kernels = compile_kernels(False)
+        actual, kernels = compile_kernels(True)
+        self.assertEqual(native, actual, atol=0, rtol=0)
+        self.assertEqual(fn(x), actual, atol=1e-2, rtol=1e-4)
+        native_split = next(kernel for kernel in native_kernels if "ks0*x0" in kernel)
+        narrowed_split = next(kernel for kernel in kernels if "ks0*x0" in kernel)
+        FileCheck().check_regex(
+            r"tl\.load\(in_ptr0 \+ \(\(\(r0_\d+ \+ ks0\*x0\) % \(68\*ks1\)\)\),"
+        ).run(native_split)
+        FileCheck().check_regex(r"tl\.load\(in_ptr0 \+ \(r0_\d+ \+ ks0\*x0\),").run(
+            narrowed_split
+        )
+
+    def test_mask_aware_index_simplification_rejects_unproven_and_cast(self):
+        sizevars = SizeVarAllocator()
+        loop = sympy.Symbol("loop", integer=True)
+        group = sympy.Symbol("group", integer=True)
+        extent = sympy.Symbol("extent", integer=True, positive=True)
+        base = loop + group * FloorDiv(68 * extent + 415, 416)
+        bound = 68 * extent
+        index = ModularIndexing(base, 1, bound)
+        ranges = {loop: 68, group: 416}
+
+        unrelated = sympy.Lt(base, bound + 1)
+        with V.set_graph_handler(SimpleNamespace(sizevars=sizevars)):
+            self.assertEqual(
+                _simplify_index_with_mask_axioms(index, ranges, (unrelated,)),
+                index,
+            )
+
+        lhs = TritonCSEVariable(
+            "tmp0", ValueRanges.unknown(), torch.float32, shape=(1,)
+        )
+        lhs.index_expr = base
+        rhs = TritonCSEVariable("tmp1", ValueRanges.unknown(), torch.int64, shape=(1,))
+        rhs.index_expr = bound
+        predicate = TritonCSEVariable(
+            "tmp2", ValueRanges.unknown(), torch.bool, shape=(1,)
+        )
+        with config.patch({"triton.mask_aware_index_simplification": True}):
+            predicate.update_on_args("lt", (lhs, rhs), {})
+        self.assertEqual(predicate.mask_axioms, ())
+        with V.set_graph_handler(SimpleNamespace(sizevars=sizevars)):
+            self.assertEqual(
+                _simplify_index_with_mask_axioms(index, ranges, predicate.mask_axioms),
+                index,
+            )
+
     def test_simplify_index_in_vec_range(self):
         i = sympy.Symbol("i", integer=True, nonnegative=True)
 
@@ -1390,6 +1686,302 @@ class TestOptimizationHintWideUnbackedSubstitution(InductorTestCase):
 
 @instantiate_parametrized_tests
 class ReductionInvariantIndexingTests(InductorTestCase):
+    @unittest.skipIf(not HAS_CUDA_AND_TRITON, "requires CUDA and Triton")
+    @config.patch(
+        {
+            "force_disable_caches": True,
+            "test_configs.force_filter_reduction_configs": True,
+            "triton.cta_uniform_outer_reduction_loads": True,
+            "triton.max_tiles": 1,
+            "triton.persistent_reductions": False,
+            "split_reductions": False,
+        }
+    )
+    def test_cta_uniform_outer_load_short_and_long_reductions(self):
+        def fn(value, scale):
+            return (value * scale[:, :, None]).sum(dim=0)
+
+        for reduction_rows, output_rows in (
+            (33, 63),
+            (4095, 64),
+            (4096, 64),
+            (4097, 63),
+            (4097, 64),
+        ):
+            with self.subTest(reduction_rows=reduction_rows, output_rows=output_rows):
+                inputs = (
+                    torch.randn(reduction_rows, output_rows, 128, device=GPU_TYPE),
+                    torch.randn(reduction_rows, output_rows, device=GPU_TYPE),
+                )
+                with config.patch({"triton.cta_uniform_outer_reduction_loads": False}):
+                    reference, native = run_and_get_kernels(
+                        torch.compile(fn, fullgraph=True), *inputs, remove_quote=True
+                    )
+                actual, narrowed = run_and_get_kernels(
+                    torch.compile(fn, fullgraph=True), *inputs, remove_quote=True
+                )
+                self.assertEqual(reference, actual, atol=0, rtol=0)
+                self.assertEqual(1, len(native))
+                self.assertEqual(1, len(narrowed))
+                if reduction_rows < 4096 or output_rows == 63:
+                    self.assertEqual(native[0], narrowed[0])
+                else:
+                    self.assertNotEqual(native, narrowed)
+                    FileCheck().check_not("_cta_uniform").run(native[0])
+                    FileCheck().check("if 128 % XBLOCK == 0:").check_regex(
+                        r"x\d+_cta_uniform = xoffset // 128"
+                    ).check_regex(r"tl\.load\([^\n]*_cta_uniform").run(narrowed[0])
+
+    @unittest.skipIf(not HAS_CUDA_AND_TRITON, "requires CUDA and Triton")
+    @config.patch(
+        {
+            "force_disable_caches": True,
+            "test_configs.force_filter_reduction_configs": True,
+            "triton.cta_uniform_outer_reduction_loads": True,
+            "triton.max_tiles": 1,
+            "triton.persistent_reductions": False,
+            "split_reductions": False,
+        }
+    )
+    def test_cta_uniform_outer_load_rejects_lane_varying_and_pointwise(self):
+        def lane_varying(value, scale):
+            return (value * scale.T[None, :, :]).sum(dim=0)
+
+        def pointwise(value, scale):
+            return value * scale[:, :, None]
+
+        value = torch.randn(4097, 64, 128, device=GPU_TYPE)
+        for fn, scale in (
+            (lane_varying, torch.randn(128, 64, device=GPU_TYPE)),
+            (pointwise, torch.randn(4097, 64, device=GPU_TYPE)),
+        ):
+            with self.subTest(fn=fn.__name__):
+                with config.patch({"triton.cta_uniform_outer_reduction_loads": False}):
+                    reference, native = run_and_get_kernels(
+                        torch.compile(fn, fullgraph=True),
+                        value,
+                        scale,
+                        remove_quote=True,
+                    )
+                actual, narrowed = run_and_get_kernels(
+                    torch.compile(fn, fullgraph=True), value, scale, remove_quote=True
+                )
+                self.assertEqual(reference, actual, atol=0, rtol=0)
+                self.assertEqual(native, narrowed)
+
+    @unittest.skipIf(not HAS_CUDA_AND_TRITON, "requires CUDA and Triton")
+    @config.patch(
+        {
+            "force_disable_caches": True,
+            "test_configs.force_filter_reduction_configs": True,
+            "triton.cta_uniform_outer_reduction_loads": True,
+            "triton.max_tiles": 1,
+            "triton.persistent_reductions": False,
+            "split_reductions": False,
+        }
+    )
+    def test_cta_uniform_outer_load_row_independent_and_predicated(self):
+        def row_independent(value, scale):
+            return (value * scale[None, :, None]).sum(dim=0)
+
+        def masked(value, scale, predicate):
+            return torch.where(predicate[:, :, None], value * scale[:, :, None], 0).sum(
+                dim=0
+            )
+
+        value = torch.randn(4097, 64, 128, device=GPU_TYPE)
+        inputs = (
+            (row_independent, (value, torch.randn(64, device=GPU_TYPE))),
+            (
+                masked,
+                (
+                    value,
+                    torch.randn(4097, 64, device=GPU_TYPE),
+                    torch.rand(4097, 64, device=GPU_TYPE) > 0.5,
+                ),
+            ),
+        )
+        for fn, args in inputs:
+            with self.subTest(fn=fn.__name__):
+                with config.patch({"triton.cta_uniform_outer_reduction_loads": False}):
+                    reference, native = run_and_get_kernels(
+                        torch.compile(fn, fullgraph=True), *args, remove_quote=True
+                    )
+                actual, narrowed = run_and_get_kernels(
+                    torch.compile(fn, fullgraph=True), *args, remove_quote=True
+                )
+                self.assertEqual(reference, actual, atol=0, rtol=0)
+                self.assertEqual(1, len(native))
+                self.assertEqual(1, len(narrowed))
+                if fn is row_independent:
+                    self.assertEqual(native, narrowed)
+                else:
+                    self.assertNotEqual(native, narrowed)
+                    FileCheck().check("_cta_uniform").check_regex(
+                        r"tl\.load\([^\n]*_cta_uniform"
+                    ).run(narrowed[0])
+
+    @unittest.skipIf(not HAS_CUDA_AND_TRITON, "requires CUDA and Triton")
+    @config.patch(
+        {
+            "force_disable_caches": True,
+            "test_configs.force_filter_reduction_configs": True,
+            "triton.cta_uniform_outer_reduction_loads": True,
+            "triton.max_tiles": 1,
+            "triton.persistent_reductions": False,
+            "split_reductions": False,
+        }
+    )
+    def test_cta_uniform_outer_load_masked_bool(self):
+        def fn(value, predicate):
+            padded = torch.nn.functional.pad(predicate, (0, 0, 1, 0))
+            return (value * padded[:, :, None]).sum(dim=0)
+
+        inputs = (
+            torch.randn(4097, 64, 128, device=GPU_TYPE),
+            torch.rand(4096, 64, device=GPU_TYPE) > 0.5,
+        )
+        with config.patch({"triton.cta_uniform_outer_reduction_loads": False}):
+            reference, native = run_and_get_kernels(
+                torch.compile(fn, fullgraph=True), *inputs, remove_quote=True
+            )
+        actual, narrowed = run_and_get_kernels(
+            torch.compile(fn, fullgraph=True), *inputs, remove_quote=True
+        )
+        self.assertEqual(reference, actual, atol=0, rtol=0)
+        self.assertEqual(1, len(native))
+        self.assertEqual(1, len(narrowed))
+        self.assertNotEqual(native, narrowed)
+        FileCheck().check("_cta_uniform").check_regex(
+            r"tl\.load\([^\n]*_cta_uniform"
+        ).run(narrowed[0])
+
+    @unittest.skipIf(not HAS_CUDA_AND_TRITON, "requires CUDA and Triton")
+    @config.patch(
+        {
+            "force_disable_caches": True,
+            "test_configs.force_filter_reduction_configs": True,
+            "triton.cta_uniform_outer_reduction_loads": True,
+            "triton.max_tiles": 1,
+            "triton.persistent_reductions": False,
+            "split_reductions": False,
+        }
+    )
+    def test_cta_uniform_outer_load_dynamic_shapes_emit(self):
+        def fn(value, scale):
+            return (value * scale[:, :, None]).sum(dim=0)
+
+        for reduction_rows in (33, 4096, 4097):
+            with self.subTest(reduction_rows=reduction_rows):
+                inputs = (
+                    torch.randn(reduction_rows, 64, 128, device=GPU_TYPE),
+                    torch.randn(reduction_rows, 64, device=GPU_TYPE),
+                )
+                torch._dynamo.mark_dynamic(inputs[0], 0)
+                torch._dynamo.mark_dynamic(inputs[1], 0)
+                with config.patch({"triton.cta_uniform_outer_reduction_loads": False}):
+                    reference, native = run_and_get_kernels(
+                        torch.compile(fn, fullgraph=True),
+                        *inputs,
+                        remove_quote=True,
+                    )
+                actual, narrowed = run_and_get_kernels(
+                    torch.compile(fn, fullgraph=True),
+                    *inputs,
+                    remove_quote=True,
+                )
+                self.assertEqual(reference, actual, atol=0, rtol=0)
+                if reduction_rows < 4096:
+                    self.assertEqual(native, narrowed)
+                else:
+                    self.assertNotEqual(native, narrowed)
+                    self.assertTrue(any("_cta_uniform" in code for code in narrowed))
+
+    def test_cta_uniform_outer_load_unproved_divisor_stays_native(self):
+        xindex = sympy.Symbol("xindex", integer=True, nonnegative=True)
+        xoffset = sympy.Symbol("xoffset", integer=True, nonnegative=True)
+        divisor = sympy.Symbol("divisor", integer=True, positive=True)
+        root = SimpleNamespace(
+            index_sym=lambda: xindex,
+            block_offset=lambda: xoffset,
+        )
+        symbolic = SimpleNamespace(expr=FloorDiv(xindex, divisor), root=root)
+        proven = SimpleNamespace(expr=FloorDiv(xindex, 128), root=root)
+
+        self.assertIsNone(TritonKernel._cta_uniform_floor_div_rewrite(symbolic))
+        self.assertEqual(
+            TritonKernel._cta_uniform_floor_div_rewrite(proven),
+            (FloorDiv(xoffset, 128), sympy.Integer(128)),
+        )
+
+    @unittest.skipIf(not HAS_CUDA_AND_TRITON, "requires CUDA and Triton")
+    @config.patch(
+        {
+            "force_disable_caches": True,
+            "test_configs.force_filter_reduction_configs": True,
+            "triton.cta_uniform_outer_reduction_loads": True,
+            "triton.max_tiles": 2,
+            "triton.persistent_reductions": False,
+            "split_reductions": False,
+        }
+    )
+    def test_cta_uniform_outer_load_requires_single_tile(self):
+        def fn(value, scale):
+            return (value * scale[:, :, None]).sum(dim=0)
+
+        inputs = (
+            torch.randn(4097, 64, 128, device=GPU_TYPE),
+            torch.randn(4097, 64, device=GPU_TYPE),
+        )
+        with config.patch({"triton.cta_uniform_outer_reduction_loads": False}):
+            reference, native = run_and_get_kernels(
+                torch.compile(fn, fullgraph=True), *inputs, remove_quote=True
+            )
+        actual, narrowed = run_and_get_kernels(
+            torch.compile(fn, fullgraph=True), *inputs, remove_quote=True
+        )
+
+        self.assertEqual(reference, actual, atol=0, rtol=0)
+        self.assertEqual(native, narrowed)
+        FileCheck().check_not("_cta_uniform").run(narrowed[0])
+
+    @unittest.skipIf(not HAS_CUDA_AND_TRITON, "requires CUDA and Triton")
+    @config.patch(
+        {
+            "force_disable_caches": True,
+            "test_configs.force_filter_reduction_configs": True,
+            "triton.cta_uniform_outer_reduction_loads": True,
+            "triton.max_tiles": 1,
+            "triton.persistent_reductions": True,
+            "split_reductions": False,
+        }
+    )
+    def test_cta_uniform_outer_load_rejects_persistent_reduction(self):
+        def fn(value, scale):
+            return (value * scale[:, :, None]).sum(dim=0)
+
+        inputs = (
+            torch.randn(33, 64, 128, device=GPU_TYPE),
+            torch.randn(33, 64, device=GPU_TYPE),
+        )
+        with patch(
+            "torch._inductor.codegen.triton._CTA_UNIFORM_OUTER_REDUCTION_MIN_NUMEL",
+            1,
+        ):
+            with config.patch({"triton.cta_uniform_outer_reduction_loads": False}):
+                reference, native = run_and_get_kernels(
+                    torch.compile(fn, fullgraph=True), *inputs, remove_quote=True
+                )
+            actual, narrowed = run_and_get_kernels(
+                torch.compile(fn, fullgraph=True), *inputs, remove_quote=True
+            )
+
+        self.assertEqual(reference, actual, atol=0, rtol=0)
+        self.assertEqual(native, narrowed)
+        FileCheck().check("@triton_heuristics.persistent_reduction").check_not(
+            "_cta_uniform"
+        ).run(narrowed[0])
+
     @unittest.skipIf(not HAS_CUDA_AND_TRITON, "requires CUDA and Triton")
     @parametrize("persistent_reductions", [False, True])
     def test_reduction_invariant_masked_index_load(self, persistent_reductions):
