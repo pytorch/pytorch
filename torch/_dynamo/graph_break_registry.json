@@ -4362,6 +4362,14 @@
   "GB8553": [
     {
       "Gb_type": "Replacing an instance dictionary with pending mutations",
+      "Context": "source __dict__ rebound={rebound}, pending target writes={names}",
+      "Explanation": "Dynamo cannot replay the dictionary replacement and pending mutations in order.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    },
+    {
+      "Gb_type": "Replacing an instance dictionary with pending mutations",
       "Context": "pending mutations={names}",
       "Explanation": "Dynamo cannot preserve mutations of the previous instance dictionary.",
       "Hints": [
@@ -7730,6 +7738,28 @@
       "Context": "dict_vt.python_type_name()",
       "Explanation": "Dynamo cannot access this dictionary view's owner storage.",
       "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
+  "GB4121": [
+    {
+      "Gb_type": "Cannot reconstruct a live container iterator",
+      "Context": "reason",
+      "Explanation": "Rebuilding the iterator could change its backing container or the mutations it observes.",
+      "Hints": [
+        "Consume the iterator before returning or reaching a graph break, or create it outside torch.compile.",
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
+  "GB2849": [
+    {
+      "Gb_type": "Slot lookup after a class mutation",
+      "Context": "slot={name}",
+      "Explanation": "Dynamo cannot resolve a slot while its descriptor or lookup hook has a pending class write.",
+      "Hints": [
+        "Move the class write outside the compiled region.",
         "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
       ]
     }

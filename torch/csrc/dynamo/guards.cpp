@@ -3106,6 +3106,42 @@ class NO_HASATTR : public LeafGuard {
   py::object _attr_name;
 };
 
+// Check the native slot directly, without invoking custom attribute lookup.
+class SLOT_PRESENCE : public LeafGuard {
+ public:
+  SLOT_PRESENCE(
+      RootGuardManager* root,
+      py::str name,
+      bool present,
+      py::object verbose_code_parts,
+      py::object user_stack)
+      : LeafGuard(root, std::move(verbose_code_parts), std::move(user_stack)),
+        name_(std::move(name)),
+        present_(present) {}
+
+  bool check_nopybind(PyObject* value) override {
+    THPObjectPtr member(THP_PyObject_LookupMember(value, name_.ptr()));
+    if (!member) {
+      return false;
+    }
+    THPObjectPtr result(Py_TYPE(member.get())
+                            ->tp_descr_get(
+                                member.get(),
+                                value,
+                                reinterpret_cast<PyObject*>(Py_TYPE(value))));
+    if (result) {
+      return present_;
+    }
+    const bool absent = PyErr_ExceptionMatches(PyExc_AttributeError);
+    PyErr_Clear();
+    return absent && !present_;
+  }
+
+ private:
+  py::str name_;
+  bool present_;
+};
+
 // Checks that dict contains or does not contain a key. This happens for
 // PythonSysModulesVariable tracker.
 // TODO(janimesh) - Check if we can use DictGuardManager. The downside could be
@@ -9421,6 +9457,8 @@ PyObject* torch_c_dynamo_guards_init() {
       py_m, "LAMBDA_GUARD")
       .def(py::init<RootGuardManager*, py::function, py::list, py::object>())
       .def("__call__", &LAMBDA_GUARD::check);
+  py::class_<SLOT_PRESENCE, LeafGuard, std::shared_ptr<SLOT_PRESENCE>>(
+      py_m, "SLOT_PRESENCE");
   py::class_<
       ORDERED_DICT_ORDER_MATCH,
       LeafGuard,
@@ -10126,6 +10164,20 @@ PyObject* torch_c_dynamo_guards_init() {
             self.add_leaf_guard(std::make_shared<NO_HASATTR>(
                 self.get_root(),
                 std::move(attr_name),
+                std::move(verbose_code_parts),
+                std::move(user_stack)));
+          })
+      .def(
+          "add_slot_presence_guard",
+          [](GuardManager& self,
+             py::str name,
+             bool present,
+             py::object verbose_code_parts,
+             py::object user_stack) {
+            self.add_permitted_leaf_guard(std::make_shared<SLOT_PRESENCE>(
+                self.get_root(),
+                std::move(name),
+                present,
                 std::move(verbose_code_parts),
                 std::move(user_stack)));
           })

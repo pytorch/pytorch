@@ -89,6 +89,14 @@ def _call_raw_classmethod_descriptor(x):
     return x + len(_RAW_DESCRIPTOR_TARGET(dict, ("a", "b")))
 
 
+class _SlottedBase:
+    __slots__ = ("value",)
+
+
+class _SlottedInput(_SlottedBase):
+    __slots__ = ("value", "other")
+
+
 def _through_act(x):
     return _act(x) + 1
 
@@ -740,6 +748,33 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
             self.assertEqual(loaded(x), fn(x))
             with mock.patch.object(module, "_RAW_DESCRIPTOR_TARGET", replacement):
                 self.assertFalse(loaded.guard_check(x))
+
+    @parametrize("pending_write", (False, True))
+    @torch._dynamo.config.patch(caching_precompile=True)
+    def test_slot_binding_survives_serialization(self, pending_write):
+        if pending_write:
+
+            def fn(x, obj):
+                obj.value += 1
+                return x + obj.value
+        else:
+
+            def fn(x, obj):
+                return x + _SlottedInput.value.__get__(obj, _SlottedInput)
+
+        x, obj = torch.ones(1), _SlottedInput()
+        obj.value = obj.other = 1
+        _SlottedBase.value.__set__(obj, 1)
+        compiled = _aot_compile(fn, x, obj)
+        data = AOTCompiledFunction.serialize(compiled).serialized_data
+        loaded = AOTCompiledFunction.deserialize(data, guard_globals=globals())
+        self.assertTrue(loaded.guard_check(x, obj))
+        self.assertEqual(loaded(x, obj), x + (2 if pending_write else 1))
+        self.assertEqual(obj.value, 2 if pending_write else 1)
+        obj.value = 1
+        for replacement in (_SlottedInput.other, _SlottedBase.value):
+            with mock.patch.object(_SlottedInput, "value", replacement):
+                self.assertFalse(loaded.guard_check(x, obj))
 
     def test_default_guard_filter_drops_the_unserializable_types(self):
         filter_fn = precompile_package.default_guard_filter_fn

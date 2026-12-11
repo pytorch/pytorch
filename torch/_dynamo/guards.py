@@ -49,7 +49,7 @@ from weakref import ReferenceType
 import torch
 import torch.overrides
 import torch.utils._device
-from torch._C._dynamo import dict_has_unicode_key_table
+from torch._C._dynamo import _lookup_member_descriptor, dict_has_unicode_key_table
 from torch._C._dynamo.eval_frame import _invalidate_cache_entry, code_framelocals_names
 from torch._C._dynamo.guards import (
     check_obj_id,
@@ -512,6 +512,43 @@ def _mapping_proxy_mapping(value: object) -> object:
     return gc.get_referents(value)[0]
 
 
+def install_slot_binding_guard(
+    tx: InstructionTranslatorBase, source: Source, name: str
+) -> None:
+    if not _method_identity_guards_filtered(tx, binding_only=True):
+        install_guard(source.make_guard(GuardBuilder.ID_MATCH))
+        return
+    slot = tx.output.resolve_source_value(source)
+    if type(slot) is not types.MemberDescriptorType or slot.__name__ != name:
+        exc.unimplemented_identity("member descriptor bindings for pending slot writes")
+    create = functools.partial(
+        GuardBuilder.SLOT_BINDING, expected=(slot.__objclass__, name)
+    )
+    install_guard(source.make_guard(create))
+
+
+def _slot_binding_matches(value: object, expected: tuple[type, str]) -> bool:
+    # A native member's declaring type and name identify its field across processes.
+    return (
+        type(value) is types.MemberDescriptorType
+        and value.__objclass__ is expected[0]
+        and value.__name__ == expected[1]
+    )
+
+
+def _slot_is_set(value: object, name: str) -> bool | None:
+    slot = _lookup_member_descriptor(value, name)
+    if slot is None:
+        return None
+    try:
+        slot.__get__(value)
+    except AttributeError:
+        return False
+    except TypeError:
+        return None  # A borrowed slot does not apply to this receiver.
+    return True
+
+
 def _cow_tensor_matches(value: object, expected: object) -> bool:
     if not isinstance(expected, bool):
         return False
@@ -650,6 +687,7 @@ def _get_closure_vars() -> dict[str, object]:
             "___namedtuple_fields": lambda x: x._fields,
             "___get_torch_function_mode_stack_at": get_torch_function_mode_stack_at,
             "___get_current_stream": get_current_stream,
+            "___slot_is_set": _slot_is_set,
             "___cow_tensor_matches": _cow_tensor_matches,
             "___has_no_tangent": _has_no_tangent,
             "__math_isnan": math.isnan,
@@ -2629,6 +2667,44 @@ class GuardBuilder(GuardBuilderBase):
             self.get_guard_manager(guard).add_false_match_guard(
                 get_verbose_code_parts(code, guard), guard.user_stack
             )
+
+    @register_guard_check_spec(
+        get_metadata_fn=lambda guard, value: _guard_create_fn_keyword(
+            guard, "expected"
+        ),
+        eval_fn=_slot_binding_matches,
+    )
+    def SLOT_BINDING(self, guard: Guard, *, expected: tuple[type, str]) -> None:
+        owner, name = expected
+        code = f"{self.arg_ref(guard)} is the {name!r} member of {owner.__qualname__}"
+        key = f"{code} {id(owner)}"
+        if key in self.already_added_code_parts:
+            return
+        self.already_added_code_parts.add(key)
+        self._set_guard_export_info(guard, [code])
+        # A portable slot binding identifies its declaring class and field across processes.
+        self.get_guard_manager(guard).add_lambda_guard(  # noqa: LAMBDA_GUARD
+            functools.partial(_slot_binding_matches, expected=expected),
+            get_verbose_code_parts(code, guard),
+            guard.user_stack,
+        )
+
+    @register_guard_check_spec(
+        get_metadata_fn=lambda guard, value: (
+            _guard_create_fn_keyword(guard, "name"),
+            _guard_create_fn_keyword(guard, "present"),
+        ),
+        eval_fn=lambda value, metadata: _slot_is_set(value, metadata[0]) is metadata[1],
+    )
+    def SLOT_PRESENCE(self, guard: Guard, *, name: str, present: bool) -> None:
+        code = f"___slot_is_set({self.arg_ref(guard)}, {name!r}) is {present}"
+        if code in self.already_added_code_parts:
+            return
+        self.already_added_code_parts.add(code)
+        self._set_guard_export_info(guard, [code])
+        self.get_guard_manager(guard).add_slot_presence_guard(
+            name, present, get_verbose_code_parts(code, guard), guard.user_stack
+        )
 
     @register_guard_check_spec(
         get_metadata_fn=lambda guard, value: _try_is_cow_tensor(value),

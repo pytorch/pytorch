@@ -17,6 +17,8 @@ class GlobalStateGuard:
 class LeafGuard:
     def verbose_code_parts(self) -> list[str]: ...
 
+class SLOT_PRESENCE(LeafGuard): ...
+
 class ORDERED_DICT_ORDER_MATCH(LeafGuard):
     def __init__(
         self,
@@ -247,6 +249,13 @@ class GuardManager:
     def add_lambda_guard(
         self,
         user_lambda: Callable[..., Any],
+        verbose_code_parts: list[str],
+        user_stack: traceback.StackSummary | None,
+    ) -> None: ...
+    def add_slot_presence_guard(
+        self,
+        name: str,
+        present: bool,
         verbose_code_parts: list[str],
         user_stack: traceback.StackSummary | None,
     ) -> None: ...
