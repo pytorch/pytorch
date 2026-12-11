@@ -831,6 +831,7 @@ class MixOrderReduction:
             not in (
                 ReductionHint.INNER,
                 ReductionHint.DEFAULT,
+                ReductionHint.OUTER_NO_SPLIT,
             )
             for subnode in contiguous_node.get_nodes()
             if subnode.is_reduction()
