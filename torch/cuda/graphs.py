@@ -521,7 +521,7 @@ class _RetainedCallbacks:
 # (an inductor or NCCL capture); registering a hook is the opt-in. Keyed by RemovableHandle id.
 # The fan-out (_run_global_hooks) swallows per-hook errors so one consumer cannot break a graph
 # lifecycle step for another -- unlike the per-graph hooks, whose errors propagate to the owner
-# (unless logged and suppressed while unwinding an exception in torch.cuda.graph.__exit__).
+# (unless suppressed while unwinding an exception in torch.cuda.graph.__exit__).
 _global_capture_start_hooks: OrderedDict[int, Callable[[CUDAGraph], None]] = (
     OrderedDict()
 )
@@ -690,9 +690,6 @@ class CUDAGraph(_CUDAGraph):
     _recorded_exec_ids: set[int]
     _keep_graph: bool
     _capture_device: int | None
-    # Set when end_capture_to_conditional_node() fails during unwinding so
-    # graph.__exit__ skips retrying capture_end() on the parent stream.
-    _conditional_capture_failed: bool
     # User hooks fired by capture_begin / capture_end / instantiate (see register_*_hook).
     _capture_start_hooks: dict[int, Callable[[CUDAGraph], None]]
     _capture_end_hooks: dict[int, Callable[[CUDAGraph], None]]
@@ -723,7 +720,6 @@ class CUDAGraph(_CUDAGraph):
         instance._recorded_exec_ids = set()
         instance._keep_graph = keep_graph
         instance._capture_device = None
-        instance._conditional_capture_failed = False
         # OrderedDict (not dict): RemovableHandle weak-references the mapping.
         instance._capture_start_hooks = OrderedDict()
         instance._capture_end_hooks = OrderedDict()
@@ -990,7 +986,6 @@ class CUDAGraph(_CUDAGraph):
             self._tracker = None
         if _is_mem_pool(pool):
             torch.cuda.memory._check_mem_pool_device(pool, torch.cuda.current_device())
-        self._conditional_capture_failed = False
         super().capture_begin(
             pool=_get_pool_id(pool), capture_error_mode=capture_error_mode
         )
@@ -1150,7 +1145,6 @@ class CUDAGraph(_CUDAGraph):
         self._capture_graph_id = None
         self._remapped_exec_id = None
         self._capture_device = None
-        self._conditional_capture_failed = False
         super().reset()
 
     def pool(self) -> _POOL_HANDLE:
@@ -1612,11 +1606,14 @@ class graph:
     See :ref:`CUDA Graphs <cuda-graph-semantics>` for a general introduction,
     detailed use, and constraints.
 
-    If an exception is raised inside the ``with`` block, any secondary
-    ``Exception`` from ``capture_end()`` (including ``capture_end_pre()``,
-    ``instantiate()``, or capture-end hooks) is logged on the
-    ``torch.cuda.graphs`` logger (at ``WARNING`` if ``self.capture_stream`` is
-    still capturing, otherwise ``DEBUG``) and the block's exception propagates.
+    If an exception is raised inside the ``with`` block and ``capture_end()``
+    fails during cleanup, ``capture_end_pre()`` is retried on the capture stream
+    (``stream`` if given, otherwise the internal side stream) if the block
+    switched streams. Any secondary ``Exception`` from ``capture_end()`` (or
+    from the ``capture_end_pre()`` retry) is logged on the ``torch.cuda.graphs``
+    logger (best-effort; at ``WARNING`` if the capture stream is still capturing
+    or its state cannot be queried, otherwise ``DEBUG``) and the block's
+    exception propagates.
 
     Arguments:
         cuda_graph (torch.cuda.CUDAGraph): Graph object used for capture.
@@ -1916,26 +1913,38 @@ class graph:
                 # Preserve an exception raised inside the with-block rather than
                 # masking it with a secondary capture_end() Exception.
                 if isinstance(exc, Exception) and args and args[0] is not None:
-                    # If the body switched streams before raising, retry capture_end()
-                    # on self.capture_stream so CUDA capture actually terminates.
+                    cleanup_exc: Exception | None = exc
+                    cleanup_msg = "CUDA graph capture_end() failed while unwinding an earlier exception"
                     try:
-                        cond_failed = self.cuda_graph._conditional_capture_failed
-                        self.cuda_graph._conditional_capture_failed = False
-                        if (
+                        switched_stream = (
                             torch.cuda.current_stream() != self.capture_stream
-                            and not cond_failed
-                        ):
-                            with torch.cuda.stream(self.capture_stream):
-                                self.cuda_graph.capture_end()
+                        )
                     except Exception:
-                        pass
+                        switched_stream = False
+                    if switched_stream:
+                        # Retry only capture_end_pre() (not hooks/instantiate) on
+                        # self.capture_stream to abort capture without completing it.
+                        try:
+                            with torch.cuda.stream(self.capture_stream):
+                                self.cuda_graph.capture_end_pre()
+                            cleanup_exc = None
+                            cleanup_msg = (
+                                "CUDA graph capture_end() failed on switched stream; "
+                                "aborted capture on capture stream"
+                            )
+                        except Exception as retry_exc:
+                            cleanup_exc = retry_exc
+                    still_capturing = True
                     try:
                         with torch.cuda.stream(self.capture_stream):
                             still_capturing = torch.cuda.is_current_stream_capturing()
+                    except Exception:
+                        pass
+                    try:
                         log_fn = log.warning if still_capturing else log.debug
                         log_fn(
-                            "CUDA graph capture_end() failed while unwinding an earlier exception",
-                            exc_info=True,
+                            cleanup_msg,
+                            exc_info=cleanup_exc if cleanup_exc is not None else exc,
                         )
                     except Exception:
                         pass

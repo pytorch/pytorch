@@ -290,6 +290,16 @@ void CUDAGraph::capture_end_pre() {
   TORCH_CHECK(stream.stream() == capture_stream_.stream(),
               "Capture must end on the same stream it began on.");
 
+#if !defined(USE_ROCM) && (defined(CUDA_VERSION) && CUDA_VERSION >= 12040)
+  // Do not call cudaStreamEndCapture on the parent stream if a conditional
+  // node capture is still active or failed to end; calling EndCapture after a
+  // failed conditional EndCapture can segfault or hang in the CUDA driver.
+  TORCH_CHECK(
+      conditional_graph_capture_ids_.empty(),
+      "Cannot end parent CUDA graph capture while a conditional node capture "
+      "is still active or failed to end.");
+#endif
+
   // Capture is over once cudaStreamEndCapture returns (success or failure).
   // Clear bookkeeping before propagating the return status so watchdog-side
   // checks cannot observe stale "capture active" state on error paths.

@@ -4366,6 +4366,9 @@ print(json.dumps({"result": result, "frees_during": during, "frees_after": frees
         torch.cuda.empty_cache()
         self.assertEqual(torch.cuda.memory_reserved(), reserved_before)
 
+    # Unlike the neighboring failed-capture tests, these three tests do not use
+    # RNG or memory_reserved() checks and pass on Windows SM >= 8.9 (verified on
+    # SM 12.0), so xfailCUDAIfSM89OrLaterOnWindows is intentionally omitted.
     @skipIfRocmVersionLessThan((7, 14))
     @unittest.skipIf(
         not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
@@ -4403,6 +4406,8 @@ print(json.dumps({"result": result, "frees_during": during, "frees_after": frees
                     torch.cuda.set_stream(other_stream)
                     raise ValueError("boom")
         self.assertEqual([r.levelno for r in logs.records], [logging.DEBUG])
+        self.assertIn("aborted capture on capture stream", "\n".join(logs.output))
+        self.assertFalse(g.has_graph_exec())
         self.assertEqual(torch.cuda.current_stream(), caller_stream)
         with torch.cuda.stream(torch.cuda.graph.default_capture_stream):
             self.assertFalse(torch.cuda.is_current_stream_capturing())
@@ -4423,15 +4428,17 @@ print(json.dumps({"result": result, "frees_during": during, "frees_after": frees
     )
     def test_graph_capture_preserves_body_exception_when_diagnostic_fails(self):
         g = torch.cuda.CUDAGraph()
-        with patch(
-            "torch.cuda.is_current_stream_capturing",
-            side_effect=RuntimeError("diag failed"),
-        ):
-            with self.assertRaisesRegex(
-                torch.AcceleratorError, "(cuda|hip)ErrorStreamCaptureUnsupported"
-            ) as cm:
-                with torch.cuda.graph(g):
-                    torch.cuda.synchronize()
+        with self.assertLogs("torch.cuda.graphs", level="WARNING") as logs:
+            with patch(
+                "torch.cuda.is_current_stream_capturing",
+                side_effect=RuntimeError("diag failed"),
+            ):
+                with self.assertRaisesRegex(
+                    torch.AcceleratorError, "(cuda|hip)ErrorStreamCaptureUnsupported"
+                ) as cm:
+                    with torch.cuda.graph(g):
+                        torch.cuda.synchronize()
+        self.assertEqual([r.levelno for r in logs.records], [logging.WARNING])
         self.assertIsNone(cm.exception.__context__)
         with torch.cuda.stream(torch.cuda.graph.default_capture_stream):
             self.assertFalse(torch.cuda.is_current_stream_capturing())
