@@ -419,7 +419,7 @@ class SizeVarAllocator:
 
         def remove_zero_terms(base, divisor):
             """Symbols smaller than the divisor are zero"""
-            if not statically_known(base >= 0):
+            if not statically_known(base >= 0) or not statically_known(divisor > 0):
                 return base
 
             for v in base.free_symbols:
@@ -427,7 +427,7 @@ class SizeVarAllocator:
                     rest = sympy.Wild("_rest", exclude=[v])
                     m = base.match(v + rest)
                     if m and v not in m[rest].free_symbols:
-                        gcd = safe_gcd(m[rest], divisor)
+                        gcd = sympy.Abs(safe_gcd(m[rest], divisor))
                         if statically_known(v < gcd):
                             base = m[rest]
             return base
