@@ -532,15 +532,30 @@ def from_blocked(input, input_scales, blocksize) -> torch.Tensor:
     return output_scales
 
 def from_blocked_format(
-    x_mxfp8,
+    qdata,
     scales_unswizzled,
     blocksize=32,
     swizzle_type: SwizzleType = SwizzleType.NO_SWIZZLE,
 ):
+    # Decode packed values before deswizzling so scales use the logical width.
+    if qdata.dtype == torch.float4_e2m1fn_x2:
+        packed_bytes = qdata.view(torch.uint8)
+        unpacked_codes = torch.stack(
+            (packed_bytes & 0xF, packed_bytes >> 4), dim=-1
+        ).flatten(-2)
+        x_f32 = _floatx_unpacked_to_f32(unpacked_codes, FP4_EBITS, FP4_MBITS)
+    else:
+        if qdata.dtype != torch.float8_e4m3fn:
+            raise ValueError(f"unsupported qdata dtype: {qdata.dtype}")
+        x_f32 = qdata.to(torch.float)
+
     if swizzle_type == SwizzleType.SWIZZLE_32_4_4:
-        scales_unswizzled = from_blocked(
-            x_mxfp8, scales_unswizzled.flatten(), blocksize
-        )
+        if x_f32.ndim == 3:
+            scales_unswizzled = from_blocked_3d(x_f32, scales_unswizzled, blocksize)
+        else:
+            scales_unswizzled = from_blocked(
+                x_f32, scales_unswizzled.flatten(), blocksize
+            )
     elif swizzle_type != SwizzleType.NO_SWIZZLE:
         raise ValueError(f"unsupported MXFP swizzle type: {swizzle_type}")
 
@@ -548,7 +563,7 @@ def from_blocked_format(
     scales = torch.repeat_interleave(scales_unswizzled, blocksize, dim=-1)
 
     # de-scale and convert
-    x_f32 = x_mxfp8.to(torch.float) * scales.to(torch.float)
+    x_f32 = x_f32 * scales.to(torch.float)
     return x_f32.to(torch.bfloat16)
 
 def from_blocked_3d(input, input_scales, blocksize) -> torch.Tensor:
