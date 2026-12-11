@@ -11,7 +11,7 @@ from torch._dynamo.exc import BackendCompilerFailed
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch._inductor import config
 from torch._inductor.async_compile import AsyncCompile
-from torch._inductor.autows_utils import has_two_ctas, meta_ws_enabled
+from torch._inductor.autows_utils import has_meta_ws, has_two_ctas, meta_ws_enabled
 from torch._inductor.codegen import simd
 from torch._inductor.graph import GraphLowering
 from torch._inductor.heuristics.registry import (
@@ -1301,6 +1301,57 @@ class TestBlackwellTMALoadFusion(TestCase):
         torch.testing.assert_close(actual, expected, atol=1e-1, rtol=1e-1)
 
         _check_tma_descriptors(code[0], "triton_tem_fused", ".load([", host_side_tma)
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
+    @parametrize("K", (64, 128))
+    def test_blackwell_addmm_two_ctas_single_k_tile_no_epilogue_tma_load(self, K: int):
+        """A 2-CTA template whose K fits in one BLOCK_K tile loads the bias
+        with tl.load, as autoWS can hang on it with a TMA-loaded epilogue
+        input; with two K tiles the bias is TMA-loaded."""
+
+        if not (has_meta_ws() and has_two_ctas()):
+            self.skipTest("Need Meta Triton with AutoWS and two-CTA dot support")
+        from triton import knobs
+
+        def fn(bias, x, W):
+            return torch.addmm(bias, x, W.T)
+
+        M, N = 512, 256
+        x = torch.randn(M, K, dtype=torch.bfloat16, device=GPU_TYPE)
+        W = torch.randn(N, K, dtype=torch.bfloat16, device=GPU_TYPE)
+        bias = torch.randn(N, dtype=torch.bfloat16, device=GPU_TYPE)
+        test_config = BlackwellGPUGemmConfig(
+            128, 128, 64, 3, 4, warp_specialize=True, flatten=False
+        )
+        # The template heuristic snapshots the compiler knob at import time.
+        with (
+            knobs.nvidia.scope(),
+            mock.patch("torch._inductor.heuristics.template.triton.USE_META_WS", True),
+        ):
+            knobs.nvidia.use_meta_ws = True
+            actual, code = self._run_with_mm_config(
+                fn,
+                (bias, x, W),
+                test_config,
+                autows=(1, True),
+                dynamic=False,
+                compile_threads=1,
+                max_autotune_gemm_search_space="DEFAULT",
+                **{
+                    "triton.enable_template_autows": True,
+                    "triton.enable_template_tma_store": True,
+                    "triton.enable_tma_load_for_template_epilogue": True,
+                    "triton.enable_host_side_tma": False,
+                },
+            )
+        torch.testing.assert_close(actual, fn(bias, x, W), atol=1e-1, rtol=1e-1)
+        self.assertIn("USE_META_WS : tl.constexpr = True", code[0])
+        self.assertIn("TWO_CTAS : tl.constexpr = True", code[0])
+        loads = re.search(r"tma_descriptor\d+\.load\(\[", code[0]) is not None
+        self.assertEqual(loads, K > 64, code[0])
 
     @staticmethod
     @contextlib.contextmanager
