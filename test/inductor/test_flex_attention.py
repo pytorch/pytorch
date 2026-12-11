@@ -59,6 +59,7 @@ from torch.testing._internal.common_cuda import (
     IS_SM10X,
     PLATFORM_SUPPORTS_BF16,
     PLATFORM_SUPPORTS_FP8,
+    with_tf32_off,
 )
 from torch.testing._internal.common_device_type import (
     dtypes,
@@ -11285,6 +11286,7 @@ class TestPagedAttention(InductorTestCase):
     @dtypesIfCUDA(*device_configs["cuda"].dtypes)
     @dtypesIfXPU(*device_configs["xpu"].dtypes)
     @common_utils.parametrize("score_mod", test_score_mods)
+    @with_tf32_off
     def test_paged_builtin_score_mods(
         self, device, dtype: torch.dtype, score_mod: Callable
     ):
