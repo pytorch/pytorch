@@ -1760,7 +1760,7 @@ class TestVarlenAttentionCUDA(_VarlenVsSdpaMixin, NNTestCase):
             )
 
         if backend == "fa4":
-            # Paged decode and contiguous prefill use different FA4 kernels.
+            # Paged and contiguous-KV decode can select different FA4 kernels.
             golden, _, threshold = decode_golden(
                 q_packed,
                 k_real_packed,
@@ -1792,7 +1792,7 @@ class TestVarlenAttentionCUDA(_VarlenVsSdpaMixin, NNTestCase):
             self.assertEqual(output_out.data_ptr(), out_buf.data_ptr())
             self.assertEqual(out_buf, output_paged)
 
-        # compile the lower level aten op (FA3 only, will cause graph break)
+        # compile the lower level aten op (FA3/FA4, will cause graph break)
         if compile and backend != "fa2":
             compiled_aten_op = torch.compile(
                 torch.ops.aten._flash_attention_forward_no_dropout_inplace
