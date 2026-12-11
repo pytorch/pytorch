@@ -377,6 +377,7 @@ class SpeculationLog:
     # instead of tracing it. Set when we detect that such an intermediate
     # leaks as a graph output with requires_grad=True.
     graph_break_on_requires_grad_: bool = False
+    use_generic_tree_map: bool = False
 
     def restart(self) -> None:
         self.index = 0
@@ -2285,11 +2286,9 @@ class InstructionTranslatorBase(
         if i is None:
             return ConstantVariable.create(value=inst.argval)  # type: ignore[return-value]
         val = self._constants_cache[i]
-        if not val:
-            self._constants_cache[i] = ConstantVariable.create(value=inst.argval)  # type: ignore[call-overload]
-            val = self._constants_cache[i]
         if val is None:
-            raise AssertionError("expected val is not None to be true")
+            val = ConstantVariable.create_bytecode_literal(inst.argval)
+            self._constants_cache[i] = val
         return val
 
     def LOAD_CONST(self, inst: Instruction) -> None:
@@ -5459,9 +5458,9 @@ class InstructionTranslatorBase(
 
         self.inline_depth = inline_depth
         self.inconsistent_side_effects = False
-        self._constants_cache: list[ConstantVariable | SliceVariable | None] = [
-            None
-        ] * len(f_code.co_consts)
+        self._constants_cache: list[VariableTracker | None] = [None] * len(
+            f_code.co_consts
+        )
 
         self.is_trace_bytecode_log_enabled: bool | None = (
             trace_bytecode_log.isEnabledFor(logging.DEBUG)

@@ -72,7 +72,7 @@ from torch._C._functorch import (
 from torch._dynamo._code_source import _globals_module
 from torch._dynamo._function_pickler import FunctionPicklerBase
 from torch._dynamo._guard_check_specs import (
-    _constant_subclass_base_value,
+    _constant_subclass_converter,
     _guard_create_fn_keyword,
     _validate_default_subclass_metadata_guard,
     check_closure,
@@ -202,6 +202,7 @@ from .source import (
     NNModuleSource,
     NonSerializableSetGetItemSource,
     NumpyTensorSource,
+    ObjectHashSource,
     OptimizerSource,
     ScriptObjectQualifiedNameSource,
     ShapeEnvSource,
@@ -464,6 +465,12 @@ def uninteresting_files() -> set[str]:
     return {inspect.getfile(m) for m in mods}
 
 
+def _owned_tensor_storage(tensor: torch.Tensor) -> bool:
+    # External buffers can wrap overlapping memory in separate non-resizable storages.
+    with torch._C.DisableTorchFunction():
+        return tensor.untyped_storage().resizable()
+
+
 def _receiver_alias_pattern(receivers: tuple[object, ...]) -> tuple[int, ...]:
     positions: dict[int, int] = {}
     return tuple(
@@ -481,6 +488,7 @@ def _get_closure_vars() -> dict[str, object]:
         _CLOSURE_VARS = {
             "___check_type_id": check_type_id,
             "___receiver_alias_pattern": _receiver_alias_pattern,
+            "___owned_tensor_storage": _owned_tensor_storage,
             "___check_obj_id": check_obj_id,
             "___odict_getitem": collections.OrderedDict.__getitem__,
             "___key_to_id": key_to_id,
@@ -1579,6 +1587,15 @@ class GuardBuilder(GuardBuilderBase):
                     example_value=example_value,
                     guard_manager_enum=guard_manager_enum,
                 )
+        elif istype(source, ObjectHashSource):
+            if base_guard_manager is None:
+                raise AssertionError("base_guard_manager must not be None")
+            out = base_guard_manager.lambda_manager(
+                python_lambda=object.__hash__,
+                source=source_name,
+                example_value=example_value,
+                guard_manager_enum=guard_manager_enum,
+            )
         elif istype(source, NumpyTensorSource):
             if not base_guard_manager:  # to make mypy happy
                 raise AssertionError("base_guard_manager must not be None")
@@ -2774,9 +2791,9 @@ class GuardBuilder(GuardBuilderBase):
             self.EQUALS_MATCH(guard)
 
     @register_guard_check_spec(
-        get_metadata_fn=lambda guard, value: _constant_subclass_base_value(value),
+        get_metadata_fn=lambda guard, value: _constant_subclass_converter(value)(value),
         eval_fn=lambda value, metadata: constants_identical(
-            _constant_subclass_base_value(value), metadata
+            _constant_subclass_converter(value)(value), metadata
         ),
     )
     def CONSTANT_SUBCLASS_MATCH(self, guard: Guard) -> None:
@@ -2785,29 +2802,14 @@ class GuardBuilder(GuardBuilderBase):
         Extracts the base value using the base type's converter (e.g.,
         int.__int__) to avoid calling user-overridden __eq__.
         """
-        from .variables.user_defined import _CONSTANT_BASE_TYPES
-
         val = self.get(guard)
         ref = self.arg_ref(guard)
-
-        # Find the constant base type
-        base_type = None
-        for t in _CONSTANT_BASE_TYPES:
-            if isinstance(val, t):
-                base_type = t
-                break
-        if base_type is None:
-            raise AssertionError(f"No constant base type found for {type(val)}")
-
-        base_value = base_type(val)
-        code = [f"{base_type.__name__}({ref}) == {base_value!r}"]
+        convert = _constant_subclass_converter(val)
+        base_value = convert(val)
+        code = [f"{convert.__qualname__}({ref}) == {base_value!r}"]
 
         def check_fn(x: object) -> bool:
-            # Mirrors _constant_subclass_base_value: base_type is a union of
-            # int/float/str/complex, none of which typecheck against an opaque arg,
-            # but x is an instance of base_type by construction.
-            # pyrefly: ignore[bad-argument-type, no-matching-overload]
-            return base_type(x) == base_value
+            return convert(x) == base_value
 
         self.get_guard_manager(guard).add_lambda_guard(
             check_fn,
@@ -3166,6 +3168,23 @@ class GuardBuilder(GuardBuilderBase):
             aliases,
             get_verbose_code_parts(code, guard),
             guard.user_stack,
+        )
+
+    @skip_guard_check_spec
+    def TENSOR_STORAGE_DISJOINT(self, guard: Guard, other: Source) -> None:
+        if self.save_guards:
+            if name := get_local_source_name(other):
+                self.check_fn_manager.additional_used_local_vars.add(name)
+            if name := get_global_source_name(other):
+                self.check_fn_manager.additional_used_global_vars.add(name)
+        a, b = self.arg_ref(guard), self.arg_ref(other.name)
+        code = [
+            f"___owned_tensor_storage({a}) and ___owned_tensor_storage({b}) "
+            f"and not torch._C._overlaps({a}, {b})"
+        ]
+        self._set_guard_export_info(guard, code)
+        self.add_python_lambda_leaf_guard_to_root(
+            code, get_verbose_code_parts(code, guard)
         )
 
     # Multi-source guard (two inputs aliasing) — not expressible as a
@@ -5383,6 +5402,15 @@ class CheckFunctionManager:
                     )
                 if not all(type(x) is bool for x in filter_results):
                     raise AssertionError("All filter_results entries must be bool")
+                if any(
+                    not keep and guard.create_fn_name() == "TENSOR_STORAGE_DISJOINT"
+                    for keep, guard in zip(filter_results, sorted_guards)
+                ):
+                    from .exc import unimplemented_identity
+
+                    unimplemented_identity(
+                        "Guard filtering removed the required guard for nonoverlapping tensor storage"
+                    )
                 sorted_guards = [
                     guard for i, guard in enumerate(sorted_guards) if filter_results[i]
                 ]

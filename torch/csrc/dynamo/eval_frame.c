@@ -815,7 +815,21 @@ static PyObject* set_fullgraph_error_on_nested_compile_py(
   Py_RETURN_FALSE;
 }
 
+#if IS_PYTHON_3_14_PLUS && defined(Py_GIL_DISABLED)
+static PyObject* new_code(PyObject* dummy, PyObject* args) {
+  // Match compile(): Dynamo must preserve the identities of user constants.
+  _PyThreadStateImpl* tstate = (_PyThreadStateImpl*)PyThreadState_Get();
+  tstate->suppress_co_const_immortalization++;
+  PyObject* code = PyObject_CallObject((PyObject*)&PyCode_Type, args);
+  tstate->suppress_co_const_immortalization--;
+  return code;
+}
+#endif
+
 static PyMethodDef _methods[] = {
+#if IS_PYTHON_3_14_PLUS && defined(Py_GIL_DISABLED)
+    {"_new_code", new_code, METH_VARARGS, NULL},
+#endif
     {"set_eval_frame", set_eval_frame_py, METH_O, NULL},
     {"set_skip_guard_eval_unsafe", set_skip_guard_eval_unsafe, METH_O, NULL},
     {"get_eval_frame_callback", get_eval_frame_callback_py, METH_NOARGS, NULL},

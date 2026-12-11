@@ -259,6 +259,96 @@ class GetItemTests(torch._dynamo.test_case.TestCase):
         x = torch.randn(4, 8)
         self.assertEqual(fn(x), self._compile(fn, x))
 
+    def test_size_slice_index_order(self):
+        class Index:
+            def __init__(self, name, value, calls):
+                self.name, self.value, self.calls = name, value, calls
+
+            def __index__(self):
+                self.calls.append(self.name)
+                return self.value
+
+        def fn(x):
+            def take(step):
+                calls = []
+                bounds = slice(
+                    Index("start", 0, calls),
+                    Index("stop", 2, calls),
+                    Index("step", step, calls),
+                )
+                try:
+                    result = x.size()[bounds]
+                except ValueError:
+                    result = None
+                return result, calls
+
+            return x + 1, take(1), take(0)
+
+        x = torch.ones(2, 3)
+        expected = (x + 1, (x.size(), ["step", "start", "stop"]), (None, ["step"]))
+        self.assertEqual(fn(x), expected)
+        self.assertEqual(self._compile(fn, x), expected)
+
+    def test_slice_indices_callback_order(self):
+        class Index:
+            def __init__(self, value, calls):
+                self.value, self.calls = value, calls
+
+            def __index__(self):
+                self.calls.append(self.value)
+                return self.value
+
+        def fn(x, length, step):
+            calls = []
+            bounds = slice(Index(1, calls), Index(3, calls), Index(step, calls))
+            try:
+                result = bounds.indices(Index(length, calls))
+            except ValueError as exc:
+                result = str(exc)
+            return x + 1, result, calls
+
+        x = torch.ones(1)
+        for length, step, result, calls in [
+            (5, 2, (1, 3, 2), [5, 2, 1, 3]),
+            (5, 0, "slice step cannot be zero", [5, 0]),
+            (-1, 0, "length should not be negative", [-1]),
+        ]:
+            with self.subTest(length=length, step=step):
+                self.assertEqual(
+                    self._compile(fn, x, length, step), (x + 1, result, calls)
+                )
+
+    def test_slice_indices_normalizes_index_result(self):
+        class Number(int):
+            __slots__ = ()
+
+            def __lt__(self, other):
+                return True
+
+            def __eq__(self, other):
+                return True
+
+            def __int__(self):
+                raise AssertionError("called __int__")
+
+        class Index:
+            def __init__(self, value):
+                self.value = value
+
+            def __index__(self):
+                return self.value
+
+        def fn(x, index):
+            length = slice(1, 5).indices(index)
+            stride = slice(1, 5, index).indices(5)
+            return x + 1, length, stride
+
+        x = torch.ones(1)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        for value in (2, 3):
+            index = Index(Number(value))
+            self.assertEqual(compiled(x, index), fn(x, index))
+
     def test_size_bool_index(self):
         def fn(x):
             s = x.size()

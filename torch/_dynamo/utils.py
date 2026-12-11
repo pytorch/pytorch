@@ -89,7 +89,10 @@ from torch.fx._utils import _format_graph_code, lazy_format_graph_code
 from torch.monitor import _WaitCounter
 from torch.nn.modules.lazy import LazyModuleMixin
 from torch.utils._ordered_set import OrderedSet
-from torch.utils._python_dispatch import is_traceable_wrapper_subclass
+from torch.utils._python_dispatch import (
+    is_traceable_wrapper_subclass,
+    TorchDispatchMode,
+)
 from torch.utils._triton import has_triton, has_triton_package
 from torch.utils.hooks import RemovableHandle
 
@@ -3060,6 +3063,14 @@ if has_triton_package():
 
     common_constant_types.add(triton.language.dtype)
 
+
+def is_identity_singleton(value: object) -> bool:
+    """Constants whose process-wide identity does not depend on their source."""
+    return any(
+        value is item for item in (None, True, False, Ellipsis, NotImplemented)
+    ) or istype(value, (torch.dtype, torch.layout, torch.memory_format))
+
+
 """
     Difference between is_safe_constant and common_constant_types.
     * common_constant_types: Constants would be wrapped by VariableBuilder.wrap_literal
@@ -3159,7 +3170,7 @@ def specialize_symnode(arg: Any) -> Any:
         arg = arg.realize()
 
     if isinstance(arg, SymNodeVariable):
-        return ConstantVariable.create(arg.evaluate_expr())
+        return ConstantVariable.create(arg.evaluate_expr(), source=arg.source)
     return arg
 
 
@@ -3426,14 +3437,6 @@ def to_subclass(t: Any, cls: type) -> Any:
 
 
 dict_getitem = dict.__getitem__
-
-
-@torch.fx.wrap
-def dict_keys_getitem(d: dict[Any, Any], n: int) -> Any:
-    # Use dict.keys() to match the iteration order of PyDict_Next used by
-    # the C++ DictGuardManager and by ConstDictKeySource._name_template.
-    # pyrefly: ignore [bad-argument-type]
-    return next(itertools.islice(dict.keys(d), n, n + 1))
 
 
 def set_base_iter(s: Iterable[T]) -> Iterator[T]:
@@ -4314,6 +4317,115 @@ def _record_graph_break_op(
         log.debug("precompile: dropped a graph-break op record", exc_info=True)
 
 
+class _RecordTensorWrites(TorchDispatchMode):
+    """Include writes to tensor lists, which need not bump fake version counters."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.supports_higher_order_operators = True
+        self.writes: dict[int, torch.Tensor] = {}
+
+    def __torch_dispatch__(
+        self,
+        func: Any,
+        types: Any,
+        args: tuple[Any, ...] = (),
+        kwargs: dict[str, Any] | None = None,
+    ) -> Any:
+        from torch._subclasses.fake_tensor import get_schema_info
+
+        kwargs = kwargs or {}
+        if (
+            isinstance(func, torch._ops.OpOverload)
+            and get_schema_info(func).is_mutable()
+        ):
+            values = {
+                arg.name: args[i]
+                if i < len(args)
+                else kwargs.get(arg.name, arg.default_value)
+                for i, arg in enumerate(func._schema.arguments)
+            }
+            # Some writes, including batch norm running statistics, depend on a flag.
+            schema = torch._C._SchemaInfo(func._schema)
+            schema.add_argument_values(
+                {k: v for k, v in values.items() if type(v) is bool}
+            )
+            for name, value in values.items():
+                if schema.is_mutable(name):
+                    for tensor in pytree.tree_leaves(value):
+                        if isinstance(tensor, torch.Tensor):
+                            self.writes[id(tensor)] = tensor
+        return func(*args, **kwargs)
+
+
+def _check_deferred_format_write(
+    tx: InstructionTranslatorBase, node: torch.fx.Node, written: torch.Tensor
+) -> None:
+    from .exc import unimplemented
+    from .guards import _owned_tensor_storage, GuardBuilder, install_guard
+    from .source import is_constant_source
+
+    def input_sources(tensor: torch.Tensor) -> set[Source | None]:
+        sources: set[Source | None] = set()
+        for op in ("placeholder", "get_attr"):
+            for inp in tx.output.root_tracer.graph.find_nodes(op=op):
+                fake = inp.meta.get("example_value")
+                if isinstance(fake, torch.Tensor) and torch._C._overlaps(fake, tensor):
+                    grapharg = inp.meta.get("grapharg")
+                    if grapharg is None:
+                        key = str(inp.target)
+                        source = (tx.output.param_name_to_source or {}).get(key)
+                        real = tx.output.nn_modules.get(key)
+                    else:
+                        source = grapharg.source
+                        real = grapharg.example
+                    if (
+                        source is None
+                        or is_constant_source(source)
+                        or not source.subguards_allowed()
+                        or not isinstance(real, torch.Tensor)
+                        or not _owned_tensor_storage(real)
+                    ):
+                        sources.add(None)
+                    else:
+                        sources.add(source)
+        return sources
+
+    for formatted in tx.output.deferred_format_tensors.values():
+        if (
+            tx.output.is_root_tracer()
+            and formatted.layout == written.layout == torch.strided
+            and not torch._C._overlaps(formatted, written)
+        ):
+            # Different inputs can share storage on a cache hit. A fresh allocation
+            # cannot alias an input and needs no guard.
+            for a, b in itertools.product(
+                input_sources(formatted), input_sources(written)
+            ):
+                if (
+                    a is None
+                    or b is None
+                    or tx.output.tracing_context.guards_context.skip_install
+                    or tx.export
+                    or torch.compiler.is_exporting()
+                    or tx.output.package is not None
+                ):
+                    break
+                install_guard(
+                    a.make_guard(
+                        functools.partial(GuardBuilder.TENSOR_STORAGE_DISJOINT, other=b)
+                    )
+                )
+            else:
+                continue
+        unimplemented(
+            gb_type="Tensor mutation after formatting",
+            context=f"{node.op} {node.target}",
+            explanation="Dynamo would reconstruct the string using the tensor's mutated value.",
+            hints=["Move tensor formatting outside the compiled region."],
+        )
+
+
 def get_fake_value(
     node: torch.fx.Node,
     tx: InstructionTranslatorBase,
@@ -4416,10 +4528,16 @@ def _get_fake_value_impl(
             ),
         )
 
+    writes = _RecordTensorWrites() if tx.output.deferred_format_tensors else None
     try:
         from torch._dynamo.eval_frame import _use_eager_on_nested_compile
 
-        with fake_mode, enable_python_dispatcher(), _use_eager_on_nested_compile():
+        with (
+            fake_mode,
+            enable_python_dispatcher(),
+            _use_eager_on_nested_compile(),
+            writes if writes is not None else contextlib.nullcontext(),
+        ):
             ret_val = wrap_fake_exception(
                 lambda: run_node(tx.output, node, args, kwargs, nnmodule)
             )
@@ -4593,6 +4711,10 @@ def _get_fake_value_impl(
             raise_observed_exception(RuntimeError, tx, args=[msg])
         except ObservedException as e:
             raise FakeTensorObservedException(msg, real_stack=e.real_stack) from None
+
+    if writes is not None:
+        for tensor in writes.writes.values():
+            _check_deferred_format_write(tx, node, tensor)
 
     if not allow_non_graph_fake:
         _ = pytree.tree_map_only(

@@ -8,9 +8,15 @@ import torch
 import torch._dynamo.test_case
 from torch._dynamo.exc import Unsupported
 from torch._dynamo.testing import CompileCounter
-from torch.testing._internal.common_utils import HardwareClassification
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    instantiate_parametrized_tests,
+    parametrize,
+    subtest,
+)
 
 
+@instantiate_parametrized_tests
 class IdTests(torch._dynamo.test_case.TestCase):
     hw_classification = HardwareClassification.GENERIC
 
@@ -95,6 +101,28 @@ class IdTests(torch._dynamo.test_case.TestCase):
         result = torch.compile(fn, backend="eager", fullgraph=True)(torch.tensor(0))
         self.assertEqual(result, id(False))
 
+    @parametrize(
+        "factory",
+        [
+            subtest(lambda x: ..., name="ellipsis"),
+            subtest(lambda x: x.dtype, name="dtype"),
+            subtest(lambda x: x.layout, name="layout"),
+        ],
+    )
+    def test_sourceless_singleton_id_remains_internal(self, factory):
+        def fn(x):
+            return x + 1, id(factory(x))
+
+        x = torch.ones(1)
+        with self.assertRaisesRegex(Unsupported, "Reconstruction of FakeIdVariable"):
+            torch.compile(fn, backend="eager", fullgraph=True)(x)
+        torch._dynamo.reset()
+        with self.assertRaisesRegex(Unsupported, "Reconstruction of FakeIdVariable"):
+            torch.compile(fn, backend="eager", fullgraph=True).aot_compile(((x,), {}))
+
+    def test_id_sourceful_memory_format(self):
+        self._assert_id_equals(torch.contiguous_format)
+
     def test_id_functools_partial(self):
         p = functools.partial(lambda x, y: x + y, 1)
         self._assert_id_equals(p)
@@ -107,6 +135,59 @@ class IdTests(torch._dynamo.test_case.TestCase):
 
     def test_id_sourceful_tuple(self):
         self._assert_id_equals((1, 2))
+
+    def test_id_tuple_code_constant(self):
+        def literal():
+            return ((1001, 2002),)
+
+        def fn(x):
+            a, b = literal()[0], literal()[0]
+            first, second = str(id(a)), str(id(b))
+            return x + len({first, second}), first == second, id(a) == id(b), first, a
+
+        x = torch.ones(1)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        for _ in range(2):
+            out = compiled(x)
+            self.assertEqual(out, fn(x))
+            self.assertIs(out[-1], literal()[0])
+
+    @parametrize("receiver", [list, 123])
+    def test_tuple_new_invalid_receiver(self, receiver):
+        def fn(x):
+            try:
+                tuple.__new__(receiver, (x,))
+            except TypeError as exc:
+                return x + 1, str(exc)
+            return x, ""
+
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    def test_id_exact_tuple_aliases(self):
+        def fn(x):
+            pair = (x, x)
+            aliases = (
+                pair[:],
+                pair[-5:8:1],
+                pair + (),
+                () + pair,
+                pair * 1,
+                tuple.__new__(tuple, pair),
+            )
+            copies = (pair[::-1], (x, x))
+            ids = {str(id(value)) for value in (pair, *aliases, *copies)}
+            return x + len(ids), aliases, copies, pair
+
+        x = torch.ones(1)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        for _ in range(2):
+            result, aliases, copies, pair = compiled(x)
+            self.assertEqual(result, fn(x)[0])
+            for alias in aliases:
+                self.assertIs(alias, pair)
+            for copy in copies:
+                self.assertIsNot(copy, pair)
 
     def test_id_sourceful_int(self):
         self._assert_id_equals(42)

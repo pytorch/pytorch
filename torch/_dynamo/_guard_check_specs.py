@@ -177,13 +177,14 @@ def check_closure(value: object, metadata: Any) -> bool:
     return id(value) == metadata
 
 
-def _constant_subclass_base_value(value: object) -> Any:
-    """Extract the base constant value from a constant subclass instance."""
+def _constant_subclass_converter(value: object) -> Callable[[Any], Any]:
+    """Return the converter used for a constant subclass value guard."""
     from .variables.user_defined import _CONSTANT_BASE_TYPES
 
     for t in _CONSTANT_BASE_TYPES:
         if isinstance(value, t):
-            return t(value)  # pyrefly: ignore[bad-argument-type]
+            # PyLong stores the value independently of an overridden __int__.
+            return int.__int__ if t is int else t
     raise TypeError(f"Not a constant subclass: {type(value)}")
 
 

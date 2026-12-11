@@ -46,18 +46,22 @@ from ..exc import (
     raise_value_error,
     UnhandledDescriptorError,
     unimplemented,
+    unimplemented_identity,
 )
 from ..guards import GuardBuilder, install_guard
 from ..source import (
     AttrSource,
+    CallFunctionNoArgsSource,
     DictGetItemSource,
     GetItemSource,
     is_constant_source,
     is_from_skip_guard_source,
+    ObjectHashSource,
     Source,
     TypeDictSource,
     TypeMROSource,
     TypeSource,
+    WeakRefCallSource,
 )
 from ..utils import (
     get_type_mro_no_user_code,
@@ -1163,7 +1167,7 @@ def pylong_as_ssize_t(tx: "InstructionTranslatorBase", obj: VariableTracker) -> 
     if not pylong_check(obj.python_type()):
         raise_type_error(tx, "an integer is required")
     # A Py_ssize_t holds no symbol, so a backed SymInt has to specialize here.
-    val = specialize_symnode(obj).as_python_constant()
+    val = specialize_symnode(obj).guard_as_python_constant()
     if not -sys.maxsize - 1 <= val <= sys.maxsize:
         raise_observed_exception(
             OverflowError,
@@ -1195,7 +1199,7 @@ def pynumber_as_ssize_t(
     if isinstance(value, SymNodeVariable):
         val = value.evaluate_expr(tx.output)
     else:
-        val = value.as_python_constant()
+        val = value.guard_as_python_constant()
 
     if not isinstance(val, int):
         raise AssertionError("pynumber_index did not return an int-like value")
@@ -1239,6 +1243,11 @@ def pynumber_index(
             err_msg = f"__index__ returned non-int (type {result.python_type_name()})"
         raise_type_error(tx, err_msg)
 
+    if result.python_type() is not int:
+        # PyNumber_Index copies strict int subclasses without calling their numeric slots.
+        return ConstantVariable.create(
+            operator.index(result.guard_as_python_constant())
+        )
     return result
 
 
@@ -1255,7 +1264,7 @@ def pynumber_tobase(
     """
     index = pynumber_index(tx, obj)
     format_fn = {2: bin, 8: oct, 16: hex}[base]
-    return ConstantVariable.create(format_fn(index.as_python_constant()))
+    return ConstantVariable.create(format_fn(index.guard_as_python_constant()))
 
 
 def pyiter_next(
@@ -1807,7 +1816,7 @@ def validate_sequence_repeat_count(
     tx: "InstructionTranslatorBase",
     count: VariableTracker,
 ) -> None:
-    n = count.as_python_constant()
+    n = count.guard_as_python_constant()
     if n < -sys.maxsize - 1 or n > sys.maxsize:
         raise_observed_exception(
             OverflowError,
@@ -2283,13 +2292,58 @@ def generic_hash(
 
     https://github.com/python/cpython/blob/e76aa128fe/Objects/object.c#L1101-L1115
 
-    Wraps the result in ConstantVariable or FakeIdVariable depending on
-    whether the hash depends on a sourceless object's identity.
+    Read supported identity hashes from their live inputs. Other fake hashes
+    may only be used internally, for example as dictionary keys.
     """
     from .builder import SourcelessBuilder
     from .constant import ConstantVariable, FakeValueKind
 
+    if isinstance(obj, variables.WeakRefVariable):
+        # Hashing a live weakref mutates its cache. A direct return can emit the
+        # call on the original ref after the graph, without predicting its value.
+        source, referent = obj.source, obj.referent_vt
+        if (
+            type(source) is WeakRefCallSource
+            and isinstance(referent, variables.UserDefinedObjectVariable)
+            and mro_lookup(klass := type(referent.value), "__hash__") is object.__hash__
+            and _can_guard_mro(tx, source)
+            and not is_constant_source(source)
+            and tx.output.is_root_tracer()
+            and tx.output.side_effects.is_empty()
+            and not (tx.export or tx.output.package or config.caching_precompile)
+        ):
+            frame = tx
+            while (
+                frame.next_instruction.opname == "RETURN_VALUE"
+                and not frame.block_stack
+            ):
+                if frame.parent is None:
+                    slot = mro_attr_source(tx, klass, TypeSource(source), "__hash__")
+                    if slot is not None:
+                        install_guard(slot.make_guard(GuardBuilder.FUNCTION_MATCH))
+                    call = CallFunctionNoArgsSource(AttrSource(source.base, "__hash__"))
+                    return variables.UnknownVariable(source=call)
+                frame = frame.parent
+        unimplemented_identity("hashing a weak reference can populate its cached hash")
+
     h, is_fake = generic_hash_impl(tx, obj)
+    if (
+        is_fake
+        and isinstance(obj, variables.UserDefinedObjectVariable)
+        and obj.source
+        and not is_constant_source(obj.source)
+        and not is_from_skip_guard_source(obj.source)
+    ):
+        from .lazy import LazyConstantVariable
+
+        klass = type(obj.value)
+        if mro_lookup(klass, "__hash__") is object.__hash__ and not any(
+            "__hash__" in attrs or "__bases__" in attrs
+            for attrs in tx.output.side_effects.store_attr_mutations.values()
+        ):
+            if not type_is_immutable(klass):
+                mro_attr_source(tx, klass, TypeSource(obj.source), "__hash__")
+            return LazyConstantVariable.create(h, ObjectHashSource(obj.source))
     if is_fake:
         return SourcelessBuilder.create_internal_fake_id(h, kind=FakeValueKind.HASH)
     return ConstantVariable.create(h)

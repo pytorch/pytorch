@@ -21,6 +21,7 @@ from typing import Any, Optional, TYPE_CHECKING
 
 import torch
 import torch.fx
+from torch._C._dynamo import get_type_tp_name
 from torch._subclasses.fake_tensor import maybe_get_fake_constant
 from torch.utils._pytree import SequenceKey
 
@@ -210,11 +211,10 @@ class BaseListVariable(VariableTracker):
                 )
         elif pyslice_check(arg):
             index = arg.as_index_slice(tx)
-            if index.step == 0:
-                raise_observed_exception(
-                    ValueError, tx, args=["slice step cannot be zero"]
-                )
-            # Slicing a list/tuple gives a new local, not sourced from self.
+            size = len(self.items)
+            if pytuple_checkexact(self) and index.indices(size) == (0, size, 1):
+                return self
+            # Other slices produce a new local.
             mutation_type = ValueMutationNew() if self.mutation_type else None
             return self._new_list(self.items[index], mutation_type=mutation_type)
         else:
@@ -608,7 +608,7 @@ class BaseListVariable(VariableTracker):
         if isinstance(idx, SymNodeVariable):
             const_idx = idx.evaluate_expr()
         else:
-            const_idx = idx.as_python_constant()
+            const_idx = pylong_as_ssize_t(tx, pynumber_index(tx, idx))
         tx.output.side_effects.mutation(self)
         # type: ignore[arg-type]
         self.items.insert(const_idx, value)
@@ -703,7 +703,7 @@ class BaseListVariable(VariableTracker):
         key_fn_var = kwargs.pop("key", ConstantVariable.create(None))
         reverse = kwargs.pop(
             "reverse", ConstantVariable.create(False)
-        ).as_python_constant()
+        ).guard_as_python_constant()
         if len(kwargs) != 0:
             raise_args_mismatch(tx, "sort", "0 kwargs", f"{len(kwargs)} kwargs")
 
@@ -837,13 +837,13 @@ class RangeVariable(BaseListVariable):  # noqa: RVT001
     # range object's start/stop/step are wrapped as symbolic ints, so specialize
     # them (installing a guard) rather than assuming a plain constant.
     def start(self) -> int:
-        return guard_if_dyn(self.items[0])
+        return specialize_symnode(self.items[0]).guard_as_python_constant()
 
     def stop(self) -> int:
-        return guard_if_dyn(self.items[1])
+        return specialize_symnode(self.items[1]).guard_as_python_constant()
 
     def step(self) -> int:
-        return guard_if_dyn(self.items[2])
+        return specialize_symnode(self.items[2]).guard_as_python_constant()
 
     def nb_bool_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         # ref: range_bool in https://github.com/python/cpython/blob/v3.13.0/Objects/rangeobject.c#L740-L744
@@ -959,7 +959,7 @@ class RangeVariable(BaseListVariable):  # noqa: RVT001
         arg_type = maybe_get_python_type(arg)
         if pyindex_check(arg_type):
             i = pynumber_index(tx, arg)
-            return self.apply_index(tx, i.as_python_constant())
+            return self.apply_index(tx, i.guard_as_python_constant())
         elif pyslice_check(arg):
             return self.apply_slice(arg.as_index_slice(tx))
         raise_type_error(
@@ -1010,7 +1010,7 @@ class RangeVariable(BaseListVariable):  # noqa: RVT001
         # `count` and `sq_contains_impl` only send exact ints and bools here;
         # other needles use equality-based iteration.
         # range_contains_long: https://github.com/python/cpython/blob/v3.13.5/Objects/rangeobject.c#L436-L480
-        x = specialize_symnode(x).as_python_constant()
+        x = specialize_symnode(x).guard_as_python_constant()
 
         start, stop, step = self.start(), self.stop(), self.step()
 
@@ -1126,7 +1126,7 @@ class RangeVariable(BaseListVariable):  # noqa: RVT001
                 [iterator, args[0]],
                 {"not_found_msg": ConstantVariable.create(self._index_not_found_msg)},
             )
-        x = specialize_symnode(args[0]).as_python_constant()
+        x = specialize_symnode(args[0]).guard_as_python_constant()
         start, stop, step = self.start(), self.stop(), self.step()
         in_range = (start <= x < stop) if step > 0 else (stop < x <= start)
         if in_range and ((x - start) % step) == 0:
@@ -1335,7 +1335,7 @@ class ListVariable(BaseListVariable):  # noqa: RVT001
             return super().mp_ass_subscript_impl(tx, key, value)
         # value=None signals delete (CPython NULL sentinel).
         if pyindex_check(key.python_type()):
-            i = key.nb_index_impl(tx).as_python_constant()
+            i = pynumber_as_ssize_t(tx, key).as_python_constant()
             if i < 0:
                 i += len(self.items)
             # Explicit unbound dispatch
@@ -1343,13 +1343,7 @@ class ListVariable(BaseListVariable):  # noqa: RVT001
                 self, tx, VariableTracker.build(tx, i), value
             )
         elif pyslice_check(key):
-            # CPython runs PySlice_Unpack first, which raises ValueError on
-            # step==0 before the iterable check.
-            key_as_const = key.as_python_constant()
-            if key_as_const.step == 0:
-                raise_observed_exception(
-                    ValueError, tx, args=["slice step cannot be zero"]
-                )
+            key_as_const = key.as_index_slice(tx)
             if value is None:
                 # delete slice
                 try:
@@ -1491,7 +1485,7 @@ class DequeVariable(BaseListVariable):  # noqa: RVT001
         # does that itself with _PyArg_CheckPositional.
         check_positional(tx, "rotate", len(args), 0, 1)
         n_vt = args[0] if args else ConstantVariable.create(1)
-        n = n_vt.nb_index_impl(tx).as_python_constant()
+        n = pylong_as_ssize_t(tx, pynumber_index(tx, n_vt))
         length = len(self.items)
         if length > 1:
             tx.output.side_effects.mutation(self)
@@ -2012,6 +2006,33 @@ class TupleVariable(BaseListVariable):  # noqa: RVT001
     def python_type(self) -> type[tuple]:  # type: ignore[type-arg]
         return tuple
 
+    _nonvar_fields = {"bytecode_constant", *BaseListVariable._nonvar_fields}
+
+    def __init__(
+        self,
+        items: list[VariableTracker],
+        *,
+        bytecode_constant: tuple[Any, ...] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(items, **kwargs)
+        self.bytecode_constant = bytecode_constant
+
+    def clone(self, **kwargs: Any) -> VariableTracker:
+        if "items" in kwargs:
+            kwargs["bytecode_constant"] = None
+        return super().clone(**kwargs)
+
+    def as_python_constant(self) -> Any:
+        if self.bytecode_constant is not None:
+            return self.bytecode_constant
+        return super().as_python_constant()
+
+    def identity_token(self) -> object:
+        if self.bytecode_constant is not None:
+            return self.bytecode_constant
+        return self if self.items else ()
+
     def __repr__(self) -> str:
         return f"{self.__class__.__name__}(length={len(self.items)})"
 
@@ -2044,13 +2065,28 @@ class TupleVariable(BaseListVariable):  # noqa: RVT001
         # tuple.__new__(cls, iterable=()); `self` is the TupleBuiltinVariable
         # __new__ was found on, `args[0]` is the actual (possibly subclassed)
         # cls.
-        if not 1 <= len(args) <= 2:
+        if not args:
+            raise_type_error(tx, "tuple.__new__(): not enough arguments")
+        receiver_type = args[0].python_type()
+        if not issubclass(receiver_type, type):
+            raise_type_error(
+                tx,
+                f"tuple.__new__(X): X is not a type object ({get_type_tp_name(receiver_type)})",
+            )
+        cls = args[0].as_python_constant()
+        if not issubclass(cls, tuple):
+            name = get_type_tp_name(cls)
+            raise_type_error(
+                tx, f"tuple.__new__({name}): {name} is not a subtype of tuple"
+            )
+        if len(args) > 2:
             return VariableTracker.tp_new_impl(self, tx, args, kwargs)
         # tuple_new rejects keywords only when tuple's own tp_init would run.
-        cls = args[0].as_python_constant()
         if cls is tuple or cls.__init__ is tuple.__init__:
             no_keywords(tx, "tuple", kwargs)
         if cls is tuple:
+            if len(args) == 2 and pytuple_checkexact(args[1]):
+                return args[1]
             init_args = unpack_iterable(tx, args[1]) if len(args) == 2 else []
             return TupleVariable(init_args, mutation_type=ValueMutationNew())
         return tx.output.side_effects.track_new_user_defined_object(
@@ -2082,6 +2118,12 @@ class TupleVariable(BaseListVariable):  # noqa: RVT001
                 f"can only concatenate tuple (not '{other.python_type_name()}') to tuple",
             )
 
+        if (
+            pytuple_checkexact(self)
+            and isinstance(other, TupleVariable)
+            and not other.items
+        ):
+            return self
         return TupleVariable(
             self.items + unpack_iterable(tx, other), mutation_type=ValueMutationNew()
         )
@@ -2148,10 +2190,6 @@ class ByteArrayVariable(VariableTracker):
                 raise_observed_exception(IndexError, tx, args=list(e.args))
         elif pyslice_check(key):
             index = key.as_index_slice(tx)
-            if index.step == 0:
-                raise_observed_exception(
-                    ValueError, tx, args=["slice step cannot be zero"]
-                )
             return VariableTracker.build(tx, bytearray(self.data[index]))
         else:
             raise_type_error(
@@ -3337,7 +3375,11 @@ class SizeVariable(TupleVariable):  # noqa: RVT001
                 )
             index = constant.item()
         else:
-            index = arg.as_python_constant()
+            index = (
+                arg.as_index_slice(tx)
+                if pyslice_check(arg)
+                else arg.guard_as_python_constant()
+            )
 
         if isinstance(index, slice):
             return SizeVariable(self.items[index])
@@ -3456,22 +3498,23 @@ class SliceVariable(VariableTracker):  # noqa: RVT001
         return self.as_python_constant()
 
     def as_index_slice(self, tx: "InstructionTranslatorBase") -> slice:
-        # PySlice_Unpack -> evaluate_slice_index: each non-None member is
-        # coerced through __index__ (nb_index), so user objects with an
-        # __index__ method are valid slice bounds.
-        # https://github.com/python/cpython/blob/62a6e898e01/Objects/sliceobject.c#L196-L242
-        members = []
-        for member in self.items:
-            if isinstance(member, ConstantVariable) and member.value is None:
-                members.append(None)
-                continue
+        # PySlice_Unpack coerces the step first and rejects zero before reading either bound.
+        def as_index(member: VariableTracker) -> int | None:
+            if member.is_constant_none():
+                return None
             if not pyindex_check(maybe_get_python_type(member)):
                 raise_type_error(
                     tx,
                     "slice indices must be integers or None or have an __index__ method",
                 )
-            members.append(pynumber_index(tx, member).as_python_constant())
-        return slice(*members)
+            index = specialize_symnode(pynumber_index(tx, member))
+            return index.guard_as_python_constant()
+
+        start, stop, step = self.items
+        step_index = as_index(step)
+        if step_index == 0:
+            raise_observed_exception(ValueError, tx, args=["slice step cannot be zero"])
+        return slice(as_index(start), as_index(stop), step_index)
 
     def is_hashable(self) -> bool:
         # Slices became hashable in Python 3.12 (CPython slicehash).
@@ -3524,20 +3567,13 @@ class SliceVariable(VariableTracker):  # noqa: RVT001
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        length_var = args[0].nb_index_impl(tx)
-        length = length_var.as_python_constant()
-        items: list[int | None] = []
-        for item in self.items:
-            if item.is_constant_none():
-                items.append(None)
-            else:
-                idx_var = item.nb_index_impl(tx)
-                items.append(idx_var.as_python_constant())
-
-        try:
-            result = slice(*items).indices(length)
-        except (ValueError, TypeError) as e:
-            raise_observed_exception(type(e), tx, args=list(e.args))
+        index = specialize_symnode(pynumber_index(tx, args[0]))
+        length = index.guard_as_python_constant()
+        if length < 0:
+            raise_observed_exception(
+                ValueError, tx, args=["length should not be negative"]
+            )
+        result = self.as_index_slice(tx).indices(length)
         return VariableTracker.build(tx, result)
 
     # ref: https://github.com/python/cpython/blob/c3aefdb9eff0734058376b96fc86d89b1a345d75/Objects/sliceobject.c#L564-L570

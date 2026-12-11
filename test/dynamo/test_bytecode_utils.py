@@ -29,6 +29,22 @@ def coalesced_co_lines(code):
 
 
 class BytecodeTests(torch._dynamo.test_case.TestCase):
+    def test_transform_preserves_constant_identity(self):
+        def new_code():
+            return compile("(10001, 10002)", "<test>", "eval")
+
+        # Prime CPython's pool with an equal tuple before transforming a fresh one.
+        new_code().replace()
+        source = new_code()
+        original = types.FunctionType(source, {})()
+        first = original[0]
+        output, _ = bytecode_transformation.transform_code_object(
+            source, lambda *_: None
+        )
+        self.assertIs(types.FunctionType(source, {})(), original)
+        self.assertIs(original[0], first)
+        self.assertIs(types.FunctionType(output, {})(), original)
+
     def test_get_const_index_uses_identity(self):
         first = []
         equal_but_distinct = []
