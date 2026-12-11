@@ -606,7 +606,10 @@ class StrConstantVariable(ConstantVariable):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        return variables.StringFormatVariable.create(tx, self.value, args, kwargs)
+        from .builder import SourcelessBuilder
+
+        formatter = SourcelessBuilder.create_internal_builtin(str.format)
+        return formatter.call_format(tx, self, *args, **kwargs)
 
     tp_methods = {
         **_tp_methods,
@@ -739,9 +742,8 @@ class FakeIdVariable(VariableTracker):
             tx = InstructionTranslator.current_tx()
             unimplemented_identity(
                 "Conversion of compile-time-only hash value",
-                cache_eager=not (
-                    tx.export or tx.output.package or config.caching_precompile
-                ),
+                cache_eager=self.obj is None
+                and not (tx.export or tx.output.package or config.caching_precompile),
             )
         return self.value
 
@@ -870,6 +872,19 @@ class FakeIdVariable(VariableTracker):
         return self._create(self.value, kind=self.kind)
 
     def reconstruct(self, codegen: Any) -> None:
+        tx = codegen.tx
+        if (
+            self.kind is FakeValueKind.HASH
+            and self.obj is not None
+            and not tx.one_graph
+            and not (tx.export or tx.output.package or config.caching_precompile)
+        ):
+            from ..bytecode_transformation import create_call_function
+
+            codegen.add_push_null(lambda: codegen.load_import_from("builtins", "hash"))
+            codegen(self.obj)
+            codegen.extend_output(create_call_function(1, False))
+            return
         self.guard_as_python_constant()
         unimplemented(
             gb_type="Reconstruction of FakeIdVariable",
