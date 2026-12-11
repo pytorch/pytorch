@@ -432,6 +432,8 @@ your model actually uses::
         out = torch.nn.functional.scaled_dot_product_attention(q2, k2, v2)
         return out.transpose(1, 2)
 
+.. _grid-sample-backward-on-rocm:
+
 2D grid sampling gradients
 --------------------------
 
@@ -444,3 +446,24 @@ range before the final rounding. Extreme BF16 values can still overflow FP32.
 CUDA also uses FP32 for these gradients.
 For 3D inputs, trilinear grid gradients accumulate in the input dtype and
 bicubic grid gradients use FP32 for FP16 and BF16.
+
+On gfx1250 (including gfx1250-strict), eligible calls process the channels
+of each output location in parallel. Channels-last inputs that request an
+input gradient qualify from 3 channels. Other calls qualify from 32
+channels. Grid-gradient-only calls require channels-last input and bilinear
+or bicubic interpolation. Launches that exceed HIP work-size limits use
+the generic kernel.
+
+The channel-parallel kernel combines grid-gradient contributions in a
+different order, which can change rounding in FP16, BF16, FP32 and FP64.
+When a channels-last input requests its gradient, the kernel accumulates
+into a temporary channels-last buffer the size of the input gradient and
+copies it into the contiguous result. Inputs that are already contiguous
+in both formats, such as 1x1 inputs, use the result buffer directly.
+
+For debugging and testing, set
+``PYTORCH_ROCM_GRID_SAMPLER_CHANNEL_LANE=1`` to enable the channel-parallel
+kernel for eligible calls on any ROCm GPU, or ``0`` to use the generic
+kernel. Each eligible call reads the variable. An invalid value issues a
+warning once per process and uses the architecture default. Both kernels
+use FP32 for FP16 and BF16 grid-gradient accumulation.
