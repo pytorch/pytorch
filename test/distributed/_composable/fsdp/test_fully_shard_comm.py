@@ -105,6 +105,7 @@ from torch.testing._internal.common_utils import (
     requires_cuda_p2p_access,
     run_tests,
     skip_but_pass_in_sandcastle_if,
+    skipIfRocmVersionLessThan,
     skipIfTorchInductor,
     TEST_WITH_ROCM,
     TestCase,
@@ -3740,6 +3741,58 @@ class TestFullyShardCommunication(_FullyShardPrefetchBase, FSDPTestContinuous):
                 "record_stream must not be called when the backend does not advertise "
                 "_needs_record_stream_on_free",
             )
+
+
+class TestFullyShardGradRelease(FSDPTest):
+    @property
+    def world_size(self) -> int:
+        return min(4, torch.get_device_module(device).device_count())
+
+    @skip_if_lt_x_gpu(2)
+    @unittest.skipIf(device.type != "cuda", "Tests the CUDA caching allocator")
+    @skipIfRocmVersionLessThan((7, 0))
+    def test_release_waits_for_grad_reader(self):
+        # The sharded gradients come from a communication stream. With
+        # expandable segments, releasing a free block unmaps it after syncing
+        # only its allocation stream, so a release right after zero_grad must
+        # still wait for the optimizer's pending read on the current stream.
+        torch.cuda.memory._set_allocator_settings("expandable_segments:True")
+        try:
+            self.run_subtests(
+                {"reduce_dtype": [None, torch.bfloat16]},
+                self._test_release_waits_for_grad_reader,
+            )
+        finally:
+            torch.cuda.memory._set_allocator_settings("expandable_segments:False")
+
+    def _test_release_waits_for_grad_reader(self, reduce_dtype: torch.dtype | None):
+        torch.manual_seed(42)
+        model = nn.Sequential(*[nn.Linear(1024, 1024, bias=False) for _ in range(3)])
+        mp_policy = MixedPrecisionPolicy(reduce_dtype=reduce_dtype)
+        for layer in model:
+            fully_shard(layer, mp_policy=mp_policy)
+        fully_shard(model, mp_policy=mp_policy)
+        model.to(device)
+        model(torch.randn(8, 1024, device=device)).sum().backward()
+        grads = [param.grad.to_local() for param in model.parameters()]
+        # Warm up the reader's kernels, since a lazy module load syncs the
+        # device. Then release every other free block, so that the release below
+        # cannot sync the current stream first by unmapping one of its blocks.
+        ref_sums = torch.stack([grad.sum() for grad in grads])
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+
+        current_stream = torch.cuda.current_stream()
+        torch.cuda._sleep(int(500 * get_cycles_per_ms()))
+        grad_sums = torch.stack([grad.sum() for grad in grads])
+        del grads
+        model.zero_grad()
+        torch.cuda.empty_cache()
+        self.assertTrue(
+            current_stream.query(),
+            "empty_cache released the sharded gradients before their reader finished",
+        )
+        self.assertEqual(grad_sums, ref_sums)
 
 
 class TestFullyShardPrefetchReshardToInt(_FullyShardPrefetchBase, FSDPTest):
