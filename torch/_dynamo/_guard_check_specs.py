@@ -26,7 +26,7 @@ from . import exc
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from torch._guards import Guard
+    from torch._guards import Guard, Source
     from torch.utils._python_dispatch import TraceableWrapperSubclass
 
     GuardCheckGetMetadataFn = Callable[[Guard, Any], Any]
@@ -54,10 +54,14 @@ class GuardCheckSpec(NamedTuple):
         information from the guarded value at build time.
     eval_fn: (value, metadata) -> bool  — re-evaluates the guard at lookup
         time using a fresh value and the previously saved metadata.
+    get_extra_sources_fn: optional ordered dependencies. Both functions receive the
+        tuple (originating value, *dependency values) for a relational check.
     """
 
     get_metadata_fn: GuardCheckGetMetadataFn
     eval_fn: GuardCheckEvalFn
+    # Relational checks receive (originating value, *dependency values).
+    get_extra_sources_fn: Callable[[Guard], tuple[Source, ...]] | None = None
 
 
 SKIP_GUARD = object()
@@ -194,9 +198,15 @@ def _guard_create_fn_keyword(guard: Guard, name: str) -> Any:
 def register_guard_check_spec(
     get_metadata_fn: GuardCheckGetMetadataFn,
     eval_fn: GuardCheckEvalFn,
+    *,
+    get_extra_sources_fn: Callable[[Guard], tuple[Source, ...]] | None = None,
 ):
     """Attach a GuardCheckSpec to a guard method for auto-dispatch."""
-    handler = GuardCheckSpec(get_metadata_fn=get_metadata_fn, eval_fn=eval_fn)
+    handler = GuardCheckSpec(
+        get_metadata_fn=get_metadata_fn,
+        eval_fn=eval_fn,
+        get_extra_sources_fn=get_extra_sources_fn,
+    )
 
     def decorator(fn):
         fn.guard_check_spec = handler

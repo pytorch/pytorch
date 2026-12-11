@@ -134,45 +134,48 @@ class GuardManagerWrapper:
         # 0, so we collect them as well. Later on, we accumulate the diff guard
         # sources for all the guard managers.
 
-        def visit_dict_manager(node: DictGuardManager) -> bool:
-            is_diff_guard_node = (
-                node.get_source() in self.diff_guard_sources or node.fail_count() > 0
-            )
-            for _idx, (key_mgr, val_mgr) in sorted(
-                node.get_key_value_managers().items()
-            ):
-                is_diff_guard_node |= visit(key_mgr) | visit(val_mgr)
+        # A relational check needs all participants, including their access paths.
+        # This closure applies only to unsafe diff selection, not explicit filters.
+        parents: dict[str, OrderedSet[str]] = {}
+        groups: dict[int, OrderedSet[str]] = {}
+        source_groups: dict[str, list[int]] = {}
 
-            if is_diff_guard_node:
-                self.diff_guard_sources.add(node.get_source())
-
-            return is_diff_guard_node
-
-        def visit_manager(node: GuardManager) -> bool:
+        def visit(node: GuardManager, parent: str | None = None) -> None:
+            source = node.get_source()
+            if parent is not None:
+                parents.setdefault(source, OrderedSet()).add(parent)
+            if node.fail_count() > 0:
+                self.diff_guard_sources.add(source)
+            for guard in node.get_leaf_guards():
+                if isinstance(guard, RelationalGuard):
+                    group = guard.get_group_id()
+                    groups.setdefault(group, OrderedSet()).add(source)
+                    source_groups.setdefault(source, []).append(group)
+            children = node.get_child_managers()
             if isinstance(node, DictGuardManager):
-                raise AssertionError(
-                    f"Expected non-DictGuardManager node, got {type(node)}"
+                children.extend(
+                    manager
+                    for pair in node.get_key_value_managers().values()
+                    for manager in pair
+                    if manager is not None
                 )
-
-            is_diff_guard_node = (
-                node.get_source() in self.diff_guard_sources or node.fail_count() > 0
-            )
-            for child_mgr in node.get_child_managers():
-                is_diff_guard_node |= visit(child_mgr)
-
-            if is_diff_guard_node:
-                self.diff_guard_sources.add(node.get_source())
-
-            return is_diff_guard_node
-
-        def visit(node: GuardManager) -> bool:
-            if node is None:
-                return False
-            if isinstance(node, DictGuardManager):
-                return visit_dict_manager(node)
-            return visit_manager(node)
+            for child in children:
+                visit(child, source)
 
         visit(self.root)
+        pending = list(self.diff_guard_sources)
+        retained_groups: set[int] = set()
+        while pending:
+            source = pending.pop()
+            dependencies = OrderedSet(parents.get(source, ()))
+            for group in source_groups.get(source, ()):
+                if group not in retained_groups:
+                    retained_groups.add(group)
+                    dependencies.update(groups[group])
+            for dependency in dependencies:
+                if dependency not in self.diff_guard_sources:
+                    self.diff_guard_sources.add(dependency)
+                    pending.append(dependency)
 
         return self.diff_guard_sources
 
@@ -275,8 +278,6 @@ class GuardManagerWrapper:
         def visit_dict_manager(
             node: DictGuardManager,
         ) -> tuple[list[GuardManager], bool]:
-            # Just recurse through the key and value dict managers and check if
-            # all of them are tag safe nodes.
             if not issubclass(node.get_type_of_guarded_value(), dict):
                 raise AssertionError(
                     f"Expected dict subclass, got {node.get_type_of_guarded_value()}"
@@ -284,6 +285,14 @@ class GuardManagerWrapper:
 
             tag_safe_roots = []
             has_unoptimized_relational_guard = node.has_unoptimized_relational_guard()
+
+            ordinary_children = node.get_child_managers()
+            for child in ordinary_children:
+                roots, child_has_unoptimized_relational_guard = visit(child)
+                tag_safe_roots.extend(roots)
+                has_unoptimized_relational_guard |= (
+                    child_has_unoptimized_relational_guard
+                )
 
             # Recurse to get the tag safe roots from subtree.
             for _idx, (key_mgr, val_mgr) in sorted(
@@ -304,7 +313,8 @@ class GuardManagerWrapper:
                         child_has_unoptimized_relational_guard
                     )
 
-            if has_unoptimized_relational_guard:
+            # Dictionary versions do not cover subclass attribute or type accessors.
+            if ordinary_children or has_unoptimized_relational_guard:
                 return tag_safe_roots, has_unoptimized_relational_guard
 
             is_subtree_tag_safe = ordered_dict_tag_safe(node)
