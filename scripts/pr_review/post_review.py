@@ -45,7 +45,14 @@ Invariants:
   `^ *@pytorch(merge|)bot .+$`: a change request's footer names
   `@pytorchbot review`, so the author can copy it, and the too-large notice
   gives its opt-out command. A notice put back or folded is defused like any
-  other body.
+  other body. The re-run request below is the one live command, on purpose.
+- A review is not posted if the PR author or a maintainer commented, reviewed
+  or gave one of its findings a thumbs-down after the conversation was read
+  (CONVERSATION_FETCHED_AT): the run comments `@pytorchbot review` instead, a
+  fixed text with no model output, and pytorch-bot starts a fresh review. Only
+  once in a row: a run that follows such a request posts. Only on a PR
+  pytorch-bot will re-run (REVIEW_LABEL, not DONE_LABEL); elsewhere, and on any
+  error while checking, the review is posted as before.
 - A too-large notice is a COMMENT. It hides earlier reviews like any other but
   dismisses no change request, and is not posted again while the newest
   visible review is that same notice, unmarked or marked in progress (a marked
@@ -71,6 +78,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, UTC
 from pathlib import Path
 
 from extract_verdict import (
@@ -80,6 +88,7 @@ from extract_verdict import (
     published_findings,
     VERDICTS,
 )
+from fetch_pr_comments import human_login, MAINTAINER_PERMISSIONS
 
 
 # The first line of every review this script posts. `neutralize` escapes `<` in
@@ -1276,11 +1285,16 @@ def withdraw(
             warn(f"could not dismiss review {r['id']}: {exc}")
 
 
-def opted_out(gh: GitHub, pr: int, opt_out: str) -> bool:
+def label_names(gh: GitHub, pr: int) -> set[str]:
+    """The PR's labels, lowercased. This script reads labels and never writes them."""
     labels = (
         gh.request("GET", f"/repos/{gh.repo}/issues/{pr}/labels?per_page=100") or []
     )
-    return any(str(lb.get("name", "")).lower() == opt_out.lower() for lb in labels)
+    return {str(lb.get("name", "")).lower() for lb in labels}
+
+
+def opted_out(gh: GitHub, pr: int, opt_out: str) -> bool:
+    return opt_out.lower() in label_names(gh, pr)
 
 
 # The second line of a notice that the PR was too large to review.
@@ -1387,6 +1401,214 @@ def withdraw_opted_out(gh: GitHub, pr: int, author: str, opt_out: str) -> None:
     withdraw(gh, pr, author, OPTED_OUT)
 
 
+# A review reads the conversation once, when its run starts, and posts about ten
+# minutes later. A reply or a thumbs-down that lands in between is one the
+# review never saw, so it can post a finding the author has just answered.
+# Instead of posting, the run asks pytorch-bot for a fresh review, at most once
+# in a row. The first line of the request carries this tag.
+RERUN_TAG = "<!-- hardened-pr-review-rerun -->"
+# A line that is a pytorch-bot command (`@pytorchbot merge`, ...). A comment
+# made only of such lines says nothing to the review; a reply that only starts
+# with the mention ("@pytorchbot I think finding 2 is wrong") does. Matched
+# line by line with an anchored pattern, so any comment is checked in linear
+# time.
+_COMMAND_LINE = re.compile(
+    r"[ \t]*@pytorch(?:merge)?bot[ \t]+"
+    r"(?:merge|revert|rebase|label|drci|review|cherry-pick|help)(?=[ \t]|$)",
+    re.IGNORECASE,
+)
+# Findings whose thumbs-downs are read back, newest first; one call each.
+MAX_REACTION_READS = 20
+
+
+def _when(stamp: object) -> datetime | None:
+    """A GitHub or `date -u` timestamp as an aware datetime, or None."""
+    if not isinstance(stamp, str) or not stamp:
+        return None
+    try:
+        when = datetime.fromisoformat(stamp)
+    except ValueError:
+        return None
+    return when if when.tzinfo else when.replace(tzinfo=UTC)
+
+
+def _spoke(body: object) -> bool:
+    """Whether a comment body says something: not blank, and not only
+    pytorch-bot commands."""
+    if not isinstance(body, str):
+        return False
+    lines = [line for line in body.splitlines() if line.strip()]
+    return bool(lines) and not all(_COMMAND_LINE.match(line) for line in lines)
+
+
+def _posted_by_us(item: dict, author: str) -> bool:
+    """Whether this workflow posted a comment, as `author` or an earlier login.
+    Unlike `is_ours`, for comments that do not start with MARKER."""
+    return login(item) == author or login(item) in AUTHORS
+
+
+def late_activity(gh: GitHub, pr: int, author: str, fetched_at: str) -> list[str]:
+    """What the PR author or a maintainer did after `fetched_at`, the moment the
+    review read the conversation: comments, reviews, and thumbs-downs on this
+    workflow's inline findings. Plain descriptions with no logins, so posting
+    them pings nobody. Empty when nothing happened or `fetched_at` is unusable.
+
+    Who counts and what counts follow fetch_pr_comments.py, which decides what
+    the next review is shown: its `human_login` and maintainer access, reviews
+    with a body or a change request, and thumbs-downs on this workflow's
+    findings. Times are checked first, and access is looked up only for
+    activity that counts."""
+    since = _when(fetched_at)
+    if since is None:
+        return []
+    pr_author = human_login(gh.request("GET", f"/repos/{gh.repo}/pulls/{pr}") or {})
+    roles: dict[str, str | None] = {}
+
+    def role(login: str) -> str | None:
+        if login not in roles:
+            if login == pr_author:
+                roles[login] = "the PR author"
+            else:
+                try:
+                    resp = gh.request(
+                        "GET",
+                        f"/repos/{gh.repo}/collaborators/"
+                        f"{urllib.parse.quote(login)}/permission",
+                    )
+                    perms = ((resp or {}).get("user") or {}).get("permissions") or {}
+                    ok = any(perms.get(p) is True for p in MAINTAINER_PERMISSIONS)
+                except GitHubError as exc:
+                    # 404: not a collaborator. Anything else counts them: a
+                    # needless re-run costs less than a stale review.
+                    ok = exc.status != 404
+                    if ok:
+                        warn(f"could not check a commenter's access: {exc}")
+                roles[login] = "a maintainer" if ok else None
+        return roles[login]
+
+    def after(stamp: object) -> bool:
+        when = _when(stamp)
+        return when is not None and when > since
+
+    seen: list[str] = []
+
+    def note(obj: dict, what: str, says: bool = True) -> None:
+        login = human_login(obj)
+        if not login or login == author or login in AUTHORS:
+            return
+        who = role(login) if says else None
+        if who and f"{who} {what}" not in seen:
+            seen.append(f"{who} {what}")
+
+    stamp = since.strftime("%Y-%m-%dT%H:%M:%SZ")
+    for c in gh.paged(f"/repos/{gh.repo}/issues/{pr}/comments?since={stamp}"):
+        if after(c.get("created_at")):
+            note(c, "commented", _spoke(c.get("body")))
+    reviews = gh.paged(f"/repos/{gh.repo}/pulls/{pr}/reviews")
+    for r in reviews:
+        if after(r.get("submitted_at")):
+            # A review with no body is shown only when it requests changes.
+            note(
+                r,
+                "reviewed",
+                _spoke(r.get("body")) or r.get("state") == "CHANGES_REQUESTED",
+            )
+    # This workflow's reviews, whose inline comments are its findings.
+    ours = {r.get("id") for r in reviews if is_ours(r, author)}
+    inline = gh.paged(f"/repos/{gh.repo}/pulls/{pr}/comments")
+    for c in inline:
+        if after(c.get("created_at")):
+            note(c, "commented on a line", _spoke(c.get("body")))
+    # A reaction does not move a comment's updated_at, so the thumbs-downs of
+    # every finding that has one are read back, newest finding first.
+    downvoted = sorted(
+        (
+            c
+            for c in inline
+            if _posted_by_us(c, author)
+            and c.get("pull_request_review_id") in ours
+            and isinstance(c.get("id"), int)
+            and ((c.get("reactions") or {}).get("-1") or 0) > 0
+        ),
+        key=lambda c: c["id"],
+        reverse=True,
+    )
+    for c in downvoted[:MAX_REACTION_READS]:
+        for r in gh.paged(
+            f"/repos/{gh.repo}/pulls/comments/{c['id']}/reactions?content=-1"
+        ):
+            if after(r.get("created_at")):
+                note(r, "gave a finding a thumbs-down")
+    return seen
+
+
+def rerun_requested(gh: GitHub, pr: int, author: str) -> bool:
+    """Whether this workflow asked for a re-run after its latest review, which
+    makes this run that re-run: it posts whatever it found."""
+    asked = [
+        _when(c.get("created_at"))
+        for c in gh.paged(f"/repos/{gh.repo}/issues/{pr}/comments")
+        if _posted_by_us(c, author) and (c.get("body") or "").startswith(RERUN_TAG)
+    ]
+    asked = [a for a in asked if a is not None]
+    if not asked:
+        return False
+    posted = [
+        _when(r.get("submitted_at"))
+        for r in gh.paged(f"/repos/{gh.repo}/pulls/{pr}/reviews")
+        if is_ours(r, author)
+    ]
+    posted = [p for p in posted if p is not None]
+    return not posted or max(asked) > max(posted)
+
+
+def rerun_body(sha: str, activity: list[str]) -> str:
+    """The request: written here, never from model output, and the one place
+    this script writes a live pytorch-bot command."""
+    return (
+        f"{RERUN_TAG}\n@pytorchbot review\n\n"
+        f"The automated review of {sha[:12]} was not posted: "
+        f"{'; '.join(activity)} after it read the conversation. "
+        "A new review of the updated conversation has been requested."
+    )
+
+
+def ask_for_rerun(
+    gh: GitHub,
+    pr: int,
+    sha: str,
+    author: str,
+    fetched_at: str,
+    review_label: str,
+    done_label: str,
+) -> bool:
+    """Ask pytorch-bot to review again instead of posting, when the PR author
+    or a maintainer spoke after the conversation was read. True if asked.
+
+    pytorch-bot re-runs only a PR labeled `review_label` and not `done_label`
+    (the opt-out was checked before this), so any other PR gets the review as
+    before rather than none. So does any failure here."""
+    if not fetched_at:
+        return False
+    try:
+        labels = label_names(gh, pr)
+        if review_label.lower() not in labels or done_label.lower() in labels:
+            return False
+        activity = late_activity(gh, pr, author, fetched_at)
+        if not activity or rerun_requested(gh, pr, author):
+            return False
+        gh.request(
+            "POST",
+            f"/repos/{gh.repo}/issues/{pr}/comments",
+            {"body": rerun_body(sha, activity)},
+        )
+    except GitHubError as exc:
+        warn(f"could not check for activity during the review; posting it: {exc}")
+        return False
+    print(f"asked for a re-review: {'; '.join(activity)}")
+    return True
+
+
 def run(
     gh: GitHub,
     row: dict,
@@ -1395,6 +1617,9 @@ def run(
     opt_out: str,
     author: str,
     limits: tuple[int, int] | None = None,
+    fetched_at: str = "",
+    review_label: str = "in progress",
+    done_label: str = "ready for review",
 ) -> int:
     if row.get("status") == "skipped_too_large":
         return decline(gh, pr, sha, author, opt_out, limits)
@@ -1409,6 +1634,8 @@ def run(
         return 0
     if review is None:
         print(f"status={row.get('status')}; no review to post")
+        return 0
+    if ask_for_rerun(gh, pr, sha, author, fetched_at, review_label, done_label):
         return 0
     verdict, summary, findings = review
     clean = verdict == "ready_for_human_review"
@@ -1637,6 +1864,9 @@ def main() -> int:
             os.environ.get("OPT_OUT_LABEL", "no automated review"),
             os.environ.get("REVIEW_AUTHOR", DEFAULT_AUTHOR),
             size_limits(),
+            fetched_at=os.environ.get("CONVERSATION_FETCHED_AT", ""),
+            review_label=os.environ.get("REVIEW_LABEL", "in progress"),
+            done_label=os.environ.get("DONE_LABEL", "ready for review"),
         )
     except Exception as exc:  # noqa: BLE001 - an API failure never fails the job
         if args.row_file or args.too_large:
