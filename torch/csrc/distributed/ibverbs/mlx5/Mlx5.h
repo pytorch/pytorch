@@ -1,7 +1,7 @@
 #pragma once
 
+#include <c10/util/intrusive_ptr.h>
 #include <cstdint>
-#include <memory>
 #include <mutex>
 #include <string>
 
@@ -51,10 +51,10 @@ struct QueueInfo {
 
 // Holds the data path of a queue pair (QueuePair::takeDataPath) and the
 // addresses of its queues. The queue pair cannot close until close().
-class TORCH_API ExportedQueue {
+class TORCH_API ExportedQueue : public c10::intrusive_ptr_target {
  public:
-  ExportedQueue(std::shared_ptr<QueuePair> qp, const QueueInfo& info);
-  ~ExportedQueue();
+  ExportedQueue(c10::intrusive_ptr<QueuePair> qp, const QueueInfo& info);
+  ~ExportedQueue() override;
   ExportedQueue(const ExportedQueue&) = delete;
   ExportedQueue& operator=(const ExportedQueue&) = delete;
 
@@ -65,7 +65,7 @@ class TORCH_API ExportedQueue {
   const QueueInfo& info();
 
  private:
-  const std::shared_ptr<QueuePair> qp_;
+  const c10::intrusive_ptr<QueuePair> qp_;
   const QueueInfo info_;
   std::mutex mutex_;
   bool closed_{false};
@@ -74,7 +74,7 @@ class TORCH_API ExportedQueue {
 // The device of the queue pair must use the mlx5 provider. The state changes
 // of the queue pair (INIT, RTR, RTS) do not touch the queues, so they can come
 // before or after this call.
-TORCH_API std::shared_ptr<ExportedQueue> exportQueue(
-    const std::shared_ptr<QueuePair>& qp);
+TORCH_API c10::intrusive_ptr<ExportedQueue> exportQueue(
+    const c10::intrusive_ptr<QueuePair>& qp);
 
 } // namespace torch::distributed::ibverbs::mlx5
