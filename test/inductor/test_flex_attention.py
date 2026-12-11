@@ -2303,6 +2303,29 @@ class TestFlexAttention(InductorTestCase):
         self.run_test_with_paged_attention(*inputs)
 
     @supported_platform
+    @skip_on_cuda
+    @skip_on_xpu
+    @skip_on_mps
+    @dtypes(*device_configs["cpu"].dtypes)
+    @common_utils.parametrize("q_len", [S, 255, 31])
+    def test_cpu_kv_seqlen_with_vector_aligned_tail(self, device, dtype, q_len):
+        # 1120 = 8 * 128 + 96, so the last kv block is 96 wide. The CPU micro gemm
+        # splits that into one full BLOCK_N step plus a tail that is a multiple of
+        # the vector length. 255 rows leave a 7-row tail for the pow2 row kernels.
+        # 31 rows keep bf16/fp16 off the packed brgemm path (needs q >= 64), so
+        # they reach the micro gemms.
+        kv_len = 1120
+        q = torch.randn(B, H, q_len, D, dtype=dtype, device=device)
+        k = torch.randn(B, H, kv_len, D, dtype=dtype, device=device)
+        v = torch.randn(B, H, kv_len, D, dtype=dtype, device=device)
+        block_mask = create_block_mask(noop_mask, B, H, q_len, kv_len, device=device)
+        sdpa_partial = create_attention(_identity, block_mask)
+        golden_out = sdpa_partial(*query_key_value_clones(q, k, v, torch.float64))
+        ref_out = sdpa_partial(q, k, v)
+        compiled_out = torch.compile(sdpa_partial)(q, k, v)
+        self._check_out(golden_out, ref_out, compiled_out)
+
+    @supported_platform
     @dtypes(*device_configs["cpu"].dtypes_fast)
     @dtypesIfCUDA(*device_configs["cuda"].dtypes_fast)
     @dtypesIfXPU(*device_configs["xpu"].dtypes_fast)

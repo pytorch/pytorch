@@ -263,7 +263,7 @@ INIT_PARAMS = r"""
 #include <ATen/native/CPUBlas.h>
 #include <ATen/Context.h>
 #include <ATen/cpu/Utils.h>
-{{template.codegen_micro_gemm(kernel.kernel_name)}}
+{{template.codegen_micro_gemm(kernel.kernel_name, is_decoding, use_pv_micro_gemm)}}
 {{template.codegen_softmax_fusion(kernel.kernel_name)}}
 {{template.codegen_brgemm_pack_function(kernel.kernel_name)}}
 {{template.codegen_amx_helpers(kernel.kernel_name)}}
@@ -780,45 +780,44 @@ FLEX_ATTENTION_TEMPLATE = r"""
           if (!need_pack) {
             auto v_addr =
                 v_data + i_kv * vStrideB + j_kv * vStrideH + n * vStrideN;
-            // Fallback Half brgemm is slower than micro gemm
-            if (!std::is_same_v<scalar_t, at::Half>) {
-              at::native::cpublas::brgemm(
-                    cur_qSplitSize,
-                    headSize_v,
-                    cur_ekvSplitSize,
-                    cur_ekvSplitSize,
-                    vStrideN,
-                    headSize_v,
-                    n_idx > 0,
-                    {{kernel.kernel_name}}_conditional_data_ptr(qk_data, qk_reduced_data),
-                    v_addr,
-                    dst_data,
-                    need_pack);
+{%- if use_pv_micro_gemm %}
+            if (n_idx > 0) {
+              {{kernel.kernel_name}}_kernel_micro_gemm<static_cast<bool>(true)>(
+                {{kernel.kernel_name}}_conditional_data_ptr(qk_data, qk_reduced_data),
+                v_addr,
+                dst_data,
+                cur_qSplitSize,
+                headSize_v,
+                cur_ekvSplitSize,
+                cur_ekvSplitSize,
+                vStrideN,
+                headSize_v);
             } else {
-              if (n_idx > 0) {
-                {{kernel.kernel_name}}_kernel_micro_gemm<static_cast<bool>(true)>(
-                  {{kernel.kernel_name}}_conditional_data_ptr(qk_data, qk_reduced_data),
-                  v_addr,
-                  dst_data,
-                  cur_qSplitSize,
-                  headSize_v,
-                  cur_ekvSplitSize,
-                  cur_ekvSplitSize,
-                  vStrideN,
-                  headSize_v);
-              } else {
-                {{kernel.kernel_name}}_kernel_micro_gemm<static_cast<bool>(false)>(
-                  {{kernel.kernel_name}}_conditional_data_ptr(qk_data, qk_reduced_data),
-                  v_addr,
-                  dst_data,
-                  cur_qSplitSize,
-                  headSize_v,
-                  cur_ekvSplitSize,
-                  cur_ekvSplitSize,
-                  vStrideN,
-                  headSize_v);
-              }
+              {{kernel.kernel_name}}_kernel_micro_gemm<static_cast<bool>(false)>(
+                {{kernel.kernel_name}}_conditional_data_ptr(qk_data, qk_reduced_data),
+                v_addr,
+                dst_data,
+                cur_qSplitSize,
+                headSize_v,
+                cur_ekvSplitSize,
+                cur_ekvSplitSize,
+                vStrideN,
+                headSize_v);
             }
+{%- else %}
+            at::native::cpublas::brgemm(
+                  cur_qSplitSize,
+                  headSize_v,
+                  cur_ekvSplitSize,
+                  cur_ekvSplitSize,
+                  vStrideN,
+                  headSize_v,
+                  n_idx > 0,
+                  {{kernel.kernel_name}}_conditional_data_ptr(qk_data, qk_reduced_data),
+                  v_addr,
+                  dst_data,
+                  need_pack);
+{%- endif %}
           } else {
             int64_t psize = n / kvSplitSize * ekvSplitSize;
             at::native::cpublas::brgemm(
@@ -1120,46 +1119,44 @@ FLEX_DECODING_TEMPLATE = r"""
 
         auto v_addr =
             v_data + i_kv * vStrideB + j_kv * vStrideH + n * vStrideN;
-        // Fallback Half brgemm is slower than micro gemm
-
-        if constexpr (!std::is_same_v<scalar_t, at::Half>) {
-          at::native::cpublas::brgemm(
-                cur_qSplitSize,
-                headSize_v,
-                cur_kvSplitSize,
-                cur_kvSplitSize,
-                vStrideN,
-                headSize_v,
-                token_num > 0,
-                {{kernel.kernel_name}}_conditional_data_ptr(logits, logits_reduced) + token_num,
-                v_addr,
-                tmp_out,
-                false);
+{%- if use_pv_micro_gemm %}
+        if (token_num > 0) {
+          {{kernel.kernel_name}}_kernel_micro_gemm<static_cast<bool>(true)>(
+            {{kernel.kernel_name}}_conditional_data_ptr(logits, logits_reduced) + token_num,
+            v_addr,
+            tmp_out,
+            cur_qSplitSize,
+            headSize_v,
+            cur_kvSplitSize,
+            cur_kvSplitSize,
+            vStrideN,
+            headSize_v);
         } else {
-          if (token_num > 0) {
-            {{kernel.kernel_name}}_kernel_micro_gemm<static_cast<bool>(true)>(
-              {{kernel.kernel_name}}_conditional_data_ptr(logits, logits_reduced) + token_num,
-              v_addr,
-              tmp_out,
-              cur_qSplitSize,
-              headSize_v,
-              cur_kvSplitSize,
-              cur_kvSplitSize,
-              vStrideN,
-              headSize_v);
-          } else {
-            {{kernel.kernel_name}}_kernel_micro_gemm<static_cast<bool>(false)>(
-              {{kernel.kernel_name}}_conditional_data_ptr(logits, logits_reduced) + token_num,
-              v_addr,
-              tmp_out,
-              cur_qSplitSize,
-              headSize_v,
-              cur_kvSplitSize,
-              cur_kvSplitSize,
-              vStrideN,
-              headSize_v);
-          }
+          {{kernel.kernel_name}}_kernel_micro_gemm<static_cast<bool>(false)>(
+            {{kernel.kernel_name}}_conditional_data_ptr(logits, logits_reduced) + token_num,
+            v_addr,
+            tmp_out,
+            cur_qSplitSize,
+            headSize_v,
+            cur_kvSplitSize,
+            cur_kvSplitSize,
+            vStrideN,
+            headSize_v);
         }
+{%- else %}
+        at::native::cpublas::brgemm(
+              cur_qSplitSize,
+              headSize_v,
+              cur_kvSplitSize,
+              cur_kvSplitSize,
+              vStrideN,
+              headSize_v,
+              token_num > 0,
+              {{kernel.kernel_name}}_conditional_data_ptr(logits, logits_reduced) + token_num,
+              v_addr,
+              tmp_out,
+              false);
+{%- endif %}
         token_num += cur_kvSplitSize;
       }
       if (skipped_partition) {
@@ -1171,9 +1168,9 @@ FLEX_DECODING_TEMPLATE = r"""
       at::native::data_index_step(i, batchSize, j, num_head, partition_id, num_partitions);
     }
 
-    if constexpr (!std::is_same_v<scalar_t, at::Half>) {
-      at::native::cpublas::brgemm_release();
-    }
+{%- if not use_pv_micro_gemm %}
+    at::native::cpublas::brgemm_release();
+{%- endif %}
   });
 
 
@@ -1601,8 +1598,13 @@ class CppFlexAttentionTemplate(CppTemplate):
         value = kernel.permute(self.input_nodes[2], [0, 2, 1, 3])
         self.accumulate_dtype = torch.float
         self.input_dtype = query.layout.dtype
+        # softmax(q @ k.T) @ v uses the micro gemm only for fp16, whose brgemm fallback is slower.
+        use_pv_micro_gemm = self.input_dtype == torch.float16
 
         num_threads = parallel_num_threads()
+        FLEX_TEMPLATE = self.choose_flex_template(
+            self.input_nodes[0], self.input_nodes[1], num_threads
+        )
         if not isinstance(self.output_node, ir.IRNode):
             raise AssertionError(f"expected ir.IRNode, got {type(self.output_node)}")
         buf_out = TensorBox.create(self.output_node)
@@ -1624,6 +1626,8 @@ class CppFlexAttentionTemplate(CppTemplate):
             has_full_kv_block=not self.no_full_kv_block,
             accumulate_dtype=self.accumulate_dtype,
             query_dtype=self.input_dtype,
+            use_pv_micro_gemm=use_pv_micro_gemm,
+            is_decoding=FLEX_TEMPLATE is FLEX_DECODING_TEMPLATE,
             kvBlockSize=self.kv_block_size,
             qBlockSize=self.q_block_size,
             template=self,
@@ -1644,9 +1648,6 @@ class CppFlexAttentionTemplate(CppTemplate):
                 stack.enter_context(
                     patch.object(V.graph, "get_dtype", self._fake_get_dtype(buf))
                 )
-            FLEX_TEMPLATE = self.choose_flex_template(
-                self.input_nodes[0], self.input_nodes[1], num_threads
-            )
             return self._template_from_string(INIT_PARAMS + FLEX_TEMPLATE).render(
                 **options
             )
@@ -1680,45 +1681,70 @@ class CppFlexAttentionTemplate(CppTemplate):
             )
         )
 
-    def micro_gemm_define(self, kernel_name: str):
+    def gemm_blocking(self, n_dim, is_decoding: bool) -> GemmBlocking:
+        if is_decoding:
+            return GemmBlocking(1, 16, 1)
+        # 8 x {64,32} exceeds the registered CppMicroGemmFP32Vec caps (AVX2 4x24, AVX-512 8x48)
+        # and spills, but measured faster than register-fitting blockings on AVX2 and AVX-512
+        # because operand reuse outweighs the spills here
+        is_multiple_of = V.graph.sizevars.statically_known_multiple_of
+        block_n = next((bn for bn in (64, 32) if is_multiple_of(n_dim, bn)), 16)
+        return GemmBlocking(8, block_n, 1)
+
+    def micro_gemm_define(
+        self, kernel_name: str, is_decoding: bool, use_pv_micro_gemm: bool
+    ):
         from torch._inductor.codegen.cpp_gemm_template import (
             CppTemplateKernel,
             parallel_num_threads,
         )
         from torch._inductor.codegen.cpp_micro_gemm import CppMicroGemmFP32Vec
-        from torch._inductor.virtualized import V
 
+        # fp32 is measured slower with large blocking when a micro gemm call has
+        # fewer than 16 rows, i.e. min(qBlockSize, qSize); the hint avoids guards
+        q_len = self.input_nodes[0].get_size()[2]
+        q_len_hint = V.graph.sizevars.optimization_hint(q_len, fallback=16)
+        small_q = min(q_len_hint, self.q_block_size) < 16
+        if self.input_dtype == torch.float32 and small_q:
+            qk_blocking = GemmBlocking(1, 16, 1)
+        else:
+            qk_blocking = self.gemm_blocking(self.kv_block_size, is_decoding)
         micro_gemm_trans = CppMicroGemmFP32Vec(
             kernel_name + "_kernel_micro_gemm_transpose_b",
             self.input_dtype,
             self.input_dtype,
             self.accumulate_dtype,
             self.accumulate_dtype,
-            GemmBlocking(1, 16, 1),
+            qk_blocking,
             1,
             True,
             True,
-        )
-
-        micro_gemm = CppMicroGemmFP32Vec(
-            kernel_name + "_kernel_micro_gemm",
-            self.input_dtype,
-            self.input_dtype,
-            self.accumulate_dtype,
-            self.accumulate_dtype,
-            GemmBlocking(1, 16, 1),
-            1,
-            True,
-            False,
+            pow2_m_tails=True,
         )
 
         with V.set_graph_handler(V.graph):
             kernel = CppTemplateKernel("cpp_micro_gemm", parallel_num_threads())
-            code_trans = micro_gemm_trans.codegen_define(kernel)
-            code = micro_gemm.codegen_define(kernel)
-        return code + code_trans
+            code = ""
+            if use_pv_micro_gemm:
+                head_size_v = self.input_nodes[2].get_size()[3]
+                micro_gemm = CppMicroGemmFP32Vec(
+                    kernel_name + "_kernel_micro_gemm",
+                    self.input_dtype,
+                    self.input_dtype,
+                    self.accumulate_dtype,
+                    self.accumulate_dtype,
+                    self.gemm_blocking(head_size_v, is_decoding),
+                    1,
+                    True,
+                    False,
+                    pow2_m_tails=True,
+                )
+                code = micro_gemm.codegen_define(kernel)
+            return code + micro_gemm_trans.codegen_define(kernel)
 
-    def codegen_micro_gemm(self, kernel_name: str):
-        micro_gemm = self.micro_gemm_define(kernel_name)
+    def codegen_micro_gemm(
+        self, kernel_name: str, is_decoding: bool, use_pv_micro_gemm: bool
+    ):
+        micro_gemm = self.micro_gemm_define(kernel_name, is_decoding, use_pv_micro_gemm)
         GEMM_SOURCE_CODE = MICRO_GEMM_TEMPLATE.replace("GEMM_DEFINE", micro_gemm)
         return self._template_from_string(GEMM_SOURCE_CODE).render()
