@@ -3735,7 +3735,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         self._device_tma_buffers: OrderedSet[str] = OrderedSet()
         self.hint_override = hint_override
         # Set on mix-order split-size candidates: the benchmark module then also
-        # times the wrapper's finish of the partials (see
+        # times a finish of the partials (see
         # codegen_benchmark_post_call). Maps split-reduction intermediates to
         # the final outputs.
         self.mix_order_benchmark_rename: dict[str, str] | None = None
@@ -7979,10 +7979,21 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                         )
                     self.body.writeline(f"{name} = {updated}")
 
-            for idx in range(len(self.saved_partial_accumulate)):
-                self.body.writeline(
-                    f"tl.store(ws_ptr + (tl.program_id(0) + {idx} * tl.num_programs(0)) * r0_numel + r0_index, accum{idx}, r0_mask)"
-                )
+            # Like iteration_ranges_get_pid: an int32 pid * r0_numel can pass 2**31.
+            pid = "tl.program_id(0)"
+            if self.index_dtype != "tl.int32":
+                pid = f"{pid}.to({self.index_dtype})"
+
+            for idx, partial_accum in enumerate(self.saved_partial_accumulate):
+                if self.mix_order_partials_to_first_stage:
+                    out_ptr = self.args.output(partial_accum.buffer_name)
+                    self.body.writeline(
+                        f"tl.store({out_ptr} + {pid} * r0_numel + r0_index, accum{idx}, r0_mask)"
+                    )
+                else:
+                    self.body.writeline(
+                        f"tl.store(ws_ptr + ({pid} + {idx} * tl.num_programs(0)) * r0_numel + r0_index, accum{idx}, r0_mask)"
+                    )
 
         elif self.inside_reduction and len(loop_trees) > 0:
             # Write the loop headers.
@@ -8240,6 +8251,17 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         """Hook to emit code the benchmark times along with the kernel launch."""
         if self.mix_order_benchmark_rename is None:
             return
+
+        if self.mix_order_partials_to_first_stage:
+            # Stand-in for the second stages, which are compiled only after the split
+            # size is picked: an ATen reduction of each [D, nsplit] first-stage buffer.
+            # TODO: time the compiled second stages, about 3x faster than this ATen
+            # reduction on GB300. That needs a second stage per candidate split size.
+            for partial_accum in self.saved_partial_accumulate:
+                idx = call_args.index(partial_accum.buffer_name)
+                result.writeline(f"args[{idx}].{partial_accum.reduction_type}(dim=1)")
+            return
+
         # Also time the wrapper's finish of the mix-order partials.
         idx = next(
             i for i, sig in enumerate(signature) if isinstance(sig, WorkspaceArg)
