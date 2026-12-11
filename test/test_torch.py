@@ -4268,11 +4268,13 @@ class TestTorchDeviceType(TestCase):
     # FIXME: port to test_scatter_gather_ops.py
     def scatter_allow_reduce(self, device, dtype, reduceop):
         device_type = torch.device(device).type
+        if device_type == "cpu":
+            return True
         if device_type == "cuda":
             return reduceop == "multiply" and dtype.is_floating_point
         # Accelerators have no complex scatter_ reduce="multiply" kernel,
         # see test_scatter_reduce_multiply_unsupported_dtypes
-        return device_type == "cpu" or not (reduceop == "multiply" and dtype.is_complex)
+        return not (reduceop == "multiply" and dtype.is_complex)
 
     @dtypes(*floating_and_complex_types())
     @dtypesIfCPU(*all_types_and_complex_and(torch.half, torch.bool, torch.bfloat16))
