@@ -1348,16 +1348,17 @@ static PyObject* is_view_replay_enabled(PyObject* self, PyObject* args) {
 // Sets view replay and grad mode for AOTAutograd's runtime wrapper. Under a
 // TorchFunctionMode, changes go through the Python-level setters so the mode
 // can intercept them; if one raises, the other is still applied.
-static void aot_set_state(PyObject* module, bool view_replay, bool grad_mode) {
+static void aot_set_state(bool view_replay, bool grad_mode) {
   auto& state = c10::AutogradState::get_tls_state();
   if (!at::impl::torch_function_mode_enabled()) {
     state.set_view_replay_enabled(view_replay);
     state.set_grad_mode(grad_mode);
     return;
   }
+  auto torch_C_module = py::module_::import("torch._C");
   auto set = [&](const char* setter, bool current, bool value) {
     if (current != value) {
-      py::handle(module).attr(setter)(value);
+      torch_C_module.attr(setter)(value);
     }
   };
   auto set_grad_mode = [&] {
@@ -1377,26 +1378,26 @@ static void aot_set_state(PyObject* module, bool view_replay, bool grad_mode) {
 // Training enables view replay and grad mode; inference disables grad mode.
 // Returns the prior state for _aot_runtime_exit to restore, as a bitmask:
 // bit 0 is view replay, bit 1 is grad mode.
-static PyObject* aot_runtime_enter(PyObject* module, PyObject* training) {
+static PyObject* aot_runtime_enter(PyObject* _unused, PyObject* training) {
   HANDLE_TH_ERRORS
   auto train = py::handle(training).cast<bool>();
   auto& state = c10::AutogradState::get_tls_state();
   bool prior_view_replay = state.get_view_replay_enabled();
   bool prior_grad_mode = state.get_grad_mode();
   try {
-    aot_set_state(module, train || prior_view_replay, train);
+    aot_set_state(train || prior_view_replay, train);
   } catch (...) {
-    aot_set_state(module, prior_view_replay, prior_grad_mode);
+    aot_set_state(prior_view_replay, prior_grad_mode);
     throw;
   }
   return THPUtils_packInt32(prior_view_replay | (prior_grad_mode << 1));
   END_HANDLE_TH_ERRORS
 }
 
-static PyObject* aot_runtime_exit(PyObject* module, PyObject* prior) {
+static PyObject* aot_runtime_exit(PyObject* _unused, PyObject* prior) {
   HANDLE_TH_ERRORS
   auto bits = py::handle(prior).cast<int>();
-  aot_set_state(module, bits & 1, bits & 2);
+  aot_set_state(bits & 1, bits & 2);
   Py_RETURN_NONE;
   END_HANDLE_TH_ERRORS
 }

@@ -568,8 +568,9 @@ class _FirstInvocationContext:
 # are the readable reference implementations for the codegen'd _runtime_wrapper
 # generated in _create_runtime_wrapper(). They are not called on the hot path;
 # the codegen inlines their logic with all branches resolved at compile time.
-# Unlike run(), it calls an unboxed compiled_fn directly with *args rather than
-# through make_boxed_func.
+# Unlike run(), the codegen calls a compiled_fn without `_boxed_call` (e.g.
+# CompiledFunction.apply) as `_compiled_fn_(*args)`, skipping make_boxed_func's
+# extra frame; boxed compiled_fns are still called with `args`.
 #
 # WARNING: Any semantic change to the runtime wrapper must be reflected in both
 # the reference methods here and the codegen in _create_runtime_wrapper().
@@ -3196,9 +3197,10 @@ def _codegen_forward_finalize(
     buf: "PySourceBuilder", fw_metadata: ViewAndMutationMeta
 ) -> None:
     """Codegen the autograd.Function.forward epilogue, with all indices resolved
-    at compile time. Reads the caller's ctx and fw_outs locals."""
+    at compile time. Reads the caller's ctx and fw_outs locals, writes at the
+    current indent, and ends with the return, so it must be written last."""
     num_mutated_runtime_inps = fw_metadata.num_mutated_inp_runtime_indices
-    buf.bind(TensorAlias=TensorAlias)
+    buf.bind(torch=torch, TensorAlias=TensorAlias)
 
     buf.writeline(f"raw_returns = fw_outs[:{fw_metadata.num_forward_returns}]")
     # Intermediate bases always require grad, so only mutated inputs and
