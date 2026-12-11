@@ -5,11 +5,12 @@ import itertools
 import os
 import time
 import uuid
+from collections import deque
 from concurrent.futures import Future as _ThreadFuture
 from contextlib import asynccontextmanager, contextmanager
 from datetime import timedelta
 from importlib import import_module
-from threading import Condition, current_thread, RLock, Thread
+from threading import Condition, current_thread, Lock, RLock, Thread
 from typing import Any, cast, Literal, TYPE_CHECKING
 
 import torch
@@ -162,11 +163,15 @@ class NIXLTransport(Transport):
         self._pending: dict[int, _NIXLWork] = {}
         self._operation_lock = RLock()
         self._name: str = self._agent.name
-        # Notification state, guarded by _operation_lock.
+        # Native polling is serialized by _operation_lock. Staged batches may
+        # also be claimed by an async caller without taking that lock.
         self._progress_cv = Condition(self._operation_lock)
         self._progress_thread: Thread | None = None
         self._notifying: set[_NIXLWork] = set()
-        self._received: list[Notification] = []
+        self._received: deque[list[Notification] | Exception] = deque()
+        self._async_poll_requested = False
+        self._async_waiter_slot = Lock()
+        self._async_waiter: asyncio.Future[None] | None = None
         # Whether a wait_notifications caller is polling NIXL for the others.
         self._draining = False
         # Lifecycle: open -> closing -> closed. Closing rejects new operations and
@@ -201,7 +206,7 @@ class NIXLTransport(Transport):
         try:
             yield
         finally:
-            self._operation_lock.release()
+            self._release_operation_lock()
 
     @asynccontextmanager
     async def _locked_async(self, deadline: float):
@@ -211,6 +216,13 @@ class NIXLTransport(Transport):
             await asyncio.sleep(0)
         try:
             yield
+        finally:
+            self._release_operation_lock()
+
+    def _release_operation_lock(self) -> None:
+        try:
+            if self._async_poll_requested:
+                self._stage_notifications()
         finally:
             self._operation_lock.release()
 
@@ -263,10 +275,10 @@ class NIXLTransport(Transport):
     def wait_notifications(self, *, timeout: float | None = None) -> list[Notification]:
         """See ``Transport.wait_notifications``.
 
-        This first takes the transport lock, which serializes NIXL calls, and
+        This takes the transport lock, which serializes NIXL calls, and
         waits up to the transport's default timeout for it whatever ``timeout``
         is, even ``timeout=0``, raising ``TimeoutError`` if it stays busy.
-        Returning early instead would let transfers starve asyncio waiters.
+        A previously staged batch is returned before polling the agent again.
         """
         timeout = self._timeout if timeout is None else timeout
         _validate_timeout(timeout)
@@ -274,10 +286,11 @@ class NIXLTransport(Transport):
         with self._locked(None):
             while True:
                 self._ensure_open()
-                self._drain_notifications()
+                if not self._received:
+                    self._drain_notifications()
                 remaining = deadline - time.monotonic()
-                if self._received or remaining <= 0:
-                    received, self._received = self._received, []
+                received = self._take_notifications()
+                if received or remaining <= 0:
                     return received
                 if self._draining:
                     # One waiter polls at a time, so waiters do not compete with
@@ -295,17 +308,113 @@ class NIXLTransport(Transport):
                         self._progress_cv.wait(min(delay, remaining))
                         delay = min(delay * 2, 1e-3)
                         self._ensure_open()
-                        self._drain_notifications()
+                        if not self._received:
+                            self._drain_notifications()
                 finally:
                     self._draining = False
                     self._progress_cv.notify_all()
 
+    def _take_notifications(self) -> list[Notification]:
+        try:
+            batch = self._received.popleft()
+        except IndexError:
+            return []
+        if isinstance(batch, Exception):
+            raise batch
+        return batch
+
+    async def wait_notifications_async(
+        self, *, timeout: float | None = None
+    ) -> list[Notification]:
+        """Yield while the native operation lock is busy.
+
+        With timeout=0, return a staged batch or poll once if the lock is free.
+        Cancellation leaves unclaimed batches available to another receiver.
+        """
+        timeout = self._timeout if timeout is None else timeout
+        _validate_timeout(timeout)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        delay = 1e-6
+        while True:
+            received = self._poll_notifications(request_stage=timeout != 0)
+            remaining = deadline - loop.time()
+            if received or remaining <= 0:
+                return received
+            await self._sleep_notification_poll(min(delay, remaining))
+            delay = min(delay * 2, 1e-3)
+
+    def _poll_notifications(self, *, request_stage: bool) -> list[Notification]:
+        self._ensure_open()
+        if self._received:
+            return self._take_notifications()
+        if self._operation_lock.acquire(blocking=False):
+            try:
+                self._async_poll_requested = False
+                self._ensure_open()
+                self._drain_notifications()
+            finally:
+                self._operation_lock.release()
+        elif request_stage:
+            # Ask the current native operation to stage one batch on release.
+            # A timer retries if the owner missed the request or only held the
+            # lock for progress bookkeeping.
+            self._async_poll_requested = True
+        return self._take_notifications()
+
+    async def _sleep_notification_poll(self, delay: float) -> None:
+        if self._received:
+            return
+        # One sleeper per endpoint (across event loops) gets the early wakeup.
+        if not self._async_poll_requested or not self._async_waiter_slot.acquire(False):
+            await asyncio.sleep(delay)
+            return
+        try:
+            loop = asyncio.get_running_loop()
+            waiter = loop.create_future()
+            self._async_waiter = waiter
+            if not self._received:
+                timer = loop.call_later(delay, self._wake_notification_waiter, waiter)
+                try:
+                    await waiter
+                finally:
+                    timer.cancel()
+        finally:
+            self._async_waiter = None
+            self._async_waiter_slot.release()
+
+    @staticmethod
+    def _wake_notification_waiter(waiter: asyncio.Future[None]) -> None:
+        if not waiter.done():
+            waiter.set_result(None)
+
+    def _stage_notifications(self) -> None:
+        self._async_poll_requested = False
+        if not self._closed and not self._closing:
+            try:
+                self._drain_notifications()
+            except Exception as error:
+                self._received.append(error)
+            waiter = self._async_waiter
+            if self._received and waiter is not None:
+                try:
+                    waiter.get_loop().call_soon_threadsafe(
+                        self._wake_notification_waiter, waiter
+                    )
+                except RuntimeError:
+                    pass  # Its event loop closed before the wakeup.
+
     def _drain_notifications(self) -> None:
-        # Caller holds _operation_lock.
+        # Caller holds _operation_lock. Consumers can claim a staged batch
+        # without that lock; deque's append and popleft are thread-safe.
         notifications = self._agent.get_new_notifs(backends=[self._plugin])
-        for name, messages in notifications.items():
-            peer = _agent_name(name)
-            self._received += [Notification(peer, message) for message in messages]
+        if notifications:
+            batch = []
+            for name, messages in notifications.items():
+                peer = _agent_name(name)
+                batch.extend(Notification(peer, message) for message in messages)
+            if batch:
+                self._received.append(batch)
 
     def _start_progress(self) -> None:
         # Caller holds _operation_lock.
@@ -954,6 +1063,8 @@ class NIXLTransport(Transport):
             self._remote_agents.remove(name)
         self._peers.clear()
         self._notifying.clear()
+        # A queued polling exception can keep the agent alive via its traceback.
+        self._received.clear()
         self._agent = None
         self._closed = True
         _live_transports.discard(self)

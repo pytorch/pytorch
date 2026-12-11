@@ -1445,6 +1445,194 @@ class TestNIXLTransport(TransportTestMixin, TestCase):
         self.assertEqual(self._receive(second), [(first.peer_id, b"x")])
         self.assertTrue(work.wait(timedelta(seconds=30)))
 
+    def test_cancel_notification_wait_while_transport_is_busy(self):
+        first, second = self.make_transport_pair()
+        first.send_notification(second.peer_id, b"kept").wait()
+        started, release, drained = (threading.Event() for _ in range(3))
+        poll = second._agent.get_new_notifs
+
+        def bind():
+            started.set()
+            release.wait(5)
+            return b"metadata"
+
+        def drain(**kwargs):
+            batch = poll(**kwargs)
+            self.assertEqual(batch, {first.peer_id: [b"kept"]})
+            drained.set()
+            return batch
+
+        async def run():
+            waiter = asyncio.create_task(second.wait_notifications_async(timeout=30))
+            await asyncio.sleep(0)  # Start the wait while bind owns the lock.
+            self.assertEqual(await second.wait_notifications_async(timeout=0), [])
+            release.set()
+            # Cancel after the native poll and before the asyncio waiter resumes.
+            self.assertTrue(drained.wait(5))
+            waiter.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await waiter
+
+        with (
+            ThreadPoolExecutor(max_workers=1) as executor,
+            patch.object(second._agent, "get_agent_metadata", side_effect=bind),
+            patch.object(second._agent, "get_new_notifs", side_effect=drain),
+        ):
+            owner = executor.submit(second.bind)
+            try:
+                self.assertTrue(started.wait(5))
+                asyncio.run(run())
+            finally:
+                release.set()
+            self.assertEqual(owner.result(), b"metadata")
+        # A later native failure cannot hide the already-staged message.
+        with patch.object(
+            second._agent, "get_new_notifs", side_effect=RuntimeError("poll failed")
+        ) as failed_poll:
+            self.assertEqual(
+                second.wait_notifications(timeout=0), [(first.peer_id, b"kept")]
+            )
+            failed_poll.assert_not_called()
+            with self.assertRaisesRegex(RuntimeError, "poll failed"):
+                second.wait_notifications(timeout=0)
+        self.assertEqual(second.wait_notifications(timeout=0), [])
+
+    def test_sync_wait_claims_batch_staged_during_backoff(self):
+        sender, receiver = self.make_transport_pair()
+
+        def stage_on_wake(timeout):
+            sender.send_notification(receiver.peer_id, b"staged").wait()
+            receiver._stage_notifications()
+
+        with (
+            patch.object(receiver._progress_cv, "wait", side_effect=stage_on_wake),
+            patch.object(
+                receiver._agent,
+                "get_new_notifs",
+                wraps=receiver._agent.get_new_notifs,
+            ) as poll,
+        ):
+            self.assertEqual(
+                receiver.wait_notifications(timeout=5), [(sender.peer_id, b"staged")]
+            )
+        self.assertEqual(poll.call_count, 2)  # Initial empty poll and staging.
+
+    def test_staged_poll_error_lifetime(self):
+        _, receiver = self.make_transport_pair()
+
+        def fail_poll(agent, **kwargs):
+            raise RuntimeError("native poll failed")
+
+        agent_ref = weakref.ref(_Agent.agents.pop(receiver.peer_id))
+        with patch.object(_Agent, "get_new_notifs", fail_poll):
+            receiver._async_poll_requested = True
+            receiver.bind()  # The polling error belongs to the receiver.
+            with self.assertRaisesRegex(RuntimeError, "native poll failed"):
+                asyncio.run(receiver.wait_notifications_async(timeout=0))
+            receiver._async_poll_requested = True
+            receiver.bind()  # Nobody consumes this error before close.
+        receiver.close()
+        gc.collect()
+        self.assertIsNone(agent_ref())
+
+    def test_work_poll_services_a_contended_notification_wait(self):
+        receiver, sender, memory, remote = self.registered_pair()
+        with patch.object(receiver._agent, "transfer_state", "PROC"):
+            work = receiver.write(memory.to_view(), remote, async_op=True)
+        sender.send_notification(receiver.peer_id, b"work").wait()
+        entered, release = threading.Event(), threading.Event()
+
+        def check(handle):
+            entered.set()
+            self.assertTrue(release.wait(5))
+            return "DONE"
+
+        with (
+            ThreadPoolExecutor(max_workers=1) as executor,
+            patch.object(receiver._agent, "check_xfer_state", side_effect=check),
+        ):
+            owner = executor.submit(work._poll)
+            try:
+                self.assertTrue(entered.wait(5))
+                self.assertEqual(
+                    asyncio.run(receiver.wait_notifications_async(timeout=0.01)), []
+                )
+                self.assertFalse(owner.done())
+            finally:
+                release.set()
+            self.assertTrue(owner.result(timeout=5))
+        with patch.object(receiver._agent, "get_new_notifs") as poll:
+            self.assertEqual(
+                receiver.wait_notifications(timeout=0), [(sender.peer_id, b"work")]
+            )
+            poll.assert_not_called()
+
+    def test_cancelled_notification_waiter_releases_wakeup_slot(self):
+        sender, receiver = self.make_transport_pair()
+        sender.send_notification(receiver.peer_id, b"kept").wait()
+
+        async def run(owner):
+            def wait():
+                return asyncio.create_task(
+                    receiver.wait_notifications_async(timeout=30)
+                )
+
+            first = wait()
+            await asyncio.sleep(0)
+            first.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await first
+
+            loop = asyncio.get_running_loop()
+            # Suppress the followers' polling timers. Only the owner's callback
+            # can now make the designated waiter runnable.
+            with patch.object(loop, "call_later"):
+                followers = [wait(), wait()]
+                await asyncio.sleep(0)
+                with patch.object(
+                    loop, "call_soon_threadsafe", wraps=loop.call_soon_threadsafe
+                ) as wake:
+                    owner.submit(receiver.bind).result(timeout=5)
+                    self.assertEqual(wake.call_count, 1)
+            done, pending = await asyncio.wait(
+                followers, timeout=1, return_when=asyncio.FIRST_COMPLETED
+            )
+            self.assertEqual(done, {followers[0]})
+            self.assertEqual(followers[0].result(), [(sender.peer_id, b"kept")])
+            follower = pending.pop()
+            follower.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await follower
+            self.assertEqual(await receiver.wait_notifications_async(timeout=0), [])
+
+        with ThreadPoolExecutor(max_workers=1) as owner:
+            owner.submit(receiver._operation_lock.acquire).result()
+            try:
+                asyncio.run(run(owner))
+            finally:
+                owner.submit(receiver._operation_lock.release).result()
+
+    def test_close_fails_pending_async_notification_wait(self):
+        _, receiver = self.make_transport_pair()
+
+        async def run():
+            waiter = asyncio.create_task(
+                receiver.wait_notifications_async(timeout=0.05)
+            )
+            await asyncio.sleep(0)
+            # A timed-out close still rejects pending waits.
+            with self.assertRaises(TimeoutError):
+                await receiver.close_async(timeout=0)
+            with self.assertRaisesRegex(RuntimeError, "closed"):
+                await waiter
+
+        with ThreadPoolExecutor(max_workers=1) as owner:
+            owner.submit(receiver._operation_lock.acquire).result()
+            try:
+                asyncio.run(run())
+            finally:
+                owner.submit(receiver._operation_lock.release).result()
+
     def test_one_blocked_waiter_polls_and_close_fails_all(self):
         first, second = self.make_transport_pair()
         drain = second._drain_notifications
