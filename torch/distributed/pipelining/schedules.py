@@ -358,7 +358,10 @@ class _PipelineSchedule(ABC):
     def _maybe_get_loss(self, stage, mb_index):
         valid_index = 0 <= mb_index < len(self._internal_losses)
         if stage.is_last and self._loss_fn is not None and valid_index:
-            return self._internal_losses[mb_index]
+            backward_loss = self._internal_losses[mb_index]
+            # Keep a detached reporting value while the caller owns the loss graph.
+            self._internal_losses[mb_index] = backward_loss.detach()
+            return backward_loss
         elif len(self._internal_losses) != 0 and not valid_index:
             raise RuntimeError(
                 f"Loss for microbatch {mb_index} is not available. "
@@ -3361,7 +3364,9 @@ class _PipelineScheduleRuntime(PipelineScheduleMulti):
     :func:`_resolve_unshard_lookahead` for its policies.
 
     Compute-comms schedules must pair each ``REDUCE_GRAD`` with a matching
-    ``WAIT_REDUCE_GRAD`` and keep at most one reduction pending per rank.
+    ``WAIT_REDUCE_GRAD`` and keep at most one reduction pending per rank. With a
+    non-default ``fsdp_policy``, each stage with a backward needs exactly one
+    pair, after its last backward.
 
     ``WAIT_SEND_F`` and ``WAIT_SEND_B`` match an earlier send for the same
     stage and microbatch. Place each wait after the peer can post the matching
@@ -3520,6 +3525,28 @@ class _PipelineScheduleRuntime(PipelineScheduleMulti):
                         f"Stage {pending_stage_idx} at rank {rank} has "
                         "REDUCE_GRAD without WAIT_REDUCE_GRAD"
                     )
+            if self._fsdp_policy._requires_full_backward:
+                # A non-default policy leaves FSDP's backward unfinalized until a
+                # REDUCE_GRAD, which also scales the gradients, so one must
+                # follow the stage's last backward.
+                for rank, action_list in self.pipeline_order_with_comms.items():
+                    stage_types: dict[int, list[_ComputationType]] = defaultdict(list)
+                    for action in action_list:
+                        for sub_action in action.sub_actions or (action,):
+                            if sub_action.computation_type in (B, REDUCE_GRAD):
+                                stage_types[sub_action.stage_index].append(
+                                    sub_action.computation_type
+                                )
+                    for stage_idx, types in sorted(stage_types.items()):
+                        if B in types and (
+                            types.count(REDUCE_GRAD) != 1 or types[-1] != REDUCE_GRAD
+                        ):
+                            raise ValueError(
+                                f"{self._fsdp_policy} requires exactly one "
+                                "REDUCE_GRAD and WAIT_REDUCE_GRAD pair after the last "
+                                f"backward of each stage, but stage {stage_idx} at "
+                                f"rank {rank} does not meet this"
+                            )
         elif format == "compute_only":
             if self._defer_reduce_grad_wait:
                 self._validate_deferred_gradient_reduction()

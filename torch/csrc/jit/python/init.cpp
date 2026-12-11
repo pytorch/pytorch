@@ -3,6 +3,7 @@
 #include <torch/csrc/utils/python_arg_parser.h>
 #include <torch/csrc/utils/schema_info.h>
 
+#include <ATen/ScalarOps.h>
 #include <ATen/core/operator_name.h>
 #include <torch/csrc/jit/api/module.h>
 #include <torch/csrc/jit/backends/backend_init.h>
@@ -145,7 +146,7 @@ bool loadPythonClasses() {
 static bool opAllowsNumbersAsTensors(c10::Symbol symbol) {
   return symbol.is_prims() || symbol.is_nvprims() ||
       (symbol.is_aten() &&
-       torch::should_allow_numbers_as_tensors(symbol.toUnqualString()));
+       at::should_allow_numbers_as_tensors(symbol.toUnqualString()));
 }
 
 std::optional<IValue> toTypeInferredIValueOptional(py::handle input) {
@@ -163,6 +164,12 @@ std::optional<IValue> toTypeInferredIValueOptional(py::handle input) {
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 TORCH_API void runJITCPPTests();
 #endif
+
+// A raw C function rather than a pybind11 binding: torch.compile calls it on
+// every compiled call, where pybind11's dispatch costs more than the work.
+static PyObject* is_tracing(PyObject* /*self*/, PyObject* /*noargs*/) {
+  return PyBool_FromLong(tracer::isTracing());
+}
 
 void initJITBindings(PyObject* module) {
   auto m = py::handle(module).cast<py::module>();
@@ -1147,11 +1154,6 @@ void initJITBindings(PyObject* module) {
             return a->expect_true(file, line);
           })
       .def(
-          "guard_size_oblivious",
-          [](const c10::SymNode& a, const char* file, int64_t line) {
-            return a->guard_size_oblivious(file, line);
-          })
-      .def(
             "guard_or_false",
             [](const c10::SymNode& a, const char* file, int64_t line) {
               return a->guard_or_false(file, line);
@@ -2031,7 +2033,13 @@ void initJITBindings(PyObject* module) {
       return op->schema();
     });
   });
-  m.def("_is_tracing", []() { return jit::tracer::isTracing(); });
+  static auto is_tracing_methods = std::to_array<PyMethodDef>({
+      {"_is_tracing", is_tracing, METH_NOARGS, nullptr},
+      {nullptr, nullptr, 0, nullptr},
+  });
+  TORCH_CHECK(
+      PyModule_AddFunctions(module, is_tracing_methods.data()) == 0,
+      "failed to add _is_tracing to torch._C");
 
   py::class_<PythonFutureWrapper, std::shared_ptr<PythonFutureWrapper>>(
       m, "Future")
@@ -2064,6 +2072,10 @@ void initJITBindings(PyObject* module) {
           "set_result",
           // Intentionally not releasing GIL
           &PythonFutureWrapper::markCompleted)
+      .def(
+          "_set_exception",
+          // Intentionally not releasing GIL
+          &PythonFutureWrapper::setError)
       .def(
           "_set_unwrap_func",
           // Intentionally not releasing GIL as this just does an assign

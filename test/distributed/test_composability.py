@@ -30,9 +30,9 @@ from torch.distributed.pipelining.schedules import (
 from torch.distributed.tensor import DTensor
 from torch.distributed.tensor.debug import CommDebugMode
 from torch.nn.parallel import DistributedDataParallel as DDP
-from torch.testing._internal.common_cuda import TEST_MULTIGPU
 from torch.testing._internal.common_distributed import (
     MultiProcContinuousTest,
+    requires_accelerator_dist_backend,
     requires_nccl,
     skip_if_lt_x_gpu,
 )
@@ -40,12 +40,12 @@ from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
-    skip_but_pass_in_sandcastle_if,
     skipIfRocm,
 )
 
 
-device_type = "cuda"
+device_type = acc.type if (acc := torch.accelerator.current_accelerator()) else "cpu"
+backend = torch.distributed.get_default_backend_for_device(device_type)
 c10d_ops = torch.ops.c10d
 
 
@@ -107,9 +107,8 @@ def loss_fn(y, target, scale=1e-4):
 
 class ComposabilityTest(MultiProcContinuousTest):
     @classmethod
-    def backend_str(cls) -> str:
-        # Testing with NCCL backend
-        return "nccl"
+    def backend_str(cls, device) -> str:
+        return backend
 
     @property
     def device(self) -> torch.device:
@@ -223,9 +222,8 @@ class ComposabilityTest(MultiProcContinuousTest):
             )
         return pipeline_schedule, partial_models, offsets
 
-    @requires_nccl()
+    @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_if_lt_x_gpu(4)
-    @skip_but_pass_in_sandcastle_if(not TEST_MULTIGPU, "Test requires 4+ GPUs")
     @parametrize(
         "ScheduleClass",
         [
@@ -302,9 +300,8 @@ class ComposabilityTest(MultiProcContinuousTest):
                 ref_p = ref_parameters[name]
                 torch.testing.assert_close(p.grad, ref_p.grad)
 
-    @requires_nccl()
+    @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_if_lt_x_gpu(4)
-    @skip_but_pass_in_sandcastle_if(not TEST_MULTIGPU, "Test requires 4+ GPUs")
     @parametrize("dp_type", ["FSDP", "FSDP_MP"])
     @parametrize(
         "ScheduleClass,defer_reduce_grad_wait",
@@ -422,9 +419,8 @@ class ComposabilityTest(MultiProcContinuousTest):
                     p.grad.full_tensor(), ref_p.grad, atol=5e-5, rtol=2e-2
                 )
 
-    @requires_nccl()
+    @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_if_lt_x_gpu(4)
-    @skip_but_pass_in_sandcastle_if(not TEST_MULTIGPU, "Test requires 4+ GPUs")
     @skipIfRocm
     @parametrize("defer_reduce_grad_wait", [False, True])
     def test_pp_fsdp_outer_gradient_accumulation(self, defer_reduce_grad_wait):
@@ -521,9 +517,8 @@ class ComposabilityTest(MultiProcContinuousTest):
         model(inputs[0]).sum().backward()
         self.assertEqual(state._comm_ctx.reduce_scatter_states, [])
 
-    @requires_nccl()
+    @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_if_lt_x_gpu(4)
-    @skip_but_pass_in_sandcastle_if(not TEST_MULTIGPU, "Test requires 4+ GPUs")
     @parametrize(
         "ScheduleClass,fsdp_policy",
         [
@@ -556,6 +551,7 @@ class ComposabilityTest(MultiProcContinuousTest):
                 fully_shard(layer, mesh=dp_mesh, reshard_after_forward=False)
             return fully_shard(partial_model, mesh=dp_mesh)
 
+        # Unscaled, so that the tolerance detects a missing microbatch.
         pipeline_schedule, partial_models, offsets = self._build_pp_schedule(
             ScheduleClass,
             num_microbatches,
@@ -563,7 +559,7 @@ class ComposabilityTest(MultiProcContinuousTest):
             full_model,
             total_layers,
             apply_dp,
-            loss_fn,
+            F.cross_entropy,
             schedule_kwargs={"fsdp_policy": fsdp_policy},
         )
         stages = (
@@ -603,10 +599,11 @@ class ComposabilityTest(MultiProcContinuousTest):
                 for name in ("forward_one_chunk", "backward_one_chunk"):
                     patched = record_boundary(getattr(stage, name), groups)
                     patches.enter_context(mock.patch.object(stage, name, patched))
+            losses = []
             if pp_group.rank() == 0:
-                pipeline_schedule.step(input_local)
+                output = pipeline_schedule.step(input_local)
             else:
-                pipeline_schedule.step(target=target_local)
+                output = pipeline_schedule.step(target=target_local, losses=losses)
 
         layer = fsdp_policy.reshard == "layer"
         reduce_each_backward = fsdp_policy.reduce == "microbatch"
@@ -618,8 +615,18 @@ class ComposabilityTest(MultiProcContinuousTest):
                 expected = len(sharded) if reduce_each_backward else 0
                 self.assertEqual(reduce_scatters, expected)
 
-        for sim_dp_rank in range(dp_mesh.size()):
-            loss_fn(ref_model(inputs[sim_dp_rank]), targets[sim_dp_rank]).backward()
+        tol = {"atol": 1e-4, "rtol": 1e-4}
+        # The last stage's step returns this DP rank's output and losses.
+        if pp_group.rank() != 0:
+            dp_rank = dp_mesh.get_local_rank()
+            with torch.no_grad():
+                ref_output = ref_model(inputs[dp_rank])
+            ref_losses = F.cross_entropy(ref_output, targets[dp_rank], reduction="none")
+            self.assertEqual(output, ref_output, **tol)
+            self.assertEqual(torch.stack(losses), ref_losses, **tol)
+
+        for dp_inputs, dp_targets in zip(inputs, targets, strict=True):
+            F.cross_entropy(ref_model(dp_inputs), dp_targets).backward()
         for p in ref_model.parameters():
             p.grad /= dp_mesh.size()
         ref_parameters = dict(ref_model.named_parameters())
@@ -629,13 +636,10 @@ class ComposabilityTest(MultiProcContinuousTest):
                 parts[0] = str(int(parts[0]) + offset)
                 ref_p = ref_parameters[".".join(parts)]
                 self.assertIsInstance(p.grad, DTensor)
-                torch.testing.assert_close(
-                    p.grad.full_tensor(), ref_p.grad, atol=5e-5, rtol=2e-2
-                )
+                self.assertEqual(p.grad.full_tensor(), ref_p.grad, msg=name, **tol)
 
-    @requires_nccl()
+    @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_if_lt_x_gpu(4)
-    @skip_but_pass_in_sandcastle_if(not TEST_MULTIGPU, "Test requires 4+ GPUs")
     def test_pp_fsdp_policy_outer_gradient_accumulation(self):
         torch.get_device_module(device_type).set_device(self.device)
         device_mesh = self._get_mesh((self.world_size, 1), ("dp", "pp"))
@@ -655,10 +659,11 @@ class ComposabilityTest(MultiProcContinuousTest):
             fully_shard(layer, mesh=dp_mesh, reshard_after_forward=False)
         fully_shard(model, mesh=dp_mesh)
         stage = PipelineStage(model, 0, 1, self.device, group=pp_group)
+        # Unscaled, so that the tolerance detects a missing microbatch.
         schedule = ScheduleGPipe(
             stage,
             n_microbatches=microbatches_per_step,
-            loss_fn=loss_fn,
+            loss_fn=F.cross_entropy,
             fsdp_policy=FSDPPolicy(reduce="microbatch"),
         )
 
@@ -672,7 +677,7 @@ class ComposabilityTest(MultiProcContinuousTest):
                         (step + 1) * microbatches_per_step,
                     )
                     losses = [
-                        loss_fn(ref_model(x.reshape(1, dim)), t.reshape(1, dim))
+                        F.cross_entropy(ref_model(x.reshape(1, dim)), t.reshape(1, dim))
                         for x, t in zip(
                             inputs[sim_dp_rank][step_slice],
                             targets[sim_dp_rank][step_slice],
@@ -732,9 +737,8 @@ class ComposabilityTest(MultiProcContinuousTest):
                 defer_reduce_grad_wait=True,
             )
 
-    @requires_nccl()
+    @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_if_lt_x_gpu(4)
-    @skip_but_pass_in_sandcastle_if(not TEST_MULTIGPU, "Test requires 4+ GPUs")
     @parametrize("dp_type", ["FSDP", "FSDP_MP"])
     def test_pp_fsdp_unshard_reshard_runtime(self, dp_type):
         """Test FSDP UNSHARD/RESHARD functionality using _PipelineScheduleRuntime with custom schedules."""

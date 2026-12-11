@@ -28,6 +28,7 @@ from torch.testing._internal.common_device_type import (
     skipXPUIf,
 )
 from torch.testing._internal.common_utils import (
+    add_skip_condition,
     get_cycles_per_ms,
     HardwareClassification,
     IS_JETSON,
@@ -189,6 +190,21 @@ class TestMultiGPUDevice(TestCase):
 
         x2 = torch.zeros(5, 5, device=d0)
         self._test_copy_sync_current_stream(device_type, x0, x2)
+
+    @deviceCountAtLeast(2)
+    def test_empty_on_current_device(self, devices):
+        # Inductor allocates every buffer through these bindings.
+        from torch._C._dynamo import guards
+
+        device_type = torch.device(devices[0]).type
+        device_module = torch.get_device_module(device_type)
+        empty_strided = getattr(guards, f"_empty_strided_{device_type}")
+        prev = device_module.current_device()
+        target = (prev + 1) % device_module.device_count()
+        with device_module.device(target):
+            t = empty_strided((2, 3), (3, 1), torch.float32)
+        self.assertEqual(t.device, torch.device(device_type, target))
+        self.assertEqual(device_module.current_device(), prev)
 
     @deviceCountAtLeast(2)
     def test_cat_autogpu(self, devices):
@@ -1792,6 +1808,15 @@ class TestCudaComm(TestCase):
 
     def test_gather_neg_dim(self):
         self._test_gather(-1)
+
+    for _test in (test_gather, test_gather_dim, test_gather_neg_dim):
+        add_skip_condition(
+            _test,
+            lambda cls, helper=_test_gather: cls is TestCudaComm
+            and cls._test_gather is helper
+            and not TEST_MULTIGPU,
+            "only one GPU detected",
+        )
 
     @unittest.skipIf(not TEST_MULTIGPU, "only one GPU detected")
     def test_memory_format_scatter_gather(self):

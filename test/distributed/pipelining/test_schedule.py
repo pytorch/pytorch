@@ -235,9 +235,12 @@ class P2PInitializationTest(TestCase):
             (((0, 1),), ((1, 0),)),
         )
 
-    def test_shared_preconnect_exercises_each_physical_pair_once(self):
+    def test_shared_preconnect_exercises_both_directions_of_each_physical_pair(self):
         parent = MagicMock()
-        works = [MagicMock(), MagicMock()]
+        works = [MagicMock() for _ in range(4)]
+        p2p = MagicMock()
+        p2p.isend.side_effect = works[0::2]
+        p2p.irecv.side_effect = works[1::2]
         with (
             patch(
                 "torch.distributed.pipelining._p2p.dist.get_world_size",
@@ -247,10 +250,8 @@ class P2PInitializationTest(TestCase):
                 "torch.distributed.pipelining._p2p.dist.get_rank",
                 return_value=0,
             ),
-            patch(
-                "torch.distributed.pipelining._p2p.dist.isend",
-                side_effect=works,
-            ) as isend,
+            patch("torch.distributed.pipelining._p2p.dist.isend", p2p.isend),
+            patch("torch.distributed.pipelining._p2p.dist.irecv", p2p.irecv),
             patch("torch.distributed.pipelining._p2p.dist.all_reduce") as sync,
         ):
             _preconnect_shared_p2p_edges(
@@ -259,13 +260,12 @@ class P2PInitializationTest(TestCase):
                 torch.device("cpu"),
             )
 
-        self.assertEqual(
-            [call.kwargs["group_dst"] for call in isend.call_args_list],
-            [1, 3],
-        )
-        self.assertTrue(
-            all(call.kwargs["group"] is parent for call in isend.call_args_list)
-        )
+        ops = [
+            (name, kwargs.get("group_dst", kwargs.get("group_src")))
+            for name, _, kwargs in p2p.mock_calls
+        ]
+        self.assertEqual(ops, [("isend", 1), ("irecv", 1), ("isend", 3), ("irecv", 3)])
+        self.assertTrue(all(call.kwargs["group"] is parent for call in p2p.mock_calls))
         self.assertTrue(all(work.wait.call_count == 1 for work in works))
         self.assertEqual(sync.call_count, 2)
 
@@ -452,44 +452,6 @@ class P2PInitializationTest(TestCase):
         finally:
             torch.distributed.destroy_process_group()
 
-    def test_edge_groups_delegate_split_policy_to_torchcomms(self):
-        store = FakeStore()
-        torch.distributed.init_process_group(
-            backend="fake", rank=0, world_size=2, store=store
-        )
-        parent = torch.distributed.distributed_c10d._get_default_group()
-        try:
-            with (
-                patch.object(torch.distributed, "get_backend", return_value="gloo"),
-                patch.object(
-                    torch.distributed,
-                    "get_backend_config",
-                    return_value="gloo",
-                ),
-                patch.object(
-                    torch.distributed.distributed_c10d,
-                    "_use_torchcomms_enabled",
-                    return_value=True,
-                ),
-                patch.object(
-                    torch.distributed.ProcessGroup,
-                    "_get_backend",
-                    side_effect=AssertionError("native backend must not be read"),
-                ),
-                patch.object(
-                    torch.distributed, "split_group", return_value=parent
-                ) as split_group,
-            ):
-                _build_p2p_edge_groups(parent, {0: 0, 1: 1}, torch.device("cpu"))
-
-            self.assertEqual(split_group.call_count, 2)
-            for call in split_group.call_args_list:
-                self.assertIsNone(call.kwargs["backend"])
-                self.assertIsNone(call.kwargs["timeout"])
-        finally:
-            _PP_EDGE_GROUP_CACHE.pop(parent, None)
-            torch.distributed.destroy_process_group()
-
 
 class MockPipelineStage(_PipelineStageBase):
     def __init__(self, *args, **kwargs):
@@ -603,6 +565,22 @@ def _activation_intervals(
 
 class ScheduleTest(TestCase):
     hw_classification = HardwareClassification.GENERIC
+
+    def test_loss_graph_released_when_retrieved_for_backward(self):
+        stage = MockPipelineStage(num_stages=1, group_size=1, group_rank=0)
+        stage.stage_index = 0
+        schedule = ScheduleGPipe(stage, n_microbatches=2, loss_fn=torch.nn.MSELoss())
+        inputs = [torch.ones(2, requires_grad=True) for _ in range(2)]
+        losses = [input.square().sum() for input in inputs]
+        schedule._internal_losses.extend(losses)
+
+        backward_loss = schedule._maybe_get_loss(stage, 0)
+
+        self.assertIs(backward_loss, losses[0])
+        self.assertIsNone(schedule._internal_losses[0].grad_fn)
+        self.assertIs(schedule._internal_losses[1], losses[1])
+        backward_loss.backward()
+        self.assertEqual(inputs[0].grad, 2 * inputs[0])
 
     def test_stage_recv_buffer_allocation_and_consumption(self):
         stage = MockPipelineStage(num_stages=3, group_size=1, group_rank=0)
@@ -1818,20 +1796,24 @@ class TestSchedulePlan(TestCase):
                     num_stages=num_stages,
                 )
 
-    def test_max_active_stages_is_used_for_lowering(self):
+    @parametrize("reduce", ["step", "microbatch"])
+    def test_max_active_stages_is_used_for_lowering(self, reduce):
         stages = [
             MockPipelineStage(group_size=4, group_rank=3, num_stages=16)
             for _ in range(4)
         ]
+        fsdp_policy = FSDPPolicy(reduce=reduce)
 
         default_schedule = ScheduleInterleaved1F1B(
             stages,
             n_microbatches=16,
+            fsdp_policy=fsdp_policy,
         )
         retained_schedule = ScheduleInterleaved1F1B(
             stages,
             n_microbatches=16,
             max_active_stages=4,
+            fsdp_policy=fsdp_policy,
         )
 
         def count_stage_15_unshards(schedule):
@@ -1844,13 +1826,14 @@ class TestSchedulePlan(TestCase):
         self.assertEqual(count_stage_15_unshards(retained_schedule), 1)
 
     @staticmethod
-    def _interleaved_schedule(*, unshard_lookahead="full"):
+    def _interleaved_schedule(*, unshard_lookahead="full", fsdp_policy=None):
         stages = [MockPipelineStage(group_size=4, num_stages=16) for _ in range(4)]
         return ScheduleInterleaved1F1B(
             stages,
             n_microbatches=16,
             max_active_stages=4,
             unshard_lookahead=unshard_lookahead,
+            fsdp_policy=fsdp_policy,
         )
 
     def test_unshard_lookahead_policies(self):
@@ -3933,16 +3916,6 @@ instantiate_device_type_tests(
 
 
 class TestFSDPPolicy(TestCase):
-    def _interleaved_lowering(self, fsdp_policy):
-        stages = [
-            MockPipelineStage(group_size=2, group_rank=0, num_stages=8)
-            for _ in range(4)
-        ]
-        schedule = ScheduleInterleaved1F1B(
-            stages, n_microbatches=8, fsdp_policy=fsdp_policy
-        )
-        return schedule.pipeline_order_with_comms
-
     def _residency_actions(self, lowering):
         return {
             rank: [a for a in actions if a.computation_type in (UNSHARD, RESHARD)]
@@ -3959,21 +3932,11 @@ class TestFSDPPolicy(TestCase):
                 MockPipelineStage(num_stages=1), n_microbatches=1, fsdp_policy="layer"
             )
 
-    def test_default_policy_keeps_lowering(self):
-        self.assertEqual(
-            self._interleaved_lowering(FSDPPolicy()), self._interleaved_lowering(None)
-        )
-
-    def test_reduce_policy_keeps_residency(self):
-        default = self._interleaved_lowering(None)
-        reduce = self._interleaved_lowering(FSDPPolicy(reduce="microbatch"))
-        self.assertEqual(
-            self._residency_actions(reduce), self._residency_actions(default)
-        )
-
     def test_layer_policy_lowers_no_unshard_or_reshard(self):
-        default = self._interleaved_lowering(None)
-        layer = self._interleaved_lowering(FSDPPolicy(reshard="layer"))
+        default = TestSchedulePlan._interleaved_schedule().pipeline_order_with_comms
+        layer = TestSchedulePlan._interleaved_schedule(
+            fsdp_policy=FSDPPolicy(reshard="layer")
+        ).pipeline_order_with_comms
         kept_types = {F, B, REDUCE_GRAD, WAIT_REDUCE_GRAD}
         for rank in default:
             self.assertNotEqual(self._residency_actions(default)[rank], [])
@@ -4061,9 +4024,32 @@ class TestFSDPPolicy(TestCase):
                         format="compute_comms",
                     )
 
+    def test_policy_requires_reduce_grad_after_last_backward(self):
+        compute = [_Action(0, t, mb) for t in (F, B) for mb in range(2)]
+        pair = [_Action(0, REDUCE_GRAD), _Action(0, WAIT_REDUCE_GRAD)]
+
+        def prepare(actions, policy):
+            schedule = _PipelineScheduleRuntime(
+                [MockPipelineStage(num_stages=1)], n_microbatches=2, fsdp_policy=policy
+            )
+            schedule._prepare_schedule_with_comms({0: actions}, format="compute_comms")
+
+        policy = FSDPPolicy(reduce="microbatch")
+        prepare(compute + pair, policy)
+        for case, actions in (
+            ("missing", compute),
+            ("premature", compute[:3] + pair + compute[3:]),
+            ("repeated", compute + pair + pair),
+        ):
+            with self.subTest(case=case):
+                prepare(actions, FSDPPolicy())
+                with self.assertRaisesRegex(ValueError, "after the last backward"):
+                    prepare(actions, policy)
+
     def test_compute_only_executor_rejects_policy(self):
         stage = _make_adjacency_stage(0, 1, 0, {0: tuple()}, {0: []})
         stage.dw_builder = None
+        stage.submod = torch.nn.Linear(1, 1)
         schedule = PipelineScheduleMulti(
             [stage], n_microbatches=1, fsdp_policy=FSDPPolicy(reduce="microbatch")
         )

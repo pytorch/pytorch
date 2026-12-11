@@ -256,6 +256,37 @@ class TestDTensorCompile(torch._dynamo.test_case.TestCase):
         res = fn(x)
         res.to_local().sum().backward()
 
+    def test_batch_norm_backward_frozen_input(self):
+        # The input needs no grad, so the BatchNorm backward runs with
+        # output_mask[0] False and must not produce a grad_input (the sharding
+        # strategy gives it no spec).
+        mesh = DeviceMesh(self.device_type, torch.arange(self.world_size))
+
+        def make_mod(train):
+            torch.manual_seed(0)
+            mod = nn.BatchNorm2d(4).train(train)
+            for name in ("weight", "bias"):
+                param = getattr(mod, name).detach()
+                setattr(
+                    mod,
+                    name,
+                    nn.Parameter(distribute_tensor(param, mesh, [Shard(0)])),
+                )
+            mod.running_mean = distribute_tensor(mod.running_mean, mesh, [Replicate()])
+            mod.running_var = distribute_tensor(mod.running_var, mesh, [Replicate()])
+            return mod
+
+        x = distribute_tensor(torch.randn(2, 4, 3, 3), mesh, [Shard(1)])
+        for train in (True, False):
+            ref_mod, mod = make_mod(train), make_mod(train)
+            ref_mod(x).sum().backward()
+            torch.compile(mod, backend="aot_eager", fullgraph=True)(x).sum().backward()
+            for name in ("weight", "bias"):
+                ref_grad = getattr(ref_mod, name).grad
+                grad = getattr(mod, name).grad
+                self.assertEqual(grad.full_tensor(), ref_grad.full_tensor())
+            torch._dynamo.reset()
+
     def test_to_local_backward_unbacked_symbolic_stride(self):
         mesh = DeviceMesh(self.device_type, torch.arange(self.world_size))
         local = torch.randn(8, 8, device=self.device_type, requires_grad=True)
@@ -719,6 +750,64 @@ def forward(self, arg0_1, arg1_1, arg2_1):
             (_StridedShard(dim=0, split_factor=split_factor),),
         )
         self.assertEqual(out.shape, (global_bs * slen, dim))
+
+    def test_strided_shard_view_output_unflatten(self):
+        # A view that flattens a sharded dim into a later position returns a
+        # _StridedShard spec with use_strided_shard_as_shard_order=False.
+        # __tensor_flatten__ / __tensor_unflatten__ used to drop that flag, so
+        # AOTAutograd rebuilt the spec with the flag defaulted to True next to
+        # an explicit shard_order, which DTensorSpec rejects.
+        mesh = DeviceMesh(self.device_type, torch.arange(self.world_size))
+        x = torch.randn(4, 8, device=self.device_type)
+        dt = DTensor.from_local(
+            x.chunk(self.world_size, dim=1)[0].contiguous(),
+            mesh,
+            [Shard(1)],
+            shape=x.shape,
+            stride=x.stride(),
+            run_check=False,
+        )
+
+        def fn(t):
+            return t.view(32) * 2
+
+        eager_out = fn(dt)
+        compiled_out = torch.compile(fn, backend="aot_eager", fullgraph=True)(dt)
+        self.assertEqual(
+            compiled_out.placements,
+            (_StridedShard(dim=0, split_factor=4),),
+        )
+        self.assertEqual(compiled_out.placements, eager_out.placements)
+        self.assertEqual(compiled_out.to_local(), eager_out.to_local())
+
+        # Flatten / unflatten round-trips the flag for both kinds of spec.
+        for t in (eager_out, dt):
+            inner, ctx = t.__tensor_flatten__()
+            rebuilt = DTensor.__tensor_unflatten__(
+                {name: getattr(t, name) for name in inner}, ctx, t.shape, t.stride()
+            )
+            self.assertEqual(rebuilt._spec, t._spec)
+            self.assertEqual(
+                rebuilt._spec.use_strided_shard_as_shard_order,
+                t._spec.use_strided_shard_as_shard_order,
+            )
+
+    def test_decomp_op_symbolic_strided_shard(self):
+        # The flattened dim supports the symbolic split factor; candidates on
+        # other dims can have undecidable shardability.
+        mesh = DeviceMesh(self.device_type, torch.arange(self.world_size))
+        local = torch.randn(4, 8, 8, device=self.device_type)
+        x = DTensor.from_local(local, mesh, (Shard(1),), run_check=False)
+        torch._dynamo.decorators.mark_unbacked(x, 0, hint_override=4)
+
+        def fn(x):
+            y = x.view(-1, 8)  # _StridedShard(0, split_factor=u0)
+            return torch.rsub(y, y)
+
+        out = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        expected = fn(x)
+        self.assertEqual(out.placements, expected.placements)
+        self.assertEqual(out.shape, expected.shape)
 
     def test_device_mesh_compile(self):
         def fn(x: DeviceMesh):
@@ -2452,6 +2541,26 @@ class outer_fn(torch.nn.Module):
                 self.assertNotIn(
                     "//", line, lambda msg: f"{msg}\nPolluted symbolic shape: {line}"
                 )
+
+    def test_max_min_dynamic_shard_dim(self):
+        # The empty-shard check of max and min must not guard on a dynamic size:
+        # on 4 ranks, sizes 5, 6 and 9 in the marked range [4, 40] leave a rank
+        # empty, so a guarding check would narrow the range and fail to compile.
+        # Non-constant sizes count as non-empty, so the result stays Partial.
+        dist.destroy_process_group()
+        dist.init_process_group("fake", store=FakeStore(), rank=0, world_size=4)
+        mesh = DeviceMesh(self.device_type, torch.arange(4))
+        fns = {
+            "max": (torch.max, Partial("max")),
+            "amax": (lambda t: torch.amax(t, 0), Partial("max")),
+        }
+        for name, (fn, placement) in fns.items():
+            torch._dynamo.reset()
+            x = distribute_tensor(torch.rand(17, 4), mesh, [Shard(0)])
+            torch._dynamo.mark_dynamic(x, 0, min=4, max=40)
+            out = torch.compile(fn, backend="eager", fullgraph=True)(x)
+            self.assertEqual(out.placements, (placement,), msg=name)
+            self.assertEqual(out.to_local(), fn(x.to_local()), msg=name)
 
     def test_to_local_symbolic_sizes_uneven_shard(self):
         # Regression test to ensure our narrow changes does not cause any

@@ -93,13 +93,6 @@ fi
 # configuration, so we hardcode everything here rather than do it
 # from scratch
 case "$tag" in
-  pytorch-linux-jammy-cuda12.6-cudnn9-py3.11-gcc11)
-    CUDA_VERSION=12.6.3
-    ANACONDA_PYTHON_VERSION=3.11
-    GCC_VERSION=11
-    KATEX=yes
-    TRITON=yes
-    ;;
   pytorch-linux-jammy-cuda12.8-cudnn9-py3-gcc11)
     CUDA_VERSION=12.8.1
     ANACONDA_PYTHON_VERSION=3.11
@@ -133,15 +126,25 @@ case "$tag" in
     INSTALL_MINGW=yes
     ;;
   pytorch-linux-jammy-cuda13.4-cudnn9-py3-gcc11)
-    CUDA_VERSION=13.4.1
+    CUDA_VERSION=13.4.3
     ANACONDA_PYTHON_VERSION=3.11
     GCC_VERSION=11
     KATEX=yes
     TRITON=yes
     INSTALL_MINGW=yes
     ;;
+  pytorch-linux-jammy-cuda13.5-cudnn9-py3-gcc11)
+    CUDA_VERSION=13.5.0
+    ANACONDA_PYTHON_VERSION=3.11
+    GCC_VERSION=11
+    KATEX=yes
+    TRITON=yes
+    INSTALL_MINGW=yes
+    CUPTI_PYTHON=yes
+    CUDA_COMPAT=yes
+    ;;
   pytorch-linux-jammy-cuda13.4-cudnn9-py3-gcc11-inductor-benchmarks)
-    CUDA_VERSION=13.4.1
+    CUDA_VERSION=13.4.3
     ANACONDA_PYTHON_VERSION=3.11
     GCC_VERSION=11
     KATEX=yes
@@ -149,7 +152,7 @@ case "$tag" in
     INDUCTOR_BENCHMARKS=yes
     ;;
   pytorch-linux-jammy-cuda13.4-cudnn9-py3.12-gcc11)
-    CUDA_VERSION=13.4.1
+    CUDA_VERSION=13.4.3
     ANACONDA_PYTHON_VERSION=3.12
     GCC_VERSION=11
     KATEX=yes
@@ -197,12 +200,17 @@ case "$tag" in
   pytorch-linux-jammy-rocm-n-py3 | pytorch-linux-jammy-rocm-n-py3-benchmarks | pytorch-linux-noble-rocm-n-py3.11)
     ANACONDA_PYTHON_VERSION=3.11
     GCC_VERSION=13
-    ROCM_VERSION=10.1
+    ROCM_VERSION=10.2
     THEROCK_INDEX_URL="https://stable.repo.amd.com/rocm/whl-next/"
     TRITON=yes
     KATEX=yes
     if [[ $tag =~ "benchmarks" ]]; then
       INDUCTOR_BENCHMARKS=yes
+    fi
+    # MoRI supports gfx942 and gfx950; only the noble image runs distributed
+    # tests on them.
+    if [[ $tag =~ "noble" ]]; then
+      MORI=yes
     fi
     ;;
   pytorch-linux-noble-rocm-preview-py3.11)
@@ -213,19 +221,21 @@ case "$tag" in
     USE_MSLK=1
     TRITON=yes
     KATEX=yes
+    MORI=yes
     ;;
   pytorch-linux-jammy-xpu-n-1-py3)
     ANACONDA_PYTHON_VERSION=3.11
     GCC_VERSION=11
-    XPU_VERSION=2026.0
+    XPU_VERSION=2026.1
+    OMIX_VERSION=0.4.1
     XPU_DRIVER_TYPE=LTS
     TRITON=yes
     ;;
   pytorch-linux-noble-xpu-n-py3 | pytorch-linux-noble-xpu-n-py3-client | pytorch-linux-noble-xpu-n-py3-inductor-benchmarks)
     ANACONDA_PYTHON_VERSION=3.11
     GCC_VERSION=13
-    XPU_VERSION=2026.1
-    OMIX_VERSION=0.4.1
+    XPU_VERSION=2026.2
+    OMIX_VERSION=0.5.0
     if [[ $tag =~ "client" ]]; then
       XPU_DRIVER_TYPE=CLIENT
     else
@@ -312,7 +322,7 @@ case "$tag" in
     TRITON=yes
     ;;
   pytorch-linux-jammy-aarch64-cuda13.4-cudnn9-py3.12-gcc13)
-    CUDA_VERSION=13.4.1
+    CUDA_VERSION=13.4.3
     ANACONDA_PYTHON_VERSION=3.12
     GCC_VERSION=13
     ACL=yes
@@ -441,6 +451,7 @@ build_image() {
        --build-arg "USE_MSLK=${USE_MSLK:-}" \
        --build-arg "IMAGE_NAME=${IMAGE_NAME}" \
        --build-arg "TRITON=${TRITON}" \
+       --build-arg "MORI=${MORI:-}" \
        --build-arg "TRITON_CPU=${TRITON_CPU}" \
        --build-arg "ONNX=${ONNX}" \
        --build-arg "TVM=${TVM}" \
@@ -458,6 +469,8 @@ build_image() {
        --build-arg "OPENBLAS=${OPENBLAS:-}" \
        --build-arg "SKIP_SCCACHE_INSTALL=${SKIP_SCCACHE_INSTALL:-}" \
        --build-arg "INSTALL_MINGW=${INSTALL_MINGW:-}" \
+       --build-arg "CUPTI_PYTHON=${CUPTI_PYTHON:-}" \
+       --build-arg "CUDA_COMPAT=${CUDA_COMPAT:-}" \
        --build-arg "PIP_EXTRA_INDEX_URL=${PIP_EXTRA_INDEX_URL:-}" \
        --build-arg "PIP_PREFER_BINARY=${PIP_PREFER_BINARY:-}" \
        -f $(dirname ${DOCKERFILE})/Dockerfile \

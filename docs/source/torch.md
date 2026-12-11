@@ -467,7 +467,9 @@ False
     ceil_
     clamp
     clamp_
+    clamp_max
     clamp_max_
+    clamp_min
     clamp_min_
     clip
     clip_
@@ -984,6 +986,7 @@ during migration, we recommend using the public APIs.
     is_deterministic_algorithms_warn_only_enabled
     set_deterministic_debug_mode
     get_deterministic_debug_mode
+    deterministic_policy
     set_float32_matmul_precision
     get_float32_matmul_precision
     set_warn_always
@@ -1177,6 +1180,13 @@ This feature is a prototype and may have compatibility breaking changes in the f
 
 ```{eval-rst}
 .. py:module:: torch.version
+
+.. py:data:: xpu_ops_commit
+   :type: Optional[str]
+
+   Full torch-xpu-ops commit SHA used to build the XPU implementation.
+   ``None`` for non-XPU builds or when the SHA is unavailable, including
+   Python-only builds that use an external LibTorch without this metadata.
 ```
 
 % Compiler configuration module - documented in torch.compiler.config.md

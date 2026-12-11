@@ -37,7 +37,7 @@ import torch.utils._pytree as _pytree
 from torch._dynamo.decorators import mark_dynamic, mark_unbacked
 from torch._dynamo.symbolic_convert import UNNAMED_SCOPE_PREFIX
 from torch._inductor.custom_graph_pass import CustomGraphPass
-from torch._precompile import _write_artifact, PrecompileError
+from torch._precompile import _parse_artifact_metadata, _write_artifact, PrecompileError
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.compiler.precompile import (
     capture,
@@ -49,7 +49,10 @@ from torch.compiler.precompile import (
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from torch.testing import make_tensor
 from torch.testing._internal.common_cuda import TEST_CUDA
-from torch.testing._internal.common_device_type import instantiate_device_type_tests
+from torch.testing._internal.common_device_type import (
+    instantiate_device_type_tests,
+    onlyCUDA,
+)
 from torch.testing._internal.common_utils import (
     expectedIfCppFakeTensor,
     instantiate_parametrized_tests,
@@ -57,6 +60,7 @@ from torch.testing._internal.common_utils import (
     IS_WINDOWS,
     parametrize,
     run_tests,
+    skipIfCppFakeTensor,
     skipIfCrossRef,
     skipIfTorchDynamo,
     TEST_WITH_CROSSREF,
@@ -759,6 +763,7 @@ class TestPrecompile(TestCase):
             "_FRAMES": _b64(frames),
             "_BACKENDS": _b64(backends),
             "_ENTRY_BINDING": _b64(binding),
+            "CUDAGRAPH_CONFIG": {},
             "_DYNAMO_PYTHON_VERSION": tuple(sys.version_info[:2]),
             "TORCH_VERSION": torch.__version__,
         }
@@ -937,7 +942,6 @@ class TestPrecompile(TestCase):
             backend_id: EagerCacheArtifact(key=backend_id, content=backend)
             for backend_id, backend in package.cached_backends.items()
         }
-        torch._dynamo.reset()
         binding = {"defaults": step.__defaults__, "kwdefaults": step.__kwdefaults__}
         # torch: an artifact-namespace name the captured module also binds; the
         # module's binding is the one the rebuilt bytecode must LOAD_GLOBAL.
@@ -948,6 +952,7 @@ class TestPrecompile(TestCase):
         # and sends the user to a fresh process (which the scrub below stands for).
         with self.assertRaisesRegex(PrecompileError, "fresh process"):
             build()
+        torch._dynamo.reset()
         scope = step.__globals__
         scrub = self._scrub_minted(scope)
         forward = build()
@@ -3197,6 +3202,7 @@ class TestPrecompile(TestCase):
         self.assertIn("forward = _build_installed_forward()", python_code)
         self.assertNotIn("_FRAMES = ", python_code)
 
+    @skipIfCppFakeTensor("no nested tensor support")
     def test_nested_input_refused(self):
         # A nested example input is refused up front with a named PrecompileError rather
         # than the raw internal error one produces further down (a static capture has no
@@ -3748,6 +3754,10 @@ class TestPrecompileCaptureFiles(TestCase):
         self.assertIsInstance(cm.exception.__cause__, UnicodeDecodeError)
 
 
+def _precompile_pointwise(x):
+    return x.sin() * 2 + 1
+
+
 @skipIfTorchDynamo("precompile's make_fx capture is incompatible with dynamo wrapping")
 class TestPrecompileNumerics(TestCase):
     # Numeric-correctness tests run device-generically so the same coverage
@@ -4280,6 +4290,95 @@ class TestPrecompileNumerics(TestCase):
         f_c = _load_pair(code, cache)
         self.assertEqual(f_c(x), x.t())
 
+    @onlyCUDA
+    def test_runtime_serves_incremental_autotune_without_compilation(self, device):
+        try:
+            from torch._inductor.runtime.fb.incremental._plugin import (
+                _shared_autotuner_registry,
+            )
+        except ImportError:
+            self.skipTest("requires the incremental autotuner")
+        from torch._inductor.runtime.triton_heuristics import CachingAutotuner
+        from torch._inductor.utils import fresh_cache
+        from torch.compiler import _runtime_cache
+
+        # A rerun in this process must compile again, not reuse a tuned kernel.
+        torch._dynamo.reset()
+        x = make_tensor((1 << 22,), device=device, dtype=torch.float32)
+        expected = _precompile_pointwise(x)
+        launches = []
+        run = CachingAutotuner.run
+
+        def record(kernel, *args, **kwargs):
+            launches.append((kernel, args, kwargs))
+            return run(kernel, *args, **kwargs)
+
+        with (
+            fresh_cache(),
+            mock.patch.object(_runtime_cache, "_frozen_triton_kernels", {}),
+            mock.patch.object(_runtime_cache, "_loaded_triton_kernels", {}),
+            torch._inductor.config.patch(
+                {
+                    "incremental_autotune": True,
+                    "max_autotune_pointwise": True,
+                    "use_static_triton_launcher": True,
+                    "compile_threads": 1,
+                    "triton.cudagraphs": False,
+                    "fx_graph_remote_cache": False,
+                    "autotune_remote_cache": False,
+                    "bundled_autotune_remote_cache": False,
+                }
+            ),
+        ):
+            with (
+                mock.patch.dict(_shared_autotuner_registry, clear=True),
+                mock.patch.object(CachingAutotuner, "run", record),
+            ):
+                compiled = torch.compile(_precompile_pointwise, backend="inductor")
+                for _ in range(2):
+                    self.assertEqual(compiled(x), expected)
+            # A short capture leaves the kernel mid incremental tuning.
+            kernel, args, kwargs = launches[0]
+            self.assertEqual(kernel.launchers, [])
+            self.assertGreater(len(kernel.compile_results), 1)
+            out = next(
+                arg for arg in args if isinstance(arg, torch.Tensor) and arg is not x
+            )
+            payload, tuning = _runtime_cache._freeze_triton_kernel("source", [kernel])
+            self.assertTrue(tuning)
+            _runtime_cache._frozen_triton_kernels["source"] = payload
+            with (
+                mock.patch.dict(_shared_autotuner_registry, clear=True),
+                torch.compiler.precompile.no_compilation(),
+                mock.patch.object(
+                    CachingAutotuner,
+                    "precompile",
+                    side_effect=AssertionError("precompiled kernel"),
+                ),
+                mock.patch.object(
+                    CachingAutotuner,
+                    "autotune_to_one_config",
+                    side_effect=AssertionError("benchmarked kernel"),
+                ),
+                mock.patch.object(
+                    CachingAutotuner,
+                    "bench",
+                    side_effect=AssertionError("benchmarked kernel"),
+                ),
+            ):
+                loaded = _runtime_cache.load_triton_kernel("source")
+                self.assertEqual(len(loaded.launchers), len(kernel.compile_results))
+                for step in range(5000):
+                    loaded.run(*args, **kwargs)
+                    if step % 100 == 99:
+                        torch.cuda.synchronize()
+                        if len(loaded.launchers) == 1:
+                            break
+                self.assertEqual(len(loaded.launchers), 1)
+                out.zero_()
+                loaded.run(*args, **kwargs)
+                self.assertEqual(out, expected)
+
 
 instantiate_device_type_tests(TestPrecompileNumerics, globals())
 
@@ -4695,6 +4794,7 @@ class TestPrecompileCapture(TestCase):
 _GOLDEN_MODULE = """
 import collections
 import types
+from itertools import count
 
 import torch
 
@@ -4723,6 +4823,10 @@ def step(model, x, *, scale=1.0):
 
 def single(model, x):
     return model(x).sum(dim=0)
+
+
+def scaled(model, x, scale):
+    return model(x).sin() * scale
 
 
 def reads_version(model, x):
@@ -4860,6 +4964,26 @@ def falls_back_around_a_helper(model, x, opaque_layers=0):
     for _ in range(opaque_layers):
         y = opaque(y)
     return tagged_helper(y) + int(torch.compiler.is_compiling())
+
+
+def range_iterator_across_a_break(model, x):
+    steps = iter(range(1, 4))
+    y = model(x)
+    torch._dynamo.graph_break()
+    return y + next(steps)
+
+
+def count_across_a_break(model, x):
+    steps = count(1)
+    y = model(x)
+    torch._dynamo.graph_break()
+    return y + next(steps)
+
+
+def calls_range_iterator_across_a_break(model, x):
+    # Under nested_graph_breaks=False the callee is a frame the entry cannot
+    # reach, so the artifact is installed.
+    return range_iterator_across_a_break(model, x) + 1
 """
 
 _GOLDEN_LOADER = """
@@ -4956,6 +5080,13 @@ class TestPrecompileDynamoCapture(TestCase):
         self.assertIn("served", out.stdout)
         return out.stdout
 
+    def _capture_and_serve(self, fn_name, mode="standalone"):
+        fn = getattr(self.mod, fn_name)
+        with self._capture(fn, backend="eager") as cap:
+            y = cap(self.model, self.x2)
+        self.assertEqual(y, fn(self.model, self.x2))
+        self._serve_in_fresh_process([((self.x2,), {}, y)], mode=mode)
+
     def test_capture_takes_pathlike_paths(self):
         import pathlib
 
@@ -4984,16 +5115,11 @@ class TestPrecompileDynamoCapture(TestCase):
         with self.assertRaisesRegex(TypeError, "tracer must be"):
             self._capture(single, tracer=object(), mode="reduce-overhead")
         make_fx = MakeFxTracer()
-        refusals = [
-            (DynamoTracer(), "by the loading process's triton.cudagraphs"),
-            (make_fx, "outside Inductor's CUDA graph wrapper"),
-        ]
-        for tracer, reason in refusals:
-            with self.assertRaisesRegex(PrecompileError, f"{reason}.*Use mode="):
-                self._capture(single, tracer=tracer, mode="reduce-overhead")
-            cudagraphs = {"triton.cudagraphs": True}
-            with self.assertRaisesRegex(PrecompileError, f"{reason}.*Drop triton"):
-                self._capture(single, tracer=tracer, options=cudagraphs)
+        reason = "outside Inductor's CUDA graph wrapper"
+        with self.assertRaisesRegex(PrecompileError, f"{reason}.*or use mode="):
+            self._capture(single, tracer=make_fx, mode="reduce-overhead")
+        with self.assertRaisesRegex(PrecompileError, f"{reason}.*or drop triton"):
+            self._capture(single, tracer=make_fx, options={"triton.cudagraphs": True})
         for key in ("freezing", "force_disable_caches", "fx_wrapper"):
             with self.assertRaisesRegex(PrecompileError, f"'{key}'.*no cache entry"):
                 self._capture(single, options={key: True})
@@ -5110,6 +5236,21 @@ class TestPrecompileDynamoCapture(TestCase):
         )
 
     @skipIfCrossRef
+    @parametrize(
+        "fn_name,mode",
+        [
+            ("range_iterator_across_a_break", "standalone"),
+            ("count_across_a_break", "standalone"),
+            ("calls_range_iterator_across_a_break", "installed"),
+        ],
+    )
+    @torch._dynamo.config.patch(nested_graph_breaks=False)
+    def test_an_iterator_rebuilt_at_a_graph_break_is_served(self, fn_name, mode):
+        # Rebuilding the iterator calls a builtin or a module attribute, loaded
+        # through a global the serving process has to bind as well.
+        self._capture_and_serve(fn_name, mode)
+
+    @skipIfCrossRef
     def test_a_frame_of_the_scripts_main_module_is_served_installed(self):
         # Only the entry's frame cannot be __main__: Model.forward's installs onto the
         # serving script's own __main__.Model, and section 0 imports that __main__
@@ -5124,8 +5265,9 @@ class TestPrecompileDynamoCapture(TestCase):
                 "def cos(x: torch.Tensor) -> torch.Tensor:\n    return x.cos()\n"
                 "cos.register_fake(torch.empty_like)\nclass Model(torch.nn.Module):\n"
                 "    def forward(self, x):\n        torch._dynamo.graph_break()\n        return cos(x)\n"
-                "if save:\n    with capture(single, artifact_path=a, cache_path=c, backend='eager') as cap:\n"
-                "        cap(Model(), x)\nelse:\n    f = load(a, c)\n"
+                "if save:\n    with torch._dynamo.config.patch(nested_graph_breaks=False):\n"
+                "        with capture(single, artifact_path=a, cache_path=c, backend='eager') as cap:\n"
+                "            cap(Model(), x)\nelse:\n    f = load(a, c)\n"
                 "    assert f.installed and f(Model(), x).equal(x.cos().sum(dim=0))\n"
             )
         for save in ("1", ""):
@@ -5142,11 +5284,28 @@ class TestPrecompileDynamoCapture(TestCase):
                 self.assertRegex(python_code, r"\nSERVED_MODULES = \(.*'__main__'")
 
     @skipIfCrossRef
+    @torch._dynamo.config.patch(nested_graph_breaks=True)
+    def test_inlined_breaking_helper_is_served_standalone(self):
+        # NGB resumes the inlined helper without making it an unreachable frame.
+        fn = self.mod.calls_breaking_helper
+        with self._capture(fn, backend="eager") as cap:
+            y2 = cap(self.model, self.x2)
+            y3 = cap(self.model, self.x3)
+            summary = cap.summary()
+        self.assertEqual(y2, fn(self.model, self.x2))
+        self.assertEqual(y3, fn(self.model, self.x3))
+        self.assertTrue(summary.complete, str(summary))
+        with open(self.artifact) as f:
+            self.assertIn('SERVING_MODE = "standalone"', f.read())
+        calls = [((self.x2,), {}, y2), ((self.x3,), {}, y3)]
+        self._serve_in_fresh_process(calls + calls[:1])
+
+    @skipIfCrossRef
     @parametrize("backend", ["inductor", "eager"])
     @torch._dynamo.config.patch(nested_graph_breaks=False)
     def test_a_frame_the_entry_cannot_reach_is_served_installed(self, backend):
-        # The graph break inside breaking_helper compiles it as a frame of its
-        # own, entered by an ordinary call rather than by a continuation name.
+        # With NGB off, breaking_helper compiles as its own unreachable frame,
+        # entered by an ordinary call rather than by a continuation name.
         fn = self.mod.calls_breaking_helper
         with self._capture(fn, backend=backend) as cap:
             y2 = cap(self.model, self.x2)
@@ -5543,7 +5702,17 @@ class TestPrecompileDynamoCapture(TestCase):
             "torch._precompile._build_multigraph_artifact",
             wraps=torch._precompile._build_multigraph_artifact,
         )
-        with build as built, self._capture(step, backend="eager") as cap:
+        # NGB can inline Child.forward; installed capture needs it as a separate frame.
+        ngb = (
+            torch._dynamo.config.patch(nested_graph_breaks=False)
+            if installed
+            else contextlib.nullcontext()
+        )
+        with (
+            ngb,
+            build as built,
+            self._capture(step, backend="eager") as cap,
+        ):
             self.assertEqual(cap(key, x), x.sin().mul(3.0).cos())
             summary = cap.summary()
         self.assertTrue(summary.complete, str(summary))
@@ -5784,6 +5953,7 @@ class TestPrecompileDynamoCapture(TestCase):
 
     @skipIfCrossRef
     @parametrize("caching_precompile", [False, True])
+    @torch._dynamo.config.patch(nested_graph_breaks=False)
     def test_an_installed_artifact_can_opt_into_serve_time_compiles(
         self, caching_precompile
     ):
@@ -5839,6 +6009,10 @@ class TestPrecompileDynamoCapture(TestCase):
             "        raise AssertionError('compiled under fail_on_recompile')\n"
             "print('compiled at serve time')\n"
         )
+        script = (
+            "import torch\n"
+            "with torch._dynamo.config.patch(nested_graph_breaks=False):\n"
+        ) + textwrap.indent(script, "    ")
         argv = [self.dir, self.artifact, self.cache, self.module_name, state]
         cmd = [sys.executable, "-c", script, *argv]
         env = {**os.environ, "TORCH_CACHING_PRECOMPILE": str(int(caching_precompile))}
@@ -5848,6 +6022,7 @@ class TestPrecompileDynamoCapture(TestCase):
 
     @skipIfCrossRef
     @parametrize("given", ["options", "mode"])
+    @torch._dynamo.config.patch(nested_graph_breaks=False)
     def test_serve_time_compiles_take_the_capture_options(self, given):
         from torch._inductor import list_mode_options
         from torch._precompile import _parse_artifact_metadata
@@ -5859,8 +6034,14 @@ class TestPrecompileDynamoCapture(TestCase):
             # The artifact records the mode's expansion, not the mode's name.
             kwargs = {"mode": "max-autotune-no-cudagraphs"}
             expected = list_mode_options(kwargs["mode"])
+        # The CUDA graph settings the capture's compiles ran under are recorded
+        # beside its options. Here they come from the ambient config, and
+        # cudagraph_trees is not the loading process's default.
+        settings = {"triton.cudagraphs": False, "triton.cudagraph_trees": False}
+        expected = {**settings, **expected}
         with (
             torch.no_grad(),
+            torch._inductor.config.patch(settings),
             self._capture(self.mod.tags_compiled, **kwargs) as cap,
         ):
             cap(self.model, self.x2)
@@ -5896,6 +6077,7 @@ class TestPrecompileDynamoCapture(TestCase):
         self.assertIn("compiled with the capture options", out.stdout)
 
     @skipIfCrossRef
+    @torch._dynamo.config.patch(nested_graph_breaks=False)
     def test_serve_time_compiles_refuse_options_without_a_literal_form(self):
         from torch._precompile import _parse_artifact_metadata
 
@@ -5915,6 +6097,7 @@ class TestPrecompileDynamoCapture(TestCase):
         with self.assertRaisesRegex(PrecompileError, "only to an installed artifact"):
             load(self.artifact, self.cache, allow_serve_time_compiles=True)
 
+    @torch._dynamo.config.patch(nested_graph_breaks=False)
     def test_an_installed_artifact_without_the_flag_default_refuses_it(self):
         with self._capture(self.mod.calls_breaking_helper, backend="eager") as cap:
             cap(self.model, self.x2)
@@ -5938,6 +6121,7 @@ class TestPrecompileDynamoCapture(TestCase):
             ("_ALLOW_SERVE_TIME_COMPILES = False  # edited", True, "not in the form"),
         ],
     )
+    @torch._dynamo.config.patch(nested_graph_breaks=False)
     def test_an_installed_artifact_with_an_edited_flag_line_refuses_to_load(
         self, line, allow, msg
     ):
@@ -6061,12 +6245,89 @@ class TestPrecompileDynamoCapture(TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertIn("passed through", out.stdout)
 
+    def _compiles_see(self, key):
+        # Appends torch._inductor.config's key as each Dynamo compile starts.
+        from torch._dynamo import callback
+
+        seen = []
+
+        def record(args):
+            if args.callback_trigger == callback.CallbackTrigger.DYNAMO:
+                seen.append(operator.attrgetter(key)(torch._inductor.config))
+
+        callback.on_compile_start(record)
+        self.addCleanup(callback.callback_handler.remove_start_callback, record)
+        return seen
+
+    @parametrize("setting", ["cudagraph_trees", "cudagraphs"])
+    def test_a_capture_holds_a_cudagraph_setting_to_the_value_it_records(self, setting):
+        key = f"triton.{setting}"
+        seen = self._compiles_see(key)
+        # Read when capture() is called, here from the ambient config: nothing
+        # but the session holds the captured calls to it.
+        with torch._inductor.config.patch({key: False}):
+            session = self._capture(self.mod.single)
+        with session as cap:
+            with torch._inductor.config.patch({key: True}):
+                cap(self.model, self.x2)
+        self.assertEqual(seen, [False])
+        with open(self.artifact) as artifact:
+            meta = _parse_artifact_metadata(artifact.read())
+        records = meta["CUDAGRAPH_CONFIG"].values()
+        self.assertEqual([r[key] for r in records], [False])
+
+    @parametrize("partition,capturable", [(True, True), (False, True), (False, False)])
+    def test_a_float_argument_stays_dynamic_unless_graph_partition_is_off(
+        self, partition, capturable
+    ):
+        traced = self._compiles_see("triton.cudagraphs")
+        options = {"triton.cudagraphs": True, "graph_partition": partition}
+        # capture() asks once whether this process can run CUDA graphs at all.
+        available = "torch._dynamo.precompile_package._graph_capture_available"
+        with mock.patch(available, return_value=capturable):
+            session = self._capture(self.mod.scaled, options=options)
+        with session as cap:
+            for scale in (1.0, 2.0, 3.0):
+                cap(self.model, self.x2, scale)
+        # Dynamo traces under the ambient config (CUDA graphs off), as under
+        # torch.compile, unless the graphs are unpartitioned and could run as
+        # CUDA graphs here.
+        specialized = capturable and not partition
+        self.assertEqual(set(traced), {specialized})
+        # The second value recompiles with scale as a dynamic input, which covers
+        # the third; specialized, each value is its own variant.
+        self.assertEqual(len(traced), 3 if specialized else 2)
+
+    def test_a_graph_compiled_without_cudagraphs_loads_with_the_flag_on(self):
+        # Load post-compiles the graphs under the artifact's CUDAGRAPH_CONFIG,
+        # not the loading process's triton.cudagraphs, so nothing is skipped.
+        from torch._dynamo.utils import counters
+
+        single = self.mod.single
+        with torch._inductor.config.patch({"triton.cudagraphs": False}):
+            with self._capture(single) as cap:
+                y = cap(self.model, self.x2)
+        counters.clear()
+        flags = {"triton.cudagraphs": True, "triton.cudagraph_or_error": True}
+        with torch._inductor.config.patch(flags):
+            f = load(self.artifact, self.cache)
+            self.assertEqual(f(self.model, self.x2), y)
+        self.assertEqual(counters["inductor"]["cudagraph_skips"], 0)
+
     @parametrize("backend", ["inductor", "eager"])
     def test_a_single_graph_serves_in_process(self, backend):
         single = self.mod.single
         with self._capture(single, backend=backend) as cap:
             y = cap(self.model, self.x2)
         self.assertEqual(y, single(self.model, self.x2))
+        # The graph did not compile for CUDA graphs; an eager capture has none to
+        # wrap.
+        trees = torch._inductor.config.triton.cudagraph_trees
+        record = {"triton.cudagraphs": False, "triton.cudagraph_trees": trees}
+        records = [] if backend == "eager" else [record]
+        with open(self.artifact) as artifact:
+            meta = _parse_artifact_metadata(artifact.read())
+        self.assertEqual(list(meta["CUDAGRAPH_CONFIG"].values()), records)
         f = load(self.artifact, self.cache)
         self.assertIsInstance(f, PrecompiledRunnable)
         self.assertFalse(f.installed)
@@ -6428,6 +6689,512 @@ class TestPrecompileDynamoCapture(TestCase):
             load(other_artifact, self.cache)
 
 
+_CUDAGRAPH_MODULE = """
+import torch
+
+
+class Model(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.lin = torch.nn.Linear(8, 8)
+        # Only bumps_a_buffer writes it.
+        self.register_buffer("calls", torch.zeros(8))
+
+    def forward(self, x):
+        return torch.relu(self.lin(x))
+
+
+def step(model, x):
+    return (model(x).sin() * 2).cos()
+
+
+def breaking_helper(y):
+    y = y.sin()
+    torch._dynamo.graph_break()
+    return y.cos()
+
+
+def calls_breaking_helper(model, x):
+    return breaking_helper(model(x)) + 1
+
+
+def scaled(model, x, scale):
+    return model(x).sin() * scale
+
+
+def turns_cudagraphs_on(model, x):
+    with torch._dynamo.override_cudagraphs(fwd=True):
+        return step(model, x)
+
+
+def turns_one_graph_on(model, x):
+    with torch._dynamo.override_cudagraphs(fwd=True):
+        y = model(x).sin()
+    torch._dynamo.graph_break()
+    return y.cos()
+
+
+def turns_one_installed_graph_on(model, x):
+    with torch._dynamo.override_cudagraphs(fwd=True):
+        y = model(x)
+    return breaking_helper(y) + 1
+
+
+def branches(model, x):
+    y = model(x)
+    return torch.cond(y.sum() > 0, lambda t: t.sin(), lambda t: t.cos(), (y,))
+
+
+def keeps_one_graph_out(model, x):
+    with torch._dynamo.override_cudagraphs(fwd=False):
+        y = model(x).sin()
+    torch._dynamo.graph_break()
+    return y.cos()
+
+
+def keeps_the_backward_out(model, x):
+    with torch._dynamo.override_cudagraphs(bwd=False):
+        return step(model, x)
+
+
+def breaks_inline(model, x):
+    y = model(x).sin()
+    torch._dynamo.graph_break()
+    return y.cos()
+
+
+def bumps_a_buffer(model, x):
+    model.calls.add_(1)
+    return model(x).sin()
+
+
+def kernelless_backward(model, x):
+    return x.sin().sum() + model.lin.weight.sum()
+
+
+def recorded_cudagraphs():
+    # The number of nodes in this process's CUDA graph tree.
+    from torch._inductor import cudagraph_trees
+
+    manager = cudagraph_trees.get_manager(0, create_if_none_exists=False)
+    nodes = [] if manager is None else [n for ns in manager.roots.values() for n in ns]
+    for node in nodes:
+        nodes.extend(child for children in node.children.values() for child in children)
+    return len(nodes)
+"""
+
+_CUDAGRAPH_LOADER = """
+import contextlib
+import json
+import sys
+import torch
+from torch._dynamo.utils import counters
+from torch._inductor import cudagraph_trees
+
+tmp, module, artifact, cache, state = sys.argv[1:6]
+sys.path.insert(0, tmp)
+mod = __import__(module)
+saved = torch.load(state)
+model = mod.Model().cuda()
+model.load_state_dict(saved["state_dict"])
+captured = 0
+capture_begin = torch.cuda.CUDAGraph.capture_begin
+
+
+def counting_capture_begin(self, *args, **kwargs):
+    global captured
+    captured += 1
+    return capture_begin(self, *args, **kwargs)
+
+
+def cudagraph_config():
+    triton = torch._inductor.config.triton
+    return triton.cudagraphs, triton.cudagraph_trees
+
+
+torch.cuda.CUDAGraph.capture_begin = counting_capture_begin
+for key, value in saved["config"].items():
+    setattr(torch._inductor.config, key, value)
+ambient = cudagraph_config()
+allow = saved["serve_time"]
+f = torch.compiler.precompile.load(artifact, cache, allow_serve_time_compiles=allow)
+# load() patches the artifact's config around the post-compile, and sets nothing.
+assert cudagraph_config() == ambient
+training = saved["expected_grad"] is not None
+calls = model.calls.clone()
+with contextlib.nullcontext() if training else torch.no_grad():
+    for i in range(3):
+        if saved["mark_step"]:
+            torch.compiler.cudagraph_mark_step_begin()
+        model.zero_grad(set_to_none=True)
+        args, expected = saved["calls"][i % len(saved["calls"])]
+        # y stays alive into the next call, as in a loop that uses its output.
+        y = f(model, *args)
+        torch.testing.assert_close(y, expected)
+        if training:
+            y.sum().backward()
+            grad, want = model.lin.weight.grad, saved["expected_grad"]
+            torch.testing.assert_close(grad, want, msg=lambda m: f"wrong grad: {m}")
+manager = cudagraph_trees.get_manager(0, create_if_none_exists=False)
+served = {
+    "recorded": mod.recorded_cudagraphs(),
+    "captured": captured,
+    "trees": manager is not None,
+    "skips": counters["inductor"]["cudagraph_skips"],
+    "compiles": counters["frames"]["ok"],
+    "bumps": int((model.calls - calls).max()),
+}
+print(json.dumps(served))
+"""
+
+
+@skipIfTorchDynamo("precompile captures cannot run under dynamo wrapping")
+@unittest.skipUnless(TEST_CUDA and HAS_TRITON, "needs CUDA + Triton for CUDA graphs")
+@instantiate_parametrized_tests
+class TestPrecompileCudagraphs(TestCase):
+    """A DynamoTracer artifact serves each graph's CUDA graphs as it compiled."""
+
+    def setUp(self):
+        super().setUp()
+        self.dir = self.enterContext(tempfile.TemporaryDirectory())
+        self.artifact = os.path.join(self.dir, "m.py")
+        self.cache = os.path.join(self.dir, "m.cache")
+        self.module_name = f"precompile_cudagraph_{uuid.uuid4().hex}"
+        with open(os.path.join(self.dir, self.module_name + ".py"), "w") as f:
+            f.write(_CUDAGRAPH_MODULE)
+        self.enterContext(mock.patch.object(sys, "path", [self.dir, *sys.path]))
+        self.mod = importlib.import_module(self.module_name)
+        self.addCleanup(sys.modules.pop, self.module_name, None)
+        self.model = self.mod.Model().cuda()
+        self.x = torch.randn(4, 8, device="cuda")
+        from torch._inductor.utils import fresh_cache
+
+        # Some CUDA graph decisions (force_disable_cudagraph_TESTING_ONLY) are made
+        # only by a fresh compile and are not in the cache key.
+        self.enterContext(fresh_cache())
+        # Captures with CUDA graphs on leave cudagraph trees, which this clears.
+        torch._dynamo.reset()
+        self.addCleanup(torch._dynamo.reset)
+
+    def _capture_step(self, fn, grad=False, **kwargs):
+        with torch.set_grad_enabled(grad):
+            with capture(
+                fn, artifact_path=self.artifact, cache_path=self.cache, **kwargs
+            ) as cap:
+                y = cap(self.model, self.x).detach().clone()
+        with open(self.artifact) as f:
+            return y, _parse_artifact_metadata(f.read())
+
+    def _records(self, meta):
+        # Per backend, whether its graphs compiled with CUDA graphs asked for.
+        records = meta["CUDAGRAPH_CONFIG"].values()
+        return sorted(record["triton.cudagraphs"] for record in records)
+
+    def _eager_grad(self, fn):
+        self.model.zero_grad(set_to_none=True)
+        fn(self.model, self.x).sum().backward()
+        return self.model.lin.weight.grad.clone()
+
+    def _serve_in_fresh_process(
+        self,
+        expected=None,
+        env=None,
+        mark_step=False,
+        expected_grad=None,
+        calls=None,
+        serve_time=False,
+        config=None,
+    ):
+        # Calls the loaded artifact three times, on the model and self.x (or on
+        # each of calls' (args, expected) in turn), in a fresh process whose
+        # triton.cudagraphs is off unless env turns it on, and returns what that
+        # process counted:
+        #   recorded: the nodes in its CUDA graph tree
+        #   captured: every CUDA graph captured, a tree manager's pool graph too
+        #   trees: whether it made a CUDA graph tree manager
+        #   skips: its cudagraph skips
+        #   bumps: how much the calls raised model.calls
+        # With expected_grad, each call also runs the backward.
+        # serve_time loads with allow_serve_time_compiles.
+        # config is the Inductor config the process sets before load().
+        state = os.path.join(self.dir, "state.pt")
+        saved = {
+            "calls": calls or [((self.x,), expected)],
+            "expected_grad": expected_grad,
+            "mark_step": mark_step,
+            "serve_time": serve_time,
+            "config": config or {},
+        }
+        torch.save({"state_dict": self.model.state_dict(), **saved}, state)
+        argv = [self.dir, self.module_name, self.artifact, self.cache, state]
+        out = subprocess.run(
+            [sys.executable, "-c", _CUDAGRAPH_LOADER, *argv],
+            capture_output=True,
+            text=True,
+            timeout=900,
+            env={**os.environ, "TORCHINDUCTOR_CUDAGRAPHS": "0", **(env or {})},
+        )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        served = json.loads(out.stdout.splitlines()[-1])
+        # The loading process compiles only what it may.
+        self.assertEqual(served.pop("compiles") > 0, serve_time)
+        return served
+
+    @parametrize("serving", ["standalone", "installed"])
+    @parametrize("mark_step", [False, True])
+    @torch._dynamo.config.patch(nested_graph_breaks=False)
+    def test_a_served_artifact_records_its_cudagraphs(self, serving, mark_step):
+        # Each call starts a new CUDA graph tree generation, as under
+        # torch.compile, so warmup ends without cudagraph_mark_step_begin() too.
+        mod = self.mod
+        fn = mod.step if serving == "standalone" else mod.calls_breaking_helper
+        # As under torch.compile, the global flag turns CUDA graphs on too.
+        with torch._inductor.config.patch({"triton.cudagraphs": True}):
+            y, meta = self._capture_step(fn)
+        self.assertEqual(meta["SERVING_MODE"], serving)
+        self.assertNotIn(False, self._records(meta))
+        served = self._serve_in_fresh_process(y, mark_step=mark_step)
+        self.assertGreater(served["recorded"], 0)
+        self.assertEqual(served["skips"], 0)
+
+    @parametrize("how", ["mode", "options"])
+    def test_mode_and_options_turn_cudagraphs_on(self, how):
+        if how == "mode":
+            kwargs = {"mode": "reduce-overhead"}
+        else:
+            kwargs = {"options": {"triton.cudagraphs": True}}
+        y, meta = self._capture_step(self.mod.step, **kwargs)
+        record = {"triton.cudagraphs": True, "triton.cudagraph_trees": True}
+        self.assertEqual(list(meta["CUDAGRAPH_CONFIG"].values()), [record])
+        self.assertGreater(self._serve_in_fresh_process(y)["recorded"], 0)
+
+    def test_a_float_that_changed_during_capture_serves_values_it_never_saw(self):
+        # Dynamo traces the calls under the ambient config, so the float becomes
+        # one dynamic input, which the partitioned graph copies to the device
+        # outside its CUDA graph.
+        fn = self.mod.scaled
+        options = {"triton.cudagraphs": True, "graph_partition": True}
+        with torch.no_grad():
+            with capture(
+                fn, artifact_path=self.artifact, cache_path=self.cache, options=options
+            ) as cap:
+                cap(self.model, self.x, 1.0)
+                cap(self.model, self.x, 2.0)
+            # A value per call: a replay must not bake in the one it recorded.
+            args = [(self.x, scale) for scale in (3.0, 4.0, 5.0)]
+            calls = [(a, fn(self.model, *a)) for a in args]
+        served = self._serve_in_fresh_process(calls=calls)
+        self.assertGreater(served["recorded"], 0)
+        self.assertEqual(served["skips"], 0)
+        # A new value replays the CUDA graphs: no more are recorded than for one
+        # value served three times.
+        one_value = self._serve_in_fresh_process(calls=calls[:1])
+        self.assertEqual(served["recorded"], one_value["recorded"])
+
+    def test_an_unpartitioned_capture_serves_each_float_it_saw_as_a_cudagraph(self):
+        # Traced under triton.cudagraphs, so each float is specialized into its
+        # own variant and no CPU scalar input keeps a graph out of CUDA graphs.
+        fn = self.mod.scaled
+        options = {"triton.cudagraphs": True, "graph_partition": False}
+        args = [(self.x, scale) for scale in (1.0, 2.0)]
+        with torch.no_grad():
+            with capture(
+                fn, artifact_path=self.artifact, cache_path=self.cache, options=options
+            ) as cap:
+                for a in args:
+                    cap(self.model, *a)
+            calls = [(a, fn(self.model, *a)) for a in args]
+        # The first value is served twice, which records its CUDA graph.
+        served = self._serve_in_fresh_process(calls=calls)
+        self.assertGreater(served["recorded"], 0)
+        self.assertEqual(served["skips"], 0)
+
+    def test_a_training_artifact_serves_its_forward_and_backward_as_cudagraphs(self):
+        step = self.mod.step
+        y, _ = self._capture_step(step, grad=True, mode="reduce-overhead")
+        grad = self._eager_grad(step)
+        served = self._serve_in_fresh_process(y, expected_grad=grad)
+        # One graph for the forward, one for the backward.
+        self.assertEqual(served["recorded"], 2)
+
+    def test_an_artifact_serves_cudagraphs_without_trees_as_captured(self):
+        config = {"triton.cudagraphs": True, "triton.cudagraph_trees": False}
+        y, meta = self._capture_step(self.mod.step, options=config)
+        self.assertEqual(list(meta["CUDAGRAPH_CONFIG"].values()), [config])
+        # The loading process leaves triton.cudagraph_trees at its default (on).
+        served = self._serve_in_fresh_process(y)
+        self.assertFalse(served["trees"])
+        self.assertGreater(served["captured"], 0)
+        self.assertEqual(served["skips"], 0)
+
+    # With donated buffers, the first backward of a CUDA graph without trees is
+    # wrong, under torch.compile and so in an artifact served as it was captured:
+    # https://github.com/pytorch/pytorch/issues/203535
+    # Once that is fixed the gradients match: drop the assertRaisesRegex.
+    def test_a_training_artifact_without_cudagraph_trees_gets_wrong_gradients(self):
+        step = self.mod.step
+        config = {"triton.cudagraphs": True, "triton.cudagraph_trees": False}
+        y, _ = self._capture_step(step, grad=True, options=config)
+        with self.assertRaisesRegex(AssertionError, "wrong grad"):
+            self._serve_in_fresh_process(y, expected_grad=self._eager_grad(step))
+
+    @parametrize("how", ["ambient", "options"])
+    def test_an_artifact_captured_without_cudagraphs_serves_none(self, how):
+        if how == "ambient":
+            with torch._inductor.config.patch({"triton.cudagraphs": False}):
+                y, meta = self._capture_step(self.mod.step)
+        else:
+            # The options win over the global flag, as under torch.compile.
+            off = {"triton.cudagraphs": False}
+            with torch._inductor.config.patch({"triton.cudagraphs": True}):
+                y, meta = self._capture_step(self.mod.step, options=off)
+        self.assertEqual(self._records(meta), [False])
+        # Post-compiled under the loading process's flag instead, each graph
+        # would be counted as a skipped CUDA graph.
+        served = self._serve_in_fresh_process(y, {"TORCHINDUCTOR_CUDAGRAPHS": "1"})
+        self.assertEqual((served["captured"], served["skips"]), (0, 0))
+
+    def test_a_graph_an_override_turned_on_serves_as_a_cudagraph(self):
+        # The capture's own config has CUDA graphs off.
+        y, meta = self._capture_step(self.mod.turns_cudagraphs_on)
+        self.assertEqual(self._records(meta), [True])
+        self.assertGreater(self._serve_in_fresh_process(y)["recorded"], 0)
+
+    @parametrize(
+        "fn,serving",
+        [
+            ("turns_one_graph_on", "standalone"),
+            ("turns_one_installed_graph_on", "installed"),
+            ("keeps_one_graph_out", "standalone"),
+        ],
+    )
+    @torch._dynamo.config.patch(nested_graph_breaks=False)
+    def test_a_graph_is_post_compiled_as_it_compiled_whatever_the_others_did(
+        self, fn, serving
+    ):
+        # One graph compiles for CUDA graphs and the others without: an override
+        # turns it on in a capture that has them off, or keeps another out of a
+        # capture that has them on. Load post-compiles each under its own record,
+        # so none is counted as a skipped CUDA graph, which
+        # triton.cudagraph_or_error would turn into a failed load.
+        kwargs = {"mode": "reduce-overhead"} if fn == "keeps_one_graph_out" else {}
+        y, meta = self._capture_step(getattr(self.mod, fn), **kwargs)
+        self.assertEqual(meta["SERVING_MODE"], serving)
+        self.assertEqual(set(self._records(meta)), {False, True})
+        env = {"TORCHINDUCTOR_CUDAGRAPH_OR_ERROR": "1"}
+        served = self._serve_in_fresh_process(y, env)
+        self.assertEqual((served["recorded"], served["skips"]), (1, 0))
+
+    def test_a_graph_lowering_kept_out_of_cudagraphs_is_skipped_again_at_load(self):
+        # The graph asked for CUDA graphs and lowering refused (torch.cond), which
+        # the capture reports. Load post-compiles it with them on and so reports
+        # the same skip, which triton.cudagraph_or_error turns into an error.
+        y, meta = self._capture_step(self.mod.branches, mode="reduce-overhead")
+        self.assertEqual(self._records(meta), [True])
+        served = self._serve_in_fresh_process(y)
+        self.assertEqual((served["captured"], served["skips"]), (0, 1))
+        or_error = torch._inductor.config.patch({"triton.cudagraph_or_error": True})
+        with or_error, self.assertRaisesRegex(RuntimeError, "torch.cond"):
+            load(self.artifact, self.cache)
+
+    def test_a_graph_options_kept_out_of_cudagraphs_serves_without_one(self):
+        # Whether a graph can run as a CUDA graph is decided when it compiles
+        # and ships with it: load skips it again.
+        force_off = {"force_disable_cudagraph_TESTING_ONLY": True}
+        # Unpartitioned, so the loading process's skip is counted.
+        options = {"triton.cudagraphs": True, "graph_partition": False, **force_off}
+        y, meta = self._capture_step(self.mod.step, options=options)
+        self.assertEqual(self._records(meta), [True])
+        served = self._serve_in_fresh_process(y)
+        self.assertEqual((served["captured"], served["skips"]), (0, 1))
+
+    @parametrize("cudagraphs", [False, True])
+    @torch._dynamo.config.patch(nested_graph_breaks=False)
+    def test_a_serve_time_compile_takes_the_capture_cudagraph_settings(
+        self, cudagraphs
+    ):
+        fn = self.mod.calls_breaking_helper
+        # The capture takes both from the ambient config, not from options.
+        settings = {"triton.cudagraphs": cudagraphs, "triton.cudagraph_trees": True}
+        with torch._inductor.config.patch(settings):
+            _, meta = self._capture_step(fn)
+        self.assertEqual(meta["INDUCTOR_OPTIONS"], settings)
+        # A shape no captured variant covers, so every graph serving it is
+        # compiled in the loading process, whose own flag says the opposite.
+        miss = torch.randn(6, 8, device="cuda")
+        with torch.no_grad():
+            calls = [((miss,), fn(self.model, miss))]
+        env = {"TORCHINDUCTOR_CUDAGRAPHS": "0" if cudagraphs else "1"}
+        served = self._serve_in_fresh_process(env=env, calls=calls, serve_time=True)
+        # recorded says the miss ran as a CUDA graph: captured also counts the
+        # pool graph a tree manager captures before any graph records.
+        self.assertEqual(served["recorded"] > 0, cudagraphs)
+        self.assertEqual(served["captured"] > 0, cudagraphs)
+        self.assertEqual(served["skips"], 0)
+
+    @torch._dynamo.config.patch(nested_graph_breaks=False)
+    def test_an_installed_training_artifact_serves_its_graphs_as_cudagraphs(self):
+        fn = self.mod.calls_breaking_helper
+        y, meta = self._capture_step(fn, grad=True, mode="reduce-overhead")
+        self.assertEqual(meta["SERVING_MODE"], "installed")
+        grad = self._eager_grad(fn)
+        served = self._serve_in_fresh_process(y, mark_step=True, expected_grad=grad)
+        self.assertEqual(served["skips"], 0)
+        # As many as torch.compile(mode="reduce-overhead") records for the step.
+        torch._dynamo.reset()
+        compiled = torch.compile(fn, mode="reduce-overhead")
+        for _ in range(3):
+            torch.compiler.cudagraph_mark_step_begin()
+            self.model.zero_grad(set_to_none=True)
+            compiled(self.model, self.x).sum().backward()
+        baseline = self.mod.recorded_cudagraphs()
+        self.assertGreater(baseline, 0)
+        self.assertEqual(served["recorded"], baseline)
+
+    def test_a_standalone_artifact_with_a_continuation_records_its_cudagraphs(self):
+        # The entry's graph and its continuation's run in the generation the
+        # entry's call started, so both record.
+        fn = self.mod.breaks_inline
+        y, meta = self._capture_step(fn, mode="reduce-overhead")
+        self.assertEqual(meta["SERVING_MODE"], "standalone")
+        served = self._serve_in_fresh_process(y)
+        self.assertEqual((served["recorded"], served["skips"]), (2, 0))
+
+    def test_a_backward_an_override_kept_out_runs_without_a_cudagraph(self):
+        fn = self.mod.keeps_the_backward_out
+        y, _ = self._capture_step(fn, grad=True, mode="reduce-overhead")
+        grad = self._eager_grad(fn)
+        # Such a backward does not tell the tree manager it ran, so, as under
+        # torch.compile, a generation starts only at cudagraph_mark_step_begin().
+        served = self._serve_in_fresh_process(y, mark_step=True, expected_grad=grad)
+        # The forward's graph only; the load reports the backward as a skip.
+        self.assertEqual((served["recorded"], served["skips"]), (1, 1))
+
+    def test_a_training_artifact_whose_backward_runs_without_a_cudagraph_serves(self):
+        # The weight's backward is an expand with no kernel, so it runs without a
+        # CUDA graph, and it is lowered before the forward's first call creates the
+        # CUDA graph tree manager. That is the partitioned post-compile's path, so
+        # graph_partition is on here whatever its default (off in fbcode).
+        fn = self.mod.kernelless_backward
+        options = {"triton.cudagraphs": True, "graph_partition": True}
+        y, _ = self._capture_step(fn, grad=True, options=options)
+        served = self._serve_in_fresh_process(y, expected_grad=self._eager_grad(fn))
+        # The forward's graph only. Unlike a backward that an override kept out,
+        # this one is not reported as a skip.
+        self.assertEqual((served["recorded"], served["skips"]), (1, 0))
+
+    def test_a_tree_artifact_mutating_a_buffer_serves_cudagraphs_without_trees(self):
+        # A buffer is a static input, whose mutation CUDA graph trees allow; the
+        # tree manager the artifact is served by must not re-read cudagraph_trees.
+        fn = self.mod.bumps_a_buffer
+        y, _ = self._capture_step(fn, mode="reduce-overhead")
+        no_trees = {"triton.cudagraph_trees": False}
+        served = self._serve_in_fresh_process(y, config=no_trees)
+        self.assertEqual(served["bumps"], 3)
+        self.assertTrue(served["trees"])
+        self.assertEqual((served["recorded"], served["skips"]), (1, 0))
+
+
 def _exception_chain(exc: BaseException | None) -> str:
     parts = []
     while exc is not None:
@@ -6633,7 +7400,7 @@ class TestTritonRuntimeCacheTransport(TestCase):
             if consumer_exists:
                 consumer.mkdir()
                 consumer.chmod(0o750)
-                mode = 0o750
+                mode = stat.S_IMODE(consumer.stat().st_mode)
             else:
                 probe = pathlib.Path(tmp, "probe")
                 probe.mkdir()
@@ -6980,7 +7747,9 @@ class TestTritonRuntimeCacheTransport(TestCase):
         from torch.compiler._triton_runtime_cache import export_runtime_cache
 
         with (
-            tempfile.TemporaryDirectory() as tmp,
+            # On Windows a loaded DLL can't be deleted; Triton's hip_utils .pyd in this
+            # Triton cache stays loaded (CPython never unloads extension modules).
+            tempfile.TemporaryDirectory(ignore_cleanup_errors=IS_WINDOWS) as tmp,
             _triton_cache_namespace(tmp),
             triton.knobs.autotuning.scope(),
         ):
@@ -7336,7 +8105,11 @@ class TestPrecompileNoCompilation(TestCase):
             f.write(existing_payload)
         # The bundle stores the kernel directory in .json files as [REPLACE].
         with open(os.path.join(directory, "kernel.json"), "wb") as f:
-            f.write(b'{"path": "' + directory.encode() + b'/kernel.cubin"}')
+            f.write(
+                b'{"path": "'
+                + json.dumps(directory)[1:-1].encode()
+                + b'/kernel.cubin"}'
+            )
         bundle = triton_bundler.TritonBundle(
             kernel_artifacts=[
                 triton_bundler.TritonKernelArtifacts(
@@ -7930,7 +8703,7 @@ class TestPrecompileRuntimeCache(TestCase):
         original_launchers = kernel.launchers
         original_fn = kernel.fn.fn
         with mock.patch.object(StaticTritonCompileResult, "reload_cubin_path"):
-            payload = _freeze_triton_kernel("source", [unexecuted, kernel])
+            payload, _ = _freeze_triton_kernel("source", [unexecuted, kernel])
         saved = pickle.loads(payload)
         self.assertEqual(saved.cache_key, "source")
         self.assertEqual(saved.kernel.compile_results[0].config.kwargs, {"XBLOCK": 64})
@@ -7981,6 +8754,91 @@ class TestPrecompileRuntimeCache(TestCase):
         kernel.launchers = []
         with self.assertRaisesRegex(RuntimeError, "no fully resolved static launcher"):
             _freeze_triton_kernel("source", [kernel])
+
+    @unittest.skipUnless(HAS_TRITON, "requires Triton")
+    def test_static_export_keeps_incremental_candidates(self):
+        from torch._inductor.runtime.triton_heuristics import CachingAutotunerPlugin
+        from torch.compiler._runtime_cache import _freeze_triton_kernel
+
+        class Holding(CachingAutotunerPlugin):
+            def holds_candidates(self, autotuner):
+                return True
+
+        kernel = _static_runtime_kernel(32)
+        kernel.compile_results = [
+            _static_runtime_kernel(block).compile_results[0] for block in (32, 64, 128)
+        ]
+        launchers = kernel.launchers = []
+        kernel._cached_launcher = None
+        # As incremental autotuning does while it is still timing the candidates.
+        kernel._plugins = [Holding()]
+        kernel.inductor_meta["coordinate_descent_tuning"] = True
+        kernel.inductor_meta["combo_tuning_groups"] = [{"group": 0}]
+        # A sibling that finished tuning, recorded later and never fast-path cached.
+        tuned = _static_runtime_kernel(256)
+        tuned._cached_launcher = None
+        payload, tuning = _freeze_triton_kernel("source", [kernel])
+        sibling, sibling_tuning = _freeze_triton_kernel("source", [kernel, tuned])
+        saved = pickle.loads(payload).kernel
+        blocks = [result.config.kwargs["XBLOCK"] for result in saved.compile_results]
+        self.assertEqual(blocks, [32, 64, 128])
+        self.assertTrue(tuning)
+        self.assertFalse(saved.inductor_meta["coordinate_descent_tuning"])
+        self.assertIsNone(saved.inductor_meta["combo_tuning_groups"])
+        self.assertTrue(kernel.inductor_meta["coordinate_descent_tuning"])
+        self.assertEqual(len(kernel.compile_results), 3)
+        self.assertIs(kernel.launchers, launchers)
+        self.assertEqual(launchers, [])
+        results = pickle.loads(sibling).kernel.compile_results
+        self.assertEqual([result.config.kwargs["XBLOCK"] for result in results], [256])
+        self.assertFalse(sibling_tuning)
+        # A plugin that does not hold the candidates leaves the kernel refused.
+        kernel._plugins = [CachingAutotunerPlugin()]
+        with self.assertRaises(RuntimeError) as cm:
+            _freeze_triton_kernel("source", [kernel])
+        (instance,) = cm.exception.sources[0]["instances"]
+        self.assertEqual(instance["reason"], "launcher_count_not_one")
+
+    @unittest.skipUnless(HAS_TRITON, "requires Triton")
+    @parametrize("incremental", (True, False))
+    def test_static_load_serves_incremental_candidates(self, incremental):
+        from torch._inductor.runtime import triton_heuristics
+        from torch._inductor.runtime.triton_heuristics import (
+            CachingAutotuner,
+            StaticTritonCompileResult,
+        )
+        from torch._inductor.triton_bundler import StaticallyLaunchedAutotuner
+        from torch.compiler import _runtime_cache
+
+        class Tuning(triton_heuristics.CachingAutotunerPlugin):
+            def tunes_prebuilt_launchers(self, autotuner):
+                return True
+
+        kernel = _static_runtime_kernel(32)
+        kernel.compile_results = [
+            _static_runtime_kernel(block).compile_results[0] for block in (32, 64)
+        ]
+        kernel.prepare_for_pickle()
+        record = StaticallyLaunchedAutotuner("source", "runtime_kernel", kernel)
+        frozen = {"source": pickle.dumps(record)}
+        plugins = [Tuning()] if incremental else []
+        warns = self.assertLogs("torch.compiler._runtime_cache", "WARNING")
+        with (
+            contextlib.nullcontext() if incremental else warns,
+            mock.patch.object(_runtime_cache, "_frozen_triton_kernels", frozen),
+            mock.patch.object(_runtime_cache, "_loaded_triton_kernels", {}),
+            # The plugins unpickling gives the kernel in the serving process.
+            mock.patch.object(
+                triton_heuristics, "get_caching_autotuner_plugins", return_value=plugins
+            ),
+            mock.patch.object(StaticTritonCompileResult, "reload_cubin_path") as reload,
+            mock.patch.object(CachingAutotuner, "_make_launchers") as make_launchers,
+        ):
+            loaded = _runtime_cache.load_triton_kernel("source")
+        blocks = [result.config.kwargs["XBLOCK"] for result in loaded.compile_results]
+        self.assertEqual(blocks, [32, 64] if incremental else [32])
+        self.assertEqual(reload.call_count, len(blocks))
+        make_launchers.assert_called_once()
 
     def test_static_records_follow_cache_reset(self):
         import hashlib
@@ -8762,7 +9620,7 @@ class TestPrecompileRuntimeCache(TestCase):
                     side_effect=check_live_kernel,
                 ),
             ):
-                payload = _runtime_cache._freeze_triton_kernel("source", [kernel])
+                payload, _ = _runtime_cache._freeze_triton_kernel("source", [kernel])
         saved = pickle.loads(payload).kernel
         self.assertEqual(saved.compile_results[0].kernel.cubin_raw, b"from disk")
         self.assertIsNone(live_binary.cubin_raw)
@@ -9480,14 +10338,22 @@ class TestPrecompileRuntimeCache(TestCase):
             self.assertEqual(
                 (kernel_dir / "kernel.cubin").read_bytes(), b"compiled-kernel"
             )
+            children = json.loads((kernel_dir / "__grp__kernel.json").read_text())[
+                "child_paths"
+            ]
             self.assertEqual(
-                json.loads((kernel_dir / "__grp__kernel.json").read_text())[
-                    "child_paths"
-                ],
+                {name: os.path.normpath(path) for name, path in children.items()},
                 {"kernel.cubin": str(kernel_dir / "kernel.cubin")},
             )
             TritonBundler.read_and_emit(bundle)
             (kernel_dir / "kernel.cubin").unlink()
+            with self.assertRaisesRegex(
+                RuntimeError, "incomplete or incompatible Triton kernel file"
+            ):
+                TritonBundler.read_and_emit(bundle)
+            (kernel_dir / "kernel.cubin").write_bytes(b"compiled-kernel")
+            group = kernel_dir / "__grp__kernel.json"
+            group.write_bytes(group.read_bytes()[:10])
             with self.assertRaisesRegex(
                 RuntimeError, "incomplete or incompatible Triton kernel file"
             ):
@@ -11553,6 +12419,7 @@ class TestPrecompileCustomOpRecording(TestCase):
 
     @parametrize("key", ["CPU", "CompositeExplicitAutograd"])
     def test_an_op_only_a_fake_impl_calls_is_not_checked(self, key):
+        from torch._precompile import _parse_artifact_metadata
         from torch.library import _scoped_library
 
         # The helper lives in a module the server need not import: the op's own
@@ -11576,8 +12443,9 @@ class TestPrecompileCustomOpRecording(TestCase):
         fn = importlib.import_module(entry).fn
         python_code = self._capture_fn(fn, tracer=DynamoTracer())
         self.assertIn("CUSTOM_OPS = (('precompile_fake_helper::op', ''),)", python_code)
-        # The op has no known module, so only the entry's is imported.
-        self.assertIn(f"\nCUSTOM_OP_MODULES = {(entry,)!r}\n", python_code)
+        modules = _parse_artifact_metadata(python_code)["CUSTOM_OP_MODULES"]
+        self.assertIn(entry, modules)
+        self.assertNotIn(name, modules)
 
     @parametrize("mode", ["standalone", "installed"])
     def test_a_served_module_that_fails_to_import_fails_the_load(self, mode):

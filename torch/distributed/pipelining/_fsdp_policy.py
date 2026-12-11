@@ -11,11 +11,13 @@ class FSDPPolicy:
 
     With the default ``FSDPPolicy()``, each stage keeps its parameters unsharded
     and its gradients unreduced, in the reduce dtype, until the stage's final
-    gradient reduction. Runtime schedules can still reshard a whole stage when
-    it leaves the active-stage window (see ``max_active_stages``), and the
-    construction-time ``reshard_after_forward`` of each FSDP module still
-    applies to forward. This minimizes FSDP communication, but each device holds
-    the unsharded parameters and gradients of its resident stages, and FSDP
+    gradient reduction. Runtime schedules can still reshard a whole stage's
+    parameters when it leaves the active-stage window (see
+    ``max_active_stages``), but its unreduced gradients remain until the final
+    reduction. The construction-time ``reshard_after_forward`` of each FSDP
+    module still applies to forward. This minimizes FSDP communication, but
+    each device holds the unsharded parameters of its resident stages and the
+    unreduced gradients of every stage that has started its backward, and FSDP
     sharding does not reduce that memory.
 
     The other settings trade more FSDP collectives for lower peak memory. They
@@ -28,10 +30,15 @@ class FSDPPolicy:
     ``ValueError``, and so do stages with a ``dw_builder``, whose weight pass
     runs after FSDP's backward hooks.
 
-    Pass the policy to a schedule as ``fsdp_policy``. Each FSDP parameter group,
-    that is, each ``fully_shard`` call, is one unit of the policy. With one
+    Pass the policy to a schedule as ``fsdp_policy``. Each FSDP parameter group
+    is one unit of the policy. A ``fully_shard`` call creates one group, or one
+    per mesh when its ``shard_placement_fn`` selects several meshes. With one
     ``fully_shard`` call per transformer block, ``reshard="layer"`` releases one
-    block at a time. A ``fully_shard([a, b])`` group spans both modules.
+    block at a time. A ``fully_shard([a, b])`` group spans both modules. The
+    other settings apply through the stage module's FSDP state, so the stage
+    module must be an FSDP root. A stage module that contains FSDP modules but
+    is not one itself raises ``ValueError``. Apply ``fully_shard`` to the stage
+    module as well.
 
     The policy sets the FSDP flags for the stage backward of each microbatch. A
     backward that ``loss_fn`` runs itself, for example in a chunked loss,
@@ -61,13 +68,28 @@ class FSDPPolicy:
               not require gradients, and adds the result to the sharded
               gradients. Each reduce-scatter runs in the reduce dtype, but the
               running sum is held in the sharded gradient's dtype, so a
-              narrower sharded parameter dtype increases rounding error and
-              can overflow. Post-accumulate-grad hooks on the sharded
-              parameters, for example an optimizer step in backward, run once
-              per microbatch instead of once per step. As with FSDP without
-              pipelining, every data-parallel rank must run the backward of the
-              same groups in the same order. The default policy reduces all
-              groups in a fixed order at the end of the step instead.
+              narrower sharded gradient dtype increases rounding error and can
+              overflow. Post-accumulate-grad hooks on the sharded parameters
+              run once per microbatch instead of once per step. A hook that
+              modifies parameters, for example an optimizer step in backward,
+              must wait until every microbatch whose forward has run has
+              finished its backward, since FSDP does not support modifying
+              parameters between forward and backward.
+
+              Each rank reduces in its own backward order, so every
+              data-parallel rank must reduce the same groups in the same
+              order. Each reduce-scatter includes only the parameters that
+              received a gradient, so a parameter that some ranks do not use
+              in a microbatch, such as an MoE expert that receives no tokens,
+              needs ``set_reduce_scatter_unused_params(True)`` on its FSDP
+              module. A group that some ranks do not use in a microbatch is
+              not supported. The final gradient reduction of each stage checks
+              that the data-parallel ranks reduced the same groups and
+              parameters in the same order, with one small all-gather per
+              reduction process group and a host synchronization, and raises
+              ``RuntimeError`` otherwise.
+              The default policy reduces all groups in a fixed order at the end
+              of the step instead.
     """
 
     reshard: Literal["schedule", "layer"] = "schedule"

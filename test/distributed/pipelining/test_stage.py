@@ -576,12 +576,12 @@ class OutputSlotReleaseTest(TestCase):
 
 class StageTest(MultiProcContinuousTest):
     @classmethod
-    def backend_str(cls) -> str:
+    def backend_str(cls, device) -> str:
         # Testing with NCCL backend
         return backend
 
-    @classmethod
-    def device_type(cls) -> str:
+    @property
+    def device_type(self) -> str:
         return device_type
 
     @property
@@ -935,11 +935,11 @@ instantiate_parametrized_tests(StageTest)
 
 class StageNegativeTest(MultiProcContinuousTest):
     @classmethod
-    def backend_str(cls) -> str:
+    def backend_str(cls, device) -> str:
         return backend
 
-    @classmethod
-    def device_type(cls) -> str:
+    @property
+    def device_type(self) -> str:
         return device_type
 
     @property
@@ -1147,6 +1147,64 @@ class PipelineStageFSDPPolicyTest(TestCase):
             ):
                 self.assertEqual(param.grad.full_tensor(), ref_param.grad, msg=name)
 
+    def test_microbatch_policy_defers_loss_fn_backward(self):
+        class Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.body = torch.nn.Linear(8, 8)
+                self.head = torch.nn.Linear(8, 8)
+
+            def forward(self, x):
+                return self.body(x)
+
+        with single_rank_process_group():
+            mesh = init_device_mesh("cpu", (1,))
+            torch.manual_seed(0)
+            model = Model()
+            ref_model = copy.deepcopy(model)
+            fully_shard(model.body, mesh=mesh)
+            fully_shard(model.head, mesh=mesh)
+            fully_shard(model, mesh=mesh)
+            head = model.head._get_fsdp_state()._fsdp_param_group
+            stage = PipelineStage(model, 0, 1, torch.device("cpu"))
+
+            def loss_fn(output, target):
+                # The head's input does not require gradients, so this
+                # backward defers the head's post-backward.
+                model.head(target).sum().backward()
+                return self.loss_fn(output, target)
+
+            head_pending = []
+            backward = stage.backward_maybe_with_nosync
+
+            def recording_backward(*args, **kwargs):
+                result = backward(*args, **kwargs)
+                head_pending.append(head._post_backward_pending)
+                return result
+
+            schedule = ScheduleGPipe(
+                stage,
+                n_microbatches=2,
+                loss_fn=loss_fn,
+                scale_grads=False,
+                fsdp_policy=FSDPPolicy(reduce="microbatch"),
+            )
+            with mock.patch.object(
+                stage, "backward_maybe_with_nosync", recording_backward
+            ):
+                schedule.step(self.x, target=self.target)
+
+            # The stage backwards do not use the head, so it waits for the
+            # terminal reduction.
+            self.assertEqual(head_pending, [True, True])
+            for x, target in zip(self.x.chunk(2), self.target.chunk(2)):
+                ref_model.head(target).sum().backward()
+                self.loss_fn(ref_model(x), target).backward()
+            for (name, param), ref_param in zip(
+                model.named_parameters(), ref_model.parameters(), strict=True
+            ):
+                self.assertEqual(param.grad.full_tensor(), ref_param.grad, msg=name)
+
     def test_layer_policy_rejects_replicate(self):
         with single_rank_process_group():
             mesh = init_device_mesh("cpu", (1,))
@@ -1155,6 +1213,17 @@ class PipelineStageFSDPPolicyTest(TestCase):
             schedule = self._schedule(stage, FSDPPolicy(reshard="layer"))
             with self.assertRaisesRegex(ValueError, "requires sharded parameters"):
                 schedule.step(self.x, target=self.target)
+
+    def test_policy_rejects_stage_module_without_fsdp(self):
+        with single_rank_process_group():
+            mesh = init_device_mesh("cpu", (1,))
+            model = _fsdp_policy_model()
+            fully_shard(model[0], mesh=mesh)
+            stage = PipelineStage(model, 0, 1, torch.device("cpu"))
+            schedule = self._schedule(stage, FSDPPolicy(reduce="microbatch"))
+            with self.assertRaisesRegex(ValueError, "is not an FSDPModule"):
+                schedule.step(self.x, target=self.target)
+            self._schedule(stage, None).step(self.x, target=self.target)
 
     def test_policy_rejects_dw_builder_before_forward(self):
         with single_rank_process_group():

@@ -4,6 +4,7 @@ import functools
 from collections.abc import Callable
 
 import torch
+import torch.fx.traceback as fx_traceback
 import torch.utils._pytree as pytree
 from torch._C import DispatchKey
 from torch._higher_order_ops.auto_functionalize import (
@@ -12,6 +13,7 @@ from torch._higher_order_ops.auto_functionalize import (
 )
 from torch._higher_order_ops.utils import (
     _check_alias_and_mutation,
+    _fake_mode_handler,
     _find_or_create_fake_mode,
     _maybe_run_with_interpreter,
     autograd_not_implemented,
@@ -25,7 +27,11 @@ from torch._higher_order_ops.utils import (
     validate_subgraph_args_types,
 )
 from torch._ops import HigherOrderOperator
-from torch._subclasses.fake_tensor import FakeTensorMode, maybe_clear_fake_constant
+from torch._subclasses.fake_tensor import (
+    CppFakeTensorMode,
+    FakeTensorMode,
+    maybe_clear_fake_constant,
+)
 from torch.fx.experimental.proxy_tensor import (
     disable_proxy_modes_tracing,
     ProxyTorchDispatchMode,
@@ -344,7 +350,7 @@ def while_loop_autograd(
 
 
 def _create_unbacked_symint(
-    fake_mode: FakeTensorMode, ignore_fresh_unbacked_symbols: bool
+    fake_mode: FakeTensorMode | CppFakeTensorMode, ignore_fresh_unbacked_symbols: bool
 ) -> torch.SymInt:
     if fake_mode is None or fake_mode.shape_env is None:
         raise AssertionError("Must provide a fake_mode with shape_env.")
@@ -415,7 +421,7 @@ def while_loop_tracing(
         #   users to be >= 0 (either before while_loop or inside body_fn) and it increments by 1 in each
         #   iteration. Ideally, we should know that the final output is >= 0 but we didn't constrain the
         #   unbacked symint output of subgraph as of today because this requires a smart range analysis.
-        fake_mode: FakeTensorMode = _find_or_create_fake_mode()
+        fake_mode = _find_or_create_fake_mode()
 
         def _unspecialize_carried_inputs(x):
             if isinstance(x, (int, torch.SymInt)):
@@ -592,6 +598,9 @@ def while_loop_fake_tensor_mode(
             ),
             body_outs,
         )
+
+
+while_loop_op.py_impl(DispatchKey.Fake)(_fake_mode_handler(while_loop_fake_tensor_mode))
 
 
 @while_loop_op.py_functionalize_impl
@@ -958,8 +967,10 @@ class WhileLoopAutogradOp(torch.autograd.Function):
             force_enable_grad=True,
         )
 
-        _, final_grad_carries, final_grad_additional_inputs = split_into_chunks(
-            while_loop_op(
+        # Keep the seq_nr of the bw subgraphs when the HOP re-traces them, so
+        # backward nodes match their own forward node in copy_fwd_metadata_to_bw_nodes.
+        with fx_traceback._preserve_node_seq_nr():
+            bw_outs = while_loop_op(
                 # pyrefly: ignore [bad-argument-type]
                 cond_gm,
                 # pyrefly: ignore [bad-argument-type]
@@ -971,8 +982,9 @@ class WhileLoopAutogradOp(torch.autograd.Function):
                     *init_grad_additional_inputs,
                 ),
                 (*fw_carries, *ctx.additional_inputs),
-            ),
-            [1, len(init_grad_carries), len(init_grad_additional_inputs)],
+            )
+        _, final_grad_carries, final_grad_additional_inputs = split_into_chunks(
+            bw_outs, [1, len(init_grad_carries), len(init_grad_additional_inputs)]
         )
         return (
             None,
@@ -998,6 +1010,12 @@ while_loop_stack_output_op.py_impl(ProxyTorchDispatchMode)(
 
 while_loop_stack_output_op.py_impl(FakeTensorMode)(
     functools.partial(while_loop_fake_tensor_mode, stack_output=True)
+)
+
+while_loop_stack_output_op.py_impl(DispatchKey.Fake)(
+    _fake_mode_handler(
+        functools.partial(while_loop_fake_tensor_mode, stack_output=True)
+    )
 )
 
 while_loop_stack_output_op.py_functionalize_impl(

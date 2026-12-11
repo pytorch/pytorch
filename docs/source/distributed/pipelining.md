@@ -583,17 +583,21 @@ costs differ materially from the balanced model.
 
 By default, an FSDP-wrapped stage keeps its parameters unsharded, and its
 gradients unreduced in the reduce dtype, from its first microbatch until its
-final `REDUCE_GRAD`. Runtime schedules can reshard a whole stage earlier when it
-leaves the `max_active_stages` window, and each FSDP module's construction-time
+final `REDUCE_GRAD`. Runtime schedules can reshard a whole stage's parameters
+earlier when it leaves the `max_active_stages` window, but its unreduced
+gradients remain until `REDUCE_GRAD`. Each FSDP module's construction-time
 `reshard_after_forward` still applies to forward. This minimizes FSDP
-communication. But each device then holds the unsharded parameters and
-gradients of every FSDP group on its resident stages, and a larger FSDP degree
+communication. But each device then holds the unsharded parameters of every
+FSDP group on its resident stages and the unreduced gradients of every FSDP
+group on the stages that have started their backward, and a larger FSDP degree
 does not reduce that memory. With bf16 parameters and fp32 reduction, this is
-6 bytes per parameter on those stages, divided by the tensor-parallel degree.
+2 bytes per parameter of the resident stages plus 4 bytes per parameter of the
+stages with unreduced gradients, divided by the tensor-parallel degree.
 
 Pass a `torch.distributed.pipelining.FSDPPolicy` as `fsdp_policy` to
-trade more FSDP collectives for less memory. Each FSDP parameter group, that
-is, each `fully_shard` call, is one unit of the policy, and a
+trade more FSDP collectives for less memory. Each FSDP parameter group is one
+unit of the policy. A `fully_shard` call creates one group, or one per mesh
+when its `shard_placement_fn` selects several meshes, and a
 `fully_shard([a, b])` group spans both modules. Per group, with `m`
 microbatches:
 
@@ -606,8 +610,13 @@ microbatches:
 
 The "about 2 groups" terms are the group that computes and the group whose
 all-gather or reduce-scatter overlaps with it, with FSDP's default prefetching.
-The counts are for a group that runs one forward and one backward per
-microbatch, with no separate backward inside `loss_fn`. The all-gather counts
+They assume that each group's post-backward hook runs as the group finishes its
+backward. A group whose inputs do not require gradients, such as a branch fed
+directly by the first stage's inputs, keeps its unsharded parameters and
+gradients until the backward of the microbatch finishes, so several such
+groups add up. The counts are for a group that runs one forward and one
+backward per microbatch, with no separate backward inside `loss_fn`. The
+all-gather counts
 assume `reshard_after_forward=False` for `"schedule"`, and runtime schedules
 whose `max_active_stages` window holds all of the rank's stages. Under
 `"layer"`, runtime schedules emit no `UNSHARD` or `RESHARD` actions, so
@@ -635,17 +644,35 @@ into input and weight passes (`ScheduleInterleavedZeroBubble`,
 `ScheduleZBVZeroBubble`, and `ScheduleDualPipeV`) and stages with a
 `dw_builder` accept only the default and raise `ValueError` for other policies.
 `reshard="layer"` also requires sharded parameters, so groups that only
-replicate them, such as `replicate()` modules, raise `ValueError`.
+replicate them, such as `replicate()` modules, raise `ValueError`. Non-default
+policies apply through the stage module's FSDP state, so the stage module must
+be an FSDP root. A stage module that contains FSDP modules but is not one
+itself also raises `ValueError`. Apply `fully_shard` to the stage module as
+well.
 
 `reduce="microbatch"` changes how gradients accumulate. With `reduce="step"`,
 unreduced gradients accumulate unsharded in the reduce dtype
 (`MixedPrecisionPolicy.reduce_dtype` when set). With `reduce="microbatch"`, each
 reduce-scatter runs in the reduce dtype, but the running sum is held in the
-sharded gradient's dtype, so a narrower sharded parameter dtype increases
+sharded gradient's dtype, so a narrower sharded gradient dtype increases
 rounding error and can overflow. Post-accumulate-grad hooks on the sharded
-parameters, for example an optimizer step in backward, run once per microbatch
-instead of once per step. As with FSDP without pipelining, every data-parallel
-rank must run the backward of the same groups in the same order.
+parameters run once per microbatch instead of once per step. A hook that
+modifies parameters, for example an optimizer step in backward, must wait until
+every microbatch whose forward has run has finished its backward, since FSDP
+does not support modifying parameters between forward and backward.
+
+`reduce="microbatch"` also changes the order of gradient reductions. Each rank
+reduces in its own backward order, so every data-parallel rank must reduce the
+same groups in the same order. Each reduce-scatter includes only the parameters
+that received a gradient, so a parameter that some ranks do not use in a
+microbatch, such as an MoE expert that receives no tokens, needs
+`set_reduce_scatter_unused_params(True)` on its FSDP module. A group that some
+ranks do not use in a microbatch is not supported. Each stage's final gradient
+reduction checks that the data-parallel ranks reduced the same groups and
+parameters in the same order, with one small all-gather per reduction process
+group and a host synchronization, and raises `RuntimeError` otherwise. The
+default policy reduces all groups in a fixed order at the end of the step
+instead.
 
 ## Logging
 

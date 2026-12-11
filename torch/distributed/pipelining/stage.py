@@ -6,7 +6,7 @@ import warnings
 from abc import ABC, abstractmethod
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -18,7 +18,6 @@ import torch.nn as nn
 from torch._subclasses.fake_tensor import is_fake_tensor
 from torch.autograd.graph import get_gradient_edge, GradientEdge
 from torch.distributed.fsdp import FSDPModule, GradientReductionHandle
-from torch.distributed.fsdp._fully_shard._fsdp_common import FSDPMeshInfo
 from torch.distributed.pipelining._utils import (
     _derive_grad_metas,
     _DTensorMeta,
@@ -192,15 +191,11 @@ class _PipelineStageBase(ABC):
         # RemovableHandle weak-references its registry, matching module hooks.
         self._forward_contexts: OrderedDict[int, _ForwardContextFactory] = OrderedDict()
 
-        # Directed physical rank-edge communicators. Auto-enabled when
-        # TorchComms is in use; the config flag
+        # Directed physical rank-edge communicators, enabled by
         # torch.distributed.config.pipeline_per_edge_p2p (env
-        # TORCH_DISTRIBUTED_PIPELINE_PER_EDGE_P2P) force-enables it on other
-        # backends. When disabled every P2P op uses ``self.group``.
-        self.p2p_per_edge = (
-            dist_config.pipeline_per_edge_p2p
-            or dist.distributed_c10d._use_torchcomms_enabled()
-        )
+        # TORCH_DISTRIBUTED_PIPELINE_PER_EDGE_P2P). When disabled every P2P op
+        # uses ``self.group``.
+        self.p2p_per_edge = dist_config.pipeline_per_edge_p2p
         if not self.p2p_per_edge:
             _warn_if_eager_nccl(group)
         # Keys are (source group rank, destination group rank). Opposite
@@ -1073,9 +1068,8 @@ class _PipelineStageBase(ABC):
         """Apply the schedule's FSDP policy to this stage for one ``step()`` call.
 
         Validates the stage before the step runs any forward or communication.
-        ``reshard="layer"`` overrides ``reshard_after_forward``, and the scope
-        restores each FSDP state's setting on exit, including the root's
-        default of not resharding after forward.
+        ``reshard="layer"`` overrides ``reshard_after_forward`` within FSDP's
+        ``_reshard_after_forward_scope``.
         """
         if policy._requires_full_backward and self.dw_builder is not None:
             raise ValueError(
@@ -1083,39 +1077,28 @@ class _PipelineStageBase(ABC):
                 f"stage {self.stage_index} has a dw_builder whose weight pass "
                 "runs after them. Use FSDPPolicy() with a dw_builder."
             )
-        saved_forward_settings = {}
-        if policy.reshard == "layer" and isinstance(self.submod, FSDPModule):
-            for module in self.submod.modules():
-                if not isinstance(module, FSDPModule):
-                    continue
-                state = module._get_fsdp_state()
-                if state in saved_forward_settings:
-                    continue
-                groups = state._fsdp_param_groups
-                if not all(isinstance(g.mesh_info, FSDPMeshInfo) for g in groups):
-                    raise ValueError(
-                        "FSDPPolicy(reshard='layer') requires sharded parameters, "
-                        f"but stage {self.stage_index} has an FSDP group that only "
-                        "replicates them, e.g. from replicate(). Use "
-                        "reshard='schedule' for replicated groups."
-                    )
-                saved_forward_settings[state] = (
-                    state._auto_reshard_after_forward,
-                    [g.post_forward_mesh_info for g in groups],
-                )
-            self.submod.set_reshard_after_forward(True)
-        self._fsdp_policy = policy
-        try:
-            yield
-        finally:
-            self._fsdp_policy = FSDPPolicy()
-            for state, (auto, mesh_infos) in saved_forward_settings.items():
-                state._auto_reshard_after_forward = auto
-                # FSDP's lazy init, possibly run in this step, keeps an
-                # automatic root unsharded after forward.
-                keep_unsharded = auto and state._is_root
-                for group, mesh_info in zip(state._fsdp_param_groups, mesh_infos):
-                    group.post_forward_mesh_info = None if keep_unsharded else mesh_info
+        if (
+            policy._requires_full_backward
+            and not isinstance(self.submod, FSDPModule)
+            and any(isinstance(m, FSDPModule) for m in self.submod.modules())
+        ):
+            raise ValueError(
+                f"{policy} is applied through the stage module's FSDP state, but "
+                f"the module of stage {self.stage_index} is not an FSDPModule "
+                "although it contains FSDP modules. Apply fully_shard to the stage "
+                "module as well."
+            )
+        reshard_scope = (
+            self.submod._reshard_after_forward_scope()
+            if policy.reshard == "layer" and isinstance(self.submod, FSDPModule)
+            else nullcontext()
+        )
+        with reshard_scope:
+            self._fsdp_policy = policy
+            try:
+                yield
+            finally:
+                self._fsdp_policy = FSDPPolicy()
 
     def backward_maybe_with_nosync(
         self,
@@ -1191,11 +1174,13 @@ class _PipelineStageBase(ABC):
             requires_gradient_sync = policy.reduce == "microbatch"
             self.submod.set_reshard_after_backward(policy.reshard == "layer")
             self.submod.set_requires_gradient_sync(requires_gradient_sync)
-            result = perform_backward(backward_type)()
-            if requires_gradient_sync:
-                # Reduce groups whose inputs do not require gradients, which
-                # FSDP's post-backward hook does not reach.
-                self.submod._get_fsdp_state()._run_skipped_post_backward()
+            reduction_scope = (
+                self.submod._get_fsdp_state()._backward_reduction_scope()
+                if requires_gradient_sync
+                else nullcontext()
+            )
+            with reduction_scope:
+                result = perform_backward(backward_type)()
 
         else:
             # Non-DP submodule, regular backward
@@ -1387,7 +1372,7 @@ class _PipelineStageBase(ABC):
                         bwd_kwargs["stage_output"] = (bwd_kwargs["stage_output"],)
 
                     # perform the partial backwards for the inputs with a custom backward function
-                    # when the "stage_ouput" is a loss, then it is a tensor, otherwise it is a tuple of tensors
+                    # when the "stage_output" is a loss, then it is a tensor, otherwise it is a tuple of tensors
                     grads_input, param_groups = self.backward_maybe_with_nosync(
                         "input", bwd_kwargs, last_backward=last_backward
                     )
@@ -1508,6 +1493,10 @@ class _PipelineStageBase(ABC):
         self._gradient_reduction_handle.wait()
         self._gradient_reduction_handle = None
         self.submod.set_manual_backward_finalization(False)
+        # Under FSDPPolicy(reduce="microbatch"), each rank reduces in its own
+        # backward order, so ranks that use different parameters would pair
+        # unrelated gradients.
+        self.submod._get_fsdp_state()._check_gradient_reductions()
         if grad_scale_factor != 1:
             self.scale_grads(grad_scale_factor)
 
