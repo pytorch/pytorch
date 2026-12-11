@@ -551,7 +551,8 @@ class AOTInductorTestsTemplate:
                 a = torch.ops.aoti_custom_ops.fn_with_scalar_list(x, [1.5, 2.5])
                 b = torch.ops.aoti_custom_ops.fn_with_scalar_list(x, [2, 3])
                 c = torch.ops.aoti_custom_ops.fn_with_scalar_list(x, [])
-                return a, b, c
+                d = torch.ops.aoti_custom_ops.fn_with_scalar_list(x, [True, False])
+                return a, b, c, d
 
         m = Model().to(device=self.device)
         args = (torch.randn(2, 2, device=self.device),)
