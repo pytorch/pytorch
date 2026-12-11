@@ -2700,8 +2700,7 @@ class TestCudaGraphTracing(TestCase):
     @parametrize(
         "target,value,message",
         [
-            ("torch.cuda._graph_annotations._is_tools_id_unavailable", True, "requires CUDA and CUPTI 13.5"),
-            ("torch.cuda._graph_annotations._cupti_version", 130400, "requires CUDA and CUPTI 13.5"),
+            ("torch.cuda._graph_annotations._is_tools_id_unavailable", True, "could not arm CUPTI"),
             ("torch.cuda._graph_node_callbacks.register", False, "could not register CUPTI"),
         ],
     )
@@ -2725,6 +2724,31 @@ class TestCudaGraphTracing(TestCase):
         message = r"(?s)missing from the make_fx graph.*memset.*test_proxy_tensor\.py:\d+:raw_memset"
         with self.assertWarnsRegex(RuntimeWarning, message):
             make_fx(raw_memset, tracing_mode="cuda_graph")(x)
+
+    def test_multiple_traces(self, device):
+        from cuda.bindings import runtime
+        from torch.cuda._utils import _check_cuda_bindings
+        from torch.cuda.graph_annotations import mark_kernels
+
+        def raw_memset(x):
+            stream = torch.cuda.current_stream().cuda_stream
+            _check_cuda_bindings(runtime.cudaMemsetAsync(x.data_ptr(), 0, x.nbytes, stream))
+            return x
+
+        x = torch.ones(8, device=device)
+        # A live graph whose memset carries the marker a recorded op leaves. Annotations are
+        # process-global; each trace must only consult its own graph's node ids.
+        other = torch.cuda.CUDAGraph(keep_graph=True)
+        with torch.cuda.graph(other, enable_annotations=True), mark_kernels({"make_fx_op": "raw_memset"}):
+            raw_memset(torch.empty_like(x))
+        other.instantiate()
+        self.addCleanup(other.reset)
+
+        for _ in range(2):
+            gm = make_fx(torch.sin, tracing_mode="cuda_graph", allow_missing_kernels=False)(x)
+            self.assertEqual(gm(x), x.sin())
+            with self.assertRaisesRegex(RuntimeError, "missing from the make_fx graph"):
+                make_fx(raw_memset, tracing_mode="cuda_graph", allow_missing_kernels=False)(x)
 
 
 instantiate_device_type_tests(TestCudaGraphTracing, globals(), only_for="cuda")

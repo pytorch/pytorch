@@ -3031,25 +3031,10 @@ class _ModuleStackTracerForGraphModuleDeserialization(_ModuleStackTracer):
 def _capture_cuda_graph(
     args: tuple[object, ...], *, allow_missing_kernels: bool
 ) -> Generator[None, None, None]:
-    from torch.cuda import graph_annotations
-    from torch.cuda._graph_annotations import _cupti_version
-
     if torch._guards.detect_fake_mode(args) is not None:
         raise ValueError("make_fx(tracing_mode='cuda_graph') requires real tensors")
     if not torch.cuda.is_available():
         raise RuntimeError("make_fx(tracing_mode='cuda_graph') requires CUDA")
-    cupti_version = _cupti_version()
-    if not (
-        graph_annotations.is_available()
-        and torch._C._cuda_getCompiledVersion() >= 13050
-        and (cupti_version or 0) >= 130500
-    ):
-        raise RuntimeError(
-            "make_fx(tracing_mode='cuda_graph') requires CUDA and CUPTI 13.5+, "
-            "cupti-python, and a driver or cuda-compat supporting "
-            "cudaGraphNodeGetToolsId "
-            f"(found CUDA {torch.version.cuda}, CUPTI {cupti_version})."
-        )
     devices = {
         arg.device
         for arg in pytree.tree_iter(args)
