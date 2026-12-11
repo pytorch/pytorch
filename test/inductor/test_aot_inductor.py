@@ -5913,6 +5913,28 @@ class AOTInductorTestsTemplate:
         self.check_model(Model(), inputs)
 
     @skip_if_device(lambda device: device != GPU_TYPE, "requires GPU")
+    def test_triton_kernel_zero_dim_constant_arg(self):
+        # 0-d constants are lowered to ir.Constant; the kernel still needs a pointer
+        @triton.jit
+        def scale_kernel(in_ptr, scale_ptr, out_ptr, n, BLOCK: tl.constexpr):
+            offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+            mask = offsets < n
+            x = tl.load(in_ptr + offsets, mask=mask)
+            tl.store(out_ptr + offsets, x * tl.load(scale_ptr), mask=mask)
+
+        class Model(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.register_buffer("scale", torch.tensor(0.5))
+
+            def forward(self, x):
+                out = torch.empty_like(x)
+                scale_kernel[(4,)](x, self.scale, out, x.numel(), BLOCK=16)
+                return out
+
+        self.check_model(Model(), (torch.randn(64, device=self.device),))
+
+    @skip_if_device(lambda device: device != GPU_TYPE, "requires GPU")
     def test_triton_kernel_with_none_input(self):
         if self.device != GPU_TYPE:
             raise unittest.SkipTest("requires GPU")
