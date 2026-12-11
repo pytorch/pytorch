@@ -4061,6 +4061,11 @@ def _get_unfold_shape_stride(
     last_stride = 1 if a_ndim == 0 else a_stride[dim]
 
     torch._check(
+        size >= 0,
+        lambda: f"size is {size} but must be >= 0",
+    )
+
+    torch._check(
         size <= max_size,
         lambda: f"Maximum size for tensor at dimension {dim} is {max_size} but size is {size}",
     )
