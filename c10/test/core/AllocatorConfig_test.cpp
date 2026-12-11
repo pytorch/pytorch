@@ -38,6 +38,24 @@ struct ExtendedAllocatorConfig {
     }
   }
 
+  void getSettings(Settings& settings) const {
+    settings.emplace(
+        "device_specific_option_mb", uint64_t{device_specific_option_ / kMB});
+  }
+
+  void prepareSettings(
+      Settings& settings,
+      std::vector<SettingUpdate>& updates) {
+    const auto it = settings.find("device_specific_option_mb");
+    if (it == settings.end()) {
+      return;
+    }
+    const size_t bytes =
+        settingAs<uint64_t>(it->first, it->second, "an integer") * kMB;
+    updates.push_back([this, bytes] { device_specific_option_ = bytes; });
+    settings.erase(it);
+  }
+
  private:
   // Device-specific option, e.g., memory limit for a specific device.
   std::atomic<size_t> device_specific_option_{0};
@@ -187,6 +205,9 @@ TEST(AllocatorConfigTest, string_only_hook) {
       [&seen](const std::string& env) { seen = env; }, {"string_only_mb"});
   setAllocatorSettings("string_only_mb:1");
   EXPECT_EQ(seen, "string_only_mb:1");
+  EXPECT_THROW(
+      setAllocatorSettingsDict({{"string_only_mb", uint64_t{1}}}),
+      c10::ValueError);
   AcceleratorAllocatorConfig::callDeviceConfigParserHook("string_only_mb:2");
   EXPECT_EQ(seen, "string_only_mb:2");
 
@@ -234,12 +255,31 @@ TEST(AllocatorConfigTest, settings_dict) {
       {{"roundup_power2_divisions", SettingDict{{uint64_t{3}, uint64_t{4}}}}},
       {{"roundup_power2_divisions",
         SettingDict{{std::string("<"), uint64_t{4}}}}},
-      // Registered by ExtendedAllocatorConfig's string-only hook.
-      {{"device_specific_option_mb", uint64_t{1}}}};
+      {{"device_specific_option_mb", uint64_t{1}}, {"unknown", true}}};
   for (const auto& settings : bad) {
     EXPECT_THROW(setAllocatorSettingsDict(settings), c10::Error);
     EXPECT_EQ(getAllocatorSettingsDict(), current);
   }
+
+  setAllocatorSettingsDict(saved);
+  EXPECT_EQ(getAllocatorSettingsDict(), saved);
+}
+
+TEST(AllocatorConfigTest, device_settings_dict) {
+  const auto saved = getAllocatorSettingsDict();
+  EXPECT_EQ(
+      std::get<uint64_t>(saved.at("device_specific_option_mb")),
+      ExtendedAllocatorConfig::device_specific_option() / kMB);
+
+  setAllocatorSettingsDict({{"device_specific_option_mb", uint64_t{80}}});
+  EXPECT_EQ(ExtendedAllocatorConfig::device_specific_option(), 80 * kMB);
+  // A bad shared option leaves the device option unchanged too.
+  EXPECT_THROW(
+      setAllocatorSettingsDict(
+          {{"device_specific_option_mb", uint64_t{96}},
+           {"max_split_size_mb", true}}),
+      c10::TypeError);
+  EXPECT_EQ(ExtendedAllocatorConfig::device_specific_option(), 80 * kMB);
 
   setAllocatorSettingsDict(saved);
   EXPECT_EQ(getAllocatorSettingsDict(), saved);

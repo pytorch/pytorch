@@ -246,6 +246,12 @@ AcceleratorAllocatorConfig::ConfigParserHook& AcceleratorAllocatorConfig::
   return hook;
 }
 
+AcceleratorAllocatorConfig::DeviceSettingsHooks& AcceleratorAllocatorConfig::
+    getDeviceSettingsHooks() {
+  static DeviceSettingsHooks hooks;
+  return hooks;
+}
+
 AcceleratorAllocatorConfig& AcceleratorAllocatorConfig::instance() {
   static AcceleratorAllocatorConfig instance;
   static bool env_flag [[maybe_unused]] = []() {
@@ -500,6 +506,10 @@ Settings getAllocatorSettingsDict() {
   std::lock_guard<std::mutex> lock(settingsMutex());
   Settings settings;
   AcceleratorAllocatorConfig::instance().getSettings(settings);
+  if (const auto& get =
+          AcceleratorAllocatorConfig::getDeviceSettingsHooks().get) {
+    get(settings);
+  }
   return settings;
 }
 
@@ -507,6 +517,10 @@ void setAllocatorSettingsDict(Settings settings) {
   std::lock_guard<std::mutex> lock(settingsMutex());
   std::vector<SettingUpdate> updates;
   AcceleratorAllocatorConfig::instance().prepareSettings(settings, updates);
+  if (const auto& prepare =
+          AcceleratorAllocatorConfig::getDeviceSettingsHooks().prepare) {
+    prepare(settings, updates);
+  }
   if (!settings.empty()) {
     const auto& key = settings.begin()->first;
     const auto& keys = AcceleratorAllocatorConfig::getKeys();

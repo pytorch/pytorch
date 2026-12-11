@@ -188,3 +188,45 @@ TEST(ExpandableSegmentReserveTest, SetDefaultReserveFractionPrecedence) {
   EXPECT_FALSE(d.class_known);
   EXPECT_EQ(d.reserve_bytes.value_or(kUnset), kTotal / 2);
 }
+
+TEST(ExpandableSegmentReserveTest, DictSettings) {
+  using c10::CachingAllocator::getAllocatorSettingsDict;
+  using c10::CachingAllocator::setAllocatorSettingsDict;
+  using c10::CachingAllocator::SettingDict;
+  // Class names may contain the config string's separators.
+  const SettingDict by_class{{std::string("serving:a,b"), std::string("8G")}};
+  setAllocatorSettingsDict(
+      {{"expandable_segments_reserve", 0.5},
+       {"expandable_segments_reserve_by_class", by_class},
+       {"release_lock_on_hipmalloc", true}});
+  EXPECT_EQ(reserveBytes("any"), kTotal / 2);
+  EXPECT_EQ(reserveBytes("serving:a,b"), 8 * kGiB);
+  EXPECT_TRUE(CUDAAllocatorConfig::release_lock_on_cudamalloc());
+
+  const auto settings = getAllocatorSettingsDict();
+  EXPECT_EQ(std::get<double>(settings.at("expandable_segments_reserve")), 0.5);
+  EXPECT_EQ(
+      std::get<SettingDict>(
+          settings.at("expandable_segments_reserve_by_class")),
+      by_class);
+  EXPECT_TRUE(std::get<bool>(settings.at("release_lock_on_cudamalloc")));
+  EXPECT_EQ(settings.count("release_lock_on_hipmalloc"), 0u);
+  EXPECT_EQ(
+      std::get<std::string>(settings.at("backend")),
+      c10::cuda::CUDACachingAllocator::get()->name());
+
+  EXPECT_THROW(
+      setAllocatorSettingsDict(
+          {{"expandable_segments_reserve", std::string("bogus")}}),
+      c10::ValueError);
+  EXPECT_THROW(
+      setAllocatorSettingsDict({{"backend", std::string("other")}}),
+      c10::ValueError);
+  EXPECT_EQ(getAllocatorSettingsDict(), settings);
+
+  setAllocatorSettingsDict(
+      {{"expandable_segments_reserve", std::monostate{}},
+       {"expandable_segments_reserve_by_class", SettingDict{}},
+       {"release_lock_on_cudamalloc", false}});
+  EXPECT_EQ(reserveBytes("serving:a,b"), kUnset);
+}
