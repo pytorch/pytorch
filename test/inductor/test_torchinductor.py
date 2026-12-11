@@ -22637,7 +22637,7 @@ def add_test_failures(
             test_failures[name] = new_failure
 
 
-class _ScalarAddSubPrecisionTestBase(TorchTestCase):
+class _ScalarPrecisionTestBase(TorchTestCase):
     def setUp(self):
         super().setUp()
         torch._dynamo.reset()
@@ -22680,7 +22680,7 @@ class _ScalarAddSubPrecisionTestBase(TorchTestCase):
 
 if RUN_CPU or (RUN_GPU and GPU_TYPE == "cuda") or HAS_MPS:
 
-    class ScalarAddSubPrecisionTest(_ScalarAddSubPrecisionTestBase):
+    class ScalarAddSubPrecisionTest(_ScalarPrecisionTestBase):
         hw_classification = HardwareClassification.ACCELERATOR
 
         @dtypes(torch.bfloat16, torch.float16, torch.float32, torch.float64)
@@ -22796,7 +22796,7 @@ if RUN_CPU or (RUN_GPU and GPU_TYPE == "cuda") or HAS_MPS:
 
 if RUN_GPU and GPU_TYPE == "cuda":
 
-    class CudaScalarAddSubPrecisionTest(_ScalarAddSubPrecisionTestBase):
+    class CudaScalarAddSubPrecisionTest(_ScalarPrecisionTestBase):
         hw_classification = HardwareClassification.CUDA
 
         @dtypes(torch.bfloat16, torch.float16)
@@ -22844,8 +22844,180 @@ if RUN_GPU and GPU_TYPE == "cuda":
 
             self._check_precision_configs(device, check)
 
+        @dtypes(torch.bfloat16, torch.float16)
+        def test_sub_alpha_cpu_scalar_tensor(self, device, dtype):
+            # The op runs on CUDA even though `other` is a 0-d CPU tensor, so alpha
+            # stays in FP32 as in eager. Subtracting from zeros shows alpha's cast.
+            zeros = torch.zeros(4, device=device, dtype=dtype)
+
+            def fn(zeros, other):
+                return torch.sub(zeros, other, alpha=0.7)
+
+            def check():
+                compiled = torch.compile(fn, fullgraph=True)
+                for value in torch.linspace(-8, 8, 257).to(dtype):
+                    other = value.clone()
+                    self.assertEqual(
+                        compiled(zeros, other), fn(zeros, other), atol=0, rtol=0
+                    )
+
+            self._check_precision_configs(device, check)
+
+            # A non-CPU backend without OPMATH_SCALAR_CASTING must still round alpha
+            # rather than inheriting CPU mul's FP32 scalar rule via the 0-d CPU tensor.
+            from torch._inductor.codegen.common import BackendFeature
+            from torch._inductor.graph import GraphLowering
+
+            orig_has_feature = GraphLowering.has_feature
+
+            def without_opmath_scalar_casting(graph, dev, feat):
+                if feat == BackendFeature.OPMATH_SCALAR_CASTING:
+                    return False
+                return orig_has_feature(graph, dev, feat)
+
+            rounded_alpha = torch.tensor(0.7, dtype=dtype).float()
+            vals = torch.linspace(-8, 8, 257).to(dtype)
+            rounded_expected = -(vals.float() * rounded_alpha).to(dtype)
+            fp32_expected = -(vals.float() * 0.7).to(dtype)
+            diff_idx = (rounded_expected != fp32_expected).nonzero()[0].item()
+            other = vals[diff_idx].clone()
+
+            with (
+                config.patch(emulate_precision_casts=True, force_disable_caches=True),
+                patch.object(
+                    GraphLowering, "has_feature", without_opmath_scalar_casting
+                ),
+            ):
+                torch._dynamo.reset()
+                actual = torch.compile(fn, fullgraph=True)(zeros, other)
+                self.assertEqual(
+                    actual,
+                    rounded_expected[diff_idx].expand_as(zeros).to(device),
+                    atol=0,
+                    rtol=0,
+                )
+
     instantiate_device_type_tests(
         CudaScalarAddSubPrecisionTest, globals(), only_for="cuda"
+    )
+
+
+if RUN_CPU or (RUN_GPU and GPU_TYPE == "cuda"):
+
+    class ScalarMulDivPrecisionTest(_ScalarPrecisionTestBase):
+        """Under emulation, mul and div by a Python scalar match eager bit for bit."""
+
+        hw_classification = HardwareClassification.ACCELERATOR
+
+        @dtypes(torch.bfloat16, torch.float16)
+        def test_literal(self, device, dtype):
+            x = torch.linspace(-4, 4, 1024, device=device).to(dtype)
+            small = torch.linspace(-4e-4, 4e-4, 1024, device=device).to(dtype)
+
+            def fn(x, small):
+                return (
+                    x * 3.87,
+                    3.87 * x,
+                    torch.mul(3.87, x),
+                    torch.ops.aten.mul.Scalar(x, 3.87),
+                    # bf16 rounds 257 to 256 and fp16 rounds 2049 to 2048.
+                    x * 257,
+                    x * 2049,
+                    # fp16 rounds 1e5 to inf; eager gives finite values.
+                    small * 1e5,
+                    x / 3.87,
+                    torch.ops.aten.div.Scalar(x, 3.87),
+                    torch.ops.prims.div(x, 3.87),
+                )
+
+            def check():
+                self.assertEqual(
+                    torch.compile(fn, fullgraph=True)(x, small),
+                    fn(x, small),
+                    atol=0,
+                    rtol=0,
+                )
+
+            self._check_precision_configs(device, check)
+
+        @dtypes(torch.bfloat16, torch.float16)
+        def test_symbolic(self, device, dtype):
+            def fn(x):
+                return x * x.shape[0], torch.mul(x.shape[0], x), x / x.shape[0]
+
+            def check():
+                compiled = torch.compile(fn, fullgraph=True, dynamic=True)
+                # bf16 rounds 257 to 256, fp16 rounds 2049 to 2048 and 65536 to inf.
+                for length in (257, 2049, 65536):
+                    x = torch.linspace(-1, 1, length, device=device).to(dtype)
+                    self.assertEqual(compiled(x), fn(x), atol=0, rtol=0)
+
+            self._check_precision_configs(device, check)
+
+        @dtypes(torch.bfloat16, torch.float16)
+        def test_tensor_constants(self, device, dtype):
+            x = torch.linspace(-4, 4, 1024, device=device).to(dtype)
+
+            def fn(x):
+                constant = torch.full_like(x, 3.87)
+                return x * constant, x / constant, x * 3.87
+
+            def check():
+                actual = torch.compile(fn, fullgraph=True)(x)
+                expected = fn(x)
+                self.assertEqual(actual, expected, atol=0, rtol=0)
+
+                # The tensor constant is rounded to bf16/fp16; the scalar is not.
+                self.assertFalse(torch.equal(expected[0], expected[2]))
+
+            self._check_precision_configs(device, check)
+
+        @dtypes(torch.bfloat16, torch.float16)
+        def test_sub_alpha(self, device, dtype):
+            # sub scales alpha through mul. Subtracting from zeros is exact, so the
+            # output shows how alpha is cast: CPU rounds it, CUDA keeps it in FP32.
+            zeros = torch.zeros(1024, device=device, dtype=dtype)
+            y = torch.linspace(-4, 4, 1024, device=device).to(dtype)
+
+            def fn(zeros, y):
+                return torch.sub(zeros, y, alpha=0.7)
+
+            def check():
+                self.assertEqual(
+                    torch.compile(fn, fullgraph=True)(zeros, y),
+                    fn(zeros, y),
+                    atol=0,
+                    rtol=0,
+                )
+
+            self._check_precision_configs(device, check)
+
+        @dtypes(torch.bfloat16, torch.float16)
+        def test_gradients(self, device, dtype):
+            x = torch.linspace(-4, 4, 1024, device=device).to(dtype)
+            grad_output = torch.linspace(-2, 2, 1024, device=device).to(dtype)
+
+            def fn(x):
+                return x * 3.87, x / 3.87
+
+            def run(target_fn):
+                inp = x.detach().clone().requires_grad_()
+                out = target_fn(inp)
+                grad = torch.autograd.grad(out, inp, (grad_output, grad_output))[0]
+                return out, grad
+
+            def check():
+                self.assertEqual(
+                    run(torch.compile(fn, fullgraph=True)), run(fn), atol=0, rtol=0
+                )
+
+            self._check_precision_configs(device, check)
+
+    instantiate_device_type_tests(
+        ScalarMulDivPrecisionTest,
+        globals(),
+        only_for=(("cpu",) if RUN_CPU else ())
+        + ((GPU_TYPE,) if RUN_GPU and GPU_TYPE == "cuda" else ()),
     )
 
 

@@ -829,6 +829,7 @@ def make_pointwise(
     round_scalars_to_tensor_dtype: bool = False,
     force_output_cast: bool = False,
     preserve_scalar_precision: bool = False,
+    cpu_fp32_scalar_index: int | None = None,
 ) -> Callable[..., TensorBox | _T]:
     """Wraps a pointwise fn and returns a function representing the pointwise in
     the define-by-run IR.
@@ -838,10 +839,17 @@ def make_pointwise(
     emulate_lowp_output_cast.
 
     preserve_scalar_precision avoids rounding original bf16/fp16 arithmetic
-    scalars before computation on backends declaring OPMATH_SCALAR_CASTING.
-    Emulation uses FP32 scalars; otherwise they use the backend compute dtype.
-    Tensor constants retain input casts. Generic alpha scaling is not routed
-    through the FP32 scalar bypass.
+    scalars before computation where eager does not round them. Emulation uses
+    FP32 scalars; otherwise they use the backend compute dtype. On CPU,
+    cpu_fp32_scalar_index selects which operand index stays FP32 (e.g. 1 for
+    eager's `iter.is_scalar(2)` kernels). Under emulation:
+
+        CUDA (OPMATH_SCALAR_CASTING):    x * 3.87, 3.87 * x     3.87 stays FP32
+        CPU, cpu_fp32_scalar_index=1:    x * 3.87               3.87 stays FP32
+                                         torch.mul(3.87, x)     3.87 is rounded
+        sub(x, 0.01, alpha=0.7):         0.7 stays FP32 on CUDA, is rounded on CPU;
+                                         0.01 is rounded
+        x * torch.full_like(x, 3.87):    the tensor constant is rounded
     """
 
     def inner(*inputs: Any, alpha=None) -> TensorBox | _T:  # noqa: docstring_linter
@@ -873,6 +881,9 @@ def make_pointwise(
             round_scalars_to_tensor_dtype=round_scalars_to_tensor_dtype,
             preserve_scalar_precision=preserve_scalar_precision,
         )
+        # The device the kernel runs on: a 0-d CPU input of a CUDA op is still CUDA.
+        device = _get_pointwise_device(inputs, override_device)
+
         if allow_alpha:
             if alpha is not None and alpha != 1:
                 # Use FMA for add-with-alpha on Triton GPU floating-point.
@@ -897,13 +908,30 @@ def make_pointwise(
 
                 # pyrefly: ignore [bad-assignment]
                 inputs = list(inputs)
+                if not V.graph.has_feature(
+                    device, BackendFeature.OPMATH_SCALAR_CASTING
+                ):
+                    # Backends without OPMATH_SCALAR_CASTING round alpha. Passing it as an
+                    # IR constant ensures mul rounds it even when other is a 0-d CPU tensor.
+                    alpha = promote_constants([inputs[-1], alpha])[1]
                 # pyrefly: ignore [unsupported-operation]
                 inputs[-1] = mul(inputs[-1], alpha)
-                # Preserve the existing rounding path for generic alpha scaling.
+                # inputs[-1] is now mul(other, alpha), not a scalar: skipping its cast
+                # would drop alpha.
                 scalar_inputs.clear()
         else:
             if alpha is not None:
                 raise AssertionError("expected: alpha is None")
+
+        # Scalars that skip the emulated input cast: all of them on backends with
+        # OPMATH_SCALAR_CASTING, and cpu_fp32_scalar_index on CPU.
+        fp32_scalar_indices = OrderedSet(
+            index
+            for index in scalar_inputs
+            if V.graph.has_feature(device, BackendFeature.OPMATH_SCALAR_CASTING)
+            or (device.type == "cpu" and index == cpu_fp32_scalar_index)
+        )
+
         loaders = [x.make_loader() for x in inputs]
         ranges = inputs[0].get_size()
         dtype = override_return_dtype or inputs[0].get_dtype()
@@ -943,10 +971,7 @@ def make_pointwise(
                     if (
                         emulate_precision_casts
                         and inp_dtype in low_pr_fp
-                        and inp_index in scalar_inputs
-                        and V.graph.has_feature(
-                            inp, BackendFeature.OPMATH_SCALAR_CASTING
-                        )
+                        and inp_index in fp32_scalar_indices
                     ):
                         # Eager converts these arithmetic scalars directly to FP32.
                         # Bypass the promoted loader and tensor input-rounding casts.
@@ -971,8 +996,6 @@ def make_pointwise(
                     downcast = ops.to_dtype(out, dtype, use_compute_types=False)
                     return ops.to_dtype(downcast, dtype)
                 return out
-
-        device = _get_pointwise_device(inputs, override_device)
 
         return Pointwise.create(
             device=device,  # type: ignore[arg-type]
@@ -8403,7 +8426,9 @@ def mul(a, b):
         return logical_and(a, b)
     else:
         fn = ops_wrapper(aten.mul.__name__)
-        return make_pointwise(fn)(a, b)
+        return make_pointwise(
+            fn, preserve_scalar_precision=True, cpu_fp32_scalar_index=1
+        )(a, b)
 
 
 register_pointwise_op("mul")
@@ -8451,9 +8476,31 @@ def div_prim(a, b):
     if is_integral:
         return truncdiv(a, b)
 
+    # div() turns a Python scalar divisor into a Constant or an IndexingConstant;
+    # direct prims.div calls arrive with a raw Python/sympy scalar.
+    if isinstance(b, (int, float, sympy.Basic)):
+        scalar_divisor: Any = b
+    else:
+        promoted = b.unwrap_view() if isinstance(b, ir.BaseView) else b
+        if isinstance(promoted, ir.Constant):
+            scalar_divisor = promoted.value
+        elif isinstance(promoted, ir.IndexingConstant):
+            scalar_divisor = promoted.index
+        else:
+            scalar_divisor = None
+
+    current_node = (
+        getattr(V.graph, "current_node", None) if V.graph is not None else None
+    )
+    divisor = get_constant_value(b)
+    if scalar_divisor is None and _has_lowp_pointwise_barrier(current_node):
+        # Under emulation a tensor divisor, such as full_like(x, 3.87), keeps its
+        # input cast: eager divides by the rounded value.
+        divisor = None
+
     # Disable CPU optimization to avoid precision issues.
     # see https://github.com/pytorch/pytorch/issues/157959
-    if (divisor := get_constant_value(b)) is not None and a.get_device().type != "cpu":
+    if divisor is not None and a.get_device().type != "cpu":
         # Replace divide by constant with multiply by reciprocal
 
         if divisor.value == 0:
@@ -8464,6 +8511,25 @@ def div_prim(a, b):
 
     def fn(*args):
         return ops.truediv(*args)
+
+    # Skipped for a scalar dividend (aten.div(s0, s1)): make_pointwise needs a tensor
+    # to type the scalar, and a scalar dividend has no bf16/fp16 input cast to skip.
+    if (
+        scalar_divisor is not None
+        and isinstance(a, IRNode)
+        and not isinstance(a, ir.BaseConstant)
+    ):
+        # Eager CPU and CUDA divide by a Python scalar in FP32. Passed as a scalar, it
+        # skips the emulated input cast. On CUDA only a symbolic divisor
+        # (x / x.shape[0]) or direct prims.div gets here: aten.div constants take the
+        # reciprocal above.
+        # TODO: eager CUDA multiplies by float(1.0 / double(s0)) from the host; this
+        # divides by float(s0) on device, which can differ in the last FP32 bit (and
+        # fp32 rounds s0 above 2**24). Deferred because matching eager needs an fp64
+        # divide or a host-computed reciprocal kernel arg.
+        return make_pointwise(
+            fn, preserve_scalar_precision=True, cpu_fp32_scalar_index=1
+        )(a, scalar_divisor)
 
     return make_pointwise(fn)(a, b)
 
@@ -9083,6 +9149,10 @@ relu = register_pointwise(aten.relu)
 sigmoid = register_pointwise_numeric_ldf64(aten.sigmoid)
 sqrt = register_pointwise_numeric_ldf64(aten.sqrt)
 square = register_pointwise(aten.square)
+# TODO: lower sub(a, b, alpha) as add(a, b, alpha=-alpha) to take add's FMA path.
+# sub rounds alpha * b to bf16/fp16 first (67% of bf16 elements differ from eager for
+# sub(x, 2 * x, alpha=0.7)), while eager CUDA does one FP32 fma; deferred because
+# routing sub through add changes default-mode CUDA FMA codegen.
 sub = register_pointwise(
     aten.sub,
     allow_alpha=True,
