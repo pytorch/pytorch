@@ -10,9 +10,7 @@ import torch
 from torch import Tensor
 
 from .optimizer import (
-    _default_to_fused_or_foreach,
     _disable_dynamo_if_unsupported,
-    _foreach_doc,
     _functional_api_doc,
     _params_doc,
     _to_scalar,
@@ -319,7 +317,11 @@ Muon.__doc__ = (
         ns_steps (int, optional): number of Newton–Schulz iteration steps. (default: {DEFAULT_NS_STEPS})
         adjust_lr_fn (str, optional): function to adjust learning rate. One of "original", "match_rms_adamw", and "spectral_unclamped".
             If not specified, we will default to use "original". (default: None)
-        {_foreach_doc}. The Newton-Schulz iterations still run per parameter.
+        foreach (bool, optional): whether foreach implementation of optimizer is used. Note
+            that the foreach implementation uses ~ sizeof(params) more peak memory than the
+            for-loop version due to the intermediates being a tensorlist vs just one tensor.
+            Muon will default to the for-loop implementation unless this flag is explicitly
+            True. The Newton-Schulz iterations still run per parameter. (default: None)
 
     Example:
         >>> # xdoctest: +SKIP
@@ -472,11 +474,6 @@ def muon(
         )
     if len(ns_coefficients) != 3:
         raise ValueError("Coefficients must be a tuple of exactly 3 values")
-
-    if foreach is None:
-        _, foreach = _default_to_fused_or_foreach(
-            params, differentiable=False, use_fused=False
-        )
 
     if foreach and torch.jit.is_scripting():
         raise RuntimeError("torch.jit.script not supported with foreach optimizers")

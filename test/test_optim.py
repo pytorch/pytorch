@@ -2725,31 +2725,28 @@ class TestOptimRenewed(TestCase):
         [
             o
             for o in optim_db
-            if ("foreach" in o.supported_impls and o.optim_cls.__name__ != "Adafactor")
+            if (
+                "foreach" in o.supported_impls
+                and o.optim_cls.__name__ not in ("Adafactor", "Muon")
+            )
         ],
         dtypes=[torch.float32],
     )
     def test_defaults_changed_to_foreach(self, device, dtype, optim_info):
         # Test that the default implementations for optimizers are changed to foreach
-        # except Adafactor, which defaults to the single tensor impl for memory efficiency.
+        # except Adafactor, which defaults to the single tensor impl for memory efficiency,
+        # and Muon, which defaults to the single tensor impl to give foreach time to bake.
         from torch.optim import Adam, AdamW
 
         optim_cls = optim_info.optim_cls
-        model = torch.nn.Linear(5, 5, bias=optim_cls.__name__ != "Muon")
+        model = torch.nn.Linear(5, 5)
         model.to(dtype=dtype, device=device)
         inpt = torch.rand(2, 5, dtype=dtype, device=device)
 
         import inspect
 
-        if optim_cls.__name__ == "Muon":
-            # Muon.__module__ is overridden to torch.optim, so getmodule() would not
-            # find the implementation module.
-            import torch.optim._muon as muon_module
-
-            module = muon_module
-            module_name = "_multi_tensor_muon"
-        elif optim_cls is AdamW:
-            # AdamW dispatches to superclass' adam
+        # AdamW dispatches to superclass' adam
+        if optim_cls is AdamW:
             module = inspect.getmodule(Adam)
             module_name = "_multi_tensor_adam"
         else:
