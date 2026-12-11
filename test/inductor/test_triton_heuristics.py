@@ -9,6 +9,7 @@ import os
 import pickle
 import sys
 import tempfile
+import threading
 import types
 import unittest
 from unittest import skipUnless
@@ -3818,6 +3819,53 @@ class TestROCmReductionHeuristic(TestCase):
                 )
                 # fp32 accumulation over up to 1M rows: reorder error ~1e-6 of sqrt(m)
                 torch.testing.assert_close(fn(x, y), ref, rtol=1e-3, atol=1e-2)
+
+
+class TestTritonCompileResultPickle(TestCase):
+    def test_pickle_roundtrip_with_init_lock_and_launcher(self):
+        from torch._inductor.runtime.triton_compat import CompiledKernel
+        from torch._inductor.runtime.triton_heuristics import TritonCompileResult
+
+        kernel = CompiledKernel.__new__(CompiledKernel)
+        kernel.metadata = {"name": "dummy"}
+        kernel.packed_metadata = None
+        kernel.module = None
+        kernel._module_pid = None
+        kernel.function = None
+        kernel._run = None
+        orig_lock = threading.RLock()
+        orig_launcher = object()
+        kernel._init_lock = orig_lock
+        kernel._launcher = orig_launcher
+
+        result = TritonCompileResult(kernel, triton.Config({}), {}, {})
+        restored = pickle.loads(pickle.dumps(result))
+
+        self.assertIs(kernel._init_lock, orig_lock)
+        self.assertIs(kernel._launcher, orig_launcher)
+        self.assertIsNone(restored.kernel._launcher)
+        self.assertIsNotNone(restored.kernel._init_lock)
+        self.assertIsNot(restored.kernel._init_lock, orig_lock)
+        with restored.kernel._init_lock:
+            pass
+
+    def test_pickle_roundtrip_without_init_lock(self):
+        from torch._inductor.runtime.triton_compat import CompiledKernel
+        from torch._inductor.runtime.triton_heuristics import TritonCompileResult
+
+        kernel = CompiledKernel.__new__(CompiledKernel)
+        kernel.metadata = {"name": "dummy"}
+        kernel.packed_metadata = None
+        kernel.module = None
+        kernel._module_pid = None
+        kernel.function = None
+        kernel._run = None
+
+        result = TritonCompileResult(kernel, triton.Config({}), {}, {})
+        restored = pickle.loads(pickle.dumps(result))
+
+        self.assertNotIn("_init_lock", restored.kernel.__dict__)
+        self.assertNotIn("_launcher", restored.kernel.__dict__)
 
 
 if __name__ == "__main__":
