@@ -1355,6 +1355,8 @@ aten::topk.values
 aten::transpose_
 aten::triangular_solve
 aten::triangular_solve.X
+aten::ulp_diff
+aten::ulp_diff.out
 aten::unique_consecutive
 aten::unique_consecutive.out
 aten::unique_dim

@@ -2430,6 +2430,7 @@ torch_c_binding_in_graph_functions = dict.fromkeys(
         "torch.true_divide",
         "torch.trunc_",
         "torch.trunc",
+        "torch.ulp_diff",
         "torch.unbind_copy",
         "torch.unbind",
         "torch.unflatten",

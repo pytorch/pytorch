@@ -3106,6 +3106,57 @@ class TestBinaryUfuncsDevice(TestCase):
         self.assertEqual(x.grad.tolist(), [1.0, 0.0, -1.0])
         self.assertEqual(y.grad.tolist(), [0.0] * 3)
 
+    @dtypes(torch.float, torch.double, torch.half, torch.bfloat16)
+    def test_ulp_diff(self, device, dtype):
+        finfo = torch.finfo(dtype)
+        # [1, 2) holds 1 / eps representable values, as does [0, tiny).
+        binade = round(1 / finfo.eps)
+        tiny = finfo.smallest_normal
+        subnormal = tiny * finfo.eps
+        int64_max = torch.iinfo(torch.int64).max
+        cases = [
+            (1.0, 1.0, 0),
+            (0.0, -0.0, 0),
+            (1.0, 2.0, binade),
+            (-2.0, -1.0, binade),
+            (-subnormal, subnormal, 2),
+            (0.0, tiny, binade),
+            (finfo.max, inf, 1),
+            (-inf, finfo.min, 1),
+            (nan, 1.0, int64_max),
+            (nan, nan, int64_max),
+        ]
+        a, b, expected = zip(*cases)
+        a = torch.tensor(a, dtype=dtype, device=device)
+        b = torch.tensor(b, dtype=dtype, device=device)
+        expected = torch.tensor(expected, device=device)
+        self.assertEqual(torch.ulp_diff(a, b), expected, exact_dtype=True)
+        self.assertEqual(torch.ulp_diff(b, a), expected, exact_dtype=True)
+
+        out = torch.empty(len(cases), dtype=torch.int64, device=device)
+        torch.ulp_diff(a, b, out=out)
+        self.assertEqual(out, expected)
+
+    def test_ulp_diff_broadcasts(self, device):
+        a = torch.tensor([[1.0], [2.0]], device=device)
+        b = torch.nextafter(a, torch.tensor(inf, device=device)).view(1, 2)
+        expected = torch.tensor([[1, 8388609], [8388607, 1]], device=device)
+        self.assertEqual(torch.ulp_diff(a, b), expected)
+
+    def test_ulp_diff_saturates(self, device):
+        a = torch.tensor(-inf, dtype=torch.double, device=device)
+        b = torch.tensor(inf, dtype=torch.double, device=device)
+        self.assertEqual(torch.ulp_diff(a, b).item(), torch.iinfo(torch.int64).max)
+
+    def test_ulp_diff_errors(self, device):
+        x = torch.ones(3, device=device)
+        with self.assertRaisesRegex(RuntimeError, "same dtype"):
+            torch.ulp_diff(x, x.double())
+        with self.assertRaisesRegex(RuntimeError, "expected a float, double"):
+            torch.ulp_diff(x.long(), x.long())
+        with self.assertRaisesRegex(RuntimeError, "dtype long"):
+            torch.ulp_diff(x, x, out=torch.empty_like(x))
+
     @dtypes(torch.bfloat16, torch.float)
     def test_div(self, device, dtype):
         for op, method, inplace in (

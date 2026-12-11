@@ -1248,6 +1248,19 @@
     CompositeExplicitAutograd: copysign_out
   tags: pointwise
 
+- func: ulp_diff.out(Tensor self, Tensor other, *, Tensor(a!) out) -> Tensor(a!)
+  device_check: NoCheck   # TensorIterator
+  structured: True
+  structured_inherits: TensorIteratorBase
+  dispatch:
+    CPU, CUDA: ulp_diff_out
+  tags: pointwise
+
+- func: ulp_diff(Tensor self, Tensor other) -> Tensor
+  device_check: NoCheck   # TensorIterator
+  structured_delegate: ulp_diff.out
+  tags: pointwise
+
 - func: _lazy_clone(Tensor self) -> Tensor
   # Like clone, but the copy takes place lazily, only if either the
   # input or the output are written.
