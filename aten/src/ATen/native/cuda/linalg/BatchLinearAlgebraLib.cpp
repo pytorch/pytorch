@@ -641,10 +641,10 @@ std::string _format_non_converging_batches(const std::vector<int64_t>& batches) 
 }
 
 #ifdef USE_ROCM
-// rocSOLVER's gesvdj diagonalizes A^H A, which squares the condition number, so singular values
-// much smaller than sqrt(eps) * S_max come back inaccurate. Recompute the matrices where gesvdj
-// found such a singular value: single precision in double precision (still gesvdj, whose error
-// there is far below float eps), double precision with gesvd, which bidiagonalizes A directly.
+// rocSOLVER's gesvdj diagonalizes A^H A, which squares the condition number, so matrices with
+// S_min below a small multiple of sqrt(eps) * S_max come back inaccurate. Recompute them:
+// single precision in double precision (still gesvdj, whose error there is far below float
+// eps), double precision with gesvd, which bidiagonalizes A directly.
 template <typename scalar_t>
 static void apply_svd_rocsolver_ill_conditioned(const Tensor& A, const Tensor& U, const Tensor& S, const Tensor& V,
   const Tensor& infos, bool full_matrices, bool compute_uv) {
@@ -653,8 +653,11 @@ static void apply_svd_rocsolver_ill_conditioned(const Tensor& A, const Tensor& U
   const auto n = A.size(-1);
   const auto k = std::min(m, n);
 
-  // Smallest S_min / S_max at which gesvdj's singular values stay within ~5x of gesvd's error (measured for n <= 128)
-  const value_t tol = (std::is_same_v<value_t, float> ? 2 : 32) * std::sqrt(std::numeric_limits<value_t>::epsilon());
+  // Recompute below c * sqrt(eps) * S_max: c is set by the accuracy of the singular values in double precision and of
+  // U V^H in single precision, which needs a larger c on the gesvdjBatched path (m, n <= 32). c must not depend on
+  // compute_uv, which svdvals sets from requires_grad
+  const value_t c = std::is_same_v<value_t, float> ? (m <= 32 && n <= 32 ? 16 : 4) : 32;
+  const value_t tol = c * std::sqrt(std::numeric_limits<value_t>::epsilon());
   const Tensor S_flat = S.view({-1, k});
   const Tensor idx = S_flat.select(-1, k - 1).lt(S_flat.select(-1, 0).mul(tol)).nonzero().squeeze(-1);
   const int batch_count = cuda_int_cast(idx.numel(), "batch count");
