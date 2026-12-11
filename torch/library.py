@@ -292,6 +292,18 @@ class Library:
             >>> my_lib.define("sum(Tensor self) -> Tensor")
         """
 
+        return self._define(schema, alias_analysis, tags=tags, _stacklevel=2)
+
+    def _define(
+        self,
+        schema: str,
+        alias_analysis: str = "",
+        *,
+        tags: torch.Tag | Sequence[torch.Tag] = (),
+        _stacklevel: int = 1,
+        _warn_unsupported_types: bool = True,
+        _parsed_schema: torch._C.FunctionSchema | None = None,
+    ) -> str:
         # This is added because we also want to disallow PURE_FUNCTION alias analysis which is a valid
         # AliasAnalysis type in C++
         if alias_analysis not in ["", "FROM_SCHEMA", "CONSERVATIVE"]:
@@ -308,10 +320,46 @@ class Library:
         )
 
         schema = _resolve_opaque_type_names_in_schema(schema)
+        parsed_schema = _parsed_schema
+        if parsed_schema is None and (
+            _warn_unsupported_types
+            or torch.Tag.out in tags
+            or torch.Tag.inplace in tags
+        ):
+            try:
+                parsed_schema = torch._C.parse_schema(schema)
+            except RuntimeError:
+                # Defer invalid schema syntax errors to self.m.define so C++
+                # produces the canonical error message.
+                parsed_schema = None
+
         if torch.Tag.out in tags:
-            _validate_out_schema(schema)
+            _validate_out_schema(parsed_schema if parsed_schema is not None else schema)
         if torch.Tag.inplace in tags:
-            _validate_inplace_schema(schema)
+            _validate_inplace_schema(
+                parsed_schema if parsed_schema is not None else schema
+            )
+
+        if (
+            _warn_unsupported_types
+            and parsed_schema is not None
+            and self.kind != "IMPL"
+            and (
+                "::" not in parsed_schema.name
+                or parsed_schema.name.split("::", 1)[0] == self.ns
+            )
+        ):
+            parsed_name = (
+                f"{parsed_schema.name}.{parsed_schema.overload_name}"
+                if parsed_schema.overload_name
+                else parsed_schema.name
+            )
+            warn_qualname = (
+                parsed_name if "::" in parsed_name else f"{self.ns}::{parsed_name}"
+            )
+            torch._library.utils.warn_unsupported_schema_types(
+                parsed_schema, qualname=warn_qualname, stacklevel=_stacklevel + 1
+            )
 
         result = self.m.define(schema, alias_analysis, tuple(tags))
         name = schema.split("(")[0]
@@ -689,6 +737,17 @@ _keep_alive: list[Library] = []
 NAMELESS_SCHEMA = re.compile(r"\(.*\) -> .*")
 
 
+_ORIG_LIBRARY_DEFINE = Library.define
+
+
+def _can_use_internal_define(lib: Any) -> bool:
+    return (
+        isinstance(lib, Library)
+        and type(lib).define is _ORIG_LIBRARY_DEFINE
+        and "define" not in lib.__dict__
+    )
+
+
 @functools.singledispatch
 def define(qualname, schema, *, lib=None, tags=()):
     r"""Defines a new operator.
@@ -747,9 +806,10 @@ def define(qualname, schema, *, lib=None, tags=()):
         )
     namespace, name = torch._library.utils.parse_namespace(qualname)
     caller = None
+    created_lib = False
     if lib is None:
         lib = Library(namespace, "FRAGMENT")
-        _keep_alive.append(lib)
+        created_lib = True
         caller = (torch._library.utils.caller_module(), lib._site)
     if not NAMELESS_SCHEMA.fullmatch(schema):
         raise ValueError(
@@ -757,7 +817,12 @@ def define(qualname, schema, *, lib=None, tags=()):
             f'to look like e.g. "(Tensor x) -> Tensor" but '
             f'got "{schema}"'
         )
-    lib.define(name + schema, alias_analysis="", tags=tags)
+    if _can_use_internal_define(lib):
+        lib._define(name + schema, alias_analysis="", tags=tags, _stacklevel=3)
+    else:
+        lib.define(name + schema, alias_analysis="", tags=tags)
+    if created_lib:
+        _keep_alive.append(lib)
     if caller is not None:
         torch._library.utils.REGISTRATION_CALLERS[qualname, ""] = caller
 
@@ -769,7 +834,10 @@ def _(lib: Library, schema, alias_analysis=""):
     """
 
     def wrap(f):
-        name = lib.define(schema, alias_analysis)
+        if _can_use_internal_define(lib):
+            name = lib._define(schema, alias_analysis, _stacklevel=2)
+        else:
+            name = lib.define(schema, alias_analysis)
         lib.impl(name, f)
         return f
 

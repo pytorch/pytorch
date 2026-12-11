@@ -234,6 +234,8 @@ def custom_op(
 
     """
 
+    stacklevel = 2 if fn is None else 3
+
     def inner(fn: Callable[..., object]) -> CustomOpDef:
         import torch
 
@@ -253,7 +255,14 @@ def custom_op(
             schema_str = _resolve_opaque_type_names_in_schema(schema)
 
         namespace, opname = name.split("::")
-        result = CustomOpDef(namespace, opname, schema_str, fn, normalized_tags)
+        result = CustomOpDef(
+            namespace,
+            opname,
+            schema_str,
+            fn,
+            normalized_tags,
+            _stacklevel=stacklevel,
+        )
         if schema is not None:
             # Check that schema's alias annotations match those of `mutates_args`.
             expected = set()
@@ -298,6 +307,8 @@ class CustomOpDef:
         schema: str,
         fn: Callable,
         tags: tags_t = None,
+        *,
+        _stacklevel: int = 1,
     ) -> None:
         # Fields used to interface with the PyTorch dispatcher
         self._namespace = namespace
@@ -321,8 +332,14 @@ class CustomOpDef:
         self._is_out = False
         self._out_kwarg_names: tuple[str, ...] = ()
 
+        schema_str = self._name + self._schema
+        cpp_schema = _C.parse_schema(schema_str)
+        self._validate_schema(cpp_schema, schema_str)
+        utils.warn_unsupported_schema_types(
+            cpp_schema, qualname=self._qualname, stacklevel=_stacklevel + 1
+        )
         self._lib = get_library_allowing_overwrite(self._namespace, self._name)
-        self._register_to_dispatcher(self._tags)
+        self._register_to_dispatcher(self._tags, cpp_schema=cpp_schema)
         self._disabled_kernel: set = set()
         self._used_triton_kernels: list[Any] = list()
         OPDEFS[self._qualname] = self
@@ -772,11 +789,17 @@ class CustomOpDef:
         self._backward_fn = backward
         self._setup_context_fn = setup_context
 
-    def _register_to_dispatcher(self, tags: Sequence[_C.Tag]) -> None:
+    def _register_to_dispatcher(
+        self,
+        tags: Sequence[_C.Tag],
+        *,
+        cpp_schema: _C.FunctionSchema | None = None,
+    ) -> None:
         schema_str = self._name + self._schema
-        cpp_schema = _C.parse_schema(schema_str)
-        self._validate_schema(cpp_schema, schema_str)
-        self._define_dispatcher_op(schema_str, tags)
+        if cpp_schema is None:
+            cpp_schema = _C.parse_schema(schema_str)
+            self._validate_schema(cpp_schema, schema_str)
+        self._define_dispatcher_op(schema_str, tags, cpp_schema=cpp_schema)
         self._is_inplace = utils.is_inplace(self._opoverload)
         self._is_out = utils.is_out(self._opoverload)
         if self._is_out:
@@ -796,10 +819,18 @@ class CustomOpDef:
                 f"tensors not kwarg-only. Got: {schema_str}"
             )
 
-    def _define_dispatcher_op(self, schema_str: str, tags: Sequence[_C.Tag]) -> None:
-        self._lib.define(
+    def _define_dispatcher_op(
+        self,
+        schema_str: str,
+        tags: Sequence[_C.Tag],
+        *,
+        cpp_schema: _C.FunctionSchema | None = None,
+    ) -> None:
+        self._lib._define(
             schema_str,
             tags=_with_pt2_compliant_tag(tags),
+            _warn_unsupported_types=False,
+            _parsed_schema=cpp_schema,
         )
         self._opoverload = utils.lookup_op(self._qualname)
 
