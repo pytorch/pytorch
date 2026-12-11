@@ -9626,7 +9626,7 @@ class TritonScheduling(SIMDScheduling):
                 if isinstance(c, ir.TritonTemplateCallerBase)
             )
         return epilogue.triton_supported and epilogue.triton_tile_fits(
-            template.output_tile
+            template.output_tile, template.output_two_ctas
         )
 
     def codegen_comment(self, node_schedule, kernel_name=None):
