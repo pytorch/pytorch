@@ -353,6 +353,20 @@ jobs:
             exit 1
           fi
 
+  greenlight-config-check:
+    name: greenlight-config-check
+    if: github.repository_owner == 'pytorch' && github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: GreenLight config and policy check (nonretryable)
+        uses: pytorch/test-infra/.github/actions/greenlight-config-check@main
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}-${{ github.event_name == 'workflow_dispatch' && github.run_id }}
   cancel-in-progress: true
