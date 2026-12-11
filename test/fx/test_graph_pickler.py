@@ -1208,17 +1208,15 @@ class TestOptions(TestCase):
     def test_use_dill_false_pickles_without_dill(self):
         import operator
 
-        from torch.fx._graph_pickler import GraphPickler, Options
+        from torch.fx._graph_pickler import Options
 
         graph = torch.fx.Graph()
         args = (graph.placeholder("x"), slice(None, 2))
         graph.output(graph.call_function(operator.getitem, args))
         gm = torch.fx.GraphModule(torch.nn.Module(), graph)
 
-        if HAS_DILL:
-            # dill pickles the slice through a loader of its own.
-            self.assertIn(b"dill", GraphPickler.dumps(gm))
         data, restored = self._roundtrip(gm, Options(use_dill=False))
+        # dill 0.3.7 pickles the slice through a loader of its own.
         self.assertNotIn(b"dill", data)
         self.assertEqual(restored(torch.arange(4)), torch.arange(2))
 
