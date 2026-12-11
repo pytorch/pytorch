@@ -7253,13 +7253,13 @@ class Scheduler:
         return next(iter(mempools))
 
     def get_buf_stream(self, buf_name: str) -> int:
-        """Return the stream index for a buffer, resolving mutation renames."""
-        real = self.mutation_renames.get(buf_name, buf_name)
+        """Return the stream index for a buffer; a mutation rename inherits its original buffer's stream."""
+        real = self.mutation_real_name.get(buf_name, buf_name)
         return self.buff_to_stream.get(real, self.buff_to_stream.get(buf_name, 0))
 
     def get_buf_mempool(self, buf_name: str) -> tuple[int, int] | None:
-        """Return the CUDA MemPool for a buffer, resolving mutation renames."""
-        real = self.mutation_renames.get(buf_name, buf_name)
+        """Return the CUDA MemPool for a buffer; a mutation rename inherits its original buffer's mempool."""
+        real = self.mutation_real_name.get(buf_name, buf_name)
         return self.buff_to_mempool.get(real, self.buff_to_mempool.get(buf_name, None))
 
     def has_cross_stream_hazard(self, buf_name: str, node: BaseSchedulerNode) -> bool:
