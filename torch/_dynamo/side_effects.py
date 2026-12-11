@@ -31,19 +31,23 @@ import sys
 import textwrap
 import traceback
 import weakref
-from collections.abc import Callable, Generator
+from collections.abc import Generator
 from types import CellType, SimpleNamespace
 from typing import Any, NoReturn, TYPE_CHECKING
 
 import torch
 import torch.nn
 from torch._dynamo.variables.misc import AutogradFunctionContextVariable
-from torch._library.utils import RegistrationHandle
 from torch._logging._internal import trace_log
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._pytree import is_structseq_class
 
 from . import config, graph_break_hints, utils, variables
+from ._side_effect_replay_registry import (
+    _side_effect_replay_registry,
+    register_side_effect_replay_handler,
+    SideEffectReplayContext,
+)
 from .bytecode_transformation import (
     bytecode_from_template,
     create_build_tuple,
@@ -121,92 +125,6 @@ class _RawOrderedDictWrite:
             hints=["Keep the raw write outside the compiled region."],
             cache_eager=True,
         )
-
-
-@dataclasses.dataclass(frozen=True)
-class SideEffectReplayContext:
-    side_effects: "SideEffects"
-    codegen: PyCodegen
-    var: VariableTracker
-    suffixes: list[list[Instruction]]
-    log: Callable[[VariableTracker], None]
-
-
-SideEffectReplayMatcher = Callable[[SideEffectReplayContext], bool]
-SideEffectReplayCodegen = Callable[[SideEffectReplayContext], None]
-SideEffectReplayHandlerDecorator = Callable[
-    [SideEffectReplayCodegen], SideEffectReplayCodegen
-]
-
-
-@dataclasses.dataclass(frozen=True)
-class SideEffectReplayHandler:
-    name: str
-    matcher: SideEffectReplayMatcher
-    codegen: SideEffectReplayCodegen
-    priority: int = 0
-
-
-class _SideEffectReplayRegistry:
-    def __init__(self) -> None:
-        self.handlers: list[SideEffectReplayHandler] = []
-
-    def register_handler(self, handler: SideEffectReplayHandler) -> RegistrationHandle:
-        self.handlers.append(handler)
-
-        def deregister() -> None:
-            self.handlers.remove(handler)
-
-        return RegistrationHandle(deregister)
-
-    def lookup_handler(
-        self, ctx: SideEffectReplayContext
-    ) -> SideEffectReplayHandler | None:
-        matches = [handler for handler in self.handlers if handler.matcher(ctx)]
-        if not matches:
-            return None
-        matches.sort(key=lambda handler: handler.priority, reverse=True)
-        top = matches[0]
-        if len(matches) > 1 and matches[1].priority == top.priority:
-            names = [
-                handler.name for handler in matches if handler.priority == top.priority
-            ]
-            raise RuntimeError(
-                f"Ambiguous side effect replay handler for "
-                f"{type(ctx.var).__name__}: {names}"
-            )
-        return top
-
-
-_side_effect_replay_registry = _SideEffectReplayRegistry()
-
-
-def _register_side_effect_replay_handler(
-    handler: SideEffectReplayHandler,
-) -> RegistrationHandle:
-    return _side_effect_replay_registry.register_handler(handler)
-
-
-def register_side_effect_replay_handler(
-    *,
-    name: str,
-    matcher: SideEffectReplayMatcher,
-    priority: int = 0,
-) -> SideEffectReplayHandlerDecorator:
-    def decorator(
-        codegen: SideEffectReplayCodegen,
-    ) -> SideEffectReplayCodegen:
-        _register_side_effect_replay_handler(
-            SideEffectReplayHandler(
-                name=name,
-                matcher=matcher,
-                codegen=codegen,
-                priority=priority,
-            )
-        )
-        return codegen
-
-    return decorator
 
 
 def _manual_dict_setitem(
