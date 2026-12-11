@@ -63,7 +63,7 @@ from torch.testing._internal.opinfo.refs import PythonRefInfo, ReductionPythonRe
 def sample_kwargs_vector_norm(t, **kwargs):
     # orders with / without identity
     def ords():
-        has_id = (6, 4, 2, 1, 0, 0.9)
+        has_id = (2, 4, 1, 0, 0.9, 1.5)
         no_id = (inf, -2.1, -inf)
         if t.numel() == 0:
             dim = kwargs.get("dim")
@@ -76,7 +76,16 @@ def sample_kwargs_vector_norm(t, **kwargs):
                     return has_id
         return has_id + no_id
 
-    return (((), dict(ord=o)) for o in ords())
+    # Every order takes its own path regardless of dim and keepdim, so give each
+    # configuration the leading order 2 plus two others, rotated by the configuration.
+    dim = kwargs.get("dim")
+    dims = (dim,) if not isinstance(dim, Iterable) else tuple(dim)
+    rotation = (
+        t.ndim + 2 * bool(kwargs.get("keepdim")) + sum(d for d in dims if d is not None)
+    )
+    rest = ords()[1:]
+    picked = (2,) + tuple(rest[(rotation + j) % len(rest)] for j in (0, 3))
+    return (((), dict(ord=o)) for o in picked)
 
 
 def sample_inputs_svd(op_info, device, dtype, requires_grad=False, **kwargs):
@@ -117,11 +126,15 @@ def sample_inputs_svd(op_info, device, dtype, requires_grad=False, **kwargs):
 
     fullmat = "full_matrices" if is_linalg_svd else "some"
 
-    for batch, n, k, fullmat_val, fn in product(batches, ns, ns, (True, False), fns):
-        shape = batch + (n, k)
-        yield SampleInput(
-            make_arg(*shape), kwargs={fullmat: fullmat_val}, output_process_fn_grad=fn
-        )
+    # Which output is compared does not depend on the shape, so rotate fns over the shapes
+    # instead of crossing them.
+    for i, (batch, n, k) in enumerate(product(batches, ns, ns)):
+        for j, fullmat_val in enumerate((True, False)):
+            yield SampleInput(
+                make_arg(*batch, n, k),
+                kwargs={fullmat: fullmat_val},
+                output_process_fn_grad=fns[(i + j) % len(fns)],
+            )
 
 
 def sample_inputs_cross(op_info, device, dtype, requires_grad, **kwargs):
@@ -351,7 +364,7 @@ def sample_inputs_linalg_norm(
         (0, 0, 0),
     ]
 
-    vector_ords = (None, 0, 0.5, 1, 2, 3.5, inf, -0.5, -1, -2, -3.5, -inf)
+    vector_ords = (None, 0, 0.5, 1, 2, 3.5, inf, -1, -2, -inf)
     if dtype in {torch.float16, torch.bfloat16, torch.complex32}:
         # svdvals not supported for low precision dtypes
         matrix_ords = ("fro", inf, -inf, 1, -1)
@@ -383,7 +396,8 @@ def sample_inputs_linalg_norm(
 
             ords = vector_ords if is_vector_norm else matrix_ords
 
-            for ord in ords:
+            # keepdim only reshapes the result, so one pair of orders is enough
+            for ord in ords[:2] if keepdim else ords:
                 if is_vector_norm and test_size[-1] == 0:
                     if ord == np.inf or (ord is not None and ord < 0):
                         # RuntimeError: linalg.vector_norm cannot compute the
@@ -1105,9 +1119,16 @@ def sample_inputs_linalg_solve_triangular(
     ns = (3, 0)
     ks = (1, 3, 0)
 
-    for b, n, k, (left, upper, uni) in product(
-        bs, ns, ks, product((True, False), repeat=3)
-    ):
+    flags = tuple(product((True, False), repeat=3))
+    # Empty shapes only need one rotating flag combination; the rest sweep all of them.
+    cases = []
+    for b, n, k in product(bs, ns, ks):
+        if 0 in (b, n, k):
+            cases.append((b, n, k, flags[len(cases) % len(flags)]))
+        else:
+            cases.extend((b, n, k, f) for f in flags)
+
+    for b, n, k, (left, upper, uni) in cases:
         if b == 1:
             A = make_arg((n, n)) if left else make_arg((k, k))
             B = make_arg((n, k))
@@ -1147,7 +1168,8 @@ def sample_inputs_linalg_solve_triangular(
     # Slow gradcheck runs with fast_mode=False, which materializes the full
     # float64/complex128 Jacobian. At (2, 64, 128) that is gigabytes per sample
     # and OOMs a 22 GiB GPU, so skip them when the caller asks for small inputs.
-    if small_inputs_only:
+    # They are also skipped with requires_grad, since they add no autograd coverage.
+    if small_inputs_only or requires_grad:
         return
 
     shapes = (

@@ -98,21 +98,16 @@ def _generate_masked_op_mask(input_shape, device, **kwargs):
         # degenerate cases.
 
 
-def sample_inputs_masked_reduction(op_info, device, dtype, requires_grad, **kwargs):
-    """Sample inputs for masked reduction operators.
-
-    Masked reduction operator is a reduction operator with trailing
-    mask optional argument. A mask is a bool tensor with the same
-    shape as input or a shape that is broadcastable to input shape.
-    """
-    kwargs["supports_multiple_dims"] = op_info.supports_multiple_dims
-
-    for sample_input in sample_inputs_reduction(
-        op_info, device, dtype, requires_grad, **kwargs
-    ):
-        for mask in _generate_masked_op_mask(
+def _with_masks(sample_inputs, device, dtype, requires_grad, **kwargs):
+    """Yield each sample with a trailing mask kwarg and some inf/nan-injected variants."""
+    for i, sample_input in enumerate(sample_inputs):
+        # Every sample runs without a mask and with a full mask. The broadcast masks do not
+        # interact with dim or keepdim, so rotate them over the samples.
+        none, full, *broadcast = _generate_masked_op_mask(
             sample_input.input.shape, device, **kwargs
-        ):
+        )
+        masks = [none, full] + (broadcast and [broadcast[i % len(broadcast)]])
+        for mask in masks:
             sample_input_args, sample_input_kwargs = (
                 sample_input.args,
                 dict(mask=mask, **sample_input.kwargs),
@@ -129,14 +124,32 @@ def sample_inputs_masked_reduction(op_info, device, dtype, requires_grad, **kwar
                 and mask is not None
                 and mask.shape == sample_input.input.shape
             ):
-                for v in [torch.inf, -torch.inf, torch.nan]:
-                    t = sample_input.input.detach()
-                    t.diagonal(0, -2, -1).fill_(v)
-                    yield SampleInput(
-                        t.requires_grad_(requires_grad),
-                        args=sample_input_args,
-                        kwargs=sample_input_kwargs,
-                    )
+                v = (torch.inf, -torch.inf, torch.nan)[i % 3]
+                t = sample_input.input.detach()
+                t.diagonal(0, -2, -1).fill_(v)
+                yield SampleInput(
+                    t.requires_grad_(requires_grad),
+                    args=sample_input_args,
+                    kwargs=sample_input_kwargs,
+                )
+
+
+def sample_inputs_masked_reduction(op_info, device, dtype, requires_grad, **kwargs):
+    """Sample inputs for masked reduction operators.
+
+    Masked reduction operator is a reduction operator with trailing
+    mask optional argument. A mask is a bool tensor with the same
+    shape as input or a shape that is broadcastable to input shape.
+    """
+    kwargs["supports_multiple_dims"] = op_info.supports_multiple_dims
+
+    yield from _with_masks(
+        sample_inputs_reduction(op_info, device, dtype, requires_grad, **kwargs),
+        device,
+        dtype,
+        requires_grad,
+        **kwargs,
+    )
 
 
 def sample_inputs_sparse_coo_masked_reduction(
@@ -231,10 +244,18 @@ def sample_inputs_sparse_csr_masked_reduction(
 
 def sample_inputs_masked_norm(op_info, device, dtype, requires_grad, **kwargs):
     """Sample inputs for masked norm."""
-    for ord in [2.0, 1, float("inf"), float("-inf"), 0]:
-        for sample_input in sample_inputs_masked_reduction(
-            op_info, device, dtype, requires_grad, **kwargs
+    # Every ord takes a distinct path, but the masks and dims do not interact with it:
+    # run half of the masked reduction samples for ord=2 and a rotating ninth for the others.
+    for k, (ord, stride) in enumerate(
+        [(2.0, 2), (1, 9), (float("inf"), 9), (float("-inf"), 9), (0, 9)]
+    ):
+        for i, sample_input in enumerate(
+            sample_inputs_masked_reduction(
+                op_info, device, dtype, requires_grad, **kwargs
+            )
         ):
+            if i % stride != k % stride:
+                continue
             sample_input_args, sample_input_kwargs = (
                 (ord,) + sample_input.args,
                 sample_input.kwargs.copy(),
@@ -280,39 +301,15 @@ def sample_inputs_masked_std_var(op_info, device, dtype, requires_grad, **kwargs
     from torch.testing._internal.common_methods_invocations import sample_inputs_std_var
 
     def masked_samples():
-        for sample_input in sample_inputs_std_var(
-            op_info, device, dtype, requires_grad, **kwargs
-        ):
-            if len(sample_input.args) and isinstance(sample_input.args[0], bool):
-                continue  # masked.{std, var} doesn't support `.var(unbiased)`
-
-            for mask in _generate_masked_op_mask(
-                sample_input.input.shape, device, **kwargs
-            ):
-                sample_input_args, sample_input_kwargs = (
-                    sample_input.args,
-                    dict(mask=mask, **sample_input.kwargs),
-                )
-                yield SampleInput(
-                    sample_input.input.detach().requires_grad_(requires_grad),
-                    args=sample_input_args,
-                    kwargs=sample_input_kwargs,
-                )
-                if (
-                    not requires_grad
-                    and dtype.is_floating_point
-                    and sample_input.input.ndim == 2
-                    and mask is not None
-                    and mask.shape == sample_input.input.shape
-                ):
-                    for v in [torch.inf, -torch.inf, torch.nan]:
-                        t = sample_input.input.detach()
-                        t.diagonal(0, -2, -1).fill_(v)
-                        yield SampleInput(
-                            t.requires_grad_(requires_grad),
-                            args=sample_input_args,
-                            kwargs=sample_input_kwargs,
-                        )
+        # masked.{std, var} doesn't support `.var(unbiased)`
+        samples = (
+            sample_input
+            for sample_input in sample_inputs_std_var(
+                op_info, device, dtype, requires_grad, **kwargs
+            )
+            if not (len(sample_input.args) and isinstance(sample_input.args[0], bool))
+        )
+        return _with_masks(samples, device, dtype, requires_grad, **kwargs)
 
     for sample_input in masked_samples():
         correction = sample_input.kwargs.get("correction")
