@@ -1439,7 +1439,7 @@ class FlexGemmEpilogueEmitter:
                         )
                         continue
                     if self.used_packed_bf16_select and node in suffix_casts:
-                        # Packed select already returns BF16; skip redundant trailing casts.
+                        # D store performs the only BF16 rounding; trailing BF16/FP32 casts are no-ops.
                         self.env[node] = flex_gemm_epilogue_arg(node.args[0], self.env)
                         continue
                 self.env[node] = lower_gemm_epilogue_fx_node(
