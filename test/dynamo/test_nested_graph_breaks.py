@@ -75,7 +75,10 @@ class GraphBreakingInt(int):
 class NestedGraphBreakTests(torch._dynamo.test_case.TestCase):
     hw_classification = HardwareClassification.GENERIC
 
-    def test_eager_nested_resume_retries_when_input_becomes_traceable(self):
+    @parametrize("extra_constants", [0, 256])
+    def test_eager_nested_resume_retries_when_input_becomes_traceable(
+        self, extra_constants
+    ):
         sparse = True
 
         @torch.compiler.disable
@@ -88,6 +91,12 @@ class NestedGraphBreakTests(torch._dynamo.test_case.TestCase):
         def fn(x):
             with contextlib.nullcontext():
                 return child(x)
+
+        # With 256 extra constants, new resume constants require EXTENDED_ARG.
+        code = fn.__code__
+        fn.__code__ = code.replace(
+            co_consts=code.co_consts + tuple(range(1000, 1000 + extra_constants))
+        )
 
         recorder = torch._dynamo.testing.EagerAndRecordGraphs()
         compiled = torch.compile(fn, backend=recorder)
