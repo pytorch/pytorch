@@ -10,7 +10,9 @@ Modes (``TORCHINDUCTOR_TEMPLATE_FUSION_HEURISTIC``; rules measured offline on Bl
 templates):
   - ``tax`` (alias ``1``): x1.30 for each of DATA_PARTITION_FACTOR > 1, num_warps == 4, BLOCK_M == 256,
     EPILOGUE_SUBTILE >= 8 and a pointer (non-TMA) output store when the choice exposes it; x0.95 for each of
-    BLOCK_M == 64, num_stages == 1.
+    BLOCK_M == 64, num_stages == 1. No Inductor template exposes its store mode in the choice description yet
+    (the TMA templates take it from ``config.triton.enable_template_tma_store``, the same for every choice),
+    so the pointer-store tax doesn't fire today.
   - ``reg``: as ``tax``, but the DATA_PARTITION_FACTOR / num_warps / BLOCK_M taxes are replaced by one
     accumulator-register term, exp(0.3 * BLOCK_M * BLOCK_N / (num_warps * 32) / 255).
   - ``combined``: no knob taxes; register x memory x occupancy terms,
@@ -154,6 +156,7 @@ def fusion_penalty(knobs: dict[str, Any], mode: str = "tax") -> float:
             penalty *= FUSION_TAX
     if _as_int(knobs.get("EPILOGUE_SUBTILE"), 1) >= 8:
         penalty *= FUSION_TAX
+    # no Inductor template has a per-choice store knob yet, so this never fires today (see the module docstring)
     for store_knob in ("USE_TMA_STORE", "TMA_STORE", "OUT_TMA"):
         if store_knob in knobs and not knobs[store_knob]:
             penalty *= FUSION_TAX

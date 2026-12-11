@@ -17,6 +17,7 @@ from torch._inductor.template_fusion_heuristic import (
     spill_trigger,
 )
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
@@ -74,6 +75,8 @@ def desc(**kw):
 
 
 class TestTemplateFusionHeuristic(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_modes(self):
         for off in ("0", "", "off", False, None):
             self.assertIsNone(heuristic_mode(off))

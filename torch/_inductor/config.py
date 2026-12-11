@@ -1243,7 +1243,7 @@ max_template_fusion_benchmarked_choices: int = 1
 # Opt-in: pick which template choices to benchmark with the epilogue fused by raw time x a knob-based
 # fusion penalty (see template_fusion_heuristic.py) instead of raw time alone. The raw-fastest choice is
 # always benchmarked, plus the next best up to template_fusion_heuristic_topk choices in total.
-# "0" = off; "tax" (or "1"), "reg", "spill", "reg_spill" pick the penalty (see template_fusion_heuristic.py).
+# "0" = off; "tax" (or "1"), "reg", "combined", "spill", "reg_spill", "combined_spill" pick the penalty.
 template_fusion_heuristic: str = os.environ.get(
     "TORCHINDUCTOR_TEMPLATE_FUSION_HEURISTIC", "0"
 )
