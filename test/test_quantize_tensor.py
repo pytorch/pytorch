@@ -715,18 +715,41 @@ class TestNVFP4ReferenceNumerics(TestCase):
         (SwizzleType.NO_SWIZZLE, SwizzleType.SWIZZLE_32_4_4),
         name_fn=lambda value: value.name,
     )
-    @parametrize("dim", ((0, 1), (1, 0)))
+    @parametrize(
+        "shape,dim",
+        [
+            (shape, dim)
+            for shape in ((160, 192), (144, 80), (16, 16))
+            for dim in ((0, 1), (1, 0))
+        ]
+        + [
+            ((2, 144, 3, 80), (1, 3)),
+            ((2, 144, 3, 80), (3, 1)),
+            ((1, 16), (0, 1)),
+            ((16, 1), (1, 0)),
+        ],
+    )
     @skipIfNoCuteDSL
-    def test_nvfp4_single_layout(self, swizzle_type, dim, device):
+    def test_nvfp4_single_layout(self, swizzle_type, dim, shape, device):
         if not PLATFORM_SUPPORTS_MXFP8_CAST:
             self.skipTest("NVFP4 cast is not implemented on this platform")
-        input = torch.randn(160, 192, dtype=torch.bfloat16, device=device)
-        scale = input.float().abs().amax().reshape(1) / (6 * 448)
+        input = torch.randn(shape, dtype=torch.bfloat16, device=device)
+        scale = input.float().abs().amax(dim=dim, keepdim=True) / (6 * 448)
+        kwargs = {**_NVFP4_NO_SWIZZLE_KWARGS, "dim": dim, "swizzle_type": swizzle_type}
         actual = F.quantize_tensor(
             input,
-            **{**_NVFP4_NO_SWIZZLE_KWARGS, "dim": dim, "swizzle_type": swizzle_type},
+            **kwargs,
             precalculated_scale=[scale],
         )
+        meta = F.quantize_tensor(
+            input.to("meta"),
+            **kwargs,
+            precalculated_scale=[scale.to("meta")],
+        )
+        for value, inferred in zip(actual, meta):
+            self.assertEqual(value.shape, inferred.shape)
+            self.assertEqual(value.stride(), inferred.stride())
+            self.assertEqual(value.dtype, inferred.dtype)
         for value, expected in zip(
             actual, _quantize_nvfp4_reference_nd(input, dim, scale, swizzle_type)
         ):
@@ -739,16 +762,11 @@ class TestNVFP4ReferenceNumerics(TestCase):
             self.skipTest("NVFP4 cast is not implemented on this platform")
         cases = make_nvfp4_semantic_cases(dtype, device=device)
         if quantize_fn is F.quantize_tensor:
-            # Repeat each 16-value block to satisfy TMA's 32-column requirement.
             qdata, scales = quantize_fn(
-                cases.inputs.repeat(1, 1, 2),
+                cases.inputs,
                 **_NVFP4_NO_SWIZZLE_KWARGS,
                 precalculated_scale=[cases.precalculated_scale],
             )
-            qdata, repeated_qdata = qdata.chunk(2, dim=-1)
-            scales, repeated_scales = scales.chunk(2, dim=-1)
-            _assert_bitwise_eq(qdata, repeated_qdata)
-            _assert_bitwise_eq(scales, repeated_scales)
         else:
             scales, qdata = quantize_fn(cases.inputs, cases.precalculated_scale)
 
@@ -2092,11 +2110,8 @@ class TestQuantizeTensorMeta(TestCase):
             )
         ]
         + [("shared", case) for case in ("empty", "extra_level")]
-        + [
-            (orientation, case)
-            for orientation in ("single", "first")
-            for case in ("square", "matrix_size", "reverse_matrix_size")
-        ],
+        + [("single", "square"), ("first", "square")]
+        + [("first", case) for case in ("matrix_size", "reverse_matrix_size")],
     )
     def test_nvfp4_scale_validation(self, orientation, case):
         input = torch.empty(2, 64, 96, device="meta", dtype=torch.bfloat16)

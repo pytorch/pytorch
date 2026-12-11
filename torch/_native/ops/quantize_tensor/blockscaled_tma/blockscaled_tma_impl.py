@@ -254,6 +254,9 @@ def _blockscaled_tma_impl_on_current_device(
     if input.data_ptr() % _INPUT_ALIGNMENT_BYTES:
         input = input.clone()
 
+    pack_factor = spec.pack_factor
+    packed_width = (spec.K if spec.do_dim_k else spec.M) // pack_factor
+    use_tma_store = packed_width % 16 == 0
     fn = _compile_blockscaled_tma(
         input.dtype,
         launch.plan.tile_m_size,
@@ -267,10 +270,10 @@ def _blockscaled_tma_impl_on_current_device(
         spec.quant_block_size,
         spec.qdata_dtype,
         plane_scale_rank,
+        use_tma_store,
     )
     output_k, output_m = launch.output_k, launch.output_m
     tma_input = input
-    pack_factor = spec.pack_factor
     if spec.is_batched:
         B0, _, B1, _ = input.shape
         tma_input = input.permute(1, 3, 2, 0)
