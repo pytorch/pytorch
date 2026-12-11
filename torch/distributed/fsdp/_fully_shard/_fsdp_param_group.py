@@ -1115,29 +1115,38 @@ class FSDPParamGroup:
         # wait on the freeing stream: the reduce-scatter stream for views of the
         # reduce-scatter output, the post-reduce stream for cast or copied grads.
         storages: list[torch.UntypedStorage] = []
+        last_storage = None
         for fsdp_param in fsdp_params:
             grad = fsdp_param.sharded_param.grad
             if grad is None:
                 continue
             local_grad = grad._local_tensor if isinstance(grad, DTensor) else grad
+            if local_grad.is_cpu:
+                continue
             storage = local_grad.untyped_storage()
-            if local_grad.is_cpu or storage in self._guarded_storages:
+            # Usually all of them are views of one reduce output
+            if storage is last_storage:
+                continue
+            last_storage = storage
+            if storage in self._guarded_storages:
                 continue
             self._guarded_storages.add(storage)
             storages.append(storage)
         if not storages:
             return
-        allocation_streams = tuple(
-            dict.fromkeys((self.comm_ctx.reduce_scatter_stream, post_reduce_stream))
-        )
-        device_handle, device = self.device_handle, self.device
+        rs_stream = self.comm_ctx.reduce_scatter_stream
+        allocation_streams = (rs_stream, post_reduce_stream)
+        if post_reduce_stream is rs_stream:
+            allocation_streams = (rs_stream,)
+        device = self.device
 
         # The finalizers keep this alive until the storages die, so it must not
         # capture self or a storage
         def wait_for_freeing_stream() -> None:
-            freeing_stream = device_handle.current_stream(device)
+            event = torch.Event(device=device)
+            event.record(torch.accelerator.current_stream(device.index))
             for stream in allocation_streams:
-                stream.wait_stream(freeing_stream)
+                event.wait(stream)
 
         for storage in storages:
             weakref.finalize(storage, wait_for_freeing_stream).atexit = False
