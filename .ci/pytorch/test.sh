@@ -2634,6 +2634,27 @@ test_vec_all_types() {
     echo "Failed vec_test_all_types binaries:$failed"
     return 1
   fi
+  if [[ "$cpu_capability" == SVE128 || "$cpu_capability" == SVE256 ]]; then
+    LD_LIBRARY_PATH="${TORCH_LIB_DIR}:${LD_LIBRARY_PATH:-}" \
+      "${BUILD_BIN_DIR}/test_vec_float_${cpu_capability}" \
+      --gtest_output="xml:test/test-reports/cpp/test_vec_float_${cpu_capability}.xml"
+  fi
+  if [[ "$(uname -m)" == aarch64 ]]; then
+    "${BUILD_BIN_DIR}/test_aoti_abi_check" \
+      --gtest_filter='TestVec128.*:TestVec128FloatNeon.*:TestVec128ReducedPrecisionNeon/*.*:TestVec128NeonConversions.*' \
+      --gtest_output="xml:test/test-reports/cpp/test_vec128_neon.xml"
+  fi
+  if [[ "$cpu_capability" == SVE128 ]]; then
+    local test_name
+    for test_name in test_vec128_SVE128 test_vec128_float_neon_SVE128 test_vec128_reduced_precision_neon_SVE128; do
+      "${BUILD_BIN_DIR}/${test_name}" \
+        --gtest_output="xml:test/test-reports/cpp/${test_name}.xml"
+    done
+  fi
+  if [[ "$cpu_capability" == ZVECTOR ]]; then
+    "${BUILD_BIN_DIR}/test_vec128_ZVECTOR" \
+      --gtest_output="xml:test/test-reports/cpp/test_vec128_ZVECTOR.xml"
+  fi
   assert_git_not_dirty
 }
 
