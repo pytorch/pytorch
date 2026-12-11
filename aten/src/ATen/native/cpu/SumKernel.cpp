@@ -601,6 +601,7 @@ struct IdentityMap {};
 template <typename Map, typename scalar_t, typename out_t = scalar_t>
 void cascade_sum(TensorIterator &iter, bool sqrt_result = false) {
   constexpr bool is_identity = std::is_same_v<Map, IdentityMap>;
+  static_assert(!is_identity || std::is_same_v<scalar_t, out_t> || std::is_same_v<out_t, float>);
   auto loop =
     [&](char** data, const int64_t* strides, int64_t size0, int64_t size1) {
       // NOLINTNEXTLINE(modernize-avoid-c-arrays,cppcoreguidelines-avoid-c-arrays)
@@ -720,6 +721,7 @@ void cascade_sum(TensorIterator &iter, bool sqrt_result = false) {
 void sum_kernel_impl(TensorIterator &iter) {
   if (iter.input_dtype() != iter.dtype()) {
     // Reduced floating point input with a float result, see sum_out.
+    TORCH_INTERNAL_ASSERT(iter.dtype() == kFloat, "sum_cpu: expected a float result for ", iter.input_dtype(), " input, got ", iter.dtype());
     AT_DISPATCH_REDUCED_FLOATING_TYPES(iter.input_dtype(), "sum_cpu", [&] {
       cascade_sum<IdentityMap, scalar_t, float>(iter);
     });

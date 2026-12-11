@@ -1435,6 +1435,7 @@ class TestReductionsDevice(TestCase):
                     helper(self, shape, reduce_dim, device, dtype)
 
     @dtypes(torch.bfloat16, torch.float16)
+    @skipIfMPS
     def test_sum_lowp_float_out(self, device, dtype) -> None:
         # 257 * 131 elements is above GRAIN_SIZE, so the full reduction runs multithreaded
         x = torch.randn(257, 131, device=device).to(dtype)

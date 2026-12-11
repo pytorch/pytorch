@@ -1325,7 +1325,7 @@ TORCH_IMPL_FUNC(sum_out)
     // See https://github.com/pytorch/pytorch/issues/83149
     if (should_use_acc_buffer(iter)) {
       auto tmp_output = at::empty(result.sizes(), result.options().dtype(kFloat));
-      at::sum_outf(self.to(ScalarType::Float), opt_dim, keepdim, /*dtype=*/std::nullopt, tmp_output);
+      at::sum_outf(self, opt_dim, keepdim, /*dtype=*/kFloat, tmp_output);
       result.copy_(tmp_output);
     } else{
       sum_stub(iter.device_type(), iter);
@@ -1473,7 +1473,7 @@ TORCH_IMPL_FUNC(mean_out)
     }
     // For accuracy reasons, BF16/FP16 mean should be computed via the
     // following approach:
-    //  cast_fp32 -> sum -> div -> cast_bf16_or_fp16
+    //  accumulate in fp32 -> div -> cast_bf16_or_fp16
     //
     // Such an approach is necessary because if we were to choose the same
     // approach for BF16/FP16 as FP32 here, then it would have resulted in
