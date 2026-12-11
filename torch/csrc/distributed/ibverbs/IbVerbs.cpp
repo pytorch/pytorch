@@ -288,7 +288,7 @@ std::vector<DeviceInfo> getDeviceList() {
 Context::Context(std::string name, abi::ibv_context* ctx)
     : name_(std::move(name)), ctx_(ctx) {}
 
-std::shared_ptr<Context> Context::open(const std::string& name) {
+c10::intrusive_ptr<Context> Context::open(const std::string& name) {
   const auto& lib = verbs();
   int num = 0;
   errno = 0;
@@ -321,7 +321,8 @@ std::shared_ptr<Context> Context::open(const std::string& name) {
   if (ctx == nullptr) {
     fail(name, "ibv_open_device", err);
   }
-  return std::shared_ptr<Context>(new Context(name, ctx));
+  return c10::intrusive_ptr<Context>::unsafe_steal_from_new(
+      new Context(name, ctx));
 }
 
 Context::~Context() {
@@ -454,7 +455,7 @@ DeviceAttr Context::queryDevice() {
       a.phys_port_cnt};
 }
 
-std::shared_ptr<ProtectionDomain> Context::allocPd() {
+c10::intrusive_ptr<ProtectionDomain> Context::allocPd() {
   const auto& lib = verbs();
   abi::ibv_context* ctx = acquireChild();
   errno = 0;
@@ -465,7 +466,8 @@ std::shared_ptr<ProtectionDomain> Context::allocPd() {
     fail(name_, "ibv_alloc_pd", err);
   }
   try {
-    return std::make_shared<ProtectionDomain>(shared_from_this(), pd);
+    return c10::make_intrusive<ProtectionDomain>(
+        c10::intrusive_ptr<Context>::unsafe_reclaim_from_nonowning(this), pd);
   } catch (...) {
     lib.dealloc_pd(pd);
     removeChild();
@@ -473,7 +475,7 @@ std::shared_ptr<ProtectionDomain> Context::allocPd() {
   }
 }
 
-std::shared_ptr<CompletionQueue> Context::createCq(int cqe) {
+c10::intrusive_ptr<CompletionQueue> Context::createCq(int cqe) {
   TORCH_CHECK_VALUE(cqe > 0, "cqe must be positive, but it is ", cqe);
   const auto& lib = verbs();
   abi::ibv_context* ctx = acquireChild();
@@ -485,7 +487,8 @@ std::shared_ptr<CompletionQueue> Context::createCq(int cqe) {
     fail(name_, "ibv_create_cq (cqe " + std::to_string(cqe) + ")", err);
   }
   try {
-    return std::make_shared<CompletionQueue>(shared_from_this(), cq);
+    return c10::make_intrusive<CompletionQueue>(
+        c10::intrusive_ptr<Context>::unsafe_reclaim_from_nonowning(this), cq);
   } catch (...) {
     lib.destroy_cq(cq);
     removeChild();
@@ -494,7 +497,7 @@ std::shared_ptr<CompletionQueue> Context::createCq(int cqe) {
 }
 
 ProtectionDomain::ProtectionDomain(
-    std::shared_ptr<Context> context,
+    c10::intrusive_ptr<Context> context,
     abi::ibv_pd* pd)
     : context_(std::move(context)), pd_(pd) {}
 
@@ -555,7 +558,7 @@ void ProtectionDomain::removeChild() {
   children_--;
 }
 
-std::shared_ptr<MemoryRegion> ProtectionDomain::regMr(
+c10::intrusive_ptr<MemoryRegion> ProtectionDomain::regMr(
     uint64_t addr,
     size_t length,
     unsigned int access) {
@@ -573,7 +576,11 @@ std::shared_ptr<MemoryRegion> ProtectionDomain::regMr(
     fail(context_->name(), "ibv_reg_mr", err);
   }
   try {
-    return std::make_shared<MemoryRegion>(shared_from_this(), mr, addr);
+    return c10::make_intrusive<MemoryRegion>(
+        c10::intrusive_ptr<ProtectionDomain>::unsafe_reclaim_from_nonowning(
+            this),
+        mr,
+        addr);
   } catch (...) {
     lib.dereg_mr(mr);
     removeChild();
@@ -581,7 +588,7 @@ std::shared_ptr<MemoryRegion> ProtectionDomain::regMr(
   }
 }
 
-std::shared_ptr<MemoryRegion> ProtectionDomain::regDmabufMr(
+c10::intrusive_ptr<MemoryRegion> ProtectionDomain::regDmabufMr(
     uint64_t offset,
     size_t length,
     uint64_t iova,
@@ -608,7 +615,11 @@ std::shared_ptr<MemoryRegion> ProtectionDomain::regDmabufMr(
     fail(context_->name(), "ibv_reg_dmabuf_mr", err);
   }
   try {
-    return std::make_shared<MemoryRegion>(shared_from_this(), mr, iova);
+    return c10::make_intrusive<MemoryRegion>(
+        c10::intrusive_ptr<ProtectionDomain>::unsafe_reclaim_from_nonowning(
+            this),
+        mr,
+        iova);
   } catch (...) {
     lib.dereg_mr(mr);
     removeChild();
@@ -616,9 +627,9 @@ std::shared_ptr<MemoryRegion> ProtectionDomain::regDmabufMr(
   }
 }
 
-std::shared_ptr<QueuePair> ProtectionDomain::createQp(
-    const std::shared_ptr<CompletionQueue>& sendCq,
-    const std::shared_ptr<CompletionQueue>& recvCq,
+c10::intrusive_ptr<QueuePair> ProtectionDomain::createQp(
+    const c10::intrusive_ptr<CompletionQueue>& sendCq,
+    const c10::intrusive_ptr<CompletionQueue>& recvCq,
     uint32_t maxSendWr,
     uint32_t maxRecvWr,
     uint32_t maxSendSge,
@@ -675,7 +686,12 @@ std::shared_ptr<QueuePair> ProtectionDomain::createQp(
     fail(context_->name(), "ibv_create_qp", err);
   }
   try {
-    return std::make_shared<QueuePair>(shared_from_this(), sendCq, recvCq, qp);
+    return c10::make_intrusive<QueuePair>(
+        c10::intrusive_ptr<ProtectionDomain>::unsafe_reclaim_from_nonowning(
+            this),
+        sendCq,
+        recvCq,
+        qp);
   } catch (...) {
     lib.destroy_qp(qp);
     releaseChildren();
@@ -684,7 +700,7 @@ std::shared_ptr<QueuePair> ProtectionDomain::createQp(
 }
 
 MemoryRegion::MemoryRegion(
-    std::shared_ptr<ProtectionDomain> pd,
+    c10::intrusive_ptr<ProtectionDomain> pd,
     abi::ibv_mr* mr,
     uint64_t iova)
     : pd_(std::move(pd)), iova_(iova), mr_(mr) {}
@@ -747,7 +763,7 @@ uint32_t MemoryRegion::rkey() {
 }
 
 CompletionQueue::CompletionQueue(
-    std::shared_ptr<Context> context,
+    c10::intrusive_ptr<Context> context,
     abi::ibv_cq* cq)
     : context_(std::move(context)), cq_(cq) {}
 
@@ -848,9 +864,9 @@ std::vector<WorkCompletion> CompletionQueue::poll(int maxEntries) {
 }
 
 QueuePair::QueuePair(
-    std::shared_ptr<ProtectionDomain> pd,
-    std::shared_ptr<CompletionQueue> sendCq,
-    std::shared_ptr<CompletionQueue> recvCq,
+    c10::intrusive_ptr<ProtectionDomain> pd,
+    c10::intrusive_ptr<CompletionQueue> sendCq,
+    c10::intrusive_ptr<CompletionQueue> recvCq,
     abi::ibv_qp* qp)
     : pd_(std::move(pd)),
       sendCq_(std::move(sendCq)),
