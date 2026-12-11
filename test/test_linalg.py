@@ -9427,6 +9427,25 @@ class TestLinalgSVD(TestCase):
         self.assertEqual(Vh @ Vh.mH, torch.eye(Vh.shape[-2], dtype=ref_dtype).expand_as(Vh @ Vh.mH), atol=vec_atol, rtol=0)
         self.assertEqual((U[..., :k] * S.unsqueeze(-2)) @ Vh[..., :k, :], A.to(ref_dtype), atol=vec_atol, rtol=0)
 
+    @onlyCUDA
+    @skipCUDAIfNotRocm
+    @skipCUDAIfNoCusolver
+    @dtypes(torch.float32, torch.complex64)
+    @parametrize("n,kappa", [(3, 340), (64, 1200)])
+    def test_svd_moderately_ill_conditioned(self, device, dtype, n, kappa):
+        # rocSOLVER gesvdj squares kappa: at kappa ~3e2-1e3 with close smallest singular values, single-precision
+        # U @ Vh is only this accurate when the matrix is recomputed in double precision. Revisit the tolerances
+        # if the recompute is dropped once gesvdj stops forming A^H A (ROCm/rocm-libraries#12868)
+        ref_dtype = torch.complex128 if dtype.is_complex else torch.float64
+        sigma = torch.logspace(0, math.log10(1.2 / kappa), n - 1, dtype=torch.float64)
+        sigma = torch.cat([sigma, sigma.new_tensor([1 / kappa])])
+        q, v = (torch.linalg.qr(torch.randn(8, n, n, dtype=ref_dtype)).Q for _ in range(2))
+        A = ((q * sigma) @ v.mH).to(dtype)
+        U0, S0, Vh0 = torch.linalg.svd(A.to(ref_dtype))
+        U, S, Vh = (t.cpu().to(ref_dtype) for t in torch.linalg.svd(A.to(device)))
+        self.assertEqual(S.real, S0, atol=0, rtol=1e-4)
+        self.assertEqual(U @ Vh, U0 @ Vh0, atol=1e-4, rtol=0)
+
 
 @unittest.skipIf(not torch.cuda.is_available(), 'CUDA required')
 class TestLinalgCudaOnly(_TestLinalgMixin, TestCase):
