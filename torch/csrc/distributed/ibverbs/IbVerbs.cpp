@@ -1,0 +1,360 @@
+#include <torch/csrc/distributed/ibverbs/IbVerbs.h>
+
+#ifdef __linux__
+#include <dlfcn.h>
+#endif
+
+#include <cerrno>
+#include <cstring>
+
+#include <c10/util/Exception.h>
+#include <c10/util/Logging.h>
+#include <c10/util/error.h>
+
+namespace torch::distributed::ibverbs {
+
+namespace {
+
+#ifdef __linux__
+// Symbol versions pin the ABI of each call. IBVERBS_1.1 is the base version,
+// so we do not get the IBVERBS_1.0 compat entry points that have other struct
+// layouts.
+constexpr const char* kVerbsBase = "IBVERBS_1.1";
+constexpr const char* kVerbsRegMrIova2 = "IBVERBS_1.8";
+constexpr const char* kVerbsDmabuf = "IBVERBS_1.12";
+#endif
+
+struct VerbsLib {
+  std::string error;
+  abi::ibv_device** (*get_device_list)(int*) = nullptr;
+  void (*free_device_list)(abi::ibv_device**) = nullptr;
+  const char* (*get_device_name)(abi::ibv_device*) = nullptr;
+  uint64_t (*get_device_guid)(abi::ibv_device*) = nullptr;
+  abi::ibv_context* (*open_device)(abi::ibv_device*) = nullptr;
+  int (*close_device)(abi::ibv_context*) = nullptr;
+  int (*query_device)(abi::ibv_context*, abi::ibv_device_attr*) = nullptr;
+  int (*query_port)(abi::ibv_context*, uint8_t, abi::ibv_port_attr*) = nullptr;
+  int (*query_gid)(abi::ibv_context*, uint8_t, int, abi::ibv_gid*) = nullptr;
+  abi::ibv_pd* (*alloc_pd)(abi::ibv_context*) = nullptr;
+  int (*dealloc_pd)(abi::ibv_pd*) = nullptr;
+  int (*dereg_mr)(abi::ibv_mr*) = nullptr;
+  abi::ibv_cq* (
+      *create_cq)(abi::ibv_context*, int, void*, abi::ibv_comp_channel*, int) =
+      nullptr;
+  int (*destroy_cq)(abi::ibv_cq*) = nullptr;
+  abi::ibv_qp* (*create_qp)(abi::ibv_pd*, abi::ibv_qp_init_attr*) = nullptr;
+  int (*modify_qp)(abi::ibv_qp*, abi::ibv_qp_attr*, int) = nullptr;
+  int (*query_qp)(
+      abi::ibv_qp*,
+      abi::ibv_qp_attr*,
+      int,
+      abi::ibv_qp_init_attr*) = nullptr;
+  int (*destroy_qp)(abi::ibv_qp*) = nullptr;
+  const char* (*wc_status_str)(int) = nullptr;
+  abi::ibv_mr* (
+      *reg_mr_iova2)(abi::ibv_pd*, void*, size_t, uint64_t, unsigned int) =
+      nullptr;
+  abi::ibv_mr* (
+      *reg_dmabuf_mr)(abi::ibv_pd*, uint64_t, size_t, uint64_t, int, int) =
+      nullptr;
+};
+
+#ifdef __linux__
+template <typename Fn>
+bool loadSymbol(void* handle, const char* name, const char* version, Fn& fn) {
+  fn = reinterpret_cast<Fn>(dlvsym(handle, name, version));
+  return fn != nullptr;
+}
+
+std::string dlerrorString() {
+  const char* e = dlerror();
+  return e ? e : "unknown error";
+}
+#endif
+
+VerbsLib loadVerbs() {
+  VerbsLib lib;
+#ifndef __linux__
+  lib.error = "ibverbs is available only on Linux";
+  return lib;
+#else
+  void* h = dlopen("libibverbs.so.1", RTLD_NOW | RTLD_LOCAL);
+  if (h == nullptr) {
+    lib.error = "cannot load libibverbs.so.1 (" + dlerrorString() +
+        "). Install rdma-core";
+    return lib;
+  }
+  std::vector<std::string> missing;
+  auto required = [&](const char* name, auto& fn) {
+    if (!loadSymbol(h, name, kVerbsBase, fn)) {
+      missing.emplace_back(name);
+    }
+  };
+  required("ibv_get_device_list", lib.get_device_list);
+  required("ibv_free_device_list", lib.free_device_list);
+  required("ibv_get_device_name", lib.get_device_name);
+  required("ibv_get_device_guid", lib.get_device_guid);
+  required("ibv_open_device", lib.open_device);
+  required("ibv_close_device", lib.close_device);
+  required("ibv_query_device", lib.query_device);
+  required("ibv_query_port", lib.query_port);
+  required("ibv_query_gid", lib.query_gid);
+  required("ibv_alloc_pd", lib.alloc_pd);
+  required("ibv_dealloc_pd", lib.dealloc_pd);
+  required("ibv_dereg_mr", lib.dereg_mr);
+  required("ibv_create_cq", lib.create_cq);
+  required("ibv_destroy_cq", lib.destroy_cq);
+  required("ibv_create_qp", lib.create_qp);
+  required("ibv_modify_qp", lib.modify_qp);
+  required("ibv_query_qp", lib.query_qp);
+  required("ibv_destroy_qp", lib.destroy_qp);
+  required("ibv_wc_status_str", lib.wc_status_str);
+  if (!missing.empty()) {
+    std::string names;
+    for (const auto& name : missing) {
+      names += (names.empty() ? "" : ", ") + name;
+    }
+    lib.error = "libibverbs.so.1 does not have these " +
+        std::string(kVerbsBase) + " symbols: " + names;
+    dlclose(h);
+    return lib;
+  }
+  if (!loadSymbol(h, "ibv_reg_mr_iova2", kVerbsRegMrIova2, lib.reg_mr_iova2)) {
+    lib.error = "libibverbs.so.1 does not have ibv_reg_mr_iova2@" +
+        std::string(kVerbsRegMrIova2) + " (rdma-core 28 or later is required)";
+    dlclose(h);
+    return lib;
+  }
+  loadSymbol(h, "ibv_reg_dmabuf_mr", kVerbsDmabuf, lib.reg_dmabuf_mr);
+  return lib;
+#endif
+}
+
+const VerbsLib& verbsLib() {
+  static const VerbsLib lib = loadVerbs();
+  return lib;
+}
+
+const VerbsLib& verbs() {
+  const auto& lib = verbsLib();
+  TORCH_CHECK(lib.error.empty(), "ibverbs is not available: ", lib.error);
+  return lib;
+}
+
+uint64_t fromBigEndian64(uint64_t value) {
+  uint8_t bytes[8];
+  std::memcpy(bytes, &value, sizeof(bytes));
+  uint64_t out = 0;
+  for (uint8_t b : bytes) {
+    out = (out << 8) | b;
+  }
+  return out;
+}
+
+int errnoOf(int rc) {
+  if (rc > 0) {
+    return rc;
+  }
+  if (rc < -1) {
+    return -rc;
+  }
+  return errno != 0 ? errno : EIO;
+}
+
+int lastErrno() {
+  return errno != 0 ? errno : EIO;
+}
+
+[[noreturn]] void fail(
+    const std::string& device,
+    const std::string& call,
+    int err) {
+  throw IbVerbsError(
+      err,
+      device + ": " + call + " failed: " + c10::utils::str_error(err) + ".");
+}
+
+} // namespace
+
+bool isAvailable() {
+  return verbsLib().error.empty();
+}
+
+std::string unavailableReason() {
+  return verbsLib().error;
+}
+
+bool hasDmabuf() {
+  return isAvailable() && verbsLib().reg_dmabuf_mr != nullptr;
+}
+
+std::vector<DeviceInfo> getDeviceList() {
+  const auto& lib = verbs();
+  int num = 0;
+  errno = 0;
+  abi::ibv_device** list = lib.get_device_list(&num);
+  if (list == nullptr) {
+    fail("libibverbs", "ibv_get_device_list", lastErrno());
+  }
+  std::vector<DeviceInfo> out;
+  out.reserve(num);
+  for (int i = 0; i < num; i++) {
+    out.push_back(
+        {lib.get_device_name(list[i]),
+         fromBigEndian64(lib.get_device_guid(list[i]))});
+  }
+  lib.free_device_list(list);
+  return out;
+}
+
+Context::Context(std::string name, abi::ibv_context* ctx)
+    : name_(std::move(name)), ctx_(ctx) {}
+
+std::shared_ptr<Context> Context::open(const std::string& name) {
+  const auto& lib = verbs();
+  int num = 0;
+  errno = 0;
+  abi::ibv_device** list = lib.get_device_list(&num);
+  if (list == nullptr) {
+    fail(name, "ibv_get_device_list", lastErrno());
+  }
+  abi::ibv_context* ctx = nullptr;
+  bool found = false;
+  int err = 0;
+  std::string names;
+  for (int i = 0; i < num; i++) {
+    const char* devName = lib.get_device_name(list[i]);
+    names += (names.empty() ? "" : ", ") + std::string(devName);
+    if (name == devName) {
+      found = true;
+      errno = 0;
+      ctx = lib.open_device(list[i]);
+      err = lastErrno();
+      break;
+    }
+  }
+  lib.free_device_list(list);
+  TORCH_CHECK_VALUE(
+      found,
+      "no ibverbs device has the name '",
+      name,
+      "'. The devices are: ",
+      names.empty() ? "none" : names);
+  if (ctx == nullptr) {
+    fail(name, "ibv_open_device", err);
+  }
+  return std::shared_ptr<Context>(new Context(name, ctx));
+}
+
+Context::~Context() {
+  if (ctx_ != nullptr) {
+    errno = 0;
+    int rc = verbsLib().close_device(ctx_);
+    if (rc != 0) {
+      LOG(WARNING) << name_ << ": ibv_close_device failed: "
+                   << c10::utils::str_error(errnoOf(rc));
+    }
+  }
+}
+
+bool Context::closed() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return ctx_ == nullptr;
+}
+
+void Context::close() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (ctx_ == nullptr) {
+    return;
+  }
+  errno = 0;
+  int rc = verbs().close_device(ctx_);
+  if (rc != 0) {
+    fail(name_, "ibv_close_device", errnoOf(rc));
+  }
+  ctx_ = nullptr;
+}
+
+abi::ibv_context* Context::handle() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  TORCH_CHECK(ctx_ != nullptr, name_, ": the context is closed");
+  return ctx_;
+}
+
+PortAttr Context::queryPort(uint8_t port) {
+  TORCH_CHECK_VALUE(port >= 1, "port must be 1 or more");
+  std::lock_guard<std::mutex> lock(mutex_);
+  TORCH_CHECK(ctx_ != nullptr, name_, ": the context is closed");
+  abi::ibv_port_attr a{};
+  errno = 0;
+  int rc = verbs().query_port(ctx_, port, &a);
+  if (rc != 0) {
+    fail(
+        name_,
+        "ibv_query_port (port " + std::to_string(port) + ")",
+        errnoOf(rc));
+  }
+  return PortAttr{
+      a.state,
+      a.max_mtu,
+      a.active_mtu,
+      a.gid_tbl_len,
+      a.port_cap_flags,
+      a.max_msg_sz,
+      a.lid,
+      a.active_width,
+      a.active_speed,
+      a.phys_state,
+      a.link_layer};
+}
+
+Gid Context::queryGid(uint8_t port, int index) {
+  TORCH_CHECK_VALUE(port >= 1, "port must be 1 or more");
+  TORCH_CHECK_VALUE(index >= 0, "gid index must not be negative");
+  std::lock_guard<std::mutex> lock(mutex_);
+  TORCH_CHECK(ctx_ != nullptr, name_, ": the context is closed");
+  abi::ibv_gid gid{};
+  errno = 0;
+  int rc = verbs().query_gid(ctx_, port, index, &gid);
+  if (rc != 0) {
+    fail(
+        name_,
+        "ibv_query_gid (port " + std::to_string(port) + ", index " +
+            std::to_string(index) + ")",
+        errnoOf(rc));
+  }
+  Gid out;
+  std::memcpy(out.data(), gid.raw, out.size());
+  return out;
+}
+
+DeviceAttr Context::queryDevice() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  TORCH_CHECK(ctx_ != nullptr, name_, ": the context is closed");
+  abi::ibv_device_attr a{};
+  errno = 0;
+  int rc = verbs().query_device(ctx_, &a);
+  if (rc != 0) {
+    fail(name_, "ibv_query_device", errnoOf(rc));
+  }
+  return DeviceAttr{
+      std::string(a.fw_ver, strnlen(a.fw_ver, sizeof(a.fw_ver))),
+      fromBigEndian64(a.node_guid),
+      a.vendor_id,
+      a.vendor_part_id,
+      a.hw_ver,
+      a.max_qp,
+      a.max_qp_wr,
+      a.max_sge,
+      a.max_cq,
+      a.max_cqe,
+      a.max_mr,
+      a.max_mr_size,
+      a.max_pd,
+      a.max_qp_rd_atom,
+      a.max_qp_init_rd_atom,
+      a.atomic_cap,
+      a.phys_port_cnt};
+}
+
+} // namespace torch::distributed::ibverbs
