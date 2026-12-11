@@ -63,9 +63,17 @@ class GuardCheckSpec(NamedTuple):
 SKIP_GUARD = object()
 
 
-# Used by TENSOR_MATCH guard check spec
+# Used by TENSOR_MATCH guard check spec and invoke_subgraph reuse checks
 def extract_tensor_metadata(t: torch.Tensor) -> tuple[Any, ...]:
-    return (t.shape, t.stride(), t.dtype, t.device, t.requires_grad)
+    return (
+        t.shape,
+        t.stride(),
+        t.dtype,
+        t.device,
+        t.requires_grad,
+        t.is_conj(),
+        t.is_neg(),
+    )
 
 
 def _subclass_metadata_contains_tensor(metadata: Any) -> bool:

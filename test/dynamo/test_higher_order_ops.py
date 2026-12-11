@@ -7433,6 +7433,66 @@ class ActivationCheckpointingTests(torch._dynamo.test_case.TestCase):
             [test_op.py_kernels[key]() for key in default_keys],
         )
 
+    def test_subgraph_hops_fallthrough_conj_and_neg(self):
+        from torch._C import DispatchKey
+        from torch._dynamo.testing import AotEagerAndRecordGraphs
+        from torch._higher_order_ops.inline_asm_elementwise import (
+            inline_asm_elementwise,
+        )
+
+        # Opaque-kernel HOPs must NOT fall through Conjugate / Negative:
+        # passing a lazy neg-bit tensor must fail loudly instead of silently
+        # reading un-negated storage.
+        self.assertTrue(
+            inline_asm_elementwise.non_fallthrough_keys.has(DispatchKey.Conjugate)
+        )
+        self.assertTrue(
+            inline_asm_elementwise.non_fallthrough_keys.has(DispatchKey.Negative)
+        )
+        neg_x = torch.randn(4, dtype=torch.complex64).conj().imag
+        self.assertTrue(neg_x.is_neg())
+        with self.assertRaisesRegex(NotImplementedError, "DispatchKey.Negative"):
+            inline_asm_elementwise(
+                neg_x,
+                asm_str="mov.b32 $0, $1;",
+                constraints="=f,f",
+                dtype=torch.float32,
+            )
+
+        # Subgraph HOPs (e.g. cond) safely fall through Conjugate and Negative.
+        def fn_conj(pred, c):
+            return torch.cond(
+                pred, lambda x: x * 2.0, lambda x: x * 3.0, (torch.conj(c),)
+            )
+
+        def fn_neg(pred, c):
+            return torch.cond(
+                pred, lambda x: x * 2.0, lambda x: x * 3.0, (c._neg_view(),)
+            )
+
+        cond_hop = torch.ops.higher_order.cond
+        for fn in (fn_conj, fn_neg):
+            for pred_val in (True, False):
+                z_ref = torch.randn(4, 4, dtype=torch.complex64, requires_grad=True)
+                pred = torch.tensor(pred_val)
+                out_ref = fn(pred, z_ref)
+                out_ref.abs().sum().backward()
+
+                z = z_ref.detach().clone().requires_grad_(True)
+                torch._dynamo.reset()
+                backend = AotEagerAndRecordGraphs()
+                out = torch.compile(fn, backend=backend, fullgraph=True)(pred, z)
+                out.abs().sum().backward()
+
+                self.assertTrue(
+                    any(n.target is cond_hop for n in backend.fw_graphs[0].graph.nodes)
+                )
+                self.assertTrue(
+                    any(n.target is cond_hop for n in backend.bw_graphs[0].graph.nodes)
+                )
+                self.assertEqual(out, out_ref)
+                self.assertEqual(z.grad, z_ref.grad)
+
     def test_cond_with_kwargs(self):
         from torch._higher_order_ops.cond import cond_op
 

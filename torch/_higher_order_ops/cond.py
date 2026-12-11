@@ -91,6 +91,8 @@ class CondOp(HigherOrderOperator):
 
 
 cond_op = CondOp()
+cond_op.fallthrough(DispatchKey.Conjugate)
+cond_op.fallthrough(DispatchKey.Negative)
 
 
 @exposed_in("torch")

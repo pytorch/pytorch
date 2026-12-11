@@ -79,6 +79,8 @@ class SwitchOp(HigherOrderOperator):
 
 
 switch_op = SwitchOp()
+switch_op.fallthrough(DispatchKey.Conjugate)
+switch_op.fallthrough(DispatchKey.Negative)
 
 
 def wrap_branch_fn_flat(*args, branch_fn, spec_operands):

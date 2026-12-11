@@ -331,6 +331,11 @@ def resolve_key(op: OperatorBase, k: DispatchKey):  # type: ignore[valid-type]
 
 _higher_order_ops: dict[str, "HigherOrderOperator"] = {}
 
+# DispatchKey.Conjugate, DispatchKey.Negative, and DispatchKey.ZeroTensor are
+# intentionally omitted: opaque-kernel HOPs (e.g. inline_asm_elementwise,
+# user Triton/delegate wrappers) read raw storage without resolving math bits.
+# Subgraph HOPs whose inner ops dispatch through ATen opt into Conjugate and
+# Negative fallthrough explicitly.
 _HIGHER_ORDER_OP_DEFAULT_FALLTHROUGH_DISPATCH_KEYS = [
     DispatchKey.PythonDispatcher,  # type: ignore[attr-defined]
     DispatchKey.PythonTLSSnapshot,  # type: ignore[attr-defined]
@@ -339,8 +344,6 @@ _HIGHER_ORDER_OP_DEFAULT_FALLTHROUGH_DISPATCH_KEYS = [
     DispatchKey.AutocastCPU,  # type: ignore[attr-defined]
     DispatchKey.AutocastCUDA,  # type: ignore[attr-defined]
     DispatchKey.AutocastXPU,  # type: ignore[attr-defined]
-    DispatchKey.Conjugate,
-    DispatchKey.Negative,
 ]
 
 
