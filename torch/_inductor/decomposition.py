@@ -823,7 +823,6 @@ def angle(x: torch.Tensor) -> torch.Tensor:
 def add(
     x: torch.Tensor,
     y: torch.Tensor,
-    *,
     alpha: torch.types.Number | None = None,
 ) -> torch.Tensor:
     # Require both x and y to be complex tensors.
