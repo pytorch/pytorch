@@ -9660,9 +9660,11 @@ foreach_add_list = register_foreach_pointwise(
 foreach_add_scalar = register_foreach_pointwise(
     aten._foreach_add.Scalar, add, allow_alpha=True
 )
-register_foreach_pointwise(aten._foreach_add.Tensor, add, allow_alpha=True)
+foreach_add_tensor = register_foreach_pointwise(
+    aten._foreach_add.Tensor, add, allow_alpha=True
+)
 foreach_mul_list = register_foreach_pointwise(aten._foreach_mul.List, mul)
-register_foreach_pointwise(aten._foreach_mul.Tensor, mul)
+foreach_mul_tensor = register_foreach_pointwise(aten._foreach_mul.Tensor, mul)
 foreach_mul_scalar = register_foreach_pointwise(aten._foreach_mul.Scalar, mul)
 register_foreach_pointwise(aten._foreach_sub.List, sub, allow_alpha=True)
 register_foreach_pointwise(aten._foreach_sub.Scalar, sub, allow_alpha=True)
@@ -9672,7 +9674,7 @@ register_foreach_pointwise(aten._foreach_pow.Scalar, pow)
 register_foreach_pointwise(aten._foreach_pow.List, pow)
 register_foreach_pointwise(aten._foreach_pow.ScalarAndTensor, pow)
 foreach_div_list = register_foreach_pointwise(aten._foreach_div.List, div)
-register_foreach_pointwise(aten._foreach_div.Tensor, div)
+foreach_div_tensor = register_foreach_pointwise(aten._foreach_div.Tensor, div)
 foreach_div_scalar = register_foreach_pointwise(aten._foreach_div.Scalar, div)
 register_foreach_pointwise(aten._foreach_sqrt, sqrt)
 register_foreach_pointwise(aten._foreach_rsqrt, rsqrt)
@@ -9736,12 +9738,41 @@ def register_foreach_inplace(aten_op, outplace_aten_op, outplace_op):
     inplace_foreach_ops.add(aten_op)
 
     def fn(*args, **kwargs):
-        results = outplace_op(*args, **kwargs)
-        mut_results = []
-        for arg, result in zip(args[0], results):
-            mut_results.append(mutate_to(arg, result, unsafe_alias=True))
+        targets = args[0]
+        target_indices_by_name: dict[str, list[int]] = defaultdict(list)
+        for j, target in enumerate(targets):
+            target_name = target.maybe_get_name()
+            if target_name is not None:
+                target_indices_by_name[target_name].append(j)
 
-        return mut_results
+        # See Note [foreach in-place reads of another target] in reinplace.py.
+        for value in (*args[1:], *kwargs.values()):
+            # A scalar tensor input is read by every entry.
+            entries = (
+                enumerate(value)
+                if isinstance(value, (list, tuple))
+                else ((i, value) for i in range(len(targets)))
+            )
+            for i, entry in entries:
+                if isinstance(entry, TensorBox) and any(
+                    j != i
+                    for read_name in entry.get_read_names()
+                    for j in target_indices_by_name.get(read_name, ())
+                ):
+                    # Eager computed this input before the op: store it now, in a
+                    # kernel of its own, before any target is written.
+                    buffer_name = entry.realize()
+                    if (
+                        buffer_name is not None
+                        and buffer_name not in target_indices_by_name
+                    ):
+                        V.graph.no_fuse_buffer_names.add(buffer_name)
+
+        results = outplace_op(*args, **kwargs)
+        return [
+            mutate_to(target, result, unsafe_alias=True)
+            for target, result in zip(targets, results)
+        ]
 
     _register_foreach_lowering(aten_op, fn)
 
@@ -9753,10 +9784,16 @@ register_foreach_inplace(
     aten._foreach_add_.Scalar, aten._foreach_add.Scalar, foreach_add_scalar
 )
 register_foreach_inplace(
+    aten._foreach_add_.Tensor, aten._foreach_add.Tensor, foreach_add_tensor
+)
+register_foreach_inplace(
     aten._foreach_mul_.List, aten._foreach_mul.List, foreach_mul_list
 )
 register_foreach_inplace(
     aten._foreach_mul_.Scalar, aten._foreach_mul.Scalar, foreach_mul_scalar
+)
+register_foreach_inplace(
+    aten._foreach_mul_.Tensor, aten._foreach_mul.Tensor, foreach_mul_tensor
 )
 register_foreach_inplace(
     aten._foreach_div_.List, aten._foreach_div.List, foreach_div_list
@@ -9766,6 +9803,9 @@ register_foreach_inplace(
 )
 register_foreach_inplace(
     aten._foreach_clamp_.default, aten._foreach_clamp.default, foreach_clamp
+)
+register_foreach_inplace(
+    aten._foreach_div_.Tensor, aten._foreach_div.Tensor, foreach_div_tensor
 )
 register_foreach_inplace(
     aten._foreach_copy_.default, aten._foreach_copy.default, foreach_copy
