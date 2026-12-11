@@ -32,6 +32,7 @@ from torch.testing._internal.common_device_type import (
     OpDTypes,
     ops,
 )
+from torch.testing._internal.common_dtype import float8_types
 from torch.testing._internal.common_methods_invocations import ops_and_refs
 from torch.testing._internal.common_optimizers import (
     _get_optim_inputs_including_global_cliquey_kwargs,
@@ -4134,6 +4135,16 @@ class TestXpuOps(TestCase):
                 rtol=0,
                 msg=lambda msg: f"{msg}\nw_grad shape={shape}, dtype={dtype}",
             )
+
+    # See https://github.com/pytorch/pytorch/issues/208703
+    @dtypes(*float8_types())
+    def test_float8_to_float32(self, device, dtype):
+        x = torch.zeros(8, dtype=dtype, device=device)
+        self.assertEqual(x.to(torch.float32), torch.zeros(8, device=device))
+
+        x_cpu = torch.randn(64).to(dtype)
+        y = x_cpu.to(device).to(torch.float32)
+        self.assertEqual(y.cpu(), x_cpu.to(torch.float32))
 
 
 instantiate_device_type_tests(TestXpuOps, globals(), only_for="xpu", allow_xpu=True)
