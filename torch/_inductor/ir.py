@@ -4077,6 +4077,22 @@ def is_unaligned(node: IRNode) -> bool:
     return False
 
 
+def _is_unaligned_by_offset(node: IRNode) -> bool:
+    """Unaligned by storage offset only, across a subgraph boundary.
+
+    Unlike is_unaligned, this never consults V.graph.unaligned_buffers: a
+    subgraph output carries a buffer name that lives in the subgraph's graph,
+    so the parent set would answer for the wrong graph.
+    """
+    try:
+        layout = node.get_layout()
+    except (AttributeError, NotImplementedError):
+        return False
+    return not V.graph.sizevars.statically_known_multiple_of(
+        layout.offset * get_dtype_size(layout.dtype), GPU_ALIGN_BYTES
+    )
+
+
 @ir_dataclass
 class BaseView(IRNode):
     data: IRNode
@@ -12233,19 +12249,24 @@ class InvokeSubgraph(ExternKernel):
                 if device is None:
                     raise AssertionError("Expected device is not None")
 
-                return MultiOutput(
+                multi_out = MultiOutput(
                     FixedLayout(
                         device=device,
                         dtype=output.get_dtype(),
                         size=output.get_size(),
                         stride=output.get_stride(),
-                        offset=output.get_layout().offset,
+                        # The subgraph returns this tensor already based at the view, so
+                        # taking its layout offset again would shift the outer access twice.
+                        offset=0,
                         is_pinned=output.get_layout().is_pinned,
                     ),
                     invoke_subgraph,  # type: ignore[has-type]
                     [(list, ind)],
                     skip_size_stride_alignment_checks=True,
                 )
+                if _is_unaligned_by_offset(output):
+                    V.graph.unaligned_buffers.add(multi_out.name)  # type: ignore[arg-type]
+                return multi_out
 
         outs = [create_output(output, i) for i, output in enumerate(outputs)]
         invoke_subgraph.outputs = outs  # type: ignore[assignment]
@@ -12458,7 +12479,9 @@ class Switch(ExternKernel):
                     dtype=output.get_dtype(),
                     size=[_maybe_expr(sz) for sz in merged_output.size()],
                     stride=[_maybe_expr(sz) for sz in merged_output.stride()],
-                    offset=output.get_layout().offset,
+                    # The subgraph returns this tensor already based at the view, so
+                    # taking its layout offset again would shift the outer access twice.
+                    offset=0,
                     is_pinned=output.get_layout().is_pinned,
                 ),
                 switch,
@@ -12472,6 +12495,10 @@ class Switch(ExternKernel):
         ]
 
         switch.outputs = outputs  # type: ignore[assignment]
+
+        for i, output in enumerate(outputs):
+            if _is_unaligned_by_offset(ref_outputs[i]):
+                V.graph.unaligned_buffers.add(output.name)  # type: ignore[arg-type]
 
         from torch._higher_order_ops.utils import (
             check_input_alias_and_mutation_return_outputs,
@@ -12835,11 +12862,16 @@ class WhileLoop(ExternKernel):
                             dtype=output.get_dtype(),
                             size=output.get_size(),
                             stride=output.get_stride(),
-                            offset=output.get_layout().offset,
+                            # The body returns this tensor already based at the
+                            # view, so taking its layout offset again would shift
+                            # the outer access twice.
+                            offset=0,
                         ),
                         while_loop,
                         [(list, idx)],
                     )
+                    if _is_unaligned_by_offset(output):
+                        V.graph.unaligned_buffers.add(multi_out.name)  # type: ignore[arg-type]
                     while_loop.outputs.append(multi_out)
                     all_outputs.append(multi_out)
 
