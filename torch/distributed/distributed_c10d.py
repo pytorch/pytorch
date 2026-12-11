@@ -445,11 +445,18 @@ class Backend(str):  # noqa: SLOT000
                 break
 
         if backend_entrypoint is None:
-            # Fake is built in; register it where entry points are unavailable (e.g. Buck).
+            # Fake and hybrid_fake are built in; register them where entry
+            # points are unavailable (e.g. Buck).
             if normalized_name == Backend.FAKE:
                 from torch.distributed._backends.fake import _register_fake_backend
 
                 _register_fake_backend()
+            elif normalized_name == "hybrid_fake":
+                from torch.distributed._backends.hybrid_fake import (
+                    _register_hybrid_fake_backend,
+                )
+
+                _register_hybrid_fake_backend()
             return
 
         try:
