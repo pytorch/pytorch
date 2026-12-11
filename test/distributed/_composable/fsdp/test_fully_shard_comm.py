@@ -3793,6 +3793,12 @@ class TestFullyShardGradRelease(FSDPTest):
         model.to(device)
         model(torch.randn(8, 1024, device=device)).sum().backward()
         grads = [param.grad.to_local() for param in model.parameters()]
+        grad_nbytes = sum(
+            {
+                grad.untyped_storage().data_ptr(): grad.untyped_storage().nbytes()
+                for grad in grads
+            }.values()
+        )
         # Warm up the reader's kernels, since a lazy module load syncs the
         # device. Then release every other free block, so that the release below
         # cannot sync the current stream first by unmapping one of its blocks.
@@ -3801,13 +3807,19 @@ class TestFullyShardGradRelease(FSDPTest):
         torch.cuda.empty_cache()
 
         current_stream = torch.cuda.current_stream()
-        torch.cuda._sleep(int(500 * get_cycles_per_ms()))
+        device_sleep(device.type, int(500 * get_cycles_per_ms(device.type)))
         grad_sums = torch.stack([grad.sum() for grad in grads])
         del grads
         model.zero_grad()
+        reserved = torch.cuda.memory_reserved()
         torch.cuda.empty_cache()
+        released = reserved - torch.cuda.memory_reserved()
+        reader_finished = current_stream.query()
+        self.assertGreaterEqual(
+            released, grad_nbytes, "empty_cache did not release the sharded gradients"
+        )
         self.assertTrue(
-            current_stream.query(),
+            reader_finished,
             "empty_cache released the sharded gradients before their reader finished",
         )
         self.assertEqual(grad_sums, ref_sums)
@@ -3864,7 +3876,7 @@ class TestFullyShardGradRelease(FSDPTest):
             torch.cuda.synchronize()
             torch.cuda.empty_cache()
 
-            torch.cuda._sleep(int(500 * get_cycles_per_ms()))
+            device_sleep(device.type, int(500 * get_cycles_per_ms(device.type)))
             grad_sums = torch.stack([grad.sum() for grad in grads])
             del grads
             model.zero_grad()
@@ -3891,41 +3903,57 @@ class TestFullyShardGradRelease(FSDPTest):
     @skip_if_lt_x_gpu(2)
     @unittest.skipIf(device.type != "cuda", "Tests CUDA graph capture")
     def test_free_grads_in_graph_capture(self):
-        # Freeing the sharded gradients inside a CUDA graph capture runs their
-        # finalizers during the capture. Their wait is captured, not skipped, so
-        # it joins the reduce-scatter stream to the capture, and the capture,
-        # its replays and later eager steps must still work.
+        # Freeing the sharded gradients inside a CUDA graph capture must leave
+        # the streams that allocated them out of the capture: work on such a
+        # stream inside the capture still runs eagerly, and the capture, its
+        # replays and later eager steps keep working.
+        self.run_subtests(
+            {"use_hook_stream": [False, True]},
+            self._test_free_grads_in_graph_capture,
+        )
+
+    def _test_free_grads_in_graph_capture(self, use_hook_stream: bool):
         torch.manual_seed(42)
         model = nn.Sequential(*[nn.Linear(1024, 1024, bias=False) for _ in range(3)])
+        # With a bf16 reduce, the gradients are cast outputs allocated on the
+        # post-reduce stream: the reduce-scatter stream, or the hook's stream
+        mp_policy = MixedPrecisionPolicy(reduce_dtype=torch.bfloat16)
         for layer in model:
-            fully_shard(layer)
-        fully_shard(model)
+            fully_shard(layer, mp_policy=mp_policy)
+        fully_shard(model, mp_policy=mp_policy)
         model.to(device)
+        hook_stream = torch.cuda.Stream()
+        if use_hook_stream:
+            for layer in model:
+                layer.set_all_reduce_hook(lambda output: None, stream=hook_stream)
         inp = torch.randn(8, 1024, device=device)
         model(inp).sum().backward()
+        allocation_stream = (
+            hook_stream
+            if use_hook_stream
+            else model._get_fsdp_state()._comm_ctx.reduce_scatter_stream
+        )
         storage_refs = [
             weakref.ref(param.grad.to_local().untyped_storage())
             for param in model.parameters()
         ]
         ref_grads = [param.grad.to_local().clone() for param in model.parameters()]
-        reduce_scatter_stream = model._get_fsdp_state()._comm_ctx.reduce_scatter_stream
         torch.cuda.synchronize()
 
+        num_eager_runs = torch.zeros(1, device=device)
         num_replays = torch.zeros(1, device=device)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             model.zero_grad()
             freed_in_capture = all(ref() is None for ref in storage_refs)
-            with torch.cuda.stream(reduce_scatter_stream):
-                waited_in_capture = torch.cuda.is_current_stream_capturing()
+            with torch.cuda.stream(allocation_stream):
+                num_eager_runs.add_(1)
             num_replays.add_(1)
         self.assertTrue(freed_in_capture)
-        self.assertTrue(
-            waited_in_capture, "the finalizers skipped their wait during the capture"
-        )
         for _ in range(3):
             graph.replay()
         torch.cuda.synchronize()
+        self.assertEqual(num_eager_runs.item(), 1)
         self.assertEqual(num_replays.item(), 3)
 
         model(inp).sum().backward()
