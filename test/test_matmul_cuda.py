@@ -1296,6 +1296,11 @@ print("DONE", flush=True)
                 xx = x[:, :1]
                 out = xx @ w
                 self.assertEqual(full[:, :1], out, atol=0.0, rtol=0.0)
+                # baddbmm with a distinct bias and output (M = 32 vs M = 1).
+                bias = torch.randn(B, M_max, N, device=device, dtype=dtype)
+                full = torch.baddbmm(bias, x, w)
+                out = torch.baddbmm(bias[:, :1], xx, w)
+                self.assertEqual(full[:, :1], out, atol=0.0, rtol=0.0)
             else:
                 x = torch.randn(M_max, K, device=device, dtype=dtype)
                 w = torch.randn(N, K, device=device, dtype=dtype).t()
