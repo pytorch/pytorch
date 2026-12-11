@@ -83,18 +83,16 @@ inline bool XpuptiActivityProfilerSession::outOfRange(
     const ITraceActivity* act) {
   bool outOfRange = act->timestamp() < captureWindowStartTime_ ||
       (act->timestamp() + act->duration()) > captureWindowEndTime_;
-  const bool deviceWork = isDeviceWork(act->type());
-  auto& counts = windowCounts_;
   if (act->type() != ActivityType::OVERHEAD) {
+    const bool deviceWork = isDeviceWork(act->type());
+    auto& counts = windowCounts_;
     counts.records++;
-    counts.deviceRecords += deviceWork;
-  }
-  if (outOfRange && act->type() != ActivityType::OVERHEAD) {
-    counts.dropped++;
-    counts.deviceDropped += deviceWork;
-    counts.droppedStart = std::min(counts.droppedStart, act->timestamp());
-    counts.droppedEnd =
-        std::max(counts.droppedEnd, act->timestamp() + act->duration());
+    counts.deviceWork += deviceWork;
+    if (outOfRange) {
+      auto& dropped = act->timestamp() < captureWindowStartTime_ ? counts.warmup
+                                                                 : counts.late;
+      dropped.add(*act, deviceWork);
+    }
   }
   if (outOfRange) {
     std::string err_msg(kOutsideWindowError);

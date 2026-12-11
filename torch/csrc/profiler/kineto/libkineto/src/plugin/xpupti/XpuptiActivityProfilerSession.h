@@ -17,6 +17,7 @@
 #include "XpuptiProfilerMacros.h"
 #include "libkineto.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <limits>
@@ -162,15 +163,28 @@ class XpuptiActivityProfilerSession
       userAnnotationsByStream_;
   std::vector<std::string> errors_;
 
+  // Trace records outside the profiling window, and the time they span.
+  struct DroppedRecords {
+    int64_t records = 0;
+    int64_t deviceWork = 0;
+    int64_t start = std::numeric_limits<int64_t>::max();
+    int64_t end = std::numeric_limits<int64_t>::min();
+
+    void add(const ITraceActivity& act, bool onDevice) {
+      records++;
+      deviceWork += onDevice;
+      start = std::min(start, act.timestamp());
+      end = std::max(end, act.timestamp() + act.duration());
+    }
+  };
   // Trace records checked against the profiling window (PTI's own overhead
-  // records not included), and those outside it.
+  // records not included), and those outside it: started before the window,
+  // during warmup, or ended after it.
   struct WindowCounts {
     int64_t records = 0;
-    int64_t dropped = 0;
-    int64_t deviceRecords = 0; // kernels, memory copies and fills
-    int64_t deviceDropped = 0;
-    int64_t droppedStart = std::numeric_limits<int64_t>::max();
-    int64_t droppedEnd = std::numeric_limits<int64_t>::min();
+    int64_t deviceWork = 0;
+    DroppedRecords warmup;
+    DroppedRecords late;
   };
   WindowCounts windowCounts_;
   size_t traceFirstError_ = 0;

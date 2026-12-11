@@ -93,29 +93,51 @@ void XpuptiActivityProfilerSession::processTrace(ActivityLogger& logger) {
   reportErrors();
 }
 
-// errors_ holds a line per record, so it is summarized once per trace: an
-// error when every kernel, memory copy and fill fell outside the window, a
-// warning when other records did. The other errors are routine and stay at
-// info.
+// errors_ holds a line per record, so it is summarized once per trace. The
+// profiler collects during warmup on purpose, so records that started before
+// the window are only a debug note. Records that ended after it are a warning,
+// and an error when they took the last device work. The other errors are
+// routine.
 void XpuptiActivityProfilerSession::reportErrors() const {
   const auto& counts = windowCounts_;
-  if (counts.dropped > 0) {
-    const auto summary = fmt::format(
+  const auto describe = [&counts](const DroppedRecords& dropped) {
+    return fmt::format(
         "{} of {} XPU trace records ({} of {} kernels, memory copies and "
-        "fills) fell outside the profiling window [{}, {}] ns and were "
-        "dropped; their times span [{}, {}] ns.",
-        counts.dropped,
+        "fills)",
+        dropped.records,
         counts.records,
-        counts.deviceDropped,
-        counts.deviceRecords,
-        captureWindowStartTime_,
-        captureWindowEndTime_,
-        counts.droppedStart,
-        counts.droppedEnd);
-    if (counts.deviceRecords > 0 &&
-        counts.deviceDropped == counts.deviceRecords) {
+        dropped.deviceWork,
+        counts.deviceWork);
+  };
+  const auto window = fmt::format(
+      "the profiling window [{}, {}] ns",
+      captureWindowStartTime_,
+      captureWindowEndTime_);
+  if (const auto& warmup = counts.warmup; warmup.records > 0) {
+    VLOG(0) << describe(warmup) << " started before " << window
+            << ", during warmup, and were dropped; their times span ["
+            << warmup.start << ", " << warmup.end << "] ns.";
+  }
+  if (const auto& late = counts.late; late.records > 0) {
+    const auto summary = fmt::format(
+        "{} ended after {} and were dropped; their times span [{}, {}] ns. "
+        "The device and host clocks may disagree, or device work was still "
+        "running when the profiler stopped.",
+        describe(late),
+        window,
+        late.start,
+        late.end);
+    const auto deviceWorkLeft =
+        counts.deviceWork - counts.warmup.deviceWork - late.deviceWork;
+    if (late.deviceWork > 0 && deviceWorkLeft == 0) {
       LOG(ERROR) << summary
-                 << " The trace has no XPU kernels, memory copies or fills.";
+                 << " The trace has no XPU kernels, memory copies or fills"
+                 << (counts.warmup.deviceWork > 0
+                         ? fmt::format(
+                               "; {} more started before the window, during "
+                               "warmup.",
+                               counts.warmup.deviceWork)
+                         : std::string("."));
     } else {
       LOG(WARNING) << summary;
     }
