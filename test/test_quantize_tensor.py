@@ -13,7 +13,10 @@ from torch.testing._internal.common_cuda import (
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_quantized import (
     _f32_to_e8m0_rceil,
+    _f32_to_floatx_unpacked,
     compute_error,
+    FP4_EBITS,
+    FP4_MBITS,
     from_blocked,
     from_blocked_3d,
     from_blocked_format,
@@ -1388,6 +1391,17 @@ class TestMXFP8ReferenceNumerics(TestCase):
 class TestQuantizeTensorReference(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
+    def test_fp4_nan_signs(self):
+        # Block-scale arithmetic can lose the input NaN sign, so test both signs directly.
+        # Build the signs from bits to avoid Dynamo canonicalizing Python NaNs.
+        bits = torch.tensor([0x7FC00000, 0xFFC00000], dtype=torch.uint32)
+        input = bits.view(torch.float32)
+        self.assertEqual(torch.signbit(input), torch.tensor([False, True]))
+        self.assertEqual(
+            _f32_to_floatx_unpacked(input, FP4_EBITS, FP4_MBITS),
+            torch.tensor([0x7, 0x7], dtype=torch.uint8),
+        )
+
     @parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
     def test_mxfp4_reference_rounding(self, dtype):
         # The block scale is one. BF16 rounds 1.251 to the FP4 midpoint
@@ -1404,6 +1418,26 @@ class TestQuantizeTensorReference(TestCase):
         self.assertEqual(qdata.view(torch.uint8), expected)
         self.assertEqual(
             scales.view(torch.uint8), torch.tensor([[127]], dtype=torch.uint8)
+        )
+
+    @parametrize(
+        "value",
+        (
+            subtest(float("nan"), name="nan"),
+            subtest(float("inf"), name="inf"),
+            subtest(-float("inf"), name="neg_inf"),
+        ),
+    )
+    def test_mxfp4_reference_nonfinite_blocks(self, value):
+        input = torch.arange(-16, 16, dtype=torch.float32).reshape(1, 32)
+        input[0, 0] = value
+        scales, qdata = to_mxfp_reference(input, format="mxfp4")
+
+        self.assertEqual(
+            scales.view(torch.uint8), torch.tensor([[0xFF]], dtype=torch.uint8)
+        )
+        self.assertEqual(
+            qdata.view(torch.uint8), torch.full((1, 16), 0x77, dtype=torch.uint8)
         )
 
 
