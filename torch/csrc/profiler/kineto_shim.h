@@ -35,6 +35,12 @@ constexpr bool kKinetoAvailable{true};
 constexpr bool kKinetoAvailable{false};
 #endif
 
+#if defined(USE_KINETO) && defined(KINETO_HAS_PERFETTO)
+constexpr bool kKinetoPerfettoAvailable{true};
+#else
+constexpr bool kKinetoPerfettoAvailable{false};
+#endif
+
 namespace impl::kineto {
 
 // ----------------------------------------------------------------------------
@@ -96,6 +102,7 @@ struct ActivityTraceWrapper {
   ActivityTraceWrapper() = default;
   explicit operator bool() const;
   void save(const std::string& path);
+  void savePerfetto(const std::string& path);
 
   const std::unique_ptr<interface_trace_t>& get() {
     return trace_;

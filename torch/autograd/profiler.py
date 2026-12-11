@@ -1,6 +1,7 @@
 # mypy: allow-untyped-defs
 import copy
 import logging
+import os
 import uuid
 from collections import defaultdict
 from collections.abc import Iterable
@@ -578,6 +579,17 @@ class profile:
             return self._function_events.export_chrome_trace(path)  # type: ignore[union-attr]
 
     export_chrome_trace.__doc__ = EventList.export_chrome_trace.__doc__
+
+    def export_perfetto_trace(self, path):
+        """
+        Exports the collected trace in Perfetto native protobuf (.pftrace) format.
+        If kineto is enabled, only the last cycle in schedule is exported.
+        """
+        if not kineto_available():
+            raise RuntimeError(
+                "export_perfetto_trace() requires PyTorch built with Kineto support"
+            )
+        self.kineto_results.save_perfetto(os.fspath(path))  # type: ignore[union-attr]
 
     def export_stacks(self, path: str, metric: str = "self_cpu_time_total"):
         self._ensure_function_events()

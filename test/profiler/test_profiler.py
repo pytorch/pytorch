@@ -5176,6 +5176,117 @@ class TestProfilerTraceCompression(TestCase):
             # The partially written file is cleaned up.
             self.assertEqual(os.listdir(tmpdir), ["trace.json.gz"])
 
+    @unittest.skipIf(
+        not torch._C._autograd._kineto_perfetto_available(),
+        "Kineto built without native Perfetto trace support",
+    )
+    @parametrize("suffix", [".pftrace", ".pftrace.gz"])
+    def test_export_perfetto_trace(self, suffix):
+        with profile(activities=[ProfilerActivity.CPU]) as prof:
+            torch.ones(8) + 1
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = os.path.join(tmpdir, "trace" + suffix)
+            prof.export_perfetto_trace(path)
+            # Only the requested Perfetto trace should be written (no sibling .json).
+            self.assertEqual(os.listdir(tmpdir), ["trace" + suffix])
+            opener = gzip.open if suffix.endswith(".gz") else open
+            with opener(path, "rb") as f:
+                data = f.read()
+            self.assertGreater(len(data), 0)
+            # Consistent with export_chrome_trace(), a second save fails.
+            with self.assertRaisesRegex(RuntimeError, "already saved"):
+                prof.export_perfetto_trace(os.path.join(tmpdir, "second.pftrace"))
+
+    @unittest.skipIf(
+        not torch._C._autograd._kineto_perfetto_available(),
+        "Kineto built without native Perfetto trace support",
+    )
+    @parametrize("suffix", [".pftrace", ".pftrace.gz"])
+    def test_export_perfetto_trace_missing_dir(self, suffix):
+        with profile(activities=[ProfilerActivity.CPU]) as prof:
+            torch.ones(8) + 1
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bad_path = os.path.join(tmpdir, "missing_dir", "trace" + suffix)
+            error = RuntimeError if suffix == ".pftrace" else FileNotFoundError
+            with self.assertRaisesRegex(error, "missing_dir"):
+                prof.export_perfetto_trace(bad_path)
+            # A failed export must not consume the native trace.
+            path = os.path.join(tmpdir, "trace" + suffix)
+            prof.export_perfetto_trace(path)
+            self.assertEqual(os.listdir(tmpdir), ["trace" + suffix])
+            opener = gzip.open if suffix.endswith(".gz") else open
+            with opener(path, "rb") as f:
+                self.assertGreater(len(f.read()), 0)
+
+    def test_export_perfetto_trace_cuspy_backend(self):
+        with profile(activities=[ProfilerActivity.CPU]) as prof:
+            torch.ones(8) + 1
+
+        prof._use_cuspy = True
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with self.assertRaisesRegex(ValueError, "Zstd compression"):
+                prof.export_perfetto_trace(os.path.join(tmpdir, "trace.pftrace.zst"))
+
+            # Observer unavailable: warns, clears window state, and writes nothing.
+            prof._cuspy_profiler_observer = None
+            prof._cuspy_window_id = 7
+            out_path = os.path.join(tmpdir, "trace.pftrace")
+            prof.export_perfetto_trace(out_path)
+            self.assertIsNone(prof._cuspy_window_id)
+            self.assertEqual(os.listdir(tmpdir), [])
+
+            # Mock available observer: exports Chrome JSON to a temp file and
+            # delegates Perfetto conversion to set_export + join.
+            calls = []
+
+            class _FakeCuspyObserver:
+                available = True
+
+                def set_export(self, window_id, json_path, pftrace_path):
+                    calls.append(("set_export", window_id, json_path, pftrace_path))
+
+                def join(self):
+                    calls.append(("join",))
+
+            prof._cuspy_profiler_observer = _FakeCuspyObserver()
+            prof._cuspy_window_id = 42
+            prof._cuspy_async_export = False
+            try:
+                prof.export_perfetto_trace(out_path)
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(calls[0][0], "set_export")
+                self.assertEqual(calls[0][1], 42)
+                self.assertTrue(os.path.exists(calls[0][2]))
+                self.assertEqual(calls[0][3], out_path)
+                self.assertEqual(calls[1], ("join",))
+                self.assertIsNone(prof._cuspy_profiler_observer)
+                self.assertIsNone(prof._cuspy_window_id)
+            finally:
+                if calls and calls[0][0] == "set_export" and os.path.exists(calls[0][2]):
+                    os.remove(calls[0][2])
+
+            # If set_export raises, the temporary Chrome JSON file is cleaned up.
+            leaked_paths = []
+
+            class _FailingCuspyObserver:
+                available = True
+
+                def set_export(self, window_id, json_path, pftrace_path):
+                    leaked_paths.append(json_path)
+                    raise RuntimeError("set_export failed")
+
+            with profile(activities=[ProfilerActivity.CPU]) as prof2:
+                torch.ones(8) + 1
+            prof2._use_cuspy = True
+            prof2._cuspy_profiler_observer = _FailingCuspyObserver()
+            prof2._cuspy_window_id = 43
+            with self.assertRaisesRegex(RuntimeError, "set_export failed"):
+                prof2.export_perfetto_trace(out_path)
+            self.assertEqual(len(leaked_paths), 1)
+            self.assertFalse(os.path.exists(leaked_paths[0]))
+
 
 @unittest.skipIf(not kineto_available(), "Kineto is required")
 class TestPythonChromeTraceExport(TestCase):
