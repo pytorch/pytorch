@@ -1792,6 +1792,17 @@ class TestGroupBatchFusion(TestCase):
         mm.meta["val"] = torch.randn(4, 6)
         self.assertIsNone(BatchLinearLHSFusion().match(mm))
 
+    def test_batch_linear_lhs_reaches_user_visible_output_static_call(self):
+        gm = torch.fx.symbolic_trace(lambda x: x + 1)
+        add = next(node for node in gm.graph.nodes if node.op == "call_function")
+        self.assertTrue(
+            BatchLinearLHSFusion._reaches_user_visible_output(add, gm.graph)
+        )
+        visible = BatchLinearLHSFusion._user_visible_outputs(gm.graph)
+        self.assertTrue(
+            BatchLinearLHSFusion._reaches_user_visible_output(add, gm.graph, visible)
+        )
+
     def test_batch_linear_lhs_stage_config_migration(self):
         from torch._inductor.fx_passes.group_batch_fusion import (
             generate_fusion_from_config,
