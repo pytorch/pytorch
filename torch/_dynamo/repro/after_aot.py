@@ -569,6 +569,19 @@ import triton.language as tl
         """
         ).strip()
 
+    custom_op_imports = ""
+    if torch.ops.loaded_libraries:
+        if stable_output:
+            custom_op_imports = "# custom op libraries omitted due to stable_output=True"
+        else:
+            custom_op_imports = f"""\
+import warnings
+for _lib in {sorted(torch.ops.loaded_libraries)!r}:
+    try:
+        torch.ops.load_library(_lib)
+    except OSError as exc:
+        warnings.warn(f"Could not load custom op library {{_lib!r}}: {{exc}}")"""
+
     model_str = textwrap.dedent(
         f"""
 {generate_env_vars_string(stable_output=stable_output)}
@@ -581,7 +594,7 @@ from math import inf
 import torch._inductor.inductor_prims
 {distributed_imports}
 {triton_imports}
-
+{custom_op_imports}
 {generate_config_string(stable_output=stable_output)}
 
 isolate_fails_code_str = None

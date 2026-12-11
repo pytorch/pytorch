@@ -149,6 +149,38 @@ class TestDebugUtils(TestCase):
                 exec(compile(imports, f"<{name}>", "exec"), namespace)
                 self.assertEqual(eval("math.floor(3 / 2)", namespace), 1)
 
+    def test_after_aot_repro_loads_custom_op_libraries(self):
+        from torch._dynamo.repro.after_aot import generate_compiler_repro_string
+
+        gm = torch.fx.symbolic_trace(lambda x: x + 1)
+        args = [torch.ones(1)]
+
+        with patch.object(torch.ops, "loaded_libraries", set()):
+            source = generate_compiler_repro_string(gm, args)
+        self.assertIn("import torch\nfrom torch import tensor, device", source)
+
+        libraries = {"/tmp/libb.so", "/tmp/liba.so"}
+        with patch.object(torch.ops, "loaded_libraries", libraries):
+            source = generate_compiler_repro_string(gm, args)
+            stable_source = generate_compiler_repro_string(
+                gm, args, stable_output=True
+            )
+
+        self.assertIn(
+            """import warnings
+for _lib in ['/tmp/liba.so', '/tmp/libb.so']:
+    try:
+        torch.ops.load_library(_lib)
+    except OSError as exc:
+        warnings.warn(f"Could not load custom op library {_lib!r}: {exc}")""",
+            source,
+        )
+        self.assertIn(
+            "# custom op libraries omitted due to stable_output=True", stable_source
+        )
+        for path in libraries:
+            self.assertNotIn(path, stable_source)
+
     def test_cast_model_to_fp64_dtype_args(self):
         # Test that dtype arguments are converted to fp64
 
