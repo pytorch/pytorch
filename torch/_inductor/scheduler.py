@@ -3049,8 +3049,9 @@ class BaseSchedulerNode:
         """
         Bytes this node reads, summed per buffer name. A node can read the same
         buffer through several deps (e.g. four split reads of one input), and
-        those are summed. Deps with no usable hint count as FALLBACK_DEP_SIZE so
-        that unbacked symbols do not make everything look free.
+        those are summed. Unbacked sizes are hinted with unbacked_symint_fallback;
+        deps that still size to 0 (e.g. no layout) count as FALLBACK_DEP_SIZE so
+        that they do not look free.
         """
         FALLBACK_DEP_SIZE = 10
         sizes: dict[str, int] = {}
@@ -10309,9 +10310,7 @@ class Scheduler:
                 candidates.append(
                     (
                         is_write_read,
-                        V.graph.sizevars.optimization_hint(
-                            lhs_dep.get_numel(), fallback=0
-                        ),
+                        V.graph.sizevars.optimization_hint(lhs_dep.get_numel()),
                         lhs_dep,
                         rhs_dep,
                     )
