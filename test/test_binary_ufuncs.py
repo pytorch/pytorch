@@ -30,6 +30,7 @@ from torch.testing._internal.common_device_type import (
     OpDTypes,
     ops,
     precisionOverride,
+    skipCPUIf,
     skipCUDAIfNotRocm,
     skipIf,
     skipMeta,
@@ -84,9 +85,24 @@ if TEST_SCIPY:
 _unsigned_int_types = (torch.uint16, torch.uint32, torch.uint64)
 
 
+def _check_contiguous_elementwise(test, device, dtype, sizes):
+    # Contiguous add, mul, clamp_min and a compare (bool output), plus a strided
+    # add (non-vectorized kernel), exactly against CPU.
+    def check(actual, expected):
+        test.assertEqual(actual, expected, atol=0, rtol=0)
+
+    for size in sizes:
+        a = make_tensor((size,), dtype=dtype, device="cpu", low=-8, high=8)
+        b = make_tensor((size,), dtype=dtype, device="cpu", low=-8, high=8)
+        a_d, b_d = a.to(device), b.to(device)
+        check(a_d + b_d, a + b)
+        check(a_d * b_d, a * b)
+        check(torch.clamp_min(a_d, 4), torch.clamp_min(a, 4))
+        check(a_d > b_d, a > b)
+        check(a_d[::2] + b_d[::2], a[::2] + b[::2])
+
+
 # TODO: update to use opinfos consistently
-
-
 @instantiate_parametrized_tests
 class TestBinaryUfuncs(TestCase):
     hw_classification = HardwareClassification.GENERIC
@@ -1043,6 +1059,129 @@ class TestBinaryUfuncsDevice(TestCase):
                 f"{broadcasted_shape}, although they are not broadcastable."
             )
             raise AssertionError(msg)
+
+    @skipCPUIf(True, "compares against CPU")
+    @dtypes(torch.float32, torch.bfloat16, torch.half)
+    def test_inner_dim_broadcast_special_values(self, device, dtype):
+        # Inner-dim broadcasts whose operands hold NaN, +-inf, -0, +-max and, for
+        # fp16, subnormals must match the CPU bit for bit. On ROCm, for bf16 and
+        # fp32 the GPU may instead return the result with subnormal inputs and
+        # results flushed to signed zero: depending on the compiler, ROCm
+        # elementwise kernels (trunk's included) flush fp32-range subnormals.
+        fi = torch.finfo(dtype)
+        extremes = [fi.max, -fi.max, fi.tiny, -fi.tiny]
+        normal = [0.0, -0.0, nan, inf, -inf, *extremes, 1.0, -2.25, 0.5]
+        subnormal = [fi.tiny / 4, -fi.tiny / 8] if dtype != torch.float32 else []
+
+        def fill(shape, seed):
+            gen = torch.Generator().manual_seed(seed)
+            t = torch.randn(shape, generator=gen).to(dtype)
+            s = torch.tensor(normal + subnormal, dtype=torch.float64).to(dtype)
+            flat = t.view(-1)
+            flat[::3] = s.repeat(flat.numel() // s.numel() + 1)[: flat[::3].numel()]
+            return t
+
+        int_dtype = torch.int32 if dtype == torch.float32 else torch.int16
+        fp32_tiny = torch.finfo(torch.float32).tiny
+
+        def bits(t):
+            return t.contiguous().view(int_dtype)
+
+        for rows, cols in ((7, 16), (5, 24), (300, 1536)):
+            x, row, col = fill((rows, cols), 0), fill((cols,), 1), fill((rows, 1), 2)
+            for name, op, args in (
+                ("x + row", torch.add, (x, row)),
+                ("x - col", torch.sub, (x, col)),
+                ("x * row", torch.mul, (x, row)),
+                ("col * x", torch.mul, (col, x)),
+            ):
+                expected = op(*args)
+                actual = op(*(a.to(device) for a in args)).cpu()
+                both_nan = actual.isnan() & expected.isnan()
+                same = (bits(actual) == bits(expected)) | both_nan
+                if torch.version.hip and dtype != torch.half:
+                    # Same op computed in fp32 with subnormal inputs and fp32
+                    # results flushed to signed zero, then rounded to dtype.
+                    def flush(t):
+                        signed_zero = torch.copysign(torch.zeros_like(t), t)
+                        return torch.where(t.abs() < fp32_tiny, signed_zero, t)
+
+                    ftz = flush(op(*(flush(a.float()) for a in args))).to(dtype)
+                    same |= (bits(actual) == bits(ftz)) | (actual.isnan() & ftz.isnan())
+                n_diff = (~same).sum().item()
+                msg = f"{name} [{rows},{cols}]: {n_diff} elements differ from CPU"
+                self.assertTrue(same.all(), msg=msg)
+
+    @skipCPUIf(True, "compares against CPU")
+    @dtypes(torch.float32, torch.bfloat16, torch.half, torch.bool)
+    def test_inner_dim_broadcast_2d(self, device, dtype):
+        # 2-D iterations whose operands are contiguous or broadcast along the
+        # inner dim, with shapes, row strides and offsets that do and do not
+        # allow vectorized access.
+        for rows, cols, layout in product(
+            (1, 7, 300), (8, 15, 64, 1536), ("contiguous", "strided_rows", "misaligned")
+        ):
+            if layout == "contiguous":
+                x = make_tensor((rows, cols), dtype=dtype, device=device)
+            elif layout == "strided_rows":
+                x = make_tensor((rows, 2 * cols), dtype=dtype, device=device)[:, :cols]
+            else:
+                x = make_tensor((rows, cols + 1), dtype=dtype, device=device)[:, 1:]
+            row = make_tensor((cols,), dtype=dtype, device=device)
+            col = make_tensor((rows, 1), dtype=dtype, device=device)
+            cond = make_tensor((rows, 1), dtype=torch.bool, device=device)
+            x_cpu, row_cpu, col_cpu, cond_cpu = (t.cpu() for t in (x, row, col, cond))
+            msg = f"{rows=} {cols=} {layout=}"
+            self.assertEqual(x + row, x_cpu + row_cpu, msg=msg)
+            self.assertEqual(row + x, row_cpu + x_cpu, msg=msg)
+            self.assertEqual(x * col, x_cpu * col_cpu, msg=msg)
+            expected = torch.where(cond_cpu, x_cpu, row_cpu)
+            self.assertEqual(torch.where(cond, x, row), expected, msg=msg)
+
+    @skipCPUIf(True, "compares against CPU")
+    @dtypes(torch.float32, torch.bfloat16, torch.half)
+    def test_inner_dim_broadcast_nd(self, device, dtype):
+        # N-D iterations whose operands are contiguous or broadcast along the
+        # inner dim, plus layouts that must fall back (rows or base pointers that
+        # are not vector-aligned, inner sizes that are not a vector multiple).
+        # Each result must match the same op on dense operands bit for bit (same
+        # functor per element) and the CPU result.
+        def check(op, *args, msg):
+            out = op(*args)
+            dense = [a.expand(out.shape).contiguous() for a in args]
+            self.assertEqual(out, op(*dense), msg=msg, atol=0, rtol=0)
+            self.assertEqual(out, op(*[a.cpu() for a in args]), msg=msg)
+
+        for b, r, c in product((1, 3), (7, 50), (8, 40, 64, 15)):
+            msg = f"{b=} {r=} {c=}"
+            x = make_tensor((b, 2, r, c), dtype=dtype, device=device)
+            cond = make_tensor((b, 1, r, c), dtype=torch.bool, device=device)
+            check(lambda m, t: torch.where(m, t, 0.0), cond, x, msg="where " + msg)
+            col = make_tensor((b, 2, r, 1), dtype=dtype, device=device)
+            check(torch.sub, x, col, msg="sub " + msg)
+            # [M, 4, 4, 1] x [M, 1, 4, C]: both operands broadcast in different dims.
+            gate = make_tensor((b, 4, 4, 1), dtype=dtype, device=device)
+            rows = make_tensor((b, 1, 4, c), dtype=dtype, device=device)
+            check(torch.mul, gate, rows, msg="mul " + msg)
+            # The same N-D shape with rows c + 3 elements apart and with a
+            # misaligned base pointer, which must fall back.
+            padded = make_tensor((b, 1, 4, c + 3), dtype=dtype, device=device)
+            check(torch.mul, gate, padded[..., :c], msg="mul strided rows " + msg)
+            flat = make_tensor((b * 4 * c + 1,), dtype=dtype, device=device)
+            misaligned = flat[1:].view(b, 1, 4, c)
+            check(torch.mul, gate, misaligned, msg="mul misaligned " + msg)
+            # Outer-product broadcast of two bool vectors.
+            u = make_tensor((b, r, 1), dtype=torch.bool, device=device)
+            v = make_tensor((b, 1, c), dtype=torch.bool, device=device)
+            check(torch.logical_and, u, v, msg="logical_and " + msg)
+            # Rows c + 3 elements apart (not vector-aligned) divided by a column.
+            num = make_tensor((b, r, c + 3), dtype=dtype, device=device)[..., :c]
+            den = make_tensor((b, r, 1), dtype=dtype, device=device, low=1, high=4)
+            check(torch.div, num, den, msg="div strided rows " + msg)
+            # Misaligned base pointer.
+            flat = make_tensor((b * r * c + 1,), dtype=dtype, device=device)
+            num = flat[1:].view(b, r, c)
+            check(torch.div, num, den, msg="div misaligned " + msg)
 
     def test_add_broadcast_empty(self, device):
         # empty + empty
@@ -2023,6 +2162,15 @@ class TestBinaryUfuncsDevice(TestCase):
             c = a + b
             for x, y, z in zip(a.tolist(), b.tolist(), c.tolist()):
                 self.assertEqual(x + y, z)
+
+    @onlyAccelerator
+    @dtypes(torch.bfloat16, torch.half, torch.float, torch.uint8, torch.int64)
+    def test_vectorized_elementwise_block_boundaries(self, device, dtype):
+        # Contiguous sizes around the vectorized kernel's block tile (the block
+        # size times 4 to 32 elements per thread, depending on the GPU and
+        # dtype), with full blocks, a short remainder and a long remainder.
+        sizes = [4095, 4096, 4097, 8191, 8192, 8193, 3 * 8192 + 17, (1 << 20) + 5]
+        _check_contiguous_elementwise(self, device, dtype, sizes)
 
     # Tests that device tensors on different devices cannot be used in the same
     # binary operation, and that device "scalars" cannot be used in the same
@@ -4866,6 +5014,96 @@ class TestChebyshevNanPropagationDevice(TestCase):
 
 class TestBinaryUfuncsCUDA(TestCase):
     hw_classification = HardwareClassification.CUDA
+
+    @skipCUDAIfNotRocm
+    @dtypes(torch.bfloat16, torch.half, torch.float, torch.uint8, torch.int64)
+    def test_vectorized_elementwise_multi_vector_threshold(self, device, dtype):
+        # Sizes on both sides of launch_vectorized_kernel's gfx1250 two-vector
+        # threshold t, and last-block remainders of 4 * 256 and 4 * 256 + 1, the
+        # edge of its rule for 16 elements per thread. 32768 and 256 mirror
+        # kMultiVectorMinNumelPerCU and num_threads() in CUDALoops.cuh.
+        props = torch.cuda.get_device_properties(device)
+        if "gfx1250" not in props.gcnArchName:
+            self.skipTest("the two-vector path is gfx1250-only")
+        t = 32768 * props.multi_processor_count
+        sizes = [t - 1, t, t + 1024, t + 1025, t + 3077]
+        _check_contiguous_elementwise(self, device, dtype, sizes)
+
+    @skipCUDAIfNotRocm
+    def test_inner_dim_broadcast_kernel_selection(self, device):
+        # Which kernel gpu_kernel_impl_nocast launches for inner-dim broadcasts
+        # on gfx1250; results alone cannot tell the kernels apart.
+        if "gfx1250" not in torch.cuda.get_device_properties(device).gcnArchName:
+            self.skipTest("the inner-broadcast kernels are gfx1250-only")
+
+        def kernels(op, *args):
+            activities = [torch.profiler.ProfilerActivity.CUDA]
+            with torch.profiler.profile(activities=activities) as prof:
+                op(*args)
+                torch.cuda.synchronize()
+            cuda = torch.autograd.DeviceType.CUDA
+            return " ".join(e.name for e in prof.events() if e.device_type == cuda)
+
+        def make(*shape, dtype=torch.bfloat16):
+            return make_tensor(shape, dtype=dtype, device=device)
+
+        two_d = "inner_broadcast_vectorized_elementwise_kernel"
+        n_d = "inner_broadcast_vectorized_nd_elementwise_kernel"
+        x, row = make(300, 1536), make(1536)
+        if not kernels(torch.add, x, row):
+            self.skipTest("the profiler records no kernels here")
+        u, v = make(3, 40, 1, dtype=torch.bool), make(3, 1, 40, dtype=torch.bool)
+        cases = (
+            ("2-D add", (torch.add, x, row), two_d),
+            ("2-D where", (torch.where, make(300, 1, dtype=torch.bool), x, row), two_d),
+            ("N-D mul", (torch.mul, make(8, 4, 4, 1), make(8, 1, 4, 64)), n_d),
+            ("N-D logical_and, 8-byte vectors", (torch.logical_and, u, v), n_d),
+        )
+        for name, (op, *args), kernel in cases:
+            names = kernels(op, *args)
+            self.assertTrue(names, msg=f"{name}: no kernels recorded")
+            self.assertIn(kernel, names, msg=name)
+        gate = make(8, 4, 4, 1)
+        misaligned_2d = make(300 * 1536 + 1)[1:].view(300, 1536)
+        misaligned_nd = make(8 * 4 * 64 + 1)[1:].view(8, 1, 4, 64)
+        i64, f64 = (make(300, 1536, dtype=t) for t in (torch.int64, torch.float64))
+        fallbacks = (
+            ("2-D misaligned", (torch.add, misaligned_2d, row)),
+            ("N-D misaligned", (torch.mul, gate, misaligned_nd)),
+            ("N-D padded rows", (torch.mul, gate, make(8, 1, 4, 67)[..., :64])),
+            ("2-D add int64", (torch.add, i64, i64[0])),
+            ("2-D add fp64", (torch.add, f64, f64[0])),
+        )
+        for name, (op, *args) in fallbacks:
+            names = kernels(op, *args)
+            self.assertTrue(names, msg=f"{name}: no kernels recorded")
+            self.assertNotIn("inner_broadcast_vectorized", names, msg=name)
+        # The kernels take 1, 2 or 4 vectors per thread so that the grid has at
+        # least 8 blocks of 256 threads per CU (a round, the blocks the GPU runs
+        # at a time) where it can, and split the vectors after the last whole
+        # round over up to a round of shorter blocks. Sizes one row around each
+        # vectors-per-thread switch, at whole rounds, one row above them (short
+        # last round) and most of a round above them (full-length last round),
+        # and a 2-row size, must take the kernel and match the same op on dense
+        # operands bit for bit.
+        cus = torch.cuda.get_device_properties(device).multi_processor_count
+        vecs_per_row = 1024 // 8  # bf16 rows of 1024 elements
+        switch_rows = [8 * cus * 256 * v // vecs_per_row for v in (2, 4)]
+        round_rows = switch_rows[1]  # one round of 4 vectors per thread
+        most = round_rows * 7 // 8
+        sizes = [2, *(r + d for r in switch_rows for d in (-1, 1))]
+        sizes += [k * round_rows + d for k in (1, 2) for d in (0, 1, most)]
+        for rows in sizes:
+            x, row = make(rows, 1024), make(1024)
+            gate, rows_nd = make(rows, 4, 4, 1), make(rows, 1, 4, 64)
+            for name, (op, *args), kernel in (
+                (f"2-D add, {rows} rows", (torch.add, x, row), two_d),
+                (f"N-D mul, {rows} rows", (torch.mul, gate, rows_nd), n_d),
+            ):
+                self.assertIn(kernel, kernels(op, *args), msg=name)
+                out = op(*args)
+                dense = [a.expand(out.shape).contiguous() for a in args]
+                self.assertEqual(out, op(*dense), msg=name, atol=0, rtol=0)
 
     @dtypes(torch.float16, torch.bfloat16)
     def test_copysign_nan_sign(self, device, dtype):

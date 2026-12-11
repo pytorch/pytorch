@@ -131,6 +131,7 @@ class Stream:
     device_type: _int
 
     device: _device  # The device of the stream
+    native_handle: _int
 
     @overload
     def __new__(
@@ -1229,6 +1230,15 @@ def _set_deterministic_algorithms(
     *,
     warn_only: _bool = ...,
 ) -> None: ...  # THPModule_setDeterministicAlgorithms
+def _get_deterministic_algorithms_default() -> (
+    tuple[_bool, _bool]
+): ...  # THPModule_deterministicAlgorithmsDefault
+def _get_deterministic_algorithms_override() -> (
+    tuple[_bool, _bool] | None
+): ...  # THPModule_deterministicAlgorithmsOverride
+def _set_deterministic_algorithms_override(
+    arg: tuple[_bool, _bool] | None,
+) -> None: ...  # THPModule_setDeterministicAlgorithmsOverride
 def _get_deterministic_fill_uninitialized_memory() -> (
     _bool
 ): ...  # THPModule_deterministicFillUninitializedMemory
@@ -1452,8 +1462,7 @@ def _get_fp32_precision_getter(backend: str, op: str, raw: bool = False) -> str:
 def _set_fp32_precision_setter(
     backend: str, op: str, precision: str, raw: bool = False
 ) -> str: ...
-def _ensureCUDADeviceGuardSet() -> None: ...
-def _ensureXPUDeviceGuardSet() -> None: ...
+def _ensureDeviceGuardSet(device_type: str) -> None: ...
 
 class _LinalgBackend:
     Default: _LinalgBackend
@@ -1793,6 +1802,9 @@ _after_autograd_keyset: DispatchKeySet
 
 class _SafeKernelFunction:
     def call_boxed(self, keyset: DispatchKeySet, *args, **kwargs) -> Any: ...
+    def _call_boxed_from_python_kernel(
+        self, keyset: DispatchKeySet, *args: Any, **kwargs: Any
+    ) -> Any: ...
     @property
     def op_handle(self) -> _DispatchOperatorHandle: ...
 
@@ -1986,6 +1998,7 @@ class _SchemaInfo:
     def add_argument_value(self, name: str, value: object) -> None: ...
     def add_argument_values(self, values: dict[str, object]) -> None: ...
 
+def _is_alias_of(lhs: object, rhs: object) -> _bool: ...
 def _overlaps(lhs: object, rhs: object) -> _bool: ...
 
 # Defined in torch/csrc/utils/init.cpp
@@ -2428,6 +2441,7 @@ def _nccl_reduce_scatter(
 def _rocm_is_backward_pass() -> _bool: ...
 def _cuda_tunableop_enable(val: _bool) -> None: ...
 def _cuda_tunableop_is_enabled() -> _bool: ...
+def _cuda_tunableop_is_managed() -> _bool: ...
 def _cuda_tunableop_tuning_enable(val: _bool) -> None: ...
 def _cuda_tunableop_tuning_is_enabled() -> _bool: ...
 def _cuda_tunableop_wildcard_fallback_enable(val: _bool) -> None: ...
@@ -2782,6 +2796,7 @@ class _XpuDeviceProperties:
     is_integrated_gpu: _bool
     total_memory: _int
     gpu_subslice_count: _int
+    xe_core_count: _int
     architecture: _int
     type: str
     uuid: Any
@@ -2808,6 +2823,10 @@ def _xpu_checkPoolLiveAllocations(
     mempool_id: tuple[_int, _int],
     expected_live_allocations: set,
 ) -> _bool: ...
+def _xpu_xpuCachingAllocator_raw_alloc(
+    size: _int,
+    queue_ptr: _int,
+) -> _int: ...
 def _xpu_xpuCachingAllocator_raw_delete(ptr: _int) -> None: ...
 def _xpu_has_standard_deleter(storage_ptr: _int) -> _bool: ...
 def _xpu_free_and_remove_deleter(storage_ptr: _int) -> None: ...
