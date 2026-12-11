@@ -1889,6 +1889,9 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
     # Currently, the only reason we need to plumb this bool is because
     # the synthetic base code prohibits more cases in the autograd case than the inference case.
     trace_joint: bool  # TODO: refactor trace_joint
+    # Indices of the inputs that the joint trace found mutated in the backward
+    # while overlapping another input; merge_view_inputs treats them as mutated.
+    inputs_mutated_in_bw: list[int] = field(default_factory=list)
     needs_post_compile: bool = True
     aliased_arg_idx_with_metadata_mutations: list[int] = field(default_factory=list)
     base_groups: dict[int, list[int]] = field(
@@ -1961,6 +1964,7 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
             flat_args_descs,
             fw_metadata.input_info,
             is_inference=is_inference,
+            inputs_mutated_in_bw=self.inputs_mutated_in_bw,
         )
 
         # Happy path: we don't need synthetic bases
@@ -2284,6 +2288,7 @@ def merge_view_inputs(
     *,
     # The autograd case currently has more restrictions than the inference case.
     is_inference: bool,
+    inputs_mutated_in_bw: list[int],
 ) -> tuple[list[Any], list[AOTInput], list[int | tuple[int, torch.Tensor]] | None]:
     if fwd_inputs_descs is None:
         fwd_inputs_descs = [DummyAOTInput(i) for i in range(len(fwd_inputs))]
@@ -2368,7 +2373,11 @@ def merge_view_inputs(
             f"expected len(fwd_inputs) == len(mutated_input_info), "
             f"got {len(fwd_inputs)} != {len(mutated_input_info)}"
         )
-    if not [info for info in mutated_input_info if info.mutates_data]:
+    mutates_data = [info.mutates_data for info in mutated_input_info]
+    fw_mutates_data = any(mutates_data)
+    for i in inputs_mutated_in_bw:
+        mutates_data[i] = True
+    if not any(mutates_data):
         # Return early when there are no mutations.
         return fwd_inputs, fwd_inputs_descs, None
     # Read once, so the two overlap guards below agree on it.
@@ -2399,7 +2408,7 @@ def merge_view_inputs(
         if len(aliased_input_indices) <= 1 or not any(
             # We only care about mutations that affect all aliases,
             # so metadata mutations on an input doesn't require us to do synthetic base handling.
-            mutated_input_info[inpt_idx].mutates_data
+            mutates_data[inpt_idx]
             for inpt_idx in aliased_input_indices
         ):
             other_args.extend(
@@ -2441,7 +2450,26 @@ def merge_view_inputs(
             if fwd_inputs[i]._base is not None
         ]
         error = _synthetic_base_error(aliased_input_indices, non_none_bases)
-        if error is not None:
+        if not any(mutated_input_info[i].mutates_data for i in aliased_input_indices):
+            # Mutated only in the backward. If there can't be a synthetic base
+            # (create_synthetic_base_metadata also requires uniform leaf-ness,
+            # and views regenerated from a base that doesn't require grad lose
+            # it), keep the inputs separate, which is only wrong if an alias is
+            # read after the mutation.
+            is_leaf = {mutated_input_info[i].is_leaf for i in aliased_input_indices}
+            base = non_none_bases[0][1] if non_none_bases else None
+            drops_grad = any(
+                fwd_inputs[i].requires_grad for i in aliased_input_indices
+            ) and (base is None or not base.requires_grad)
+            if error is not None or len(is_leaf) > 1 or drops_grad:
+                other_args.extend(
+                    fwd_inputs[curr_idx] for curr_idx in aliased_input_indices
+                )
+                other_args_descs.extend(
+                    fwd_inputs_descs[curr_idx] for curr_idx in aliased_input_indices
+                )
+                continue
+        elif error is not None:
             raise AssertionError(error)
         synthetic_base_desc: AOTInput
         if len(non_none_bases) == 0:
@@ -2491,7 +2519,7 @@ def merge_view_inputs(
             # We store just enough info here so that we can regenerate the view later.
             # Regeneration: curr_view._view_func(args[base_idx])
             inner_calling_convention_meta[curr_view_idx] = (base_idx, curr_view)
-    if use_partition_guard:
+    if use_partition_guard and fw_mutates_data:
         add_input_mutation_storage_overlap_partition_guard(aot_config, fwd_inputs)
     if len(base_args) == 0:
         if len(other_args) != len(fwd_inputs):
