@@ -50,6 +50,8 @@ if(USE_ROCM)
 
 else()
   c10d_add_test(BackoffTest.cpp LINK_LIBRARIES torch_cpu gtest_main INSTALL_TEST OFF)
+  # Checked at compile time, against the rdma-core headers if they exist.
+  c10d_add_test(IbVerbsAbiTest.cpp LINK_LIBRARIES torch_cpu gtest_main INSTALL_TEST OFF)
   c10d_add_test(FileStoreTest.cpp LINK_LIBRARIES torch_cpu gtest_main INSTALL_TEST ${INSTALL_TEST})
   c10d_add_test(TCPStoreTest.cpp LINK_LIBRARIES torch_cpu gtest_main INSTALL_TEST ${INSTALL_TEST})
   if(NOT WIN32)
