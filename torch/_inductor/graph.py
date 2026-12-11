@@ -471,7 +471,8 @@ class GraphLowering(torch.fx.Interpreter):
         self.graph_input_storage_offsets: dict[str, Expr] = {}
         self.inputs_with_negative_as_strided_offset: OrderedSet[str] = OrderedSet()
         self.symbolic_input_sources: dict[
-            sympy.Symbol, tuple[str, Literal["size", "stride"], int]
+            sympy.Symbol,
+            tuple[str, Literal["size", "stride", "storage_offset"], int | None],
         ] = {}
         self.partition_maps: list[GraphPartitionMap] | None = None
         # Whether graph partitioning left any partition outside a CUDA Graph.

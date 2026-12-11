@@ -905,14 +905,18 @@ class CppWrapperCpu(PythonWrapperCodegen):
         self,
         sym: sympy.Symbol,
         input_name: str,
-        kind: Literal["size", "stride"],
-        dim: int,
+        kind: Literal["size", "stride", "storage_offset"],
+        dim: int | None,
         bound_vars: OrderedSet[sympy.Symbol],
     ) -> None:
         if sym in bound_vars:
             return
-        accessor = "sizes" if kind == "size" else "strides"
-        self.prefix.writeline(f"int64_t {sym} = {input_name}.{accessor}()[{dim}];")
+        if kind == "storage_offset":
+            accessor = "storage_offset()"
+        else:
+            method = "sizes" if kind == "size" else "strides"
+            accessor = f"{method}()[{dim}]"
+        self.prefix.writeline(f"int64_t {sym} = {input_name}.{accessor};")
         bound_vars.add(sym)
         self.maybe_emit_replacement_aliases(sym, bound_vars)
 
