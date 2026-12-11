@@ -59,6 +59,8 @@ from ._fsdp_param import alloc_storage, FSDPParam, ParamModuleInfo, ShardedState
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from ._fsdp_state import FSDPStateContext
+
 
 logger = logging.getLogger("torch.distributed.fsdp.fully_shard")
 
@@ -200,9 +202,7 @@ class AllGatherState(NamedTuple):
 
 class ReduceScatterState(NamedTuple):
     # The reduce-scatter input, or for a single-rank group the reduce-dtype
-    # copies of the gradients. It can also hold the reduce output, casts, and
-    # sharded gradient buffers allocated on the current stream; then the event
-    # is the post-reduce event. See Note [Reduce buffers on the current stream].
+    # copies of the gradients
     buffers: torch.Tensor | list[torch.Tensor]
     event: torch.Event | None  # last use of the buffers (see foreach_reduce)
     allocation_stream: torch.Stream  # Owns the buffer allocations
@@ -224,8 +224,8 @@ class AllReduceState(NamedTuple):
     # sharded gradient buffers, see Note [Reduce buffers on the current stream].
     all_reduce_input: torch.Tensor | list[torch.Tensor]
     event: torch.Event | None  # all-reduce event
-    # The current stream with reduce_buffers_in_current_stream or held
-    # gradients, else None. See Note [Reduce buffers on the current stream].
+    # The current stream if reduce_buffers_in_current_stream allocated the
+    # held buffers there, else None
     allocation_stream: torch.Stream | None
 
 
@@ -233,6 +233,7 @@ class FSDPParamGroup:
     """This class represents a parameter group to communicate together."""
 
     _reduce_dtype: torch.dtype | None
+    _state_ctx: FSDPStateContext  # Set by the root's lazy init
 
     def __init__(
         self,
@@ -331,10 +332,6 @@ class FSDPParamGroup:
         # Whether to allocate the gradient reduction buffers on the current
         # stream, see Note [Reduce buffers on the current stream]
         self.reduce_buffers_in_current_stream: bool = False
-        # Whether a reduction used reduce_buffers_in_current_stream, so that a
-        # sharded gradient may be on the current stream. It stays set after the
-        # option is unset.
-        self._grads_maybe_on_current_stream: bool = False
         # Whether to unshard in backward: can be overridden by the user if the
         # parameters in this group are not needed for backward (e.g. embedding)
         self.unshard_in_backward: bool = True
@@ -900,47 +897,72 @@ class FSDPParamGroup:
                         partial_input = self._prepare_partial_reduce_output(
                             fsdp_params_with_grad, partial_sizes, reduce_dtype
                         )
-                self._grads_maybe_on_current_stream |= (
+                state_ctx = self._state_ctx
+                state_ctx.grads_maybe_on_current_stream |= (
                     self.reduce_buffers_in_current_stream
                 )
-                (
-                    reduce_buffers,
-                    reduce_scatter_event,
-                    post_reduce_stream,
-                    self._post_reduce_event,
-                    all_reduce_input,
-                    all_reduce_event,
-                    self._partial_reduce_output,
-                    all_reduce_allocation_stream,
-                ) = foreach_reduce(
-                    fsdp_params_with_grad,
-                    unsharded_grads,
-                    (
-                        # pyrefly: ignore [bad-argument-type]
-                        self._reduce_scatter_process_group
-                        if isinstance(self.mesh_info, FSDPMeshInfo)
-                        else None  # pyre-fixme[6]
-                    ),
-                    self.comm_ctx.reduce_scatter_stream,
-                    self._reduce_scatter_comm,
-                    reduce_dtype,
-                    self.device,
-                    self.gradient_divide_factor,
-                    (
-                        self._all_reduce_process_group
-                        if isinstance(self.mesh_info, DDPMeshInfo)
-                        else None
-                    ),
-                    all_reduce_stream,
-                    self.all_reduce_grads,
-                    partial_input,
-                    self._all_reduce_hook,
-                    self.force_sum_reduction_for_comms,
-                    prepare_reduce_scatter_inputs=self._prepare_reduce_scatter_inputs,
-                    all_reduce_comm=self._all_reduce_comm,
-                    reduce_buffers_in_current_stream=self.reduce_buffers_in_current_stream,
-                    grads_maybe_on_current_stream=self._grads_maybe_on_current_stream,
+                if (
+                    state_ctx.grads_maybe_on_current_stream
+                    and state_ctx.has_post_accumulate_grad_hooks is None
+                ):
+                    state_ctx.check_post_accumulate_grad_hooks(
+                        self.device_handle.current_stream()
+                    )
+                # A hook may free the gradients of any group, so a backward with
+                # hooks allocates nothing new on the current stream. See Note
+                # [Reduce buffers on the current stream].
+                reduce_buffers_in_current_stream = (
+                    self.reduce_buffers_in_current_stream
+                    and not state_ctx.has_post_accumulate_grad_hooks
                 )
+                try:
+                    (
+                        reduce_buffers,
+                        reduce_scatter_event,
+                        post_reduce_stream,
+                        self._post_reduce_event,
+                        all_reduce_input,
+                        all_reduce_event,
+                        self._partial_reduce_output,
+                        holds_reduce_buffers,
+                    ) = foreach_reduce(
+                        fsdp_params_with_grad,
+                        unsharded_grads,
+                        (
+                            # pyrefly: ignore [bad-argument-type]
+                            self._reduce_scatter_process_group
+                            if isinstance(self.mesh_info, FSDPMeshInfo)
+                            else None  # pyre-fixme[6]
+                        ),
+                        self.comm_ctx.reduce_scatter_stream,
+                        self._reduce_scatter_comm,
+                        reduce_dtype,
+                        self.device,
+                        self.gradient_divide_factor,
+                        (
+                            self._all_reduce_process_group
+                            if isinstance(self.mesh_info, DDPMeshInfo)
+                            else None
+                        ),
+                        all_reduce_stream,
+                        self.all_reduce_grads,
+                        partial_input,
+                        self._all_reduce_hook,
+                        self.force_sum_reduction_for_comms,
+                        prepare_reduce_scatter_inputs=self._prepare_reduce_scatter_inputs,
+                        all_reduce_comm=self._all_reduce_comm,
+                        reduce_buffers_in_current_stream=reduce_buffers_in_current_stream,
+                        grads_maybe_on_current_stream=state_ctx.grads_maybe_on_current_stream,
+                    )
+                except BaseException:
+                    # The comm streams may still use current-stream buffers that
+                    # are freed with the exception, or held gradients that
+                    # reset_iter_state releases
+                    if reduce_buffers_in_current_stream or state_ctx.held_grads:
+                        current_stream = self.device_handle.current_stream()
+                        current_stream.wait_stream(self.comm_ctx.reduce_scatter_stream)
+                        current_stream.wait_stream(all_reduce_stream)
+                    raise
                 self.comm_ctx._last_post_reduce_events[post_reduce_stream] = (
                     self._post_reduce_event
                 )
@@ -996,7 +1018,9 @@ class FSDPParamGroup:
                     self._all_reduce_state = AllReduceState(
                         all_reduce_input,
                         all_reduce_event,
-                        all_reduce_allocation_stream,
+                        self.device_handle.current_stream()
+                        if holds_reduce_buffers
+                        else None,
                     )
 
     def finalize_backward(self):

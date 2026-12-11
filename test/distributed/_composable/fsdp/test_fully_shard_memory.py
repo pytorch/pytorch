@@ -17,8 +17,9 @@ from torch.distributed.fsdp import (
     MixedPrecisionPolicy,
     OffloadPolicy,
 )
+from torch.distributed.fsdp._fully_shard import _fsdp_collectives
 from torch.distributed.fsdp._fully_shard._fsdp_collectives import DefaultReduceScatter
-from torch.distributed.tensor import init_device_mesh, Shard
+from torch.distributed.tensor import DTensor, init_device_mesh, Shard
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_fsdp import FSDPTestContinuous, get_devtype
 from torch.testing._internal.common_utils import (
@@ -403,9 +404,10 @@ class TestFullyShardMemory(FSDPTestContinuous):
     ):
         if partial_reduce and mesh_name == "fsdp":
             return
-        # With 2 shards, Shard(1) pads the 15-column weights on rank 1, so both
-        # models have a group that mixes padded and unpadded gradients. With
-        # all_padded_group, the last group pads all of its gradients.
+        # With 2 shards, Shard(1) gives rank 0 eight of the 15 columns and rank
+        # 1 seven, padded to eight. So on rank 1, both models have a group that
+        # mixes padded and unpadded gradients, and with all_padded_group, the
+        # last group pads all of its gradients.
         if all_padded_group:
             model = nn.Sequential(
                 nn.Linear(15, 16), nn.Linear(16, 15), nn.Linear(15, 8, bias=False)
@@ -427,9 +429,6 @@ class TestFullyShardMemory(FSDPTestContinuous):
             fully_shard(layer, **fsdp_kwargs)
         fully_shard(model, **fsdp_kwargs)
         model.set_reduce_buffers_in_current_stream(reduce_buffers_in_current_stream)
-        # Keep the reduce-scatter state of every group for the check after the
-        # third backward. Root lazy init reads this value.
-        model.set_reduce_scatter_max_input_buffers(len(model))
         if all_reduce_hook:
             for layer in model:
                 layer.set_all_reduce_hook(lambda tensor: None)
@@ -484,56 +483,37 @@ class TestFullyShardMemory(FSDPTestContinuous):
             return
         # Without an all-reduce or all-reduce hook, the temporaries are also
         # on the current stream, so nothing is allocated on the reduce-scatter
-        # stream. A cast buffer whose
-        # gradients all need padding stays there.
+        # stream. A cast buffer whose gradients all need padding stays there,
+        # which happens only on rank 1.
         if (
             mesh_name == "fsdp"
             and not all_reduce_hook
-            and not (all_padded_group and reduce_dtype == torch.bfloat16)
+            and not (
+                all_padded_group and reduce_dtype == torch.bfloat16 and self.rank == 1
+            )
         ):
             rs_stream = model._get_fsdp_state()._comm_ctx.reduce_scatter_stream
             self.assertFalse(
                 any(s["stream"] == rs_stream.cuda_stream for s in segments)
             )
-        # Another backward adds into the gradients on the post-reduce stream. A
-        # post-accumulate-grad hook of a later group may free them meanwhile, so
-        # a state must hold them until the current stream waits. Manual
-        # finalization keeps the states alive after backward, but defers the
-        # reduction of the first layer, whose input needs no gradient.
-        groups = [
-            group
-            for module in (*model, model)
-            for group in module._get_fsdp_state()._fsdp_param_groups
-        ]
+        # In a backward with a post-accumulate-grad hook, FSDP holds the
+        # gradients that the option allocated until the current stream waits
+        # for the reduction, which manual finalization defers
         grad_ptrs = {
-            fsdp_param: fsdp_param.sharded_param.grad.to_local()
-            .untyped_storage()
-            .data_ptr()
-            for group in groups
-            for fsdp_param in group.fsdp_params
+            fsdp_param.sharded_param.grad.to_local().untyped_storage().data_ptr()
+            for module in (*model, model)
+            for param_group in module._get_fsdp_state()._fsdp_param_groups
+            for fsdp_param in param_group.fsdp_params
         }
+        handle = model[0].weight.register_post_accumulate_grad_hook(lambda _: None)
         model.set_manual_backward_finalization(True)
         model(torch.randn(4, 15, device=device_type)).sum().backward()
-        if mesh_name == "fsdp" and not all_reduce_hook:
-            comm_ctx = model._get_fsdp_state()._comm_ctx
-            states = [
-                (state.param_group, state.buffers)
-                for state in reversed(comm_ctx.reduce_scatter_states)
-            ]
-        else:
-            states = [
-                (group, group._all_reduce_state.all_reduce_input)
-                for group in groups
-                if group._all_reduce_state is not None
-            ]
-        self.assertEqual([group for group, _ in states], groups[1:])
-        for group, buffers in states:
-            if isinstance(buffers, torch.Tensor):
-                buffers = [buffers]
-            held_ptrs = {buffer.untyped_storage().data_ptr() for buffer in buffers}
-            for fsdp_param in group.fsdp_params:
-                self.assertIn(grad_ptrs[fsdp_param], held_ptrs)
+        state_ctx = model._get_fsdp_state()._state_ctx
+        held_ptrs = {grad.untyped_storage().data_ptr() for grad in state_ctx.held_grads}
+        self.assertEqual(held_ptrs, grad_ptrs)
         model.finalize_backward()
+        self.assertEqual(state_ctx.held_grads, [])
+        handle.remove()
 
     def _get_peak_active_memory_mb(self) -> int:
         mem_stats = torch.get_device_module(device_type).memory_stats()
@@ -567,11 +547,14 @@ class TestFullyShardMemory(FSDPTestContinuous):
     @skip_if_lt_x_gpu(2)
     @unittest.skipIf(not TEST_CUDA, "Uses torch.cuda._sleep")
     def test_grad_freed_by_hook_with_reduce_buffers_in_current_stream(self):
-        """A backward without hooks allocates the sharded gradients on the
-        current stream. In a later backward, a post-accumulate-grad hook frees
-        each gradient while a slow reduce-scatter still has to add into it. The
-        current stream must not reuse that memory before the add and the hook
-        finish."""
+        """Post-accumulate-grad hooks free gradients while a slow reduce-scatter
+        still has to use them. With free_own_grad, each hook frees its own
+        gradient, which a backward without hooks allocated. With
+        optimizer_step, a hook on one group runs an optimizer step and
+        zero_grad over the whole model, which frees the gradients of the other
+        groups. With ignored_param, a hook on a parameter that FSDP ignores
+        frees the gradients of a group. The current stream must not reuse that
+        memory before the reduction and the hook finish."""
         meshes = {
             "fsdp": init_device_mesh(device_type.type, (2,)),
             "hsdp_1x2": init_device_mesh(
@@ -579,27 +562,52 @@ class TestFullyShardMemory(FSDPTestContinuous):
             ),
         }
         self.run_subtests(
-            {"mesh_name": list(meshes)},
-            lambda mesh_name: self._test_grad_freed_by_hook(meshes[mesh_name]),
+            {
+                "mesh_name": list(meshes),
+                "hook_kind": ["free_own_grad", "optimizer_step", "ignored_param"],
+            },
+            lambda mesh_name, hook_kind: self._test_grad_freed_by_hook(
+                meshes[mesh_name], hook_kind
+            ),
         )
 
-    def _test_grad_freed_by_hook(self, mesh):
+    def _test_grad_freed_by_hook(self, mesh, hook_kind: str):
         dim = 2048
         sleep_cycles = int(100 * get_cycles_per_ms())
-        overwrite_numels: list[int] = []
+        # (data_ptr, nbytes) of the storages that the hooks free
+        freed_storages: list[tuple[int, int]] = []
+        reusable_storages: list[int] = []
         kept: list[torch.Tensor] = []
 
         class OverwriteFreedMemory(torch.autograd.Function):
-            # Stands in for the next layer's backward: allocates on the current
-            # stream, where a freed gradient block may be reused, and writes it
+            # Stands in for the next layer's backward: checks that the current
+            # stream cannot reuse a freed gradient block yet, then allocates on
+            # the current stream and writes the memory
             @staticmethod
             def forward(ctx, x):
                 return x.clone()
 
             @staticmethod
             def backward(ctx, grad):
-                for numel in overwrite_numels:
-                    kept.append(torch.full((numel,), 777.0, device=grad.device))
+                current_stream = torch.cuda.current_stream().cuda_stream
+                segments = torch.cuda.memory_snapshot()
+                for ptr, nbytes in freed_storages:
+                    for segment in segments:
+                        offset = ptr - segment["address"]
+                        if not 0 <= offset < segment["total_size"]:
+                            continue
+                        (block,) = (
+                            b
+                            for b in segment["blocks"]
+                            if 0 <= ptr - b["address"] < b["size"]
+                        )
+                        if (
+                            segment["stream"] == current_stream
+                            and block["state"] != "active_allocated"
+                        ):
+                            reusable_storages.append(ptr)
+                    kept.append(torch.full((nbytes // 4,), 777.0, device=grad.device))
+                freed_storages.clear()
                 return grad
 
         class OverwriteModule(nn.Module):
@@ -611,54 +619,280 @@ class TestFullyShardMemory(FSDPTestContinuous):
                 torch.cuda._sleep(sleep_cycles)
                 return super().__call__(*args, **kwargs)
 
-        def run(with_hooks: bool) -> dict[str, torch.Tensor]:
+        class Scale(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = nn.Parameter(torch.ones(dim))
+
+            def forward(self, x):
+                return x * self.weight
+
+        def free_grads(params) -> None:
+            for param in params:
+                if param.grad is not None:
+                    storage = param.grad.to_local().untyped_storage()
+                    freed_storages.append((storage.data_ptr(), storage.nbytes()))
+                    param.grad = None
+
+        def run(reduce_buffers_in_current_stream: bool) -> dict[str, torch.Tensor]:
             # Free the blocks of the previous run, which could take the
             # overwrite allocations
             gc.collect()
             torch.cuda.empty_cache()
             torch.manual_seed(0)
             layers = nn.ModuleList(nn.Linear(dim, dim) for _ in range(3))
-            model = nn.Sequential(
-                layers[0], OverwriteModule(), layers[1], OverwriteModule(), layers[2]
-            ).to(device_type)
+            modules = [layers[0], OverwriteModule(), layers[1], OverwriteModule()]
+            ignored_params = set()
+            if hook_kind == "ignored_param":
+                # In backward, layers[2] reduces before the hook of
+                # scale.weight runs, and the overwrite comes after it
+                scale = Scale()
+                modules.append(scale)
+                ignored_params.add(scale.weight)
+            model = nn.Sequential(*modules, layers[2]).to(device_type)
             for layer in layers:
                 fully_shard(layer, mesh=mesh)
-            fully_shard(model, mesh=mesh)
-            model.set_reduce_buffers_in_current_stream(True)
+            fully_shard(model, mesh=mesh, ignored_params=ignored_params)
+            model.set_reduce_buffers_in_current_stream(reduce_buffers_in_current_stream)
             for module in (*layers, model):
                 module.set_custom_reduce_scatter(SlowReduceScatter())
             torch.manual_seed(1 + self.rank)
             inputs = [torch.randn(32, dim, device=device_type) for _ in range(2)]
-            model(inputs[0]).sum().backward()
-            torch.cuda.synchronize()
-            grads: dict[str, torch.Tensor] = {}
-            if with_hooks:
+            tensors: dict[str, torch.Tensor] = {}
+            if hook_kind == "free_own_grad":
+                # The first backward has no hooks, so it allocates the
+                # gradients that the hooks of the second backward free
+                model(inputs[0]).sum().backward()
+                torch.cuda.synchronize()
 
                 def make_hook(name):
                     def hook(param):
-                        grads[name] = param.grad.to_local().clone()
-                        param.grad = None
+                        tensors[f"{name}.grad"] = param.grad.to_local().clone()
+                        free_grads([param])
 
                     return hook
 
                 for name, param in model.named_parameters():
                     param.register_post_accumulate_grad_hook(make_hook(name))
-                overwrite_numels.append(
-                    layers[2].weight.grad.to_local().untyped_storage().nbytes() // 4
+            elif hook_kind == "ignored_param":
+                model(inputs[0]).sum().backward()
+                torch.cuda.synchronize()
+                scale.weight.register_post_accumulate_grad_hook(
+                    lambda _: free_grads(layers[2].parameters())
                 )
+            else:
+                # layers[2] reduces before the hook of layers[1].weight frees its
+                # gradients, and layers[0] after it
+                optim = torch.optim.SGD(model.parameters(), lr=0.1, foreach=True)
+
+                def hook(_):
+                    optim.step()
+                    free_grads(model.parameters())
+
+                layers[1].weight.register_post_accumulate_grad_hook(hook)
+                model(inputs[0]).sum().backward()
             model(inputs[1]).sum().backward()
             torch.cuda.synchronize()
-            overwrite_numels.clear()
+            freed_storages.clear()
             kept.clear()
-            if not with_hooks:
-                for name, param in model.named_parameters():
-                    grads[name] = param.grad.to_local().clone()
-            return grads
+            for name, param in model.named_parameters():
+                if not isinstance(param, DTensor):  # ignored parameter
+                    continue
+                tensors[name] = param.to_local().clone()
+                if param.grad is not None:
+                    tensors[f"{name}.grad"] = param.grad.to_local().clone()
+            return tensors
 
-        expected = run(with_hooks=False)
-        actual = run(with_hooks=True)
-        for name, grad in expected.items():
-            self.assertEqual(actual[name], grad, msg=f"{name} differs")
+        expected = run(reduce_buffers_in_current_stream=False)
+        actual = run(reduce_buffers_in_current_stream=True)
+        self.assertEqual(reusable_storages, [])
+        self.assertEqual(actual.keys(), expected.keys())
+        for name, tensor in expected.items():
+            self.assertEqual(actual[name], tensor, msg=f"{name} differs")
+
+    # This test is CUDA-specific because it relies on torch.cuda._sleep.
+    @skip_if_lt_x_gpu(2)
+    @unittest.skipIf(not TEST_CUDA, "Uses torch.cuda._sleep")
+    def test_hook_exception_with_reduce_buffers_in_current_stream(self):
+        """An all-reduce hook or a post-accumulate-grad hook queues a slow
+        write to a current-stream buffer on its stream and raises. The buffer
+        is the reduce output, or a gradient that a backward without hooks
+        allocated. After reset_iter_state, a new allocation that reuses the
+        buffer must not be overwritten."""
+        self.run_subtests(
+            {"hook_kind": ["all_reduce_hook", "post_accumulate_grad_hook"]},
+            self._test_hook_exception,
+        )
+
+    def _test_hook_exception(self, hook_kind: str):
+        dim = 2048
+        sleep_cycles = int(100 * get_cycles_per_ms())
+        gc.collect()
+        torch.cuda.empty_cache()
+        model = nn.Sequential(*(nn.Linear(dim, dim) for _ in range(2)))
+        model.to(device_type)
+        for layer in model:
+            fully_shard(layer)
+        fully_shard(model)
+        model.set_reduce_buffers_in_current_stream(True)
+        inp = torch.randn(32, dim, device=device_type)
+        # Load the kernels below now: loading a kernel module on first use can
+        # synchronize the device and hide the race
+        torch.full((1,), 777.0, device=device_type).add_(1)
+        # (data_ptr, nbytes) of the buffer that the hook writes
+        storages: list[tuple[int, int]] = []
+
+        def write_and_raise(tensor: torch.Tensor) -> None:
+            storage = tensor.untyped_storage()
+            storages.append((storage.data_ptr(), storage.nbytes()))
+            torch.cuda._sleep(sleep_cycles)
+            tensor.add_(1)
+            raise RuntimeError("hook failed")
+
+        if hook_kind == "all_reduce_hook":
+            model[1].set_all_reduce_hook(write_and_raise)
+        else:
+            model(inp).sum().backward()
+            model[1].weight.register_post_accumulate_grad_hook(
+                lambda param: write_and_raise(param.grad.to_local())
+            )
+        with self.assertRaisesRegex(RuntimeError, "hook failed"):
+            model(inp).sum().backward()
+        model.reset_iter_state()
+        ((ptr, nbytes),) = storages
+        # Same-size blocks may also be free, so allocate until one reuses the
+        # buffer
+        overwrites = []
+        while not any(t.data_ptr() == ptr for t in overwrites):
+            self.assertLess(len(overwrites), 16)
+            overwrites.append(torch.full((nbytes // 4,), 777.0, device=device_type))
+        torch.cuda.synchronize()
+        for tensor in overwrites:
+            self.assertTrue(torch.all(tensor == 777.0))
+
+    # This test is CUDA-specific because it relies on torch.cuda._sleep.
+    @skip_if_lt_x_gpu(2)
+    @unittest.skipIf(not TEST_CUDA, "Uses torch.cuda._sleep")
+    def test_slow_reduction_with_reduce_buffers_in_current_stream(self):
+        """The reduce-scatters and the accumulations into the gradients are
+        slow, and the current stream fills new allocations while they run. The
+        buffers that the option allocates on the current stream must stay held
+        until the comm streams finish with them:
+        - accumulate: bf16 reduce into existing fp32 gradients over 4
+          microbatches. The cast copies are temporaries that the accumulation
+          reads.
+        - async_wait_side_stream: HSDP with finalize_backward(async_op=True)
+          and wait() on a side stream, after which the current stream
+          allocates.
+        Gradients and parameters must match the option off, and no fill may be
+        overwritten."""
+        self.run_subtests(
+            {"case": ["accumulate", "async_wait_side_stream"]},
+            self._test_slow_reduction,
+        )
+
+    def _test_slow_reduction(self, case: str):
+        dim = 1024
+        sleep_cycles = int(10 * get_cycles_per_ms())
+        is_async = case == "async_wait_side_stream"
+        if is_async:
+            mesh = init_device_mesh(
+                device_type.type, (1, 2), mesh_dim_names=("replicate", "shard")
+            )
+        else:
+            mesh = init_device_mesh(device_type.type, (2,))
+        num_microbatches = 1 if is_async else 4
+        mp_policy = MixedPrecisionPolicy(
+            param_dtype=torch.bfloat16, reduce_dtype=torch.bfloat16
+        )
+        fills: list[torch.Tensor] = []
+
+        def fill_current_stream() -> None:
+            # Sizes of one group's gradient buffers and their halves
+            for numel in (dim * dim, dim * (dim + 1)):
+                for fill_numel in (numel, numel // 2, numel // 4):
+                    fills.append(torch.full((fill_numel,), 777.0, device=device_type))
+
+        class Fill(torch.autograd.Function):
+            # Stands in for the next layer's backward
+            @staticmethod
+            def forward(ctx, x):
+                return x.view_as(x)
+
+            @staticmethod
+            def backward(ctx, grad):
+                fill_current_stream()
+                return grad
+
+        class FillModule(nn.Module):
+            def forward(self, x):
+                return Fill.apply(x)
+
+        class SlowReduceScatter(DefaultReduceScatter):
+            def __call__(self, *args, **kwargs):
+                torch.cuda._sleep(sleep_cycles)
+                return super().__call__(*args, **kwargs)
+
+        accumulate_sharded_grad = _fsdp_collectives._accumulate_sharded_grad
+
+        def slow_accumulate_sharded_grad(*args, **kwargs):
+            torch.cuda._sleep(sleep_cycles)
+            return accumulate_sharded_grad(*args, **kwargs)
+
+        def run(reduce_buffers_in_current_stream: bool) -> dict[str, torch.Tensor]:
+            gc.collect()
+            torch.cuda.empty_cache()
+            torch.manual_seed(0)
+            layers = nn.ModuleList(
+                [nn.Linear(dim, dim), nn.Linear(dim, dim + 1), nn.Linear(dim + 1, dim)]
+            )
+            model = nn.Sequential(
+                layers[0], FillModule(), layers[1], FillModule(), layers[2]
+            ).to(device_type)
+            for module in (*layers, model):
+                fully_shard(module, mesh=mesh, mp_policy=mp_policy)
+                module.set_custom_reduce_scatter(SlowReduceScatter())
+            model.set_reduce_buffers_in_current_stream(reduce_buffers_in_current_stream)
+            model.set_manual_backward_finalization(is_async)
+            optim = torch.optim.SGD(model.parameters(), lr=0.1, foreach=True)
+            torch.manual_seed(1 + self.rank)
+            inputs = [
+                torch.randn(256, dim, device=device_type)
+                for _ in range(num_microbatches)
+            ]
+            tensors: dict[str, torch.Tensor] = {}
+            for step in range(3):
+                for inp in inputs:
+                    model(inp).float().pow(2).mean().backward()
+                if is_async:
+                    handle = model.finalize_backward(async_op=True)
+                    side_stream = torch.cuda.Stream()
+                    side_stream.wait_stream(torch.cuda.current_stream())
+                    with torch.cuda.stream(side_stream):
+                        handle.wait()
+                    fill_current_stream()
+                    torch.cuda.current_stream().wait_stream(side_stream)
+                torch.cuda.synchronize()
+                for name, param in model.named_parameters():
+                    tensors[f"step{step}.{name}.grad"] = param.grad.to_local().clone()
+                optim.step()
+                # Keep the gradients so the next step accumulates into them
+                optim.zero_grad(set_to_none=False)
+            for name, param in model.named_parameters():
+                tensors[name] = param.to_local().clone()
+            return tensors
+
+        with mock.patch.object(
+            _fsdp_collectives,
+            "_accumulate_sharded_grad",
+            slow_accumulate_sharded_grad,
+        ):
+            expected = run(reduce_buffers_in_current_stream=False)
+            actual = run(reduce_buffers_in_current_stream=True)
+        torch.cuda.synchronize()
+        self.assertTrue(all(torch.all(fill == 777.0) for fill in fills))
+        for name, tensor in expected.items():
+            self.assertEqual(actual[name], tensor, msg=f"{name} differs")
 
 
 class TestFullyShardHSDPSyncCorrectness(FSDPTestContinuous):

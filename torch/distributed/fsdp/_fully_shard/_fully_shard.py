@@ -1032,18 +1032,12 @@ class FSDPModule:
         helps only when the reduce-scatter is exposed.
 
         With :meth:`set_reduce_buffers_in_current_stream`, and without an
-        all-reduce, an all-reduce hook, post-accumulate-grad hooks, or CPU
-        offload, each retained entry also holds the reduce-scatter output and
-        the cast and padding copies, which FSDP allocates on the compute
-        stream. The entry is then released after the post-reduce ops
-        (division, casts, accumulation) finish, not only the reduce-scatter.
-
-        Each entry also holds the existing sharded gradients that the
-        post-reduce ops add into, if :meth:`set_reduce_buffers_in_current_stream`
-        allocated them on the current stream, even if it is unset later. It
-        holds them until those ops and any post-accumulate-grad hooks finish.
-        With an all-reduce or all-reduce hook, FSDP holds them with the
-        all-reduce buffer instead.
+        all-reduce, an all-reduce hook, CPU offload, or post-accumulate-grad
+        hooks in the backward, each retained entry also holds the
+        reduce-scatter output and the cast and padding copies, which FSDP
+        allocates on the compute stream. The entry is then released after the
+        post-reduce ops (division, casts, accumulation) finish, not only the
+        reduce-scatter.
 
         Args:
             max_input_buffers (int): Max reduce-scatter input buffers retained in
@@ -1241,21 +1235,27 @@ class FSDPModule:
         the dtype cast and padding copies, and the sharded gradients that FSDP
         creates can reuse memory that the current stream freed, e.g.
         activations. FSDP holds these buffers until the current stream waits
-        for the reduction to finish. After a non-last microbatch backward
-        without manual backward finalization, the current stream waits for the
-        last reductions before the next forward, which can reduce overlap with
-        a separate reduce-scatter group.
-        Some buffers stay on FSDP's streams: all of them with CPU offload or
-        post-accumulate-grad hooks (e.g. optimizer in backward); the
-        reduce-scatter output of an HSDP backward that skips the all-reduce;
-        with an all-reduce or all-reduce hook, the copies unless they become
-        new gradients; and the cast buffer of a run where every parameter
-        needs padding.
-        The sharded gradients then belong to the current stream: if you use
-        them on another stream, make the current stream wait on that stream
-        before dropping them. While a later backward adds into the gradients
-        that this option allocated, FSDP holds them, even if this is unset
-        later.
+        for the reduction to finish. A buffer that does not become a gradient,
+        e.g. a cast copy that is accumulated into an existing gradient, stays
+        alive until the next FSDP module's reduction, which can raise peak
+        active memory by one module's reduce buffers. After a non-last
+        microbatch backward, the buffers of the last reductions stay alive
+        through the next forward.
+        Some buffers stay on FSDP's streams: all new buffers of a backward in
+        which a parameter of the root module has a post-accumulate-grad hook
+        (e.g. optimizer in backward), since a hook may free the gradients of
+        any FSDP module; all of them with CPU offload; the reduce-scatter
+        output of an HSDP backward that skips the all-reduce; with an
+        all-reduce or all-reduce hook, the copies of an FSDP module unless all
+        of its gradients are ``None``; and the cast buffer of a run where every
+        parameter needs padding. In a backward with such hooks, FSDP holds the
+        existing gradients that this option allocated until the current stream
+        waits for the reduction, even if this is unset later.
+        The sharded gradients belong to the current stream: if you use them on
+        another stream, make the current stream wait on that stream before
+        dropping them. Before FSDP waits for the reduction, only
+        post-accumulate-grad hooks of the root module's parameters may free
+        them.
 
         This helps when the sharded gradients are created after the activation
         peak, e.g. in eager mode with gradient accumulation and deferred
