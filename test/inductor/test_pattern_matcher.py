@@ -1066,6 +1066,18 @@ class TestPatternMatcher(TestCase):
         joint_graph.joint_graph_passes(gm)
         self.assertEqual(count_calls(gm.graph), 2)
 
+    @parametrize("dtype", [torch.float16, torch.bfloat16])
+    def test_pointless_convert_keeps_float64_through_float32(self, dtype):
+        # Like eager, it rounds twice, unlike a direct conversion.
+        def fn(x):
+            return convert(convert(x, torch.float32), dtype)
+
+        x = torch.randn(8, device=GPU_TYPE, dtype=torch.float64)
+        gm = make_fx(fn)(x)
+        with inductor_config.patch(emulate_precision_casts=False):
+            joint_graph.joint_graph_passes(gm)
+        self.assertEqual(count_calls(gm.graph), 2)
+
     def _run_reuse_dtype_conversions(
         self,
         gm: torch.fx.GraphModule,
