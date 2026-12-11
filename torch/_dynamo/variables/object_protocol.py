@@ -2648,10 +2648,8 @@ def generic_getattr(
     if obj.is_tensor() and name == "_grad":
         name = "grad"
 
-    # Side effects: check for pending attribute mutations. A cell's pending
-    # cell_contents is its storage, read by the cell_contents getset.
-    is_cell = isinstance(obj, variables.CellVariable)
-    if not is_cell and tx.output.side_effects.has_pending_mutation_of_attr(obj, name):
+    # Side effects: check for pending attribute mutations.
+    if tx.output.side_effects.has_pending_mutation_of_attr(obj, name):
         if not isinstance(obj, variables.UserDefinedObjectVariable):
             is_module = isinstance(obj, variables.PythonModuleVariable)
             value = tx.output.side_effects.load_attr(obj, name, deleted_ok=is_module)
