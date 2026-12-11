@@ -1,3 +1,4 @@
+#include <c10/util/env.h>
 #include <c10/util/flat_hash_map.h>
 #include <c10/util/hash.h>
 #include <c10/util/irange.h>
@@ -2421,8 +2422,60 @@ class DeviceCachingAllocator {
 
 static void local_raw_delete(void* ptr);
 
+// One USM allocation per tensor lets memory checkers see overruns and
+// use-after-free that cached segments hide.
+static bool forceUncachedAllocator() {
+  static bool force_uncached =
+      c10::utils::check_env("PYTORCH_NO_XPU_MEMORY_CACHING") == true;
+  return force_uncached;
+}
+
+static void* uncached_allocate(
+    size_t size,
+    DeviceIndex device,
+    const sycl::queue& queue) {
+  // Graphs keep their memory alive through the caching allocator's pools.
+  TORCH_CHECK(
+      queue.ext_oneapi_get_state() !=
+          sycl::ext::oneapi::experimental::queue_state::recording,
+      "XPU graph capture requires the XPU caching allocator, but it is disabled.");
+  void* ptr = sycl::aligned_alloc_device(
+      kDeviceAlignment,
+      size,
+      xpu::get_raw_device(device),
+      xpu::get_device_context());
+  TORCH_CHECK_WITH(
+      OutOfMemoryError,
+      ptr,
+      "XPU out of memory. Tried to allocate ",
+      format_size(size),
+      " with the caching allocator disabled.");
+  const c10::impl::PyInterpreter* interp = c10::impl::GPUTrace::get_trace();
+  if (interp) [[unlikely]] {
+    (*interp)->trace_gpu_memory_allocation(
+        c10::kXPU, reinterpret_cast<uintptr_t>(ptr));
+  }
+  return ptr;
+}
+
+static void uncached_delete(void* ptr) {
+  if (!ptr) {
+    return;
+  }
+  const c10::impl::PyInterpreter* interp = c10::impl::GPUTrace::get_trace();
+  if (interp) [[unlikely]] {
+    (*interp)->trace_gpu_memory_deallocation(
+        c10::kXPU, reinterpret_cast<uintptr_t>(ptr));
+  }
+  // Queue usage isn't tracked, so wait for the whole device.
+  c10::xpu::syncStreamsOnDevice(c10::xpu::get_device_idx_from_pointer(ptr));
+  sycl::free(ptr, xpu::get_device_context());
+}
+
 class NativeCachingAllocator : public XPUAllocator {
  private:
+  bool enable_ = true;
+
   alignas(hardware_destructive_interference_size) std::mutex mutex;
   ska::flat_hash_map<void*, Block*> allocated_blocks;
   c10::ApproximateClockToUnixTimeConverter clock_converter;
@@ -2537,6 +2590,14 @@ class NativeCachingAllocator : public XPUAllocator {
     return !device_allocators.empty();
   }
 
+  void enable(bool value) override {
+    enable_ = value;
+  }
+
+  bool isEnabled() const override {
+    return enable_ && !forceUncachedAllocator();
+  }
+
   void malloc(
       void** devPtr,
       DeviceIndex device,
@@ -2594,6 +2655,13 @@ class NativeCachingAllocator : public XPUAllocator {
   DataPtr allocate(size_t size) override {
     auto device = c10::xpu::current_device();
     void* r = nullptr;
+    if (!isEnabled()) {
+      if (size != 0) {
+        r = uncached_allocate(
+            size, device, xpu::getCurrentXPUStream(device).queue());
+      }
+      return {r, r, &uncached_delete, Device(DeviceType::XPU, device)};
+    }
     if (size != 0) {
       this->malloc(&r, device, size, xpu::getCurrentXPUStream(device));
     }
@@ -2601,7 +2669,7 @@ class NativeCachingAllocator : public XPUAllocator {
   }
 
   DeleterFnPtr raw_deleter() const override {
-    return &local_raw_delete;
+    return isEnabled() ? &local_raw_delete : &uncached_delete;
   }
 
   void* raw_alloc(size_t size) override {
@@ -2609,6 +2677,10 @@ class NativeCachingAllocator : public XPUAllocator {
       return nullptr;
     }
     auto device = c10::xpu::current_device();
+    if (!isEnabled()) {
+      return uncached_allocate(
+          size, device, xpu::getCurrentXPUStream(device).queue());
+    }
     void* r = nullptr;
     malloc(&r, device, size, xpu::getCurrentXPUStream(device));
     return r;
@@ -2625,12 +2697,19 @@ class NativeCachingAllocator : public XPUAllocator {
         "The SYCL queue doesn't belong to the current device ",
         static_cast<int16_t>(device),
         ".");
+    if (!isEnabled()) {
+      return uncached_allocate(size, device, *queue);
+    }
     void* r = nullptr;
     malloc(&r, device, size, *queue);
     return r;
   }
 
   void raw_delete(void* ptr) override {
+    if (!isEnabled()) {
+      uncached_delete(ptr);
+      return;
+    }
     this->free(ptr);
   }
 

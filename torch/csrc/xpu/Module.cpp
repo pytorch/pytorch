@@ -620,6 +620,12 @@ static void initXpuMethodBindings(PyObject* module) {
     // NOLINTNEXTLINE(performance-no-int-to-ptr)
     c10::xpu::XPUCachingAllocator::raw_delete(reinterpret_cast<void*>(mem_ptr));
   });
+  m.def("_xpu_xpuCachingAllocator_enable", [](bool value) {
+    c10::xpu::XPUCachingAllocator::enable(value);
+  });
+  m.def("_xpu_xpuCachingAllocator_is_enabled", []() {
+    return c10::xpu::XPUCachingAllocator::isEnabled();
+  });
   m.def("_xpu_getMemoryInfo", [](c10::DeviceIndex device_index) {
     py::gil_scoped_release no_gil;
     return at::getDeviceAllocator(at::kXPU)->getMemoryInfo(device_index);

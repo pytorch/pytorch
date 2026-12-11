@@ -89,6 +89,23 @@ def caching_allocator_delete(mem_ptr: int) -> None:
     torch._C._xpu_xpuCachingAllocator_raw_delete(mem_ptr)
 
 
+def caching_allocator_enable(value: bool = True) -> None:
+    r"""Enable or disable the XPU caching allocator. On by default."""
+    if is_initialized():
+        torch._C._xpu_xpuCachingAllocator_enable(value)
+
+
+@contextlib.contextmanager
+def caching_allocator_disabled():
+    r"""Context manager that temporarily disables the XPU caching allocator."""
+    prev = torch._C._xpu_xpuCachingAllocator_is_enabled()
+    caching_allocator_enable(False)
+    try:
+        yield
+    finally:
+        caching_allocator_enable(prev)
+
+
 def reset_peak_memory_stats(device: Device = None) -> None:
     r"""Reset the "peak" stats tracked by the XPU memory allocator.
 
@@ -738,6 +755,8 @@ __all__ = [
     "XPUPluggableAllocator",
     "caching_allocator_alloc",
     "caching_allocator_delete",
+    "caching_allocator_disabled",
+    "caching_allocator_enable",
     "change_current_allocator",
     "empty_cache",
     "get_per_process_memory_fraction",

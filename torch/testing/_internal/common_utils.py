@@ -3184,15 +3184,19 @@ def skipIfNoXPU(fn):
     return _static_skip_if(lambda: not TEST_XPU, "test required PyTorched compiled with XPU")(fn)
 
 def skipIfCachingAllocatorDisabled(fn):
-    """Skip if the CUDA/HIP caching allocator is not active. Covers both the
-    runtime toggle (``torch.cuda.caching_allocator_enable(False)``) and the
-    env-var bypass (``PYTORCH_NO_CUDA_MEMORY_CACHING`` /
-    ``PYTORCH_NO_HIP_MEMORY_CACHING``). The CPU-only case (no CUDA built)
-    is treated as "allocator irrelevant", so the test is allowed to run."""
+    """Skip if the CUDA/HIP or XPU caching allocator is off, through
+    ``caching_allocator_enable(False)`` or ``PYTORCH_NO_*_MEMORY_CACHING``.
+    Tests still run on builds without a GPU."""
     return lazy_skip_if(
-        lambda: torch.cuda.is_available()
-        and not torch._C._cuda_cudaCachingAllocator_is_enabled(),
-        "requires the CUDA/HIP caching allocator (current allocator is uncached)",
+        lambda: (
+            torch.cuda.is_available()
+            and not torch._C._cuda_cudaCachingAllocator_is_enabled()
+        )
+        or (
+            torch.xpu.is_available()
+            and not torch._C._xpu_xpuCachingAllocator_is_enabled()
+        ),
+        "requires the caching allocator (current allocator is uncached)",
     )(fn)
 
 def requires_multigpu(fn):

@@ -1462,6 +1462,8 @@ def device_memory_used(device: Device = None) -> int:
 from .memory import (
     caching_allocator_alloc,
     caching_allocator_delete,
+    caching_allocator_disabled,
+    caching_allocator_enable,
     change_current_allocator,
     empty_cache,
     get_per_process_memory_fraction,
@@ -1503,6 +1505,8 @@ __all__ = [
     "XPUGraph",
     "caching_allocator_alloc",
     "caching_allocator_delete",
+    "caching_allocator_disabled",
+    "caching_allocator_enable",
     "can_device_access_peer",
     "change_current_allocator",
     "clock_rate",
