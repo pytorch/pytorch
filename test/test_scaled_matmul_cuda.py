@@ -4023,6 +4023,19 @@ class TestFP8MatmulCudaOnly(TestCase, _TestFP8MatmulMixin):
                 swizzle_a=SwizzleType.SWIZZLE_32_4_4, swizzle_b=SwizzleType.SWIZZLE_32_4_4, offs=offs,
             )
 
+    @skipIfRocm
+    @unittest.skipIf(not IS_SM10X, "covers the SM10.x rejection")
+    @parametrize("wrap_v2", [False, True])
+    def test_scaled_grouped_mm_rowwise_unsupported_platform(self, device, wrap_v2):
+        a = torch.ones(16, 64, device=device, dtype=e4m3_type)
+        scale = torch.ones(16, device=device)
+        offs = torch.tensor([64], device=device, dtype=torch.int32)
+        with self.assertRaisesRegex(ValueError, "compute capability 9.0, or ROCm"):
+            scaled_grouped_mm_wrap(
+                a, a.t(), scale, scale, ScalingType.RowWise, ScalingType.RowWise,
+                offs=offs, wrap_v2=wrap_v2,
+            )
+
     @parametrize("wrap_v2", [False, True])
     @parametrize("groups", [1, 2])
     def test_scaled_grouped_mm_offsets(self, device, wrap_v2, groups):
