@@ -14,7 +14,6 @@
 #include <torch/csrc/utils/python_numbers.h>
 
 #include <Python.h>
-#include <structmember.h>
 
 static struct PyModuleDef _module =
     {PyModuleDef_HEAD_INIT, "torch._C._dynamo", "", -1, nullptr};
@@ -585,23 +584,9 @@ void initDynamoBindings(PyObject* torch) {
   dynamo_module.def(
       "_lookup_member_descriptor",
       [](py::handle obj, py::handle name) -> py::object {
-        if (!PyUnicode_CheckExact(name.ptr())) {
-          return py::none();
-        }
-    // Use CPython's invalidation-aware type cache without invoking descriptor
-    // getters.
-#if IS_PYTHON_3_13_PLUS
-        auto member = py::reinterpret_steal<py::object>(
-            _PyType_LookupRef(Py_TYPE(obj.ptr()), name.ptr()));
-#else
-        auto member = py::reinterpret_borrow<py::object>(
-            _PyType_Lookup(Py_TYPE(obj.ptr()), name.ptr()));
-#endif
-        if (member && Py_IS_TYPE(member.ptr(), &PyMemberDescr_Type) &&
-            !(reinterpret_cast<PyMemberDescrObject*>(member.ptr())
-                  ->d_member->flags &
-              PY_AUDIT_READ)) {
-          return member;
+        if (PyObject* member =
+                THP_PyObject_LookupMember(obj.ptr(), name.ptr())) {
+          return py::reinterpret_steal<py::object>(member);
         }
         return py::none();
       });

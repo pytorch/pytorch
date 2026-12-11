@@ -19,6 +19,7 @@ from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     make_dynamo_test,
     parametrize,
+    subtest,
 )
 
 
