@@ -370,7 +370,7 @@ jobs:
           sparse-checkout-cone-mode: false
 
       - name: GreenLight config and policy check (nonretryable)
-        uses: pytorch/test-infra/.github/actions/greenlight-config-check@main
+        uses: pytorch/test-infra/.github/actions/greenlight-config-check@nm/903/2
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}-${{ github.event_name == 'workflow_dispatch' && github.run_id }}
