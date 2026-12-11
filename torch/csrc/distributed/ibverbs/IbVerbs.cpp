@@ -4,6 +4,13 @@
 #include <dlfcn.h>
 #endif
 
+#include <cerrno>
+#include <cstring>
+
+#include <c10/util/Exception.h>
+#include <c10/util/Logging.h>
+#include <c10/util/error.h>
+
 namespace torch::distributed::ibverbs {
 
 namespace {
@@ -130,6 +137,45 @@ const VerbsLib& verbsLib() {
   return lib;
 }
 
+const VerbsLib& verbs() {
+  const auto& lib = verbsLib();
+  TORCH_CHECK(lib.error.empty(), "ibverbs is not available: ", lib.error);
+  return lib;
+}
+
+uint64_t fromBigEndian64(uint64_t value) {
+  uint8_t bytes[8];
+  std::memcpy(bytes, &value, sizeof(bytes));
+  uint64_t out = 0;
+  for (uint8_t b : bytes) {
+    out = (out << 8) | b;
+  }
+  return out;
+}
+
+int errnoOf(int rc) {
+  if (rc > 0) {
+    return rc;
+  }
+  if (rc < -1) {
+    return -rc;
+  }
+  return errno != 0 ? errno : EIO;
+}
+
+int lastErrno() {
+  return errno != 0 ? errno : EIO;
+}
+
+[[noreturn]] void fail(
+    const std::string& device,
+    const std::string& call,
+    int err) {
+  throw IbVerbsError(
+      err,
+      device + ": " + call + " failed: " + c10::utils::str_error(err) + ".");
+}
+
 } // namespace
 
 bool isAvailable() {
@@ -142,6 +188,176 @@ std::string unavailableReason() {
 
 bool hasDmabuf() {
   return isAvailable() && verbsLib().reg_dmabuf_mr != nullptr;
+}
+
+std::vector<DeviceInfo> getDeviceList() {
+  const auto& lib = verbs();
+  int num = 0;
+  errno = 0;
+  abi::ibv_device** list = lib.get_device_list(&num);
+  if (list == nullptr) {
+    fail("libibverbs", "ibv_get_device_list", lastErrno());
+  }
+  std::vector<DeviceInfo> out;
+  out.reserve(num);
+  for (int i = 0; i < num; i++) {
+    out.push_back(
+        {lib.get_device_name(list[i]),
+         fromBigEndian64(lib.get_device_guid(list[i]))});
+  }
+  lib.free_device_list(list);
+  return out;
+}
+
+Context::Context(std::string name, abi::ibv_context* ctx)
+    : name_(std::move(name)), ctx_(ctx) {}
+
+c10::intrusive_ptr<Context> Context::open(const std::string& name) {
+  const auto& lib = verbs();
+  int num = 0;
+  errno = 0;
+  abi::ibv_device** list = lib.get_device_list(&num);
+  if (list == nullptr) {
+    fail(name, "ibv_get_device_list", lastErrno());
+  }
+  abi::ibv_context* ctx = nullptr;
+  bool found = false;
+  int err = 0;
+  std::string names;
+  for (int i = 0; i < num; i++) {
+    const char* devName = lib.get_device_name(list[i]);
+    names += (names.empty() ? "" : ", ") + std::string(devName);
+    if (name == devName) {
+      found = true;
+      errno = 0;
+      ctx = lib.open_device(list[i]);
+      err = lastErrno();
+      break;
+    }
+  }
+  lib.free_device_list(list);
+  TORCH_CHECK_VALUE(
+      found,
+      "no ibverbs device has the name '",
+      name,
+      "'. The devices are: ",
+      names.empty() ? "none" : names);
+  if (ctx == nullptr) {
+    fail(name, "ibv_open_device", err);
+  }
+  return c10::intrusive_ptr<Context>::unsafe_steal_from_new(
+      new Context(name, ctx));
+}
+
+Context::~Context() {
+  if (ctx_ != nullptr) {
+    errno = 0;
+    int rc = verbsLib().close_device(ctx_);
+    if (rc != 0) {
+      LOG(WARNING) << name_ << ": ibv_close_device failed: "
+                   << c10::utils::str_error(errnoOf(rc));
+    }
+  }
+}
+
+bool Context::closed() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return ctx_ == nullptr;
+}
+
+void Context::close() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (ctx_ == nullptr) {
+    return;
+  }
+  errno = 0;
+  int rc = verbs().close_device(ctx_);
+  if (rc != 0) {
+    fail(name_, "ibv_close_device", errnoOf(rc));
+  }
+  ctx_ = nullptr;
+}
+
+abi::ibv_context* Context::handle() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  TORCH_CHECK(ctx_ != nullptr, name_, ": the context is closed");
+  return ctx_;
+}
+
+PortAttr Context::queryPort(uint8_t port) {
+  TORCH_CHECK_VALUE(port >= 1, "port must be 1 or more");
+  std::lock_guard<std::mutex> lock(mutex_);
+  TORCH_CHECK(ctx_ != nullptr, name_, ": the context is closed");
+  abi::ibv_port_attr a{};
+  errno = 0;
+  int rc = verbs().query_port(ctx_, port, &a);
+  if (rc != 0) {
+    fail(
+        name_,
+        "ibv_query_port (port " + std::to_string(port) + ")",
+        errnoOf(rc));
+  }
+  return PortAttr{
+      a.state,
+      a.max_mtu,
+      a.active_mtu,
+      a.gid_tbl_len,
+      a.port_cap_flags,
+      a.max_msg_sz,
+      a.lid,
+      a.active_width,
+      a.active_speed,
+      a.phys_state,
+      a.link_layer};
+}
+
+Gid Context::queryGid(uint8_t port, int index) {
+  TORCH_CHECK_VALUE(port >= 1, "port must be 1 or more");
+  TORCH_CHECK_VALUE(index >= 0, "gid index must not be negative");
+  std::lock_guard<std::mutex> lock(mutex_);
+  TORCH_CHECK(ctx_ != nullptr, name_, ": the context is closed");
+  abi::ibv_gid gid{};
+  errno = 0;
+  int rc = verbs().query_gid(ctx_, port, index, &gid);
+  if (rc != 0) {
+    fail(
+        name_,
+        "ibv_query_gid (port " + std::to_string(port) + ", index " +
+            std::to_string(index) + ")",
+        errnoOf(rc));
+  }
+  Gid out;
+  std::memcpy(out.data(), gid.raw, out.size());
+  return out;
+}
+
+DeviceAttr Context::queryDevice() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  TORCH_CHECK(ctx_ != nullptr, name_, ": the context is closed");
+  abi::ibv_device_attr a{};
+  errno = 0;
+  int rc = verbs().query_device(ctx_, &a);
+  if (rc != 0) {
+    fail(name_, "ibv_query_device", errnoOf(rc));
+  }
+  return DeviceAttr{
+      std::string(a.fw_ver, strnlen(a.fw_ver, sizeof(a.fw_ver))),
+      fromBigEndian64(a.node_guid),
+      a.vendor_id,
+      a.vendor_part_id,
+      a.hw_ver,
+      a.max_qp,
+      a.max_qp_wr,
+      a.max_sge,
+      a.max_cq,
+      a.max_cqe,
+      a.max_mr,
+      a.max_mr_size,
+      a.max_pd,
+      a.max_qp_rd_atom,
+      a.max_qp_init_rd_atom,
+      a.atomic_cap,
+      a.phys_port_cnt};
 }
 
 } // namespace torch::distributed::ibverbs
