@@ -13,6 +13,7 @@
 #include <c10/util/StringUtil.h>
 #include <c10/util/env.h>
 
+#include <atomic>
 #include <fstream>
 #include <functional>
 #include <iostream>
@@ -69,6 +70,33 @@ struct TORCH_CUDA_CPP_API TuningResults {
   ResultsMap results;
 };
 
+// A read-only results table owned by one serving engine.
+class TORCH_CUDA_CPP_API ServingTunableOpResults {
+ public:
+  explicit ServingTunableOpResults(ResultsMap results) : results_(std::move(results)) {}
+  ResultEntry Lookup(const std::string& op, const std::string& params) const;
+  size_t GetSize() const;
+
+ private:
+  const ResultsMap results_;
+};
+
+// Reads and validates a results file against this process's environment.
+// Requires managed TunableOp. Validation uses the current device.
+// Returns null if the file is missing, fails validation or has no usable
+// results. Wildcard rows from dynamic-dims tuning are dropped because managed
+// lookups match exact shapes only. A file that fails validation logs a
+// TORCH_WARN for each mismatch on every call. On ROCm, a failure to query the
+// current device or create its BLAS handle throws instead of returning null.
+TORCH_CUDA_CPP_API std::shared_ptr<const ServingTunableOpResults>
+LoadServingTunableOpResults(const std::string& filename);
+
+// Looks up the current call's bound results table. Null when the binding has
+// no table, is not enabled, or the table has no entry. Callers check
+// TuningContext::IsTunableOpEnabled() first; that check covers the device.
+TORCH_CUDA_CPP_API ResultEntry LookupServingTunableOpResult(
+    const std::string& op, const std::string& params);
+
 class TORCH_CUDA_CPP_API TuningResultsManager {
   public:
     TuningResultsManager() = default;
@@ -100,6 +128,24 @@ class TORCH_CUDA_CPP_API TuningResultsManager {
         const std::string& op_signature,
         const std::string& concrete_params_signature);
 
+    // Borrow the tuned solution of a neighbouring shape: identical except in one
+    // free dim (M, N or batch count), rounded up. Separate from Lookup so a caller
+    // can tell a measured hit from a borrow, which is expected to be validated.
+    // Unconditional: TunableOp dispatch never calls this, so calling it is the
+    // opt-in and there is no flag to consult. Nor is there a check for an
+    // existing exact entry -- a candidate equal to the query differs in no dim,
+    // so it never matches. Call Lookup first and only come here on a miss.
+    //
+    // Caller contract: benchmark the returned solution and reject it unless
+    // Call() reports OK. The match is made on the params signature, which does
+    // not carry the batched strides, so a donor can be one the backend refuses
+    // for this shape -- it returns FAIL and the caller silently runs its own
+    // non-tunable path. A caller that skipped the check would time that
+    // fallback under the borrowed key and record a solution that fails on
+    // every later call.
+    ResultEntry LookupNearest(const std::string& op_signature,
+        const std::string& params_signature);
+
     void AddImpl(const std::string& op_signature,
         const std::string& params_signature,
         ResultEntry best,
@@ -108,6 +154,18 @@ class TORCH_CUDA_CPP_API TuningResultsManager {
     void Add(const std::string& op_signature,
         const std::string& params_signature,
         ResultEntry best);
+
+    // Persist a compile-time decision for a shape that was never tuned: a borrowed
+    // solution, or Default when the default kernel benchmarked faster. Unlike Add()
+    // this writes while tuning is disabled.
+    //
+    // Accepted limitation: the entry is written in the ordinary format with
+    // nothing marking it as borrowed, so an entry no longer implies the tuner
+    // measured that exact shape. Writes are first-write-wins, so a later tuning
+    // run skips these shapes and a Default recorded here is permanent.
+    void RecordBorrowed(const std::string& op_signature,
+        const std::string& params_signature,
+        ResultEntry entry);
 
     void Delete(const std::string& op_signature, const std::string& params_signature);
 
@@ -130,16 +188,24 @@ class TORCH_CUDA_CPP_API TuningResultsManager {
 
     void ClearAll();
 
-    void InitRealtimeAppend(
+    void CloseRealtimeAppend();
+  private:
+    void InitRealtimeAppendLocked(
         const std::string& filename,
         const std::unordered_map<std::string, std::string>& validators);
 
-    void AppendResultLine(const std::string& op_sig,
+    void AppendResultLineLocked(const std::string& op_sig,
                          const std::string& param_sig,
                          const ResultEntry& result);
 
-    void CloseRealtimeAppend();  // For clean shutdown
-  private:
+    // Shared body of Add() and RecordBorrowed(). force_persist writes the entry
+    // to the results file regardless of the tuning flags, so RecordBorrowed can
+    // override the write rule for itself without widening it for Add()'s callers.
+    void AddAndMaybePersist(const std::string& op_signature,
+        const std::string& params_signature,
+        ResultEntry best,
+        bool force_persist);
+
     std::mutex lock_;
     std::mutex realtime_file_mutex_;
     std::unique_ptr<std::ofstream> realtime_out_;
@@ -232,6 +298,17 @@ class TORCH_CUDA_CPP_API TuningContext {
     void EnableWildcardFallback(bool value);
     bool IsWildcardFallbackEnabled() const;
 
+    // Policy for the compile-time reuse pass: set from Python, read back by
+    // the pass through these C++ accessors (the Python query helpers exist
+    // only for tests). Not consulted by TuningResultsManager or TunableOp
+    // dispatch. Runtime-settable because the pass and the execution that
+    // follows it share a process and need opposite values.
+    void EnableNearestMatch(bool value);
+    bool IsNearestMatchEnabled() const;
+
+    void EnableRecordBorrowed(bool value);
+    bool IsRecordBorrowedEnabled() const;
+
     void EnableNumericsCheck(bool value);
     bool IsNumericsCheckEnabled() const;
     void SetNumericalCheckConfig(bool enabled, double atol, double rtol);
@@ -272,7 +349,7 @@ class TORCH_CUDA_CPP_API TuningContext {
     bool ReadFile(const std::string& filename={});
 
     template<class... Types>
-    void Log(int level, Types... args) {
+    void Log(int level, const Types&... args) {
       if (GetLogOkay() && GetLogLevel() >= level) {
         GetLog() << c10::str(args...) << std::endl;
       }
@@ -284,9 +361,13 @@ class TORCH_CUDA_CPP_API TuningContext {
     bool GetLogOkay() const;
     std::ostream& GetLog() const;
 
-    bool enable_;
-    bool tuning_enable_;
-    bool record_untuned_enable_;
+    std::atomic<bool> enable_;
+    std::atomic<bool> tuning_enable_;
+    std::atomic<bool> record_untuned_enable_;
+    // Set once before the work they govern, not flipped underneath it. Per-call
+    // state goes through the thread-local stack; see TunableDynamicDimsGuard.
+    bool nearest_match_enable_;
+    bool record_borrowed_enable_;
     bool manager_initialized_;
     bool numerics_check_enable_;
     int max_tuning_duration_ms_;
@@ -299,6 +380,7 @@ class TORCH_CUDA_CPP_API TuningContext {
     mutable TuningResultsManager manager_;
     mutable c10::once_flag manager_init_once_;
     TuningResultsValidator validator_;
+    mutable std::mutex filename_mutex_;
     std::string filename_;
     std::ofstream untuned_file_;
     size_t results_count_from_input_file_;

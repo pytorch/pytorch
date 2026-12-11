@@ -35,7 +35,10 @@ You can register a custom class as being a constant-typed opaque object class
 through `register_custom_class(MyClass, typ="constant")`.
 """
 
+import inspect
 import logging
+import re
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
@@ -147,6 +150,43 @@ def get_opaque_type_name(cls: Any) -> str:
             f"Call register_custom_class({cls.__name__}) first."
         )
     return info.class_name
+
+
+# A quoted string (group 1 is None) or a dotted name such as "mymod.Mode".
+_SCHEMA_STRING_OR_DOTTED_NAME = re.compile(
+    r"\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'|([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+)"
+)
+
+
+def _resolve_opaque_type_names_in_schema(schema: str) -> str:
+    """
+    Rewrites each type in a schema string that names a subclass of a registered
+    opaque type (e.g. ``mymod.Mode`` for an ``enum.Enum`` subclass) to the
+    registered type's name (``enum.Enum``), as infer_schema does for annotations.
+    Only already-imported modules are searched. The operator name, string
+    defaults and names the schema parser already knows are left unchanged.
+    """
+
+    def resolve(match: re.Match[str]) -> str:
+        name = match.group(1)
+        if name is None or torch._C._is_opaque_type_registered(name):
+            return match.group(0)
+        parts = name.split(".")
+        for i in range(len(parts) - 1, 0, -1):
+            obj: Any = sys.modules.get(".".join(parts[:i]))
+            if obj is None:
+                continue
+            # getattr_static so a module's lazy __getattr__ can't import anything
+            for attr in parts[i:]:
+                obj = inspect.getattr_static(obj, attr, None)
+            info = _resolve_opaque_type_info(obj) if isinstance(obj, type) else None
+            if info is not None and f"{obj.__module__}.{obj.__qualname__}" == name:
+                return info.class_name
+            break
+        return name
+
+    op_name, paren, args = schema.partition("(")
+    return op_name + paren + _SCHEMA_STRING_OR_DOTTED_NAME.sub(resolve, args)
 
 
 def register_custom_class(
@@ -484,3 +524,15 @@ def get_member_type(cls: Any, member_name: str) -> MemberType | None:
     if info is None:
         return None
     return info.members.get(member_name)
+
+
+class OpaqueStr(str, CustomClassBase):
+    """
+    A str boxed as a symbolic opaque object, so torch.compile can pass a string
+    into a graph as a runtime input instead of specializing on its value.
+    """
+
+    __slots__ = ()
+
+
+register_custom_class(OpaqueStr, typ="symbolic")

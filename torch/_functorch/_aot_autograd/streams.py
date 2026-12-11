@@ -7,6 +7,7 @@ import torch.fx.traceback
 import torch.utils._pytree as pytree
 from torch._dynamo.graph_utils import _get_flat_args
 from torch._dynamo.variables.streams import get_current_stream, new_event
+from torch._higher_order_ops.user_kernel_hop import is_user_kernel_functional_hop
 from torch.fx.node import map_arg
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._runtime_estimation import (
@@ -237,10 +238,11 @@ def handle_synced_deallocation(
 
     wait_event = new_event()
     record_node = insert_record_event_after_node(graph, last_usage, wait_event)
+    # alloc_ptr only picks the position; the wait must be on the allocating stream.
     with graph.inserting_after(max(alloc_ptr, record_node)):
         sd = graph.call_function(
             torch.ops.streams.sync_dealloc.default,
-            (wait_event, get_stream_or_current_stream(alloc_ptr), node),
+            (wait_event, get_stream_or_current_stream(node), node),
             {},
         )
         sd.meta["partitioner_tag"] = "must_be_in_backward"
@@ -391,11 +393,12 @@ def _expand_dict_returning_deps(
     graph: torch.fx.Graph,
     sync_node: Node,
 ) -> list[Node]:
-    """Expand triton_kernel_wrapper_functional dict deps into per-key getitems.
+    """Expand user-kernel functional HOP dict deps into per-key getitems.
 
-    ``triton_kernel_wrapper_functional`` returns a flat ``dict[str, Tensor]``.
+    A user-kernel functional HOP (``triton_kernel_wrapper_functional``, ...) returns
+    a flat ``dict[str, Tensor]``.
     If such a node is threaded through ``control_deps`` as a pass-through
-    value, ``decompose_triton_kernel_wrapper_functional`` later replaces it
+    value, ``decompose_user_kernel_wrapper_functional`` later replaces it
     with a raw Python dict, corrupting every user that expected an FX Node.
 
     To avoid this, we insert ``operator.getitem`` nodes *before* the sync for
@@ -407,8 +410,7 @@ def _expand_dict_returning_deps(
     expanded: list[Node] = []
     for dep in deps:
         if not (
-            dep.op == "call_function"
-            and dep.target is torch.ops.higher_order.triton_kernel_wrapper_functional
+            dep.op == "call_function" and is_user_kernel_functional_hop(dep.target)
         ):
             expanded.append(dep)
             continue
@@ -431,7 +433,7 @@ def _expand_dict_returning_deps(
                 new_gi.meta.update(old_gi.meta)
                 if isinstance(new_gi.meta.get("val"), dict):
                     raise AssertionError(
-                        f"nested dict in triton kernel output for key {key}"
+                        f"nested dict in user kernel output for key {key}"
                     )
                 visited.add(new_gi)
                 expanded.append(new_gi)
@@ -494,7 +496,7 @@ def _wrap_sync_node(
         if any(pred(user) for user in dep.users):
             deps_with_uses_after_sync.append(dep)
 
-    # Expand dict-returning nodes (triton_kernel_wrapper_functional) into
+    # Expand dict-returning nodes (triton_kernel_wrapper_functional, ...) into
     # individual getitem outputs.  Passing a dict-valued node through
     # control_deps breaks post-grad passes: reinplace + decomposition replace
     # the dict node with a Python dict, corrupting any user that expected an
@@ -736,10 +738,19 @@ def wrap_all_sync_nodes_with_control_deps(gm: torch.fx.GraphModule) -> None:
     When a sync node is encountered, it is wrapped using the accumulated deps
     for that stream, then the deps are reset to the control_deps node
     (maintaining the ordering chain for subsequent syncs on the same stream).
+    A graph that contains sync nodes is DCE'd first.
     """
     graph = gm.graph
     if len(graph.nodes) == 0:
         raise RuntimeError("Expected a non-empty graph")
+    # The graph is only rewritten around sync ops.
+    if not any(graph.find_nodes(op="call_function", target=op) for op in _SYNC_OPS):
+        return
+
+    # A control_deps dep keeps its node alive, so drop dead nodes first. E.g. the
+    # unused fw_outs of a joint invoke_subgraph backward would otherwise survive,
+    # but the partitioned backward subgraph no longer returns them.
+    dce_changed = graph.eliminate_dead_code()
 
     stream_sync_forward_deps, full_barrier_forward_deps = _collect_sync_forward_deps(
         graph
@@ -1013,5 +1024,5 @@ def wrap_all_sync_nodes_with_control_deps(gm: torch.fx.GraphModule) -> None:
             next_node = next_node.next
         node = next_node
 
-    if found_sync:
+    if found_sync or dce_changed:
         gm.recompile()
