@@ -3732,7 +3732,9 @@ def _upsample_nearest_vec(
     scales = (
         scale_factors if scale_factors else [None] * len(osize)  # type: ignore[list-item]
     )
-    return _upsample_nearest(input, osize, scales)
+    # As the C++ .vec kernels do, go through .default, which autocast covers.
+    ops = (aten.upsample_nearest1d, aten.upsample_nearest2d, aten.upsample_nearest3d)
+    return ops[len(osize) - 1].default(input, osize, *scales)
 
 
 @register_decomposition(aten._upsample_nearest_exact1d.vec)
@@ -3753,7 +3755,12 @@ def _upsample_nearest_exact_vec(
     scales = (
         scale_factors if scale_factors else [None] * len(osize)  # type: ignore[list-item]
     )
-    return _upsample_nearest(input, osize, scales, exact=True)
+    ops = (
+        aten._upsample_nearest_exact1d,
+        aten._upsample_nearest_exact2d,
+        aten._upsample_nearest_exact3d,
+    )
+    return ops[len(osize) - 1].default(input, osize, *scales)
 
 
 def _compute_upsample_nearest_indices(input, output_size, scales, exact=False):
@@ -4628,10 +4635,12 @@ def upsample_lanczos2d_aa_vec(input, output_size, align_corners, scale_factors):
 def _upsample_linear_vec(input, output_size, align_corners, scale_factors):
     osize = upsample_compute_output_size(input.size(), output_size, scale_factors)
     scales = scale_factors if scale_factors else [None] * len(osize)
-    return _upsample_linear(input, osize, align_corners, scales)
+    ops = (aten.upsample_linear1d, aten.upsample_bilinear2d, aten.upsample_trilinear3d)
+    return ops[len(osize) - 1].default(input, osize, align_corners, *scales)
 
 
 @register_decomposition([aten.upsample_linear1d.default, aten.upsample_linear1d.out])
+@aten.upsample_linear1d.default.py_impl(DispatchKey.Autograd)
 @out_wrapper()
 def upsample_linear1d(
     input: Tensor,
@@ -4660,6 +4669,7 @@ def upsample_bilinear2d(
 @register_decomposition(
     [aten.upsample_trilinear3d.default, aten.upsample_trilinear3d.out]
 )
+@aten.upsample_trilinear3d.default.py_impl(DispatchKey.Autograd)
 @out_wrapper(preserve_memory_format=True)
 def upsample_trilinear3d(
     input: Tensor,
@@ -5626,7 +5636,6 @@ def upsample_bicubic2d_default(
 @aten.upsample_bicubic2d.vec.py_impl(DispatchKey.CompositeImplicitAutograd)
 @aten.upsample_bicubic2d.vec.py_impl(DispatchKey.Autograd)
 @out_wrapper()
-@pw_cast_for_opmath
 def upsample_bicubic2d_vec(
     a: Tensor,
     output_size: tuple[int, int] | None,
@@ -5650,7 +5659,9 @@ def upsample_bicubic2d_vec(
             ),
         )
     scale_h, scale_w = scale_factors if scale_factors else (None, None)
-    return upsample_bicubic2d_default(a, output_size, align_corners, scale_h, scale_w)
+    return aten.upsample_bicubic2d.default(
+        a, output_size, align_corners, scale_h, scale_w
+    )
 
 
 @register_decomposition(aten.reflection_pad1d)
