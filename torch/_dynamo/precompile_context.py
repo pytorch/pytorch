@@ -7,7 +7,7 @@ import json
 import logging
 from abc import abstractmethod
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any, Generic, TypeVar
 
@@ -62,8 +62,48 @@ class BackendCacheArtifact(Generic[T]):
 
 
 class EagerCacheArtifact(BackendCacheArtifact[Any]):
+    """
+    The eager backend's compiled function. A GraphModule's forward is held as
+    GraphPickler bytes, which carry the graph node by node. GraphModule's own
+    pickling keeps the generated source and retraces it at load, where a call
+    with no Proxy argument (torch.zeros, _set_grad_enabled) runs instead of
+    being recorded.
+    """
+
+    def __init__(self, key: str, content: Any) -> None:
+        gm = getattr(content, "__self__", None)
+        if isinstance(gm, torch.fx.GraphModule) and content == gm.forward:
+            from torch.fx._graph_pickler import GraphPickler, Options
+
+            # A served graph has no use for the fake tensors in its nodes' meta.
+            # Dynamo graphs call ops GraphPickler has no name for (allow_in_graph
+            # functions, numpy wrappers), and the artifact has to load where dill
+            # is not installed.
+            options = Options(
+                ops_filter=None,
+                node_metadata_key_filter=lambda key: key == "stack_trace",
+                pickle_unnamed_ops=True,
+                use_dill=False,
+            )
+            content = GraphPickler.dumps(gm, options)
+        super().__init__(key, content)
+
     def after_deserialization(self) -> Any:
-        return self.content
+        if not isinstance(self.content, bytes):
+            return self.content
+        from torch._subclasses.fake_tensor import FakeTensorMode
+        from torch.fx._graph_pickler import GraphPickler
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        # GraphPickler restores the graph's ShapeEnv into the mode's.
+        fake_mode = FakeTensorMode(shape_env=ShapeEnv())
+        gm = GraphPickler.loads(self.content, fake_mode)
+        if not isinstance(gm, torch.fx.GraphModule):
+            raise AssertionError(f"Expected torch.fx.GraphModule, got {type(gm)}")
+        for submodule in gm.modules():
+            if isinstance(submodule, torch.fx.GraphModule):
+                submodule.recompile()
+        return gm.forward
 
 
 class BypassDynamoCacheEntry(Exception):
@@ -111,6 +151,19 @@ class PrecompileContext:
             )
 
     @classmethod
+    def record_artifacts(cls, artifacts: Iterable[Any]) -> None:
+        """
+        Records each backend artifact of a loaded cache entry, in order, and
+        raises on the first one that is not a BackendCacheArtifact.
+        """
+        for artifact in artifacts:
+            if not isinstance(artifact, BackendCacheArtifact):
+                raise AssertionError(
+                    f"Expected BackendCacheArtifact, got {type(artifact)}"
+                )
+            cls.record_artifact(artifact)
+
+    @classmethod
     def record_dynamo_cache_entry(
         cls, cache_entry: _DynamoCacheEntry, key: str
     ) -> None:
@@ -132,6 +185,29 @@ class PrecompileContext:
         Return the backend cache artifact with the associated key
         """
         return cls._backend_artifacts_by_key.get(_BackendId(key))
+
+    @classmethod
+    def backend_artifacts_for(
+        cls, cache_entry: _DynamoCacheEntry
+    ) -> dict[_BackendId, BackendCacheArtifact[Any]]:
+        """
+        Return the recorded artifact of every backend cache_entry names. Unlike
+        create_cache_entries, which bypasses an entry whose backend is missing,
+        this raises.
+        """
+        artifacts: dict[_BackendId, BackendCacheArtifact[Any]] = {}
+        for backend_id in cache_entry.backend_ids:
+            artifact = cls.serialize_artifact_by_key(backend_id)
+            if artifact is None:
+                raise RuntimeError(
+                    f"Backend {backend_id} is not found in the given backends"
+                )
+            if not isinstance(artifact, BackendCacheArtifact):
+                raise AssertionError(
+                    f"Expected BackendCacheArtifact, got {type(artifact)}"
+                )
+            artifacts[backend_id] = artifact
+        return artifacts
 
     @classmethod
     def take_artifact(cls, key: str) -> BackendCacheArtifact[Any] | None:
@@ -180,9 +256,7 @@ class PrecompileContext:
         dynamo_entries = cls._dynamo_cache_entries
         backend_artifacts = cls._backend_artifacts_by_key
 
-        debug_info = PrecompileContext.dump_debug_info(
-            dynamo_entries, backend_artifacts
-        )
+        debug_info = cls.dump_debug_info(dynamo_entries, backend_artifacts)
         debug_str = json.dumps(
             {"num_entries": len(dynamo_entries), "artifacts": debug_info}
         )

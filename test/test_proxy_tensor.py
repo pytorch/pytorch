@@ -3,6 +3,7 @@
 
 from torch.testing._internal.common_utils import (
     HardwareClassification,
+    parametrize,
     run_tests,
     skipIfTorchDynamo,
     TestCase,
@@ -10,6 +11,7 @@ from torch.testing._internal.common_utils import (
 )
 import torch
 import torch._dynamo
+from torch._dynamo.test_case import _restore_autocast_state, _snapshot_autocast_state
 import unittest
 import warnings
 import operator
@@ -241,6 +243,123 @@ def forward(self, x_1):
         self.assertEqual(inner[0](torch.randn(2, 2)).dtype, torch.bfloat16)
         autocast_fns = (torch.amp._enter_autocast, torch.amp._exit_autocast)
         self.assertFalse(any(n.target in autocast_fns for n in outer.graph.nodes))
+
+    def test_pre_dispatch_autocast_restored_after_error(self):
+        # Strict export traces _enter_autocast from a Dynamo graph, which has no
+        # finally block to exit it when the traced code raises.
+        def raise_in_open_autocast():
+            # A disabled CUDA autocast still sets the CUDA dtype, also without a GPU.
+            torch.amp.autocast_mode._enter_autocast("cuda", torch.float16, False, None)
+            torch.amp.autocast_mode._enter_autocast("cpu", torch.bfloat16, True, None)
+            raise RuntimeError("error inside autocast")
+
+        def alone(x):
+            raise_in_open_autocast()
+
+        def inside_with(x):
+            # A dtype other than the start one, so that a cleanup that restores
+            # the state saved when the inner autocast was entered fails.
+            with torch.autocast("cpu", dtype=torch.bfloat16):
+                raise_in_open_autocast()
+
+        def two_open(x):
+            torch.amp.autocast_mode._enter_autocast("cpu", torch.bfloat16, True, None)
+            raise_in_open_autocast()
+
+        def exit_out_of_order(x):
+            outer = torch.amp.autocast_mode._enter_autocast("cpu", torch.bfloat16, True, None)
+            torch.amp.autocast_mode._enter_autocast("cpu", torch.float16, True, None)
+            torch.amp.autocast_mode._exit_autocast(outer)
+
+        def exit_inside_with(x):
+            ctx = torch.amp.autocast_mode._enter_autocast("cpu", torch.bfloat16, True, None)
+            with torch.autocast("cpu", enabled=False):
+                torch.amp.autocast_mode._exit_autocast(ctx)
+            return x
+
+        def exited_twice(x):
+            ctx = torch.amp.autocast_mode._enter_autocast("cpu", torch.bfloat16, True, None)
+            ctx.__exit__(None, None, None)
+            ctx.__exit__(None, None, None)
+
+        def caught(x):
+            # Tracing then ends normally with the autocasts still open.
+            try:
+                raise_in_open_autocast()
+            except RuntimeError:
+                pass
+            return x
+
+        # A leaked state would become the starting state of later tests.
+        self.addCleanup(_restore_autocast_state, _snapshot_autocast_state())
+
+        # Start from dtypes other than the defaults, with autocast on and off, so
+        # that a cleanup that resets the enabled flag or a dtype fails.
+        for enabled in (True, False):
+            with (
+                torch.autocast("cpu", dtype=torch.float16, enabled=enabled),
+                torch.autocast("cuda", dtype=torch.bfloat16, enabled=False),
+            ):
+                # Set directly, since torch.autocast keeps CUDA off without a GPU.
+                torch.set_autocast_enabled("cuda", enabled)
+                start = _snapshot_autocast_state()
+                for f, error, message in (
+                    (alone, RuntimeError, "error inside autocast"),
+                    (inside_with, RuntimeError, "error inside autocast"),
+                    (two_open, RuntimeError, "error inside autocast"),
+                    (exit_out_of_order, RuntimeError, "latest open autocast"),
+                    (exit_inside_with, RuntimeError, "latest open autocast"),
+                    (exited_twice, RuntimeError, "latest open autocast"),
+                    (caught, None, None),
+                ):
+                    with self.subTest(f.__name__, enabled=enabled):
+                        trace = make_fx(f, pre_dispatch=True, tracing_mode=self.tracing_mode)
+                        if error is None:
+                            trace(torch.randn(2))
+                        else:
+                            with self.assertRaisesRegex(error, message):
+                                trace(torch.randn(2))
+                        self.assertEqual(_snapshot_autocast_state(), start)
+
+    @unittest.skipIf(not torch._dynamo.is_dynamo_supported(), "Cond requires dynamo")
+    def test_pre_dispatch_autocast_across_cond(self):
+        def f(x, w):
+            ctx = torch.amp.autocast_mode._enter_autocast("cpu", torch.bfloat16, True, None)
+            y = torch.cond(x.sum() > 0, lambda x: x.mm(x), lambda x: x.mm(x).neg(), (x,))
+            out = torch.mm(y.float(), w)
+            torch.amp.autocast_mode._exit_autocast(ctx)
+            return out
+
+        before = _snapshot_autocast_state()
+        self.addCleanup(_restore_autocast_state, before)
+        gm = make_fx(f, pre_dispatch=True, tracing_mode=self.tracing_mode)(
+            torch.randn(2, 2), torch.randn(2, 2)
+        )
+        self.assertEqual(_snapshot_autocast_state(), before)
+        for graph in (gm.true_graph_0.graph, gm.false_graph_0.graph, gm.graph):
+            (mm,) = graph.find_nodes(op="call_function", target=torch.ops.aten.mm.default)
+            self.assertEqual(mm.meta["val"].dtype, torch.bfloat16)
+
+    def test_pre_dispatch_autocast_exit_entered_directly(self):
+        # An autocast entered with __enter__ instead of _enter_autocast can
+        # still be passed to _exit_autocast.
+        def f(x):
+            ctx = torch.autocast("cpu", dtype=torch.bfloat16)
+            ctx.__enter__()
+            y = x.mm(x)
+            torch.amp.autocast_mode._exit_autocast(ctx)
+            return y, x.mm(x)
+
+        before = _snapshot_autocast_state()
+        self.addCleanup(_restore_autocast_state, before)
+        gm = make_fx(f, pre_dispatch=True, tracing_mode=self.tracing_mode)(torch.randn(2, 2))
+        self.assertEqual(_snapshot_autocast_state(), before)
+        mms = gm.graph.find_nodes(op="call_function", target=torch.ops.aten.mm.default)
+        self.assertEqual([mm.meta["val"].dtype for mm in mms], [torch.bfloat16, torch.float32])
+        (enter,) = gm.graph.find_nodes(op="call_function", target=torch.amp._enter_autocast)
+        (exit_,) = gm.graph.find_nodes(op="call_function", target=torch.amp._exit_autocast)
+        self.assertEqual(enter.args, ("cpu", torch.bfloat16, True, False))
+        self.assertEqual(exit_.args, (enter,))
 
     def test_make_fx_simple(self):
         def f(x):
@@ -859,6 +978,12 @@ del TestGenericProxyTensor
 class TestRealProxyTensor(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
+    def test_cuda_graph_rejects_fake_inputs(self):
+        with FakeTensorMode():
+            x = torch.empty(3)
+        with self.assertRaisesRegex(ValueError, "requires real tensors"):
+            make_fx(torch.sin, tracing_mode="cuda_graph")(x)
+
     def test_error_on_data_dependent_ops(self):
         def f():
             x = torch.randn([])
@@ -896,6 +1021,48 @@ class TestRealProxyTensor(TestCase):
             "torch_fn" not in n.meta for n in gm_without.graph.nodes if n.op == "call_function"
         )
         self.assertTrue(torch_fn_absent, "torch_fn metadata should be absent when mode is disabled")
+
+    def test_pre_dispatch_autocast_replay_keeps_cast_cache_off(self):
+        # A weight cast cached while tracing would become a constant of a later
+        # trace inside the same outer autocast. The node must also keep the
+        # omitted dtype and the cache flag, which apply when the graph runs.
+        for cache_enabled in (True, False):
+
+            def f(x, w):
+                ctx = torch.amp.autocast_mode._enter_autocast("cpu", None, True, cache_enabled)
+                y = torch.mm(x, w)
+                torch.amp.autocast_mode._exit_autocast(ctx)
+                return y
+
+            x = torch.randn(2, 4)
+            w = nn.Parameter(torch.randn(4, 4))
+            other = nn.Parameter(torch.randn(4, 4))
+            with self.subTest(cache_enabled=cache_enabled):
+                with torch.autocast("cpu", dtype=torch.bfloat16, cache_enabled=True):
+                    pre = make_fx(f, pre_dispatch=True)(x, w)
+                    post = make_fx(pre)(x, w)
+                (enter,) = pre.graph.find_nodes(op="call_function", target=torch.amp.autocast_mode._enter_autocast)
+                self.assertEqual(enter.args, ("cpu", None, True, cache_enabled))
+                self.assertEqual(post(x, other), f(x, other))
+
+    def test_pre_dispatch_autocast_cache_cleared_after_error(self):
+        # When the cleanup leaves the last autocast, it must also drop the casts
+        # cached inside it, or a later autocast reuses a stale cast of a weight.
+        self.addCleanup(_restore_autocast_state, _snapshot_autocast_state())
+        w = nn.Parameter(torch.ones(2, 2))
+
+        def f(x):
+            torch.amp.autocast_mode._enter_autocast("cpu", torch.bfloat16, True, None)
+            with torch.autocast("cpu", dtype=torch.bfloat16, cache_enabled=True):
+                torch.mm(x, w)
+            raise RuntimeError("error inside autocast")
+
+        with self.assertRaisesRegex(RuntimeError, "error inside autocast"):
+            make_fx(f, pre_dispatch=True)(torch.ones(2, 2))
+        with torch.no_grad():
+            w.zero_()
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            self.assertEqual(torch.mm(torch.ones(2, 2), w).sum().item(), 0)
 
 class TestFakeProxyTensor(TestCase):
     hw_classification = HardwareClassification.GENERIC
@@ -2229,7 +2396,6 @@ fake_tensor_failures = set()
 
 symbolic_tensor_failures = {
     xfail('geqrf', ''),  # aten.geqrf.default - couldn't find symbolic meta function/decomposition
-    xfail('histogram', ''),  # Could not run 'aten::histogram.bin_ct' with arguments from the 'Meta' backend. This c...
     xfail('nn.functional.ctc_loss'),  # aten._ctc_loss.Tensor - couldn't find symbolic meta function/decomposition
 }
 symbolic_tensor_segfaults = {
@@ -2344,6 +2510,24 @@ class TestProxyTensorOpInfo(TestCase):
     def test_make_fx_symbolic_exhaustive(self, device, dtype, op):
         _test_make_fx_helper(self, device, dtype, op, "symbolic")
 
+    def test_histogram_dynamic_symbolic_shape(self, device):
+        def fn(value):
+            return torch.histogram(value, 4)
+
+        traced = make_fx(fn, tracing_mode="symbolic")(torch.randn(5, device=device))
+        for size in (3, 11):
+            value = torch.randn(size, device=device)
+            self.assertEqual(traced(value), fn(value))
+
+    def test_histogram_symbolic_weight_shape_error(self, device):
+        def fn(value, weight):
+            return torch.histogram(value, 4, weight=weight)
+
+        with self.assertRaisesRegex(RuntimeError, "same shape as the input tensor"):
+            make_fx(fn, tracing_mode="symbolic")(
+                torch.randn(5, device=device), torch.randn(4, device=device)
+            )
+
     @ops([op for op in op_db + custom_op_db if op.get_inplace()], allowed_dtypes=(torch.float,))
     @skipOps(make_fx_failures | fake_tensor_failures | symbolic_tensor_failures | inplace_symbolic_tensor_failures)
     def test_make_fx_symbolic_exhaustive_inplace(self, device, dtype, op):
@@ -2402,6 +2586,172 @@ class TestGenericProxyTensorDevice(TestCase):
 
 
 instantiate_device_type_tests(TestGenericProxyTensorDevice, globals(), only_for="cuda")
+
+
+class TestCudaGraphTracing(TestCase):
+    hw_classification = HardwareClassification.CUDA
+
+    def setUp(self):
+        super().setUp()
+        from torch.testing._internal.common_cuda import TEST_CUDA_GRAPH_TOOLS_ID, TEST_CUPTI_V13_5
+
+        if not (TEST_CUDA_GRAPH_TOOLS_ID and TEST_CUPTI_V13_5):
+            self.skipTest("requires CUDA and CUPTI 13.5+ with CUDA graph node IDs")
+
+    @parametrize("record_stack_traces", [False, True])
+    def test_custom_op_without_fake(self, device, record_stack_traces):
+        with torch.library._scoped_library("test_cuda_graph_trace", "FRAGMENT") as lib:
+            lib.define("square_plus_one(Tensor x) -> Tensor")
+            lib.impl("square_plus_one", lambda x: x.square() + 1, "CUDA")
+            op = torch.ops.test_cuda_graph_trace.square_plus_one.default
+
+            class Step(nn.Module):
+                def forward(self, x):
+                    return op(x.add_(1))
+
+            x = torch.zeros(4, device=device)
+            gm = make_fx(
+                Step(), tracing_mode="cuda_graph", allow_missing_kernels=False, record_stack_traces=record_stack_traces
+            )(x)
+            self.assertEqual(x, torch.zeros_like(x))
+            node, = gm.graph.find_nodes(op="call_function", target=op)
+            if record_stack_traces:
+                self.assertIn("in forward", node.stack_trace)
+            self.assertEqual(gm(x), torch.full_like(x, 2))
+            self.assertEqual(x, torch.ones_like(x))
+
+    def test_untraced_triton_launch(self, device):
+        from torch.utils._triton import has_triton
+
+        if not has_triton():
+            self.skipTest("requires Triton")
+        from torch.testing._internal.triton_utils import add_kernel
+
+        def launch(x: torch.Tensor) -> None:
+            add_kernel[(1,)](x, x, x, x.numel(), BLOCK_SIZE=32)
+
+        x = torch.ones(32, device=device)
+        launch(x.clone())  # Compile before capture.
+
+        def raw(x):
+            launch(x)
+            return x.sin()
+
+        message = r"(?s)missing from the make_fx graph.*add_kernel.*torch\.library\.custom_op"
+        with self.assertRaisesRegex(RuntimeError, message):
+            make_fx(raw, tracing_mode="cuda_graph", allow_missing_kernels=False)(x)
+        with self.assertWarnsRegex(RuntimeWarning, message):
+            partial = make_fx(raw, tracing_mode="cuda_graph")(x)
+        self.assertEqual(partial(x), x.sin())
+        self.assertEqual(x, torch.ones_like(x))
+
+        custom_launch = torch.library.custom_op("test_cuda_graph_trace::add_", launch, mutates_args={"x"})
+        self.addCleanup(custom_launch._lib._destroy)
+
+        def wrapped(x):
+            custom_launch(x)
+            return x.sin()
+
+        gm = make_fx(wrapped, tracing_mode="cuda_graph", allow_missing_kernels=False)(x)
+        self.assertEqual(gm(x), torch.full_like(x, 2).sin())
+        self.assertEqual(x, torch.full_like(x, 2))
+
+    def test_constant_propagation(self, device):
+        def step(x):
+            c = torch.tensor(2.0)
+            scale = c.pin_memory().to(x.device, non_blocking=True)
+            return x * (scale + scale) + c.item()
+
+        x = torch.arange(4, device=device)
+        gm = make_fx(step, tracing_mode="cuda_graph", allow_missing_kernels=False)(x)
+        self.assertEqual(gm(x), x * 4.0 + 2.0)
+
+    def test_custom_op_on_already_capturing_stream(self, device):
+        side = torch.cuda.Stream(device=device)
+
+        def factor(x, fork):
+            main = torch.cuda.current_stream()
+            if fork:
+                side.wait_stream(main)
+            with torch.cuda.stream(side):
+                # This kernel only needs x's metadata, so it can run ahead of main.
+                out = torch.full_like(x, 3)
+            main.wait_stream(side)
+            out.record_stream(main)
+            return out
+
+        with torch.library._scoped_library("test_cuda_graph_trace", "FRAGMENT") as lib:
+            lib.define("factor(Tensor x, bool fork) -> Tensor")
+            lib.impl("factor", factor, "CUDA")
+            op = torch.ops.test_cuda_graph_trace.factor.default
+
+            def step(x):
+                y = x.sin()
+                y = y * op(y.detach(), True)
+                loss = (y * op(y.detach(), False)).sum()
+                return loss, torch.autograd.grad(loss, x)[0]
+
+            x = torch.randn(8, device=device, requires_grad=True)
+            expected = step(x)
+            gm = make_fx(step, tracing_mode="cuda_graph", allow_missing_kernels=False)(x)
+            self.assertEqual(len(gm.graph.find_nodes(op="call_function", target=op)), 2)
+            self.assertEqual(gm(x), expected)
+
+    @parametrize(
+        "target,value,message",
+        [
+            ("torch.cuda._graph_annotations._is_tools_id_unavailable", True, "could not arm CUPTI"),
+            ("torch.cuda._graph_node_callbacks.register", False, "could not register CUPTI"),
+        ],
+    )
+    def test_requires_cupti(self, device, target, value, message):
+        x = torch.ones(4, device=device)
+        with unittest.mock.patch(target, return_value=value), self.assertRaisesRegex(RuntimeError, message):
+            make_fx(torch.sin, tracing_mode="cuda_graph")(x)
+        self.assertFalse(torch.cuda.is_current_stream_capturing())
+
+    def test_untraced_launch_site(self, device):
+        from cuda.bindings import runtime
+        from torch.cuda._utils import _check_cuda_bindings
+
+        def raw_memset(x):
+            _check_cuda_bindings(
+                runtime.cudaMemsetAsync(x.data_ptr(), 0, x.nbytes, torch.cuda.current_stream().cuda_stream)
+            )
+            return x
+
+        x = torch.ones(8, device=device)
+        message = r"(?s)missing from the make_fx graph.*memset.*test_proxy_tensor\.py:\d+:raw_memset"
+        with self.assertWarnsRegex(RuntimeWarning, message):
+            make_fx(raw_memset, tracing_mode="cuda_graph")(x)
+
+    def test_multiple_traces(self, device):
+        from cuda.bindings import runtime
+        from torch.cuda._utils import _check_cuda_bindings
+        from torch.cuda.graph_annotations import mark_kernels
+
+        def raw_memset(x):
+            stream = torch.cuda.current_stream().cuda_stream
+            _check_cuda_bindings(runtime.cudaMemsetAsync(x.data_ptr(), 0, x.nbytes, stream))
+            return x
+
+        x = torch.ones(8, device=device)
+        # A live graph whose memset carries the marker a recorded op leaves. Annotations are
+        # process-global; each trace must only consult its own graph's node ids.
+        other = torch.cuda.CUDAGraph(keep_graph=True)
+        with torch.cuda.graph(other, enable_annotations=True), mark_kernels({"make_fx_op": "raw_memset"}):
+            raw_memset(torch.empty_like(x))
+        other.instantiate()
+        self.addCleanup(other.reset)
+
+        for _ in range(2):
+            gm = make_fx(torch.sin, tracing_mode="cuda_graph", allow_missing_kernels=False)(x)
+            self.assertEqual(gm(x), x.sin())
+            with self.assertRaisesRegex(RuntimeError, "missing from the make_fx graph"):
+                make_fx(raw_memset, tracing_mode="cuda_graph", allow_missing_kernels=False)(x)
+
+
+instantiate_device_type_tests(TestCudaGraphTracing, globals(), only_for="cuda")
 
 
 class TestSymbolicTracingDevice(TestCase):

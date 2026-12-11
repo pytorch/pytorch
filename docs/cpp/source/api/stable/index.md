@@ -54,6 +54,7 @@ For more information on the stable ABI, see the
 - `torch/csrc/stable/tensor.h` - Stable tensor structures
 - `torch/csrc/stable/device.h` - Stable device structures
 - `torch/csrc/stable/generator.h` - Stable random number generator handles
+- `torch/csrc/stable/symint.h` - Stable symbolic integers
 - `torch/csrc/stable/inference_mode.h` - Thread-local inference mode guard
 - `torch/csrc/stable/accelerator.h` - Accelerator support
 - `torch/csrc/stable/cpu.h` - Typed CPU capability queries
@@ -67,6 +68,7 @@ For more information on the stable ABI, see the
 registration
 operators
 utilities
+python-interop
 ```
 
 ## See Also
