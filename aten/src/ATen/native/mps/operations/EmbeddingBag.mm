@@ -223,6 +223,15 @@ Tensor _embedding_bag_dense_backward_mps(const Tensor& output_grad,
   params.feature_size = output_grad.size(1);
   params.mode = static_cast<EmbeddingBagMode>(mode);
   params.padding_idx = padding_idx;
+  // scale_grad_by_freq is not supported for max mode (checked in _embedding_bag)
+  params.scale_grad_by_freq = scale_grad_by_freq && mode != EmbeddingBagMode::MAX;
+
+  // Frequency of each weight row in `indices`, used to scale the gradient.
+  // When not scaling, weight_grad is bound as a placeholder for the counts buffer.
+  Tensor counts;
+  if (params.scale_grad_by_freq) {
+    counts = at::zeros({num_weights}, indices.options().dtype(kUInt32));
+  }
 
   auto num_indices = offset2bag.numel();
   auto num_threads = (params.mode == EmbeddingBagMode::MAX) ? output_grad.numel() : num_indices * params.feature_size;
@@ -231,6 +240,15 @@ Tensor _embedding_bag_dense_backward_mps(const Tensor& output_grad,
   dispatch_sync_with_rethrow(stream->queue(), ^() {
     @autoreleasepool {
       id<MTLComputeCommandEncoder> computeEncoder = stream->commandEncoder();
+
+      if (params.scale_grad_by_freq) {
+        auto count_pso = lib.getPipelineStateForFunc(
+            fmt::format("embedding_bag_backward_count_{}", mps::scalarToMetalTypeString(indices)));
+        [computeEncoder setComputePipelineState:count_pso];
+        mps::mtl_setArgs(computeEncoder, indices, counts);
+        mps::mtl_dispatch1DJob(computeEncoder, count_pso, indices.numel());
+      }
+
       auto pipeline_state = lib.getPipelineStateForFunc(fmt::format("embedding_bag_backward_{}_{}",
                                                                     mps::scalarToMetalTypeString(output_grad),
                                                                     mps::scalarToMetalTypeString(indices)));
@@ -246,7 +264,8 @@ Tensor _embedding_bag_dense_backward_mps(const Tensor& output_grad,
                        max_indices,
                        use_per_sample_weights ? per_sample_weights_opt : std::nullopt,
                        weight_grad,
-                       params);
+                       params,
+                       params.scale_grad_by_freq ? counts : weight_grad);
 
       mps::mtl_dispatch1DJob(computeEncoder, pipeline_state, num_threads);
       getMPSProfiler().endProfileKernel(pipeline_state, stream);
