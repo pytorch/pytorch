@@ -1826,14 +1826,18 @@ if(USE_KINETO)
   set(KINETO_INSTALL_TESTS ${INSTALL_TEST} CACHE BOOL "" FORCE)
   set(KINETO_TEST_INSTALL_DIR "test" CACHE STRING "" FORCE)
 
-  # Kineto's tests link nlohmann_json. Create the target from PyTorch's copy
-  # so Kineto skips adding its own; both pin the same version. This mirrors
-  # how fmt is already shared with Kineto above.
-  if(KINETO_BUILD_TESTS AND NOT TARGET nlohmann_json)
+  # Kineto (output_perfetto and unit tests) links nlohmann_json and
+  # perfetto_sdk. Create both targets from PyTorch's copies so Kineto (and
+  # torch_cpu's cuspy_pftrace.cpp) share a single instance of each.
+  if(NOT TARGET nlohmann_json::nlohmann_json)
     set(JSON_BuildTests OFF CACHE INTERNAL "")
     set(JSON_Install OFF CACHE INTERNAL "")
     add_subdirectory("${CAFFE2_THIRD_PARTY_ROOT}/nlohmann"
                      "${CMAKE_BINARY_DIR}/third_party/nlohmann")
+  endif()
+  if(NOT TARGET perfetto_sdk)
+    add_subdirectory("${CAFFE2_THIRD_PARTY_ROOT}/perfetto"
+                     "${CMAKE_BINARY_DIR}/third_party/perfetto")
   endif()
 
   message(STATUS "Configuring Kineto dependency:")
