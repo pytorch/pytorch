@@ -1173,6 +1173,56 @@ class TestViewTensorPickle(TestCase):
         self.assertEqual(restored_val.dtype, original_val.dtype)
 
 
+def _triple(x):
+    return x * 3
+
+
+class TestOptions(TestCase):
+    def _roundtrip(self, gm, options):
+        from torch._subclasses.fake_tensor import FakeTensorMode
+        from torch.fx._graph_pickler import GraphPickler
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        data = GraphPickler.dumps(gm, options)
+        restored = GraphPickler.loads(data, FakeTensorMode(shape_env=ShapeEnv()))
+        restored.recompile()
+        return data, restored
+
+    def test_all_ops_allowed_pickles_an_op_it_cannot_name_as_itself(self):
+        from torch._dynamo.utils import numpy_to_tensor_wrapper
+        from torch.fx._graph_pickler import GraphPickler, Options
+
+        # Prints as torch._dynamo.utils.wrapped_sin, which does not exist.
+        wrapped_sin = numpy_to_tensor_wrapper(torch.sin)
+        graph = torch.fx.Graph()
+        tripled = graph.call_function(_triple, (graph.placeholder("x"),))
+        graph.output(graph.call_function(wrapped_sin, (tripled,)))
+        gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+
+        with self.assertRaisesRegex(NotImplementedError, "_triple"):
+            GraphPickler.dumps(gm)
+        _, restored = self._roundtrip(gm, Options(ops_filter=None))
+        x = torch.randn(3)
+        self.assertEqual(restored(x), (x * 3).sin())
+
+    def test_use_dill_false_pickles_without_dill(self):
+        import operator
+
+        from torch.fx._graph_pickler import GraphPickler, Options
+
+        graph = torch.fx.Graph()
+        args = (graph.placeholder("x"), slice(None, 2))
+        graph.output(graph.call_function(operator.getitem, args))
+        gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+
+        if HAS_DILL:
+            # dill pickles the slice through a loader of its own.
+            self.assertIn(b"dill", GraphPickler.dumps(gm))
+        data, restored = self._roundtrip(gm, Options(use_dill=False))
+        self.assertNotIn(b"dill", data)
+        self.assertEqual(restored(torch.arange(4)), torch.arange(2))
+
+
 if __name__ == "__main__":
     from torch.testing._internal.common_utils import run_tests
 

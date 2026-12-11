@@ -14,6 +14,7 @@ from torch.utils._import_utils import import_dill
 
 
 dill = import_dill()
+stdlib_pickle = pickle
 if dill is not None:
     pickle = dill
 
@@ -76,6 +77,9 @@ class Options:
     # If True, raw torch.fx.Node objects encountered during pickling will be
     # silently replaced with None instead of raising an AssertionError.
     ignore_raw_node: bool = False
+    # If False, pickle with the standard library's pickler even where dill is
+    # installed, so that the result loads where it is not.
+    use_dill: bool = True
 
 
 def _unpickle_as_none() -> None:
@@ -217,7 +221,10 @@ class GraphPickler(pickle.Pickler):
         """
         with patch_pytree_map_over_slice(), io.BytesIO() as stream:
             pickler = cls(stream, options)
-            pickler.dump(obj)
+            if pickler.options.use_dill:
+                pickler.dump(obj)
+            else:
+                _StdlibGraphPickler(stream, pickler).dump(obj)
             return stream.getvalue()
 
     @staticmethod
@@ -420,6 +427,26 @@ class GraphPickler(pickle.Pickler):
 
         bad = walk(obj, "root", 0)
         return bad
+
+
+class _StdlibGraphPickler(stdlib_pickle.Pickler):
+    """The standard library's pickler with the reducers of a GraphPickler."""
+
+    def __init__(self, file: io.BytesIO, reducers: GraphPickler) -> None:
+        super().__init__(file)
+        self._reducers = reducers
+
+    @override
+    # pyrefly: ignore [bad-override]
+    def reducer_override(
+        self, obj: object
+    ) -> tuple[Callable[..., Any], tuple[Any, ...]]:
+        return self._reducers.reducer_override(obj)
+
+    @override
+    # pyrefly: ignore [bad-override]
+    def persistent_id(self, obj: object) -> str | None:
+        return self._reducers.persistent_id(obj)
 
 
 class _UnpickleState:
@@ -758,12 +785,18 @@ class _OpPickleData:
             return cls._pickle_op(name, _OpOverloadPickleData, options)
         elif isinstance(op, torch._ops.OpOverloadPacket):
             return cls._pickle_op(name, _OpOverloadPacketPickleData, options)
-        elif name.startswith(_OpFunctionPickleData.SUPPORTED_ROOTS):
+        by_name = None
+        if name.startswith(_OpFunctionPickleData.SUPPORTED_ROOTS):
             root, detail = name.split(".", 1)
-            return _OpFunctionPickleData(root, detail)
-        else:
+            by_name = _OpFunctionPickleData(root, detail)
+        if options.ops_filter is None and (by_name is None or not by_name.finds(op)):
+            # Every op is allowed, so one outside SUPPORTED_ROOTS, or one its name
+            # does not lead back to (Dynamo's numpy wrappers), is pickled as itself.
+            return _OpObjectPickleData(op)
+        if by_name is None:
             # TODO: raise a BypassFxGraphCache so we will just bypass this one...
             raise NotImplementedError(f"TARGET: {type(op)} {op} {name}")
+        return by_name
 
     @staticmethod
     def _pickle_op(
@@ -863,7 +896,16 @@ class _OpFunctionPickleData(_OpPickleData):
         self.root = root
         self.name = name
 
+    def finds(self, op: object) -> bool:
+        try:
+            return self._lookup() is op
+        except (AttributeError, ImportError):
+            return False
+
     def unpickle(self, unpickle_state: _UnpickleState) -> object:
+        return self._lookup()
+
+    def _lookup(self) -> object:
         if self.root == "builtins":
             return __builtins__.get(self.name)  # type: ignore[attr-defined]
         elif self.root == "math":
@@ -882,6 +924,16 @@ class _OpFunctionPickleData(_OpPickleData):
             return self._getattr_by_name(einops, self.name)
         else:
             raise NotImplementedError
+
+
+class _OpObjectPickleData(_OpPickleData):
+    """An op the pickler saves like any other object: a function by reference."""
+
+    def __init__(self, op: object) -> None:
+        self.op = op
+
+    def unpickle(self, unpickle_state: _UnpickleState) -> object:
+        return self.op
 
 
 class _GraphPickleData:
