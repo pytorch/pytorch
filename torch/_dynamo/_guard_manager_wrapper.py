@@ -315,7 +315,7 @@ class GuardManagerWrapper:
 
             # Dictionary versions do not cover subclass attribute or type accessors.
             if ordinary_children or has_unoptimized_relational_guard:
-                return tag_safe_roots, has_unoptimized_relational_guard
+                return tag_safe_roots, True
 
             is_subtree_tag_safe = ordered_dict_tag_safe(node)
             for key_mgr, val_mgr in node.get_key_value_managers().values():

@@ -66,6 +66,431 @@ dict_mgr_enum = torch._dynamo.guards.GuardManagerType.DICT_GUARD_MANAGER
 
 
 @instantiate_parametrized_tests
+class NNModuleHookMembershipGuardTests(torch._dynamo.test_case.TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    @staticmethod
+    def _membership_managers(inputs, expected, manager_type=default_mgr_enum):
+        root = RootGuardManager()
+        managers = {
+            name: root.dict_getitem_manager(name, name, value, manager_type)
+            for name, value in inputs.items()
+        }
+        guards.install_nn_module_hook_membership_guard(
+            managers["hooks"], managers["flags"], expected, ["hook flags"], None
+        )
+        return root, managers
+
+    @parametrize("verbose", [False, True])
+    @parametrize("partial", [False, True])
+    def test_hook_membership_guard_clone_reentry(self, verbose, partial):
+        inputs = {"hooks": {1: None}, "middle": None, "flags": {2: True}}
+        root, managers = self._membership_managers(inputs, (True,))
+        clone = root.clone_manager(
+            lambda manager: manager.get_source() != "middle"
+            and (not partial or manager.get_source() != "hooks")
+        )
+        seen = []
+
+        def check_clone(_):
+            result = clone.check({"hooks": {3: None}, "flags": {3: True}})
+            seen.append(result)
+            return result
+
+        managers["middle"].add_lambda_guard(check_clone, [], None)
+        result = root.check_verbose(inputs).result if verbose else root.check(inputs)
+        self.assertFalse(result)
+        self.assertEqual(seen, [True])
+        inputs["flags"] = {1: True}
+        self.assertTrue(root.check(inputs))
+
+    @parametrize("partial", [False, True])
+    @parametrize("verbose", [False, True])
+    def test_hook_membership_guard_retains_temporary_dictionary(self, partial, verbose):
+        references = []
+        alive_at_comparison = []
+
+        class Registries:
+            @property
+            def hooks(self):
+                hooks = OrderedDict({1: None})
+                references.append(weakref.ref(hooks))
+                return hooks
+
+            @property
+            def flags(self):
+                alive_at_comparison.append(references[-1]() is not None)
+                return None if partial else {1: True}
+
+        root = RootGuardManager()
+        managers = [
+            root.getattr_manager(name, name, {1: None}, default_mgr_enum)
+            for name in ("hooks", "flags")
+        ]
+        guards.install_nn_module_hook_membership_guard(*managers, (True,), [], None)
+        inputs = Registries()
+        result = root.check_verbose(inputs).result if verbose else root.check(inputs)
+        self.assertEqual(result, not partial)
+        self.assertEqual(alive_at_comparison, [True])
+        self.assertIsNone(references[-1]())
+
+    @parametrize("verbose", [False, True])
+    def test_hook_membership_guard_resets_after_exception(self, verbose):
+        nested = torch.nested.nested_tensor(
+            [torch.randn(2, 3), torch.randn(3, 3)], layout=torch.strided
+        )
+        hooks, flags = OrderedDict({1: None}), {1: True}
+        inputs = {"hooks": hooks, "tensor": nested, "flags": flags}
+        root, managers = self._membership_managers(inputs, (True,))
+        managers["tensor"].add_tensor_match_guard(
+            nested,
+            [None] * 3,
+            [None] * 3,
+            "tensor",
+            [],
+            None,
+            type(nested),
+            torch._C._dispatch_keys(nested),
+        )
+        check = root.check_verbose if verbose else root.check
+        with self.assertRaisesRegex(RuntimeError, "NestedTensorImpl doesn't support"):
+            check(inputs)
+        reference = weakref.ref(hooks)
+        del hooks, inputs
+        self.assertIsNone(reference())
+
+    @parametrize("reverse", [False, True])
+    def test_hook_membership_guard(self, reverse):
+        hooks = OrderedDict.fromkeys((1, 2))
+        flags = {2: True}
+        inputs = {"hooks": hooks, "flags": flags}
+        if reverse:
+            inputs = dict(reversed(inputs.items()))
+        root, _ = self._membership_managers(inputs, (False, True), dict_mgr_enum)
+        clone = root.clone_manager(lambda manager: True)
+        for manager in (root, clone):
+            self.assertTrue(manager.check(inputs))
+            self.assertTrue(manager.check_verbose(inputs).result)
+            changed = {"hooks": hooks, "flags": {1: True}}
+            self.assertFalse(manager.check(changed))
+            self.assertFalse(manager.check_verbose(changed).result)
+            equivalent = {
+                "hooks": OrderedDict.fromkeys((11, 12)),
+                "flags": {12: True},
+            }
+            self.assertTrue(manager.check(equivalent))
+            flags.clear()
+            flags[1] = True
+            self.assertFalse(manager.check(inputs))
+            flags.clear()
+            flags[2] = True
+            self.assertTrue(manager.check(inputs))
+
+    @parametrize("reverse", [False, True])
+    @parametrize("clone", [False, True])
+    @parametrize("same_root", [False, True])
+    def test_hook_membership_guard_recursive_tags(self, reverse, clone, same_root):
+        from torch._dynamo.guards import GuardManagerWrapper
+
+        modules = [torch.nn.Module(), torch.nn.Module()]
+        for key, module in enumerate(modules):
+            module.hooks = OrderedDict({key: None})
+            module.flags = OrderedDict({key: True})
+        root = RootGuardManager()
+        managers = {}
+        module_managers = []
+        for name in ("module",) if same_root else ("hooks", "flags"):
+            module_mgr = root.dict_getitem_manager(
+                name, name, modules[0], default_mgr_enum
+            )
+            module_managers.append(module_mgr)
+            dict_mgr = module_mgr.get_generic_dict_manager(
+                f"{name}.__dict__", vars(modules[0]), default_mgr_enum
+            )
+            for member in ("hooks", "flags") if same_root else (name,):
+                managers[member] = dict_mgr.dict_getitem_manager(
+                    member,
+                    f"{name}.{member}",
+                    getattr(modules[0], member),
+                    default_mgr_enum,
+                )
+        # Either role can be encountered first, independently of accessor order.
+        pair = managers["hooks"], managers["flags"]
+        if reverse:
+            pair = pair[::-1]
+        guards.install_nn_module_hook_membership_guard(*pair, (True,), [], None)
+        GuardManagerWrapper(root).find_tag_safe_roots()
+        for manager in module_managers:
+            self.assertEqual(
+                manager.is_tag_safe_root(),
+                sys.version_info >= (3, 12)
+                and sysconfig.get_config_var("Py_GIL_DISABLED") != 1,
+            )
+        if clone:
+            root = root.clone_manager(lambda manager: True)
+
+        for module in modules:
+            inputs = (
+                {"module": module} if same_root else {"hooks": module, "flags": module}
+            )
+            self.assertTrue(root.check(inputs))
+            self.assertTrue(root.check(inputs))  # warm each root's pointer cache
+        if not same_root:
+            mixed = {"hooks": modules[0], "flags": modules[1]}
+            self.assertFalse(
+                root.check(mixed)
+            )  # both cached sides must still participate
+        modules[1].flags.clear()
+        modules[1].flags[10] = True
+        self.assertFalse(root.check(inputs))
+        self.assertFalse(root.check_verbose(inputs).result)
+        modules[1].flags = OrderedDict({1: True})
+        self.assertTrue(root.check(inputs))
+        references = [weakref.ref(module.hooks) for module in modules]
+        del module, inputs, modules
+        if not same_root:
+            del mixed
+        gc.collect()
+        self.assertTrue(all(reference() is None for reference in references))
+
+    @parametrize("member", [False, True])
+    def test_hook_membership_guard_singleton_integer_equality(self, member):
+        key = 10**30
+        equal = int(str(key))
+        collision = key + sys.hash_info.modulus
+        self.assertIsNot(key, equal)
+        self.assertEqual(hash(key), hash(collision))
+        inputs = {"hooks": {key: None}, "flags": {equal if member else collision: True}}
+        root, _ = self._membership_managers(inputs, (member,))
+        for manager in (root, root.clone_manager(lambda manager: True)):
+            self.assertTrue(manager.check(inputs))
+            inputs["flags"] = {collision if member else equal: True}
+            self.assertFalse(manager.check(inputs))
+            self.assertFalse(manager.check_verbose(inputs).result)
+            inputs["flags"] = {equal if member else collision: False}
+            self.assertTrue(manager.check(inputs))
+            inputs["flags"].clear()
+            self.assertEqual(manager.check(inputs), not member)
+            inputs["flags"] = {equal if member else collision: True}
+
+    def test_hook_membership_guard_same_manager(self):
+        mapping = {1: True, 2: True}
+        root = RootGuardManager()
+        guards.install_nn_module_hook_membership_guard(
+            root, root, (True, True), [], None
+        )
+        self.assertTrue(root.check(mapping))
+        self.assertFalse(root.check({1: True}))
+        self.assertFalse(root.check(None))
+        self.assertTrue(root.check(mapping))
+
+    @parametrize("missing", ["hooks", "flags"])
+    def test_hook_membership_guard_requires_managers(self, missing):
+        root = RootGuardManager()
+        hooks = None if missing == "hooks" else root
+        flags = None if missing == "flags" else root
+        with self.assertRaisesRegex(RuntimeError, "guard managers must not be None"):
+            guards.install_nn_module_hook_membership_guard(hooks, flags, (), [], None)
+        self.assertEqual(root.get_leaf_guards(), [])
+        guards.install_nn_module_hook_membership_guard(root, root, (True,), [], None)
+        self.assertTrue(root.check({1: True}))
+        self.assertFalse(root.check({}))
+
+    def test_hook_membership_guard_requires_shared_root(self):
+        with self.assertRaisesRegex(
+            RuntimeError, "Hook membership guard managers must share a root"
+        ):
+            guards.install_nn_module_hook_membership_guard(
+                RootGuardManager(), RootGuardManager(), (), [], None
+            )
+
+    @staticmethod
+    def _callback_key_type(base):
+        calls = []
+
+        class Key(base):
+            def __hash__(self):
+                calls.append("hash")
+                return 1
+
+            def __eq__(self, other):
+                calls.append("eq")
+                return True
+
+        return Key, calls
+
+    @parametrize("side", ["hooks", "flags"])
+    @parametrize("size", [1, 2])
+    def test_hook_membership_guard_rejects_noninteger_keys(self, side, size):
+        Key, calls = self._callback_key_type(object)
+
+        inputs = {
+            name: dict.fromkeys(range(1, size + 1)) for name in ("hooks", "flags")
+        }
+        del inputs[side][1]
+        inputs[side][Key()] = None
+        root, _ = self._membership_managers(inputs, (True,) * size, dict_mgr_enum)
+        calls.clear()
+        self.assertFalse(root.check(inputs))
+        self.assertEqual(calls, [])
+
+    def _build_hook_membership_guard(self, hooks, flags):
+        flags_source = LocalSource("flags")
+        source = LocalSource("module")
+        hooks_source = AttrSource(source, "_forward_hooks")
+        guard = source.make_guard(
+            functools.partial(
+                GuardBuilder.NN_MODULE_HOOKS_DICT_CONTAINS,
+                hooks_name="_forward_hooks",
+                flags_source=flags_source,
+            )
+        )
+        root = RootGuardManager()
+        managers = [
+            root.dict_getitem_manager(name, name, value, default_mgr_enum)
+            for name, value in (("hooks", hooks), ("flags", flags))
+        ]
+        builder = mock.Mock(spec=GuardBuilder)
+        builder.save_guards = False
+        builder.already_added_code_parts = set()
+        values = {flags_source: flags}
+        if not isinstance(flags, dict) or dict.__len__(flags):
+            values[hooks_source] = hooks
+        builder.get.side_effect = values.__getitem__
+        builder.arg_ref.side_effect = lambda name: name
+        builder.get_guard_manager_from_source.side_effect = (
+            lambda item: managers[1] if item is flags_source else managers[0]
+        )
+        guard.create(builder)
+        self.assertEqual(
+            [args for args, _ in builder.arg_ref.call_args_list],
+            [(flags_source.name,), (hooks_source.name,)],
+        )
+        return root
+
+    def test_hook_membership_arguments_are_keyword_only(self):
+        create = GuardBuilder.NN_MODULE_HOOKS_DICT_CONTAINS
+        guard = LocalSource("module").make_guard(create)
+        builder = mock.Mock(spec=GuardBuilder)
+        with self.assertRaisesRegex(TypeError, "positional"):
+            create(builder, guard, "_forward_hooks", LocalSource("flags"))
+
+    @parametrize("populated", [False, True])
+    def test_hook_membership_builder_uses_builtin_dict_methods(self, populated):
+        class Registry(dict):
+            def unexpected(self, *args):
+                raise AssertionError(
+                    "hook membership dispatched to a registry override"
+                )
+
+            __bool__ = __contains__ = __iter__ = __len__ = keys = unexpected
+
+        hooks = Registry.fromkeys((1, 2))
+        flags = Registry({2: True} if populated else {})
+        root = self._build_hook_membership_guard(hooks, flags)
+        inputs = {"hooks": hooks, "flags": flags}
+        self.assertTrue(root.check(inputs))
+        flags[1] = True
+        self.assertFalse(root.check(inputs))
+
+    @parametrize("side", ["hooks", "flags"])
+    @parametrize("kind", ["non_dict", "bool_key", "int_subclass_key"])
+    def test_hook_membership_builder_rejects_invalid_registries(self, side, kind):
+        Key, calls = self._callback_key_type(int)
+
+        inputs = {"hooks": {1: None}, "flags": {1: True}}
+        inputs[side] = {
+            "non_dict": [],
+            "bool_key": {True: None},
+            "int_subclass_key": {Key(1): None},
+        }[kind]
+        calls.clear()
+        with self.assertRaisesRegex(AssertionError, "dictionaries with exact int keys"):
+            self._build_hook_membership_guard(**inputs)
+        self.assertEqual(calls, [])
+
+    def test_hook_membership_diff_keeps_both_roles(self):
+        from torch._dynamo.guards import GuardManagerWrapper
+
+        pair = {"hooks": {1: None, 2: None}, "flags": {1: True}}
+        root = RootGuardManager()
+        parent = root.dict_getitem_manager("pair", "L['pair']", pair, default_mgr_enum)
+        managers = [
+            parent.dict_getitem_manager(
+                name, f"L['pair']['{name}']", pair[name], default_mgr_enum
+            )
+            for name in ("hooks", "flags")
+        ]
+        guards.install_nn_module_hook_membership_guard(
+            *managers, (True, False), [], None
+        )
+        wrapper = GuardManagerWrapper(root)
+        wrapper.diff_guard_sources.add("L['pair']['flags']")
+        wrapper.prepare_diff_guard_manager()
+        self.assertIn("L['pair']['hooks']", wrapper.diff_guard_sources)
+        self.assertIn("L['pair']", wrapper.diff_guard_sources)
+        self.assertTrue(wrapper.diff_guard_root.check({"pair": pair}))
+        self.assertFalse(
+            wrapper.diff_guard_root.check({"pair": {**pair, "flags": {2: True}}})
+        )
+
+    def test_hook_flag_validation_cache_invalidation(self):
+        Key, calls = self._callback_key_type(object)
+
+        hooks, flags = {1: None}, {2: True, 3: True}
+        inputs = {"hooks": hooks, "flags": flags}
+        root, _ = self._membership_managers(inputs, (False,))
+        self.assertTrue(root.check(inputs))
+        invalid = Key()
+        del flags[2]
+        flags[invalid] = True
+        calls.clear()
+        self.assertFalse(root.check(inputs))
+        self.assertEqual(calls, [])
+        flags[2] = flags.pop(invalid)
+        self.assertTrue(root.check(inputs))
+        flags[1] = flags.pop(2)
+        self.assertFalse(root.check(inputs))
+        flags[2] = flags.pop(1)
+        self.assertTrue(root.check(inputs))
+
+    def test_hook_flags_after_watched_dict_clone(self):
+        flags = {}
+        inputs = {"hooks": {1: None, 2: None}, "flags": flags}
+        root, _ = self._membership_managers(inputs, (False, False))
+        self.assertTrue(root.check(inputs))
+        version = guards.dict_version(flags)
+        flags.update({3: True, "invalid": True})
+        if guards.dict_version(flags) != version:
+            self.skipTest("dict clone changed the watched dictionary's version")
+        self.assertFalse(root.check(inputs))
+
+    def test_hook_flag_validation_after_clear_and_update(self):
+        Key, calls = self._callback_key_type(int)
+
+        invalid = Key(1)
+        inputs = {"hooks": {1: None}, "flags": {}}
+        root, _ = self._membership_managers(inputs, (True,))
+        clone = root.clone_manager(lambda manager: True)
+        for flags, expected in (
+            ({1: True, 3: True}, True),
+            ({invalid: True}, False),
+            ({1: True}, True),
+            ({invalid: True, 3: True}, False),
+            ({1: True, 3: True}, True),
+        ):
+            inputs["flags"].clear()
+            for manager in (root, clone):
+                self.assertFalse(manager.check(inputs))
+            inputs["flags"].update(flags)
+            calls.clear()
+            for manager in (root, clone):
+                self.assertEqual(manager.check(inputs), expected)
+                self.assertEqual(manager.check_verbose(inputs).result, expected)
+            self.assertEqual(calls, [])
+
+
+@instantiate_parametrized_tests
 class OrderedDictOrderGuardTests(torch._dynamo.test_case.TestCase):
     hw_classification = HardwareClassification.GENERIC
 
