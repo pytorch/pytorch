@@ -202,7 +202,9 @@ class AllGatherState(NamedTuple):
 
 class ReduceScatterState(NamedTuple):
     # The reduce-scatter input, or for a single-rank group the reduce-dtype
-    # copies of the gradients
+    # copies of the gradients. It can also hold the reduce output, the casts,
+    # and the sharded gradient buffers, see Note [Reduce buffers on the
+    # current stream].
     buffers: torch.Tensor | list[torch.Tensor]
     event: torch.Event | None  # last use of the buffers (see foreach_reduce)
     allocation_stream: torch.Stream  # Owns the buffer allocations
