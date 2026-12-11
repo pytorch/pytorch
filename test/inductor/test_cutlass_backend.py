@@ -2591,6 +2591,9 @@ class TestCutlassBackend(TestCase):
     @skipXPUIf(not PLATFORM_SUPPORTS_SYCL_TLA, "")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
     @use_evt_config
+    # XPU's default batch_linear_lhs merges the two GEMMs into one wide GEMM, so
+    # there is no GEMM + aux-load pair left for the EVT epilogue to fuse.
+    @config.patch(post_grad_fusion_options={})
     def test_evt_llama_mlp_pattern(self):
         """Test the Llama MLP pattern: silu(x @ gate.T) * (x @ up.T)."""
 
