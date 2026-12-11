@@ -4123,6 +4123,87 @@ def triton_poi_fused_add_reflection_pad2d_0(in_ptr0, in_ptr1, out_ptr0, xnumel, 
             exact_stride=True,
         )
 
+    def test_tiling_factor_identity_wrapped_constant(self):
+        # Regression test for https://github.com/pytorch/pytorch/issues/208738
+        # The tiling solver can return a constant wrapped in Identity, which is
+        # not comparable and used to crash int() in _analyze_memory_coalescing.
+        class Model(torch.nn.Module):
+            def forward(self, *args):
+                (
+                    v0_w,
+                    v1_w,
+                    v2_a,
+                    v2_w,
+                    v3_cw,
+                    v3_lw,
+                    v5_a,
+                    v6_x,
+                    v6_cw,
+                    v6_bw,
+                    v6_bb,
+                    v6_bm,
+                    v6_bv,
+                    v7_x,
+                    v7_w1,
+                    v7_w2,
+                    v7_w3,
+                ) = args
+                v7_c1 = F.conv2d(v7_x, v7_w1, None, stride=1, padding=1)
+                v7_c2 = F.conv2d(v7_c1, v7_w2, None, stride=1, padding=1)
+                v6_conv = F.conv2d(
+                    v6_x, v6_cw, None, stride=1, padding=1, groups=2
+                )
+                v6_out = F.batch_norm(
+                    v6_conv, v6_bm, v6_bv, v6_bw, v6_bb, training=False
+                )
+                v5_out = torch.cat([v5_a, v6_out], dim=1)
+                v4_out = v5_out[:, :, :, 1::2]
+                v2_joined = torch.cat([v2_a, v4_out], dim=1)
+                v2_out = F.conv2d(
+                    v2_joined, v2_w, None, stride=1, padding=1, groups=2
+                )
+                v7_sum = v2_out + v7_c2
+                v7_out = F.conv2d(v7_sum, v7_w3, None, stride=1, padding=0)
+                v3_conv = F.conv2d(v7_out, v3_cw, None, stride=2, padding=1)
+                v3_out = F.linear(v3_conv, v3_lw)
+                v1_conv = F.conv2d(v2_out, v1_w, None, stride=1, padding=0)
+                v1_out = torch.cat([v3_out, v1_conv], dim=1)
+                v0_flat = torch.flatten(v1_out, 1, -1)
+                return torch.relu(F.linear(v0_flat, v0_w))
+
+        shapes = {
+            "v0_w": (3, 30),
+            "v1_w": (2, 4, 1, 1),
+            "v2_a": (2, 2, 1, 6),
+            "v2_w": (4, 4, 3, 3),
+            "v3_cw": (3, 3, 3, 3),
+            "v3_lw": (6, 3),
+            "v5_a": (2, 4, 1, 12),
+            "v6_x": (2, 6, 1, 12),
+            "v6_cw": (2, 3, 3, 3),
+            "v6_bw": (2,),
+            "v6_bb": (2,),
+            "v6_bm": (2,),
+            "v6_bv": (2,),
+            "v7_x": (2, 3, 1, 1),
+            "v7_w1": (1, 3, 3, 3),
+            "v7_w2": (1, 1, 3, 3),
+            "v7_w3": (3, 4, 1, 1),
+        }
+        args = [
+            torch.ones(shapes[k], device=device_type, dtype=torch.bfloat16)
+            if k == "v6_bv"
+            else torch.randn(shapes[k], device=device_type, dtype=torch.bfloat16)
+            for k in shapes
+        ]
+
+        model = Model().to(device_type).eval()
+        torch._dynamo.reset()
+        with torch.no_grad():
+            expected = model(*args)
+            compiled = torch.compile(model, fullgraph=True, dynamic=False)(*args)
+        self.assertEqual(expected, compiled)
+
 
 if __name__ == "__main__":
     from torch._inductor.test_case import run_tests
