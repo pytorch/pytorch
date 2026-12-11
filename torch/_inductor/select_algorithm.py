@@ -3664,6 +3664,7 @@ class TritonTemplateKernel(TritonKernel):
             row_tile = f"({batch} * {row_tiles} + {origin[1]} // {rows})"
             row_tiles *= batches
         else:
+            rows_per_batch = None
             row = origin[0]
             row_bound = m
             row_tile = f"({row} // {rows})"
@@ -3840,8 +3841,7 @@ class TritonTemplateKernel(TritonKernel):
                 tile_syms,
                 origin,
                 (rows, cols),
-                # pyrefly: ignore [unbound-name]
-                rows_per_batch if len(origin) == 3 else None,
+                rows_per_batch,
             )
             if self.tma_store and not partial and subtiles == 1
             else None
@@ -3853,8 +3853,7 @@ class TritonTemplateKernel(TritonKernel):
                 tile_syms,
                 offsets,
                 within,
-                # pyrefly: ignore [unbound-name]
-                rows_per_batch if len(origin) == 3 else None,
+                rows_per_batch,
                 (rows, cols),
             )
         with (
