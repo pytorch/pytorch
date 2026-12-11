@@ -750,19 +750,25 @@ def flex_gemm_quack_configs(
     legal = legal_mod_configs(
         epimod, device, problem, preferred_config=flex_gemm_preferred_config(problem)
     )
-    if mat1.get_dtype() is torch.float32:
+    if (
+        mat1.get_dtype() is torch.float32
+        and legal
+        and legal[0].device_capacity in (10, 11)
+    ):
         a_k_major = statically_known_equal(mat1.get_stride()[-1], 1)
         b_n_major = statically_known_equal(mat2.get_stride()[-1], 1)
-        # MN-major TF32 needs a 32-element SW128_32B atom per CTA. Two-CTA MMA
-        # halves B's N extent; smaller swizzles can silently produce zeros.
+        # Two-CTA MMA halves B's N extent per CTA. MN-major TF32 needs whole
+        # 32-element SW128_32B atoms per CTA; smaller swizzles can silently produce
+        # zeros. K-major TF32 uses K_SW128 (S<3,4,3>, 1024-element period), so
+        # slicing the staged smem layout aborts CuTeDSL when cta_n * tile_k > 1024
+        # and is not divisible by 1024 (for default tile_k=32: cta_n > 32, % 32 != 0).
         tf32_legal = []
         for c in legal:
             b_mn_major = not a_k_major if c.swap_ab else b_n_major
-            if c.device_capacity in (10, 11) and b_mn_major:
-                cta_m = cta_tile_shape_m(c.tile_m, c.cluster_m, c.device_capacity)
-                mma_ctas = c.tile_m // cta_m
-                if c.tile_n % (32 * mma_ctas):
-                    continue
+            cta_m = cta_tile_shape_m(c.tile_m, c.cluster_m, c.device_capacity)
+            cta_n = c.tile_n // (c.tile_m // cta_m)
+            if cta_n % 32 and (b_mn_major or cta_n > 32):
+                continue
             tf32_legal.append(c)
         legal = tuple(tf32_legal)
     return tuple(
