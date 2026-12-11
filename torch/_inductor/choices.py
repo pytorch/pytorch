@@ -303,7 +303,9 @@ class InductorChoices:
 
         Default is a no-op. Subclasses may override to inject additional
         autotuning candidates. Backward calls provide sixteen input nodes, four
-        subgraphs, and the output buffers in ``mutated_inputs``.
+        subgraphs, and the output buffers in ``mutated_inputs``. The output
+        buffers (dq and dv in ``mutated_inputs``, dk in ``layout``) may be wider
+        than the inputs when the backward HOP is called with ``grad_dtype``.
         """
         return choices
 
@@ -791,7 +793,7 @@ class InductorChoices:
 
         # If multi_kernel is enabled, we do more aggressive persistent reduction.
         # This may result in some persistent reductions slower than the
-        # corresponding non-persistent reductions. MultiKernel will do benchmarking
+        # corresponding non-persistent reductions. BenchmarkedMultiKernel will do benchmarking
         # to pick the faster one.
         if config.triton.multi_kernel:
             threshold *= 16

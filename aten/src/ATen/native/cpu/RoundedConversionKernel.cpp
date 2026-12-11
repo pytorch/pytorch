@@ -17,7 +17,7 @@ void to_dtype_rounded_kernel(
     TensorIteratorBase& iter,
     FloatFormat dst,
     ScalarType bits_dtype,
-    c10::RoundingMode mode) {
+    c10::FloatRoundingMode mode) {
   AT_DISPATCH_V2(
       iter.input_dtype(),
       "to_dtype_rounded_cpu",
@@ -28,7 +28,7 @@ void to_dtype_rounded_kernel(
         iter.for_each([&](char** data, const int64_t* strides, int64_t n) {
           // Locals: the stores (as unsigned char) could alias the captures.
           const FloatFormat format = dst;
-          const c10::RoundingMode rounding = mode;
+          const c10::FloatRoundingMode rounding = mode;
           const ScalarType out_dtype = bits_dtype;
           for (int64_t i = 0; i < n; ++i) {
             const auto x = static_cast<wide_t>(

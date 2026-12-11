@@ -23,7 +23,6 @@ import torch._logging
 import torch.utils._pytree as pytree
 from torch._inductor import metrics
 from torch._inductor.ir import MultiTemplateBuffer
-from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
 from torch.fx.immutable_collections import immutable_dict
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import FloorDiv, Identity, ModularIndexing
@@ -90,9 +89,9 @@ from .common import (
     PythonPrinter,
 )
 from .multi_kernel import (
+    BenchmarkedMultiKernel,
     ConditionalMultiKernel,
     leaf_kernels,
-    MultiKernel,
     MultiKernelBase,
     SizeHintMultiKernel,
 )
@@ -123,6 +122,14 @@ fusion_log = torch._logging.getArtifactLogger(__name__, "fusion")
 
 
 pexpr = PythonPrinter().doprint
+
+
+def _is_prefix_size_symbol(symbol: sympy.Symbol) -> bool:
+    if symbol_is_type(symbol, SymT.SIZE):
+        return True
+    if not symbol_is_type(symbol, SymT.UNBACKED_INT):
+        return False
+    return symbol in V.graph.input_symbols
 
 
 def get_max_tiles(default: int = 2) -> int:
@@ -421,9 +428,7 @@ class IterationRangesEntry(IterationRanges):
         for arg in self.expr.args[1:]:
             if not isinstance(arg, (sympy.Integer, sympy.Symbol)):
                 symbols = arg.free_symbols
-                if len(symbols) > 0 and all(
-                    symbol_is_type(s, SymT.SIZE) for s in symbols
-                ):
+                if len(symbols) > 0 and all(_is_prefix_size_symbol(s) for s in symbols):
                     precomputed_args.append(arg)
         return precomputed_args
 
@@ -1365,7 +1370,8 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
                 # so if everything goes fine, lower level replacements will come up empty
                 symbols = a.free_symbols
                 if len(symbols) > 0 and all(
-                    symbol_is_type(s, (SymT.SIZE, SymT.PRECOMPUTED_SIZE))
+                    _is_prefix_size_symbol(s)
+                    or symbol_is_type(s, SymT.PRECOMPUTED_SIZE)
                     for s in symbols
                 ):
                     sizevars = V.graph.sizevars
@@ -4398,8 +4404,8 @@ class SIMDScheduling(BaseScheduling):
         combined_schedule,
         nodes_to_mark,
         config_patch_schedule=None,
-    ) -> SIMDKernel | MultiKernel:
-        MultiKernel.merge_workspaces_inplace(kernels)
+    ) -> SIMDKernel | BenchmarkedMultiKernel:
+        BenchmarkedMultiKernel.merge_workspaces_inplace(kernels)
         config_patches = self._collect_config_patches(
             config_patch_schedule or combined_schedule
         )
@@ -4413,8 +4419,8 @@ class SIMDScheduling(BaseScheduling):
             )
             kernel.code_hash = code_hash(src_code)
 
-        final_kernel: SIMDKernel | MultiKernel = (
-            MultiKernel(kernels) if len(kernels) > 1 else kernels[0]
+        final_kernel: SIMDKernel | BenchmarkedMultiKernel = (
+            BenchmarkedMultiKernel(kernels) if len(kernels) > 1 else kernels[0]
         )
         with V.set_kernel_handler(final_kernel):
             for sn in nodes_to_mark:
@@ -5078,12 +5084,10 @@ class SIMDScheduling(BaseScheduling):
                 if getattr(kernel, attr) != getattr(kernels[0], attr):
                     raise AssertionError(f"kernel versions differ in {attr}")
 
-    def _should_build_int32_and_int64(
-        self, kernel_features: SIMDKernelFeatures
-    ) -> bool:
-        """Whether config.dual_index_dtype_kernels applies to this kernel: build an
-        int32 and an int64 variant and launch the int32 one only when the sizes fit,
-        instead of a single kernel with a size guard."""
+    def _should_build_int32_and_int64(self) -> bool:
+        """Whether config.dual_index_dtype_kernels applies to this backend's kernels in
+        this graph: build an int32 and an int64 variant of each and launch the int32
+        one only when the sizes fit, instead of a single kernel with a size guard."""
         from .triton import TritonScheduling
 
         if not config.dual_index_dtype_kernels:
@@ -5092,9 +5096,6 @@ class SIMDScheduling(BaseScheduling):
             # ConditionalMultiKernel emits Triton launches.
             "a non-Triton backend"
             if not isinstance(self, TritonScheduling)
-            # TODO: remove to cover all kernels, with tests for them.
-            else "a non-reduction kernel"
-            if not kernel_features.is_reduction()
             # TODO: support the cpp and FX wrappers (they cannot emit the conditional
             # launch yet).
             else "the cpp wrapper"
@@ -5141,7 +5142,7 @@ class SIMDScheduling(BaseScheduling):
         final_kernel: SIMDKernel | MultiKernelBase
         # Empty or None conditions: select_index_dtype picks int32 or int64 without a
         # guard, so a single kernel suffices.
-        if self._should_build_int32_and_int64(kernel_features) and (
+        if self._should_build_int32_and_int64() and (
             int32_conditions := kernel_features.int32_index_conditions()
         ):
             int64_hints = _int64_kernel_hint_overrides(int32_conditions)
@@ -5183,7 +5184,7 @@ class SIMDScheduling(BaseScheduling):
             # _define_node_schedule_kernels dropped optional choices (TMA variants) that
             # repeat another; only a single-version kernel has them.
             if len(kernels) > 1:
-                final_kernel = MultiKernel(kernels)
+                final_kernel = BenchmarkedMultiKernel(kernels)
             else:
                 (final_kernel,) = kernels
 
@@ -5231,7 +5232,7 @@ class SIMDScheduling(BaseScheduling):
         *,
         optimization_hint_overrides: dict[sympy.Symbol, int] | None = None,
         must_keep_buffers: OrderedSet[str] | None = None,
-    ) -> SIMDKernel | MultiKernel:
+    ) -> SIMDKernel | BenchmarkedMultiKernel:
         """Build step of codegen_node_schedule: pick the tiling, create the kernel
         objects (one kernel, or a multi-kernel over several leaf kernels) and generate
         each leaf's body: the Triton source lines for the nodes' loads, compute and
@@ -5284,7 +5285,7 @@ class SIMDScheduling(BaseScheduling):
                 self.codegen_node_schedule_with_kernel(
                     kernel_features.node_schedule, kernel
                 )
-        return MultiKernel(kernels) if len(kernels) > 1 else kernels[0]
+        return BenchmarkedMultiKernel(kernels) if len(kernels) > 1 else kernels[0]
 
     def _define_node_schedule_kernels(
         self, kernels: list[SIMDKernel], node_schedule: list[NodeScheduleEntry]
@@ -5300,7 +5301,7 @@ class SIMDScheduling(BaseScheduling):
         each source.
         """
         num_choices = len(kernels)
-        MultiKernel.merge_workspaces_inplace(kernels)
+        BenchmarkedMultiKernel.merge_workspaces_inplace(kernels)
 
         # Collect config_patches from operations (e.g., decomposition ops with
         # coordinate_descent_tuning) and apply during kernel codegen
@@ -5318,7 +5319,7 @@ class SIMDScheduling(BaseScheduling):
         for kernel in list(kernels):
             if has_optional and kernel.optional:
                 _, call_args, _, arg_types = kernel.args.python_argdefs()
-                # MultiKernel.call_kernel passes one set of call args to every choice.
+                # BenchmarkedMultiKernel.call_kernel passes one set of call args to every choice.
                 if baseline_sig is None or (call_args, arg_types) != baseline_sig:
                     raise AssertionError(
                         f"optional kernel takes {call_args}, baseline takes {baseline_sig}"
@@ -5709,7 +5710,7 @@ class SIMDScheduling(BaseScheduling):
             if only_gen_src_code:
                 return "\n\n".join(src_codes)
 
-            MultiKernel.merge_workspaces_inplace(list(kernels.values()))
+            BenchmarkedMultiKernel.merge_workspaces_inplace(list(kernels.values()))
             multi_kernel = SizeHintMultiKernel(kernels)
             node_schedule = [*prologue_nodes, template_node, *epilogue_nodes]
             self.codegen_comment(node_schedule, multi_kernel.kernel_name)
@@ -6501,10 +6502,14 @@ class SIMDScheduling(BaseScheduling):
             return tilings
 
         pointwise_ranges, reduction_ranges = node.get_ranges()
-        if (
-            len(pointwise_ranges) <= 1
-            and len(reduction_ranges) <= 1
-            or free_unbacked_symbols(pointwise_ranges + reduction_ranges)
+        if len(pointwise_ranges) <= 1 and len(reduction_ranges) <= 1:
+            return []
+
+        # Hint availability only gates profitability; it does not prove that
+        # a tiling is valid. Compatibility checks validate the symbolic ranges
+        # separately, so this hint check needs no guards.
+        if not V.graph.sizevars.all_unbacked_explicitly_hinted(
+            pointwise_ranges + reduction_ranges
         ):
             return []
 
@@ -6595,6 +6600,9 @@ class SIMDScheduling(BaseScheduling):
         Creates N-dimensional tiling candidates, attempting to simplify loads/stores
         by tiling the kernel into higher dimensions.
 
+        Mod/div periods suggest coordinate splits, including for coupled axes.
+        These matches only propose candidates; codegen retains the full indices.
+
         Returns a list of tilings ranked by dimensionality.
         """
 
@@ -6613,37 +6621,10 @@ class SIMDScheduling(BaseScheduling):
             collapsed_leading_dim = sympy_product(dims[:first_trailing_dim])
             return (collapsed_leading_dim,) + tuple(dims[first_trailing_dim:])
 
-        def tile_var_ranges(
-            var_ranges, ranges_to_tile, total_numel
-        ) -> tuple[sympy.Expr, ...]:
-            # Pattern match the subexpression pertaining to each index variable.
+        def tile_var_ranges(var_ranges, total_numel) -> tuple[sympy.Expr, ...]:
             tiling = []
             for var, numel in var_ranges:
-                index = BlockPatternMatcher.get_subexpr_involving_symbol(dep.index, var)
-
-                # Modular matching would keep the full range for an affine fragment.
-                factored_index = BlockPatternMatcher.factor_index_expr(index, var)
-                if (
-                    BlockPatternMatcher.match_affine_block_expr(factored_index, var)
-                    is not None
-                ):
-                    tiling.append(numel)
-                    continue
-
-                # Heuristic to bound the maximum dimensionality of the block.
-                num_dims = max(
-                    2,
-                    index.count(FloorDiv) + index.count(ModularIndexing),
-                    len(ranges_to_tile),
-                )
-
-                # Attempt to pattern match the index expr.
-                # Failed matches default to the full range.
-                match_result = BlockPatternMatcher.match_mod_div_block_expr(
-                    index, var, numel, num_dims
-                )
-                dims = match_result[0] if match_result is not None else [numel]
-                tiling.extend(dims)
+                tiling.extend(block_dims[var] if block_dims is not None else [numel])
 
             # Prune dimensions of size 1.
             tiling = [
@@ -6707,15 +6688,24 @@ class SIMDScheduling(BaseScheduling):
                 reduction_var_ranges = (
                     None if is_pointwise else all_var_ranges[reduction_start_idx:]
                 )
+                has_periodic_coordinate = any(
+                    term.free_symbols.intersection(dep.ranges)
+                    for term in dep.index.atoms(FloorDiv, ModularIndexing)
+                )
+                match = (
+                    BlockPatternMatcher.match_mod_div_block_expr(dep.index, dep.ranges)
+                    if has_periodic_coordinate
+                    else None
+                )
+                block_dims = match.dims if match is not None else None
                 pointwise_tiling = tile_var_ranges(
-                    pointwise_var_ranges, node_ranges[0], pointwise_numel
+                    pointwise_var_ranges, pointwise_numel
                 )
                 reduction_tiling = (
                     (sympy.S.One,)
                     if is_pointwise
                     else tile_var_ranges(
                         reduction_var_ranges,
-                        node_ranges[1],
                         reduction_numel,
                     )
                 )
@@ -7223,24 +7213,16 @@ class SIMDScheduling(BaseScheduling):
                 a0, a1 = tiling0["x"], tiling0.get("y", 1)
                 b0, b1 = tiling1["x"], tiling1.get("y", 1)
 
-                # TODO: These tiling decisions (equality, ordering, divisibility)
-                # are structural — they determine the kernel's iteration space
-                # decomposition — but are NOT guarded here. If the relationship
-                # between a1 and b1 changes across dynamic shape inputs, the
-                # compiled kernel could be wrong. Seems scary, unless there is a reason
-                # this is safe in that case probably we need better comment here !
-                hint = V.graph.sizevars.guarding_hint_or_throw
-                if hint(a1 - b1) == 0:
+                sizevars = V.graph.sizevars
+                # Hints only orient or decline a candidate combination; they do
+                # not assume runtime ordering and need no guards. Static divisibility
+                # and get_first_compatible_tiling validate the symbolic iteration-space split.
+                hint_diff = sizevars.optimization_hint(a1 - b1)
+                if hint_diff == 0:
                     return None
-                if hint(a1 - b1) < 0:
-                    # swap so a0 is bigger
+                if hint_diff < 0:
                     (a0, a1), (b0, b1) = (b0, b1), (a0, a1)
-
-                if not (hint(a1 - b1) > 0):
-                    raise AssertionError(
-                        f"expected hint(a1 - b1) > 0, got {hint(a1 - b1)}"
-                    )
-                if not V.graph.sizevars.statically_known_multiple_of(a1, b1):
+                if not sizevars.statically_known_multiple_of(a1, b1):
                     return None
 
                 new_tiling = {

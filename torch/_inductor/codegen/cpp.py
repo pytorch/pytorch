@@ -746,7 +746,7 @@ class CppOverrides(OpOverrides):
         wide = "double" if src_dtype == torch.float64 else "float"
         return (
             f"c10::convert_with_rounding<{DTYPE_TO_CPP[dtype]}>("
-            f"static_cast<{wide}>({x}), c10::RoundingMode::{mode})"
+            f"static_cast<{wide}>({x}), c10::FloatRoundingMode::{mode})"
         )
 
     @staticmethod
