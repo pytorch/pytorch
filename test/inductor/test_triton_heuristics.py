@@ -2367,6 +2367,70 @@ class TestRecheckAutotuneCache(TestCase):
         )
         reload_source.assert_not_called()
 
+    def test_static_restore_reads_local_cache_dir(self):
+        from torch._inductor.runtime.autotune_cache import AutotuneCache
+        from torch._inductor.runtime.hints import DeviceProperties, HeuristicType
+        from torch._inductor.runtime.runtime_utils import cache_dir
+        from torch._inductor.runtime.triton_heuristics import hash_configs
+
+        @triton.jit
+        def kernel(XBLOCK: tl.constexpr):
+            pass
+
+        configs = [
+            triton.Config({"XBLOCK": xblock}, num_warps=4, num_stages=1)
+            for xblock in (64, 128)
+        ]
+        inductor_meta = {
+            "autotune_local_cache": True,
+            "autotune_remote_cache": False,
+            "coordinate_descent_tuning": False,
+            "is_fbcode": False,
+        }
+        # Pickled on a host whose cache dir does not exist on this one.
+        with tempfile.TemporaryDirectory() as other_cache_dir:
+            tuner = CachingAutotuner(
+                fn=kernel,
+                triton_meta={
+                    "device": DeviceProperties(
+                        type="cuda",
+                        index=0,
+                        multi_processor_count=1,
+                        cc=80,
+                        warp_size=32,
+                        max_threads_per_block=1024,
+                    ),
+                    "signature": {},
+                    "constants": {},
+                },
+                configs=configs,
+                save_cache_hook=None,
+                mutated_arg_names=[],
+                optimize_mem=True,
+                heuristic_type=HeuristicType.POINTWISE,
+                inductor_meta=inductor_meta,
+                filename=os.path.join(other_cache_dir, "aa", "kernel.py"),
+            )
+            tuner.prepare_for_pickle()
+            payload = pickle.dumps(tuner)
+
+        # The best config this host saved for the same kernel.
+        filename = os.path.join(cache_dir(), "aa", "kernel.py")
+        cache = AutotuneCache.create(inductor_meta, filename, hash_configs(configs))
+        self.assertIsNotNone(cache)
+        cache.save(configs[1], 1000)
+
+        restored = pickle.loads(payload)
+        restored.restore_after_unpickle(old_values=None)
+        results = [self._make_compile_result(cfg) for cfg in configs]
+        restored.compile_results = results
+        restored.recheck_autotune_cache(
+            MagicMock(side_effect=AssertionError("unexpected compilation"))
+        )
+        self.assertEqual(restored.filename, filename)
+        self.assertEqual(restored.autotune_cache_info["autotune_cache_state"], "hit")
+        self.assertEqual(restored.compile_results, [results[1]])
+
     @staticmethod
     def _make_compile_result(cfg):
         """Create a mock StaticTritonCompileResult with the given config."""
