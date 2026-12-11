@@ -770,9 +770,9 @@ def _carries_needing_grad(
 ) -> list[bool]:
     """Which carries need grad once the body has run until nothing changes.
 
-    One body step runs on fake tensors with the forward's dispatch keys (e.g.
-    autocast), like materialize_as_graph traces the body: no compute, no RNG,
-    no user modes, and no autocast cache entries.
+    Each fixpoint round runs the body once on fake tensors with the forward's
+    dispatch keys (e.g. autocast), like materialize_as_graph traces the body:
+    no compute, no RNG, no user dispatch modes, and no autocast cache entries.
     """
     from torch._dispatch.python import suspend_functionalization
     from torch._subclasses.functional_tensor import disable_functional_mode

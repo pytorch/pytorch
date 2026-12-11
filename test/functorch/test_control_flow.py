@@ -12431,8 +12431,9 @@ class GraphModule(torch.nn.Module):
     @unittest.skipIf(not torch.distributed.is_available(), "requires distributed")
     @parametrize("backend", ["none", "aot_eager"])
     def test_while_loop_autograd_backward_outside_debug_mode(self, backend):
-        # The forward ran under a dispatch mode that lets the HOP through; the
-        # backward runs after the mode has exited.
+        # The forward runs under a dispatch mode that lets the HOP through. With
+        # backend="none" the backward runs after the mode has exited; aot_eager
+        # traces the backward inside the mode instead.
         from torch.utils._debug_mode import DebugMode
 
         W = torch.randn(4, 4, requires_grad=True)
