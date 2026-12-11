@@ -1,11 +1,13 @@
 # mypy: allow-untyped-defs
 # Copyright (c) Meta Platforms, Inc. and affiliates
 import collections
+import contextlib
 import logging
 from collections.abc import Iterator, Sequence
 from typing import Any, cast
 
 import torch
+import torch.utils.checkpoint as ckpt
 from torch.autograd.graph import GradientEdge, Node
 from torch.nn import Parameter
 
@@ -13,6 +15,13 @@ from ._debug import map_debug_info
 
 
 logger = logging.getLogger(__name__)
+
+
+def _graph_exec_group_if_inactive() -> contextlib.AbstractContextManager[Any]:
+    """Return a fresh ``GraphExecGroup`` unless the caller already entered one."""
+    if ckpt.GraphExecGroup._get_current_group() is not None:
+        return contextlib.nullcontext()
+    return ckpt.GraphExecGroup()
 
 
 def _get_grad_fn_or_grad_acc(t: torch.Tensor | GradientEdge) -> Node | None:
@@ -261,13 +270,17 @@ def stage_backward_input(
                 handles.append(handle)
 
         if valid_outputs:
-            dinputs = _autograd_grad_for_inputs(
-                valid_outputs,
-                input_values,
-                valid_output_grads,
-                retain_graph=True,
-                allow_unused=True,
-            )
+            # Scope recomputation under a GraphExecGroup so dW-only activations
+            # recomputed during the retain_graph=True input pass are freed on
+            # exit instead of remaining pinned until stage_backward_weight runs.
+            with _graph_exec_group_if_inactive():
+                dinputs = _autograd_grad_for_inputs(
+                    valid_outputs,
+                    input_values,
+                    valid_output_grads,
+                    retain_graph=True,
+                    allow_unused=True,
+                )
         else:
             dinputs = tuple(None for _ in input_values)
 
@@ -312,57 +325,63 @@ def stage_backward_weight(
         grad_acc_to_weight[grad_acc] = weight, index
         weight_grads.append(weight.grad)
 
-    for param_group in param_groups:
-        valid_edges = []
-        valid_grad_outputs: list[torch.Tensor] = []
+    # Share a single GraphExecGroup across all param_groups so non-reentrant
+    # activation checkpointing recomputes each block at most once per weight
+    # pass instead of once per param_group, and releases temporary state on exit.
+    with _graph_exec_group_if_inactive():
+        for param_group in param_groups:
+            valid_edges = []
+            valid_grad_outputs: list[torch.Tensor] = []
 
-        for grads_tuple, intermediate in zip(
-            param_group["grads"], param_group["intermediates"]
-        ):
-            for i, grad in enumerate(grads_tuple):
-                if grad is not None:
-                    valid_edges.append(GradientEdge(intermediate, i))
-                    # pyrefly: ignore [bad-argument-type]
-                    valid_grad_outputs.append(grad)
+            for grads_tuple, intermediate in zip(
+                param_group["grads"], param_group["intermediates"]
+            ):
+                for i, grad in enumerate(grads_tuple):
+                    if grad is not None:
+                        valid_edges.append(GradientEdge(intermediate, i))
+                        # pyrefly: ignore [bad-argument-type]
+                        valid_grad_outputs.append(grad)
 
-        # clamp saved grads to avoid double counting through descendant intermediates.
-        handles = []
-        try:
-            if len(param_group["intermediates"]) > 1:
-                for grads_tuple, intermediate in zip(
-                    param_group["grads"],
-                    param_group["intermediates"],
-                    strict=True,
-                ):
-                    handles.append(
-                        intermediate.register_prehook(
-                            lambda grad_outputs, sg=grads_tuple: sg
+            # clamp saved grads to avoid double counting through descendant intermediates.
+            handles = []
+            try:
+                if len(param_group["intermediates"]) > 1:
+                    for grads_tuple, intermediate in zip(
+                        param_group["grads"],
+                        param_group["intermediates"],
+                        strict=True,
+                    ):
+                        handles.append(
+                            intermediate.register_prehook(
+                                lambda grad_outputs, sg=grads_tuple: sg
+                            )
                         )
+
+                # break the hook -> param_group -> intermediates cycle
+                del param_group["intermediates"]
+
+                if valid_edges:
+                    weights_edges = tuple(
+                        GradientEdge(w, 0) for w in param_group["params"]
+                    )
+                    dweights = torch.autograd.grad(
+                        valid_edges,
+                        weights_edges,
+                        grad_outputs=valid_grad_outputs,
+                        retain_graph=retain_graph,
                     )
 
-            # break the hook -> param_group -> intermediates cycle
-            del param_group["intermediates"]
+                    del param_group["grads"]
 
-            if valid_edges:
-                weights_edges = tuple(GradientEdge(w, 0) for w in param_group["params"])
-                dweights = torch.autograd.grad(
-                    valid_edges,
-                    weights_edges,
-                    grad_outputs=valid_grad_outputs,
-                    retain_graph=retain_graph,
-                )
-
-                del param_group["grads"]
-
-                for grad_acc, dw in zip(param_group["params"], dweights):
-                    weight, index = grad_acc_to_weight[grad_acc]
-                    if weight.grad is None:
-                        weight.grad = dw
-                    else:
-                        weight.grad += dw
-        finally:
-            for handle in handles:
-                handle.remove()
+                    for grad_acc, dw in zip(param_group["params"], dweights):
+                        weight, index = grad_acc_to_weight[grad_acc]
+                        if weight.grad is None:
+                            weight.grad = dw
+                        else:
+                            weight.grad += dw
+            finally:
+                for handle in handles:
+                    handle.remove()
     return tuple(weight_grads)
 
 
