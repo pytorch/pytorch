@@ -2320,7 +2320,7 @@ def _is_big_gpu(device: torch.device, min_sms_override: int | None) -> bool:
 @functools.lru_cache
 def get_max_num_sms() -> int:
     if torch.xpu.is_available():
-        return torch.xpu.get_device_properties().gpu_subslice_count
+        return torch.xpu.get_device_properties().xe_core_count
     return torch.cuda.get_device_properties("cuda").multi_processor_count
 
 
@@ -4769,6 +4769,23 @@ def is_gpu(device: str | None) -> bool:
     return device in GPU_TYPES
 
 
+def triton_fp_fusion_enabled() -> bool:
+    """Whether Triton may contract multiply-adds in Inductor's kernels into FMAs.
+
+    Which multiply-adds Triton contracts can depend on the block size and
+    num_warps, so by default deterministic mode turns it off: otherwise the
+    result depends on the config autotuning picks. Setting
+    ``config.triton.enable_fp_fusion`` explicitly overrides that default.
+    """
+    from torch._inductor import config
+
+    if config.emulate_precision_casts:
+        return False
+    if config.triton.enable_fp_fusion is not None:
+        return config.triton.enable_fp_fusion
+    return not (config.deterministic_mode_enabled() or config.batch_invariant)
+
+
 def is_rocm() -> bool:
     """Check if we're running on ROCm/HIP platform."""
     return torch.version.hip is not None
@@ -5000,6 +5017,42 @@ def run_and_get_cpp_code(
         output_code_log.setLevel(prev_level)
         output_code_log.removeHandler(ch)
     return result, s
+
+
+def strict_constraint_symbols(shape_env: ShapeEnv) -> OrderedSet[sympy.Symbol]:
+    """Symbols of input dims under a strict user min/max (``mark_dynamic(min=, max=)``).
+
+    The shape env doesn't record which ranges came from the user (a min-only
+    ``min=2`` range equals the default), so read the constraints Dynamo kept in
+    the tracing context; produce_guards raises if a guard narrows them.
+    warn_only constraints (``maybe_mark_dynamic``) only log, so they're skipped.
+    """
+    from torch._dynamo.source import TensorProperty, TensorPropertySource
+    from torch._guards import TracingContext
+    from torch.fx.experimental.symbolic_shapes import (
+        StatefulSymbolicContext,
+        StrictMinMaxConstraint,
+    )
+
+    syms: OrderedSet[sympy.Symbol] = OrderedSet()
+    tracing_context = TracingContext.try_get()
+    if tracing_context is None:
+        return syms
+    for ctx in tracing_context.tensor_to_context.values():
+        if not isinstance(ctx, StatefulSymbolicContext):
+            continue
+        for idx, constraint in enumerate(ctx.constraint_sizes or ()):
+            if (
+                not isinstance(constraint, StrictMinMaxConstraint)
+                or constraint.warn_only
+            ):
+                continue
+            name = TensorPropertySource(
+                ctx.tensor_source, TensorProperty.SIZE, idx
+            ).name
+            if (sym := shape_env.source_to_var.get(name)) is not None:
+                syms.update(shape_env.replace(sym).free_symbols)
+    return syms
 
 
 def shape_env_from_inputs(inputs: Sequence[InputType]) -> ShapeEnv | None:
