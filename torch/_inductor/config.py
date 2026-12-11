@@ -2830,6 +2830,31 @@ class triton:
     # (no-op on archs/Triton builds without meta-WS).
     enable_template_autows = os.environ.get("ENABLE_TEMPLATE_AUTOWS", "0") == "1"
 
+    # Schedule the Blackwell persistent autoWS GEMM template's tiles with CLC
+    # (Cluster Launch Control) instead of a static per-CTA tile list. CLC keeps
+    # the persistent kernel's speed but lets a pending higher-priority kernel
+    # (e.g. a high-priority NCCL collective) take SMs between tiles. Applied to
+    # 1-CTA and 2-CTA configs whose K loop has more than one tile and that have
+    # more tiles than SMs, when Meta Triton autoWS loops accept
+    # tile_prefetch_depth; otherwise the static schedule is kept. Needs
+    # facebookexperimental/triton#5514, #5691, #5549 and #5550.
+    blackwell_persistent_clc = (
+        os.environ.get("TORCHINDUCTOR_BLACKWELL_PERSISTENT_CLC", "1") == "1"
+    )
+    # Tile ids the CLC loop's owner partition may publish ahead of the others,
+    # which hides the per-tile CLC cost. Triton accepts 1..64.
+    blackwell_persistent_clc_tile_prefetch_depth = min(
+        64,
+        max(
+            1,
+            int(
+                os.environ.get(
+                    "TORCHINDUCTOR_BLACKWELL_PERSISTENT_CLC_TILE_PREFETCH_DEPTH", "4"
+                )
+            ),
+        ),
+    )
+
     # Skip L1 cache for buffers that are used only once.  Disabled by default
     skip_l1_cache = os.environ.get("TORCHINDUCTOR_SKIP_L1", "0") == "1"
 
