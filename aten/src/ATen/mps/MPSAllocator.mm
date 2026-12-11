@@ -59,14 +59,7 @@ class MPSAllocatorConfig {
     for (const auto& entry : entries) {
       const auto& key = entry.key;
       if (key == "mps_large_alloc_threshold_mb") {
-        const size_t threshold_mb = entry.toSizeT();
-        // Allocations of kXLargeHeap / 2 or more already get their own OVERSIZE heap.
-        TORCH_CHECK_VALUE(MB(threshold_mb) <= kXLargeHeap / 2,
-                          "mps_large_alloc_threshold_mb must be at most ",
-                          kXLargeHeap / 2 / MB(1),
-                          ", got ",
-                          threshold_mb);
-        m_large_alloc_threshold_bytes.store(MB(threshold_mb));
+        m_large_alloc_threshold_bytes.store(thresholdBytes(entry.toSizeT()));
       } else {
         // PYTORCH_ALLOC_CONF is shared by every backend, so only reject unknown
         // keys in our own namespace; e.g. CUDA's `backend` must not throw here.
@@ -78,8 +71,36 @@ class MPSAllocatorConfig {
     }
   }
 
+  // See c10::CachingAllocator::AcceleratorAllocatorConfig::getSettings and prepareSettings.
+  void getSettings(c10::CachingAllocator::Settings& settings) const {
+    settings.emplace("mps_large_alloc_threshold_mb", uint64_t{large_alloc_threshold_bytes() / MB(1)});
+  }
+
+  void prepareSettings(c10::CachingAllocator::Settings& settings,
+                       std::vector<c10::CachingAllocator::SettingUpdate>& updates) {
+    const auto it = settings.find("mps_large_alloc_threshold_mb");
+    if (it == settings.end()) {
+      return;
+    }
+    const size_t bytes =
+        thresholdBytes(c10::CachingAllocator::settingUnsigned(it->first, it->second, "a non-negative integer"));
+    updates.push_back([this, bytes] { m_large_alloc_threshold_bytes.store(bytes); });
+    settings.erase(it);
+  }
+
  private:
   MPSAllocatorConfig() = default;
+
+  static size_t thresholdBytes(uint64_t threshold_mb) {
+    // Allocations of kXLargeHeap / 2 or more already get their own OVERSIZE heap.
+    TORCH_CHECK_VALUE(threshold_mb <= kXLargeHeap / 2 / MB(1),
+                      "mps_large_alloc_threshold_mb must be at most ",
+                      kXLargeHeap / 2 / MB(1),
+                      ", got ",
+                      threshold_mb);
+    return MB(threshold_mb);
+  }
+
   std::atomic<size_t> m_large_alloc_threshold_bytes{0};
 };
 

@@ -239,25 +239,22 @@ class C10_CUDA_API CUDAAllocatorConfig {
   void parseArgs(const std::string& env);
   void parseArgs(const std::vector<ConfigEntry>& entries);
 
+  // See AcceleratorAllocatorConfig::getSettings and prepareSettings.
+  void getSettings(c10::CachingAllocator::Settings& settings) const;
+  void prepareSettings(
+      c10::CachingAllocator::Settings& settings,
+      std::vector<c10::CachingAllocator::SettingUpdate>& updates);
+
  private:
   CUDAAllocatorConfig() = default;
 
-  using EntryParser = void (CUDAAllocatorConfig::*)(const ConfigEntry&);
-  // Maps each config key except `backend` to the function that parses it.
-  static const std::unordered_map<std::string, EntryParser>& entryParsers();
+  // Every key except `backend`, which is parsed separately and is not in the
+  // dict settings.
+  static const c10::CachingAllocator::ConfigOptions<CUDAAllocatorConfig>&
+  options();
 
   // Returns true if the backend is cudaMallocAsync.
   bool parseAllocatorConfig(const ConfigEntry& entry);
-  void parseReleaseLockOnCudaMalloc(const ConfigEntry& entry);
-  void parsePinnedUseCudaHostRegister(const ConfigEntry& entry);
-  void parsePinnedNumRegisterThreads(const ConfigEntry& entry);
-  void parsePinnedReserveSegmentSize(const ConfigEntry& entry);
-  void parseGraphCaptureRecordStreamReuse(const ConfigEntry& entry);
-  void parsePerProcessMemoryFraction(const ConfigEntry& entry);
-  void parsePinnedFreeCatchAll(const ConfigEntry& entry);
-  void parseThrowOnCudaMallocOom(const ConfigEntry& entry);
-  void parseExpandableSegmentsReserve(const ConfigEntry& entry);
-  void parseExpandableSegmentsReserveByClass(const ConfigEntry& entry);
   // Parses a reserve value ("<fraction>" or "<n>G"). Returns nullopt on a
   // malformed or non-positive value (logged, non-fatal) so callers keep
   // defaults.
@@ -289,7 +286,7 @@ class C10_CUDA_API CUDAAllocatorConfig {
       m_expandable_segments_reserve_by_class;
   // Guards the reserve fields above: they are read on the segment-creation path
   // and can be rewritten at runtime by a setAllocatorSettings() re-parse.
-  std::mutex m_reserve_mutex;
+  mutable std::mutex m_reserve_mutex;
 };
 
 // Keep this for backwards compatibility

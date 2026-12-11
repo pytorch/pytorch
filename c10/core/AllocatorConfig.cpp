@@ -268,6 +268,12 @@ AcceleratorAllocatorConfig::ConfigParserHook& AcceleratorAllocatorConfig::
   return hook;
 }
 
+AcceleratorAllocatorConfig::DeviceSettingsHooks& AcceleratorAllocatorConfig::
+    getDeviceSettingsHooks() {
+  static DeviceSettingsHooks hooks;
+  return hooks;
+}
+
 AcceleratorAllocatorConfig& AcceleratorAllocatorConfig::instance() {
   static AcceleratorAllocatorConfig instance;
   static bool env_flag [[maybe_unused]] = []() {
@@ -356,14 +362,6 @@ void AcceleratorAllocatorConfig::parseArgs(
         checkSplitLimit(key, entry.toSizeT(), large_segment_size_ / kMB);
       }
       it->second.parse(*this, entry)();
-    } else if (getConfigEntryParserHook()) {
-      // If a device-specific configuration parser hook is registered, it will
-      // check if the key is unrecognized.
-      TORCH_CHECK_VALUE(
-          getKeys().find(key) != getKeys().end(),
-          "Unrecognized key '",
-          key,
-          "' in Accelerator allocator config.");
     }
   }
 
@@ -420,6 +418,17 @@ void AcceleratorAllocatorConfig::prepareSettings(
 void setAllocatorSettings(const std::string& env) {
   std::lock_guard<std::mutex> lock(settingsMutex());
   const auto entries = parseConfigEntries(env);
+  // Only with a device config, which knows the device keys.
+  if (AcceleratorAllocatorConfig::getConfigEntryParserHook()) {
+    const auto& keys = AcceleratorAllocatorConfig::getKeys();
+    for (const auto& entry : entries) {
+      TORCH_CHECK_VALUE(
+          keys.find(entry.key) != keys.end(),
+          "Unrecognized key '",
+          entry.key,
+          "' in Accelerator allocator config.");
+    }
+  }
   AcceleratorAllocatorConfig::instance().parseArgs(entries, env);
   AcceleratorAllocatorConfig::callDeviceConfigParserHook(env, entries);
 }
@@ -428,6 +437,10 @@ Settings getAllocatorSettingsDict() {
   std::lock_guard<std::mutex> lock(settingsMutex());
   Settings settings;
   AcceleratorAllocatorConfig::instance().getSettings(settings);
+  if (const auto& get =
+          AcceleratorAllocatorConfig::getDeviceSettingsHooks().get) {
+    get(settings);
+  }
   return settings;
 }
 
@@ -443,6 +456,10 @@ void setAllocatorSettingsDict(Settings settings) {
   std::lock_guard<std::mutex> lock(settingsMutex());
   std::vector<SettingUpdate> updates;
   AcceleratorAllocatorConfig::instance().prepareSettings(settings, updates);
+  if (const auto& prepare =
+          AcceleratorAllocatorConfig::getDeviceSettingsHooks().prepare) {
+    prepare(settings, updates);
+  }
   if (!settings.empty()) {
     const auto& key = settings.begin()->first;
     const auto& keys = AcceleratorAllocatorConfig::getKeys();

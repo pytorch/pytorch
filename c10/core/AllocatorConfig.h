@@ -349,7 +349,9 @@ void getOptionSettings(
     const ConfigOptions<Config>& options,
     Settings& settings) {
   for (const auto& [key, option] : options) {
-    settings.emplace(key, option.get(config));
+    if (option.get) { // Aliases have no getter.
+      settings.emplace(key, option.get(config));
+    }
   }
 }
 
@@ -505,11 +507,13 @@ class C10_API AcceleratorAllocatorConfig {
   // Registers a device-specific configuration parser hook and its key. This
   // allows backends to parse additional device-specific configuration options.
   // The hook is called by setAllocatorSettings. If a hook is already
-  // registered, it will be replaced with the new one.
+  // registered, it will be replaced with the new one, and the typed settings
+  // hooks of the old parser are cleared; see registerDeviceSettingsHooks().
   static void registerDeviceConfigParserHook(
       ConfigParserHook&& hook,
       const std::unordered_set<std::string>& keys) {
     getConfigEntryParserHook() = std::move(hook);
+    getDeviceSettingsHooks() = {};
     auto& mutable_keys = getMutableKeys();
     for (auto& key : keys) {
       TORCH_CHECK_VALUE(
@@ -550,6 +554,15 @@ class C10_API AcceleratorAllocatorConfig {
     callDeviceConfigParserHook(env, parseConfigEntries(env));
   }
 
+  // The typed settings of the device config, as getSettings() and
+  // prepareSettings() below. REGISTER_ALLOCATOR_CONFIG_PARSE_HOOK sets them
+  // after the parse hook when the parser has those methods.
+  struct DeviceSettingsHooks {
+    std::function<void(Settings&)> get;
+    std::function<void(Settings&, std::vector<SettingUpdate>&)> prepare;
+  };
+  static DeviceSettingsHooks& getDeviceSettingsHooks();
+
   // Parses the environment variable `env` to update the allocator settings.
   // If the environment variable is not set, it does nothing.
   // The configuration string should be a comma-separated list of key-value
@@ -563,6 +576,8 @@ class C10_API AcceleratorAllocatorConfig {
   // garbage_collection_threshold go back to their defaults when absent, and
   // max_non_split_rounding_mb to large_segment_size_mb; other keys keep their
   // values. `settings` is the string that getAllocatorSettings() returns.
+  // Other keys are skipped: PYTORCH_ALLOC_CONF, parsed here at first use, can
+  // hold keys of another backend. setAllocatorSettings() rejects unknown keys.
   void parseArgs(
       const std::vector<ConfigEntry>& entries,
       const std::string& settings);
@@ -648,22 +663,50 @@ struct DeviceConfigParserHookRegistry {
   }
 };
 
+// Sets the typed settings hooks to those of `Parser`. Call it after
+// registerDeviceConfigParserHook(), which clears them.
+template <typename Parser>
+bool registerDeviceSettingsHooks() {
+  constexpr bool has_get = requires(Parser& parser, Settings& settings) {
+    parser.getSettings(settings);
+  };
+  constexpr bool has_prepare = requires(
+      Parser& parser, Settings& settings, std::vector<SettingUpdate>& updates) {
+    parser.prepareSettings(settings, updates);
+  };
+  static_assert(
+      has_get == has_prepare,
+      "An allocator config parser needs both getSettings and prepareSettings, or neither");
+  if constexpr (has_get) {
+    AcceleratorAllocatorConfig::getDeviceSettingsHooks() = {
+        [](Settings& settings) { Parser::instance().getSettings(settings); },
+        [](Settings& settings, std::vector<SettingUpdate>& updates) {
+          Parser::instance().prepareSettings(settings, updates);
+        }};
+  }
+  return true;
+}
+
 // Assume each config parser has `getKeys` and a `parseArgs` method that takes
 // the parsed entries or the settings string. The lambda is generic so that only
-// the parseArgs call the parser supports is instantiated.
-#define REGISTER_ALLOCATOR_CONFIG_PARSE_HOOK(parser_cls)             \
-  namespace {                                                        \
-  static at::CachingAllocator::DeviceConfigParserHookRegistry        \
-      g_device_config_parse_hook_registry_instance(                  \
-          [](const auto& env, const auto& entries) {                 \
-            auto&& parser = parser_cls::instance();                  \
-            if constexpr (requires { parser.parseArgs(entries); }) { \
-              parser.parseArgs(entries);                             \
-            } else {                                                 \
-              parser.parseArgs(env);                                 \
-            }                                                        \
-          },                                                         \
-          parser_cls::getKeys());                                    \
+// the parseArgs call the parser supports is instantiated. A parser with
+// `getSettings` and `prepareSettings` also gets its options in
+// getAllocatorSettingsDict() and setAllocatorSettingsDict().
+#define REGISTER_ALLOCATOR_CONFIG_PARSE_HOOK(parser_cls)                  \
+  namespace {                                                             \
+  static at::CachingAllocator::DeviceConfigParserHookRegistry             \
+      g_device_config_parse_hook_registry_instance(                       \
+          [](const auto& env, const auto& entries) {                      \
+            auto&& parser = parser_cls::instance();                       \
+            if constexpr (requires { parser.parseArgs(entries); }) {      \
+              parser.parseArgs(entries);                                  \
+            } else {                                                      \
+              parser.parseArgs(env);                                      \
+            }                                                             \
+          },                                                              \
+          parser_cls::getKeys());                                         \
+  static const bool g_device_settings_hooks_registered [[maybe_unused]] = \
+      at::CachingAllocator::registerDeviceSettingsHooks<parser_cls>();    \
   }
 
 } // namespace c10::CachingAllocator
