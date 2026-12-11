@@ -86,6 +86,11 @@ class Endpoint:
     def __init__(self, name: str) -> None:
         self.ctx = ibverbs.open_device(name)
         self.pd = self.ctx.alloc_pd()
+        self.send_cq = self.ctx.create_cq(64)
+        self.recv_cq = self.ctx.create_cq(64)
+        self.qp = self.pd.create_qp(
+            self.send_cq, self.recv_cq, max_send_wr=32, max_recv_wr=32
+        )
         self.mrs: list[ibverbs.MemoryRegion] = []
 
     def register(self, tensor: torch.Tensor) -> "ibverbs.MemoryRegion":
@@ -97,7 +102,7 @@ class Endpoint:
         return mr
 
     def close(self) -> None:
-        for obj in (*self.mrs, self.pd, self.ctx):
+        for obj in (*self.mrs, self.qp, self.send_cq, self.recv_cq, self.pd, self.ctx):
             obj.close()
 
 
@@ -183,6 +188,36 @@ class TestIbVerbsLoader(TestCase):
             ibverbs.DEFAULT_MR_ACCESS & ~ibverbs.AccessFlags.RELAXED_ORDERING,
         )
 
+    @unittest.skipIf(
+        not hasattr(torch._C, "_ibverbs_init"), "needs the ibverbs bindings"
+    )
+    def test_qp_info_bytes(self):
+        info = ibverbs.QPInfo(
+            qp_num=0x123456, psn=7, lid=3, gid=bytes(range(16)), port=1, mtu=5
+        )
+        data = info.to_bytes()
+        self.assertEqual(len(data), 28)
+        decoded = ibverbs.QPInfo.from_bytes(data)
+        self.assertEqual(decoded, info)
+        self.assertEqual(hash(decoded), hash(info))
+        self.assertNotEqual(decoded, None)
+        self.assertEqual(decoded.gid, bytes(range(16)))
+        with self.assertRaisesRegex(ValueError, "28 bytes"):
+            ibverbs.QPInfo.from_bytes(data[:-1])
+        bad_qpn = bytes([0x01]) + data[1:]
+        with self.assertRaisesRegex(ValueError, "24-bit"):
+            ibverbs.QPInfo.from_bytes(bad_qpn)
+        bad_port = data[:26] + bytes([0]) + data[27:]
+        with self.assertRaisesRegex(ValueError, "port"):
+            ibverbs.QPInfo.from_bytes(bad_port)
+        bad_mtu = data[:27] + bytes([6])
+        with self.assertRaisesRegex(ValueError, "mtu"):
+            ibverbs.QPInfo.from_bytes(bad_mtu)
+        with self.assertRaisesRegex(ValueError, "mtu"):
+            ibverbs.QPInfo(qp_num=1, psn=0, lid=0, gid=bytes(16), port=1, mtu=6)
+        with self.assertRaisesRegex(ValueError, "16 bytes"):
+            ibverbs.QPInfo(qp_num=1, psn=0, lid=0, gid=bytes(4), port=1, mtu=5)
+
 
 @unittest.skipIf(not DEVICES, "needs an active RDMA device")
 class TestIbVerbs(TestCase):
@@ -209,6 +244,7 @@ class TestIbVerbs(TestCase):
         cq = ctx.create_cq(16)
         self.assertGreaterEqual(cq.cqe, 16)
         self.assertEqual(cq.poll(), [])
+        qp = pd.create_qp(cq, cq)
         buf = torch.zeros(1024, dtype=torch.uint8)
         mr = pd.reg_mr(buf.data_ptr(), buf.nbytes)
         self.assertEqual((mr.iova, mr.length), (buf.data_ptr(), buf.nbytes))
@@ -216,7 +252,9 @@ class TestIbVerbs(TestCase):
             ctx.close()
         with self.assertRaisesRegex(RuntimeError, "Close them first"):
             pd.close()
-        for obj in (mr, cq, pd, ctx):
+        with self.assertRaisesRegex(RuntimeError, "Close them first"):
+            cq.close()
+        for obj in (mr, qp, cq, pd, ctx):
             obj.close()
             self.assertTrue(obj.closed)
             obj.close()
@@ -230,6 +268,15 @@ class TestIbVerbs(TestCase):
             self.assertTrue(mr2.closed)
         self.assertTrue(pd2.closed)
         self.assertTrue(ctx2.closed)
+
+    def test_objects_free_in_any_order(self):
+        ctx = ibverbs.open_device(DEVICES[0])
+        pd = ctx.alloc_pd()
+        cq = ctx.create_cq(16)
+        qp = pd.create_qp(cq, cq)
+        del ctx, pd, cq
+        self.assertGreater(qp.qp_num, 0)
+        del qp
 
     def test_bad_arguments(self):
         with self.assertRaisesRegex(ValueError, "no ibverbs device has the name"):
@@ -262,6 +309,17 @@ class TestIbVerbs(TestCase):
                 pd.reg_dmabuf_mr(0, 4096, 0, fd)
         with self.assertRaisesRegex(ibverbs.IbVerbsError, "ibv_query_gid"):
             ctx.query_gid(PORT, 1 << 20)
+        cq = ctx.create_cq(16)
+        self.addCleanup(cq.close)
+        other = ibverbs.open_device(DEVICES[-1])
+        self.addCleanup(other.close)
+        other_cq = other.create_cq(16)
+        self.addCleanup(other_cq.close)
+        if other.name != ctx.name:
+            with self.assertRaisesRegex(ValueError, "must belong to the context"):
+                pd.create_qp(other_cq, other_cq)
+        qp = pd.create_qp(cq, cq)
+        self.addCleanup(qp.close)
 
 
 @unittest.skipIf(not DEVICES, "needs an active RDMA device")
