@@ -414,6 +414,34 @@ class TestCutlassSubprocessRouting(TestCase):
             self._benchmark_request_writing(None, True, writes_out=False), 1.0
         )
 
+    def test_request_benchmarker_follows_parent(self):
+        """A request times with the benchmarker class it was created with."""
+        from torch._inductor import autotune_process
+        from torch._inductor.runtime.benchmarking import (
+            InductorBenchmarker,
+            TritonBenchmarker,
+        )
+
+        req = mock.MagicMock()
+        req.benchmarker_cls = None
+        self.assertIs(
+            autotune_process._request_benchmarker(req), autotune_process.benchmarker
+        )
+        req.benchmarker_cls = type(autotune_process.benchmarker)
+        self.assertIs(
+            autotune_process._request_benchmarker(req), autotune_process.benchmarker
+        )
+        # A child whose own default differs uses the parent's class instead.
+        other = (
+            TritonBenchmarker
+            if isinstance(autotune_process.benchmarker, InductorBenchmarker)
+            else InductorBenchmarker
+        )
+        req.benchmarker_cls = other
+        chosen = autotune_process._request_benchmarker(req)
+        self.assertIs(type(chosen), other)
+        self.assertIs(autotune_process._request_benchmarker(req), chosen)
+
     def test_cutlass_ordered_after_triton_in_subprocess(self):
         """benchmark_in_sub_process orders Triton before CUTLASS."""
         from torch._inductor.codegen.cutlass.kernel import CUTLASSTemplateCaller
