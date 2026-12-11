@@ -350,6 +350,9 @@ class NIXLTransport(Transport):
     ) -> NIXLMemory:
         return self._call(lambda: self._register_memory(tensor), timeout)
 
+    def deserialize_remote_buffer(self, data: bytes) -> NIXLRemoteBuffer:
+        return NIXLRemoteBuffer.deserialize(data)
+
     def _register_memory(self, tensor: torch.Tensor) -> NIXLMemory:
         agent = self._ensure_open()
         if not isinstance(tensor, torch.Tensor):
