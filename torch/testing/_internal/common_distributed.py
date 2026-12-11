@@ -782,6 +782,27 @@ def cleanup_temp_dir() -> None:
         tmp_dir.cleanup()
 
 
+def _try_get_result(
+    process: torch.multiprocessing.Process,
+    completion_queue: torch.multiprocessing.Queue,
+) -> Any:
+    """Get the process's result without blocking. Returns None while the process
+    is still running, and an exception if it exited without putting a result."""
+    try:
+        return completion_queue.get_nowait()
+    except queue.Empty:
+        pass
+    if process.is_alive():
+        return None
+    # If the process is no longer alive we cannot get a result from the queue unless it is there right now.
+    # This can happen if the process put its result and exited right before is_alive() was checked.
+    # So do a final non-blocking get before considering it a crash.
+    try:
+        return completion_queue.get_nowait()
+    except queue.Empty:
+        return RuntimeError(f"Exited with {process.exitcode}")
+
+
 def retrieve_result_from_completion_queue(
     process: torch.multiprocessing.Process,
     completion_queue: torch.multiprocessing.Queue,
@@ -795,18 +816,9 @@ def retrieve_result_from_completion_queue(
     # Periodically check the process for liveness without blocking for tens of
     # seconds on a queue owned by an already-dead worker.
     while True:
-        try:
-            return completion_queue.get_nowait()
-        except queue.Empty:
-            pass
-        # If the process is no longer alive we cannot get a result from the queue unless it is there right now.
-        # This can happen if the process put its result and exited right before is_alive() was checked.
-        # So do a final non-blocking get before considering it a crash.
-        if not process.is_alive():
-            try:
-                return completion_queue.get_nowait()
-            except queue.Empty:
-                return RuntimeError(f"Exited with {process.exitcode}")
+        rv = _try_get_result(process, completion_queue)
+        if rv is not None:
+            return rv
         wait = poll_interval
         if timeout is not None:
             elapsed = time.monotonic() - start_time
@@ -1805,6 +1817,8 @@ class MultiProcContinuousTest(TestCase):
     rdvz_file: str | None = None
     # timeout configured per class
     timeout: timedelta = timedelta(seconds=120)
+    # How long the other ranks get to finish after a rank fails
+    failure_grace_seconds: float = 30.0
     # Poison pill for rest of tests if one of them fails
     poison_pill: bool = False
     # Flag for lazy process spawning (to support instantiate_device_type_tests)
@@ -2149,6 +2163,42 @@ class MultiProcContinuousTest(TestCase):
             logger.debug(f"Sending Rank {i}: {self.id()}")  # noqa: G004
             task_queue.put(self.id())
 
+    def _wait_for_workers(self) -> dict[int, Any]:
+        # Poll every rank instead of one at a time: a rank that fails leaves the
+        # others blocked in any collective they share with it (e.g. the barrier
+        # after each run_subtests subtest), so waiting on a blocked rank first
+        # hides the failure until the timeout. Ranks still running
+        # failure_grace_seconds after a rank fails are killed and reported as
+        # timed out. Results are in the order the ranks stopped.
+        timeout = get_timeout(self.id())
+        start = time.monotonic()
+        deadline = start + timeout
+        pending = dict(enumerate(zip(self.processes, self.completion_queues)))
+        results: dict[int, Any] = {}
+        failed_rank = None
+        while pending and time.monotonic() < deadline:
+            for rank, (p, q) in list(pending.items()):
+                rv = _try_get_result(p, q)
+                if rv is None:
+                    continue
+                del pending[rank]
+                results[rank] = rv
+                is_failure = not isinstance(rv, (str, unittest.SkipTest))
+                if is_failure and failed_rank is None:
+                    failed_rank = rank
+                    grace_deadline = time.monotonic() + self.failure_grace_seconds
+                    deadline = min(deadline, grace_deadline)
+            time.sleep(0.01)
+        for rank, (p, _) in pending.items():
+            elapsed = time.monotonic() - start
+            msg = f"Process timed out after {elapsed:.1f}s"
+            if failed_rank is not None:
+                p.kill()
+                p.join()
+                msg += f", killed while still running after rank {failed_rank} failed"
+            results[rank] = RuntimeError(msg)
+        return results
+
     def _worker_run_main_wait(self, fn):
         @wraps(fn)
         def wrapper(self):
@@ -2159,12 +2209,7 @@ class MultiProcContinuousTest(TestCase):
                 # any rank takes precedence over a skip on another.
                 failure = None
                 skip = None
-                for i, (p, completion_queue) in enumerate(
-                    zip(self.processes, self.completion_queues)
-                ):
-                    rv = retrieve_result_from_completion_queue(
-                        p, completion_queue, timeout=get_timeout(self.id())
-                    )
+                for i, rv in self._wait_for_workers().items():
                     if isinstance(rv, unittest.SkipTest):
                         skip = skip or rv
                         continue
