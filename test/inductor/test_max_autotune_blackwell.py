@@ -3631,6 +3631,7 @@ class TestBlackwellBMMReductionEpilogue(TestCase):
         extra_input=False,
         tol=0,
         dynamic_batch=False,
+        dynamic_m=False,
         **patches,
     ):
         """Run fn on a (B, M, K) @ (B, K, N) bmm with only test_config and its
@@ -3683,8 +3684,27 @@ class TestBlackwellBMMReductionEpilogue(TestCase):
                 for t in args:
                     if t.dim() == 3 and t.size(0) == B:
                         torch._dynamo.mark_dynamic(t, 0)
+            if dynamic_m:
+                for t in args:
+                    if t.dim() == 3 and t.size(1) == M:
+                        torch._dynamo.mark_dynamic(t, 1)
             compiled = torch.compile(fn)
             actual, code = run_and_get_code(compiled, *args)
+            if dynamic_m:
+                # Another M reuses the kernel: an M tail, and fewer M tiles
+                # than the hint, so the grid, the masks and the partials come
+                # from the runtime M. Contiguous, as the batch stride is M * K.
+                fewer = tuple(
+                    t[:, : M // 2 + 3].contiguous()
+                    if t.dim() == 3 and t.size(1) == M
+                    else t
+                    for t in args
+                )
+                frames = torch._dynamo.utils.counters["stats"]["unique_graphs"]
+                self.assertEqual(compiled(*fewer), fn(*fewer), atol=tol, rtol=tol)
+                self.assertEqual(
+                    torch._dynamo.utils.counters["stats"]["unique_graphs"], frames
+                )
             if dynamic_batch:
                 # Another batch reuses the kernel. 37 programs' worth of tiles
                 # is fewer than the SMs, so the grid and the batch-sum partial
@@ -3882,6 +3902,30 @@ class TestBlackwellBMMReductionEpilogue(TestCase):
         self.assertTrue(kernels[0].startswith("triton_tem_fused"), kernels)
         self.assertEqual(len(kernels), 2 if op == "matrix_mean" else 1, kernels)
         FileCheck().check_not("BATCH_SIZE : tl.constexpr").run(code)
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
+    @parametrize("op", tuple(BMM_OPS))
+    # An M tail with one and two M tiles per batch.
+    @parametrize("shape", ((19, 200, 64, 128), (19, 300, 64, 80)))
+    @parametrize("tma_store", (False, True))
+    def test_blackwell_bmm_reduction_epilogue_dynamic_m(
+        self, op: str, shape: tuple[int, int, int, int], tma_store: bool
+    ):
+        fn = self.BMM_OPS[op]
+        kernels, code = self._run_bmm_reduction(
+            fn,
+            *shape,
+            BlackwellBMMConfig(128, 128, 64, 3, 8),
+            extra_input=fn.__code__.co_argcount == 3,
+            tol=1e-5 if "mean" in op else 0,
+            dynamic_m=True,
+            **{"triton.enable_template_tma_store": tma_store},
+        )
+        self.assertTrue(kernels[0].startswith("triton_tem_fused"), kernels)
+        FileCheck().check_not("LOGICAL_M : tl.constexpr").run(code)
 
     @unittest.skipIf(
         not has_datacenter_blackwell_tma_device(),
@@ -5223,6 +5267,99 @@ class TestBlackwellBMMTemplate(TestCase):
         self.assertIn("num_tiles = BATCH * num_tiles_per_batch", codes[0])
         self.assertIn(f"USE_META_WS : tl.constexpr = {meta_ws_enabled()}", codes[0])
         self.assertEqual(actual, expected, atol=0, rtol=0)
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
+    @mock.patch(
+        "torch._inductor.kernel.bmm._output_feeds_reduction", new=lambda *_, **__: True
+    )
+    @parametrize("op", ("bmm", "baddbmm"))
+    @parametrize("layout", ("contiguous", "permuted"))
+    @parametrize("two_ctas", (False, True))
+    @parametrize("tma_store", (False, True))
+    def test_tuned_bmm_blackwell_bmm_dynamic_m(
+        self, op: str, layout: str, two_ctas: bool, tma_store: bool
+    ):
+        if two_ctas and not (meta_ws_enabled() and tma_store):
+            self.skipTest("2CTA Blackwell BMM requires MetaWS and a TMA store")
+        bsz, k, n = 5, 264, 136
+        # Small integers and power-of-two scalars keep the result exact.
+        alpha, beta = 2.0, 0.5
+
+        def make_a(m):
+            if layout == "contiguous":
+                return torch.randint(-1, 2, (bsz, m, k), device=GPU_TYPE).bfloat16()
+            # Rows of all batches interleaved, as a [M, B, K] buffer viewed
+            # batch-first inside the graph: static strides, dynamic M.
+            return torch.randint(-1, 2, (m, bsz + 1, k), device=GPU_TYPE).bfloat16()
+
+        def batch_first(a):
+            return a if layout == "contiguous" else a.permute(1, 0, 2)[:bsz]
+
+        b = torch.randint(-1, 2, (bsz, k, n), device=GPU_TYPE).bfloat16()
+        bias = torch.randint(-4, 5, (bsz, 1, n), device=GPU_TYPE).bfloat16()
+
+        if op == "bmm":
+
+            def fn(a, b, bias):
+                return torch.bmm(batch_first(a), b)
+
+        else:
+
+            def fn(a, b, bias):
+                a = batch_first(a)
+                return torch.baddbmm(
+                    bias.expand(bsz, a.size(1), n), a, b, alpha=alpha, beta=beta
+                )
+
+        configs = (
+            (BlackwellBMMConfig(128, 128, 64, 4, 8, two_ctas=True),)
+            if two_ctas
+            else tuple(
+                c
+                for c in CUDABlackwellBMMTemplateConfigHeuristic.bmm_configs
+                if not c.two_ctas
+            )
+        )
+        m_dim = 1 if layout == "contiguous" else 0
+        compiled = torch.compile(fn)
+        frames = None
+        # An M tail, then more tiles than SMs, then fewer, from one kernel.
+        for m in (300, 1000, 72):
+            a = make_a(m)
+            if frames is None:
+                torch._dynamo.mark_dynamic(a, m_dim)
+            with (
+                mock.patch.object(
+                    CUDABlackwellBMMTemplateConfigHeuristic, "bmm_configs", configs
+                ),
+                config.patch(
+                    {
+                        "max_autotune": True,
+                        "max_autotune_gemm_backends": "TRITON",
+                        "triton.enable_persistent_tma_matmul": True,
+                        "triton.enable_template_tma_store": tma_store,
+                        "test_configs.autotune_choice_name_regex": "blackwell_bmm",
+                        "compile_threads": 1,
+                    }
+                ),
+            ):
+                if frames is None:
+                    actual, codes = run_and_get_code(compiled, a, b, bias)
+                    frames = torch._dynamo.utils.counters["stats"]["unique_graphs"]
+                else:
+                    actual = compiled(a, b, bias)
+            expected = fn(a.double(), b.double(), bias.double()).bfloat16()
+            self.assertEqual(actual, expected, atol=0, rtol=0)
+        self.assertEqual(torch._dynamo.utils.counters["stats"]["unique_graphs"], frames)
+        code = codes[0]
+        self.assertIn("num_tiles = BATCH * num_tiles_per_batch", code)
+        # M is read at runtime, not specialized into the kernel.
+        self.assertNotIn("LOGICAL_M : tl.constexpr", code)
+        self.assertIn(f"TWO_CTAS : tl.constexpr = {two_ctas}", code)
+        self.assertIn(f"RANK3_TMA_OUTPUT : tl.constexpr = {tma_store}", code)
 
     @unittest.skipIf(
         not has_datacenter_blackwell_tma_device(),
