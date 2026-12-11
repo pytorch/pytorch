@@ -644,9 +644,9 @@ print(eval(f"bbmod.{name}.{path}") is code)
         flagged = []
         record = package.record_eager_fallback
 
-        def spy(code):
+        def spy(code, *, per_input=False):
             flagged.append(type(sys.exc_info()[1]))
-            record(code)
+            record(code, per_input=per_input)
 
         compiled_fn = torch._dynamo.optimize("eager", package=package)(fn)
         x = torch.randn(3)
