@@ -28,6 +28,7 @@ from torch._inductor.utils import (
     run_and_get_kernels,
     run_and_get_triton_code,
 )
+from torch._inductor.virtualized import V
 from torch.testing import FileCheck
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
@@ -583,7 +584,15 @@ class TestIndexingSimplification(InductorTestCase):
         triton_code = run_and_get_triton_code(f, x)
         # Make sure the 2 load uses simplified indexing rather than something like
         # tl.load(in_ptr0 + ((5504*x1) + (x0 // 2)),
-        self.assertEqual(2, triton_code.count("tl.load(in_ptr0 + (x2 // 2),"))
+        numel = 2 * x.numel()
+        if V.choices.use_modular_indexing(GPU_TYPE, numel=numel, kind="view_pass"):
+            self.assertEqual(2, triton_code.count("tl.load(in_ptr0 + (x2 // 2),"))
+        else:
+            # Where indices must be affine the stacked halves are realized and
+            # multiplied in place by the same kernel, which iterates them as
+            # [x1, x0] with x1 = xindex // 2.
+            self.assertIn("x1 = xindex // 2", triton_code)
+            self.assertEqual(2, triton_code.count("tl.load(in_ptr0 + (x1),"))
         if DO_PERF_TEST:
             ms = benchmarker.benchmark_gpu(lambda: f(x))
             print(f"{ms=:.03f}")
@@ -604,7 +613,9 @@ class TestIndexingSimplification(InductorTestCase):
         triton_code = run_and_get_triton_code(f, x)
         # Dynamic shape coefficients should still be coalesced through the
         # pointwise-cat view instead of loading from s*x1 + x0//2.
-        self.assertEqual(2, triton_code.count("tl.load(in_ptr0 + (x2 // 2),"))
+        numel = 2 * x.numel()
+        if V.choices.use_modular_indexing(GPU_TYPE, numel=numel, kind="view_pass"):
+            self.assertEqual(2, triton_code.count("tl.load(in_ptr0 + (x2 // 2),"))
 
     @unittest.skipUnless(HAS_GPU, "Need GPU for this test")
     def test_floordiv_div_sympy_is_integer_bug(self):
@@ -1115,6 +1126,27 @@ class TestPrecomputedSizeHinting(InductorTestCase):
         # optimization_hint should resolve ps0 -> s0*5 -> 50, then add 3 -> 53
         hint = sizevars.optimization_hint(expr)
         self.assertEqual(hint, 53)
+
+    def test_optimization_hint_overrides_replaced_symbol(self):
+        """An override of a symbol also applies to a symbol the shape env has since
+        replaced with an expression of it."""
+        from torch.fx.experimental.symbolic_shapes import DimDynamic, ShapeEnv
+
+        shape_env = ShapeEnv()
+        a, b = (
+            shape_env.create_symbol(
+                v, ConstantSource(n), dynamic_dim=DimDynamic.DYNAMIC
+            )
+            for n, v in (("a", 64), ("b", 65))
+        )
+        shape_env.evaluate_expr(sympy.Eq(a, b - 1))
+        ((replaced, expr),) = shape_env.replacements.items()
+        (canonical,) = expr.free_symbols
+        sizevars = SizeVarAllocator(shape_env)
+        with sizevars.optimization_hint_overrides({canonical: 1000}):
+            self.assertEqual(
+                sizevars.optimization_hint(replaced), int(expr.subs(canonical, 1000))
+            )
 
 
 class TestHintDisproves(InductorTestCase):
