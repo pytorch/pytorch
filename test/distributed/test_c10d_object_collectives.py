@@ -71,7 +71,7 @@ class TestObjectCollectives(DistributedTestBase):
             self.assertEqual(None, object_list[0])
 
     @with_comms()
-    def test_send_recv_object_list_empty(self):
+    def test_send_recv_object_list_empty(self, device):
         # Previously the sender raised while the receiver hung waiting for sizes.
         if self.rank == 0:
             with self.assertRaisesRegex(ValueError, "must not be empty"):
