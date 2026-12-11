@@ -23,6 +23,7 @@ from torch._higher_order_ops.flex_gemm import (
     flex_gemm_body_gemm_op,
     flex_gemm_hop,
     FLEX_GEMM_OP_SPECS,
+    resolve_flex_gemm_backend,
     validate_scaled_mm,
 )
 from torch._inductor import config
@@ -45,7 +46,7 @@ from ...lowering import (
     register_lowering,
     view,
 )
-from ...utils import _IntLike, ceildiv, is_bf16x9_matmul
+from ...utils import _IntLike, ceildiv, is_bf16x9_matmul, is_windows
 from ..gemm_epilogue_utils import statically_known_equal, statically_known_shape_equal
 from .constraints import (
     aux_output_shape_error,
@@ -127,8 +128,11 @@ def check_quack_fp32_operand(gemm_arg: TensorBox) -> None:
 
 
 def has_flex_gemm_quack() -> bool:
-    """Whether the vendored QuACK backend can import its CuTeDSL dependency."""
-    return importlib.util.find_spec("cutlass") is not None
+    """Whether the vendored QuACK backend can import its CuTeDSL dependencies."""
+    return (
+        importlib.util.find_spec("cutlass") is not None
+        and importlib.util.find_spec("tvm_ffi") is not None
+    )
 
 
 # QuACK aux outputs, local reductions, and 2-D-only capture forms are
@@ -575,28 +579,34 @@ def normalize_flex_gemm_1d_captures(
 def _capture_view_preserves_axes(
     source_shape: Sequence[Any], result_shape: Sequence[Any], *, bmm_captures: bool
 ) -> bool:
-    """Whether an aliased view preserves broadcast axes (and 2-D grouped splits)."""
+    """Whether an aliased view preserves broadcast axes (and grouped/interleaved splits)."""
     shapes = [list(source_shape), list(result_shape)]
     for shape in shapes:
         while shape and statically_known_equal(shape[0], 1):
             shape.pop(0)
     if statically_known_shape_equal(shapes[0], shapes[1]):
         return True
-    if bmm_captures or len(source_shape) != 2 or len(result_shape) != 3:
+    if (
+        bmm_captures
+        or len(source_shape) < 2
+        or len(result_shape) != len(source_shape) + 1
+    ):
         return False
-    # Allow 2-D captures split along one axis for grouped reductions or interleaved loads.
-    s0, s1 = source_shape
-    r0, r1, r2 = result_shape
-    if statically_known_equal(s0, 1):
-        return (
-            statically_known_equal(r0, 1)
-            and statically_known_equal(r1 * r2, s1)
-            and not statically_known_equal(r2, 1)
+    # Allow N-D captures split along the row or column axis for grouped
+    # reductions or interleaved loads (e.g. [1, N] -> [1, N/g, g], [E, M, 2N] -> [E, M, N, 2]).
+    if statically_known_shape_equal(
+        source_shape[:-1], result_shape[:-2]
+    ) and statically_known_equal(result_shape[-2] * result_shape[-1], source_shape[-1]):
+        return not (
+            statically_known_equal(source_shape[-2], 1)
+            and statically_known_equal(result_shape[-1], 1)
         )
-    if statically_known_equal(s1, 1):
-        return statically_known_equal(r2, 1) and statically_known_equal(r0 * r1, s0)
-    return (statically_known_equal(r0, s0) and statically_known_equal(r1 * r2, s1)) or (
-        statically_known_equal(r2, s1) and statically_known_equal(r0 * r1, s0)
+    return (
+        statically_known_shape_equal(source_shape[:-2], result_shape[:-3])
+        and statically_known_equal(result_shape[-1], source_shape[-1])
+        and statically_known_equal(
+            result_shape[-3] * result_shape[-2], source_shape[-2]
+        )
     )
 
 
@@ -628,7 +638,7 @@ def validate_flex_gemm_epilogue_views(
         if not isinstance(source, torch.fx.Node):
             continue
         source_meta, result_meta = source.meta["val"], node.meta["val"]
-        gemm_derived = graph.depends_on(node, gemm_node)
+        gemm_derived = graph.depends_on(source, gemm_node)
         dtype_changed = source_meta.dtype != result_meta.dtype
         shape_invalid = (bmm_captures or not gemm_derived) and not (
             _capture_view_preserves_axes(
@@ -636,11 +646,14 @@ def validate_flex_gemm_epilogue_views(
             )
         )
         if dtype_changed or shape_invalid:
-            fix = (
-                "only a terminal same-width dtype view is allowed on GEMM-derived values"
-                if gemm_derived
-                else "reshape or reinterpret captures before the FlexGEMM call"
-            )
+            if not gemm_derived:
+                fix = "reshape or reinterpret captures before the FlexGEMM call"
+            elif dtype_changed:
+                fix = "GEMM-derived dtype views must be terminal"
+            else:
+                fix = (
+                    "with bmm captures, GEMM-derived views must keep the [B, M, N] axes"
+                )
             raise NotImplementedError(
                 f"FlexGEMM epilogue views must preserve broadcast axes and dtype; {fix}"
             )
@@ -824,19 +837,6 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
     if "config" in kernel_options and not isinstance(explicit_config, dict):
         raise NotImplementedError("FlexGEMM config kernel option must be a dict")
     config_constraints = {} if explicit_config is None else dict(explicit_config)
-    if config_constraints:
-        from torch._vendor.quack.gemm_config import GemmConfig
-
-        config_fields = OrderedSet(
-            field.name for field in dataclasses.fields(GemmConfig)
-        )
-        unknown_fields = OrderedSet(config_constraints) - config_fields
-        if unknown_fields:
-            raise NotImplementedError(
-                f"unknown GemmConfig constraint {sorted(unknown_fields)}; "
-                f"choose one of {', '.join(config_fields)}"
-            )
-
     explicit_swap_ab = config_constraints.get("swap_ab") is True
 
     from torch._inductor.kernel.flex_gemm.fx_cutedsl_codegen import (
@@ -894,7 +894,6 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
         if not isinstance(gemm_arg, TensorBox):
             raise NotImplementedError("FlexGEMM lowering expects tensor GEMM operands")
         gemm_args.append(gemm_arg)
-    check_quack_fp32_operand(gemm_args[mat1_index])
     if grouped_mm:
         # QuACK's varlen path reads [0, *offs]; pad in-graph so Inductor owns
         # the buffer instead of the runtime allocating during CUDA graph capture.
@@ -1050,8 +1049,33 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
                 raise NotImplementedError(
                     "FlexGEMM varlen-K requires 16-byte aligned output strides"
                 )
+    triton_hint = (
+        ""
+        if scaled_mm
+        else ", or pass kernel_options={'backend': 'TRITON'} to use the Triton backend"
+    )
+    if is_windows():
+        raise NotImplementedError(
+            f"FlexGEMM QUACK backend is not supported on Windows{triton_hint}."
+        )
     if not has_flex_gemm_quack():
-        raise NotImplementedError("FlexGEMM QUACK backend requires CuTeDSL")
+        raise NotImplementedError(
+            "FlexGEMM QUACK backend requires CuTeDSL "
+            f"(install `nvidia-cutlass-dsl` and `apache-tvm-ffi`){triton_hint}."
+        )
+    check_quack_fp32_operand(gemm_args[mat1_index])
+    if config_constraints:
+        from torch._vendor.quack.gemm_config import GemmConfig
+
+        config_fields = OrderedSet(
+            field.name for field in dataclasses.fields(GemmConfig)
+        )
+        unknown_fields = OrderedSet(config_constraints) - config_fields
+        if unknown_fields:
+            raise NotImplementedError(
+                f"unknown GemmConfig constraint {sorted(unknown_fields)}; "
+                f"choose one of {', '.join(config_fields)}"
+            )
     # A terminal ``view(dtype)`` reinterprets bits: the kernel stores the source
     # dtype and the result is re-viewed below.
     output_storage = outputs.output_storage
@@ -1371,8 +1395,8 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
 @register_lowering(flex_gemm_hop, type_promotion_kind=None)
 def flex_gemm_lowering(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
     """Dispatch FlexGEMM to ordinary Inductor lowering or the QUACK template."""
-    backend = kernel_options.get("backend", "TRITON")
     body_gemm_op = flex_gemm_body_gemm_op(gemm_op, gemm_kwargs)
+    backend = resolve_flex_gemm_backend(body_gemm_op, args, kernel_options)
     if body_gemm_op is torch.ops.aten._scaled_mm_v2.default and backend != "QUACK":
         raise NotImplementedError("FlexGEMM F.scaled_mm requires backend='QUACK'")
     if backend == "NVGEMM" and gemm_op in FLEX_GEMM_OP_SPECS:

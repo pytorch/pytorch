@@ -978,18 +978,19 @@ class TestTritonHeuristics(TestCase):
             (
                 10,
                 100,
-                [(1, 1024, 8, 1)],
-                [(1, 4096, 16, 1), (1, 8192, 4, 1), (1, 16384, 8, 1)],
+                [(1, 1024, 8, 1), (8, 128, 8, 1)],
+                [(1, 4096, 16, 1), (1, 8192, 4, 1), (1, 16384, 8, 1), (8, 128, 8, 1)],
             ),
             (
                 10,
                 103,
-                [(1, 1024, 8, 1), (1, 4096, 8, 1)],
+                [(1, 1024, 8, 1), (1, 4096, 8, 1), (8, 128, 8, 1)],
                 [
                     (1, 4096, 16, 1),
                     (1, 8192, 4, 1),
                     (1, 16384, 8, 1),
                     (1, 4096, 8, 1),
+                    (8, 128, 8, 1),
                 ],
             ),
         ],
@@ -1139,13 +1140,14 @@ class TestTritonHeuristics(TestCase):
         self.assertIn((1, 2048, 8), config_values(32768, 7, 2))
         self.assertIn((1, 2048, 8), config_values(32768, 3, 1))
 
+        # cc 100/103 always add (8, 128, 8) for INNER reductions.
         self.assertEqual(
             config_values(2048, 13, 4, max_autotune=False),
-            {(1, 512, 4)},
+            {(1, 512, 4), (8, 128, 8)},
         )
         self.assertEqual(
             config_values(32768, 7, 2, max_autotune=False),
-            {(1, 2048, 8)},
+            {(1, 2048, 8), (8, 128, 8)},
         )
         # The bounded addition does not apply to smaller output grids or to
         # complex deeper reductions where the measured alternative regresses.
@@ -1200,12 +1202,10 @@ class TestTritonHeuristics(TestCase):
         self.assertIn((8, 4), config_values(2, 2, 2))
 
         # Preserve the ordinary family outside the measured huge-grid bodies.
-        self.assertNotIn((1, 1), config_values(18, 22, 11, xnumel=131072))
+        # On cc 100/103 we always include (1, 1) as it benefits even smaller kernels
         self.assertNotIn((4, 8), config_values(13, 2, 1, rnumel=256))
-        self.assertNotIn((1, 1), config_values(18, 22, 11, max_autotune=False))
         self.assertNotIn((4, 8), config_values(13, 2, 1, max_autotune=False))
         self.assertNotIn((8, 4), config_values(2, 2, 2, max_autotune=False))
-        self.assertNotIn((1, 1), config_values(14, 3, 4))
         self.assertNotIn((4, 8), config_values(14, 3, 4))
 
     def test_cached_autotune_enforces_reduction_min_block(self):
