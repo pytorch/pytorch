@@ -17778,6 +17778,21 @@ def forward(self, x):
         inp = (torch.randint(0, 10, (2, 3)), torch.randint(0, 10, (2,)))
         self.assertTrue(torch.allclose(M()(*inp), ep.module()(*inp)))
 
+    def test_ctc_loss_tensor_lengths(self):
+        class M(torch.nn.Module):
+            def forward(self, log_probs, targets, input_lengths, target_lengths):
+                return F.ctc_loss(log_probs, targets, input_lengths, target_lengths)
+
+        T, N, C, S = 50, 2, 20, 10
+        inp = (
+            torch.randn(T, N, C).log_softmax(-1),
+            torch.randint(1, C, (N, S)),
+            torch.full((N,), T),
+            torch.randint(1, S + 1, (N,)),
+        )
+        ep = export(M(), inp)
+        self.assertEqual(ep.module()(*inp), M()(*inp))
+
     def test_automatic_dynamic_shapes_simple_equality(self):
         # The next 3 test cases tests for automatic dynamic shapes specs, verifying that automatic dynamism
         # leads to replacement symbols being set for equalities, and inferred relationships being checked

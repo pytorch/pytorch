@@ -1593,6 +1593,26 @@ class TestMeta(_TestMetaBase):
             self.assertEqual(res.device.type, 'meta')
             self.assertEqual(ref.shape, res.shape)
 
+    def test_ctc_loss_backward(self, device):
+        to_meta = MetaConverter()
+        T, N, C, S = 10, 2, 5, 3
+        log_probs = torch.randn(T, N, C, device=device).log_softmax(-1)
+        targets = torch.randint(1, C, (N, S), device=device)
+        tensor_lengths = (torch.full((N,), T, device=device), torch.full((N,), S, device=device))
+        list_lengths = ([T] * N, [S] * N)
+        for overload, lengths in (
+            (aten._ctc_loss_backward.default, list_lengths),
+            (aten._ctc_loss_backward.Tensor, tensor_lengths),
+        ):
+            nll, log_alpha = aten._ctc_loss(log_probs, targets, *lengths)
+            args = (torch.ones_like(nll), log_probs, targets, *lengths, nll, log_alpha)
+            meta_args = tuple(to_meta(a) if isinstance(a, torch.Tensor) else a for a in args)
+            ref = overload(*args, 0)
+            res = overload(*meta_args, 0)
+            self.assertEqual(res.device.type, 'meta')
+            self.assertEqual(ref.shape, res.shape)
+            self.assertEqual(ref.stride(), res.stride())
+
 
 @unMarkDynamoStrictTest
 class TestMetaCudaRef(_TestMetaBase):
