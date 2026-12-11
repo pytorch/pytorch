@@ -613,10 +613,10 @@ struct ApplyGridSample<scalar_t, 2, GridSamplerInterpolation::Bilinear,
     integer_t i_sw_mask_arr[iVec::size()];
     // NOLINTNEXTLINE(modernize-avoid-c-arrays,cppcoreguidelines-avoid-c-arrays)
     integer_t i_se_mask_arr[iVec::size()];
-    nw_mask.store(i_nw_mask_arr);
-    ne_mask.store(i_ne_mask_arr);
-    sw_mask.store(i_sw_mask_arr);
-    se_mask.store(i_se_mask_arr);
+    cast<integer_t>(nw_mask).store(i_nw_mask_arr);
+    cast<integer_t>(ne_mask).store(i_ne_mask_arr);
+    cast<integer_t>(sw_mask).store(i_sw_mask_arr);
+    cast<integer_t>(se_mask).store(i_se_mask_arr);
 
     // i_gInp_*_offset_arr and gInp_corner_arr variables below are unnecessary
     // when input_requires_grad is false (they are only used within the
@@ -890,7 +890,7 @@ struct ApplyGridSample<scalar_t, 2, GridSamplerInterpolation::Bicubic,
 
     // NOLINTNEXTLINE(modernize-avoid-c-arrays,cppcoreguidelines-avoid-c-arrays)
     integer_t mask_arr[iVec::size()];
-    mask.store(mask_arr);
+    cast<integer_t>(mask).store(mask_arr);
 
     // NOLINTNEXTLINE(modernize-avoid-c-arrays,cppcoreguidelines-avoid-c-arrays)
     scalar_t gInp_corner_arr[Vec::size()];

@@ -100,10 +100,6 @@ void log_sigmoid_backward_cpu_kernel(TensorIterator& iter) {
   if (at::isReducedFloatingType(iter.dtype())) {
     AT_DISPATCH_REDUCED_FLOATING_TYPES(iter.dtype(), "log_sigmoid_backward_cpu", [&]() {
       using Vec = Vectorized<scalar_t>;
-      auto zero_val = float(0);
-      auto zero_vec = Vectorized<float>(zero_val);
-      auto one_val = float(1);
-      auto one_vec = Vectorized<float>(one_val);
       cpu_kernel_vec(iter,
         [=](scalar_t a, scalar_t b, scalar_t c) -> scalar_t {
           auto in_negative = float(a) < float(0);
@@ -111,7 +107,9 @@ void log_sigmoid_backward_cpu_kernel(TensorIterator& iter) {
           auto sign = in_negative ? float(1) : -float(1);
           return (max_deriv - sign * (float(b) / (float(1) + b))) * float(c);
         },
-        [=](Vec a, Vec b, Vec c) -> Vec {
+        [](Vec a, Vec b, Vec c) -> Vec {
+          auto zero_vec = Vectorized<float>(float(0));
+          auto one_vec = Vectorized<float>(float(1));
           auto [a0, a1] = convert_to_float<scalar_t>(a);
           auto [b0, b1] = convert_to_float<scalar_t>(b);
           auto [c0, c1] = convert_to_float<scalar_t>(c);
@@ -129,10 +127,6 @@ void log_sigmoid_backward_cpu_kernel(TensorIterator& iter) {
   } else {
     AT_DISPATCH_FLOATING_TYPES(iter.dtype(), "log_sigmoid_backward_cpu", [&]() {
     using Vec = Vectorized<scalar_t>;
-    auto zero_val = scalar_t(0);
-    auto zero_vec = Vec(zero_val);
-    auto one_val = scalar_t(1);
-    auto one_vec = Vec(one_val);
     cpu_kernel_vec(iter,
       [=](scalar_t a, scalar_t b, scalar_t c) -> scalar_t {
         auto in_negative = a < scalar_t(0);
@@ -140,7 +134,9 @@ void log_sigmoid_backward_cpu_kernel(TensorIterator& iter) {
         auto sign = in_negative ? scalar_t(1) : -scalar_t(1);
         return (max_deriv - sign * (b / (scalar_t(1) + b))) * c;
       },
-      [=](Vec a, Vec b, Vec c) -> Vec {
+      [](Vec a, Vec b, Vec c) -> Vec {
+        auto zero_vec = Vec(scalar_t(0));
+        auto one_vec = Vec(scalar_t(1));
         auto mask = a < zero_vec;
         auto max_deriv_vec = Vec::blendv(zero_vec, one_vec, mask);
         auto sign_vec = Vec::blendv(one_vec.neg(), one_vec, mask);

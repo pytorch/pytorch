@@ -386,7 +386,9 @@ void cpu_kernel_vec(TensorIteratorBase& iter, func_t&& op, vec_func_t&& vop, int
     TORCH_INTERNAL_ASSERT(!needs_dynamic_casting<func_t>::check(iter));
   }
 
-  iter.for_each(make_vectorized_loop2d(std::forward<func_t>(op), std::forward<vec_func_t>(vop)), grain_size);
+  VectorizedLoop2d<func_t, vec_func_t> loop(
+      std::forward<func_t>(op), std::forward<vec_func_t>(vop));
+  iter.for_each(loop, grain_size);
   iter.cast_outputs();
 }
 
@@ -419,7 +421,9 @@ void cpu_serial_kernel_vec(TensorIteratorBase& iter, func_t&& op, vec_func_t&& v
   // dynamic casting not currently supported on CPU
   TORCH_INTERNAL_ASSERT(!needs_dynamic_casting<func_t>::check(iter));
 
-  iter.serial_for_each(make_vectorized_loop2d(std::forward<func_t>(op), std::forward<vec_func_t>(vop)), range);
+  VectorizedLoop2d<func_t, vec_func_t> loop(
+      std::forward<func_t>(op), std::forward<vec_func_t>(vop));
+  iter.serial_for_each(loop, range);
   iter.cast_outputs();
 }
 
