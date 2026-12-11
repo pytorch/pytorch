@@ -9134,7 +9134,25 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             code.writeline(self.create_constant_mask(entry))
         elif not (x == "x" and self.mix_order_reduction):
             # mix order reduction should generate xmask inside the loop
-            code.writeline(f"{entry.mask_name()} = {entry.name} < {x}numel")
+            mask = f"{entry.name} < {x}numel"
+            if (
+                x == "x"
+                and entry.grid_dim == 0
+                and self.inside_reduction
+                and not self.is_combo_kernel
+                and self._get_grid_type()
+                in (
+                    triton_heuristics.Grid1D,
+                    triton_heuristics.Grid2D,
+                    triton_heuristics.Grid2DWithYZOverflow,
+                    triton_heuristics.Grid3D,
+                )
+            ):
+                # The x grid is ceildiv(xnumel, XBLOCK), so with XBLOCK == 1 the mask
+                # is always true. Folding it away matters for dynamic xnumel: Triton
+                # emits much slower loads under a runtime xmask.
+                mask = f"({mask}) | (XBLOCK == 1)"
+            code.writeline(f"{entry.mask_name()} = {mask}")
 
 
 class FusedUserDefinedTritonKernel(TritonKernel):
