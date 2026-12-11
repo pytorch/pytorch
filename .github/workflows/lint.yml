@@ -357,7 +357,8 @@ jobs:
     name: greenlight-config-check
     needs: get-label-type
     if: github.repository_owner == 'pytorch' && github.event_name == 'pull_request'
-    runs-on: "${{ needs.get-label-type.outputs.label-type }}l-x86iavx512-2-4"
+    # The determinator's lf- prefix only applies to runners on its LF allowlist (lf-runners; empty means any).
+    runs-on: "${{ (needs.get-label-type.outputs.lf-runners == '' || contains(format(',{0},', needs.get-label-type.outputs.lf-runners), ',l-x86iavx512-2-4,')) && needs.get-label-type.outputs.label-type || 'mt-' }}l-x86iavx512-2-4"
     container:
       image: ghcr.io/actions/actions-runner:latest
     timeout-minutes: 10
