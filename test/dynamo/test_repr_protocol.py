@@ -480,6 +480,33 @@ class TpReprTests(TestCase):
         compiled = torch.compile(fn, backend="eager", fullgraph=True)
         self.assertEqual(fn(x), compiled(x))
 
+    @parametrize("view_name", ["keys", "values", "items"])
+    def test_dict_view_repr_snapshots_before_callbacks(self, view_name):
+        class ClearsDict:
+            def __init__(self, owner):
+                self.owner = owner
+
+            def __repr__(self):
+                self.owner.clear()
+                return "cleared"
+
+        def fn(x):
+            mapping = {}
+            mutator = ClearsDict(mapping)
+            if view_name == "values":
+                mapping["head"] = mutator
+            else:
+                mapping[mutator] = 1
+            mapping["tail"] = 2
+            view = getattr(mapping, view_name)()
+            return repr(view), len(view), x + 1
+
+        x = torch.ones(1)
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        self.assertEqual(compiled(x), fn(x))
+        self.assertEqual(counter.frame_count, 1)
+
     def test_dict_view_repr_with_tensor(self):
         def fn(x):
             return repr({"x": x}.keys())

@@ -75,6 +75,7 @@ from .hashable import (
     store_item,
 )
 from .object_protocol import (
+    generic_getiter,
     mro_attr_source,
     mro_lookup,
     pyanyset_check,
@@ -92,6 +93,15 @@ if TYPE_CHECKING:
 
 # [Adding a new supported class within the keys of SetVariable]
 # see steps outlined for ConstDictVariable
+
+
+def iter_ordered_dict_set_keys(
+    tx: "InstructionTranslatorBase", mapping: VariableTracker
+) -> "Iterator[HashableTracker]":
+    # CPython only reuses stored hashes for exact dicts. An OrderedDict
+    # iterator hashes each key to find its node, then the set hashes it again.
+    for key in lazily_unpack(tx, generic_getiter(tx, mapping)):
+        yield HashableTracker(key)
 
 
 def set_copy(obj: "BaseSetVariable") -> "BaseSetVariable":
@@ -651,7 +661,13 @@ class BaseSetVariable(VariableTracker):
         # set_update_internal fast path for set/frozenset/dict operands.
         # HashableTracker raises ObservedTypeError for an unhashable element,
         # matching CPython's hash-at-insert behavior.
-        from .dicts import ConstDictVariable
+        from .dicts import ConstDictVariable, OrderedDictVariable
+
+        if isinstance(other, OrderedDictVariable):
+            for key in iter_ordered_dict_set_keys(tx, other):
+                guard_key_collisions(self.items, (key,))
+                yield key
+            return
 
         if isinstance(other, ConstDictVariable):
             name = strip_local_scope(other.source.name) if other.source else "dict"
@@ -679,7 +695,10 @@ class BaseSetVariable(VariableTracker):
         # Eager variant: unpack_iterable takes the fast unpack_var_sequence
         # path for builtin iterables instead of the per-element iterator
         # protocol.
-        from .dicts import ConstDictVariable
+        from .dicts import ConstDictVariable, OrderedDictVariable
+
+        if isinstance(other, OrderedDictVariable):
+            return list(self._iter_operand_keys(tx, other))
 
         if isinstance(other, ConstDictVariable):
             name = strip_local_scope(other.source.name) if other.source else "dict"
@@ -793,6 +812,8 @@ class BaseSetVariable(VariableTracker):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
+        from .dicts import OrderedDictVariable
+
         if not args and pyanyset_check(self):
             return BaseSetVariable.copy(self, tx, [], {})
         fast = self._try_fast_set_method(tx, "intersection", args, kwargs)
@@ -801,6 +822,15 @@ class BaseSetVariable(VariableTracker):
         out_items = dict(self.items)
         value = self._default_value()
         for other in args:
+            if isinstance(other, OrderedDictVariable) and pyanyset_check(self):
+                matched: dict[HashableTracker, VariableTracker] = {}
+                for key in self._iter_operand_keys(tx, other):
+                    if key in out_items:
+                        store_item(matched, key, value)
+                        if len(matched) >= len(out_items):
+                            break
+                out_items = matched
+                continue
             other_keys = self._operand_keys(tx, other)
             # CPython uses the smaller set (ties: other); OrderedSet keeps self order.
             if not pyanyset_check(self) or (
@@ -819,6 +849,8 @@ class BaseSetVariable(VariableTracker):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
+        from .dicts import OrderedDictVariable
+
         fast = self._try_fast_set_method(tx, "union", args, kwargs)
         if fast is not None:
             return fast
@@ -831,9 +863,16 @@ class BaseSetVariable(VariableTracker):
             return BaseSetVariable.copy(self, tx, args, kwargs)
         out_items = dict(self.items)
         for other in args:
-            for key in self._operand_keys(tx, other):
+            keys = (
+                self._iter_operand_keys(tx, other)
+                if isinstance(other, OrderedDictVariable)
+                else self._operand_keys(tx, other)
+            )
+            for key in keys:
                 store_item(out_items, key, BaseSetVariable._default_value())
-        return self._new_set(out_items)
+        # Insertion already ran each equality comparison required by the union.
+        with ordered_key_iteration("identity"):
+            return self._new_set(out_items)
 
     def difference(
         self,
