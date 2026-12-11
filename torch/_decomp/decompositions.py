@@ -586,7 +586,7 @@ def glu_backward(grad_output: Tensor, self: Tensor, dim: int) -> Tensor:
 
 @torch.jit.unused
 def _check_assertion(cond: bool, msg: str) -> None:
-    torch._check_with(AssertionError, cond, msg)
+    torch._check_with(AssertionError, cond, lambda: msg)
 
 
 @register_decomposition(aten.nll_loss_backward)
