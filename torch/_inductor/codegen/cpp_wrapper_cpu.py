@@ -4173,6 +4173,11 @@ if (!custom_op_wrapper) {
                         raise AssertionError(type(raw_arg))
                     list_var = next_tmp("tmp_list")
                     elem_type = arg_type.getElementType()
+                    # SymInts are concrete at runtime. Box a SymInt[] as an int
+                    # list, as eager dispatch does: kernels registered with an
+                    # int[] signature only unbox lists tagged as ints.
+                    if isinstance(elem_type, torch.SymIntType):
+                        elem_type = torch.IntType.get()
                     dispatch_lines.writeline(
                         f"c10::impl::GenericList {list_var}({type_expr(elem_type)});"
                     )
