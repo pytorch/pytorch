@@ -6,6 +6,7 @@ import sysconfig
 import unittest
 import warnings
 from contextlib import nullcontext
+from importlib import import_module
 from pathlib import Path
 
 import torch
@@ -27,6 +28,7 @@ from torch.testing._internal.common_utils import (
     set_warn_always_context,
     skipIfTorchDynamo,
     skipIfWindows,
+    subtest,
     TemporaryFileName,
     TEST_WITH_TORCHDYNAMO,
     TestCase,
@@ -1485,7 +1487,7 @@ for warning in w:
     @parametrize("layout", [None, torch.strided, torch.sparse_coo])
     @parametrize("memory_format", [None, torch.channels_last, torch.contiguous_format])
     def test_my_empty(self, device, layout, memory_format, target):
-        libtorch_agnostic = importlib.import_module(f"libtorch_agn_{target}")
+        libtorch_agnostic = import_module(f"libtorch_agn_{target}")
 
         deterministic = torch.are_deterministic_algorithms_enabled()
         try:
@@ -1646,7 +1648,7 @@ for warning in w:
         ],
     )
     def test_my_reshape(self, device, target):
-        libtorch_agnostic = importlib.import_module(f"libtorch_agn_{target}")
+        libtorch_agnostic = import_module(f"libtorch_agn_{target}")
 
         t = torch.randn(2, 3, 4, device=device)
 
@@ -1698,7 +1700,7 @@ for warning in w:
         ],
     )
     def test_my_sum(self, device, target):
-        libtorch_agnostic = importlib.import_module(f"libtorch_agn_{target}")
+        libtorch_agnostic = import_module(f"libtorch_agn_{target}")
 
         t = torch.randn(3, 4, 5, device=device)
 
