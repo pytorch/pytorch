@@ -291,10 +291,10 @@ def _plan_matrix_input(
         # requested quantization dims.
         physical_input.is_contiguous()
         and physical_axes[-1] == fast_axis
-        # Unswizzled and square scales only support kernel dim-k. If this
-        # view requires dim-m, single quantization materializes dim-k.
+        # Single quantization uses kernel dim-k for unswizzled or square scales.
+        # Dual square quantization supports both physical orientations.
         and (is_scale_swizzled or physical_dim_k)
-        and (not is_square_scaling or physical_dim_k)
+        and (dual or not is_square_scaling or physical_dim_k)
         # Dim-m kernel currently requires K % 16 == 0
         and (physical_dim_k or input.shape[fast_axis] % 16 == 0)
     )

@@ -16,6 +16,7 @@ _KERNELS = {
     "mxfp8_dim_k_swizzle": ((-2, -1), False, True),
     "mxfp8_dim_m_swizzle": ((-1, -2), False, True),
     "mxfp8_dim_km_swizzle": ("dual", False, True),
+    "mxfp8_dim_km_32x32_swizzle": ("dual", True, True),
     "mxfp8_dim_k_32x32_swizzle": ((-2, -1), True, True),
     "mxfp8_dim_k": ((-2, -1), False, False),
 }
@@ -57,8 +58,8 @@ def _reference(input, dim: int, square, swizzled):
         raise ValueError(f"unsupported quantization dim: {dim}")
     dim %= 2
     if dim == 0:
-        if square or not swizzled:
-            raise ValueError("dim-m benchmark reference requires swizzled 1x32 scales")
+        if not swizzled:
+            raise ValueError("dim-m benchmark reference requires swizzled scales")
         qdata, scales = _reference_dim_k(input.t().contiguous(), square, swizzled)
         return qdata.t(), scales.t()
     return _reference_dim_k(input, square, swizzled)
