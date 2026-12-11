@@ -3891,8 +3891,9 @@ class TestFullyShardGradRelease(FSDPTest):
     @unittest.skipIf(device.type != "cuda", "Tests CUDA graph capture")
     def test_free_grads_in_graph_capture(self):
         # Freeing the sharded gradients inside a CUDA graph capture runs their
-        # finalizers during the capture. The wait is captured, not skipped, and
-        # the capture, its replays and later eager steps must still work.
+        # finalizers during the capture. Their wait is captured, not skipped, so
+        # it joins the reduce-scatter stream to the capture, and the capture,
+        # its replays and later eager steps must still work.
         torch.manual_seed(42)
         model = nn.Sequential(*[nn.Linear(1024, 1024, bias=False) for _ in range(3)])
         for layer in model:
@@ -3906,6 +3907,7 @@ class TestFullyShardGradRelease(FSDPTest):
             for param in model.parameters()
         ]
         ref_grads = [param.grad.to_local().clone() for param in model.parameters()]
+        reduce_scatter_stream = model._get_fsdp_state()._comm_ctx.reduce_scatter_stream
         torch.cuda.synchronize()
 
         num_replays = torch.zeros(1, device=device)
@@ -3913,8 +3915,13 @@ class TestFullyShardGradRelease(FSDPTest):
         with torch.cuda.graph(graph):
             model.zero_grad()
             freed_in_capture = all(ref() is None for ref in storage_refs)
+            with torch.cuda.stream(reduce_scatter_stream):
+                waited_in_capture = torch.cuda.is_current_stream_capturing()
             num_replays.add_(1)
         self.assertTrue(freed_in_capture)
+        self.assertTrue(
+            waited_in_capture, "the finalizers skipped their wait during the capture"
+        )
         for _ in range(3):
             graph.replay()
         torch.cuda.synchronize()
