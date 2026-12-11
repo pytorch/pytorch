@@ -109,9 +109,9 @@ FLEX_GEMM_MAIN_OUTPUT_SHAPE_ERROR = (
 )
 FLEX_GEMM_CAPTURE_SHAPE_ERROR = (
     "FlexGEMM captured tensor epilogue args must match the GEMM output shape "
-    "[M, N] or broadcast as [1, N] / [M, 1] / [1, 1]; 1-D captures are read as "
-    "[1, N] when used directly or as w[None, :], and as [M, 1] as w[:, None]; "
-    "bmm also supports per-batch rows, columns, and tiles, or batch-shared vectors/scalars"
+    "([M, N] or broadcast [1, N] / [M, 1] / [1, 1] for 2-D GEMMs; [B, M, N] / "
+    "[B, 1, N] / [B, M, 1] or batch-shared [1, 1, N] / [1, M, 1] / [1, 1, 1] for bmm); "
+    "1-D captures are read as [1, N] directly or as w[None, :], and as [M, 1] as w[:, None]"
 )
 FLEX_GEMM_LANE_DOMAIN_MIXED_ERROR = (
     "FlexGEMM lane-domain expressions must combine values selected from the same "
