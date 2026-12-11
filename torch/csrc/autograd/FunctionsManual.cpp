@@ -1071,7 +1071,7 @@ Tensor prod_backward(
   }
   Tensor zero_idx = (input == 0).nonzero();
   if (zero_idx.sym_numel() == 0) {
-    return grad * (result / input).conj();
+    return (grad * result.conj()) / input.conj();
   } else if (!at::GradMode::is_enabled() && zero_idx.sym_size(0) > 1) {
     return at::zeros_like(input, LEGACY_CONTIGUOUS_MEMORY_FORMAT);
   } else {
@@ -1105,7 +1105,7 @@ Tensor prod_backward(
   Tensor slice_zero_count = zero_mask.sum(dim, true);
   int64_t total_zeros = slice_zero_count.sum().item<int64_t>();
   if (total_zeros == 0) {
-    return grad * (result / input).conj();
+    return (grad * result.conj()) / input.conj();
   } else {
     return prod_safe_zeros_backward(grad, input, dim);
   }
@@ -9133,6 +9133,45 @@ Tensor philox_normal_params_jvp(
   // Note: For half/bf16, z is rounded to result's dtype, as is the tangent.
   auto z = at::empty_like(result)._philox_normal_(key);
   return (mean_t + std_t * z).to(result.scalar_type());
+}
+
+} // namespace torch::autograd::generated::details
+
+namespace torch::autograd::generated::details {
+
+// Forward-mode (JVP) for torch.prod. When the input has no zeros, fold
+// the tangent into the division before multiplying by the result, i.e.
+// result * (tangent / input).sum(), so the large intermediate
+// result / input is never formed in low precision. Inputs with zeros fall
+// back to prod_backward, which handles them via prod_safe_zeros_backward.
+Tensor prod_jvp(const Tensor& self_p, const Tensor& self_t, const Tensor& result) {
+  if (self_p.dim() == 0) {
+    return self_t;
+  }
+  if (self_p.is_meta() || isTensorSubclassLike(self_p)) {
+    return (prod_backward(at::ones({}, result.options()).expand_as(result), self_p, result) * self_t.conj()).sum().conj();
+  }
+  Tensor zero_idx = (self_p == 0).nonzero();
+  if (zero_idx.sym_numel() == 0) {
+    return result * (self_t / self_p).sum();
+  }
+  return (prod_backward(at::ones({}, result.options()).expand_as(result), self_p, result) * self_t.conj()).sum().conj();
+}
+
+Tensor prod_jvp(const Tensor& self_p, const Tensor& self_t, const Tensor& result, int64_t dim, bool keepdim) {
+  if (self_p.dim() == 0) {
+    return self_t;
+  }
+  dim = at::maybe_wrap_dim(dim, self_p.dim());
+  if (self_p.is_meta() || isTensorSubclassLike(self_p)) {
+    return (prod_backward(at::ones({}, result.options()).expand_as(result), self_p, result, dim, keepdim) * self_t.conj()).sum(dim, keepdim).conj();
+  }
+  Tensor zero_mask = (self_p == 0);
+  int64_t total_zeros = zero_mask.sum(dim, true).sum().item<int64_t>();
+  if (total_zeros == 0) {
+    return result * (self_t / self_p).sum(dim, keepdim);
+  }
+  return (prod_backward(at::ones({}, result.options()).expand_as(result), self_p, result, dim, keepdim) * self_t.conj()).sum(dim, keepdim).conj();
 }
 
 } // namespace torch::autograd::generated::details
