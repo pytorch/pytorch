@@ -1945,6 +1945,39 @@ for dtype, tol in {tols}.items():
         out_cpu = torch.nn.functional.linear(x.cpu(), w.cpu(), bias.cpu())
         self.assertEqual(out_cpu, out.cpu(), **tol)
 
+    @parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+    @parametrize("rows", [2, 3, 4])
+    @parametrize("K", [64, 61, 8192, 8189, 131077])
+    def test_gemv_rows(self, dtype, rows, K):
+        # 2 to 4 rows of x @ W.t() run gemv_rows: K = 64 keeps one simdgroup, 8192 splits K on every GPU generation and
+        # 131077 makes a row longer than kGemvRowsSplitBytes; odd K adds the scalar tail, odd N clamps the last column.
+        N, ld = 37, -(-max(K, 8192) // 8) * 8
+        x = torch.randn(rows, ld, device="mps", dtype=dtype)[:, :K]
+        wt = torch.randn(N, ld, device="mps", dtype=dtype)[:, :K].t()
+        tol = self._gemv_tol(dtype, K)
+        self._gemv_check(x, wt, **tol)
+        for bias_shape in [(), (N,), (rows, 1), (rows, N)]:
+            bias = torch.randn(bias_shape, device="mps", dtype=dtype)
+            out_cpu = torch.addmm(bias.cpu(), x.cpu(), wt.cpu(), alpha=0.75, beta=0.5)
+            self.assertEqual(out_cpu, torch.addmm(bias, x, wt, alpha=0.75, beta=0.5).cpu(), **tol)
+        nan_bias = torch.full((rows, N), float("nan"), device="mps", dtype=dtype)
+        self.assertFalse(torch.addmm(nan_bias, x, wt, beta=0).isnan().any().item())
+
+    @serialTest()
+    @largeTensorTest("8GB", device="mps")
+    @parametrize("layout", ["rows", "nt"])
+    def test_gemv_dispatch_grid_overflow(self, layout):
+        # 16 threads per output column (rows) or 32 per output row (nt) make 2**32 threads here, which Metal wraps
+        # to zero, so these shapes must leave the GEMV kernels.
+        if layout == "rows":
+            a = torch.tensor([[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]], device="mps")
+            b = torch.ones(2**28 - 1, 4, device="mps").t()
+        else:
+            a = torch.ones(2**27, 8, device="mps", dtype=torch.float16)
+            b = torch.arange(1.0, 9.0, device="mps", dtype=torch.float16).unsqueeze(1)
+        expected = a.sum(1, keepdim=True) if layout == "rows" else b.sum()
+        self.assertTrue(((a @ b) == expected).all().item())
+
     @serialTest()
     @largeTensorTest("5GB", device="mps")
     @parametrize("layout", ["nn", "tn"])
@@ -5096,6 +5129,22 @@ for dtype, tol in {tols}.items():
                 a = a.to("mps", non_blocking=True)
                 torch.mps.synchronize()
                 self.assertEqual(a.cpu(), torch.arange(256, dtype=dtype))
+
+    @parametrize("non_blocking", [False, True])
+    def test_copy_from_mps_to_strided_cpu(self, non_blocking):
+        # Regression test for https://github.com/pytorch/pytorch/issues/208620
+        # A copy into a CPU tensor whose strides differ from the source goes through a CPU temporary,
+        # and the host-side copy out of it must wait for the GPU to fill it even when non_blocking.
+        src = torch.arange(256.0, device="mps").reshape(16, 16)
+        for dst_dtype in [torch.float32, torch.int32, torch.float16]:
+            for dst, src_view in [
+                (torch.zeros(16, 16, dtype=dst_dtype).t(), src),  # same-dtype blit / cast through temporary
+                (torch.zeros(16, 16, dtype=dst_dtype), src.t()),  # non-contiguous source
+                (torch.zeros(16, 32, dtype=dst_dtype)[:, ::2], src),  # strided destination view
+            ]:
+                dst.copy_(src_view, non_blocking=non_blocking)
+                torch.mps.synchronize()
+                self.assertEqual(dst, src_view.cpu().to(dst_dtype))
 
     def test_blocking_storage_copy_with_pyobj(self):
         # Hangs if the blocking CPU->MPS copy path captures a Python-wrapped src storage
