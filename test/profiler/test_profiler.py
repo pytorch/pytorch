@@ -57,6 +57,7 @@ from torch.testing._internal.common_cuda import TEST_MULTIGPU
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     onlyAccelerator,
+    onlyCUDA,
 )
 from torch.testing._internal.common_utils import (
     HardwareClassification,
@@ -80,6 +81,7 @@ from torch.testing._internal.common_utils import (
     TestCase,
     xfailIfNoAcceleratorTriton,
 )
+from torch.testing._internal.common_xpu import _pti_version
 
 
 if TYPE_CHECKING:
@@ -5684,106 +5686,14 @@ class TestChromeTraceInlineAnnotations(TestCase):
         )
 
 
-@unittest.skipIf(not kineto_available(), "Kineto is required")
-@unittest.skipIf(not torch.cuda.is_available(), "CUDA is required")
-@instantiate_parametrized_tests
-class TestMetadataJsonFormatCUDA(TestCase):
-    """Guard the format of ITraceActivity.metadataJson() for kernel events.
-
-    The Python-side chrome trace exporter splices metadataJson() verbatim
-    into the output JSON and extracts specific fields (like graph node id)
-    via string matching. These tests ensure the format stays stable so that
-    downstream consumers don't silently break.
-    """
-
-    hw_classification = HardwareClassification.CUDA
-
-    def _get_kernel_metadata(self):
-        x = torch.randn(64, 64, device="cuda")
-        # The first profiled iteration(s) can drop CUDA kernels while CUPTI
-        # warms up, so retry a few times before giving up.
-        activities = []
-        for _ in range(3):
-            with profile(
-                activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]
-            ) as prof:
-                torch.mm(x, x)
-                torch.cuda.synchronize()
-            activities = prof.profiler.kineto_results.trace_activities()
-            for act in activities:
-                if act.type() == "kernel":
-                    return act.metadata_json()
-
-        raw_types = collections.Counter(act.type() for act in activities)
-        event_cats = collections.Counter(
-            e.activity_type for e in prof.events() if getattr(e, "activity_type", None)
-        )
-        self.fail(
-            f"No kernel activity found. cuda={torch.version.cuda} "
-            f"supported={supported_activities()} n={len(activities)} "
-            f"trace_activities_types={dict(raw_types)} events_cats={dict(event_cats)}"
-        )
-
-    def test_metadata_json_is_valid_json_fragment(self):
-        md = self._get_kernel_metadata()
-        parsed = json.loads("{" + md + "}")
-        self.assertIsInstance(parsed, dict)
-        self.assertGreater(len(parsed), 0)
-
-    def test_kernel_metadata_has_expected_fields(self):
-        md = self._get_kernel_metadata()
-        parsed = json.loads("{" + md + "}")
-        common_keys = ["device", "stream", "correlation", "grid", "block"]
-        cuda_only_keys = [
-            "queued",
-            "context",
-            "registers per thread",
-            "shared memory",
-            "blocks per SM",
-            "warps per SM",
-            "graph node id",
-        ]
-        expected = common_keys if TEST_WITH_ROCM else common_keys + cuda_only_keys
-        for key in expected:
-            self.assertIn(
-                key,
-                parsed,
-                lambda msg: f"{msg}\nMissing field '{key}' in kernel metadataJson",
-            )
-
-    def test_kernel_metadata_field_types(self):
-        md = self._get_kernel_metadata()
-        parsed = json.loads("{" + md + "}")
-        common_int_keys = ["device", "stream", "correlation"]
-        cuda_only_int_keys = [
-            "queued",
-            "context",
-            "registers per thread",
-            "shared memory",
-            "graph node id",
-        ]
-        int_keys = (
-            common_int_keys if TEST_WITH_ROCM else common_int_keys + cuda_only_int_keys
-        )
-        for key in int_keys:
-            self.assertIsInstance(
-                parsed[key],
-                int,
-                lambda msg: f"{msg}\nExpected int for '{key}', got {type(parsed[key]).__name__}",
-            )
-        for key in ["grid", "block"]:
-            self.assertIsInstance(parsed[key], list)
-            self.assertEqual(len(parsed[key]), 3)
-
+class _MetadataJsonProfileHelpers:
     def _profile(self, fn):
         # The first session can miss GPU records while CUPTI initializes (see
         # _get_kernel_metadata), so one warmup session is always discarded.
         for _ in range(2):
-            with profile(
-                activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]
-            ) as prof:
+            with profile(activities=get_profiler_activities(self.device_type)) as prof:
                 fn()
-                torch.cuda.synchronize()
+                torch.accelerator.synchronize()
         return prof
 
     def _profile_gpu_activities(self, fn, types):
@@ -5822,20 +5732,238 @@ class TestMetadataJsonFormatCUDA(TestCase):
                         f"{key} of kernel '{act.name()}' differs from its launch",
                     )
 
-    def test_all_kernel_events_have_dims(self):
-        # Every kernel-typed event must carry launch dimensions, matching the
-        # launch API call when the runtime records them.
-        x = torch.randn(64, 64, device="cuda")
-        self._assert_kernel_dims(
-            self._profile_gpu_activities(
-                lambda: torch.mm(x, x), ("kernel", "cuda_runtime")
-            )
+
+@unittest.skipIf(not kineto_available(), "Kineto is required")
+class TestMetadataJsonFormat(_MetadataJsonProfileHelpers, TestCase):
+    """Guard the format of ITraceActivity.metadataJson() for kernel events.
+
+    The Python-side chrome trace exporter splices metadataJson() verbatim
+    into the output JSON and extracts specific fields (like graph node id)
+    via string matching. These tests ensure the format stays stable so that
+    downstream consumers don't silently break.
+    """
+
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def setUp(self):
+        super().setUp()
+        # PYTORCH_TESTING_DEVICE_FOR_CUSTOM re-adds devices that except_for filtered out.
+        excluded = ("cpu", "hpu", torch._C._get_privateuse1_backend_name())
+        if self.device_type in excluded:
+            self.skipTest(f"{self.device_type} traces carry no kernel records")
+        if self.device_type == "xpu" and _pti_version() is None:
+            self.skipTest("Kineto was built without XPUPTI")
+
+    def _assert_not_reported_as_kernels(self, acts, dispatches):
+        # Unrelated kernels in the window (e.g. a deterministic fill of clone()'s
+        # output) are fine; the dispatch itself must not also be a kernel.
+        ids = {act.correlation_id() for act in dispatches}
+        self.assertNotIn(0, ids)
+        kernels = [act for act in acts if act.type() == "kernel"]
+        self.assertEqual([k.name() for k in kernels if k.correlation_id() in ids], [])
+
+    def _get_kernel_metadata(self, device):
+        x = torch.randn(64, 64, device=device)
+        # The first profiled iteration(s) can drop CUDA kernels while CUPTI
+        # warms up, so retry a few times before giving up.
+        activities = []
+        for _ in range(3):
+            with profile(activities=get_profiler_activities(self.device_type)) as prof:
+                torch.mm(x, x)
+                torch.accelerator.synchronize()
+            activities = prof.profiler.kineto_results.trace_activities()
+            for act in activities:
+                if act.type() == "kernel":
+                    return act.metadata_json()
+
+        raw_types = collections.Counter(act.type() for act in activities)
+        event_cats = collections.Counter(
+            e.activity_type for e in prof.events() if getattr(e, "activity_type", None)
+        )
+        self.fail(
+            f"No kernel activity found. cuda={torch.version.cuda} "
+            f"supported={supported_activities()} n={len(activities)} "
+            f"trace_activities_types={dict(raw_types)} events_cats={dict(event_cats)}"
         )
 
-    def test_graph_kernel_events_have_dims(self):
+    def test_metadata_json_is_valid_json_fragment(self, device):
+        md = self._get_kernel_metadata(device)
+        parsed = json.loads("{" + md + "}")
+        self.assertIsInstance(parsed, dict)
+        self.assertGreater(len(parsed), 0)
+
+    def test_kernel_metadata_has_expected_fields(self, device):
+        md = self._get_kernel_metadata(device)
+        parsed = json.loads("{" + md + "}")
+        common_keys = ["device", "stream", "correlation"]
+        launch_keys = ["grid", "block"]
+        cuda_only_keys = [
+            "queued",
+            "context",
+            "registers per thread",
+            "shared memory",
+            "blocks per SM",
+            "warps per SM",
+            "graph node id",
+        ]
+        if self.device_type == "xpu":
+            # PTI does not expose launch geometry yet: https://github.com/intel/torch-xpu-ops/issues/5284
+            # When this fails, PTI started reporting it and this branch should go.
+            self.assertFalse(
+                any(key in parsed for key in launch_keys),
+                "XPU kernels now carry grid/block; drop this carve-out",
+            )
+            expected = common_keys
+        elif TEST_WITH_ROCM:
+            expected = common_keys + launch_keys
+        else:
+            expected = common_keys + launch_keys + cuda_only_keys
+        for key in expected:
+            self.assertIn(
+                key,
+                parsed,
+                lambda msg: f"{msg}\nMissing field '{key}' in kernel metadataJson",
+            )
+
+    def test_kernel_metadata_field_types(self, device):
+        md = self._get_kernel_metadata(device)
+        parsed = json.loads("{" + md + "}")
+        common_int_keys = ["device", "stream", "correlation"]
+        cuda_only_int_keys = [
+            "queued",
+            "context",
+            "registers per thread",
+            "shared memory",
+            "graph node id",
+        ]
+        xpu = self.device_type == "xpu"
+        int_keys = (
+            common_int_keys
+            if TEST_WITH_ROCM or xpu
+            else common_int_keys + cuda_only_int_keys
+        )
+        for key in int_keys:
+            self.assertIsInstance(
+                parsed[key],
+                int,
+                lambda msg: f"{msg}\nExpected int for '{key}', got {type(parsed[key]).__name__}",
+            )
+        # XPU kernels carry no grid/block yet, see test_kernel_metadata_has_expected_fields.
+        if not xpu:
+            for key in ["grid", "block"]:
+                self.assertIsInstance(parsed[key], list)
+                self.assertEqual(len(parsed[key]), 3)
+
+    def test_all_kernel_events_have_dims(self, device):
+        # Every kernel-typed event must carry launch dimensions, matching the
+        # launch API call when the runtime records them.
+        x = torch.randn(64, 64, device=device)
+        acts = self._profile_gpu_activities(
+            lambda: torch.mm(x, x), ("kernel", "cuda_runtime")
+        )
+        if self.device_type == "xpu":
+            # PTI does not expose launch geometry yet: https://github.com/intel/torch-xpu-ops/issues/5284
+            with self.assertRaisesRegex(AssertionError, "missing 'grid'"):
+                self._assert_kernel_dims(acts)
+        else:
+            self._assert_kernel_dims(acts)
+
+    def test_runtime_internal_dispatches_are_not_kernels(self, device):
+        # Same-device clone() goes through cudaMemcpyAsync, which the runtime
+        # may implement with an internal copy kernel instead of DMA.  That
+        # dispatch must be reported as the memcpy the user asked for, with
+        # its size, and must not surface as a kernel.
+        x = torch.randn(64, 64, device=device)
+        nbytes = x.nbytes
+        kind = "D2D" if self.device_type == "xpu" else "DtoD"
+        gpu_acts = self._profile_gpu_activities(
+            x.clone, ("kernel", "gpu_memcpy", "gpu_memset")
+        )
+        memcpys = [act for act in gpu_acts if act.type() == "gpu_memcpy"]
+        self.assertTrue(memcpys, "expected a gpu_memcpy event for clone()")
+        self.assertIn(
+            f"Memcpy {kind} (Device -> Device)",
+            [act.name() for act in memcpys],
+            f"copy events: {[(a.name(), a.metadata_json()) for a in memcpys]}",
+        )
+        sizes = [json.loads("{" + act.metadata_json() + "}") for act in memcpys]
+        self.assertIn(
+            nbytes,
+            [md.get("bytes") for md in sizes],
+            f"no {nbytes}-byte copy in {sizes}",
+        )
+        if self.device_type == "xpu":
+            self._assert_not_reported_as_kernels(gpu_acts, memcpys)
+        for act in gpu_acts:
+            if act.type() == "kernel":
+                self.assertNotIn("__amd_rocclr_", act.name())
+
+    @parametrize("numel", [5, 1024])
+    def test_runtime_memsets_are_not_kernels(self, device, numel):
+        # zero_() on a dense tensor calls cudaMemsetAsync, which ROCm
+        # implements with fill kernels.  They must be reported as memsets that
+        # add up to the requested size, never as kernels.  20 bytes is not a
+        # multiple of 16, which some runtimes split into two dispatches.
+        # (Memset nodes replayed from a graph are still reported as kernels.)
+        x = torch.empty(numel, device=device)
+        gpu_acts = self._profile_gpu_activities(x.zero_, ("kernel", "gpu_memset"))
+        memsets = [act for act in gpu_acts if act.type() == "gpu_memset"]
+        self.assertTrue(memsets, f"expected a gpu_memset event, got {gpu_acts}")
+        metadata = [json.loads("{" + act.metadata_json() + "}") for act in memsets]
+        self.assertEqual(sum(md.get("bytes", 0) for md in metadata), x.nbytes)
+        if self.device_type == "xpu":
+            self._assert_not_reported_as_kernels(gpu_acts, memsets)
+        for act in gpu_acts:
+            if act.type() == "kernel":
+                self.assertNotIn("__amd_rocclr_", act.name())
+
+    def test_runtime_memsets_have_flows(self, device):
+        # The memset API call must start an async CPU->GPU flow that ends on
+        # each of its gpu_memset events.
+        x = torch.empty(1024, device=device)
+        with TemporaryFileName(mode="w+") as fname:
+            self._profile(x.zero_).export_chrome_trace(fname)
+            with open(fname) as f:
+                events = json.load(f)["traceEvents"]
+        flows = {(e["ph"], e["id"]) for e in events if e.get("cat") == "ac2g"}
+        memsets = [e for e in events if e.get("cat") == "gpu_memset"]
+        self.assertTrue(memsets, "expected a gpu_memset event")
+        for e in memsets:
+            correlation = e["args"]["correlation"]
+            self.assertIn(("s", correlation), flows)
+            self.assertIn(("f", correlation), flows)
+
+    def test_metadata_json_key_value_format(self, device):
+        md = self._get_kernel_metadata(device)
+        # Verify the ": " (colon-space) separator convention that string
+        # splicing in the export path relies on for field extraction.
+        if self.device_type == "cuda" and not TEST_WITH_ROCM:
+            self.assertIn('"graph node id": ', md)
+        self.assertIn('"correlation": ', md)
+        self.assertIn('"stream": ', md)
+
+
+# HPU and PrivateUse1 (e.g. OpenReg) traces carry no kernel records.
+instantiate_device_type_tests(
+    TestMetadataJsonFormat,
+    globals(),
+    except_for=("cpu", "hpu", "privateuse1"),
+    allow_xpu=True,
+)
+
+
+@unittest.skipIf(not kineto_available(), "Kineto is required")
+class TestMetadataJsonFormatCudaOnly(_MetadataJsonProfileHelpers, TestCase):
+    """Launch-dimension checks for kernels replayed from a CUDA graph."""
+
+    hw_classification = HardwareClassification.CUDA
+
+    # PYTORCH_TESTING_DEVICE_FOR_CUSTOM re-adds devices that only_for filtered out.
+    @onlyCUDA
+    def test_graph_kernel_events_have_dims(self, device):
         # Graph replays issue no per-kernel launch API records; dims must
         # still be reported for the kernels they dispatch.
-        x = torch.randn(64, 64, device="cuda")
+        x = torch.randn(64, 64, device=device)
         # Warm up so the BLAS handle and workspace are not created during capture.
         s = torch.cuda.Stream()
         s.wait_stream(torch.cuda.current_stream())
@@ -5849,74 +5977,10 @@ class TestMetadataJsonFormatCUDA(TestCase):
             self._profile_gpu_activities(graph.replay, ("kernel", "cuda_runtime"))
         )
 
-    def test_runtime_internal_dispatches_are_not_kernels(self):
-        # Same-device clone() goes through cudaMemcpyAsync, which the runtime
-        # may implement with an internal copy kernel instead of DMA.  That
-        # dispatch must be reported as the memcpy the user asked for, with
-        # its size, and must not surface as a kernel.
-        x = torch.randn(64, 64, device="cuda")
-        nbytes = x.nbytes
-        gpu_acts = self._profile_gpu_activities(
-            x.clone, ("kernel", "gpu_memcpy", "gpu_memset")
-        )
-        memcpys = [act for act in gpu_acts if act.type() == "gpu_memcpy"]
-        self.assertTrue(memcpys, "expected a gpu_memcpy event for clone()")
-        self.assertIn(
-            "Memcpy DtoD (Device -> Device)",
-            [act.name() for act in memcpys],
-            f"copy events: {[(a.name(), a.metadata_json()) for a in memcpys]}",
-        )
-        sizes = [json.loads("{" + act.metadata_json() + "}") for act in memcpys]
-        self.assertIn(
-            nbytes,
-            [md.get("bytes") for md in sizes],
-            f"no {nbytes}-byte copy in {sizes}",
-        )
-        for act in gpu_acts:
-            if act.type() == "kernel":
-                self.assertNotIn("__amd_rocclr_", act.name())
 
-    @parametrize("numel", [5, 1024])
-    def test_runtime_memsets_are_not_kernels(self, numel):
-        # zero_() on a dense tensor calls cudaMemsetAsync, which ROCm
-        # implements with fill kernels.  They must be reported as memsets that
-        # add up to the requested size, never as kernels.  20 bytes is not a
-        # multiple of 16, which some runtimes split into two dispatches.
-        # (Memset nodes replayed from a graph are still reported as kernels.)
-        x = torch.empty(numel, device="cuda")
-        gpu_acts = self._profile_gpu_activities(x.zero_, ("kernel", "gpu_memset"))
-        memsets = [act for act in gpu_acts if act.type() == "gpu_memset"]
-        self.assertTrue(memsets, f"expected a gpu_memset event, got {gpu_acts}")
-        metadata = [json.loads("{" + act.metadata_json() + "}") for act in memsets]
-        self.assertEqual(sum(md.get("bytes", 0) for md in metadata), x.nbytes)
-        for act in gpu_acts:
-            if act.type() == "kernel":
-                self.assertNotIn("__amd_rocclr_", act.name())
-
-    def test_runtime_memsets_have_flows(self):
-        # The memset API call must start an async CPU->GPU flow that ends on
-        # each of its gpu_memset events.
-        x = torch.empty(1024, device="cuda")
-        with TemporaryFileName(mode="w+") as fname:
-            self._profile(x.zero_).export_chrome_trace(fname)
-            with open(fname) as f:
-                events = json.load(f)["traceEvents"]
-        flows = {(e["ph"], e["id"]) for e in events if e.get("cat") == "ac2g"}
-        memsets = [e for e in events if e.get("cat") == "gpu_memset"]
-        self.assertTrue(memsets, "expected a gpu_memset event")
-        for e in memsets:
-            correlation = e["args"]["correlation"]
-            self.assertIn(("s", correlation), flows)
-            self.assertIn(("f", correlation), flows)
-
-    def test_metadata_json_key_value_format(self):
-        md = self._get_kernel_metadata()
-        # Verify the ": " (colon-space) separator convention that string
-        # splicing in the export path relies on for field extraction.
-        if not TEST_WITH_ROCM:
-            self.assertIn('"graph node id": ', md)
-        self.assertIn('"correlation": ', md)
-        self.assertIn('"stream": ', md)
+instantiate_device_type_tests(
+    TestMetadataJsonFormatCudaOnly, globals(), only_for=("cuda",)
+)
 
 
 if __name__ == "__main__":
