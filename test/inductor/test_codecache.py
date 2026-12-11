@@ -5600,6 +5600,52 @@ class TestAutotuneCache(TestCase):
         _, cache_info = artifacts
         self.assertEqual(cache_info.autotune_artifacts, [expected_artifact_key])
 
+    def test_autotune_cache_save_write_failure_is_skipped(self):
+        from torch._inductor.runtime.autotune_cache import AutotuneCache
+
+        class FailingCacheStub:
+            def get(self, key):
+                return None
+
+            def put(self, key, value) -> None:
+                raise PermissionError("cache directory is not writable")
+
+        class ConfigStub:
+            kwargs = {"BLOCK_M": 16, "BLOCK_N": 16}
+            num_warps = 4
+            num_stages = 3
+
+        inductor_meta = {
+            "autotune_local_cache": True,
+            "autotune_remote_cache": True,
+            "backend_hash": "backend_hash",
+            "is_fbcode": False,
+        }
+        with mock.patch(
+            "torch._inductor.runtime.autotune_cache.create_cache",
+            return_value=FailingCacheStub(),
+        ):
+            autotune_cache = AutotuneCache.create(
+                inductor_meta,
+                os.path.join(cache_dir(), "aa", "kernel.py"),
+                "configs_hash",
+            )
+        self.assertIsNotNone(autotune_cache)
+        autotune_cache = cast(AutotuneCache, autotune_cache)
+
+        # A cache that cannot be written degrades to no-cache instead of
+        # crashing the kernel launch (see #209063): both the local and the
+        # remote put fail here, so save() logs a warning for each and returns.
+        with self.assertLogs(
+            "torch._inductor.runtime.autotune_cache", level="WARNING"
+        ) as logs:
+            autotune_cache.save(ConfigStub(), time_taken_ns=1_000_000)
+        self.assertEqual(len(logs.records), 2)
+        for record in logs.records:
+            self.assertIn(
+                "Failed to write autotune cache entry", record.getMessage()
+            )
+
     @config.patch({"bundled_autotune_remote_cache": True})
     def test_autotune_cache_bundler_is_compile_context_scoped(self):
         from torch._guards import compile_context, CompileContext
