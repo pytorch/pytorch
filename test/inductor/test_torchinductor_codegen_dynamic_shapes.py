@@ -226,6 +226,15 @@ test_failures = {
     "test_flip_zero_dim_backward_dynamic_shapes": TestFailure(("cpu",)),
     "test_scatter_empty_index_scalar_dynamic_shapes": TestFailure(("cpu",)),
     "test_pad_single_dynamic_shapes": TestFailure(("cpu",)),
+    "test_constant_pad_integer_fill_broadcast_uint8_dynamic_shapes": TestFailure(
+        ("cpu",)
+    ),
+    "test_constant_pad_integer_fill_broadcast_int32_dynamic_shapes": TestFailure(
+        ("cpu",)
+    ),
+    "test_constant_pad_integer_fill_broadcast_int64_dynamic_shapes": TestFailure(
+        ("cpu",)
+    ),
     "test_slice_scatter_dtype_consistency_dynamic_shapes": TestFailure(
         (
             "cpu",

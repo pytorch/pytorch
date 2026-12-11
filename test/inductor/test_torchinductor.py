@@ -2646,6 +2646,61 @@ class CommonTemplate:
             ),
         )
 
+    @parametrize("fill", (0.5, -1.0, 1e30, float("-inf"), float("nan")))
+    def test__unsafe_masked_index_float_fill_broadcast_index(self, fill):
+        def fn(a, mask, idx2, idx3):
+            return aten._unsafe_masked_index(a, mask, [None, None, idx2, idx3], fill)
+
+        # One-element index tensors take the broadcast load path, where the
+        # fill reaches the index load through tl.where.
+        inputs = (
+            torch.randn(13, 5, 1, 2, device=self.device),
+            torch.rand(13, 5, 1, 1, device=self.device) > 0.5,
+            torch.zeros(1, 1, dtype=torch.int64, device=self.device),
+            torch.ones(1, 1, dtype=torch.int64, device=self.device),
+        )
+        self.common(fn, inputs)
+        if is_triton_backend(self.device):
+            code = run_and_get_triton_code(torch.compile(fn), *inputs)
+            self.assertIn("tl.where(", code)
+
+    def test_constant_pad_float_fill_broadcast_index(self):
+        def fn(a, idx2, idx3):
+            gathered = aten._unsafe_index.Tensor(a, [None, None, idx2, idx3])
+            return torch.nn.functional.pad(
+                gathered, (0, 0, 0, 0, 0, 0, 1, 0), value=0.5
+            )
+
+        self.common(
+            fn,
+            (
+                torch.randn(13, 5, 1, 2, device=self.device),
+                torch.zeros(1, 1, dtype=torch.int64, device=self.device),
+                torch.ones(1, 1, dtype=torch.int64, device=self.device),
+            ),
+        )
+
+    @parametrize("dtype", (torch.uint8, torch.int32, torch.int64))
+    def test_constant_pad_integer_fill_broadcast(self, dtype):
+        # Literal fills, since an int from a closure or argument becomes a
+        # SymInt under dynamic shapes, and the pad lowering can't take one.
+        def fn(a):
+            padded = (
+                aten.constant_pad_nd(a, [2, 1], -1),
+                aten.constant_pad_nd(a, [2, 1], 100),
+            )
+            if dtype == torch.int64:
+                padded += (aten.constant_pad_nd(a, [2, 1], 2**40),)
+            return padded
+
+        # A one-element input is a broadcast load, so the fill is the output
+        # for padded elements and goes through tl.where.
+        a = torch.full((1,), 3, dtype=dtype, device=self.device)
+        self.common(fn, (a,))
+        if is_triton_backend(self.device):
+            code = run_and_get_triton_code(torch.compile(fn), a)
+            self.assertIn("tl.where(", code)
+
     def test__unsafe_masked_index_put_accumulate(self):
         def fn(a, mask, idx, values):
             return aten._unsafe_masked_index_put_accumulate(a, mask, idx, values)

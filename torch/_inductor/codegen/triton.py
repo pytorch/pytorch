@@ -57,6 +57,7 @@ from .. import config, dependencies, ir, metrics, utils
 from ..async_compile import AsyncCompile
 from ..codecache import code_hash, get_path, PyCodeCache, write_atomic
 from ..debug import set_kernel_post_grad_provenance_tracing
+from ..index_propagation import TypedExpr
 from ..ops_handler import DefaultHandler
 from ..runtime import triton_heuristics
 from ..runtime.benchmarking import benchmarker
@@ -5931,9 +5932,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                     zero = "True"
                 else:
                     zero = "0"
-                other_val = (
-                    constant_repr(self._load_other) if self._load_other else zero
-                )
+                other_val = self._broadcast_fill(dtype) if self._load_other else zero
                 line = f"tl.where({indexing.mask_str}, {result_var}, {other_val})"
                 result_var = self.cse.generate(
                     load_buffer,
@@ -5957,6 +5956,23 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         ):
             result_var.zero_in_autotune_block = True
         return result_var
+
+    def _broadcast_fill(self, dtype: torch.dtype) -> str:
+        """Render the masked-load fill for a broadcast load's tl.where."""
+        value = self._load_other
+        if value is None:
+            raise AssertionError("expected a masked-load fill value")
+        if dtype.is_floating_point:
+            return constant_repr(value)
+        if dtype == torch.bool:
+            return self.overrides.constant(bool(value), dtype)
+        # ops.masked applies one fill to every load in its body, including
+        # int64 index loads. A float literal in tl.where would promote the
+        # index to float, so emit an integer of the load's dtype instead.
+        # Wrap to the dtype width (matches eager for representable fills and
+        # negative fills on unsigned dtypes); inf and nan become 0.
+        value = int(value) if math.isfinite(value) else 0
+        return self.overrides.constant(TypedExpr(value, dtype).expr, dtype)
 
     @staticmethod
     def _is_zero_in_autotune_block(name: str) -> bool:
