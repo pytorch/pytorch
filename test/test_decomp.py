@@ -784,7 +784,6 @@ class TestDecomp(TestCase):
         args = inputs((3, 4, 17, 19))
         self.assertEqual(graph(*args), fn(*args), exact_stride=True)
 
-    @onlyCPU
     @parametrize(
         "op",
         [
@@ -813,32 +812,29 @@ class TestDecomp(TestCase):
         x = torch.randn(shape, device=device).contiguous(memory_format=memory_format)
         expected = op(x, groups)
 
-        ref_out = torch._refs.nn.functional.channel_shuffle(x, groups)
-        self.assertEqual(ref_out, expected, exact_stride=True)
-        self.assertNotEqual(
-            ref_out.untyped_storage().data_ptr(),
-            x.untyped_storage().data_ptr(),
-        )
+        def shares_input(out):
+            return out.untyped_storage().data_ptr() == x.untyped_storage().data_ptr()
+
+        # Eager returns a view only on CUDA for a contiguous input with
+        # groups == 1 or groups == C; a decomposition must alias exactly then.
+        def check(out):
+            self.assertEqual(out, expected, exact_stride=True)
+            self.assertEqual(shares_input(out), shares_input(expected))
+
+        check(torch._refs.nn.functional.channel_shuffle(x, groups))
 
         def fn(t):
             return op(t, groups)
 
         torch._dynamo.reset()
-        compiled = torch.compile(fn, backend="aot_eager_decomp_partition")
-        compiled_out = compiled(x)
-        self.assertEqual(compiled_out, expected, exact_stride=True)
-        self.assertNotEqual(
-            compiled_out.untyped_storage().data_ptr(),
-            x.untyped_storage().data_ptr(),
-        )
+        check(torch.compile(fn, backend="aot_eager_decomp_partition")(x))
+        check(make_fx(fn, decomposition_table=inductor_decomps)(x)(x))
 
-        gm = make_fx(fn, decomposition_table=inductor_decomps)(x)
-        inductor_out = gm(x)
-        self.assertEqual(inductor_out, expected, exact_stride=True)
-        self.assertNotEqual(
-            inductor_out.untyped_storage().data_ptr(),
-            x.untyped_storage().data_ptr(),
-        )
+        class M(torch.nn.Module):
+            def forward(self, t):
+                return op(t, groups)
+
+        check(torch.export.export(M(), (x,)).run_decompositions().module()(x))
 
     def test_uniform(self, device):
         size = (2, 3, 4, 5)
