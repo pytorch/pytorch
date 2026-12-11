@@ -2376,14 +2376,19 @@ class CachingAutotuner(KernelInterface):
     def skip_for_spills(self, n_spills_threshold: int) -> bool:
         """Whether a benchmark can skip this precompiled kernel without launching
         it: every config spills more than ``n_spills_threshold`` and ``run()``
-        would not tune further (coordinate descent or combo per-subkernel
-        tuning could still find a config that does not spill)."""
+        would not tune further (coordinate descent, combo per-subkernel tuning
+        or incremental autotuning could still find a config that does not
+        spill)."""
         if not self.launchers:
             return False
         if (
-            self.inductor_meta.get("coordinate_descent_tuning")
-            and self._should_coordesc_tune
-        ) or self.inductor_meta.get("combo_tuning_groups"):
+            (
+                self.inductor_meta.get("coordinate_descent_tuning")
+                and self._should_coordesc_tune
+            )
+            or self.inductor_meta.get("combo_tuning_groups")
+            or self.inductor_meta.get("incremental_autotune")
+        ):
             return False
         return all(
             launcher.n_spills is not None and launcher.n_spills > n_spills_threshold

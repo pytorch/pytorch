@@ -151,6 +151,10 @@ class TestTritonHeuristics(TestCase):
         # Combo per-subkernel tuning also tunes past the precompiled configs.
         combo = {"combo_tuning_groups": [{"member_indices": [0]}]}
         self.assertFalse(autotuner([9], pw, **combo).skip_for_spills(8))
+        # So can incremental autotuning, templates included.
+        incremental = {"incremental_autotune": True}
+        self.assertFalse(autotuner([9], pw, **incremental).skip_for_spills(8))
+        self.assertFalse(autotuner([9], tmpl, **incremental).skip_for_spills(8))
 
     @staticmethod
     def _config_with_extra_options(extra_options):
