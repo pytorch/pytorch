@@ -768,6 +768,11 @@ struct GlobalStateGuard {
     _torch_function_all_disabled = at::impl::torch_function_all_disabled();
     _deterministic_algorithms = ctx.deterministicAlgorithms();
     _deterministic_algorithms_warn_only = ctx.deterministicAlgorithmsWarnOnly();
+    // Under an override, the global setter does not change the resolved
+    // setting, so a traced setter-then-getter is only valid for the same
+    // override state.
+    _deterministic_algorithms_override_set =
+        at::getDeterministicAlgorithmsOverride().has_value();
     _cuda_matmul_precision =
         ctx.float32Precision(at::Float32Backend::CUDA, at::Float32Op::MATMUL);
     _uses_legacy_allow_tf32 = false;
@@ -797,6 +802,8 @@ struct GlobalStateGuard {
             _deterministic_algorithms == ctx.deterministicAlgorithms() &&
             _deterministic_algorithms_warn_only ==
                 ctx.deterministicAlgorithmsWarnOnly() &&
+            _deterministic_algorithms_override_set ==
+                at::getDeterministicAlgorithmsOverride().has_value() &&
             cudaMatmulPrecisionMatches(ctx) &&
             _allow_fp16_reduce == ctx.allowFP16ReductionCuBLAS() &&
             _allow_bf16_reduce == ctx.allowBF16ReductionCuBLAS() &&
@@ -818,6 +825,9 @@ struct GlobalStateGuard {
     if (_deterministic_algorithms_warn_only !=
         ctx.deterministicAlgorithmsWarnOnly())
       os << "deterministic_algorithms_warn_only ";
+    if (_deterministic_algorithms_override_set !=
+        at::getDeterministicAlgorithmsOverride().has_value())
+      os << "deterministic_algorithms_override ";
     if (!cudaMatmulPrecisionMatches(ctx))
       os << "cuda_matmul_precision ";
     if (_allow_fp16_reduce != ctx.allowFP16ReductionCuBLAS())
@@ -840,6 +850,8 @@ struct GlobalStateGuard {
     json_j["deterministic_algorithms"] = json_t._deterministic_algorithms;
     json_j["deterministic_algorithms_warn_only"] =
         json_t._deterministic_algorithms_warn_only;
+    json_j["deterministic_algorithms_override_set"] =
+        json_t._deterministic_algorithms_override_set;
     if (json_t._uses_legacy_allow_tf32) {
       json_j["allow_tf32"] =
           json_t._cuda_matmul_precision == at::Float32Precision::TF32;
@@ -871,6 +883,9 @@ struct GlobalStateGuard {
     json_t._deterministic_algorithms = json_j.at("deterministic_algorithms");
     json_t._deterministic_algorithms_warn_only =
         json_j.at("deterministic_algorithms_warn_only");
+    json_t._deterministic_algorithms_override_set =
+        json_j.contains("deterministic_algorithms_override_set") &&
+        json_j.at("deterministic_algorithms_override_set").template get<bool>();
     if (json_j.contains("cuda_matmul_precision")) {
       json_t._cuda_matmul_precision = static_cast<at::Float32Precision>(
           static_cast<int64_t>(json_j.at("cuda_matmul_precision")));
@@ -896,6 +911,7 @@ struct GlobalStateGuard {
   bool _torch_function_all_disabled;
   bool _deterministic_algorithms;
   bool _deterministic_algorithms_warn_only;
+  bool _deterministic_algorithms_override_set;
   at::Float32Precision _cuda_matmul_precision;
   bool _uses_legacy_allow_tf32;
   at::CuBLASReductionOption _allow_fp16_reduce;
@@ -4345,18 +4361,18 @@ class GuardAccessor {
  *     int y = 2;
  *
  * At compile time
- * >> guard_mananger = GuardManager()
- * >> guard_mananger.x.add_lambda_guard(
+ * >> guard_manager = GuardManager()
+ * >> guard_manager.x.add_lambda_guard(
  *        lambda x: isinstance(x, Pair),
  *        lambda x: f"expected Pair, found {type(x)}"
  *    )
- * >> guard_mananger.x.add_lambda_guard(lambda x: x == 1, lambda x: f"found
+ * >> guard_manager.x.add_lambda_guard(lambda x: x == 1, lambda x: f"found
  * {x}, expected 1")
- * >> guard_mananger.y.add_lambda_guard(lambda x: x == 2, lambda x: f"found
+ * >> guard_manager.y.add_lambda_guard(lambda x: x == 2, lambda x: f"found
  * {x}, expected 2")
  *
  * At runtime
- * >> guard_mananger.check(Pair())
+ * >> guard_manager.check(Pair())
  *
  * At compile time we build the tree structure. When we do `guard_manager.x`,
  * it creates an AttrGuardAccessorNode, initializes a child guard manager with
@@ -5783,6 +5799,11 @@ class DictGuardManager : public GuardManager {
       return false;
     }
 
+    // Early return
+    if (_size == 0) {
+      return true;
+    }
+
     PyObject *key = nullptr, *value = nullptr;
     Py_ssize_t pos = 0;
 
@@ -5832,6 +5853,11 @@ class DictGuardManager : public GuardManager {
     // than embedding these functionalities within the DictGuardManager itself.
     GuardDebugInfo debug_info = GuardManager::check_verbose_nopybind(obj);
     if (!debug_info.result) {
+      return debug_info;
+    }
+
+    // Early return
+    if (_size == 0) {
       return debug_info;
     }
 
