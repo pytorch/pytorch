@@ -836,12 +836,12 @@ TEST_F(XpuptiActivityHandlersTest, DeviceWorkAllOutsideWindowIsAnError) {
       errors[0].find("no XPU kernels, memory copies or fills"),
       std::string::npos)
       << errors[0];
-  EXPECT_TRUE(log.messages(LoggerOutputType::INFO, "profiling window").empty());
+  for (auto level : {LoggerOutputType::INFO, LoggerOutputType::WARNING}) {
+    EXPECT_TRUE(log.messages(level, "profiling window").empty());
+  }
 }
 
-TEST_F(
-    XpuptiActivityHandlersTest,
-    SomeRecordsOutsideWindowAreInfoOncePerTrace) {
+TEST_F(XpuptiActivityHandlersTest, SomeRecordsOutsideWindowWarnOncePerTrace) {
   auto inside = kernelRecord(150, 200, 1);
   auto late = kernelRecord(600, 700, 2);
   auto later = kernelRecord(800, 900, 3);
@@ -853,12 +853,13 @@ TEST_F(
   EXPECT_EQ(session->getTraceBuffer()->activities.size(), 1);
   EXPECT_TRUE(
       log.messages(LoggerOutputType::ERROR, "profiling window").empty());
-  const auto infos = log.messages(LoggerOutputType::INFO, "profiling window");
-  ASSERT_EQ(infos.size(), 1);
+  const auto warnings =
+      log.messages(LoggerOutputType::WARNING, "profiling window");
+  ASSERT_EQ(warnings.size(), 1);
   EXPECT_NE(
-      infos[0].find("2 of 3 XPU trace records (2 of 3 kernels"),
+      warnings[0].find("2 of 3 XPU trace records (2 of 3 kernels"),
       std::string::npos)
-      << infos[0];
+      << warnings[0];
 }
 
 TEST_F(XpuptiActivityHandlersTest, RecordsInsideWindowReportNothing) {

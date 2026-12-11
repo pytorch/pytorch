@@ -38,6 +38,17 @@ namespace KINETO_NAMESPACE {
 
 namespace XpuFields = libkineto::XpuMetadataFields;
 
+namespace {
+
+// The records this plugin makes for work on the device. Synchronization and
+// collective records are host-side, and overhead records are PTI's own.
+constexpr bool isDeviceWork(ActivityType type) {
+  return type == ActivityType::CONCURRENT_KERNEL ||
+      type == ActivityType::GPU_MEMCPY || type == ActivityType::GPU_MEMSET;
+}
+
+} // namespace
+
 // =========== Session Private Methods ============= //
 void XpuptiActivityProfilerSession::removeCorrelatedPtiActivities(
     const ITraceActivity* act1) {
@@ -72,9 +83,7 @@ inline bool XpuptiActivityProfilerSession::outOfRange(
     const ITraceActivity* act) {
   bool outOfRange = act->timestamp() < captureWindowStartTime_ ||
       (act->timestamp() + act->duration()) > captureWindowEndTime_;
-  const bool deviceWork = act->type() == ActivityType::CONCURRENT_KERNEL ||
-      act->type() == ActivityType::GPU_MEMCPY ||
-      act->type() == ActivityType::GPU_MEMSET;
+  const bool deviceWork = isDeviceWork(act->type());
   auto& counts = windowCounts_;
   if (act->type() != ActivityType::OVERHEAD) {
     counts.records++;
@@ -204,12 +213,9 @@ auto XpuptiActivityProfilerSession::ac2gFlowRole(
       return tracedTypes_.contains(ActivityType::XPU_RUNTIME)
           ? Ac2gFlowRole::None
           : Ac2gFlowRole::Source;
-    case ActivityType::CONCURRENT_KERNEL:
-    case ActivityType::GPU_MEMCPY:
-    case ActivityType::GPU_MEMSET:
-      return Ac2gFlowRole::Destination;
     default:
-      return Ac2gFlowRole::None;
+      return isDeviceWork(activityType) ? Ac2gFlowRole::Destination
+                                        : Ac2gFlowRole::None;
   }
 }
 

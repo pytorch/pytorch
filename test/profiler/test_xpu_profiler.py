@@ -108,7 +108,7 @@ class XpuProfilerTest(TestCase):
     def test_records_outside_profiling_window_are_reported(self):
         # PTI already records during warmup, and Kineto drops those records as
         # outside the profiling window. It reports that once per trace on
-        # stderr: as info while kernels are left, as an error when none are.
+        # stderr: as a warning while device work is left, as an error when none is.
         script = textwrap.dedent(
             """
             import torch
@@ -132,7 +132,7 @@ class XpuProfilerTest(TestCase):
             print(xpu_events[0])
             """
         )
-        env = {**os.environ, "KINETO_LOG_LEVEL": "1"}
+        env = {**os.environ, "KINETO_LOG_LEVEL": "2"}
         result = subprocess.run(
             [sys.executable, "-c", script], capture_output=True, text=True, env=env
         )
@@ -144,7 +144,7 @@ class XpuProfilerTest(TestCase):
             if "fell outside the profiling window" in line
         ]
         self.assertEqual(len(reports), 1, result.stderr)
-        self.assertTrue(reports[0].startswith("INFO:"), reports[0])
+        self.assertTrue(reports[0].startswith("WARNING:"), reports[0])
 
     @unittest.skipIf(not TEST_XPU, "test requires XPU")
     def test_profiler_overhead(self):

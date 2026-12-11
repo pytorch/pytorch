@@ -93,9 +93,10 @@ void XpuptiActivityProfilerSession::processTrace(ActivityLogger& logger) {
   reportErrors();
 }
 
-// errors_ holds a line per record, so it is summarized once per trace.
-// Records outside the window are expected from warmup, and the other errors
-// are routine, so only a trace left without device work is an error.
+// errors_ holds a line per record, so it is summarized once per trace: an
+// error when every kernel, memory copy and fill fell outside the window, a
+// warning when other records did. The other errors are routine and stay at
+// info.
 void XpuptiActivityProfilerSession::reportErrors() const {
   const auto& counts = windowCounts_;
   if (counts.dropped > 0) {
@@ -116,7 +117,7 @@ void XpuptiActivityProfilerSession::reportErrors() const {
       LOG(ERROR) << summary
                  << " The trace has no XPU kernels, memory copies or fills.";
     } else {
-      LOG(INFO) << summary;
+      LOG(WARNING) << summary;
     }
   }
   const auto traceErrors = std::ranges::subrange(
