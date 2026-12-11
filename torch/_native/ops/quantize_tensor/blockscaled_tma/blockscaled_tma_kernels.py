@@ -21,11 +21,16 @@ else:
 
 from .blockscaled_tma_layout import _get_qdata_storage_dtype
 from .blockscaled_tma_plan import (
+    _NVFP4_BLOCK_SIZE,
     _QUANT_ORIENTATION_DIM_K,
     _QUANT_ORIENTATION_DIM_KM,
     _QUANT_ORIENTATION_DIM_M,
 )
-from .utils import _blockscaled_quantize_group, _store_scale_groups_as_uint
+from .utils import (
+    _blockscaled_quantize_group,
+    _nvfp4_outer_reciprocal,
+    _store_scale_groups_as_uint,
+)
 
 
 _DIM_K_TILE_M_SIZE_128 = 128
@@ -33,8 +38,15 @@ _MIN_CTA_WARPS_4 = 4
 _MIN_CTA_THREADS_128 = _MIN_CTA_WARPS_4 * 32
 
 
+@cute.jit
+def _load_plane_scale(scale: cute.Tensor, batch_idx: cutlass.Int32):
+    if cutlass.const_expr(cute.rank(scale) == 1):
+        return scale[batch_idx]
+    return scale[cute.idx2crd(batch_idx, scale.shape)]
+
+
 class _BlockscaledTma:
-    r"""Compile-time MXFP TMA kernel configuration."""
+    r"""Compile-time block-scaled TMA kernel configuration."""
 
     def __init__(
         self,
@@ -50,11 +62,12 @@ class _BlockscaledTma:
         quant_block_size: tuple[int, int],
         qdata_dtype: type[cutlass.Numeric],
     ) -> None:
-        if quant_block_size != (1, 32):
+        if quant_block_size not in ((1, 32), _NVFP4_BLOCK_SIZE):
             raise AssertionError(
                 f"unsupported quantization block size: {quant_block_size}"
             )
         self.qdata_dtype = qdata_dtype
+        self.is_nvfp4 = quant_block_size == _NVFP4_BLOCK_SIZE
         self.input_element_type = input_element_type
         self.tile_m_size = tile_m_size
         self.tile_k_size = tile_k_size
@@ -77,6 +90,8 @@ class _BlockscaledTma:
         output_m_tma_tensor: cute.Tensor | None,
         mScaleKLogical: cute.Tensor | None,
         mScaleMLogical: cute.Tensor | None,
+        mPlaneScaleK: cute.Tensor | None,
+        mPlaneScaleM: cute.Tensor | None,
         input_smem_layout: cute.ComposedLayout,
         output_k_smem_layout: cute.ComposedLayout | None,
         output_m_smem_layout: cute.ComposedLayout | None,
@@ -121,6 +136,7 @@ class _BlockscaledTma:
         is_square_scaling = cutlass.const_expr(self.is_square_scaling)
         is_scale_swizzled = cutlass.const_expr(self.is_scale_swizzled)
         scale_group_size = cutlass.const_expr(self.quant_block_size[1])
+        is_nvfp4 = cutlass.const_expr(self.is_nvfp4)
         qdata_dtype = self.qdata_dtype
         is_packed_fp4_qdata = cutlass.const_expr(qdata_dtype == cutlass.Float4E2M1FN)
         qdata_k_divisor = 2 if cutlass.const_expr(is_packed_fp4_qdata) else 1
@@ -316,6 +332,14 @@ class _BlockscaledTma:
                 tma_bar_ptr=tma_bar_ptr,
             )
 
+        reciprocal_outer_k = reciprocal_outer_m = None
+        if cutlass.const_expr(is_nvfp4 and do_dim_k):
+            outer_k = _load_plane_scale(mPlaneScaleK, batch_idx)
+            reciprocal_outer_k = _nvfp4_outer_reciprocal(outer_k)
+        if cutlass.const_expr(is_nvfp4 and do_dim_m):
+            outer_m = _load_plane_scale(mPlaneScaleM, batch_idx)
+            reciprocal_outer_m = _nvfp4_outer_reciprocal(outer_m)
+
         # wait for input data to arrive
         cute.arch.mbarrier_wait(tma_bar_ptr, 0)
 
@@ -364,6 +388,8 @@ class _BlockscaledTma:
                         scale_group_size,
                         is_square_scaling,
                         qdata_dtype,
+                        is_nvfp4,
+                        reciprocal_outer_m,
                     )
                     rQMGroups[(None, group)].store(qdata_m)
                     rScaleM[row_block * groups_per_row_block + group] = scale_m.to(
@@ -412,6 +438,10 @@ class _BlockscaledTma:
                         if scale_col_m + group < M // scale_group_size:
                             rScaleMPadded[group] = rScaleM[group]
                 scale_row_m_in_bounds = output_row_m < cute.ceil_div(K, 128) * 128
+                if cutlass.const_expr(is_nvfp4 and do_dim_k):
+                    scale_row_m_in_bounds = scale_row_m_in_bounds & (
+                        scale_col_m // 4 * 64 < M
+                    )
                 if scale_row_m_in_bounds:
                     _store_scale_groups_as_uint(
                         mScaleMLogical,
@@ -426,11 +456,9 @@ class _BlockscaledTma:
             # * read input data from smem and quantize in registers
             # * keep scale to registers
             # * store qdata in smem, overwriting the first half of input data (to save smem)
-            if cutlass.const_expr(scale_group_size != 32):
-                raise AssertionError("dim-k quantization supports only block size 32")
             groups_per_row_k = tile_k_size // scale_group_size
             rows_per_stage_k = _MIN_CTA_THREADS_128 // groups_per_row_k
-            row_owned_k = tile_m_size == _DIM_K_TILE_M_SIZE_128
+            row_owned_k = tile_m_size == _DIM_K_TILE_M_SIZE_128 or is_nvfp4
             if cutlass.const_expr(row_owned_k):
                 threads_per_row_k = _MIN_CTA_THREADS_128 // tile_m_size
                 iters = groups_per_row_k // threads_per_row_k
@@ -469,6 +497,8 @@ class _BlockscaledTma:
                     scale_group_size,
                     is_square_scaling,
                     qdata_dtype,
+                    is_nvfp4,
+                    reciprocal_outer_k,
                 )
                 rQGroupsK[(None, it)].store(qdata_k)
                 rScaleK[it] = scale_k.to(rScaleK.element_type)
@@ -571,13 +601,17 @@ class _BlockscaledTma:
                             if scale_col_k + it < K // scale_group_size:
                                 # pyrefly: ignore[unbound-name]
                                 rScaleKPadded[it] = rScaleK[it]
-                    _store_scale_groups_as_uint(
-                        mScaleKLogical,
-                        rScaleKPadded,
-                        input_row_k,
-                        scale_col_k,
-                        iters,
-                    )
+                    store_scales = True
+                    if cutlass.const_expr(is_nvfp4 and do_dim_m):
+                        store_scales = scale_col_k // 4 * (scale_group_size * 4) < K
+                    if store_scales:
+                        _store_scale_groups_as_uint(
+                            mScaleKLogical,
+                            rScaleKPadded,
+                            input_row_k,
+                            scale_col_k,
+                            iters,
+                        )
 
                 if cutlass.const_expr(needs_boundary_masking and is_scale_swizzled):
                     s_num_col_blk_k = cute.ceil_div(K, scale_group_size * 4)
@@ -644,6 +678,8 @@ class _BlockscaledTma:
         mScaleK: cute.Tensor | None,
         mOutputM: cute.Tensor | None,
         mScaleM: cute.Tensor | None,
+        mPlaneScaleK: cute.Tensor | None,
+        mPlaneScaleM: cute.Tensor | None,
         stream: cuda.CUstream,
         M: cutlass.Int64,
         K: cutlass.Int64,
@@ -658,6 +694,7 @@ class _BlockscaledTma:
         is_square_scaling = cutlass.const_expr(self.is_square_scaling)
         is_scale_swizzled = cutlass.const_expr(self.is_scale_swizzled)
         scale_group_size = cutlass.const_expr(self.quant_block_size[1])
+        is_nvfp4 = cutlass.const_expr(self.is_nvfp4)
         qdata_dtype = self.qdata_dtype
         is_packed_fp4_qdata = cutlass.const_expr(qdata_dtype == cutlass.Float4E2M1FN)
         qdata_k_divisor = 2 if cutlass.const_expr(is_packed_fp4_qdata) else 1
@@ -744,7 +781,24 @@ class _BlockscaledTma:
         )
 
         if cutlass.const_expr(do_dim_k):
-            if cutlass.const_expr(is_packed_fp4_qdata):
+            if cutlass.const_expr(is_nvfp4):
+                output_k_smem_kind = (
+                    tcgen05.SmemLayoutAtomKind.K_SW64
+                    if cutlass.const_expr(tile_k_size == 128 or do_dim_m)
+                    else tcgen05.SmemLayoutAtomKind.K_SW32
+                )
+                output_k_smem_atom = tcgen05.make_smem_layout_atom(
+                    output_k_smem_kind, qdata_storage_element_type
+                )
+                output_k_smem_layout = cute.coalesce(
+                    cute.tile_to_shape(
+                        output_k_smem_atom,
+                        (tile_m_size, tile_k_size // 2),
+                        order=(0, 1),
+                    ),
+                    target_profile=(1, 1),
+                )
+            elif cutlass.const_expr(is_packed_fp4_qdata):
                 output_k_smem_layout = cute.make_composed_layout(
                     cute.make_swizzle(0, 0, 0),
                     0,
@@ -819,7 +873,7 @@ class _BlockscaledTma:
                 mScaleKLogical = cute.make_tensor(mScaleK.iterator, scale_k_layout)
 
             groups_per_row_k = tile_k_size // scale_group_size
-            row_owned_k = tile_m_size == _DIM_K_TILE_M_SIZE_128
+            row_owned_k = tile_m_size == _DIM_K_TILE_M_SIZE_128 or is_nvfp4
             if cutlass.const_expr(row_owned_k):
                 threads_per_row_k = _MIN_CTA_THREADS_128 // tile_m_size
                 groups_per_thread_k = groups_per_row_k // threads_per_row_k
@@ -917,14 +971,32 @@ class _BlockscaledTma:
             output_k_tv_layout = None
 
         if cutlass.const_expr(do_dim_m):
-            output_m_smem_layout = cute.make_composed_layout(
-                cute.make_swizzle(0, 0, 0),
-                0,
-                cute.make_layout(
-                    (tile_k_size, tile_m_size // qdata_k_divisor),
-                    stride=(tile_m_size // qdata_k_divisor, 1),
-                ),
-            )
+            if cutlass.const_expr(is_nvfp4 and tile_m_size != 32):
+                output_m_smem_kind = (
+                    tcgen05.SmemLayoutAtomKind.K_SW64
+                    if cutlass.const_expr(tile_m_size == 128)
+                    else tcgen05.SmemLayoutAtomKind.K_SW32
+                )
+                output_m_smem_atom = tcgen05.make_smem_layout_atom(
+                    output_m_smem_kind, qdata_storage_element_type
+                )
+                output_m_smem_layout = cute.coalesce(
+                    cute.tile_to_shape(
+                        output_m_smem_atom,
+                        (tile_k_size, tile_m_size // 2),
+                        order=(0, 1),
+                    ),
+                    target_profile=(1, 1),
+                )
+            else:
+                output_m_smem_layout = cute.make_composed_layout(
+                    cute.make_swizzle(0, 0, 0),
+                    0,
+                    cute.make_layout(
+                        (tile_k_size, tile_m_size // qdata_k_divisor),
+                        stride=(tile_m_size // qdata_k_divisor, 1),
+                    ),
+                )
             if cutlass.const_expr(is_batched):
                 output_m_tma_smem_layout = cute.append(
                     cute.append(output_m_smem_layout, cute.make_layout(1)),
@@ -972,6 +1044,8 @@ class _BlockscaledTma:
             output_m_tma_tensor,
             mScaleKLogical,
             mScaleMLogical,
+            mPlaneScaleK,
+            mPlaneScaleM,
             input_smem_layout,
             output_k_smem_layout,
             output_m_smem_layout,
@@ -984,7 +1058,15 @@ class _BlockscaledTma:
         grid = (grid_k, grid_m, batch_count)
         block_threads = max(_MIN_CTA_THREADS_128, tile_k_size)
         block = (block_threads, 1, 1)
-        if cutlass.const_expr(
+        if cutlass.const_expr(is_nvfp4):
+            launch_cluster = (
+                (cluster_k, 1, 1)
+                if cutlass.const_expr(
+                    quant_orientation == _QUANT_ORIENTATION_DIM_K or cluster_k != 1
+                )
+                else None
+            )
+        elif cutlass.const_expr(
             quant_orientation == _QUANT_ORIENTATION_DIM_KM and tile_m_size != 32
         ):
             # A degenerate cluster constrains residency for this larger two-output
@@ -1064,14 +1146,16 @@ def _blockscaled_tma_compile_log_key(
     is_scale_swizzled: bool,
     is_batched: bool,
     quant_block_size: tuple[int, int],
-    qdata_dtype: torch.dtype = torch.float8_e4m3fn,
+    qdata_dtype: torch.dtype,
+    plane_scale_rank: int,
 ) -> str:
     return (
         f"dtype={input_dtype} orientation={quant_orientation} "
         f"tile={tile_m_size}x{tile_k_size} cluster_k={cluster_k} "
         f"masking={needs_boundary_masking} rounding=RTNE "
         f"square={is_square_scaling} scale_swizzled={is_scale_swizzled} "
-        f"is_batched={is_batched} quant_block_size={quant_block_size} qdata_dtype={qdata_dtype}"
+        f"is_batched={is_batched} quant_block_size={quant_block_size} qdata_dtype={qdata_dtype} "
+        f"plane_scale_rank={plane_scale_rank}"
     )
 
 
@@ -1090,7 +1174,8 @@ def _compile_blockscaled_tma(
     is_scale_swizzled: bool,
     is_batched: bool,
     quant_block_size: tuple[int, int],
-    qdata_dtype: torch.dtype = torch.float8_e4m3fn,
+    qdata_dtype: torch.dtype,
+    plane_scale_rank: int,
 ) -> Callable[..., None]:
     input_element_type = torch2cute[input_dtype]
     qdata_types = {
@@ -1138,6 +1223,17 @@ def _compile_blockscaled_tma(
         else None
     )
     mScaleM = _make_dynamic_scale_fake() if do_dim_m else None
+
+    def plane_scale_fake():
+        return cute.runtime.make_fake_tensor(
+            cutlass.Float32,
+            tuple(cute.sym_int32() for _ in range(plane_scale_rank)),
+            stride=tuple(cute.sym_int64() for _ in range(plane_scale_rank)),
+            assumed_align=4,
+        )
+
+    mPlaneScaleK = plane_scale_fake() if operation.is_nvfp4 and do_dim_k else None
+    mPlaneScaleM = plane_scale_fake() if operation.is_nvfp4 and do_dim_m else None
     return cute.compile(
         operation,
         mInput,
@@ -1145,6 +1241,8 @@ def _compile_blockscaled_tma(
         mScaleK,
         mOutputM,
         mScaleM,
+        mPlaneScaleK,
+        mPlaneScaleM,
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
         cutlass.Int64(0),
         cutlass.Int64(0),
