@@ -561,6 +561,8 @@ class TuningProcessPool(TuningPoolBase):
             if (
                 "cudaErrorLaunchFailure" in error_msg
                 or "cudaErrorIllegalAddress" in error_msg
+                or "cudaErrorMisalignedAddress" in error_msg
+                or "misaligned address" in error_msg
             ):
                 process.restart()
             # Set to INF so this choice will be ignored
