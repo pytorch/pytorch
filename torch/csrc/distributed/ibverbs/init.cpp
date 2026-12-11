@@ -1,4 +1,4 @@
-#include <torch/csrc/distributed/ibverbs/ibverbs.h>
+#include <torch/csrc/distributed/ibverbs/python_ibverbs.h>
 
 #include <torch/csrc/Exceptions.h>
 #include <torch/csrc/distributed/ibverbs/IbVerbs.h>
@@ -146,8 +146,11 @@ PyObject* ibverbs_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
   // OSError comes first, so that its constructor sets errno.
   py::tuple bases = py::make_tuple(
       py::handle(PyExc_OSError), py::handle(THPException_DistNetworkError));
-  PyObject* exc = PyErr_NewException(
-      "torch._C._distributed_ibverbs.IbVerbsError", bases.ptr(), nullptr);
+  PyObject* exc = PyErr_NewExceptionWithDoc(
+      "torch.distributed._ibverbs.IbVerbsError",
+      "Raised when an ibverbs call fails; inherits OSError and carries errno.",
+      bases.ptr(),
+      nullptr);
   TORCH_CHECK_PYTHON(exc);
   ibverbsErrorType = exc;
   m.attr("IbVerbsError") = ibverbsErrorType;
