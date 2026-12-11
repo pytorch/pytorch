@@ -350,14 +350,11 @@ class _BlockscaledTma:
             )
 
         reciprocal_outer_k = reciprocal_outer_m = None
-        outer_scale_is_zero_k = outer_scale_is_zero_m = False
         if cutlass.const_expr(is_nvfp4 and do_dim_k):
             outer_k = _load_plane_scale(mPlaneScaleK, batch_idx)
-            outer_scale_is_zero_k = outer_k == 0
             reciprocal_outer_k = _nvfp4_outer_reciprocal(outer_k)
         if cutlass.const_expr(is_nvfp4 and do_dim_m):
             outer_m = _load_plane_scale(mPlaneScaleM, batch_idx)
-            outer_scale_is_zero_m = outer_m == 0
             reciprocal_outer_m = _nvfp4_outer_reciprocal(outer_m)
 
         # wait for input data to arrive
@@ -410,7 +407,6 @@ class _BlockscaledTma:
                         qdata_dtype,
                         is_nvfp4,
                         reciprocal_outer_m,
-                        outer_scale_is_zero_m,
                     )
                     rQMGroups[(None, group)].store(qdata_m)
                     rScaleM[row_block * groups_per_row_block + group] = scale_m.to(
@@ -528,7 +524,6 @@ class _BlockscaledTma:
                     qdata_dtype,
                     is_nvfp4,
                     reciprocal_outer_k,
-                    outer_scale_is_zero_k,
                 )
                 rQGroupsK[(None, it)].store(qdata_k)
                 rScaleK[it] = scale_k.to(rScaleK.element_type)
