@@ -181,7 +181,10 @@ class PerformanceMetricsConfig(_ProfilerExtensionConfig):
             decoding; the capacity is the look-back window divided by the
             sampling interval. Defaults to 10 seconds.
 
-    CUDA PM sampling uses the current CUDA device.
+    Metrics are sampled on the current device of the backend that the config's
+    activity group profiles; a CPU group takes the current accelerator, and
+    without one the config is ignored with a warning. Nothing is sampled when
+    only CPU activity is profiled.
     """
 
     metric_names: list[str]
@@ -228,6 +231,25 @@ class ProfilerActivityConfig:
             ),
             None,
         )
+
+
+def _current_device_index(activity: ProfilerActivity) -> int | None:
+    """Return the current device of the backend that ``activity`` profiles.
+
+    A CPU group has no device of its own and takes the available accelerator's.
+    """
+    if activity == ProfilerActivity.CPU:
+        if torch.accelerator.current_accelerator(check_available=True) is None:
+            return None
+        return torch.accelerator.current_device_index()
+    device_types = {
+        ProfilerActivity.CUDA: "cuda",
+        ProfilerActivity.XPU: "xpu",
+        ProfilerActivity.MTIA: "mtia",
+        ProfilerActivity.HPU: "hpu",
+        ProfilerActivity.PrivateUse1: _get_privateuse1_backend_name(),
+    }
+    return torch.get_device_module(device_types[activity]).current_device()
 
 
 def _get_profiler_extensions(
@@ -500,10 +522,13 @@ class _KinetoProfile:
             use_device = None if self._use_cuspy else self.use_device
             activity_filters = {}
             profiler_configs = []
+            metrics_activity = None
             for activity, config in self.activity_configs.items():
                 if config.activity_types is not None:
                     activity_filters[activity] = set(config.activity_types)
                 profiler_configs.extend(config.profiler_configs)
+                if config._get_profiler_config(PerformanceMetricsConfig) is not None:
+                    metrics_activity = activity
             if self._use_cuspy:
                 profiler_configs = [
                     config
@@ -511,10 +536,23 @@ class _KinetoProfile:
                     if not isinstance(config, PerformanceMetricsConfig)
                 ]
             profiler_extensions = _get_profiler_extensions(profiler_configs)
-            if "PERFORMANCE_METRICS" in profiler_extensions:
-                profiler_extensions["PERFORMANCE_METRICS_DEVICE_ID"] = str(
-                    torch.cuda.current_device()
-                )
+            if (
+                metrics_activity is not None
+                and "PERFORMANCE_METRICS" in profiler_extensions
+            ):
+                # With several groups, the device is that of the last one with
+                # a PerformanceMetricsConfig.
+                device_index = _current_device_index(metrics_activity)
+                if device_index is None:
+                    warn(
+                        "PerformanceMetricsConfig is ignored: its activity group "
+                        "has no device of its own and no accelerator is available",
+                        stacklevel=2,
+                    )
+                else:
+                    profiler_extensions["PERFORMANCE_METRICS_DEVICE_ID"] = str(
+                        device_index
+                    )
             self.profiler = prof.profile(
                 use_cpu=(ProfilerActivity.CPU in self.activities),
                 use_device=use_device,

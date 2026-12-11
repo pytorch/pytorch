@@ -2390,8 +2390,10 @@ torch.ones(10) * 2
             ),
             {"PERFORMANCE_METRICS": ""},
         )
+        cuda = MagicMock()
+        cuda.current_device.return_value = 3
         with (
-            patch("torch.cuda.current_device", return_value=3),
+            patch("torch.get_device_module", return_value=cuda),
             patch("torch.profiler.profiler.prof.profile") as kineto_profile,
         ):
             p.prepare_trace()
@@ -2400,6 +2402,84 @@ torch.ones(10) * 2
                 "PERFORMANCE_METRICS_DEVICE_ID"
             ],
             "3",
+        )
+
+    def _profile_with_metrics(self, activity):
+        return profile(
+            activities=[
+                {
+                    activity: ProfilerActivityConfig(
+                        profiler_configs=[
+                            PerformanceMetricsConfig(metric_names=["metric_a"])
+                        ]
+                    )
+                }
+            ]
+        )
+
+    @parametrize(
+        "activity,device_type",
+        [
+            (ProfilerActivity.CUDA, "cuda"),
+            (ProfilerActivity.XPU, "xpu"),
+            (ProfilerActivity.MTIA, "mtia"),
+        ],
+        name_fn=lambda activity, device_type: device_type,
+    )
+    def test_performance_metrics_device_from_group(self, activity, device_type):
+        """The metrics device is the current device of the group's backend,
+        whatever accelerator torch.accelerator reports."""
+        p = self._profile_with_metrics(activity)
+        device_module = MagicMock()
+        device_module.current_device.return_value = 2
+        with (
+            patch(
+                "torch.get_device_module", return_value=device_module
+            ) as get_device_module,
+            patch(
+                "torch.accelerator.current_device_index",
+                side_effect=AssertionError("not the group's device"),
+            ),
+            patch("torch.profiler.profiler.prof.profile") as kineto_profile,
+        ):
+            p.prepare_trace()
+        get_device_module.assert_called_once_with(device_type)
+        self.assertEqual(
+            kineto_profile.call_args.kwargs["_profiler_extensions"],
+            {"PERFORMANCE_METRICS": "metric_a", "PERFORMANCE_METRICS_DEVICE_ID": "2"},
+        )
+
+    @parametrize(
+        "has_accelerator,expected",
+        [(True, {"PERFORMANCE_METRICS_DEVICE_ID": "3"}), (False, {})],
+        name_fn=lambda has_accelerator, expected: (
+            "accelerator" if has_accelerator else "no_accelerator"
+        ),
+    )
+    def test_performance_metrics_device_for_cpu_group(self, has_accelerator, expected):
+        """A CPU group takes the available accelerator's device; without one no
+        device id is passed, so nothing is sampled, and a warning says so."""
+        p = self._profile_with_metrics(ProfilerActivity.CPU)
+        with (
+            patch(
+                "torch.accelerator.current_accelerator",
+                return_value=torch.device("xpu") if has_accelerator else None,
+            ) as current_accelerator,
+            patch("torch.accelerator.current_device_index", return_value=3),
+            patch("torch.profiler.profiler.prof.profile") as kineto_profile,
+            warnings.catch_warnings(record=True) as caught,
+        ):
+            warnings.simplefilter("always")
+            p.prepare_trace()
+        ignored = [
+            w for w in caught if "PerformanceMetricsConfig is ignored" in str(w.message)
+        ]
+        self.assertEqual(len(ignored), 0 if has_accelerator else 1)
+        # A build with an accelerator but no device of it counts as none.
+        current_accelerator.assert_called_once_with(check_available=True)
+        self.assertEqual(
+            kineto_profile.call_args.kwargs["_profiler_extensions"],
+            {"PERFORMANCE_METRICS": "metric_a", **expected},
         )
 
     def test_cuspy_config_routes_performance_metrics(self):
