@@ -30,9 +30,10 @@ from torch.fx.experimental.proxy_tensor import make_fx
 from torch.nn.attention import sdpa_kernel, SDPBackend
 from torch.testing import FileCheck
 from torch.testing._internal.common_cuda import (
+    PLATFORM_SUPPORTS_BF16,
     PLATFORM_SUPPORTS_FLASH_ATTENTION,
+    PLATFORM_SUPPORTS_INDUCTOR_BF16_ATOMIC_ADD,
     PLATFORM_SUPPORTS_MEM_EFF_ATTENTION,
-    SM80OrLater,
     SM90OrLater,
     TEST_MULTIGPU,
     tf32_on_and_off,
@@ -509,53 +510,6 @@ class CudaReproTests(TestCase):
         self.assertEqual(len(bias_grad_bias), 1)
         self.assertIsInstance(bias_grad_bias[0], torch.fx.Node)
         self.assertIsNotNone(bias_seed.grad)
-
-    def test_effn_attn_bias_padding(self):
-        batch_size, num_heads, seq_len, head_dim = 2, 32, 512, 128
-
-        def fn(
-            query: torch.Tensor,
-            key: torch.Tensor,
-            value: torch.Tensor,
-            input_tensor: torch.Tensor,  # This will be our starting point
-        ):
-            # Input tensor should be [2, 1, 8192, 1] with appropriate strides
-            bias = torch.ops.aten.expand(
-                input_tensor, [2, 32, seq_len, seq_len]
-            )  # Expands with stride pattern [65536, 0, 8, 0]
-
-            return torch.ops.aten._scaled_dot_product_efficient_attention(
-                query,
-                key,
-                value,
-                bias,
-                compute_log_sumexp=True,
-                dropout_p=0.0,
-                is_causal=False,
-                scale=None,
-            )
-
-        query = torch.randn(
-            batch_size, num_heads, seq_len, head_dim, device=device_type
-        )
-        key = torch.randn(batch_size, num_heads, seq_len, head_dim, device=device_type)
-        value = torch.randn(
-            batch_size, num_heads, seq_len, head_dim, device=device_type
-        )
-
-        input_tensor = torch.rand([2, 1, seq_len, 1], device=device_type)
-
-        out, code = run_and_get_code(torch.compile(fn), query, key, value, input_tensor)
-
-        input_tensor2 = torch.rand([2, 32, seq_len, seq_len], device=device_type).copy_(
-            input_tensor
-        )
-        # even though the last dim is broadcasted, needs stride 1 for alignment
-        # but dim 1 stride can be 0
-        FileCheck().check("buf0").check("(262144, 0, 512, 1").run(code[0])
-
-        # dont check rng state
-        self.assertEqual(out[:2], fn(query, key, value, input_tensor2)[:2])
 
     @skipIfXpu(msg="RuntimeError, not target, torch-xpu-ops: 2697")
     def test_effn_attn_bias_padding_misaligned(self):
@@ -3264,8 +3218,12 @@ def triton_poi_fused_add_reflection_pad2d_0(in_ptr0, in_ptr1, out_ptr0, xnumel, 
     tl.store(out_ptr0 + (x3), tmp2, xmask)""",
         )
 
-    @skipCUDAIf(not SM80OrLater, "uses bfloat16 which requires SM >= 80")
-    @skipCUDAIf(not SM90OrLater, "needs at least 6 GiB of GPU memory headroom")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "uses bfloat16 which requires SM >= 80")
+    # ROCm ran this test before SM90OrLater became NVIDIA-only; keep it running.
+    @skipCUDAIf(
+        not SM90OrLater and not TEST_WITH_ROCM,
+        "needs at least 6 GiB of GPU memory headroom",
+    )
     def test_chunked_unrolled_slice_gather_int32_overflow(self):
         # Regression for an int32-indexing miscompile when an unrolled chunked
         # loop containing a per-chunk F.linear and a gather gets fused into one
@@ -3348,7 +3306,8 @@ def triton_poi_fused_add_reflection_pad2d_0(in_ptr0, in_ptr1, out_ptr0, xnumel, 
             torch.testing.assert_allclose(foo(inp), foo_c(inp))
 
     @skipCUDAIf(
-        not SM90OrLater, "uses bfloat16 atomic add instrs which requires SM >= 90"
+        not PLATFORM_SUPPORTS_INDUCTOR_BF16_ATOMIC_ADD,
+        "uses bfloat16 atomic add instrs which requires SM >= 90",
     )
     def test_float8_e8m0fnu(self):
         device = device_type

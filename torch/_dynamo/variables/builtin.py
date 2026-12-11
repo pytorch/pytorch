@@ -42,9 +42,7 @@ from torch.utils._python_dispatch import is_traceable_wrapper_subclass
 
 from .. import graph_break_hints, polyfills, variables
 from ..exc import (
-    handle_observed_exception,
     ObservedAttributeError,
-    ObservedTypeError,
     ObservedUserStopIteration,
     raise_observed_exception,
     raise_type_error,
@@ -54,7 +52,7 @@ from ..exc import (
     UserError,
     UserErrorType,
 )
-from ..guards import GuardBuilder, install_guard
+from ..guards import GuardBuilder, install_guard, strip_local_scope
 from ..source import (
     AttrSource,
     GetItemSource,
@@ -98,14 +96,9 @@ from .base import (
     VariableTracker,
 )
 from .constant import ConstantVariable
-from .dicts import (
-    ConstDictVariable,
-    DictItemsVariable,
-    DictKeysVariable,
-    pydict_checkexact,
-)
+from .dicts import ConstDictVariable, DictItemsVariable, DictKeysVariable
 from .lists import BaseListVariable, ListVariable, TupleIteratorVariable, TupleVariable
-from .misc import CellVariable, NullVariable, StringFormatVariable
+from .misc import CellVariable, NullVariable
 from .object_protocol import (
     _is_skipped_constant_property,
     _NO_DEFAULT,
@@ -128,7 +121,9 @@ from .object_protocol import (
     mro_lookup,
     object_generic_setattr,
     Py_TPFLAGS_HEAPTYPE,
+    pyanyset_checkexact,
     pycallable_check,
+    pydict_checkexact,
     pyiter_check,
     pylong_as_ssize_t,
     pylong_from_base,
@@ -146,17 +141,17 @@ from .object_protocol import (
     pynumber_negative,
     pynumber_positive,
     pynumber_tobase,
+    pyobject_format,
+    pyobject_length_hint,
     pysequence_check,
     pysequence_contains,
     python_constant_richcompare_impl,
     ternary_iop,
     ternary_op,
-    type_implements_mp_length,
-    type_implements_sq_length,
     type_init,
     vt_identity_compare,
 )
-from .sets import FrozensetVariable, pyanyset_checkexact, SetVariable
+from .sets import FrozensetVariable, SetVariable
 from .tensor import (
     FakeItemVariable,
     supported_comparison_ops,
@@ -481,9 +476,19 @@ class TypeVariable(VariableTracker):
             raise_observed_exception(TypeError, tx, args=list(exc.args))
         return VariableTracker.build(tx, result)
 
+    # type_methods[] type___prepare__: a classmethod that ignores its arguments
+    def _type_prepare(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        return ConstDictVariable({}, mutation_type=ValueMutationNew())
+
     tp_methods = {
         "__instancecheck__": Method(_type_instancecheck),
         "__subclasscheck__": Method(_type_subclasscheck),
+        "__prepare__": Method(_type_prepare),
     }
 
     def tp_new_impl(
@@ -881,7 +886,6 @@ class BuiltinVariable(TypeVariable):
             repr,
             round,
             str,
-            str.format,
             sum,
             type,
             operator.abs,
@@ -1495,6 +1499,13 @@ class BuiltinVariable(TypeVariable):
                 args: list[VariableTracker],
                 kwargs: dict[str, VariableTracker],
             ) -> VariableTracker:
+                from ..trace_rules import is_builtin_callable
+
+                # Preserve keyword-aware initializers and exception-group __new__ validation.
+                if is_builtin_callable(fn) and not issubclass(
+                    fn, (ImportError, AttributeError, NameError, BaseExceptionGroup)
+                ):
+                    no_keywords(tx, fn.__name__, kwargs)
                 return variables.ExceptionVariable.create(fn, args, kwargs)
 
             return create_exception_class_object
@@ -2029,6 +2040,21 @@ class BuiltinVariable(TypeVariable):
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
         if self.fn is type and len(args) == 3:
+            if (
+                torch._dynamo.config.enable_trace_load_build_class
+                and not kwargs
+                and check_constant_args(args, kwargs)
+            ):
+                name, bases, ns = [a.as_python_constant() for a in args]
+                # CPython takes __module__ from the caller's globals, which here
+                # would be this file instead of the traced frame.
+                if "__name__" in tx.f_globals:
+                    ns.setdefault("__module__", tx.f_globals["__name__"])
+                try:
+                    cls = type(name, bases, ns)
+                except Exception as exc:
+                    raise_observed_exception(type(exc), tx, args=list(exc.args))
+                return VariableTracker.build(tx, cls)
             unimplemented(
                 gb_type="Dynamic class creation with type",
                 context="type(name, bases, namespace)",
@@ -2514,20 +2540,17 @@ class BuiltinVariable(TypeVariable):
         *args: VariableTracker,
         **kwargs: VariableTracker,
     ) -> VariableTracker:
-        # ref: PyObject_LengthHint (Objects/abstract.c): try __len__, then
-        # __length_hint__, falling back to the supplied default for a missing
-        # slot, a TypeError raised by the slot, or a NotImplemented result.
         # `default` is positional-only, so a keyword call is rejected before
         # any argument count is looked at.
         no_keywords(tx, "_operator.length_hint", kwargs)
         check_positional(tx, "length_hint", len(args), 1, 2)
-        obj = args[0]
+        default = 0
         if len(args) == 2:
             # The C entry point takes the default as Py_ssize_t: __index__ is
             # applied and the result must fit an ssize_t before the body runs,
             # even when the default is never used.
-            default = specialize_symnode(pynumber_index(tx, args[1]))
-            if not default.is_python_constant():
+            index = specialize_symnode(pynumber_index(tx, args[1]))
+            if not index.is_python_constant():
                 unimplemented(
                     gb_type="length_hint with a non-constant default",
                     context=f"length_hint default {args[1]}",
@@ -2535,71 +2558,8 @@ class BuiltinVariable(TypeVariable):
                     "to an integer index.",
                     hints=[*graph_break_hints.SUPPORTABLE],
                 )
-            default = ConstantVariable.create(pylong_as_ssize_t(tx, default))
-        else:
-            default = ConstantVariable.create(0)
-
-        obj_type = maybe_get_python_type(obj)
-
-        if type_implements_sq_length(obj_type) or type_implements_mp_length(obj_type):
-            try:
-                return generic_size(tx, obj)
-            except ObservedTypeError:
-                # CPython clears the TypeError and falls back to __length_hint__.
-                # ObservedTypeError is only produced for TypeError itself, not for
-                # subclasses; those are rare enough to revisit if they show up.
-                handle_observed_exception(tx)
-
-        if getattr(obj_type, "__length_hint__", None) is None:
-            return default
-        try:
-            hint = obj.call_method(tx, "__length_hint__", [], {})
-        except ObservedTypeError:
-            # Ditto: a TypeError from __length_hint__ selects the default.
-            handle_observed_exception(tx)
-            return default
-
-        # Like the default, a symbolic hint is specialized so that its type and
-        # range can be checked here instead of at runtime.
-        hint = specialize_symnode(hint)
-        if hint.is_python_constant():
-            val = hint.as_python_constant()
-            if val is NotImplemented:
-                return default
-            if not isinstance(val, int):
-                if sys.version_info >= (3, 15):
-                    err_msg = f"{obj.python_qualified_name()}.__length_hint__() must return an int, not {type(val).__name__}"
-                else:
-                    err_msg = (
-                        f"__length_hint__ must be an integer, not {type(val).__name__}"
-                    )
-                raise_type_error(tx, err_msg)
-            val = pylong_as_ssize_t(tx, hint)
-            if val < 0:
-                if sys.version_info >= (3, 15):
-                    err_msg = f"{obj.python_qualified_name()}.__length_hint__() must return a non-negative int"
-                else:
-                    err_msg = "__length_hint__() should return >= 0"
-                raise_value_error(tx, err_msg)
-            # The C entry point ends in PyLong_FromSsize_t, so an int subclass
-            # such as bool is normalized to int before the caller sees it.
-            return ConstantVariable.create(int(val))
-
-        # Any other non-constant hint (e.g. a compile-time-only id()) cannot be
-        # type- or range-checked at trace time; refuse it rather than return a
-        # value CPython might reject for being negative or out of ssize_t range.
-        hint_type = maybe_get_python_type(hint)
-        if not issubclass(hint_type, int):
-            raise_type_error(
-                tx, f"__length_hint__ must be an integer, not {hint_type.__name__}"
-            )
-        unimplemented(
-            gb_type="length_hint with a non-constant result",
-            context=f"length_hint {obj} returned {hint}",
-            explanation="Dynamo cannot verify the type and range of a "
-            "non-constant __length_hint__ result.",
-            hints=[*graph_break_hints.SUPPORTABLE],
-        )
+            default = pylong_as_ssize_t(tx, index)
+        return pyobject_length_hint(tx, args[0], default)
 
     def call_getitem(
         self,
@@ -3003,13 +2963,16 @@ class BuiltinVariable(TypeVariable):
     def call_format(
         self,
         tx: "InstructionTranslatorBase",
-        _format_string: VariableTracker,
         *args: VariableTracker,
         **kwargs: VariableTracker,
     ) -> VariableTracker:
-        format_string = _format_string.as_python_constant()
-        format_string = str(format_string)
-        return StringFormatVariable.create(tx, format_string, list(args), kwargs)
+        no_keywords(tx, "format", kwargs)
+        check_positional(tx, "format", len(args), 1, 2)
+        spec = args[1] if len(args) == 2 else VariableTracker.build(tx, "")
+        if not issubclass(spec.python_type(), str):
+            msg = f"format() argument 2 must be str, not {spec.python_type_name()}"
+            raise_type_error(tx, msg)
+        return pyobject_format(tx, args[0], spec)
 
     def call_id(
         self, tx: "InstructionTranslatorBase", *args: VariableTracker
@@ -3521,6 +3484,11 @@ class GetAttrBuiltinVariable(BuiltinVariable):
             if not fold_constant:
                 return self._call_getattr(tx, args, kwargs)
         except Unsupported:
+            # Do not retry a dict read on a fresh constant partial.
+            if isinstance(args[0], variables.FunctoolsPartialVariable) and args[
+                1
+            ].is_constant_match("__dict__"):
+                raise
             # Replicate the constant-fold fallback from BuiltinVariable._make_handler:
             # if all args are python constants, evaluate getattr() directly rather
             # than propagating a graph break from tp_getattro_impl.
@@ -3677,9 +3645,14 @@ class ListBuiltinVariable(TypeVariable):
                     install_guard(
                         obj.source.make_guard(GuardBuilder.MAPPING_KEYS_CHECK)
                     )
-                elif not isinstance(obj, variables.UnspecializedNNModuleVariable) and (
-                    obj.tp_as_sequence.sq_length is not None
-                    or obj.tp_as_mapping.mp_length is not None
+                elif (
+                    not isinstance(obj, variables.UnspecializedNNModuleVariable)
+                    # len() raises on 0-d tensors.
+                    and not (isinstance(obj, TensorVariable) and obj.ndim == 0)
+                    and (
+                        obj.tp_as_sequence.sq_length is not None
+                        or obj.tp_as_mapping.mp_length is not None
+                    )
                 ):
                     # Iterables need not be Sized. Unsized user-defined objects
                     # are guarded through the state read while tracing iteration.
@@ -3805,7 +3778,10 @@ class ByteArrayBuiltinVariable(TypeVariable):
             raise_observed_exception(type(exc), tx, args=list(exc.args))
         return VariableTracker.build(tx, table)
 
-    tp_methods = {"maketrans": Method(maketrans)}
+    tp_methods = {
+        "maketrans": Method(maketrans),
+        "fromhex": _constant_fold_classmethod("fromhex"),
+    }
 
     def call_function(
         self,
@@ -4108,7 +4084,17 @@ class FrozenSetBuiltinVariable(TypeVariable):
         # instead of re-hashing, mirroring CPython's set_update_internal fast
         # path (do-not-rehash-dict-keys).
         if isinstance(args[0], variables.ConstDictVariable):
-            args[0].install_dict_order_guard(tx)
+            name = strip_local_scope(args[0].source.name) if args[0].source else "dict"
+            args[0].install_dict_order_guard(
+                tx,
+                recompile_hint=(
+                    f"`frozenset({name})` reused `{name}`'s cached key hashes while tracing, "
+                    "matching CPython's dict-to-set fast path. The traced snapshot cannot "
+                    "discover a newly added key, and it guards insertion order because the "
+                    "resulting frozenset's concrete iteration order can depend on it. Keep the "
+                    "key set and order stable to avoid this recompile."
+                ),
+            )
         if isinstance(
             args[0],
             (
