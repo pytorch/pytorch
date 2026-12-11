@@ -8434,12 +8434,17 @@ except torch.AcceleratorError as e:
     )
     def test_conditional_cudagraph_normal_exit_invalidation_no_crash(self):
         # Cover the normal-exit path where the body catches an invalidation and
-        # returns normally, then end_capture_to_conditional_node() fails.
+        # returns without further CUDA work, then end_capture_to_conditional_node() fails.
         # Run in a subprocess because parent EndCapture is skipped on this path.
         script = """
+import logging
 import torch
 from torch._higher_order_ops.cudagraph_conditional_nodes import (
     CUDAGraphCaptureControlFlowOpDispatchMode,
+)
+
+logging.getLogger("torch._higher_order_ops.cudagraph_conditional_nodes").setLevel(
+    logging.DEBUG
 )
 
 def caught_invalid(x):
@@ -8447,7 +8452,7 @@ def caught_invalid(x):
         torch.cuda.synchronize()
     except torch.AcceleratorError:
         pass
-    return x.sin()
+    return x
 
 x = torch.randn(64, device="cuda:0")
 pred = torch.ones((), dtype=torch.bool, device="cuda:0")
@@ -8471,6 +8476,10 @@ except torch.AcceleratorError as e:
             check=False,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn(
+            "end_capture_to_conditional_node() failed while unwinding",
+            proc.stderr,
+        )
 
     @unittest.skipIf(
         not TEST_CUDA_GRAPH_CONDITIONAL_NODES,

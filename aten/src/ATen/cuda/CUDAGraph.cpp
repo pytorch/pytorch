@@ -540,6 +540,15 @@ void CUDAGraph::reset() {
     has_graph_exec_ = false;
   }
 #if !defined(USE_ROCM) && (defined(CUDA_VERSION) && CUDA_VERSION >= 12040)
+  while (!conditional_node_streams_.empty()) {
+    conditional_node_streams_.pop();
+  }
+  while (!conditional_graph_capture_ids_.empty()) {
+    conditional_graph_capture_ids_.pop();
+  }
+  while (!conditional_node_handles_.empty()) {
+    conditional_node_handles_.pop();
+  }
   while (!conditional_node_raw_streams_.empty()) {
     conditional_node_raw_streams_.pop();
   }

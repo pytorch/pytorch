@@ -1611,8 +1611,9 @@ class graph:
     (``stream`` if given, otherwise the internal side stream) if the block
     switched streams. Any secondary ``Exception`` from ``capture_end()`` (or
     from the ``capture_end_pre()`` retry) is logged on the ``torch.cuda.graphs``
-    logger (best-effort; at ``WARNING`` if the capture stream is still capturing
-    or its state cannot be queried, otherwise ``DEBUG``) and the block's
+    logger (at ``WARNING`` if the capture stream is still capturing or its state
+    cannot be queried -- in which case the capture remains active and the graph
+    and capture stream are unusable -- otherwise ``DEBUG``) and the block's
     exception propagates.
 
     Arguments:
@@ -1914,40 +1915,46 @@ class graph:
                 # masking it with a secondary capture_end() Exception.
                 if isinstance(exc, Exception) and args and args[0] is not None:
                     cleanup_exc: Exception | None = exc
-                    cleanup_msg = "CUDA graph capture_end() failed while unwinding an earlier exception"
                     try:
-                        switched_stream = (
-                            torch.cuda.current_stream() != self.capture_stream
-                        )
-                    except Exception:
-                        switched_stream = False
-                    if switched_stream:
-                        # Retry only capture_end_pre() (not hooks/instantiate) on
-                        # self.capture_stream to abort capture without completing it.
+                        cleanup_msg = "CUDA graph capture_end() failed while unwinding an earlier exception"
+                        if torch.cuda.current_stream() != self.capture_stream:
+                            # Retry only capture_end_pre() (not hooks/instantiate) on
+                            # self.capture_stream to abort capture without completing it.
+                            try:
+                                with torch.cuda.stream(self.capture_stream):
+                                    self.cuda_graph.capture_end_pre()
+                                cleanup_exc = None
+                                cleanup_msg = (
+                                    "CUDA graph capture_end() failed on switched stream; "
+                                    "aborted capture on capture stream"
+                                )
+                            except Exception as retry_exc:
+                                cleanup_exc = retry_exc
+                        still_capturing = True
                         try:
                             with torch.cuda.stream(self.capture_stream):
-                                self.cuda_graph.capture_end_pre()
-                            cleanup_exc = None
-                            cleanup_msg = (
-                                "CUDA graph capture_end() failed on switched stream; "
-                                "aborted capture on capture stream"
+                                still_capturing = (
+                                    torch.cuda.is_current_stream_capturing()
+                                )
+                        except Exception:
+                            pass
+                        if still_capturing:
+                            log.warning(
+                                "%s; capture remains active and the graph and capture stream are unusable",
+                                cleanup_msg,
+                                exc_info=cleanup_exc
+                                if cleanup_exc is not None
+                                else exc,
                             )
-                        except Exception as retry_exc:
-                            cleanup_exc = retry_exc
-                    still_capturing = True
-                    try:
-                        with torch.cuda.stream(self.capture_stream):
-                            still_capturing = torch.cuda.is_current_stream_capturing()
-                    except Exception:
-                        pass
-                    try:
-                        log_fn = log.warning if still_capturing else log.debug
-                        log_fn(
-                            cleanup_msg,
-                            exc_info=cleanup_exc if cleanup_exc is not None else exc,
-                        )
-                    except Exception:
-                        pass
+                        else:
+                            log.debug(
+                                cleanup_msg,
+                                exc_info=cleanup_exc
+                                if cleanup_exc is not None
+                                else exc,
+                            )
+                    finally:
+                        cleanup_exc = None
                 else:
                     raise
         finally:
