@@ -128,9 +128,9 @@ void c10_cuda_check_implementation(
       ? error_log->get_error_log_suffix()
       : std::string{};
 #endif
-  const auto cuda_kernel_failure = include_device_assertions
-      ? c10::cuda::CUDAKernelLaunchRegistry::get_singleton_ref().has_failed()
-      : false;
+  const auto cuda_kernel_failure = include_device_assertions &&
+      c10::cuda::detail::dsa_buffer_allocated.load(std::memory_order_relaxed) &&
+      c10::cuda::CUDAKernelLaunchRegistry::get_singleton_ref().has_failed();
 
   if (cuda_error == cudaSuccess && !cuda_kernel_failure) [[likely]] {
     return;
@@ -148,7 +148,17 @@ void c10_cuda_check_implementation(
   check_message.append(error_log_suffix);
   check_message.push_back('\n');
   if (include_device_assertions) {
-    check_message.append(c10_retrieve_device_side_assertion_info());
+    // This may be the registry's first use, and its constructor's own CUDA
+    // checks must not hide the original error.
+    try {
+      check_message.append(c10_retrieve_device_side_assertion_info());
+    } catch (const c10::Error& e) {
+      check_message.append("Failed to retrieve device-side assertion info:\n");
+      check_message.append(e.msg());
+    } catch (const std::exception& e) {
+      check_message.append("Failed to retrieve device-side assertion info:\n");
+      check_message.append(e.what());
+    }
   } else {
     check_message.append(
         "Device-side assertions were explicitly omitted for this error check; the error probably arose while initializing the DSA handlers.");
