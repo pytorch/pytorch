@@ -3504,4 +3504,3 @@ class CUDAGraphTreeManager:
         # explicitly ignoring previous recorded outputs from past path
         # path_live_weakrefs() guarantees that t() will not be None
         return [t() for t in self.current_node.path_live_weakrefs()]  # type: ignore[misc]
-                                                                                                                                                                                                                                              
