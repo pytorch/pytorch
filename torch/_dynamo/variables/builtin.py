@@ -23,6 +23,7 @@ import abc
 import ast
 import builtins
 import contextlib
+import dataclasses
 import functools
 import gc
 import inspect
@@ -1771,6 +1772,46 @@ class BuiltinVariable(TypeVariable):
             raise_observed_exception(SyntaxError, tx, args=[exc.msg])
 
         return self._constant_eval_result(tx, tree, "<torch._dynamo.eval>")
+
+    def call_exec(
+        self,
+        tx: "InstructionTranslatorBase",
+        source: VariableTracker,
+        *args: VariableTracker,
+        **kwargs: VariableTracker,
+    ) -> VariableTracker | None:
+        if not torch._dynamo.config.enable_trace_load_build_class:
+            return None
+
+        func_builder = getattr(dataclasses, "_FuncBuilder", None)
+        if (
+            func_builder is None
+            or tx.f_code is not func_builder.add_fns_to_class.__code__
+        ):
+            return None
+
+        from .builder import SourcelessBuilder
+
+        globals_vt, locals_vt = args
+        # Compile the factory definition without executing its body or its methods.
+        code = compile(
+            source.as_python_constant(), "<string>", "exec", dont_inherit=True
+        )
+        factory_code = next(
+            value
+            for value in code.co_consts
+            if isinstance(value, types.CodeType) and value.co_name == "__create_fn__"
+        )
+        module_name = generic_getitem(
+            tx, globals_vt, ConstantVariable.create("__name__")
+        ).as_python_constant()
+        factory = types.FunctionType(factory_code, vars(sys.modules[module_name]))
+        factory_vt = SourcelessBuilder.create_internal_user_function(factory)
+        # The stdlib invokes this factory with the original symbolic locals.
+        generic_setitem(
+            tx, locals_vt, ConstantVariable.create("__create_fn__"), factory_vt
+        )
+        return ConstantVariable.create(None)
 
     def call_vars(
         self,

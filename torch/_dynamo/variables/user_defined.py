@@ -2013,7 +2013,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
                 VariableTracker.build(
                     tx, polyfills.instantiate_user_defined_class_object
                 ),
-                [self, *arg_new],
+                [self, ConstantVariable.create(None), *arg_new],
                 kwargs,
             )
         elif is_namedtuple_cls(self.value):
@@ -2043,7 +2043,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
                     VariableTracker.build(
                         tx, polyfills.instantiate_user_defined_class_object
                     ),
-                    [self, *args],
+                    [self, ConstantVariable.create(None), *args],
                     kwargs,
                 )
         elif self.value is torch.Size:
@@ -2269,6 +2269,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
         elif SideEffects.cls_supports_mutation_side_effects(self.value) and (
             self.source or torch._dynamo.config.enable_trace_load_build_class
         ):
+            init: VariableTracker = ConstantVariable.create(None)
             if self.value.__new__ is object.__new__:
                 # Graph-break before inlining the class-instantiation polyfill
                 # for extension types where object.__new__ cannot allocate an
@@ -2292,7 +2293,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
                     VariableTracker.build(
                         tx, polyfills.instantiate_user_defined_class_object
                     ),
-                    [self, *args],
+                    [self, init, *args],
                     kwargs,
                 )
                 return result
