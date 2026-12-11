@@ -24,7 +24,7 @@ from torch.testing._internal.common_utils import (
     TEST_WITH_ROCM,
     xfailIf,
 )
-from torch.testing._internal.common_xpu import Xe2_Or_Later
+from torch.testing._internal.common_xpu import get_xpu_codename, XPUCodename
 from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_GPU
 
 
@@ -329,7 +329,7 @@ class TestNativeMatmulRowReduction(TestCase):
         ).run(code)
 
     # https://github.com/intel/torch-xpu-ops/issues/6234
-    @xfailIf(GPU_TYPE == "xpu" and not Xe2_Or_Later)
+    @xfailIf(GPU_TYPE == "xpu" and get_xpu_codename() == XPUCodename.PVC)
     def test_matmul_output_precision(self):
         def f(x, weight):
             return (x @ weight).sum(-1)
