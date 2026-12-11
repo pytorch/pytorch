@@ -58,17 +58,29 @@ class CUDABlackwellBMMTemplateConfigHeuristic(TemplateConfigHeuristics):
         mat1_size = mat1.get_size()
         mat2_size = mat2.get_size()
         batch, batch_b = mat1_size[0], mat2_size[0]
-        strides = (*mat1.get_stride(), *mat2.get_stride())
-        # A backed dynamic batch is a runtime argument: only the grid and the
-        # tile loop bound depend on it. The matrix dims and strides are
-        # constexprs, so they must be static (strides can be symbolic for a
-        # slice of a dynamic tensor), and CUDA tensor-map dimensions must be
-        # positive.
+        m = mat1_size[1]
+        a_broadcast = mat1.get_stride()[0] == 0
+        b_broadcast = mat2.get_stride()[0] == 0
+        # The constexpr strides: a matrix's own strides, and the batch stride
+        # of a broadcast operand (zero).
+        constexpr_strides = (
+            *mat1.get_stride()[1:],
+            *mat2.get_stride()[1:],
+            *((mat1.get_stride()[0],) if a_broadcast else ()),
+            *((mat2.get_stride()[0],) if b_broadcast else ()),
+        )
+        # A backed dynamic batch or M is a runtime argument: the batch only
+        # feeds the grid and the tile loop bound, and M the grid, the tile
+        # count and the TMA descriptors, which take their dims and the batch
+        # strides at runtime. N, K and the matrix strides are constexprs, so
+        # they must be static (strides can be symbolic for a slice of a
+        # dynamic tensor), and CUDA tensor-map dimensions must be positive.
         if (
-            has_free_symbols((*mat1_size[1:], *mat2_size[1:], *strides))
+            has_free_symbols((*mat1_size[2:], *mat2_size[1:], *constexpr_strides))
             or has_free_symbols((mat1.get_layout().offset, mat2.get_layout().offset))
             or free_unbacked_symbols(batch)
             or free_unbacked_symbols(batch_b)
+            or free_unbacked_symbols(m)
             or not V.graph.sizevars.statically_known_equals(batch, batch_b)
         ):
             return
@@ -77,15 +89,20 @@ class CUDABlackwellBMMTemplateConfigHeuristic(TemplateConfigHeuristics):
             batch = batch_b = int(batch)
             if batch <= 0:
                 return
+        static_m = isinstance(m, (int, sympy.Integer))
+        if static_m:
+            m = int(m)
+            if m <= 0:
+                return
 
-        m, k = map(int, mat1_size[1:])
+        k = int(mat1_size[2])
         k_b, n = map(int, mat2_size[1:])
-        if min(m, n, k) <= 0:
+        if min(n, k) <= 0:
             return
-        # The TMA store indexes in int32. A dynamic batch is checked on its
-        # hint; a larger batch recompiles (codegen guards the 32-bit index)
+        # The TMA store indexes in int32. A dynamic batch or M is checked on
+        # its hint; a larger one recompiles (codegen guards the 32-bit index)
         # and falls back to other choices.
-        if not static_batch and not all(
+        if not (static_batch and static_m) and not all(
             expr_fits_within_32bit(numel)
             for numel in (batch * m * k, batch * k * n, batch * m * n)
         ):
@@ -95,11 +112,12 @@ class CUDABlackwellBMMTemplateConfigHeuristic(TemplateConfigHeuristics):
         # operands use one shared rank-2 descriptor. In either case every
         # matrix-leading stride and batch base, including a slice's storage
         # offset, must retain TMA's 16-byte alignment. can_use_tma checks the
-        # strides and is_unaligned the offset.
+        # strides and is_unaligned the offset. A batch stride that depends on a
+        # dynamic M is guarded, so that check runs last.
         if (
-            not can_use_tma(mat1, mat2)
-            or ir.is_unaligned(mat1)
+            ir.is_unaligned(mat1)
             or ir.is_unaligned(mat2)
+            or not can_use_tma(mat1, mat2, add_guards=not static_m)
         ):
             return
 
@@ -118,8 +136,6 @@ class CUDABlackwellBMMTemplateConfigHeuristic(TemplateConfigHeuristics):
         if not (a_row_major or a_col_major) or not (b_row_major or b_col_major):
             return
 
-        a_broadcast = int(mat1.get_stride()[0]) == 0
-        b_broadcast = int(mat2.get_stride()[0]) == 0
         # Host descriptors are built from the base buffer, so they cannot carry a
         # storage offset, and one aliased kernel arg cannot hold a descriptor and
         # anything else (the other operand, or a baddbmm bias).
@@ -139,8 +155,8 @@ class CUDABlackwellBMMTemplateConfigHeuristic(TemplateConfigHeuristics):
 
         output_layout = kernel_inputs.output_layout()
         flatten_output = len(output_layout.size) == 2
-        # The grid reads a dynamic batch from the rank-3 output's size.
-        if not static_batch and flatten_output:
+        # The grid reads a dynamic batch or M from the rank-3 output's size.
+        if not (static_batch and static_m) and flatten_output:
             return
         rank3_output = len(output_layout.size) == 3
         tma_store = config.triton.enable_template_tma_store and can_use_tma(
@@ -148,17 +164,15 @@ class CUDABlackwellBMMTemplateConfigHeuristic(TemplateConfigHeuristics):
         )
         descriptor_options = {
             **({"BATCH_SIZE": batch} if static_batch else {}),
-            "LOGICAL_M": m,
+            **({"LOGICAL_M": m} if static_m else {}),
             "LOGICAL_N": n,
             "DESCRIPTOR_K": k,
-            "A_BATCH_STRIDE": int(mat1.get_stride()[0]),
-            "B_BATCH_STRIDE": int(mat2.get_stride()[0]),
             "K_BATCH_OFFSET": 0,
             "A_M_STRIDE": int(mat1.get_stride()[1]),
             "A_K_STRIDE": int(mat1.get_stride()[2]),
             "B_K_STRIDE": int(mat2.get_stride()[1]),
             "B_N_STRIDE": int(mat2.get_stride()[2]),
-            "OUTPUT_BATCH_ROWS": m,
+            **({"OUTPUT_BATCH_ROWS": m} if static_m else {}),
             "NUM_SMS": get_num_sms(),
             "HOST_SIDE_TMA": host_side_tma,
             "A_ROW_MAJOR": a_row_major,
@@ -180,8 +194,9 @@ class CUDABlackwellBMMTemplateConfigHeuristic(TemplateConfigHeuristics):
             if flatten_output and m % candidate.block_m != 0:
                 continue
             two_ctas = use_meta_ws and candidate.two_ctas and has_two_ctas()
+            # A backed dynamic M is at least 2 (0 and 1 specialize).
             if two_ctas and not is_blackwell_bmm_2cta_compatible(
-                output_batch_rows=m,
+                output_batch_rows=m if static_m else 2,
                 block_m=candidate.block_m,
                 flatten_output=flatten_output,
                 tma_store=tma_store,
