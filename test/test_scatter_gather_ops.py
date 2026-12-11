@@ -20,7 +20,6 @@ from torch.testing._internal.common_device_type import (
     onlyAccelerator,
     dtypes,
     dtypesIfCUDA,
-    dtypesIfMPS,
     dtypesIfXPU,
     skipCUDAIf,
     toleranceOverride,
@@ -115,11 +114,16 @@ class TestScatterGatherExpandedIndex(TestCase):
 
     @parametrize("index_dtype", [torch.int64, torch.int32])
     @dtypes(torch.float32, torch.float64, torch.bfloat16, torch.float16)
-    @dtypesIfMPS(torch.float32, torch.bfloat16, torch.float16)
     def test_scatter_expanded_index(self, device, dtype, index_dtype):
+        def make_data(size):
+            if self.device_type == "cpu":
+                return torch.randn(size, device=device).to(dtype=dtype)
+            # Accelerators may add the expanded and the contiguous index in different orders;
+            # values in {-1, 0, 1} keep every sum and product exact
+            return torch.randint(-1, 2, size, device=device).to(dtype=dtype)
+
         def helper(input_size, idx_size, src_size=None):
-            # Values in {-1, 0, 1} keep every sum and product exact, so results don't depend on accumulation order
-            input = torch.randint(-1, 2, input_size, device=device).to(dtype=dtype)
+            input = make_data(input_size)
             input2 = input.clone()
 
             shape = [1] * len(input_size)
@@ -138,7 +142,7 @@ class TestScatterGatherExpandedIndex(TestCase):
             expanded_shape[0] = idx_size
             idx = idx.expand(expanded_shape)
             idx2 = idx.contiguous()
-            src = torch.randint(-1, 2, [src_size or idx_size] + expanded_shape[1:], device=device).to(dtype=dtype)
+            src = make_data([src_size or idx_size] + expanded_shape[1:])
 
             out = input.scatter_add(0, idx, src)
             out2 = input2.scatter_add(0, idx2, src)
@@ -159,7 +163,6 @@ class TestScatterGatherExpandedIndex(TestCase):
 
     @parametrize("index_dtype", [torch.int64, torch.int32])
     @dtypes(torch.float32, torch.float64, torch.bfloat16)
-    @dtypesIfMPS(torch.float32, torch.bfloat16)
     def test_gather_expanded_index(self, device, dtype, index_dtype):
         # Test when index is [N, 1], which would have stride [1, 0]
         # should be excluded from the fast path when index ix expanded
@@ -230,6 +233,22 @@ class TestScatterGatherExpandedIndex(TestCase):
         out = torch.zeros(2, 2, dtype=dtype, device=device).scatter_add_(0, idx, src)
         out2 = torch.zeros(2, 2, dtype=dtype, device=device).scatter_add_(0, idx.contiguous(), src)
         self.assertEqual(out, out2)
+
+    @dtypes(torch.float32)
+    def test_scatter_add_broadcasted_index_deterministic(self, device, dtype):
+        for d in (0, 1):
+            inp = torch.randn(3, 4, 5, device=device, dtype=dtype)
+            idx_1d = torch.randint(3, (10,), device=device)
+            src_shape = list(inp.shape)
+            src_shape[d] = 10
+            src = torch.randn(src_shape, device=device, dtype=dtype)
+            idx_view_shape = [1] * inp.ndim
+            idx_view_shape[d] = 10
+            idx = idx_1d.view(idx_view_shape).expand(src_shape)
+            ref = inp.clone().scatter_add_(d, idx, src)
+            with DeterministicGuard(True):
+                res = inp.clone().scatter_add_(d, idx, src)
+            self.assertEqual(res, ref)
 
 
 class TestScatterGatherDevice(TestCase):
@@ -938,22 +957,6 @@ class TestScatterGatherDevice(TestCase):
                 expected.view(torch.int16),
                 msg=f"dim={dim}, index={i}, self strides {x.stride()}, offset {x.storage_offset()}",
             )
-
-    @dtypes(torch.float32)
-    def test_scatter_add_broadcasted_index_deterministic(self, device, dtype):
-        for d in (0, 1):
-            inp = torch.randn(3, 4, 5, device=device, dtype=dtype)
-            idx_1d = torch.randint(3, (10,), device=device)
-            src_shape = list(inp.shape)
-            src_shape[d] = 10
-            src = torch.randn(src_shape, device=device, dtype=dtype)
-            idx_view_shape = [1] * inp.ndim
-            idx_view_shape[d] = 10
-            idx = idx_1d.view(idx_view_shape).expand(src_shape)
-            ref = inp.clone().scatter_add_(d, idx, src)
-            with DeterministicGuard(True):
-                res = inp.clone().scatter_add_(d, idx, src)
-            self.assertEqual(res, ref)
 
 
 def _row_sized_gather_rows(device, row_bytes):
