@@ -5544,7 +5544,23 @@ failure it survived. Backends that reconfigure (nccl2) call it themselves;
 dump signals sent before the call are ignored. With a backend, only that
 backend's abort hooks are rearmed: a backend that failed earlier and was not
 rearmed since keeps reporting the failure already handled. Without one, every
-backend is. The next dump overwrites the previous trace file.)");
+backend is. The next dump overwrites the previous trace file.)")
+      .def(
+          "_on_fatal_error",
+          &::c10d::FlightRecorderHook::onFatalError,
+          py::arg("reason"),
+          py::call_guard<py::gil_scoped_release>(),
+          R"(
+Dump this group's trace and signal the other ranks to dump theirs, as on a
+collective failure, then wait for them until TORCH_FR_WAIT_TIMEOUT_DUMP_MILSEC
+after this process's signal. For an error the process is about to exit with;
+called by torch.distributed.elastic's @record. Returns False if the hook
+cannot dump (dump on timeout off, or no recorder).)");
+  // Holds interpreter shutdown for a dump in progress (e.g. on SIGTERM),
+  // which may still need the GIL for stack traces.
+  py::module_::import("atexit").attr("register")(py::cpp_function(
+      []() { ::c10d::FlightRecorderHook::atInterpreterExit(); },
+      py::call_guard<py::gil_scoped_release>()));
 
   py::class_<::c10d::NanCheckHook, std::shared_ptr<::c10d::NanCheckHook>>(
       module,
