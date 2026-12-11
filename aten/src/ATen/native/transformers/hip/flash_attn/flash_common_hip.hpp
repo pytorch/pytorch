@@ -13,6 +13,7 @@
 #include <ATen/Functions.h>
 #include <ATen/NativeFunctions.h>
 #else
+#include <ATen/ops/arange.h>
 #include <ATen/ops/empty.h>
 #include <ATen/ops/empty_like.h>
 #include <ATen/ops/narrow.h>
@@ -45,16 +46,7 @@ inline __global__ void ParsePhiloxCudaState(
     at::PhiloxCudaState arg,
     uint64_t* seed,
     uint64_t* offset) {
-  // Imitate from PyTorch
-  // https://github.com/pytorch/pytorch/blob/8b61daaf7349e9102117e1aeefaa51666d887547/aten/src/ATen/cuda/detail/UnpackRaw.cuh#L17
-  if (arg.captured_) {
-    *seed = static_cast<uint64_t>(*arg.seed_.ptr);
-    *offset =
-        static_cast<uint64_t>(*(arg.offset_.ptr) + arg.offset_intragraph_);
-  } else {
-    *seed = arg.seed_.val;
-    *offset = arg.offset_.val;
-  }
+  std::tie(*seed, *offset) = at::cuda::philox::unpack(arg);
 }
 
 } // namespace flash
