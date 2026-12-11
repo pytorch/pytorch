@@ -384,7 +384,7 @@ def _write_sub_tensor_to_file_optimized(
         sub_tensor_shape: Shape of the sub-tensor
     """
     # Scalar tensors have no dimensions, but they contain one element.
-    if not tensor_shape and not sub_tensor_shape:
+    if not tensor_shape:
         full_tensor_mv[:element_size] = sub_tensor_bytes
         return
 
