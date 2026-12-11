@@ -21664,6 +21664,238 @@ def forward(self, L_x_ : torch.Tensor):
         self.assertEqual(next(iterator), 1)
         self.assertEqual(cnts.frame_count, 1)
 
+    @parametrize("backend", ["aot_eager", "inductor"])
+    def test_view_input_base_attr_guards_and_aliasing(self, backend):
+        """._base on direct graph inputs guards leaf vs view in both orders and preserves aliasing."""
+
+        def branch_on_base(tensor):
+            contig = tensor.contiguous()
+            if contig._base is None:
+                return contig.sum()
+            return contig.sum() + contig._base.sum() * 3
+
+        # Same shape [6, 4], same Tensor type, so only the ._base guard distinguishes leaf vs view.
+        base1 = torch.randn(2, 3, 4)
+        base2 = torch.randn(2, 3, 4)
+        view1 = base1.flatten(0, 1)
+        view2 = base2.flatten(0, 1)
+        leaf = torch.randn(6, 4)
+
+        # Order 1: leaf -> view -> view (2 frames: repeat view must not recompile).
+        torch._dynamo.reset()
+        counter = torch._dynamo.testing.CompileCounterWithBackend(backend)
+        compiled_fn = torch.compile(branch_on_base, fullgraph=True, backend=counter)
+        self.assertEqual(compiled_fn(leaf), branch_on_base(leaf))
+        self.assertEqual(counter.frame_count, 1)
+        self.assertEqual(compiled_fn(view1), branch_on_base(view1))
+        self.assertEqual(counter.frame_count, 2)
+        self.assertEqual(compiled_fn(view2), branch_on_base(view2))
+        self.assertEqual(counter.frame_count, 2)
+
+        # Order 2: view -> leaf -> view (2 frames).
+        torch._dynamo.reset()
+        counter2 = torch._dynamo.testing.CompileCounterWithBackend(backend)
+        compiled_fn2 = torch.compile(branch_on_base, fullgraph=True, backend=counter2)
+        self.assertEqual(compiled_fn2(view1), branch_on_base(view1))
+        self.assertEqual(counter2.frame_count, 1)
+        self.assertEqual(compiled_fn2(leaf), branch_on_base(leaf))
+        self.assertEqual(counter2.frame_count, 2)
+        self.assertEqual(compiled_fn2(view2), branch_on_base(view2))
+        self.assertEqual(counter2.frame_count, 2)
+
+        # In-place mutation through ._base and through the view both preserve aliasing.
+        def mutate_base(tensor):
+            tensor._base.add_(1.0)
+            return tensor * 2
+
+        def mutate_view(tensor):
+            tensor.mul_(2.0)
+            return tensor._base.sum()
+
+        eager_base = torch.ones(4, 6)
+        compiled_base = eager_base.clone()
+        self.assertEqual(
+            torch.compile(mutate_base, fullgraph=True, backend=backend)(
+                compiled_base[1:3]
+            ),
+            mutate_base(eager_base[1:3]),
+        )
+        self.assertEqual(compiled_base, eager_base)
+
+        eager_base2 = torch.ones(4, 6)
+        compiled_base2 = eager_base2.clone()
+        self.assertEqual(
+            torch.compile(mutate_view, fullgraph=True, backend=backend)(
+                compiled_base2[1:3]
+            ),
+            mutate_view(eager_base2[1:3]),
+        )
+        self.assertEqual(compiled_base2, eager_base2)
+
+    @parametrize("backend", ["aot_eager", "inductor"])
+    def test_view_input_base_attr_derived_view_guards(self, backend):
+        """Derived in-graph views guard leaf->view transitions across view and reshape."""
+        true_leaf = torch.ones(2, 6)
+        base_storage = torch.arange(24, dtype=torch.float32).reshape(4, 6).clone()
+
+        def derived_view_base(tensor):
+            return tensor.view(-1)._base.sum()
+
+        def kw_reshape_base(tensor):
+            return torch.reshape(input=tensor, shape=(-1,))._base.sum()
+
+        for fn in (derived_view_base, kw_reshape_base):
+            torch._dynamo.reset()
+            counter = torch._dynamo.testing.CompileCounterWithBackend(backend)
+            compiled_fn = torch.compile(fn, fullgraph=True, backend=counter)
+            self.assertEqual(compiled_fn(true_leaf), fn(true_leaf))
+            self.assertEqual(counter.frame_count, 1)
+            self.assertEqual(compiled_fn(base_storage[0:2]), fn(base_storage[0:2]))
+            self.assertEqual(counter.frame_count, 2)
+
+    @parametrize("backend", ["aot_eager", "inductor"])
+    def test_view_input_base_attr_multi_input_base_disambiguation(self, backend):
+        """Multiple view inputs and base+view pairs guard shared vs distinct bases."""
+        base_a = torch.arange(24, dtype=torch.float32).reshape(4, 6).clone()
+        base_b = (torch.arange(24, dtype=torch.float32) + 100.0).reshape(4, 6).clone()
+
+        # Both the base tensor and its view passed as graph inputs, with base used first.
+        def base_and_view(base, view):
+            return base.sum() + view.view(-1)._base.sum() * 3
+
+        torch._dynamo.reset()
+        compiled_bv = torch.compile(base_and_view, fullgraph=True, backend=backend)
+        self.assertEqual(
+            compiled_bv(base_a, base_a[1:3]), base_and_view(base_a, base_a[1:3])
+        )
+
+        # Two view inputs sharing a base on call 1, then coming from distinct bases on call 2.
+        def two_views(first, second):
+            return first.view(-1)._base.sum() + second.view(-1)._base.sum() * 3
+
+        torch._dynamo.reset()
+        compiled_two = torch.compile(two_views, fullgraph=True, backend=backend)
+        self.assertEqual(
+            compiled_two(base_a[0:2], base_a[2:4]), two_views(base_a[0:2], base_a[2:4])
+        )
+        self.assertEqual(
+            compiled_two(base_a[0:2], base_b[2:4]), two_views(base_a[0:2], base_b[2:4])
+        )
+
+        def meshgrid_views(first, second):
+            grid_x, grid_y = torch.meshgrid(first, second, indexing="ij")
+            return grid_y._base.sum() * 3 + grid_x._base.sum()
+
+        torch._dynamo.reset()
+        counter = torch._dynamo.testing.CompileCounterWithBackend(backend)
+        compiled_mesh = torch.compile(meshgrid_views, fullgraph=True, backend=counter)
+        self.assertEqual(
+            compiled_mesh(base_a[0, :3], base_a[1, :3]),
+            meshgrid_views(base_a[0, :3], base_a[1, :3]),
+        )
+        self.assertEqual(
+            compiled_mesh(base_a[0, :3], base_b[1, :3]),
+            meshgrid_views(base_a[0, :3], base_b[1, :3]),
+        )
+        self.assertEqual(counter.frame_count, 2)
+
+    @parametrize("backend", ["aot_eager", "inductor"])
+    def test_view_input_base_attr_synthetic_and_symint_inputs(self, backend):
+        """Non-view synthetic inputs (from_numpy, nn.Parameter) and SymInt inputs stay fullgraph."""
+        import numpy as np
+
+        def symint_and_view(x, size):
+            zeros = torch.zeros(size)
+            view = torch.zeros(4, 6)[0:2]
+            return x.sum() + zeros.sum() + (1.0 if view._base is not None else 0.0)
+
+        torch._dynamo.reset()
+        compiled_sym = torch.compile(symint_and_view, fullgraph=True, backend=backend)
+        self.assertEqual(
+            compiled_sym(torch.ones(2), 3), symint_and_view(torch.ones(2), 3)
+        )
+        self.assertEqual(
+            compiled_sym(torch.ones(2), 4), symint_and_view(torch.ones(2), 4)
+        )
+
+        def from_numpy_base(array):
+            tensor = torch.from_numpy(array)
+            return tensor * 2 if tensor._base is None else tensor * 3
+
+        array = np.ones((6, 4), dtype=np.float32)
+        self.assertEqual(
+            torch.compile(from_numpy_base, fullgraph=True, backend=backend)(array),
+            from_numpy_base(array),
+        )
+
+        def nn_param_base(tensor):
+            param = torch.nn.Parameter(tensor)
+            return param * 2 if param._base is None else param * 3
+
+        true_leaf = torch.ones(2, 6)
+        self.assertEqual(
+            torch.compile(nn_param_base, fullgraph=True, backend=backend)(true_leaf),
+            nn_param_base(true_leaf),
+        )
+
+    @parametrize("backend", ["aot_eager", "inductor"])
+    def test_view_input_base_attr_get_attr_buffer(self, backend):
+        """._base on a module buffer installed as get_attr, not as a graph input."""
+        base = torch.arange(24, dtype=torch.float32).reshape(4, 6).clone()
+        x = torch.ones(2, 3)
+
+        def derived_base(buf):
+            return buf.view(-1)._base
+
+        def alias_base(buf):
+            return buf.contiguous()._base
+
+        class BufferBase(torch.nn.Module):
+            def __init__(self, buf, read_base):
+                super().__init__()
+                self.register_buffer("buf", buf)
+                self.read_base = read_base
+
+            def forward(self, x):
+                return x.sum() + self.read_base(self.buf).sum() * 3
+
+        with torch._dynamo.config.patch(install_free_tensors=True):
+            for read_base in (derived_base, alias_base):
+                torch._dynamo.reset()
+                mod = BufferBase(base[0:2], read_base)
+                compiled_mod = torch.compile(mod, backend=backend, fullgraph=True)
+                self.assertEqual(compiled_mod(x), mod(x))
+
+            # A leaf buffer swapped for a same-shape view must recompile.
+            torch._dynamo.reset()
+            mod = BufferBase(torch.ones(2, 6), derived_base)
+            counter = torch._dynamo.testing.CompileCounterWithBackend(backend)
+            compiled_mod = torch.compile(mod, backend=counter, fullgraph=True)
+            self.assertEqual(compiled_mod(x), mod(x))
+            mod.buf = base[0:2]
+            self.assertEqual(compiled_mod(x), mod(x))
+            self.assertEqual(counter.frame_count, 2)
+
+        if backend == "inductor":
+            with torch.no_grad(), torch._inductor.config.patch(freezing=True):
+                for read_base in (derived_base, alias_base):
+                    torch._dynamo.reset()
+                    mod = BufferBase(base[0:2], read_base).eval()
+                    compiled_mod = torch.compile(mod, backend=backend, fullgraph=True)
+                    self.assertEqual(compiled_mod(x), mod(x))
+
+    def test_view_input_base_attr_export_raises(self):
+        # The exported program cannot guard which tensor a view input is a view of.
+        class ReadBase(torch.nn.Module):
+            def forward(self, x):
+                return x._base.sum() + x.sum()
+
+        base = torch.ones(4, 6)
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.Unsupported, "Tensor._base access on view graph input"
+        ):
+            torch.export.export(ReadBase(), (base[0:2],), strict=True)
+
 
 instantiate_parametrized_tests(MiscTests)
 

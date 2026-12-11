@@ -1268,10 +1268,11 @@ class VariableBuilder:
             ):
                 if result.source is None:
                     raise AssertionError("Tracked alias must have a source")
-                # make_dupe_guard cannot relate local and global sources. Reusing
-                # the tracker still requires both sources to resolve to the same
-                # object (a base module, or the mapping behind a mappingproxy), so
-                # pin each source to its compile-time object.
+                # make_dupe_guard cannot relate a local source to one that is
+                # neither local nor global. Reusing the tracker still requires
+                # both sources to resolve to the same object (a base module, or
+                # the mapping behind a mappingproxy), so pin each source to its
+                # compile-time object.
                 install_guard(
                     self.source.make_guard(GuardBuilder.ID_MATCH),
                     result.source.make_guard(GuardBuilder.ID_MATCH),
