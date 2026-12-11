@@ -1823,9 +1823,11 @@ def native_group_norm_backward(
             + torch.mul(input.reshape(N, group, cpg, HxW), c2)
             + c3
         )
+        # Keep in sync with group_norm_memory_format in aten/src/ATen/native/group_norm.cpp
         supports_memory_format = input.device.type in (
             "cpu",
             "cuda",
+            "xpu",
             "meta",
             torch._C._get_privateuse1_backend_name(),
         )
