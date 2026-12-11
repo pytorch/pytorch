@@ -7,7 +7,7 @@ import sympy
 
 import torch
 from torch._dynamo import config as dynamo_config
-from torch._dynamo.exc import InternalTorchDynamoError
+from torch._dynamo.exc import InternalTorchDynamoError, Unsupported
 from torch._inductor import config as inductor_config, ir
 from torch._inductor.codegen.wrapper import PythonWrapperCodegen
 from torch._inductor.sizevars import SizeVarAllocator
@@ -1622,6 +1622,10 @@ class TestUnbackedSymints(InductorTestCase):
         )
         actual = torch.compile(fn)(*args)
         self.assertEqual(actual, fn(*args))
+
+        torch._dynamo.reset()
+        with self.assertRaisesRegex(Unsupported, "must be on log_probs.device"):
+            torch.compile(fn, fullgraph=True)(*args)
 
 
 instantiate_device_type_tests(TestUnbackedSymints, globals(), allow_xpu=True)

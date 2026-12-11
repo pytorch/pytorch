@@ -1596,7 +1596,7 @@ class TestMeta(_TestMetaBase):
     def test_ctc_loss_backward(self, device):
         to_meta = MetaConverter()
         T, N, C, S = 10, 2, 5, 3
-        log_probs = torch.randn(T, N, C, device=device).log_softmax(-1)
+        log_probs = torch.randn(N, T, C, device=device).log_softmax(-1).transpose(0, 1)
         targets = torch.randint(1, C, (N, S), device=device)
         tensor_lengths = (torch.full((N,), T, device=device), torch.full((N,), S, device=device))
         list_lengths = ([T] * N, [S] * N)

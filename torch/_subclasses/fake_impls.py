@@ -55,6 +55,7 @@ from torch._subclasses.fake_tensor import (
     maybe_set_real_tensor,
     maybe_set_sym_memo,
     run_fallback_kernel,
+    UnsupportedFakeTensorException,
     UnsupportedOperatorException,
 )
 from torch.fx.operator_schemas import _normalize_function_or_error
@@ -1447,26 +1448,45 @@ def ctc_loss_tensor(
 
     device = log_probs.device
     if input_lengths.device != device or target_lengths.device != device:
-        raise UnsupportedOperatorException(func)
+        raise UnsupportedFakeTensorException(
+            "ctc_loss: input_lengths and target_lengths must be on log_probs.device"
+        )
 
     from torch.fx.experimental.symbolic_shapes import _constrain_range_for_size
 
     lp_dim, t_dim = log_probs.dim(), targets.dim()
     torch._check(lp_dim == 3, lambda: f"log_probs must be 3-D, got {lp_dim}-D")
     torch._check(t_dim in (1, 2), lambda: f"targets must be 1-D or 2-D, got {t_dim}-D")
+    T, batch_size, num_labels = log_probs.shape
+    torch._check(0 <= blank < num_labels, lambda: "blank must be in label range")
+    for name, lengths in (("input", input_lengths), ("target", target_lengths)):
+        torch._check(
+            is_integer_dtype(lengths.dtype), lambda: f"{name}_lengths must be integral"
+        )
+        torch._check(
+            lengths.numel() == batch_size,
+            lambda: f"{name}_lengths must be of size batch_size",
+        )
+    if t_dim == 2:
+        torch._check(
+            targets.size(0) == batch_size,
+            lambda: "targets.size(0) must equal batch_size",
+        )
 
-    # log_alpha is (batch, T, 2 * max(target_lengths) + 1). Use a bare unbacked
-    # symbol for the last dim so it can be bound from the output. Callers that
-    # drop log_alpha (e.g. the composite ctc_loss) won't bind it, so mark it
-    # ignorable; it is bound again wherever _ctc_loss.Tensor itself is traced.
-    alpha_len = fake_mode.shape_env.create_unbacked_symint()
-    fake_mode.shape_env.ignorable_fresh_unbacked_symbols.append(alpha_len.node._expr)
-    _constrain_range_for_size(alpha_len, min=1)
-    torch._check(
-        alpha_len <= 2 * targets.size(-1) + 1,
-        lambda: f"log_alpha size {alpha_len} exceeds 2 * targets.size(-1) + 1",
-    )
-    T, batch_size = log_probs.shape[:2]
+    max_target_len = targets.size(-1)
+    if isinstance(max_target_len, int) and max_target_len == 0:
+        alpha_len = 1
+    else:
+        # log_alpha is (batch, T, 2 * max(target_lengths) + 1). Use a bare
+        # unbacked symbol for the last dim so it can be bound from the output.
+        # Callers that drop log_alpha (e.g. the composite ctc_loss) won't bind
+        # it, so mark it ignorable; it is bound again wherever _ctc_loss.Tensor
+        # itself is traced.
+        shape_env = fake_mode.shape_env
+        alpha_len = shape_env.create_unbacked_symint()
+        shape_env.ignorable_fresh_unbacked_symbols.append(alpha_len.node._expr)
+        _constrain_range_for_size(alpha_len, min=1)
+        torch._check(alpha_len <= 2 * max_target_len + 1)
     neg_log_likelihood = log_probs.new_empty(batch_size)
     log_alpha = log_probs.new_empty((batch_size, T, alpha_len))
     return neg_log_likelihood, log_alpha  # type: ignore[return-value]

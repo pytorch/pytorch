@@ -17793,6 +17793,14 @@ def forward(self, x):
         ep = export(M(), inp)
         self.assertEqual(ep.module()(*inp), M()(*inp))
 
+        gm = ep.run_decompositions().graph_module
+        (node,) = gm.graph.find_nodes(
+            op="call_function", target=torch.ops.aten._ctc_loss.Tensor
+        )
+        log_alpha_len = node.meta["val"][1].shape[-1]
+        self.assertIsInstance(log_alpha_len, torch.SymInt)
+        self.assertIn(log_alpha_len.node.expr, node.meta["unbacked_bindings"])
+
     def test_automatic_dynamic_shapes_simple_equality(self):
         # The next 3 test cases tests for automatic dynamic shapes specs, verifying that automatic dynamism
         # leads to replacement symbols being set for equalities, and inferred relationships being checked
