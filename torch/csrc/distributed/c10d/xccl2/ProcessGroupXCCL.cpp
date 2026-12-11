@@ -223,16 +223,18 @@ ProcessGroupXCCL::~ProcessGroupXCCL() {
         << " was not finalized before destruction. "
         << "This may indicate a resource leak. Please call finalize() explicitly.";
 
-    // Works still in flight would otherwise wait out their own timeout; a work
-    // the caller still holds reads this shared state, never this object.
-    *comm_state_ = CommState::ERROR;
-
     // The allocator hook holds a raw pointer to this backend; drop it before
     // anything else so a concurrent allocator event cannot reach a dead object.
     detachMemoryHook();
 
     // Stop the watchdog so it cannot access this object after destruction.
     stopWatchdog();
+
+    // Works still in flight would otherwise wait out their own timeout; a work
+    // the caller still holds reads this shared state, never this object. Only
+    // after stopWatchdog(): the watchdog aborts the process on a non-NORMAL
+    // state, as abort() also avoids by stopping it first.
+    *comm_state_ = CommState::ERROR;
 
     if (xccl_comm_) {
       if (xccl_api_) {
@@ -559,8 +561,10 @@ void ProcessGroupXCCL::finalize() {
 
   // Unlike nccl2, a communicator that already failed is dropped here instead
   // of being destroyed below: oneCCL has no working abort and commDestroy
-  // cannot time out, so destroying it could hang on a stuck peer. One that a
-  // user abort() already dropped takes the normal cleanup path.
+  // cannot time out, so destroying it could hang on a stuck peer. After a user
+  // abort() the comm is already dropped: with no work queued the normal cleanup
+  // below runs; works still queued fail from the shared state, and the check
+  // further down reports the abort instead, as nccl2 does.
   if (*comm_state_ == CommState::ERROR && xccl_comm_) {
     throwAsyncError(true);
   }
