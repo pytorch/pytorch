@@ -11,5 +11,154 @@
   "nn": [
     "@albanD",
     "@jbschlosser"
+  ],
+  "inductor_compile_on_one_rank": [
+    "@aorenste"
+  ],
+  "inductor_compile_worker_pools": [
+    "@aorenste"
+  ],
+  "inductor_cutedsl_backend": [
+    "@drisspg"
+  ],
+  "inductor_flex_gemm": [
+    "@drisspg"
+  ],
+  "inductor_loop_ordering": [
+    "@eellison"
+  ],
+  "inductor_nested_reductions": [
+    "@eellison"
+  ],
+  "inductor_scheduler_and_fusion": [
+    "@eellison"
+  ],
+  "inductor_tiling": [
+    "@eellison"
+  ],
+  "inductor_complex_dtypes": [
+    "@hameerabbasi"
+  ],
+  "inductor_collective_bucketing": [
+    "@IvanKobzarev"
+  ],
+  "inductor_distributed_fx_passes": [
+    "@IvanKobzarev"
+  ],
+  "inductor_comm_and_memory_reordering": [
+    "@IvanKobzarev"
+  ],
+  "inductor_overlap_scheduler": [
+    "@IvanKobzarev",
+    "@eellison"
+  ],
+  "inductor_runtime_estimation": [
+    "@IvanKobzarev"
+  ],
+  "inductor_slice_scatter_chunking": [
+    "@IvanKobzarev"
+  ],
+  "inductor_scaled_mm_and_grouped_mm": [
+    "@jananisriram"
+  ],
+  "inductor_templates": [
+    "@jananisriram"
+  ],
+  "inductor_tma_and_block_pointers": [
+    "@jananisriram"
+  ],
+  "inductor_split_cat_passes": [
+    "@mengluy0125",
+    "@devashishshankar"
+  ],
+  "inductor_group_and_batch_fusion": [
+    "@mengluy0125"
+  ],
+  "inductor_pdl": [
+    "@tirthasheshpatel"
+  ],
+  "inductor_cutlass": [
+    "@mlazos"
+  ],
+  "inductor_nvgemm": [
+    "@mlazos"
+  ],
+  "inductor_jagged_lowerings": [
+    "@nullplay"
+  ],
+  "inductor_native_matmul": [
+    "@nullplay"
+  ],
+  "inductor_combo_kernels": [
+    "@mlazos"
+  ],
+  "inductor_mix_order_reductions": [
+    "@nullplay"
+  ],
+  "inductor_pad_mm": [
+    "@eellison",
+    "@nullplay"
+  ],
+  "inductor_subgraph_compilation": [
+    "@jananisriram"
+  ],
+  "inductor_triton_autotuner": [
+    "@jananisriram"
+  ],
+  "inductor_triton_launcher": [
+    "@warrendeng",
+    "@jdonald"
+  ],
+  "cuda_graphs": [
+    "@BoyuanFeng",
+    "@eellison"
+  ],
+  "dynamic_shapes": [
+    "@laithsakka",
+    "@ezyang"
+  ],
+  "compiled_streams": [
+    "@mlazos"
+  ],
+  "custom_operators": [
+    "@zou3519",
+    "@angelayi"
+  ],
+  "reinplacing": [
+    "@laithsakka"
+  ],
+  "higher_order_operators": [
+    "@ydwu4"
+  ],
+  "aotinductor": [
+    "@desertfire"
+  ],
+  "user_triton": [
+    "@jdonald",
+    "@warrendeng"
+  ],
+  "compile_cache": [
+    "@bobrenjc93"
+  ],
+  "inductor": [
+    "@eellison",
+    "@jansel"
+  ],
+  "inductor_rocm": [
+    "@jataylo",
+    "@naromero77amd",
+    "@nithinsubbiah"
+  ],
+  "inductor_rocm_ck": [
+    "@tenpercent",
+    "@jeffdaily"
+  ],
+  "inductor_amd_tdm": [
+    "@glen-amd"
+  ],
+  "inductor_flydsl": [
+    "@XiaobingSuper",
+    "@indianspeedster",
+    "@jiacao-amd"
   ]
 }
