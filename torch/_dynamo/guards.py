@@ -95,12 +95,14 @@ from torch._dynamo._guard_manager_wrapper import (
     GuardManagerWrapper,
 )
 from torch._dynamo._guards_pickle_support import (
+    _can_prune_dict_values,
     _FAKE_TENSOR_OWNED_ATTRIBUTES,
     _get_unsupported_types,
     _is_shared_constant,
     _live_builtins,
     _NN_MODULE_STATE_ATTRS,
-    _pickles_from_dict,
+    _pickle_state,
+    _PickleState,
 )
 from torch._dynamo._recompile_reasons import (
     get_guard_fail_reason_helper,
@@ -243,11 +245,13 @@ from .utils import (
     istype,
     key_is_id,
     key_to_id,
+    list_reverseiterator,
     list_reverseiterator_backing_list,
     list_reverseiterator_len,
     normalize_count_iter,
     normalize_range_iter,
     set_getitem,
+    tuple_iterator,
     tuple_iterator_getitem,
     tuple_iterator_len,
     verify_guard_fn_signature,
@@ -255,11 +259,56 @@ from .utils import (
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Collection, Iterable, Iterator
 
 
 guard_manager_testing_hook_fn: Callable[[Any, Any, Any], Any] | None = None
 _COUNT_ITERATOR_TYPE = type(itertools.count())
+_LIST_ITERATOR_TYPE = type(iter([]))
+_PICKLE_REDUCED_BUILTIN_TYPE_IDS = {
+    id(typ)
+    for typ in (
+        tuple_iterator,
+        _LIST_ITERATOR_TYPE,
+        list_reverseiterator,
+        reversed,
+        enumerate,
+        zip,
+        map,
+        filter,
+        slice,
+    )
+}
+# The C pickler has dedicated opcodes for these exact types. For functions and
+# types it tries reducer_override, then saves by name without consulting copyreg.
+_PICKLE_DIRECT_TYPE_IDS = {
+    id(typ)
+    for typ in (
+        type(None),
+        bool,
+        int,
+        float,
+        bytes,
+        str,
+        dict,
+        set,
+        frozenset,
+        list,
+        tuple,
+        bytearray,
+        pickle.PickleBuffer,
+        types.FunctionType,
+        type,
+    )
+}
+_ORDERED_DICT_ITERATOR_TYPE = type(iter(collections.OrderedDict()))
+_PICKLE_ITEM_ITERATOR_TYPES = (
+    tuple_iterator,
+    _LIST_ITERATOR_TYPE,
+    type(iter(collections.deque())),
+    type(iter({}.items())),
+    _ORDERED_DICT_ITERATOR_TYPE,
+)
 
 try:
     import numpy as np
@@ -1032,7 +1081,10 @@ class GuardBuilder(GuardBuilderBase):
 
         self.check_fn_manager: CheckFunctionManager = check_fn_manager
 
+        # Values the pickler must retain, independently of manager selection.
         self.guard_tree_values: dict[int, Any] = {}
+        # Transient manager IDs select order sources; loading rebuilds their dictionary IDs.
+        self.dict_guard_manager_ids: set[int] = set()
         # The plain tuples an EQUALS_MATCH reads whole, keyed by id and holding
         # the value so the id stays live; see Note [Reconstructing a function a
         # guard is rooted at] in GuardsStatePickler. Save-path only.
@@ -1092,11 +1144,11 @@ class GuardBuilder(GuardBuilderBase):
         # to traverse the dictionary, which uses the internal data structure and
         # does not call the overridden keys method.
         for key in builtin_dict_keys(example_value):
+            if self.save_guards and type(key) is not str:
+                self.guard_tree_values[id(key)] = key
             value = example_value[key]
             value_source = DictGetItemSource(guard.originating_source, index=key)
-            guard_manager_enum = self.get_guard_manager_type(
-                value_source, example_value
-            )
+            guard_manager_enum = self.get_guard_manager_type(value_source, value)
             dict_mgr.dict_getitem_manager(
                 key=key,
                 source=f"{dict_source}[{key!r}]",
@@ -1121,6 +1173,8 @@ class GuardBuilder(GuardBuilderBase):
         # to traverse the dictionary, which uses the internal data structure and
         # does not call the overridden keys method.
         for idx, key in enumerate(builtin_dict_keys(value)):
+            if self.save_guards and type(key) is not str:
+                self.guard_tree_values[id(key)] = key
             key_source = get_key_index_source(guard.name, idx)
             key_manager = dict_mgr.get_key_manager(
                 index=idx,
@@ -1353,6 +1407,8 @@ class GuardBuilder(GuardBuilderBase):
                 if not issubclass(example_type, dict):
                     raise AssertionError(f"Expected dict, got {type(example_value)}")
                 guard_manager_enum = GuardManagerType.DICT_GUARD_MANAGER
+        if self.save_guards and self.manager_guards_on_keys(guard_manager_enum):
+            self.dict_guard_manager_ids.add(id(example_value))
         return guard_manager_enum
 
     def manager_guards_on_keys(self, mgr_enum: GuardManagerType) -> bool:
@@ -4183,7 +4239,25 @@ class GuardsState:
     local_state: Any | None = None
 
 
+class _DictionaryItemsSnapshot(tuple[tuple[Any, Any], ...]):
+    __slots__ = ()
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return dict, (), None, None, iter(self)
+
+
 class GuardsStatePickler(FunctionPicklerBase):
+    _STATE_LEAF_TYPES = (
+        type,
+        types.ModuleType,
+        types.FunctionType,
+        types.MethodDescriptorType,
+        types.ClassMethodDescriptorType,
+        types.WrapperDescriptorType,
+        torch.nn.Module,
+        torch.Tensor,
+    )
+
     def __init__(
         self,
         guard_tree_values: dict[int, Any],
@@ -4225,9 +4299,30 @@ class GuardsStatePickler(FunctionPicklerBase):
         # fail the guard after load. Held, not just ids, since
         # __tensor_flatten__ may build the ctx afresh.
         self._whole_compared_values: dict[int, Any] = {}
-        self._collect_whole_compared_values()
+        self._instance_policies: dict[int, _PickleState] = {}
+        self._pruned_dictionary_ids: set[int] = set()
+        self._dict_snapshots: dict[int, _DictionaryItemsSnapshot | dict[Any, Any]] = {}
+        self._module_dependencies: dict[int, Any] = {}
+        self._dropped_state: dict[int, object] = {}
+        self._scopes: tuple[dict[str, Any], ...] = ()
+        self._defer_reductions = False
+        # Pin default reducer choices by object. A later sibling can change copyreg.
+        self._default_reducer_objects: dict[int, object] = {}
+        # The last field holds references needed by external reconstruction callbacks.
+        self._constructor_reductions: dict[
+            int, tuple[object, Any, list[Any] | None]
+        ] = {}
 
-    def _collect_whole_compared_values(self) -> None:
+    @classmethod
+    def _instance_package(cls, value: object) -> str | None:
+        typ = type(value)
+        if issubclass(typ, cls._STATE_LEAF_TYPES):
+            return None
+        module = get_type_dict_no_user_code(typ).get("__module__")
+        return module.partition(".")[0] if type(module) is str else None
+
+    def _collect_required_state(self) -> None:
+        """Retain whole-compared state, custom pickle state and inner tensors."""
         from torch.utils._python_dispatch import is_traceable_wrapper_subclass
 
         stack = [
@@ -4236,10 +4331,26 @@ class GuardsStatePickler(FunctionPicklerBase):
             if pytree.is_constant_class(type(value))
             or is_opaque_constant_type(type(value))
         ]
+        # An arbitrary setter may inspect even a separately guarded child's state.
+        for obj in self.guard_tree_values.values():
+            package = self._instance_package(obj)
+            if type(obj) is collections.defaultdict or package in (None, "torch"):
+                continue
+            policy = _pickle_state(obj)
+            self._instance_policies[id(obj)] = policy
+            if policy is _PickleState.OPAQUE and not self._scopes:
+                stack.append(obj)
+            elif policy is _PickleState.MEMBERS:
+                # Namedtuple members survive; their unguarded attributes may still be pruned.
+                for arg in gc.get_referents(obj):
+                    self._verbatim_elements.add(id(arg))
+                    if type(arg) is dict:
+                        self._verbatim_elements.update(map(id, arg.values()))
         subclasses = [
             value
             for value in self.guard_tree_values.values()
-            if is_traceable_wrapper_subclass(value)
+            if issubclass(type(value), torch.Tensor)
+            and is_traceable_wrapper_subclass(value)
         ]
         while subclasses:
             subclass = subclasses.pop()
@@ -4247,26 +4358,131 @@ class GuardsStatePickler(FunctionPicklerBase):
             stack.append(ctx)
             for attr in attrs:
                 inner = getattr(subclass, attr)
-                if is_traceable_wrapper_subclass(inner):
-                    subclasses.append(inner)
+                if issubclass(type(inner), torch.Tensor):
+                    self.guard_tree_values[id(inner)] = inner
+                    if is_traceable_wrapper_subclass(inner):
+                        subclasses.append(inner)
+        self._retain_required_state(stack)
+
+    def dump(self, obj: Any) -> None:
+        if not self._scopes:
+            self._collect_required_state()
+        super().dump(obj)
+
+    @staticmethod
+    def _reduction_state(reduced: Any) -> list[Any]:
+        if not isinstance(reduced, tuple):
+            return []
+        state = list(reduced[:2])
+        # Supported item iterators are consumed only by the actual pickle stream.
+        if any(
+            items is not None
+            and not any(type(items) is typ for typ in _PICKLE_ITEM_ITERATOR_TYPES)
+            for items in reduced[3:5]
+        ):
+            raise torch._dynamo.exc.PackageError(
+                "Cannot prune guard state for an opaque pickle item iterator"
+            )
+        if len(reduced) > 2 and reduced[2] is not None:
+            state.extend(reduced[5:])
+            state.append(reduced[2])
+        return state
+
+    def _external_reduction_state(self, obj: Any) -> list[Any]:
+        reduced = self.reducer_override(obj)
+        if reduced is NotImplemented:
+            if (reduce := copyreg.dispatch_table.get(type(obj))) is not None:
+                reduced = reduce(obj)
+            else:
+                try:
+                    reduce_ex = obj.__reduce_ex__
+                except AttributeError:
+                    reduced = obj.__reduce__()
+                else:
+                    reduced = reduce_ex(_GUARDS_PROTOCOL)
+        state = self._reduction_state(reduced)
+        self._constructor_reductions[id(obj)] = obj, reduced, state
+        return state
+
+    def _registered_reduction_state(self, obj: Any) -> list[Any] | None:
+        if (cached := self._constructor_reductions.get(id(obj))) is not None:
+            # The callback may already have removed its own registration.
+            return cached[2]
+        if id(obj) in self._default_reducer_objects:
+            return None
+        typ = type(obj)
+        if id(typ) not in _PICKLE_DIRECT_TYPE_IDS and any(
+            typ is registered for registered in copyreg.dispatch_table
+        ):
+            # A preceding callback can register this type after prune_scopes selected it.
+            self._pruned_dictionary_ids.discard(id(obj))
+            if self._instance_policies.get(id(obj)) is _PickleState.DEFAULT:
+                self._instance_policies[id(obj)] = _PickleState.OPAQUE
+            return self._external_reduction_state(obj)
+        return None
+
+    def _constructor_referents(self, obj: Any) -> Iterable[Any]:
+        """Visit carried attributes and reductions. Cache only reductions that survive pruning."""
+        typ = type(obj)
+        if typ is types.MappingProxyType:
+            # The backing object can carry private fields omitted by copy().
+            cached = self._constructor_reductions.get(id(obj))
+            return cached[1][1] if cached is not None else ()
+        # This walk also follows GC referents that a custom reducer can discard.
+        # Only the traversal of serialized values may invoke a registered callback.
+        if (cached := self._constructor_reductions.get(id(obj))) is not None:
+            if cached[2] is not None:
+                return cached[2]
+        function = typ is types.FunctionType
+        if function or (issubclass(typ, torch.Tensor) and self._keep(obj)):
+            if id(obj) in self.missing_values or id(obj) in self.empty_values:
+                return ()
+            if not function and obj.device.type == "meta":
+                return gc.get_referents(obj)
+            reduced = self.reducer_override(obj)
+            self._constructor_reductions[id(obj)] = obj, reduced, None
+            return () if reduced is NotImplemented else reduced[1:3]
+        if id(typ) in _PICKLE_REDUCED_BUILTIN_TYPE_IDS:
+            return obj.__reduce__()[1]
+        if issubclass(typ, torch.nn.Module) and self._keep(obj):
+            skipped = set(self._unguarded_attributes(obj))
+            if isinstance(obj, torch.nn.parallel.DistributedDataParallel):
+                skipped.update(obj._unpicklable_attrs)
+            elif type(obj).__setstate__ is not torch.nn.Module.__setstate__:
+                return vars(obj).values()
+            return (v for k, v in vars(obj).items() if k not in skipped)
+        return () if issubclass(typ, self._STATE_LEAF_TYPES) else gc.get_referents(obj)
+
+    def _constructor_state(
+        self, values: Iterable[Any], seen: dict[int, Any]
+    ) -> Iterator[Any]:
+        stack = list(values)
         while stack:
             value = stack.pop()
-            if id(value) in self._whole_compared_values:
-                continue
-            self._whole_compared_values[id(value)] = value
-            if isinstance(value, (list, tuple, set, frozenset)):
-                stack.extend(value)
-            elif isinstance(value, dict):
-                stack.extend(value.keys())
-                stack.extend(value.values())
-            elif (
-                hasattr(value, "__dict__")
-                and not inspect.isclass(value)
-                and not inspect.ismodule(value)
-                and not inspect.isroutine(value)
-                and not isinstance(value, (torch.nn.Module, torch.Tensor))
-            ):
-                stack.extend(vars(value).values())
+            if (key := id(value)) not in seen:
+                seen[key] = value
+                yield value
+                stack.extend(self._constructor_referents(value))
+
+    def _retain_required_state(
+        self, values: Iterable[Any], *, late_copy: bool = False
+    ) -> None:
+        for value in self._constructor_state(values, self._whole_compared_values):
+            obj_id = id(value)
+            if late_copy and obj_id in self._dropped_state:
+                paths = (
+                    f" at {scope}[{name!r}]"
+                    for scope, bindings in zip("LG", self._scopes)
+                    for name, obj in bindings.items()
+                    if obj is value
+                )
+                raise torch._dynamo.exc.PackageError(
+                    f"A late mapping proxy requires {type(value).__qualname__}"
+                    f"{next(paths, '')} after its state was pruned. "
+                    "Expose the dependency as a guarded input."
+                )
+            self.missing_values.pop(obj_id, None)
+            self.empty_values.pop(obj_id, None)
 
     @classmethod
     def _unpickle_module(cls, state: Any) -> torch.nn.Module:
@@ -4484,7 +4700,7 @@ class GuardsStatePickler(FunctionPicklerBase):
 
     def _keep(self, value: object) -> bool:
         """Identity match; an interned value that collides is kept, harmlessly."""
-        return id(value) in self.guard_tree_values
+        return self._defer_reductions or id(value) in self.guard_tree_values
 
     def _missing(self, reason: str) -> _Missing:
         """One sentinel per reason; a snapshot prunes a whole module dict."""
@@ -4497,6 +4713,337 @@ class GuardsStatePickler(FunctionPicklerBase):
             return value
         return self._missing(reason)
 
+    def prune_scopes(
+        self,
+        local_scope: dict[str, Any],
+        global_scope: dict[str, Any],
+        dictionaries: Collection[dict[Any, Any]],
+        *,
+        modes: collections.abc.Sequence[torch.overrides.TorchFunctionMode] = (),
+        annotation: dict[str, Any] | None = None,
+    ) -> None:
+        """Prepare scope, mode and FX annotation state once, before dumping the guard graph."""
+        value: Any
+        self._scopes = local_scope, global_scope
+        self._collect_required_state()
+        tracked = self.guard_tree_values.values()
+        for value in itertools.chain(tracked, dictionaries):
+            if issubclass(type(value), dict):
+                keys = dict.keys(value)
+                self._retain_required_state(k for k in keys if type(k) is not str)
+        dictionaries = tuple(v for v in dictionaries if _can_prune_dict_values(v))
+        self._pruned_dictionary_ids.update(map(id, dictionaries))
+        self._verbatim_elements.update(map(id, modes))
+        if annotation:
+            self._retain_required_state((annotation,))
+        self._prune_local_scope(local_scope)
+        pruned = dictionaries or self.missing_values or self.empty_values
+        if pruned or any(
+            issubclass(type(v), (torch.nn.Module, collections.OrderedDict))
+            or self._can_prune_instance(v)
+            for v in tracked
+        ):
+            roots = itertools.chain(local_scope.values(), global_scope.values(), modes)
+            self._retain_dict_aliases(itertools.chain(roots, (annotation,)))
+        if self._defer_reductions:
+            # The subsequent reductions can reveal arbitrary shared state during the
+            # actual dump. Keep it whole and let unpicklable values reject this artifact.
+            self._pruned_dictionary_ids.clear()
+            self.missing_values.clear()
+            self.empty_values.clear()
+            return
+        for value in dictionaries:
+            if type(value) is dict:
+                # Freeze slots before other reducers run. Rehash user keys only at load.
+                items = _DictionaryItemsSnapshot(self._dictionary_items(value))
+                self._dict_snapshots[id(value)] = (
+                    dict(items) if all(type(k) is str for k, _ in items) else items
+                )
+
+    def _retain_dict_aliases(
+        self,
+        roots: Iterable[Any],
+        *,
+        late_copy: bool = False,
+    ) -> None:
+        """Retain constructor dependencies. Reject late copies that need pruned state."""
+        dependencies: dict[int, Any] = {} if late_copy else self._module_dependencies
+        pending = list(roots)
+        pending.reverse()
+        # A reducer may need all the values of a dictionary we already visited.
+        seen: set[tuple[int, bool]] = set()
+
+        # A reducer may change a mutable sibling that the real pickle stream would
+        # already have written. Never rebuild guards from the changed value.
+        mutable_entries: list[tuple[Any, list[Any]]] = []
+        dict_versions: list[tuple[dict[Any, Any], int]] = []
+        linked_orders: list[tuple[dict[Any, Any], tuple[int, ...]]] = []
+        deque_bounds: list[tuple[collections.deque[Any], int | None]] = []
+        buffers: list[tuple[bytearray, bytes]] = []
+
+        def reversed_entries(
+            mapping: dict[Any, Any], order: tuple[int, ...] | None
+        ) -> Iterator[tuple[Any, Any]]:
+            if order is None:
+                yield from reversed(dict.items(mapping))
+            else:
+                # Pickle visits linked order even when guards use storage positions.
+                storage = list(dict.items(mapping))
+                yield from (storage[index] for index in reversed(order))
+
+        while pending:
+            value = pending.pop()
+            typ = type(value)
+            obj_id = id(value)
+            visit = (obj_id, obj_id in self._whole_compared_values)
+            if typ is int or typ is str or visit in seen:
+                continue
+            seen.add(visit)
+            if obj_id in self.missing_values or obj_id in self.empty_values:
+                continue
+            linked_order = None
+            if typ is list or typ is set or typ is collections.deque:
+                mutable_entries.append((value, gc.get_referents(value)))
+                if typ is collections.deque:
+                    deque_bounds.append((value, value.maxlen))
+            elif issubclass(typ, dict):
+                dict_versions.append((value, dict_version(value)))
+                if issubclass(typ, collections.OrderedDict):
+                    linked_order = _ordered_dict_order(value)
+                    if linked_order is None:
+                        self._defer_reductions = True
+                        break
+                    linked_orders.append((value, linked_order))
+            elif typ is bytearray:
+                buffers.append((value, bytes(value)))
+            opaque: list[Any] = []
+            reducer_state = None
+            if typ is types.MappingProxyType:
+                # A custom copy may reveal a constructor dependency absent from the backing mapping.
+                if (cached := self._constructor_reductions.get(obj_id)) is None:
+                    reduced = type(self)._unpickle_mapping_proxy, (value.copy(),)
+                    cached = self._constructor_reductions[obj_id] = value, reduced, None
+                if obj_id in self._whole_compared_values:
+                    self._retain_required_state(cached[1][1], late_copy=late_copy)
+                pending.extend(cached[1][1])
+            elif (referents := self._registered_reduction_state(value)) is not None:
+                reducer_state = referents
+                opaque.extend(referents)
+            elif (prune := obj_id in self._pruned_dictionary_ids) or (
+                typ is dict or typ is collections.OrderedDict
+            ):
+                if typ is collections.OrderedDict:
+                    self._default_reducer_objects[obj_id] = value
+                if typ is not dict and typ is not collections.defaultdict:
+                    attrs = vars(value)
+                    state = self._dictionary_state(value, attrs, record=False)
+                    pending.extend(
+                        (attrs,) if state is attrs else reversed(state.values())
+                    )
+                for key, item in reversed_entries(value, linked_order):
+                    if not prune or not self._can_prune_value(item):
+                        pending.append(item)
+                    pending.append(key)
+                if typ is collections.defaultdict:
+                    pending.append(value.default_factory)
+            elif typ is _ORDERED_DICT_ITERATOR_TYPE:
+                # Reducing an aliased OrderedDict iterator can invoke its key callbacks.
+                self._defer_reductions = True
+                break
+            elif id(typ) in _PICKLE_REDUCED_BUILTIN_TYPE_IDS or typ is type(
+                iter({}.items())
+            ):
+                # A later item slot can consume this same iterator. Save its current position.
+                reduced = value.__reduce__()
+                reducer_state = self._reduction_state(reduced)
+                self._constructor_reductions[obj_id] = value, reduced, reducer_state
+            elif typ is types.FunctionType or issubclass(typ, torch.Tensor):
+                pending.extend(reversed(tuple(self._constructor_referents(value))))
+            elif typ is list or typ is tuple or typ is collections.deque:
+                if typ is collections.deque:
+                    self._default_reducer_objects[obj_id] = value
+                pending.extend(reversed(value))
+            elif typ is set or typ is frozenset:
+                pending.extend(reversed(tuple(value)))
+            elif issubclass(typ, torch.nn.Module):
+                if not self._keep(value):
+                    continue
+                if not isinstance(value, torch.nn.parallel.DistributedDataParallel):
+                    policy = _pickle_state(value, base=torch.nn.Module)
+                    if policy is _PickleState.OPAQUE:
+                        reducer_state = self._external_reduction_state(value)
+                        self._retain_required_state(reducer_state, late_copy=late_copy)
+                if reducer_state is None:
+                    pending.extend(reversed(tuple(self._constructor_referents(value))))
+            elif self._can_prune_instance(value) and not issubclass(
+                typ, (dict, list, set, tuple, frozenset)
+            ):
+                self._default_reducer_objects[obj_id] = value
+                attrs = vars(value)
+                dict_versions.append((attrs, dict_version(attrs)))
+                pruned = self._unguarded_attributes(value)
+                for key, item in reversed(dict.items(attrs)):
+                    if key not in pruned:
+                        pending.append(item)
+                    pending.append(key)
+            elif self._instance_package(value) is not None:
+                policy = self._instance_policies.get(obj_id) or _pickle_state(value)
+                if policy is not _PickleState.OPAQUE:
+                    refs = gc.get_referents(value)
+                    # The default pickle protocol reads Python slots directly.
+                    mutable_entries.append((value, refs))
+                elif obj_id in self._instance_policies:
+                    self._retain_required_state((value,), late_copy=late_copy)
+                else:
+                    opaque.extend(gc.get_referents(value))
+                # A reducer can obtain constructor arguments from outside the instance.
+                # Inspect the reduction pickle will use and reuse it during the dump.
+                reducer_state = self._external_reduction_state(value)
+                if policy is _PickleState.OPAQUE:
+                    if obj_id in self._instance_policies:
+                        self._retain_required_state(reducer_state, late_copy=late_copy)
+                    else:
+                        opaque.extend(reducer_state)
+                elif (
+                    issubclass(typ, dict)
+                    and inspect.getattr_static(value, "items") is dict.items
+                ):
+                    # Default reduction writes dictionary items before the saved slots.
+                    pending.extend(reversed(reducer_state[2:]))
+                    for key, item in reversed(dict.items(value)):
+                        pending.extend((item, key))
+                    pending.extend(reversed(reducer_state[:2]))
+                    continue
+                elif (
+                    issubclass(typ, list)
+                    and inspect.getattr_static(typ, "__iter__") is list.__iter__
+                ):
+                    pending.extend(reversed(reducer_state[2:]))
+                    pending.extend(list.__reversed__(value))
+                    pending.extend(reversed(reducer_state[:2]))
+                    continue
+            elif issubclass(typ, (list, tuple, set, frozenset, dict)) or typ in (
+                types.MethodType,
+                types.BuiltinMethodType,
+                types.MethodWrapperType,
+                types.SimpleNamespace,
+                types.CellType,
+            ):
+                pending.extend(gc.get_referents(value))
+            if reducer_state is not None:
+                reduced = self._constructor_reductions[obj_id][1]
+                if (
+                    linked_order
+                    and len(reducer_state) == 4
+                    and type(setter := reducer_state[2]) is types.MethodType
+                    and setter.__func__
+                    is type(self)._restore_ordered_dict_state.__func__
+                    and reducer_state[3][1]
+                ):
+                    # Our reducer restores storage positions, but child callbacks see linked order.
+                    pending.extend(reversed(reducer_state[2:]))
+                    for key, item in reversed_entries(value, linked_order):
+                        pending.extend((item, key))
+                    pending.extend(reversed(reducer_state[:2]))
+                    reducer_state = None
+                elif isinstance(reduced, tuple) and any(
+                    items is not None for items in reduced[3:5]
+                ):
+                    # A pickle callback can mutate an earlier sibling while consuming
+                    # these items. Serialize them in the actual pickle stream.
+                    self._defer_reductions = True
+                    break
+            # Promote dependencies before visiting the reducer's arguments so a
+            # previously pruned dictionary is traversed with its final contents.
+            if opaque:
+                for dependency in self._constructor_state(opaque, dependencies):
+                    key = id(dependency)
+                    pruned_value = (
+                        key in self.missing_values or key in self.empty_values
+                    )
+                    if late_copy or pruned_value or key in self._pruned_dictionary_ids:
+                        self._retain_required_state((dependency,), late_copy=late_copy)
+
+            if reducer_state is not None:
+                pending.extend(reversed(reducer_state))
+
+        if late_copy and self._defer_reductions:
+            raise torch._dynamo.exc.PackageError(
+                "Cannot defer pickle item callbacks after pruning guard state"
+            )
+        if (
+            any(dict_version(mapping) != version for mapping, version in dict_versions)
+            or any(
+                _ordered_dict_order(value) != order for value, order in linked_orders
+            )
+            or any(value != original for value, original in buffers)
+            or any(value.maxlen != bound for value, bound in deque_bounds)
+            or any(
+                len(original) != len(current)
+                or any(a is not b for a, b in zip(original, current))
+                for value, original in mutable_entries
+                for current in (gc.get_referents(value),)
+            )
+        ):
+            raise torch._dynamo.exc.PackageError(
+                "A pickle callback changed previously visited guard state"
+            )
+
+    def _kept_element(self, value: object) -> bool:
+        return self._keep(value) or id(value) in self._verbatim_elements
+
+    def _can_prune_value(self, value: object) -> bool:
+        return not (
+            self._kept_element(value)
+            or id(value) in self._whole_compared_values
+            or _is_shared_constant(value)
+        )
+
+    def _dictionary_state(self, obj: Any, state: Any, *, record: bool = True) -> Any:
+        if state is None or id(obj) not in self._pruned_dictionary_ids:
+            return state
+        if type(state) is dict and state is vars(obj) and not self._keep(state):
+            if pruned := self._unguarded_attributes(obj):
+                if record:
+                    self._dropped_state[id(obj)] = obj
+                missing = self._missing("unguarded attribute")
+                return {k: missing if k in pruned else v for k, v in state.items()}
+        return state
+
+    def _dictionary_items(self, value: dict[Any, Any]) -> Iterator[tuple[Any, Any]]:
+        for key, item in dict.items(value):
+            if id(value) in self._pruned_dictionary_ids and self._can_prune_value(item):
+                self._dropped_state[id(value)] = value
+                item = self._missing("unguarded dictionary value")
+            yield key, item
+
+    def _prune_local_scope(self, local_scope: dict[str, Any]) -> None:
+        """Prune unused pytree leaves without following discarded dictionary slots."""
+        pending: list[Any] = [local_scope]
+        seen: set[int] = set()
+        while pending:
+            leaves = pytree.tree_iter(
+                pending.pop(), is_leaf=lambda v: id(v) in self._pruned_dictionary_ids
+            )
+            for leaf in leaves:
+                if id(leaf) in self._pruned_dictionary_ids:
+                    if id(leaf) not in seen:
+                        seen.add(id(leaf))
+                        pending.extend(
+                            v for v in dict.values(leaf) if not self._can_prune_value(v)
+                        )
+                    continue
+                if inspect.ismethod(leaf) and hasattr(leaf, "__self__"):
+                    base = leaf.__self__
+                    if self._can_prune_value(base):
+                        try:
+                            type(base).__new__(type(base))
+                            self.empty_values[id(base)] = base
+                        except Exception:
+                            pass
+                elif self._can_prune_value(leaf):
+                    self.missing_values[id(leaf)] = leaf
+
     def _keep_container_verbatim(self, container: object) -> bool:
         """Whether a function container (__defaults__/__dict__/...) is carried whole
         rather than pruned per value; the rule and its reasons are in the Note
@@ -4505,6 +5052,8 @@ class GuardsStatePickler(FunctionPicklerBase):
         # also in guard_tree_values today (EQUALS_MATCH registers the value it
         # reads), but the failure mode of that second invariant breaking would
         # be the silent forever-miss this rule exists to prevent.
+        if self._defer_reductions:
+            return True
         if type(container) is tuple:
             return id(container) in self.value_guarded_containers
         if type(container) is dict:
@@ -4681,13 +5230,23 @@ class GuardsStatePickler(FunctionPicklerBase):
     # than as the sentinel, and this hook keeps that precedence.
     _PRUNED_CONTAINER_TYPES = frozenset({list, dict, set, bytearray})
 
-    def persistent_id(self, obj: object) -> int | str | None:
+    def persistent_id(
+        self, obj: object
+    ) -> _DictionaryItemsSnapshot | dict[Any, Any] | str | None:
+        # CPython bypasses reducer_override for an exact dict. All references
+        # use the same snapshot, including back-references in its own items.
+        if (
+            type(obj) is dict
+            and (snapshot := self._dict_snapshots.get(id(obj))) is not None
+        ):
+            return snapshot
         if (
             type(obj) in self._PRUNED_CONTAINER_TYPES
             and id(obj) in self.missing_values
             and id(obj) not in self.empty_values
             and id(obj) not in self._verbatim_elements
         ):
+            self._dropped_state[id(obj)] = obj
             return _PRUNED_VALUE_PID
         return None
 
@@ -4698,6 +5257,7 @@ class GuardsStatePickler(FunctionPicklerBase):
         import sympy
 
         if id(obj) in self.empty_values:
+            self._dropped_state[id(obj)] = obj
             return type(obj).__new__, (type(obj),)
 
         if obj is _thread.LockType:
@@ -4711,7 +5271,11 @@ class GuardsStatePickler(FunctionPicklerBase):
             return type(self)._unpickle_code, (SerializedCode.from_code_object(obj),)
 
         if id(obj) in self.missing_values:
+            self._dropped_state[id(obj)] = obj
             return _Missing, ("missing values",)
+
+        if (cached := self._constructor_reductions.get(id(obj))) is not None:
+            return cached[1]
 
         if type(obj) is types.BuiltinMethodType and isinstance(obj.__self__, type):
             method = _native_method_metadata(obj)
@@ -4730,7 +5294,10 @@ class GuardsStatePickler(FunctionPicklerBase):
 
         if (
             issubclass(type(obj), collections.OrderedDict)
-            and type(obj) not in copyreg.dispatch_table
+            and (
+                id(obj) in self._default_reducer_objects
+                or type(obj) not in copyreg.dispatch_table
+            )
             and inspect.getattr_static(obj, "__reduce__")
             is collections.OrderedDict.__reduce__
             and inspect.getattr_static(obj, "__reduce_ex__")
@@ -4750,7 +5317,7 @@ class GuardsStatePickler(FunctionPicklerBase):
                 # Native pickle may accept raw dict writes on an unguarded value.
                 return NotImplemented
             if not preserve_storage and order != tuple(range(dict.__len__(obj))):
-                if id(obj) not in self.guard_tree_values:
+                if not self._keep(obj):
                     return NotImplemented
                 raise torch._dynamo.exc.PackageError(
                     "Cannot preserve OrderedDict storage order with custom "
@@ -4759,24 +5326,37 @@ class GuardsStatePickler(FunctionPicklerBase):
             reduced = obj.__reduce__()
             state = vars(obj) if type(obj) is collections.OrderedDict else reduced[2]
             actual_attrs = vars(obj)
+            state = self._dictionary_state(obj, state)
             adopt_attrs = state is actual_attrs or (
                 isinstance(state, tuple)
                 and tuple.__len__(state) == 2
                 and tuple.__getitem__(state, 0) is actual_attrs
             )
+            items = reduced[4]
+            if preserve_storage:
+                items = (
+                    self._dictionary_items(obj)
+                    if id(obj) in self._pruned_dictionary_ids
+                    else iter(dict.items(obj))
+                )
             return (
                 reduced[0],
                 reduced[1],
                 (state, order if preserve_storage else (), adopt_attrs),
                 reduced[3],
-                iter(dict.items(obj)) if preserve_storage else reduced[4],
+                items,
                 type(self)._restore_ordered_dict_state,
             )
+
+        if id(obj) in self._pruned_dictionary_ids:
+            reduced = obj.__reduce_ex__(_GUARDS_PROTOCOL)
+            state = self._dictionary_state(obj, reduced[2])
+            return (*reduced[:2], state, reduced[3], self._dictionary_items(obj))
 
         if isinstance(obj, torch.Tensor) and obj.device.type != "meta":
             from torch.utils._python_dispatch import is_traceable_wrapper_subclass
 
-            if id(obj) not in self.guard_tree_values:
+            if not self._keep(obj):
                 return _Missing, ("tensor guard tree",)
 
             if is_traceable_wrapper_subclass(obj):
@@ -4857,7 +5437,7 @@ class GuardsStatePickler(FunctionPicklerBase):
             )
 
         elif isinstance(obj, torch.nn.Module):
-            if id(obj) not in self.guard_tree_values:
+            if not self._keep(obj):
                 return _Missing, ("module guard tree",)
 
             # A module with its own __setstate__ (RNNBase indexes _all_weights)
@@ -4877,7 +5457,7 @@ class GuardsStatePickler(FunctionPicklerBase):
                 # at load, so refuse here, a bypass, rather than save it.
                 for name in obj._unpicklable_attrs:
                     attr = obj.__dict__.get(name)
-                    if attr is not None and id(attr) in self.guard_tree_values:
+                    if attr is not None and self._keep(attr):
                         raise torch._dynamo.exc.PackageError(
                             f"a guard reads DistributedDataParallel.{name}, which does not pickle"
                         )
@@ -4912,7 +5492,7 @@ class GuardsStatePickler(FunctionPicklerBase):
             return obj._torch_unpickler, (obj._torch_handler_name,)
 
         elif _is_nested_named_tuple_type(obj):
-            if id(obj) in self.guard_tree_values and _resolves_by_reference(obj):
+            if self._keep(obj) and _resolves_by_reference(obj):
                 return NotImplemented
             return type(self)._unpickle_named_tuple_type, (obj.__name__, obj._fields)
 
@@ -4928,8 +5508,11 @@ class GuardsStatePickler(FunctionPicklerBase):
                 f"Cannot serialize {type(obj).__name__} {obj} (node: {obj.node})"
             )
 
-        elif isinstance(obj, types.MappingProxyType):
-            return type(self)._unpickle_mapping_proxy, (obj.copy(),)
+        elif type(obj) is types.MappingProxyType:
+            if self._defer_reductions:
+                return type(self)._unpickle_mapping_proxy, (obj.copy(),)
+            self._retain_dict_aliases((obj,), late_copy=True)
+            return self._constructor_reductions[id(obj)][1]
 
         elif isinstance(
             obj, (types.MethodDescriptorType, types.ClassMethodDescriptorType)
@@ -4984,7 +5567,7 @@ class GuardsStatePickler(FunctionPicklerBase):
             # stream local, a FAKE_SCRIPT_TYPE_MATCH on a process-group local)
             # would otherwise load as a sentinel the rebuilt guard can never
             # match, so it is refused by name.
-            if id(obj) in self.guard_tree_values:
+            if self._keep(obj):
                 raise torch._dynamo.exc.PackageError(
                     f"a guard reads a {type(obj).__name__}, which cannot be serialized"
                 )
@@ -5005,7 +5588,7 @@ class GuardsStatePickler(FunctionPicklerBase):
                 # resolves to a different one -- so rebuild a guarded function by
                 # value and prune an unguarded one, rather than fall through and
                 # fail the dump with pickle's PicklingError (a bypass).
-                if id(obj) not in self.guard_tree_values:
+                if not self._keep(obj):
                     return _Missing, ("fqn mismatch",)
                 return self._reduce_function_by_value(obj)
         elif inspect.ismethod(obj):
@@ -5019,7 +5602,7 @@ class GuardsStatePickler(FunctionPicklerBase):
         if hasattr(torch.distributed, "distributed_c10d") and isinstance(
             obj, torch.distributed.distributed_c10d.Work
         ):
-            if id(obj) not in self.guard_tree_values:
+            if not self._keep(obj):
                 return _Missing, ("distributed_c10d.Work",)
 
         if isinstance(obj, torch.nn.attention.SDPBackend):
@@ -5053,19 +5636,7 @@ class GuardsStatePickler(FunctionPicklerBase):
                     )
                 return type(self)._unpickle_fsdp_module_type, (original_type,)
 
-        if (
-            id(obj) in self.guard_tree_values
-            and not inspect.isclass(obj)
-            and not inspect.ismodule(obj)
-            and not inspect.isroutine(obj)
-            and not isinstance(obj, (torch.nn.Module, torch.Tensor))
-            and type(obj).__module__.partition(".")[0] != "torch"
-            and _pickles_from_dict(type(obj))
-            and not hasattr(type(obj), "__slots__")
-            # Last: on some objects (functools.partial) it creates __dict__.
-            and hasattr(obj, "__dict__")
-            and id(obj) not in self._whole_compared_values
-        ):
+        if self._can_prune_instance(obj):
             # A guarded user object (a train pipeline, a wrapper holding a
             # dataloader) would otherwise be pickled whole, so one unguarded
             # unpicklable attribute takes the frame down. Last, so the specific
@@ -5077,6 +5648,7 @@ class GuardsStatePickler(FunctionPicklerBase):
             # attribute and need it at load.
             pruned = self._unguarded_attributes(obj)
             if pruned:
+                self._dropped_state[id(obj)] = obj
                 missing = self._missing("unguarded attribute")
                 state = {k: missing if k in pruned else v for k, v in vars(obj).items()}
                 # Swap only the state: a dict or list subclass's default reduce
@@ -5084,6 +5656,8 @@ class GuardsStatePickler(FunctionPicklerBase):
                 rv = obj.__reduce_ex__(2)
                 return (*rv[:2], state, *rv[3:])
 
+        if id(obj) in self._default_reducer_objects:
+            return obj.__reduce_ex__(_GUARDS_PROTOCOL)
         return NotImplemented
 
     @classmethod
@@ -5144,9 +5718,21 @@ class GuardsStatePickler(FunctionPicklerBase):
             carried[name] = self._prune(value, "unguarded tensor attribute")
         return carried or None
 
+    def _can_prune_instance(self, obj: Any) -> bool:
+        return (
+            not self._defer_reductions
+            and self._instance_policies.get(id(obj)) is _PickleState.DEFAULT
+            and id(obj) not in self._whole_compared_values
+            and id(obj) not in self._module_dependencies
+            and inspect.getattr_static(type(obj), "__slots__", None) is None
+            # A dictionary subclass may reduce itself before its members.
+            and type(getattr(obj, "__dict__", None)) is dict
+        )
+
     def _prune_unguarded_attributes(self, obj: Any) -> None:
         for attr in self._unguarded_attributes(obj).values():
-            self.missing_values[id(attr)] = attr
+            if id(attr) not in self._module_dependencies:
+                self.missing_values[id(attr)] = attr
 
     def _unguarded_attributes(self, obj: Any) -> dict[str, Any]:
         """The ``__dict__`` values nothing guards, which are prunable.
@@ -5158,7 +5744,7 @@ class GuardsStatePickler(FunctionPicklerBase):
         What an nn.Module itself reads back at load stays: the containers in
         _NN_MODULE_STATE_ATTRS. Precondition: the caller has checked that
         unpickling obj reads nothing but its ``__dict__`` back (nn.Module's
-        __setstate__, or ``_pickles_from_dict``), since any other hook may read
+        __setstate__, or the default pickle protocol), since any other hook may read
         anything.
         """
         unguarded = {}
@@ -5167,15 +5753,9 @@ class GuardsStatePickler(FunctionPicklerBase):
                 continue
             if name in _NN_MODULE_STATE_ATTRS:
                 continue
-            if id(attr) in self.guard_tree_values:
-                continue
             if callable(attr):
                 continue
-            if _is_shared_constant(attr):
-                continue
-            if id(attr) in self._verbatim_elements:
-                continue
-            if id(attr) in self._whole_compared_values:
+            if not self._can_prune_value(attr):
                 continue
             unguarded[name] = attr
         return unguarded
@@ -5367,29 +5947,15 @@ def pickle_guards_state(
     buf = io.BytesIO()
     empty_values = {}
     missing_values = {}
-    guard_tree_values = builder.guard_tree_values
+    guard_tree_values = dict(builder.guard_tree_values)
 
     # Anything raised while walking or dumping the state means a guarded value
     # cannot be serialized, which is a bypass (an error under
     # strict_precompile), never a compiler crash. A PackageError raised inside
-    # reducer_override already carries its message. tree_leaves is inside the
+    # reducer_override already carries its message. tree_iter is inside the
     # try too: it recurses into the local values, so a deep pytree in a local
     # overflows there rather than in dump.
     try:
-        leaves = pytree.tree_leaves(state.output_graph.local_scope)
-        for leaf in leaves:
-            if inspect.ismethod(leaf) and hasattr(leaf, "__self__"):
-                base = leaf.__self__
-                if id(base) not in guard_tree_values:
-                    try:
-                        type(base).__new__(type(base))
-                        empty_values[id(base)] = base
-                    except:  # noqa: E722
-                        pass
-            elif id(leaf) not in guard_tree_values and not _is_shared_constant(leaf):
-                # TODO See if we have lift this branch as the first one.
-                # Prune more objects in pytree hierarchy.
-                missing_values[id(leaf)] = leaf
         pickler = GuardsStatePickler(
             guard_tree_values,
             empty_values,
@@ -5399,18 +5965,27 @@ def pickle_guards_state(
             protocol=_GUARDS_PROTOCOL,
         )
 
-        if all(
-            torch.compiler.keep_portable_guards_unsafe(
-                [
-                    make_guard_filter_entry(guard, builder)
-                    for guard in state.output_graph.guards
-                ]
-            )
-        ):
-            # Prune more values in AOT precompile when complex pickling
-            # structure is not needed.
-            state.output_graph.guard_on_key_order = set()
-            state.output_graph.global_scope = {}
+        required_dicts: dict[int, dict[Any, Any]] = {}
+        for source in state.output_graph.guard_on_key_order:
+            value = builder.get(source)
+            if isinstance(value, dict):
+                required_dicts[id(value)] = value
+            while True:
+                guard_tree_values[id(value)] = value
+                if not isinstance(source, ChainedSource):
+                    break
+                source = source.base
+                value = builder.get(source)
+        for value in state.output_graph.local_scope.values():
+            if issubclass(type(value), dict):
+                required_dicts[id(value)] = cast(dict[Any, Any], value)
+        pickler.prune_scopes(
+            state.output_graph.local_scope,
+            state.output_graph.global_scope,
+            required_dicts.values(),
+            modes=state.output_graph.torch_function_mode_stack,
+            annotation=state.output_graph.fx_annotation,
+        )
 
         pickler.dump(state)
     except torch._dynamo.exc.PackageError:
@@ -5772,6 +6347,12 @@ class CheckFunctionManager:
                 used_local_vars.add(name)
 
         output_graph_guards_state = output_graph.dump_guards_state()
+        # Retain sources whose object has a kept manager, including aliased bases.
+        retained_order_sources = {
+            source
+            for source in output_graph_guards_state.guard_on_key_order
+            if id(builder.get(source)) in builder.dict_guard_manager_ids
+        }
 
         def is_class_attribute_source(source: Source) -> bool:
             while isinstance(source, ChainedSource):
@@ -5844,7 +6425,7 @@ class CheckFunctionManager:
             else:
                 prune_variable(guard.originating_source)
 
-        for source in output_graph.guard_on_key_order:
+        for source in retained_order_sources:
             prune_variable(source)
 
         def normalize_create_fn(x: Callable[..., None]) -> Callable[..., None]:
@@ -5901,6 +6482,13 @@ class CheckFunctionManager:
             ].items()  # type: ignore[attr-defined]
             if k in self.used_builtin_vars
         }
+        if all(
+            torch.compiler._portable_guard_flags(
+                make_guard_filter_entry(guard, builder) for guard in sorted_guards
+            )
+        ):
+            retained_order_sources.clear()
+            global_scope_state.clear()
         output_graph_guards_state = dataclasses.replace(
             output_graph_guards_state,
             local_scope={
@@ -5921,6 +6509,7 @@ class CheckFunctionManager:
                     for guard in sorted_guards
                 )
             ),
+            guard_on_key_order=retained_order_sources,
             input_source_to_sizes_strides=pytree.tree_map(
                 convert_int_to_concrete_values,
                 output_graph_guards_state.input_source_to_sizes_strides,

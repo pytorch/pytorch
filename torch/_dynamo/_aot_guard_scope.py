@@ -59,10 +59,7 @@ def _guard_source_globals(output_graph: "OutputGraphGuardsState") -> set[str]:
     # is D, whose every other key the graph would then read live and unchecked.
     # get_global_source_name would walk such a source up to D.
     # guard_on_key_order is deliberately not unioned in, even though a
-    # dict-order check roots a global: guard_filter_fn never prunes that set, so
-    # a name only it contributes is precisely a name no surviving guard checks
-    # the value of. On the default aot_compile filter, which drops every global
-    # guard, an iterated global dict is exactly that shape.
+    # dict-order check roots a global: it selects a manager without certifying values.
     # Narrower than the serialized global_scope for the same reason: the
     # serializer also fills that from a ShapeEnvSource guard's shape_env_sources
     # and from DUPLICATE_INPUT's source_b -- names whose value no guard checks,
@@ -78,7 +75,7 @@ def _guard_source_globals(output_graph: "OutputGraphGuardsState") -> set[str]:
 
 
 def _recorded_guard_globals(guards_state: "GuardsState") -> set[str]:
-    """Every global name the kept guards read at check time."""
+    """Global names needed to rebuild or check retained guards, including dictionary order."""
     # Wider than their originating_sources: the serialized global_scope is the
     # serializer's own record of the names the kept guards resolve, so it also
     # carries a DUPLICATE_INPUT's source_b and a cpp-form SHAPE_ENV guard's

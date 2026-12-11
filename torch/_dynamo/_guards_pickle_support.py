@@ -3,20 +3,30 @@ What ``GuardsStatePickler`` (``torch/_dynamo/guards.py``) may prune from a
 guards-state snapshot and what it must keep.
 
 ``_live_builtins`` stands in for the loading process's ``builtins.__dict__``.
-``_is_shared_constant``, ``_pickles_from_dict``, ``_get_unsupported_types``,
+``_is_shared_constant``, ``_pickle_state``, ``_get_unsupported_types``,
 ``_FAKE_TENSOR_OWNED_ATTRIBUTES`` and ``_NN_MODULE_STATE_ATTRS`` decide which
 objects and attributes an unguarded reference may be pruned from.
 """
 
 import builtins
+import collections
 import copyreg
+import dis
+import enum
 import functools
 import inspect
+import types
 import weakref
-from typing import Any
+from typing import Any, cast
 
 import torch
+from torch._C._dynamo import is_generic_getattr
 from torch._dynamo._function_pickler import FunctionPicklerBase
+from torch._dynamo.utils import (
+    has_custom_metaclass_accessor,
+    iter_mro_static_attrs,
+    iter_mro_static_dicts,
+)
 from torch._subclasses.fake_tensor import (
     _FAKE_TENSOR_CONSTRUCTOR_IGNORED_STATE_ATTRS,
     FakeTensor,
@@ -82,20 +92,100 @@ def _get_unsupported_types() -> tuple[type, ...]:
     return ret
 
 
-def _pickles_from_dict(cls: type) -> bool:
-    """Whether pickle rebuilds an instance of cls by restoring its ``__dict__``,
-    with no hook that could read a pruned attribute (an Enum member's
-    ``__reduce_ex__`` passes ``_value_`` to the class, for one)."""
-    object_getstate = getattr(object, "__getstate__", None)
-    return (
-        cls not in copyreg.dispatch_table
-        and cls.__reduce_ex__ is object.__reduce_ex__
-        and cls.__reduce__ is object.__reduce__
-        and getattr(cls, "__getstate__", None) is object_getstate
-        and not hasattr(cls, "__setstate__")
-        and not hasattr(cls, "__getnewargs_ex__")
-        and not hasattr(cls, "__getnewargs__")
-    )
+_RETURN_OPCODES = {op for name, op in dis.opmap.items() if name.startswith("RETURN")}
+
+
+class _PickleState(enum.Enum):
+    DEFAULT = enum.auto()
+    MEMBERS = enum.auto()
+    OPAQUE = enum.auto()
+
+
+@functools.lru_cache(maxsize=32)
+def _namedtuple_pickle_code(
+    fields: tuple[str, ...],
+) -> tuple[types.CodeType, types.CodeType]:
+    template = cast(Any, collections.namedtuple)("_Record", fields, rename=True)
+    return template.__new__.__code__, template.__getnewargs__.__code__
+
+
+def _pickle_state(value: object, *, base: type = object) -> _PickleState:
+    """Which state reconstruction can inspect beyond explicitly guarded values."""
+    cls = type(value)
+    lookup = inspect.getattr_static
+    ordered = base is object and issubclass(cls, collections.OrderedDict)
+    meta = type(cls)
+    if meta is not type and (
+        next(iter_mro_static_attrs(meta, "__eq__"), None) is not object.__eq__
+        or has_custom_metaclass_accessor(cls, "__dict__")
+        or has_custom_metaclass_accessor(cls, "__mro__")
+        or (
+            ordered
+            and next(iter_mro_static_attrs(meta, "__call__")) is not type.__call__
+        )
+    ):
+        return _PickleState.OPAQUE
+    if any(cls is t for t in copyreg.dispatch_table):
+        return _PickleState.OPAQUE
+    for base_cls, namespace in iter_mro_static_dicts(cls):
+        if "__dict__" in namespace and (
+            type(desc := namespace["__dict__"]) is not types.GetSetDescriptorType
+            or desc.__name__ != "__dict__"
+            or base_cls is functools.partial  # vars() would change nested partials
+            or (desc.__objclass__ is not object and desc.__objclass__ is not base_cls)
+        ):
+            return _PickleState.OPAQUE
+    if (
+        base is object
+        and lookup(cls, "__slots__", None) is not None
+        and lookup(cls, "__setattr__") is not object.__setattr__
+    ):
+        return _PickleState.OPAQUE
+    if issubclass(cls, dict):
+        dict_base = collections.OrderedDict if ordered else dict
+        methods = ("__new__", "__setitem__") + (("__init__",) if ordered else ())
+        if any(lookup(cls, name) is not getattr(dict_base, name) for name in methods):
+            return _PickleState.OPAQUE
+    protocol_base = collections.OrderedDict if ordered else base
+    hooks = ("__getstate__", "__setstate__", "__getnewargs_ex__")
+    for name in ("__reduce__", "__reduce_ex__", *hooks):
+        expected = getattr(protocol_base, name, None)
+        if lookup(value, name, None) is not expected:
+            return _PickleState.OPAQUE
+    if base is object:
+        if not is_generic_getattr(cls):
+            # BUILD can obtain a setter from __getattr__ only if the fallback can return.
+            fallback = lookup(cls, "__getattr__", None)
+            if (
+                lookup(cls, "__getattribute__") is not object.__getattribute__
+                or lookup(cls, "__new__") is not object.__new__
+                or type(fallback) is not types.FunctionType
+                or not _RETURN_OPCODES.isdisjoint(fallback.__code__.co_code[::2])
+            ):
+                return _PickleState.OPAQUE
+    elif lookup(value, "__getattribute__") is not base.__getattribute__:
+        return _PickleState.OPAQUE
+    if (newargs := lookup(value, "__getnewargs__", None)) is not None:
+        # A generated namedtuple repacks fields; custom constructors may inspect them.
+        new = lookup(cls, "__new__")
+        fields = lookup(cls, "_fields", None)
+        if (
+            type(fields) is tuple
+            and all(type(field) is str for field in fields)
+            and type(newargs) is types.FunctionType
+            and newargs.__globals__ is vars(collections)
+            and all(cell.cell_contents is tuple for cell in newargs.__closure__ or ())
+            and type(new) is staticmethod
+            and type(func := new.__func__) is types.FunctionType
+            and dict.get(func.__globals__, "_tuple_new") is tuple.__new__
+            and lookup(cls, "__iter__", None) is tuple.__iter__
+            and lookup(cls, "__len__", None) is tuple.__len__
+        ):
+            new_code, args_code = _namedtuple_pickle_code(fields)
+            if func.__code__ == new_code and newargs.__code__ is args_code:
+                return _PickleState.MEMBERS
+        return _PickleState.OPAQUE
+    return _PickleState.DEFAULT
 
 
 def _is_shared_constant(value: Any) -> bool:
@@ -120,6 +210,19 @@ def _is_shared_constant(value: Any) -> bool:
     if inspect.isclass(value) and FunctionPicklerBase._fqn_resolves(value):
         return True
     return FunctionPicklerBase._is_literal(value)
+
+
+def _can_prune_dict_values(value: object) -> bool:
+    cls = type(value)
+    if cls is dict or cls is collections.defaultdict:
+        return cls is dict or cls not in copyreg.dispatch_table
+    base = collections.OrderedDict if issubclass(cls, collections.OrderedDict) else dict
+    return (
+        issubclass(cls, dict)
+        and _pickle_state(value) is _PickleState.DEFAULT
+        and inspect.getattr_static(cls, "__slots__", None) is None
+        and inspect.getattr_static(value, "items") is base.items
+    )
 
 
 # What a loaded nn.Module reads on ORDINARY attribute access, so pruning it
