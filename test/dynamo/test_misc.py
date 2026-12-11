@@ -20641,11 +20641,8 @@ A.last
         self.assertEqual(fn(t), expected)
         compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
 
-        # Rebinding the materialized sourceless cell remains unsupported.
-        with self.assertRaisesRegex(
-            torch._dynamo.exc.Unsupported, "Write to immutable cell"
-        ):
-            compiled_fn(t)
+        self.assertEqual(compiled_fn(t), expected)
+        self.assertEqual(compiled_fn(t), expected)
 
     @torch._dynamo.config.patch(enable_trace_load_build_class=True)
     def test_return___build_class__(self):
