@@ -45,7 +45,7 @@ from torch.testing._internal.common_utils import (
     TEST_WITH_DEV_DBG_ASAN,
     TestCase,
 )
-from torch.utils._triton import has_triton
+from torch.utils._triton import has_triton_for_device
 
 
 if not dist.is_available():
@@ -228,9 +228,10 @@ class TestFSDPUseOrigParamsMultipleParamGroups(FSDPTest):
             raise ValueError(f"Invalid string: {sharding_strategy_str}")
         return sharding_strategy
 
-    @unittest.skipIf(not has_triton(), "Inductor needs triton")
     @skip_if_lt_x_gpu(2)
     def test_fsdp_compile(self, device):
+        if not has_triton_for_device(device):
+            self.skipTest("Inductor needs Triton on the selected device")
         self.run_subtests(
             {
                 "sharding_strategy": [
@@ -1502,7 +1503,7 @@ NUM_SIZE0_TENSORS = 1000
 class TestMultiTensorApply(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
-    def test_multi_tensor_apply_size0_tensors_cuda(self, device):
+    def test_multi_tensor_apply_size0_tensors(self, device):
         size0_tensors = [
             torch.empty(0, device=device) for _ in range(NUM_SIZE0_TENSORS)
         ]
