@@ -91,6 +91,7 @@ from ..utils import (
     is_safe_constant,
     is_torch_class,
     istype,
+    lazily_unpack,
     no_keywords,
     numpy_operator_wrapper,
     proxy_args_kwargs,
@@ -112,7 +113,7 @@ from .base import (
 )
 from .constant import ConstantVariable, FakeIdVariable
 from .dicts import ConstDictVariable, DictItemsVariable, DictKeysVariable
-from .hashable import ordered_key_iteration
+from .hashable import guard_key_collisions, ordered_key_iteration
 from .lists import BaseListVariable, ListVariable, TupleIteratorVariable, TupleVariable
 from .misc import CellVariable, NullVariable, StringFormatVariable
 from .object_protocol import (
@@ -2577,6 +2578,40 @@ class BuiltinVariable(TypeVariable):
             return VariableTracker.build(tx, dir(arg.as_python_constant()))
         return None
 
+    def call__frozendict_fromkeys(
+        self,
+        tx: "InstructionTranslatorBase",
+        seed: VariableTracker,
+        iterable: VariableTracker,
+        value: VariableTracker,
+        /,
+    ) -> VariableTracker:
+        storage = ConstDictVariable({}, mutation_type=ValueMutationNew())
+        storage.dict_update(tx, [seed], {}, container_name="frozendict")
+        if pyanydict_checkexact(iterable) or pyanyset_checkexact(iterable):
+            if isinstance(iterable, ConstDictVariable):
+                iterable.install_dict_order_guard(tx)
+            keys = (
+                iterable.fromkeys_keys(tx)
+                if pyanyset_checkexact(iterable)
+                else iterable.materialize_keys()
+            )
+            guard_key_collisions(storage.items, keys)
+            # CPython pre-sizes the result before comparing colliding keys.
+            if storage.items:
+                populated = polyfills._frozendict_fromkeys(
+                    torch._frozendict(storage.items), keys, value
+                )
+                storage.items = dict(populated)
+            else:
+                storage.items = dict.fromkeys(keys, value)
+        else:
+            # A key hash can advance this same iterator.
+            for key in lazily_unpack(tx, iterable, allow_fast_path=False):
+                hashed = storage._lookup_key(tx, key, container_name="frozendict")
+                storage.items[hashed] = value
+        return variables.FrozenDictVariable.create(storage)
+
     def call_zip(
         self,
         tx: "InstructionTranslatorBase",
@@ -3949,10 +3984,22 @@ class FrozenDictBuiltinVariable(TypeVariable):
             result = self.call_function(tx, args[1:], kwargs)
             return variables.FrozenDictVariable.create(result.storage)
         if name == "fromkeys":
-            return variables.FrozenDictVariable.frozen_deferred_operator(
-                self, tx, args, kwargs
-            )
+            return self.fromkeys(tx, args, kwargs)
         return super().call_method(tx, name, args, kwargs)
+
+    def fromkeys(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        no_keywords(tx, "frozendict.fromkeys", kwargs)
+        check_positional(tx, "fromkeys", len(args), 1, 2)
+        return tx.inline_user_function_return(
+            VariableTracker.build(tx, polyfills.frozendict_fromkeys),
+            [self, *args],
+            kwargs,
+        )
 
 
 class IterBuiltinVariable(BuiltinVariable):

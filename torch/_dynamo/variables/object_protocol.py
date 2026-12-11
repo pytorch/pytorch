@@ -20,7 +20,7 @@ import types
 import typing
 from collections.abc import Callable, Generator
 from functools import lru_cache, partial
-from typing import cast, NoReturn, TYPE_CHECKING
+from typing import Any, cast, NoReturn, TYPE_CHECKING
 from typing_extensions import TypeIs
 
 import torch
@@ -34,6 +34,7 @@ from torch._C._dynamo import (
     PySequenceSlots,
     PyTypeSlots,
 )
+from torch._guards import CompileContext
 from torch._library.fake_class_registry import FakeScriptObject
 from torch.fx.experimental.symbolic_shapes import guard_or_false
 
@@ -62,6 +63,7 @@ from ..source import (
     GetItemSource,
     GlobalSource,
     is_constant_source,
+    is_from_local_source,
     is_from_skip_guard_source,
     ObjectHashSource,
     Source,
@@ -71,6 +73,7 @@ from ..source import (
     WeakRefCallSource,
 )
 from ..utils import (
+    common_constant_types,
     get_type_mro_no_user_code,
     has_custom_metaclass_accessor,
     iter_mro_static_attrs,
@@ -2428,6 +2431,72 @@ def generic_richcompare_bool(
     return generic_richcompare(tx, v, w, op)
 
 
+def _has_intrinsic_hash(value_type: type) -> bool:
+    # Mutable types can change __hash__; module instances can change __class__.
+    return (
+        type_is_immutable(value_type)
+        and not issubclass(value_type, types.ModuleType)
+        and mro_lookup(value_type, "__hash__") is object.__hash__
+    )
+
+
+def has_unsafe_hash(value: Any) -> bool:
+    seen = set()
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if id(item) in seen:
+            continue
+        seen.add(id(item))
+        kind = type(item)
+        if kind is tuple or kind is frozenset:
+            pending.extend(item)
+        elif torch._has_frozendict and kind is torch._frozendict:
+            for pair in torch._frozendict.items(item):
+                pending.extend(pair)
+        elif not (
+            type_is_immutable(kind)
+            and (
+                any(kind is literal for literal in common_constant_types)
+                or _has_intrinsic_hash(kind)
+            )
+        ):
+            # Mutable types, including enums, can change their stored hashes.
+            return True
+    return False
+
+
+def check_hash_inputs(value: Any, *, check_history: bool = False) -> bool:
+    """Guard hash inputs and report whether user code may participate in their hash."""
+    from .dicts import _guard_nan_key
+
+    found = False
+
+    def visit(item: VariableTracker) -> None:
+        nonlocal found
+        item = item.realize()
+        if isinstance(
+            item,
+            (
+                variables.UserDefinedObjectVariable,
+                variables.UserDefinedClassVariable,
+            ),
+        ):
+            found |= not _has_intrinsic_hash(item.python_type())
+        elif isinstance(item, ConstantVariable):
+            found |= has_unsafe_hash(item.value)
+            if check_history:
+                _guard_nan_key(item)
+        elif check_history and isinstance(
+            item, (variables.TensorVariable, variables.PythonModuleVariable)
+        ):
+            # These instances can change __class__ after their hash was cached.
+            found = True
+
+    VariableTracker.visit(visit, value)
+    return found
+
+
 def generic_hash_impl(
     tx: "InstructionTranslatorBase", obj: VariableTracker
 ) -> tuple[int, bool]:
@@ -2438,6 +2507,93 @@ def generic_hash_impl(
     and HashableTracker (which just needs the int).
     """
     return obj.tp_hash_impl(tx)
+
+
+def portable_hash_capture(tx: "InstructionTranslatorBase") -> bool:
+    context = CompileContext.try_get()
+    return torch._has_frozendict and (
+        tx.output.package is not None
+        or tx.export
+        or bool(context and context.is_aot_capture)
+    )
+
+
+def check_portable_hash(tx: "InstructionTranslatorBase", obj: VariableTracker) -> None:
+    """Check a Python-visible hash before embedding it in a portable artifact."""
+    if not portable_hash_capture(tx) or not isinstance(
+        obj,
+        (
+            variables.FrozenDictVariable,
+            variables.FrozensetVariable,
+            variables.TupleVariable,
+            variables.SliceVariable,
+            variables.MappingProxyVariable,
+            variables.FrozenDataClassVariable,
+        ),
+    ):
+        return
+
+    # Inspect actual hash inputs without rehashing keys or invoking user callbacks.
+    pending: list[VariableTracker] = [obj]
+    seen: set[int] = set()
+    has_frozendict = has_process_local_hash = False
+    while pending:
+        item = pending.pop().realize()
+        if id(item) in seen:
+            continue
+        seen.add(id(item))
+        storage_type = None
+        if isinstance(item, variables.FrozenDictVariable):
+            storage_type = torch._frozendict
+            has_frozendict = True
+            pending.extend(key.vt for key in item.items)
+            pending.extend(item.items.values())
+        elif isinstance(item, variables.MappingProxyVariable):
+            pending.append(item.dv_dict)
+        elif (
+            isinstance(item, variables.FrozenDataClassVariable)
+            and item.hash_fields is not None
+        ):
+            pending.extend(item.hash_fields)
+        elif isinstance(item, (variables.TupleVariable, variables.SliceVariable)):
+            storage_type = tuple if isinstance(item, variables.TupleVariable) else slice
+            pending.extend(item.items)
+        elif isinstance(item, variables.FrozensetVariable):
+            storage_type = frozenset
+            pending.extend(key.vt for key in item.items)
+        elif ConstantVariable.is_constant_vt(item):
+            leaf = item.value
+            kind = type(leaf)
+            # A numeric leaf can itself have been folded from a process-dependent hash.
+            if not item.is_bytecode_literal and (
+                item.source is None
+                or not is_from_local_source(item.source, only_allow_input=True)
+            ):
+                has_process_local_hash = True
+            if kind is float or kind is complex:
+                has_process_local_hash |= leaf != leaf  # NaNs hash by identity.
+            elif kind is str or kind is bytes:
+                has_process_local_hash |= bool(leaf)
+            else:
+                has_process_local_hash |= (
+                    leaf is not None and kind is not int and kind is not bool
+                )
+        else:
+            has_process_local_hash = True
+        if storage_type is not None and isinstance(
+            item, variables.UserDefinedObjectVariable
+        ):
+            # An override can mix process-specific state into otherwise portable contents.
+            has_process_local_hash |= (
+                mro_lookup(item.python_type(), "__hash__") is not storage_type.__hash__
+            )
+        if has_frozendict and has_process_local_hash:
+            unimplemented(
+                gb_type="Process-dependent frozendict hash in a compiled artifact",
+                context="specializing a frozendict hash",
+                explanation="The hash can differ in the loading process. Embedding its value would change the result.",
+                hints=["Pass the computed hash as an input to the compiled function."],
+            )
 
 
 def generic_hash(
@@ -2451,7 +2607,7 @@ def generic_hash(
     may only be used internally, for example as dictionary keys.
     """
     from .builder import SourcelessBuilder
-    from .constant import ConstantVariable, FakeValueKind
+    from .constant import FakeValueKind
 
     if isinstance(obj, variables.WeakRefVariable):
         # Hashing a live weakref mutates its cache. A direct return can emit the
@@ -2482,7 +2638,19 @@ def generic_hash(
                 frame = frame.parent
         unimplemented_identity("hashing a weak reference can populate its cached hash")
 
+    if (
+        type(obj) is variables.TupleVariable
+        and tx.f_code.co_name == "__hash__"
+        and tx.f_code.co_argcount
+        and portable_hash_capture(tx)
+        and isinstance(
+            receiver := tx.symbolic_locals.get(tx.f_code.co_varnames[0]),
+            variables.FrozenDataClassVariable,
+        )
+    ):
+        receiver.record_hash_fields(tx, obj)
     h, is_fake = generic_hash_impl(tx, obj)
+    check_portable_hash(tx, obj)
     if (
         is_fake
         and isinstance(obj, variables.UserDefinedObjectVariable)

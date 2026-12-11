@@ -5,9 +5,11 @@ import enum
 import gc
 import io
 import operator
+import time
 import types
 import unittest
 from collections import defaultdict, namedtuple, OrderedDict
+from dataclasses import dataclass, field, fields
 from unittest.mock import Mock, patch
 
 import torch
@@ -15,6 +17,7 @@ import torch._dynamo.test_case
 import torch.utils._pytree as python_pytree
 from torch._dynamo.symbolic_convert import InstructionTranslator
 from torch._dynamo.testing import CompileCounter
+from torch._dynamo.variables import dicts
 from torch._dynamo.variables.builder import SourcelessBuilder
 from torch._dynamo.variables.hashable import BuiltinMethodKeyTracker
 from torch._dynamo.variables.lazy import LazyCache
@@ -41,6 +44,35 @@ parametrize_pytree_module = parametrize(
 
 
 _Point = namedtuple("_Point", ["x", "y"])
+
+
+@dataclass(frozen=True)
+class _FrozenHashBox:
+    value: object
+
+
+@dataclass(frozen=True)
+class _HashFields:
+    value: int
+    note: object = field(hash=False)
+    ignored: object = field(compare=False)
+    tag: int = field(compare=False, hash=True)
+
+
+class _PropertyHashBox(_FrozenHashBox):
+    @property
+    def derived(self):
+        return hash("process-local-salt")
+
+    def __hash__(self):
+        return hash((self.derived,))
+
+
+class _ClassHashBox(_FrozenHashBox):
+    salt = hash("process-local-salt")
+
+    def __hash__(self):
+        return hash((self.salt,))
 
 
 class _ChangingHashKey:
@@ -168,9 +200,86 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         mapping = builtins.frozendict(a=1)
         self.assertEqual(torch.compile(fn, backend="eager")(x, mapping), fn(x, mapping))
 
-    @parametrize("mapping_input", [False, True])
+    @parametrize("construct", [False, True])
+    @parametrize("empty", [False, True])
+    def test_repr_and_str(self, construct, empty):
+        def fn(x, mapping):
+            if construct:
+                mapping = builtins.frozendict(mapping)
+            return x + 1, repr(mapping), str(mapping), mapping.__repr__()
+
+        contents = {} if empty else {"b": [1, 2], 3: "a'b\\c"}
+        mapping = contents if construct else builtins.frozendict(contents)
+        x = torch.ones(1)
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x, mapping),
+            fn(x, mapping),
+        )
+
+    @parametrize("construct", [False, True])
+    def test_repr_recursive(self, construct):
+        def fn(x, mapping):
+            if construct:
+                values = []
+                mapping = builtins.frozendict(a=values)
+                values.append(mapping)
+            return x + 1, repr(mapping), str(mapping)
+
+        values = []
+        mapping = builtins.frozendict(a=values)
+        values.append(mapping)
+        x = torch.ones(1)
+        expected = fn(x, mapping)
+        self.assertEqual(expected[1], "frozendict({'a': [frozendict({...})]})")
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x, mapping), expected
+        )
+
+    def test_repr_custom_children(self):
+        class Child:
+            def __repr__(self):
+                return "child"
+
+        def fn(x):
+            child = Child()
+            mapping = builtins.frozendict({child: builtins.frozendict(a=child)})
+            return x + 1, repr(mapping), str(mapping)
+
+        x = torch.ones(1)
+        expected = fn(x)
+        self.assertEqual(expected[1], "frozendict({child: frozendict({'a': child})})")
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x), expected
+        )
+
+    def test_repr_child_returns_str_subclass(self):
+        class Text(str):
+            __slots__ = ()
+
+            def __format__(self, spec):
+                raise AssertionError("unexpected __format__")
+
+        class Child:
+            def __init__(self, text):
+                self.text = text
+
+            def __repr__(self):
+                return self.text
+
+        def fn(x, mapping):
+            return x + 1, repr(mapping)
+
+        child = Child(Text("example"))
+        mapping = builtins.frozendict(a=child)
+        x = torch.ones(1)
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x, mapping),
+            fn(x, mapping),
+        )
+
+    @parametrize("operation", ["mapping", "pairs", "fromkeys"])
     @parametrize("key_error", ["unhashable", "custom", "subclass"])
-    def test_constructor_key_type_errors(self, mapping_input, key_error):
+    def test_constructor_and_fromkeys_key_type_errors(self, operation, key_error):
         class KeyTypeError(TypeError):
             pass
 
@@ -193,9 +302,13 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
 
         def fn(x):
             key = [] if key_error == "unhashable" else Key()
-            source = Mapping(key, x) if mapping_input else [(key, x)]
             try:
-                builtins.frozendict(source)
+                if operation == "mapping":
+                    builtins.frozendict(Mapping(key, x))
+                elif operation == "pairs":
+                    builtins.frozendict([(key, x)])
+                else:
+                    builtins.frozendict.fromkeys([key], x)
             except TypeError as error:
                 return x + 1, type(error), error.args
             return x - 1, None, ()
@@ -757,6 +870,7 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
                 ("__new__", (getattr(builtins, "frozendict", dict), {}, {})),
                 name="new_extra",
             ),
+            ("copy", ({},)),
             ("get", ()),
             ("keys", ()),
             ("keys", ({},)),
@@ -868,6 +982,58 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(key.calls, calls)
         self.assertEqual(torch.compile(fn, backend="eager")(torch.ones(1), mapping), 2)
         self.assertEqual(key.calls, calls)
+
+    @parametrize("base", [types.ModuleType, torch.Tensor])
+    def test_constructed_cached_hash_class_change(self, base):
+        class Changed(base):
+            def __hash__(self):
+                return object.__hash__(self) + 1
+
+        value = (
+            types.ModuleType(__name__) if base is types.ModuleType else torch.ones(1)
+        )
+
+        def fn(x, value):
+            mapping = builtins.frozendict(value=value)
+            hash(mapping)
+            return x + 1, mapping
+
+        x = torch.ones(1)
+        with self.assertRaisesRegex(torch._dynamo.exc.Unsupported, "stored key hashes"):
+            torch.compile(fn, backend="eager", fullgraph=True)(x, value)
+        actual = torch.compile(fn, backend="eager")(x, value)
+        expected = fn(x, value)
+        self.assertEqual(actual[0], expected[0])
+        value.__class__ = Changed
+        self.assertEqual(hash(actual[1]), hash(expected[1]))
+
+    @parametrize("base", [object, type, types.ModuleType, torch.Tensor])
+    def test_cached_hash_restored_identity_hash(self, base):
+        class Key(base):
+            def __hash__(self):
+                return object.__hash__(self) + 1
+
+        if base is type:
+            key = Key("Key", (), {})
+        elif base is types.ModuleType:
+            key = Key(__name__)
+        else:
+            key = Key()
+        mapping = builtins.frozendict(value=key)
+        cached_hash = hash(mapping)
+        if base is type or base is object:
+            Key.__hash__ = object.__hash__
+        else:
+            key.__class__ = base
+
+        def fn(x, mapping):
+            return x + (hash(mapping) == cached_hash)
+
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager")(x, mapping), fn(x, mapping))
+        torch._dynamo.reset()
+        with self.assertRaisesRegex(torch._dynamo.exc.Unsupported, "cached a hash"):
+            torch.compile(fn, backend="eager", fullgraph=True)(x, mapping)
 
     @parametrize(
         "key_type, field",
@@ -1308,10 +1474,55 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         with self.assertRaisesRegex(TypeError, "does not support item assignment"):
             proxy["a"] = x
 
+    @parametrize("base_type", [dict, OrderedDict, defaultdict])
+    @parametrize("iterable_type", [list, dict, set, frozenset])
+    def test_fromkeys_dict_constructor_returns_frozendict(
+        self, base_type, iterable_type
+    ):
+        class Mapping(base_type):
+            def __new__(cls, data=(("seed", 5),)):
+                return builtins.frozendict(data)
+
+        def fn(x, keys):
+            return Mapping.fromkeys(keys, x + 1)
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x = torch.randn(3)
+        for keys in ([-1, -2, -1], [-2, -1, -1]):
+            if iterable_type is dict:
+                keys = dict.fromkeys(keys)
+            else:
+                keys = iterable_type(keys)
+            result = compiled(x, keys)
+            self.assertIs(type(result), builtins.frozendict)
+            self.assertEqual(list(result), ["seed", *dict.fromkeys(keys)])
+            self.assertEqual(result, fn(x, keys))
+        self.assertEqual(counter.frame_count, 2)
+
     @parametrize("mapping_type", [dict, OrderedDict, defaultdict])
     @parametrize("name", ["__eq__", "__ne__", "__or__", "__ror__"])
-    @parametrize("subclass", [False, True])
-    def test_dict_descriptors(self, mapping_type, name, subclass):
+    def test_dict_descriptors(self, mapping_type, name):
+        def fn(x):
+            op = getattr(mapping_type, name)
+            return (
+                x + 1,
+                op(mapping_type(a=x), builtins.frozendict(a=x)),
+                op(mapping_type(a=x), builtins.frozendict(b=x)),
+                op(mapping_type(a=x), builtins.frozendict(b=x + 1)),
+            )
+
+        x = torch.randn(3)
+        expected = fn(x)
+        actual = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertEqual(actual, expected)
+        if mapping_type is not dict and name in ("__or__", "__ror__"):
+            self.assertIs(type(actual[-1]), mapping_type)
+            self.assertEqual(list(actual[-1].items()), list(expected[-1].items()))
+
+    @parametrize("mapping_type", [dict, OrderedDict, defaultdict])
+    @parametrize("name", ["__eq__", "__ne__", "__or__", "__ror__"])
+    def test_dict_descriptors_frozen_subclass_fallback(self, mapping_type, name):
         class Mapping(builtins.frozendict):
             pass
 
@@ -1319,8 +1530,8 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
             return x + 1, getattr(mapping_type, name)(mapping_type(a=x), mapping)
 
         x = torch.randn(3)
-        mapping = (Mapping if subclass else builtins.frozendict)(a=x)
-        with self.assertRaisesRegex(torch._dynamo.exc.Unsupported, "frozendict"):
+        mapping = Mapping(a=x)
+        with self.assertRaises(torch._dynamo.exc.Unsupported):
             torch.compile(fn, backend="eager", fullgraph=True)(x, mapping)
         self.assertEqual(torch.compile(fn, backend="eager")(x, mapping), fn(x, mapping))
 
@@ -1421,6 +1632,24 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
                 x, builtins.frozendict(x=edge)
             )
 
+    def test_dunder_dict_union(self):
+        class Holder:
+            def __init__(self, x):
+                self.a = x
+                self.b = x + 1
+
+        def fn(obj, x):
+            return obj.__dict__ | builtins.frozendict(b=x + 2, c=x)
+
+        x = torch.randn(3)
+        obj = Holder(x)
+        result = torch.compile(fn, backend="eager", fullgraph=True)(obj, x)
+        self.assertEqual(result, fn(obj, x))
+        self.assertIs(type(result), dict)
+        self.assertEqual(list(result), ["a", "b", "c"])
+        self.assertIs(result["a"], obj.a)
+        self.assertIs(result["c"], x)
+
     def test_missing_key_exception(self):
         def fn(x):
             mapping = builtins.frozendict(a=x)
@@ -1432,34 +1661,883 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         x = torch.randn(3)
         self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
 
-    def test_constructed_hash_requires_operators(self):
+    def test_constructed_hash_membership(self):
         def fn(x):
             return x + 1, builtins.frozendict(a=1) in {builtins.frozendict(a=1)}
 
         x = torch.ones(1)
-        with self.assertRaisesRegex(
-            torch._dynamo.exc.Unsupported, "frozendict operators"
-        ):
-            torch.compile(fn, backend="eager", fullgraph=True)(x)
-        self.assertEqual(torch.compile(fn, backend="eager")(x), fn(x))
+        counter = CompileCounter()
+        self.assertEqual(
+            torch.compile(fn, backend=counter, fullgraph=True)(x), (x + 1, True)
+        )
+        self.assertEqual(counter.frame_count, 1)
 
-    @parametrize("base_type", [dict, OrderedDict, defaultdict])
-    def test_fromkeys_dict_constructor_returns_frozendict(self, base_type):
-        class Mapping(base_type):
-            def __new__(cls, data=()):
+    @parametrize("other_type", [dict, getattr(builtins, "frozendict", dict)])
+    def test_equality_unequal_values(self, other_type):
+        def fn(x):
+            left = builtins.frozendict(a=1, b=2)
+            right = other_type(a=1, b=3)
+            return x + 1, left == right, right == left, left != right, right != left
+
+        x = torch.randn(3)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    @parametrize(
+        "iterable_type", [dict, getattr(builtins, "frozendict", dict), set, frozenset]
+    )
+    def test_fromkeys_container_inputs(self, iterable_type):
+        def fn(x, keys):
+            result = builtins.frozendict.fromkeys(keys, x + 1)
+            return result, list(result)
+
+        x = torch.randn(3)
+        keys = iterable_type({"b": 0, "a": 1})
+        result = torch.compile(fn, backend="eager", fullgraph=True)(x, keys)
+        self.assertEqual(result, fn(x, keys))
+        self.assertIs(type(result[0]), builtins.frozendict)
+        self.assertIs(result[0]["a"], result[0]["b"])
+
+    def test_fromkeys_mutated_set(self):
+        def fn(x, keys):
+            keys.add(1)
+            keys.add(2)
+            result = builtins.frozendict.fromkeys(keys)
+            return x + next(iter(result)), tuple(result)
+
+        x = torch.ones(1)
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x, {7}),
+            fn(x, {7}),
+        )
+
+    @torch._dynamo.config.patch(allow_unspec_int_on_nn_module=True)
+    def test_fromkeys_observes_hook_keys(self):
+        def fn(x, module):
+            detached = builtins.frozendict.fromkeys(module._forward_hooks)
+            return x + (9 in detached)
+
+        x = torch.ones(1)
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True, dynamic=True)
+        for key in (2, 9, 2):
+            module = torch.nn.Identity()
+            module._forward_hooks = {key: lambda mod, args, output: output}
+            self.assertEqual(compiled(x, module), fn(x, module))
+        self.assertEqual(counter.frame_count, 2)
+
+    @parametrize("seeded", [False, True])
+    def test_fromkeys_presizes_for_colliding_keys(self, seeded):
+        class Key:
+            def __init__(self, index, hash_value, calls):
+                self.index = index
+                self.hash_value = hash_value
+                self.calls = calls
+
+            def __hash__(self):
+                return self.hash_value
+
+            def __eq__(self, other):
+                if isinstance(other, Key):
+                    self.calls.append((self.index, other.index))
+                return False
+
+        class Mapping(dict):
+            def __new__(cls, data=((-1, 0),)):
                 return builtins.frozendict(data)
 
         def fn(x):
-            return Mapping.fromkeys("ab", x)
+            calls = []
+            keys = [Key(i, h, calls) for i, h in enumerate((2, 42, 42, 42, 16, 42))]
+            source = dict.fromkeys(keys)
+            calls.clear()
+            cls = Mapping if seeded else builtins.frozendict
+            result = cls.fromkeys(source)
+            return x + len(result), tuple(calls)
 
         x = torch.ones(1)
-        with self.assertRaisesRegex(
-            torch._dynamo.exc.Unsupported, "_frozendict_fromkeys"
-        ):
-            torch.compile(fn, backend="eager", fullgraph=True)(x)
-        result = torch.compile(fn, backend="eager")(x)
-        self.assertIs(type(result), builtins.frozendict)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    def test_fromkeys_after_bulk_set_update(self):
+        def fn(x, keys, other):
+            keys.update(other)
+            result = builtins.frozendict.fromkeys(keys)
+            return x + next(iter(result)), tuple(result)
+
+        x = torch.ones(1)
+        compiled = torch.compile(fn, backend="eager")
+        self.assertEqual(compiled(x, {0, 1}, {0, 2, 16}), fn(x, {0, 1}, {0, 2, 16}))
+
+    def test_fromkeys_does_not_compare_iterable_type(self):
+        class Meta(type):
+            def __eq__(cls, other):
+                if other is builtins.frozendict:
+                    raise RuntimeError("fromkeys must not compare types")
+                return cls is other
+
+            __hash__ = type.__hash__
+
+        class Keys(list, metaclass=Meta):
+            pass
+
+        def fn(x, keys):
+            return builtins.frozendict.fromkeys(keys, x + 1)
+
+        x = torch.randn(3)
+        keys = Keys(["b", "a"])
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x, keys), fn(x, keys)
+        )
+
+    @parametrize("dict_constructor", [False, True])
+    def test_fromkeys_streams_key_hashes(self, dict_constructor):
+        class Mapping(dict):
+            def __new__(cls, data=()):
+                return builtins.frozendict(data)
+
+        class Key:
+            value = 1
+
+            def __hash__(self):
+                return self.value
+
+        def fn(x):
+            key = Key()
+
+            def keys():
+                yield key
+                key.value = 2
+
+            cls = Mapping if dict_constructor else builtins.frozendict
+            result = cls.fromkeys(keys(), 7)
+            return x + (key in result), key.value
+
+        x = torch.ones(1)
+        self.assertEqual(fn(x), (x, 2))
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    def test_fromkeys_preserves_iterator_position(self):
+        class Key:
+            def __hash__(self):
+                next(self.iterator, None)
+                return 1
+
+        def fn(x):
+            key = Key()
+            key.iterator = iter([key, "skipped"])
+            mapping = builtins.frozendict.fromkeys(key.iterator, 7)
+            return x + len(mapping)
+
+        x = torch.ones(1)
+        self.assertEqual(fn(x), x + 1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    def test_copy_and_fromkeys(self):
+        def fn(x):
+            mapping = builtins.frozendict(a=x)
+            fromkeys = mapping.fromkeys(["b", "a", "b"], x + 1)
+            return mapping.copy() is mapping, fromkeys
+
+        x = torch.randn(3)
+        result = torch.compile(fn, backend="eager", fullgraph=True)(x)
         self.assertEqual(result, fn(x))
+        self.assertTrue(result[0])
+        self.assertEqual(list(result[1]), ["b", "a"])
+        self.assertIs(result[1]["a"], result[1]["b"])
+
+    def test_union_empty_hook_registry_identity(self):
+        frozen = builtins.frozendict(v=1)
+
+        def fn(x, module):
+            result = frozen | module._forward_hooks
+            return x + 1, result, result is frozen
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x = torch.ones(1)
+        for kind in (dict, OrderedDict, dict):
+            module = torch.nn.Identity()
+            module._forward_hooks = kind()
+            actual = compiled(x, module)
+            self.assertEqual(actual, fn(x, module))
+            self.assertIs(actual[1] is frozen, kind is dict)
+        self.assertEqual(counter.frame_count, 2)
+
+    @parametrize("mapping_type", [OrderedDict, defaultdict])
+    @parametrize("reverse", [False, True])
+    @parametrize("direct", [False, True])
+    def test_union_preserves_mutable_mapping_type(self, mapping_type, reverse, direct):
+        def fn(x):
+            mapping = (
+                defaultdict(int, a=x)
+                if mapping_type is defaultdict
+                else mapping_type(a=x)
+            )
+            frozen = builtins.frozendict(a=x + 1, b=x + 2)
+            if direct:
+                return mapping.__ror__(frozen) if reverse else mapping.__or__(frozen)
+            return frozen | mapping if reverse else mapping | frozen
+
+        x = torch.randn(3)
+        expected = fn(x)
+        result = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertIs(type(result), type(expected))
+        self.assertEqual(list(result), list(expected))
+        self.assertEqual(result, expected)
+        if isinstance(expected, defaultdict):
+            self.assertIs(result.default_factory, int)
+
+    def test_defaultdict_union_bypasses_update_override(self):
+        class Mapping(defaultdict):
+            def update(self, *args, **kwargs):
+                raise RuntimeError("union must not call update override")
+
+        def fn(x):
+            return Mapping(int, a=x) | builtins.frozendict(b=x + 1)
+
+        x = torch.randn(3)
+        expected = fn(x)
+        result = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertIs(type(result), Mapping)
+        self.assertIs(result.default_factory, int)
+        self.assertEqual(result, expected)
+
+    @parametrize("operation", [operator.eq, operator.or_])
+    def test_input_dict_with_custom_new(self, operation):
+        class Mapping(dict):
+            def __new__(cls, *args, **kwargs):
+                return super().__new__(cls)
+
+        def fn(x, mapping):
+            frozen = builtins.frozendict(a=x)
+            return x + 1, operation(frozen, mapping)
+
+        x = torch.randn(3)
+        mapping = Mapping(a=x)
+        self.assertEqual(torch.compile(fn, backend="eager")(x, mapping), fn(x, mapping))
+
+    def test_union_and_rebinding(self):
+        def fn(x):
+            left = builtins.frozendict(b=x, a=x + 1)
+            right = {"a": x + 2, "c": x + 3}
+            alias = left
+            left |= right
+            return (
+                left,
+                right | alias,
+                alias,
+                alias | {},
+                builtins.frozendict() | alias,
+                dict.__ror__({}, alias),
+            )
+
+        x = torch.randn(3)
+        result = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertEqual(result, fn(x))
+        self.assertIs(type(result[0]), builtins.frozendict)
+        self.assertIs(type(result[1]), dict)
+        self.assertEqual(list(result[0]), ["b", "a", "c"])
+        self.assertIs(result[2], result[3])
+        self.assertIs(result[2], result[4])
+        self.assertIsNot(result[0], result[2])
+        self.assertIs(type(result[5]), builtins.frozendict)
+        self.assertIsNot(result[5], result[2])
+
+    @parametrize(
+        "operation",
+        [
+            lambda d: d | builtins.frozendict(),
+            lambda d: builtins.frozendict(a=0) | d,
+            lambda d: builtins.frozendict.fromkeys(d),
+        ],
+    )
+    def test_dict_key_guard_invalidation(self, operation):
+        def fn(x, mapping):
+            result = operation(mapping)
+            return x + len(result), tuple(result)
+
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x = torch.randn(3)
+        for mapping in ({}, {"a": 1}, {"a": 2}, {"a": 1, "b": 2}, {"c": 1, "d": 2}):
+            self.assertEqual(compiled(x, mapping), fn(x, mapping))
+        self.assertEqual(counter.frame_count, 4)
+
+    def test_union_preserves_key_comparisons(self):
+        class Key:
+            def __init__(self):
+                self.calls = 0
+
+            def __hash__(self):
+                return 42
+
+            def __eq__(self, other):
+                self.calls += 1
+                return self.calls > 1
+
+        def fn(x):
+            first, second = Key(), Key()
+            mapping = builtins.frozendict([(first, x), (second, x + 1)])
+            mapping = mapping | {"tail": x}
+            return x + len(mapping), first.calls
+
+        x = torch.ones(1)
+        self.assertEqual(fn(x), (x + 3, 1))
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    def test_equality_and_reflection(self):
+        class Reflected:
+            def __eq__(self, other):
+                return len(other) == 2
+
+        def fn(x):
+            mapping = builtins.frozendict(a=x, b=1)
+            same = {"b": 1, "a": x}
+            return (
+                x + (mapping == same),
+                same == mapping,
+                mapping != {"a": x},
+                mapping == Reflected(),
+            )
+
+        x = torch.randn(3)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    @parametrize("dict_side", [None, "left", "right"])
+    @parametrize("change_hash", [False, True])
+    def test_equality_preserves_stored_key_hashes(self, dict_side, change_hash):
+        class Key:
+            def __init__(self):
+                self.value = 1
+                self.calls = 0
+
+            def __hash__(self):
+                self.calls += 1
+                return self.value
+
+        def fn(x):
+            key = Key()
+            left = {key: 1} if dict_side == "left" else builtins.frozendict([(key, 1)])
+            right = (
+                {key: 1} if dict_side == "right" else builtins.frozendict([(key, 1)])
+            )
+            before = key.calls
+            if change_hash:
+                key.value = 2
+            equal, unequal = left == right, left != right
+            return x + 1, equal, unequal, key.calls - before
+
+        x = torch.randn(3)
+        result = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertEqual(result, fn(x))
+        self.assertEqual(result[1:], (True, False, 0))
+
+    @parametrize("dict_side", [None, "left", "right"])
+    def test_equality_looks_up_each_key_once(self, dict_side):
+        class Key:
+            def __init__(self):
+                self.calls = 0
+
+            def __hash__(self):
+                return 42
+
+            def __eq__(self, other):
+                self.calls += 1
+                return True
+
+        def fn(x):
+            first, second = Key(), Key()
+            left = (
+                {first: 1} if dict_side == "left" else builtins.frozendict([(first, 1)])
+            )
+            right = (
+                {second: 1}
+                if dict_side == "right"
+                else builtins.frozendict([(second, 1)])
+            )
+            equal, unequal = left == right, left != right
+            return x + 1, equal, unequal, first.calls + second.calls
+
+        x = torch.randn(3)
+        result = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertEqual(result, fn(x))
+        self.assertEqual(result[1:], (True, False, 2))
+
+    @parametrize("wrap", [None, tuple, frozenset])
+    def test_converted_mapping_method_key_hash_cannot_escape(self, wrap):
+        def fn(x, mapping):
+            return x + 1, hash(builtins.frozendict(mapping))
+
+        key = time.time if wrap is None else wrap((time.time,))
+        mapping = {key: 1}
+        x = torch.ones(1)
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.Unsupported, "Conversion of compile-time-only hash value"
+        ):
+            torch.compile(fn, backend="eager", fullgraph=True)(x, mapping)
+        torch._dynamo.reset()
+        self.assertEqual(torch.compile(fn, backend="eager")(x, mapping), fn(x, mapping))
+
+    def test_converted_method_key_hash_ignores_receiver_contents(self):
+        def fn(x, mapping):
+            return x + 1, hash(builtins.frozendict(mapping))
+
+        receiver = {"unrelated": object()}
+        mapping = {receiver.get: 1}
+        x = torch.ones(1)
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x, mapping),
+            fn(x, mapping),
+        )
+
+    @parametrize("wrap", [tuple, frozenset])
+    def test_builtin_method_hash_in_frozen_values_cannot_escape(self, wrap):
+        def fn(x):
+            return x + 1, hash(builtins.frozendict(a=wrap((time.time,))))
+
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.Unsupported, "Conversion of compile-time-only hash value"
+        ):
+            torch.compile(fn, backend="eager", fullgraph=True)(torch.ones(1))
+
+    def _assert_aot_hash_rejected(self, compiled, *args):
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.Unsupported, "Process-dependent frozendict hash"
+        ):
+            compiled.aot_compile((args, {}))
+
+    @parametrize(
+        "access",
+        [
+            "hash",
+            "bound",
+            "descriptor",
+            "tuple",
+            "proxy",
+            "set",
+            "slice",
+            "dataclass",
+            "cached",
+        ],
+    )
+    def test_aot_process_dependent_hash(self, access):
+        def fn(x):
+            mapping = builtins.frozendict({(b"a",): 1})
+            if access == "bound":
+                value = mapping.__hash__()
+            elif access == "descriptor":
+                value = builtins.frozendict.__hash__(mapping)
+            elif access == "tuple":
+                value = hash((mapping,))
+            elif access == "proxy":
+                value = hash(mapping.keys().mapping)
+            elif access == "set":
+                value = hash(frozenset((mapping,)))
+            elif access == "slice":
+                value = hash(slice(mapping))
+            elif access == "dataclass":
+                value = hash(_FrozenHashBox(mapping))
+            elif access == "cached":
+                lookup = {mapping: 0}
+                value = hash(mapping) + lookup[mapping]
+            else:
+                value = hash(mapping)
+            return x + value % 4093
+
+        x = torch.tensor(0)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(x), fn(x))
+        self._assert_aot_hash_rejected(compiled, x)
+
+    @parametrize("base", [tuple, frozenset])
+    def test_aot_container_hash_override(self, base):
+        class Key(base):
+            def __hash__(self):
+                return hash("process-local-salt")
+
+        def fn(x, key):
+            return x + hash(builtins.frozendict({1: key})) % 4093
+
+        args = (torch.tensor(0), Key({1: 1}))
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(*args), fn(*args))
+        self._assert_aot_hash_rejected(compiled, *args)
+
+    def test_aot_process_dependent_hash_comparison(self):
+        def fn(x):
+            first = hash(builtins.frozendict(a=time.time)) % 17
+            second = hash(builtins.frozendict(b=time.time)) % 17
+            return x + (first == second)
+
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self._assert_aot_hash_rejected(compiled, torch.tensor(0))
+
+    def test_aot_frozen_hash_of_computed_integer(self):
+        def fn(x):
+            value = hash("process-local-salt")
+            return x + hash(builtins.frozendict({1: value})) % 4093
+
+        x = torch.tensor(0)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(x), fn(x))
+        self._assert_aot_hash_rejected(compiled, x)
+
+    @parametrize("portable", [False, True])
+    def test_dataclass_hash_field_selection(self, portable):
+        def fn(x):
+            salted = builtins.frozendict(a=1)
+            return x + hash(_HashFields(2, salted, salted, 7)) % 4093
+
+        x = torch.tensor(0)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        if portable:
+            compiled = compiled.aot_compile(((x,), {}))
+        self.assertEqual(compiled(x), fn(x))
+
+    @parametrize("salted", [False, True])
+    def test_aot_frozen_hash_of_dataclass(self, salted):
+        def fn(x):
+            key = _FrozenHashBox("a" if salted else 1)
+            return x + hash(builtins.frozendict({1: key})) % 4093
+
+        x = torch.tensor(0)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        if salted:
+            self._assert_aot_hash_rejected(compiled, x)
+        else:
+            self.assertEqual(compiled.aot_compile(((x,), {}))(x), fn(x))
+
+    @parametrize("construct", [False, True])
+    def test_aot_dataclass_hash_reads_property(self, construct):
+        def fn(x, key):
+            if construct:
+                key = _PropertyHashBox(1)
+            return x + hash(builtins.frozendict({1: key})) % 4093
+
+        args = (torch.tensor(0), _PropertyHashBox(1))
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(*args), fn(*args))
+        self._assert_aot_hash_rejected(compiled, *args)
+
+    @parametrize("shadow", [False, True])
+    def test_aot_dataclass_hash_class_attribute(self, shadow):
+        def fn(x):
+            key = _ClassHashBox(1)
+            if shadow:
+                object.__setattr__(key, "salt", 7)
+            return x + hash(builtins.frozendict({1: key})) % 4093
+
+        x = torch.tensor(0)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(x), fn(x))
+        if shadow:
+            self.assertEqual(compiled.aot_compile(((x,), {}))(x), fn(x))
+        else:
+            self._assert_aot_hash_rejected(compiled, x)
+
+    @parametrize("origin", ["input", "computed", "nested_computed"])
+    def test_aot_dataclass_hash_field_origin(self, origin):
+        def fn(x, key):
+            if origin != "input":
+                value = hash("process-local-salt")
+                key = _FrozenHashBox((value,) if origin == "nested_computed" else value)
+            return x + hash(builtins.frozendict({1: key})) % 4093
+
+        args = (torch.tensor(0), _FrozenHashBox(1))
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(*args), fn(*args))
+        if origin == "input":
+            self.assertEqual(compiled.aot_compile((args, {}))(*args), fn(*args))
+        else:
+            self._assert_aot_hash_rejected(compiled, *args)
+
+    @parametrize("conditional", [False, True])
+    def test_aot_custom_dataclass_hash(self, conditional):
+        class Conditional(_FrozenHashBox):
+            def __hash__(self):
+                if hash("salt") % 2:
+                    return super().__hash__()
+                return hash((self.value,))
+
+        class Arithmetic(_FrozenHashBox):
+            def __hash__(self):
+                return super().__hash__() + hash("salt") % 2
+
+        def fn(x, key):
+            return x + hash(builtins.frozendict({1: key})) % 4093
+
+        key = Conditional(1) if conditional else Arithmetic(1)
+        x = torch.tensor(0)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(x, key), fn(x, key))
+        self._assert_aot_hash_rejected(compiled, x, key)
+
+    @parametrize("case", ["inherited", "metadata", "identity"])
+    def test_selected_dataclass_hash(self, case):
+        @dataclass(frozen=True)
+        class Base:
+            value: int
+            note: int = field(hash=False)
+
+        @dataclass(frozen=True, eq=False)
+        class Derived(Base):
+            extra: int
+
+        @dataclass(frozen=True)
+        class Identity:
+            value: int
+            __hash__ = object.__hash__
+
+        def fn(x, key):
+            return x + 1, hash(key), hash(builtins.frozendict({1: key}))
+
+        if case == "inherited":
+            keys = (Derived(3, 4, 9),)
+        elif case == "metadata":
+            fields(Base)[1].hash = True
+            keys = (Base(3, 4),)
+        else:
+            first, second = Identity(3), Identity(3)
+            keys = (first, second, first)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        x = torch.ones(1)
+        for key in keys:
+            self.assertEqual(compiled(x, key), fn(x, key))
+        if case == "identity":
+            Identity.__hash__ = lambda self: 47
+            self.assertEqual(compiled(x, first), fn(x, first))
+
+    def test_aot_stable_hash_and_internal_key_hash(self):
+        def fn(x):
+            lookup = {builtins.frozendict(a=1): 2}
+            value = hash(builtins.frozendict({(1, 2): 3.5}))
+            return x + lookup[builtins.frozendict(a=1)] + value % 4093
+
+        x = torch.tensor(0)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True).aot_compile(
+            ((x,), {})
+        )
+        data = compiled.serialize(compiled).serialized_data
+        restored = torch.compiler.load_compiled_function(io.BytesIO(data))
+        self.assertEqual(restored(x), fn(x))
+
+    def test_hash_and_container_keys(self):
+        def fn(x):
+            left = builtins.frozendict(a=1, b=(2, 3))
+            right = builtins.frozendict(b=(2, 3), a=1)
+            table = {left: x + 1}
+            members = {left}
+            return (
+                hash(left),
+                hash(right),
+                table[right],
+                right in members,
+                hash(left.keys().mapping),
+            )
+
+        x = torch.randn(3)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    @parametrize("value_type", [float, complex, tuple, frozenset])
+    @parametrize("use_key", [False, True])
+    def test_hash_nan_identity_guards(self, value_type, use_key):
+        def make_mapping():
+            value = float("nan")
+            value = (
+                value_type([value])
+                if value_type in (tuple, frozenset)
+                else value_type(value)
+            )
+            return builtins.frozendict({value: 1} if use_key else {"a": value})
+
+        def fn(x, mapping):
+            return x + 1, hash(mapping)
+
+        first, second = make_mapping(), make_mapping()
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x = torch.ones(1)
+        for mapping in (first, second, first):
+            self.assertEqual(compiled(x, mapping), fn(x, mapping))
+        self.assertEqual(counter.frame_count, 2)
+
+    def test_failed_hash_retries_values_in_order(self):
+        calls = []
+
+        class Value:
+            def __init__(self, name):
+                self.name = name
+
+            def __hash__(self):
+                calls.append(self.name)
+                if len(calls) == 2:
+                    raise ValueError("second value")
+                return 7
+
+        def fn(x):
+            mapping = builtins.frozendict(a=Value("a"), b=Value("b"))
+            try:
+                hash(mapping)
+            except ValueError as error:
+                message = str(error)
+            return x + 1, message, hash(mapping), hash(mapping)
+
+        x = torch.ones(1)
+        expected = fn(x)
+        self.assertEqual(calls, ["a", "b", "a", "b"])
+        calls.clear()
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x), expected
+        )
+        self.assertEqual(calls, ["a", "b", "a", "b"])
+
+    @parametrize(
+        "alias",
+        [
+            subtest(lambda t: t, name="direct"),
+            subtest(lambda t: t[:], name="full_slice"),
+            subtest(lambda t: t + (), name="concat_empty"),
+            subtest(lambda t: t * 1, name="repeat_once"),
+            subtest(lambda t: (t[0],), name="distinct"),
+        ],
+    )
+    def test_hash_shared_tuple_value(self, alias):
+        def fn(x):
+            key = _ChangingHashKey()
+            shared = (key,)
+            first = hash(builtins.frozendict(a=shared))
+            second = hash(builtins.frozendict(a=alias(shared)))
+            return x + key.calls, first, second
+
+        x = torch.ones(1)
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        expected = fn(x)
+        for _ in range(2):
+            self.assertEqual(compiled(x), expected)
+        self.assertEqual(counter.frame_count, 1)
+
+    def test_hash_shared_tuple_key(self):
+        depth = 8
+
+        def fn(x):
+            key = (0.5,)
+            for _ in range(depth):
+                key = (key, key)
+            return x + 1, hash(builtins.frozendict([(key, 3)]))
+
+        x = torch.ones(1)
+        with patch.object(dicts, "mro_lookup", wraps=dicts.mro_lookup) as lookup:
+            result = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertEqual(result, fn(x))
+        visits = sum(call.args == (tuple, "__hash__") for call in lookup.call_args_list)
+        self.assertLessEqual(visits, 2 * (depth + 1))
+
+    def test_hash_preexisting_tuple_value(self):
+        def fn(x, shared):
+            return x + 1, hash(builtins.frozendict(a=(shared,)))
+
+        key = _ChangingHashKey()
+        shared = (key,)
+        hash(shared)
+        compiled = torch.compile(fn, backend="eager")
+        x = torch.ones(1)
+        self.assertEqual(compiled(x, shared), fn(x, shared))
+        self.assertEqual(key.calls, 1)
+
+    def test_hash_collisions_and_cache(self):
+        class Key:
+            def __hash__(self):
+                return 42
+
+        class Value:
+            def __init__(self):
+                self.calls = 0
+
+            def __hash__(self):
+                self.calls += 1
+                return 7
+
+        def fn(x):
+            value = Value()
+            mapping = builtins.frozendict([(Key(), value), (Key(), value)])
+            first = hash(mapping)
+            second = hash(mapping)
+            return x + value.calls, first, second
+
+        x = torch.randn(3)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    def test_preexisting_custom_hash_cache(self):
+        class Value:
+            def __init__(self):
+                self.value = 1
+
+            def __hash__(self):
+                return self.value
+
+        value = Value()
+        mapping = builtins.frozendict(a=value)
+        original_hash = hash(mapping)
+        value.value = 2
+
+        def fn(x, mapping):
+            return x + hash(mapping)
+
+        with self.assertRaisesRegex(torch._dynamo.exc.Unsupported, "cached a hash"):
+            torch.compile(fn, backend="eager", fullgraph=True)(torch.ones(1), mapping)
+        self.assertEqual(hash(mapping), original_hash)
+
+    @parametrize("use_key", [False, True])
+    @parametrize("graph_break", [False, True])
+    @parametrize("metaclass", [False, True])
+    def test_custom_hash_reconstruction(self, use_key, graph_break, metaclass):
+        class Value:
+            def __init__(self):
+                self.value = 1
+
+            def __hash__(self):
+                return self.value
+
+        class Meta(type):
+            def __hash__(cls):
+                return cls.value
+
+        class ClassValue(metaclass=Meta):
+            value = 1
+
+        def fn(x):
+            value = ClassValue if metaclass else Value()
+            value.value = 1
+            mapping = builtins.frozendict([(value, 1)] if use_key else [("a", value)])
+            saved_hash = hash(mapping)
+            value.value = 2
+            if graph_break:
+                torch._dynamo.graph_break()
+            return x + 1, mapping, saved_hash
+
+        x = torch.randn(3)
+        if not graph_break:
+            with self.assertRaisesRegex(
+                torch._dynamo.exc.Unsupported, "stored key hashes"
+            ):
+                torch.compile(fn, backend="eager", fullgraph=True)(x)
+        result, mapping, saved_hash = torch.compile(fn, backend="eager")(x)
+        self.assertIs(type(mapping), builtins.frozendict)
+        self.assertEqual(result, x + 1)
+        self.assertEqual(hash(mapping), saved_hash)
+
+    @parametrize("operation", [lambda d: d | [], lambda d: d < {}, lambda d: hash(d)])
+    def test_operator_errors(self, operation):
+        def fn(x):
+            mapping = builtins.frozendict(a=[])
+            try:
+                operation(mapping)
+            except TypeError:
+                return x + 1
+            return x - 1
+
+        x = torch.randn(3)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
 
 
 if __name__ == "__main__":

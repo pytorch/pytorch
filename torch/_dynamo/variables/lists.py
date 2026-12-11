@@ -75,6 +75,7 @@ from .base import (
 from .constant import ConstantVariable
 from .iter import IteratorVariable
 from .object_protocol import (
+    check_hash_inputs,
     generic_getiter,
     generic_richcompare_bool,
     maybe_get_python_type,
@@ -2009,18 +2010,6 @@ class DequeVariable(BaseListVariable):  # noqa: RVT001
 class TupleVariable(BaseListVariable):  # noqa: RVT001
     # PyTuple_Type: https://github.com/python/cpython/blob/v3.13.0/Objects/tupleobject.c#L846
     _cpython_type = tuple
-
-    def tp_richcompare_impl(
-        self,
-        tx: "InstructionTranslatorBase",
-        other: VariableTracker,
-        op: str,
-    ) -> VariableTracker:
-        return self._seq_richcompare(tx, other, op, tuple)
-
-    def python_type(self) -> type[tuple]:  # type: ignore[type-arg]
-        return tuple
-
     _nonvar_fields = {
         "original_tuple",
         "bytecode_constant",
@@ -2035,23 +2024,28 @@ class TupleVariable(BaseListVariable):  # noqa: RVT001
         original_tuple: tuple[Any, ...] | None = None,
         bytecode_constant: tuple[Any, ...] | None = None,
         cached_key_items: list["HashableTracker"] | None = None,
+        cached_hash: tuple[int, bool] | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(items, **kwargs)
         self.original_tuple = original_tuple
         self.bytecode_constant = bytecode_constant
         self.cached_key_items = cached_key_items
+        self.cached_hash = cached_hash
 
     def clone(self, **kwargs: Any) -> VariableTracker:
         if "items" in kwargs:
             kwargs.update(
-                original_tuple=None, bytecode_constant=None, cached_key_items=None
+                original_tuple=None,
+                bytecode_constant=None,
+                cached_key_items=None,
+                cached_hash=None,
             )
         return super().clone(**kwargs)
 
     def check_hash_cache(self, items: list[VariableTracker] | None = None) -> None:
-        if variables.FrozenDictVariable._has_user_hash(
-            self.items if items is None else items
+        if check_hash_inputs(
+            self.items if items is None else items, check_history=True
         ):
             unimplemented(
                 gb_type="Tuple hash cache with user-defined hashes",
@@ -2062,9 +2056,20 @@ class TupleVariable(BaseListVariable):  # noqa: RVT001
             )
 
     def as_proxy(self) -> Any:
-        if self.cached_key_items is not None:
+        if self.cached_key_items is not None or self.cached_hash is not None:
             self.check_hash_cache()
         return super().as_proxy()
+
+    def tp_richcompare_impl(
+        self,
+        tx: "InstructionTranslatorBase",
+        other: VariableTracker,
+        op: str,
+    ) -> VariableTracker:
+        return self._seq_richcompare(tx, other, op, tuple)
+
+    def python_type(self) -> type[tuple]:  # type: ignore[type-arg]
+        return tuple
 
     def as_python_constant(self) -> Any:
         if self.bytecode_constant is not None:
@@ -2139,7 +2144,7 @@ class TupleVariable(BaseListVariable):  # noqa: RVT001
         )
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
-        if self.cached_key_items is not None:
+        if self.cached_key_items is not None or self.cached_hash is not None:
             self.check_hash_cache()
         codegen.foreach(self.items)
         codegen.append_output(create_build_tuple(len(self.items)))
@@ -2183,13 +2188,32 @@ class TupleVariable(BaseListVariable):  # noqa: RVT001
         from .hashable import RawHash
         from .object_protocol import generic_hash_impl
 
+        if sys.version_info >= (3, 14):
+            if self.cached_hash is not None:
+                return self.cached_hash
+            # A sourced tuple can already be hashed. Dict/set keys use a separate
+            # hash path that also tracks builtin-method receiver aliases.
+            if (
+                self.source
+                or self.cached_key_items is not None
+                or type(self) is not TupleVariable
+            ):
+                self.check_hash_cache()
+
         is_fake = False
         raw_hashes = []
         for item in self.items:
             h, fake = generic_hash_impl(tx, item)
             is_fake = is_fake or fake
             raw_hashes.append(RawHash(h))
-        return hash(tuple(raw_hashes)), is_fake
+        result = (hash(tuple(raw_hashes)), is_fake)
+        if (
+            sys.version_info >= (3, 14)
+            and self.source is None
+            and type(self) is TupleVariable
+        ):
+            self.cached_hash = result
+        return result
 
 
 class ByteArrayVariable(VariableTracker):

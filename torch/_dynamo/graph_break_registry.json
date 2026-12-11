@@ -7933,6 +7933,26 @@
       ]
     }
   ],
+  "GB5370": [
+    {
+      "Gb_type": "Unsupported dictionary union storage",
+      "Context": "{type(self)}, {type(other)}",
+      "Explanation": "Dynamo cannot access this dictionary's stored keys and values.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
+  "GB9291": [
+    {
+      "Gb_type": "Preexisting frozendict with user-defined hashes",
+      "Context": "self.python_type_name()",
+      "Explanation": "The builtin may have cached a hash before user-defined keys or values changed. Dynamo cannot inspect that cache.",
+      "Hints": [
+        "Construct the frozendict inside the compiled function."
+      ]
+    }
+  ],
   "GB2104": [
     {
       "Gb_type": "Default factory with unguardable call slot",
@@ -7982,6 +8002,16 @@
       "Explanation": "Dynamo cannot reproduce the iteration order of this set after mutation.",
       "Hints": [
         "Iterate over the set before modifying it."
+      ]
+    }
+  ],
+  "GB6803": [
+    {
+      "Gb_type": "Process-dependent frozendict hash in a compiled artifact",
+      "Context": "specializing a frozendict hash",
+      "Explanation": "The hash can differ in the loading process. Embedding its value would change the result.",
+      "Hints": [
+        "Pass the computed hash as an input to the compiled function."
       ]
     }
   ],

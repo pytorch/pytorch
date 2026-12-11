@@ -692,8 +692,10 @@ def _wrap_hashfunc(
     check_num_args(tx, args, 0)
     from .builder import SourcelessBuilder
     from .constant import ConstantVariable, FakeValueKind
+    from .object_protocol import check_portable_hash
 
     h, is_fake = func(self, tx)
+    check_portable_hash(tx, self)
     if is_fake and self.source is not None:
         # A folded identity hash has no guard, so comparing it could go stale.
         unimplemented(

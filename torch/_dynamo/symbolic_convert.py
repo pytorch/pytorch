@@ -5094,7 +5094,7 @@ class InstructionTranslatorBase(
             self.PUSH_NULL(inst)
 
     def LOAD_SMALL_INT(self, inst: Instruction) -> None:
-        self.push(VariableTracker.build(self, inst.argval))
+        self.push(ConstantVariable.create(inst.argval, is_bytecode_literal=True))
 
     # See
     # https://github.com/python/cpython/blob/f31a89bb901067dd105b00cfa90523cf7ffdbbdd/Python/pylifecycle.c#L881
@@ -5117,7 +5117,11 @@ class InstructionTranslatorBase(
     def LOAD_COMMON_CONSTANT(self, inst: Instruction) -> None:
         if not isinstance(inst.arg, int):
             raise AssertionError("expected LOAD_COMMON_CONSTANT arg to be set to int")
-        self.push(VariableTracker.build(self, self._common_constants[inst.arg]))
+        value = self._common_constants[inst.arg]
+        if ConstantVariable.is_base_literal(value):
+            self.push(ConstantVariable.create(value, is_bytecode_literal=True))
+        else:
+            self.push(VariableTracker.build(self, value))
 
     def is_non_empty_graph(self) -> bool:
         calls = 0
