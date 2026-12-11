@@ -19,9 +19,12 @@ syntax = "proto2";
 package perfetto.protos;
 
 message TrackEvent {
-  // Field range reserved by upstream Perfetto for "extension fields".
-  // Documented at protos/perfetto/trace/track_event/track_event.proto;
-  // we only consume one slot (3092) via kineto_track_event.proto's
-  // extend block.
-  extensions 3000 to 3099;
+  // PyTorch's 50-field slice (3050-3099) of upstream Perfetto's
+  // TrackEvent extension range (3000-9899), documented in
+  // protos/perfetto/trace/track_event/track_event.proto. Restricting the
+  // stub to PyTorch's slice prevents protoc from accepting colliding
+  // field numbers outside 3050-3099 (such as Perfetto's own GpuTrackEvent
+  // fields at 3000-3001). We currently consume one slot (3092) via
+  // kineto_track_event.proto's extend block.
+  extensions 3050 to 3099;
 }
