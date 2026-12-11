@@ -893,6 +893,14 @@ def _unflatten_optim_state_dict(
                         "To load anyway, use StateDictOptions(strict=False)."
                     )
 
+        # A zero-parameter group (or one whose fqns were all filtered out of
+        # the flattened state dict) has no flattened representation: nothing
+        # was saved for it, so there are no hyperparameters to restore. Fill
+        # in the group's current hyperparameters, as optimizer.load_state_dict
+        # replaces each param group with the loaded entry.
+        if not pg_state[-1][_PARAMS]:
+            pg_state[-1].update({k: v for k, v in param_group.items() if k != _PARAMS})
+            continue
         first_param_fqn = cast(list[str], pg_state[-1][_PARAMS])[0]
         for k in param_group:
             if k == _PARAMS:
