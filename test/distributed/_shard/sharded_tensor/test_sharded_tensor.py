@@ -2436,7 +2436,7 @@ class TestShardedTensorFromLocalTensor(ShardedTensorTestBase):
             ]
         )
         st_size = [24, 12]
-        local_tensor = torch.rand(*st_size).to(device_type)
+        local_tensor = torch.rand(*st_size).to(torch.device(device_type, self.rank))
         with self.assertRaisesRegex(ValueError, "do not cover the entire tensor"):
             ShardedTensor._init_from_local_tensor(
                 local_tensor,
@@ -3453,7 +3453,7 @@ class TestShardedTensorCustomOps(ShardedTensorTestBase):
     @skip_if_lt_x_gpu(4)
     def test_custom_op_override(self, device):
         device_type = torch.device(device).type
-        t = torch.rand(10, 10).to(device_type)
+        t = torch.rand(10, 10).to(torch.device(device_type, self.rank))
 
         from torch.distributed._shard.sharding_spec.api import custom_sharding_spec_op
 
@@ -3470,10 +3470,10 @@ class TestShardedTensorCustomOps(ShardedTensorTestBase):
                 f"rank:3/{device_type}:3",
             ],
         )
-        m = torch.nn.Linear(32, 16).to(device_type)
+        m = torch.nn.Linear(32, 16).to(torch.device(device_type, self.rank))
         shard_parameter(m, "weight", spec)
 
-        result = m(torch.rand(15, 32).to(device_type))
+        result = m(torch.rand(15, 32).to(torch.device(device_type, self.rank)))
         self.assertEqual(t, result)
 
 
@@ -3500,6 +3500,7 @@ class TestShardMetadata(ShardedTensorTestBase):
     @with_comms
     def test_shard_metadata_init(self, device):
         pg = dist.distributed_c10d._get_default_group()
+        device_type = torch.device(device).type
 
         md = ShardMetadata([10], [0])
         self.assertIsNone(md.placement)
@@ -3507,11 +3508,11 @@ class TestShardMetadata(ShardedTensorTestBase):
             _parse_and_validate_remote_device(pg, md.placement)
 
         # String placement gets converted by ctor
-        md = ShardMetadata([10], [0], "rank:0/cpu")
-        self.assertEqual(md.placement, _remote_device("rank:0/cpu"))
-        rank, device = _parse_and_validate_remote_device(pg, md.placement)
+        md = ShardMetadata([10], [0], f"rank:0/{device_type}:0")
+        self.assertEqual(md.placement, _remote_device(f"rank:0/{device_type}:0"))
+        rank, parsed_device = _parse_and_validate_remote_device(pg, md.placement)
         self.assertEqual(0, rank)
-        self.assertEqual(device, torch.device("cpu"))
+        self.assertEqual(parsed_device, torch.device(device_type, 0))
 
 
 class TestShardMetadataHost(TestCase):
