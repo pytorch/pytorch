@@ -559,6 +559,27 @@ class _SubclassCompileCheckMixin:
         return fw_compiler.graphs, None
 
 
+class _Plus1Outside(torch.Tensor):
+    """Subclass override that post-processes the op result outside the guard."""
+
+    @classmethod
+    def __torch_function__(cls, func, types, args=(), kwargs=None):
+        with torch._C.DisableTorchFunctionSubclass():
+            out = func(*args, **(kwargs or {}))
+        return out + 1.0 if torch.is_tensor(out) else out
+
+
+class _OpBeforeFunc(torch.Tensor):
+    """Subclass override that runs a real op before delegating to func."""
+
+    @classmethod
+    def __torch_function__(cls, func, types, args=(), kwargs=None):
+        with torch._C.DisableTorchFunctionSubclass():
+            if args and torch.is_tensor(args[0]):
+                torch.mul(args[0], 1.0)
+            return func(*args, **(kwargs or {}))
+
+
 class SubclassTests(_SubclassCompileCheckMixin, torch._dynamo.test_case.TestCase):
     @classmethod
     def tearDownClass(cls):
@@ -621,6 +642,30 @@ class SubclassTests(_SubclassCompileCheckMixin, torch._dynamo.test_case.TestCase
         with unittest.mock.patch("torch._dynamo.config.error_on_recompile", True):
             f(njt1)
             f(njt2)
+
+    @parametrize(
+        "subclass_cls",
+        [
+            subtest(_Plus1Outside, name="plus1_outside_guard"),
+            subtest(_OpBeforeFunc, name="op_before_func"),
+        ],
+    )
+    def test_torch_function_computed_return_with_aot_autograd(self, subclass_cls):
+        # gh-205666: converting a subclass input to a fake must not dispatch its
+        # __torch_function__. `as_subclass` returns a view, so the conversion
+        # reads `_base`; other getters (is_quantized, is_mkldnn, requires_grad,
+        # is_leaf) dispatch too. Before the fix the override's extra op ran on
+        # the real tensor while AOTAutograd's FakeTensorMode was active, so
+        # input conversion failed with "Please convert all Tensors to
+        # FakeTensors first" (and similar dispatch errors for the pre-op case).
+        def fn(x):
+            return x.sin().sum()
+
+        x = torch.tensor([1.0, 2.0], dtype=torch.float64).as_subclass(subclass_cls)
+        torch._dynamo.reset()
+        expected = fn(x)
+        actual = torch.compile(fn, backend="aot_eager", fullgraph=True)(x)
+        self.assertEqual(actual, expected)
 
     def test_base_torch_function_tracing(self):
         def fn(x):

@@ -439,8 +439,11 @@ class MetaTensorDescriber:
             # python test/dynamo/test_subclasses.py -k test_user_overridden_property_unsupported
             # Actually, this means that we have a little bit of a problem
             # here, which is that there is some sensitivity to how exactly an
-            # access is done if you have a __torch_function__ subclass.  Maybe
-            # should disable torch function before doing accesses?
+            # access is done if you have a __torch_function__ subclass.
+            # FakeTensorConverter.from_real_tensor disables subclass dispatch
+            # around this call (gh-205666); other callers, such as
+            # torch/fx/_graph_pickler.py, still do these accesses with dispatch
+            # enabled.
             ndim=t.dim(),
             dtype=t.dtype,
             is_sparse=is_sparse,
