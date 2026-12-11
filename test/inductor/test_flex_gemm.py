@@ -2678,9 +2678,27 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
         "case",
         (
             # QuACK reads tiles per batch; a batch-shared tile is not a bmm capture.
-            ("shared_tile", torch.bmm, lambda acc, t: acc * t, (4, 5), "must match"),
-            ("aux", torch.bmm, lambda acc, t: (acc * t, acc + 1), (2, 1, 5), "aux"),
-            ("baddbmm", torch.baddbmm, lambda acc, t: acc * t, (2, 1, 5), "aten.mm"),
+            (
+                "shared_tile",
+                torch.bmm,
+                lambda acc, t: acc * t,
+                (4, 5),
+                "captured tensor epilogue args must match",
+            ),
+            (
+                "aux",
+                torch.bmm,
+                lambda acc, t: (acc * t, acc + 1),
+                (2, 1, 5),
+                "generic aux tuple epilogues currently support only",
+            ),
+            (
+                "baddbmm",
+                torch.baddbmm,
+                lambda acc, t: acc * t,
+                (2, 1, 5),
+                "captured tensor reads currently support only aten.mm, aten.bmm",
+            ),
             # An expanded [B, M, 2N] main output would read the row in the wrong domain.
             (
                 "output_transform",
@@ -2750,25 +2768,40 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
                 "flattened_acc",
                 (8, 1),
                 lambda acc, c: (acc.view(8, 64) * c).view(8, 8, 8),
-                "return GEMM-derived views directly",
+                "only a terminal same-width dtype view",
+            ),
+            # Non-bmm epilogues also drop non-terminal dtype views and axis flips.
+            (
+                "mm_axis_flip",
+                (1, 8),
+                lambda acc, c: acc * c.view(8, 1),
+                "reshape or reinterpret captures",
+            ),
+            (
+                "mm_nonterminal_dtype_view",
+                (1, 8),
+                lambda acc, c: acc.view(torch.int32).float() + c,
+                "only a terminal same-width dtype view",
             ),
         ),
         name_fn=lambda case: case[0],
     )
     def test_bmm_capture_rejects_axis_changing_views(self, case):
-        _, shape, epilogue, fix = case
-        a, b = torch.randn(8, 8, 8), torch.randn(8, 8, 8)
+        name, shape, epilogue, fix = case
+        gemm = torch.mm if name.startswith("mm_") else torch.bmm
+        gemm_shape = (8, 8) if gemm is torch.mm else (8, 8, 8)
+        a, b = torch.randn(gemm_shape), torch.randn(gemm_shape)
 
         def fn(a, b, capture):
             return flex_gemm(
-                torch.bmm,
+                gemm,
                 (a, b),
                 lambda acc: epilogue(acc, capture),
                 kernel_options={"backend": "QUACK"},
             )
 
         with self.assertRaisesRegex(
-            InductorError, f"preserve batch, row, and column.*{fix}"
+            InductorError, f"preserve broadcast axes and dtype.*{fix}"
         ):
             torch.compile(fn, fullgraph=True)(a, b, torch.randn(shape))
 
@@ -10179,7 +10212,25 @@ class TestFlexGemmPackedSelectDevice(FlexGemmTestCase):
         "compare_cast_chain": (
             False,
             (M, N),
-            lambda acc, gate: torch.where(acc > 0, acc.float() * 0.5, -2.0).to(
+            lambda acc, gate: torch.where(acc > 0, acc.float() * 0.3, 0.1).to(
+                torch.bfloat16
+            ),
+            True,
+        ),
+        # Exact BF16 halfway tie (1 + 3*2^-8 rounds up to 1 + 2^-6) on the true arm.
+        "inexact_true_arm_tie": (
+            False,
+            (M, N),
+            lambda acc, gate: torch.where(gate, 1.0 + 3 * 2**-8, acc.float() * 0.3).to(
+                torch.bfloat16
+            ),
+            True,
+        ),
+        # Finite FP32 fill above BF16 max overflows to inf on conversion.
+        "bf16_overflow_fill": (
+            False,
+            (M, N),
+            lambda acc, gate: torch.where(gate, acc.float() * 0.3, 3.4e38).to(
                 torch.bfloat16
             ),
             True,
@@ -10201,7 +10252,7 @@ class TestFlexGemmPackedSelectDevice(FlexGemmTestCase):
         "intervening_fp16_cast": (
             False,
             (M, N),
-            lambda acc, gate: torch.where(gate, acc.float(), -1.0)
+            lambda acc, gate: torch.where(gate, acc.float() * 1024.0, -1.0)
             .to(torch.float16)
             .to(torch.bfloat16),
             False,
@@ -10247,7 +10298,7 @@ class TestFlexGemmPackedSelectDevice(FlexGemmTestCase):
         for result, reference in zip(actual, expected, strict=True):
             reference = reference.to(result.dtype)
             self.assertEqual(result, reference, atol=0, rtol=0)
-            if case == "tile_gate_signed_zero":
+            if result.dtype is torch.bfloat16 and case != "col_gate_nan_fill":
                 self.assertEqual(result.view(torch.int16), reference.view(torch.int16))
         self.assertFlexGemmGeneratedCode(code)
         self.assertEqual("flex_gemm_packed_bf16_select(" in code, packed)
