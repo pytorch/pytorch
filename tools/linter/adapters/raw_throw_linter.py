@@ -70,9 +70,9 @@ ALLOWED_EXCEPTION_TYPES = {
     # The xccl2 counterpart: carries the onecclResult_t, raised by XCCL_CHECK.
     "XCCLException": "torch/csrc/distributed/c10d/xccl2/",
     # A c10::DistNetworkError that carries the errno of the failed verbs
-    # call. The binding raises it in Python as RdmaError, an OSError with
+    # call. The binding raises it in Python as IbVerbsError, an OSError with
     # errno set.
-    "RdmaError": "torch/csrc/distributed/rdma/",
+    "IbVerbsError": "torch/csrc/distributed/ibverbs/",
     # Built from a SourceRange/TreeRef/Token and carries the TorchScript
     # compilation call stack, so what() points at the user's Python source.
     # TORCH_CHECK stamps this file's C++ location instead, which is not the
