@@ -91,7 +91,10 @@ def _quantize_tensor_dual_impl(
 
     ordered = (min(axes), max(axes))
     outputs = _blockscaled_tma_impl_dual(
-        input, dim=ordered, quant_block_size=quant_block_size
+        input,
+        dim=ordered,
+        is_square_scaling=scaling_type_use_square_block_size,
+        quant_block_size=quant_block_size,
     )
     return list((*outputs[2:], *outputs[:2]) if axes != ordered else outputs)
 
