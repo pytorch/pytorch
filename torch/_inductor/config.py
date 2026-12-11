@@ -2830,16 +2830,6 @@ class triton:
     # (no-op on archs/Triton builds without meta-WS).
     enable_template_autows = os.environ.get("ENABLE_TEMPLATE_AUTOWS", "0") == "1"
 
-    # Have the Blackwell persistent TMA template's autoWS loops ask the Meta
-    # Triton memory planner to grow the MMA operand ring before the epilogue
-    # staging ring (smem_operand_ring_first), when the Triton build supports it.
-    blackwell_persistent_smem_operand_ring_first = (
-        os.environ.get(
-            "TORCHINDUCTOR_BLACKWELL_PERSISTENT_SMEM_OPERAND_RING_FIRST", "1"
-        )
-        == "1"
-    )
-
     # Schedule the Blackwell persistent autoWS GEMM template's tiles with CLC
     # (Cluster Launch Control) instead of a static per-CTA tile list. CLC keeps
     # the persistent kernel's speed but lets a pending higher-priority kernel
