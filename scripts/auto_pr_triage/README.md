@@ -226,6 +226,10 @@ there are supporters or actionable labelers to filter.
   `OWNERSHIP.yaml`, the two files in `.github/auto-pr-triage/`, and the
   `bot-retriage`, `actionable`, `triaged`, `bot-triaged`, `bot-triage-error`,
   and `missing actionable issue` labels. The workflow does not create labels.
+  The analyze job reads through the triage GitHub App: install it on the
+  repository with Issues and Pull requests read access, and add
+  `TRIAGE_APP_ID` and `TRIAGE_APP_PRIVATE_KEY` to the `bedrock` environment.
+  If minting its token fails, the job falls back to `GITHUB_TOKEN`.
 - **Shadow mode** makes no changes, so every run plans as if earlier runs hadn't
   happened. Labels such as `bot-shadow-close` and `bot-shadow-triaged` from
   earlier shadow runs mean nothing to planning.
