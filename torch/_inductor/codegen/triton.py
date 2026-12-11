@@ -5700,6 +5700,60 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             # A negative term with unknown bounds cannot safely use unsigned offsets.
             self.negative_offset_found = True
 
+    def _is_reused_indirect_load(
+        self,
+        name: str,
+        indexing: IndexingOptions,
+        has_rindex: bool,
+        min_reuse: int = 2,
+    ) -> bool:
+        """Return True if an indirect load's active iterations are at least `min_reuse`x its buffer size.
+
+        Example:
+
+            64x256 table gathered for 256 tokens (iter_numel=65536, buf_numel=16384):
+            reuse is 4x >= 2 -> True (use default policy instead of evict_first).
+        """
+        real_name = (
+            V.graph.scheduler.mutation_real_name.get(name, name)
+            if V.graph.scheduler
+            else name
+        )
+        buf = V.graph.try_get_buffer(real_name)
+        if not (isinstance(buf, (ir.TensorBox, ir.Buffer)) and buf.has_tensor_output()):
+            return False
+
+        load_shape = tuple(
+            str(dim)
+            for dim in (
+                indexing.expand_shape
+                or TritonSymbols.get_block_shape(indexing.index)
+                or ()
+            )
+        )
+
+        iter_numel = sympy_product(
+            tree.numel
+            for tree in self.active_range_trees()
+            if not (self.split_as_grid_reduction is not None and tree.prefix == "x")
+            and (
+                not tree.is_reduction
+                or has_rindex
+                or tree.block_size_str() in load_shape
+            )
+        )
+
+        # At >= 2 reads per table element on average, keeping rows in L2 saves
+        # at least one DRAM read per element. Check statically first (exact for
+        # static and unbacked bounds); fall back to size hints for symbolic sizes
+        # without adding guards.
+        sizevars = V.graph.sizevars
+        min_iter_numel = min_reuse * buf.get_numel()
+        return sizevars.statically_known_geq(iter_numel, min_iter_numel) or (
+            sizevars.optimization_hint(iter_numel)
+            >= sizevars.optimization_hint(min_iter_numel)
+        )
+
     def load(self, name: str, index: sympy.Expr):
         """
         Load from the memory location 'name', offset by some indexing expression 'index'.
@@ -5765,6 +5819,11 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         #   3.2) Its not its last load
         #   3.3) This load will not be lifted to the body
         #
+        # Default policy (no hint):
+        #  Single-use coalesced indirect loads whose iteration count is >= 2x
+        #  the backing buffer size (by size hint when symbolic) omit evict_first
+        #  so reused gather rows stay in L2.
+        #
         is_coalesced = any(
             i == 1 for i in self.get_strides_of_load(original_index).values()
         )
@@ -5775,16 +5834,24 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         elif self.inside_reduction and (
             self.persistent_reduction or self.range_trees[-1].is_loop
         ):
+            # is_broadcasted() returns False for indirect loads, so check table reuse separately.
+            reused_indirect_load = (
+                indirect_indexing
+                and isinstance(indexing, IndexingOptions)
+                and self._is_reused_indirect_load(name, indexing, has_rindex)
+            )
 
             def decide_later():
                 if load_counts[name] > expected_count and (
                     has_rindex or indirect_indexing
                 ):
-                    return "evict_last"
-                return "evict_first"
+                    return ", eviction_policy='evict_last'"
+                if reused_indirect_load:
+                    return ""
+                return ", eviction_policy='evict_first'"
 
             expected_count = load_counts[name]
-            ep = ", eviction_policy='<EP>'"
+            ep = "<EP>"
             make_line = functools.partial(DelayReplaceLine, "<EP>", decide_later)
         else:
             ep = ""
