@@ -540,6 +540,24 @@ class TestRefs(TestCase):
         expect = torch.linspace(2, 10 + 5j, steps=5, device=device)
         self.assertEqual(actual, expect)
 
+    @parametrize("dst_shape,src_shape", [((6,), (1,)), ((2, 3), (3,)), ((2, 3), (2, 1)), ((2, 3), ())])
+    def test_copy_broadcast_refs_mode(self, device, dst_shape, src_shape):
+        from torch._prims.context import TorchRefsMode
+
+        src = torch.randn(src_shape, device=device)
+        expect = torch.zeros(dst_shape, device=device).copy_(src)
+        actual = torch.zeros(dst_shape, device=device)
+        with TorchRefsMode():
+            actual.copy_(src)
+        self.assertEqual(actual, expect)
+
+    @parametrize("dst_shape,src_shape", [((2, 3), (3, 2)), ((6,), (2, 3)), ((3,), (2, 3))])
+    def test_copy_to_meta_not_broadcastable(self, device, dst_shape, src_shape):
+        dst = torch.empty(dst_shape, device="meta")
+        src = torch.empty(src_shape, device="meta")
+        with self.assertRaisesRegex(RuntimeError, "not broadcastable"):
+            torch.ops.prims.copy_to(dst, src)
+
     # From https://github.com/pytorch/pytorch/issues/109558
     def test_infinite_loop_from_py_dispatcher(self, device):
         # enables prim decomps
