@@ -1,8 +1,9 @@
 # mypy: allow-untyped-defs
 import copy
+import functools
 import itertools
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Hashable
 from typing import TYPE_CHECKING
 
 from torch.utils._ordered_set import OrderedSet
@@ -374,14 +375,21 @@ class CoordescTuner:
         func: Callable[["triton.Config"], float],
         best_config,
         best_timing,
+        *,
+        # pyrefly: ignore [missing-attribute]
+        compile_ahead: Callable[[list["triton.Config"]], None] | None = None,
     ):
         """
         Check all directions. We only do this once the regular coordinate
         descent tuning find no better choices any more.
         We only have a few tunable fields, so this should be fine.
+        `compile_ahead`, if given, receives the candidates before any is benchmarked.
         """
         improved = False
-        for candidate_config in self.get_all_tuning_directions(best_config):
+        candidate_configs = self.get_all_tuning_directions(best_config)
+        if compile_ahead is not None:
+            compile_ahead(candidate_configs)
+        for candidate_config in candidate_configs:
             cmp_res, candidate_timing = self.compare_config(
                 func, candidate_config, best_config, best_timing
             )
@@ -391,6 +399,91 @@ class CoordescTuner:
                 best_timing = candidate_timing
 
         return improved, best_config, best_timing
+
+    def _filter_uncompiled(
+        self,
+        compiled_ahead: OrderedSet[Hashable],
+        # pyrefly: ignore [missing-attribute]
+        configs: list["triton.Config"],
+        # pyrefly: ignore [missing-attribute]
+    ) -> list["triton.Config"]:
+        """Return deduplicated configs not in `compiled_ahead` and without a cached timing."""
+        uncompiled = []
+        seen: OrderedSet[Hashable] = OrderedSet()
+        for config in configs:
+            key = triton_config_to_hashable(config)
+            if (
+                key not in compiled_ahead
+                and key not in seen
+                and self.lookup_in_cache(config) is None
+            ):
+                seen.add(key)
+                uncompiled.append(config)
+        return uncompiled
+
+    def _compile_ahead_unbenchmarked(
+        self,
+        # pyrefly: ignore [missing-attribute]
+        compile_ahead: Callable[[list["triton.Config"]], None],
+        compiled_ahead: OrderedSet[Hashable],
+        # pyrefly: ignore [missing-attribute]
+        configs: list["triton.Config"],
+    ) -> None:
+        """Pass `compile_ahead` the configs that `call_func` would compile and
+        that are not in `compiled_ahead` yet, once each. Add them to `compiled_ahead`.
+
+        Example (A has a timing):
+            configs [A, B, C, B], compiled_ahead {C}
+            ->  compile_ahead([B]), compiled_ahead {C, B}
+        """
+        batch = self._filter_uncompiled(compiled_ahead, configs)
+        if not batch:
+            return
+
+        for config in batch:
+            compiled_ahead.add(triton_config_to_hashable(config))
+        compile_ahead(batch)
+
+    def _next_compile_ahead_batch(
+        self,
+        # pyrefly: ignore [missing-attribute]
+        best_config: "triton.Config",
+        field_index: int,
+        compiled_ahead: OrderedSet[Hashable],
+        batch_size: int | None,
+        # pyrefly: ignore [missing-attribute]
+    ) -> tuple[list["triton.Config"], int]:
+        """Collect uncompiled neighbours of `best_config` from `field_index` onward up to `batch_size`.
+
+        Returns `(batch, through_index)` where `through_index` is the last field included
+        and every config in `batch` is newly added to `compiled_ahead`.
+        """
+        fields = self.tunable_fields
+        batch = []
+        through_index = field_index - 1
+
+        for later_index in range(field_index, len(fields)):
+            if get_field(best_config, fields[later_index]) is None:
+                continue
+
+            # Filter cached and already-sent neighbours before checking the batch budget,
+            # so already-timed fields do not starve later unbenchmarked fields.
+            neighbours = self._filter_uncompiled(
+                compiled_ahead,
+                self.get_neighbour_configs(best_config, fields[later_index]),
+            )
+            batch_is_full = (
+                batch_size is not None and len(batch) + len(neighbours) > batch_size
+            )
+            if batch and batch_is_full:
+                break
+
+            for config in neighbours:
+                compiled_ahead.add(triton_config_to_hashable(config))
+                batch.append(config)
+            through_index = later_index
+
+        return batch, through_index
 
     def compare_config(self, func, candidate_config, best_config, best_timing):
         """
@@ -448,10 +541,37 @@ class CoordescTuner:
         # pyrefly: ignore [missing-attribute]
         baseline_config: "triton.Config",
         baseline_timing: float | None = None,
+        *,
+        # pyrefly: ignore [missing-attribute]
+        compile_ahead: Callable[[list["triton.Config"]], None] | None = None,
+        compile_ahead_batch_size: int | None = None,
     ) -> "triton.Config":  # pyrefly: ignore  # missing-attribute
         """
         Perform coordinate descent autotuning starting from a baseline configuration.
+
+        `compile_ahead`, if given, compiles a batch of candidate configs in parallel
+        (separate from Inductor's `torch._precompile` artifacts) and returns when all
+        are done, so that `func` only loads and benchmarks them. `func` still sees the
+        same configs in the same order. A batch holds uncompiled neighbours of
+        `best_config` on the current field, then on the next fields while it has at
+        most `compile_ahead_batch_size` configs (None: no limit), minus configs with a
+        timing or in an earlier batch. With 2 uncompiled neighbours per field:
+
+            compile_ahead_batch_size=6
+            round starts at B0:  batch = B0's neighbours on XBLOCK, R0_BLOCK, num_warps
+            XBLOCK gives B1:     batch = B1's neighbours on R0_BLOCK, num_warps
+
+            compile_ahead_batch_size=4
+            round starts at B0:  batch = B0's neighbours on XBLOCK, R0_BLOCK
+            num_warps, still B0: batch = B0's neighbours on num_warps
         """
+        compiled_ahead: OrderedSet[Hashable] = OrderedSet()
+        compile_ahead_unbenchmarked = None
+        if compile_ahead is not None:
+            compile_ahead_unbenchmarked = functools.partial(
+                self._compile_ahead_unbenchmarked, compile_ahead, compiled_ahead
+            )
+
         if baseline_timing is None:
             baseline_timing = self.call_func(func, baseline_config)
 
@@ -468,17 +588,38 @@ class CoordescTuner:
 
         while improved:
             improved = False
+            fields = self.tunable_fields
+            compiled_around = None
+            # The last field whose neighbours of compiled_around were in a batch.
+            compiled_through_index = -1
 
             # Gauss-Seidel: walk one field at a time, applying any
             # improvement immediately so subsequent fields see the
             # updated working point.
-            for field in self.tunable_fields:
+            for field_index, field in enumerate(fields):
                 # Some kernels don't have R0_BLOCK / YBLOCK / Z0_BLOCK,
                 # so the field may be absent from ``best_config``.
                 # Filter here so ``get_neighbour_configs`` can assume
                 # the field is present.
                 if get_field(best_config, field) is None:
                     continue
+
+                # Compile ahead what the next fields may try from best_config. A later
+                # field's neighbours are wasted if this field finds a better config.
+                if compile_ahead is not None and (
+                    best_config is not compiled_around
+                    or field_index > compiled_through_index
+                ):
+                    batch, compiled_through_index = self._next_compile_ahead_batch(
+                        best_config,
+                        field_index,
+                        compiled_ahead,
+                        compile_ahead_batch_size,
+                    )
+                    if batch:
+                        compile_ahead(batch)
+                    compiled_around = best_config
+
                 for candidate_config in self.get_neighbour_configs(best_config, field):
                     cmp_res, candidate_timing = self.compare_config(
                         func, candidate_config, best_config, best_timing
@@ -492,7 +633,10 @@ class CoordescTuner:
             ):
                 old_best_timing = best_timing
                 improved, best_config, best_timing = self.check_all_tuning_directions(
-                    func, best_config, best_timing
+                    func,
+                    best_config,
+                    best_timing,
+                    compile_ahead=compile_ahead_unbenchmarked,
                 )
 
                 if improved:
