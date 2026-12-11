@@ -127,6 +127,29 @@ def check_quack_fp32_operand(gemm_arg: TensorBox) -> None:
     )
 
 
+def check_quack_sm90_operands(gemm_arg: TensorBox, blockscaled: bool) -> None:
+    """Reject operands QuACK's SM90 (WGMMA) mainloop cannot compute."""
+    if not blockscaled and gemm_arg.get_dtype() is not torch.float32:
+        return
+    device = gemm_arg.get_device_or_error()
+    if device.type != "cuda" or not has_flex_gemm_quack():
+        return
+    # get_device_capacity imports CuTeDSL.
+    from torch._vendor.quack.cute_dsl_utils import get_device_capacity
+
+    if get_device_capacity(device)[0] != 9:
+        return
+    if blockscaled:
+        raise NotImplementedError(
+            "FlexGEMM QUACK block-scaled GEMMs require SM100, SM110, or SM120; "
+            "SM90 has no block-scaled MMA"
+        )
+    raise NotImplementedError(
+        "FlexGEMM QUACK float32 (TF32) GEMMs are not supported on SM90; "
+        "use bfloat16/float16 operands"
+    )
+
+
 def has_flex_gemm_quack() -> bool:
     """Whether the vendored QuACK backend can import its CuTeDSL dependencies."""
     return (
@@ -725,7 +748,8 @@ def flex_gemm_quack_configs(
         selection_callback,
     )
     from torch._inductor.virtualized import V
-    from torch._vendor.quack.gemm_config import cta_tile_shape_m
+    from torch._vendor.quack.cute_dsl_utils import get_device_capacity
+    from torch._vendor.quack.gemm_config import cta_tile_shape_m, get_all_configs
     from torch._vendor.quack.gemm_runtime.autotune import legal_mod_configs
 
     output_transform = template_config.output_transform
@@ -747,9 +771,34 @@ def flex_gemm_quack_configs(
         varlen_m=template_config.varlen_axis == "m",
         varlen_k=template_config.varlen_axis == "k",
     )
-    legal = legal_mod_configs(
-        epimod, device, problem, preferred_config=flex_gemm_preferred_config(problem)
-    )
+    try:
+        legal = legal_mod_configs(
+            epimod,
+            device,
+            problem,
+            preferred_config=flex_gemm_preferred_config(problem),
+        )
+    except ValueError:
+        cap = get_device_capacity(device)[0]
+        main_store = epimod.output_ops.get("main")
+        if (
+            isinstance(output_transform, FlexGemmOutputContraction)
+            and cap == 9
+            and main_store is not None
+        ):
+            supported = [
+                c
+                for c in get_all_configs()
+                if c.device_capacity == cap and main_store.supports_config(c)
+            ]
+            if supported and problem.n < (
+                min_tile_n := min(c.tile_n for c in supported)
+            ):
+                raise NotImplementedError(
+                    f"FlexGEMM grouped main outputs on SM90 need GEMM N >= {min_tile_n} "
+                    f"(the smallest SM90 tile_n), got {problem.n}"
+                ) from None
+        raise
     if (
         mat1.get_dtype() is torch.float32
         and legal
@@ -1069,6 +1118,7 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
             "FlexGEMM QUACK backend requires CuTeDSL "
             f"(install `nvidia-cutlass-dsl` and `apache-tvm-ffi`){triton_hint}."
         )
+    check_quack_sm90_operands(gemm_args[mat1_index], blockscaled is not None)
     check_quack_fp32_operand(gemm_args[mat1_index])
     if config_constraints:
         from torch._vendor.quack.gemm_config import GemmConfig
