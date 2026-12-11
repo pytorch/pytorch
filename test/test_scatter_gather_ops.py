@@ -20,6 +20,7 @@ from torch.testing._internal.common_device_type import (
     onlyAccelerator,
     dtypes,
     dtypesIfCUDA,
+    dtypesIfMPS,
     dtypesIfXPU,
     skipCUDAIf,
     toleranceOverride,
@@ -55,109 +56,6 @@ if torch.get_default_dtype() is not torch.float32:
 
 class TestScatterGather(TestCase):
     hw_classification = HardwareClassification.GENERIC
-
-    @parametrize("index_dtype", [torch.int64, torch.int32])
-    @parametrize("dtype", [torch.float32, torch.float64, torch.bfloat16, torch.float16])
-    def test_scatter_expanded_index(self, dtype, index_dtype):
-        device = "cpu"
-
-        def helper(input_size, idx_size):
-            input = torch.randn(input_size, device=device).to(dtype=dtype)
-            input2 = input.clone()
-
-            shape = [1] * len(input_size)
-            shape[0] = idx_size
-            dim_size = input_size[0]
-            idx = torch.randint(0, dim_size, shape, dtype=index_dtype)
-
-            # The fast path on scatter when index is expanded
-            # will depend on sorted index where the collected src indice
-            # for each row in input will be mapped to rowptrs in a CSR format.
-            # Create some empty rows by masking:
-            mask = (idx > 1) * (idx < 4)
-            idx[mask] = 0
-
-            expanded_shape = input_size
-            expanded_shape[0] = idx_size
-            idx = idx.expand(expanded_shape)
-            idx2 = idx.contiguous()
-            src = torch.randn(expanded_shape, device=device).to(dtype=dtype)
-
-            out = input.scatter_add(0, idx, src)
-            out2 = input2.scatter_add(0, idx2, src)
-            self.assertEqual(out, out2)
-
-            for reduce in ["sum", "prod", "mean", "amax", "amin"]:
-                for include_self in [True, False]:
-                    out = input.scatter_reduce(0, idx, src, reduce=reduce, include_self=include_self)
-                    out2 = input2.scatter_reduce(0, idx2, src, reduce=reduce, include_self=include_self)
-                    self.assertEqual(out, out2)
-
-        helper([50, 17], 100)
-        helper([50, 1], 100)
-        helper([50, 8, 7], 100)
-        helper([50, 3, 4, 5], 100)
-
-    @parametrize("index_dtype", [torch.int64, torch.int32])
-    @parametrize("dtype", [torch.float32, torch.float64, torch.bfloat16])
-    def test_gather_expanded_index(self, dtype, index_dtype):
-        device = "cpu"
-
-        # Test when index is [N, 1], which would have stride [1, 0]
-        # should be excluded from the fast path when index ix expanded
-        input = torch.arange(25).view(5, 5)
-        input2 = input.to(dtype=dtype)
-
-        idx = torch.arange(5).view(5, 1)
-        out = torch.gather(input, 0, idx)
-        out2 = torch.gather(input2, 0, idx)
-
-        self.assertEqual(out.to(dtype=dtype), out2)
-
-        def helper(input_size, idx_size):
-            input = torch.randn(input_size, device=device).to(dtype=dtype)
-            input2 = input.clone()
-
-            shape = [1] * len(input_size)
-            shape[0] = idx_size
-            dim_size = input_size[0]
-            idx = torch.randint(0, dim_size, shape, dtype=index_dtype)
-
-            # Test the fast path on gather when index is expanded
-            expanded_shape = input_size
-            expanded_shape[0] = idx_size
-            idx = idx.expand(expanded_shape)
-            idx2 = idx.contiguous()
-
-            out = torch.gather(input, 0, idx)
-            out2 = torch.gather(input2, 0, idx2)
-
-            self.assertEqual(out, out2)
-
-            # test unsqueezed index
-            # expanded_index kernel can not handle the case:
-            # the size > 1 and stride == 1 at a dimension.
-            # for example: the index with size of [1, 8, 7],  stride of [1, 1, 0].
-            # see https://github.com/pytorch/pytorch/issues/129093
-            def unsqueeze_helper(idx, dim):
-                if dim == 2:
-                    return idx.unsqueeze(1).t()
-                else:
-                    return unsqueeze_helper(idx, dim - 1).unsqueeze(dim - 1)
-
-            idx = torch.randint(0, dim_size, (input.shape[1],), dtype=index_dtype)
-            idx = unsqueeze_helper(idx, len(input_size))
-            expanded_shape[0] = 1
-            idx = idx.expand(expanded_shape)
-            idx2 = idx.contiguous()
-            out = torch.gather(input, 0, idx)
-            out2 = torch.gather(input2, 0, idx2)
-            self.assertEqual(out, out2)
-
-        helper([50, 17], 100)
-        helper([50, 1], 100)
-        helper([50, 8, 7], 100)
-        helper([50, 3, 4, 5], 100)
 
     def test_scatter_out_variant_dynamic_shapes(self):
         device = "cpu"
@@ -211,6 +109,128 @@ class TestScatterGather(TestCase):
             scatter_add(x, index, src, eager_out)
             compiled(x, index, src, compiled_out)
             self.assertEqual(eager_out, compiled_out)
+
+class TestScatterGatherExpandedIndex(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @parametrize("index_dtype", [torch.int64, torch.int32])
+    @dtypes(torch.float32, torch.float64, torch.bfloat16, torch.float16)
+    @dtypesIfMPS(torch.float32, torch.bfloat16, torch.float16)
+    def test_scatter_expanded_index(self, device, dtype, index_dtype):
+        def helper(input_size, idx_size, src_size=None):
+            # Values in {-1, 0, 1} keep every sum and product exact, so results don't depend on accumulation order
+            input = torch.randint(-1, 2, input_size, device=device).to(dtype=dtype)
+            input2 = input.clone()
+
+            shape = [1] * len(input_size)
+            shape[0] = idx_size
+            dim_size = input_size[0]
+            idx = torch.randint(0, dim_size, shape, dtype=index_dtype, device=device)
+
+            # The fast path on scatter when index is expanded
+            # will depend on sorted index where the collected src indice
+            # for each row in input will be mapped to rowptrs in a CSR format.
+            # Create some empty rows by masking:
+            mask = (idx > 1) * (idx < 4)
+            idx[mask] = 0
+
+            expanded_shape = input_size
+            expanded_shape[0] = idx_size
+            idx = idx.expand(expanded_shape)
+            idx2 = idx.contiguous()
+            src = torch.randint(-1, 2, [src_size or idx_size] + expanded_shape[1:], device=device).to(dtype=dtype)
+
+            out = input.scatter_add(0, idx, src)
+            out2 = input2.scatter_add(0, idx2, src)
+            self.assertEqual(out, out2)
+
+            for reduce in ["sum", "prod", "mean", "amax", "amin"]:
+                for include_self in [True, False]:
+                    out = input.scatter_reduce(0, idx, src, reduce=reduce, include_self=include_self)
+                    out2 = input2.scatter_reduce(0, idx2, src, reduce=reduce, include_self=include_self)
+                    self.assertEqual(out, out2)
+
+        helper([50, 17], 100)
+        helper([50, 1], 100)
+        helper([50, 8, 7], 100)
+        helper([50, 3, 4, 5], 100)
+        helper([50, 17], 100, src_size=120)  # src longer than index
+        helper([4, 17], 80)  # at least 16 index rows per input row
+
+    @parametrize("index_dtype", [torch.int64, torch.int32])
+    @dtypes(torch.float32, torch.float64, torch.bfloat16)
+    @dtypesIfMPS(torch.float32, torch.bfloat16)
+    def test_gather_expanded_index(self, device, dtype, index_dtype):
+        # Test when index is [N, 1], which would have stride [1, 0]
+        # should be excluded from the fast path when index ix expanded
+        input = torch.arange(25, device=device).view(5, 5)
+        input2 = input.to(dtype=dtype)
+
+        idx = torch.arange(5, device=device).view(5, 1)
+        out = torch.gather(input, 0, idx)
+        out2 = torch.gather(input2, 0, idx)
+
+        self.assertEqual(out.to(dtype=dtype), out2)
+
+        def helper(input_size, idx_size):
+            input = torch.randn(input_size, device=device).to(dtype=dtype)
+            input2 = input.clone()
+
+            shape = [1] * len(input_size)
+            shape[0] = idx_size
+            dim_size = input_size[0]
+            idx = torch.randint(0, dim_size, shape, dtype=index_dtype, device=device)
+
+            # Test the fast path on gather when index is expanded
+            expanded_shape = input_size
+            expanded_shape[0] = idx_size
+            idx = idx.expand(expanded_shape)
+            idx2 = idx.contiguous()
+
+            out = torch.gather(input, 0, idx)
+            out2 = torch.gather(input2, 0, idx2)
+
+            self.assertEqual(out, out2)
+
+            # test unsqueezed index
+            # expanded_index kernel can not handle the case:
+            # the size > 1 and stride == 1 at a dimension.
+            # for example: the index with size of [1, 8, 7],  stride of [1, 1, 0].
+            # see https://github.com/pytorch/pytorch/issues/129093
+            def unsqueeze_helper(idx, dim):
+                if dim == 2:
+                    return idx.unsqueeze(1).t()
+                else:
+                    return unsqueeze_helper(idx, dim - 1).unsqueeze(dim - 1)
+
+            idx = torch.randint(0, dim_size, (input.shape[1],), dtype=index_dtype, device=device)
+            idx = unsqueeze_helper(idx, len(input_size))
+            expanded_shape[0] = 1
+            idx = idx.expand(expanded_shape)
+            idx2 = idx.contiguous()
+            out = torch.gather(input, 0, idx)
+            out2 = torch.gather(input2, 0, idx2)
+            self.assertEqual(out, out2)
+
+        helper([50, 17], 100)
+        helper([50, 1], 100)
+        helper([50, 8, 7], 100)
+        helper([50, 3, 4, 5], 100)
+
+        # index narrower than input along dim 1
+        input = torch.randn(7, 8, device=device).to(dtype=dtype)
+        idx = torch.randint(0, 7, (20, 1), dtype=index_dtype, device=device).expand(20, 5)
+        self.assertEqual(torch.gather(input, 0, idx), torch.gather(input, 0, idx.contiguous()))
+
+    @dtypes(torch.complex64)
+    def test_scatter_add_expanded_index_complex_inf(self, device, dtype):
+        # index_add_ multiplies src by alpha, which would turn (inf, 0) into (inf, nan)
+        idx = torch.tensor([0, 1, 1], device=device).view(-1, 1).expand(3, 2)
+        src = torch.full((3, 2), complex(float("inf"), 0), dtype=dtype, device=device)
+        out = torch.zeros(2, 2, dtype=dtype, device=device).scatter_add_(0, idx, src)
+        out2 = torch.zeros(2, 2, dtype=dtype, device=device).scatter_add_(0, idx.contiguous(), src)
+        self.assertEqual(out, out2)
+
 
 class TestScatterGatherDevice(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
@@ -1710,6 +1730,7 @@ instantiate_parametrized_tests(TestScatterAddOverrideCorrectness)
 
 instantiate_parametrized_tests(TestScatterGather)
 instantiate_device_type_tests(TestScatterGatherDevice, globals(), allow_xpu=True)
+instantiate_device_type_tests(TestScatterGatherExpandedIndex, globals(), allow_mps=True, allow_xpu=True)
 instantiate_device_type_tests(TestScatterGatherCUDA, globals(), only_for="cuda")
 
 if __name__ == '__main__':
