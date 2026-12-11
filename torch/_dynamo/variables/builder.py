@@ -410,7 +410,7 @@ def safe_has_grad(t: object) -> bool:
 
 
 def bound_builtin_method_descriptor(value: Any) -> Any | None:
-    if not isinstance(value, types.BuiltinMethodType):
+    if not issubclass(type(value), types.BuiltinMethodType):
         return None
 
     method_self = value.__self__
@@ -1708,7 +1708,7 @@ class VariableBuilder:
             obj_vt = VariableTracker.build(self.tx, random_self, obj_source)
             return GetAttrVariable(obj_vt, value.__name__, py_type=type(value))
         elif (
-            isinstance(value, types.BuiltinMethodType)
+            issubclass(type(value), types.BuiltinMethodType)
             and isinstance(value.__self__, random.Random)
             and RandomVariable.is_supported_random_obj(value.__self__)
             and value in UserDefinedObjectVariable._supported_random_functions()
@@ -5607,9 +5607,12 @@ class SourcelessBuilder:
 
     @staticmethod
     def create_internal_fake_id(
-        value: int, kind: FakeValueKind = FakeValueKind.ID
+        value: int,
+        kind: FakeValueKind = FakeValueKind.ID,
+        *,
+        obj: VariableTracker | None = None,
     ) -> FakeIdVariable:
-        return FakeIdVariable(value, kind=kind)
+        return FakeIdVariable(value, kind=kind, obj=obj)
 
     @staticmethod
     def create_internal_frame_summary(value: Any) -> FrameSummaryVariable:

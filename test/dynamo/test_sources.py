@@ -8,6 +8,7 @@ import torch._dynamo.test_case
 import torch.nn as nn
 from torch._dynamo.source import (
     AttrSource,
+    DictKeysSource,
     GlobalSource,
     is_from_local_source,
     LocalSource,
@@ -160,6 +161,11 @@ class SourceTests(torch._dynamo.test_case.TestCase):
         self.assertNotEqual(visible.name, raw.name)
         self.assertEqual(visible.get_value(scope, {}, {}), ("shadow",))
         self.assertEqual(raw.get_value(scope, {}, {}), (Child, object))
+
+    def test_dict_keys_snapshot_cannot_create_guards(self):
+        source = DictKeysSource(LocalSource("mapping"))
+        with self.assertRaisesRegex(NotImplementedError, "codegen-only"):
+            source.make_guard(lambda _: None)
 
     def test_type_dict_source_bypasses_metaclass_getattribute(self):
         class Meta(type):

@@ -1146,7 +1146,7 @@ class UserFunctionVariable(BaseUserFunctionVariable):
             return None
         if {*tree_map_kwargs} - _SUPPORTED_TREE_MAP_KWARGS:
             return None
-        if len(tree_map_args) < 2:
+        if len(tree_map_args) < 2 or tx.speculation_log.use_generic_tree_map:
             return None
 
         map_fn = tree_map_args[0]
@@ -1155,7 +1155,10 @@ class UserFunctionVariable(BaseUserFunctionVariable):
 
         # The tree_map fast path doesn't create an InliningIT for tree_map,
         # so NGB resume functions would miss the tree_map continuation.
-        with torch._dynamo.disable_nested_graph_breaks():
+        with (
+            torch._dynamo.disable_nested_graph_breaks(),
+            tx.output.capture_tree_map_factories(),
+        ):
             if is_tree_map_with_path:
                 return first_tree.call_tree_map_with_path(
                     tx,

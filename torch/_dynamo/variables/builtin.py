@@ -3045,7 +3045,8 @@ class BuiltinVariable(TypeVariable):
 
         from .builder import SourcelessBuilder
 
-        return SourcelessBuilder.create_internal_fake_id(id(arg))
+        token = arg.identity_token() if type(arg) is TupleVariable else arg
+        return SourcelessBuilder.create_internal_fake_id(id(token), obj=arg)
 
     def call_deepcopy(
         self, tx: "InstructionTranslatorBase", x: VariableTracker
@@ -4060,15 +4061,8 @@ class TupleBuiltinVariable(TypeVariable):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        if name == "__new__" and len(args) == 2 and not kwargs:
-            if isinstance(args[0], TupleBuiltinVariable):
-                init_args = unpack_iterable(tx, args[1])
-                return variables.TupleVariable(
-                    init_args, mutation_type=ValueMutationNew()
-                )
-            return tx.output.side_effects.track_new_user_defined_object(
-                self, args[0], args[1:], tx=tx
-            )
+        if name == "__new__":
+            return self.tp_new_impl(tx, args, kwargs)
         return super().call_method(tx, name, args, kwargs)
 
 
