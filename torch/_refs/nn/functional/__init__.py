@@ -327,12 +327,11 @@ def channel_shuffle(input: TensorLikeType, groups: int) -> TensorLikeType:
     cg = c // groups
     dhw = input.shape[2:]
 
-    device = device_hint(input)
-    if input.numel() == 0 or (device == "cuda" and (groups == 1 or groups == c)):
+    if input.numel() == 0:
         return input.view(input.shape)
 
     out = input.reshape(n, groups, cg, *dhw).transpose(1, 2).reshape(input.shape)
-    if device == "cpu":
+    if device_hint(input) == "cpu":
         # channel_shuffle_cpu preserves suggest_memory_format and allocates fresh storage,
         # whereas CUDA and XPU dispatch to math_channel_shuffle (contiguous).
         return out.clone(memory_format=utils.suggest_memory_format(input))
