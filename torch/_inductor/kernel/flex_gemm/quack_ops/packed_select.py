@@ -8,21 +8,11 @@ non-saturating conversion commutes with the selection, ``bf16(p ? x : c) ==
 keeps the pairs packed.
 """
 
-import functools
-import hashlib
-from pathlib import Path
-
 import cutlass
 import cutlass.cute as cute
 from cutlass._mlir import ir
 from cutlass._mlir.dialects import arith, vector
 from cutlass.cutlass_dsl import dsl_user_op, T
-
-
-@functools.cache
-def packed_select_cache_key() -> str:
-    """Include this module's source in generated kernel cache keys."""
-    return hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 
 
 @dsl_user_op
