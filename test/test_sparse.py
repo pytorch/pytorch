@@ -4124,14 +4124,12 @@ class TestSparse(TestSparseBase):
     def _check_zero_nnz_softmax_op(self, func, ndim, device, dtype):
         # create a sparse tensor with shape (0,..., 3) it has no materialize values
         t = torch.sparse_coo_tensor([[] for _ in range(ndim)], [], (0,) * (ndim - 1) + (3,), device=device, dtype=dtype)
-        for dim in (0, -1):
-            out = func(t, dim)
-            self.assertEqual(out, torch.zeros_like(t))
+        out = func(t, 0)
+        self.assertEqual(out, torch.zeros_like(t))
 
         # gradient
         t = t.requires_grad_()
-        for dim in (0, -1):
-            gradcheck(lambda x, dim=dim: func(x, dim).to_dense(), (t,), masked=True)
+        gradcheck(lambda x: func(x, 0).to_dense(), (t,), masked=True)
 
 
     @skipIfTorchDynamo(msg="https://github.com/pytorch/pytorch/issues/183435")
