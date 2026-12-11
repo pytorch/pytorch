@@ -2163,6 +2163,91 @@ class TestBinaryUfuncsDevice(TestCase):
             for x, y, z in zip(a.tolist(), b.tolist(), c.tolist()):
                 self.assertEqual(x + y, z)
 
+    @dtypes(torch.bfloat16, torch.float16, torch.complex32)
+    def test_add_sub_reduced_precision_alpha(self, device, dtype):
+        # Values from #199449: for these inputs, computing in opmath_t (single-rounding)
+        # differs from double-rounding (alpha rounded to the reduced dtype first) by at least 1 ulp.
+        g = complex(0.052978515625, 0.052978515625) if dtype.is_complex else 0.052978515625
+        p = complex(-0.53125, -0.53125) if dtype.is_complex else -0.53125
+        alpha = 0.1
+
+        # Tensor sizes cover scalar-only (< vector size), loop boundary, scalar tail, and large tail paths.
+        # The sizes straddle the 2 * Vectorized<scalar_t>::size() unroll (e.g. 32 on AVX2, 64 on AVX512):
+        # 1, 31, 32, 33, 63, 64, 65, and 4096 + 67.
+        for n in [1, 31, 32, 33, 63, 64, 65, 4096 + 67]:
+            x = torch.full((n,), g, device=device, dtype=dtype)
+            y = torch.full((n,), p, device=device, dtype=dtype)
+
+            x_comp = x.cfloat() if dtype.is_complex else x.float()
+            y_comp = y.cfloat() if dtype.is_complex else y.float()
+
+            ref_add = (x_comp + alpha * y_comp).to(dtype)
+            ref_sub = (x_comp - alpha * y_comp).to(dtype)
+
+            out_add = torch.add(x, y, alpha=alpha)
+            out_sub = torch.sub(x, y, alpha=alpha)
+
+            self.assertEqual(out_add, ref_add, atol=0, rtol=0, exact_dtype=True)
+            self.assertEqual(out_sub, ref_sub, atol=0, rtol=0, exact_dtype=True)
+
+            x_nc = torch.full((n * 2,), g, device=device, dtype=dtype)[::2]
+            y_nc = torch.full((n * 2,), p, device=device, dtype=dtype)[::2]
+
+            out_add_nc = torch.add(x_nc, y_nc, alpha=alpha)
+            out_sub_nc = torch.sub(x_nc, y_nc, alpha=alpha)
+
+            self.assertEqual(out_add_nc, ref_add, atol=0, rtol=0, exact_dtype=True)
+            self.assertEqual(out_sub_nc, ref_sub, atol=0, rtol=0, exact_dtype=True)
+
+    @dtypes(torch.float16)
+    def test_add_alpha_overflow_reduced_precision(self, device, dtype):
+        # Passing an alpha exceeding float16's finite range (e.g. 1e5, where float16 max is 65504)
+        # previously raised a checked_convert RuntimeError during Scalar conversion on CPU:
+        # "value cannot be converted to type at::Half without overflow".
+        # Now alpha is converted to opmath_t (float), so it succeeds without raising on CPU,
+        # computes in float32, and overflows to inf in float16, matching CUDA.
+        a = torch.tensor([1.0], device=device, dtype=dtype)
+        b = torch.tensor([1.0], device=device, dtype=dtype)
+        res = torch.add(a, b, alpha=1e5)
+        self.assertTrue(torch.isinf(res).all())
+
+    @dtypes(torch.float16, torch.complex32)
+    def test_add_sub_large_alpha_finite_result(self, device, dtype):
+        # Passing alpha=1e5 (exceeding Half max 65504) with small operands yields a finite
+        # result (~10) when computed in opmath_t, whereas CPU previously raised checked_convert
+        # RuntimeError during Scalar conversion for both float16 and complex32.
+        val = complex(1e-4, 1e-4) if dtype.is_complex else 1e-4
+        alpha = 1e5
+
+        for n in [1, 33, 65]:
+            for strided in (False, True):
+                stride = 2 if strided else 1
+                x_buf = torch.zeros(n * stride, device=device, dtype=dtype)
+                y_buf = torch.full((n * stride,), val, device=device, dtype=dtype)
+                x, y = (x_buf[::2], y_buf[::2]) if strided else (x_buf, y_buf)
+
+                x_comp = x.cfloat() if dtype.is_complex else x.float()
+                y_comp = y.cfloat() if dtype.is_complex else y.float()
+
+                for fn, inplace_name, ref in (
+                    (torch.add, "add_", (x_comp + alpha * y_comp).to(dtype)),
+                    (torch.sub, "sub_", (x_comp - alpha * y_comp).to(dtype)),
+                ):
+                    self.assertTrue(torch.isfinite(ref).all())
+                    self.assertEqual(
+                        fn(x, y, alpha=alpha), ref, atol=0, rtol=0, exact_dtype=True
+                    )
+
+                    out_buf = torch.empty(n * stride, device=device, dtype=dtype)
+                    out = out_buf[::2] if strided else out_buf
+                    fn(x, y, alpha=alpha, out=out)
+                    self.assertEqual(out, ref, atol=0, rtol=0, exact_dtype=True)
+
+                    inp_buf = torch.zeros(n * stride, device=device, dtype=dtype)
+                    inp = inp_buf[::2] if strided else inp_buf
+                    getattr(inp, inplace_name)(y, alpha=alpha)
+                    self.assertEqual(inp, ref, atol=0, rtol=0, exact_dtype=True)
+
     @onlyAccelerator
     @dtypes(torch.bfloat16, torch.half, torch.float, torch.uint8, torch.int64)
     def test_vectorized_elementwise_block_boundaries(self, device, dtype):
