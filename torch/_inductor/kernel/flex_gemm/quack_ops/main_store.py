@@ -66,11 +66,6 @@ def _contract_tv_16dp(layout_tv, tile_m, group):
     )
 
 
-def _grouped_main_epi_tile_2(gemm, epi_tile):
-    """Contract a grouped-main output tile by two adjacent N lanes."""
-    return _contract_epi_tile_n(epi_tile, 2)
-
-
 def _grouped_main_epi_tile_4(gemm, epi_tile):
     """Contract a grouped-main output tile by four adjacent N lanes."""
     return _contract_epi_tile_n(epi_tile, 4)
@@ -94,10 +89,12 @@ class GroupedMainStore(TileStore):
             min_fragment_n <= 0 or min_fragment_n % group
         ):
             raise ValueError("min_fragment_n must be a positive multiple of group")
-        epi_tile_fn = (
-            _grouped_main_epi_tile_2 if group == 2 else _grouped_main_epi_tile_4
+        # Group 2 reuses TileStore's gated halved-tile and SM90 STSM permute.
+        super().__init__(
+            name,
+            epi_tile_fn=None if group == 2 else _grouped_main_epi_tile_4,
+            gated=group == 2,
         )
-        super().__init__(name, epi_tile_fn=epi_tile_fn)
         self.group = group
         self.min_fragment_n = min_fragment_n
 
@@ -114,6 +111,17 @@ class GroupedMainStore(TileStore):
 
     def supports_config(self, config):
         """Return whether a config has validated grouped-main store ownership."""
+        if config.swap_ab:
+            return False
+        if config.device_capacity == 9:
+            # WGMMA fragments keep adjacent N columns in one thread, so a pair
+            # contracts in registers; TileStore(gated=True) owns the SM90 STSM
+            # register permute and its tile_n % 32 contract.
+            return (
+                self.group == 2
+                and self.min_fragment_n is None
+                and config.tile_n % 32 == 0
+            )
         # Feed-main fragment reductions need this even without a partial-output sink.
         if self.min_fragment_n is not None and not grouped_reduce_supports_config(
             config, 1, self.min_fragment_n
@@ -136,7 +144,6 @@ class GroupedMainStore(TileStore):
         min_tile_n = 32 if self.group == 2 else 64
         return (
             supported_arch
-            and not config.swap_ab
             and supported_m_cluster
             and config.cluster_n in ((1, 2, 4) if config.tile_m == 64 else (1,))
             and config.tile_n >= min_tile_n
@@ -154,13 +161,17 @@ class GroupedMainStore(TileStore):
     def config_support_error(self, configs):
         if self.group == 4:
             return "group-4 grouped main outputs require an SM100 config"
-        return "group-2 grouped main outputs require an SM100 or SM110 config"
+        if self.min_fragment_n is not None:
+            return "paired fragment reductions require an SM100 or SM110 config"
+        return "group-2 grouped main outputs require an SM90, SM100, or SM110 config"
 
     def to_params(self, gemm, args):
         tensor = getattr(args, self.name)
         layout = cutlass.utils.LayoutEnum.from_tensor(tensor)
         if not layout.is_n_major_c():
             raise ValueError("grouped main output must be N-major")
+        if gemm.arch == 90 and tensor.element_type.width != 16:
+            raise ValueError("grouped main outputs on SM90 must be 16-bit")
         setattr(gemm, self._layout_gemm_attr(), layout)
         setattr(gemm, self._dtype_gemm_attr(), tensor.element_type)
         epi_tile = _contract_epi_tile_n(gemm.epi_tile, self.group)
