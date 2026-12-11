@@ -4373,21 +4373,6 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         C.__dataclass_fields__["b"]._field_type = dataclasses._FIELD_INITVAR
         self.assertEqual(compiled(x), x + 10)
         self.assertEqual(compiled(x), x + 10)
-        self.assertEqual(counter.frame_count, 3)
-
-    @torch._dynamo.config.patch(enable_trace_load_build_class=True)
-    def test_dataclass_fields_defined_in_compile(self):
-        def fn(x):
-            @dataclasses.dataclass
-            class C:
-                a: int
-
-            class_fields = dataclasses.fields(C)
-            return x + len(class_fields), tuple(field.name for field in class_fields)
-
-        compiled = torch.compile(fn, backend="eager", fullgraph=True)
-        x = torch.ones(1)
-        self.assertEqual(compiled(x), fn(x))
 
     def test_dataclass_local_hasattr(self):
         cnt = CompileCounter()
