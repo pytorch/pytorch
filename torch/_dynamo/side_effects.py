@@ -56,7 +56,14 @@ from .bytecode_transformation import (
 )
 from .codegen import PyCodegen
 from .exc import collapse_resume_frames, get_stack_above_dynamo, unimplemented
-from .source import AttrSource, GlobalSource, LocalCellSource, Source, TempLocalSource
+from .source import (
+    AttrSource,
+    ConstantSource,
+    GlobalSource,
+    LocalCellSource,
+    Source,
+    TempLocalSource,
+)
 from .utils import (
     is_frozen_dataclass,
     is_namedtuple_cls,
@@ -196,6 +203,8 @@ class SideEffects:
             ],
         ]
         | None = None,
+        deferred_attr_mutations: dict[tuple[int, str], tuple[object, object]]
+        | None = None,
     ) -> None:
         super().__init__()
         self.output_graph_weakref = weakref.ref(output_graph)
@@ -229,10 +238,10 @@ class SideEffects:
         # mutations, var.source for value mutations (list/dict/etc).
         self.mutated_sources: OrderedSet[Source] = OrderedSet()
 
-        # Deferred side-effect checking for nullified attribute mutations.
-        # Maps (vt_id, attr_name) → (original_value, current_value).
-        # On validation, we check original == current.
-        self.deferred_attr_mutations: dict[tuple[int, str], tuple[object, object]] = {}
+        # Validation scopes share this registry across SideEffects clones.
+        self.deferred_attr_mutations = (
+            deferred_attr_mutations if deferred_attr_mutations is not None else {}
+        )
 
     def ignore_mutations_on(self, var: VariableTracker) -> None:
         """Mutations to this variable will be executed but not tracked,
@@ -257,24 +266,25 @@ class SideEffects:
         side_effects separately (e.g., via prev_side_effects pattern) to
         discard the mutations after the HOP.
         """
-        saved = self.deferred_attr_mutations
-        self.deferred_attr_mutations = {}
+        saved = self.deferred_attr_mutations.copy()
+        self.deferred_attr_mutations.clear()
         try:
             yield
             self.validate_deferred_attr_mutations()
         finally:
-            self.deferred_attr_mutations = saved
+            self.deferred_attr_mutations.clear()
+            self.deferred_attr_mutations.update(saved)
 
     def snapshot_attr_mutation(
         self, item: VariableTracker, name: str, value: VariableTracker
     ) -> bool:
         """Record an attribute mutation for deferred validation.
 
-        Returns True if successfully deferred, False if we cannot read the
-        original value (tp_getattro_impl raises NotImplementedError) or the
-        original is not a python constant — caller should fall back to
-        check_allowed_side_effect.
+        Returns False if the original value cannot be read as a Python
+        constant; the caller should fall back to check_allowed_side_effect.
         """
+        from .variables.ctx_manager import AutocastModeVariable
+
         key = (id(item), name)
         if not value.is_python_constant():
             raise AssertionError(
@@ -288,20 +298,53 @@ class SideEffects:
             if output_graph is None:
                 raise AssertionError("output_graph weakref is dead")
             tx = output_graph.current_tx
-            try:
-                original_vt = item.tp_getattro_impl(tx, name)  # type: ignore[arg-type]
-            except NotImplementedError:
-                return False
+            autocast_source = None
+            if (
+                isinstance(item, AutocastModeVariable)
+                and item.source is not None
+                and name in ("prev_cache_enabled", "prev", "prev_fastdtype")
+            ):
+                autocast_source = item.source.clone(
+                    lambda src: GlobalSource(src.source_name)
+                    if isinstance(src, ConstantSource)
+                    else src
+                )
+                if self.has_pending_mutation_of_attr(item, name):
+                    original_vt = self.load_attr(item, name)
+                else:
+                    source = AttrSource(autocast_source, name)
+                    try:
+                        original = output_graph.resolve_source_value(source)
+                    except AttributeError:
+                        return False
+                    expected_type = torch.dtype if name == "prev_fastdtype" else bool
+                    if type(original) is not expected_type:
+                        return False
+                    original_vt = VariableTracker.build(tx, original, source).realize()
+            else:
+                try:
+                    original_vt = item.tp_getattro_impl(tx, name)
+                except NotImplementedError:
+                    return False
             if not original_vt.is_python_constant():
                 return False
             original = original_vt.as_python_constant()
+            if autocast_source is not None:
+                # Region reuse must not skip a sibling object's mutation validation.
+                tracer = output_graph.current_tracer
+                while tracer is not None:
+                    if tracer.side_effect_stack is None:
+                        tracer.side_effect_stack = (
+                            torch._guards.TracingContext.extract_stack()
+                        )
+                    tracer = tracer.parent
         self.deferred_attr_mutations[key] = (original, current)
         return True
 
     def validate_deferred_attr_mutations(self) -> None:
         """Check that all deferred attribute mutations were nullified."""
         for (_, name), (original, current) in self.deferred_attr_mutations.items():
-            if original != current:
+            if type(original) is not type(current) or original != current:
                 unimplemented(
                     gb_type="HOP: Non-nullified side effect",
                     context=f"Attribute '{name}' was not restored to its original value",
@@ -383,6 +426,7 @@ class SideEffects:
             keepalive=list(self.keepalive),
             save_for_backward=self.save_for_backward,
             tensor_hooks=self.tensor_hooks,
+            deferred_attr_mutations=self.deferred_attr_mutations,
         )
         return result
 

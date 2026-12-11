@@ -23,6 +23,7 @@ accurate graph capture while handling Python's various function-related behavior
 
 import builtins
 import collections
+import dis
 import functools
 import importlib
 import importlib.metadata
@@ -2303,6 +2304,31 @@ def invoke_and_store_as_constant(
     args = [convert(x) for x in args]
     kwargs = {k: convert(v) for k, v in kwargs.items()}
     res = fn(*args, **kwargs)
+    if isinstance(res, torch.amp.autocast_mode.autocast):
+        function = fn.__func__ if isinstance(fn, types.MethodType) else fn
+        if isinstance(function, types.FunctionType):
+            instructions = tuple(dis.get_instructions(function))
+            if tuple(inst.opname for inst in instructions) in (
+                ("LOAD_GLOBAL", "RETURN_VALUE"),
+                ("RESUME", "LOAD_GLOBAL", "RETURN_VALUE"),
+            ):
+                scope = function.__globals__
+                module_name = scope.get("__name__")
+                module = (
+                    sys.modules.get(module_name)
+                    if isinstance(module_name, str)
+                    else None
+                )
+                global_name = instructions[-2].argval
+                if (
+                    type(module) is types.ModuleType
+                    and vars(module) is scope
+                    and scope.get(global_name) is res
+                ):
+                    source = AttrSource(
+                        tx.import_source(module_name, module), global_name
+                    )
+                    return VariableTracker.build(tx, res, source)
     if isinstance(res, torch.Tensor):
         # ConstantSource reconstructs with LOAD_GLOBAL. Unlike the non-tensor
         # branch of register_attr_or_module, the tensor branch does not install

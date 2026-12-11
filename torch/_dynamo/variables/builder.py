@@ -129,6 +129,7 @@ from ..source import (
     AttrSource,
     CallMethodItemSource,
     ChainedSource,
+    ConstantSource,
     ConstDictKeySource,
     ConvertIntSource,
     DictGetItemSource,
@@ -994,9 +995,32 @@ class VariableBuilder:
             return None
 
         if self.source != result.source:
-            dup_guard = make_dupe_guard(self.source, result.source)
+            source, tracked_source = self.source, result.source
+            autocast_alias = isinstance(result, AutocastModeVariable)
+            if autocast_alias and tracked_source is not None:
+                source, tracked_source = (
+                    src.clone(
+                        lambda src: GlobalSource(src.source_name)
+                        if isinstance(src, ConstantSource)
+                        else src
+                    )
+                    for src in (source, tracked_source)
+                )
+            dup_guard = make_dupe_guard(source, tracked_source)
+            if (
+                dup_guard is None
+                and autocast_alias
+                and tracked_source is not None
+                and source != tracked_source
+            ):
+                dup_guard = functools.partial(
+                    GuardBuilder.DUPLICATE_INPUT, source_b=tracked_source
+                )
             if dup_guard is not None:
-                self.install_guards(dup_guard)
+                if autocast_alias:
+                    install_guard(source.make_guard(dup_guard))
+                else:
+                    self.install_guards(dup_guard)
             elif (
                 is_from_attr_proxy_source(self.source)
                 or isinstance(self.source, MappingProxyMappingSource)
@@ -1008,15 +1032,15 @@ class VariableBuilder:
                     )
                 )
             ):
-                if result.source is None:
+                if tracked_source is None:
                     raise AssertionError("Tracked alias must have a source")
                 # make_dupe_guard cannot relate local and global sources. Reusing
                 # the tracker still requires both sources to resolve to the same
                 # object (a base module, or the mapping behind a mappingproxy), so
                 # pin each source to its compile-time object.
                 install_guard(
-                    self.source.make_guard(GuardBuilder.ID_MATCH),
-                    result.source.make_guard(GuardBuilder.ID_MATCH),
+                    source.make_guard(GuardBuilder.ID_MATCH),
+                    tracked_source.make_guard(GuardBuilder.ID_MATCH),
                 )
 
         if (
@@ -1996,7 +2020,14 @@ class VariableBuilder:
         elif value is set_allocator:
             return TritonSetAllocatorVariable(value)
         elif isinstance(value, torch.amp.autocast_mode.autocast):
-            if isinstance(value, torch.amp.autocast_mode._UnmanagedAutocast):
+            if not istype(
+                value,
+                (
+                    torch.amp.autocast_mode.autocast,
+                    torch.cuda.amp.autocast,
+                    torch.cpu.amp.autocast,
+                ),
+            ):
                 return self.wrap_user_defined(value)
             else:
                 # Guard the four fields the trace specializes on rather than the
@@ -2013,10 +2044,12 @@ class VariableBuilder:
                                 GuardBuilder.EQUALS_MATCH
                             )
                         )
-                return AutocastModeVariable(
+                result = AutocastModeVariable(
                     target_values=[getattr(value, field) for field in fields],
+                    value_type=type(value),
                     source=self.source,
                 )
+                return self.tx.output.side_effects.track_object_existing(value, result)
         elif TorchCtxManagerClassVariable.is_matching_cls(value):
             if inspect.isclass(value):
                 self.install_guards(GuardBuilder.CLASS_MATCH)
