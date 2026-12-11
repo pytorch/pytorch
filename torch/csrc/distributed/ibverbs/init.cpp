@@ -1,8 +1,8 @@
 #include <torch/csrc/distributed/ibverbs/python_ibverbs.h>
 
 #include <torch/csrc/Exceptions.h>
+#include <torch/csrc/distributed/c10d/py/IntrusivePtrNoGilDestructor.hpp>
 #include <torch/csrc/distributed/ibverbs/IbVerbs.h>
-#include <torch/csrc/distributed/ibverbs/SharedPtrNoGilDestructor.h>
 #include <torch/csrc/distributed/ibverbs/mlx5/Mlx5.h>
 #include <torch/csrc/utils/pybind.h>
 
@@ -12,7 +12,15 @@ namespace torch::distributed::ibverbs {
 
 namespace {
 
+using torch::distributed::c10d::IntrusivePtrNoGilDestructor;
 using NoGil = py::call_guard<py::gil_scoped_release>;
+template <typename T>
+c10::intrusive_ptr<T> toIntrusive(
+    const IntrusivePtrNoGilDestructor<T>& holder) {
+  return holder
+      ? c10::intrusive_ptr<T>::unsafe_reclaim_from_nonowning(holder.get())
+      : c10::intrusive_ptr<T>{};
+}
 
 constexpr unsigned int kLocalWrite = 1 << 0;
 constexpr unsigned int kRemoteWrite = 1 << 1;
@@ -63,9 +71,9 @@ void initMlx5(py::module& torch_C) {
       .def("is_supported", &mlx5::isSupported, py::arg("ctx"), NoGil())
       .def(
           "export_queue",
-          [](const SharedPtrNoGilDestructor<QueuePair>& qp) {
-            return SharedPtrNoGilDestructor<mlx5::ExportedQueue>(
-                mlx5::exportQueue(qp.shared()));
+          [](const IntrusivePtrNoGilDestructor<QueuePair>& qp) {
+            return IntrusivePtrNoGilDestructor<mlx5::ExportedQueue>(
+                mlx5::exportQueue(toIntrusive(qp)));
           },
           py::arg("qp"),
           NoGil());
@@ -99,7 +107,7 @@ void initMlx5(py::module& torch_C) {
   using mlx5::QueueInfo;
   py::class_<
       mlx5::ExportedQueue,
-      SharedPtrNoGilDestructor<mlx5::ExportedQueue>>(m, "ExportedQueue")
+      IntrusivePtrNoGilDestructor<mlx5::ExportedQueue>>(m, "ExportedQueue")
       .def_property_readonly("closed", &mlx5::ExportedQueue::closed)
       .def("close", &mlx5::ExportedQueue::close, NoGil())
       .def("__enter__", [](py::object self) { return self; })
@@ -175,7 +183,7 @@ PyObject* ibverbs_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
       .def(
           "open_device",
           [](const std::string& name) {
-            return SharedPtrNoGilDestructor<Context>(Context::open(name));
+            return IntrusivePtrNoGilDestructor<Context>(Context::open(name));
           },
           py::arg("name"),
           NoGil());
@@ -186,7 +194,7 @@ PyObject* ibverbs_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
       .def(
           "open",
           [](const DeviceInfo& d) {
-            return SharedPtrNoGilDestructor<Context>(Context::open(d.name));
+            return IntrusivePtrNoGilDestructor<Context>(Context::open(d.name));
           },
           NoGil())
       .def("__repr__", [](const DeviceInfo& d) {
@@ -281,7 +289,7 @@ PyObject* ibverbs_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
             ", byte_len=" + std::to_string(w.byteLen) + ")";
       });
 
-  py::class_<Context, SharedPtrNoGilDestructor<Context>>(m, "Context")
+  py::class_<Context, IntrusivePtrNoGilDestructor<Context>>(m, "Context")
       .def_property_readonly("name", &Context::name)
       .def_property_readonly("closed", &Context::closed)
       .def("close", &Context::close, NoGil())
@@ -302,13 +310,14 @@ PyObject* ibverbs_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
       .def(
           "alloc_pd",
           [](Context& c) {
-            return SharedPtrNoGilDestructor<ProtectionDomain>(c.allocPd());
+            return IntrusivePtrNoGilDestructor<ProtectionDomain>(c.allocPd());
           },
           NoGil())
       .def(
           "create_cq",
           [](Context& c, int cqe) {
-            return SharedPtrNoGilDestructor<CompletionQueue>(c.createCq(cqe));
+            return IntrusivePtrNoGilDestructor<CompletionQueue>(
+                c.createCq(cqe));
           },
           py::arg("cqe"),
           NoGil())
@@ -323,12 +332,12 @@ PyObject* ibverbs_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
         return "Context(name='" + c.name() + "')";
       });
 
-  py::class_<ProtectionDomain, SharedPtrNoGilDestructor<ProtectionDomain>>(
+  py::class_<ProtectionDomain, IntrusivePtrNoGilDestructor<ProtectionDomain>>(
       m, "ProtectionDomain")
       .def_property_readonly(
           "context",
           [](const ProtectionDomain& pd) {
-            return SharedPtrNoGilDestructor<Context>(pd.context());
+            return IntrusivePtrNoGilDestructor<Context>(pd.context());
           })
       .def_property_readonly("closed", &ProtectionDomain::closed)
       .def("close", &ProtectionDomain::close, NoGil())
@@ -338,7 +347,7 @@ PyObject* ibverbs_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
              uint64_t addr,
              size_t length,
              unsigned int access) {
-            return SharedPtrNoGilDestructor<MemoryRegion>(
+            return IntrusivePtrNoGilDestructor<MemoryRegion>(
                 pd.regMr(addr, length, access));
           },
           py::arg("addr"),
@@ -353,7 +362,7 @@ PyObject* ibverbs_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
              uint64_t iova,
              int fd,
              unsigned int access) {
-            return SharedPtrNoGilDestructor<MemoryRegion>(
+            return IntrusivePtrNoGilDestructor<MemoryRegion>(
                 pd.regDmabufMr(offset, length, iova, fd, access));
           },
           py::arg("offset"),
@@ -365,16 +374,16 @@ PyObject* ibverbs_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
       .def(
           "create_qp",
           [](ProtectionDomain& pd,
-             const SharedPtrNoGilDestructor<CompletionQueue>& sendCq,
-             const SharedPtrNoGilDestructor<CompletionQueue>& recvCq,
+             const IntrusivePtrNoGilDestructor<CompletionQueue>& sendCq,
+             const IntrusivePtrNoGilDestructor<CompletionQueue>& recvCq,
              uint32_t maxSendWr,
              uint32_t maxRecvWr,
              uint32_t maxSendSge,
              uint32_t maxRecvSge,
              uint32_t maxInlineData) {
-            return SharedPtrNoGilDestructor<QueuePair>(pd.createQp(
-                sendCq.shared(),
-                recvCq.shared(),
+            return IntrusivePtrNoGilDestructor<QueuePair>(pd.createQp(
+                toIntrusive(sendCq),
+                toIntrusive(recvCq),
                 maxSendWr,
                 maxRecvWr,
                 maxSendSge,
@@ -395,7 +404,7 @@ PyObject* ibverbs_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
         pd.close();
       });
 
-  py::class_<MemoryRegion, SharedPtrNoGilDestructor<MemoryRegion>>(
+  py::class_<MemoryRegion, IntrusivePtrNoGilDestructor<MemoryRegion>>(
       m, "MemoryRegion")
       .def_property_readonly("closed", &MemoryRegion::closed)
       .def("close", &MemoryRegion::close, NoGil())
@@ -410,7 +419,7 @@ PyObject* ibverbs_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
         mr.close();
       });
 
-  py::class_<CompletionQueue, SharedPtrNoGilDestructor<CompletionQueue>>(
+  py::class_<CompletionQueue, IntrusivePtrNoGilDestructor<CompletionQueue>>(
       m, "CompletionQueue")
       .def_property_readonly("closed", &CompletionQueue::closed)
       .def("close", &CompletionQueue::close, NoGil())
@@ -422,7 +431,7 @@ PyObject* ibverbs_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
         cq.close();
       });
 
-  py::class_<QueuePair, SharedPtrNoGilDestructor<QueuePair>>(m, "QueuePair")
+  py::class_<QueuePair, IntrusivePtrNoGilDestructor<QueuePair>>(m, "QueuePair")
       .def_property_readonly("closed", &QueuePair::closed)
       .def("close", &QueuePair::close, NoGil())
       .def_property_readonly("qp_num", &QueuePair::qpNum)
