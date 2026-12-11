@@ -68,6 +68,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from ..gemm_epilogue_analysis import GemmLocalReduceAnalysis
+    from .fx_cutedsl_codegen import FlexGemmEpilogueAnalysis
     from .template import FlexGemmEpilogueConfig
 
 
@@ -571,46 +572,77 @@ def normalize_flex_gemm_1d_captures(
     return normalized
 
 
-def validate_bmm_capture_views(
-    graph_module: torch.fx.GraphModule,
-    epilogue_analysis: Any,
-) -> None:
-    """Views lower as aliases, so they must preserve broadcast axes and dtype.
+def _capture_view_preserves_axes(
+    source_shape: Sequence[Any], result_shape: Sequence[Any], *, bmm_captures: bool
+) -> bool:
+    """Whether an aliased view preserves broadcast axes (and 2-D grouped splits)."""
+    shapes = [list(source_shape), list(result_shape)]
+    for shape in shapes:
+        while shape and statically_known_equal(shape[0], 1):
+            shape.pop(0)
+    if statically_known_shape_equal(shapes[0], shapes[1]):
+        return True
+    if bmm_captures or len(source_shape) != 2 or len(result_shape) != 3:
+        return False
+    # Allow 2-D captures split along one axis for grouped reductions or interleaved loads.
+    s0, s1 = source_shape
+    r0, r1, r2 = result_shape
+    if statically_known_equal(s0, 1):
+        return (
+            statically_known_equal(r0, 1)
+            and statically_known_equal(r1 * r2, s1)
+            and not statically_known_equal(r2, 1)
+        )
+    if statically_known_equal(s1, 1):
+        return statically_known_equal(r2, 1) and statically_known_equal(r0 * r1, s0)
+    return (statically_known_equal(r0, s0) and statically_known_equal(r1 * r2, s1)) or (
+        statically_known_equal(r2, s1) and statically_known_equal(r0 * r1, s0)
+    )
 
-    Captures are classified by their placeholder shape, so a view that flattens
-    or reorders axes would read a capture combined with it along the wrong axis.
-    Terminal output storage views are exempt; output plans own those.
+
+def validate_flex_gemm_epilogue_views(
+    graph_module: torch.fx.GraphModule,
+    epilogue_analysis: FlexGemmEpilogueAnalysis,
+    *,
+    bmm_captures: bool,
+) -> None:
+    """Views lower as aliases, so they must preserve dtype and capture axes.
+
+    Non-terminal dtype views are dropped by codegen for every GEMM op; capture
+    views that flip or flatten broadcast axes would read captures along the
+    wrong axis. Terminal output storage views are exempt; output plans own those.
     """
-    from ..gemm_epilogue_codegen import _cute_op_name
+    from ..gemm_epilogue_codegen import _cute_op_name, ALIASED_VIEW_OPS
 
     graph = epilogue_analysis.local_reduce.graph
     gemm_node = epilogue_analysis.gemm
     storage_nodes = epilogue_analysis.outputs.output_storage_nodes
-    view_ops = ("view", "reshape", "squeeze")
     for node in graph_module.graph.nodes:
-        if node.op != "call_function" or _cute_op_name(node.target) not in view_ops:
-            continue
-        if node in storage_nodes:
+        if (
+            node.op != "call_function"
+            or _cute_op_name(node.target) not in ALIASED_VIEW_OPS
+            or node in storage_nodes
+        ):
             continue
         source = node.args[0]
         if not isinstance(source, torch.fx.Node):
             continue
         source_meta, result_meta = source.meta["val"], node.meta["val"]
-        shapes = [list(meta.shape) for meta in (source_meta, result_meta)]
-        for shape in shapes:
-            while shape and statically_known_equal(shape[0], 1):
-                shape.pop(0)
-        if source_meta.dtype != result_meta.dtype or not statically_known_shape_equal(
-            shapes[0], shapes[1]
-        ):
+        gemm_derived = graph.depends_on(node, gemm_node)
+        dtype_changed = source_meta.dtype != result_meta.dtype
+        shape_invalid = (bmm_captures or not gemm_derived) and not (
+            _capture_view_preserves_axes(
+                source_meta.shape, result_meta.shape, bmm_captures=bmm_captures
+            )
+        )
+        if dtype_changed or shape_invalid:
             fix = (
-                "return GEMM-derived views directly from the epilogue"
-                if graph.depends_on(node, gemm_node)
+                "only a terminal same-width dtype view is allowed on GEMM-derived values"
+                if gemm_derived
                 else "reshape or reinterpret captures before the FlexGEMM call"
             )
             raise NotImplementedError(
-                "FlexGEMM bmm epilogue views must preserve batch, row, and column axes "
-                f"and dtype; {fix}"
+                f"FlexGEMM epilogue views must preserve broadcast axes and dtype; {fix}"
             )
 
 
@@ -1071,12 +1103,13 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
         output_stride,
     )
     mainloop_scale_count = len(mainloop_scale_nodes)
-    if bmm_captures:
-        if output_transform is not None:
-            raise NotImplementedError(
-                "FlexGEMM bmm captured tensor reads require a shape-preserving main output"
-            )
-        validate_bmm_capture_views(subgraph.graph_module, epilogue_analysis)
+    if bmm_captures and output_transform is not None:
+        raise NotImplementedError(
+            "FlexGEMM bmm captured tensor reads require a shape-preserving main output"
+        )
+    validate_flex_gemm_epilogue_views(
+        subgraph.graph_module, epilogue_analysis, bmm_captures=bmm_captures
+    )
     epilogue_arg_kinds = (
         *("scalar" for _ in range(mainloop_scale_count)),
         *infer_flex_gemm_epilogue_arg_kinds(
