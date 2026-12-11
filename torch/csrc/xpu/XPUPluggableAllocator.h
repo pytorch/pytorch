@@ -36,6 +36,10 @@ struct TORCH_XPU_API XPUPluggableAllocator
   void* raw_alloc(size_t nbytes) override;
   void* raw_alloc_with_stream(size_t nbytes, sycl::queue* queue) override;
   void raw_delete(void* ptr) override;
+  void enable(bool /*value*/) override {}
+  bool isEnabled() const override {
+    return true;
+  }
   void init(c10::DeviceIndex device_count) override;
   bool initialized() override;
   void copy_data(void* dest, const void* src, std::size_t count) const final;
