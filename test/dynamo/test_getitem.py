@@ -24,7 +24,7 @@ import torch
 import torch._dynamo.test_case
 import torch._dynamo.testing
 from torch._dynamo.variables.base import VariableTracker
-from torch._dynamo.variables.constant import ConstantVariable
+from torch._dynamo.variables.constant import BytesConstantVariable, StrConstantVariable
 from torch._dynamo.variables.lists import BaseListVariable, DequeVariable, RangeVariable
 from torch._library.opaque_object import (
     CustomClassBase,
@@ -1301,7 +1301,13 @@ class GetItemTests(torch._dynamo.test_case.TestCase):
     def test_sq_item_impl_overrides(self):
         """All sequence types override sq_item_impl from the base class."""
         base = VariableTracker.sq_item_impl
-        for cls in (BaseListVariable, RangeVariable, ConstantVariable, DequeVariable):
+        for cls in (
+            BaseListVariable,
+            RangeVariable,
+            StrConstantVariable,
+            BytesConstantVariable,
+            DequeVariable,
+        ):
             self.assertIsNot(
                 cls.sq_item_impl,
                 base,
@@ -1411,6 +1417,37 @@ class SetDelItemTests(torch._dynamo.test_case.TestCase):
 
         self.assertEqual(self._compile(fn, torch.zeros(1)), fn(torch.zeros(1)))
 
+    def test_delitem_unsupported_type_error(self):
+        class A:
+            pass
+
+        def fn(x, o, key):
+            try:
+                del o[key]
+            except TypeError as e:
+                return x, str(e)
+            return x, "no error"
+
+        # PyObject_DelItem takes the sequence path only for types with a
+        # tp_as_sequence struct, and PySequence_DelItem words its error
+        # differently ("doesn't" vs "does not").
+        cases = [
+            (3, 0),
+            (object(), "k"),
+            (A(), 0),
+            (A(), "k"),
+            ((1,), 0),
+            ("ab", "k"),
+            (types.MappingProxyType({}), 0),
+            (types.MappingProxyType({}), "k"),
+            (collections.deque([1]), "k"),
+        ]
+        for o, key in cases:
+            with self.subTest(o=o, key=key):
+                torch._dynamo.reset()
+                x = torch.zeros(1)
+                self.assertEqual(self._compile(fn, x, o, key), fn(x, o, key))
+
     def test_tensor_setitem(self):
         def fn(t):
             t = t.clone()
@@ -1443,6 +1480,32 @@ class SetDelItemTests(torch._dynamo.test_case.TestCase):
             a[0] = [3, 4]  # list RHS
             operator.setitem(a, 1, (5, 6))  # operator.setitem, tuple RHS
             return a, x + 1
+
+        self.assertEqual(self._compile(fn, torch.zeros(1)), fn(torch.zeros(1)))
+
+    def test_missing_half_of_mp_ass_subscript(self):
+        # __setitem__ and __delitem__ share mp_ass_subscript, so a type that
+        # implements only one still reaches slot_mp_ass_subscript for the other.
+        # vectorcall_method then fails the lookup with a bare AttributeError.
+        class SetItemOnly:
+            def __setitem__(self, k, v):
+                pass
+
+        class DelItemOnly:
+            def __delitem__(self, k):
+                pass
+
+        def fn(x):
+            out = []
+            try:
+                del SetItemOnly()[1]
+            except AttributeError as e:
+                out.append(str(e))
+            try:
+                DelItemOnly()[1] = 2
+            except AttributeError as e:
+                out.append(str(e))
+            return out
 
         self.assertEqual(self._compile(fn, torch.zeros(1)), fn(torch.zeros(1)))
 

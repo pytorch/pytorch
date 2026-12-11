@@ -15,6 +15,7 @@ from torch.utils._exposed_in import exposed_in
 
 from . import autograd, utils
 from .effects import EffectType
+from .opaque_object import _resolve_opaque_type_names_in_schema
 
 
 device_types_t: TypeAlias = str | Sequence[str] | None  # noqa: PYI042
@@ -92,8 +93,9 @@ def custom_op(
             To avoid name collisions, please use your project name as the namespace;
             e.g. all custom ops in pytorch/fbgemm use "fbgemm" as the namespace.
         mutates_args (Iterable[str] or "unknown"): The names of args that the function mutates.
-            This MUST be accurate, otherwise, the behavior is undefined. If "unknown",
-            it pessimistically assumes that all inputs to the operator are being mutated.
+            This MUST be accurate, otherwise, the behavior is undefined. When the schema
+            is inferred, "unknown" assumes that all Tensor inputs are mutated. With an
+            explicit schema, pass the names of the mutated arguments.
         device_types (str | None | Sequence[str]): The device type(s) the function
             is valid for. If no device type is provided, then the function
             is used as the default implementation for all device types.
@@ -243,7 +245,12 @@ def custom_op(
                 tags=normalized_tags,
             )
         else:
-            schema_str = schema
+            if isinstance(mutates_args, str) and mutates_args == "unknown":
+                raise ValueError(
+                    '`mutates_args="unknown"` cannot be used with an explicit schema. '
+                    "Pass the names of the mutated arguments in `mutates_args` instead."
+                )
+            schema_str = _resolve_opaque_type_names_in_schema(schema)
 
         namespace, opname = name.split("::")
         result = CustomOpDef(namespace, opname, schema_str, fn, normalized_tags)

@@ -11,12 +11,15 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/native/cuda/UpSample.cuh>
 #include <ATen/native/cuda/KernelUtils.cuh>
-#ifndef USE_ROCM
 #include <ATen/native/cuda/MemoryAccess.cuh>
-#endif
 #include <ATen/native/CanUse32BitIndexMath.h>
 #include <ATen/cuda/detail/KernelUtils.h>
 #include <ATen/native/cuda/LaunchUtils.h>
+#ifdef USE_ROCM
+#include <ATen/detail/CUDAHooksInterface.h>
+#include <c10/util/irange.h>
+#include <vector>
+#endif
 
 #ifndef AT_PER_OPERATOR_HEADERS
 #include <ATen/Functions.h>
@@ -83,6 +86,231 @@ __global__ void upsample_bilinear2d_out_frame(
     }
   }
 }
+
+#ifdef USE_ROCM
+// Architectures with a perf sweep for the heuristics in this file.
+enum class TunedArch : int8_t { kNone, kGfx950, kGfx942, kGfx1250 };
+
+// isGPUArch builds a std::vector<std::string> and a std::string on every
+// call, and the callers run on every forward and backward. Resolve the
+// architecture once per device. gfx1250-strict is a peer target of gfx1250
+// and shares its thresholds; isGPUArch does not match it through "gfx1250".
+TunedArch tuned_arch() {
+  static const std::vector<TunedArch> arch_by_device = [] {
+    const auto& hooks = at::detail::getCUDAHooks();
+    const auto num_devices = at::cuda::device_count();
+    std::vector<TunedArch> v(num_devices, TunedArch::kNone);
+    for (const auto device : c10::irange(num_devices)) {
+      if (hooks.isGPUArch({"gfx950"}, device)) {
+        v[device] = TunedArch::kGfx950;
+      } else if (hooks.isGPUArch({"gfx942"}, device)) {
+        v[device] = TunedArch::kGfx942;
+      } else if (hooks.isGPUArch({"gfx1250", "gfx1250-strict"}, device)) {
+        v[device] = TunedArch::kGfx1250;
+      }
+    }
+    return v;
+  }();
+  return arch_by_device[c10::cuda::current_device()];
+}
+
+// upsample_bilinear2d_out_frame runs one thread per output pixel and loops
+// over all N*C planes. Below this many output pixels per CU it leaves the
+// device idle, and the one-thread-per-element kernels below are faster.
+// Architectures without a perf sweep keep the plane kernel.
+int64_t plane_kernel_min_pixels_per_sm() {
+  switch (tuned_arch()) {
+    case TunedArch::kGfx950:
+      return 512;
+    case TunedArch::kGfx942:
+      return 256;
+    case TunedArch::kGfx1250:
+      return 768;
+    case TunedArch::kNone:
+      break;
+  }
+  return 0;
+}
+
+// One thread per output element, w2 fastest so neighbouring lanes store
+// neighbouring addresses. Handles any input/output strides.
+template <typename scalar_t, typename accscalar_t, typename index_t>
+C10_LAUNCH_BOUNDS_1(256)
+__global__ void upsample_bilinear2d_out_frame_per_element(
+    const index_t numel,
+    const accscalar_t rheight,
+    const accscalar_t rwidth,
+    const bool align_corners,
+    const PackedTensorAccessor64<const scalar_t, 4> idata,
+    PackedTensorAccessor64<scalar_t, 4> odata) {
+  const int height1 = idata.size(2);
+  const int width1 = idata.size(3);
+  const index_t channels = odata.size(1);
+  const index_t height2 = odata.size(2);
+  const index_t width2 = odata.size(3);
+
+  CUDA_KERNEL_LOOP_TYPE(index, numel, index_t) {
+    const int w2 = index % width2;
+    index_t index_temp = index / width2;
+    const int h2 = index_temp % height2;
+    index_temp /= height2;
+    const int c = index_temp % channels;
+    const int n = index_temp / channels;
+
+    const accscalar_t h1r = area_pixel_compute_source_index<accscalar_t>(
+        rheight, h2, align_corners, /*cubic=*/false);
+    const int h1 = h1r;
+    const int h1p = (h1 < height1 - 1) ? 1 : 0;
+    const accscalar_t h1lambda = h1r - h1;
+    const accscalar_t h0lambda = static_cast<accscalar_t>(1) - h1lambda;
+
+    const accscalar_t w1r = area_pixel_compute_source_index<accscalar_t>(
+        rwidth, w2, align_corners, /*cubic=*/false);
+    const int w1 = w1r;
+    const int w1p = (w1 < width1 - 1) ? 1 : 0;
+    const accscalar_t w1lambda = w1r - w1;
+    const accscalar_t w0lambda = static_cast<accscalar_t>(1) - w1lambda;
+
+    const accscalar_t val = h0lambda *
+            (w0lambda * idata[n][c][h1][w1] +
+             w1lambda * idata[n][c][h1][w1 + w1p]) +
+        h1lambda *
+            (w0lambda * idata[n][c][h1 + h1p][w1] +
+             w1lambda * idata[n][c][h1 + h1p][w1 + w1p]);
+    odata[n][c][h2][w2] = static_cast<scalar_t>(val);
+  }
+}
+
+// Four consecutive w2 of one output row per thread: the row weights are
+// computed once and the outputs leave in one vector store. Requires a
+// contiguous output with width % 4 == 0 aligned to the vector size.
+template <typename scalar_t, typename accscalar_t>
+C10_LAUNCH_BOUNDS_1(256)
+__global__ void upsample_bilinear2d_out_frame_vec4(
+    const int32_t numel4,
+    const accscalar_t rheight,
+    const accscalar_t rwidth,
+    const bool align_corners,
+    const PackedTensorAccessor64<const scalar_t, 4> idata,
+    scalar_t* __restrict__ odata,
+    const int32_t channels,
+    const int32_t height2,
+    const int32_t width2) {
+  using vec_t = at::native::memory::aligned_vector<scalar_t, 4>;
+  const int height1 = idata.size(2);
+  const int width1 = idata.size(3);
+  const int32_t width2_4 = width2 / 4;
+
+  CUDA_KERNEL_LOOP_TYPE(index4, numel4, int32_t) {
+    const int w2_base = (index4 % width2_4) * 4;
+    int32_t index_temp = index4 / width2_4;
+    const int h2 = index_temp % height2;
+    index_temp /= height2;
+    const int c = index_temp % channels;
+    const int n = index_temp / channels;
+
+    const accscalar_t h1r = area_pixel_compute_source_index<accscalar_t>(
+        rheight, h2, align_corners, /*cubic=*/false);
+    const int h1 = h1r;
+    const int h1p = (h1 < height1 - 1) ? 1 : 0;
+    const accscalar_t h1lambda = h1r - h1;
+    const accscalar_t h0lambda = static_cast<accscalar_t>(1) - h1lambda;
+
+    vec_t out;
+#pragma unroll
+    for (int k = 0; k < 4; k++) {
+      const accscalar_t w1r = area_pixel_compute_source_index<accscalar_t>(
+          rwidth, w2_base + k, align_corners, /*cubic=*/false);
+      const int w1 = w1r;
+      const int w1p = (w1 < width1 - 1) ? 1 : 0;
+      const accscalar_t w1lambda = w1r - w1;
+      const accscalar_t w0lambda = static_cast<accscalar_t>(1) - w1lambda;
+      const accscalar_t val = h0lambda *
+              (w0lambda * idata[n][c][h1][w1] +
+               w1lambda * idata[n][c][h1][w1 + w1p]) +
+          h1lambda *
+              (w0lambda * idata[n][c][h1 + h1p][w1] +
+               w1lambda * idata[n][c][h1 + h1p][w1 + w1p]);
+      out.val[k] = static_cast<scalar_t>(val);
+    }
+    *reinterpret_cast<vec_t*>(odata + static_cast<int64_t>(index4) * 4) = out;
+  }
+}
+
+bool use_per_element_kernels(const Tensor& output) {
+  const auto* props = at::cuda::getCurrentDeviceProperties();
+  const int64_t plane_numel = output.size(2) * output.size(3);
+  return output.numel() > 0 &&
+      plane_numel < static_cast<int64_t>(props->multiProcessorCount) *
+          plane_kernel_min_pixels_per_sm();
+}
+
+template <typename scalar_t>
+void upsample_bilinear2d_out_per_element_launch(
+    const Tensor& output,
+    const Tensor& input,
+    bool align_corners,
+    std::optional<double> scales_h,
+    std::optional<double> scales_w) {
+  using accscalar_t = at::acc_type<scalar_t, true>;
+  const int channels = input.size(1);
+  const int input_height = input.size(2);
+  const int input_width = input.size(3);
+  const int output_height = output.size(2);
+  const int output_width = output.size(3);
+  const int64_t numel = output.numel();
+  const int64_t plane_numel =
+      static_cast<int64_t>(output_height) * output_width;
+
+  constexpr int64_t elem_threads = 256;
+  const int64_t max_blocks =
+      at::cuda::getCurrentDeviceProperties()->maxGridSize[0];
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+  auto idata = input.packed_accessor64<const scalar_t, 4>();
+  auto odata = output.packed_accessor64<scalar_t, 4>();
+
+  const accscalar_t rheight = area_pixel_compute_scale<accscalar_t>(
+      input_height, output_height, align_corners, scales_h);
+  const accscalar_t rwidth = area_pixel_compute_scale<accscalar_t>(
+      input_width, output_width, align_corners, scales_w);
+
+  const bool use_32bit_indexing =
+      canUse32BitIndexMath(input) && canUse32BitIndexMath(output);
+  // vec4 helps only when upsampling: when downsampling, the input read
+  // dominates and the scalar kernel is faster.
+  const bool use_vec4 = use_32bit_indexing && output.is_contiguous() &&
+      output_width % 4 == 0 &&
+      reinterpret_cast<uintptr_t>(output.const_data_ptr()) %
+              (4 * sizeof(scalar_t)) == 0 &&
+      static_cast<int64_t>(input_height) * input_width <= plane_numel;
+
+  if (use_vec4) {
+    const int64_t numel4 = numel / 4;
+    const int64_t num_blocks =
+        std::min(ceil_div(numel4, elem_threads), max_blocks);
+    upsample_bilinear2d_out_frame_vec4<scalar_t, accscalar_t>
+        <<<num_blocks, elem_threads, 0, stream>>>(
+            static_cast<int32_t>(numel4), rheight, rwidth, align_corners,
+            idata, output.mutable_data_ptr<scalar_t>(), channels,
+            output_height, output_width);
+  } else {
+    const int64_t num_blocks =
+        std::min(ceil_div(numel, elem_threads), max_blocks);
+    if (use_32bit_indexing) {
+      upsample_bilinear2d_out_frame_per_element<scalar_t, accscalar_t, int32_t>
+          <<<num_blocks, elem_threads, 0, stream>>>(
+              static_cast<int32_t>(numel), rheight, rwidth, align_corners,
+              idata, odata);
+    } else {
+      upsample_bilinear2d_out_frame_per_element<scalar_t, accscalar_t, int64_t>
+          <<<num_blocks, elem_threads, 0, stream>>>(
+              numel, rheight, rwidth, align_corners, idata, odata);
+    }
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+#endif
 
 template <typename scalar_t, typename accscalar_t, typename index_t>
 C10_LAUNCH_BOUNDS_1(1024)
@@ -157,10 +385,14 @@ __device__ __forceinline__ void compute_output_range(
   }
   const int min_output_bound = static_cast<int>(std::ceil(lo));
   const int max_output_bound = static_cast<int>(std::floor(hi));
-  // The inverse bounds are rounded in accscalar_t. Include one extra output on
-  // each side and filter by exact interpolation participation below.
-  min_output = min_output_bound > 0 ? min_output_bound - 1 : 0;
-  max_output = max_output_bound < output_size - 1 ? max_output_bound + 1 : output_size - 1;
+  // The inverse bounds are rounded in accscalar_t, and so is the forward source
+  // index that the callers use to filter by exact interpolation participation.
+  // Include one extra output on each side. The rounding error grows with the
+  // output coordinate (about a few eps * output_size outputs), so widen the
+  // margin once an axis has 2^19 or more outputs. Below that the margin is 1.
+  const int margin = 1 + (output_size >> 19);
+  min_output = min_output_bound > margin ? min_output_bound - margin : 0;
+  max_output = max_output_bound < output_size - 1 - margin ? max_output_bound + margin : output_size - 1;
 }
 
 template <typename accscalar_t>
@@ -293,7 +525,6 @@ __global__ void upsample_bilinear2d_backward_gather_out_frame(
   }
 }
 
-#ifndef USE_ROCM
 template <typename scalar_t, typename accscalar_t, int vec_size>
 __device__ __forceinline__ void upsample_bilinear2d_backward_gather_nhwc(
     const size_t index,
@@ -432,7 +663,6 @@ __global__ void upsample_bilinear2d_backward_gather_nhwc_out_frame(
         odata);
   }
 }
-#endif
 
 // Backward (adjoint) operation 1 <- 2 (accumulates)
 template <typename scalar_t, typename accscalar_t>
@@ -608,12 +838,29 @@ static void upsample_bilinear2d_out_cuda_template(
     return;
   }
 
+  // heuristic: only use channels_last path when it's faster than the contiguous path
+  const bool channels_last_path =
+      memory_format == at::MemoryFormat::ChannelsLast && channels >= 16 &&
+      output.is_contiguous(memory_format);
+
+#ifdef USE_ROCM
+  // Output planes too small to fill the device get one thread per output
+  // element instead of the plane loop in upsample_bilinear2d_out_frame.
+  if (!channels_last_path && use_per_element_kernels(output)) {
+    AT_DISPATCH_FLOATING_TYPES_AND2(
+        at::ScalarType::Half, at::ScalarType::BFloat16,
+        input.scalar_type(), "upsample_bilinear2d_out_frame", [&] {
+          upsample_bilinear2d_out_per_element_launch<scalar_t>(
+              output, input, align_corners, scales_h, scales_w);
+        });
+    return;
+  }
+#endif
+
   AT_DISPATCH_FLOATING_TYPES_AND2(
       at::ScalarType::Half, at::ScalarType::BFloat16,
       input.scalar_type(), "upsample_bilinear2d_out_frame", [&] {
-    // heuristic: only use channels_last path when it's faster than the contiguous path
-    if (memory_format == at::MemoryFormat::ChannelsLast && channels >= 16 && \
-          output.is_contiguous(memory_format)) {
+    if (channels_last_path) {
       using accscalar_t = at::acc_type<scalar_t, true>;
 
       const int channels = input.size(1);
@@ -694,6 +941,156 @@ static void upsample_bilinear2d_out_cuda_template(
   });
 }
 
+// The channels_last kernels need C >= 4 and a CL-contiguous grad_input.
+bool nhwc_eligible(const Tensor& grad_output, const Tensor& grad_input) {
+  return grad_output.suggest_memory_format() == at::MemoryFormat::ChannelsLast &&
+      grad_input.size(1) >= 4 &&
+      grad_input.is_contiguous(at::MemoryFormat::ChannelsLast);
+}
+
+#ifdef USE_ROCM
+// Contributions per grad_input address, 4 * o_numel / i_numel, between which
+// the NHWC gather beats zero-fill plus atomic scatter on channels_last.
+//
+// Lower bound: below it the scatter is barely contended and launches fewer
+// threads. 0 means the architecture has no perf sweep and keeps the scatter.
+// Only gfx942 splits the lower bound by dtype. There, bf16/fp32 gather loses at
+// ratios 4.5-6.25 and wins from 16, while fp16 wins from 4, because its packed
+// 16-bit atomics are slow under contention. On gfx950 and gfx1250 the
+// campaigns showed bf16/fp32 at 0.93x of the scatter or better at the cut, so
+// one cut serves every dtype; no per-dtype sweep was run to place a separate
+// fp16 cut there. double is not benchmarked on gfx950 and gfx1250 and uses the
+// fp32 bounds; on gfx942 it was swept and wins wherever fp32 does.
+//
+// Upper bound: each gather thread loops over its whole grad_output window, so
+// with a tiny input plane the window is large and the grid small. A gfx950
+// sweep of pyramid-pooling shapes put the bf16/fp32 cut between the last
+// winning ratio (~455) and the first losing one (~1820). fp16 gather won at
+// every ratio measured, so it has no cap (0). Architectures without a
+// high-ratio sweep use the gfx950 cap. On gfx942 the ratio alone does not
+// separate winners from losers for bf16/fp32/double: inputs of about 200k
+// elements or fewer lose at every ratio from 16 up, larger ones win through
+// ratio 16384. A grid-size check would be the better gate.
+struct NhwcGatherBounds {
+  int64_t min_contributions;
+  int64_t max_contributions;
+};
+
+NhwcGatherBounds nhwc_gather_bounds(at::ScalarType dtype) {
+  const bool is_half = dtype == at::ScalarType::Half;
+  const int64_t max_contributions = is_half ? 0 : 512;
+  switch (tuned_arch()) {
+    case TunedArch::kGfx950:
+      return {6, max_contributions};
+    case TunedArch::kGfx942:
+      return {is_half ? 4 : 16, max_contributions};
+    case TunedArch::kGfx1250:
+      return {2, max_contributions};
+    case TunedArch::kNone:
+      break;
+  }
+  return {0, 0};
+}
+
+bool use_nhwc_gather(const Tensor& grad_output, const Tensor& grad_input) {
+  if (!nhwc_eligible(grad_output, grad_input)) {
+    return false;
+  }
+  const NhwcGatherBounds bounds = nhwc_gather_bounds(grad_output.scalar_type());
+  const int64_t contributions_x_input = 4 * grad_output.numel();
+  return bounds.min_contributions > 0 &&
+      contributions_x_input >= bounds.min_contributions * grad_input.numel() &&
+      (bounds.max_contributions == 0 ||
+       contributions_x_input < bounds.max_contributions * grad_input.numel());
+}
+#endif
+
+// Grid for the grid-stride gather kernels, which write every grad_input
+// element and have no zero-fill to fall back on.
+size_t gather_num_blocks(size_t work_items, int num_threads) {
+  size_t max_blocks = static_cast<size_t>(
+      at::cuda::getCurrentDeviceProperties()->maxGridSize[0]);
+#ifdef USE_ROCM
+  // HIP rejects or silently drops a launch of 2^32 or more work-items, which
+  // would leave grad_input unset.
+  constexpr size_t kHipMaxGlobalWorkSize = 4294967295ULL;  // UINT32_MAX
+  max_blocks = std::min(
+      max_blocks, kHipMaxGlobalWorkSize / static_cast<size_t>(num_threads));
+#endif
+  return std::min(
+      ceil_div(work_items, static_cast<size_t>(num_threads)), max_blocks);
+}
+
+// Writes every grad_input element, so the caller skips zero-fill.
+template <typename scalar_t>
+void upsample_bilinear2d_backward_gather_nhwc_launch(
+    const Tensor& grad_input,
+    const Tensor& grad_output_,
+    int nbatch,
+    int channels,
+    int input_height,
+    int input_width,
+    int output_height,
+    int output_width,
+    bool align_corners,
+    std::optional<double> scales_h,
+    std::optional<double> scales_w) {
+  using accscalar_t = at::acc_type<scalar_t, true>;
+  const int num_threads = std::min(
+      at::cuda::getCurrentDeviceProperties()->maxThreadsPerBlock, 1024);
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  const accscalar_t rheight = area_pixel_compute_scale<accscalar_t>(
+      input_height, output_height, align_corners, scales_h);
+  const accscalar_t rwidth = area_pixel_compute_scale<accscalar_t>(
+      input_width, output_width, align_corners, scales_w);
+
+  Tensor grad_output = grad_output_.contiguous(at::MemoryFormat::ChannelsLast);
+  constexpr int vector_size = 16 / sizeof(scalar_t);
+  const bool vectorized =
+      vector_size > 1 &&
+      channels % vector_size == 0 &&
+      memory::can_vectorize_up_to<scalar_t>(reinterpret_cast<const char*>(
+          grad_input.const_data_ptr<scalar_t>())) >= vector_size &&
+      memory::can_vectorize_up_to<scalar_t>(reinterpret_cast<const char*>(
+          grad_output.const_data_ptr<scalar_t>())) >= vector_size;
+  const size_t num_input_elements = static_cast<size_t>(nbatch) * channels *
+      input_height * input_width;
+  const size_t work_items = vectorized
+      ? num_input_elements / vector_size
+      : num_input_elements;
+  const size_t num_blocks = gather_num_blocks(work_items, num_threads);
+  if (vectorized) {
+    upsample_bilinear2d_backward_gather_nhwc_out_frame<
+        scalar_t, accscalar_t, vector_size><<<num_blocks, num_threads, 0, stream>>>(
+        work_items,
+        channels,
+        input_height,
+        input_width,
+        output_height,
+        output_width,
+        rheight,
+        rwidth,
+        align_corners,
+        grad_input.mutable_data_ptr<scalar_t>(),
+        grad_output.const_data_ptr<scalar_t>());
+  } else {
+    upsample_bilinear2d_backward_gather_nhwc_out_frame<
+        scalar_t, accscalar_t, 1><<<num_blocks, num_threads, 0, stream>>>(
+        work_items,
+        channels,
+        input_height,
+        input_width,
+        output_height,
+        output_width,
+        rheight,
+        rwidth,
+        align_corners,
+        grad_input.mutable_data_ptr<scalar_t>(),
+        grad_output.const_data_ptr<scalar_t>());
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 static void upsample_bilinear2d_backward_out_cuda_template(
     const Tensor& grad_input,
     const Tensor& grad_output_,
@@ -718,7 +1115,7 @@ static void upsample_bilinear2d_backward_out_cuda_template(
     return;
   }
 
-  const auto memory_format = grad_output_.suggest_memory_format();
+  const bool use_nhwc = nhwc_eligible(grad_output_, grad_input);
 
   // initialization to zero is required here. As we launch one thread per output
   // element, and atomicAdd to input gradient. Given a sparse sampling case, our
@@ -743,8 +1140,7 @@ static void upsample_bilinear2d_backward_out_cuda_template(
   AT_DISPATCH_FLOATING_TYPES_AND2(
       at::ScalarType::Half, at::ScalarType::BFloat16,
       grad_output_.scalar_type(), "upsample_bilinear2d_backward_out_frame", [&] {
-    if (memory_format == at::MemoryFormat::ChannelsLast && channels >= 4 && \
-          grad_input.is_contiguous(memory_format)) {
+    if (use_nhwc) {
       using accscalar_t = at::acc_type<scalar_t, true>;
 
       Tensor grad_output = grad_output_.contiguous(at::MemoryFormat::ChannelsLast);
@@ -825,7 +1221,6 @@ static void upsample_bilinear2d_backward_out_cuda_template(
   });
 }
 
-#ifndef USE_ROCM
 static void upsample_bilinear2d_backward_out_cuda_template_deterministic(
     const Tensor& grad_input,
     const Tensor& grad_output_,
@@ -862,62 +1257,26 @@ static void upsample_bilinear2d_backward_out_cuda_template_deterministic(
       grad_output_.scalar_type(), "upsample_bilinear2d_backward_gather", [&] {
     using accscalar_t = at::acc_type<scalar_t, true>;
 
+    if (grad_input.is_contiguous(at::MemoryFormat::ChannelsLast)) {
+      upsample_bilinear2d_backward_gather_nhwc_launch<scalar_t>(
+          grad_input,
+          grad_output_,
+          nbatch,
+          channels,
+          input_height,
+          input_width,
+          output_height,
+          output_width,
+          align_corners,
+          scales_h,
+          scales_w);
+      return;
+    }
+
     const accscalar_t rheight = area_pixel_compute_scale<accscalar_t>(
         input_height, output_height, align_corners, scales_h);
     const accscalar_t rwidth = area_pixel_compute_scale<accscalar_t>(
         input_width, output_width, align_corners, scales_w);
-
-    if (grad_input.is_contiguous(at::MemoryFormat::ChannelsLast)) {
-      Tensor grad_output = grad_output_.contiguous(at::MemoryFormat::ChannelsLast);
-      constexpr int vector_size = 16 / sizeof(scalar_t);
-      const bool vectorized =
-          vector_size > 1 &&
-          channels % vector_size == 0 &&
-          memory::can_vectorize_up_to<scalar_t>(reinterpret_cast<const char*>(
-              grad_input.const_data_ptr<scalar_t>())) >= vector_size &&
-          memory::can_vectorize_up_to<scalar_t>(reinterpret_cast<const char*>(
-              grad_output.const_data_ptr<scalar_t>())) >= vector_size;
-      const size_t num_input_elements = static_cast<size_t>(nbatch) * channels *
-          input_height * input_width;
-      const size_t work_items = vectorized
-          ? num_input_elements / vector_size
-          : num_input_elements;
-      const auto* properties = at::cuda::getCurrentDeviceProperties();
-      const size_t num_blocks = std::min(
-          ceil_div(work_items, static_cast<size_t>(num_threads)),
-          static_cast<size_t>(properties->maxGridSize[0]));
-      if (vectorized) {
-        upsample_bilinear2d_backward_gather_nhwc_out_frame<
-            scalar_t, accscalar_t, vector_size><<<num_blocks, num_threads, 0, stream>>>(
-            work_items,
-            channels,
-            input_height,
-            input_width,
-            output_height,
-            output_width,
-            rheight,
-            rwidth,
-            align_corners,
-            grad_input.mutable_data_ptr<scalar_t>(),
-            grad_output.const_data_ptr<scalar_t>());
-      } else {
-        upsample_bilinear2d_backward_gather_nhwc_out_frame<
-            scalar_t, accscalar_t, 1><<<num_blocks, num_threads, 0, stream>>>(
-            work_items,
-            channels,
-            input_height,
-            input_width,
-            output_height,
-            output_width,
-            rheight,
-            rwidth,
-            align_corners,
-            grad_input.mutable_data_ptr<scalar_t>(),
-            grad_output.const_data_ptr<scalar_t>());
-      }
-      C10_CUDA_KERNEL_LAUNCH_CHECK();
-      return;
-    }
 
     Tensor grad_input_c = grad_input.is_contiguous()
         ? grad_input
@@ -926,9 +1285,8 @@ static void upsample_bilinear2d_backward_out_cuda_template_deterministic(
 
     const size_t num_input_elements =
         static_cast<size_t>(nbatch) * channels * input_height * input_width;
-    const size_t num_blocks = std::min(
-        ceil_div(num_input_elements, static_cast<size_t>(num_threads)),
-        static_cast<size_t>(at::cuda::getCurrentDeviceProperties()->maxGridSize[0]));
+    const size_t num_blocks =
+        gather_num_blocks(num_input_elements, num_threads);
 
     upsample_bilinear2d_backward_gather_out_frame<scalar_t, accscalar_t>
         <<<num_blocks, num_threads, 0, stream>>>(
@@ -949,7 +1307,6 @@ static void upsample_bilinear2d_backward_out_cuda_template_deterministic(
     }
   });
 }
-#endif
 
 // Code for upsampling with antialias
 template <typename scalar_t, typename accscalar_t, typename InterpFilter>
@@ -1345,23 +1702,19 @@ TORCH_IMPL_FUNC(upsample_bilinear2d_backward_out_cuda) (
     std::optional<double> scales_h,
     std::optional<double> scales_w,
     const Tensor& grad_input) {
-#ifdef USE_ROCM
-  // See Note [Writing Nondeterministic Operations]
-  // Nondeterministic because of atomicAdd usage
-  globalContext().alertNotDeterministic("upsample_bilinear2d_backward_out_cuda");
-  upsample_bilinear2d_backward_out_cuda_template(
-      grad_input, grad_output, output_size, input_size, align_corners, scales_h, scales_w);
-#else
   // See Note [Enabling Deterministic Operations]
   // Use alternate implementation which avoids atomicAdd
-  if (globalContext().deterministicAlgorithms()) {
+  if (globalContext().deterministicAlgorithms()
+#ifdef USE_ROCM
+      || use_nhwc_gather(grad_output, grad_input)
+#endif
+  ) {
     upsample_bilinear2d_backward_out_cuda_template_deterministic(
         grad_input, grad_output, output_size, input_size, align_corners, scales_h, scales_w);
   } else {
     upsample_bilinear2d_backward_out_cuda_template(
         grad_input, grad_output, output_size, input_size, align_corners, scales_h, scales_w);
   }
-#endif
 }
 
 TORCH_IMPL_FUNC(_upsample_bilinear2d_aa_out_cuda) (
