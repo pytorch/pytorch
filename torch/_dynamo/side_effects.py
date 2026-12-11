@@ -49,6 +49,7 @@ from ._side_effect_replay_registry import (
 )
 from .bytecode_transformation import (
     bytecode_from_template,
+    create_build_tuple,
     create_call_function,
     create_call_method,
     create_instruction,
@@ -98,6 +99,19 @@ def _manual_dict_setitem(
 def _manual_list_update(list_from: list[Any], list_to: list[Any]) -> None:
     list.clear(list_to)
     list.extend(list_to, list_from)
+
+
+def _restore_ordered_dict(
+    target: collections.OrderedDict[Any, Any],
+    items: tuple[tuple[Any, Any], ...],
+    keys: tuple[Any, ...],
+) -> None:
+    collections.OrderedDict.clear(target)
+    for key, value in items:
+        collections.OrderedDict.__setitem__(target, key, value)
+    if any(stored is not linked for (stored, _), linked in zip(items, keys)):
+        for key in keys:
+            collections.OrderedDict.move_to_end(target, key)
 
 
 def _manual_set_update(set_from: Any, set_to: Any) -> None:
@@ -525,6 +539,10 @@ class SideEffects:
     def store_instance_dict_attr(
         self, item: VariableTracker, name: str, value: VariableTracker
     ) -> None:
+        if type(item) is variables.OrderedDictVariable and isinstance(
+            item.mutation_type, ValueMutationNew
+        ):
+            self.track_attribute_mutation_new(item)
         # `obj.__dict__` ordering is observable (e.g. list(obj.__dict__)). When a
         # key is re-added after being deleted, CPython appends it at the end
         # rather than reusing its old slot. store_attr_mutations is an
@@ -1215,6 +1233,12 @@ class SideEffects:
                         lambda: cg.load_import_from(utils.__name__, "object_new")
                     )
                 if var.mutation_type.cls_source is None:
+                    if type(var) is variables.OrderedDictVariable:
+                        var.unsupported_instance_state(
+                            "OrderedDict reconstruction",
+                            "the locally created instance has no class source",
+                            hint="Return the entries and attributes and construct the OrderedDict outside the compiled region.",
+                        )
                     unimplemented(
                         gb_type="Reconstruct user defined class without a source",
                         context=f"Class: {var.python_type().__name__}",
@@ -1629,6 +1653,30 @@ def _codegen_const_dict_or_set_mutation(ctx: SideEffectReplayContext) -> None:
     #   + only if a key was removed from the input dict
     # (5) update the original dictionary with the dict created in (2)
     if var.has_new_items():
+        if (
+            isinstance(var, variables.OrderedDictVariable)
+            and var.should_reconstruct_all
+        ):
+            if isinstance(
+                var.mutation_type, (ValueMutationExisting, AttributeMutationExisting)
+            ):
+                var.install_dict_order_guard(cg.tx)
+            cg.add_push_null(
+                lambda: cg.load_import_from(__name__, "_restore_ordered_dict")
+            )
+            cg(var.source)
+            # Keep raw storage and linked iteration order separate during replay.
+            for key, value in dict.items(var.items):
+                cg.foreach((key.vt, value))
+                cg.append_output(create_build_tuple(2))
+            cg.append_output(create_build_tuple(len(var.items)))
+            cg.foreach(key.vt for key in var.items)
+            cg.append_output(create_build_tuple(len(var.items)))
+            ctx.suffixes.append(
+                [*create_call_function(3, False), create_instruction("POP_TOP")]
+            )
+            ctx.log(var)
+            return
         cg(var.source)  # type: ignore[attr-defined]
         cg.load_method("update")
         cg(var, allow_cache=False)  # Don't codegen via source
@@ -1721,18 +1769,17 @@ def _codegen_user_defined_dict_mutation(ctx: SideEffectReplayContext) -> None:
     var = ctx.var
     if not isinstance(var, variables.UserDefinedDictVariable):
         raise AssertionError(type(var))
+    if isinstance(var, variables.OrderedDictVariable):
+        var.should_reconstruct_all = True
+        _codegen_const_dict_or_set_mutation(ctx)
+        return
     # Do dict related update manually here. The store_attr mutations will be
     # applied later.
     varname_map = {}
     for name in _manual_dict_setitem.__code__.co_varnames:
         varname_map[name] = cg.tx.output.new_var()
 
-    dict_class = (
-        collections.OrderedDict
-        if issubclass(type(var.value), collections.OrderedDict)
-        else dict
-    )
-    cg.load_import_from(dict_class.__module__, dict_class.__name__)
+    cg.load_import_from("builtins", "dict")
     cg.append_output(create_instruction("STORE_FAST", argval=varname_map["dict_class"]))
 
     cg(var.source)  # type: ignore[attr-defined]

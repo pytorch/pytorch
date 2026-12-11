@@ -44,8 +44,9 @@ from .source import (
     AttrSource,
     ChainedSource,
     ConstDictKeySource,
+    ConstDictValueSource,
     DictGetItemSource,
-    DictKeysSource,
+    DictViewSource,
     Source,
 )
 from .utils import is_identity_singleton, is_safe_constant
@@ -816,7 +817,9 @@ class PyCodegen:
         def extract_nested_sources(source: Source) -> list[Source]:
             nested_sources: list[Source] = []
             if isinstance(source, ConstDictKeySource):
-                nested_sources.append(DictKeysSource(source.base))
+                nested_sources.append(DictViewSource(source.base, "keys"))
+            elif isinstance(source, ConstDictValueSource):
+                nested_sources.append(DictViewSource(source.base, "values"))
             elif isinstance(source, ChainedSource):
                 nested_sources.append(source.base)
             if isinstance(source, DictGetItemSource) and isinstance(

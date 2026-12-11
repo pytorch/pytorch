@@ -5487,19 +5487,23 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         self.assertEqual(cnts.op_count, 4)
 
     def test_deepcopy_ordered_dict(self):
-        def minimal(x):
-            copy.deepcopy(collections.OrderedDict(a=1))
-            return x + 1
+        def minimal(x, escape=False):
+            od = collections.OrderedDict(a=1)
+            copy.deepcopy(od)
+            od.__dict__["tag"] = x + 1
+            return od if escape else od.tag
 
         x = torch.randn(4)
-        self.assertEqual(
-            torch.compile(minimal, fullgraph=True, backend="eager")(x), minimal(x)
-        )
+        compiled = torch.compile(minimal, fullgraph=True, backend="eager")
+        self.assertEqual(compiled(x), minimal(x))
+        with self.assertRaisesRegex(Unsupported, "Return the entries and attributes"):
+            compiled(x, True)
 
     @parametrize("copier", [copy.copy, copy.deepcopy])
     def test_ordered_dict_copy_input_order(self, copier):
         def fn(x, od):
-            return x + (next(iter(copier(od))) == "first key")
+            result = copier(od)
+            return x + (next(reversed(result)) == "first key"), next(iter(result))
 
         counter = CompileCounter()
         compiled = torch.compile(fn, backend=counter, fullgraph=True)
@@ -5511,6 +5515,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         original.clear()
         original.update([(equal_key, None), ("b", None)])
         self.assertEqual(compiled(x, original), fn(x, original))
+        self.assertIs(compiled(x, original)[1], equal_key)
         self.assertEqual(counter.frame_count, 1)
         reversed_input = collections.OrderedDict(reversed(list(original.items())))
         self.assertEqual(compiled(x, reversed_input), fn(x, reversed_input))
@@ -5527,6 +5532,10 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         od = collections.OrderedDict(a=1)
         self.assertEqual(vars(compiled(x, od)[1]), {})
         od.tag = [42]
+        probe = torch.compile(hasattr, backend="eager", fullgraph=True)
+        self.assertFalse(probe(od, "__deepcopy__"))
+        with patch.object(od, "__deepcopy__", create=True):
+            self.assertTrue(probe(od, "__deepcopy__"))
         copied = compiled(x, od)[1]
         self.assertEqual(vars(copied), vars(od))
         self.assertEqual(copied.tag is od.tag, copier is copy.copy)

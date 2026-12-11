@@ -1059,6 +1059,34 @@ class RelationalAliasGuardTests(torch._dynamo.test_case.TestCase):
         mapping["entry"] = 2
         self.assertFalse(root.check(values))
 
+    def test_ordered_dict_namespace_diff_and_tag_guards(self):
+        module = torch.nn.Module()
+        module.owner = owner = OrderedDict()
+        wrapper = torch._dynamo.guards.GuardManagerWrapper()
+        root = wrapper.root
+        mod = root.dict_getitem_manager("m", "m", module, default_mgr_enum)
+        attrs = mod.get_generic_dict_manager(
+            "m.__dict__", vars(module), default_mgr_enum
+        )
+        mapping = attrs.dict_getitem_manager("owner", "owner", owner, dict_mgr_enum)
+        ns = mapping.getattr_manager(
+            "__dict__", "namespace", vars(owner), default_mgr_enum
+        )
+        write = root.dict_getitem_manager("write", "write", {}, default_mgr_enum)
+        other = root.dict_getitem_manager("other", "other", {}, default_mgr_enum)
+        guards.install_object_alias_pattern_guard(
+            [ns, write, other], [0, 1, 1], [], None, distinct=[(0, 1)]
+        )
+        wrapper.diff_guard_sources.add("write")
+        wrapper.find_tag_safe_roots()
+        wrapper.prepare_diff_guard_manager()
+        for manager in (root, wrapper.diff_guard_root):
+            values = {"m": module, "write": {}, "other": {}}
+            self.assertTrue(manager.check(values))
+            self.assertTrue(manager.check({**values, "other": values["write"]}))
+            self.assertFalse(manager.check({**values, "write": vars(owner)}))
+            self.assertFalse(manager.check({**values, "other": vars(owner)}))
+
     def test_object_alias_pattern_reentrant_clone(self):
         root = RootGuardManager()
         first, second = [], []
@@ -2644,6 +2672,12 @@ user_stack=None)
             "d": {"a": 1, "b": 2},
         }
         self.assertFalse(root.check(f_locals_prime))
+        reason = ["d.copy() captured the input key set"]
+        dict_mgr.add_dict_length_check_guard(len(f_locals["d"]), reason, None)
+        for manager in (root, root.clone_manager(lambda node: True)):
+            self.assertEqual(
+                manager.check_verbose(f_locals_prime).verbose_code_parts, reason
+            )
 
         # Add key-value manager ("a" : 1)
         self.assertTrue(root.check(f_locals))

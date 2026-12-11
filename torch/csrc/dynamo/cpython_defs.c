@@ -2,6 +2,71 @@
 #include <torch/csrc/dynamo/cpython_includes.h>
 #include <torch/csrc/dynamo/debug_macros.h>
 
+#if IS_PYTHON_3_11_PLUS && !IS_PYTHON_3_16_PLUS
+#define Py_BUILD_CORE
+#include <internal/pycore_dict.h>
+#undef Py_BUILD_CORE
+#endif
+
+// Step through combined dict storage while the caller holds its critical section.
+int THP_PyDict_NextKeyMatches(
+    PyObject* obj,
+    Py_ssize_t* pos,
+    PyObject* key,
+    Py_hash_t hash) {
+#if IS_PYTHON_3_11_PLUS && !IS_PYTHON_3_16_PLUS
+  PyDictObject* dict = (PyDictObject*)obj;
+  PyObject* stored_key;
+  if (dict->ma_values == NULL && PyDict_Next(obj, pos, &stored_key, NULL) &&
+      stored_key == key) {
+    // Unicode entries contain exact strings with immutable hashes.
+    return DK_IS_UNICODE(dict->ma_keys) ||
+        DK_ENTRIES(dict->ma_keys)[*pos - 1].me_hash == hash;
+  }
+#endif
+  return 0;
+}
+
+PyObject* THP_PyDict_HasUnicodeKeyTable(PyObject* self, PyObject* obj) {
+  int unicode_keys = 0;
+#if IS_PYTHON_3_11_PLUS && !IS_PYTHON_3_16_PLUS
+  if (PyDict_Check(obj)) {
+    Py_BEGIN_CRITICAL_SECTION(obj);
+    unicode_keys = DK_IS_UNICODE(((PyDictObject*)obj)->ma_keys);
+    Py_END_CRITICAL_SECTION();
+  }
+#endif
+  return PyBool_FromLong(unicode_keys);
+}
+
+// Capture lookup slots and the capacity left before the next resize.
+PyObject* THP_PyDict_LookupLayout(PyObject* self, PyObject* obj) {
+#if IS_PYTHON_3_11_PLUS && !IS_PYTHON_3_16_PLUS
+  if (PyDict_Check(obj)) {
+    PyDictObject* dict = (PyDictObject*)obj;
+    PyObject* indices = NULL;
+    Py_ssize_t usable = 0;
+    Py_ssize_t entries = 0;
+    Py_BEGIN_CRITICAL_SECTION(obj);
+    if (dict->ma_values == NULL) {
+      PyDictKeysObject* keys = dict->ma_keys;
+      usable = keys->dk_usable;
+      entries = keys->dk_nentries;
+      indices = PyBytes_FromStringAndSize(
+          keys->dk_indices, (Py_ssize_t)1 << keys->dk_log2_index_bytes);
+    }
+    Py_END_CRITICAL_SECTION();
+    if (indices != NULL) {
+      return Py_BuildValue("nnN", usable, entries, indices);
+    }
+    if (PyErr_Occurred()) {
+      return NULL;
+    }
+  }
+#endif
+  Py_RETURN_NONE;
+}
+
 // Include CPython header files here (.c file) as MSVC C++ compiler cannot
 // compile pycore_stackref.h. See PyTorch issue #160647
 #if IS_PYTHON_3_14_PLUS && defined(_WIN32)

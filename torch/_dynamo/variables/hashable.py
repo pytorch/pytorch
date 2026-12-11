@@ -8,9 +8,12 @@ during symbolic execution. Used by both ConstDictVariable and SetVariable.
 
 import functools
 import inspect
+import sys
 import types
-from collections.abc import Iterable
-from typing import cast, TYPE_CHECKING
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import cast, Literal, TYPE_CHECKING
 
 import torch
 from torch._guards import TracingContext
@@ -52,6 +55,20 @@ _SAFE_KEY_EQUALITIES = (
     torch.device.__eq__,
     torch.Size.__eq__,  # THPSize uses PyTuple_Type.tp_richcompare.
 )
+
+
+_ordered_key_iteration: ContextVar[Literal["identity", "trace"] | None] = ContextVar(
+    "ordered_key_iteration", default=None
+)
+
+
+@contextmanager
+def ordered_key_iteration(mode: Literal["identity", "trace"] | None) -> Iterator[None]:
+    token = _ordered_key_iteration.set(mode)
+    try:
+        yield
+    finally:
+        _ordered_key_iteration.reset(token)
 
 
 def raise_unhashable(
@@ -485,6 +502,15 @@ class HashableTracker:
     _MISSING = object()
 
     @classmethod
+    def from_stored_hash(
+        cls, vt: VariableTracker, stored_hash: int
+    ) -> "HashableTracker":
+        key = cls.__new__(cls)
+        key.vt = vt
+        key._hash, key._hash_is_identity = stored_hash, False
+        return key
+
+    @classmethod
     def lazy_int_key(cls, vt: VariableTracker) -> "HashableTracker":
         if (
             not isinstance(vt, variables.LazyVariableTracker)
@@ -813,7 +839,37 @@ class HashableTracker:
         return torch.Size(items)
 
     def __hash__(self) -> int:
-        return self._hash
+        if _ordered_key_iteration.get() != "trace":
+            return self._hash
+        key = self.vt.unwrap()
+        if (
+            variables.ConstantVariable.is_constant_vt(key)
+            or type(key) is variables.FrozensetVariable
+        ):
+            return self._hash
+        if isinstance(key, variables.LazyVariableTracker):
+            kind = key.peek_type()
+            if kind is int or kind is frozenset:
+                # Keep hook IDs lazy. An exact frozenset already hashed its members.
+                return self._hash
+        # odictiter hashes the key again to find its node. Calls made by
+        # user callbacks have their own dictionary lookup semantics.
+        with ordered_key_iteration(None):
+            if isinstance(key, variables.FrozenDataClassVariable):
+                from ..symbolic_convert import InstructionTranslator
+
+                # Trace the actual hash, including a user-supplied or exec-generated implementation.
+                return variables.UserDefinedObjectVariable.tp_hash_impl(
+                    key, InstructionTranslator.current_tx()
+                )[0]
+            # CPython 3.14+ caches the tuple's first successful hash.
+            if sys.version_info >= (3, 14) and isinstance(key, variables.TupleVariable):
+                if (
+                    inspect.getattr_static(key.python_type(), "__hash__")
+                    is tuple.__hash__
+                ):
+                    return self._hash
+            return HashableTracker(key)._hash
 
     def __eq__(self, other: object) -> bool:
         """
@@ -828,6 +884,12 @@ class HashableTracker:
         Returns:
             True if the underlying variable trackers are Python-equal, False otherwise
         """
+        mode = _ordered_key_iteration.get()
+        if mode == "identity":
+            return self is other
+        if mode == "trace":
+            with ordered_key_iteration(None):
+                return self.__eq__(other)
         if not isinstance(other, HashableTracker):
             return False
         if self.vt is other.vt:

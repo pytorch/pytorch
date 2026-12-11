@@ -18,14 +18,17 @@ in sets.py.
 """
 
 import collections
+import enum
 import functools
 import gc
+import inspect
 import sys
 import types
 import weakref
 from collections.abc import Callable, Iterator
-from typing import Any, cast, TYPE_CHECKING, TypeGuard, Union
+from typing import Any, cast, NoReturn, TYPE_CHECKING, TypeGuard, Union
 
+import torch
 from torch._guards import TracingContext
 from torch.utils._pytree import MappingKey
 
@@ -46,13 +49,22 @@ from ..exc import (
     Unsupported,
     UserError,
 )
-from ..guards import GuardBuilder, install_guard, strip_local_scope
+from ..guards import (
+    _ordered_dict_unique_enum_key,
+    GuardBuilder,
+    install_guard,
+    strip_local_scope,
+)
 from ..source import (
     AttrSource,
+    ConstantSource,
     ConstDictKeySource,
     DictGetItemSource,
+    GlobalSource,
     is_constant_source,
     is_from_local_source,
+    OptimizerSource,
+    SkipGuardSource,
     Source,
     TypeDictSource,
 )
@@ -64,11 +76,17 @@ from ..utils import (
     dict_keys,
     dict_values,
     istype,
+    lazily_unpack,
+    odict_items,
+    odict_keys,
+    odict_values,
     specialize_symnode,
     tracked_repr,
     unpack_iterable,
 )
 from .base import (
+    _check_method_arity,
+    _flags_from_ml_flags,
     AttributeMutationExisting,
     AttributeMutationNew,
     AttrMutationKind,
@@ -76,6 +94,8 @@ from .base import (
     Method,
     NO_SUCH_SUBOBJ,
     readonly_setter,
+    unmodeled_setter,
+    ValueMutationExisting,
     ValueMutationNew,
     VariableTracker,
 )
@@ -85,11 +105,13 @@ from .hashable import (
     HashableTracker,
     invalidate_key_summary,
     is_hashable,
+    ordered_key_iteration,
     store_item,
 )
 from .object_protocol import (
     _is_method_type,
     binary_op,
+    generic_getattr,
     generic_getitem,
     generic_hasattr_str,
     generic_is_true,
@@ -179,6 +201,34 @@ def _resolve_last_flag(tx: "InstructionTranslatorBase", flag: VariableTracker) -
     )
 
 
+def _key_has_user_hash_or_eq(
+    tx: "InstructionTranslatorBase", key: VariableTracker
+) -> bool:
+    key = key.realize()
+    eq_fn = mro_lookup(key.python_type(), "__eq__")
+    if eq_fn is not None and not isinstance(
+        eq_fn, (types.WrapperDescriptorType, types.MethodDescriptorType)
+    ):
+        return True
+    hash_fn = mro_lookup(key.python_type(), "__hash__")
+    # Inherited hashes consume builtin storage, not overridden iteration.
+    if hash_fn is tuple.__hash__:
+        items = variables.TupleVariable.unpack_var_sequence(
+            cast(variables.TupleVariable, key), tx
+        )
+        return any(_key_has_user_hash_or_eq(tx, item) for item in items)
+    if hash_fn is frozenset.__hash__:
+        items = variables.FrozensetVariable.unpack_var_sequence(
+            cast(variables.FrozensetVariable, key), tx
+        )
+        return any(_key_has_user_hash_or_eq(tx, item) for item in items)
+    return not (
+        hash_fn is None
+        or isinstance(hash_fn, types.WrapperDescriptorType)
+        or hash_fn is torch.Tensor.__hash__
+    )
+
+
 def _is_atomic_dict_value(value: VariableTracker) -> bool:
     # Type identity avoids user metaclass hash and equality callbacks.
     value = value.unwrap()
@@ -223,6 +273,16 @@ def _is_set_or_dictview(obj: VariableTracker) -> bool:
     return issubclass(t, (set, frozenset, dict_keys, dict_items))
 
 
+def _check_ordered_dict_allocation(obj: VariableTracker, name: str) -> None:
+    if obj.python_type() is not collections.OrderedDict:
+        unimplemented(
+            gb_type="OrderedDict subclass allocation",
+            context=f"{obj.python_type_name()}.{name}",
+            explanation="Dynamo cannot trace allocating operations on OrderedDict subclasses.",
+            hints=[*graph_break_hints.SUPPORTABLE],
+        )
+
+
 class ConstDictVariable(VariableTracker):  # noqa: RVT001
     # PyDict_Type: https://github.com/python/cpython/blob/v3.13.0/Objects/dictobject.c#L4825
     _cpython_type = dict
@@ -253,6 +313,8 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         self,
         items: dict[VariableTracker, VariableTracker]
         | dict[HashableTracker, VariableTracker],
+        *,
+        key_deletions: int = 0,
         **kwargs: Any,
     ) -> None:
         # .clone() pass these arguments in kwargs but they're recreated a few
@@ -293,7 +355,16 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         storage_cls = dict if items_cls is collections.defaultdict else items_cls
         self.items: dict[HashableTracker, VariableTracker]
         try:
-            if storage_cls is collections.OrderedDict and isinstance(
+            if (
+                self.source
+                and storage_cls is collections.OrderedDict
+                and type(items) is dict
+            ):
+                # Input keys already occupy distinct slots. Copying them must not run equality.
+                pairs = [(make_hashable(key), value) for key, value in items.items()]
+                with ordered_key_iteration("identity"):
+                    self.items = collections.OrderedDict(pairs)
+            elif storage_cls is collections.OrderedDict and isinstance(
                 items, collections.OrderedDict
             ):
                 # Preserve storage and linked order without hashing twice.
@@ -320,11 +391,16 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         self.should_reconstruct_all = (
             not is_from_local_source(self.source) if self.source else True
         )
-        self.original_items = {key.vt: value for key, value in self.items.items()}
+        self.original_items = {key.vt: value for key, value in dict.items(self.items)}
+        self.key_deletions = key_deletions
         # Re-entrancy guard for is_python_constant against self-referential
         # dicts. Both forms re-enter this same instance's is_python_constant, so
         # a per-instance flag suffices.
         self._checking_python_constant = False
+
+    @property
+    def storage_items(self) -> dict[HashableTracker, VariableTracker]:
+        return self.items
 
     def materialize_keys(self) -> dict[HashableTracker, VariableTracker]:
         """Specialize deferred keys and return storage for a detached container."""
@@ -604,13 +680,33 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
     def reconstruct_kvs_into_new_dict(self, codegen: "PyCodegen") -> None:
         # Build a dictionary that contains the keys and values.
         num_args = 0
-        for key, value in self.items.items():
-            # We can safely call realize() here as it won't introduce any new guards
+        guard_order = self.should_reconstruct_all
+        storage = self.items
+        entries = dict.items(storage) if isinstance(storage, dict) else storage.items()
+        for key, value in entries:
             item = self.original_items.get(key.vt)
             if self.is_new_item(item, value) or self.should_reconstruct_all:
-                codegen(key.vt)
+                key_var = key.vt
+                src = key_var.source
+                index = isinstance(src, ConstDictKeySource) and src.base == self.source
+                if (
+                    index
+                    and not self.should_reconstruct_all
+                    and (literal := _get_literal_key(key_var)) is not NO_SUCH_SUBOBJ
+                    and not _contains_nan(literal)
+                ):
+                    # Updating an existing literal key retains its identity and order.
+                    key_var = key_var.clone(source=None)
+                elif index:
+                    guard_order = True
+                codegen(key_var)
                 codegen(value)
                 num_args += 1
+        if guard_order and isinstance(
+            self.mutation_type, (ValueMutationExisting, AttributeMutationExisting)
+        ):
+            # Positional sources index the raw dict storage, regardless of linked order.
+            ConstDictVariable.install_dict_order_guard(self, codegen.tx)
         codegen.append_output(create_instruction("BUILD_MAP", arg=num_args))
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
@@ -759,7 +855,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         #   DICT_NOT_CONTAINS guard because our guard are represented via trees.
         #   Be conservative and add DICT_KEYS_MATCH guard.
 
-        if not self.source:
+        if not self.source or is_constant_source(self.source):
             return
 
         if tx.output.side_effects.is_modified(self):
@@ -874,7 +970,8 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         from .iter import DictIterator
 
         name = strip_local_scope(self.source.name) if self.source else "dict"
-        self.install_dict_order_guard(
+        ConstDictVariable.install_dict_order_guard(
+            self,
             tx,
             recompile_hint=(
                 f"`{name}` was iterated during tracing, so Dynamo can emit a fixed "
@@ -884,7 +981,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                 '`fn(d["a"])` instead of iterating the dictionary.'
             ),
         )
-        return DictIterator.create(self.items)
+        return DictIterator.create(self.storage_items)
 
     def tp_init_impl(
         self,
@@ -910,27 +1007,46 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
     # But for all the other methods, we insert the DICT_KEYS_MATCH guard to be
     # conservative.
 
+    def call_method_descriptor(
+        self,
+        tx: "InstructionTranslatorBase",
+        descriptor: types.MethodDescriptorType,
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        # A dict-family descriptor selects its declaring type, even on an OrderedDict.
+        name, owner = descriptor.__name__, descriptor.__objclass__
+        cls = ConstDictVariable if owner is dict else OrderedDictVariable
+        from .descriptors import _check_descriptor_obj_type
+
+        _check_descriptor_obj_type(tx, descriptor, self)
+        flags = _flags_from_ml_flags(owner, name)
+        _check_method_arity(self, tx, name, flags, args, kwargs)
+        handler = cls.tp_methods[name].handler
+        return cast(VariableTracker, handler(self, tx, args, kwargs))
+
     def dict_items(
         self,
         tx: "InstructionTranslatorBase",
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        name = strip_local_scope(self.source.name) if self.source else "dict"
-        ConstDictVariable.install_dict_order_guard(
-            self,
-            tx,
-            recompile_hint=(
-                f"`{name}.items()` created a view during tracing, and a consumer "
-                "can be unrolled in insertion order. Reordering the same entries "
-                "can change order-dependent results even though every named value "
-                "still matches. This check is installed when the view is created, "
-                "even for an unused or order-independent consumer; if possible, "
-                "write the operations for those keys explicitly, such as "
-                '`fn(d["a"])` instead of iterating the dictionary. dynamic=True '
-                "does not make dictionary order dynamic."
-            ),
-        )
+        if type(self) is not ConstDictVariable:
+            name = strip_local_scope(self.source.name) if self.source else "dict"
+            ConstDictVariable.install_dict_order_guard(
+                self,
+                tx,
+                recompile_hint=(
+                    f"`{name}.items()` created a view during tracing, and a consumer "
+                    "can be unrolled in insertion order. Reordering the same entries "
+                    "can change order-dependent results even though every named value "
+                    "still matches. This check is installed when the view is created, "
+                    "even for an unused or order-independent consumer; if possible, "
+                    "write the operations for those keys explicitly, such as "
+                    '`fn(d["a"])` instead of iterating the dictionary. dynamic=True '
+                    "does not make dictionary order dynamic."
+                ),
+            )
         return DictItemsVariable.create(self)
 
     def dict_keys(
@@ -939,21 +1055,22 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        name = strip_local_scope(self.source.name) if self.source else "dict"
-        ConstDictVariable.install_dict_order_guard(
-            self,
-            tx,
-            recompile_hint=(
-                f"`{name}.keys()` created a view during tracing, and a consumer "
-                "can become a fixed sequence of per-key operations. Reordering "
-                "the same keys can change that sequence while named-value checks "
-                "still pass. The check is installed when the view is created, even "
-                "for an unused or order-independent consumer; if possible, write "
-                'the operations for those keys explicitly, such as `fn(d["a"])` '
-                "instead of iterating the dictionary. dynamic=True does not make "
-                "dictionary order dynamic."
-            ),
-        )
+        if type(self) is not ConstDictVariable:
+            name = strip_local_scope(self.source.name) if self.source else "dict"
+            ConstDictVariable.install_dict_order_guard(
+                self,
+                tx,
+                recompile_hint=(
+                    f"`{name}.keys()` created a view during tracing, and a consumer "
+                    "can become a fixed sequence of per-key operations. Reordering "
+                    "the same keys can change that sequence while named-value checks "
+                    "still pass. The check is installed when the view is created, even "
+                    "for an unused or order-independent consumer; if possible, write "
+                    'the operations for those keys explicitly, such as `fn(d["a"])` '
+                    "instead of iterating the dictionary. dynamic=True does not make "
+                    "dictionary order dynamic."
+                ),
+            )
         return DictKeysVariable.create(self)
 
     def dict_values(
@@ -962,21 +1079,22 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        name = strip_local_scope(self.source.name) if self.source else "dict"
-        ConstDictVariable.install_dict_order_guard(
-            self,
-            tx,
-            recompile_hint=(
-                f"`{name}.values()` created a view during tracing, and a consumer "
-                "can be unrolled in insertion order. Reordering the same entries "
-                "can change order-dependent results even though each value still "
-                "matches under its original key. The check is installed when the "
-                "view is created, even for an unused or order-independent "
-                "consumer; if possible, write the operations for those keys "
-                'explicitly, such as `fn(d["a"])` instead of iterating the '
-                "dictionary. dynamic=True does not make dictionary order dynamic."
-            ),
-        )
+        if type(self) is not ConstDictVariable:
+            name = strip_local_scope(self.source.name) if self.source else "dict"
+            ConstDictVariable.install_dict_order_guard(
+                self,
+                tx,
+                recompile_hint=(
+                    f"`{name}.values()` created a view during tracing, and a consumer "
+                    "can be unrolled in insertion order. Reordering the same entries "
+                    "can change order-dependent results even though each value still "
+                    "matches under its original key. The check is installed when the "
+                    "view is created, even for an unused or order-independent "
+                    "consumer; if possible, write the operations for those keys "
+                    'explicitly, such as `fn(d["a"])` instead of iterating the '
+                    "dictionary. dynamic=True does not make dictionary order dynamic."
+                ),
+            )
         return DictValuesVariable.create(self)
 
     def _new_dict(
@@ -992,12 +1110,13 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        self.install_dict_keys_match_guard(
+        self.install_dict_order_guard(
+            tx,
             recompile_hint=(
                 f"`{self.source.name if self.source else 'dict'}.copy()` requires "
                 "the key-set check to exactly match as the dict is captured at "
                 "trace time."
-            )
+            ),
         )
         return self._new_dict(self.materialize_keys().copy())
 
@@ -1110,6 +1229,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                 raise_observed_exception(KeyError, tx, args=[args[0]])
             return args[1]
         self.should_reconstruct_all = True
+        self.key_deletions += 1
         tx.output.side_effects.mutation(self)
         if is_proxy:
             del self.items[key]
@@ -1137,6 +1257,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         k, v = self.items.popitem()
         invalidate_key_summary(self.items)
         self.should_reconstruct_all = True
+        self.key_deletions += 1
         tx.output.side_effects.mutation(self)
         return variables.TupleVariable([k.vt, v])
 
@@ -1147,6 +1268,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
         self.should_reconstruct_all = True
+        self.key_deletions += bool(self.items)
         tx.output.side_effects.mutation(self)
         self.items.clear()
         invalidate_key_summary(self.items)
@@ -1193,7 +1315,15 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
             tx.output.side_effects.mutation(self)
         if args:
             other = args[0]
-            if isinstance(other, ConstDictVariable):
+            if (
+                isinstance(other, OrderedDictVariable)
+                and other.storage_only_items is not None
+            ):
+                keys = generic_getattr(tx, other, "keys").call_function(tx, [], {})
+                for key in unpack_iterable(tx, keys):
+                    value = generic_getitem(tx, other, key)
+                    self._store_item(HashableTracker(key), value)
+            elif isinstance(other, ConstDictVariable):
                 # NB - Guard on all the keys of the other dict to ensure
                 # correctness.
                 other_name = (
@@ -1296,13 +1426,19 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         tx: "InstructionTranslatorBase",
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
+        *,
+        is_ordered: bool = False,
     ) -> VariableTracker:
         # dict.__reversed__: reverse insertion-order key iterator.
         # Not a C-level slot, so it lives in tp_methods rather than call_method.
         # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/dictobject.c (dict___reversed___impl)
         name = strip_local_scope(self.source.name) if self.source else "dict"
-        self.install_dict_order_guard(
+        keys = DictKeysVariable.create(self)
+        keys.is_ordered = is_ordered
+        return keys.dict_view_reversed(
             tx,
+            args,
+            kwargs,
             recompile_hint=(
                 f"`reversed({name})` materialized the reverse key sequence during "
                 "tracing, and its consumer can become a fixed reverse sequence of "
@@ -1311,12 +1447,6 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                 'operations for those keys explicitly, such as `fn(d["a"])` '
                 "instead of reversing the dictionary."
             ),
-        )
-        reversed_keys: list[VariableTracker] = [
-            k.vt for k in reversed(list(self.items.keys()))
-        ]
-        return variables.ListIteratorVariable(
-            reversed_keys, mutation_type=ValueMutationNew()
         )
 
     # ref: https://github.com/python/cpython/blob/c3aefdb9eff0734058376b96fc86d89b1a345d75/Objects/dictobject.c#L5252-L5273
@@ -1443,9 +1573,13 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
             except KeyError:
                 raise_observed_exception(KeyError, tx, args=[key])
             self.should_reconstruct_all = True
+            self.key_deletions += 1
         else:
             self._store_item(hkey, value)
         return ConstantVariable.create(None)
+
+    def item_count(self) -> int:
+        return len(self.items)
 
     def mp_length_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         """Mapping length for dict objects."""
@@ -1459,7 +1593,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                 "failure."
             )
         )
-        return VariableTracker.build(tx, len(self.items))
+        return VariableTracker.build(tx, self.item_count())
 
     def clone(self, **kwargs: Any) -> VariableTracker:
         self.install_dict_keys_match_guard(
@@ -1503,6 +1637,8 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         return eq_result
 
     def tp_getattro_impl(self, tx: "InstructionTranslatorBase", name: str):
+        if type(self) is OrderedDictVariable:  # its instance dict can shadow methods
+            return super().tp_getattro_impl(tx, name)
         # DictGuardManager does not support getattr_manager for plain dicts,
         # so AttrSource chains through a dict source break guard creation.
         # Return CallMethodVariable directly for methods, bypassing the
@@ -1515,16 +1651,190 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
 
 class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
     _cpython_type = collections.OrderedDict
-    # self.items is actually a collections.OrderedDict at runtime for this
-    # class (see ConstDictVariable.__init__'s storage_cls), which is what
-    # gives move_to_end/popitem(last=) below their real backing storage.
-    items: "collections.OrderedDict[HashableTracker, VariableTracker]"  # pyrefly: ignore[bad-override]
+    storage_only_items: (
+        collections.OrderedDict[HashableTracker, VariableTracker] | None
+    ) = None
+    lookup_snapshot: tuple[tuple[int, ...], tuple[int, int, bytes]] | None = None
+
+    @functools.cached_property
+    def items(  # pyrefly: ignore[bad-override]
+        self,
+    ) -> collections.OrderedDict[HashableTracker, VariableTracker]:
+        # A lookup can observe hash collisions even when iteration sees the same entries.
+        if (
+            self.lookup_snapshot is not None
+            and self.source
+            and self.storage_only_items is not None
+        ):
+            source = self.source.clone(self._namespace_guard_source)
+            install_guard(
+                source.make_guard(
+                    functools.partial(
+                        GuardBuilder.ORDERED_DICT_STORED_HASHES,
+                        expected=self.lookup_snapshot,
+                    )
+                )
+            )
+            return self.storage_only_items
+        unimplemented(
+            gb_type="Unsupported OrderedDict lookup layout",
+            context="OrderedDict input snapshot",
+            explanation="Dynamo cannot replay the input OrderedDict's key comparisons using its reconstructed lookup table.",
+            hints=["Construct the OrderedDict inside the compiled function."],
+            skip_frame=True,
+            apply_to_code=False,
+        )
+
+    @property
+    def storage_items(self) -> dict[HashableTracker, VariableTracker]:
+        # Base dict iterators walk live entries without probing the hash table.
+        if self.storage_only_items is not None:
+            return self.storage_only_items
+        return self.items
+
+    def getitem_const_raise_exception_if_absent(
+        self, tx: "InstructionTranslatorBase", arg: VariableTracker
+    ) -> VariableTracker:
+        if (
+            self.storage_only_items is not None
+            and self.source
+            and "items" not in self.__dict__
+            and not tx.output.side_effects.store_attr_mutations
+            and isinstance(arg, variables.UserDefinedObjectVariable)
+            and isinstance(arg.value, enum.Enum)
+            and inspect.getattr_static(type(arg.value), "__hash__")
+            is enum.Enum.__hash__
+            and inspect.getattr_static(type(arg.value), "__getattribute__")
+            is object.__getattribute__
+        ):
+            mapping = tx.output.resolve_source_value(self.source)
+            for i, (resident, entry) in enumerate(
+                zip(
+                    dict.keys(mapping), dict.items(self.storage_only_items), strict=True
+                )
+            ):
+                if resident is arg.value and _ordered_dict_unique_enum_key(
+                    mapping, (i, arg.value)
+                ):
+                    # The unique stored hash leads directly to the identity shortcut, irrespective
+                    # of dummy slots. Trace the query hash to guard its method and name.
+                    key, value = entry
+                    query = HashableTracker(arg)
+                    if query._hash == key._hash:
+                        source = self.source.clone(self._namespace_guard_source)
+                        install_guard(
+                            source.make_guard(
+                                functools.partial(
+                                    GuardBuilder.ORDERED_DICT_UNIQUE_ENUM_KEY,
+                                    expected=(i, arg.value),
+                                )
+                            )
+                        )
+                        return value
+        return super().getitem_const_raise_exception_if_absent(tx, arg)
+
+    def item_count(self) -> int:
+        return len(self.storage_items)
+
+    def clone(self, **kwargs: Any) -> VariableTracker:
+        # Cloning passes the materialized entries to the new tracker's constructor.
+        kwargs.setdefault("items", self.items)
+        return super().clone(**kwargs)
+
+    @staticmethod
+    def _namespace_guard_source(source: Source) -> Source:
+        # Captured globals and optimizer internals still have mutable namespaces.
+        if isinstance(source, ConstantSource):
+            return GlobalSource(source.source_name)
+        if isinstance(source, (OptimizerSource, SkipGuardSource)):
+            return source.base
+        return source
+
+    def _instance_dict(
+        self, tx: "InstructionTranslatorBase", *, lookup: bool = False
+    ) -> "ConstDictVariable | None":
+        if not self.source:
+            return self.get_dict_vt(tx)
+        if type(self) is not OrderedDictVariable:
+            return None
+        source: Source = AttrSource(self.source, "__dict__")
+        if is_constant_source(source):
+            source = source.clone(self._namespace_guard_source)
+        value = tx.output.resolve_source_value(source)
+        tx.output.ordered_dict_namespaces[source] = value, self
+        tracked = tx.output.side_effects.id_to_variable
+        if lookup and id(value) not in tracked and not dict.__len__(value):
+            # Builtin attribute lookup reads raw dict storage even for a dict subclass.
+            install_guard(source.make_guard(GuardBuilder.SEQUENCE_LENGTH))
+            return None
+        return VariableTracker.build(tx, value, source, realize=True)
+
+    @classmethod
+    def guard_namespace_mutations(cls, tx: "InstructionTranslatorBase") -> None:
+        # A separate input can mutate the namespace before or after its lookup.
+        effects = tx.output.side_effects
+        existing = (ValueMutationExisting, AttributeMutationExisting)
+        aliases = tx.output.dict_alias_sources
+        inputs = {
+            obj_id: dict.fromkeys((var.source, *aliases.get(var, ())))
+            for obj_id, var in effects.id_to_variable.items()
+            if isinstance(var, ConstDictVariable)
+            and var.source is not None
+            and isinstance(var.mutation_type, existing)
+        }
+        modified = {
+            obj_id: sources
+            for obj_id, sources in inputs.items()
+            if effects.is_modified(effects.id_to_variable[obj_id])
+        }
+        for source, (value, _) in tx.output.ordered_dict_namespaces.items():
+            inputs.setdefault(id(value), {})[source] = None
+        guard_source = functools.cache(lambda s: s.clone(cls._namespace_guard_source))
+        for source, (value, owner) in tx.output.ordered_dict_namespaces.items():
+            written = id(value) in modified or owner in effects.store_attr_mutations
+            for obj_id, sources in (inputs if written else modified).items():
+                for other in sources:
+                    if source == other:
+                        continue
+                    if obj_id == id(value):
+                        # Subclass attribute writes use a separate instance-state tracker.
+                        if type(owner) is not cls:
+                            cls.unsupported_instance_state(
+                                "namespace aliasing",
+                                "a second input aliases the subclass's __dict__",
+                                hint="Move the write to the shared instance dictionary outside the compiled region.",
+                            )
+                        check = GuardBuilder.DUPLICATE_INPUT
+                    else:
+                        check = GuardBuilder.NOT_DUPLICATE_INPUT
+                    guard = functools.partial(check, source_b=guard_source(other))
+                    install_guard(guard_source(source).make_guard(guard))
+
+    tp_getset = {"__dict__": GetSet(_instance_dict, unmodeled_setter)}
+
+    def lookup_instance_dict(
+        self, tx: "InstructionTranslatorBase", name: str
+    ) -> VariableTracker | None:
+        namespace = self._instance_dict(tx, lookup=True)
+        if namespace is None:
+            return None
+        if not namespace.items:
+            namespace.install_dict_keys_match_guard()
+            return None
+        missing = variables.DeletedVariable()
+        value = namespace.dict_get(tx, [ConstantVariable.create(name), missing], {})
+        return None if value is missing else value
 
     def install_dict_order_guard(
         self, tx: "InstructionTranslatorBase", *, recompile_hint: str | None = None
     ) -> None:
         super().install_dict_order_guard(tx, recompile_hint=recompile_hint)
-        if self.source and not is_constant_source(self.source):
+        # Raw dict writes can leave orphaned links even when storage is empty.
+        if (
+            self.source
+            and not is_constant_source(self.source)
+            and issubclass(self.python_type(), collections.OrderedDict)
+        ):
             if recompile_hint is None:
                 name = strip_local_scope(self.source.name)
                 recompile_hint = (
@@ -1537,9 +1847,19 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
                 recompile_hint=recompile_hint,
             )
 
+    def unpack_var_sequence(
+        self, tx: "InstructionTranslatorBase"
+    ) -> list[VariableTracker]:
+        return list(lazily_unpack(tx, self.tp_iter_impl(tx)))
+
+    def tp_iter_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+        from .iter import DictIterator
+
+        self.install_dict_order_guard(tx)
+        return DictIterator.create(self.items, ordered=True)
+
     # OrderedDict-exclusive C methods, declared like CPython's odict tp_methods.
     # move_to_end is odict-only; popitem honors last= (vs dict's LIFO popitem).
-    # OrderedDict exposes no tp_getset / tp_members.
     # https://github.com/python/cpython/blob/v3.13.0/Objects/odictobject.c
 
     def python_type(self) -> type:
@@ -1551,9 +1871,9 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker | None:
-        from .iter import OrderedDictItemsIterator
+        from .iter import OrderedDictIterator
 
-        if type(self) is not OrderedDictVariable or not self.is_python_constant():
+        if type(self) is not OrderedDictVariable:
             return None
 
         if self.source and not is_constant_source(self.source):
@@ -1561,44 +1881,78 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
             effects = tx.output.side_effects
             # A pending write to another input dict could alias self.__dict__
             # on a cache hit, even if the inputs did not alias during tracing.
-            if tx.output.resolve_source_value(instance_dict) or any(
+            has_state = tx.output.resolve_source_value(instance_dict) or any(
                 var is not self
                 and isinstance(var, ConstDictVariable)
                 and var.source is not None
                 and effects.is_modified(var)
                 for var in effects.id_to_variable.values()
-            ):
-                unimplemented(
-                    gb_type="Copying an OrderedDict with instance attributes",
-                    context="OrderedDict.__reduce_ex__",
-                    explanation="The OrderedDict has instance attributes, or a pending dictionary write could have modified them. Dynamo cannot preserve this state when tracing the copy.",
-                    hints=["Copy the OrderedDict outside the compiled region."],
-                )
-            name = strip_local_scope(self.source.name)
-            install_guard(
-                instance_dict.make_guard(GuardBuilder.SEQUENCE_LENGTH),
-                recompile_hint=(
-                    f"`{name}.__dict__` was empty when `{name}.__reduce_ex__()` "
-                    "was traced. The empty-instance-state guard prevents a "
-                    "reconstructed OrderedDict from silently omitting an attribute "
-                    "added later."
-                ),
             )
-            self.install_dict_order_guard(
-                tx,
-                recompile_hint=(
-                    f"`{name}.__reduce_ex__()` recorded the OrderedDict iterator "
-                    "and reconstruction sequence in traced entry order. Reordering "
-                    "the same entries must reconstruct the new sequence rather "
-                    "than reuse the old constant result. Keeping traversal order "
-                    "stable avoids this failure."
-                ),
+            if not has_state:
+                name = strip_local_scope(self.source.name)
+                install_guard(
+                    instance_dict.make_guard(GuardBuilder.SEQUENCE_LENGTH),
+                    recompile_hint=(
+                        f"`{name}.__dict__` was empty when `{name}.__reduce_ex__()` "
+                        "was traced. The empty-instance-state guard prevents a "
+                        "reconstructed OrderedDict from silently omitting an attribute "
+                        "added later."
+                    ),
+                )
+                self.install_dict_order_guard(
+                    tx,
+                    recompile_hint=(
+                        f"`{name}.__reduce_ex__()` recorded the OrderedDict iterator "
+                        "and reconstruction sequence in traced entry order. Reordering "
+                        "the same entries must reconstruct the new sequence rather "
+                        "than reuse the old constant result. Keeping traversal order "
+                        "stable avoids this failure."
+                    ),
+                )
+        else:
+            ns = self._instance_dict(tx) if self.source else None
+            has_state = tx.output.side_effects.has_pending_mutation(self) or (
+                ns is not None and bool(ns.items)
+            )
+        if has_state:
+            unimplemented(
+                gb_type="Copying an OrderedDict with instance attributes",
+                context="OrderedDict.__reduce_ex__",
+                explanation="The OrderedDict has instance attributes, or a pending write could "
+                "affect them. Dynamo cannot preserve those attributes during reduction.",
+                hints=[
+                    "Reduce or copy the OrderedDict outside the compiled region.",
+                    *graph_break_hints.SUPPORTABLE,
+                ],
             )
 
-        reduced = self.as_python_constant().__reduce_ex__(args[0].as_python_constant())
+        # Only the live iterator needs the entries, which can include symbolic values.
+        reduced = collections.OrderedDict().__reduce_ex__(args[0].as_python_constant())
         return variables.TupleVariable(
             [VariableTracker.build(tx, item) for item in reduced[:-1]]
-            + [OrderedDictItemsIterator.create(self.items)]
+            + [OrderedDictIterator.create(self.items)]
+        )
+
+    @staticmethod
+    def unsupported_instance_state(
+        operation: str, detail: str, *, hint: str | None = None
+    ) -> NoReturn:
+        view = operation in ("keys", "items", "values", "__reversed__")
+        unimplemented(
+            gb_type="Unsupported OrderedDict instance state",
+            context=operation,
+            explanation=f"Dynamo cannot preserve the instance namespace for {operation} ({detail}).",
+            hints=[
+                hint or "Run this OrderedDict operation outside the compiled region."
+            ]
+            + (
+                [
+                    f"For builtin view or reverse iteration behavior, call `OrderedDict.{operation}(mapping)`."
+                ]
+                if view
+                else []
+            )
+            + [*graph_break_hints.SUPPORTABLE],
         )
 
     def move_to_end(
@@ -1638,6 +1992,7 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
+        self.install_dict_order_guard(tx)
         if not self.items:
             raise_observed_exception(
                 KeyError, tx, args=["popitem(): dictionary is empty"]
@@ -1652,14 +2007,31 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
         k, v = self.items.popitem(last=last)
         invalidate_key_summary(self.items)
         self.should_reconstruct_all = True
+        self.key_deletions += 1
         tx.output.side_effects.mutation(self)
         return variables.TupleVariable([k.vt, v])
+
+    def dict_copy(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        _check_ordered_dict_allocation(self, "copy")
+        return ConstDictVariable.dict_copy(self, tx, args, kwargs)
 
     # ref: https://github.com/python/cpython/blob/c3aefdb9eff0734058376b96fc86d89b1a345d75/Objects/odictobject.c#L1378-L1403
     tp_methods = {
         "__reduce_ex__": Method(reduce_ex),
+        "copy": Method(dict_copy),
         "move_to_end": Method(move_to_end),
         "popitem": Method(popitem),
+        "keys": Method(lambda s, tx, *_: DictKeysVariable.ordered(s, tx)),
+        "values": Method(lambda s, tx, *_: DictValuesVariable.ordered(s, tx)),
+        "items": Method(lambda s, tx, *_: DictItemsVariable.ordered(s, tx)),
+        "__reversed__": Method(
+            functools.partial(ConstDictVariable.dict_reversed, is_ordered=True)
+        ),
     }
 
     def tp_richcompare_impl(
@@ -1675,8 +2047,9 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
             return result
         self.install_dict_order_guard(tx)
         other.install_dict_order_guard(tx)
-        keys_equal = list(self.items) == list(other.items)
-        return ConstantVariable.create(keys_equal is (op == "__eq__"))
+        left = variables.TupleVariable([key.vt for key in self.items])
+        right = variables.TupleVariable([key.vt for key in other.items])
+        return generic_richcompare_bool(tx, left, right, op)
 
     def as_python_constant(self) -> "collections.OrderedDict[Any, Any]":
         return collections.OrderedDict(super().as_python_constant())
@@ -1736,17 +2109,24 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
         # ref: https://github.com/python/cpython/blob/3.13/Lib/collections/__init__.py#L327-L339
         if not issubclass(other.python_type(), dict):
             return ConstantVariable.create(NotImplemented)
-        # Merge via the internal helper, bypassing a subclass's overridden
-        # copy/update while preserving the OrderedDict subclass type.
         if reverse:
-            new = cast(
-                ConstDictVariable,
-                VariableTracker.build(tx, self.python_type()).call_function(
-                    tx, [other], {}
-                ),
-            )
-            ConstDictVariable.dict_update(new, tx, [self], {})
+            odict = collections.OrderedDict
+            owner = other if issubclass(other.python_type(), odict) else self
+            cls = VariableTracker.build(tx, type).call_function(tx, [owner], {})
+            if (kind := owner.python_type()) is not odict:
+                # Subclass initialization currently merges storage directly.
+                if type(kind) is not type or other.python_type() is not dict:
+                    _check_ordered_dict_allocation(owner, "__ror__")
+                for slot in ("__getitem__", "__setitem__"):
+                    method = generic_getattr(tx, cls, slot).as_python_constant()
+                    if method is not getattr(odict, slot):
+                        _check_ordered_dict_allocation(owner, "__ror__")
+            new = cls.call_function(tx, [other], {})
+            keys = generic_getattr(tx, self, "keys").call_function(tx, [], {})
+            for key in unpack_iterable(tx, keys):
+                generic_setitem(tx, new, key, generic_getitem(tx, self, key))
         else:
+            _check_ordered_dict_allocation(self, "__or__")
             new = cast(ConstDictVariable, ConstDictVariable.dict_copy(self, tx, [], {}))
             ConstDictVariable.dict_update(new, tx, [other], {})
         return new
@@ -1761,7 +2141,12 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
                 ]
             )
         )
-        if self._contains_self_reference() and self.source is None:
+        cleared_iterators = codegen.tx.output.cleared_ordered_dict_iterators.get(
+            self, ()
+        )
+        if self.source is None and (
+            cleared_iterators or self._contains_self_reference()
+        ):
             codegen.extend_output(
                 [
                     *create_call_function(0, False),
@@ -1769,6 +2154,14 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
                 ]
             )
             codegen.add_cache(self)
+
+            # A failed linked-node lookup leaves a null cursor attached to this owner.
+            # Reversing its view before filling it produces that state without rehashing keys.
+            for it in cleared_iterators:
+                codegen(it.view)
+                codegen.load_method("__reversed__")
+                codegen.call_method(0)
+                codegen.add_cache(it)
 
             codegen.append_output(create_dup_top())
             codegen.load_method("update")
@@ -1782,6 +2175,17 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
         else:
             self.reconstruct_kvs_into_new_dict(codegen)
             codegen.extend_output(create_call_function(1, False))
+
+        # Rebuild raw storage first, then restore the independently mutable linked order.
+        if self.should_reconstruct_all and any(
+            a is not b for a, b in zip(dict.keys(self.items), self.items)
+        ):
+            for key in self.items:
+                codegen.append_output(create_dup_top())
+                codegen.load_method("move_to_end")
+                codegen(key.vt)
+                codegen.call_method(1)
+                codegen.pop_top()
 
     def reconstruct_pycode(self, codegen) -> str:
         raise NotImplementedError
@@ -2132,7 +2536,9 @@ class BaseDictViewVariable(VariableTracker):
 
     kv: str | None = None
 
-    def __init__(self, dv_dict: ConstDictVariable, **kwargs: Any) -> None:
+    def __init__(
+        self, dv_dict: ConstDictVariable, *, is_ordered: bool = False, **kwargs: Any
+    ) -> None:
         super().__init__(**kwargs)
         if self.kv not in ("keys", "values", "items"):
             raise AssertionError(
@@ -2141,16 +2547,53 @@ class BaseDictViewVariable(VariableTracker):
         if not isinstance(dv_dict, ConstDictVariable):
             raise AssertionError(f"Expected ConstDictVariable, got {type(dv_dict)}")
         self.dv_dict = dv_dict
+        # The creating descriptor determines the view, not the receiver's type.
+        self.is_ordered = is_ordered
 
     @classmethod
     def create(cls, dv_dict: ConstDictVariable) -> "BaseDictViewVariable":
         return cls(dv_dict)
 
+    @classmethod
+    def ordered(
+        cls, owner: ConstDictVariable, tx: "InstructionTranslatorBase"
+    ) -> "BaseDictViewVariable":
+        if type(owner) is not OrderedDictVariable:
+            ConstDictVariable.install_dict_order_guard(owner, tx)
+        return cls(owner, is_ordered=True)
+
+    @property
+    def iteration_items(self) -> dict[HashableTracker, VariableTracker]:
+        return self.dv_dict.items if self.is_ordered else self.dv_dict.storage_items
+
     @property
     def view_items(self) -> Any:
         if self.kv is None:
             raise AssertionError("kv must not be None")
-        return getattr(self.dv_dict.items, self.kv)()
+        items = self.iteration_items
+        if not self.is_ordered and isinstance(items, dict):
+            return getattr(dict, self.kv)(items)
+        return getattr(items, self.kv)()
+
+    def install_order_guard(
+        self, tx: "InstructionTranslatorBase", *, recompile_hint: str | None = None
+    ) -> None:
+        owner = self.dv_dict
+        if recompile_hint is None and owner.source:
+            name = strip_local_scope(owner.source.name)
+            recompile_hint = (
+                f"Tracing a consumer of `{name}.{self.kv}()` specialized the view order; "
+                "reordering the same entries can change the result even when their values "
+                "still match. If the order should be dynamic, keep it outside the "
+                "compiled region; if possible, write the operations for those keys explicitly, "
+                'such as `fn(d["a"])` instead of iterating the dictionary.'
+            )
+        if self.is_ordered:
+            owner.install_dict_order_guard(tx, recompile_hint=recompile_hint)
+        else:
+            ConstDictVariable.install_dict_order_guard(
+                owner, tx, recompile_hint=recompile_hint
+            )
 
     @property
     def view_items_vt(self) -> list[VariableTracker]:
@@ -2161,14 +2604,20 @@ class BaseDictViewVariable(VariableTracker):
     def unpack_var_sequence(
         self, tx: "InstructionTranslatorBase"
     ) -> list[VariableTracker]:
+        if self.is_ordered:
+            return list(lazily_unpack(tx, self.tp_iter_impl(tx)))
+        self.install_order_guard(tx)
         return self.view_items_vt
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
         if self.kv is None:
             raise AssertionError("kv must not be None for reconstruct")
-        codegen(self.dv_dict)
+
+        owner = collections.OrderedDict if self.is_ordered else dict
+        codegen.load_import_from(owner.__module__, owner.__name__)
         codegen.load_method(self.kv)
-        codegen.call_method(0)
+        codegen(self.dv_dict)
+        codegen.call_method(1)
 
     # dictview_mapping getset returns a read-only mappingproxy of the underlying
     # dict. https://github.com/python/cpython/blob/v3.13.0/Objects/dictobject.c#L5032-L5040
@@ -2180,18 +2629,13 @@ class BaseDictViewVariable(VariableTracker):
 
     def tp_repr_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         # https://github.com/python/cpython/blob/v3.13.3/Objects/dictobject.c#L5741-L5765
+        self.install_order_guard(tx)
         with repr_guard(self) as recursive:
             if recursive:
                 return VariableTracker.build(tx, "...")
-            if self.kv == "keys":
-                items = ", ".join(tracked_repr(tx, key.vt) for key in self.view_items)
-            elif self.kv == "values":
-                items = ", ".join(tracked_repr(tx, value) for value in self.view_items)
-            else:  # items
-                items = ", ".join(
-                    f"({tracked_repr(tx, key.vt)}, {tracked_repr(tx, value)})"
-                    for key, value in self.view_items
-                )
+            items = ", ".join(
+                tracked_repr(tx, item) for item in self.unpack_var_sequence(tx)
+            )
         return VariableTracker.build(tx, f"{self.python_type_name()}([{items}])")
 
     def dict_view_reversed(
@@ -2199,11 +2643,16 @@ class BaseDictViewVariable(VariableTracker):
         tx: "InstructionTranslatorBase",
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
+        *,
+        recompile_hint: str | None = None,
     ) -> VariableTracker:
         # dict_keys/values/items __reversed__: reverse insertion order.
         # Not a C-level slot, so it lives in tp_methods rather than call_method.
-        if self.dv_dict.source and not is_constant_source(self.dv_dict.source):
-            tx.output.guard_on_key_order.add(self.dv_dict.source)
+        self.install_order_guard(tx, recompile_hint=recompile_hint)
+        if isinstance(self.iteration_items, dict):
+            from .iter import DictReverseIterator
+
+            return DictReverseIterator.from_view(tx, self)
         return variables.ListIteratorVariable(
             list(reversed(self.view_items_vt)),
             mutation_type=ValueMutationNew(),
@@ -2228,7 +2677,14 @@ class BaseDictViewVariable(VariableTracker):
 
     def sq_length_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         """Sequence length for dict view objects."""
-        return VariableTracker.build(tx, len(self.view_items))
+        owner = self.dv_dict
+        if type(owner) not in (ConstDictVariable, OrderedDictVariable) or (
+            tx.output.side_effects.is_modified(owner)
+        ):
+            owner.install_dict_keys_match_guard()
+        elif owner.source and not is_constant_source(owner.source):
+            install_guard(owner.make_guard(GuardBuilder.SEQUENCE_LENGTH))
+        return VariableTracker.build(tx, owner.item_count())
 
 
 def _dictview_set_is_hashable(self: BaseDictViewVariable) -> bool:
@@ -2292,7 +2748,7 @@ def _dictviews_xor(
 
 class DictKeysVariable(BaseDictViewVariable):
     # PyDictKeys_Type: https://github.com/python/cpython/blob/v3.13.0/Objects/dictobject.c#L6365
-    _cpython_type = dict_keys
+    _cpython_type = (dict_keys, odict_keys)
 
     kv = "keys"
 
@@ -2313,14 +2769,13 @@ class DictKeysVariable(BaseDictViewVariable):
         return [x.vt for x in self.view_items]
 
     def python_type(self) -> type:
-        return dict_keys
+        return odict_keys if self.is_ordered else dict_keys
 
     def tp_iter_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         from .iter import DictKeysIterator
 
-        if self.dv_dict.source and not is_constant_source(self.dv_dict.source):
-            tx.output.guard_on_key_order.add(self.dv_dict.source)
-        return DictKeysIterator.create(self.dv_dict.items)
+        self.install_order_guard(tx)
+        return DictKeysIterator.create(self.iteration_items, ordered=self.is_ordered)
 
     def debug_repr(self) -> str:
         if not self.view_items:
@@ -2372,7 +2827,7 @@ class DictKeysVariable(BaseDictViewVariable):
 
 class DictValuesVariable(BaseDictViewVariable):
     # PyDictValues_Type: https://github.com/python/cpython/blob/e76aa128fe/Objects/dictobject.c#L6615
-    _cpython_type = dict_values
+    _cpython_type = (dict_values, odict_values)
 
     kv = "values"
 
@@ -2381,14 +2836,31 @@ class DictValuesVariable(BaseDictViewVariable):
         return list(self.view_items)
 
     def python_type(self) -> type:
-        return dict_values
+        return odict_values if self.is_ordered else dict_values
 
     def tp_iter_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         from .iter import DictValuesIterator
 
-        if self.dv_dict.source and not is_constant_source(self.dv_dict.source):
-            tx.output.guard_on_key_order.add(self.dv_dict.source)
-        return DictValuesIterator.create(self.dv_dict.items)
+        owner = self.dv_dict
+        if (
+            self.is_ordered
+            and type(owner) is OrderedDictVariable
+            and owner.source
+            and owner.storage_only_items is not None
+            and len(owner.storage_only_items) == 1
+            and not tx.output.side_effects.is_modified(owner)
+            and isinstance(
+                key := next(iter(dict.keys(owner.storage_only_items))).vt,
+                (variables.NamedTupleVariable, variables.FrozenDataClassVariable),
+            )
+        ):
+            # Linked iteration hashes the sole key but never compares it to another key.
+            # The value is loaded by storage position. Its key's identity is unobserved.
+            install_guard(key.make_guard(GuardBuilder.TYPE_MATCH))
+            install_guard(owner.make_guard(GuardBuilder.ORDERED_DICT_ORDER_MATCH))
+        else:
+            self.install_order_guard(tx)
+        return DictValuesIterator.create(self.iteration_items, ordered=self.is_ordered)
 
     def debug_repr(self) -> str:
         if not self.view_items:
@@ -2403,7 +2875,7 @@ class DictValuesVariable(BaseDictViewVariable):
 
 class DictItemsVariable(BaseDictViewVariable):
     # PyDictItems_Type: https://github.com/python/cpython/blob/v3.13.0/Objects/dictobject.c#L6477
-    _cpython_type = dict_items
+    _cpython_type = (dict_items, odict_items)
 
     kv = "items"
 
@@ -2427,7 +2899,7 @@ class DictItemsVariable(BaseDictViewVariable):
         return [variables.TupleVariable([k.vt, v]) for k, v in self.view_items]
 
     def python_type(self) -> type:
-        return dict_items
+        return odict_items if self.is_ordered else dict_items
 
     def debug_repr(self) -> str:
         if not self.view_items:
@@ -2489,9 +2961,8 @@ class DictItemsVariable(BaseDictViewVariable):
     def tp_iter_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         from .iter import DictItemsIterator
 
-        if self.dv_dict.source and not is_constant_source(self.dv_dict.source):
-            tx.output.guard_on_key_order.add(self.dv_dict.source)
-        return DictItemsIterator.create(self.dv_dict.items)
+        self.install_order_guard(tx)
+        return DictItemsIterator.create(self.iteration_items, ordered=self.is_ordered)
 
     tp_methods = {
         "isdisjoint": Method(BaseDictViewVariable.isdisjoint),
@@ -2509,6 +2980,8 @@ class SideEffectsProxyDict(collections.abc.MutableMapping[kV, VariableTracker]):
 
     @staticmethod
     def get_example_value_dict(vt: VariableTracker) -> dict[str, object]:
+        if type(vt) is OrderedDictVariable and vt.source is None:
+            return {}  # a locally constructed OrderedDict starts with no attributes
         if istype(vt, variables.NestedUserFunctionVariable):
             # NestedUserFunctionVariable is created with MAKE_FUNCTION and its
             # __dict__ starts empty. Any mutation will actually be recorded in
@@ -2532,6 +3005,8 @@ class SideEffectsProxyDict(collections.abc.MutableMapping[kV, VariableTracker]):
         else:
             value = vt.get_real_python_backed_value()
             if value is not NO_SUCH_SUBOBJ:
+                if isinstance(vt, variables.UserDefinedOrderedDictVariable):
+                    return object.__getattribute__(value, "__dict__")
                 if isinstance(vt, variables.UserDefinedObjectVariable):
                     return vt._getattr_static("__dict__")  # type: ignore[bad-return]
                 else:

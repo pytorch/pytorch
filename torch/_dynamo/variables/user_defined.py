@@ -36,7 +36,7 @@ import typing
 import warnings
 import weakref
 from collections.abc import Callable, Iterable, Sequence
-from typing import Any, cast, TYPE_CHECKING
+from typing import Any, cast, TYPE_CHECKING, TypeVar
 from typing_extensions import is_typeddict
 
 import torch._dynamo.config
@@ -62,6 +62,7 @@ from ..exc import (
 )
 from ..graph_bytecode_inputs import get_external_object_by_index
 from ..guards import (
+    _set_copy_order,
     GuardBuilder,
     install_guard,
     install_not_in_instance_dict_guard,
@@ -72,6 +73,7 @@ from ..source import (
     AttrSource,
     CallFunctionNoArgsSource,
     DictGetItemSource,
+    GenericAttrSource,
     GetItemSource,
     is_constant_source,
     RandomValueSource,
@@ -142,7 +144,7 @@ from .constant import (
 )
 from .dicts import ConstDictVariable, OrderedDictVariable
 from .exception import ExceptionVariable
-from .hashable import HashableTracker
+from .hashable import HashableTracker, ordered_key_iteration
 from .lists import DequeVariable, ListVariable, TupleVariable
 from .object_protocol import (
     _mro_entry_source,
@@ -3638,6 +3640,8 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                     hints=[*graph_break_hints.FUNDAMENTAL],
                 )
 
+            if isinstance(self, ConstDictVariable) and self.is_view_descriptor(method):
+                return self.call_method_descriptor(tx, method, args, kwargs)
             if self._base_methods is not None:
                 overloaded = method not in self._base_methods
             else:
@@ -4073,6 +4077,10 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         )
 
     def _get_dict(self, tx: "InstructionTranslatorBase") -> VariableTracker | None:
+        if isinstance(self, UserDefinedOrderedDictVariable):
+            self.track_instance_namespace(tx, "__dict__")
+            if self._object_has_getattribute:
+                return None
         if not self._dict_is_c_descriptor():
             return None
         # threading.local has tp_dictoffset == 0 but a per-thread dict.
@@ -4134,7 +4142,9 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         source: Source | None = AttrSource(self.source, name) if self.source else None
 
         if name == "__dict__" and self._dict_is_c_descriptor():
-            if not hasattr(self.value, "__dict__"):
+            if isinstance(self, UserDefinedOrderedDictVariable):
+                self.track_instance_namespace(tx, name)
+            elif not hasattr(self.value, name):
                 raise_observed_exception(AttributeError, tx)
             return self.get_dict_vt(tx)
 
@@ -4183,6 +4193,31 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             return self.resolve_data_descriptor(tx, name, type_attr, source)
 
         # Step 3: Instance __dict__ — return as-is, no descriptor invocation.
+        ordered = isinstance(self, UserDefinedOrderedDictVariable)
+        if ordered and self.lookup_tp_method(name) is not None:
+            ns = self.track_instance_namespace(tx, name)
+            if self._object_has_getattribute:
+                supported = (types.MethodDescriptorType, types.FunctionType)
+                pending = tx.output.side_effects.has_pending_mutation(self)
+                if not self.source or pending or not isinstance(type_attr, supported):
+                    self.unsupported_instance_state(name, "custom __getattribute__")
+                # Re-entering the delegated getter could hide an instance shadow.
+                attrs = GenericAttrSource(self.source, "__dict__")
+                if type(ns) is not dict or any(type(key) is not str for key in ns):
+                    self.unsupported_instance_state(name, "opaque instance keys")
+                install_guard(attrs.make_guard(GuardBuilder.TYPE_MATCH))
+                # Positional checks reject colliding keys without calling user equality.
+                tx.output.guard_on_key_order.add(attrs)
+                install_guard(attrs.make_guard(GuardBuilder.DICT_KEYS_MATCH))
+                if name in ns:
+                    shadow = DictGetItemSource(attrs, name)
+                    return VariableTracker.build(tx, ns[name], shadow)
+                cls = TypeSource(self.source)
+                if not (selected := mro_attr_source(tx, self.value_type, cls, name)):
+                    self.unsupported_instance_state(name, "unresolved owner")
+                descriptor = VariableTracker.build(tx, type_attr, selected)
+                owner = VariableTracker.build(tx, self.value_type, cls)
+                return descriptor.tp_descr_get_impl(tx, self, owner)
         result = self.lookup_instance_dict(tx, name)
         if result is not None:
             return result
@@ -4397,7 +4432,8 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             or getattr(type_attr, "_torchdynamo_disable", False)
         ):
             if can_use_mro_source and isinstance(
-                self, variables.NNModuleHooksDictVariable
+                self,
+                (UserDefinedOrderedDictVariable, variables.NNModuleHooksDictVariable),
             ):
                 # Pin the class attribute selected by the MRO lookup.
                 selected = self.get_source_by_walking_mro(tx, name)
@@ -5530,6 +5566,9 @@ class RemovableHandleVariable(VariableTracker):
         return RemovableHandleClass
 
 
+_DictKeyT = TypeVar("_DictKeyT", bound=VariableTracker | HashableTracker)
+
+
 class UserDefinedDictVariable(UserDefinedObjectVariable, ConstDictVariable):
     """
     Represents user defined objects that are subclasses of dict.
@@ -5547,9 +5586,7 @@ class UserDefinedDictVariable(UserDefinedObjectVariable, ConstDictVariable):
     def __init__(
         self,
         value: object,
-        items: dict[VariableTracker, VariableTracker]
-        | dict[HashableTracker, VariableTracker]
-        | None = None,
+        items: dict[_DictKeyT, VariableTracker] | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(value, items=items if items is not None else {}, **kwargs)
@@ -5624,6 +5661,24 @@ class UserDefinedOrderedDictVariable(UserDefinedDictVariable, OrderedDictVariabl
         *UserDefinedDictVariable._nonvar_fields,
         *OrderedDictVariable._nonvar_fields,
     }
+
+    def track_instance_namespace(
+        self, tx: "InstructionTranslatorBase", name: str
+    ) -> dict[Any, Any] | None:
+        namespace = self.lookup_class_mro_attr("__dict__")
+        # A mixin can supply the instance-dict getset before OrderedDict.
+        if not (
+            isinstance(namespace, types.GetSetDescriptorType)
+            and namespace.__name__ == "__dict__"
+            and type.__subclasscheck__(namespace.__objclass__, self.value_type)
+        ):
+            self.unsupported_instance_state(name, "custom __dict__")
+        if self.source is None:
+            return None
+        value = object.__getattribute__(self.value, "__dict__")
+        source = GenericAttrSource(self.source, "__dict__")
+        tx.output.ordered_dict_namespaces[source] = value, self
+        return value
 
 
 # TODO: move to dicts.py alongside ConstDictVariable.
@@ -5900,7 +5955,7 @@ class UserDefinedDefaultDictVariable(UserDefinedDictVariable, DefaultDictVariabl
         self,
         value: object,
         default_factory: VariableTracker | None = None,
-        items: dict[VariableTracker, VariableTracker] | None = None,
+        items: dict[_DictKeyT, VariableTracker] | None = None,
         **kwargs: Any,
     ) -> None:
         UserDefinedDictVariable.__init__(self, value, items=items, **kwargs)
@@ -5952,6 +6007,9 @@ class UserDefinedFrozensetVariable(UserDefinedObjectVariable, FrozensetVariable)
         value: object,
         items: Iterable[VariableTracker | HashableTracker] | None = None,
         init_args: list[VariableTracker] | None = None,
+        *,
+        input_members: list[VariableTracker] | None = None,
+        uses_stored_member_hashes: bool = False,
         **kwargs: Any,
     ) -> None:
         tx = kwargs.pop("tx", None)
@@ -5971,6 +6029,107 @@ class UserDefinedFrozensetVariable(UserDefinedObjectVariable, FrozensetVariable)
                 items = []
         super().__init__(value, items=items, init_args=init_args, **kwargs)
         self._base_methods = frozenset_methods
+        # Sourced members are already in the set. Iteration and length need no key lookup.
+        self.input_members = input_members
+        self.uses_stored_member_hashes = uses_stored_member_hashes
+        if input_members is not None:
+            del self.items
+            del self.original_items
+
+    @functools.cached_property
+    def items(  # pyrefly: ignore[bad-override]
+        self,
+    ) -> dict[HashableTracker, VariableTracker]:
+        if self.input_members is None:
+            raise AssertionError("expected saved frozenset members")
+        from .builder import _safe_ordered_dict_key
+
+        value = cast(frozenset[object], self.value)
+        safe = [
+            _safe_ordered_dict_key(member, allow_mutable_identity=False)
+            for member in frozenset.__iter__(value)
+        ]
+        if all(safe):
+            return FrozensetVariable(self.input_members, source=self.source).items
+        # The immutable table owns the original hashes, even if a member changes.
+        install_guard(self.make_guard(GuardBuilder.ID_MATCH))
+        self.uses_stored_member_hashes = True
+        hashes = torch._C._dynamo.guards.frozenset_member_hashes(value)
+        keys = [
+            HashableTracker(member.realize())
+            if safe_hash
+            else HashableTracker.from_stored_hash(member, stored)
+            for member, safe_hash, stored in zip(
+                self.input_members, safe, hashes, strict=True
+            )
+        ]
+        with ordered_key_iteration("identity"):
+            return FrozensetVariable(keys, source=self.source).items
+
+    def _can_use_dict_lookup(self, key: HashableTracker) -> bool:
+        if self.input_members is None:
+            return True
+        if self.uses_stored_member_hashes:
+            return False
+        vt = key.vt
+        if key._literal_value is not None or isinstance(
+            vt, variables.BoundBuiltinMethodVariable
+        ):
+            return True
+        if isinstance(vt, variables.TensorVariable):
+            return vt.python_type() is torch.Tensor
+        from .builder import _safe_ordered_dict_key
+
+        if isinstance(vt, (UserDefinedVariable, ConstantVariable)):
+            return _safe_ordered_dict_key(vt.value, allow_mutable_identity=False)
+        if isinstance(vt, variables.LazyVariableTracker) and not vt.is_realized():
+            return _safe_ordered_dict_key(vt.peek_value(), allow_mutable_identity=False)
+        return False
+
+    def _contains_key(self, key: HashableTracker) -> bool:
+        if self._can_use_dict_lookup(key):
+            return super()._contains_key(key)
+        # A dict-backed lookup can call colliding members in a different order.
+        # The immutable input fixes both the stored hashes and their slots.
+        install_guard(self.make_guard(GuardBuilder.ID_MATCH))
+        return self._table_contains(cast(frozenset[object], self.value), key)
+
+    def _copy_set(self) -> FrozensetVariable:
+        if self.input_members is None:
+            return self._new_set(self.items)
+        # CPython can compact a bulk copy even when the input table has no holes.
+        keys = tuple(self.items)
+        if len(keys) <= 1:
+            return self._new_set(keys)
+        order = _set_copy_order(self.value)
+        if order is None:
+            raise AssertionError("expected the immutable frozenset copy order")
+        if not self.uses_stored_member_hashes:
+            install_guard(
+                self.make_guard(
+                    functools.partial(GuardBuilder.SET_COPY_ORDER, order=order)
+                )
+            )
+        return self._new_set(keys[i] for i in order)
+
+    def install_set_contains_guard(
+        self, tx: "InstructionTranslatorBase", key: HashableTracker, contains: bool
+    ) -> None:
+        # Identity already guards the table. Repeating a lookup could call a member's __eq__.
+        if self._can_use_dict_lookup(key):
+            super().install_set_contains_guard(tx, key, contains)
+
+    @functools.cached_property
+    def original_items(  # pyrefly: ignore[bad-override]
+        self,
+    ) -> dict[HashableTracker, VariableTracker]:
+        # An existing frozenset stays immutable. Order guards can read its snapshot first.
+        return self.items.copy()
+
+    def clone(self, **kwargs: Any) -> VariableTracker:
+        if self.input_members is None:
+            kwargs.setdefault("items", self.items)
+        return super().clone(**kwargs)
 
     def tp_init_impl(
         self,
@@ -5985,7 +6144,10 @@ class UserDefinedFrozensetVariable(UserDefinedObjectVariable, FrozensetVariable)
         # A new frozenset built from a frozenset subclass is a plain frozenset in
         # CPython, not the subclass.  Also avoids SetVariable._new_set's
         # type(self)(items), which would misfire on this class's constructor.
-        return FrozensetVariable(list(items), mutation_type=ValueMutationNew())
+        # The operand already deduplicated these keys. Rebuilding the tracker must
+        # not compare colliding members again.
+        with ordered_key_iteration("identity"):
+            return FrozensetVariable(list(items), mutation_type=ValueMutationNew())
 
 
 class UserDefinedListVariable(UserDefinedObjectVariable, ListVariable):

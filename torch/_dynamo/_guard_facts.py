@@ -124,10 +124,11 @@ def _hash_text(text: str) -> str:
 
 
 # Guards whose check IS object identity, directly or through a derived guard,
-# which is the same test default_guard_filter_fn drops on.
+# which is also what the default guard filter drops. The stored hash guard
+# protects lookup semantics even when its layout cannot be serialized.
 _IDENTITY_GUARD_TYPES = frozenset(
     CheckFunctionManager.UNSUPPORTED_SERIALIZATION_GUARD_TYPES
-)
+) - {"ORDERED_DICT_STORED_HASHES"}
 
 
 # Ellipsis and NotImplemented repr by name, so they are as stable as a literal.
@@ -271,9 +272,12 @@ _SHAPE_BEARING_GUARD_TYPES = frozenset(
         "NOT_DUPLICATE_INPUT",
         "ORDERED_DICT_KEYS_MATCH",
         "ORDERED_DICT_ORDER_MATCH",
+        "ORDERED_DICT_STORED_HASHES",
+        "ORDERED_DICT_UNIQUE_ENUM_KEY",
         "RANGE_ITERATOR_MATCH",
         "SEQUENCE_LENGTH",
         "SET_CONTAINS",
+        "SET_COPY_ORDER",
         "SET_NOT_CONTAINS",
         "TENSOR_MATCH",
         "TENSOR_STORAGE_DISJOINT",

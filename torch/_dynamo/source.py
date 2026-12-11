@@ -21,7 +21,7 @@ import dataclasses
 import enum
 import functools
 from collections.abc import Callable
-from typing import Any, TYPE_CHECKING
+from typing import Any, Literal, TYPE_CHECKING
 
 from torch import device as device_type
 from torch._guards import (
@@ -369,8 +369,11 @@ class GenericAttrSource(ChainedSource):
             )
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
+        codegen.load_import_from("builtins", "object")
+        codegen.load_method("__getattribute__")
         codegen(self.base)
-        codegen.extend_output(codegen.create_load_attrs(self.member))
+        codegen.append_output(codegen.create_load_const(self.member))
+        codegen.call_method(2)
 
     @functools.cached_property
     def _name_template(self) -> str:
@@ -871,26 +874,28 @@ class GetItemSource(ChainedSource):
 
 
 @dataclass_with_cached_hash(frozen=True)
-class DictKeysSource(ChainedSource):
+class DictViewSource(ChainedSource):
+    method: Literal["keys", "values"]
+
     # Codegen-only snapshot; this source must never be used for guards.
     def make_guard(self, fn: Callable[..., Any]) -> Guard:
-        raise NotImplementedError("DictKeysSource is codegen-only")
+        raise NotImplementedError("DictViewSource is codegen-only")
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
         codegen.add_push_null(lambda: codegen.load_import_from("builtins", "list"))
 
-        def load_keys() -> None:
+        def load_view() -> None:
             codegen.load_import_from("builtins", "dict")
-            codegen.append_output(codegen.create_load_attr("keys"))
+            codegen.append_output(codegen.create_load_attr(self.method))
 
-        codegen.add_push_null(load_keys)
+        codegen.add_push_null(load_view)
         codegen(self.base)
         codegen.extend_output(create_call_function(1, False))
         codegen.extend_output(create_call_function(1, False))
 
     @functools.cached_property
     def _name_template(self) -> str:
-        return "list(dict.keys({0}))"
+        return f"list(dict.{self.method}({{0}}))"
 
 
 @dataclass_with_cached_hash(frozen=True)
@@ -900,7 +905,7 @@ class ConstDictKeySource(ChainedSource):
     def reconstruct(self, codegen: "PyCodegen") -> None:
         # Share a storage-order snapshot across indices within each codegen pass.
         # A single index also snapshots all keys, trading O(n) work for shared reconstruction.
-        codegen(DictKeysSource(self.base))
+        codegen(DictViewSource(self.base, "keys"))
         codegen.append_output(codegen.create_load_const(self.index))
         codegen.append_output(create_binary_subscr())
 
@@ -911,6 +916,25 @@ class ConstDictKeySource(ChainedSource):
 
     def is_dict_key(self) -> bool:
         return True
+
+
+@dataclass_with_cached_hash(frozen=True)
+class ConstDictValueSource(ChainedSource):
+    """Read an entry by storage position without invoking its key's hash or equality."""
+
+    index: int
+
+    def reconstruct(self, codegen: "PyCodegen") -> None:
+        codegen(DictViewSource(self.base, "values"))
+        codegen.append_output(codegen.create_load_const(self.index))
+        codegen.append_output(create_binary_subscr())
+
+    def reconstruct_pycode(self, codegen: "PyCodegen") -> str:
+        return self._name_template.format(self.base.reconstruct_pycode(codegen))
+
+    @functools.cached_property
+    def _name_template(self) -> str:
+        return f"list(dict.values({{0}}))[{self.index}]"
 
 
 @dataclass_with_cached_hash(frozen=True)
