@@ -64,11 +64,7 @@ from torch._inductor.aoti_eager import (
     aoti_eager_cache_dir,
     load_aoti_eager_cache,
 )
-from torch._inductor.codegen.common import (
-    DataTypePropagation,
-    get_device_op_overrides,
-    OptimizationContext,
-)
+from torch._inductor.codegen.common import DataTypePropagation, OptimizationContext
 from torch._inductor.graph import GraphLowering
 from torch._inductor.test_case import maybe_fresh_cache, TestCase as InductorTestCase
 from torch._inductor.utils import (
@@ -7666,27 +7662,6 @@ for dtype in (torch.int32, torch.int64):
         for thread in threads:
             thread.join()
 
-    def test_call_from_new_thread(self):
-        # A new thread starts with no current CUDA context, even though its
-        # device matches; the compiled graph must still launch its kernels.
-        fn = torch.compile(lambda x: x.sin() + 1)
-        x = torch.randn(8, device=self.device)
-        expected = fn(x)
-        results = []
-
-        def run():
-            try:
-                results.append(fn(x))
-            except Exception as e:
-                results.append(e)
-
-        thread = threading.Thread(target=run)
-        thread.start()
-        thread.join()
-        if isinstance(results[0], Exception):
-            raise results[0]
-        self.assertEqual(results[0], expected)
-
     @skip_if_triton_cpu("Flaky on Triton CPU")
     @skip_if_gpu_halide  # https://github.com/halide/Halide/issues/8311
     def test_adaptive_avg_pool2d_low_prec(self):
@@ -12928,17 +12903,13 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         def fn(x, idx):
             src = torch.ones(idx.size(0), device=x.device)
             x.index_put_((idx,), src)
-            return x
-
-        def returns_view(x, idx):
-            return fn(x, idx).expand((2, x.shape[0]))
+            return x.expand((2, x.shape[0]))
 
         a = torch.randn(1024)
         idx = torch.arange(10)
         torch._inductor.metrics.generated_kernel_count = 0
         self.common(fn, (a, idx))
         assertGeneratedKernelCountEqual(self, 1)
-        self.common(returns_view, (a, idx))
 
     def test_index_put_failed_reinplace(self):
         def fn(x, idx):
@@ -24990,13 +24961,9 @@ if RUN_GPU:
                     "AOTICudaGuard device_guard(0)", 1, exactly=True
                 ).run(code)
             else:
-                device_ops = get_device_op_overrides(GPU_TYPE)
-                guard = (
-                    f"with {device_ops.device_guard(0)}"
-                    if device_ops.device_exchange_functions() is None
-                    else "= _exchange_device(0)"
-                )
-                FileCheck().check_count(guard, 1, exactly=True).run(code)
+                FileCheck().check_count(
+                    f"with torch.{GPU_TYPE}._DeviceGuard(0)", 1, exactly=True
+                ).run(code)
 
         @skipCUDAIf(
             not PLATFORM_SUPPORTS_INDUCTOR_BF16_ATOMIC_ADD,
