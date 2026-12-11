@@ -354,7 +354,6 @@ jobs:
           fi
 
   greenlight-config-check:
-    needs: get-label-type
     name: greenlight-config-check
     if: github.repository_owner == 'pytorch' && github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
@@ -364,7 +363,8 @@ jobs:
         with:
           fetch-depth: 1
           persist-credentials: false
-          sparse-checkout: .github/greenlight
+          sparse-checkout: /.github/greenlight/
+          sparse-checkout-cone-mode: false
 
       - name: GreenLight config and policy check (nonretryable)
         uses: pytorch/test-infra/.github/actions/greenlight-config-check@main
