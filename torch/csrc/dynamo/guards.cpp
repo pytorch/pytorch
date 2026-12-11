@@ -10,6 +10,7 @@
 #include <ATen/DeviceAccelerator.h>
 #include <ATen/EmptyTensor.h>
 #include <ATen/SparseCsrTensorUtils.h>
+#include <c10/util/SmallVector.h>
 #include <c10/util/Synchronized.h>
 #include <c10/util/flat_hash_map.h>
 #include <fmt/format.h>
@@ -46,12 +47,21 @@
 #include <ATen/native/mtia/EmptyTensor.h>
 #endif
 
+#ifdef USE_MPS
+#include <ATen/mps/EmptyTensor.h>
+#endif
+
 #include <c10/util/irange.h>
+
 #include <chrono>
+#include <functional>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <sstream>
 #include <tuple>
+#include <typeinfo>
+#include <unordered_map>
 #include <utility>
 
 // Uncomment next line to count instructions for guard eval.
@@ -62,7 +72,6 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <cstdint>
-#include <functional>
 
 int open_counter() {
   perf_event_attr attr{};
@@ -269,12 +278,13 @@ bool TensorCheck::deviceIndexMatches(const c10::Device& device) const {
 // See note in guards.py [Note - On Export Tensor Guards]
 // Logic parallel to here must be maintained in python
 bool TensorCheck::check(const LocalState& state, const at::Tensor& v) {
-  // In terms of a sparse_csr tensor, it does not support strides information
-  c10::SymIntArrayRef sym_strides(std::vector<SymInt>(v.ndimension(), -1));
-  bool does_not_support_stride = v.layout() == c10::kSparseCsr ||
-      v.layout() == c10::kSparseCsc || v.layout() == c10::kSparseBsc ||
-      v.layout() == c10::kSparseBsr;
-  if (!does_not_support_stride) {
+  // Compressed sparse layouts don't support strides; compare against -1s.
+  std::vector<SymInt> no_strides;
+  c10::SymIntArrayRef sym_strides;
+  if (at::sparse_csr::is_sparse_compressed(v)) {
+    no_strides.assign(v.ndimension(), -1);
+    sym_strides = no_strides;
+  } else {
     sym_strides = v.sym_strides();
   }
 
@@ -310,17 +320,13 @@ bool TensorCheck::check(
   const auto& sizes = sym_sizes;
   const auto& strides = sym_strides;
   for (auto i : c10::irange(ndim)) {
-    auto known_size = sizes_[i];
-    auto known_stride = strides_[i];
-    if (known_size.has_value()) {
-      if (known_size.value() != sizes[i]) {
-        return false;
-      }
+    const auto& known_size = sizes_[i];
+    const auto& known_stride = strides_[i];
+    if (known_size && *known_size != sizes[i]) {
+      return false;
     }
-    if (known_stride.has_value()) {
-      if (known_stride.value() != strides[i]) {
-        return false;
-      }
+    if (known_stride && *known_stride != strides[i]) {
+      return false;
     }
   }
   return true;
@@ -764,6 +770,11 @@ struct GlobalStateGuard {
     _torch_function_all_disabled = at::impl::torch_function_all_disabled();
     _deterministic_algorithms = ctx.deterministicAlgorithms();
     _deterministic_algorithms_warn_only = ctx.deterministicAlgorithmsWarnOnly();
+    // Under an override, the global setter does not change the resolved
+    // setting, so a traced setter-then-getter is only valid for the same
+    // override state.
+    _deterministic_algorithms_override_set =
+        at::getDeterministicAlgorithmsOverride().has_value();
     _cuda_matmul_precision =
         ctx.float32Precision(at::Float32Backend::CUDA, at::Float32Op::MATMUL);
     _uses_legacy_allow_tf32 = false;
@@ -793,6 +804,8 @@ struct GlobalStateGuard {
             _deterministic_algorithms == ctx.deterministicAlgorithms() &&
             _deterministic_algorithms_warn_only ==
                 ctx.deterministicAlgorithmsWarnOnly() &&
+            _deterministic_algorithms_override_set ==
+                at::getDeterministicAlgorithmsOverride().has_value() &&
             cudaMatmulPrecisionMatches(ctx) &&
             _allow_fp16_reduce == ctx.allowFP16ReductionCuBLAS() &&
             _allow_bf16_reduce == ctx.allowBF16ReductionCuBLAS() &&
@@ -814,6 +827,9 @@ struct GlobalStateGuard {
     if (_deterministic_algorithms_warn_only !=
         ctx.deterministicAlgorithmsWarnOnly())
       os << "deterministic_algorithms_warn_only ";
+    if (_deterministic_algorithms_override_set !=
+        at::getDeterministicAlgorithmsOverride().has_value())
+      os << "deterministic_algorithms_override ";
     if (!cudaMatmulPrecisionMatches(ctx))
       os << "cuda_matmul_precision ";
     if (_allow_fp16_reduce != ctx.allowFP16ReductionCuBLAS())
@@ -836,6 +852,8 @@ struct GlobalStateGuard {
     json_j["deterministic_algorithms"] = json_t._deterministic_algorithms;
     json_j["deterministic_algorithms_warn_only"] =
         json_t._deterministic_algorithms_warn_only;
+    json_j["deterministic_algorithms_override_set"] =
+        json_t._deterministic_algorithms_override_set;
     if (json_t._uses_legacy_allow_tf32) {
       json_j["allow_tf32"] =
           json_t._cuda_matmul_precision == at::Float32Precision::TF32;
@@ -867,6 +885,9 @@ struct GlobalStateGuard {
     json_t._deterministic_algorithms = json_j.at("deterministic_algorithms");
     json_t._deterministic_algorithms_warn_only =
         json_j.at("deterministic_algorithms_warn_only");
+    json_t._deterministic_algorithms_override_set =
+        json_j.contains("deterministic_algorithms_override_set") &&
+        json_j.at("deterministic_algorithms_override_set").template get<bool>();
     if (json_j.contains("cuda_matmul_precision")) {
       json_t._cuda_matmul_precision = static_cast<at::Float32Precision>(
           static_cast<int64_t>(json_j.at("cuda_matmul_precision")));
@@ -892,6 +913,7 @@ struct GlobalStateGuard {
   bool _torch_function_all_disabled;
   bool _deterministic_algorithms;
   bool _deterministic_algorithms_warn_only;
+  bool _deterministic_algorithms_override_set;
   at::Float32Precision _cuda_matmul_precision;
   bool _uses_legacy_allow_tf32;
   at::CuBLASReductionOption _allow_fp16_reduce;
@@ -1264,15 +1286,6 @@ static PyObject* assert_alignment(
     return nullptr;
   }
 
-  if (!THPVariable_CheckExact(item) && !THPVariable_Check(item)) {
-    std::ostringstream msg;
-    msg << "expected Tensor()";
-    if (op_name) {
-      msg << " for op: " << op_name;
-    }
-    PyErr_SetString(PyExc_TypeError, std::move(msg).str().c_str());
-    return nullptr;
-  }
   if (alignment == 0) {
     std::ostringstream msg;
     msg << "alignment cannot be 0";
@@ -1280,6 +1293,20 @@ static PyObject* assert_alignment(
       msg << " in op: " << op_name;
     }
     PyErr_SetString(PyExc_AssertionError, std::move(msg).str().c_str());
+    return nullptr;
+  }
+
+  if (item == Py_None) {
+    Py_RETURN_TRUE;
+  }
+
+  if (!THPVariable_CheckExact(item) && !THPVariable_Check(item)) {
+    std::ostringstream msg;
+    msg << "expected Tensor()";
+    if (op_name) {
+      msg << " for op: " << op_name;
+    }
+    PyErr_SetString(PyExc_TypeError, std::move(msg).str().c_str());
     return nullptr;
   }
 
@@ -1393,6 +1420,12 @@ static PyObject* _empty_strided_device(
         sizes, strides, dtype, c10::DeviceType::MTIA));
   }
 #endif
+#ifdef USE_MPS
+  else if constexpr (device_type == c10::DeviceType::MPS) {
+    return THPVariable_Wrap(at::detail::empty_strided_mps(
+        sizes, strides, dtype, c10::DeviceType::MPS));
+  }
+#endif
   else {
     TORCH_CHECK(
         false, "PyTorch compiled without support for the specified device.");
@@ -1441,6 +1474,40 @@ static PyObject* _empty_strided_mtia(
     PyObject* const* args,
     Py_ssize_t nargs) {
   return _empty_strided_device<c10::DeviceType::MTIA>(args, nargs);
+}
+
+static PyObject* _empty_strided_mps(
+    PyObject* /*self*/,
+    PyObject* const* args,
+    Py_ssize_t nargs) {
+  return _empty_strided_device<c10::DeviceType::MPS>(args, nargs);
+}
+
+static PyObject* _alloc_from_pool(
+    PyObject* /*self*/,
+    PyObject* const* args,
+    Py_ssize_t nargs) {
+  HANDLE_TH_ERRORS;
+  TORCH_CHECK(
+      nargs == 5, "expects 5 args: pool, offset_bytes, dtype, size, stride");
+
+  TORCH_CHECK(THPVariable_Check(args[0]));
+  const auto& pool{THPVariable_Unpack(args[0])};
+
+  auto offset_bytes{PyLong_AsLongLong(args[1])};
+  if (offset_bytes == -1 && PyErr_Occurred()) {
+    return nullptr;
+  }
+
+  TORCH_CHECK(THPDtype_Check(args[2]));
+  auto dtype{reinterpret_cast<THPDtype*>(args[2])->scalar_type};
+
+  auto sizes{unwrap_size_tuple(args[3])};
+  auto strides{unwrap_size_tuple(args[4])};
+
+  return THPVariable_Wrap(torch::inductor::_alloc_from_pool(
+      pool, offset_bytes, dtype, sizes, strides));
+  END_HANDLE_TH_ERRORS;
 }
 
 static PyObject* _reinterpret_tensor(
@@ -1561,6 +1628,28 @@ struct DynamicMeta {
   }
 };
 
+// Offset of the last element of a non-empty tensor.
+template <class Meta>
+auto last_element_offset(const Tensor& t) {
+  auto last = Meta::storage_offset(t);
+  for (const auto i : c10::irange(t.dim())) {
+    last += (Meta::size(t, i) - 1) * Meta::stride(t, i);
+  }
+  return last;
+}
+
+// Below this many tensors in one storage, checking all pairs is cheaper than
+// sorting. It also keeps two-tensor callers (e.g. Inductor reinplacing) on the
+// direct pairwise check. Exposed as overlap_sweep_min_bucket_size for tests.
+constexpr size_t kSweepMinBucketSize = 8;
+
+// Note [Disjoint element ranges never overlap]
+// compute_overlapping_tensor_groups sweeps buckets of kSweepMinBucketSize or
+// more tensors and skips pairs whose [storage_offset, last_element_offset]
+// ranges are disjoint, so tensors_definitely_do_not_overlap must report no
+// overlap for all such pairs. The contiguous shortcut satisfies this because
+// storage_offset + numel == last_element_offset + 1 for a contiguous tensor.
+
 /**
  * Assumption: x and y are known to share a storage, and we are trying to
  * determine if their memory is actually completely disjoint, based on
@@ -1571,6 +1660,8 @@ struct DynamicMeta {
  * concrete). Even though they have the same apparent behavior, the symbolic
  * version introduces a bit of overhead. Such an overhead might end up
  * becoming relevant if it's run enough times.
+ *
+ * See Note [Disjoint element ranges never overlap].
  */
 template <class Meta>
 bool tensors_definitely_do_not_overlap(const Tensor& x, const Tensor& y) {
@@ -1600,11 +1691,7 @@ bool tensors_definitely_do_not_overlap(const Tensor& x, const Tensor& y) {
 
   // Short-circuit: if last memory address of x is < start of y, then not
   // overlapping.
-  auto x_last = Meta::storage_offset(x);
-  for (const auto i : c10::irange(x.dim())) {
-    x_last += (Meta::size(x, i) - 1) * Meta::stride(x, i);
-  }
-  if (x_last < Meta::storage_offset(y)) {
+  if (last_element_offset<Meta>(x) < Meta::storage_offset(y)) {
     return true;
   }
 
@@ -1661,28 +1748,294 @@ bool tensors_definitely_do_not_overlap(const Tensor& x, const Tensor& y) {
   return false;
 }
 
+// Union-find over tensor indices, merging tensors that might overlap into
+// connected components.
+class OverlapComponents {
+ public:
+  explicit OverlapComponents(size_t n) : parents_(n) {
+    std::iota(parents_.begin(), parents_.end(), 0);
+  }
+
+  int64_t find(int64_t i) {
+    while (parents_[i] != i) {
+      parents_[i] = parents_[parents_[i]];
+      i = parents_[i];
+    }
+    return i;
+  }
+
+  void merge(int64_t i, int64_t j) {
+    const auto root_i = find(i);
+    const auto root_j = find(j);
+    if (root_i != root_j) {
+      parents_[root_j] = root_i;
+    }
+  }
+
+  // The size of each index's component, indexed by root.
+  std::vector<int64_t> sizes() {
+    std::vector<int64_t> size(parents_.size(), 0);
+    for (const auto i : c10::irange(parents_.size())) {
+      size[find(static_cast<int64_t>(i))]++;
+    }
+    return size;
+  }
+
+ private:
+  std::vector<int64_t> parents_;
+};
+
 /**
- * Computes the indices of the tensors that might overlap.
+ * For every pair of tensors in `bucket` that might overlap, merges them in
+ * `components`.
  *
- * Checks which of the given tensors have overlapping storages with ANY of
- * the other tensors.
+ * `bucket` lists indices into `tensors`, in ascending order, of tensors that
+ * share one storage.
+ *
+ * Small buckets (fewer than kSweepMinBucketSize tensors) check every pair.
+ * Larger buckets sort the tensors by first element and sweep, running the
+ * pairwise check only on pairs whose [first, last] element ranges intersect.
+ * Pairs with disjoint ranges can't overlap (see Note [Disjoint element ranges
+ * never overlap]), so the result is the same as checking every pair.
+ *
+ * Under DynamicMeta, if shape guards aren't suppressed, the sweep installs
+ * different guards than checking every pair would: it compares element ranges
+ * and skips disjoint pairs and pairs already in one group. Like the pairwise
+ * check, it only asks whether a later tensor's offset is greater than an
+ * earlier one's, so it never forces two offsets to be equal.
+ */
+template <class Meta>
+void merge_overlapping_bucket(
+    const std::vector<Tensor>& tensors,
+    c10::ArrayRef<int64_t> bucket,
+    OverlapComponents& components) {
+  // The pairwise check is called with the later tensor first.
+  const auto merge_if_overlapping = [&](int64_t later, int64_t earlier) {
+    if (!tensors_definitely_do_not_overlap<Meta>(
+            tensors[later], tensors[earlier])) {
+      components.merge(later, earlier);
+    }
+  };
+
+  if (bucket.size() < kSweepMinBucketSize) {
+    for (const auto a : c10::irange(bucket.size())) {
+      for (const auto b : c10::irange(a)) {
+        merge_if_overlapping(bucket[a], bucket[b]);
+      }
+    }
+    return;
+  }
+
+  // Mark repeated copies of the same tensor as overlapping and build a list of
+  // distinct candidates. Copies are merged without reading their metadata,
+  // which a sparse or unbacked tensor may not have usable.
+  ska::flat_hash_map<c10::TensorImpl*, int64_t> first_copy;
+  first_copy.reserve(bucket.size());
+  std::vector<int64_t> candidates;
+  for (const auto i : bucket) {
+    const auto [it, inserted] =
+        first_copy.emplace(tensors[i].unsafeGetTensorImpl(), i);
+    if (inserted) {
+      candidates.push_back(i);
+    } else {
+      components.merge(i, it->second);
+    }
+  }
+  // Read numel only with two distinct tensors, and offsets only with two
+  // non-empty ones. An unbacked numel can't be compared with 0, which the
+  // pairwise check also hits with two distinct tensors. Once that's fixed
+  // (https://github.com/pytorch/pytorch/issues/206650), the first
+  // `candidates.size() >= 2` condition can go.
+  if (candidates.size() >= 2) {
+    candidates.erase(
+        std::remove_if(
+            candidates.begin(),
+            candidates.end(),
+            [&](int64_t i) { return Meta::numel(tensors[i]) == 0; }),
+        candidates.end());
+  }
+  if (candidates.size() < 2) {
+    return;
+  }
+
+  using Offset = decltype(Meta::storage_offset(std::declval<const Tensor&>()));
+  struct Range {
+    Offset first;
+    Offset last;
+    int64_t index;
+  };
+  std::vector<Range> ranges;
+  ranges.reserve(candidates.size());
+  for (const auto i : candidates) {
+    const auto& t = tensors[i];
+    auto first = Meta::storage_offset(t);
+    // For a contiguous tensor, use numel like the pairwise check's contiguous
+    // shortcut does, which reads no strides.
+    auto last = t.is_contiguous() ? first + Meta::numel(t) - 1
+                                  : last_element_offset<Meta>(t);
+    ranges.push_back({std::move(first), std::move(last), i});
+  }
+
+  // Sort by first element, ties by descending index. Like the pairwise check,
+  // only ask whether the later tensor's offset is greater, and never compare
+  // last elements, so no tie-break guard is added.
+  std::sort(ranges.begin(), ranges.end(), [](const Range& a, const Range& b) {
+    if (a.index == b.index) {
+      return false;
+    }
+    return a.index < b.index ? bool(b.first > a.first)
+                             : !bool(a.first > b.first);
+  });
+  std::vector<const Range*> active;
+  for (const auto& range : ranges) {
+    active.erase(
+        std::remove_if(
+            active.begin(),
+            active.end(),
+            [&](const Range* other) { return other->last < range.first; }),
+        active.end());
+    for (const auto* other : active) {
+      // A pair already in one group can't change the partition.
+      if (components.find(range.index) != components.find(other->index)) {
+        merge_if_overlapping(
+            std::max(range.index, other->index),
+            std::min(range.index, other->index));
+      }
+    }
+    active.push_back(&range);
+  }
+}
+
+struct TensorStorageRange {
+  int64_t begin;
+  int64_t end;
+  size_t index;
+};
+
+constexpr size_t kMinStorageRangeSortSize = 9;
+
+bool has_plain_static_metadata(const Tensor& tensor) {
+  const auto* impl = tensor.unsafeGetTensorImpl();
+  // Metadata access can dispatch to Python even with an exact TensorImpl.
+  return typeid(*impl) == typeid(c10::TensorImpl) &&
+      !impl->is_python_dispatch() && !impl->has_symbolic_sizes_strides();
+}
+
+template <typename GetTensor>
+bool try_get_sorted_contiguous_ranges(
+    size_t size,
+    GetTensor get_tensor,
+    c10::SmallVectorImpl<TensorStorageRange>& ranges) {
+  ranges.clear();
+  ranges.reserve(size);
+  const auto dtype = get_tensor(0).dtype();
+  for (const auto i : c10::irange(size)) {
+    const auto& tensor = get_tensor(i);
+    if (!has_plain_static_metadata(tensor) || tensor.dtype() != dtype ||
+        !tensor.is_contiguous()) {
+      return false;
+    }
+    const auto begin = tensor.storage_offset();
+    const auto numel = tensor.numel();
+    // The pairwise path handles repeated references to an empty tensor.
+    if (numel == 0) {
+      return false;
+    }
+    ranges.push_back({begin, begin + numel, i});
+  }
+
+  std::sort(ranges.begin(), ranges.end(), [](const auto& a, const auto& b) {
+    return a.begin < b.begin;
+  });
+  return true;
+}
+
+/**
+ * Computes connected groups of tensors that might overlap.
+ *
+ * Tensors are first bucketed by storage, and tensors on different storages
+ * are never reported as overlapping. Tensors without a storage (e.g. sparse)
+ * share one bucket. Within each bucket, overlapping tensors are merged into
+ * connected components (see merge_overlapping_bucket).
  *
  * So, for example, if tensor 1 overlaps with tensor 2, and tensor 3 with
- * tensor 4, all of them will be in the output of this function. Even if
- * tensor 1 and 4 don't overlap.
+ * tensor 4, the output contains the groups [1, 2] and [3, 4].
+ *
+ * The output is canonical, so partitions can be compared with ==: singletons
+ * are omitted, each group is ascending, and groups are ordered by their
+ * smallest index.
  */
+template <class Meta>
+std::vector<std::vector<int64_t>> compute_overlapping_tensor_groups(
+    const std::vector<Tensor>& tensors) {
+  const auto n = static_cast<int64_t>(tensors.size());
+
+  // Bucket by storage: sorting by (StorageImpl*, index) makes each bucket a
+  // contiguous, ascending run, which avoids a hash map and a vector allocation
+  // per storage. Buckets are visited in order of their smallest index, so that
+  // with DynamicMeta the guards installed don't depend on heap addresses.
+  std::vector<std::pair<c10::StorageImpl*, int64_t>> by_storage;
+  by_storage.reserve(n);
+  for (const auto i : c10::irange(n)) {
+    by_storage.emplace_back(
+        tensors[i]
+            .unsafeGetTensorImpl()
+            ->unsafe_storage()
+            .unsafeGetStorageImpl(),
+        i);
+  }
+  std::sort(by_storage.begin(), by_storage.end());
+  std::vector<int64_t> order;
+  order.reserve(n);
+  std::vector<std::pair<int64_t, int64_t>> buckets;
+  for (const auto pos : c10::irange(n)) {
+    order.push_back(by_storage[pos].second);
+    if (pos == 0 || by_storage[pos].first != by_storage[pos - 1].first) {
+      if (!buckets.empty()) {
+        buckets.back().second = pos;
+      }
+      buckets.emplace_back(pos, n);
+    }
+  }
+  std::sort(buckets.begin(), buckets.end(), [&](const auto& a, const auto& b) {
+    return order[a.first] < order[b.first];
+  });
+
+  OverlapComponents components(n);
+  for (const auto& [begin, end] : buckets) {
+    merge_overlapping_bucket<Meta>(
+        tensors,
+        c10::ArrayRef<int64_t>(order).slice(begin, end - begin),
+        components);
+  }
+
+  // Visiting tensors in index order keeps each group sorted and orders the
+  // groups by their smallest index.
+  const auto component_size = components.sizes();
+  std::vector<std::vector<int64_t>> overlapping_groups;
+  std::vector<int64_t> group_of_root(n, -1);
+  for (const auto i : c10::irange(n)) {
+    const auto root = components.find(i);
+    if (component_size[root] < 2) {
+      continue;
+    }
+    if (group_of_root[root] == -1) {
+      group_of_root[root] = static_cast<int64_t>(overlapping_groups.size());
+      overlapping_groups.emplace_back().reserve(component_size[root]);
+    }
+    overlapping_groups[group_of_root[root]].push_back(i);
+  }
+  return overlapping_groups;
+}
+
+// The indices of the tensors that might overlap some other tensor: the union
+// of compute_overlapping_tensor_groups.
 template <class Meta>
 std::unordered_set<int64_t> compute_overlapping_tensors(
     const std::vector<Tensor>& tensors) {
   std::unordered_set<int64_t> aliased_tensor_indices;
-  for (int64_t i = 0; i < static_cast<int64_t>(tensors.size()); i++) {
-    const auto& tensor_i = tensors[i];
-    for (const auto j : c10::irange(i)) {
-      if (!tensors_definitely_do_not_overlap<Meta>(tensor_i, tensors[j])) {
-        aliased_tensor_indices.insert(i);
-        aliased_tensor_indices.insert(j);
-      }
-    }
+  for (const auto& group : compute_overlapping_tensor_groups<Meta>(tensors)) {
+    aliased_tensor_indices.insert(group.begin(), group.end());
   }
   return aliased_tensor_indices;
 }
@@ -1693,6 +2046,7 @@ std::unordered_set<int64_t> compute_overlapping_tensors(
  * At this point, `non_overlapping` represents the tensors that should not
  * have overlapping storages. Similarly, `overlapping` represents the tensors
  * that should have overlapping storage in some way (or that we can't be sure).
+ * All of them shared one storage at compile time and must still share one.
  *
  * This function checks whether the assumption above is true or not.
  */
@@ -1704,16 +2058,39 @@ bool check_overlapping(
   tensors.reserve(overlapping.size() + non_overlapping.size());
   tensors.insert(tensors.end(), overlapping.begin(), overlapping.end());
   tensors.insert(tensors.end(), non_overlapping.begin(), non_overlapping.end());
-  // Check what is the current storage overlapping relation.
-  auto indices = compute_overlapping_tensors<StaticMeta>(tensors);
-  // Check that the set of indices of tensors that might overlap is equal to
-  // the indices of the first `overlapping.size()` tensors. That's because
-  // `overlapping` tensors were in the beginning of `tensors` list.
-  auto range = c10::irange(overlapping.size());
-  return indices.size() == overlapping.size() &&
-      std::all_of(range.begin(), range.end(), [&](int64_t i) {
-           return indices.count(i) == 1;
-         });
+  // With overlapping inputs, AOTAutograd's merge_view_inputs rebuilds all of
+  // them, overlapping or not, from one synthetic base. Without, the graph
+  // treats them as independent, which a tensor moved onto another group's
+  // storage might not be. Either way they must still share a storage.
+  if (!tensors.empty()) {
+    const auto* storage = tensors[0]
+                              .unsafeGetTensorImpl()
+                              ->unsafe_storage()
+                              .unsafeGetStorageImpl();
+    for (const auto& t : tensors) {
+      if (t.unsafeGetTensorImpl()->unsafe_storage().unsafeGetStorageImpl() !=
+          storage) {
+        return false;
+      }
+    }
+  }
+  // This runs on every call of the compiled frame, so with one storage known,
+  // merge the single bucket directly instead of building groups.
+  std::vector<int64_t> bucket(tensors.size());
+  std::iota(bucket.begin(), bucket.end(), 0);
+  OverlapComponents components(tensors.size());
+  merge_overlapping_bucket<StaticMeta>(tensors, bucket, components);
+  // The `overlapping` tensors, which come first, must each overlap some other
+  // tensor, and the rest none.
+  const auto component_size = components.sizes();
+  for (const auto i : c10::irange(tensors.size())) {
+    const bool overlaps =
+        component_size[components.find(static_cast<int64_t>(i))] > 1;
+    if (overlaps != (i < overlapping.size())) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**
@@ -1994,11 +2371,13 @@ class LAMBDA_GUARD : public LeafGuard {
       RootGuardManager* root_guard_manager,
       py::object guard_check_fn,
       py::object verbose_code_parts,
-      py::object user_stack)
+      py::object user_stack,
+      bool takes_value = true)
       : LeafGuard(
             root_guard_manager,
             std::move(verbose_code_parts),
-            std::move(user_stack)) {
+            std::move(user_stack)),
+        _takes_value(takes_value) {
     if (py::isinstance<py::function>(guard_check_fn)) {
       _guard_check_fn = py::cast<py::function>(std::move(guard_check_fn));
     } else {
@@ -2008,7 +2387,7 @@ class LAMBDA_GUARD : public LeafGuard {
 
   // Runs the lambda function with the current f_locals value.
   bool check_nopybind(PyObject* value) override { // borrowed ref
-    PyObject* x = PyObject_CallOneArg(_guard_check_fn.ptr(), value); // new ref
+    PyObject* x = call(value); // new ref
     if (x == nullptr) {
       // An exception is caught in the lambda function.
       PyErr_Clear();
@@ -2019,8 +2398,14 @@ class LAMBDA_GUARD : public LeafGuard {
     return result;
   }
 
+  // Only materialize f_locals as a dict for a lambda that reads them.
+  bool check_nopybind(FrameLocalsMapping* map) override {
+    PyDictObject* f_locals = _takes_value ? map->to_dict() : nullptr;
+    return check_nopybind(reinterpret_cast<PyObject*>(f_locals));
+  }
+
   GuardDebugInfo check_verbose_nopybind(PyObject* value) override {
-    PyObject* x = PyObject_CallOneArg(_guard_check_fn.ptr(), value); // new ref
+    PyObject* x = call(value); // new ref
     if (x == nullptr) {
       // An exception is caught in the lambda function.
       std::string exc_message = get_exception_message();
@@ -2036,8 +2421,151 @@ class LAMBDA_GUARD : public LeafGuard {
   }
 
  private:
+  PyObject* call(PyObject* value) {
+    return _takes_value ? PyObject_CallOneArg(_guard_check_fn.ptr(), value)
+                        : PyObject_CallNoArgs(_guard_check_fn.ptr());
+  }
+
   // The user provided lambda function for check_fn.
   py::function _guard_check_fn;
+  bool _takes_value;
+};
+
+// Prefixes of CPython's private structs in Objects/odictobject.c, unchanged
+// from Python 3.11 through 3.15:
+// https://github.com/python/cpython/blob/v3.11.0/Objects/odictobject.c
+// The public OrderedDict iterator hashes each key. Walking the nodes directly
+// avoids invoking user hash/equality callbacks.
+#if !IS_PYTHON_3_16_PLUS
+struct OrderedDictNodePrefix {
+  PyObject* key;
+  Py_hash_t hash;
+  OrderedDictNodePrefix* next;
+};
+
+struct OrderedDictObjectPrefix {
+  PyDictObject dict;
+  OrderedDictNodePrefix* first;
+};
+
+static std::optional<std::vector<py::object>> ordered_dict_keys(
+    py::handle value) {
+  TORCH_CHECK_TYPE(PyODict_Check(value.ptr()), "expected an OrderedDict");
+  std::optional<std::vector<py::object>> result;
+  const auto size = static_cast<size_t>(PyDict_Size(value.ptr()));
+  std::vector<py::object> keys;
+  // Allocate outside the critical section: an exception must not bypass its
+  // end.
+  keys.reserve(size);
+  Py_BEGIN_CRITICAL_SECTION(value.ptr());
+  if (static_cast<size_t>(PyDict_GET_SIZE(value.ptr())) == size) {
+    auto* node = reinterpret_cast<OrderedDictObjectPrefix*>(value.ptr())->first;
+    while (node != nullptr && keys.size() < size) {
+      keys.push_back(py::reinterpret_borrow<py::object>(node->key));
+      node = node->next;
+    }
+    if (node == nullptr && keys.size() == size) {
+      result = std::move(keys);
+    }
+  }
+  Py_END_CRITICAL_SECTION();
+  return result;
+}
+
+#else
+static std::optional<std::vector<py::object>> ordered_dict_keys(
+    py::handle value) {
+  TORCH_CHECK(false, "Python 3.16+ OrderedDict snapshots are not supported");
+}
+#endif
+
+// Order records dense storage indices in linked order, independent of key IDs.
+// Replay this leaf on tag-cache hits: move_to_end does not change dict tags.
+class ORDERED_DICT_ORDER_MATCH : public LeafGuard {
+ public:
+  ORDERED_DICT_ORDER_MATCH(
+      RootGuardManager* root_guard_manager,
+      std::vector<Py_ssize_t> order,
+      py::object verbose_code_parts,
+      py::object user_stack)
+      : LeafGuard(
+            root_guard_manager,
+            std::move(verbose_code_parts),
+            std::move(user_stack)),
+        _order(std::move(order)) {
+    std::vector<bool> seen(_order.size(), false);
+    for (const auto i : c10::irange(_order.size())) {
+      const auto index = _order[i];
+      TORCH_CHECK_VALUE(
+          index >= 0 && static_cast<size_t>(index) < _order.size() &&
+              !seen[index],
+          "OrderedDict order must be a permutation of its storage positions");
+      seen[index] = true;
+      _storage_order &= static_cast<size_t>(index) == i;
+    }
+  }
+
+  bool check_nopybind(PyObject* value) override {
+#if IS_PYTHON_3_16_PLUS
+    TORCH_CHECK(
+        false, "Python 3.16+ OrderedDict order guards are not supported");
+#else
+    if (!PyODict_Check(value)) {
+      return false;
+    }
+    // Cloned roots share this leaf; scratch space must be per-thread, not
+    // per-leaf. Grow before taking the lock so allocation failure cannot bypass
+    // its end.
+    static thread_local std::vector<PyObject*> keys;
+    if (!_storage_order && keys.size() < _order.size()) {
+      keys.resize(_order.size());
+    }
+    bool result;
+    // CPython 3.14.1+ protects OrderedDict mutations with this lock.
+    // Older free-threaded releases have upstream OrderedDict races.
+    // No Python callbacks run while the lock is held.
+    Py_BEGIN_CRITICAL_SECTION(value);
+    result = check_order(value, keys.data());
+    Py_END_CRITICAL_SECTION();
+    return result;
+#endif
+  }
+
+ private:
+#if !IS_PYTHON_3_16_PLUS
+  bool check_order(PyObject* value, PyObject** keys) const {
+    if (PyDict_GET_SIZE(value) != static_cast<Py_ssize_t>(_order.size())) {
+      return false;
+    }
+    auto* node = reinterpret_cast<OrderedDictObjectPrefix*>(value)->first;
+    PyObject *key = nullptr, *item = nullptr;
+    Py_ssize_t pos = 0;
+    if (_storage_order) {
+      while (PyDict_Next(value, &pos, &key, &item)) {
+        if (node == nullptr || node->key != key) {
+          return false;
+        }
+        node = node->next;
+      }
+    } else {
+      size_t index = 0;
+      while (PyDict_Next(value, &pos, &key, &item)) {
+        keys[index++] = key;
+      }
+      for (const auto index : _order) {
+        if (node == nullptr || node->key != keys[index]) {
+          return false;
+        }
+        node = node->next;
+      }
+    }
+    return node == nullptr;
+  }
+
+#endif
+
+  std::vector<Py_ssize_t> _order;
+  bool _storage_order = true;
 };
 
 class TYPE_MATCH : public LeafGuard {
@@ -2149,6 +2677,30 @@ class NONE_MATCH : public LeafGuard {
   bool check_nopybind(PyObject* value) override { // borrowed ref
     return Py_IsNone(value);
   }
+};
+
+// Checks whether a tensor is a C++ fake. TENSOR_MATCH ignores the Fake key, so
+// that guards built from C++ fakes match real tensors.
+class FAKE_TENSOR_MATCH : public LeafGuard {
+ public:
+  FAKE_TENSOR_MATCH(
+      RootGuardManager* root_guard_manager,
+      bool expected,
+      py::object verbose_code_parts,
+      py::object user_stack)
+      : LeafGuard(
+            root_guard_manager,
+            std::move(verbose_code_parts),
+            std::move(user_stack)),
+        _expected(expected) {}
+
+  bool check_nopybind(PyObject* value) override { // borrowed ref
+    return THPVariable_Check(value) &&
+        THPVariable_Unpack(value).is_fake() == _expected;
+  }
+
+ private:
+  bool _expected;
 };
 
 class TRUE_MATCH : public LeafGuard {
@@ -2468,6 +3020,69 @@ class DEFAULT_DEVICE : public LeafGuard {
   py::object _device;
 };
 
+// Checks torch.fx.traceback._get_current_annotation() == expected without
+// calling into Python. That function returns None when current_meta["custom"]
+// is missing or empty, and a copy of it otherwise.
+class FX_ANNOTATION : public LeafGuard {
+ public:
+  FX_ANNOTATION(
+      RootGuardManager* root_guard_manager,
+      py::object expected,
+      py::object verbose_code_parts,
+      py::object user_stack)
+      : LeafGuard(
+            root_guard_manager,
+            std::move(verbose_code_parts),
+            std::move(user_stack)),
+        // traceback.py rebinds current_meta, so keep its module dict instead.
+        _traceback_dict(
+            py::module::import("torch.fx.traceback").attr("__dict__")),
+        _expected(std::move(expected)) {}
+
+  template <typename T>
+  bool check_nopybind_template(T* value) { // borrowed ref
+    static PyObject* current_meta_str = THPUtils_internString("current_meta");
+    py::object meta = get_item(_traceback_dict.ptr(), current_meta_str);
+    if (!meta || !PyDict_Check(meta.ptr())) {
+      return false;
+    }
+
+    static PyObject* custom_str = THPUtils_internString("custom");
+    py::object custom_ref = get_item(meta.ptr(), custom_str);
+    PyObject* custom = custom_ref.ptr();
+    if (!custom || (PyDict_Check(custom) && !PyDict_GET_SIZE(custom))) {
+      return _expected.is_none();
+    }
+
+    // If == raises (e.g. multi-element tensor values), the guard fails, so the
+    // frame recompiles.
+    return py_equals(custom, _expected.ptr(), /*false_on_error=*/true);
+  }
+
+  bool check_nopybind(PyObject* value) override {
+    return check_nopybind_template(value);
+  }
+
+  bool check_nopybind(FrameLocalsMapping* value) override {
+    return check_nopybind_template(value);
+  }
+
+ private:
+  // Returns an owned reference, or an empty object if key is missing. Owning it
+  // keeps a free-threaded build safe when another thread rebinds current_meta
+  // or custom mid-check.
+  static py::object get_item(PyObject* dict, PyObject* key) {
+    PyObject* item = nullptr;
+    if (PyDict_GetItemRef(dict, key, &item) < 0) {
+      PyErr_Clear();
+    }
+    return py::reinterpret_steal<py::object>(item);
+  }
+
+  py::object _traceback_dict;
+  py::object _expected;
+};
+
 class GLOBAL_STATE : public LeafGuard {
  public:
   GLOBAL_STATE(
@@ -2696,8 +3311,11 @@ class DUAL_LEVEL_MATCH : public LeafGuard {
   }
 
   bool _check() {
-    PyObject* current_level = PyObject_GetAttrString(
-        forward_ad_module.ptr(), "_current_level"); // new ref
+    // Interned once; PyObject_GetAttrString builds a new string every call.
+    static PyObject* current_level_name =
+        THPUtils_internString("_current_level");
+    PyObject* current_level = PyObject_GetAttr(
+        forward_ad_module.ptr(), current_level_name); // new ref
     if (current_level == nullptr) {
       // Attribute absent, clear the exception and return false.
       PyErr_Clear();
@@ -2920,6 +3538,333 @@ class STORAGE_OVERLAPPING : public RelationalGuard {
   bool _overlapping;
   // Actual checker for this guard.
   std::shared_ptr<StorageOverlapChecker> _checker;
+};
+
+// The views share storage and have plain, concrete metadata. Return whether
+// they are disjoint, or std::nullopt if the row-band check is inconclusive.
+template <typename GetTensor>
+std::optional<bool> try_check_disjoint_row_tiles(
+    size_t size,
+    GetTensor get_tensor) {
+  const auto& first = get_tensor(0);
+  if (first.dim() != 2) {
+    return std::nullopt;
+  }
+  const auto row_stride = first.strides()[0];
+  if (row_stride <= 0) {
+    return std::nullopt;
+  }
+  const auto dtype = first.dtype();
+  struct Tile {
+    int64_t row;
+    int64_t last_row;
+    int64_t col;
+    int64_t col_end;
+  };
+  c10::SmallVector<Tile, 16> tiles;
+  tiles.reserve(size);
+  for (const auto i : c10::irange(size)) {
+    const auto& tensor = get_tensor(i);
+    if (tensor.dim() != 2 || tensor.dtype() != dtype) {
+      return std::nullopt;
+    }
+    const auto strides = tensor.strides();
+    if (strides[0] != row_stride || strides[1] != 1) {
+      return std::nullopt;
+    }
+    const auto sizes = tensor.sizes();
+    const auto offset = tensor.storage_offset();
+    const auto height = sizes[0];
+    const auto width = sizes[1];
+    // The pairwise path handles repeated references to an empty tensor.
+    if (height == 0 || width == 0) {
+      return std::nullopt;
+    }
+    const auto row = offset / row_stride;
+    const auto col = offset % row_stride;
+    if (width > row_stride - col) {
+      return std::nullopt;
+    }
+    tiles.push_back({row, row + (height - 1), col, col + width});
+  }
+  std::sort(tiles.begin(), tiles.end(), [](const auto& a, const auto& b) {
+    return std::tie(a.row, a.col) < std::tie(b.row, b.col);
+  });
+  int64_t band_row = -1;
+  int64_t last_row = -1;
+  int64_t col_end = 0;
+  for (const auto& tile : tiles) {
+    if (tile.row != band_row) {
+      if (tile.row <= last_row) {
+        return std::nullopt;
+      }
+      band_row = tile.row;
+    } else if (tile.col < col_end) {
+      return false;
+    }
+    last_row = std::max(last_row, tile.last_row);
+    col_end = tile.col_end;
+  }
+  return true;
+}
+
+class StorageOverlapPartitionChecker {
+ public:
+  StorageOverlapPartitionChecker(
+      size_t expected_inputs,
+      std::vector<std::vector<int64_t>> expected_partition,
+      std::vector<std::vector<int64_t>> expected_storage_groups)
+      : _expected_partition(std::move(expected_partition)),
+        _expected_storage_groups(std::move(expected_storage_groups)),
+        _inputs(expected_inputs, nullptr),
+        _track_storages(
+            _expected_partition.empty() &&
+            expected_inputs >= kMinStorageRangeSortSize) {
+    if (_track_storages) {
+      _storages.resize(expected_inputs);
+    }
+  }
+
+  void add(PyObject* obj, size_t input_index) {
+    TORCH_CHECK(input_index < _inputs.size());
+    TORCH_CHECK(_inputs[input_index] == nullptr);
+    Py_INCREF(obj);
+    _inputs[input_index] = obj;
+    _seen++;
+    if (_track_storages) {
+      track_storage(obj, input_index);
+    }
+  }
+
+  void reset(size_t input_index) {
+    TORCH_CHECK(input_index < _inputs.size());
+    if (_inputs[input_index] != nullptr) {
+      Py_DECREF(_inputs[input_index]);
+      _inputs[input_index] = nullptr;
+      _seen--;
+    }
+  }
+
+  bool maybe_check() {
+    if (_seen < _inputs.size()) {
+      return true;
+    }
+
+    if (!storage_groups_unchanged()) {
+      return false;
+    }
+
+    if (_track_storages) {
+      // Inputs on distinct storages can't overlap. Distinctness depends only
+      // on the pointers, so skip the sort when they match the last distinct
+      // set, as they do when the same tensors are passed every call.
+      if (_storages == _distinct_storages) {
+        return true;
+      }
+      if (std::find(_storages.begin(), _storages.end(), nullptr) ==
+          _storages.end()) {
+        auto sorted = _storages;
+        std::sort(sorted.begin(), sorted.end(), std::less<>{});
+        if (std::adjacent_find(sorted.begin(), sorted.end()) == sorted.end()) {
+          _distinct_storages = _storages;
+          return true;
+        }
+      }
+      if (auto disjoint = try_check_disjoint()) {
+        return *disjoint;
+      }
+    }
+
+    std::vector<Tensor> tensors;
+    std::vector<int64_t> tensor_positions;
+    tensors.reserve(_inputs.size());
+    tensor_positions.reserve(_inputs.size());
+    for (const auto i : c10::irange(_inputs.size())) {
+      auto* obj = _inputs[i];
+      TORCH_CHECK(obj != nullptr);
+      if (THPVariable_CheckExact(obj) || THPVariable_Check(obj)) {
+        tensors.push_back(THPVariable_Unpack(obj));
+        tensor_positions.push_back(static_cast<int64_t>(i));
+      }
+    }
+
+    auto partition = compute_overlapping_tensor_groups<StaticMeta>(tensors);
+    for (auto& group : partition) {
+      for (auto& index : group) {
+        index = tensor_positions[index];
+      }
+    }
+    return partition == _expected_partition;
+  }
+
+ private:
+  // Runs while the input is still in cache from its other guards, so the
+  // common case, all inputs on distinct storages, needs no pass over the
+  // inputs at the end. Inputs the fast path can't handle record nullptr.
+  void track_storage(PyObject* obj, size_t input_index) {
+    const c10::StorageImpl* storage = nullptr;
+    if (THPVariable_CheckExact(obj)) {
+      const auto& tensor = THPVariable_Unpack(obj);
+      if (has_plain_static_metadata(tensor)) {
+        storage = tensor.unsafeGetTensorImpl()
+                      ->unsafe_storage()
+                      .unsafeGetStorageImpl();
+      }
+    }
+    _storages[input_index] = storage;
+  }
+
+  std::optional<bool> try_check_disjoint() const {
+    // Check all inputs before allocating scratch space. The generic type
+    // check can invoke __class__, so leave it to the fallback.
+    for (auto* obj : _inputs) {
+      TORCH_CHECK(obj != nullptr);
+      if (!THPVariable_CheckExact(obj)) {
+        return std::nullopt;
+      }
+      const auto& tensor = THPVariable_Unpack(obj);
+      if (!has_plain_static_metadata(tensor)) {
+        return std::nullopt;
+      }
+      if (!tensor.unsafeGetTensorImpl()
+               ->unsafe_storage()
+               .unsafeGetStorageImpl()) {
+        return std::nullopt;
+      }
+    }
+
+    struct StorageInput {
+      const c10::StorageImpl* storage;
+      size_t index;
+      const Tensor* tensor;
+    };
+
+    // The guard holds the Python owners until reset.
+    std::vector<StorageInput> inputs;
+    inputs.reserve(_inputs.size());
+    for (const auto i : c10::irange(_inputs.size())) {
+      const auto& tensor = THPVariable_Unpack(_inputs[i]);
+      const auto* storage =
+          tensor.unsafeGetTensorImpl()->unsafe_storage().unsafeGetStorageImpl();
+      inputs.push_back({storage, i, &tensor});
+    }
+    // Keep the original pair order within each storage for the fallback.
+    std::sort(inputs.begin(), inputs.end(), [](const auto& a, const auto& b) {
+      return a.storage == b.storage
+          ? a.index < b.index
+          : std::less<const c10::StorageImpl*>{}(a.storage, b.storage);
+    });
+
+    // An empty partition only requires detecting the first overlapping pair.
+    c10::SmallVector<TensorStorageRange, 16> ranges;
+    for (size_t end = 0; end < inputs.size();) {
+      const auto begin = end++;
+      while (end < inputs.size() &&
+             inputs[end].storage == inputs[begin].storage) {
+        ++end;
+      }
+      const auto size = end - begin;
+      if (size == 1) {
+        continue;
+      }
+      const auto get_tensor = [&](size_t i) -> const Tensor& {
+        return *inputs[begin + i].tensor;
+      };
+      if (size >= kMinStorageRangeSortSize) {
+        if (try_get_sorted_contiguous_ranges(size, get_tensor, ranges)) {
+          for (const auto i : c10::irange(1, size)) {
+            if (ranges[i].begin < ranges[i - 1].end) {
+              return false;
+            }
+          }
+          continue;
+        }
+        if (auto disjoint = try_check_disjoint_row_tiles(size, get_tensor)) {
+          if (!*disjoint) {
+            return false;
+          }
+          continue;
+        }
+        // compute_overlapping_tensor_groups sweeps large buckets that the
+        // fast paths can't prove disjoint.
+        return std::nullopt;
+      }
+
+      for (const auto i : c10::irange(size)) {
+        for (const auto j : c10::irange(i)) {
+          if (!tensors_definitely_do_not_overlap<StaticMeta>(
+                  get_tensor(i), get_tensor(j))) {
+            return false;
+          }
+        }
+      }
+    }
+    return true;
+  }
+
+  // AOTAutograd rebuilds the views of a storage from one synthetic base, so
+  // inputs that shared a storage at compile time must still share one. A view
+  // moved onto another storage changes the partition only if it overlaps
+  // something there, which the partition check catches.
+  bool storage_groups_unchanged() const {
+    for (const auto& group : _expected_storage_groups) {
+      const c10::StorageImpl* storage = nullptr;
+      for (const auto k : c10::irange(group.size())) {
+        auto* obj = _inputs[group[k]];
+        if (!THPVariable_CheckExact(obj) && !THPVariable_Check(obj)) {
+          return false;
+        }
+        const auto* impl = THPVariable_Unpack(obj)
+                               .unsafeGetTensorImpl()
+                               ->unsafe_storage()
+                               .unsafeGetStorageImpl();
+        if (k == 0) {
+          storage = impl;
+        } else if (impl != storage) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  std::vector<std::vector<int64_t>> _expected_partition;
+  std::vector<std::vector<int64_t>> _expected_storage_groups;
+  std::vector<PyObject*> _inputs;
+  size_t _seen{0};
+
+  const bool _track_storages;
+  std::vector<const c10::StorageImpl*> _storages;
+  std::vector<const c10::StorageImpl*> _distinct_storages;
+};
+
+class STORAGE_OVERLAP_PARTITION : public RelationalGuard {
+ public:
+  STORAGE_OVERLAP_PARTITION(
+      RootGuardManager* root_guard_manager,
+      size_t input_index,
+      std::shared_ptr<StorageOverlapPartitionChecker> checker,
+      py::object verbose_code_parts,
+      py::object user_stack)
+      : RelationalGuard(
+            root_guard_manager,
+            std::move(verbose_code_parts),
+            std::move(user_stack)),
+        _input_index(input_index),
+        _checker(std::move(checker)) {}
+
+  bool check_nopybind(PyObject* value) override {
+    _checker->add(value, _input_index);
+    return _checker->maybe_check();
+  }
+
+  void reset_state() final {
+    _checker->reset(_input_index);
+  }
+
+ private:
+  size_t _input_index;
+  std::shared_ptr<StorageOverlapPartitionChecker> _checker;
 };
 
 /**
@@ -3355,6 +4300,11 @@ bool is_recording_dict_pointers(RootGuardManager* root);
 void record_dict_pointer(RootGuardManager* root, PyObject* dict_pointer);
 void record_tensor_pointer(RootGuardManager* root, PyObject* tensor_pointer);
 void record_tensor_metadata(RootGuardManager* root, PyObject* tensor_pointer);
+using RecordedDictTagGuard = std::pair<std::shared_ptr<LeafGuard>, PyObject*>;
+void record_dict_tag_guard(
+    RootGuardManager* root,
+    const std::shared_ptr<LeafGuard>& guard,
+    PyObject* dictionary);
 
 GuardManager* clone_guard_manager(
     GuardManager* from,
@@ -3533,18 +4483,18 @@ class GuardAccessor {
  *     int y = 2;
  *
  * At compile time
- * >> guard_mananger = GuardManager()
- * >> guard_mananger.x.add_lambda_guard(
+ * >> guard_manager = GuardManager()
+ * >> guard_manager.x.add_lambda_guard(
  *        lambda x: isinstance(x, Pair),
  *        lambda x: f"expected Pair, found {type(x)}"
  *    )
- * >> guard_mananger.x.add_lambda_guard(lambda x: x == 1, lambda x: f"found
+ * >> guard_manager.x.add_lambda_guard(lambda x: x == 1, lambda x: f"found
  * {x}, expected 1")
- * >> guard_mananger.y.add_lambda_guard(lambda x: x == 2, lambda x: f"found
+ * >> guard_manager.y.add_lambda_guard(lambda x: x == 2, lambda x: f"found
  * {x}, expected 2")
  *
  * At runtime
- * >> guard_mananger.check(Pair())
+ * >> guard_manager.check(Pair())
  *
  * At compile time we build the tree structure. When we do `guard_manager.x`,
  * it creates an AttrGuardAccessorNode, initializes a child guard manager with
@@ -3702,6 +4652,12 @@ class GuardManager {
     _tensor_metadata_pointers[value] = std::move(tensor_metadata);
   }
 
+  void stash_dict_tag_guards(
+      PyObject* value,
+      std::vector<RecordedDictTagGuard>&& guards) {
+    _dict_tag_guards[value] = std::move(guards);
+  }
+
   void disable_recursive_dict_tag_optimization() {
     dict_to_guard_managers.withLock([&](DictToGuardManagersMap& map) {
       disable_recursive_dict_tag_optimization(map);
@@ -3734,6 +4690,9 @@ class GuardManager {
       const py::function& clone_filter_fn) {
     for (const auto& guard : _leaf_guards) {
       cloned_mgr->_leaf_guards.emplace_back(guard);
+      if (std::dynamic_pointer_cast<ORDERED_DICT_ORDER_MATCH>(guard)) {
+        cloned_mgr->add_dict_tag_replay_guard(guard);
+      }
       if (std::shared_ptr<RelationalGuard> relational_guard =
               std::dynamic_pointer_cast<RelationalGuard>(guard)) {
         // Cloned roots do not own the dedicated NO_TENSOR_ALIASING replay
@@ -3892,6 +4851,18 @@ class GuardManager {
     return true;
   }
 
+  bool check_dict_tag_guards_fast(PyObject* value) {
+    auto it = _dict_tag_guards.find(value);
+    if (it != _dict_tag_guards.end()) {
+      for (auto& [guard, dictionary] : it->second) {
+        if (!guard->check_nopybind(dictionary)) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
   virtual bool check_nopybind(PyObject* value) {
     // -----------------------------------------------------------------------------
     // Recursive Dict‑Tag Matching
@@ -3964,7 +4935,8 @@ class GuardManager {
             std::optional<bool> no_tensor_aliasing_result =
                 check_no_tensor_aliasing_guards_fast(value);
             if (no_tensor_aliasing_result.has_value()) {
-              if (*no_tensor_aliasing_result) {
+              if (*no_tensor_aliasing_result &&
+                  check_dict_tag_guards_fast(value)) {
                 return true;
               }
               _disable_dict_tag_matching = true;
@@ -3992,6 +4964,11 @@ class GuardManager {
           record_dict_pointer(_root, value);
         } else if (_has_no_tensor_aliasing_guard) {
           record_tensor_pointer(_root, value);
+        }
+        // Dict tags do not capture linked order. Replay these leaves on tag
+        // hits.
+        for (const auto& guard : _dict_tag_replay_guards) {
+          record_dict_tag_guard(_root, guard, value);
         }
         // Tensor metadata can mutate in-place without changing dict tags.
         if (_is_immutable && THPVariable_Check(value)) {
@@ -4359,8 +5336,21 @@ class GuardManager {
   }
 
  protected:
+  void add_dict_tag_replay_guard(const std::shared_ptr<LeafGuard>& guard) {
+#if defined(Py_GIL_DISABLED) || !IS_PYTHON_3_12_PLUS
+    // Replay requires live watched dictionaries and the GIL. Python 3.11 has
+    // no watchers; a replacement can free the cached borrowed pointer.
+    _has_unoptimized_relational_guard = true;
+#else
+    _dict_tag_replay_guards.push_back(guard);
+#endif
+  }
+
   void record_leaf_guard_properties(
       const std::shared_ptr<LeafGuard>& leaf_guard) {
+    if (std::dynamic_pointer_cast<ORDERED_DICT_ORDER_MATCH>(leaf_guard)) {
+      add_dict_tag_replay_guard(leaf_guard);
+    }
     std::shared_ptr<RelationalGuard> relational_guard =
         std::dynamic_pointer_cast<RelationalGuard>(leaf_guard);
     if (relational_guard == nullptr) {
@@ -4434,6 +5424,11 @@ class GuardManager {
   std::unordered_map<PyObject*, std::vector<RecordedTensorMetadata>>
       _tensor_metadata_pointers;
   std::vector<WeakEntry> _tag_safe_entries;
+  std::vector<std::shared_ptr<LeafGuard>> _dict_tag_replay_guards;
+  // Ownership paths and watched dictionary tags protect these borrowed
+  // pointers.
+  std::unordered_map<PyObject*, std::vector<RecordedDictTagGuard>>
+      _dict_tag_guards;
 
   // 3.12+ related helper
   bool _dict_callback_installed = false;
@@ -4526,12 +5521,7 @@ class RootGuardManager : public GuardManager {
   // Fast check function.
   template <typename T>
   bool check_nopybind_template(T* value) { // borrowed ref
-    // Check [Note on GIL interaction with mutex lock] for details on why we
-    // need mutex and its interactions with GIL.
-    PyThreadState* _save = nullptr;
-    Py_UNBLOCK_THREADS; // ; is added to avoid clang-formatting
-    std::lock_guard<std::mutex> lock_guard(_lock);
-    Py_BLOCK_THREADS; // ; is added to avoid clang-formatting
+    auto lock_guard = acquire_lock();
 
     // Clean up dict pointer recording for tag safe roots
     reset_dict_tag_recording_variables();
@@ -4591,12 +5581,7 @@ class RootGuardManager : public GuardManager {
   // Fast check_verbose function.
   GuardDebugInfo check_verbose_nopybind(
       PyObject* value) override { // borrowed ref
-    // Check [Note on GIL interaction with mutex lock] for details on why we
-    // need mutex and its interactions with GIL.
-    PyThreadState* _save = nullptr;
-    Py_UNBLOCK_THREADS; // ; is added to avoid clang-formatting
-    std::lock_guard<std::mutex> lock_guard(_lock);
-    Py_BLOCK_THREADS; // ; is added to avoid clang-formatting
+    auto lock_guard = acquire_lock();
 
     // Get the local state. This will be used for TENSOR_MATCH guards.
     if (_init_local_state) {
@@ -4706,6 +5691,17 @@ class RootGuardManager : public GuardManager {
   // }
 
  private:
+  // Check [Note on GIL interaction with mutex lock] for details on why we
+  // need mutex and its interactions with GIL.
+  std::unique_lock<std::mutex> acquire_lock() {
+    std::unique_lock<std::mutex> lock(_lock, std::try_to_lock);
+    if (!lock.owns_lock()) {
+      py::gil_scoped_release no_gil;
+      lock.lock();
+    }
+    return lock;
+  }
+
   // Reset the state of all the relational guards on failure.
   void _reset_relational_guard_state() {
     for (auto& guard : _relational_guard_resetters) {
@@ -4726,6 +5722,7 @@ class RootGuardManager : public GuardManager {
     _recorded_dict_pointers.clear();
     _recorded_tensor_pointers.clear();
     _recorded_tensor_metadata.clear();
+    _recorded_dict_tag_guards.clear();
   }
 
   void stop_recording_dict_pointers(PyObject* value, bool result) {
@@ -4737,6 +5734,8 @@ class RootGuardManager : public GuardManager {
           value, _recorded_tensor_pointers);
       _current_tag_safe_root->stash_tensor_metadata(
           value, std::move(_recorded_tensor_metadata));
+      _current_tag_safe_root->stash_dict_tag_guards(
+          value, std::move(_recorded_dict_tag_guards));
     }
     reset_dict_tag_recording_variables();
   }
@@ -4764,6 +5763,12 @@ class RootGuardManager : public GuardManager {
             tensor,
             coor_device_index_is_current(_compile_on_one_rank, tensor)),
     });
+  }
+
+  void record_dict_tag_guard(
+      const std::shared_ptr<LeafGuard>& guard,
+      PyObject* dictionary) {
+    _recorded_dict_tag_guards.emplace_back(guard, dictionary);
   }
 
   // Whether this graph was traced with compile_on_one_rank. Set from Python
@@ -4811,9 +5816,10 @@ class RootGuardManager : public GuardManager {
   // instructions). Thread 2 here can decide to release the GIL. Thread 1 can
   // acquire GIL and reach the mutex, where it will wait forever.
   //
-  // To avoid this, each thread releases the GIL before acquiring the mutex and
-  // then acquires the GIL again after acquiring the mutex lock by using
-  // Py_BLOCK_THREADS and Py_UNBLOCK_THREADS. This avoids the deadlock.
+  // To avoid this, a thread that finds the mutex held releases the GIL while
+  // waiting for it, and acquires the GIL again after acquiring the mutex. An
+  // uncontended try_lock never blocks, so it can keep the GIL. This avoids the
+  // deadlock without a GIL handoff on every check.
   std::mutex _lock;
 
   // We init LocalState only when this flag it set. This flag is set during
@@ -4831,6 +5837,7 @@ class RootGuardManager : public GuardManager {
   GuardManager* _current_tag_safe_root{nullptr};
   std::vector<std::pair<PyObject*, uint64_t>> _recorded_dict_pointers;
   std::vector<py::weakref> _recorded_tensor_pointers;
+  std::vector<RecordedDictTagGuard> _recorded_dict_tag_guards;
   std::vector<RecordedTensorMetadata> _recorded_tensor_metadata;
 };
 
@@ -4902,11 +5909,6 @@ class DictGuardManager : public GuardManager {
       return false;
     }
 
-    // Early return
-    if (_size == 0) {
-      return true;
-    }
-
     // Invokes the base class's check_nopybind method. We permit a limited set
     // of leaf guards and accessors within the DictGuardManager framework.
     // Integrating certain guards or accessors directly within the
@@ -4919,6 +5921,11 @@ class DictGuardManager : public GuardManager {
       _fail_count += 1;
       // No need to shuffle the child guards, just return.
       return false;
+    }
+
+    // Early return
+    if (_size == 0) {
+      return true;
     }
 
     PyObject *key = nullptr, *value = nullptr;
@@ -4960,11 +5967,6 @@ class DictGuardManager : public GuardManager {
           false, "len(" + get_source() + ") != " + std::to_string(_size), 0);
     }
 
-    // Early return
-    if (_size == 0) {
-      return GuardDebugInfo(true, 0);
-    }
-
     // Invokes the base class's check_nopybind method. We permit a limited set
     // of leaf guards and accessors within the DictGuardManager framework.
     // Integrating certain guards or accessors directly within the
@@ -4975,6 +5977,11 @@ class DictGuardManager : public GuardManager {
     // than embedding these functionalities within the DictGuardManager itself.
     GuardDebugInfo debug_info = GuardManager::check_verbose_nopybind(obj);
     if (!debug_info.result) {
+      return debug_info;
+    }
+
+    // Early return
+    if (_size == 0) {
       return debug_info;
     }
 
@@ -5285,6 +6292,13 @@ void record_tensor_pointer(RootGuardManager* root, PyObject* tensor_pointer) {
   root->record_tensor_pointer(tensor_pointer);
 }
 
+void record_dict_tag_guard(
+    RootGuardManager* root,
+    const std::shared_ptr<LeafGuard>& guard,
+    PyObject* dictionary) {
+  root->record_dict_tag_guard(guard, dictionary);
+}
+
 void record_tensor_metadata(RootGuardManager* root, PyObject* tensor_pointer) {
   root->record_tensor_metadata(tensor_pointer);
 }
@@ -5332,8 +6346,7 @@ class TORCH_FUNCTION_MODE_STACK : public LeafGuard {
     }
 
     for (int64_t idx = 0; (size_t)idx < len; idx++) {
-      std::shared_ptr<c10::SafePyObject> mode =
-          at::impl::PythonTorchFunctionTLS::get_stack_at(idx);
+      const auto& mode = at::impl::PythonTorchFunctionTLS::get_stack_at(idx);
 
       PyTypeObject* mode_type = Py_TYPE(mode->ptr(getPyInterpreter()));
       if (mode_type != _ref_stack.at(idx)) {
@@ -6300,7 +7313,7 @@ class TensorPropertyGuardAccessor : public GuardAccessor {
     if (!THPVariable_CheckExact(obj) && !THPVariable_Check(obj)) {
       return false;
     }
-    at::Tensor tensor = THPVariable_Unpack(obj);
+    const at::Tensor& tensor = THPVariable_Unpack(obj);
     std::optional<int64_t> opt_value;
     if (_prop == TensorProperty::SIZE) {
       if (_index >= tensor.dim()) {
@@ -6335,7 +7348,7 @@ class TensorPropertyGuardAccessor : public GuardAccessor {
     if (!THPVariable_CheckExact(obj) && !THPVariable_Check(obj)) {
       return GuardDebugInfo(false, "not a tensor" + get_source(), 0);
     }
-    at::Tensor tensor = THPVariable_Unpack(obj);
+    const at::Tensor& tensor = THPVariable_Unpack(obj);
     std::optional<int64_t> opt_value;
     if (_prop == TensorProperty::SIZE) {
       if (_index >= tensor.dim()) {
@@ -7645,6 +8658,36 @@ void install_storage_overlapping_guard(
       /* overlapping= */ false);
 }
 
+void install_storage_overlap_partition_guard(
+    const py::list& guard_managers,
+    const py::object& expected_partition,
+    const py::object& expected_storage_groups,
+    const py::object& verbose_code_parts,
+    const py::object& user_stack) {
+  if (guard_managers.empty()) {
+    return;
+  }
+
+  std::shared_ptr<StorageOverlapPartitionChecker> checker =
+      std::make_shared<StorageOverlapPartitionChecker>(
+          guard_managers.size(),
+          py::cast<std::vector<std::vector<int64_t>>>(expected_partition),
+          py::cast<std::vector<std::vector<int64_t>>>(expected_storage_groups));
+
+  for (const auto i : c10::irange(guard_managers.size())) {
+    auto* guard_manager = py::cast<GuardManager*>(guard_managers[i]);
+    std::shared_ptr<RelationalGuard> guard =
+        std::make_shared<STORAGE_OVERLAP_PARTITION>(
+            guard_manager->get_root(),
+            i,
+            checker,
+            verbose_code_parts,
+            user_stack);
+    guard_manager->get_root()->add_relational_guard_resetter(guard);
+    guard_manager->add_leaf_guard(guard);
+  }
+}
+
 C10_DIAGNOSTIC_PUSH_AND_IGNORED_IF_DEFINED("-Wdeprecated-volatile")
 char flush_cache_by_eviction() {
   constexpr size_t evict_size = 32 * 1024 * 1024;
@@ -7776,7 +8819,7 @@ PyObject* torch_c_dynamo_guards_init() {
   if (PyType_Ready(&GlobalStateGuardType) < 0)
     return nullptr;
 
-  static std::array<PyMethodDef, 14> _methods{
+  static std::array<PyMethodDef, 16> _methods{
       {{"check_type_id",
         castPyCFunctionFast(check_type_id),
         METH_FASTCALL,
@@ -7817,6 +8860,14 @@ PyObject* torch_c_dynamo_guards_init() {
         nullptr},
        {"_empty_strided_mtia",
         castPyCFunctionFast(_empty_strided_mtia),
+        METH_FASTCALL,
+        nullptr},
+       {"_empty_strided_mps",
+        castPyCFunctionFast(_empty_strided_mps),
+        METH_FASTCALL,
+        nullptr},
+       {"_alloc_from_pool",
+        castPyCFunctionFast(_alloc_from_pool),
         METH_FASTCALL,
         nullptr},
        {"_reinterpret_tensor",
@@ -7931,6 +8982,18 @@ PyObject* torch_c_dynamo_guards_init() {
       py_m, "LAMBDA_GUARD")
       .def(py::init<RootGuardManager*, py::function, py::list, py::object>())
       .def("__call__", &LAMBDA_GUARD::check);
+  py::class_<
+      ORDERED_DICT_ORDER_MATCH,
+      LeafGuard,
+      std::shared_ptr<ORDERED_DICT_ORDER_MATCH>>(
+      py_m, "ORDERED_DICT_ORDER_MATCH")
+      .def(py::init<
+           RootGuardManager*,
+           std::vector<Py_ssize_t>,
+           py::list,
+           py::object>())
+      .def("__call__", &ORDERED_DICT_ORDER_MATCH::check);
+  py_m.def("ordered_dict_keys", ordered_dict_keys);
   py::class_<TYPE_MATCH, LeafGuard, std::shared_ptr<TYPE_MATCH>>(
       py_m, "TYPE_MATCH")
       .def(py::init<RootGuardManager*, py::object, py::list, py::object>())
@@ -8112,6 +9175,12 @@ PyObject* torch_c_dynamo_guards_init() {
       std::shared_ptr<STORAGE_OVERLAPPING>>(py_m, "STORAGE_OVERLAPPING");
   // NOLINTNEXTLINE(bugprone-unused-raii)
   py::class_<
+      STORAGE_OVERLAP_PARTITION,
+      RelationalGuard,
+      std::shared_ptr<STORAGE_OVERLAP_PARTITION>>(
+      py_m, "STORAGE_OVERLAP_PARTITION");
+  // NOLINTNEXTLINE(bugprone-unused-raii)
+  py::class_<
       SYMBOLIC_SHAPE_GUARD,
       RelationalGuard,
       std::shared_ptr<SYMBOLIC_SHAPE_GUARD>>(py_m, "SYMBOLIC_SHAPE_GUARD");
@@ -8288,6 +9357,19 @@ PyObject* torch_c_dynamo_guards_init() {
                 std::move(user_stack)));
           })
       .def(
+          "add_lambda_guard_no_args",
+          [](GuardManager& self,
+             py::object lambda,
+             py::object verbose_code_parts,
+             py::object user_stack) -> void {
+            self.add_leaf_guard(std::make_shared<LAMBDA_GUARD>(
+                self.get_root(),
+                std::move(lambda),
+                std::move(verbose_code_parts),
+                std::move(user_stack),
+                /*takes_value=*/false));
+          })
+      .def(
           "add_type_match_guard",
           [](GuardManager& self,
              py::object value,
@@ -8340,6 +9422,19 @@ PyObject* torch_c_dynamo_guards_init() {
                 std::move(user_stack)));
           })
       .def(
+          "add_fake_tensor_match_guard",
+          [](GuardManager& self,
+             bool expected,
+             py::object verbose_code_parts,
+             py::object user_stack) -> void {
+            SKIP_IF_GUARD_ALREADY_PRESENT("FAKE_TENSOR_MATCH");
+            self.add_leaf_guard(std::make_shared<FAKE_TENSOR_MATCH>(
+                self.get_root(),
+                expected,
+                std::move(verbose_code_parts),
+                std::move(user_stack)));
+          })
+      .def(
           "add_true_match_guard",
           [](GuardManager& self,
              py::object verbose_code_parts,
@@ -8384,6 +9479,19 @@ PyObject* torch_c_dynamo_guards_init() {
             self.add_leaf_guard(std::make_shared<LENGTH_CHECK>(
                 self.get_root(),
                 std::move(value),
+                std::move(verbose_code_parts),
+                std::move(user_stack)));
+          })
+      .def(
+          "add_ordered_dict_order_guard",
+          [](GuardManager& self,
+             std::vector<Py_ssize_t> order,
+             py::object verbose_code_parts,
+             py::object user_stack) -> void {
+            SKIP_IF_GUARD_ALREADY_PRESENT("ORDERED_DICT_ORDER_MATCH");
+            self.add_leaf_guard(std::make_shared<ORDERED_DICT_ORDER_MATCH>(
+                self.get_root(),
+                std::move(order),
                 std::move(verbose_code_parts),
                 std::move(user_stack)));
           })
@@ -8441,6 +9549,18 @@ PyObject* torch_c_dynamo_guards_init() {
              py::object user_stack) -> void {
             self.add_leaf_guard(std::make_shared<DEFAULT_DEVICE>(
                 self.get_root(),
+                std::move(verbose_code_parts),
+                std::move(user_stack)));
+          })
+      .def(
+          "add_fx_annotation_guard",
+          [](GuardManager& self,
+             py::object expected,
+             py::object verbose_code_parts,
+             py::object user_stack) -> void {
+            self.add_leaf_guard(std::make_shared<FX_ANNOTATION>(
+                self.get_root(),
+                std::move(expected),
                 std::move(verbose_code_parts),
                 std::move(user_stack)));
           })
@@ -9126,6 +10246,20 @@ PyObject* torch_c_dynamo_guards_init() {
       .def("add_dict_length_check_guard", &DictGuardManager::skip_adding_guard)
       // Permitted leaf guards
       .def(
+          "add_ordered_dict_order_guard",
+          [](DictGuardManager& self,
+             std::vector<Py_ssize_t> order,
+             py::object verbose_code_parts,
+             py::object user_stack) -> void {
+            SKIP_IF_GUARD_ALREADY_PRESENT("ORDERED_DICT_ORDER_MATCH");
+            self.add_permitted_leaf_guard(
+                std::make_shared<ORDERED_DICT_ORDER_MATCH>(
+                    self.get_root(),
+                    std::move(order),
+                    std::move(verbose_code_parts),
+                    std::move(user_stack)));
+          })
+      .def(
           "add_dict_contains_guard",
           [](DictGuardManager& self,
              bool contains,
@@ -9207,6 +10341,9 @@ PyObject* torch_c_dynamo_guards_init() {
   py_m.def(
       "install_storage_overlapping_guard", install_storage_overlapping_guard);
   py_m.def(
+      "install_storage_overlap_partition_guard",
+      install_storage_overlap_partition_guard);
+  py_m.def(
       "compute_overlapping_tensors",
       [](const std::vector<Tensor> tensors, bool symbolic) {
         // Pick the correct Meta class, depending on whether we are
@@ -9219,6 +10356,18 @@ PyObject* torch_c_dynamo_guards_init() {
       },
       py::arg("tensors"),
       py::arg("symbolic") = true);
+  py_m.def(
+      "compute_overlapping_tensor_groups",
+      [](const std::vector<Tensor> tensors, bool symbolic) {
+        if (symbolic) {
+          return compute_overlapping_tensor_groups<DynamicMeta>(tensors);
+        } else {
+          return compute_overlapping_tensor_groups<StaticMeta>(tensors);
+        }
+      },
+      py::arg("tensors"),
+      py::arg("symbolic") = true);
+  py_m.attr("overlap_sweep_min_bucket_size") = kSweepMinBucketSize;
   py_m.def("install_symbolic_shape_guard", install_symbolic_shape_guard);
   py_m.def("profile_guard_manager", profile_guard_manager);
 

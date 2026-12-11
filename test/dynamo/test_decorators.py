@@ -174,6 +174,75 @@ class DecoratorTests(PytreeRegisteringTestCase):
             self.assertEqual(inner(x), x + 1)
             self.assertEqual(inner(x), x + 1)
 
+    def test_compiled_graph_honors_eager_on_recompile_stance(self):
+        # Compiled graphs use a C disable wrapper; it must run the graph under
+        # the same callback as the Python disable() would for the stance.
+        callbacks = []
+
+        def backend(gm, example_inputs):
+            def compiled_fn(*args):
+                callbacks.append(torch._C._dynamo.eval_frame.get_eval_frame_callback())
+                return gm(*args)
+
+            return compiled_fn
+
+        @torch.compile(backend=backend)
+        def fn(x):
+            return x + 1
+
+        x = torch.randn(4)
+        fn(x)
+        with torch.compiler.set_stance("eager_on_recompile"):
+            fn(x)
+        fn(x)
+
+        self.assertEqual(callbacks, [None, False, None])
+
+    def test_compiled_graph_module_runs_hooks(self):
+        # A backend may return an nn.Module; disable() must still call it via
+        # Module.__call__ so its hooks run.
+        hook_calls = []
+
+        def backend(gm, example_inputs):
+            gm.register_forward_hook(lambda *args: hook_calls.append(1))
+            return gm
+
+        @torch.compile(backend=backend)
+        def fn(x):
+            return x + 1
+
+        fn(torch.randn(4))
+        fn(torch.randn(4))
+
+        self.assertEqual(len(hook_calls), 2)
+
+    def test_compiled_graph_wrapped_module_runs_hooks(self):
+        # Same as above, but the backend returns a non-Module wrapper around a
+        # Module whose forward does not go through __call__.
+        hook_calls = []
+
+        class Inner(torch.nn.Module):
+            def __init__(self, gm):
+                super().__init__()
+                self.gm = gm
+
+            def forward(self, *args):
+                return self.gm.forward(*args)
+
+        def backend(gm, example_inputs):
+            inner = Inner(gm)
+            inner.register_forward_hook(lambda *args: hook_calls.append(1))
+            return torch._dynamo.disable(inner, recursive=False)
+
+        @torch.compile(backend=backend)
+        def fn(x):
+            return x + 1
+
+        fn(torch.randn(4))
+        fn(torch.randn(4))
+
+        self.assertEqual(len(hook_calls), 2)
+
     def test_disable_ignores_outer_wraps(self):
         def orig_inner():
             pass
@@ -327,6 +396,17 @@ class DecoratorTests(PytreeRegisteringTestCase):
         x, y, z = torch.randn(2), torch.randn(2, 2), torch.randn(2, 2, 2)
         opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
         self.assertEqual(opt_fn(x, y, z), fn(x, y, z))
+
+    def test_internal_pytree_helper_ignores_allow_in_graph(self):
+        from torch.utils import _pytree
+
+        def fn(x):
+            return x + (1 if _pytree.tree_is_leaf(x) else 2)
+
+        self._override_trace_rule(_pytree._get_node_type)
+        x = torch.ones(2)
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(opt_fn(x), fn(x))
 
     @torch._dynamo.config.patch(specialize_int=False, assume_static_by_default=False)
     def test_computed_lazy_operator_ignores_disallow_in_graph(self):
@@ -2469,6 +2549,26 @@ Detected recompile when torch.compile stance is 'fail_on_recompile'. filename: '
 
         res = g6(inp)
         self.assertEqual(res, inp + 1)
+
+    def test_dont_skip_tracing_respects_disallow_in_graph(self):
+        cnts = torch._dynamo.testing.CompileCounter()
+
+        @torch._dynamo.dont_skip_tracing
+        def inner(x):
+            return torch.sub(x, 1)
+
+        @torch.compile(backend=cnts)
+        def fn(x):
+            return inner(x) + 1
+
+        torch._dynamo.disallow_in_graph(torch.sub)
+        try:
+            fn(torch.randn(3))
+        finally:
+            torch._dynamo.allow_in_graph(torch.sub)
+
+        self.assertEqual(cnts.frame_count, 1)
+        self.assertEqual(cnts.op_count, 1)
 
     def test_patch_dynamo_config_errors(self):
         @torch.compile(backend="eager")

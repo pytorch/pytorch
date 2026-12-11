@@ -16,6 +16,7 @@ namespace at::native {
 
 namespace {
 
+#if defined(USE_ROCM) && (ROCM_VERSION >= 70200)
 bool is_cuda_caching_allocator_tensor(const Tensor& self) {
   auto* cuda_allocator = c10::cuda::CUDACachingAllocator::get();
   if (cuda_allocator == nullptr) {
@@ -24,8 +25,18 @@ bool is_cuda_caching_allocator_tensor(const Tensor& self) {
   // SymmMem/NVSHMEM/rocSHMEM tensors are typically backed by custom
   // from_blob-style deleters, so this check filters them out and keeps
   // the direct dereference path limited to allocator-managed CUDA memory.
-  return self.storage().data_ptr().get_deleter() == cuda_allocator->raw_deleter();
+  // MemPool custom allocators (e.g. ncclMemAlloc with cuMem) share the
+  // deleter but map memory themselves, possibly without host access. HIP
+  // cannot tell us whether the host may read a VMM mapping (hipMemGetAccess
+  // rejects host locations, https://github.com/ROCm/rocm-systems/issues/17614),
+  // and treating every VMM mapping as unreadable would also send expandable
+  // segments down the slower memcpy path, so ask the native allocator instead.
+  const auto& data_ptr = self.storage().data_ptr();
+  return data_ptr.get_deleter() == cuda_allocator->raw_deleter() &&
+      c10::cuda::CUDACachingAllocator::isMappedByNativeAllocator(
+          data_ptr.get());
 }
+#endif
 
 template <typename scalar_t>
 void _local_scalar_dense_cuda_impl(const Tensor& self, Scalar& r) {
@@ -38,7 +49,7 @@ void _local_scalar_dense_cuda_impl(const Tensor& self, Scalar& r) {
 #if ROCM_VERSION < 71400
     hipStreamCaptureStatus captureStatus;
     C10_CUDA_CHECK(hipStreamGetCaptureInfo(stream, &captureStatus, nullptr));
-    if (C10_LIKELY(captureStatus == hipStreamCaptureStatusNone)) {
+    if (captureStatus == hipStreamCaptureStatusNone) [[likely]] {
       at::cuda::stream_synchronize(stream);
       r = Scalar(*self.template const_data_ptr<scalar_t>());
     } else {
