@@ -80,8 +80,10 @@ class FSDPStateContext(Generic[_StateType]):
         # Parameters of the root module that FSDP does not manage, e.g. those
         # in ignored_params
         self.non_fsdp_params: list[nn.Parameter] = []
-        # Gradients that reduce_buffers_in_current_stream allocated on
-        # held_grads_stream, held while hooks may free them
+        # Gradients that reduce_buffers_in_current_stream allocated, held while
+        # hooks may free them. held_grads_stream is the current stream at the
+        # check; releasing to it assumes backward runs on the same stream in
+        # every iteration.
         self.held_grads: list[torch.Tensor] = []
         self.held_grads_stream: torch.Stream | None = None
 
