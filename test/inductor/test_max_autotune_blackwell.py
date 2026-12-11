@@ -1379,6 +1379,10 @@ class TestBlackwellTMALoadFusion(TestCase):
         with tl.load, as autoWS can hang on it with a TMA-loaded epilogue
         input; with two K tiles the bias is TMA-loaded."""
 
+        if not (has_meta_ws() and has_two_ctas()):
+            self.skipTest("Need Meta Triton with AutoWS and two-CTA dot support")
+        from triton import knobs
+
         def fn(bias, x, W):
             return torch.addmm(bias, x, W.T)
 
@@ -1387,38 +1391,32 @@ class TestBlackwellTMALoadFusion(TestCase):
         W = torch.randn(N, K, dtype=torch.bfloat16, device=GPU_TYPE)
         bias = torch.randn(N, dtype=torch.bfloat16, device=GPU_TYPE)
         test_config = BlackwellGPUGemmConfig(
-            128, 128, 64, 3, 4, two_ctas=True, warp_specialize=False, flatten=False
+            128, 128, 64, 3, 4, warp_specialize=True, flatten=False
         )
-        from torch._inductor.heuristics.template.registry import get_template_heuristic
-
-        keys = [
-            ("triton::blackwell_ws_persistent_tma", "cuda", "mm"),
-            ("triton::blackwell_ws_persistent_tma", "cuda", "addmm"),
-        ]
-        orig = {}
-        for key in keys:
-            h = get_template_heuristic(*key)
-            orig[key] = h.mm_configs
-            h.mm_configs = [test_config]
-        try:
-            with config.patch(
-                {
-                    "max_autotune": True,
-                    "max_autotune_gemm_backends": "TRITON",
-                    "triton.enable_persistent_tma_matmul": True,
+        # The template heuristic snapshots the compiler knob at import time.
+        with (
+            knobs.nvidia.scope(),
+            mock.patch("torch._inductor.heuristics.template.triton.USE_META_WS", True),
+        ):
+            knobs.nvidia.use_meta_ws = True
+            actual, code = self._run_with_mm_config(
+                fn,
+                (bias, x, W),
+                test_config,
+                autows=(1, True),
+                dynamic=False,
+                compile_threads=1,
+                max_autotune_gemm_search_space="DEFAULT",
+                **{
+                    "triton.enable_template_autows": True,
+                    "triton.enable_template_tma_store": True,
                     "triton.enable_tma_load_for_template_epilogue": True,
-                    "triton.enable_template_tma_store": False,
                     "triton.enable_host_side_tma": False,
-                    "test_configs.autotune_choice_name_regex": "blackwell_ws_persistent_tma",
-                }
-            ):
-                actual, code = run_and_get_code(torch.compile(fn), bias, x, W)
-        finally:
-            for key, configs in orig.items():
-                if key in _HEURISTIC_CACHE:
-                    _HEURISTIC_CACHE[key].mm_configs = configs
+                },
+            )
         torch.testing.assert_close(actual, fn(bias, x, W), atol=1e-1, rtol=1e-1)
-        self.assertIn("TWO_CTAS", code[0])
+        self.assertIn("USE_META_WS : tl.constexpr = True", code[0])
+        self.assertIn("TWO_CTAS : tl.constexpr = True", code[0])
         loads = re.search(r"tma_descriptor\d+\.load\(\[", code[0]) is not None
         self.assertEqual(loads, K > 64, code[0])
 
@@ -2157,6 +2155,44 @@ class TestBlackwellTMALoadFusion(TestCase):
         not has_datacenter_blackwell_tma_device(),
         "Need Blackwell with device-side TMA support in Triton",
     )
+    @parametrize("dim", (0, 1))
+    @parametrize("writer", ("transpose", "row_blocks", "in_row"))
+    def test_blackwell_mm_reduction_epilogue_permuted_writer(
+        self, writer: str, dim: int
+    ):
+        """A reduction of an epilogue result that an epilogue node stores
+        permuted stays unfused: in the epilogue it would get the value at the
+        tile element in flight, not the permuted element it loads. A transpose
+        with M == N even has the normalized dependencies of an in-place write."""
+        M, N = (128, 128) if writer == "transpose" else (256, 128)
+        d = torch.randint(-1, 2, (M, N), device=GPU_TYPE).float()
+        w = torch.randint(-2, 3, (M, N), device=GPU_TYPE).float()
+        permute = {
+            "transpose": lambda q: q.t().contiguous(),
+            "row_blocks": lambda q: q.view(M // 8, 8, N).permute(1, 0, 2).reshape(M, N),
+            "in_row": lambda q: q.view(M, N // 8, 8).permute(0, 2, 1).reshape(M, N),
+        }[writer]
+
+        def fn(a, b):
+            p = permute((a @ b).float() + d)
+            return p, (p * w).sum(dim)
+
+        kernels, _ = self._run_reduction(
+            fn,
+            M,
+            128,
+            N,
+            BlackwellGPUGemmConfig(128, 128, 64, 3, 8),
+            **{"triton.template_reduction_epilogue": True, "split_reductions": False},
+        )
+        self.assertTrue(
+            any(k.startswith(("triton_red", "triton_per")) for k in kernels), kernels
+        )
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
     def test_blackwell_mm_col_reduction_epilogue_split_without_mix_order(self):
         """A split column reduction fuses whole with mix-order reduction off,
         since the split is recorded whenever reduction epilogues are on."""
@@ -2338,7 +2374,9 @@ class TestBlackwellTMALoadFusion(TestCase):
             ),
             tol=1e-5 if "mean" in op else 0,
             lo=1,
-            **{"triton.template_reduction_epilogue": True},
+            # torchTLX's reduction epilogue would take center from the native
+            # template under test; facebookexperimental/triton#5725 fixes that.
+            **{"triton.template_reduction_epilogue": True, "triton.tlx_mode": None},
         )
         # The reductions fuse; nodes reading their finished results run after.
         after = op in ("mean", "mean_and_sqmean", "center")
@@ -2807,6 +2845,34 @@ class TestBlackwellTMALoadFusion(TestCase):
             N,
             test_config,
             tol=0 if case.startswith("stat_") else 1e-5,
+            **{"triton.template_reduction_epilogue": True},
+        )
+        self.assertTrue(
+            any(k.startswith(("triton_red", "triton_per")) for k in kernels), kernels
+        )
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
+    def test_blackwell_mm_reduction_epilogue_two_pass_transposed_writer(self):
+        """A row reduction that reads a row result back stays unfused when it
+        also reads an epilogue result another epilogue node stores transposed
+        (see test_blackwell_mm_reduction_epilogue_permuted_writer)."""
+        d = torch.randint(-1, 2, (128, 128), device=GPU_TYPE).float()
+
+        def fn(a, b):
+            c = (a @ b).float()
+            p = (c + d).t().contiguous()
+            return p, (p - c.mean(1, keepdim=True)).sum(1)
+
+        kernels, _ = self._run_reduction(
+            fn,
+            128,
+            128,
+            128,
+            BlackwellGPUGemmConfig(128, 128, 64, 3, 8),
+            tol=1e-5,
             **{"triton.template_reduction_epilogue": True},
         )
         self.assertTrue(
@@ -3754,6 +3820,36 @@ class TestBlackwellBMMReductionEpilogue(TestCase):
         not has_datacenter_blackwell_tma_device(),
         "Need Blackwell with device-side TMA support in Triton",
     )
+    @parametrize("dim", (-1, -2))
+    def test_blackwell_bmm_reduction_epilogue_permuted_writer(self, dim: int):
+        """A reduction of an epilogue result that an epilogue node stores
+        permuted within each batch stays unfused (see
+        test_blackwell_mm_reduction_epilogue_permuted_writer)."""
+        w = torch.randint(-2, 3, (4, 256, 128), device=GPU_TYPE).float()
+
+        def fn(a, b, d):
+            B, M, N = d.shape
+            q = torch.bmm(a, b).float() + d
+            p = q.view(B, M, N // 8, 8).permute(0, 1, 3, 2).reshape(B, M, N)
+            return p, (p * w).sum(dim)
+
+        kernels, _ = self._run_bmm_reduction(
+            fn,
+            4,
+            256,
+            128,
+            128,
+            BlackwellBMMConfig(128, 128, 64, 3, 8),
+            extra_input=True,
+        )
+        self.assertTrue(
+            any(k.startswith(("triton_red", "triton_per")) for k in kernels), kernels
+        )
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
     @parametrize("op", tuple(BMM_OPS))
     # M % BLOCK_M != 0, so tiles hold rows past each batch's M; N tails; one
     # and two tiles per batch; more tiles than SMs.
@@ -4576,9 +4672,11 @@ class TestBlackwellAutoWSConfigs(TestCase):
     @parametrize("num_warps", (2, 4))
     @parametrize("use_meta_ws", (False, True))
     @parametrize("supported", (False, True))
-    def test_smem_operand_ring_first(self, num_warps, use_meta_ws, supported):
+    @parametrize("enabled", (False, True))
+    def test_smem_operand_ring_first(self, num_warps, use_meta_ws, supported, enabled):
         # autoWS configs ask the memory planner to grow the MMA operand ring
-        # before the epilogue staging ring, when the Triton build supports it.
+        # before the epilogue staging ring, when the Triton build supports it,
+        # unless the config turns it off (it is on by default).
         mat1, mat2 = mock.Mock(), mock.Mock()
         mat1.get_dtype.return_value = torch.bfloat16
         mat2.get_dtype.return_value = torch.bfloat16
@@ -4594,7 +4692,11 @@ class TestBlackwellAutoWSConfigs(TestCase):
             "FLATTEN": False,
             "USE_META_WS": use_meta_ws,
         }
+        self.assertTrue(config.triton.blackwell_persistent_smem_operand_ring_first)
         with (
+            config.patch(
+                {"triton.blackwell_persistent_smem_operand_ring_first": enabled}
+            ),
             mock.patch.dict(BaseHeuristicSingleton._instances, clear=True),
             mock.patch(
                 "torch._inductor.heuristics.template.triton.has_smem_operand_ring_first",
@@ -4626,7 +4728,7 @@ class TestBlackwellAutoWSConfigs(TestCase):
         # num_warps < 4 turns warp specialization off for the config.
         self.assertEqual(
             configs[0]["SMEM_OPERAND_RING_FIRST"],
-            use_meta_ws and supported and num_warps >= 4,
+            enabled and use_meta_ws and supported and num_warps >= 4,
         )
 
     @parametrize("enabled", (False, True))
@@ -5731,6 +5833,37 @@ class TestBlackwellBMMTemplate(TestCase):
 
         def fn(a, b):
             return torch.bmm(a[:, :, :128], b)
+
+        offered, spy = self._offered_bmm_choices()
+        with (
+            spy,
+            config.patch(
+                {
+                    "max_autotune": True,
+                    "max_autotune_gemm_backends": "ATEN,TRITON",
+                    "triton.enable_persistent_tma_matmul": True,
+                    "compile_threads": 1,
+                }
+            ),
+        ):
+            actual = torch.compile(fn)(a, b)
+
+        self.assertTrue(offered)
+        self.assertFalse(any("blackwell_bmm" in c.name for c in offered))
+        torch.testing.assert_close(actual, fn(a, b), atol=1e-2, rtol=1e-2)
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
+    def test_tuned_bmm_blackwell_bmm_template_rejects_unaligned_offset(self):
+        """A slice whose storage offset isn't 16-byte aligned can't be a TMA
+        base; offering the template would fault with a misaligned address."""
+        a = torch.randn(4, 256, 136, device=GPU_TYPE, dtype=torch.bfloat16)
+        b = torch.randn(4, 128, 128, device=GPU_TYPE, dtype=torch.bfloat16)
+
+        def fn(a, b):
+            return torch.bmm(a[..., 1:129], b).float().sum(-1)
 
         offered, spy = self._offered_bmm_choices()
         with (

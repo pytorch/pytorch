@@ -630,6 +630,25 @@ def linear_loop_body(
     return body, x, r
 
 
+def epilogue_writes_in_place(node: scheduler.BaseSchedulerNode, name: str) -> bool:
+    """Whether the epilogue node that writes buffer name, which reduction node
+    reads, stores each element at its own index. A reduction in the epilogue
+    gets the value from registers, as computed at the tile element in flight,
+    whatever index it loads, so a writer storing elsewhere (e.g. transposed,
+    which normalized dependencies can't tell apart when M == N) would hand it
+    the wrong element."""
+    buf = node.scheduler.name_to_buf.get(name)
+    writer = buf.defining_op if buf is not None else None
+    if not isinstance(writer, scheduler.SchedulerNode) or writer.is_template():
+        return False
+    body, x, _ = linear_loop_body(writer)
+    writes = [dep for dep in body._writes if dep.name == name]
+    return bool(writes) and all(
+        isinstance(dep, MemoryDep) and sympy.expand(dep.index - x) == 0
+        for dep in writes
+    )
+
+
 def template_reduction_axis(
     node: scheduler.BaseSchedulerNode,
     template: ir.Buffer,
@@ -645,12 +664,17 @@ def template_reduction_axis(
     TritonTemplateKernel.codegen_tile_reduction_epilogue."""
     m, n = template_output_matrix(template)
 
+    # The template writes its output in place; see epilogue_writes_in_place.
+    def written_in_place(name):
+        return name == template.get_name() or epilogue_writes_in_place(node, name)
+
     def reads(node, is_valid):
         # A reduction that reads none of them (e.g. one over a template input)
         # isn't an epilogue, however its group happens to match.
         deps = [dep for dep in node.read_writes.reads if dep.name in produced]
         return bool(deps) and all(
-            isinstance(dep, MemoryDep) and is_valid(dep) for dep in deps
+            isinstance(dep, MemoryDep) and is_valid(dep) and written_in_place(dep.name)
+            for dep in deps
         )
 
     # Columns outermost, then rows in row-major order.
@@ -715,7 +739,10 @@ def template_reduction_axis(
         if deps and all(
             isinstance(dep, MemoryDep)
             and (
-                sympy.expand(dep.index - (r + n * x)) == 0
+                (
+                    sympy.expand(dep.index - (r + n * x)) == 0
+                    and written_in_place(dep.name)
+                )
                 or (sympy.expand(dep.index - x) == 0 and is_row_stat(dep.name))
             )
             for dep in deps
