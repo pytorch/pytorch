@@ -1385,6 +1385,12 @@ static void upsample_gen2d_aa_out_cuda_template(
   TensorArg input_arg{input_, "input_", 1}, output_arg{output, "output", 2};
   checkAllSameGPU("upsample_gen2d_aa_out_cuda", {input_arg, output_arg});
 
+  // An empty batch would otherwise launch the kernel with grid.z == 0, which
+  // fails with "invalid argument".
+  if (output.numel() == 0) {
+    return;
+  }
+
   // TODO: remove this when the cuda kernel is updated to support the channels_last memory format.
   // This is a temporary hack to prevent a silence correctness issue when calling this kernel
   // with tensors in channels_last format.
@@ -1484,6 +1490,12 @@ static void upsample_gen2d_aa_backward_out_cuda_template(
       grad_output_arg{grad_output_, "grad_output_", 2};
   checkAllSameGPU(
       "upsample_gen2d_backward_out_cuda", {grad_output_arg, grad_input_arg});
+
+  // An empty batch or channel dim would otherwise launch the kernel with
+  // grid.z == 0, which fails with "invalid argument".
+  if (grad_input.numel() == 0) {
+    return;
+  }
 
   int output_height = output_size[0];
   int output_width = output_size[1];
