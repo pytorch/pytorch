@@ -1,6 +1,7 @@
 # mypy: allow-untyped-defs
 from __future__ import annotations
 
+import atexit
 import contextlib
 import functools
 import logging
@@ -65,6 +66,11 @@ logger = logging.getLogger("torch.distributed.fsdp.fully_shard")
 
 _ModuleToHandleDict = dict[nn.Module, RemovableHandle]  # for state dict
 _GradInputs = TypeVarTuple("_GradInputs")
+
+# Weakrefs to the storages of handed-over sharded gradients. Each keeps its free
+# callback alive; clearing them at exit keeps the callbacks out of teardown.
+_grad_free_refs: set[weakref.ref[torch.UntypedStorage]] = set()
+atexit.register(_grad_free_refs.clear)
 
 
 """
@@ -352,11 +358,6 @@ class FSDPParamGroup:
         # physical block while this layer's AR or hook is still in flight. See
         # AllReduceState docstring and regression test PR #180900.
         self._all_reduce_state: AllReduceState | None = None
-        # Storages handed over as sharded gradients that already have a free
-        # finalizer, so a reused comm output buffer does not get one per step
-        self._guarded_storages: weakref.WeakSet[torch.UntypedStorage] = (
-            weakref.WeakSet()
-        )
 
     # Initialization #
     def _init_mp_dtypes(self) -> None:
@@ -843,6 +844,7 @@ class FSDPParamGroup:
                     all_reduce_input,
                     all_reduce_event,
                     self._partial_reduce_output,
+                    grad_alloc_streams,
                 ) = foreach_reduce(
                     fsdp_params_with_grad,
                     unsharded_grads,
@@ -873,7 +875,7 @@ class FSDPParamGroup:
                 self.comm_ctx._last_post_reduce_events[post_reduce_stream] = (
                     self._post_reduce_event
                 )
-                self._guard_grad_frees(new_grad_params, post_reduce_stream)
+                self._guard_grad_frees(new_grad_params, grad_alloc_streams)
                 self.comm_ctx.reduce_scatter_states.append(
                     ReduceScatterState(
                         reduce_scatter_input,
@@ -1103,18 +1105,30 @@ class FSDPParamGroup:
         self._all_reduce_state = None
 
     def _guard_grad_frees(
-        self, fsdp_params: list[FSDPParam], post_reduce_stream: torch.Stream
+        self,
+        fsdp_params: list[FSDPParam],
+        grad_alloc_streams: tuple[torch.Stream, ...],
     ) -> None:
         # User code reads the sharded gradients that this reduction set and the
         # post-accumulate-grad hooks kept, and frees them at a point FSDP does
         # not control (e.g. zero_grad). Reuse of a freed block is ordered, since
         # later allocations on its stream follow a wait on the current stream,
         # but a release of it (empty_cache, the out-of-memory retry) syncs only
-        # the allocation stream under expandable segments. A storage's finalizer
-        # runs just before its free, so use it to make the allocation streams
-        # wait on the freeing stream: the reduce-scatter stream for views of the
-        # reduce-scatter output, the post-reduce stream for cast or copied grads.
-        storages: list[torch.UntypedStorage] = []
+        # the allocation stream under expandable segments. A storage's weakref
+        # callback runs just before its free, so use it to make the streams that
+        # allocated the gradients wait on the freeing stream.
+        if not grad_alloc_streams:
+            return
+        device = self.device
+
+        # It must not capture self or a storage, which it would keep alive
+        def wait_for_freeing_stream(ref: weakref.ref[torch.UntypedStorage]) -> None:
+            _grad_free_refs.discard(ref)
+            event = torch.Event(device=device)
+            event.record(torch.accelerator.current_stream(device.index))
+            for stream in grad_alloc_streams:
+                event.wait(stream)
+
         last_storage = None
         for fsdp_param in fsdp_params:
             grad = fsdp_param.sharded_param.grad
@@ -1128,28 +1142,10 @@ class FSDPParamGroup:
             if storage is last_storage:
                 continue
             last_storage = storage
-            if storage in self._guarded_storages:
-                continue
-            self._guarded_storages.add(storage)
-            storages.append(storage)
-        if not storages:
-            return
-        rs_stream = self.comm_ctx.reduce_scatter_stream
-        allocation_streams = (rs_stream, post_reduce_stream)
-        if post_reduce_stream is rs_stream:
-            allocation_streams = (rs_stream,)
-        device = self.device
-
-        # The finalizers keep this alive until the storages die, so it must not
-        # capture self or a storage
-        def wait_for_freeing_stream() -> None:
-            event = torch.Event(device=device)
-            event.record(torch.accelerator.current_stream(device.index))
-            for stream in allocation_streams:
-                event.wait(stream)
-
-        for storage in storages:
-            weakref.finalize(storage, wait_for_freeing_stream).atexit = False
+            ref = weakref.ref(storage, wait_for_freeing_stream)
+            # A comm that reuses its output buffer hands over a guarded storage
+            if ref not in _grad_free_refs:
+                _grad_free_refs.add(ref)
 
     def _backward_prefetch(self) -> None:
         if self._training_state != TrainingState.PRE_BACKWARD:
