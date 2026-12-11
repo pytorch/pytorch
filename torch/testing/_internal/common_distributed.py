@@ -864,7 +864,7 @@ class MultiProcessTestCase(TestCase):
     def world_size(self) -> int:
         return DEFAULT_WORLD_SIZE
 
-    # Overridden by a cross-node launcher (TODO).
+    # Overridden by a cross-node launcher.
     # Otherwise the whole world is local and the local_rank is global rank.
     _local_world_size: int | None = None
     _local_rank: int | None = None
@@ -1828,7 +1828,7 @@ class MultiProcContinuousTest(TestCase):
     local_world_size: int = -2  # unset state
     # rank of the current process
     rank: int = -2  # unset state
-    # Node-local rank. Equal to rank in single node
+    # Node-local rank, set by _worker_loop alongside rank.
     local_rank: int = -2  # unset state
     # Rendezvous file
     rdvz_file: str | None = None
