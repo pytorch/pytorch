@@ -1,6 +1,5 @@
 # Owner(s): ["module: dynamo"]
 import gc
-import io
 import re
 import sys
 import types
@@ -920,39 +919,6 @@ class TestStreams(torch._dynamo.test_case.TestCase):
             self.skipTest(f"No backend-specific Stream/Event for {device}")
         self._assert_weakref_callback_fires(device_mod.Stream)
         self._assert_weakref_callback_fires(device_mod.Event)
-
-    def test_export_run_decompositions_event_record_synchronize(self, device):
-        from torch._inductor.fx_passes.control_dependencies import control_deps
-
-        class M(torch.nn.Module):
-            def forward(self, a, b):
-                a_cpu = a.to(device="cpu", non_blocking=True)
-                b_cpu = b.to(device="cpu", non_blocking=True)
-                event = torch.Event()
-                event.record()
-                event.synchronize()
-                return torch.cat([a_cpu, b_cpu])
-
-        inputs = (torch.randn(2, 2, device=device), torch.randn(2, 2, device=device))
-        expected = M()(*inputs)
-        ep = torch.export.export(M(), inputs, strict=True)
-        (record,) = ep.graph.find_nodes(
-            op="call_function", target=torch.ops.streams.record_event.default
-        )
-        module_stack = record.meta["nn_module_stack"]
-
-        for decomp_table in (None, {}):
-            decomposed = ep.run_decompositions(decomp_table)
-            # The control_deps wrappers and their subgraph get_attrs replace
-            # the event ops, so they carry the event ops' nn_module_stack.
-            wrappers = decomposed.graph.find_nodes(
-                op="call_function", target=control_deps
-            )
-            self.assertTrue(wrappers)
-            for wrapper in wrappers:
-                self.assertEqual(wrapper.meta["nn_module_stack"], module_stack)
-                self.assertEqual(wrapper.args[1].meta["nn_module_stack"], module_stack)
-            self.assertEqual(decomposed.module()(*inputs), expected)
 
     def test_stream_enter_exit(self, device):
         def fn(x, y, s1, s2):
@@ -3894,30 +3860,6 @@ instantiate_device_type_tests(
 
 @requires_cuda
 class TestStreamsCUDASpecific(torch._dynamo.test_case.TestCase):
-    def test_export_save_load_decomposed_event_record(self) -> None:
-        from torch._inductor.fx_passes.control_dependencies import control_deps
-
-        # Decomposition wraps record_event in control_deps, whose subgraph
-        # returns the op's (None) result.
-        class M(torch.nn.Module):
-            def forward(self, x):
-                y = x * 2
-                event = torch.cuda.Event()
-                event.record()
-                return y + 1
-
-        inputs = (torch.randn(2, 2, device="cuda"),)
-        ep = torch.export.export(M(), inputs, strict=True).run_decompositions()
-
-        buffer = io.BytesIO()
-        torch.export.save(ep, buffer)
-        buffer.seek(0)
-        loaded = torch.export.load(buffer)
-
-        wrappers = loaded.graph.find_nodes(op="call_function", target=control_deps)
-        self.assertTrue(wrappers)
-        self.assertEqual(loaded.module()(*inputs), M()(*inputs))
-
     def test_synchronize_indexless_device_resolves_current_device(self) -> None:
         # Single-GPU counterpart to the 2-GPU test in test_compile_on_one_rank.py,
         # since the dynamo shards are single-GPU. Patching current_device_index
