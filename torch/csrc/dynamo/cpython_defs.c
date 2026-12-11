@@ -1,12 +1,31 @@
 #include <torch/csrc/dynamo/cpython_defs.h>
 #include <torch/csrc/dynamo/cpython_includes.h>
 #include <torch/csrc/dynamo/debug_macros.h>
+#include <structmember.h>
 
 #if IS_PYTHON_3_11_PLUS && !IS_PYTHON_3_16_PLUS
 #define Py_BUILD_CORE
 #include <internal/pycore_dict.h>
 #undef Py_BUILD_CORE
 #endif
+
+PyObject* THP_PyObject_LookupMember(PyObject* obj, PyObject* name) {
+  if (!PyUnicode_CheckExact(name)) {
+    return NULL;
+  }
+  // Use CPython's invalidation-aware type cache without invoking getters.
+#if IS_PYTHON_3_13_PLUS
+  PyObject* member = _PyType_LookupRef(Py_TYPE(obj), name);
+#else
+  PyObject* member = Py_XNewRef(_PyType_Lookup(Py_TYPE(obj), name));
+#endif
+  if (member && Py_IS_TYPE(member, &PyMemberDescr_Type) &&
+      !(((PyMemberDescrObject*)member)->d_member->flags & PY_AUDIT_READ)) {
+    return member;
+  }
+  Py_XDECREF(member);
+  return NULL;
+}
 
 // Step through combined dict storage while the caller holds its critical section.
 int THP_PyDict_NextKeyMatches(

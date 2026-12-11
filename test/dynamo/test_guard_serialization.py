@@ -5939,7 +5939,7 @@ class TestGuardSerialization(TestGuardSerializationBase):
             holder.global_add = 2
         ref, loaded = self._test_serialization("SLOT_PRESENCE", fn, x, holder)
         for manager in (ref, loaded):
-            self.assertEqual(str(manager).count("LAMBDA_GUARD: ___slot_is_set"), 1)
+            self.assertEqual(str(manager).count("___slot_is_set"), 1)
         inputs = {"x": x, "obj": holder}
         self._test_check_fn(ref, loaded, inputs, True)
         if present:
