@@ -7285,34 +7285,6 @@ class GraphModule(torch.nn.Module):
         opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
         self.assertEqual(opt_fn(x), fn(x))
 
-    @parametrize("use_graph_break", [False, True])
-    def test_method_vt_reconstruct_sourceless(self, use_graph_break):
-        class Foo:
-            def meth(self):
-                return 7
-
-        def fn(x):
-            method = Foo().meth
-            value = x + 1
-            if use_graph_break:
-                torch._dynamo.graph_break()
-            return value + method(), method, method
-
-        counter = torch._dynamo.testing.CompileCounter()
-        compiled = torch.compile(fn, backend=counter, fullgraph=not use_graph_break)
-        x = torch.ones(2)
-        one = compiled(x)
-        two = compiled(x + 1)
-        for output, value in ((one, x), (two, x + 1)):
-            result, method, alias = output
-            self.assertEqual(result, value + 8)
-            self.assertIs(method.__func__, Foo.meth)
-            self.assertIsInstance(method.__self__, Foo)
-            self.assertIs(method, alias)
-        self.assertIsNot(one[1], two[1])
-        self.assertIsNot(one[1].__self__, two[1].__self__)
-        self.assertEqual(counter.frame_count, 2 if use_graph_break else 1)
-
     # generate_pycode cannot reconstruct a TensorPropertySource, which is what
     # a symbolic size input is sourced by; the dynamic_shapes variant therefore
     # cannot run this, with or without a method involved.
@@ -10935,9 +10907,15 @@ class DefaultsTests(torch._dynamo.test_case.TestCase):
         x = torch.ones(2)
         counter = torch._dynamo.testing.CompileCounter()
         self.assertEqual(torch.compile(fn, backend=counter)(h, x), fn(h, x))
-        # Methods of new objects reconstruct from their wrapper and receiver;
-        # methods of passed-in objects retain their attribute source (h.meth).
-        self.assertEqual(counter.frame_count, 2)
+        if built_in_graph:
+            # The method of an object built in the graph has no source, and
+            # WrapperUserMethodVariable cannot reconstruct it, so Dynamo runs
+            # the frame eagerly rather than rebuild it from the class dict.
+            self.assertEqual(counter.frame_count, 0)
+        else:
+            # Passed in, the method is reconstructed from its attribute source
+            # (h.meth): one graph before the break, one for the resumed call.
+            self.assertEqual(counter.frame_count, 2)
 
     @parametrize("built_in_graph", [True, False])
     def test_compiled_classmethod_call_graph_breaks(self, built_in_graph):

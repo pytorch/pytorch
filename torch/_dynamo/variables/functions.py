@@ -2047,21 +2047,15 @@ class UserMethodVariable(BaseUserFunctionVariable):  # noqa: RVT001
     def get_source(self) -> Source | None:
         return self.im_func.get_source()
 
-    def reconstruct(self, codegen: "PyCodegen") -> None:
-        codegen.add_push_null(lambda: codegen.load_import_from("types", "MethodType"))
-        codegen(self.im_func)
-        codegen(self.im_self)
-        codegen.extend_output(create_call_function(2, False))
-
     def reconstruct_pycode(self, codegen):
         # `source` denotes the bound method itself, which is the expression
         # that regenerates it. im_func's source is the plain function and
         # would drop the binding.
         if self.source:
             return self.source.reconstruct_pycode(codegen)
-        fn = self.im_func.reconstruct_pycode(codegen)
-        obj = self.im_self.reconstruct_pycode(codegen)
-        return f"__import__('types').MethodType({fn}, {obj})"
+        raise NotImplementedError(
+            "Python codegen not implemented for sourceless UserMethodVariable"
+        )
 
     def guard_as_python_constant(self) -> Any:
         # A bound method is rebuilt on every attribute access, so it has no
@@ -3752,19 +3746,6 @@ class WrapperUserMethodVariable(BaseUserFunctionVariable):
             )
         equal = same_obj.as_python_constant()
         return ConstantVariable.create(equal if op == "__eq__" else not equal)
-
-    def reconstruct(self, codegen: "PyCodegen") -> None:
-        codegen.add_push_null(lambda: codegen.load_import_from("types", "MethodType"))
-        codegen(self.fn)
-        codegen(self.obj)
-        codegen.extend_output(create_call_function(2, False))
-
-    def reconstruct_pycode(self, codegen):
-        if self.source:
-            return self.source.reconstruct_pycode(codegen)
-        fn = self.fn.reconstruct_pycode(codegen)
-        obj = self.obj.reconstruct_pycode(codegen)
-        return f"__import__('types').MethodType({fn}, {obj})"
 
     def tp_descr_get_impl(
         self,
