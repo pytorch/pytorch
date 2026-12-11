@@ -2172,6 +2172,15 @@
         "Use hash(x) if calling x's own hash implementation is intended.",
         "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
       ]
+    },
+    {
+      "Gb_type": "Unsupported unbound builtin __hash__ call",
+      "Context": "{self.fn.__name__}.__hash__({arg})",
+      "Explanation": "Dynamo cannot safely trace this explicit builtin type's __hash__ method.",
+      "Hints": [
+        "Use hash(x) if calling x's own hash implementation is intended.",
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
     }
   ],
   "GB0120": [
@@ -7803,6 +7812,17 @@
       "Hints": [
         "Run this OrderedDict operation outside the compiled region.",
         "For builtin view or reverse iteration behavior, call `OrderedDict.{operation}(mapping)`.",
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
+  "GB6579": [
+    {
+      "Gb_type": "OrderedDict move_to_end/popitem with non-constant last",
+      "Context": "OrderedDict.move_to_end/popitem",
+      "Explanation": "Dynamo cannot determine the truthiness of the `last` argument at trace time. CPython resolves `last` with PyObject_IsTrue and the truthiness decides which end of the OrderedDict to operate on. Flag type: {flag.python_type_name()}.",
+      "Hints": [
+        "Pass a compile-time constant for the `last` argument.",
         "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
       ]
     }
