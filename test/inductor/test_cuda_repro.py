@@ -2075,20 +2075,24 @@ class CudaReproTests(TestCase):
 
             torch._dynamo.reset()
             out = torch.compile(f, backend="inductor", fullgraph=True)(x)
-            if device_type == "cuda":
-                # cudnn eager peels the bias and rounds first; oneDNN fuses it
-                self.assertEqual(out, f(x), atol=1e-3, rtol=1e-3)
+            self.assertEqual(out, f(x), atol=1e-3, rtol=1e-3)
 
             _, codes = run_and_get_code(
                 torch.compile(f, backend="inductor", fullgraph=True), x
             )
         self.assertEqual(config.triton.descriptive_names, "original_aten")
+        full_code = "\n".join(codes)
         filtered = "\n".join(
             kernel
-            for kernel in "\n".join(codes).split("def triton_")
+            for kernel in full_code.split("def triton_")
             if kernel.split("(", 1)[0].startswith(("per_fused", "red_fused"))
         )
-        self.assertEqual(filtered.count(f".to(tl.{lowp_name})"), 1)
+        if TEST_XPU:
+            self.assertIn("extern_kernels.convolution(", full_code)
+            self.assertNotIn("bias=None", full_code)
+            self.assertEqual(filtered.count(f".to(tl.{lowp_name})"), 0)
+        else:
+            self.assertEqual(filtered.count(f".to(tl.{lowp_name})"), 1)
 
     @parametrize("lowp_dtype", [torch.bfloat16, torch.float16])
     @unittest.skipIf(not (TEST_CUDA or TEST_XPU), "requires CUDA or XPU")
@@ -2134,13 +2138,19 @@ class CudaReproTests(TestCase):
         # the saved output is materialized in a pointwise kernel, so match
         # conv-fused kernels; pure autocast to_copy kernels do not carry
         # "convolution" in their names
+        full_code = "\n".join(codes)
         filtered = "\n".join(
             kernel
-            for kernel in "\n".join(codes).split("def triton_")
+            for kernel in full_code.split("def triton_")
             if "convolution" in kernel.split("(", 1)[0]
         )
-        # exactly one round-trip: the saved-output truncation of the peeled add
-        self.assertEqual(filtered.count(f".to(tl.{lowp_name})"), 1)
+        if TEST_XPU:
+            self.assertIn("extern_kernels.convolution(", full_code)
+            self.assertNotIn("bias=None", full_code)
+            self.assertEqual(filtered.count(f".to(tl.{lowp_name})"), 0)
+        else:
+            # exactly one round-trip: the saved-output truncation of the peeled add
+            self.assertEqual(filtered.count(f".to(tl.{lowp_name})"), 1)
 
     @unittest.skipIf(not (TEST_CUDA or TEST_XPU), "requires CUDA or XPU")
     @config.patch(
@@ -2193,6 +2203,59 @@ class CudaReproTests(TestCase):
         code = "\n".join(codes)
         self.assertNotIn(".to(tl.bfloat16)", code)
         self.assertNotIn(".to(tl.float16)", code)
+
+    @parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+    @unittest.skipUnless(TEST_XPU, "XPU-only: verifies oneDNN fused conv bias")
+    def test_xpu_conv_keeps_bias_in_onednn(self, dtype):
+        torch.manual_seed(0)
+        conv = nn.Conv2d(32, 32, 3, padding=1, bias=True).to(
+            device=device_type, dtype=dtype, memory_format=torch.channels_last
+        )
+        x = torch.randn(4, 32, 16, 16, device=device_type, dtype=dtype).to(
+            memory_format=torch.channels_last
+        )
+        with torch.no_grad():
+            expected = conv(x)
+            opt_fn = torch.compile(conv, backend="inductor", fullgraph=True)
+            actual, codes = run_and_get_code(opt_fn, x)
+        code = "\n".join(codes)
+        self.assertEqual(actual, expected, atol=0, rtol=0)
+        self.assertIn("extern_kernels.convolution(", code)
+        self.assertNotIn("bias=None", code)
+        self.assertNotIn("def triton_", code)
+
+    @unittest.skipUnless(TEST_XPU, "XPU-only: verifies max_autotune conv bias handling")
+    def test_xpu_conv_bias_max_autotune(self):
+        torch.manual_seed(0)
+        conv = nn.Conv2d(32, 32, 3, padding=1, bias=True).to(
+            device=device_type,
+            dtype=torch.bfloat16,
+            memory_format=torch.channels_last,
+        )
+        x = torch.randn(4, 32, 16, 16, device=device_type, dtype=torch.bfloat16).to(
+            memory_format=torch.channels_last
+        )
+        with torch.no_grad():
+            expected = conv(x)
+            with config.patch(max_autotune=True, max_autotune_conv_backends="ATEN"):
+                torch._dynamo.reset()
+                actual, codes = run_and_get_code(
+                    torch.compile(conv, backend="inductor", fullgraph=True), x
+                )
+            code = "\n".join(codes)
+            self.assertEqual(actual, expected, atol=0, rtol=0)
+            self.assertIn("extern_kernels.convolution(", code)
+            self.assertNotIn("bias=None", code)
+            self.assertNotIn("def triton_", code)
+
+            with config.patch(
+                max_autotune=True, max_autotune_conv_backends="ATEN,TRITON"
+            ):
+                torch._dynamo.reset()
+                actual_triton = torch.compile(conv, backend="inductor", fullgraph=True)(
+                    x
+                )
+            self.assertEqual(actual_triton, expected, atol=2e-2, rtol=2e-2)
 
     @parametrize("lowp_dtype", [torch.bfloat16, torch.float16])
     @torch._inductor.config.patch(emulate_precision_casts=True)
