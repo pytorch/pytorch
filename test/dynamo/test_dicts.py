@@ -74,6 +74,38 @@ class FakeMapping:
 
 
 class DictTests(torch._dynamo.test_case.TestCase):
+    @parametrize("raises", [False, True])
+    def test_display_hash_and_equality_callback_order(self, raises):
+        class Key:
+            def __init__(self, name, events):
+                self.name, self.events = name, events
+
+            def __hash__(self):
+                self.events.append("hash:" + self.name)
+                return 1
+
+            def __eq__(self, other):
+                self.events.append("eq:" + self.name + other.name)
+                if raises:
+                    raise ValueError("collision")
+                return False
+
+        def fn(x, a, b, c):
+            try:
+                mapping = {a: 1, b: 2, c: 3}
+                return x + len(mapping)
+            except ValueError:
+                return x - 1
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x, expected_events, actual_events = torch.ones(1), [], []
+        expected = fn(x, *(Key(name, expected_events) for name in "abc"))
+        actual = compiled(x, *(Key(name, actual_events) for name in "abc"))
+        self.assertEqual(actual, expected)
+        self.assertEqual(actual_events, expected_events)
+        self.assertEqual(counter.frame_count, 1)
+
     def test_keyword_expansion_preserves_mapping_protocol(self):
         class Mapping(dict):
             def __iter__(self):
@@ -618,6 +650,173 @@ class DictTests(torch._dynamo.test_case.TestCase):
                 mapping["a"] = mapping.pop("a")
             self.assertEqual(compiled(x, mapping), fn(x, mapping))
         self.assertEqual(counter.frame_count, 4)
+
+    @parametrize("supplied", [False, True])
+    def test_shared_pure_tuple_key(self, supplied):
+        from torch._dynamo.variables.hashable import HashableTracker
+
+        def fn(x, arg):
+            return x + len(arg if supplied else {arg: 1})
+
+        key = 1
+        depth = 8
+        for _ in range(depth):
+            key = (key, key)
+        arg = {key: 1} if supplied else key
+        x = torch.ones(1)
+        with patch.object(
+            HashableTracker,
+            "__init__",
+            autospec=True,
+            side_effect=HashableTracker.__init__,
+        ) as init:
+            self.assertEqual(
+                torch.compile(fn, backend="eager", fullgraph=True)(x, arg), fn(x, arg)
+            )
+        self.assertLessEqual(init.call_count, 2 * depth + 1)
+
+    @parametrize("membership", [False, True])
+    def test_supplied_tuple_key_lookup_ignores_order(self, membership):
+        def fn(x, mapping):
+            if membership:
+                return x + (((-2,),) in mapping)
+            return x + mapping[((-2,),)]
+
+        x = torch.ones(1)
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        # -1 and -2 have the same hash; both stored tuples reach the equality check.
+        data = {((-1,),): 13, ((-2,),): 14}
+        for mapping in (data, dict(reversed(data.items()))):
+            self.assertEqual(compiled(x, mapping), fn(x, mapping))
+        self.assertEqual(counter.frame_count, 1)
+
+    @parametrize("local_key", [False, True])
+    @parametrize("shadow", [False, True])
+    def test_inherited_tuple_key_hash_replacement(self, local_key, shadow):
+        class Base(tuple):
+            __slots__ = ()
+
+        class Key(Base):
+            pass
+
+        calls = []
+
+        def replacement(self):
+            calls.append(1)
+            return 17
+
+        def fn(x, key):
+            if local_key:
+                key = Key((1,))
+            return x + len({key: None})
+
+        x, key = torch.ones(1), Key((1,))
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        self.assertEqual(compiled(x, key), x + 1)
+        self.assertEqual(calls, [])
+        owner = Key if shadow else Base
+        owner.__hash__ = replacement
+        self.assertEqual(compiled(x, key), x + 1)
+        self.assertEqual(calls, [1])
+        calls.clear()
+        del owner.__hash__
+        self.assertEqual(compiled(x, key), x + 1)
+        self.assertEqual(calls, [])
+        self.assertEqual(counter.frame_count, 2)
+
+    @parametrize("inherited", [False, True])
+    def test_tuple_key_hash_rebound_in_frame(self, inherited):
+        class Base(tuple):
+            __slots__ = ()
+
+        class Key(Base):
+            __slots__ = ()
+
+        owner = Base if inherited else Key
+        calls = []
+
+        def replacement(self):
+            calls.append(self[0])
+            return 17
+
+        def fn(x, key):
+            owner.__hash__ = replacement
+            return x + len({key: None}), hash(key)
+
+        x, key = torch.ones(1), Key((3,))
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(x, key), (x + 1, 17))
+        self.assertEqual(calls, [3, 3])
+        self.assertIs(owner.__hash__, replacement)
+
+    @parametrize("mode", ["inherit", "builtin", "disable", "replace_base"])
+    def test_tuple_key_hash_deleted_or_disabled(self, mode):
+        calls = []
+
+        class Base(tuple):
+            __slots__ = ()
+
+            def __hash__(self):
+                calls.append("base")
+                return 17
+
+        class Key(Base):
+            __slots__ = ()
+
+            def __hash__(self):
+                calls.append("key")
+                return 19
+
+        def replacement(self):
+            calls.append("replacement")
+            return 23
+
+        def fn(x, key):
+            if mode == "disable":
+                Key.__hash__ = None
+            else:
+                if mode == "builtin":
+                    del Base.__hash__
+                elif mode == "replace_base":
+                    Base.__hash__ = replacement
+                del Key.__hash__
+            try:
+                mapping = {}
+                mapping[key] = 1
+                result = len(mapping), hash(key)
+            except TypeError as exc:
+                result = str(exc)
+            return x + 1, result
+
+        x, key = torch.ones(1), Key((3,))
+        initial_base, initial_key = Base.__hash__, Key.__hash__
+        expected = fn(x, key)
+        expected_calls = calls.copy()
+        Base.__hash__, Key.__hash__ = initial_base, initial_key
+        calls.clear()
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x, key), expected
+        )
+        self.assertEqual(calls, expected_calls)
+
+    def test_supplied_tuple_key_preserves_identity(self):
+        def fn(x, mapping):
+            key = next(iter(mapping))
+            return x + 1, key, key[0], key[1]
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x, child = torch.ones(1), tuple(range(1))
+        for other in (child, tuple(range(1))):
+            key = (child, other)
+            result, actual, left, right = compiled(x, {key: 1})
+            self.assertEqual(result, x + 1)
+            self.assertIs(actual, key)
+            self.assertIs(left, child)
+            self.assertIs(right, other)
+        self.assertEqual(counter.frame_count, 1)
 
     def test_constructed_dict_key_guard(self):
         def fn(x, key):

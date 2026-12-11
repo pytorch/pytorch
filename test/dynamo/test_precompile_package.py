@@ -675,6 +675,25 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
             self.assertTrue(os.path.isfile(artifact))
             self.assertTrue(os.path.isfile(cache))
 
+    @torch._dynamo.config.patch(caching_precompile=False)
+    @parametrize("alias_pair", [False, True])
+    def test_builtin_method_keys_all_guards(self, alias_pair):
+        def fn(x, left, right):
+            keys = {left.get, right.get} if alias_pair else {left.get}
+            return x + len(keys)
+
+        x = torch.ones(1)
+        args = (x, collections.Counter(), collections.Counter())
+        compiled = _aot_compile(fn, *args, guard_filter_fn=lambda gs: [True] * len(gs))
+        data = AOTCompiledFunction.serialize(compiled).serialized_data
+        loaded = AOTCompiledFunction.deserialize(data, guard_globals=globals())
+        left, right = collections.Counter(), collections.Counter()
+        self.assertEqual(loaded(x, left, right), fn(x, left, right))
+        self.assertTrue(loaded.guard_check(x, left, right))
+        self.assertEqual(loaded.guard_check(x, left, left), not alias_pair)
+        if not alias_pair:
+            self.assertEqual(loaded(x, left, left), fn(x, left, left))
+
     @parametrize("caching_precompile", (False, True))
     @parametrize("descriptor_kind", ("method", "classmethod"))
     def test_raw_descriptor_guard_survives_serialization(

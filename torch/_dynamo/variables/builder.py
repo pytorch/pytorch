@@ -268,6 +268,7 @@ from .functions import (
     UserFunctionVariable,
     WrapperUserFunctionVariable,
 )
+from .hashable import _pure_tuple_key_hash, HashableTracker
 from .higher_order_ops import (
     BaseHOPVariable,
     LocalMapWrappedHigherOrderVariable,
@@ -956,6 +957,8 @@ class VariableBuilder:
 
     def _call_impl(self, value: object) -> VariableTracker:
         self.tx.output.current_tracer.traced_sources.add(self.source)
+        if type(value) is tuple and isinstance(self.source, ConstDictKeySource):
+            self.tx.output.guard_on_key_order.add(self.source.base)
         if (result := self._reuse_tracked_variable(value)) is not None:
             return result
 
@@ -1362,11 +1365,21 @@ class VariableBuilder:
             # HashableTracker class in hashable.py
             def build_key_value(
                 i: int, k: object, v: object
-            ) -> tuple[VariableTracker, VariableTracker]:
+            ) -> tuple[VariableTracker | HashableTracker, VariableTracker]:
                 base = self.get_source()
                 if all_const:
-                    key = ConstantVariable.create(k)
                     source_key = k
+                    if (
+                        type(k) is tuple
+                        and (key_hash := _pure_tuple_key_hash(k, {})) is not None
+                    ):
+                        # Literal tuple keys need no child trackers until user code reads them.
+                        key_vt = LazyVariableTracker.create(
+                            k, ConstDictKeySource(base, i), tx=self.tx
+                        )
+                        key = HashableTracker(key_vt, _literal_key=(k, key_hash))
+                    else:
+                        key = ConstantVariable.create(k)
                 else:
                     source_key = ConstDictKeySource(base, i)
                     key = LazyVariableTracker.create(k, source_key, tx=self.tx)
