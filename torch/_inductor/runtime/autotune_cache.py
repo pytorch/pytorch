@@ -206,10 +206,19 @@ class AutotuneCache:
 
         if remote_cache := self.remote_cache:
             cache, key = remote_cache
-            if best_config := cache.get(key):
-                if isinstance(best_config, dict):
-                    self._record_artifact(best_config)
-                    return best_config
+            try:
+                best_config = cache.get(key)
+            except Exception as exc:
+                log.warning(
+                    "Autotune remote cache read failed for key %s, treating as a miss: %s: %s",
+                    key,
+                    type(exc).__name__,
+                    exc,
+                )
+                return None
+            if best_config and isinstance(best_config, dict):
+                self._record_artifact(best_config)
+                return best_config
 
         return None
 
@@ -355,8 +364,16 @@ class AutotuneCache:
 
         if remote_cache := self.remote_cache:
             cache, key = remote_cache
-            # pyrefly: ignore [bad-argument-type]
-            cache.put(key, data)
+            try:
+                # pyrefly: ignore [bad-argument-type]
+                cache.put(key, data)
+            except Exception as exc:
+                log.warning(
+                    "Autotune remote cache write failed for key %s, skipping: %s: %s",
+                    key,
+                    type(exc).__name__,
+                    exc,
+                )
 
 
 class _AutotuneCacheBundlerImpl:
@@ -373,7 +390,14 @@ class _AutotuneCacheBundlerImpl:
     def end_compile(self) -> None:
         # TODO: Do we need to compute time_taken_ms and encode that somehow?
         if self._entries:
-            self._cache.put(self._key, self._entries)
+            try:
+                self._cache.put(self._key, self._entries)
+            except Exception:
+                log.warning(
+                    "Bundled autotune cache write failed for key %s, skipping",
+                    self._key,
+                    exc_info=True,
+                )
 
     def put(self, basename: str, data: JsonDataTy) -> None:
         # Do we need to worry about duplicates? We only have a single local fs
@@ -428,7 +452,15 @@ class _AutotuneCacheBundlerImpl:
         from torch._inductor import codecache
 
         # The single key is defined on construction of the cache.
-        entries = self._cache.get(self._key)
+        try:
+            entries = self._cache.get(self._key)
+        except Exception:
+            log.warning(
+                "Bundled autotune cache read failed for key %s, treating as a miss",
+                self._key,
+                exc_info=True,
+            )
+            return False
         if entries is None or not isinstance(entries, dict):
             # We couldn't load the cache - so mark _entries as non-None so we
             # store local cache values.
