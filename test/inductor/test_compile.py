@@ -502,6 +502,27 @@ class TestStandaloneInductor(TestCase):
         self.assertIn("arch=compute_86,code=sm_86", cmd)
         self.assertNotIn("arch=compute_100a,code=sm_100a", cmd)
 
+    def test_rocm_multiarch_code_object_uses_O3(self):
+        from torch._inductor import rocm_multiarch_utils
+
+        with (
+            tempfile.TemporaryDirectory() as tmp_dir,
+            mock.patch.object(
+                rocm_multiarch_utils, "get_rocm_compiler", return_value="clang"
+            ),
+            mock.patch.object(rocm_multiarch_utils.subprocess, "run") as run,
+        ):
+            llvm_ir_path = os.path.join(tmp_dir, "kernel.ll")
+            with open(llvm_ir_path, "w"):
+                pass
+            rocm_multiarch_utils.compile_llvm_ir_to_code_object(
+                llvm_ir_path, os.path.join(tmp_dir, "kernel.hsaco"), "gfx90a"
+            )
+
+        run.assert_called_once()
+        # clang defaults to -O0; match the level Triton uses for single-arch kernels.
+        self.assertIn("-O3", run.call_args.args[0])
+
     @mock.patch.dict(os.environ, {"PYTORCH_ROCM_ARCH": "gfx900,gfx90a,gfx942"})
     # Keeps get_rocm_target_archs() from appending the live GPU arch.
     @mock.patch("torch.cuda.is_available", return_value=False)

@@ -3944,7 +3944,9 @@ def forward(self, add, tangents_1):
             fn, nop, keep_inference_input_mutations=keep_input_mutations
         )
         ref_args, args = make_inputs(), make_inputs()
+        counters.clear()
         ref_out, out = fn(*ref_args), compiled_fn(*args)
+        self.assertEqual(counters["aot_autograd"]["backward_mutation_retrace"], 1)
         self.assertEqual(ref_out, out)
         self.assertEqual(ref_args, args)
         ref_out.sum().backward()
@@ -3998,7 +4000,10 @@ def forward(self, add, tangents_1):
 
         compiled_fn = aot_function(fn, nop)
         ref_args, args = make_inputs(), make_inputs()
+        counters.clear()
         ref_out, out = fn(*ref_args), compiled_fn(*args)
+        # A retrace would trace the same graph, so it is skipped.
+        self.assertEqual(counters["aot_autograd"]["backward_mutation_retrace"], 0)
         self.assertEqual(ref_out, out)
         self.assertEqual(ref_args, args)
         ref_out.sum().backward()
@@ -4414,9 +4419,14 @@ def forward(self, primals_1):
         self.verify_aot_autograd(
             f, partial(inp_callable, req_grad=False), test_mutation=True
         )
-        self.verify_aot_autograd(
+        fw_graph = self.verify_aot_autograd(
             f, partial(inp_callable, req_grad=True), test_mutation=True
         )
+        # The graph threads an effect token and writes a and b back through
+        # their synthetic base.
+        targets = {n.target for n in fw_graph.graph.nodes}
+        self.assertIn(torch.ops.higher_order.with_effects, targets)
+        self.assertIn(torch.ops.aten.as_strided_scatter.default, targets)
 
     def test_input_mutation_aliases_other_input2(self):
         def f(a, b):
@@ -14242,6 +14252,25 @@ class TestAOTModuleSimplifiedDevice(AOTTestCase):
 
             self.assertEqual(ref_x.grad, x.grad)
 
+    @patch("torch._functorch.config.guess_tangent_strides_as_outputs", True)
+    def test_overlapping_output_unfold_tangent(self, device):
+        # https://github.com/pytorch/pytorch/issues/207881
+        # An unfold output has overlapping strides, so the incoming
+        # gradient cannot be coerced into the output's strides.
+        def fn(x):
+            return (2 * x).unfold(0, 2, 1)
+
+        x = torch.zeros(3, device=device, requires_grad=True)
+        weights = torch.tensor([[1.0, 2.0], [3.0, 4.0]], device=device)
+
+        ref_grad = torch.autograd.grad(fn(x), x, weights)[0]
+
+        x2 = torch.zeros(3, device=device, requires_grad=True)
+        comp_fn = torch.compile(fn, backend="aot_eager")
+        grad = torch.autograd.grad(comp_fn(x2), x2, weights)[0]
+
+        self.assertEqual(ref_grad, grad)
+
     @onlyAccelerator
     @patch("torch._functorch.config.guess_tangent_strides_as_outputs", True)
     def test_flex_attn_noncontiguous_tangents(self, device):
@@ -15376,7 +15405,8 @@ FAILING_CACHE_TESTS = (
     "test_backward_mutation_data",  # Custom Autograd Function
     # "test_backward_mutation_metadata",  # Custom Autograd Function
     "test_input_output_aliase_custom_autograd_function",
-    # Effect tokens fail under the cache, even without aliased inputs.
+    # Not a bypass: effect tokens fail under the cache, even without aliased
+    # inputs.
     "test_input_mutation_aliases_other_input_effect_tokens",
 )
 

@@ -66,7 +66,10 @@ from torch.compiler._cache import (
     CacheArtifactFactory,
     CacheArtifactRecorder,
 )
-from torch.fx.experimental.symbolic_shapes import guarding_hint_or_throw
+from torch.fx.experimental.symbolic_shapes import (
+    guarding_hint_or_throw,
+    GuardOnDataDependentSymNode,
+)
 from torch.fx.node import Node
 from torch.utils._triton import has_triton_package
 
@@ -1361,11 +1364,22 @@ class AOTAutogradCache(GuardedCache[GenericAOTAutogradResult[Any, Any]]):
                 # The trace path emits this guard during graph capture, which a
                 # cache hit skips.
                 meta = entry.runtime_metadata
-                if _use_storage_overlap_partition_guard() and (
-                    any(i.mutates_data for i in meta.input_info)
-                    or meta.indices_of_inputs_that_requires_grad_with_mutations_in_bw
-                ):
-                    add_input_mutation_storage_overlap_partition_guard(aot_config, args)
+                bw_mutated = (
+                    meta.indices_of_inputs_that_requires_grad_with_mutations_in_bw
+                )
+                if _use_storage_overlap_partition_guard():
+                    if any(i.mutates_data for i in meta.input_info):
+                        add_input_mutation_storage_overlap_partition_guard(
+                            aot_config, args
+                        )
+                    elif bw_mutated:
+                        # As on the trace path, inputs mutated only in the
+                        # backward get no guard when unbacked sizes make the
+                        # overlap undecidable.
+                        with contextlib.suppress(GuardOnDataDependentSymNode):
+                            add_input_mutation_storage_overlap_partition_guard(
+                                aot_config, args
+                            )
 
                 counters["aot_autograd"]["autograd_cache_hit"] += 1
                 cache_state = "hit"

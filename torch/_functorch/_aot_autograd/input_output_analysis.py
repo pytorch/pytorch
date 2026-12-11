@@ -71,7 +71,9 @@ def _use_storage_overlap_partition_guard() -> bool:
     """
     Killswitch for the StorageOverlapPartition guard. When off, only aliased
     mutated inputs under dynamic shapes are guarded, with the older
-    StorageOverlap guard, and static-shape graphs get no overlap guard.
+    StorageOverlap guard, and static-shape graphs get no overlap guard. Inputs
+    mutated only in the backward then get neither a guard nor the retrace that
+    builds their synthetic bases. It is part of the AOTAutogradCache key.
     """
     from torch._utils_internal import justknobs_check
 
@@ -597,7 +599,8 @@ def storage_overlap_partition_for_cache_key(
         return storage_groups, _storage_overlap_partition(aot_config, tensors)
     except GuardOnDataDependentSymNode:
         # The trace only depends on the overlap within a storage that a mutated
-        # input is in, which fails to compile with unbacked sizes, so no cached
+        # input is in. With unbacked sizes, a forward mutation there fails to
+        # compile and a backward-only one gets no synthetic base, so no cached
         # graph depends on it.
         return storage_groups, None
 
