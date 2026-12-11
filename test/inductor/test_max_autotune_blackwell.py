@@ -3375,8 +3375,8 @@ class TestBlackwellTMALoadFusion(TestCase):
             subtiled = [c for c in timings if (c.output_tile or (0, 0, 1))[2] > 1]
             return dict.fromkeys([*subtiled, *timings], 1.0)
 
-        def tile_fits(tile, template, epilogue_nodes):
-            fits = orig_tile_fits(tile, template, epilogue_nodes)
+        def tile_fits(tile, template, epilogue_nodes, two_ctas=False):
+            fits = orig_tile_fits(tile, template, epilogue_nodes, two_ctas)
             if not fits:
                 rejected_tiles.append(tile)
             return fits
@@ -3632,13 +3632,16 @@ class TestBlackwellBMMReductionEpilogue(TestCase):
         tol=0,
         dynamic_batch=False,
         dynamic_m=False,
+        extra_configs=(),
+        fused_ms=None,
         **patches,
     ):
-        """Run fn on a (B, M, K) @ (B, K, N) bmm with only test_config and its
-        num_stages - 1 twin as choices, keeping every fusion the gates allow, and
-        compare against eager. extra_input adds a third input, of shape
-        (B, M, N) or the given shape. Returns the generated kernel names and the
-        code."""
+        """Run fn on a (B, M, K) @ (B, K, N) bmm with only test_config, its
+        num_stages - 1 twin and extra_configs as choices, keeping every fusion
+        the gates allow, and compare against eager. extra_input adds a third
+        input, of shape (B, M, N) or the given shape. fused_ms(code) times a
+        fused kernel from its source (0 by default). Returns the generated
+        kernel names and the code."""
         # Small integers make the bmm and the sums exact, so results don't
         # depend on summation order and must match eager bitwise.
         a = torch.randint(-1, 2, (B, M, K), device=GPU_TYPE).to(torch.bfloat16)
@@ -3652,7 +3655,15 @@ class TestBlackwellBMMReductionEpilogue(TestCase):
             # Epilogues are only benchmarked, and so reductions only fused,
             # when autotuning has more than one choice.
             dataclasses.replace(test_config, num_stages=test_config.num_stages - 1),
+            *extra_configs,
         ]
+
+        def benchmark_codegened_module(self, mod, *args, **kwargs):
+            if fused_ms is None:
+                return 0.0, ""
+            with open(mod.__file__) as f:
+                return fused_ms(f.read()), ""
+
         with (
             config.patch(
                 {
@@ -3670,7 +3681,7 @@ class TestBlackwellBMMReductionEpilogue(TestCase):
                 CUDABlackwellBMMTemplateConfigHeuristic, "bmm_configs", configs
             ),
             mock.patch.object(
-                Scheduler, "benchmark_codegened_module", return_value=(0.0, "")
+                Scheduler, "benchmark_codegened_module", benchmark_codegened_module
             ),
             # Unfused kernels take 1 ms, so the nodes that run after a fused
             # kernel cost no more than the unfused epilogue they replace (real
@@ -3848,35 +3859,64 @@ class TestBlackwellBMMReductionEpilogue(TestCase):
         not has_datacenter_blackwell_tma_device() or not meta_ws_enabled(),
         "Need Blackwell with device-side TMA support and meta WS (2-CTA)",
     )
-    @parametrize("op", ("matrix_sum", "matrix_sum_offset", "matrix_amax"))
+    @parametrize("op", tuple(BMM_OPS))
     # One and three row tiles per batch: an odd count, so the 2-CTA cluster
-    # adds a phantom row tile to each batch; one tile holds a batch's matrix,
-    # three reduce from partials.
-    @parametrize("M", (96, 300))
-    def test_blackwell_bmm_matrix_reduction_two_ctas_phantom_tile(
-        self, op: str, M: int
-    ):
-        """The phantom row tile a 2-CTA cluster adds to a batch with an odd
-        number of row tiles stores no per-batch result or partial: it holds
-        none of the matrix, and its slot belongs to a real tile."""
-        from torch._inductor.select_algorithm import TritonTemplateKernel
+    # adds a phantom row tile to each batch; and two, an even count.
+    @parametrize("M", (96, 176, 300))
+    def test_blackwell_bmm_reduction_epilogue_two_ctas(self, op: str, M: int):
+        """2CTA configs host the bmm template's reduction epilogues. The
+        phantom row tile a 2-CTA cluster adds to a batch with an odd number
+        of row tiles stores no result or partial: it holds none of the
+        matrix, and its slot belongs to a real tile."""
+        fn = self.BMM_OPS[op]
+        kernels, code = self._run_bmm_reduction(
+            fn,
+            64,
+            M,
+            64,
+            128,
+            BlackwellBMMConfig(128, 128, 64, 4, 8, two_ctas=True),
+            extra_input=fn.__code__.co_argcount == 3,
+            tol=1e-5 if "mean" in op else 0,
+            **{"triton.enable_template_tma_store": True},
+        )
+        self.assertTrue(any(k.startswith("triton_tem_fused") for k in kernels), kernels)
+        FileCheck().check("two_ctas=True").run(code)
 
-        with mock.patch.object(
-            TritonTemplateKernel,
-            "_config_supports_reduction_epilogue",
-            lambda self: True,
-        ):
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device() or not meta_ws_enabled(),
+        "Need Blackwell with device-side TMA support and meta WS (2-CTA)",
+    )
+    def test_blackwell_bmm_reduction_epilogue_falls_back_from_failed_candidate(self):
+        """When every benchmarked fused candidate fails (here the 2-CTA one,
+        timed inf as when it spills registers), the fastest 1-CTA choice that
+        hosts the reduction epilogue is benchmarked once instead, and the
+        fusion is kept rather than dropped."""
+        orig_choice_timings = MultiTemplateBuffer.choice_timings
+
+        def choice_timings(self, hint_override=None):
+            # Rank the 2-CTA choices first.
+            timings = orig_choice_timings(self, hint_override)
+            two_ctas = [c for c in timings if c.output_two_ctas]
+            return dict.fromkeys([*two_ctas, *timings], 1.0)
+
+        with mock.patch.object(MultiTemplateBuffer, "choice_timings", choice_timings):
             kernels, code = self._run_bmm_reduction(
-                self.BMM_OPS[op],
+                self.BMM_OPS["row_sum"],
                 64,
-                M,
+                176,
                 64,
                 128,
                 BlackwellBMMConfig(128, 128, 64, 4, 8, two_ctas=True),
+                extra_configs=(BlackwellBMMConfig(128, 128, 64, 3, 8),),
+                fused_ms=lambda src: (
+                    float("inf") if "TWO_CTAS : tl.constexpr = True" in src else 0.0
+                ),
                 **{"triton.enable_template_tma_store": True},
             )
         self.assertEqual(len(kernels), 1, kernels)
-        FileCheck().check("two_ctas=True").run(code)
+        self.assertTrue(kernels[0].startswith("triton_tem_fused"), kernels)
+        FileCheck().check("TWO_CTAS : tl.constexpr = False").run(code)
 
     @unittest.skipIf(
         not has_datacenter_blackwell_tma_device(),
@@ -4207,11 +4247,16 @@ class TestBlackwellBMMReductionEpilogue(TestCase):
     def test_blackwell_bmm_batch_reduction_epilogue_not_fused(self, case: str):
         """The batch sum stays unfused when programs of the persistent loop
         would see different tiles of a batch (3 tiles per batch don't divide
-        the SM count), with epilogue subtiles, or under 2CTA, whose grid rounds
-        a batch's M tiles up to even. So do batch maxes and reductions over the
+        the SM count), with epilogue subtiles, or under 2CTA when rounding a
+        batch's M tiles up to even makes the tiles per batch stop dividing it
+        (37 tiles fit, 38 don't). So do batch maxes and reductions over the
         batch and N dims, or over all dims."""
         if case == "tiles_per_batch" and get_num_sms() % 3 == 0:
             self.skipTest("needs an SM count that 3 doesn't divide")
+        if case == "two_ctas" and (
+            get_num_sms() != 4 * 37 or get_num_sms(two_ctas=True) % 38 == 0
+        ):
+            self.skipTest("needs 148 SMs, which 37 divides and 38 doesn't")
         if case == "subtiled" and meta_ws_enabled():
             self.skipTest("meta WS doesn't fuse reductions over subtiles")
         if case == "two_ctas" and not (meta_ws_enabled() and has_two_ctas()):
@@ -4221,26 +4266,42 @@ class TestBlackwellBMMReductionEpilogue(TestCase):
             "batch_and_n_sum": lambda a, b: (a @ b).float().sum((0, 2)),
             "sum": lambda a, b: (a @ b).float().sum(),
         }
-        kernels, code = self._run_bmm_reduction(
-            ops.get(case, self.BMM_OPS["batch_sum"]),
-            # 3 tiles per batch and more tiles than SMs, or 1 tile per batch.
-            *((512, 128, 64, 384) if case == "tiles_per_batch" else (300, 96, 64, 128)),
-            BlackwellBMMConfig(
-                128,
-                128,
-                64,
-                3,
-                8,
-                epilogue_subtile=2 if case == "subtiled" else 1,
-                two_ctas=case == "two_ctas",
-            ),
-            **{"triton.enable_template_tma_store": case == "two_ctas"},
-        )
+        # The scheduler's choice pre-check, not a failed compile, rejects it.
+        from torch._inductor.codegen import simd
+
+        orig_fits = simd.tile_fits_reduction_epilogue
+        judged_two_ctas = []
+
+        def tile_fits(tile, template, nodes, two_ctas=False):
+            judged_two_ctas.append(two_ctas)
+            return orig_fits(tile, template, nodes, two_ctas)
+
+        with mock.patch.object(simd, "tile_fits_reduction_epilogue", tile_fits):
+            kernels, code = self._run_bmm_reduction(
+                ops.get(case, self.BMM_OPS["batch_sum"]),
+                # 3 tiles per batch and more tiles than SMs, 37 row tiles per
+                # batch (38 under 2CTA), or 1 tile per batch.
+                *{
+                    "tiles_per_batch": (512, 128, 64, 384),
+                    "two_ctas": (16, 37 * 128, 64, 128),
+                }.get(case, (300, 96, 64, 128)),
+                BlackwellBMMConfig(
+                    128,
+                    128,
+                    64,
+                    3,
+                    8,
+                    epilogue_subtile=2 if case == "subtiled" else 1,
+                    two_ctas=case == "two_ctas",
+                ),
+                **{"triton.enable_template_tma_store": case == "two_ctas"},
+            )
         self.assertTrue(
             any(k.startswith(("triton_red", "triton_per")) for k in kernels), kernels
         )
         if case == "two_ctas":
             self.assertIn("TWO_CTAS : tl.constexpr = True", code)
+            self.assertIn(True, judged_two_ctas)
 
 
 @instantiate_parametrized_tests
