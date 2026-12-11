@@ -125,3 +125,13 @@ jobs:
             -t "ghcr.io/pytorch/${TRUSTED_PREFIX}ci-image:${{ matrix.docker-image-name }}-${DOCKER_TAG}" \
             -t "ghcr.io/pytorch/${TRUSTED_PREFIX}ci-image:${{ matrix.docker-image-name }}" \
             "${ECR_DOCKER_IMAGE}"
+
+      # Same as docker-builds.yml: PR jobs pull pytorch/ci-image, so main's
+      # trusted build copies its image there too
+      - name: Copy trusted image to pytorch/ci-image
+        if: github.event_name == 'push' && github.ref_type == 'branch' && env.TRUSTED_PREFIX != ''
+        env:
+          ECR_DOCKER_IMAGE: ${{ steps.tag.outputs.docker-image }}
+          IMAGE_TAG: ${{ matrix.docker-image-name }}-${{ steps.tag.outputs.docker-tag }}
+        shell: bash
+        run: .github/scripts/copy_trusted_ci_image.sh

@@ -157,8 +157,8 @@ jobs:
           # tree main and release/* have built. Use them on main and release, and
           # on nightly and v* tags, which nothing builds images from but whose
           # tree is always one main or release already built. Everything else
-          # uses pytorch/ci-image, which has those trees too (docker-builds copies
-          # them there) plus the trees ciflow/docker PR runs built.
+          # uses pytorch/ci-image: main's and release's docker-builds push runs
+          # copy their trees there, and ciflow/docker PR runs build theirs there.
           prefix=""
           reason="not a protected ref"
           if [[ "${TRUSTED_REF}" == "true" ]]; then
