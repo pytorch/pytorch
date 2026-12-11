@@ -170,6 +170,15 @@ class ModelPool {
     return ModelLease(*this, get_available_entry(stream));
   }
 
+  // Waits for the requested instance rather than picking another free one.
+  [[nodiscard]] ModelLease checkout_model(size_t index) {
+    std::unique_lock lk(models_mutex_);
+    auto& entry = entries_.at(index);
+    model_state_changed_.wait(
+        lk, [&entry] { return entry.state != ModelState::kHeld; });
+    return ModelLease(*this, checkout_entry(entry, lk));
+  }
+
   StreamLock acquire_stream_lock(Stream stream) {
 #if defined(USE_CUDA) || defined(USE_XPU)
     std::shared_ptr<std::mutex> stream_mutex;
@@ -330,6 +339,24 @@ class ModelPool {
     return *entry;
   }
 
+  ModelEntry& checkout_entry(
+      ModelEntry& entry,
+      std::unique_lock<std::mutex>& lk) {
+    if (entry.state == ModelState::kAvailable) {
+      transition(entry, ModelState::kAvailable, ModelState::kHeld);
+    } else {
+      transition(entry, ModelState::kInFlight, ModelState::kHeld);
+      lk.unlock();
+      try {
+        entry.model->wait_for_completion();
+      } catch (...) {
+        return_model_to_available(entry);
+        throw;
+      }
+    }
+    return entry;
+  }
+
   ModelEntry& get_stream_affine_entry(
       Stream stream,
       std::unique_lock<std::mutex>& lk) {
@@ -339,21 +366,8 @@ class ModelPool {
         break;
       }
 
-      if (entry->state == ModelState::kAvailable) {
-        transition(*entry, ModelState::kAvailable, ModelState::kHeld);
-        return *entry;
-      }
-
-      if (entry->state == ModelState::kInFlight) {
-        transition(*entry, ModelState::kInFlight, ModelState::kHeld);
-        lk.unlock();
-        try {
-          entry->model->wait_for_completion();
-        } catch (...) {
-          return_model_to_available(*entry);
-          throw;
-        }
-        return *entry;
+      if (entry->state != ModelState::kHeld) {
+        return checkout_entry(*entry, lk);
       }
 
       // A null-stream checkout or pool reclamation can temporarily borrow a
