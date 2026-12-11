@@ -25,7 +25,7 @@ from torch._C._dynamo import get_type_tp_name
 from torch._subclasses.fake_tensor import maybe_get_fake_constant
 from torch.utils._pytree import SequenceKey
 
-from .. import graph_break_hints, polyfills, variables
+from .. import config, graph_break_hints, polyfills, variables
 from ..bytecode_transformation import (
     create_build_tuple,
     create_call_function,
@@ -44,6 +44,7 @@ from ..exc import (
     Unsupported,
 )
 from ..utils import (
+    _unpack_fast_types,
     check_positional,
     cmp_name_to_op_mapping,
     get_fake_value,
@@ -83,6 +84,7 @@ from .object_protocol import (
     pylong_as_ssize_t,
     pynumber_as_ssize_t,
     pynumber_index,
+    pyobject_length_hint,
     pyslice_check,
     python_constant_repr_impl,
     pytuple_check,
@@ -550,11 +552,11 @@ class BaseListVariable(VariableTracker):
             # An ordered key lookup can run user code between appends.
             args = [generic_getiter(tx, args[0])]
         sz = len(self.items)
-        if istype(args[0], (ListVariable, TupleVariable)):
-            self.items.extend(args[0].items)
-        elif isinstance(args[0], UserDefinedObjectVariable):
-            self.items.extend(unpack_iterable(tx, args[0]))
-        elif isinstance(
+        iterable = args[0].realize()
+        # CPython extends from a snapshot when the list extends itself.
+        if istype(iterable, (ListVariable, TupleVariable)) or iterable is self:
+            self.items.extend(iterable.items)
+        elif not isinstance(args[0], UserDefinedObjectVariable) and isinstance(
             args[0],
             (
                 ConstDictVariable,
@@ -564,6 +566,8 @@ class BaseListVariable(VariableTracker):
                 OrderedSetVariable,
             ),
         ):
+            # Like CPython, only exact dicts and sets skip __iter__; user
+            # subclasses (UserDefinedDict/SetVariable) take the generic path.
             if isinstance(args[0], ConstDictVariable):
                 args[0].install_dict_order_guard(tx)
             items = [item.vt for item in args[0].items]
@@ -571,12 +575,25 @@ class BaseListVariable(VariableTracker):
         elif isinstance(args[0], ConstantVariable):
             items = unpack_iterable(tx, args[0])
             self.items.extend(items)
+        elif istype(iterable, _unpack_fast_types()):
+            # Builtin iterables that Dynamo unpacks directly, without the
+            # iterator and the length hint, as lazily_unpack does.
+            self.items.extend(iterable.unpack_var_sequence(tx))
         else:
-            # Use the native append, matching CPython's internal list_extend
+            # list_extend_iter_lock_held: get the iterator, ask the iterable for
+            # a length hint, then run the iterator using the native append,
             # which bypasses a subclass's overridden append (e.g. immutable_list).
-            unpack_and_apply_fn(
-                tx, args[0], lambda item: self.list_append(tx, [item], {})
-            )
+            # This host-side iteration has no resumable frame.
+            with config.patch(nested_graph_breaks=False):
+                iterator = generic_getiter(tx, iterable)
+                pyobject_length_hint(tx, iterable, 8)
+                while True:
+                    try:
+                        item = pyiter_next(tx, iterator)
+                    except ObservedUserStopIteration:
+                        handle_observed_exception(tx)
+                        break
+                    self.list_append(tx, [item], {})
 
         if len(self.items) > sz:
             tx.output.side_effects.mutation(self)
@@ -1783,16 +1800,17 @@ class DequeVariable(BaseListVariable):  # noqa: RVT001
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker | None:
-        pre_len = len(self.items)
-        result = BaseListVariable.list_extend(self, tx, args, kwargs)
-        if result is None:
+        # deque_extend_impl: get the iterator and append each item with the
+        # native append, which trims to maxlen and bumps state per item. Unlike
+        # list_extend it never asks for a length hint. Extending a deque with
+        # itself iterates a snapshot, like CPython's PySequence_List copy.
+        # https://github.com/python/cpython/blob/v3.13.3/Modules/_collectionsmodule.c#L472-L514
+        if not self.is_mutable():
             return None
-        # Capture growth before the clamp: extend of an empty iterable appends
-        # nothing and must not bump state (no mutation for live iterators).
-        if len(self.items) > pre_len:
-            self.state += 1
-        self._clamp_maxlen("right")
-        return result
+        unpack_and_apply_fn(
+            tx, args[0], lambda item: DequeVariable.append(self, tx, [item], {})
+        )
+        return ConstantVariable.create(None)
 
     def appendleft(
         self,
@@ -2748,8 +2766,6 @@ class ByteArrayVariable(VariableTracker):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker | None:
-        from .builder import SourcelessBuilder
-
         # bytearray_extend: https://github.com/python/cpython/blob/v3.13.0/Objects/bytearrayobject.c
         if not self.is_mutable():
             return None
@@ -2771,8 +2787,7 @@ class ByteArrayVariable(VariableTracker):
             iterator = generic_getiter(tx, iterable)
             # CPython asks the argument for a length hint (default 32) once it
             # has the iterator and before it reads any item.
-            hint_fn = SourcelessBuilder.create_internal_builtin(operator.length_hint)
-            hint_fn.call_function(tx, [iterable, ConstantVariable.create(32)], {})
+            pyobject_length_hint(tx, iterable, 32)
             # One item at a time, like CPython: a bad byte must leave the rest
             # of the iterator unread, and __index__ may grow the iterable.
             while True:

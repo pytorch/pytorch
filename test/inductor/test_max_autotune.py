@@ -4072,26 +4072,22 @@ class TestMaxAutotune(TestCase):
         a = torch.randn(M, K, dtype=torch.float16, device=GPU_TYPE, requires_grad=True)
         b = torch.randn(K, N, dtype=torch.float16, device=GPU_TYPE, requires_grad=True)
 
-        with mock.patch(
-            "torch._inductor.heuristics.registry.get_template_heuristic"
-        ) as config_mock:
-            # Create heuristic instance and modify it before setting as mock return value
-            # On ROCm, use ROCmMMTemplateConfigHeuristic; on XPU use XPUMMTemplateConfigHeuristic;
-            # otherwise use CUDAMMTemplateConfigHeuristic
-            if GPU_TYPE == "xpu":
-                config_heuristics = XPUMMTemplateConfigHeuristic()
-            elif torch.version.hip:
-                config_heuristics = ROCmMMTemplateConfigHeuristic()
-            else:
-                config_heuristics = CUDAMMTemplateConfigHeuristic()
+        # On ROCm, use ROCmMMTemplateConfigHeuristic; on XPU use XPUMMTemplateConfigHeuristic;
+        # otherwise use CUDAMMTemplateConfigHeuristic
+        if GPU_TYPE == "xpu":
+            config_heuristics = XPUMMTemplateConfigHeuristic()
+        elif torch.version.hip:
+            config_heuristics = ROCmMMTemplateConfigHeuristic()
+        else:
+            config_heuristics = CUDAMMTemplateConfigHeuristic()
 
-            # Traditionally, this would be set of all possible configs
-            # We mock out the code path for the sake of the unit test
-            config_heuristics.exhaustive_configs = [
-                GemmConfig(32, 32, 32, 1, 8, group_m=8)
-            ]
-            config_mock.return_value = config_heuristics
-
+        # Traditionally, this would be set of all possible configs. The heuristic
+        # is a process-wide singleton, so this reaches lowering; restore it after.
+        with mock.patch.object(
+            config_heuristics,
+            "exhaustive_configs",
+            [GemmConfig(32, 32, 32, 1, 8, group_m=8)],
+        ):
             from torch._dynamo.utils import counters
 
             compiled_func = torch.compile(f)
