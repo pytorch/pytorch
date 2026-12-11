@@ -514,6 +514,36 @@ def compute_grads(args, kwrags, results, grads):
     )
 
 
+def _conv_bwd_uses_triton_templates(
+    device: str, dtype: torch.dtype = torch.float32
+) -> bool:
+    # The lowering owns this predicate (NVIDIA CUDA disable, TRITON_TEMPLATES,
+    # is_big_gpu). Look it up on each call so the tests cannot drift.
+    from torch._inductor.kernel import conv as conv_kernel
+    from torch._inductor.utils import is_big_gpu
+
+    uses_triton = conv_kernel._conv_bwd_uses_triton_templates(device, dtype)
+    # Independent of that predicate. On a big ROCm GPU the e2e tests must take
+    # the Triton branch; the other branch only checks numerics and would pass
+    # without ever compiling a Triton conv backward.
+    if torch.version.hip and is_big_gpu():
+        if not uses_triton:
+            raise AssertionError(
+                "expected Triton conv backward templates on a big ROCm GPU"
+            )
+    return uses_triton
+
+
+def _collect_conv2d_grads(fn, x, weight, bias, grad_dtype=None):
+    inputs = [t.detach().clone().requires_grad_(True) for t in (x, weight, bias)]
+    out = fn(*inputs)
+    # Same upstream gradient for the eager and compiled calls. grad_dtype
+    # lets an fp64 reference reuse the low-precision runs' gradient.
+    torch.manual_seed(0)
+    out.backward(torch.randn_like(out, dtype=grad_dtype).to(out.dtype))
+    return (out.detach(), inputs[0].grad, inputs[1].grad, inputs[2].grad)
+
+
 def _assert_same_significant_strides(self: TestCase, actual, expected):
     actual_flat = pytree.tree_leaves(actual)
     expected_flat = pytree.tree_leaves(expected)
@@ -6754,6 +6784,110 @@ for dtype in (torch.int32, torch.int64):
         )
 
     @skip_if_cpu
+    @with_tf32_off
+    @config.patch(
+        {
+            "max_autotune": True,
+            "max_autotune_conv_bwd_weight_backends": "ATEN",
+            "max_autotune_conv_bwd_input_backends": "ATEN,TRITON",
+        }
+    )
+    def test_conv2d_backward_mixed_aten_autotune(self):
+        # Weight backends are ATEN only. dW is call_aten_dw only when the
+        # input side actually gets Triton templates (ROCm or a big XPU).
+        # NVIDIA CUDA, MPS, and other devices without those templates lower
+        # the whole op through aten.convolution_backward.
+        if torch._inductor.compile_fx.fx_compile_mode == FxCompileMode.SUBPROCESS:
+            self.skipTest("Expected failure under subprocess compile mode")
+
+        def fn(x, weight, bias):
+            return torch.nn.functional.conv2d(x, weight, bias, padding=1)
+
+        torch.manual_seed(0)
+        x = torch.randn(2, 3, 8, 8, device=self.device)
+        weight = torch.randn(4, 3, 3, 3, device=self.device)
+        bias = torch.randn(4, device=self.device)
+        compiled = torch.compile(fn)
+        if _conv_bwd_uses_triton_templates(self.device, x.dtype):
+            actual, codes = run_and_get_code(
+                lambda: _collect_conv2d_grads(compiled, x, weight, bias)
+            )
+            self.assertEqual(actual, _collect_conv2d_grads(fn, x, weight, bias))
+            # A process-wide cpp_wrapper drops the Python ATen choice, so
+            # call_aten_dw is only present for the default wrapper.
+            if not config.cpp_wrapper:
+                self.assertIn("call_aten_dw", "\n".join(codes))
+        else:
+            self.assertEqual(
+                _collect_conv2d_grads(compiled, x, weight, bias),
+                _collect_conv2d_grads(fn, x, weight, bias),
+            )
+
+    @skip_if_cpu
+    # cpp_wrapper on MPS cannot compile this (get_mps_lib_0_handle undeclared).
+    @skip_if_mps
+    @with_tf32_off
+    @parametrize("dtype", (torch.float32, torch.bfloat16))
+    @parametrize(
+        "weight_backends",
+        (
+            # ATen is the only weight candidate, so cpp_wrapper must use the
+            # aten.convolution_backward shim rather than call_aten_dw.
+            subtest("ATEN", name="weight_aten"),
+            # Both directions list ATEN and TRITON. The Python ATen choice is
+            # dropped; Triton is used where those kernels are enabled.
+            subtest("ATEN,TRITON", name="weight_aten_triton"),
+        ),
+    )
+    def test_conv2d_backward_mixed_aten_cpp_wrapper(self, dtype, weight_backends):
+        # 64->128 3x3 training backward, the shape that failed cpp_wrapper
+        # codegen on ROCm. Input backends stay ATEN,TRITON.
+        if torch._inductor.compile_fx.fx_compile_mode == FxCompileMode.SUBPROCESS:
+            self.skipTest("Expected failure under subprocess compile mode")
+
+        def fn(x, weight, bias):
+            return torch.nn.functional.conv2d(x, weight, bias, padding=1)
+
+        with config.patch(
+            {
+                "cpp_wrapper": True,
+                "max_autotune": True,
+                "max_autotune_conv_bwd_weight_backends": weight_backends,
+                "max_autotune_conv_bwd_input_backends": "ATEN,TRITON",
+            }
+        ):
+            torch.manual_seed(0)
+            x = torch.randn(2, 64, 8, 8, device=self.device, dtype=dtype)
+            weight = torch.randn(128, 64, 3, 3, device=self.device, dtype=dtype)
+            bias = torch.randn(128, device=self.device, dtype=dtype)
+            expected = _collect_conv2d_grads(fn, x, weight, bias)
+            # Eager and compiled may pick different cuDNN algorithms, so
+            # compare both against an fp64 reference.
+            inputs64 = [t.double() for t in (x, weight, bias)]
+            expected_fp64 = _collect_conv2d_grads(fn, *inputs64, grad_dtype=dtype)
+            actual, code = run_and_get_cpp_code(
+                lambda: _collect_conv2d_grads(torch.compile(fn), x, weight, bias)
+            )
+            # Same predicate the lowering uses, read while max_autotune is on.
+            uses_triton = _conv_bwd_uses_triton_templates(self.device, dtype)
+        self.assertTrue(same(expected, actual, fp64_ref=expected_fp64))
+        self.assertIn("CppWrapperCodeCache", code)
+        self.assertNotIn("call_aten_dw", code)
+        self.assertNotIn("call_aten_dx", code)
+        # cpp_wrapper drops the Python ATen choices. Templates are emitted only
+        # when both directions can use them. An ATen-only weight direction, or
+        # a device without Triton templates, uses the aten shim instead.
+        aten_shim = (
+            re.search(r"aoti_torch_\w+_convolution_backward\b", code) is not None
+        )
+        weight_has_triton = "TRITON" in weight_backends.split(",")
+        if uses_triton and weight_has_triton:
+            self.assertFalse(aten_shim)
+            self.assertIn("triton_tem_fused_convolution_backward", code)
+        else:
+            self.assertTrue(aten_shim)
+
+    @skip_if_cpu
     @config.patch(
         {
             "max_autotune": True,
@@ -8402,6 +8536,18 @@ for dtype in (torch.int32, torch.int64):
                 fn,
                 (torch.randn([1, 2, 4, 8]),),
             )
+
+    def test_var_mean_empty(self):
+        # https://github.com/pytorch/pytorch/issues/197108
+        def fn(x):
+            return (
+                *torch.var_mean(x),
+                *torch.std_mean(x, correction=0),
+                *torch.var_mean(x, -1),
+            )
+
+        self.common(fn, (torch.randn([0]),))
+        self.common(fn, (torch.randn([4, 0]),))
 
     def test_var_mean_div_by(self):
         def fn(x):
@@ -25693,6 +25839,97 @@ def _run_and_get_stripped_kernels(
 ) -> tuple[_T, list[str]]:
     result, codes = run_and_get_kernels(fn, *args, **kwargs)
     return result, [_strip_tmp_path(code) for code in codes]
+
+
+class ConvBackwardATenWrapperTest(TorchTestCase):
+    @parametrize("groups", (1, 2))
+    @parametrize("stride", (1, 2))
+    @parametrize("padding", (0, 1))
+    @parametrize("channels_last", (False, True))
+    def test_aten_autotune_wrappers_match_convolution_backward(
+        self, device, groups, stride, padding, channels_last
+    ):
+        # call_aten_dw / call_aten_dx are the ATen choices in conv backward
+        # autotune. They must write the requested gradient into the provided
+        # out tensor and match convolution_backward for that mask.
+        from torch._inductor.kernel.conv import call_aten_dw, call_aten_dx
+
+        stride_t = (stride, stride)
+        padding_t = (padding, padding)
+        in_channels = 4
+        out_channels = 6
+        kernel = 3
+        input_size = 8
+        out_h = (input_size + 2 * padding - kernel) // stride + 1
+        out_w = (input_size + 2 * padding - kernel) // stride + 1
+        x = torch.randn(2, in_channels, input_size, input_size, device=device)
+        weight = torch.randn(
+            out_channels,
+            in_channels // groups,
+            kernel,
+            kernel,
+            device=device,
+        )
+        grad_output = torch.randn(2, out_channels, out_h, out_w, device=device)
+        if channels_last:
+            x = x.contiguous(memory_format=torch.channels_last)
+            weight = weight.contiguous(memory_format=torch.channels_last)
+            grad_output = grad_output.contiguous(memory_format=torch.channels_last)
+
+        common = dict(
+            stride=stride_t,
+            padding=padding_t,
+            dilation=(1, 1),
+            transposed=False,
+            output_padding=(0, 0),
+            groups=groups,
+        )
+        grad_input_ref, grad_weight_ref, grad_bias_ref = (
+            torch.ops.aten.convolution_backward(
+                grad_output,
+                x,
+                weight,
+                None,
+                stride_t,
+                padding_t,
+                (1, 1),
+                False,
+                (0, 0),
+                groups,
+                (True, True, False),
+            )
+        )
+        self.assertIsNone(grad_bias_ref)
+
+        grad_weight = torch.empty_like(weight)
+        got_weight = call_aten_dw(
+            x,
+            grad_output,
+            out=grad_weight,
+            **common,
+        )
+        self.assertIs(got_weight, grad_weight)
+        self.assertEqual(got_weight, grad_weight_ref)
+
+        grad_input = torch.empty_like(x)
+        got_input = call_aten_dx(
+            grad_output,
+            weight,
+            out=grad_input,
+            **common,
+        )
+        self.assertIs(got_input, grad_input)
+        self.assertEqual(got_input, grad_input_ref)
+
+
+# Nothing here is CUDA-specific. Always instantiate, including XPU and MPS,
+# so the generic class is not collected without a device argument.
+instantiate_device_type_tests(
+    ConvBackwardATenWrapperTest,
+    globals(),
+    allow_mps=True,
+    allow_xpu=True,
+)
 
 
 if __name__ == "__main__":
