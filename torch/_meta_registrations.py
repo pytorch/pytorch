@@ -2366,6 +2366,18 @@ def meta_replication_pad1d_backward(grad_output, input, padding):
     return _pad1d_backward_common(grad_output, input, padding, is_reflection=False)
 
 
+def _pad_preserve_channels_last(input, output):
+    # CPU kernels preserve channels_last via suggest_memory_format(), but the
+    # CUDA, MPS and XPU kernels always produce contiguous output. Keep in sync
+    # with _reflection_or_replication_pad in torch/_decomp/decompositions.py.
+    if device_hint(input) in ("cuda", "mps", "xpu"):
+        return output
+    memory_format = utils.suggest_memory_format(input)
+    if memory_format != torch.contiguous_format:
+        return output.to(memory_format=memory_format)
+    return output
+
+
 def _pad2d_common(input, padding, *, is_reflection):
     from torch.fx.experimental.symbolic_shapes import sym_and
 
@@ -2419,14 +2431,7 @@ def _pad2d_common(input, padding, *, is_reflection):
         return input.new_empty((nplane, output_h, output_w))
     else:
         output = input.new_empty((nbatch, nplane, output_h, output_w))
-        # CPU kernels preserve channels_last via suggest_memory_format(),
-        # but CUDA kernels always produce contiguous output.
-        if (
-            device_hint(input) != "cuda"
-            and utils.suggest_memory_format(input) == torch.channels_last
-        ):
-            output = output.to(memory_format=torch.channels_last)
-        return output
+        return _pad_preserve_channels_last(input, output)
 
 
 @register_meta(aten.reflection_pad2d)
@@ -2493,7 +2498,7 @@ def meta_pad2d_backward(grad_output, self, padding):
         output_h == grad_output.size(dim_h),
         lambda: f"grad_output height unexpected. Expected: {output_h}, Got: {grad_output.size(dim_h)}",
     )
-    return self.new_empty(self.shape)
+    return _pad_preserve_channels_last(self, self.new_empty(self.shape))
 
 
 def _pad3d_common(input, padding, *, is_reflection):
@@ -2556,9 +2561,10 @@ def _pad3d_common(input, padding, *, is_reflection):
     )
 
     if batch_mode:
-        return input.new_empty((nbatch, nplane, output_d, output_h, output_w))  # type: ignore[possibly-undefined]
+        output = input.new_empty((nbatch, nplane, output_d, output_h, output_w))  # type: ignore[possibly-undefined]
     else:
-        return input.new_empty((nplane, output_d, output_h, output_w))
+        output = input.new_empty((nplane, output_d, output_h, output_w))
+    return _pad_preserve_channels_last(input, output)
 
 
 @register_meta(aten.reflection_pad3d)
@@ -2631,7 +2637,7 @@ def meta_pad3d_backward(grad_output, input, padding):
         lambda: f"grad_output depth unexpected. Expected: {output_d}, Got: {grad_output.size(dim_d)}",
     )
 
-    return input.new_empty(input.shape)
+    return _pad_preserve_channels_last(input, input.new_empty(input.shape))
 
 
 @register_meta(aten._pdist_forward)
