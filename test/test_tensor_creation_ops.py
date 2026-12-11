@@ -2124,6 +2124,28 @@ class TestTensorCreation(TestCase):
             torch.range(0, 10, device=device)
             self.assertEqual(len(w), 1)
 
+    @suppress_warnings
+    def test_range_fractional_step_integral_dtype(self, device):
+        # Regression test for https://github.com/pytorch/pytorch/issues/209199
+        # A fractional step that truncates to zero for an integral dtype
+        # used to reach an integer division by zero in range_out (crash on
+        # x86, silent wrong result on ARM).
+        for dtype in (torch.int64, torch.int32, torch.uint8):
+            with self.assertRaisesRegex(RuntimeError, "step must be nonzero"):
+                torch.range(0, 10, 0.5, device=device, dtype=dtype)
+            with self.assertRaisesRegex(RuntimeError, "step must be nonzero"):
+                torch.range(10, 0, -0.5, device=device, dtype=dtype)
+
+        # Valid cases keep working.
+        self.assertEqual(
+            torch.range(0, 5, 1, device=device, dtype=torch.int64),
+            torch.tensor([0, 1, 2, 3, 4, 5], device=device),
+        )
+        self.assertEqual(
+            torch.range(0, 2, 0.5, device=device, dtype=torch.float32),
+            torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0], device=device),
+        )
+
     # TODO: this test should be updated
     def test_arange(self, device):
         res = torch.tensor(range(10000), device=device)

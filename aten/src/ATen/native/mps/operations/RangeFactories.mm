@@ -152,6 +152,9 @@ Tensor& range_mps_out(const Scalar& start, const Scalar& end, const Scalar& step
     }
 
     arange_check_bounds(start, end, step);
+    // Same re-check as the CPU/CUDA range_out: a fractional step
+    // truncates to 0 in accscalar_t for integral dtypes.
+    TORCH_CHECK_VALUE(xstep != 0, "step must be nonzero");
 
     TORCH_CHECK(size_d >= 0 && size_d <= static_cast<double>(std::numeric_limits<int64_t>::max()),
                 "invalid size, possible overflow?");
