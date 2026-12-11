@@ -4,6 +4,7 @@
 #include <ATen/Parallel.h>
 #include <c10/util/TypeList.h>
 #include <c10/core/Scalar.h>
+#include <c10/util/Exception.h>
 #include <c10/util/irange.h>
 
 #include <type_traits>
@@ -283,12 +284,15 @@ void binary_kernel_reduce_vec(TensorIteratorBase& iter, func_t op, vec_func_t vo
 // and input has contiguous most inner dimension, `binary_kernel_reduce_lastdim`
 // can be used.
 inline bool is_reduce_lastdim(TensorIteratorBase& iter) {
+  const int in{iter.noutputs()};  // the single input follows the outputs
   return iter.num_reduce_dims() == 1 && iter.is_dim_reduced(0)
-      && iter.ninputs() == 1 && iter.strides(1)[0] == iter.element_size(1);
+      && iter.ninputs() == 1 && iter.strides(in)[0] == iter.element_size(in);
 }
 
 template <typename reduce_func_t>
 void binary_kernel_reduce_lastdim(TensorIteratorBase& iter, reduce_func_t reduce_op) {
+  // is_reduce_lastdim also accepts several outputs; this loop handles one.
+  TORCH_INTERNAL_ASSERT(iter.noutputs() == 1);
   auto shape = iter.shape();
   int64_t dim_size = shape[0];
   int64_t grain_size = std::max((int64_t) 1, at::internal::GRAIN_SIZE / dim_size);
