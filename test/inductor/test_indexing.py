@@ -355,6 +355,29 @@ class TestIndexingSimplification(InductorTestCase):
         expr = ModularIndexing(r + 160 * x + 1, 1, 109120 * s0)
         self.assertEqual(sizevars.simplify_with_ranges(expr, var_ranges), expr)
 
+    def test_modular_indexing_range_end_with_unknown_symbol(self):
+        # Range ends can hold symbols the ShapeEnv has no range for, like m_end in the
+        # CPP GEMM template. Substituting them into the base must not assert, and
+        # nothing may be assumed about their sign: x < 32 - k only bounds x if k >= 0.
+        sizevars = SizeVarAllocator()
+        m_end = sympy.Symbol("m_end", integer=True)
+        k = sympy.Symbol("k", integer=True)
+        x = sympy.Symbol("x", integer=True, nonnegative=True)
+        r = sympy.Symbol("r", integer=True, nonnegative=True)
+        expr = ModularIndexing(r + 32 * x, 1, 1024)
+        self.assertEqual(sizevars.simplify_with_ranges(expr, {x: m_end, r: 32}), expr)
+        self.assertEqual(sizevars.simplify_with_ranges(expr, {x: 32 - k, r: 32}), expr)
+
+    @unittest.skipUnless(HAS_CPU, "requires CPU")
+    @config.patch(
+        freezing=True, max_autotune=True, max_autotune_gemm_backends="CPP,ATEN"
+    )
+    def test_cpp_gemm_epilogue_3d_input(self):
+        m = torch.nn.Linear(52, 32).eval()
+        x = torch.randn(16, 8, 52)
+        with torch.no_grad():
+            self.assertEqual(torch.compile(lambda x: m(x).relu())(x), m(x).relu())
+
     @unittest.skipIf(not HAS_GPU, "requires a triton backend")
     def test_flatten_floordiv_view_is_fused(self):
         # [s0, (200*s1)//s0, 64] -> [s0*((200*s1)//s0), 64] reindexes through an identity
