@@ -23,6 +23,7 @@ from torch.testing._internal.common_utils import (
     TestCase,
 )
 
+
 PORT = 1
 SYSFS = "/sys/class/infiniband"
 # Settings of the fabric under test. The defaults work in loopback.
