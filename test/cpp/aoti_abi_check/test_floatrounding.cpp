@@ -10,10 +10,10 @@ namespace aot_inductor {
 
 using namespace torch::headeronly;
 
-constexpr auto kNearest = RoundingMode::ToNearestEven;
-constexpr auto kZero = RoundingMode::TowardZero;
-constexpr auto kUp = RoundingMode::TowardPositive;
-constexpr auto kDown = RoundingMode::TowardNegative;
+constexpr auto kNearest = FloatRoundingMode::ToNearestEven;
+constexpr auto kZero = FloatRoundingMode::TowardZero;
+constexpr auto kUp = FloatRoundingMode::TowardPositive;
+constexpr auto kDown = FloatRoundingMode::TowardNegative;
 constexpr float kInfinity = std::numeric_limits<float>::infinity();
 constexpr float kNaN = std::numeric_limits<float>::quiet_NaN();
 

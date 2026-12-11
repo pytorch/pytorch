@@ -18,7 +18,7 @@ void to_dtype_rounded_kernel_cuda(
     TensorIteratorBase& iter,
     FloatFormat dst,
     ScalarType bits_dtype,
-    c10::RoundingMode mode) {
+    c10::FloatRoundingMode mode) {
   if (iter.numel() == 0) {
     return;
   }

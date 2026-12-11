@@ -16,15 +16,15 @@
 namespace at::native {
 namespace {
 
-c10::RoundingMode parse_rounding_mode(std::string_view round) {
+c10::FloatRoundingMode parse_rounding_mode(std::string_view round) {
   if (round == "to_nearest_even") {
-    return c10::RoundingMode::ToNearestEven;
+    return c10::FloatRoundingMode::ToNearestEven;
   } else if (round == "toward_zero") {
-    return c10::RoundingMode::TowardZero;
+    return c10::FloatRoundingMode::TowardZero;
   } else if (round == "toward_positive") {
-    return c10::RoundingMode::TowardPositive;
+    return c10::FloatRoundingMode::TowardPositive;
   } else if (round == "toward_negative") {
-    return c10::RoundingMode::TowardNegative;
+    return c10::FloatRoundingMode::TowardNegative;
   }
   TORCH_CHECK_VALUE(
       false,
@@ -56,7 +56,7 @@ void check_rounded_conversion(ScalarType src, ScalarType dst) {
 
 } // namespace
 
-c10::RoundingMode check_to_dtype_rounded(
+c10::FloatRoundingMode check_to_dtype_rounded(
     const TensorBase& self,
     ScalarType dtype,
     std::string_view round) {

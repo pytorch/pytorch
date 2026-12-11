@@ -60,7 +60,7 @@ HIDDEN_NAMESPACE_BEGIN(torch, headeronly)
 
 // The values are part of the ABI (e.g. of compiled extensions): do not reorder.
 // Other values are undefined.
-enum class RoundingMode : uint8_t {
+enum class FloatRoundingMode : uint8_t {
   ToNearestEven = 0,
   TowardZero = 1,
   TowardPositive = 2,
@@ -176,7 +176,7 @@ inline constexpr FloatFormat kFloatFormat = [] {
 // than Src: returns the encoding of the result.
 template <typename Src>
 C10_HOST_DEVICE C10_ALWAYS_INLINE uint32_t
-convert_to_format(Src x, FloatFormat dst, RoundingMode mode) {
+convert_to_format(Src x, FloatFormat dst, FloatRoundingMode mode) {
   using SrcL = std::numeric_limits<Src>;
   static_assert(
       std::is_same_v<Src, float> || std::is_same_v<Src, double>,
@@ -270,10 +270,10 @@ convert_to_format(Src x, FloatFormat dst, RoundingMode mode) {
   // Consecutive magnitudes have consecutive encodings, so rounding up is a +1
   // that carries into the exponent, or past the largest finite value, by
   // itself.
-  bool to_zero = mode == RoundingMode::TowardZero ||
-      (mode == RoundingMode::TowardPositive && neg) ||
-      (mode == RoundingMode::TowardNegative && !neg);
-  if (mode == RoundingMode::ToNearestEven) {
+  bool to_zero = mode == FloatRoundingMode::TowardZero ||
+      (mode == FloatRoundingMode::TowardPositive && neg) ||
+      (mode == FloatRoundingMode::TowardNegative && !neg);
+  if (mode == FloatRoundingMode::ToNearestEven) {
     dst_enc += guard && (sticky || (dst_enc & 1) || dst.mantissa_bits == 0);
   } else if (!to_zero) {
     dst_enc += guard || sticky;
@@ -297,7 +297,7 @@ convert_to_format(Src x, FloatFormat dst, RoundingMode mode) {
 // first, which is exact. Dst is float (from double only), Half, BFloat16 or a
 // Float8 type, as described by detail::kFloatFormat.
 template <typename Dst, typename Src>
-C10_HOST_DEVICE Dst convert_with_rounding(Src x, RoundingMode mode) {
+C10_HOST_DEVICE Dst convert_with_rounding(Src x, FloatRoundingMode mode) {
   static_assert(
       std::is_same_v<Src, float> || std::is_same_v<Src, double>,
       "the source must be float or double");
@@ -313,5 +313,5 @@ HIDDEN_NAMESPACE_END(torch, headeronly)
 
 namespace c10 {
 using torch::headeronly::convert_with_rounding;
-using torch::headeronly::RoundingMode;
+using torch::headeronly::FloatRoundingMode;
 } // namespace c10
