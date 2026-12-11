@@ -5527,12 +5527,21 @@ class TestCase(expecttest.TestCase):
         # Verifies that an exception with the type expected_exception and message
         # matching the regular expression defined by expected_regex is thrown.
         # If the test is instantiated for a non-native device type (like XLA)
-        # then the message is not validated.
+        # or an out-of-tree PrivateUse1 backend, then the message is not
+        # validated.
 
         # Checks whether the test is instantiated for a device type by testing
         # if the test class has defined the device_type attribute and,
-        # if so, tests whether the instantiated device type is native or not
-        if hasattr(self, 'device_type') and self.device_type not in NATIVE_DEVICES and self.device_type != "mps":  # type: ignore[attr-defined]
+        # if so, tests whether the instantiated device type is a built-in
+        # native device or an out-of-tree backend.
+        if (
+            hasattr(self, 'device_type')
+            and (
+                self.device_type not in NATIVE_DEVICES
+                or self.device_type == torch._C._get_privateuse1_backend_name()
+            )
+            and self.device_type != "mps"
+        ):  # type: ignore[attr-defined]
             # empty string matches any string
             expected_regex = ''
 

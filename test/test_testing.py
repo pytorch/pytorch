@@ -137,6 +137,25 @@ class TestTesting(TestCase):
         with self.assertRaisesRegex(AssertionError, re.escape("True is not false : plain")):
             self.assertFalse(True, msg="plain")
 
+    def test_assertRaisesRegex_ignore_msg_privateuse1(self):
+        privateuse1_name = torch._C._get_privateuse1_backend_name()
+
+        class FakePrivateUse1Test(TestCase):
+            device_type = privateuse1_name
+
+        tc = FakePrivateUse1Test()
+        with tc.assertRaisesRegex(RuntimeError, "exact cpu message"):
+            raise RuntimeError("different out-of-tree backend message")
+
+        # Built-in native devices still validate the regex.
+        class FakeCPUTest(TestCase):
+            device_type = "cpu"
+
+        cpu_tc = FakeCPUTest()
+        with self.assertRaises(AssertionError):
+            with cpu_tc.assertRaisesRegex(RuntimeError, "exact cpu message"):
+                raise RuntimeError("different message")
+
     def _isclose_helper(self, tests, device, dtype, equal_nan, atol=1e-08, rtol=1e-05):
         for test in tests:
             a = torch.tensor((test[0],), device=device, dtype=dtype)
