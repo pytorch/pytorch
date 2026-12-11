@@ -657,6 +657,8 @@ def convolution(
             and is_ones(stride)
             and is_zeros(padding)
             and groups == 1
+            # conv1x1_via_mm only has a Python implementation (#204342)
+            and not V.graph.cpp_wrapper
         ):
             choices.append(aten_conv1x1_via_mm.bind(args, layout))
 
