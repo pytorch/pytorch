@@ -7,8 +7,15 @@
 #include <ATen/cpu/vec/vec.h>
 #include <ATen/native/cpu/int_mm_kernel.h>
 #include <ATen/native/cpu/utils.h>
-#include <c10/util/irange.h>
 #include <c10/util/Unroll.h>
+#include <c10/util/bit_cast.h>
+#include <c10/util/irange.h>
+
+#include <algorithm>
+
+#if defined(CPU_CAPABILITY_AVX2)
+#include <immintrin.h>
+#endif
 
 #if (defined(_WIN32) || defined(_WIN64))
 #define RESTRICT __restrict
@@ -303,7 +310,7 @@ inline void tinygemm_kernel(
     int K) {
   tinygemm_kernel_<BLOCK_M, BLOCK_N>(A, B, scales, C, lda, ldb, ldc, K);
 }
-#endif
+#else
 
 // non-vectorized version
 template <int BLOCK_M, int BLOCK_N, typename T>
@@ -330,6 +337,7 @@ inline void tinygemm_kernel(
     }
   }
 }
+#endif // !defined(C10_MOBILE) && defined(__aarch64__)
 
 #define LAUNCH_TINYGEMM_KERNEL(MB_SIZE, NB_SIZE)                 \
   tinygemm_kernel<MB_SIZE, NB_SIZE>(                             \
@@ -431,8 +439,180 @@ void int8pack_mm_kernel(
   }
 }
 
+#if defined(CPU_CAPABILITY_AVX2)
+C10_ALWAYS_INLINE __m256i widen_int8(const int8_t* ptr) {
+  return _mm256_cvtepi8_epi16(
+      _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr)));
+}
+
+C10_ALWAYS_INLINE uint32_t reduce_int_mm_accum(__m256i accum) {
+  __m128i sum = _mm_add_epi32(
+      _mm256_castsi256_si128(accum), _mm256_extracti128_si256(accum, 1));
+  sum = _mm_hadd_epi32(sum, sum);
+  sum = _mm_hadd_epi32(sum, sum);
+  return static_cast<uint32_t>(_mm_cvtsi128_si32(sum));
+}
+
+C10_ALWAYS_INLINE int32_t int_mm_dot_avx2(
+    const int8_t* a,
+    const int8_t* b,
+    int64_t k) {
+  __m256i accum = _mm256_setzero_si256();
+  int64_t j = 0;
+  for (; j + 16 <= k; j += 16) {
+    accum = _mm256_add_epi32(
+        accum, _mm256_madd_epi16(widen_int8(a + j), widen_int8(b + j)));
+  }
+  // Use the same modulo-2^32 arithmetic for the vector and scalar sums.
+  uint32_t value = reduce_int_mm_accum(accum);
+  for (; j < k; ++j) {
+    value += static_cast<int32_t>(a[j]) * static_cast<int32_t>(b[j]);
+  }
+  return c10::bit_cast<int32_t>(value);
+}
+
+C10_ALWAYS_INLINE void int_mm_four_rows_avx2(
+    const int8_t* x0,
+    const int8_t* y,
+    int32_t* out,
+    int64_t k,
+    int64_t lda,
+    int64_t ldc) {
+  const auto* x1 = x0 + lda;
+  const auto* x2 = x1 + lda;
+  const auto* x3 = x2 + lda;
+  __m256i a0 = _mm256_setzero_si256();
+  __m256i a1 = a0, a2 = a0, a3 = a0;
+  int64_t j = 0;
+  for (; j + 16 <= k; j += 16) {
+    const auto w = widen_int8(y + j);
+    a0 = _mm256_add_epi32(a0, _mm256_madd_epi16(widen_int8(x0 + j), w));
+    a1 = _mm256_add_epi32(a1, _mm256_madd_epi16(widen_int8(x1 + j), w));
+    a2 = _mm256_add_epi32(a2, _mm256_madd_epi16(widen_int8(x2 + j), w));
+    a3 = _mm256_add_epi32(a3, _mm256_madd_epi16(widen_int8(x3 + j), w));
+  }
+  uint32_t v0 = reduce_int_mm_accum(a0), v1 = reduce_int_mm_accum(a1);
+  uint32_t v2 = reduce_int_mm_accum(a2), v3 = reduce_int_mm_accum(a3);
+  for (; j < k; ++j) {
+    const int32_t w = y[j];
+    v0 += static_cast<int32_t>(x0[j]) * w;
+    v1 += static_cast<int32_t>(x1[j]) * w;
+    v2 += static_cast<int32_t>(x2[j]) * w;
+    v3 += static_cast<int32_t>(x3[j]) * w;
+  }
+  out[0] = c10::bit_cast<int32_t>(v0);
+  out[ldc] = c10::bit_cast<int32_t>(v1);
+  out[2 * ldc] = c10::bit_cast<int32_t>(v2);
+  out[3 * ldc] = c10::bit_cast<int32_t>(v3);
+}
+#endif
+
+bool int_mm_fallback_kernel(const Tensor& a, const Tensor& b, Tensor& out) {
+#if defined(CPU_CAPABILITY_AVX2)
+  const auto* a_data = a.const_data_ptr<int8_t>();
+  const auto* b_data = b.const_data_ptr<int8_t>();
+  auto* c_data = out.data_ptr<int32_t>();
+  const int64_t m = a.size(0);
+  const int64_t k = a.size(1);
+  const int64_t n = b.size(1);
+  const int64_t lda = a.stride(0);
+  const int64_t ldb = b.stride(1);
+  const int64_t full_groups = m / 4;
+  const int64_t groups = full_groups + m % 4;
+
+  if (m >= 32 && n >= 64 && k >= 256) {
+    // Reuse a panel of B across up to eight row groups.
+    constexpr int64_t group_tile = 8;
+    constexpr int64_t weight_panel_bytes = 128 * 1024;
+    const int64_t col_tile = std::clamp<int64_t>(weight_panel_bytes / k, 1, 32);
+    const int64_t row_tiles = 1 + (groups - 1) / group_tile;
+    const int64_t col_tiles = 1 + (n - 1) / col_tile;
+    const int64_t tiles = row_tiles * col_tiles;
+    // Partial row or column tiles can carry much less work than full tiles.
+    const int64_t full_tiles = (m / (4 * group_tile)) * (n / col_tile);
+    const bool partial_row_tile = m % (4 * group_tile) != 0;
+    const bool partial_col_tile = n % col_tile != 0;
+    // With tails on both axes, use the finer-grained schedule so a contiguous
+    // worker range is not left with mostly narrow column tiles.
+    if (!(partial_row_tile && partial_col_tile) &&
+        full_tiles / at::get_num_threads() >= 2) {
+      // Cycle through row tiles within each column panel when one row tile is
+      // partial, so contiguous worker ranges mix full tiles and tail tiles.
+      const int64_t minor_tiles = partial_row_tile ? row_tiles : col_tiles;
+      at::parallel_for(
+          0, tiles, 1,
+          [&](int64_t begin, int64_t end) {
+            for (int64_t tile = begin; tile < end; ++tile) {
+              const int64_t major = tile / minor_tiles;
+              const int64_t minor = tile % minor_tiles;
+              const int64_t first_group =
+                  (partial_row_tile ? minor : major) * group_tile;
+              const int64_t first_col =
+                  (partial_row_tile ? major : minor) * col_tile;
+              const int64_t last_group = std::min(first_group + group_tile, groups);
+              const int64_t last_col = std::min(first_col + col_tile, n);
+              for (int64_t group = first_group; group < last_group; ++group) {
+                if (group < full_groups) {
+                  const int64_t row = 4 * group;
+                  for (int64_t col = first_col; col < last_col; ++col) {
+                    int_mm_four_rows_avx2(
+                        a_data + row * lda, b_data + col * ldb,
+                        c_data + row * n + col, k, lda, n);
+                  }
+                } else {
+                  const int64_t row = 3 * full_groups + group;
+                  for (int64_t col = first_col; col < last_col; ++col) {
+                    c_data[row * n + col] = int_mm_dot_avx2(
+                        a_data + row * lda, b_data + col * ldb, k);
+                  }
+                }
+              }
+            }
+          });
+      return true;
+    }
+  }
+
+  at::parallel_for(0, groups * n, 1, [&](int64_t begin, int64_t end) {
+    int64_t group = begin / n;
+    int64_t first_col = begin % n;
+    // A worker may start or end partway through a row group.
+    while (begin < end) {
+      const int64_t span = std::min(n - first_col, end - begin);
+      const int64_t last_col = first_col + span;
+      if (group < full_groups) {
+        const int64_t row = 4 * group;
+        const auto* a_row = a_data + row * lda;
+        auto* c_row = c_data + row * n;
+        for (int64_t col = first_col; col < last_col; ++col) {
+          int_mm_four_rows_avx2(
+              a_row, b_data + col * ldb, c_row + col, k, lda, n);
+        }
+      } else {
+        const int64_t row = 3 * full_groups + group;
+        const auto* a_row = a_data + row * lda;
+        auto* c_row = c_data + row * n;
+        for (int64_t col = first_col; col < last_col; ++col) {
+          c_row[col] = int_mm_dot_avx2(a_row, b_data + col * ldb, k);
+        }
+      }
+      begin += span;
+      first_col = 0;
+      ++group;
+    }
+  });
+  return true;
+#else
+  (void)a;
+  (void)b;
+  (void)out;
+  return false;
+#endif
+}
+
 } // anonymous namespace
 
 ALSO_REGISTER_AVX512_DISPATCH(int8pack_mm_stub, &int8pack_mm_kernel)
+REGISTER_DISPATCH(int_mm_fallback_stub, &int_mm_fallback_kernel)
 
 } // at::native
