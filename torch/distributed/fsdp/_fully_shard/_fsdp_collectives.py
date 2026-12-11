@@ -845,20 +845,23 @@ def foreach_reduce(
     # padding copies go on the current stream, where they can reuse blocks it
     # freed, e.g. activations, when a state holds them until the current stream
     # waits on the post-reduce event:
-    # - Without an all-reduce, an all-reduce hook, or post-accumulate-grad
-    #   hooks, the ReduceScatterState holds them all. It is released at the next
-    #   group's post_backward, so with hooks (e.g. optimizer in backward) that
-    #   wait would stall the current stream behind them.
+    # - Without an all-reduce or an all-reduce hook, the ReduceScatterState
+    #   holds them all. It is released at the next group's post_backward.
     # - With an all-reduce or an all-reduce hook, and no partial reduce, the
     #   AllReduceState holds the reduce output, as on the comm streams. It also
-    #   holds the copies when they become the gradients (all grads None, no
-    #   post-accumulate-grad hooks), since holding a temporary until the
-    #   group's next post_backward costs memory.
-    # - A post-accumulate-grad hook of this or a later group can free an
-    #   existing sharded gradient that the option allocated on the current
-    #   stream in an earlier backward while the post-reduce stream still adds
-    #   into it. An AllReduceState, if any, holds these gradients. Otherwise
-    #   the ReduceScatterState holds them and its event becomes the post-reduce
+    #   holds the copies when they become the gradients (all grads None),
+    #   since holding a temporary until the group's next post_backward costs
+    #   memory.
+    # - Post-accumulate-grad hooks (e.g. optimizer in backward) may free the
+    #   gradients, so all buffers stay on the comm streams. Holding the
+    #   buffers would keep freed gradients allocated: the ReduceScatterState
+    #   until the next group's post_backward, which would wait behind the
+    #   hooks, and the AllReduceState until the end of backward.
+    # - A hook registered later can still free an existing sharded gradient
+    #   that the option allocated on the current stream in an earlier
+    #   backward, while the post-reduce stream still adds into it. An
+    #   AllReduceState, if any, holds these gradients. Otherwise the
+    #   ReduceScatterState holds them and its event becomes the post-reduce
     #   event.
     # An AllReduceState with the option or with these gradients is released
     # only after the current stream waits on the post-reduce event.
@@ -870,14 +873,13 @@ def foreach_reduce(
     # Copies into current-stream buffers rely on nothing being queued on the
     # current stream after reduce_scatter_stream.wait_stream(current_stream).
     # CPU offload keeps all of them on the comm streams.
-    on_current_stream = reduce_buffers_in_current_stream and not any(
-        fsdp_param.offload_to_cpu for fsdp_param in fsdp_params
+    on_current_stream = (
+        reduce_buffers_in_current_stream
+        and not has_grad_hooks
+        and not any(fsdp_param.offload_to_cpu for fsdp_param in fsdp_params)
     )
     held_by_reduce_scatter_state = (
-        on_current_stream
-        and all_reduce_group is None
-        and all_reduce_hook is None
-        and not has_grad_hooks
+        on_current_stream and all_reduce_group is None and all_reduce_hook is None
     )
     # A partial reduce returns before the all-reduce and holds no state
     partial_reduce = all_reduce_group is not None and not all_reduce_grads
@@ -888,7 +890,6 @@ def foreach_reduce(
     )
     copies_on_current_stream = held_by_reduce_scatter_state or (
         held_by_all_reduce_state
-        and not has_grad_hooks
         and all(fsdp_param.sharded_param.grad is None for fsdp_param in fsdp_params)
     )
 
