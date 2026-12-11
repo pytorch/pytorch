@@ -184,20 +184,26 @@ class TestStaticTritonLauncherUnit(TestCase):
         ).load_kernel(0)
 
     @parametrize(
-        "binary,version,is_fbtriton,uses_static_lds",
+        "binary,static_lds,version,is_fbtriton,uses_static_lds",
         [
-            ("hsaco", (3, 8), True, False),
-            ("hsaco", (3, 9), False, False),
-            ("hsaco", (3, 9), True, True),
-            ("hsaco", (3, 10), False, True),
-            ("cubin", (3, 9), True, False),
-            ("cubin", (3, 10), False, False),
+            ("hsaco", 135040, (3, 8), True, False),
+            ("hsaco", 135040, (3, 9), False, False),
+            ("hsaco", 135040, (3, 9), True, True),
+            # A gated build whose kernels still use dynamic LDS.
+            ("hsaco", 0, (3, 9), True, False),
+            ("hsaco", None, (3, 10), False, False),
+            ("hsaco", 135040, (3, 10), False, True),
+            ("cubin", None, (3, 9), True, False),
+            ("cubin", None, (3, 10), False, False),
         ],
     )
     def test_static_lds_launches_without_dynamic_shared_memory(
-        self, binary, version, is_fbtriton, uses_static_lds
+        self, binary, static_lds, version, is_fbtriton, uses_static_lds
     ):
         shared = 135040
+        asm = {binary: binary.encode()}
+        if static_lds is not None:
+            asm["amdgcn"] = f".amdhsa_group_segment_fixed_size {static_lds}\n"
         with (
             mock.patch(
                 "torch._inductor.runtime.static_triton_launcher.get_triton_version",
@@ -209,7 +215,7 @@ class TestStaticTritonLauncherUnit(TestCase):
             ),
         ):
             kernel = self._global_scratch_kernel(
-                asm={binary: binary.encode()}, global_scratch_size=0, shared=shared
+                asm=asm, global_scratch_size=0, shared=shared
             )
         self.assertEqual(kernel.uses_static_lds, uses_static_lds)
         kernel.function = None

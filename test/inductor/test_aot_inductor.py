@@ -46,6 +46,7 @@ from torch._inductor.graph import GraphLowering
 from torch._inductor.package import package_aoti
 from torch._inductor.runtime.hints import HeuristicType
 from torch._inductor.runtime.runtime_utils import cache_dir
+from torch._inductor.runtime.static_triton_launcher import hip_kernel_uses_static_lds
 from torch._inductor.select_algorithm import TritonTemplate
 from torch._inductor.test_case import TestCase
 from torch._inductor.utils import (
@@ -5604,6 +5605,63 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
                 return c
 
         self.check_model(Model(), (a, b))
+
+    def test_triton_kernel_static_lds_shared_mem(self):
+        # A kernel whose LDS is static is loaded and launched with no dynamic
+        # LDS; otherwise with all of metadata.shared.
+        if self.device != GPU_TYPE or not torch.version.hip:
+            raise unittest.SkipTest("requires a ROCm GPU")
+
+        @triton.jit
+        def matmul_kernel(
+            a_ptr,
+            b_ptr,
+            c_ptr,
+            K,
+            N,
+            BLOCK_M: tl.constexpr,
+            BLOCK_N: tl.constexpr,
+            BLOCK_K: tl.constexpr,
+        ):
+            offs_m = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+            offs_n = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+            offs_k = tl.arange(0, BLOCK_K)
+            a_ptrs = a_ptr + offs_m[:, None] * K + offs_k[None, :]
+            b_ptrs = b_ptr + offs_k[:, None] * N + offs_n[None, :]
+            acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+            for _ in range(0, K, BLOCK_K):
+                acc += tl.dot(tl.load(a_ptrs), tl.load(b_ptrs))
+                a_ptrs += BLOCK_K
+                b_ptrs += BLOCK_K * N
+            c_ptrs = c_ptr + offs_m[:, None] * N + offs_n[None, :]
+            tl.store(c_ptrs, acc.to(tl.float16))
+
+        meta = {"BLOCK_M": 64, "BLOCK_N": 64, "BLOCK_K": 64}
+        launch = {"num_warps": 4, "num_stages": 2}
+        M = N = K = 256
+        grid = (M // 64, N // 64)
+        a = torch.randn(M, K, device=self.device, dtype=torch.float16)
+        b = torch.randn(K, N, device=self.device, dtype=torch.float16)
+        c = torch.empty(M, N, device=self.device, dtype=torch.float16)
+        compiled = matmul_kernel[grid](a, b, c, K, N, **meta, **launch)
+        shared = compiled.metadata.shared
+        self.assertGreater(shared, 0)
+        static = hip_kernel_uses_static_lds(compiled.asm.get("amdgcn"), shared)
+        expected = 0 if static else shared
+        matmul = triton.autotune(configs=[triton.Config(meta, **launch)], key=[])(
+            matmul_kernel
+        )
+
+        class Model(torch.nn.Module):
+            def forward(self, a, b):
+                c = torch.empty(M, N, device=a.device, dtype=torch.float16)
+                matmul[grid](a, b, c, K, N)
+                return c
+
+        _, code = run_and_get_cpp_code(self.check_model, Model(), (a, b))
+        FileCheck().check(f'"matmul_kernel", {expected}').check(
+            f", {launch['num_warps']}, {expected}, kernel_args_"
+        ).run(code)
 
     @decorateIf(
         unittest.skip("requires triton.tools.tensor_descriptor TMA support"),
