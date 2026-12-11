@@ -309,13 +309,11 @@ class TORCH_API ProcessGroupXCCL : public ::c10d::Backend {
   // joining when called from the watchdog thread itself.
   void stopWatchdog();
 
-  enum class CommState {
-    NORMAL,
-    ERROR,
-    TIMEOUT,
-  };
+  using CommState = XcclCommState;
 
-  std::atomic<CommState> comm_state_{CommState::NORMAL};
+  // Shared with every WorkXCCL::State issued on this group; see XcclCommState.
+  const std::shared_ptr<std::atomic<CommState>> comm_state_ =
+      std::make_shared<std::atomic<CommState>>(CommState::NORMAL);
 
   onecclDataType_t getXcclDataType(const at::Tensor& tensor);
   c10::intrusive_ptr<WorkXCCL> createWork(

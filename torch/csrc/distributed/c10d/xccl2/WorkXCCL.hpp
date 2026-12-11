@@ -49,6 +49,15 @@ class XcclEventPool {
   std::atomic<bool> timing_enabled_;
 };
 
+// Health of a process group. The group and every WorkXCCL::State issued on it
+// share one instance, so a work sees the group fail (as nccl2's work reads
+// comm->getError()) without a pointer back to a group it may outlive.
+enum class XcclCommState {
+  NORMAL,
+  ERROR,
+  TIMEOUT,
+};
+
 // The backend identity a work still needs once it has been issued: the logging
 // prefixes and the device whose current stream wait() orders against. Copied at
 // construction, for the same lifetime reason as XcclEventPool. The accessors
@@ -212,6 +221,7 @@ class WorkXCCL : public c10d::Work {
     void publishResult();
 
     XcclCommInfo comm_info;
+    std::shared_ptr<const std::atomic<XcclCommState>> comm_state;
     std::weak_ptr<XcclEventPool> event_pool;
     // Fixed at construction so the events go back to the pool only if it is
     // still in the same timing mode.

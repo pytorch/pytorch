@@ -96,6 +96,7 @@ WorkXCCL::State::State(
     c10::xpu::XPUStream stream,
     std::chrono::milliseconds timeout_ms)
     : comm_info(makeCommInfo(comm)),
+      comm_state(comm->comm_state_),
       event_pool(comm->getEventPool()),
       stream(stream),
       timeout_ms(timeout_ms),
@@ -220,6 +221,19 @@ WorkXCCL::WorkStatus WorkXCCL::State::checkStatus(
   if (status() == WorkStatus::COMPLETED || status() == WorkStatus::ERROR ||
       status() == WorkStatus::TIMEDOUT) {
     return status();
+  }
+
+  // As in nccl2, a failure of the group -- abort(), or one the watchdog found
+  // on another work -- fails every work still in flight on it.
+  switch (comm_state->load()) {
+    case XcclCommState::TIMEOUT:
+      setStatus(WorkStatus::TIMEDOUT);
+      return status();
+    case XcclCommState::ERROR:
+      setStatus(WorkStatus::ERROR);
+      return status();
+    case XcclCommState::NORMAL:
+      break;
   }
 
   // Step 1: if the start event has not been observed to complete yet, query it.

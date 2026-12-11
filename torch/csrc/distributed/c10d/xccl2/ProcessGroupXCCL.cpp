@@ -223,6 +223,10 @@ ProcessGroupXCCL::~ProcessGroupXCCL() {
         << " was not finalized before destruction. "
         << "This may indicate a resource leak. Please call finalize() explicitly.";
 
+    // Works still in flight would otherwise wait out their own timeout; a work
+    // the caller still holds reads this shared state, never this object.
+    *comm_state_ = CommState::ERROR;
+
     // The allocator hook holds a raw pointer to this backend; drop it before
     // anything else so a concurrent allocator event cannot reach a dead object.
     detachMemoryHook();
@@ -385,7 +389,7 @@ c10::intrusive_ptr<::c10d::Backend> ProcessGroupXCCL::split(
   } catch (...) {
     // As in nccl2: the parent's state is undefined after a failed collective
     // split, so mark it failed and drop its communicator.
-    comm_state_ = CommState::ERROR;
+    *comm_state_ = CommState::ERROR;
     if (new_comm) {
       XCCL_CHECK_IGNORE(
           xccl_api_,
@@ -519,12 +523,12 @@ void ProcessGroupXCCL::abort() {
   TC_LOG(INFO, this) << "abort() requested on rank " << rank_
                      << "; aborting the XCCL communicator";
   stopWatchdog();
-  comm_state_ = CommState::ERROR;
+  *comm_state_ = CommState::ERROR;
   abortXcclComm();
 }
 
 ::c10d::ErrorType ProcessGroupXCCL::getError() {
-  switch (comm_state_.load()) {
+  switch (comm_state_->load()) {
     case CommState::TIMEOUT:
       return ::c10d::ErrorType::TIMEOUT;
     case CommState::ERROR:
@@ -555,11 +559,11 @@ void ProcessGroupXCCL::finalize() {
   // of being destroyed below: oneCCL has no working abort and commDestroy
   // cannot time out, so destroying it could hang on a stuck peer. One that a
   // user abort() already dropped takes the normal cleanup path.
-  if (comm_state_ == CommState::ERROR && xccl_comm_) {
+  if (*comm_state_ == CommState::ERROR && xccl_comm_) {
     throwAsyncError(true);
   }
 
-  if (comm_state_ == CommState::TIMEOUT) {
+  if (*comm_state_ == CommState::TIMEOUT) {
     abortXcclComm();
     TORCH_CHECK(false, "Work timed out during finalize");
   }
@@ -571,11 +575,11 @@ void ProcessGroupXCCL::finalize() {
 
   // Update comm_state_ based on the work status
   if (work_status == WorkXCCL::WorkStatus::TIMEDOUT) {
-    comm_state_ = CommState::TIMEOUT;
+    *comm_state_ = CommState::TIMEOUT;
     abortXcclComm();
     TORCH_CHECK(false, "Work timed out during finalize");
   } else if (work_status == WorkXCCL::WorkStatus::ERROR) {
-    comm_state_ = CommState::ERROR;
+    *comm_state_ = CommState::ERROR;
     throwAsyncError(true);
   }
 
