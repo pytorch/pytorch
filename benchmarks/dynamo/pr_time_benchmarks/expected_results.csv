@@ -46,7 +46,7 @@ symint_sum,compile_time_instruction_count,3285000000,0.1
 
 
 
-symint_sum_loop,compile_time_instruction_count,7584000000,0.1
+symint_sum_loop,compile_time_instruction_count,7779000000,0.1
 
 
 
@@ -130,7 +130,7 @@ dtensor_dispatch_inplace,instruction_count,59960,0.1
 
 
 
-dtensor_dispatch_view,instruction_count,60120,0.1
+dtensor_dispatch_view,instruction_count,61550,0.1
 
 
 
@@ -138,15 +138,15 @@ dtensor_dispatch_random,instruction_count,519900,0.1
 
 
 
-dtensor_dispatch_custom_handler,instruction_count,35170,0.1
+dtensor_dispatch_custom_handler,instruction_count,36060,0.1
 
 
 
-nn_module_guard_eval,instruction_count,65210,0.1
+nn_module_guard_eval,instruction_count,72400,0.1
 
 
 
-nn_module_guard_eval_dynamic,instruction_count,91300,0.1
+nn_module_guard_eval_dynamic,instruction_count,97690,0.1
 
 
 
@@ -162,7 +162,7 @@ runtime_overhead_inductor_inference_mode,instruction_count,164200,0.1
 
 
 
-runtime_overhead_inductor_requires_grad,instruction_count,181300,0.1
+runtime_overhead_inductor_requires_grad,instruction_count,185700,0.1
 
 
 
@@ -178,7 +178,7 @@ runtime_overhead_inductor_inference_mode_dynamic,instruction_count,160700,0.1
 
 
 
-runtime_overhead_inductor_requires_grad_dynamic,instruction_count,179700,0.1
+runtime_overhead_inductor_requires_grad_dynamic,instruction_count,184800,0.1
 
 
 
@@ -186,7 +186,7 @@ runtime_overhead_inductor_requires_grad_backward_dynamic,instruction_count,10830
 
 
 
-runtime_overhead_eager_cpu,instruction_count,110000,0.1
+runtime_overhead_eager_cpu,instruction_count,112600,0.1
 
 
 
