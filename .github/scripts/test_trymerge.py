@@ -5789,13 +5789,17 @@ class TestApprovalFreshness(TestCase):
         with self.assertRaisesRegex(RuntimeError, "Could not read the reviews"):
             self.check("reviewer")
 
-    def test_no_approval_makes_no_call_and_a_second_check_none_either(self) -> None:
+    def test_no_approval_makes_no_call(self) -> None:
         self.check()
         self.graphql.assert_not_called()
+
+    def test_every_check_reads_github_again(self) -> None:
         self.answer["reviews"]["nodes"] = [review("reviewer")]
         pr = self.check("reviewer")
-        check_approval_freshness(pr)
-        self.assertEqual(self.graphql.call_count, 1)
+        self.answer["timelineItems"]["nodes"] = [{"createdAt": "2026-01-03T00:00:00Z"}]
+        with self.assertRaisesRegex(MergeRuleFailedError, "no current approval"):
+            check_approval_freshness(pr)
+        self.assertEqual(self.graphql.call_count, 2)
 
 
 class TestApprovalFreshnessCallSites(TestCase):
@@ -5841,13 +5845,18 @@ class TestApprovalFreshnessCallSites(TestCase):
         pr.org, pr.project, pr.pr_num = "pytorch", "pytorch", 1
         pr.get_labels.return_value = []
         pr.last_commit_sha.return_value = FRESH_HEAD
-        args[-1].return_value = pr
+        refetched = mock.MagicMock(spec=GitHubPR)
+        refetched.org, refetched.project, refetched.pr_num = "pytorch", "pytorch", 1
+        refetched.last_commit_sha.return_value = FRESH_HEAD
+        args[-1].return_value = refetched
         self.gate.side_effect = [None, MergeRuleFailedError("stale")]
         with self.assertRaisesRegex(MergeRuleFailedError, "stale"):
             merge(pr, mock.MagicMock(spec=GitRepo), comment_id=1, dry_run=True)
-        self.assertEqual(self.gate.call_count, 2)
+        self.assertEqual(
+            self.gate.call_args_list, [mock.call(pr), mock.call(refetched)]
+        )
         rule.assert_called_once()
-        pr.merge_into.assert_not_called()
+        refetched.merge_into.assert_not_called()
 
     @mock.patch("trymerge.find_matching_merge_rule")
     @mock.patch("trymerge.can_skip_internal_checks", return_value=False)

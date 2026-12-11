@@ -1113,7 +1113,6 @@ class GitHubPR:
         self._authors: list[tuple[str, str]] | None = None
         self._reviews: list[tuple[str, str]] | None = None
         self._stale_approvers: set[str] = set()
-        self._approval_freshness_checked = False
         self.merge_base: str | None = None
         self.submodules: list[str] | None = None
 
@@ -2554,8 +2553,6 @@ def check_approval_freshness(pr: GitHubPR) -> None:
     the PR was last reopened. GitHub moves an approval to the new head on a rebase
     that keeps the diff, so `merge -r` keeps it.
     """
-    if pr._approval_freshness_checked:
-        return
     approvers = pr.get_approved_by()
     if approvers:
         rc = gh_graphql(
@@ -2590,7 +2587,6 @@ def check_approval_freshness(pr: GitHubPR) -> None:
                     or (reopened and submitted <= reopened[-1])
                 ):
                     pr._stale_approvers.add(login)
-    pr._approval_freshness_checked = True
     if not pr._stale_approvers:
         return
     stale = ", ".join(sorted(pr._stale_approvers))
