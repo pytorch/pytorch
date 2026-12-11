@@ -19,6 +19,7 @@ from torch.testing._internal.common_utils import (
     TemporaryFileName,
 )
 from torch.testing._internal.logging_utils import logs_to_string
+from torch.testing._internal.triton_utils import requires_cuda_and_triton
 from torch.torch_version import TorchVersion
 from torch.utils._triton import has_triton
 
@@ -117,6 +118,7 @@ class DynamoProfilerTests(torch._inductor.test_case.TestCase):
                 self.assertEqual(event.input_shapes[:4], [[4, 4], [4, 4], [4, 4], []])
         self.assertTrue(event_found)
 
+    @unittest.skipIf(not HAS_TRITON, "requires triton")
     def test_inductor_profiling_kernel_names_template(self, device):
         if not is_big_gpu(torch.device(device)):
             return self.skipTest("Need a big GPU (not enough SM)")
@@ -344,8 +346,7 @@ class DynamoProfilerTests(torch._inductor.test_case.TestCase):
 class DynamoProfilerTestsCuda(torch._inductor.test_case.TestCase):
     hw_classification = HardwareClassification.CUDA
 
-    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
-    @unittest.skipIf(not HAS_TRITON, "requires triton")
+    @requires_cuda_and_triton
     def test_cupti_lazy_reinit(self):
         x, y = (torch.randn(4, 4, device="cuda") for _ in range(2))
 
@@ -401,12 +402,14 @@ class DynamoProfilerTestsGeneric(torch._inductor.test_case.TestCase):
 
 
 instantiate_device_type_tests(
-    DynamoProfilerTests, globals(), except_for="cpu", allow_xpu=True, allow_mps=True,
+    DynamoProfilerTests,
+    globals(),
+    except_for="cpu",
+    allow_xpu=True,
 )
 
 
 if __name__ == "__main__":
     from torch._inductor.test_case import run_tests
 
-    if HAS_TRITON:
-        run_tests()
+    run_tests()
