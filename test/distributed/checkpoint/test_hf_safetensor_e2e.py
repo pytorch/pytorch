@@ -477,13 +477,18 @@ class _DistributedCheckpointTest(DTensorContinuousTestBase):
 
 class TestCompressedTensorsMXFP4ShardedLoad(DTensorTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
+    # Bind each distributed worker before it touches a CUDA device.
+    _do_cuda_non_default_stream = False
     # 160 columns also split mid-group with three ranks.
     _world_sizes = (4, 3, 2)
 
     def setUp(self):
         # Check resources before MultiProcessTestCase creates the rendezvous file.
         _checkpoint_world_size(self.device_type, self._world_sizes)
-        backend = dist.get_default_backend_for_device(self.device_type)
+        try:
+            backend = dist.get_default_backend_for_device(self.device_type)
+        except ValueError as error:
+            raise unittest.SkipTest(str(error)) from error
         if not dist.is_backend_available(backend):
             raise unittest.SkipTest(f"Backend '{backend}' is not available")
         super().setUp()
