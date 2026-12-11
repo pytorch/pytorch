@@ -32,7 +32,7 @@ log = logging.getLogger(__name__)
 if TYPE_CHECKING:
     import dis
     from collections.abc import Callable, Generator, Iterator
-    from types import CodeType
+    from types import CodeType, FunctionType
 
     import sympy
 
@@ -260,6 +260,24 @@ class ShapeGuard(_ShapeGuardFields):
         return super().__new__(cls, expr, sloc)
 
 
+def _guard_payloads_equivalent(a: Any, b: Any) -> bool:
+    if a is b:
+        return True
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, Source) or type(a) in (str, int, bool, bytes, type(None)):
+        return a == b
+    if type(a) is tuple:
+        return len(a) == len(b) and all(
+            _guard_payloads_equivalent(x, y) for x, y in zip(a, b)
+        )
+    if type(a) is dict:
+        return a.keys() == b.keys() and all(
+            _guard_payloads_equivalent(a[k], b[k]) for k in a
+        )
+    return False
+
+
 @dataclasses.dataclass(slots=True)
 class Guard:
     # originating_source is the source that called the make_guard method to
@@ -306,9 +324,11 @@ class Guard:
         # Put the duplicate input guards at the end. The duplicate guards have
         # two sources while guard.name only considers one source.
 
+        cls = torch._dynamo.guards.GuardBuilder
+        alias_checks = (cls.DUPLICATE_INPUT, cls.NOT_DUPLICATE_INPUT)
         is_duplicate_input = (
             isinstance(self.create_fn, functools.partial)
-            and self.create_fn.func is torch._dynamo.guards.GuardBuilder.DUPLICATE_INPUT
+            and self.create_fn.func in alias_checks
         )
         return (
             is_duplicate_input,
@@ -344,6 +364,71 @@ class Guard:
             obj_weakref=None,
             guarded_class_weakref=None,
             _hash=None,
+        )
+
+    def remap_sources(self, remap_source: Callable[[Source], Source], /) -> Guard:
+        """Remap explicit source dependencies; return self when nothing changes."""
+
+        def remap(value: Any) -> Any:
+            if isinstance(value, Source):
+                return remap_source(value)
+            if type(value) is tuple:
+                items = tuple(remap(item) for item in value)
+                return value if all(a is b for a, b in zip(value, items)) else items
+            return value
+
+        source = remap(self.originating_source)
+        create_fn = self.create_fn
+        if isinstance(create_fn, functools.partial):
+            args = tuple(remap(arg) for arg in create_fn.args)
+            keywords = {key: remap(value) for key, value in create_fn.keywords.items()}
+            if any(a is not b for a, b in zip(args, create_fn.args)) or any(
+                value is not create_fn.keywords[key] for key, value in keywords.items()
+            ):
+                create_fn = functools.partial(create_fn.func, *args, **keywords)
+        if source is self.originating_source and create_fn is self.create_fn:
+            return self
+        return self.with_source(source, create_fn=create_fn)
+
+    def source_dependencies(
+        self, extra_sources: tuple[Source, ...] = ()
+    ) -> OrderedSet[Source]:
+        """Explicit sources, including ancestors and source-valued partial payloads."""
+        sources: OrderedSet[Source] = OrderedSet()
+
+        def collect(value: Any) -> None:
+            if isinstance(value, Source):
+                if value in sources:
+                    return
+                sources.add(value)
+                if dataclasses.is_dataclass(value):
+                    for field in dataclasses.fields(value):
+                        collect(getattr(value, field.name))
+            elif type(value) is tuple:
+                for item in value:
+                    collect(item)
+
+        collect(self.originating_source)
+        collect(extra_sources)
+        if isinstance(self.create_fn, functools.partial):
+            collect(self.create_fn.args)
+            collect(tuple(self.create_fn.keywords.values()))
+        return sources
+
+    def is_equivalent_to(self, other: Guard, /) -> bool:
+        """Prove equivalence for known payload types; keep unfamiliar payloads distinct."""
+
+        if (
+            self.originating_source != other.originating_source
+            or self._force_dict_keys_match != other._force_dict_keys_match
+            or self.inner_create_fn() is not other.inner_create_fn()
+        ):
+            return False
+        return _guard_payloads_equivalent(
+            getattr(self.create_fn, "args", ()), getattr(other.create_fn, "args", ())
+        ) and _guard_payloads_equivalent(
+            getattr(self.create_fn, "keywords", {}),
+            getattr(other.create_fn, "keywords", {}),
         )
 
     @property
@@ -883,11 +968,14 @@ class InvokeSubgraphReuseEntry:
     # stamp_out_subgraph uses this to return only the user-visible slice.
     num_user_outputs: int = 0
 
+    # Predicates from shape guards, finite ranges, and deferred asserts.
+    shape_guards: list[sympy.Basic] = dataclasses.field(default_factory=list)
+
 
 @dataclass
 class InvokeSubgraphReuseCondition:
     # Per flattened input VT: (InputTag, metadata).
-    #   (InputTag.TENSOR, TensorMetadata)
+    #   (InputTag.TENSOR, (Python type, TensorMetadata))
     #   (InputTag.SYMNODE, sym_num — same object implies same symbol)
     #   (InputTag.CONSTANT, value)
     #   (InputTag.OBJECT, None)
@@ -897,9 +985,9 @@ class InvokeSubgraphReuseCondition:
     input_checks: list[tuple[Any, object]]  # list[tuple[InputTag, object]]
 
     # Guards captured during the trace (delta + source-mapped).
-    # Each entry: (source, handler, expected_value, guard)
+    # Each entry maps a guard to its handler, expected value and structural dependencies.
     # handler is a pre-resolved GuardCheckSpec from GUARD_VALUE_DISPATCH.
-    guards: list[tuple[Source, GuardCheckSpec, object, Guard]]
+    guards: dict[Guard, tuple[GuardCheckSpec, object, OrderedSet[Source]]]
 
     # TreeSpec from pytree.tree_flatten of the (args, kwargs) structure.
     # On cache hit, we verify the new call has the same treespec.
@@ -909,6 +997,16 @@ class InvokeSubgraphReuseCondition:
     # On cache hit, we check if any modified VT's source is a base of one
     # of these to detect mutations on captured variables.
     traced_sources: OrderedSet[Source] = dataclasses.field(default_factory=OrderedSet)
+
+    guard_on_key_order: set[Source] = dataclasses.field(default_factory=set)
+    # Lexical reads and their defining depth. Stamp-out propagates only reads visible
+    # in the enclosing tracer; an explicit input must not replace a lexical alias.
+    lexical_sources: set[tuple[Source, int]] = dataclasses.field(default_factory=set)
+    # The identity pattern covers explicit operands, then these captured tensor sources.
+    tensor_sources: tuple[Source, ...] = ()
+    overlapping_args: tuple[Source, ...] = ()
+    has_container_identity: bool = False
+    aliases: tuple[int, ...] = ()
 
 
 class InvokeSubgraphCache(HopSubgraphCache):
@@ -927,10 +1025,9 @@ class InvokeSubgraphCache(HopSubgraphCache):
         self.effects_cache: dict[
             str, set
         ] = {}  # Maps identifier -> set of effect types
-        # (fn.__code__, autocast state) → list of (condition, cache_entry)
-        # pairs. Walked linearly on lookup; first matching condition wins.
+        # Key by function (or code object) and autocast state. First matching condition wins.
         self.subgraph_reuse_cache: dict[
-            tuple[CodeType, object],
+            tuple[FunctionType | CodeType, object],
             list[tuple[InvokeSubgraphReuseCondition, InvokeSubgraphReuseEntry]],
         ] = defaultdict(list)
         # (fn_code, autocast state) → {hash_key → cache_entry}. Used by
@@ -1012,7 +1109,7 @@ class InvokeSubgraphCache(HopSubgraphCache):
 
     def add_reuse_entry(
         self,
-        fn_code: CodeType,
+        fn_code: CodeType | FunctionType,
         autocast_state: object,
         condition: InvokeSubgraphReuseCondition,
         entry: InvokeSubgraphReuseEntry,
@@ -1020,6 +1117,7 @@ class InvokeSubgraphCache(HopSubgraphCache):
     ) -> None:
         entries = self.subgraph_reuse_cache[(fn_code, autocast_state)]
         if len(entries) >= max_reuse_entries:
+            fn_code = getattr(fn_code, "__code__", fn_code)
             raise RuntimeError(
                 f"invoke_subgraph: exceeded maximum reuse entries "
                 f"({max_reuse_entries}) for function code {fn_code}. "
@@ -1034,19 +1132,19 @@ class InvokeSubgraphCache(HopSubgraphCache):
 
     def find_reuse_entry(
         self,
-        fn_code: CodeType,
+        fn_code: CodeType | FunctionType,
         autocast_state: object,
         evaluator: Callable[
-            [InvokeSubgraphReuseCondition, InvokeSubgraphReuseEntry], bool
+            [InvokeSubgraphReuseCondition, InvokeSubgraphReuseEntry], T | None
         ],
-    ) -> InvokeSubgraphReuseEntry | None:
+    ) -> T | None:
         entries = self.subgraph_reuse_cache.get((fn_code, autocast_state), [])
         for i, (condition, entry) in enumerate(entries):
-            if evaluator(condition, entry):
+            if (match := evaluator(condition, entry)) is not None:
                 # MRU: move the hit entry to the front for faster future lookups
                 if i > 0:
                     entries.insert(0, entries.pop(i))
-                return entry
+                return match
         return None
 
     def find_reuse_entry_by_key(

@@ -9,12 +9,16 @@ import enum
 import logging
 import traceback
 import types
-from dataclasses import dataclass
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field, fields, replace
 from typing import Any, cast, NamedTuple, TYPE_CHECKING, TypeGuard
 
+import sympy
+
 import torch
+import torch._dynamo.source as sources
 import torch._higher_order_ops
-from torch._dynamo import graph_break_hints
+from torch._dynamo import config, graph_break_hints, utils
 from torch._dynamo._guard_check_specs import (
     extract_tensor_metadata,
     GuardCheckSpec,
@@ -22,18 +26,37 @@ from torch._dynamo._guard_check_specs import (
     UnsupportedGuardCheckSpec,
 )
 from torch._dynamo.exc import unimplemented
-from torch._dynamo.guards import GUARD_VALUE_DISPATCH
-from torch._dynamo.source import SyntheticLocalSource
+from torch._dynamo.guards import (
+    _receiver_alias_pattern,
+    guard_mixed_scope_alias,
+    GUARD_VALUE_DISPATCH,
+    GuardBuilder,
+    install_guard,
+    record_lexical_alias,
+)
+from torch._dynamo.source import SyntheticLocalSource, TensorPropertySource
 from torch._dynamo.utils import _make_inlined, constants_identical, unpack_iterable
 from torch._dynamo.variables.base import VariableTracker
 from torch._dynamo.variables.constant import ConstantVariable
+from torch._dynamo.variables.dicts import ConstDictVariable, OrderedDictVariable
 from torch._dynamo.variables.functions import UserFunctionVariable
 from torch._dynamo.variables.higher_order_ops import WrapHigherOrderVariable
-from torch._dynamo.variables.lists import ListVariable, TupleVariable
+from torch._dynamo.variables.lists import (
+    DequeVariable,
+    ListVariable,
+    SizeVariable,
+    SliceVariable,
+    TupleVariable,
+)
 from torch._dynamo.variables.nn_module import UnspecializedNNModuleVariable
+from torch._dynamo.variables.sets import FrozensetVariable, SetVariable
 from torch._dynamo.variables.tensor import SymNodeVariable, TensorVariable
-from torch._dynamo.variables.user_defined import UserDefinedObjectVariable
+from torch._dynamo.variables.user_defined import (
+    NamedTupleVariable,
+    UserDefinedObjectVariable,
+)
 from torch._guards import (
+    ChainedSource,
     Guard,
     InvokeSubgraphReuseCondition,
     InvokeSubgraphReuseEntry,
@@ -41,13 +64,17 @@ from torch._guards import (
 )
 from torch._higher_order_ops.invoke_subgraph import NestedCompileRegionOptions
 from torch.amp.autocast_mode import _autocast_state
+from torch.fx.experimental import symbolic_shapes
+from torch.fx.experimental.symbolic_shapes import DimDynamic, ShapeEnv
 from torch.fx.graph_module import GraphModule
 from torch.fx.proxy import Proxy
 from torch.utils import _pytree as pytree
+from torch.utils._functools import cache_method
 from torch.utils._ordered_set import OrderedSet
 
 
 if TYPE_CHECKING:
+    from torch._dynamo.output_graph import SizesStridesInfo
     from torch._dynamo.symbolic_convert import InstructionTranslatorBase
     from torch._dynamo.variables.higher_order_ops import SubgraphTracingInfo
 
@@ -94,7 +121,7 @@ hc_log = torch._logging.getArtifactLogger(__name__, "hierarchical_compile")
 #
 # Paired with an InvokeSubgraphReuseCondition containing:
 #   - input_checks: (tag, tensor_metadata) per input
-#   - guards: (source, handler, expected, guard) tuples
+#   - guards, source dependencies, key order, and capture metadata and aliases to validate before replay
 #   - treespec: pytree structure of the args
 #   - traced_sources: sources accessed during the trace
 #
@@ -105,7 +132,9 @@ hc_log = torch._logging.getArtifactLogger(__name__, "hierarchical_compile")
 #   2. Source replacement -- clone each guard's source with a replacement map
 #      (old: L['self'].layers[0].weight -> new: L['self'].layers[1].weight),
 #      then evaluate against the new source's runtime value.
-#   3. Mutation check -- reject if the subgraph mutated any captured var.
+#   3. Reject outer writes to dependencies or changes in capture policy, aliases or shape guards.
+#      Mutations inside the region already made its original trace ineligible.
+#   4. Replay the winning entry's remapped guards in the enclosing trace.
 #
 # A shared resolve_cache memoizes intermediate source resolution (e.g.
 # L['self'].layers is evaluated once and reused across all guards).
@@ -142,8 +171,8 @@ hc_log = torch._logging.getArtifactLogger(__name__, "hierarchical_compile")
 # 1. Intermediates — values produced during tracing with no originating source
 #    (e.g. the result of a prior FX op). These can reach a nested compile region
 #    only via (a) the region's explicit function arguments, or (b) closure
-#    capture. We do not support nested-function regions that close over tensors,
-#    so only (a) applies. For explicit arguments, the set of types we support is
+#    capture. A region created during tracing cannot close over an intermediate tensor.
+#    Regions created outside the frame can capture sourced tensors. For explicit inputs the set is
 #    small and well-defined: TensorVariable, SymNodeVariable, and
 #    ConstantVariable (enum members included). Each has a cheap structural
 #    comparison (tensor metadata, symnode identity, constant value equality).
@@ -154,7 +183,7 @@ hc_log = torch._logging.getArtifactLogger(__name__, "hierarchical_compile")
 #
 # 2. Sourceful variables — values with a known originating source (e.g. a
 #    module attribute or a local variable visible in the outer frame). For these
-#    we collect the guard delta from the first trace, parameterize the guard
+#    we collect guards for dependencies from successful child traces, parameterize the guard
 #    sources by replacing the original arg sources with the new arg sources, and
 #    re-evaluate the guards by resolving each source against the live f_locals /
 #    f_globals. The one extra hazard here is mutation: if the outer trace
@@ -164,7 +193,7 @@ hc_log = torch._logging.getArtifactLogger(__name__, "hierarchical_compile")
 #    the outer SideEffects tracker before accepting a reuse.
 #
 # - max_reuse_entries (default 8, configurable via nested_compile_region arg)
-#   caps cache entries per function. Exceeding it raises RuntimeError.
+#   caps entries per get_fn_key group. Exceeding it raises RuntimeError.
 # - Guard failures logged with guard type + user stack trace.
 #   Enable: TORCH_LOGS='+hierarchical_compile'
 # ---------------------------------------------------------------------------
@@ -193,12 +222,7 @@ class InputFingerprint(NamedTuple):
 def is_constant_like(
     vt: Any,
 ) -> TypeGuard[ConstantVariable | UserDefinedObjectVariable]:
-    """Whether a leaf VT is compared by value, via ``vt.value``.
-
-    Enum members are UserDefinedObjectVariable (not ConstantVariable) in
-    Dynamo, but they are immutable singletons, so value comparison is as
-    sound as it is for ConstantVariable.
-    """
+    """Whether a leaf's ``vt.value`` is a specialized constant or enum singleton."""
     if isinstance(vt, ConstantVariable):
         return True
     return isinstance(vt, UserDefinedObjectVariable) and isinstance(vt.value, enum.Enum)
@@ -220,6 +244,15 @@ def classify_vt(vt: Any) -> InputTag | None:
         # object has no guards to re-evaluate, so it stays unsupported.
         return InputTag.OBJECT
     return None
+
+
+def _argument_source(tag: InputTag, vt: VariableTracker) -> Source | None:
+    # Attribute guards follow the realized object, including preloaded aliases.
+    if tag is InputTag.OBJECT and (canonical := vt.unwrap().source) is not None:
+        if vt.source is not None:
+            guard_mixed_scope_alias(vt.source, canonical)
+        return canonical
+    return vt.source
 
 
 def build_input_fingerprint(
@@ -262,8 +295,16 @@ def build_fingerprint_fast(fn_args_vt: Any) -> InputFingerprint:
         flat_vts.append((tag, vt))
         # Always append (even None) to keep positional alignment with flat_vts
         # so that source_replacement zip pairing is correct across calls.
-        arg_sources.append(getattr(vt, "source", None))
+        arg_sources.append(_argument_source(tag, vt))
     return InputFingerprint(flat_vts, arg_sources)
+
+
+_CONTAINER_CONTEXT = object()
+_CONTEXT_REFERENCE = object()
+
+
+def _flatten_registered_node(node: Any) -> Any:
+    return pytree.SUPPORTED_NODES[pytree._get_node_type(node)].flatten_fn(node)
 
 
 def build_fingerprint_with_pytree(
@@ -278,10 +319,8 @@ def build_fingerprint_with_pytree(
     recursive tree_flatten dispatch around it. This is safe because node-type
     classification only depends on ``type()``, never on tensor values.
 
-    Note: skipping the traced registry dispatch also means we no longer
-    install guards on the pytree registry itself, for the plain-function
-    flatten_fn case (the non-FunctionType fallback below still traces the
-    full tree_flatten and so still installs them). That's fine either way:
+    Skipping the traced registry dispatch avoids guards on the pytree registry
+    for plain functions without captured state. This is safe because
     this fingerprint is built fresh from the live registry on every
     reuse-lookup (register_pytree_node isn't traceable, so the registry
     can't change mid-trace), and reuse is separately gated on treespec/tag
@@ -303,7 +342,112 @@ def build_fingerprint_with_pytree(
         else:
             flat_vts.append((tag, vt))
             # Always append (even None) to keep positional alignment with flat_vts.
-            arg_sources.append(getattr(vt, "source", None))
+            arg_sources.append(_argument_source(tag, vt))
+
+    context_nodes: dict[VariableTracker, int | None] = {}
+    published: set[VariableTracker] | None = None
+
+    def snapshot_context(vt: VariableTracker) -> Any:
+        nonlocal has_unknown, published
+        vt = vt.realize()
+        if type(vt) in (SliceVariable, SizeVariable):
+            # Their constant conversion constructs a new object, losing captured identity.
+            return vt
+        if type(vt) not in (
+            SetVariable,
+            FrozensetVariable,
+            ListVariable,
+            TupleVariable,
+            NamedTupleVariable,
+            DequeVariable,
+            ConstDictVariable,
+            OrderedDictVariable,
+        ):
+            return vt.as_python_constant()
+        if vt in context_nodes:
+            if context_nodes[vt] is None:
+                has_unknown = True
+            return _CONTEXT_REFERENCE, context_nodes[vt]
+        index = len(context_nodes)
+        context_nodes[vt] = None
+        contents = snapshot_container(vt)
+        context_nodes[vt] = index
+        if vt.source is not None:
+            return vt, contents
+        # A sourceless container can escape through a pending write to an input, global or cell.
+        # Its identity is observable by the unflattener, unlike a fresh flatten-only container.
+        if published is None:
+            published = set()
+            effects = tx.output.side_effects
+            owners = [
+                owner
+                for owner in effects.id_to_variable.values()
+                if owner.source is not None and effects.is_modified(owner)
+            ]
+            VariableTracker.visit(published.add, owners, side_effects=effects)
+        return (vt if vt in published else None), contents
+
+    def snapshot_container(vt: VariableTracker) -> Any:
+        nonlocal has_unknown
+        if type(vt) in (SetVariable, FrozensetVariable):
+            # Rebuilding a sparse set can change its iteration order.
+            items = tuple(snapshot_context(v) for v in vt.unpack_var_sequence(tx))
+            return _CONTAINER_CONTEXT, vt.python_type(), items
+        if type(vt) is ListVariable or type(vt) is TupleVariable:
+            return vt.python_type()([snapshot_context(v) for v in vt.items])
+        if type(vt) is NamedTupleVariable:
+            kind = vt.python_type()
+            if (
+                type(kind) is not type
+                or kind.__base__ is not tuple
+                or kind.__dictoffset__
+                or kind.__eq__ is not tuple.__eq__
+                or not pytree.is_namedtuple_class(kind)
+            ):
+                # A subclass can distinguish instances with identical fields.
+                return vt
+            return (
+                _CONTAINER_CONTEXT,
+                kind,
+                tuple(snapshot_context(v) for v in vt.items),
+            )
+        if type(vt) is DequeVariable:
+            return (
+                _CONTAINER_CONTEXT,
+                vt.python_type(),
+                vt.maxlen.as_python_constant(),
+                tuple(snapshot_context(v) for v in vt.items),
+            )
+        if type(vt) is ConstDictVariable or type(vt) is OrderedDictVariable:
+            vt.install_dict_order_guard(tx)
+            items = tuple(
+                (snapshot_context(k.vt), snapshot_context(v))
+                for k, v in vt.items.items()
+            )
+            attrs: dict[str, Any] = {}
+            if type(vt) is OrderedDictVariable:
+                # as_python_constant() only reconstructs the mapping entries.
+                tracked_attrs = tx.output.side_effects.store_attr_mutations.get(vt, {})
+                if vt.source is not None:
+                    src = sources.AttrSource(vt.source, "__dict__")
+                    state = tx.output.resolve_source_value(src)
+                    if tracked_attrs or any(
+                        type(k) is not str or not ConstantVariable.is_base_literal(v)
+                        for k, v in state.items()
+                    ):
+                        has_unknown = True
+                        return object()
+                    attrs_vt = VariableTracker.build(tx, state, src, realize=True)
+                    attrs_vt.install_dict_order_guard(tx)
+                    tracked_attrs = attrs_vt.keys_as_python_constant()
+                if not all(
+                    isinstance(v, ConstantVariable) for v in tracked_attrs.values()
+                ):
+                    has_unknown = True
+                    return object()
+                attrs = {k: v.as_python_constant() for k, v in tracked_attrs.items()}
+            return _CONTAINER_CONTEXT, vt.python_type(), items, attrs
+        raise AssertionError(f"unexpected context container {type(vt)}")
 
     def flatten(node_vt: VariableTracker) -> pytree.TreeSpec:
         nonlocal has_unknown
@@ -321,24 +465,34 @@ def build_fingerprint_with_pytree(
             return pytree.treespec_leaf()
 
         flatten_fn = pytree.SUPPORTED_NODES[node_type].flatten_fn
-        if not isinstance(flatten_fn, types.FunctionType):
-            # _make_inlined only supports plain Python functions (it always
-            # wraps its argument in a UserFunctionVariable). A flatten_fn
-            # registered as e.g. a functools.partial, bound method, or
-            # callable object can't go through it directly. Fall back to
-            # tracing the full recursive tree_flatten for this subtree, which
-            # dispatches calls generically and so handles any callable.
-            leaves_vt, treespec_vt = unpack_iterable(
-                tx, _make_inlined(tx, pytree.tree_flatten)(node_vt)
-            )
-            for leaf_vt in unpack_iterable(tx, leaves_vt):
-                add_leaf(leaf_vt)
-            return treespec_vt.as_python_constant()
+        if (
+            not isinstance(flatten_fn, types.FunctionType)
+            or flatten_fn.__closure__
+            or flatten_fn.__defaults__
+            or flatten_fn.__kwdefaults__
+        ):
+            # Tracing the registry lookup preserves sources for captured state and
+            # dispatches non-function callables through their ordinary call path.
+            flatten_fn = _flatten_registered_node
 
         children_vt, context_vt = unpack_iterable(
             tx, _make_inlined(tx, flatten_fn)(node_vt)
         )
-        context = context_vt.as_python_constant()
+        # The builtin flatteners allocate fresh lists for dictionary keys. Their
+        # elements can escape, but the key lists themselves have no external aliases.
+        if (
+            flatten_fn is pytree._dict_flatten
+            or flatten_fn is pytree._ordereddict_flatten
+        ):
+            context = None, snapshot_container(context_vt)
+        elif flatten_fn is pytree._defaultdict_flatten:
+            factory, keys = unpack_iterable(tx, context_vt)
+            context = (
+                None,
+                [snapshot_context(factory), (None, snapshot_container(keys))],
+            )
+        else:
+            context = snapshot_context(context_vt)
         child_specs = [flatten(child) for child in unpack_iterable(tx, children_vt)]
         return pytree.TreeSpec(node_type, context, child_specs)
 
@@ -362,6 +516,29 @@ def sym_num_key(sym_num: Any) -> Any:
     was specialized to.
     """
     return sym_num.node.expr
+
+
+def input_aliases(
+    tx: "InstructionTranslatorBase", inputs: InputFingerprint, tensors: Iterable[Any]
+) -> tuple[int, ...]:
+    from .builder import lookup_tracked_variable
+
+    values = []
+    for tag, vt in inputs.flat_vts:
+        if tag in (InputTag.TENSOR, InputTag.SYMNODE):
+            node = vt.as_proxy().node
+            values.append(node)  # Stamp-out deduplicates placeholder operands by node.
+            if tag is InputTag.TENSOR:
+                values.append(node.meta["example_value"])
+        elif tag is InputTag.OBJECT:
+            values.append(vt.value)
+    for tensor in tensors:
+        tracked = lookup_tracked_variable(tx, tensor)
+        # A metadata-only capture can have a guard without a fake or a placeholder.
+        if isinstance(tracked, TensorVariable):
+            tensor = tracked.proxy.node.meta["example_value"]
+        values.append(tensor)
+    return _receiver_alias_pattern(tuple(values))
 
 
 def get_flat_proxies(fingerprint: InputFingerprint) -> list[Proxy]:
@@ -412,6 +589,7 @@ class LiftedBoundSymbol:
     """
 
     expr: Any  # sympy.Expr
+    source: Source | None = None
 
 
 LiftedArgOrigin = (
@@ -419,14 +597,19 @@ LiftedArgOrigin = (
 )
 
 
-def get_fn_code(fn_var: Any) -> types.CodeType | None:
+def get_fn_key(
+    fn_var: Any, tx: "InstructionTranslatorBase | None" = None
+) -> types.FunctionType | types.CodeType | None:
     if isinstance(fn_var, UserFunctionVariable):
-        return fn_var.get_function().__code__
+        fn = fn_var.get_function()
     elif isinstance(fn_var, UnspecializedNNModuleVariable):
-        return (
-            fn_var.value.forward.__func__.__code__  # pyrefly: ignore[missing-attribute]
-        )
-    return None
+        fn = fn_var.value.forward.__func__  # pyrefly: ignore[missing-attribute]
+    else:
+        return None
+    state = fn.__closure__ or fn.__defaults__ or fn.__kwdefaults__
+    if tx is not None and (state or fn.__globals__ is not tx.output.root_tx.f_globals):
+        return fn
+    return fn.__code__
 
 
 def has_mutated_vars(
@@ -462,6 +645,7 @@ def is_reuse_eligible(
     It is possible that a subgraph is morally reusable but does not fall
     into the limited support that Dynamo has today. Current limitations:
       - Without a reuse hash, no side effects or builtin-method identity dependencies.
+      - Without a reuse hash, explicit operands must not alias lexical reads.
       - No sourceful variable accessed by the subgraph may have been
         mutated, because guards are snapshotted on source values at trace
         time — if the underlying object changed since then, the cached
@@ -478,6 +662,20 @@ def is_reuse_eligible(
     go stale from mutations.
     """
     if not has_reuse_hash_fn:
+        reads = tracing_info.lexical_sources
+        for _, vt in fingerprint.flat_vts:
+            record_lexical_alias(reads, vt.source, vt.unwrap().source)
+        if any(
+            sources.is_from_source(vt.source, read)
+            for tag, vt in fingerprint.flat_vts
+            if tag is not InputTag.CONSTANT and vt.source is not None
+            for read, _ in reads
+        ):
+            return _reject_reuse("argument aliases a lexical read")
+        if fingerprint.treespec is not None and tracing_info.has_container_identity:
+            return _reject_reuse("flattened inputs do not preserve container identity")
+        if tracing_info.has_sourceless_grad:
+            return _reject_reuse("sourceless tensor grad cannot be remapped")
         if tracing_info.has_builtin_method_identity:
             hc_log.debug("subgraph_reuse: cannot remap builtin-method receiver aliases")
             return False
@@ -564,7 +762,9 @@ def build_reuse_condition(
                     "subgraph_reuse: cannot build condition -- tensor input has no example_value"
                 )
                 return None
-            input_checks.append((InputTag.TENSOR, extract_tensor_metadata(example)))
+            input_checks.append(
+                (InputTag.TENSOR, (vt.python_type(), extract_tensor_metadata(example)))
+            )
         elif tag == InputTag.SYMNODE:
             if not isinstance(vt, SymNodeVariable):
                 raise AssertionError(
@@ -590,13 +790,14 @@ def build_reuse_condition(
 
     # Collect all guards for sources accessed during the subgraph trace
     # and for the flattened arg sources.
-    all_sources = set(traced_sources)
+    all_sources = OrderedSet(traced_sources)
     all_sources.update(s for s in fingerprint.arg_sources if s is not None)
-    all_relevant_guards: set[Guard] = set()
+    all_relevant_guards: OrderedSet[Guard] = OrderedSet()
     for source in all_sources:
         all_relevant_guards.update(tx.output.guards.get_guards_for_source(source))
 
-    guard_tuples: list[tuple[Source, GuardCheckSpec, object, Guard]] = []
+    guards: dict[Guard, tuple[GuardCheckSpec, object, OrderedSet[Source]]] = {}
+    tensors = {}
     for guard in all_relevant_guards:
         source = guard.originating_source
         type_str = guard.create_fn_name()
@@ -623,16 +824,35 @@ def build_reuse_condition(
         #     continue
 
         handler = cast(GuardCheckSpec, handler)
+        extra_sources = ()
+        if handler.get_extra_sources_fn is not None:
+            extra_sources = handler.get_extra_sources_fn(guard)
+            if has_mutated_vars(tx, OrderedSet(extra_sources)):
+                return None
+            try:
+                value = (value, *map(tx.output.resolve_source_value, extra_sources))
+            except Exception:
+                raise RuntimeError(
+                    f"subgraph_reuse: failed to resolve dependencies of '{source.name}' for {type_str} guard"
+                ) from None
+        if type_str == "TENSOR_MATCH" and source not in fingerprint.arg_sources:
+            tensors[source] = value
         expected = handler.get_metadata_fn(guard, value)
-        guard_tuples.append((source, handler, expected, guard))
+        guards[guard] = (handler, expected, guard.source_dependencies(extra_sources))
 
-    hc_log.debug("Number of guards %s", len(guard_tuples))
+    hc_log.debug("Number of guards %s", len(guards))
+    needed_sources = traced_sources.union(*(deps for _, _, deps in guards.values()))
+    roots = {s: None for s in fingerprint.arg_sources if s is not None}
 
     return InvokeSubgraphReuseCondition(
         input_checks=input_checks,
-        guards=guard_tuples,
+        overlapping_args=tuple(s for s in roots if _project_source(s, roots) is None),
+        tensor_sources=tuple(tensors),
+        aliases=input_aliases(tx, fingerprint, tensors.values()),
+        guards=guards,
         treespec=fingerprint.treespec,
-        traced_sources=traced_sources,
+        traced_sources=needed_sources,
+        guard_on_key_order=tx.output.guard_on_key_order.intersection(needed_sources),
     )
 
 
@@ -648,13 +868,180 @@ def build_source_replacement(
     }
 
 
+def _project_source(
+    source: Source, roots: Mapping[Source, Source | None]
+) -> Source | None:
+    """Substitute original argument sources; replacements cannot trigger another substitution."""
+    children: dict[str, Source] = {}
+    for attr in fields(source) if isinstance(source, ChainedSource) else ():
+        child = getattr(source, attr.name)
+        if isinstance(child, Source):
+            value = roots[child] if child in roots else _project_source(child, roots)
+            if value is None:
+                return None
+            if value is not child:
+                children[attr.name] = value
+    return replace(source, **children) if children else source
+
+
+@dataclass
+class SubgraphReuseMatch:
+    """Even rejected candidates can install guards, build graph inputs and update PGO."""
+
+    entry: InvokeSubgraphReuseEntry
+    source_replacement: dict[Source, Source]
+    tx: "InstructionTranslatorBase"
+    condition: InvokeSubgraphReuseCondition | None = None
+    resolve_cache: dict[Source, Any] = field(default_factory=dict)
+    runtime_guards: list[Guard] = field(default_factory=list)
+    static_metadata: dict[Source, "SizesStridesInfo"] = field(default_factory=dict)
+    pending_shape_guards: list[sympy.Basic] = field(default_factory=list)
+    symbol_replacements: dict[Any, Any] = field(default_factory=dict)
+
+    @cache_method
+    def remap_source(self, source: Source) -> Source:
+        roots = self.source_replacement
+        if not roots or source in roots:
+            return roots.get(source, source)
+        return _project_source(source, roots) or source
+
+    def resolve(self, source: Source) -> Any:
+        return self.tx.output.resolve_source_value(source, self.resolve_cache)
+
+    @cache_method
+    def build_capture(self, source: Source) -> VariableTracker:
+        from .builder import VariableBuilder
+
+        return VariableBuilder(self.tx, source)(self.resolve(source))
+
+    def remap_bound_symbol(self, lifted: LiftedBoundSymbol) -> Any:
+        original = lifted.source
+        if original is None or (source := self.remap_source(original)) is original:
+            return lifted.expr
+        if lifted.expr in self.symbol_replacements:
+            return self.symbol_replacements[lifted.expr]
+        if isinstance(source, TensorPropertySource):
+            proxy = self.build_capture(source.base).as_proxy()
+            example = proxy.node.meta["example_value"]
+            prop = getattr(example, source.prop.method_name())
+            dim = prop() if source.idx is None else prop(source.idx)
+        else:
+            vt = self.build_capture(source)
+            if isinstance(vt, SymNodeVariable):
+                dim = vt.sym_num
+            else:
+                dim = vt.as_python_constant()
+        raw = dim.node._expr if isinstance(dim, torch.SymInt) else sympy.Integer(dim)
+        self.symbol_replacements[lifted.expr] = raw
+        return raw
+
+    def remap_symint(self, value: Any) -> Any:
+        if not self.symbol_replacements or not isinstance(value, torch.SymInt):
+            return value
+        # Apply substitutions before ShapeEnv replacements can erase the old symbol.
+        raw = cast(sympy.Expr, value.node._expr)
+        expr = raw.xreplace(self.symbol_replacements)
+        if expr == raw:
+            return value
+        return self.tx.output.shape_env.create_symintnode(expr, hint=None)
+
+    def capture_policy_matches(self, source: Source, new_source: Source) -> bool:
+        """Captured sizes, strides and offsets must agree with the cached symbol bindings."""
+        from .builder import _automatic_dynamic, lookup_tracked_variable
+
+        tx = self.tx
+        cached = tx.output.input_source_to_var.get(source)
+        try:
+            value = self.resolve(new_source)
+            if not isinstance(cached, TensorVariable):
+                cached = lookup_tracked_variable(tx, self.resolve(source))
+        except Exception:
+            return _reject_reuse("cannot resolve %s", source.name, exc_info=True)
+        if (
+            not isinstance(cached, TensorVariable)
+            or type(value) is not cached.python_type()
+            or (example := cached.proxy.node.meta.get("example_value")) is None
+        ):
+            return _reject_reuse("incompatible cached tensor %s", source.name)
+        plain = type(value) is torch.Tensor and tx.output.is_root_tracer()
+        parameter = (
+            type(value) is torch.nn.Parameter
+            and config.skip_no_tensor_aliasing_guards_on_parameters
+        )
+        if plain and source is new_source and not example._has_symbolic_sizes_strides:
+            return True
+        if (
+            source is not new_source
+            and (plain or parameter)
+            and value.layout is torch.strided
+            and config._dynamic_shapes_spec is None
+            and value not in tx.output.tracing_context.tensor_to_context
+            and not example._has_symbolic_sizes_strides
+            and LiftedCapturedSource(source) not in self.entry.subgraph_input_mapping
+        ):
+            static, _ = utils.tensor_always_has_static_shape(value, True, new_source)
+            context = _automatic_dynamic(value, tx, new_source, static)
+            if isinstance(context, symbolic_shapes.StatelessSymbolicContext) and all(
+                dim is DimDynamic.STATIC for dim in context.dynamic_sizes
+            ):
+                self.static_metadata[new_source] = {
+                    "size": value.size(),
+                    "stride": value.stride(),
+                    "needs_alias_check": plain,
+                }
+                guard = new_source.make_guard(GuardBuilder.TENSOR_MATCH)
+                self.runtime_guards.append(guard)
+                return True
+        current = cached if source is new_source else self.build_capture(new_source)
+        if (
+            not isinstance(current, TensorVariable)
+            or (current_example := current.proxy.node.meta.get("example_value")) is None
+            or example.ndim != current_example.ndim
+            or example.layout != current_example.layout
+        ):
+            return _reject_reuse("incompatible capture metadata %s", new_source.name)
+
+        def properties(tensor: torch.Tensor) -> tuple[int | torch.SymInt, ...]:
+            if tensor.layout is torch.strided:
+                offset = tensor.storage_offset()
+                # A concrete storage_offset() read installs its own value guard.
+                symbolic_offset = offset if isinstance(offset, torch.SymInt) else 0
+                return (*tensor.size(), *tensor.stride(), symbolic_offset)
+            return tensor.size()
+
+        for old, new in zip(properties(example), properties(current_example)):
+            if isinstance(old, torch.SymInt) and isinstance(new, torch.SymInt):
+                raw = cast(sympy.Expr, old.node._expr)
+                expr = raw.xreplace(self.symbol_replacements)
+                if tx.output.shape_env.replace(expr) == sym_num_key(new):
+                    continue
+            elif type(old) is int and type(new) is int and old == new:
+                continue
+            return _reject_reuse("capture policy mismatch %s", new_source.name)
+        return True
+
+
+def _pytree_contexts_identical(a: Any, b: Any, /) -> bool:
+    if a is b:
+        return True
+    kind = type(a)
+    if kind is not type(b) or type(kind) is not type:
+        return False
+
+    # Unflatteners can observe scalar identity. Dictionary keys can also escape to user
+    # code, where even same-bit NaNs can produce different results for lookup or hash.
+    if kind not in (tuple, list, dict):
+        return False
+    return constants_identical(a, b, compare_children=_pytree_contexts_identical)
+
+
 def _treespecs_identical(a: pytree.TreeSpec, b: pytree.TreeSpec, /) -> bool:
     if a is b:
         return True
     return (
         a.__class__ is b.__class__
-        and str(a.type) == str(b.type)
-        and constants_identical(a.context, b.context)
+        and a.type is b.type
+        and _pytree_contexts_identical(a.context, b.context)
         and a.num_children == b.num_children
         and all(
             _treespecs_identical(a.child(i), b.child(i)) for i in range(a.num_children)
@@ -662,11 +1049,48 @@ def _treespecs_identical(a: pytree.TreeSpec, b: pytree.TreeSpec, /) -> bool:
     )
 
 
+def _reject_reuse(reason: str, *args: object, exc_info: bool = False) -> bool:
+    hc_log.debug("subgraph_reuse: reuse failed -- " + reason, *args, exc_info=exc_info)
+    return False
+
+
+def _range_implies_shape_guard(env: ShapeEnv, expr: sympy.Basic) -> bool:
+    # A bound on one symbol only needs the corresponding interval endpoint.
+    if isinstance(expr, (sympy.Ge, sympy.Gt, sympy.Le, sympy.Lt)):
+        if isinstance(expr.rhs, sympy.Symbol) and isinstance(expr.lhs, sympy.Integer):
+            expr = expr.reversed
+        if isinstance(expr.lhs, sympy.Symbol) and isinstance(expr.rhs, sympy.Integer):
+            bounds = env.var_to_range[expr.lhs]
+            endpoint = (
+                bounds.lower if isinstance(expr, (sympy.Ge, sympy.Gt)) else bounds.upper
+            )
+            return expr.func(endpoint, expr.rhs) is sympy.true
+    return env.bound_sympy(expr).lower is sympy.true
+
+
+def _shape_guards_match(env: ShapeEnv, match: SubgraphReuseMatch) -> bool:
+    for predicate in match.entry.shape_guards:
+        try:
+            expr = predicate.xreplace(match.symbol_replacements)
+        except ZeroDivisionError:
+            return _reject_reuse("zero divisor in %s", predicate)
+        if expr == predicate:
+            continue
+        if expr.free_symbols <= env.var_to_range.keys():
+            if _range_implies_shape_guard(env, expr):
+                continue
+            if env.has_guarding_hint(expr) and env.guarding_hint_or_throw(expr):
+                match.pending_shape_guards.append(expr)
+                continue
+        return _reject_reuse("%s rejected as %s", predicate, expr)
+    return True
+
+
 def is_reusable(
     tx: "InstructionTranslatorBase",
     condition: "InvokeSubgraphReuseCondition",
     fingerprint: InputFingerprint,
-    cached_entry: InvokeSubgraphReuseEntry,
+    match: SubgraphReuseMatch,
 ) -> bool:
     """Check if a cached subgraph can be reused for the current call.
 
@@ -680,6 +1104,7 @@ def is_reusable(
     (3) Build a source replacement mapping (old sources → new sources) and
         re-evaluate the snapshotted guards under the new sources.
     """
+    cached_entry = match.entry
     # Structural check: treespec must match first.
     if condition.treespec is not None and (
         fingerprint.treespec is None
@@ -726,8 +1151,11 @@ def is_reusable(
                     i,
                 )
                 return False
+            cached_type, cached_meta = cast(tuple[type, tuple[Any, ...]], cached_val)
+            if cur_vt.python_type() is not cached_type:
+                return _reject_reuse("input %d tensor type mismatch", i)
             cur_meta = extract_tensor_metadata(example)
-            if cur_meta != cached_val:
+            if cur_meta != cached_meta:
                 hc_log.debug(
                     "subgraph_reuse: reuse failed -- input %d tensor metadata mismatch",
                     i,
@@ -776,6 +1204,11 @@ def is_reusable(
                     if i < len(fingerprint.arg_sources)
                     else None
                 )
+                if cached_src is not None and any(
+                    sources.is_from_source(cached_src, read)
+                    for read, _ in condition.lexical_sources
+                ):
+                    return _reject_reuse("lexical constant changed")
                 if cached_src is None or new_src is None:
                     hc_log.debug(
                         "subgraph_reuse: reuse failed -- input %d constant mismatch "
@@ -786,50 +1219,63 @@ def is_reusable(
                     )
                     return False
 
-    source_replacement = build_source_replacement(
-        cached_entry.arg_sources, fingerprint.arg_sources
-    )
-
+    bindings: dict[Source, Source | None] = {}
+    for old, new in zip(cached_entry.arg_sources, fingerprint.arg_sources):
+        if old is None:
+            continue
+        if bindings.setdefault(old, new) != new:
+            return _reject_reuse("conflicting argument binding")
+        if new is not None and new != old:
+            match.source_replacement[old] = new
+        elif new is None:
+            # Sizes and strides are already checked against the operand's fake tensor.
+            missing = {old: None}
+            for dep in condition.traced_sources:
+                if isinstance(dep, TensorPropertySource) and dep.base == old:
+                    if dep.idx is not None:
+                        continue
+                if _project_source(dep, missing) is None:
+                    return _reject_reuse("sourceless operand dependency: %s", old.name)
+        if isinstance(old, sources.ConstDictKeySource) and type(old) is not type(new):
+            return _reject_reuse("incompatible dictionary key source")
+    for old in condition.overlapping_args:
+        if bindings[old] is None or _project_source(old, bindings) != bindings[old]:
+            return _reject_reuse("overlapping argument binding changed")
     # Parameterized source - this function gives you new sources parameterized
     # on the arg_sources. For example, if the input to the nested compile region
     # is a nn Module layer with source `layers[0]`, then old source
     # `layers[0].weight` gets remapped to `layers[1].weight`. This
     # parameterization is central in getting the new sources and then running
     # guards on them.
-    def replacement_fn(s: Source) -> Source:
-        return source_replacement.get(s, s)
+    remap = match.remap_source
 
     # Check for mutations on remapped traced_sources.
-    if source_replacement:
-        remapped = OrderedSet(s.clone(replacement_fn) for s in condition.traced_sources)
-    else:
-        remapped = condition.traced_sources
-    if has_mutated_vars(tx, remapped):
+    if tx.output.side_effects.mutated_sources and has_mutated_vars(
+        tx, OrderedSet(remap(s) for s in condition.traced_sources)
+    ):
         return False
-
-    # If no sources changed, all guards were already checked during the
-    # original trace and will trivially pass again.
-    if not source_replacement:
-        return True
-
     # Shared resolution context so source.get_value memoizes intermediate
     # results (e.g. common base sources) across all guards in this check.
-    resolve_globals: dict[str, Any] = {
-        "G": tx.output.root_tx.f_globals,
-        "L": tx.output.root_tx.f_locals,
-    }
-    resolve_locals: dict[str, Any] = {}
-    resolve_cache: dict[Source, Any] = {}
-
-    for source, handler, expected, guard in condition.guards:
-        new_source = source.clone(replacement_fn)
-        # Source unchanged after replacement — guard already passed during
-        # the original trace, skip re-evaluation.
-        if new_source == source:
+    resolve = match.resolve
+    capture_checks: list[tuple[Source, Source]] = []
+    guards_to_replay: list[Guard] = []
+    for guard, (handler, expected, dependencies) in condition.guards.items():
+        source = guard.originating_source
+        changed = not match.source_replacement.keys().isdisjoint(dependencies)
+        new_source = remap(source) if changed else source
+        is_tensor = guard.create_fn_name() == "TENSOR_MATCH"
+        if is_tensor:
+            capture_checks.append((source, new_source))
+        if new_source is source and (
+            not changed or all(remap(d) is d for d in dependencies)
+        ):
             continue
 
         try:
-            value = new_source.get_value(resolve_globals, resolve_locals, resolve_cache)
+            value = resolve(new_source)
+            if handler.get_extra_sources_fn is not None:
+                extras = handler.get_extra_sources_fn(guard)
+                value = (value, *(resolve(remap(dep)) for dep in extras))
         except Exception:
             hc_log.debug(
                 "subgraph_reuse: reuse failed -- cannot resolve source\n"
@@ -866,6 +1312,35 @@ def is_reusable(
             )
             return False
 
+        if not is_tensor:
+            guards_to_replay.append(guard)
+
+    try:
+        for source, _ in condition.lexical_sources:
+            remapped = remap(source)
+            if remapped is not source and resolve(remapped) is not resolve(source):
+                return _reject_reuse("lexical alias changed")
+        tensors = [resolve(remap(s)) for s in condition.tensor_sources]
+    except Exception:
+        return _reject_reuse("cannot resolve aliases", exc_info=True)
+    if input_aliases(tx, fingerprint, tensors) != condition.aliases:
+        return _reject_reuse("argument or capture aliases differ")
+    if not match.source_replacement:
+        return True
+
+    for lifted in cached_entry.subgraph_input_mapping:
+        if isinstance(lifted, LiftedBoundSymbol):
+            match.remap_bound_symbol(lifted)
+
+    env = tx.output.shape_env
+    if match.symbol_replacements and not _shape_guards_match(env, match):
+        return False
+    for source, new_source in capture_checks:
+        if new_source is not source or match.symbol_replacements:
+            if not match.capture_policy_matches(source, new_source):
+                return False
+
+    match.runtime_guards.extend(g.remap_sources(remap) for g in guards_to_replay)
     return True
 
 
@@ -881,7 +1356,7 @@ def has_reuse_entries(
     )
     if not isinstance(invoke_subgraph_cache, InvokeSubgraphCache):
         return False
-    fn_code = get_fn_code(fn_var)
+    fn_code = get_fn_key(fn_var, tx)
     return (
         fn_code is not None
         and (fn_code, _autocast_state()) in invoke_subgraph_cache.subgraph_reuse_cache
@@ -892,7 +1367,7 @@ def find_reuse_match(
     tx: "InstructionTranslatorBase",
     fn_var: Any,
     fingerprint: InputFingerprint,
-) -> InvokeSubgraphReuseEntry | None:
+) -> SubgraphReuseMatch | None:
     from torch._guards import InvokeSubgraphCache
 
     invoke_subgraph_cache = tx.output.tracing_context.hop_dispatch_set_cache.get_cache(
@@ -900,7 +1375,7 @@ def find_reuse_match(
     )
     if not isinstance(invoke_subgraph_cache, InvokeSubgraphCache):
         return None
-    fn_code = get_fn_code(fn_var)
+    fn_code = get_fn_key(fn_var, tx)
     if fn_code is None:
         return None
 
@@ -909,8 +1384,9 @@ def find_reuse_match(
     # graph.
     def evaluator(
         cond: "InvokeSubgraphReuseCondition", entry: InvokeSubgraphReuseEntry
-    ) -> bool:
-        return is_reusable(tx, cond, fingerprint, entry)
+    ) -> SubgraphReuseMatch | None:
+        match = SubgraphReuseMatch(entry, {}, tx, cond)
+        return match if is_reusable(tx, cond, fingerprint, match) else None
 
     return invoke_subgraph_cache.find_reuse_entry(fn_code, _autocast_state(), evaluator)
 
@@ -928,6 +1404,7 @@ def save_reuse_entry(
     max_reuse_entries: int = 8,
     condition: "InvokeSubgraphReuseCondition | None" = None,
     hash_key: int | None = None,
+    traced_sources: OrderedSet[Source] | None = None,
 ) -> None:
     """Save a traced subgraph into the reuse cache for future cache hits.
 
@@ -951,12 +1428,12 @@ def save_reuse_entry(
     if not isinstance(invoke_subgraph_cache, InvokeSubgraphCache):
         return
 
-    fn_code = get_fn_code(fn_var)
+    fn_code = get_fn_key(fn_var, tx if condition is not None else None)
     if fn_code is None:
         return
 
     subgraph_input_mapping = build_subgraph_input_mapping(
-        tx, p_args, fingerprint.flat_vts
+        tx, p_args, fingerprint.flat_vts, traced_sources or OrderedSet()
     )
     single_tensor_output = isinstance(body_r, TensorVariable)
 
@@ -984,6 +1461,28 @@ def save_reuse_entry(
         if isinstance(t, torch.Tensor)
     ]
 
+    rebound: set[sympy.Symbol] = set()
+    for item in subgraph_input_mapping:
+        if isinstance(item, LiftedBoundSymbol) and item.source is not None:
+            rebound.update(item.expr.free_symbols)
+    shape_guards: list[sympy.Basic] = []
+    if rebound and condition is not None:
+        env = tx.output.shape_env
+        candidates = [expr for expr in env.get_axioms() if expr.free_symbols & rebound]
+        # Range facts can have removed a branch before any ShapeGuard was emitted.
+        for symbol in sorted(rebound.intersection(env.var_to_range), key=str):
+            bounds = env.var_to_range[symbol]
+            for rel, limit in ((sympy.Ge, bounds.lower), (sympy.Le, bounds.upper)):
+                if isinstance(limit, sympy.Integer):
+                    candidates.append(rel(symbol, limit))
+        known: set[sympy.Basic] = set()
+        for predicate in candidates:
+            if symbolic_shapes.canonicalize_bool_expr(predicate) in known:
+                continue
+            shape_guards.append(predicate)
+            facts = env.get_implications(predicate)
+            known.update(expr for expr, truth in facts if truth is sympy.true)
+
     entry = InvokeSubgraphReuseEntry(
         body_name=body_name,
         body_gmod=body_gmod,
@@ -996,14 +1495,15 @@ def save_reuse_entry(
         # rewrite captured variable sources for the current invocation.
         arg_sources=fingerprint.arg_sources,
         num_user_outputs=num_user_outputs,
+        shape_guards=shape_guards,
     )
     if condition is not None:
         invoke_subgraph_cache.add_reuse_entry(
             fn_code, _autocast_state(), condition, entry, max_reuse_entries
         )
     else:
-        if hash_key is None:
-            raise AssertionError("hash_key must not be None when condition is None")
+        if hash_key is None or not isinstance(fn_code, types.CodeType):
+            raise AssertionError("expected a hash key and function code")
         invoke_subgraph_cache.add_reuse_entry_by_key(
             fn_code, hash_key, _autocast_state(), entry, max_reuse_entries
         )
@@ -1050,8 +1550,8 @@ def find_reuse_entry_by_key(
     )
     if not isinstance(invoke_subgraph_cache, InvokeSubgraphCache):
         return None
-    fn_code = get_fn_code(fn_var)
-    if fn_code is None:
+    fn_code = get_fn_key(fn_var)
+    if not isinstance(fn_code, types.CodeType):
         return None
     return invoke_subgraph_cache.find_reuse_entry_by_key(
         fn_code, hash_key, _autocast_state()
@@ -1061,7 +1561,7 @@ def find_reuse_entry_by_key(
 def stamp_out_subgraph(
     tx: "InstructionTranslatorBase",
     fingerprint: InputFingerprint,
-    cached: InvokeSubgraphReuseEntry,
+    match: SubgraphReuseMatch,
 ) -> VariableTracker:
     """Emit a new invoke_subgraph call by stamping out a cached subgraph.
 
@@ -1070,24 +1570,30 @@ def stamp_out_subgraph(
     source replacement before we can look up or create the corresponding
     graph placeholders.
     """
-    from torch._dynamo.variables.builder import VariableBuilder
     from torch._dynamo.variables.higher_order_ops import add_call_function, make_attr
 
+    cached = match.entry
+    tracer = tx.output.current_tracer
+    tx.output.input_source_to_sizes_strides.update(match.static_metadata)
+    for expr in match.pending_shape_guards:
+        tx.output.shape_env.evaluate_expr(expr, hint=True)
     flat_proxies = get_flat_proxies(fingerprint)
-    new_arg_sources = fingerprint.arg_sources
-
-    source_replacement = build_source_replacement(cached.arg_sources, new_arg_sources)
+    for guard in match.runtime_guards:
+        existing = tx.output.guards.get_guards_for_source(guard.originating_source)
+        if not any(guard.is_equivalent_to(other) for other in existing):
+            install_guard(guard)
+    if (condition := match.condition) is not None:
+        remap = match.remap_source
+        tx.output.guard_on_key_order.update(map(remap, condition.guard_on_key_order))
+        if tracer.tracks_lexical_sources:
+            tracer.has_container_identity |= condition.has_container_identity
+            tracer.traced_sources.update(map(remap, condition.traced_sources))
+            for source, scope in condition.lexical_sources:
+                if scope <= tracer.debug_level:
+                    tracer.lexical_sources.add((source, scope))
+                    tracer.lexical_sources.add((remap(source), scope))
 
     new_lifted_args = []
-    # Shared resolution context so get_value memoizes intermediate results
-    # (e.g. L['self'].layers) across all freevars in this stamp-out.
-    resolve_globals: dict[str, Any] = {
-        "G": tx.output.root_tx.f_globals,
-        "L": tx.output.root_tx.f_locals,
-    }
-    resolve_locals: dict[str, Any] = {}
-    resolve_cache: dict[Source, Any] = {}
-
     # Find the args for the about-to-be-inserted invoke_subgraph call.
     for subgraph_input in cached.subgraph_input_mapping:
         if isinstance(subgraph_input, LiftedUserArg):
@@ -1095,24 +1601,34 @@ def stamp_out_subgraph(
         elif isinstance(subgraph_input, LiftedBoundSymbol):
             from torch._dynamo.output_graph import LazyProxy
 
-            proxy = tx.output.current_tracer.bound_symbols[subgraph_input.expr]
+            binding_key = match.remap_bound_symbol(subgraph_input)
+            bindings = tracer.bound_symbols
+            if binding_key in bindings or subgraph_input.source is None:
+                proxy = bindings[binding_key]
+            else:
+                source = match.remap_source(subgraph_input.source)
+                if isinstance(source, TensorPropertySource):
+                    tensor = match.build_capture(source.base)
+                    idx = source.idx
+                    args = [] if idx is None else [ConstantVariable.create(idx)]
+                    var = tensor.call_method(tx, source.prop.method_name(), args, {})
+                else:
+                    var = match.build_capture(source)
+                proxy = var.as_proxy()
             if isinstance(proxy, LazyProxy):
                 proxy = proxy()
-                tx.output.current_tracer.bound_symbols[subgraph_input.expr] = proxy
+                bindings[binding_key] = proxy
             new_lifted_args.append(proxy)
         elif isinstance(subgraph_input, LiftedSyntheticObject):
             ctor_args = subgraph_input.ctor_args
             ctor_arg_sources = subgraph_input.ctor_arg_sources
-            if ctor_arg_sources and source_replacement:
+            if ctor_arg_sources and match.source_replacement:
                 new_ctor_args = []
                 new_ctor_arg_sources = []
                 for val, arg_src in zip(ctor_args, ctor_arg_sources):
                     if arg_src is not None:
-                        new_src = arg_src.clone(lambda s: source_replacement.get(s, s))
-                        val = new_src.get_value(
-                            resolve_globals, resolve_locals, resolve_cache
-                        )
-                        arg_src = new_src
+                        arg_src = match.remap_source(arg_src)
+                        val = match.resolve(arg_src)
                     new_ctor_args.append(val)
                     new_ctor_arg_sources.append(arg_src)
                 ctor_args = tuple(new_ctor_args)
@@ -1122,13 +1638,10 @@ def stamp_out_subgraph(
             )
             new_lifted_args.append(vt.as_proxy())
         elif isinstance(subgraph_input, LiftedCapturedSource):
-            new_source = subgraph_input.source
-            if source_replacement:
-                new_source = new_source.clone(lambda s: source_replacement.get(s, s))
+            new_source = match.remap_source(subgraph_input.source)
             # VariableBuilder deduplicates via input_source_to_var,
             # so this reuses existing graph placeholders automatically.
-            value = new_source.get_value(resolve_globals, resolve_locals, resolve_cache)
-            vt = VariableBuilder(tx, new_source)(value)
+            vt = match.build_capture(new_source)
             new_lifted_args.append(vt.as_proxy())
 
     # Generate fake tensor outputs
@@ -1137,8 +1650,8 @@ def stamp_out_subgraph(
     with tx.fake_mode:
         example_value = tuple(
             torch.empty_strided(
-                shape,
-                stride,
+                tuple(match.remap_symint(dim) for dim in shape),
+                tuple(match.remap_symint(dim) for dim in stride),
                 dtype=dtype,
                 device=device,
                 requires_grad=req_grad,
@@ -1147,8 +1660,11 @@ def stamp_out_subgraph(
         )
 
     # Install the invoke_subgraph call
-    body_node = make_attr(tx, cached.body_name)
-    p_args = (body_node, cached.body_name, *new_lifted_args)
+    body = tracer.reused_subgraph_proxies.get(cached.body_name)
+    if body is None or body.node._erased or body.node.graph is not tracer.graph:
+        body = make_attr(tx, cached.body_name)
+        tracer.reused_subgraph_proxies[cached.body_name] = body
+    p_args = (body, cached.body_name, *new_lifted_args)
     flat_variable = add_call_function(
         tx,
         torch._higher_order_ops.invoke_subgraph,
@@ -1178,10 +1694,19 @@ def stamp_out_subgraph(
     return flat_variable
 
 
+def _proxy_source(tx: "InstructionTranslatorBase", proxy: Proxy) -> Source | None:
+    if (grapharg := proxy.node.meta.get("grapharg")) is not None:
+        return grapharg.source
+    if proxy.node.op == "get_attr" and tx.output.param_name_to_source:
+        return tx.output.param_name_to_source.get(cast(str, proxy.node.target))
+    return None
+
+
 def build_subgraph_input_mapping(
     tx: "InstructionTranslatorBase",
     p_args: tuple[Any, ...],
     flat_vts: list[tuple[InputTag, VariableTracker]],
+    traced_sources: OrderedSet[Source],
 ) -> list[LiftedArgOrigin]:
     """Build a mapping that records the origin of each lifted arg for a subgraph.
 
@@ -1194,6 +1719,7 @@ def build_subgraph_input_mapping(
     - LiftedSyntheticObject: a TorchScriptObject with a SyntheticLocalSource
     - LiftedBoundSymbol: a SymInt already bound as a graph input
     """
+    explicit_symbols = set()
     proxy_node_to_idx: dict[torch.fx.Node, int] = {}
     idx = 0
     for tag, vt in flat_vts:
@@ -1202,6 +1728,9 @@ def build_subgraph_input_mapping(
             if node not in proxy_node_to_idx:
                 proxy_node_to_idx[node] = idx
                 idx += 1
+                example = node.meta.get("example_value")
+                for sym in symbolic_shapes._iterate_nodes(example):
+                    explicit_symbols.update(cast(sympy.Expr, sym._expr).free_symbols)
 
     subgraph_input_mapping: list[LiftedArgOrigin] = []
     for outer_proxy in p_args[2:]:
@@ -1210,14 +1739,12 @@ def build_subgraph_input_mapping(
             subgraph_input_mapping.append(LiftedUserArg(matched_idx))
         else:
             grapharg = outer_proxy.node.meta.get("grapharg", None)
-            source = grapharg.source if grapharg is not None else None
+            source = _proxy_source(tx, outer_proxy)
             # SymInt freevars must reuse the existing symbolic proxy rather
             # than resolving via source.get_value() (which returns the
             # concrete int). They appear as either:
             # - placeholder nodes with grapharg.example being a SymInt
             # - call_function nodes (e.g. sym_size_int) with no grapharg
-            # In both cases, store the sympy expression and look it up in
-            # bound_symbols during stamp-out.
             example = (
                 grapharg.example
                 if grapharg is not None
@@ -1228,7 +1755,14 @@ def build_subgraph_input_mapping(
                 # replacements, so a symbol the region lifted before it was
                 # specialized comes back as a constant, which bound_symbols has
                 # no entry for.
-                subgraph_input_mapping.append(LiftedBoundSymbol(example.node._expr))
+                # The first creator of a shared symbol need not be read by this region.
+                expr = example.node._expr
+                dep = (
+                    source.base if isinstance(source, TensorPropertySource) else source
+                )
+                if dep not in traced_sources or expr in explicit_symbols:
+                    source = None
+                subgraph_input_mapping.append(LiftedBoundSymbol(expr, source))
                 continue
             if source is None:
                 raise AssertionError(
@@ -1379,6 +1913,10 @@ class InvokeSubgraphHigherOrderVariable(WrapHigherOrderVariable):
                 )
                 raise
 
+        fingerprint_args = fn_args_vt
+        if isinstance(fn_var, UnspecializedNNModuleVariable):
+            fingerprint_args = [fn_var, *fn_args_vt]
+
         # TODO (anijain2305) - Collect issues why this does not work for export,
         # and enable if request arises.
         reuse = not tx.output.export
@@ -1396,16 +1934,20 @@ class InvokeSubgraphHigherOrderVariable(WrapHigherOrderVariable):
                     fn_var,
                     cached.body_name,
                 )
-                fingerprint = build_input_fingerprint(tx, fn_args_vt, kwargs)
+                fingerprint = build_input_fingerprint(tx, fingerprint_args, kwargs)
                 with dynamo_timed("invoke_subgraph_reuse_stamp_out"):
-                    return stamp_out_subgraph(tx, fingerprint, cached)
+                    sources = build_source_replacement(
+                        cached.arg_sources, fingerprint.arg_sources
+                    )
+                    match = SubgraphReuseMatch(cached, sources, tx)
+                    return stamp_out_subgraph(tx, fingerprint, match)
 
         # Automatic reuse lookup (guard-based): check fn_code first (cheap) to
         # avoid the expensive pytree flatten in build_input_fingerprint on
         # the first call when there's nothing in the cache yet.
         elif reuse and has_reuse_entries(tx, fn_var):
             with dynamo_timed("invoke_subgraph_reuse_lookup"):
-                fingerprint = build_input_fingerprint(tx, fn_args_vt, kwargs)
+                fingerprint = build_input_fingerprint(tx, fingerprint_args, kwargs)
                 match = find_reuse_match(
                     tx,
                     fn_var,
@@ -1415,7 +1957,7 @@ class InvokeSubgraphHigherOrderVariable(WrapHigherOrderVariable):
                 hc_log.debug(
                     "subgraph_reuse: cache hit for '%s', reusing subgraph '%s'",
                     fn_var,
-                    match.body_name,
+                    match.entry.body_name,
                 )
                 with dynamo_timed("invoke_subgraph_reuse_stamp_out"):
                     return stamp_out_subgraph(tx, fingerprint, match)
@@ -1432,7 +1974,14 @@ class InvokeSubgraphHigherOrderVariable(WrapHigherOrderVariable):
                 body_name,
                 body_graph_output_vts,
                 tracing_info,
-            ) = self.create_wrapped_node(tx, fn_var, fn_args_vt, kwargs, self._HOP_NAME)
+            ) = self.create_wrapped_node(
+                tx,
+                fn_var,
+                fn_args_vt,
+                kwargs,
+                self._HOP_NAME,
+                track_lexical_sources=reuse and reuse_hash_fn is None,
+            )
 
         if len(p_kwargs) > 0:
             unimplemented(
@@ -1456,9 +2005,13 @@ class InvokeSubgraphHigherOrderVariable(WrapHigherOrderVariable):
 
         # Subgraph reuse: save entry for future cache hits
         if reuse:
-            fingerprint = build_input_fingerprint(tx, fn_args_vt, kwargs)
+            fingerprint = build_input_fingerprint(tx, fingerprint_args, kwargs)
+            traced_sources = tracing_info.traced_sources.copy()
+            # Reused VariableTrackers bypass VariableBuilder's source recording.
+            traced_sources.update(
+                filter(None, (_proxy_source(tx, p) for p in p_args[2:]))
+            )
             if reuse_hash_fn is not None:
-                traced_sources = tracing_info.traced_sources
                 if not is_reuse_eligible(
                     tx,
                     body_r,
@@ -1484,9 +2037,9 @@ class InvokeSubgraphHigherOrderVariable(WrapHigherOrderVariable):
                     example_value,
                     max_reuse_entries,
                     hash_key=hash_key,  # type: ignore[possibly-undefined]
+                    traced_sources=traced_sources,
                 )
             else:
-                traced_sources = tracing_info.traced_sources
                 if is_reuse_eligible(
                     tx, body_r, fingerprint, tracing_info, traced_sources
                 ):
@@ -1496,6 +2049,10 @@ class InvokeSubgraphHigherOrderVariable(WrapHigherOrderVariable):
                         traced_sources,
                     )
                     if condition is not None:
+                        condition.lexical_sources = tracing_info.lexical_sources.copy()
+                        condition.has_container_identity = (
+                            tracing_info.has_container_identity
+                        )
                         save_reuse_entry(
                             tx,
                             fn_var,
@@ -1508,6 +2065,7 @@ class InvokeSubgraphHigherOrderVariable(WrapHigherOrderVariable):
                             example_value,
                             max_reuse_entries,
                             condition=condition,
+                            traced_sources=traced_sources,
                         )
 
         return _call_function_with_auto_output_flattening(  # type: ignore[return-value]
