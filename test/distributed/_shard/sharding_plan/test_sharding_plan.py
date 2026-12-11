@@ -171,11 +171,7 @@ class TestShardingPlan(ShardedTensorTestBase):
             shard_module(megatron_lm, sharding_plan, process_group=pg)
 
 
-instantiate_device_type_tests(
-    TestShardingPlan,
-    globals(),
-    allow_xpu=True,
-)
+instantiate_device_type_tests(TestShardingPlan, globals())
 
 
 if __name__ == "__main__":
