@@ -15,6 +15,7 @@ if not torch.distributed.is_available():
     print("torch.distributed is not available, skipping tests", file=sys.stderr)
     sys.exit(0)
 
+from torch.cuda._utils import _HAS_CUDA_BINDINGS as HAS_CUDA_BINDINGS
 from torch.distributed import _ibverbs as ibverbs
 from torch.distributed._ibverbs import mlx5
 from torch.testing._internal.common_utils import (
@@ -25,14 +26,6 @@ from torch.testing._internal.common_utils import (
     TEST_WITH_ROCM,
     TestCase,
 )
-
-
-try:
-    from cuda.bindings import driver  # noqa: F401
-
-    HAS_CUDA_BINDINGS = True
-except ImportError:
-    HAS_CUDA_BINDINGS = False
 
 PORT = 1
 SYSFS = "/sys/class/infiniband"
@@ -119,7 +112,7 @@ class Endpoint:
 
     def register(self, tensor: torch.Tensor) -> "ibverbs.MemoryRegion":
         if tensor.is_cuda:
-            mr = ibverbs.register_cuda_memory(self.pd, tensor)
+            mr = ibverbs._register_cuda_memory(self.pd, tensor)
         else:
             mr = self.pd.reg_mr(tensor.data_ptr(), tensor.nbytes)
         self.mrs.append(mr)
@@ -546,15 +539,19 @@ class TestIbVerbsCudaMemory(TestCase):
         # DMA-BUF export needs memory from cuMemCreate with RDMA support.
         # Register allocator cleanups before _endpoints so MRs close before
         # empty_cache() frees the backing expandable segment.
-        if (
-            "expandable_segments:True"
-            not in torch._C._accelerator_getAllocatorSettings()
-        ):
-            torch._C._accelerator_setAllocatorSettings("expandable_segments:True")
+        orig_alloc_conf = torch._C._accelerator_getAllocatorSettings()
+        if "expandable_segments:True" not in orig_alloc_conf:
+            new_conf = (
+                f"{orig_alloc_conf},expandable_segments:True"
+                if orig_alloc_conf
+                else "expandable_segments:True"
+            )
+            torch._C._accelerator_setAllocatorSettings(new_conf)
             torch.cuda.empty_cache()
             self.addCleanup(torch.cuda.empty_cache)
             self.addCleanup(
-                torch._C._accelerator_setAllocatorSettings, "expandable_segments:False"
+                torch._C._accelerator_setAllocatorSettings,
+                orig_alloc_conf or "expandable_segments:False",
             )
         a, b = _endpoints(self, pair)
         src = torch.arange(1 << 16, dtype=torch.float32)

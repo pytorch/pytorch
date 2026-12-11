@@ -1,10 +1,10 @@
 #pragma once
 
+#include <c10/util/intrusive_ptr.h>
 #include <array>
 #include <atomic>
 #include <cstdint>
 #include <functional>
-#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -113,10 +113,10 @@ class QueuePair;
 
 // Each object keeps its parent alive. close() frees the verbs object now and
 // fails while children that depend on it are still open.
-class TORCH_API Context : public std::enable_shared_from_this<Context> {
+class TORCH_API Context : public c10::intrusive_ptr_target {
  public:
-  static std::shared_ptr<Context> open(const std::string& name);
-  ~Context();
+  static c10::intrusive_ptr<Context> open(const std::string& name);
+  ~Context() override;
   Context(const Context&) = delete;
   Context& operator=(const Context&) = delete;
 
@@ -129,8 +129,8 @@ class TORCH_API Context : public std::enable_shared_from_this<Context> {
   PortAttr queryPort(uint8_t port);
   Gid queryGid(uint8_t port, int index);
   DeviceAttr queryDevice();
-  std::shared_ptr<ProtectionDomain> allocPd();
-  std::shared_ptr<CompletionQueue> createCq(int cqe);
+  c10::intrusive_ptr<ProtectionDomain> allocPd();
+  c10::intrusive_ptr<CompletionQueue> createCq(int cqe);
 
   abi::ibv_context* handle();
   abi::ibv_context* acquireChild();
@@ -145,33 +145,32 @@ class TORCH_API Context : public std::enable_shared_from_this<Context> {
   std::atomic<int> children_{0};
 };
 
-class TORCH_API ProtectionDomain
-    : public std::enable_shared_from_this<ProtectionDomain> {
+class TORCH_API ProtectionDomain : public c10::intrusive_ptr_target {
  public:
-  ProtectionDomain(std::shared_ptr<Context> context, abi::ibv_pd* pd);
-  ~ProtectionDomain();
+  ProtectionDomain(c10::intrusive_ptr<Context> context, abi::ibv_pd* pd);
+  ~ProtectionDomain() override;
   ProtectionDomain(const ProtectionDomain&) = delete;
   ProtectionDomain& operator=(const ProtectionDomain&) = delete;
 
-  const std::shared_ptr<Context>& context() const {
+  const c10::intrusive_ptr<Context>& context() const {
     return context_;
   }
   bool closed();
   void close();
 
-  std::shared_ptr<MemoryRegion> regMr(
+  c10::intrusive_ptr<MemoryRegion> regMr(
       uint64_t addr,
       size_t length,
       unsigned int access);
-  std::shared_ptr<MemoryRegion> regDmabufMr(
+  c10::intrusive_ptr<MemoryRegion> regDmabufMr(
       uint64_t offset,
       size_t length,
       uint64_t iova,
       int fd,
       unsigned int access);
-  std::shared_ptr<QueuePair> createQp(
-      const std::shared_ptr<CompletionQueue>& sendCq,
-      const std::shared_ptr<CompletionQueue>& recvCq,
+  c10::intrusive_ptr<QueuePair> createQp(
+      const c10::intrusive_ptr<CompletionQueue>& sendCq,
+      const c10::intrusive_ptr<CompletionQueue>& recvCq,
       uint32_t maxSendWr,
       uint32_t maxRecvWr,
       uint32_t maxSendSge,
@@ -183,19 +182,19 @@ class TORCH_API ProtectionDomain
   void removeChild();
 
  private:
-  const std::shared_ptr<Context> context_;
+  const c10::intrusive_ptr<Context> context_;
   std::mutex mutex_;
   abi::ibv_pd* pd_;
   std::atomic<int> children_{0};
 };
 
-class TORCH_API MemoryRegion {
+class TORCH_API MemoryRegion : public c10::intrusive_ptr_target {
  public:
   MemoryRegion(
-      std::shared_ptr<ProtectionDomain> pd,
+      c10::intrusive_ptr<ProtectionDomain> pd,
       abi::ibv_mr* mr,
       uint64_t iova);
-  ~MemoryRegion();
+  ~MemoryRegion() override;
   MemoryRegion(const MemoryRegion&) = delete;
   MemoryRegion& operator=(const MemoryRegion&) = delete;
 
@@ -214,20 +213,20 @@ class TORCH_API MemoryRegion {
  private:
   abi::ibv_mr* checked();
 
-  const std::shared_ptr<ProtectionDomain> pd_;
+  const c10::intrusive_ptr<ProtectionDomain> pd_;
   const uint64_t iova_;
   std::mutex mutex_;
   abi::ibv_mr* mr_;
 };
 
-class TORCH_API CompletionQueue {
+class TORCH_API CompletionQueue : public c10::intrusive_ptr_target {
  public:
-  CompletionQueue(std::shared_ptr<Context> context, abi::ibv_cq* cq);
-  ~CompletionQueue();
+  CompletionQueue(c10::intrusive_ptr<Context> context, abi::ibv_cq* cq);
+  ~CompletionQueue() override;
   CompletionQueue(const CompletionQueue&) = delete;
   CompletionQueue& operator=(const CompletionQueue&) = delete;
 
-  const std::shared_ptr<Context>& context() const {
+  const c10::intrusive_ptr<Context>& context() const {
     return context_;
   }
   bool closed();
@@ -242,7 +241,7 @@ class TORCH_API CompletionQueue {
  private:
   friend class QueuePair;
 
-  const std::shared_ptr<Context> context_;
+  const c10::intrusive_ptr<Context> context_;
   std::mutex mutex_;
   abi::ibv_cq* cq_;
   std::atomic<int> children_{0};
@@ -251,14 +250,14 @@ class TORCH_API CompletionQueue {
   std::atomic<bool> hostUsed_{false};
 };
 
-class TORCH_API QueuePair {
+class TORCH_API QueuePair : public c10::intrusive_ptr_target {
  public:
   QueuePair(
-      std::shared_ptr<ProtectionDomain> pd,
-      std::shared_ptr<CompletionQueue> sendCq,
-      std::shared_ptr<CompletionQueue> recvCq,
+      c10::intrusive_ptr<ProtectionDomain> pd,
+      c10::intrusive_ptr<CompletionQueue> sendCq,
+      c10::intrusive_ptr<CompletionQueue> recvCq,
       abi::ibv_qp* qp);
-  ~QueuePair();
+  ~QueuePair() override;
   QueuePair(const QueuePair&) = delete;
   QueuePair& operator=(const QueuePair&) = delete;
 
@@ -334,9 +333,9 @@ class TORCH_API QueuePair {
   void modify(abi::ibv_qp_attr& attr, int mask, const char* step);
   void postSend(abi::ibv_send_wr& wr);
 
-  const std::shared_ptr<ProtectionDomain> pd_;
-  const std::shared_ptr<CompletionQueue> sendCq_;
-  const std::shared_ptr<CompletionQueue> recvCq_;
+  const c10::intrusive_ptr<ProtectionDomain> pd_;
+  const c10::intrusive_ptr<CompletionQueue> sendCq_;
+  const c10::intrusive_ptr<CompletionQueue> recvCq_;
   std::mutex mutex_;
   abi::ibv_qp* qp_;
   uint8_t port_{1};
