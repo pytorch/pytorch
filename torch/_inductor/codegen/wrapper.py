@@ -4263,13 +4263,15 @@ class PythonWrapperCodegen(CodeGen):
         self,
         sym: sympy.Symbol,
         input_name: str,
-        kind: Literal["size", "stride"],
-        dim: int,
+        kind: Literal["size", "stride", "storage_offset"],
+        dim: int | None,
         bound_vars: OrderedSet[sympy.Symbol],
     ) -> None:
         if sym in bound_vars:
             return
-        if kind == "size":
+        if kind == "storage_offset":
+            self.prefix.writeline(f"{sym} = {input_name}.storage_offset()")
+        elif kind == "size":
             self.prefix.writeline(f"{sym} = {input_name}.size()[{dim}]")
         else:
             self.prefix.writeline(f"{sym} = {input_name}.stride()[{dim}]")
