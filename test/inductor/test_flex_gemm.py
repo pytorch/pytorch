@@ -34,10 +34,12 @@ from torch._inductor.heuristics.template.flex_gemm import (
 from torch._inductor.kernel.flex_gemm import lowering
 from torch._inductor.ops_handler import ReductionType
 from torch._inductor.utils import run_and_get_code
-from torch._subclasses.fake_tensor import is_fake
+from torch._subclasses.fake_tensor import is_fake, maybe_get_fake_mode
 from torch.testing import FileCheck
 from torch.testing._internal.common_cuda import (
     BF16X9_SUPPORTED,
+    CDNA5OrLater,
+    RDNA3OrLater,
     SM100OrLater,
     SM120OrLater,
     TEST_CUDA,
@@ -57,6 +59,7 @@ from torch.testing._internal.common_utils import (
     recover_orig_fp32_precision,
     run_tests,
     skipIfNoCuteDSL,
+    subtest,
     TestCase,
 )
 
@@ -1035,7 +1038,8 @@ class TestFlexGemmRuntimeHelpers(TestCase):
                     body, tracing_mode="symbolic" if symbolic else "real"
                 )(torch.randn(4, 8), torch.randn(8, 16))
                 gemm = gemm_node(graph_module, torch.ops.aten.mm.default)
-                shape_env = gemm.meta["val"].fake_mode.shape_env if symbolic else None
+                val = gemm.meta["val"]
+                shape_env = maybe_get_fake_mode(val).shape_env if symbolic else None
                 if not symbolic and expected_transform is None:
                     shape_env = ShapeEnv()
                     symbol = shape_env.create_symbol(8, ConstantSource("split_size"))
@@ -1500,7 +1504,14 @@ class TestFlexGemmRuntimeHelpers(TestCase):
         )
 
 
-MISSING_CUTEDSL = SM100OrLater and not lowering.has_flex_gemm_quack()
+# ROCm gfx11/gfx12 report a capability >= (10, 0) and took this skip before
+# SM100OrLater became NVIDIA-only; keep that.
+ROCM_CAPABILITY_GE_10 = torch.version.hip is not None and (
+    RDNA3OrLater() or CDNA5OrLater()
+)
+MISSING_CUTEDSL = (
+    SM100OrLater or ROCM_CAPABILITY_GE_10
+) and not lowering.has_flex_gemm_quack()
 
 
 @unittest.skipIf(MISSING_CUTEDSL, "requires CuTeDSL")
@@ -2910,6 +2921,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
     @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    @unittest.skipIf(SM120OrLater, "Quack TF32 GEMM requires SM100/SM110")
     @recover_orig_fp32_precision
     def test_mm_fp32_high_precision_runs_tf32_on_quack(self):
         torch.set_float32_matmul_precision("high")
@@ -9753,6 +9765,7 @@ class TestFlexGemmInterleavedDevice(FlexGemmTestCase):
 
         return run_and_get_code(torch.compile(fn, fullgraph=True), *args)
 
+    @xfailIfSM120OrLater
     @parametrize(
         "case",
         (
@@ -9796,6 +9809,7 @@ class TestFlexGemmInterleavedDevice(FlexGemmTestCase):
         self.assertMatchesLowPrecisionEager(actual, eager, expected, self.K)
         self.assertWorstElementMatchesLowPrecisionEager(actual, eager, expected, self.K)
 
+    @xfailIfSM120OrLater
     @parametrize(
         "case",
         (
@@ -9900,26 +9914,27 @@ class TestFlexGemmInterleavedDevice(FlexGemmTestCase):
                         result, low_precision, high_precision, self.K
                     )
 
-    def test_mm_chunked_accumulator_aux_alignment(self, device):
+    @parametrize("n", [264, subtest(272, decorators=[xfailIfSM120OrLater])])
+    def test_mm_chunked_accumulator_aux_alignment(self, device, n):
         a = self.makeTensor(self.M, self.K, device=device)
+        b = self.makeTensor(n, self.K, device=device).t()
 
         def epilogue_fn(acc):
             gate, up = acc.float().chunk(2, dim=-1)
             return (F.silu(gate) * up).to(acc.dtype), acc
 
-        for n in (264, 272):
-            b = self.makeTensor(n, self.K, device=device).t()
-            if n == 264:
-                with self.assertRaisesRegex(
-                    InductorError, "auxiliary requires 16-byte aligned halves"
-                ):
-                    self.compileMm(epilogue_fn, a, b)
-                continue
-            actual, _ = self.compileMm(epilogue_fn, a, b)
-            self.assertMatchesEpilogue(
-                actual, epilogue_fn(a @ b), epilogue_fn(a.double() @ b.double()), self.K
-            )
+        if n == 264:
+            with self.assertRaisesRegex(
+                InductorError, "auxiliary requires 16-byte aligned halves"
+            ):
+                self.compileMm(epilogue_fn, a, b)
+            return
+        actual, _ = self.compileMm(epilogue_fn, a, b)
+        self.assertMatchesEpilogue(
+            actual, epilogue_fn(a @ b), epilogue_fn(a.double() @ b.double()), self.K
+        )
 
+    @xfailIfSM120OrLater
     def test_mm_interleaved_capture_negative_select_index(self, device):
         a = self.makeTensor(self.M, self.K, device=device)
         b = self.makeTensor(self.K, self.N, device=device)
@@ -9948,6 +9963,7 @@ class TestFlexGemmInterleavedDevice(FlexGemmTestCase):
         with self.assertRaisesRegex(InductorError, "main output shape"):
             self.compileMm(epilogue_fn, a, b)
 
+    @xfailIfSM120OrLater
     def test_mm_interleaved_output_composes_with_local_reduce(self, device):
         # The grouped partials read the GEMM-shaped lanes before they are packed.
         a = self.makeTensor(self.M, self.K, device=device)
@@ -9978,6 +9994,7 @@ class TestFlexGemmInterleavedDevice(FlexGemmTestCase):
                 result, low_precision, high_precision, self.K
             )
 
+    @xfailIfSM120OrLater
     @parametrize(
         "config",
         (

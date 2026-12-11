@@ -18,6 +18,7 @@ import torch._inductor
 from torch._dynamo.utils import counters
 from torch._inductor.async_compile import AsyncCompile, shutdown_compile_workers
 from torch._inductor.codecache import LambdaFuture
+from torch._inductor.codegen.common import BackendFeature, get_backend_features
 from torch._inductor.codegen.simd import NodeInfo
 from torch._inductor.codegen.triton_combo_kernel import (
     _default_custom_combo_kernel_horizontal_partition,
@@ -581,6 +582,21 @@ class ComboKernelTests(TestCase):
 
         self.assertEqual(out_eager, out_compiled)
         self.assertEqual(torch._inductor.metrics.generated_kernel_count, 1)
+
+    @requires_gpu_and_triton
+    def test_backend_without_foreach_feature(self):
+        def fn(a, b, c):
+            return torch.relu(a), torch.sigmoid(b), torch.tanh(c)
+
+        def features(device):
+            return get_backend_features(device) - OrderedSet([BackendFeature.FOREACH])
+
+        inps = [torch.rand(size, size, device=GPU_TYPE) for size in (10, 20, 10)]
+        patcher = patch("torch._inductor.graph.get_backend_features", features)
+        # the FX graph cache key does not hold the backend's features
+        with fresh_cache(), patcher:
+            self.assertEqual(torch.compile(fn)(*inps), fn(*inps))
+        self.assertEqual(torch._inductor.metrics.generated_kernel_count, 3)
 
     @requires_cuda_and_triton
     @parametrize("bias_kind", ("causal", "alibi"))
@@ -1175,7 +1191,11 @@ class ComboKernelTests(TestCase):
         out_eager = fn(*inps)
         fn_c = torch.compile(fn)
         out_compiled, code = run_and_get_code(fn_c, *inps)
-        self.assertEqual(out_eager, out_compiled)
+        # Each output sums 2048 float32 values, so the tiled (r0_, r1_)
+        # reduction order differs from eager by float32 rounding noise
+        # (~1e-5 absolute, and unbounded relatively where the sum cancels).
+        # Same tolerances as the sibling _per / _red reduction tests above.
+        self.assertEqual(out_eager, out_compiled, atol=1e-4, rtol=1e-4)
         # 2D reduction kernels (r0_, r1_) are separated from combo kernels
         self.assertEqual(torch._inductor.metrics.generated_kernel_count, 2)
 
@@ -1429,7 +1449,7 @@ class ComboKernelTests(TestCase):
     @unittest.skipIf(not kineto_available(), "Kineto is required")
     @skipIfXpu(msg="Profiler JSON traceEvents is not supported on XPU")
     @requires_gpu_and_triton
-    @unittest.skipIf(not SM90OrLater, "Avoid oom on CI")
+    @unittest.skipIf(torch.version.hip is None and not SM90OrLater, "Avoid oom on CI")
     @fresh_cache()
     def test_combo_kernel_yz_overflow(self):
         from torch.profiler import ProfilerActivity
