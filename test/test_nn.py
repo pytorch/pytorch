@@ -9512,6 +9512,19 @@ class TestNNDeviceType(NNTestCase):
         test_unequal_when_beta_is_less_than_one()
         test_unequal_when_beta_is_greater_than_one()
 
+    @dtypes(torch.float16, torch.bfloat16)
+    def test_loss_backward_reduced_precision_mean_norm(self, device, dtype):
+        # The mean's 1/numel (2/numel for mse) rounded to float16 is subnormal above 2^14 elements, and bfloat16 keeps
+        # 8 bits of it, so the norm has to be applied in float
+        x = torch.randn(100_000, dtype=dtype)
+        t = torch.randn(100_000, dtype=dtype)
+        for fn, kwargs in ((F.mse_loss, {}), (F.smooth_l1_loss, {}), (F.huber_loss, {}), (F.huber_loss, {"delta": 0.5})):
+            x_dev = x.detach().to(device).requires_grad_()
+            fn(x_dev, t.to(device), **kwargs).backward()
+            x_ref = x.float().requires_grad_()
+            fn(x_ref, t.float(), **kwargs).backward()
+            self.assertEqual(x_dev.grad, x_ref.grad.to(dtype), atol=0, rtol=0, msg=f"{fn.__name__} {kwargs}")
+
     def test_smooth_l1_loss_bfloat16(self, device):
         def test_dtype(fn, input, target, dtype):
             input = input.detach().clone().to(dtype=dtype).requires_grad_(True)
