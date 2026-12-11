@@ -637,10 +637,10 @@ def pack_uint4(uint8_data) -> torch.Tensor:
 FP4_EBITS, FP4_MBITS = 2, 1
 
 
-def _bfloat16_to_float4_e2m1fn_x2(x):
-    if x.dtype != torch.bfloat16:
-        raise AssertionError(f"Expected x.dtype to be torch.bfloat16, got {x.dtype}")
-    x = _f32_to_floatx_unpacked(x.float(), FP4_EBITS, FP4_MBITS)
+def _float32_to_float4_e2m1fn_x2(x):
+    if x.dtype != torch.float32:
+        raise AssertionError(f"Expected x.dtype to be torch.float32, got {x.dtype}")
+    x = _f32_to_floatx_unpacked(x, FP4_EBITS, FP4_MBITS)
     x = pack_uint4(x)
     x = x.view(torch.float4_e2m1fn_x2)
     return x
@@ -752,7 +752,7 @@ def to_mxfp(
         # need to reshape at the end to help inductor fuse things
         data_lp = data_lp.reshape(orig_shape)
     elif format == "mxfp4":
-        data_lp = _bfloat16_to_float4_e2m1fn_x2(data_lp.to(torch.bfloat16))
+        data_lp = _float32_to_float4_e2m1fn_x2(data_lp)
         final_shape = list(orig_shape)
         final_shape[-1] //= 2
         data_lp = data_lp.reshape(final_shape)
