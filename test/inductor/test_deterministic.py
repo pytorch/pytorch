@@ -2,6 +2,7 @@
 import contextlib
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -13,7 +14,7 @@ import torch._inductor.config as inductor_config
 from torch._dynamo.utils import counters
 from torch._inductor.runtime.triton_heuristics import CachingAutotuner
 from torch._inductor.test_case import run_tests, TestCase
-from torch._inductor.utils import fresh_cache
+from torch._inductor.utils import fresh_cache, run_and_get_code
 from torch.testing._internal.common_utils import (
     DeterministicGuard,
     instantiate_parametrized_tests,
@@ -241,6 +242,76 @@ class DeterministicTest(TestCase):
                 lambda msg: f"{msg}\npersistent reduction diverged at size={size} (FULL={FULL})",
             )
             size //= 2
+
+    @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
+    @inductor_config.patch(batch_invariant=True, fx_graph_cache=False)
+    def test_batch_invariant_saved_tensors_keep_reduction_config(self):
+        """Saved backward tensors must not change a reduction's hint or config."""
+
+        def router(x, idx):
+            picked = torch.softmax(x, dim=-1).gather(-1, idx)
+            return picked / picked.sum(dim=-1, keepdim=True)
+
+        def sigmoid_of_slice(x):
+            # The grad graph saves sigmoid(x[:, :8]) in a contiguous buffer.
+            picked = torch.sigmoid(x[:, :8])
+            return picked / (picked.sum(dim=-1, keepdim=True) + 1.0)
+
+        torch.manual_seed(0)
+        x = torch.randn(16384, 128, device=GPU_TYPE)
+        idx = torch.rand(16384, 128, device=GPU_TYPE).argsort(dim=-1)[:, :8]
+
+        for fn, args in ((router, (x, idx)), (sigmoid_of_slice, (x,))):
+            torch._dynamo.reset()
+            compiled = torch.compile(fn)
+            with torch.no_grad():
+                no_grad_out, no_grad_code = run_and_get_code(compiled, *args)
+
+            torch._dynamo.reset()
+            grad_out, grad_code = run_and_get_code(
+                compiled, args[0].clone().requires_grad_(), *args[1:]
+            )
+
+            self.assertEqual(
+                grad_out.detach().view(torch.int32),
+                no_grad_out.view(torch.int32),
+                msg=fn.__name__,
+            )
+
+            grad_hints = re.findall(
+                r"reduction_hint=ReductionHint\.\w+", " ".join(grad_code)
+            )
+            no_grad_hints = re.findall(
+                r"reduction_hint=ReductionHint\.\w+", " ".join(no_grad_code)
+            )
+            self.assertTrue(grad_hints)
+            self.assertEqual(grad_hints, no_grad_hints, msg=fn.__name__)
+
+    @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
+    @inductor_config.patch(batch_invariant=True, fx_graph_cache=False)
+    def test_batch_invariant_small_reduction_hint_one_row(self):
+        """B=1 keeps the B>1 reduction hint and bits on a <=32-element slice sum."""
+
+        def sum_r32(x):
+            return x[:, :32].sum(dim=-1)
+
+        torch.manual_seed(0)
+        x = torch.randn(512, 128, device=GPU_TYPE, dtype=torch.float32)
+
+        torch._dynamo.reset()
+        ref_full, full_code = run_and_get_code(torch.compile(sum_r32), x)
+
+        torch._dynamo.reset()
+        out_one, one_code = run_and_get_code(torch.compile(sum_r32), x[:1].contiguous())
+
+        self.assertEqual(ref_full[:1].view(torch.int32), out_one.view(torch.int32))
+
+        full_hints = re.findall(
+            r"reduction_hint=ReductionHint\.\w+", " ".join(full_code)
+        )
+        one_hints = re.findall(r"reduction_hint=ReductionHint\.\w+", " ".join(one_code))
+        self.assertTrue(full_hints)
+        self.assertEqual(full_hints, one_hints)
 
     @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
     @inductor_config.patch(batch_invariant=True, fx_graph_cache=False)

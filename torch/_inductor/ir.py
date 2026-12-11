@@ -1867,6 +1867,10 @@ class Reduction(Loops):
                             changed = True
             return indices or broadcasted_reduction_indices, changed
 
+        # TODO: under batch_invariant, a 1-row graph drops its size-1 output var, so a
+        # [B, R] view of an [R, B] buffer (or a 1-D [R] read broadcast across B) can
+        # vote INNER at B=1 and OUTER at B>1. Fix: vote as if size-1 output dims were
+        # > 1. Left separate so default-mode reduction hints stay unchanged.
         indices, changed = get_read_indices(r)
         if changed:
             indices, _ = get_read_indices(r)
