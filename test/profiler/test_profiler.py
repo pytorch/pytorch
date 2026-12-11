@@ -2397,7 +2397,7 @@ torch.ones(10) * 2
             "3",
         )
 
-    def _profile_with_metrics(self, activity):
+    def _profile_with_metrics(self, activity, *other_activities):
         return profile(
             activities=[
                 {
@@ -2406,9 +2406,26 @@ torch.ones(10) * 2
                             PerformanceMetricsConfig(metric_names=["metric_a"])
                         ]
                     )
-                }
+                },
+                *other_activities,
             ]
         )
+
+    def _prepare_with_metrics(self, p, device_module):
+        """Prepare ``p`` with Kineto and the device modules mocked; return the
+        get_device_module mock, the profiler extensions and the warnings."""
+        with (
+            patch(
+                "torch.get_device_module", return_value=device_module
+            ) as get_device_module,
+            patch("torch.profiler.profiler._WARNINGS_SHOWN", set()),
+            patch("torch.profiler.profiler.prof.profile") as kineto_profile,
+            warnings.catch_warnings(record=True) as caught,
+        ):
+            warnings.simplefilter("always")
+            p.prepare_trace()
+        extensions = kineto_profile.call_args.kwargs["_profiler_extensions"]
+        return get_device_module, extensions, [str(w.message) for w in caught]
 
     @parametrize(
         "activity,device_type",
@@ -2416,63 +2433,163 @@ torch.ones(10) * 2
             (ProfilerActivity.CUDA, "cuda"),
             (ProfilerActivity.XPU, "xpu"),
             (ProfilerActivity.MTIA, "mtia"),
+            (ProfilerActivity.HPU, "hpu"),
+            # PrivateUse1's name is read when the test runs.
+            (ProfilerActivity.PrivateUse1, None),
         ],
-        name_fn=lambda activity, device_type: device_type,
+        name_fn=lambda activity, device_type: device_type or "privateuse1",
     )
     def test_performance_metrics_device_from_group(self, activity, device_type):
-        """The metrics device is the current device of the group's backend,
-        whatever accelerator torch.accelerator reports."""
+        """The metrics device is the current device of the group's backend; a
+        backend without an in-tree sampler gets the config, and a warning."""
+        device_type = device_type or torch._C._get_privateuse1_backend_name()
         p = self._profile_with_metrics(activity)
         device_module = MagicMock()
         device_module.current_device.return_value = 2
-        with (
-            patch(
-                "torch.get_device_module", return_value=device_module
-            ) as get_device_module,
-            patch(
-                "torch.accelerator.current_device_index",
-                side_effect=AssertionError("not the group's device"),
-            ),
-            patch("torch.profiler.profiler.prof.profile") as kineto_profile,
-        ):
-            p.prepare_trace()
+        get_device_module, extensions, caught = self._prepare_with_metrics(
+            p, device_module
+        )
         get_device_module.assert_called_once_with(device_type)
         self.assertEqual(
-            kineto_profile.call_args.kwargs["_profiler_extensions"],
+            extensions,
             {"PERFORMANCE_METRICS": "metric_a", "PERFORMANCE_METRICS_DEVICE_ID": "2"},
         )
+        unsampled = [m for m in caught if "no in-tree profiler samples" in m]
+        self.assertEqual(len(unsampled), 0 if device_type == "cuda" else 1)
 
     @parametrize(
-        "has_accelerator,expected",
-        [(True, {"PERFORMANCE_METRICS_DEVICE_ID": "3"}), (False, {})],
-        name_fn=lambda has_accelerator, expected: (
-            "accelerator" if has_accelerator else "no_accelerator"
-        ),
+        "unavailable",
+        ["no_device", "no_module"],
+        name_fn=lambda unavailable: unavailable,
     )
-    def test_performance_metrics_device_for_cpu_group(self, has_accelerator, expected):
-        """A CPU group takes the available accelerator's device; without one no
-        device id is passed, so nothing is sampled, and a warning says so."""
-        p = self._profile_with_metrics(ProfilerActivity.CPU)
+    def test_performance_metrics_device_unavailable(self, unavailable):
+        """A backend without a usable device samples nothing, and a warning
+        says so instead of profiling failing."""
+        p = self._profile_with_metrics(ProfilerActivity.CUDA)
+        device_module = MagicMock()
+        device_module.is_available.return_value = False
         with (
             patch(
-                "torch.accelerator.current_accelerator",
-                return_value=torch.device("xpu") if has_accelerator else None,
-            ) as current_accelerator,
-            patch("torch.accelerator.current_device_index", return_value=3),
+                "torch.get_device_module",
+                return_value=device_module,
+                side_effect=None if unavailable == "no_device" else RuntimeError,
+            ),
+            patch("torch.profiler.profiler._WARNINGS_SHOWN", set()),
             patch("torch.profiler.profiler.prof.profile") as kineto_profile,
             warnings.catch_warnings(record=True) as caught,
         ):
             warnings.simplefilter("always")
             p.prepare_trace()
-        ignored = [
-            w for w in caught if "PerformanceMetricsConfig is ignored" in str(w.message)
-        ]
-        self.assertEqual(len(ignored), 0 if has_accelerator else 1)
-        # A build with an accelerator but no device of it counts as none.
-        current_accelerator.assert_called_once_with(check_available=True)
         self.assertEqual(
             kineto_profile.call_args.kwargs["_profiler_extensions"],
-            {"PERFORMANCE_METRICS": "metric_a", **expected},
+            {"PERFORMANCE_METRICS": "metric_a"},
+        )
+        device_module.current_device.assert_not_called()
+        self.assertTrue(any("cuda is not available" in str(w.message) for w in caught))
+
+    def test_performance_metrics_device_module_without_is_available(self):
+        """An out-of-tree device module need not have is_available."""
+        p = self._profile_with_metrics(ProfilerActivity.PrivateUse1)
+        device_module = MagicMock(spec=["current_device"])
+        device_module.current_device.return_value = 1
+        _, extensions, _ = self._prepare_with_metrics(p, device_module)
+        self.assertEqual(extensions["PERFORMANCE_METRICS_DEVICE_ID"], "1")
+
+    @parametrize(
+        "metrics_activity,other_activities",
+        [
+            (ProfilerActivity.XPU, (ProfilerActivity.CUDA,)),
+            (ProfilerActivity.CPU, (ProfilerActivity.XPU, ProfilerActivity.CUDA)),
+        ],
+        name_fn=lambda metrics_activity, other_activities: (
+            "device_group" if metrics_activity != ProfilerActivity.CPU else "cpu_group"
+        ),
+    )
+    def test_performance_metrics_need_one_device_backend(
+        self, metrics_activity, other_activities
+    ):
+        """Every backend's sampler reads the same device index, so a config in a
+        trace of two device backends would be read for the wrong device."""
+        with self.assertRaisesRegex(ValueError, "one device backend"):
+            self._profile_with_metrics(metrics_activity, *other_activities)
+
+    @parametrize(
+        "other_activities,expected",
+        [
+            ((ProfilerActivity.CUDA,), {"PERFORMANCE_METRICS_DEVICE_ID": "3"}),
+            ((), {}),
+        ],
+        name_fn=lambda other_activities, expected: (
+            "with_device" if other_activities else "cpu_only"
+        ),
+    )
+    def test_performance_metrics_device_for_cpu_group(self, other_activities, expected):
+        """A CPU group takes the device activity profiled next to it; with none,
+        nothing is sampled and a warning says so."""
+        p = self._profile_with_metrics(ProfilerActivity.CPU, *other_activities)
+        device_module = MagicMock()
+        device_module.current_device.return_value = 3
+        get_device_module, extensions, caught = self._prepare_with_metrics(
+            p, device_module
+        )
+        self.assertEqual(extensions, {"PERFORMANCE_METRICS": "metric_a", **expected})
+        cpu_only = [m for m in caught if "only CPU activity is profiled" in m]
+        if other_activities:
+            get_device_module.assert_called_once_with("cuda")
+            self.assertEqual(cpu_only, [])
+        else:
+            get_device_module.assert_not_called()
+            self.assertEqual(len(cpu_only), 1)
+
+    def test_performance_metrics_config_in_one_group_only(self):
+        """Metrics are sampled on one device, so two groups cannot both carry a
+        config."""
+        config = ProfilerActivityConfig(
+            profiler_configs=[PerformanceMetricsConfig(metric_names=["metric_a"])]
+        )
+        with self.assertRaisesRegex(ValueError, "more than one activity"):
+            profile(
+                activities=[
+                    {ProfilerActivity.CUDA: config, ProfilerActivity.XPU: config}
+                ]
+            )
+
+    def test_cuspy_reads_performance_metrics_from_cuda_group_only(self):
+        """Cuspy does not pass the config to Kineto, so it may sit in a trace of
+        several device backends, but only the CUDA group's config is read."""
+        p = profile(
+            activities=[
+                {
+                    ProfilerActivity.CPU: ProfilerActivityConfig(
+                        profiler_configs=[
+                            PerformanceMetricsConfig(metric_names=["metric_a"])
+                        ]
+                    )
+                },
+                {
+                    ProfilerActivity.CUDA: ProfilerActivityConfig(
+                        profiler_configs=[CuspyConfig()]
+                    )
+                },
+                ProfilerActivity.XPU,
+            ]
+        )
+        observer_module = types.ModuleType("torch.profiler._cuspy.observers.profiler")
+        observer_module.ProfilerObserver = MagicMock(return_value=object())
+        with (
+            patch("torch.profiler.profiler.prof.profile"),
+            patch.dict(
+                sys.modules,
+                {"torch.profiler._cuspy.observers.profiler": observer_module},
+            ),
+            patch("torch.profiler.profiler.prof._set_active_cuspy_profiler_observer"),
+            patch("torch.profiler.profiler._WARNINGS_SHOWN", set()),
+            warnings.catch_warnings(record=True) as caught,
+        ):
+            warnings.simplefilter("always")
+            p.prepare_trace()
+        self.assertTrue(
+            any("only from the CUDA activity group" in str(w.message) for w in caught)
         )
 
     def test_cuspy_config_routes_performance_metrics(self):
