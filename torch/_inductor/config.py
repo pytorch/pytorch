@@ -1326,6 +1326,13 @@ cat_fuse_computed_input_copies = False
 # replace small reductions with pointwise, disable with `= 1`
 unroll_reductions_threshold = 8
 
+# Also unroll outer reductions of up to this many elements on GPU Triton when the
+# read data is strided or gathered along the reduced dims, e.g. [T, K, D].sum(1) or
+# rows[idx].sum(1). See `Reduction._should_unroll_strided_reduction` for the layout
+# and direct-read byte limits. 0 disables; unroll_reductions_threshold = 1 disables
+# all. Off under batch_invariant.
+unroll_outer_reductions_max_numel = 32
+
 # Add extra comments to output code (causes compile cache misses)
 comment_origin = False
 
