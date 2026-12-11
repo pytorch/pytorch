@@ -1027,6 +1027,31 @@ class TestFlexDecoding(InductorTestCase):
         self.assertEqual(torch.compile(f)(x, k, v), f(x, k, v))
 
     @supported_platform
+    @skip_on_cpu
+    @common_utils.parametrize("head_dims", test_Hq_Hkv)
+    @with_tf32_off
+    def test_query_slice_storage_offset(self, device, head_dims):
+        # https://github.com/pytorch/pytorch/issues/209126
+        # Slicing the query inside the compiled graph gives it a nonzero
+        # storage offset, which the decoding lowering must preserve when
+        # it builds the GQA view of the query.
+        Hq, Hkv = head_dims
+        Q_S, KV_S, D = 32, 64, 16
+        q_all = torch.randn(2, Hq, 64, D, device=device)
+        k = torch.randn(2, Hkv, KV_S, D, device=device)
+        v = torch.randn(2, Hkv, KV_S, D, device=device)
+
+        def f(q_all, k, v):
+            return flex_attention(
+                q_all[:, :, -Q_S:], k, v, enable_gqa=Hq != Hkv
+            )
+
+        self.assertEqual(
+            torch.compile(f, fullgraph=True)(q_all, k, v),
+            f(q_all, k, v),
+        )
+
+    @supported_platform
     @parametrize_device_dtype("dtypes_fast")
     @common_utils.parametrize("head_dims", test_Hq_Hkv)
     @common_utils.parametrize("batch_dims", test_Bq_Bkv)
