@@ -747,10 +747,9 @@ def to_nvfp4(
           and ``(*batch, 1, 1)`` supplies one per matrix plane.
           The scale is typically derived from ``amax(abs(plane)) / (448 * 6)``,
           which can yield zero, a positive value, positive infinity, or NaN.
-          A zero scale assumes finite data and quantizes it to zero block scales
-          and signed-zero FP4 values, including when scale computation underflows
-          for a nonzero plane. Negative scales and zero scales paired with NaN or
-          infinite data are outside the reference's supported domain.
+          A zero outer scale on an all-zero plane gives zero block scales and
+          signed-zero FP4 values. Results are unspecified for negative scales
+          and for a zero scale on a nonzero plane.
         swizzle_type (SwizzleType, optional): ``NO_SWIZZLE`` for compact scales,
           or ``SWIZZLE_32_4_4`` for a 2D input. Default: ``NO_SWIZZLE``.
 
@@ -783,10 +782,8 @@ def to_nvfp4(
     if broadcast_shape != scale_shape:
         raise ValueError(f"NVFP4 precalculated_scale must broadcast to {scale_shape}")
     blocks = data_hp.float().reshape(*shape[:-1], shape[-1] // 16, 16)
-    reciprocal_outer = torch.where(
-        precalculated_scale == 0,
-        torch.zeros_like(precalculated_scale),
-        precalculated_scale.reciprocal().clamp(max=torch.finfo(torch.float32).max),
+    reciprocal_outer = precalculated_scale.abs().reciprocal().clamp(
+        max=torch.finfo(torch.float32).max
     )
     scales = (
         ((blocks.abs().amax(-1) / 6) * reciprocal_outer)
@@ -796,7 +793,6 @@ def to_nvfp4(
     reciprocal = (reciprocal_outer / scales.float()).clamp(
         max=torch.finfo(torch.float32).max
     )
-    reciprocal = torch.where(precalculated_scale == 0, 0.0, reciprocal)
     values = blocks * reciprocal.unsqueeze(-1)
     qdata = _float32_to_float4_e2m1fn_x2(values.reshape(shape))
     if swizzle_type == SwizzleType.SWIZZLE_32_4_4:
