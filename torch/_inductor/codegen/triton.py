@@ -410,6 +410,13 @@ def _reduction_start_offset() -> sympy.Expr:
     return sympy.Integer(0)
 
 
+# Row-group kernels load row-invariant values before the row loop only if the
+# hoisted tile, XBLOCK * R0_BLOCK, has at most this many elements. The tile stays
+# in registers through the loop, and larger tiles added spills to some kernels on
+# B200 and GB200.
+_ROW_GROUP_HOIST_MAX_TILE = 8192
+
+
 # Note [Reduction run loads]
 # In a persistent mix-order kernel, a load like scale[x, r0 // 128] has the same
 # address for each run of 128 reduction elements. Instead of the full-width load
@@ -5159,6 +5166,73 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         buffer = self.get_load_buffer(indexing)
         self.cse.generate(buffer, line, assignment=False, dtype=torch.int32)
 
+    def _mix_order_hoists_loads(self) -> bool:
+        """Return whether this kernel loads row-invariant values once before its row
+        loop. Only row-group kernels do, so mix-order kernels without row groups,
+        which are on by default, are unchanged."""
+        if self.mix_order_row_groups == 1:
+            return False
+        # Unless fixed, XBLOCK is min(RSPLIT_SIZE // 32, TRITON_MAX_MIX_ORDER_XBLOCK)
+        # for rows wide enough to reach the bound, as in
+        # ReductionHeuristic.apply_rsplit_size.
+        xblock = (
+            self.fixed_config["XBLOCK"]
+            if self.fixed_config
+            else min(max(self.rsplit_size // 32, 1), TRITON_MAX_MIX_ORDER_XBLOCK)
+        )
+        rblock = self._get_persistent_reduction_block(self.numels["r0_"])
+        return xblock * rblock <= _ROW_GROUP_HOIST_MAX_TILE
+
+    def _is_mix_order_row_invariant(self, entry: IterationRangesEntry) -> bool:
+        """Return whether x variable ``entry`` is the same on all rows of a program.
+
+        A row-group program's lanes are G rows apart, and each row-loop step advances
+        ``xindex`` by a multiple of G. So ``ModularIndexing(xindex, d, l)`` with
+        ``d * l`` dividing G has the same value on every lane and step, including
+        lanes past the last row.
+        """
+        expr = entry.expr
+        return (
+            entry.prefix == "x"
+            and isinstance(expr, ModularIndexing)
+            and expr.args[0] == entry.root.index_sym()
+            and V.graph.sizevars.statically_known_multiple_of(
+                self.mix_order_row_groups, expr.args[1] * expr.args[2]
+            )
+        )
+
+    def _mix_order_hoisted_indexing(
+        self, indexing: IndexingOptions
+    ) -> IndexingOptions | None:
+        """Return the indexing to load once before the row loop, or None.
+
+        A direct load whose x variables are all row-invariant, such as a group's
+        weight row, a shared vector or a scalar, reads the same values in every
+        row-loop step, and Triton does not move loads out of a loop that stores.
+        Every lane reads a valid row's address, so the load needs no x mask. Stores
+        and partial sums still apply it.
+        """
+        if (
+            not self._mix_order_hoists_loads()
+            or indexing.has_indirect()
+            or indexing.has_tmpmask()
+        ):
+            return None
+        x_vars = [
+            entry
+            for sym in indexing.index.free_symbols
+            if (entry := self.range_tree_nodes.get(sym)) is not None
+            and not entry.root.is_reduction
+        ]
+        if not all(map(self._is_mix_order_row_invariant, x_vars)):
+            return None
+        if not x_vars and indexing.has_rindex():
+            # A [1, R0_BLOCK] load gets its own layout, and converting it to the
+            # tiles' layout in the loop was slower than loading a full tile.
+            indexing = self.indexing(indexing.index, dense_indexing=True)
+        xmask = OrderedSet([self.range_trees[0].mask_name()])
+        return dataclasses.replace(indexing, mask_vars=indexing.mask_vars - xmask)
+
     def get_load_buffer(self, indexing):
         if indexing.has_indirect() or indexing.has_tmpmask():
             # Masked loads must come after the mask is computed
@@ -5744,12 +5818,16 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         )
 
         run_load = None
+        hoisted = None
         if isinstance(indexing, IndexingOptions):
             # See Note [Reduction run loads]
             run_load = self._reduction_run_load(indexing, dtype=dtype)
             self._record_negative_offset(name, indexing.index)
             if self._has_stride1_on_rdim(indexing.index):
                 self.has_load_with_contiguous_rdim = True
+            hoisted = self._mix_order_hoisted_indexing(indexing)
+            if hoisted is not None:
+                indexing = hoisted
 
         has_rindex = indexing.has_rindex()
         has_tmpmask = indexing.has_tmpmask()
@@ -5884,7 +5962,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 line += ".to(tl.int1)"
                 dtype = torch.bool
 
-        load_buffer = self.get_load_buffer(indexing)
+        load_buffer = (
+            self.body if hoisted is not None else self.get_load_buffer(indexing)
+        )
         # Read-after-write companion to the #1615 guard in store(). If we read
         # back a buffer we stored in a reduction loop, coalescing can put the
         # store and load on different warps, so a warp may read before another
@@ -9073,6 +9153,20 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         return TritonCSEVariable(*args, **kwargs)
 
     def codegen_iteration_ranges_entry(self, entry: IterationRangesEntry):
+        if self._mix_order_hoists_loads() and self._is_mix_order_row_invariant(entry):
+            # Compute it once before the row loop from xoffset, so Triton knows that
+            # all lanes share it.
+            root = entry.root
+            expr = sympy_subs(
+                entry.expr, {root.index_sym(): TritonSymbols.get_block_offset(root)}
+            )
+            shape = TritonSymbols.get_block_shape(entry.symbol())
+            self.body.writeline(
+                f"{entry.name} = tl.broadcast_to("
+                f"{self.kexpr(self.rename_indexing(expr))}, "
+                f"[{', '.join(map(str, shape))}])"
+            )
+            return
         line = f"{entry.name} = {self.kexpr(self.rename_indexing(entry.expr))}"
 
         # mix order reduction introduces an extra loop across the x

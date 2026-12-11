@@ -2134,6 +2134,8 @@ class MixOrderReductionRowGroupsTest(TestBase):
         B, G, _ = shape
         if G == 1:
             self.assertNotIn("mix_order_row_groups", kernel)
+            # Only row-group kernels hoist loads.
+            self.assertNotIn("tl.load(", kernel.split("for _ in tl.range(")[0])
         else:
             self.assertIn(f"'mix_order_row_groups': {G}", kernel)
             # Without a fixed XBLOCK, the x mask is dropped only if the
@@ -2146,6 +2148,66 @@ class MixOrderReductionRowGroupsTest(TestBase):
         loads = re.findall(r"tl\.load\((in_ptr\d+)", kernel)
         self.assertEqual(sorted(loads), ["in_ptr0", "in_ptr1", "in_ptr2"])
         self.assertEqual(kernel.count("tl.store(ws_ptr"), 1 + bias)
+
+    @parametrize(
+        "case, hoisted",
+        (
+            ("cat", 0),  # ops.masked loads stay in the row loop.
+            # Indirect loads stay too. A shared index moves as a full tile.
+            ("gather", 1),
+            ("group_gather", 1),
+            # A program's rows are G = 18 apart. A scale indexed by row % k moves
+            # only if k divides G.
+            ("rows_mod_6", 2),
+            ("rows_mod_4", 1),
+        ),
+    )
+    def test_row_groups_hoisted_loads(self, case, hoisted):
+        # The group index and loads that are the same on every row, like the weight
+        # row, move before the row loop. They need no x mask, though B is not a
+        # multiple of any XBLOCK.
+        B, G, F = 8190, 18, 128
+        x, w, dy = self.norm_inputs(B, G, F)
+        perm, group_perm = (torch.randperm(n, device=GPU_TYPE) for n in (F, G))
+        rows = {"cat": G, "rows_mod_6": 6, "rows_mod_4": 4}
+        s = torch.randn(rows.get(case, 1), F, device=GPU_TYPE)
+
+        def f(x, w, s, dy):
+            if case == "cat":
+                w = torch.cat([w[:, : F // 2], s[:, F // 2 :]], 1)
+            elif case == "gather":
+                w = w[:, perm]
+            elif case == "group_gather":
+                w = w[group_perm]
+            elif case == "rows_mod_6":
+                # Split the groups 3 x 6 so that row % 6 gets its own index variable.
+                x, w, dy = (a.unflatten(-2, (3, 6)) for a in (x, w, dy))
+                w = w * s
+            elif case == "rows_mod_4":
+                x = (x.reshape(-1, 4, F) * s).view(x.shape)
+            t = dy * x
+            return dy * w - x * (t * w).sum(-1, keepdim=True), t.sum(0)
+
+        (kernel,) = self.check_row_groups(f, (x, w, s, dy), 1)
+        self.assertIn(f"'mix_order_row_groups': {G}", kernel)
+        before = kernel.split("for _ in tl.range(")[0]
+        self.assertEqual(before.count("tl.load("), hoisted)
+        self.assertEqual("tl.broadcast_to(r0_" in before, case == "gather")
+        # The group index moves in all cases.
+        self.assertIn(f"broadcast_to((xoffset % {G})", before)
+
+    @parametrize(
+        "split, B, F", ((64, 1024, 4096), (128, 1024, 4096), (1024, 4096, 512))
+    )
+    def test_row_groups_load_tile_bound(self, split, B, F):
+        # Loads move only if XBLOCK * R0_BLOCK is at most 8192, where XBLOCK is
+        # min(split // 32, 16).
+        with inductor_config.patch("triton.mix_order_reduction_split_size", split):
+            (kernel,) = self.check_row_groups(
+                _row_groups_norm_bwd, self.norm_inputs(B, 4, F), 1
+            )
+        before = kernel.split("for _ in tl.range(")[0]
+        self.assertEqual(before.count("tl.load("), int(split != 128))
 
     @parametrize(
         "shape, split",
@@ -2779,6 +2841,26 @@ class ReductionRunLoadTest(TestBase):
         torch._dynamo.mark_dynamic(scale, 0)
         code = self.compile(_run_scaled_sums, (x, scale), exact=True)
         self.assert_run_load(code, runs=8, run=128)
+
+    @inductor_config.patch("triton.mix_order_reduction_row_groups", True)
+    def test_row_groups(self):
+        # x is scaled per run of 32 by a per-group scale, which loads and expands
+        # once before the row loop.
+        def f(x, w, dy, scale):
+            B, G, F = x.shape
+            xs = (x.view(B, G, F // 32, 32) * scale[..., None]).view(B, G, F)
+            return _row_groups_norm_bwd(xs, w, dy)
+
+        B, G, F = 8191, 16, 128
+        x, dy = (torch.randn(B, G, F, device=GPU_TYPE) for _ in range(2))
+        w = torch.randn(G, F, device=GPU_TYPE)
+        scale = torch.randn(G, F // 32, device=GPU_TYPE)
+        code = self.compile(f, (x, w, dy, scale))
+        self.assertIn(f"'mix_order_row_groups': {G}", code)
+        self.assert_run_load(code, runs=4, run=32)
+        before = code.split("for _ in tl.range(")[0].split("@triton.jit")[-1]
+        self.assertIn("tl.reshape(tl.broadcast_to(", before)
+        self.assertEqual(before.count("tl.load("), 2)  # w and scale
 
     def test_masked_row_keeps_gather(self):
         # A 768-wide row fills part of a 1024 block, so loads need the reduction mask.
