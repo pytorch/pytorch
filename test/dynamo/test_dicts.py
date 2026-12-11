@@ -199,6 +199,109 @@ class DictTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(tuple(actual), tuple(expected))
         self.assertEqual(tuple(dict.items(actual)), tuple(dict.items(expected)))
 
+    def test_move_to_end_last_flag_with_non_constant_key(self):
+        # move_to_end(key, last) must honor the flag even when the key is not
+        # a python constant; the guard used to check args[0] (the key) while
+        # reading args[1] (the flag)
+        def fn(key):
+            od = OrderedDict([("a", 1), (key, 2), ("z", 3)])
+            od.move_to_end(key, False)
+            return list(od.keys())
+
+        key = torch.tensor(1.0)
+        expected = fn(key)
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(key), expected
+        )
+
+    @parametrize("as_kwarg", [False, True])
+    def test_move_to_end_non_constant_last_flag_graph_breaks(self, as_kwarg):
+        # A non-constant `last` cannot be resolved at trace time; it must
+        # graph break instead of silently defaulting to True.
+        def fn(flag):
+            od = OrderedDict([("a", 1), ("b", 2)])
+            if as_kwarg:
+                od.move_to_end("b", last=flag)
+            else:
+                od.move_to_end("b", flag)
+            return list(od.keys())
+
+        with self.assertRaisesRegex(Unsupported, "non-constant last"):
+            torch.compile(fn, backend="eager", fullgraph=True)(torch.tensor(False))
+
+    def test_move_to_end_non_constant_last_flag_matches_eager(self):
+        # After the graph break, the resume section runs move_to_end eagerly
+        # and must agree with eager execution on the resulting key order.
+        def fn(flag):
+            od = OrderedDict([("a", 1), ("b", 2)])
+            od.move_to_end("b", flag)
+            return list(od.keys())
+
+        flag = torch.tensor(False)
+        self.assertEqual(torch.compile(fn, backend="eager")(flag), fn(flag))
+
+    @parametrize("size", [4, 2])
+    def test_move_to_end_symbool_last_flag_specializes(self, size):
+        # A SymBool `last` is guarded and specialized instead of graph breaking.
+        def fn(x):
+            od = OrderedDict([("a", 1), ("b", 2)])
+            od.move_to_end("b", x.size(0) > 3)
+            return list(od.keys())
+
+        x = torch.ones(size)
+        torch._dynamo.mark_dynamic(x, 0)
+        expected = fn(x)
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x), expected
+        )
+
+    @parametrize("as_kwarg", [False, True])
+    def test_popitem_non_constant_last_flag_graph_breaks(self, as_kwarg):
+        def fn(flag):
+            od = OrderedDict([("a", 1), ("b", 2)])
+            if as_kwarg:
+                return od.popitem(last=flag)
+            return od.popitem(flag)
+
+        with self.assertRaisesRegex(Unsupported, "non-constant last"):
+            torch.compile(fn, backend="eager", fullgraph=True)(torch.tensor(False))
+
+    def test_popitem_non_constant_last_flag_matches_eager(self):
+        def fn(flag):
+            od = OrderedDict([("a", 1), ("b", 2)])
+            return od.popitem(flag)
+
+        flag = torch.tensor(False)
+        self.assertEqual(torch.compile(fn, backend="eager")(flag), fn(flag))
+
+    @parametrize("size", [4, 2])
+    def test_popitem_symbool_last_flag_specializes(self, size):
+        # A SymBool `last` is guarded and specialized instead of graph breaking.
+        def fn(x):
+            od = OrderedDict([("a", 1), ("b", 2)])
+            od.popitem(x.size(0) > 3)
+            return list(od.keys())
+
+        x = torch.ones(size)
+        torch._dynamo.mark_dynamic(x, 0)
+        expected = fn(x)
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x), expected
+        )
+
+    @parametrize("flag", [0, 1, "", "x", None, ()])
+    def test_move_to_end_non_bool_constant_last_matches_eager(self, flag):
+        # CPython resolves `last` with PyObject_IsTrue, so non-bool constants
+        # must follow their truthiness, not the raw value.
+        def fn(flag):
+            od = OrderedDict([("a", 1), ("b", 2)])
+            od.move_to_end("b", flag)
+            return list(od.keys())
+
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(flag), fn(flag)
+        )
+
     def test_dict_repr_custom_new_input(self):
         class Mapping(dict):
             def __new__(cls, *args, **kwargs):
