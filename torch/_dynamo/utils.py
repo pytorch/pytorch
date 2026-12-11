@@ -1453,7 +1453,11 @@ def lazily_unpack(
     with_length_hint: bool = False,
 ):
     from .exc import handle_observed_exception, ObservedUserStopIteration
-    from .variables.object_protocol import generic_getiter, pyiter_next
+    from .variables.object_protocol import (
+        generic_getiter,
+        pyiter_next,
+        pyobject_length_hint,
+    )
 
     iterable = iterable.realize()
     # Interleaved callbacks may require observing the live iterator state.
@@ -1463,11 +1467,8 @@ def lazily_unpack(
 
     iterator = generic_getiter(tx, iterable)  # type: ignore[bad-argument-type]
     if with_length_hint:
-        from .variables.builder import SourcelessBuilder
-
         # list_extend asks the iterable for its hint after obtaining its iterator.
-        hint = SourcelessBuilder.create_internal_builtin(operator.length_hint)
-        hint.call_function(tx, [iterable], {})
+        pyobject_length_hint(tx, iterable, 0)
     disable_ngb = config.patch(nested_graph_breaks=False)
     while True:
         try:
