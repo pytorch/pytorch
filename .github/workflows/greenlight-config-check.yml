@@ -60,6 +60,12 @@ jobs:
       # GreenLight's tests read the review policy from this path in test-infra.
       - name: Check SKILL.md against GreenLight's verdict contract
         run: |
+          set -euo pipefail
+          src=.github/greenlight/SKILL.md
+          if [[ -L "$src" || ! -f "$src" || ! -s "$src" || "$(realpath "$src")" != "$(realpath .)/.github/greenlight/SKILL.md" ]]; then
+            echo "::error file=$src::$src must be a regular, non-empty file at that path, not a symlink"
+            exit 1
+          fi
           mkdir -p _test-infra/.claude/skills/greenlight-review
           cp .github/greenlight/SKILL.md _test-infra/.claude/skills/greenlight-review/SKILL.md
           cd _test-infra/greenlight
