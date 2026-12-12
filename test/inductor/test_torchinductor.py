@@ -4197,6 +4197,19 @@ class CommonTemplate:
         # with *100 we are always getting a number exactly at .5 which we don't do right in half
         self.common(fn, (torch.randn(8, 8) * 100, torch.randn(8, 8) * 10))
 
+    def test_round_extreme_decimals(self):
+        # 10.0**decimals overflows, or underflows to 0, in Python floats;
+        # eager saturates and returns nan.
+        def fn(a):
+            return (
+                torch.round(a, decimals=400),
+                torch.round(a, decimals=309),
+                torch.round(a, decimals=-324),
+                torch.round(a, decimals=-400),
+            )
+
+        self.common(fn, (torch.randn(8, 8),))
+
     @skip_if_device(
         lambda device: device == "cuda", "need to debug tl.libdevice on A100/V100"
     )
