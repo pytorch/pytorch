@@ -430,9 +430,8 @@ class TestFSDPMixedPrecision(_FSDPAcceleratorTest, FSDPTestContinuous):
         elif self._supports_bf16(device):
             buffer_dtype = torch.bfloat16
         else:
-            self.skipTest(
-                "Requires a buffer dtype distinct from the parameter and cast dtypes"
-            )
+            # With only FP16 and FP32, still test the buffer cast and restoration.
+            buffer_dtype = torch.float32
         fsdp_models = [
             self._get_simple_model(
                 device,
