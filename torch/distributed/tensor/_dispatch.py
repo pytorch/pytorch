@@ -1,5 +1,6 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates
 import contextlib
+import copy
 import logging
 import warnings
 from collections.abc import Sequence
@@ -39,7 +40,7 @@ from torch.distributed.tensor._utils import (
 )
 from torch.distributed.tensor.placement_types import Partial, Placement, Replicate
 from torch.utils._debug_mode import get_active_debug_mode
-from torch.utils._python_dispatch import return_and_correct_aliasing
+from torch.utils._python_dispatch import get_alias_info, return_and_correct_aliasing
 
 
 try:
@@ -231,6 +232,16 @@ class OpDispatcher:
             aten.log_normal_.default,
             aten.multinomial.default,
         }
+        # A custom op handler returns NotImplemented to have DTensor dispatch its op
+        # as if it had no handler (dispatchDTensorOp in python_variable.cpp checks
+        # for it); the op is not passed on to the call's other tensor subclasses.
+        # Code that wraps a handler must pass NotImplemented through. Handlers run
+        # before any sharding propagation, including register_sharding rules and
+        # context parallel's strategy overrides. A declining handler must not mutate
+        # args or kwargs: the C++ path computes the sharding cache key and the local
+        # results from its saved IValue stack, but runs Python sharding propagation
+        # on args/kwargs, so the two would disagree. A handler that re-dispatches its
+        # op must decline the nested call.
         self._custom_op_handlers = {
             aten.is_same_size.default: is_same_size_handler,
             aten.is_pinned.default: is_pinned_handler,
@@ -359,19 +370,7 @@ class OpDispatcher:
         local_results = None
         if participating:
             # computation that happens in the current rank of the mesh, normal case
-            if output_sharding.needs_redistribute:
-                # If sharding propagation decision needs redistribute, perform redistribute
-                # on args first, which could potentially modify args (i.e. allgather certain arg)
-                if output_sharding.redistribute_schema is None:
-                    raise AssertionError
-                with _ignore_fresh_unbacked_symbols_for_dtensor_tracing(
-                    output_sharding.output_spec
-                ):
-                    self.redistribute_local_args(
-                        op_info,
-                        output_sharding.redistribute_schema,
-                        output_sharding.use_val_from_redistribute_schema,
-                    )
+            self.redistribute_local_args_if_needed(op_info, output_sharding)
 
             local_tensor_args = (
                 pytree.tree_unflatten(
@@ -585,15 +584,15 @@ class OpDispatcher:
                 if not isinstance(args[0], dtensor.DTensor):
                     raise AssertionError
 
-                # Fast path: placements unchanged (common case: add_, mul_, etc.)
+                # In-place views can change metadata without changing placements.
                 if args[0]._spec.placements == output_spec.placements:
-                    return args[0]
+                    if not get_alias_info(op_call).is_inplace_view_op:
+                        return args[0]
+                    # Preserve shard order without mutating a cached spec.
+                    tensor_meta = output_spec.tensor_meta
+                    output_spec = copy.copy(args[0]._spec)
+                    output_spec.tensor_meta = tensor_meta
 
-                # Placement reindexed (e.g. squeeze_ removing a non-sharded
-                # dim: Shard(1) → Shard(0)). No redistribution — the local
-                # tensor data is unchanged, only dim indices shift.
-                # strict_view=True in sharding prop prevents the illegal
-                # case (squeezing a sharded dim) from reaching here.
                 args[0]._spec = output_spec
                 return return_and_correct_aliasing(op_call, args, kwargs, args[0])
             else:
@@ -625,6 +624,28 @@ class OpDispatcher:
                 return return_and_correct_aliasing(op_call, args, kwargs, ret)
             else:
                 return ret
+
+    def redistribute_local_args_if_needed(
+        self,
+        op_info: OpInfo,
+        output_sharding: OutputSharding,
+        *,
+        input_schema: OpSchema | None = None,
+    ) -> None:
+        # output_spec is only valid for inputs placed as in redistribute_schema
+        if not output_sharding.needs_redistribute:
+            return
+        # If sharding propagation decision needs redistribute, perform redistribute
+        # on args first, which could potentially modify args (i.e. allgather certain arg)
+        schema = input_schema or output_sharding.redistribute_schema
+        if schema is None:
+            raise AssertionError("redistribute schema should not be None")
+        with _ignore_fresh_unbacked_symbols_for_dtensor_tracing(
+            output_sharding.output_spec
+        ):
+            self.redistribute_local_args(
+                op_info, schema, output_sharding.use_val_from_redistribute_schema
+            )
 
     @staticmethod
     def redistribute_local_args(
