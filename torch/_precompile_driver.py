@@ -1015,6 +1015,10 @@ def _build_installed_forward():
         backend: object = BACKEND
         if _ALLOW_SERVE_TIME_COMPILES and INDUCTOR_OPTIONS:
             backend = torch._TorchCompileInductorWrapper(None, INDUCTOR_OPTIONS, None)
+        elif BACKEND not in torch._dynamo.list_backends(exclude_tags=None):
+            # A custom backend that is not registered here. load() refuses to
+            # compile at serve time with it, so nothing calls the stand-in.
+            backend = "eager"
         with torch._dynamo.config.patch(caching_precompile=False):
             context = torch._dynamo.optimize(
                 backend, package=None if _ALLOW_SERVE_TIME_COMPILES else package

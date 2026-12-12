@@ -810,7 +810,7 @@ class _DynamoCapture(Capture[_P, _R]):
                 self._session.snapshot_artifact, **self._gates
             )
             blob = torch.load(io.BytesIO(cache), weights_only=True)
-            if blob["backend"] != "eager" and blob["artifact"] is None:
+            if blob["backend"] == "inductor" and blob["artifact"] is None:
                 raise RuntimeError(
                     "precompile.capture requires the cache artifact of a compiled "
                     "capture, and this capture saved none"
@@ -1942,10 +1942,15 @@ def _parse_artifact_metadata(python_code: str) -> dict[str, object]:
     # Artifacts predating the installed serving mode carry no SERVING_MODE, and
     # they were all standalone.
     found.setdefault("SERVING_MODE", "standalone")
-    if found["BACKEND"] not in ("inductor", "eager"):
+    # Only a DynamoTracer capture takes a custom backend.
+    if tracer != "dynamo" and found["BACKEND"] not in ("inductor", "eager"):
         raise PrecompileError(
             f"python_code names an unknown backend {found['BACKEND']!r}; a "
-            "torch.compiler.precompile artifact is 'inductor' or 'eager'."
+            "torch.compiler.precompile make_fx artifact is 'inductor' or 'eager'."
+        )
+    if not isinstance(found["BACKEND"], str):
+        raise PrecompileError(
+            f"python_code BACKEND must be a str, got {found['BACKEND']!r}."
         )
     return found
 
@@ -3246,7 +3251,9 @@ class PrecompiledModule(PrecompiledRunnable):
         ``_module_positions``, ``_out_spec``, ...) stay at their defaults; inspect the
         artifact via python_code.
         """
-        obj = cls(None, backend=backend)  # type: ignore[arg-type]
+        obj = cls(None)  # type: ignore[arg-type]
+        # __init__ takes the make_fx backends; a Dynamo artifact may name another.
+        obj._backend = backend
         obj._loaded_forward = forward
         obj.installed = installed
         return obj
@@ -3890,6 +3897,17 @@ def _runnable_from_pair(
             "serve-time compile could not use them. Load it without the flag, or "
             "recapture with literal options."
         )
+    if allow_serve_time_compiles:
+        from torch._dynamo.backends.registry import list_backends
+
+        if backend not in list_backends(exclude_tags=None):
+            raise PrecompileError(
+                f"allow_serve_time_compiles=True: this artifact's backend {backend!r} "
+                "is not registered in this process, so a serve-time compile has "
+                "nothing to compile with. Register the backend "
+                "(torch._dynamo.register_backend) before load() and capture with "
+                "its registered name, or load without the flag."
+            )
     if meta.get("_ALLOW_SERVE_TIME_COMPILES", False) is not False:
         raise PrecompileError(
             "this artifact sets _ALLOW_SERVE_TIME_COMPILES to something other than "
@@ -3964,7 +3982,7 @@ def capture(
     artifact_path: str | os.PathLike[str],
     cache_path: str | os.PathLike[str],
     tracer: MakeFxTracer | DynamoTracer = DynamoTracer(),
-    backend: str = "inductor",
+    backend: str | Callable[..., Any] = "inductor",
     mode: str | None = None,
     options: dict[str, Any] | None = None,
 ) -> Capture[_P, _R]:
@@ -4065,6 +4083,24 @@ def capture(
     re-runs at serve time through the live autograd engine, accumulating
     ``.grad`` like eager); serve the artifact under the grad mode it was
     captured in.
+
+    A :class:`DynamoTracer` capture also takes the other backends
+    :func:`torch.compile` does: a registered name such as ``"aot_eager"``, or a
+    backend callable. The artifact carries what the backend compiled, so the
+    backend has to compile through AOTAutograd, with compilers that return an
+    ``OutputCode`` (``aot_autograd(fw_compiler=...)``): its graphs are saved
+    through the AOTAutograd cache.
+    A backend that returns any other callable, or one that lowers its graphs
+    with Inductor without being ``"inductor"``, raises
+    :class:`~torch.compiler.PrecompileError` when the capture saves; an
+    AOTAutograd compiler that returns something other than an ``OutputCode``
+    fails its compile, with Dynamo's ``BackendCompilerFailed``. Whatever the
+    saved graph unpickles has to be importable where the artifact is loaded.
+    The kernel freezing and tuning described here apply to ``"inductor"`` only.
+    A registered backend is recorded under its registered name, given by name
+    or as the registered callable, and any other callable under its qualified
+    name, so ``load(..., allow_serve_time_compiles=True)`` takes only a capture
+    of a registered backend, registered in the loading process too.
 
     An ``"inductor"`` capture tunes every kernel while its graph lowers, since
     the artifact replays each kernel with one frozen config: Inductor's
@@ -4194,6 +4230,11 @@ def capture(
         dynamic = tracer.dynamic if isinstance(tracer, DynamoTracer) else None
         inductor = torch._TorchCompileInductorWrapper(mode, options, dynamic)
     if isinstance(tracer, MakeFxTracer):
+        if not isinstance(backend, str):
+            raise ValueError(
+                "a MakeFxTracer capture's backend must be 'inductor' or 'eager', "
+                f"got {backend!r}."
+            )
         inductor_options = inductor.config if inductor is not None else {}
         return _MakeFxCapture(
             fn,
@@ -4203,14 +4244,18 @@ def capture(
             decompositions=tracer.decompositions,
             inductor_options=inductor_options,
         )
-    # The make_fx front-end validates backend when it builds its PrecompiledModule;
-    # the Dynamo front-end builds no PrecompiledModule, so it is checked here.
-    if backend not in ("inductor", "eager"):
-        raise ValueError(
-            f"precompile backend must be 'inductor' or 'eager', got {backend!r}."
-        )
+    from torch._dynamo.backends.registry import lookup_backend
     from torch._dynamo.exc import PackageError
     from torch._dynamo.precompile_package import precompile_capture
+
+    # The make_fx front-end validates backend when it builds its PrecompiledModule;
+    # the Dynamo front-end builds no PrecompiledModule, so it is checked here, as
+    # torch.compile checks it: an unregistered name raises InvalidBackend.
+    if not callable(lookup_backend(backend)):
+        raise TypeError(
+            "precompile backend must be a registered backend name or a callable, "
+            f"got {type(backend).__name__}."
+        )
 
     try:
         session = precompile_capture(
@@ -4356,9 +4401,10 @@ def load(
     they drop identity guards (``ID_MATCH``, ``CLOSURE_MATCH``, ...) exactly as
     any other compile in that process does.
     The flag does not lift the ``compiled_autograd`` refusal above. A standalone
-    artifact has no compiler behind it, and an installed artifact captured
-    before the flag existed cannot honor it, so passing the flag for either
-    raises ``PrecompileError``.
+    artifact has no compiler behind it, an installed artifact captured before
+    the flag existed cannot honor it, and neither can one whose backend is not
+    registered in this process (a custom backend captured as an unregistered
+    callable), so passing the flag for any of them raises ``PrecompileError``.
 
     Before its graphs load, the artifact imports the modules in its
     ``CUSTOM_OP_MODULES`` (the ones registering the custom ops its graphs call)

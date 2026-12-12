@@ -34,8 +34,11 @@ from unittest import mock
 
 import torch
 import torch.utils._pytree as _pytree
+from torch._dynamo.backends.registry import lookup_backend
 from torch._dynamo.decorators import mark_dynamic, mark_unbacked
+from torch._dynamo.exc import BackendCompilerFailed, InvalidBackend
 from torch._dynamo.symbolic_convert import UNNAMED_SCOPE_PREFIX
+from torch._inductor.compile_fx import compile_fx
 from torch._inductor.custom_graph_pass import CustomGraphPass
 from torch._precompile import _parse_artifact_metadata, _write_artifact, PrecompileError
 from torch._subclasses.fake_tensor import FakeTensorMode
@@ -4798,6 +4801,9 @@ import types
 from itertools import count
 
 import torch
+from torch._dynamo.backends.common import aot_autograd
+from torch._dynamo.backends.debugging import AOTEagerOutputCode
+from torch.fx.graph import _BoxedCodeGen
 
 SCALE = 2
 # Never registered in sys.modules, so no process can unpickle it by reference.
@@ -4991,6 +4997,32 @@ def calls_range_iterator_across_a_break(model, x):
     # Under nested_graph_breaks=False the callee is a frame the entry cannot
     # reach, so the artifact is installed.
     return range_iterator_across_a_break(model, x) + 1
+
+
+BACKEND_EVENTS = []
+
+
+class RecordingOutputCode(AOTEagerOutputCode):
+    def __call__(self, inputs):
+        BACKEND_EVENTS.append("ran")
+        return super().__call__(inputs)
+
+
+def output_code_compiler(gm, example_inputs):
+    BACKEND_EVENTS.append("compiled")
+    gm.graph.set_codegen(_BoxedCodeGen())
+    gm.recompile()
+    code = RecordingOutputCode(gm=gm)
+    code._boxed_call = True
+    return code
+
+
+output_code_backend = aot_autograd(fw_compiler=output_code_compiler)
+bare_callable_aot_backend = aot_autograd(fw_compiler=lambda gm, inputs: gm.forward)
+
+
+def bare_callable_backend(gm, example_inputs):
+    return gm.forward
 """
 
 _GOLDEN_LOADER = """
@@ -5022,6 +5054,7 @@ else:
     else:
         raise AssertionError("an uncovered call was served")
 print("served", mod.STANCES)
+print("backend events", mod.BACKEND_EVENTS)
 """
 
 
@@ -6018,13 +6051,16 @@ class TestPrecompileDynamoCapture(TestCase):
 
     @skipIfCrossRef
     @parametrize("caching_precompile", [False, True])
+    @parametrize("backend", ["eager", "aot_eager"])
     @torch._dynamo.config.patch(nested_graph_breaks=False)
     def test_an_installed_artifact_can_opt_into_serve_time_compiles(
-        self, caching_precompile
+        self, caching_precompile, backend
     ):
         # Captured on x2 only; x3 is uncovered. A compiled call adds 1.
         fn = self.mod.tags_compiled
-        with self._capture(fn, backend="eager") as cap:
+        # A registered backend given as its callable is recorded by name.
+        given = backend if backend == "eager" else lookup_backend(backend)
+        with self._capture(fn, backend=given) as cap:
             cap(self.model, self.x2)
         state = os.path.join(self.dir, "state.pt")
         saved = {
@@ -6057,6 +6093,8 @@ class TestPrecompileDynamoCapture(TestCase):
             "compiled = {m.co_name for m in metrics}\n"
             "# The graph-break child frame missed its captured variant too.\n"
             "assert {'tags_compiled', 'breaking_helper'} <= compiled, compiled\n"
+            "aot = torch._dynamo.utils.counters['aot_autograd']['total']\n"
+            "assert (aot > 0) == (sys.argv[6] == 'aot_eager'), aot\n"
             "compiles = len(metrics)\n"
             "torch.testing.assert_close(f(model, x3), y3 + 1)\n"
             "assert len(metrics) == compiles, 'the serve-time compile was not reused'\n"
@@ -6078,7 +6116,7 @@ class TestPrecompileDynamoCapture(TestCase):
             "import torch\n"
             "with torch._dynamo.config.patch(nested_graph_breaks=False):\n"
         ) + textwrap.indent(script, "    ")
-        argv = [self.dir, self.artifact, self.cache, self.module_name, state]
+        argv = [self.dir, self.artifact, self.cache, self.module_name, state, backend]
         cmd = [sys.executable, "-c", script, *argv]
         env = {**os.environ, "TORCH_CACHING_PRECOMPILE": str(int(caching_precompile))}
         out = subprocess.run(cmd, capture_output=True, text=True, timeout=900, env=env)
@@ -6420,6 +6458,105 @@ class TestPrecompileDynamoCapture(TestCase):
         self.model.load_state_dict(state)
         self._serve_in_fresh_process([((self.x2,), {}, None)], grads)
 
+    @skipIfCrossRef
+    @parametrize("backend", ["aot_eager", "output_code_backend"])
+    def test_a_custom_backend_is_served_in_a_fresh_process(self, backend):
+        # A registered name, and an AOTAutograd backend whose compiler returns
+        # an OutputCode.
+        step = self.mod.step
+        with self._capture(step, backend=getattr(self.mod, backend, backend)) as cap:
+            y2 = cap(self.model, self.x2, scale=2.0)
+            y3 = cap(self.model, self.x3)
+        self.assertEqual(y2, step(self.model, self.x2, scale=2.0))
+        self.assertEqual(y3, step(self.model, self.x3))
+        # A callable is recorded under its qualified name.
+        recorded = {
+            "aot_eager": "aot_eager",
+            "output_code_backend": "torch._dynamo.backends.common.AotAutograd",
+        }
+        with open(self.artifact) as f:
+            self.assertIn(f"\nBACKEND = {recorded[backend]!r}\n", f.read())
+        calls = [((self.x2,), {"scale": 2.0}, y2), ((self.x3,), {}, y3)]
+        stdout = self._serve_in_fresh_process(calls)
+        if backend != "aot_eager":
+            # The serving process ran what the backend compiled, each call's
+            # two graphs, and compiled nothing.
+            self.assertIn(f"backend events {['ran'] * 4}", stdout)
+
+    @skipIfCrossRef
+    @parametrize("backend", ["aot_eager", "output_code_backend"])
+    def test_a_custom_aot_backend_serves_its_backward(self, backend):
+        expected = self.mod.Model()
+        expected.load_state_dict(self.model.state_dict())
+        expected(self.x2).sum().backward()
+        grads = {n: p.grad for n, p in expected.named_parameters()}
+        train_step = self.mod.train_step
+        with self._capture(
+            train_step, backend=getattr(self.mod, backend, backend)
+        ) as cap:
+            self.assertIsNone(cap(self.model, self.x2))
+        self.assertEqual(self.model.lin.weight.grad, grads["lin.weight"])
+        self._serve_in_fresh_process([((self.x2,), {}, None)], grads)
+
+    @skipIfCrossRef
+    @torch._dynamo.config.patch(nested_graph_breaks=False)
+    def test_a_custom_backend_serves_installed_and_refuses_serve_time_compiles(self):
+        fn = self.mod.calls_breaking_helper
+        with self._capture(fn, backend=self.mod.output_code_backend) as cap:
+            y = cap(self.model, self.x2)
+        with open(self.artifact) as f:
+            self.assertIn('SERVING_MODE = "installed"', f.read())
+        # Only a registered name tells the loading process what to compile with.
+        with self.assertRaisesRegex(PrecompileError, "AotAutograd' is not registered"):
+            load(self.artifact, self.cache, allow_serve_time_compiles=True)
+        stdout = self._serve_in_fresh_process([((self.x2,), {}, y)], mode="installed")
+        # The entry and the helper, each up to its break and after it.
+        self.assertIn(f"backend events {['ran'] * 4}", stdout)
+
+    def test_a_custom_backend_that_saves_nothing_is_refused(self):
+        single = self.mod.single
+        with self.assertRaisesRegex(
+            PrecompileError, "has to compile through AOTAutograd"
+        ):
+            with self._capture(single, backend=self.mod.bare_callable_backend) as cap:
+                cap(self.model, self.x2)
+        self.assertFalse(os.path.exists(self.artifact))
+        backend = self.mod.bare_callable_aot_backend
+        with self.assertRaisesRegex(BackendCompilerFailed, "return an OutputCode"):
+            with self._capture(single, backend=backend) as cap:
+                cap(self.model, self.x2)
+        self.assertFalse(os.path.exists(self.artifact))
+
+    def test_inductor_graphs_are_saved_only_for_the_inductor_backend(self):
+        single = self.mod.single
+        # A backend that lowers with Inductor after work of its own.
+        with self.assertRaisesRegex(PrecompileError, "with Inductor, which precompile"):
+            with self._capture(
+                single, backend=lambda gm, xs: compile_fx(gm, xs)
+            ) as cap:
+                cap(self.model, self.x2)
+        self.assertFalse(os.path.exists(self.artifact))
+        # The registered callable is the "inductor" backend.
+        with self._capture(single, backend=lookup_backend("inductor")) as cap:
+            y2 = cap(self.model, self.x2)
+        with open(self.artifact) as f:
+            self.assertIn("\nBACKEND = 'inductor'\n", f.read())
+        self._serve_in_fresh_process([((self.x2,), {}, y2)])
+
+    def test_a_dynamo_capture_validates_backend_like_torch_compile(self):
+        single = self.mod.single
+        with self.assertRaisesRegex(InvalidBackend, "Invalid backend: 'nope'"):
+            self._capture(single, backend="nope")
+        with self.assertRaisesRegex(TypeError, "registered backend name or a callable"):
+            self._capture(single, backend=3)
+        with self.assertRaisesRegex(ValueError, "backend='aot_eager' takes neither"):
+            self._capture(single, backend="aot_eager", mode="reduce-overhead")
+        # One trace has no backend to hand its graph to.
+        make_fx = MakeFxTracer()
+        for backend in ("aot_eager", self.mod.output_code_backend):
+            with self.assertRaisesRegex(ValueError, "must be 'inductor' or 'eager'"):
+                self._capture(single, backend=backend, tracer=make_fx)
+
     @contextlib.contextmanager
     def _cold_bundled_autotune_cache(self):
         from torch._inductor.runtime.autotune_cache import (
@@ -6604,8 +6741,6 @@ class TestPrecompileDynamoCapture(TestCase):
         self.assertTrue(os.path.exists(self.artifact))
 
     def test_misuse_is_refused(self):
-        with self.assertRaisesRegex(ValueError, "backend"):
-            self._capture(self.mod.single, backend="aot_eager")
         with self.assertRaisesRegex(TypeError, "tracer must be"):
             self._capture(self.mod.single, tracer=object())
         cap = self._capture(self.mod.single, backend="eager")
