@@ -111,6 +111,11 @@ class TORCH_API TCPStore : public Store {
 
   int64_t getNumKeys() override;
 
+  using Store::waitAny;
+  int64_t waitAny(
+      const std::vector<std::string>& keys,
+      const std::chrono::milliseconds& timeout) override;
+
   void wait(const std::vector<std::string>& keys) override;
 
   void wait(
@@ -173,6 +178,14 @@ class TORCH_API TCPStore : public Store {
   void validate();
 
   std::vector<uint8_t> doGet(const std::string& key);
+
+  bool supportsWaitAny_{false};
+  std::mutex waitAnyLock_;
+  c10::intrusive_ptr<Store> waitAnyConnection_;
+
+  int64_t waitAnyOnConnection(
+      const std::vector<std::string>& keys,
+      const std::chrono::milliseconds& timeout);
 
   void doWait(
       c10::ArrayRef<std::string> keys,

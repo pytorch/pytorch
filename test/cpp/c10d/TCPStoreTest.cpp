@@ -10,6 +10,49 @@
 #include <torch/csrc/distributed/c10d/PrefixStore.hpp>
 #include <torch/csrc/distributed/c10d/TCPStore.hpp>
 
+#include <torch/csrc/distributed/c10d/store/TCPStoreWaitIndex.hpp>
+
+TEST(TCPStoreWaitIndexTest, CancelsIndependentSubscriptions) {
+  using Index = c10d::detail::TCPStoreWaitIndex<int>;
+  Index index;
+  constexpr int clients = 10000;
+  for (int client = 0; client < clients; ++client) {
+    auto key = std::to_string(client);
+    index.add(client, Index::Mode::All, {"common", key, key});
+  }
+  for (int client = 0; client < clients; client += 2) {
+    index.cancel(client);
+  }
+  EXPECT_TRUE(index.notify("common").empty());
+  for (int client = 0; client < clients; ++client) {
+    auto complete = index.notify(std::to_string(client));
+    if (client % 2 == 0) {
+      EXPECT_TRUE(complete.empty());
+    } else {
+      ASSERT_EQ(complete.size(), 1);
+      EXPECT_EQ(complete.front().client, client);
+      EXPECT_FALSE(complete.front().index.has_value());
+    }
+  }
+}
+
+TEST(TCPStoreWaitIndexTest, PreservesQueueOrderAndRemovesAnyWaits) {
+  using Index = c10d::detail::TCPStoreWaitIndex<int>;
+  Index index;
+  index.add(2, Index::Mode::All, {"queue"});
+  index.add(1, Index::Mode::All, {"queue"});
+  index.add(3, Index::Mode::Any, {"other", "queue", "queue"});
+  index.cancel(1);
+  const auto first = index.notify("queue", true);
+  ASSERT_EQ(first.size(), 1);
+  EXPECT_EQ(first.front().client, 2);
+  const auto second = index.notify("queue", true);
+  ASSERT_EQ(second.size(), 1);
+  EXPECT_EQ(second.front().client, 3);
+  EXPECT_EQ(second.front().index, 1);
+  EXPECT_TRUE(index.notify("other").empty());
+}
+
 constexpr int64_t kShortStoreTimeoutMillis = 100;
 constexpr int defaultTimeout = 20;
 

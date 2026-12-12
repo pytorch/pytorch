@@ -16,6 +16,7 @@
 #include <torch/csrc/distributed/c10d/socket_fmt.h>
 #include <torch/csrc/distributed/c10d/store/TCPStoreBackend.hpp>
 #include <torch/csrc/distributed/c10d/store/TCPStoreTLS.hpp>
+#include <torch/csrc/distributed/c10d/store/TCPStoreWaitIndex.hpp>
 
 #ifdef TORCH_USE_LIBUV
 #include <uv.h>
@@ -740,6 +741,12 @@ class LibUVStoreDaemon : public BackgroundThread {
 
   void registerClient(const c10::intrusive_ptr<UvHandle>& client);
   void unregisterClient(const c10::intrusive_ptr<UvHandle>& client);
+  void waitAnyKey(
+      std::vector<std::string> keys,
+      const c10::intrusive_ptr<UvHandle>& client);
+  bool hasKeyWait(const c10::intrusive_ptr<UvHandle>& client) const {
+    return waitIndex_.contains(client);
+  }
   void clearClientWaitState(const c10::intrusive_ptr<UvHandle>& client);
   bool isMiscellaneousClient(const c10::intrusive_ptr<UvHandle>& client);
 
@@ -760,11 +767,8 @@ class LibUVStoreDaemon : public BackgroundThread {
 
   uv_async_t exit_handle_{};
   std::unordered_map<std::string, std::vector<uint8_t>> tcpStore_;
-  // From key -> the list of UvClient waiting on the key
-  std::unordered_map<std::string, std::vector<c10::intrusive_ptr<UvHandle>>>
-      waitingSockets_;
-  // From socket -> number of keys awaited
-  std::unordered_map<c10::intrusive_ptr<UvHandle>, size_t> keysAwaited_;
+  using WaitIndex = TCPStoreWaitIndex<c10::intrusive_ptr<UvHandle>>;
+  WaitIndex waitIndex_;
   std::unordered_set<c10::intrusive_ptr<UvHandle>> clients_;
   std::unordered_set<c10::intrusive_ptr<UvHandle>> miscellaneousClients_;
 
@@ -788,8 +792,7 @@ class LibUVStoreDaemon : public BackgroundThread {
 
   void onConnect(int status);
   void onExitRequest();
-  void wakeupWaitingClients(const std::string& key);
-  void wakeupOneWaitingClient(const std::string& key);
+  void wakeupWaitingClients(const std::string& key, bool one = false);
   // bool tryListen(bool use_ipv6);
 
   static void print_active_handles(uv_handle_t* handle, void* arg);
@@ -929,7 +932,12 @@ class UvClient : public UvTcpSocket {
         if (!parse_validate_command())
           return;
       } else {
-        switch (static_cast<QueryType>(command)) {
+        const auto query = static_cast<QueryType>(command);
+        TORCH_CHECK_WITH(
+            DistStoreError, query == QueryType::CANCEL_WAIT ||
+                !store->hasKeyWait(iptr()),
+            "Only cancellation is allowed while a wait is active");
+        switch (query) {
           case QueryType::PING:
             if (!parse_ping_command())
               return;
@@ -952,6 +960,10 @@ class UvClient : public UvTcpSocket {
             break;
           case QueryType::CHECK:
             if (!parse_check_command())
+              return;
+            break;
+          case QueryType::WAIT_ANY:
+            if (!parse_wait_any_command())
               return;
             break;
           case QueryType::WAIT:
@@ -1036,7 +1048,7 @@ class UvClient : public UvTcpSocket {
     C10D_TRACE("ping nonce:{} address:{}", nonce, this->address());
 
     StreamWriter sw(iptr());
-    sw.write_value(nonce);
+    sw.write_value(nonce == kWaitAnyProbe ? kWaitAnySupported : nonce);
     sw.send();
     return true;
   }
@@ -1145,6 +1157,24 @@ class UvClient : public UvTcpSocket {
       sw.write_value(CheckResponseType::NOT_READY);
     }
     sw.send();
+    return true;
+  }
+
+  bool parse_wait_any_command() {
+    uint64_t count = 0;
+    if (!stream.read_value(count)) {
+      return false;
+    }
+    TORCH_CHECK_WITH(
+        DistStoreError, count > 0 && count <= MAX_KEY_COUNT,
+        "Invalid number of keys in wait_any: ", count);
+    std::vector<std::string> keys(count);
+    for (auto& key : keys) {
+      if (!stream.read_key(key)) {
+        return false;
+      }
+    }
+    store->waitAnyKey(std::move(keys), iptr());
     return true;
   }
 
@@ -1617,19 +1647,7 @@ void LibUVStoreDaemon::unregisterClient(
 
 void LibUVStoreDaemon::clearClientWaitState(
     const c10::intrusive_ptr<UvHandle>& client) {
-  if (keysAwaited_.find(client) == keysAwaited_.end()) {
-    return;
-  }
-  keysAwaited_.erase(client);
-  for (auto it = waitingSockets_.begin(); it != waitingSockets_.end();) {
-    auto& vec = it->second;
-    std::erase(vec, client);
-    if (vec.empty()) {
-      it = waitingSockets_.erase(it);
-    } else {
-      ++it;
-    }
-  }
+  waitIndex_.cancel(client);
 }
 
 void LibUVStoreDaemon::set(
@@ -1708,18 +1726,18 @@ bool LibUVStoreDaemon::checkKeys(const std::vector<std::string>& keys) {
 bool LibUVStoreDaemon::waitKeys(
     const std::vector<std::string>& keys,
     const c10::intrusive_ptr<UvHandle>& client) {
-  if (checkKeys(keys)) {
-    return true;
-  }
-  int numKeysToAwait = 0;
-  for (auto& key : keys) {
-    // Only count keys that have not already been set
-    if (tcpStore_.find(key) == tcpStore_.end()) {
-      waitingSockets_[key].push_back(client);
-      numKeysToAwait++;
+  std::vector<std::string> missing;
+  for (const auto& key : keys) {
+    const auto queue = queues_.find(key);
+    if (!tcpStore_.contains(key) &&
+        (queue == queues_.end() || queue->second.empty())) {
+      missing.push_back(key);
     }
   }
-  keysAwaited_[client] = numKeysToAwait;
+  if (missing.empty()) {
+    return true;
+  }
+  waitIndex_.add(client, WaitIndex::Mode::All, missing);
   return false;
 }
 
@@ -1746,30 +1764,39 @@ void LibUVStoreDaemon::append(
   wakeupWaitingClients(key);
 }
 
-void LibUVStoreDaemon::wakeupWaitingClients(const std::string& key) {
-  auto socketsToWait = waitingSockets_.find(key);
-  if (socketsToWait != waitingSockets_.end()) {
-    for (const auto& client : socketsToWait->second) {
-      if (--keysAwaited_[client] == 0) {
-        StreamWriter sw(client->iptr());
-        sw.write1(static_cast<uint8_t>(WaitResponseType::STOP_WAITING));
-        sw.send();
-      }
-    }
-    waitingSockets_.erase(socketsToWait);
-  }
+namespace {
+
+void sendAnyKeyIndex(
+    const c10::intrusive_ptr<UvHandle>& client,
+    uint64_t index) {
+  StreamWriter response(client->iptr());
+  response.write1(static_cast<uint8_t>(WaitResponseType::STOP_WAITING));
+  response.write_value(index);
+  response.send();
 }
 
-void LibUVStoreDaemon::wakeupOneWaitingClient(const std::string& key) {
-  auto socketsToWait = waitingSockets_.find(key);
-  if (socketsToWait != waitingSockets_.end()) {
-    for (const auto& client : socketsToWait->second) {
-      if (--keysAwaited_[client] == 0) {
-        StreamWriter sw(client->iptr());
-        sw.write1(static_cast<uint8_t>(WaitResponseType::STOP_WAITING));
-        sw.send();
-        return;
-      }
+} // namespace
+
+void LibUVStoreDaemon::waitAnyKey(
+    std::vector<std::string> keys,
+    const c10::intrusive_ptr<UvHandle>& client) {
+  for (const auto i : c10::irange(keys.size())) {
+    if (tcpStore_.contains(keys[i])) {
+      sendAnyKeyIndex(client, i);
+      return;
+    }
+  }
+  waitIndex_.add(client, WaitIndex::Mode::Any, keys);
+}
+
+void LibUVStoreDaemon::wakeupWaitingClients(const std::string& key, bool one) {
+  for (const auto& completed : waitIndex_.notify(key, one)) {
+    if (completed.index) {
+      sendAnyKeyIndex(completed.client, *completed.index);
+    } else {
+      StreamWriter response(completed.client->iptr());
+      response.write1(static_cast<uint8_t>(WaitResponseType::STOP_WAITING));
+      response.send();
     }
   }
 }
@@ -1778,7 +1805,7 @@ void LibUVStoreDaemon::queuePush(
     const std::string& key,
     const std::vector<uint8_t>& value) {
   queues_[key].push_back(value);
-  wakeupOneWaitingClient(key);
+  wakeupWaitingClients(key, /*one=*/true);
 }
 
 void LibUVStoreDaemon::queuePop(
@@ -1835,8 +1862,7 @@ bool LibUVStoreDaemon::barrier(
     return true; // Caller should send STOP_WAITING to this client
   } else {
     // Register this client to wait for remaining workers
-    waitingSockets_[key].push_back(client);
-    keysAwaited_[client] = 1;
+    waitIndex_.add(client, WaitIndex::Mode::All, {key});
     return false;
   }
 }

@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -134,7 +135,16 @@ class TORCH_API Store : public torch::CustomClassHolder {
     barrier(key, world_size, getTimeout());
   }
 
+  // Returns the first input index observed to exist. Keys are not consumed.
+  int64_t waitAny(const std::vector<std::string>& keys);
+  virtual int64_t waitAny(
+      const std::vector<std::string>& keys,
+      const std::chrono::milliseconds& timeout);
+
  protected:
+  virtual std::optional<int64_t> findAnyKey(
+      const std::vector<std::string>& keys);
+
   std::chrono::milliseconds timeout_;
 };
 

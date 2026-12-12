@@ -23,6 +23,11 @@ class TORCH_API HashStore : public Store {
 
   std::vector<uint8_t> get(const std::string& key) override;
 
+  using Store::waitAny;
+  int64_t waitAny(
+      const std::vector<std::string>& keys,
+      const std::chrono::milliseconds& timeout) override;
+
   void wait(const std::vector<std::string>& keys) override {
     wait(keys, timeout_);
   }

@@ -2351,6 +2351,22 @@ Arguments:
 Returns a list of all keys in the store.
 )")
           .def(
+              "wait_any",
+              [](::c10d::Store& store,
+                 const std::vector<std::string>& keys,
+                 const std::optional<std::chrono::milliseconds>& timeout) {
+                return timeout ? store.waitAny(keys, *timeout)
+                               : store.waitAny(keys);
+              },
+              py::arg("keys"),
+              py::arg("timeout") = py::none(),
+              py::call_guard<py::gil_scoped_release>(),
+              R"(
+Wait for any key to exist and return its index in the supplied sequence.
+The store timeout is used by default. An explicit zero timeout waits
+indefinitely. Raises DistStoreError on timeout. The key is not consumed.
+)")
+          .def(
               "has_extended_api",
               &::c10d::Store::hasExtendedApi,
               R"(Returns true if the store supports extended operations.)")
