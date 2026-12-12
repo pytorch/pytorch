@@ -2538,7 +2538,18 @@ class UserDefinedObjectVariable(UserDefinedVariable):
 
         self.is_pytree_constant_class = pytree.is_constant_class(self.value_type)
         if pytree.is_constant_class(self.value_type) and self.source:
-            install_guard(self.source.make_guard(GuardBuilder.EQUALS_MATCH))
+            install_guard(
+                self.source.make_guard(GuardBuilder.EQUALS_MATCH),
+                recompile_hint=(
+                    f"{self.value_type.__name__} is registered with "
+                    "torch.utils._pytree.register_constant, so Dynamo treats this "
+                    "object as a compile-time constant and recompiles when it is "
+                    "replaced by an object that does not compare equal to the one "
+                    "seen during compilation. If its fields are expected to change "
+                    "between calls, it probably should not be registered as a "
+                    "constant."
+                ),
+            )
 
         self._object_has_getattribute = object_has_getattribute(self.value)
 
