@@ -324,6 +324,56 @@ class TestPythonRegistration(TestCase):
         after = torch._C._dispatch_tls_local_exclude_set().raw_repr()
         self.assertEqual(before, after)
 
+    @skipIfTorchDynamo("relies on `del` destroying the guard right away")
+    def test_auto_dispatch_below_autograd_restores_tls(self) -> None:
+        def exclude_set():
+            return torch._C._dispatch_tls_local_exclude_set().raw_repr()
+
+        def autograd_excluded():
+            return torch._C._dispatch_tls_is_dispatch_key_excluded(
+                torch.DispatchKey.AutogradOther
+            )
+
+        before = exclude_set()
+        self.assertFalse(autograd_excluded())
+        # Creating it takes the guard; __exit__ releases it, while the object
+        # is still alive.
+        guard = torch._C._AutoDispatchBelowAutograd()
+        try:
+            self.assertTrue(autograd_excluded())
+            with guard:
+                self.assertTrue(autograd_excluded())
+            self.assertEqual(exclude_set(), before)
+            # Released once: destroying it doesn't restore again, which would
+            # undo a guard taken since.
+            autograd_cpu = torch._C.DispatchKeySet(torch.DispatchKey.AutogradCPU)
+            with torch._C._ExcludeDispatchKeyGuard(autograd_cpu):
+                del guard
+                self.assertTrue(
+                    torch._C._dispatch_tls_is_dispatch_key_excluded(
+                        torch.DispatchKey.AutogradCPU
+                    )
+                )
+        finally:
+            guard = None
+        self.assertEqual(exclude_set(), before)
+        # __exit__ releases it after an exception too, while it's still alive.
+        guard = torch._C._AutoDispatchBelowAutograd()
+        try:
+            with self.assertRaisesRegex(ValueError, "boom"):
+                with guard:
+                    raise ValueError("boom")
+            self.assertEqual(exclude_set(), before)
+        finally:
+            guard = None
+        # Destroying it releases the guard if __exit__ didn't.
+        guard = torch._C._AutoDispatchBelowAutograd()
+        try:
+            self.assertTrue(autograd_excluded())
+        finally:
+            del guard
+        self.assertEqual(exclude_set(), before)
+
     def test_dispatchkeyset_pickle(self) -> None:
         keyset = torch._C.DispatchKeySet(torch._C.DispatchKey.AutogradCPU)
         serialized = pickle.dumps(keyset)
