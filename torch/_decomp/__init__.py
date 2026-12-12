@@ -469,6 +469,7 @@ def _core_aten_decompositions_post_autograd() -> dict[
             aten.nan_to_num_,
             aten.narrow,
             aten.native_batch_norm_backward,
+            aten.native_channel_shuffle,
             aten.native_dropout_backward,
             aten.native_group_norm_backward,
             aten.native_layer_norm_backward,
