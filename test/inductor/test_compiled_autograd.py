@@ -25,7 +25,7 @@ from torch import _inductor as inductor
 from torch._dynamo import compiled_autograd, config
 from torch._dynamo.backends.debugging import aot_eager
 from torch._dynamo.device_interface import get_interface_for_device
-from torch._dynamo.testing import normalize_gm
+from torch._dynamo.testing import CompileCounterWithBackend, normalize_gm
 from torch._dynamo.utils import counters
 from torch._inductor import config as inductor_config
 from torch._inductor.test_case import run_tests, TestCase
@@ -2079,6 +2079,130 @@ main()
         self.check_output_and_recompiles(
             fn, count=[1, 2], compiler_fn=make_compiler_fn(fullgraph=False)
         )
+
+    @parametrize("backend", ["eager", "inductor"])
+    @config.patch(compiled_autograd=True)
+    def test_custom_fn_bw_graph_break_keeps_forward_graph(self, backend):
+        class MyFn(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x):
+                return x.sin()
+
+            @staticmethod
+            def backward(ctx, grad):
+                torch._dynamo.graph_break()
+                return grad * 2
+
+        def fn(x):
+            return MyFn.apply(x) + 1
+
+        x = torch.randn(4, requires_grad=True)
+        expected = x.detach().clone().requires_grad_()
+        fn(expected).sum().backward()
+        counter = CompileCounterWithBackend(backend)
+        counters.clear()
+        with compiled_autograd._enable(
+            make_compiler_fn(fullgraph=False, backend=backend)
+        ):
+            out = torch.compile(fn, backend=counter)(x)
+            self.assertEqual(counter.frame_count, 1)
+            self.assertFalse(counters["graph_break"])
+            out.sum().backward()
+        self.assertEqual(x.grad, expected.grad)
+
+    @parametrize("backend", ["eager", "inductor"])
+    @config.patch(compiled_autograd=True)
+    def test_custom_fn_bw_graph_break_reconstructs_ctx(self, backend):
+        class MyFn(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x):
+                y = x.cos()
+                ctx.save_for_backward(x)
+                ctx.scale = 3.0
+                ctx.extra = y
+                return x.sum(dim=-1)
+
+            @staticmethod
+            def backward(ctx, grad):
+                torch._dynamo.graph_break()
+                (x,) = ctx.saved_tensors
+                return (
+                    grad.unsqueeze(-1).expand_as(x) * ctx.scale + ctx.extra * 0
+                )
+
+        def fn(x):
+            return MyFn.apply(x) + 1
+
+        x = torch.randn(2, 3, requires_grad=True)
+        expected = x.detach().clone().requires_grad_()
+        fn(expected).sum().backward()
+        counter = CompileCounterWithBackend(backend)
+        counters.clear()
+        with compiled_autograd._enable(
+            make_compiler_fn(fullgraph=False, backend=backend)
+        ):
+            out = torch.compile(fn, backend=counter)(x)
+            self.assertEqual(counter.frame_count, 1)
+            self.assertFalse(counters["graph_break"])
+            out.sum().backward()
+        self.assertEqual(x.grad, expected.grad)
+
+    @parametrize("backend", ["eager", "inductor"])
+    @config.patch(compiled_autograd=True)
+    def test_custom_fn_bw_graph_break_multiple_outputs(self, backend):
+        class MyFn(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x, y, scale):
+                ctx.save_for_backward(x, y)
+                ctx.scale = scale
+                return x + y, x.sum(dim=-1)
+
+            @staticmethod
+            def backward(ctx, grad1, grad2):
+                torch._dynamo.graph_break()
+                x, _ = ctx.saved_tensors
+                grad_x = grad1 + grad2.unsqueeze(-1).expand_as(x)
+                return grad_x * ctx.scale, None, None
+
+        def fn(x, y):
+            out1, out2 = MyFn.apply(x, y, 2.0)
+            return out1.sum() + out2.sum()
+
+        x = torch.randn(2, 3, requires_grad=True)
+        y = torch.randn(2, 3)
+        expected = x.detach().clone().requires_grad_()
+        fn(expected, y).backward()
+        counter = CompileCounterWithBackend(backend)
+        counters.clear()
+        with compiled_autograd._enable(
+            make_compiler_fn(fullgraph=False, backend=backend)
+        ):
+            out = torch.compile(fn, backend=counter)(x, y)
+            self.assertEqual(counter.frame_count, 1)
+            self.assertFalse(counters["graph_break"])
+            out.backward()
+        self.assertEqual(x.grad, expected.grad)
+        self.assertIsNone(y.grad)
+
+    @config.patch(compiled_autograd=False)
+    def test_custom_fn_bw_graph_break_without_compiled_autograd(self):
+        class MyFn(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x):
+                return x.sin()
+
+            @staticmethod
+            def backward(ctx, grad):
+                torch._dynamo.graph_break()
+                return grad * 2
+
+        def fn(x):
+            return MyFn.apply(x) + 1
+
+        counter = CompileCounterWithBackend("eager")
+        x = torch.randn(4, requires_grad=True)
+        torch.compile(fn, backend=counter)(x).sum().backward()
+        self.assertEqual(counter.frame_count, 2)
 
     def test_custom_fn_compiled_fw_graph_break(self):
         def fn():
