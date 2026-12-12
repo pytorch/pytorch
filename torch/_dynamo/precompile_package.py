@@ -379,10 +379,14 @@ class _CapturedBackends:
 
     def collect(self) -> dict[str, BackendCacheArtifact[Any]]:
         """The compiled subgraphs this capture produced, keyed by backend id."""
+        from torch._dynamo.eval_frame import innermost_fn
         from torch._dynamo.output_graph import noop_graph_call
         from torch._dynamo.precompile_context import EagerCacheArtifact
         from torch._functorch._aot_autograd.aot_autograd_result import (
             BundledAOTAutogradCacheArtifact,
+        )
+        from torch._functorch.aot_autograd import (
+            _returned_by_backend_id as aot_returned,
         )
         from torch._inductor.output_code import CompiledFxGraph
 
@@ -409,8 +413,8 @@ class _CapturedBackends:
             if self._backend_name not in ("inductor", "eager"):
                 hint += (
                     " A custom backend has to compile through AOTAutograd, with "
-                    "compilers that return an OutputCode. A registered backend "
-                    "is given by its name."
+                    "compilers that return an OutputCode that pickles. A "
+                    "registered backend is given by its name."
                 )
             raise PackageError(
                 f"precompile captured {len(entry.backend_ids)} backend graph(s) but "
@@ -425,13 +429,10 @@ class _CapturedBackends:
                 if not isinstance(artifact, BundledAOTAutogradCacheArtifact):
                     continue
                 returned = self._package.cached_backends.get(backend_id)
-                serializes = getattr(returned, "serialize", None) is not None
-                # The artifact holds AOTAutograd's compiled function alone, not a
-                # wrapper around it. That function carries its serializer, and a
-                # wrapper that copied its attributes (functools.wraps) still
-                # carries its _torchdynamo_wrapper_id (see innermost_fn).
-                wrapper_id = getattr(returned, "_torchdynamo_wrapper_id", None)
-                if not serializes or wrapper_id != id(returned):
+                aot_fn = aot_returned.get(backend_id)
+                # The artifact holds what AOTAutograd returned alone, not a
+                # wrapper a backend put around it.
+                if returned is None or innermost_fn(returned) is not aot_fn:
                     raise PackageError(
                         f"the {self._backend_name!r} backend compiled graph "
                         f"{backend_id} through AOTAutograd but returned another "
