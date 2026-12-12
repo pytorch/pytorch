@@ -111,6 +111,7 @@ from ..utils import (
     get_bounds_index_expr,
     get_fused_kernel_name,
     get_kernel_metadata,
+    is_gfx1250_arch,
     is_welford_reduction,
     Placeholder,
     prefix_is_pointwise,
@@ -1358,6 +1359,37 @@ def low_precision_fp(dtype: torch.dtype) -> bool:
     return dtype.itemsize <= 2 and dtype.is_floating_point
 
 
+def _use_row_reciprocal_division(x: Any, y: Any) -> bool:
+    """True for a float division on gfx1250 whose divisor broadcasts along a dim of the dividend.
+
+    On AMD, Triton lowers a float `/` to the full IEEE divide sequence
+    (`v_div_scale` / `v_div_fmas` / `v_div_fixup`). When the divisor is one value
+    per row of the tile, as in the `(x - mean) / sqrt(var + eps)` of a
+    normalization, `x * (1.0 / y)` runs that sequence once per row instead of
+    once per element. Zero, inf and NaN divisors give the same result classes as
+    `/`; other results are within 1 ulp in fp32 (two roundings instead of one).
+    """
+    if not (isinstance(x, TritonCSEVariable) and isinstance(y, TritonCSEVariable)):
+        return False
+    float_dtypes = (torch.float32, torch.float16, torch.bfloat16)
+    if x.dtype not in float_dtypes or y.dtype not in float_dtypes:
+        return False
+    xs, ys = x.shape, y.shape
+    if not isinstance(xs, tuple) or not isinstance(ys, tuple) or len(xs) != len(ys):
+        return False
+    one = (1, "1")
+    if not all(b == a or b in one for a, b in zip(xs, ys)):
+        return False
+    if not any(b in one and a not in one for a, b in zip(xs, ys)):
+        return False
+    if torch.version.hip is None:
+        return False
+    device = V.graph.get_current_device_or_throw()
+    return device.type == "cuda" and is_gfx1250_arch(
+        str(triton_meta_device_props(device).cc)
+    )
+
+
 def low_precision_fp_var(var: CSEVariable | Any) -> bool:
     if not isinstance(var, CSEVariable):
         return False
@@ -1701,6 +1733,8 @@ class TritonOverrides(OpOverrides):
             # x / y in Triton is lowered to div.full which is approx
             # we want div_rn to adhere with eager
             out = f"triton.language.div_rn({x}, {y})"
+        elif _use_row_reciprocal_division(x, y):
+            out = f"({x} * (1.0 / {y}))"
         else:
             out = f"({x} / {y})"
 
