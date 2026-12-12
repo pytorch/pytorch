@@ -110,7 +110,11 @@ from torch.fx.experimental.symbolic_shapes import (
 )
 
 from . import config, convert_frame, distributed, external_utils, trace_rules, utils
-from ._export_signature import check_signature_rewritable, rewrite_signature
+from ._export_signature import (
+    argument_names,
+    check_signature_rewritable,
+    rewrite_signature,
+)
 from ._torch_patcher import TorchPatcher
 from .backends.registry import CompilerFn, lookup_backend
 from .code_context import code_context
@@ -2391,16 +2395,48 @@ def export(
                 out_guards = _guards.GuardsSet()
             if out_guards is None:  # suppress mypy error
                 raise AssertionError("out_guards must not be None")
-            parameter_names = list(original_signature.parameters.keys())
             fx_graph = torch.fx.Graph()
-            for i, name in enumerate(parameter_names):
-                if torch.is_tensor(flat_args[i]):
-                    node = fx_graph.placeholder(name)
-                    node.meta["val"] = fake_mode.from_tensor(
-                        flat_args[i], static_shapes=True
+            # Names are per top-level argument, while placeholders are per tensor leaf.
+            # Use the pre-run snapshot because the user function may mutate containers.
+            # De-duplicate because Graph.placeholder uniquifies node.name, not node.target,
+            # and duplicate targets cause GraphModule codegen to raise SyntaxError.
+            orig_args, orig_kwargs = pytree.tree_unflatten(flat_args, in_spec)
+            arg_names = argument_names(original_signature, orig_args, orig_kwargs)
+            arg_specs = [
+                *in_spec.child(0).children(),
+                *in_spec.child(1).children(),
+            ]
+            used_names: set[str] = set()
+
+            def unique_name(candidate: str) -> str:
+                name, suffix = candidate, 1
+                while name in used_names:
+                    name = f"{candidate}_{suffix}"
+                    suffix += 1
+                used_names.add(name)
+                return name
+
+            # Reserve the names of leaf arguments first so that generated names
+            # never force a real parameter to be renamed.
+            leaf_names = {
+                i: unique_name(name)
+                for i, (name, spec) in enumerate(zip(arg_names, arg_specs, strict=True))
+                if spec.is_leaf()
+            }
+            flat_arg_names = []
+            for i, (name, spec) in enumerate(zip(arg_names, arg_specs, strict=True)):
+                if spec.is_leaf():
+                    flat_arg_names.append(leaf_names[i])
+                else:
+                    flat_arg_names.extend(
+                        unique_name(f"{name}_{j}") for j in range(spec.num_leaves)
                     )
-                    graph_captured_input = graph_captured_input + (flat_args[i],)
-                    example_inputs.append(flat_args[i])
+            for i, arg in enumerate(flat_args):
+                if torch.is_tensor(arg):
+                    node = fx_graph.placeholder(flat_arg_names[i])
+                    node.meta["val"] = fake_mode.from_tensor(arg, static_shapes=True)
+                    graph_captured_input = graph_captured_input + (arg,)
+                    example_inputs.append(arg)
             fx_graph.output(graph_captured_result)
             module = torch.nn.Module()
             graph = torch.fx.GraphModule(module, fx_graph)
