@@ -13,6 +13,8 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace c10::cuda::CUDACachingAllocator {
 
@@ -230,65 +232,32 @@ class C10_CUDA_API CUDAAllocatorConfig {
 
   // Use `Construct On First Use Idiom` to avoid `Static Initialization Order`
   // issue.
-  static const std::unordered_set<std::string>& getKeys() {
-    static std::unordered_set<std::string> keys{
-        "backend",
-        // keep BC for Rocm: `cuda` -> `cud` `a`, to avoid hipify issues
-        // NOLINTBEGIN(bugprone-suspicious-missing-comma,-warnings-as-errors)
-        "release_lock_on_cud"
-        "amalloc",
-        "pinned_use_cud"
-        "a_host_register",
-        // NOLINTEND(bugprone-suspicious-missing-comma,-warnings-as-errors)
-        "release_lock_on_hipmalloc",
-        "pinned_use_hip_host_register",
-        "graph_capture_record_stream_reuse",
-        "pinned_reserve_segment_size_mb",
-        "pinned_num_register_threads",
-        "per_process_memory_fraction",
-        "pinned_free_catch_all",
-        "throw_on_cudamalloc_oom",
-        "expandable_segments_reserve",
-        "expandable_segments_reserve_by_class"};
-    return keys;
-  }
+  static const std::unordered_set<std::string>& getKeys();
+
+  using ConfigEntry = c10::CachingAllocator::ConfigEntry;
 
   void parseArgs(const std::string& env);
+  void parseArgs(const std::vector<ConfigEntry>& entries);
 
  private:
   CUDAAllocatorConfig() = default;
 
-  size_t parseAllocatorConfig(
-      const c10::CachingAllocator::ConfigTokenizer& tokenizer,
-      size_t i,
-      bool& used_cudaMallocAsync);
-  size_t parsePinnedUseCudaHostRegister(
-      const c10::CachingAllocator::ConfigTokenizer& tokenizer,
-      size_t i);
-  size_t parsePinnedNumRegisterThreads(
-      const c10::CachingAllocator::ConfigTokenizer& tokenizer,
-      size_t i);
-  size_t parsePinnedReserveSegmentSize(
-      const c10::CachingAllocator::ConfigTokenizer& tokenizer,
-      size_t i);
-  size_t parseGraphCaptureRecordStreamReuse(
-      const c10::CachingAllocator::ConfigTokenizer& tokenizer,
-      size_t i);
-  size_t parsePerProcessMemoryFraction(
-      const c10::CachingAllocator::ConfigTokenizer& tokenizer,
-      size_t i);
-  size_t parsePinnedFreeCatchAll(
-      const c10::CachingAllocator::ConfigTokenizer& tokenizer,
-      size_t i);
-  size_t parseThrowOnCudaMallocOom(
-      const c10::CachingAllocator::ConfigTokenizer& tokenizer,
-      size_t i);
-  size_t parseExpandableSegmentsReserve(
-      const c10::CachingAllocator::ConfigTokenizer& tokenizer,
-      size_t i);
-  size_t parseExpandableSegmentsReserveByClass(
-      const c10::CachingAllocator::ConfigTokenizer& tokenizer,
-      size_t i);
+  using EntryParser = void (CUDAAllocatorConfig::*)(const ConfigEntry&);
+  // Maps each config key except `backend` to the function that parses it.
+  static const std::unordered_map<std::string, EntryParser>& entryParsers();
+
+  // Returns true if the backend is cudaMallocAsync.
+  bool parseAllocatorConfig(const ConfigEntry& entry);
+  void parseReleaseLockOnCudaMalloc(const ConfigEntry& entry);
+  void parsePinnedUseCudaHostRegister(const ConfigEntry& entry);
+  void parsePinnedNumRegisterThreads(const ConfigEntry& entry);
+  void parsePinnedReserveSegmentSize(const ConfigEntry& entry);
+  void parseGraphCaptureRecordStreamReuse(const ConfigEntry& entry);
+  void parsePerProcessMemoryFraction(const ConfigEntry& entry);
+  void parsePinnedFreeCatchAll(const ConfigEntry& entry);
+  void parseThrowOnCudaMallocOom(const ConfigEntry& entry);
+  void parseExpandableSegmentsReserve(const ConfigEntry& entry);
+  void parseExpandableSegmentsReserveByClass(const ConfigEntry& entry);
   // Parses a reserve value ("<fraction>" or "<n>G"). Returns nullopt on a
   // malformed or non-positive value (logged, non-fatal) so callers keep
   // defaults.
