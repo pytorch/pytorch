@@ -165,6 +165,56 @@ class CPUReproTests(TestCase):
     hw_classification = HardwareClassification.CPU
     common = check_model
 
+    def test_batch_norm_training_large_offset(self):
+        # Regression for gh-198849. The FP64 oracle also detects the forward
+        # accuracy loss on CPUs where the eager-relative same() test passes.
+        generator = torch.Generator().manual_seed(20260932)
+        x = torch.randn(2, 16, 128, 128, generator=generator) * 2 + 300
+
+        def fn(x):
+            return F.batch_norm(x, None, None, training=True)
+
+        with set_num_threads(1):
+            eager = fn(x)
+            ref = fn(x.double())
+            actual = torch.compile(fn, fullgraph=True)(x)
+
+        self.assertTrue(same(eager, actual, fp64_ref=ref))
+        eager_error = (eager.double() - ref).abs().max().item()
+        actual_error = (actual.double() - ref).abs().max().item()
+        self.assertLessEqual(actual_error, 3 * eager_error)
+
+    @parametrize("channels", (1, 64))
+    def test_batch_norm_training_range_guard(self, channels):
+        # Identical corners pass the sample check but the interior requires
+        # fallback. A unit cotangent exposes a biased saved mean in dw.
+        x = torch.zeros(1, channels, 1, 8191)
+        x[..., 0] = x[..., -1] = 2**30
+
+        def run(fn, inputs):
+            inputs = inputs.detach().requires_grad_()
+            weight = inputs.new_ones(channels, requires_grad=True)
+            bias = inputs.new_zeros(channels)
+            running_mean = inputs.new_zeros(channels)
+            running_var = inputs.new_ones(channels)
+            output = fn(
+                inputs, running_mean, running_var, weight, bias, training=True
+            )
+            (dw,) = torch.autograd.grad(output, weight, torch.ones_like(output))
+            return running_mean, dw
+
+        with set_num_threads(1):
+            eager = run(F.batch_norm, x)
+            ref = run(F.batch_norm, x.double())
+            actual = run(torch.compile(F.batch_norm, fullgraph=True), x)
+
+        for name, fp32, compiled, fp64 in zip(
+            ("running_mean", "dw"), eager, actual, ref, strict=True
+        ):
+            with self.subTest(observable=name):
+                self.assertTrue(same(fp32, compiled, fp64_ref=fp64))
+
+
     @torch._dynamo.config.patch(prefer_deferred_runtime_asserts_over_guards=True)
     def test_prefer_deferred_runtime_asserts_backed_symint_compile(self):
         def fn(x):

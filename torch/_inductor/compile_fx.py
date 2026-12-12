@@ -3290,6 +3290,11 @@ def compile_fx(
     NB: This function TAKES OWNERSHIP of the input ``model_`` and can potentially
     mutate it!  Make a copy if you need to preserve the original GraphModule.
     """
+    if decompositions is None:
+        from .fx_passes.batch_norm import rewrite_batch_norm
+
+        rewrite_batch_norm(model_)
+
     if decompositions is not None:
         get_decomp_fn: Callable[..., dict[Any, Callable[..., Any]]] = (
             _ConstantDecompTable(decompositions)

@@ -3368,6 +3368,17 @@ def randn(*args, **kwargs):
     raise AssertionError("should have been handled in replace_random.py")
 
 
+@register_lowering(inductor_prims.checked_batch_norm_anchor, type_promotion_kind=None)
+def checked_batch_norm_anchor(x):
+    from .codegen.cpp_batch_norm_anchor import CppBatchNormAnchorTemplate
+
+    x = ir.ExternKernel.realize_input(x)
+    size = x.get_size()
+    anchor_size = [1, size[1], *([1] * (len(size) - 2))]
+    layout = ir.FixedLayout(x.get_device(), x.get_dtype(), anchor_size)
+    return CppBatchNormAnchorTemplate(x, layout).generate().output_node()
+
+
 @register_lowering(inductor_prims.force_stride_order, type_promotion_kind=None)
 def inductor_force_stride_order(input_tensor, stride):
     stride_order = ir.get_stride_order(stride, V.graph.sizevars.shape_env)
