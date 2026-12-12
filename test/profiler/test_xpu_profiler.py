@@ -3,7 +3,10 @@
 
 import json
 import os
+import subprocess
+import sys
 import tempfile
+import textwrap
 import unittest
 from collections import defaultdict
 
@@ -100,6 +103,73 @@ class XpuProfilerTest(TestCase):
             self.assertTrue("xpu_runtime" in count_cats)
             self.assertTrue("xpu_driver" in count_cats)
             self.assertTrue("kernel" in count_cats)
+
+    @unittest.skipIf(not TEST_XPU, "test requires XPU")
+    def test_warmup_records_are_dropped_quietly(self):
+        # PTI already records during warmup, and Kineto drops those records as
+        # outside the profiling window. That is expected: it is only a debug
+        # note, never a warning or an error. Kineto logs to stderr, so the
+        # trace is taken in a subprocess.
+        script = textwrap.dedent(
+            """
+            import sys
+            import time
+
+            import torch
+
+            t = torch.empty(1000, dtype=torch.int, device="xpu")
+            xpu_events = []
+            if sys.argv[1:] == ["init-first"]:
+                # Kineto applies the config file on a thread it starts with the
+                # first profile; give it time before the trace that matters.
+                xpu_only = [torch.profiler.ProfilerActivity.XPU]
+                with torch.profiler.profile(activities=xpu_only):
+                    pass
+                time.sleep(1)
+
+            def ready(p):
+                xpu = torch.profiler.DeviceType.XPU
+                xpu_events.append(sum(e.device_type == xpu for e in p.events()))
+
+            schedule = torch.profiler.schedule(wait=0, warmup=1, active=1, repeat=1)
+            with torch.profiler.profile(
+                activities=[torch.profiler.ProfilerActivity.XPU],
+                schedule=schedule,
+                on_trace_ready=ready,
+            ) as p:
+                for _ in range(2):
+                    t.zero_()
+                    torch.xpu.synchronize()
+                    p.step()
+            print(xpu_events[0])
+            """
+        )
+
+        def run(*args, **env):
+            result = subprocess.run(
+                [sys.executable, "-c", script, *args],
+                capture_output=True,
+                text=True,
+                env={**os.environ, **env},
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertGreater(int(result.stdout.split()[-1]), 0)
+            return [
+                line
+                for line in result.stderr.splitlines()
+                if "the profiling window" in line
+            ]
+
+        reports = run(KINETO_LOG_LEVEL="1")
+        self.assertEqual(reports, [])
+
+        # With VLOG on, the debug note shows that the warmup records were seen.
+        with tempfile.NamedTemporaryFile("w", suffix=".conf") as config:
+            config.write("VERBOSE_LOG_LEVEL=0\n")
+            config.flush()
+            reports = run("init-first", KINETO_LOG_LEVEL="0", KINETO_CONFIG=config.name)
+        self.assertEqual(len(reports), 1, reports)
+        self.assertIn("from warmup", reports[0])
 
     @unittest.skipIf(not TEST_XPU, "test requires XPU")
     def test_profiler_overhead(self):

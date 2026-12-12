@@ -16,11 +16,14 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <functional>
 #include <iostream>
 #include <iterator>
 #include <ostream>
 #include <ranges>
+#include <unordered_map>
+#include <unordered_set>
 
 #include <fmt/format.h>
 #include <pti/pti_version.h>
@@ -69,6 +72,10 @@ void XpuptiActivityProfilerSession::toggleCollectionDynamic(const bool enable) {
 }
 
 void XpuptiActivityProfilerSession::processTrace(ActivityLogger& logger) {
+  windowCounts_ = {};
+  droppedDeviceWork_.clear();
+  droppedLaunches_.clear();
+  traceFirstError_ = errors_.size();
   traceBuffer_.span =
       libkineto::TraceSpan(profilerStartTs_, profilerEndTs_, name_);
   traceBuffer_.span.iteration = iterationCount_++;
@@ -87,6 +94,94 @@ void XpuptiActivityProfilerSession::processTrace(ActivityLogger& logger) {
     kv.second->log(logger);
   }
   userAnnotationsByStream_.clear();
+  reportErrors();
+}
+
+// errors_ holds a line per record, so it is summarized once per trace. The
+// profiler collects during warmup on purpose, so records from warmup are only a
+// debug note. Records of the profiled steps that fell outside the window are a
+// warning, and an error when they took the last device work. The other errors
+// are routine.
+void XpuptiActivityProfilerSession::reportErrors() {
+  auto& counts = windowCounts_;
+  // Device work belongs where it was launched, wherever its device time
+  // landed; without a launch record, where its device time started. A launch
+  // kept inside the window outweighs one of the same work outside it.
+  if (!droppedDeviceWork_.empty()) {
+    std::unordered_set<int64_t> dropped;
+    for (const auto& work : droppedDeviceWork_) {
+      dropped.insert(work.correlationId);
+    }
+    for (const auto& act : traceBuffer_.activities) {
+      if (isLaunch(act->type()) && dropped.contains(act->correlationId())) {
+        droppedLaunches_[act->correlationId()] = false;
+      }
+    }
+    for (const auto& work : droppedDeviceWork_) {
+      const auto launch = droppedLaunches_.find(work.correlationId);
+      const bool warmup = launch != droppedLaunches_.end()
+          ? launch->second
+          : work.startedBeforeWindow;
+      (warmup ? counts.warmup : counts.misplaced)
+          .add(work.start, work.end, true);
+    }
+  }
+  std::vector<DroppedDeviceWork>().swap(droppedDeviceWork_);
+  std::unordered_map<int64_t, bool>().swap(droppedLaunches_);
+  const auto describe = [&counts](const DroppedRecords& dropped) {
+    return fmt::format(
+        "{} of {} XPU trace records ({} of {} kernels, memory copies and "
+        "fills)",
+        dropped.records,
+        counts.records,
+        dropped.deviceWork,
+        counts.deviceWork);
+  };
+  const auto window = fmt::format(
+      "the profiling window [{}, {}] ns",
+      captureWindowStartTime_,
+      captureWindowEndTime_);
+  if (const auto& warmup = counts.warmup; warmup.records > 0) {
+    VLOG(0) << describe(warmup)
+            << " came from warmup and were dropped; their times span ["
+            << warmup.start << ", " << warmup.end << "] ns, against " << window
+            << ".";
+  }
+  if (const auto& misplaced = counts.misplaced; misplaced.records > 0) {
+    const auto summary = fmt::format(
+        "{} belong to the profiled steps but fell outside {}, and were "
+        "dropped; their times span [{}, {}] ns. The device and host clocks "
+        "may disagree, or device work was still running when the profiler "
+        "stopped.",
+        describe(misplaced),
+        window,
+        misplaced.start,
+        misplaced.end);
+    const auto deviceWorkLeft =
+        counts.deviceWork - counts.warmup.deviceWork - misplaced.deviceWork;
+    if (misplaced.deviceWork > 0 && deviceWorkLeft == 0) {
+      LOG(ERROR) << summary
+                 << " The trace has no XPU kernels, memory copies or fills"
+                 << (counts.warmup.deviceWork > 0
+                         ? fmt::format(
+                               "; {} more came from warmup.",
+                               counts.warmup.deviceWork)
+                         : std::string("."));
+    } else {
+      LOG(WARNING) << summary;
+    }
+  }
+  const auto traceErrors = std::ranges::subrange(
+      errors_.begin() + static_cast<std::ptrdiff_t>(traceFirstError_),
+      errors_.end());
+  const auto isOther = [](const std::string& error) {
+    return !error.starts_with(kOutsideWindowError);
+  };
+  if (const auto others = std::ranges::count_if(traceErrors, isOther);
+      others > 0) {
+    LOG(INFO) << others << " other XPU trace error(s), the first: "
+              << *std::ranges::find_if(traceErrors, isOther);
+  }
 }
 
 void XpuptiActivityProfilerSession::processTrace(
