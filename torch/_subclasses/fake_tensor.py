@@ -1988,6 +1988,86 @@ class _FakeTensorMeta(torch._C._TensorMeta):
         return cls is FakeTensor and is_fake_tensor(obj)
 
 
+# Backend keys that need the construction-time Meta include: every backend
+# bit except Meta, CPU and CUDA.  Built from the low
+# _dispatch_num_backends() bits of the raw DispatchKeySet; do not use
+# _dispatch_autogradother_backends, which also carries the Sparse, SparseCsr,
+# Quantized, MkldnnCPU, FPGA, Vulkan, Metal and CustomRNGKeyId functionality
+# bits and would make e.g. a SparseMeta element look like a real backend.
+def _backend_key_mask() -> int:
+    mask = (1 << torch._C._dispatch_num_backends()) - 1
+    for key in (
+        torch._C.DispatchKey.Meta,
+        torch._C.DispatchKey.CPU,
+        torch._C.DispatchKey.CUDA,
+    ):
+        mask &= ~torch._C.DispatchKeySet(key).raw_repr()
+    return mask
+
+
+_GUARDED_BACKEND_MASK = _backend_key_mask()
+
+
+def _detach_needs_meta_include(elem: object) -> bool:
+    # True when Tensor._make_subclass's detach of elem can reach a backend
+    # kernel: elem carries one of the backend bits left in _GUARDED_BACKEND_MASK
+    # (any backend except Meta, CPU and CUDA).  Including Meta makes dispatch
+    # pick <functionality>Meta instead of <functionality><Backend>, because the
+    # highest backend of the element becomes Meta.  Functionality keys that the
+    # composite explicit autograd alias covers (Sparse, SparseCsr, Quantized)
+    # resolve to a CompositeExplicitAutograd detach on their Meta key;
+    # NestedTensor is not in that alias, so a NestedTensor element with a
+    # backend bit can still fail - it is not a shape a detach sees today.
+    # A plain meta elem reaches the meta detach anyway, and a fake elem's detach
+    # goes through the fake dispatcher, never a backend kernel; forcing the
+    # include for fakes would instead trip in_kernel_invocation_manager's
+    # invariant when the construction is not itself a kernel invocation.
+    #
+    # On CPU/CUDA (and for a plain meta element) the mask clears on the first
+    # test, so that construction never reaches the fake check or the guard.  On
+    # an out-of-tree backend a plain meta element can inherit the backend key
+    # and does take the guard - that is the case the include exists for.
+    # Per construction this is one isinstance, two pybind calls
+    # (`_dispatch_keys`, `raw_repr`), one int test and, for guarded elements,
+    # one more pybind for the fake check: 2.4 us measured on an x86 CPU build.
+    # The first view through a fresh mode performs three such checks; a repeat
+    # view performs one and costs ~260 us, so the overhead stays in the low
+    # single-digit percent of one op.  Moving the gate into
+    # THPVariable_make_subclass would remove it for every _make_subclass caller
+    # (e.g. torch/nn/parameter.py); the detach in _from_meta_and_device, which
+    # the CppFakeTensorMode branch below reaches through torch/csrc/Module.cpp,
+    # is a separate site and needs its own guard.  Both are follow-ups; see the
+    # PR description.
+    # CPU and CUDA are excluded above because their detach kernels are in-tree
+    # C++; a Python `aten::detach` override registered on those keys would need
+    # the same include.
+    # The only caller already has a Tensor; the check keeps this total and is
+    # the type-narrowing point for mypy/pyrefly.
+    if not isinstance(elem, Tensor):
+        return False
+    if not (torch._C._dispatch_keys(elem).raw_repr() & _GUARDED_BACKEND_MASK):
+        return False
+    return not is_fake_tensor(elem)
+
+
+_SubclassT = TypeVar("_SubclassT", bound="Tensor")
+
+
+def _make_subclass_from_elem(
+    cls: type[_SubclassT],
+    elem: Tensor,
+    requires_grad: bool | None,
+    device: torch.device,
+) -> _SubclassT:
+    return Tensor._make_subclass(
+        cls,
+        elem,
+        elem.requires_grad if requires_grad is None else requires_grad,
+        dispatch_device=True,
+        device_for_backend_keys=device,
+    )
+
+
 class FakeTensor(Tensor, metaclass=_FakeTensorMeta):
     """
     Meta tensors give you the ability to run PyTorch code without having to
@@ -2184,13 +2264,15 @@ class FakeTensor(Tensor, metaclass=_FakeTensorMeta):
                 torch._C._set_real_tensor(out, real_tensor)
             return out  # pyrefly: ignore [bad-return]
 
-        self = Tensor._make_subclass(
-            cls,
-            elem,
-            elem.requires_grad if requires_grad is None else requires_grad,
-            dispatch_device=True,
-            device_for_backend_keys=device,
-        )
+        # THPVariable_make_subclass detaches `elem` before tagging the device
+        # keys; include Meta for the duration when that detach could reach a
+        # backend kernel, so it stays on the Meta entries.
+        # https://github.com/pytorch/pytorch/issues/196309
+        if _detach_needs_meta_include(elem):
+            with torch._C._IncludeDispatchKeyGuard(torch._C.DispatchKey.Meta):
+                self = _make_subclass_from_elem(cls, elem, requires_grad, device)
+        else:
+            self = _make_subclass_from_elem(cls, elem, requires_grad, device)
         if not fake_mode._allow_unsafe_data_ptr_access:
             torch._C._set_throw_on_mutable_data_ptr(self)
         else:
