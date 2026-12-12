@@ -5,21 +5,17 @@ import sys
 import torch
 from torch.distributed._shard import sharded_tensor
 from torch.distributed._shard.sharding_spec import ChunkShardingSpec
-from torch.testing._internal.common_distributed import (
-    requires_accelerator_dist_backend,
-    skip_if_lt_x_gpu,
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    run_tests,
+    TEST_WITH_DEV_DBG_ASAN,
 )
-from torch.testing._internal.common_utils import run_tests, TEST_WITH_DEV_DBG_ASAN
 from torch.testing._internal.distributed._shard.sharded_tensor import (
     ShardedTensorTestBase,
     with_comms,
 )
 
-
-device_type = (
-    acc.type if (acc := torch.accelerator.current_accelerator(True)) else "cpu"
-)
-backend = torch.distributed.get_default_backend_for_device(device_type)
 
 if TEST_WITH_DEV_DBG_ASAN:
     print(
@@ -32,11 +28,12 @@ if TEST_WITH_DEV_DBG_ASAN:
 class TestShardedTensorNNInit(ShardedTensorTestBase):
     """Testing torch.nn.init functions for ShardedTensor"""
 
-    @with_comms(backend=backend)
-    @skip_if_lt_x_gpu(4)
-    @requires_accelerator_dist_backend(["nccl", "xccl"])
-    def test_init_sharded_tensor_with_uniform(self):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @with_comms(init_rpc=False)
+    def test_init_sharded_tensor_with_uniform(self, device):
         """Test torch.nn.init.uniform_(ShardedTensor, a, b)"""
+        device_type = torch.device(device).type
 
         spec = ChunkShardingSpec(
             dim=0,
@@ -65,11 +62,10 @@ class TestShardedTensorNNInit(ShardedTensorTestBase):
         torch.nn.init.uniform_(local_tensor_clone, a=a, b=b)
         self.assertEqual(local_tensor_clone, st.local_shards()[0].tensor)
 
-    @with_comms(backend=backend)
-    @skip_if_lt_x_gpu(4)
-    @requires_accelerator_dist_backend(["nccl", "xccl"])
-    def test_init_sharded_tensor_with_normal(self):
+    @with_comms(init_rpc=False)
+    def test_init_sharded_tensor_with_normal(self, device):
         """Test torch.nn.init.normal_(ShardedTensor, mean, std)"""
+        device_type = torch.device(device).type
 
         spec = ChunkShardingSpec(
             dim=0,
@@ -98,11 +94,10 @@ class TestShardedTensorNNInit(ShardedTensorTestBase):
         torch.nn.init.normal_(local_tensor_clone, mean=mean, std=std)
         self.assertEqual(local_tensor_clone, st.local_shards()[0].tensor)
 
-    @with_comms(backend=backend)
-    @skip_if_lt_x_gpu(4)
-    @requires_accelerator_dist_backend(["nccl", "xccl"])
-    def test_init_sharded_tensor_with_kaiming_uniform(self):
-        """Test torch.nn.init.kaiming_uniform_(ShardedTensor, a, mode, nonlinearit)"""
+    @with_comms(init_rpc=False)
+    def test_init_sharded_tensor_with_kaiming_uniform(self, device):
+        """Test torch.nn.init.kaiming_uniform_(ShardedTensor, a, mode, nonlinearity)"""
+        device_type = torch.device(device).type
 
         spec = ChunkShardingSpec(
             dim=0,
@@ -132,6 +127,14 @@ class TestShardedTensorNNInit(ShardedTensorTestBase):
             local_tensor_clone, a=a, mode=mode, nonlinearity=nonlinearity
         )
         self.assertEqual(local_tensor_clone, st.local_shards()[0].tensor)
+
+
+instantiate_device_type_tests(
+    TestShardedTensorNNInit,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
+)
 
 
 if __name__ == "__main__":
