@@ -15,11 +15,11 @@ from torch.distributed._tools.ilp_utils import (
 from torch.distributed._tools.mem_tracker import _ModState, MemTracker
 from torch.distributed._tools.runtime_estimator import RuntimeEstimator
 from torch.distributed._tools.sac_estimator import SACEstimator, SACStats
+from torch.nn.attention import sdpa_kernel, SDPBackend
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     run_tests,
-    skipIfXpu,
     TestCase,
 )
 from torch.testing._internal.distributed._tensor.common_dtensor import (
@@ -142,7 +142,15 @@ class TestSACILP(TestCase):
 
     def _collect_module_info_with_fake_tensor_mode(self, device) -> ModuleInfo:
         device = torch.device(device)
-        with FakeTensorMode():
+        # Pin the SDPA backend for the same reason setUp pins self.gpu_type:
+        # the activation memory the estimators see depends on which fused
+        # attention kernel the accelerator offers for this model's non-zero
+        # dropout_p -- CUDA picks flash, XPU has none and falls back to math,
+        # which saves the whole (bsz, n_heads, seq, seq) score matrix and more
+        # than doubles the estimate. The math decomposition is device-agnostic,
+        # so pinning it makes the memory budgets below mean the same thing on
+        # every accelerator.
+        with sdpa_kernel([SDPBackend.MATH]), FakeTensorMode():
             model, optimizer, inp = self._init_model_input_optimizer(device)
             mem_tracker = self._run_and_get_memTracker(model, optimizer, inp)
             runtime_estimator = self._run_and_get_runtime_estimator(
@@ -159,10 +167,6 @@ class TestSACILP(TestCase):
         return mod_info
 
     @unittest.skipIf(not HAS_PULP, "pulp package not installed")
-    @skipIfXpu(
-        msg="roofline runtime estimation is not enabled for xpu: "
-        "https://github.com/intel/torch-xpu-ops/issues/2340"
-    )
     def test_sac_ilp_case1(self, device):
         """
         This is a case where the memory budget is either binding or too tight,
@@ -171,7 +175,9 @@ class TestSACILP(TestCase):
         mod_info = self._collect_module_info_with_fake_tensor_mode(device)
         g = parse_module_info(mod_info)
 
-        memory_budget = 1.6
+        # Under the pinned math-SDPA profile the ILP is infeasible below
+        # ~2.0 GiB and stops needing AC above ~6.0 GiB.
+        memory_budget = 3.0
         budget_bytes = round(memory_budget * (2**30))
 
         baseline_peak_mem, _ = get_peak_memory_runtime_baseline(g)
@@ -206,10 +212,6 @@ class TestSACILP(TestCase):
             )
 
     @unittest.skipIf(not HAS_PULP, "pulp package not installed")
-    @skipIfXpu(
-        msg="roofline runtime estimation is not enabled for xpu: "
-        "https://github.com/intel/torch-xpu-ops/issues/2340"
-    )
     def test_sac_ilp_case2(self, device):
         """
         This is a case where the memory budget is not binding, meaning that no
@@ -218,7 +220,7 @@ class TestSACILP(TestCase):
         mod_info = self._collect_module_info_with_fake_tensor_mode(device)
         g = parse_module_info(mod_info)
         ac_decisions, recomputation_time, peak_mem = sac_milp(
-            g, memory_budget=2.4, world_size=4
+            g, memory_budget=7.0, world_size=4
         )
         self.assertDictEqual(ac_decisions, {})
         self.assertEqual(recomputation_time, 0)
