@@ -93,7 +93,11 @@ class ShapePropagationOpsHandler:
         from torch._inductor.codegen.triton import TritonKernel
 
         if isinstance(V.kernel, TritonKernel):
-            ndim = V.kernel.triton_tensor_ndim()
+            ndim = (
+                2
+                if V.kernel._use_xpu_native_matmul_2d_epilogue()
+                else V.kernel.triton_tensor_ndim()
+            )
             return tuple([1] * ndim)
         else:
             return ()

@@ -871,8 +871,16 @@ class BlockDescriptorOptions:
             broadcasting_dims = self.stride_sorter.revert(self.broadcasting_dims)
 
         # Reshape to add singletons.
+        z0_block_sym = TritonSymbols.block_sizes[SymT.Z0_BLOCK]
+        has_sliced_z0 = (
+            isinstance(self, TensorDescriptorOptions)
+            and self.sliced_base_offset is not None
+        )
         pre_broadcast_shape = [
-            sympy.S.One if is_broadcasting else dim
+            sympy.S.One
+            if is_broadcasting
+            or (has_sliced_z0 and not for_store and dim == z0_block_sym)
+            else dim
             for dim, is_broadcasting in zip(broadcast_shape, broadcasting_dims)
         ]
         value = apply_reshape(value, initial_shape, pre_broadcast_shape)
@@ -922,8 +930,34 @@ class BlockDescriptorOptions:
                 if for_store
                 else self.stride_sorter.revert_sort_idx
             )
-            value = f"tl.trans({value}, {permute_dims})"
-            current_shape = [current_shape[i] for i in permute_dims]
+            # On XPU native_matmul, if the permutation only reorders unit-size
+            # dimensions, the underlying element order is unchanged: reshape
+            # directly instead of emitting a tl.trans (which blocks XPU 2D
+            # block-IO lowering).
+            permuted_shape = [current_shape[i] for i in permute_dims]
+            skip_unit_trans = False
+            if (
+                V.kernel.is_native_matmul
+                and V.graph.get_current_device_or_throw().type == "xpu"
+            ):
+
+                def _is_unit_dim(d: sympy.Expr | int | str) -> bool:
+                    return sizevars.statically_known_equals(d, 1) or (
+                        has_sliced_z0 and d == z0_block_sym
+                    )
+
+                non_unit_before = [
+                    i for i, d in enumerate(current_shape) if not _is_unit_dim(d)
+                ]
+                non_unit_after = [
+                    i for i in permute_dims if not _is_unit_dim(current_shape[i])
+                ]
+                skip_unit_trans = non_unit_before == non_unit_after
+            if skip_unit_trans:
+                value = apply_reshape(value, current_shape, permuted_shape)
+            else:
+                value = f"tl.trans({value}, {permute_dims})"
+                current_shape = permuted_shape
             old_shape = (
                 self.broadcast_shape
                 if for_store
@@ -937,6 +971,53 @@ class BlockDescriptorOptions:
 
 @dataclasses.dataclass
 class TensorDescriptorOptions(BlockDescriptorOptions):
+    # Optional (offset_expr, stride_expr) folded into the descriptor base pointer
+    # when a rank-3 XPU native_matmul descriptor slices out its unit Z0_BLOCK dim
+    # to emit a native rank-2 descriptor (Xe2 2D block IO only lowers [1, H, W],
+    # not middle-unit [H, 1, W]).
+    sliced_base_offset: tuple[sympy.Expr, sympy.Expr] | None = None
+
+    def slice_xpu_unit_batch_dim(
+        self,
+        range_trees: list[IterationRangesRoot],
+        max_block_fn: Callable[[str], int],
+    ) -> bool:
+        """Fold a unit Z0_BLOCK outer dim of a rank-3 descriptor into the base
+        pointer so Triton XPU always receives a native rank-2 descriptor."""
+        if self.can_lift or len(self.shape) != 3:
+            return False
+        fixed = V.kernel.fixed_config
+        if fixed is not None and "Z0_BLOCK" in fixed and fixed["Z0_BLOCK"] != 1:
+            return False
+        z0_tree = next((t for t in range_trees if t.prefix == "z0_"), None)
+        if z0_tree is None or V.kernel.needs_yz_grid_overflow(z0_tree):
+            return False
+
+        z0_block = TritonSymbols.get_block_size(z0_tree)
+        z0_offset = TritonSymbols.get_block_offset(z0_tree)
+        sizevars = V.graph.sizevars
+
+        z_dim = None
+        for idx in (0, 1):
+            if (
+                self.block_shape[idx] == z0_block
+                and self.offsets[idx] == z0_offset
+                and sizevars.statically_known_equals(self.shape[idx], z0_tree.numel)
+            ):
+                z_dim = idx
+                break
+        if z_dim is None:
+            return False
+
+        self.sliced_base_offset = (z0_offset, self.strides[z_dim])
+        self.params = self.params.remove_dims([i == z_dim for i in range(3)])
+        try:
+            self.order = utils.argsort_sym(V.graph._shape_env, self.params.strides)
+        except AssertionError:
+            self.order = list(reversed(range(len(self.params.strides))))
+        self.compute_boundary_check(max_block_fn, range_trees)
+        return True
+
     def format_offsets(self) -> str:
         offsets = [V.kernel.index_to_str(offset) for offset in self.offsets]
         if V.kernel.index_dtype != "tl.int32":
@@ -956,12 +1037,17 @@ class TensorDescriptorOptions(BlockDescriptorOptions):
         """
 
         f = V.kernel.index_to_str
+        base = (
+            f"{name} + ({f(self.constant_offset)})"
+            if self.constant_offset != 0
+            else name
+        )
+        if self.sliced_base_offset is not None:
+            z_off, z_stride = self.sliced_base_offset
+            batch_term = f"({f(z_off)}).to(tl.int64) * ({f(z_stride)})"
+            base = f"{base} + {batch_term}"
         args = [
-            (
-                f"{name} + ({f(self.constant_offset)})"
-                if self.constant_offset != 0
-                else name
-            ),
+            base,
             f"shape={f(self.shape)}",
             f"strides={f(self.strides)}",
             f"block_shape={f(self.block_shape)}",
@@ -1598,6 +1684,17 @@ class TritonOverrides(OpOverrides):
             out_dtype = triton_compute_type(dtype)
         else:
             out_dtype = triton_store_type(dtype)
+            # In native_matmul, direct bf16/fp16 loads are upcast to fp32 by
+            # codegen_upcast_to_fp32 and immediately downcast back to bf16/fp16
+            # for tl.dot. Fold the roundtrip back to the original load CSE var
+            # so descriptor loads flow directly into tl.dot with 2D block IO.
+            if (
+                V.kernel.is_native_matmul
+                and isinstance(x, CSEVariable)
+                and (raw := V.kernel._native_matmul_upcast_source.get(x)) is not None
+                and raw.dtype == dtype
+            ):
+                return raw
 
         # Triton cannot cast integers to any fp8 type directly, so go through float32.
         if (
@@ -1863,7 +1960,10 @@ class TritonOverrides(OpOverrides):
                 return False
 
             # Skip if the variable is already zeroed outside the mask
-            # (e.g., from tl.load(..., other=0.0))
+            # (e.g., from tl.load(..., other=0.0) or tensor descriptor loads,
+            # which hardware zero-pad out of bounds).
+            if var in V.kernel._native_matmul_zero_padded_loads:
+                return False
             # TODO : track the value of outside of mask region with cse
             for k, v in V.kernel.cse._cache.items():
                 if v == var and "tl.load" in k and "other=0.0" in k:
@@ -1926,6 +2026,31 @@ class TritonOverrides(OpOverrides):
 
             TODO : eventually we want to remove this function when lazy broadcasting arrives
             """
+
+            # Normalize sympy symbols (e.g. from TensorDescriptorOptions) to strings.
+            initial_shape = triton_shape_dims(initial_shape)
+
+            # Fast path for direct tensor-descriptor loads: use the raw loaded
+            # tile directly (or with a single reshape/transpose) instead of
+            # routing through a 3D/4D transposed intermediate, which breaks XPU
+            # 2D block-IO lowering.
+            if (
+                isinstance(value, CSEVariable)
+                and (raw := V.kernel._native_matmul_desc_raw.get(value)) is not None
+                and raw.shape is not None
+            ):
+                raw_shape = triton_shape_dims(raw.shape)
+                if raw_shape == final_shape:
+                    return str(raw)
+                if raw_shape in (["1", *final_shape], [Z0_BLOCK, *final_shape]):
+                    return f"tl.reshape({raw}, ({final_shape[0]}, {final_shape[1]}))"
+                if raw_shape == [final_shape[1], final_shape[0]]:
+                    return f"tl.trans({raw})"
+                if raw_shape in (
+                    ["1", final_shape[1], final_shape[0]],
+                    [Z0_BLOCK, final_shape[1], final_shape[0]],
+                ):
+                    return f"tl.trans(tl.reshape({raw}, ({final_shape[1]}, {final_shape[0]})))"
 
             # Triton 3d dot is slower than 2d dot, so we want to keep block shape in 2d
             # by fixing Z0_BLOCK=1 in the autotune config
@@ -2708,7 +2833,11 @@ class TritonKernelOverrides(TritonOverrides):
         # NOTE: Cannot use shape=[] as it's not supported by triton-rocm
         # We could use shape=[1] instead but starting with the correct
         # ndim avoids extra `tt.expand_dim` ops appearing in the triton IR.
-        ndim = V.kernel.triton_tensor_ndim()
+        ndim = (
+            2
+            if V.kernel._use_xpu_native_matmul_2d_epilogue()
+            else V.kernel.triton_tensor_ndim()
+        )
         shape = [1] * ndim
         return cls._shaped_constant(value, dtype, shape=shape)
 
@@ -2755,7 +2884,45 @@ class TritonKernelOverrides(TritonOverrides):
             var.index_expr = V.graph.sizevars.remove_precomputed_replacements(
                 indexing.index
             )
+        if (
+            V.kernel._use_xpu_native_matmul_2d_epilogue()
+            and var.shape is not None
+            and len(var.shape) == 3
+            and str(var.shape[2]) == "1"
+        ):
+            shape_2d = tuple(var.shape[:2])
+            reshaped_expr = triton_reshape(str(var), list(var.shape), list(shape_2d))
+            var_2d = V.kernel.cse.generate(
+                V.kernel.compute,
+                reshaped_expr,
+                dtype=var.dtype,
+                bounds=var.bounds,
+                shape=shape_2d,
+            )
+            var_2d.mask_vars = var.mask_vars
+            var_2d.index_expr = var.index_expr
+            return var_2d
         return var
+
+    @classmethod
+    def indirect_indexing(cls, var, size, check=True, wrap_neg=True):
+        if (
+            V.kernel._use_xpu_native_matmul_2d_epilogue()
+            and isinstance(var, CSEVariable)
+            and var.shape is not None
+            and len(var.shape) == 2
+        ):
+            var_3d = V.kernel.cse.generate(
+                V.kernel.compute,
+                f"{var}[:, :, None]",
+                dtype=var.dtype,
+                bounds=var.bounds,
+                shape=(*var.shape, 1),
+            )
+            var_3d.mask_vars = var.mask_vars
+            var_3d.zero_in_autotune_block = var.zero_in_autotune_block
+            var = var_3d
+        return sympy_index_symbol(str(var))
 
     @classmethod
     def value_expr(cls, expr, dtype):
@@ -2836,7 +3003,23 @@ class TritonKernelOverrides(TritonOverrides):
 
         value = None if need_where else other
 
-        with V.kernel.mask_loads(mask, value=value) as new_mask:
+        load_mask = mask
+        if (
+            V.kernel._use_xpu_native_matmul_2d_epilogue()
+            and isinstance(mask, CSEVariable)
+            and mask.shape is not None
+            and len(mask.shape) == 2
+        ):
+            load_mask = V.kernel.cse.generate(
+                V.kernel.compute,
+                f"{mask}[:, :, None]",
+                dtype=mask.dtype,
+                bounds=mask.bounds,
+                shape=(*mask.shape, 1),
+            )
+            load_mask.mask_vars = mask.mask_vars
+
+        with V.kernel.mask_loads(load_mask, value=value) as new_mask:
             result = body()
 
         if need_where:
@@ -2851,7 +3034,25 @@ class TritonKernelOverrides(TritonOverrides):
                 dtype=result.dtype,
                 shape=result.shape,
             )
-            ret = ops.where(new_mask, result, other)
+            where_mask = new_mask
+            if (
+                isinstance(new_mask, CSEVariable)
+                and new_mask.shape is not None
+                and len(new_mask.shape) == 3
+                and str(new_mask.shape[2]) == "1"
+                and result.shape is not None
+                and len(result.shape) == 2
+            ):
+                shape_2d = tuple(new_mask.shape[:2])
+                where_mask = V.kernel.cse.generate(
+                    V.kernel.compute,
+                    triton_reshape(str(new_mask), list(new_mask.shape), list(shape_2d)),
+                    dtype=new_mask.dtype,
+                    bounds=new_mask.bounds,
+                    shape=shape_2d,
+                )
+                where_mask.mask_vars = new_mask.mask_vars
+            ret = ops.where(where_mask, result, other)
         else:
             ret = result
 
@@ -3218,10 +3419,27 @@ class TMACompatibilityChecker:
         self._gfx1250_cache = (device, capable)
         return capable
 
+    def _is_xpu_native_matmul_descriptor_eligible(self, device: torch.device) -> bool:
+        """Whether this access qualifies for XPU Xe2+ tensor descriptors in
+        native_matmul kernels without requiring the global use_tensor_descriptor
+        flag (which also affects pointwise/reduction kernels)."""
+        if (
+            device.type != "xpu"
+            or not self.kernel.is_native_matmul
+            or self.kernel.override_tensor_descriptor is False
+            or self.dtype not in (torch.bfloat16, torch.float16)
+            or not has_triton_stable_tma_api()
+        ):
+            return False
+        from torch.xpu._utils import get_xpu_arch, XPUArch
+
+        return get_xpu_arch(device) >= XPUArch.Xe2
+
     # Also see Note: TMA API Restrictions for the below
     def can_use_tma(
         self,
     ) -> bool:
+        """Return whether this load or store can use Triton tensor descriptors."""
         if self.force:
             return True
 
@@ -3253,17 +3471,22 @@ class TMACompatibilityChecker:
         # requires ROCm >= 7.14, gfx1250, and has_triton_amd_tdm_device, which
         # imports the same triton.language.make_tensor_descriptor.
         gfx1250_capable = self._gfx1250_capable(device)
-        if not gfx1250_capable and not (
-            (
+        xpu_native_mm = self._is_xpu_native_matmul_descriptor_eligible(device)
+        if (
+            not gfx1250_capable
+            and not xpu_native_mm
+            and not (
                 (
-                    device_type == "cuda"
-                    and torch.cuda.get_device_capability()[0] >= 9
-                    and config.assume_aligned_inputs
+                    (
+                        device_type == "cuda"
+                        and torch.cuda.get_device_capability()[0] >= 9
+                        and config.assume_aligned_inputs
+                    )
+                    or device_type == "xpu"
                 )
-                or device_type == "xpu"
+                and self.kernel.tensor_descriptor_enabled
+                and has_triton_stable_tma_api()
             )
-            and self.kernel.tensor_descriptor_enabled
-            and has_triton_stable_tma_api()
         ):
             log.debug(
                 "%s Requires use_tensor_descriptor=True and a supported backend: "
@@ -3334,10 +3557,10 @@ class TMACompatibilityChecker:
         # sizes, which use_triton_tma_template already range-checks.
         if self.force:
             return True
-        if (
-            not self.for_store
-            or self.buffer_name is None
-            or V.graph.get_current_device_or_throw().type != "cuda"
+        device = V.graph.get_current_device_or_throw()
+        xpu_native_mm = self._is_xpu_native_matmul_descriptor_eligible(device)
+        if self.buffer_name is None or (
+            not xpu_native_mm and (not self.for_store or device.type != "cuda")
         ):
             return False
 
@@ -3478,6 +3701,52 @@ class TMACompatibilityChecker:
             if not _descriptor_shape_fits_in_int32(shape):
                 log.debug(
                     "%s TDM descriptor dimensions must fit in int32. Shape is: %s",
+                    self.failed_debug_prefix,
+                    shape,
+                )
+                return False
+
+        if self._is_xpu_native_matmul_descriptor_eligible(device):
+            # Xe2 2D/3D block descriptors require rank 2-3, int32 dims,
+            # non-negative strides, and a 4-byte aligned logical inner extent
+            # (rejects sliced odd-K/inner bf16/fp16 tensors).
+            shape = [
+                (
+                    V.graph.sizevars.remove_precomputed_replacements(sz)
+                    if isinstance(sz, sympy.Expr)
+                    else sz
+                )
+                for sz in block_params.shape
+            ]
+            if not 2 <= len(shape) <= 3:
+                return False
+            if not _descriptor_shape_fits_in_int32(shape):
+                return False
+            if not all(
+                V.graph.sizevars.statically_known_geq(st, 0) for st in strides[:-1]
+            ):
+                return False
+            # Xe2 2D block loads require >= 64-byte surface pitch on outer
+            # strides (pitch < 64B, e.g. fp16 N=16 -> 32B, misreads rows) and
+            # a 4-byte aligned logical inner extent.
+            if not all(
+                V.graph.sizevars.statically_known_geq(
+                    st * self.dtype.itemsize, sympy.Integer(64)
+                )
+                for st in strides[:-1]
+            ):
+                log.debug(
+                    "%s XPU 2D block descriptors require >= 64-byte outer stride pitch. Strides: %s",
+                    self.failed_debug_prefix,
+                    strides,
+                )
+                return False
+            if not V.graph.sizevars.statically_known_equals(
+                ModularIndexing(shape[-1] * self.dtype.itemsize, 1, sympy.Integer(4)),
+                sympy.Integer(0),
+            ):
+                log.debug(
+                    "%s XPU 2D block descriptors require 4-byte aligned inner dim width. Shape: %s",
                     self.failed_debug_prefix,
                     shape,
                 )
@@ -3848,6 +4117,16 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         self._host_tma_non_materializable_buffers: OrderedSet[str] | None = None
         self._host_tma_descriptor_buffers: dict[str, OrderedSet[str]] = {}
         self._device_tma_buffers: OrderedSet[str] = OrderedSet()
+        # Native-matmul tracking: fold redundant bf16/fp16 -> fp32 -> bf16/fp16
+        # casts, preserve direct descriptor tiles for tl.dot, and skip redundant
+        # tl.where zeroing on hardware-zero-padded descriptor loads.
+        self._native_matmul_upcast_source: dict[CSEVariable, CSEVariable] = {}
+        self._native_matmul_desc_raw: dict[CSEVariable, CSEVariable] = {}
+        self._native_matmul_zero_padded_loads: OrderedSet[CSEVariable] = OrderedSet()
+        self._native_matmul_dot_acc: dict[CSEVariable, CSEVariable] = {}
+        self._has_xpu_native_matmul_2d_dot = False
+        self._disable_xpu_native_matmul_2d_dot = False
+        self._emitted_xpu_mm_swizzle = False
         self.hint_override = hint_override
         # Set on mix-order split-size candidates: the benchmark module then also
         # times the wrapper's finish of the partials (see
@@ -3972,6 +4251,36 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
 
     def triton_tensor_ndim(self) -> int:
         return sum(int(tree.tensor_dim is not None) for tree in self.range_trees)
+
+    def _has_indirect_indexing_nodes(self) -> bool:
+        for item in self.features.node_schedule:
+            if isinstance(item, SchedulerNode):
+                if getattr(item._body, "indirect_vars", None):
+                    return True
+                for dep in item.read_writes.reads_and_writes():
+                    dep_index = getattr(dep, "index", None)
+                    if dep_index is not None and any(
+                        symbol_is_type(s, (SymT.TMP, SymT.INDIRECT))
+                        for s in dep_index.free_symbols
+                    ):
+                        return True
+        return False
+
+    def _use_xpu_native_matmul_2d_epilogue(self) -> bool:
+        """Keep 2D XPU native_matmul post-dot epilogues in rank-2 [YBLOCK, XBLOCK].
+
+        Promoting the 2D dot accumulator to rank-3 [YBLOCK, XBLOCK, 1] and later
+        reshaping back to [YBLOCK, XBLOCK] for a 2D tensor-descriptor store forces
+        Triton-XPU onto 64-128 KB SLM staging. Keeping post-dot epilogue ops in
+        rank-2 avoids that reshape and keeps SLM usage at 0.
+        """
+        return (
+            self.is_native_matmul
+            and not self.inside_reduction
+            and self._has_xpu_native_matmul_2d_dot
+            and V.graph.get_current_device_or_throw().type == "xpu"
+            and len(self.dense_size_list()) == 3
+        )
 
     def indexing_size_str(self, i: int) -> str:
         sizes = ["None"] * self.triton_tensor_ndim()
@@ -4215,6 +4524,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             has_triton_stable_tma_api()
             and self.host_side_tma_enabled
             and indexing.constant_offset == 0
+            and indexing.sliced_base_offset is None
             and (static_dims or not indexing.can_lift)
             and var not in self._host_tma_non_materializable
             and self._is_host_tma_materializable(indexing, dtype)
@@ -4861,6 +5171,21 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                         options
                     ):
                         return None
+                    # In native_matmul, a descriptor whose matched dims outnumber
+                    # the kernel's range trees (e.g. match_mod_div_block splitting
+                    # a transposed reduction axis) cannot use implicit broadcast
+                    # and would materialize the orthogonal X/Y block dim into a
+                    # tl.dot operand.
+                    if (
+                        self.is_native_matmul
+                        and any(options.broadcasting_dims)
+                        and len(options.broadcast_shape) != len(options.final_shape)
+                    ):
+                        return None
+                    if tma_compatibility_checker._is_xpu_native_matmul_descriptor_eligible(
+                        V.graph.get_current_device_or_throw()
+                    ):
+                        options.slice_xpu_unit_batch_dim(range_trees, self.max_block)
 
                 return options
 
@@ -5178,6 +5503,70 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         return block_descriptor, other
 
     def codegen_block_ptr_store_line(self, name, indexing, block_ptr, value, other=""):
+        """Generate a Triton block-pointer or tensor-descriptor store line."""
+        # workaround https://github.com/triton-lang/triton/issues/2814
+        # For inplace-mutated buffers, the block pointer element type comes from
+        # the actual tensor (input buffer), which may differ from the graph dtype
+        # (e.g., _to_copy produces fp32 values stored into a bf16 gradient buffer).
+        store_dtype = V.graph.get_dtype(name)
+        if name in self.args.inplace_buffers:
+            buf = self.args.inplace_buffers[name]
+            if not isinstance(buf, RemovedArg):
+                store_dtype = V.graph.get_dtype(buf.other_names[0])
+
+        # On XPU, casting the fp32 accumulator to bf16/fp16 *before* reshaping
+        # into a rank-2/3 descriptor tile unlocks 2D block stores instead of
+        # falling back to SLM staging + scatter stores.
+        pre_cast_xpu_desc = (
+            self.is_native_matmul
+            and isinstance(indexing, TensorDescriptorOptions)
+            and V.graph.get_current_device_or_throw().type == "xpu"
+        )
+        direct_xpu_store = False
+        if (
+            pre_cast_xpu_desc
+            and isinstance(value, CSEVariable)
+            and value.shape is not None
+        ):
+            val_dims = triton_shape_dims(value.shape)
+            if indexing.stride_sorter.is_identity:
+                direct_xpu_store = val_dims == triton_shape_dims(
+                    indexing.block_shape
+                ) or (
+                    len(val_dims) == len(indexing.final_shape)
+                    and all(
+                        v_dim == f_dim or (v_dim == "1" and f_dim == "Z0_BLOCK")
+                        for v_dim, f_dim in zip(
+                            val_dims, triton_shape_dims(indexing.final_shape)
+                        )
+                    )
+                )
+            elif indexing.sliced_base_offset is not None:
+                direct_xpu_store = [
+                    d for d in val_dims if d not in ("1", "Z0_BLOCK")
+                ] == triton_shape_dims(indexing.block_shape)
+        if direct_xpu_store:
+            # Cast the 2D accumulator directly before any rank promotion/reshape
+            # and without tl.broadcast_to (which blocks XPU 2D block stores).
+            acc_val = self._native_matmul_dot_acc.get(value, value)
+            casted = f"{acc_val}.to({triton_store_type(store_dtype)})"
+            src_shape = (
+                acc_val.shape if acc_val.shape is not None else indexing.final_shape
+            )
+            reshaped = triton_reshape(
+                casted, list(src_shape), list(indexing.block_shape)
+            )
+            return self.codegen_descriptor_store_line(block_ptr, indexing, reshaped)
+        if (
+            isinstance(value, CSEVariable)
+            and value.shape is not None
+            and len(value.shape) == 2
+            and len(indexing.final_shape) == 3
+        ):
+            value = f"{value}[:, :, None]"
+        if pre_cast_xpu_desc:
+            value = f"{value}.to({triton_store_type(store_dtype)})"
+
         # Stores require an explicit broadcast. We do this in two phases:
         #  1. Broadcast the operand to the final shape of the range trees, e.g. [Z0_BLOCK,
         #     YBLOCK, XBLOCK]. This protects against implicit broadcasting from loads.
@@ -5214,16 +5603,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             for_store=True,
         )
 
-        # workaround https://github.com/triton-lang/triton/issues/2814
-        # For inplace-mutated buffers, the block pointer element type comes from
-        # the actual tensor (input buffer), which may differ from the graph dtype
-        # (e.g., _to_copy produces fp32 values stored into a bf16 gradient buffer).
-        store_dtype = V.graph.get_dtype(name)
-        if name in self.args.inplace_buffers:
-            buf = self.args.inplace_buffers[name]
-            if not isinstance(buf, RemovedArg):
-                store_dtype = V.graph.get_dtype(buf.other_names[0])
-        value = f"{value}.to({triton_store_type(store_dtype)})"
+        if not pre_cast_xpu_desc:
+            value = f"{value}.to({triton_store_type(store_dtype)})"
         if isinstance(indexing, BlockPtrOptions):
             return f"tl.store({block_ptr}, {value}{other})"
         return self.codegen_descriptor_store_line(block_ptr, indexing, value)
@@ -5950,6 +6331,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
 
         append_broadcast = None
         shape: BlockShapeType = None
+        native_mm_desc_info: tuple[str, torch.dtype] | None = None
 
         if should_unwrap_unspec_arg(name):
             line = var
@@ -5969,15 +6351,44 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 )
                 if isinstance(indexing, BlockPtrOptions):
                     line = f"tl.load({block_descriptor}{other}{ep}{cachemod})"
+                    line, shape = indexing.codegen_broadcast_and_reshape(
+                        line,
+                        indexing.block_shape,
+                        indexing.final_shape,
+                        allow_implicit=True,
+                        for_store=False,
+                    )
+                elif (
+                    self.is_native_matmul
+                    and dtype in (torch.float16, torch.bfloat16)
+                    and V.graph.get_current_device_or_throw().type == "xpu"
+                ):
+                    # Defer reshape/transpose and fp32 upcast to separate CSE
+                    # vars so direct tl.dot consumers can use the raw descriptor
+                    # tile directly without breaking XPU 2D block-IO lowering.
+                    desc_load_expr = self.codegen_descriptor_load_line(
+                        block_descriptor, indexing
+                    )
+                    native_mm_desc_info = (desc_load_expr, dtype)
+                    line = desc_load_expr
                 else:
                     line = self.codegen_descriptor_load_line(block_descriptor, indexing)
-                line, shape = indexing.codegen_broadcast_and_reshape(
-                    line,
-                    indexing.block_shape,
-                    indexing.final_shape,
-                    allow_implicit=True,
-                    for_store=False,
-                )
+                    desc_target_shape = (
+                        indexing.final_shape[:-1]
+                        if (
+                            self._use_xpu_native_matmul_2d_epilogue()
+                            and len(indexing.final_shape) == 3
+                            and str(indexing.final_shape[2]) == "1"
+                        )
+                        else indexing.final_shape
+                    )
+                    line, shape = indexing.codegen_broadcast_and_reshape(
+                        line,
+                        indexing.block_shape,
+                        desc_target_shape,
+                        allow_implicit=True,
+                        for_store=False,
+                    )
             elif is_sympy_integer_like(original_index):
                 self._reject_if_template_host_tma(var)
                 self._host_tma_non_materializable.add(var)
@@ -5995,18 +6406,19 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                     index_str, shape = indexing.index_str, indexing.load_block_shape()
                 line = f"tl.load({var} + ({index_str}), {indexing.mask_str}{ep}{other}{cachemod})"
 
-            if (
-                dtype in (torch.float16, torch.bfloat16)
-                and config.triton.codegen_upcast_to_fp32
-            ):
-                line += ".to(tl.float32)"
-                dtype = torch.float32
-            if dtype == torch.bool and torch.version.hip is None:
-                # Workaround for https://github.com/triton-lang/triton/issues/2151
-                # tl.load returns int8 when loading from pointer to int1
-                # NOTE: Currently causes hangs on bool UTs for ROCm
-                line += ".to(tl.int1)"
-                dtype = torch.bool
+            if native_mm_desc_info is None:
+                if (
+                    dtype in (torch.float16, torch.bfloat16)
+                    and config.triton.codegen_upcast_to_fp32
+                ):
+                    line += ".to(tl.float32)"
+                    dtype = torch.float32
+                if dtype == torch.bool and torch.version.hip is None:
+                    # Workaround for https://github.com/triton-lang/triton/issues/2151
+                    # tl.load returns int8 when loading from pointer to int1
+                    # NOTE: Currently causes hangs on bool UTs for ROCm
+                    line += ".to(tl.int1)"
+                    dtype = torch.bool
 
         load_buffer = self.get_load_buffer(indexing)
         # Read-after-write companion to the #1615 guard in store(). If we read
@@ -6019,9 +6431,69 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         ):
             load_buffer.writeline(DeferredLine(name, "tl.debug_barrier()"))
         self._handle_pdl_before_access(load_buffer, name)
-        result_var = self.cse.generate(
-            load_buffer, make_line(line), dtype=dtype, shape=shape
-        )
+        if native_mm_desc_info is not None:
+            if not isinstance(indexing, TensorDescriptorOptions):
+                raise AssertionError("expected TensorDescriptorOptions")
+            desc_load_expr, orig_dtype = native_mm_desc_info
+            raw_desc_var = self.cse.generate(
+                load_buffer,
+                desc_load_expr,
+                dtype=orig_dtype,
+                shape=tuple(indexing.block_shape),
+            )
+            if not isinstance(raw_desc_var, TritonCSEVariable):
+                raise AssertionError(
+                    f"expected TritonCSEVariable, got {type(raw_desc_var)}"
+                )
+            raw_desc_var.mask_vars = indexing.mask_vars  # type: ignore[assignment]
+            desc_target_shape = (
+                indexing.final_shape[:-1]
+                if (
+                    self._use_xpu_native_matmul_2d_epilogue()
+                    and len(indexing.final_shape) == 3
+                    and str(indexing.final_shape[2]) == "1"
+                )
+                else indexing.final_shape
+            )
+            shaped_line, shape = indexing.codegen_broadcast_and_reshape(
+                str(raw_desc_var),
+                indexing.block_shape,
+                desc_target_shape,
+                allow_implicit=True,
+                for_store=False,
+            )
+            if shaped_line == str(raw_desc_var):
+                shaped_var = raw_desc_var
+            else:
+                shaped_var = self.cse.generate(
+                    load_buffer, shaped_line, dtype=orig_dtype, shape=shape
+                )
+                if not isinstance(shaped_var, TritonCSEVariable):
+                    raise AssertionError(
+                        f"expected TritonCSEVariable, got {type(shaped_var)}"
+                    )
+                shaped_var.mask_vars = indexing.mask_vars  # type: ignore[assignment]
+            self._native_matmul_desc_raw[shaped_var] = raw_desc_var
+            self._native_matmul_zero_padded_loads.add(raw_desc_var)
+            self._native_matmul_zero_padded_loads.add(shaped_var)
+            if config.triton.codegen_upcast_to_fp32:
+                result_var = self.cse.generate(
+                    load_buffer,
+                    f"{shaped_var}.to(tl.float32)",
+                    dtype=torch.float32,
+                    shape=shape,
+                )
+                dtype = torch.float32
+                self._native_matmul_upcast_source[result_var] = shaped_var
+            else:
+                result_var = shaped_var
+            if not self.inside_reduction or load_buffer is self.body:
+                self.outside_loop_vars.add(raw_desc_var)
+                self.outside_loop_vars.add(shaped_var)
+        else:
+            result_var = self.cse.generate(
+                load_buffer, make_line(line), dtype=dtype, shape=shape
+            )
         self._handle_pdl_after_load(load_buffer, result_var)
         if result_var.use_count > 1:
             load_counts[name] -= 1  # don't double count cache hit
@@ -6067,6 +6539,26 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                         result_var.shape, indexing.mask_vars
                     ),
                 )
+
+        if (
+            self._use_xpu_native_matmul_2d_epilogue()
+            and result_var.shape is not None
+            and len(result_var.shape) == 3
+            and str(result_var.shape[2]) == "1"
+        ):
+            shape_2d = tuple(result_var.shape[:2])
+            reshaped_expr = triton_reshape(
+                str(result_var), list(result_var.shape), list(shape_2d)
+            )
+            orig_masks = result_var.mask_vars
+            result_var = self.cse.generate(
+                load_buffer, reshaped_expr, dtype=result_var.dtype, shape=shape_2d
+            )
+            if not isinstance(result_var, TritonCSEVariable):
+                raise AssertionError(
+                    f"expected TritonCSEVariable, got {type(result_var)}"
+                )
+            result_var.mask_vars = orig_masks
 
         # Only CSE values emitted outside the loop remain valid after it closes.
         if not self.inside_reduction or load_buffer is self.body:
@@ -6158,6 +6650,14 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             #
             # With broadcast:
             # tl.store(out_ptr0 + (tl.full([1, 1], 0, tl.int32).broadcast_to((XBLOCK,1)), tmp4, xmask)
+            store_value: str | CSEVariable = value
+            if (
+                isinstance(value, CSEVariable)
+                and value.shape is not None
+                and len(value.shape) == 2
+                and self.triton_tensor_ndim() == 3
+            ):
+                store_value = f"{value}[:, :, None]"
             indexing_str = indexing.index_str
             if is_sympy_integer_like(index):
                 if self.is_combo_kernel:
@@ -6166,25 +6666,43 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 elif value.shape is not None and not all(
                     str(x) == "1" for x in value.shape
                 ):
-                    value_shape = ", ".join(map(str, value.shape))
+                    bcast_dims = (
+                        (*value.shape, 1)
+                        if len(value.shape) == 2 and self.triton_tensor_ndim() == 3
+                        else value.shape
+                    )
+                    value_shape = ", ".join(map(str, bcast_dims))
                     indexing_str += f".broadcast_to({value_shape})"
             self._reject_if_template_host_tma(var)
             self._host_tma_non_materializable.add(var)
             self._discard_host_tma_descriptor(var)
-            line = f"tl.store({var} + ({indexing_str}), {value}, {indexing.mask_str})"
+            line = f"tl.store({var} + ({indexing_str}), {store_value}, {indexing.mask_str})"
         elif mode == "atomic_add":
             self.atomic_add_found = True
+            store_value = value
+            if (
+                isinstance(value, CSEVariable)
+                and value.shape is not None
+                and len(value.shape) == 2
+                and self.triton_tensor_ndim() == 3
+            ):
+                store_value = f"{value}[:, :, None]"
             indexing_str = indexing.index_str
             if (
                 is_sympy_integer_like(index)
                 and value.shape is not None
                 and not all(str(x) == "1" for x in value.shape)
             ):
-                value_shape = ", ".join(map(str, value.shape))
+                bcast_dims = (
+                    (*value.shape, 1)
+                    if len(value.shape) == 2 and self.triton_tensor_ndim() == 3
+                    else value.shape
+                )
+                value_shape = ", ".join(map(str, bcast_dims))
                 indexing_str += f".broadcast_to({value_shape})"
             # PyTorch bool accumulation has OR semantics.
             atomic_op = "atomic_or" if dtype == torch.bool else "atomic_add"
-            line = f"tl.{atomic_op}({var} + ({indexing_str}), {value}, {indexing.mask_str}, sem='relaxed')"
+            line = f"tl.{atomic_op}({var} + ({indexing_str}), {store_value}, {indexing.mask_str}, sem='relaxed')"
         else:
             raise NotImplementedError(f"store mode={mode}")
 
@@ -6471,6 +6989,11 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         # In bmm (Z,Y,R)x(Z,R,X) case, we also remove z dimension from accumulator
         # because 3d (Z,Y,X) tl.dot is somehow slower than 2d tl.dot.
         # Instead, we force Z0_BLOCK to be always 1 during autotune.
+        dot_raw_value = (
+            value
+            if reduction_type == "dot" and isinstance(value, CSEVariable)
+            else None
+        )
         dense_size_str: str
         if self.is_native_matmul:
             dense_sizes = self.dense_size_list()
@@ -6548,6 +7071,19 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 if is_bmm:
                     result = f"{value}[None,:,:,None]"  # (Y,X) to (Z=1,Y,X,R=1)
                     shape = [1, *value.shape, 1]
+                elif (
+                    self.is_native_matmul
+                    and not self._disable_xpu_native_matmul_2d_dot
+                    and V.graph.get_current_device_or_throw().type == "xpu"
+                    and len(self.dense_size_list()) == 3
+                    and not self.cooperative_reduction
+                    and not self._has_indirect_indexing_nodes()
+                ):
+                    # Keep 2D [YBLOCK, XBLOCK] on XPU so post-dot epilogues
+                    # avoid 3D -> tl.reshape -> 2D SLM staging in descriptor stores.
+                    self._has_xpu_native_matmul_2d_dot = True
+                    result = str(value)
+                    shape = list(value.shape)
                 else:
                     result = f"{value}[:,:,None]"  # (Y,X) to (Y,X,R=1)
                     shape = [*value.shape, 1]
@@ -6578,8 +7114,12 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             """
             Generate a reduction and assign it to an existing variable.
             """
+            if reduction_type == "dot" and result_type is None:
+                self._native_matmul_dot_acc[result_var] = value
             # pyrefly: ignore [bad-assignment]
-            value, _, _ = final_reduction(buffer, value, result_type)
+            value, _, shape = final_reduction(buffer, value, result_type)
+            if reduction_type == "dot":
+                result_var.shape = tuple(shape)
             buffer.splice(f"{result_var} = {value}")
 
         def final_argreduce(
@@ -6838,6 +7378,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 result_var = self.cse.generate(
                     self.compute, _result, dtype=_dtype, shape=_shape
                 )
+                if reduction_type == "dot" and dot_raw_value is not None:
+                    self._native_matmul_dot_acc[result_var] = dot_raw_value
         else:
             result_prefix = (
                 cast(Any, result_var)[0]
@@ -7490,19 +8032,32 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             if not isinstance(indexing, IndexingOptions):
                 raise AssertionError(f"expected IndexingOptions, got {type(indexing)}")
 
+            store_value: str | CSEVariable = value
+            if (
+                isinstance(value, CSEVariable)
+                and value.shape is not None
+                and len(value.shape) == 2
+                and self.triton_tensor_ndim() == 3
+            ):
+                store_value = f"{value}[:, :, None]"
             indexing_str = indexing.index_str
             if (
                 is_sympy_integer_like(index)
                 and value.shape is not None
                 and not all(str(x) == "1" for x in value.shape)
             ):
-                value_shape = ", ".join(map(str, value.shape))
+                bcast_dims = (
+                    (*value.shape, 1)
+                    if len(value.shape) == 2 and self.triton_tensor_ndim() == 3
+                    else value.shape
+                )
+                value_shape = ", ".join(map(str, bcast_dims))
                 indexing_str += f".broadcast_to({value_shape})"
 
             self.post_loop_store.writeline(
                 DeferredLine(
                     name,
-                    f"tl.store({var} + ({indexing_str}), {value}, {indexing.mask_str})",
+                    f"tl.store({var} + ({indexing_str}), {store_value}, {indexing.mask_str})",
                 )
             )
 
@@ -8124,10 +8679,29 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                         num_stages = ", num_stages = 2"
                     else:
                         num_stages = ""
-                    self.body.writeline(
-                        f"for {prefix}offset in tl.range({loop_start}, {loop_end}, {prefix.upper()}BLOCK{num_stages}):"
+                    # On XPU, Triton's 2D block-IO alignment analysis rejects a
+                    # step-BK loop induction variable directly as A's K offset
+                    # (causing SLM staging). Compute offset as (iter * BLOCK)
+                    # instead when the kernel uses device tensor descriptors.
+                    use_xpu_desc_k_loop = (
+                        self.is_native_matmul
+                        and not partitioned
+                        and bool(self._device_tma_buffers)
+                        and V.graph.get_current_device_or_throw().type == "xpu"
                     )
+                    if use_xpu_desc_k_loop:
+                        self.body.writeline(
+                            f"for {prefix}iter in tl.range(0, tl.cdiv({loop_end}, {prefix.upper()}BLOCK){num_stages}):"
+                        )
+                    else:
+                        self.body.writeline(
+                            f"for {prefix}offset in tl.range({loop_start}, {loop_end}, {prefix.upper()}BLOCK{num_stages}):"
+                        )
                 with self.body.indent(offset=level + 1):
+                    if use_xpu_desc_k_loop:
+                        self.body.writeline(
+                            f"{prefix}offset = ({prefix}iter * {prefix.upper()}BLOCK).to({self.index_dtype})"
+                        )
                     self.iteration_ranges_codegen_header(tree, self.body)
 
             # The innermost loop performs the reduction.
@@ -9185,6 +9759,54 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             if tree.prefix == "x" and self.no_x_dim:
                 code.writeline("XBLOCK: tl.constexpr = 1")
 
+    def _use_reversed_bmm_grid(self) -> bool:
+        """Whether 3D native_matmul BMM should put batch (z0_) on program_id(0).
+
+        CUDA reverses the grid so large batch counts don't overflow gridDim.z
+        (65535). On XPU, program_id(0) is the fastest-varying launch axis, so
+        putting batch on program_id(0) thrashes L2 across different batches;
+        keep normal Grid3D unless batch may exceed 65535.
+        """
+        if not (self.is_native_matmul and self.triton_tensor_ndim() == 4):
+            return False
+        if V.graph.get_current_device_or_throw().type != "xpu":
+            return True
+        return not V.graph.sizevars.statically_known_leq(self.numels["z0_"], 65535)
+
+    def _use_xpu_native_matmul_l2_swizzle(self) -> bool:
+        """Whether to apply in-kernel GROUP_M=8 L2 tile swizzling on XPU 2D
+        native_matmul kernels (preserves Grid2D launch geometry)."""
+        return (
+            self.is_native_matmul
+            and self.triton_tensor_ndim() == 3
+            and V.graph.get_current_device_or_throw().type == "xpu"
+            and not self.cooperative_reduction
+            and not self.mix_order_reduction
+            and not self.is_combo_kernel
+            and not any(self.needs_yz_grid_overflow(t) for t in self.range_trees)
+        )
+
+    def _maybe_emit_xpu_mm_swizzle(self, code: IndentedBuffer) -> None:
+        """Emit GROUP_M=8 L2 tile swizzle bindings once per XPU 2D native_matmul kernel."""
+        if (
+            self._use_xpu_native_matmul_l2_swizzle()
+            and not self._emitted_xpu_mm_swizzle
+        ):
+            self._emitted_xpu_mm_swizzle = True
+            code.writelines(
+                [
+                    "_nm_num_pid_n = tl.num_programs(0)",
+                    "_nm_num_pid_m = tl.num_programs(1)",
+                    "_nm_pid = tl.program_id(1) * _nm_num_pid_n + tl.program_id(0)",
+                    "_nm_group_size = 8 * _nm_num_pid_n",
+                    "_nm_group_id = _nm_pid // _nm_group_size",
+                    "_nm_first_pid_m = _nm_group_id * 8",
+                    "_nm_group_m = tl.minimum(_nm_num_pid_m - _nm_first_pid_m, 8)",
+                    "_nm_pid_m = _nm_first_pid_m + (_nm_pid % _nm_group_m)",
+                    "_nm_pid_n = (_nm_pid % _nm_group_size) // _nm_group_m",
+                ]
+            )
+
     def _get_grid_type(self) -> type[triton_heuristics.GridExpr]:
         n = sum([int(not tree.is_reduction) for tree in self.range_trees])
         if self.mix_order_reduction:
@@ -9202,7 +9824,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 return triton_heuristics.Grid2DWithYZOverflow
             return triton_heuristics.Grid2D
         elif n == 3:
-            if self.is_native_matmul:
+            if self._use_reversed_bmm_grid():
                 return triton_heuristics.BatchMatmulGrid3D
             return triton_heuristics.Grid3D
         elif n > 3:
@@ -9323,9 +9945,11 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         # For batched matmul, we intentionally remap program_id axes so that the
         # batch dimension is placed on CUDA gridDim.x (the fastest-varying launch axis).
         # - gridDim.x scales to much larger sizes than gridDim.z (limited to 65536 in CUDA)
-        if self.is_native_matmul and self.triton_tensor_ndim() == 4:
+        if self._use_reversed_bmm_grid():
             reversed_pid_map = {0: 2, 1: 1, 2: 0}
             key = f"tl.program_id({reversed_pid_map[entry.grid_dim]})"
+        elif self._use_xpu_native_matmul_l2_swizzle() and entry.grid_dim in (0, 1):
+            key = "_nm_pid_n" if entry.grid_dim == 0 else "_nm_pid_m"
 
         pid = entry.pid_cache.get(key, key)
         if self.index_dtype != "tl.int32":
@@ -9569,6 +10193,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                     f"(({pid}) // {row_groups}) * RSPLIT_SIZE * {row_groups}"
                     f" + ({pid}) % {row_groups}"
                 )
+            self._maybe_emit_xpu_mm_swizzle(code)
             code.writelines(
                 [
                     f"{x}offset = {offset}",
