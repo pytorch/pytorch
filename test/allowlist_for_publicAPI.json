@@ -1031,6 +1031,7 @@
   ],
   "torch.utils.data": [
     "_DatasetKind",
+    "SharedList",
     "argument_validation",
     "default_collate",
     "default_convert",
