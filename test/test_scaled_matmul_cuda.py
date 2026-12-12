@@ -5196,6 +5196,61 @@ print("tunableop_keys_ok")
                 out_dtype=torch.bfloat16,
             )
 
+    @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
+    @skipCUDAIfNotRocm
+    def test_rowwise_large_n_unaligned_m_gfx1250(self, device) -> None:
+        if not is_gfx1250_family():
+            self.skipTest("gfx1250-specific M%8 padding test")
+        K, N = 128, 4096
+        y = torch.randn(N, K, device=device, dtype=torch.bfloat16)
+        y_scale = tensor_to_scale(y, e4m3_type, dim=1).float()
+        y_fp8 = to_fp8_saturated(y * y_scale, e4m3_type)
+        scale_b = y_scale.t().reciprocal()
+        bias = torch.randn(N, device=device, dtype=torch.bfloat16)
+
+        for M in (37, 1254):
+            M_padded = round_up(M, 8)
+            x = torch.randn(M, K, device=device, dtype=torch.bfloat16)
+            x_scale = tensor_to_scale(x, e4m3_type, dim=1).float()
+            x_fp8 = to_fp8_saturated(x * x_scale, e4m3_type)
+            scale_a = x_scale.reciprocal()
+
+            x_fp8_pad = torch.zeros(M_padded, K, device=device, dtype=e4m3_type)
+            x_fp8_pad[:M].copy_(x_fp8)
+            scale_a_pad = torch.ones(M_padded, 1, device=device, dtype=scale_a.dtype)
+            scale_a_pad[:M].copy_(scale_a)
+
+            out_ref = torch._scaled_mm(
+                x_fp8_pad,
+                y_fp8.t(),
+                scale_a=scale_a_pad,
+                scale_b=scale_b,
+                bias=bias,
+                out_dtype=torch.bfloat16,
+            )[:M]
+            out_v1 = torch._scaled_mm(
+                x_fp8,
+                y_fp8.t(),
+                scale_a=scale_a,
+                scale_b=scale_b,
+                bias=bias,
+                out_dtype=torch.bfloat16,
+            )
+            self.assertEqual(out_v1, out_ref, atol=0, rtol=0)
+
+            # v2 accepts rank-3 contiguous (M, 1, 1) row-wise scale_a.
+            out_v2 = scaled_mm(
+                x_fp8,
+                y_fp8.t(),
+                scale_a=scale_a.reshape(M, 1, 1),
+                scale_recipe_a=ScalingType.RowWise,
+                scale_b=scale_b,
+                scale_recipe_b=ScalingType.RowWise,
+                bias=bias,
+                output_dtype=torch.bfloat16,
+            )
+            self.assertEqual(out_v2, out_ref, atol=0, rtol=0)
+
     @unittest.skipIf(not PLATFORM_SUPPORTS_MX_GEMM, mx_skip_msg)
     @skipCUDAIfNotRocm
     @skipIfTorchDynamo("error message checks rely on eager exception types")
