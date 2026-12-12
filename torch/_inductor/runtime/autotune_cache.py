@@ -344,8 +344,16 @@ class AutotuneCache:
 
         if local_cache := self.local_cache:
             cache, key = local_cache
-            # pyrefly: ignore [bad-argument-type]
-            cache.put(key, data)
+            try:
+                # pyrefly: ignore [bad-argument-type]
+                cache.put(key, data)
+            except OSError:
+                log.warning(
+                    "Failed to write autotune cache entry %s; "
+                    "continuing without caching it",
+                    key,
+                    exc_info=True,
+                )
             # pyrefly: ignore [bad-argument-type]
             AutotuneCacheBundler.put(key, data)
 
@@ -355,8 +363,16 @@ class AutotuneCache:
 
         if remote_cache := self.remote_cache:
             cache, key = remote_cache
-            # pyrefly: ignore [bad-argument-type]
-            cache.put(key, data)
+            try:
+                # pyrefly: ignore [bad-argument-type]
+                cache.put(key, data)
+            except OSError:
+                log.warning(
+                    "Failed to write autotune cache entry %s; "
+                    "continuing without caching it",
+                    key,
+                    exc_info=True,
+                )
 
 
 class _AutotuneCacheBundlerImpl:
