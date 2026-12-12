@@ -242,6 +242,34 @@ class TpGetattroTests(torch._dynamo.test_case.TestCase):
         result = torch.compile(fn, backend="eager")(MyObj())
         self.assertEqual(result, 42)
 
+    @parametrize(
+        "descriptor_type",
+        [
+            types.MethodDescriptorType,
+            types.ClassMethodDescriptorType,
+            types.GetSetDescriptorType,
+            types.MemberDescriptorType,
+            types.MethodWrapperType,
+        ],
+        name_fn=lambda descriptor_type: descriptor_type.__name__,
+    )
+    def test_input_spoofing_descriptor_type(self, descriptor_type):
+        class Obj:
+            value = 3
+
+            @property
+            def __class__(self):
+                return descriptor_type
+
+        def fn(x, obj):
+            return x + obj.value, obj
+
+        x, obj = torch.ones(2), Obj()
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        result, returned_obj = compiled(x, obj)
+        self.assertEqual(result, fn(x, obj)[0])
+        self.assertIs(returned_obj, obj)
+
     @parametrize("fullgraph", [False, True])
     def test_property_subclass_spoofed_class(self, fullgraph):
         class MyProperty(property):
