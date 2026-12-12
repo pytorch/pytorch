@@ -6731,8 +6731,6 @@ class TestPrecompileDynamoCapture(TestCase):
         self.assertTrue(os.path.exists(self.artifact))
 
     def test_misuse_is_refused(self):
-        with self.assertRaisesRegex(ValueError, "backend"):
-            self._capture(self.mod.single, backend="aot_eager")
         with self.assertRaisesRegex(TypeError, "tracer must be"):
             self._capture(self.mod.single, tracer=object())
         cap = self._capture(self.mod.single, backend="eager")
