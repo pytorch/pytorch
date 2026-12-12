@@ -8,7 +8,7 @@ from .._work import _FutureWork
 
 
 if TYPE_CHECKING:
-    from ._memory import MooncakeMemoryView, MooncakeRemoteBuffer
+    from ._memory import MooncakeMemoryView, MooncakeRemoteBuffer, MooncakeStorageView
     from ._transport import MooncakeTransport
 
 
@@ -27,7 +27,7 @@ class _MooncakeWork(_FutureWork):
         self,
         transport: MooncakeTransport,
         local: MooncakeMemoryView,
-        remote: MooncakeRemoteBuffer,
+        remote: MooncakeRemoteBuffer | MooncakeStorageView,
         future: _ThreadFuture[None] | None,
         timeout: float | None,
     ) -> None:
