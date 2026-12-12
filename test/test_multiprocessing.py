@@ -22,6 +22,7 @@ from torch.testing._internal.common_device_type import (
     skipXPUIf,
 )
 from torch.testing._internal.common_utils import (
+    getRocmVersion,
     HardwareClassification,
     instantiate_parametrized_tests,
     IS_LINUX,
@@ -30,6 +31,7 @@ from torch.testing._internal.common_utils import (
     load_tests,
     parametrize,
     run_tests,
+    skipIfRocmVersionLessThan,
     slowTest,
     subtest,
     TEST_WITH_ASAN,
@@ -53,8 +55,7 @@ TEST_CUDA_IPC = (
     and sys.platform != "darwin"
     and sys.platform != "win32"
     and not IS_JETSON
-    and not TEST_WITH_ROCM
-)  # https://github.com/pytorch/pytorch/issues/90940
+)
 
 TEST_MULTIGPU = TEST_CUDA_IPC and torch.cuda.device_count() > 1
 
@@ -1029,6 +1030,8 @@ class TestMultiprocessingCUDA(_MultiprocessingTestMixin, TestCase):
     @parametrize("expandable", [False, True])
     @parametrize("peer", [False, True])
     def test_rebuild_cuda_tensor(self, expandable, peer):
+        if expandable and TEST_WITH_ROCM and getRocmVersion() < (10, 2):
+            self.skipTest("expandable-segment IPC import fails before ROCm 10.2")
         if peer and (not TEST_MULTIGPU or not torch.cuda.can_device_access_peer(1, 0)):
             self.skipTest("requires peer access from cuda:1 to cuda:0")
         ctx = mp.get_context("spawn")
@@ -1088,6 +1091,8 @@ class TestMultiprocessingCUDA(_MultiprocessingTestMixin, TestCase):
                 proc.join()
         self.assertEqual(proc.exitcode, 0)
 
+    # recording an IPC-imported event hangs before ROCm 10.2
+    @skipIfRocmVersionLessThan((10, 2))
     def test_event(self):
         ctx = mp.get_context("spawn")
         queue = ctx.Queue()
@@ -1200,6 +1205,8 @@ class TestMultiprocessingCUDA(_MultiprocessingTestMixin, TestCase):
             subtest(torch.Event, name="generic_event"),
         ],
     )
+    # recording an IPC-imported event hangs before ROCm 10.2
+    @skipIfRocmVersionLessThan((10, 2))
     def test_event_handle_exporter(self, event_cls):
         e0 = event_cls(enable_timing=False, interprocess=True)
 

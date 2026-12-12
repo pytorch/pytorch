@@ -87,8 +87,7 @@ jobs:
         env:
           ECR_IMAGE: ${{ matrix.docker-image }}
         run: |
-            ecr_image="${ECR_IMAGE}"
-            ghcr_image="ghcr.io/pytorch/ci-image:${ecr_image##*:}"
+            ghcr_image="ghcr.io/pytorch/trusted/ci-image:${ECR_IMAGE##*:}"
             echo "ghcr_image=${ghcr_image}" >> "$GITHUB_OUTPUT"
 
       - name: Pull docker image
@@ -115,5 +114,5 @@ jobs:
           fi
           docker tag "${GHCR_IMAGE}" "${ECR_IMAGE}"
           # mv is atomic operation, so we use intermediate tar.tmp file to prevent read-write contention
-          docker save -o ~/pytorch-data/docker/${docker_image_tag}.tar.tmp "${ECR_IMAGE}"
-          mv ~/pytorch-data/docker/${docker_image_tag}.tar.tmp ~/pytorch-data/docker/${docker_image_tag}_${ref_suffix}.tar
+          docker save -o "${HOME}/pytorch-data/docker/${docker_image_tag}.tar.tmp" "${ECR_IMAGE}"
+          mv "${HOME}/pytorch-data/docker/${docker_image_tag}.tar.tmp" "${HOME}/pytorch-data/docker/${docker_image_tag}_${ref_suffix}.tar"
