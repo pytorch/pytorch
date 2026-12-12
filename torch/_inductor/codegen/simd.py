@@ -3839,6 +3839,32 @@ class SIMDScheduling(BaseScheduling):
             sizevars.offset_var(index, body.iter_vars),
         )
 
+    def _free_inputs_dead_after_mix_order_kernel(self, node1, node2, epilogue):
+        """Free now the buffers whose last use is the mix-order kernel just called.
+
+        The scheduler frees a node's last-used buffers after its whole codegen, which
+        for a mix-order reduction is after the extra round of reduction on the
+        workspace and the epilogue. Free here those that neither node writes and the
+        epilogue does not read; the others are left to the scheduler.
+        """
+        if not self.scheduler:
+            raise AssertionError("expected self.scheduler to be set")
+        written: OrderedSet[str] = OrderedSet()
+        for snode in (*node1.get_nodes(), *node2.get_nodes()):
+            written |= snode.get_buffer_names()
+        read_later: OrderedSet[str] = OrderedSet()
+        for snode in epilogue:
+            read_later |= snode.used_or_aliased_buffer_names()
+        to_free = self.scheduler.buffer_names_to_free
+        keep = OrderedSet(
+            name for name in to_free if name in written or name in read_later
+        )
+        if len(keep) == len(to_free):
+            return
+        to_free -= keep
+        self.scheduler.free_buffers()  # frees the rest and clears the set
+        to_free |= keep
+
     def _split_mix_order_reduction_epilogue(self, node):
         # TODO: do more validation here
         nodes = node.get_nodes()
@@ -4087,6 +4113,10 @@ class SIMDScheduling(BaseScheduling):
         kernel.call_kernel(kernel.kernel_name, deallocate_ws=False)
         V.graph.removed_buffers |= kernel.removed_buffers
         V.graph.inplaced_to_remove |= kernel.inplaced_to_remove
+        # Free the inputs whose last use is this kernel before the extra round of
+        # reduction below: that round reads only the workspace, and its temporaries
+        # can then reuse the inputs' memory.
+        self._free_inputs_dead_after_mix_order_kernel(node1, node2, node2_epilogue)
 
         # an extra round of reduction
         if len(converted_nodes) != len(kernel.saved_partial_accumulate):
