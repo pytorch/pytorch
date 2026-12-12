@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import types
+import typing
 import unittest
 from unittest.mock import patch
 
@@ -38,6 +39,7 @@ from torch._dynamo.package import (
 from torch._dynamo.precompile_context import PrecompileContext
 from torch._dynamo.precompile_package import default_guard_filter_fn
 from torch._dynamo.replay_record import DummyModule, ExecutionRecorder
+from torch._dynamo.source import get_global_source_name
 from torch._dynamo.symbolic_convert import _import_module, UNNAMED_SCOPE_PREFIX
 from torch._dynamo.testing import reduce_to_scalar_loss
 from torch._dynamo.utils import CleanupManager
@@ -52,6 +54,7 @@ from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     IS_LINUX,
     parametrize,
+    subtest,
     TEST_WITH_TORCHDYNAMO,
 )
 from torch.utils._triton import has_triton
@@ -296,6 +299,66 @@ torch._dynamo.mark_dynamic(PKG_DYN_ROWS, 0)
 
 # namedtuple builds __new__ with exec into a namespace no module owns.
 PkgRecord = collections.namedtuple("PkgRecord", ("value", "weight"))
+
+
+class PkgTypingRecord(typing.NamedTuple):
+    value: typing.Any
+    weight: int
+
+
+class PkgOuter:
+    class Inner(typing.NamedTuple):
+        value: typing.Any
+        weight: int
+
+
+class PkgRecordHolder:
+    def __init__(self, cls):
+        self.cls = cls
+
+
+def _pkg_nt_global_fn(x):
+    record = PkgRecord(x.sin(), 2)
+    return record.value * record.weight
+
+
+def _pkg_nt_local_arg_fn(cls, x):
+    record = cls(x.sin(), 2)
+    return record.value * record.weight
+
+
+def _pkg_nt_attr_fn(holder, x):
+    record = holder.cls(x.sin(), 2)
+    return record.value * record.weight
+
+
+def _pkg_nt_direct_new_fn(cls, x):
+    record = cls.__new__(cls, x.sin(), 2)
+    return record.value * record.weight
+
+
+def _make_pkg_nt_closure_fn(cls):
+    def closure_fn(x):
+        record = cls(x.sin(), 2)
+        return record.value * record.weight
+
+    return closure_fn
+
+
+_pkg_nt_closure_fn = _make_pkg_nt_closure_fn(PkgRecord)
+
+_PKG_NON_GLOBAL_NT_CASES = (
+    ("local_arg", (_pkg_nt_local_arg_fn, PkgRecord, (PkgRecord,))),
+    ("attr", (_pkg_nt_attr_fn, PkgRecord, (PkgRecordHolder(PkgRecord),))),
+    ("closure", (_pkg_nt_closure_fn, PkgRecord, ())),
+    (
+        "typing_namedtuple",
+        (_pkg_nt_local_arg_fn, PkgTypingRecord, (PkgTypingRecord,)),
+    ),
+    ("nested", (_pkg_nt_local_arg_fn, PkgOuter.Inner, (PkgOuter.Inner,))),
+    ("direct_new", (_pkg_nt_direct_new_fn, PkgRecord, (PkgRecord,))),
+)
+
 
 PKG_LOG_SCOPE = {"log": []}
 exec("def scale(self, x):\n    log.append(1)\n    return x * 3\n", PKG_LOG_SCOPE)
@@ -1425,11 +1488,20 @@ print(eval(f"bbmod.{name}.{path}") is code)
 
         return self._save_unnamed_scope_package(ctx, fn)
 
-    def _save_unnamed_scope_package(self, ctx, fn, *args):
+    def _save_unnamed_scope_package(
+        self, ctx, fn, *args, guard_filter_fn=default_guard_filter_fn, packaged=None
+    ):
+        # packaged=True asserts fn's entry was packaged (not bypassed) with one
+        # guarded code; None skips the check.
         package = CompilePackage(fn)
-        torch._dynamo.optimize(
-            backend="eager", package=package, guard_filter_fn=default_guard_filter_fn
-        )(fn)(*(args or (torch.randn(4),)))
+        optimize_kwargs = {"backend": "eager", "package": package}
+        if guard_filter_fn is not None:
+            optimize_kwargs["guard_filter_fn"] = guard_filter_fn
+        torch._dynamo.optimize(**optimize_kwargs)(fn)(*(args or (torch.randn(4),)))
+        if packaged:
+            entry = package._codes[fn.__code__]
+            self.assertFalse(entry.bypassed)
+            self.assertEqual(len(entry.guarded_codes), 1)
         names = {
             name
             for entry in package.cache_entry().codes
@@ -1455,7 +1527,9 @@ print(eval(f"bbmod.{name}.{path}") is code)
             ).output_graph.unnamed_scope_sources.items()
         }
 
-    def _install_unnamed_scope_package(self, ctx, fn, names):
+    def _install_unnamed_scope_package(
+        self, ctx, fn, names, *, pop_import_sources=False
+    ):
         # Drop the keys the save bound, as a fresh process would not have them.
         torch._dynamo.reset()
         scope = fn.__globals__
@@ -1463,6 +1537,20 @@ print(eval(f"bbmod.{name}.{path}") is code)
             scope.pop(name, None)
         self.addCleanup(lambda: [scope.pop(name, None) for name in names])
         package, backends = ctx.load_package(fn, self.path())
+        if pop_import_sources:
+            saved_imports = {
+                k: scope.pop(k) for k in list(scope) if k.startswith("__import_")
+            }
+            if saved_imports:
+                self.addCleanup(scope.update, saved_imports)
+            for entry in package.cache_entry().codes:
+                for guarded in entry.guarded_codes:
+                    for source in load_guards_state(
+                        guarded.guards_state
+                    ).output_graph.unnamed_scope_sources.values():
+                        root = get_global_source_name(source)
+                        if root is not None and root.startswith("__import_"):
+                            self.assertIn(root, entry.import_sources)
         compiled_fn = torch._dynamo.optimize(package=package)(fn)
         package.install(backends)
         self.addCleanup(package.uninstall)
@@ -1655,6 +1743,157 @@ print(eval(f"bbmod.{name}.{path}") is code)
             with self.assertRaisesRegex(RuntimeError, "fail_on_recompile"):
                 compiled_fn(PKG_SCALER, x)
         self.assertEqual(compiled_fn(PKG_SCALER, x), x.sin() * 3)
+
+    @parametrize(
+        "fn,record_cls,extra_args",
+        [subtest(args, name=name) for name, args in _PKG_NON_GLOBAL_NT_CASES],
+    )
+    def test_install_seeds_unnamed_scope_for_non_global_namedtuple(
+        self, fn, record_cls, extra_args
+    ):
+        # NamedTuple classes reached via a local argument, attribute, or closure
+        # record an import-rooted source to cls.__new__.__globals__ so install()
+        # seeds both the __import_* alias and ___unnamed_scope_* key.
+        ctx = DiskDynamoStore()
+        x = torch.randn(4)
+        fn, names = self._save_unnamed_scope_package(ctx, fn, *extra_args, x)
+        package, _, compiled_fn = self._install_unnamed_scope_package(
+            ctx, fn, names, pop_import_sources=True
+        )
+        sources = self._recorded_unnamed_scope_sources(package)
+        self.assertEqual(sources.keys(), names)
+        for name in names:
+            self.assertIs(fn.__globals__[name], record_cls.__new__.__globals__)
+        x2 = torch.randn(4)
+        with torch.compiler.set_stance("fail_on_recompile"):
+            self.assertEqual(compiled_fn(*extra_args, x2), fn(*extra_args, x2))
+        package.uninstall()
+        self.assertFalse(names & fn.__globals__.keys())
+
+    @torch._dynamo.config.patch(caching_precompile=True, strict_precompile=False)
+    @parametrize(
+        "fn,record_cls,extra_args",
+        [
+            subtest((_pkg_nt_global_fn, PkgRecord, ()), name="global"),
+            *(subtest(args, name=name) for name, args in _PKG_NON_GLOBAL_NT_CASES),
+        ],
+    )
+    def test_caching_precompile_namedtuple_constructors(
+        self, fn, record_cls, extra_args
+    ):
+        # Under caching_precompile=True, CLOSURE_MATCH on namedtuple's
+        # exec-built __new__ is rewritten to FUNCTION_CODE_MATCH rather than
+        # bypassing packaging, so reloading hits the cache without recompiling.
+        ctx = DiskDynamoStore()
+        x = torch.randn(4)
+        fn, names = self._save_unnamed_scope_package(
+            ctx, fn, *extra_args, x, guard_filter_fn=None, packaged=True
+        )
+        package, _, compiled_fn = self._install_unnamed_scope_package(
+            ctx, fn, names, pop_import_sources=True
+        )
+        for name in names:
+            self.assertIs(fn.__globals__[name], record_cls.__new__.__globals__)
+        x2 = torch.randn(4)
+        with torch.compiler.set_stance("fail_on_recompile"):
+            self.assertEqual(compiled_fn(*extra_args, x2), fn(*extra_args, x2))
+        package.uninstall()
+        self.assertFalse(names & fn.__globals__.keys())
+
+    def test_caching_precompile_namedtuple_in_main_script(self):
+        # A script's namedtuple lives in __main__, which has no __spec__. Saving
+        # and reloading in one process (the #204094 repro) and in a fresh run of
+        # the same script must hit; a script whose __main__ lacks the class must
+        # recompile instead of failing to load the package.
+        script = """
+import sys
+from collections import namedtuple
+
+import torch
+from torch._dynamo.precompile_context import PrecompileContext
+
+mode = sys.argv[1]
+Point = namedtuple("Point", ["x"])
+cls = Point
+if mode == "missing":
+    del Point
+    cls = namedtuple("Point", ["x"])
+
+
+def fn(cls, t):
+    return t + cls(1).x
+
+
+t = torch.ones(1)
+with torch._dynamo.config.patch(caching_precompile=True):
+    if mode == "save":
+        torch.compile(fn)(cls, t)
+        PrecompileContext.save_to_dynamo_cache()
+        torch._dynamo.reset()
+    stance = "default" if mode == "missing" else "fail_on_recompile"
+    with torch.compiler.set_stance(stance):
+        out = torch.compile(fn)(cls, t)
+print(out.item(), torch._dynamo.utils.counters["frames"]["total"])
+"""
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "nt_script.py")
+            with open(path, "w") as f:
+                f.write(script)
+            env = {**os.environ, "TORCHINDUCTOR_CACHE_DIR": os.path.join(d, "cache")}
+            results = {}
+            for mode in ("save", "load", "missing"):
+                out = subprocess.run(
+                    [sys.executable, "-bb", path, mode],
+                    cwd=d,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(out.returncode, 0, out.stderr)
+                results[mode] = out.stdout.split()
+        self.assertEqual(results["save"], ["2.0", "1"])
+        self.assertEqual(results["load"], ["2.0", "0"])
+        self.assertEqual(results["missing"], ["2.0", "1"])
+
+    @parametrize("case", ["locals_namedtuple", "locals_typing", "specless_module"])
+    def test_non_importable_namedtuple_leaves_unnamed_scope_unbound(self, case):
+        # A loading process cannot import these classes by name, so no
+        # import-rooted source is recorded and the key stays unbound rather
+        # than failing install().
+        if case == "locals_namedtuple":
+            # __module__ is this module, but no module-level name reaches it.
+            record_cls = collections.namedtuple("PkgLocalRecord", ("value", "weight"))
+        elif case == "locals_typing":
+
+            class PkgLocalTypingRecord(typing.NamedTuple):
+                value: typing.Any
+                weight: int
+
+            record_cls = PkgLocalTypingRecord
+        else:
+            # Resolves by name in this process, but the import system never
+            # loaded the module (no __spec__), so a fresh process cannot.
+            mod_name = "_pkg_nt_specless_module"
+            mod = types.ModuleType(mod_name)
+            record_cls = collections.namedtuple(
+                "PkgSpeclessRecord", ("value", "weight"), module=mod_name
+            )
+            mod.PkgSpeclessRecord = record_cls
+            sys.modules[mod_name] = mod
+            self.addCleanup(sys.modules.pop, mod_name, None)
+
+        ctx = DiskDynamoStore()
+        fn, names = self._save_unnamed_scope_package(
+            ctx, _pkg_nt_local_arg_fn, record_cls, torch.randn(4)
+        )
+        package, _, compiled_fn = self._install_unnamed_scope_package(
+            ctx, fn, names, pop_import_sources=True
+        )
+        self.assertFalse(self._recorded_unnamed_scope_sources(package))
+        self.assertFalse(names & fn.__globals__.keys())
+        with torch.compiler.set_stance("fail_on_recompile"):
+            with self.assertRaisesRegex(RuntimeError, "fail_on_recompile"):
+                compiled_fn(record_cls, torch.randn(4))
 
     def test_install_records_no_source_rooted_at_an_unnamed_scope_key(self):
         # scale is reached through the frame's argument and helper through

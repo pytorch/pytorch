@@ -72,6 +72,7 @@ from . import (
     variables,
 )
 from ._exception_stack import ExceptionStack, pygen_fetch_stopiteration_value, Segment
+from ._function_pickler import FunctionPicklerBase
 from ._source_range_format import get_instruction_source_311
 from ._tensor_computation_trace import format_tensor_computation_trace
 from .bytecode_analysis import (
@@ -119,7 +120,12 @@ from .exc import (
     UserError,
 )
 from .funcname_cache import get_funcname
-from .guards import GuardBuilder, install_guard, strip_local_scope
+from .guards import (
+    _namedtuple_new_globals_name,
+    GuardBuilder,
+    install_guard,
+    strip_local_scope,
+)
 from .output_graph import (
     CodeOptions,
     GraphCompileReason,
@@ -6288,6 +6294,54 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
         self.instruction_pointer = None
         raise ReturnValueOp
 
+    def _unnamed_scope_source_from_new_cls(self) -> Source | None:
+        # The inlined frame is a namedtuple's exec-built __new__(_cls, ...)
+        # (collections.namedtuple or typing.NamedTuple), whose globals belong to
+        # no module. Find them again from the class: import its module, walk
+        # __qualname__, then .__new__.__globals__. Only for a class a loading
+        # process can import by name, and only from an already-realized
+        # tracker, so no guards are added here.
+        if self.f_code.co_argcount < 1 or not self.f_code.co_varnames:
+            return None
+        cls_var = self.symbolic_locals.get(self.f_code.co_varnames[0])
+        if isinstance(cls_var, LazyVariableTracker):
+            if not cls_var.is_realized():
+                return None
+            cls_var = cls_var.realize()
+        if not isinstance(cls_var, UserDefinedClassVariable):
+            return None
+        cls = cls_var.value
+        new_fn = getattr(cls, "__new__", None)
+        if (
+            type(new_fn) is not types.FunctionType
+            or new_fn.__globals__ is not self.f_globals
+            or _namedtuple_new_globals_name(new_fn) is None
+        ):
+            return None
+        mod_name = getattr(cls, "__module__", None)
+        qualname = getattr(cls, "__qualname__", None)
+        if (
+            not isinstance(mod_name, str)
+            or "torch_package" in mod_name
+            or not isinstance(qualname, str)
+            or not FunctionPicklerBase._fqn_resolves(cls)
+        ):
+            return None
+        mod = sys.modules.get(mod_name)
+        # install() imports the module by name and raises if it cannot, so
+        # skip one the import system did not load (no __spec__), such as a
+        # types.ModuleType registered in sys.modules by hand. A script's
+        # __main__ has no __spec__ but always imports; a loading process whose
+        # __main__ lacks the class leaves the key unbound and misses.
+        if not isinstance(mod, types.ModuleType) or (
+            mod_name != "__main__" and getattr(mod, "__spec__", None) is None
+        ):
+            return None
+        src: Source = self.import_source(mod_name, mod)
+        return self.output.get_chained_attr_source(
+            src, f"{qualname}.__new__.__globals__"
+        )
+
     def get_globals_source_and_value(
         self, name: str
     ) -> tuple[Any, VariableTracker, Source]:
@@ -6319,6 +6373,12 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
                 self.output.unnamed_scope_sources.setdefault(
                     globals_name, AttrSource(source, "__globals__")
                 )
+            elif (
+                self.package is not None
+                and globals_name not in self.output.unnamed_scope_sources
+                and (fallback := self._unnamed_scope_source_from_new_cls()) is not None
+            ):
+                self.output.unnamed_scope_sources[globals_name] = fallback
             globals_source = GlobalSource(globals_name)
             fglobals_value = self.f_globals  # type: ignore[assignment]
             # Don't use lazy vt because we will do a setattr afterwards
