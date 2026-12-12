@@ -92,6 +92,15 @@ struct SoftMaxBackwardEpilogue {
   const AccumT sum;
 };
 
+template <typename T>
+__device__ __forceinline__ T softmax_fast_exp(T value) {
+  if constexpr (std::is_same_v<T, double>) {
+    return std::exp(value);
+  } else {
+    return __expf(value);
+  }
+}
+
 template<typename T, typename AccumT, typename OutT>
  struct SoftMaxForwardWithMulEpilogue {
    __device__ __forceinline__ SoftMaxForwardWithMulEpilogue(AccumT max_input, AccumT sum)
@@ -99,7 +108,7 @@ template<typename T, typename AccumT, typename OutT>
      , sum(sum) {}
 
    __device__ __forceinline__ OutT operator()(T input) const {
-     return static_cast<OutT>(__expf(input - max_input) * sum);
+     return static_cast<OutT>(softmax_fast_exp(input - max_input) * sum);
    }
 
    const AccumT max_input;
@@ -431,7 +440,7 @@ struct SumExpfFloat
     : max_k(v) {}
 
   __device__ __forceinline__ AccumT operator()(AccumT sum, T v) const {
-    return sum + __expf(v - max_k);
+    return sum + softmax_fast_exp(v - max_k);
   }
 
   const AccumT max_k;
