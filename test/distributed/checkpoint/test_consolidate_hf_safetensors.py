@@ -291,11 +291,9 @@ class TestConsolidateHFSafeTensorsNoProcessGroup(DTensorTestBase):
         consolidate_safetensors_files(
             input_dir,
             output_dir,
-            fqn_to_index_mapping={name: 1 for name in state_dict},
+            fqn_to_index_mapping=dict.fromkeys(state_dict, 1),
         )
-        loaded = load_file(
-            os.path.join(output_dir, "model-00001-of-00001.safetensors")
-        )
+        loaded = load_file(os.path.join(output_dir, "model-00001-of-00001.safetensors"))
         self.assertEqual(loaded.keys(), state_dict.keys())
         for name, expected in state_dict.items():
             self.assertTrue(torch.equal(loaded[name], expected), name)
