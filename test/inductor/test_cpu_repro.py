@@ -3754,6 +3754,22 @@ class CPUReproTests(TestCase):
                     torch.allclose(output_eager, output_compiled, atol=1e-4, rtol=1e-4)
                 )
 
+    def test_var_empty_static_dim(self):
+        # https://github.com/pytorch/pytorch/issues/206990
+        # var/std(correction=-1) over a statically-empty dimension must be
+        # NaN, not 0.
+        def var_std(x):
+            return x.var(dim=1, correction=-1), x.std(dim=1, correction=-1)
+
+        x = torch.empty(2, 0, dtype=torch.float32)
+        torch._dynamo.reset()
+        compiled = torch.compile(var_std, fullgraph=True)
+        self.assertEqual(var_std(x), compiled(x))
+
+        # Control: a non-empty reduction agrees in both modes.
+        y = torch.randn(2, 3)
+        self.assertEqual(var_std(y), compiled(y))
+
     @parametrize("enabled", (False, True))
     def test_force_inline_welford(self, enabled):
         # use_two_step_variance keeps Welford for a single row. The flag only

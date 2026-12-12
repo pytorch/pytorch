@@ -8002,7 +8002,11 @@ def var_mean_sum_(x, axis, correction, keepdim, return_mean):
     sum_result = sum_(diffs, axis, keepdim)
 
     denom = sympy_product(size[i] for i in axis)
-    if correction:
+    # An empty reduction has a zero sum of squared deviations. With a
+    # negative correction, Max(denom - correction, 0) is positive, so the
+    # variance would wrongly be 0 instead of NaN. Keep a zero divisor for
+    # empty reductions so 0 / 0 is NaN, matching eager.
+    if correction and denom != 0:
         denom = Max(denom - correction, 0)
     denom = ir.IndexingConstant(index=denom, dtype=x.get_dtype(), device=x.get_device())
     denom = ExpandView.create(denom, list(sum_result.get_size()))
