@@ -86,6 +86,7 @@ from torch._inductor.codegen.rocm.compile_command import (
 from torch._inductor.compile_worker.utils import in_toplevel_process
 from torch._inductor.cpp_builder import (
     _get_rocm_clang_cl_windows,
+    _is_windows_arm64,
     _LINKER_SCRIPT,
     _set_gpu_runtime_env,
     _TORCH_PATH,
@@ -281,6 +282,24 @@ def get_kernel_bin_format(device: str) -> str:
         return ""
 
 
+def _cuda_fatbinary(nvcc: str | None) -> str | None:
+    if _IS_WINDOWS and nvcc is not None and not os.path.dirname(nvcc):
+        resolved_nvcc = shutil.which(nvcc)
+        if (
+            resolved_nvcc is not None
+            and os.path.splitext(resolved_nvcc)[1].lower() == ".exe"
+        ):
+            nvcc = resolved_nvcc
+    fatbinary = shutil.which("fatbinary")
+    if nvcc is not None and (nvcc_dir := os.path.dirname(nvcc)):
+        candidate = os.path.join(
+            nvcc_dir, "fatbinary.exe" if _IS_WINDOWS else "fatbinary"
+        )
+        if os.path.isfile(candidate):
+            fatbinary = candidate
+    return fatbinary
+
+
 def _cuda_fatbin_command(
     asm_file: str,
     cubin_file: str,
@@ -315,7 +334,7 @@ def _cuda_fatbin_command(
         raise RuntimeError("nvcc is required to build fatbin")
 
     cmd = [
-        *shlex.split(nvcc),
+        *([nvcc] if _IS_WINDOWS else shlex.split(nvcc)),
         "-fatbin",
         asm_file,
         "-o",
@@ -3149,8 +3168,18 @@ ATTRIBUTE_NO_SANITIZE_ADDRESS\t\n"""
                     Windows: MSVC naturally rejects zero-sized arrays by default
                 """
                 if _IS_WINDOWS:
-                    # Windows ml64 is max support align to 16, but it is no effect to zero size data.
-                    asm_code = """
+                    if _is_windows_arm64():
+                        asm_code = f"""
+    AREA |.data|, DATA, READWRITE, ALIGN={align_bytes.bit_length() - 1}
+    EXPORT |?_binary_constants_bin_start@@3PAEA|
+    EXPORT |?_binary_constants_bin_end@@3PAEA|
+|?_binary_constants_bin_start@@3PAEA|
+|?_binary_constants_bin_end@@3PAEA|
+    END
+"""
+                    else:
+                        # Windows ml64 is max support align to 16, but it is no effect to zero size data.
+                        asm_code = """
 option casemap:none
 .data
 ?_binary_constants_bin_start@@3PAEA:
@@ -3624,7 +3653,87 @@ end
             cubins_o = []
             asm_files = []
             fatbin_cmds: list[tuple[str, str, str | None, str | None]] = []
-            if not _IS_WINDOWS or torch.version.hip is not None:
+            if _IS_WINDOWS and torch.version.hip is None:
+                if device_type == "cuda":
+                    kernels = getattr(V.graph.wrapper_code, "_kernel_name_to_body", {})
+                    if config.aot_inductor.embed_kernel_binary:
+                        cubins_to_embed = [
+                            (value[get_cpp_wrapper_cubin_path_name()], kernel_name)
+                            for kernel_name, value in CudaKernelParamCache.cache.items()
+                            if kernel_name in kernels
+                        ]
+                        if cubins_to_embed:
+                            if config.aot_inductor.emit_multi_arch_kernel:
+                                raise NotImplementedError(
+                                    "Embedded multi-architecture CUDA kernels are not supported on Windows. "
+                                    "Set aot_inductor.emit_multi_arch_kernel=False for single-architecture embedding."
+                                )
+                            cubins_o.append(
+                                batch_convert_cubins_to_obj(
+                                    cubins_to_embed,
+                                    str(specified_sub_dir),
+                                    cpp_compiler=get_cpp_compiler(),
+                                )
+                            )
+                    elif config.aot_inductor.emit_multi_arch_kernel:
+                        for kernel_name, value in CudaKernelParamCache.cache.items():
+                            if kernel_name not in kernels:
+                                continue
+                            if asm_file := value["asm"]:
+                                asm_files.append(asm_file)
+                            fatbin_cmds.append(
+                                (
+                                    asm_file,
+                                    value[get_cpp_wrapper_cubin_path_name()],
+                                    value.get("runtime_bin_path"),
+                                    value.get("cuda_arch"),
+                                )
+                            )
+                        if fatbin_cmds:
+                            from concurrent.futures import ThreadPoolExecutor
+
+                            nvcc = cuda_compile_utils._cuda_compiler()
+                            fatbinary = _cuda_fatbinary(nvcc)
+
+                            def _compile_win_fatbin(
+                                asm_cubin_and_raw: tuple[
+                                    str, str, str | None, str | None
+                                ],
+                            ) -> None:
+                                asm_f, cubin_f, raw_cubin_f, cuda_arch = (
+                                    asm_cubin_and_raw
+                                )
+                                cmd = _cuda_fatbin_command(
+                                    asm_f,
+                                    cubin_f,
+                                    raw_cubin_f,
+                                    nvcc,
+                                    fatbinary,
+                                    cuda_arch,
+                                )
+                                try:
+                                    subprocess.run(
+                                        cmd,
+                                        capture_output=True,
+                                        text=True,
+                                        check=True,
+                                    )
+                                except subprocess.CalledProcessError as e:
+                                    print(
+                                        f"{shlex.join(cmd)} failed with:\nstdout:\n{e.stdout}\nstderr:\n{e.stderr}",
+                                        file=sys.stderr,
+                                    )
+                                    raise
+
+                            with (
+                                dynamo_timed(
+                                    "aoti_compile_fatbin",
+                                    log_pt2_compile_event=True,
+                                ),
+                                ThreadPoolExecutor() as pool,
+                            ):
+                                list(pool.map(_compile_win_fatbin, fatbin_cmds))
+            else:
                 cubins_to_embed: list[tuple[str, str]] = []
                 kernels = getattr(V.graph.wrapper_code, "_kernel_name_to_body", {})
                 for kernel_name, value in CudaKernelParamCache.cache.items():
@@ -3690,11 +3799,7 @@ end
                     from concurrent.futures import ThreadPoolExecutor
 
                     nvcc = cuda_compile_utils._cuda_compiler()
-                    fatbinary = shutil.which("fatbinary")
-                    if nvcc is not None and (nvcc_dir := os.path.dirname(nvcc)):
-                        candidate = os.path.join(nvcc_dir, "fatbinary")
-                        if os.path.exists(candidate):
-                            fatbinary = candidate
+                    fatbinary = _cuda_fatbinary(nvcc)
 
                     def _compile_fatbin(
                         asm_cubin_and_raw: tuple[str, str, str | None, str | None],
