@@ -28,6 +28,7 @@ from torch.distributed.fsdp.fully_sharded_data_parallel import (
     StateDictType,
 )
 from torch.distributed.optim import _NamedOptimizer
+from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_fsdp import (
     DEVICE_TYPE,
@@ -2032,6 +2033,101 @@ class TestFSDPOptimState(FSDPTestContinuous):
                 orig_state_dict,
                 check_same_param_keys=True,
             )
+
+    @skip_if_lt_x_gpu(2)
+    def test_full_optim_state_dict_cpu_offload_on_cpu_model(self):
+        """
+        Tests full optimizer state dict on CPU FSDP so ``exp_avg``, ``exp_avg_sq``,
+        and ``max_exp_avg_sq`` keep distinct storage and exact values.
+        """
+        gloo_pg = dist.new_group(backend="gloo")
+        try:
+            self.run_subtests(
+                {
+                    "offload_to_cpu": [True, False],
+                    "rank0_only": [True, False],
+                },
+                self._test_full_optim_state_dict_cpu_offload_on_cpu_model,
+                gloo_pg,
+            )
+        finally:
+            dist.destroy_process_group(gloo_pg)
+
+    def _test_full_optim_state_dict_cpu_offload_on_cpu_model(
+        self,
+        gloo_pg: dist.ProcessGroup,
+        offload_to_cpu: bool,
+        rank0_only: bool,
+    ):
+        torch.manual_seed(0)
+        base_model = nn.Sequential(nn.Linear(8, 4), nn.Linear(4, 2))
+        ref_model = DDP(deepcopy(base_model), process_group=gloo_pg)
+        fsdp_model = FSDP(
+            deepcopy(base_model),
+            process_group=gloo_pg,
+            device_id=torch.device("cpu"),
+            use_orig_params=True,
+        )
+        ref_optim = torch.optim.AdamW(ref_model.parameters(), amsgrad=True)
+        fsdp_optim = torch.optim.AdamW(fsdp_model.parameters(), amsgrad=True)
+
+        for step in range(2):
+            torch.manual_seed(42 + self.rank * 10 + step)
+            inp = torch.randn(2, 8)
+            for model, optim in ((ref_model, ref_optim), (fsdp_model, fsdp_optim)):
+                optim.zero_grad()
+                model(inp).sum().backward()
+                optim.step()
+
+        ref_osd = ref_optim.state_dict()
+        ref_state_by_fqn = {
+            fqn: ref_osd["state"][idx]
+            for idx, (fqn, _) in enumerate(ref_model.module.named_parameters())
+        }
+        orig_fsdp_osd = deepcopy(fsdp_optim.state_dict())
+
+        loaded_optim = torch.optim.AdamW(fsdp_model.parameters(), amsgrad=True)
+        with FSDP.state_dict_type(
+            fsdp_model,
+            StateDictType.FULL_STATE_DICT,
+            optim_state_dict_config=FullOptimStateDictConfig(
+                offload_to_cpu=offload_to_cpu,
+                rank0_only=rank0_only,
+            ),
+        ):
+            osd = FSDP.optim_state_dict(fsdp_model, fsdp_optim, group=gloo_pg)
+            FSDP.optim_state_dict_to_load(
+                fsdp_model,
+                loaded_optim,
+                deepcopy(osd),
+                load_directly=True,
+                group=gloo_pg,
+            )
+
+        if self.rank == 0 or not rank0_only:
+            self.assertEqual(set(osd["state"].keys()), set(ref_state_by_fqn.keys()))
+            seen_storages: set[int] = set()
+            for fqn, ref_state in ref_state_by_fqn.items():
+                state = osd["state"][fqn]
+                self.assertEqual(set(state.keys()), set(ref_state.keys()))
+                for state_name, ref_val in ref_state.items():
+                    val = state[state_name]
+                    self.assertEqual(val.device, torch.device("cpu"))
+                    self.assertEqual(val, ref_val)
+                    if val.dim() > 0:
+                        storage_ptr = val.untyped_storage().data_ptr()
+                        self.assertNotIn(storage_ptr, seen_storages)
+                        seen_storages.add(storage_ptr)
+                self.assertFalse(torch.equal(state["exp_avg"], state["exp_avg_sq"]))
+                self.assertFalse(torch.equal(state["exp_avg"], state["max_exp_avg_sq"]))
+        else:
+            self.assertEqual(osd, {})
+
+        self._check_same_state(
+            loaded_optim.state_dict(),
+            orig_fsdp_osd,
+            check_same_param_keys=True,
+        )
 
 
 instantiate_parametrized_tests(TestFSDPOptimState)

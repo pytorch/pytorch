@@ -1598,6 +1598,9 @@ class NCCLSymmetricMemoryTest(MultiProcContinuousTest):
     @requires_nccl_version((2, 28), "NCCL symmetric kernels need nccl 2.28")
     @skip_if_lt_x_gpu(2)
     def test_nccl_symmem_mem_pool_all_reduce_symk(self):
+        from torch._C._autograd import DeviceType
+        from torch._C._distributed_c10d import _detect_dma_connectivity
+
         pg, nccl_backend, pool = self._symm_mem_pool_group()
         try:
             with torch.cuda.use_mem_pool(pool):
@@ -1606,7 +1609,15 @@ class NCCLSymmetricMemoryTest(MultiProcContinuousTest):
                 )
             gpu_events = self._profile_gpu_events(lambda: c10d.all_reduce(t, group=pg))
             self.assertEqual(t, torch.full_like(t, sum(range(self.world_size))))
-            self.assertTrue(any("ncclSymk" in n for n in gpu_events), gpu_events)
+            # NCCL's specialized SymK kernels require NVLink between all ranks.
+            nvlink = _detect_dma_connectivity(DeviceType.CUDA, "nvlink").matrix
+            if all(
+                nvlink[src][dst] > 0
+                for src in range(self.world_size)
+                for dst in range(self.world_size)
+                if src != dst
+            ):
+                self.assertTrue(any("ncclSymk" in n for n in gpu_events), gpu_events)
         finally:
             nccl_backend.deregister_mem_pool(pool)
 

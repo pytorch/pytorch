@@ -349,6 +349,12 @@ pattern_matcher = True
 # set to True to enable the back-to-back GEMM pass
 b2b_gemm_pass = False
 
+# Rewrite mm(view(clone(T)), w), the copy of a strided activation T (e.g. a token-axis linear on
+# x.transpose(1, 2)) folded into one GEMM, into a bmm with a broadcast weight that reads T in place and
+# keeps the mm's output layout. See fx_passes/strided_mm_to_bmm.py. It only fires on CUDA (and ROCm)
+# tensors and with numerics="default".
+strided_mm_to_bmm = True
+
 # fuse shared var/std reduction computations in the post-grad pattern matcher.
 # opt-in until scheduler-level dedup is implemented.
 var_std_reduction_dedup = False
@@ -663,6 +669,13 @@ incremental_autotune_max_dispatches = int(
     os.getenv("TORCHINDUCTOR_INCREMENTAL_AUTOTUNE_MAX_DISPATCHES", 200)
 )
 
+# Keep the template cudaGraph_t alive after CUDA Graph Trees finishes recording,
+# instead of destroying it at capture_end. Costs the memory of the graph's node
+# structure, and is what makes an already-instantiated graph mutable: the node
+# handles cuGraphExecKernelNodeSetParams takes must come from the template the
+# exec was instantiated from.
+cudagraph_keep_graph: bool = os.environ.get("TORCHINDUCTOR_CUDAGRAPH_KEEP_GRAPH") == "1"
+
 inductor_default_autotune_warmup = int(
     os.getenv("TORCHINDUCTOR_DEFAULT_AUTOTUNE_WARMUP", 25)
 )
@@ -782,6 +795,16 @@ max_autotune_gemm_backends = os.environ.get(
 bmm_shared_a: bool = Config(
     default=False,
     env_name_force="TORCHINDUCTOR_BMM_SHARED_A_TEMPLATE_ENABLED",
+)
+
+# Experimental. Outside max-autotune, also try one Triton bmm config for small
+# BF16/FP16 matrices and keep it when it benchmarks faster than aten (see
+# CUDAMMTemplateConfigHeuristic). Only on compute capability 10.0 (B200, GB200),
+# where it was tuned. Once benchmarks on more models and GPUs are in, it becomes
+# the default or is removed.
+bmm_small_template: bool = Config(
+    default=False,
+    env_name_default="TORCHINDUCTOR_BMM_SMALL_TEMPLATE",
 )
 
 
@@ -1318,8 +1341,10 @@ conv_1x1_as_mm = False
 split_reductions = os.getenv("TORCHINDUCTOR_SPLIT_REDUCTIONS", "1") == "1"
 
 # A deterministic mode that skips any on device benchmarking in Inductor
-# if we know they affect numerics. False does not opt out when deterministic
-# algorithms are enabled for this thread. WARNING: Expect perf hit in this mode.
+# if we know they affect numerics, and by default turns off Triton's FMA
+# contraction (see triton.enable_fp_fusion). False does not opt out when
+# deterministic algorithms are enabled for this thread. WARNING: Expect perf hit
+# in this mode.
 deterministic = os.getenv("TORCHINDUCTOR_DETERMINISTIC") == "1"
 
 
@@ -2046,9 +2071,10 @@ wrap_inductor_compiled_regions: bool = False
 assume_aligned_inputs: bool = False
 
 # assume_32bit_indexing means that we assume 32-bit indexing is always safe; we always
-# use 32-bit indices regardless of tensor sizes. If assume_32bit_indexing contradicts
-# with example inputs we throw. This is useful when all dynamic shapes are unbacked and
-# you know you only operate with 32-bit sizes.
+# use 32-bit indices regardless of tensor sizes, except in kernels whose fused index
+# expressions provably overflow int32, which use 64-bit indices. If
+# assume_32bit_indexing contradicts with example inputs we throw. This is useful when
+# all dynamic shapes are unbacked and you know you only operate with 32-bit sizes.
 assume_32bit_indexing: bool = False
 
 # By default, when a dynamic size cannot be proven to fit in int32, inductor reads its
@@ -2058,6 +2084,24 @@ assume_32bit_indexing: bool = False
 # cross. With avoid_32bit_indexing_guards, an unprovable size gets 64-bit indexing and
 # no guard: one variant that serves every size, at the cost of 64-bit index math.
 avoid_32bit_indexing_guards: bool = False
+
+# When the sizes of a kernel cannot be proven to fit in int32, compile it with both
+# 32-bit and 64-bit indexing and have the wrapper launch the 32-bit kernel whenever every
+# size fits, instead of guarding on the sizes. Costs a second compile of each covered
+# kernel (of every variant, with triton.multi_kernel). The 64-bit kernel is generated
+# with hints past int32 (codegen/simd.py _int64_kernel_hint_overrides): its size_hints,
+# from which its autotuning configs are generated, and the other hint-based choices
+# made while generating it. Choices made before that keep the example's hints, e.g.
+# Reduction.num_splits at lowering and the memory-coalescing analysis that ranks
+# tilings. If the example inputs already exceed int32, only the 64-bit kernel is built,
+# as without this flag. Unbacked sizes, which have no hint to guard on, already get one
+# 64-bit kernel with no guard; for them, this adds the second compile to get 32-bit
+# speed when the sizes fit.
+# So far covers Triton pointwise and reduction kernels from the main SIMD codegen path.
+# Takes precedence over avoid_32bit_indexing_guards for the kernels it covers;
+# assume_32bit_indexing takes precedence over it. Not applied with the cpp or FX
+# wrapper or triton.autotune_at_compile_time.
+dual_index_dtype_kernels: bool = False
 
 # For the user-written Triton kernels compiled with the model, ignore the unsupported
 # arguments passed to the @triton.autotune in the user's code; this is unsafe, as
@@ -2405,6 +2449,12 @@ class triton:
     # heuristics/template/tlx.py fails cleanly otherwise).
     tlx_mode: Literal["allow", "force"] | None = tlx_mode_default()
 
+    # Use integer comparison facts from load masks to simplify load indices.
+    # Tracks lt/le/gt/ge and and_/logical_and. Constant bounds folded by index
+    # propagation carry no index expression; generic to_dtype drops it; and a
+    # potentially narrowing int64-to-int32 cast clears it.
+    mask_aware_index_simplification = False
+
     # Use cudagraphs on output code
     cudagraphs = os.environ.get("TORCHINDUCTOR_CUDAGRAPHS") == "1"
 
@@ -2546,10 +2596,19 @@ class triton:
     autotune_pointwise = True
 
     # Let Triton contract multiply-adds in Inductor's generated kernels into FMAs.
-    # Which multiply-adds become FMAs can depend on the block size, so disable this
-    # for results that do not depend on the configs autotuning picks.
-    # emulate_precision_casts also disables it.
-    enable_fp_fusion = os.environ.get("TORCHINDUCTOR_ENABLE_FP_FUSION", "1") == "1"
+    # Which multiply-adds become FMAs can depend on the block size, so results can
+    # depend on the configs autotuning picks.
+    #   None (default): contract, except in deterministic and batch-invariant mode.
+    #   True: contract, even in deterministic and batch-invariant mode. For
+    #     workloads whose numerics baselines predate deterministic mode turning
+    #     contraction off.
+    #   False: never contract.
+    # emulate_precision_casts turns contraction off regardless. Explicit FMAs
+    # (tl.fma, e.g. in triton_helpers) are kept either way.
+    # fbcode defaults to True until internal deterministic-mode baselines move.
+    enable_fp_fusion: bool | None = get_tristate_env(
+        "TORCHINDUCTOR_ENABLE_FP_FUSION", True if is_fbcode() else None
+    )
 
     # max autotune gemm with cublasLt
     autotune_cublasLt = True
@@ -2854,6 +2913,14 @@ class triton:
     # this could be helpful to avoid recompilations in some cases
     mix_order_reduction_non_strict_mode = False
 
+    # With mix_order_reduction, also fuse a row reduction over (B * G, F) rows with an
+    # outer reduction over B that keeps (G, F), such as a norm's weight gradient. It
+    # was tuned on B200 and runs only on NVIDIA GPUs. See
+    # Note [Mix-order reductions over row groups] in scheduler.py.
+    mix_order_reduction_row_groups = (
+        os.environ.get("TORCHINDUCTOR_MIX_ORDER_REDUCTION_ROW_GROUPS", "0") == "1"
+    )
+
     # Maximum external read buffers (loads) in a mix-order reduction
     # kernel. Set to 0 to disable the check.
     mix_order_reduction_max_reads = 10
@@ -2862,6 +2929,12 @@ class triton:
     mix_order_reduction_allow_multi_stages = (
         os.environ.get("TORCHINDUCTOR_MIX_ORDER_REDUCTION_ALLOW_MULTI_STAGES", "1")
         == "1"
+    )
+
+    # Load values that repeat over runs of reduction elements once per run in
+    # mix-order kernels. See Note [Reduction run loads] in codegen/triton.py.
+    mix_order_reduction_run_loads = (
+        os.environ.get("TORCHINDUCTOR_MIX_ORDER_REDUCTION_RUN_LOADS", "0") == "1"
     )
 
     # Fuse staged reduction pipelines, including block reductions and
@@ -2915,6 +2988,54 @@ class triton:
     sm100_outer_reduction_r0_block_8: bool = (
         os.environ.get("TORCHINDUCTOR_SM100_OUTER_REDUCTION_R0_BLOCK_8", "0") == "1"
     )
+
+    # Extra autotuning configs for generated Triton kernels, as plain data rules
+    # parsed by torch._inductor.kernel_configs.kernel_config_rules and read by the
+    # default InductorChoices.extra_kernel_configs.
+    #
+    # Recommended setting for B300/GB300 (compute capability 10.3), derived from
+    # comprehensively benchmarking the inductor kernels of 13 top internal Ads
+    # ranking models on GB300. Every kernel was timed over a grid of block sizes
+    # and warp counts. For each kernel type, the 3 configs below and the one that
+    # heuristics/triton_codegen adds by default on compute capability 10.0 and
+    # 10.3 are the 4 configs that saved the most kernel time in total; the 3 are
+    # listed in order of added saving. They are not on by default because every
+    # added config is compiled before autotuning, which lengthens cold compiles.
+    # Enable them per model by setting this option to:
+    #   {"version": 1, "rules": [
+    #       {"kind": "REDUCTION", "hint": "INNER", "configs": [
+    #           {"block": {"x": 1, "r0_": 4096}, "num_warps": 16},
+    #           {"block": {"x": 1, "r0_": 2048}, "num_warps": 4},
+    #           {"block": {"x": 1, "r0_": 2048}, "num_warps": 16}]},
+    #       {"kind": "REDUCTION", "hint": "OUTER", "configs": [
+    #           {"block": {"x": 64, "r0_": 8}, "num_warps": 2},
+    #           {"block": {"x": 8, "r0_": 128}, "num_warps": 4},
+    #           {"block": {"x": 128, "r0_": 8}, "num_warps": 2}]},
+    #       {"kind": "REDUCTION", "hint": "DEFAULT", "configs": [
+    #           {"block": {"x": 32, "r0_": 16}, "num_warps": 4},
+    #           {"block": {"x": 2, "r0_": 1024}, "num_warps": 2},
+    #           {"block": {"x": 128, "r0_": 8}, "num_warps": 2}]},
+    #       {"kind": "PERSISTENT_REDUCTION", "hint": "INNER", "configs": [
+    #           {"block": {"x": 4}, "num_warps": 1},
+    #           {"block": {"x": 8}, "num_warps": 1},
+    #           {"block": {"x": 1}, "num_warps": 2}]},
+    #       {"kind": "POINTWISE", "ndim": 1, "configs": [
+    #           {"block": {"x": 4096}, "num_warps": 4},
+    #           {"block": {"x": 128}, "num_warps": 4},
+    #           {"block": {"x": 512}, "num_warps": 4}]},
+    #       {"kind": "POINTWISE", "hint": "SQUARE", "ndim": 2, "configs": [
+    #           {"block": {"x": 32, "y": 16}, "num_warps": 16},
+    #           {"block": {"x": 64, "y": 64}, "num_warps": 8},
+    #           {"block": {"x": 64, "y": 32}, "num_warps": 16}]},
+    #       {"kind": "POINTWISE", "hint": "DEFAULT", "ndim": 2, "configs": [
+    #           {"block": {"x": 64, "y": 64}, "num_warps": 4},
+    #           {"block": {"x": 32, "y": 64}, "num_warps": 4},
+    #           {"block": {"x": 64, "y": 16}, "num_warps": 4}]},
+    #   ]}
+    extra_kernel_configs: dict[str, Any] = {}
+    # Raise instead of warning when extra_kernel_configs or an
+    # InductorChoices.extra_kernel_configs override targets another API version.
+    strict_kernel_config_version: bool = False
 
 
 class aot_inductor:
@@ -3099,6 +3220,9 @@ class aot_inductor:
     # For XPU, this means generating SPIR-V files for kernels, and the SPIR-V files
     # will be compiled to target different XPU architectures at runtime.
     emit_multi_arch_kernel: bool | None = None
+
+    # Target archs for emit_multi_arch_kernel, e.g. ["gfx90a", "gfx942"] for ROCm.
+    multi_arch_kernel_targets: list[str] = []
 
     # If not None, the generated files with use this name in file stem.
     # If None, we will use a hash to name files.
@@ -3443,19 +3567,22 @@ class rocm:
     # Read once at config import from TORCHINDUCTOR_ORIGAMI; on unless that is
     # set to something other than "1".
     #
-    # config.patch behaviour:
-    #   patching to False  -- disables origami at call time (_origami_enabled()).
-    #   patching to True   -- no effect; the rocm-origami import is cached at
-    #                         heuristics/template/triton.py load time and cannot
-    #                         be re-triggered by a runtime patch.
+    # config.patch behaviour: every origami call site in
+    # heuristics/template/triton.py checks _origami_enabled(), which reads this
+    # knob at call time. Patching to True or False therefore takes effect for
+    # the compiles inside the patch only; TORCHINDUCTOR_ORIGAMI merely sets
+    # this default at config import.
     #
-    # The package is loaded only when all of these hold:
+    # The package is imported on first use, once per process, when all hold:
     #   - IS_ROCM (torch.version.hip is not None)
-    #   - config.max_autotune
-    #   - config.rocm.origami (this knob)
-    #   - rocm-origami is installed (else the import gate sets it inert)
+    #   - this knob is on when a consumer reaches the origami path
+    #   - a consumer runs: GEMM templates are only generated under
+    #     max_autotune or max_autotune_gemm; FlexAttention needs max_autotune.
+    #     Enabling either via config.patch or torch.compile(mode=...) works.
+    #   - rocm-origami is installed and compatible (else Origami stays inert)
     # Each consumer has additional gates. GEMM requires its DEFAULT search space
-    # and warns when EXHAUSTIVE bypasses it. FlexAttention currently requires its
+    # and logs at info level (once per process) when EXHAUSTIVE bypasses it.
+    # FlexAttention currently requires its
     # DEFAULT search space, the stock config lookup, and a static, dense,
     # contiguous forward problem on a target listed in _ORIGAMI_FLEX_TARGETS
     # (currently gfx950) within that target's measured shape domain: equal QK/V

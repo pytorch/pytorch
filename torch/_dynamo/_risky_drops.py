@@ -16,8 +16,8 @@ from typing import TYPE_CHECKING
 from torch._guards import ChainedSource
 from torch.utils._config_module import ConfigModule
 
+from ._aot_guard_failures import _BUILTINS_DICT_PREFIX, _IMPORT_ALIAS_PREFIX
 from ._library_modules import _is_library_module, _norm, _owning_module
-from .aot_compile import _BUILTINS_DICT_PREFIX, _IMPORT_ALIAS_PREFIX
 from .source import (
     AttrSource,
     DictGetItemSource,
