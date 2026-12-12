@@ -1,5 +1,6 @@
 # Owner(s): ["module: dynamo"]
 
+import collections
 import unittest
 from collections import namedtuple
 from dataclasses import dataclass
@@ -1324,6 +1325,36 @@ class TreeMapWithPathCompileTests(TestCase):
         self.assertIsInstance(result["obj"], MyObj)
         self.assertEqual(result["obj"].val, 84)
         self.assertTrue(torch.allclose(result["tensor"], torch.ones(2) + 1))
+
+    @parametrize_pytree_module_with_path
+    def test_fallback_subtree_keeps_root_keypath(
+        self, pytree_name: str, pytree
+    ) -> None:
+        """A subtree that falls back to tracing still sees keypaths from the root."""
+        tree = [torch.ones(2), collections.deque([torch.zeros(2)])]
+
+        def fn(arg):
+            return pytree.tree_map_with_path(lambda kp, x: (kp, x + 1), arg)
+
+        expected = fn(tree)
+        result = torch.compile(fn, backend="eager", fullgraph=True)(tree)
+        self.assertEqual(expected[0][0], result[0][0])
+        self.assertEqual(expected[1][0][0], result[1][0][0])
+        _assert_trees_allclose(self, expected, result)
+
+    def test_optree_none_is_internal_node(self) -> None:
+        """optree.tree_map_with_path does not call map_fn on None by default."""
+        _require_optree(self)
+
+        def fn(x):
+            return optree.tree_map_with_path(
+                lambda kp, v: "mapped" if v is None else v + 1, [x, None]
+            )
+
+        x = torch.ones(2)
+        result = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertIsNone(result[1])
+        self.assertEqual(result[0], x + 1)
 
 
 if __name__ == "__main__":  # pragma: no cover

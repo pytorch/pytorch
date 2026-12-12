@@ -1158,8 +1158,9 @@ class TensorVariable(VariableTracker):
         map_fn: VariableTracker,
         rest: list[VariableTracker],
         tree_map_kwargs: dict[str, VariableTracker],
+        keypath: tuple[Any, ...] | None = None,
     ) -> VariableTracker:
-        return map_fn.call_function(tx, [self, *rest], {})
+        return self._tree_map_leaf(tx, map_fn, rest, keypath)
 
     def valid_size(self) -> bool:
         return self._size is not None

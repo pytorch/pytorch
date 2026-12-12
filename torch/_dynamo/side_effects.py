@@ -1633,11 +1633,12 @@ def _codegen_const_dict_or_set_mutation(ctx: SideEffectReplayContext) -> None:
     #   + only if a key was removed from the input dict
     # (5) update the original dictionary with the dict created in (2)
     if var.has_new_items():
+        should_clear = var.should_clear_before_replay()
         cg(var.source)  # type: ignore[attr-defined]
         cg.load_method("update")
         cg(var, allow_cache=False)  # Don't codegen via source
 
-        if var.should_reconstruct_all:
+        if should_clear:
             cg(var.source)  # type: ignore[attr-defined]
             cg.load_method("clear")
 
@@ -1648,7 +1649,7 @@ def _codegen_const_dict_or_set_mutation(ctx: SideEffectReplayContext) -> None:
             ]
         )
 
-        if var.should_reconstruct_all:
+        if should_clear:
             # clear will appear before "update" as the suffixes are applied in
             # reverse order.
             ctx.suffixes.append(
