@@ -400,6 +400,9 @@ class InductorMeta(typing.TypedDict, total=False):
     kernel_name: str
     mutated_arg_names: typing.Any
     optimize_mem: bool
+    # Triton kwargs from InductorChoices.extra_kernel_configs, read by the
+    # runtime heuristics.
+    extra_autotune_configs: list[dict[str, int]]
     # Compile the kernel on its first launch, not with the graph's other kernels
     # (Kernel.compile_on_first_launch).
     compile_on_first_launch: bool
