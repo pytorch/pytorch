@@ -79,6 +79,34 @@ class TestMultiGpuMarker(TestCase):
         self.assertEqual(_decorator_gpu_requirement(plain), 0)
         self.assertEqual(_decorator_gpu_requirement(None), 0)
 
+    def test_requires_world_size_defers_skip_to_spawn(self):
+        # The decorator only stamps the requirement. The skip moved to
+        # _ensure_processes_spawned so it can use the device variant's count
+        # instead of the default accelerator's.
+        @requires_world_size(2)
+        def needs2(self):
+            pass
+
+        self.assertEqual(needs2._required_world_size, 2)
+        self.assertFalse(getattr(needs2, "__unittest_skip__", False))
+
+    def test_requires_world_size_helper_reads_stamp_by_name(self):
+        from torch.testing._internal.common_distributed import (
+            MultiProcContinuousTest,
+        )
+
+        class Stamped(MultiProcContinuousTest):
+            @requires_world_size(3)
+            def test_needs3(self):
+                pass
+
+            def test_plain(self):
+                pass
+
+        self.assertEqual(Stamped._required_world_size_for("test_needs3"), 3)
+        self.assertIsNone(Stamped._required_world_size_for("test_plain"))
+        self.assertIsNone(Stamped._required_world_size_for("test_missing"))
+
     def test_undeclared_requirement_is_zero(self):
         # No stamp means no declared requirement, so no threshold is cleared.
         def plain(self):
