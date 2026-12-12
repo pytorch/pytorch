@@ -1,14 +1,11 @@
 import builtins
 import dataclasses
-import enum
 import importlib
 import inspect
 import io
 import logging
 import os
 import pickle
-import re
-import sys
 import tempfile
 import types
 import weakref
@@ -19,16 +16,28 @@ from typing import Any, Optional, TYPE_CHECKING
 
 import torch
 import torch.fx
+from torch._dynamo._function_pickler import FunctionPicklerBase
 from torch._dynamo.convert_frame import GraphRuntimeEnv
 from torch._dynamo.graph_utils import _graph_device_types
-from torch._dynamo.package import (
-    _collapse_device_types,
-    FunctionPicklerBase,
-    SerializedCode,
-    SystemInfo,
-)
+from torch._dynamo.package import _collapse_device_types, SerializedCode, SystemInfo
 
-from . import convert_frame, external_utils
+from . import convert_frame
+from ._aot_guard_failures import (
+    _meant_an_exception,
+    _names_a_missing_global,
+    _quoted,
+    _raise_text,
+    _raised_line,
+    _STALE_AFTER_THROW,
+    _unwrapped_raise,
+)
+from ._aot_guard_scope import (
+    _guard_source_globals,
+    _GuardScope,
+    _module_namespace_name,
+    _recorded_guard_globals,
+    _resolve_guard_scope,
+)
 from .aot_compile_types import (
     BundledAOTAutogradSerializableCallable,
     SerializableCallable,
@@ -38,8 +47,8 @@ from .symbolic_convert import UNNAMED_SCOPE_PREFIX as _UNNAMED_SCOPE_PREFIX
 
 
 if TYPE_CHECKING:
-    from .guards import GuardManagerWrapper, GuardsState
-    from .output_graph import OutputGraphGuardsState
+    from ._guard_manager_wrapper import GuardManagerWrapper
+    from .guards import GuardsState
     from .package import SourceInfo
 
 
@@ -56,50 +65,6 @@ _EXTERNAL_DATA_HINT = (
 # default instead, in the one lookup a live scope needs.
 _UNBOUND = object()
 
-# What a raise can cost the tree it came out of, as the no-match report's caveat
-# states it. Phrased for one tree or several, since the report's caveat names
-# every tree it rests on. Hedged, because only a throw skips the reset on
-# check_nopybind_template's exits: a tree that returns with an error set (the
-# SystemError _unwrapped_raise reads through) reset on its way out, and neither
-# the last-resort veto nor this clause tells the two apart.
-_STALE_AFTER_THROW = (
-    "a C++ throw out of a tree can leave that tree's relational guard state "
-    "stale, so its next check can reject a call it fits or accept one it does not"
-)
-
-
-# A guard failure that is exactly a missing top-level global: the verbose code
-# part a guard tree reports for one ("KeyError on G['CONFIG']"). A trailing
-# subscript ("KeyError on G['CONFIG']['scale']") means the global itself
-# resolved and only a key inside it is absent, so the advice to define the
-# global would be wrong.
-_MISSING_GLOBAL_RE = re.compile(r"KeyError on G\[(?P<name>[^\[\]]*)\]")
-# The G['NAME'] operands of a symbolic-shape guard installed as a Python lambda.
-# Anchored: shape exprs are source names, so L['self'].myG['k'] carries no global.
-_SHAPE_GUARD_GLOBAL_RE = re.compile(r"\bG\['([^']*)'\]")
-
-# Names Dynamo mints into the scope the guards resolve against, rather than
-# names the caller wrote: the __import_* module aliases, the __builtins_dict___N
-# key, and the ___unnamed_scope_<id>_c<n> key an inlined frame whose globals
-# belong to no module is guarded through. A load seeds each of the three a kept
-# guard is rooted at, so a KeyError on one reports a gap in that seeding -- for
-# the last, a namespace the graph only specialized on: the key embeds id() of a
-# dict in the tracing process, so no module's vars() in a loading process holds
-# it, and the artifact carries the dict only where the graph lifted a value read
-# through it. None of the three is a name the advice below can send a caller to
-# define. The list is complete because a report here needs
-# a serializable guard rooted at a GlobalSource on the name: every other minted
-# family builds no Source (the codegen-only installs) or a guard type in
-# UNSUPPORTED_SERIALIZATION_GUARD_TYPES, which ___unnamed_scope's was not -- so
-# moving a type off that list means re-checking this one.
-_IMPORT_ALIAS_PREFIX = "__import_"
-_BUILTINS_DICT_PREFIX = "__builtins_dict__"
-_MINTED_GLOBAL_PREFIXES = (
-    _IMPORT_ALIAS_PREFIX,
-    _BUILTINS_DICT_PREFIX,
-    _UNNAMED_SCOPE_PREFIX,
-)
-
 
 def _picklable_unnamed_scope(scope: dict[str, Any]) -> dict[str, Any]:
     # exec inserts the LIVE builtins dict under __builtins__ into a namespace
@@ -108,108 +73,11 @@ def _picklable_unnamed_scope(scope: dict[str, Any]) -> dict[str, Any]:
     # stash there (pybind11 < 2.13 on CPython < 3.12 keeps its internals in a
     # PyCapsule), while nothing at load reads it: the artifact only subscripts
     # the dict. Send the guards pickler's stand-in, which loads as the live one.
-    from .guards import _live_builtins
+    from ._guards_pickle_support import _live_builtins
 
     if scope.get("__builtins__") is not builtins.__dict__:
         return scope
     return {**scope, "__builtins__": _live_builtins}
-
-
-def _names_a_missing_global(text: str) -> bool:
-    # Matched whole, against one verbose code part: matching a substring of the
-    # GuardDebugInfo string would also fire for the nested-key failure above.
-    match = _MISSING_GLOBAL_RE.fullmatch(text)
-    if match is None:
-        return False
-    return not match["name"].strip("\"'").startswith(_MINTED_GLOBAL_PREFIXES)
-
-
-def _unwrapped_raise(e: Exception) -> tuple[str, BaseException]:
-    """What a guard tree meant to raise, as ``(type name, exception)``. The
-    report line and the warning both read it, so the two cannot drift."""
-    # A tree returning to pybind with an exception still set arrives as a
-    # SystemError whose str() is the bound method's repr, so report what
-    # _PyErr_FormatFromCause chained behind it. __cause__, not __context__: that
-    # call sets both, but PEP 3134 sets __context__ for ANY exception raised while
-    # another was handled, so it would quote what the CALLER was handling. The
-    # whole run of SystemErrors, not one hop: a leaf's own `raise
-    # SystemError(...) from <exc>` is wrapped again at that boundary, so what the
-    # tree meant can sit two hops down, and an interrupt down there must not be
-    # read as an answer. It stops at the first link that is not a SystemError: an
-    # exception user code raised `from` an interrupt is that code's own answer,
-    # and reading past it would report the interrupt in its place.
-    # Bounded by the links already walked, the way TracebackException's own walk
-    # is: a key's __eq__ can chain two SystemErrors to each other, and an
-    # unbounded walk of that cycle spins inside dispatch before any record exists
-    # for the report to recover from. Ids are enough for the chain CPython
-    # builds, whose __cause__ is a strong reference: every link stays alive, so
-    # none is freed and its id reused under the set. A subclass shadowing
-    # __cause__ with a property that returns a fresh object is not covered --
-    # the walk still ends, at the first id it sees twice.
-    reason: BaseException = e
-    seen = {id(reason)}
-    while isinstance(reason, SystemError) and reason.__cause__ is not None:
-        reason = reason.__cause__
-        if id(reason) in seen:
-            break
-        seen.add(id(reason))
-    return type(reason).__name__, reason
-
-
-def _meant_an_exception(e: Exception) -> bool:
-    """Whether what a guard tree meant to raise is an ordinary ``Exception``."""
-    return isinstance(_unwrapped_raise(e)[1], Exception)
-
-
-def _quoted(reason: BaseException) -> str:
-    # The exception is the tree's, so its __str__ is user code: one that raises
-    # must not take the report or the warning with it. Every Exception is caught,
-    # one wrapping an interrupt included: nothing is unwrapped here, so a bare
-    # KeyboardInterrupt or SystemExit out of __str__ propagates while a
-    # SystemError raised from one is quoted as the raise it is. What a bare
-    # interrupt costs differs by caller: on the two _raised_line sites and on the
-    # advice's caveat -- which quotes a dispatch raise whose own entry line quotes
-    # something else, so this may be the first str() of it -- the interrupt
-    # escapes the report the caller was about to get, a report path that was
-    # already failing; the warning's quote is built over a graph whose guards
-    # passed, so the warning spends its one-shot only after the record is out.
-    try:
-        return str(reason)
-    except Exception as exc:
-        return f"<str() raised {type(exc).__name__}>"
-
-
-def _raise_text(e: Exception) -> str:
-    kind, reason = _unwrapped_raise(e)
-    # Keyed on that chain, not on where the raise came from: the clause explains
-    # why the text quotes a chained exception rather than the tree's own, so a
-    # raise with nothing chained (a TORCH_CHECK, which pybind translates at the
-    # same boundary into a plain RuntimeError) gets the text without it.
-    boundary = "" if reason is e else " (through the guard tree's pybind boundary)"
-    # Both halves are user text -- the kind is a class __name__, which a class
-    # built with type() can put a separator in -- and the report is read back
-    # with splitlines(); collapsed before the boundary clause is appended so a
-    # reason ending in a separator leaves no stray space before it.
-    return f"{' '.join(f'{kind}: {_quoted(reason)}'.splitlines())}{boundary}"
-
-
-def _raised_line(index: int, e: Exception) -> str:
-    return f"  [{index}] <guard check raised {_raise_text(e)}>"
-
-
-class _GuardScope(enum.Enum):
-    """Which dict the artifact's global guards resolve names against."""
-
-    # Never serialized: the guards still hold the tracing process's globals.
-    CAPTURED = "captured"
-    # A live scope the load path re-rooted the guards at, e.g. a function
-    # load's f_globals.
-    SUPPLIED = "supplied"
-    # Rebuilt for this load: the globals the graph lifted, the graph's freshly
-    # imported module aliases, the backend id, and whatever an f_globals= was
-    # merged over them. That merge copies, so a name bound in the f_globals
-    # after the load is invisible to these guards.
-    RECONSTRUCTED = "reconstructed"
 
 
 # Keep the format marker outside pickle so it is checked before the payload.
@@ -645,60 +513,6 @@ def atomic_write_binary(file_path: str, data: bytes):
     os.replace(temp_path, file_path)
 
 
-def _module_namespace_name(scope: dict[str, Any]) -> str | None:
-    """The name of the module whose live namespace ``scope`` is, else None."""
-    # Identity, not __name__ alone: a GraphModule's forward is exec'd into a
-    # private copy of its codegen globals, and a caller can hand over any dict.
-    name = scope.get("__name__")
-    module = sys.modules.get(name) if isinstance(name, str) else None
-    return name if module is not None and vars(module) is scope else None
-
-
-def _guard_source_globals(output_graph: "OutputGraphGuardsState") -> set[str]:
-    """The global names a kept guard's own originating_source IS."""
-    # A guard certifies its own source, not the object that source is reached
-    # through, so a CHAINED source does not count: a TENSOR_MATCH on
-    # G['D']['a'] certifies that one item, while the name a load can substitute
-    # is D, whose every other key the graph would then read live and unchecked.
-    # get_global_source_name would walk such a source up to D.
-    # guard_on_key_order is deliberately not unioned in, even though a
-    # dict-order check roots a global: guard_filter_fn never prunes that set, so
-    # a name only it contributes is precisely a name no surviving guard checks
-    # the value of. On the default aot_compile filter, which drops every global
-    # guard, an iterated global dict is exactly that shape.
-    # Narrower than the serialized global_scope for the same reason: the
-    # serializer also fills that from a ShapeEnvSource guard's shape_env_sources
-    # and from DUPLICATE_INPUT's source_b -- names whose value no guard checks,
-    # and which DUPLICATE_INPUT records before its optimizer-source early return,
-    # so an optimizer-rooted pair records one with no guard installed at all.
-    from .source import GlobalSource
-
-    return {
-        guard.originating_source.global_name
-        for guard in output_graph.guards
-        if isinstance(guard.originating_source, GlobalSource)
-    }
-
-
-def _recorded_guard_globals(guards_state: "GuardsState") -> set[str]:
-    """Every global name the kept guards read at check time."""
-    # Wider than their originating_sources: the serialized global_scope is the
-    # serializer's own record of the names the kept guards resolve, so it also
-    # carries a DUPLICATE_INPUT's source_b and a cpp-form SHAPE_ENV guard's
-    # shape_env_sources. A SHAPE_ENV guard installed as a Python lambda reads
-    # its G['NAME'] operands from the same scope, and none of them reaches
-    # global_scope -- shape_env_sources is filled from the cpp code parts alone
-    # -- so they are recovered from the lambda's own text.
-    # A filter that drops SHAPE_ENV drops them too: the builder records
-    # shape_code_parts on the save pass only, which runs over the kept guards.
-    names = set(guards_state.output_graph.global_scope)
-    shape_code_parts = guards_state.shape_code_parts
-    if shape_code_parts is not None and shape_code_parts.python_fallback:
-        for expr in shape_code_parts.python_code_parts.exprs:
-            names.update(_SHAPE_GUARD_GLOBAL_RE.findall(expr))
-    return names
-
-
 @dataclass
 class AOTCompiledFunction:
     _artifacts: CompileArtifacts
@@ -923,7 +737,7 @@ class AOTCompiledFunction:
                         f"{where}['__builtins__'] must be a dict or a module, got "
                         f"{type(bound).__name__}"
                     )
-        # No disown for an alias: import_source and CompilePackage._install_global
+        # No disown for an alias: import_source and _Installation.bind
         # bind one by plain dict assignment, and only install_global_unsafe
         # creates a CleanupHook, never for an alias.
         for alias, module_name in self._artifacts.runtime_env.import_sources.items():
@@ -1431,7 +1245,8 @@ def aot_compile_fullgraph(
             raise AssertionError("guards_state must not be None")
 
         source_info = SourceInfo(inlined_sources=set())
-        for traced_code in graph_capture_output.traced_code:
+        traced_codes = {id(c): c for c in graph_capture_output.traced_code}
+        for traced_code in traced_codes.values():
             source_info.add_code(traced_code)
 
         artifacts = CompileArtifacts(
@@ -1451,135 +1266,6 @@ def aot_compile_fullgraph(
         )
 
     return aot_compiled_fn
-
-
-def _resolve_guard_scope(
-    model: torch.nn.Module,
-) -> tuple[dict[str, Any] | None, str | None]:
-    # From model.forward, not the model: for a hooked module get_traced_fn would
-    # return Module._wrapped_call_impl and nn.Module's namespace. An nn.Module
-    # forward is refused for the same reason -- get_traced_fn rewrites an
-    # nn.Module argument to THAT module's forward, rooting the guards in its
-    # namespace with nothing raising. Plain assignment cannot produce one
-    # (nn.Module.__setattr__ files a Module under _modules, and the class
-    # attribute keeps winning the lookup), but object.__setattr__ can; refusing
-    # here also keeps get_traced_fn's Module branch, whose hook reads can raise
-    # AttributeError on an uninitialized module, off this path entirely.
-    from torch._dynamo.eval_frame import _static_getattr, innermost_fn
-
-    forward = model.forward
-    # Describe forward AS GIVEN, not what the unwrap below reached, in a bounded
-    # way that avoids dumping the entire module repr (functools.partial embeds
-    # the module's full repr).
-    forward_type = type(forward).__name__
-    forward_qualname = getattr(forward, "__qualname__", "")
-    described = (
-        f"{type(model).__name__}.forward ({forward_type}"
-        f"{f' named {forward_qualname}' if forward_qualname else ''})"
-    )
-    if isinstance(forward, torch.nn.Module):
-        return None, (
-            f"{described} is an nn.Module, which get_traced_fn would rewrite to "
-            "that module's forward, rooting the guards in its defining namespace; "
-            "bind a plain function or bound method as model.forward instead"
-        )
-    # innermost_fn follows the _torchdynamo_orig_callable chain the wrappers
-    # torch.compile, torch._dynamo.disable, run, optimize and optimize_assert
-    # return carry. A compile that wrapped its target in external_utils.wrap_inline
-    # (config.wrap_top_frame, or a forward defined under torch/) ends that chain
-    # on wrap_inline's inner, which only forwards to what it wraps, so a function
-    # OWNING external_utils' dict is followed to its __wrapped__, one hop per
-    # stacked compile. Keyed on the dict's identity, not __module__ (functools.wraps
-    # copies it): torch._dynamo.decorators' wraps'd wrappers are the root frame a
-    # capture traces, so they stay put. A bound method owns no __globals__ for
-    # _static_getattr (object.__getattribute__) to read, so one is never hopped.
-    resolved = innermost_fn(forward)
-    while _static_getattr(resolved, "__globals__") is vars(external_utils):
-        wrapped = _static_getattr(resolved, "__wrapped__")
-        if wrapped is None:
-            # wrap_dunder_call_ctx_manager's inner skips functools.wraps on purpose,
-            # as does wrap_inline_with_error_on_graph_break's wrapper, which only
-            # compile_wrapper._torchdynamo_inline holds: no public API binds it.
-            hopped = resolved is not forward
-            via = "resolves through a Dynamo wrapper to" if hopped else "is"
-            return None, (
-                f"{described} {via} a torch._dynamo.external_utils function with "
-                "no __wrapped__ to see through to the forward it wraps -- the "
-                "wrapper torch._dynamo.error_on_graph_break, patch_dynamo_config, "
-                "dont_skip_tracing, disable_nested_graph_breaks and "
-                "override_cudagraphs return skips functools.wraps; bind the "
-                "forward that decorator wrapped as model.forward instead"
-            )
-        resolved = wrapped
-    # torch.compile(mod).forward wraps the module's DISPATCH, not the forward
-    # the capture traced: the module itself under config.wrap_top_frame or a
-    # skip rule (OptimizedModule._initialize hands it to wrap_inline), which
-    # only the hop can reach, or otherwise the bound nn.Module.__call__, whose
-    # __func__ owns torch.nn.modules.module's namespace and fails the namespace
-    # test below. So does mod.forward = other.__call__ with no wrapper in
-    # front, a shape a capture did record that namespace for: refusing forgoes
-    # that agreement rather than seed a process-wide torch namespace.
-    if isinstance(resolved, torch.nn.Module):
-        return None, (
-            f"{described} resolves through a Dynamo wrapper to an nn.Module, "
-            "the module's dispatch rather than its forward; bind that module's "
-            "forward, or a wrapper over the forward rather than over the "
-            "module, as model.forward instead"
-        )
-    # get_traced_fn raises RuntimeError on a callable that is neither a
-    # function nor a method, and its __self__ branch returns __func__
-    # unchecked, so a C-implemented bound method (a tensor's sum) raises
-    # AttributeError there or on the __globals__ read.
-    try:
-        traced_fn = convert_frame.get_traced_fn(resolved)[0]
-        scope = traced_fn.__globals__
-    except (RuntimeError, AttributeError):
-        if resolved is forward:
-            return None, (
-                f"get_traced_fn cannot resolve {described} to a Python function; "
-                "make model.forward a plain function or bound method so its own "
-                "globals are used instead"
-            )
-        # torch.compile over a functools.partial or a tensor method wraps it in
-        # wrap_inline (no source file, not a function), so the unwrap lands on
-        # it; the cannot-resolve advice above would describe the
-        # compile_wrapper, a plain function that resolves fine.
-        return None, (
-            f"{described} resolves through a Dynamo wrapper to an instance of "
-            f"{type(resolved).__name__}, which get_traced_fn cannot resolve to "
-            "a Python function; bind a plain function or bound method as "
-            "model.forward instead"
-        )
-    # A forward that resolves to a function torch itself defines -- the
-    # nn.Module.forward a module never overrode, _LazyGraphModule._lazy_forward
-    # before a real recompile, the bound Module._wrapped_call_impl a wrapper over
-    # the module's dispatch hops to -- owns a torch module's namespace, which a
-    # load must neither root guards in nor seed: the seeding is permanent and
-    # installs no CleanupHook. The test is the namespace, not the function's
-    # __module__, which functools.wraps copies; a GraphModule's forward is
-    # exec'd into a private per-instance copy of its codegen globals, no
-    # module's namespace, and resolves.
-    namespace = _module_namespace_name(scope)
-    if namespace is not None and namespace.partition(".")[0] == "torch":
-        hopped = resolved is not forward
-        via = "resolves through a Dynamo wrapper to" if hopped else "resolves to"
-        what = traced_fn.__qualname__
-        wrapped = _static_getattr(traced_fn, "__wrapped__")
-        code = _static_getattr(traced_fn, "__code__")
-        if wrapped is not None and code is not None:
-            # functools.wraps copied the wrappee's __qualname__ onto the wrapper
-            # (a class-body @torch.compiler.wrap_numpy forward binds external_utils'
-            # wrap), which would read "X resolves to X".
-            what = (
-                f"{code.co_qualname}, a functools.wraps'd "
-                f"wrapper over {getattr(wrapped, '__qualname__', what)}"
-            )
-        return None, (
-            f"{described} {via} {what}, whose globals are {namespace}'s namespace, "
-            "a torch module a load neither roots guards in nor seeds; bind the "
-            "module's own forward, defined outside torch, as model.forward instead"
-        )
-    return scope, None
 
 
 def _unwrap_optimized_module(model: torch.nn.Module) -> torch.nn.Module:
