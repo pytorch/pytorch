@@ -42,6 +42,7 @@ jobs:
       build-environment: linux-jammy-py3.11-clang21
       docker-image-name: ci-image:pytorch-linux-jammy-py3.11-clang21
       ci-docker-hash: ${{ needs.get-label-type.outputs.ci-docker-hash }}
+      ci-docker-prefix: ${{ needs.get-label-type.outputs.ci-docker-prefix }}
       test-matrix: |
         { include: [
           { config: "default", shard: 1, num_shards: 10, runner: "${{ needs.get-label-type.outputs.label-type }}l-x86iavx512-16-128", fake_tensor: "cpp" },
@@ -99,6 +100,7 @@ jobs:
       build-environment: linux-jammy-py3.11-gcc11-build
       docker-image-name: ci-image:pytorch-linux-jammy-py3-gcc11-inductor-benchmarks
       ci-docker-hash: ${{ needs.get-label-type.outputs.ci-docker-hash }}
+      ci-docker-prefix: ${{ needs.get-label-type.outputs.ci-docker-prefix }}
       test-matrix: |
         { include: [
           { config: "inductor_amx", shard: 1, num_shards: 7, runner: "${{ needs.get-label-type.outputs.label-type }}l-x86iamx-8-64", fake_tensor: "cpp" },
@@ -140,6 +142,7 @@ jobs:
       build-environment: linux-jammy-cuda13.2-py3.11-gcc11
       docker-image-name: ci-image:pytorch-linux-jammy-cuda13.2-cudnn9-py3-gcc11
       ci-docker-hash: ${{ needs.get-label-type.outputs.ci-docker-hash }}
+      ci-docker-prefix: ${{ needs.get-label-type.outputs.ci-docker-prefix }}
       cuda-arch-list: '7.5 8.9'
       test-matrix: |
         { include: [
@@ -197,6 +200,7 @@ jobs:
       build-environment: linux-jammy-cuda13.2-py3.11-gcc11-sm86
       docker-image-name: ci-image:pytorch-linux-jammy-cuda13.2-cudnn9-py3-gcc11-inductor-benchmarks
       ci-docker-hash: ${{ needs.get-label-type.outputs.ci-docker-hash }}
+      ci-docker-prefix: ${{ needs.get-label-type.outputs.ci-docker-prefix }}
       cuda-arch-list: '8.6'
       test-matrix: |
         { include: [

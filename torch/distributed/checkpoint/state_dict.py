@@ -1162,7 +1162,12 @@ def _load_optim_state_dict(
 
             _ = tree_map_only(torch.Tensor, _device, local_state_dict)
             if device is None:
-                raise AssertionError("Expected device to be set")
+                # Stateless optimizers (e.g., SGD without momentum) have no
+                # tensors to move, so the device is unused. It is still set
+                # because _broadcast_state_dict and _distribute_state_dict
+                # require one, and refactoring them to accept no device is a
+                # larger change.
+                device = dist.distributed_c10d._get_pg_default_device()
             flatten_osd, osd_mapping = _flatten_state_dict(optim_state_dict)
             flatten_local_osd, local_osd_mapping = _flatten_state_dict(local_state_dict)
             if info.broadcast_from_rank0:
@@ -1184,6 +1189,9 @@ def _load_optim_state_dict(
             optim_state_dict = _unflatten_state_dict(
                 flatten_local_osd, local_osd_mapping
             )
+            # Flattening drops empty containers such as the empty state of a
+            # stateless optimizer.
+            optim_state_dict.setdefault(_STATE, {})
             for pg in optim_state_dict[_PG]:
                 if _PARAMS not in pg:
                     cast(dict[str, ValueType], pg)[_PARAMS] = []

@@ -6,6 +6,7 @@ Ported from CPython's Lib/test/test_bytes.py (BaseBytesTest class).
 
 import operator
 import sys
+import unittest
 
 import torch
 import torch._dynamo
@@ -1739,6 +1740,41 @@ class ByteArrayTest(torch._dynamo.test_case.TestCase):
             torch.compile(fn, backend="eager", fullgraph=True)(*args)
         self.assertEqual(torch.compile(fn, backend="eager")(*args), fn(*args))
 
+    @unittest.skipIf(sys.version_info < (3, 12), "__buffer__ needs Python 3.12+")
+    @parametrize("method", ["removeprefix", "removesuffix", "strip", "split"])
+    def test_buffer_subclass_arg_graph_break(self, method):
+        # A str subclass is traced as a constant, but its __buffer__ is user
+        # code. It must run on every call, not once at trace time.
+        calls = []
+        state = {"payload": b"he"}
+
+        class BufferStr(str):
+            __slots__ = ()
+
+            def __buffer__(self, flags):
+                calls.append(None)
+                return memoryview(state["payload"])
+
+        def fn(ba, arg, t):
+            return getattr(ba, method)(arg), t + 1
+
+        ba, t = bytearray(b"hello"), torch.ones(1)
+        arg = BufferStr("x")
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.Unsupported,
+            f"Dynamo does not know how to trace method `{method}` of class `bytearray`",
+        ):
+            torch.compile(fn, backend="eager", fullgraph=True)(ba, arg, t)
+
+        torch._dynamo.reset()
+        opt_fn = torch.compile(fn, backend="eager")
+        for payload in (b"he", b"lo"):
+            state["payload"] = payload
+            calls.clear()
+            self.assertEqual(opt_fn(ba, arg, t), fn(ba, arg, t))
+            # Once in the compiled call and once in the eager call.
+            self.assertEqual(len(calls), 2)
+
     def test_zfill_expandtabs_returns_new_bytearrays(self):
         def f(ba, x):
             return ba.zfill(1), ba.expandtabs(), x + 1
@@ -1829,6 +1865,87 @@ class ByteArrayTest(torch._dynamo.test_case.TestCase):
         self.assertEqual(out, ord("c"))
         self.assertEqual(b, bytearray(b"ab"))
         self.assertEqual(out_y, torch.ones(1) + 1)
+
+    @make_dynamo_test
+    def test_remove(self):
+        b = self.type2test(b"hello")
+        self.assertEqual(b.remove(ord("l")), None)
+        self.assertEqual(b, b"helo")
+        b.remove(ord("l"))
+        self.assertEqual(b, b"heo")
+        with self.assertRaisesRegex(ValueError, "value not found in bytearray"):
+            b.remove(ord("l"))
+        for value in (-1, 256, 2**64):
+            with self.assertRaisesRegex(ValueError, "byte must be in range"):
+                b.remove(value)
+        for value in ("e", b"e", 1.0):
+            with self.assertRaisesRegex(
+                TypeError, "cannot be interpreted as an integer"
+            ):
+                b.remove(value)
+        with self.assertRaisesRegex(TypeError, "takes exactly one argument"):
+            b.remove()
+        self.assertEqual(b, b"heo")
+        b.remove(ord("o"))
+        b.remove(ord("h"))
+        b.remove(Indexable(ord("e")))
+        self.assertEqual(b, b"")
+        b = self.type2test([0, 1, 126, 127, 128, 255])
+        b.remove(True)
+        b.remove(127)
+        b.remove(255)
+        self.assertEqual(b, bytes([0, 126, 128]))
+
+    @make_dynamo_test
+    def test_clear(self):
+        b = self.type2test(b"python")
+        it = iter(b)
+        next(it)
+        self.assertEqual(b.clear(), None)
+        self.assertEqual(b, b"")
+        self.assertEqual(list(it), [])
+        b.clear()
+        self.assertEqual(b, b"")
+        with self.assertRaisesRegex(TypeError, "takes no arguments"):
+            b.clear(1)
+        b.append(ord("p"))
+        self.assertEqual(b, b"p")
+
+    def test_remove_clear_arg_mutation(self):
+        @torch.compile(backend="eager", fullgraph=True)
+        def f(a, b, x):
+            a.remove(ord("b"))
+            b.clear()
+            return len(a), len(b), x + 1
+
+        x = torch.ones(1)
+        a, b = bytearray(b"abcb"), bytearray(b"xyz")
+        self.assertEqual(f(a, b, x), (3, 0, x + 1))
+        self.assertEqual(a, b"acb")
+        self.assertEqual(b, b"")
+
+    def test_remove_clear_unbound_subclass(self):
+        class Sub(bytearray):
+            pass
+
+        def remove(value, x):
+            y = x + 1
+            bytearray.remove(value, ord("b"))
+            return y
+
+        def clear(value, x):
+            y = x + 1
+            bytearray.clear(value)
+            return y
+
+        # One method per frame: a graph break in one must not hide the other.
+        x = torch.ones(1)
+        for f in (remove, clear):
+            value, expected = Sub(b"abc"), Sub(b"abc")
+            self.assertEqual(
+                torch.compile(f, backend="eager")(value, x), f(expected, x)
+            )
+            self.assertEqual(value, expected)
 
     def test_repr(self):
         @torch.compile(backend="eager")
