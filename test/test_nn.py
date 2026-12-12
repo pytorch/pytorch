@@ -6484,6 +6484,41 @@ def _bilinear_backward_runs_nhwc_gather(fn):
 class TestNNDeviceType(NNTestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
+    # https://github.com/pytorch/pytorch/issues/190061
+    @dtypes(torch.float32, torch.float16, torch.bfloat16)
+    @parametrize_test("idx_dtype", [torch.int32, torch.int64])
+    @parametrize_test("mode", ["sum", "mean"])
+    @parametrize_test("padding_idx", [None, 3])
+    def test_embedding_bag_scale_grad_by_freq(self, device, dtype, idx_dtype, mode, padding_idx):
+        # Rows 1 and 3 repeat (also across bags), row 5 appears once.
+        # Each row's gradient is divided by how often the row occurs in
+        # `indices`; padding entries get no gradient and do not count towards
+        # a bag's size in mean mode.
+        indices = [1, 3, 1, 3, 3, 5, 1]
+        bags = [(0, 2), (2, 5), (5, 7)]
+        grad_out = torch.arange(1, 13, dtype=torch.float32).reshape(3, 4)
+        freq = {i: indices.count(i) for i in set(indices)}
+
+        expected = torch.zeros(8, 4)
+        for b, (start, end) in enumerate(bags):
+            rows = [i for i in indices[start:end] if i != padding_idx]
+            denom = len(rows) if mode == "mean" else 1
+            for i in rows:
+                expected[i] += grad_out[b] / (freq[i] * denom)
+
+        weight = torch.randn(8, 4, device=device, dtype=dtype, requires_grad=True)
+        out = F.embedding_bag(
+            torch.tensor(indices, device=device, dtype=idx_dtype),
+            weight,
+            torch.tensor([s for s, _ in bags], device=device, dtype=idx_dtype),
+            mode=mode,
+            scale_grad_by_freq=True,
+            padding_idx=padding_idx,
+        )
+        out.backward(grad_out.to(device, dtype))
+        atol = {torch.float32: 1e-5, torch.float16: 5e-3, torch.bfloat16: 5e-2}[dtype]
+        self.assertEqual(weight.grad.cpu().float(), expected, atol=atol, rtol=atol)
+
     @dtypes(torch.float, torch.double)
     @parametrize_test("use_pos_weight", [False, True])
     @parametrize_test("create_graph", [False, True])
