@@ -37,6 +37,7 @@ from collections.abc import Callable, Iterable, Sequence
 from typing import Any, NoReturn, TYPE_CHECKING
 
 import torch
+from torch._subclasses.fake_tensor import _FakeTensorMeta, FakeTensor, is_fake_tensor
 from torch.overrides import BaseTorchFunctionMode
 from torch.utils._python_dispatch import is_traceable_wrapper_subclass
 
@@ -764,18 +765,24 @@ _VALUE_INDEPENDENT_TYPES = frozenset(
 )
 
 # __instancecheck__ hooks that provably do not read the instance value: the
-# Protocol hook looks only at attribute presence, and the typing alias hook
-# forwards to __subclasscheck__(type(obj)). Only these may be answered from the
+# Protocol hook looks only at attribute presence, the typing alias hook
+# forwards to __subclasscheck__(type(obj)), and FakeTensor's hook reads only
+# type(obj) for anything that is not a Tensor. Only these may be answered from the
 # type alone; an arbitrary hook may read the value itself. Looked up defensively
 # because they are private: a future typing change must not turn importing
 # dynamo into an AttributeError.
 _VALUE_INDEPENDENT_INSTANCECHECKS = frozenset(
-    hook
-    for hook in (
-        getattr(getattr(typing, name, None), "__instancecheck__", None)
-        for name in ("_ProtocolMeta", "_BaseGenericAlias")
-    )
-    if hook is not None
+    [
+        *(
+            hook
+            for hook in (
+                getattr(getattr(typing, name, None), "__instancecheck__", None)
+                for name in ("_ProtocolMeta", "_BaseGenericAlias")
+            )
+            if hook is not None
+        ),
+        _FakeTensorMeta.__instancecheck__,
+    ]
 )
 
 
@@ -821,6 +828,7 @@ def _uses_custom_classinfo_check(
             ("torch.nn.parameter", "_ParameterMeta"),
             ("torch.nn.parameter", "_BufferMeta"),
             ("torch.distributed.fsdp._flat_param", "_FlatParameterMeta"),
+            ("torch._subclasses.fake_tensor", "_FakeTensorMeta"),
         }:
             return False
 
@@ -2658,8 +2666,28 @@ class BuiltinVariable(TypeVariable):
                             # torch.nn.Parameter has a meta-class that overrides __isinstance__,
                             # the isinstance check here allows us to invoke that logic.
                             return isinstance(example_val, ty)
-                        else:
-                            return issubclass(arg.python_type(), ty)
+                        if (
+                            ty is FakeTensor
+                            and arg.source is not None
+                            and arg.source.subguards_allowed()
+                            and not is_constant_source(arg.source)
+                            and not isinstance(
+                                arg, variables.UnspecializedPythonVariable
+                            )
+                            and issubclass(arg.python_type(), torch.Tensor)
+                        ):
+                            # python_type() is torch.Tensor for every tensor input,
+                            # fake or not, so check the input itself. TENSOR_MATCH
+                            # guards a Python FakeTensor's type; C++ fakes need
+                            # their own guard.
+                            real = arg.get_real_value()
+                            guard_fn = functools.partial(
+                                GuardBuilder.FAKE_TENSOR_MATCH,
+                                expected=torch._C._is_fake_tensor(real),
+                            )
+                            install_guard(arg.source.make_guard(guard_fn))
+                            return is_fake_tensor(real)
+                        return issubclass(arg.python_type(), ty)
 
                     dtypes = tensortype_to_dtype[ty]
                     # pyrefly: ignore [missing-attribute]

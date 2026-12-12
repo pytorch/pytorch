@@ -47,6 +47,7 @@ from ..pattern_matcher import (
 )
 from .decompose_mem_bound_mm import check_device
 from .replace_random import replace_random_passes
+from .strided_mm_to_bmm import patterns as strided_mm_to_bmm_patterns
 
 
 PatternMatcherPass = functools.partial(
@@ -60,6 +61,7 @@ aten = torch.ops.aten
 prims = torch.ops.prims
 
 pass_patterns = [
+    strided_mm_to_bmm_patterns,  # before pad_mm (in patterns), which then pads the bmm
     patterns,
     PatternMatcherPass(),
 ]
@@ -1256,7 +1258,7 @@ for reverse, to_dtype in itertools.product((False, True), repeat=2):
     register_graph_pattern(
         _partial_softmax_pattern(aten.mul.Tensor, reverse=reverse, to_dtype=to_dtype),
         # pyrefly: ignore [bad-argument-type]
-        pass_dict=pass_patterns[1],
+        pass_dict=pass_patterns[2],
         extra_check=_other_is_broadcasted_in_dim,
     )(mul_softmax_pattern)
 
@@ -1295,7 +1297,7 @@ for to_dtype in (False, True):
     register_graph_pattern(
         _partial_softmax_pattern(aten.div.Tensor, to_dtype=to_dtype),
         # pyrefly: ignore [bad-argument-type]
-        pass_dict=pass_patterns[1],
+        pass_dict=pass_patterns[2],
         extra_check=_other_is_broadcasted_in_dim,
     )(div_softmax_pattern)
 

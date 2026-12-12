@@ -1735,6 +1735,37 @@ class DistMathOpsTest(DTensorContinuousTestBase):
         self.assertEqual(len(comm_counts), 1)
         self.assertEqual(comm_counts[funcol.all_gather_into_tensor], 1)
 
+    def _pinv_inputs(self, batch):
+        # Matrices with singular values [3, 2, 1, 0.5, 0.05], and per-matrix
+        # tolerances that cut a different number of them in each batch entry.
+        torch.manual_seed(0)
+        q1, _ = torch.linalg.qr(torch.randn(batch, 5, 5, device=self.device_type))
+        q2, _ = torch.linalg.qr(torch.randn(batch, 5, 5, device=self.device_type))
+        s = torch.tensor([3.0, 2.0, 1.0, 0.5, 0.05], device=self.device_type)
+        A = (q1 * s) @ q2.mT
+        tols = {
+            "atol": torch.linspace(0.0, 1.5, batch, device=self.device_type),
+            "rtol": torch.linspace(0.0, 0.5, batch, device=self.device_type),
+        }
+        return A, tols
+
+    @with_comms
+    def test_linalg_pinv_batched_tolerance(self):
+        # atol/rtol broadcast against A's batch dims, so they shard along with it.
+        mesh = self.build_device_mesh()
+        A, tols = self._pinv_inputs(2 * self.world_size)
+        for name, tol in tols.items():
+            # The second case takes its output batch dim from the tolerance alone.
+            for a, a_placement in ((A, Shard(0)), (A[0], Replicate())):
+                ref = torch.linalg.pinv(a, **{name: tol})
+                da = distribute_tensor(a, mesh, [a_placement])
+                dtol = distribute_tensor(tol, mesh, [Shard(0)])
+                with CommDebugMode() as comm_mode:
+                    out = torch.linalg.pinv(da, **{name: dtol})
+                self.assertEqual(comm_mode.get_total_counts(), 0)
+                self.assertEqual(out.placements, (Shard(0),))
+                self.assertEqual(out.full_tensor(), ref)
+
     @with_comms
     def test_vector_norm(self):
         device_mesh = self.build_device_mesh()
@@ -1979,6 +2010,41 @@ class DistMathOpsTest(DTensorContinuousTestBase):
             torch.linalg.vector_norm(partial_min, -inf).full_tensor(),
             torch.linalg.vector_norm(partial_min.full_tensor(), -inf),
         )
+
+    @with_comms
+    @parametrize("ord", [-1, -2.5, float("-inf"), float("inf")])
+    def test_norm_without_identity_empty_shard(self, ord):
+        # The norm kernels raise on an empty reduced dim for ord = inf and every
+        # negative ord: these norms have no identity. Shard splits like
+        # torch.chunk, so 2 * world_size - 2 rows leave the last rank none (6
+        # rows on 4 ranks are split 2, 2, 2, 0). Such shards are gathered
+        # first, while a reduction over the other dim stays sharded.
+        device_mesh = self.build_device_mesh()
+        ws = self.world_size
+        torch.manual_seed(0)
+        x = torch.randn(2 * ws - 2 if ws > 2 else 1, 5, device=self.device_type)
+        dx = distribute_tensor(x, device_mesh, [Shard(0)])
+        norms = [
+            lambda t: torch.linalg.vector_norm(t, ord),
+            lambda t: torch.linalg.vector_norm(t, ord, dim=0),
+            lambda t: torch.linalg.norm(t, ord, dim=0),
+            lambda t: torch.norm(t, ord),
+            lambda t: torch._foreach_norm([t], ord)[0],
+        ]
+        for fn in norms:
+            self.assertEqual(fn(dx).full_tensor(), fn(x))
+        out = torch.linalg.vector_norm(dx, ord, dim=1)
+        self.assertEqual(out.placements, (Shard(0),))
+        self.assertEqual(out.full_tensor(), torch.linalg.vector_norm(x, ord, dim=1))
+
+        # Uneven but non-empty shards keep the sharded strategy.
+        y = torch.randn(2 * ws - 1, 5, device=self.device_type)
+        dy = distribute_tensor(y, device_mesh, [Shard(0)])
+        with CommDebugMode() as comm_mode:
+            out = torch.linalg.vector_norm(dy, ord)
+        self.assertTrue(out.placements[0].is_partial())
+        self.assertEqual(comm_mode.get_total_counts(), 0)
+        self.assertEqual(out.full_tensor(), torch.linalg.vector_norm(y, ord))
 
     @with_comms
     def test_foreach_powsum_sharded(self):

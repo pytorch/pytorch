@@ -4262,6 +4262,14 @@ tensor = _SymmetricMemory.empty_strided_p2p((1024,), (1,), torch.float32, device
             "CUDA_LAUNCH_BLOCKING": "0",
             **(env_overrides or {}),
         }
+        if backend == "NVSHMEM":
+            # These tests are single-node. When the container has no accessible
+            # IMEX channel, NVSHMEM's default fabric-handle VMM allocation fails
+            # with CUDA_ERROR_NOT_PERMITTED and aborts init, so use POSIX file
+            # descriptor handles unless the caller chose a handle type. Machines
+            # with an accessible IMEX channel (fabric handles work) keep the default.
+            if not os.access("/dev/nvidia-caps-imex-channels/channel0", os.R_OK):
+                env.setdefault("NVSHMEM_CUMEM_HANDLE_TYPE", "FILE_DESCRIPTOR")
         result = subprocess.run(
             [sys.executable, "-c", script + textwrap.dedent(body)],
             env=env,

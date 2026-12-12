@@ -5980,6 +5980,15 @@ class ForeachKernelSchedulerNode(FusedSchedulerNode):
             node for node in filtered_nodes if not node.has_strict_reduction()
         ]
 
+        # A split scan runs across many blocks only through TritonSplitScanKernel;
+        # a combo kernel would emit it as a single-block scan.
+        split_scans = [x for x in filtered_nodes if x.is_split_scan()]
+        if split_scans:
+            log.debug(
+                "ComboKernels: %d split scan nodes are filtered", len(split_scans)
+            )
+            filtered_nodes = [x for x in filtered_nodes if not x.is_split_scan()]
+
         # Filter out reduction nodes if combo_kernels_pointwise_only is enabled
         if config.combo_kernels_pointwise_only:
             reduction_nodes = [x for x in filtered_nodes if x.is_reduction()]

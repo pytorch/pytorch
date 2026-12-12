@@ -2148,8 +2148,7 @@ class CudaReproTests(TestCase):
         emulate_precision_casts_on_saved_tensors=True,
     )
     # With TF32 convs on CUDA, the compiled and eager input grads differ
-    # by ~1e-3 on some GPUs (an A100 MIG slice), far outside the 1e-5
-    # tolerances used for CUDA in this fp32 numerics check.
+    # by ~1e-3 on some GPUs, outside the tolerances for this fp32 check.
     @with_tf32_off
     def test_conv_bias_no_extra_cast_for_fp32(self):
         # fp32 conv output is not low precision: no cast, unchanged numerics.
@@ -2185,6 +2184,10 @@ class CudaReproTests(TestCase):
             # the measured maxima to allow for variation across XPU devices.
             out_tol = {"atol": 4e-4, "rtol": 1e-5}
             grad_tol = {"atol": 2e-4, "rtol": 1e-5}
+        elif device_type == "cuda" and not TEST_WITH_ROCM:
+            # FP32 cuDNN Winograd backward-data can amplify small differences
+            # in the gradients from eager and compiled log_softmax.
+            grad_tol = {"atol": 5e-5, "rtol": 1e-5}
         self.assertEqual(f1_out, eager_out, **out_tol)
         self.assertEqual(f1_grad, eager_grad, **grad_tol)
 

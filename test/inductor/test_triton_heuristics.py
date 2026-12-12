@@ -45,6 +45,7 @@ except ImportError:
 
 from torch._inductor import config
 from torch._inductor.heuristics.triton_codegen.reduction import (
+    _match_target_block_product,
     ROCmReductionHeuristic,
     XPUReductionHeuristic,
 )
@@ -880,6 +881,44 @@ class TestTritonHeuristics(TestCase):
             cfgs[0].kwargs,
             {"XBLOCK": 128, "YBLOCK": 8, "R0_BLOCK": 32},
         )
+
+    def test_tiled_outer_reduction_grows_r0_block_once_coalesced(self):
+        # Scores of (x * y * rsqrt(s)).sum(0) on bf16 [5247, 96, 128]: the
+        # outer reduction dim scores 0, which used to pin R0_BLOCK at 4.
+        self.assertEqual(
+            _match_target_block_product(
+                {"y": 128, "x": 128, "r0_": 8192},
+                {"y": 2014848, "x": 257998848, "r0_": 0},
+                4096,
+            ),
+            {"y": 1, "x": 32, "r0_": 128},
+        )
+        # A reduction already coalesced along r keeps its blocks.
+        self.assertEqual(
+            _match_target_block_product(
+                {"y": 64, "x": 64, "r0_": 4096}, {"y": 1, "x": 1, "r0_": 100}, 4096
+            ),
+            {"y": 2, "x": 2, "r0_": 1024},
+        )
+
+        # 2D (x, r) reductions don't use tiling scores, so they are unchanged.
+        def configs(ptr_dtype):
+            return [
+                c.kwargs
+                for c in _reduction_configs(
+                    size_hints={"x": 32768, "r0_": 8192},
+                    inductor_meta={
+                        "max_autotune": True,
+                        "reduction_hint": ReductionHint.OUTER,
+                    },
+                    triton_meta={
+                        "device": self._fake_cuda_device_properties(),
+                        "signature": {"in_ptr0": ptr_dtype},
+                    },
+                )
+            ]
+
+        self.assertEqual(configs("*bf16"), configs("*fp32"))
 
     def test_reduction_min_block_preserves_tile_product(self):
         cfg = _enforce_reduction_config_block_minimums(

@@ -105,6 +105,9 @@ jobs:
           REMOTE_BUILDKIT: "1"
           CI: "1"
           DOCKER_IMAGE: ${{ steps.tag.outputs.docker-image }}
+          # main, release and v* builds share the BuildKit pods with ciflow/docker
+          # PR builds, so they build without any cache a PR build could have written
+          DOCKER_BUILD_NO_CACHE: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.ref, 'refs/tags/v')) && '1' || '' }}
         shell: bash
         working-directory: .ci/docker
         run: |

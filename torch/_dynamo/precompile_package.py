@@ -44,6 +44,7 @@ from ._capture_patches import (
     _check_capture_options,
     _graph_capture_available,
     _inductor_setting,
+    _tunes_at_replay,
 )
 from ._capture_summary import (
     _check_complete,
@@ -458,10 +459,18 @@ class PrecompileSession(Generic[_P, _R]):
         # The capture's CUDA graph settings, resolved here like the pins: the
         # artifact records them beside its options, for a serve-time compile.
         self._cudagraph_options: dict[str, bool] = {}
+        self.tunes_at_replay = False
         if self._backend_name == "inductor":
             options: Mapping[str, object] = (
                 {} if isinstance(backend, str) else backend.config
             )
+            # Decided once, from incremental_autotune as the compiles see it. An
+            # ambient value is held too, so every kernel gets the plugin (or
+            # not) that the decision assumed.
+            self.tunes_at_replay = _tunes_at_replay(options)
+            if "incremental_autotune" not in options:
+                incremental = _inductor_setting(options, "incremental_autotune")
+                self._inductor_pins["incremental_autotune"] = bool(incremental)
             trees = _inductor_setting(options, "triton.cudagraph_trees")
             self._inductor_pins["triton.cudagraph_trees"] = bool(trees)
             # Dynamo reads triton.cudagraphs too: under it a Python float argument
@@ -564,7 +573,9 @@ class PrecompileSession(Generic[_P, _R]):
         try:
             with (
                 _capture_config(
-                    lowers_kernels=lowers_kernels, inductor_pins=self._inductor_pins
+                    lowers_kernels=lowers_kernels,
+                    inductor_pins=self._inductor_pins,
+                    tunes_at_replay=self.tunes_at_replay,
                 ),
                 torch._dynamo.config.patch(accumulated_recompile_limit=limit),
             ):

@@ -3355,10 +3355,14 @@ class CppWrapperCpu(PythonWrapperCodegen):
                         a.node.expr if isinstance(a, torch.SymInt) else a for a in arg
                     ]
                     new_int_args.extend([cexpr(expr) for expr in expressions])
-                # List[Scalar]
-                elif isinstance(arg_type.getElementType(), torch.NumberType):
-                    # Only treat int Scalar as dynamic
-                    is_int_type = [isinstance(a, int) for a in arg]
+                # List[Scalar] or List[Optional[Scalar]]
+                elif arg_type.getElementType() in (
+                    torch.NumberType.get(),
+                    torch.OptionalType(torch.NumberType.get()),
+                ):
+                    # Only treat int Scalar as dynamic. `bool` is an int
+                    # subclass but is serialized as_bools and prefilled statically.
+                    is_int_type = [type(a) is int for a in arg]
                     if any(is_int_type):
                         if not all(is_int_type):
                             raise AssertionError(
@@ -4173,6 +4177,11 @@ if (!custom_op_wrapper) {
                         raise AssertionError(type(raw_arg))
                     list_var = next_tmp("tmp_list")
                     elem_type = arg_type.getElementType()
+                    # SymInts are concrete at runtime. Box a SymInt[] as an int
+                    # list, as eager dispatch does: kernels registered with an
+                    # int[] signature only unbox lists tagged as ints.
+                    if isinstance(elem_type, torch.SymIntType):
+                        elem_type = torch.IntType.get()
                     dispatch_lines.writeline(
                         f"c10::impl::GenericList {list_var}({type_expr(elem_type)});"
                     )

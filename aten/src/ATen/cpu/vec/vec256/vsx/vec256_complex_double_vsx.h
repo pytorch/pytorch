@@ -509,18 +509,14 @@ class Vectorized<ComplexDbl> {
     return map(at::native::sgn_impl);
   }
 
-  Vectorized<ComplexDbl> operator<(const Vectorized<ComplexDbl>& other) const {
-    TORCH_CHECK(false, "not supported for complex numbers");
-  }
-  Vectorized<ComplexDbl> operator<=(const Vectorized<ComplexDbl>& other) const {
-    TORCH_CHECK(false, "not supported for complex numbers");
-  }
-  Vectorized<ComplexDbl> operator>(const Vectorized<ComplexDbl>& other) const {
-    TORCH_CHECK(false, "not supported for complex numbers");
-  }
-  Vectorized<ComplexDbl> operator>=(const Vectorized<ComplexDbl>& other) const {
-    TORCH_CHECK(false, "not supported for complex numbers");
-  }
+  Vectorized<ComplexDbl> operator<(const Vectorized<ComplexDbl>&) const =
+      delete;
+  Vectorized<ComplexDbl> operator<=(const Vectorized<ComplexDbl>&) const =
+      delete;
+  Vectorized<ComplexDbl> operator>(const Vectorized<ComplexDbl>&) const =
+      delete;
+  Vectorized<ComplexDbl> operator>=(const Vectorized<ComplexDbl>&) const =
+      delete;
 
   Vectorized<ComplexDbl> eq(const Vectorized<ComplexDbl>& other) const {
     auto eq = (*this == other); // compares real and imag individually
