@@ -4090,17 +4090,18 @@ def capture(
     backend has to compile through AOTAutograd, with compilers that return an
     ``OutputCode`` (``aot_autograd(fw_compiler=...)``): its graphs are saved
     through the AOTAutograd cache.
-    A backend that returns any other callable, or one that lowers its graphs
-    with Inductor without being ``"inductor"``, raises
+    A backend that returns any other callable (a wrapper around the AOTAutograd
+    one included), or whose compilers return Inductor's compiled graph without
+    the backend being ``"inductor"``, raises
     :class:`~torch.compiler.PrecompileError` when the capture saves; an
     AOTAutograd compiler that returns something other than an ``OutputCode``
     fails its compile, with Dynamo's ``BackendCompilerFailed``. Whatever the
     saved graph unpickles has to be importable where the artifact is loaded.
     The kernel freezing and tuning described here apply to ``"inductor"`` only.
-    A registered backend is recorded under its registered name, given by name
-    or as the registered callable, and any other callable under its qualified
-    name, so ``load(..., allow_serve_time_compiles=True)`` takes only a capture
-    of a registered backend, registered in the loading process too.
+    A backend given by name is recorded under that name and a callable under
+    its qualified name, so ``load(..., allow_serve_time_compiles=True)`` takes
+    only a capture given a registered name, registered in the loading process
+    too.
 
     An ``"inductor"`` capture tunes every kernel while its graph lowers, since
     the artifact replays each kernel with one frozen config: Inductor's

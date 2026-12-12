@@ -419,9 +419,20 @@ class _CapturedBackends:
                 f"was compiled without it, cannot be served. {hint}"
             )
         if self._backend_name != "inductor":
-            for backend_id, artifact in collected.items():
+            for backend_id in entry.backend_ids:
+                artifact = collected[str(backend_id)]
                 if not isinstance(artifact, BundledAOTAutogradCacheArtifact):
                     continue
+                returned = self._package.cached_backends.get(backend_id)
+                if getattr(returned, "serialize", None) is None:
+                    # AOTAutograd's compiled function carries its serializer. The
+                    # artifact holds that function alone, not a wrapper around it.
+                    raise PackageError(
+                        f"the {self._backend_name!r} backend compiled graph "
+                        f"{backend_id} through AOTAutograd but returned another "
+                        "callable, which the artifact would leave out. Return "
+                        "the callable the AOTAutograd backend returns."
+                    )
                 compiled = (artifact.content.compiled_fw, artifact.content.compiled_bw)
                 if any(isinstance(c.result, CompiledFxGraph) for c in compiled if c):
                     # Freezing and loading Inductor's kernels is set up from the
@@ -478,17 +489,9 @@ class PrecompileSession(Generic[_P, _R]):
             self._options = backend.config
             _check_capture_options(backend.config)
         else:
-            from .backends import registry
-
-            registry._lazy_import()
-            names = [n for n, fn in registry._COMPILER_FNS.items() if fn is backend]
-            if names:
-                # A registered backend is the same one by object as by name.
-                self._backend_name = names[0]
-            else:
-                # Qualified, so a custom backend is never taken for a built-in one.
-                named = backend if hasattr(backend, "__qualname__") else type(backend)
-                self._backend_name = f"{named.__module__}.{named.__qualname__}"
+            # Qualified, so a callable is never taken for a registered backend.
+            named = backend if hasattr(backend, "__qualname__") else type(backend)
+            self._backend_name = f"{named.__module__}.{named.__qualname__}"
         # What every captured call holds torch._inductor.config to, read here (the
         # options over the ambient config). cudagraph_trees decides whether a graph
         # can compile for CUDA graphs and, at load, how it is wrapped, so one value
