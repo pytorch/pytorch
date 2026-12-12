@@ -10,11 +10,20 @@
 
 #include "output_base.h"
 
+#include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
+#include <string_view>
 #include <unordered_map>
+#include <unordered_set>
+
+namespace perfetto::protos::pbzero {
+class TrackEvent;
+} // namespace perfetto::protos::pbzero
 
 // @lint-ignore CLANGTIDY facebook-modularize-issue-check
 namespace KINETO_NAMESPACE {
@@ -114,8 +123,58 @@ class PerfettoTraceLogger {
   // Returns true when this build includes ZSTD packet compression support.
   static bool isPacketCompressionSupported();
 
+ protected:
+  using MetadataFieldFilter = std::function<bool(std::string_view)>;
+  using TrackEventExtensionWriter =
+      std::function<void(::perfetto::protos::pbzero::TrackEvent*)>;
+
+  // Extension hook for accelerator-specific subclasses.
+  // Called by `handleActivity()` after updating `activityCount_` and emitting
+  // the process descriptor. Return true if the activity was handled (the base
+  // class then calls `maybeFlush()` and returns).
+  virtual bool handleCustomActivity(
+      const ITraceActivity& activity,
+      const std::string& category);
+
  private:
+  enum class TrackEventKind {
+    SliceBegin,
+    Instant,
+  };
+
+  // OR this process's per-rank tag into a render-stage event id so co-located
+  // ranks stay distinct in a merged trace. A no-op for a non-distributed trace,
+  // a single-rank host (rankBits == 0) and correlation id 0 (no correlation).
+  uint64_t encodeRankEventId(uint64_t correlationId) const;
   void emitProcessDescriptor(uint64_t timestamp);
+  // Resolve and emit the SDK thread descriptor used as the parent for host
+  // slices. resourceId is the fallback when the producer provides no threadId.
+  uint64_t getOrCreateThreadTrackUuid(
+      int64_t deviceId,
+      int64_t resourceId,
+      int32_t threadId,
+      uint64_t timestamp);
+  uint64_t getOrCreateHostTrackUuid(
+      uint64_t threadTrackUuid,
+      uint64_t timestamp,
+      bool isAnnotation);
+  template <typename MetadataVisitor>
+  void emitBeginEvent(
+      const ITraceActivity& activity,
+      uint64_t trackUuid,
+      const std::string& category,
+      const MetadataFieldFilter& skipField = {},
+      const TrackEventExtensionWriter& writeExtension = {});
+  template <typename MetadataVisitor>
+  void emitEvent(
+      const ITraceActivity& activity,
+      uint64_t trackUuid,
+      const std::string& category,
+      TrackEventKind kind,
+      const MetadataFieldFilter& skipField = {},
+      const TrackEventExtensionWriter& writeExtension = {});
+  void emitEndEvent(const ITraceActivity& activity, uint64_t trackUuid) const;
+  uint64_t getOrAllocateOverheadTrackUuid(const std::string& name);
   struct TraceContext;
   // Volume-driven buffer drain, called once per handleActivity call. Drains to
   // the output file every drainEveryNEvents_ emits (see drainToFile).
@@ -178,6 +237,7 @@ class PerfettoTraceLogger {
   std::unordered_map<int64_t, DeviceEntry> devices_;
 
   size_t activityCount_{0};
+  std::set<std::string> jsonFallbackFields_;
   // Counts logical emits enqueued — incremented per emit call. Drives the
   // periodic chunk flush in maybeFlush.
   size_t enqueuedCount_{0};
@@ -195,6 +255,18 @@ class PerfettoTraceLogger {
   // skipped so a partial write can't produce a silently truncated trace.
   bool outputWriteFailed_{false};
   std::unique_ptr<WriterState> writer_;
+
+  std::unordered_set<int64_t> seenSourceFlowIds_;
+  std::unordered_set<int64_t> seenTerminatingFlowIds_;
+
+  struct HostTrackUuids {
+    uint64_t calls{0};
+    uint64_t annotations{0};
+  };
+  std::unordered_map<uint64_t, HostTrackUuids> hostTrackUuidsByThread_;
+  std::unordered_map<std::string, uint64_t> overheadTrackUuidByName_;
+
+  std::atomic<int> graphicsContextApi_{0};
 };
 
 } // namespace KINETO_NAMESPACE
