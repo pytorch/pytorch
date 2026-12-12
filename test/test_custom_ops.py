@@ -731,6 +731,109 @@ class TestCustomOp(CustomOpTestCaseBase):
         name = f"{self.test_ns}::pyobject_dispatch_profiled"
         self.assertEqual(sum(e.name == name for e in prof.events()), 1)
 
+    @skipIfTorchDynamo("Checks which dispatcher kernels run in eager")
+    def test_skip_autograd_kernel_if_no_grad(self):
+        lib = self.lib()
+        calls = []
+
+        def define(name, skip_if_no_grad):
+            lib.define(f"{name}(Tensor x, Tensor[] ys) -> Tensor")
+            op = getattr(self.ns(), name).default
+
+            def autograd_kernel(keyset, x, ys):
+                calls.append("autograd")
+                with torch._C._AutoDispatchBelowAutograd():
+                    keyset = keyset & torch._C._after_autograd_keyset
+                    return op.redispatch(keyset, x, ys)
+
+            lib.impl(name, lambda x, ys: x + 1, "CPU")
+            lib._impl_with_options(
+                name,
+                autograd_kernel,
+                "Autograd",
+                with_keyset=True,
+                skip_if_no_grad=skip_if_no_grad,
+            )
+            return op
+
+        op = define("skip_if_no_grad", True)
+        x = torch.zeros(2)
+        xg = torch.zeros(2, requires_grad=True)
+        for pyobj_dispatch in (True, False):
+            op._enable_pyobj_dispatch(pyobj_dispatch)
+            self.assertEqual(op._is_pyobj_dispatcher_enabled(), pyobj_dispatch)
+            calls.clear()
+            self.assertEqual(op(x, [x]), x + 1)
+            with torch.no_grad():
+                op(xg, [xg])
+            self.assertEqual(calls, [])
+            op(xg, [x])
+            op(x, [xg])
+            self.assertEqual(calls, ["autograd", "autograd"])
+
+        # Without the flag, the kernel runs on every call.
+        op = define("no_skip_if_no_grad", False)
+        for pyobj_dispatch in (True, False):
+            op._enable_pyobj_dispatch(pyobj_dispatch)
+            self.assertEqual(op._is_pyobj_dispatcher_enabled(), pyobj_dispatch)
+            calls.clear()
+            self.assertEqual(op(x, [x]), x + 1)
+            self.assertEqual(calls, ["autograd"])
+
+        for key in ("CPU", "CompositeExplicitAutograd"):
+            msg = f"needs an Autograd dispatch key, got {key}"
+            with self.assertRaisesRegex(ValueError, msg):
+                lib._impl_with_options(
+                    "skip_if_no_grad", lambda x, ys: x, key, skip_if_no_grad=True
+                )
+
+    @skipIfTorchDynamo("Checks which dispatcher kernels run in eager")
+    def test_custom_op_skips_autograd_kernel_if_no_grad(self):
+        calls = []
+        make_autograd_impl = torch._library.autograd.make_autograd_impl
+
+        def counting_make_autograd_impl(op, info):
+            autograd_impl = make_autograd_impl(op, info)
+
+            def counted(*args, **kwargs):
+                calls.append("autograd")
+                return autograd_impl(*args, **kwargs)
+
+            return counted
+
+        with patch.object(
+            torch._library.autograd, "make_autograd_impl", counting_make_autograd_impl
+        ):
+
+            @torch.library.custom_op(f"{self.test_ns}::skips_autograd", mutates_args=())
+            def f(x: Tensor) -> Tensor:
+                return x.clone()
+
+        f.register_autograd(lambda ctx, grad: grad)
+        op = f._opoverload
+        for pyobj_dispatch in (True, False):
+            op._enable_pyobj_dispatch(pyobj_dispatch)
+            self.assertEqual(op._is_pyobj_dispatcher_enabled(), pyobj_dispatch)
+            calls.clear()
+            f(torch.randn(2))
+            self.assertEqual(calls, [])
+            f(torch.randn(2, requires_grad=True))
+            self.assertEqual(calls, ["autograd"])
+
+    @skipIfTorchDynamo("Checks eager autograd behavior")
+    def test_custom_op_kernel_runs_below_autograd_without_grad(self):
+        w = torch.randn(3, requires_grad=True)
+
+        @torch.library.custom_op(
+            f"{self.test_ns}::uses_captured_param", mutates_args=()
+        )
+        def f(x: Tensor) -> Tensor:
+            return x * w
+
+        for pyobj_dispatch in (True, False):
+            f._opoverload._enable_pyobj_dispatch(pyobj_dispatch)
+            self.assertFalse(f(torch.randn(3)).requires_grad)
+
     @skipIfTorchDynamo("PyObject dispatch test is eager-only")
     def test_pyobject_dispatch_custom_op_autograd(self):
         @torch.library.custom_op(
