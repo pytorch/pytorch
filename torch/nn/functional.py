@@ -6,7 +6,7 @@ import importlib
 import math
 import typing as _typing
 import warnings
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Sequence as _Sequence
 from typing import (
     Any as _Any,
     cast as _cast,
@@ -2952,7 +2952,7 @@ def _check_batch_norm_unbacked_1d_params(
 
 @_jit_unused
 def _sizes_differ_for_warning(
-    target_size: Sequence[int], input_size: Sequence[int]
+    target_size: _Sequence[int], input_size: _Sequence[int]
 ) -> bool:
     if not any(isinstance(s, torch.SymInt) for s in target_size) and not any(
         isinstance(s, torch.SymInt) for s in input_size
