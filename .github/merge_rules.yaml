@@ -198,6 +198,7 @@
   - EasyCLA
   - Lint
   - pull
+  - greenlight-config-check / get-label-type
   - greenlight-config-check / check
 
 - name: OSS CI / Runners
