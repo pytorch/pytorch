@@ -2261,7 +2261,7 @@ def generic_richcompare_bool(
     identity = vt_identity_compare(v, w)
     if identity is not None and identity.as_python_constant():
         return ConstantVariable.create(op == "__eq__")
-    return generic_richcompare(tx, v, w, op)
+    return generic_is_true(tx, generic_richcompare(tx, v, w, op))
 
 
 def generic_hash_impl(

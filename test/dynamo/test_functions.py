@@ -7797,6 +7797,42 @@ class GraphModule(torch.nn.Module):
         self.assertEqual(fn(x), (x + 10, "RuntimeError"))
         self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
 
+    @parametrize("capture_scalar_outputs", (False, True))
+    @parametrize("shape", ((), (1,)))
+    def test_list_contains_tensor_equality(self, capture_scalar_outputs, shape):
+        def fn(x, y):
+            return x in [y]
+
+        rhs = torch.ones(shape)
+        with torch._dynamo.config.patch(capture_scalar_outputs=capture_scalar_outputs):
+            if not capture_scalar_outputs:
+                torch._dynamo.reset()
+                with (
+                    torch._dynamo.error_on_graph_break(True),
+                    self.assertRaisesRegex(Unsupported, "capture_scalar_outputs=False"),
+                ):
+                    torch.compile(fn, backend="eager")(rhs.clone(), rhs)
+
+            torch._dynamo.reset()
+            opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+            self.assertIs(opt_fn(rhs.clone(), rhs), True)
+            self.assertIs(opt_fn(torch.zeros(shape), rhs), False)
+
+    def test_list_contains_multi_element_tensor(self):
+        def fn(x, y):
+            return x in [y]
+
+        x = torch.zeros(3)
+        y = torch.ones(3)
+        torch._dynamo.reset()
+        self.assertIs(torch.compile(fn, backend="eager", fullgraph=True)(x, x), True)
+
+        torch._dynamo.reset()
+        with self.assertRaisesRegex(RuntimeError, "Boolean value of Tensor"):
+            fn(x, y)
+        with self.assertRaisesRegex(RuntimeError, "Boolean value of Tensor"):
+            torch.compile(fn, backend="eager")(x, y)
+
     def test_builtin_type_dict_mappingproxy_identity(self):
         def fn(x):
             first = list.__dict__
