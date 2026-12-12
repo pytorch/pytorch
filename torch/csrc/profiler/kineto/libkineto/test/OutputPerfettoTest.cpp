@@ -4534,13 +4534,15 @@ TEST(
     PerfettoTraceLogger logger(/*packet_compression_enabled=*/false);
     ASSERT_TRUE(logger.initializeOutputStream(outputPath));
     // Device 0 is a Tesla V100 with no "NVIDIA" substring in its name,
-    // identified as CUDA via computeMajor/computeMinor. Device 1 is a
-    // co-resident plugin accelerator with its own explicit vendor/architecture
-    // that must not be overwritten with NVIDIA.
+    // identified as CUDA via computeMajor + CUDA-only regsPerMultiprocessor.
+    // Device 1 is a co-resident plugin accelerator with explicit vendor/arch.
+    // Device 2 is a ROCm GPU with computeMajor + maxSharedMemoryPerMultiProcessor
+    // and no "AMD" in its name, which must resolve to AMD (never NVIDIA).
     logger.handleTraceStart(
         /*metadata=*/{},
-        R"({"id": 0, "name": "Tesla V100-SXM2-16GB", "computeMajor": 7, "computeMinor": 0},)"
-        R"({"id": 1, "name": "CustomAccel", "vendor": "CustomVendor", "architecture": "CustomArch"})");
+        R"({"id": 0, "name": "Tesla V100-SXM2-16GB", "computeMajor": 7, "computeMinor": 0, "regsPerMultiprocessor": 65536},)"
+        R"({"id": 1, "name": "CustomAccel", "vendor": "CustomVendor", "architecture": "CustomArch"},)"
+        R"({"id": 2, "name": "Radeon RX 7900 XTX", "computeMajor": 11, "computeMinor": 0, "maxSharedMemoryPerMultiProcessor": 65536})");
     logger.finalizeTrace();
   }
 
@@ -4561,13 +4563,16 @@ TEST(
     }
   });
 
-  ASSERT_EQ(gpus.size(), 2u);
+  ASSERT_EQ(gpus.size(), 3u);
   EXPECT_EQ(std::get<0>(gpus[0]), "Tesla V100-SXM2-16GB");
   EXPECT_EQ(std::get<1>(gpus[0]), "NVIDIA");
   EXPECT_EQ(std::get<2>(gpus[0]), "Volta");
   EXPECT_EQ(std::get<0>(gpus[1]), "CustomAccel");
   EXPECT_EQ(std::get<1>(gpus[1]), "CustomVendor");
   EXPECT_EQ(std::get<2>(gpus[1]), "CustomArch");
+  EXPECT_EQ(std::get<0>(gpus[2]), "Radeon RX 7900 XTX");
+  EXPECT_EQ(std::get<1>(gpus[2]), "AMD");
+  EXPECT_EQ(std::get<2>(gpus[2]), "");
 }
 
 TEST(OutputPerfettoTest, SkipsNonFiniteWarpsPerSmAndOccupancyFailureSentinels) {
@@ -4647,11 +4652,9 @@ TEST(
     ASSERT_TRUE(logger.initializeOutputStream(outputPath));
     logger.handleTraceStart(
         /*metadata=*/{}, R"({"id": 0, "name": "Intel(R) Data Center GPU"})");
-    logger.handleDeviceInfo(libkineto::DeviceInfo(0, 0, "XPU 0", "XPU 0"), 0);
-    logger.handleResourceInfo(
-        libkineto::ResourceInfo(
-            /*id=*/1, /*sortIndex=*/1, /*deviceId=*/0, "stream 1"),
-        0);
+    logger.handleDeviceInfo(libkineto::DeviceInfo(0, 0, "XPU 0", "XPU 0"));
+    logger.handleResourceInfo(libkineto::ResourceInfo(
+        /*id=*/1, /*sortIndex=*/1, /*deviceId=*/0, "stream 1"));
 
     // Registered resource track: stays on its per-resource track.
     libkineto::GenericTraceActivity onResource;
