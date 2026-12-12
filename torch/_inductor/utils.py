@@ -2858,6 +2858,19 @@ def tdm_descriptor_row_major(mat: IRNode) -> bool | None:
     return _tdm_row_major_from_strides(strides_i)
 
 
+def tdm_bmm_descriptor_row_major(mat: IRNode) -> bool | None:
+    """Classify a rank-3 bmm operand by the unit-stride dimension of its 2D slice."""
+    from .virtualized import V
+
+    strides = mat.get_stride()
+    if len(strides) != 3:
+        return None
+    strides_i = [
+        V.graph.sizevars.replace_backed_symbols_with_hints(st) for st in strides[1:]
+    ]
+    return _tdm_row_major_from_strides(strides_i)
+
+
 def _tdm_operand_policy_violation(
     mat: IRNode,
     accepted_dtypes: OrderedSet[torch.dtype],
@@ -3185,11 +3198,9 @@ def _xpu_descriptor_operands_compatible(matrices: Sequence[IRNode]) -> bool:
     return not aot_mode and sizevars.guard_or_false(condition)
 
 
-def use_triton_xpu_template(*matrices: IRNode, layout: Layout) -> bool:
-    """Whether the XPU mm templates may take this BF16/FP16 mm.
-    Gated to Xe2 or later by the device-ID table in torch.xpu._utils (currently
-    BMG only, where the configs were tuned); other devices keep the default templates."""
-    if not matrices or not config.triton.enable_xpu_mm_templates:
+def _use_xpu_descriptor_template_for_layout(layout: Layout) -> bool:
+    """Config, device, dtype and arch gate shared by the XPU descriptor templates."""
+    if not config.triton.enable_xpu_mm_templates:
         return False
     if layout.device.type != "xpu" or layout.dtype not in (
         torch.bfloat16,
@@ -3199,9 +3210,113 @@ def use_triton_xpu_template(*matrices: IRNode, layout: Layout) -> bool:
     from torch.utils._triton import has_triton_stable_tma_api
     from torch.xpu._utils import get_xpu_arch, XPUArch
 
-    if not has_triton_stable_tma_api() or get_xpu_arch(layout.device) < XPUArch.Xe2:
+    arch = get_xpu_arch(layout.device)
+    return has_triton_stable_tma_api() and arch >= XPUArch.Xe2
+
+
+def use_triton_xpu_template(*matrices: IRNode, layout: Layout) -> bool:
+    """Whether the XPU mm templates may take this BF16/FP16 mm.
+    Gated to Xe2 or later by the device-ID table in torch.xpu._utils (currently
+    BMG only, where the configs were tuned); other devices keep the default templates."""
+    if not matrices or not _use_xpu_descriptor_template_for_layout(layout):
         return False
     return _xpu_descriptor_operands_compatible(matrices)
+
+
+def _xpu_bmm_descriptor_operands_compatible(matrices: Sequence[IRNode]) -> bool:
+    """Rank-3 analogue of _xpu_descriptor_operands_compatible: each batch is loaded
+    through a rank-2 descriptor whose base is offset by the batch stride."""
+    from .virtualized import V
+
+    sizevars = V.graph.sizevars
+    aot_mode = V.graph.aot_mode
+    conditions = []
+    for mat in matrices:
+        strides = mat.get_stride()
+        if len(strides) != 3 or mat.get_name() in V.graph.unaligned_buffers:
+            return False
+        row_major = tdm_bmm_descriptor_row_major(mat)
+        if row_major is None:
+            return False
+        inner, outer = (
+            (strides[2], strides[1]) if row_major else (strides[1], strides[2])
+        )
+        conditions.append(sympy.Eq(inner, 1))
+        itemsize = mat.get_dtype().itemsize
+        # Xe2 2D block loads require a 4-byte aligned surface width along the
+        # contiguous dim; a sliced tensor can have a 16-byte aligned outer
+        # stride while its logical inner dim (e.g. odd K for bf16/fp16) is not.
+        inner_size = mat.get_size()[2] if row_major else mat.get_size()[1]
+        inner_bytes = inner_size * itemsize
+        if not _bytes_aligned(
+            sizevars.replace_backed_symbols_with_hints(inner_bytes), alignment=4
+        ):
+            return False
+        conditions.append(sympy.Eq(Mod(inner_bytes, 4), 0))
+        # The batch stride moves each batch's descriptor base, which must stay
+        # 16-byte aligned like the row pitch and the offset.
+        for nbytes in (
+            outer * itemsize,
+            strides[0] * itemsize,
+            mat.get_layout().offset * itemsize,
+        ):
+            if not _bytes_aligned(sizevars.replace_backed_symbols_with_hints(nbytes)):
+                return False
+            conditions.append(sympy.Eq(Mod(nbytes, TMA_ALIGNMENT), 0))
+
+    if not _descriptor_shapes_fit_in_int32(
+        [mat.get_size()[1:] for mat in matrices], add_guards=not aot_mode
+    ):
+        return False
+    condition = sympy.And(*conditions)
+    if sizevars.statically_known_true(condition):
+        return True
+    # AOTI does not check Inductor's guards at runtime.
+    return not aot_mode and sizevars.guard_or_false(condition)
+
+
+def use_triton_xpu_bmm_template(mat1: IRNode, mat2: IRNode, *, layout: Layout) -> bool:
+    """Whether the XPU bmm templates may take this BF16/FP16 bmm (Xe2+)."""
+    if not _use_xpu_descriptor_template_for_layout(layout):
+        return False
+    return _xpu_bmm_descriptor_operands_compatible((mat1, mat2))
+
+
+def xpu_descriptor_store_compatible(layout: Layout) -> bool:
+    """Whether the XPU mm/bmm templates can write this output through a tensor
+    descriptor (unit inner stride, 16-byte aligned outer strides and offset).
+
+    Operand admission does not imply this: with a column-major mat2 nothing
+    constrains N, so the output row pitch can be unaligned.
+
+    Rank 3 is the batched bmm output `[B, M, N]`, which the bmm template stores
+    through a rank-3 descriptor with a batch block of 1. There every non-innermost
+    stride is a byte pitch the descriptor has to encode, so all of them - the
+    per-row N and the per-batch M*N - must be 16-byte aligned.
+    """
+    from .virtualized import V
+
+    sizevars = V.graph.sizevars
+    aot_mode = V.graph.aot_mode
+    strides = layout.stride
+    if len(strides) not in (2, 3):
+        return False
+    if sizevars.replace_backed_symbols_with_hints(strides[-1]) != 1:
+        return False
+    itemsize = layout.dtype.itemsize
+    conditions = [sympy.Eq(strides[-1], 1)]
+    byte_pitches = [stride * itemsize for stride in strides[:-1]]
+    for nbytes in (*byte_pitches, layout.offset * itemsize):
+        if not _bytes_aligned(sizevars.replace_backed_symbols_with_hints(nbytes)):
+            return False
+        conditions.append(sympy.Eq(Mod(nbytes, TMA_ALIGNMENT), 0))
+    if not _descriptor_shapes_fit_in_int32([layout.size], add_guards=not aot_mode):
+        return False
+    condition = sympy.And(*conditions)
+    if sizevars.statically_known_true(condition):
+        return True
+    # AOTI does not check Inductor's guards at runtime.
+    return not aot_mode and sizevars.guard_or_false(condition)
 
 
 def use_triton_tma_template(
