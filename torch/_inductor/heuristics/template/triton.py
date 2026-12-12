@@ -3662,6 +3662,7 @@ class BlackwellTMATemplateConfigMixin(TMATemplateConfigMixin):
             raise AssertionError("Blackwell GEMM requires MMKernelInputs")
         _, mat2 = kernel_inputs.mat1mat2()
         element_size = mat2.get_dtype().itemsize
+        out_element_size = kernel_inputs.out_dtype().itemsize
         allow_tf32 = self._allow_tf32(kernel_inputs)
 
         # Get base template configs from superclass
@@ -3679,6 +3680,10 @@ class BlackwellTMATemplateConfigMixin(TMATemplateConfigMixin):
             # does not support so no invalid config reaches codegen.
             if use_meta_ws and not self._autows_constraints_ok(
                 template_kwargs, element_size=element_size
+            ):
+                continue
+            if not self._epilogue_tma_box_ok(
+                template_kwargs, element_size=out_element_size
             ):
                 continue
             # Some Triton versions requires num_warps >= 4 for WS
@@ -3710,6 +3715,21 @@ class BlackwellTMATemplateConfigMixin(TMATemplateConfigMixin):
             if two_ctas:
                 out["ctas_per_cga"] = (2, 1, 1)
             yield out
+
+    @staticmethod
+    def _epilogue_tma_box_ok(
+        template_kwargs: dict[str, Any], *, element_size: int
+    ) -> bool:
+        """With TMA epilogue stores or loads, each epilogue box is
+        BLOCK_N // EPILOGUE_SUBTILE wide, and a TMA box needs at least 16 bytes
+        in its last dimension (checked with the output dtype)."""
+        if not (
+            template_kwargs.get("tma_store")
+            or template_kwargs.get("tma_load_for_template_epilogue")
+        ):
+            return True
+        subtile = template_kwargs.get("EPILOGUE_SUBTILE", 1)
+        return (template_kwargs["BLOCK_N"] // subtile) * element_size >= 16
 
     @staticmethod
     def _autows_constraints_ok(
