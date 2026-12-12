@@ -794,8 +794,7 @@ def expand_to_full_mesh_op_strategy(
                 and (
                     inp.strategies[0].output_spec.placements == s.placements
                     or (
-                        allow_uneven_peer_layouts
-                        and _has_existing_layout(inp.shape, s)
+                        allow_uneven_peer_layouts and _has_existing_layout(inp.shape, s)
                     )
                 )
             )

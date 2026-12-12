@@ -22,7 +22,6 @@ The module supports key Dynamo features including:
 import collections
 import contextlib
 import copy
-import dataclasses
 import functools
 import inspect
 import itertools
@@ -98,6 +97,8 @@ from torch.utils._ordered_set import OrderedSet
 from torch.utils._python_dispatch import is_traceable_wrapper_subclass
 
 from . import config, exc, logging as torchdynamo_logging, variables
+from ._pt2_compliant_ops import check_pt2_compliant_op
+from ._source_range_format import get_instruction_source_311
 from .backends.registry import CompiledFn, CompilerFn
 from .bytecode_transformation import (
     create_binary_slice,
@@ -160,6 +161,7 @@ from .source import (
 from .utils import (
     _extract_tensor_dict,
     _get_cudagraph_override,
+    bytecode_tracing_timed,
     checkpoint_params,
     CleanupHook,
     clone_inputs,
@@ -168,7 +170,6 @@ from .utils import (
     counters,
     dynamo_timed,
     get_chromium_event_logger,
-    get_instruction_source_311,
     get_locals_to_steal,
     get_static_address_type,
     get_unique_name_wrt,
@@ -429,18 +430,14 @@ class WrapperBackend:
 Scope = dict[str, object]
 
 
-@dataclass
 class BytecodeTracingTimings:
-    """Accumulated wall-clock time (ns) for major components during Dynamo
-    bytecode tracing that are not related to variable trackers.  Each field
-    is an int accumulator that gets bumped via ``time.time_ns()`` in the
-    corresponding hot-path wrapper.  To add a new timer, add a field here
-    and wire up the wrapper in the relevant function."""
+    """Wall-clock time (ns) accumulated during Dynamo bytecode tracing by the
+    functions decorated with ``torch._dynamo.utils.bytecode_tracing_timed``,
+    keyed by timer name. To add a timer, decorate the function."""
 
-    get_fake_value_ns: int = 0
-    create_proxy_ns: int = 0
-    wrap_to_fake_tensor_and_record_ns: int = 0
-    variable_builder_call_ns: int = 0
+    def __init__(self) -> None:
+        # The totals live in C, where the decorated functions add to them.
+        self.c_timings = torch._C._dynamo.bytecode_tracing_timed.Timings()
 
     def report_and_reset(self) -> None:
         """Flush accumulated timings to the bytecode_tracing chromium event
@@ -448,13 +445,9 @@ class BytecodeTracingTimings:
         chromium_log = get_chromium_event_logger()
         # pyrefly: ignore [implicit-any]
         event_data = {}
-        for f in dataclasses.fields(self):
-            ns_val = getattr(self, f.name)
-            if ns_val > 0:
-                key = f.name.removesuffix("_ns")
-                event_data[f"{key}_time_s"] = ns_val / 1e9
-                compilation_time_metrics.setdefault(key, []).append(ns_val / 1e9)
-                setattr(self, f.name, 0)
+        for key, ns_val in self.c_timings.flush().items():
+            event_data[f"{key}_time_s"] = ns_val / 1e9
+            compilation_time_metrics.setdefault(key, []).append(ns_val / 1e9)
         if event_data:
             chromium_log.try_add_event_data("bytecode_tracing", **event_data)
 
@@ -1180,6 +1173,14 @@ class OutputGraph(OutputGraphCommon):
         return ParamBufferSource(intermediate_base, parts[1])
 
     def mark_bytecode_tracing_start(self) -> None:
+        # Make this pass's timings the target of bytecode_tracing_timed on this
+        # thread. mark_bytecode_tracing_stop closes the stack (closing twice is
+        # a no-op), which restores the enclosing pass's timings. An ExitStack
+        # callback, unlike a generator context manager, never runs from GC.
+        btt = torch._C._dynamo.bytecode_tracing_timed
+        self.compiler_trace_stack.callback(
+            btt.set_active, btt.set_active(self.bytecode_tracing_timings.c_timings)
+        )
         self.compiler_trace_stack.enter_context(
             dynamo_timed(
                 "bytecode_tracing",
@@ -4097,103 +4098,6 @@ class DynamoTracerOutput:
                 tc.fake_mode.shape_env.tracked_fakes = None
 
 
-err_epilogue = (
-    "With the current config, we will graph break "
-    "(and fall back to eager-mode PyTorch) on all ops "
-    "that have do not have the 'pt2_compliant_tag'. "
-    "Please see the following doc for how to mark this op as PT2 compliant "
-    "https://pytorch.org/tutorials/advanced/custom_ops_landing_page.html"
-)
-
-
-def resolve_op_overload(
-    output_graph: OutputGraph,
-    target: torch._ops.OpOverloadPacket,
-    args: Any,
-    kwargs: Any,
-) -> torch._ops.OpOverload:
-    overloads = tuple(target.overloads())
-    if len(overloads) == 1:
-        return getattr(target, overloads[0])
-
-    args, kwargs = torch.fx.node.map_aggregate(
-        (args, kwargs),
-        lambda arg: arg.node if isinstance(arg, torch.fx.Proxy) else arg,
-    )
-    args, kwargs = torch._dynamo.utils.get_fake_values_from_nodes(
-        output_graph.current_tx, (args, kwargs), False
-    )
-    try:
-        overload = torch._C._jit_resolve_packet(
-            target._qualified_op_name, *args, **kwargs
-        )
-    except RuntimeError as e:
-        unimplemented(
-            gb_type="Error when attempting to resolve op packet",
-            context="",
-            explanation=str(e),
-            hints=[],
-        )
-    return getattr(target, overload)
-
-
-def check_pt2_compliant_op(
-    output_graph: OutputGraph, kind: str, target: Any, args: Any, kwargs: Any
-) -> None:
-    if kind != "call_function":
-        return
-
-    def encountered_compliant_op(target: torch._ops.OpOverload) -> None:
-        if target.namespace in {"prim", "prims", "aten"}:
-            return
-        output_graph.compliant_custom_ops.add(target)
-
-    def encountered_non_compliant_op(target: torch._ops.OpOverload, msg: str) -> None:
-        output_graph.non_compliant_ops.add(target)
-        if config.only_allow_pt2_compliant_ops:
-            unimplemented(
-                gb_type="Encountered non-PT2-compliant op",
-                context="",
-                explanation=msg + " " + err_epilogue,
-                hints=[],
-            )
-
-    if isinstance(target, torch._ops.OpOverload):
-        if torch.Tag.pt2_compliant_tag in target.tags:
-            encountered_compliant_op(target)
-            return
-        encountered_non_compliant_op(
-            target,
-            f"Encountered the torch.ops.OpOverload {target} that is not PT2 compliant.",
-        )
-        return
-
-    if isinstance(target, torch._ops.OpOverloadPacket):
-        overloads = tuple(target.overloads())
-        op = resolve_op_overload(output_graph, target, args, kwargs)
-        if len(overloads) == 1:
-            if torch.Tag.pt2_compliant_tag in op.tags:
-                encountered_compliant_op(op)
-                return
-            encountered_non_compliant_op(
-                op,
-                f"Encountered the non-overloaded "
-                f"torch.ops.OpOverloadPacket {target} "
-                f"that is not PT2 compliant. ",
-            )
-            return
-
-        if torch.Tag.pt2_compliant_tag in op.tags:
-            encountered_compliant_op(op)
-        else:
-            encountered_non_compliant_op(
-                op,
-                f"Encountered the torch.ops.OpOverloadPacket {target} "
-                f"which resolves to the overload ({op._overloadname}) that is "
-                f"not PT2 compliant.",
-            )
-
-
 _compile_id_counter = itertools.count()
 
 P = ParamSpec("P")
@@ -4363,27 +4267,8 @@ class SubgraphTracer(fx.Tracer):
                 if "stack_trace" in meta:
                     node.meta["stack_trace"] = meta["stack_trace"]
 
+    @bytecode_tracing_timed("create_proxy")
     def create_proxy(
-        self,
-        kind: str,
-        target: Any,
-        args: Any,
-        kwargs: Any,
-        name: str | None = None,
-        type_expr: Any | None = None,
-        proxy_factory_fn: Callable[[fx.Node], fx.Proxy] | None = None,
-    ) -> fx.Proxy:
-        _t0 = time.time_ns()
-        try:
-            return self._create_proxy(
-                kind, target, args, kwargs, name, type_expr, proxy_factory_fn
-            )
-        finally:
-            self.output_graph.bytecode_tracing_timings.create_proxy_ns += (
-                time.time_ns() - _t0
-            )
-
-    def _create_proxy(
         self,
         kind: str,
         target: Any,
