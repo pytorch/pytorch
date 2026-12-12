@@ -3613,17 +3613,23 @@ class TestDistributionsDevice(DistributionsTestCase):
         self._check_log_prob(Exponential(rate), ref_log_prob)
         self._check_forward_ad(lambda x: x.exponential_())
 
+        set_rng_seed(0)  # see Note [Randomized statistical tests]
+        sample_len = 500_000
+        # For exponential samples, the relative standard errors of the sample
+        # mean and variance are 1/sqrt(n) and approximately sqrt(8/n).
+        mean_rtol = 5 / math.sqrt(sample_len)
+        var_rtol = math.sqrt(8) * mean_rtol
+
         def mean_var(lambd, sample):
             sample.exponential_(lambd)
-            mean = sample.float().mean()
-            var = sample.float().var()
-            self.assertEqual((1.0 / lambd), mean, atol=2e-2, rtol=2e-2)
-            self.assertEqual((1.0 / lambd) ** 2, var, atol=2e-2, rtol=2e-2)
+            sample = sample.float()
+            expected_mean = 1.0 / lambd
+            self.assertEqual(sample.mean(), expected_mean, atol=0, rtol=mean_rtol)
+            self.assertEqual(sample.var(), expected_mean**2, atol=0, rtol=var_rtol)
 
         for dtype in [torch.float, torch.double, torch.bfloat16, torch.float16]:
             for lambd in [0.2, 0.5, 1.0, 1.5, 2.0, 5.0]:
-                sample_len = 50000
-                mean_var(lambd, torch.rand(sample_len, dtype=dtype))
+                mean_var(lambd, torch.empty(sample_len, dtype=dtype))
 
     @unittest.skipIf(not TEST_NUMPY, "NumPy not found")
     def test_exponential_sample(self):
