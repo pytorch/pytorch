@@ -131,6 +131,7 @@ from torch.testing._internal.common_utils import (
     set_default_dtype_if_supported,
     set_rng_seed,
     skipIfTorchDynamo,
+    TEST_MKL,
     TestCase,
 )
 
@@ -3613,21 +3614,33 @@ class TestDistributionsDevice(DistributionsTestCase):
         self._check_log_prob(Exponential(rate), ref_log_prob)
         self._check_forward_ad(lambda x: x.exponential_())
 
+        mkl_generator = None
+        if self.device_type == "cpu" and TEST_MKL:
+            mkl_generator = torch.Generator(device=rate.device)
+            mkl_generator.manual_seed(2)  # see Note [Randomized statistical tests]
+
         def mean_var(lambd, sample):
-            sample.exponential_(lambd)
+            sample.exponential_(lambd, generator=generator)
             mean = sample.float().mean()
             var = sample.float().var()
             self.assertEqual((1.0 / lambd), mean, atol=2e-2, rtol=2e-2)
             self.assertEqual((1.0 / lambd) ** 2, var, atol=2e-2, rtol=2e-2)
 
         for dtype in [torch.float, torch.double, torch.bfloat16, torch.float16]:
+            use_mkl = self._uses_mkl_exponential(dtype)
+            generator = mkl_generator if use_mkl else None
+            make_buffer = torch.empty if use_mkl else torch.rand
             for lambd in [0.2, 0.5, 1.0, 1.5, 2.0, 5.0]:
-                sample_len = 50000
-                mean_var(lambd, torch.rand(sample_len, dtype=dtype))
+                mean_var(lambd, make_buffer(50_000, dtype=dtype))
+
+    def _uses_mkl_exponential(self, dtype=None):
+        dtype = torch.get_default_dtype() if dtype is None else dtype
+        return self.device_type == "cpu" and TEST_MKL and dtype != torch.double
 
     @unittest.skipIf(not TEST_NUMPY, "NumPy not found")
     def test_exponential_sample(self):
-        set_rng_seed(1)  # see Note [Randomized statistical tests]
+        seed = 2 if self._uses_mkl_exponential() else 1
+        set_rng_seed(seed)  # see Note [Randomized statistical tests]
         for rate in [1e-5, 1.0, 10.0]:
             self._check_sampler_sampler(
                 Exponential(rate),

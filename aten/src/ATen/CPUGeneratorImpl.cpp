@@ -2,6 +2,8 @@
 #include <ATen/EmptyTensor.h>
 #include <ATen/core/MT19937RNGEngine.h>
 #include <algorithm>
+#include <cstring>
+#include <limits>
 
 namespace at {
 
@@ -44,6 +46,15 @@ struct CPUGeneratorImplState {
   bool is_next_float_normal_sample_valid;
 };
 
+// Note [CPU generator MKL state layout]
+// The serialized MT19937 array stores each 32-bit word in a 64-bit slot. The
+// upper halves are unused by MT19937: its writers zero them and readers discard
+// them. After the first MKL reservation, pack_mkl_position stores a format tag
+// (0x4d4b4c01), the Philox seed, and the high and low offset words in the upper
+// halves of slots 0-3. The low halves and serialized state size are unchanged.
+// unpack_mkl_position recognizes the tag on both MKL and non-MKL builds. Loading
+// or cloning a checkpoint preserves this position without creating a VSL stream.
+
 /**
  * PyTorch maintains a collection of default generators that get
  * initialized once. The purpose of these default generators is to
@@ -74,6 +85,29 @@ inline static uint64_t make64BitsFrom32Bits(uint32_t hi, uint32_t lo) {
 
 } // namespace detail
 
+namespace {
+
+constexpr uint32_t mkl_state_tag = 0x4d4b4c01;
+
+void pack_mkl_position(uint64_t* words, detail::MKLStreamPosition position) {
+  const auto offset = static_cast<uint64_t>(position.offset);
+  words[0] |= uint64_t{mkl_state_tag} << 32;
+  words[1] |= uint64_t{position.seed} << 32;
+  words[2] |= offset & 0xffffffff00000000ULL;
+  words[3] |= offset << 32;
+}
+
+std::optional<detail::MKLStreamPosition> unpack_mkl_position(const uint64_t* words) {
+  if ((words[0] >> 32) != mkl_state_tag) {
+    return std::nullopt;
+  }
+  const auto offset = (words[2] & 0xffffffff00000000ULL) | (words[3] >> 32);
+  return detail::MKLStreamPosition{
+      static_cast<uint32_t>(words[1] >> 32), static_cast<int64_t>(offset)};
+}
+
+} // namespace
+
 /**
  * CPUGeneratorImpl class implementation
  */
@@ -91,6 +125,7 @@ void CPUGeneratorImpl::set_current_seed(uint64_t seed) {
   next_float_normal_sample_.reset();
   next_double_normal_sample_.reset();
   engine_ = mt19937(seed);
+  mkl_position_ = {};
 }
 
 /**
@@ -130,7 +165,7 @@ uint64_t CPUGeneratorImpl::seed() {
 
 /**
  * Sets the internal state of CPUGeneratorImpl. The new internal state
- * must be a strided CPU byte tensor and of the same size as CPUGeneratorImplState.
+ * must be a strided CPU byte tensor in the fixed-size CPU state format.
  */
 void CPUGeneratorImpl::set_state(const c10::TensorImpl& new_state) {
   using detail::CPUGeneratorImplState;
@@ -144,15 +179,15 @@ void CPUGeneratorImpl::set_state(const c10::TensorImpl& new_state) {
   at::mt19937 engine;
   auto new_state_size = new_state.numel();
 
-  TORCH_CHECK(new_state_size == size, "Expected a CPUGeneratorImplState of size ", size,
+  TORCH_CHECK(new_state_size == size,
+            "Expected a CPUGeneratorImplState of size ", size,
             " but found the input RNG state size to be ", new_state_size);
 
   auto rng_state = new_state.data_ptr_impl<CPUGeneratorImplState>();
   auto legacy_pod = &(rng_state->legacy_pod);
   // construct engine_
-  // Note that CPUGeneratorImplStateLegacy stored a state array of 64 bit uints, whereas in our
-  // redefined mt19937, we have changed to a state array of 32 bit uints. Hence, we are
-  // doing a std::copy.
+  // The narrowing copy keeps the MT19937 low halves and intentionally discards
+  // the upper halves. See Note [CPU generator MKL state layout].
   at::mt19937_data_pod rng_data{};
   std::copy(std::begin(legacy_pod->state), std::end(legacy_pod->state), rng_data.state_.begin());
   rng_data.seed_ = legacy_pod->the_initial_seed;
@@ -160,7 +195,12 @@ void CPUGeneratorImpl::set_state(const c10::TensorImpl& new_state) {
   rng_data.seeded_ = legacy_pod->seeded;
   rng_data.next_ = static_cast<uint32_t>(legacy_pod->next);
   engine.set_data(rng_data);
-  TORCH_CHECK(engine.is_valid(), "Invalid mt19937 state");
+  TORCH_CHECK(engine.is_valid() && legacy_pod->next <= at::MERSENNE_STATE_N &&
+              legacy_pod->next + rng_data.left_ <= at::MERSENNE_STATE_N + 1,
+              "Invalid mt19937 state");
+  auto position = unpack_mkl_position(legacy_pod->state);
+  TORCH_CHECK(!position || position->offset >= 0, "Invalid MKL stream offset");
+  mkl_position_ = position;
   this->engine_ = engine;
   this->next_float_normal_sample_ = rng_state->is_next_float_normal_sample_valid
       ? std::optional<float>(rng_state->next_float_normal_sample)
@@ -177,7 +217,7 @@ void CPUGeneratorImpl::set_state(const c10::TensorImpl& new_state) {
 c10::intrusive_ptr<c10::TensorImpl> CPUGeneratorImpl::get_state() const {
   using detail::CPUGeneratorImplState;
 
-  static const size_t size = sizeof(CPUGeneratorImplState);
+  constexpr size_t size = sizeof(CPUGeneratorImplState);
   static_assert(std::is_standard_layout_v<CPUGeneratorImplState>, "CPUGeneratorImplState is not a PODType");
 
   auto state_tensor = at::detail::empty_cpu({static_cast<int64_t>(size)}, ScalarType::Byte, std::nullopt, std::nullopt, std::nullopt, std::nullopt);
@@ -204,6 +244,10 @@ c10::intrusive_ptr<c10::TensorImpl> CPUGeneratorImpl::get_state() const {
   if (this->next_float_normal_sample_) {
     accum_state->is_next_float_normal_sample_valid = true;
     accum_state->next_float_normal_sample = *(this->next_float_normal_sample_);
+  }
+
+  if (mkl_position_) {
+    pack_mkl_position(accum_state->legacy_pod.state, *mkl_position_);
   }
 
   memcpy(rng_state, accum_state.get(), size);
@@ -271,14 +315,16 @@ void CPUGeneratorImpl::set_next_double_normal_sample(std::optional<double> randn
 }
 
 /**
- * Get the engine of the CPUGeneratorImpl
+ * Get only the MT19937 engine, excluding cached normal samples and Philox state.
+ * Use clone() or get_state() to preserve the full generator state.
  */
 at::mt19937 CPUGeneratorImpl::engine() {
   return engine_;
 }
 
 /**
- * Set the engine of the CPUGeneratorImpl
+ * Set only the MT19937 engine, leaving cached normal samples and Philox state
+ * unchanged. Use set_state() to restore the full generator state.
  *
  * See Note [Acquire lock when using random generators]
  */
@@ -301,11 +347,30 @@ std::shared_ptr<CPUGeneratorImpl> CPUGeneratorImpl::clone() const {
  * See Note [Acquire lock when using random generators]
  */
 CPUGeneratorImpl* CPUGeneratorImpl::clone_impl() const {
-  auto gen = new CPUGeneratorImpl();
+  auto gen = std::make_unique<CPUGeneratorImpl>();
   gen->set_engine(engine_);
   gen->set_next_float_normal_sample(next_float_normal_sample_);
   gen->set_next_double_normal_sample(next_double_normal_sample_);
-  return gen;
+  gen->mkl_position_ = mkl_position_;
+  return gen.release();
+}
+
+detail::MKLStreamPosition CPUGeneratorImpl::reserve_mkl_stream(int64_t count) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  const int64_t offset = mkl_position_ ? mkl_position_->offset : 0;
+  TORCH_CHECK(count >= 0 && count <= std::numeric_limits<int64_t>::max() - offset,
+              "MKL stream reservation exceeds the supported offset");
+  if (count == 0) {
+    return mkl_position_.value_or(detail::MKLStreamPosition{});
+  }
+  if (!mkl_position_) {
+    auto engine = engine_;
+    const auto seed = engine.data().next_ == 0 ? static_cast<uint32_t>(engine.seed()) : engine();
+    mkl_position_ = detail::MKLStreamPosition{seed, 0};
+  }
+  const auto start = *mkl_position_;
+  mkl_position_->offset += count;
+  return start;
 }
 
 } // namespace at

@@ -49,7 +49,7 @@ from torch.testing._internal.common_utils import (  # type: ignore[attr-defined]
     AlwaysWarnTypedStorageRemoval, TEST_WITH_TORCHDYNAMO, xfailIfTorchDynamo,
     xfailIfS390X, set_warn_always_context, decorateIf, isRocmArchAnyOf,
     IS_MACOS, HardwareClassification, instantiate_parametrized_tests,
-    skipIfXpu,
+    skipIfXpu, TEST_MKL, run_concurrently,
 )
 from multiprocessing.reduction import ForkingPickler
 from torch.testing._internal.common_device_type import (
@@ -13018,6 +13018,221 @@ tensor([[[1.+1.j, 1.+1.j, 1.+1.j,  ..., 1.+1.j, 1.+1.j, 1.+1.j],
             torch.set_default_tensor_type(default_type)
 
 
+class TestCPUGenerator(TestCase):
+    hw_classification = HardwareClassification.CPU
+
+    @dtypes(torch.float64)
+    @parametrize("rate", [0.5, 2.0])
+    @parametrize("advance_mkl", [False, True])
+    @parametrize("noncontiguous", [False, True])
+    def test_exponential_double_precision(self, device, dtype, rate, advance_mkl, noncontiguous):
+        generator = torch.Generator(device=device).manual_seed(123)
+        if advance_mkl:
+            self._sample(device, torch.float32, "bernoulli_", generator, 17)
+        reference = generator.clone_state()
+        uniform = torch.rand(1024, device=device, dtype=dtype, generator=reference)
+        expected = torch.tensor([(-1.0 / rate) * math.log1p(-value) for value in uniform.tolist()],
+                                device=device, dtype=dtype)
+        actual = torch.empty(2048 if noncontiguous else 1024, device=device, dtype=dtype)
+        if noncontiguous:
+            actual = actual[::2]
+        actual.exponential_(rate, generator=generator)
+        self.assertEqual(actual, expected, atol=1e-15, rtol=1e-15)
+        self.assertEqual(generator.get_state(), reference.get_state())
+
+    @dtypes(torch.float32, torch.bfloat16, torch.float16)
+    @parametrize("rate", [1e-40, 1e37, 1e46])
+    def test_exponential_extreme_rates(self, device, dtype, rate):
+        generator = torch.Generator(device=device).manual_seed(123)
+        torch.empty(1, device=device).bernoulli_(0.5, generator=generator)
+        reference = generator.clone_state()
+        uniform = torch.rand(1024, device=device, dtype=torch.float64, generator=reference)
+        expected = (-torch.log1p(-uniform) / rate).to(dtype)
+        actual = torch.empty(1024, device=device, dtype=dtype).exponential_(rate, generator=generator)
+        self.assertEqual(actual, expected, atol=0, rtol=0)
+        self.assertEqual(generator.get_state(), reference.get_state())
+
+    def _sample(self, device, dtype, distribution, generator, size=1024, noncontiguous=False):
+        result = torch.empty(size * (2 if noncontiguous else 1), device=device, dtype=dtype)
+        if noncontiguous:
+            result = result[::2]
+        return getattr(result, distribution)(0.5, generator=generator)
+
+    @dtypes(torch.float32, torch.float64, torch.float16, torch.bfloat16)
+    @parametrize("distribution", ["exponential_", "bernoulli_"])
+    def test_interleaved_generators(self, device, dtype, distribution):
+        first = torch.Generator(device=device).manual_seed(123)
+        second = torch.Generator(device=device).manual_seed(123)
+        second_state = second.get_state()
+        first_sample = self._sample(device, dtype, distribution, first)
+        self.assertEqual(second.get_state(), second_state)
+        self.assertEqual(first_sample, self._sample(device, dtype, distribution, second), atol=0, rtol=0)
+        second_sample = self._sample(device, dtype, distribution, second)
+        self.assertEqual(second_sample, self._sample(device, dtype, distribution, first), atol=0, rtol=0)
+
+    @dtypes(torch.float32, torch.float64)
+    @parametrize("distribution", ["exponential_", "bernoulli_"])
+    @parametrize("use_default", [False, True])
+    @parametrize("operation", ["create", "manual_seed", "seed", "set_state", "clone_state"])
+    def test_unrelated_generator_preserves_state(self, device, dtype, distribution, use_default, operation):
+        with torch.random.fork_rng(devices=[]):
+            other = torch.Generator(device=device).manual_seed(456)
+            other_state = other.get_state()
+            generator = torch.default_generator if use_default else torch.Generator(device=device)
+            generator.manual_seed(123)
+            self._sample(device, dtype, distribution, generator)
+            state = generator.get_state()
+            expected = self._sample(device, dtype, distribution, generator)
+            generator.set_state(state)
+            if operation == "create":
+                torch.Generator(device=device)
+            elif operation == "manual_seed":
+                other.manual_seed(789)
+            elif operation == "set_state":
+                other.set_state(other_state)
+            else:
+                getattr(other, operation)()
+            self.assertEqual(generator.get_state(), state)
+            self.assertEqual(expected, self._sample(device, dtype, distribution, generator), atol=0, rtol=0)
+
+    @dtypes(torch.float32, torch.float64, torch.float16, torch.bfloat16)
+    @parametrize("distribution", ["exponential_", "bernoulli_"])
+    @parametrize("size", [0, 1, 801, 10003])
+    @parametrize("noncontiguous", [False, True])
+    def test_state_roundtrip(self, device, dtype, distribution, size, noncontiguous):
+        with torch.random.fork_rng(devices=[]):
+            generator = torch.Generator(device=device).manual_seed(123)
+            self._sample(device, dtype, distribution, generator)
+            torch.randn(1, device=device, generator=generator)
+            state = generator.get_state()
+            default_state = torch.get_rng_state()
+            expected = self._sample(device, dtype, distribution, generator, size, noncontiguous)
+            expected_normal = torch.randn(3, device=device, generator=generator)
+            generator.set_state(state)
+            actual = self._sample(device, dtype, distribution, generator, size, noncontiguous)
+            self.assertEqual(actual, expected, atol=0, rtol=0)
+            self.assertEqual(torch.randn(3, device=device, generator=generator), expected_normal, atol=0, rtol=0)
+            self.assertEqual(torch.get_rng_state(), default_state)
+
+    @dtypes(torch.float32, torch.float64)
+    @parametrize("distribution", ["exponential_", "bernoulli_"])
+    @parametrize("use_default", [False, True])
+    @parametrize("advance", [False, True])
+    def test_clone_state(self, device, dtype, distribution, use_default, advance):
+        with torch.random.fork_rng(devices=[]):
+            generator = torch.default_generator if use_default else torch.Generator(device=device)
+            generator.manual_seed(123)
+            if advance:
+                self._sample(device, dtype, distribution, generator)
+            state = generator.get_state()
+            clone = generator.clone_state()
+            self.assertEqual(generator.get_state(), state)
+            self.assertEqual(clone.get_state(), state)
+            expected = self._sample(device, dtype, distribution, generator)
+            self.assertEqual(clone.get_state(), state)
+            self.assertEqual(self._sample(device, dtype, distribution, clone), expected, atol=0, rtol=0)
+            self.assertEqual(clone.get_state(), generator.get_state())
+
+    @dtypes(torch.float32, torch.float64, torch.float16, torch.bfloat16)
+    @parametrize("distribution", ["exponential_", "bernoulli_"])
+    def test_default_and_explicit_generator(self, device, dtype, distribution):
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(123)
+            state = torch.get_rng_state()
+            expected = self._sample(device, dtype, distribution, None)
+            expected_state = torch.get_rng_state()
+            torch.set_rng_state(state)
+            self.assertEqual(self._sample(device, dtype, distribution, torch.default_generator), expected, atol=0, rtol=0)
+            self.assertEqual(torch.get_rng_state(), expected_state)
+            generator = torch.Generator(device=device)
+            generator.set_state(state)
+            self.assertEqual(self._sample(device, dtype, distribution, generator), expected, atol=0, rtol=0)
+            self.assertEqual(torch.get_rng_state(), expected_state)
+            generator.manual_seed(123)
+            self.assertEqual(self._sample(device, dtype, distribution, generator), expected, atol=0, rtol=0)
+
+    @dtypes(torch.float32, torch.float64)
+    @parametrize("distribution", ["exponential_", "bernoulli_"])
+    def test_legacy_state(self, device, dtype, distribution):
+        generator = torch.Generator(device=device).manual_seed(123)
+        torch.randn(3, device=device, generator=generator)
+        # get_state() preserves the 5056-byte CPU RNG state format.
+        state = generator.get_state()
+        self.assertEqual(state.numel(), 5056)
+        expected = self._sample(device, dtype, distribution, generator)
+        expected_normal = torch.randn(3, device=device, generator=generator)
+        generator.set_state(state)
+        self.assertEqual(self._sample(device, dtype, distribution, generator), expected, atol=0, rtol=0)
+        self.assertEqual(torch.randn(3, device=device, generator=generator), expected_normal, atol=0, rtol=0)
+
+    def test_packed_mkl_state(self, device):
+        generator = torch.Generator(device=device).manual_seed(123)
+        legacy = generator.get_state()
+        packed = legacy.clone()
+        # The first four serialized MT19937 slots follow the 24-byte header.
+        words = packed[24:56].view(torch.int64)
+        words |= torch.tensor([0x4d4b4c01, 456, 0, 801], dtype=torch.int64) << 32
+        self.assertEqual(packed.numel(), legacy.numel())
+        self.assertNotEqual(packed, legacy)
+        generator.set_state(packed)
+        self.assertEqual(generator.get_state(), packed)
+        if TEST_MKL:
+            reference = torch.Generator(device=device).manual_seed(456)
+            self._sample(device, torch.float32, "bernoulli_", reference, 801)
+            self.assertEqual(self._sample(device, torch.float32, "bernoulli_", generator),
+                             self._sample(device, torch.float32, "bernoulli_", reference))
+        reference = torch.Generator(device=device).manual_seed(123)
+        self.assertEqual(torch.rand(64, generator=generator), torch.rand(64, generator=reference))
+        before = generator.get_state()
+        invalid = packed.clone()
+        invalid[24:56].view(torch.int64)[2] |= -(1 << 63)
+        with self.assertRaisesRegex(RuntimeError, "MKL stream offset"):
+            generator.set_state(invalid)
+        self.assertEqual(generator.get_state(), before)
+
+    def test_advanced_legacy_state(self, device):
+        generator = torch.Generator(device=device).manual_seed(123)
+        first = generator.get_state()
+        torch.rand(31, generator=generator)
+        second = generator.get_state()
+        samples = []
+        for state in (first, second, second):
+            generator.set_state(state)
+            samples.append(self._sample(device, torch.float32, "bernoulli_", generator))
+        self.assertNotEqual(samples[0], samples[1])
+        self.assertEqual(samples[1], samples[2])
+
+    @dtypes(torch.float32, torch.float64, torch.float16, torch.bfloat16)
+    @parametrize("distribution", ["exponential_", "bernoulli_"])
+    @parametrize("threads", [1, 4])
+    def test_stream_reservation(self, device, dtype, distribution, threads):
+        previous_threads = torch.get_num_threads()
+        try:
+            torch.set_num_threads(1)
+            generator = torch.Generator(device=device).manual_seed(123)
+            expected = self._sample(device, dtype, distribution, generator, 10003)
+            generator.manual_seed(123)
+            torch.set_num_threads(threads)
+            first = self._sample(device, dtype, distribution, generator, 801)
+            second = self._sample(device, dtype, distribution, generator, 9202)
+            self.assertEqual(torch.cat((first, second)), expected, atol=0, rtol=0)
+        finally:
+            torch.set_num_threads(previous_threads)
+
+    @dtypes(torch.float32, torch.float64)
+    @parametrize("distribution", ["exponential_", "bernoulli_"])
+    def test_concurrent_stream_reservation(self, device, dtype, distribution):
+        generator = torch.Generator(device=device).manual_seed(123)
+
+        def sample():
+            return self._sample(device, dtype, distribution, generator).tolist()
+
+        expected = sorted(sample() for _ in range(8))
+        generator.manual_seed(123)
+        actual = sorted(run_concurrently(sample, num_threads=8))
+        self.assertEqual(actual, expected, atol=0, rtol=0)
+
+
 class TestTorchCPU(TestCase):
     hw_classification = HardwareClassification.CPU
     exact_dtype = True
@@ -13175,6 +13390,7 @@ instantiate_device_type_tests(TestTorchDeviceType, globals(), allow_xpu=True)
 instantiate_device_type_tests(TestTorchCUDA, globals(), only_for="cuda")
 instantiate_device_type_tests(TestDevicePrecision, globals(), except_for='cpu', allow_xpu=True)
 instantiate_device_type_tests(TestTorchCPU, globals(), only_for="cpu")
+instantiate_device_type_tests(TestCPUGenerator, globals(), only_for="cpu")
 instantiate_parametrized_tests(TestTorch)
 
 # pytest-xdist workers import this file instead of running it as __main__.
