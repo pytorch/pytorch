@@ -414,7 +414,7 @@ input planes.
 See :class:`~torch.nn.AvgPool2d` for details and output shape.
 
 Args:
-    input: input tensor :math:`(\text{minibatch} , \text{in\_channels} , iH , iW)`
+    input (Tensor): input of shape :math:`(C, H, W)` or :math:`(N, C, H, W)`.
     kernel_size: size of the pooling region. Can be a single number, a single-element tuple or a
       tuple `(kH, kW)`
     stride: stride of the pooling operation. Can be a single number, a single-element tuple or a
@@ -1041,6 +1041,9 @@ def max_unpool1d(
     output_size: Optional[BroadcastingList1[int]] = None,  # noqa: UP045
 ) -> Tensor:
     r"""Compute a partial inverse of :class:`MaxPool1d`.
+
+    :attr:`indices` must be an int64 tensor containing the indices returned by
+    :func:`max_pool1d` with ``return_indices=True``.
 
     See :class:`~torch.nn.MaxUnpool1d` for details.
     """
@@ -2078,6 +2081,15 @@ def rrelu(
     Randomized leaky ReLU.
 
     See :class:`~torch.nn.RReLU` for more details.
+
+    Args:
+        input (Tensor): the input tensor.
+        lower (float, optional): lower bound of the uniform distribution. Default: ``1/8``.
+        upper (float, optional): upper bound of the uniform distribution. Default: ``1/3``.
+        training (bool, optional): If ``True``, sample a slope uniformly from
+            ``lower`` to ``upper`` for each negative input element. If ``False``,
+            use ``(lower + upper) / 2`` as the slope. Default: ``False``.
+        inplace (bool, optional): modify the input in place. Default: ``False``.
     """
     if has_torch_function_unary(input):
         return handle_torch_function(
@@ -2252,6 +2264,8 @@ def softmax(
     Args:
         input (Tensor): input
         dim (int): A dimension along which softmax will be computed.
+        _stacklevel (int, optional): stack level for the warning emitted when
+          :attr:`dim` is omitted. Default: 3.
         dtype (:class:`torch.dtype`, optional): the desired data type of returned tensor.
           If specified, the input tensor is casted to :attr:`dtype` before the operation
           is performed. This is useful for preventing data type overflows. Default: None.

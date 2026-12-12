@@ -1769,10 +1769,11 @@ bitwise_and(input, other, *, out=None) -> Tensor
 
 Computes the bitwise AND of :attr:`input` and :attr:`other`. The input tensor must be of
 integral or Boolean types. For bool tensors, it computes the logical AND.
+At least one operand must be a tensor.
 
 Args:
-    input: the first input tensor
-    other: the second input tensor
+    input (Tensor or int): the first operand.
+    other (Tensor or int): the second operand.
 
 Keyword args:
     {out}
@@ -1789,14 +1790,15 @@ Example::
 add_docstr(
     torch.bitwise_or,
     r"""
-bitwise_or(input: Tensor, other: Tensor, *, out: Optional[Tensor]) -> Tensor
+bitwise_or(input, other, *, out=None) -> Tensor
 
 Computes the bitwise OR of :attr:`input` and :attr:`other`. The input tensor must be of
 integral or Boolean types. For bool tensors, it computes the logical OR.
+At least one operand must be a tensor.
 
 Args:
-    input: the first input tensor
-    other: the second input tensor
+    input (Tensor or int): the first operand.
+    other (Tensor or int): the second operand.
 
 Keyword args:
     {out}
@@ -2716,7 +2718,7 @@ add_docstr(
     r"""
 view_as_complex(input) -> Tensor
 
-Returns a view of :attr:`input` as a complex tensor. For an input complex
+Returns a view of :attr:`input` as a complex tensor. For a real-valued input
 tensor of :attr:`size` :math:`m1, m2, \dots, mi, 2`, this function returns a
 new complex tensor of :attr:`size` :math:`m1, m2, \dots, mi` where the last
 dimension of the input tensor is expected to represent the real and imaginary
@@ -2724,10 +2726,10 @@ components of complex numbers.
 
 .. warning::
     :func:`view_as_complex` is only supported for tensors with
-    :class:`torch.dtype` ``torch.float64`` and ``torch.float32``.  The input is
+    :class:`torch.dtype` ``torch.float16``, ``torch.float32``, or ``torch.float64``. The input is
     expected to have the last dimension of :attr:`size` 2. In addition, the
     tensor must have a `stride` of 1 for its last dimension. The strides of all
-    other dimensions must be even numbers.
+    other dimensions and the storage offset must be even numbers.
 
 Args:
     {input}
@@ -4327,6 +4329,10 @@ equal(input, other) -> bool
     Tensors containing NaNs are never equal to each other. Additionally, this function does not
     differentiate between the data types of the tensors during comparison. For more thorough tensor checks,
     use :meth:`torch.testing.assert_close`.
+
+Args:
+    input (Tensor): the first tensor to compare.
+    other (Tensor): the second tensor to compare.
 
 Example::
 
@@ -7599,7 +7605,7 @@ not exist. If all values in a reduced row are ``NaN`` then the quantiles for
 that reduction will be ``NaN``. See the documentation for :func:`torch.quantile`.
 
 Args:
-    {input}
+    input (Tensor): a non-empty tensor of dtype ``torch.float32`` or ``torch.float64``.
     q (float or Tensor): a scalar or 1D tensor of quantile values in the range [0, 1]
     {opt_dim_all_reduce}
     {opt_keepdim}
@@ -12006,6 +12012,9 @@ add_docstr(
 trace(input) -> Tensor
 
 Returns the sum of the elements of the diagonal of the input 2-D matrix.
+
+Args:
+    input (Tensor): the 2-D input tensor.
 
 Example::
 
