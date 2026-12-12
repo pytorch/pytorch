@@ -1,6 +1,6 @@
 # Owner(s): ["module: cuda"]
 
-name: GB300 Smoke Tests
+name: GB300 Tests
 
 on:
   pull_request:
@@ -50,6 +50,21 @@ jobs:
       test-matrix: |
         { include: [
           { config: "smoke_b200", shard: 1, num_shards: 1, runner: "nv-l-arm64grace-16-200-gb300" },
+          { config: "default", shard: 1, num_shards: 14, runner: "nv-l-arm64grace-16-200-gb300" },
+          { config: "default", shard: 2, num_shards: 14, runner: "nv-l-arm64grace-16-200-gb300" },
+          { config: "default", shard: 3, num_shards: 14, runner: "nv-l-arm64grace-16-200-gb300" },
+          { config: "default", shard: 4, num_shards: 14, runner: "nv-l-arm64grace-16-200-gb300" },
+          { config: "default", shard: 5, num_shards: 14, runner: "nv-l-arm64grace-16-200-gb300" },
+          { config: "default", shard: 6, num_shards: 14, runner: "nv-l-arm64grace-16-200-gb300" },
+          { config: "default", shard: 7, num_shards: 14, runner: "nv-l-arm64grace-16-200-gb300" },
+          { config: "default", shard: 8, num_shards: 14, runner: "nv-l-arm64grace-16-200-gb300" },
+          { config: "default", shard: 9, num_shards: 14, runner: "nv-l-arm64grace-16-200-gb300" },
+          { config: "default", shard: 10, num_shards: 14, runner: "nv-l-arm64grace-16-200-gb300" },
+          { config: "default", shard: 11, num_shards: 14, runner: "nv-l-arm64grace-16-200-gb300" },
+          { config: "default", shard: 12, num_shards: 14, runner: "nv-l-arm64grace-16-200-gb300" },
+          { config: "default", shard: 13, num_shards: 14, runner: "nv-l-arm64grace-16-200-gb300" },
+          { config: "default", shard: 14, num_shards: 14, runner: "nv-l-arm64grace-16-200-gb300" },
+          { config: "gb300_cutlass_backend", shard: 1, num_shards: 1, runner: "nv-l-arm64grace-16-200-gb300" },
         ]}
       python-version: "3.12"
       compiler: gcc13
@@ -69,6 +84,12 @@ jobs:
       force-no-td: true
       python-version: "3.12"
       test-matrix: ${{ needs.linux-jammy-aarch64-cuda13_4-py3_12-gcc13-build.outputs.test-matrix }}
+      # inductor/test_cutlass_backend runs in the gb300_cutlass_backend config, which
+      # fetches CUTLASS. It is excluded from the default shards both because it takes
+      # about 150 minutes and because the default shards have no CUTLASS checkout, so
+      # its unguarded try_import_cutlass() tests would fail there. Do not drop this as
+      # a runtime-only optimisation. Only the default config reads this input.
+      tests-to-exclude: inductor/test_cutlass_backend
       timeout-minutes: 360
       compiler: gcc13
       cuda-version: "13.4"
