@@ -128,14 +128,88 @@ struct ibv_mr {
   uint32_t rkey;
 };
 
+struct ibv_global_route {
+  ibv_gid dgid;
+  uint32_t flow_label;
+  uint8_t sgid_index;
+  uint8_t hop_limit;
+  uint8_t traffic_class;
+};
+
+struct ibv_ah_attr {
+  ibv_global_route grh;
+  uint16_t dlid;
+  uint8_t sl;
+  uint8_t src_path_bits;
+  uint8_t static_rate;
+  uint8_t is_global;
+  uint8_t port_num;
+};
+
+struct ibv_qp_cap {
+  uint32_t max_send_wr;
+  uint32_t max_recv_wr;
+  uint32_t max_send_sge;
+  uint32_t max_recv_sge;
+  uint32_t max_inline_data;
+};
+
 struct ibv_cq;
 
-struct ibv_qp_init_attr;
-struct ibv_qp_attr;
-struct ibv_qp;
+struct ibv_qp_init_attr {
+  void* qp_context;
+  ibv_cq* send_cq;
+  ibv_cq* recv_cq;
+  ibv_srq* srq;
+  ibv_qp_cap cap;
+  int qp_type;
+  int sq_sig_all;
+};
+
+struct ibv_qp_attr {
+  int qp_state;
+  int cur_qp_state;
+  int path_mtu;
+  int path_mig_state;
+  uint32_t qkey;
+  uint32_t rq_psn;
+  uint32_t sq_psn;
+  uint32_t dest_qp_num;
+  unsigned int qp_access_flags;
+  ibv_qp_cap cap;
+  ibv_ah_attr ah_attr;
+  ibv_ah_attr alt_ah_attr;
+  uint16_t pkey_index;
+  uint16_t alt_pkey_index;
+  uint8_t en_sqd_async_notify;
+  uint8_t sq_draining;
+  uint8_t max_rd_atomic;
+  uint8_t max_dest_rd_atomic;
+  uint8_t min_rnr_timer;
+  uint8_t port_num;
+  uint8_t timeout;
+  uint8_t retry_cnt;
+  uint8_t rnr_retry;
+  uint8_t alt_port_num;
+  uint8_t alt_timeout;
+  uint32_t rate_limit;
+};
 
 struct ibv_send_wr;
 struct ibv_recv_wr;
+
+struct ibv_qp {
+  ibv_context* context;
+  void* qp_context;
+  ibv_pd* pd;
+  ibv_cq* send_cq;
+  ibv_cq* recv_cq;
+  ibv_srq* srq;
+  uint32_t handle;
+  uint32_t qp_num;
+  int state;
+  int qp_type;
+};
 
 struct ibv_cq {
   ibv_context* context;
@@ -163,6 +237,10 @@ struct ibv_context {
   int async_fd;
   int num_comp_vectors;
 };
+
+constexpr int IBV_QPT_RC = 2;
+
+constexpr int IBV_QP_STATE = 1 << 0;
 
 constexpr unsigned int IBV_ACCESS_RELAXED_ORDERING = 1 << 20;
 
