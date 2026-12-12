@@ -7,6 +7,7 @@ import json
 import math
 import os
 import random
+import re
 import string
 import tempfile
 import types
@@ -8598,6 +8599,28 @@ class GraphModule(torch.nn.Module):
             compiled_out = torch.compile(model)(x)
 
         torch.testing.assert_close(compiled_out, eager_out, rtol=1e-4, atol=1e-4)
+
+    @supported_platform
+    @skip_on_cuda
+    @skip_on_xpu
+    @skip_on_mps
+    def test_cpu_score_mod_captured_sizevar(self, device):
+        q = torch.randn(1, 1, 1, 16, device=device)
+        k = torch.randn(1, 1, 64, 16, device=device)
+        v = torch.randn(1, 1, 64, 16, device=device)
+        bias = torch.randn(7, device=device)
+        torch._dynamo.mark_dynamic(bias, 0)
+
+        def f(q, k, v, bias):
+            def score_mod(score, b, h, q_idx, kv_idx):
+                return score + bias[kv_idx % bias.shape[0]]
+
+            return flex_attention(q, k, v, score_mod=score_mod)
+
+        out, code = run_and_get_code(torch.compile(f), q, k, v, bias)
+        self.assertEqual(out, f(q, k, v, bias))
+        FileCheck().check("cur_kvSplitSize").run(code[0])
+        self.assertIsNone(re.search(r"cur_(q|kv)SplitSize\w", code[0]))
 
     @supported_platform
     @skip_on_cuda
