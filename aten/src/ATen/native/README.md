@@ -58,6 +58,10 @@ signature.
   has no effect in C++ but extends our Python bindings to accept a bare number, which will be
   expanded into an appropriately sized list by repeating the number.
 - `int`. Think about this like a Python int. This is translated into a C++ argument of type `int64_t`.
+- `SymInt`. An integer that can be concrete or symbolic, such as a tensor dimension.
+  Symbolic-shape-aware C++ overloads accept `c10::SymInt`.
+- `SymInt[]`. A list of such integers, such as the shape passed to `view`.
+  Symbolic-shape-aware C++ overloads accept `c10::SymIntArrayRef`.
 - `float`. Think about this like a Python `float`. It is translated into a C++ argument of type `double`.
 - `bool`
 - `str`.  It is translated into a C++ argument of non-owning type `std::string_view`
