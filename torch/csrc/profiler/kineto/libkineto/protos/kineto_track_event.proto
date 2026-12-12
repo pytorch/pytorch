@@ -1,0 +1,197 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * All rights reserved.
+ *
+ * This source code is licensed under the BSD-style license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+// Proto extension for attaching Kineto profiler metadata to Perfetto
+// TrackEvent packets. This provides structured, typed fields instead of
+// opaque debug_annotations.
+
+syntax = "proto2";
+package kineto.protos;
+
+import "protos/perfetto.proto";
+
+// Next id: 3093.
+message KinetoTrackEvent {
+  extend perfetto.protos.TrackEvent {
+    // Allocated in the `pytorch` TrackEvent extension range (3050-3099) in
+    // Perfetto's protos/perfetto/trace/extensions.json.
+    optional KinetoActivity kineto = 3092;
+  }
+}
+
+// Next id: 10.
+message KinetoActivity {
+  // IDs are non-negative; uint64 avoids the 10-byte negative-varint
+  // cliff and documents intent. `external_id` (field 7 below) follows
+  // the same convention.
+  optional uint64 correlation_id = 1;
+  optional uint64 sequence_number = 2;
+  optional uint64 fwd_thread_id = 3;
+  optional uint64 record_function_id = 4;
+
+  // Per-input tensor metadata, one entry per positional op argument. Even
+  // empty placeholder inputs (no dims, strides, dtype, or scalar value) emit
+  // an entry with `present = true` so the index in `inputs` matches the op's
+  // input position (see `TensorInput.present`).
+  repeated TensorInput inputs = 5;
+
+  // Flow type: 1 = fwdbwd, 2 = ac2g (async CPU to GPU).
+  optional int32 flow_type = 6;
+
+  // External correlation id — preferentially `linkedActivity().correlationId()`
+  // (e.g. the CPU launch a GPU activity was triggered by), falling back to
+  // the activity's own correlation_id for non-runtime/non-kernel/non-memcpy
+  // types. Mirrors the "External id" debug annotation that ChromeTraceLogger
+  // emits, surfaced as a typed field so consumers can read it without a
+  // string-keyed args lookup.
+  optional uint64 external_id = 7;
+
+  // Profiler-internal event index ("Ev Idx" in the legacy
+  // debug-annotation shape). Surfaced as a typed field so the Kineto
+  // JSON / legacy-PB converters can round-trip it without inflating
+  // each activity's debug_annotations.
+  optional uint64 ev_idx = 8;
+
+  // CUPTI callback id for CUDA_RUNTIME / CUDA_DRIVER activities
+  // (mirrors the legacy `cbid` debug annotation). Promoted to a typed
+  // field so the wire format stops repeating the integer as a string
+  // key on every API call. Converters reconstruct the
+  // `cbid` debug annotation from this field for legacy consumers.
+  optional uint32 cbid = 9;
+}
+
+// Stable tensor element types. Values intentionally match c10::ScalarType;
+// never renumber an existing entry. Producers must emit any unlisted or
+// future dtypes via TensorInput.type_name rather than writing unknown enum
+// values into dtype. Optional field presence distinguishes SCALAR_TYPE_BYTE
+// (zero) from an input with no dtype.
+enum ScalarType {
+  SCALAR_TYPE_BYTE = 0;
+  SCALAR_TYPE_CHAR = 1;
+  SCALAR_TYPE_SHORT = 2;
+  SCALAR_TYPE_INT = 3;
+  SCALAR_TYPE_LONG = 4;
+  SCALAR_TYPE_HALF = 5;
+  SCALAR_TYPE_FLOAT = 6;
+  SCALAR_TYPE_DOUBLE = 7;
+  SCALAR_TYPE_COMPLEX_HALF = 8;
+  SCALAR_TYPE_COMPLEX_FLOAT = 9;
+  SCALAR_TYPE_COMPLEX_DOUBLE = 10;
+  SCALAR_TYPE_BOOL = 11;
+  SCALAR_TYPE_QINT8 = 12;
+  SCALAR_TYPE_QUINT8 = 13;
+  SCALAR_TYPE_QINT32 = 14;
+  SCALAR_TYPE_BFLOAT16 = 15;
+  SCALAR_TYPE_QUINT4X2 = 16;
+  SCALAR_TYPE_QUINT2X4 = 17;
+  SCALAR_TYPE_BITS1X8 = 18;
+  SCALAR_TYPE_BITS2X4 = 19;
+  SCALAR_TYPE_BITS4X2 = 20;
+  SCALAR_TYPE_BITS8 = 21;
+  SCALAR_TYPE_BITS16 = 22;
+  SCALAR_TYPE_FLOAT8_E5M2 = 23;
+  SCALAR_TYPE_FLOAT8_E4M3FN = 24;
+  SCALAR_TYPE_FLOAT8_E5M2FNUZ = 25;
+  SCALAR_TYPE_FLOAT8_E4M3FNUZ = 26;
+  SCALAR_TYPE_UINT16 = 27;
+  SCALAR_TYPE_UINT32 = 28;
+  SCALAR_TYPE_UINT64 = 29;
+  SCALAR_TYPE_UINT1 = 30;
+  SCALAR_TYPE_UINT2 = 31;
+  SCALAR_TYPE_UINT3 = 32;
+  SCALAR_TYPE_UINT4 = 33;
+  SCALAR_TYPE_UINT5 = 34;
+  SCALAR_TYPE_UINT6 = 35;
+  SCALAR_TYPE_UINT7 = 36;
+  SCALAR_TYPE_INT1 = 37;
+  SCALAR_TYPE_INT2 = 38;
+  SCALAR_TYPE_INT3 = 39;
+  SCALAR_TYPE_INT4 = 40;
+  SCALAR_TYPE_INT5 = 41;
+  SCALAR_TYPE_INT6 = 42;
+  SCALAR_TYPE_INT7 = 43;
+  SCALAR_TYPE_FLOAT8_E8M0FNU = 44;
+  SCALAR_TYPE_FLOAT4_E2M1FN_X2 = 45;
+  SCALAR_TYPE_BCOMPLEX32 = 46;
+  SCALAR_TYPE_FLOAT8_E5M3FNU = 47;
+  SCALAR_TYPE_FLOAT6_E2M3FN_X4 = 48;
+}
+
+// Metadata for a single input to an op.
+// Next id: 8.
+message TensorInput {
+  // Packed varint encoding: each list pays a single tag+length prefix
+  // instead of a tag per element. Saves ~25-50% on typical tensor inputs.
+  repeated uint64 dims = 1 [ packed = true ];
+  repeated uint64 strides = 2 [ packed = true ];
+
+  // Original legacy "Input type" labels use the enum when recognized and
+  // remain lossless as strings for non-tensor or future producer values.
+  oneof scalar_type {
+    ScalarType dtype = 3;
+    string type_name = 7;
+  }
+
+  optional ScalarValue scalar_value = 4;
+
+  // Always set to true when the producer emits a `TensorInput` — even
+  // for empty positions where dims/strides/dtype/scalar_value are all
+  // unset. trace_processor's reflection-based args parser drops empty
+  // submessages from the args table; the marker keeps positional
+  // placeholders visible so consumers can reconstruct the original
+  // input-index alignment of an op like `aten::foo(t0, scalar, t1)`.
+  optional bool present = 5;
+
+  // For a TensorList input — a single op argument that is itself a list of
+  // tensors (e.g. aten::cat's first arg, c10d collectives) — one nested
+  // `TensorInput` per tensor in the list, carrying its dims and strides.
+  // The legacy JSON producer does not expose per-tensor dtypes here, so dtype
+  // stays unset. Mutually exclusive with the flat dims/strides above: when
+  // set, those stay empty and the input's legacy
+  // "Input type" is "TensorList". This preserves the three-level
+  // `Input Dims[i][j][k]` / `Input Strides[i][j][k]` shape the legacy
+  // CuptiActivity JSON carries, which a flat dims/strides list cannot.
+  optional TensorListInput tensor_list = 6;
+}
+
+// A list of tensors passed as a single op input. See
+// `TensorInput.tensor_list`.
+// Next id: 2.
+message TensorListInput {
+  repeated TensorInput tensors = 1;
+}
+
+// A packed list of integers. Used for non-tensor inputs that are int lists
+// (kernel sizes, strides, paddings, axis indices, etc.). PyTorch stringifies
+// these as e.g. "[2, 2]" or "[1, 8192]"; the writer parses and emits packed.
+//
+// int64 (not sint64) because trace_processor's reflection-based args parser
+// (proto_to_args_parser.cc ParsePackedField) does not handle packed
+// sint32/sint64 — it returns "Unsupported packed repeated field" and aborts
+// the args insert mid-tree, leaving the args graph in a state that crashes
+// ArgSetToJson at args_utils.cc:74. Negatives are rare in IntList payloads
+// (shapes/strides/kernel sizes), so the 10-byte cost on negatives is fine.
+//
+// Next id: 2.
+message IntList {
+  repeated int64 values = 1 [ packed = true ];
+}
+
+// A typed scalar value for non-tensor inputs.
+// Next id: 6.
+message ScalarValue {
+  oneof value {
+    // sint64 zigzag-encodes negatives in 1-2 bytes (vs 10 bytes for int64).
+    // Concrete inputs frequently include negatives (axis indices, padding).
+    sint64 int_value = 1;
+    double double_value = 2;
+    bool bool_value = 3;
+    string string_value = 4;
+    IntList int_list_value = 5;
+  }
+}
