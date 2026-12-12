@@ -5362,6 +5362,71 @@ class GraphModule(torch.nn.Module):
         ):
             associative_scan(fct_wrong_pytree, inp, 0, combine_mode="generic")
 
+    @parametrize("combine_mode", ["pointwise", "generic"])
+    def test_associative_scan_mismatched_scan_dim(self, combine_mode):
+        def combine_fn(a, b):
+            return (a[0] + b[0], a[1] + b[1])
+
+        x = torch.randn(4, 2)
+        y = torch.randn(3, 2)
+        for xs in ((x, y), (y, x)):
+            with self.assertRaisesRegex(
+                ValueError, "All xs leaves must have the same scan dimension size"
+            ):
+                associative_scan(combine_fn, xs, dim=0, combine_mode=combine_mode)
+
+    @parametrize("combine_mode", ["pointwise", "generic"])
+    def test_associative_scan_negative_dim_mixed_rank(self, combine_mode):
+        def combine_fn(a, b):
+            return (a[0] + b[0], a[1] + b[1])
+
+        x = torch.randn(4)
+        y = torch.randn(4, 2)
+        with self.assertRaisesRegex(
+            ValueError, "All xs leaves must have the same number of dimensions"
+        ):
+            associative_scan(combine_fn, (x, y), dim=-1, combine_mode=combine_mode)
+
+        # Both leaves have size 4 along their own last axis, so the rank rule is
+        # what rejects this, not the scan dimension size.
+        y = torch.randn(3, 4)
+        with self.assertRaisesRegex(
+            ValueError, "All xs leaves must have the same number of dimensions"
+        ):
+            associative_scan(combine_fn, (x, y), dim=-1, combine_mode=combine_mode)
+
+        z = torch.arange(8.0).reshape(2, 4)
+        w = torch.arange(12.0).reshape(3, 4)
+        out = associative_scan(combine_fn, (z, w), dim=-1, combine_mode=combine_mode)
+        self.assertEqual(out, (torch.cumsum(z, -1), torch.cumsum(w, -1)))
+
+    @parametrize("combine_mode", ["pointwise", "generic"])
+    def test_associative_scan_mixed_rank_non_negative_dim(self, combine_mode):
+        def combine_fn(a, b):
+            return (a[0] + b[0], a[1] + b[1])
+
+        x = torch.arange(4.0)
+        y = torch.arange(8.0).reshape(4, 2)
+        out = associative_scan(combine_fn, (x, y), dim=0, combine_mode=combine_mode)
+        self.assertEqual(out[0], torch.cumsum(x, 0))
+        self.assertEqual(out[1], torch.cumsum(y, 0))
+
+    @parametrize("combine_mode", ["pointwise", "generic"])
+    def test_associative_scan_differing_non_scan_dims(self, combine_mode):
+        def combine_fn(a, b):
+            return (a[0] + b[0], a[1] + b[1])
+
+        x = torch.arange(8.0).reshape(4, 2)
+        y = torch.arange(12.0).reshape(4, 3)
+        out = associative_scan(combine_fn, (x, y), dim=0, combine_mode=combine_mode)
+        self.assertEqual(out[0], torch.cumsum(x, 0))
+        self.assertEqual(out[1], torch.cumsum(y, 0))
+
+    @parametrize("xs", [(), [], {}])
+    def test_associative_scan_empty_xs(self, xs):
+        with self.assertRaisesRegex(ValueError, "Expected at least 1 xs leaf"):
+            associative_scan(lambda a, b: a + b, xs, dim=0)
+
     @skipIfTorchDynamo("not a dynamo test")
     def test_associative_scan_in_vmap_unbatched_xs_error(self):
         # Batched additional_inputs (hi) with unbatched xs: the combine_fn outputs
