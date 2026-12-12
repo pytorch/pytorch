@@ -1158,9 +1158,8 @@ class TensorVariable(VariableTracker):
         map_fn: VariableTracker,
         rest: list[VariableTracker],
         tree_map_kwargs: dict[str, VariableTracker],
-        keypath: tuple[Any, ...] | None = None,
     ) -> VariableTracker:
-        return self._tree_map_leaf(tx, map_fn, rest, keypath)
+        return map_fn.call_function(tx, [self, *rest], {})
 
     def valid_size(self) -> bool:
         return self._size is not None
@@ -3317,18 +3316,6 @@ class SymNodeVariable(VariableTracker):
                 f"Expected SymInt or SymFloat, got {type(self.sym_num)}"
             )
         return SymNodeVariable.create(tx, self.as_proxy() != 0)
-
-    def call_tree_map_branch(
-        self,
-        tx: "InstructionTranslatorBase",
-        tree_map_fn: "UserFunctionVariable",
-        map_fn: VariableTracker,
-        rest: list[VariableTracker],
-        tree_map_kwargs: dict[str, VariableTracker],
-        keypath: tuple[Any, ...] | None,
-    ) -> VariableTracker:
-        # SymInt/SymFloat/SymBool are leaves in every pytree implementation.
-        return self._tree_map_leaf(tx, map_fn, rest, keypath)
 
     def tp_richcompare_impl(
         self,
