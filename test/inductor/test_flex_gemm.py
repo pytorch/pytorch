@@ -43,6 +43,7 @@ from torch.testing._internal.common_cuda import (
     RDNA3OrLater,
     SM100OrLater,
     SM120OrLater,
+    SM90OrLater,
     TEST_CUDA,
     xfailIfSM120OrLater,
 )
@@ -12005,6 +12006,35 @@ class TestFlexGemmPublicAPIDevice(TestCase):
                         backend="inductor",
                         fullgraph=True,
                     )(a.float(), b.float())
+
+    @skipIfNoCuteDSL
+    @unittest.skipIf(not HAS_CUDA_AND_TRITON, "CUDA and Triton required")
+    @unittest.skipIf(not SM90OrLater, "PDL requires SM90+")
+    @inductor_config.patch({"triton.enable_pdl": True})
+    def test_flex_mm_quack_waits_for_pdl_producer(self, device):
+        # https://github.com/pytorch/pytorch/issues/203269: the producer's
+        # Triton kernel launches its dependents before its stores, so a QuACK
+        # GEMM that skips griddepcontrol.wait reads stale A.
+        w = torch.randn(2048, 2048, device=device, dtype=torch.bfloat16)
+
+        def fn(x, w):
+            for _ in range(64):
+                x = torch.sin(x) * 1.5 + 0.25
+            a = x.to(torch.bfloat16)
+            out = F.flex_mm(
+                a, w, epilogue_fn=lambda acc: acc, kernel_options={"backend": "QUACK"}
+            )
+            return a, out
+
+        compiled = torch.compile(fn, backend="inductor", fullgraph=True)
+        _, (code,) = run_and_get_code(
+            compiled, torch.randn(2048, 2048, device=device), w
+        )
+        self.assertIn("gdc_launch_dependents", code)
+        self.assertIn("flex_gemm_epilogue(", code)
+        for _ in range(10):
+            a, actual = compiled(torch.randn(2048, 2048, device=device), w)
+            self.assertEqual(actual.float(), a.float() @ w.float(), atol=1.0, rtol=1e-2)
 
 
 instantiate_device_type_tests(TestFlexGemmPublicAPIDevice, globals(), only_for="cuda")

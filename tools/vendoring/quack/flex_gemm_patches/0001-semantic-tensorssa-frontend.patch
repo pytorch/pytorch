@@ -574,26 +574,26 @@ index 1b56f44..46dc637 100644
 +
 +
 diff --git a/quack/epilogue/ops.py b/quack/epilogue/ops.py
-index b7e4ae2..153717f 100644
+index 46354c0..f8b98b0 100644
 --- a/quack/epilogue/ops.py
 +++ b/quack/epilogue/ops.py
-@@ -320,0 +321 @@ class EpiOp:
+@@ -321,0 +322 @@ class EpiOp:
 +    supports_swap_ab = False
-@@ -520,0 +522 @@ class Scalar(EpiOp):
+@@ -521,0 +523 @@ class Scalar(EpiOp):
 +    supports_swap_ab = True
-@@ -599 +601,4 @@ class Scalar(EpiOp):
+@@ -600 +602,4 @@ class Scalar(EpiOp):
 -            return utils.load_scalar_or_pointer(param, dtype=self.dtype)
 +            value = utils.load_scalar_or_pointer(param, dtype=self.dtype)
 +            if const_expr(self.dtype in (cutlass.Float16, cutlass.BFloat16)):
 +                return Float32(value)
 +            return value
-@@ -602,0 +608,5 @@ class Scalar(EpiOp):
+@@ -603,0 +609,5 @@ class Scalar(EpiOp):
 +def is_floating_dtype(dtype):
 +    """Return whether a static CuTeDSL numeric type is floating-point."""
 +    return hasattr(dtype, "__tvm_ffi_float__")
 +
 +
-@@ -611,0 +622,7 @@ class VecLoad(EpiOp):
+@@ -612,0 +623,7 @@ class VecLoad(EpiOp):
 +    def __init__(self, name, dtype=None):
 +        super().__init__(name)
 +        self.dtype = dtype
@@ -601,30 +601,30 @@ index b7e4ae2..153717f 100644
 +    def config_key(self):
 +        return (self.dtype,)
 +
-@@ -636,0 +654,5 @@ class VecLoad(EpiOp):
+@@ -637,0 +655,5 @@ class VecLoad(EpiOp):
 +    @cute.jit
 +    def _valid_extent(self, vector, coord_idx, tile_dim, ctx):
 +        """Return the in-bounds vector extent for the current tile."""
 +        return min(cute.size(vector, mode=[0]) - coord_idx * tile_dim, tile_dim)
 +
-@@ -682 +704 @@ class VecLoad(EpiOp):
+@@ -683 +705 @@ class VecLoad(EpiOp):
 -        limit = min(cute.size(mVec, mode=[0]) - coord_idx * tile_dim, tile_dim)
 +        limit = self._valid_extent(mVec, coord_idx, tile_dim, ctx)
-@@ -696 +718 @@ class VecLoad(EpiOp):
+@@ -697 +719 @@ class VecLoad(EpiOp):
 -        # Pre-allocate register tensor reused across begin_loop calls
 +        # Pre-allocate register tensor reused across begin_loop calls.
-@@ -698 +720,2 @@ class VecLoad(EpiOp):
+@@ -699 +721,2 @@ class VecLoad(EpiOp):
 -        tDrV_cvt = cute.make_rmem_tensor(tDsV_sub.layout, gemm.acc_dtype)
 +        register_dtype = gemm.acc_dtype if is_floating_dtype(dtype) else dtype
 +        tDrV_cvt = cute.make_rmem_tensor(tDsV_sub.layout, register_dtype)
-@@ -715 +738 @@ class VecLoad(EpiOp):
+@@ -716 +739 @@ class VecLoad(EpiOp):
 -            tDrV_cvt.store(tDrV.load().to(gemm.acc_dtype))
 +            tDrV_cvt.store(tDrV.load().to(tDrV_cvt.element_type))
-@@ -723,0 +747 @@ class RowVecLoad(VecLoad):
+@@ -724,0 +748 @@ class RowVecLoad(VecLoad):
 +    supports_swap_ab = True
-@@ -735,0 +760 @@ class ColVecLoad(VecLoad):
+@@ -736,0 +761 @@ class ColVecLoad(VecLoad):
 +    supports_swap_ab = True
-@@ -751,15 +776,3 @@ class ColVecLoad(VecLoad):
+@@ -752,15 +777,3 @@ class ColVecLoad(VecLoad):
 -    def begin(self, gemm, param, smem_tensor, ctx):
 -        dtype = param.element_type
 -        num_copy_elems = const_expr(max(32, dtype.width)) // dtype.width
@@ -643,7 +643,7 @@ index b7e4ae2..153717f 100644
 +    def _valid_extent(self, vector, coord_idx, tile_dim, ctx):
 +        """Use the active varlen-M extent for column-vector tail predicates."""
 +        return min(
-@@ -769,17 +781,0 @@ class ColVecLoad(VecLoad):
+@@ -770,17 +782,0 @@ class ColVecLoad(VecLoad):
 -        for m in cutlass.range(cute.size(tVsV.shape[1]), unroll_full=True):
 -            if tVcV[0, m] < tile_dim:  # Guard to avoid writing beyond the smem we've allocated
 -                pred = cute.make_rmem_tensor(1, Boolean)
@@ -661,10 +661,10 @@ index b7e4ae2..153717f 100644
 -        tDsV_sub = cute.group_modes(tDsV, 3, cute.rank(tDsV))[None, None, None, 0]
 -        tDrV_cvt = cute.make_rmem_tensor(tDsV_sub.layout, gemm.acc_dtype)
 -        return [tDsV, tDrV_cvt]
-@@ -824,0 +821,2 @@ class TileStore(EpiOp):
+@@ -825,0 +822,2 @@ class TileStore(EpiOp):
 +    supports_swap_ab = True
 +
-@@ -883,6 +881,3 @@ class TileStore(EpiOp):
+@@ -884,6 +882,3 @@ class TileStore(EpiOp):
 -        # A halved/reshaped tile (epi_tile_fn, e.g. gated postact) has an N
 -        # extent unrelated to the GEMM's n: use a fresh sym. Such tiles are
 -        # n-major by construction (asserted in to_params). Sub-byte (fp4)
@@ -674,32 +674,32 @@ index b7e4ae2..153717f 100644
 +        # A halved/reshaped tile has an N extent unrelated to the GEMM's n,
 +        # while only sub-byte storage requires static packing divisibility.
 +        if dtype.width < 8:
-@@ -889,0 +885,2 @@ class TileStore(EpiOp):
+@@ -890,0 +886,2 @@ class TileStore(EpiOp):
 +        elif self.epi_tile_fn is not None:
 +            n = cute.sym_int()
-@@ -1041,0 +1039,6 @@ class TileStore(EpiOp):
+@@ -1065,0 +1063,6 @@ class TileStore(EpiOp):
 +    def store_tile_shape_mn(self, gemm):
 +        """Return the logical CTA tile shape written by this store."""
 +        if self.gated:
 +            return (gemm.cta_tile_shape_mnk[0], gemm.cta_tile_shape_mnk[1] // 2)
 +        return gemm.cta_tile_shape_mnk[:2]
 +
-@@ -1060,4 +1062,0 @@ class TileStore(EpiOp):
+@@ -1084,4 +1086,0 @@ class TileStore(EpiOp):
 -        if self.gated:
 -            tile_shape_mn = (gemm.cta_tile_shape_mnk[0], gemm.cta_tile_shape_mnk[1] // 2)
 -        else:
 -            tile_shape_mn = gemm.cta_tile_shape_mnk[:2]
-@@ -1067 +1066 @@ class TileStore(EpiOp):
+@@ -1091 +1090 @@ class TileStore(EpiOp):
 -            tile_shape_mn,
 +            self.store_tile_shape_mn(gemm),
-@@ -1185,0 +1185 @@ class TileLoad(EpiOp):
+@@ -1209,0 +1209 @@ class TileLoad(EpiOp):
 +    supports_swap_ab = True
-@@ -1187 +1187 @@ class TileLoad(EpiOp):
+@@ -1211 +1211 @@ class TileLoad(EpiOp):
 -    def __init__(self, name, epi_tile_fn=None):
 +    def __init__(self, name, epi_tile_fn=None, dtype=None):
-@@ -1189,0 +1190 @@ class TileLoad(EpiOp):
+@@ -1213,0 +1214 @@ class TileLoad(EpiOp):
 +        self.dtype = dtype
-@@ -1192 +1193 @@ class TileLoad(EpiOp):
+@@ -1216 +1217 @@ class TileLoad(EpiOp):
 -        return (_callable_config_key(self.epi_tile_fn),)
 +        return (_callable_config_key(self.epi_tile_fn), self.dtype)
 diff --git a/quack/gemm_runtime/autotune.py b/quack/gemm_runtime/autotune.py
