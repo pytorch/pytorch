@@ -1345,6 +1345,20 @@ class TestDataLoader(TestCase):
         with self.assertRaisesRegex(RuntimeError, "Error in worker_init_fn"):
             list(iter(loader))
 
+        # Prefetched tasks should also get the init error, not an UnboundLocalError.
+        loader = self._get_data_loader(
+            self.dataset,
+            batch_size=2,
+            num_workers=1,
+            prefetch_factor=2,
+            worker_init_fn=error_worker_init_fn,
+        )
+        it = iter(loader)
+        for _ in range(2):
+            with self.assertRaisesRegex(RuntimeError, "Error in worker_init_fn"):
+                next(it)
+        del it
+
     def test_typing(self):
         # Make sure there is no TypeError
 
