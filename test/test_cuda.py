@@ -7032,6 +7032,42 @@ torch._C._cuda_setCheckpointPoolState(device, state, [], [])
         or tuple(int(x) for x in torch.version.cuda.split(".")) < (12, 4),
         "CUDA >= 12.4 required for conditional graph nodes",
     )
+    def test_cuda_graph_many_nested_if_nodes_in_one_graph(self):
+        depth = 40
+        graph = torch.cuda.CUDAGraph()
+        root = torch.cuda.Stream()
+        with torch.cuda.stream(root):
+            pred = torch.ones((), device="cuda", dtype=torch.bool)
+            output = torch.zeros((), device="cuda")
+            graph.capture_begin()
+            for _ in range(depth):
+                graph.begin_capture_to_if_node(pred)
+            output.add_(1)
+
+            # Try ending the capture on the correct stream with the bodies still open.
+            with (
+                torch.cuda.stream(root),
+                self.assertRaisesRegex(
+                    RuntimeError, "Call end_capture_to_conditional_node"
+                ),
+            ):
+                graph.capture_end()
+
+            for _ in range(depth):
+                graph.end_capture_to_conditional_node()
+            graph.capture_end()
+            graph.replay()
+            self.assertEqual(output.item(), 1)
+
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    @unittest.skipIf(
+        TEST_WITH_ROCM
+        or not torch.version.cuda
+        or tuple(int(x) for x in torch.version.cuda.split(".")) < (12, 4),
+        "CUDA >= 12.4 required for conditional graph nodes",
+    )
     @unittest.skipIf(
         TEST_CUDAMALLOCASYNC, "user-created pools are ignored with cudaMallocAsync"
     )
