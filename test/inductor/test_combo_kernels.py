@@ -1600,7 +1600,11 @@ class ComboKernelTests(TestCase):
         #   CUDA: pointwise heuristic returns 3 configs (>2) -> carve out
         #   ROCm/XPU: lowering sets AutotuneHint.ONE_ELEMENT_PER_THREAD -> carve out
         # Simple pointwise (b*2.0, c+1.0) passes all gates -> fuses into combo.
-        # Expect 1 combo + 1 standalone on all backends.
+        # Expect 1 combo + 1 standalone on all backends, except on B200/B300 and
+        # GB200/GB300 (compute capability 10.0 and 10.3): there the pointwise
+        # heuristic (heuristics/triton_codegen/pointwise.py) appends an extra
+        # autotune config, so the simple pointwise kernels also exceed 2 configs
+        # and are carved out too -> 3 standalone kernels, no combo.
         def fn(a, b, c, boundaries):
             return torch.bucketize(a, boundaries), b * 2.0, c + 1.0
 
@@ -1618,7 +1622,11 @@ class ComboKernelTests(TestCase):
             )
         self.assertEqual(out_eager, out_compiled)
         # 1 combo (b*2, c+1) + 1 standalone (bucketize) = 2 real kernels.
-        self.assertEqual(len(code), 2)
+        extra_pointwise_config = (
+            torch.version.cuda is not None
+            and torch.cuda.get_device_capability() in ((10, 0), (10, 3))
+        )
+        self.assertEqual(len(code), 3 if extra_pointwise_config else 2)
 
     @requires_gpu_and_triton
     @torch._inductor.config.patch(
