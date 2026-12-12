@@ -5844,6 +5844,26 @@ graph():
         self.assertEqual(result, [0])
         self.assertIsInstance(result[0], int)
 
+    def test_materialize_symints_trunc_to_int(self):
+        """A SymInt built by truncating a SymFloat (``TruncToInt``) lowers
+        through ``PythonReferenceAnalysis`` without branching on a Proxy."""
+        gm = self._capture_gm(lambda x: x + 1, torch.randn(8, 4))
+        tensor_placeholder = self._find_placeholder(gm, torch.Tensor)
+        h = tensor_placeholder.meta["example_value"].shape[0]
+        self.assertIsInstance(h, torch.SymInt)
+
+        truncated = torch.sym_int(h * 0.5)
+        self.assertIsInstance(truncated, torch.SymInt)
+        output_node = next(n for n in gm.graph.nodes if n.op == "output")
+        with gm.graph.inserting_before(output_node):
+            result = gm.graph.materialize_symints([truncated])
+        output_node.args = (output_node.args[0] + tuple(result),)
+        gm.recompile()
+
+        self.assertIsInstance(result[0], torch.fx.Node)
+        x = torch.randn(9, 4)
+        self.assertEqual(gm(9, 4, x)[-1], 4)
+
     def test_materialize_symints_missing_symbol_rejects(self):
         """Materializing a SymInt whose symbol has no producer in the graph
         raises ``AssertionError`` rather than producing a dangling node."""
