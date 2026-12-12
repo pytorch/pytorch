@@ -12,6 +12,7 @@
 #include <unordered_set>
 #include <utility>
 
+#include <ATen/Context.h>
 #include <c10/core/ScalarType.h>
 #include <c10/core/StreamGuard.h>
 #include <c10/xpu/XPUCachingAllocator.h>
@@ -196,11 +197,16 @@ void copyFlattenedTensorToTensors(
 XCCLException::XCCLException(
     XcclApi& api,
     const std::string& message,
-    onecclResult_t result)
+    onecclResult_t result,
+    onecclComm_t comm)
     : message_(
           message + ": " + std::string(api.getErrorString(result)) + " (" +
           std::to_string(static_cast<int>(result)) + ")"),
-      result_(result) {}
+      result_(result) {
+  if (const auto last_error = api.getLastError(comm); !last_error.empty()) {
+    message_ += "\nXCCL Last Error: " + last_error;
+  }
+}
 
 const char* XCCLException::what() const noexcept {
   return message_.c_str();
@@ -224,6 +230,12 @@ ProcessGroupXCCL::~ProcessGroupXCCL() {
     // Stop the watchdog so it cannot access this object after destruction.
     stopWatchdog();
 
+    // Works still in flight would otherwise wait out their own timeout; a work
+    // the caller still holds reads this shared state, never this object. Only
+    // after stopWatchdog(): the watchdog aborts the process on a non-NORMAL
+    // state, as abort() also avoids by stopping it first.
+    *comm_state_ = CommState::ERROR;
+
     if (xccl_comm_) {
       if (xccl_api_) {
         // Use destroy to free resources since oneCCL doesn't have abort api
@@ -235,6 +247,10 @@ ProcessGroupXCCL::~ProcessGroupXCCL() {
       xccl_comm_ = nullptr;
     }
   }
+
+  // Also detach when finalize() did not run or threw after marking the group
+  // FINALIZED, so the allocator hook never keeps a pointer to a dead object.
+  detachMemoryHook();
 }
 
 void ProcessGroupXCCL::init(at::Device device) {
@@ -300,6 +316,20 @@ void ProcessGroupXCCL::initFromComm(
                      << rank_;
 }
 
+void ProcessGroupXCCL::performNocolorSplit(at::Device device) {
+  checkInitialized();
+  TORCH_CHECK(
+      device == device_,
+      "ProcessGroupXCCL is bound to device ",
+      device_,
+      " but split was requested on ",
+      device);
+  auto opts = Options::create(options_c10d_->is_high_priority_stream);
+  opts->timeout = options_c10d_->timeout;
+  opts->hints = options_c10d_->hints;
+  split(store_, {}, opts);
+}
+
 c10::intrusive_ptr<::c10d::Backend> ProcessGroupXCCL::split(
     const c10::intrusive_ptr<::c10d::Store>& store,
     const std::vector<int>& ranks,
@@ -326,16 +356,13 @@ c10::intrusive_ptr<::c10d::Backend> ProcessGroupXCCL::split(
       "ProcessGroupXCCL::split requires ProcessGroupXCCL::Options");
 
   // onecclCommSplit is collective over the parent communicator, so the parent
-  // must be initialized before we split.
-  if (init_state_ != InitializationState::INITIALIZED) {
-    auto bound = getBoundDeviceId();
-    ensureInitialized(
-        bound.has_value()
-            ? *bound
-            : at::Device(
-                  at::kXPU,
-                  static_cast<c10::DeviceIndex>(c10::xpu::current_device())));
+  // must be initialized before we split. Like nccl2, only a bound device may
+  // initialize it here; guessing one would put every rank on the same XPU.
+  if (const auto bound = getBoundDeviceId();
+      bound.has_value() && init_state_ == InitializationState::UNINITIALIZED) {
+    ensureInitialized(*bound);
   }
+  checkInitialized();
   checkAndAbortIfTimedOutOrError();
 
   int color = ONECCL_SPLIT_NOCOLOR;
@@ -355,10 +382,25 @@ c10::intrusive_ptr<::c10d::Backend> ProcessGroupXCCL::split(
   // oneCCL rejects a negative key, so ranks outside the new group pass their
   // parent rank; the key is ignored for ONECCL_SPLIT_NOCOLOR.
   const int key = newRank >= 0 ? newRank : getRank();
-  XCCL_CHECK(
-      xccl_api_,
-      xccl_api_->commSplit(xccl_comm_, color, key, &new_comm, &config),
-      "XCCL commSplit failed");
+  try {
+    XCCL_CHECK(
+        xccl_api_,
+        xccl_comm_,
+        xccl_api_->commSplit(xccl_comm_, color, key, &new_comm, &config),
+        "XCCL commSplit failed");
+  } catch (...) {
+    // As in nccl2: the parent's state is undefined after a failed collective
+    // split, so mark it failed and drop its communicator.
+    *comm_state_ = CommState::ERROR;
+    if (new_comm) {
+      XCCL_CHECK_IGNORE(
+          xccl_api_,
+          xccl_api_->commDestroy(new_comm),
+          "XCCL commDestroy of failed split child failed");
+    }
+    abortXcclComm();
+    throw;
+  }
 
   // Ranks outside the new group get no child backend.
   if (newRank == -1) {
@@ -386,8 +428,18 @@ c10::intrusive_ptr<::c10d::Backend> ProcessGroupXCCL::split(
   }
   childOpts->global_ranks_in_group = std::move(childRanks);
 
-  auto child = c10::make_intrusive<ProcessGroupXCCL>(
-      store, newRank, static_cast<int>(ranks.size()), childOpts);
+  c10::intrusive_ptr<ProcessGroupXCCL> child;
+  try {
+    child = c10::make_intrusive<ProcessGroupXCCL>(
+        store, newRank, static_cast<int>(ranks.size()), childOpts);
+  } catch (...) {
+    // oneCCL has no abort, so destroy the child communicator instead.
+    XCCL_CHECK_IGNORE(
+        xccl_api_,
+        xccl_api_->commDestroy(new_comm),
+        "XCCL commDestroy of split child failed");
+    throw;
+  }
   child->initFromComm(new_comm, device_, xccl_api_);
   return c10::static_intrusive_pointer_cast<::c10d::Backend>(child);
 }
@@ -406,22 +458,22 @@ void ProcessGroupXCCL::initXcclResources() {
     dependency_event_.emplace();
   }
 
-  if (!barrier_buffer_) {
-    barrier_buffer_ =
-        c10::xpu::XPUCachingAllocator::get()->allocate(sizeof(float));
-  }
-
   XCCL_CHECK(
       xccl_api_,
+      xccl_comm_,
       xccl_api_->commUserRank(xccl_comm_, &rank_),
       "XCCL commUserRank failed");
 
   XCCL_CHECK(
       xccl_api_,
+      xccl_comm_,
       xccl_api_->commCount(xccl_comm_, &comm_size_),
       "XCCL commCount failed");
 
   xccl_api_->setVersionInfo();
+  if (xccl_api_->getVersion() >= 0) {
+    backend_version_ = std::to_string(xccl_api_->getVersion());
+  }
   TC_LOG(INFO, this) << "XCCL Version: " << xccl_api_->getVersion()
                      << " (Major: " << xccl_api_->getMajorVersion()
                      << " Minor: " << xccl_api_->getMinorVersion()
@@ -435,6 +487,10 @@ void ProcessGroupXCCL::initXcclResources() {
 }
 
 [[noreturn]] void ProcessGroupXCCL::throwAsyncError(bool abort_comm) {
+  // abort() or an earlier failure may have already dropped the communicator,
+  // so the original oneCCL error can no longer be queried.
+  TORCH_CHECK(
+      xccl_comm_, "XCCL communicator was aborted after a previous error");
   onecclResult_t asyncErr = onecclSuccess;
   onecclResult_t res = xccl_api_->commGetAsyncError(xccl_comm_, &asyncErr);
   if (res != onecclSuccess) {
@@ -444,28 +500,39 @@ void ProcessGroupXCCL::initXcclResources() {
   if (asyncErr == onecclSuccess) {
     asyncErr = onecclSystemError;
   }
-  XCCLException xcclException(*xccl_api_, "XCCL Async Error", asyncErr);
+  XCCLException xcclException(
+      *xccl_api_, "XCCL Async Error", asyncErr, xccl_comm_);
   if (abort_comm) {
     abortXcclComm();
   } else if (abort_process_on_timeout_or_error_) {
-    abortProcess(std::string("error: ") + xcclException.what());
+    abortProcess(std::string("error - ") + xcclException.what());
   }
-  // @allow-raw-throw: its what() is logged above before it is thrown
+  // The exception is built before the teardown above runs; a check macro
+  // would raise before it.
+  // @allow-raw-throw: abortXcclComm() must run between building and raising it
   throw std::move(xcclException);
 }
 
 bool ProcessGroupXCCL::isInitialized() {
-  return init_state_ == InitializationState::INITIALIZED &&
-      xccl_comm_ != nullptr;
+  return init_state_ == InitializationState::INITIALIZED;
 }
 
 void ProcessGroupXCCL::abort() {
+  // User-initiated (backend.abort() / _abort_process_group()): tear the
+  // communicator down and return. Never terminates the process, whatever
+  // abort_process_on_timeout_or_error_ says; that only covers failures the
+  // watchdog detects on its own. Stop the watchdog before publishing the
+  // error so it cannot react to it, and publish it before the teardown so
+  // work in flight reports it instead of completing.
+  TC_LOG(INFO, this) << "abort() requested on rank " << rank_
+                     << "; aborting the XCCL communicator";
+  stopWatchdog();
+  *comm_state_ = CommState::ERROR;
   abortXcclComm();
-  comm_state_ = CommState::ERROR;
 }
 
 ::c10d::ErrorType ProcessGroupXCCL::getError() {
-  switch (comm_state_.load()) {
+  switch (comm_state_->load()) {
     case CommState::TIMEOUT:
       return ::c10d::ErrorType::TIMEOUT;
     case CommState::ERROR:
@@ -484,21 +551,25 @@ void ProcessGroupXCCL::finalize() {
       "ProcessGroupXCCL already finalized");
   init_state_ = InitializationState::FINALIZED;
 
-  // Drop the caching-allocator registrations first: the hook holds a raw
-  // pointer to this backend and can fire from an allocator thread.
-  detachMemoryHook();
-
-  // Stop the watchdog first
+  // Stop the watchdog first: draining the work queue below may surface a
+  // timeout, which is a teardown result to report to the caller, not a reason
+  // to terminate the process.
   stopWatchdog();
 
   // Wait for all pending work objects to complete and get final status
   auto work_status = workq_.finalize();
 
-  if (comm_state_ == CommState::ERROR) {
+  // Unlike nccl2, a communicator that already failed is dropped here instead
+  // of being destroyed below: oneCCL has no working abort and commDestroy
+  // cannot time out, so destroying it could hang on a stuck peer. After a user
+  // abort() the comm is already dropped: with no work queued the normal cleanup
+  // below runs; works still queued fail from the shared state, and the check
+  // further down reports the abort instead, as nccl2 does.
+  if (*comm_state_ == CommState::ERROR && xccl_comm_) {
     throwAsyncError(true);
   }
 
-  if (comm_state_ == CommState::TIMEOUT) {
+  if (*comm_state_ == CommState::TIMEOUT) {
     abortXcclComm();
     TORCH_CHECK(false, "Work timed out during finalize");
   }
@@ -510,11 +581,11 @@ void ProcessGroupXCCL::finalize() {
 
   // Update comm_state_ based on the work status
   if (work_status == WorkXCCL::WorkStatus::TIMEDOUT) {
-    comm_state_ = CommState::TIMEOUT;
+    *comm_state_ = CommState::TIMEOUT;
     abortXcclComm();
     TORCH_CHECK(false, "Work timed out during finalize");
   } else if (work_status == WorkXCCL::WorkStatus::ERROR) {
-    comm_state_ = CommState::ERROR;
+    *comm_state_ = CommState::ERROR;
     throwAsyncError(true);
   }
 
@@ -526,14 +597,19 @@ void ProcessGroupXCCL::finalize() {
   dependency_event_.reset();
   internal_stream_.reset();
 
-  // Destroy XCCL communicator.
-  // TODO: should probably not call this after calling abort.
+  // Destroy XCCL communicator. If abortXcclComm() was called, xccl_comm_ is
+  // already nullptr (and the memory hook detached), so this is skipped.
   if (xccl_comm_) {
-    XCCL_CHECK_IGNORE(
+    // Deregister allocator segments while the communicator is still valid.
+    detachMemoryHook();
+    // Reported, as nccl2 does; the comm is dropped first so nothing destroys
+    // it twice.
+    onecclComm_t comm = std::exchange(xccl_comm_, nullptr);
+    XCCL_CHECK(
         xccl_api_,
-        xccl_api_->commDestroy(xccl_comm_),
+        /*comm=*/nullptr,
+        xccl_api_->commDestroy(comm),
         "XCCL commDestroy failed");
-    xccl_comm_ = nullptr;
   }
 }
 
@@ -609,34 +685,57 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::sendImpl(
   checkAndAbortIfTimedOutOrError();
   ensureTensorContiguous(tensor);
   checkTensorDevice(tensor);
+  TORCH_CHECK_VALUE(
+      dst != rank_,
+      "XCCL send called with destination rank equal to current rank ",
+      rank_,
+      "; operation would hang");
 
   TracingGuard tracingGuard(
       name_, comm_size_, "send", dst, sequence_number_, tensor, tensor);
 
+  c10::DeviceGuard device_guard(device_);
   c10::xpu::XPUStream stream = getOperationStream(async_op);
   auto work = async_op ? createWork(stream, timeout, tensor)
                        : createWork(stream, timeout);
 
-  work->recordStart("send");
+  work->recordStart("send", tensor);
 
-  if (dst == rank_) [[unlikely]] {
-    throw XCCLException(
-        *xccl_api_,
-        "XCCL send called with destination rank equal to current rank " +
-            std::to_string(rank_) + "; operation would hang",
-        onecclInvalidUsage);
-  }
-
+  // As in nccl2, issue the single op inside a group. Measured on 4 XPUs, an
+  // ungrouped blocking send/recv hangs even for a lone pair while the other
+  // ranks move on to a collective, and for exchange and ring patterns; the
+  // same patterns complete when grouped (see the send/recv tests in
+  // test_c10d_xccl2.py).
   XCCL_CHECK(
       xccl_api_,
-      xccl_api_->send(
-          tensor.data_ptr(),
-          tensor.numel(),
-          getXcclDataType(tensor),
-          dst,
-          xccl_comm_,
-          stream),
-      "XCCL send failed");
+      xccl_comm_,
+      xccl_api_->groupStart(),
+      "XCCL groupStart failed in send");
+  try {
+    XCCL_CHECK(
+        xccl_api_,
+        xccl_comm_,
+        xccl_api_->send(
+            tensor.data_ptr(),
+            tensor.numel(),
+            getXcclDataType(tensor),
+            dst,
+            xccl_comm_,
+            stream),
+        "XCCL send failed");
+  } catch (...) {
+    // Close the group so the comm is not left mid-group for later operations.
+    XCCL_CHECK_IGNORE(
+        xccl_api_,
+        xccl_api_->groupEnd(),
+        "XCCL groupEnd failed during error cleanup in send");
+    throw;
+  }
+  XCCL_CHECK(
+      xccl_api_,
+      xccl_comm_,
+      xccl_api_->groupEnd(),
+      "XCCL groupEnd failed in send");
 
   work->recordEnd();
 
@@ -654,33 +753,52 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::recvImpl(
   checkAndAbortIfTimedOutOrError();
   ensureTensorContiguous(tensor);
   checkTensorDevice(tensor);
+  TORCH_CHECK_VALUE(
+      src != rank_,
+      "XCCL recv called with source rank equal to current rank ",
+      rank_,
+      "; operation would hang");
 
   TracingGuard tracingGuard(
       name_, comm_size_, "recv", src, sequence_number_, tensor, tensor);
 
+  c10::DeviceGuard device_guard(device_);
   c10::xpu::XPUStream stream = getOperationStream(async_op);
   auto work = createWork(stream, timeout);
 
-  work->recordStart("recv");
+  work->recordStart("recv", tensor);
 
-  if (src == rank_) [[unlikely]] {
-    throw XCCLException(
-        *xccl_api_,
-        "XCCL recv called with source rank equal to current rank " +
-            std::to_string(rank_) + "; operation would hang",
-        onecclInvalidUsage);
-  }
-
+  // Grouped for the same reason as sendImpl().
   XCCL_CHECK(
       xccl_api_,
-      xccl_api_->recv(
-          tensor.data_ptr(),
-          tensor.numel(),
-          getXcclDataType(tensor),
-          src,
-          xccl_comm_,
-          stream),
-      "XCCL recv failed");
+      xccl_comm_,
+      xccl_api_->groupStart(),
+      "XCCL groupStart failed in recv");
+  try {
+    XCCL_CHECK(
+        xccl_api_,
+        xccl_comm_,
+        xccl_api_->recv(
+            tensor.data_ptr(),
+            tensor.numel(),
+            getXcclDataType(tensor),
+            src,
+            xccl_comm_,
+            stream),
+        "XCCL recv failed");
+  } catch (...) {
+    // Close the group so the comm is not left mid-group for later operations.
+    XCCL_CHECK_IGNORE(
+        xccl_api_,
+        xccl_api_->groupEnd(),
+        "XCCL groupEnd failed during error cleanup in recv");
+    throw;
+  }
+  XCCL_CHECK(
+      xccl_api_,
+      xccl_comm_,
+      xccl_api_->groupEnd(),
+      "XCCL groupEnd failed in recv");
 
   work->recordEnd();
 
@@ -706,6 +824,12 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::batch_op_issue(
   for (const auto& op : ops) {
     ensureTensorContiguous(op.tensor);
     checkTensorDevice(op.tensor);
+    // As in sendImpl()/recvImpl(): oneCCL hangs on a self send/recv.
+    TORCH_CHECK_VALUE(
+        op.peer != rank_,
+        "XCCL batched send/recv called with peer rank equal to current rank ",
+        rank_,
+        "; operation would hang");
     if (op.type == BatchSendRecv::P2POp::OpType::SEND) {
       input_tensors.push_back(op.tensor);
     } else if (op.type == BatchSendRecv::P2POp::OpType::RECV) {
@@ -724,6 +848,7 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::batch_op_issue(
       input_tensors,
       output_tensors);
 
+  c10::DeviceGuard device_guard(device_);
   c10::xpu::XPUStream stream = getOperationStream(async_op);
   auto work = createWork(stream, timeout, input_tensors);
 
@@ -731,6 +856,7 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::batch_op_issue(
 
   XCCL_CHECK(
       xccl_api_,
+      xccl_comm_,
       xccl_api_->groupStart(),
       "XCCL groupStart failed in batch_op_issue");
 
@@ -756,7 +882,10 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::batch_op_issue(
 
       if (result != onecclSuccess) [[unlikely]] {
         throw XCCLException(
-            *xccl_api_, "XCCL send failed in batch_op_issue", result);
+            *xccl_api_,
+            "XCCL send failed in batch_op_issue",
+            result,
+            xccl_comm_);
       }
     }
 
@@ -775,7 +904,10 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::batch_op_issue(
 
       if (result != onecclSuccess) [[unlikely]] {
         throw XCCLException(
-            *xccl_api_, "XCCL recv failed in batch_op_issue", result);
+            *xccl_api_,
+            "XCCL recv failed in batch_op_issue",
+            result,
+            xccl_comm_);
       }
     }
   } catch (...) {
@@ -788,6 +920,7 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::batch_op_issue(
 
   XCCL_CHECK(
       xccl_api_,
+      xccl_comm_,
       xccl_api_->groupEnd(),
       "XCCL groupEnd failed in batch_op_issue");
 
@@ -812,16 +945,18 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::broadcastImpl(
   TracingGuard tracingGuard(
       name_, comm_size_, "broadcast", root, sequence_number_, tensor, tensor);
 
+  c10::DeviceGuard device_guard(device_);
   c10::xpu::XPUStream stream = getOperationStream(async_op);
 
   auto work = async_op ? createWork(stream, timeout, tensor)
                        : createWork(stream, timeout);
 
-  work->recordStart("broadcast");
+  work->recordStart("broadcast", tensor);
 
   const auto dataType = getXcclDataType(tensor);
   XCCL_CHECK(
       xccl_api_,
+      xccl_comm_,
       xccl_api_->broadcast(
           tensor.data_ptr(),
           tensor.data_ptr(),
@@ -853,11 +988,12 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::all_reduce(
   TracingGuard tracingGuard(
       name_, comm_size_, "all_reduce", rank_, sequence_number_, tensor, tensor);
 
+  c10::DeviceGuard device_guard(device_);
   c10::xpu::XPUStream stream = getOperationStream(async_op);
   auto work = async_op ? createWork(stream, timeout, tensor)
                        : createWork(stream, timeout);
 
-  work->recordStart("all_reduce");
+  work->recordStart("all_reduce", tensor);
 
   // all_reduce is in place, so PREMUL_SUM scales the caller's buffer directly
   // rather than a clone.
@@ -869,6 +1005,7 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::all_reduce(
   const auto dataType = getXcclDataType(tensor);
   XCCL_CHECK(
       xccl_api_,
+      xccl_comm_,
       xccl_api_->allReduce(
           tensor.data_ptr(),
           tensor.data_ptr(), // In-place operation
@@ -907,12 +1044,13 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::reduceImpl(
   TracingGuard tracingGuard(
       name_, comm_size_, "reduce", root, sequence_number_, tensor, tensor);
 
+  c10::DeviceGuard device_guard(device_);
   c10::xpu::XPUStream stream = getOperationStream(async_op);
 
   auto work = async_op ? createWork(stream, timeout, tensor)
                        : createWork(stream, timeout);
 
-  work->recordStart("reduce");
+  work->recordStart("reduce", tensor);
 
   const auto [maybe_scaled_tensor, maybe_new_op] =
       getMaybeScaledInputsAndNewOp(tensor, op, stream);
@@ -920,6 +1058,7 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::reduceImpl(
   const auto dataType = getXcclDataType(tensor);
   XCCL_CHECK(
       xccl_api_,
+      xccl_comm_,
       xccl_api_->reduce(
           maybe_scaled_tensor.data_ptr(),
           tensor.data_ptr(),
@@ -982,18 +1121,20 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::all_gather(
       tensor_list,
       {tensor});
 
+  c10::DeviceGuard device_guard(device_);
   c10::xpu::XPUStream stream = getOperationStream(async_op);
 
   auto work = async_op ? createWork(stream, timeout, tensor)
                        : createWork(stream, timeout);
 
-  work->recordStart("all_gather");
+  work->recordStart("all_gather", tensor);
 
   if (uneven) {
     // oneCCL has no all_gatherv, so an uneven gather is issued as one grouped
     // broadcast per rank.
     XCCL_CHECK(
         xccl_api_,
+        xccl_comm_,
         xccl_api_->groupStart(),
         "XCCL groupStart failed in all_gather");
 
@@ -1003,10 +1144,6 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::all_gather(
         // oneCCL wants a valid send buffer on every rank, so non-root ranks
         // point at their own output; only the root's data is broadcast.
         const at::Tensor& input = (i == rank_) ? tensor : output;
-
-        if (output.numel() == 0) [[unlikely]] {
-          continue;
-        }
 
         onecclResult_t result = xccl_api_->broadcast(
             input.data_ptr(),
@@ -1018,24 +1155,34 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::all_gather(
             stream);
         if (result != onecclSuccess) [[unlikely]] {
           throw XCCLException(
-              *xccl_api_, "XCCL broadcast failed in all_gather", result);
+              *xccl_api_,
+              "XCCL broadcast failed in all_gather",
+              result,
+              xccl_comm_);
         }
       }
     } catch (...) {
       XCCL_CHECK_IGNORE(
           xccl_api_,
           xccl_api_->groupEnd(),
-          "XCCL groupEnd failed in uneven case of all_gather");
+          "XCCL groupEnd failed during error cleanup in all_gather");
       throw;
     }
 
     XCCL_CHECK(
-        xccl_api_, xccl_api_->groupEnd(), "XCCL groupEnd failed in all_gather");
+        xccl_api_,
+        xccl_comm_,
+        xccl_api_->groupEnd(),
+        "XCCL groupEnd failed in all_gather");
   } else {
+    // Unlike nccl2, which uses the grouped broadcasts above for every size,
+    // even sizes stage through one onecclAllGather, which measured faster than
+    // grouped broadcasts.
     at::Tensor output_flattened = createFlattenedTensor(tensor_list, stream);
 
     XCCL_CHECK(
         xccl_api_,
+        xccl_comm_,
         xccl_api_->allGather(
             tensor.data_ptr(),
             output_flattened.data_ptr(),
@@ -1083,15 +1230,17 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::allGatherSingleImpl(
       input,
       output);
 
+  c10::DeviceGuard device_guard(device_);
   c10::xpu::XPUStream stream = getOperationStream(async_op);
 
   auto work = async_op ? createWork(stream, timeout, input)
                        : createWork(stream, timeout);
 
-  work->recordStart("allGatherSingleImpl");
+  work->recordStart("_all_gather_base", input);
 
   XCCL_CHECK(
       xccl_api_,
+      xccl_comm_,
       xccl_api_->allGather(
           input.data_ptr(),
           output.data_ptr(),
@@ -1147,18 +1296,13 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::reduce_scatter(
       input_list,
       {output});
 
+  c10::DeviceGuard device_guard(device_);
   c10::xpu::XPUStream stream = getOperationStream(async_op);
 
   auto work = async_op ? createWork(stream, timeout, input_list)
                        : createWork(stream, timeout);
 
-  work->recordStart("reduce_scatter");
-
-  if (!uneven && output.numel() == 0) [[unlikely]] {
-    work->recordEnd();
-    enqueueWork(work, stream);
-    return work;
-  }
+  work->recordStart("reduce_scatter", input_list);
 
   if (uneven) {
     const auto [maybe_scaled_input_list, maybe_new_op] =
@@ -1168,15 +1312,13 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::reduce_scatter(
     // grouped reduce per rank.
     XCCL_CHECK(
         xccl_api_,
+        xccl_comm_,
         xccl_api_->groupStart(),
         "XCCL groupStart failed in reduce_scatter");
 
     try {
       for (int i = 0; i < comm_size_; ++i) {
         const auto& input_tensor = maybe_scaled_input_list[i];
-        if (input_tensor.numel() == 0) [[unlikely]] {
-          continue;
-        }
         const auto dataType = getXcclDataType(input_tensor);
         // oneCCL hangs when a non-root rank passes a null receive buffer, so
         // non-root ranks point at their own input; oneCCL only writes on root.
@@ -1193,22 +1335,29 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::reduce_scatter(
             stream);
         if (result != onecclSuccess) [[unlikely]] {
           throw XCCLException(
-              *xccl_api_, "XCCL reduce failed in reduce_scatter", result);
+              *xccl_api_,
+              "XCCL reduce failed in reduce_scatter",
+              result,
+              xccl_comm_);
         }
       }
     } catch (...) {
       XCCL_CHECK_IGNORE(
           xccl_api_,
           xccl_api_->groupEnd(),
-          "XCCL groupEnd failed during error cleanup after reduce failure in reduce_scatter");
+          "XCCL groupEnd failed during error cleanup in reduce_scatter");
       throw;
     }
 
     XCCL_CHECK(
         xccl_api_,
+        xccl_comm_,
         xccl_api_->groupEnd(),
         "XCCL groupEnd failed in reduce_scatter");
   } else {
+    // Unlike nccl2, which uses the grouped reduces above for every size,
+    // even sizes stage through one onecclReduceScatter, which measured faster
+    // than grouped reduces.
     // The flattened buffer is a private copy, so PREMUL_SUM scales it in
     // place instead of cloning each input first.
     at::Tensor input_flattened =
@@ -1220,6 +1369,7 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::reduce_scatter(
 
     XCCL_CHECK(
         xccl_api_,
+        xccl_comm_,
         xccl_api_->reduceScatter(
             input_flattened.data_ptr(),
             output.data_ptr(),
@@ -1271,12 +1421,13 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::reduceScatterSingleImpl(
       input,
       output);
 
+  c10::DeviceGuard device_guard(device_);
   c10::xpu::XPUStream stream = getOperationStream(async_op);
 
   auto work = async_op ? createWork(stream, timeout, input)
                        : createWork(stream, timeout);
 
-  work->recordStart("reduceScatterSingleImpl");
+  work->recordStart("_reduce_scatter_base", input);
 
   const auto [maybe_scaled_input, maybe_new_op] =
       getMaybeScaledInputsAndNewOp(input, op, stream);
@@ -1284,6 +1435,7 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::reduceScatterSingleImpl(
   const auto dataType = getXcclDataType(maybe_scaled_input);
   XCCL_CHECK(
       xccl_api_,
+      xccl_comm_,
       xccl_api_->reduceScatter(
           maybe_scaled_input.data_ptr(),
           output.data_ptr(),
@@ -1336,18 +1488,20 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::allToAllSingleImpl(
       input,
       output);
 
+  c10::DeviceGuard device_guard(device_);
   c10::xpu::XPUStream stream = getOperationStream(async_op);
 
   auto work = async_op ? createWork(stream, timeout, input)
                        : createWork(stream, timeout);
 
-  work->recordStart("allToAllSingleImpl");
+  work->recordStart("all_to_all", input);
 
   size_t chunk_size = input.numel() / comm_size_;
   const auto dataType = getXcclDataType(input);
 
   XCCL_CHECK(
       xccl_api_,
+      xccl_comm_,
       xccl_api_->allToAll(
           input.data_ptr(),
           output.data_ptr(),
@@ -1412,11 +1566,12 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::all_to_all_v_single(
       input,
       output);
 
+  c10::DeviceGuard device_guard(device_);
   c10::xpu::XPUStream stream = getOperationStream(async_op);
   auto work = async_op ? createWork(stream, timeout, input)
                        : createWork(stream, timeout);
 
-  work->recordStart("all_to_all_v_single");
+  work->recordStart("all_to_all", input);
 
   std::vector<size_t> sendcounts(comm_size_);
   std::vector<size_t> recvcounts(comm_size_);
@@ -1450,6 +1605,7 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::all_to_all_v_single(
 
   XCCL_CHECK(
       xccl_api_,
+      xccl_comm_,
       xccl_api_->groupStart(),
       "XCCL groupStart failed in all_to_all_v_single");
 
@@ -1464,7 +1620,10 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::all_to_all_v_single(
           stream);
       if (result_snd != onecclSuccess) [[unlikely]] {
         throw XCCLException(
-            *xccl_api_, "XCCL send failed in all_to_all_v_single", result_snd);
+            *xccl_api_,
+            "XCCL send failed in all_to_all_v_single",
+            result_snd,
+            xccl_comm_);
       }
 
       onecclResult_t result_rcv = xccl_api_->recv(
@@ -1476,19 +1635,23 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::all_to_all_v_single(
           stream);
       if (result_rcv != onecclSuccess) [[unlikely]] {
         throw XCCLException(
-            *xccl_api_, "XCCL recv failed in all_to_all_v_single", result_rcv);
+            *xccl_api_,
+            "XCCL recv failed in all_to_all_v_single",
+            result_rcv,
+            xccl_comm_);
       }
     }
   } catch (...) {
     XCCL_CHECK_IGNORE(
         xccl_api_,
         xccl_api_->groupEnd(),
-        "XCCL groupEnd failed in all_to_all_v_single");
+        "XCCL groupEnd failed during error cleanup in all_to_all_v_single");
     throw;
   }
 
   XCCL_CHECK(
       xccl_api_,
+      xccl_comm_,
       xccl_api_->groupEnd(),
       "XCCL groupEnd failed in all_to_all_v_single");
 
@@ -1531,14 +1694,16 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::all_to_all(
       input_tensor_list,
       output_tensor_list);
 
+  c10::DeviceGuard device_guard(device_);
   c10::xpu::XPUStream stream = getOperationStream(async_op);
   auto work = async_op ? createWork(stream, timeout, input_tensor_list)
                        : createWork(stream, timeout);
 
-  work->recordStart("all_to_all");
+  work->recordStart("all_to_all", input_tensor_list);
 
   XCCL_CHECK(
       xccl_api_,
+      xccl_comm_,
       xccl_api_->groupStart(),
       "XCCL groupStart failed in all_to_all");
 
@@ -1553,7 +1718,10 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::all_to_all(
           stream);
       if (result_snd != onecclSuccess) [[unlikely]] {
         throw XCCLException(
-            *xccl_api_, "XCCL send failed in all_to_all", result_snd);
+            *xccl_api_,
+            "XCCL send failed in all_to_all",
+            result_snd,
+            xccl_comm_);
       }
 
       onecclResult_t result_rcv = xccl_api_->recv(
@@ -1565,17 +1733,25 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::all_to_all(
           stream);
       if (result_rcv != onecclSuccess) [[unlikely]] {
         throw XCCLException(
-            *xccl_api_, "XCCL recv failed in all_to_all", result_rcv);
+            *xccl_api_,
+            "XCCL recv failed in all_to_all",
+            result_rcv,
+            xccl_comm_);
       }
     }
   } catch (...) {
     XCCL_CHECK_IGNORE(
-        xccl_api_, xccl_api_->groupEnd(), "XCCL groupEnd failed in all_to_all");
+        xccl_api_,
+        xccl_api_->groupEnd(),
+        "XCCL groupEnd failed during error cleanup in all_to_all");
     throw;
   }
 
   XCCL_CHECK(
-      xccl_api_, xccl_api_->groupEnd(), "XCCL groupEnd failed in all_to_all");
+      xccl_api_,
+      xccl_comm_,
+      xccl_api_->groupEnd(),
+      "XCCL groupEnd failed in all_to_all");
 
   work->recordEnd();
 
@@ -1590,16 +1766,33 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::barrierImpl(
   checkInitialized();
   checkAndAbortIfTimedOutOrError();
 
+  // Allocated here rather than in initXcclResources() so that merely creating a
+  // process group never touches the XPU caching allocator, which is brought up
+  // lazily and may not be initialized yet under eager init.
+  if (!barrier_buffer_) {
+    at::globalContext().lazyInitDevice(c10::DeviceType::XPU);
+    c10::OptionalDeviceGuard deviceGuard(device_);
+    barrier_buffer_ =
+        c10::xpu::XPUCachingAllocator::get()->allocate(sizeof(float));
+  }
+
   TracingGuard tracingGuard(
       name_, comm_size_, "barrier", rank_, sequence_number_);
 
+  c10::DeviceGuard device_guard(device_);
   c10::xpu::XPUStream stream = getOperationStream(async_op);
   auto work = createWork(stream, timeout);
+
+  // A synchronous barrier host-blocks in synchronizeInternal() on wait(), where
+  // the stock XPU backend blocks inside barrier(); async barriers stay
+  // stream-ordered.
+  work->hostBlocking_ = !async_op;
 
   work->recordStart("barrier");
 
   XCCL_CHECK(
       xccl_api_,
+      xccl_comm_,
       xccl_api_->allReduce(
           barrier_buffer_.get(),
           barrier_buffer_.get(),
@@ -1654,6 +1847,7 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::scatterImpl(
       input_tensor_list,
       {output_tensor});
 
+  c10::DeviceGuard device_guard(device_);
   c10::xpu::XPUStream stream = getOperationStream(async_op);
   std::vector<at::Tensor> input_tensors;
   if (async_op && rank_ == root) {
@@ -1661,12 +1855,15 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::scatterImpl(
   }
   auto work = createWork(stream, timeout, input_tensors);
 
-  work->recordStart("scatter");
+  work->recordStart("scatter", output_tensor);
 
   // Grouped to avoid a oneCCL hang; see
   // https://github.com/uxlfoundation/oneCCL/issues/193.
   XCCL_CHECK(
-      xccl_api_, xccl_api_->groupStart(), "XCCL groupStart failed in scatter");
+      xccl_api_,
+      xccl_comm_,
+      xccl_api_->groupStart(),
+      "XCCL groupStart failed in scatter");
 
   try {
     if (rank_ == root) {
@@ -1681,15 +1878,9 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::scatterImpl(
               stream);
           if (result != onecclSuccess) [[unlikely]] {
             throw XCCLException(
-                *xccl_api_, "XCCL send failed in scatter", result);
+                *xccl_api_, "XCCL send failed in scatter", result, xccl_comm_);
           }
         }
-      }
-
-      // Root's own chunk never goes on the wire; copy it locally.
-      {
-        c10::StreamGuard guard(stream);
-        output_tensor.copy_(input_tensor_list[root], /*non_blocking=*/true);
       }
     } else {
       onecclResult_t result = xccl_api_->recv(
@@ -1700,17 +1891,30 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::scatterImpl(
           xccl_comm_,
           stream);
       if (result != onecclSuccess) [[unlikely]] {
-        throw XCCLException(*xccl_api_, "XCCL recv failed in scatter", result);
+        throw XCCLException(
+            *xccl_api_, "XCCL recv failed in scatter", result, xccl_comm_);
       }
     }
   } catch (...) {
     XCCL_CHECK_IGNORE(
-        xccl_api_, xccl_api_->groupEnd(), "XCCL groupEnd failed in scatter");
+        xccl_api_,
+        xccl_api_->groupEnd(),
+        "XCCL groupEnd failed during error cleanup in scatter");
     throw;
   }
 
   XCCL_CHECK(
-      xccl_api_, xccl_api_->groupEnd(), "XCCL groupEnd failed in scatter");
+      xccl_api_,
+      xccl_comm_,
+      xccl_api_->groupEnd(),
+      "XCCL groupEnd failed in scatter");
+
+  // Root's own chunk never goes on the wire; copy it locally once the group
+  // is closed, as nccl2 does.
+  if (rank_ == root) {
+    c10::StreamGuard guard(stream);
+    output_tensor.copy_(input_tensor_list[root], /*non_blocking=*/true);
+  }
 
   work->recordEnd();
 
@@ -1762,17 +1966,21 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::gatherImpl(
       {input_tensor},
       output_tensor_list);
 
+  c10::DeviceGuard device_guard(device_);
   c10::xpu::XPUStream stream = getOperationStream(async_op);
 
   auto work = async_op ? createWork(stream, timeout, input_tensor)
                        : createWork(stream, timeout);
 
-  work->recordStart("gather");
+  work->recordStart("gather", input_tensor);
 
   // Grouped to avoid a oneCCL hang; see
   // https://github.com/uxlfoundation/oneCCL/issues/193.
   XCCL_CHECK(
-      xccl_api_, xccl_api_->groupStart(), "XCCL groupStart failed in gather");
+      xccl_api_,
+      xccl_comm_,
+      xccl_api_->groupStart(),
+      "XCCL groupStart failed in gather");
 
   try {
     if (rank_ == root) {
@@ -1788,15 +1996,9 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::gatherImpl(
               stream);
           if (result != onecclSuccess) [[unlikely]] {
             throw XCCLException(
-                *xccl_api_, "XCCL recv failed in gather", result);
+                *xccl_api_, "XCCL recv failed in gather", result, xccl_comm_);
           }
         }
-      }
-
-      // Root's own chunk never goes on the wire; copy it locally.
-      {
-        c10::StreamGuard guard(stream);
-        output_tensor_list[root].copy_(input_tensor, /*non_blocking=*/true);
       }
     } else {
       onecclResult_t result = xccl_api_->send(
@@ -1807,17 +2009,30 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::gatherImpl(
           xccl_comm_,
           stream);
       if (result != onecclSuccess) [[unlikely]] {
-        throw XCCLException(*xccl_api_, "XCCL send failed in gather", result);
+        throw XCCLException(
+            *xccl_api_, "XCCL send failed in gather", result, xccl_comm_);
       }
     }
   } catch (...) {
     XCCL_CHECK_IGNORE(
-        xccl_api_, xccl_api_->groupEnd(), "XCCL groupEnd failed in gather");
+        xccl_api_,
+        xccl_api_->groupEnd(),
+        "XCCL groupEnd failed during error cleanup in gather");
     throw;
   }
 
   XCCL_CHECK(
-      xccl_api_, xccl_api_->groupEnd(), "XCCL groupEnd failed in gather");
+      xccl_api_,
+      xccl_comm_,
+      xccl_api_->groupEnd(),
+      "XCCL groupEnd failed in gather");
+
+  // Root's own chunk never goes on the wire; copy it locally once the group
+  // is closed, as nccl2 does.
+  if (rank_ == root) {
+    c10::StreamGuard guard(stream);
+    output_tensor_list[root].copy_(input_tensor, /*non_blocking=*/true);
+  }
 
   work->recordEnd();
 

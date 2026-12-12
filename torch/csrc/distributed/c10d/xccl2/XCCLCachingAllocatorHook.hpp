@@ -17,6 +17,8 @@ class ProcessGroupXCCL;
 // every live ProcessGroupXCCL via onecclCommRegister. Registering a segment
 // once lets oneCCL skip the per-operation buffer setup, so this is purely a
 // performance optimization -- collectives are correct without it.
+// Segments of private MemPools are always registered; default-pool segments
+// only with TORCH_XCCL_USE_TENSOR_REGISTER_ALLOCATOR_HOOK=1, as in nccl2.
 class XCCLCachingAllocatorHook {
  public:
   static XCCLCachingAllocatorHook& getInstance();

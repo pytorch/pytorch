@@ -53,9 +53,15 @@ onecclDataType_t getXcclDataTypeInternal(const at::Tensor& tensor) {
       return onecclInt8;
     case at::ScalarType::Byte:
     case at::ScalarType::Bool:
+    // Moved as raw bytes; getXcclReduceOp rejects reducing them.
+    case at::ScalarType::Float8_e5m2:
+    case at::ScalarType::Float8_e4m3fn:
+    case at::ScalarType::Float8_e5m2fnuz:
+    case at::ScalarType::Float8_e4m3fnuz:
+    case at::ScalarType::Float8_e8m0fnu:
+    case at::ScalarType::Float4_e2m1fn_x2:
       return onecclUint8;
     default:
-      // TODO: Add Float8 datatype handling
       TORCH_CHECK(
           false,
           "Unsupported tensor data type for XCCL: ",
@@ -82,6 +88,7 @@ void createPreMulSum(
       "PreMulSum factor type must match input data type");
   XCCL_CHECK(
       xccl_api,
+      comm,
       xccl_api->redOpCreatePreMulSum(op, scalar, dataType, residence, comm),
       "XCCL redOpCreatePreMulSum failed");
 }
@@ -162,6 +169,12 @@ ProcessGroupXCCL::RedOpRAII ProcessGroupXCCL::getXcclReduceOp(
     const ::c10d::ReduceOp& op,
     onecclComm_t comm,
     const at::Tensor& tensor) {
+  TORCH_CHECK(
+      !isFloat8Type(tensor.scalar_type()),
+      "Unsupported Float8 type for XCCL reduction");
+  TORCH_CHECK(
+      tensor.scalar_type() != at::ScalarType::Float4_e2m1fn_x2,
+      "Unsupported Float4 type for XCCL reduction");
   // Bool is sent as uint8, so a plain SUM would add bytes; MAX is logical OR.
   if (tensor.scalar_type() == at::kBool) {
     if (op == ::c10d::ReduceOp::SUM) {
@@ -202,12 +215,21 @@ ProcessGroupXCCL::RedOpRAII ProcessGroupXCCL::getXcclReduceOp(
 void ProcessGroupXCCL::checkWorkQueue() {
   WorkXCCL::WorkStatus status = workq_.garbageCollect();
 
+  // As in nccl2, abort hooks run where a failure is detected, not only where
+  // the process is torn down: with abort_process_on_timeout_or_error_ off the
+  // process survives, and the hooks (e.g. a debug-info dump) are the only
+  // record of the failure. Unlike nccl2 they run once, on the transition, since
+  // a surviving process re-detects the same failed work on every tick.
   switch (status) {
     case WorkXCCL::WorkStatus::TIMEDOUT:
-      comm_state_ = CommState::TIMEOUT;
+      if (comm_state_->exchange(CommState::TIMEOUT) == CommState::NORMAL) {
+        runAbortHooks();
+      }
       break;
     case WorkXCCL::WorkStatus::ERROR:
-      comm_state_ = CommState::ERROR;
+      if (comm_state_->exchange(CommState::ERROR) == CommState::NORMAL) {
+        runAbortHooks();
+      }
       break;
     default:
       // For COMPLETED, NOT_STARTED, and INPROGRESS, no state change needed
@@ -249,12 +271,12 @@ void ProcessGroupXCCL::timeoutWatchdog() noexcept {
       if (shutdown_) {
         break;
       }
-      if (comm_state_ != CommState::NORMAL &&
+      if (*comm_state_ != CommState::NORMAL &&
           abort_process_on_timeout_or_error_) {
         // Do not abort the XCCL communicator here: it is not safe to call
         // XCCL operations from multiple threads at the same time.
         abortProcess(
-            comm_state_ == CommState::TIMEOUT
+            *comm_state_ == CommState::TIMEOUT
                 ? "timeout - timeout watchdog detected operation timeout"
                 : "error - timeout watchdog detected operation error");
       }
@@ -278,7 +300,7 @@ void ProcessGroupXCCL::checkAndAbortIfTimedOutOrError() {
   // First, check work queue status
   checkWorkQueue();
 
-  if (comm_state_ == CommState::TIMEOUT) {
+  if (*comm_state_ == CommState::TIMEOUT) {
     // NOTE: nccl2 aborts the communicator here before reporting the timeout.
     // oneCCL has no abort (onecclCommAbort is CCL_C_NOT_IMPLEMENTED), so the
     // communicator is left as-is and the timeout is reported directly. When
@@ -289,7 +311,7 @@ void ProcessGroupXCCL::checkAndAbortIfTimedOutOrError() {
     } else {
       TORCH_CHECK(false, "XCCL operation timed out");
     }
-  } else if (comm_state_ == CommState::ERROR) {
+  } else if (*comm_state_ == CommState::ERROR) {
     throwAsyncError(false);
   }
 }
@@ -298,8 +320,10 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::createWork(
     c10::xpu::XPUStream stream,
     std::chrono::milliseconds timeout,
     const std::vector<at::Tensor>& inputTensors) {
-  // Only create the work object without enqueuing it
-  return c10::make_intrusive<WorkXCCL>(this, stream, timeout, inputTensors);
+  auto work =
+      c10::make_intrusive<WorkXCCL>(this, stream, timeout, inputTensors);
+  work->setSequenceNumber(sequence_number_);
+  return work;
 }
 
 c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::createWork(
@@ -307,14 +331,19 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::createWork(
     std::chrono::milliseconds timeout,
     const at::Tensor& inputTensor) {
   // Single-tensor overload to avoid vector allocation
-  return c10::make_intrusive<WorkXCCL>(this, stream, timeout, inputTensor);
+  auto work = c10::make_intrusive<WorkXCCL>(this, stream, timeout, inputTensor);
+  work->setSequenceNumber(sequence_number_);
+  return work;
 }
 
 void ProcessGroupXCCL::enqueueWork(
-    c10::intrusive_ptr<WorkXCCL> work,
+    const c10::intrusive_ptr<WorkXCCL>& work,
     c10::xpu::XPUStream stream) {
+  if (coalescing_batch_) {
+    coalescing_works_.push_back(work);
+  }
   // Add work to stream's queue after events have been recorded
-  workq_.enqueueWork(std::move(work), stream);
+  workq_.enqueueWork(work, stream);
 }
 
 c10::xpu::XPUStream ProcessGroupXCCL::getOperationStream(bool async_op) {
@@ -356,6 +385,7 @@ void ProcessGroupXCCL::register_address(void* addr, size_t len) {
   void* handle = nullptr;
   XCCL_CHECK(
       xccl_api_,
+      xccl_comm_,
       xccl_api_->commRegister(xccl_comm_, addr, len, &handle),
       "Failed to register memory with XCCL");
   memoryRegistrationHandles_.emplace(addr, RegistrationHandle{handle, len});
@@ -372,9 +402,14 @@ void ProcessGroupXCCL::deregister_address(void* addr) {
   }
   XCCL_CHECK(
       xccl_api_,
+      xccl_comm_,
       xccl_api_->commDeregister(xccl_comm_, it->second.handle),
       "Failed to deregister memory with XCCL");
   memoryRegistrationHandles_.erase(it);
+}
+
+void ProcessGroupXCCL::enableCollectivesTiming() {
+  event_pool_->enableTiming();
 }
 
 void ProcessGroupXCCL::attachMemoryHook() {

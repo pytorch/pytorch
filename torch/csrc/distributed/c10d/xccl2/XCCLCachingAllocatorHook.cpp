@@ -7,12 +7,18 @@
 
 #include <ATen/Context.h>
 #include <c10/core/AllocatorConfig.h>
+#include <torch/csrc/distributed/c10d/Utils.hpp>
 #include <torch/csrc/distributed/c10d/xccl2/Logging.hpp>
 #include <torch/csrc/distributed/c10d/xccl2/ProcessGroupXCCL.hpp>
 
 namespace c10d::xccl2 {
 
 namespace {
+// Opt-in, as in nccl2: each default-pool segment would cost oneCCL calls for
+// every communicator on its device, made under the allocator's lock.
+const std::vector<std::string> TORCH_XCCL_USE_TENSOR_REGISTER_ALLOCATOR_HOOK = {
+    "TORCH_XCCL_USE_TENSOR_REGISTER_ALLOCATOR_HOOK"};
+
 void xcclCachingAllocatorHookFn(
     const c10::CachingDeviceAllocator::TraceEntry& te) {
   XCCLCachingAllocatorHook::getInstance().regDeregMem(te);
@@ -44,14 +50,24 @@ XCCLCachingAllocatorHook& XCCLCachingAllocatorHook::getInstance() {
 }
 
 XCCLCachingAllocatorHook::XCCLCachingAllocatorHook()
-    : register_default_pool_segments_(
-          !c10::CachingAllocator::AcceleratorAllocatorConfig::
-              use_expandable_segments()) {
+    : register_default_pool_segments_(false) {
+  // Cleanup can construct this singleton too; invalid flags must not throw.
+  try {
+    register_default_pool_segments_ =
+        getCvarBool(TORCH_XCCL_USE_TENSOR_REGISTER_ALLOCATOR_HOOK, false);
+  } catch (const c10::Error& e) {
+    TC_LOG(WARNING) << e.what_without_backtrace()
+                    << "; default-pool XCCL memory registration is disabled.";
+  }
   at::globalContext().lazyInitDevice(c10::DeviceType::XPU);
-  if (!register_default_pool_segments_) {
+  if (register_default_pool_segments_ &&
+      c10::CachingAllocator::AcceleratorAllocatorConfig::
+          use_expandable_segments()) {
     TC_LOG(INFO)
-        << "Disabling default-pool XCCL memory registration because it is "
-           "incompatible with XPU allocator expandable segments mode.";
+        << "Ignoring TORCH_XCCL_USE_TENSOR_REGISTER_ALLOCATOR_HOOK: "
+           "default-pool XCCL memory registration is incompatible with XPU "
+           "allocator expandable segments mode.";
+    register_default_pool_segments_ = false;
   }
   registerMemPreHook();
   c10::xpu::XPUCachingAllocator::attachAllocatorTraceTracker(
@@ -79,12 +95,16 @@ void XCCLCachingAllocatorHook::registerMemPreHook() {
 
 void XCCLCachingAllocatorHook::regDeregMem(
     const c10::CachingDeviceAllocator::TraceEntry& te) {
-  if (!shouldTrackSegment(te.mempool_)) {
+  using Action = c10::CachingDeviceAllocator::TraceEntry::Action;
+  // The allocator reports every trace action while holding its own mutex;
+  // skip the non-segment ones before taking ours.
+  if ((te.action_ != Action::SEGMENT_ALLOC &&
+       te.action_ != Action::SEGMENT_FREE) ||
+      !shouldTrackSegment(te.mempool_)) {
     return;
   }
   std::lock_guard<std::mutex> lock(mutex_);
-  if (te.action_ ==
-      c10::CachingDeviceAllocator::TraceEntry::Action::SEGMENT_ALLOC) {
+  if (te.action_ == Action::SEGMENT_ALLOC) {
     // NOLINTNEXTLINE(performance-no-int-to-ptr)
     void* addr = reinterpret_cast<void*>(static_cast<uintptr_t>(te.addr_));
     size_t len = te.size_;
@@ -94,9 +114,7 @@ void XCCLCachingAllocatorHook::regDeregMem(
     for (auto* comm : commsForDevice(registeredComms_, te.device_)) {
       comm->register_address(addr, len);
     }
-  } else if (
-      te.action_ ==
-      c10::CachingDeviceAllocator::TraceEntry::Action::SEGMENT_FREE) {
+  } else {
     // NOLINTNEXTLINE(performance-no-int-to-ptr)
     void* addr = reinterpret_cast<void*>(static_cast<uintptr_t>(te.addr_));
     TORCH_CHECK(
@@ -124,9 +142,18 @@ void XCCLCachingAllocatorHook::deregisterComm(ProcessGroupXCCL* comm) {
   if (!registeredComms_.count(comm)) {
     return;
   }
+  // Runs on teardown paths, e.g. after a failed split, where a throw would
+  // replace the error being reported. It would also skip the erase below and
+  // leave this hook holding a pointer to a comm that is going away.
   for (const auto& [addr, mem_info] : registeredMemMap_) {
     if (mem_info.device == comm->getDevice().index()) {
-      comm->deregister_address(addr);
+      try {
+        comm->deregister_address(addr);
+      } catch (const std::exception& e) {
+        TC_LOG(WARNING) << "Failed to deregister segment " << addr
+                        << " from XCCL comm '" << comm->getCommName()
+                        << "': " << e.what();
+      }
     }
   }
   registeredComms_.erase(comm);
