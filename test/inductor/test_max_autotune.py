@@ -1383,7 +1383,7 @@ class TestMaxAutotune(TestCase):
         not has_triton_cuda_tma_device(), "Need device-side TMA support in Triton"
     )
     def test_workspace_size_bytes_accounts_for_dtype(self):
-        """workspace_size passed to benchmark request must be in bytes, not elements."""
+        """workspace sizes passed to benchmark request must be in bytes, not elements."""
         import sympy
 
         from torch._inductor.codegen.common import WorkspaceZeroMode
@@ -1405,7 +1405,7 @@ class TestMaxAutotune(TestCase):
         orig_init = TritonBenchmarkRequest.__init__
 
         def spy_init(self, *args, **kwargs):
-            captured_sizes.append(kwargs.get("workspace_size"))
+            captured_sizes.extend(size for size, _ in kwargs.get("workspace_specs", ()))
             orig_init(self, *args, **kwargs)
 
         M, K, N = 64, 64, 64
@@ -1443,7 +1443,7 @@ class TestMaxAutotune(TestCase):
             mm_tma_heuristic.mm_configs = original_tma_configs
             mm_heuristic.mm_configs = original_mm_configs
 
-        ws_sizes = [s for s in captured_sizes if s is not None]
+        ws_sizes = captured_sizes
         self.assertTrue(len(ws_sizes) > 0, "No workspace benchmark requests created")
         for size in ws_sizes:
             self.assertEqual(size, expected_bytes)
@@ -4091,8 +4091,7 @@ class TestMaxAutotune(TestCase):
 
     def test_triton_benchmark_request_multiple_workspaces(self):
         """TritonBenchmarkRequest must materialize multiple workspace placeholders
-        in order, zero-filling only those marked zero_fill=True, while preserving
-        legacy single workspace_size/workspace_zero_fill behavior."""
+        in order, zero-filling only those marked zero_fill=True."""
         from types import SimpleNamespace
 
         from torch._inductor.autotune_process import (
@@ -4166,9 +4165,9 @@ class TestMaxAutotune(TestCase):
         self.assertEqual(ws1.dtype, torch.uint8)
         self.assertTrue(torch.all(ws1 == 0x5A))
 
-        # Legacy single-workspace kwargs still work unchanged.
+        # Single zero-filled workspace.
         captured_args.clear()
-        legacy_bmreq = TritonCPUBenchmarkRequest(
+        single_bmreq = TritonCPUBenchmarkRequest(
             kernel_name="fake_kernel",
             input_tensor_meta=[meta],
             output_tensor_meta=meta,
@@ -4177,8 +4176,7 @@ class TestMaxAutotune(TestCase):
             module_cache_key="fake_key",
             num_stages=1,
             num_warps=4,
-            workspace_size=32,
-            workspace_zero_fill=True,
+            workspace_specs=((32, True),),
         )
         with (
             patch(
@@ -4189,7 +4187,7 @@ class TestMaxAutotune(TestCase):
                 "torch._inductor.autotune_process.torch.empty", side_effect=dirty_empty
             ),
         ):
-            legacy_bmreq.make_run_fn(out, out=out)()
+            single_bmreq.make_run_fn(out, out=out)()
 
         self.assertEqual(captured_args[2].shape, (32,))
         self.assertTrue(torch.all(captured_args[2] == 0))

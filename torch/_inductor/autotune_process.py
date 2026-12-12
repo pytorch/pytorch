@@ -1165,8 +1165,6 @@ class TritonBenchmarkRequest(BenchmarkRequest):
         matrix_instr_nonkdim: int = 0,  # only used for hip to choose the shape of mfma instruction.
         waves_per_eu: int = 0,  # only used for hip to schedule waves per execution unit
         kpack: int = 0,  # ROCm specific gemm parameter
-        workspace_size: int | None = None,  # size of workspace buffer in bytes
-        workspace_zero_fill: bool = False,  # whether to zero-fill workspace
         workspace_specs: Sequence[
             tuple[int, bool]
         ] = (),  # (size_bytes, zero_fill) per workspace
@@ -1181,15 +1179,7 @@ class TritonBenchmarkRequest(BenchmarkRequest):
         self.matrix_instr_nonkdim = matrix_instr_nonkdim
         self.waves_per_eu = waves_per_eu
         self.kpack = kpack
-        self.workspace_size = workspace_size
-        self.workspace_zero_fill = workspace_zero_fill
-        self.workspace_specs: tuple[tuple[int, bool], ...] = (
-            tuple(workspace_specs)
-            if workspace_specs
-            else ((workspace_size, workspace_zero_fill),)
-            if workspace_size is not None
-            else ()
-        )
+        self.workspace_specs: tuple[tuple[int, bool], ...] = tuple(workspace_specs)
         self._benchmark_module: Any | None = None
 
     @override

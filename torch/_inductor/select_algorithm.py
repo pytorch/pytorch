@@ -3701,12 +3701,6 @@ class TritonTemplate(KernelTemplate):
             )
             for ws in all_workspace_args
         )
-        workspace_size_bytes: int | None = (
-            workspace_specs[0][0] if len(workspace_specs) == 1 else None
-        )
-        workspace_zero_fill = (
-            workspace_specs[0][1] if len(workspace_specs) == 1 else False
-        )
         workspace_placeholders = [WORKSPACE_ARG_PLACEHOLDER] * len(all_workspace_args)
 
         options = result.kernel_options
@@ -3788,8 +3782,6 @@ class TritonTemplate(KernelTemplate):
             matrix_instr_nonkdim=kwargs.get("matrix_instr_nonkdim", 0),
             waves_per_eu=kwargs.get("waves_per_eu", 0),
             kpack=kwargs.get("kpack", 2),
-            workspace_size=workspace_size_bytes,
-            workspace_zero_fill=workspace_zero_fill,
             workspace_specs=workspace_specs,
             input_tensor_meta=TensorMeta.from_irnodes(kernel_input_nodes),  # type: ignore[arg-type]
             output_tensor_meta=TensorMeta.from_irnodes(layout),
