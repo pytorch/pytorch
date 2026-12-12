@@ -1743,7 +1743,11 @@ class AOTAutogradCache(GuardedCache[GenericAOTAutogradResult[Any, Any]]):
                 while hasattr(obj, "__wrapped__"):
                     obj = obj.__wrapped__
                 if not isinstance(obj, OutputCode):
-                    raise AssertionError(f"expected OutputCode, got {type(obj)}")
+                    raise AssertionError(
+                        f"expected OutputCode, got {type(obj)}: a graph is bundled "
+                        "into the AOTAutograd cache only when its compilers return "
+                        "an OutputCode"
+                    )
                 return obj
 
             compiled_fw_graph = unwrap_output_code(compiled_fw_func)
