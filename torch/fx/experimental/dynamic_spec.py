@@ -245,6 +245,12 @@ def _validate_spec_sym(v: Any, *, where: str) -> None:
         )
 
 
+def _spec_to_jsonable(spec: Any) -> Any:
+    if isinstance(spec, SymInt) and not isinstance(spec, IntVar):
+        return str(spec)
+    return spec.to_jsonable() if hasattr(spec, "to_jsonable") else spec
+
+
 class ShapeVar(IntVar):
     """Indicates that a dimension size is dynamic and is >= 0.
 
@@ -315,10 +321,7 @@ class TensorSpec:
     def to_jsonable(self) -> dict[str, Any]:
         return {
             "type": "TensorSpec",
-            "dims": [
-                spec.to_jsonable() if hasattr(spec, "to_jsonable") else spec
-                for spec in self._specs
-            ],
+            "dims": [_spec_to_jsonable(spec) for spec in self._specs],
         }
 
 
@@ -369,7 +372,7 @@ class ObjectSpec:
         return {
             "type": "ObjectSpec",
             "fields": {
-                name: spec.to_jsonable() if hasattr(spec, "to_jsonable") else spec
+                name: _spec_to_jsonable(spec)
                 for name, spec in self._fields.items()
             },
         }
@@ -431,7 +434,7 @@ class DictSpec:
         return {
             "type": "DictSpec",
             "entries": {
-                str(key): spec.to_jsonable() if hasattr(spec, "to_jsonable") else spec
+                str(key): _spec_to_jsonable(spec)
                 for key, spec in self._entries.items()
             },
         }
@@ -475,10 +478,7 @@ class SeqSpec:
     def to_jsonable(self) -> dict[str, Any]:
         return {
             "type": "SeqSpec",
-            "entries": [
-                spec.to_jsonable() if hasattr(spec, "to_jsonable") else spec
-                for spec in self._entries
-            ],
+            "entries": [_spec_to_jsonable(spec) for spec in self._entries],
         }
 
 
@@ -598,17 +598,16 @@ class ParamsSpec:
 
     def to_jsonable(self) -> dict[str, Any]:
         params: dict[str, Any] = {
-            name: value.to_jsonable() if hasattr(value, "to_jsonable") else value
+            name: _spec_to_jsonable(value)
             for name, value in self._named_args.items()
         }
         if self._varargs is not None:
             params[self._VARARGS_KEY] = [
-                v.to_jsonable() if hasattr(v, "to_jsonable") else v
-                for v in self._varargs
+                _spec_to_jsonable(v) for v in self._varargs
             ]
         if self._varkw is not None:
             params[self._VARKW_KEY] = {
-                name: value.to_jsonable() if hasattr(value, "to_jsonable") else value
+                name: _spec_to_jsonable(value)
                 for name, value in self._varkw.items()
             }
         return {
