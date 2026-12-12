@@ -1733,6 +1733,13 @@ class OutputGraph(OutputGraphCommon):
             )
             self.tracers.append(tracer)
             yield tracer
+            # Whatever the subgraph read (its traced_sources), its enclosing
+            # tracer read too: an enclosing nested_compile_region builds its
+            # reuse condition from its own tracer's traced_sources, and must
+            # see reads made inside any nested subgraph (cond, map, another
+            # nested_compile_region, ...).
+            if tracer.parent is not None:
+                tracer.parent.traced_sources.update(tracer.traced_sources)
         finally:
             new_scope_ctx.__exit__(None, None, None)
             self.tracers.pop()
@@ -4202,9 +4209,11 @@ class SubgraphTracer(fx.Tracer):
         # was first detected and allowed (not raised).  None means no side
         # effect; non-None means one occurred.
         self.side_effect_stack: traceback.StackSummary | None = None
-        # All sources accessed via VariableBuilder (and cell loads) during
-        # this subtracer's trace. Used by invoke_subgraph reuse to collect
-        # guards and detect mutations on captured variables.
+        # Sources read during this subtracer's trace: sources wrapped through
+        # VariableBuilder, cell and global reads served from side effects,
+        # sources passed up by nested subtracers, and (remapped) the reads of
+        # regions stamped out from the reuse cache. Used by invoke_subgraph
+        # reuse to collect guards and detect mutations on captured variables.
         self.traced_sources: OrderedSet[Source] = OrderedSet()
 
         # True if this tracer is currently tracing (reconstructing) into a Python generator

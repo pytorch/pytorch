@@ -859,6 +859,13 @@ class InvokeSubgraphReuseEntry:
     # The graph may have additional outputs from side-effect intermediates;
     # stamp_out_subgraph uses this to return only the user-visible slice.
     num_user_outputs: int = 0
+    # Sources the subgraph read during its trace. stamp_out_subgraph records
+    # them, remapped to the new call's sources, on the current tracer, so an
+    # enclosing nested_compile_region's reuse condition and mutation check also
+    # cover reads made inside the stamped-out region. For a guard-based entry
+    # this is the same set as its condition's traced_sources; a reuse_hash_fn
+    # entry has no condition, only this.
+    traced_sources: OrderedSet[Source] = dataclasses.field(default_factory=OrderedSet)
 
 
 @dataclass
@@ -882,9 +889,11 @@ class InvokeSubgraphReuseCondition:
     # On cache hit, we verify the new call has the same treespec.
     treespec: pytree.TreeSpec | None = None
 
-    # All sources accessed via VariableBuilder during the subgraph trace.
-    # On cache hit, we check if any modified VT's source is a base of one
-    # of these to detect mutations on captured variables.
+    # Sources the subgraph read during its trace: sources wrapped through
+    # VariableBuilder, cell and global reads served from side effects, reads
+    # inside nested subgraphs, and (remapped) the reads of regions stamped out
+    # inside it. On cache hit, we check if any modified VT's source is a base
+    # of one of these to detect mutations on captured variables.
     traced_sources: OrderedSet[Source] = dataclasses.field(default_factory=OrderedSet)
 
 
@@ -1016,14 +1025,14 @@ class InvokeSubgraphCache(HopSubgraphCache):
         evaluator: Callable[
             [InvokeSubgraphReuseCondition, InvokeSubgraphReuseEntry], bool
         ],
-    ) -> InvokeSubgraphReuseEntry | None:
+    ) -> tuple[InvokeSubgraphReuseCondition, InvokeSubgraphReuseEntry] | None:
         entries = self.subgraph_reuse_cache.get((fn_code, autocast_state), [])
         for i, (condition, entry) in enumerate(entries):
             if evaluator(condition, entry):
                 # MRU: move the hit entry to the front for faster future lookups
                 if i > 0:
                     entries.insert(0, entries.pop(i))
-                return entry
+                return condition, entry
         return None
 
     def find_reuse_entry_by_key(
