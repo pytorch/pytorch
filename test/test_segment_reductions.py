@@ -8,6 +8,7 @@ import torch
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     dtypes,
+    onlyMPS,
 )
 from torch.testing._internal.common_utils import (
     HardwareClassification,
@@ -586,6 +587,156 @@ class TestSegmentReductions(TestCase):
 
 
 instantiate_device_type_tests(TestSegmentReductions, globals(), allow_xpu=True)
+
+
+class TestSegmentReductionsBackward(TestCase):
+    @parametrize("reduce", ["sum", "mean", "max", "min", "prod"])
+    @parametrize("mode", ["lengths", "offsets"])
+    @dtypes(torch.bfloat16)
+    def test_backward_parallel(self, device, dtype, reduce, mode):
+        data = torch.ones(2, 8192, dtype=dtype)
+        # Non-representable BF16 lengths exercise rounded parallel divisors.
+        lengths = torch.tensor([[2049, 0, 6143], [4097, 4095, 0]])
+        grad = torch.tensor([[1, 0, -1], [2, 1, 0]], dtype=dtype)
+        if reduce == "prod":
+            data[0, 0] = 0
+            data[1, 4097] = float("nan")
+        elif reduce in ("max", "min"):
+            data[0, :2] = float("nan")
+        saved = torch.segment_reduce(data, reduce, lengths=lengths, axis=1)
+        backward = torch.ops.aten._segment_reduce_backward
+        expected = backward(grad, saved, data, reduce, lengths=lengths, axis=1)
+        metadata = lengths
+        if mode == "offsets":
+            metadata = torch.cat((torch.zeros_like(lengths[:, :1]), lengths.cumsum(1)), 1)
+        actual_data = data.to(device).detach().requires_grad_()
+        kwargs = {mode: metadata.to(device), "axis": 1}
+        actual = backward(grad.to(device), saved.to(device), actual_data.detach(), reduce, **kwargs)
+        self.assertEqual(actual, expected.to(device), atol=0, rtol=0)
+        output = torch.segment_reduce(actual_data, reduce, **kwargs)
+        output.backward(grad.to(device))
+        self.assertEqual(actual_data.grad, expected.to(device), atol=0, rtol=0)
+
+    @dtypes(torch.float, torch.half, torch.bfloat16)
+    def test_prod_backward_zero_and_nan(self, device, dtype):
+        big = torch.finfo(dtype).max
+        data = torch.tensor([0, big, 2, 0, -0.0, -2, float("nan"), 4], dtype=dtype, device=device)
+        lengths = torch.tensor([4, 2, 2], device=device)
+        output = torch.tensor([0, 0, float("nan")], dtype=dtype, device=device)
+        grad = torch.ones(3, dtype=dtype, device=device)
+        backward = partial(torch.ops.aten._segment_reduce_backward, grad, output, data, "prod", lengths=lengths)
+        # The exclusive product of a zero input is accumulated in index order and rounded to dtype at
+        # every step, so big * 2 overflows to inf before being multiplied by the second zero
+        for initial, expected in (
+            (None, [float("nan"), 0, 0, 0, -2, -0.0, 4, float("nan")]),
+            (3, [float("nan"), 0, 0, 0, -6, -0.0, 12, float("nan")]),
+        ):
+            actual = backward(initial=initial)
+            expected = torch.tensor(expected, dtype=dtype, device=device)
+            self.assertEqual(actual, expected, atol=0, rtol=0)
+            self.assertTrue(actual[5].signbit())
+        if dtype == torch.half:
+            with self.assertRaisesRegex(RuntimeError, "cannot be converted"):
+                backward(initial=70000)
+
+    @parametrize("reduce", ["max", "min"])
+    @dtypes(torch.float, torch.half, torch.bfloat16)
+    def test_extrema_backward_ties(self, device, dtype, reduce):
+        sign = 1 if reduce == "max" else -1
+        data = torch.tensor([3, 1, 3, 2, 2, float("nan"), 1], dtype=dtype, device=device) * sign
+        data.requires_grad_()
+        lengths = torch.tensor([3, 2, 2], device=device)
+        grad = torch.tensor([4, -4, 5], dtype=dtype, device=device)
+        torch.segment_reduce(data, reduce, lengths=lengths).backward(grad)
+        # Like CPU and CUDA, negative gradients are not split between ties, see #201633
+        self.assertEqual(data.grad, torch.tensor([2, 0, 2, -4, -4, 5, 0], dtype=dtype, device=device))
+        # An initial value that wins gets the whole gradient, one that ties only counts the data
+        data = torch.tensor([3, 1], dtype=dtype, device=device, requires_grad=True)
+        lengths = torch.tensor([2], device=device)
+        for initial, expected in ((5 * sign, [0, 0]), (3 * sign, [1, 0])):
+            data.grad = None
+            torch.segment_reduce(data * sign, reduce, lengths=lengths, initial=initial).sum().backward()
+            self.assertEqual(data.grad, torch.tensor(expected, dtype=dtype, device=device) * sign)
+
+    @dtypes(torch.float, torch.half, torch.bfloat16)
+    def test_mean_backward_rounded_divisor(self, device, dtype):
+        data = torch.ones(257, dtype=dtype, device=device, requires_grad=True)
+        torch.segment_reduce(data, "mean", lengths=torch.tensor([257], device=device)).sum().backward()
+        # The length is rounded to dtype before dividing, so bfloat16 divides by 256
+        expected = torch.ones((), dtype=dtype) / torch.tensor(257, dtype=dtype)
+        self.assertEqual(data.grad, expected.expand(257).to(device), atol=0, rtol=0)
+
+    @parametrize("use_offsets", [True, False])
+    @parametrize("index_dtype", [torch.int, torch.long])
+    def test_backward_layout(self, device, use_offsets, index_dtype):
+        data = torch.randn(2, 3, 6, device=device).transpose(1, 2).requires_grad_()
+        if use_offsets:
+            # Skipped prefix, empty segment and unused tail
+            offsets = [[1, 3, 3, 5], [0, 2, 6, 6]]
+            kwargs = {"offsets": torch.tensor(offsets, dtype=index_dtype, device=device)}
+        else:
+            lengths = [[2, 0, 3], [2, 4, 0]]
+            offsets = [[0, *np.cumsum(row).tolist()] for row in lengths]
+            kwargs = {"lengths": torch.tensor(lengths, dtype=index_dtype, device=device), "unsafe": True}
+        grad = torch.randn(2, 3, 3, device=device)
+        torch.segment_reduce(data, "sum", axis=1, **kwargs).backward(grad)
+        expected = torch.zeros(2, 6, 3, device=device)
+        for b, row in enumerate(offsets):
+            for s in range(3):
+                expected[b, row[s]:row[s + 1]] = grad[b, s]
+        self.assertEqual(data.grad, expected, atol=0, rtol=0)
+
+    @onlyMPS
+    def test_backward_size_one_strides(self, device):
+        # Contiguous tensors may carry arbitrary strides on size-one dims; CPU and CUDA read
+        # stride(axis) here (#203893), so this only runs on MPS
+        grad = torch.empty_strided((2, 1, 3), (3, 7, 1), device=device).copy_(torch.arange(6.0).view(2, 1, 3))
+        data = torch.randn(2, 4, 3, device=device)
+        lengths = torch.full((2, 1), 4, device=device)
+        actual = torch.ops.aten._segment_reduce_backward(grad, grad, data, "sum", lengths=lengths, axis=1)
+        self.assertEqual(actual, grad.expand(2, 4, 3))
+
+    @onlyMPS
+    def test_backward_scalar_data_raises(self, device):
+        data = torch.tensor(1.0, device=device)
+        grad = torch.ones(1, device=device)
+        lengths = torch.ones(1, dtype=torch.long, device=device)
+        with self.assertRaisesRegex(RuntimeError, "axis 0 is out of range"):
+            torch.ops.aten._segment_reduce_backward(grad, grad, data, "sum", lengths=lengths, axis=0)
+
+    @onlyMPS
+    @parametrize("boundary", [255, 256])
+    def test_backward_invalid_parallel_boundary(self, device, boundary):
+        data = torch.ones(2, 4, device=device)
+        offsets = torch.zeros(2, 513, dtype=torch.long, device=device)
+        offsets[:, -1] = 4
+        offsets[1, boundary] = 3
+        grad = torch.ones(2, 512, device=device)
+        with self.assertRaisesRegex(torch.AcceleratorError, "lengths or offsets in row 1"):
+            actual = torch.ops.aten._segment_reduce_backward(grad, grad, data, "sum", offsets=offsets, axis=1)
+            torch.mps.synchronize()
+        self.assertEqual(actual, torch.tensor([[1, 1, 1, 1], [0, 0, 0, 0]], dtype=data.dtype, device=device))
+
+    @onlyMPS
+    def test_backward_invalid_rows_raise(self, device):
+        data = torch.randn(2, 4, device=device)
+        grad = torch.ones(2, 3, device=device)
+        for kwargs in (
+            # Overlapping segments
+            {"offsets": torch.tensor([[0, 1, 2, 4], [0, 3, 1, 4]], device=device)},
+            # Negative length
+            {"lengths": torch.tensor([[1, 1, 2], [2, -1, 3]], device=device)},
+            # Lengths whose int64 cumulative sum wraps around to the axis size
+            {"lengths": torch.tensor([[1, 1, 2], [2**63 - 1, 2**63 - 1, 6]], device=device)},
+        ):
+            with self.assertRaisesRegex(torch.AcceleratorError, "lengths or offsets in row 1"):
+                actual = torch.ops.aten._segment_reduce_backward(grad, grad, data, "sum", axis=1, **kwargs)
+                torch.mps.synchronize()
+            # The invalid row is left untouched while valid rows are still computed
+            self.assertEqual(actual, torch.tensor([[1, 1, 1, 1], [0, 0, 0, 0]], dtype=data.dtype, device=device))
+
+
+instantiate_device_type_tests(TestSegmentReductionsBackward, globals(), allow_mps=True)
 
 if __name__ == "__main__":
     run_tests()

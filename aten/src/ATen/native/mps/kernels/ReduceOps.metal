@@ -1,5 +1,6 @@
 #include <ATen/native/mps/kernels/ReduceOps.h>
 #include <c10/metal/atomic.h>
+#include <c10/metal/error.h>
 #include <c10/metal/utils.h>
 #include <metal_array>
 #include <metal_stdlib>
@@ -1694,3 +1695,172 @@ kernel void segment_reduce(
 INSTANTIATE_SEGMENT_REDUCE(float);
 INSTANTIATE_SEGMENT_REDUCE(half);
 INSTANTIATE_SEGMENT_REDUCE(bfloat);
+
+// Check the whole row before any backward writes, so overlapping or
+// out-of-range segments never alias grad_input.
+template <typename I>
+[[max_total_threads_per_threadgroup(INNER_TG_SIZE)]]
+kernel void segment_validate_offsets(
+    device const long* offsets [[buffer(0)]],
+    device bool* row_valid [[buffer(1)]],
+    constant SegmentReduceParams<I>& params [[buffer(2)]],
+    device ErrorMessages* error_buf [[buffer(3)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]]) {
+  device const long* row_offsets = offsets + row * (params.segments + 1);
+  bool valid = true;
+  for (I i = lane; i <= params.segments; i += INNER_TG_SIZE) {
+    const long cur = row_offsets[i];
+    valid &= cur >= 0 && cur <= long(params.axis_size) &&
+        (i == 0 || cur >= row_offsets[i - 1]);
+  }
+  threadgroup uint shared[INNER_TG_SIZE / simdgroup_size];
+  const bool invalid =
+      threadgroup_sum(shared, uint(!valid), lane, INNER_TG_SIZE) != 0;
+  if (lane == 0) {
+    row_valid[row] = !invalid;
+    if (invalid) {
+      TORCH_REPORT_ERROR(
+          error_buf,
+          "segment_reduce(): lengths or offsets in row ",
+          long(row),
+          " must describe non-overlapping segments within [0, ",
+          long(params.axis_size),
+          "]");
+    }
+  }
+}
+
+INSTANTIATE_KERNEL(
+    "segment_validate_offsets_u32",
+    segment_validate_offsets,
+    uint);
+INSTANTIATE_KERNEL(
+    "segment_validate_offsets_u64",
+    segment_validate_offsets,
+    ulong);
+
+enum class SegmentReduction { MAX, MEAN, MIN, SUM, PROD };
+
+// Mirrors the CPU/CUDA backward arithmetic, rounding to T wherever they do.
+template <typename T, typename I, SegmentReduction R, bool PARALLEL>
+[[max_total_threads_per_threadgroup(INNER_TG_SIZE)]]
+kernel void segment_reduce_backward(
+    device T* grad_input [[buffer(0)]],
+    device const T* grad [[buffer(1)]],
+    device const T* output [[buffer(2)]],
+    device const T* input [[buffer(3)]],
+    device const long* offsets [[buffer(4)]],
+    device const bool* row_valid [[buffer(5)]],
+    constant SegmentReduceParams<I>& params [[buffer(6)]],
+    constant T& prod_initial [[buffer(7)]],
+    uint3 tid [[thread_position_in_grid]]) {
+  if (!row_valid[tid.z]) {
+    return;
+  }
+  const uint lane = PARALLEL ? tid.x : 0;
+  const I column = PARALLEL ? 0 : tid.x;
+  const I step = PARALLEL ? INNER_TG_SIZE : 1;
+  const I stride = params.inner;
+  const I row = tid.z * params.segments + tid.y;
+  const I start = static_cast<I>(offsets[row + tid.z]);
+  const I end = static_cast<I>(offsets[row + tid.z + 1]);
+  if (start == end) {
+    return;
+  }
+  const I base = tid.z * params.axis_size * stride + column;
+  device const T* values = input + base;
+  device T* grads = grad_input + base;
+  const I out_idx = row * stride + column;
+  const T g = grad[out_idx];
+  if IF_CONSTEXPR (R == SegmentReduction::SUM || R == SegmentReduction::MEAN) {
+    const T val = R == SegmentReduction::MEAN
+        ? T(float(g) / float(T(float(end - start))))
+        : g;
+    for (I j = start + lane; j < end; j += step) {
+      grads[j * stride] = val;
+    }
+  } else if IF_CONSTEXPR (
+      R == SegmentReduction::MAX || R == SegmentReduction::MIN) {
+    const float out = float(output[out_idx]);
+    I count = 0;
+    for (I j = start + lane; j < end; j += step) {
+      const float x = float(values[j * stride]);
+      count += ::metal::isnan(x) || x == out;
+    }
+    if IF_CONSTEXPR (PARALLEL) {
+      using count_t = conditional_t<sizeof(I) == sizeof(long), long, uint>;
+      threadgroup count_t shared[INNER_TG_SIZE / simdgroup_size];
+      const auto partial = c10::metal::simd_sum(count_t(count));
+      if (lane % simdgroup_size == 0) {
+        shared[lane / simdgroup_size] = partial;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (lane == 0) {
+        // Keep 64-bit shuffles in full simdgroups; only eight partials remain
+        for (uint i = 1; i < INNER_TG_SIZE / simdgroup_size; ++i) {
+          shared[0] += shared[i];
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      count = I(shared[0]);
+    }
+    // Like CPU/CUDA, only positive gradients are split between ties (#201633)
+    const T val =
+        count >= 2 && float(g) > 0 ? T(float(g) / float(T(float(count)))) : g;
+    for (I j = start + lane; j < end; j += step) {
+      const float x = float(values[j * stride]);
+      if (::metal::isnan(x) || x == out) {
+        grads[j * stride] = val;
+      }
+    }
+  } else {
+    const T scaled = T(float(g) * float(output[out_idx]));
+    for (I j = start + lane; j < end; j += step) {
+      const T x = values[j * stride];
+      if (!::metal::isnan(float(x)) && float(x) != 0) {
+        grads[j * stride] = T(float(scaled) / float(x));
+        continue;
+      }
+      // Zero or NaN input: recompute the product of every other element
+      T exclusive = prod_initial;
+      for (I k = start; k < end; ++k) {
+        if (k != j) {
+          exclusive = T(float(exclusive) * float(values[k * stride]));
+        }
+      }
+      grads[j * stride] = T(float(g) * float(exclusive));
+    }
+  }
+}
+
+#define INSTANTIATE_SEGMENT_BACKWARD_OP(NAME, R, T, I, SUFFIX) \
+  INSTANTIATE_KERNEL(                                          \
+      "segment_" NAME "_backward_" #T SUFFIX "_serial",        \
+      segment_reduce_backward,                                 \
+      T,                                                       \
+      I,                                                       \
+      SegmentReduction::R,                                     \
+      false);                                                  \
+  INSTANTIATE_KERNEL(                                          \
+      "segment_" NAME "_backward_" #T SUFFIX "_parallel",      \
+      segment_reduce_backward,                                 \
+      T,                                                       \
+      I,                                                       \
+      SegmentReduction::R,                                     \
+      true)
+
+#define INSTANTIATE_SEGMENT_BACKWARD_IDX(T, I, SUFFIX)         \
+  INSTANTIATE_SEGMENT_BACKWARD_OP("max", MAX, T, I, SUFFIX);   \
+  INSTANTIATE_SEGMENT_BACKWARD_OP("mean", MEAN, T, I, SUFFIX); \
+  INSTANTIATE_SEGMENT_BACKWARD_OP("min", MIN, T, I, SUFFIX);   \
+  INSTANTIATE_SEGMENT_BACKWARD_OP("sum", SUM, T, I, SUFFIX);   \
+  INSTANTIATE_SEGMENT_BACKWARD_OP("prod", PROD, T, I, SUFFIX)
+
+#define INSTANTIATE_SEGMENT_BACKWARD(T)              \
+  INSTANTIATE_SEGMENT_BACKWARD_IDX(T, uint, "_u32"); \
+  INSTANTIATE_SEGMENT_BACKWARD_IDX(T, ulong, "_u64")
+
+INSTANTIATE_SEGMENT_BACKWARD(float);
+INSTANTIATE_SEGMENT_BACKWARD(half);
+INSTANTIATE_SEGMENT_BACKWARD(bfloat);

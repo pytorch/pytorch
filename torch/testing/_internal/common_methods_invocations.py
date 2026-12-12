@@ -23252,10 +23252,6 @@ DecorateInfo(unittest.skip("Skipped!"), 'TestDecomp', 'test_quick'),
                 "test_variant_consistency_jit",
                 device_type="cuda",
             ),
-            # Error: The operator 'aten::_segment_reduce_backward' is not currently implemented for the MPS device
-            DecorateInfo(unittest.expectedFailure, "TestCommon", "test_variant_consistency_eager", device_type="mps"),
-            DecorateInfo(unittest.expectedFailure, "TestCommon", "test_noncontiguous_samples", device_type="mps"),
-            DecorateInfo(unittest.expectedFailure, "TestCommon", "test_dtypes", device_type="mps"),
             # MPS sums the long float32 segments in a different order than CPU
             DecorateInfo(toleranceOverride({torch.float32: tol(atol=5e-3, rtol=1.3e-6)}),
                          "TestConsistency", "test_output_match", device_type="mps"),
@@ -23279,10 +23275,6 @@ DecorateInfo(unittest.skip("Skipped!"), 'TestDecomp', 'test_quick'),
                 "test_variant_consistency_jit",
                 device_type="cuda",
             ),
-            # Error: The operator 'aten::_segment_reduce_backward' is not currently implemented for the MPS device
-            DecorateInfo(unittest.expectedFailure, "TestCommon", "test_variant_consistency_eager", device_type="mps"),
-            DecorateInfo(unittest.expectedFailure, "TestCommon", "test_noncontiguous_samples", device_type="mps"),
-            DecorateInfo(unittest.expectedFailure, "TestCommon", "test_dtypes", device_type="mps"),
             # MPS sums the long float32 segments in a different order than CPU
             DecorateInfo(toleranceOverride({torch.float32: tol(atol=5e-3, rtol=1.3e-6)}),
                          "TestConsistency", "test_output_match", device_type="mps"),
