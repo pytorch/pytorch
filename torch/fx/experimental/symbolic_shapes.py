@@ -5473,10 +5473,11 @@ class ShapeEnv:
                 i != len(ex_stride) - 1
                 and ex_stride[i] == ex_size[i + 1] * ex_stride[i + 1]
             )
-            if val in (0, 1) and not contiguous_stride:
+            dynamic_stride = dynamic_strides[i]
+            wobbled = dynamic_stride == DimDynamic.DYNAMIC
+            if val in (0, 1) and not contiguous_stride and not wobbled:
                 out_stride = sympy.Integer(val)
             else:
-                dynamic_stride = dynamic_strides[i]
                 if dynamic_stride == DimDynamic.INFER_STRIDE and val in candidates:
                     # Set stride to a candidate only for DimDynamic.INFER_STRIDE
                     out_stride = candidates[val]
@@ -5492,6 +5493,7 @@ class ShapeEnv:
                         TensorPropertySource(source, TensorProperty.STRIDE, i),
                         dynamic_dim=dyn_stride,
                         constraint_dim=constraint_strides[i],
+                        do_not_specialize_zero_one=wobbled,
                         symbolic_context=symbolic_context,
                     )
             stride[i] = out_stride

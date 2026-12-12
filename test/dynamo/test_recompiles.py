@@ -767,6 +767,24 @@ class RecompileTests(torch._dynamo.test_case.TestCase):
             h(torch.randn(5), f(i))
         self.assertEqual(counter.frame_count, 2)
 
+    def test_dynamic_stride_not_respecialized_to_one(self):
+        counter = torch._dynamo.testing.CompileCounter()
+
+        @torch.compile(backend=counter)
+        def f(x, y):
+            return x * 2, y + 1
+
+        def a():
+            return torch.zeros(1, 1)
+
+        def b():
+            return torch.arange(48.0).view(1, 48)[:, -1:]
+
+        for x, y in [(a, a), (b, a), (a, b), (b, b), (a, a), (b, a), (a, b)]:
+            xs, ys = x(), y()
+            self.assertEqual(f(xs, ys), (xs * 2, ys + 1))
+        self.assertEqual(counter.frame_count, 3)
+
     @patch.object(torch._dynamo.config, "recompile_limit", 2)
     def test_run_mode_after_cache_limit_hit(self):
         def f(x, n):
