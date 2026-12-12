@@ -3,6 +3,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -238,10 +239,15 @@ class TORCH_API CompletionQueue {
   void removeChild();
 
  private:
+  friend class QueuePair;
+
   const std::shared_ptr<Context> context_;
   std::mutex mutex_;
   abi::ibv_cq* cq_;
   std::atomic<int> children_{0};
+  // See QueuePair::takeDataPath.
+  bool external_{false};
+  std::atomic<bool> hostUsed_{false};
 };
 
 class TORCH_API QueuePair {
@@ -306,11 +312,26 @@ class TORCH_API QueuePair {
       bool signaled);
   void postRecv(uint64_t wrId, uint64_t addr, uint32_t length, uint32_t lkey);
 
+  // The data path of a queue pair is its send and receive queues and its
+  // completion queues. takeDataPath gives it to code outside this library
+  // that writes work requests and polls completions itself (for example a
+  // provider module such as mlx5 for a GPU kernel). It calls init with the
+  // queue pair and its completion queues locked. After init returns, host
+  // post and poll calls on them fail, no other queue pair can use the
+  // completion queues, and close() fails until releaseDataPath(). The data
+  // path can be taken once. It cannot be taken if the host posted work
+  // requests that complete on the completion queues, or if another queue
+  // pair uses them.
+  using DataPathInit = std::function<
+      void(abi::ibv_qp* qp, abi::ibv_cq* sendCq, abi::ibv_cq* recvCq)>;
+  void takeDataPath(const DataPathInit& init);
+  void releaseDataPath();
+  const std::string& deviceName() const;
+
  private:
   abi::ibv_qp* checked();
   void modify(abi::ibv_qp_attr& attr, int mask, const char* step);
   void postSend(abi::ibv_send_wr& wr);
-  const std::string& deviceName() const;
 
   const std::shared_ptr<ProtectionDomain> pd_;
   const std::shared_ptr<CompletionQueue> sendCq_;
@@ -318,6 +339,8 @@ class TORCH_API QueuePair {
   std::mutex mutex_;
   abi::ibv_qp* qp_;
   uint8_t port_{1};
+  bool external_{false};
+  bool held_{false};
 };
 
 } // namespace torch::distributed::rdma

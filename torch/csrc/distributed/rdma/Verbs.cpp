@@ -719,6 +719,11 @@ void CompletionQueue::addChild() {
   std::lock_guard<std::mutex> lock(mutex_);
   TORCH_CHECK(
       cq_ != nullptr, context_->name(), ": the completion queue is closed");
+  TORCH_CHECK(
+      !external_,
+      context_->name(),
+      ": no other queue pair can use the completion queue because its data"
+      " path is owned externally");
   children_++;
 }
 
@@ -739,6 +744,11 @@ std::vector<WorkCompletion> CompletionQueue::poll(int maxEntries) {
   std::lock_guard<std::mutex> lock(mutex_);
   TORCH_CHECK(
       cq_ != nullptr, context_->name(), ": the completion queue is closed");
+  TORCH_CHECK(
+      !external_,
+      context_->name(),
+      ": cannot poll the completion queue on the host because its data path"
+      " is owned externally");
   std::vector<abi::ibv_wc> wcs(maxEntries);
   int n = cq_->context->ops.poll_cq(cq_, maxEntries, wcs.data());
   if (n < 0) {
@@ -796,6 +806,11 @@ void QueuePair::close() {
   if (qp_ == nullptr) {
     return;
   }
+  TORCH_CHECK(
+      !held_,
+      deviceName(),
+      ": cannot close the queue pair because code outside this library holds"
+      " its data path. Release it first.");
   int rc = verbs().destroy_qp(qp_);
   if (rc != 0) {
     fail(deviceName(), "ibv_destroy_qp", errnoOf(rc));
@@ -930,6 +945,12 @@ void QueuePair::toRts(
 void QueuePair::postSend(abi::ibv_send_wr& wr) {
   std::lock_guard<std::mutex> lock(mutex_);
   abi::ibv_qp* qp = checked();
+  TORCH_CHECK(
+      !external_,
+      deviceName(),
+      ": cannot post on the host because the data path of the queue pair is"
+      " owned externally");
+  sendCq_->hostUsed_ = true;
   abi::ibv_send_wr* bad = nullptr;
   int rc = qp->context->ops.post_send(qp, &wr, &bad);
   if (rc != 0) {
@@ -1011,6 +1032,12 @@ void QueuePair::postRecv(
     uint32_t lkey) {
   std::lock_guard<std::mutex> lock(mutex_);
   abi::ibv_qp* qp = checked();
+  TORCH_CHECK(
+      !external_,
+      deviceName(),
+      ": cannot post on the host because the data path of the queue pair is"
+      " owned externally");
+  recvCq_->hostUsed_ = true;
   abi::ibv_sge sge{addr, length, lkey};
   abi::ibv_recv_wr wr{};
   wr.wr_id = wrId;
@@ -1021,6 +1048,48 @@ void QueuePair::postRecv(
   if (rc != 0) {
     fail(deviceName(), "ibv_post_recv", errnoOf(rc));
   }
+}
+
+void QueuePair::takeDataPath(const DataPathInit& init) {
+  std::unique_lock<std::mutex> lock(mutex_, std::defer_lock);
+  std::unique_lock<std::mutex> sendLock(sendCq_->mutex_, std::defer_lock);
+  std::unique_lock<std::mutex> recvLock(recvCq_->mutex_, std::defer_lock);
+  if (sendCq_ == recvCq_) {
+    std::lock(lock, sendLock);
+  } else {
+    std::lock(lock, sendLock, recvLock);
+  }
+  abi::ibv_qp* qp = checked();
+  TORCH_CHECK(
+      !external_,
+      deviceName(),
+      ": the data path of the queue pair was taken before. It can be taken"
+      " only once.");
+  // The queue pair is a child of each of its completion queues, two times
+  // when they are the same.
+  bool exclusive = sendCq_ == recvCq_
+      ? sendCq_->children_ == 2
+      : sendCq_->children_ == 1 && recvCq_->children_ == 1;
+  TORCH_CHECK(
+      exclusive,
+      deviceName(),
+      ": cannot take the data path of the queue pair because another queue"
+      " pair uses one of its completion queues");
+  TORCH_CHECK(
+      !sendCq_->hostUsed_ && !recvCq_->hostUsed_,
+      deviceName(),
+      ": cannot take the data path of the queue pair because the host posted"
+      " work requests that complete on its completion queues");
+  init(qp, sendCq_->cq_, recvCq_->cq_);
+  external_ = true;
+  held_ = true;
+  sendCq_->external_ = true;
+  recvCq_->external_ = true;
+}
+
+void QueuePair::releaseDataPath() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  held_ = false;
 }
 
 } // namespace torch::distributed::rdma
