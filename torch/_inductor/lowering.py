@@ -8403,7 +8403,7 @@ def mul(a, b):
         return logical_and(a, b)
     else:
         fn = ops_wrapper(aten.mul.__name__)
-        return make_pointwise(fn)(a, b)
+        return make_pointwise(fn, preserve_scalar_precision=True)(a, b)
 
 
 register_pointwise_op("mul")
