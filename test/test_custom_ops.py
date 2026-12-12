@@ -835,6 +835,106 @@ class TestCustomOp(CustomOpTestCaseBase):
             self.assertFalse(f(torch.randn(3)).requires_grad)
 
     @skipIfTorchDynamo("PyObject dispatch test is eager-only")
+    def test_pyobject_dispatch_normalizes_results(self):
+        # What a caller gets back, and any error, must not depend on whether
+        # the op was dispatched through the PyObject fast path.
+        lib = self.lib()
+        x, y = torch.randn(2), torch.randn(2)
+        cases = {
+            "t": ("(Tensor x) -> Tensor", [x, None, 3]),
+            "tt": (
+                "(Tensor x) -> (Tensor, Tensor)",
+                [(x, y), [x, y], (x,), (x, None), None, 3],
+            ),
+            "n": ("(Tensor x) -> ()", [None, 3, x]),
+        }
+        returned = {}
+
+        def describe(value):
+            if isinstance(value, torch.Tensor):
+                return ("Tensor", id(value))
+            if isinstance(value, (list, tuple)):
+                return (type(value).__name__, [describe(v) for v in value])
+            return (type(value).__name__, value)
+
+        for name, (schema, values) in cases.items():
+            opname = f"normalize_result_{name}"
+            lib.define(opname + schema)
+            lib.impl(opname, lambda x, name=name: returned[name], "CPU")
+            lib.impl(opname, torch.library.fallthrough_kernel, "Autograd")
+            op = getattr(self.ns(), opname).default
+            for value in values:
+                returned[name] = value
+                results = []
+                for pyobj_dispatch in (False, True):
+                    op._enable_pyobj_dispatch(pyobj_dispatch)
+                    self.assertEqual(op._is_pyobj_dispatcher_enabled(), pyobj_dispatch)
+                    try:
+                        results.append(describe(op(x)))
+                    except Exception as e:
+                        results.append((type(e), str(e).splitlines()[0]))
+                self.assertEqual(
+                    results[0], results[1], msg=f"{schema} returning {value!r}"
+                )
+
+        # Pin some results with the fast path on.
+        t = self.ns().normalize_result_t.default
+        tt = self.ns().normalize_result_tt.default
+        n = self.ns().normalize_result_n.default
+        for op in (t, tt, n):
+            op._enable_pyobj_dispatch(True)
+            self.assertTrue(op._is_pyobj_dispatcher_enabled())
+        returned["tt"] = (x, y)
+        # Only the fast path hands back the kernel's own tuple.
+        self.assertIs(tt(x), returned["tt"])
+        returned["tt"] = [x, y]
+        self.assertIsInstance(tt(x), tuple)
+        returned["tt"] = (x, None)
+        self.assertEqual(tt(x), (x, None))
+        returned["tt"] = None
+        with self.assertRaisesRegex(TypeError, "NoneType"):
+            tt(x)
+        returned["t"] = None
+        self.assertIsNone(t(x))
+        returned["t"] = 3
+        with self.assertRaisesRegex(RuntimeError, "Unable to cast 3 to Tensor"):
+            t(x)
+        returned["n"] = None
+        self.assertIsNone(n(x))
+        returned["n"] = 3
+        with self.assertRaisesRegex(RuntimeError, "to return None"):
+            n(x)
+
+    @skipIfTorchDynamo("PyObject dispatch test is eager-only")
+    @parametrize("autograd_fallthrough", [False, True])
+    def test_pyobject_dispatch_allows_numbers_as_tensors_like_cpp(
+        self, autograd_fallthrough
+    ):
+        # The Python entry point lets a prims kernel return a number for a
+        # Tensor; so must the fast path.
+        with torch.library._scoped_library("prims", "FRAGMENT") as lib:
+            lib.define("_test_numbers_as_tensors(Tensor x) -> Tensor")
+            lib.impl("_test_numbers_as_tensors", lambda x: 3, "CPU")
+            # With a fallthrough, the fast path calls the kernel itself and
+            # converts its result; without one, the C++ Autograd fallback
+            # redispatches to the kernel, under the setting the call made.
+            if autograd_fallthrough:
+                lib.impl(
+                    "_test_numbers_as_tensors",
+                    torch.library.fallthrough_kernel,
+                    "Autograd",
+                )
+            op = torch.ops.prims._test_numbers_as_tensors.default
+            results = []
+            for pyobj_dispatch in (False, True):
+                op._enable_pyobj_dispatch(pyobj_dispatch)
+                self.assertEqual(op._is_pyobj_dispatcher_enabled(), pyobj_dispatch)
+                results.append(op(torch.randn(2)))
+            op._enable_pyobj_dispatch(False)
+            self.assertEqual([type(r) for r in results], [int, int])
+            self.assertEqual(results, [3, 3])
+
+    @skipIfTorchDynamo("PyObject dispatch test is eager-only")
     def test_pyobject_dispatch_custom_op_autograd(self):
         @torch.library.custom_op(
             f"{self.test_ns}::pyobject_dispatch_custom_op_autograd",
