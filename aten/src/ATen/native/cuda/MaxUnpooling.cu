@@ -40,13 +40,13 @@ __global__ void max_unpooling2d_forward_kernel(
     const int64_t outputWidth,
     T* output) {
   int64_t outputImageSize = outputHeight * outputWidth;
-  CUDA_KERNEL_LOOP(linearIndex, numInputElements) {
-    int c = (linearIndex / inputWidth / inputHeight) % numChannels;
-    int n = linearIndex / inputWidth / inputHeight / numChannels;
-    output += (n * numChannels + c) * outputHeight * outputWidth;
+  CUDA_KERNEL_LOOP_TYPE(linearIndex, numInputElements, int64_t) {
+    int64_t c = (linearIndex / inputWidth / inputHeight) % numChannels;
+    int64_t n = linearIndex / inputWidth / inputHeight / numChannels;
+    T* output_slice = output + (n * numChannels + c) * outputImageSize;
     int64_t maxind = indices[linearIndex];
     CUDA_KERNEL_ASSERT(maxind >= 0 && maxind < outputImageSize);
-    output[maxind] = input[linearIndex];
+    output_slice[maxind] = input[linearIndex];
   }
 }
 
@@ -84,13 +84,13 @@ __global__ void max_unpooling2d_backward_kernel(
     const int64_t outputWidth,
     T* output) {
   int64_t outputImageSize = outputHeight * outputWidth;
-  CUDA_KERNEL_LOOP(linearIndex, numInputElements) {
-    int c = (linearIndex / inputWidth / inputHeight) % numChannels;
-    int n = linearIndex / inputWidth / inputHeight / numChannels;
-    input += (n * numChannels + c) * outputHeight * outputWidth;
+  CUDA_KERNEL_LOOP_TYPE(linearIndex, numInputElements, int64_t) {
+    int64_t c = (linearIndex / inputWidth / inputHeight) % numChannels;
+    int64_t n = linearIndex / inputWidth / inputHeight / numChannels;
+    const T* input_slice = input + (n * numChannels + c) * outputImageSize;
     int64_t maxind = indices[linearIndex];
     CUDA_KERNEL_ASSERT(maxind >= 0 && maxind < outputImageSize);
-    output[linearIndex] = input[maxind];
+    output[linearIndex] = input_slice[maxind];
   }
 }
 
@@ -103,15 +103,17 @@ __global__ void max_unpooling3d_backward_kernel(
     PackedTensorAccessor64<int64_t, 4> indices,
     PackedTensorAccessor64<T, 4> gradInput,
     int offsetZ) {
-  int iColumn = blockIdx.x * blockDim.x + threadIdx.x;
-  int iRow = blockIdx.y * blockDim.y + threadIdx.y;
-  int iFrame = (blockIdx.z + offsetZ) % gradInput.size(1); // output frame/time
-  int slice =
+  int64_t iColumn = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  int64_t iRow = static_cast<int64_t>(blockIdx.y) * blockDim.y + threadIdx.y;
+  int64_t iFrame = (blockIdx.z + offsetZ) % gradInput.size(1); // output frame/time
+  int64_t slice =
       (blockIdx.z + offsetZ) / gradInput.size(1); // output slice/feature
+  int64_t outputImageSize = oT * oH * oW;
 
   if (iRow < gradInput.size(2) && iColumn < gradInput.size(3)) {
     int64_t index = indices[slice][iFrame][iRow][iColumn];
-    T grad_val = gradOutputData[slice * oT * oH * oW + index];
+    CUDA_KERNEL_ASSERT(index >= 0 && index < outputImageSize);
+    T grad_val = gradOutputData[slice * outputImageSize + index];
     gradInput[slice][iFrame][iRow][iColumn] = grad_val;
   }
 }
