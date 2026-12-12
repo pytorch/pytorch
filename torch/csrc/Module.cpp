@@ -3606,6 +3606,9 @@ Call this whenever a new thread is created in order to propagate values from
   py_module.def("_get_blas_default_backend", []() {
     return at::globalContext().blasDefaultBackend();
   });
+  py_module.def("_is_blas_preferred_backend_default", []() {
+    return at::globalContext().isBlasPreferredBackendDefault();
+  });
 
   py::enum_<at::blas::ScalingType>(
       py_module, "_ScalingType", "Supported Tensor scaling types")
