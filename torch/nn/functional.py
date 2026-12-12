@@ -2929,7 +2929,8 @@ def _check_batch_norm_unbacked_1d_params(
     weight: Tensor | None,
     bias: Tensor | None,
 ) -> None:
-    if input.ndim < 2:
+    # Unbacked sizes only exist while compiling; keep eager calls cheap.
+    if not torch.compiler.is_compiling() or input.ndim < 2:
         return
     num_features = input.size(1)
     for param in (running_mean, running_var, weight, bias):
@@ -2954,8 +2955,10 @@ def _check_batch_norm_unbacked_1d_params(
 def _sizes_differ_for_warning(
     target_size: _Sequence[int], input_size: _Sequence[int]
 ) -> bool:
-    if not any(isinstance(s, torch.SymInt) for s in target_size) and not any(
-        isinstance(s, torch.SymInt) for s in input_size
+    # Eager calls and FX tracing compare as on main; only compiling can see
+    # unbacked sizes.
+    if not torch.compiler.is_compiling() or not any(
+        isinstance(s, torch.SymInt) for s in (*target_size, *input_size)
     ):
         return target_size != input_size
     if len(target_size) != len(input_size):
