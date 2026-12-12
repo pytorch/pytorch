@@ -186,6 +186,187 @@ class End2EndTests(torch._dynamo.test_case.TestCase):
                     f"{device_type} should NOT be capturable",
                 )
 
+    def test_compiled_optimizer_float64_step_precision(self):
+        # Regression test for https://github.com/pytorch/pytorch/issues/204992
+        # Step-derived constants must retain float64 precision when compiling
+        # optimizers over float64/complex128 params under float32 default dtype.
+        self.assertEqual(torch.get_default_dtype(), torch.float32)
+
+        opt_configs = [
+            (torch.optim.Adam, {"lr": 1e-3}),
+            (torch.optim.AdamW, {"lr": 1e-3}),
+            (torch.optim.NAdam, {"lr": 2e-3}),
+            (torch.optim.RAdam, {"lr": 1e-3}),
+            (torch.optim.Adamax, {"lr": 2e-3}),
+            (torch.optim.Adagrad, {"lr": 1e-2, "lr_decay": 1e-2}),
+            (torch.optim.ASGD, {"lr": 1e-2, "t0": 3.0}),
+        ]
+
+        # Run 6 steps so RAdam exercises both unrectified (rho_t <= 5) and
+        # rectified (rho_t > 5) branches.
+        num_steps = 6
+        for dtype in (torch.float64, torch.complex128):
+            for foreach in (False, True):
+                for opt_cls, kwargs in opt_configs:
+                    with self.subTest(
+                        opt=opt_cls.__name__, dtype=dtype, foreach=foreach
+                    ):
+                        torch.manual_seed(0)
+                        if dtype.is_complex:
+                            init_p = torch.randn(
+                                8, dtype=torch.float64
+                            ) + 1j * torch.randn(8, dtype=torch.float64)
+                            grads = [
+                                torch.randn(8, dtype=torch.float64)
+                                + 1j * torch.randn(8, dtype=torch.float64)
+                                for _ in range(num_steps)
+                            ]
+                        else:
+                            init_p = torch.randn(8, dtype=dtype)
+                            grads = [
+                                torch.randn(8, dtype=dtype) for _ in range(num_steps)
+                            ]
+
+                        p_eager = Parameter(init_p.clone())
+                        p_comp = Parameter(init_p.clone())
+                        opt_eager = opt_cls([p_eager], foreach=foreach, **kwargs)
+                        opt_comp = opt_cls([p_comp], foreach=foreach, **kwargs)
+
+                        torch._dynamo.reset()
+                        compiled_step = torch.compile(
+                            opt_comp.step, backend="aot_eager"
+                        )
+                        for g in grads:
+                            p_eager.grad = g.clone()
+                            opt_eager.step()
+                            p_comp.grad = g.clone()
+                            compiled_step()
+
+                        torch.testing.assert_close(p_comp, p_eager, atol=0, rtol=1e-12)
+                        self.assertEqual(
+                            opt_comp.state[p_comp]["step"].dtype, torch.float32
+                        )
+
+    def test_compiled_optimizer_float64_mixed_dtype_and_checkpoint(self):
+        self.assertEqual(torch.get_default_dtype(), torch.float32)
+
+        opt_configs = [
+            (torch.optim.Adam, {"lr": 1e-3}),
+            (torch.optim.AdamW, {"lr": 1e-3}),
+            (torch.optim.NAdam, {"lr": 2e-3}),
+            (torch.optim.RAdam, {"lr": 1e-3}),
+            (torch.optim.Adamax, {"lr": 2e-3}),
+            (torch.optim.Adagrad, {"lr": 1e-2, "lr_decay": 1e-2}),
+        ]
+
+        # 1. Mixed float32 + float64 params in the same param group
+        for foreach in (False, True):
+            for opt_cls, kwargs in opt_configs:
+                with self.subTest(
+                    case="mixed_dtype", opt=opt_cls.__name__, foreach=foreach
+                ):
+                    torch.manual_seed(1)
+                    p32_init = torch.randn(8, dtype=torch.float32)
+                    p64_init = torch.randn(8, dtype=torch.float64)
+                    g32s = [torch.randn(8, dtype=torch.float32) for _ in range(6)]
+                    g64s = [torch.randn(8, dtype=torch.float64) for _ in range(6)]
+
+                    p32_e, p64_e = (
+                        Parameter(p32_init.clone()),
+                        Parameter(p64_init.clone()),
+                    )
+                    p32_c, p64_c = (
+                        Parameter(p32_init.clone()),
+                        Parameter(p64_init.clone()),
+                    )
+                    opt_e = opt_cls([p32_e, p64_e], foreach=foreach, **kwargs)
+                    opt_c = opt_cls([p32_c, p64_c], foreach=foreach, **kwargs)
+
+                    torch._dynamo.reset()
+                    compiled_step = torch.compile(opt_c.step, backend="aot_eager")
+                    for g32, g64 in zip(g32s, g64s):
+                        p32_e.grad, p64_e.grad = g32.clone(), g64.clone()
+                        opt_e.step()
+                        p32_c.grad, p64_c.grad = g32.clone(), g64.clone()
+                        compiled_step()
+
+                    torch.testing.assert_close(p64_c, p64_e, atol=0, rtol=1e-12)
+                    torch.testing.assert_close(p32_c, p32_e, atol=1e-6, rtol=1e-6)
+
+        # 2. Loading a checkpoint with float32 step state before compiling
+        for opt_cls, kwargs in opt_configs:
+            with self.subTest(case="checkpoint", opt=opt_cls.__name__):
+                torch.manual_seed(2)
+                init_p = torch.randn(8, dtype=torch.float64)
+                grads = [torch.randn(8, dtype=torch.float64) for _ in range(6)]
+
+                p_init = Parameter(init_p.clone())
+                opt_init = opt_cls([p_init], **kwargs)
+                for g in grads[:2]:
+                    p_init.grad = g.clone()
+                    opt_init.step()
+                sd = deepcopy(opt_init.state_dict())
+                self.assertEqual(sd["state"][0]["step"].dtype, torch.float32)
+
+                p_e = Parameter(p_init.detach().clone())
+                p_c = Parameter(p_init.detach().clone())
+                opt_e = opt_cls([p_e], **kwargs)
+                opt_c = opt_cls([p_c], **kwargs)
+                opt_e.load_state_dict(deepcopy(sd))
+                opt_c.load_state_dict(deepcopy(sd))
+
+                torch._dynamo.reset()
+                compiled_step = torch.compile(opt_c.step, backend="aot_eager")
+                for g in grads[2:]:
+                    p_e.grad = g.clone()
+                    opt_e.step()
+                    p_c.grad = g.clone()
+                    compiled_step()
+
+                torch.testing.assert_close(p_c, p_e, atol=0, rtol=1e-12)
+
+    def test_compiled_optimizer_float32_no_float64_upcast(self):
+        self.assertEqual(torch.get_default_dtype(), torch.float32)
+
+        for opt_cls in (
+            torch.optim.Adam,
+            torch.optim.AdamW,
+            torch.optim.NAdam,
+            torch.optim.RAdam,
+            torch.optim.Adamax,
+            torch.optim.Adagrad,
+            torch.optim.ASGD,
+        ):
+            for foreach in (False, True):
+                with self.subTest(opt=opt_cls.__name__, foreach=foreach):
+                    p = Parameter(torch.randn(8, dtype=torch.float32))
+                    opt = opt_cls([p], foreach=foreach)
+                    p.grad = torch.randn(8, dtype=torch.float32)
+                    opt.step()
+
+                    found_f64 = []
+
+                    def check_backend(gm, example_inputs):
+                        for node in gm.graph.nodes:
+                            if (
+                                torch.float64 in node.args
+                                or torch.float64 in node.kwargs.values()
+                            ):
+                                found_f64.append(str(node))
+                            val = node.meta.get("example_value")
+                            if (
+                                isinstance(val, torch.Tensor)
+                                and val.dtype == torch.float64
+                            ):
+                                found_f64.append(str(node))
+                        return gm.forward
+
+                    torch._dynamo.reset()
+                    compiled_step = torch.compile(opt.step, backend=check_backend)
+                    p.grad = torch.randn(8, dtype=torch.float32)
+                    compiled_step()
+                    self.assertEqual(found_f64, [])
+
 
 if __name__ == "__main__":
     from torch._dynamo.test_case import run_tests

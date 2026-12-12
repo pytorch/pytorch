@@ -17,6 +17,8 @@ from .optimizer import (
     _get_scalar_dtype,
     _get_value,
     _maximize_doc,
+    _maybe_upcast_scalar,
+    _maybe_upcast_scalars,
     _params_doc,
     _to_scalar,
     _use_grad_for_differentiable,
@@ -300,7 +302,9 @@ def _single_tensor_radam(
 
         # update step
         step_t += 1
-        step = step_t if capturable else _get_value(step_t)
+        step = _maybe_upcast_scalar(
+            step_t if capturable else _get_value(step_t), param.dtype
+        )
 
         if weight_decay != 0:
             if decoupled_weight_decay:
@@ -441,24 +445,24 @@ def _multi_tensor_radam(
         bias_correction2: tuple[Tensor, ...] | list[Tensor]
         rho_t_list: tuple[Tensor, ...] | list[Tensor]
         if capturable:
-            bias_correction1 = torch._foreach_pow(beta2, grouped_state_steps)
+            steps = _maybe_upcast_scalars(grouped_state_steps, grouped_params)
+            bias_correction1 = torch._foreach_pow(beta2, steps)
             torch._foreach_neg_(bias_correction1)
             torch._foreach_add_(bias_correction1, 1)
-            bias_correction2 = torch._foreach_pow(beta2, grouped_state_steps)
-            torch._foreach_mul_(bias_correction2, grouped_state_steps)
+            bias_correction2 = torch._foreach_pow(beta2, steps)
+            torch._foreach_mul_(bias_correction2, steps)
             torch._foreach_mul_(bias_correction2, 2)
             torch._foreach_div_(bias_correction2, bias_correction1)
             torch._foreach_neg_(bias_correction2)
             torch._foreach_add_(bias_correction2, rho_inf)
             rho_t_list = bias_correction2
         else:
+            steps = [
+                _maybe_upcast_scalar(_get_value(step), p.dtype)
+                for step, p in zip(grouped_state_steps, grouped_params, strict=True)
+            ]
             rho_t_list = [
-                rho_inf
-                - 2
-                * _get_value(step)
-                * (beta2 ** _get_value(step))
-                / (1 - beta2 ** _get_value(step))
-                for step in grouped_state_steps
+                rho_inf - 2 * step * (beta2**step) / (1 - beta2**step) for step in steps
             ]
 
         if weight_decay != 0:
@@ -505,17 +509,17 @@ def _multi_tensor_radam(
             ]
             del num
             del rho_t_list
-            unrect_step_size = [torch.where(rect > 0, 0.0, 1.0) for rect in rect]
+            unrect_step_size = [torch.where(r > 0, 0.0, 1.0).to(r.dtype) for r in rect]
             torch._foreach_mul_(unrect_step_size, lr)
 
-            bias_correction1 = torch._foreach_pow(beta1, grouped_state_steps)
+            bias_correction1 = torch._foreach_pow(beta1, steps)
             torch._foreach_neg_(bias_correction1)
             torch._foreach_add_(bias_correction1, 1)
 
             torch._foreach_div_(unrect_step_size, bias_correction1)
             torch._foreach_neg_(unrect_step_size)
 
-            bias_correction2 = torch._foreach_pow(beta2, grouped_state_steps)
+            bias_correction2 = torch._foreach_pow(beta2, steps)
             torch._foreach_neg_(bias_correction2)
             torch._foreach_add_(bias_correction2, 1)
             torch._foreach_sqrt_(bias_correction2)
@@ -540,18 +544,14 @@ def _multi_tensor_radam(
             ]
             unrectified = [0 if rect > 0 else 1.0 for rect in rect]
 
-            bias_correction1 = [
-                1 - beta1 ** _get_value(step) for step in grouped_state_steps
-            ]
+            bias_correction1 = [1 - beta1**step for step in steps]
             unrect_step_size = [
                 (lr * rect / bc) * -1
                 for rect, bc in zip(unrectified, bias_correction1, strict=True)
             ]
             bias_correction2 = [
-                ((1 - beta2 ** _get_value(step)) ** 0.5) * (lr * rect / bc) * -1
-                for step, rect, bc in zip(
-                    grouped_state_steps, rect, bias_correction1, strict=True
-                )
+                ((1 - beta2**step) ** 0.5) * (lr * rect / bc) * -1
+                for step, rect, bc in zip(steps, rect, bias_correction1, strict=True)
             ]
 
         buffer = torch._foreach_sqrt(grouped_exp_avg_sqs)

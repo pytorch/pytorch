@@ -15,6 +15,8 @@ from .optimizer import (
     _get_scalar_dtype,
     _get_value,
     _maximize_doc,
+    _maybe_upcast_scalar,
+    _maybe_upcast_scalars,
     _params_doc,
     _to_scalar,
     _use_grad_for_differentiable,
@@ -293,12 +295,14 @@ def _single_tensor_adamax(
         if capturable:
             # why jump through extra hoops and negate bias_correction? check out #121238
             # once fixed, we should use bias_correction with addcdiv value=-1 for readability
-            neg_bias_correction = beta1**step_t - 1
+            step = _maybe_upcast_scalar(step_t, param.dtype)
+            neg_bias_correction = beta1**step - 1
             neg_bias_correction.div_(lr)
             denom = exp_inf * neg_bias_correction
             param.addcdiv_(exp_avg, denom)
         else:
-            bias_correction = 1 - beta1 ** _get_value(step_t)
+            step = _maybe_upcast_scalar(_get_value(step_t), param.dtype)
+            bias_correction = 1 - beta1**step
             clr = lr / bias_correction
 
             param.addcdiv_(exp_avg, exp_inf, value=-clr)  # type: ignore[arg-type]
@@ -405,7 +409,8 @@ def _multi_tensor_adamax(
 
         bias_corrections: tuple[Tensor, ...] | list[Tensor]
         if capturable:
-            bias_corrections = torch._foreach_pow(beta1, grouped_state_steps)
+            steps = _maybe_upcast_scalars(grouped_state_steps, grouped_params)
+            bias_corrections = torch._foreach_pow(beta1, steps)
             # foreach_sub doesn't allow a scalar as the first arg
             torch._foreach_sub_(bias_corrections, 1)
             torch._foreach_div_(bias_corrections, lr)
@@ -414,9 +419,14 @@ def _multi_tensor_adamax(
             torch._foreach_addcdiv_(grouped_params, grouped_exp_avgs, denom)
         else:
             bias_corrections = [
-                1 - beta1 ** _get_value(step) for step in grouped_state_steps
+                1 - beta1 ** _maybe_upcast_scalar(_get_value(step), p.dtype)
+                for step, p in zip(grouped_state_steps, grouped_params, strict=True)
             ]
-            step_size = [(_get_value(lr) / bc) * -1 for bc in bias_corrections]
+            lr_val = _get_value(lr)
+            step_size = [
+                (_maybe_upcast_scalar(lr_val, p.dtype) / bc) * -1
+                for bc, p in zip(bias_corrections, grouped_params, strict=True)
+            ]
             torch._foreach_addcdiv_(  # type: ignore[arg-type]
                 grouped_params, grouped_exp_avgs, grouped_exp_infs, step_size
             )

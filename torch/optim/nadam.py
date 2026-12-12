@@ -17,6 +17,8 @@ from .optimizer import (
     _get_scalar_dtype,
     _get_value,
     _maximize_doc,
+    _maybe_upcast_scalar,
+    _maybe_upcast_scalars,
     _params_doc,
     _stack_if_compiling,
     _to_scalar,
@@ -331,9 +333,9 @@ def _single_tensor_nadam(
         step_t += 1
 
         if capturable:
-            step = step_t
+            step = _maybe_upcast_scalar(step_t, param.dtype)
         else:
-            step = _get_value(step_t)
+            step = _maybe_upcast_scalar(_get_value(step_t), param.dtype)
 
         bias_correction2 = 1 - beta2**step
 
@@ -349,7 +351,10 @@ def _single_tensor_nadam(
         mu_next = beta1 * (1.0 - 0.5 * (0.96 ** ((step + 1) * momentum_decay)))
 
         # update mu_product
-        mu_product *= mu
+        if isinstance(mu, Tensor) and mu.dtype != mu_product.dtype:
+            mu_product *= mu.to(mu_product.dtype)
+        else:
+            mu_product *= mu
 
         # decay the first and second moment running average coefficient
         exp_avg.lerp_(grad, 1 - beta1)
@@ -361,18 +366,20 @@ def _single_tensor_nadam(
             # Make autograd track the operations
             # by updating the grad and exp_avg directly and not using the
             # scalar "value" argument of addcdiv.
-            mu_product_next = mu_product * mu_next
-            grad = grad * (-lr * (1.0 - mu) / (1.0 - mu_product))
+            mu_product_val = _maybe_upcast_scalar(mu_product, param.dtype)
+            mu_product_next = mu_product_val * mu_next
+            grad = grad * (-lr * (1.0 - mu) / (1.0 - mu_product_val))
             exp_avg = exp_avg * (-lr * mu_next / (1.0 - mu_product_next))
             param.addcdiv_(grad, denom)
             param.addcdiv_(exp_avg, denom)
         else:
-            mu_product_next = _get_value(mu_product) * mu_next
+            mu_product_val = _maybe_upcast_scalar(_get_value(mu_product), param.dtype)
+            mu_product_next = mu_product_val * mu_next
             denom.add_(eps)
             param.addcdiv_(
                 grad,
                 denom,
-                value=(-lr * (1.0 - mu) / (1.0 - _get_value(mu_product))),  # type: ignore[arg-type]
+                value=(-lr * (1.0 - mu) / (1.0 - mu_product_val)),  # type: ignore[arg-type]
             )
             param.addcdiv_(
                 exp_avg,
@@ -492,8 +499,9 @@ def _multi_tensor_nadam(
         mus: tuple[Tensor, ...] | list[Tensor]
         mu_nexts: tuple[Tensor, ...] | list[Tensor]
         if capturable:
+            steps = _maybe_upcast_scalars(grouped_state_steps, grouped_params)
             # mus will be beta1 * (1 - 0.5 * 0.96 ** (step * momentum_decay))
-            exponent = torch._foreach_mul(grouped_state_steps, momentum_decay)
+            exponent = torch._foreach_mul(steps, momentum_decay)
             mus = torch._foreach_pow(0.96, exponent)
             torch._foreach_mul_(mus, -0.5)
             torch._foreach_add_(mus, 1.0)
@@ -509,27 +517,42 @@ def _multi_tensor_nadam(
             # save peak memory as we don't need exponent anymore
             del exponent
 
-            bias_correction_sqrt = torch._foreach_pow(beta2, grouped_state_steps)
+            bias_correction_sqrt = torch._foreach_pow(beta2, steps)
             # foreach_sub doesn't allow a scalar as the first arg
             torch._foreach_sub_(bias_correction_sqrt, 1.0)
             torch._foreach_neg_(bias_correction_sqrt)
             torch._foreach_sqrt_(bias_correction_sqrt)
         else:
-            bias_correction_sqrt = [
-                (1 - beta2 ** _get_value(step)) ** 0.5 for step in grouped_state_steps
+            steps = [
+                _maybe_upcast_scalar(_get_value(step), p.dtype)
+                for step, p in zip(grouped_state_steps, grouped_params, strict=True)
             ]
+            bias_correction_sqrt = [(1 - beta2**step) ** 0.5 for step in steps]
             mus = [
-                beta1 * (1.0 - 0.5 * (0.96 ** (_get_value(step) * momentum_decay)))
-                for step in grouped_state_steps
+                beta1 * (1.0 - 0.5 * (0.96 ** (step * momentum_decay)))
+                for step in steps
             ]
             mu_nexts = [
-                beta1
-                * (1.0 - 0.5 * (0.96 ** ((_get_value(step) + 1) * momentum_decay)))
-                for step in grouped_state_steps
+                beta1 * (1.0 - 0.5 * (0.96 ** ((step + 1) * momentum_decay)))
+                for step in steps
             ]
 
         # update mu_products
-        torch._foreach_mul_(grouped_mu_products, mus)
+        if any(
+            isinstance(m, Tensor) and m.dtype != mp.dtype
+            for m, mp in zip(mus, grouped_mu_products, strict=True)
+        ):
+            torch._foreach_mul_(
+                grouped_mu_products,
+                [
+                    m.to(mp.dtype)
+                    if isinstance(m, Tensor) and m.dtype != mp.dtype
+                    else m
+                    for m, mp in zip(mus, grouped_mu_products, strict=True)
+                ],
+            )
+        else:
+            torch._foreach_mul_(grouped_mu_products, mus)
 
         torch._foreach_div_(exp_avg_sq_sqrt, bias_correction_sqrt)
         torch._foreach_add_(exp_avg_sq_sqrt, eps)
@@ -538,11 +561,12 @@ def _multi_tensor_nadam(
         del bias_correction_sqrt
 
         if capturable:
+            mu_products_val = _maybe_upcast_scalars(grouped_mu_products, grouped_params)
             # Build up the step_size multiplier for grad, reusing mus' memory
             torch._foreach_sub_(mus, 1.0)
             torch._foreach_mul_(mus, lr)
             # foreach_sub doesn't allow a scalar as the first arg
-            denom = torch._foreach_sub(grouped_mu_products, 1.0)
+            denom = torch._foreach_sub(mu_products_val, 1.0)
             torch._foreach_neg_(denom)
             torch._foreach_div_(mus, denom)
             # - lr * (1 - mu) / (1 - mu_product)
@@ -551,7 +575,7 @@ def _multi_tensor_nadam(
             del denom
 
             # Build up the step_size multiplier for exp_avg, reusing mu_nexts' memory
-            denom = torch._foreach_mul(grouped_mu_products, mu_nexts)
+            denom = torch._foreach_mul(mu_products_val, mu_nexts)
             torch._foreach_mul_(mu_nexts, lr)
             # foreach_sub doesn't allow a scalar as the first arg, but it's okay because
             # we need a negative here anyway
@@ -570,22 +594,36 @@ def _multi_tensor_nadam(
             # finally, update params
             torch._foreach_addcdiv_(grouped_params, numerator, exp_avg_sq_sqrt)
         else:
+            lr_val = _get_value(lr)
+            mu_products_val = [
+                _maybe_upcast_scalar(_get_value(mu_product), p.dtype)
+                for mu_product, p in zip(
+                    grouped_mu_products, grouped_params, strict=True
+                )
+            ]
             step_size_grads = _stack_if_compiling(
                 [
-                    (_get_value(lr) * (1.0 - mu) / (1.0 - _get_value(mu_product))) * -1
-                    for mu_product, mu in zip(grouped_mu_products, mus, strict=True)
+                    (
+                        _maybe_upcast_scalar(lr_val, p.dtype)
+                        * (1.0 - mu)
+                        / (1.0 - mu_product)
+                    )
+                    * -1
+                    for mu_product, mu, p in zip(
+                        mu_products_val, mus, grouped_params, strict=True
+                    )
                 ]
             )
             step_size_expavg = _stack_if_compiling(
                 [
                     (
-                        _get_value(lr)
+                        _maybe_upcast_scalar(lr_val, p.dtype)
                         * mu_next
-                        / (1.0 - _get_value(mu_product) * mu_next)
+                        / (1.0 - mu_product * mu_next)
                     )
                     * -1
-                    for mu_product, mu_next in zip(
-                        grouped_mu_products, mu_nexts, strict=True
+                    for mu_product, mu_next, p in zip(
+                        mu_products_val, mu_nexts, grouped_params, strict=True
                     )
                 ]
             )
