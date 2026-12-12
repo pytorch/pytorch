@@ -2833,7 +2833,8 @@ class GraphModule(torch.nn.Module):
         # Focused test for ScanAutogradImpl._optimize_forward_intermediates.
         # tanh saves its output for backward, so the same node can be both a
         # forward output and a saved intermediate.  A view of the output can
-        # be saved instead.  The pass must clone both so they do not alias.
+        # be saved instead.  The pass must clone both so they do not alias,
+        # and must leave a computed intermediate alone.
         from torch._higher_order_ops.scan import (
             ScanAutogradImpl,
             ScanForwardIntermediatesHandlingPolicy,
@@ -2848,8 +2849,12 @@ class GraphModule(torch.nn.Module):
         tanh.meta["val"] = torch.empty(4)
         view = graph.call_function(torch.ops.aten.view.default, args=(tanh, [2, 2]))
         view.meta["val"] = tanh.meta["val"].view(2, 2)
-        # (carry; saved intermediates): the exact output node and a view of it.
-        graph.output((tanh, tanh, view))
+        # Non-aliasing computed intermediate.
+        other = graph.call_function(torch.ops.aten.mul.Tensor, args=(ph_xs, 2.0))
+        other.meta["val"] = ph_xs.meta["val"] * 2.0
+        # (carry; saved intermediates): the exact output node, a view of it and
+        # an unrelated intermediate.
+        graph.output((tanh, tanh, view, other))
         fw_gm = torch.fx.GraphModule(torch.nn.Module(), graph)
 
         init, xs, additional_inputs = (torch.empty(4),), (torch.empty(4),), ()
@@ -2874,6 +2879,7 @@ class GraphModule(torch.nn.Module):
             [
                 ScanForwardIntermediatesHandlingPolicy.CLONE,
                 ScanForwardIntermediatesHandlingPolicy.CLONE,
+                ScanForwardIntermediatesHandlingPolicy.KEEP,
             ],
         )
         outs = next(iter(fw_gm.graph.find_nodes(op="output"))).args[0]
@@ -2882,6 +2888,7 @@ class GraphModule(torch.nn.Module):
         self.assertEqual(outs[1].args, (tanh,))
         self.assertEqual(outs[2].target, torch.ops.aten.clone.default)
         self.assertEqual(outs[2].args, (view,))
+        self.assertIs(outs[3], other)
 
     @skipIfTorchDynamo("not a dynamo test")
     @parametrize("layers", [1, 2, 3])

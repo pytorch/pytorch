@@ -55,11 +55,23 @@ from torch.fx.experimental.proxy_tensor import (
     ProxyTorchDispatchMode,
     track_tensor_tree,
 )
+from torch.multiprocessing.reductions import StorageWeakRef
 from torch.utils._python_dispatch import _get_current_dispatch_mode
 
 
 logger: logging.Logger = logging.getLogger(__name__)
 aten = torch._ops.ops.aten
+
+
+def _node_storage(node: torch.fx.Node) -> StorageWeakRef | None:
+    """Storage of the tensor a node holds in ``meta['val']``, if any.
+
+    Shared by the forward and backward alias checks so they cannot drift apart.
+    """
+    val = node.meta.get("val")
+    if isinstance(val, torch.Tensor) and val.layout == torch.strided:
+        return StorageWeakRef(val._typed_storage())
+    return None
 
 
 def wrap_combine_fn_flat(
@@ -753,8 +765,6 @@ class ScanAutogradImpl:
         dynamo. Clone bw_gm outputs that are direct placeholders or whose
         ``meta['val']`` shares storage with any placeholder.
         """
-        from torch.multiprocessing.reductions import StorageWeakRef
-
         bw_gm = self.hop_partitioned_graph.bw_gm
         bw_output_node = next(iter(bw_gm.graph.find_nodes(op="output")))
         if len(bw_output_node.args) != 1:
@@ -763,19 +773,17 @@ class ScanAutogradImpl:
             )
         bw_outputs = bw_output_node.args[0]
 
-        ph_storages: set = set()
-        for ph in bw_gm.graph.find_nodes(op="placeholder"):
-            val = ph.meta.get("val", None) if hasattr(ph, "meta") else None
-            if isinstance(val, torch.Tensor):
-                ph_storages.add(StorageWeakRef(val._typed_storage()))
+        ph_storages = {
+            storage
+            for ph in bw_gm.graph.find_nodes(op="placeholder")
+            if (storage := _node_storage(ph)) is not None
+        }
 
         def _aliases_placeholder(node: torch.fx.Node) -> bool:
             if node.op == "placeholder":
                 return True
-            val = node.meta.get("val", None) if hasattr(node, "meta") else None
-            if isinstance(val, torch.Tensor):
-                return StorageWeakRef(val._typed_storage()) in ph_storages
-            return False
+            storage = _node_storage(node)
+            return storage is not None and storage in ph_storages
 
         new_bw_outputs = []
         rewrote = False
@@ -816,15 +824,6 @@ class ScanAutogradImpl:
             set(xs_phs),
             set(additional_inputs_phs),
         )
-        from torch.multiprocessing.reductions import StorageWeakRef
-
-        def _node_storage(node: Any) -> StorageWeakRef | None:
-            if not isinstance(node, torch.fx.Node):
-                return None
-            val = node.meta.get("val", None) if hasattr(node, "meta") else None
-            if isinstance(val, torch.Tensor) and val.layout == torch.strided:
-                return StorageWeakRef(val._typed_storage())
-            return None
 
         # A saved intermediate must not alias any forward output, no matter
         # whether it is the exact output node or a view of one.
