@@ -574,7 +574,16 @@ def convolution(
     ):
         return convert_1x1_conv_to_mm(x, weight, bias)
 
-    if bias is not None and device_type != "cpu":
+    # On XPU, oneDNN fuses DNNL_ARG_BIAS directly in aten.convolution; only peel
+    # bias when Triton conv templates are enabled (they do not accept bias).
+    use_triton_conv = (
+        autotuning_gemm and torch._inductor.utils._use_conv_autotune_backend("TRITON")
+    )
+    if (
+        bias is not None
+        and device_type != "cpu"
+        and (device_type != "xpu" or use_triton_conv)
+    ):
         # peel off the bias, cudnn is slower with it
         result = convolution(x, weight, None, **kwargs)
         if V.graph.sizevars.statically_known_equals(result.get_size()[1], 0):
@@ -643,7 +652,8 @@ def convolution(
         ]
 
     if (
-        torch._inductor.utils._use_conv_autotune_backend("TRITON")
+        bias is None
+        and torch._inductor.utils._use_conv_autotune_backend("TRITON")
         and use_triton_template(layout)
         # templates only support these:
         and is_ones(dilation)
@@ -736,7 +746,8 @@ def convolution(
     # Transposed conv2d reuses the backward-input Triton template. NVIDIA CUDA
     # is disabled before use_triton_template, which calls is_big_gpu last.
     if (
-        not _nvidia_cuda_disables_triton_conv_bwd(device_type)
+        bias is None
+        and not _nvidia_cuda_disables_triton_conv_bwd(device_type)
         and torch._inductor.utils._use_conv_autotune_backend("TRITON")
         and use_triton_template(layout)
         and transposed
