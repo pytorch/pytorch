@@ -894,11 +894,29 @@ partial_fn = functools.partial(fn, scale=2)
         return v
 
     def test_itertools_product_args(self):
-        @torch.compile(backend="eager", fullgraph=True)
         def fn(*args, **kwargs):
-            return torch.tensor(list(itertools.product(*args, **kwargs)))
+            try:
+                itertools.product(*args, **kwargs)
+            except (TypeError, ValueError) as error:
+                return type(error)
+            return None
 
-        self.assertRaises(Unsupported, fn, [1, 2, 3], fake_arg=1)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertIs(compiled([1, 2, 3], fake_arg=1), TypeError)
+        self.assertIs(compiled([1, 2, 3], repeat=-1), ValueError)
+
+        def negative_repeat_message():
+            try:
+                itertools.product([1, 2, 3], repeat=-1)
+            except ValueError as error:
+                return str(error)
+
+        compiled_message = torch.compile(
+            negative_repeat_message, backend="eager", fullgraph=True
+        )
+        self.assertEqual(
+            compiled_message(), "repeat argument cannot be negative"
+        )
 
     @make_test
     def test_itertools_product_various_iterators(a, b):
@@ -933,6 +951,15 @@ partial_fn = functools.partial(fn, scale=2)
 
         x = torch.tensor(0)
         self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    def test_itertools_product_large_lazy_iterator(self):
+        def fn(x):
+            first = next(itertools.product(range(2000), repeat=2))
+            return x + first[0] + first[1]
+
+        x = torch.tensor(1)
+        actual = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertEqual(actual, fn(x))
 
     def test_itertools_permutations_basic(self):
         def fn():
