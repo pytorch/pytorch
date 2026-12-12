@@ -414,14 +414,51 @@ Tensor FunctionalInverses::unfold_inverse(const Tensor& base, const Tensor& muta
       // unfold_backward() is safe to use here because it is NOT a view op.
       // (note: technically, we'll have an extra memory copy.
       // We'd need to add an aliasing version of unfold_backward to fix that though).
+      bool has_internal_overlap = false;
+      if (inverse_return_mode == InverseReturnMode::ViewOrScatterInverse &&
+          size > step && base.dim() > 0) {
+        const auto dim = at::maybe_wrap_dim(dimension, base.dim());
+        const auto num_windows = mutated_view.sym_size(dim);
+        has_internal_overlap =
+            TORCH_GUARD_OR_TRUE(num_windows.sym_gt(1)) &&
+            TORCH_GUARD_OR_TRUE(base.sym_numel().sym_ne(0));
+      }
       TORCH_CHECK(
-        !(inverse_return_mode == InverseReturnMode::ViewOrScatterInverse && size > step),
+        !has_internal_overlap,
         "While executing unfold, functionalization encountered a tensor being mutated that has internal overlap. \
 When using torch.compile (or running functionalization directly), this is banned \
 as the behavior is not well defined. Consider cloning the tensor before mutating it, \
 or removing the mutation from your model."
           );
-      return unfold_backward(mutated_view, base.sizes(), dimension, size, step);
+      auto scattered = at::unfold_backward_symint(
+          mutated_view, base.sym_sizes(), dimension, size, step);
+      bool fully_covered = size > 0;
+      if (fully_covered && base.dim() > 0) {
+        const auto dim = at::maybe_wrap_dim(dimension, base.dim());
+        const auto num_windows = mutated_view.sym_size(dim);
+        const auto dim_size = base.sym_size(dim);
+        fully_covered =
+            (size >= step || TORCH_STATICALLY_KNOWN_TRUE(num_windows.sym_le(1))) &&
+            TORCH_STATICALLY_KNOWN_TRUE(
+                ((num_windows - 1) * step + size).sym_eq(dim_size));
+      }
+      if (fully_covered) {
+        return scattered;
+      }
+      // Elements of base not covered by any window are zero-filled by unfold_backward;
+      // preserve their original values from base. Use a float mask when size > step
+      // because MPS unfold_backward does not support bool.
+      const auto mask_dtype = size > step ? at::kFloat : at::kBool;
+      auto mask = at::unfold_backward_symint(
+          at::ones_like(mutated_view, mask_dtype),
+          base.sym_sizes(),
+          dimension,
+          size,
+          step);
+      if (mask_dtype != at::kBool) {
+        mask = mask.to(at::kBool);
+      }
+      return at::where(mask, scattered, base);
     }
 }
 

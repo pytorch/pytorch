@@ -2011,6 +2011,53 @@ def forward(self, arg0_1, arg1_1, arg2_1):
             x = torch.ones(1, 5)
             out = _functionalize(fn, reapply_views=True, crossref=False)(x)
 
+    def test_unfold_mutation_non_overlapping(self):
+        # size > step with a single window has no internal overlap
+        cases = [
+            (torch.arange(4, dtype=torch.float32).reshape(2, 2), 0, 2, 1),
+            (torch.arange(4, dtype=torch.float32).reshape(2, 2), -2, 2, 1),
+            # Single window with an uncovered tail element (index 3 must stay 4.0)
+            (torch.arange(1, 5, dtype=torch.float32), 0, 3, 2),
+            # Gapped and tailed non-overlapping unfolds
+            (torch.arange(1, 4, dtype=torch.float32), 0, 2, 2),
+            (torch.arange(1, 6, dtype=torch.float32), 0, 2, 3),
+            # Empty tensor with size > step has no elements and no internal overlap
+            (torch.empty(0, 5, dtype=torch.float32), 1, 3, 1),
+        ]
+        for x, dim, size, step in cases:
+            def fn(t, dim=dim, size=size, step=step):
+                y = t.clone()
+                v = y.unfold(dim, size, step)
+                v.mul_(-1)
+                return y
+
+            expected = fn(x)
+            out_func = _functionalize(fn, reapply_views=True, crossref=self.crossref)(x)
+            self.assertEqual(out_func, expected)
+
+            out_compiled = torch.compile(fn, backend="aot_eager", fullgraph=True)(x)
+            self.assertEqual(out_compiled, expected)
+
+    def test_unfold_mutation_dynamic_shapes(self):
+        def fn(x):
+            y = x.clone()
+            v = y.unfold(0, 2, 1)
+            v.mul_(-1)
+            return y
+
+        compiled = torch.compile(fn, backend="aot_eager", fullgraph=True, dynamic=True)
+        # Single window (dim_size=2, size=2, step=1): no overlap
+        x_single = torch.arange(4, dtype=torch.float32).reshape(2, 2)
+        self.assertEqual(compiled(x_single), fn(x_single))
+
+        # Two overlapping windows (dim_size=3, size=2, step=1): must still raise
+        x_overlap = torch.arange(6, dtype=torch.float32).reshape(3, 2)
+        with self.assertRaisesRegex(
+            RuntimeError,
+            r"encountered a tensor being mutated that has internal overlap",
+        ):
+            compiled(x_overlap)
+
     def test_batch_norm(self):
         def f(x, running_mean, running_var):
             with enable_python_dispatcher():
