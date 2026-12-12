@@ -461,6 +461,9 @@ class FxConverter:
                 self.gm.graph.placeholder(name)
                 continue
 
+            if isinstance(ir_node, sympy.logic.boolalg.BooleanAtom):
+                ir_node = bool(ir_node)
+
             # Introduce a new symbol for constant inputs.
             is_constant = isinstance(ir_node, (int, float, sympy.Integer, sympy.Float))
 
