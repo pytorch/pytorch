@@ -325,7 +325,7 @@ class Tensor(torch._C.TensorBase):
             torch.serialization._serialization_tls.materialize_fake_tensors
         )
 
-        if self.device.type in ["xla", "maia", "mtia"] or (
+        if self.device.type in ["xla", "maia"] or (
             not torch._C._has_storage(self)
             and self.device.type == torch._C._get_privateuse1_backend_name()
         ):
@@ -1751,8 +1751,9 @@ class Tensor(torch._C.TensorBase):
             device_type = DLDeviceType.kDLCPU
         elif torch_device_type == "xpu":
             device_type = DLDeviceType.kDLOneAPI
-        elif self.device.type == "privateuse1":
-            device_type = DLDeviceType.kDLExtDev
+        elif torch_device_type == torch._C._get_privateuse1_backend_name():
+            dl_device_type, idx = torch._C._torchDeviceToDLDevice(device)
+            device_type = DLDeviceType(dl_device_type)
         elif torch_device_type == "xla":
             import torch_xla
 

@@ -799,6 +799,14 @@ class TestSparse(TestSparseBase):
             self.assertEqual(actual._indices(), expected._indices())
             self.assertEqual(actual._values(), expected._values())
 
+    @onlyAccelerator
+    @dtypes(torch.float16, torch.bfloat16)
+    @dtypesIfMPS(torch.float16, torch.bfloat16, torch.complex32)
+    def test_coalesce_accumulates_in_float(self, device, dtype):
+        # Half and bfloat16 accumulators get stuck at 2048 and 256, as adding 1 rounds back down
+        t = torch.sparse_coo_tensor(torch.zeros(1, 4096, dtype=torch.long), torch.ones(4096, dtype=dtype), (2,), device=device)
+        self.assertEqual(t.coalesce()._values(), torch.tensor([4096], dtype=dtype, device=device))
+
     @dtypes(torch.float32)
     @expectedFailureMPS
     @skipIfCrossRef
