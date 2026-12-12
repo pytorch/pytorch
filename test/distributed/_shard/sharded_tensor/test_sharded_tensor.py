@@ -40,6 +40,7 @@ from torch.distributed._shard.sharding_spec import (
     ShardMetadata,
 )
 from torch.distributed.remote_device import _remote_device
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_distributed import (
     requires_nccl,
     skip_if_lt_x_gpu,
@@ -47,6 +48,7 @@ from torch.testing._internal.common_distributed import (
     tp_transports,
 )
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     run_tests,
     skip_but_pass_in_sandcastle_if,
     skipIfRocm,
@@ -1451,31 +1453,33 @@ class TestShardedTensorChunked(ShardedTensorTestBase):
 
 
 class TestShardedTensorEnumerable(ShardedTensorTestBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @with_comms
     @skip_if_lt_x_gpu(4)
-    @requires_nccl()
-    def test_sharded_tensor_metadata(self):
+    def test_sharded_tensor_metadata(self, device):
+        device_type = torch.device(device).type
         spec = EnumerableShardingSpec(
             [
                 ShardMetadata(
                     shard_offsets=[0, 0],
                     shard_sizes=[5, 5],
-                    placement="rank:0/cuda:0",
+                    placement=f"rank:0/{device_type}:0",
                 ),
                 ShardMetadata(
                     shard_offsets=[0, 5],
                     shard_sizes=[5, 5],
-                    placement="rank:1/cuda:1",
+                    placement=f"rank:1/{device_type}:1",
                 ),
                 ShardMetadata(
                     shard_offsets=[5, 0],
                     shard_sizes=[5, 5],
-                    placement="rank:2/cuda:2",
+                    placement=f"rank:2/{device_type}:2",
                 ),
                 ShardMetadata(
                     shard_offsets=[5, 5],
                     shard_sizes=[5, 5],
-                    placement="rank:3/cuda:3",
+                    placement=f"rank:3/{device_type}:3",
                 ),
             ]
         )
@@ -1527,29 +1531,29 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
     @skipIfRocm
     @with_comms
     @skip_if_lt_x_gpu(4)
-    @requires_nccl()
-    def test_grid_sharding(self):
+    def test_grid_sharding(self, device):
+        device_type = torch.device(device).type
         spec = EnumerableShardingSpec(
             [
                 ShardMetadata(
                     shard_offsets=[0, 0],
                     shard_sizes=[5, 5],
-                    placement="rank:0/cuda:0",
+                    placement=f"rank:0/{device_type}:0",
                 ),
                 ShardMetadata(
                     shard_offsets=[0, 5],
                     shard_sizes=[5, 5],
-                    placement="rank:1/cuda:1",
+                    placement=f"rank:1/{device_type}:1",
                 ),
                 ShardMetadata(
                     shard_offsets=[5, 0],
                     shard_sizes=[5, 5],
-                    placement="rank:2/cuda:2",
+                    placement=f"rank:2/{device_type}:2",
                 ),
                 ShardMetadata(
                     shard_offsets=[5, 5],
                     shard_sizes=[5, 5],
-                    placement="rank:3/cuda:3",
+                    placement=f"rank:3/{device_type}:3",
                 ),
             ]
         )
@@ -1560,7 +1564,9 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
 
         # Verify local shard.
         local_shard = st.local_shards()[0]
-        self.assertEqual(torch.device(f"cuda:{self.rank}"), local_shard.tensor.device)
+        self.assertEqual(
+            torch.device(device_type, self.rank), local_shard.tensor.device
+        )
         self.assertEqual((5, 5), local_shard.tensor.size())
 
         # Verify local shard metadata.
@@ -1570,7 +1576,8 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
         )
         self.assertEqual((5, 5), local_shard.metadata.shard_sizes)
         self.assertEqual(
-            f"rank:{self.rank}/cuda:{self.rank}", str(local_shard.metadata.placement)
+            f"rank:{self.rank}/{device_type}:{self.rank}",
+            str(local_shard.metadata.placement),
         )
 
         # Verify global metadata.
@@ -1582,9 +1589,13 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
                 (rank // 2 * 5, (rank % 2) * 5), shard_metadata.shard_offsets
             )
             self.assertEqual((5, 5), shard_metadata.shard_sizes)
-            self.assertEqual(f"rank:{rank}/cuda:{rank}", str(shard_metadata.placement))
+            self.assertEqual(
+                f"rank:{rank}/{device_type}:{rank}",
+                str(shard_metadata.placement),
+            )
 
-        # Validate remote shards.
+        # Validate remote shards. to_here() needs TensorPipe, so it runs in
+        # TestShardedTensorRemoteShardsOnCUDA.
         remote_shards = st.remote_shards()
         self.assertEqual(3, len(remote_shards))
 
@@ -1592,36 +1603,34 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
             self.assertEqual(1, len(shards))
             for remote_shard in shards:
                 self.assertEqual(rpc_rank, remote_shard.owner().id)
-                shard = remote_shard.to_here()
-                self.assertEqual((5, 5), shard.tensor.size())
 
     @with_comms
     @skip_if_lt_x_gpu(4)
-    @requires_nccl()
-    def test_create_sharded_tensor_with_ones(self):
+    def test_create_sharded_tensor_with_ones(self, device):
         """Test sharded_tensor.ones(...)"""
+        device_type = torch.device(device).type
 
         spec = EnumerableShardingSpec(
             [
                 ShardMetadata(
                     shard_offsets=[0, 0],
                     shard_sizes=[5, 5],
-                    placement="rank:0/cuda:0",
+                    placement=f"rank:0/{device_type}:0",
                 ),
                 ShardMetadata(
                     shard_offsets=[0, 5],
                     shard_sizes=[5, 5],
-                    placement="rank:1/cuda:1",
+                    placement=f"rank:1/{device_type}:1",
                 ),
                 ShardMetadata(
                     shard_offsets=[5, 0],
                     shard_sizes=[5, 5],
-                    placement="rank:2/cuda:2",
+                    placement=f"rank:2/{device_type}:2",
                 ),
                 ShardMetadata(
                     shard_offsets=[5, 5],
                     shard_sizes=[5, 5],
-                    placement="rank:3/cuda:3",
+                    placement=f"rank:3/{device_type}:3",
                 ),
             ]
         )
@@ -1632,37 +1641,39 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
 
         # Verify local shard is initialized with torch.ones
         local_shard = st.local_shards()[0]
-        self.assertEqual(torch.device(f"cuda:{self.rank}"), local_shard.tensor.device)
+        self.assertEqual(
+            torch.device(device_type, self.rank), local_shard.tensor.device
+        )
         self.assertEqual((5, 5), local_shard.tensor.size())
         self.assertEqual(local_shard.tensor, torch.ones(5, 5))
 
     @with_comms
     @skip_if_lt_x_gpu(4)
-    @requires_nccl()
-    def test_gather_even(self) -> None:
+    def test_gather_even(self, device) -> None:
         """Test _sharded_tensor.gather(...) with evenly distributed._shards"""
+        device_type = torch.device(device).type
 
         spec = EnumerableShardingSpec(
             [
                 ShardMetadata(
                     shard_offsets=[0, 0],
                     shard_sizes=[5, 5],
-                    placement="rank:0/cuda:0",
+                    placement=f"rank:0/{device_type}:0",
                 ),
                 ShardMetadata(
                     shard_offsets=[0, 5],
                     shard_sizes=[5, 5],
-                    placement="rank:1/cuda:1",
+                    placement=f"rank:1/{device_type}:1",
                 ),
                 ShardMetadata(
                     shard_offsets=[5, 0],
                     shard_sizes=[5, 5],
-                    placement="rank:2/cuda:2",
+                    placement=f"rank:2/{device_type}:2",
                 ),
                 ShardMetadata(
                     shard_offsets=[5, 5],
                     shard_sizes=[5, 5],
-                    placement="rank:3/cuda:3",
+                    placement=f"rank:3/{device_type}:3",
                 ),
             ]
         )
@@ -1673,7 +1684,7 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
         full_tensor = None
         dst = 0
         if self.rank == dst:
-            full_tensor = torch.zeros(h, w, device=torch.device(f"cuda:{dst}"))
+            full_tensor = torch.zeros(h, w, device=torch.device(device_type, dst))
         st.gather(dst, full_tensor)
 
         if self.rank == dst:
@@ -1683,31 +1694,31 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
 
     @with_comms
     @skip_if_lt_x_gpu(4)
-    @requires_nccl()
-    def test_gather_uneven(self) -> None:
+    def test_gather_uneven(self, device) -> None:
         """Test _sharded_tensor.gather(...) with unevenly distributed._shards"""
+        device_type = torch.device(device).type
 
         spec = EnumerableShardingSpec(
             [
                 ShardMetadata(
                     shard_offsets=[0, 0],
                     shard_sizes=[5, 5],
-                    placement="rank:0/cuda:0",
+                    placement=f"rank:0/{device_type}:0",
                 ),
                 ShardMetadata(
                     shard_offsets=[0, 5],
                     shard_sizes=[5, 5],
-                    placement="rank:1/cuda:1",
+                    placement=f"rank:1/{device_type}:1",
                 ),
                 ShardMetadata(
                     shard_offsets=[5, 0],
                     shard_sizes=[5, 5],
-                    placement="rank:0/cuda:0",
+                    placement=f"rank:0/{device_type}:0",
                 ),
                 ShardMetadata(
                     shard_offsets=[5, 5],
                     shard_sizes=[5, 5],
-                    placement="rank:3/cuda:3",
+                    placement=f"rank:3/{device_type}:3",
                 ),
             ]
         )
@@ -1718,7 +1729,7 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
         full_tensor = None
         dst = 0
         if self.rank == dst:
-            full_tensor = torch.zeros(h, w, device=torch.device(f"cuda:{dst}"))
+            full_tensor = torch.zeros(h, w, device=torch.device(device_type, dst))
         st.gather(dst, full_tensor)
 
         if self.rank == dst:
@@ -1726,10 +1737,10 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
         else:
             self.assertIsNone(full_tensor)
 
-    @with_comms
+    @with_comms(init_rpc=False)
     @skip_if_lt_x_gpu(4)
-    @requires_nccl()
-    def test_sharded_tensor_to_cpu(self):
+    def test_sharded_tensor_to_cpu(self, device):
+        device_type = torch.device(device).type
         cpu_spec = ChunkShardingSpec(
             dim=0,
             placements=[
@@ -1742,10 +1753,10 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
         spec = ChunkShardingSpec(
             dim=0,
             placements=[
-                "rank:0/cuda:0",
-                "rank:1/cuda:1",
-                "rank:2/cuda:2",
-                "rank:3/cuda:3",
+                f"rank:0/{device_type}:0",
+                f"rank:1/{device_type}:1",
+                f"rank:2/{device_type}:2",
+                f"rank:3/{device_type}:3",
             ],
         )
         h, w = 10, 20
@@ -1756,7 +1767,7 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
         new_st_cpu = st_cpu.cpu()
         self.assertTrue(st_cpu is new_st_cpu)
 
-        # GPU sharded tensor to cpu
+        # Accelerator sharded tensor to cpu
         st = sharded_tensor.zeros(spec, h, w)
         # test ability to move st to CPU
         spec_before_move = st.sharding_spec()
@@ -1788,8 +1799,8 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
             placements=[
                 "rank:0/cpu",
                 "rank:1/cpu",
-                "rank:2/cuda:2",
-                "rank:3/cuda:3",
+                f"rank:2/{device_type}:2",
+                f"rank:3/{device_type}:3",
             ],
         )
 
@@ -1813,10 +1824,10 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
         for meta in metas:
             self.assertEqual(str(meta.placement.device()), "cpu")
 
-    @with_comms
+    @with_comms(init_rpc=False)
     @skip_if_lt_x_gpu(4)
-    @requires_nccl()
-    def test_sharded_tensor_to_cuda(self):
+    def test_sharded_tensor_to_accelerator(self, device):
+        device_type = torch.device(device).type
         cpu_spec = ChunkShardingSpec(
             dim=0,
             placements=[
@@ -1829,29 +1840,37 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
         spec = ChunkShardingSpec(
             dim=0,
             placements=[
-                "rank:0/cuda:0",
-                "rank:1/cuda:1",
-                "rank:2/cuda:2",
-                "rank:3/cuda:3",
+                f"rank:0/{device_type}:0",
+                f"rank:1/{device_type}:1",
+                f"rank:2/{device_type}:2",
+                f"rank:3/{device_type}:3",
             ],
         )
         h, w = 10, 20
-        # CUDA sharded tensor should return a new ShardedTensor, but same
-        # local shards(no movements)
-        st_cuda = sharded_tensor.zeros(spec, h, w)
-        new_st_cuda = st_cuda.cuda()
-        self.assertTrue(st_cuda is not new_st_cuda)
-        self.assertTrue(st_cuda.local_tensor() is new_st_cuda.local_tensor())
+        # A copied conversion returns a new ShardedTensor whose shard data is
+        # copied even though the tensors stay on the same device.
+        st_dev = sharded_tensor.zeros(spec, h, w)
+        new_st_dev = st_dev.to(torch.device(device_type, self.rank), copy=True)
+        self.assertIsNot(st_dev, new_st_dev)
+        self.assertIsNot(st_dev.local_tensor(), new_st_dev.local_tensor())
+        self.assertNotEqual(
+            st_dev.local_tensor().data_ptr(), new_st_dev.local_tensor().data_ptr()
+        )
+        self.assertEqual(st_dev.local_tensor(), new_st_dev.local_tensor())
+        self.assertEqual(new_st_dev.local_tensor().device, st_dev.local_tensor().device)
+
+        # A same-device, same-dtype conversion without copy reuses the object.
+        self.assertIs(st_dev, st_dev.to(torch.device(device_type, self.rank)))
 
         gloo_pg = dist.new_group(backend="gloo")
 
-        # CPU sharded tensor to GPU
+        # CPU sharded tensor to accelerator
         st_cpu = sharded_tensor.zeros(cpu_spec, h, w, process_group=gloo_pg)
-        # test ability to move st to GPU
+        # test ability to move st to the accelerator
         spec_before_move = st_cpu.sharding_spec()
-        new_st_gpu = st_cpu.cuda()
+        new_st_dev = st_cpu.to(torch.device(device_type, self.rank))
         # check the spec is still ChunkShardingSpec
-        spec_after_move = new_st_gpu.sharding_spec()
+        spec_after_move = new_st_dev.sharding_spec()
         self.assertIsInstance(spec_after_move, ChunkShardingSpec)
         # test specs before and after the move almost the same except placement device
         self.assertEqual(spec_before_move.dim, spec_after_move.dim)
@@ -1862,32 +1881,30 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
             remote_device_before = spec_before_move.placements[i]
             self.assertEqual(remote_device_before.rank(), remote_device_after.rank())
             self.assertEqual(str(remote_device_before.device().type), "cpu")
-            self.assertEqual(str(remote_device_after.device().type), "cuda")
+            self.assertEqual(str(remote_device_after.device().type), device_type)
 
-        # ensure metadata also get changed to GPU
-        metas = new_st_gpu.metadata().shards_metadata
+        # ensure metadata also get changed to the accelerator
+        metas = new_st_dev.metadata().shards_metadata
         for meta in metas:
-            self.assertEqual(str(meta.placement.device().type), "cuda")
+            self.assertEqual(str(meta.placement.device().type), device_type)
 
-    @with_comms
+    @with_comms(init_rpc=False)
     @skip_if_lt_x_gpu(4)
-    @requires_nccl()
-    def test_sharded_tensor_to_test(self):
+    def test_sharded_tensor_to_test(self, device):
+        device_type = torch.device(device).type
         spec = ChunkShardingSpec(
             dim=0,
             placements=[
-                "rank:0/cuda:0",
-                "rank:1/cuda:1",
-                "rank:2/cuda:2",
-                "rank:3/cuda:3",
+                f"rank:0/{device_type}:0",
+                f"rank:1/{device_type}:1",
+                f"rank:2/{device_type}:2",
+                f"rank:3/{device_type}:3",
             ],
         )
         h, w = 10, 20
-        # CUDA sharded tensor should return a new ShardedTensor, but same
-        # local shards(no movements)
         st = sharded_tensor.zeros(spec, h, w)
-        # test same dtype, device return itself
-        st_self = st.to(dtype=st.dtype, device="cuda")
+        # test same dtype and device return itself
+        st_self = st.to(dtype=st.dtype, device=device_type)
         self.assertTrue(st_self is st)
 
         # test dtype to
@@ -1898,42 +1915,44 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
         st_cpu = st.to(device=torch.device("cpu"))
         self.assertFalse(st_cpu is st)
         self.assertEqual(st_cpu.local_tensor().device.type, "cpu")
-        st_cuda = st_cpu.to(device=torch.device("cuda"))
-        self.assertEqual(st_cuda.local_tensor().device.type, "cuda")
+        st_dev = st_cpu.to(device=torch.device(device_type))
+        self.assertEqual(st_dev.local_tensor().device.type, device_type)
         # non-kwarg device to
-        st_cuda = st_cpu.to(torch.device("cuda"))
-        self.assertEqual(st_cuda.local_tensor().device.type, "cuda")
-        st_cpu = st_cuda.to(torch.device("cpu"))
+        st_dev = st_cpu.to(torch.device(device_type))
+        self.assertEqual(st_dev.local_tensor().device.type, device_type)
+        st_cpu = st_dev.to(torch.device("cpu"))
         self.assertEqual(st_cpu.local_tensor().device.type, "cpu")
         # with string like device conversion
-        st_cpu = st_cuda.to("cpu")
+        st_cpu = st_dev.to("cpu")
         self.assertEqual(st_cpu.local_tensor().device.type, "cpu")
-        st_cuda = st_cpu.to("cuda")
-        self.assertEqual(st_cuda.local_tensor().device.type, "cuda")
+        st_dev = st_cpu.to(device_type)
+        self.assertEqual(st_dev.local_tensor().device.type, device_type)
         # with int like device conversion
-        st_cpu = st_cuda.to("cpu")
+        st_cpu = st_dev.to("cpu")
         self.assertEqual(st_cpu.local_tensor().device.type, "cpu")
-        st_cuda = st_cpu.to(self.rank)
-        self.assertEqual(st_cuda.local_tensor().device.type, "cuda")
+        st_dev = st_cpu.to(self.rank)
+        self.assertEqual(st_dev.local_tensor().device.type, device_type)
 
         # test tensor to
-        cuda_tensor = torch.randn(3, 4, dtype=torch.float16, device="cuda")
-        st_cuda = st.to(cuda_tensor)
-        self.assertFalse(st_cuda is st)
-        self.assertEqual(st_cuda.dtype, torch.float16)
+        dev_tensor = torch.randn(
+            3, 4, dtype=torch.float16, device=f"{device_type}:{self.rank}"
+        )
+        st_dev = st.to(dev_tensor)
+        self.assertFalse(st_dev is st)
+        self.assertEqual(st_dev.dtype, torch.float16)
 
-        cuda_tensor = torch.randn(3, 4, dtype=torch.float16, device="cuda:2")
-        st_cuda = st.to(cuda_tensor)
-        self.assertEqual(st_cuda.dtype, torch.float16)
+        dev_tensor = torch.randn(3, 4, dtype=torch.float16, device=f"{device_type}:2")
+        st_dev = st.to(dev_tensor)
+        self.assertEqual(st_dev.dtype, torch.float16)
 
         # test dtype and device together
         st_cpu_16 = st.to("cpu", torch.float16)
         self.assertEqual(st_cpu_16.dtype, torch.float16)
         self.assertEqual(st_cpu_16.local_tensor().device.type, "cpu")
 
-        st_cuda_32 = st_cpu_16.to("cuda", torch.float32)
-        self.assertEqual(st_cuda_32.dtype, torch.float32)
-        self.assertEqual(st_cuda_32.local_tensor().device.type, "cuda")
+        st_dev_32 = st_cpu_16.to(device_type, torch.float32)
+        self.assertEqual(st_dev_32.dtype, torch.float32)
+        self.assertEqual(st_dev_32.local_tensor().device.type, device_type)
 
         # test pass additional process group
         gloo_pg = dist.new_group(backend="gloo")
@@ -1942,24 +1961,23 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
         self.assertEqual(st_gloo.local_tensor().device.type, "cpu")
         self.assertEqual(st_gloo._process_group, gloo_pg)
 
-    @with_comms
+    @with_comms(init_rpc=False)
     @skip_if_lt_x_gpu(4)
-    @requires_nccl()
-    def test_sharded_tensor_device(self):
+    def test_sharded_tensor_device(self, device):
+        device_type = torch.device(device).type
         spec = ChunkShardingSpec(
             dim=0,
             placements=[
-                "rank:0/cuda:0",
-                "rank:1/cuda:1",
-                "rank:2/cuda:2",
-                "rank:3/cuda:3",
+                f"rank:0/{device_type}:0",
+                f"rank:1/{device_type}:1",
+                f"rank:2/{device_type}:2",
+                f"rank:3/{device_type}:3",
             ],
         )
         h, w = 10, 20
-        # CUDA sharded tensor should return a new ShardedTensor, but same
-        # local shards(no movements)
+        # Each rank owns a shard on its own accelerator device.
         st = sharded_tensor.zeros(spec, h, w)
-        current_device = torch.device(torch.cuda.current_device())
+        current_device = torch.device(device_type, self.rank)
         self.assertEqual(current_device, st.device)
 
         # test after to cpu, device get changed
@@ -1967,32 +1985,32 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
         st_cpu = st.to(device=cpu_device)
         self.assertEqual(st_cpu.device, cpu_device)
 
+    @with_comms(init_rpc=False)
     @skip_if_lt_x_gpu(4)
-    @requires_nccl()
-    def test_uneven_shards(self):
-        self.init_pg()
+    def test_uneven_shards(self, device):
+        device_type = torch.device(device).type
 
         spec = EnumerableShardingSpec(
             [
                 ShardMetadata(
                     shard_offsets=[0, 0],
                     shard_sizes=[2, 4],
-                    placement="rank:0/cuda:0",
+                    placement=f"rank:0/{device_type}:0",
                 ),
                 ShardMetadata(
                     shard_offsets=[0, 4],
                     shard_sizes=[4, 2],
-                    placement="rank:1/cuda:1",
+                    placement=f"rank:1/{device_type}:1",
                 ),
                 ShardMetadata(
                     shard_offsets=[2, 0],
                     shard_sizes=[4, 4],
-                    placement="rank:2/cuda:2",
+                    placement=f"rank:2/{device_type}:2",
                 ),
                 ShardMetadata(
                     shard_offsets=[4, 4],
                     shard_sizes=[2, 2],
-                    placement="rank:3/cuda:3",
+                    placement=f"rank:3/{device_type}:3",
                 ),
             ]
         )
@@ -2023,14 +2041,17 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
 
         # Verify local shard.
         local_shard = st.local_shards()[0]
-        self.assertEqual(torch.device(f"cuda:{self.rank}"), local_shard.tensor.device)
+        self.assertEqual(
+            torch.device(device_type, self.rank), local_shard.tensor.device
+        )
         verify_size(self.rank, local_shard.tensor.size())
 
         # Verify local shard metadata.
         verify_offsets(self.rank, local_shard.metadata.shard_offsets)
         verify_size(self.rank, local_shard.metadata.shard_sizes)
         self.assertEqual(
-            f"rank:{self.rank}/cuda:{self.rank}", str(local_shard.metadata.placement)
+            f"rank:{self.rank}/{device_type}:{self.rank}",
+            str(local_shard.metadata.placement),
         )
 
         # Verify global metadata.
@@ -2040,24 +2061,27 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
         for rank, shard_metadata in enumerate(shards_metadata):
             verify_offsets(rank, shard_metadata.shard_offsets)
             verify_size(rank, shard_metadata.shard_sizes)
-            self.assertEqual(f"rank:{rank}/cuda:{rank}", str(shard_metadata.placement))
+            self.assertEqual(
+                f"rank:{rank}/{device_type}:{rank}",
+                str(shard_metadata.placement),
+            )
 
     @skipIfRocm
     @with_comms
     @skip_if_lt_x_gpu(4)
-    @requires_nccl()
-    def test_partial_world_size(self):
+    def test_partial_world_size(self, device):
+        device_type = torch.device(device).type
         spec = EnumerableShardingSpec(
             [
                 ShardMetadata(
                     shard_offsets=[0, 0],
                     shard_sizes=[5, 5],
-                    placement="rank:0/cuda:0",
+                    placement=f"rank:0/{device_type}:0",
                 ),
                 ShardMetadata(
                     shard_offsets=[5, 0],
                     shard_sizes=[5, 5],
-                    placement="rank:1/cuda:1",
+                    placement=f"rank:1/{device_type}:1",
                 ),
             ]
         )
@@ -2073,7 +2097,7 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
             # Verify local shard.
             local_shard = st.local_shards()[0]
             self.assertEqual(
-                torch.device(f"cuda:{self.rank}"), local_shard.tensor.device
+                torch.device(device_type, self.rank), local_shard.tensor.device
             )
             self.assertEqual((5, 5), local_shard.tensor.size())
 
@@ -2081,7 +2105,7 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
             self.assertEqual((self.rank * 5, 0), local_shard.metadata.shard_offsets)
             self.assertEqual((5, 5), local_shard.metadata.shard_sizes)
             self.assertEqual(
-                f"rank:{self.rank}/cuda:{self.rank}",
+                f"rank:{self.rank}/{device_type}:{self.rank}",
                 str(local_shard.metadata.placement),
             )
 
@@ -2092,9 +2116,13 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
         for rank, shard_metadata in enumerate(shards_metadata):
             self.assertEqual((rank * 5, 0), shard_metadata.shard_offsets)
             self.assertEqual((5, 5), shard_metadata.shard_sizes)
-            self.assertEqual(f"rank:{rank}/cuda:{rank}", str(shard_metadata.placement))
+            self.assertEqual(
+                f"rank:{rank}/{device_type}:{rank}",
+                str(shard_metadata.placement),
+            )
 
-        # Validate remote shards.
+        # Validate remote shards. to_here() needs TensorPipe, so it runs in
+        # TestShardedTensorRemoteShardsOnCUDA.
         remote_shards = st.remote_shards()
         if self.rank <= 1:
             self.assertEqual(1, len(remote_shards))
@@ -2106,25 +2134,23 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
 
             for remote_shard in shards:
                 self.assertEqual(rpc_rank, remote_shard.owner().id)
-                shard = remote_shard.to_here()
-                self.assertEqual((5, 5), shard.tensor.size())
 
     @skipIfRocm
     @with_comms
     @skip_if_lt_x_gpu(4)
-    @requires_nccl()
-    def test_new_group(self):
+    def test_new_group(self, device):
+        device_type = torch.device(device).type
         spec = EnumerableShardingSpec(
             [
                 ShardMetadata(
                     shard_offsets=[0, 0],
                     shard_sizes=[5, 5],
-                    placement="rank:1/cuda:1",
+                    placement=f"rank:1/{device_type}:1",
                 ),
                 ShardMetadata(
                     shard_offsets=[5, 0],
                     shard_sizes=[5, 5],
-                    placement="rank:3/cuda:3",
+                    placement=f"rank:3/{device_type}:3",
                 ),
             ]
         )
@@ -2137,7 +2163,7 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
             # Verify local shard.
             local_shard = st.local_shards()[0]
             self.assertEqual(
-                torch.device(f"cuda:{self.rank}"), local_shard.tensor.device
+                torch.device(device_type, self.rank), local_shard.tensor.device
             )
             self.assertEqual((5, 5), local_shard.tensor.size())
 
@@ -2147,7 +2173,7 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
             )
             self.assertEqual((5, 5), local_shard.metadata.shard_sizes)
             self.assertEqual(
-                f"rank:{self.rank}/cuda:{self.rank}",
+                f"rank:{self.rank}/{device_type}:{self.rank}",
                 str(local_shard.metadata.placement),
             )
 
@@ -2159,11 +2185,12 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
             self.assertEqual((rank * 5, 0), shard_metadata.shard_offsets)
             self.assertEqual((5, 5), shard_metadata.shard_sizes)
             self.assertEqual(
-                f"rank:{rank * 2 + 1}/cuda:{rank * 2 + 1}",
+                f"rank:{rank * 2 + 1}/{device_type}:{rank * 2 + 1}",
                 str(shard_metadata.placement),
             )
 
-        # Validate remote shards.
+        # Validate remote shards. to_here() needs TensorPipe, so it runs in
+        # TestShardedTensorRemoteShardsOnCUDA.
         remote_shards = st.remote_shards()
         if self.rank == 1 or self.rank == 3:
             self.assertEqual(1, len(remote_shards))
@@ -2175,35 +2202,33 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
 
             for remote_shard in shards:
                 self.assertEqual(rpc_rank, remote_shard.owner().id)
-                shard = remote_shard.to_here()
-                self.assertEqual((5, 5), shard.tensor.size())
 
     @skipIfRocm
     @with_comms
     @skip_if_lt_x_gpu(4)
-    @requires_nccl()
-    def test_multiple_local_shards(self):
+    def test_multiple_local_shards(self, device):
+        device_type = torch.device(device).type
         spec = EnumerableShardingSpec(
             [
                 ShardMetadata(
                     shard_offsets=[0, 0],
                     shard_sizes=[5, 5],
-                    placement="rank:0/cuda:0",
+                    placement=f"rank:0/{device_type}:0",
                 ),
                 ShardMetadata(
                     shard_offsets=[0, 5],
                     shard_sizes=[5, 5],
-                    placement="rank:1/cuda:1",
+                    placement=f"rank:1/{device_type}:1",
                 ),
                 ShardMetadata(
                     shard_offsets=[5, 0],
                     shard_sizes=[5, 5],
-                    placement="rank:0/cuda:0",
+                    placement=f"rank:0/{device_type}:0",
                 ),
                 ShardMetadata(
                     shard_offsets=[5, 5],
                     shard_sizes=[5, 5],
-                    placement="rank:1/cuda:1",
+                    placement=f"rank:1/{device_type}:1",
                 ),
             ]
         )
@@ -2217,7 +2242,7 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
             # Verify local shards.
             for idx, local_shard in enumerate(st.local_shards()):
                 self.assertEqual(
-                    torch.device(f"cuda:{self.rank}"), local_shard.tensor.device
+                    torch.device(device_type, self.rank), local_shard.tensor.device
                 )
                 self.assertEqual((5, 5), local_shard.tensor.size())
 
@@ -2227,7 +2252,7 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
                 )
                 self.assertEqual((5, 5), local_shard.metadata.shard_sizes)
                 self.assertEqual(
-                    f"rank:{self.rank}/cuda:{self.rank}",
+                    f"rank:{self.rank}/{device_type}:{self.rank}",
                     str(local_shard.metadata.placement),
                 )
         else:
@@ -2244,11 +2269,12 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
             )
             self.assertEqual((5, 5), shard_metadata.shard_sizes)
             self.assertEqual(
-                f"rank:{shard_rank % 2}/cuda:{shard_rank % 2}",
+                f"rank:{shard_rank % 2}/{device_type}:{shard_rank % 2}",
                 str(shard_metadata.placement),
             )
 
-        # Validate remote shards.
+        # Validate remote shards. to_here() needs TensorPipe, so it runs in
+        # TestShardedTensorRemoteShardsOnCUDA.
         remote_shards = st.remote_shards()
         if self.rank <= 1:
             self.assertEqual(1, len(remote_shards))
@@ -2259,35 +2285,33 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
             self.assertEqual(2, len(shards))
             for remote_shard in shards:
                 self.assertEqual(rpc_rank, remote_shard.owner().id)
-                shard = remote_shard.to_here()
-                self.assertEqual((5, 5), shard.tensor.size())
 
     @skipIfRocm
     @with_comms
     @skip_if_lt_x_gpu(4)
-    @requires_nccl()
-    def test_with_rpc_names(self):
+    def test_with_rpc_names(self, device):
+        device_type = torch.device(device).type
         spec = EnumerableShardingSpec(
             [
                 ShardMetadata(
                     shard_offsets=[0, 0],
                     shard_sizes=[5, 5],
-                    placement="worker0/cuda:0",
+                    placement=f"worker0/{device_type}:0",
                 ),
                 ShardMetadata(
                     shard_offsets=[0, 5],
                     shard_sizes=[5, 5],
-                    placement="worker1/cuda:1",
+                    placement=f"worker1/{device_type}:1",
                 ),
                 ShardMetadata(
                     shard_offsets=[5, 0],
                     shard_sizes=[5, 5],
-                    placement="worker2/cuda:2",
+                    placement=f"worker2/{device_type}:2",
                 ),
                 ShardMetadata(
                     shard_offsets=[5, 5],
                     shard_sizes=[5, 5],
-                    placement="worker3/cuda:3",
+                    placement=f"worker3/{device_type}:3",
                 ),
             ]
         )
@@ -2298,7 +2322,9 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
 
         # Verify local shard.
         local_shard = st.local_shards()[0]
-        self.assertEqual(torch.device(f"cuda:{self.rank}"), local_shard.tensor.device)
+        self.assertEqual(
+            torch.device(device_type, self.rank), local_shard.tensor.device
+        )
         self.assertEqual((5, 5), local_shard.tensor.size())
 
         # Verify local shard metadata.
@@ -2308,7 +2334,8 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
         )
         self.assertEqual((5, 5), local_shard.metadata.shard_sizes)
         self.assertEqual(
-            f"worker{self.rank}/cuda:{self.rank}", str(local_shard.metadata.placement)
+            f"worker{self.rank}/{device_type}:{self.rank}",
+            str(local_shard.metadata.placement),
         )
 
         # Verify global metadata.
@@ -2320,9 +2347,13 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
                 (rank // 2 * 5, (rank % 2) * 5), shard_metadata.shard_offsets
             )
             self.assertEqual((5, 5), shard_metadata.shard_sizes)
-            self.assertEqual(f"worker{rank}/cuda:{rank}", str(shard_metadata.placement))
+            self.assertEqual(
+                f"worker{rank}/{device_type}:{rank}",
+                str(shard_metadata.placement),
+            )
 
-        # Validate remote shards.
+        # Validate remote shards. to_here() needs TensorPipe, so it runs in
+        # TestShardedTensorRemoteShardsOnCUDA.
         remote_shards = st.remote_shards()
         self.assertEqual(3, len(remote_shards))
 
@@ -2330,8 +2361,156 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
             self.assertEqual(1, len(shards))
             for remote_shard in shards:
                 self.assertEqual(rpc_rank, remote_shard.owner().id)
-                shard = remote_shard.to_here()
-                self.assertEqual((5, 5), shard.tensor.size())
+
+
+class TestShardedTensorOnCUDA(ShardedTensorTestBase):
+    hw_classification = HardwareClassification.CUDA
+
+    @requires_nccl()
+    @with_comms(init_rpc=False)
+    @skip_if_lt_x_gpu(4)
+    def test_sharded_tensor_cuda(self):
+        """ShardedTensor.cuda() is CUDA-specific, so it stays in a CUDA class."""
+        spec = ChunkShardingSpec(
+            dim=0,
+            placements=[f"rank:{rank}/cuda:{rank}" for rank in range(4)],
+        )
+        h, w = 10, 20
+
+        # Shards already on the current device: .cuda() returns a new
+        # ShardedTensor that shares the local tensors (no data movement).
+        st = sharded_tensor.zeros(spec, h, w)
+        new_st = st.cuda()
+        self.assertIsNot(st, new_st)
+        self.assertIs(st.local_tensor(), new_st.local_tensor())
+
+        # Only torch.contiguous_format or torch.preserve_format is supported.
+        with self.assertRaisesRegex(RuntimeError, "torch.contiguous_format"):
+            st.cuda(memory_format=torch.channels_last)
+
+        # An explicit device other than the current device is rejected.
+        with self.assertRaisesRegex(AssertionError, "Only device without device id"):
+            st.cuda(device=torch.device("cuda", (self.rank + 1) % self.world_size))
+
+        # CPU shards are moved to the current device of each rank.
+        cpu_spec = ChunkShardingSpec(
+            dim=0,
+            placements=[f"rank:{rank}/cpu" for rank in range(4)],
+        )
+        gloo_pg = dist.new_group(backend="gloo")
+        st_cpu = sharded_tensor.zeros(cpu_spec, h, w, process_group=gloo_pg)
+        spec_before_move = st_cpu.sharding_spec()
+        new_st_cuda = st_cpu.cuda()
+        self.assertEqual(
+            new_st_cuda.local_tensor().device, torch.device("cuda", self.rank)
+        )
+        spec_after_move = new_st_cuda.sharding_spec()
+        self.assertIsInstance(spec_after_move, ChunkShardingSpec)
+        self.assertEqual(spec_before_move.dim, spec_after_move.dim)
+        self.assertEqual(
+            len(spec_before_move.placements), len(spec_after_move.placements)
+        )
+        for i, remote_device_after in enumerate(spec_after_move.placements):
+            remote_device_before = spec_before_move.placements[i]
+            self.assertEqual(remote_device_before.rank(), remote_device_after.rank())
+            self.assertEqual(str(remote_device_before.device().type), "cpu")
+            self.assertEqual(str(remote_device_after.device().type), "cuda")
+        for meta in new_st_cuda.metadata().shards_metadata:
+            self.assertEqual(meta.placement.device().type, "cuda")
+
+
+class TestShardedTensorRemoteShardsOnCUDA(ShardedTensorTestBase):
+    hw_classification = HardwareClassification.CUDA
+
+    @requires_nccl()
+    @skipIfRocm
+    @with_comms
+    @skip_if_lt_x_gpu(4)
+    def test_remote_shards(self):
+        """TensorPipe only transfers CPU and CUDA tensors, so to_here() runs here."""
+
+        def spec(offsets, placements):
+            return EnumerableShardingSpec(
+                [
+                    ShardMetadata(
+                        shard_offsets=offsets[i],
+                        shard_sizes=[5, 5],
+                        placement=placements[i],
+                    )
+                    for i in range(len(placements))
+                ]
+            )
+
+        def check_remote_shards(st):
+            for rpc_rank, shards in st.remote_shards().items():
+                for remote_shard in shards:
+                    self.assertEqual(rpc_rank, remote_shard.owner().id)
+                    self.assertEqual((5, 5), remote_shard.to_here().tensor.size())
+
+        grid_offsets = [(0, 0), (0, 5), (5, 0), (5, 5)]
+
+        # Evenly placed shards.
+        check_remote_shards(
+            sharded_tensor.empty(
+                spec(grid_offsets, [f"rank:{rank}/cuda:{rank}" for rank in range(4)]),
+                10,
+                10,
+                init_rrefs=True,
+            )
+        )
+
+        # Partial world size: only ranks 0 and 1 own shards.
+        check_remote_shards(
+            sharded_tensor.empty(
+                spec([(0, 0), (5, 0)], ["rank:0/cuda:0", "rank:1/cuda:1"]),
+                10,
+                5,
+                init_rrefs=True,
+            )
+        )
+
+        # Multiple local shards on the same rank.
+        check_remote_shards(
+            sharded_tensor.empty(
+                spec(
+                    grid_offsets,
+                    [
+                        "rank:0/cuda:0",
+                        "rank:1/cuda:1",
+                        "rank:0/cuda:0",
+                        "rank:1/cuda:1",
+                    ],
+                ),
+                10,
+                10,
+                init_rrefs=True,
+            )
+        )
+
+        # RPC worker names instead of rank names.
+        check_remote_shards(
+            sharded_tensor.empty(
+                spec(
+                    grid_offsets,
+                    [f"worker{rank}/cuda:{rank}" for rank in range(4)],
+                ),
+                10,
+                10,
+                init_rrefs=True,
+            )
+        )
+
+        # A process group that excludes rank 0.
+        pg = dist.new_group(ranks=[1, 2, 3])
+        check_remote_shards(
+            sharded_tensor.empty(
+                spec([(0, 0), (5, 0)], ["rank:1/cuda:1", "rank:3/cuda:3"]),
+                10,
+                5,
+                process_group=pg,
+                init_rrefs=True,
+            )
+        )
 
 
 class TestShardedTensorFromLocalTensor(ShardedTensorTestBase):
@@ -3569,6 +3748,14 @@ class TestCreateTensorNoProcessGroupMode(TestCase):
             local_shards=st_local_shards,
             sharded_tensor_metadata=st_metadata,
         )
+
+
+instantiate_device_type_tests(
+    TestShardedTensorEnumerable,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
+)
 
 
 if __name__ == "__main__":
