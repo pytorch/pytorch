@@ -23,7 +23,7 @@ inline namespace CPU_CAPABILITY {
 //    https://github.com/android/ndk/issues/1248
 //    https://bugs.llvm.org/show_bug.cgi?id=45824
 // Most likely we will do aarch32 support with inline asm.
-#if !defined(C10_MOBILE) && defined(__aarch64__)
+#if !defined(C10_MOBILE) && (defined(__aarch64__) || defined(_M_ARM64))
 
 #ifdef __BIG_ENDIAN__
 #error "Big endian is not supported."
@@ -43,7 +43,14 @@ struct BlendHalfRegs<index, true> {
       const float16x8_t& a,
       const float16x8_t& b,
       float16x8_t& res) {
+#if defined(_M_ARM64) && !defined(__clang__)
+    return vreinterpretq_f16_u16(vsetq_lane_u16(
+        vgetq_lane_u16(vreinterpretq_u16_f16(b), index),
+        vreinterpretq_u16_f16(res),
+        index));
+#else
     return vsetq_lane_f16(vgetq_lane_f16(b, index), res, index);
+#endif
   }
 };
 
@@ -53,15 +60,20 @@ struct BlendHalfRegs<index, false> {
       const float16x8_t& a,
       const float16x8_t& b,
       float16x8_t& res) {
+#if defined(_M_ARM64) && !defined(__clang__)
+    return vreinterpretq_f16_u16(vsetq_lane_u16(
+        vgetq_lane_u16(vreinterpretq_u16_f16(a), index),
+        vreinterpretq_u16_f16(res),
+        index));
+#else
     return vsetq_lane_f16(vgetq_lane_f16(a, index), res, index);
+#endif
   }
 };
 
 template <>
 struct is_vec_specialized_for<c10::Half> : std::bool_constant<true> {};
 
-// On ARM, Half type supports float16_t->Half constructor and Half->float16_t
-// conversion
 template <>
 class Vectorized<c10::Half> : public Vectorized16<
                                   float16x8_t,
@@ -136,10 +148,15 @@ class Vectorized<c10::Half> : public Vectorized16<
 
   Vectorized() = default;
 
-  // A ctor that accepts c10::Half is needed to fit interface with vec_base.h
-  // A second constructor that takes float16_t is also included
+#if defined(_M_ARM64) && !defined(__clang__)
+  // MSVC exposes packed FP16 intrinsics but no scalar float16_t.
+  Vectorized(c10::Half val)
+      : Vectorized16(vreinterpretq_f16_u16(vdupq_n_u16(val.x))) {}
+#else
+  // Accept c10::Half for the vec_base.h interface and float16_t for native use.
   Vectorized(c10::Half val) : Vectorized((float16_t)val) {}
   Vectorized(float16_t val) : Vectorized16(vdupq_n_f16(val)) {}
+#endif
   Vectorized(
       value_type val0,
       value_type val1,
@@ -149,8 +166,17 @@ class Vectorized<c10::Half> : public Vectorized16<
       value_type val5,
       value_type val6,
       value_type val7)
+#if defined(_M_ARM64) && !defined(__clang__)
+  {
+    const uint16_t lanes[] = {
+        val0.x, val1.x, val2.x, val3.x, val4.x, val5.x, val6.x, val7.x};
+    values = vreinterpretq_f16_u16(vld1q_u16(lanes));
+  }
+#else
       : Vectorized16(
-            float16x8_t{val0, val1, val2, val3, val4, val5, val6, val7}) {}
+            float16x8_t{val0, val1, val2, val3, val4, val5, val6, val7}) {
+  }
+#endif
 
   static Vectorized<c10::Half> blendv(
       const Vectorized<c10::Half>& a,
@@ -196,6 +222,17 @@ class Vectorized<c10::Half> : public Vectorized16<
     return vec;
   }
   static Vectorized<c10::Half> loadu(const void* ptr, int64_t count = size()) {
+#if defined(_M_ARM64) && !defined(__clang__)
+    if (count == size()) {
+      return vreinterpretq_f16_u16(
+          vld1q_u16(reinterpret_cast<const uint16_t*>(ptr)));
+    }
+    // Zero tail past `count`.
+    __at_align__ uint16_t tmp_values[size()] = {};
+    std::memcpy(
+        tmp_values, ptr, std::min<int64_t>(count, size()) * sizeof(uint16_t));
+    return vreinterpretq_f16_u16(vld1q_u16(tmp_values));
+#else
     if (count == size()) {
       return vld1q_f16(reinterpret_cast<const float16_t*>(ptr));
     }
@@ -206,8 +243,21 @@ class Vectorized<c10::Half> : public Vectorized16<
         reinterpret_cast<const float16_t*>(ptr),
         std::min<int64_t>(count, size()) * sizeof(float16_t));
     return vld1q_f16(reinterpret_cast<const float16_t*>(tmp_values));
+#endif
   }
   void store(void* ptr, int64_t count = size()) const {
+#if defined(_M_ARM64) && !defined(__clang__)
+    if (count == size()) {
+      vst1q_u16(
+          reinterpret_cast<uint16_t*>(ptr), vreinterpretq_u16_f16(values));
+      return;
+    } else {
+      uint16_t tmp_values[size()];
+      vst1q_u16(tmp_values, vreinterpretq_u16_f16(values));
+      std::memcpy(
+          ptr, tmp_values, std::min<int64_t>(count, size()) * sizeof(uint16_t));
+    }
+#else
     if (count == size()) {
       vst1q_f16(reinterpret_cast<float16_t*>(ptr), values);
       return;
@@ -219,6 +269,7 @@ class Vectorized<c10::Half> : public Vectorized16<
           tmp_values,
           std::min<int64_t>(count, size()) * sizeof(float16_t));
     }
+#endif
   }
   int zero_mask() const {
 #ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
@@ -615,7 +666,7 @@ Vectorized<c10::Half> inline fnmsub(
   return Vectorized<c10::Half>(vnegq_f16(vfmaq_f16(c, a, b)));
 }
 #endif
-#endif // !defined(C10_MOBILE) && defined(__aarch64__)
+#endif // !defined(C10_MOBILE) && (defined(__aarch64__) || defined(_M_ARM64))
 
 } // namespace CPU_CAPABILITY
 } // namespace at::vec

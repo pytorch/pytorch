@@ -87,11 +87,20 @@ class Vectorized<double> {
       const Vectorized<double>& b) {
     // Build an array of flags: each bit of element is 1 if the corresponding
     // bit in 'mask' is set, 0 otherwise.
+#if defined(_M_ARM64) && !defined(__clang__)
+    const uint64_t maskArray[] = {
+#else
     uint64x2_t maskArray = {
-        (mask & 1ULL) ? 0xFFFFFFFFFFFFFFFF : 0,
-        (mask & 2ULL) ? 0xFFFFFFFFFFFFFFFF : 0};
+#endif
+      (mask & 1ULL) ? 0xFFFFFFFFFFFFFFFF : 0,
+      (mask & 2ULL) ? 0xFFFFFFFFFFFFFFFF : 0
+    };
     // Use BSL to select elements from b where the mask is 1, else from a
+#if defined(_M_ARM64) && !defined(__clang__)
+    return vbslq_f64(vld1q_u64(maskArray), b.values, a.values);
+#else
     return vbslq_f64(maskArray, b.values, a.values);
+#endif
   }
   static Vectorized<double> blendv(
       const Vectorized<double>& a,
@@ -114,8 +123,12 @@ class Vectorized<double> {
     } else if (count >= 2) {
       return b;
     } else {
+#if defined(_M_ARM64) && !defined(__clang__)
+      return vcombine_f64(vget_low_f64(b.values), vget_high_f64(a.values));
+#else
       float64x2_t c = {b.values[0], a.values[1]};
       return c;
+#endif
     }
   }
   static Vectorized<double> loadu(const void* ptr, int64_t count = size()) {
@@ -123,7 +136,11 @@ class Vectorized<double> {
       return vld1q_f64(reinterpret_cast<const double*>(ptr));
     } else if (count == 1) {
       float64x1_t x = vld1_f64(reinterpret_cast<const double*>(ptr));
+#if defined(_M_ARM64) && !defined(__clang__)
+      float64x1_t z = vdup_n_f64(0.0);
+#else
       float64x1_t z = {0.0};
+#endif
       return vcombine_f64(x, z);
     } else {
       return vdupq_n_f64(0.0);
@@ -142,9 +159,15 @@ class Vectorized<double> {
     // returns an integer mask where all zero elements are translated to 1-bit
     // and others are translated to 0-bit
     uint64x2_t cmpReg = vceqzq_f64(values);
+#if defined(_M_ARM64) && !defined(__clang__)
+    const uint64_t mask[] = {1, 2};
+    uint64x2_t res = vandq_u64(cmpReg, vld1q_u64(mask));
+    return vgetq_lane_u64(res, 0) | vgetq_lane_u64(res, 1);
+#else
     uint64x2_t mask = {1, 2};
     uint64x2_t res = vandq_u64(cmpReg, mask);
     return res[0] | res[1];
+#endif
   }
   Vectorized<double> isnan() const {
     // NaN check
@@ -155,21 +178,36 @@ class Vectorized<double> {
     Vectorized<double> x = vsubq_f64(values, values);
     float64x2_t r = x.isnan();
     uint64x2_t u = vreinterpretq_u64_f64(r);
+#if defined(_M_ARM64) && !defined(__clang__)
+    return vgetq_lane_u64(u, 0) | vgetq_lane_u64(u, 1);
+#else
     return u[0] | u[1];
+#endif
   }
   Vectorized<double> map(double (*f)(double)) const {
+#if defined(_M_ARM64) && !defined(__clang__)
+    return Vectorized<double>(
+        f(vgetq_lane_f64(values, 0)), f(vgetq_lane_f64(values, 1)));
+#else
     float64x2_t result;
     result[0] = f(values[0]);
     result[1] = f(values[1]);
     return result;
+#endif
   }
   Vectorized<double> map2(
       const Vectorized<double>& second,
       double (*const f)(double, double)) const {
+#if defined(_M_ARM64) && !defined(__clang__)
+    return Vectorized<double>(
+        f(vgetq_lane_f64(values, 0), vgetq_lane_f64(second.values, 0)),
+        f(vgetq_lane_f64(values, 1), vgetq_lane_f64(second.values, 1)));
+#else
     float64x2_t result;
     result[0] = f(values[0], second.values[0]);
     result[1] = f(values[1], second.values[1]);
     return result;
+#endif
   }
   // A NaN (all bits set) where mask is true, this otherwise.
   Vectorized<double> or_nan_if(const Vectorized<double>& mask) const {

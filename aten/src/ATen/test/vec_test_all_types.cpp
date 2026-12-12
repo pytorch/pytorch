@@ -1,7 +1,160 @@
 #include <ATen/test/vec_test_all_types.h>
 #include <c10/util/irange.h>
+#include <type_traits>
+#include <utility>
 namespace {
 #if GTEST_HAS_TYPED_TEST
+#if (defined(__aarch64__) || defined(_M_ARM64)) && !defined(CPU_CAPABILITY_SVE256)
+    template <typename T>
+    class NeonDtypes : public ::testing::Test {};
+    using NeonTestedTypes = ::testing::Types<
+        std::pair<vfloat, float32x4_t>,
+        std::pair<vdouble, float64x2_t>,
+        std::pair<vlong, int64x2_t>,
+        std::pair<vint, int32x4_t>,
+        std::pair<vshort, int16x8_t>,
+        std::pair<VecType<int8_t>, int8x16_t>,
+        std::pair<VecType<uint8_t>, uint8x16_t>
+#if !defined(C10_MOBILE)
+        , std::pair<vHalf, float16x8_t>,
+        std::pair<vBFloat16, at::vec::at_bfloat16x8_t>
+#endif
+        >;
+    TYPED_TEST_SUITE(NeonDtypes, NeonTestedTypes);
+    TYPED_TEST(NeonDtypes, UsesNeon) {
+        using vec = typename TypeParam::first_type;
+        using native_vec = typename TypeParam::second_type;
+        using VT = ValueType<vec>;
+        EXPECT_TRUE(at::vec::is_vec_specialized_for<VT>::value);
+        EXPECT_EQ(vec::size(), 16 / sizeof(VT));
+        EXPECT_TRUE((std::is_convertible_v<vec, native_vec>));
+    }
+    TYPED_TEST(NeonDtypes, LaneOperations) {
+        using vec = typename TypeParam::first_type;
+        using VT = ValueType<vec>;
+        ASSERT_TRUE(at::vec::is_vec_specialized_for<VT>::value);
+        ASSERT_EQ(vec::size() * sizeof(VT), 16);
+        CACHE_ALIGN VT actual[vec::size()];
+        const auto a = vec::arange(VT(1), VT(1));
+        const auto b = vec::arange(VT(17), VT(1));
+        a.store(actual);
+        for (const auto i : c10::irange(vec::size())) {
+            EXPECT_EQ(actual[i], VT(i + 1));
+        }
+        const auto blended = vec::template blend<0x5555>(a, b);
+        blended.store(actual);
+        for (const auto i : c10::irange(vec::size())) {
+            EXPECT_EQ(actual[i], VT(i + (i % 2 == 0 ? 17 : 1)));
+        }
+        for (const auto count : c10::irange(vec::size() + 1)) {
+            vec::set(a, b, count).store(actual);
+            for (const auto i : c10::irange(vec::size())) {
+                EXPECT_EQ(actual[i], VT(i + (i < count ? 17 : 1))) << "count=" << count;
+            }
+            a.store(actual);
+            vec::loadu(actual, count).store(actual);
+            for (const auto i : c10::irange(vec::size())) {
+                EXPECT_EQ(actual[i], VT(i < count ? i + 1 : 0)) << "count=" << count;
+            }
+        }
+    }
+    TYPED_TEST(NeonDtypes, BitPreservingCast) {
+        using vec = typename TypeParam::first_type;
+        using VT = ValueType<vec>;
+        CACHE_ALIGN uint8_t input[16];
+        CACHE_ALIGN uint8_t actual[16];
+        for (const auto i : c10::irange(16)) {
+            input[i] = static_cast<uint8_t>(0x81 + i * 17);
+        }
+        const auto source = vec::loadu(input);
+        const auto bytes = at::vec::cast<int8_t>(source);
+        bytes.store(actual);
+        for (const auto i : c10::irange(16)) {
+            EXPECT_EQ(actual[i], input[i]);
+        }
+        at::vec::cast<VT>(bytes).store(actual);
+        for (const auto i : c10::irange(16)) {
+            EXPECT_EQ(actual[i], input[i]);
+        }
+    }
+    template <typename T>
+    class NeonIntegers : public ::testing::Test {};
+    using NeonIntegerTypes = ::testing::Types<
+        vlong, vint, vshort, VecType<int8_t>, VecType<uint8_t>>;
+    TYPED_TEST_SUITE(NeonIntegers, NeonIntegerTypes);
+    TYPED_TEST(NeonIntegers, ArithmeticAndShifts) {
+        using vec = TypeParam;
+        using VT = ValueType<vec>;
+        using UVT = std::make_unsigned_t<VT>;
+        constexpr int bits = sizeof(VT) * 8;
+        const int counts[] = {-1, 0, 1, bits - 1, bits, bits + 1};
+        CACHE_ALIGN VT input[vec::size()];
+        CACHE_ALIGN VT operands[vec::size()];
+        CACHE_ALIGN VT shifts[vec::size()];
+        CACHE_ALIGN VT actual[vec::size()];
+        for (const auto i : c10::irange(vec::size())) {
+            input[i] = VT(std::is_signed_v<VT> ? -i - 3 : i + 3);
+            operands[i] = VT(i % 3 + 1);
+        }
+        const auto a = vec::loadu(input);
+        const auto operand = vec::loadu(operands);
+        (a * operand).store(actual);
+        for (const auto i : c10::irange(vec::size())) {
+            EXPECT_EQ(actual[i], VT(input[i] * operands[i]));
+        }
+        (a / operand).store(actual);
+        for (const auto i : c10::irange(vec::size())) {
+            EXPECT_EQ(actual[i], VT(input[i] / operands[i]));
+        }
+        (~a).store(actual);
+        for (const auto i : c10::irange(vec::size())) {
+            EXPECT_EQ(actual[i], VT(~input[i]));
+        }
+        for (const auto count : counts) {
+            std::fill_n(shifts, vec::size(), VT(count));
+            const auto b = vec::loadu(shifts);
+            (a >> b).store(actual);
+            const int right = static_cast<int>(std::min(
+                UVT(count), UVT(std::is_signed_v<VT> ? bits - 1 : bits)));
+            for (const auto i : c10::irange(vec::size())) {
+                EXPECT_EQ(actual[i], VT(input[i] >> right)) << "count=" << count;
+            }
+            (a << b).store(actual);
+            for (const auto i : c10::irange(vec::size())) {
+                const VT expected = UVT(count) >= bits
+                    ? VT(0) : VT(UVT(input[i]) << count);
+                EXPECT_EQ(actual[i], expected) << "count=" << count;
+            }
+        }
+    }
+    TEST(NeonInt64, MultiplyWrapping) {
+        const int64_t input[] = {
+            std::numeric_limits<int64_t>::max(), std::numeric_limits<int64_t>::min()};
+        const int64_t operands[] = {2, -1};
+        const int64_t expected[] = {-2, std::numeric_limits<int64_t>::min()};
+        int64_t actual[vlong::size()];
+        (vlong::loadu(input) * vlong::loadu(operands)).store(actual);
+        for (const auto i : c10::irange(vlong::size())) {
+            EXPECT_EQ(actual[i], expected[i]);
+        }
+    }
+    TEST(NeonUint8, RightShiftBoundaries) {
+        using vec = VecType<uint8_t>;
+        const uint8_t counts[] = {0, 1, 7, 8, 9, 127, 128, 255};
+        CACHE_ALIGN uint8_t input[vec::size()];
+        CACHE_ALIGN uint8_t shifts[vec::size()];
+        CACHE_ALIGN uint8_t actual[vec::size()];
+        for (const auto i : c10::irange(vec::size())) {
+            input[i] = static_cast<uint8_t>(128 + i * 7);
+            shifts[i] = counts[i % 8];
+        }
+        (vec::loadu(input) >> vec::loadu(shifts)).store(actual);
+        for (const auto i : c10::irange(vec::size())) {
+            const auto expected = shifts[i] >= 8 ? 0 : unsigned(input[i]) >> shifts[i];
+            EXPECT_EQ(actual[i], expected) << "lane=" << i;
+        }
+    }
+#endif
     template <typename T>
     class Memory : public ::testing::Test {};
     template <typename T>
@@ -28,7 +181,7 @@ namespace {
     class SqrtAndReciprocal : public ::testing::Test {};
     template <typename T>
     class SqrtAndReciprocalReal : public ::testing::Test {};
-#if defined(__aarch64__) && !defined(CPU_CAPABILITY_SVE256)
+#if (defined(__aarch64__) || defined(_M_ARM64)) && !defined(CPU_CAPABILITY_SVE256)
     template <typename T>
     class ReciprocalReducedFloat : public ::testing::Test {};
 #endif
@@ -81,6 +234,8 @@ namespace {
     template <typename T>
     class VecConvertTestsReducedFloat : public ::testing::Test {};
     template <typename T>
+    class VecConvertTests8Bit : public ::testing::Test {};
+    template <typename T>
     class VecMaskTests : public ::testing::Test {};
     using RealFloatTestedTypes = ::testing::Types<vfloat, vdouble>;
     using RealFloatReducedFloatTestedTypes = ::testing::Types<vfloat, vdouble, vBFloat16, vHalf>;
@@ -110,7 +265,7 @@ namespace {
     TYPED_TEST_SUITE(Rounding, RealFloatTestedTypes);
     TYPED_TEST_SUITE(SqrtAndReciprocal, FloatTestedTypes);
     TYPED_TEST_SUITE(SqrtAndReciprocalReal, RealFloatTestedTypes);
-#if defined(__aarch64__) && !defined(CPU_CAPABILITY_SVE256)
+#if (defined(__aarch64__) || defined(_M_ARM64)) && !defined(CPU_CAPABILITY_SVE256)
     TYPED_TEST_SUITE(ReciprocalReducedFloat, ReducedFloatTestedTypes);
 #endif
     TYPED_TEST_SUITE(FractionAndRemainderReal, RealFloatTestedTypes);
@@ -140,6 +295,8 @@ namespace {
     TYPED_TEST_SUITE(FunctionalTestsReducedFloat, ReducedFloatTestedTypes);
     TYPED_TEST_SUITE(VecConvertTests, RealFloatIntTestedTypes);
     TYPED_TEST_SUITE(VecConvertTestsReducedFloat, ReducedFloatTestedTypes);
+    using Int8TestedTypes = ::testing::Types<VecType<int8_t>, VecType<uint8_t>>;
+    TYPED_TEST_SUITE(VecConvertTests8Bit, Int8TestedTypes);
     TYPED_TEST_SUITE(VecMaskTests, RealFloatIntTestedTypes);
     TYPED_TEST(Memory, UnAlignedLoadStore) {
         using vec = TypeParam;
@@ -367,7 +524,7 @@ namespace {
             createDefaultUnaryTestCase<vec>(TestSeed()),
             RESOLVE_OVERLOAD(filter_zero));
     }
-#if defined(__aarch64__) && !defined(CPU_CAPABILITY_SVE256)
+#if (defined(__aarch64__) || defined(_M_ARM64)) && !defined(CPU_CAPABILITY_SVE256)
     // Checks every positive and negative normal input against the exact result.
     // Results are computed in fp32 and rounded once, so they can exceed half a
     // ULP only by the small double rounding margin allowed here.
@@ -736,7 +893,7 @@ namespace {
           AssertVectorized<vec>(NAME_INFO(isnan), expected, actual).check();
         }
     }
-#if defined(__aarch64__) || defined(__x86_64__) || defined(_M_X64)
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || defined(_M_X64)
     TYPED_TEST(Nan, OrNanIf) {
         using vec = TypeParam;
         using VT = ValueType<TypeParam>;
@@ -1413,7 +1570,7 @@ namespace {
         if (AssertVectorized<vec>(std::string(NAME_INFO(test_set)) + count_str, expected, actual).check()) {
           return;
         }
-        test_set<vec, VT>(expected_val, a, b, (count == 0 ? -1 : count / 2));
+        test_set<vec, VT>(expected_val, a, b, count - 1);
     }
     TYPED_TEST(BitwiseFloatsAdditional2, Set) {
         using vec = TypeParam;
@@ -2535,6 +2692,28 @@ namespace {
           << "Failure Details:nTest Seed to reproduce: " << seed
           << " x[" << i << "]=" << x[i] << " dst_t=" << dst_t_name;
       }
+    }
+    template <typename vec, int dst_n>
+    void test_convert_8bit_to_float() {
+      using src_t = ValueType<vec>;
+      using dst_vec = at::vec::VectorizedN<float, dst_n>;
+      constexpr int max_value = std::numeric_limits<src_t>::max();
+      CACHE_ALIGN src_t input[vec::size()];
+      CACHE_ALIGN float actual[dst_vec::size()];
+      for (int base = std::numeric_limits<src_t>::min(); base <= max_value; base += dst_vec::size()) {
+        for (const auto i : c10::irange(vec::size())) {
+          input[i] = static_cast<src_t>(std::min(base + i, max_value));
+        }
+        const auto source = at::vec::VectorizedN<src_t, 1>(vec::loadu(input));
+        at::vec::convert<float, dst_n, src_t, 1>(source).store(actual);
+        for (const auto i : c10::irange(dst_vec::size())) {
+          ASSERT_EQ(actual[i], static_cast<float>(input[i])) << "base=" << base << " lane=" << i;
+        }
+      }
+    }
+    TYPED_TEST(VecConvertTests8Bit, ToFloat) {
+      test_convert_8bit_to_float<TypeParam, 1>();
+      test_convert_8bit_to_float<TypeParam, 2>();
     }
     TYPED_TEST(VecConvertTests, Convert) {
       using vec = TypeParam;

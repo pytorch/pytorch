@@ -82,6 +82,11 @@ if ($whl) {
 # Copy final wheel
 robocopy "dist" "$env:PYTORCH_FINAL_PACKAGE_DIR" *.whl
 
+# Vector tests are build-only targets and are not installed into the wheel.
+$vectorTestDir = Join-Path $env:PYTORCH_FINAL_PACKAGE_DIR "build\bin"
+New-Item -Path $vectorTestDir -ItemType Directory -Force | Out-Null
+Copy-Item -Path "build\bin\vec_test_all_types_DEFAULT.exe" -Destination $vectorTestDir -ErrorAction Stop
+
 # Export test times
 python tools/stats/export_test_times.py
 

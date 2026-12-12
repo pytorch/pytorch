@@ -4,6 +4,7 @@
 #include <ATen/cpu/vec/vec_base.h>
 #include <c10/macros/Macros.h>
 #include <c10/util/irange.h>
+#include <utility>
 
 namespace at::vec {
 // Note [CPU_CAPABILITY namespace]
@@ -70,8 +71,8 @@ inline namespace CPU_CAPABILITY {
         const Vectorized<uint##bit##_t>& a,                                   \
         const Vectorized<uint##bit##_t>& b,                                   \
         uint64_t count = size());                                             \
-    const uint##bit##_t& operator[](uint idx) const = delete;                 \
-    uint##bit##_t& operator[](uint idx) = delete;                             \
+    const uint##bit##_t& operator[](unsigned int idx) const = delete;         \
+    uint##bit##_t& operator[](unsigned int idx) = delete;                     \
     Vectorized<uint##bit##_t> abs() const {                                   \
       return values;                                                          \
     }                                                                         \
@@ -184,6 +185,32 @@ inline namespace CPU_CAPABILITY {
 
 VEC_UINT_NEON_TEMPLATE(16, 8)
 
+#if defined(_M_ARM64) && !defined(__clang__)
+template <typename Op, size_t... lanes>
+inline Vectorized<uint8_t> emulate_binary_128(
+    const Vectorized<uint8_t>& a,
+    const Vectorized<uint8_t>& b,
+    const Op& op,
+    std::index_sequence<lanes...>) {
+  const uint8x16_t x = a;
+  const uint8x16_t y = b;
+  uint8x16_t result = vdupq_n_u8(0);
+  ((result = vsetq_lane_u8(
+        op(vgetq_lane_u8(x, lanes), vgetq_lane_u8(y, lanes)), result, lanes)),
+   ...);
+  return result;
+}
+
+template <typename Op>
+inline Vectorized<uint8_t> emulate_binary_128(
+    const Vectorized<uint8_t>& a,
+    const Vectorized<uint8_t>& b,
+    const Op& op) {
+  return emulate_binary_128(
+      a, b, op, std::make_index_sequence<Vectorized<uint8_t>::size()>{});
+}
+#endif
+
 inline uint8_t Vectorized<uint8_t>::reduce_max() const {
   return vmaxvq_u8(values);
 }
@@ -225,25 +252,34 @@ Vectorized<uint8_t> Vectorized<uint8_t>::blend(
     const Vectorized<uint8_t>& b) {
   // Build an array of flags: each bit of element is 1 if the corresponding bit
   // in 'mask' is set, 0 otherwise.
+#if defined(_M_ARM64) && !defined(__clang__)
+  const uint8_t maskArray[] = {
+#else
   uint8x16_t maskArray = {
-      (mask & 1LL) ? 0xFF : 0,
-      (mask & 2LL) ? 0xFF : 0,
-      (mask & 4LL) ? 0xFF : 0,
-      (mask & 8LL) ? 0xFF : 0,
-      (mask & 16LL) ? 0xFF : 0,
-      (mask & 32LL) ? 0xFF : 0,
-      (mask & 64LL) ? 0xFF : 0,
-      (mask & 128LL) ? 0xFF : 0,
-      (mask & 256LL) ? 0xFF : 0,
-      (mask & 512LL) ? 0xFF : 0,
-      (mask & 1024LL) ? 0xFF : 0,
-      (mask & 2048LL) ? 0xFF : 0,
-      (mask & 4096LL) ? 0xFF : 0,
-      (mask & 8192LL) ? 0xFF : 0,
-      (mask & 16384LL) ? 0xFF : 0,
-      (mask & 32768LL) ? 0xFF : 0};
+#endif
+    (mask & 1LL) ? 0xFF : 0,
+    (mask & 2LL) ? 0xFF : 0,
+    (mask & 4LL) ? 0xFF : 0,
+    (mask & 8LL) ? 0xFF : 0,
+    (mask & 16LL) ? 0xFF : 0,
+    (mask & 32LL) ? 0xFF : 0,
+    (mask & 64LL) ? 0xFF : 0,
+    (mask & 128LL) ? 0xFF : 0,
+    (mask & 256LL) ? 0xFF : 0,
+    (mask & 512LL) ? 0xFF : 0,
+    (mask & 1024LL) ? 0xFF : 0,
+    (mask & 2048LL) ? 0xFF : 0,
+    (mask & 4096LL) ? 0xFF : 0,
+    (mask & 8192LL) ? 0xFF : 0,
+    (mask & 16384LL) ? 0xFF : 0,
+    (mask & 32768LL) ? 0xFF : 0
+  };
   // Use BSL to select elements from b where the mask is 1, else from a
+#if defined(_M_ARM64) && !defined(__clang__)
+  return vbslq_u8(vld1q_u8(maskArray), b.values, a.values);
+#else
   return vbslq_u8(maskArray, b.values, a.values);
+#endif
 }
 
 #define VEC_UINT_NEON_OPS(vl, bit)                                             \
@@ -285,9 +321,15 @@ inline Vectorized<uint8_t> Vectorized<uint8_t>::arange(
     step_t step) {
   const Vectorized<uint8_t> base_vec(base);
   const Vectorized<uint8_t> step_vec(step);
+#if defined(_M_ARM64) && !defined(__clang__)
+  const uint8_t step_sizes[] = {
+      0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+  return vmlaq_u8(base_vec, vld1q_u8(step_sizes), step_vec);
+#else
   const uint8x16_t step_sizes = {
       0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
   return vmlaq_u8(base_vec, step_sizes, step_vec);
+#endif
 }
 
 template <>
@@ -297,7 +339,7 @@ Vectorized<uint8_t> inline operator>>(
   uint8x16_t x = a;
   uint8x16_t bound = vdupq_n_u8(8);
   uint8x16_t z = vminq_u8(b, bound);
-  return x >> z;
+  return vshlq_u8(x, vnegq_s8(vreinterpretq_s8_u8(z)));
 }
 
 template <>
@@ -320,26 +362,35 @@ inline Vectorized<uint8_t> Vectorized<uint8_t>::set(
   } else {
     // Build an array of flags: each bit of element is 1 if the corresponding
     // bit in 'mask' is set, 0 otherwise.
+#if defined(_M_ARM64) && !defined(__clang__)
+    const uint8_t maskArray[] = {
+#else
     uint8x16_t maskArray = {
-        static_cast<uint8_t>((count >= 1LL) ? 0xFF : 0),
-        static_cast<uint8_t>((count >= 2LL) ? 0xFF : 0),
-        static_cast<uint8_t>((count >= 3LL) ? 0xFF : 0),
-        static_cast<uint8_t>((count >= 4LL) ? 0xFF : 0),
-        static_cast<uint8_t>((count >= 5LL) ? 0xFF : 0),
-        static_cast<uint8_t>((count >= 6LL) ? 0xFF : 0),
-        static_cast<uint8_t>((count >= 7LL) ? 0xFF : 0),
-        static_cast<uint8_t>((count >= 8LL) ? 0xFF : 0),
-        static_cast<uint8_t>((count >= 9LL) ? 0xFF : 0),
-        static_cast<uint8_t>((count >= 10LL) ? 0xFF : 0),
-        static_cast<uint8_t>((count >= 11LL) ? 0xFF : 0),
-        static_cast<uint8_t>((count >= 12LL) ? 0xFF : 0),
-        static_cast<uint8_t>((count >= 13LL) ? 0xFF : 0),
-        static_cast<uint8_t>((count >= 14LL) ? 0xFF : 0),
-        static_cast<uint8_t>((count >= 15LL) ? 0xFF : 0),
-        0};
+#endif
+      static_cast<uint8_t>((count >= 1LL) ? 0xFF : 0),
+      static_cast<uint8_t>((count >= 2LL) ? 0xFF : 0),
+      static_cast<uint8_t>((count >= 3LL) ? 0xFF : 0),
+      static_cast<uint8_t>((count >= 4LL) ? 0xFF : 0),
+      static_cast<uint8_t>((count >= 5LL) ? 0xFF : 0),
+      static_cast<uint8_t>((count >= 6LL) ? 0xFF : 0),
+      static_cast<uint8_t>((count >= 7LL) ? 0xFF : 0),
+      static_cast<uint8_t>((count >= 8LL) ? 0xFF : 0),
+      static_cast<uint8_t>((count >= 9LL) ? 0xFF : 0),
+      static_cast<uint8_t>((count >= 10LL) ? 0xFF : 0),
+      static_cast<uint8_t>((count >= 11LL) ? 0xFF : 0),
+      static_cast<uint8_t>((count >= 12LL) ? 0xFF : 0),
+      static_cast<uint8_t>((count >= 13LL) ? 0xFF : 0),
+      static_cast<uint8_t>((count >= 14LL) ? 0xFF : 0),
+      static_cast<uint8_t>((count >= 15LL) ? 0xFF : 0),
+      0
+    };
 
     // Use BSL to select elements from b where the mask is 1, else from a
+#if defined(_M_ARM64) && !defined(__clang__)
+    return vbslq_u8(vld1q_u8(maskArray), b.values, a.values);
+#else
     return vbslq_u8(maskArray, b.values, a.values);
+#endif
   }
 }
 
@@ -347,9 +398,13 @@ template <>
 Vectorized<uint8_t> inline operator/(
     const Vectorized<uint8_t>& a,
     const Vectorized<uint8_t>& b) {
+#if defined(_M_ARM64) && !defined(__clang__)
+  return emulate_binary_128(a, b, std::divides<uint8_t>());
+#else
   uint8x16_t x = a;
   uint8x16_t y = b;
   return x / y;
+#endif
 }
 
 template <>
