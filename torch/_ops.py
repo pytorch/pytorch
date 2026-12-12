@@ -899,6 +899,9 @@ class _PyObjectDispatcher(Generic[_P, _T]):
     # through redispatch_boxed instead.
     dispatch: Callable[_P, _T]
     redispatch: Callable[Concatenate[DispatchKeySet, _P], _T]
+    # redispatch(keyset & _after_autograd_keyset, ...) under
+    # _AutoDispatchBelowAutograd, for an Autograd kernel's redispatch.
+    redispatch_below_autograd: Callable[Concatenate[DispatchKeySet, _P], _T]
 
 
 # Each OpOverload object contains pointer to a specific operator overload, a pointer to the parent `OpOverloadPacket` object.
@@ -1072,12 +1075,16 @@ class OpOverload(OperatorBase, Generic[_P, _T]):
             self._pyobj_dispatcher = None
             self._op = self._cpp_dispatch_handle
             return
-        dispatch, redispatch = torch._C._dispatch_make_pyobj_dispatch_fns(
-            self._handle,
-            self._cpp_dispatch_handle,
-            self._handle.redispatch_boxed,
+        dispatch, redispatch, redispatch_below_autograd = (
+            torch._C._dispatch_make_pyobj_dispatch_fns(
+                self._handle,
+                self._cpp_dispatch_handle,
+                self._handle.redispatch_boxed,
+            )
         )
-        self._pyobj_dispatcher = _PyObjectDispatcher(dispatch, redispatch)
+        self._pyobj_dispatcher = _PyObjectDispatcher(
+            dispatch, redispatch, redispatch_below_autograd
+        )
         self._op = dispatch
 
     # This implements the pre-computation logic for the Python dispatcher.

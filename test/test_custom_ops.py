@@ -1366,11 +1366,72 @@ class TestCustomOp(CustomOpTestCaseBase):
             return x
 
         op = self.ns().pyobject_dispatch_redispatch_requires_keyset.default
-        with self.assertRaisesRegex(
-            TypeError,
-            "redispatch\\(\\) expected redispatch\\(keyset, \\*args, \\*\\*kwargs\\)",
-        ):
-            op._pyobj_dispatcher.redispatch()
+        for name in ("redispatch", "redispatch_below_autograd"):
+            fn = getattr(op._pyobj_dispatcher, name)
+            usage = f"{name}\\(\\) expected {name}\\(keyset, \\*args, \\*\\*kwargs\\)"
+            with self.assertRaisesRegex(TypeError, usage):
+                fn()
+            for keyset in (1, None):
+                msg = f"{name}\\(\\) expected a DispatchKeySet"
+                with self.assertRaisesRegex(TypeError, msg):
+                    fn(keyset, torch.ones(2))
+
+    @skipIfTorchDynamo("PyObject dispatch test is eager-only")
+    @skipIfCrossRef
+    def test_pyobject_redispatch_below_autograd(self):
+        lib = self.lib()
+        lib.define("pyobject_redispatch_below_autograd(Tensor x) -> Tensor")
+        autograd_excluded = []
+
+        def cpu_impl(x):
+            autograd_excluded.append(
+                torch._C._dispatch_tls_is_dispatch_key_excluded(
+                    torch._C.DispatchKey.AutogradOther
+                )
+            )
+            return x + 1
+
+        def autograd_impl(x):
+            raise AssertionError("the Autograd kernel should be skipped")
+
+        lib.impl("pyobject_redispatch_below_autograd", cpu_impl, "CPU")
+        lib.impl("pyobject_redispatch_below_autograd", autograd_impl, "Autograd")
+        op = self.ns().pyobject_redispatch_below_autograd.default
+        handed_back = []
+
+        def redispatch_boxed(keyset, *args, **kwargs):
+            handed_back.append(keyset)
+            return op._handle.redispatch_boxed(keyset, *args, **kwargs)
+
+        redispatch = torch._C._dispatch_make_pyobj_dispatch_fns(
+            op._handle, op._cpp_dispatch_handle, redispatch_boxed
+        )[2]
+
+        class TorchFunctionTensor(torch.Tensor):
+            @classmethod
+            def __torch_function__(cls, func, types, args=(), kwargs=None):
+                return super().__torch_function__(func, types, args, kwargs or {})
+
+        keyset = torch._C.DispatchKeySet(torch._C.DispatchKey.CPU) | (
+            torch._C.DispatchKeySet(torch._C.DispatchKey.AutogradCPU)
+        )
+        x = torch.ones(2)
+        sub = x.as_subclass(TorchFunctionTensor)
+        # A __torch_function__ input sends the redispatch through the C++
+        # Dispatcher, with the Autograd keys removed.
+        for arg, num_handed_back in ((x, 0), (sub, 1)):
+            autograd_excluded.clear()
+            handed_back.clear()
+            self.assertEqual(redispatch(keyset, arg), torch.full((2,), 2.0))
+            self.assertEqual(autograd_excluded, [True])
+            self.assertEqual(len(handed_back), num_handed_back)
+            for ks in handed_back:
+                self.assertFalse(ks.has(torch._C.DispatchKey.AutogradCPU))
+        self.assertFalse(
+            torch._C._dispatch_tls_is_dispatch_key_excluded(
+                torch._C.DispatchKey.AutogradOther
+            )
+        )
 
     @skipIfTorchDynamo("PyObject dispatch test is eager-only")
     def test_pyobject_dispatch_custom_op_autograd_defaults(self):
