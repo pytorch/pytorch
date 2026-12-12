@@ -3575,6 +3575,25 @@ class TestDataLoaderMultiProcessing(TestCase):
         self.labels = torch.randperm(50).repeat(2)
         self.dataset = TensorDataset(self.data, self.labels)
 
+    @parametrize(
+        "samples",
+        [
+            (([1], torch.int32), ([2**40 + 7], torch.int64)),
+            (([1], torch.uint8), ([-1], torch.int8)),
+            (([1], torch.int32), ([1.5], torch.float32)),
+            (([1.0], torch.float32), ([1e-50], torch.float64)),
+            ((1, torch.int32), (2**40 + 7, torch.int64)),
+        ],
+    )
+    @parametrize("reverse", [False, True])
+    def test_default_collate_mixed_tensor_dtypes(self, samples, reverse):
+        batch = [torch.tensor(value, dtype=dtype) for value, dtype in samples]
+        if reverse:
+            batch.reverse()
+        (expected,) = DataLoader(batch, batch_size=len(batch), num_workers=0)
+        (actual,) = DataLoader(batch, batch_size=len(batch), num_workers=1)
+        self.assertEqual(actual, expected, atol=0, rtol=0)
+
     @parametrize("persistent_workers", [False, True])
     @unittest.skipIf(IS_JETSON, "Not working on Jetson")
     def test_multiple_dataloaders(self, persistent_workers):
