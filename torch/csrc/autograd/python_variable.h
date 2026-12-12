@@ -93,7 +93,9 @@ struct PythonKernelArgSplit {
   size_t kwarg_only_start;
 };
 
-// `is_default(i)` says whether argument i is equal to its default.
+// `is_default(i)` says whether argument i is equal to its default; it's called
+// for any positional argument of the schema. TODO: this could be precomputed in
+// FunctionSchema, except for is_default.
 template <typename IsDefault>
 PythonKernelArgSplit splitPythonKernelArgs(
     const c10::FunctionSchema& schema,

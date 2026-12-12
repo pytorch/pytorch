@@ -7,8 +7,6 @@
 #include <ATen/native/mps/Copy.h>
 #include <ATen/native/mps/OperationUtils.h>
 #include <ATen/native/mps/kernels/Copy.h>
-#include <ATen/ops/_copy_from_and_resize_native.h>
-#include <ATen/ops/_copy_from_native.h>
 #include <ATen/ops/imag.h>
 #include <ATen/ops/neg.h>
 #include <ATen/ops/real.h>
@@ -235,6 +233,9 @@ static at::Tensor& copy_from_mps_(at::Tensor& dst_, const at::Tensor& src_, bool
   const bool direct_copy = dst_.strides() == src_.strides() && is_dense_in_storage(src_) && sameBits;
   if (!direct_copy) {
     dst = at::empty_like(dst_, LEGACY_CONTIGUOUS_MEMORY_FORMAT);
+    // The host-side copy out of the temporary at the end reads it on the CPU right away, so the GPU
+    // must have finished writing it first. Like copy_to_mps_, only a direct copy may stay in flight.
+    non_blocking = false;
   }
 
   auto storage_byte_offset = src_.storage_offset() * src_.itemsize();
@@ -438,15 +439,6 @@ at::Tensor& mps_copy_(at::Tensor& dst, const at::Tensor& src, bool non_blocking)
 }
 
 } // namespace mps
-
-Tensor _copy_from_and_resize_mps(const at::Tensor& self, const at::Tensor& dst) {
-  const_cast<Tensor&>(dst).resize_as_(self);
-  return mps::mps_copy_(const_cast<Tensor&>(dst), self, false);
-}
-
-Tensor _copy_from_mps(const at::Tensor& self, const at::Tensor& dst, bool non_blocking) {
-  return mps::mps_copy_(const_cast<Tensor&>(dst), self, non_blocking);
-}
 
 static void conj_physical_kernel_mps(TensorIteratorBase& iter) {
   lib.exec_unary_kernel(iter, "copy_conj");

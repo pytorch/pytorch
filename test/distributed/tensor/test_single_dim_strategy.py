@@ -34,6 +34,7 @@ from torch.distributed.tensor._ops._pointwise_ops import (
     _UNARY_LINEAR_RULES,
 )
 from torch.distributed.tensor._ops._tensor_ops import cat_single_dim_strategy
+from torch.distributed.tensor._ops.autogen import auto_register_op_variants
 from torch.distributed.tensor._ops.single_dim_strategy import (
     _dijkstra_expand_single_dim_strategy_to_mesh,
     _expand_single_dim_strategy_to_mesh,
@@ -53,7 +54,12 @@ from torch.distributed.tensor.placement_types import (
     _StridedShard,
     Placement,
 )
-from torch.testing._internal.common_utils import run_tests, TestCase
+from torch.testing._internal.common_utils import (
+    instantiate_parametrized_tests,
+    parametrize,
+    run_tests,
+    TestCase,
+)
 from torch.testing._internal.distributed.fake_pg import FakeStore
 
 
@@ -938,6 +944,64 @@ class TestExpandPlaceholder(TestCase):
             found_partial_strategy,
             "Expected a strategy with Partial('sum') output for mul.out",
         )
+
+    def test_out_variant_masked_output_is_not_an_input(self):
+        mesh = DeviceMesh("cpu", mesh=torch.arange(4))
+        x_meta = TensorMeta(torch.Size([8, 4]), (4, 1), torch.float32)
+        v_meta = TensorMeta(torch.Size([8, 2]), (2, 1), torch.float32)
+        i_meta = TensorMeta(torch.Size([8, 2]), (2, 1), torch.int64)
+        x = DTensorSpec(mesh, (Shard(0),), x_meta)
+        values = DTensorSpec(mesh, (Shard(0),), v_meta)
+        indices = DTensorSpec(mesh, (Replicate(),), i_meta)
+        op_schema = OpSchema(
+            torch.ops.aten.topk.values,
+            (OpStrategy([OpSpec(x)]), 2),
+            {
+                "values": OpStrategy([OpSpec(values)]),
+                "indices": OpStrategy([OpSpec(indices)]),
+            },
+        )
+        # [values, indices, self, values_out, indices_out], indices is masked off
+        rule = [Shard(0), None, Shard(0), Shard(0), None]
+        result = expand_to_full_mesh_op_strategy(
+            mesh, op_schema, [rule], output_tensor_meta=(v_meta, i_meta), input_index=2
+        )
+        (strategy,) = result.strategies
+        self.assertEqual(len(strategy.input_specs), 2)
+        self.assertEqual(strategy.output_specs[1].placements, indices.placements)
+
+    def test_replication_rule_keeps_slots_that_every_rule_leaves_none(self):
+        rules = [[Shard(0), None, Shard(0), None]]
+        rules = _insert_single_dim_replication_strategy(rules, 2, 2)
+        self.assertEqual(rules[0], [Replicate(), None, Replicate(), None])
+
+    def test_out_variant_masked_outputs_leave_out_args_unchanged(self):
+        x = TensorMeta(torch.Size([4, 8, 3]), (24, 3, 1), torch.float32)
+        vec = TensorMeta(torch.Size([8]), (1,), torch.float32)
+        metas = (x, vec, vec)
+        shard_rule = (Shard(1), Shard(0), Shard(0))
+        masks = ([True, False, False], [False, True, True], [True, False, True])
+        masks += ([False, False, False],)
+        for mesh_shape, mask in product(((4,), (2, 2)), masks):
+            with self.subTest(mesh_shape=mesh_shape, mask=mask):
+                mesh = DeviceMesh("cpu", mesh=torch.arange(4).reshape(mesh_shape))
+                pad = (Replicate(),) * (mesh.ndim - 1)
+                # Masked outputs leave their out args alone, any placement works.
+                plcs = [p if m else Replicate() for p, m in zip(shard_rule, mask)]
+                outs = [DTensorSpec(mesh, (p, *pad), m) for p, m in zip(plcs, metas)]
+                inputs = [DTensorSpec(mesh, (Shard(1), *pad), x)] * 2
+                inputs += [DTensorSpec(mesh, (Shard(0), *pad), vec)] * 5
+                op_schema = OpSchema(
+                    torch.ops.aten.native_batch_norm_backward.out,
+                    (*inputs, True, 1e-5, mask),
+                    {f"out{i}": spec for i, spec in enumerate(outs)},
+                )
+                sharding_prop = DTensor._op_dispatcher.sharding_propagator
+                result = sharding_prop.propagate_op_sharding_non_cached(op_schema)
+                self.assertEqual(
+                    [s.placements for s in result.output_spec],
+                    [s.placements for s in outs],
+                )
 
     def test_expand_multi_output_strategy(self):
         """Test expanding single-dim strategies for multi-output ops.
@@ -2144,12 +2208,111 @@ class TestSingleDimStrategyRegistration(TestCase):
             _valid_grouped_mm_strides,
         )
 
-        # Only grouped_mm.out gets its base filter. argmax.out has no filter, so x
-        # can be redistributed to Shard(1) to match out.
+        # argmax.out uses normal redistribution, so x can be redistributed
+        # to Shard(1) to match out.
         mesh = DeviceMesh("cpu", torch.arange(self.world_size))
         x = distribute_tensor(torch.randn(8, 16), mesh, [Shard(0)])
         out = distribute_tensor(torch.empty(16, dtype=torch.long), mesh, [Shard(0)])
         self.assertIs(torch.argmax(x, 0, out=out), out)
+
+    @patch.dict(
+        "torch.distributed.tensor._api.DTensor._op_dispatcher.sharding_propagator.op_single_dim_strategy_funcs",
+        clear=True,
+    )
+    @patch.dict(
+        "torch.distributed.tensor._api.DTensor._op_dispatcher.sharding_propagator.op_to_schema_info_for_single_dim_strategy",
+        clear=True,
+    )
+    def test_auto_registered_variants_inherit_filter(self):
+        aten = torch.ops.aten
+
+        def keep_all(mesh, op_schema, input_specs, output_specs):
+            return True
+
+        for base in (aten.add.Tensor, aten._native_batch_norm_legit.default):
+            register_single_dim_strategy(base, full_mesh_strategy_filter=keep_all)(
+                lambda op, args_schema, kwargs_schema: []
+            )
+        auto_register_op_variants()
+
+        registry = (
+            DTensor._op_dispatcher.sharding_propagator.op_single_dim_strategy_funcs
+        )
+        inplace, out = aten.add_.Tensor, aten.add.out
+        functional = aten._native_batch_norm_legit_functional.default
+        for variant in (inplace, out, functional):
+            self.assertIs(registry[variant].full_mesh_strategy_filter, keep_all)
+
+    @parametrize("spatial_rank", [2, 3])
+    @parametrize("batched", [False, True])
+    @parametrize("backward", [False, True])
+    def test_pooling_variant_empty_shard_filter(self, spatial_rank, batched, backward):
+        mesh = DeviceMesh("cpu", torch.arange(self.world_size))
+        shape = (self.world_size - 1, *((2,) if batched else ()), *(4,) * spatial_rank)
+        x = torch.empty(shape)
+        pooled = torch.empty(*shape[:-spatial_rank], *(2,) * spatial_rank)
+
+        def spec(tensor):
+            meta = TensorMeta(tensor.shape, tensor.stride(), tensor.dtype)
+            return DTensorSpec(mesh, (Shard(0),), meta)
+
+        x_spec, pooled_spec = spec(x), spec(pooled)
+        stem = f"avg_pool{spatial_rank}d"
+        packet = getattr(torch.ops.aten, f"{stem}_backward" if backward else stem)
+        out_name = "grad_input" if backward else "out"
+        output = x_spec if backward else pooled_spec
+        inputs = [pooled_spec, x_spec] if backward else [x_spec]
+        kernel = [2] * spatial_rank
+        options = (
+            (kernel, kernel, [0] * spatial_rank, False, True, None)
+            if backward
+            else (kernel,)
+        )
+        args = (*inputs, *options)
+        registry = (
+            DTensor._op_dispatcher.sharding_propagator.op_single_dim_strategy_funcs
+        )
+        # Backward expansion prunes these undersized shards before this filter runs.
+        for op in (packet.default, getattr(packet, out_name)):
+            kwargs = {} if op is packet.default else {out_name: output}
+            schema = OpSchema(op, args, kwargs)
+            candidate_inputs = [*inputs, output] if kwargs else inputs
+            strategy_filter = registry[op].full_mesh_strategy_filter
+            self.assertIsNotNone(strategy_filter)
+            self.assertEqual(
+                strategy_filter(mesh, schema, candidate_inputs, output), batched
+            )
+
+    def test_auto_registered_variant_keeps_base_filter(self):
+        aten = torch.ops.aten
+        registry = (
+            DTensor._op_dispatcher.sharding_propagator.op_single_dim_strategy_funcs
+        )
+        for variant, base in (
+            (aten.mean.dtype_out, aten.mean.default),
+            (aten.argmax.out, aten.argmax.default),
+            (aten.argmin.out, aten.argmin.default),
+            (aten.convolution.out, aten.convolution.default),
+            (aten.convolution_backward.out, aten.convolution_backward.default),
+            (aten.max.unary_out, aten.max.default),
+            (aten.min.unary_out, aten.min.default),
+            (aten.pixel_shuffle.out, aten.pixel_shuffle.default),
+            (aten.pixel_unshuffle.out, aten.pixel_unshuffle.default),
+            (aten.avg_pool2d.out, aten.avg_pool2d.default),
+            (aten.avg_pool2d_backward.grad_input, aten.avg_pool2d_backward.default),
+            (aten.max_pool2d_with_indices.out, aten.max_pool2d_with_indices.default),
+            (aten.upsample_nearest2d.out, aten.upsample_nearest2d.default),
+            (
+                aten.upsample_nearest2d_backward.grad_input,
+                aten.upsample_nearest2d_backward.default,
+            ),
+        ):
+            base_filter = registry[base].full_mesh_strategy_filter
+            self.assertIsNotNone(base_filter)
+            self.assertIs(registry[variant].full_mesh_strategy_filter, base_filter)
+
+
+instantiate_parametrized_tests(TestSingleDimStrategyRegistration)
 
 
 if __name__ == "__main__":
