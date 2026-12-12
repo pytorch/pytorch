@@ -2795,6 +2795,59 @@ class TestFlexAttention(InductorTestCase):
 
     @supported_platform
     @skip_on_cpu
+    @largeTensorTest("8GB", "cuda")
+    @common_utils.parametrize("kv_major", [False, True])
+    @temp_float32_matmul_precision("highest")
+    def test_captured_buffer_over_int32_numel_backward(self, device, kv_major):
+        # The captured table has more than 2**31 elements, so the kernels index with int64. The query and key
+        # offsets that come from the int32 block indices must be int64 too, or table[q_idx, kv_idx] wraps.
+        L, W, D, last = 46464, 1024, 16, 128
+        q, k, v = (
+            torch.randn(1, 1, L, D, device=device, requires_grad=True) for _ in range(3)
+        )
+        pos = torch.arange(L, device=device)
+        table = ((pos[:, None] - pos[None, :]) % 101).to(torch.int8)
+        if kv_major:
+            table = table.t().contiguous()
+
+        def score_mod(score, b, h, q_idx, kv_idx):
+            value = table[kv_idx, q_idx] if kv_major else table[q_idx, kv_idx]
+            return score + value.to(score.dtype) * 1e-3
+
+        def sliding_window(b, h, q_idx, kv_idx):
+            return (q_idx >= kv_idx) & (q_idx - kv_idx < W)
+
+        block_mask = create_block_mask(sliding_window, 1, 1, L, L, device=device)
+        out = torch.compile(flex_attention)(
+            q, k, v, score_mod=score_mod, block_mask=block_mask
+        )
+        grad = torch.zeros_like(out)
+        grad[..., L - last :, :] = torch.randn(last, D, device=device)
+        out.backward(grad)
+
+        # Only the last queries get a gradient, so the reference covers them and the keys they see.
+        qi = pos[L - last :]
+        kj = pos[L - last - W :]
+        q_ref, k_ref, v_ref = (
+            t.detach()[0, 0, idx].double().requires_grad_()
+            for t, idx in ((q, qi), (k, kj), (v, kj))
+        )
+        scores = q_ref @ k_ref.T / D**0.5 + ((qi[:, None] - kj) % 101).double() * 1e-3
+        keep = (qi[:, None] >= kj) & (qi[:, None] - kj < W)
+        ref = torch.softmax(scores.masked_fill(~keep, float("-inf")), -1) @ v_ref
+        ref.backward(grad[0, 0, qi].double())
+        for actual, expected in (
+            (out[0, 0, qi], ref),
+            (q.grad[0, 0, qi], q_ref.grad),
+            (k.grad[0, 0, kj], k_ref.grad),
+            (v.grad[0, 0, kj], v_ref.grad),
+        ):
+            torch.testing.assert_close(
+                actual.double(), expected.detach(), atol=2e-5, rtol=2e-5
+            )
+
+    @supported_platform
+    @skip_on_cpu
     @common_utils.parametrize(
         "trailing_shape,trailing_indices",
         [((1,), (0,)), ((4,), (2,)), ((2, 3), (1, 2))],
