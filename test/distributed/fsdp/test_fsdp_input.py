@@ -1,5 +1,6 @@
 # Owner(s): ["oncall: distributed"]
 import sys
+import unittest
 
 import torch
 from torch import distributed as dist
@@ -34,6 +35,16 @@ if TEST_WITH_DEV_DBG_ASAN:
 
 class TestInput(FSDPTestContinuous):
     hw_classification = HardwareClassification.ACCELERATOR
+
+    @classmethod
+    def setUpClass(cls):
+        accelerator = torch.accelerator.current_accelerator()
+        if torch.device(cls.device_type) != accelerator:
+            raise unittest.SkipTest(
+                f"FSDP workers use the current accelerator ({accelerator}), "
+                f"but this test targets {cls.device_type}"
+            )
+        super().setUpClass()
 
     @property
     def world_size(self):
