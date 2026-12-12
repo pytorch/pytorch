@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -135,6 +136,21 @@ class TORCH_API Store : public torch::CustomClassHolder {
   }
 
  protected:
+  static int64_t checkedAddValue(
+      const std::vector<uint8_t>& value,
+      int64_t delta) {
+    if (value.empty()) {
+      return delta;
+    }
+    const auto* data = reinterpret_cast<const char*>(value.data());
+    const int64_t previous = std::stoll(std::string(data, value.size()));
+    if ((delta > 0 && previous > std::numeric_limits<int64_t>::max() - delta) ||
+        (delta < 0 && previous < std::numeric_limits<int64_t>::min() - delta)) {
+      C10_THROW_ERROR(DistStoreError, "Store::add result is outside int64 range");
+    }
+    return previous + delta;
+  }
+
   std::chrono::milliseconds timeout_;
 };
 
