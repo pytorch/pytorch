@@ -864,7 +864,7 @@ class TestCustomOp(CustomOpTestCaseBase):
                 return op._handle.redispatch_boxed(*args)
 
             return torch._C._dispatch_make_pyobj_dispatch_fns(
-                op._handle, cpp_dispatch, redispatch_boxed
+                op._handle, cpp_dispatch, redispatch_boxed, op
             )[0]
 
         def call(fn, args):
@@ -1404,7 +1404,7 @@ class TestCustomOp(CustomOpTestCaseBase):
             return op._handle.redispatch_boxed(keyset, *args, **kwargs)
 
         redispatch = torch._C._dispatch_make_pyobj_dispatch_fns(
-            op._handle, op._cpp_dispatch_handle, redispatch_boxed
+            op._handle, op._cpp_dispatch_handle, redispatch_boxed, op
         )[2]
 
         class TorchFunctionTensor(torch.Tensor):
@@ -1500,6 +1500,83 @@ class TestCustomOp(CustomOpTestCaseBase):
         expected = x.abs()
         with TorchRefsMode():
             self.assertEqual(torch._refs.abs(x), expected)
+
+    @skipIfTorchDynamo("PyObject dispatch test is eager-only")
+    def test_pyobject_dispatch_torch_function_handoff(self):
+        # __torch_function__ handlers must see the same call, and the caller
+        # the same result, whether or not the op uses PyObject dispatch.
+        lib = self.lib()
+        lib.define(
+            "torch_function_handoff(Tensor x, Tensor[] ys, *, int k=0) -> Tensor"
+        )
+        lib.impl("torch_function_handoff", lambda x, ys, k=0: x + k, "CPU")
+        lib.impl("torch_function_handoff", torch.library.fallthrough_kernel, "Autograd")
+        op = self.ns().torch_function_handoff.default
+        seen = []
+
+        def record(func, types, args, kwargs):
+            tensor_ids = pytree.tree_map_only(torch.Tensor, id, (args, kwargs))
+            seen.append((func, types, tensor_ids))
+
+        class RecordingMode(torch.overrides.TorchFunctionMode):
+            def __torch_function__(self, func, types, args=(), kwargs=None):
+                record(func, types, args, kwargs)
+                return func(*args, **(kwargs or {}))
+
+        class RecordingTensor(torch.Tensor):
+            @classmethod
+            def __torch_function__(cls, func, types, args=(), kwargs=None):
+                record(func, types, args, kwargs)
+                with torch._C.DisableTorchFunctionSubclass():
+                    return func(*args, **(kwargs or {}))
+
+        sentinel = object()
+
+        class ConstantMode(torch.overrides.TorchFunctionMode):
+            def __torch_function__(self, func, types, args=(), kwargs=None):
+                return sentinel
+
+        class NotImplementedMode(torch.overrides.TorchFunctionMode):
+            def __torch_function__(self, func, types, args=(), kwargs=None):
+                return NotImplemented
+
+        x = torch.ones(2)
+        sub = torch.ones(2).as_subclass(RecordingTensor)
+        # The number of handler calls: under the mode, the mode's call
+        # reaches the subclass's handler too.
+        calls = [
+            (RecordingMode, (x, [x]), {}, 1),
+            (RecordingMode, (x, [x]), {"k": 2}, 1),
+            (contextlib.nullcontext, (x, [sub]), {}, 1),
+            (contextlib.nullcontext, (sub, [x]), {"k": 1}, 1),
+            (RecordingMode, (x,), {"ys": [sub]}, 2),
+        ]
+        for mode, args, kwargs, num_handler_calls in calls:
+            results = []
+            for enabled in (False, True):
+                op._enable_pyobj_dispatch(enabled)
+                seen.clear()
+                with mode():
+                    out = op(*args, **kwargs)
+                results.append((list(seen), type(out), out))
+            msg = f"{mode} {args} {kwargs}"
+            # == checks the containers' types too.
+            self.assertTrue(results[0][0] == results[1][0], msg=msg)
+            self.assertEqual(results[0][1:], results[1][1:], msg=msg)
+            self.assertEqual(len(results[1][0]), num_handler_calls, msg=msg)
+
+        # The two paths name the op differently; the fast path names the
+        # OpOverload, which also shows that the handoff took it.
+        op_name = f"torch._ops.{self.test_ns}.torch_function_handoff.default"
+        names = {False: ".*torch_function_handoff", True: re.escape(op_name)}
+        for enabled in (False, True):
+            op._enable_pyobj_dispatch(enabled)
+            with ConstantMode():
+                self.assertIs(op(x, [x]), sentinel)
+            msg = f"Multiple dispatch failed for '{names[enabled]}'"
+            with self.assertRaisesRegex(TypeError, msg):
+                with NotImplementedMode():
+                    op(x, [x])
 
     @skipIfTorchDynamo("PyObject dispatch test is eager-only")
     def test_pyobject_dispatch_respects_torch_function_redispatch(self):
