@@ -2656,12 +2656,8 @@ class InstructionTranslatorBase(
         try:
             val = it.next_variable(self)
             self.push(val)
-        except (
-            StopIteration,
-            exc.ObservedUserStopIteration,
-            exc.ObservedIndexError,
-        ) as e:
-            if isinstance(e, (exc.ObservedUserStopIteration, exc.ObservedIndexError)):
+        except (StopIteration, exc.ObservedUserStopIteration) as e:
+            if isinstance(e, exc.ObservedUserStopIteration):
                 exc.handle_observed_exception(self)
 
             if sys.version_info >= (3, 12):
