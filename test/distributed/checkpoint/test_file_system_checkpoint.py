@@ -2,8 +2,10 @@
 
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
+import unittest
 
 import torch
 import torch.distributed as dist
@@ -23,6 +25,7 @@ from torch.distributed.checkpoint import (
 )
 from torch.distributed.checkpoint._extension import ZStandard
 from torch.distributed.checkpoint.default_planner import DefaultSavePlanner
+from torch.testing._internal.common_cuda import TEST_MULTIGPU
 from torch.testing._internal.common_distributed import (
     MultiProcContinuousTest,
     requires_accelerator_dist_backend,
@@ -166,6 +169,55 @@ class TestDistributedStateDictSaveLoad(TestCase):
             )
 
             assert_state_dict_equal(self, state_dict_to_load_to, state_dict_to_save)
+
+
+@unittest.skipIf(not TEST_MULTIGPU, "requires 2 GPUs")
+class TestAsyncSaveDevice(TestCase):
+    def _run(self, script: str) -> None:
+        subprocess.check_output(
+            [sys.executable, "-c", script], stderr=subprocess.STDOUT
+        )
+
+    def test_async_save_does_not_create_context_on_device_0(self) -> None:
+        self._run(
+            """
+import tempfile
+import torch
+import torch.distributed.checkpoint as dcp
+from torch.distributed.checkpoint.staging import DefaultStager, StagingOptions
+
+torch.cuda.set_device(1)
+state_dict = {"w": torch.ones(4, 2, device="cuda:1")}
+stager = DefaultStager(StagingOptions(True, False, False, False))
+with tempfile.TemporaryDirectory() as path:
+    dcp.async_save(state_dict, checkpoint_id=path + "/a").result()
+    dcp.async_save(
+        state_dict, checkpoint_id=path + "/b", async_stager=stager
+    ).result()
+stager.close()
+assert torch._C._cuda_hasPrimaryContext(1)
+assert not torch._C._cuda_hasPrimaryContext(0), "context created on cuda:0"
+"""
+        )
+
+    def test_checkpoint_process_uses_caller_device(self) -> None:
+        self._run(
+            """
+import torch
+import torch.distributed as dist
+from torch.distributed.checkpoint._async_process_executor import (
+    _ProcessGroupInitInfo,
+)
+from torch.testing._internal.common_utils import find_free_port
+
+torch.cuda.set_device(1)
+dist.init_process_group(
+    "gloo", init_method=f"tcp://127.0.0.1:{find_free_port()}", rank=0, world_size=1
+)
+assert _ProcessGroupInitInfo().device_index == 1
+dist.destroy_process_group()
+"""
+        )
 
 
 class _CheckpointContinuousTest(MultiProcContinuousTest):

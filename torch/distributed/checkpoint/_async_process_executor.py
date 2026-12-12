@@ -10,6 +10,7 @@ from enum import Enum
 from typing import Any
 from uuid import uuid4
 
+import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 from torch.distributed import PrefixStore, TCPStore
@@ -63,6 +64,7 @@ class _ProcessGroupInitInfo:
     use_prefix_store: bool
     disable_automatic_gc: bool
     disable_manual_gc: bool
+    device_index: int | None
 
     def __init__(self, process_group: dist.ProcessGroup | None = None):
         self.local_rank = dist.get_node_local_rank(fallback_rank=0)
@@ -73,6 +75,11 @@ class _ProcessGroupInitInfo:
             os.environ.get("DCP_DISABLE_AUTOMATIC_GC", "0") == "1"
         )
         self.disable_manual_gc = os.environ.get("DCP_DISABLE_MANUAL_GC", "0") == "1"
+        self.device_index = (
+            torch.accelerator.current_device_index()
+            if torch.accelerator.is_available()
+            else None
+        )
 
         # Let coordinator rank find a port on the localhost.
         # Broadcast the (master_addr, port) to all ranks; each rank in the
@@ -248,6 +255,11 @@ class _AsyncCheckpointProcess:
         # Only needs to execute once during the lifetime of the checkpoint background process.
         try:
             _init_logger(pg_init_info.global_rank)
+
+            # A new process starts on device 0. Use the trainer's device, so
+            # ranks that use another device don't create a context on device 0.
+            if pg_init_info.device_index is not None:
+                torch.accelerator.set_device_index(pg_init_info.device_index)
 
             # Setup environment variables for process group initialization.
             os.environ["TORCHELASTIC_USE_AGENT_STORE"] = "False"
