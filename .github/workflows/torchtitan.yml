@@ -68,9 +68,12 @@ jobs:
       cuda-arch-list: '8.0 8.9 9.0 10.0'
       build-additional-packages: "torchao"
       # torchtitan_h100_integration disabled pending runner availability
+      # torchtitan_models_integration: torchtitan's model golden losses (dense and MoE) with
+      # Fake PG on 1 GPU, so a commit that changes their numerics shows here.
       test-matrix: |
         { include: [
-          { config: "torchtitan_features_integration", shard: 1, num_shards: 1, runner: "mt-l-x86aavx2-189-704-a10g-8" }
+          { config: "torchtitan_features_integration", shard: 1, num_shards: 1, runner: "mt-l-x86aavx2-189-704-a10g-8" },
+          { config: "torchtitan_models_integration", shard: 1, num_shards: 1, runner: "mt-l-x86aavx2-11-41-a10g" }
         ]}
       python-version: "3.12"
       compiler: gcc11
