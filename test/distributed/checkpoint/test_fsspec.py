@@ -35,11 +35,13 @@ from torch.distributed.checkpoint.state_dict_loader import _load_state_dict_from
 from torch.distributed.checkpoint.utils import CheckpointException
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 from torch.distributed.fsdp.fully_sharded_data_parallel import StateDictType
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_distributed import (
     requires_accelerator_dist_backend,
     skip_if_lt_x_gpu,
 )
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
@@ -50,10 +52,6 @@ from torch.testing._internal.distributed._shard.sharded_tensor import (
     with_comms,
 )
 from torch.testing._internal.distributed.checkpoint_utils import with_temp_dir
-
-
-device_type = acc.type if (acc := torch.accelerator.current_accelerator()) else "cpu"
-BACKEND = torch.distributed.get_default_backend_for_device(device_type)
 
 
 class _AsyncMemoryFileSystem(fsspec.asyn.AsyncFileSystem):
@@ -96,15 +94,18 @@ class MyTestModule(torch.nn.Module):
 
 
 class TestFSSpec(ShardedTensorTestBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @property
     def world_size(self) -> int:
         return 2
 
-    @with_comms(backend=BACKEND, init_rpc=False)
-    @requires_accelerator_dist_backend()
+    @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_if_lt_x_gpu(2)
+    @with_comms(init_rpc=False)
     @with_temp_dir
-    def test_fsspec(self):
+    def test_fsspec(self, device):
+        device_type = torch.device(device).type
         CHECKPOINT_DIR = self.temp_dir
 
         model = FSDP(MyTestModule().to(device_type))
@@ -174,11 +175,11 @@ class TestFSSpec(ShardedTensorTestBase):
             opt_at(optim, 0)["exp_avg_sq"], opt_at(optim_2, 0)["exp_avg_sq"]
         )
 
-    @with_comms(backend=BACKEND, init_rpc=False)
-    @requires_accelerator_dist_backend()
+    @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_if_lt_x_gpu(2)
+    @with_comms(init_rpc=False)
     @with_temp_dir
-    def test_overwrite(self):
+    def test_overwrite(self, device):
         t1, t2 = torch.randn(10), torch.randn(10)
 
         dcp.save(
@@ -203,6 +204,8 @@ class TestFSSpec(ShardedTensorTestBase):
 
 @instantiate_parametrized_tests
 class TestFileSystem(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     @with_temp_dir
     def test_remove_on_fail(self):
         fs = _FileSystem()
@@ -1156,6 +1159,13 @@ class TestFileSystem(TestCase):
                     no_dist=True,
                 )
 
+
+instantiate_device_type_tests(
+    TestFSSpec,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
+)
 
 if __name__ == "__main__":
     run_tests()
