@@ -697,7 +697,7 @@ class TestTorchDlPackDevice(TestCase):
                 }
             }
 
-            // Test 3: managed_tensor_from_py_object_no_sync
+            { std::string error_kind; auto set_error = [](void* ctx, const char* kind, const char* message) { *static_cast<std::string*>(ctx) = kind; }; DLTensor bad_prototype{}; bad_prototype.device.device_type = static_cast<DLDeviceType>(9999); bad_prototype.device.device_id = 0; bad_prototype.ndim = 1; int64_t bad_shape[1] = {1}; bad_prototype.shape = bad_shape; bad_prototype.dtype.code = kDLFloat; bad_prototype.dtype.bits = 32; bad_prototype.dtype.lanes = 1; DLManagedTensorVersioned* bad_out = nullptr; int bad_result = api->managed_tensor_allocator(&bad_prototype, &bad_out, &error_kind, set_error); TORCH_CHECK(bad_result == -1, "Allocator should fail for an unsupported device"); TORCH_CHECK(bad_out == nullptr); TORCH_CHECK(error_kind == "BufferError", "expected BufferError, got ", error_kind); } // Test 3: managed_tensor_from_py_object_no_sync
             {
                 std::unique_ptr<PyObject, decltype(&Py_DecRef)> py_obj(
                     THPVariable_Wrap(tensor), &Py_DecRef);
