@@ -184,6 +184,15 @@ class PagedAttention:
             self.page_table[batch_idx], 1, logical_block_idx.to(torch.int64)
         ).to(torch.int32)  # [B, S]
 
+        # Unreserved logical pages map to -1. Without this check the negative
+        # address wraps around and silently overwrites the last physical page.
+        # _assert_async avoids a device-to-host sync on every assign.
+        torch._assert_async(
+            (physical_block_idx >= 0).all(),
+            "PagedAttention.assign: input_pos refers to a logical page that has "
+            "not been reserved for this batch index; call reserve() first.",
+        )
+
         addr = (physical_block_idx * self.page_size + logical_block_offset).view(
             -1
         )  # [B*S]

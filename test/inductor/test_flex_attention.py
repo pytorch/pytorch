@@ -11059,6 +11059,30 @@ class TestPagedAttention(InductorTestCase):
         self.assertEqual(len(paged_cache.empty_pages), n_pages)
 
     @supported_platform
+    def test_assign_unreserved_page_raises(self, device):
+        if not device.startswith("cpu"):
+            self.skipTest("device-side asserts are not raised as RuntimeError")
+        n_pages, page_size, H, D = 4, 4, 2, 8
+        paged_cache = self.allocate_page_cache(n_pages, page_size, device=device)
+        # Only the first logical page of batch 0 is reserved.
+        paged_cache.reserve(
+            torch.tensor([0], device=device), torch.tensor([page_size], device=device)
+        )
+
+        k_cache = torch.zeros(1, H, n_pages * page_size, D, device=device)
+        v_cache = torch.zeros(1, H, n_pages * page_size, D, device=device)
+        batch_idx = torch.tensor([0], device=device)
+        # Positions in logical page 1, which has not been reserved.
+        input_pos = torch.arange(page_size, 2 * page_size, device=device).view(1, -1)
+        k = torch.ones(1, H, page_size, D, device=device)
+        v = torch.ones(1, H, page_size, D, device=device)
+
+        with self.assertRaisesRegex(RuntimeError, "has not been reserved"):
+            paged_cache.assign(batch_idx, input_pos, k, v, k_cache, v_cache)
+        self.assertEqual(k_cache, torch.zeros_like(k_cache))
+        self.assertEqual(v_cache, torch.zeros_like(v_cache))
+
+    @supported_platform
     def test_convert_logical_block_mask(self, device):
         n_pages, page_size, max_batch_size, max_seq_len = 8, 128, 2, 512
         paged_cache = PagedAttention(n_pages, page_size, max_batch_size, device=device)
