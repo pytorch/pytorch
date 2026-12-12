@@ -148,6 +148,11 @@ including graphs the consumer did not build. Registering a hook is the opt-in an
 API -- the graph fires them; with none registered they are no-ops. Each has a per-graph
 counterpart on {class}`torch.cuda.CUDAGraph`. Live in `torch.cuda.graphs`.
 
+{func}`torch.cuda.graphs.rewrite_small_memsets` returns a ready-made capture-end hook. It
+replaces small memset nodes -- what `zero_()` on a small dense tensor records -- with
+fill-kernel nodes, which can replay faster inside a graph of kernels. It is opt-in: register
+it on the graphs, or globally in the application, that were measured to benefit.
+
 ```{eval-rst}
 .. currentmodule:: torch.cuda.graphs
 .. autosummary::
@@ -160,6 +165,7 @@ counterpart on {class}`torch.cuda.CUDAGraph`. Live in `torch.cuda.graphs`.
     register_graph_replay_start_hook
     register_graph_replay_end_hook
     register_graph_destroy_hook
+    rewrite_small_memsets
 
 .. currentmodule:: torch.cuda
 ```
