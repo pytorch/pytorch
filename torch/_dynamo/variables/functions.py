@@ -1151,6 +1151,11 @@ class UserFunctionVariable(BaseUserFunctionVariable):
 
         if not (is_tree_map or is_tree_map_with_path):
             return None
+        # The fast path builds torch.utils._pytree key entries (SequenceKey,
+        # MappingKey, ...), while optree passes raw keys and
+        # torch.utils._cxx_pytree does not support key paths at all.
+        if is_tree_map_with_path and tree_map_fn.get_module() != "torch.utils._pytree":
+            return None
         if {*tree_map_kwargs} - _SUPPORTED_TREE_MAP_KWARGS:
             return None
         if len(tree_map_args) < 2:
