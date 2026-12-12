@@ -2642,6 +2642,17 @@ class TritonKernelOverrides(TritonOverrides):
             cast_dtype = index_dtype
         else:
             cast_dtype = dtype
+        cast = cls.to_dtype(f"({indexing.index_str})", cast_dtype)
+        if (
+            dtype in (torch.int32, torch.int64)
+            and getattr(V.kernel, "index_dtype_placeholder", False)
+            and not V.kernel.explicit_index_dtype
+        ):
+            # Each version's source writes its own index dtype here.
+            written = f".to({triton_type(cast_dtype)})"
+            if not cast.endswith(written):
+                raise AssertionError(f"unexpected index_expr cast {cast}")
+            cast = cast[: -len(written)] + f".to({V.kernel.index_dtype})"
         # to_dtype(..., use_compute_types=True) emits the Triton compute type
         # for cast_dtype, so the CSE metadata must be derived from that same
         # dtype.  For example, float16 requests emit tl.float32 when compute
@@ -2649,10 +2660,13 @@ class TritonKernelOverrides(TritonOverrides):
         output_dtype = upcast_compute_type(cast_dtype)
         var = V.kernel.cse.generate(
             V.kernel.compute,
-            cls.to_dtype(f"({indexing.index_str})", cast_dtype),
+            cast,
             dtype=output_dtype,
             bounds=get_bounds_index_expr(expr),
             shape=shape,
+            index_dtype_derived=dtype in (torch.int32, torch.int64)
+            and getattr(V.kernel, "index_dtype_placeholder", False)
+            and not V.kernel.explicit_index_dtype,
         )
 
         var.mask_vars = indexing.mask_vars
@@ -2669,10 +2683,13 @@ class TritonKernelOverrides(TritonOverrides):
         V.kernel._index_dtype = (
             dtype if dtype in (torch.int32, torch.int64) else torch.int64
         )
+        explicit = V.kernel.explicit_index_dtype
+        V.kernel.explicit_index_dtype = True
         try:
             var = cls.index_expr(expr, dtype)
         finally:
             V.kernel._index_dtype = real_index_dtype
+            V.kernel.explicit_index_dtype = explicit
         if real_index_dtype != dtype or var.dtype != dtype:
             index_var = var
             var = V.kernel.cse.generate(
@@ -8704,7 +8721,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             add_constexpr_arg("NUM_STAGES")
 
         triton_meta_signature = signature_to_meta(
-            signature, size_dtype=self.index_dtype, argdefs=argdefs
+            signature,
+            size_dtype=self.dtype_to_str(self.get_index_dtype_as_torch_dtype()),
+            argdefs=argdefs,
         )
         triton_meta: TritonMeta = cast(
             TritonMeta,
@@ -8856,7 +8875,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 )
             )
 
-        return code.getvalue()
+        return self.render_index_dtype(code.getvalue())
 
     @staticmethod
     def _get_persistent_RBLOCK(rnumel):
@@ -9053,7 +9072,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
 
     def index_dtype_suffix(self) -> str:
         """Return the suffix that casts an int32 tl.arange to the index dtype."""
-        return f".to({self.index_dtype})" if self.index_dtype != "tl.int32" else ""
+        return self.index_dtype_cast()
 
     def iteration_ranges_ranges_code(self, entry: IterationRangesRoot) -> str:
         if entry.tensor_dim is None:
@@ -9113,9 +9132,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             key = f"tl.program_id({reversed_pid_map[entry.grid_dim]})"
 
         pid = entry.pid_cache.get(key, key)
-        if self.index_dtype != "tl.int32":
-            return f"{pid}.to({self.index_dtype})"
-        return pid
+        return f"{pid}{self.index_dtype_cast()}"
 
     def needs_yz_grid_overflow(self, entry: IterationRangesRoot) -> bool:
         # Combo kernels use flattened dispatch where y_pid_offset is computed

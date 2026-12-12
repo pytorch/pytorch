@@ -1323,6 +1323,9 @@ class TestInductorDynamic(DynamicShapesTestCase):
 
     @onlyAccelerator
     @parametrize("persistent_version", ["int32", "int64"])
+    # The two versions make different choices here, which needs a separate int64
+    # body.
+    @config.patch(dual_index_dtype_shared_body=False)
     def test_dual_index_dtype_same_buffers(self, device, persistent_version):
         """The int32 and int64 kernels can make different reduction choices, forced
         here: only one of them may be persistent. The looped one writes y to memory
@@ -1488,6 +1491,9 @@ else:
 
     @onlyAccelerator
     @parametrize("persistent_version", ["int32", "int64"])
+    # The two versions make different choices here, which needs a separate int64
+    # body.
+    @config.patch(dual_index_dtype_shared_body=False)
     def test_dual_index_dtype_inplace_kept_in_registers(
         self, device, persistent_version
     ):
@@ -1597,6 +1603,9 @@ else:
 
     @onlyAccelerator
     @parametrize("cooperative_version", ["int32", "int64"])
+    # The two versions make different choices here, which needs a separate int64
+    # body.
+    @config.patch(dual_index_dtype_shared_body=False)
     def test_dual_index_dtype_workspace_in_branch(self, device, cooperative_version):
         """When only one version of a reduction is a cooperative reduction, the
         wrapper allocates its scratch workspace and semaphores as follows. The int32
@@ -1686,6 +1695,75 @@ else:
     del semaphores_cuda_0, workspace_0
 """,
             )
+
+    @onlyAccelerator
+    @parametrize("op", ["pointwise", "reduction", "argmax", "index_sum"])
+    def test_dual_index_dtype_shared_body(self, device, op):
+        """With dual_index_dtype_shared_body, the int64 version of a kernel reuses the
+        int32 version's body: the body is generated from the nodes once, and the int32
+        source is the flag-off kernel's. An argmax keeps indices in the index dtype,
+        so it generates its own int64 body. Every version is checked on both sides of
+        the lowered int32 limit."""
+        from torch._inductor.codegen.simd import SIMDScheduling
+
+        fn = {
+            "pointwise": lambda x: (x * 1.5 + x.t()).sin(),
+            "reduction": lambda x: torch.softmax(x, -1) * x.sum(0),
+            "argmax": lambda x: x.argmax(-1) + x.sum(-1).to(torch.int64),
+            "index_sum": lambda x: x
+            + torch.arange(x.numel(), device=x.device).view_as(x).sum(-1, keepdim=True),
+        }[op]
+        bodies = []
+        generate_body = SIMDScheduling.codegen_node_schedule_with_kernel
+
+        def counting(self, node_schedule, kernel):
+            bodies.append(kernel)
+            return generate_body(self, node_schedule, kernel)
+
+        def kernels(code):
+            # The kernel definitions in the output code, without their names (which
+            # carry _i32_ / _i64_ and a counter) and source file paths.
+            defs = re.findall(
+                r"@triton_heuristics\..*?\n(?=\n\n|# kernel path)",
+                code,
+                flags=re.DOTALL,
+            )
+            defs = [re.sub(r"filename=[^\n]*\n", "", d) for d in defs]
+            return [re.sub(r"triton_\w+", "KERNEL", d) for d in defs], defs
+
+        x = torch.randn(256, 256, device=device)
+        torch._dynamo.reset()
+        with config.patch(dual_index_dtype_kernels=False):
+            _, (flag_off, *_) = run_and_get_code(torch.compile(fn, dynamic=True), x)
+        torch._dynamo.reset()
+        compiled = torch.compile(fn, dynamic=True)
+        with (
+            config.patch(dual_index_dtype_kernels=True),
+            _lowered_int32_limit(),
+            unittest.mock.patch.object(
+                SIMDScheduling, "codegen_node_schedule_with_kernel", counting
+            ),
+        ):
+            actual, (code, *_) = run_and_get_code(compiled, x)
+            self.assertEqual(actual, fn(x))
+            for size in [512, 16, 300, 256]:
+                y = torch.randn(size, size, device=device)
+                with _record_launches() as launched:
+                    self.assertEqual(compiled(y), fn(y))
+                if y.numel() > _INT32_TEST_LIMIT:
+                    self.assertIn("i64", {dtype for dtype, _ in launched})
+        normalized, defs = kernels(code)
+        int64 = [n for n, d in zip(normalized, defs) if "_i64_" in d]
+        others = [n for n, d in zip(normalized, defs) if "_i64_" not in d]
+        self.assertTrue(int64)
+        if op != "argmax":
+            # The int64 versions' bodies are not generated from the nodes, and the
+            # other kernels are the flag-off ones. (arange's values are computed in
+            # int64 explicitly, not in the index dtype, so index_sum shares too.)
+            self.assertEqual(len(bodies), len(others))
+            self.assertEqual(sorted(others), sorted(kernels(flag_off)[0]))
+        else:
+            self.assertEqual(len(bodies), len(defs))
 
     @onlyAccelerator
     def test_dual_index_dtype_int64_compiled_on_first_launch(self, device):

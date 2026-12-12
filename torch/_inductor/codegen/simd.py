@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import collections
 import contextlib
+import copy
 import dataclasses
 import enum
 import functools
@@ -12,7 +13,7 @@ import math
 import operator
 import textwrap
 from collections import Counter
-from typing import Any, cast, Generic, NamedTuple, TYPE_CHECKING
+from typing import Any, cast, Generic, NamedTuple, Self, TYPE_CHECKING
 from typing_extensions import TypeVar
 from unittest.mock import patch
 
@@ -107,6 +108,14 @@ from .simd_kernel_features import (
 
 
 _MAX_INLINE_PRECOMPUTABLE_SIZE_EXPR_OPS = 64
+
+# Stand-ins for the index dtype in the code of a kernel whose body the int64 version of
+# a dual kernel reuses (SIMDKernel.index_dtype_placeholder). Each version's source
+# replaces them with its own index dtype (SIMDKernel.render_index_dtype):
+# _INDEX_DTYPE with tl.int32 or tl.int64, and _INDEX_DTYPE_CAST with nothing or
+# .to(tl.int64), the cast an int32 kernel leaves out.
+_INDEX_DTYPE = "INDUCTOR_INDEX_DTYPE"
+_INDEX_DTYPE_CAST = "INDUCTOR_INDEX_DTYPE_CAST"
 
 
 if TYPE_CHECKING:
@@ -629,10 +638,22 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
         # one: it only runs on sizes past int32, so it is tuned for those
         # (_int64_kernel_hint_overrides).
         optimization_hint_overrides: dict[sympy.Symbol, int] | None = None,
+        # Write the index dtype as a placeholder that each source fills in, so that
+        # the int64 version of this int32 kernel can reuse its body
+        # (config.dual_index_dtype_shared_body).
+        index_dtype_placeholder: bool = False,
     ) -> None:
         if pid_cache is None:
             pid_cache = {}
         super().__init__()
+        self.index_dtype_placeholder = index_dtype_placeholder
+        # True while code is generated with an explicitly requested index dtype
+        # (TritonKernelOverrides.value_expr), which is written out as is.
+        self.explicit_index_dtype = False
+        # Set when the body computes something in the index dtype that the
+        # placeholders do not cover (e.g. a reduction of index values), so that the
+        # int64 version cannot reuse it.
+        self.index_dtype_body_unshareable = False
         self.features = features
         self.mutations = features.get_mutations()
         self.body = IndentedBuffer()
@@ -796,7 +817,84 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
 
     @property
     def index_dtype(self) -> str:
+        """The index dtype as written in the kernel's code: a placeholder for the
+        index dtype of each version when the body is shared (index_dtype_placeholder),
+        else the dtype itself."""
+        if self.index_dtype_placeholder and not self.explicit_index_dtype:
+            return _INDEX_DTYPE
         return self.dtype_to_str(self.get_index_dtype_as_torch_dtype())
+
+    def index_dtype_cast(self) -> str:
+        """The cast of an int32 value to the index dtype, which an int32 kernel
+        leaves out."""
+        if self.index_dtype_placeholder and not self.explicit_index_dtype:
+            return _INDEX_DTYPE_CAST
+        if self.get_index_dtype_as_torch_dtype() == torch.int32:
+            return ""
+        return f".to({self.index_dtype})"
+
+    def render_index_dtype(self, code: str) -> str:
+        """Replace the index dtype placeholders in code with this kernel's index
+        dtype."""
+        if not self.index_dtype_placeholder:
+            return code
+        dtype = self.dtype_to_str(self.get_index_dtype_as_torch_dtype())
+        cast = (
+            ""
+            if self.get_index_dtype_as_torch_dtype() == torch.int32
+            else f".to({dtype})"
+        )
+        return code.replace(_INDEX_DTYPE_CAST, cast).replace(_INDEX_DTYPE, dtype)
+
+    def clone_with_index_dtype(
+        self,
+        index_dtype: torch.dtype,
+        optimization_hint_overrides: dict[sympy.Symbol, int] | None,
+    ) -> Self:
+        """A copy of this kernel, whose body is generated, as the version with another
+        index dtype and other hints (config.dual_index_dtype_shared_body). The copy
+        shares the body's lines, and has its own buffers, CSE state and buffer sets,
+        so that generating either kernel's source leaves the other's unchanged."""
+        if not self.index_dtype_placeholder:
+            raise AssertionError(
+                "the body must be generated with index_dtype_placeholder"
+            )
+        clone = copy.copy(self)
+        for name, value in vars(self).items():
+            if isinstance(value, IndentedBuffer):
+                buf = copy.copy(value)
+                buf._lines = list(value._lines)
+                setattr(clone, name, buf)
+            elif isinstance(value, (OrderedSet, dict, list)) and name not in (
+                "range_trees",
+                "range_tree_nodes",
+            ):
+                setattr(clone, name, copy.copy(value))
+        clone.cse = self.cse.clone()
+        clone.cse._cache = dict(self.cse._cache)
+        clone.cse.store_cache = dict(self.cse.store_cache)
+        clone.cse.reduction_cache = dict(self.cse.reduction_cache)
+        clone.cse.varname_map = dict(self.cse.varname_map)
+        clone.cse.iter_buffer_ids = copy.copy(self.cse.iter_buffer_ids)
+        clone.args = copy.copy(self.args)
+        for name, value in vars(self.args).items():
+            if isinstance(value, (dict, list)):
+                setattr(clone.args, name, copy.copy(value))
+        clone._index_dtype = index_dtype
+        clone.optimization_hint_overrides = optimization_hint_overrides
+        return clone
+
+    def can_share_index_dtype_body(self) -> bool:
+        """Whether the int64 version of this int32 kernel can reuse its body: the only
+        parts of it that depend on the index dtype are those index_dtype and
+        index_dtype_cast write (config.dual_index_dtype_shared_body)."""
+        return (
+            self.index_dtype_placeholder
+            and not self.index_dtype_body_unshareable
+            and not self.cooperative_reduction
+            and not self.mix_order_reduction
+            and self.features.get_grid_split() is None
+        )
 
     def mix_order_splits(self) -> sympy.Expr:
         """Return the number of splits per row group, each of RSPLIT_SIZE rows."""
@@ -3123,9 +3221,29 @@ def _int64_kernel_hint_overrides(
             for s, hint in hints.items()
         }
         if any(cond.xreplace(values) is sympy.false for cond in int32_conditions):
+            # Inputs that break a guard of the graph never reach this kernel. That
+            # happens when a guard already bounds the sizes, e.g. the full numel by
+            # int32 while the condition is on a smaller buffer, so that the int64
+            # version only launches past the guard; keep the example's hints then.
+            if _breaks_a_guard(values):
+                return None
             return values
         factor *= 2
     return None
+
+
+def _breaks_a_guard(values: dict[sympy.Symbol, int]) -> bool:
+    """Whether the sizes values, with the other symbols at their optimization hints,
+    fail one of the shape env's guards on those symbols. Only picks hints: installs
+    no guard."""
+    sizevars = V.graph.sizevars
+    for guard in sizevars.shape_env.guards:
+        free = guard.expr.free_symbols
+        if free & values.keys():
+            sizes = {s: values.get(s, sizevars.optimization_hint(s)) for s in free}
+            if guard.expr.xreplace(sizes) is sympy.false:
+                return True
+    return False
 
 
 class _ComboDualIndexDtypePlan(NamedTuple):
@@ -5075,6 +5193,31 @@ class SIMDScheduling(BaseScheduling):
         return merged_patches
 
     @staticmethod
+    def _can_share_index_dtype_body(kernel_features: SIMDKernelFeatures) -> bool:
+        """Whether to generate the int32 version of a dual kernel so that its int64
+        version can reuse its body (config.dual_index_dtype_shared_body). Not for
+        kernels whose body uses the index dtype beyond the index arithmetic: arg
+        reductions, scans and sorts keep indices in it, block pointers and TMA support
+        int32 only, and triton.multi_kernel builds several choices."""
+        from .triton_utils import use_block_ptr_enabled
+
+        if (
+            not config.dual_index_dtype_shared_body
+            or config.triton.multi_kernel
+            or config.triton.autotune_tensor_descriptor != "off"
+            or use_block_ptr_enabled()
+            or kernel_features.contains_op("scan")
+            or kernel_features.contains_op("sort")
+        ):
+            return False
+        return not any(
+            node.node is not None
+            and hasattr(node.node, "get_reduction_type")
+            and node.node.get_reduction_type() in ("argmax", "argmin")
+            for node in kernel_features.scheduler_nodes()
+        )
+
+    @staticmethod
     def _same_inplace_updates(kernels: list[Any]) -> bool:
         """Whether the versions make the same in-place updates, i.e. write the same
         outputs into the storage of an input that is dead after the kernel: one reuse
@@ -5179,15 +5322,30 @@ class SIMDScheduling(BaseScheduling):
             build = functools.partial(
                 self._create_node_schedule_kernel, kernel_features
             )
-            int32_kernel = build(torch.int32)
-            int64_kernel = build(torch.int64, optimization_hint_overrides=int64_hints)
+            share_body = self._can_share_index_dtype_body(kernel_features)
+            int32_kernel = build(torch.int32, index_dtype_placeholder=share_body)
+            if (
+                isinstance(int32_kernel, SIMDKernel)
+                and int32_kernel.can_share_index_dtype_body()
+            ):
+                int64_kernel = int32_kernel.clone_with_index_dtype(
+                    torch.int64, int64_hints
+                )
+            else:
+                int64_kernel = build(
+                    torch.int64, optimization_hint_overrides=int64_hints
+                )
+                # generated_kernel_count counts the kernels of the graph as with the
+                # flag off, and the int64 version is a second version of one of them.
+                # pyrefly: ignore [bad-assignment]
+                metrics.generated_kernel_count -= len(leaf_kernels(int64_kernel))
             if not self._same_inplace_updates([int32_kernel, int64_kernel]):
                 # Not expected to happen, see _same_inplace_updates; kept as a safety
                 # net. Rebuild the int64 version from the example's hints, like the
-                # int32 version. A discarded build is not a generated kernel.
+                # int32 version.
+                int64_kernel = build(torch.int64)
                 # pyrefly: ignore [bad-assignment]
                 metrics.generated_kernel_count -= len(leaf_kernels(int64_kernel))
-                int64_kernel = build(torch.int64)
                 self._check_same_graph_effects([int32_kernel, int64_kernel])
             # The int64 version is valid for every size, so it goes last. The int32
             # version, the common path, goes first: its memory is planned as with the flag
@@ -5256,6 +5414,7 @@ class SIMDScheduling(BaseScheduling):
         index_dtype: torch.dtype | None = None,
         *,
         optimization_hint_overrides: dict[sympy.Symbol, int] | None = None,
+        index_dtype_placeholder: bool = False,
     ) -> SIMDKernel | BenchmarkedMultiKernel:
         """Build step of codegen_node_schedule: pick the tiling, create the kernel
         objects (one kernel, or a multi-kernel over several leaf kernels) and generate
@@ -5289,6 +5448,8 @@ class SIMDScheduling(BaseScheduling):
                 kernel_kwargs["optimization_hint_overrides"] = (
                     optimization_hint_overrides
                 )
+            if index_dtype_placeholder:
+                kernel_kwargs["index_dtype_placeholder"] = True
             # Preserve the 3-arg call when off for out-of-tree SIMDScheduling
             # subclasses. TODO: TMA pools for the int32 and int64 versions of a kernel.
             if (
