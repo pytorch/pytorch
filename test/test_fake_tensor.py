@@ -4029,6 +4029,100 @@ class TestFakeTensorConstHandling(TestCase):
             y = torch.div(4, 4, rounding_mode="trunc")
             self.assertConst(y)
 
+    @parametrize("cpp", [False, True])
+    def test_no_real_execution_on_non_fake_inputs_for_numbers_as_tensors_ops(self, cpp):
+        if torch._functorch.config.fake_tensor_propagate_real_tensors:
+            self.skipTest("propagate_real_tensors intentionally executes real ops")
+
+        param = torch.nn.Parameter(torch.randn(4, 4, dtype=torch.bfloat16))
+        buf = torch.zeros(4, 4)
+        real_scalar = torch.nn.Parameter(torch.tensor(1.5, dtype=torch.bfloat16))
+        meta_src = torch.empty(4, 4, device="meta")
+
+        with torch._dynamo.config.patch(use_cpp_fake_tensor=cpp):
+            with (
+                patch.object(
+                    FakeTensorMode, "may_turn_const", wraps=FakeTensorMode.may_turn_const
+                ) as mock_may_turn_const,
+                FakeTensorMode(allow_non_fake_inputs=True),
+            ):
+                casted = param.float()
+                added = buf + 1
+                buf.add_(1)
+                buf.copy_(meta_src)
+                casted_scalar = real_scalar.float()
+
+            self.assertEqual(mock_may_turn_const.call_count, 0)
+            self.assertTrue(is_fake_tensor(casted))
+            self.assertEqual(casted.dtype, torch.float32)
+            self.assertEqual(casted.shape, (4, 4))
+            self.assertNotConst(casted, added, casted_scalar)
+            self.assertEqual(buf, torch.zeros(4, 4))
+
+            if not cpp:
+                # A foreign FakeTensor subclass (TorchDispatchMode spy underneath)
+                # must never have real ops dispatched into it.
+                class SpyFakeMode(FakeTensorMode):
+                    def __init__(self):
+                        super().__init__()
+                        self.ops = []
+
+                    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                        self.ops.append(func)
+                        return super().__torch_dispatch__(func, types, args, kwargs)
+
+                spy_mode = SpyFakeMode()
+                foreign_fake = spy_mode.from_tensor(
+                    torch.randn(4, 4, dtype=torch.bfloat16)
+                )
+                with FakeTensorMode(allow_non_fake_inputs=True):
+                    foreign_cast = foreign_fake.float()
+                self.assertEqual(spy_mode.ops, [])
+                self.assertTrue(is_fake_tensor(foreign_cast))
+                self.assertEqual(foreign_cast.dtype, torch.float32)
+
+            # allow_non_fake_inputs=False must reject real tensors even for
+            # ops in should_allow_numbers_as_tensors (including 0-D scalars).
+            with FakeTensorMode(allow_non_fake_inputs=False):
+                with self.assertRaisesRegex(
+                    AssertionError, "Please convert all Tensors"
+                ):
+                    real_scalar.float()
+                with self.assertRaisesRegex(
+                    AssertionError, "Please convert all Tensors"
+                ):
+                    _ = real_scalar + 1
+
+            # Numbers-only ops with a non-CPU device must not materialize on device,
+            # even when avoid_device_init is False.
+            with (
+                patch(
+                    "torch._subclasses.fake_tensor._avoid_device_init",
+                    return_value=False,
+                ),
+                FakeTensorMode(),
+            ):
+                cuda_scalar = torch.ops.aten._to_copy.default(
+                    1, device=torch.device("cuda")
+                )
+            self.assertTrue(is_fake_tensor(cuda_scalar))
+            self.assertEqual(cuda_scalar.device.type, "cuda")
+            self.assertNotConst(cuda_scalar)
+
+            # Legitimate CPU scalar constant propagation still works for both
+            # Python-number-only calls and 0-D CPU scalars created inside FakeTensorMode.
+            with FakeTensorMode():
+                div_const = torch.div(4, 4, rounding_mode="trunc")
+                add_const = torch.add(1, 2)
+                to_const = torch.ops.aten._to_copy.default(1, dtype=torch.float32)
+                lifted = torch.tensor(1.5, dtype=torch.bfloat16)
+                lifted_cast = lifted.float() + 2.0
+                self.assertConst(div_const, add_const, to_const, lifted, lifted_cast)
+                self.assertEqual(div_const.item(), 1)
+                self.assertEqual(add_const.item(), 3)
+                self.assertEqual(to_const.item(), 1.0)
+                self.assertEqual(lifted_cast.item(), 3.5)
+
 
 make_propagate_real_tensors_cls(TestFakeTensorConstHandling)
 
