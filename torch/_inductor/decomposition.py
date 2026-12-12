@@ -569,8 +569,15 @@ def convolution_backward(
 
 @register_decomposition([aten.round.decimals])
 def round_dec(x: torch.Tensor, decimals: int = 0) -> torch.Tensor:
-    ten_pow_decimals = 10.0**decimals
-    return aten.round(x * ten_pow_decimals) * (1.0 / ten_pow_decimals)
+    # Python floats raise on overflow and division by zero where the eager
+    # kernel saturates to inf, so saturate here too; the result is then nan,
+    # as in eager.
+    try:
+        ten_pow_decimals = 10.0**decimals
+    except OverflowError:
+        ten_pow_decimals = math.inf
+    inv_ten_pow_decimals = math.inf if ten_pow_decimals == 0 else 1.0 / ten_pow_decimals
+    return aten.round(x * ten_pow_decimals) * inv_ten_pow_decimals
 
 
 def _preserve_bf16x9_matmul(arg_index, arg_name):
