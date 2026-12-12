@@ -13,6 +13,7 @@ from unittest.mock import patch
 import torch
 import torch.compiler.config as compiler_config
 import torch.distributed as dist
+import torch.distributed._functional_collectives as funcol
 import torch.nn as nn
 import torch.utils._pytree as pytree
 from torch._inductor.custom_graph_pass import CustomGraphPass
@@ -212,6 +213,51 @@ class TestCompileOnOneRank(DTensorTestBase):
         opt = torch.compile(f, backend="inductor", fullgraph=True)
         out = opt(x, pg)
         self.assertEqual(out, f(x, pg))
+
+    @with_comms
+    @compiler_config.patch(compile_on_one_rank=True)
+    def test_collective_reads_its_group_from_the_graph_input(self):
+        # https://github.com/pytorch/pytorch/issues/209344
+        tp = [dist.new_group(r) for r in ([0, 1], [2, 3])][self.rank // 2]
+        dp = [dist.new_group(r) for r in ([0, 2], [1, 3])][self.rank % 2]
+
+        def f(x, group):
+            return funcol.all_reduce(x, "sum", group)
+
+        opt, fw_graph_cell = self._compile_and_capture_graph(f)
+        x = torch.full((1,), 10.0**self.rank, device=self.device_type)
+        self.assertEqual(opt(x, tp), f(x, tp))
+        self.assertNotIn("_opaque_obj", fw_graph_cell[0])
+        fw_graph_cell[0] = None
+        self.assertEqual(opt(x, dp), f(x, dp))
+        self.assertIsNone(fw_graph_cell[0], "a group of the same size recompiled")
+
+    @with_comms
+    @compiler_config.patch(compile_on_one_rank=True)
+    def test_backward_through_collective_with_pg_input(self):
+        pg = dist.distributed_c10d._get_default_group()
+
+        def f(x, w, group):
+            return funcol.all_reduce(x @ w, "sum", group).sin().sum()
+
+        x = torch.randn(4, 4, device=self.device_type)
+        w = torch.randn(4, 4, device=self.device_type, requires_grad=True)
+        expected = torch.autograd.grad(f(x, w, pg), w)[0]
+        torch.compile(f, backend="aot_eager")(x, w, pg).backward()
+        self.assertEqual(w.grad, expected)
+
+    @with_comms
+    @compiler_config.patch(compile_on_one_rank=True)
+    def test_group_of_another_size_recompiles(self):
+        pair = [dist.new_group(r) for r in ([0, 1], [2, 3])][self.rank // 2]
+
+        def f(x, group):
+            return funcol.all_gather_tensor(x, 0, group) + 0
+
+        opt = torch.compile(f, backend="aot_eager")
+        x = torch.full((1,), float(self.rank), device=self.device_type)
+        for group in (pair, dist.distributed_c10d._get_default_group()):
+            self.assertEqual(opt(x, group), f(x, group))
 
     @with_comms
     @compiler_config.patch(compile_on_one_rank=True)

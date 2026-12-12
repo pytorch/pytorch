@@ -94,6 +94,9 @@ def _register_process_group_opaque_type() -> None:
     register_custom_class(
         ProcessGroup,
         typ="symbolic",
+        # What a trace bakes in and every rank of a group agrees on. Not rank():
+        # a compile_on_one_rank graph is reused across ranks.
+        guard_fn=lambda pg: [pg.size(), pg._get_backend_name()],
         members={
             "size": MemberType.USE_REAL,
             "rank": MemberType.USE_REAL,
