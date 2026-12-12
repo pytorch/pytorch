@@ -2,7 +2,9 @@
 
 #include <sys/types.h>
 
+#include <deque>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 
 #include <torch/csrc/distributed/c10d/Store.hpp>
@@ -46,6 +48,10 @@ class TORCH_API FileStore : public Store {
   }
 
   std::vector<std::string> listKeys() override;
+  void queuePush(const std::string& key, const std::vector<uint8_t>& value)
+      override;
+  std::vector<uint8_t> queuePop(const std::string& key, bool block) override;
+  int64_t queueLen(const std::string& key) override;
 
  protected:
   int64_t addHelper(const std::string& key, int64_t i);
@@ -62,6 +68,10 @@ class TORCH_API FileStore : public Store {
   std::unordered_map<std::string, std::vector<uint8_t>> cache_;
 
   std::mutex activeFileOpLock_;
+
+ private:
+  std::optional<std::vector<uint8_t>> tryQueuePop(const std::string& key);
+  std::unordered_map<std::string, std::deque<std::vector<uint8_t>>> queues_;
 };
 
 } // namespace c10d

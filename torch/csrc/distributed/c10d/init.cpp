@@ -2303,7 +2303,8 @@ behavior.
 
 wait/check operations are supported for queues.
 
-wait with queues will only wake one waiting worker rather than all.
+wait with queues will only wake one waiting worker rather than all, except
+on FileStore where it only checks queue readiness and does not reserve a value.
 
 Arguments:
     key (str): The key of the queue to push to.
@@ -2334,6 +2335,7 @@ Arguments:
           .def(
               "queue_len",
               &::c10d::Store::queueLen,
+              py::call_guard<py::gil_scoped_release>(),
               R"(
 Returns the length of the specified queue.
 
@@ -2395,6 +2397,12 @@ Example::
       store,
       R"(
 A store implementation that uses a file to store the underlying key-value pairs.
+
+FileStore supports FIFO queues shared by handles that open the same path.
+An empty queue causes a blocking pop to wait until the store timeout, or a
+nonblocking pop to raise :class:`~torch.distributed.QueueEmptyError`.
+Queue operations are appended to the same file, so the file can grow even
+when consumers drain the queues.
 
 Arguments:
     file_name (str): path of the file in which to store the key-value pairs
