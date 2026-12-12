@@ -15459,10 +15459,13 @@ op_db: list[OpInfo] = [
                         DecorateInfo(unittest.expectedFailure,
                                      'TestBinaryUfuncsDevice',
                                      'test_type_promotion'),
-                        # PyTorch's heaviside does not appear to propagate NaNs
-                        DecorateInfo(unittest.skip("Skipped!"),
+                        # The XPU heaviside kernel (torch-xpu-ops) still returns 0
+                        # for NaN; see #209317. expectedFailure flags the entry
+                        # once the kernel is fixed.
+                        DecorateInfo(unittest.expectedFailure,
                                      'TestBinaryUfuncsDevice',
-                                     'test_reference_numerics_extremal_values'),
+                                     'test_reference_numerics_extremal_values',
+                                     device_type='xpu'),
                     )),
     BinaryUfuncInfo('lcm',
                     ref=np.lcm,
@@ -25694,10 +25697,20 @@ python_ref_db = [
         torch_opinfo_name="heaviside",
         supports_rhs_python_scalar=False,
         skips=(
-            # PyTorch's heaviside does not appear to propagate NaNs
-            DecorateInfo(unittest.skip("Skipped!"),
-                         'TestBinaryUfuncsDevice',
-                         'test_reference_numerics_extremal_values'),
+            # The ref propagates NaN while the XPU kernel still returns 0;
+            # see #209317.
+            DecorateInfo(unittest.expectedFailure,
+                         'TestCommon',
+                         'test_python_ref',
+                         device_type='xpu'),
+            DecorateInfo(unittest.expectedFailure,
+                         'TestCommon',
+                         'test_python_ref_torch_fallback',
+                         device_type='xpu'),
+            DecorateInfo(unittest.expectedFailure,
+                         'TestCommon',
+                         'test_python_ref_executor',
+                         device_type='xpu'),
         ),
     ),
     ElementwiseBinaryPythonRefInfo(
