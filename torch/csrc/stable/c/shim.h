@@ -720,6 +720,16 @@ AOTI_TORCH_EXPORT AOTITorchError torch_decref_symint(int64_t word);
 
 #endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
 
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_17_0
+
+// Gets forward grad mode on the current thread.
+AOTI_TORCH_EXPORT bool torch_is_fw_grad_mode_enabled();
+
+// Sets forward grad mode on the current thread.
+AOTI_TORCH_EXPORT void torch_set_fw_grad_mode_enabled(bool enabled);
+
+#endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_17_0
+
 #ifdef __cplusplus
 } // extern "C"
 #endif
