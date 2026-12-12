@@ -126,6 +126,20 @@ class NotView(ViewInfo):
         return bases_list[self.base_index]
 
 
+@dataclass
+class SubgraphViewInfo(ViewInfo):
+    view_fn: torch.fx.GraphModule
+    view_args: tuple[Any, ...]
+
+    def __init__(self, base_index, view_fn, view_args):
+        super().__init__(base_index)
+        self.view_fn = view_fn
+        self.view_args = view_args
+
+    def regenerate_view(self, bases_list: list[Tensor]):
+        return self.view_fn(bases_list[self.base_index], *self.view_args)
+
+
 def is_alias(base, tensor):
     from torch.fx.experimental.symbolic_shapes import statically_known_true, sym_eq
 
@@ -215,6 +229,30 @@ def write_view_information_to_args(
         def use_alias():
             kwargs[f"{prefix}_alias"] = True
 
+        def use_view_reconstruction(reconstruction):
+            from torch.fx.experimental.proxy_tensor import make_fx
+
+            base = torch._from_functional_tensor(reconstruction.base.elem)
+            with disable_proxy_modes_tracing():
+                graph = make_fx(reconstruction.fn, tracing_mode="fake")(
+                    base, *reconstruction.sym_args
+                )
+                reconstructed = graph(base, *reconstruction.sym_args)
+            if not is_alias(reconstructed, tensor):
+                return False
+            for node in graph.graph.nodes:
+                for value in pytree.tree_leaves((node.args, node.kwargs)):
+                    if isinstance(value, (torch.SymInt, torch.SymBool, torch.SymFloat)):
+                        return False
+                if node.op == "get_attr":
+                    value = getattr(graph, node.target)
+                    if isinstance(value, (torch.SymInt, torch.SymBool, torch.SymFloat)):
+                        return False
+            kwargs[f"{prefix}_view_fn"] = graph
+            if reconstruction.sym_args:
+                kwargs[f"{prefix}_view_args"] = reconstruction.sym_args
+            return True
+
         # The start if the function
         if tensor is None:
             kwargs[f"{prefix}_base_index"] = None
@@ -228,6 +266,13 @@ def write_view_information_to_args(
                 use_alias()
             elif (slice_info := try_use_slice(base, tensor)) is not None:
                 use_slice(*slice_info)
+            elif (
+                (reconstruction := getattr(tensor, "_view_reconstruction", None))
+                is not None
+                and reconstruction.base is base
+            ):
+                if not use_view_reconstruction(reconstruction):
+                    use_as_strided(tensor)
             else:
                 use_as_strided(tensor)
 
@@ -290,6 +335,14 @@ def read_view_information_from_args(
             start = get_arg(f"{prefix}_slice_start")
             end = get_arg(f"{prefix}_slice_end")
             return SliceViewInfo(base_index, dim, start, end)
+        elif f"{prefix}_view_fn" in kwargs:
+            view_fn = get_arg(f"{prefix}_view_fn")
+            view_args = (
+                get_arg(f"{prefix}_view_args")
+                if f"{prefix}_view_args" in kwargs
+                else ()
+            )
+            return SubgraphViewInfo(base_index, view_fn, view_args)
         else:
             # This means that the argument is the base tensor
             return NotView(base_index)
@@ -1213,18 +1266,25 @@ def auto_functionalized_v2_proxy(
 
     proxy_kwargs = pytree.tree_map(mode.tracer.unwrap_proxy, kwargs)
 
-    if isinstance(_mutable_op, HigherOrderOperator):
-
-        def _maybe_register_subgraph(val: Any):
-            if isinstance(val, torch.fx.GraphModule):
-                _, graph_name = unique_graph_id(
-                    mode, prefix="auto_functionalized_subgraph"
-                )
-                mode.tracer.root.register_module(graph_name, val)
-                return val
+    def _maybe_register_subgraph(val: Any, prefix: str):
+        if isinstance(val, torch.fx.GraphModule):
+            _, graph_name = unique_graph_id(mode, prefix=prefix)
+            mode.tracer.root.register_module(graph_name, val)
             return val
+        return val
 
-        proxy_kwargs = pytree.tree_map(_maybe_register_subgraph, proxy_kwargs)
+    proxy_kwargs = {
+        key: pytree.tree_map(
+            lambda val: _maybe_register_subgraph(
+                val,
+                "auto_functionalized_view_subgraph"
+                if key.endswith("_view_fn")
+                else "auto_functionalized_subgraph",
+            ),
+            value,
+        )
+        for key, value in proxy_kwargs.items()
+    }
 
     out_proxy = mode.tracer.create_proxy(
         "call_function",

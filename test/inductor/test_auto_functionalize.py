@@ -1,5 +1,6 @@
 # Owner(s): ["module: functionalization"]
 
+import re
 import unittest
 
 import numpy as np
@@ -885,10 +886,20 @@ def forward(self, arg0_1: "f32[2][1]cpu", arg1_1: "f32[2][1]cpu"):
                         graph_aot,
                         """\
 def forward(self, arg0_1: "f32[s77][1]cpu", arg1_1: "Sym(s77)"):
-        auto_functionalized_v2 = torch.ops.higher_order.auto_functionalized_v2(torch.ops.mylib.foo.default, _x_base_index = 0, _x_size = (), _x_stride = (), _x_storage_offset = 0, _y_base_index = 0, _y_size = (), _y_stride = (), _y_storage_offset = 1, _all_bases = [arg0_1])
+        auto_functionalized_view_subgraph_0 = self.auto_functionalized_view_subgraph_0
+        auto_functionalized_view_subgraph_1 = self.auto_functionalized_view_subgraph_1
+        auto_functionalized_v2 = torch.ops.higher_order.auto_functionalized_v2(torch.ops.mylib.foo.default, _x_base_index = 0, _x_view_fn = auto_functionalized_view_subgraph_0, _y_base_index = 0, _y_view_fn = auto_functionalized_view_subgraph_1, _all_bases = [arg0_1]);  auto_functionalized_view_subgraph_0 = auto_functionalized_view_subgraph_1 = None
         getitem_1: "f32[s77][1]cpu" = auto_functionalized_v2[1];  auto_functionalized_v2 = None
         copy_: "f32[s77][1]cpu" = torch.ops.aten.copy_.default(arg0_1, getitem_1);  arg0_1 = getitem_1 = copy_ = None
-        return ()""",
+        return ()
+    class auto_functionalized_view_subgraph_0(torch.nn.Module):
+        def forward(self, arg0_1: "f32[s77][1]cpu"):
+            select: "f32[][]cpu" = torch.ops.aten.select.int(arg0_1, 0, 0);  arg0_1 = None
+            return select
+    class auto_functionalized_view_subgraph_1(torch.nn.Module):
+        def forward(self, arg0_1: "f32[s77][1]cpu"):
+            select: "f32[][]cpu" = torch.ops.aten.select.int(arg0_1, 0, 1);  arg0_1 = None
+            return select""",
                         ignore_comments=True,
                         ignore_empty_lines=True,
                     )
@@ -897,10 +908,20 @@ def forward(self, arg0_1: "f32[s77][1]cpu", arg1_1: "Sym(s77)"):
                         graph_aot,
                         """\
 def forward(self, arg0_1: "f32[2][1]cpu"):
-        auto_functionalized_v2 = torch.ops.higher_order.auto_functionalized_v2(torch.ops.mylib.foo.default, _x_base_index = 0, _x_size = (), _x_stride = (), _x_storage_offset = 0, _y_base_index = 0, _y_size = (), _y_stride = (), _y_storage_offset = 1, _all_bases = [arg0_1])
+        auto_functionalized_view_subgraph_0 = self.auto_functionalized_view_subgraph_0
+        auto_functionalized_view_subgraph_1 = self.auto_functionalized_view_subgraph_1
+        auto_functionalized_v2 = torch.ops.higher_order.auto_functionalized_v2(torch.ops.mylib.foo.default, _x_base_index = 0, _x_view_fn = auto_functionalized_view_subgraph_0, _y_base_index = 0, _y_view_fn = auto_functionalized_view_subgraph_1, _all_bases = [arg0_1]);  auto_functionalized_view_subgraph_0 = auto_functionalized_view_subgraph_1 = None
         getitem_1: "f32[2][1]cpu" = auto_functionalized_v2[1];  auto_functionalized_v2 = None
         copy_: "f32[2][1]cpu" = torch.ops.aten.copy_.default(arg0_1, getitem_1);  arg0_1 = getitem_1 = copy_ = None
-        return ()""",
+        return ()
+    class auto_functionalized_view_subgraph_0(torch.nn.Module):
+        def forward(self, arg0_1: "f32[2][1]cpu"):
+            select: "f32[][]cpu" = torch.ops.aten.select.int(arg0_1, 0, 0);  arg0_1 = None
+            return select
+    class auto_functionalized_view_subgraph_1(torch.nn.Module):
+        def forward(self, arg0_1: "f32[2][1]cpu"):
+            select: "f32[][]cpu" = torch.ops.aten.select.int(arg0_1, 0, 1);  arg0_1 = None
+            return select""",
                         ignore_comments=True,
                         ignore_empty_lines=True,
                     )
@@ -913,9 +934,9 @@ def forward(self, arg0_1: "f32[2][1]cpu"):
                         graph_inductor,
                         """\
 def forward(self, arg0_1: "f32[s77][1]cpu", arg1_1: "Sym(s77)"):
-        as_strided_default: "f32[][]cpu" = torch.ops.aten.as_strided.default(arg0_1, [], [], 0)
-        as_strided_default_1: "f32[][]cpu" = torch.ops.aten.as_strided.default(arg0_1, [], [], 1)
-        foo_default = torch.ops.mylib.foo.default(as_strided_default, as_strided_default_1);  as_strided_default = as_strided_default_1 = foo_default = None
+        select_int: "f32[][]cpu" = torch.ops.aten.select.int(arg0_1, 0, 0)
+        select_int_1: "f32[][]cpu" = torch.ops.aten.select.int(arg0_1, 0, 1)
+        foo_default = torch.ops.mylib.foo.default(select_int, select_int_1);  select_int = select_int_1 = foo_default = None
         copy_: "f32[s77][1]cpu" = torch.ops.aten.copy_.default(arg0_1, arg0_1);  arg0_1 = copy_ = None
         return ()""",
                         ignore_comments=True,
@@ -926,9 +947,9 @@ def forward(self, arg0_1: "f32[s77][1]cpu", arg1_1: "Sym(s77)"):
                         graph_inductor,
                         """\
 def forward(self, arg0_1: "f32[2][1]cpu"):
-        as_strided_default: "f32[][]cpu" = torch.ops.aten.as_strided.default(arg0_1, [], [], 0)
-        as_strided_default_1: "f32[][]cpu" = torch.ops.aten.as_strided.default(arg0_1, [], [], 1)
-        foo_default = torch.ops.mylib.foo.default(as_strided_default, as_strided_default_1);  as_strided_default = as_strided_default_1 = foo_default = None
+        select_int: "f32[][]cpu" = torch.ops.aten.select.int(arg0_1, 0, 0)
+        select_int_1: "f32[][]cpu" = torch.ops.aten.select.int(arg0_1, 0, 1)
+        foo_default = torch.ops.mylib.foo.default(select_int, select_int_1);  select_int = select_int_1 = foo_default = None
         copy_: "f32[2][1]cpu" = torch.ops.aten.copy_.default(arg0_1, arg0_1);  arg0_1 = copy_ = None
         return ()""",
                         ignore_comments=True,
@@ -976,12 +997,22 @@ def forward(self, arg0_1: "f32[2][1]cpu"):
                     graph_aot,
                     """\
 def forward(self, arg0_1: "f32[2][1]cpu"):
-        auto_functionalized_v2 = torch.ops.higher_order.auto_functionalized_v2(torch.ops.mylib.foo.default, _x_base_index = 0, _x_size = (), _x_stride = (), _x_storage_offset = 0, _y_base_index = 0, _y_size = (), _y_stride = (), _y_storage_offset = 1, _all_bases = [arg0_1])
+        auto_functionalized_view_subgraph_0 = self.auto_functionalized_view_subgraph_0
+        auto_functionalized_view_subgraph_1 = self.auto_functionalized_view_subgraph_1
+        auto_functionalized_v2 = torch.ops.higher_order.auto_functionalized_v2(torch.ops.mylib.foo.default, _x_base_index = 0, _x_view_fn = auto_functionalized_view_subgraph_0, _y_base_index = 0, _y_view_fn = auto_functionalized_view_subgraph_1, _all_bases = [arg0_1]);  auto_functionalized_view_subgraph_0 = auto_functionalized_view_subgraph_1 = None
         getitem_1: "f32[2][1]cpu" = auto_functionalized_v2[1];  auto_functionalized_v2 = None
         copy_: "f32[2][1]cpu" = torch.ops.aten.copy_.default(arg0_1, getitem_1);  arg0_1 = copy_ = None
         select_2: "f32[][]cpu" = torch.ops.aten.select.int(getitem_1, 0, 0)
         select_3: "f32[][]cpu" = torch.ops.aten.select.int(getitem_1, 0, 1);  getitem_1 = None
-        return (select_2, select_3)""",
+        return (select_2, select_3)
+    class auto_functionalized_view_subgraph_0(torch.nn.Module):
+        def forward(self, arg0_1: "f32[2][1]cpu"):
+            select: "f32[][]cpu" = torch.ops.aten.select.int(arg0_1, 0, 0);  arg0_1 = None
+            return select
+    class auto_functionalized_view_subgraph_1(torch.nn.Module):
+        def forward(self, arg0_1: "f32[2][1]cpu"):
+            select: "f32[][]cpu" = torch.ops.aten.select.int(arg0_1, 0, 1);  arg0_1 = None
+            return select""",
                     ignore_comments=True,
                     ignore_empty_lines=True,
                 )
@@ -993,9 +1024,9 @@ def forward(self, arg0_1: "f32[2][1]cpu"):
                     graph_inductor,
                     """\
 def forward(self, arg0_1: "f32[2][1]cpu"):
-        as_strided_default: "f32[][]cpu" = torch.ops.aten.as_strided.default(arg0_1, [], [], 0)
-        as_strided_default_1: "f32[][]cpu" = torch.ops.aten.as_strided.default(arg0_1, [], [], 1)
-        foo_default = torch.ops.mylib.foo.default(as_strided_default, as_strided_default_1);  as_strided_default = as_strided_default_1 = foo_default = None
+        select_int: "f32[][]cpu" = torch.ops.aten.select.int(arg0_1, 0, 0)
+        select_int_1: "f32[][]cpu" = torch.ops.aten.select.int(arg0_1, 0, 1)
+        foo_default = torch.ops.mylib.foo.default(select_int, select_int_1);  select_int = select_int_1 = foo_default = None
         copy_: "f32[2][1]cpu" = torch.ops.aten.copy_.default(arg0_1, arg0_1);  copy_ = None
         select_2: "f32[][]cpu" = torch.ops.aten.select.int(arg0_1, 0, 0)
         select_3: "f32[][]cpu" = torch.ops.aten.select.int(arg0_1, 0, 1);  arg0_1 = None
@@ -1110,14 +1141,24 @@ def forward(self, arg0_1: "f32[2][1]cpu", arg1_1: "f32[2][1]cpu"):
                     graph_aot,
                     """\
 def forward(self, arg0_1: "f32[2][1]cpu", arg1_1: "f32[2][1]cpu", arg2_1: "f32[2][1]cpu"):
-        auto_functionalized_v2 = torch.ops.higher_order.auto_functionalized_v2(torch.ops.mylib.foo.default, _x_base_index = 0, _x_size = (), _x_stride = (), _x_storage_offset = 0, _y_length = 2, _y_0_base_index = 1, _y_0_size = (), _y_0_stride = (), _y_0_storage_offset = 0, _y_1_base_index = 2, _all_bases = [arg0_1, arg2_1, arg1_1])
+        auto_functionalized_view_subgraph_0 = self.auto_functionalized_view_subgraph_0
+        auto_functionalized_view_subgraph_1 = self.auto_functionalized_view_subgraph_1
+        auto_functionalized_v2 = torch.ops.higher_order.auto_functionalized_v2(torch.ops.mylib.foo.default, _x_base_index = 0, _x_view_fn = auto_functionalized_view_subgraph_0, _y_length = 2, _y_0_base_index = 1, _y_0_view_fn = auto_functionalized_view_subgraph_1, _y_1_base_index = 2, _all_bases = [arg0_1, arg2_1, arg1_1]);  auto_functionalized_view_subgraph_0 = auto_functionalized_view_subgraph_1 = None
         getitem_1: "f32[2][1]cpu" = auto_functionalized_v2[1]
         getitem_2: "f32[2][1]cpu" = auto_functionalized_v2[2]
         getitem_3: "f32[2][1]cpu" = auto_functionalized_v2[3];  auto_functionalized_v2 = None
         copy_: "f32[2][1]cpu" = torch.ops.aten.copy_.default(arg0_1, getitem_1);  arg0_1 = getitem_1 = copy_ = None
         copy__1: "f32[2][1]cpu" = torch.ops.aten.copy_.default(arg1_1, getitem_3);  arg1_1 = getitem_3 = copy__1 = None
         copy__2: "f32[2][1]cpu" = torch.ops.aten.copy_.default(arg2_1, getitem_2);  arg2_1 = getitem_2 = copy__2 = None
-        return ()""",
+        return ()
+    class auto_functionalized_view_subgraph_0(torch.nn.Module):
+        def forward(self, arg0_1: "f32[2][1]cpu"):
+            select: "f32[][]cpu" = torch.ops.aten.select.int(arg0_1, 0, 0);  arg0_1 = None
+            return select
+    class auto_functionalized_view_subgraph_1(torch.nn.Module):
+        def forward(self, arg0_1: "f32[2][1]cpu"):
+            select: "f32[][]cpu" = torch.ops.aten.select.int(arg0_1, 0, 0);  arg0_1 = None
+            return select""",
                     ignore_comments=True,
                     ignore_empty_lines=True,
                 )
@@ -1129,9 +1170,9 @@ def forward(self, arg0_1: "f32[2][1]cpu", arg1_1: "f32[2][1]cpu", arg2_1: "f32[2
                     graph_inductor,
                     """\
 def forward(self, arg0_1: "f32[2][1]cpu", arg1_1: "f32[2][1]cpu", arg2_1: "f32[2][1]cpu"):
-        as_strided_default: "f32[][]cpu" = torch.ops.aten.as_strided.default(arg0_1, [], [], 0)
-        as_strided_default_1: "f32[][]cpu" = torch.ops.aten.as_strided.default(arg2_1, [], [], 0)
-        foo_default = torch.ops.mylib.foo.default(as_strided_default, [as_strided_default_1, arg1_1]);  as_strided_default = as_strided_default_1 = foo_default = None
+        select_int: "f32[][]cpu" = torch.ops.aten.select.int(arg0_1, 0, 0)
+        select_int_1: "f32[][]cpu" = torch.ops.aten.select.int(arg2_1, 0, 0)
+        foo_default = torch.ops.mylib.foo.default(select_int, [select_int_1, arg1_1]);  select_int = select_int_1 = foo_default = None
         copy_: "f32[2][1]cpu" = torch.ops.aten.copy_.default(arg0_1, arg0_1);  arg0_1 = copy_ = None
         copy__1: "f32[2][1]cpu" = torch.ops.aten.copy_.default(arg1_1, arg1_1);  arg1_1 = copy__1 = None
         copy__2: "f32[2][1]cpu" = torch.ops.aten.copy_.default(arg2_1, arg2_1);  arg2_1 = copy__2 = None
@@ -2268,6 +2309,272 @@ def forward(self, arg0_1: "f32[2][1]cpu"):
             expected = f(dout, weight, 8)
             got = torch.compile(f, fullgraph=True, dynamic=True)(dout, weight, 8)
             self.assertEqual(got, expected)
+
+    @parametrize("backend", ("aot_eager", "inductor"))
+    @parametrize("dynamic", (False, True))
+    @torch._inductor.config.patch(enable_auto_functionalized_v2=True)
+    def test_composite_view_reconstruction_subgraph(self, backend, dynamic):
+        with torch.library._scoped_library("mylib", "FRAGMENT") as lib:
+            lib.define(
+                "mutate_composite(Tensor(a!) x) -> ()",
+                tags=torch.Tag.pt2_compliant_tag,
+            )
+
+            @torch.library.impl("mylib::mutate_composite", "cpu", lib=lib)
+            def mutate_composite(x):
+                x.add_(1)
+
+            def transpose_slice(x):
+                return x.transpose(0, 1)[1 : x.shape[0] - 1]
+
+            def permute_select(x):
+                return x.permute(1, 0).select(0, 1)
+
+            def view_narrow(x):
+                return x.view(x.shape[0], 2, x.shape[1] // 2).narrow(1, 0, 1)
+
+            def unsqueeze_transpose(x):
+                return x.unsqueeze(0).transpose(1, 2)
+
+            for view_fn in (
+                transpose_slice,
+                permute_select,
+                view_narrow,
+                unsqueeze_transpose,
+            ):
+                with self.subTest(view_fn=view_fn):
+                    def fn(x):
+                        view = view_fn(x)
+                        torch.ops.mylib.mutate_composite(view)
+                        return x, view
+
+                    inp = torch.arange(48, dtype=torch.float32).reshape(6, 8)
+                    expected = fn(inp.clone())
+                    torch._dynamo.reset()
+                    if backend == "aot_eager":
+                        logger, ctx = logs_to_string(
+                            "torch._functorch._aot_autograd.graph_capture",
+                            "aot_graphs",
+                        )
+                    else:
+                        logger, ctx = logs_to_string(
+                            "torch._inductor.compile_fx", "post_grad_graphs"
+                        )
+                    with ctx():
+                        actual = torch.compile(
+                            fn, backend=backend, fullgraph=True, dynamic=dynamic
+                        )(inp.clone())
+                    self.assertEqual(actual, expected)
+                    graph = logger.getvalue()
+                    if backend == "aot_eager":
+                        self.assertIn("auto_functionalized_view_subgraph", graph)
+                        self.assertIn("_x_view_fn", graph)
+                    else:
+                        self.assertNotIn("torch.ops.aten.as_strided.default", graph)
+
+    @torch._inductor.config.patch(enable_auto_functionalized_v2=True)
+    def test_view_reconstruction_provenance(self):
+        with torch.library._scoped_library("mylib", "FRAGMENT") as lib:
+            lib.define(
+                "mutate_after_view(Tensor(a!) x) -> ()",
+                tags=torch.Tag.pt2_compliant_tag,
+            )
+
+            @torch.library.impl("mylib::mutate_after_view", "cpu", lib=lib)
+            def mutate_after_view(x):
+                x.add_(1)
+
+            def data_mutation(x):
+                view = x.unsqueeze(0).transpose(1, 2)
+                view.add_(0)
+                torch.ops.mylib.mutate_after_view(view)
+                return x
+
+            def metadata_mutation(x):
+                base = x.clone()
+                view = base.unsqueeze(0).transpose(1, 2)
+                base.transpose_(0, 1)
+                torch.ops.mylib.mutate_after_view(view)
+                return base
+
+            for fn, expect_subgraph in (
+                (data_mutation, True),
+                (metadata_mutation, False),
+            ):
+                with self.subTest(fn=fn):
+                    inp = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+                    expected = fn(inp.clone())
+                    logger, ctx = logs_to_string(
+                        "torch._functorch._aot_autograd.graph_capture", "aot_graphs"
+                    )
+                    with ctx():
+                        actual = torch.compile(
+                            fn, backend="aot_eager", fullgraph=True
+                        )(inp.clone())
+                    self.assertEqual(actual, expected)
+                    self.assertEqual(
+                        "_x_view_fn" in logger.getvalue(), expect_subgraph
+                    )
+
+    @torch._inductor.config.patch(enable_auto_functionalized_v2=True)
+    def test_composite_multi_output_tensorlist_view_reconstruction(self):
+        with torch.library._scoped_library("mylib", "FRAGMENT") as lib:
+            lib.define(
+                "mutate_composite_list(Tensor(a!)[] xs) -> ()",
+                tags=torch.Tag.pt2_compliant_tag,
+            )
+
+            @torch.library.impl("mylib::mutate_composite_list", "cpu", lib=lib)
+            def mutate_composite_list(xs):
+                for x in xs:
+                    x.add_(1)
+
+            def fn(x):
+                views = x.transpose(0, 1).unbind(0)
+                torch.ops.mylib.mutate_composite_list(views)
+                return x, views
+
+            inp = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+            expected = fn(inp.clone())
+            for backend in ("aot_eager", "inductor"):
+                torch._dynamo.reset()
+                if backend == "aot_eager":
+                    logger, ctx = logs_to_string(
+                        "torch._functorch._aot_autograd.graph_capture", "aot_graphs"
+                    )
+                else:
+                    logger, ctx = logs_to_string(
+                        "torch._inductor.compile_fx", "post_grad_graphs"
+                    )
+                with ctx():
+                    actual = torch.compile(
+                        fn, backend=backend, fullgraph=True, dynamic=True
+                    )(inp.clone())
+                self.assertEqual(actual, expected)
+                graph = re.sub(r"\x1b\[[0-9;]*m", "", logger.getvalue())
+                if backend == "aot_eager":
+                    self.assertIn("_xs_0_view_fn", graph)
+                    self.assertIn("unbind[0]", graph)
+                else:
+                    self.assertNotIn("torch.ops.aten.as_strided.default", graph)
+
+    @torch._inductor.config.patch(enable_auto_functionalized_v2=True)
+    def test_graph_input_view_without_reconstruction_falls_back(self):
+        with torch.library._scoped_library("mylib", "FRAGMENT") as lib:
+            lib.define(
+                "mutate_graph_input_view(Tensor(a!) x) -> ()",
+                tags=torch.Tag.pt2_compliant_tag,
+            )
+
+            @torch.library.impl("mylib::mutate_graph_input_view", "cpu", lib=lib)
+            def mutate_graph_input_view(x):
+                x.add_(1)
+
+            def fn(x):
+                torch.ops.mylib.mutate_graph_input_view(x)
+                return x
+
+            base = torch.arange(24, dtype=torch.float32).reshape(4, 6)
+            inp = base[:, 1:]
+            expected = fn(inp.clone())
+            logger, ctx = logs_to_string(
+                "torch._functorch._aot_autograd.graph_capture", "aot_graphs"
+            )
+            with ctx():
+                actual = torch.compile(
+                    fn, backend="aot_eager", fullgraph=True, dynamic=True
+                )(inp)
+            self.assertEqual(actual, expected)
+            self.assertNotIn("_x_view_fn", logger.getvalue())
+
+    def test_view_reconstruction_lifts_symbolic_scalars(self):
+        from torch._subclasses.functional_tensor import (
+            _record_view_reconstruction,
+            FunctionalTensor,
+            FunctionalTensorMode,
+        )
+        from torch.fx.experimental.proxy_tensor import make_fx
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        class ViewSchema:
+            is_mutable = False
+
+            def _is_view_op(self):
+                return True
+
+        class ViewOp:
+            _schema = ViewSchema()
+
+            def __call__(self, x, symint, symbool, symfloat):
+                return x.view(-1)
+
+        shape_env = ShapeEnv()
+        symbols = (
+            shape_env.create_unbacked_symint(),
+            shape_env.create_unbacked_symbool(),
+            shape_env.create_unbacked_symfloat(),
+        )
+        mode = FunctionalTensorMode()
+        with mode:
+            source = FunctionalTensor.to_functional(torch.randn(2, 2))
+            _record_view_reconstruction(ViewOp(), (source, *symbols), {}, source)
+
+        reconstruction = source._view_reconstruction
+        self.assertIsNotNone(reconstruction)
+        base = torch._from_functional_tensor(reconstruction.base.elem)
+        graph = make_fx(reconstruction.fn, tracing_mode="fake")(
+            base, *reconstruction.sym_args
+        )
+        placeholders = graph.graph.find_nodes(op="placeholder")
+        self.assertEqual(len(placeholders), 4)
+        self.assertEqual(
+            tuple(type(arg) for arg in reconstruction.sym_args),
+            (torch.SymInt, torch.SymBool, torch.SymFloat),
+        )
+
+    @torch._inductor.config.patch(
+        enable_auto_functionalized_v2=True,
+        fx_graph_cache=True,
+        fx_graph_remote_cache=False,
+    )
+    def test_composite_view_reconstruction_fx_graph_cache(self):
+        from torch._inductor.codecache import FxGraphCache, PyCodeCache
+        from torch._inductor.utils import clear_caches, fresh_cache
+
+        with torch.library._scoped_library("mylib", "FRAGMENT") as lib:
+            lib.define(
+                "mutate_composite_cache(Tensor(a!) x) -> ()",
+                tags=torch.Tag.pt2_compliant_tag,
+            )
+
+            @torch.library.impl("mylib::mutate_composite_cache", "cpu", lib=lib)
+            def mutate_composite_cache(x):
+                x.add_(1)
+
+            def fn(x):
+                view = x.transpose(0, 1)[1 : x.shape[0] - 1]
+                torch.ops.mylib.mutate_composite_cache(view)
+                return x
+
+            inp = torch.arange(48, dtype=torch.float32).reshape(6, 8)
+            with fresh_cache():
+                counters.clear()
+                expected = fn(inp.clone())
+                compiled = torch.compile(fn, fullgraph=True, dynamic=True)
+                self.assertEqual(compiled(inp.clone()), expected)
+                self.assertGreater(counters["inductor"]["fxgraph_cache_miss"], 0)
+
+                torch._dynamo.reset()
+                PyCodeCache.cache_clear(purge=True)
+                clear_caches()
+                warm_inp = torch.arange(80, dtype=torch.float32).reshape(8, 10)
+                warm_expected = fn(warm_inp.clone())
+                self.assertEqual(
+                    torch.compile(fn, fullgraph=True, dynamic=True)(warm_inp.clone()),
+                    warm_expected,
+                )
+                self.assertGreater(counters["inductor"]["fxgraph_cache_hit"], 0)
+                FxGraphCache.clear()
 
 
 instantiate_parametrized_tests(AutoFunctionalizeTests)
