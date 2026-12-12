@@ -1372,14 +1372,19 @@ class AutogradFunctionContextVariable(UserDefinedObjectVariable):
             ),
             {},
         )
-        if args and not kwargs:
-            # The real apply() populates ctx.needs_input_grad; mirror it as a
-            # regular attribute store so reads and user writes both flow
-            # through the generic side_effects machinery.
+        if args is not None and not kwargs:
+            # Mirror the gradient flags apply() sets before entering forward.
             # pyrefly: ignore [missing-attribute]
             needs_input_grad = tuple(x.is_tensor() and x.requires_grad for x in args)
             tx.output.side_effects.store_instance_dict_attr(
                 out, "needs_input_grad", ConstantVariable.create(needs_input_grad)
+            )
+            tx.output.side_effects.store_instance_dict_attr(
+                out,
+                "_autograd_function_needs_grad",
+                ConstantVariable.create(
+                    torch.is_grad_enabled() and any(needs_input_grad)
+                ),
             )
         return out
 
