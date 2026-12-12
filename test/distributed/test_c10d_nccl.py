@@ -1340,6 +1340,31 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         self.assertEqual(tensor, original_tensor)
         dist.destroy_process_group()
 
+    @requires_accelerator_dist_backend(["nccl", "xccl"])
+    @requires_nccl_version((2, 18), "Need NCCL 2.18+ for ncclCommSplit")
+    @skip_but_pass_in_sandcastle_if(not TEST_MULTIACCELERATOR, "Need 2+ accelerators")
+    def test_new_group_nocolor_split_subgroup(self):
+        # Verify non-member ranks execute perform_nocolor_split when the parent
+        # group was initialized with device_id and supports splitting.
+        store = c10d.FileStore(self.file_name, self.world_size)
+        device = torch.device(f"{device_type}:{self.rank}")
+        pg = self._create_process_group_nccl(store, self.opts(), device_id=device)
+        backend = pg._get_backend(device)
+        self.assertTrue(backend.supports_splitting)
+
+        tensor = torch.full((1,), self.rank, device=device)
+        original_tensor = tensor.clone()
+        ng = c10d.new_group([0])
+
+        if self.rank == 0:
+            dist.broadcast(tensor, 0, group=ng)
+            self.assertEqual(tensor, original_tensor)
+        else:
+            self.assertIs(ng, c10d.GroupMember.NON_GROUP_MEMBER)
+        if TEST_XPU:
+            backend.perform_nocolor_split(device=device)
+        dist.destroy_process_group()
+
     @requires_nccl_version((2, 18), "Need NCCL 2.18+ for ncclCommSplit")
     @skip_but_pass_in_sandcastle_if(not TEST_MULTIACCELERATOR, "Need 2+ accelerators")
     def test_comm_eager_init_subgroup(self):
