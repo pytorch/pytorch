@@ -3797,6 +3797,13 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         TensorDescriptorOptions
     )
     transpose_discontiguous_tensor_descriptors_override: bool | None = None
+    # Module that provides the online-softmax loop-combine helpers
+    # (``online_softmax_combine`` and ``online_softmax_combine_with_sum``).
+    # A backend whose runtime cannot execute the portable ``triton_helpers``
+    # implementation (for example because it needs a CANN-safe ``max2``)
+    # overrides this to emit calls into its own helper module. The
+    # per-row/scalar accumulator path is not covered: it is CUDA-only.
+    online_softmax_combine_module: str = "triton_helpers"
 
     def __init__(
         self,
@@ -6995,6 +7002,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             elif reduction_type == "online_softmax_reduce":
                 accumulator_max = f"_{result_var}_max"
                 accumulator_sum = f"_{result_var}_sum"
+                combine_module = self.online_softmax_combine_module
 
                 # setup accumulator
                 self.body.writeline(
@@ -7011,7 +7019,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                     value_max, value_sum = value
                     self.compute.splice(
                         f"""
-                        {accumulator_max}_next, {accumulator_sum}_next = triton_helpers.online_softmax_combine_with_sum(
+                        {accumulator_max}_next, {accumulator_sum}_next = {combine_module}.online_softmax_combine_with_sum(
                             {accumulator_max}, {accumulator_sum}, {value_max}, {value_sum},
                             {config.use_fast_math}, {config.strict_signed_zero}
                         )
@@ -7020,7 +7028,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 else:
                     self.compute.splice(
                         f"""
-                        {accumulator_max}_next, {accumulator_sum}_next = triton_helpers.online_softmax_combine(
+                        {accumulator_max}_next, {accumulator_sum}_next = {combine_module}.online_softmax_combine(
                             {accumulator_max}, {accumulator_sum}, {value},
                             {config.use_fast_math}, {config.strict_signed_zero}
                         )
@@ -9787,7 +9795,6 @@ class TritonScheduling(SIMDScheduling):
             BackendFeature.INPLACE_BUFFERS,
             BackendFeature.MASKED_SCATTER_WITH_INDEX,
             BackendFeature.MIX_ORDER_REDUCTION,
-            BackendFeature.ONLINE_SOFTMAX,
             BackendFeature.SCAN,
             BackendFeature.SORT,
             BackendFeature.TRITON_TEMPLATES,
