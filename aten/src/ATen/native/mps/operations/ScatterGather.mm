@@ -5,12 +5,14 @@
 #include <ATen/native/TensorAdvancedIndexing.h>
 #include <ATen/native/mps/OperationUtils.h>
 #include <c10/metal/common.h>
+#include <optional>
 
 #ifndef AT_PER_OPERATOR_HEADERS
 #include <ATen/Functions.h>
 #include <ATen/NativeFunctions.h>
 #else
 #include <ATen/ops/gather_native.h>
+#include <ATen/ops/index_select.h>
 #include <ATen/ops/scatter_add_native.h>
 #include <ATen/ops/scatter_native.h>
 #include <ATen/ops/view_as_real.h>
@@ -342,6 +344,30 @@ static Tensor maybe_expand_0_dim(const Tensor& t) {
   return t.dim() == 0 ? t.view({1}) : t;
 }
 
+// For an index expanded along every dim but 0 (e.g. idx.view(-1, 1).expand_as(src)), returns its 1-D view.
+static std::optional<Tensor> expanded_index_rows(const Tensor& index, int64_t dim, const Tensor& a, const Tensor& b) {
+  if (dim != 0 || index.dim() < 2 || index.dim() > c10::metal::max_ndim || index.is_contiguous()) {
+    return std::nullopt;
+  }
+
+  // index_add/index_select use 32-bit offsets; larger tensors keep the 64-bit strided kernels.
+  if (!mps::offsetsFitIn<uint32_t>(index, a, b)) {
+    return std::nullopt;
+  }
+
+  for (const auto d : c10::irange(1, index.dim())) {
+    if (index.size(d) != 1 && index.stride(d) != 0) {
+      return std::nullopt;
+    }
+
+    if (index.size(d) != a.size(d) || index.size(d) != b.size(d)) {
+      return std::nullopt;
+    }
+  }
+
+  return index.as_strided({index.size(0)}, {index.stride(0)});
+}
+
 // gather_stub: read input at indexed positions per the gather contract. The
 // shared TORCH_IMPL_FUNC(gather_out) handles dim wrap and the empty-numel
 // early return before invoking us. Complex flows through unchanged via
@@ -351,6 +377,11 @@ static void gather_mps_kernel(const Tensor& result, const Tensor& self, int64_t 
     return;
   }
   TORCH_CHECK(self.scalar_type() == result.scalar_type(), "gather(): self and result must have the same scalar type");
+  if (auto rows = expanded_index_rows(index, dim, self, result)) {
+    Tensor out = result;
+    at::index_select_out(out, self, 0, *rows);
+    return;
+  }
   auto self_view = self.dim() == 0 ? self.view({1}) : self;
   auto index_view = maybe_expand_0_dim(index);
   auto result_view = maybe_expand_0_dim(result);
@@ -459,6 +490,14 @@ static void scatter_reduce_dispatch(const Tensor& self,
 }
 
 static void scatter_add_mps_kernel(const Tensor& self, int64_t dim, const Tensor& index, const Tensor& src) {
+  // Keep the current kernel in deterministic mode (index_add_ is not deterministic for floating types)
+  // and for complex types (index_add_ multiplies by alpha, which turns (inf, 0) into (inf, nan)).
+  if (!at::globalContext().deterministicAlgorithms() && !self.is_complex()) {
+    if (auto rows = expanded_index_rows(index, dim, self, src)) {
+      self.index_add_(0, *rows, src.narrow(0, 0, index.size(0)));
+      return;
+    }
+  }
   scatter_reduce_dispatch(self, dim, index, src, ReductionType::SUM);
 }
 
