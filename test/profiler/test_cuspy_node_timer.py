@@ -4,6 +4,7 @@ consumer of Cuspy. Collection runs through Cuspy, so these need
 CUDA >= 13.5 + libcupti >= 13.5 (gated the same way as the rest of the Cuspy suite)."""
 
 import unittest
+from unittest import mock
 
 import torch
 from torch.testing._internal.common_cuda import TEST_CUDA, TEST_CUPTI, TEST_CUPTI_V13_5
@@ -363,9 +364,18 @@ class TestCuspyNodeTimerCUDA(TestCase):
         from cupti.cupti import ActivityKind  # pyrefly: ignore[missing-import]
 
         from torch.profiler._cuspy.observers.node_timer import NodeTimerObserver
+        from torch.profiler._cuspy.records import SOURCE_GRAPH_NODE_FIELD
 
-        with self.assertRaisesRegex(ValueError, "key_space='source'"):
-            NodeTimerObserver(kinds=(ActivityKind.MEMCPY2,), key_space="source")
+        # CUPTI 13.5.76 (CUDA 13.5.1) gives MEMCPY2 a source graph node id, so drop it from
+        # the table to keep testing the rejection on every CUPTI ABI. node_timer reads the
+        # same dict. See https://github.com/pytorch/pytorch/issues/208933.
+        memcpy2 = int(ActivityKind.MEMCPY2)
+        without_memcpy2 = {
+            k: v for k, v in SOURCE_GRAPH_NODE_FIELD.items() if k != memcpy2
+        }
+        with mock.patch.dict(SOURCE_GRAPH_NODE_FIELD, without_memcpy2, clear=True):
+            with self.assertRaisesRegex(ValueError, "key_space='source'"):
+                NodeTimerObserver(kinds=(ActivityKind.MEMCPY2,), key_space="source")
 
     @unittest.skipIf(not TEST_CUPTI_V13_5, "requires CUDA >= 13.5 + libcupti >= 13.5")
     @unittest.skipIf(torch.cuda.device_count() < 2, "requires >= 2 GPUs")
@@ -472,9 +482,15 @@ class TestCuspyNodeTimerCUDA(TestCase):
             return obs.drain_annotated()
 
         try:
-            self.assertFalse(
-                obs._source_fields, "MEMCPY2 has no source field to select"
-            )
+            # CUPTI 13.5.76 (CUDA 13.5.1) gives MEMCPY2 a source graph node id, so the
+            # source field is selected there and the span may resolve by source id rather
+            # than the exec alias. See https://github.com/pytorch/pytorch/issues/208933.
+            from torch.profiler._cuspy.records import SOURCE_GRAPH_NODE_FIELD
+
+            if int(ActivityKind.MEMCPY2) not in SOURCE_GRAPH_NODE_FIELD:
+                self.assertFalse(
+                    obs._source_fields, "MEMCPY2 has no source field to select"
+                )
             first = replay_and_drain()
             g.instantiate()  # fresh exec id: the alias has to follow it
             second = replay_and_drain()

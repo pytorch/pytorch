@@ -25,6 +25,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.testing._internal.common_cuda import (
     IS_SM12X,
     IS_SM10X,
+    IS_SM89,
     IS_SM90,
     _get_torch_cuda_version,
     _get_torch_rocm_version,
@@ -39,8 +40,6 @@ from torch.testing._internal.common_cuda import (
     PLATFORM_SUPPORTS_MX_GEMM,
     PLATFORM_SUPPORTS_MXFP8_GROUPED_GEMM,
     SM100OrLater,
-    SM89OrLater,
-    SM90OrLater,
     with_tf32_off,
 )
 from torch.testing._internal.common_device_type import (
@@ -52,7 +51,6 @@ from torch.testing._internal.common_device_type import (
     E4M3_MAX_POS,
     E5M2_MAX_POS,
     expectedFailureCUDA,
-    expectedFailureXPU,
     skipCUDAIf,
     skipMPS,
     skipXPU,
@@ -1095,12 +1093,17 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
 
     @onlyAccelerator
     @skipMPS
-    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/5771
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
-    def test_float8_scale_result(self, device) -> None:
+    @parametrize("out_dtype", [e4m3_type, e5m2_type])
+    @decorateIf(
+        unittest.skip("hipblaslt has no e4m3 x e5m2 -> e5m2 solution on some ROCm archs"),
+        lambda p: torch.version.hip and p["out_dtype"] == e5m2_type,
+    )
+    def test_float8_scale_result(self, device, out_dtype) -> None:
         torch.manual_seed(0)
         a = torch.randint(-1, 2, (32, 16), device=device).float().to(e4m3_type)
-        b = torch.randint(-1, 2, (16, 32), device=device).float().t().contiguous().t().to(e4m3_type)
+        # cuBLASLt has no e4m3 x e4m3 -> e5m2 kernel, so b takes the output dtype.
+        b = torch.randint(-1, 2, (16, 32), device=device).float().t().contiguous().t().to(out_dtype)
         scale = torch.ones((), device=device)
         scale_result = torch.full((), 0.5, device=device)
 
@@ -1110,36 +1113,50 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
             scale_a=scale,
             scale_b=scale,
             scale_result=scale_result,
-            out_dtype=e4m3_type,
+            out_dtype=out_dtype,
         )
-        expected = (a.float() @ b.float()).mul(scale_result).to(e4m3_type)
+        expected = (a.float() @ b.float()).mul(scale_result).to(out_dtype)
 
         self.assertEqual(actual, expected)
 
-        high_precision = torch._scaled_mm(
+    @onlyAccelerator
+    @skipMPS
+    @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
+    @parametrize("out_dtype", [torch.float16, torch.bfloat16, torch.float32])
+    def test_float8_scale_result_ignored_for_non_float8_out(self, device, out_dtype) -> None:
+        torch.manual_seed(0)
+        a = torch.randint(-1, 2, (32, 16), device=device).float().to(e4m3_type)
+        b = torch.randint(-1, 2, (16, 32), device=device).float().t().contiguous().t().to(e4m3_type)
+        scale = torch.ones((), device=device)
+        scale_result = torch.full((), 0.5, device=device)
+
+        scaled = torch._scaled_mm(
             a,
             b,
             scale_a=scale,
             scale_b=scale,
             scale_result=scale_result,
-            out_dtype=torch.bfloat16,
+            out_dtype=out_dtype,
         )
         unscaled = torch._scaled_mm(
             a,
             b,
             scale_a=scale,
             scale_b=scale,
-            out_dtype=torch.bfloat16,
+            out_dtype=out_dtype,
         )
-        self.assertEqual(high_precision, unscaled)
+
+        self.assertEqual(scaled, unscaled)
 
     @onlyAccelerator
     @skipXPU  # XPU scaled grouped mm does not support 2d x 2d yet
     @unittest.skipIf(not PLATFORM_SUPPORTS_MXFP8_GROUPED_GEMM, mxfp8_grouped_mm_skip_msg)
     @parametrize("G", [1, 4, 16])
     @parametrize("M", [2048, 2049])
-    @parametrize("N", [8192])
-    @parametrize("K", [16640])
+    # Smaller on MPS: each threadgroup loops over all of K, and long-running threadgroups get the command buffer
+    # aborted by the macOS GPU watchdog on shared CI runners
+    @parametrize("N", [1024 if torch.backends.mps.is_available() else 8192])
+    @parametrize("K", [2080 if torch.backends.mps.is_available() else 16640])
     @parametrize("format", ["mxfp8"] + (["nvfp4", "mxfp4"] if torch.version.cuda else ["nvfp4"] if torch.backends.mps.is_available() else []))
     @parametrize("use_out", [False, True])
     def test_mxfp8_nvfp4_scaled_grouped_mm_2d_2d(self, G, M, N, K, format, use_out, device):
@@ -1219,9 +1236,10 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
     @unittest.skipIf(not PLATFORM_SUPPORTS_MXFP8_GROUPED_GEMM, mxfp8_grouped_mm_skip_msg)
     @parametrize("G", [1, 4, 16])
     # The decode-sized M, with no more rows than groups, takes the MPS few rows kernels
-    @parametrize("M", [16640, subtest(16, decorators=[onlyMPS])])
-    @parametrize("N", [8192])
-    @parametrize("K", [4096])
+    @parametrize("M", [2080 if torch.backends.mps.is_available() else 16640, subtest(16, decorators=[onlyMPS])])
+    # Smaller on MPS to stay clear of the macOS GPU watchdog, see test_mxfp8_nvfp4_scaled_grouped_mm_2d_2d
+    @parametrize("N", [1024 if torch.backends.mps.is_available() else 8192])
+    @parametrize("K", [1024 if torch.backends.mps.is_available() else 4096])
     @parametrize("format", ["mxfp8"] + (["nvfp4", "mxfp4"] if torch.version.cuda or torch.version.xpu else ["nvfp4"] if torch.backends.mps.is_available() else []))
     @parametrize("use_out", [False, True])
     def test_mxfp8_scaled_grouped_mm_2d_3d(self, G, M, N, K, format, use_out, device):
@@ -1969,7 +1987,6 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         self.assertEqual(out_fp8, out_fp8_s)
 
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8 or (IS_WINDOWS and not torch.version.hip), f8_msg)
-    @skipCUDAIf(not SM89OrLater, "rowwise implementation is currently sm89-sm100 specific")
     @parametrize("use_fast_accum", [True, False])
     def test_float8_rowwise_scaling_sanity(self, device, use_fast_accum: bool) -> None:
 
@@ -2105,7 +2122,6 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
                 e5m2()
 
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8 or (IS_WINDOWS and not torch.version.hip), f8_msg)
-    @skipCUDAIf(not SM89OrLater, "rowwise implementation is currently sm89-sm100 specific")
     @parametrize("base_dtype", [torch.bfloat16, torch.float16, torch.float32])
     @parametrize("shapes", [
         (128, 512, 256),
@@ -2190,7 +2206,6 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         test()
 
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8 or (IS_WINDOWS and not torch.version.hip), f8_msg)
-    @skipCUDAIf(not SM89OrLater, "rowwise implementation is currently sm89-sm100 specific")
     @parametrize("output_dtype", [torch.bfloat16, torch.float16, torch.float32])
     @parametrize("wrap_v2", [True, False])
     @with_tf32_off
@@ -2779,7 +2794,7 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         if (recipe == "nvfp4" or recipe == "mxfp4") and fast_accum:
             raise unittest.SkipTest("fast_accum not supported in nvfp4/mxfp4 cublas gemm, skipping")
         if recipe == "mxfp4" and IS_SM12X:
-            raise unittest.SkipTest("MXFP4 on CUDA only supported on B200/B300")
+            raise unittest.SkipTest("MXFP4 on CUDA only supported on SM10x/SM11x")
         if "xpu" in device:
             if fast_accum:
                 raise unittest.SkipTest("fast_accum not supported on XPU, skipping")
@@ -3066,7 +3081,7 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         if recipe == "nvfp4" and torch.version.hip and not rocm_nvfp4_supported():
             raise unittest.SkipTest("nvfp4 on ROCm requires gfx1250 and ROCm 10.0, skipping")
         if recipe == "mxfp4" and IS_SM12X:
-            raise unittest.SkipTest("MXFP4 on CUDA only supported on B200/B300")
+            raise unittest.SkipTest("MXFP4 on CUDA only supported on SM10x/SM11x")
         M, K, N = (1024, 512, 2048)
         BLOCK_SIZE_K = 16 if recipe == "nvfp4" else 32
         BLOCK_SIZE_MN = 128
@@ -3410,7 +3425,7 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         if recipe == "nvfp4" and torch.version.hip and not rocm_nvfp4_supported():
             raise unittest.SkipTest("nvfp4 on ROCm requires gfx1250 and ROCm 10.0, skipping")
         if recipe == "mxfp4" and IS_SM12X:
-            raise unittest.SkipTest("MXFP4 on CUDA only supported on B200/B300")
+            raise unittest.SkipTest("MXFP4 on CUDA only supported on SM10x/SM11x")
         if "mps" in device and recipe == "mxfp4":
             raise unittest.SkipTest("MXFP4 is not supported on MPS")
 
@@ -5035,7 +5050,7 @@ print("tunableop_keys_ok")
 
     @unittest.skipIf(IS_WINDOWS, "Windows doesn't support row-wise scaling")
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
-    @unittest.skipIf(not SM90OrLater, "sm89 kernel isn't opted into carveout yet")
+    @unittest.skipIf(IS_SM89, "sm89 kernel isn't opted into carveout yet")
     def test_honor_sm_carveout(self, device) -> None:
         torch.manual_seed(42)
 
@@ -5241,7 +5256,6 @@ print("tunableop_keys_ok")
         )
 
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8 or IS_WINDOWS, f8_msg)
-    @skipCUDAIf(not SM89OrLater, "rowwise implementation is currently sm89-sm100 specific")
     @parametrize("wrap_v2", [True, False])
     @unittest.skipIf(torch.version.hip, 'hipblaslt rowwise _scaled_mm only supports BFloat16')
     def test_scaled_mm_row_wise_fp32_out_with_bias_errors(self, wrap_v2, device):

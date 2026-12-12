@@ -486,6 +486,7 @@ class _FullyShard1DTrainingCoreBase:
         delay_before_reduce_scatter: bool,
         delay_before_optim: bool,
         unshard_async_op: bool,
+        reduce_buffers_in_current_stream: bool = False,
     ):
         # Only test individual delays or all four delays in eager mode; under
         # compile, test no-delay and all-four delays to avoid recompiling the
@@ -541,6 +542,7 @@ class _FullyShard1DTrainingCoreBase:
         fully_shard_fn(model)
         if unshard_async_op:
             model.set_unshard_in_current_stream(unshard_async_op)
+        model.set_reduce_buffers_in_current_stream(reduce_buffers_in_current_stream)
         optim = torch.optim.Adam(model.parameters(), lr=1e-2)
 
         delay_in_ms = 20
@@ -776,6 +778,32 @@ class TestFullyShard1DTrainingCore(_FullyShard1DTrainingCoreBase, FSDPTestContin
                 "delay_before_reduce_scatter": [False, True],
                 "delay_before_optim": [False, True],
                 "unshard_async_op": [True],
+            },
+            self._test_train_parity_multi_group,
+        )
+
+    @skip_if_lt_x_gpu(2)
+    @unittest.skipIf(
+        not hasattr(torch.get_device_module(device_type), "_sleep"),
+        "Sleep is not supported on this device",
+    )
+    @compiled_fsdp_test(compile_compute_on_module=Transformer)
+    def test_train_parity_multi_group_reduce_buffers_in_current_stream(self):
+        """
+        Tests train parity against DDP when using multiple parameter groups for
+        communication and allocating the reduce buffers on the current stream.
+        """
+        self.run_subtests(
+            {
+                "reshard_after_forward": [True],
+                "test_device_type": [device_type.type],
+                "offload_policy": [OffloadPolicy()],
+                "delay_after_forward": [False, True],
+                "delay_before_all_gather": [False, True],
+                "delay_before_reduce_scatter": [False, True],
+                "delay_before_optim": [False, True],
+                "unshard_async_op": [False],
+                "reduce_buffers_in_current_stream": [True],
             },
             self._test_train_parity_multi_group,
         )
@@ -1846,6 +1874,8 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
             *,
             prepare_reduce_scatter_inputs: Callable = _default_reduce_scatter_input_fn,
             all_reduce_comm: AllReduce = DefaultAllReduce(),
+            reduce_buffers_in_current_stream: bool = False,
+            grads_maybe_on_current_stream: bool = False,
         ):
             nonlocal reduce_scatter_streams
             reduce_scatter_streams.add(reduce_scatter_stream)
@@ -1866,6 +1896,8 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
                 force_sum_reduction_for_comms,
                 prepare_reduce_scatter_inputs=prepare_reduce_scatter_inputs,
                 all_reduce_comm=all_reduce_comm,
+                reduce_buffers_in_current_stream=reduce_buffers_in_current_stream,
+                grads_maybe_on_current_stream=grads_maybe_on_current_stream,
             )
 
         with (
@@ -2265,6 +2297,17 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
                 },
                 functools.partial(self._test_train_parity_hsdp, global_mesh),
             )
+            self.run_subtests(
+                {
+                    "reshard_after_forward": [True],
+                    "use_activation_checkpointing": [False],
+                    "mlp_dim": [16, 17],
+                    "sync_gradients_at_last_batch": [True, False],
+                    "offload_policy": [OffloadPolicy()],
+                    "reduce_buffers_in_current_stream": [True],
+                },
+                functools.partial(self._test_train_parity_hsdp, global_mesh),
+            )
 
     def _test_train_parity_hsdp(
         self,
@@ -2273,10 +2316,15 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
         use_activation_checkpointing: bool,
         mlp_dim: int,
         sync_gradients_at_last_batch: bool,
-        offload_policy: CPUOffloadPolicy,
+        offload_policy: OffloadPolicy,
+        reduce_buffers_in_current_stream: bool = False,
     ):
         # pin_memory requires an accelerator, skip on CPU
-        if device_type.type == "cpu" and offload_policy.pin_memory:
+        if (
+            device_type.type == "cpu"
+            and isinstance(offload_policy, CPUOffloadPolicy)
+            and offload_policy.pin_memory
+        ):
             return
         torch.manual_seed(42)
         model = nn.Sequential(
@@ -2306,6 +2354,7 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
             reshard_after_forward=reshard_after_forward,
             offload_policy=offload_policy,
         )
+        model.set_reduce_buffers_in_current_stream(reduce_buffers_in_current_stream)
         optim = torch.optim.Adam(model.parameters(), lr=1e-2)
         check_sharded_parity(self, ref_model, model)
         torch.manual_seed(42 + self.rank + 1)
@@ -3847,6 +3896,10 @@ class TestFullyShardModuleMethods(FSDPTestMultiThread):
         head_state = model.head._get_fsdp_state()
         with torch.no_grad():
             hidden = model(torch.randint(16, (2, 4)), skip_head=True)
+            # Reshard first so the standalone call below actually runs an
+            # all-gather and populates all_gather_state before auto-closing.
+            model.head.reshard()
+            self.assertIsInstance(model.head.weight, DTensor)
             pf_len_before = len(head_state._comm_ctx.post_forward_order)
             group_indices_before = [
                 list(group._post_forward_indices)
@@ -3908,6 +3961,7 @@ class TestFullyShardModuleMethods(FSDPTestMultiThread):
         # must not wipe iter_forward_root or skip _force_complete_incomplete_states.
         mesh = init_device_mesh("cpu", (self.world_size,))
         saw_sharded_mid_forward = False
+        saw_root_preserved = False
 
         class _ReshardMidForwardModel(nn.Module):
             def __init__(self):
@@ -3917,11 +3971,13 @@ class TestFullyShardModuleMethods(FSDPTestMultiThread):
                 self.head = nn.Linear(8, 16)
 
             def forward(self, x):
-                nonlocal saw_sharded_mid_forward
+                nonlocal saw_sharded_mid_forward, saw_root_preserved
                 h = self.proj(x)
                 if isinstance(self, FSDPModule):
                     self.reshard()
                     saw_sharded_mid_forward = isinstance(self.proj.weight, DTensor)
+                    state = self._get_fsdp_state()
+                    saw_root_preserved = state._state_ctx.iter_forward_root is state
                 return self.norm(h)
 
         model = _ReshardMidForwardModel()
@@ -3930,14 +3986,19 @@ class TestFullyShardModuleMethods(FSDPTestMultiThread):
         with torch.no_grad():
             model(torch.randn(4, 8))
         self.assertTrue(saw_sharded_mid_forward)
+        self.assertTrue(saw_root_preserved)
         head_state = model.head._get_fsdp_state()
         self.assertIsNone(head_state._state_ctx.iter_forward_root)
         self.assertFalse(head_state._modules_to_run_forward)
         self.assertEqual(head_state._training_state, TrainingState.IDLE)
         self.assertIsInstance(model.head.weight, DTensor)
+
         # Verify mid-forward reshard() followed by backward re-gathers proj and
         # produces exact grads, for both default root (RAF=False) and integer RAF=2.
-        for root_raf in (False, 2):
+        def _test_root_raf(root_raf):
+            nonlocal saw_sharded_mid_forward, saw_root_preserved
+            saw_sharded_mid_forward = False
+            saw_root_preserved = False
             ref_model = _ReshardMidForwardModel()
             with torch.no_grad():
                 for p in ref_model.parameters():
@@ -3951,6 +4012,8 @@ class TestFullyShardModuleMethods(FSDPTestMultiThread):
             fully_shard(grad_model, mesh=mesh, reshard_after_forward=root_raf)
             x = torch.randn(4, 8) + self.rank
             grad_model(x).sum().backward()
+            self.assertTrue(saw_sharded_mid_forward)
+            self.assertTrue(saw_root_preserved)
             ref_model(x).sum().backward()
             for (_, param), ref_param in zip(
                 grad_model.named_parameters(), ref_model.parameters()
@@ -3960,6 +4023,8 @@ class TestFullyShardModuleMethods(FSDPTestMultiThread):
                     continue
                 dist.all_reduce(ref_param.grad, op=dist.ReduceOp.AVG)
                 self.assertEqual(param.grad.full_tensor(), ref_param.grad)
+
+        self.run_subtests({"root_raf": [False, 2]}, _test_root_raf)
 
     def test_with_grad_standalone_grouped_backward_preserves_outer_state(self):
         # With-grad standalone grouped forward stays on the partial path so
@@ -4045,15 +4110,21 @@ class TestFullyShardModuleMethods(FSDPTestMultiThread):
                 return x
 
         model = _CheckpointedStack()
-        for blk in model.blocks:
-            fully_shard(blk, mesh=mesh, reshard_after_forward=True)
+        # Group consecutive blocks so checkpointed forwards exercise
+        # _register_group_forward_hooks.
+        fully_shard(
+            [model.blocks[0], model.blocks[1]], mesh=mesh, reshard_after_forward=True
+        )
+        fully_shard(
+            [model.blocks[2], model.blocks[3]], mesh=mesh, reshard_after_forward=True
+        )
         fully_shard(model, mesh=mesh)
         x = torch.randn(4, 8, requires_grad=True)
         out = model(x)
         comm_ctx = model._get_fsdp_state()._comm_ctx
-        self.assertEqual(len(comm_ctx.post_forward_order), 4)
+        self.assertEqual(len(comm_ctx.post_forward_order), 2)
         prefetch_calls = 0
-        for blk in model.blocks:
+        for blk in (model.blocks[0], model.blocks[2]):
             group = blk._get_fsdp_state()._fsdp_param_group
             orig_prefetch = group._prefetch_unshard
 
@@ -4068,14 +4139,15 @@ class TestFullyShardModuleMethods(FSDPTestMultiThread):
 
             group._prefetch_unshard = make_counter(orig_prefetch)
         out.sum().backward()
-        self.assertEqual(prefetch_calls, 3)
+        self.assertEqual(prefetch_calls, 1)
 
     def test_with_grad_then_no_grad_standalone_grouped_forward(self):
         # A no_grad standalone call on a group that still has an open with-grad
         # partial call must not auto-close and free unsharded weights needed by
         # the pending autograd graph (or clear FORWARD state under RAF=False).
         mesh = init_device_mesh("cpu", (self.world_size,))
-        for raf in (True, False):
+
+        def _test_raf(raf):
             model = ChunkedHeadModel(8, 16, tie=False)
             with torch.no_grad():
                 for param in model.parameters():
@@ -4083,6 +4155,8 @@ class TestFullyShardModuleMethods(FSDPTestMultiThread):
             ref_model = copy.deepcopy(model)
             fully_shard([model.norm, model.head], mesh=mesh, reshard_after_forward=raf)
             fully_shard(model, mesh=mesh)
+            if not raf:
+                model.head.set_reshard_after_backward(False)
             tokens = torch.arange(8).view(2, 4) + self.rank
             hidden = model(tokens, skip_head=True)
             chunk = hidden.detach().requires_grad_()
@@ -4094,12 +4168,20 @@ class TestFullyShardModuleMethods(FSDPTestMultiThread):
             self.assertEqual(head_state._training_state, TrainingState.FORWARD)
             self.assertNotIsInstance(model.head.weight, DTensor)
             if not raf:
-                # With reshard_after_forward=False and an open with-grad partial
-                # grouped forward, explicit reshard() is a no-op so the pending
-                # backward still sees unsharded weights.
+                # While the group is still in FORWARD with an open with-grad
+                # partial grouped forward, explicit reshard() is a no-op so the
+                # pending backward still sees unsharded weights.
                 model.head.reshard()
                 self.assertNotIsInstance(model.head.weight, DTensor)
             logits.sum().backward()
+            if not raf:
+                # Once chunk backward has transitioned the param group to
+                # POST_BACKWARD, explicit reshard() reshards even though the
+                # state's _modules_to_run_forward is still non-empty.
+                self.assertTrue(head_state._modules_to_run_forward)
+                model.head.reshard()
+                self.assertIsInstance(model.head.weight, DTensor)
+                model.head.set_reshard_after_backward(True)
             hidden.backward(chunk.grad)
             ref_model(tokens).sum().backward()
             for (_, param), ref_param in zip(
@@ -4107,6 +4189,8 @@ class TestFullyShardModuleMethods(FSDPTestMultiThread):
             ):
                 dist.all_reduce(ref_param.grad, op=dist.ReduceOp.AVG)
                 self.assertEqual(param.grad.full_tensor(), ref_param.grad)
+
+        self.run_subtests({"raf": [True, False]}, _test_raf)
 
     def test_partial_backward_overrides_guards_and_composability(self):
         from torch.distributed._composable.replicate_with_fsdp import replicate

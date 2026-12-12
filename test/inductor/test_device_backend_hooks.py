@@ -135,6 +135,32 @@ class TestScalarPrecisionBackendPolicy(TestCase):
         self.assertEqual("ops.index_expr(r1 + 6 * r0, torch.int64)" in value, declared)
         self.assertEqual(pool_fn is not inner_fn, declared)
 
+    def test_lowering_on_device_without_scheduling(self):
+        # Inductor's lowerings run on meta tensors (Helion lowers the ops of a
+        # kernel bound to them), and meta has no scheduling: a reduction's
+        # lowering gets no LOGICAL_INDEX_ARGREDUCE rather than an
+        # AssertionError, as from is_triton() before the feature.
+        gm = torch.fx.symbolic_trace(lambda x: x)
+        graph = GraphLowering(gm)
+        with (
+            V.set_graph_handler(graph),
+            graph.set_current_node(next(iter(gm.graph.nodes))),
+            V.set_ops_handler(MockHandler()),
+        ):
+            layout = ir.FixedLayout(torch.device("meta"), torch.float32, [4, 6], [6, 1])
+            x = ir.TensorBox.create(ir.InputBuffer(name="x", layout=layout))
+            kwargs = {"keepdims": False, "dtype": None, "override_return_dtype": None}
+            lowering._make_reduction_inner(x, axis=[1], reduction_type="amax", **kwargs)
+            argmax = lowering._make_reduction_inner(
+                x, axis=None, reduction_type="argmax", **kwargs
+            )
+            value = str(argmax["inner_fn"]([], sympy.symbols("r0 r1")))
+            inner_fn = mock.Mock()
+            pool_fn = lowering._pool_argmax_inner_fn(x, [2, 3], inner_fn)
+        self.assertEqual(get_backend_features("meta"), OrderedSet())
+        self.assertNotIn("ops.index_expr", value)
+        self.assertIs(pool_fn, inner_fn)
+
     def _expression(self, device_type, dtype, operation, other, barrier):
         gm = torch.fx.symbolic_trace(lambda x: x + 0.01)
         graph = GraphLowering(gm)
@@ -215,8 +241,8 @@ class TestMultiProcessorCount(TestCase):
             XpuInterface,
             "get_device_properties",
             side_effect=[
-                SimpleNamespace(multi_processor_count=16, gpu_subslice_count=32),
-                SimpleNamespace(gpu_subslice_count=32),
+                SimpleNamespace(multi_processor_count=16, xe_core_count=32),
+                SimpleNamespace(xe_core_count=32),
             ],
         ):
             self.assertEqual(XpuInterface.get_multi_processor_count(), 16)
