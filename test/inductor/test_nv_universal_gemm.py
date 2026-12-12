@@ -4644,9 +4644,7 @@ class TestNVUniversalGemmLaunchContract(TestCase):
         offset=0,
         static=False,
     ):
-        from cutlass.operators.providers.cutedsl.gemm.sm100_persistent import (
-            PersistentDenseGemmOperator,
-        )
+        from cutlass.operators.providers.cutedsl.gemm import sm100_persistent
 
         from torch._inductor.codegen.nv_universal_gemm.nv_universal_gemm import (
             NVUniversalGemmCaller,
@@ -4685,7 +4683,10 @@ class TestNVUniversalGemmLaunchContract(TestCase):
             ),
         )
         if provider is None:
-            caller.kernel = object.__new__(PersistentDenseGemmOperator)
+            kernel_type = getattr(sm100_persistent, "PersistentDenseGemmOperator", None)
+            if kernel_type is None:
+                kernel_type = sm100_persistent.Sm100PersistentDenseGemmOperator
+            caller.kernel = object.__new__(kernel_type)
             caller.kernel._metadata = metadata
         else:
             caller.kernel = provider(metadata=metadata)
