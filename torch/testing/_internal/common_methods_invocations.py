@@ -3235,6 +3235,10 @@ def error_inputs_aminmax_amax_amin(op_info, device, **kwargs):
         # Safe-but-mismatched dtype (float32 -> float64) should still be rejected.
         yield ErrorInput(SampleInput(input5, kwargs={'dim': 0, 'out': min_values}),
                          error_regex=err_msg_amax_amin2)
+        # out= must not overlap the input. The refs do not check this.
+        if op_info.name in ['amax', 'amin']:
+            yield ErrorInput(SampleInput(input5, kwargs={'dim': 0, 'out': input5[0]}),
+                             error_regex="unsupported operation: some elements of the input tensor")
     elif op_info.name == 'aminmax':
         yield ErrorInput(SampleInput(input5, kwargs={'dim': 0, 'out': (max_values, min_values)}),
                          error_regex=err_msg_aminmax2)

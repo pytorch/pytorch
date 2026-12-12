@@ -2,6 +2,7 @@
 
 #include <limits>
 #include <ATen/core/Tensor.h>
+#include <ATen/MemoryOverlap.h>
 #include <ATen/native/Resize.h>
 #include <ATen/native/TensorIterator.h>
 #include <ATen/native/NonEmptyUtils.h>
@@ -156,6 +157,7 @@ inline void resize_reduction_result(
 {
   auto shape = shape_from_dim_mask(self, mask, keepdim);
   TORCH_CHECK(result.defined(), "Cannot create a new tensor inside a reduction op. You likely tried to call an operator with an out argument but the out argument was an undefined tensor.");
+  at::assert_no_overlap(result, self);
   at::native::resize_output(result, shape);
 }
 
@@ -385,6 +387,10 @@ inline void resize_reduction(
   maybe_wrap_dims(dims_, self.dim());
   auto shape = get_reduction_shape(self, dims_, keepdim, allow_empty_dims);
   if (self.layout() == kStrided) {
+    // Must run before the output is resized, which would clobber an aliased input.
+    if (const auto& result = meta.maybe_get_output(0); result.defined()) {
+      at::assert_no_overlap(result, self);
+    }
     meta.set_output_raw_strided(0, shape, {}, self.options().dtype(out_dtype));
   } else if (shape.empty()) {
     meta.set_output_raw_strided(0, shape, {}, self.options().dtype(out_dtype).layout(kStrided));
@@ -402,6 +408,11 @@ inline void resize_reduction_with_indices(
   DimVector dims_(dims);
   maybe_wrap_dims(dims_, self.dim());
   auto shape = get_reduction_shape(self, dims_, keepdim);
+  for (const auto i : c10::irange(2)) {
+    if (const auto& result = meta.maybe_get_output(i); result.defined()) {
+      at::assert_no_overlap(result, self);
+    }
+  }
   meta.set_output_raw_strided(0, shape, {}, self.options().dtype(out_dtype));
   meta.set_output_raw_strided(1, shape, {}, self.options().dtype(kLong));
 }
