@@ -576,7 +576,7 @@ class GraphLowering(torch.fx.Interpreter):
         # Buffers that share memory through a realized alias (e.g. the output of a
         # fallback view kernel such as aten.view.dtype), in both directions: the
         # aliased buffer maps to its aliases and each alias to the buffer it
-        # aliases. Built incrementally by mark_buffer_mutated from the tail of
+        # aliases. Built incrementally by buffers_sharing_memory from the tail of
         # self.buffers, which relies on self.buffers only being appended to while
         # lowering.
         self._buffer_aliases: defaultdict[str, list[str]] = defaultdict(list)
@@ -1272,6 +1272,15 @@ class GraphLowering(torch.fx.Interpreter):
         # Otherwise they are materialized later and observe the mutated value:
         #     y = x.view(torch.int32) * 2; y.sub_(-4); x[:, 2:5] = 2
         #     return y.view(torch.int64)      # was computed from the mutated x
+        for current in self.buffers_sharing_memory(name):
+            for user in self.name_to_users.get(current, ()):
+                user.realize()
+
+    def buffers_sharing_memory(self, name: str) -> list[str]:
+        """
+        The buffer called name, then every buffer that shares its memory
+        through an alias, whichever of the two is the alias.
+        """
         for buf in self.buffers[self._buffer_aliases_indexed_upto :]:
             aliases = buf.get_inputs_that_alias_output()
             # A NoneLayout node that lists several aliases (e.g. an in-place
@@ -1284,16 +1293,17 @@ class GraphLowering(torch.fx.Interpreter):
                 self._buffer_aliases[buf.get_name()].append(aliased)
         self._buffer_aliases_indexed_upto = len(self.buffers)
 
+        sharing: list[str] = []
         names = [name]
         seen = OrderedSet([name])
         while names:
             current = names.pop()
-            for user in self.name_to_users.get(current, ()):
-                user.realize()
+            sharing.append(current)
             for alias in self._buffer_aliases.get(current, ()):
                 if alias not in seen:
                     seen.add(alias)
                     names.append(alias)
+        return sharing
 
     def get_original_value_of_constant(self, name: str) -> torch.Tensor:
         """

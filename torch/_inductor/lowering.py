@@ -8242,6 +8242,22 @@ def pow(a, b):
     return pow_native(a, b)
 
 
+def _copy_may_read_elsewhere(copy: ir.StorageBox, changed: IRNode) -> bool:
+    """
+    Whether the kernel of copy, once it writes changed in place, may read the
+    memory of changed at an element other than the one it writes: through a
+    buffer that shares that memory under another name (the output of a
+    fallback aten.view.dtype, say), or under its own name at another index.
+    """
+    node, name = copy.data, changed.get_name()
+    if not isinstance(node, Pointwise):
+        return True
+    sharing = V.graph.buffers_sharing_memory(name)
+    if any(read != name and read in sharing for read in node.get_read_names()):
+        return True
+    return not ir.MutationLayoutSHOULDREMOVE._reads_only_where_it_writes(node, changed)
+
+
 def mutate_to(changed, val, unsafe_alias=False, share_value=True):
     if isinstance(changed, TensorBox):
         changed_data = changed.data
@@ -8278,17 +8294,33 @@ def mutate_to(changed, val, unsafe_alias=False, share_value=True):
         or empty is not None
         or (swing is not None and not share_value)
     ):
-        node = Pointwise.create(
-            device=changed.get_device(),
-            dtype=changed.get_dtype(),
-            inner_fn=val.make_loader(),
-            ranges=changed.get_size(),
-        )
-        if not (isinstance(node, (BaseView, MutableBox))):
-            raise AssertionError("expected: isinstance(node, (BaseView, MutableBox))")
-        val = node.data
-        if not (isinstance(val, ir.StorageBox)):
-            raise AssertionError("expected: isinstance(val, ir.StorageBox)")
+
+        def copy_of(src: IRNode) -> ir.StorageBox:
+            node = Pointwise.create(
+                device=changed.get_device(),
+                dtype=changed.get_dtype(),
+                inner_fn=src.make_loader(),
+                ranges=changed.get_size(),
+            )
+            if not (isinstance(node, (BaseView, MutableBox))):
+                raise AssertionError(
+                    "expected: isinstance(node, (BaseView, MutableBox))"
+                )
+            if not (isinstance(node.data, ir.StorageBox)):
+                raise AssertionError("expected: isinstance(node.data, ir.StorageBox)")
+            return node.data
+
+        src, val = val, copy_of(val)
+        if swing is None:
+            # The copy inlines every computation under src that has no buffer
+            # yet, and realize_into makes it the kernel that writes changed.
+            # If it may read changed at an element other than the one it
+            # writes, give the readers of changed buffers first
+            # (mark_buffer_mutated realizes them) and copy from those.
+            changed_data.realize()
+            if _copy_may_read_elsewhere(val, changed_data):
+                V.graph.mark_buffer_mutated(changed_data.get_name())
+                val = copy_of(src)
 
     if swing is not None:
         val.realize()
