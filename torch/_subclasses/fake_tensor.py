@@ -143,6 +143,7 @@ def _is_indexed_device_type(device_type: str) -> bool:
         "xpu",
         "mps",
         "mtia",
+        "maia",
         torch._C._get_privateuse1_backend_name(),
     ]
 
@@ -158,11 +159,16 @@ def _pin_device_index(device: torch.device) -> torch.device:
     Deliberately does not initialize the device context: callers include
     cache-key construction, which must not allocate.
     """
-    if device.index is not None or not _is_indexed_device_type(device.type):
+    device_type = device.type
+    if device.index is not None or not _is_indexed_device_type(device_type):
         return device
-    if device.type != "mps" and getattr(torch, device.type).is_initialized():
-        return torch.device(device.type, getattr(torch, device.type).current_device())
-    return torch.device(device.type, 0)
+    # Maia has no Python device module to query for the current index.
+    if (
+        device_type not in ("mps", "maia")
+        and getattr(torch, device_type).is_initialized()
+    ):
+        return torch.device(device_type, getattr(torch, device_type).current_device())
+    return torch.device(device_type, 0)
 
 
 # Small helper that increments recursion count, and

@@ -1085,6 +1085,28 @@ class TestFakeTensor(_TestFakeTensorHelpers, TestCase):
             fake_tensor.fake_device = torch.device("cuda")
             self.assertEqual(fake_tensor.fake_device, torch.device("cuda:0"))
 
+    @skipIfTorchDynamo("Dynamo cannot model Maia devices")
+    @parametrize("use_cpp_fake_tensor", [False, True])
+    def test_maia_device_index(self, use_cpp_fake_tensor):
+        if torch._functorch.config.fake_tensor_propagate_real_tensors:
+            self.skipTest("propagate_real_tensors requires real Maia tensors")
+
+        with (
+            torch._dynamo.config.patch(use_cpp_fake_tensor=use_cpp_fake_tensor),
+            FakeTensorMode(),
+        ):
+            implicit = torch.empty(2, 3, device="maia")
+            explicit = torch.empty(2, 3, device="maia:0")
+            other = torch.empty(2, 3, device="maia:1")
+
+            result = torch.add(implicit, explicit)
+            with self.assertRaisesRegex(
+                FakeTensorDeviceMismatchError, "maia:0.*maia:1"
+            ):
+                torch.add(implicit, other)
+
+        self.assertEqual(result.device, torch.device("maia:0"))
+
     def test_convert_fake_to_real(self):
         x = torch.ones([20])
         with FakeTensorMode(allow_non_fake_inputs=True) as m:
