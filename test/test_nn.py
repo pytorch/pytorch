@@ -6484,6 +6484,21 @@ def _bilinear_backward_runs_nhwc_gather(fn):
 class TestNNDeviceType(NNTestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
+    @onlyAccelerator
+    @dtypes(torch.float32, torch.float16, torch.bfloat16, torch.int32)
+    @parametrize_test("shape", [(256, 1000), (4096, 63), (4096, 62), (8, 8192), (64, 4096)])
+    def test_reduction_innermost_strided_rows(self, device, dtype, shape):
+        # Rows are contiguous but not adjacent and the gaps hold NaN (127 for ints), so a kernel that walks
+        # rows n apart instead of stride(0) apart reads poison. On MPS the shapes reach the innermost, chunk (with
+        # vec4 loads at a row stride of 136, without at 134), argmax split-K and generic kernels; integer values
+        # keep every float32 sum exact, and half results round the same way on both sides.
+        m, n = shape
+        x = torch.full((2 * m, n + 5), torch.nan if dtype.is_floating_point else 127, dtype=dtype, device=device)
+        x[::2, 1:n + 4] = torch.randint(-3, 4, (m, n + 3), device=device).to(dtype)
+        for view in (x[::2, 1:n + 1], x[::2, 4:n + 4]):
+            for fn in (lambda t: t.sum(-1), lambda t: t.amax(-1), lambda t: t.argmax(-1), lambda t: t.max(-1)):
+                self.assertEqual(fn(view), fn(view.cpu()))
+
     @dtypes(torch.float, torch.double)
     @parametrize_test("use_pos_weight", [False, True])
     @parametrize_test("create_graph", [False, True])
