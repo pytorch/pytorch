@@ -55,7 +55,7 @@ from torch.utils._sympy.singleton_int import SingletonInt
 from torch.utils._sympy.solve import INEQUALITY_TYPES, mirror_rel_op, try_solve
 from torch.utils._sympy.value_ranges import bound_sympy, ValueRanges
 from torch._inductor.bounds import ValueRangeAnalysis
-from torch._inductor.index_propagation import TypedExpr
+from torch._inductor.index_propagation import SymPyOps, TypedExpr
 
 
 UNARY_OPS = [
@@ -1453,6 +1453,37 @@ class TestTypedExpr(TestCase):
         I = Identity(1, evaluate=False)
         typed_I = TypedExpr(I, torch.int32)
         self.assertEqual(typed_I.expr, 1)
+
+    def test_value_range_integer_narrowing(self):
+        r = ValueRanges(0, 131)
+        int8_range = ValueRanges(-128, 127)
+        self.assertEqual(ValueRangeAnalysis.to_dtype(r, torch.int8), int8_range)
+        self.assertEqual(ValueRangeAnalysis.index_expr(r, torch.int8), int8_range)
+        self.assertEqual(ValueRangeAnalysis.to_dtype(r, torch.int64), r)
+        self.assertEqual(
+            ValueRangeAnalysis.to_dtype(ValueRanges(-4, 4), torch.int8),
+            ValueRanges(-4, 4),
+        )
+        self.assertEqual(
+            ValueRangeAnalysis.to_dtype(ValueRanges(-1, 256), torch.uint8),
+            ValueRanges(0, 255),
+        )
+
+    def test_sympy_ops_mod_sign_guard(self):
+        # ops.mod has C fmod semantics, which agree with ModularIndexing only
+        # when the operand signs agree
+        def mod(x, y):
+            return SymPyOps.mod(TypedExpr(x, torch.int64), TypedExpr(y, torch.int64))
+
+        i = sympy.Symbol("i", integer=True, nonnegative=True)
+        self.assertEqual(mod(5, 3).expr, 2)
+        self.assertEqual(mod(-5, -3).expr, -2)
+        self.assertEqual(mod(i, 3).expr, ModularIndexing(i, 1, 3))
+        self.assertIs(mod(-5, 3), NotImplemented)
+        self.assertIs(mod(5, -3), NotImplemented)
+        self.assertIs(mod(i - 5, 3), NotImplemented)
+        self.assertIs(mod(-1 - i, -3), NotImplemented)
+        self.assertIs(mod(-5, -1 - i), NotImplemented)
 
 
 class TestCCodePrinting(TestCase):
