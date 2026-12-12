@@ -79,5 +79,11 @@ runs:
           set -x
         fi
 
+        # main, nightly, release and v* builds share the BuildKit pods with PR
+        # builds, so they build without any cache a PR build could have written
+        case "${GITHUB_REF}" in
+          refs/heads/main|refs/heads/nightly|refs/heads/release/*|refs/tags/v*) TAGS+=(--no-cache) ;;
+        esac
+
         bash .github/scripts/build_with_remote_buildkit.sh \
           ".ci/docker/${DOCKER_BUILD_DIR}/build.sh" "${DOCKER_IMAGE_NAME}:${DOCKER_IMAGE_PREFIX}" "${TAGS[@]}"
