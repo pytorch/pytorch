@@ -228,7 +228,6 @@ from .variables.object_protocol import (
     pyexception_class_check,
     pyexception_instance_check,
     pyiter_send,
-    pyobject_format,
     pysequence_contains,
     type_is_immutable,
 )
@@ -4294,22 +4293,11 @@ class InstructionTranslatorBase(
         return value
 
     def _format_value(self, fmt_spec: VariableTracker, flags: int) -> None:
-        value = self.pop()
-        if isinstance(value, SymNodeVariable):
-            from torch._dynamo.variables.lazy import (
-                LazySymNodeFormatString,
-                LazyVariableTracker,
-            )
-
-            value = LazyVariableTracker.create(
-                LazySymNodeFormatString(value, fmt_spec), source=None
-            )
-            self.push(value)
-            return
-
-        value = self._convert_value(value, flags & 0x03)
+        value = self._convert_value(self.pop(), flags & 0x03)
+        # builtins.format is PyObject_Format, and its dispatch keeps lazy constants lazy
+        format_fn = SourcelessBuilder.create_internal_builtin(format)
         try:
-            self.push(pyobject_format(self, value, fmt_spec))
+            self.push(format_fn.call_function(self, [value, fmt_spec], {}))
         except Unsupported:
             if self.output.should_exit:
                 raise
@@ -4336,7 +4324,17 @@ class InstructionTranslatorBase(
         kwargs: dict[str, VariableTracker] = {}
         if inst.arg is None:
             raise AssertionError("expected inst.arg is not None to be true")
-        for part in self.popn(inst.arg):
+        parts = self.popn(inst.arg)
+        # isinstance doesn't realize lazy constants, so concatenating keeps them lazy
+        if parts and all(isinstance(part, ConstantVariable) for part in parts):
+            add = SourcelessBuilder.create_internal_builtin(operator.add)
+            self.push(
+                functools.reduce(
+                    lambda a, b: add.call_function(self, [a, b], {}), parts
+                )
+            )
+            return
+        for part in parts:
             if part.is_python_constant():
                 format_string_parts.append("{}")
                 args.append(part)
