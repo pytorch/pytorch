@@ -295,10 +295,6 @@ S390X_BLOCKLIST = [
     # depend on z3-solver
     "fx/test_z3_gradual_types",
     "test_proxy_tensor",
-    # depends on torchvision
-    # crash on s390x that needs investigation
-    "test_schema_check",
-    "test_meta",
     # needs fixes in s390x vectorization code
     "inductor/test_compile_subprocess",
 ]
