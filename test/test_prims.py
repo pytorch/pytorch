@@ -558,6 +558,19 @@ class TestRefs(TestCase):
         with self.assertRaisesRegex(RuntimeError, "not broadcastable"):
             torch.ops.prims.copy_to(dst, src)
 
+    @parametrize("src_shape", [(1,), (3,)])
+    def test_copy_to_unbacked_dst(self, device, src_shape):
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        def f(mask, src):
+            dst = torch.zeros(mask.nonzero().shape[0], device=device)
+            return torch.ops.prims.copy_to(dst, src)
+
+        mask = torch.tensor([1, 0, 1, 1], device=device)
+        src = torch.randn(src_shape, device=device)
+        gm = make_fx(f, tracing_mode="symbolic")(mask, src)
+        self.assertEqual(gm(mask, src), torch.zeros(3, device=device).copy_(src))
+
     # From https://github.com/pytorch/pytorch/issues/109558
     def test_infinite_loop_from_py_dispatcher(self, device):
         # enables prim decomps
