@@ -920,22 +920,30 @@ static inline int PyLong_AsInt(PyObject *obj)
 static inline int
 PyObject_VisitManagedDict(PyObject *obj, visitproc visit, void *arg)
 {
+#if PY_VERSION_HEX >= 0x030C0000
+    return _PyObject_VisitManagedDict(obj, visit, arg);
+#else
     PyObject **dict = _PyObject_GetDictPtr(obj);
     if (dict == NULL || *dict == NULL) {
-        return -1;
+        return 0;
     }
     Py_VISIT(*dict);
     return 0;
+#endif
 }
 
 static inline void
 PyObject_ClearManagedDict(PyObject *obj)
 {
+#if PY_VERSION_HEX >= 0x030C0000
+    _PyObject_ClearManagedDict(obj);
+#else
     PyObject **dict = _PyObject_GetDictPtr(obj);
     if (dict == NULL || *dict == NULL) {
         return;
     }
     Py_CLEAR(*dict);
+#endif
 }
 #endif
 

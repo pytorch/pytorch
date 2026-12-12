@@ -30,6 +30,7 @@
 #include <torch/csrc/utils/pybind.h>
 #include <torch/csrc/utils/pycfunction_helpers.h>
 #include <torch/csrc/utils/pyobject_preservation.h>
+#include <torch/csrc/utils/pythoncapi_compat.h>
 #include <torch/csrc/utils/python_arg_parser.h>
 #include <torch/csrc/utils/python_dispatch.h>
 #include <torch/csrc/utils/python_strings.h>
@@ -3600,6 +3601,13 @@ static struct PyGetSetDef THPVariable_properties[] = {
      nullptr,
      nullptr,
      nullptr},
+#if PY_VERSION_HEX >= 0x030C0000
+    {"__dict__",
+     PyObject_GenericGetDict,
+     PyObject_GenericSetDict,
+     nullptr,
+     nullptr},
+#endif
     {nullptr}};
 
 static PyMappingMethods THPVariable_as_mapping = {
@@ -3725,6 +3733,9 @@ static void THPVariable_dealloc(PyObject* self);
 static int THPVariable_clear(THPVariable* self);
 static int THPVariable_traverse(PyObject* self, visitproc visit, void* arg);
 
+#if PY_VERSION_HEX >= 0x030C0000
+static PyTypeObject* THPVariableTypePtr = nullptr;
+#else
 static PyTypeObject THPVariableType = {
     PyVarObject_HEAD_INIT(&THPVariableMetaType, 0)
     "torch._C.TensorBase", /* tp_name */
@@ -3769,6 +3780,15 @@ static PyTypeObject THPVariableType = {
     // THPVariableMeta.  Instead, subclass it first and then construct it
     THPVariable_pynew, /* tp_new */
 };
+#endif
+
+static PyTypeObject* get_thp_variable_type() {
+#if PY_VERSION_HEX >= 0x030C0000
+  return THPVariableTypePtr;
+#else
+  return &THPVariableType;
+#endif
+}
 
 PyObject* THPVariable_pynew(
     PyTypeObject* type,
@@ -3776,7 +3796,7 @@ PyObject* THPVariable_pynew(
     PyObject* kwargs) {
   HANDLE_TH_ERRORS
   TORCH_CHECK(
-      type != &THPVariableType,
+      type != get_thp_variable_type(),
       "Cannot directly construct TensorBase; subclass it and then construct that");
   jit::tracer::warn("torch.Tensor", jit::tracer::WARN_CONSTRUCTOR);
   // WARNING: tensor is NOT guaranteed to be a fresh tensor; e.g., if it was
@@ -3794,6 +3814,9 @@ PyObject* THPVariable_pynew(
 }
 
 static int THPVariable_clear(THPVariable* self) {
+#if PY_VERSION_HEX >= 0x030C0000
+  PyObject_ClearManagedDict((PyObject*)self);
+#endif
   // First clear Tensor specific things
   Py_CLEAR(self->backward_hooks);
   Py_CLEAR(self->post_accumulate_grad_hooks);
@@ -3824,9 +3847,18 @@ static int THPVariable_clear(THPVariable* self) {
 
 static void THPVariable_dealloc(PyObject* self) {
   PyObject_GC_UnTrack(self);
+#if PY_VERSION_HEX >= 0x030C0000
+  PyObject_ClearWeakRefs(self);
+#endif
   THPVariable_clear((THPVariable*)self);
   ((THPVariable*)self)->cdata.~Variable();
+#if PY_VERSION_HEX >= 0x030C0000
+  PyTypeObject* type = Py_TYPE(self);
+  type->tp_free(self);
+  Py_DECREF(type);
+#else
   Py_TYPE(self)->tp_free(self);
+#endif
 }
 
 static void TORCH_CHECK_TENSOR_SUBTYPE(PyObject* cls) {
@@ -3837,8 +3869,8 @@ static void TORCH_CHECK_TENSOR_SUBTYPE(PyObject* cls) {
       ")");
   PyTypeObject* type = reinterpret_cast<PyTypeObject*>(cls);
   TORCH_CHECK_TYPE(
-      type == &THPVariableType || cls == THPVariableClass ||
-          PyType_IsSubtype(type, &THPVariableType),
+      type == get_thp_variable_type() || cls == THPVariableClass ||
+          PyType_IsSubtype(type, get_thp_variable_type()),
       "Creating a Tensor subclass from a class that does not inherit from "
       "Tensor is not possible. Make sure your class inherits from Tensor.");
 }
@@ -3890,6 +3922,12 @@ static void TORCH_CHECK_TENSOR_SUBTYPE(PyObject* cls) {
 ///
 
 static int THPVariable_traverse(PyObject* self, visitproc visit, void* arg) {
+#if PY_VERSION_HEX >= 0x030C0000
+  Py_VISIT(Py_TYPE(self));
+  if (int rc = PyObject_VisitManagedDict(self, visit, arg)) {
+    return rc;
+  }
+#endif
   THPVariable* var = reinterpret_cast<THPVariable*>(self);
   Py_VISIT(var->backward_hooks);
   Py_VISIT(var->post_accumulate_grad_hooks);
@@ -4016,13 +4054,47 @@ bool THPVariable_initModule(PyObject* module) {
   static std::vector<PyMethodDef> methods;
   THPUtils_addPyMethodDefs(methods, torch::autograd::variable_methods);
   THPUtils_addPyMethodDefs(methods, extra_methods);
+#if PY_VERSION_HEX >= 0x030C0000
+  // NOLINTNEXTLINE(*c-arrays)
+  PyType_Slot slots[] = {
+      {Py_tp_dealloc, reinterpret_cast<void*>(THPVariable_dealloc)},
+      {Py_tp_traverse, reinterpret_cast<void*>(THPVariable_traverse)},
+      {Py_tp_clear, reinterpret_cast<void*>(THPVariable_clear)},
+      {Py_tp_methods, methods.data()},
+      {Py_tp_getset, THPVariable_properties},
+      {Py_tp_new, reinterpret_cast<void*>(THPVariable_pynew)},
+      {Py_mp_length, reinterpret_cast<void*>(THPVariable_length)},
+      {Py_mp_subscript, reinterpret_cast<void*>(THPVariable_getitem)},
+      {Py_mp_ass_subscript, reinterpret_cast<void*>(THPVariable_setitem)},
+      {0, nullptr},
+  };
+  PyType_Spec spec = {
+      "torch._C.TensorBase",
+      sizeof(THPVariable),
+      0,
+      Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE | Py_TPFLAGS_HAVE_GC |
+          Py_TPFLAGS_MANAGED_DICT | Py_TPFLAGS_MANAGED_WEAKREF |
+          Py_TPFLAGS_IMMUTABLETYPE,
+      slots,
+  };
+  THPVariableTypePtr = reinterpret_cast<PyTypeObject*>(
+      PyType_FromMetaclass(&THPVariableMetaType, module, &spec, nullptr));
+  if (!THPVariableTypePtr)
+    return false;
+  if (PyModule_AddType(module, THPVariableTypePtr) < 0) {
+    Py_CLEAR(THPVariableTypePtr);
+    return false;
+  }
+  Py_DECREF(THPVariableTypePtr);
+#else
   THPVariableType.tp_methods = methods.data();
   if (PyModule_AddType(module, &THPVariableType) < 0)
     return false;
-  Py_INCREF(&THPVariableType);
-  if (PyModule_AddObject(module, "_TensorBase", (PyObject*)&THPVariableType) <
-      0) {
-    Py_DECREF(&THPVariableType);
+#endif
+  Py_INCREF(get_thp_variable_type());
+  if (PyModule_AddObject(
+          module, "_TensorBase", (PyObject*)get_thp_variable_type()) < 0) {
+    Py_DECREF(get_thp_variable_type());
     return false;
   }
 #ifdef USE_DISTRIBUTED
