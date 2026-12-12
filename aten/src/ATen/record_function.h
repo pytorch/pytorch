@@ -7,6 +7,7 @@
 #include <optional>
 
 #include <array>
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <string_view>
@@ -545,8 +546,44 @@ struct TORCH_API RecordFunction {
 
 TORCH_API StepCallbacks getStepCallbacks(RecordScope scope);
 
+// Same as getStepCallbacksUnlessEmptyInline below. Out of line so that code
+// compiled against older headers, where this was the only version, still
+// links; new code should call the inline one.
 TORCH_API std::optional<StepCallbacks> getStepCallbacksUnlessEmpty(
     RecordScope scope);
+
+namespace detail {
+// Global callbacks plus one per thread that has thread-local callbacks. Zero
+// means no thread can have active callbacks. May overcount (e.g. disabled
+// callbacks), never undercounts. Only record_function.cpp updates it.
+// getStepCallbacksUnlessEmptyInline compiles the zero check into every caller,
+// including already-built extensions, so zero must keep meaning that no
+// callback can run.
+extern TORCH_API std::atomic<int64_t> num_callback_sources;
+
+TORCH_API std::optional<StepCallbacks> getStepCallbacksUnlessEmptySlow(
+    RecordScope scope);
+TORCH_API bool hasCallbacksForScopeSlow(RecordScope scope);
+} // namespace detail
+
+// Called for every operator call, so check for the common case of no
+// callbacks at all inline, without a call or thread-local lookup.
+inline std::optional<StepCallbacks> getStepCallbacksUnlessEmptyInline(
+    RecordScope scope) {
+#if defined(_WIN32)
+  // Reading an exported variable from another DLL needs dllimport, which code
+  // built without cmake_macros.h (e.g. Inductor's cpp_wrapper) doesn't get.
+  return getStepCallbacksUnlessEmpty(scope);
+#else
+  // Relaxed: a callback registered on another thread is picked up on a later
+  // call, as with the version check behind the slow path.
+  if (detail::num_callback_sources.load(std::memory_order_relaxed) == 0)
+      [[likely]] {
+    return std::nullopt;
+  }
+  return detail::getStepCallbacksUnlessEmptySlow(scope);
+#endif
+}
 
 namespace detail {
 template <typename Inputs, typename... Args>
@@ -740,6 +777,20 @@ TORCH_API void clearGlobalCallbacks();
 // for both thread local and global callbacks
 TORCH_API bool hasCallbacks();
 TORCH_API void clearCallbacks();
+
+/**
+ * hasCallbacksForScope returns whether any callback could run for `scope` on
+ * this thread: enabled, registered for the scope, and with RecordFunction
+ * enabled. Unlike getStepCallbacksUnlessEmpty it doesn't sample, and unlike
+ * hasCallbacks it doesn't lock.
+ */
+inline bool hasCallbacksForScope(RecordScope scope) {
+  if (detail::num_callback_sources.load(std::memory_order_relaxed) == 0)
+      [[likely]] {
+    return false;
+  }
+  return detail::hasCallbacksForScopeSlow(scope);
+}
 
 /**
  * enableRecordFunction enables RecordFunction thread locally

@@ -26,7 +26,8 @@ import textwrap
 import threading
 import warnings
 from bisect import bisect_right
-from collections.abc import Set as AbstractSet
+from collections.abc import Mapping, Set as AbstractSet
+from concurrent.futures import TimeoutError as FuturesTimeoutError, wait as futures_wait
 from copy import copy
 from ctypes import c_void_p, CDLL, cdll
 from datetime import timedelta
@@ -84,6 +85,7 @@ from torch._inductor.codegen.rocm.compile_command import (
 )
 from torch._inductor.compile_worker.utils import in_toplevel_process
 from torch._inductor.cpp_builder import (
+    _get_rocm_clang_cl_windows,
     _LINKER_SCRIPT,
     _set_gpu_runtime_env,
     _TORCH_PATH,
@@ -122,6 +124,7 @@ from torch._inductor.utils import (
     is_linux,
     is_windows,
     parallel_num_threads,
+    strict_constraint_symbols,
     XPU_KERNEL_FORMAT,
 )
 from torch._library.fake_class_registry import FakeScriptObject
@@ -157,12 +160,16 @@ from .cache_key import (
     FX_GRAPH_CACHE_KEY_STRATEGY,
     SYSTEM_CACHE_KEY_STRATEGY,
 )
-from .output_code import CompiledFxGraph
+from .output_code import (
+    annotate_fx_graph_runnable,
+    CompiledFxGraph,
+    fx_graph_runnable_metadata,
+)
 from .remote_cache import cache_stats, create_cache
 from .runtime import autotune_cache
 from .runtime.autotune_cache import AutotuneCacheBundler
 from .triton_bundler import TritonBundler
-from .virtualized import V
+from .virtualized import prepare_choices_class_for_cache_key, V
 
 
 T = TypeVar("T")
@@ -366,7 +373,14 @@ class CacheBase:
                 torch.cuda.current_device()
             )
             if torch.version.cuda is not None:
-                device_info["name"] = device_properties.name
+                # Not the product name: SKUs of one chip report different names
+                # and would otherwise never share a cache entry. Generated code
+                # depends on the compute capability and the SM count (see
+                # DeviceProperties).
+                device_info["name"] = (
+                    f"sm_{device_properties.major}{device_properties.minor}"
+                    f"-{device_properties.multi_processor_count}"
+                )
                 version_info["cuda"] = torch.version.cuda
             else:
                 device_info["name"] = device_properties.gcnArchName
@@ -523,6 +537,10 @@ class PersistentCache(CacheBase):
             self.update_local_cache(local_cache)
 
         return timings
+
+
+# Placeholder that is patched with the real bytes of large constants.
+_CONSTS_MAGIC_NUMBER = 0x1234567899ABCDEF
 
 
 def get_lock_dir() -> str:
@@ -1648,6 +1666,7 @@ class FxGraphHashDetails:
             triton_kernel_wrapper_mutation,
         )
         from torch._inductor.codegen.wrapper import (
+            user_defined_triton_kernel_specialization,
             user_defined_triton_kernel_transitive_closure_source_code,
         )
 
@@ -1685,12 +1704,38 @@ class FxGraphHashDetails:
                             kernel
                         )
                     )
+                    do_not_specialize, alignment_exclusions = (
+                        user_defined_triton_kernel_specialization(kernel)
+                    )
                     constant_args = kernel_side_table.get_constant_args(
                         node.kwargs["constant_args_idx"]
                     )
                     self.user_defined_triton_source.append(
-                        (kernel_source, constant_args, configs)
+                        (
+                            kernel_source,
+                            do_not_specialize,
+                            alignment_exclusions,
+                            constant_args,
+                            configs,
+                        )
                     )
+
+        # When cudagraph_kernel_annotations is on, the per-call-site nn.Module FQN
+        # is baked into the generated wrapper. nn_module_stack lives in node.meta,
+        # which is excluded from gm's reduce (see above), so include it in the key
+        # explicitly -- otherwise structurally-identical call sites (e.g. repeated
+        # transformer layers) share a cache entry and all bake the first site's FQN.
+        if config.triton.cudagraph_kernel_annotations and gm is not None:
+            self.fqn_annotations: list[tuple[str, tuple[str, ...]]] = []
+            for module in gm.modules():
+                if not isinstance(module, torch.fx.GraphModule):
+                    continue
+                for node in module.graph.nodes:
+                    stack = node.meta.get("nn_module_stack")
+                    if stack:
+                        self.fqn_annotations.append(
+                            (node.name, tuple(v[0] for v in stack.values()))
+                        )
 
         no_tensor_inputs = not any(isinstance(x, torch.Tensor) for x in example_inputs)
         # This device index is usually already encoded by the device of the inputs
@@ -1750,6 +1795,15 @@ class FxGraphHashDetails:
         self.conv_template_allow_tf32 = self._template_allow_tf32(
             device_types, lambda iface: iface.conv_allow_tf32()
         )
+        # mm_allow_tf32 adds no hint guard for dims under a strict user min/max,
+        # and neither the key nor the replayed guards record those constraints.
+        # Without this, an entry compiled with a plain mark_dynamic would replay
+        # its guard onto a constrained dim and raise ConstraintViolationError.
+        shape_env = FxGraphCache._get_shape_env()
+        if shape_env is not None and (
+            strict_syms := strict_constraint_symbols(shape_env)
+        ):
+            self.strict_constraint_symbols = sorted(str(s) for s in strict_syms)
 
         # compile-on-one-rank changes wrapper and kernel codegen (runtime device
         # resolution, DeviceProperties(index=None)) even for graphs that contain no
@@ -1763,6 +1817,10 @@ class FxGraphHashDetails:
         # Also hash on various system info (including the triton compiler version).
         self.torch_version = torch_key()
         self.system_info = CacheBase.get_system()
+        # With triton.tlx_mode set, the first V.choices access installs TLX, which
+        # replaces config.inductor_choices_class; do that before snapshotting the
+        # config.
+        prepare_choices_class_for_cache_key()
         self.inductor_config = config.save_config_portable(
             ignore_private_configs=False, readonly_values=True
         )
@@ -2243,6 +2301,7 @@ class FxGraphCache(GuardedCache[CompiledFxGraph]):
         graph: CompiledFxGraph,
         cache_info: CacheInfo,
         constants: CompiledFxGraphConstants,
+        fx_kwargs: Mapping[str, Any] | None = None,
     ) -> tuple[CompiledFxGraph | None, CacheInfo]:
         """
         Cache specific post compile steps that need to run if we find a graph in the cache
@@ -2295,14 +2354,17 @@ class FxGraphCache(GuardedCache[CompiledFxGraph]):
 
         output_code_log.debug("Output code: \n%s", code)
         output_code_log.debug("Output code written to: %s", artifact_path)
-        # On cache hit, use artifact path as filename
+        current_fx_kwargs = cast(
+            "_CompileFxKwargs",
+            {**graph.fx_kwargs, "graph_id": None, **(fx_kwargs or {})},
+        )
+        graph.fx_kwargs = current_fx_kwargs
         trace_structured(
             "artifact",
-            metadata_fn=lambda: {
-                "name": "fx_graph_runnable",
-                "encoding": "string",
-            },
-            payload_fn=lambda: graph.runnable_graph_str,
+            metadata_fn=lambda: fx_graph_runnable_metadata(current_fx_kwargs),
+            payload_fn=lambda: annotate_fx_graph_runnable(
+                graph.runnable_graph_str, current_fx_kwargs
+            ),
         )
         trace_structured(
             "inductor_post_grad_graph",
@@ -2350,6 +2412,7 @@ class FxGraphCache(GuardedCache[CompiledFxGraph]):
         constants: CompiledFxGraphConstants,
         evaluate_guards: Callable[[str, list[int] | list[torch.SymInt]], bool]
         | None = None,
+        fx_kwargs: Mapping[str, Any] | None = None,
     ) -> tuple[CompiledFxGraph | None, CacheInfo]:
         """
         Lookup a compiled graph in the cache by key. On a hit, return the
@@ -2405,7 +2468,9 @@ class FxGraphCache(GuardedCache[CompiledFxGraph]):
                 "fx graph cache key %s post-load guards: %s", key, shape_env.guards
             )
 
-        return FxGraphCache.cache_hit_post_compile(graph, cache_info, constants)
+        return FxGraphCache.cache_hit_post_compile(
+            graph, cache_info, constants, fx_kwargs
+        )
 
     @staticmethod
     def _current_extern_libs_key() -> str | None:
@@ -2578,6 +2643,7 @@ class FxGraphCache(GuardedCache[CompiledFxGraph]):
         constants: CompiledFxGraphConstants,
         evaluate_guards: Callable[[str, list[int] | list[torch.SymInt]], bool]
         | None = None,
+        fx_kwargs: Mapping[str, Any] | None = None,
     ) -> tuple[CompiledFxGraph | None, CacheInfo]:
         """
         Lookup the graph with the given key, and return results and metadata.
@@ -2585,7 +2651,13 @@ class FxGraphCache(GuardedCache[CompiledFxGraph]):
         differently from FXGraphCache.
         """
         compiled_graph, cache_info = FxGraphCache._lookup_graph(
-            key, example_inputs, local, remote_cache, constants, evaluate_guards
+            key=key,
+            example_inputs=example_inputs,
+            local=local,
+            remote_cache=remote_cache,
+            constants=constants,
+            evaluate_guards=evaluate_guards,
+            fx_kwargs=fx_kwargs,
         )
         cache_info: CacheInfo = {
             **cache_info,
@@ -2760,6 +2832,7 @@ class CpuTritonKernelCache:
         launcher_bytes: bytes,
         kernel_symbol: str,
         signature: dict[str, Any],
+        num_cpu_threads: int = 1,
     ) -> None:
         out_dir = split_aot_inductor_output_path(config.aot_inductor.output_path)[0]
         _, kernel_so_path = write(
@@ -2773,6 +2846,7 @@ class CpuTritonKernelCache:
             "launcher_so_path": launcher_so_path,
             "kernel_symbol": kernel_symbol,
             "signature": signature,
+            "num_cpu_threads": num_cpu_threads,
         }
 
     @classmethod
@@ -2980,8 +3054,13 @@ class AotCodeCompiler:
                 symbol_prefix = "_"
             elif platform == "win32":
                 symbol_prefix = ""
-                # ASM build is not supported on Windows, force use CPP build.
-                use_asm_build = False
+                if torch.version.hip is None:
+                    # ASM build is not supported on Windows, force use CPP build.
+                    use_asm_build = False
+                elif graph.mutated_buffers & OrderedSet(graph.constants.keys()):
+                    section_attr = '.data, "dw"'
+                else:
+                    section_attr = '.rdata, "dr"'
             else:
                 raise RuntimeError(f"Unsupported platform: {platform}")
 
@@ -2999,10 +3078,15 @@ class AotCodeCompiler:
                 symbol_prefix: str,
                 is_large_consts: bool,
             ) -> tuple[str, str]:
+                start = f"{symbol_prefix}_binary_constants_bin_start"
+                end = f"{symbol_prefix}_binary_constants_bin_end"
+                if platform == "win32":
+                    # MSVC-mangled names of the uint8_t[] arrays in model_base.h.
+                    start, end = f'"?{start}@@3PAEA"', f'"?{end}@@3PAEA"'
                 consts_asm = f"\t.section\t{section_attr}\n"
                 consts_asm += f"\t.balign {align_bytes}\n"
-                consts_asm += f"\t.globl\t{symbol_prefix}_binary_constants_bin_start\n"
-                consts_asm += f"{symbol_prefix}_binary_constants_bin_start:\n"
+                consts_asm += f"\t.globl\t{start}\n"
+                consts_asm += f"{start}:\n"
                 if not is_large_consts:
                     for c in consts:
                         consts_asm += f"\t.byte {c}\n"
@@ -3011,10 +3095,10 @@ class AotCodeCompiler:
                     if not consts:
                         consts_asm += "\t.space 1\n"
                 else:
-                    consts_asm += "\t.quad 0x1234567899abcdef\n"
+                    consts_asm += f"\t.quad {_CONSTS_MAGIC_NUMBER:#x}\n"
                     consts_asm += f"\t.space {len(consts) - 8}\n"
-                consts_asm += f".globl\t{symbol_prefix}_binary_constants_bin_end\n"
-                consts_asm += f"{symbol_prefix}_binary_constants_bin_end:\n"
+                consts_asm += f".globl\t{end}\n"
+                consts_asm += f"{end}:\n"
                 return consts_asm, "weights.S"
 
             # Use c++ to convert consts to object file can support more compilers, such as msvc and icx.
@@ -3122,21 +3206,27 @@ end
                 BuildOption=object_build_options,
             )
             consts_o = object_builder.get_target_file_path()
-            if use_asm_build is False and is_zero_size_consts:
+            if (use_asm_build is False and is_zero_size_consts) or (
+                use_asm_build and platform == "win32"
+            ):
                 run_asm_build_object(str(consts_s), consts_o, str(consts_s.parent))
             else:
                 object_builder.build()
 
             if is_large_consts and use_asm_build:
+                magic = _CONSTS_MAGIC_NUMBER.to_bytes(8, sys.byteorder)
                 with open(consts_o, "r+b") as f:
-                    f.seek(0)
-                    hdr = f.read(1024)
-                    # Search for magic number and write the actual data over it
-                    start_idx = (
-                        hdr.find(b"\xef\xcd\xab\x99\x78\x56\x34\x12")
-                        if sys.byteorder == "little"
-                        else hdr.find(b"\x12\x34\x56\x78\x99\xab\xcd\xef")
-                    )
+                    if platform == "win32":
+                        # COFF section data may start past the first 1024 bytes.
+                        import mmap
+
+                        with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+                            start_idx = mm.find(magic)
+                    else:
+                        f.seek(0)
+                        hdr = f.read(1024)
+                        # Search for magic number and write the actual data over it
+                        start_idx = hdr.find(magic)
                     if start_idx == -1:
                         raise AssertionError(
                             "Magic number not found in constants header"
@@ -3534,9 +3624,8 @@ end
             cubins_o = []
             asm_files = []
             fatbin_cmds: list[tuple[str, str, str | None, str | None]] = []
-            if not _IS_WINDOWS:
+            if not _IS_WINDOWS or torch.version.hip is not None:
                 cubins_to_embed: list[tuple[str, str]] = []
-                ld, objcopy = get_ld_and_objcopy(use_relative_path)
                 kernels = getattr(V.graph.wrapper_code, "_kernel_name_to_body", {})
                 for kernel_name, value in CudaKernelParamCache.cache.items():
                     if kernel_name not in kernels:
@@ -3631,7 +3720,18 @@ end
                     ):
                         list(pool.map(_compile_fatbin, fatbin_cmds))
 
-                if cubins_to_embed:
+                if cubins_to_embed and _IS_WINDOWS:
+                    rocm_clang = os.path.join(
+                        os.path.dirname(_get_rocm_clang_cl_windows()), "clang.exe"
+                    )
+                    cubins_o.append(
+                        batch_convert_cubins_to_obj(
+                            cubins_to_embed,
+                            os.path.dirname(output_so),
+                            cpp_compiler=rocm_clang,
+                        )
+                    )
+                elif cubins_to_embed:
                     # Batch all cubins into a single .o using .incbin assembly.
                     # This replaces N * 3 subprocess calls (ld + 2x objcopy per
                     # cubin) with a single compiler invocation.
@@ -3647,6 +3747,7 @@ end
                             "Batched cubin embedding failed, "
                             "falling back to per-cubin objcopy"
                         )
+                        ld, objcopy = get_ld_and_objcopy(use_relative_path)
                         for cubin_file, kernel_name in cubins_to_embed:
                             cubins_o.append(
                                 convert_cubin_to_obj(
@@ -5920,11 +6021,10 @@ class LambdaFuture(CodeCacheFuture):
 
     def result(self, timeout: float | None = None) -> Callable[..., Any]:
         if timeout is not None and self.future is not None:
-            # Wait on the underlying cross-process future with the caller's
-            # timeout; raises concurrent.futures.TimeoutError if it does not
-            # resolve in time. result_fn will then consume the completed
-            # future without blocking further.
-            self.future.result(timeout=timeout)
+            # Wait on the underlying cross-process future; result_fn owns any failure from it.
+            _, not_done = futures_wait((self.future,), timeout=timeout)
+            if not_done:
+                raise FuturesTimeoutError
         return self.result_fn()
 
 
@@ -5941,16 +6041,21 @@ class StaticAutotunerFuture(CodeCacheFuture):
         # We don't store the source code on the CachingAutotuner itself
         # since it can be very large.
         self.reload_kernel_from_src: Callable[[], Any] | None = None
+        # A multi-kernel and wait() can resolve the same future; precompile it once.
+        self._resolved = False
 
     def result(self, timeout: float | None = None) -> CachingAutotuner:
         # timeout is accepted for interface parity with other CodeCacheFuture
         # subclasses; this work is synchronous in-process and has no pending
         # future to wait on.
+        if self._resolved:
+            return self.static_autotuner
         if self.reload_kernel_from_src is None:
             raise AssertionError(
                 "reload_kernel_from_src must be set before calling result()"
             )
         with dynamo_timed("StaticAutotunerFuture.warm_precompile"):
+            self.static_autotuner.restore_after_unpickle(old_values=None)
             self.static_autotuner.recheck_autotune_cache(
                 reload_kernel_from_src=self.reload_kernel_from_src
             )
@@ -5959,4 +6064,5 @@ class StaticAutotunerFuture(CodeCacheFuture):
                 reload_kernel=self.reload_kernel_from_src,
                 static_triton_bundle_key=None,  # no need to save again
             )
+            self._resolved = True
             return self.static_autotuner

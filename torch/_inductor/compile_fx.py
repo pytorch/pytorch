@@ -52,6 +52,7 @@ from torch._dynamo.utils import (
     set_feature_use,
 )
 from torch._functorch import aot_autograd, config as functorch_config
+from torch._functorch._aot_autograd.schemas import OutputType
 from torch._functorch._aot_autograd.subclass_parametrization import (
     unwrap_tensor_subclass_parameters,
 )
@@ -80,10 +81,12 @@ from torch._inductor.debug import (
     save_args_for_compile_fx_inner,
 )
 from torch._inductor.output_code import (
+    annotate_fx_graph_runnable,
     CompiledAOTI,
     CompiledFxGraph,
     CompiledFxGraphConstantsWithGm,
     copy_strided_storage_,
+    fx_graph_runnable_metadata,
     get_expanded_dims,
     index_expanded_dims,
     OutputCode,
@@ -1279,6 +1282,7 @@ def _compile_fx_inner(
                     remote_cache,
                     is_backward=graph_kwargs.get("is_backward", False),
                     constants=constants,
+                    fx_kwargs=graph_kwargs,
                 )
             else:
                 log.debug("Failed to generate FX cache key")
@@ -1650,14 +1654,11 @@ class _InProcessFxCompile(FxCompile):
                     is_inference=is_inference,
                 )
                 produced.append(fd.getvalue())
-                return produced[0]
+                return annotate_fx_graph_runnable(produced[0], graph_kwargs)
 
             trace_structured(
                 "artifact",
-                metadata_fn=lambda: {
-                    "name": "fx_graph_runnable",
-                    "encoding": "string",
-                },
+                metadata_fn=lambda: fx_graph_runnable_metadata(graph_kwargs),
                 payload_fn=_fx_graph_runnable_payload,
             )
             runnable_graph_str = produced[0] if produced else ""
@@ -1716,8 +1717,8 @@ class _InProcessFxCompile(FxCompile):
             )
             with V.set_fake_mode(fake_mode):
                 # has some issues with memory in training
-                cuda_context = get_cuda_device_context(gm)
-                with cuda_context:
+                device_context = get_device_context(gm)
+                with device_context:
                     _recursive_post_grad_passes(gm, is_inference=is_inference)
                 V.debug.fx_graph_transformed(gm, example_inputs)
                 post_grad_graphs_log.debug(
@@ -2708,22 +2709,80 @@ def get_cpp_wrapper_config(log_cudagraph_skip: bool = True) -> dict[str, object]
     }
 
 
-def get_cuda_device_context(gm: torch.fx.GraphModule) -> AbstractContextManager[None]:
+def get_device_context(gm: torch.fx.GraphModule) -> AbstractContextManager[None]:
     """
-    Returns a cuda device context manager if there is a single device in the graph
+    Returns the compile-time device context used by post-grad passes and
+    partitioning. A single cuda device takes precedence: a graph with exactly
+    one cuda device uses torch.cuda.device even alongside other device types.
+    Otherwise a guard is returned only when the graph lives on exactly one
+    non-cpu, non-meta device type (CPU scalars and meta placeholders are
+    incidental), on a single index of that type, and that backend's
+    DeviceInterface declares a real device guard (exposes_device_guard). In
+    either case the backend must also report itself available on this host;
+    any other shape returns a null context.
     """
-    if not torch.cuda.is_available():
+    all_devices = get_all_devices(gm)
+
+    # CUDA takes precedence: a single cuda device activates the cuda context
+    # even alongside other device types, so mixed graphs behave identically
+    # regardless of which other backends are registered.
+    cuda_devices: OrderedSet[torch.device] = OrderedSet(
+        device for device in all_devices if device.type == "cuda"
+    )
+    if len(cuda_devices) == 1:
+        if torch.cuda.is_available():
+            return torch.cuda.device(next(iter(cuda_devices)))  # type: ignore[return-value]
         return contextlib.nullcontext()
 
-    cuda_devices: OrderedSet[torch.device] = OrderedSet(
-        device for device in get_all_devices(gm) if device.type == "cuda"
-    )
+    # No single cuda device.  Extend the same semantic to any other device type
+    # that has an interface with a real device context manager.  cpu and meta
+    # are placeholders (CPU scalar inputs, fake intermediate states), not where
+    # the graph runs; discard them the way the wrapper codegen picks the graph
+    # device type (torch/_inductor/graph.py), so the guard does not depend on
+    # incidental CPU tensors.
+    device_types: OrderedSet[str] = OrderedSet(device.type for device in all_devices)
+    device_types.discard("cpu")
+    device_types.discard("meta")
+    if len(device_types) != 1:
+        return contextlib.nullcontext()
 
-    return (
-        torch.cuda.device(next(iter(cuda_devices)))  # type: ignore[return-value]
-        if len(cuda_devices) == 1
-        else contextlib.nullcontext()
+    device_type = next(iter(device_types))
+    # Check the guard opt-in before probing availability: interfaces without a
+    # guard (the base stub, torch.device, unregistered types) then cost a
+    # single registry lookup and never call the backend's is_available().
+    try:
+        interface = get_interface_for_device(device_type)
+    except NotImplementedError:
+        # Device type with no registered interface: nothing to guard.
+        return contextlib.nullcontext()
+    if not interface.exposes_device_guard():
+        # The interface only carries the raising base stub or torch.device
+        # (a default-device TorchFunctionMode, not a guard): nothing to enter.
+        return contextlib.nullcontext()
+    try:
+        available = interface.is_available()
+    except NotImplementedError:
+        # A partially-implemented interface cannot answer; treat it as
+        # unavailable.
+        available = False
+    if not available:
+        # Entering the guard on a host without the runtime would raise where
+        # the expected behavior is a no-op (mocked device tags, AOT
+        # cross-compile flows).
+        return contextlib.nullcontext()
+
+    devices: OrderedSet[torch.device] = OrderedSet(
+        device for device in all_devices if device.type == device_type
     )
+    if len(devices) == 1:
+        return interface.device(next(iter(devices)))  # type: ignore[return-value]
+    return contextlib.nullcontext()
+
+
+# Kept for import compatibility with the old CUDA-specific name; internal
+# call sites use get_device_context, so patching this alias does not intercept
+# them.
+get_cuda_device_context = get_device_context
 
 
 def partition_fn(
@@ -2738,8 +2797,8 @@ def partition_fn(
     partitioner_fn_override: Callable[..., Any] | None = None,
     **kwargs: object,
 ) -> tuple[GraphModule, GraphModule]:
-    cuda_context = get_cuda_device_context(gm)
-    with cuda_context:
+    device_context = get_device_context(gm)
+    with device_context:
         # We can skip the invoke_subgraph because the
         # entire_partition_fn is called recursively for invoke_subgraph
         # in partitioning.
@@ -2960,16 +3019,17 @@ def compile_fx_forward(
     clone_live_user_outputs = _cudagraph_trees_clone_live_user_outputs()
     model_outputs = None
     user_visible_output_idxs: list[int] = []
+    context = torch._guards.TracingContext.try_get()
+    fw_metadata = (
+        context.fw_metadata if context is not None and not is_inference else None
+    )
     if config.keep_output_stride or clone_live_user_outputs:
         model_outputs = pytree.arg_tree_leaves(*model_outputs_node.args)
         num_model_outputs = len(model_outputs)
 
-        context = torch._guards.TracingContext.try_get()
         # See Note [User Outputs in the inductor graph]
-        if context is not None and context.fw_metadata and not is_inference:
-            original_output_start_index = (
-                context.fw_metadata.num_mutated_inp_runtime_indices
-            )
+        if fw_metadata is not None:
+            original_output_start_index = fw_metadata.num_mutated_inp_runtime_indices
         else:
             original_output_start_index = 0
 
@@ -3007,10 +3067,35 @@ def compile_fx_forward(
             if isinstance(model_outputs[idx], torch.fx.Node)
         ]
 
-    if config.keep_output_stride or clone_live_user_outputs:
-        model_outputs_node.meta["user_visible_output_idxs"] = user_visible_output_idxs
-    else:
-        model_outputs_node.meta["user_visible_output_idxs"] = []
+    # AOTAutograd regenerates output aliases using both output and base layouts.
+    if fw_metadata is not None:
+        num_mutated_inputs = fw_metadata.num_mutated_inp_runtime_indices
+        intermediate_base_start = num_mutated_inputs + fw_metadata.num_outputs
+        user_visible_output_idxs.extend(
+            range(
+                intermediate_base_start,
+                intermediate_base_start + fw_metadata.num_intermediate_bases,
+            )
+        )
+        alias_of_output = OutputType.alias_of_intermediate_base_is_user_output
+        alias_types = (
+            OutputType.alias_of_intermediate,
+            OutputType.alias_of_intermediate_save_as_output,
+            alias_of_output,
+        )
+        for idx, info in enumerate(fw_metadata.output_info):
+            if info.output_type in alias_types:
+                output_idx = num_mutated_inputs + idx
+                if output_idx not in user_visible_output_idxs:
+                    user_visible_output_idxs.append(output_idx)
+            if info.output_type == alias_of_output:
+                if info.base_idx is None:
+                    raise AssertionError("Expected a user output base index")
+                base_idx = num_mutated_inputs + info.base_idx
+                if base_idx not in user_visible_output_idxs:
+                    user_visible_output_idxs.append(base_idx)
+
+    model_outputs_node.meta["user_visible_output_idxs"] = user_visible_output_idxs
 
     # We also mark the invoke_subgraph outputs as user_visible to
     # force the outputs of invoke_subgraph subgraph to follow the
