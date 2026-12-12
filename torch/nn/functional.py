@@ -5039,6 +5039,27 @@ def _is_integer(x) -> bool:
     return isinstance(x, Tensor) and not x.is_floating_point()
 
 
+def _statically_known_true(condition: object) -> bool:
+    """True only if `condition` is provably true for every symbolic size; adds no guard.
+
+    Returns `False` for tensor conditions (no crash or sync). Plain scalars outside
+    compilation resolve without importing `symbolic_shapes`. Wrapper keeps the import
+    out of `interpolate` for TorchScript.
+    """
+    if isinstance(condition, Tensor):
+        return False
+
+    if not isinstance(condition, torch.SymBool) and not torch.compiler.is_compiling():
+        return bool(condition)
+
+    if isinstance(condition, (bool, torch.SymBool)):
+        from torch.fx.experimental.symbolic_shapes import statically_known_true
+
+        return statically_known_true(condition)
+
+    return False
+
+
 @_overload
 def interpolate(
     input: Tensor,
@@ -5430,10 +5451,31 @@ def interpolate(  # noqa: F811
         # deterministic-algorithms query or the dynamic import below.
         if not torch.jit.is_scripting():
             # Select the decomposition during forward so autograd records its
-            # deterministic backward. The native CPU backward is deterministic.
-            if (
+            # deterministic backward. Native CPU, MPS, and non-HIP CUDA
+            # backwards are deterministic.
+            use_decomposition = (
                 input.device.type not in ("cpu", "mps")
-            ) and torch.are_deterministic_algorithms_enabled():
+                and torch.are_deterministic_algorithms_enabled()
+            )
+            if use_decomposition and input.is_cuda and torch.version.hip is None:
+                # Past 1024x the input area, the decomposition beats the native
+                # CUDA gather (see the separable-pass TODO in UpSampleBicubic2d.cu).
+                # Both backwards are deterministic, so an unknown ratio keeps native.
+                if torch._C._get_tracing_state():
+                    # jit.trace records sizes as tensors and the decomposition cannot trace.
+                    use_decomposition = False
+                elif output_size is not None:
+                    output_area = output_size[0] * output_size[1]
+                    input_area = input.size(-2) * input.size(-1)
+                    use_decomposition = _statically_known_true(
+                        output_area > 1024 * input_area
+                    )
+                else:
+                    use_decomposition = _statically_known_true(
+                        # pyrefly: ignore [unsupported-operation]
+                        scale_factors[0] * scale_factors[1] > 1024
+                    )
+            if use_decomposition:
                 # The decomposition accumulates through deterministic index_put.
                 # Import it lazily: a top-level import creates a cycle, while a
                 # nested import statement is unsupported by TorchScript.
