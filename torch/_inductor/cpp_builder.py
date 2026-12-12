@@ -2691,7 +2691,12 @@ class CppBuilder:
             else:
                 self._cflags_args += f"-{cflag} "
 
-        for definition in BuildOption.get_definitions():
+        definitions = BuildOption.get_definitions()
+        if not _IS_WINDOWS and (self._precompiling or BuildOption.precompiled_header):
+            # AOTInductor and JIT enable PCH independently. Mark actual PCH builds
+            # and consumers, rather than all builds with either config enabled.
+            definitions = [*definitions, "TORCH_INDUCTOR_USE_PCH"]
+        for definition in definitions:
             if _IS_WINDOWS:
                 self._definitions_args += f"/D {definition} "
             else:
