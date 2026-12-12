@@ -1,4 +1,5 @@
 import logging
+import re
 from dataclasses import dataclass
 
 import torch
@@ -413,6 +414,36 @@ _device_mapping: dict[str, DeviceInfo] = {
         dram_gb=16.0,
     ),
     # Source:
+    # @lint-ignore https://www.intel.com/content/www/us/en/products/sku/240957/
+    # intel-arc-graphics-140v/specifications.html
+    # Lunar Lake iGPU: LPDDR5X-8533 on a 128-bit bus; 8 Xe cores, 64 INT8 TOPS XMX.
+    # The memory is shared with the CPU and comes in several sizes, so dram_gb is
+    # a representative value; the driver appends the size to the device name
+    # (see _DEVICE_NAME_MEMORY_SUFFIX_RE).
+    "INTEL ARC 140V": DeviceInfo(
+        tops={
+            torch.float32: 4.0,
+            "torch.tf32": 16.0,
+            torch.bfloat16: 32.0,
+            torch.float16: 32.0,
+            torch.int8: 64,
+        },
+        dram_bw_gbs=136.5,
+        dram_gb=16.0,
+    ),
+    # Lunar Lake iGPU, 7 Xe cores
+    "INTEL ARC 130V": DeviceInfo(
+        tops={
+            torch.float32: 3.5,
+            "torch.tf32": 14.0,
+            torch.bfloat16: 28.0,
+            torch.float16: 28.0,
+            torch.int8: 56,
+        },
+        dram_bw_gbs=136.5,
+        dram_gb=16.0,
+    ),
+    # Source:
     # @lint-ignore https://www.intel.com/content/www/us/en/products/sku/232876/\
     # intel-data-center-gpu-max-1100/specifications.html
     "Intel(R) Data Center GPU Max 1100": DeviceInfo(
@@ -475,6 +506,8 @@ _device_mapping["Intel(R) Arc(TM) Pro B70 Graphics"] = _device_mapping["INTEL B7
 _device_mapping["Intel(R) Arc(TM) Pro B65 Graphics"] = _device_mapping["INTEL B65"]
 _device_mapping["Intel(R) Arc(TM) Pro B60 Graphics"] = _device_mapping["INTEL B60"]
 _device_mapping["Intel(R) Arc(TM) Pro B50 Graphics"] = _device_mapping["INTEL B50"]
+_device_mapping["Intel(R) Arc(TM) 140V GPU"] = _device_mapping["INTEL ARC 140V"]
+_device_mapping["Intel(R) Arc(TM) 130V GPU"] = _device_mapping["INTEL ARC 130V"]
 _device_mapping["NVIDIA GB300 Max-Q"] = _device_mapping["NVIDIA GB300"]
 
 # Enforce the upper-case-key invariant so entries cannot silently miss
@@ -487,6 +520,10 @@ _device_mapping = {k.upper(): v for k, v in _device_mapping.items()}
 # fractional partition of the GPU would need its own entry rather than this fallback, since it
 # would otherwise be credited with the whole card's throughput.
 _DEVICE_NAME_VARIANT_SUFFIXES = ("VF", "HF")
+
+# Integrated GPUs with shared memory report the memory size in the name, e.g.
+# "Intel(R) Arc(TM) 140V GPU (16GB)"
+_DEVICE_NAME_MEMORY_SUFFIX_RE = re.compile(r"\s*\(\d+\s*GB\)$")
 
 
 def register_device_info(name: str, info: DeviceInfo) -> None:
@@ -502,13 +539,18 @@ def lookup_device_info(name: str) -> DeviceInfo | None:
     If one is missing, please run DeviceInfo.get_device_info() and add it to _device_mapping.
       name (str): name of the device to lookup. Should map onto torch.cuda.get_device_name().
       Will be upper-cased before lookup. A trailing variant suffix (such as the " VF" an SR-IOV
-      virtual function reports) is ignored when the full name has no entry.
+      virtual function reports) or a shared-memory size (such as " (16GB)") is ignored when the
+      full name has no entry.
     """
     key = name.upper()
     info = _device_mapping.get(key)
     if info is None:
         base, _, suffix = key.rpartition(" ")
         if suffix in _DEVICE_NAME_VARIANT_SUFFIXES:
+            info = _device_mapping.get(base)
+    if info is None:
+        base = _DEVICE_NAME_MEMORY_SUFFIX_RE.sub("", key)
+        if base != key:
             info = _device_mapping.get(base)
     return info
 
