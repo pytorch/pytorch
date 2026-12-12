@@ -118,12 +118,6 @@ except ModuleNotFoundError:
 class TestProfilerCUDA(TestCase):
     hw_classification = HardwareClassification.CUDA
 
-    def payload(self, device="cpu", tensor_size=10):
-        x = torch.randn(tensor_size, tensor_size).to(device)
-        y = torch.randn(tensor_size, tensor_size).to(device)
-        z = torch.mm(x, y)
-        z = z + y
-
     def _check_stats(self, profiler_stats):
         self.assertGreater(profiler_stats.profiling_window_duration_sec, 0)
         self.assertGreater(profiler_stats.number_of_events, 0)
@@ -133,34 +127,6 @@ class TestProfilerCUDA(TestCase):
         self.assertGreater(profiler_stats.parse_kineto_call_duration_us, 0)
         self.assertGreater(
             profiler_stats.function_events_build_tree_call_duration_us, 0
-        )
-
-    @skipIfRocm(msg="https://github.com/pytorch/pytorch/issues/78457")
-    def test_mem_leak(self):
-        """Checks that there's no memory leak when using profiler with CUDA"""
-        t = torch.rand(1, 1).cuda()
-        p = psutil.Process()
-        last_rss = collections.deque(maxlen=5)
-        for _ in range(10):
-            with _profile(use_device="cuda"):
-                for _ in range(1024):
-                    t = torch.mm(t, t)
-
-            gc.collect()
-            torch.cuda.empty_cache()
-            last_rss.append(p.memory_info().rss)
-
-        # with CUDA events leaking the increase in memory was ~7 MB between
-        # profiler invocations above
-        is_increasing = all(
-            last_rss[idx] > last_rss[idx - 1] for idx in range(1, len(last_rss))
-        )
-        max_diff = -1
-        for idx in range(1, len(last_rss)):
-            max_diff = max(max_diff, last_rss[idx] - last_rss[idx - 1])
-        self.assertTrue(
-            not (is_increasing and max_diff > 100 * 1024),
-            msg=lambda msg: f"{msg}\nmemory usage is increasing, {str(last_rss)}",
         )
 
     def test_custom_module_input_op_ids(self):
@@ -187,51 +153,6 @@ class TestProfilerCUDA(TestCase):
             s = custom_layer(z)
             q = s.sum()
             q.backward()
-
-    def test_cudagraph_profiling_workaround(self):
-        import subprocess
-
-        # repro taken from #75504
-        # Launch in a separate process to catch hanging/illegal memory errors
-        # and to make sure CUPTI isn't already initialized.
-        p = subprocess.check_call(
-            [
-                sys.executable,
-                "-c",
-                """
-import os
-import torch
-from torch.profiler import DeviceType, ProfilerActivity, profile
-
-def add_one(in_: torch.Tensor):
-    return in_ + 1
-
-sample_arg = torch.zeros(10, device="cuda").requires_grad_(True)
-
-# add this before cuda graphs are created
-torch.profiler._utils._init_for_cuda_graphs()
-
-add_one_graphed = torch.cuda.graphs.make_graphed_callables(add_one, sample_args=(sample_arg,))
-zeros = torch.zeros(10, device="cuda")
-out = add_one_graphed(zeros)
-if out[0] != 1:
-    raise AssertionError(f"Expected out[0] == 1, got {out[0]}")
-
-with profile(activities=[ProfilerActivity.CPU]):
-    add_one_graphed(zeros)
-
-with profile(activities=[ProfilerActivity.CUDA]) as prof:
-    add_one_graphed(zeros)
-    torch.cuda.synchronize()
-if not any(e.device_type == DeviceType.CUDA for e in prof.events()):
-    raise AssertionError("Expected device events from the graphed callable")
-""",
-            ],
-            text=True,
-            timeout=60,
-        )
-
-        # ^ this will throw an exception if the script fails.
 
     @unittest.skipIf(not kineto_available(), "Kineto is required")
     @unittest.skipIf(not TEST_MULTIGPU, "Multiple GPUs needed")
@@ -310,47 +231,6 @@ if not any(e.device_type == DeviceType.CUDA for e in prof.events()):
             prof = run_profiler(create_cuda_tensor_oom)
             check_trace(fname)
 
-    @unittest.skipIf(not kineto_available(), "Kineto is required")
-    def test_profiler_cuda_sync_events(self):
-        device = torch.device("cuda:0")
-        t1, t2 = torch.ones(1, device=device), torch.ones(1, device=device)
-
-        def workload() -> None:
-            torch.add(t1, t2)
-            torch.cuda.synchronize()
-            torch.add(t1, t2)
-
-        def trace_and_check(exp_config: _ExperimentalConfig | None) -> None:
-            with _profile(
-                use_kineto=True,
-                use_device="cuda",
-                experimental_config=exp_config,
-            ) as prof:
-                workload()
-
-            with TemporaryFileName(mode="w+") as fname:
-                # fname = "/tmp/kineto_out.json"
-                prof.export_chrome_trace(fname)
-                with open(fname) as f:
-                    j = json.load(f)
-                    cat_or_name = "cat" if torch.version.cuda else "name"
-                    cats = {e.get(cat_or_name, None) for e in j["traceEvents"]}
-            event_name = "cuda_sync" if torch.version.cuda else "hipDeviceSynchronize"
-            self.assertTrue(
-                event_name in cats,
-                lambda msg: f"{msg}\nExpected to find {event_name} event found = {cats}",
-            )
-
-        print("Testing enable_cuda_sync_events in _ExperimentalConfig")
-        trace_and_check(exp_config=_ExperimentalConfig(enable_cuda_sync_events=True))
-
-        print("Testing _profiler._set_cuda_sync_enabled_val()")
-        try:
-            torch._C._profiler._set_cuda_sync_enabled_val(True)
-            trace_and_check(exp_config=None)
-        finally:
-            torch._C._profiler._set_cuda_sync_enabled_val(False)
-
     @skipIfTorchDynamo("profiler gets ignored if dynamo activated")
     @unittest.skipIf(not kineto_available(), "Kineto is required")
     @unittest.skipIf(
@@ -418,49 +298,6 @@ if not any(e.device_type == DeviceType.CUDA for e in prof.events()):
                 len(cuda_events) if timestamps_enabled else 0,
             )
 
-    @skipIfTorchDynamo("profiler gets ignored if dynamo activated")
-    @unittest.skipIf(not kineto_available(), "Kineto is required")
-    def test_disable_external_correlation(self):
-        cuda_external_id_events = {"cuda_runtime", "gpu_memcpy", "kernel"}
-        activities = [ProfilerActivity.CPU, ProfilerActivity.CUDA]
-
-        def check_correlations(event, disable_external_correlation):
-            if "cat" in event and event["cat"] in cuda_external_id_events:
-                if disable_external_correlation:
-                    self.assertTrue("External id" not in event["args"])
-                else:
-                    excluded_events = (
-                        {"hipDeviceSynchronize"}
-                        if TEST_WITH_ROCM
-                        else {"cudaDeviceSynchronize"}
-                    )
-                    if event["name"] not in excluded_events:
-                        self.assertTrue("External id" in event["args"])
-                        self.assertTrue(event["args"]["External id"] > 0)
-
-        def validate_json(prof, disable_external_correlation):
-            with TemporaryFileName(mode="w+") as fname:
-                prof.export_chrome_trace(fname)
-                with open(fname) as f:
-                    events = json.load(f)["traceEvents"]
-                    seen_event_types = set()
-                    for event in events:
-                        check_correlations(event, disable_external_correlation)
-                        if "cat" in event:
-                            seen_event_types.add(event["cat"])
-                    self.assertTrue(cuda_external_id_events.issubset(seen_event_types))
-
-        # Run with External Id for CUDA events on and off
-        for disable_external_correlation in [False, True]:
-            with profile(
-                activities=activities,
-                experimental_config=torch._C._profiler._ExperimentalConfig(
-                    disable_external_correlation=disable_external_correlation
-                ),
-            ) as prof:
-                self.payload(device="cuda", tensor_size=256)
-            validate_json(prof, disable_external_correlation)
-
     @unittest.skipIf(not kineto_available(), "Kineto is required")
     def test_activity_filter_mixed_syntax(self):
         """Enum and dict entries can coexist for different activity groups."""
@@ -506,6 +343,184 @@ if not any(e.device_type == DeviceType.CUDA for e in prof.events()):
 
 
 instantiate_device_type_tests(TestProfilerCUDA, globals(), only_for=("cuda",))
+
+
+@unittest.skipIf(not HAS_PSUTIL, "Requires psutil to run")
+@unittest.skipIf(IS_WINDOWS, "Test is flaky on Windows")
+class TestProfilerAccelerator(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def payload(self, device, tensor_size=10):
+        x = torch.randn(tensor_size, tensor_size).to(device)
+        y = torch.randn(tensor_size, tensor_size).to(device)
+        z = torch.mm(x, y)
+        z = z + y
+
+    @skipIfRocm(msg="https://github.com/pytorch/pytorch/issues/78457")
+    @skipXPUIf(
+        True,
+        "Profiling XPU activities grows host RSS by ~0.5 MB per session. Refer TODO(issue)",
+    )
+    def test_mem_leak(self, device):
+        """Checks that there's no memory leak when using profiler with a device"""
+        device_type = torch.device(device).type
+        t = torch.rand(1, 1, device=device)
+        p = psutil.Process()
+        last_rss = collections.deque(maxlen=5)
+        for _ in range(10):
+            # CUDA keeps covering the legacy CUDA-event path; other devices need Kineto.
+            with _profile(use_device=device_type, use_kineto=device_type != "cuda"):
+                for _ in range(1024):
+                    t = torch.mm(t, t)
+
+            gc.collect()
+            torch.get_device_module(device_type).empty_cache()
+            last_rss.append(p.memory_info().rss)
+
+        # with CUDA events leaking the increase in memory was ~7 MB between
+        # profiler invocations above
+        is_increasing = all(
+            last_rss[idx] > last_rss[idx - 1] for idx in range(1, len(last_rss))
+        )
+        max_diff = -1
+        for idx in range(1, len(last_rss)):
+            max_diff = max(max_diff, last_rss[idx] - last_rss[idx - 1])
+        self.assertTrue(
+            not (is_increasing and max_diff > 100 * 1024),
+            msg=lambda msg: f"{msg}\nmemory usage is increasing, {str(last_rss)}",
+        )
+
+    def test_cudagraph_profiling_workaround(self, device):
+        device_type = torch.device(device).type
+        # repro taken from #75504
+        # Launch in a separate process to catch hanging/illegal memory errors
+        # and to make sure CUPTI isn't already initialized.
+        subprocess.check_call(
+            [
+                sys.executable,
+                "-c",
+                f"""
+import torch
+from torch.profiler import DeviceType, ProfilerActivity, profile
+
+def add_one(in_: torch.Tensor):
+    return in_ + 1
+
+sample_arg = torch.zeros(10, device="{device_type}").requires_grad_(True)
+
+# add this before cuda graphs are created
+torch.profiler._utils._init_for_cuda_graphs()
+
+add_one_graphed = torch.{device_type}.make_graphed_callables(add_one, sample_args=(sample_arg,))
+zeros = torch.zeros(10, device="{device_type}")
+out = add_one_graphed(zeros)
+if out[0] != 1:
+    raise AssertionError(f"Expected out[0] == 1, got {{out[0]}}")
+
+with profile(activities=[ProfilerActivity.CPU]):
+    add_one_graphed(zeros)
+
+with profile(activities=[ProfilerActivity.{device_type.upper()}]) as prof:
+    add_one_graphed(zeros)
+    torch.{device_type}.synchronize()
+if not any(e.device_type == DeviceType.{device_type.upper()} for e in prof.events()):
+    raise AssertionError("Expected device events from the graphed callable")
+""",
+            ],
+            text=True,
+            timeout=60,
+        )
+
+    @unittest.skipIf(not kineto_available(), "Kineto is required")
+    def test_profiler_sync_events(self, device):
+        device_type = torch.device(device).type
+        device_module = torch.get_device_module(device_type)
+        t1, t2 = torch.ones(1, device=device), torch.ones(1, device=device)
+
+        def workload() -> None:
+            torch.add(t1, t2)
+            device_module.synchronize()
+            torch.add(t1, t2)
+
+        def trace_and_check(exp_config: _ExperimentalConfig | None) -> None:
+            with _profile(
+                use_kineto=True,
+                use_device=device_type,
+                experimental_config=exp_config,
+            ) as prof:
+                workload()
+
+            with TemporaryFileName(mode="w+") as fname:
+                prof.export_chrome_trace(fname)
+                with open(fname) as f:
+                    j = json.load(f)
+                    cat_or_name = "name" if TEST_WITH_ROCM else "cat"
+                    cats = {e.get(cat_or_name, None) for e in j["traceEvents"]}
+            event_name = (
+                "hipDeviceSynchronize" if TEST_WITH_ROCM else f"{device_type}_sync"
+            )
+            self.assertTrue(
+                event_name in cats,
+                lambda msg: f"{msg}\nExpected to find {event_name} event found = {cats}",
+            )
+
+        print("Testing enable_cuda_sync_events in _ExperimentalConfig")
+        trace_and_check(exp_config=_ExperimentalConfig(enable_cuda_sync_events=True))
+
+        print("Testing _profiler._set_cuda_sync_enabled_val()")
+        try:
+            torch._C._profiler._set_cuda_sync_enabled_val(True)
+            trace_and_check(exp_config=None)
+        finally:
+            torch._C._profiler._set_cuda_sync_enabled_val(False)
+
+    @skipIfTorchDynamo("profiler gets ignored if dynamo activated")
+    @unittest.skipIf(not kineto_available(), "Kineto is required")
+    def test_disable_external_correlation(self, device):
+        device_type = torch.device(device).type
+        external_id_events = {f"{device_type}_runtime", "gpu_memcpy", "kernel"}
+
+        def check_correlations(event, disable_external_correlation):
+            if "cat" in event and event["cat"] in external_id_events:
+                if disable_external_correlation:
+                    self.assertTrue("External id" not in event["args"])
+                else:
+                    excluded_events = (
+                        {"hipDeviceSynchronize"}
+                        if TEST_WITH_ROCM
+                        else {"cudaDeviceSynchronize"}
+                    )
+                    if event["name"] not in excluded_events:
+                        self.assertTrue("External id" in event["args"])
+                        self.assertTrue(event["args"]["External id"] > 0)
+
+        def validate_json(prof, disable_external_correlation):
+            with TemporaryFileName(mode="w+") as fname:
+                prof.export_chrome_trace(fname)
+                with open(fname) as f:
+                    events = json.load(f)["traceEvents"]
+                    seen_event_types = set()
+                    for event in events:
+                        check_correlations(event, disable_external_correlation)
+                        if "cat" in event:
+                            seen_event_types.add(event["cat"])
+                    self.assertTrue(external_id_events.issubset(seen_event_types))
+
+        # Run with External Id for device events on and off
+        for disable_external_correlation in [False, True]:
+            with profile(
+                activities=get_profiler_activities(device_type),
+                experimental_config=torch._C._profiler._ExperimentalConfig(
+                    disable_external_correlation=disable_external_correlation
+                ),
+            ) as prof:
+                self.payload(device=device, tensor_size=256)
+            validate_json(prof, disable_external_correlation)
+
+
+instantiate_device_type_tests(
+    TestProfilerAccelerator, globals(), except_for=("cpu",), allow_xpu=True
+)
 
 
 class TestProfilerAtExitCUDA(TestCase):
