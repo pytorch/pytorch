@@ -1029,7 +1029,10 @@ class FSDPModule:
         **fresh** buffer instead of waiting -- removing the stall -- at the cost
         of extra peak memory for the retained buffers. The copy-in stays on the
         compute stream; there is no extra stream and no ``record_stream``. This
-        helps only when the reduce-scatter is exposed.
+        helps only when the reduce-scatter is exposed. Buffers still retained
+        at the end of a backward are released when the backward is finalized
+        or, for a backward that is not finalized, before the root's next
+        forward.
 
         With :meth:`set_reduce_buffers_in_current_stream`, and without an
         all-reduce, an all-reduce hook, CPU offload, or post-accumulate-grad
