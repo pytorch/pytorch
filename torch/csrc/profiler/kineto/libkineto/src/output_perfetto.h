@@ -37,6 +37,9 @@ namespace KINETO_NAMESPACE {
 inline constexpr uint32_t kCounterGroupSystem = 1;
 inline constexpr uint32_t kCounterGroupMemory = 5;
 inline constexpr uint32_t kCounterGroupCompute = 6;
+// Highest enumerator (`RAY_TRACING`). Ids at or below it are perfetto's
+// reserved groups; producer-named groups are numbered above it, so an id alone
+// says which kind it is.
 inline constexpr uint32_t kMaxReservedCounterGroupId = 7;
 
 // Identity of a process within a distributed (multi-rank) run, resolved from
@@ -103,8 +106,9 @@ class PerfettoTraceLogger {
   void handleActivity(const ITraceActivity& activity);
 
   // Open the output file and write the initial trace preamble. Must be called
-  // before any `handle*()` method if you want a local file written. Returns
-  // true on success.
+  // before any
+  // `handle*()` method if you want a local file written. Returns true
+  // on success.
   bool initializeOutputStream(const std::string& filename);
 
   // Resolve the final output filename from the Chrome JSON trace
@@ -135,17 +139,41 @@ class PerfettoTraceLogger {
   static bool isPacketCompressionSupported();
 
  protected:
+  // Per-stage iids for `InternedGpuRenderStageSpecification`.
+  // Iids 1-4 cover real hardware work (kernel, memcpy, memset, collective).
+  // Iids 5 and 6 carve out the fallback "User Annotation" stage + HW queue
+  // pair. `Other` sits at 7 so per-channel HW queue iids start at 8.
+  static constexpr uint64_t kGpuKernelStageIid = 1;
+  static constexpr uint64_t kGpuMemcpyStageIid = 2;
+  static constexpr uint64_t kGpuMemsetStageIid = 3;
+  static constexpr uint64_t kGpuCommunicationStageIid = 4;
+  static constexpr uint64_t kGpuUserAnnotationStageIid = 5;
+  static constexpr uint64_t kGpuUserAnnotationHwQueueIid = 6;
+  static constexpr uint64_t kGpuOtherStageIid = 7;
+
   using MetadataFieldFilter = std::function<bool(std::string_view)>;
   using TrackEventExtensionWriter =
       std::function<void(::perfetto::protos::pbzero::TrackEvent*)>;
 
-  // Extension hook for accelerator-specific subclasses.
+  // Extension hooks for accelerator-specific subclasses (e.g. MTIA).
   // Called by `handleActivity()` after updating `activityCount_` and emitting
   // the process descriptor. Return true if the activity was handled (the base
   // class then calls `maybeFlush()` and returns).
   virtual bool handleCustomActivity(
       const ITraceActivity& activity,
       const std::string& category);
+  // Map a custom int64 launch metadata field to a hardware queue name.
+  virtual std::optional<std::string> resolveCustomHwQueueName(
+      std::string_view fieldName,
+      int64_t value) const;
+  // Drop a RawJson launch metadata field without adding it to fallback args.
+  virtual bool shouldDropRawJsonMetadata(
+      ActivityType activityType,
+      std::string_view fieldName) const;
+  // Suppress fallback-field diagnostics for known RawJson launch fields.
+  virtual bool isKnownRawJsonMetadata(
+      ActivityType activityType,
+      std::string_view fieldName) const;
   // Extract counter group names attached to a counter activity.
   virtual std::vector<std::string> extractCounterGroupNames(
       const ITraceActivity& activity) const;
@@ -156,10 +184,28 @@ class PerfettoTraceLogger {
   // the device is neither CUDA nor HIP.
   virtual std::string resolveCustomLogicalQueueApiName(
       std::string_view vendor) const;
+  // Return a non-empty logical-queue API name for custom render-stage activity
+  // types handled by a subclass (empty for base activity types).
+  virtual std::string_view customRenderStageLogicalApiName(
+      ActivityType activityType) const;
 
   void handleCounterActivity(const ITraceActivity& activity);
+  // Emit a structured `GpuRenderStageEvent` packet for a GPU activity
+  // (CONCURRENT_KERNEL, GPU_MEMCPY, GPU_MEMSET, or an unresolved fallback
+  // GPU_USER_ANNOTATION).
+  // The event lands on a `gpu_track` keyed by `(gpu_id, hw_queue_iid)`.
+  // `stageIid` selects which `InternedGpuRenderStageSpecification` the
+  // event references. When `hwQueueIidOverride` is set the event lands on that
+  // fixed HW queue spec instead of the channel-derived per-channel
+  // queue (used for non-stream activities like user annotations).
+  void emitGpuRenderStage(
+      const ITraceActivity& activity,
+      uint64_t stageIid,
+      std::optional<uint64_t> hwQueueIidOverride = std::nullopt);
   // Draw an activity as an ordinary slice on its device resource. Draws
-  // nothing when the producer registered no resource for it.
+  // nothing when the producer registered no resource for it. Optional
+  // `skipField` suppresses metadata fields already encoded via
+  // `writeExtension`.
   void emitResourceSlice(
       const ITraceActivity& activity,
       const std::string& category,
@@ -188,6 +234,70 @@ class PerfettoTraceLogger {
       uint64_t threadTrackUuid,
       uint64_t timestamp,
       bool isAnnotation);
+
+  struct GenericGpuHardwareTracks {
+    uint64_t gpuUuid{0};
+    uint64_t channelsUuid{0};
+    uint64_t queueUuid{0};
+  };
+  struct GenericGpuLogicalTrack {
+    uint64_t apiUuid{0};
+    uint64_t deviceUuid{0};
+    uint64_t queueUuid{0};
+    uint64_t logicalQueueId{0};
+    std::string apiName;
+    int64_t deviceId{-1};
+    int64_t resourceId{-1};
+  };
+
+  struct HwQueueKey {
+    enum class Kind : uint8_t { Channel, HsaQueue, Stream };
+    Kind kind{Kind::Stream};
+    int64_t deviceId{0};
+    uint64_t id{0};
+
+    bool operator==(const HwQueueKey& other) const {
+      return kind == other.kind && deviceId == other.deviceId && id == other.id;
+    }
+  };
+  struct HwQueueKeyHash {
+    size_t operator()(const HwQueueKey& k) const noexcept {
+      size_t h = std::hash<uint8_t>{}(static_cast<uint8_t>(k.kind));
+      h ^= std::hash<int64_t>{}(k.deviceId) + 0x9e3779b97f4a7c15ULL + (h << 6) +
+          (h >> 2);
+      h ^= std::hash<uint64_t>{}(k.id) + 0x9e3779b97f4a7c15ULL + (h << 6) +
+          (h >> 2);
+      return h;
+    }
+  };
+
+  uint64_t getOrCreateGenericGpuTrackUuid(const std::string& identity);
+  uint64_t getOrCreateGenericGpuRootUuid(int64_t deviceId);
+  GenericGpuHardwareTracks getOrCreateGenericGpuHardwareTracks(
+      int64_t rootDeviceId,
+      int64_t queueDeviceId,
+      uint64_t hwQueueIid,
+      const HwQueueKey& hwQueueKey);
+  std::optional<GenericGpuLogicalTrack> getOrCreateGenericGpuLogicalTrack(
+      int64_t deviceId,
+      int64_t resourceId,
+      std::string_view apiNameOverride = {});
+  std::optional<GenericGpuLogicalTrack> findGenericGpuLogicalTrack(
+      int64_t deviceId,
+      int64_t resourceId) const;
+  void emitGpuUserAnnotation(const ITraceActivity& activity);
+  std::string genericGpuDisplayName(int64_t deviceId) const;
+  // Look up (or allocate) the HW-queue iid for `key`. The tagged key keeps
+  // CUPTI channels, ROCm `hsa_queue` handles, and stream fallbacks disjoint
+  // across devices. The allocator hands out small sequential iids so the
+  // `GpuRenderStageEvent.hw_queue_iid` varint stays compact regardless of how
+  // wide `key.id` is.
+  uint64_t getOrCreateHwQueueIid(const HwQueueKey& key);
+  // The same allocator keyed on a producer-supplied queue name, for a device
+  // that reports no queue id.
+  uint64_t getOrCreateHwQueueIid(const std::string& queueName);
+  // Emit a TYPE_SLICE_BEGIN TrackEvent (paired with emitEndEvent to form a
+  // duration slice). `MetadataVisitor` reads the metadata of `activity`.
   template <typename MetadataVisitor>
   void emitBeginEvent(
       const ITraceActivity& activity,
@@ -195,6 +305,9 @@ class PerfettoTraceLogger {
       const std::string& category,
       const MetadataFieldFilter& skipField = {},
       const TrackEventExtensionWriter& writeExtension = {});
+  // Lower-level: emit one TrackEvent of the given `kind` for `activity` on
+  // `trackUuid`. emitBeginEvent is the SliceBegin wrapper; call this
+  // directly with Instant for point-like events that have no end.
   template <typename MetadataVisitor>
   void emitEvent(
       const ITraceActivity& activity,
@@ -204,17 +317,36 @@ class PerfettoTraceLogger {
       const MetadataFieldFilter& skipField = {},
       const TrackEventExtensionWriter& writeExtension = {});
   void emitEndEvent(const ITraceActivity& activity, uint64_t trackUuid) const;
-  uint64_t getOrCreateGenericGpuTrackUuid(const std::string& identity);
-  uint64_t getOrCreateGenericGpuRootUuid(int64_t deviceId);
-  std::string genericGpuDisplayName(int64_t deviceId) const;
+  // Returns the UUID of a child track under `PyTorch Profiler`, one per unique
+  // overhead-kind name ("Command Buffer Full", "Buffer Flush", etc.). CUPTI
+  // overhead activities have HOST-side timestamps — they belong on a host
+  // track under the main process, not on a GPU lane. The descriptor is emitted
+  // lazily on first sight per sequence; subsequent calls for the same name
+  // reuse the cached uuid. All per-kind source tracks share a sibling merge
+  // key so they use one `Overhead` visual row.
   uint64_t getOrAllocateOverheadTrackUuid(const std::string& name);
   struct TraceContext;
+  // Emit the top-level physical GPU TrackDescriptor (hardware display name,
+  // `gpu_id`, EXPLICIT child ordering, and `rank` dimension on distributed
+  // runs) if not yet emitted on this sequence. Returns the root track UUID.
   uint64_t emitPhysicalGpuRootDescriptor(TraceContext& ctx, int64_t gpuId);
+  // Emit TrackDescriptors for `deviceId` and every enclosing parent device up
+  // to the root device, outermost first. When `emitUnregisteredRoot` is true
+  // (or the enclosing root was declared in `deviceProperties`), an enclosing
+  // parent not yet registered via `handleDeviceInfo` is emitted as the GPU
+  // root so `emitDeviceChainDescriptors` and `rootDeviceId` stay aligned.
+  // Returns the leaf device's trackUuid, or 0 when `deviceId` was never
+  // registered.
   uint64_t emitDeviceChainDescriptors(
       TraceContext& ctx,
       int64_t deviceId,
       bool emitUnregisteredRoot = false);
+  // The track for one resource of one device, with every enclosing device
+  // above it up to the root device. Returns 0 when the producer registered
+  // no resource for it.
   uint64_t getOrAllocateResourceTrackUuid(int64_t deviceId, int64_t resourceId);
+  // The device at the root of the `parentId` chain above `deviceId`. A parent
+  // that was never registered, or a cycle, stops the walk there.
   int64_t rootDeviceId(int64_t deviceId) const;
   // Volume-driven buffer drain, called once per handleActivity call. Drains to
   // the output file every drainEveryNEvents_ emits (see drainToFile).
@@ -226,7 +358,7 @@ class PerfettoTraceLogger {
   bool finalized_{false};
 
   // Captured at construction from the ctor parameter. Drives the zstd
-  // compression decision in `drainToFile` — immutable for the life
+  // compression decision in `initializeOutputStream` — immutable for the life
   // of the instance so the produced `.pftrace`'s compression shape is fixed
   // regardless of any later runtime state change.
   const bool packet_compression_enabled_;
@@ -245,10 +377,31 @@ class PerfettoTraceLogger {
   uint64_t profilerTrackUuid_{0};
   uint64_t nextUuid_{1};
 
+  // Per-device counter registry. Counter names within a device are assigned
+  // monotonically increasing `counter_id`s as they are first encountered.
+  // Because names are discovered incrementally, the descriptor grows over the
+  // run; `iid` holds the current descriptor id and is re-minted (from
+  // `nextGpuCounterDescriptorIid_`) whenever a new name extends the spec list,
+  // since a descriptor iid cannot be redefined once presented to the reader
+  // (see `handleCounterActivity`).
   struct DeviceCounterRegistry {
     uint64_t iid{0};
     std::unordered_map<std::string, uint32_t> ids;
     uint32_t nextCounterId{1};
+    // Counter groups keyed by the name the producer used in `counter_groups`,
+    // collecting each group's counters as they are first allocated. Starts
+    // holding perfetto's reserved groups under the names producers refer to
+    // them by, so a reserved name resolves to its reserved id through the same
+    // lookup as any other group and needs no special case. A reserved group
+    // nothing joins stays empty and emits nothing. Any other name is the
+    // producer's own and takes the next id above the reserved range.
+    //
+    // `groupId` decides how the group is emitted:
+    //   <= kMaxReservedCounterGroupId -- each member counter carries the id on
+    //     its `GpuCounterSpec.groups`, the field trace_processor turns into the
+    //     `gpu_counter_group` table that consumers query.
+    //   >  kMaxReservedCounterGroupId -- one GpuCounterGroupSpec, which the UI
+    //     renders as its own node under this name.
     struct CounterGroup {
       uint32_t groupId{0};
       std::vector<uint32_t> counterIds;
@@ -262,8 +415,13 @@ class PerfettoTraceLogger {
   std::unordered_map<int64_t, DeviceCounterRegistry> deviceCounters_;
   uint64_t nextGpuCounterDescriptorIid_{1};
 
+  std::string processName_;
   // Resolved once in `handleTraceStart`; default (non-distributed) until then.
   DistributedIdentity distributedIdentity_{};
+  // A `DeviceInfo` whose id, or a `ResourceInfo` whose device id, is this
+  // process describes the host; anything else describes a device. The two are
+  // kept apart because only a device can sit inside another device, and only a
+  // host thread takes its uuid from the SDK.
 
   // One per host thread the producers named, keyed by the resource id of its
   // `ResourceInfo`.
@@ -276,7 +434,8 @@ class PerfettoTraceLogger {
 
   // One resource of one device: `trackUuid` comes from `nextUuid_` and stays 0
   // until the first activity lands here, so a resource nothing draws on adds no
-  // row.
+  // row. `hwQueueIid` caches the hardware-queue iid when a subdevice resource
+  // is used as a render-stage queue lane.
   struct ResourceEntry {
     std::string name;
     int64_t sortIndex{0};
@@ -288,21 +447,51 @@ class PerfettoTraceLogger {
   struct DeviceEntry {
     std::string name;
     uint64_t trackUuid{0};
+    // The device this one is part of, when a `deviceProperties` entry named a
+    // `parentId`. A device that names no parent is whole hardware and sits at
+    // the root; one that names a parent is a piece of that hardware.
     std::optional<int64_t> parentDeviceId;
     std::unordered_map<int64_t, ResourceEntry> resources;
   };
   std::unordered_map<int64_t, DeviceEntry> devices_;
 
+  // Producer-authored generic GPU hierarchy. UUID allocation is stable for
+  // this logger's lifetime; descriptor packets are emitted per packet sequence
+  // via KinetoIncrementalState.
   std::string logicalQueueApiName_;
   std::unordered_map<int64_t, std::string> gpuDisplayNames_;
   std::unordered_map<std::string, uint64_t> genericGpuUuidByIdentity_;
   std::unordered_map<uint64_t, std::string> genericGpuIdentityByUuid_;
   std::unordered_map<int64_t, uint64_t> genericGpuRootUuidByDevice_;
+  std::unordered_map<int64_t, uint64_t> genericGpuChannelsUuidByDevice_;
+  std::unordered_map<std::string, uint64_t> genericGpuHwQueueUuidByKey_;
+  std::unordered_map<std::string, uint64_t> genericGpuApiUuidByName_;
+  std::unordered_map<std::string, uint64_t> genericGpuLogicalDeviceUuidByKey_;
+  std::unordered_map<std::string, uint64_t> genericGpuLogicalQueueUuidByKey_;
+  std::unordered_map<std::string, uint64_t> genericGpuLogicalQueueIdByKey_;
+  // Fast-path caches for the hot render-stage / annotation paths (avoids
+  // per-event string allocations when tracks are already created). Logical
+  // tracks are keyed by API name as well as (deviceId, resourceId) so mixed
+  // captures never cross-wire events from different APIs.
+  std::unordered_map<
+      int64_t,
+      std::unordered_map<uint64_t, GenericGpuHardwareTracks>>
+      genericGpuHardwareTracksByQueue_;
+  std::unordered_map<
+      std::string,
+      std::unordered_map<
+          int64_t,
+          std::unordered_map<int64_t, GenericGpuLogicalTrack>>>
+      genericGpuLogicalTrackByStream_;
+  std::unordered_set<uint64_t> usedGenericGpuLogicalQueueIds_;
+  uint64_t nextOverflowGenericGpuLogicalQueueId_{1};
 
   size_t activityCount_{0};
   std::set<std::string> jsonFallbackFields_;
-  // Counts logical emits enqueued — incremented per emit call. Drives the
-  // periodic chunk flush in maybeFlush.
+  // Counts logical emits enqueued — incremented per begin / counter /
+  // render-stage call regardless of how many sessions actually
+  // serialized the packet. Drives the periodic chunk flush in
+  // maybeFlush and the trailing flush log.
   size_t enqueuedCount_{0};
   // The part of enqueuedCount_ already drained to the output file.
   size_t drainedCount_{0};
@@ -319,6 +508,59 @@ class PerfettoTraceLogger {
   bool outputWriteFailed_{false};
   std::unique_ptr<WriterState> writer_;
 
+  // Process-stable kernel iid allocator for `InternedComputeKernel` /
+  // `GpuRenderStageEvent.kernel_iid`. Index-based (1, 2, 3, ...) so
+  // the iids stay small and varint-cheap. Records deduplicate the demangled
+  // name and process information. A name alone does not uniquely identify
+  // a kernel. Keep attributes that can vary between same-named kernels on
+  // each launch until producers supply a unique kernel identity. Every
+  // sequence on this instance sees the same iids and
+  // re-emits records per its `KinetoIncrementalState.emittedKernelIids`.
+  std::unordered_map<std::string, uint64_t> kernelIidByName_;
+  uint64_t nextKernelIid_{1};
+
+  // Process-stable HW-queue iid allocator for
+  // `InternedGpuRenderStageSpecification`. Maps an opaque uint64
+  // channel key (CUPTI `channelID` for CUDA when available, falling
+  // back to stream id; producers whose stream ids aren't globally
+  // unique across devices may compose `(deviceId, streamId)` instead)
+  // to a small sequential iid starting past the fixed-lane stage
+  // descriptors. Sequential allocation (vs `channelKey + offset`)
+  // keeps the iid varint-cheap even when the underlying channel key is
+  // wide — matters most for composed keys but also wins for CUPTI
+  // `channelID` values that don't start near zero. The initial value
+  // (`8`) skips past the kernel / memcpy / memset / collective /
+  // user-annotation / other stage iids (1-5, 7) and the user-annotation
+  // HW queue iid (6).
+  std::unordered_map<HwQueueKey, uint64_t, HwQueueKeyHash> hwQueueIidByChannel_;
+  // The same allocation for a producer that supplies a queue name instead of a
+  // queue id, such as MTIA. It shares `nextHwQueueIid_`, so a named queue and a
+  // channel queue never take the same iid.
+  std::unordered_map<std::string, uint64_t> hwQueueIidByName_;
+  uint64_t nextHwQueueIid_{8};
+
+  // Remaps ROCm global hardware-queue handles (raw `hsa_queue` values) to
+  // a small per-device ordinal for display, so a lane renders as
+  // "Queue #1" instead of a giant handle. The lane is still keyed on the
+  // raw handle via `hwQueueIidByChannel_`; this only affects the name.
+  std::unordered_map<int64_t, std::unordered_map<uint64_t, uint64_t>>
+      hsaQueueDisplayIndex_;
+  // Look up (or allocate) the per-device display ordinal for an
+  // `hsa_queue` handle. See `hsaQueueDisplayIndex_`.
+  uint64_t getOrCreateHsaQueueDisplayIndex(int64_t deviceId, uint64_t hsaQueue);
+
+  // Flow-id misuse detection for the inline (non-host-API) emit path.
+  // Legacy `flow_ids` semantics in Perfetto's `flow_tracker` chain
+  // rather than fan out: a second source or second terminator on the
+  // same id inserts a single chained `flow_table` row instead of N
+  // fan-out rows. Host-API launches sidestep this via
+  // `gpu_correlation.render_stage_submission_event_ids`; everything
+  // else is 1:1 by contract. Track first-seen sources / terminators
+  // here and warn on the second occurrence so a misbehaving producer
+  // is at least visible. Not cleared anywhere: the class-level lifecycle
+  // contract above is one logger per trace session (construct →
+  // initializeOutputStream → handle*() → finalizeTrace), and copy/move
+  // are deleted, so flow ids from a prior session can't leak in.
   std::unordered_set<int64_t> seenSourceFlowIds_;
   std::unordered_set<int64_t> seenTerminatingFlowIds_;
 
@@ -327,8 +569,33 @@ class PerfettoTraceLogger {
     uint64_t annotations{0};
   };
   std::unordered_map<uint64_t, HostTrackUuids> hostTrackUuidsByThread_;
+
+  // Per-instance cache of host-side child-track uuids, one per
+  // unique CUPTI overhead-kind name ("Command Buffer Full", "Buffer
+  // Flush", "Driver Compiler", etc.). Allocated lazily by
+  // `getOrAllocateOverheadTrackUuid`; the descriptor itself is
+  // emitted on first sight per sequence so mid-trace consumers see
+  // it. Parented to `profilerTrackUuid_`; sibling merging folds the sources
+  // into one `Overhead` row.
   std::unordered_map<std::string, uint64_t> overheadTrackUuidByName_;
 
+  // Resolved GPU API for this session, used to tag the one-shot
+  // `InternedGraphicsContext::api` field and the per-host-event
+  // `gpu_api` extension. Stored as the integer value of the
+  // `InternedGraphicsContext::Api` / `GpuApi` enum (both enums share
+  // the same numeric values per the upstream proto comment): `0`
+  // (UNDEFINED, fallback), `4` (CUDA), `5` (HIP).
+  //
+  // Detection runs in `handleTraceStart` against the GPU device name
+  // surfaced by `DeviceProperties.cpp::createDevicePropertiesJson`:
+  // "NVIDIA*" → CUDA, "AMD*" → HIP, anything else → UNDEFINED.
+  // Defaulting to CUDA on an AMD capture would mis-tag both
+  // surfaces consistently, so we resolve the API once up front.
+  //
+  // TODO: name-substring matching is a stopgap — replace once
+  // kineto surfaces an explicit GPU-vendor signal that doesn't
+  // depend on string formatting.
+  //
   std::atomic<int> graphicsContextApi_{0};
 };
 
