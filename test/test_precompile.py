@@ -4801,6 +4801,7 @@ import types
 from itertools import count
 
 import torch
+from torch._dynamo.aot_compile_types import GraphModuleSerializableCallable
 from torch._dynamo.backends.common import aot_autograd
 from torch._dynamo.backends.debugging import AOTEagerOutputCode
 from torch.fx.graph import _BoxedCodeGen
@@ -5019,6 +5020,17 @@ def output_code_compiler(gm, example_inputs):
 
 output_code_backend = aot_autograd(fw_compiler=output_code_compiler)
 bare_callable_aot_backend = aot_autograd(fw_compiler=lambda gm, inputs: gm.forward)
+
+
+class RecordingCallable(GraphModuleSerializableCallable):
+    def __call__(self, *args):
+        BACKEND_EVENTS.append("ran")
+        return super().__call__(*args)
+
+
+def self_serializing_backend(gm, example_inputs):
+    BACKEND_EVENTS.append("compiled")
+    return RecordingCallable(gm)
 
 
 def bare_callable_backend(gm, example_inputs):
@@ -6458,11 +6470,13 @@ class TestPrecompileDynamoCapture(TestCase):
         self.model.load_state_dict(state)
         self._serve_in_fresh_process([((self.x2,), {}, None)], grads)
 
+    _CUSTOM_BACKENDS = ["aot_eager", "output_code_backend", "self_serializing_backend"]
+
     @skipIfCrossRef
-    @parametrize("backend", ["aot_eager", "output_code_backend"])
+    @parametrize("backend", _CUSTOM_BACKENDS)
     def test_a_custom_backend_is_served_in_a_fresh_process(self, backend):
-        # A registered name, and an AOTAutograd backend whose compiler returns
-        # an OutputCode.
+        # A registered name, an AOTAutograd backend whose compiler returns an
+        # OutputCode, and a backend that returns a SerializableCallable.
         step = self.mod.step
         with self._capture(step, backend=getattr(self.mod, backend, backend)) as cap:
             y2 = cap(self.model, self.x2, scale=2.0)
@@ -6473,6 +6487,7 @@ class TestPrecompileDynamoCapture(TestCase):
         recorded = {
             "aot_eager": "aot_eager",
             "output_code_backend": "torch._dynamo.backends.common.AotAutograd",
+            "self_serializing_backend": f"{self.module_name}.self_serializing_backend",
         }
         with open(self.artifact) as f:
             self.assertIn(f"\nBACKEND = {recorded[backend]!r}\n", f.read())

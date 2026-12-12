@@ -379,8 +379,12 @@ class _CapturedBackends:
 
     def collect(self) -> dict[str, BackendCacheArtifact[Any]]:
         """The compiled subgraphs this capture produced, keyed by backend id."""
+        from torch._dynamo.aot_compile_types import SerializableCallable
         from torch._dynamo.output_graph import noop_graph_call
-        from torch._dynamo.precompile_context import EagerCacheArtifact
+        from torch._dynamo.precompile_context import (
+            EagerCacheArtifact,
+            SerializableCallableCacheArtifact,
+        )
         from torch._functorch._aot_autograd.aot_autograd_result import (
             BundledAOTAutogradCacheArtifact,
         )
@@ -400,6 +404,8 @@ class _CapturedBackends:
                 # the bytecode still names; both are carried as-is.
                 if self._backend_name == "eager" or backend is noop_graph_call:
                     artifact = EagerCacheArtifact(key=backend_id, content=backend)
+                elif isinstance(backend, SerializableCallable):
+                    artifact = SerializableCallableCacheArtifact(backend_id, backend)
             if artifact is None:
                 missing.append(backend_id)
             else:
@@ -409,7 +415,8 @@ class _CapturedBackends:
             if self._backend_name != "inductor":
                 hint += (
                     " A custom backend has to compile through AOTAutograd, with "
-                    "compilers that return an OutputCode."
+                    "compilers that return an OutputCode, or return a "
+                    "torch._dynamo.aot_compile_types.SerializableCallable."
                 )
             raise PackageError(
                 f"precompile captured {len(entry.backend_ids)} backend graph(s) but "
