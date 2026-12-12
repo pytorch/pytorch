@@ -1,5 +1,6 @@
 # Owner(s): ["oncall: distributed"]
 import contextlib
+import copy
 import itertools
 import math
 import sys
@@ -633,6 +634,110 @@ class TestUnshardParams(TestUnshardParamsBase):
         with FSDP.summon_full_params(fsdp_model, with_grads=True):
             for param in fsdp_model.parameters():
                 self.assertTrue(param.grad is None)
+
+    @skip_if_lt_x_gpu(2)
+    def test_with_grads_frozen_params(self):
+        """
+        Tests that ``summon_full_params(with_grads=True)`` keeps ``grad`` as
+        ``None`` for frozen parameters (including shared ones) while exposing
+        exact gradients for trainable parameters.
+        """
+        self.run_subtests(
+            {
+                "sharding_strategy": [
+                    ShardingStrategy.FULL_SHARD,
+                    ShardingStrategy.SHARD_GRAD_OP,
+                    ShardingStrategy.NO_SHARD,
+                ],
+                "writeback": [False, True],
+                "freeze_idx": [0, 1],
+            },
+            self._test_with_grads_frozen_params,
+        )
+
+    def _test_with_grads_frozen_params(
+        self,
+        sharding_strategy: ShardingStrategy,
+        writeback: bool,
+        freeze_idx: int,
+    ):
+        class TiedFrozenNet(nn.Module):
+            def __init__(self, freeze_layer: int) -> None:
+                super().__init__()
+                self.l0 = nn.Linear(4, 4)
+                self.l1 = nn.Linear(4, 4)
+                self.l2 = nn.Linear(4, 4)
+                frozen = self.l0 if freeze_layer == 0 else self.l1
+                self.l2.weight = frozen.weight
+                for p in frozen.parameters():
+                    p.requires_grad = False
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return self.l2(self.l1(self.l0(x)))
+
+        torch.manual_seed(0)
+        base = TiedFrozenNet(freeze_idx).to(device_type)
+        rank_device = torch.device(device_type.type, self.rank)
+        ddp_model = DDP(copy.deepcopy(base), device_ids=[rank_device])
+        fsdp_model = FSDP(
+            copy.deepcopy(base),
+            use_orig_params=True,
+            sharding_strategy=sharding_strategy,
+            device_id=rank_device,
+        )
+        torch.manual_seed(42 + self.rank)
+        inp = torch.randn(2, 4, device=device_type)
+        ddp_model(inp).sum().backward()
+        fsdp_model(inp).sum().backward()
+
+        with FSDP.summon_full_params(fsdp_model, writeback=writeback, with_grads=True):
+            frozen_before = {
+                clean_tensor_name(n): p.detach().clone()
+                for n, p in fsdp_model.named_parameters()
+                if not p.requires_grad
+            }
+            trainable_before = {
+                clean_tensor_name(n): p.detach().clone()
+                for n, p in fsdp_model.named_parameters()
+                if p.requires_grad
+            }
+            self.assertGreater(len(frozen_before), 0)
+            self.assertGreater(len(trainable_before), 0)
+            for (n1, p1), (n2, p2) in zip(
+                ddp_model.module.named_parameters(),
+                fsdp_model.named_parameters(),
+                strict=True,
+            ):
+                self.assertEqual(n1, clean_tensor_name(n2))
+                self.assertEqual(p1.requires_grad, p2.requires_grad)
+                if not p2.requires_grad:
+                    self.assertIsNone(p2.grad)
+                else:
+                    self.assertIsNotNone(p2.grad)
+                    self.assertEqual(p1.grad, p2.grad)
+            self.assertIsNone(fsdp_model._fsdp_wrapped_module.l2.weight.grad)
+
+            if writeback:
+                optim = torch.optim.AdamW(
+                    fsdp_model.parameters(), lr=1e-2, weight_decay=0.1
+                )
+                optim.step()
+                for n, p in fsdp_model.named_parameters():
+                    if not p.requires_grad:
+                        self.assertEqual(p, frozen_before[clean_tensor_name(n)])
+
+        for param in fsdp_model.parameters():
+            if not param.requires_grad:
+                self.assertIsNone(param.grad)
+
+        if writeback:
+            with FSDP.summon_full_params(fsdp_model, writeback=False):
+                for n, p in fsdp_model.named_parameters():
+                    clean_n = clean_tensor_name(n)
+                    if not p.requires_grad:
+                        self.assertEqual(p, frozen_before[clean_n])
+                    else:
+                        self.assertNotEqual(p, trainable_before[clean_n])
 
     @skip_if_lt_x_gpu(2)
     def test_unshard_submodule(self):
