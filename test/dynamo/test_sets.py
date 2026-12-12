@@ -232,6 +232,28 @@ class MiscTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(res, torch.ones(1))
         self.assertEqual(n, 1)
 
+    def test_set_pop_does_not_rehash(self):
+        class HashCountingKey:
+            def __init__(self):
+                self.hash_count = 0
+
+            def __hash__(self):
+                self.hash_count += 1
+                return 17
+
+        def fn(x):
+            key = HashCountingKey()
+            members = {key}
+            popped = members.pop()
+            return x + 1, popped is key, key.hash_count, len(members)
+
+        x = torch.zeros(1)
+        expected = torch.ones(1), True, 1, 0
+        self.assertEqual(fn(x), expected)
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x), expected
+        )
+
     def test_do_not_rehash_dict_keys(self):
         # Building a set/frozenset (or subclass) from a dict must reuse the
         # dict's stored hashes instead of re-invoking __hash__, mirroring
@@ -265,6 +287,33 @@ class MiscTests(torch._dynamo.test_case.TestCase):
             self.assertEqual(ref, res)
             # Every key hashed exactly once (during the initial fromkeys).
             self.assertEqual(ref[0], [n] * 5)
+
+    def test_unbound_contains(self):
+        # set/frozenset.__contains__ are METH_COEXIST methods, not slot wrappers.
+        def fn():
+            return (
+                set.__contains__({1, 2}, 1),
+                set.__contains__(SetSubclass({1}), 2),
+                frozenset.__contains__(frozenset({1}), 1),
+                frozenset.__contains__(FrozenstSubclass({1}), 2),
+                # An unhashable set key is retried as a frozenset.
+                frozenset.__contains__(frozenset({frozenset({1})}), {1}),
+            )
+
+        self.assertEqual(fn(), torch.compile(fn, backend="eager", fullgraph=True)())
+
+    def test_ordered_set_contains_unhashable_set_raises(self):
+        # Only set/frozenset retry an unhashable set key as a frozenset.
+        from torch.utils._ordered_set import OrderedSet
+
+        def fn():
+            try:
+                OrderedSet([frozenset({1})]).__contains__({1})
+                return "no error"
+            except TypeError:
+                return "TypeError"
+
+        self.assertEqual(fn(), torch.compile(fn, backend="eager", fullgraph=True)())
 
 
 @instantiate_parametrized_tests

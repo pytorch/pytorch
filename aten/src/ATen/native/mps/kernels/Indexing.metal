@@ -667,7 +667,7 @@ kernel void masked_fill_scalar_broadcast(
   }
 }
 
-template <typename T>
+template <typename T, typename I>
 kernel void masked_fill_scalar_strided(
     device T* input,
     device const bool* mask,
@@ -676,9 +676,10 @@ kernel void masked_fill_scalar_strided(
     constant long* input_strides,
     constant long* mask_strides,
     constant uint& ndim,
+    constant long& tid_offset,
     uint thread_index [[thread_position_in_grid]]) {
-  int pos[max_ndim];
-  pos_from_thread_index(int(thread_index), pos, sizes, ndim);
+  I pos[max_ndim];
+  pos_from_thread_index(I(thread_index + tid_offset), pos, sizes, ndim);
   if (mask[offset_from_coord(pos, mask_strides, ndim)]) {
     input[offset_from_coord(pos, input_strides, ndim)] = val;
   }
@@ -911,17 +912,22 @@ kernel void index_fill_strided_from_mask(
   INSTANTIATE_INDEX_COPY_W(T, index_t, int, 32) \
   INSTANTIATE_INDEX_COPY_W(T, index_t, long, 64)
 
+#define REGISTER_MASKED_FILL_STRIDED(SIZE, DTYPE, IDX, SUFFIX)        \
+  template [[host_name("masked_fill_scalar_strided_" #SIZE #SUFFIX)]] \
+  kernel void masked_fill_scalar_strided<DTYPE, IDX>(                 \
+      device DTYPE*,                                                  \
+      device const bool*,                                             \
+      constant DTYPE&,                                                \
+      constant long*,                                                 \
+      constant long*,                                                 \
+      constant long*,                                                 \
+      constant uint&,                                                 \
+      constant long&,                                                 \
+      uint)
+
 #define REGISTER_MASKED_FILL_SCALAR(SIZE, DTYPE)                            \
-  template [[host_name("masked_fill_scalar_strided_" #SIZE)]] kernel void   \
-  masked_fill_scalar_strided<DTYPE>(                                        \
-      device DTYPE*,                                                        \
-      device const bool*,                                                   \
-      constant DTYPE&,                                                      \
-      constant long*,                                                       \
-      constant long*,                                                       \
-      constant long*,                                                       \
-      constant uint&,                                                       \
-      uint);                                                                \
+  REGISTER_MASKED_FILL_STRIDED(SIZE, DTYPE, int, _u32);                     \
+  REGISTER_MASKED_FILL_STRIDED(SIZE, DTYPE, long, _u64);                    \
   template [[host_name("masked_fill_scalar_dense_" #SIZE)]] kernel void     \
   masked_fill_scalar_dense<DTYPE>(                                          \
       device DTYPE*, device const bool*, constant DTYPE&, uint);            \

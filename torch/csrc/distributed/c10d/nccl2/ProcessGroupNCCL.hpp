@@ -31,13 +31,16 @@
 
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAEvent.h>
+#include <ATen/cuda/MemPool.h>
 #include <c10/core/GeneratorImpl.h>
+#include <c10/cuda/CUDACachingAllocator.h>
+#include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cuda_runtime.h>
 #include <nccl.h>
 
 #include <torch/csrc/distributed/c10d/Backend.hpp>
-#include <torch/csrc/distributed/c10d/ProcessGroupNCCL.hpp>
+#include <torch/csrc/distributed/c10d/NCCLCommon.hpp>
 #include <torch/csrc/distributed/c10d/Store.hpp>
 #include <torch/csrc/distributed/c10d/Work.hpp>
 
@@ -132,7 +135,7 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
  public:
   static constexpr std::string_view kBackendName = "nccl2";
 
-  using Options = ::c10d::ProcessGroupNCCL::Options;
+  using Options = ::c10d::NCCLOptions;
 
   // c10d-style constructor. Communicator initialization happens when c10d
   // binds the backend to a device via setBoundDeviceId().
@@ -651,7 +654,17 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   void runAbortHooks();
 
   void attachMemoryHook();
+  // Drops every registration and window. Without a communicator (after an
+  // abort), it makes no NCCL calls.
   void detachMemoryHook();
+  // Aborts nccl_comm_, then drops every registration and window.
+  void abortCommAndDetachMemory(
+      std::chrono::milliseconds timeout,
+      std::string_view operation,
+      bool ignoreErrors);
+  // Clears nccl_comm_ before aborting it. Caller holds
+  // memory_registration_mutex_.
+  void abortCommLocked(std::chrono::milliseconds timeout);
 
   // Publish/retire nccl_comm_ to the symmetric-memory registry via the NCCL
   // comm-registration hook (NCCLCommRegistrationHook.hpp), so this class does
@@ -734,7 +747,8 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   ncclResult_t ensureSymmetricWindow(RegistrationMap::iterator it);
   // Guards memoryRegistrationHandles_ and registeredMemPools_:
   // register/deregister_address run on allocator threads while window ops look
-  // segments up on the main thread.
+  // segments up on the main thread. Aborting nccl_comm_ holds it too, so
+  // registration does not call NCCL on a communicator that is being aborted.
   std::mutex memory_registration_mutex_;
   // MemPools passed to registerMemPool -> whether any registration asked for
   // symm. deregisterMemPool uses it to reject a pool that was never registered

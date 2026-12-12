@@ -9,7 +9,12 @@ from collections import defaultdict
 
 import torch
 from torch.profiler import DeviceType
-from torch.testing._internal.common_utils import run_tests, TEST_XPU, TestCase
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    run_tests,
+    TEST_XPU,
+    TestCase,
+)
 
 
 Verbose = False
@@ -42,6 +47,8 @@ def find_ac2g_flow_finishes_off_device(events):
 
 
 class XpuProfilerTest(TestCase):
+    hw_classification = HardwareClassification.XPU
+
     @unittest.skipIf(not TEST_XPU, "test requires XPU")
     def test_profiler(self):
         t = torch.empty(1000, dtype=torch.int, device="xpu")
@@ -200,7 +207,12 @@ class XpuProfilerTest(TestCase):
 
         self.assertTrue(sync_events, "no xpu_sync events captured")
         for e in sync_events:
-            self.assertIn("Type", e.get("args", {}))
+            sync_type = e.get("args", {}).get("Type")
+            self.assertIsNotNone(sync_type, e["name"])
+            # xpupti's fallback for a PTI synchronization type it has no name for.
+            self.assertFalse(
+                sync_type.startswith("404: Not found"), f"{e['name']}: {sync_type}"
+            )
 
     @unittest.skipIf(not TEST_XPU, "test requires XPU")
     def test_xpu_sync_selectable_by_name(self):

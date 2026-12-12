@@ -18,6 +18,7 @@ from torch._dynamo.device_interface import (
 )
 from torch._dynamo.graph_bytecode_inputs import (
     CURRENT_STREAM_INDEX,
+    get_external_object_by_index,
     index_to_external_object_weakref,
     reset_user_object_tracking,
     store_user_object_weakrefs,
@@ -34,6 +35,7 @@ from torch.testing._internal.common_utils import (
     parametrize,
     requires_accelerator,
     requires_cuda,
+    requires_multigpu,
     requires_xpu,
     TEST_WITH_ROCM,
 )
@@ -130,7 +132,7 @@ class TestStreamsGeneric(torch._dynamo.test_case.TestCase):
             # Should not raise due to signature mismatch
             torch.ops.streams.record_stream.default(t, 0)
 
-    def test_expand_dict_returning_deps_triton_kernel(self) -> None:
+    def test_expand_multi_output_deps_triton_kernel(self) -> None:
         """Triton kernel dicts must not be passed through control_deps.
 
         triton_kernel_wrapper_functional returns a dict.  If the dict node is
@@ -139,12 +141,12 @@ class TestStreamsGeneric(torch._dynamo.test_case.TestCase):
         raw Python dict (via replace_with_graph -> replace_all_uses_with),
         corrupting the graph and causing KeyError during lowering.
 
-        _expand_dict_returning_deps should insert per-key getitem nodes
+        _expand_multi_output_deps should move per-key getitem nodes
         *before* the sync so that only tensor-valued nodes are passed through.
         """
         import operator
 
-        from torch._functorch._aot_autograd.streams import _expand_dict_returning_deps
+        from torch._functorch._aot_autograd.streams import _expand_multi_output_deps
 
         graph = torch.fx.Graph()
         # Placeholder input
@@ -192,24 +194,353 @@ class TestStreamsGeneric(torch._dynamo.test_case.TestCase):
         # deps_with_uses_after_sync: triton_func has getitem_out as after-sync user
         deps = [triton_func]
 
-        expanded = _expand_dict_returning_deps(deps, visited, graph, sync_node)
+        expanded = _expand_multi_output_deps(
+            deps, visited, sync_node, lambda dep: lambda user: user not in visited
+        )
 
-        # The triton_func dict should NOT be in the expanded list
-        self.assertNotIn(triton_func, expanded)
-
-        # Instead, we should have a new getitem node for key "Out"
-        self.assertEqual(len(expanded), 1)
-        new_gi = expanded[0]
-        self.assertEqual(new_gi.target, operator.getitem)
-        self.assertEqual(new_gi.args, (triton_func, "Out"))
-
-        # The new getitem should be BEFORE the sync in graph order
+        # Instead of the triton_func dict, its getitem for key "Out" is passed
+        # through, moved BEFORE the sync in graph order
+        self.assertEqual(expanded, [getitem_out])
         node_order = list(graph.nodes)
-        self.assertLess(node_order.index(new_gi), node_order.index(sync_node))
+        self.assertLess(node_order.index(getitem_out), node_order.index(sync_node))
+        # so the graph walk does not process it a second time
+        self.assertIn(getitem_out, visited)
+        graph.lint()
 
-        # The old getitem_out should have been erased; add_node now uses new_gi
-        self.assertNotIn(getitem_out, set(graph.nodes))
-        self.assertIn(new_gi, add_node.all_input_nodes)
+    def test_control_deps_does_not_keep_dead_nodes_alive(self) -> None:
+        # E.g. the unused forward outputs of a joint backward invoke_subgraph,
+        # which its partitioned backward subgraph no longer returns.
+        from torch._functorch._aot_autograd.streams import (
+            set_stream,
+            wrap_all_sync_nodes_with_control_deps,
+        )
+        from torch._inductor.fx_passes.control_dependencies import control_deps
+
+        graph = torch.fx.Graph()
+        inp = graph.placeholder("inp")
+        inp.meta["val"] = torch.ones(1)
+        dead = graph.call_function(torch.ops.aten.mul.Tensor, (inp, 2))
+        dead.meta["val"] = torch.ones(1)
+        live = graph.call_function(torch.ops.aten.add.Tensor, (inp, 1))
+        live.meta["val"] = torch.ones(1)
+        for node in (dead, live):
+            set_stream(node, 1)
+        graph.call_function(torch.ops.streams.record_event.default, (0, 1))
+        graph.output(live)
+        gm = torch.fx.GraphModule({}, graph)
+
+        wrap_all_sync_nodes_with_control_deps(gm)
+
+        (ctrl,) = graph.find_nodes(op="call_function", target=control_deps)
+        self.assertEqual(ctrl.args[0], (live,))
+        self.assertNotIn(dead, set(graph.nodes))
+        graph.lint()
+
+    @parametrize("multi_output", [True, False])
+    @parametrize(
+        "sync_name,sync_args",
+        [
+            ("wait_stream", (2, 1)),
+            ("wait_stream", (2, 3)),
+            ("synchronize_stream", (1,)),
+            ("synchronize_device", ("cuda", 0)),
+            ("synchronize_event", (0,)),
+        ],
+        name_fn=lambda sync_name, sync_args: "_".join(
+            map(str, (sync_name, *sync_args))
+        ),
+    )
+    def test_control_deps_passthrough_across_syncs(
+        self, sync_name, sync_args, multi_output
+    ) -> None:
+        # Like the backward invoke_subgraph in a joint graph, whose output tuple
+        # the partitioner later shrinks: only its tensor outputs may be passed
+        # through control_deps. The record_event moves mean in front of itself
+        # after the later sync's deps were collected, so mean must stay valid.
+        # Either way, out must still be ordered after the later sync, including
+        # a wait_stream(2, 3) that doesn't involve the record_event's stream.
+        import operator
+
+        from torch._functorch._aot_autograd.streams import (
+            set_stream,
+            wrap_all_sync_nodes_with_control_deps,
+        )
+        from torch._inductor.fx_passes.control_dependencies import control_deps
+
+        graph = torch.fx.Graph()
+        inp = graph.placeholder("inp")
+        inp.meta["val"] = torch.ones(2)
+        if multi_output:
+            producer = graph.call_function(torch.ops.aten.var_mean.correction, (inp,))
+            producer.meta["val"] = (torch.ones(()), torch.ones(()))
+        else:
+            producer = graph.call_function(torch.ops.aten.sin.default, (inp,))
+            producer.meta["val"] = torch.ones(2)
+        set_stream(producer, 1)
+        graph.call_function(torch.ops.streams.record_event.default, (0, 1))
+        mean = producer
+        if multi_output:
+            mean = graph.call_function(operator.getitem, (producer, 1))
+            mean.meta["val"] = torch.ones(())
+            set_stream(mean, 1)
+        graph.call_function(getattr(torch.ops.streams, sync_name).default, sync_args)
+        out = graph.call_function(torch.ops.aten.mul.Tensor, (mean, 2))
+        out.meta["val"] = mean.meta["val"]
+        set_stream(out, 2)
+        graph.output(out)
+        gm = torch.fx.GraphModule({}, graph)
+
+        wrap_all_sync_nodes_with_control_deps(gm)
+
+        graph.lint()
+        record_ctrl, later_ctrl = graph.find_nodes(
+            op="call_function", target=control_deps
+        )
+        self.assertIn(sync_name, later_ctrl.args[1].name)
+        self.assertEqual(record_ctrl.args[2:], (mean,))
+        self.assertIs(out.args[0].args[0], later_ctrl)
+
+    def test_control_deps_passthrough_after_partial_rewrite(self) -> None:
+        # The unanchored wait_event rewires only p's forward consumers, so the
+        # wait_stream(1, 3) threads both p, for the backward consumer, and the
+        # wait_event's passthrough, for c1 and c2. c2 then reads the second
+        # one's newest passthrough, which wait_stream(2, 4) has to thread.
+        import operator
+
+        from torch._functorch._aot_autograd.streams import (
+            set_stream,
+            wrap_all_sync_nodes_with_control_deps,
+        )
+        from torch._inductor.fx_passes.control_dependencies import control_deps
+
+        graph = torch.fx.Graph()
+        p = graph.placeholder("p")
+        p.meta["val"] = torch.ones(2)
+        graph.call_function(torch.ops.streams.wait_event.default, (0, 1))
+        graph.call_function(torch.ops.streams.wait_stream.default, (1, 3))
+        graph.call_function(torch.ops.streams.wait_stream.default, (2, 4))
+        c1 = graph.call_function(torch.ops.aten.sin.default, (p,))
+        c1.meta["val"] = torch.ones(2)
+        set_stream(c1, 1)
+        c2 = graph.call_function(torch.ops.aten.cos.default, (p,))
+        c2.meta["val"] = torch.ones(2)
+        set_stream(c2, 2)
+        bwd = graph.call_function(torch.ops.aten.mul.Tensor, (p, 2))
+        bwd.meta["val"] = torch.ones(2)
+        bwd.meta["partitioner_tag"] = "is_backward"
+        graph.output((c1, c2, bwd))
+        gm = torch.fx.GraphModule({}, graph)
+
+        wrap_all_sync_nodes_with_control_deps(gm)
+
+        graph.lint()
+        wait_event_ctrl, first_wait_ctrl, last_wait_ctrl = graph.find_nodes(
+            op="call_function", target=control_deps
+        )
+        self.assertEqual(wait_event_ctrl.args[2:], (p,))
+        # The fork: both p and the wait_event's passthrough of it.
+        (wait_event_p,) = (
+            n for n in wait_event_ctrl.users if n.target is operator.getitem
+        )
+        self.assertEqual(set(first_wait_ctrl.args[2:]), {wait_event_p, p})
+        self.assertIs(c2.args[0].target, operator.getitem)
+        self.assertIs(c2.args[0].args[0], last_wait_ctrl)
+
+    def test_control_deps_container_returned_from_graph(self) -> None:
+        # The sync never rewires a forward value's output users, so returning
+        # var_mean doesn't keep it as a pass-through next to its getitem.
+        import operator
+
+        from torch._functorch._aot_autograd.streams import (
+            set_stream,
+            wrap_all_sync_nodes_with_control_deps,
+        )
+        from torch._inductor.fx_passes.control_dependencies import control_deps
+
+        graph = torch.fx.Graph()
+        inp = graph.placeholder("inp")
+        inp.meta["val"] = torch.ones(2)
+        var_mean = graph.call_function(torch.ops.aten.var_mean.correction, (inp,))
+        var_mean.meta["val"] = (torch.ones(()), torch.ones(()))
+        set_stream(var_mean, 1)
+        graph.call_function(torch.ops.streams.record_event.default, (0, 1))
+        mean = graph.call_function(operator.getitem, (var_mean, 1))
+        mean.meta["val"] = torch.ones(())
+        set_stream(mean, 1)
+        out = graph.call_function(torch.ops.aten.mul.Tensor, (mean, 2))
+        out.meta["val"] = torch.ones(())
+        set_stream(out, 1)
+        graph.output((out, var_mean))
+        gm = torch.fx.GraphModule({}, graph)
+
+        wrap_all_sync_nodes_with_control_deps(gm)
+
+        graph.lint()
+        (ctrl,) = graph.find_nodes(op="call_function", target=control_deps)
+        self.assertEqual(ctrl.args[2:], (mean,))
+
+    def test_control_deps_getitem_defined_after_later_sync(self) -> None:
+        # mean is defined after the wait_stream, so the wait's forward dep is
+        # var_mean. The record_event still moves mean in front of itself and
+        # rewires out to its passthrough, which the wait has to thread. Stream 1
+        # isn't part of wait_stream(2, 3), so nothing else orders out after it.
+        # var is defined after the wait too, but it is read on stream 5, not the
+        # waiting stream, so y must not be ordered after the wait.
+        import operator
+
+        from torch._functorch._aot_autograd.streams import (
+            set_stream,
+            wrap_all_sync_nodes_with_control_deps,
+        )
+        from torch._inductor.fx_passes.control_dependencies import control_deps
+
+        graph = torch.fx.Graph()
+        inp = graph.placeholder("inp")
+        inp.meta["val"] = torch.ones(2)
+        var_mean = graph.call_function(torch.ops.aten.var_mean.correction, (inp,))
+        var_mean.meta["val"] = (torch.ones(()), torch.ones(()))
+        set_stream(var_mean, 1)
+        graph.call_function(torch.ops.streams.record_event.default, (0, 1))
+        graph.call_function(torch.ops.streams.wait_stream.default, (2, 3))
+        var = graph.call_function(operator.getitem, (var_mean, 0))
+        var.meta["val"] = torch.ones(())
+        set_stream(var, 1)
+        mean = graph.call_function(operator.getitem, (var_mean, 1))
+        mean.meta["val"] = torch.ones(())
+        set_stream(mean, 1)
+        y = graph.call_function(torch.ops.aten.add.Tensor, (var, 1))
+        y.meta["val"] = torch.ones(())
+        set_stream(y, 5)
+        out = graph.call_function(torch.ops.aten.mul.Tensor, (mean, 2))
+        out.meta["val"] = torch.ones(())
+        set_stream(out, 2)
+        graph.output((y, out))
+        gm = torch.fx.GraphModule({}, graph)
+
+        wrap_all_sync_nodes_with_control_deps(gm)
+
+        graph.lint()
+        record_ctrl, later_ctrl = graph.find_nodes(
+            op="call_function", target=control_deps
+        )
+        self.assertIn("wait_stream", later_ctrl.args[1].name)
+        self.assertEqual(set(record_ctrl.args[2:]), {var, mean})
+        self.assertIs(out.args[0].args[0], later_ctrl)
+        self.assertIs(y.args[0].args[0], record_ctrl)
+
+    def test_control_deps_nested_getitem_defined_after_later_sync(self) -> None:
+        # Like test_control_deps_getitem_defined_after_later_sync, but the late
+        # getitem reads a nested tuple, so the wait's forward dep is the outer
+        # container and leaf has to be found through inner.
+        import operator
+
+        from torch._functorch._aot_autograd.streams import (
+            set_stream,
+            wrap_all_sync_nodes_with_control_deps,
+        )
+        from torch._inductor.fx_passes.control_dependencies import control_deps
+
+        def nested(x):
+            return (x, x), x
+
+        graph = torch.fx.Graph()
+        inp = graph.placeholder("inp")
+        inp.meta["val"] = torch.ones(2)
+        outer = graph.call_function(nested, (inp,))
+        outer.meta["val"] = ((torch.ones(2), torch.ones(2)), torch.ones(2))
+        set_stream(outer, 1)
+        graph.call_function(torch.ops.streams.record_event.default, (0, 1))
+        graph.call_function(torch.ops.streams.wait_stream.default, (2, 3))
+        inner = graph.call_function(operator.getitem, (outer, 0))
+        inner.meta["val"] = (torch.ones(2), torch.ones(2))
+        set_stream(inner, 1)
+        leaf = graph.call_function(operator.getitem, (inner, 0))
+        leaf.meta["val"] = torch.ones(2)
+        set_stream(leaf, 1)
+        out = graph.call_function(torch.ops.aten.mul.Tensor, (leaf, 2))
+        out.meta["val"] = torch.ones(2)
+        set_stream(out, 2)
+        graph.output(out)
+        gm = torch.fx.GraphModule({}, graph)
+
+        wrap_all_sync_nodes_with_control_deps(gm)
+
+        graph.lint()
+        record_ctrl, later_ctrl = graph.find_nodes(
+            op="call_function", target=control_deps
+        )
+        self.assertEqual(record_ctrl.args[2:], (leaf,))
+        self.assertIs(out.args[0].args[0], later_ctrl)
+
+    def test_full_barrier_records_late_getitems(self) -> None:
+        # A getitem defined after a full barrier and read in the same partition
+        # is recorded for it, keyed by the container.
+        import operator
+
+        from torch._functorch._aot_autograd.streams import (
+            _collect_sync_forward_deps,
+            set_stream,
+        )
+
+        graph = torch.fx.Graph()
+        inp = graph.placeholder("inp")
+        inp.meta["val"] = torch.ones(2)
+        var_mean = graph.call_function(torch.ops.aten.var_mean.correction, (inp,))
+        var_mean.meta["val"] = (torch.ones(()), torch.ones(()))
+        set_stream(var_mean, 1)
+        barrier = graph.call_function(
+            torch.ops.streams.synchronize_stream.default, (1,)
+        )
+        mean = graph.call_function(operator.getitem, (var_mean, 1))
+        mean.meta["val"] = torch.ones(())
+        set_stream(mean, 1)
+        out = graph.call_function(torch.ops.aten.mul.Tensor, (mean, 2))
+        out.meta["val"] = torch.ones(())
+        set_stream(out, 2)
+        graph.output(out)
+
+        _, full_barrier_deps, late_getitems = _collect_sync_forward_deps(graph)
+
+        self.assertIn(var_mean, full_barrier_deps[barrier])
+        self.assertEqual(list(late_getitems[barrier]), [var_mean])
+        self.assertEqual(list(late_getitems[barrier][var_mean]), [mean])
+
+    def test_expand_multi_output_deps_nested_and_other_users(self) -> None:
+        import operator
+
+        from torch._functorch._aot_autograd.streams import _expand_multi_output_deps
+
+        def nested(x):
+            return (x, x), x
+
+        def nested_user(t):
+            return t[1]
+
+        graph = torch.fx.Graph()
+        inp = graph.placeholder("inp")
+        inp.meta["val"] = torch.ones(2)
+        outer = graph.call_function(nested, (inp,))
+        outer.meta["val"] = ((torch.ones(2), torch.ones(2)), torch.ones(2))
+        sync = graph.call_function(torch.ops.streams.record_event.default, (0, 0))
+        inner = graph.call_function(operator.getitem, (outer, 0))
+        inner.meta["val"] = (torch.ones(2), torch.ones(2))
+        leaf = graph.call_function(operator.getitem, (inner, 0))
+        leaf.meta["val"] = torch.ones(2)
+        # outer itself also has an after-sync user that is not a getitem
+        other = graph.call_function(nested_user, (outer,))
+        graph.output((leaf, other))
+
+        visited = {inp, outer, sync}
+        expanded = _expand_multi_output_deps(
+            [outer], visited, sync, lambda dep: lambda user: user not in visited
+        )
+
+        # outer stays a pass-through for its other user, and of the nested
+        # getitems only the tensor-valued leaf is passed through.
+        self.assertEqual(expanded, [outer, leaf])
+        node_order = list(graph.nodes)
+        self.assertLess(node_order.index(leaf), node_order.index(sync))
+        graph.lint()
 
     def test_registered_device_stream_event_in_graph_classes(self):
         class TestStream(torch.Stream):
@@ -267,7 +598,7 @@ class TestStreamsGeneric(torch._dynamo.test_case.TestCase):
         bw_node.meta["partitioner_tag"] = "is_backward"
         graph.output((fw_node, bw_node))
 
-        _, deps = _collect_sync_forward_deps(graph)
+        _, deps, _ = _collect_sync_forward_deps(graph)
         self.assertEqual(list(deps[barrier]), [fw_input])
 
     def test_backward_full_barrier_filters_forward_sync_deps(self) -> None:
@@ -304,7 +635,7 @@ class TestStreamsGeneric(torch._dynamo.test_case.TestCase):
         set_stream(consumer, 1)
         graph.output(consumer)
 
-        wait_deps, _ = _collect_sync_forward_deps(graph)
+        wait_deps, _, _ = _collect_sync_forward_deps(graph)
         self.assertEqual(list(wait_deps[wait]), [inp])
 
     def test_wait_stream_forward_deps_respect_partition(self) -> None:
@@ -330,7 +661,7 @@ class TestStreamsGeneric(torch._dynamo.test_case.TestCase):
         set_stream(bw_node, 1)
         graph.output((fw_node, bw_node))
 
-        wait_deps, _ = _collect_sync_forward_deps(graph)
+        wait_deps, _, _ = _collect_sync_forward_deps(graph)
         self.assertEqual(list(wait_deps[fw_wait]), [fw_input])
         self.assertEqual(list(wait_deps[bw_wait]), [bw_input])
 
@@ -751,6 +1082,90 @@ class TestStreamsGeneric(torch._dynamo.test_case.TestCase):
             torch.compile(fn, backend="eager", fullgraph=True)(
                 torch.ones(2, 2, device="cpu")
             )
+
+    def _record_reconstructed_types(self):
+        """Build a (seen, record) pair where record appends the runtime type of
+        each argument. record is dynamo-disabled so it runs eagerly on whatever
+        the graph actually reconstructed instead of being traced."""
+        seen = []
+
+        @torch._dynamo.disable
+        def record(*objs):
+            seen.extend(type(obj) for obj in objs)
+
+        return seen, record
+
+    def _allow_in_graph_classes(self, *classes):
+        original = UserDefinedClassVariable._in_graph_classes
+        return patch.object(
+            UserDefinedClassVariable,
+            "_in_graph_classes",
+            staticmethod(lambda: original() | set(classes)),
+        )
+
+    def test_stream_event_subclass_preserved_across_graph_break(self):
+        # A stream/event created inside the graph is rebuilt from emitted
+        # bytecode in the resumed frame. The subclass has to survive that
+        # rebuild: backends downcast the result to their own stream/event type.
+        class MyStream(torch.Stream):
+            pass
+
+        class MyEvent(torch.Event):
+            pass
+
+        seen, record = self._record_reconstructed_types()
+
+        def fn(x):
+            stream = MyStream()
+            event = MyEvent()
+            torch._dynamo.graph_break()
+            record(stream, event)
+            return x + 1
+
+        with self._allow_in_graph_classes(MyStream, MyEvent):
+            compiled = torch.compile(fn, backend="eager", fullgraph=False)
+            x = torch.ones(2, 2)
+            self.assertEqual(compiled(x), x + 1)
+
+        self.assertEqual(seen, [MyStream, MyEvent])
+
+    def test_stream_subclass_change_recompiles_and_reconstructs(self):
+        class FirstStream(torch.Stream):
+            pass
+
+        class SecondStream(torch.Stream):
+            pass
+
+        class MyEvent(torch.Event):
+            pass
+
+        seen, record = self._record_reconstructed_types()
+        stream_cls = FirstStream
+
+        def fn(x):
+            stream = stream_cls()
+            event = MyEvent()
+            torch._dynamo.graph_break()
+            record(stream, event)
+            return x + 1
+
+        counter = torch._dynamo.testing.CompileCounter()
+        with self._allow_in_graph_classes(FirstStream, SecondStream, MyEvent):
+            compiled = torch.compile(fn, backend=counter, fullgraph=False)
+            x = torch.ones(2, 2)
+            self.assertEqual(compiled(x), x + 1)
+            frame_count = counter.frame_count
+            self.assertEqual(compiled(x), x + 1)
+            self.assertEqual(counter.frame_count, frame_count)
+            self.assertEqual(seen, [FirstStream, MyEvent] * 2)
+
+            # Rebinding the cell must invalidate the guard, and the rebuilt
+            # graph must reconstruct the new subclass rather than the old one.
+            stream_cls = SecondStream
+            self.assertEqual(compiled(x), x + 1)
+            self.assertGreater(counter.frame_count, frame_count)
+
+        self.assertEqual(seen[-2:], [SecondStream, MyEvent])
 
 
 @requires_accelerator
@@ -2477,6 +2892,101 @@ class GraphModule(torch.nn.Module):
             "Expected control_deps nodes in backward graph for stream synchronization",
         )
 
+    def test_nested_compile_region_backward_cross_stream_grad(self, device) -> None:
+        # Both regions produce a gradient for x and they are summed on the side
+        # stream, so the default-stream gradient needs a sync_dealloc.
+        side = torch.Stream(device=device)
+
+        @torch.compiler.nested_compile_region
+        def region(x, w):
+            return torch.nn.functional.silu(x @ w) + x * 0.25
+
+        def fn(x, w1, w2):
+            a = region(x, w1)
+            e0 = torch.Event(device=device)
+            e0.record()
+            with side:
+                side.wait_event(e0)
+                b = region(x, w2)
+                e1 = torch.Event(device=device)
+                e1.record()
+            torch.accelerator.current_stream(device).wait_event(e1)
+            return a + b
+
+        inps = [
+            torch.randn(8, 16, device=device, requires_grad=True),
+            torch.randn(16, 16, device=device, requires_grad=True),
+            torch.randn(16, 16, device=device, requires_grad=True),
+        ]
+        ref_inps = [inp.detach().clone().requires_grad_() for inp in inps]
+        fn(*ref_inps).sum().backward()
+        actual, _, _, bw_graphs = extract_graph(fn, *inps)
+        actual.sum().backward()
+        torch.accelerator.synchronize()
+        self.assertEqual([inp.grad for inp in inps], [inp.grad for inp in ref_inps])
+
+        (bw_gm,) = bw_graphs
+        record_op = torch.ops.streams.record_event.default
+        record_event_streams = {
+            node.args[0]: node.args[1]
+            for gm in bw_gm.modules()
+            if isinstance(gm, torch.fx.GraphModule)
+            for node in gm.graph.find_nodes(op="call_function", target=record_op)
+        }
+        dealloc_op = torch.ops.streams.sync_dealloc.default
+        (sync_dealloc,) = bw_gm.graph.find_nodes(op="call_function", target=dealloc_op)
+        event, stream, _ = sync_dealloc.args
+        # The allocating (default) stream must wait for the side stream that
+        # recorded the event after the last use.
+        current = torch.accelerator.current_stream(device)
+        recording_stream = record_event_streams[event]
+        self.assertEqual(get_external_object_by_index(stream), current)
+        self.assertEqual(get_external_object_by_index(recording_stream), side)
+
+    def test_sync_dealloc_waits_on_allocating_stream(self, device) -> None:
+        # The default stream's timeline is only built after the a -> b dealloc
+        # inserted its unannotated sync_dealloc, which the walk for c can stop
+        # on. c's wait must still be on c's (default) stream.
+        import itertools
+
+        from torch._functorch._aot_autograd import streams
+
+        graph = torch.fx.Graph()
+        inp = graph.placeholder("inp")
+        inp.meta["val"] = torch.ones(4, device=device)
+        big = graph.placeholder("big")
+        big.meta["val"] = torch.ones(1024, 1024, device=device)
+
+        def bwd_node(target, args, stream, shape):
+            node = graph.call_function(target, args)
+            node.meta["partitioner_tag"] = "is_backward"
+            node.meta["val"] = torch.empty(shape, device=device)
+            if stream is not None:
+                streams.set_stream(node, stream)
+            return node
+
+        a = bwd_node(torch.ops.aten.mul.Tensor, (big, 2), 1, (1024, 1024))
+        c = bwd_node(torch.ops.aten.mul.Tensor, (inp, 2), None, (4,))
+        b = bwd_node(torch.ops.aten.add.Tensor, (a, 1), 2, (1024, 1024))
+        d = bwd_node(torch.ops.aten.mm.default, (big, big), 1, (1024, 1024))
+        e = bwd_node(torch.ops.aten.add.Tensor, (d, c), 1, (1024, 1024))
+        graph.output((b, e))
+        gm = torch.fx.GraphModule({}, graph)
+
+        events = itertools.count(100)
+        with (
+            patch.object(streams, "new_event", side_effect=lambda: next(events)),
+            patch.object(streams, "get_current_stream", return_value=0),
+        ):
+            streams.sync_deallocations(gm)
+
+        dealloc_op = torch.ops.streams.sync_dealloc.default
+        waits = {
+            node.args[2]: node.args[1]
+            for node in graph.find_nodes(op="call_function", target=dealloc_op)
+        }
+        self.assertEqual(waits, {a: 1, c: 0})
+
     def test_record_stream(self, device):
         backend = torch._dynamo.testing.EagerAndRecordGraphs()
 
@@ -3347,6 +3857,139 @@ class <lambda>(torch.nn.Module):
         self.assertIn("sync_dealloc", graph_str)
         self.assertIn("record_event", graph_str)
 
+    @parametrize("preexisting", (True, False))
+    def test_del_global_multi_stream_sync_dealloc(self, device, preexisting):
+        def fn(x, y):
+            global _stream_del_global_sync_dealloc
+            s = torch.Stream(device=device)
+            e = torch.Event(device=device)
+            _stream_del_global_sync_dealloc = x
+            if preexisting:
+                z0 = _stream_del_global_sync_dealloc + 1
+            else:
+                z0 = x + 1
+            with s:
+                z = torch.add(x, y)
+                e.record()
+            e.wait()
+            del _stream_del_global_sync_dealloc
+            return z0, z
+
+        inp = (torch.ones(2, 2, device=device), torch.ones(2, 2, device=device))
+        torch.accelerator.synchronize()
+        expected = fn(*inp)
+        _name = "_stream_del_global_sync_dealloc"
+        with patch.dict(globals(), {_name: inp[0]} if preexisting else {}):
+            self.assertEqual(_name in globals(), preexisting)
+            (
+                actual,
+                _,
+                fw_graphs,
+                _,
+            ) = extract_graph(fn, *inp)
+            self.assertEqual(len(fw_graphs), 1)
+            self.assertEqual(expected, actual)
+            graph_str = print_graph(fw_graphs[0])
+            self.assertIn("sync_dealloc", graph_str)
+            self.assertIn("record_event", graph_str)
+            self.assertNotIn(_name, globals())
+
+    # The deleted pre-existing tensor's dealloc is not synced: tracking its
+    # identity would need a guard on the tensor, which globals do not carry.
+    @unittest.expectedFailure
+    def test_del_global_preexisting_tensor_sync_dealloc(self, device):
+        def fn(x, y):
+            global _stream_del_global_preexisting
+            s = torch.Stream(device=device)
+            e = torch.Event(device=device)
+            z0 = _stream_del_global_preexisting + 1
+            with s:
+                z = torch.add(_stream_del_global_preexisting, y)
+                e.record()
+            e.wait()
+            del _stream_del_global_preexisting
+            return z0, z
+
+        inp = (torch.ones(2, 2, device=device), torch.ones(2, 2, device=device))
+        # The inputs are filled on the current stream and first read on s,
+        # which does not wait for it.
+        torch.accelerator.synchronize()
+        with patch.dict(globals(), {"_stream_del_global_preexisting": inp[0]}):
+            expected = fn(*inp)
+            self.assertNotIn("_stream_del_global_preexisting", globals())
+            globals()["_stream_del_global_preexisting"] = inp[0]
+
+            (
+                actual,
+                _,
+                fw_graphs,
+                _,
+            ) = extract_graph(fn, *inp)
+            self.assertEqual(len(fw_graphs), 1)
+            self.assertEqual(expected, actual)
+            graph_str = print_graph(fw_graphs[0])
+            self.assertIn("sync_dealloc", graph_str)
+            self.assertNotIn("_stream_del_global_preexisting", globals())
+
+    def test_del_global_same_stream_no_sync_dealloc(self, device):
+        def fn(x, y):
+            global _stream_del_global
+            s = torch.Stream(device=device)
+            e = torch.Event(device=device)
+            with s:
+                _stream_del_global = x
+                z = torch.add(_stream_del_global, y)
+                del _stream_del_global
+                e.record()
+            e.wait()
+            return z
+
+        inp = (torch.ones(2, 2, device=device), torch.ones(2, 2, device=device))
+        # The inputs are filled on the current stream and first read on s,
+        # which does not wait for it.
+        torch.accelerator.synchronize()
+        expected = fn(*inp)
+        with patch.dict(globals(), {"_stream_del_global": inp[0]}):
+            (
+                actual,
+                _,
+                fw_graphs,
+                _,
+            ) = extract_graph(fn, *inp)
+            self.assertEqual(len(fw_graphs), 1)
+            self.assertEqual(expected, actual)
+            graph_str = print_graph(fw_graphs[0])
+            self.assertNotIn("sync_dealloc", graph_str)
+
+    def test_del_global_crossfile_multi_stream_sync_dealloc(self, device):
+        try:
+            from . import mock_store_global_crossfile_inline as mod
+        except ImportError:
+            import mock_store_global_crossfile_inline as mod
+
+        def fn(x, y):
+            return mod.store_then_delete_multi_stream_tensor_fn(x, y, device)
+
+        inp = (torch.ones(2, 2, device=device), torch.ones(2, 2, device=device))
+        # The inputs are filled on the current stream and first read on s,
+        # which does not wait for it.
+        torch.accelerator.synchronize()
+        expected = fn(*inp)
+        with patch.dict(
+            mod.__dict__, {"store_then_delete_multi_stream_tensor_value": inp[0]}
+        ):
+            (
+                actual,
+                _,
+                fw_graphs,
+                _,
+            ) = extract_graph(fn, *inp)
+            self.assertEqual(len(fw_graphs), 1)
+            self.assertEqual(expected, actual)
+            graph_str = print_graph(fw_graphs[0])
+            self.assertIn("sync_dealloc", graph_str)
+            self.assertIn("record_event", graph_str)
+
     def test_del_subscr_multi_stream_sync_dealloc(self, device):
         def fn(x, y):
             s = torch.Stream(device=device)
@@ -3810,6 +4453,91 @@ class TestStreamsCUDASpecific(torch._dynamo.test_case.TestCase):
         x = torch.zeros(1, device="cuda")
         compiled = torch.compile(fn_cuda_stream, backend="eager", fullgraph=True)
         self.assertEqual(compiled(x), fn_cuda_stream(x))
+
+    @requires_multigpu
+    def test_cuda_current_stream_other_device(self):
+        def fn(x):
+            return torch.cuda.current_stream(1)
+
+        def key(s):
+            return s.device_index, s.stream_id
+
+        x = torch.zeros(1, device="cuda:0")
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        self.assertEqual(key(compiled(x)), key(fn(x)))
+        s = torch.cuda.Stream(device=1)
+        with torch.cuda.stream(s):
+            self.assertEqual(key(compiled(x)), key(s))
+        self.assertEqual(counter.frame_count, 1, "stream switch must not recompile")
+
+        # In-graph uses must reference the minted registry slot, not slot 0
+        # (a returned stream is rebuilt from its source and never reads it).
+        idxs = []
+
+        def backend(gm, *args):
+            for n in gm.graph.nodes:
+                if n.op == "call_function" and "synchronize_stream" in str(n.target):
+                    idxs.append(n.args[0])
+            return gm.forward
+
+        def fn_sync(x):
+            torch.cuda.current_stream(1).synchronize()
+            torch.cuda.current_stream().synchronize()
+            return x + 1
+
+        torch.compile(fn_sync, backend=backend, fullgraph=True)(x)
+        self.assertEqual(len(idxs), 2)
+        self.assertNotEqual(idxs[0], CURRENT_STREAM_INDEX)
+        self.assertEqual(idxs[1], CURRENT_STREAM_INDEX)
+
+    @requires_multigpu
+    def test_cuda_current_stream_queries_distinct_objects(self):
+        """Separate current_stream(1) queries return distinct objects, as in eager."""
+
+        def fn(x, side):
+            a = torch.cuda.current_stream(1)
+            with torch.cuda.stream(side):
+                b = torch.cuda.current_stream(1)
+            return x + 1, a is b, a == b, a, b
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        with torch.cuda.device(0):
+            side = torch.cuda.Stream(device=0)
+            x = torch.zeros(1, device="cuda:0")
+            result = compiled(x, side)
+        eager = fn(x, side)
+        self.assertEqual(result[0], eager[0])
+        self.assertFalse(result[1])
+        self.assertTrue(result[2])
+        self.assertIsNot(result[3], result[4])
+        # Compare by (device_index, stream_id): the compiled side rebuilds
+        # streams as plain torch.Stream, which torch.cuda.Stream == rejects.
+        for got, exp in zip(result[3:], eager[3:]):
+            self.assertEqual(
+                (got.device_index, got.stream_id), (exp.device_index, exp.stream_id)
+            )
+
+    def test_cuda_current_stream_no_index_inside_stream_context(self):
+        """An indexless device argument means the current stream of the
+        tracked device: inside a stream context entered in the compiled
+        function, that is the context's stream."""
+
+        def fn(x, s, arg):
+            with torch.cuda.stream(s):
+                return torch.cuda.current_stream(arg), x + 1
+
+        s = torch.cuda.Stream()
+        x = torch.zeros(2, device="cuda")
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        for name, arg in (("str", "cuda"), ("torch.device", torch.device("cuda"))):
+            with self.subTest(form=name):
+                got = compiled(x, s, arg)[0]
+                self.assertEqual(
+                    (got.device_index, got.stream_id),
+                    (s.device_index, s.stream_id),
+                )
 
     def test_cuda_current_stream_with_entered_stream(self):
         """Verify that torch.cuda.current_stream().cuda_stream returns the
