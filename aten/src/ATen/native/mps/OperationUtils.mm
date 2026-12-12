@@ -1044,16 +1044,6 @@ class BundledShaderLibrary : public MetalShaderLibrary {
   std::unordered_map<std::string, id<MTLLibrary>> variantLibraries;
 };
 
-// Inner extent below which the per-element strided kernel beats the ILP tile.
-// Measured safe for both unary and binary, so a single shared value suffices.
-static constexpr int64_t INNER_CONTIGUOUS_MIN_EXTENT = 16;
-
-// True for a strided view whose innermost coalesced dim is unit-stride for every
-// operand, which the inner_contiguous kernels exploit.
-static bool isInnerContiguous(const TensorIteratorBase& iter) {
-  return iter.ndim() >= 2 && !iter.is_contiguous() && iter.has_contiguous_first_dim();
-}
-
 // Binds outer sizes then each operand's outer strides in kernel buffer order,
 // returning the next free buffer index for the caller's packed dims.
 static unsigned bindInnerContiguousOuter(id<MTLComputeCommandEncoder> encoder,

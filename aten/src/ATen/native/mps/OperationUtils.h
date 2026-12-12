@@ -738,6 +738,16 @@ inline bool supportedFloatingOrComplexType(const TensorBase& t) {
   return supportedFloatingOrComplexType(t.scalar_type());
 }
 
+// Inner extent below which the per-element strided kernel beats the ILP tile.
+// Measured safe for both unary and binary, so a single shared value suffices.
+constexpr int64_t INNER_CONTIGUOUS_MIN_EXTENT = 16;
+
+// True for a strided view whose innermost coalesced dim is unit-stride for every
+// operand, which the inner_contiguous kernels exploit.
+inline bool isInnerContiguous(const TensorIteratorBase& iter) {
+  return iter.ndim() >= 2 && !iter.is_contiguous() && iter.has_contiguous_first_dim();
+}
+
 template <typename T>
 void MetalShaderLibrary::exec_unary_kernel_with_params(TensorIteratorBase& iter,
                                                        const std::string& name,
@@ -764,10 +774,12 @@ void MetalShaderLibrary::exec_unary_kernel_with_params(TensorIteratorBase& iter,
   // bandwidth-bound pass a crossover threshold; everyone else keeps the
   // one-thread-per-element dense kernel.
   const bool dense_ilp = iter.is_contiguous() && ilp_threshold.has_value() && length >= ilp_threshold.value();
+  const bool inner_contiguous = isInnerContiguous(iter) && iter.shape()[0] >= INNER_CONTIGUOUS_MIN_EXTENT;
   auto kernel_name = fmt::format("{}_{}_{}_{}{}",
                                  name,
                                  dense_ilp                  ? "dense_ilp"
                                      : iter.is_contiguous() ? "dense"
+                                     : inner_contiguous     ? "inner_contiguous"
                                                             : "strided",
                                  scalarToMetalTypeString(outputTensor),
                                  scalarToMetalTypeString(inputTensor),
@@ -783,12 +795,24 @@ void MetalShaderLibrary::exec_unary_kernel_with_params(TensorIteratorBase& iter,
 
       [computeEncoder setComputePipelineState:cplState];
       bind_iter_tensors(computeEncoder, iter);
-      if (!iter.is_contiguous()) {
+      if (inner_contiguous) {
+        const std::array<uint32_t, 2> ndim_outer_inner = {static_cast<uint32_t>(iter.ndim() - 1),
+                                                          static_cast<uint32_t>(iter.shape()[0])};
+        mtl_setArgs<2>(computeEncoder,
+                       iter.shape().slice(1),
+                       iter.strides(1).slice(1),
+                       iter.strides(0).slice(1),
+                       ndim_outer_inner);
+      } else if (!iter.is_contiguous()) {
         mtl_setArgs<2>(
             computeEncoder, iter.shape(), iter.strides(1), iter.strides(0), static_cast<uint32_t>(iter.ndim()));
       }
       detail::mtl_setArg(computeEncoder, params, iter.is_contiguous() ? 2 : 6);
-      if (!iter.is_contiguous()) {
+      if (inner_contiguous) {
+        const auto inner = static_cast<NSUInteger>(iter.shape()[0]);
+        const auto inner_tiles = (inner + c10::metal::ILP_PER_THREAD - 1) / c10::metal::ILP_PER_THREAD;
+        mtl_dispatch2DJob(computeEncoder, cplState, inner_tiles, static_cast<NSUInteger>(length) / inner);
+      } else if (!iter.is_contiguous()) {
         const auto inner = static_cast<NSUInteger>(iter.shape()[0]);
         const auto outer = static_cast<NSUInteger>(length) / inner;
         mtl_dispatch2DJob(computeEncoder, cplState, inner, outer);
