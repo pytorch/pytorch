@@ -2344,10 +2344,19 @@ class UserDefinedClassVariable(UserDefinedVariable):
         if se_result is not None:
             return se_result
         if self.source:
+            # Read the name through type's getset so a metaclass __name__ hook
+            # cannot run user code while building the hint.
+            cls_name = type.__dict__["__name__"].__get__(self.value)
             install_guard(
                 self.source.make_guard(
                     functools.partial(GuardBuilder.HASATTR, attr=name)
-                )
+                ),
+                recompile_hint=(
+                    f"Dynamo evaluated hasattr() for {name!r} on class {cls_name} "
+                    "while tracing and used the answer as a constant. Adding "
+                    f"{name!r} to the class, one of its bases, or its metaclass "
+                    "recompiles."
+                ),
             )
         return VariableTracker.build(tx, hasattr(self.value, name))
 
