@@ -45,6 +45,7 @@ from torch._refs import (
 )
 from torch.fx.experimental.symbolic_shapes import (
     guard_or_false,
+    has_free_unbacked_symbols,
     optimization_hint,
     statically_known_true,
     sym_eq,
@@ -1003,6 +1004,27 @@ def _get_shape_permutation_like(
     return (shape, permutation)
 
 
+def _restride_like(
+    result: torch.Tensor, self: torch.Tensor, permutation: utils.StrideType
+) -> torch.Tensor:
+    """Give ``result``, created with the shape from ``_get_shape_permutation_like``,
+    the strides eager gives ``*_like(self, memory_format=torch.preserve_format)``."""
+    permuted = permutation != list(range(len(permutation)))
+    if permuted:
+        result = result.permute(permutation)
+    # Eager copies a dense input's strides exactly, but the permutation ignores
+    # size-1 dims. Skip the copy when the strides already match, so the result
+    # can still be fused into its consumers.
+    dense = utils.is_non_overlapping_and_dense_or_false(self)
+    if (
+        dense
+        and not has_free_unbacked_symbols(self.stride())
+        and not statically_known_true(sym_eq(result.stride(), self.stride()))
+    ):
+        return prims.copy_strided(result, self.stride())
+    return result.clone() if permuted else result
+
+
 @register_decomposition(aten.full_like)
 def full_like(
     self: torch.Tensor,
@@ -1044,9 +1066,7 @@ def full_like(
             pin_memory=pin_memory,
             requires_grad=requires_grad,
         )
-        if permutation == list(range(len(permutation))):
-            return result
-        return result.permute(permutation).clone()
+        return _restride_like(result, self, permutation)
 
 
 def _rand_like(
@@ -1076,9 +1096,7 @@ def _rand_like(
         device=device,
         **kwargs,
     )
-    if permutation == list(range(len(permutation))):
-        return result
-    return result.permute(permutation).clone()
+    return _restride_like(result, self, permutation)
 
 
 @decomp.register_decomposition([aten.rand_like], extra_random_decomps)
