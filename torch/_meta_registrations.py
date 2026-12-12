@@ -2681,13 +2681,15 @@ def meta_baddbmm(self, batch1, batch2, *, beta=1, alpha=1):
     batch2_sizes = batch2.shape
     bs = batch1_sizes[0]
     contraction_size = batch1_sizes[2]
-    torch._check(
-        batch2_sizes[0] == bs and batch2_sizes[1] == contraction_size,
-        lambda: (
+
+    def _baddbmm_size_msg():
+        return (
             f"Expected size for first two dimensions of batch2 tensor to be: "
             f"[{bs}, {contraction_size}] but got: [{batch2_sizes[0]}, {batch2_sizes[1]}]."
-        ),
-    )
+        )
+
+    torch._check(batch2_sizes[0] == bs, _baddbmm_size_msg)
+    torch._check(batch2_sizes[1] == contraction_size, _baddbmm_size_msg)
     return self.new_empty(self.size())
 
 
@@ -8824,26 +8826,37 @@ def meta_searchsorted(
 ):
     # If the sorted_sequence is not one-dimensional, its shape must match that of values
     # in all but the last dimension.
-    torch._check(
-        len(sorted_sequence.shape) <= 1
-        or sorted_sequence.shape[:-1] == self.shape[:-1],
-        lambda: (
-            "torch.searchsorted(): boundaries tensor should be 1 dimension or the "
-            "first N-1 dimensions of boundaries tensor and input value tensor must "
-            f"match, but we got boundaries tensor {list(sorted_sequence.shape)} and "
-            f"input value tensor {list(self.shape)}"
-        ),
-    )
+    if len(sorted_sequence.shape) > 1:
+
+        def _boundaries_mismatch_msg():
+            return (
+                "torch.searchsorted(): boundaries tensor should be 1 dimension or the "
+                "first N-1 dimensions of boundaries tensor and input value tensor must "
+                f"match, but we got boundaries tensor {list(sorted_sequence.shape)} and "
+                f"input value tensor {list(self.shape)}"
+            )
+
+        torch._check(
+            len(sorted_sequence.shape) == len(self.shape), _boundaries_mismatch_msg
+        )
+        for s_b, s_v in zip(sorted_sequence.shape[:-1], self.shape[:-1]):
+            torch._check(s_b == s_v, _boundaries_mismatch_msg)
 
     # If a sorter array is provided, its dimensions must exactly match sorted_sequence.
-    torch._check(
-        sorter is None or sorted_sequence.shape == sorter.shape,
-        lambda: (
-            "torch.searchsorted(): boundary and sorter must have the same size, but "
-            f"got boundary tensor {list(sorted_sequence.shape)} and got sorter tensor "
-            f"{list(sorter.shape) if sorter is not None else []}"
-        ),
-    )
+    if sorter is not None:
+
+        def _sorter_mismatch_msg():
+            return (
+                "torch.searchsorted(): boundary and sorter must have the same size, but "
+                f"got boundary tensor {list(sorted_sequence.shape)} and got sorter tensor "
+                f"{list(sorter.shape)}"
+            )
+
+        torch._check(
+            len(sorted_sequence.shape) == len(sorter.shape), _sorter_mismatch_msg
+        )
+        for s_b, s_s in zip(sorted_sequence.shape, sorter.shape):
+            torch._check(s_b == s_s, _sorter_mismatch_msg)
 
     # Per the docs, if side == "left" and right is True, we error.
     torch._check(
