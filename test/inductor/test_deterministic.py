@@ -482,7 +482,7 @@ class DeterministicTest(TestCase):
                 f"expected static int dims in export, got {ph_shapes}",
             )
 
-    def test_mark_batch_invariant_guards_hint_changes(self):
+    def test_mark_batch_invariant_guards_dims_not_hints(self):
         cnt = torch._dynamo.testing.CompileCounter()
 
         def fn_gb(a):
@@ -502,21 +502,20 @@ class DeterministicTest(TestCase):
         fc2 = cnt.frame_count
         self.assertGreater(fc2, fc1)
 
-        # In-place re-marking on the same tensor must rebind _dynamo_hint_overrides
-        # (copy-on-write) so the existing guard detects the changed hint.
+        # The optimization-size hint is perf-only, as for mark_unbacked and
+        # mark_dynamic: changing it does not recompile.
         torch._dynamo.mark_batch_invariant(x2, dim=0, optimization_size=1024)
         compiled(x2)
-        self.assertGreater(cnt.frame_count, fc2)
+        self.assertEqual(cnt.frame_count, fc2)
 
-        # Subset dim marking without hint_override must not spuriously recompile
-        # against a tensor marked via mark_dynamic + mark_static.
+        # Subset dim marking must not spuriously recompile against a tensor
+        # marked via mark_dynamic + mark_static.
         torch._dynamo.reset()
         cnt_sub = torch._dynamo.testing.CompileCounter()
         compiled_sub = torch.compile(lambda a: a + 1.0, backend=cnt_sub)
         a1 = torch.randn(8, 16)
         torch._dynamo.mark_dynamic(a1, 0)
         torch._dynamo.mark_static(a1, 1)
-        self.assertFalse(hasattr(a1, "_dynamo_hint_overrides"))
         compiled_sub(a1)
         a2 = torch.randn(10, 16)
         torch._dynamo.mark_static(a2, 1)

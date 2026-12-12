@@ -1196,21 +1196,18 @@ def mark_unbacked(
         if not hasattr(t, "_dynamo_unbacked_indices"):
             t._dynamo_unbacked_indices = set()
 
-        if hint_override:
-            existing_hints = getattr(t, "_dynamo_hint_overrides", {})
+        if not hasattr(t, "_dynamo_hint_overrides"):
             # pyrefly: ignore [implicit-any]
-            t._dynamo_hint_overrides = {
-                **existing_hints,
-                index: hint_override,
-            }
+            t._dynamo_hint_overrides = {}
+
+        if hint_override:
+            t._dynamo_hint_overrides[index] = hint_override
 
         if min is not None or max is not None:
-            existing_bounds = getattr(t, "_dynamo_unbacked_bounds", {})
-            # pyrefly: ignore [implicit-any]
-            t._dynamo_unbacked_bounds = {
-                **existing_bounds,
-                index: (min, max),
-            }
+            if not hasattr(t, "_dynamo_unbacked_bounds"):
+                # pyrefly: ignore [implicit-any]
+                t._dynamo_unbacked_bounds = {}
+            t._dynamo_unbacked_bounds[index] = (min, max)
 
         if shape_id is not None:
             if not hasattr(t, "_dynamo_shape_ids"):
@@ -1233,16 +1230,7 @@ def mark_unbacked(
             f"Expected index to be int, list, or tuple, got {type(index)}"
         )
     for i in index:
-        mark_unbacked(
-            t,
-            i,
-            hint_override=hint_override,
-            strict=strict,
-            specialize_on=specialize_on,
-            shape_id=shape_id,
-            min=min,
-            max=max,
-        )
+        mark_unbacked(t, i, shape_id=shape_id, min=min, max=max)
 
 
 @forbid_in_graph
@@ -1432,17 +1420,15 @@ def mark_dynamic(
         if not hasattr(t, "_dynamo_dynamic_indices"):
             t._dynamo_dynamic_indices = set()
 
+            # pyrefly: ignore [implicit-any]
+            t._dynamo_hint_overrides = {}
+
         if not hasattr(t, "_specialize_on"):
             # pyrefly: ignore [implicit-any]
             t._specialize_on = {}
 
         if hint_override:
-            existing_hints = getattr(t, "_dynamo_hint_overrides", {})
-            # pyrefly: ignore [implicit-any]
-            t._dynamo_hint_overrides = {
-                **existing_hints,
-                index: hint_override,
-            }
+            t._dynamo_hint_overrides[index] = hint_override
         # TODO(voz): Should we bounds check?
 
         weak_indices = getattr(t, "_dynamo_weak_dynamic_indices", None)

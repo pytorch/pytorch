@@ -3789,10 +3789,7 @@ class GuardBuilder(GuardBuilderBase):
                         "_dynamo_batch_invariant_dims",
                     ),
                 ),
-                (
-                    "_has_dynamo_dim_marking",
-                    ("_dynamo_dynamic_range", "_dynamo_hint_overrides"),
-                ),
+                ("_has_dynamo_dim_marking", ("_dynamo_dynamic_range",)),
             )
             for gate_attr, dep_attr_names in gated_attrs:
                 if not hasattr(value, gate_attr):
