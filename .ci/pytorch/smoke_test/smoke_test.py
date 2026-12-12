@@ -236,8 +236,11 @@ def find_torch_cuda_toolkit_metadata_version() -> str | None:
         return None
 
     for requirement in requirements:
-        package, _, _ = requirement.partition(";")
+        package, _, marker = requirement.partition(";")
         if not package.strip().lower().startswith("cuda-toolkit"):
+            continue
+        # Windows wheels also list the Linux pin; this check only runs on Windows.
+        if "Windows" not in marker:
             continue
         match = re.search(r"==\s*(\d+\.\d+\.\d+)", package)
         if match:
@@ -501,7 +504,7 @@ def smoke_test_cuda(
         for module in get_modules_for_package(package):
             imported_module = importlib.import_module(module["name"])
             # TBD for vision move extension module to private so it will
-            # be _extention.
+            # be _extension.
             version = "N/A"
             if module["extension"] == "extension":
                 version = imported_module.extension._check_cuda_version()

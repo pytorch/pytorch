@@ -3,7 +3,6 @@
 # To run:
 # python test/distributed/test_p2p_ipc.py
 
-import ctypes
 import errno
 import os
 import unittest
@@ -14,6 +13,7 @@ from torch.multiprocessing.reductions import reduce_tensor
 from torch.testing._internal.common_distributed import MultiProcContinuousTest
 from torch.testing._internal.common_utils import (
     HardwareClassification,
+    pidfd_getfd_errno,
     requires_cuda_p2p_access,
     run_tests,
     skipIfRocmVersionLessThan,
@@ -45,24 +45,6 @@ def _expandable_handle_type(tensor: torch.Tensor) -> int:
                 raise AssertionError("tensor is not in an expandable segment")
             return segment["expandable_segment_handle_type"]
     raise AssertionError("tensor not found in the allocator snapshot")
-
-
-def _pidfd_getfd_errno(pid: int, fd: int) -> int:
-    """Return 0 if this process may duplicate `fd` from process `pid`, else errno."""
-    try:
-        pidfd = os.pidfd_open(pid)
-    except OSError as e:
-        return e.errno
-    try:
-        libc = ctypes.CDLL(None, use_errno=True)
-        # SYS_pidfd_getfd is 438 on every architecture (unified syscall table).
-        new_fd = libc.syscall(438, pidfd, fd, 0)
-        if new_fd == -1:
-            return ctypes.get_errno()
-        os.close(new_fd)
-        return 0
-    finally:
-        os.close(pidfd)
 
 
 @contextmanager
@@ -219,7 +201,7 @@ class P2PIpcTest(MultiProcContinuousTest):
             fds = os.pipe()
             info = [(os.getpid(), fds[0])]
         torch.distributed.broadcast_object_list(info, src=0)
-        err = 0 if self.rank == 0 else _pidfd_getfd_errno(*info[0])
+        err = 0 if self.rank == 0 else pidfd_getfd_errno(*info[0])
         errs = [None] * torch.distributed.get_world_size()
         torch.distributed.all_gather_object(errs, err)
         if fds is not None:

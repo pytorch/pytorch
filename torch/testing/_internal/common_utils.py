@@ -1773,7 +1773,7 @@ IS_LINUX = sys.platform == "linux"
 from torch._utils import IS_WINDOWS
 IS_MACOS = sys.platform == "darwin"
 IS_PPC = platform.machine() == "ppc64le"
-IS_X86 = platform.machine() in ('x86_64', 'i386')
+IS_X86 = platform.machine() in ('x86_64', 'i386', 'AMD64')
 IS_ARM64 = platform.machine() in ('arm64', 'aarch64', 'ARM64')
 IS_S390X = platform.machine() == "s390x"
 IS_AVX512_VNNI_SUPPORTED = torch.cpu.get_capabilities().get("avx512_vnni", False)
@@ -2860,7 +2860,38 @@ def skipIfWindowsXPU(func=None, *, msg="test doesn't currently work on the Windo
     )
     return decorator(func) if func is not None else decorator
 
+def skipIfRocmWindows(func=None, *, msg="test doesn't currently work on the Windows ROCm stack"):
+    decorator = lazy_skip_if(
+        lambda: IS_WINDOWS and torch.version.hip, f"skipIfRocmWindows: {msg}"
+    )
+    return decorator(func) if func is not None else decorator
+
 requires_cuda_python_bindings = unittest.skipUnless(TEST_CUDA_PYTHON_BINDINGS, "requires cuda-python (cuda.bindings)")
+
+def pidfd_getfd_errno(pid: int, fd: int) -> int:
+    """Return 0 if this process may duplicate `fd` from process `pid`, else errno.
+
+    Expandable-segments IPC imports POSIX fd handles with pidfd_getfd, which
+    sandboxed containers or hardened hosts may deny even between sibling processes.
+    A missing syscall or pidfd_open (e.g. non-Linux) is reported as ENOSYS. EBADF
+    means `fd` is not open in `pid` but the permission check itself passed.
+    """
+    try:
+        pidfd = os.pidfd_open(pid)
+    except AttributeError:
+        return errno.ENOSYS
+    except OSError as e:
+        return e.errno
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        # SYS_pidfd_getfd is 438 on every architecture (unified syscall table).
+        new_fd = libc.syscall(438, pidfd, fd, 0)
+        if new_fd == -1:
+            return ctypes.get_errno()
+        os.close(new_fd)
+        return 0
+    finally:
+        os.close(pidfd)
 
 def requires_cuda_p2p_access():
     cuda_p2p_access_available = (
@@ -6500,12 +6531,12 @@ def disable_gc():
 def find_library_location(lib_name: str) -> Path:
     # return the shared library file in the installed folder if it exists,
     # otherwise the file in the build folder
-    torch_root = Path(torch.__file__).resolve().parent
-    path = torch_root / 'lib' / lib_name
+    path = Path(torch._utils_internal.get_file_path("torch", "lib", lib_name))
     if os.path.exists(path):
         return path
     torch_root = Path(__file__).resolve().parents[2]
-    path = torch_root.parent / 'build' / 'lib' / lib_name
+    # CMake puts DLLs in build/bin on Windows.
+    path = torch_root.parent / 'build' / ('bin' if IS_WINDOWS else 'lib') / lib_name
     if os.path.exists(path):
         return path
     raise FileNotFoundError(f"Could not find library '{lib_name}' in installed or build paths")

@@ -640,8 +640,9 @@ def dim_transpose(ndim: int, dim1: int, dim2: int) -> DimMap:
 
 
 def dim_squeeze(shape: Shape, dim: DimsType | None = None) -> DimMap:
-    # Operates on local shape; sharding_prop rewrites squeeze ops to squeeze.dims
-    # with only globally-singleton dims before this is called.
+    # Operates on the global shape; sharding_prop later rewrites squeeze ops to
+    # squeeze.dims with only globally-singleton dims for local execution.
+    # Must stay consistent with _adjust_squeeze_to_global_singletons.
     from torch.fx.experimental.symbolic_shapes import guard_or_true
 
     ndim = len(shape)
@@ -654,7 +655,7 @@ def dim_squeeze(shape: Shape, dim: DimsType | None = None) -> DimMap:
     return tuple(
         InputDim(i)
         for i, s in enumerate(shape)
-        if guard_or_true(s > 1) or i not in target_dims
+        if guard_or_true(s != 1) or i not in target_dims
     )
 
 
@@ -884,6 +885,8 @@ class _ViewShardingPropagator:
                 input_tgt_placements.append(Replicate())
             else:
                 input_tgt_placements.append(p)
+        # TODO: For non-strict views, replicate incompatible flatten shards before
+        # computing output placements.
         return input_tgt_placements, input_to_output_tensor_dims
 
     def rewrite_output_placements(
@@ -1156,11 +1159,10 @@ class _ViewShardingPropagator:
         flatten_start: int,
         flatten_end: int,
     ) -> bool:
-        """Check if no later mesh dim shards a dim within the flatten range at or above this one.
+        r"""Check for no later shard of this or a later dim in the flatten group.
 
-        Uneven sharding on dim d breaks stride computation for all earlier dims
-        that flatten together with d. Only dims within [flatten_start, flatten_end)
-        matter; shards on dims outside the flatten range are independent.
+        A later shard of this or a later input dim prevents the uneven-sharding
+        exemption. Shards outside [flatten_start, flatten_end) are independent.
 
         Requires: placements[mesh_dim] must be Shard or _StridedShard.
         """
@@ -1175,6 +1177,54 @@ class _ViewShardingPropagator:
             and flatten_start <= other_p.dim < flatten_end
             and other_p.dim >= tensor_dim
             for other_p in placements[mesh_dim + 1 :]
+        )
+
+    def _is_flatten_shard_aligned(
+        self,
+        p: Shard,
+        mesh_dim: int,
+        placements: Sequence[Placement],
+        flatten_start: int,
+        flatten_end: int,
+    ) -> bool:
+        r"""Check whether uneven sharding preserves flattened chunk boundaries.
+
+        Earlier divisions must give uniform sizes throughout the flatten group,
+        including the prefix used for the output split_factor. Recompute those
+        sizes with exact division; the rewrite's floor-divided sizes alone cannot
+        establish uniformity. Preserve the existing last-input-dim exemption.
+        """
+        from torch.fx.experimental.symbolic_shapes import guard_or_false, guard_or_true
+
+        if not self._is_last_shard_in_flatten_range(
+            mesh_dim, placements, flatten_start, flatten_end
+        ):
+            return False
+        if p.dim == flatten_end - 1:
+            return True
+
+        sizes = list(self.global_input_shape[flatten_start:flatten_end])
+        for earlier_dim, earlier in enumerate(placements[:mesh_dim]):
+            if not isinstance(earlier, (Shard, _StridedShard)):
+                continue
+            if not flatten_start <= earlier.dim < flatten_end:
+                continue
+            if isinstance(earlier, _StridedShard):
+                # Logical divisibility alone does not prove uniform strided shards.
+                return False
+            index = earlier.dim - flatten_start
+            divisor = self.mesh_sizes[earlier_dim]
+            if guard_or_true(sizes[index] % divisor != 0):
+                return False
+            sizes[index] //= divisor
+
+        index = p.dim - flatten_start
+        size = sizes[index]
+        trailing_size = math.prod(sizes[index + 1 :])
+        divisor = self.mesh_sizes[mesh_dim]
+        return guard_or_false(
+            ((size + divisor - 1) // divisor) * trailing_size
+            == (size * trailing_size + divisor - 1) // divisor
         )
 
     def _expected_split_factor(
@@ -1264,6 +1314,8 @@ class _ViewShardingPropagator:
         Returns the output placement and a new local_tensor_shapes with this
         mesh dim's division applied.
         """
+        from torch.fx.experimental.symbolic_shapes import guard_or_true
+
         # Output dims that input dim p.dim maps to, filtering out any
         # already claimed by _StridedShard rewriting on earlier mesh dims.
         tgt_shard_dims = [
@@ -1332,23 +1384,19 @@ class _ViewShardingPropagator:
                         f"input_shape={self.global_input_shape}, rule={self.rule}."
                     )
             output_placement = _StridedShard(tgt_shard_dim, split_factor=split_factor)
-        # Uneven sharding on a non-last flatten dim breaks _StridedShard:
-        # split_factor (number of groups) must be the same on all devices,
-        # but uneven division of a non-last dim makes group count vary.
-        # E.g. [3,4]→[12] Shard(0) mesh=2: device 0 has 2 groups of 4,
-        # device 1 has 1 group of 4 — no consistent split_factor.
-        # The last dim is exempt: only group *size* varies, not count.
+        # Splitting before flattening must preserve the output chunk boundaries.
         flatten_end = last_dim.input_dim + 1
-        if local_tensor_shapes[p.dim] % self.mesh_sizes[
-            mesh_dim
-        ] != 0 and not self._is_last_shard_in_flatten_range(
-            mesh_dim, placements, input_start_idx, flatten_end
+        if not self._is_flatten_shard_aligned(
+            p, mesh_dim, placements, input_start_idx, flatten_end
+        ) and guard_or_true(
+            local_tensor_shapes[p.dim] % self.mesh_sizes[mesh_dim] != 0
         ):
             raise RuntimeError(
                 f"Cannot shard unevenly distributed tensor: "
-                f"dimension {p.dim} (size {local_tensor_shapes[p.dim]}) "
+                f"dimension {p.dim} (local size {local_tensor_shapes[p.dim]}) "
                 f"is not evenly divisible by mesh dimension "
                 f"{mesh_dim} (size {self.mesh_sizes[mesh_dim]}). "
+                "Flattening would change local chunk boundaries. "
                 f"Please redistribute the tensor before this operation."
             )
         new_shapes = list(local_tensor_shapes)

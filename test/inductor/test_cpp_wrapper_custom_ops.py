@@ -195,6 +195,55 @@ class TestCppWrapperCustomOps(InductorTestCase):
         self.assertIn("callBoxed", code_str)
 
     @unittest.skipIf(not HAS_CPU, "requires CPU")
+    @unittest.skipIf(IS_FBCODE or IS_SANDCASTLE, "cpp_extension doesn't work here")
+    @config.patch(cpp_wrapper=True)
+    def test_cpp_wrapper_boxes_symint_list_for_int_list_kernel(self):
+        # A SymInt[]? schema implemented by a kernel taking int64 vectors, as in
+        # fbgemm::lengths_range: the boxed call must pass an int list.
+        from torch.utils.cpp_extension import load_inline
+
+        cpp_src = r"""
+        #include <ATen/ATen.h>
+        #include <torch/library.h>
+
+        at::Tensor fill_shape(
+            const at::Tensor& x, std::optional<std::vector<int64_t>> shape) {
+            return at::full({shape.value().at(0)}, x.numel(), x.options());
+        }
+
+        TORCH_LIBRARY(cpp_wrapper_symint_list, m) {
+            m.def("fill_shape(Tensor x, SymInt[]? shape=None) -> Tensor");
+        }
+
+        TORCH_LIBRARY_IMPL(cpp_wrapper_symint_list, CPU, m) {
+            m.impl("fill_shape", fill_shape);
+        }
+        """
+        load_inline(
+            name=f"cpp_wrapper_symint_list_ext_{os.getpid()}",
+            cpp_sources=cpp_src,
+            functions=[],
+            extra_cflags=["-O0"],
+            verbose=False,
+        )
+
+        @torch.library.register_fake("cpp_wrapper_symint_list::fill_shape")
+        def _(x, shape=None):
+            return x.new_empty(shape)
+
+        def fn(x, n):
+            return torch.ops.cpp_wrapper_symint_list.fill_shape.default(x, [n.item()])
+
+        x = torch.randn(3)
+        n = torch.tensor(5)
+        with torch._dynamo.config.patch(capture_scalar_outputs=True):
+            out, code = run_and_get_code(torch.compile(fn, fullgraph=True), x, n)
+        self.assertEqual(out, torch.full((5,), 3.0))
+        code_str = "\n".join(code)
+        self.assertIn("callBoxed", code_str)
+        self.assertRegex(code_str, r"GenericList tmp_list_\d+\(c10::IntType::get\(\)\)")
+
+    @unittest.skipIf(not HAS_CPU, "requires CPU")
     @config.patch(cpp_wrapper=True, implicit_fallbacks=True)
     def test_cpp_wrapper_single_element_tensor_list_return(self):
         # Tensor?[] returns go through the Python custom_op_wrapper fallback,

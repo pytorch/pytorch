@@ -19,13 +19,13 @@ from torch.nn.attention import sdpa_kernel, SDPBackend
 from torch.testing._internal.common_cuda import (
     PLATFORM_SUPPORTS_FLASH_ATTENTION,
     PLATFORM_SUPPORTS_FUSED_ATTENTION,
-    SM80OrLater,
 )
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
     add_skip_condition,
     HardwareClassification,
     IS_LINUX,
+    IS_WINDOWS,
     isRocmArchAnyOf,
     MI200_ARCH,
     recover_orig_fp32_precision,
@@ -509,7 +509,7 @@ class TestSDPAPatternRewriterTemplate(TestCase):
         self._check_common(
             sfdp_pattern_7,
             args,
-            contains=SM80OrLater,
+            contains=self.device == "cuda" and PLATFORM_SUPPORTS_FLASH_ATTENTION,
             has_dropout=True,
             override_check_equal=True,
             atol=atol,
@@ -536,7 +536,7 @@ class TestSDPAPatternRewriterTemplate(TestCase):
         self._check_common(
             checkpoint_wrapper(sfdp_pattern_7),
             args,
-            contains=SM80OrLater,
+            contains=self.device == "cuda" and PLATFORM_SUPPORTS_FLASH_ATTENTION,
             has_dropout=True,
             override_check_equal=True,
             atol=atol,
@@ -549,7 +549,7 @@ class TestSDPAPatternRewriterTemplate(TestCase):
         self._check_common(
             checkpoint_wrapper(sfdp_pattern_7_v2),
             args,
-            contains=SM80OrLater,
+            contains=self.device == "cuda" and PLATFORM_SUPPORTS_FLASH_ATTENTION,
             has_dropout=True,
             override_check_equal=True,
             atol=atol,
@@ -647,7 +647,7 @@ class TestSDPAPatternRewriterTemplate(TestCase):
         self._check_common(
             sfdp_pattern_9,
             args,
-            contains=SM80OrLater,
+            contains=self.device == "cuda" and PLATFORM_SUPPORTS_FLASH_ATTENTION,
             has_dropout=True,
             override_check_equal=True,
             atol=2e-3,
@@ -660,7 +660,7 @@ class TestSDPAPatternRewriterTemplate(TestCase):
         self._check_common(
             sfdp_pattern_9_v2,
             args,
-            contains=SM80OrLater,
+            contains=self.device == "cuda" and PLATFORM_SUPPORTS_FLASH_ATTENTION,
             has_dropout=True,
             override_check_equal=True,
             atol=2e-3,
@@ -673,7 +673,7 @@ class TestSDPAPatternRewriterTemplate(TestCase):
         self._check_common(
             checkpoint_wrapper(sfdp_pattern_9),
             args,
-            contains=SM80OrLater,
+            contains=self.device == "cuda" and PLATFORM_SUPPORTS_FLASH_ATTENTION,
             has_dropout=True,
             override_check_equal=True,
             atol=2e-3,
@@ -686,7 +686,7 @@ class TestSDPAPatternRewriterTemplate(TestCase):
         self._check_common(
             checkpoint_wrapper(sfdp_pattern_9_v2),
             args,
-            contains=SM80OrLater,
+            contains=self.device == "cuda" and PLATFORM_SUPPORTS_FLASH_ATTENTION,
             has_dropout=True,
             override_check_equal=True,
             atol=2e-3,
@@ -2730,5 +2730,5 @@ if RUN_CPU:
 
 
 if __name__ == "__main__":
-    if IS_LINUX:
+    if IS_LINUX or IS_WINDOWS:
         run_tests()

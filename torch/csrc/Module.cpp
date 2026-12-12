@@ -2048,24 +2048,6 @@ static PyObject* THPModule_override_stale_capture_stream(
   END_HANDLE_TH_ERRORS
 }
 
-static PyObject* THCPModule_ensureCUDADeviceGuardSet(
-    PyObject* self,
-    PyObject* noargs) {
-  HANDLE_TH_ERRORS
-  c10::impl::ensureCUDADeviceGuardSet();
-  Py_RETURN_NONE;
-  END_HANDLE_TH_ERRORS
-}
-
-static PyObject* THPModule_ensureXPUDeviceGuardSet(
-    PyObject* self,
-    PyObject* noargs) {
-  HANDLE_TH_ERRORS
-  c10::impl::ensureXPUDeviceGuardSet();
-  Py_RETURN_NONE;
-  END_HANDLE_TH_ERRORS
-}
-
 struct TorchModuleState {
   PyObject* log_api_usage_seen; // dict used by _log_api_usage_once
 };
@@ -2478,14 +2460,6 @@ static std::initializer_list<PyMethodDef> TorchMethods = {
      reinterpret_cast<PyCFunction>(
          reinterpret_cast<void (*)()>(THPModule_has_torch_function_variadic)),
      METH_FASTCALL,
-     nullptr},
-    {"_ensureCUDADeviceGuardSet",
-     THCPModule_ensureCUDADeviceGuardSet,
-     METH_NOARGS,
-     nullptr},
-    {"_ensureXPUDeviceGuardSet",
-     THPModule_ensureXPUDeviceGuardSet,
-     METH_NOARGS,
      nullptr},
     {nullptr, nullptr, 0, nullptr}
 
@@ -2910,6 +2884,10 @@ PyObject* initModule() {
               c10::OperatorName(name, overload));
         });
   }
+  py_module.def("_ensureDeviceGuardSet", [](std::string& device_type) {
+    c10::impl::ensureDeviceGuardSet(c10::Device(device_type).type());
+  });
+
   py_module.def("_log_api_usage_metadata", &LogAPIUsageMetadataFromPython);
 
   py_module.def(
@@ -3292,8 +3270,8 @@ Call this whenever a new thread is created in order to propagate values from
       [](py::list& tensors, py::list& data_ptrs, py::list& indices) {
         for (auto index : indices) {
           auto t = tensors[index].cast<at::Tensor>();
-          auto data_ptr = data_ptrs[index].cast<int64_t>();
-          if (reinterpret_cast<int64_t>(t.data_ptr()) != data_ptr) {
+          auto data_ptr = data_ptrs[index].cast<uintptr_t>();
+          if (reinterpret_cast<uintptr_t>(t.data_ptr()) != data_ptr) {
             return false;
           }
         }
@@ -3705,7 +3683,7 @@ Call this whenever a new thread is created in order to propagate values from
 
   py_module.def(
       "_construct_storage_from_data_pointer",
-      [](int64_t data_ptr, c10::Device device, size_t size_bytes) {
+      [](uintptr_t data_ptr, c10::Device device, size_t size_bytes) {
         return c10::Storage(
             c10::Storage::use_byte_size_t(),
             size_bytes,

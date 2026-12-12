@@ -141,6 +141,16 @@ enable_language(HIP)
 message(STATUS "HIP language enabled with compiler: ${CMAKE_HIP_COMPILER}")
 message(STATUS "HIP architectures: ${CMAKE_HIP_ARCHITECTURES}")
 
+if(WIN32 AND CMAKE_HIP_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+  # clang-cl names every intermediate offload job after the object path given
+  # with CMake's default output flag. With more than one --offload-arch, all
+  # device compiles then write to the same file and the last architecture's
+  # bitcode is packaged for every target. /o names only the final object and
+  # leaves the intermediates as unique temporary files.
+  # See https://github.com/llvm/llvm-project/pull/215663.
+  string(REPLACE "/Fo<OBJECT>" "/o <OBJECT>" CMAKE_HIP_COMPILE_OBJECT "${CMAKE_HIP_COMPILE_OBJECT}")  # codespell:ignore fo
+endif()
+
 # Remove any FindHIP.cmake module paths to prevent downstream contamination.
 # FindHIP.cmake overrides global variables like CMAKE_HIP_LINK_EXECUTABLE
 # (pointing to hipcc_linker_cmake_helper, a bash script that doesn't exist on Windows).

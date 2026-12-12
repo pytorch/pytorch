@@ -81,6 +81,11 @@ from .aot_autograd_result import (
     GenericAOTAutogradResult,
     SerializedGraphModule,
 )
+from .input_output_analysis import (
+    _use_storage_overlap_partition_guard,
+    add_input_mutation_storage_overlap_partition_guard,
+    storage_overlap_partition_for_cache_key,
+)
 from .runtime_wrappers import (
     CompilerWrapper,
     SerializableCompiledFunction,
@@ -385,7 +390,6 @@ def check_cacheable(gm: torch.fx.GraphModule) -> None:
     """
     Checks that the graph module only uses supported operators
     """
-    nodes = gm.graph.nodes
     if torch._inductor.config.freezing:
         raise BypassAOTAutogradCache("Cannot cache a graph with freezing enabled")
 
@@ -399,17 +403,11 @@ def check_cacheable(gm: torch.fx.GraphModule) -> None:
         raise BypassAOTAutogradCache(
             "Won't cache a graph with fakify_first_call enabled"
         )
-    for node in nodes:
-        check_node_safe(node)
-
-    # Saved tensors hooks are globally set subgraphs,
-    # that are not used explicitly in the main graph.
-    # They are inlined in aot_autograd graphs.
-    # Subgraphs are only used for caching logic.
-    if hasattr(gm, "saved_tensors_hooks_pack_0"):
-        check_cacheable(gm.saved_tensors_hooks_pack_0)  # type: ignore[arg-type]
-        # We have guarantee of unpack subgraph existence if pack subgraph exists
-        check_cacheable(gm.saved_tensors_hooks_unpack_0)  # type: ignore[arg-type]
+    # Nested GraphModules (HOP bodies, saved tensors hooks) are hashed as code, but
+    # what they call (e.g. an allow_in_graph function) is not, so check them too.
+    for module in _iter_graph_modules(gm):
+        for node in module.graph.nodes:
+            check_node_safe(node)
 
 
 def _get_context_fn_cache_hash(context_fn: Callable[..., Any]) -> str | None:
@@ -686,6 +684,11 @@ class AOTAutogradCacheDetails(FxGraphHashDetails):
         # storage offsets into synthetic-base views when inputs share storage.
         self.aliased_input_storage_offsets = _collect_aliased_input_storage_offsets(
             example_inputs
+        )
+        # Input aliasing decides whether AOTAutograd builds synthetic bases, so
+        # graphs traced with different input storage overlap must not share an entry.
+        self.input_storage_overlap = storage_overlap_partition_for_cache_key(
+            aot_config, example_inputs
         )
         self._init_fx_graph_hash_details(gm, example_inputs, fx_config)
 
@@ -1225,6 +1228,8 @@ class AOTAutogradCache(GuardedCache[GenericAOTAutogradResult[Any, Any]]):
     FXGraphCache uses those symints and its saved guards to repopulate the ShapeEnv with guards.
     **No new guards are generated into the shape env after inductor finishes compiling**, so the guards
     saved by inductor are sufficient for correctness for both AOTAutograd and Inductor's caches.
+    The exception is the StorageOverlapPartition guard AOTAutograd emits for graphs that mutate their inputs: it is
+    not a ShapeEnv guard, so try_load re-emits it on a hit.
     """
 
     @staticmethod
@@ -1349,6 +1354,12 @@ class AOTAutogradCache(GuardedCache[GenericAOTAutogradResult[Any, Any]]):
             # which is true either way.
             if compiled_fn is not None:
                 log.info("AOTAutograd cache hit for key %s", cache_key)
+                # The trace path emits this guard from merge_view_inputs, which a
+                # cache hit skips.
+                if _use_storage_overlap_partition_guard() and any(
+                    i.mutates_data for i in entry.runtime_metadata.input_info
+                ):
+                    add_input_mutation_storage_overlap_partition_guard(aot_config, args)
 
                 counters["aot_autograd"]["autograd_cache_hit"] += 1
                 cache_state = "hit"

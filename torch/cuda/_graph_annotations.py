@@ -289,6 +289,9 @@ def _probe_tools_id() -> bool:
     err, *_ = _cuda_runtime.cudaGraphNodeGetToolsId(
         0
     )  # pyrefly: ignore[missing-attribute]
+    # The failed call is also left as the last error of the libcudart PyTorch shares,
+    # where PyTorch's next error check would report it as its own.
+    _cuda_runtime.cudaGetLastError()  # pyrefly: ignore[missing-attribute]
     if (
         err
         not in (
