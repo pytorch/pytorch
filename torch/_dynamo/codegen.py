@@ -46,7 +46,11 @@ from .variables.functions import (
     ContextlibContextManagerLocalGeneratorObjectVariable,
     LocalGeneratorObjectVariable,
 )
-from .variables.lazy import ComputedLazyConstantVariable, LazyConstantVariable
+from .variables.lazy import (
+    ComputedLazyConstantVariable,
+    LazyConstantVariable,
+    LazySymNodeStringVariable,
+)
 from .variables.nn_module import NNModuleVariable
 from .variables.script_object import CustomClassObjectVariable
 from .variables.tensor import (
@@ -91,10 +95,12 @@ def _contains_unrealized_lazy_constant(
 
     def check(vt: VariableTracker) -> None:
         nonlocal found
-        if (
-            isinstance(vt, (LazyConstantVariable, ComputedLazyConstantVariable))
-            and not vt.is_realized()
-        ):
+        lazy_types = (
+            LazyConstantVariable,
+            ComputedLazyConstantVariable,
+            LazySymNodeStringVariable,
+        )
+        if isinstance(vt, lazy_types) and not vt.is_realized():
             found = True
 
     VariableTracker.visit(check, value, side_effects=side_effects)
@@ -344,13 +350,19 @@ class PyCodegen:
             ):
                 return self(value.source)
 
-        if isinstance(value, ComputedLazyConstantVariable) and (
-            not value.is_realized()
-            or (
-                self.graph_output_var is None
-                and isinstance(value.realize(), SymNodeVariable)
+        if (
+            isinstance(value, LazySymNodeStringVariable) and not value.is_realized()
+        ) or (
+            isinstance(value, ComputedLazyConstantVariable)
+            and (
+                not value.is_realized()
+                or (
+                    self.graph_output_var is None
+                    and isinstance(value.realize(), SymNodeVariable)
+                )
             )
         ):
+            # Unrealized lazy SymNode strings are formatted at runtime to avoid specializing.
             # The common case is an unrealized ComputedLazyConstant which we want to recompute from its operands.
             # However there's a special case where a cycle can form and a (realized) ComputedLazyConstant becomes both a
             # graph output and an indirect graph input.  There's probably a more general fix, but for now we handle it

@@ -294,6 +294,8 @@ _COMPUTED_LAZY_CONSTANT_OPS_BY_ARITY: dict[int, frozenset[Callable[..., Any]]] =
             operator.invert,
             len,
             str,
+            repr,
+            ascii,
             bool,
         ]
     ),
@@ -316,6 +318,7 @@ _COMPUTED_LAZY_CONSTANT_OPS_BY_ARITY: dict[int, frozenset[Callable[..., Any]]] =
             operator.ge,
             min,
             max,
+            format,
         ]
     ),
 }
@@ -349,6 +352,13 @@ def _try_computed_lazy_constant(
     if not any_unrealized:
         return None
     return ComputedLazyConstantVariable.create(fn, args)
+
+
+def _lazy_sym_node_string(arg: SymNodeVariable, format_string: str) -> VariableTracker:
+    """format_string.format(arg), specializing on arg only if the result is used."""
+    from .lazy import LazySymNodeStringVariable
+
+    return LazySymNodeStringVariable.create(arg, format_string)
 
 
 def populate_builtin_to_tensor_fn_map() -> None:
@@ -2122,7 +2132,16 @@ class BuiltinVariable(TypeVariable):
     def call_repr(
         self, tx: "InstructionTranslatorBase", arg: VariableTracker
     ) -> VariableTracker | None:
+        if isinstance(arg, SymNodeVariable):
+            return _lazy_sym_node_string(arg, "{!r}")
         return generic_repr(tx, arg)
+
+    def call_ascii(
+        self, tx: "InstructionTranslatorBase", arg: VariableTracker
+    ) -> VariableTracker | None:
+        if isinstance(arg, SymNodeVariable):
+            return _lazy_sym_node_string(arg, "{!a}")
+        return None
 
     def call___build_class__(self, tx, *args, **kwargs):
         def fail(args, kwargs) -> NoReturn:
@@ -3016,6 +3035,9 @@ class BuiltinVariable(TypeVariable):
         if not issubclass(spec.python_type(), str):
             msg = f"format() argument 2 must be str, not {spec.python_type_name()}"
             raise_type_error(tx, msg)
+        if isinstance(args[0], SymNodeVariable):
+            fmt = "{:" + spec.as_python_constant() + "}"
+            return _lazy_sym_node_string(args[0], fmt)
         return pyobject_format(tx, args[0], spec)
 
     def call_id(
@@ -3993,6 +4015,8 @@ class StrBuiltinVariable(TypeVariable):
             result = _try_computed_lazy_constant(str, args)
             if result is not None:
                 return result
+            if isinstance(args[0], SymNodeVariable):
+                return _lazy_sym_node_string(args[0], "{!s}")
             return generic_str(tx, args[0])
         return constant_fold(self._fn, tx, args, kwargs)
 

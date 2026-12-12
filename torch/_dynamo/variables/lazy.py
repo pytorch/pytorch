@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from typing import Self
 
+    from ..codegen import PyCodegen
     from ..symbolic_convert import InstructionTranslatorBase
     from .tensor import SymNodeVariable
 
@@ -106,15 +107,15 @@ class ComputedLazyCache:
             if isinstance(lazy_var.realize(), SymNodeVariable):
                 any_symbolic = True
 
-        if any_symbolic and self.op is str:
-            # SymNodeVariable has no tp_repr_impl; specialize instead
-            (arg,) = (arg.realize() for arg in self.args)
-            value = (
+        if any_symbolic and self.op in (str, repr, ascii, format):
+            # A string can't be symbolic; specialize instead
+            values = [
                 arg.evaluate_expr()
                 if isinstance(arg, SymNodeVariable)
                 else arg.as_python_constant()
-            )
-            self.vt = ConstantVariable.create(self.op(value))
+                for arg in (arg.realize() for arg in self.args)
+            ]
+            self.vt = ConstantVariable.create(self.op(*values))
         elif any_symbolic:
             # The precomputed constant is stale; recompute symbolically
             from .builder import SourcelessBuilder
@@ -288,11 +289,14 @@ class LazyVariableTracker(VariableTracker, metaclass=VariableTrackerMeta):
 
         value_cls = type(value)
         if issubclass(value_cls, LazyVariableTracker):
-            # Allow LazyConstantVariable and ComputedLazyConstantVariable to
-            # stay lazy when returning from a frame
-            keep_lazy = allow_lazy_constant and isinstance(
-                value, (LazyConstantVariable, ComputedLazyConstantVariable)
+            # Allow lazy constants and lazy SymNode strings to stay lazy when
+            # returning from a frame
+            lazy_types = (
+                LazyConstantVariable,
+                ComputedLazyConstantVariable,
+                LazySymNodeStringVariable,
             )
+            keep_lazy = allow_lazy_constant and isinstance(value, lazy_types)
             if keep_lazy:
                 result = value
             else:
@@ -627,6 +631,13 @@ class ComputedLazyConstantVariable(LazyVariableTracker):
             divisor = args[1]
             if isinstance(divisor, LazyVariableTracker) and not divisor.is_realized():
                 return None
+        if op is format:
+            # an unguarded spec could become invalid, and "c" raises out of range
+            spec = args[1]
+            if (
+                isinstance(spec, LazyVariableTracker) and not spec.is_realized()
+            ) or values[1].endswith("c"):
+                return None
         if not ConstantVariable.is_base_literal(value):
             return None
         if not lazy_vars:
@@ -663,6 +674,9 @@ class ComputedLazyConstantVariable(LazyVariableTracker):
         # Mirrors LazyConstantVariable._maybe_realize_for_type
         from .tensor import SymNodeVariable
 
+        # Strings realize to constants, specializing any symbolic operands
+        if isinstance(self._cache.value, str):
+            return False
         for lazy_var in self._cache.lazy_vars:
             if lazy_var.is_realized():
                 if type.__instancecheck__(SymNodeVariable, lazy_var.realize()):
@@ -714,21 +728,46 @@ class ComputedLazyConstantVariable(LazyVariableTracker):
 
 
 class LazySymNodeFormatString:
-    def __init__(
-        self, sym_node_variable: SymNodeVariable, fmt_spec_var: VariableTracker
-    ) -> None:
-        from .constant import ConstantVariable
-
+    def __init__(self, sym_node_variable: SymNodeVariable, format_string: str) -> None:
         self.sym_node_var = sym_node_variable
-        self.fmt_var = ConstantVariable.create(
-            "{:" + fmt_spec_var.as_python_constant() + "}"
-        )
+        self.format_string = format_string
 
     def __repr__(self) -> str:
-        return str.format(
-            self.fmt_var.as_python_constant(),
-            str(self.sym_node_var.evaluate_expr()),
-        )
+        return self.format_string.format(self.sym_node_var.evaluate_expr())
+
+
+class LazySymNodeStringVariable(LazyVariableTracker):
+    """
+    A string formatted from a SymNode.  Realizing specializes the SymNode; if
+    never realized, output bytecode formats the SymNode's runtime value instead.
+    """
+
+    @staticmethod
+    def create(  # pyrefly: ignore[bad-param-name-override, bad-override]
+        sym_node_var: SymNodeVariable, format_string: str
+    ) -> LazySymNodeStringVariable:
+        value = LazySymNodeFormatString(sym_node_var, format_string)
+        return LazySymNodeStringVariable(LazyCache(value, None), source=None)
+
+    def lazy_isinstance(self, cls: type) -> bool:
+        from .constant import ConstantVariable
+        from .misc import StringFormatVariable
+
+        # Realizes to ConstantVariable, or StringFormatVariable for unbacked SymNodes
+        if self.is_realized() or any(
+            issubclass(t, cls) for t in (ConstantVariable, StringFormatVariable)
+        ):
+            return super().lazy_isinstance(cls)
+        return False
+
+    def reconstruct(self, codegen: PyCodegen) -> None:
+        if self.is_realized():
+            return self.realize().reconstruct(codegen)
+        from .misc import StringFormatVariable
+
+        value: LazySymNodeFormatString = self.peek_value()
+        args: list[VariableTracker] = [value.sym_node_var]
+        codegen(StringFormatVariable.create(codegen.tx, value.format_string, args, {}))
 
 
 def _create_realize_and_forward(
