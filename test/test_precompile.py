@@ -5019,8 +5019,17 @@ def output_code_compiler(gm, example_inputs):
     return code
 
 
+def wrapped_output_code_compiler(gm, example_inputs):
+    code = output_code_compiler(gm, example_inputs)
+    return functools.wraps(code)(lambda args: code(args))
+
+
 output_code_backend = aot_autograd(fw_compiler=output_code_compiler)
 bare_callable_aot_backend = aot_autograd(fw_compiler=lambda gm, inputs: gm.forward)
+wrapped_fw_backend = aot_autograd(fw_compiler=wrapped_output_code_compiler)
+wrapped_bw_backend = aot_autograd(
+    fw_compiler=output_code_compiler, bw_compiler=wrapped_output_code_compiler
+)
 
 
 class RecordingCallable(GraphModuleSerializableCallable):
@@ -6571,11 +6580,14 @@ class TestPrecompileDynamoCapture(TestCase):
             with self._capture(single, backend=self.mod.bare_callable_backend) as cap:
                 cap(self.model, self.x2)
         self.assertFalse(os.path.exists(self.artifact))
-        backend = self.mod.bare_callable_aot_backend
-        with self.assertRaisesRegex(BackendCompilerFailed, "return an OutputCode"):
-            with self._capture(single, backend=backend) as cap:
-                cap(self.model, self.x2)
-        self.assertFalse(os.path.exists(self.artifact))
+        # The cache saves the OutputCode a compiler returns, not a wrapper of it.
+        for name in ("bare_callable_aot", "wrapped_fw", "wrapped_bw"):
+            fn = self.mod.train_step if name == "wrapped_bw" else single
+            backend = getattr(self.mod, f"{name}_backend")
+            with self.assertRaisesRegex(BackendCompilerFailed, "return an OutputCode"):
+                with self._capture(fn, backend=backend) as cap:
+                    cap(self.model, self.x2)
+            self.assertFalse(os.path.exists(self.artifact))
         # The AOTAutograd graph alone is not what a wrapping backend compiled.
         for name in ("wrapping", "functools_wraps", "disabled_wraps"):
             backend = getattr(self.mod, f"{name}_backend")
