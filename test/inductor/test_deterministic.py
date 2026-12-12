@@ -327,6 +327,13 @@ class DeterministicTest(TestCase):
         self.assertFalse(hasattr(x, "_dynamo_hint_overrides"))
         self.assertFalse(hasattr(x, "_dynamo_unbacked_indices"))
 
+    def test_batch_invariant_size_one_broadcast_error(self):
+        a, b = torch.randn(8, 64), torch.randn(1, 64)
+        torch._dynamo.reset()
+        with inductor_config.patch(batch_invariant=True):
+            with self.assertRaisesRegex(Exception, r"mark_static\(t, 0\)"):
+                torch.compile(lambda x, y: x + y, backend="eager")(a, b)
+
     def test_batch_invariant_mark_static_opt_out(self):
         a = torch.randn(8, 64)
         b = torch.randn(1, 64)
