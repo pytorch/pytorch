@@ -703,20 +703,45 @@ class ConditionalMultiKernel(MultiKernelBase):
         # For each choice, the buffers it stores that the first choice does not: its
         # branch allocates them.
         removed = self.removed_buffers
-        self.branch_buffers = [removed - k.removed_buffers for k in self.kernels]
+        self.branch_buffers = [
+            removed - self._removed_buffers_of(k) for k in self.kernels
+        ]
+
+    # A combo kernel keeps removed_buffers and inplaced_to_remove on its sub-kernels,
+    # not on itself: for a combo kernel choice, these take the union of its
+    # sub-kernels' sets.
+    @staticmethod
+    def _removed_buffers_of(kernel: Any) -> OrderedSet[str]:
+        from .triton_combo_kernel import ComboKernel
+
+        if isinstance(kernel, ComboKernel):
+            return OrderedSet[str]().union(
+                *(k.removed_buffers for k in kernel.sub_kernels)
+            )
+        return kernel.removed_buffers
+
+    @staticmethod
+    def _inplaced_to_remove_of(kernel: Any) -> OrderedSet[str]:
+        from .triton_combo_kernel import ComboKernel
+
+        if isinstance(kernel, ComboKernel):
+            return OrderedSet[str]().union(
+                *(k.inplaced_to_remove for k in kernel.sub_kernels)
+            )
+        return kernel.inplaced_to_remove
 
     @property
     def removed_buffers(self):
         # Read by the wrapper's memory planning, which plans as if the first choice were
         # the only kernel; a later choice allocates what else it stores in its branch.
-        return self.kernels[0].removed_buffers
+        return self._removed_buffers_of(self.kernels[0])
 
     @property
     def inplaced_to_remove(self):
         # Like removed_buffers, for in-place outputs. A later choice can still store an
         # in-place output that the first choice keeps in registers: its storage is the
         # input's, which the wrapper allocates either way.
-        return self.kernels[0].inplaced_to_remove
+        return self._inplaced_to_remove_of(self.kernels[0])
 
     @property
     def kernel_name(self) -> str:
