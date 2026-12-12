@@ -1380,7 +1380,6 @@ def forward(self, arg0_1, arg1_1, arg2_1):
 
         self.assertEqual(cnt.frame_count, 2)
 
-    @unittest.skipIf(IS_LINUX, "https://github.com/pytorch/pytorch/issues/177751")
     @with_comms
     @torch._dynamo.config.patch(trace_autograd_ops=True)
     def test_dtensor_requires_grad_intermediate_backward(self):
