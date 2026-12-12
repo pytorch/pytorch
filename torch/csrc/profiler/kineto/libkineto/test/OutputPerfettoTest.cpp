@@ -4536,8 +4536,9 @@ TEST(
     // Device 0 is a Tesla V100 with no "NVIDIA" substring in its name,
     // identified as CUDA via computeMajor + CUDA-only regsPerMultiprocessor.
     // Device 1 is a co-resident plugin accelerator with explicit vendor/arch.
-    // Device 2 is a ROCm GPU with computeMajor + maxSharedMemoryPerMultiProcessor
-    // and no "AMD" in its name, which must resolve to AMD (never NVIDIA).
+    // Device 2 is a ROCm GPU with computeMajor +
+    // maxSharedMemoryPerMultiProcessor and no "AMD" in its name, which must
+    // resolve to AMD (never NVIDIA).
     logger.handleTraceStart(
         /*metadata=*/{},
         R"({"id": 0, "name": "Tesla V100-SXM2-16GB", "computeMajor": 7, "computeMinor": 0, "regsPerMultiprocessor": 65536},)"
