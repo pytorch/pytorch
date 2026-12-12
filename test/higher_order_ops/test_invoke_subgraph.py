@@ -1818,6 +1818,47 @@ class <lambda>(torch.nn.Module):
             """invoke_subgraph(Any subgraph, str identifier, Tensor(a2!) arg0, Tensor(a3!) arg1, Tensor arg2) -> ((Tensor))""",
         )
 
+    def test_out_kwarg_input_mutation(self):
+        @nested_compile_region
+        def gn(x, y, out):
+            torch.mul(x, y, out=out)
+            return x + y
+
+        def fn(x, y, out):
+            return gn(x, y, out) + gn(x, y, out)
+
+        x, y = torch.randn(8), torch.randn(8)
+        out = torch.zeros(8)
+        res = torch.compile(fn, backend="aot_eager", fullgraph=True)(x, y, out)
+        self.assertEqual(res, 2 * (x + y))
+        self.assertEqual(out, x * y)
+
+    def test_optional_kwarg_only_input_mutation(self):
+        with torch.library._scoped_library("mylib", "FRAGMENT") as lib:
+            lib.define("add_one(Tensor x, *, Tensor(a!)? scratch) -> Tensor")
+
+            def add_one(x, *, scratch):
+                if scratch is not None:
+                    scratch.copy_(x)
+                return x + 1
+
+            lib.impl("add_one", add_one, "CompositeExplicitAutograd")
+
+            @nested_compile_region
+            def gn(x, scratch):
+                return torch.ops.mylib.add_one(x, scratch=scratch)
+
+            def fn(x, scratch):
+                return gn(x, scratch) + gn(x, scratch)
+
+            x = torch.randn(8)
+            for scratch in (None, torch.zeros(8)):
+                torch._dynamo.reset()
+                res = torch.compile(fn, backend="aot_eager", fullgraph=True)(x, scratch)
+                self.assertEqual(res, 2 * (x + 1))
+                if scratch is not None:
+                    self.assertEqual(scratch, x)
+
     def test_simple_module(self):
         mod = torch.nn.Linear(8, 8)
 
