@@ -17,7 +17,10 @@ def narrow_tensor_by_index(
     """
     narrowed_tensor = tensor
     for idx, (offset, size) in enumerate(zip(offsets, sizes)):
-        if size < tensor.size(idx):
+        # Skip only the no-op case; narrow() validates offset and size, so an
+        # out-of-bounds request raises instead of silently returning the
+        # whole dimension.
+        if offset != 0 or size != tensor.size(idx):
             # Reshape to get shard for this rank and we don't want autograd
             # recording here for the narrow op and 'local_shard' should be a
             # leaf variable in the autograd graph.

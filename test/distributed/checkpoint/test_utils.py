@@ -6,6 +6,7 @@ import traceback
 
 import torch
 import torch.distributed as dist
+from torch.distributed._shard._utils import narrow_tensor_by_index
 from torch.distributed._shard.sharded_tensor import (
     Shard,
     ShardedTensor,
@@ -178,6 +179,26 @@ class TestWrapException(TestCase):
 
         formatted = "".join(traceback.format_list(wrapped[1]))
         self.assertIn("raise RuntimeError", formatted)
+
+
+class TestNarrowTensorByIndex(TestCase):
+    def test_narrow(self):
+        t = torch.arange(24).view(4, 6)
+        self.assertEqual(narrow_tensor_by_index(t, [1, 2], [2, 3]), t[1:3, 2:5])
+        self.assertEqual(narrow_tensor_by_index(t, [0, 3], [4, 3]), t[:, 3:])
+
+    def test_full_dimension_is_unchanged(self):
+        t = torch.arange(24).view(4, 6)
+        self.assertIs(narrow_tensor_by_index(t, [0, 0], [4, 6]), t)
+
+    def test_out_of_bounds_raises(self):
+        t = torch.arange(10)
+        # A nonzero offset with the full size runs past the end.
+        with self.assertRaises(RuntimeError):
+            narrow_tensor_by_index(t, [5], [10])
+        # A size larger than the dimension.
+        with self.assertRaises(RuntimeError):
+            narrow_tensor_by_index(t, [0], [11])
 
 
 class TestReaderView(TestCase):
