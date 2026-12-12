@@ -1041,12 +1041,12 @@ class ProcessGroupNCCL2CoalescingTest(MultiProcContinuousTest):
         tensor = torch.ones(4, device=device)
         pg._start_coalescing(device)
         self.addCleanup(pg._cancel_coalescing, device)
-        allocated = torch.cuda.memory_allocated(device)
-        op = dist._make_nccl_premul_sum(torch.full((1,), 0.5, device=device))
-        dist.all_reduce(tensor, op=op)
-        del op
+        factor = torch.full((1,), 0.5, device=device)
+        ref = weakref.ref(factor)
+        dist.all_reduce(tensor, op=dist._make_nccl_premul_sum(factor))
+        del factor
         # NCCL reads the factor when the kernel runs, so the window keeps it.
-        self.assertGreater(torch.cuda.memory_allocated(device), allocated)
+        self.assertIsNotNone(ref())
         pg._end_coalescing(device).wait()
         self.assertEqual(tensor, torch.full_like(tensor, 0.5 * self.world_size))
 
@@ -1066,6 +1066,23 @@ class ProcessGroupNCCL2CoalescingTest(MultiProcContinuousTest):
         # NCCL launches nothing from a group in which it rejected a call.
         result = WorkResult(work.get_future_result().wait())
         self.assertEqual(result, WorkResult.COMM_ERROR)
+        dist.all_reduce(tensor, group=pg)
+        self.assertEqual(tensor, torch.full_like(tensor, self.world_size))
+
+    @requires_nccl()
+    @skip_if_lt_x_gpu(2)
+    def test_cancelled_work_blocking_wait(self, device) -> None:
+        device = torch.device(torch.device(device).type, self.rank)
+        with mock.patch.dict(os.environ, {"TORCH_NCCL_BLOCKING_WAIT": "1"}):
+            pg = dist.new_group(backend="nccl2", device_id=device)
+        self.addCleanup(dist.destroy_process_group, pg)
+        tensor = torch.ones(4, device=device)
+        pg._start_coalescing(device)
+        work = pg.allreduce([tensor])
+        pg._cancel_coalescing(device)
+        with self.assertRaisesRegex(RuntimeError, "closed without launching"):
+            work.wait()
+        # The wait does not abort the communicator, so this launches.
         dist.all_reduce(tensor, group=pg)
         self.assertEqual(tensor, torch.full_like(tensor, self.world_size))
 
@@ -1091,6 +1108,12 @@ class ProcessGroupNCCL2CoalescingTest(MultiProcContinuousTest):
         dist.all_reduce(tensor, group=pg)
         self.assertEqual(tensor, torch.full_like(tensor, self.world_size))
         tensor.fill_(1)
+        # Collectives that cannot be coalesced cancel the window as well.
+        with self.assertRaisesRegex(RuntimeError, "same config"):
+            with dist._coalescing_manager(group=pg, device=device):
+                pg.allreduce([tensor])
+                dist.all_reduce(tensor, group=pg)
+                dist.all_reduce(tensor, group=pg, config={"max_ctas": 2})
         opts = AllreduceCoalescedOptions()
         opts.reduceOp = dist.ReduceOp.BAND
         with self.assertRaisesRegex(ValueError, "BAND"):

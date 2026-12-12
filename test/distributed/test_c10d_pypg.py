@@ -437,18 +437,20 @@ class TestPyProcessGroup(TestCase):
         self.assertEqual(len(cm.works), 1)
 
     def test_coalescing_manager_error(self):
-        # A Python process group has no backend to cancel the window on, so the
-        # body's own error is the one that propagates.
+        # A Python process group cannot discard a window, so cancelling ends it.
         pg = CoalescingProcessGroup(0, 1)
         with self.assertRaisesRegex(ValueError, "body failed"):
             with _coalescing_manager(pg, torch.device("cpu")):
                 raise ValueError("body failed")
-        # A Python backend cannot cancel, so a config mismatch closes the window.
+        self.assertEqual(pg.end_coalescing_count, 1)
         with self.assertRaisesRegex(RuntimeError, "same config"):
             with _coalescing_manager(pg, torch.device("cpu")):
                 dist.all_reduce(torch.ones(2), group=pg)
                 dist.all_reduce(torch.ones(2), group=pg, config={"value": 1})
-        self.assertEqual(pg.end_coalescing_count, 1)
+        self.assertEqual(pg.end_coalescing_count, 2)
+        # No window is open, so there is nothing to end.
+        pg._cancel_coalescing(torch.device("cpu"))
+        self.assertEqual(pg.end_coalescing_count, 2)
 
     def test_coalescing_manager_start_error(self):
         class PG(CoalescingProcessGroup):

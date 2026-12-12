@@ -144,6 +144,8 @@ class NcclApi {
       ncclComm_t comm,
       void* handle) = 0;
 
+  // A coalescing window holds a data call (point-to-point, collective, signal)
+  // only if CoalescingNcclApi (CoalescingNCCL.cpp) overrides it.
   // Point-to-point operations
   [[nodiscard]] virtual ncclResult_t send(
       const void* sendbuff,
@@ -161,8 +163,7 @@ class NcclApi {
       ncclComm_t comm,
       cudaStream_t stream) = 0;
 
-  // Collective operations. A coalescing window holds a data call only if
-  // CoalescingNcclApi (CoalescingNCCL.cpp) overrides it, so override new ones.
+  // Collective operations
   [[nodiscard]] virtual ncclResult_t broadcast(
       const void* sendbuff,
       void* recvbuff,

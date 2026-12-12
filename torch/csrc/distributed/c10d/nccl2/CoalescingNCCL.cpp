@@ -43,144 +43,70 @@ class CoalescingNcclApi final : public DefaultNcclApi {
     std::erase_if(windows_, [&](const auto& w) { return w.second == held; });
   }
 
-  HELD_NCCL_CALL(
-      send,
-      (const void* buff,
-       size_t count,
-       ncclDataType_t type,
-       int peer,
-       ncclComm_t comm,
-       cudaStream_t stream),
+  // clang-format off
+  HELD_NCCL_CALL(send,
+      (const void* buff, size_t count, ncclDataType_t type, int peer,
+       ncclComm_t comm, cudaStream_t stream),
       (buff, count, type, peer, comm, stream))
-  HELD_NCCL_CALL(
-      recv,
-      (void* buff,
-       size_t count,
-       ncclDataType_t type,
-       int peer,
-       ncclComm_t comm,
-       cudaStream_t stream),
+  HELD_NCCL_CALL(recv,
+      (void* buff, size_t count, ncclDataType_t type, int peer,
+       ncclComm_t comm, cudaStream_t stream),
       (buff, count, type, peer, comm, stream))
-  HELD_NCCL_CALL(
-      broadcast,
-      (const void* send,
-       void* recv,
-       size_t count,
-       ncclDataType_t type,
-       int root,
-       ncclComm_t comm,
-       cudaStream_t stream,
+  HELD_NCCL_CALL(broadcast,
+      (const void* send, void* recv, size_t count, ncclDataType_t type,
+       int root, ncclComm_t comm, cudaStream_t stream,
        const MaterializedCollectiveConfig& config),
       (send, recv, count, type, root, comm, stream, config))
-  HELD_NCCL_CALL(
-      bcast,
-      (void* buff,
-       size_t count,
-       ncclDataType_t type,
-       int root,
-       ncclComm_t comm,
-       cudaStream_t stream,
-       const MaterializedCollectiveConfig& config),
+  HELD_NCCL_CALL(bcast,
+      (void* buff, size_t count, ncclDataType_t type, int root, ncclComm_t comm,
+       cudaStream_t stream, const MaterializedCollectiveConfig& config),
       (buff, count, type, root, comm, stream, config))
-  HELD_NCCL_CALL(
-      allReduce,
-      (const void* send,
-       void* recv,
-       size_t count,
-       ncclDataType_t type,
-       ncclRedOp_t op,
-       ncclComm_t comm,
-       cudaStream_t stream,
+  HELD_NCCL_CALL(allReduce,
+      (const void* send, void* recv, size_t count, ncclDataType_t type,
+       ncclRedOp_t op, ncclComm_t comm, cudaStream_t stream,
        const MaterializedCollectiveConfig& config),
       (send, recv, count, type, op, comm, stream, config))
-  HELD_NCCL_CALL(
-      reduce,
-      (const void* send,
-       void* recv,
-       size_t count,
-       ncclDataType_t type,
-       ncclRedOp_t op,
-       int root,
-       ncclComm_t comm,
-       cudaStream_t stream,
+  HELD_NCCL_CALL(reduce,
+      (const void* send, void* recv, size_t count, ncclDataType_t type,
+       ncclRedOp_t op, int root, ncclComm_t comm, cudaStream_t stream,
        const MaterializedCollectiveConfig& config),
       (send, recv, count, type, op, root, comm, stream, config))
-  HELD_NCCL_CALL(
-      allGather,
-      (const void* send,
-       void* recv,
-       size_t count,
-       ncclDataType_t type,
-       ncclComm_t comm,
-       cudaStream_t stream,
+  HELD_NCCL_CALL(allGather,
+      (const void* send, void* recv, size_t count, ncclDataType_t type,
+       ncclComm_t comm, cudaStream_t stream,
        const MaterializedCollectiveConfig& config),
       (send, recv, count, type, comm, stream, config))
-  HELD_NCCL_CALL(
-      reduceScatter,
-      (const void* send,
-       void* recv,
-       size_t count,
-       ncclDataType_t type,
-       ncclRedOp_t op,
-       ncclComm_t comm,
-       cudaStream_t stream,
+  HELD_NCCL_CALL(reduceScatter,
+      (const void* send, void* recv, size_t count, ncclDataType_t type,
+       ncclRedOp_t op, ncclComm_t comm, cudaStream_t stream,
        const MaterializedCollectiveConfig& config),
       (send, recv, count, type, op, comm, stream, config))
-  HELD_NCCL_CALL(
-      allToAll,
-      (const void* send,
-       void* recv,
-       size_t count,
-       ncclDataType_t type,
-       ncclComm_t comm,
-       cudaStream_t stream,
+  HELD_NCCL_CALL(allToAll,
+      (const void* send, void* recv, size_t count, ncclDataType_t type,
+       ncclComm_t comm, cudaStream_t stream,
        const MaterializedCollectiveConfig& config),
       (send, recv, count, type, comm, stream, config))
-  HELD_NCCL_CALL(
-      gather,
-      (const void* send,
-       void* recv,
-       size_t count,
-       ncclDataType_t type,
-       int root,
-       ncclComm_t comm,
-       cudaStream_t stream,
+  HELD_NCCL_CALL(gather,
+      (const void* send, void* recv, size_t count, ncclDataType_t type,
+       int root, ncclComm_t comm, cudaStream_t stream,
        const MaterializedCollectiveConfig& config),
       (send, recv, count, type, root, comm, stream, config))
   // A reduce operation made for a held call is destroyed after that call.
   HELD_NCCL_CALL(redOpDestroy, (ncclRedOp_t op, ncclComm_t comm), (op, comm))
-  HELD_NCCL_CALL(
-      putSignal,
-      (const void* buff,
-       size_t count,
-       ncclDataType_t type,
-       int peer,
-       ncclWindow_t win,
-       size_t offset,
-       int sig,
-       int ctx,
-       unsigned int flags,
-       ncclComm_t comm,
-       cudaStream_t stream),
+  HELD_NCCL_CALL(putSignal,
+      (const void* buff, size_t count, ncclDataType_t type, int peer,
+       ncclWindow_t win, size_t offset, int sig, int ctx, unsigned int flags,
+       ncclComm_t comm, cudaStream_t stream),
       (buff, count, type, peer, win, offset, sig, ctx, flags, comm, stream))
-  HELD_NCCL_CALL(
-      signal,
-      (int peer,
-       int sig,
-       int ctx,
-       unsigned int flags,
-       ncclComm_t comm,
+  HELD_NCCL_CALL(signal,
+      (int peer, int sig, int ctx, unsigned int flags, ncclComm_t comm,
        cudaStream_t stream),
       (peer, sig, ctx, flags, comm, stream))
-  HELD_NCCL_CALL(
-      waitSignal,
-      (int peer,
-       int sig,
-       int ctx,
-       int count,
-       ncclComm_t comm,
+  HELD_NCCL_CALL(waitSignal,
+      (int peer, int sig, int ctx, int count, ncclComm_t comm,
        cudaStream_t stream),
       (peer, sig, ctx, count, comm, stream))
+  // clang-format on
 
  private:
   template <typename Call>
@@ -268,6 +194,8 @@ class CoalescedOpWork final : public WorkNCCL {
   // The window was cancelled: none of the calls was made.
   void fail() {
     calls.clear();
+    // As after a reconfigure, a wait must not take the communicator for failed.
+    state_->cancelledByReconfigure = true;
     const bool timed_out = state_->comm->getError() == ErrorType::TIMEOUT;
     state_->setTerminalStatus(
         timed_out ? WorkStatus::TIMEDOUT : WorkStatus::ERROR,
@@ -458,6 +386,7 @@ void ProcessGroupNCCL::closeCoalescing() noexcept {
     holder->release(&held_nccl_calls_);
   }
   held_nccl_calls_.clear();
+  held_factors_.clear();
   // Nothing of the window has reached NCCL, so no communicator is touched.
   for (const auto& work : std::exchange(group_pending_works_, {})) {
     try {
