@@ -3,6 +3,9 @@
 #include <ATen/Context.h>
 #include <ATen/cuda/Exceptions.h>
 #include <ATen/cuda/nvrtc_stub/ATenNVRTC.h>
+#if !defined(USE_ROCM)
+#include <c10/cuda/driver_api.h>
+#endif
 #include <torch/csrc/autograd/python_variable.h>
 #include <torch/csrc/inductor/static_launcher/common.h>
 #include <torch/csrc/inductor/static_launcher/cuda.h>
@@ -14,6 +17,7 @@
 #include <filesystem>
 #include <optional>
 #include <utility>
+#include <vector>
 
 #if defined(USE_ROCM)
 #include <hip/hip_runtime_api.h>
@@ -700,7 +704,181 @@ PyObject* unload_kernel(PyObject* self, PyObject* args) {
   END_HANDLE_TH_ERRORS
 }
 
-std::array<PyMethodDef, 3> StaticCudaLauncherMethods = {
+// Per-position cache of host-side TMA descriptors, used by the Python launcher's
+// expand_host_tma_descriptor. Each entry maps a base address (with the shape
+// and strides it was encoded for) to the expanded kernel params
+// (CUtensorMap object, *shape, *strides). On a miss with a full cache, the
+// least recently used entry with the same shape and strides is re-pointed at
+// the new address in place with cuTensorMapReplaceAddress instead of encoding
+// a new descriptor. The Python side keeps one cache per thread and position, so
+// a descriptor is never changed between its expansion and its launch (which
+// copies it into the kernel params).
+struct TmaDescriptorCache {
+  struct Entry {
+    uint64_t address = 0;
+    PyObject* shape = nullptr;
+    PyObject* strides = nullptr;
+    PyObject* expanded = nullptr;
+    uint64_t stamp = 0;
+  };
+  std::vector<Entry> entries;
+  size_t capacity = 0;
+  uint64_t clock = 0;
+
+  ~TmaDescriptorCache() {
+    for (auto& e : entries) {
+      Py_XDECREF(e.shape);
+      Py_XDECREF(e.strides);
+      Py_XDECREF(e.expanded);
+    }
+  }
+};
+
+constexpr const char* kTmaCacheCapsule = "torch._C._TmaDescriptorCache";
+
+TmaDescriptorCache* getTmaCache(PyObject* capsule) {
+  auto* cache = static_cast<TmaDescriptorCache*>(
+      PyCapsule_GetPointer(capsule, kTmaCacheCapsule));
+  TORCH_CHECK(cache, "expected a TMA descriptor cache");
+  return cache;
+}
+
+// 1 if the entry was encoded for this shape and strides, 0 if not, -1 on error.
+int sameGeometry(
+    const TmaDescriptorCache::Entry& e,
+    PyObject* shape,
+    PyObject* strides) {
+  int same = e.shape == shape ? 1 : PyObject_RichCompareBool(e.shape, shape, Py_EQ);
+  if (same != 1) {
+    return same;
+  }
+  return e.strides == strides
+      ? 1
+      : PyObject_RichCompareBool(e.strides, strides, Py_EQ);
+}
+
+bool replaceTmaAddress(PyObject* expanded, uint64_t address) {
+#if defined(USE_ROCM)
+  return false;
+#else
+  if (!PyTuple_Check(expanded) || PyTuple_GET_SIZE(expanded) < 1) {
+    return false;
+  }
+  PyObject* tensormap = PyTuple_GET_ITEM(expanded, 0);
+  // Only triton's own object: re-pointing a duck-typed descriptor's host
+  // buffer could change memory its owner still uses.
+  if (std::strcmp(
+          Py_TYPE(tensormap)->tp_name,
+          "triton.backends.nvidia.PyCUtensorMap") != 0) {
+    return false;
+  }
+  auto* fn = c10::cuda::DriverAPI::get()->cuTensorMapReplaceAddress_;
+  return fn &&
+      fn(static_cast<CUtensorMap*>(getTmaDescPtr(tensormap)),
+         reinterpret_cast<void*>( // NOLINT(performance-no-int-to-ptr)
+             static_cast<uintptr_t>(address))) == CUDA_SUCCESS;
+#endif
+}
+
+PyObject* tma_cache_new(PyObject* self, PyObject* args) {
+  HANDLE_TH_ERRORS
+  Py_ssize_t capacity = 0;
+  if (!PyArg_ParseTuple(args, "n", &capacity)) {
+    return nullptr;
+  }
+  TORCH_CHECK(capacity > 0, "TMA descriptor cache capacity must be positive");
+  auto* cache = new TmaDescriptorCache();
+  cache->capacity = static_cast<size_t>(capacity);
+  cache->entries.reserve(cache->capacity);
+  PyObject* capsule = PyCapsule_New(cache, kTmaCacheCapsule, [](PyObject* c) {
+    delete static_cast<TmaDescriptorCache*>(
+        PyCapsule_GetPointer(c, kTmaCacheCapsule));
+  });
+  if (!capsule) {
+    delete cache;
+  }
+  return capsule;
+  END_HANDLE_TH_ERRORS
+}
+
+// _tma_cache_lookup(cache, address, shape, strides) -> expanded params or None
+PyObject* tma_cache_lookup(
+    PyObject* self,
+    PyObject* const* args,
+    Py_ssize_t nargs) {
+  HANDLE_TH_ERRORS
+  TORCH_CHECK(nargs == 4, "_tma_cache_lookup takes 4 arguments");
+  auto* cache = getTmaCache(args[0]);
+  const uint64_t address = THPUtils_unpackUInt64(args[1]);
+  PyObject* shape = args[2];
+  PyObject* strides = args[3];
+  cache->clock++;
+  TmaDescriptorCache::Entry* lru = nullptr;
+  for (auto& e : cache->entries) {
+    if (e.address == address) {
+      int same = sameGeometry(e, shape, strides);
+      if (same < 0) {
+        return nullptr;
+      }
+      if (same) {
+        e.stamp = cache->clock;
+        Py_INCREF(e.expanded);
+        return e.expanded;
+      }
+    }
+    if (!lru || e.stamp < lru->stamp) {
+      lru = &e;
+    }
+  }
+  if (lru && cache->entries.size() >= cache->capacity) {
+    int same = sameGeometry(*lru, shape, strides);
+    if (same < 0) {
+      return nullptr;
+    }
+    if (same && replaceTmaAddress(lru->expanded, address)) {
+      lru->address = address;
+      lru->stamp = cache->clock;
+      Py_INCREF(lru->expanded);
+      return lru->expanded;
+    }
+  }
+  Py_RETURN_NONE;
+  END_HANDLE_TH_ERRORS
+}
+
+// _tma_cache_insert(cache, address, shape, strides, expanded): adds an entry,
+// evicting the least recently used one when full.
+PyObject* tma_cache_insert(
+    PyObject* self,
+    PyObject* const* args,
+    Py_ssize_t nargs) {
+  HANDLE_TH_ERRORS
+  TORCH_CHECK(nargs == 5, "_tma_cache_insert takes 5 arguments");
+  auto* cache = getTmaCache(args[0]);
+  const uint64_t address = THPUtils_unpackUInt64(args[1]);
+  TmaDescriptorCache::Entry* slot = nullptr;
+  if (cache->entries.size() < cache->capacity) {
+    slot = &cache->entries.emplace_back();
+  } else {
+    for (auto& e : cache->entries) {
+      if (!slot || e.stamp < slot->stamp) {
+        slot = &e;
+      }
+    }
+    Py_CLEAR(slot->shape);
+    Py_CLEAR(slot->strides);
+    Py_CLEAR(slot->expanded);
+  }
+  slot->address = address;
+  slot->stamp = ++cache->clock;
+  slot->shape = Py_NewRef(args[2]);
+  slot->strides = Py_NewRef(args[3]);
+  slot->expanded = Py_NewRef(args[4]);
+  Py_RETURN_NONE;
+  END_HANDLE_TH_ERRORS
+}
+
+std::array<PyMethodDef, 6> StaticCudaLauncherMethods = {
     PyMethodDef{
         "_launch_kernel",
         launch_kernel,
@@ -715,7 +893,22 @@ std::array<PyMethodDef, 3> StaticCudaLauncherMethods = {
         "_unload_kernel",
         unload_kernel,
         METH_VARARGS,
-        "Unload CUDA/HIP module loaded by _load_kernel"}};
+        "Unload CUDA/HIP module loaded by _load_kernel"},
+    PyMethodDef{
+        "_tma_cache_new",
+        tma_cache_new,
+        METH_VARARGS,
+        "New host-side TMA descriptor cache"},
+    PyMethodDef{
+        "_tma_cache_lookup",
+        reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)()>(tma_cache_lookup)),
+        METH_FASTCALL,
+        "Cached (or re-pointed) host-side TMA descriptor, or None"},
+    PyMethodDef{
+        "_tma_cache_insert",
+        reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)()>(tma_cache_insert)),
+        METH_FASTCALL,
+        "Add a host-side TMA descriptor to the cache"}};
 
 // Define a minimal type for StaticCudaLauncher.
 // We don't implement __new__ or __init__ because we're using it only as a
