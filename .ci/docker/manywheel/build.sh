@@ -84,20 +84,28 @@ case ${image} in
         if [[ "${DOCKER_TAG_PREFIX}" == "rocm-preview" ]]; then
             THEROCK_INDEX_URL="https://nightly.repo.amd.com/rocm/core/whl-next/"
             ROCM_VERSION=$(tr -d '[:space:]' < "${TOPDIR}/.ci/docker/ci_commit_pins/rocm-preview.txt")
-            # The 10.3 preview runtime reports gfx1250-strict, a separate offload target
-            # whose libraries ship inside device-gfx1250. Stable 10.1 and 10.2 do not.
-            PYTORCH_ROCM_ARCH="${PYTORCH_ROCM_ARCH};gfx1250-strict"
-            DOCKER_GPU_BUILD_ARG=""
-            DOCKER_GPU_BUILD_ARGS=(
-                --build-arg "ROCM_VERSION=${ROCM_VERSION}"
-                --build-arg "PYTORCH_ROCM_ARCH=${PYTORCH_ROCM_ARCH}"
-                --build-arg "DEVTOOLSET_VERSION=${DEVTOOLSET_VERSION}"
-                --build-arg "THEROCK_INDEX_URL=${THEROCK_INDEX_URL}"
-            )
+        elif [[ "${ROCM_VERSION}" == "10.3" ]]; then
+            # Release candidate; drop this branch once 10.3 is on the stable index.
+            ROCM_VERSION="10.3.0rc0"
+            # The rc aggregated whl-next alias is missing gfx1170/gfx1171; use core/ for this rc.
+            THEROCK_INDEX_URL="https://rc.repo.amd.com/rocm/core/whl-next/"
         else
             THEROCK_INDEX_URL="https://stable.repo.amd.com/rocm/whl-next/"
-            DOCKER_GPU_BUILD_ARG="--build-arg ROCM_VERSION=${ROCM_VERSION} --build-arg PYTORCH_ROCM_ARCH=${PYTORCH_ROCM_ARCH} --build-arg DEVTOOLSET_VERSION=${DEVTOOLSET_VERSION} --build-arg THEROCK_INDEX_URL=${THEROCK_INDEX_URL}"
         fi
+        # 10.3+ adds the gfx117x iGPU targets and gfx1250-strict, a separate offload target
+        # whose libraries ship in device-gfx1250. Once every ROCM_ARCHES entry (and the
+        # preview pin) is >= 10.3, drop this check and fold them into the base list.
+        IFS=. read -r ROCM_MAJOR ROCM_MINOR _ <<< "${ROCM_VERSION}"
+        if (( ROCM_MAJOR * 100 + ROCM_MINOR >= 1003 )); then
+            PYTORCH_ROCM_ARCH="${PYTORCH_ROCM_ARCH};gfx1170;gfx1171;gfx1250-strict"
+        fi
+        DOCKER_GPU_BUILD_ARG=""
+        DOCKER_GPU_BUILD_ARGS=(
+            --build-arg "ROCM_VERSION=${ROCM_VERSION}"
+            --build-arg "PYTORCH_ROCM_ARCH=${PYTORCH_ROCM_ARCH}"
+            --build-arg "DEVTOOLSET_VERSION=${DEVTOOLSET_VERSION}"
+            --build-arg "THEROCK_INDEX_URL=${THEROCK_INDEX_URL}"
+        )
         ;;
     manylinux2_28-builder:xpu)
         TARGET=xpu_final

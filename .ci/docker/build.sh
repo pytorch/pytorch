@@ -200,8 +200,9 @@ case "$tag" in
   pytorch-linux-jammy-rocm-n-py3 | pytorch-linux-jammy-rocm-n-py3-benchmarks | pytorch-linux-noble-rocm-n-py3.11)
     ANACONDA_PYTHON_VERSION=3.11
     GCC_VERSION=13
-    ROCM_VERSION=10.2
-    THEROCK_INDEX_URL="https://stable.repo.amd.com/rocm/whl-next/"
+    ROCM_VERSION=10.3.0rc0
+    # The rc aggregated whl-next alias is missing gfx1170/gfx1171; use core/ for this rc.
+    THEROCK_INDEX_URL="https://rc.repo.amd.com/rocm/core/whl-next/"
     TRITON=yes
     KATEX=yes
     if [[ $tag =~ "benchmarks" ]]; then

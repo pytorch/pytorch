@@ -46,7 +46,7 @@ CUDA_ARCHES_CUDNN_VERSION = {
     "13.5": "9",
 }
 
-ROCM_ARCHES = ["10.1", "10.2"]
+ROCM_ARCHES = ["10.2", "10.3"]
 
 
 class RocmPreviewLane(NamedTuple):
@@ -57,11 +57,11 @@ class RocmPreviewLane(NamedTuple):
 # Preview is a stable channel, not a version; keep its external names together.
 ROCM_PREVIEW = RocmPreviewLane(arch="preview", channel="rocm-preview")
 ROCM_PREVIEW_ARCHES = [ROCM_PREVIEW.arch]
-# Matches PYTORCH_ROCM_ARCH in .ci/docker/manywheel/build.sh, except that the
-# preview build also adds gfx1250-strict, which has no device-* extra (its
-# libraries ship in device-gfx1250). Preview's device-all also pulls targets
+# Matches the 10.3+ PYTORCH_ROCM_ARCH in .ci/docker/manywheel/build.sh, except for
+# gfx1250-strict, which has no device-* extra (its libraries ship in
+# device-gfx1250). Preview's device-all also pulls targets
 # torch is not built for, e.g. gfx900.
-ROCM_PREVIEW_DEVICES = "gfx908;gfx90a;gfx942;gfx950;gfx1030;gfx1100;gfx1101;gfx1102;gfx1103;gfx1200;gfx1201;gfx1150;gfx1151;gfx1250"
+ROCM_PREVIEW_DEVICES = "gfx908;gfx90a;gfx942;gfx950;gfx1030;gfx1100;gfx1101;gfx1102;gfx1103;gfx1200;gfx1201;gfx1150;gfx1151;gfx1250;gfx1170;gfx1171"
 
 XPU_ARCHES = ["xpu"]
 
@@ -135,8 +135,9 @@ PYTORCH_EXTRA_INSTALL_REQUIREMENTS = {
         ),
     },
     # dependency on latest patch version for (major, minor)
-    "10.1": ("rocm[libraries,device-all]==10.1.*"),
     "10.2": ("rocm[libraries,device-all]==10.2.*"),
+    # release candidate; switch to ==10.3.* once 10.3 is released
+    "10.3": ("rocm[libraries,device-all]==10.3.0rc0"),
     # binary_populate_env.sh appends ==<pin> at build time, so pin bumps
     # don't change generated workflows.
     ROCM_PREVIEW.arch: (
