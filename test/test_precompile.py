@@ -4804,6 +4804,7 @@ import torch
 from torch._dynamo.aot_compile_types import GraphModuleSerializableCallable
 from torch._dynamo.backends.common import aot_autograd
 from torch._dynamo.backends.debugging import AOTEagerOutputCode
+from torch._functorch.aot_autograd import aot_module_simplified
 from torch.fx.graph import _BoxedCodeGen
 
 SCALE = 2
@@ -5047,9 +5048,17 @@ def wrapping_backend(gm, example_inputs):
     return lambda *args: compiled(*args)
 
 
+def aot_module_backend(gm, example_inputs):
+    return aot_module_simplified(gm, example_inputs, fw_compiler=output_code_compiler)
+
+
 def functools_wraps_backend(gm, example_inputs):
     compiled = output_code_backend(gm, example_inputs)
     return functools.wraps(compiled)(lambda *args: compiled(*args))
+
+
+def disabled_wraps_backend(gm, example_inputs):
+    return torch._dynamo.disable(functools_wraps_backend(gm, example_inputs))
 """
 
 _GOLDEN_LOADER = """
@@ -6486,6 +6495,7 @@ class TestPrecompileDynamoCapture(TestCase):
     _CUSTOM_BACKENDS = [
         "aot_eager",
         "output_code_backend",
+        "aot_module_backend",
         "self_serializing_backend",
         "self_serializing_aot_backend",
     ]
@@ -6493,16 +6503,18 @@ class TestPrecompileDynamoCapture(TestCase):
     @skipIfCrossRef
     @parametrize("backend", _CUSTOM_BACKENDS)
     def test_a_custom_backend_is_served_in_a_fresh_process(self, backend):
-        # A registered name, an AOTAutograd backend whose compiler returns an
-        # OutputCode, and backends that return a SerializableCallable, the last
-        # after compiling the graph through AOTAutograd too.
+        # A registered name, AOTAutograd backends whose compiler returns an
+        # OutputCode (aot_autograd(...) and a function calling
+        # aot_module_simplified), and backends that return a SerializableCallable,
+        # the last after compiling the graph through AOTAutograd too.
         step = self.mod.step
         with self._capture(step, backend=getattr(self.mod, backend, backend)) as cap:
             y2 = cap(self.model, self.x2, scale=2.0)
             y3 = cap(self.model, self.x3)
         self.assertEqual(y2, step(self.model, self.x2, scale=2.0))
         self.assertEqual(y3, step(self.model, self.x3))
-        # A callable is recorded under its qualified name.
+        # A function is recorded under its qualified name and another callable
+        # under its type's.
         recorded = {
             "aot_eager": "aot_eager",
             "output_code_backend": "torch._dynamo.backends.common.AotAutograd",
@@ -6515,7 +6527,7 @@ class TestPrecompileDynamoCapture(TestCase):
         if backend != "aot_eager":
             # The serving process ran what the backend returned, each call's
             # two graphs, and compiled nothing.
-            ran = "ran" if backend == "output_code_backend" else "ran callable"
+            ran = "ran callable" if "self_serializing" in backend else "ran"
             self.assertIn(f"backend events {[ran] * 4}", stdout)
 
     @skipIfCrossRef
@@ -6532,7 +6544,9 @@ class TestPrecompileDynamoCapture(TestCase):
             self.assertIsNone(cap(self.model, self.x2))
         self.assertEqual(self.model.lin.weight.grad, grads["lin.weight"])
         stdout = self._serve_in_fresh_process([((self.x2,), {}, None)], grads)
-        self.assertNotIn("'compiled'", stdout)
+        if backend != "aot_eager":
+            # The saved forward and backward ran, and nothing compiled.
+            self.assertIn(f"backend events {['ran'] * 2}", stdout)
 
     @skipIfCrossRef
     @torch._dynamo.config.patch(nested_graph_breaks=False)
@@ -6563,7 +6577,8 @@ class TestPrecompileDynamoCapture(TestCase):
                 cap(self.model, self.x2)
         self.assertFalse(os.path.exists(self.artifact))
         # The AOTAutograd graph alone is not what a wrapping backend compiled.
-        for backend in (self.mod.wrapping_backend, self.mod.functools_wraps_backend):
+        for name in ("wrapping", "functools_wraps", "disabled_wraps"):
+            backend = getattr(self.mod, f"{name}_backend")
             with self.assertRaisesRegex(PrecompileError, "returned another callable"):
                 with self._capture(single, backend=backend) as cap:
                     cap(self.model, self.x2)

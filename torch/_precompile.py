@@ -4105,9 +4105,9 @@ def capture(
     saved graph unpickles has to be importable where the artifact is loaded.
     The kernel freezing and tuning described here apply to ``"inductor"`` only.
     A backend given by name is recorded under that name and a callable under
-    its qualified name, so ``load(..., allow_serve_time_compiles=True)`` takes
-    only a capture given a registered name, registered in the loading process
-    too.
+    its qualified name, or its type's when it has none, so
+    ``load(..., allow_serve_time_compiles=True)`` takes only a capture given a
+    registered name, registered in the loading process too.
 
     An ``"inductor"`` capture tunes every kernel while its graph lowers, since
     the artifact replays each kernel with one frozen config: Inductor's
