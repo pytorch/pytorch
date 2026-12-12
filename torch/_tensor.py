@@ -1654,18 +1654,6 @@ class Tensor(torch._C.TensorBase):
                 "Can't export tensors with layout other than torch.strided"
             )
 
-        # CUDA stream synchronization below uses the current CUDA device,
-        # rather than the device of the tensor being exported.
-        if (
-            self.device.type == "cuda"
-            and self.device.index != torch.cuda.current_device()
-        ):
-            raise BufferError(
-                "Can't export tensors on a different CUDA device index. "
-                f"Expected: {self.device.index}. "
-                f"Current device: {torch.cuda.current_device()}."
-            )
-
         if stream is not None and type(stream) is not int:
             # Stream pointers in CUDA/ROCm are uniquely numbered and can
             # be retrieved from their integer value.
@@ -1678,7 +1666,7 @@ class Tensor(torch._C.TensorBase):
             is_cuda = not is_rocm
 
             if stream is None or (is_rocm and stream == 0) or (is_cuda and stream == 1):
-                stream = torch.cuda.default_stream()
+                stream = torch.cuda.default_stream(self.device)
             else:
                 if is_cuda and stream == 2:
                     raise BufferError("per-thread default stream is not supported.")
@@ -1691,10 +1679,10 @@ class Tensor(torch._C.TensorBase):
                         f"unsupported stream on {device_str}: {stream}."
                     )
 
-                stream = torch.cuda.ExternalStream(stream)
+                stream = torch.cuda.ExternalStream(stream, device=self.device)
 
-            # Only synchronize on different streams
-            current_stream = torch.cuda.current_stream()
+            # Both producer and consumer streams belong to the tensor's CUDA device.
+            current_stream = torch.cuda.current_stream(self.device)
             if stream != current_stream:
                 event = torch.cuda.Event()
                 event.record(current_stream)

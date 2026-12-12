@@ -488,19 +488,35 @@ class TestTorchDlPackDevice(TestCase):
                 x.__dlpack__(stream=0)
 
     @skipMeta
-    @onlyCUDA
+    @onlyOn(["cuda", "xpu"])
     @deviceCountAtLeast(2)
     def test_dlpack_tensor_on_different_device(self, devices):
-        dev0, dev1 = devices[:2]
+        dev0, dev1 = map(torch.device, devices[:2])
+        x = make_tensor((5,), dtype=torch.float32, device=dev0)
 
-        with torch.device(dev0):
-            x = make_tensor((5,), dtype=torch.float32, device=dev0)
+        with torch.accelerator.device_index(dev1.index):
+            exported = from_dlpack(x)
+            self.assertEqual(torch.accelerator.current_device_index(), dev1.index)
+        self.assertEqual(exported.device, dev0)
+        self.assertEqual(exported.data_ptr(), x.data_ptr())
 
-        with self.assertRaisesRegex(
-            BufferError, r"Can't export tensors on a different CUDA device"
-        ):
-            with torch.accelerator.device_index(torch.device(dev1).index):
-                x.__dlpack__()
+    @onlyCUDA
+    @deviceCountAtLeast(2)
+    def test_dlpack_sync_on_tensor_device(self, devices):
+        dev0, dev1 = map(torch.device, devices[:2])
+        producer = torch.cuda.Stream(device=dev0)
+        consumer = torch.cuda.Stream(device=dev0)
+
+        with torch.cuda.stream(producer):
+            x = torch.full((5,), 3, device=dev0)
+            with torch.cuda.device(dev1):
+                capsule = x.__dlpack__(stream=consumer.cuda_stream)
+                self.assertEqual(torch.cuda.current_device(), dev1.index)
+        with torch.cuda.stream(consumer):
+            exported = from_dlpack(capsule)
+            result = exported.clone()
+        consumer.synchronize()
+        self.assertEqual(result, torch.full_like(x, 3))
 
     @skipMeta
     @onlyNativeDeviceTypes
