@@ -338,6 +338,9 @@ class TORCH_API Backend : public torch::CustomClassHolder {
             "Backend ", getBackendName(), " does not implement endCoalescing"));
   }
 
+  // Discard a coalescing window whose body failed.
+  virtual void cancelCoalescing() noexcept {}
+
   // Subclasses must override this method to return the backend name
   virtual const std::string getBackendName() const {
     TORCH_INTERNAL_ASSERT(false, "getBackendName is not implemented.");

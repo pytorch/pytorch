@@ -793,6 +793,7 @@ libtorch_cuda_distributed_extra_sources = [
     "torch/csrc/distributed/c10d/nccl2/ShrinkNCCL.cpp",
     "torch/csrc/distributed/c10d/nccl2/ReconfigureNCCL.cpp",
     "torch/csrc/distributed/c10d/nccl2/WindowNCCL.cpp",
+    "torch/csrc/distributed/c10d/nccl2/CoalescingNCCL.cpp",
     "torch/csrc/distributed/c10d/nccl2/ProcessGroupNCCLUtils.cpp",
     "torch/csrc/distributed/c10d/nccl2/ProcessGroupNCCLBackend.cpp",
     "torch/csrc/distributed/c10d/ProcessGroupUCC.cpp",

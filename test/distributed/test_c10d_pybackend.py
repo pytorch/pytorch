@@ -790,11 +790,22 @@ class TestPyBackend(TestCase):
         group._end_coalescing(torch.device("cpu")).wait()
         self.assertEqual(backend.start_coalescing_count, 1)
         self.assertEqual(backend.end_coalescing_count, 1)
+        # No window is open, so cancelling has nothing to end.
+        group._cancel_coalescing(torch.device("cpu"))
+        self.assertEqual(backend.end_coalescing_count, 1)
+        # A Python backend cannot discard a window, so cancelling ends it.
+        group._start_coalescing(torch.device("cpu"))
+        group._cancel_coalescing(torch.device("cpu"))
+        self.assertEqual(backend.end_coalescing_count, 2)
 
         with dist._time_estimator(group, torch.device("cpu")) as estimator:
             self.assertTrue(backend.time_estimate_started)
         self.assertFalse(backend.time_estimate_started)
         self.assertEqual(estimator.estimated_time, 1.25)
+        with self.assertRaisesRegex(ValueError, "body failed"):
+            with dist._time_estimator(group, torch.device("cpu")):
+                raise ValueError("body failed")
+        self.assertFalse(backend.time_estimate_started)
 
         backend._set_sequence_number_for_group()
         self.assertEqual(backend._get_sequence_number_for_group(), 123)

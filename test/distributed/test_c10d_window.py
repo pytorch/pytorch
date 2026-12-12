@@ -324,6 +324,10 @@ class AbstractWindowTest:
             unrelated = torch.ones(16, dtype=torch.float, device=self.device)
         with self.assertRaisesRegex(RuntimeError, "mempool|MemPool"):
             win.tensor_register(unrelated)
+        # Registration waits for a collective, which a coalescing window defers.
+        with self.assertRaisesRegex(RuntimeError, "coalescing window"):
+            with dist._coalescing_manager(device=self.device):
+                win.tensor_register(plain)
         # Ops before registration must fail.
         with self.assertRaisesRegex(RuntimeError, "not registered"):
             win.put(plain, 0, 0, False)
