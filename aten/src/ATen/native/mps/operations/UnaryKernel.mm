@@ -25,7 +25,8 @@ static auto& lib = mps::MetalShaderLibrary::getBundledLibrary();
   REGISTER_DISPATCH(NAME##_stub, NAME##_kernel_mps)
 
 static void round_decimals_kernel(TensorIteratorBase& iter, int64_t decimals) {
-  lib.exec_unary_kernel(iter, "round_decimals", Scalar(decimals), ScalarType::Long);
+  const char* name = decimals < 0 ? "round_decimals_neg" : "round_decimals";
+  lib.exec_unary_kernel(iter, name, static_cast<float>(std::pow(10, std::abs(decimals))), ScalarType::Float);
 }
 
 static void pow_tensor_scalar_kernel(TensorIteratorBase& iter, const Scalar& exp_scalar) {
