@@ -424,7 +424,7 @@ class CustomOpDef:
         def stub(*args: object, **kwargs: object) -> object:
             from torch._dynamo.eval_frame import _disabled_wrapper
 
-            wrapper = _disabled_wrapper(fn, wrapping=False)
+            wrapper = _disabled_wrapper(fn, wrapping=False, explicit_signature=True)
             with self._backend_fns_lock:
                 if self._backend_fns.get(device_type) is stub:
                     self._backend_fns[device_type] = wrapper
