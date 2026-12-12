@@ -29,6 +29,7 @@ from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     largeTensorTest,
     onlyAccelerator,
+    skipCUDAIfRocm,
     skipMPS,
     TEST_WITH_ROCM,
 )
@@ -1106,6 +1107,7 @@ class TestOptimRenewed(TestCase):
 
     @onlyAccelerator
     @skipMPS
+    @skipCUDAIfRocm(msg="times out on MI350")
     @largeTensorTest("72GB")
     @serialTest()
     @optims(
