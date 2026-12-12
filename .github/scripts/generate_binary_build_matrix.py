@@ -34,7 +34,7 @@ CUDA_STABLE = "13.2"
 CUDA_ARCHES_FULL_VERSION = {
     "13.2": "13.2.2",
     "13.4": "13.4.3",
-    "13.5": "13.5.0",
+    "13.5": "13.5.1",
 }
 # CUDA versions that can only produce the runtime docker image. The devel image
 # apt-installs cuda-toolkit-<major>-<minor> from NVIDIA's repo.
@@ -119,7 +119,7 @@ PYTORCH_EXTRA_INSTALL_REQUIREMENTS = {
     },
     "13.5": {
         "linux": (
-            "cuda-toolkit[nvrtc,cudart,cupti,cufft,cusolver,cusparse,cublas,cufile,nvjitlink,nvtx]==13.5.0; platform_system == 'Linux' | "
+            "cuda-toolkit[nvrtc,cudart,cupti,cufft,cusolver,cusparse,cublas,cufile,nvjitlink,nvtx]==13.5.1; platform_system == 'Linux' | "
             "cuda-bindings>=13.0.3,<14; platform_system == 'Linux' and python_version < '3.15' | "
             "cupti-python==13.5.0; platform_system == 'Linux' and python_version < '3.15' | "
             "nvidia-cudnn-cu13==9.28.1.4; platform_system == 'Linux' | "
@@ -171,7 +171,7 @@ PYTORCH_EXTRA_INSTALL_REQUIREMENTS = {
         "tcmlib==1.6.0 | "
         "umf==1.2.0 | "
         "intel-pti==1.2.1 | "
-        "pyzes==0.1.3; platform_system == 'Linux' and platform_machine == 'x86_64'"
+        "pyzes==0.1.5; platform_system == 'Linux' and platform_machine == 'x86_64'"
     ),
 }
 
@@ -507,16 +507,6 @@ def generate_wheels_matrix(
                 arch_version == ROCM_PREVIEW.arch
                 and python_version not in ROCM_PREVIEW_PYTHON_VERSIONS
             ):
-                continue
-
-            # TODO: Enable Python 3.15 on linux-s390x.
-            if os not in [
-                "linux",
-                "linux-aarch64",
-                "windows",
-                "windows-arm64",
-                "macos-arm64",
-            ] and (python_version == "3.15" or python_version == "3.15t"):
                 continue
 
             # CUDA wheels require PYTORCH_EXTRA_INSTALL_REQUIREMENTS
