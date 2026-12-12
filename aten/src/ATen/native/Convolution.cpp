@@ -216,6 +216,9 @@ template <typename T>
 template <typename T>
 static bool check_cudnn_depthwise_workload_with_filter(const at::Tensor& input, T stride, const at::Tensor& weight) {
   // 1D conv
+  // TODO: route fp16 1D convs with W >= 256 and 2 <= kW <= 8 to conv_depthwise2d's 1D fast
+  // path: 2.7x faster fwd+bwd than cuDNN at [1, 4096, 8192] kW=4 on GB300, but 1.26x slower
+  // at [4, 4096, 256] kW=2, so it first needs a W threshold benchmarked on more GPUs.
   if(at::symint::size<T>(input, 2) == 1 && stride == 1){
     return true;
   }
