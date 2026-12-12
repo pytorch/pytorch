@@ -1,0 +1,30 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * All rights reserved.
+ *
+ * This source code is licensed under the BSD-style license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+// Minimal Perfetto TrackEvent stub — exists only so
+// `kineto_track_event.proto` can declare its `extend
+// perfetto.protos.TrackEvent { ... }` extension without dragging in
+// the full upstream `track_event.proto` (and its transitive dep
+// graph). At trace time the runtime only needs to know that field
+// 3092 on `perfetto.protos.TrackEvent` carries a `KinetoActivity`
+// payload — the rest of TrackEvent's body is irrelevant to our
+// extension descriptor.
+
+syntax = "proto2";
+package perfetto.protos;
+
+message TrackEvent {
+  // PyTorch's 50-field slice (3050-3099) of upstream Perfetto's
+  // TrackEvent extension range (3000-9899), documented in
+  // protos/perfetto/trace/track_event/track_event.proto. Restricting the
+  // stub to PyTorch's slice prevents protoc from accepting colliding
+  // field numbers outside 3050-3099 (such as Perfetto's own GpuTrackEvent
+  // fields at 3000-3001). We currently consume one slot (3092) via
+  // kineto_track_event.proto's extend block.
+  extensions 3050 to 3099;
+}
