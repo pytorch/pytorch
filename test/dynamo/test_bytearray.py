@@ -1947,6 +1947,112 @@ class ByteArrayTest(torch._dynamo.test_case.TestCase):
             )
             self.assertEqual(value, expected)
 
+    @make_dynamo_test
+    def test_reverse(self):
+        b = self.type2test(b"hello")
+        alias = b
+        it = iter(b)
+        next(it)
+        self.assertEqual(b.reverse(), None)
+        self.assertEqual(b, b"olleh")
+        self.assertIs(alias, b)
+        self.assertEqual(alias, b"olleh")
+        self.assertEqual(bytes(list(it)), b"lleh")
+        b.append(ord("1"))
+        b.reverse()
+        self.assertEqual(b, b"1hello")
+        with self.assertRaisesRegex(TypeError, "takes no arguments"):
+            b.reverse(1)
+        with self.assertRaisesRegex(TypeError, "takes no keyword arguments"):
+            b.reverse(x=1)
+        self.assertEqual(b, b"1hello")
+        b = self.type2test()
+        b.reverse()
+        self.assertEqual(b, b"")
+
+    @make_dynamo_test
+    def test_copy(self):
+        b = self.type2test(b"abc")
+        c = b.copy()
+        self.assertIs(type(c), bytearray)
+        self.assertEqual(c, b"abc")
+        self.assertIsNot(b, c)
+        c.append(ord("d"))
+        self.assertEqual(b, b"abc")
+        b.reverse()
+        self.assertEqual(b, b"cba")
+        self.assertEqual(c, b"abcd")
+        self.assertEqual(self.type2test().copy(), b"")
+        with self.assertRaisesRegex(TypeError, "takes no arguments"):
+            b.copy(1)
+        with self.assertRaisesRegex(TypeError, "takes no keyword arguments"):
+            b.copy(x=1)
+
+    def test_input_bytearray_copy(self):
+        @torch.compile(backend="eager", fullgraph=True)
+        def f(a, x):
+            c = a.copy()
+            c.reverse()
+            c.append(ord("!"))
+            a.append(ord("d"))
+            return c, c, x + 1
+
+        x = torch.ones(1)
+        # The second input checks that the copied bytes are guarded.
+        for data in (b"abc", b"xyz"):
+            a = bytearray(data)
+            c, c2, y = f(a, x)
+            self.assertEqual(c, data[::-1] + b"!")
+            self.assertIs(c, c2)
+            self.assertEqual(a, data + b"d")
+            self.assertEqual(y, x + 1)
+
+    def test_reverse_existing_bytearray_with_export(self):
+        def f(value, tensor):
+            value.reverse()
+            return tensor + 1
+
+        def run(fn):
+            value = bytearray(b"\x01\x02\x03")
+            tensor = torch.frombuffer(value, dtype=torch.uint8)
+            return fn(value, tensor), value
+
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.Unsupported,
+            "Dynamo does not know how to trace method `reverse` of class `bytearray`",
+        ):
+            run(torch.compile(f, backend="eager", fullgraph=True))
+        # The tensor shares the buffer, so the graph must read the new bytes.
+        self.assertEqual(run(torch.compile(f, backend="eager")), run(f))
+
+    def test_reverse_copy_subclass(self):
+        class Sub(bytearray):
+            pass
+
+        def reverse(value, x):
+            return value.reverse(), x + 1
+
+        def copy(value, x):
+            return value.copy(), x + 1
+
+        def unbound_reverse(value, x):
+            return bytearray.reverse(value), x + 1
+
+        def unbound_copy(value, x):
+            return bytearray.copy(value), x + 1
+
+        x = torch.ones(1)
+        for f in (reverse, copy, unbound_reverse, unbound_copy):
+            value, expected = Sub(b"abc"), Sub(b"abc")
+            out, y = torch.compile(f, backend="eager")(value, x)
+            expected_out, expected_y = f(expected, x)
+            self.assertEqual(out, expected_out)
+            # Like CPython, copy() of a subclass returns a plain bytearray.
+            self.assertIs(type(out), type(expected_out))
+            self.assertEqual(y, expected_y)
+            self.assertIs(type(value), Sub)
+            self.assertEqual(value, expected)
+
     def test_repr(self):
         @torch.compile(backend="eager")
         def fn():
