@@ -1,5 +1,7 @@
 # Owner(s): ["module: dynamo"]
 
+import collections
+import logging
 import unittest
 from collections import namedtuple
 from dataclasses import dataclass
@@ -1324,6 +1326,77 @@ class TreeMapWithPathCompileTests(TestCase):
         self.assertIsInstance(result["obj"], MyObj)
         self.assertEqual(result["obj"].val, 84)
         self.assertTrue(torch.allclose(result["tensor"], torch.ones(2) + 1))
+
+    @parametrize_pytree_module_with_path
+    def test_fallback_subtree_keeps_root_keypath(
+        self, pytree_name: str, pytree
+    ) -> None:
+        """A subtree that falls back to tracing still sees keypaths from the root."""
+        tree = [torch.ones(2), collections.deque([torch.zeros(2)])]
+
+        def fn(arg):
+            return pytree.tree_map_with_path(lambda kp, x: (kp, x + 1), arg)
+
+        expected = fn(tree)
+        result = torch.compile(fn, backend="eager", fullgraph=True)(tree)
+        self.assertEqual(expected[0][0], result[0][0])
+        self.assertEqual(expected[1][0][0], result[1][0][0])
+        _assert_trees_allclose(self, expected, result)
+
+    def test_optree_none_is_internal_node(self) -> None:
+        """optree.tree_map_with_path does not call map_fn on None by default."""
+        _require_optree(self)
+
+        def fn(x):
+            return optree.tree_map_with_path(
+                lambda kp, v: "mapped" if v is None else v + 1, [x, None]
+            )
+
+        x = torch.ones(2)
+        result = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertIsNone(result[1])
+        self.assertEqual(result[0], x + 1)
+
+    def test_optree_keypaths_match_eager(self) -> None:
+        """optree passes raw keys, not torch.utils._pytree key entries."""
+        _require_optree(self)
+
+        def fn(x):
+            return optree.tree_map_with_path(
+                lambda kp, v: (kp, v + 1), {"a": [x, x], "b": (x,)}
+            )
+
+        x = torch.ones(2)
+        expected = fn(x)
+        result = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        for key in ("a", "b"):
+            for (ekp, ev), (rkp, rv) in zip(expected[key], result[key]):
+                self.assertEqual(ekp, rkp)
+                self.assertEqual(ev, rv)
+
+    def test_symint_leaf_skips_fallback(self) -> None:
+        """SymInt leaves are mapped directly instead of tracing the real tree_map."""
+
+        def fn(x):
+            return python_pytree.tree_map_with_path(lambda kp, v: v * 2, [x, x.size(0)])
+
+        log_records = []
+        handler = logging.Handler()
+        handler.emit = log_records.append
+        logger = logging.getLogger("torch._dynamo.variables.base")
+        old_level = logger.level
+        logger.setLevel(logging.DEBUG)
+        logger.addHandler(handler)
+        self.addCleanup(logger.removeHandler, handler)
+        self.addCleanup(logger.setLevel, old_level)
+
+        x = torch.ones(3)
+        torch._dynamo.mark_dynamic(x, 0)
+        result = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertEqual(result, fn(x))
+        self.assertFalse(
+            any("fastpath fallback" in r.getMessage() for r in log_records)
+        )
 
 
 if __name__ == "__main__":  # pragma: no cover
