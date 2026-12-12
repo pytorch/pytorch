@@ -68,9 +68,9 @@ inductor_fallback_ops = {}
 aten_shimified_ops = {}
 """
 
-    def _check(self, current_src, base_src, current_version=(2, 13, 0)):
+    def _check(self, current_src, base_src, current_version=(2, 13, 0), suffix=".py"):
         """Helper: write current_src to a temp file, run check_file with mocks."""
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False) as f:
+        with tempfile.NamedTemporaryFile(mode="w", suffix=suffix, delete=False) as f:
             f.write(current_src)
             f.flush()
             temp_file = f.name
@@ -84,6 +84,22 @@ aten_shimified_ops = {}
                 return_value=current_version,
             ):
                 return check_file(temp_file)
+
+    def test_backend_symbol_versions(self):
+        decl = "AOTI_TORCH_EXPORT AOTITorchError aoti_torch_cuda_foo(void);\n"
+        gated = f"#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_13_0\n{decl}#endif\n"
+        for old, new, expected in [
+            ("", gated, []),
+            (decl, decl, []),
+            ("", decl, ["missing-version-on-new-op"]),
+            ("", gated.replace("2_13", "2_12"), ["wrong-version-on-new-op"]),
+            (decl, "", ["removed-shim"]),
+            (decl, gated, ["op-version-modified"]),
+            (gated, decl, ["op-version-modified"]),
+        ]:
+            with self.subTest(old=old, new=new):
+                errors = self._check(new, old, suffix=".h")
+                self.assertEqual([err.name for err in errors], expected)
 
     def test_missing_version_on_new_op(self):
         current = """

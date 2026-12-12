@@ -2109,6 +2109,7 @@ command = [
 code = 'GENERATED_SHIMS_VERSION'
 include_patterns = [
     'torchgen/aoti/fallback_ops.py',
+    'torch/csrc/inductor/aoti_torch/generated/c_shim_*.h',
 ]
 command = [
     'python3',
