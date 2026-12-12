@@ -397,15 +397,17 @@ class _CapturedBackends:
         for backend_id in sorted(entry.backend_ids):
             artifact = self._artifacts.get(backend_id)
             backend = self._package.cached_backends.get(backend_id)
-            if artifact is None and backend is not None:
+            if isinstance(backend, SerializableCallable):
+                # What the backend returned, over a graph AOTAutograd filed
+                # while the backend compiled.
+                artifact = SerializableCallableCacheArtifact(backend_id, backend)
+            elif artifact is None and backend is not None:
                 # An eager "backend" is an fx graph with no compiled artifact of
                 # its own, and output_graph short-circuits an empty graph to
                 # noop_graph_call without filing anything under its id, which
                 # the bytecode still names; both are carried as-is.
                 if self._backend_name == "eager" or backend is noop_graph_call:
                     artifact = EagerCacheArtifact(key=backend_id, content=backend)
-                elif isinstance(backend, SerializableCallable):
-                    artifact = SerializableCallableCacheArtifact(backend_id, backend)
             if artifact is None:
                 missing.append(backend_id)
             else:
@@ -422,13 +424,24 @@ class _CapturedBackends:
                 f"precompile captured {len(entry.backend_ids)} backend graph(s) but "
                 f"{len(missing)} of them recorded no serializable artifact: "
                 f"{missing}. A graph reaches the artifact through the AOTAutograd "
-                "cache (bundled_autograd_cache); one that cache bypassed, or that "
-                f"was compiled without it, cannot be served. {hint}"
+                "cache (bundled_autograd_cache) or as the SerializableCallable its "
+                f"backend returned; one with neither cannot be served. {hint}"
             )
         if self._backend_name != "inductor":
-            for backend_id, artifact in collected.items():
+            for backend_id in entry.backend_ids:
+                artifact = collected[str(backend_id)]
                 if not isinstance(artifact, BundledAOTAutogradCacheArtifact):
                     continue
+                returned = self._package.cached_backends.get(backend_id)
+                if getattr(returned, "serialize", None) is None:
+                    # AOTAutograd's compiled function carries its serializer. The
+                    # artifact holds that function alone, not a wrapper around it.
+                    raise PackageError(
+                        f"the {self._backend_name!r} backend compiled graph "
+                        f"{backend_id} through AOTAutograd but returned another "
+                        "callable, which the artifact would leave out. Return "
+                        "the callable the AOTAutograd backend returns."
+                    )
                 compiled = (artifact.content.compiled_fw, artifact.content.compiled_bw)
                 if any(isinstance(c.result, CompiledFxGraph) for c in compiled if c):
                     # Freezing and loading Inductor's kernels is set up from the
@@ -485,17 +498,9 @@ class PrecompileSession(Generic[_P, _R]):
             self._options = backend.config
             _check_capture_options(backend.config)
         else:
-            from .backends import registry
-
-            registry._lazy_import()
-            names = [n for n, fn in registry._COMPILER_FNS.items() if fn is backend]
-            if names:
-                # A registered backend is the same one by object as by name.
-                self._backend_name = names[0]
-            else:
-                # Qualified, so a custom backend is never taken for a built-in one.
-                named = backend if hasattr(backend, "__qualname__") else type(backend)
-                self._backend_name = f"{named.__module__}.{named.__qualname__}"
+            # Qualified, so a callable is never taken for a registered backend.
+            named = backend if hasattr(backend, "__qualname__") else type(backend)
+            self._backend_name = f"{named.__module__}.{named.__qualname__}"
         # What every captured call holds torch._inductor.config to, read here (the
         # options over the ambient config). cudagraph_trees decides whether a graph
         # can compile for CUDA graphs and, at load, how it is wrapped, so one value
