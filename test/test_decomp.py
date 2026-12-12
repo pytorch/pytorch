@@ -20,7 +20,11 @@ from torch._export.utils import _is_cia_op
 from torch._ops import DispatchKey
 from torch._subclasses import FakeTensorMode
 from torch.testing import make_tensor
-from torch.testing._internal.common_cuda import SM70OrLater, TEST_CUDA, tf32_off
+from torch.testing._internal.common_cuda import (
+    PLATFORM_SUPPORTS_TRITON,
+    TEST_CUDA,
+    tf32_off,
+)
 from torch.testing._internal.common_device_type import (
     dtypes,
     instantiate_device_type_tests,
@@ -38,6 +42,7 @@ from torch.testing._internal.common_utils import (
     decorateIf,
     HardwareClassification,
     is_iterable_of_tensors,
+    IS_WINDOWS,
     parametrize,
     run_tests,
     skipIfCrossRef,
@@ -1856,10 +1861,10 @@ class DecompOneOffTests(TestCase):
                 )
             )
             actual_res = decomposed_res[0]
-            # Output has form (N, H, L, E), but should be continuous on (L, N, H, E)
-            # in order for subsequent view(L * N, H * E) to be valid.
-            # So permute(2, 0, 1, 3) before checking that tensor is contiguous
-            self.assertTrue(actual_res.permute(2, 0, 1, 3).is_contiguous())
+            # Native CPU flash attention allocates empty_like(query).
+            self.assertEqual(
+                actual_res.stride(), torch.empty_like(query_layer).stride()
+            )
 
             eager_res = op(
                 query_layer,
@@ -1871,6 +1876,44 @@ class DecompOneOffTests(TestCase):
             )
 
             self.assertTrue(torch.allclose(actual_res, eager_res, atol=atol, rtol=rtol))
+
+    @onlyCPU
+    @parametrize(
+        "make_query",
+        [
+            subtest(lambda randn: randn(2, 3, 4, 8), name="contiguous"),
+            subtest(lambda randn: randn(4, 2, 3, 8).permute(1, 2, 0, 3), name="mha"),
+            subtest(lambda randn: randn(2, 4, 3, 8).transpose(1, 2), name="bert"),
+        ],
+    )
+    def test_cpu_flash_attention_output_layout(self, device, make_query):
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        def randn(*shape):
+            return torch.randn(*shape, device=device, dtype=torch.double)
+
+        query = make_query(randn).requires_grad_()
+        key = torch.randn_like(query, requires_grad=True)
+        value = torch.randn_like(query, requires_grad=True)
+        inputs = (query, key, value)
+        decompose = (
+            torch._decomp.decompositions.scaled_dot_product_flash_attention_for_cpu
+        )
+        expected = aten._scaled_dot_product_flash_attention_for_cpu(*inputs)[0]
+        actual = decompose(*inputs)[0]
+        self.assertEqual(actual, expected)
+        self.assertEqual(actual.stride(), expected.stride())
+
+        with FakeTensorMode() as mode:
+            fake_inputs = tuple(mode.from_tensor(x) for x in inputs)
+            fake_actual = decompose(*fake_inputs)[0]
+        self.assertEqual(fake_actual.stride(), expected.stride())
+
+        grad = torch.randn_like(expected)
+        self.assertEqual(
+            torch.autograd.grad(actual, inputs, grad),
+            torch.autograd.grad(expected, inputs, grad),
+        )
 
     @onlyCPU
     def test_native_layer_norm_cpu_decomp(self, device):
@@ -1898,7 +1941,9 @@ class DecompOneOffTests(TestCase):
             self.assertEqual(o_ref.dtype, o.dtype)
 
     @onlyAccelerator
-    @unittest.skipIf(TEST_CUDA and not SM70OrLater, "triton requires CUDA with SM>=7.0")
+    @unittest.skipIf(
+        TEST_CUDA and not PLATFORM_SUPPORTS_TRITON, "triton requires CUDA with SM>=7.0"
+    )
     def test_rms_norm_decomp_cuda(self, device):
         @torch.compile
         def rms_norm_sinh(a, b, c):
@@ -1918,10 +1963,11 @@ class DecompOneOffTests(TestCase):
 
         # check RMSNorm was fused with sinh
         self.assertTrue("triton_per_fused__fused_rms_norm_sinh" in generated_codes[0])
-        self.assertTrue(
-            "triton_per_fused__fused_rms_norm__fused_rms_norm_backward_cosh_mul"
-            in generated_codes[1]
-        )
+        bw_name = "triton_per_fused__fused_rms_norm__fused_rms_norm_backward_cosh_mul"
+        if IS_WINDOWS:
+            # Inductor caps long fused kernel names on Windows (MAX_PATH).
+            bw_name = bw_name[: len("triton_per_") + 41]
+        self.assertTrue(bw_name in generated_codes[1])
 
     @onlyAccelerator
     @skipIfCrossRef
