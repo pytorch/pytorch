@@ -338,7 +338,8 @@ static c10::DispatchKeySet pyobject_dispatch_compute_keyset(
 //
 // This happens in torch::jit::toIValue in
 // torch/csrc/jit/python/pybind_utils.cpp. Since we're trying to avoid
-// conversion to IValue, we have to manually implement normalization here.
+// conversion to IValue for Python kernels, we have to manually implement
+// normalization here.
 //
 // TODO(#187974): normalization is incomplete and will just return false which
 // leads to falling back to the C++ Dispatcher. We'll build out this path
@@ -356,6 +357,10 @@ static bool pyobject_dispatch_try_normalize_args(
     return false;
   }
   for (const auto i : c10::irange(static_cast<size_t>(nargs))) {
+    // Passed positionally, which the C++ Dispatcher rejects.
+    if (schema_args[i].kwarg_only()) {
+      return false;
+    }
     const auto& type = schema_args[i].real_type();
     if (type->kind() == c10::TypeKind::TensorType) {
       if (!THPVariable_Check(args[i])) {
@@ -719,6 +724,33 @@ static bool pyobject_dispatch_any_requires_grad(
   return false;
 }
 
+// The kernel for the dispatch key set is a C++ kernel, which needs IValues
+// anyway: convert the arguments here and call the Dispatcher, instead of going
+// back through the Python entry point. `args` are all of the operator's
+// arguments, in schema order, with no kwargs.
+static PyObject* pyobject_dispatch_call_cpp(
+    const c10::OperatorHandle& op,
+    PyObject* const* args,
+    Py_ssize_t nargs) {
+  const auto& schema = op.schema();
+  TORCH_INTERNAL_ASSERT_DEBUG_ONLY(
+      static_cast<size_t>(nargs) == schema.arguments().size());
+  torch::jit::Stack stack;
+  stack.reserve(nargs);
+  for (const auto i : c10::irange(nargs)) {
+    stack.push_back(torch::jit::argumentToIValue(schema, i, args[i]));
+  }
+  try {
+    pybind11::gil_scoped_release no_gil;
+    op.callBoxed(&stack);
+  } catch (const py::builtin_exception& e) {
+    // A torch::jit::JITException still becomes a RuntimeError here, where
+    // redispatch_boxed raised torch.jit.Error.
+    pyobject_dispatch_raise(e);
+  }
+  return torch::jit::createPyObjectForStack(std::move(stack)).release().ptr();
+}
+
 template <typename Func>
 static PyObject* pyobject_dispatch_with_keyset(
     Func* self,
@@ -727,7 +759,10 @@ static PyObject* pyobject_dispatch_with_keyset(
     PyObject* const* args,
     Py_ssize_t nargs,
     PyObject* kwnames,
-    Py_ssize_t op_args_start) {
+    Py_ssize_t op_args_start,
+    // Whether `args` are all of the operator's arguments, in schema order, with
+    // no kwargs: a top-level call, which pyobject_dispatch_call_cpp can take.
+    bool all_args) {
   Py_ssize_t nkwargs = kwnames == nullptr ? 0 : PyTuple_GET_SIZE(kwnames);
   // TODO(#187974): Figure out why we need a special case to send the Python
   // key back to the C++ Dispatcher.
@@ -745,6 +780,9 @@ static PyObject* pyobject_dispatch_with_keyset(
   // If there's no Python kernel, call back to the C++ Dispatcher
   const auto* holder =
       kernel_function.template boxedKernelFunctor<PythonKernelHolder>();
+  if (holder == nullptr && all_args && !skip_torch_function) {
+    return pyobject_dispatch_call_cpp(*self->handle, args, nargs);
+  }
   if (holder == nullptr || holder->with_op()) [[unlikely]] {
     return pyobject_dispatch_call_redispatch_cpp(
         self->cpp_redispatch_fn,
@@ -767,7 +805,8 @@ static PyObject* pyobject_dispatch_with_keyset(
         args,
         nargs,
         kwnames,
-        op_args_start);
+        op_args_start,
+        all_args);
   }
   // Otherwise, just directly invoke the Python kernel.
   auto* kernel = holder->func(self->interpreter);
@@ -840,7 +879,14 @@ static PyObject* pyobject_dispatch_vectorcall(
     key_set = key_set.remove(c10::DispatchKey::Python);
   }
   return pyobject_dispatch_with_keyset(
-      self, key_set, skip_torch_function, op_args, nargs, kwnames, 0);
+      self,
+      key_set,
+      skip_torch_function,
+      op_args,
+      nargs,
+      kwnames,
+      0,
+      /*all_args=*/true);
   END_HANDLE_TH_ERRORS
 }
 
@@ -881,7 +927,8 @@ static PyObject* pyobject_redispatch_vectorcall(
     key_set = key_set.remove(c10::DispatchKey::Python);
   }
   return pyobject_dispatch_with_keyset(
-      self, key_set, skip_torch_function, args, nargs, kwnames, 1);
+      self, key_set, skip_torch_function, args, nargs, kwnames, 1,
+      /*all_args=*/false);
   END_HANDLE_TH_ERRORS
 }
 
