@@ -116,6 +116,14 @@ set_cublaslt_requested_algo_count() or
 PYTORCH_TUNABLEOP_CUBLASLT_REQUESTED_ALGO_COUNT, which defaults to 8. If this
 count is 1, only the top cuBLASLt heuristic candidate is available.
 
+A tuned cuBLASLt solution is only used if the current reduced-precision and
+split-K reduction settings
+(``torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction`` and
+``torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction``) allow
+its reduction scheme. Otherwise TunableOp warns once and falls back to the
+untuned implementation. To use tuned solutions under stricter settings, tune
+under those settings.
+
 Offline Tuning
 ==============
 
@@ -179,7 +187,10 @@ Tuning Context
 The behavior of TunableOp is currently manipulated through environment
 variables, the C++ interface of at::cuda::tunable::getTuningContext(), or the
 torch.cuda.tunable python interfaces. The environment variables take precedence
-over any setting you manipulate using the C++ or Python APIs.
+over any setting you manipulate using the C++ or Python APIs. In a process that
+uses managed TunableOp (see :func:`is_managed`), the settings that enable
+TunableOp, tuning, recording or a results file no longer apply: each call's
+binding decides whether TunableOp results are used.
 
 Environment Variable Interface
 ------------------------------
@@ -210,6 +221,7 @@ _DYN_BATCH_BIT = 1 << 3
 __all__ = [
     "enable",
     "is_enabled",
+    "is_managed",
     "tuning_enable",
     "tuning_is_enabled",
     "record_untuned_enable",
@@ -244,6 +256,25 @@ def enable(val: bool = True) -> None:
 def is_enabled() -> bool:
     r"""Returns whether the TunableOp feature is enabled."""
     return torch._C._cuda_tunableop_is_enabled()  # type: ignore[attr-defined]
+
+
+def is_managed() -> bool:
+    r"""Returns whether this process uses managed TunableOp.
+
+    .. warning::
+        Managed mode is experimental and may change without notice.
+
+    Managed mode is turned on from C++ by a serving process with
+    ``at::InitializeManagedTunableOp()`` and cannot be turned off. Once it is
+    on, each call's binding decides whether TunableOp results are used, and
+    :func:`is_enabled` reports the current thread's binding. The setters that
+    enable TunableOp, tuning, recording, wildcard fallback or a results file,
+    and the ``PYTORCH_TUNABLEOP_*`` environment variables with the same
+    effect, no longer apply to any call. :func:`read_file` still loads rows
+    into the process-wide table, which managed calls never read. Logging and
+    the variables that select rocBLAS or hipBLASLt candidates still apply.
+    """
+    return torch._C._cuda_tunableop_is_managed()  # type: ignore[attr-defined]
 
 
 def tuning_enable(val: bool = True) -> None:

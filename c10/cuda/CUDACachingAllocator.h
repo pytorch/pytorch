@@ -6,6 +6,7 @@
 #include <c10/cuda/CUDAGraphsC10Utils.h>
 #include <c10/cuda/CUDAMacros.h>
 #include <c10/cuda/CUDAStream.h>
+#include <c10/util/ArrayRef.h>
 #include <c10/util/Exception.h>
 #include <c10/util/Registry.h>
 
@@ -14,9 +15,11 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
 namespace c10 {
 
@@ -110,6 +113,66 @@ using OomRejectionObserver = std::function<void(
     size_t alloc_size,
     size_t total_allocated,
     size_t device_total)>;
+
+// The failed allocation that an AllocFailReclaimHook gets.
+struct ReclaimContext {
+  c10::DeviceIndex device;
+  // Stream of the failed allocation.
+  cudaStream_t stream;
+  // Requested size after rounding.
+  size_t requested_size;
+  // Bytes the allocator tried to reserve for the request.
+  size_t alloc_size;
+  // Bytes reserved on the device, all pools included.
+  size_t total_reserved;
+  // Cap from setMemoryFraction; empty when no cap is set.
+  std::optional<size_t> allowed_memory_maximum;
+  // Statistics of the device. Valid only during the hook call.
+  const DeviceStats* stats;
+  // Total memory of the device (cudaDeviceProp::totalGlobalMem).
+  size_t device_total_memory;
+  // True if the failed allocation is for the small pool.
+  bool is_small_pool;
+  // True if the failed allocation uses expandable segments.
+  bool is_expandable_segments_active;
+};
+
+// A free block of the default pool that the hook can ask the allocator to
+// release.
+struct ReclaimCandidate {
+  // Value to return from the hook. Valid only for this hook call.
+  size_t id;
+  // Stream that owns the block.
+  cudaStream_t stream;
+  // Size of the block in bytes.
+  size_t size;
+  // Bytes that the release gives back: the whole pages inside the block for
+  // an expandable segment, or size for an unsplit segment.
+  size_t reclaimable_bytes;
+  // Number of blocks that went back to the free pool of this device after
+  // this block. A larger value is an older free block.
+  size_t age;
+  bool is_expandable;
+  bool is_small_pool;
+  // True if releasing this block frees its whole segment.
+  bool is_whole_segment;
+};
+
+// Called when an allocation fails outside CUDA graph capture (memory cap or
+// device out of memory), before the allocator releases all cached blocks of
+// the default pool. The candidates come only from the default pool, also when
+// the failed allocation is for a private pool. Return the ids of the
+// candidates to release; invalid and duplicate ids are ignored. If
+// the released blocks free memory, the allocator retries the allocation once.
+// If the hook returns no ids, frees too little, or throws, the allocator falls
+// back to releasing all cached blocks. num_alloc_retries goes up by at most one
+// for each allocation.
+// The hook runs under the per-device allocator mutex. It must not take the GIL
+// and must not call into the caching allocator. It can run on several devices
+// at the same time.
+using AllocFailReclaimHook = std::function<std::vector<size_t>(
+    const ReclaimContext&,
+    c10::ArrayRef<ReclaimCandidate>)>;
 
 struct ShareableHandle {
   ptrdiff_t offset;
@@ -279,6 +342,15 @@ class CUDAAllocator : public DeviceAllocator {
   }
   virtual void attachOutOfMemoryObserver(OutOfMemoryObserver observer) = 0;
   virtual void attachOomRejectionObserver(OomRejectionObserver observer) = 0;
+  // Sets one AllocFailReclaimHook for all devices; nullptr removes it.
+  // Backends other than the native caching allocator ignore the hook.
+  virtual void setAllocFailReclaimHook(AllocFailReclaimHook hook) {
+    if (hook) {
+      TORCH_WARN_ONCE(
+          name(),
+          " does not support alloc-fail reclaim hooks; the hook is ignored.");
+    }
+  }
 
   // Attached AllocatorTraceTracker callbacks will be called while the
   // per-device allocator lock is held. Any additional locks taken from within
@@ -548,6 +620,11 @@ inline void attachOutOfMemoryObserver(OutOfMemoryObserver observer) {
 
 inline void attachOomRejectionObserver(OomRejectionObserver observer) {
   get()->attachOomRejectionObserver(std::move(observer));
+}
+
+// See CUDAAllocator::setAllocFailReclaimHook.
+inline void setAllocFailReclaimHook(AllocFailReclaimHook hook) {
+  get()->setAllocFailReclaimHook(std::move(hook));
 }
 
 inline void attachAllocatorTraceTracker(AllocatorTraceTracker tracker) {

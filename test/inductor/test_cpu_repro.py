@@ -22,6 +22,7 @@ from torch._C import FileCheck
 from torch._dynamo.testing import CompileCounterWithBackend, rand_strided
 from torch._dynamo.utils import same
 from torch._inductor import config, cpu_vec_isa, metrics, test_operators
+from torch._inductor.autotune_process import CppBenchmarkRequest
 from torch._inductor.codegen.cpp import (
     CppKernelProxy,
     CppOverrides,
@@ -7063,6 +7064,25 @@ class CPUReproTests(TestCase):
             fn,
             (torch.randn(1000), torch.rand(1000)),
         )
+
+    @requires_vectorization
+    @config.patch(
+        max_autotune=True,
+        max_autotune_gemm_backends="ATEN,CPP",
+    )
+    def test_bmm_template_export(self):
+        left = torch.randn(4, 8, 8)
+        right = torch.randn(4, 8, 8)
+        with patch.object(
+            CppBenchmarkRequest,
+            "make_run_fn",
+            autospec=True,
+            side_effect=CppBenchmarkRequest.make_run_fn,
+        ) as make_run_fn:
+            actual = torch.compile(torch.bmm, fullgraph=True)(left, right)
+            self.assertEqual(actual, torch.bmm(left, right), atol=1e-5, rtol=1e-5)
+
+        self.assertGreater(make_run_fn.call_count, 0)
 
     def test_max_autotune_bmm_omp_dynamic(self):
         try:

@@ -227,6 +227,15 @@ if [[ -d "${HF_CACHE}" ]]; then
 fi
 
 if [[ "$TEST_CONFIG" == 'default' ]]; then
+  if [[ "$BUILD_ENVIRONMENT" == *aarch64* && "$BUILD_ENVIRONMENT" == *cuda* ]]; then
+    # Cap Inductor compile-worker fan-out on the aarch64 CUDA (GB300) default jobs to
+    # the pod's 16-core CPU quota; the nested test container sees 140 CPUs, so the
+    # autotune precompile pool would default to 140 threads. See
+    # test_gb300_cutlass_backend for the measurements. The default shards have no
+    # CUTLASS checkout, so this now only bounds the Triton precompile pool and was not
+    # re-measured without CUTLASS. Same approach as the ROCm block above.
+    export TORCHINDUCTOR_COMPILE_THREADS=16
+  fi
   if [[ "$BUILD_ENVIRONMENT" == *rocm* ]]; then
     export HIP_VISIBLE_DEVICES=0
   else
@@ -460,14 +469,14 @@ test_editable() {
   python -m pip uninstall -y torch
   git submodule sync && git submodule update --init --recursive
   time WERROR=1 python -m pip install --no-build-isolation --no-deps -v -e .
-  sccache --show-stats || true
+  print_sccache_stats
   # From test/, where the checkout is not on sys.path: the Python sources must still come
   # from the checkout and the extension module from the install tree.
   (cd test && python -c 'import os, sys, torch; real = os.path.realpath; print(torch.__file__, torch._C.__file__); sys.exit(0 if real(torch.__file__) == real("../torch/__init__.py") and "/build/install/" in real(torch._C.__file__) else "torch is not installed editable")')
   # Suites that resolve installed files (helpers, cpp_extension, package data) plus the
-  # public-API import sweep. test_fx and test_license are here for #195891: the torchbind
-  # library is still found only through the build/lib fallback and the dist-info license
-  # test skips itself, so both start testing the layout once that issue is fixed.
+  # public-API import sweep. test_fx (torchbind test library) and test_license (dist-info
+  # licenses) exercise the lookups fixed for #195891 but would not fail if they regressed:
+  # find_library_location falls back to build/lib and the dist-info test skips itself.
   # The list is the point of the job, so TD must not trim it.
   export NO_TD=1
   time python test/run_test.py --include \
@@ -827,6 +836,7 @@ test_h100_symm_mem() {
   # Disable NVLink Switch features (not available on AWS H100 instances)
   export NVSHMEM_DISABLE_NVLS=1
   export NCCL_NVLS_ENABLE=0
+  python test/run_test.py --cpp --verbose -i cpp/CUDASymmetricMemoryPeerSetupTest
   _run_fabric_handle_tests
 }
 
@@ -850,6 +860,24 @@ test_h100_cutlass_backend() {
   git submodule update --init --depth 1 third_party/cutlass
   TORCHINDUCTOR_CUTLASS_DIR=$(realpath "./third_party/cutlass") python test/run_test.py --include inductor/test_cutlass_backend $PYTHON_TEST_EXTRA_OPTION --upload-artifacts-while-running
   TORCHINDUCTOR_CUTLASS_DIR=$(realpath "./third_party/cutlass") python test/run_test.py --include inductor/test_cutlass_evt $PYTHON_TEST_EXTRA_OPTION --upload-artifacts-while-running
+}
+
+# shellcheck disable=SC2086
+test_gb300_cutlass_backend() {
+  # CUTLASS backend tests for GB300 (aarch64 CUDA). Test jobs skip submodule checkout.
+  # TODO: also run inductor/test_cutlass_evt, as test_h100_cutlass_backend does; it
+  # accepts SM10x but has not been run on GB300 here.
+  git submodule update --init --depth 1 third_party/cutlass
+  # Cap Inductor compile-worker fan-out. The pod has a 16-core CPU quota and a 200 GB
+  # memory limit, but the nested test container sees the host CPU count (nproc=140) and
+  # a CPU quota is not reflected in os.sched_getaffinity(). The autotune precompile pool
+  # (get_num_workers() in select_algorithm.py) therefore defaults to 140 threads, so a
+  # max_autotune GEMM with the CUTLASS backend runs up to 140 concurrent nvcc compiles,
+  # each with cicc/cudafe++/cc1plus helpers of 2-3 GiB. That exceeds 200 GB and killed
+  # the default shards with exit 137 (on a GB300 node, one such test peaked at 328.6 GiB
+  # with 140 threads and 53.5 GiB with 16). 16 matches the CPU quota.
+  export TORCHINDUCTOR_COMPILE_THREADS=16
+  TORCHINDUCTOR_CUTLASS_DIR=$(realpath "./third_party/cutlass") python test/run_test.py --include inductor/test_cutlass_backend $PYTHON_TEST_EXTRA_OPTION --upload-artifacts-while-running
 }
 
 # shellcheck disable=SC2086
@@ -1061,15 +1089,6 @@ test_inductor_shard() {
     --include inductor/test_torchinductor inductor/test_torchinductor_opinfo inductor/test_aot_inductor inductor/test_cpu_select_algorithm \
     --shard "$1" "$NUM_TEST_SHARDS" \
     --verbose
-
-  # ROCm origami GEMM tests: rocm.origami / max_autotune are read once at config
-  # import (env-var-driven, see torch/_inductor/config.py); without these set
-  # before the process starts, the test_origami.py test class self-skips. Run
-  # only on shard 1 to avoid duplicate execution across shards.
-  if [[ "$BUILD_ENVIRONMENT" == *rocm* ]] && [[ "$1" -eq 1 ]]; then
-    TORCHINDUCTOR_MAX_AUTOTUNE=1 TORCHINDUCTOR_ORIGAMI=1 \
-      python test/run_test.py --include inductor/test_origami --verbose
-  fi
 }
 
 test_inductor_aoti_cpp() {
@@ -2213,6 +2232,8 @@ test_distributed() {
         MPICMD="${MPIEXEC} -np 2 $TORCH_BIN_DIR/ProcessGroupMPITest"
         eval "$MPICMD"
       fi
+      python test/run_test.py --cpp --verbose -i cpp/StoreExchangeTest
+      python test/run_test.py --cpp --verbose -i cpp/CUDASymmetricMemoryPeerSetupTest
     fi
     python test/run_test.py --cpp --verbose -i cpp/ProcessGroupGlooTest
     python test/run_test.py --cpp --verbose -i cpp/NCCLDevCommManagerTest
@@ -3117,6 +3138,8 @@ elif [[ "${TEST_CONFIG}" == "b200-symm-mem" ]]; then
   test_b200_symm_mem
 elif [[ "${TEST_CONFIG}" == h100_cutlass_backend ]]; then
   test_h100_cutlass_backend
+elif [[ "${TEST_CONFIG}" == gb300_cutlass_backend ]]; then
+  test_gb300_cutlass_backend
 elif [[ "${TEST_CONFIG}" == native_aot ]]; then
   test_native_aot
 elif [[ "${TEST_CONFIG}" == openreg ]]; then

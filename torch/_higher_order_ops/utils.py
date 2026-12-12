@@ -1085,8 +1085,13 @@ def create_bw_fn(
     )
     n_primals = len(args)
 
+    # Interpret graph modules so re-traced nodes keep their meta (e.g. annotate
+    # tags, stack_trace, recompute). A plain function sets its meta again when
+    # re-run. Wrappers that hold a GraphModule must interpret that graph
+    # themselves; this only wraps a GraphModule, it does not look inside them.
     bw_fn = create_joint(
-        prepare_fw_with_masks_all_requires_grad(fn), aot_config=dummy_aot_config
+        prepare_fw_with_masks_all_requires_grad(_maybe_run_with_interpreter(fn)),
+        aot_config=dummy_aot_config,
     )
 
     def flat_fn(*args_and_grad_outs):

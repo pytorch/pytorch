@@ -211,6 +211,34 @@ class AOTInductorArrayRefTestsTemplate(AOTInductorTestsTemplate):
         ):
             AOTIRunnerUtil.compile(model, example_inputs)
 
+    def test_minimal_arrayref_non_contiguous_output(self):
+        # s[:, :1] is a view with strides (2, 1) into the [8, 2] buffer that the
+        # matmul also reads. The arrayref interface hands each output over as a
+        # flat buffer of numel() elements, so this output has to be copied into
+        # a contiguous buffer; returned as the view, rows 4 to 7 came back as
+        # uninitialized memory.
+        class Model(torch.nn.Module):
+            def forward(self, x, w):
+                s = torch.stack([x.sigmoid(), x.relu()], dim=1)
+                return s[:, :1], s @ w
+
+        example_inputs = (
+            torch.randn(8, device=self.device),
+            torch.randn(2, 3, device=self.device),
+        )
+        model = Model()
+        with config.patch(
+            {
+                "aot_inductor.allow_stack_allocation": self.allow_stack_allocation,
+                "aot_inductor.use_minimal_arrayref_interface": self.use_minimal_arrayref_interface,
+            }
+        ):
+            actual = AOTIRunnerUtil.run(model, example_inputs)
+
+        expected = model(*example_inputs)
+        self.assertEqual(actual[0], expected[0])
+        self.assertEqual(actual[1], expected[1])
+
     def test_simple_v2_interface(self):
         class Model(torch.nn.Module):
             def __init__(self) -> None:
@@ -401,12 +429,6 @@ CPU_TEST_FAILURES = {
 LITE_MODE_TEST_FAILURES = {
     # Unsupported return type SymIntType for aten.sym_numel
     "test_size_with_unbacked_add_expr": fail_stack_allocation(),
-    # SerializeError: Empty list with type number nyi
-    "test_buffer_mutation_and_force_mmap_weights": fail_stack_allocation(),
-    "test_conv_freezing": fail_stack_allocation(),
-    "test_deconv_freezing": fail_stack_allocation(),
-    "test_freezing": fail_stack_allocation(),
-    "test_linear_freezing": fail_stack_allocation(),
     # Runtime assert is not emitted
     "test_aoti_runtime_asserts_backed_symint": fail_stack_allocation(),
     # Profiler and debug printer instrumentation is not emitted for fallbacks

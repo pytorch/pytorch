@@ -13,7 +13,10 @@ from numbers import Number
 import torch
 from torch.testing import make_tensor
 from torch.testing._comparison import default_tolerances
-from torch.testing._internal.common_cuda import _get_torch_cuda_version, SM90OrLater
+from torch.testing._internal.common_cuda import (
+    _get_torch_cuda_version,
+    PLATFORM_SUPPORTS_GROUPED_GEMM,
+)
 from torch.testing._internal.common_device_type import (
     deviceCountAtLeast,
     dtypes,
@@ -200,6 +203,7 @@ class TestForeachDevice(TestCase):
             if op.method_variant is not None:
                 wrapped_op(
                     (sample.input, *sample.args),
+                    **sample.kwargs,
                     device=device,
                     expect_fastpath=True,
                     zero_size=True,
@@ -209,6 +213,7 @@ class TestForeachDevice(TestCase):
                 with InplaceForeachVersionBumpCheck(self, sample.input):
                     inplace_op(
                         (sample.input, *sample.args),
+                        **sample.kwargs,
                         device=device,
                         expect_fastpath=True,
                         zero_size=True,
@@ -906,6 +911,17 @@ class TestForeachDevice(TestCase):
             scalar_self_arg=False,
         )
 
+    @dtypes(*floating_types_and(torch.half, torch.bfloat16))
+    def test_foreach_clamp_signed_zero(self, device, dtype):
+        base = torch.tensor([-0.0, 0.0, -1.0, 1.0], device=device, dtype=dtype)
+        for bounds in ((0.0, 0.5), (0.0, None), (None, 0.0)):
+            expected = base.clamp(*bounds)
+            (actual,) = torch.foreach.clamp([base], min=bounds[0], max=bounds[1])
+            self.assertEqual(actual.signbit(), expected.signbit())
+            mut = [base.clone()]
+            torch.foreach.clamp_(mut, min=bounds[0], max=bounds[1])
+            self.assertEqual(mut[0].signbit(), expected.signbit())
+
     # note: Below three tests (postfixed with `_tensors_on_different_devices`)
     # checks whether foreach works with lists of tensors on different devices
     # but tensors of the same index are on the same device, e.g., ['cuda', 'cpu'].
@@ -1350,17 +1366,17 @@ class TestForeachDevice(TestCase):
         )
         sample.input[0].requires_grad_(True)
         with self.assertRaisesRegex(RuntimeError, "a leaf Variable that requires grad"):
-            inplace_op(sample.input, *sample.args)
+            inplace_op(sample.input, *sample.args, **sample.kwargs)
         sample.input[1].requires_grad_(True)
         with self.assertRaisesRegex(RuntimeError, "a leaf Variable that requires grad"):
-            inplace_op(sample.input, *sample.args)
+            inplace_op(sample.input, *sample.args, **sample.kwargs)
 
         _tensors = [
             t.detach().clone().requires_grad_(i == 0)
             for i, t in enumerate(sample.input)
         ]
         tensors = [t.clone() for t in _tensors]
-        inplace_op(tensors, *sample.args)
+        inplace_op(tensors, *sample.args, **sample.kwargs)
         self.assertIsNotNone(tensors[0].grad_fn)
         self.assertIsNone(tensors[1].grad_fn)
 
@@ -2002,11 +2018,11 @@ class TestForeachDevice(TestCase):
                 # Call `clone` to avoid inplace modifications likewise
                 # `torch.testing._internal.common_utils.TestGradients._get_safe_inplace`
                 def inplace_func(*tensorlist):
-                    kwargs = (
-                        {"alpha": sample.kwargs["alpha"]}
-                        if "alpha" in sample.kwargs
-                        else {}
-                    )
+                    kwargs = {
+                        k: v
+                        for k, v in sample.kwargs.items()
+                        if k in ("alpha", "min", "max")
+                    }
                     op.inplace_variant(
                         tuple(t.clone() for t in tensorlist), *sample.args, **kwargs
                     )
@@ -2016,11 +2032,11 @@ class TestForeachDevice(TestCase):
             else:
 
                 def outplace_func(*tensorlist):
-                    kwargs = (
-                        {"alpha": sample.kwargs["alpha"]}
-                        if "alpha" in sample.kwargs
-                        else {}
-                    )
+                    kwargs = {
+                        k: v
+                        for k, v in sample.kwargs.items()
+                        if k in ("alpha", "min", "max")
+                    }
                     return op.method_variant(tensorlist, *sample.args, **kwargs)
 
                 func = outplace_func
@@ -2062,11 +2078,11 @@ class TestForeachDevice(TestCase):
 
                 _inputs = [t.detach().clone().requires_grad_() for t in sample.input]
                 inputs = [t.clone() for t in _inputs]
-                kwargs = (
-                    {"alpha": sample.kwargs["alpha"]}
-                    if "alpha" in sample.kwargs
-                    else {}
-                )
+                kwargs = {
+                    k: v
+                    for k, v in sample.kwargs.items()
+                    if k in ("alpha", "min", "max")
+                }
                 op.inplace_variant(inputs, *sample.args, **kwargs)
 
                 self.assertEqual(len({t.grad_fn for t in inputs}), len(inputs))
@@ -2193,6 +2209,247 @@ class TestForeachMixedDtypeCUDA(TestCase):
 
 
 instantiate_device_type_tests(TestForeachMixedDtypeCUDA, globals(), only_for="cuda")
+
+
+# Whether multi_tensor_apply splits a list depends on the GPU's SM count and
+# occupancy, which these tests read to build lists on either side of the split.
+class TestForeachSplitCUDA(TestCase):
+    hw_classification = HardwareClassification.CUDA
+
+    def test_short_list_split_matches_unsplit(self, device):
+        # multi_tensor_apply splits the tensors of a list with few chunks into
+        # several launch entries. Padding the list with many tiny tensors keeps
+        # it unsplit, which gives the reference. The first tensor is unaligned
+        # and not a multiple of kILP.
+        def make(dtype, seed, pad):
+            torch.manual_seed(seed)
+            tensors = [make_tensor((70002,), dtype=dtype, device=device)[1:]]
+            tensors += [
+                make_tensor((n,), dtype=dtype, device=device) for n in (1, 12288)
+            ]
+            return tensors + [
+                torch.zeros(1, dtype=dtype, device=device) for _ in range(pad)
+            ]
+
+        def check(fn, *dtypes):
+            split = [make(dt, i, pad=0) for i, dt in enumerate(dtypes)]
+            unsplit = [make(dt, i, pad=1200) for i, dt in enumerate(dtypes)]
+            fn(*split)
+            fn(*unsplit)
+            for s, u in zip(split, unsplit):
+                self.assertEqual(s, u[: len(s)], atol=0, rtol=0)
+
+        def adamw(params, grads, exp_avgs, exp_avg_sqs):
+            torch._foreach_zero_(exp_avg_sqs)
+            steps = [torch.ones((), device=device) for _ in params]
+            torch._fused_adamw_(
+                params,
+                grads,
+                exp_avgs,
+                exp_avg_sqs,
+                [],
+                steps,
+                lr=1e-2,
+                beta1=0.9,
+                beta2=0.999,
+                weight_decay=1e-2,
+                eps=1e-8,
+                amsgrad=False,
+                maximize=False,
+            )
+
+        def addcmul_0d(xs, ys):
+            # 0-D tensors1 (or tensors2) are read whole, not per piece.
+            halves = [torch.full((), 0.5, device=device) for _ in xs]
+            torch._foreach_addcmul_(xs, halves, ys, value=2.0)
+            torch._foreach_addcmul_(xs, ys, halves, value=0.5)
+
+        f32 = torch.float32
+        check(torch._foreach_add_, f32, torch.bfloat16)
+        check(lambda xs: torch._foreach_mul_(xs, [2.0] * len(xs)), f32)
+        check(addcmul_0d, f32, f32)
+        check(adamw, f32, f32, f32, f32)
+
+    @dtypes(torch.float32, torch.float16, torch.bfloat16, torch.complex128)
+    def test_foreach_elementwise_ragged_chunks(self, device, dtype):
+        chunk = 65536
+        sm_count = torch.cuda.get_device_properties(device).multi_processor_count
+        sizes = [4, 8, 0, 12, chunk * 3 + 4, chunk + 8, chunk * 2, chunk - 4]
+        sizes += [chunk // 8 + 4]
+        sizes += [chunk] * (sm_count // 2)
+        blocks_per_wave = sm_count * (
+            torch.cuda.get_device_properties(device).max_threads_per_multi_processor
+            // 512
+        )
+        sizes_filling_gpu = [*sizes, chunk * 3 + 7, chunk * blocks_per_wave]
+        inputs, tensors1, tensors2 = (
+            [make_tensor((n,), dtype=dtype, device=device) for n in sizes_filling_gpu]
+            for _ in range(3)
+        )
+        zero_dim_tensors = [
+            make_tensor((), dtype=dtype, device=device) for _ in sizes_filling_gpu
+        ]
+        doubles = [] if dtype.is_complex else [t.double() for t in tensors1]
+        scalars = [(i + 1) / 8 for i in range(len(sizes_filling_gpu))]
+        scalar_tensor = torch.tensor(0.75, dtype=dtype, device=device)
+        name_to_op = {
+            "exp": lambda n, x: torch._foreach_exp(x),
+            "exp_": lambda n, x: torch._foreach_exp_(x),
+            "zero_": lambda n, x: torch._foreach_zero_(x),
+            "add_list": lambda n, x: torch._foreach_add(x, tensors1[:n], alpha=0.5),
+            "add_list_": lambda n, x: torch._foreach_add_(x, tensors1[:n], alpha=0.5),
+            "copy_": lambda n, x: torch._foreach_copy_(x, tensors1[:n]),
+            "copy_cast_": lambda n, x: torch._foreach_copy_(x, doubles[:n]),
+            "mul_scalar": lambda n, x: torch._foreach_mul(x, 0.75),
+            "mul_scalar_": lambda n, x: torch._foreach_mul_(x, 0.75),
+            "mul_scalarlist": lambda n, x: torch._foreach_mul(x, scalars[:n]),
+            "mul_scalarlist_": lambda n, x: torch._foreach_mul_(x, scalars[:n]),
+            "mul_tensor": lambda n, x: torch._foreach_mul(x, scalar_tensor),
+            "mul_tensor_": lambda n, x: torch._foreach_mul_(x, scalar_tensor),
+            "addcmul": lambda n, x: torch._foreach_addcmul(
+                x, tensors1[:n], tensors2[:n], value=0.5
+            ),
+            "addcmul_": lambda n, x: torch._foreach_addcmul_(
+                x, tensors1[:n], tensors2[:n], value=0.5
+            ),
+            "addcmul_scalarlist": lambda n, x: torch._foreach_addcmul(
+                x, tensors1[:n], tensors2[:n], scalars[:n]
+            ),
+            "addcmul_scalarlist_": lambda n, x: torch._foreach_addcmul_(
+                x, tensors1[:n], tensors2[:n], scalars[:n]
+            ),
+            "addcmul_0d_": lambda n, x: torch._foreach_addcmul_(
+                x, zero_dim_tensors[:n], tensors2[:n]
+            ),
+            "lerp_list": lambda n, x: torch._foreach_lerp(
+                x, tensors1[:n], tensors2[:n]
+            ),
+            "lerp_list_": lambda n, x: torch._foreach_lerp_(
+                x, tensors1[:n], tensors2[:n]
+            ),
+            "lerp_scalar": lambda n, x: torch._foreach_lerp(x, tensors1[:n], 0.25),
+            "lerp_scalar_": lambda n, x: torch._foreach_lerp_(x, tensors1[:n], 0.25),
+            "lerp_scalarlist": lambda n, x: torch._foreach_lerp(
+                x, tensors1[:n], scalars[:n]
+            ),
+            "lerp_scalarlist_": lambda n, x: torch._foreach_lerp_(
+                x, tensors1[:n], scalars[:n]
+            ),
+            "amp_unscale_": lambda n,
+            x: torch._amp_foreach_non_finite_check_and_unscale_(
+                x,
+                torch.zeros(1, device=device),
+                torch.full((1,), 0.5, device=device),
+            ),
+        }
+        if dtype not in (torch.float32, torch.float16):
+            del name_to_op["amp_unscale_"]
+        if dtype.is_complex:
+            name_to_op = {
+                name: op
+                for name, op in name_to_op.items()
+                if not name.startswith(("lerp", "mul_tensor", "copy_cast"))
+            }
+
+        for name, op in name_to_op.items():
+            outputs = []
+            for count in [4, 8, len(sizes), len(sizes) + 1, len(sizes_filling_gpu)]:
+                values = [t.clone() for t in inputs[:count]]
+                result = op(count, values)
+                outputs.append(values if result is None else result)
+            for output in outputs[:-1]:
+                self.assertEqual(
+                    output, outputs[-1][: len(output)], atol=0, rtol=0, msg=name
+                )
+
+    def test_foreach_elementwise_split_near_misses(self, device):
+        chunk = 65536
+        sm_count = torch.cuda.get_device_properties(device).multi_processor_count
+        blocks_per_wave = sm_count * (
+            torch.cuda.get_device_properties(device).max_threads_per_multi_processor
+            // 512
+        )
+
+        def make_list(sizes, dtype=torch.float32):
+            return [make_tensor((n,), dtype=dtype, device=device) for n in sizes]
+
+        def make_offset_list(sizes):
+            return [
+                make_tensor((n + 1,), dtype=torch.float32, device=device)[1:]
+                for n in sizes
+            ]
+
+        def clone_keeping_offset(tensor):
+            offset = tensor.storage_offset()
+            storage = torch.empty(
+                offset + tensor.numel(), dtype=tensor.dtype, device=device
+            )
+            return storage[offset:].copy_(tensor)
+
+        name_to_op_and_lists = {
+            "offset views": (
+                lambda x, y: torch._foreach_add_(x, y, alpha=0.5),
+                [make_offset_list([chunk * 2, chunk + 4]) for _ in range(2)],
+            ),
+            "self aliased": (
+                lambda x: torch._foreach_add_(x, x),
+                [make_list([chunk * 2, chunk + 4])],
+            ),
+            "CPU scalar tensor": (
+                lambda x: torch._foreach_mul_(x, torch.tensor(1.5)),
+                [make_list([chunk * 2, chunk + 4])],
+            ),
+            "one tensor fewer than SMs": (
+                lambda x, y: torch._foreach_add_(x, y),
+                [make_list([8192] * (sm_count - 1)) for _ in range(2)],
+            ),
+            "depth 4 at 36 tensors": (
+                torch._foreach_addcmul,
+                [make_list([8192] * 36) for _ in range(3)],
+            ),
+            "depth 4 at 37 tensors": (
+                torch._foreach_addcmul,
+                [make_list([8192] * 37) for _ in range(3)],
+            ),
+            "largest split tensor, complex128": (
+                lambda x: torch._foreach_mul_(x, 1.5 + 0.5j),
+                [make_list([chunk * (sm_count - 1)], torch.complex128)],
+            ),
+        }
+        for name, (op, lists) in name_to_op_and_lists.items():
+            split_lists = [
+                [clone_keeping_offset(t) for t in tensors] for tensors in lists
+            ]
+            whole_lists = [
+                [clone_keeping_offset(t) for t in tensors]
+                + [
+                    make_tensor(
+                        (chunk * blocks_per_wave,),
+                        dtype=tensors[0].dtype,
+                        device=device,
+                    )
+                ]
+                for tensors in lists
+            ]
+            split_result = op(*split_lists)
+            whole_result = op(*whole_lists)
+            split_output = split_lists[0] if split_result is None else split_result
+            whole_output = whole_lists[0] if whole_result is None else whole_result
+            self.assertEqual(
+                split_output,
+                whole_output[: len(split_output)],
+                atol=0,
+                rtol=0,
+                msg=name,
+            )
+
+    def test_foreach_mul_scalarlist_overflowing_scalar_of_empty_tensor(self, device):
+        tensors = [torch.empty(0, device=device), torch.ones(8192, device=device)]
+        torch._foreach_mul_(tensors, [1e300, 2.0])
+        self.assertEqual(tensors[1], torch.full((8192,), 2.0, device=device))
+
+
+instantiate_device_type_tests(TestForeachSplitCUDA, globals(), only_for="cuda")
 
 
 class TestForeachPublicAPI(TestCase):
@@ -2342,6 +2599,10 @@ class TestForeachPublicAPI(TestCase):
                 r"pow\(\) got some positional-only arguments passed as keyword arguments: 'input, exponent'",
             ):
                 torch.foreach.pow(input=inputs, exponent=2)
+            with self.assertRaisesRegex(TypeError, "positional argument"):
+                torch.foreach.clamp(inputs, -0.5, 1.0)
+            with self.assertRaisesRegex(TypeError, "positional argument"):
+                torch.foreach.clamp_(inputs, -0.5, 1.0)
 
         self.assertEqual(seen, [])
 
@@ -2546,9 +2807,7 @@ class TestForeachMMCUDA(_TestForeachMMHelper, TestCase):
         ):
             self.assertEqual(impl._foreach_mm_route(A, B), expected)
 
-    @unittest.skipUnless(
-        torch.cuda.is_available() and SM90OrLater, "requires CUDA SM90+"
-    )
+    @unittest.skipIf(not PLATFORM_SUPPORTS_GROUPED_GEMM, "requires CUDA SM90+")
     @parametrize(
         "label,a_shape,b_shape,a_dtype,b_dtype",
         [
@@ -2569,9 +2828,7 @@ class TestForeachMMCUDA(_TestForeachMMHelper, TestCase):
         B = [torch.randn(*b_shape, dtype=b_dtype, device="cuda") for _ in range(2)]
         self.assertFalse(_foreach_mm_cond(A, B))
 
-    @unittest.skipUnless(
-        torch.cuda.is_available() and SM90OrLater, "requires CUDA SM90+"
-    )
+    @unittest.skipIf(not PLATFORM_SUPPORTS_GROUPED_GEMM, "requires CUDA SM90+")
     @parametrize(
         "label,shapes",
         [
@@ -2603,9 +2860,7 @@ class TestForeachMMCUDA(_TestForeachMMHelper, TestCase):
             self.assertEqual(o, r)
 
     @skipIfNoNvmath
-    @unittest.skipUnless(
-        torch.cuda.is_available() and SM90OrLater, "requires CUDA SM90+"
-    )
+    @unittest.skipIf(not PLATFORM_SUPPORTS_GROUPED_GEMM, "requires CUDA SM90+")
     @parametrize(
         "label,shapes",
         [

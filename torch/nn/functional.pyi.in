@@ -3,7 +3,7 @@
 
 from collections.abc import Callable, Sequence
 from enum import Enum, IntEnum
-from typing import Any, Literal, overload, TypeAlias
+from typing import Any, Literal, overload, TypeAlias, TypedDict, TypeVar
 
 from torch import Tensor
 from torch.types import _dtype, _int, _size
@@ -825,6 +825,64 @@ def grouped_mm(
 ) -> Tensor: ...
 
 __all__ += ["grouped_mm"]
+
+_T_flex_gemm = TypeVar("_T_flex_gemm", bound=Tensor | tuple[Tensor, ...])
+
+class FlexGemmKernelOptions(TypedDict, total=False):
+    backend: Literal["AUTO", "QUACK", "TRITON"]
+    autotune: bool
+    fast_math: bool
+    config: dict[str, Any]
+
+__all__ += ["FlexGemmKernelOptions"]
+
+def flex_mm(
+    mat_a: Tensor,
+    mat_b: Tensor,
+    *,
+    epilogue_fn: Callable[[Tensor], _T_flex_gemm],
+    kernel_options: FlexGemmKernelOptions | None = None,
+) -> _T_flex_gemm: ...
+
+__all__ += ["flex_mm"]
+
+def flex_bmm(
+    mat_a: Tensor,
+    mat_b: Tensor,
+    *,
+    epilogue_fn: Callable[[Tensor], _T_flex_gemm],
+    kernel_options: FlexGemmKernelOptions | None = None,
+) -> _T_flex_gemm: ...
+
+__all__ += ["flex_bmm"]
+
+def flex_scaled_mm(
+    mat_a: Tensor,
+    mat_b: Tensor,
+    scale_a: Tensor | list[Tensor],
+    scale_recipe_a: ScalingType | list[ScalingType],
+    scale_b: Tensor | list[Tensor],
+    scale_recipe_b: ScalingType | list[ScalingType],
+    swizzle_a: SwizzleType | list[SwizzleType] | None = None,
+    swizzle_b: SwizzleType | list[SwizzleType] | None = None,
+    *,
+    output_dtype: _dtype = ...,
+    epilogue_fn: Callable[[Tensor], _T_flex_gemm],
+    kernel_options: FlexGemmKernelOptions | None = None,
+) -> _T_flex_gemm: ...
+
+__all__ += ["flex_scaled_mm"]
+
+def flex_grouped_mm(
+    mat_a: Tensor,
+    mat_b: Tensor,
+    *,
+    offs: Tensor,
+    epilogue_fn: Callable[[Tensor], _T_flex_gemm],
+    kernel_options: FlexGemmKernelOptions | None = None,
+) -> _T_flex_gemm: ...
+
+__all__ += ["flex_grouped_mm"]
 
 class SwizzleType(Enum):
     NO_SWIZZLE = 0

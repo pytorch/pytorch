@@ -53,6 +53,7 @@ run_if_exists cuda_atomic_ops_test
 run_if_exists cuda_allocator_test
 run_if_exists cuda_event_test
 run_if_exists cuda_cublas_handle_pool_test
+run_if_exists cuda_tunable_load_results_test
 # ROCm builds the hipified copy as hip_tunable_nearest_test (the ^cuda_ rename
 # in aten/src/ATen/test/CMakeLists.txt), so exactly one of these exists per
 # build. The kill switches are read once into function-local statics, so they
@@ -63,6 +64,9 @@ for t in cuda_tunable_nearest_test hip_tunable_nearest_test; do
   PYTORCH_TUNABLEOP_NEAREST_MATCH_ENABLED=0 PYTORCH_TUNABLEOP_RECORD_BORROWED_ENABLED=0 \
     "${CPP_TESTS_DIR}/$t" --gtest_filter='*EnvKillSwitch*'
 done
+run_if_exists tunableop_execution_test
+run_if_exists cuda_tunableop_test
+run_if_exists cuda_tunableop_legacy_test
 
 if [ "$VALGRIND" == "ON" ]; then
   # NB: As these tests are invoked by valgrind, let's leave them for now as it's

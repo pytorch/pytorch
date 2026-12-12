@@ -38,6 +38,8 @@
     stride_kz, stride_kh, stride_kn, stride_kd = {{stride("K")}}
     stride_vz, stride_vh, stride_vn, stride_vd = {{stride("V")}}
     stride_doz, stride_doh, stride_dom, stride_dod = {{stride("DO")}}
+    # LSE may be a strided view (e.g. a sequence shard); DELTA is always dense.
+    stride_lsez, stride_lseh, stride_lsem = {{stride("LSE")}}
 
     stride_dqz, stride_dqh, stride_dqm, stride_dqd = {{stride("DQ")}}
     stride_dvz, stride_dvh, stride_dvm, stride_dvd = {{stride("DV")}}
@@ -125,6 +127,7 @@
         q_adj2 = (stride_qh * off_hq2 + stride_qz * off_zq).to(tl.int64)
         do_adj2 = (stride_doh * off_hq2 + stride_doz * off_zq).to(tl.int64)
         dq_adj2 = (stride_dqh * off_hq2 + stride_dqz * off_zq).to(tl.int64)
+        lse_adj2 = (stride_lseh * off_hq2 + stride_lsez * off_zq).to(tl.int64)
         off_chz2 = ((off_zq * HQ + off_hq2) * Q_LEN).to(tl.int64)
 
         Q2 = Q + q_adj2
@@ -132,7 +135,7 @@
         # TODO: This does not work if DQ is not the same layout as Q (for example,
         # if Q is broadcasted)
         DQ2 = DQ + dq_adj2
-        LSE2 = LSE + off_chz2
+        LSE2 = LSE + lse_adj2
         DELTA2 = DELTA + off_chz2
 
         dq = tl.zeros([BLOCK_M2, QK_HEAD_DIM_ROUNDED], dtype=tl.float32)
@@ -187,10 +190,10 @@
 
         if IS_DIVISIBLE:
             Di = tl.load(DELTA2 + offs_m2)
-            lse = tl.load(LSE2 + offs_m2)
+            lse = tl.load(LSE2 + offs_m2.to(INDEX_DTYPE) * stride_lsem)
         else:
             Di = tl.load(DELTA2 + offs_m2, mask=offs_m2 < Q_LEN)
-            lse = tl.load(LSE2 + offs_m2, mask=offs_m2 < Q_LEN)
+            lse = tl.load(LSE2 + offs_m2.to(INDEX_DTYPE) * stride_lsem, mask=offs_m2 < Q_LEN)
         lse = tl.where(lse == -float("inf"), 0.0, lse)
         lse = lse[:, None]
 
@@ -296,13 +299,14 @@
             q_adj1 = (stride_qh * off_hq1 + stride_qz * off_zq).to(tl.int64)
             do_adj1 = (stride_doh * off_hq1 + stride_doz * off_zq).to(tl.int64)
             dq_adj1 = (stride_dqh * off_hq1 + stride_dqz * off_zq).to(tl.int64)
+            lse_adj1 = (stride_lseh * off_hq1 + stride_lsez * off_zq).to(tl.int64)
             off_chz1 = ((off_zq * HQ + off_hq1) * Q_LEN).to(tl.int64)
 
             Q1 = Q + q_adj1
             DO1 = DO + do_adj1
             # TODO: This does not work if DQ is not the same layout as Q (for example,
             # if Q is broadcasted)
-            LSE1 = LSE + off_chz1
+            LSE1 = LSE + lse_adj1
             DELTA1 = DELTA + off_chz1
 
             sparse_idx_hq1 = off_hq1 % SPARSE_HQ
@@ -700,10 +704,11 @@ def bwd_dkdv_block_mn(
     qT = load_checked_2d(qT_ptrs, offs_k, offs_m1, None, None, SAFE_HEAD_DIM, IS_DIVISIBLE, QK_HEAD_DIM, Q_LEN, INDEX_DTYPE)
     {%- endif %}
     # Load LSE before computing qk to reduce pipeline stall.
+    stride_lsem = {{stride("LSE", 2)}}
     if IS_DIVISIBLE:
-        lse = tl.load(LSE + offs_m1)
+        lse = tl.load(LSE + offs_m1.to(INDEX_DTYPE) * stride_lsem)
     else:
-        lse = tl.load(LSE + offs_m1, mask=offs_m1 < Q_LEN)
+        lse = tl.load(LSE + offs_m1.to(INDEX_DTYPE) * stride_lsem, mask=offs_m1 < Q_LEN)
     lse = tl.where(lse == -float("inf"), 0.0, lse)
     qkT = tl.dot(k, qT, input_precision=FLOAT32_PRECISION)
     if not PRESCALE_QK:

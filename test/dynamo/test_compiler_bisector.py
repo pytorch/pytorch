@@ -175,6 +175,7 @@ class TestCompilerBisectorDevice(TestCase):
     def test_bisect_run_debuginfo(self, device):
         import os
         import subprocess
+        import sys
         from pathlib import Path
         from unittest.mock import patch
 
@@ -191,11 +192,11 @@ class TestCompilerBisectorDevice(TestCase):
         ):
             output = subprocess.run(
                 [
-                    "python",
+                    sys.executable,
                     "-m",
                     "torch._inductor.compiler_bisector",
                     "run",
-                    "python",
+                    sys.executable,
                     str(test_file),
                     device,
                 ],
@@ -370,7 +371,7 @@ class TestCompilerBisectorDevice(TestCase):
             out = CompilerBisector.do_bisect(test_fn)
         self.assertEqual(out.backend, "inductor")
         self.assertEqual(out.subsystem, "joint_graph_passes")
-        self.assertEqual(out.bisect_number, 4)
+        self.assertEqual(out.bisect_number, 5)
         self.assertTrue("joint_custom_post_pass" in out.debug_info)
 
     def test_emulate_precision_casts(self, device):

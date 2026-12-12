@@ -1,6 +1,8 @@
 # Owner(s): ["module: inductor"]
 
+import os
 import sys
+import tempfile
 import unittest
 import unittest.mock as mock
 
@@ -1681,6 +1683,60 @@ class ForeachTests(TestCase):
         expected = fn(*args)
         actual = torch.compile(fn)(*args_clone)
         self.assertEqual(actual, expected)
+
+    @decorateIf(
+        unittest.skip("requires CPU compiler"),
+        lambda params: params["device"] == "cpu" and (not HAS_CPU),
+    )
+    @decorateIf(
+        unittest.skip("requires GPU"),
+        lambda params: params["device"] != "cpu" and (not HAS_GPU),
+    )
+    @parametrize("device", ("cpu", GPU_TYPE))
+    @torch._dynamo.config.patch("capture_scalar_outputs", True)
+    def test_foreach_clamp(self, device):
+        @torch.compile(fullgraph=True)
+        def fn(tensors, hi):
+            result = torch._foreach_clamp(tensors, min=0, max=256)
+            promoted = torch._foreach_clamp(tensors[1:], min=300, max=400.0)
+            dyn = torch._foreach_clamp(tensors[:1], min=0.0, max=hi)
+            torch._foreach_clamp_(tensors[:1], max=0.5)
+            return result, promoted, dyn
+
+        x = torch.tensor([-1.0, -0.0, 0.0, 2.0], device=device)
+        y = torch.tensor([0, 1, 255], device=device, dtype=torch.uint8)
+        hi = torch.tensor(1.5, device=device)
+        expected = x.clamp(min=0, max=256)
+        expected_promoted = y.clamp(min=300, max=400.0)
+        expected_dyn = x.clamp(min=0.0, max=1.5)
+        expected_inplace = x.clamp(max=0.5)
+
+        (actual, actual_uint8), (actual_promoted,), (actual_dyn,) = fn([x, y], hi)
+        self.assertEqual(actual, expected)
+        self.assertEqual(actual_uint8, y)
+        self.assertEqual(actual_promoted, expected_promoted)
+        self.assertEqual(actual_dyn, expected_dyn)
+        self.assertEqual(x, expected_inplace)
+
+    @unittest.skipIf(not HAS_CPU, "requires CPU compiler")
+    def test_foreach_clamp_aoti(self):
+        class ClampModule(torch.nn.Module):
+            def __init__(self, upper):
+                super().__init__()
+                self.upper = upper
+
+            def forward(self, x):
+                return torch._foreach_clamp([x], min=0.0, max=self.upper)[0]
+
+        x = torch.tensor([-1.0, 0.5, 2.0])
+        for upper in (1.0, float("inf"), float("nan")):
+            program = torch.export.export(ClampModule(upper), (x,))
+            with tempfile.TemporaryDirectory() as tmpdir:
+                package = torch._inductor.aoti_compile_and_package(
+                    program, package_path=os.path.join(tmpdir, "clamp.pt2")
+                )
+                actual = torch._inductor.aoti_load_package(package)(x)
+            self.assertEqual(actual, x.clamp(min=0.0, max=upper))
 
     @requires_cuda_and_triton
     def test_foreach_pow_int_fallback(self):

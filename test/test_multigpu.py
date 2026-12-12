@@ -522,7 +522,6 @@ class TestMultiGPUDevice(TestCase):
             p2c.get()
             c2p.put(sync_func(device_module, FIFTY_MIL_CYCLES))
 
-    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/5402")
     @deviceCountAtLeast(2)
     def test_stream_event_nogil(self, devices):
         device_module = torch.get_device_module(devices[0])

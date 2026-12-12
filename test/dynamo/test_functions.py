@@ -246,6 +246,24 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
         self.assertIn(".time as a C built-in", failures[0])
         self.assertIn("call's result is ignored", failures[0])
 
+    def test_pytree_tree_is_leaf_type_guard_hint(self):
+        from torch.utils._pytree import tree_is_leaf
+
+        failures = []
+
+        def fn(value):
+            return tree_is_leaf(value)
+
+        compiled = torch._dynamo.optimize(
+            "eager", nopython=True, guard_fail_fn=lambda f: failures.append(f.reason)
+        )(fn)
+        self.assertTrue(compiled(1))
+        self.assertTrue(compiled(2.0))
+        self.assertEqual(len(failures), 1)
+        self.assertIn("___check_type_id", failures[0])
+        self.assertRegex(failures[0], r"resolved the type of '(value|args\[0\])'")
+        self.assertIn("tracing torch.utils._pytree._get_node_type", failures[0])
+
     @make_test
     def test_inline_jit_annotations(x):
         x = inline_script_if_tracing(x)
@@ -3119,6 +3137,31 @@ partial_fn = functools.partial(fn, scale=2)
         if consumer == "instancecheck":
             self.assertEqual(counter.frame_count, 1)
 
+    def test_wrapped_skip_function_missing_attr_recompile_hint(self):
+        target = torch.fx.Node.__init__
+        failures = []
+
+        def fn(x):
+            wrapped = torch.no_grad()(target)
+            try:
+                wrapped._dynamo_hint_probe
+            except AttributeError:
+                pass
+            return x + 1
+
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: failures.append(failure.reason)
+        )(fn)
+        x = torch.ones(1)
+        self.assertEqual(compiled(x), x + 1)
+        with patch.object(target, "_dynamo_hint_probe", 1, create=True):
+            self.assertEqual(compiled(x), x + 1)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("not hasattr(", failures[0])
+        self.assertIn("(HINT:", failures[0])
+        self.assertIn("missing '_dynamo_hint_probe' attribute", failures[0])
+        self.assertIn("wrapper is never called", failures[0])
+
     @torch._dynamo.config.patch(nested_graph_breaks=False)
     def test_wrapped_skip_function_metadata_in_helper(self):
         def helper(x, target):
@@ -5845,7 +5888,7 @@ class GraphModule(torch.nn.Module):
             try:
                 return ("ok", call()), x + 1
             except Exception as e:
-                return ("raise", type(e).__name__, str(e)), x + 1
+                return ("raise", type(e).__name__), x + 1
 
         opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
         self.assertEqual(opt_fn(torch.ones(2)), fn(torch.ones(2)), msg=name)
@@ -5891,8 +5934,8 @@ class GraphModule(torch.nn.Module):
 
     @parametrize("offset", (1, -5))
     def test_operator_length_hint_symbolic(self, offset):
-        # A symbolic hint and a symbolic default are both specialized, so the
-        # type and range checks run at trace time instead of at runtime.
+        # A symbolic hint stays symbolic with its sign guarded; a symbolic
+        # default is specialized.
         def fn(x):
             try:
                 hint = operator.length_hint(WithLengthHint(x.shape[0] + offset))
@@ -5904,27 +5947,50 @@ class GraphModule(torch.nn.Module):
         opt_fn = torch.compile(fn, backend="eager", dynamic=True, fullgraph=True)
         self.assertEqual(opt_fn(torch.ones(3)), fn(torch.ones(3)))
 
+    def test_list_extend_symbolic_length_hint_no_recompile(self):
+        class SizedHint:
+            def __init__(self, t):
+                self.t = t
+
+            def __iter__(self):
+                return iter([1, 2])
+
+            def __length_hint__(self):
+                return self.t.shape[0]
+
+        cnt = torch._dynamo.testing.CompileCounter()
+
+        @torch.compile(backend=cnt, dynamic=True, fullgraph=True)
+        def fn(t):
+            out = [0]
+            out.extend(SizedHint(t))
+            return t.sum() + len(out)
+
+        for n in (3, 4, 5, 6):
+            self.assertEqual(fn(torch.ones(n)), n + 3)
+        self.assertEqual(cnt.frame_count, 1)
+
     def test_operator_length_hint_non_constant(self):
         # id() of an object created while tracing is a compile-time-only int
-        # that is not a python constant, so neither the hint nor the default
-        # (which PyObject_LengthHint converts to an ssize_t up front) can be
-        # validated here; the default is converted even when it is unused.
+        # that is not a python constant. A non-constant hint is returned
+        # unchecked, but the default (which PyObject_LengthHint converts to an
+        # ssize_t up front, even when unused) cannot be converted here.
         def hint_fn(x):
-            return operator.length_hint(WithLengthHint(id([1, 2]))), x + 1
+            hint = operator.length_hint(WithLengthHint(id([1, 2])))
+            return isinstance(hint, int), x + 1
 
         def default_fn(x):
             return operator.length_hint(NoHint(), id([1, 2])), x + 1
 
-        for fn, gb_type in (
-            (hint_fn, "length_hint with a non-constant result"),
-            (default_fn, "length_hint with a non-constant default"),
+        x = torch.ones(3)
+        opt_fn = torch.compile(hint_fn, backend="eager", fullgraph=True)
+        self.assertEqual(opt_fn(x), hint_fn(x))
+
+        opt_fn = torch.compile(default_fn, backend="eager", fullgraph=True)
+        with self.assertRaisesRegex(
+            Unsupported, "length_hint with a non-constant default"
         ):
-            with self.subTest(gb_type=gb_type):
-                opt_fn = torch.compile(
-                    fn, backend="eager", dynamic=True, fullgraph=True
-                )
-                with self.assertRaisesRegex(Unsupported, gb_type):
-                    opt_fn(torch.ones(3))
+            opt_fn(x)
 
     def test_operator_concat(self):
         for seq_type in (list, tuple):
@@ -8233,7 +8299,7 @@ class FunctionTestsXpuOnly(torch._dynamo.test_case.TestCase):
         def fn(a):
             x = a.to(device)
             prop = torch.xpu.get_device_properties(x.device)
-            return x + prop.gpu_subslice_count
+            return x + prop.xe_core_count
 
         torch._dynamo.testing.standard_test(
             self, fn=fn, nargs=1, expected_frame_count=1

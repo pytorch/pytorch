@@ -1377,8 +1377,6 @@ def grouped_mm_single_dim_strategy(
     return strategies
 
 
-# Registered by hand rather than generated from the rule above, because the generated
-# out rules do not carry the stride filter.
 @register_single_dim_strategy(
     aten._grouped_mm.out,
     full_mesh_strategy_filter=_valid_grouped_mm_strides,

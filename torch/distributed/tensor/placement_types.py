@@ -1327,7 +1327,7 @@ class _StridedShard(torch._C._distributed.StridedShard):
 
     def _local_shard_size_and_offset(
         self,
-        curr_local_size: int,
+        curr_local_size: IntLikeType,
         num_chunks: int,
         rank: RankType,
         offset_mode: _StridedShardOffsetMode = _StridedShardOffsetMode.FIRST,
@@ -1349,44 +1349,81 @@ class _StridedShard(torch._C._distributed.StridedShard):
 
         Unlike the regular Shard placement which produces contiguous offsets, _StridedShard
         produces non-contiguous (strided) offsets due to the right-to-left sharding semantics.
-        This method computes the actual indices that belong to the local shard.
+        When offsets are requested (FIRST or ALL), this method computes the indices belonging
+        to the local shard; when offset_mode is NONE, it computes only the size in closed form.
 
         Args:
             self (_StridedShard): The _StridedShard placement instance.
-            curr_local_size (int): The current size of the tensor dimension to be sharded.
+            curr_local_size (IntLikeType): The current size of the tensor dimension to be sharded.
             num_chunks (int): Number of chunks to split the dimension into (typically the mesh dimension size).
             rank (RankType): The rank index to compute the shard for.
             offset_mode (_StridedShardOffsetMode): Controls offset materialization.
                 FIRST returns only the first offset as an int, ALL returns all offsets
-                as a list, and NONE skips offset materialization. Defaults to FIRST.
+                as a list, and NONE skips offset materialization and computes the size
+                in closed form. Defaults to FIRST.
 
         Returns:
             tuple: A tuple containing:
-                - local_shard_size (int): The number of elements in the local shard
-                  for this rank.
+                - local_shard_size (IntLikeType): The number of elements in the local shard
+                  for this rank (may be a SymInt for symbolic inputs in closed form).
                 - offset (int | list[int] | None): Determined by offset_mode. FIRST
                   returns the first offset as an int, ALL returns a list of all offsets,
                   and NONE returns None.
         """
         offset_mode = _StridedShardOffsetMode(offset_mode)
-        from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
+        from torch.fx.experimental.symbolic_shapes import (
+            has_free_unbacked_symbols,
+            statically_known_true,
+        )
 
-        if (
-            offset_mode is not _StridedShardOffsetMode.FIRST
-            and isinstance(curr_local_size, torch.SymInt)
-            and free_unbacked_symbols(curr_local_size.node.expr)
+        unbacked_size = has_free_unbacked_symbols(curr_local_size)
+        # A size-only query takes the closed form below. The index-tensor path
+        # builds every rank's piece to read one length: O(size) work, a guard on
+        # a symbolic size, and no way to index its list with an unbacked rank.
+        if offset_mode is _StridedShardOffsetMode.NONE or (
+            offset_mode is _StridedShardOffsetMode.ALL and unbacked_size
         ):
             split_factor = self.split_factor
             split_factor_int = self._split_factor_int()
             offset = None if offset_mode is _StridedShardOffsetMode.NONE else []
-            if _hint_proves_even_shard(curr_local_size, split_factor * num_chunks):
+            if statically_known_true(
+                _sym_mod(curr_local_size, split_factor * num_chunks) == 0
+            ) or (
+                unbacked_size
+                and _hint_proves_even_shard(curr_local_size, split_factor * num_chunks)
+            ):
                 # pyrefly: ignore[bad-return]
                 return (
                     curr_local_size // num_chunks,
                     offset,
                 )
 
-            local_shard_size: IntLikeType = 0
+            def _group_chunk_size(group_len: IntLikeType) -> IntLikeType:
+                # An evenly split group gives every rank the same length. Keep
+                # it rank-independent: under one-rank compile the rank is
+                # unbacked and later slices cannot bound an expression in it.
+                if statically_known_true(_sym_mod(group_len, num_chunks) == 0):
+                    return group_len // num_chunks
+                second_split_size = (group_len + num_chunks - 1) // num_chunks
+                second_start = torch.sym_min(second_split_size * rank, group_len)
+                second_end = torch.sym_min(second_split_size * (rank + 1), group_len)
+                return torch.sym_max(0, second_end - second_start)
+
+            if isinstance(curr_local_size, int):
+                if curr_local_size <= 0:
+                    return 0, offset
+                first_split_size = (
+                    curr_local_size + split_factor_int - 1
+                ) // split_factor_int
+                num_full, rem = divmod(curr_local_size, first_split_size)
+                local_shard_size: IntLikeType = num_full * _group_chunk_size(
+                    first_split_size
+                )
+                if rem:
+                    local_shard_size = local_shard_size + _group_chunk_size(rem)
+                return local_shard_size, offset  # pyrefly: ignore[bad-return]
+
+            local_shard_size = 0
             first_split_size = (curr_local_size + split_factor - 1) // split_factor
             for split_idx in range(split_factor_int):
                 first_start = torch.sym_min(
@@ -1396,12 +1433,7 @@ class _StridedShard(torch._C._distributed.StridedShard):
                     first_split_size * (split_idx + 1), curr_local_size
                 )
                 first_len = torch.sym_max(0, first_end - first_start)
-                second_split_size = (first_len + num_chunks - 1) // num_chunks
-                second_start = torch.sym_min(second_split_size * rank, first_len)
-                second_end = torch.sym_min(second_split_size * (rank + 1), first_len)
-                local_shard_size = local_shard_size + torch.sym_max(
-                    0, second_end - second_start
-                )
+                local_shard_size = local_shard_size + _group_chunk_size(first_len)
             return local_shard_size, offset  # pyrefly: ignore[bad-return]
 
         # indices_tensor is 1D torch.arange(logical_dim_size) unsqueezed
@@ -1422,9 +1454,6 @@ class _StridedShard(torch._C._distributed.StridedShard):
         sharded_indices = [shard.view(-1) for shard in sharded_indices]
 
         local_shard_size = _StridedShard._local_shard_size(sharded_indices, rank)
-        if offset_mode is _StridedShardOffsetMode.NONE:
-            # Avoid .tolist() which creates unbacked SymInts under FakeTensorMode.
-            return local_shard_size, None
         if local_shard_size > 0:
             offsets = sharded_indices[rank].tolist()
         else:
