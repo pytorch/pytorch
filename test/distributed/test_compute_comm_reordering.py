@@ -6,6 +6,7 @@ import torch
 import torch._dynamo
 import torch._dynamo.logging
 import torch._dynamo.test_case
+import torch.distributed as dist
 
 # for some reason importing functional collectives after dynamo breaks collectives handling!
 import torch.distributed._functional_collectives as _functional_collectives
@@ -22,21 +23,14 @@ from torch._inductor.comm_analysis import (
     NVIDIA_GPU_TYPE,
 )
 from torch._inductor.utils import run_and_get_triton_code
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_distributed import (
     _dynamo_dist_per_rank_init,
     at_least_x_gpu,
     DynamoDistributedMultiProcTestCase,
-    requires_accelerator_dist_backend,
 )
-from torch.testing._internal.common_fsdp import get_devtype
-from torch.testing._internal.common_utils import (
-    instantiate_parametrized_tests,
-    parametrize,
-)
-from torch.testing._internal.inductor_utils import HAS_GPU
-
-
-device_type = get_devtype().type
+from torch.testing._internal.common_utils import HardwareClassification, parametrize
+from torch.testing._internal.inductor_utils import HAS_TRITON
 
 
 def get_snode_runtime_for_reorder_compute_test(snode):
@@ -87,16 +81,16 @@ def create_grouped_node_for_allreduce_and_its_deps(snodes):
     return new_snode_order
 
 
-@requires_accelerator_dist_backend()
 @unittest.skipIf(
     torch._inductor.config.triton.native_matmul,
     "native matmul is fused with surrounding ops",
 )
-@instantiate_parametrized_tests
 class TestComputeCommReorderingMultiProc(DynamoDistributedMultiProcTestCase):
     """
     Run correctness checks in multi-proc runner, mark with minimum # GPUs to run under
     """
+
+    hw_classification = HardwareClassification.ACCELERATOR
 
     def get_world_trs(self):
         return {
@@ -111,7 +105,14 @@ class TestComputeCommReorderingMultiProc(DynamoDistributedMultiProcTestCase):
         # works around issue with skipif<2 and workers with unpredictable #s gpu
         return 2
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    def _pg_backend(self, device_type):
+        # Real collectives need a backend actually built into this build.
+        backend = self.backend(device_type)
+        if at_least_x_gpu(2) and not dist.is_backend_available(backend):
+            self.skipTest(f"distributed backend '{backend}' is not available")
+        return backend
+
+    @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     @patch.object(torch._inductor.config, "allow_buffer_reuse", True)
     # TODO: somehow inductor bg compile threads are causing hangs at exit with distributed work dtor
     @patch.object(torch._inductor.config, "compile_threads", 1)
@@ -124,7 +125,9 @@ class TestComputeCommReorderingMultiProc(DynamoDistributedMultiProcTestCase):
             "sink_waits",
         ],
     )
-    def test_sink_waits(self):
+    def test_sink_waits(self, device):
+        device_type = torch.device(device).type
+
         def func(a):
             ar = _functional_collectives.all_reduce(a, "sum", "0")
             b = torch.matmul(a, a)
@@ -133,7 +136,7 @@ class TestComputeCommReorderingMultiProc(DynamoDistributedMultiProcTestCase):
         with _dynamo_dist_per_rank_init(
             self.rank,
             self.world_size,
-            self.backend(device_type),
+            self._pg_backend(device_type),
             fake_pg=not at_least_x_gpu(2),
             rdvz_file=self.file_name,
         ):
@@ -154,7 +157,7 @@ class TestComputeCommReorderingMultiProc(DynamoDistributedMultiProcTestCase):
             correct = func(inputs)
             self.assertTrue(same(out, correct))
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     @patch.object(torch._inductor.config, "allow_buffer_reuse", True)
     # TODO: somehow inductor bg compile threads are causing hangs at exit with distributed work dtor
     @patch.object(torch._inductor.config, "compile_threads", 1)
@@ -167,7 +170,9 @@ class TestComputeCommReorderingMultiProc(DynamoDistributedMultiProcTestCase):
             "raise_comms",
         ],
     )
-    def test_raise_comms(self):
+    def test_raise_comms(self, device):
+        device_type = torch.device(device).type
+
         def func(a):
             b = torch.matmul(a, a)
             c = torch.relu(b)
@@ -178,7 +183,7 @@ class TestComputeCommReorderingMultiProc(DynamoDistributedMultiProcTestCase):
         with _dynamo_dist_per_rank_init(
             self.rank,
             self.world_size,
-            self.backend(device_type),
+            self._pg_backend(device_type),
             fake_pg=not at_least_x_gpu(2),
             rdvz_file=self.file_name,
         ):
@@ -207,7 +212,7 @@ class TestComputeCommReorderingMultiProc(DynamoDistributedMultiProcTestCase):
             correct = func(inputs)
             self.assertTrue(same(out, correct))
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     @patch.object(torch._inductor.config, "allow_buffer_reuse", True)
     # TODO: somehow inductor bg compile threads are causing hangs at exit with distributed work dtor
     @patch.object(torch._inductor.config, "compile_threads", 1)
@@ -220,7 +225,9 @@ class TestComputeCommReorderingMultiProc(DynamoDistributedMultiProcTestCase):
             "raise_comms",
         ],
     )
-    def test_sink_waits_raise_comms(self):
+    def test_sink_waits_raise_comms(self, device):
+        device_type = torch.device(device).type
+
         def func(a, *, tag, ranks, group_size):
             b = torch.matmul(a, a)
             c = torch.relu(b)
@@ -233,7 +240,7 @@ class TestComputeCommReorderingMultiProc(DynamoDistributedMultiProcTestCase):
         with _dynamo_dist_per_rank_init(
             self.rank,
             self.world_size,
-            self.backend(device_type),
+            self._pg_backend(device_type),
             fake_pg=not at_least_x_gpu(2),
             rdvz_file=self.file_name,
         ):
@@ -264,7 +271,7 @@ class TestComputeCommReorderingMultiProc(DynamoDistributedMultiProcTestCase):
             correct = func(inputs, **self.get_world_trs())
             self.assertTrue(same(out, correct))
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     @patch.object(torch._inductor.config, "allow_buffer_reuse", True)
     # TODO: somehow inductor bg compile threads are causing hangs at exit with distributed work dtor
     @patch.object(torch._inductor.config, "compile_threads", 1)
@@ -281,7 +288,9 @@ class TestComputeCommReorderingMultiProc(DynamoDistributedMultiProcTestCase):
         "runtime_estimations_mms_benchmark",
         False,
     )
-    def test_reorder_compute_for_overlap(self):
+    def test_reorder_compute_for_overlap(self, device):
+        device_type = torch.device(device).type
+
         def func(a, *, tag, ranks, group_size):
             ar = _functional_collectives.all_reduce(a, "sum", ranks, tag)
             g = torch.matmul(a, a)
@@ -295,7 +304,7 @@ class TestComputeCommReorderingMultiProc(DynamoDistributedMultiProcTestCase):
         with _dynamo_dist_per_rank_init(
             self.rank,
             self.world_size,
-            self.backend(device_type),
+            self._pg_backend(device_type),
             fake_pg=not at_least_x_gpu(2),
             rdvz_file=self.file_name,
         ):
@@ -325,7 +334,7 @@ class TestComputeCommReorderingMultiProc(DynamoDistributedMultiProcTestCase):
             correct = func(inputs, **self.get_world_trs())
             self.assertTrue(same(out, correct))
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     @patch.object(torch._inductor.config, "allow_buffer_reuse", True)
     # TODO: somehow inductor bg compile threads are causing hangs at exit with distributed work dtor
     @patch.object(torch._inductor.config, "compile_threads", 1)
@@ -342,7 +351,9 @@ class TestComputeCommReorderingMultiProc(DynamoDistributedMultiProcTestCase):
         "estimate_op_runtime",
         get_snode_runtime_for_reorder_compute_test,
     )
-    def test_reorder_compute_for_overlap_custom_runtime_estimation(self):
+    def test_reorder_compute_for_overlap_custom_runtime_estimation(self, device):
+        device_type = torch.device(device).type
+
         def func(a, *, tag, ranks, group_size):
             ar = _functional_collectives.all_reduce(a, "sum", ranks, tag)
             g = torch.matmul(a, a)
@@ -356,7 +367,7 @@ class TestComputeCommReorderingMultiProc(DynamoDistributedMultiProcTestCase):
         with _dynamo_dist_per_rank_init(
             self.rank,
             self.world_size,
-            self.backend(device_type),
+            self._pg_backend(device_type),
             fake_pg=not at_least_x_gpu(2),
             rdvz_file=self.file_name,
         ):
@@ -386,7 +397,7 @@ class TestComputeCommReorderingMultiProc(DynamoDistributedMultiProcTestCase):
             correct = func(inputs, **self.get_world_trs())
             self.assertTrue(same(out, correct))
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     @unittest.skipIf(
         torch._inductor.config.triton.native_matmul,
         "native matmul is fused with surrounding ops",
@@ -399,7 +410,9 @@ class TestComputeCommReorderingMultiProc(DynamoDistributedMultiProcTestCase):
         create_grouped_node_for_allreduce_and_its_deps,
     )
     @parametrize("combo_kernels", (False, True))
-    def test_grouped_scheduler_node(self, combo_kernels):
+    def test_grouped_scheduler_node(self, device, combo_kernels):
+        device_type = torch.device(device).type
+
         def func(a, *, tag, ranks, group_size):
             add = a + a
             div = add / a
@@ -415,7 +428,7 @@ class TestComputeCommReorderingMultiProc(DynamoDistributedMultiProcTestCase):
             with _dynamo_dist_per_rank_init(
                 self.rank,
                 self.world_size,
-                self.backend(device_type),
+                self._pg_backend(device_type),
                 fake_pg=not at_least_x_gpu(2),
                 rdvz_file=self.file_name,
             ):
@@ -436,9 +449,10 @@ class TestComputeCommReorderingMultiProc(DynamoDistributedMultiProcTestCase):
                 correct = func(inputs, **self.get_world_trs())
                 self.assertTrue(same(out, correct))
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     @torch._inductor.config.patch(force_disable_caches=True)
-    def test_inductor_default_comms_ordering(self):
+    def test_inductor_default_comms_ordering(self, device):
+        device_type = torch.device(device).type
         pg_info = self.get_world_trs()
         tag = pg_info["tag"]
         ranks = pg_info["ranks"]
@@ -495,6 +509,10 @@ graph():
         ):
             fn(g1, g2, g3)
 
+
+class TestCommAnalysisHeuristics(DynamoDistributedMultiProcTestCase):
+    hw_classification = HardwareClassification.CUDA
+
     def test_nccl_heuristics(self):
         if len(baseLat) != len(NCCL_ALGO):
             raise AssertionError(
@@ -523,6 +541,10 @@ graph():
                 f"Expected len(llMaxBws) == len(NVIDIA_GPU_TYPE), got {len(llMaxBws)} vs {len(NVIDIA_GPU_TYPE)}"
             )
 
+
+instantiate_device_type_tests(
+    TestComputeCommReorderingMultiProc, globals(), except_for=["cpu"], allow_xpu=True
+)
 
 if __name__ == "__main__":
     from torch._dynamo.test_case import run_tests
