@@ -143,6 +143,7 @@
 #include <cctype>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -1921,9 +1922,13 @@ struct KernelLaunchInfo {
   std::optional<uint64_t> occupancyLimitSharedMem;
   std::optional<uint64_t> occupancyLimitWarps;
   std::optional<uint64_t> occupancyLimitBarriers;
+  // Set when kineto reports a negative `est. achieved occupancy %` sentinel
+  // (e.g. -100 on invalid device id or cudaOcc failure), indicating that the
+  // zeroed `blockLimit*` fields are failure sentinels rather than measurements.
+  bool occupancyFailed{false};
   std::optional<double>
       maxWarpsPerCyclePct; // kineto "est. achieved occupancy %"
-  std::optional<uint64_t> maxWarpsAvgPerCycle; // kineto "warps per SM"
+  std::optional<double> maxWarpsAvgPerCycle; // kineto "warps per SM"
   std::optional<uint32_t> channel;
   // The hardware queue name a producer supplied outright, for a device that
   // reports no queue id. Both the display name and the key the queue interns
@@ -1993,7 +1998,11 @@ class GpuLaunchMetadataVisitor final : public ITypedMetadataVisitor {
       info_.occupancyLimitBarriers = toU64Clamped(value);
     } else if (
         field.name == CudaMetadataFields::kEstAchievedOccupancyPercent.name) {
-      info_.maxWarpsPerCyclePct = static_cast<double>(value);
+      if (value < 0) {
+        info_.occupancyFailed = true;
+      } else {
+        info_.maxWarpsPerCyclePct = static_cast<double>(value);
+      }
     } else if (
         field.name == CudaMetadataFields::kActiveBlocksPerMultiprocessor.name) {
       // Derived; consumers can recompute it from the occupancy limits.
@@ -2012,7 +2021,12 @@ class GpuLaunchMetadataVisitor final : public ITypedMetadataVisitor {
 
   void visitValue(const MetadataField<double>& field, double value) override {
     if (field.name == CudaMetadataFields::kWarpsPerSm.name) {
-      info_.maxWarpsAvgPerCycle = static_cast<uint64_t>(value);
+      // `warpsPerSm` is +inf when smCount == 0 (e.g. missing device props);
+      // skip non-finite / negative sentinels rather than emitting garbage or
+      // hitting UB.
+      if (std::isfinite(value) && value >= 0.0) {
+        info_.maxWarpsAvgPerCycle = value;
+      }
     } else {
       addRemaining(field.name, value);
     }
@@ -2658,11 +2672,47 @@ struct GpuIdentity {
   std::string architecture;
 };
 
-// Resolve one device's identity from its `deviceProperties` entry. The
-// vendor and the architecture come from the graphics API, which
-// `handleTraceStart` resolves by matching a vendor in the device name.
-// A name that names no vendor leaves nothing to derive, so those two
-// are read from the entry itself.
+// Infer the Perfetto graphics context API for a single `deviceProperties`
+// entry. Explicit non-NVIDIA/AMD `vendor` fields stay `UNDEFINED` so plugin
+// accelerators are never misclassified; otherwise, `computeMajor` (structural
+// CUDA signal for names like "Tesla V100-SXM2-16GB" or "Tesla T4") or
+// "NVIDIA" in `name`/`vendor` resolves to `CUDA`, and "AMD" resolves to `HIP`.
+perfetto::protos::pbzero::InternedGraphicsContext_Api resolveDeviceContextApi(
+    const nlohmann::json& dev) {
+  using ContextApi = perfetto::protos::pbzero::InternedGraphicsContext_Api;
+  if (const auto vendorIt = dev.find("vendor");
+      vendorIt != dev.end() && vendorIt->is_string()) {
+    const auto& vendor = vendorIt->get_ref<const std::string&>();
+    if (!vendor.empty()) {
+      if (vendor.find("NVIDIA") != std::string::npos) {
+        return ContextApi::CUDA;
+      }
+      if (vendor.find("AMD") != std::string::npos) {
+        return ContextApi::HIP;
+      }
+      return ContextApi::UNDEFINED;
+    }
+  }
+  if (const auto nameIt = dev.find("name");
+      nameIt != dev.end() && nameIt->is_string()) {
+    const auto& name = nameIt->get_ref<const std::string&>();
+    if (name.find("NVIDIA") != std::string::npos) {
+      return ContextApi::CUDA;
+    }
+    if (name.find("AMD") != std::string::npos) {
+      return ContextApi::HIP;
+    }
+  }
+  if (const auto majorIt = dev.find("computeMajor");
+      majorIt != dev.end() && majorIt->is_number_integer()) {
+    return ContextApi::CUDA;
+  }
+  return ContextApi::UNDEFINED;
+}
+
+// Resolve one device's identity from its `deviceProperties` entry using that
+// entry's own resolved graphics API. Entries whose API is `UNDEFINED` preserve
+// their explicit `vendor` and `architecture` fields verbatim.
 GpuIdentity resolveGpuIdentity(
     const nlohmann::json& dev,
     perfetto::protos::pbzero::InternedGraphicsContext_Api api) {
@@ -2919,36 +2969,28 @@ void PerfettoTraceLogger::handleTraceStart(
     }
   }
 
-  // Resolve the GPU API for this session from the GPU `name` / `vendor` fields
-  // in the parsed device props. Substring match: "NVIDIA" → CUDA,
-  // "AMD" → HIP. Anything else stays at the default `UNDEFINED` on the
-  // graphics context so consumers can fall back rather than receiving a
-  // mislabelled API, while subclasses can still resolve a custom logical-queue
-  // API label from `vendor`.
-  //
-  // TODO: name-substring matching is a stopgap. Once kineto /
-  // Perfetto surfaces an explicit GPU-vendor enum on its device-info
-  // surface (e.g. a `GpuVendor` field on `DeviceInfo` or on
-  // `Gpu::vendor` in the upstream `GpuInfo` proto), switch to that.
+  // Resolve the session-level GPU API from the parsed device properties using
+  // `resolveDeviceContextApi` (structural `computeMajor` for CUDA plus
+  // `vendor`/`name` matching). Anything else stays at `UNDEFINED` on the
+  // graphics context so consumers are never handed a mislabelled API, while
+  // subclasses can still resolve a custom logical-queue API label from
+  // `vendor`.
   using ContextApi = perfetto::protos::pbzero::InternedGraphicsContext_Api;
   if (parsedDeviceProps.is_array()) {
     for (const auto& dev : parsedDeviceProps) {
       if (!dev.is_object()) {
         continue;
       }
-      if (dev.contains("name") && dev["name"].is_string()) {
-        const auto& name = dev["name"].get_ref<const std::string&>();
-        if (name.find("NVIDIA") != std::string::npos) {
-          graphicsContextApi_.store(
-              ContextApi::CUDA, std::memory_order_relaxed);
-          logicalQueueApiName_ = "CUDA";
-          break;
-        }
-        if (name.find("AMD") != std::string::npos) {
-          graphicsContextApi_.store(ContextApi::HIP, std::memory_order_relaxed);
-          logicalQueueApiName_ = "HIP";
-          break;
-        }
+      const ContextApi devApi = resolveDeviceContextApi(dev);
+      if (devApi == ContextApi::CUDA) {
+        graphicsContextApi_.store(ContextApi::CUDA, std::memory_order_relaxed);
+        logicalQueueApiName_ = "CUDA";
+        break;
+      }
+      if (devApi == ContextApi::HIP) {
+        graphicsContextApi_.store(ContextApi::HIP, std::memory_order_relaxed);
+        logicalQueueApiName_ = "HIP";
+        break;
       }
       if (logicalQueueApiName_.empty() && dev.contains("vendor") &&
           dev["vendor"].is_string()) {
@@ -3074,8 +3116,6 @@ void PerfettoTraceLogger::handleTraceStart(
       packet->set_timestamp(ts);
       packet->set_timestamp_clock_id(kClockId);
       auto* gpuInfo = packet->set_gpu_info();
-      const auto api = static_cast<ContextApi>(
-          graphicsContextApi_.load(std::memory_order_relaxed));
       for (const nlohmann::json* entry :
            gpuInfoEntriesById(parsedDeviceProps)) {
         auto* gpu = gpuInfo->add_gpus();
@@ -3083,7 +3123,8 @@ void PerfettoTraceLogger::handleTraceStart(
           continue;
         }
         const nlohmann::json& dev = *entry;
-        const GpuIdentity identity = resolveGpuIdentity(dev, api);
+        const GpuIdentity identity =
+            resolveGpuIdentity(dev, resolveDeviceContextApi(dev));
         if (!identity.name.empty()) {
           gpu->set_name(identity.name);
         }
@@ -3804,13 +3845,22 @@ void PerfettoTraceLogger::emitGpuUserAnnotation(
   if (streamVisitor.stream.has_value()) {
     streamId = *streamVisitor.stream;
   }
-  // Only attach annotations to queues established by an eligible render stage
-  // (CUDA, HIP, or MTIA). This avoids misclassifying annotations from another
-  // backend in mixed-device captures.
+  // Only attach annotations to queues established by an eligible render
+  // stage (CUDA, HIP, or custom logical-queue backends). This avoids
+  // misclassifying annotations from another backend in mixed-device captures.
   const auto logicalTrack = findGenericGpuLogicalTrack(gpuId, streamId);
   if (!logicalTrack) {
-    // Preserve the existing synthetic render-stage lane for annotations which
-    // cannot be associated with a concrete logical queue.
+    // If a registered per-resource track exists (e.g., XPU or subdevice
+    // streams without a logical queue), keep concurrent streams separated on
+    // their resource tracks instead of collapsing them onto one fallback lane.
+    if (const auto devIt = devices_.find(activity.deviceId());
+        devIt != devices_.end() &&
+        devIt->second.resources.contains(activity.resourceId())) {
+      emitResourceSlice(activity, toString(activity.type()));
+      return;
+    }
+    // Otherwise fall back to the synthetic render-stage annotation lane (e.g.
+    // annotations with resource == -1).
     emitGpuRenderStage(
         activity, kGpuUserAnnotationStageIid, kGpuUserAnnotationHwQueueIid);
     return;
@@ -4331,7 +4381,12 @@ void PerfettoTraceLogger::emitGpuRenderStage(
     }
 
     auto* event = packet->set_gpu_render_stage_event();
-    event->set_event_id(encodeRankEventId(correlationId));
+    // GPU user annotations carry CPU-op correlation ids rather than host
+    // runtime launch ids; omit `event_id` so they never collide with
+    // `render_stage_submission_event_ids` on real kernel/memcpy launches.
+    if (stageIid != kGpuUserAnnotationStageIid) {
+      event->set_event_id(encodeRankEventId(correlationId));
+    }
     event->set_duration(durationNs);
     // gpu_id is a int32 device index. Skip when the source activity
     // has no associated GPU (kineto encodes "no GPU" as deviceId=-1
@@ -4409,35 +4464,37 @@ void PerfettoTraceLogger::emitGpuRenderStage(
               ComputeArgIid::SharedMemDynamic,
               *launchInfo.sharedMemDynamic);
         }
-        if (launchInfo.occupancyLimitBlocks) {
-          addComputeArgUint(
-              launch,
-              ComputeArgIid::OccupancyLimitBlocks,
-              *launchInfo.occupancyLimitBlocks);
-        }
-        if (launchInfo.occupancyLimitRegisters) {
-          addComputeArgUint(
-              launch,
-              ComputeArgIid::OccupancyLimitRegisters,
-              *launchInfo.occupancyLimitRegisters);
-        }
-        if (launchInfo.occupancyLimitSharedMem) {
-          addComputeArgUint(
-              launch,
-              ComputeArgIid::OccupancyLimitSharedMem,
-              *launchInfo.occupancyLimitSharedMem);
-        }
-        if (launchInfo.occupancyLimitWarps) {
-          addComputeArgUint(
-              launch,
-              ComputeArgIid::OccupancyLimitWarps,
-              *launchInfo.occupancyLimitWarps);
-        }
-        if (launchInfo.occupancyLimitBarriers) {
-          addComputeArgUint(
-              launch,
-              ComputeArgIid::OccupancyLimitBarriers,
-              *launchInfo.occupancyLimitBarriers);
+        if (!launchInfo.occupancyFailed) {
+          if (launchInfo.occupancyLimitBlocks) {
+            addComputeArgUint(
+                launch,
+                ComputeArgIid::OccupancyLimitBlocks,
+                *launchInfo.occupancyLimitBlocks);
+          }
+          if (launchInfo.occupancyLimitRegisters) {
+            addComputeArgUint(
+                launch,
+                ComputeArgIid::OccupancyLimitRegisters,
+                *launchInfo.occupancyLimitRegisters);
+          }
+          if (launchInfo.occupancyLimitSharedMem) {
+            addComputeArgUint(
+                launch,
+                ComputeArgIid::OccupancyLimitSharedMem,
+                *launchInfo.occupancyLimitSharedMem);
+          }
+          if (launchInfo.occupancyLimitWarps) {
+            addComputeArgUint(
+                launch,
+                ComputeArgIid::OccupancyLimitWarps,
+                *launchInfo.occupancyLimitWarps);
+          }
+          if (launchInfo.occupancyLimitBarriers) {
+            addComputeArgUint(
+                launch,
+                ComputeArgIid::OccupancyLimitBarriers,
+                *launchInfo.occupancyLimitBarriers);
+          }
         }
         if (launchInfo.maxWarpsPerCyclePct) {
           addComputeArgDouble(
@@ -4446,7 +4503,7 @@ void PerfettoTraceLogger::emitGpuRenderStage(
               *launchInfo.maxWarpsPerCyclePct);
         }
         if (launchInfo.maxWarpsAvgPerCycle) {
-          addComputeArgUint(
+          addComputeArgDouble(
               launch,
               ComputeArgIid::SmMaximumWarpsAvgPerActiveCycle,
               *launchInfo.maxWarpsAvgPerCycle);
@@ -4516,6 +4573,10 @@ void PerfettoTraceLogger::emitEvent(
   }
 
   const bool isHostApi = isHostApiActivityType(activity.type());
+  const bool suppressLegacyFlows = isHostApi ||
+      activity.type() == libkineto::ActivityType::CONCURRENT_KERNEL ||
+      activity.type() == libkineto::ActivityType::GPU_MEMCPY ||
+      activity.type() == libkineto::ActivityType::GPU_MEMSET;
 
   // Detect duplicate flow sources / terminators once per logical emit
   // (outside the Trace lambda, which would otherwise re-fire the
@@ -4527,7 +4588,7 @@ void PerfettoTraceLogger::emitEvent(
   // into a single chained `flow_table` row — warn so a misbehaving
   // producer is visible.
   if (activity.flowId() != 0) {
-    if (!isHostApi) {
+    if (!suppressLegacyFlows) {
       // Keyed on `flowId` alone, not `(flowId, flowType)`: `flowType` is
       // surfaced separately as a `__flow_type__` debug annotation and does
       // not participate in `flow_tracker` chaining — two distinct flows
@@ -4798,7 +4859,7 @@ void PerfettoTraceLogger::emitEvent(
     // wrong for fan-out. The GPU side never emits `flow_ids`, so
     // suppressing them here drops the pair entirely and the join
     // rides on `gpu_correlation` instead.
-    if (!isHostApi && activity.flowId() != 0) {
+    if (!suppressLegacyFlows && activity.flowId() != 0) {
       if (activity.flowStart()) {
         te->add_flow_ids(activity.flowId());
       } else {
