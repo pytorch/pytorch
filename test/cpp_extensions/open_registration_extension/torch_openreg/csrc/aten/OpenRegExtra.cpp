@@ -6,6 +6,8 @@
 #include <torch/csrc/autograd/autograd_not_implemented_fallback.h>
 #include <torch/library.h>
 
+#include "runtime/OpenRegHooks.h"
+
 namespace at::openreg {
 
 namespace {
@@ -177,6 +179,11 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
 TORCH_LIBRARY_FRAGMENT(openreg, m) {
   m.def("custom_autograd_fn_returns_self(Tensor input)-> Tensor");
   m.def("custom_autograd_fn_aliasing(Tensor(a) input)-> Tensor(a)");
+  m.def("_blob_hook_call_counts() -> int[]", [] {
+    return std::vector<int64_t>{
+        c10::openreg::g_from_blob_calls.load(),
+        c10::openreg::g_to_blob_calls.load()};
+  });
 }
 
 TORCH_LIBRARY_IMPL(openreg, AutogradPrivateUse1, m) {

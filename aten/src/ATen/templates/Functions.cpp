@@ -1,7 +1,9 @@
 #include <array>
 
+#include <ATen/DeviceAccelerator.h>
 #include <ATen/Functions.h>
 #include <ATen/Utils.h>
+#include <ATen/detail/PrivateUse1HooksInterface.h>
 #include <c10/core/Allocator.h>
 
 namespace at {
@@ -38,24 +40,16 @@ Tensor TensorMaker::make_tensor() {
    }
 
    TORCH_CHECK(!resizeable_ || allocator_ != nullptr, "Must specify an allocator with allocator() if you want to use resizeable_storage()");
-   Storage storage{Storage::use_byte_size_t{}, size_bytes, std::move(data_ptr), /*allocator=*/allocator_, /*resizable=*/resizeable_};
 
-   Tensor tensor = detail::make_tensor<TensorImpl>(
-       std::move(storage), opts_.computeDispatchKey(), opts_.dtype());
-
-  TensorImpl* tensor_impl = tensor.unsafeGetTensorImpl();
-  if (strides_) {
-    tensor_impl->set_sizes_and_strides(sizes_, *strides_);
-  } else {
-    tensor_impl->set_sizes_contiguous(sizes_);
-  }
-  if (storage_offset_) {
-    tensor_impl->set_storage_offset(*storage_offset_);
-  }
-
-  tensor_impl->set_requires_grad(opts_.requires_grad());
-
-  return tensor;
+   // An unregistered PrivateUse1 backend has no hooks to ask, so it keeps the generic path.
+   const auto device_type = device_->type();
+   if (at::accelerator::isAccelerator(device_type) &&
+       (device_type != kPrivateUse1 || at::isPrivateUse1HooksRegistered())) {
+     return Tensor(globalContext().getAcceleratorHooksInterface(device_type).fromBlob(
+         std::move(data_ptr), size_bytes, sizes_, strides_, storage_offset_, opts_, resizeable_, allocator_));
+   }
+   return Tensor(detail::make_tensor_from_blob(
+       std::move(data_ptr), size_bytes, sizes_, strides_, storage_offset_, opts_, resizeable_, allocator_));
  }
 
  std::size_t TensorMaker::computeStorageSize() const {
@@ -101,5 +95,38 @@ Tensor TensorMaker::make_tensor() {
    }
    return IntArrayRef(zeros, 1);
  }
+
+namespace detail {
+
+TensorBase make_tensor_from_blob(
+    DataPtr&& data_ptr,
+    std::size_t size_bytes,
+    IntArrayRef sizes,
+    OptionalIntArrayRef strides,
+    std::optional<int64_t> storage_offset,
+    const TensorOptions& options,
+    bool resizeable,
+    Allocator* allocator) {
+  Storage storage{Storage::use_byte_size_t{}, size_bytes, std::move(data_ptr), allocator, resizeable};
+
+  TensorBase tensor = make_tensor_base<TensorImpl>(
+      std::move(storage), options.computeDispatchKey(), options.dtype());
+
+  TensorImpl* tensor_impl = tensor.unsafeGetTensorImpl();
+  if (strides) {
+    tensor_impl->set_sizes_and_strides(sizes, *strides);
+  } else {
+    tensor_impl->set_sizes_contiguous(sizes);
+  }
+  if (storage_offset) {
+    tensor_impl->set_storage_offset(*storage_offset);
+  }
+
+  tensor_impl->set_requires_grad(options.requires_grad());
+
+  return tensor;
+}
+
+} // namespace detail
 
 } // namespace at
