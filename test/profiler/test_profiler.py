@@ -5266,7 +5266,11 @@ class TestProfilerTraceCompression(TestCase):
                 self.assertIsNone(prof._cuspy_profiler_observer)
                 self.assertIsNone(prof._cuspy_window_id)
             finally:
-                if calls and calls[0][0] == "set_export" and os.path.exists(calls[0][2]):
+                if (
+                    calls
+                    and calls[0][0] == "set_export"
+                    and os.path.exists(calls[0][2])
+                ):
                     os.remove(calls[0][2])
 
             # If set_export raises, the temporary Chrome JSON file is cleaned up.

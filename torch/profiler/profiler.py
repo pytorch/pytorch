@@ -806,7 +806,8 @@ class _KinetoProfile:
                 )
             if ".pftrace" not in os.path.basename(path):
                 raise ValueError(
-                    "Cuspy Perfetto trace output path must include '.pftrace' in its filename"
+                    "Cuspy Perfetto trace output path must include "
+                    "'.pftrace' in its filename"
                 )
             obs = self._cuspy_profiler_observer
             if obs is None or not obs.available or self._cuspy_window_id is None:
