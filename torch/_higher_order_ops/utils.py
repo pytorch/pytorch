@@ -1271,6 +1271,63 @@ def get_graph_output_example_values(gm: torch.fx.GraphModule) -> list[Any]:
     return [_get_example_value(n) for n in pytree.tree_flatten(output_node.args[0])[0]]
 
 
+def _user_kernel_mutated_inputs(
+    node: torch.fx.Node,
+    inp_storage_map: dict[StorageWeakRef, int],
+) -> list[int]:
+    """Indices into ``gm`` placeholders written by a user-kernel HOP node.
+
+    User-kernel calls (e.g. a Triton kernel) are traced as a mutation/functional
+    HOP pair whose tensors live in the ``kwargs`` dict, so the OpOverload scan
+    below never sees them. The functional HOP names the tensors it clones and
+    writes in ``tensors_to_clone``; the mutation HOP names them through the
+    DSL's ``get_mutated_tensors`` — the same query Inductor's
+    ``propagate_mutation`` makes for the node.
+    """
+    from torch._higher_order_ops.user_kernel_hop import get_user_kernel_hop_info
+
+    kernel_kwargs = node.kwargs.get("kwargs")
+    if not isinstance(kernel_kwargs, dict):
+        return []
+    info = get_user_kernel_hop_info(node.target)
+    if info is None:
+        return []
+    if node.target is info.functional:
+        mutated_names = node.kwargs.get("tensors_to_clone") or []
+    elif node.target is info.mutation:
+        try:
+            mutated_names = info.get_mutated_tensors(
+                node.kwargs,
+                {
+                    name: _get_example_value(arg)
+                    for name, arg in kernel_kwargs.items()
+                },
+            )
+        except Exception:
+            # The kernel cannot be analyzed here (e.g. its side table entry
+            # is gone); assume every tensor argument is written, matching the
+            # fallback the Triton analysis itself uses. Over-reporting a
+            # mutation only adds a copy-back of an unchanged value.
+            mutated_names = [
+                name
+                for name, arg in kernel_kwargs.items()
+                if isinstance(_get_example_value(arg), torch.Tensor)
+            ]
+    else:
+        return []
+    mutated_inputs = []
+    for name in mutated_names:
+        arg = kernel_kwargs.get(name)
+        if arg is None:
+            continue
+        arg_val = _get_example_value(arg)
+        if isinstance(arg_val, torch.Tensor):
+            storage = _tensor_storage(arg_val)
+            if storage in inp_storage_map:
+                mutated_inputs.append(inp_storage_map[storage])
+    return mutated_inputs
+
+
 def check_input_alias_and_mutation_return_outputs(
     gm: torch.fx.GraphModule,
 ) -> tuple[
@@ -1330,6 +1387,13 @@ def check_input_alias_and_mutation_return_outputs(
                         )
                     if _tensor_storage(arg_val) in inp_storage_map:
                         mutated_inputs.append(inp_storage_map[_tensor_storage(arg_val)])
+        elif node.op == "call_function" and isinstance(
+            node.target, HigherOrderOperator
+        ):
+            # User-kernel HOPs (e.g. triton_kernel_wrapper_mutation) write
+            # tensors passed in their ``kwargs`` dict, which the OpOverload
+            # scan above does not look into.
+            mutated_inputs.extend(_user_kernel_mutated_inputs(node, inp_storage_map))
 
     return (
         inp_inp_alias_map,

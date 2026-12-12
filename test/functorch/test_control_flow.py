@@ -38,6 +38,7 @@ from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_TRITON
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     onlyAccelerator,
+    onlyCUDA,
     preserves_device_selection,
     skipCUDAIf,
     skipXPUIf,
@@ -13584,6 +13585,45 @@ class <lambda>(torch.nn.Module):
             return (sin,)
 """,
             )
+
+    @onlyCUDA
+    @skipIfTorchDynamo("Graph is not captured by backend if test with dynamo")
+    @skipCUDAIf(not SM70OrLater, "triton")
+    @parametrize("dynamic", [True, False])
+    def test_cond_auto_functionalize_triton_kernel_input_mutation(
+        self, device, dynamic
+    ):
+        # Regression for #207174: a user Triton kernel writing into a cond
+        # branch input must be reported as an input mutation, like the same
+        # write done with an aten op, so the write propagates out of the cond
+        # instead of being silently dropped.
+        import triton
+        import triton.language as tl
+
+        @triton.jit
+        def mul2_inplace_kernel(ptr, n_elements, BLOCK_SIZE: tl.constexpr):
+            pid = tl.program_id(0)
+            offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+            mask = offsets < n_elements
+            tl.store(ptr + offsets, tl.load(ptr + offsets, mask=mask) * 2, mask=mask)
+
+        class M(torch.nn.Module):
+            def forward(self, pred, x, y):
+                def true_fn(x, y):
+                    mul2_inplace_kernel[(x.numel(),)](
+                        x, x.numel(), BLOCK_SIZE=16
+                    )
+                    return x + y
+
+                def false_fn(x, y):
+                    return x - y
+
+                return torch.cond(pred, true_fn, false_fn, (x, y))
+
+        pred = torch.tensor(True)
+        x = torch.arange(1.0, 5.0)
+        y = torch.ones(4)
+        self.check(M, (pred, x, y), device, dynamic)
 
     @skipIfTorchDynamo("Graph is not captured by backend if test with dynamo")
     @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
