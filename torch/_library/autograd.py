@@ -1,7 +1,9 @@
 # mypy: allow-untyped-defs
 import dataclasses
+from collections import namedtuple
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, Protocol
 
 from torch import _C, _ops, autograd, Tensor
@@ -125,7 +127,7 @@ def make_autograd_impl(op: _ops.OpOverload, info: InfoProtocol) -> Callable:
     )
 
     if has_tensorlist_like_args:
-        Generated = supports_tensorlist(Generated)
+        Generated = supports_tensorlist(Generated, schema)
 
     # The dispatcher passes any keyword-only-args as kwargs and the
     # rest of the args (even if specified as kwargs) as args.
@@ -150,16 +152,37 @@ def make_autograd_impl(op: _ops.OpOverload, info: InfoProtocol) -> Callable:
     return autograd_impl
 
 
-def supports_tensorlist(cls: Any) -> Any:
-    """Allows a given autograd.Function class to support List[Tensor] inputs/outputs.
+def supports_tensorlist(cls: Any, schema: _C.FunctionSchema | None = None) -> Any:
+    """Allows a given autograd.Function class to support tensorlist inputs/outputs.
 
     Regular autograd.Function has a constraint that it only directly supports autograd for
     Tensors. Applying @supports_tensorlist enables an autograd.Function to support
-    autograd for List[Tensor] inputs and outputs.
+    autograd for List[Tensor] and List[Optional[Tensor]] inputs and outputs. None
+    elements become separate non-Tensor inputs and outputs: backward must return
+    None for input positions that are None, and receives a None grad for output
+    positions that are None.
+
+    `schema` says which positions may hold a Tensor?[]. Elsewhere a list is only
+    a tensorlist if all of its elements are Tensors, so args like List[int] or
+    Any[] keep their existing backward convention. Without a schema the same
+    rule applies to every position.
     """
     orig_forward = cls.forward
     orig_backward = cls.backward
     orig_apply = cls.apply
+
+    if schema is None:
+        arg_allows_none = None
+        ret_allows_none = None
+    else:
+        arg_allows_none = [
+            utils.is_tensorlist_like_type(a.type)
+            for a in schema.arguments
+            if not a.kwarg_only
+        ]
+        ret_allows_none = [
+            utils.is_tensorlist_like_type(r.type) for r in schema.returns
+        ]
 
     @dataclass
     class TensorListMetadata:
@@ -181,7 +204,7 @@ def supports_tensorlist(cls: Any) -> Any:
         metadata.result_is_tuple = isinstance(result, tuple)
         if not metadata.result_is_tuple:
             result = (result,)
-        flat_result, output_spec = _pytree.tree_flatten(result, not_list_of_tensor)
+        flat_result, output_spec = _flatten_tensorlist(result, ret_allows_none)
         metadata.output_spec = output_spec
 
         if hasattr(ctx, "_pt_metadata"):
@@ -220,24 +243,22 @@ def supports_tensorlist(cls: Any) -> Any:
 
         if not isinstance(grad_inputs, tuple):
             grad_inputs = (grad_inputs,)
-        # Assume that any Nones in the backward are Tensors.
-        # If the forward has an arg that is [1, 2, 3], the backward should
-        # return None as the grad.
-        # If the forward has an arg that is [tensor, tensor], the backward
-        # may return [None, None], [grad, None], [None, grad], or [grad, grad].
-        flat_grad_inputs, grad_inputs_spec = _pytree.tree_flatten(
-            grad_inputs, not_list_of_optional_tensor
-        )
-        if grad_inputs_spec != metadata.input_spec:
+        # The grads must have the same structure as the inputs, which are
+        # exactly the leaves of the saved input spec. Flattening against that
+        # spec (instead of against the grad values) is what allows a position
+        # the forward treated as a Tensor to receive a None grad.
+        try:
+            flat_grad_inputs = metadata.input_spec.flatten_up_to(grad_inputs)
+        except ValueError as e:
             raise RuntimeError(
                 f"Expected the return from backward to be of the same structure "
-                f"as the inputs. Got: {grad_inputs_spec} (return from backward), "
-                f"{metadata.input_spec} (inputs)"
-            )
+                f"as the inputs. Got: {_pytree.tree_structure(grad_inputs)} "
+                f"(return from backward), {metadata.input_spec} (inputs)"
+            ) from e
         return tuple(flat_grad_inputs + [None])
 
     def new_apply(*args):
-        flat_args, input_spec = _pytree.tree_flatten(args, is_leaf=not_list_of_tensor)
+        flat_args, input_spec = _flatten_tensorlist(args, arg_allows_none)
         metadata = TensorListMetadata(input_spec)
         result = orig_apply(*flat_args, metadata)  # type: ignore[misc]
         if metadata.output_spec is None:
@@ -259,17 +280,41 @@ def supports_tensorlist(cls: Any) -> Any:
     return cls
 
 
-def not_list_of_tensor(tree):
+def _flatten_tensorlist(values, allows_none):
+    """Flattens `values`, one position at a time.
+
+    `allows_none` has one bool per schema argument/return: whether that position
+    is a Tensor?[] and may therefore hold None elements. It is None when the
+    Function was decorated without a schema, in which case the legacy rule
+    applies and no position may hold None. A list of Tensors is a tensorlist at
+    every position either way; the flag only decides whether None elements
+    belong to it.
+    """
+    if allows_none is None:
+        flags = [False] * len(values)
+    else:
+        flags = list(allows_none[: len(values)])
+        flags.extend([False] * (len(values) - len(flags)))
+    leaves, specs = [], []
+    for value, allow_none in zip(values, flags):
+        value_leaves, spec = _pytree.tree_flatten(
+            value, is_leaf=partial(not_list_of_tensor, allow_none=allow_none)
+        )
+        leaves.extend(value_leaves)
+        specs.append(spec)
+    if _pytree.is_namedtuple_instance(values):
+        # pytree models a namedtuple as type=namedtuple, context=the class.
+        return leaves, _pytree.TreeSpec(namedtuple, type(values), specs)
+    return leaves, _pytree.TreeSpec(tuple, None, specs)
+
+
+def not_list_of_tensor(tree, allow_none: bool = True):
+    """is_leaf predicate: a list only counts as a tensorlist if all of its
+    elements are Tensors, plus None when `allow_none` marks a Tensor?[]."""
     if isinstance(tree, tuple):
         return False
     if isinstance(tree, list):
-        return any(not isinstance(l, Tensor) for l in tree)
-    return True
-
-
-def not_list_of_optional_tensor(tree):
-    if isinstance(tree, tuple):
-        return False
-    if isinstance(tree, list):
-        return any(l is not None and not isinstance(l, Tensor) for l in tree)
+        return any(
+            not isinstance(l, Tensor) and not (allow_none and l is None) for l in tree
+        )
     return True
