@@ -396,6 +396,10 @@ static void registerXpuDeviceProperties(PyObject* module) {
       .def_property_readonly("gpu_subslice_count", xe_core_count)
       .def_property_readonly("xe_core_count", xe_core_count)
       .def_property_readonly("architecture", get_device_architecture)
+      .def_readonly("pci_domain_id", &DeviceProp::pci_domain_id)
+      .def_readonly("pci_bus_id", &DeviceProp::pci_bus_id)
+      .def_readonly("pci_device_id", &DeviceProp::pci_device_id)
+      .def_readonly("pci_address", &DeviceProp::pci_address)
       .def_property_readonly("type", get_device_type)
       .def_property_readonly(
           "uuid",
@@ -410,6 +414,9 @@ static void registerXpuDeviceProperties(PyObject* module) {
                    << std::uppercase << prop.device_id << std::dec << ", uuid="
                    << uuid_to_string(
                           reinterpret_cast<const char*>(prop.uuid.data()))
+                   << ", pci_bus_id=" << prop.pci_bus_id
+                   << ", pci_device_id=" << prop.pci_device_id
+                   << ", pci_domain_id=" << prop.pci_domain_id
                    << ", driver_version='" << prop.driver_version
                    << "', total_memory="
                    << prop.global_mem_size / (1024ull * 1024)
