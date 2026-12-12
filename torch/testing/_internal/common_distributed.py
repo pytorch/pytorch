@@ -64,6 +64,10 @@ logger.setLevel(logging.INFO)
 ACCELERATOR_DIST_BACKENDS = ["nccl", "xccl", "hccl"]
 DDP_RANK_DEVICES = ["cuda", "xpu"]
 HAS_ACCELERATOR = TEST_CUDA or TEST_HPU or TEST_XPU
+# Rank and world size fields before anything assigns them.
+# This is distinct from MAIN_PROCESS_RANK (-1) which is an assigned value meaning
+# this process dispatches to workers instead of running the test body.
+UNSET = -2
 
 
 def _run_with_nested_graph_breaks(
@@ -877,12 +881,12 @@ class MultiProcessTestCase(TestCase):
 
     # Overridden by a cross-node launcher.
     # Otherwise the whole world is local and the local_rank is global rank.
-    _local_world_size: int | None = None
-    _local_rank: int | None = None
+    _local_world_size: int = UNSET
+    _local_rank: int = UNSET
 
     @property
     def local_rank(self) -> int:
-        if self._local_rank is None:
+        if self._local_rank == UNSET:
             return self.rank
         return self._local_rank
 
@@ -892,7 +896,7 @@ class MultiProcessTestCase(TestCase):
 
     @property
     def local_world_size(self) -> int:
-        if self._local_world_size is None:
+        if self._local_world_size == UNSET:
             return self.world_size
         return self._local_world_size
 
@@ -1834,13 +1838,13 @@ class MultiProcContinuousTest(TestCase):
     # Class variables:
     MAIN_PROCESS_RANK = -1
     # number of test processes
-    world_size: int = -2  # unset state
-    # Number of local test processes. Equal to world_size in single node
-    local_world_size: int = -2  # unset state
+    world_size: int = UNSET  # unset state
     # rank of the current process
-    rank: int = -2  # unset state
-    # Node-local rank, set by _worker_loop alongside rank.
-    local_rank: int = -2  # unset state
+    rank: int = UNSET  # unset state
+    # Node-local rank and world size, set by _worker_loop alongside rank.
+    # Left unset if paths bypass _worker_loop.
+    local_world_size: int = UNSET  # unset state
+    local_rank: int = UNSET  # unset state
     # Rendezvous file
     rdvz_file: str | None = None
     # timeout configured per class
@@ -1880,7 +1884,8 @@ class MultiProcContinuousTest(TestCase):
     def _init_pg(cls, rank, world_size, rdvz_file):
         if rdvz_file is None:
             raise AssertionError("Expected rdvz_file to not be None")
-        # rank is global rank and local_rank is now available. `init_device_mesh` reads LOCAL_RANK to select the device without warning.
+        # cls.local_rank set by _worker_loop before this runs.
+        # `init_device_mesh` reads LOCAL_RANK to select the device without warning.
         os.environ["LOCAL_RANK"] = str(cls.local_rank)
         store = c10d.FileStore(rdvz_file, world_size)
         # create nccl processgroup with opts
@@ -2068,7 +2073,7 @@ class MultiProcContinuousTest(TestCase):
             world_size = cls.world_size
 
         # If world_size is not set (== -2), use device count
-        if world_size == -2:
+        if world_size == UNSET:
             world_size = torch.get_device_module(device_type).device_count()
             if world_size == 0:
                 raise unittest.SkipTest(f"No {device_type} devices available")
