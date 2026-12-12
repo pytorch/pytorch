@@ -5256,6 +5256,48 @@ class TestBlackwellBMMTemplate(TestCase):
         not has_datacenter_blackwell_tma_device(),
         "Need Blackwell with device-side TMA support in Triton",
     )
+    @parametrize("k", (64, 128))
+    def test_blackwell_bmm_template_min_k_tiles(self, k: int):
+        # A config with min_k_tiles=2 is offered only when K spans at least
+        # two of its BLOCK_K tiles.
+        a = torch.randn(4, 256, k, device=GPU_TYPE, dtype=torch.bfloat16)
+        b = torch.randn(4, k, 128, device=GPU_TYPE, dtype=torch.bfloat16)
+        offered = []
+
+        def lowering(a_node, b_node):
+            choices = V.choices.get_template_configs(
+                MMKernelInputs([a_node, b_node]),
+                [blackwell_ws_persistent_tma_bmm_template],
+                "bmm",
+            )
+            offered.extend(choices)
+            return choices[0].output_node()
+
+        configs = (
+            BlackwellBMMConfig(64, 64, 128, 5, 4),
+            BlackwellBMMConfig(64, 128, 64, 6, 4, min_k_tiles=2),
+        )
+        with (
+            mock.patch.dict(
+                lowerings,
+                {torch.ops.inductor_test.blackwell_bmm.default: lowering},
+            ),
+            mock.patch.object(
+                CUDABlackwellBMMTemplateConfigHeuristic, "bmm_configs", configs
+            ),
+            config.patch(compile_threads=1),
+        ):
+            torch.compile(blackwell_bmm, fullgraph=True)(a, b)
+
+        self.assertEqual(len(offered), 2 if k > 64 else 1, offered)
+        self.assertEqual(
+            any("BLOCK_N=128" in c.description for c in offered), k > 64
+        )
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
     def test_blackwell_bmm_template_flat_output_rejects_m_tail(self) -> None:
         bsz, m, k, n = 3, 200, 256, 136
         a = torch.randn(bsz, m, k, device=GPU_TYPE, dtype=torch.bfloat16)

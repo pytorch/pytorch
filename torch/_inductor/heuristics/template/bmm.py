@@ -184,6 +184,8 @@ class CUDABlackwellBMMTemplateConfigHeuristic(TemplateConfigHeuristics):
         }
         use_meta_ws = meta_ws_enabled()
         for candidate in self.bmm_configs:
+            if math.ceil(k / candidate.block_k) < candidate.min_k_tiles:
+                continue
             # Meta autoWS data partitioning offsets the batch coordinate of a
             # rank-3 A descriptor load instead of M, so only a broadcast
             # (rank-2) A may be partitioned.
