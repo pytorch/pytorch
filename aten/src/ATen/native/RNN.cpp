@@ -133,14 +133,14 @@ bool use_miopen(const at::Tensor& input, const double dropout_state) {
     return is_miopen_acceptable;
 }
 
-bool use_mkldnn(const Tensor& input, TensorList params, TensorList hx) {
+bool use_mkldnn(const Tensor& input, TensorList params, TensorList hx, bool train) {
 #if AT_MKLDNN_ENABLED()
   if (!at::globalContext().userEnabledMkldnn()) {
     return false;
   }
   // XPU: oneDNN LSTM for inference (GPU primitive supports f32 and f16)
   if (input.is_xpu()) {
-    return !at::GradMode::is_enabled() &&
+    return !train && !at::GradMode::is_enabled() &&
         (input.scalar_type() == kFloat || input.scalar_type() == kHalf) &&
         input.numel() != 0;
   }
@@ -164,6 +164,7 @@ bool use_mkldnn(const Tensor& input, TensorList params, TensorList hx) {
 #else
   (void)params;
   (void)hx;
+  (void)train;
   return false;
 #endif
 }
@@ -1588,7 +1589,7 @@ std::tuple<Tensor, Tensor, Tensor> lstm(
     }
   }
 
-  if (use_mkldnn(_input, _params, hx)) {
+  if (use_mkldnn(_input, _params, hx, train)) {
     if (!has_projections) {
       if (hx[0].unsafeGetTensorImpl()->has_symbolic_sizes_strides()) {
         TORCH_WARN_ONCE(
@@ -1651,7 +1652,7 @@ std::tuple<Tensor, Tensor, Tensor> lstm(
 
   // If packed sequence has uniform batch size, unwrap to regular tensor
   // and dispatch to the standard lstm (enables oneDNN path for CPU/XPU)
-  if (!has_projections && use_mkldnn(data, _params, hx) && batch_sizes.size(0) > 0) {
+  if (!has_projections && use_mkldnn(data, _params, hx, train) && batch_sizes.size(0) > 0) {
     const int64_t* bs_ptr = batch_sizes.const_data_ptr<int64_t>();
     int64_t first_batch = bs_ptr[0];
     bool uniform = true;
