@@ -393,8 +393,8 @@ TEST(OutputPerfettoTest, TraceCarriesClockSnapshot) {
   // Appendix row: "Clock-source coordination for multi-producer
   // alignment (`clock_snapshot` packets)". PerfettoTraceLogger writes a
   // single uncompressed ClockSnapshot preamble packet at offset 0 so
-  // BOOTTIME, REALTIME, and MONOTONIC are defined before any producer
-  // (`CLOCK_REALTIME`) packet arrives.
+  // BOOTTIME and REALTIME (plus MONOTONIC on Linux) are defined before any
+  // producer (`CLOCK_REALTIME`) packet arrives.
   using BuiltinClock = perfetto::protos::pbzero::BuiltinClock;
   const auto traceFile = emitRepresentativeTrace("clock");
   const std::string& outputPath = traceFile.path();
@@ -440,7 +440,9 @@ TEST(OutputPerfettoTest, TraceCarriesClockSnapshot) {
   EXPECT_GT(clockReadings[BuiltinClock::BUILTIN_CLOCK_REALTIME], 0u)
       << "BUILTIN_CLOCK_REALTIME must be present in ClockSnapshot so "
       << "Kineto's CLOCK_REALTIME events resolve to trace time";
+#if defined(__linux__)
   EXPECT_GT(clockReadings[BuiltinClock::BUILTIN_CLOCK_MONOTONIC], 0u);
+#endif
   EXPECT_EQ(snapshotMachineId, producerMachineId)
       << "ClockSnapshot machine_id must match producer packets";
 }
@@ -670,23 +672,16 @@ TEST(
   const auto traceFile =
       createTempTraceFile("PerfettoTraceLoggerTest.zstd_batches.", "");
   const std::string& outputPath = traceFile.path();
-  const int32_t kPid = processId();
   {
     PerfettoTraceLogger logger(
         /*packet_compression_enabled=*/true,
         /*drain_every_n_events=*/8);
     ASSERT_TRUE(logger.initializeOutputStream(outputPath));
     for (int i = 0; i < 32; ++i) {
-      libkineto::GenericTraceActivity op;
-      op.startTime = 1000 + (static_cast<int64_t>(i) * 10);
-      op.endTime = op.startTime + 5;
-      op.activityType = libkineto::ActivityType::CPU_OP;
-      op.activityName = "zstd_batch_op";
-      op.device = kPid;
-      op.resource = 100;
-      op.threadId = 100;
-      op.id = i;
-      logger.handleActivity(op);
+      const int64_t start = 1000 + (static_cast<int64_t>(i) * 10);
+      libkineto::TraceSpan span(
+          start, start + 5, "zstd_batch_span_" + std::to_string(i));
+      logger.handleTraceSpan(span);
     }
     logger.finalizeTrace();
   }
