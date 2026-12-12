@@ -1,5 +1,6 @@
 # mypy: allow-untyped-defs
 import dataclasses
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -19,6 +20,26 @@ class InfoProtocol(Protocol):
 class Info:
     _backward_fn: Callable | None
     _setup_context_fn: Callable | None
+
+
+class _ForwardInputs(threading.local):
+    """What a custom op's autograd kernel passes its autograd.Function's
+    forward besides the op's arguments: the dispatch keyset and the
+    keyword-only arguments. Passing them to apply would make them inputs of the
+    autograd.Function, which backward would then have to hide. A stack because
+    the code between the push and forward can call custom ops itself; they
+    push and pop their own entries before forward pops this one.
+
+    This relies on apply calling forward at most once per push, synchronously
+    on the pushing thread. That holds while the autograd.Function has no
+    setup_context staticmethod: under torch.func transforms apply then raises
+    before forward instead of running functorch's Python code in between."""
+
+    def __init__(self) -> None:
+        self.stack: list[tuple[_C.DispatchKeySet, dict[str, Any]]] = []
+
+
+_forward_inputs = _ForwardInputs()
 
 
 def make_autograd_impl(op: _ops.OpOverload, info: InfoProtocol) -> Callable:
@@ -43,11 +64,6 @@ def make_autograd_impl(op: _ops.OpOverload, info: InfoProtocol) -> Callable:
         for d in (*positional_defaults, *kwarg_only_defaults.values())
     )
 
-    @dataclass
-    class Metadata:
-        keyset: _C.DispatchKeySet
-        keyword_only_args: dict[str, Any]
-
     def redispatch_no_grad(keyset, args, kwargs):
         pyobj_dispatcher = op._pyobj_dispatcher
         if pyobj_dispatcher is not None:
@@ -56,12 +72,8 @@ def make_autograd_impl(op: _ops.OpOverload, info: InfoProtocol) -> Callable:
             return op.redispatch(keyset & _C._after_autograd_keyset, *args, **kwargs)
 
     def forward(ctx, *args):
-        metadata = args[-1]
-        args = args[:-1]
-
+        keyset, kwargs = _forward_inputs.stack.pop()
         with _C._AutoDispatchBelowAutograd():
-            keyset = metadata.keyset
-            kwargs = metadata.keyword_only_args
             pyobj_dispatcher = op._pyobj_dispatcher
             if pyobj_dispatcher is not None:
                 result = pyobj_dispatcher.redispatch_below_autograd(
@@ -101,13 +113,8 @@ def make_autograd_impl(op: _ops.OpOverload, info: InfoProtocol) -> Callable:
 
     def backward(ctx, *grads):
         if info._backward_fn:
-            try:
-                prev_needs_input_grad = ctx.needs_input_grad
-                ctx.needs_input_grad = prev_needs_input_grad[:-1]
-                result = info._backward_fn(ctx, *grads)
-            finally:
-                ctx.needs_input_grad = prev_needs_input_grad
-            num_actual_inputs = len(prev_needs_input_grad) - 1
+            num_actual_inputs = len(ctx.needs_input_grad)
+            result = info._backward_fn(ctx, *grads)
             valid_return_counts = {num_actual_inputs, num_positional_args}
             actual = len(result) if isinstance(result, tuple) else 1
             if actual not in valid_return_counts:
@@ -134,8 +141,7 @@ def make_autograd_impl(op: _ops.OpOverload, info: InfoProtocol) -> Callable:
                     )
                 if has_tensorlist_like_args:
                     result = result[:num_actual_inputs]
-                return (*result, None)
-            return result, None
+            return result
         raise RuntimeError(
             f"Trying to backward through {op} but no autograd "
             f"formula was registered. "
@@ -172,7 +178,16 @@ def make_autograd_impl(op: _ops.OpOverload, info: InfoProtocol) -> Callable:
         # itself, without calling this; see Note [Skipping custom_op's Autograd
         # kernel] in torch/csrc/utils/python_dispatch.cpp.
         if _C.is_grad_enabled() and _C._any_requires_grad(*args):
-            result = Generated.apply(*args, Metadata(keyset, keyword_only_args))  # type: ignore[attr-defined]
+            stack = _forward_inputs.stack
+            entry = (keyset, keyword_only_args)
+            try:
+                stack.append(entry)
+                result = Generated.apply(*args)  # type: ignore[attr-defined]
+            finally:
+                # forward pops the entry. If apply raised before forward ran,
+                # remove it so no other forward can take it.
+                if stack and stack[-1] is entry:
+                    stack.pop()
         else:
             result = redispatch_no_grad(keyset, args, keyword_only_args)
         return result
