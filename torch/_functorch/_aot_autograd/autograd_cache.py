@@ -942,6 +942,7 @@ class AOTAutogradCachePickler(FxGraphCachePickler):
                 cacheable.dynamic_shapes,
                 cacheable.aot_autograd_arg_pos_to_source,
                 cacheable.static_input_indices,
+                cacheable.saved_tensors_hooks_input_indices,
                 cacheable.enable_log,
                 cacheable.pre_dispatch,
                 cacheable.precompile_backend_id,
@@ -1356,8 +1357,9 @@ class AOTAutogradCache(GuardedCache[GenericAOTAutogradResult[Any, Any]]):
                 log.info("AOTAutograd cache hit for key %s", cache_key)
                 # The trace path emits this guard from merge_view_inputs, which a
                 # cache hit skips.
-                if _use_storage_overlap_partition_guard() and any(
-                    i.mutates_data for i in entry.runtime_metadata.input_info
+                if _use_storage_overlap_partition_guard() and (
+                    aot_config.saved_tensors_hooks_input_indices
+                    or any(i.mutates_data for i in entry.runtime_metadata.input_info)
                 ):
                     add_input_mutation_storage_overlap_partition_guard(aot_config, args)
 

@@ -3549,10 +3549,51 @@ class VariableBuilder:
                     VariableBuilder(self.tx, inner_source)(inner_value)
                 )
 
+        aot_utils = torch._functorch._aot_autograd.utils
+        hooks = aot_utils.top_saved_tensors_hooks()
+        claimed_keys = (
+            aot_utils.saved_tensors_hooks_input_keys(hooks[0])
+            if aot_utils.saved_tensors_hooks_are_inlineable(hooks)
+            and not torch._dynamo.compiled_autograd.in_compiled_autograd_region
+            else frozenset()
+        )
+        mark = "_saved_tensors_hooks_input"
+        mark_takes_effect = False
+        if claimed_keys:
+            # The inlined hooks claim keys, so an input's mark (see
+            # `mark_saved_tensors_hooks_input`) decides whether they see it:
+            # guard on its presence and value and, for a claimed key, on
+            # whether the input owns its storage, without which the mark has
+            # no effect. Without such hooks (or under compiled autograd, which
+            # does not inline them) the mark has no effect and needs no guard.
+            install_guard(
+                source.make_guard(functools.partial(GuardBuilder.HASATTR, attr=mark))
+            )
+            if hasattr(value, mark):
+                install_guard(
+                    AttrSource(source, mark).make_guard(GuardBuilder.EQUALS_MATCH)
+                )
+                if getattr(value, mark) in claimed_keys:
+                    mark_takes_effect = aot_utils.owns_storage(value)
+                    guard = functools.partial(
+                        GuardBuilder.OWNS_STORAGE_MATCH, expected=mark_takes_effect
+                    )
+                    install_guard(source.make_guard(guard))
+                    if not mark_takes_effect:
+                        log.warning(
+                            "saved tensors hooks: %s is marked but not handed to "
+                            "the hooks, because it is not a plain strided tensor "
+                            "that densely fills its storage from its beginning to "
+                            "its end",
+                            source.name,
+                        )
+
         self.tx.output.input_source_to_var[source] = tensor_variable
         if "tensor_dict" in tensor_proxy.node.meta:
             raise AssertionError("tensor_dict already exists in tensor_proxy node meta")
         tensor_proxy.node.meta["tensor_dict"] = _extract_tensor_dict(value)
+        if not mark_takes_effect:
+            tensor_proxy.node.meta["tensor_dict"].pop(mark, None)
 
         # Note: this information is conveyed via subclass_type now
         # type: ignore[attr-defined]

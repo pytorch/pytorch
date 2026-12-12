@@ -570,6 +570,16 @@ def _saved_tensors_hooks_fingerprint(hooks: Any) -> tuple[str | None, ...] | Non
             parts.append(None)
             continue
         parts.append(h.hexdigest())
+    # The keys the pack hook claims change which inputs it is handed.
+    try:
+        claimed = torch._functorch._aot_autograd.utils.saved_tensors_hooks_input_keys(
+            hooks[0]
+        )
+    except torch._dynamo.exc.UserError:
+        parts.append(None)
+        return tuple(parts)
+    if claimed:
+        parts.append(repr(tuple(sorted(claimed))))
     return tuple(parts)
 
 
@@ -2490,6 +2500,35 @@ class GuardBuilder(GuardBuilderBase):
 
         code = f"__dtensor_spec_{id(guard_fn)}"
         self.get_guard_manager(guard).add_lambda_guard(
+            guard_fn, get_verbose_code_parts(code, guard), guard.user_stack
+        )
+
+    @register_guard_check_spec(
+        get_metadata_fn=lambda guard, value: _guard_create_fn_keyword(
+            guard, "expected"
+        ),
+        eval_fn=lambda value, metadata: (
+            isinstance(value, torch.Tensor)
+            and torch._functorch._aot_autograd.utils.owns_storage(value) == metadata
+        ),
+    )
+    def OWNS_STORAGE_MATCH(self, guard: Guard, expected: bool | None = None) -> None:
+        # Whether the tensor is a plain strided tensor that densely fills its
+        # storage from its beginning to its end, which decides whether its
+        # `torch._dynamo.mark_saved_tensors_hooks_input` mark takes effect.
+        # expected is bound into the guard rather than read from the value,
+        # which is a stand-in when the guard is rebuilt from saved state.
+        if expected is None:
+            raise AssertionError("expected must not be None for OWNS_STORAGE_MATCH")
+        owns_storage = torch._functorch._aot_autograd.utils.owns_storage
+
+        def guard_fn(x: object) -> bool:
+            return isinstance(x, torch.Tensor) and owns_storage(x) == expected
+
+        code = [f"owns_storage({self.arg_ref(guard)}) == {expected!r}"]
+        self._set_guard_export_info(guard, code)
+        # Python: owns_storage needs the storage size and symbolic span checks.
+        self.get_guard_manager(guard).add_lambda_guard(  # noqa: LAMBDA_GUARD
             guard_fn, get_verbose_code_parts(code, guard), guard.user_stack
         )
 
