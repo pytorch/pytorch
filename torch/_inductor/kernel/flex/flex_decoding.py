@@ -338,8 +338,8 @@ def create_flex_decoding_kernel(*args, out_dtype: torch.dtype, **kwargs):
     )
 
     query = ir.ExternKernel.realize_input(query)
-    # Decide the layout before reading strides: the as_strided view below bakes them in.
-    ir.as_storage_and_layout(query, freeze=True)
+    # Decide the layout before reading strides/offset: as_strided bakes them in.
+    _, query_layout = ir.as_storage_and_layout(query, freeze=True)
     stride_b, stride_hq, stride_seq_len_q, stride_qk_head_dim = query.get_stride()
 
     # Reshape query for GQA: [B, Hq, Mq, D] -> [B, Hkv, G, Mq, D]
@@ -351,7 +351,9 @@ def create_flex_decoding_kernel(*args, out_dtype: torch.dtype, **kwargs):
         stride_seq_len_q,
         stride_qk_head_dim,
     )
-    query = lowerings[aten.as_strided](query, gqa_query_shape, gqa_query_stride)
+    query = lowerings[aten.as_strided](
+        query, gqa_query_shape, gqa_query_stride, query_layout.offset
+    )
 
     # TODO: This feels sketchy
     kernel_options.setdefault("SAFE_N_BOUNDARY", True)
