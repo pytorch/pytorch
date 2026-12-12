@@ -7,7 +7,11 @@ import textwrap
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from torchgen.aoti.fallback_ops import aten_shimified_ops, inductor_fallback_ops
+from torchgen.aoti.fallback_ops import (
+    aten_shimified_ops,
+    backend_shim_versions,
+    inductor_fallback_ops,
+)
 from torchgen.api.types import DispatcherSignature
 from torchgen.api.types.signatures import CppSignature, CppSignatureGroup
 from torchgen.context import method_with_native_function
@@ -411,9 +415,8 @@ def gen_declaration_and_definition(
             )
             args.extend(ret_declarations)
 
-        declaration = textwrap.dedent(
-            f"AOTITorchError aoti_torch_{device}_{func_name}({', '.join(args)})"
-        )
+        symbol = f"aoti_torch_{device}_{func_name}"
+        declaration = f"AOTITorchError {symbol}({', '.join(args)})"
 
         tmp_result = "auto tmp_result = " if ret_assignments else ""
         indent = "\t\t"
@@ -437,6 +440,10 @@ def gen_declaration_and_definition(
         skipped_args.update(new_args)
         decl = f"AOTI_TORCH_EXPORT {declaration};"
         since = _get_earliest_torch_version_for_op_variant(op_metadata, ver_id)
+        if symbol in backend_shim_versions:
+            since = backend_shim_versions[symbol]
+            if not _TORCH_VERSION_PATTERN.fullmatch(since):
+                raise AssertionError(f"Invalid version {since!r} for {symbol}")
         if since is not None:
             decl = (
                 f"#if TORCH_FEATURE_VERSION >= {since}\n"
