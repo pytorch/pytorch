@@ -15459,9 +15459,10 @@ op_db: list[OpInfo] = [
                         DecorateInfo(unittest.expectedFailure,
                                      'TestBinaryUfuncsDevice',
                                      'test_type_promotion'),
-                        # The XPU heaviside kernel lives in torch-xpu-ops and still
-                        # returns 0 for NaN; drop this skip once it is updated.
-                        DecorateInfo(unittest.skip("Skipped!"),
+                        # The XPU heaviside kernel (torch-xpu-ops) still returns 0
+                        # for NaN; see #209317. expectedFailure flags the entry
+                        # once the kernel is fixed.
+                        DecorateInfo(unittest.expectedFailure,
                                      'TestBinaryUfuncsDevice',
                                      'test_reference_numerics_extremal_values',
                                      device_type='xpu'),
@@ -25695,6 +25696,22 @@ python_ref_db = [
         "_refs.heaviside",
         torch_opinfo_name="heaviside",
         supports_rhs_python_scalar=False,
+        skips=(
+            # The ref propagates NaN while the XPU kernel still returns 0;
+            # see #209317.
+            DecorateInfo(unittest.expectedFailure,
+                         'TestCommon',
+                         'test_python_ref',
+                         device_type='xpu'),
+            DecorateInfo(unittest.expectedFailure,
+                         'TestCommon',
+                         'test_python_ref_torch_fallback',
+                         device_type='xpu'),
+            DecorateInfo(unittest.expectedFailure,
+                         'TestCommon',
+                         'test_python_ref_executor',
+                         device_type='xpu'),
+        ),
     ),
     ElementwiseBinaryPythonRefInfo(
         "_refs.hypot",
