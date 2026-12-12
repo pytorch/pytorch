@@ -30,7 +30,7 @@ import sys
 import textwrap
 import traceback
 import weakref
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from types import CellType, SimpleNamespace
 from typing import Any, TYPE_CHECKING
 
@@ -86,35 +86,33 @@ if TYPE_CHECKING:
 side_effects_log = torch._logging.getArtifactLogger(__name__, "side_effects")
 
 
+# Templates for replaying the contents of a user-defined container subclass;
+# see _codegen_manual_container_update. They call the builtin base class
+# methods directly so that the subclass's overrides do not run.
 def _manual_dict_setitem(
-    dict_from: dict[Any, Any], dict_to: dict[Any, Any], mro_index: int
+    src: dict[Any, Any], dst: dict[Any, Any], mro_index: int
 ) -> None:
-    # Carefully calls the dict or OrderedDict `clear` or `__setitem__`. We have
-    # to be careful because we don't want to trigger the user defined object
-    # setitem or clear. The mro_index is used to find the dict/OrderedDict from
-    # the class mro.
-    dict_class = type(dict_to).__mro__[mro_index]
-    dict_class.clear(dict_to)  # type: ignore[attr-defined]
-    for k, v in dict_from.items():
-        dict_class.__setitem__(dict_to, k, v)  # type: ignore[index]
+    # mro_index locates dict or OrderedDict in type(dst).__mro__.
+    dict_class = type(dst).__mro__[mro_index]
+    dict_class.clear(dst)  # type: ignore[attr-defined]
+    for k, v in src.items():
+        dict_class.__setitem__(dst, k, v)  # type: ignore[index]
 
 
-def _manual_list_update(list_from: list[Any], list_to: list[Any]) -> None:
-    list.clear(list_to)
-    list.extend(list_to, list_from)
+def _manual_list_update(src: list[Any], dst: list[Any]) -> None:
+    list.clear(dst)
+    list.extend(dst, src)
 
 
-def _manual_set_update(set_from: Any, set_to: Any) -> None:
-    # Call the set methods directly, not any overridden subclass methods.
-    set.clear(set_to)
-    set.update(set_to, set_from)
+def _manual_set_update(src: Any, dst: Any) -> None:
+    set.clear(dst)
+    set.update(dst, src)
 
 
-def _manual_deque_update(deque_from: Any, deque_to: Any) -> None:
-    # Call the deque methods directly, not any overridden subclass methods.
-    # deque_to keeps its (read-only) maxlen, so extend re-applies eviction.
-    collections.deque.clear(deque_to)
-    collections.deque.extend(deque_to, deque_from)
+def _manual_deque_update(src: Any, dst: Any) -> None:
+    # dst keeps its (read-only) maxlen, so extend re-applies eviction.
+    collections.deque.clear(dst)
+    collections.deque.extend(dst, src)
 
 
 _MUTABLE_GETATTRIBUTES: tuple[Any, ...] = (
@@ -1521,42 +1519,23 @@ class SideEffects:
 
 
 @register_side_effect_replay_handler(
+    name="bytearray_mutation",
+    matcher=lambda ctx: isinstance(ctx.var, variables.ByteArrayVariable),
+    priority=85,
+)
+@register_side_effect_replay_handler(
     name="list_mutation",
     matcher=lambda ctx: isinstance(ctx.var, variables.ListVariable)
     and not isinstance(ctx.var, variables.UserDefinedObjectVariable),
     priority=90,
 )
-def _codegen_list_mutation(ctx: SideEffectReplayContext) -> None:
+def _codegen_slice_assign_mutation(ctx: SideEffectReplayContext) -> None:
     cg = ctx.codegen
     var = ctx.var
-    if not isinstance(var, variables.ListVariable):
+    if not isinstance(var, (variables.ListVariable, variables.ByteArrayVariable)):
         raise AssertionError(type(var))
     # old[:] = new
     cg(var, allow_cache=False)  # Don't codegen via source
-    cg(var.source)  # type: ignore[attr-defined]
-    cg.extend_output(
-        [
-            cg.create_load_const(None),
-            cg.create_load_const(None),
-            create_instruction("BUILD_SLICE", arg=2),
-        ]
-    )
-    ctx.suffixes.append([create_instruction("STORE_SUBSCR")])
-    ctx.log(var)
-
-
-@register_side_effect_replay_handler(
-    name="bytearray_mutation",
-    matcher=lambda ctx: isinstance(ctx.var, variables.ByteArrayVariable),
-    priority=85,
-)
-def _codegen_bytearray_mutation(ctx: SideEffectReplayContext) -> None:
-    cg = ctx.codegen
-    var = ctx.var
-    if not isinstance(var, variables.ByteArrayVariable):
-        raise AssertionError(type(var))
-    # old[:] = new  (same pattern as list_mutation)
-    cg(var, allow_cache=False)
     cg(var.source)  # type: ignore[attr-defined]
     cg.extend_output(
         [
@@ -1728,171 +1707,51 @@ def _codegen_cell_mutation(ctx: SideEffectReplayContext) -> None:
         ctx.log(var)
 
 
-def _codegen_user_defined_dict_mutation(ctx: SideEffectReplayContext) -> None:
+def _codegen_manual_container_update(
+    ctx: SideEffectReplayContext,
+    update_fn: Callable[..., None],
+    **const_args: int,
+) -> None:
+    """Replay a user-defined container's contents by inlining the bytecode of
+    update_fn(src=<traced contents>, dst=<the real object>, **const_args).
+    The attribute mutations are applied afterwards by the caller."""
     cg = ctx.codegen
+    var = ctx.var
+    varname_map = {
+        name: cg.tx.output.new_var() for name in update_fn.__code__.co_varnames
+    }
+    for name, value in const_args.items():
+        cg.extend_output(
+            [
+                create_instruction("LOAD_CONST", argval=value),
+                create_instruction("STORE_FAST", argval=varname_map[name]),
+            ]
+        )
+    cg(var.source)  # type: ignore[attr-defined]
+    cg.extend_output([create_instruction("STORE_FAST", argval=varname_map["dst"])])
+    cg(var, allow_cache=False)  # Don't codegen via source
+    cg.extend_output([create_instruction("STORE_FAST", argval=varname_map["src"])])
+    ctx.suffixes.append(
+        [
+            *bytecode_from_template(update_fn, varname_map=varname_map),
+            create_instruction("POP_TOP"),
+        ]
+    )
+    ctx.log(var)
+
+
+def _codegen_user_defined_dict_mutation(ctx: SideEffectReplayContext) -> None:
     var = ctx.var
     if not isinstance(var, variables.UserDefinedDictVariable):
         raise AssertionError(type(var))
-    # Do dict related update manually here. The store_attr mutations will be
-    # applied later.
-    varname_map = {}
-    for name in _manual_dict_setitem.__code__.co_varnames:
-        varname_map[name] = cg.tx.output.new_var()
-
     try:
         mro_index = type(var.value).__mro__.index(collections.OrderedDict)
     except ValueError:
         mro_index = type(var.value).__mro__.index(dict)
-
-    cg.extend_output(
-        [
-            create_instruction("LOAD_CONST", argval=mro_index),
-            create_instruction("STORE_FAST", argval=varname_map["mro_index"]),
-        ]
-    )
-
-    cg(var.source)  # type: ignore[attr-defined]
-    cg.extend_output(
-        [
-            create_instruction("STORE_FAST", argval=varname_map["dict_to"]),
-        ]
-    )
-
-    # Reconstruct all items - _manual_dict_setitem clears dict_to first, so we
-    # need every key/value, not just the ones that differ from original_items.
+    # _manual_dict_setitem clears the dict first, so reconstruct every item,
+    # not just the ones that differ from original_items.
     var.should_reconstruct_all = True
-    cg(var, allow_cache=False)  # Don't codegen via source
-    cg.extend_output(
-        [
-            create_instruction("STORE_FAST", argval=varname_map["dict_from"]),
-        ]
-    )
-
-    dict_update_insts = bytecode_from_template(
-        _manual_dict_setitem, varname_map=varname_map
-    )
-
-    ctx.suffixes.append(
-        [
-            *dict_update_insts,
-            create_instruction("POP_TOP"),
-        ]
-    )
-    ctx.log(var)
-
-
-def _codegen_user_defined_list_mutation(ctx: SideEffectReplayContext) -> None:
-    cg = ctx.codegen
-    var = ctx.var
-    if not isinstance(var, variables.UserDefinedListVariable):
-        raise AssertionError(type(var))
-    # Update the list to the updated items. Be careful in calling the list
-    # methods and not the overridden methods.
-    varname_map = {}
-    for name in _manual_list_update.__code__.co_varnames:
-        varname_map[name] = cg.tx.output.new_var()
-
-    cg(var.source)  # type: ignore[attr-defined]
-    cg.extend_output(
-        [
-            create_instruction("STORE_FAST", argval=varname_map["list_to"]),
-        ]
-    )
-
-    cg(var, allow_cache=False)  # Don't codegen via source
-    cg.extend_output(
-        [
-            create_instruction("STORE_FAST", argval=varname_map["list_from"]),
-        ]
-    )
-
-    list_update_insts = bytecode_from_template(
-        _manual_list_update, varname_map=varname_map
-    )
-
-    ctx.suffixes.append(
-        [
-            *list_update_insts,
-            create_instruction("POP_TOP"),
-        ]
-    )
-    ctx.log(var)
-
-
-def _codegen_user_defined_set_mutation(ctx: SideEffectReplayContext) -> None:
-    cg = ctx.codegen
-    var = ctx.var
-    if not isinstance(var, variables.UserDefinedSetVariable):
-        raise AssertionError(type(var))
-    # Update the set to the updated items. Be careful in calling the set
-    # methods and not the overridden methods.
-    varname_map = {}
-    for name in _manual_set_update.__code__.co_varnames:
-        varname_map[name] = cg.tx.output.new_var()
-
-    cg(var.source)  # type: ignore[attr-defined]
-    cg.extend_output(
-        [
-            create_instruction("STORE_FAST", argval=varname_map["set_to"]),
-        ]
-    )
-
-    cg(var, allow_cache=False)  # Don't codegen via source
-    cg.extend_output(
-        [
-            create_instruction("STORE_FAST", argval=varname_map["set_from"]),
-        ]
-    )
-
-    set_update_insts = bytecode_from_template(
-        _manual_set_update, varname_map=varname_map
-    )
-
-    ctx.suffixes.append(
-        [
-            *set_update_insts,
-            create_instruction("POP_TOP"),
-        ]
-    )
-    ctx.log(var)
-
-
-def _codegen_user_defined_deque_mutation(ctx: SideEffectReplayContext) -> None:
-    cg = ctx.codegen
-    var = ctx.var
-    if not isinstance(var, variables.UserDefinedDequeVariable):
-        raise AssertionError(type(var))
-    # Update the deque to the updated items. Be careful in calling the deque
-    # methods and not the overridden methods.
-    varname_map = {}
-    for name in _manual_deque_update.__code__.co_varnames:
-        varname_map[name] = cg.tx.output.new_var()
-
-    cg(var.source)  # type: ignore[attr-defined]
-    cg.extend_output(
-        [
-            create_instruction("STORE_FAST", argval=varname_map["deque_to"]),
-        ]
-    )
-
-    cg(var, allow_cache=False)  # Don't codegen via source
-    cg.extend_output(
-        [
-            create_instruction("STORE_FAST", argval=varname_map["deque_from"]),
-        ]
-    )
-
-    deque_update_insts = bytecode_from_template(
-        _manual_deque_update, varname_map=varname_map
-    )
-
-    ctx.suffixes.append(
-        [
-            *deque_update_insts,
-            create_instruction("POP_TOP"),
-        ]
-    )
-    ctx.log(var)
+    _codegen_manual_container_update(ctx, _manual_dict_setitem, mro_index=mro_index)
 
 
 def _skip_attribute_mutation_replay(var: VariableTracker) -> bool:
@@ -1940,7 +1799,7 @@ def _codegen_attribute_mutation(ctx: SideEffectReplayContext) -> None:
     if isinstance(var, variables.UserDefinedDictVariable) and var.has_new_items():
         _codegen_user_defined_dict_mutation(ctx)
     elif isinstance(var, variables.UserDefinedSetVariable) and var.has_new_items():
-        _codegen_user_defined_set_mutation(ctx)
+        _codegen_manual_container_update(ctx, _manual_set_update)
     elif isinstance(var, variables.DefaultDictVariable) and var.has_new_items():
         _codegen_const_dict_or_set_mutation(ctx)
     else:
@@ -1952,9 +1811,9 @@ def _codegen_attribute_mutation(ctx: SideEffectReplayContext) -> None:
         else:
             contents_modified = False
         if isinstance(var, variables.UserDefinedListVariable) and contents_modified:
-            _codegen_user_defined_list_mutation(ctx)
+            _codegen_manual_container_update(ctx, _manual_list_update)
         elif isinstance(var, variables.UserDefinedDequeVariable) and contents_modified:
-            _codegen_user_defined_deque_mutation(ctx)
+            _codegen_manual_container_update(ctx, _manual_deque_update)
 
     # Applying mutations involves two steps: 1) Push all reconstructed objects
     # onto the stack. 2) Call STORE_ATTR to apply the mutations.
