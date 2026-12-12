@@ -434,8 +434,7 @@ class DTensor(torch.Tensor):
         # and a traced DTensor's are symbolic, which AOTAutograd cannot save.
         return ["_local_tensor", "device_mesh"], (
             self._spec.placements,
-            # pyrefly: ignore [missing-attribute]
-            self._spec.tensor_meta.dtype,
+            self.dtype,
             self._spec.shard_order,
             self.requires_grad,
         )
