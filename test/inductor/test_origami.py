@@ -1,5 +1,7 @@
 # Owner(s): ["module: inductor"]
+import builtins
 import dataclasses
+import importlib.metadata
 import logging
 import math
 import os
@@ -61,7 +63,9 @@ try:
     import origami
 
     HAS_ORIGAMI = True
-except ImportError:
+except Exception:
+    # Match _load_origami(): a broken native extension must skip the tests,
+    # not error the whole file at import.
     origami = None
     HAS_ORIGAMI = False
 
@@ -156,7 +160,9 @@ class TestOrigamiFlexAttentionConfigSelection(TestCase):
                     "rocm.origami": enabled,
                 }
             ),
-            mock.patch.object(triton_heuristics, "origami", origami_module),
+            mock.patch.object(
+                triton_heuristics, "_get_origami", return_value=origami_module
+            ) as get_origami,
             mock.patch.object(
                 triton_heuristics,
                 "_origami_flex_attention_tiles",
@@ -174,6 +180,7 @@ class TestOrigamiFlexAttentionConfigSelection(TestCase):
             ),
         ):
             self.last_tiles = tiles
+            self.last_get_origami = get_origami
             return heuristic.refine_flex_attn_fwd_configs(self.stock, context)
 
     def test_selects_subgemm_tiles_and_keeps_unmodeled_backend_axes(self):
@@ -275,6 +282,19 @@ class TestOrigamiFlexAttentionConfigSelection(TestCase):
         self.last_tiles.assert_called_once_with(
             32, 2048, 4096, 64, 64, torch.float16, 0, candidate_tiles, 1, 2
         )
+
+    def test_origami_is_loaded_on_first_use(self):
+        # The flex path reaches rocm-origami only through the lazy getter, so
+        # max-autotune enabled after triton.py loaded still gets Origami (and
+        # an unusable package falls back to the stock pool).
+        for name, module in (("unusable", None), ("usable", object())):
+            with self.subTest(name=name):
+                selected = self._select(self._context(), origami_module=module)
+                self.last_get_origami.assert_called_once_with()
+                if module is None:
+                    self.assertIs(selected, self.stock)
+                else:
+                    self.assertIsNot(selected, self.stock)
 
     def test_falls_back_outside_measured_domain(self):
         cases = {
@@ -504,7 +524,9 @@ class TestOrigamiFlexAttentionConfigSelection(TestCase):
         fake_origami = self._fake_origami(latencies)
         triton_heuristics._origami_flex_attention_tiles.cache_clear()
         self.addCleanup(triton_heuristics._origami_flex_attention_tiles.cache_clear)
-        with mock.patch.object(triton_heuristics, "origami", fake_origami):
+        with mock.patch.object(
+            triton_heuristics, "_get_origami", return_value=fake_origami
+        ):
             # Distinct Q/KV lengths, an unrounded head dim and non-square tiles
             # expose swapped axes.
             selected = triton_heuristics._origami_flex_attention_tiles(
@@ -580,18 +602,13 @@ def tearDownModule():
 
 @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU and Triton")
 @unittest.skipIf(not IS_ROCM, "Origami integration is ROCm-only")
-@unittest.skipIf(not HAS_ORIGAMI, "Origami package is not installed")
 @unittest.skipIf(
-    HAS_ORIGAMI
-    and config.max_autotune
-    and config.rocm.origami
-    and triton_heuristics.origami is None,
-    "The installed rocm-origami does not support this ROCm version",
+    not HAS_ORIGAMI,
+    "Origami package is not available (not installed or failed to import)",
 )
 @unittest.skipIf(
-    not (config.max_autotune and config.rocm.origami),
-    "Requires both max_autotune and origami to be enabled. "
-    "Set TORCHINDUCTOR_MAX_AUTOTUNE=1 TORCHINDUCTOR_ORIGAMI=1 to run.",
+    HAS_ORIGAMI and IS_ROCM and triton_heuristics._get_origami() is None,
+    "The installed rocm-origami does not support this ROCm version",
 )
 class TestOrigami(TestCase):
     def _make_fn_and_inputs(
@@ -869,16 +886,45 @@ class TestOrigami(TestCase):
                 def _stub_exhaustive(self):
                     return partial(self.preprocess_mm_configs, configs=_two_configs)
 
+                # The notice is @cache'd once per process; clear it before and
+                # after this test so it can fire here and for other tests.
+                clear_notice = (
+                    triton_heuristics._log_origami_exhaustive_notice.cache_clear
+                )
+                clear_notice()
+                self.addCleanup(clear_notice)
+                notice_logger = triton_heuristics.__name__
                 with mock.patch.object(
                     ROCmConfigHeuristic,
                     "get_exhaustive_mm_configs",
                     _stub_exhaustive,
                 ):
-                    exhaustive_case = self._compile_with_config(
-                        op_name,
-                        self._origami_exhaustive_config(),
-                        size=256,
-                    )
+                    with self.assertLogs(notice_logger, "INFO") as caught:
+                        exhaustive_case = self._compile_with_config(
+                            op_name,
+                            self._origami_exhaustive_config(),
+                            size=256,
+                        )
+                    fired = [
+                        r for r in caught.records if "EXHAUSTIVE" in r.getMessage()
+                    ]
+                    self.assertEqual(len(fired), 1, caught.output)
+                    self.assertEqual(fired[0].levelno, logging.INFO)
+
+                    # The notice is ROCm-only (the config knob is on by
+                    # default everywhere and this mixin is shared with
+                    # CUDA/XPU/CPU). Stay inside the stubbed EXHAUSTIVE
+                    # space: an unstubbed one is a full sweep.
+                    clear_notice()
+                    with (
+                        mock.patch.object(triton_heuristics, "IS_ROCM", False),
+                        self.assertNoLogs(notice_logger, "INFO"),
+                    ):
+                        self._compile_with_config(
+                            op_name,
+                            self._origami_exhaustive_config(),
+                            size=256,
+                        )
                 self.assertEqual(exhaustive_case["topk_calls"], 0)
 
     def test_origami_reduces_compile_work_vs_regular_max_autotune(self):
@@ -1147,21 +1193,24 @@ class TestOrigami(TestCase):
                 # Configuration with origami enabled, but we'll mock it to fail
                 patch_config = self._origami_default_config(ORIGAMI_COMPILE_TOPK)
 
-                # Patch the cached origami binding directly. Avoid mock.patch.dict
+                # Make the lazy getter report an unusable package, as it does
+                # when rocm-origami is missing or broken. Avoid mock.patch.dict
                 # on sys.modules: its snapshot/restore evicts modules lazily imported
                 # inside the `with` (e.g. torch._dynamo.repro.after_dynamo), causing
                 # duplicate backend registration on the next subtest iteration.
                 with (
                     fresh_cache(),
                     config.patch(patch_config),
-                    mock.patch(
-                        "torch._inductor.heuristics.template.triton.origami",
-                        None,
-                    ),
+                    mock.patch.object(
+                        triton_heuristics, "_get_origami", return_value=None
+                    ) as get_origami,
                 ):
                     compiled = torch.compile(fn, dynamic=False)
                     result = compiled(*args)
 
+                # The patched getter is the only entry point to rocm-origami,
+                # so it must have been consulted during compilation.
+                get_origami.assert_called()
                 # Verify compilation succeeded and produces correct results
                 torch.testing.assert_close(result, expected, atol=5e-2, rtol=5e-2)
                 self.assertIsNotNone(compiled)
@@ -1304,6 +1353,19 @@ class TestOrigami(TestCase):
         case = self._compile_with_config("mm", patch_config, size=256)
         self.assertEqual(case["topk_calls"], 0)
 
+    def test_origami_skipped_with_multi_kernel_hints(self):
+        # Origami configs have no hint_override, so a hinted autotune would
+        # find no Triton choices; the regular generator must be used instead.
+        patch_config = self._origami_default_config(ORIGAMI_TOPK_VALUES[0])
+        patch_config["multi_kernel_hints"] = [64]
+        case = self._compile_with_config("mm", patch_config, size=256)
+        self.assertEqual(case["topk_calls"], 0)
+        # Second-line guard, as in the sibling fallback tests: the regular
+        # generator must have produced choices that were actually benchmarked
+        # (with the TRITON-only backends pin, zero choices would also raise
+        # NoValidChoicesError during compile).
+        self.assertGreater(case["benchmark_gpu_calls"], 0)
+
     def test_origami_not_used_by_heuristic_subclass(self):
         import torch._inductor.heuristics.template.triton as th
 
@@ -1437,49 +1499,167 @@ class TestOrigami(TestCase):
         fn, args = self._matmul_inputs("mm", 1024, 512, 256, torch.float16)
         self._assert_origami_matches_eager(fn, args, expect_origami=False, dynamic=True)
 
-    def test_origami_module_gate_when_env_var_disabled(self):
-        """Verify origami is not imported/used when TORCHINDUCTOR_ORIGAMI=0.
+    def test_origami_env_var_off_then_patched_on(self):
+        """TORCHINDUCTOR_ORIGAMI=0 only sets the config.rocm.origami default.
 
-        rocm.origami is a load-time-only knob (env-var driven). origami is on by
-        default; setting TORCHINDUCTOR_ORIGAMI=0 disables it. triton.py imports
-        the origami module at module load only when IS_ROCM and config.max_autotune
-        and config.rocm.origami are all true; otherwise it sets ``origami = None``.
-        Once cached, that decision is final for the process -- flipping
-        config.rocm.origami via config.patch() after import has no effect.
-
-        This subprocess test exercises the realistic disabled path: a fresh
-        Python process with TORCHINDUCTOR_ORIGAMI=0 must end up with
-        ``triton.origami is None``, regardless of config.patch() calls afterward.
+        Every origami call site checks the knob at call time, so in a fresh
+        process with TORCHINDUCTOR_ORIGAMI=0: a max-autotune compile neither
+        imports nor uses rocm-origami, while a later compile inside
+        config.patch({"rocm.origami": True}) uses it. (That a
+        config.patch({"rocm.origami": False}) around the first compile does not
+        stick either is covered by
+        TestOrigamiLazyImport.test_origami_used_when_max_autotune_enabled_after_import,
+        which starts its process with such a patch.)
         """
         import subprocess
         import sys
 
         snippet = (
-            "import os, torch\n"
+            "import os, sys, torch\n"
             "from torch._inductor import config\n"
             "from torch._inductor.heuristics.template import triton as th\n"
             "assert os.environ.get('TORCHINDUCTOR_ORIGAMI') == '0', 'env var not set to 0'\n"
-            "assert th.origami is None, f'expected None, got {th.origami!r}'\n"
-            "# Even after flipping the config knob mid-process, origami stays None\n"
-            "with config.patch({'rocm.origami': True, 'max_autotune': True}):\n"
-            "    assert th.origami is None, 'config.patch must not re-trigger import'\n"
+            "assert not config.rocm.origami\n"
+            "calls = []\n"
+            "orig = th.MMTemplateConfigMixin._origami_select_configs\n"
+            "def counting(self, *args, **kwargs):\n"
+            "    calls.append(type(self).__name__)\n"
+            "    return orig(self, *args, **kwargs)\n"
+            "th.MMTemplateConfigMixin._origami_select_configs = counting\n"
+            "a = torch.randn(512, 512, device='cuda', dtype=torch.float16)\n"
+            "with config.patch(max_autotune_gemm=True):\n"
+            "    torch.compile(lambda x, y: x @ y)(a, a)\n"
+            "assert not calls, 'origami used while rocm.origami was off'\n"
+            "assert 'origami' not in sys.modules, 'origami imported while rocm.origami was off'\n"
+            "torch._dynamo.reset()\n"
+            "with config.patch({'max_autotune_gemm': True, 'rocm.origami': True}):\n"
+            "    torch.compile(lambda x, y: x @ y + 1)(a, a)\n"
+            "assert calls, 'config.patch(rocm.origami=True) did not enable origami despite TORCHINDUCTOR_ORIGAMI=0'\n"
+            "assert th._get_origami() is sys.modules['origami']\n"
+            "from torch._dynamo.utils import counters\n"
+            "assert not counters['inductor']['origami_fallback'], counters['inductor']\n"
             "print('OK')\n"
         )
 
         env = os.environ.copy()
         env["TORCHINDUCTOR_ORIGAMI"] = "0"
+        for var in (
+            "TORCHINDUCTOR_MAX_AUTOTUNE",
+            "TORCHINDUCTOR_MAX_AUTOTUNE_GEMM",
+            "TORCHINDUCTOR_MAX_AUTOTUNE_GEMM_BACKENDS",
+            "TORCHINDUCTOR_MAX_AUTOTUNE_GEMM_SEARCH_SPACE",
+        ):
+            env.pop(var, None)
+        env["TORCHINDUCTOR_FORCE_DISABLE_CACHES"] = "1"
+        # The asserts depend on mm lowering through the Triton mm templates,
+        # so pin native matmul off rather than trusting its default.
+        env["TORCHINDUCTOR_NATIVE_MATMUL"] = "0"
 
         result = subprocess.run(
             [sys.executable, "-c", snippet],
             env=env,
             capture_output=True,
             text=True,
-            timeout=120,
+            timeout=600,
         )
         self.assertEqual(
             result.returncode,
             0,
-            msg=lambda msg: f"{msg}\nsubprocess failed:\nstdout: {result.stdout}\nstderr: {result.stderr}",
+            msg=f"subprocess failed:\nstdout: {result.stdout}\nstderr: {result.stderr}",
+        )
+        self.assertIn("OK", result.stdout)
+
+
+@unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU and Triton")
+@unittest.skipIf(not IS_ROCM, "Origami integration is ROCm-only")
+@unittest.skipIf(
+    not HAS_ORIGAMI,
+    "Origami package is not available (not installed or failed to import)",
+)
+@unittest.skipIf(not config.rocm.origami, "Origami disabled via TORCHINDUCTOR_ORIGAMI")
+@unittest.skipIf(
+    HAS_ORIGAMI and IS_ROCM and triton_heuristics._get_origami() is None,
+    "The installed rocm-origami does not support this ROCm version",
+)
+class TestOrigamiLazyImport(TestCase):
+    def test_origami_used_when_max_autotune_enabled_after_import(self):
+        """Origami is imported on first use, so max-autotune enabled after
+        triton.py loads (mode="max-autotune", config.patch) still selects with
+        it, and compiles without max-autotune never import it (#208542).
+
+        The process's first compile -- and with it triton.py's first import --
+        runs inside config.patch({"max_autotune_gemm": True, "rocm.origami":
+        False}): the knob must be read at call time, so that compile must
+        neither import nor use rocm-origami. The next compile, without max-autotune, must not import
+        it either. The compile after that, with config.patch(max_autotune_gemm=
+        True), and a final one with mode="max-autotune-no-cudagraphs", must
+        both use Origami. A capture of the knob at module load or first use
+        (the bug class #208542 fixes) would latch Origami off for the whole
+        process.
+        """
+        import subprocess
+        import sys
+
+        snippet = (
+            "import sys, torch\n"
+            "from torch._inductor import config\n"
+            "TRITON_MOD = 'torch._inductor.heuristics.template.triton'\n"
+            "assert TRITON_MOD not in sys.modules, 'triton.py already loaded; this test must control its first import'\n"
+            "a = torch.randn(512, 512, device='cuda', dtype=torch.float16)\n"
+            "# First compile, and with it triton.py's first import, with the knob off\n"
+            "with config.patch({'max_autotune_gemm': True, 'rocm.origami': False}):\n"
+            "    torch.compile(lambda x, y: x @ y)(a, a)\n"
+            "assert TRITON_MOD in sys.modules\n"
+            "assert 'origami' not in sys.modules, 'origami used or imported while the knob was off'\n"
+            "from torch._inductor.heuristics.template import triton as th\n"
+            "assert th._get_origami.cache_info().currsize == 0, 'getter consulted while the knob was off'\n"
+            "calls = []\n"
+            "orig = th.MMTemplateConfigMixin._origami_select_configs\n"
+            "def counting(self, *args, **kwargs):\n"
+            "    calls.append(type(self).__name__)\n"
+            "    return orig(self, *args, **kwargs)\n"
+            "th.MMTemplateConfigMixin._origami_select_configs = counting\n"
+            "torch._dynamo.reset()\n"
+            "torch.compile(lambda x, y: x @ y + 1)(a, a)\n"
+            "assert 'origami' not in sys.modules, 'imported without max-autotune'\n"
+            "torch._dynamo.reset()\n"
+            "with config.patch(max_autotune_gemm=True):\n"
+            "    torch.compile(lambda x, y: x @ y - 1)(a, a)\n"
+            "assert calls, 'the off-patch first compile stuck: later compile did not use Origami'\n"
+            "calls.clear()\n"
+            "torch._dynamo.reset()\n"
+            "torch.compile(lambda x, y: x @ y + 2, mode='max-autotune-no-cudagraphs')(a, a)\n"
+            "assert calls, 'mode=max-autotune did not use Origami'\n"
+            "assert th._get_origami() is sys.modules['origami']\n"
+            "from torch._dynamo.utils import counters\n"
+            "assert not counters['inductor']['origami_fallback'], counters['inductor']\n"
+            "print('OK')\n"
+        )
+
+        env = os.environ.copy()
+        for var in (
+            "TORCHINDUCTOR_MAX_AUTOTUNE",
+            "TORCHINDUCTOR_MAX_AUTOTUNE_GEMM",
+            "TORCHINDUCTOR_MAX_AUTOTUNE_GEMM_BACKENDS",
+            "TORCHINDUCTOR_MAX_AUTOTUNE_GEMM_SEARCH_SPACE",
+        ):
+            env.pop(var, None)
+        env["TORCHINDUCTOR_FORCE_DISABLE_CACHES"] = "1"
+        # The asserts depend on mm lowering through the Triton mm templates,
+        # so pin native matmul off rather than trusting its default.
+        env["TORCHINDUCTOR_NATIVE_MATMUL"] = "0"
+
+        result = subprocess.run(
+            [sys.executable, "-c", snippet],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=600,
+        )
+        self.assertEqual(
+            result.returncode,
+            0,
+            msg=f"subprocess failed:\nstdout: {result.stdout}\nstderr: {result.stderr}",
         )
         self.assertIn("OK", result.stdout)
 
@@ -1627,6 +1807,95 @@ class TestOrigamiPackageVersionGate(TestCase):
                     _origami_package_supported(rocm_version, package_version),
                     expected,
                 )
+
+    def test_get_origami_imports_once_and_caches_failure(self):
+        triton_heuristics._get_origami.cache_clear()
+        self.addCleanup(triton_heuristics._get_origami.cache_clear)
+        with (
+            mock.patch.object(triton_heuristics, "IS_ROCM", True),
+            mock.patch.object(
+                triton_heuristics, "_load_origami", return_value=None
+            ) as load,
+        ):
+            self.assertIsNone(triton_heuristics._get_origami())
+            self.assertIsNone(triton_heuristics._get_origami())
+        load.assert_called_once_with()
+
+    def test_load_origami_returns_none_when_unusable(self):
+        # Patch builtins.__import__ (raise, or return the fake module) instead
+        # of sys.modules: patch.dict's restore evicts modules lazily imported
+        # inside the `with`. assertLogs pins which branch handled each case.
+        fake = SimpleNamespace()
+        real_import = builtins.__import__
+
+        def make_import(error):
+            def custom_import(name, *args, **kwargs):
+                if name == "origami":
+                    if error is not None:
+                        raise error
+                    return fake
+                return real_import(name, *args, **kwargs)
+
+            return custom_import
+
+        logger = "torch._inductor.heuristics.template.triton"
+        no_metadata = importlib.metadata.PackageNotFoundError()
+        # name: (import error, version or error, expected, (log level, needle) or None)
+        cases = {
+            "not_installed": (
+                ModuleNotFoundError("No module named 'origami'"),
+                "0.0.3",
+                None,
+                ("INFO", "not installed"),
+            ),
+            "broken_dlopen": (
+                # a wheel whose native extension fails at dlopen time raises
+                # ImportError (undefined symbol), NOT ModuleNotFoundError
+                ImportError(
+                    "/x/site-packages/origami/_C.so: undefined symbol: hiporigami_select"
+                ),
+                "0.0.3",
+                None,
+                ("WARNING", "failed to import"),
+            ),
+            "broken_import": (
+                RuntimeError("bad native extension"),
+                "0.0.3",
+                None,
+                ("WARNING", "failed to import"),
+            ),
+            "incompatible": (None, "0.0.2", None, ("WARNING", "not compatible")),
+            "compatible": (None, "0.0.3", fake, None),
+            "no_metadata": (None, no_metadata, fake, None),
+        }
+        for name, (import_error, version, expected, logs) in cases.items():
+            is_error = isinstance(version, Exception)
+            with (
+                self.subTest(name=name),
+                mock.patch.object(builtins, "__import__", make_import(import_error)),
+                mock.patch(
+                    "importlib.metadata.version",
+                    side_effect=version if is_error else None,
+                    return_value=None if is_error else version,
+                ),
+                mock.patch.object(
+                    triton_heuristics, "_rocm_version_tuple", return_value=(10, 0)
+                ),
+            ):
+                if logs is None:
+                    with self.assertNoLogs(logger, level="INFO"):
+                        self.assertIs(triton_heuristics._load_origami(), expected)
+                else:
+                    level, needle = logs
+                    with self.assertLogs(logger, level=level) as caught:
+                        self.assertIs(triton_heuristics._load_origami(), expected)
+                    self.assertTrue(
+                        any(
+                            rec.startswith(f"{level}:") and needle in rec
+                            for rec in caught.output
+                        ),
+                        msg=f"{level} log {needle!r} missing from {caught.output}",
+                    )
 
 
 instantiate_parametrized_tests(TestOrigami)
