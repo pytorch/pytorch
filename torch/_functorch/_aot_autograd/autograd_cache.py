@@ -155,6 +155,24 @@ def should_bundle_autograd_cache() -> bool:
     return config.bundled_autograd_cache or torch._dynamo.config.caching_precompile
 
 
+def check_bundled_output_code(
+    compiled: Callable[..., Any], aot_config: AOTConfig
+) -> None:
+    """Raise unless a compiler returned what make_entry can bundle."""
+    from torch._dynamo.eval_frame import innermost_fn
+
+    if aot_config.cache_info is None or not should_bundle_autograd_cache():
+        return
+    # make_entry reaches the OutputCode through __wrapped__, past AOTAutograd's
+    # wrappers, so a wrapper the compiler put around it would be left out.
+    # aot_autograd() returns a backward under torch._dynamo.disable.
+    if not isinstance(innermost_fn(compiled), OutputCode):
+        raise AssertionError(
+            f"expected OutputCode, got {type(compiled)}: a graph is bundled into "
+            "the AOTAutograd cache only when its compilers return an OutputCode"
+        )
+
+
 def sync_cache_decision_cross_ranks(local_hit: bool) -> bool:
     """
     Whether every rank hit AOTAutogradCache. The caller has to drop a lone hit.
@@ -1743,11 +1761,7 @@ class AOTAutogradCache(GuardedCache[GenericAOTAutogradResult[Any, Any]]):
                 while hasattr(obj, "__wrapped__"):
                     obj = obj.__wrapped__
                 if not isinstance(obj, OutputCode):
-                    raise AssertionError(
-                        f"expected OutputCode, got {type(obj)}: a graph is bundled "
-                        "into the AOTAutograd cache only when its compilers return "
-                        "an OutputCode"
-                    )
+                    raise AssertionError(f"expected OutputCode, got {type(obj)}")
                 return obj
 
             compiled_fw_graph = unwrap_output_code(compiled_fw_func)
