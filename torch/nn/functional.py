@@ -7388,7 +7388,10 @@ def quantize_tensor(
     their own derivative.
 
     This implementation currently requires an NVIDIA SM100 or newer GPU and the optional
-    ``nvidia-cutlass-dsl`` and ``apache-tvm-ffi`` packages. The hardware support may
+    ``nvidia-cutlass-dsl`` and ``apache-tvm-ffi`` packages. The eager override
+    registers only on nvidia-cutlass-dsl 4.7.1, 4.8.0 or 4.8.1; when the
+    installed version is outside that set, ``TORCH_NATIVE_SKIP_VERSION_CHECK=1``
+    set before importing torch registers it anyway. The hardware support may
     expand in the future.
 
     Args:
@@ -7486,7 +7489,10 @@ def quantize_tensor_dual(
     their own derivative.
 
     This implementation currently requires an NVIDIA SM100 or newer GPU and the optional
-    ``nvidia-cutlass-dsl`` and ``apache-tvm-ffi`` packages. The hardware support may
+    ``nvidia-cutlass-dsl`` and ``apache-tvm-ffi`` packages. The eager override
+    registers only on nvidia-cutlass-dsl 4.7.1, 4.8.0 or 4.8.1; when the
+    installed version is outside that set, ``TORCH_NATIVE_SKIP_VERSION_CHECK=1``
+    set before importing torch registers it anyway. The hardware support may
     expand in the future.
 
     Args:
@@ -7895,8 +7901,8 @@ class FlexGemmKernelOptions(_TypedDict, total=False):
     :func:`flex_scaled_mm`.
 
     If ``"QUACK"`` is selected (by default or explicitly) and CuTeDSL
-    (``nvidia-cutlass-dsl`` and ``apache-tvm-ffi``) is not installed,
-    :func:`torch.compile` fails with an Inductor error wrapping
+    (``nvidia-cutlass-dsl >= 4.7`` and ``apache-tvm-ffi``) is missing or older
+    than 4.7, :func:`torch.compile` fails with an Inductor error wrapping
     :class:`NotImplementedError` advising to install CuTeDSL (or, for
     :func:`flex_mm`, :func:`flex_bmm`, and :func:`flex_grouped_mm`, to pass
     ``kernel_options={"backend": "TRITON"}``). ``"QUACK"`` is not supported

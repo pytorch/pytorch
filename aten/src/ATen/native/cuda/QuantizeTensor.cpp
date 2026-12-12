@@ -19,7 +19,10 @@ std::vector<Tensor> _quantize_tensor_cuda(
       false,
       "torch._quantize_tensor requires an NVIDIA GPU with CUDA compute "
       "capability 10.0 or higher and the optional nvidia-cutlass-dsl and "
-      "apache-tvm-ffi packages");
+      "apache-tvm-ffi packages. The CuTeDSL implementation registers only "
+      "on nvidia-cutlass-dsl 4.7.1, 4.8.0 or 4.8.1; if the installed "
+      "version is outside that set, TORCH_NATIVE_SKIP_VERSION_CHECK=1 "
+      "(set before importing torch) registers it anyway.");
 }
 
 std::vector<Tensor> _quantize_tensor_dual_cuda(
@@ -34,7 +37,10 @@ std::vector<Tensor> _quantize_tensor_dual_cuda(
       false,
       "torch._quantize_tensor_dual requires an NVIDIA GPU with CUDA compute "
       "capability 10.0 or higher and the optional nvidia-cutlass-dsl and "
-      "apache-tvm-ffi packages");
+      "apache-tvm-ffi packages. The CuTeDSL implementation registers only "
+      "on nvidia-cutlass-dsl 4.7.1, 4.8.0 or 4.8.1; if the installed "
+      "version is outside that set, TORCH_NATIVE_SKIP_VERSION_CHECK=1 "
+      "(set before importing torch) registers it anyway.");
 }
 
 }  // namespace at::native

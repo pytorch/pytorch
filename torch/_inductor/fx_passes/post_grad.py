@@ -29,6 +29,7 @@ from torch._inductor.custom_graph_pass import (
 )
 from torch._inductor.virtualized import ops  # noqa: F401
 from torch._logging import trace_structured
+from torch._native.cutedsl_utils import runtime_version_supported
 from torch._prims_common import (
     canonicalize_dim,
     is_boolean_dtype,
@@ -271,6 +272,7 @@ def _is_quack_symmetric_mm(match: Match) -> bool:
         and not config.cpp_wrapper
         and not config.fx_wrapper
         and ensure_cute_available()
+        and runtime_version_supported()
         and x.dtype == torch.bfloat16
         and statically_known_true(
             sym_eq(x.stride(), make_contiguous_strides_for(x.shape))

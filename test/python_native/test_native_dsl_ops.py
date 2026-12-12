@@ -12,10 +12,15 @@ import textwrap
 import uuid
 from importlib.metadata import PackageNotFoundError
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from unittest.mock import call, patch
 
-from torch._native import common_utils as native_common_utils, triton_utils
+import torch
+from torch._native import (
+    common_utils as native_common_utils,
+    cutedsl_utils,
+    triton_utils,
+)
 from torch._vendor.packaging.version import Version
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
@@ -229,14 +234,22 @@ class TestNativeDSLOps(TestCase):
                     with self.subTest(module=module_name, method=method_name):
                         self.assertTrue(callable(getattr(mod, method_name)))
 
-        # Test modules expose identical public APIs
-        api_sets = list(public_apis.values())
-        if len(api_sets) > 1:
-            for i, api_set in enumerate(api_sets[1:], 1):
+        # Test modules expose identical public APIs. cutedsl additionally
+        # exposes runtime_version_supported, which the Inductor version gates
+        # import across packages; the other DSLs keep their version checks
+        # private.
+        if len(public_apis) > 1:
+            shared = set.intersection(*public_apis.values())
+            for module_name, public in public_apis.items():
+                expected = (
+                    {"runtime_version_supported"}
+                    if module_name == "torch._native.cutedsl_utils"
+                    else set()
+                )
                 self.assertEqual(
-                    api_sets[0],
-                    api_set,
-                    lambda msg: f"{msg}\nModule {i} should have identical public API to module 0",
+                    public - shared,
+                    expected,
+                    lambda msg: f"{msg}\nModule {module_name} public API drifted",
                 )
 
         # Test runtime functions return expected types
@@ -1084,9 +1097,150 @@ class TestTritonVersionGate(TestCase):
             self.assertFalse(triton_utils._version_is_sufficient())
 
 
+class TestCuteDSLVersionGate(TestCase):
+    """The Inductor floor gate: cutedsl_utils.runtime_version_supported()."""
+
+    def setUp(self):
+        super().setUp()
+        cutedsl_utils._check_runtime_available.cache_clear()
+        self.addCleanup(cutedsl_utils._check_runtime_available.cache_clear)
+
+    @contextlib.contextmanager
+    def _installed_cutedsl(self, version):
+        """Run the gate against an importable CuTeDSL at `version`; None means
+        the dist-info metadata is missing or unparsable."""
+        with (
+            patch.object(cutedsl_utils._cuda, "is_built", return_value=True),
+            patch.object(cutedsl_utils, "_unavailable_reason", return_value=None),
+            patch.object(cutedsl_utils, "_available_version", return_value=version),
+            patch.object(torch.version, "hip", None),
+        ):
+            yield
+
+    @parametrize(
+        "version, supported",
+        [
+            ("4.6.2", False),
+            ("4.6.3", False),
+            ("4.7.0rc1", False),  # PEP 440: pre-releases order below their release
+            ("4.7", True),
+            ("4.7.1", True),
+            ("4.8.0", True),
+            ("4.9.0", True),
+        ],
+    )
+    def test_floor_versions_pass_the_gate(self, version, supported):
+        with self._installed_cutedsl(Version(version)):
+            self.assertEqual(cutedsl_utils.runtime_version_supported(), supported)
+
+    def test_cached_verdict_is_not_rederived(self):
+        # The cached version decides on its own: an in-place upgrade mid-process
+        # is not picked up (the docstring's contract; cache_clear retries).
+        with (
+            patch.object(
+                cutedsl_utils,
+                "_check_runtime_available",
+                return_value=(True, Version("4.6.2")),
+            ),
+            patch.object(cutedsl_utils._cuda, "is_built", return_value=True),
+            patch.object(cutedsl_utils, "_unavailable_reason", return_value=None),
+            patch.object(
+                cutedsl_utils, "_available_version", return_value=Version("4.8.0")
+            ),
+            patch.object(torch.version, "hip", None),
+            patch.object(cutedsl_utils, "_find_spec", return_value=SimpleNamespace()),
+        ):
+            self.assertFalse(cutedsl_utils.runtime_version_supported())
+
+    def test_install_after_import_torch_is_seen(self):
+        # The cache holds None (nothing importable at `import torch`); the
+        # fresh read sees the install. find_spec mocked to None sharpens the
+        # claim: True can only come from the fresh version read, not the probe.
+        with (
+            patch.object(
+                cutedsl_utils, "_check_runtime_available", return_value=(False, None)
+            ),
+            patch.object(cutedsl_utils._cuda, "is_built", return_value=True),
+            patch.object(cutedsl_utils, "_unavailable_reason", return_value=None),
+            patch.object(
+                cutedsl_utils, "_available_version", return_value=Version("4.8.0")
+            ),
+            patch.object(torch.version, "hip", None),
+            patch.object(cutedsl_utils, "_find_spec", return_value=None),
+        ):
+            self.assertTrue(cutedsl_utils.runtime_version_supported())
+
+    def test_fresh_derivation_keeps_every_guard(self):
+        cases = [
+            # (is_built, hip, unavailable_reason, expected)
+            (False, None, None, False),  # CPU-only build
+            (True, "6.3", None, False),  # ROCm/HIP
+            (True, None, "missing tvm_ffi", False),  # dep hole: never reaches the probe
+        ]
+        for is_built, hip, reason, expected in cases:
+            with (
+                patch.object(
+                    cutedsl_utils,
+                    "_check_runtime_available",
+                    return_value=(False, None),
+                ),
+                patch.object(cutedsl_utils._cuda, "is_built", return_value=is_built),
+                patch.object(torch.version, "hip", hip),
+                patch.object(cutedsl_utils, "_unavailable_reason", return_value=reason),
+                patch.object(
+                    cutedsl_utils, "_find_spec", return_value=SimpleNamespace()
+                ),
+            ):
+                self.assertEqual(
+                    cutedsl_utils.runtime_version_supported(),
+                    expected,
+                    msg=f"{is_built}, {hip}, {reason}",
+                )
+
+    def test_unreadable_version_probes_cutlass_experimental(self):
+        with patch.object(
+            cutedsl_utils, "_check_runtime_available", return_value=(True, None)
+        ):
+            with (
+                patch.object(cutedsl_utils._cuda, "is_built", return_value=True),
+                patch.object(cutedsl_utils, "_unavailable_reason", return_value=None),
+                patch.object(cutedsl_utils, "_available_version", return_value=None),
+                patch.object(torch.version, "hip", None),
+            ):
+                with patch.object(
+                    cutedsl_utils, "_find_spec", return_value=SimpleNamespace()
+                ):
+                    self.assertTrue(cutedsl_utils.runtime_version_supported())
+                with patch.object(cutedsl_utils, "_find_spec", return_value=None):
+                    self.assertFalse(cutedsl_utils.runtime_version_supported())
+                # Containment: the dotted probe executes cutlass/__init__;
+                # any raise from it is a no, not a crash out of the gate.
+                for error in (ModuleNotFoundError, RuntimeError):
+                    with patch.object(cutedsl_utils, "_find_spec", side_effect=error):
+                        self.assertFalse(cutedsl_utils.runtime_version_supported())
+
+    def test_version_skip_does_not_open_the_floor(self):
+        # TORCH_NATIVE_SKIP_VERSION_CHECK overrides the native known-good
+        # set only; the Inductor floor gate ignores it.
+        from torch._native.common_utils import check_native_version_skip
+
+        check_native_version_skip.cache_clear()
+        self.addCleanup(check_native_version_skip.cache_clear)
+        with (
+            patch.dict(os.environ, {"TORCH_NATIVE_SKIP_VERSION_CHECK": "1"}),
+            patch.object(
+                cutedsl_utils,
+                "_check_runtime_available",
+                return_value=(True, Version("4.6.2")),
+            ),
+        ):
+            self.assertFalse(cutedsl_utils.runtime_version_supported())
+
+
 instantiate_parametrized_tests(TestNativeDSLOps)
 instantiate_parametrized_tests(TestTritonDistributionDiscovery)
 instantiate_parametrized_tests(TestTritonVersionGate)
+instantiate_parametrized_tests(TestCuteDSLVersionGate)
 
 
 if __name__ == "__main__":

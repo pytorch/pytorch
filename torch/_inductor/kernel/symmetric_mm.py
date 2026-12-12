@@ -8,10 +8,12 @@ from ..select_algorithm import ExternKernelChoice, realize_inputs
 
 def _quack_symmetric_mm(x: Tensor, *, out: Tensor) -> None:
     from ..utils import ensure_cute_available
+    from torch._native.cutedsl_utils import runtime_version_supported
 
     if (
         torch.version.hip is not None
         or not ensure_cute_available()
+        or not runtime_version_supported()
         or torch.cuda.get_device_capability(x.device)[0] != 10
         or not x.is_contiguous()
         or x.data_ptr() % 16

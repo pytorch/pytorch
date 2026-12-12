@@ -175,9 +175,19 @@ class TestFlexGemmRuntimeImport(TestCase):
         ):
             self.assertFalse(lowering.has_flex_gemm_quack())
         with mock.patch.object(
-            lowering.importlib.util, "find_spec", return_value=SimpleNamespace()
+            lowering, "runtime_version_supported", return_value=True
         ):
-            self.assertTrue(lowering.has_flex_gemm_quack())
+            with mock.patch.object(
+                lowering.importlib.util, "find_spec", return_value=SimpleNamespace()
+            ):
+                self.assertTrue(lowering.has_flex_gemm_quack())
+        with mock.patch.object(
+            lowering, "runtime_version_supported", return_value=False
+        ):
+            with mock.patch.object(
+                lowering.importlib.util, "find_spec", return_value=SimpleNamespace()
+            ):
+                self.assertFalse(lowering.has_flex_gemm_quack())
 
 
 @instantiate_parametrized_tests
@@ -277,11 +287,13 @@ class TestFlexGemmOutputLayout(TestCase):
 
 
 def _skip_unless_quack_deps(test, block_copy=False):
-    # The vendored QuACK imports tvm_ffi, and its copy utils import
-    # cutlass.utils.block_copy, which older nvidia-cutlass-dsl releases (e.g.
+    # Skip on the production probe itself so a test runs exactly where the
+    # QUACK backend runs; test_quack_support_probe_requires_cutlass pins the
+    # probe's logic, so these tests cannot mask a gate regression. Copy utils
+    # additionally need cutlass.utils.block_copy, which older releases (e.g.
     # fbcode's default) do not provide.
-    if importlib.util.find_spec("tvm_ffi") is None:
-        test.skipTest("vendored QuACK needs tvm_ffi")
+    if not lowering.has_flex_gemm_quack():
+        test.skipTest("vendored QuACK needs tvm_ffi and nvidia-cutlass-dsl >= 4.7")
     if block_copy:
         if not hasattr(importlib.import_module("cutlass.utils"), "block_copy"):
             test.skipTest("vendored QuACK needs a newer nvidia-cutlass-dsl")
@@ -12012,9 +12024,15 @@ class TestFlexGemmPublicAPIDevice(TestCase):
     @unittest.skipIf(not SM90OrLater, "PDL requires SM90+")
     @inductor_config.patch({"triton.enable_pdl": True})
     def test_flex_mm_quack_waits_for_pdl_producer(self, device):
+        _skip_unless_quack_deps(self)
         # https://github.com/pytorch/pytorch/issues/203269: the producer's
         # Triton kernel launches its dependents before its stores, so a QuACK
-        # GEMM that skips griddepcontrol.wait reads stale A.
+        # GEMM that skips griddepcontrol.wait reads stale A. Only the SM120
+        # kernel lacked the wait: SM90 and SM100 already had one, and CI runs
+        # this test on B200 and GB300, so it passes there with or without the
+        # fix. On SM120 the loop below catches the bug only when the race
+        # shows; the deterministic check is griddepcontrol.wait in the SM120
+        # GEMM's PTX, 0 on v0.6.4 and 1 on v0.6.5.
         w = torch.randn(2048, 2048, device=device, dtype=torch.bfloat16)
 
         def fn(x, w):

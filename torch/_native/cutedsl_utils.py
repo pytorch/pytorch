@@ -1,6 +1,7 @@
 import functools
 import logging
 import sys
+from importlib.util import find_spec as _find_spec
 from typing import cast
 
 from torch._vendor.packaging.version import Version
@@ -25,6 +26,10 @@ log = logging.getLogger(__name__)
 
 
 _CUTEDSL_DSL_NAME = "cutedsl"
+_CUTEDSL_DEPS = [
+    ("nvidia_cutlass_dsl", "cutlass"),
+    ("apache_tvm_ffi", "tvm_ffi"),
+]
 # Vendored QuACK imports cutlass.experimental, new in 4.7.
 # Version.from_part needs packaging >26.
 _CUTEDSL_REQUIRED_VERSIONS: set[Version] = {
@@ -32,6 +37,13 @@ _CUTEDSL_REQUIRED_VERSIONS: set[Version] = {
     Version("4.8.0"),
     Version("4.8.1"),
 }
+# The floor for the Inductor paths: quack-kernels pins nvidia-cutlass-dsl>=4.7
+# and a release outside the set above must keep them working. The set stays for
+# eager native-op registration, which happens at import time. The
+# _quantize_tensor messages and quantize_tensor docstrings quote the set.
+# PEP 440 orders pre-releases below their release, as pip does when resolving
+# that pin; the floor keeps that ordering.
+_CUTEDSL_MIN_VERSION = Version("4.7")
 
 
 @functools.cache
@@ -53,11 +65,7 @@ def _check_runtime_available() -> tuple[bool, Version | None]:
     if torch.version.hip is not None:
         return (False, None)
 
-    deps = [
-        ("nvidia_cutlass_dsl", "cutlass"),
-        ("apache_tvm_ffi", "tvm_ffi"),
-    ]
-    reason = _unavailable_reason(deps)
+    reason = _unavailable_reason(_CUTEDSL_DEPS)
     if reason is None:
         available = True
         version = _available_version("nvidia_cutlass_dsl")
@@ -85,6 +93,50 @@ def runtime_available() -> bool:
 def runtime_version() -> None | Version:
     _, version = _check_runtime_available()
     return version
+
+
+def _runtime_version_supported_fresh() -> bool:
+    """Whether a CuTeDSL install present now passes the floor, re-derived
+    without the import-time cache: the platform guards and both
+    distributions, exactly as _check_runtime_available checks them, then
+    the version. With no readable version metadata, probes
+    cutlass.experimental, new in 4.7 and imported by the vendored tree.
+    """
+    if not _cuda.is_built():
+        return False
+
+    import torch
+
+    if torch.version.hip is not None:
+        return False
+
+    if _unavailable_reason(_CUTEDSL_DEPS) is not None:
+        return False
+
+    version = _available_version("nvidia_cutlass_dsl")
+    if version is None:
+        # A dotted find_spec executes cutlass/__init__; the probe answers
+        # whether the tree's imports resolve, so any failure is a no.
+        try:
+            return _find_spec("cutlass.experimental") is not None
+        except Exception:
+            return False
+    return version >= _CUTEDSL_MIN_VERSION
+
+
+def runtime_version_supported() -> bool:
+    """Whether the installed CuTeDSL is at least _CUTEDSL_MIN_VERSION.
+
+    The import-time cache can predate the install (CuTeDSL pip-installed after
+    `import torch`) or hold no version at all (missing or unparsable dist-info
+    metadata); in those cases the verdict is re-derived fresh. A cached version
+    below the floor is trusted as-is: retrying mid-process is what
+    `ensure_cute_available.cache_clear()` documents, not what the gate does.
+    """
+    version = runtime_version()
+    if version is not None:
+        return version >= _CUTEDSL_MIN_VERSION
+    return _runtime_version_supported_fresh()
 
 
 @functools.cache

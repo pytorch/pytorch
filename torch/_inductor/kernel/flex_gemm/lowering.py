@@ -28,6 +28,7 @@ from torch._higher_order_ops.flex_gemm import (
 )
 from torch._inductor import config
 from torch._logging import warning_once
+from torch._native.cutedsl_utils import _CUTEDSL_MIN_VERSION, runtime_version_supported
 from torch.fx.operator_schemas import normalize_function
 from torch.utils._ordered_set import OrderedSet
 
@@ -127,10 +128,11 @@ def check_quack_fp32_operand(gemm_arg: TensorBox) -> None:
 
 
 def has_flex_gemm_quack() -> bool:
-    """Whether the vendored QuACK backend can import its CuTeDSL dependencies."""
+    """Whether the vendored QuACK backend can import its CuTeDSL dependencies at a supported version."""
     return (
         importlib.util.find_spec("cutlass") is not None
         and importlib.util.find_spec("tvm_ffi") is not None
+        and runtime_version_supported()
     )
 
 
@@ -940,7 +942,7 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
         )
     if not has_flex_gemm_quack():
         raise NotImplementedError(
-            "FlexGEMM QUACK backend requires CuTeDSL "
+            f"FlexGEMM QUACK backend requires CuTeDSL >= {_CUTEDSL_MIN_VERSION} "
             f"(install `nvidia-cutlass-dsl` and `apache-tvm-ffi`){triton_hint}."
         )
     check_quack_fp32_operand(gemm_args[mat1_index])
