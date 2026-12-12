@@ -1140,10 +1140,15 @@ def get_device_type_test_bases():
                 test_bases.append(CUDATestBase)
         else:
             test_bases.append(CPUTestBase)
+            if torch.xpu.is_available():
+                test_bases.append(XPUTestBase)
     else:
         test_bases.append(CPUTestBase)
         if torch.cuda.is_available():
             test_bases.append(CUDATestBase)
+
+        if torch.xpu.is_available():
+            test_bases.append(XPUTestBase)
 
         if _is_privateuse1_backend_available():
             test_bases.append(PrivateUse1TestBase)
@@ -2582,9 +2587,19 @@ def onlyAccelerator(fn):
     def only_fn(self, *args, **kwargs):
         if self.device_type in ("cpu", "meta"):
             reason = "onlyAccelerator: doesn't run on CPU or meta devices"
+            if getattr(self, "bypass_device_restrictions", False):
+                return fn(self, *args, **kwargs)
+            if IS_SANDCASTLE or IS_FBCODE:
+                print(
+                    f"Skipping {fn.__name__} on sandcastle for following reason: {reason}",
+                    file=sys.stderr,
+                )
+                return
             raise unittest.SkipTest(reason)
+
         return fn(self, *args, **kwargs)
 
+    _guard_inner_skip_conditions(only_fn)
     add_skip_condition(
         only_fn,
         _skips_on_device_type(lambda device_type: device_type in ("cpu", "meta")),
