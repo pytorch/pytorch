@@ -458,18 +458,20 @@ if not TEST_WITH_ASAN:
 @contextlib.contextmanager
 def _record_launches():
     """Record (index dtype, size_hints) for every Triton kernel launched inside the
-    block. The index dtype ("i32" or "i64") is the type of the kernel's numel args."""
+    block. The index dtype is "i64" if any of the kernel's numel args (xnumel_0, ...
+    in a combo kernel, which has no size_hints) is int64, else "i32"; a combo
+    kernel's int64 version keeps sub-kernels that fit int32 at int32."""
     from torch._inductor.runtime.triton_heuristics import CachingAutotuner
 
-    launched: list[tuple[str, dict[str, int]]] = []
+    launched: list[tuple[str, dict[str, int] | None]] = []
     run = CachingAutotuner.run
 
     def recording_run(self, *args, **kwargs):
         signature = self.triton_meta["signature"]
-        dtypes = {t for name, t in signature.items() if name.endswith("numel")}
+        dtypes = {t for name, t in signature.items() if "numel" in name}
         if dtypes:
-            (dtype,) = dtypes
-            launched.append((dtype, dict(self.size_hints)))
+            dtype = "i64" if "i64" in dtypes else "i32"
+            launched.append((dtype, self.size_hints and dict(self.size_hints)))
         return run(self, *args, **kwargs)
 
     with unittest.mock.patch.object(CachingAutotuner, "run", recording_run):
@@ -1835,6 +1837,36 @@ else:
         self.assertNotIn("2147483647", str(entry.guard_manager))
 
     @onlyAccelerator
+    @config.patch(combo_kernels=True, benchmark_combo_kernel=True)
+    def test_dual_index_dtype_benchmark_combo_kernel(self, device):
+        """benchmark_combo_kernel generates combo kernels to time them; that codegen
+        does not install the int32 guard either."""
+        from torch._inductor.codegen.triton import TritonScheduling
+
+        def fn(a, b, c):
+            return a * 2, b + 1, c.sin()
+
+        counter = CompileCounterWithBackend("inductor")
+        compiled = torch.compile(fn, backend=counter, dynamic=True)
+        benchmark = TritonScheduling.benchmark_combo_kernel
+        with (
+            config.patch(dual_index_dtype_kernels=True),
+            unittest.mock.patch.object(
+                TritonScheduling,
+                "benchmark_combo_kernel",
+                autospec=True,
+                side_effect=benchmark,
+            ) as benchmark_combo,
+        ):
+            shapes = [(100, 64), (70, 48), (30, 80)]
+            args = [torch.randn(shape, device=device) for shape in shapes]
+            self.assertEqual(compiled(*args), fn(*args))
+            self.assertTrue(benchmark_combo.called)
+        self.assertEqual(counter.frame_count, 1)
+        (entry,) = _debug_get_cache_entry_list(fn.__code__)
+        self.assertNotIn("2147483647", str(entry.guard_manager))
+
+    @onlyAccelerator
     def test_dual_index_dtype_multi_kernel(self, device):
         """dual_index_dtype_kernels with triton.multi_kernel: each side of the
         int32/int64 dispatch is itself a multi-kernel (persistent and looped variants),
@@ -1979,22 +2011,457 @@ else:
         self.assertNotIn("2147483647", str(entry.guard_manager))
 
     @onlyAccelerator
-    def test_dual_index_dtype_foreach_cat_keeps_guard(self, device):
-        """A concat of more than config.max_pointwise_cat_inputs graph inputs is a
-        foreach combo kernel, which dual_index_dtype_kernels does not cover: it keeps a
-        single int32 kernel and its size guard. Flip this if combo kernels get covered."""
+    @parametrize("op", ["cat", "foreach_add"])
+    @parametrize("split", [False, True])
+    def test_dual_index_dtype_foreach(self, device, op, split):
+        """test_dual_index_dtype_pointwise for foreach combo kernels: a concat of more
+        than config.max_pointwise_cat_inputs graph inputs, and a foreach op. The combo
+        kernel is built with int32 and with int64 indexing. With split, the nodes are
+        split into combo kernels of 2 nodes and one single-node partition, which is
+        built as a regular kernel."""
+        n = config.max_pointwise_cat_inputs + 1
+        # Each node reads one buffer and writes one.
+        patches = {"combo_kernel_max_num_args": 4} if split else {}
+
+        def fn(*xs):
+            return torch.cat(xs) if op == "cat" else torch._foreach_add(list(xs), 1.0)
+
+        def inputs(rows):
+            return [torch.randn(rows, 64, device=device) for _ in range(n)]
+
+        counter = CompileCounterWithBackend("inductor")
+        compiled = torch.compile(fn, backend=counter, dynamic=True)
+        with (
+            config.patch(dual_index_dtype_kernels=True, **patches),
+            _lowered_int32_limit(),
+        ):
+            # rows != 64 on the first call, so duck sizing does not tie rows to columns.
+            args = inputs(100)
+            actual, (code, *_) = run_and_get_code(compiled, *args)
+            self.assertEqual(actual, fn(*args))
+            # Each sub-kernel's buffers (an input and its output, or its slice of the
+            # concat output, passed as a view) have rows * 64 elements.
+            for rows in [512, 3, 300, 400, 64]:
+                self._assert_dual_launch(compiled, fn, inputs(rows), rows * 64)
+        self.assertEqual(counter.frame_count, 1)
+        self.assertIn("triton_for_fused", code)
+        (entry,) = _debug_get_cache_entry_list(fn.__code__)
+        self.assertNotIn("2147483647", str(entry.guard_manager))
+        # One combo kernel for all the nodes: both versions take the same arguments.
+        if not split and op == "cat":
+            self.assertExpectedInline(
+                _dispatch_block(code),
+                """\
+buf9 = empty_strided_cuda((9*s31, s46), (s46, 1), torch.float32)
+buf0 = reinterpret_tensor(buf9, (s31, s46), (s46, 1), 0)  # alias
+buf1 = reinterpret_tensor(buf9, (s31, s46), (s46, 1), s31*s46)  # alias
+buf2 = reinterpret_tensor(buf9, (s31, s46), (s46, 1), 2*s31*s46)  # alias
+buf3 = reinterpret_tensor(buf9, (s31, s46), (s46, 1), 3*s31*s46)  # alias
+buf4 = reinterpret_tensor(buf9, (s31, s46), (s46, 1), 4*s31*s46)  # alias
+buf5 = reinterpret_tensor(buf9, (s31, s46), (s46, 1), 5*s31*s46)  # alias
+buf6 = reinterpret_tensor(buf9, (s31, s46), (s46, 1), 6*s31*s46)  # alias
+buf7 = reinterpret_tensor(buf9, (s31, s46), (s46, 1), 7*s31*s46)  # alias
+buf8 = reinterpret_tensor(buf9, (s31, s46), (s46, 1), 8*s31*s46)  # alias
+if s31*s46 <= 65536:
+    triton_for_fused_i32_0_xnumel_0 = s31*s46
+    triton_for_fused_i32_0_xnumel_1 = s31*s46
+    triton_for_fused_i32_0_xnumel_2 = s31*s46
+    triton_for_fused_i32_0_xnumel_3 = s31*s46
+    triton_for_fused_i32_0_xnumel_4 = s31*s46
+    triton_for_fused_i32_0_xnumel_5 = s31*s46
+    triton_for_fused_i32_0_xnumel_6 = s31*s46
+    triton_for_fused_i32_0_xnumel_7 = s31*s46
+    triton_for_fused_i32_0_xnumel_8 = s31*s46
+    raw_stream0 = get_raw_stream(0)
+    triton_for_fused_i32_0.run(arg0_1, arg3_1, arg4_1, arg5_1, arg6_1, arg7_1, arg8_1, arg9_1, arg10_1, buf0, buf1, buf2, buf3, buf4, buf5, buf6, buf7, buf8, triton_for_fused_i32_0_xnumel_0, triton_for_fused_i32_0_xnumel_1, triton_for_fused_i32_0_xnumel_2, triton_for_fused_i32_0_xnumel_3, triton_for_fused_i32_0_xnumel_4, triton_for_fused_i32_0_xnumel_5, triton_for_fused_i32_0_xnumel_6, triton_for_fused_i32_0_xnumel_7, triton_for_fused_i32_0_xnumel_8, stream=raw_stream0)
+else:
+    triton_for_fused_i64_1_xnumel_0 = s31*s46
+    triton_for_fused_i64_1_xnumel_1 = s31*s46
+    triton_for_fused_i64_1_xnumel_2 = s31*s46
+    triton_for_fused_i64_1_xnumel_3 = s31*s46
+    triton_for_fused_i64_1_xnumel_4 = s31*s46
+    triton_for_fused_i64_1_xnumel_5 = s31*s46
+    triton_for_fused_i64_1_xnumel_6 = s31*s46
+    triton_for_fused_i64_1_xnumel_7 = s31*s46
+    triton_for_fused_i64_1_xnumel_8 = s31*s46
+    raw_stream0 = get_raw_stream(0)
+    triton_for_fused_i64_1.run(arg0_1, arg3_1, arg4_1, arg5_1, arg6_1, arg7_1, arg8_1, arg9_1, arg10_1, buf0, buf1, buf2, buf3, buf4, buf5, buf6, buf7, buf8, triton_for_fused_i64_1_xnumel_0, triton_for_fused_i64_1_xnumel_1, triton_for_fused_i64_1_xnumel_2, triton_for_fused_i64_1_xnumel_3, triton_for_fused_i64_1_xnumel_4, triton_for_fused_i64_1_xnumel_5, triton_for_fused_i64_1_xnumel_6, triton_for_fused_i64_1_xnumel_7, triton_for_fused_i64_1_xnumel_8, stream=raw_stream0)
+""",
+            )
+        elif not split:
+            self.assertExpectedInline(
+                _dispatch_block(code),
+                """\
+buf0 = empty_strided_cuda((s31, s46), (s46, 1), torch.float32)
+buf1 = empty_strided_cuda((s31, s46), (s46, 1), torch.float32)
+buf2 = empty_strided_cuda((s31, s46), (s46, 1), torch.float32)
+buf3 = empty_strided_cuda((s31, s46), (s46, 1), torch.float32)
+buf4 = empty_strided_cuda((s31, s46), (s46, 1), torch.float32)
+buf5 = empty_strided_cuda((s31, s46), (s46, 1), torch.float32)
+buf6 = empty_strided_cuda((s31, s46), (s46, 1), torch.float32)
+buf7 = empty_strided_cuda((s31, s46), (s46, 1), torch.float32)
+buf8 = empty_strided_cuda((s31, s46), (s46, 1), torch.float32)
+if s31*s46 <= 65536:
+    triton_for_fused_i32_0_xnumel_0 = s31*s46
+    triton_for_fused_i32_0_xnumel_1 = s31*s46
+    triton_for_fused_i32_0_xnumel_2 = s31*s46
+    triton_for_fused_i32_0_xnumel_3 = s31*s46
+    triton_for_fused_i32_0_xnumel_4 = s31*s46
+    triton_for_fused_i32_0_xnumel_5 = s31*s46
+    triton_for_fused_i32_0_xnumel_6 = s31*s46
+    triton_for_fused_i32_0_xnumel_7 = s31*s46
+    triton_for_fused_i32_0_xnumel_8 = s31*s46
+    raw_stream0 = get_raw_stream(0)
+    triton_for_fused_i32_0.run(arg0_1, arg3_1, arg4_1, arg5_1, arg6_1, arg7_1, arg8_1, arg9_1, arg10_1, buf0, buf1, buf2, buf3, buf4, buf5, buf6, buf7, buf8, triton_for_fused_i32_0_xnumel_0, triton_for_fused_i32_0_xnumel_1, triton_for_fused_i32_0_xnumel_2, triton_for_fused_i32_0_xnumel_3, triton_for_fused_i32_0_xnumel_4, triton_for_fused_i32_0_xnumel_5, triton_for_fused_i32_0_xnumel_6, triton_for_fused_i32_0_xnumel_7, triton_for_fused_i32_0_xnumel_8, stream=raw_stream0)
+else:
+    triton_for_fused_i64_1_xnumel_0 = s31*s46
+    triton_for_fused_i64_1_xnumel_1 = s31*s46
+    triton_for_fused_i64_1_xnumel_2 = s31*s46
+    triton_for_fused_i64_1_xnumel_3 = s31*s46
+    triton_for_fused_i64_1_xnumel_4 = s31*s46
+    triton_for_fused_i64_1_xnumel_5 = s31*s46
+    triton_for_fused_i64_1_xnumel_6 = s31*s46
+    triton_for_fused_i64_1_xnumel_7 = s31*s46
+    triton_for_fused_i64_1_xnumel_8 = s31*s46
+    raw_stream0 = get_raw_stream(0)
+    triton_for_fused_i64_1.run(arg0_1, arg3_1, arg4_1, arg5_1, arg6_1, arg7_1, arg8_1, arg9_1, arg10_1, buf0, buf1, buf2, buf3, buf4, buf5, buf6, buf7, buf8, triton_for_fused_i64_1_xnumel_0, triton_for_fused_i64_1_xnumel_1, triton_for_fused_i64_1_xnumel_2, triton_for_fused_i64_1_xnumel_3, triton_for_fused_i64_1_xnumel_4, triton_for_fused_i64_1_xnumel_5, triton_for_fused_i64_1_xnumel_6, triton_for_fused_i64_1_xnumel_7, triton_for_fused_i64_1_xnumel_8, stream=raw_stream0)
+""",
+            )
+
+    @onlyAccelerator
+    @config.patch(combo_kernels=True)
+    def test_dual_index_dtype_combo_kernels(self, device):
+        """test_dual_index_dtype_foreach for config.combo_kernels, which combines
+        independent kernels of different sizes into one combo kernel."""
+
+        def fn(a, b, c):
+            return a * 2, b + 1, c.sin()
+
+        def inputs(scale):
+            shapes = [(10 * scale, 64), (7 * scale, 48), (3 * scale, 80)]
+            return [torch.randn(shape, device=device) for shape in shapes]
+
+        counter = CompileCounterWithBackend("inductor")
+        compiled = torch.compile(fn, backend=counter, dynamic=True)
+        with config.patch(dual_index_dtype_kernels=True), _lowered_int32_limit():
+            args = inputs(10)
+            actual, (code, *_) = run_and_get_code(compiled, *args)
+            self.assertEqual(actual, fn(*args))
+            # The largest buffers are a and a * 2: 10 * scale * 64 elements.
+            for scale in [200, 1, 50, 150]:
+                self._assert_dual_launch(compiled, fn, inputs(scale), 640 * scale)
+        self.assertEqual(counter.frame_count, 1)
+        self.assertIn("ComboKernelGrid", code)
+        # The int64 version is compiled on its first launch, as for other kernels.
+        self.assertEqual(code.count("'compile_on_first_launch': True"), 1)
+        (entry,) = _debug_get_cache_entry_list(fn.__code__)
+        self.assertNotIn("2147483647", str(entry.guard_manager))
+        # The size check covers every sub-kernel's sizes.
+        self.assertExpectedInline(
+            _dispatch_block(code),
+            """\
+buf0 = empty_strided_cuda((s97, s98), (s98, 1), torch.float32)
+buf1 = empty_strided_cuda((s52, s20), (s20, 1), torch.float32)
+buf2 = empty_strided_cuda((s21, s79), (s79, 1), torch.float32)
+if s20*s52 <= 65536 and s21*s79 <= 65536 and s97*s98 <= 65536:
+    triton_poi_fused_i32_0_xnumel_0 = s97*s98
+    triton_poi_fused_i32_0_xnumel_1 = s20*s52
+    triton_poi_fused_i32_0_xnumel_2 = s21*s79
+    raw_stream0 = get_raw_stream(0)
+    triton_poi_fused_i32_0.run(arg0_1, arg3_1, arg6_1, buf0, buf1, buf2, triton_poi_fused_i32_0_xnumel_0, triton_poi_fused_i32_0_xnumel_1, triton_poi_fused_i32_0_xnumel_2, stream=raw_stream0)
+else:
+    triton_poi_fused_i64_1_xnumel_0 = s97*s98
+    triton_poi_fused_i64_1_xnumel_1 = s20*s52
+    triton_poi_fused_i64_1_xnumel_2 = s21*s79
+    raw_stream0 = get_raw_stream(0)
+    triton_poi_fused_i64_1.run(arg0_1, arg3_1, arg6_1, buf0, buf1, buf2, triton_poi_fused_i64_1_xnumel_0, triton_poi_fused_i64_1_xnumel_1, triton_poi_fused_i64_1_xnumel_2, stream=raw_stream0)
+""",
+        )
+
+    @onlyAccelerator
+    @config.patch(combo_kernels=True)
+    def test_dual_index_dtype_combo_kernels_static_and_dynamic(self, device):
+        """test_dual_index_dtype_combo_kernels for a combo kernel mixing dynamic and
+        static sub-kernels: it dispatches on the dynamic ones' sizes, and every
+        sub-kernel computes the right result in both versions."""
+
+        def fn(a, b, c):
+            return a * 2, b + 1, c.sin()
+
+        def inputs(scale):
+            a = torch.randn(10 * scale, 64, device=device)
+            b = torch.randn(7 * scale, 48, device=device)
+            torch._dynamo.mark_dynamic(a, 0)
+            torch._dynamo.mark_dynamic(b, 0)
+            return a, b, torch.randn(30, 80, device=device)
+
+        counter = CompileCounterWithBackend("inductor")
+        compiled = torch.compile(fn, backend=counter)
+        with config.patch(dual_index_dtype_kernels=True), _lowered_int32_limit():
+            args = inputs(10)
+            actual, (code, *_) = run_and_get_code(compiled, *args)
+            self.assertEqual(actual, fn(*args))
+            # The largest buffers are a and a * 2: 10 * scale * 64 elements.
+            for scale in [200, 1, 50, 150]:
+                self._assert_dual_launch(compiled, fn, inputs(scale), 640 * scale)
+        self.assertEqual(counter.frame_count, 1)
+        self.assertIn("ComboKernelGrid", code)
+
+    @onlyAccelerator
+    @parametrize("persistent_version", ["int32", "int64"])
+    @config.patch(
+        {
+            "combo_kernels": True,
+            "combo_kernels_pointwise_only": False,
+            "combo_kernel_peak_memory_pct_threshold": None,
+        }
+    )
+    def test_dual_index_dtype_combo_kernels_same_buffers(
+        self, device, persistent_version
+    ):
+        """test_dual_index_dtype_same_buffers for a combo kernel of two such
+        reductions: if only the int64 version writes the two y's, they are only
+        allocated in its branch; if the int32 version writes them, they are
+        allocated before the `if`, as with the flag off."""
+        from torch._inductor.codegen.triton import TritonKernel
+
+        should_use_persistent_reduction = TritonKernel.should_use_persistent_reduction
+
+        def only_persistent_version(self):
+            has_int64_hints = (
+                V.graph.sizevars.optimization_hint_overrides_key is not None
+            )
+            if has_int64_hints != (persistent_version == "int64"):
+                return False
+            return should_use_persistent_reduction(self)
+
+        def reduce(x):
+            y = x
+            # Enough ops that the looped version stores y, or a value partway
+            # through its chain, rather than recomputing it all from the input.
+            for _ in range(40):
+                y = y * 1.01 + 0.1
+            return y - y.amax(-1, keepdim=True), y.sum(-1)
+
+        def fn(a, b):
+            return (*reduce(a), *reduce(b))
+
+        def inputs(rows):
+            a, b = (torch.randn(rows, 16, device=device) for _ in range(2))
+            torch._dynamo.mark_dynamic(a, 0)
+            torch._dynamo.mark_dynamic(b, 0)
+            return a, b
+
+        compiled = torch.compile(fn)
+        with (
+            config.patch(dual_index_dtype_kernels=True),
+            _lowered_int32_limit(),
+            unittest.mock.patch.object(
+                TritonKernel, "should_use_persistent_reduction", only_persistent_version
+            ),
+        ):
+            _, (code, *_) = run_and_get_code(compiled, *inputs(64))
+            # Past the lowered int32 limit and below it, in both orders.
+            for rows in [8192, 3, 8192, 3]:
+                self._assert_dual_launch(compiled, fn, inputs(rows), rows * 16)
+
+        self.assertIn("ComboKernelGrid", code)
+        if persistent_version == "int32":
+            self.assertExpectedInline(
+                _dispatch_block(code),
+                """\
+buf3 = empty_strided_cuda((s97, ), (1, ), torch.float32)
+buf2 = empty_strided_cuda((s97, 16), (16, 1), torch.float32)
+buf7 = empty_strided_cuda((s52, ), (1, ), torch.float32)
+buf6 = empty_strided_cuda((s52, 16), (16, 1), torch.float32)
+if 16*s52 <= 65536 and 16*s97 <= 65536:
+    raw_stream0 = get_raw_stream(0)
+    triton_per_fused_i32_0.run(arg0_1, arg2_1, buf3, buf2, buf7, buf6, s97, s52, stream=raw_stream0)
+else:
+    buf0 = empty_strided_cuda((s97, 16), (16, 1), torch.float32)
+    buf4 = empty_strided_cuda((s52, 16), (16, 1), torch.float32)
+    raw_stream0 = get_raw_stream(0)
+    triton_red_fused_i64_1.run(arg0_1, arg2_1, buf0, buf3, buf2, buf4, buf7, buf6, s97, s52, stream=raw_stream0)
+    del buf0, buf4
+""",
+            )
+        else:
+            self.assertExpectedInline(
+                _dispatch_block(code),
+                """\
+buf0 = empty_strided_cuda((s97, 16), (16, 1), torch.float32)
+buf3 = empty_strided_cuda((s97, ), (1, ), torch.float32)
+buf2 = empty_strided_cuda((s97, 16), (16, 1), torch.float32)
+buf4 = empty_strided_cuda((s52, 16), (16, 1), torch.float32)
+buf7 = empty_strided_cuda((s52, ), (1, ), torch.float32)
+buf6 = empty_strided_cuda((s52, 16), (16, 1), torch.float32)
+if 16*s52 <= 65536 and 16*s97 <= 65536:
+    raw_stream0 = get_raw_stream(0)
+    triton_red_fused_i32_0.run(arg0_1, arg2_1, buf0, buf3, buf2, buf4, buf7, buf6, s97, s52, stream=raw_stream0)
+else:
+    raw_stream0 = get_raw_stream(0)
+    triton_per_fused_i64_1.run(arg0_1, arg2_1, buf3, buf2, buf7, buf6, s97, s52, stream=raw_stream0)
+""",
+            )
+
+    @onlyAccelerator
+    @config.patch(
+        {
+            "combo_kernels": True,
+            "combo_kernel_max_num_args": 2,
+            "triton.cooperative_reductions": True,
+            "split_reductions": False,
+        }
+    )
+    def test_dual_index_dtype_combo_standalone_cooperative(self, device):
+        """A combo partition of a single node is built as a regular kernel, which can
+        be a cooperative reduction. Only the int32 version is made cooperative here:
+        its workspace is allocated before the `if`, as with the flag off, and both
+        versions launch, on both sides of the lowered int32 limit. b has static sizes,
+        so its kernel, the other single-node partition, needs no size check."""
+        from torch._inductor.codegen.simd import SIMDScheduling
+        from torch._inductor.codegen.triton import TritonKernel
+
+        should_use_cooperative_reduction = TritonKernel.should_use_cooperative_reduction
+        codegen_standalone_kernel = SIMDScheduling._codegen_standalone_kernel
+        standalone = []
+
+        def with_example_hints_only(self):
+            if V.graph.sizevars.optimization_hint_overrides_key is not None:
+                return False
+            return should_use_cooperative_reduction(self)
+
+        def recording_standalone(self, *args, **kwargs):
+            standalone.append(args)
+            return codegen_standalone_kernel(self, *args, **kwargs)
+
+        def fn(a, b):
+            return a.sum(1), b * 2
+
+        b = torch.randn(8, 64, device=device)
+
+        def inputs(shape):
+            # Integer values keep the cooperative kernel's sums exact.
+            a = torch.randint(-8, 8, shape, device=device).float()
+            torch._dynamo.mark_dynamic(a, 0)
+            torch._dynamo.mark_dynamic(a, 1)
+            return a, b
+
+        counter = CompileCounterWithBackend("inductor")
+        compiled = torch.compile(fn, backend=counter)
+        with (
+            config.patch(
+                {
+                    "dual_index_dtype_kernels": True,
+                    "triton.force_cooperative_reductions": True,
+                }
+            ),
+            _lowered_int32_limit(),
+            unittest.mock.patch.object(
+                TritonKernel,
+                "should_use_cooperative_reduction",
+                with_example_hints_only,
+            ),
+            unittest.mock.patch.object(
+                SIMDScheduling, "_codegen_standalone_kernel", recording_standalone
+            ),
+        ):
+            _, (code, *_) = run_and_get_code(compiled, *inputs((8, 512)))
+            # Rows stay <= the example's 8: a cooperative kernel launches
+            # rows * RSPLIT co-resident blocks.
+            for shape in [(8, 16384), (3, 7), (4, 30000), (8, 512)]:
+                args = inputs(shape)
+                expected = fn(*args)
+                with _record_launches() as launched:
+                    self.assertEqual(compiled(*args), expected)
+                # The sum launches the version that fits a; b's kernel, with static
+                # sizes, always runs with int32 indexing.
+                side = "i32" if args[0].numel() <= _INT32_TEST_LIMIT else "i64"
+                self.assertEqual(
+                    sorted(dtype for dtype, _ in launched), sorted([side, "i32"])
+                )
+        self.assertTrue(standalone)
+        self.assertEqual(counter.frame_count, 1)
+        self.assertExpectedInline(
+            _dispatch_block(code),
+            """\
+semaphores_cuda_0 = empty_strided_cuda((s97, ), (1, ), torch.uint32)
+semaphores_cuda_0.zero_()
+workspace_0 = empty_strided_cuda((256*s97, ), (1, ), torch.uint8)
+if s97*s98 <= 65536:
+    raw_stream0 = get_raw_stream(0)
+    triton_unk_fused_i32_1.run(arg0_1, buf0, s98, semaphores_cuda_0, workspace_0, s97, s98, stream=raw_stream0)
+else:
+    raw_stream0 = get_raw_stream(0)
+    triton_red_fused_i64_2.run(arg0_1, buf0, s98, s97, s98, stream=raw_stream0)
+""",
+        )
+
+    @onlyAccelerator
+    @serialTest()
+    @largeTensorTest("6GB")
+    @parametrize("dual", [False, True])
+    def test_dual_index_dtype_foreach_cat_past_int32(self, device, dual):
+        """A concat of more than config.max_pointwise_cat_inputs graph inputs (a
+        foreach combo kernel) whose output passes 2**31 elements while every input
+        fits int32: each copy writes its slice through its own offset pointer, so the
+        int32 version runs, correctly, and no guard fails."""
+        n = config.max_pointwise_cat_inputs + 1
 
         def fn(*xs):
             return torch.cat(xs)
 
+        def small(rows):
+            return torch.randint(-3, 3, (rows, 2**15), dtype=torch.int8, device=device)
+
+        counter = CompileCounterWithBackend("inductor")
+        compiled = torch.compile(fn, backend=counter, dynamic=True)
+        with config.patch(dual_index_dtype_kernels=dual):
+            args = [small(rows) for rows in range(10, 10 + n)]
+            self.assertEqual(compiled(*args), fn(*args))
+            # n * 2**28 elements in the output, 2**28 in each input.
+            xs = [small(2**13) for _ in range(n)]
+            with _record_launches() as launched:
+                actual = compiled(*xs)
+            if dual:
+                self.assertEqual([dtype for dtype, _ in launched], ["i32"])
+            for i, x in enumerate(xs):
+                self.assertTrue(torch.equal(actual[i * 2**13 : (i + 1) * 2**13], x))
+        self.assertEqual(counter.frame_count, 1)
+
+    @onlyAccelerator
+    @serialTest()
+    @largeTensorTest("5GB")
+    @parametrize("dual", [False, True])
+    def test_dual_index_dtype_foreach_past_int32(self, device, dual):
+        """test_dual_index_dtype_past_int32 for a foreach combo kernel: a concat of
+        one input past 2**31 elements and small ones, after compiling on small inputs
+        of distinct sizes (each its own symbol)."""
         n = config.max_pointwise_cat_inputs + 1
-        xs = [torch.randn(64, 64, device=device) for _ in range(n)]
-        with config.patch(dual_index_dtype_kernels=True):
-            actual, (code, *_) = run_and_get_code(torch.compile(fn, dynamic=True), *xs)
-        self.assertEqual(actual, fn(*xs))
-        self.assertIn("triton_for_fused", code)
-        (entry,) = _debug_get_cache_entry_list(fn.__code__)
-        self.assertIn("2147483647", str(entry.guard_manager))
+
+        def fn(*xs):
+            return torch.cat(xs)
+
+        counter = CompileCounterWithBackend("inductor")
+        compiled = torch.compile(fn, backend=counter, dynamic=True)
+
+        def small(rows):
+            return torch.randint(-3, 3, (rows, 2**15), dtype=torch.int8, device=device)
+
+        others = [small(rows) for rows in range(11, 10 + n)]
+        with config.patch(dual_index_dtype_kernels=dual):
+            args = [small(10), *others]
+            self.assertEqual(compiled(*args), fn(*args))
+            # 2**31 + 2**15 elements: past the int32 range.
+            big = small(2**16 + 1)
+            with _record_launches() as launched:
+                actual = compiled(big, *others)
+            if dual:
+                self.assertEqual([dtype for dtype, _ in launched], ["i64"])
+            self.assertTrue(torch.equal(actual[: big.shape[0]], big))
+            self.assertEqual(actual[big.shape[0] :], torch.cat(others))
+        # Without dual kernels, the int32 kernel's size guard fails and recompiles.
+        self.assertEqual(counter.frame_count, 1 if dual else 2)
 
     @onlyAccelerator
     @torch._dynamo.config.patch(
