@@ -2709,14 +2709,21 @@ class GuardBuilder(GuardBuilderBase):
             raise AssertionError(f"No constant base type found for {type(val)}")
 
         base_value = base_type(val)
-        code = [f"{base_type.__name__}({ref}) == {base_value!r}"]
+        if base_type is float and math.isnan(base_value):
+            code = [f"__math_isnan(float({ref}))"]
+        elif base_type is complex and (
+            math.isnan(base_value.real) or math.isnan(base_value.imag)
+        ):
+            code = [f"__numpy_isnan(complex({ref}))"]
+        else:
+            code = [f"{base_type.__name__}({ref}) == {base_value!r}"]
 
         def check_fn(x: object) -> bool:
             # Mirrors _constant_subclass_base_value: base_type is a union of
             # int/float/str/complex, none of which typecheck against an opaque arg,
             # but x is an instance of base_type by construction.
             # pyrefly: ignore[bad-argument-type, no-matching-overload]
-            return base_type(x) == base_value
+            return constants_identical(base_type(x), base_value)
 
         self.get_guard_manager(guard).add_lambda_guard(
             check_fn,

@@ -21272,6 +21272,33 @@ def forward(self, L_x_ : torch.Tensor):
         self.assertEqual(r9.item(), 4)
         self.assertEqual(cnt.frame_count, 2)
 
+    def test_constant_subclass_nan_guard(self):
+        class MyFloat(float):
+            pass
+
+        class MyComplex(complex):
+            pass
+
+        cnt = torch._dynamo.testing.CompileCounter()
+
+        @torch.compile(backend=cnt)
+        def f(x=MyFloat(float("nan"))):
+            return torch.tensor(x)
+
+        self.assertTrue(torch.isnan(f()))
+        self.assertTrue(torch.isnan(f()))
+        self.assertEqual(cnt.frame_count, 1)
+
+        cnt.clear()
+
+        @torch.compile(backend=cnt)
+        def g(x, y=MyComplex(complex(3.0, float("nan")))):
+            return x + y.real
+
+        self.assertEqual(g(torch.tensor(1.0)), 4.0)
+        self.assertEqual(g(torch.tensor(1.0)), 4.0)
+        self.assertEqual(cnt.frame_count, 1)
+
     def test_sequence_iter_setstate_negative_clamps(self):
         # CPython iter_setstate clamps a negative index to 0.
         class Seq:
