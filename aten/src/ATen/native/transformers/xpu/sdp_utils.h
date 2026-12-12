@@ -13,5 +13,8 @@ C10_EXPORT bool can_use_flash_attention(sdp_params const& params, bool debug);
 C10_EXPORT bool check_flash_attention_hardware_support(
     sdp_params const& params,
     bool debug);
+C10_EXPORT bool check_nested_attention_hardware_support(bool debug);
+C10_EXPORT bool check_nested_causal_xpu(sdp_params const& params, bool debug);
+C10_EXPORT bool check_nested_dropout_xpu(sdp_params const& params, bool debug);
 
 } // namespace sdp

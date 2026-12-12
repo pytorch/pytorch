@@ -190,9 +190,18 @@ bool can_use_mem_efficient_attention(
     }
   }
   if (has_for_nested_inputs(params)) {
+    // The nested mem-efficient fallback broadcasts the operands and runs the
+    // math kernel once per constituent, forward-only. It shares the BMG-only
+    // hardware gate with the nested flash fallback because the BMG-only fused
+    // tests are its only coverage.
+    if (!sdp::check_nested_attention_hardware_support(debug)) {
+      return false;
+    }
     constexpr auto nested_constraints =
         std::to_array<bool (*)(sdp::sdp_params const&, bool)>(
-            {sdp::check_requires_grad_and_nested,
+            {sdp::check_nested_causal_xpu,
+             sdp::check_nested_dropout_xpu,
+             sdp::check_requires_grad_and_nested,
              sdp::check_batch_size_nested,
              sdp::check_for_seq_len_0_nested_tensor});
     for (auto& constraint : nested_constraints) {
@@ -234,9 +243,8 @@ std::array<sdp::SDPBackend, sdp::num_backends> priority_order(
 }
 
 sdp::SDPBackend select_sdp_backend_xpu(sdp::sdp_params const& kernel_params) {
-  // This function defines the priority order of the different sdp backends
-  // 1. Flash Attention
-  // 2. Math fallback
+  // This function defines the priority order of the different sdp backends:
+  // overrideable, flash, math, efficient, cudnn.
   auto& ctx = at::globalContext();
   // use overridable linked to onednn as overridable implementation
   if (!ctx.userEnabledMathSDP() && !ctx.userEnabledOverrideableSDP() &&
@@ -278,6 +286,13 @@ sdp::SDPBackend select_sdp_backend_xpu(sdp::sdp_params const& kernel_params) {
       case sdp::SDPBackend::efficient_attention:
         if (ctx.userEnabledMemEfficientSDP() &&
             can_use_mem_efficient_attention(kernel_params, print_debug)) {
+          // Both XPU efficient-attention kernels are math fallbacks, but the
+          // nested one additionally broadcasts and materializes its operands,
+          // which the generic math backend refuses to do (it requires
+          // contiguous nested inputs of equal batch and num_heads).
+          if (has_for_nested_inputs(kernel_params)) {
+            return sdp::SDPBackend::efficient_attention;
+          }
           TORCH_WARN_ONCE(
               "SDPA Memory Efficient Attention backend is not supported on XPU, falling back to math backend.");
           return sdp::SDPBackend::math;
