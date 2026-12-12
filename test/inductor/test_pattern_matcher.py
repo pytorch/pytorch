@@ -47,11 +47,10 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.experimental.symbolic_shapes import DimDynamic, ShapeEnv
 from torch.testing import FileCheck
-from torch.testing._internal.common_cuda import SM80OrLater, xfailIfSM89
+from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_BF16, xfailIfSM89
 from torch.testing._internal.common_device_type import skipCUDAIf
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
-    IS_LINUX,
     parametrize,
     subtest,
 )
@@ -173,7 +172,7 @@ class TestPatternMatcher(TestCase):
                 ref[indices], test[indices]
             )  # also checks that dtype is correct
 
-    @skipCUDAIf(not SM80OrLater, "need sm_80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "need sm_80")
     @inductor_config.patch(
         {
             "benchmark_template_fusion": False,
@@ -272,7 +271,7 @@ class TestPatternMatcher(TestCase):
         self.assertEqual(f(inp), f_replaced(inp))
         self.assertEqual(count, 2)
 
-    @skipCUDAIf(not SM80OrLater, "need sm_80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "need sm_80")
     @inductor_config.patch(
         {
             "benchmark_template_fusion": False,
@@ -319,7 +318,7 @@ class TestPatternMatcher(TestCase):
             self._test_fused_int_mm_mul_impl(fn1, args, True)
             self._test_fused_int_mm_mul_impl(fn2, args, True)
 
-    @skipCUDAIf(not SM80OrLater, "need sm_80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "need sm_80")
     @inductor_config.patch(
         {
             "benchmark_template_fusion": False,
@@ -366,7 +365,7 @@ class TestPatternMatcher(TestCase):
                 "triton_tem" if not extern_mm else "extern_kernels.mm"
             ).run(code)
 
-    @skipCUDAIf(not SM80OrLater, "need sm_80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "need sm_80")
     @inductor_config.patch(
         {
             "benchmark_fusion": False,
@@ -402,7 +401,7 @@ class TestPatternMatcher(TestCase):
         for args in args_list:
             self._test_mixed_impl(fn, args, True, False)
 
-    @skipCUDAIf(not SM80OrLater, "need sm_80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "need sm_80")
     @inductor_config.patch(
         {
             "benchmark_fusion": False,
@@ -426,7 +425,7 @@ class TestPatternMatcher(TestCase):
         )
         self._test_mixed_impl(fn, args, True, False, rtol=0.16, atol=1e-4)
 
-    @skipCUDAIf(not SM80OrLater, "need sm_80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "need sm_80")
     @inductor_config.patch(
         {
             "benchmark_fusion": False,
@@ -458,7 +457,7 @@ class TestPatternMatcher(TestCase):
         for args in args_list:
             self._test_mixed_impl(fn, args, True, False)
 
-    @skipCUDAIf(not SM80OrLater, "need sm_80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "need sm_80")
     @inductor_config.patch(
         {
             "benchmark_fusion": False,
@@ -496,7 +495,7 @@ class TestPatternMatcher(TestCase):
         for args in args_list:
             self._test_mixed_impl(fn, args, True, False)
 
-    @skipCUDAIf(not SM80OrLater, "need sm_80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "need sm_80")
     @unittest.skipIf(not IS_BIG_GPU, "templates require big gpu")
     def test_mixed_mm_gating(self):
         def fn(a, b):
@@ -2994,6 +2993,59 @@ class TestPatternMatcher(TestCase):
         self.assertEqual(actual[1, 0].item(), float("-inf"))
         self.assertGreaterEqual(counters["inductor"]["pattern_matcher_count"], 1)
 
+    @inductor_config.patch(fx_graph_cache=False)
+    def test_scaled_softmax_constant_scale_nonfinite_guard(self):
+        num_where = 0
+
+        def count_where(graph):
+            nonlocal num_where
+            num_where += sum(n.target is aten.where.self for n in graph.nodes)
+
+        def check(fn, guarded, ref=None):
+            nonlocal num_where
+            torch._dynamo.reset()
+            counters.clear()
+            num_where = 0
+            opts = {"joint_custom_post_pass": count_where}
+            self.assertEqual(torch.compile(fn, options=opts)(x), (ref or fn)(x))
+            self.assertGreaterEqual(counters["inductor"]["pattern_matcher_count"], 1)
+            self.assertEqual(num_where > 0, guarded)
+
+        def bf16_softmax(x):
+            return F.softmax(x.bfloat16() * 0.125, dim=-1, dtype=torch.float32)
+
+        def fp8_softmax(x):
+            x = x.to(torch.float8_e4m3fn)
+            return F.softmax(x * 0.5, dim=-1, dtype=torch.float32)
+
+        # Eager has no float8 mul on CPU; x * 0.5 is exact after the upcast.
+        def fp8_softmax_ref(x):
+            x = x.to(torch.float8_e4m3fn).float()
+            return F.softmax(x * 0.5, dim=-1)
+
+        inf, nan = float("inf"), float("nan")
+        x = torch.tensor(
+            [
+                [1.0, -2.0, 3.0],
+                [inf, 1.0, -inf],
+                [-inf, 1.0, 2.0],
+                [-inf, -inf, -inf],
+                [nan, 1.0, 2.0],
+                [3e38, 0.0, -1.0],
+            ]
+        )
+        # Scales that cannot overflow need no guard; the stable form already
+        # matches eager on nonfinite inputs.
+        check(lambda x: F.softmax(x * 0.125, dim=-1), False)
+        check(lambda x: F.softmax(x * -0.125, dim=-1), False)
+        check(lambda x: F.softmax(x / 8.0, dim=-1), False)
+        check(bf16_softmax, False)
+        check(lambda x: F.softmax(x * 1e38, dim=-1), True)
+        check(lambda x: F.softmax(x / 1e-38, dim=-1), True)
+        check(lambda x: F.softmax(x * 0.0, dim=-1), True)
+        # float8 keeps the guard: it has no type promotion.
+        check(fp8_softmax, True, fp8_softmax_ref)
+
     def test_mutation_op_matching(self):
         def check(type, func_name, args, kwargs, expect=True):
             if type not in ["call_function", "call_method"]:
@@ -4490,5 +4542,5 @@ class TestPatternMatcherLogging(LoggingTestCase):
 
 
 if __name__ == "__main__":
-    if IS_LINUX and HAS_GPU:
+    if HAS_GPU:
         run_tests()

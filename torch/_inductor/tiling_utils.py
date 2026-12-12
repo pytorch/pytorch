@@ -1,5 +1,7 @@
 import dataclasses
 import itertools
+import logging
+import traceback
 from collections import Counter, defaultdict
 from collections.abc import Callable, Sequence
 from typing import Any, Literal, overload, TYPE_CHECKING, TypeVar, Union
@@ -7,6 +9,7 @@ from typing import Any, Literal, overload, TYPE_CHECKING, TypeVar, Union
 import sympy
 
 import torch
+from torch._dynamo.utils import counters
 from torch._inductor.dependencies import index_vars_no_squeeze, ReadWrites
 from torch._inductor.utils import sympy_product, sympy_subs
 from torch.utils._ordered_set import OrderedSet
@@ -25,6 +28,7 @@ Split = tuple[sympy.Expr, ...]
 VarsAndRanges = tuple[list[sympy.Symbol], list[sympy.Expr]]
 
 
+log = logging.getLogger(__name__)
 loop_tiling_log = torch._logging.getArtifactLogger(__name__, "loop_tiling")
 from torch.utils._sympy.functions import FloorDiv, ModularIndexing
 
@@ -733,6 +737,36 @@ def _analyze_memory_coalescing(
     Implementation for BaseSchedulerNode.get_coalesce_analysis().
     Call that node method so loop-transform cache invalidation is honored.
 
+    The analysis only guides tiling, so a failure falls back to the default
+    tiling (None) instead of failing the compile.
+    """
+    try:
+        return _analyze_memory_coalescing_impl(fused_node)
+    except Exception as e:
+        counters["inductor"]["coalesce_analysis_failed"] += 1
+        torch._logging.warning_once(
+            log,
+            "Coalesce tiling analysis failed, using default tiling: %s: %s",
+            type(e).__name__,
+            # warning_once caches its args; keep the key bounded
+            str(e)[:200],
+            exc_info=True,
+        )
+        torch._logging.trace_structured(
+            "artifact",
+            metadata_fn=lambda: {
+                "name": "coalesce_analysis_failed",
+                "encoding": "string",
+            },
+            payload_fn=traceback.format_exc,
+        )
+        return None
+
+
+def _analyze_memory_coalescing_impl(
+    fused_node: Union["_FusedNodeView", "FusedSchedulerNode", "SchedulerNode"],
+) -> CoalesceVarAnalysis | None:
+    """
     Find variables that coalesce the reads and writes and score the total size.
 
     If uncoalesced memory expressions are found, look for additionally tiling of variables
@@ -876,7 +910,7 @@ def _analyze_memory_coalescing(
 
             MIN_TILING_BLOCK = 8
             if not all(
-                V.graph.sizevars.statically_known_lt(MIN_TILING_BLOCK, block)
+                V.graph.sizevars.statically_known_leq(MIN_TILING_BLOCK, block)
                 for block in (tiling_factor, var_ranges[v] // tiling_factor)
             ):
                 continue
