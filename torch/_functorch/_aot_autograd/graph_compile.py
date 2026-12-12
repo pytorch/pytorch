@@ -205,27 +205,32 @@ def aot_stage1_graph_capture(
     aot_state: AOTState,
     orig_flat_fn: FlatFn,
 ) -> AOTGraphCapture:
-    # NB: flat_fn at this point coincides with the initial info from forward
-    # metadata collection returning a list[Tensor].  We are now going to
-    # augment the output to return a tuple[list[Tensor], list[AOTOutput]] and
-    # then preserve this convention through the rest of the passes.
+    with dynamo_timed("aot_stage1_graph_capture", log_pt2_compile_event=True):
+        # NB: flat_fn at this point coincides with the initial info from forward
+        # metadata collection returning a list[Tensor].  We are now going to
+        # augment the output to return a tuple[list[Tensor], list[AOTOutput]] and
+        # then preserve this convention through the rest of the passes.
 
-    # TODO: We could test for consistency with fw_metadata, but this is not a
-    # big deal
-    @simple_wraps(orig_flat_fn)
-    def orig_flat_fn2(*args: FxValue) -> tuple[list[FxValue], list[AOTOutput]]:
-        out = orig_flat_fn(*args)
-        out_descs: list[AOTOutput] = type(out)(  # type: ignore[assignment]
-            PlainAOTOutput(i)  # type: ignore[misc]
-            for i in range(len(out))  # type: ignore[misc]
-        )
-        return out, out_descs
+        # TODO: We could test for consistency with fw_metadata, but this is not a
+        # big deal
+        @simple_wraps(orig_flat_fn)
+        def orig_flat_fn2(*args: FxValue) -> tuple[list[FxValue], list[AOTOutput]]:
+            out = orig_flat_fn(*args)
+            out_descs: list[AOTOutput] = type(out)(  # type: ignore[assignment]
+                PlainAOTOutput(i)  # type: ignore[misc]
+                for i in range(len(out))  # type: ignore[misc]
+            )
+            return out, out_descs
 
-    aot_config = aot_state.aot_config
+        aot_config = aot_state.aot_config
 
-    wrappers = _create_wrappers_for_dispatch(aot_state.needs_autograd)
-    flat_fn, aot_state.flat_args, aot_state.flat_args_descs, aot_state.fw_metadata = (
-        pre_compile(
+        wrappers = _create_wrappers_for_dispatch(aot_state.needs_autograd)
+        (
+            flat_fn,
+            aot_state.flat_args,
+            aot_state.flat_args_descs,
+            aot_state.fw_metadata,
+        ) = pre_compile(
             wrappers,
             orig_flat_fn2,
             aot_state.flat_args,
@@ -233,67 +238,73 @@ def aot_stage1_graph_capture(
             aot_config,
             fw_metadata=aot_state.fw_metadata,
         )
-    )
-    if aot_config.disable_functionalization:
-        # Effect tokens are introduced by FunctionalTensorMode.  The
-        # disable_functionalization path intentionally traces without the
-        # effect-token wrapper, so metadata-discovered tokens must not affect
-        # graph signatures or forward/backward output partitioning.
-        aot_state.fw_metadata.tokens = {}
-        aot_state.fw_metadata.num_backward_tokens = 0
+        if aot_config.disable_functionalization:
+            # Effect tokens are introduced by FunctionalTensorMode.  The
+            # disable_functionalization path intentionally traces without the
+            # effect-token wrapper, so metadata-discovered tokens must not affect
+            # graph signatures or forward/backward output partitioning.
+            aot_state.fw_metadata.tokens = {}
+            aot_state.fw_metadata.num_backward_tokens = 0
 
-    # NB: This is currently only used for backwards, where fwd/bwd
-    # deterministic TLS can be different
-    aot_state.fw_metadata.deterministic = torch.are_deterministic_algorithms_enabled()
-    updated_flat_args: list[Any] | tuple[list[Any], list[Any]]
-
-    with maybe_skip_decompose(aot_config) as graph_capture_aot_config:
-        # if config.selective_decompose, skip decomposition and apply selective_decompose
-        # after we get the joint graph. See [Note: Selective Decomposition] for details.
-        if aot_state.needs_autograd and not aot_config.pre_dispatch:
-            # FYI: this being moved to trigger in export is new, seems fine!
-            with dynamo_timed("aot_trace_joint_graph", log_pt2_compile_event=True):
-                (
-                    graph,
-                    updated_flat_args,
-                    updated_flat_args_descs,
-                    maybe_subclass_meta,
-                ) = aot_dispatch_autograd_graph(
-                    flat_fn,
-                    aot_state.flat_args,
-                    aot_state.flat_args_descs,
-                    graph_capture_aot_config,
-                    fw_metadata=aot_state.fw_metadata,
-                )
-        else:
-            graph, updated_flat_args, updated_flat_args_descs, maybe_subclass_meta = (
-                aot_dispatch_base_graph(
-                    flat_fn,
-                    aot_state.flat_args,
-                    aot_state.flat_args_descs,
-                    graph_capture_aot_config,
-                    fw_metadata=aot_state.fw_metadata,
-                )
-            )
-    if config.selective_decompose:
-        from torch.fx.experimental.proxy_tensor import selective_decompose
-        from torch.fx.passes.regional_inductor import _needs_inductor_compile
-
-        graph = selective_decompose(
-            graph,
-            *updated_flat_args,
-            decomposition=aot_config.decompositions,
-            should_decompose=_needs_inductor_compile,
-            trace_joint_graph=aot_state.needs_autograd and not aot_config.pre_dispatch,
+        # NB: This is currently only used for backwards, where fwd/bwd
+        # deterministic TLS can be different
+        aot_state.fw_metadata.deterministic = (
+            torch.are_deterministic_algorithms_enabled()
         )
+        updated_flat_args: list[Any] | tuple[list[Any], list[Any]]
 
-    return AOTGraphCapture(
-        wrappers=wrappers,
-        graph_module=graph,
-        updated_flat_args=updated_flat_args,
-        updated_flat_args_descs=updated_flat_args_descs,
-        maybe_subclass_meta=maybe_subclass_meta,
-    )
+        with maybe_skip_decompose(aot_config) as graph_capture_aot_config:
+            # if config.selective_decompose, skip decomposition and apply selective_decompose
+            # after we get the joint graph. See [Note: Selective Decomposition] for details.
+            if aot_state.needs_autograd and not aot_config.pre_dispatch:
+                # FYI: this being moved to trigger in export is new, seems fine!
+                with dynamo_timed("aot_trace_joint_graph", log_pt2_compile_event=True):
+                    (
+                        graph,
+                        updated_flat_args,
+                        updated_flat_args_descs,
+                        maybe_subclass_meta,
+                    ) = aot_dispatch_autograd_graph(
+                        flat_fn,
+                        aot_state.flat_args,
+                        aot_state.flat_args_descs,
+                        graph_capture_aot_config,
+                        fw_metadata=aot_state.fw_metadata,
+                    )
+            else:
+                with dynamo_timed("aot_trace_base_graph", log_pt2_compile_event=True):
+                    (
+                        graph,
+                        updated_flat_args,
+                        updated_flat_args_descs,
+                        maybe_subclass_meta,
+                    ) = aot_dispatch_base_graph(
+                        flat_fn,
+                        aot_state.flat_args,
+                        aot_state.flat_args_descs,
+                        graph_capture_aot_config,
+                        fw_metadata=aot_state.fw_metadata,
+                    )
+        if config.selective_decompose:
+            from torch.fx.experimental.proxy_tensor import selective_decompose
+            from torch.fx.passes.regional_inductor import _needs_inductor_compile
+
+            graph = selective_decompose(
+                graph,
+                *updated_flat_args,
+                decomposition=aot_config.decompositions,
+                should_decompose=_needs_inductor_compile,
+                trace_joint_graph=aot_state.needs_autograd
+                and not aot_config.pre_dispatch,
+            )
+
+        return AOTGraphCapture(
+            wrappers=wrappers,
+            graph_module=graph,
+            updated_flat_args=updated_flat_args,
+            updated_flat_args_descs=updated_flat_args_descs,
+            maybe_subclass_meta=maybe_subclass_meta,
+        )
 
 
 def aot_stage2_export(
@@ -353,7 +364,10 @@ def aot_stage2_compile(
     if inference_compiler is None:
         inference_compiler = fw_compiler
 
-    with aggregate_runtime_wrapper_sources():
+    with (
+        aggregate_runtime_wrapper_sources(),
+        dynamo_timed("aot_stage2_compile", log_pt2_compile_event=True),
+    ):
         if aot_state.needs_autograd and not aot_state.aot_config.pre_dispatch:
             return aot_stage2_autograd(
                 aot_state,
@@ -2569,7 +2583,10 @@ def _aot_stage2b_bw_compile(
                         # GraphModule. Deepcopying tensors under fake mode is not supported and will
                         # raise when attempting to set storage.
                         bw_module_copy = copy.deepcopy(bw_module)
-                    compiled_bw_func = bw_compiler(bw_module_copy, placeholder_list)
+                    with dynamo_timed(
+                        "aot_call_bw_compiler", log_pt2_compile_event=True
+                    ):
+                        compiled_bw_func = bw_compiler(bw_module_copy, placeholder_list)
                     del bw_module_copy
                 except Exception as e:
                     if aot_config.force_non_lazy_backward_lowering:
@@ -2655,21 +2672,22 @@ def aot_stage2_autograd(
 
     _apply_tensorify_python_scalars(fx_g)
 
-    (
-        fw_module,
-        bw_module,
-        num_fw_outs_saved_for_bw,
-        num_symints_saved_for_bw,
-        _indices_of_inps_to_detach,
-        adjusted_flat_args,
-    ) = _aot_stage2a_partition(
-        fx_g,
-        aot_graph_capture.updated_flat_args,
-        maybe_subclass_meta,
-        fw_metadata,
-        aot_config,
-        partition_fn,
-    )
+    with dynamo_timed("aot_partition", log_pt2_compile_event=True):
+        (
+            fw_module,
+            bw_module,
+            num_fw_outs_saved_for_bw,
+            num_symints_saved_for_bw,
+            _indices_of_inps_to_detach,
+            adjusted_flat_args,
+        ) = _aot_stage2a_partition(
+            fx_g,
+            aot_graph_capture.updated_flat_args,
+            maybe_subclass_meta,
+            fw_metadata,
+            aot_config,
+            partition_fn,
+        )
 
     min_cut_info_str = getattr(fx_g.graph, "_min_cut_info_str", None)
 
@@ -3008,7 +3026,10 @@ def _aot_stage2b_compile_forward_or_inference(
             )
 
         graph_name = get_aot_graph_name()
-        with TracingContext.report_output_strides() as fwd_output_strides:
+        with (
+            TracingContext.report_output_strides() as fwd_output_strides,
+            dynamo_timed("aot_call_fw_compiler", log_pt2_compile_event=True),
+        ):
             # pyrefly: ignore[not-callable]
             compiled_fw_func = compiler(fw_module, adjusted_flat_args)
         compiled_fw_func = maybe_wrap_compiled_graph(
