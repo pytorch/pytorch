@@ -487,19 +487,6 @@ def getattr_and_trace_no_nested_graph_breaks(*args: Any, **kwargs: Any) -> Any:
         return getattr_and_trace(*args, **kwargs)
 
 
-def tree_map_with_path_under_prefix(
-    tree_map_with_path: Callable[..., Any],
-    prefix: tuple[Any, ...],
-    func: Callable[..., Any],
-    tree: Any,
-    *rests: Any,
-    **kwargs: Any,
-) -> Any:
-    return tree_map_with_path(
-        lambda path, *xs: func((*prefix, *path), *xs), tree, *rests, **kwargs
-    )
-
-
 def unpack_mapping_keys_and_values(
     mapping: Mapping[T, U],
 ) -> tuple[tuple[T, ...], tuple[U, ...]]:
