@@ -194,3 +194,53 @@ TEST(AllocatorConfigTest, string_only_hook) {
       std::function<void(const std::string&)>(), {});
   EXPECT_FALSE(AcceleratorAllocatorConfig::getConfigEntryParserHook());
 }
+
+TEST(AllocatorConfigTest, settings_dict) {
+  setAllocatorSettings("max_split_size_mb:40,garbage_collection_threshold:0.5");
+  const auto legacy = getAllocatorSettings();
+  const auto saved = getAllocatorSettingsDict();
+  EXPECT_EQ(std::get<uint64_t>(saved.at("max_split_size_mb")), 40u);
+  EXPECT_EQ(std::get<double>(saved.at("garbage_collection_threshold")), 0.5);
+  EXPECT_TRUE(std::holds_alternative<std::monostate>(
+      saved.at("pinned_max_cached_size_mb")));
+  EXPECT_EQ(
+      std::get<SettingDict>(saved.at("roundup_power2_divisions")).size(), 16u);
+
+  // Only the given options change, and the config string is kept.
+  const SettingDict divisions{
+      {uint64_t{256}, uint64_t{4}}, {std::string(">"), uint64_t{1}}};
+  setAllocatorSettingsDict(
+      {{"max_split_size_mb", std::monostate{}},
+       {"roundup_power2_divisions", divisions}});
+  EXPECT_EQ(
+      AcceleratorAllocatorConfig::max_split_size(),
+      std::numeric_limits<size_t>::max());
+  EXPECT_EQ(AcceleratorAllocatorConfig::garbage_collection_threshold(), 0.5);
+  EXPECT_EQ(getAllocatorSettings(), legacy);
+  const auto from_dict = AcceleratorAllocatorConfig::roundup_power2_divisions();
+  setAllocatorSettings("roundup_power2_divisions:[256:4,>:1]");
+  EXPECT_EQ(AcceleratorAllocatorConfig::roundup_power2_divisions(), from_dict);
+
+  // A failed set changes nothing.
+  const auto current = getAllocatorSettingsDict();
+  const std::vector<Settings> bad{
+      {{"expandable_segments", true}, {"max_split_size_mb", 2.5}},
+      {{"expandable_segments", true},
+       {"max_split_size_mb", std::numeric_limits<uint64_t>::max()}},
+      {{"expandable_segments", true}, {"garbage_collection_threshold", 1.0}},
+      {{"expandable_segments", true}, {"unknown", true}},
+      {{"expandable_segments", uint64_t{1}}},
+      {{"large_segment_size_mb", uint64_t{1024}}},
+      {{"roundup_power2_divisions", SettingDict{{uint64_t{3}, uint64_t{4}}}}},
+      {{"roundup_power2_divisions",
+        SettingDict{{std::string("<"), uint64_t{4}}}}},
+      // Registered by ExtendedAllocatorConfig's string-only hook.
+      {{"device_specific_option_mb", uint64_t{1}}}};
+  for (const auto& settings : bad) {
+    EXPECT_THROW(setAllocatorSettingsDict(settings), c10::Error);
+    EXPECT_EQ(getAllocatorSettingsDict(), current);
+  }
+
+  setAllocatorSettingsDict(saved);
+  EXPECT_EQ(getAllocatorSettingsDict(), saved);
+}
