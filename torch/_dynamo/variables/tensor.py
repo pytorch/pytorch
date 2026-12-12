@@ -40,9 +40,14 @@ from torch._library.opaque_object import (
     is_opaque_constant_type,
     is_opaque_symbolic_type,
 )
-from torch._subclasses.fake_tensor import is_fake_tensor, maybe_get_fake_mode
+from torch._subclasses.fake_tensor import (
+    is_fake_tensor,
+    maybe_get_fake_constant,
+    maybe_get_fake_mode,
+)
 from torch._subclasses.meta_utils import is_sparse_any
 from torch.fx.experimental.symbolic_shapes import (
+    guard_or_false,
     guard_scalar,
     GuardOnDataDependentSymNode,
     has_free_symbols,
@@ -1982,6 +1987,55 @@ class TensorVariable(VariableTracker):
         raise_type_error(
             tx, "only integer tensors of a single element can be converted to an index"
         )
+
+    def torch_size_item(
+        self,
+        tx: "InstructionTranslatorBase",
+        item_index: int,
+    ) -> VariableTracker:
+        # Converts a tensor item of torch.Size(...) like THPSize_pynew, which
+        # calls __index__ on it and replaces any error with its own message
+        # naming the item's type.
+        msg = (
+            "torch.Size() takes an iterable of 'int' "
+            f"(item {item_index} is '{self.python_type_name()}')"
+        )
+        example_value = self.proxy.node.meta.get("example_value")
+        numel = example_value.numel()
+        if (
+            self.dtype is None
+            or self.dtype.is_floating_point
+            or self.dtype.is_complex
+            or guard_or_false(numel != 1)
+        ):
+            raise_type_error(tx, msg)
+        if not guard_or_false(numel == 1):
+            unimplemented(
+                gb_type="Data-dependent element count of torch.Size tensor element",
+                context=f"numel: {numel}",
+                explanation="Dynamo cannot decide whether this tensor has exactly one element.",
+                hints=[*graph_break_hints.SUPPORTABLE],
+            )
+        constant = maybe_get_fake_constant(example_value)
+        if isinstance(constant, torch.Tensor):
+            value = int(constant.item())
+            if not -(2**63) <= value < 2**63:
+                raise_type_error(tx, msg)
+            return ConstantVariable.create(value)
+        if self.dtype is torch.uint64:
+            unimplemented(
+                gb_type="Data-dependent uint64 tensor element in torch.Size",
+                context="torch.uint64 tensor-backed size",
+                explanation="Dynamo cannot safely validate that a data-dependent "
+                "torch.uint64 value fits in torch.Size's signed int64 range.",
+                hints=[*graph_break_hints.SUPPORTABLE],
+            )
+        item: VariableTracker = self
+        if self.dtype is torch.bool:
+            item = self.call_method(
+                tx, "to", [ConstantVariable.create(torch.int64)], {}
+            )
+        return item.nb_index_impl(tx)
 
     def nb_int_impl(
         self,
