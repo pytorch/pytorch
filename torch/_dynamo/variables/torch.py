@@ -566,7 +566,6 @@ class TorchCtxManagerClassVariable(BaseTorchVariable):
         kwargs: "dict[str, VariableTracker]",
     ) -> "VariableTracker":
         from . import (
-            CUDAMemPoolContextVariable,
             DisabledSavedTensorsHooksVariable,
             DualLevelContextManager,
             FSDPParamGroupUseTrainingStateVariable,
@@ -576,6 +575,7 @@ class TorchCtxManagerClassVariable(BaseTorchVariable):
             GradModeVariable,
             InferenceModeVariable,
             JvpIncrementNestingCtxManagerVariable,
+            MemPoolContextVariable,
             SDPAKernelVariable,
             SetFwdGradEnabledContextManager,
             StreamVariable,
@@ -591,6 +591,7 @@ class TorchCtxManagerClassVariable(BaseTorchVariable):
             else:
                 return GradModeVariable.create(tx, False)
         elif self.value is torch.cuda.use_mem_pool:
+            device_type = "cuda"
             unexpected_kwargs = [k for k in kwargs if k not in ("pool", "device")]
             if unexpected_kwargs:
                 raise_type_error(
@@ -619,7 +620,9 @@ class TorchCtxManagerClassVariable(BaseTorchVariable):
                 )
             mempool = args[0] if args else kwargs["pool"]
             device = args[1] if len(args) > 1 else kwargs.get("device")
-            return CUDAMemPoolContextVariable.create(tx, mempool, device)
+            return MemPoolContextVariable.create(
+                tx, mempool, device, device_type=device_type
+            )
         elif self.value is torch.enable_grad:
             if len(args) == 1 and isinstance(
                 args[0], variables.functions.BaseUserFunctionVariable
