@@ -893,10 +893,11 @@ class _PyObjectDispatcher(Generic[_P, _T]):
     # Dispatcher for the kernel to be dispatched on. If the kernel is a Python
     # kernel, then we directly pass the PyObject args to the Python kernel.
     # If the kernel is a C++ kernel, then we convert the args to IValues and
-    # call it through the C++ Dispatcher (callBoxed, which recomputes the key
-    # set, and ends up doing the expensive at::Tensor copies). A redispatch
-    # (OpOverload.redispatch), and a call whose key set has the Python key, go
-    # through redispatch_boxed instead.
+    # call it through the C++ Dispatcher (redispatchBoxed with the computed key
+    # set, which still does the expensive at::Tensor copies). A redispatch
+    # (OpOverload.redispatch), a call whose key set has the Python key, and a
+    # few other cases instead go back through the Python binding
+    # OpOverload._handle.redispatch_boxed.
     dispatch: Callable[_P, _T]
     redispatch: Callable[Concatenate[DispatchKeySet, _P], _T]
     # redispatch(keyset & _after_autograd_keyset, ...) under

@@ -8,6 +8,7 @@
 #include <ATen/autocast_mode.h>
 #include <ATen/core/NestedIntSymNodeImpl.h>
 #include <ATen/core/dispatch/Dispatcher.h>
+#include <ATen/core/dispatch/ObservedOperators.h>
 #include <ATen/core/symbol.h>
 
 #include <ATen/functorch/BatchedTensorImpl.h>
@@ -334,6 +335,9 @@ struct PyObjectDispatchFunc {
   // A weak reference to the OpOverload, which __torch_function__ handlers get
   // as `func`. A strong one would be a cycle: the OpOverload holds this object.
   PyObject* op_overload_ref;
+  // Whether RecordFunction callbacks see calls to this op (see
+  // c10::ObservedOperators).
+  bool is_observed;
   // PyObject_New does not run C++ constructors, so keep non-trivial C++
   // state behind pointers and delete it in tp_dealloc.
   c10::OperatorHandle* handle;
@@ -1211,6 +1215,7 @@ static bool pyobject_dispatch_any_requires_grad(
 // arguments, in schema order, with no kwargs.
 static PyObject* pyobject_dispatch_call_cpp(
     const c10::OperatorHandle& op,
+    c10::DispatchKeySet key_set,
     PyObject* const* args,
     Py_ssize_t nargs) {
   const auto& schema = op.schema();
@@ -1223,7 +1228,9 @@ static PyObject* pyobject_dispatch_call_cpp(
   }
   try {
     pybind11::gil_scoped_release no_gil;
-    op.callBoxed(&stack);
+    // Not callBoxed: the key set is already computed, and PyObject dispatch
+    // has already sampled (and, if sampled, recorded) the call.
+    op.redispatchBoxed(key_set, &stack);
   } catch (const py::builtin_exception& e) {
     // A torch::jit::JITException still becomes a RuntimeError here, where
     // redispatch_boxed raised torch.jit.Error.
@@ -1269,9 +1276,8 @@ static PyObject* pyobject_dispatch_with_keyset(
         TORCH_INTERNAL_ASSERT(i < self->schema_info->args.size());
         pyobject_dispatch_bump_version(all_args[i]);
       }
-      // Not all_args: a C++ kernel below must be called with this key set
-      // (redispatch_boxed). callBoxed would recompute it, ADInplaceOrView
-      // included, and bump the versions again.
+      // Without all_args, a C++ kernel below is called through
+      // redispatch_boxed, with this key set.
       return pyobject_dispatch_with_keyset(
           self,
           key_set & c10::after_ADInplaceOrView_keyset,
@@ -1284,6 +1290,7 @@ static PyObject* pyobject_dispatch_with_keyset(
     }
     return pyobject_dispatch_call_cpp(
         *self->handle,
+        key_set,
         all_args,
         static_cast<Py_ssize_t>(self->schema_info->args.size()));
   }
@@ -1333,6 +1340,73 @@ static PyObject* pyobject_dispatch_with_keyset(
       *self->handle, *self->schema_info, result);
 }
 
+// A top-level PyObject dispatch, recorded with RecordFunction as
+// Dispatcher::callBoxed records a call. Unlike there, the callbacks run with
+// the GIL held.
+static PyObject* pyobject_dispatch_recorded(
+    PyObjectDispatchFunc* self,
+    at::StepCallbacks step_callbacks,
+    c10::DispatchKeySet key_set,
+    PyObject* const* all_args,
+    PyObject* const* call_args,
+    Py_ssize_t call_nargs,
+    PyObject* call_kwnames) {
+  const auto& handle = *self->handle;
+  const auto& schema = handle.schema();
+  at::RecordFunction guard(std::move(step_callbacks));
+  const auto sequence_nr =
+      c10::Dispatcher::sequenceNumberForRunningRecordFunction(
+          key_set.highestPriorityTypeId(), key_set);
+  if (guard.needsInputs()) {
+    torch::jit::Stack inputs;
+    inputs.reserve(schema.arguments().size());
+    for (const auto i : c10::irange(schema.arguments().size())) {
+      inputs.push_back(torch::jit::argumentToIValue(schema, i, all_args[i]));
+    }
+    guard.before(
+        std::cref(schema),
+        c10::ArrayRef<const c10::IValue>(inputs.data(), inputs.size()),
+        sequence_nr);
+  } else {
+    guard.before(std::cref(schema), sequence_nr);
+  }
+  auto result = py::reinterpret_steal<py::object>(pyobject_dispatch_with_keyset(
+      self,
+      key_set,
+      /*skip_torch_function=*/false,
+      call_args,
+      call_nargs,
+      call_kwnames,
+      0,
+      all_args));
+  if (!result) {
+    // The end callbacks run now, without the Python error set.
+    py::error_scope error;
+    guard.end();
+    return nullptr;
+  }
+  if (C10_UNLIKELY(guard.needsOutputs())) {
+    // Best effort: a C++ kernel's result comes back as PyObjects, and not all
+    // of it converts back. A wrapped-number Tensor comes back as a Python
+    // number, which numbers_as_tensors turns into a Tensor again, but an
+    // undefined Tensor in a list comes back as None. The callbacks then get no
+    // outputs.
+    torch::jit::ToIValueAllowNumbersAsTensors numbers_as_tensors(true);
+    torch::jit::Stack outputs;
+    bool converted = true;
+    try {
+      pushPyOutToStack(handle, &outputs, result, "PyObject dispatch");
+    } catch (const std::exception&) {
+      PyErr_Clear();
+      converted = false;
+    }
+    if (converted) {
+      guard.setOutputs(std::move(outputs));
+    }
+  }
+  return result.release().ptr();
+}
+
 static PyObject* pyobject_dispatch_vectorcall(
     PyObject* callable,
     PyObject* const* args,
@@ -1362,16 +1436,6 @@ static PyObject* pyobject_dispatch_vectorcall(
     return PyObject_Vectorcall(
         self->cpp_dispatch_fn, args, static_cast<size_t>(nargs), kwnames);
   }
-#ifndef PYTORCH_DISABLE_PER_OP_PROFILING
-  // The C++ Dispatcher records each call for the profiler (RecordFunction in
-  // Dispatcher::callBoxed); let it handle the call while anything listens.
-  // This check doesn't sample callbacks: callBoxed does, and sampling here too
-  // would record a call with probability p^2 instead of p.
-  if (at::hasCallbacksForScope(at::RecordScope::FUNCTION)) [[unlikely]] {
-    return PyObject_Vectorcall(
-        self->cpp_dispatch_fn, args, static_cast<size_t>(nargs), kwnames);
-  }
-#endif
   const auto& info = *self->schema_info;
   const auto num_args = static_cast<Py_ssize_t>(info.args.size());
   auto dispatch = [&](PyObject* const* all_args,
@@ -1380,6 +1444,24 @@ static PyObject* pyobject_dispatch_vectorcall(
                       PyObject* call_kwnames) {
     auto key_set = pyobject_dispatch_compute_keyset(
         self->handle->dispatchKeyExtractor(), all_args, num_args);
+#ifndef PYTORCH_DISABLE_PER_OP_PROFILING
+    // Record the call for profilers and other observers, as
+    // Dispatcher::callBoxed does. This samples callbacks only for calls the
+    // fast path handles, so calls it hands to the C++ entry point
+    // (cpp_dispatch_fn) are sampled once, there.
+    auto step_callbacks =
+        at::getStepCallbacksUnlessEmptyInline(at::RecordScope::FUNCTION);
+    if (step_callbacks.has_value() && self->is_observed) [[unlikely]] {
+      return pyobject_dispatch_recorded(
+          self,
+          std::move(*step_callbacks),
+          key_set,
+          all_args,
+          call_args,
+          call_nargs,
+          call_kwnames);
+    }
+#endif
     return pyobject_dispatch_with_keyset(
         self,
         key_set,
@@ -1503,6 +1585,8 @@ static PyObject* make_pyobject_dispatch_func(
   result->cpp_dispatch_fn = cpp_dispatch_fn;
   result->cpp_redispatch_fn = cpp_redispatch_fn;
   result->op_overload_ref = op_overload_ref.release().ptr();
+  result->is_observed =
+      c10::ObservedOperators::isObserved(handle.operator_name());
   result->handle = owned_handle.release();
   result->schema_info = schema_info.release();
   result->interpreter = getPyInterpreter();
