@@ -1208,6 +1208,10 @@ class InputObserver:
                         success = False
                         error = "not the same type"
                         break
+                    if torch_tensor.dtype == torch.bool:
+                        # Subtraction is not defined for bool tensors.
+                        torch_tensor = torch_tensor.to(torch.int8)
+                        ort_tensor = ort_tensor.to(torch.int8)
                     err = (torch_tensor - ort_tensor).abs().max().item()
                     err_abs = max(err_abs, err)
                     if err_abs > atol:
