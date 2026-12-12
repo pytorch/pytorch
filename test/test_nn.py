@@ -8943,6 +8943,46 @@ class TestNNDeviceType(NNTestCase):
                 y = torch.ones(10, 0, device=device).type(torch.long)
                 mod(x, y)
 
+    @onlyCPU
+    @dtypes(torch.float, torch.double)
+    def test_MultiLabelMarginLoss_empty_reductions(self, device, dtype):
+        # Regression test for https://github.com/pytorch/pytorch/issues/206420:
+        # an empty CPU batch used to return an unwritten scalar.
+        x = torch.randn(0, 3, device=device, dtype=dtype)
+        y = torch.ones(0, 3, device=device).type(torch.long)
+
+        original_deterministic = torch.are_deterministic_algorithms_enabled()
+        try:
+            for deterministic in (False, True):
+                torch.use_deterministic_algorithms(deterministic)
+                # sum over an empty batch is 0, mean is undefined (NaN)
+                self.assertEqual(
+                    F.multilabel_margin_loss(x, y, reduction="sum").item(), 0.0
+                )
+                self.assertTrue(
+                    torch.isnan(
+                        F.multilabel_margin_loss(x, y, reduction="mean")
+                    ).item()
+                )
+                # the output tensor is written, not left uninitialised
+                out = torch.full((), 123.0, device=device, dtype=dtype)
+                torch.ops.aten.multilabel_margin_loss.out(
+                    x, y, F._Reduction.get_enum("sum"), out=out
+                )
+                self.assertEqual(out.item(), 0.0)
+                out = torch.full((), 123.0, device=device, dtype=dtype)
+                torch.ops.aten.multilabel_margin_loss.out(
+                    x, y, F._Reduction.get_enum("mean"), out=out
+                )
+                self.assertTrue(torch.isnan(out).item())
+        finally:
+            # avoid this state leaking outside of this test
+            torch.use_deterministic_algorithms(original_deterministic)
+
+        # no reduction returns an empty tensor, one value per sample
+        out = F.multilabel_margin_loss(x, y, reduction="none")
+        self.assertEqual(out.shape, torch.Size([0]))
+
     @skipMPS  # aten::multi_margin_loss is not implemented for MPS
     @onlyAccelerator
     @dtypes(torch.float, torch.double)
