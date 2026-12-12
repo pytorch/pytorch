@@ -572,36 +572,39 @@ struct MHACacheKeyWrapper : ParamsWrapper<MHAParams> {
   }
 };
 
-constexpr int64_t kDefaultMHAGraphCacheMaxSize = 128;
+constexpr int64_t kDefaultMHAGraphCacheLimit = 128;
 
-int64_t getMHAGraphCacheMaxSize() {
-  static const int64_t max_size = []() -> int64_t {
-    auto env = c10::utils::get_env("TORCH_CUDNN_SDPA_CACHE_MAX_SIZE");
+// Same convention as TORCH_CUDNN_V8_API_LRU_CACHE_LIMIT (Conv_v8.cpp):
+// 0 is used to indicate no limit,
+// negative values are used to indicate no caching.
+int64_t getMHAGraphCacheLimit() {
+  static const int64_t limit = []() -> int64_t {
+    auto env = c10::utils::get_env("TORCH_CUDNN_SDPA_LRU_CACHE_LIMIT");
     if (!env.has_value() || env->empty()) {
-      return kDefaultMHAGraphCacheMaxSize;
+      return kDefaultMHAGraphCacheLimit;
     }
     try {
       size_t pos = 0;
       int64_t parsed = std::stoll(*env, &pos);
       if (pos != env->size()) {
         TORCH_WARN(
-            "Invalid TORCH_CUDNN_SDPA_CACHE_MAX_SIZE='",
+            "Invalid TORCH_CUDNN_SDPA_LRU_CACHE_LIMIT='",
             *env,
             "'; falling back to default ",
-            kDefaultMHAGraphCacheMaxSize);
-        return kDefaultMHAGraphCacheMaxSize;
+            kDefaultMHAGraphCacheLimit);
+        return kDefaultMHAGraphCacheLimit;
       }
       return parsed;
     } catch (...) {
       TORCH_WARN(
-          "Invalid TORCH_CUDNN_SDPA_CACHE_MAX_SIZE='",
+          "Invalid TORCH_CUDNN_SDPA_LRU_CACHE_LIMIT='",
           *env,
           "'; falling back to default ",
-          kDefaultMHAGraphCacheMaxSize);
-      return kDefaultMHAGraphCacheMaxSize;
+          kDefaultMHAGraphCacheLimit);
+      return kDefaultMHAGraphCacheLimit;
     }
   }();
-  return max_size;
+  return limit;
 }
 
 struct MHAGraphCache {
@@ -616,11 +619,12 @@ struct MHAGraphCache {
 
   explicit MHAGraphCache(
       const char* direction,
-      int64_t max_size = getMHAGraphCacheMaxSize())
-      : direction(direction), max_size(max_size) {}
+      int64_t lru_cache_limit = getMHAGraphCacheLimit())
+      : direction(direction), lru_cache_limit(lru_cache_limit) {}
 
   const char* direction;
-  int64_t max_size;
+  // 0: no limit, < 0: no caching, > 0: LRU bound (per direction, per thread).
+  int64_t lru_cache_limit;
   ListType lru_list;
   MapType engine_cache;
   uint64_t hits = 0;
@@ -628,12 +632,14 @@ struct MHAGraphCache {
   uint64_t evictions = 0;
 
   void evict_if_needed() {
-    if (max_size < 0) {
+    if (lru_cache_limit == 0) {
       return;
     }
     // Keep at least 1 entry alive so the iterator returned by get_or_build()
-    // remains valid for the current execute() call even when max_size == 0.
-    const size_t limit = max_size == 0 ? 1 : static_cast<size_t>(max_size);
+    // remains valid for the current execute() call even when caching is
+    // disabled (lru_cache_limit < 0).
+    const size_t limit =
+        lru_cache_limit < 0 ? 1 : static_cast<size_t>(lru_cache_limit);
     while (lru_list.size() > limit) {
       auto& oldest = lru_list.back();
       engine_cache.erase(oldest.first);
@@ -661,14 +667,14 @@ struct MHAGraphCache {
       TORCH_WARN(
           "cuDNN SDPA cache: size=",
           engine_cache.size(),
-          " max_size=",
-          max_size,
           " hits=",
           hits,
           " misses=",
           misses,
           " evictions=",
           evictions,
+          " limit=",
+          lru_cache_limit,
           " direction=",
           direction,
           " mode=",
@@ -681,7 +687,7 @@ struct MHAGraphCache {
 
   template <typename Builder>
   iterator get_or_build(const KeyType& key, Builder&& builder) {
-    if (max_size == 0) {
+    if (lru_cache_limit < 0) {
       // Caching disabled: clear previous entry before building so only the
       // active graph is retained during execute().
       engine_cache.clear();
@@ -716,7 +722,13 @@ struct MHAGraphCache {
         std::forward_as_tuple(key),
         std::forward_as_tuple(std::forward<Args>(args)...));
     auto list_it = lru_list.begin();
-    engine_cache.emplace(key, list_it);
+    try {
+      engine_cache.emplace(key, list_it);
+    } catch (...) {
+      // Keep list and map consistent if the map insert throws.
+      lru_list.pop_front();
+      throw;
+    }
     evict_if_needed();
     return {list_it, true};
   }
