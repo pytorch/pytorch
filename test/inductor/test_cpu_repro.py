@@ -3879,6 +3879,17 @@ class CPUReproTests(TestCase):
         self.assertEqual(large_window_opt_fn(x, 4, 4), fn(x, 4, 4))
         self.assertEqual(large_window_cnt.frame_count, 1)
 
+    @parametrize("simdlen", (None, 0))
+    def test_sum_cascade_no_recompile(self, simdlen):
+        cnt = CompileCounterWithBackend("inductor")
+        opt_fn = torch.compile(lambda x: x.sum(-1), backend=cnt, dynamic=True)
+        with config.patch({"cpp.simdlen": simdlen, "force_disable_caches": True}):
+            for n in (64, 4097, 1_000_003):
+                x = torch.rand(4, n)
+                ref = x.double().sum(-1).float()
+                self.assertEqual(opt_fn(x), ref, atol=0.25, rtol=0)
+        self.assertEqual(cnt.frame_count, 1)
+
     @requires_vectorization
     @patch("torch.cuda.is_available", lambda: False)
     def test_vec_logical(self):
