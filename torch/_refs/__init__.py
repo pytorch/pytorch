@@ -3483,9 +3483,11 @@ def native_group_norm(
         lambda: f"Expected at least 2 dimensions for input tensor but received {input.ndim}",
     )
 
+    # Keep in sync with group_norm_memory_format in aten/src/ATen/native/group_norm.cpp
     supports_memory_format = input.device.type in (
         "cpu",
         "cuda",
+        "xpu",
         "meta",
         torch._C._get_privateuse1_backend_name(),
     )
