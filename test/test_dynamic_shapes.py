@@ -4597,6 +4597,19 @@ class TestUnbacked(TestCase):
 
         self.assertEqual(shape_env.replacements[old_expr], result_expr)
 
+    @torch._dynamo.config.patch(
+        capture_scalar_outputs=True, capture_dynamic_output_shape_ops=True
+    )
+    def test_unbacked_eq_multiple_of_backed_near_int_max(self):
+        @torch.compile(fullgraph=True, dynamic=True, backend="eager")
+        def f(x, ids):
+            mask = (ids == 7).unsqueeze(-1).expand_as(x)
+            torch._check(x[mask].numel() == x.shape[0] * 32)
+            return x.sum()
+
+        x = torch.randn(2, 4, 8)
+        self.assertEqual(f(x, torch.full((2, 4), 7)), x.sum())
+
     @skipIfTorchDynamo("https://github.com/pytorch/pytorch/issues/156135")
     @torch._dynamo.config.patch("capture_scalar_outputs", True)
     @parametrize("backend", ["inductor", "eager"])
