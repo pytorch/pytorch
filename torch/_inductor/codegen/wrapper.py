@@ -6527,8 +6527,12 @@ class PythonWrapperCodegen(CodeGen):
             # ({name}_orig, see codegen_deferred_alignment_copies) that each
             # per-stream clone reads from; its lifetime matches the input's, so
             # free it here on the normal last_usage -> codegen_free path.
+            # Retire the input from the multi-stream alignment tracking at the
+            # same time, so no later deferred copy is emitted for a freed input.
             if name in self._alignment_orig_saved:
                 self._alignment_orig_saved.discard(name)
+                self._multistream_alignment_copies.discard(name)
+                self._alignment_aligned_stream.pop(name, None)
                 self.writeline(self.make_free_by_names([f"{name}_orig"]))
             return
 

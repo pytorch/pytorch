@@ -14096,7 +14096,7 @@ class Scheduler:
             # pool and on the same stream as the consuming kernel; inputs read
             # on multiple streams get one copy per stream.
             V.graph.wrapper_code.codegen_deferred_alignment_copies(
-                (dep.name for dep in node.read_writes.reads),
+                _real_dep_names(node.read_writes.reads),
                 stream_key[1],
             )
 
