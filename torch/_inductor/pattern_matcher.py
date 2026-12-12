@@ -1640,13 +1640,7 @@ class ReplacementPatternEntry(PatternEntry):
         else:
             if not output_nodes[0]:
                 raise AssertionError("output_nodes[0] is falsy")
-            nodes = list(output_nodes[0].graph.nodes)
-            indices = [
-                (nodes.index(n), n)
-                for n in output_nodes
-                if isinstance(n, torch.fx.Node)
-            ]
-            last_node = min(indices, key=operator.itemgetter(0))[1]
+            last_node = min(n for n in output_nodes if isinstance(n, torch.fx.Node))
 
         def percolate_tags(
             node: torch.fx.Node,
