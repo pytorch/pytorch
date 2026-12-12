@@ -125,6 +125,7 @@ if TYPE_CHECKING:
     from torch._inductor.codegen.simd import IterationRangesEntry, IterationRangesRoot
 
     from .codegen.common import CSE
+    from .codegen.triton import TensorDescriptorOptions
 
 
 class KernelNamespace:
@@ -638,6 +639,11 @@ class TritonTemplateKernel(TritonKernel):
             features=SIMDKernelFeatures([], numel),
             hint_override=hint_override,
         )
+        if meta.get("HOST_SIDE_TMA"):
+            # A template choice can take host-side descriptors without
+            # config.triton.enable_host_side_tma (e.g. under CUDA graphs); its
+            # epilogue accesses (the TMA store) follow the choice.
+            self.override_host_side_tma = True
         if tma_tiled:
             # By default `construct_range_trees` will return the range_trees in the order
             # ["z0_", "y", "x", "r0_", "r1_", "r2_"] using runtime.tiling's
@@ -1378,6 +1384,39 @@ class TritonTemplateKernel(TritonKernel):
         return self._device_tma_descriptor(
             desc_name, input_name, block_shape, dim_order
         )
+
+    _host_tma_dynamic_dims_need_launch_args = True
+
+    def _can_materialize_host_tma(
+        self, var: str, indexing: "TensorDescriptorOptions", dtype: torch.dtype
+    ) -> bool:
+        # An operand arg that fell back to a device-side descriptor (see
+        # tma_descriptor) is a pointer in the kernel, so its epilogue accesses
+        # can't take a host descriptor either.
+        if var in self.device_tma_descriptor_args:
+            return False
+        return super()._can_materialize_host_tma(var, indexing, dtype)
+
+    def _host_tma_launch_dims(
+        self, indexing: "TensorDescriptorOptions"
+    ) -> dict[str, Any] | None:
+        """Launch-time dims for an epilogue access (e.g. the TMA store of an output
+        with a dynamic M): the same kernel size args and rendering as a template
+        operand's descriptor (tma_descriptor). The C++ wrapper builds template
+        descriptors from its own rendering, so it keeps the in-kernel descriptor."""
+        if V.graph.cpp_wrapper:
+            return None
+        dims = [sympy.sympify(d) for d in (*indexing.shape, *indexing.strides)]
+        launch_args = self._host_tma_launch_args(dims)
+        if not launch_args:
+            return None
+        rendered = [self._host_tma_dim(self.rename_indexing(d)) for d in dims]
+        ndim = len(indexing.shape)
+        return {
+            "shape": rendered[:ndim],
+            "strides": rendered[ndim:],
+            "launch_args": sorted(launch_args),
+        }
 
     def _host_tma_launch_args(self, dims: list[sympy.Expr]) -> OrderedSet[str] | None:
         """Kernel size args a host-side descriptor's dims read at launch, or None

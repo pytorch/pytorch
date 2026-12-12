@@ -460,6 +460,82 @@ class TestMaxAutotuneBlackwell(TestCase):
         not has_datacenter_blackwell_tma_device(),
         "Need Blackwell with device-side TMA support in Triton",
     )
+    @parametrize("op", ("mm", "bmm"))
+    def test_blackwell_host_side_tma_dynamic_output_with_cudagraphs(self, op: str):
+        """Under CUDA graphs the TMA store's output descriptor is host-built too;
+        with a dynamic M (mm; the bmm template takes static shapes only) it reads
+        M at launch like the operands' descriptors, so no descriptor is built in
+        the kernel. Small integers keep every result exact."""
+        dynamic = op == "mm"
+        bsz, n, k = 3, 136, 256
+
+        def inputs(m):
+            shape_a = (bsz, m, k) if op == "bmm" else (m, k)
+            shape_b = (bsz, k, n) if op == "bmm" else (k, n)
+            return (
+                torch.randint(-1, 2, shape_a, device=GPU_TYPE).to(torch.bfloat16),
+                torch.randint(-1, 2, shape_b, device=GPU_TYPE).to(torch.bfloat16),
+            )
+
+        def fn(a, b):
+            return blackwell_bmm(a, b) if op == "bmm" else torch.mm(a, b)
+
+        def eager(a, b):
+            mm = torch.bmm if op == "bmm" else torch.mm
+            return mm(a.float(), b.float()).bfloat16()
+
+        def lowering(a_node, b_node):
+            choices = V.choices.get_template_configs(
+                MMKernelInputs([a_node, b_node]),
+                [blackwell_ws_persistent_tma_bmm_template],
+                "bmm",
+            )
+            return choices[0].output_node()
+
+        torch._dynamo.reset()
+        with (
+            mock.patch.dict(
+                lowerings,
+                {torch.ops.inductor_test.blackwell_bmm.default: lowering},
+            ),
+            config.patch(
+                {
+                    "max_autotune": True,
+                    "compile_threads": 1,
+                    "triton.cudagraphs": True,
+                    "triton.enable_persistent_tma_matmul": True,
+                    "triton.enable_template_tma_store": True,
+                    "triton.enable_host_side_tma": False,
+                    "triton.host_side_tma_with_cudagraphs": True,
+                    "test_configs.autotune_choice_name_regex": "blackwell_ws_persistent_tma",
+                }
+            ),
+        ):
+            f = torch.compile(fn, fullgraph=True)
+            a, b = inputs(256)
+            if dynamic:
+                torch._dynamo.mark_dynamic(a, a.dim() - 2)
+            actual, code = run_and_get_code(f, a, b)
+            self.assertEqual(actual, eager(a, b), atol=0, rtol=0)
+            # CUDA graph replays, including a second M (and an M tail)
+            for m in (384, 200, 256) if dynamic else (256, 256):
+                a2, b2 = inputs(m)
+                self.assertEqual(f(a2, b2), eager(a2, b2), atol=0, rtol=0)
+
+        code = code[0]
+        # operands and the TMA-stored output all get host-built descriptors, the
+        # output's reading M at launch when it is dynamic
+        self.assertNotIn("tl.make_tensor_descriptor(", code)
+        launch = r"'launch_args': \['ks\d+'\], " if dynamic else ""
+        self.assertRegex(
+            code,
+            r"'out_ptr\d+': \{'block_shape': [^}]*" + launch + r"'is_output': True\}",
+        )
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
     @parametrize("host_side_tma", (False, True))
     def test_blackwell_size_one_dim_persistent_tma(self, host_side_tma: bool):
         # A contiguous [1, K] operand is reported transposed by
@@ -543,7 +619,9 @@ class TestMaxAutotuneBlackwell(TestCase):
         ):
             c_actual, code = run_and_get_code(torch.compile(mm), x)
         torch.testing.assert_close(c_actual, mm(x), atol=0, rtol=0)
-        FileCheck().check_not("host_tma_descriptor_args").run(code[0])
+        # The output's TMA store (enable_template_tma_store) may still take a
+        # host descriptor; the operands' shared arg must not.
+        self.assertNotRegex(code[0], r"'arg_[AB]': \{'block_shape'")
         FileCheck().check("tl.make_tensor_descriptor(base=A").check(
             "tl.make_tensor_descriptor(base=B"
         ).run(code[0])
@@ -801,6 +879,7 @@ class TestMaxAutotuneBlackwell(TestCase):
             ),
             persistent_reduction=False,
             body_fixed_blocks=lambda _sig_arg_names: {},
+            _host_tma_launch_dims_by_var={},
             host_tma_descriptor_args={
                 "in_ptr0": SimpleNamespace(
                     block_shape=["XBLOCK", 128, "YBLOCK"],
@@ -870,6 +949,10 @@ class TestMaxAutotuneBlackwell(TestCase):
         kernel = SimpleNamespace(
             _host_tma_non_materializable=OrderedSet(),
             _is_host_tma_materializable=TritonKernel._is_host_tma_materializable,
+            host_side_tma_enabled=True,
+            # A non-template kernel can't read dims at launch.
+            _host_tma_dynamic_dims_need_launch_args=False,
+            _host_tma_launch_dims=lambda indexing: None,
         )
 
         def materializable(shape, can_lift):
