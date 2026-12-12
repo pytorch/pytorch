@@ -1754,11 +1754,17 @@ class TestUnbackedSymints(InductorTestCase):
         self.assertEqual(out2, fn(q2, q2, v2))
         self.assertEqual(backend.frame_count, 1)
 
-        with self.assertRaises(ValueError):
-            torch.compile(lambda x, y: fn(x, x, y), backend="eager")(
-                torch.randn(4, 2, 16, 16, device=device),
-                torch.randn(2, 2, 16, 16, device=device),
-            )
+        # Three distinct unbacked batch sizes compile without a data-dependent guard.
+        q3, k3, v3 = (torch.randn(4, 2, 16, 16, device=device) for _ in range(3))
+        for t in (q3, k3, v3):
+            torch._dynamo.decorators.mark_unbacked(t, 0, min=1)
+        cnt = torch._dynamo.testing.CompileCounter()
+        out3 = torch.compile(fn, backend=cnt, fullgraph=True)(q3, k3, v3)
+        self.assertEqual(out3, fn(q3, k3, v3))
+
+        # Concrete batch sizes keep main's checks: value may still broadcast.
+        q = torch.randn(4, 2, 16, 16, device=device)
+        fn(q, q, torch.randn(1, 2, 16, 16, device=device))
 
     def test_reshape_indexer_fallback(self, device):
         # Reshape [6, 4] -> [8, 3]
