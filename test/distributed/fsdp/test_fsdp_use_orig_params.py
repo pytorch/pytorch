@@ -29,8 +29,7 @@ from torch.distributed.fsdp._init_utils import NO_RESHARD_AFTER_FORWARD_STRATEGI
 from torch.distributed.fsdp.wrap import always_wrap_policy, ModuleWrapPolicy
 from torch.nn import TransformerDecoderLayer, TransformerEncoderLayer
 from torch.nn.parallel.distributed import DistributedDataParallel as DDP
-from torch.testing._internal.common_cuda import TEST_CUDA
-from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_fsdp import (
     DEVICEInitMode,
     FSDPInitMode,
@@ -39,14 +38,14 @@ from torch.testing._internal.common_fsdp import (
     TransformerWithSharedParams,
 )
 from torch.testing._internal.common_utils import (
-    instantiate_parametrized_tests,
+    decorateIf,
+    HardwareClassification,
     parametrize,
     run_tests,
     TEST_WITH_DEV_DBG_ASAN,
-    TEST_XPU,
     TestCase,
 )
-from torch.testing._internal.inductor_utils import HAS_GPU
+from torch.utils._triton import has_triton_for_device
 
 
 if not dist.is_available():
@@ -60,11 +59,19 @@ if TEST_WITH_DEV_DBG_ASAN:
     )
     sys.exit(0)
 
-device_type = acc.type if (acc := torch.accelerator.current_accelerator()) else "cpu"
+
+def _requires_two_devices(test):
+    test._min_gpus_required = 2  # Used by the distributed CI test selector.
+    return decorateIf(
+        unittest.skip("requires two devices of the selected type"),
+        lambda params: torch.get_device_module(params["device"]).device_count() < 2,
+    )(test)
 
 
 class TestFSDPUseOrigParamsMultipleParamGroups(FSDPTest):
     """Tests multiple parameter groups."""
+
+    hw_classification = HardwareClassification.ACCELERATOR
 
     @property
     def world_size(self) -> int:
@@ -103,14 +110,14 @@ class TestFSDPUseOrigParamsMultipleParamGroups(FSDPTest):
         param_groups = self._get_param_groups(model)
         return optim_class(param_groups, lr=5e-3, foreach=multi_tensor)
 
-    def _get_ddp_transformer(self, find_unused_params: bool) -> DDP:
+    def _get_ddp_transformer(self, device: str, find_unused_params: bool) -> DDP:
         """Returns a transformer with shared parameters wrapped with DDP."""
         model = TransformerWithSharedParams.init(
             self.process_group,
             FSDPInitMode.NO_FSDP,
-            DEVICEInitMode.DEVICE_BEFORE,
+            DEVICEInitMode.DEVICE_NEVER,
             deterministic=True,
-        )
+        ).to(torch.device(device).type)
         ddp_model = DDP(
             model,
             device_ids=[self.rank],
@@ -127,6 +134,7 @@ class TestFSDPUseOrigParamsMultipleParamGroups(FSDPTest):
         sharding_strategy: ShardingStrategy,
         backward_prefetch: BackwardPrefetch | None,
         cpu_offload: CPUOffload,
+        device: str,
     ) -> tuple[FSDP, torch.optim.Optimizer]:
         """
         Returns a transformer with shared parameters wrapped with FSDP and a
@@ -150,9 +158,11 @@ class TestFSDPUseOrigParamsMultipleParamGroups(FSDPTest):
         model = TransformerWithSharedParams.init(
             self.process_group,
             FSDPInitMode.NO_FSDP,
-            device_init_mode,
+            DEVICEInitMode.DEVICE_NEVER,
             deterministic=True,
         )
+        if device_init_mode == DEVICEInitMode.DEVICE_BEFORE:
+            model = model.to(torch.device(device).type)
         if init_optim_before_wrap:
             fsdp_optim = self._get_optim(model, optim_class, multi_tensor)
             fsdp_model = FSDP(model, self.process_group, **fsdp_kwargs)
@@ -163,7 +173,9 @@ class TestFSDPUseOrigParamsMultipleParamGroups(FSDPTest):
             device_init_mode == DEVICEInitMode.DEVICE_AFTER
             and not fsdp_model.cpu_offload.offload_params
         ):
-            fsdp_model = fsdp_model.to(device=device_type)
+            # Type-only device: each rank must stay on the device bound by the
+            # framework, and the injected `device` carries the primary index.
+            fsdp_model = fsdp_model.to(device=torch.device(device).type)
         return fsdp_model, fsdp_optim
 
     def _check_train_parity(
@@ -173,10 +185,11 @@ class TestFSDPUseOrigParamsMultipleParamGroups(FSDPTest):
         fsdp_model: FSDP,
         fsdp_optim: torch.optim.Optimizer,
         set_to_none: bool,
+        device: str,
         num_iters: int = 10,
     ):
         """Checks training parity between DDP and FSDP."""
-        device = torch.device(device_type)
+        device = torch.device(torch.device(device).type)
         for i in range(num_iters):
             iter_losses = []
             for model, optim in ((ddp_model, ddp_optim), (fsdp_model, fsdp_optim)):
@@ -223,9 +236,10 @@ class TestFSDPUseOrigParamsMultipleParamGroups(FSDPTest):
             raise ValueError(f"Invalid string: {sharding_strategy_str}")
         return sharding_strategy
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
-    @skip_if_lt_x_gpu(2)
-    def test_fsdp_compile(self):
+    @_requires_two_devices
+    def test_fsdp_compile(self, device):
+        if not has_triton_for_device(device):
+            self.skipTest("Inductor needs Triton on the selected device")
         self.run_subtests(
             {
                 "sharding_strategy": [
@@ -236,10 +250,11 @@ class TestFSDPUseOrigParamsMultipleParamGroups(FSDPTest):
                 "skip_fsdp_guards": [True, False],
             },
             self._test_fsdp_compile,
+            device=device,
         )
 
     def _test_fsdp_compile(
-        self, sharding_strategy: ShardingStrategy, skip_fsdp_guards: bool
+        self, sharding_strategy: ShardingStrategy, skip_fsdp_guards: bool, device: str
     ):
         torch._dynamo.config.skip_fsdp_guards = skip_fsdp_guards
         fsdp_kwargs = {
@@ -257,9 +272,9 @@ class TestFSDPUseOrigParamsMultipleParamGroups(FSDPTest):
         base_model = TransformerWithSharedParams.init(
             self.process_group,
             FSDPInitMode.NO_FSDP,
-            DEVICEInitMode.DEVICE_BEFORE,
+            DEVICEInitMode.DEVICE_NEVER,
             deterministic=True,
-        )
+        ).to(torch.device(device).type)
         ref_model = FSDP(copy.deepcopy(base_model), self.process_group, **fsdp_kwargs)
         ref_optim = torch.optim.Adam(ref_model.parameters(), lr=1e-2)
         model = FSDP(copy.deepcopy(base_model), self.process_group, **fsdp_kwargs)
@@ -267,7 +282,7 @@ class TestFSDPUseOrigParamsMultipleParamGroups(FSDPTest):
         optim = torch.optim.Adam(model.parameters(), lr=1e-2)
         for _ in range(10):
             losses = []
-            inp = ref_model.get_input(torch.device(device_type))
+            inp = ref_model.get_input(torch.device(torch.device(device).type))
             for _model, _optim in ((ref_model, ref_optim), (model, optim)):
                 _optim.zero_grad()
                 loss = _model(*inp).sum()
@@ -276,12 +291,12 @@ class TestFSDPUseOrigParamsMultipleParamGroups(FSDPTest):
                 _optim.step()
             self.assertEqual(losses[0], losses[1])
 
-    @skip_if_lt_x_gpu(2)
+    @_requires_two_devices
     @parametrize(
         "sharding_strategy_str",
         ["no_shard", "shard_grad_op", "full_shard"],
     )
-    def test_diff_hyperparams(self, sharding_strategy_str: str):
+    def test_diff_hyperparams(self, device, sharding_strategy_str: str):
         """
         Tests FSDP parity with DDP when using multiple parameter groups with
         different hyperparameter settings.
@@ -307,6 +322,7 @@ class TestFSDPUseOrigParamsMultipleParamGroups(FSDPTest):
             cpu_offload=CPUOffload(offload_params=False),
             sharding_strategy=sharding_strategy,
             skip_writeback_check=False,
+            device=device,
         )
         # The writeback check does not affect numerics, so skipping it is
         # covered once instead of across the grid.
@@ -320,14 +336,15 @@ class TestFSDPUseOrigParamsMultipleParamGroups(FSDPTest):
             cpu_offload=CPUOffload(offload_params=False),
             sharding_strategy=sharding_strategy,
             skip_writeback_check=True,
+            device=device,
         )
 
-    @skip_if_lt_x_gpu(2)
+    @_requires_two_devices
     @parametrize(
         "sharding_strategy_str",
         ["no_shard", "shard_grad_op", "full_shard"],
     )
-    def test_diff_hyperparams_cpu_offload(self, sharding_strategy_str: str):
+    def test_diff_hyperparams_cpu_offload(self, device, sharding_strategy_str: str):
         """
         Tests FSDP parity with DDP when using multiple parameter groups with
         different hyperparameter settings with CPU offloading enabled. This is
@@ -347,6 +364,7 @@ class TestFSDPUseOrigParamsMultipleParamGroups(FSDPTest):
                 cpu_offload=CPUOffload(offload_params=True),
                 sharding_strategy=sharding_strategy,
                 skip_writeback_check=skip_writeback_check,
+                device=device,
             )
 
     def _test_diff_hyperparams(
@@ -360,6 +378,7 @@ class TestFSDPUseOrigParamsMultipleParamGroups(FSDPTest):
         cpu_offload: CPUOffload,
         sharding_strategy: ShardingStrategy,
         skip_writeback_check: bool,
+        device: str,
     ):
         """
         Args:
@@ -374,7 +393,7 @@ class TestFSDPUseOrigParamsMultipleParamGroups(FSDPTest):
             and cpu_offload.offload_params
         ):
             return  # not supported
-        ddp_model = self._get_ddp_transformer(find_unused_params=False)
+        ddp_model = self._get_ddp_transformer(device, find_unused_params=False)
         ddp_optim = self._get_optim(ddp_model, optim_class, multi_tensor)
         # FlatParamHandle reads the env var at construction.
         with patch.dict(
@@ -388,13 +407,14 @@ class TestFSDPUseOrigParamsMultipleParamGroups(FSDPTest):
                 sharding_strategy=sharding_strategy,
                 backward_prefetch=backward_prefetch,
                 cpu_offload=cpu_offload,
+                device=device,
             )
         self._check_train_parity(
-            ddp_model, ddp_optim, fsdp_model, fsdp_optim, set_to_none
+            ddp_model, ddp_optim, fsdp_model, fsdp_optim, set_to_none, device
         )
 
-    @skip_if_lt_x_gpu(2)
-    def test_diff_trainability(self):
+    @_requires_two_devices
+    def test_diff_trainability(self, device):
         """
         Tests FSDP parity with DDP when using multiple parameter groups and
         freezing the parameters in one parameter group.
@@ -409,15 +429,17 @@ class TestFSDPUseOrigParamsMultipleParamGroups(FSDPTest):
                 ],
             },
             self._test_diff_trainability,
+            device=device,
         )
 
     def _test_diff_trainability(
         self,
         multi_tensor: bool,
         sharding_strategy: ShardingStrategy,
+        device: str,
     ):
         optim_class = torch.optim.Adam
-        ddp_model = self._get_ddp_transformer(find_unused_params=True)
+        ddp_model = self._get_ddp_transformer(device, find_unused_params=True)
         ddp_optim = self._get_optim(ddp_model, optim_class, multi_tensor)
         fsdp_model, fsdp_optim = self._get_fsdp_transformer_and_optim(
             device_init_mode=DEVICEInitMode.DEVICE_BEFORE,
@@ -427,6 +449,7 @@ class TestFSDPUseOrigParamsMultipleParamGroups(FSDPTest):
             sharding_strategy=sharding_strategy,
             backward_prefetch=BackwardPrefetch.BACKWARD_PRE,
             cpu_offload=None,
+            device=device,
         )
         # Freeze all biases (which happen to be in the same parameter group)
         for param_name, param in ddp_model.named_parameters():
@@ -435,10 +458,12 @@ class TestFSDPUseOrigParamsMultipleParamGroups(FSDPTest):
         for param_name, param in fsdp_model.named_parameters():
             if "bias" in param_name:
                 param.requires_grad_(False)
-        self._check_train_parity(ddp_model, ddp_optim, fsdp_model, fsdp_optim, False)
+        self._check_train_parity(
+            ddp_model, ddp_optim, fsdp_model, fsdp_optim, False, device
+        )
 
-    @skip_if_lt_x_gpu(2)
-    def test_multiple_optimizers(self):
+    @_requires_two_devices
+    def test_multiple_optimizers(self, device):
         """
         Tests using two optimizers where only one sets gradients to ``None``.
         """
@@ -450,10 +475,13 @@ class TestFSDPUseOrigParamsMultipleParamGroups(FSDPTest):
                 ]
             },
             self._test_multiple_optimizers,
+            device=device,
         )
 
-    def _test_multiple_optimizers(self, sharding_strategy: ShardingStrategy):
-        ddp_model = self._get_ddp_transformer(find_unused_params=True)
+    def _test_multiple_optimizers(
+        self, sharding_strategy: ShardingStrategy, device: str
+    ):
+        ddp_model = self._get_ddp_transformer(device, find_unused_params=True)
         ddp_param_groups = self._get_param_groups(ddp_model)
         if not (len(ddp_param_groups) == 3):
             raise AssertionError(
@@ -470,6 +498,7 @@ class TestFSDPUseOrigParamsMultipleParamGroups(FSDPTest):
             sharding_strategy=sharding_strategy,
             backward_prefetch=BackwardPrefetch.BACKWARD_PRE,
             cpu_offload=None,
+            device=device,
         )
         fsdp_param_groups = self._get_param_groups(fsdp_model)
         if not (len(fsdp_param_groups) == 3):
@@ -496,7 +525,7 @@ class TestFSDPUseOrigParamsMultipleParamGroups(FSDPTest):
         ):
             ddp_optims.append(optim_ctor(ddp_param_group["params"]))
             fsdp_optims.append(optim_ctor(fsdp_param_group["params"]))
-        device = torch.device(device_type)
+        device = torch.device(torch.device(device).type)
 
         # Check that there exists a `FlatParameter` that has both a weight and
         # a bias in this rank's shard
@@ -583,8 +612,33 @@ class TestFSDPUseOrigParamsMultipleParamGroups(FSDPTest):
         self._check_ddp_fsdp_param_parity(ddp_model, fsdp_model)
 
 
-class TestFSDPUseOrigParamsUnshardReshard(FSDPTestContinuous):
+class _OrigParamsContinuousTest(FSDPTestContinuous):
+    @classmethod
+    def backend_str(cls, device=None):
+        try:
+            return dist.get_default_backend_for_device(device or cls.device_type)
+        except ValueError as error:
+            raise unittest.SkipTest(str(error)) from error
+
+    @classmethod
+    def _init_pg(cls, rank, world_size, rdvz_file):
+        os.environ["TORCH_NCCL_DESYNC_DEBUG"] = "0"
+        torch.get_device_module(cls.device_type).set_device(rank)
+        # FSDPTestContinuous would bind the default accelerator again.
+        super(FSDPTestContinuous, cls)._init_pg(rank, world_size, rdvz_file)
+        if dist.get_backend(cls.pg) not in (dist.Backend.GLOO, dist.Backend.MPI):
+            cls.pg.bound_device_id = torch.device(cls.device_type, rank)
+
+    def setUp(self):
+        if torch.get_device_module(self.device_type).device_count() < self.world_size:
+            self.skipTest(f"requires {self.world_size} {self.device_type} devices")
+        super().setUp()
+
+
+class TestFSDPUseOrigParamsUnshardReshard(_OrigParamsContinuousTest):
     """Tests the unshard/reshard flow."""
+
+    hw_classification = HardwareClassification.ACCELERATOR
 
     @property
     def world_size(self) -> int:
@@ -594,6 +648,7 @@ class TestFSDPUseOrigParamsUnshardReshard(FSDPTestContinuous):
         self,
         sharding_strategy: ShardingStrategy,
         cpu_offload: CPUOffload,
+        device: str,
     ) -> tuple[FSDP, torch.optim.Optimizer, FSDP, torch.optim.Optimizer]:
         """
         Returns a pair of (FSDP model, optimizer) for ``use_orig_params=False``
@@ -604,11 +659,12 @@ class TestFSDPUseOrigParamsUnshardReshard(FSDPTestContinuous):
             "sharding_strategy": sharding_strategy,
             "cpu_offload": cpu_offload,
             "use_orig_params": False,
+            "device_id": torch.device(torch.device(device).type, self.rank),
         }
         fsdp_model = TransformerWithSharedParams.init(
             self.process_group,
             FSDPInitMode.RECURSIVE,
-            DEVICEInitMode.DEVICE_BEFORE,
+            DEVICEInitMode.DEVICE_NEVER,
             fsdp_kwargs=fsdp_kwargs,
             deterministic=True,
         )
@@ -617,7 +673,7 @@ class TestFSDPUseOrigParamsUnshardReshard(FSDPTestContinuous):
         fsdp_model_orig_params = TransformerWithSharedParams.init(
             self.process_group,
             FSDPInitMode.RECURSIVE,
-            DEVICEInitMode.DEVICE_BEFORE,
+            DEVICEInitMode.DEVICE_NEVER,
             fsdp_kwargs=fsdp_kwargs,
             deterministic=True,
         )
@@ -645,9 +701,9 @@ class TestFSDPUseOrigParamsUnshardReshard(FSDPTestContinuous):
             ],
         }
 
-    @skip_if_lt_x_gpu(2)
+    @_requires_two_devices
     @parametrize("offload_params", [False, True])
-    def test_multiple_forward(self, offload_params: bool):
+    def test_multiple_forward(self, device, offload_params: bool):
         """
         Tests that ``use_orig_params=True`` has parity with ``False`` when
         running multiple forward passes before a backward pass.
@@ -657,21 +713,22 @@ class TestFSDPUseOrigParamsUnshardReshard(FSDPTestContinuous):
             self._get_fsdp_parity_subtest_config(),
             self._test_multiple_forward,
             cpu_offload=cpu_offload,
+            device=device,
         )
 
-    @skip_if_lt_x_gpu(2)
     def _test_multiple_forward(
         self,
         sharding_strategy: ShardingStrategy,
         cpu_offload: CPUOffload,
+        device: str,
     ):
         (
             fsdp_model,
             optim,
             fsdp_model_orig_params,
             optim_orig_params,
-        ) = self._get_fsdp_models_and_optims(sharding_strategy, cpu_offload)
-        device = torch.device(device_type)
+        ) = self._get_fsdp_models_and_optims(sharding_strategy, cpu_offload, device)
+        device = torch.device(torch.device(device).type)
         for _ in range(3):
             inp1 = fsdp_model.get_input(device)
             _inp2 = fsdp_model.get_input(device)
@@ -703,9 +760,9 @@ class TestFSDPUseOrigParamsUnshardReshard(FSDPTestContinuous):
             self.assertEqual(losses[0], losses[1])
         self._check_fsdp_parameter_parity(fsdp_model, fsdp_model_orig_params)
 
-    @skip_if_lt_x_gpu(2)
+    @_requires_two_devices
     @parametrize("offload_params", [False, True])
-    def test_summon_between_two_forwards(self, offload_params: bool):
+    def test_summon_between_two_forwards(self, device, offload_params: bool):
         """
         Tests that ``use_orig_params=True`` has parity with ``False`` when
         running a forward pass, :meth:`summon_full_params()`, and another
@@ -716,20 +773,22 @@ class TestFSDPUseOrigParamsUnshardReshard(FSDPTestContinuous):
             self._get_fsdp_parity_subtest_config(),
             self._test_summon_between_two_forwards,
             cpu_offload=cpu_offload,
+            device=device,
         )
 
     def _test_summon_between_two_forwards(
         self,
         sharding_strategy: ShardingStrategy,
         cpu_offload: CPUOffload,
+        device: str,
     ):
         (
             fsdp_model,
             optim,
             fsdp_model_orig_params,
             optim_orig_params,
-        ) = self._get_fsdp_models_and_optims(sharding_strategy, cpu_offload)
-        device = torch.device(device_type)
+        ) = self._get_fsdp_models_and_optims(sharding_strategy, cpu_offload, device)
+        device = torch.device(torch.device(device).type)
         for _ in range(3):
             optim.zero_grad()
             optim_orig_params.zero_grad()
@@ -759,14 +818,16 @@ class TestFSDPUseOrigParamsUnshardReshard(FSDPTestContinuous):
 class TestFSDPUseOrigParamsParamAccess(FSDPTest):
     """Tests original parameter access."""
 
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @property
     def world_size(self):
         # Force a world size of 2 since the tests hard code to the FSDP
         # sharding strategy to check sharded parameter parity
         return 2
 
-    @skip_if_lt_x_gpu(2)
-    def test_access_params_after_forward(self):
+    @_requires_two_devices
+    def test_access_params_after_forward(self, device):
         """
         Tests that accessing the original parameters after the forward but
         before the backward. Notably, this is not supported when
@@ -782,11 +843,13 @@ class TestFSDPUseOrigParamsParamAccess(FSDPTest):
                 ],
             },
             self._test_access_params_after_forward,
+            device=device,
         )
 
     def _test_access_params_after_forward(
         self,
         sharding_strategy: ShardingStrategy,
+        device: str,
     ):
         # NOTE: This test needs to be changed if the FSDP sharding algorithm
         # changes. It is still valuable until such a change to sanity check the
@@ -856,6 +919,7 @@ class TestFSDPUseOrigParamsParamAccess(FSDPTest):
                         p1 = p1.flatten()
                 torch.testing.assert_close(p1, p2)
 
+        device_type = torch.device(device).type
         ddp_model = DDP(Model().to(device=device_type), device_ids=[self.rank])
         fsdp_model = FSDP(
             Model().to(device=device_type),
@@ -887,27 +951,30 @@ class TestFSDPUseOrigParamsParamAccess(FSDPTest):
         check_parameter_parity(ddp_model, fsdp_model, True)
 
 
-class TestFSDPUseOrigParamsWriteback(FSDPTestContinuous):
+class WritebackModel(nn.Module):
+    def __init__(self, device: torch.device):
+        super().__init__()
+        torch.manual_seed(42)
+        self.lin1 = nn.Linear(5, 5, bias=True, device=device)
+        self.lin2 = nn.Linear(5, 7, bias=True, device=device)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        z = self.lin1(x)
+        z = nn.functional.relu(z)
+        z = self.lin2(z)
+        return z
+
+    def get_input(self, device: torch.device) -> tuple[torch.Tensor, ...]:
+        return (torch.randn((2, 5)).to(device),)
+
+    def get_loss(self, inp, out):
+        return out.sum()
+
+
+class TestFSDPUseOrigParamsWriteback(_OrigParamsContinuousTest):
     """Tests parameter and gradient writeback."""
 
-    class Model(nn.Module):
-        def __init__(self, device: torch.device):
-            super().__init__()
-            torch.manual_seed(42)
-            self.lin1 = nn.Linear(5, 5, bias=True, device=device)
-            self.lin2 = nn.Linear(5, 7, bias=True, device=device)
-
-        def forward(self, x: torch.Tensor) -> torch.Tensor:
-            z = self.lin1(x)
-            z = nn.functional.relu(z)
-            z = self.lin2(z)
-            return z
-
-        def get_input(self, device: torch.device) -> tuple[torch.Tensor, ...]:
-            return (torch.randn((2, 5)).to(device),)
-
-        def get_loss(self, inp, out):
-            return out.sum()
+    hw_classification = HardwareClassification.ACCELERATOR
 
     @property
     def world_size(self):
@@ -924,8 +991,8 @@ class TestFSDPUseOrigParamsWriteback(FSDPTestContinuous):
                 self.assertEqual(n1, n2)
                 torch.testing.assert_close(p1, p2)
 
-    @skip_if_lt_x_gpu(2)
-    def test_param_writeback(self):
+    @_requires_two_devices
+    def test_param_writeback(self, device):
         """Tests that changes to the original parameters are written back."""
         self.run_subtests(
             {
@@ -933,19 +1000,24 @@ class TestFSDPUseOrigParamsWriteback(FSDPTestContinuous):
                 "change_data": [True, False],  # change `.data` vs. variable itself
             },
             self._test_param_writeback,
+            device=device,
         )
 
-    def _test_param_writeback(self, change_first_weight: bool, change_data: bool):
+    def _test_param_writeback(
+        self, change_first_weight: bool, change_data: bool, device: str
+    ):
+        device_type = torch.device(device).type
+
         def transform_param(param: nn.Parameter) -> nn.Parameter:
             return nn.Parameter(torch.ones_like(param) * 2)
 
         # Check that the writeback propagates
         ddp_model = DDP(
-            TestFSDPUseOrigParamsWriteback.Model(torch.device(device_type)),
+            WritebackModel(torch.device(device_type)),
             device_ids=[self.rank],
         )
         fsdp_model = FSDP(
-            TestFSDPUseOrigParamsWriteback.Model(torch.device(device_type)),
+            WritebackModel(torch.device(device_type)),
             use_orig_params=True,
         )
         ddp = ddp_model.module  # for brevity
@@ -966,8 +1038,8 @@ class TestFSDPUseOrigParamsWriteback(FSDPTestContinuous):
                 fsdp.lin2.weight = transform_param(fsdp.lin2.weight)
         self._check_param_parity(ddp_model, fsdp_model)  # triggers a writeback
 
-    @skip_if_lt_x_gpu(2)
-    def test_grad_writeback(self):
+    @_requires_two_devices
+    def test_grad_writeback(self, device):
         """
         Tests that changes to the original parameters' gradients are written
         back.
@@ -979,6 +1051,7 @@ class TestFSDPUseOrigParamsWriteback(FSDPTestContinuous):
                 "set_to_none": [False, True],
             },
             self._test_grad_writeback,
+            device=device,
         )
 
     def _test_grad_writeback(
@@ -986,19 +1059,21 @@ class TestFSDPUseOrigParamsWriteback(FSDPTestContinuous):
         change_first_weight_grad: bool,
         change_data: bool,
         set_to_none: bool,
+        device: str,
     ):
         if change_data and set_to_none:
             return  # not well-defined
+        device_type = torch.device(device).type
 
         def transform_grad(param: nn.Parameter) -> nn.Parameter:
             return None if set_to_none else torch.ones_like(param) * 2
 
         ddp_model = DDP(
-            TestFSDPUseOrigParamsWriteback.Model(torch.device(device_type)),
+            WritebackModel(torch.device(device_type)),
             device_ids=[self.rank],
         )
         fsdp_model = FSDP(
-            TestFSDPUseOrigParamsWriteback.Model(torch.device(device_type)),
+            WritebackModel(torch.device(device_type)),
             use_orig_params=True,
         )
         LR = 1e-2
@@ -1048,10 +1123,11 @@ class TestFSDPUseOrigParamsWriteback(FSDPTestContinuous):
         fsdp_optim.step()
         self._check_param_parity(ddp_model, fsdp_model)  # triggers a writeback
 
-    @skip_if_lt_x_gpu(2)
-    def test_writeback_shape_mismatch(self):
+    @_requires_two_devices
+    def test_writeback_shape_mismatch(self, device):
+        device_type = torch.device(device).type
         fsdp_model = FSDP(
-            TestFSDPUseOrigParamsWriteback.Model(torch.device(device_type)),
+            WritebackModel(torch.device(device_type)),
             use_orig_params=True,
         )
         # Check that writing back with mismatched shape errors
@@ -1090,8 +1166,9 @@ class TestFSDPUseOrigParamsWriteback(FSDPTestContinuous):
             with FSDP.summon_full_params(fsdp_model):  # triggers a writeback
                 ...
 
-    @skip_if_lt_x_gpu(2)
-    def test_writeback_between_fwd_and_bwd_for_no_reshard_raises(self):
+    @_requires_two_devices
+    def test_writeback_between_fwd_and_bwd_for_no_reshard_raises(self, device):
+        device_type = torch.device(device).type
         fsdp_kwargs = {
             "sharding_strategy": ShardingStrategy.SHARD_GRAD_OP,
             "auto_wrap_policy": ModuleWrapPolicy({nn.Linear}),
@@ -1101,9 +1178,7 @@ class TestFSDPUseOrigParamsWriteback(FSDPTestContinuous):
 
         # Test changing the parameter storage to no longer be a view into the
         # flat parameter
-        fsdp_model = fsdp_wrapper(
-            TestFSDPUseOrigParamsWriteback.Model(torch.device(device_type))
-        )
+        fsdp_model = fsdp_wrapper(WritebackModel(torch.device(device_type)))
         inp = fsdp_model.get_input(torch.device(device_type))
         loss = fsdp_model(*inp).sum()
         fsdp_model.lin1.weight.data = fsdp_model.lin1.weight.clone()
@@ -1114,9 +1189,7 @@ class TestFSDPUseOrigParamsWriteback(FSDPTestContinuous):
             loss.backward()
 
         # Test changing the parameter variable itself
-        fsdp_model = fsdp_wrapper(
-            TestFSDPUseOrigParamsWriteback.Model(torch.device(device_type))
-        )
+        fsdp_model = fsdp_wrapper(WritebackModel(torch.device(device_type)))
         inp = fsdp_model.get_input(torch.device(device_type))
         loss = fsdp_model(*inp).sum()
         fsdp_model.lin1._fsdp_wrapped_module.weight = nn.Parameter(
@@ -1125,9 +1198,9 @@ class TestFSDPUseOrigParamsWriteback(FSDPTestContinuous):
         with self.assertRaisesRegex(AssertionError, assert_msg):
             loss.backward()
 
-    @skip_if_lt_x_gpu(2)
+    @_requires_two_devices
     @patch.dict(os.environ)
-    def test_no_reshard_and_mixed_precision(self):
+    def test_no_reshard_and_mixed_precision(self, device):
         """
         Tests that writeback does not falsely get triggered for a few
         configurations (exercising the sharded view skipping logic):
@@ -1138,9 +1211,13 @@ class TestFSDPUseOrigParamsWriteback(FSDPTestContinuous):
         self.run_subtests(
             {"use_full_prec_in_eval": [False, True]},
             self._test_no_reshard_and_mixed_precision,
+            device=device,
         )
 
-    def _test_no_reshard_and_mixed_precision(self, use_full_prec_in_eval: bool):
+    def _test_no_reshard_and_mixed_precision(
+        self, use_full_prec_in_eval: bool, device: str
+    ):
+        device_type = torch.device(device).type
         if use_full_prec_in_eval:
             os.environ[_FSDP_USE_FULL_PREC_IN_EVAL] = "1"
         fsdp_kwargs = {
@@ -1152,7 +1229,7 @@ class TestFSDPUseOrigParamsWriteback(FSDPTestContinuous):
 
         # Train forward -> full-precision unshard -> train forward
         fsdp_model = FSDP(
-            TestFSDPUseOrigParamsWriteback.Model(torch.device(device_type)),
+            WritebackModel(torch.device(device_type)),
             **fsdp_kwargs,
         )
         inp = fsdp_model.get_input(torch.device(device_type))
@@ -1179,8 +1256,10 @@ class TestFSDPUseOrigParamsWriteback(FSDPTestContinuous):
 
 
 class TestFSDPUseOrigParamsFQNs(FSDPTest):
-    @skip_if_lt_x_gpu(2)
-    def test_named_parameters_in_forward(self):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @_requires_two_devices
+    def test_named_parameters_in_forward(self, device):
         """
         Tests that calling ``named_parameters()`` during forward returns FQNs
         and ``Tensor`` s corresponding to the original parameters.
@@ -1213,6 +1292,7 @@ class TestFSDPUseOrigParamsFQNs(FSDPTest):
                 assert_equal_fn(params[1].shape, param_shapes[1])
                 return self.lin(x)
 
+        device_type = torch.device(device).type
         model = Model().to(device=device_type)
         # Save the *unsharded* original parameter shapes and check the shapes
         # match in the forward pass
@@ -1223,11 +1303,13 @@ class TestFSDPUseOrigParamsFQNs(FSDPTest):
         fsdp_model(inp)
 
 
-class TestFSDPUseOrigParamsNoSync(FSDPTestContinuous):
+class TestFSDPUseOrigParamsNoSync(_OrigParamsContinuousTest):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     world_size = 2
 
-    @skip_if_lt_x_gpu(2)
-    def test_no_sync_correctness(self):
+    @_requires_two_devices
+    def test_no_sync_correctness(self, device):
         """
         Tests a basic ``no_sync()`` setup by comparing ``use_orig_params=True``
         against ``use_orig_params=False``.
@@ -1241,9 +1323,13 @@ class TestFSDPUseOrigParamsNoSync(FSDPTestContinuous):
                 ],
             },
             self._test_no_sync_correctness,
+            device=device,
         )
 
-    def _test_no_sync_correctness(self, sharding_strategy: ShardingStrategy):
+    def _test_no_sync_correctness(
+        self, sharding_strategy: ShardingStrategy, device: str
+    ):
+        device_type = torch.device(device).type
         model = nn.Linear(7, 1, bias=False, device=device_type)
         fsdp_kwargs = {
             "sharding_strategy": sharding_strategy,
@@ -1343,8 +1429,8 @@ class TestFSDPUseOrigParamsNoSync(FSDPTestContinuous):
         for grad, ref_grad in zip(grads_use_orig_params, ref_grads_use_orig_params):
             torch.testing.assert_close(grad, 2 * ref_grad)
 
-    @skip_if_lt_x_gpu(2)
-    def test_no_sync_mixed_precision(self):
+    @_requires_two_devices
+    def test_no_sync_mixed_precision(self, device):
         """
         Tests that dtypes are as expected when using ``no_sync()`` with
         ``use_orig_params=True`` and parameter mixed precision.
@@ -1358,9 +1444,13 @@ class TestFSDPUseOrigParamsNoSync(FSDPTestContinuous):
                 ]
             },
             self._test_no_sync_mixed_precision,
+            device=device,
         )
 
-    def _test_no_sync_mixed_precision(self, sharding_strategy: ShardingStrategy):
+    def _test_no_sync_mixed_precision(
+        self, sharding_strategy: ShardingStrategy, device: str
+    ):
+        device_type = torch.device(device).type
         model = nn.Linear(3, 3, device=device_type)
         mixed_precision = MixedPrecision(
             param_dtype=torch.float16,
@@ -1393,8 +1483,11 @@ class TestFSDPUseOrigParamsNoSync(FSDPTestContinuous):
 
 
 class TestFSDPUseOrigParamsInit(FSDPTest):
-    @skip_if_lt_x_gpu(2)
-    def test_non_uniform_requires_grad(self):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @_requires_two_devices
+    def test_non_uniform_requires_grad(self, device):
+        device_type = torch.device(device).type
         model = nn.Sequential(
             nn.Linear(3, 3, device=device_type),
             nn.Linear(3, 3, device=device_type),
@@ -1415,25 +1508,74 @@ NUM_SIZE0_TENSORS = 1000
 
 
 class TestMultiTensorApply(TestCase):
-    def test_multi_tensor_apply_size0_tensors_cpu(self):
-        size0_tensors = [torch.empty(0, device="cpu") for _ in range(NUM_SIZE0_TENSORS)]
-        # Check that this does not segfault
-        torch._foreach_mul_(size0_tensors, 0.1)
+    hw_classification = HardwareClassification.ACCELERATOR
 
-    @unittest.skipIf(not TEST_CUDA and not TEST_XPU, "no cuda and no xpu")
-    def test_multi_tensor_apply_size0_tensors_cuda(self):
+    def test_multi_tensor_apply_size0_tensors(self, device):
         size0_tensors = [
-            torch.empty(0, device=device_type) for _ in range(NUM_SIZE0_TENSORS)
+            torch.empty(0, device=device) for _ in range(NUM_SIZE0_TENSORS)
         ]
         # Check that this does not segfault
         torch._foreach_mul_(size0_tensors, 0.1)
 
 
-instantiate_parametrized_tests(TestFSDPUseOrigParamsMultipleParamGroups)
-instantiate_parametrized_tests(TestFSDPUseOrigParamsUnshardReshard)
-instantiate_parametrized_tests(TestFSDPUseOrigParamsParamAccess)
-instantiate_parametrized_tests(TestFSDPUseOrigParamsFQNs)
-instantiate_parametrized_tests(TestFSDPUseOrigParamsNoSync)
+class TestMultiTensorApplyOnCPU(TestCase):
+    # Keep this CPU _foreach_ regression test available on CPU-only hosts.
+    hw_classification = HardwareClassification.CPU
+
+    def test_multi_tensor_apply_size0_tensors_cpu(self):
+        size0_tensors = [torch.empty(0, device="cpu") for _ in range(NUM_SIZE0_TENSORS)]
+        # Check that this does not segfault
+        torch._foreach_mul_(size0_tensors, 0.1)
+
+
+instantiate_device_type_tests(
+    TestFSDPUseOrigParamsMultipleParamGroups,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
+)
+instantiate_device_type_tests(
+    TestFSDPUseOrigParamsUnshardReshard,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
+)
+instantiate_device_type_tests(
+    TestFSDPUseOrigParamsParamAccess,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
+)
+instantiate_device_type_tests(
+    TestFSDPUseOrigParamsWriteback,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
+)
+instantiate_device_type_tests(
+    TestFSDPUseOrigParamsFQNs,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
+)
+instantiate_device_type_tests(
+    TestFSDPUseOrigParamsNoSync,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
+)
+instantiate_device_type_tests(
+    TestFSDPUseOrigParamsInit,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
+)
+instantiate_device_type_tests(
+    TestMultiTensorApply,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
+)
 
 if __name__ == "__main__":
     run_tests()
