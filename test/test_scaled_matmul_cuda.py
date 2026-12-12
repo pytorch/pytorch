@@ -2258,6 +2258,59 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         else:
             self.assertEqual(out, out_emulated, atol=7e-2, rtol=7e-2)
 
+    @unittest.skipIf(not PLATFORM_SUPPORTS_FP8 or IS_WINDOWS, f8_msg)
+    @parametrize("wrap_v2", [True, False])
+    # CUDA rejects bias when the scaled matmul output dtype is float32.
+    @skipCUDAIf(True, "FP32 output with bias is not supported on CUDA")
+    # MPS rejects FP32 output with bias and has no legacy _scaled_mm kernel.
+    @skipMPS
+    def test_scaled_mm_row_wise_fp32_out_with_bias(self, wrap_v2, device):
+        M, K, N = 16, 32, 48
+        input_dtype = e4m3_type
+        x = random_matrix_with_scaled_reduction_dim(
+            M, K, dtype=torch.float32, device=device, reduction_dim=-1
+        )
+        y = random_matrix_with_scaled_reduction_dim(
+            N, K, dtype=torch.float32, device=device, reduction_dim=-1
+        ).t()
+        x_scales = tensor_to_scale(x, input_dtype, dim=1).float()
+        y_scales = tensor_to_scale(y, input_dtype, dim=0).float()
+        x_fp8 = to_fp8_saturated(x * x_scales, e4m3_type)
+        y_fp8 = to_fp8_saturated(y * y_scales, e4m3_type)
+        bias = torch.randn((N,), device=device, dtype=torch.bfloat16)
+
+        out = scaled_mm_wrap(
+            x_fp8,
+            y_fp8,
+            scale_a=x_scales.reciprocal(),
+            scale_b=y_scales.reciprocal(),
+            out_dtype=torch.float32,
+            bias=bias,
+            wrap_v2=wrap_v2,
+        )
+        self.assertEqual(out.dtype, torch.float32)
+        self.assertEqual(out.shape, (M, N))
+
+        x_dequantized = x_fp8.float() * x_scales.reciprocal()
+        y_dequantized = y_fp8.float() * y_scales.reciprocal()
+        expected = torch.mm(x_dequantized, y_dequantized)
+        self.assertEqual(out, expected + bias, atol=1e-2, rtol=1e-2)
+
+        out_without_bias = scaled_mm_wrap(
+            x_fp8,
+            y_fp8,
+            scale_a=x_scales.reciprocal(),
+            scale_b=y_scales.reciprocal(),
+            out_dtype=torch.float32,
+            wrap_v2=wrap_v2,
+        )
+        self.assertEqual(
+            out - out_without_bias,
+            bias.float().expand_as(out),
+            atol=1e-2,
+            rtol=1e-2,
+        )
+
     @onlyAccelerator
     @skipMPS
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8 or IS_WINDOWS, f8_msg)
