@@ -809,8 +809,8 @@ struct TorchDLPackExchangeAPI : public DLPackExchangeAPI {
       at::Tensor tensor = at::empty(shape, options);
       *out = at::toDLPackVersioned(tensor);
       return 0;
-    } catch (const std::exception& e) {
-      SetError(error_ctx, "MemoryError", e.what());
+    } catch (const c10::OutOfMemoryError& e) { SetError(error_ctx, "OutOfMemoryError", e.what()); return -1; } catch (const c10::ValueError& e) { SetError(error_ctx, "ValueError", e.what()); return -1; } catch (const c10::TypeError& e) { SetError(error_ctx, "TypeError", e.what()); return -1; } catch (const c10::IndexError& e) { SetError(error_ctx, "IndexError", e.what()); return -1; } catch (const c10::BufferError& e) { SetError(error_ctx, "BufferError", e.what()); return -1; } catch (const c10::NotImplementedError& e) { SetError(error_ctx, "NotImplementedError", e.what()); return -1; } catch (const std::bad_alloc& e) { SetError(error_ctx, "MemoryError", e.what()); return -1; } catch (const std::exception& e) {
+      SetError(error_ctx, "RuntimeError", e.what());
       return -1;
     }
   }
