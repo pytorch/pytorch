@@ -373,6 +373,7 @@ jobs:
     with:
       runner_prefix: "mt-"
       build-environment: linux-noble-rocm-py3.11-mi350
+      build-recache: true
       docker-image-name: ci-image:pytorch-linux-noble-rocm-n-py3.11
       rocm-arch-list: gfx950
       ci-docker-hash: ${{ needs.get-label-type.outputs.ci-docker-hash }}
@@ -396,6 +397,26 @@ jobs:
           { config: "distributed", shard: 2, num_shards: 3, runner: "linux.rocm.gpu.mi350.dpx.2" },
           { config: "distributed", shard: 3, num_shards: 3, runner: "linux.rocm.gpu.mi350.dpx.2" },
         ]}
+      python-version: "3.11"
+    secrets: inherit
+
+  # Experiment A/B: build-only copy of the MI350 build with --offload-jobs=4.
+  linux-noble-rocm-py3_11-build-offload-jobs-4:
+    if: ${{ github.repository_owner == 'pytorch' }}
+    name: linux-noble-rocm-py3.11-mi350-offload-jobs-4
+    uses: ./.github/workflows/_linux-build.yml
+    needs:
+      - get-label-type
+      - job-filter
+    with:
+      runner_prefix: "mt-"
+      build-environment: linux-noble-rocm-py3.11-mi350-offload-jobs-4
+      docker-image-name: ci-image:pytorch-linux-noble-rocm-n-py3.11
+      rocm-arch-list: gfx950
+      ci-docker-hash: ${{ needs.get-label-type.outputs.ci-docker-hash }}
+      hip-offload-jobs: "4"
+      build-generates-artifacts: false
+      build-recache: true
       python-version: "3.11"
     secrets: inherit
 
