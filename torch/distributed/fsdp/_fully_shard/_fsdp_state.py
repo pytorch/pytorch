@@ -87,6 +87,20 @@ class FSDPStateContext(Generic[_StateType]):
         # every iteration.
         self.held_grads: list[torch.Tensor] = []
         self.held_grads_stream: torch.Stream | None = None
+        # Active FSDPModule.set_partial_backward(True) state and group scopes, if any
+        self.partial_backward_states: frozenset[_StateType] | None = None
+        self.partial_backward_groups: frozenset[FSDPParamGroup] | None = None
+        # Set once a with-grad forward or backward runs under
+        # set_partial_backward(True) and cleared by any unscoped backward
+        # callback, finalize_backward(), or reset_iter_state().
+        self.partial_backward_pending: bool = False
+        # Set when an unscoped with-grad forward registers pre-backward hooks
+        # and cleared by any unscoped backward callback, finalize_backward(),
+        # or reset_iter_state().
+        self.has_pending_with_grad_forward: bool = False
+        # Set when automatic backward finalization rejects active overrides,
+        # forcing reset_iter_state() before the next root forward.
+        self.failed_backward_finalization: bool = False
 
     def check_post_accumulate_grad_hooks(self, current_stream: torch.Stream) -> None:
         """If a parameter of the root module has a post-accumulate-grad hook,
@@ -141,6 +155,7 @@ class FSDPState(_State):
         self._states_to_forward_prefetch: list[FSDPState] = []
         self._states_to_backward_prefetch: list[FSDPState] = []
         self._modules_to_run_forward: set[nn.Module] = set()
+        self._standalone_frozen_input: bool = False
         # ``False`` when user set reshard_after_forward
         # through ``fully_shard`` or ``set_reshard_after_forward``
         self._auto_reshard_after_forward: bool | None = True
@@ -205,7 +220,7 @@ class FSDPState(_State):
             return args, kwargs
         logger.debug("FSDP::root_pre_forward")
         self._state_ctx.iter_forward_root = self
-        if not is_bw():
+        if not is_bw() and self._state_ctx.partial_backward_states is None:
             self._comm_ctx.mark_forward_start()
         with torch.profiler.record_function("FSDP::root_pre_forward"):
             # Wait for optimizer before implicitly prefetched all-gathers
@@ -383,6 +398,31 @@ class FSDPState(_State):
             raise RuntimeError(
                 "The previous gradient reduction must be waited on before forward"
             )
+        if self._is_root and not is_bw():
+            if self._state_ctx.failed_backward_finalization:
+                raise RuntimeError(
+                    f"{self._state_name} started a new forward after automatic "
+                    "backward finalization failed; call reset_iter_state() to "
+                    "discard the failed iteration."
+                )
+            if (
+                torch.is_grad_enabled()
+                and (
+                    self._state_ctx.partial_backward_states is None
+                    or self not in self._state_ctx.partial_backward_states
+                )
+                and not self._state_ctx.manual_backward_finalization
+                and self._state_ctx.partial_backward_pending
+            ):
+                raise RuntimeError(
+                    f"{self._state_name} started a new forward after a "
+                    "forward/backward under set_partial_backward(True) that "
+                    "was not followed by a full backward. When no outer "
+                    "backward follows (e.g. a frozen decoder), disable "
+                    "set_partial_backward / set_defer_gradient_reduction / "
+                    "set_manual_reshard before the final backward, or call "
+                    "reset_iter_state() to discard."
+                )
         # When composing with module-hook-based activation checkpointing, the
         # pre-backward hook is responsible for the unshard
         if self._training_state == TrainingState.PRE_BACKWARD:
@@ -402,20 +442,38 @@ class FSDPState(_State):
         # on the first module's entry.
         with _spmd_no_typecheck():
             state_first_in_pass = self._training_state != TrainingState.FORWARD
-            self._training_state = TrainingState.FORWARD
             if state_first_in_pass:
                 args, kwargs = self._root_pre_forward(module, args, kwargs)
+            self._training_state = TrainingState.FORWARD
         args, kwargs = self._cast_forward_inputs(args, kwargs)
         for fsdp_param_group in self._fsdp_param_groups:
             args, kwargs = fsdp_param_group.pre_forward(module, args, kwargs)
         with _spmd_no_typecheck():
             if state_first_in_pass:
+                scope = self._state_ctx.partial_backward_states
                 for fsdp_state in self._states_to_forward_prefetch:
+                    if scope is not None and fsdp_state not in scope:
+                        continue
                     # Forward order (not reversed) to match forward execution
                     # order; contrast with reversed() in _pre_backward.
                     for target_param_group in fsdp_state._fsdp_param_groups:
                         FSDPParamGroup._prefetch_unshard(target_param_group, "forward")
             return args, kwargs
+
+    def _should_record_post_forward(self, output: Any) -> bool:
+        scope = self._state_ctx.partial_backward_states
+        if scope is not None and self in scope:
+            return False
+        # When grad is enabled and the output has no grad-requiring tensors
+        # (e.g. a frozen decoder layer), no pre-backward hook is registered,
+        # so recording it would only trigger wasted backward prefetches later.
+        # Keep recording under no_grad (e.g. reentrant AC forward) and
+        # functorch transforms.
+        return (
+            not torch.is_grad_enabled()
+            or bool(collect_grad_tensors(output))
+            or torch._C._are_functorch_transforms_active()
+        )
 
     @_dynamo_disable
     def _post_forward(self, module: nn.Module, input: Any, output: Any) -> Any:
@@ -424,8 +482,11 @@ class FSDPState(_State):
             # post-backward hook is responsible for the reshard
             if self._training_state == TrainingState.PRE_BACKWARD:
                 return self._cast_output_dtype(output)
+            record_post_forward = self._should_record_post_forward(output)
             for fsdp_param_group in self._fsdp_param_groups:
-                output = fsdp_param_group.post_forward(module, input, output)
+                output = fsdp_param_group.post_forward(
+                    module, input, output, record_post_forward=record_post_forward
+                )
             output = self._register_pre_backward_hook(output)
             self._training_state = TrainingState.IDLE
             if self._state_ctx.iter_forward_root is self:
@@ -482,8 +543,11 @@ class FSDPState(_State):
             if state is self or not state._modules_to_run_forward:
                 continue
             logger.debug("FSDP::force_complete_post_forward")
+            record_post_forward = state._should_record_post_forward(output)
             for fsdp_param_group in state._fsdp_param_groups:
-                output = fsdp_param_group.post_forward(None, None, output)
+                output = fsdp_param_group.post_forward(
+                    None, None, output, record_post_forward=record_post_forward
+                )
             output = state._register_pre_backward_hook(output)
             state._training_state = TrainingState.IDLE
             output = state._cast_output_dtype(output)
@@ -492,13 +556,31 @@ class FSDPState(_State):
 
     @_dynamo_disable
     def _pre_backward(self, grad: torch.Tensor) -> torch.Tensor:
+        scope = self._state_ctx.partial_backward_states
+        if scope is not None and self not in scope:
+            fqn = (
+                self._fsdp_param_groups[0]._module_fqn
+                if self._fsdp_param_groups
+                else ""
+            ) or "<root>"
+            raise RuntimeError(
+                f"Backward inside set_partial_backward(True) reached a "
+                f"{self._state_name} module outside the scope ({fqn}); detach "
+                "inputs to the scoped module and call reset_iter_state() on "
+                "the root module to recover."
+            )
         with _spmd_no_typecheck():
             self._training_state = TrainingState.PRE_BACKWARD
             self._register_root_post_backward_final_callback()
             default_prefetch = len(self._states_to_backward_prefetch) == 0
+            allowed_groups = self._state_ctx.partial_backward_groups
             for fsdp_param_group in self._fsdp_param_groups:
-                fsdp_param_group.pre_backward(default_prefetch)
+                fsdp_param_group.pre_backward(
+                    default_prefetch, allowed_prefetch_groups=allowed_groups
+                )
             for fsdp_state in self._states_to_backward_prefetch:
+                if scope is not None and fsdp_state not in scope:
+                    continue
                 # Reverse so higher-indexed groups are prefetched first,
                 # matching backward execution order (reverse of forward).
                 for target_param_group in reversed(fsdp_state._fsdp_param_groups):
@@ -514,13 +596,33 @@ class FSDPState(_State):
                 raise AssertionError(
                     "Expected manual backward finalization mode to be set"
                 )
-            # Reset per-iteration state. With chunked loss, each standalone
-            # per-chunk with-grad call repopulates an inner state's
-            # ``_modules_to_run_forward`` (and claims ``iter_forward_root``)
-            # because the group post-hook does not auto-close while gradients
-            # are enabled; clear both here so the next iteration starts fresh.
-            self._state_ctx.iter_forward_root = None
-            for state in self._state_ctx.all_states:
+            scope = self._state_ctx.partial_backward_states
+            is_auto_finalize = (
+                scope is None
+                and self._state_ctx.is_last_backward
+                and not manual_finalization
+            )
+            if is_auto_finalize:
+                try:
+                    self._validate_no_active_overrides(
+                        "automatic backward finalization"
+                    )
+                except BaseException:
+                    self._state_ctx.failed_backward_finalization = True
+                    self._state_ctx.post_backward_final_callback_queued = False
+                    raise
+            states = (
+                self._state_ctx.all_states
+                if scope is None
+                else [s for s in self._state_ctx.all_states if s in scope]
+            )
+            # Reset per-iteration state. Standalone per-chunk with-grad calls on
+            # a subset of grouped modules leave ``_modules_to_run_forward`` and
+            # ``iter_forward_root`` populated when outputs still require grad;
+            # clear both here so the next iteration starts fresh.
+            if scope is None or self._state_ctx.iter_forward_root in scope:
+                self._state_ctx.iter_forward_root = None
+            for state in states:
                 state._modules_to_run_forward.clear()
                 # Reverse so that the last param group (which gates the
                 # reduce-scatter wait/clear) fires first, matching the
@@ -528,22 +630,80 @@ class FSDPState(_State):
                 # per-param-mesh modules whose inputs lack gradients.
                 for fsdp_param_group in reversed(state._fsdp_param_groups):
                     if fsdp_param_group._training_state != TrainingState.POST_BACKWARD:
-                        if manual_finalization and fsdp_param_group.reduce_grads:
+                        if (
+                            manual_finalization
+                            and fsdp_param_group._effective_reduce_grads
+                        ):
                             fsdp_param_group._post_backward_pending = True
                         else:
                             # Run post-backward in case forward inputs did not require
                             # gradient so the autograd backward did not run
                             fsdp_param_group.post_backward()
+                    elif (
+                        not manual_finalization
+                        and fsdp_param_group._post_backward_pending
+                        and fsdp_param_group._effective_reduce_grads
+                    ):
+                        # Flush gradients deferred during an earlier partial backward
+                        # when this group was not re-entered during the outer backward.
+                        fsdp_param_group.post_backward()
+                    elif (
+                        not manual_finalization
+                        and fsdp_param_group._effective_reshard_after_backward
+                        and fsdp_param_group.is_unsharded
+                    ):
+                        # Reshard groups whose post_backward ran under
+                        # set_manual_reshard(True) without deferring reduction
+                        # and were not re-entered during outer backward.
+                        with _spmd_no_typecheck():
+                            fsdp_param_group.reshard()
                     fsdp_param_group._training_state = TrainingState.IDLE
                 state._training_state = TrainingState.IDLE
-            if self._state_ctx.is_last_backward and not manual_finalization:
+            self._state_ctx.partial_backward_pending = scope is not None
+            if scope is None:
+                self._state_ctx.has_pending_with_grad_forward = False
+            if is_auto_finalize:
                 self.wait_for_gradient_reduction()
             else:
+                if scope is not None and self._comm_ctx._last_post_reduce_events:
+                    # Order the current stream past any reductions launched
+                    # inside this partial backward without clearing events for
+                    # outer finalization.
+                    current_stream = self._device_handle.current_stream()
+                    for event in self._comm_ctx._last_post_reduce_events.values():
+                        current_stream.wait_event(event)
                 # A partial grouped forward can retain the last all-gather result
                 # until backward. Release it at every non-finalized boundary so
                 # gradient accumulation does not retain the buffer.
                 self._comm_ctx.release_all_gather_state_on_current_stream()
             self._state_ctx.post_backward_final_callback_queued = False
+
+    def _validate_no_active_overrides(self, caller: str) -> None:
+        if self._state_ctx.partial_backward_states is not None:
+            raise RuntimeError(
+                f"{self._state_name} {caller} cannot run while "
+                "set_partial_backward(True) is active; disable overrides before "
+                "finalizing or call reset_iter_state() on the root module to "
+                "discard this iteration"
+            )
+        for fsdp_state in self._state_ctx.all_states:
+            for group in fsdp_state._fsdp_param_groups:
+                fqn = group._module_fqn or "<root>"
+                if group._defer_gradient_reduction:
+                    raise RuntimeError(
+                        f"{self._state_name} {caller} cannot run while "
+                        f"set_defer_gradient_reduction(True) is active on {fqn}; "
+                        "disable overrides before finalizing or call "
+                        "reset_iter_state() on the root module to discard this "
+                        "iteration"
+                    )
+                if group._manual_reshard:
+                    raise RuntimeError(
+                        f"{self._state_name} {caller} cannot run while "
+                        f"set_manual_reshard(True) is active on {fqn}; disable "
+                        "overrides before finalizing or call reset_iter_state() "
+                        "on the root module to discard this iteration"
+                    )
 
     @_disable_functorch_if_active
     def _reshard(self) -> None:
@@ -572,12 +732,14 @@ class FSDPState(_State):
                 for group in reversed(fsdp_state._fsdp_param_groups):
                     if group._post_backward_pending:
                         group.post_backward()
-                    elif group.reshard_after_backward:
+                    elif group._effective_reshard_after_backward:
                         with _spmd_no_typecheck():
                             group.reshard()
                     group._training_state = TrainingState.IDLE
             if wait_for_gradient_reduction:
                 self.wait_for_gradient_reduction()
+            self._state_ctx.partial_backward_pending = False
+            self._state_ctx.has_pending_with_grad_forward = False
 
     def _validate_finalize_backward(self) -> None:
         if self._is_root is None:
@@ -608,6 +770,7 @@ class FSDPState(_State):
                 f"{self._state_name} finalize_backward must be called after "
                 "backward completes"
             )
+        self._validate_no_active_overrides("finalize_backward")
         param_groups = [
             group
             for fsdp_state in self._state_ctx.all_states
@@ -632,7 +795,7 @@ class FSDPState(_State):
                 group
                 for group in param_groups
                 if group._post_backward_pending
-                and group.reduce_grads
+                and group._effective_reduce_grads
                 and isinstance(group.mesh_info, DDPMeshInfo)
                 and not group.all_reduce_grads
             ),
@@ -683,11 +846,18 @@ class FSDPState(_State):
             self._state_ctx.gradient_reduction_pending = False
             self._comm_ctx.active_gradient_reduction = None
 
-    def _register_pre_backward_hook(self, output: Any) -> Any:
+    def _register_pre_backward_hook(
+        self, output: Any, *, mark_pending: bool = True
+    ) -> Any:
         if not torch.is_grad_enabled():
             return output
         # In eager, register hooks directly on grad-requiring outputs.
         tensors = collect_grad_tensors(output)
+        if tensors:
+            if self._state_ctx.partial_backward_states is not None:
+                self._state_ctx.partial_backward_pending = True
+            elif mark_pending:
+                self._state_ctx.has_pending_with_grad_forward = True
         for t in tensors:
             # Autograd already raises on in-place ops on non-DEFAULT views
             # (e.g. created in a custom Function), so only warn for DEFAULT.
@@ -773,12 +943,18 @@ class FSDPState(_State):
         self._comm_ctx.clear_post_forward_order()
         for state in self._state_ctx.all_states:
             state._modules_to_run_forward.clear()
+            state._standalone_frozen_input = False
             state._training_state = TrainingState.IDLE
             for fsdp_param_group in state._fsdp_param_groups:
                 fsdp_param_group._reset_iter_state()
         self._state_ctx.iter_forward_root = None
         self._state_ctx.post_backward_final_callback_queued = False
         self._state_ctx.manual_backward_finalization_active = None
+        self._state_ctx.partial_backward_states = None
+        self._state_ctx.partial_backward_groups = None
+        self._state_ctx.partial_backward_pending = False
+        self._state_ctx.has_pending_with_grad_forward = False
+        self._state_ctx.failed_backward_finalization = False
         self._state_ctx.gradient_reduction_pending = False
         self._comm_ctx.active_gradient_reduction = None
 
@@ -832,7 +1008,11 @@ def _register_group_forward_hooks(
     ``_modules_to_run_forward`` empty; post-hook: ``iter_forward_root is state
     and not _modules_to_run_forward and not is_grad_enabled()`` -- e.g. eval or
     RL logit computation), each call completes the group immediately instead of
-    leaving it in ``FORWARD``.
+    leaving it in ``FORWARD``. When it runs standalone with gradients enabled
+    on grad-free inputs while inside ``set_partial_backward`` or with no
+    with-grad outer forward awaiting backward, the post-hook attaches
+    ``_pre_backward`` to grad-requiring outputs (or completes immediately if
+    outputs are also grad-free).
     """
     modules_set = set(modules)
     modules_to_run = state._modules_to_run_forward
@@ -843,6 +1023,18 @@ def _register_group_forward_hooks(
         is_standalone_no_grad = (
             state._state_ctx.iter_forward_root is None and not torch.is_grad_enabled()
         )
+        state._standalone_frozen_input = (
+            state._is_root is not None
+            and state._state_ctx.iter_forward_root in (None, state)
+            and torch.is_grad_enabled()
+            and not is_bw()
+            and (
+                state._state_ctx.partial_backward_states is not None
+                or not state._state_ctx.has_pending_with_grad_forward
+            )
+            and not collect_grad_tensors((args, kwargs))
+            and not torch._C._are_functorch_transforms_active()
+        )
         if not is_standalone_no_grad and len(modules_to_run) == 0:
             modules_to_run.update(modules_set)
         return state._pre_forward(*args, **kwargs)
@@ -851,17 +1043,29 @@ def _register_group_forward_hooks(
         @_dynamo_disable
         @functools.wraps(state._post_forward)
         def wrapped_post_hook(hook_module: nn.Module, input: Any, output: Any) -> Any:
-            is_standalone_no_grad = (
+            is_frozen = state._standalone_frozen_input
+            state._standalone_frozen_input = False
+            if (
                 state._state_ctx.iter_forward_root is state
                 and not modules_to_run
                 and not torch.is_grad_enabled()
-            )
-            if is_standalone_no_grad:
+            ):
                 return state._complete_standalone_no_grad_forward(output)
             if module in modules_to_run:
                 modules_to_run.remove(module)
                 if len(modules_to_run) == 0:
                     return state._post_forward(hook_module, input, output)
+            if is_frozen and state._state_ctx.iter_forward_root is state:
+                if not collect_grad_tensors(output):
+                    modules_to_run.clear()
+                    return state._complete_standalone_no_grad_forward(output)
+                output = state._register_pre_backward_hook(output, mark_pending=False)
+            elif (
+                state._state_ctx.partial_backward_states is not None
+                and torch.is_grad_enabled()
+                and collect_grad_tensors(output)
+            ):
+                state._state_ctx.partial_backward_pending = True
             return state._cast_output_dtype(output)
 
         return wrapped_post_hook
