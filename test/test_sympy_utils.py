@@ -348,6 +348,31 @@ class TestValueRanges(TestCase):
                 self.assertEqual(r.lower, r.upper)
                 self.assertEqual(ref_r, r.lower)
 
+    def test_floordiv_numeric_bounds(self):
+        # Numeric non-integer bounds (Float from a fractional scale factor,
+        # Rational, or a mix) must fold to integers; an unevaluated FloorDiv
+        # cannot be ordered by min()/max() in value_ranges.floordiv.
+        self.assertEqual(
+            ValueRangeAnalysis.floordiv(
+                ValueRanges(sympy.Float(-3.0), sympy.Integer(1)),
+                ValueRanges(sympy.Integer(2), sympy.Integer(2)),
+            ),
+            ValueRanges(-2, 0),
+        )
+        self.assertEqual(FloorDiv(sympy.Rational(1, 2), sympy.Integer(2)), 0)
+        self.assertEqual(
+            ValueRangeAnalysis.floordiv(
+                ValueRanges(sympy.Rational(-3, 2), sympy.Rational(1, 2)),
+                ValueRanges(sympy.Integer(2), sympy.Integer(2)),
+            ),
+            ValueRanges(-1, 0),
+        )
+        self.assertEqual(FloorDiv(sympy.Float(3.0), sympy.Float(-2.0)), -2)
+        # The quotient overflows a Python float; folding must not raise.
+        self.assertIsInstance(
+            FloorDiv(sympy.Float("1e308"), sympy.Float("1e-10")), sympy.Integer
+        )
+
     def test_mul_zero_unknown(self):
         self.assertEqual(
             ValueRangeAnalysis.mul(ValueRanges.wrap(0), ValueRanges.unknown()),
