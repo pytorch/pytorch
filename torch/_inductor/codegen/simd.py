@@ -3221,9 +3221,29 @@ def _int64_kernel_hint_overrides(
             for s, hint in hints.items()
         }
         if any(cond.xreplace(values) is sympy.false for cond in int32_conditions):
+            # Inputs that break a guard of the graph never reach this kernel. That
+            # happens when a guard already bounds the sizes, e.g. the full numel by
+            # int32 while the condition is on a smaller buffer, so that the int64
+            # version only launches past the guard; keep the example's hints then.
+            if _breaks_a_guard(values):
+                return None
             return values
         factor *= 2
     return None
+
+
+def _breaks_a_guard(values: dict[sympy.Symbol, int]) -> bool:
+    """Whether the sizes values, with the other symbols at their optimization hints,
+    fail one of the shape env's guards on those symbols. Only picks hints: installs
+    no guard."""
+    sizevars = V.graph.sizevars
+    for guard in sizevars.shape_env.guards:
+        free = guard.expr.free_symbols
+        if free & values.keys():
+            sizes = {s: values.get(s, sizevars.optimization_hint(s)) for s in free}
+            if guard.expr.xreplace(sizes) is sympy.false:
+                return True
+    return False
 
 
 class SIMDScheduling(BaseScheduling):
@@ -5202,6 +5222,7 @@ class SIMDScheduling(BaseScheduling):
         this graph: build an int32 and an int64 variant of each and launch the int32
         one only when the sizes fit, instead of a single kernel with a size guard."""
         from .triton import TritonScheduling
+        from .wrapper_fxir import WrapperFxCodegen
 
         if not config.dual_index_dtype_kernels:
             return False
@@ -5213,8 +5234,10 @@ class SIMDScheduling(BaseScheduling):
             # launch yet).
             else "the cpp wrapper"
             if V.graph.cpp_wrapper
+            # The FX wrapper is in use with config.fx_wrapper, or when a backend
+            # registers it for the device (register_backend_for_device).
             else "the FX wrapper"
-            if config.fx_wrapper
+            if isinstance(V.graph.wrapper_code, WrapperFxCodegen)
             # TODO: support compile-time autotuning (needed for AOTInductor, where it
             # is on by default): its block launches every captured kernel without
             # checking the branch conditions.
@@ -5274,19 +5297,21 @@ class SIMDScheduling(BaseScheduling):
                 int64_kernel = int32_kernel.clone_with_index_dtype(
                     torch.int64, int64_hints
                 )
-                # pyrefly: ignore [bad-assignment]
-                metrics.generated_kernel_count += 1
             else:
                 int64_kernel = build(
                     torch.int64, optimization_hint_overrides=int64_hints
                 )
+                # generated_kernel_count counts the kernels of the graph as with the
+                # flag off, and the int64 version is a second version of one of them.
+                # pyrefly: ignore [bad-assignment]
+                metrics.generated_kernel_count -= len(leaf_kernels(int64_kernel))
             if not self._same_inplace_updates([int32_kernel, int64_kernel]):
                 # Not expected to happen, see _same_inplace_updates; kept as a safety
                 # net. Rebuild the int64 version from the example's hints, like the
-                # int32 version. A discarded build is not a generated kernel.
+                # int32 version.
+                int64_kernel = build(torch.int64)
                 # pyrefly: ignore [bad-assignment]
                 metrics.generated_kernel_count -= len(leaf_kernels(int64_kernel))
-                int64_kernel = build(torch.int64)
                 self._check_same_graph_effects([int32_kernel, int64_kernel])
             # The int64 version is valid for every size, so it goes last. The int32
             # version, the common path, goes first: its memory is planned as with the flag

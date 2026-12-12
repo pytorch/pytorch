@@ -2094,7 +2094,7 @@ avoid_32bit_indexing_guards: bool = False
 # Takes precedence over avoid_32bit_indexing_guards for the kernels it covers;
 # assume_32bit_indexing takes precedence over it. Not applied with the cpp or FX
 # wrapper or triton.autotune_at_compile_time.
-dual_index_dtype_kernels: bool = False
+dual_index_dtype_kernels: bool = True
 
 # With dual_index_dtype_kernels, generate the body of a kernel's int64 version from its
 # int32 version instead of generating it again from the nodes: the two versions share
