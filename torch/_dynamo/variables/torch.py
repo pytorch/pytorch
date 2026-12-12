@@ -171,6 +171,19 @@ def _create_internal_torch_function(
     return SourcelessBuilder.create_internal_torch_function(value, kind)
 
 
+def _contains_tensor_leaf(x: VariableTracker) -> bool:
+    from .tensor import SymNodeVariable
+
+    # NB: This includes UnspecializedPythonVariable
+    if x.is_tensor() or isinstance(x, SymNodeVariable):
+        return True
+    elif isinstance(x, (ListVariable, TupleVariable)):
+        return any(_contains_tensor_leaf(y) for y in x.items)
+    # TODO: there maybe other recursive structures you need to
+    # check
+    return False
+
+
 def _is_supported_out_tensor_layout(
     fake_out: torch.Tensor, *, false_if_dde: bool
 ) -> bool:
@@ -2706,17 +2719,6 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
             *args: VariableTracker,
             **kwargs: VariableTracker,
         ) -> VariableTracker | None:
-            def check_any_unspec(x: VariableTracker) -> bool:
-                # NB: This includes UnspecializedPythonVariable
-                if x.is_tensor() or isinstance(x, SymNodeVariable):
-                    return True
-                elif isinstance(x, (ListVariable, TupleVariable)):
-                    return any(check_any_unspec(y) for y in x.items)
-                # TODO: there maybe other recursive structures you need to
-                # check
-                else:
-                    return False
-
             data_arg = None
             if args:
                 data_arg = args[0]
@@ -2727,7 +2729,7 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
             if (
                 data_arg is not None
                 and not data_arg.is_tensor()
-                and check_any_unspec(data_arg)
+                and _contains_tensor_leaf(data_arg)
             ):
                 # This is slower and less canonical, so only use it if we
                 # have to
@@ -2736,6 +2738,33 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
                 ).call_function(tx, [*args], kwargs)
             else:
                 return None
+
+        @register(torch.as_tensor)
+        def handle_torch_as_tensor(
+            self,
+            tx: "InstructionTranslatorBase",
+            *args: VariableTracker,
+            **kwargs: VariableTracker,
+        ) -> VariableTracker | None:
+            # as_tensor on a Tensor input is a passthrough that traces fine.
+            # On a sequence it constructs exactly like torch.tensor, and
+            # fake-propagating the C++ builtin would read the leaf tensors'
+            # (unallocated) data, so route it through the traceable ref.
+            data_arg = None
+            if args:
+                data_arg = args[0]
+            elif "data" in kwargs:
+                data_arg = kwargs["data"]
+
+            if (
+                data_arg is not None
+                and not data_arg.is_tensor()
+                and _contains_tensor_leaf(data_arg)
+            ):
+                return _create_internal_torch_function(
+                    torch._refs.tensor
+                ).call_function(tx, [*args], kwargs)
+            return None
 
         @register(torch._C._pop_torch_function_stack)
         def handle_pop_torch_function(
