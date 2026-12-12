@@ -49,10 +49,57 @@ jobs:
         ]}
     secrets: inherit
 
+  # GitHub cannot route a job to a specific runner, so before the shards start,
+  # run the health check on the linux.xe.xpu.dist runners and let setup-xpu take
+  # the unhealthy ones offline. This is best effort, since GitHub may give two
+  # entries to one runner, so setup-xpu still checks each test runner too.
+  linux-noble-xpu-n-py3_11-distributed-runner-health:
+    name: linux-noble-xpu-n-py3.11-distributed-runner-health
+    needs: get-label-type
+    if: github.repository_owner == 'pytorch'
+    strategy:
+      matrix:
+        # About one entry per runner in the pool
+        entry: [1, 2, 3, 4, 5, 6, 7, 8]
+      fail-fast: false
+    # A failed check only takes that runner offline, the shards still run
+    continue-on-error: true
+    timeout-minutes: 20
+    runs-on: linux.xe.xpu.dist
+    steps:
+      # The test container bind-mounts this runner's persistent workspace, so a
+      # container-owned file it leaves behind breaks checkout on this runner's
+      # next job. Each runner has its own workspace; this is not cross-runner.
+      - name: Reclaim workspace ownership
+        shell: bash
+        run: |
+          if sudo -n true 2>/dev/null; then
+            # Only rewrite what is wrong; chown -R touches every inode.
+            sudo find "${GITHUB_WORKSPACE}" \
+              \( -not -user "$(id -u)" -o -not -group "$(id -g)" \) -print0 2>/dev/null \
+              | sudo xargs -0 --no-run-if-empty chown -h "$(id -u):$(id -g)" || true
+          fi
+          # --add would append a duplicate on every job into a shared gitconfig.
+          git config --global --get-all safe.directory \
+            | grep -qxF "${GITHUB_WORKSPACE}" \
+            || git config --global --add safe.directory "${GITHUB_WORKSPACE}"
+
+      - name: Checkout PyTorch
+        uses: pytorch/pytorch/.github/actions/checkout-pytorch@main
+        with:
+          submodules: false
+          fetch-depth: 1
+
+      - name: Setup XPU
+        uses: ./.github/actions/setup-xpu
+        env:
+          TEST_CONFIG: distributed
+
   linux-noble-xpu-n-py3_11-distributed-test:
     name: linux-noble-xpu-n-py3.11-distributed
     uses: ./.github/workflows/_xpu-test.yml
-    needs: linux-noble-xpu-n-py3_11-distributed-build
+    needs: [linux-noble-xpu-n-py3_11-distributed-build, linux-noble-xpu-n-py3_11-distributed-runner-health]
+    if: ${{ !cancelled() && needs.linux-noble-xpu-n-py3_11-distributed-build.result == 'success' }}
     with:
       build-environment: ${{ needs.linux-noble-xpu-n-py3_11-distributed-build.outputs.build-environment }}
       docker-image: ${{ needs.linux-noble-xpu-n-py3_11-distributed-build.outputs.docker-image }}

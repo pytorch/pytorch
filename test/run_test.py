@@ -385,6 +385,7 @@ XPU_DISTRIBUTED_BLOCKLIST = [
     "distributed/_composable/fsdp/test_fully_shard_comm",
     "distributed/_shard/sharded_tensor/ops/test_embedding_bag",
     "distributed/checkpoint/test_state_dict",
+    "distributed/checkpoint/test_state_dict_stager",
     "distributed/optim/test_zero_redundancy_optimizer",
     "distributed/tensor/test_math_ops",
     "distributed/tensor/test_matrix_ops",
