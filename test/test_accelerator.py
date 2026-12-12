@@ -2,6 +2,7 @@
 
 import gc
 import operator
+import subprocess
 import sys
 import unittest
 from contextlib import nullcontext
@@ -10,6 +11,7 @@ import torch
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
     NoTest,
+    parametrize,
     run_tests,
     TEST_ACCELERATOR,
     TEST_MPS,
@@ -33,6 +35,161 @@ if not TEST_ACCELERATOR:
 
 
 class TestAccelerator(TestCase):
+    def test_allocator_settings_dict(self):
+        saved = torch.accelerator.get_allocator_settings()
+        saved_legacy = torch._C._accelerator_getAllocatorSettings()
+        try:
+            torch._C._accelerator_setAllocatorSettings(
+                "max_split_size_mb:64,expandable_segments:True"
+            )
+            legacy = "garbage_collection_threshold:0.5"
+            torch._C._accelerator_setAllocatorSettings(legacy)
+            settings = torch.accelerator.get_allocator_settings()
+            # A config string resets max_split_size_mb but keeps expandable_segments.
+            self.assertIsNone(settings["max_split_size_mb"])
+            self.assertTrue(settings["expandable_segments"])
+            self.assertEqual(settings["garbage_collection_threshold"], 0.5)
+
+            changes = {"max_split_size_mb": 128, "pinned_max_cached_size_mb": 64}
+            divisions = {128: 8, 256: 4, ">": 1}
+            torch.accelerator.set_allocator_settings(
+                changes | {"roundup_power2_divisions": divisions}
+            )
+            updated = torch.accelerator.get_allocator_settings()
+            rounds = updated.pop("roundup_power2_divisions")
+            self.assertEqual([rounds[mb] for mb in (64, 128, 256, 512)], [8, 8, 4, 1])
+            del settings["roundup_power2_divisions"]
+            self.assertEqual(updated, settings | changes)
+            self.assertEqual(torch._C._accelerator_getAllocatorSettings(), legacy)
+        finally:
+            torch._C._accelerator_setAllocatorSettings(saved_legacy)
+            torch.accelerator.set_allocator_settings(saved)
+        self.assertEqual(torch.accelerator.get_allocator_settings(), saved)
+
+    def test_allocator_settings_defaults(self):
+        saved = torch.accelerator.get_allocator_settings()
+        defaults = {
+            "max_split_size_mb": None,
+            "garbage_collection_threshold": 0.0,
+            "pinned_max_round_threshold_mb": None,
+            "pinned_max_cached_size_mb": None,
+        }
+        if "expandable_segments_reserve" in saved:
+            defaults.update(
+                pinned_reserve_segment_size_mb=0,
+                expandable_segments_reserve=None,
+                expandable_segments_reserve_by_class={},
+            )
+        try:
+            torch.accelerator.set_allocator_settings(defaults)
+            expected = saved | defaults
+            self.assertEqual(torch.accelerator.get_allocator_settings(), expected)
+            torch.accelerator.set_allocator_settings(expected)
+            self.assertEqual(torch.accelerator.get_allocator_settings(), expected)
+        finally:
+            torch.accelerator.set_allocator_settings(saved)
+
+    def _check_allocator_settings_error(self, settings, error, message):
+        saved = torch.accelerator.get_allocator_settings()
+        legacy = torch._C._accelerator_getAllocatorSettings()
+        with self.assertRaisesRegex(error, message):
+            torch.accelerator.set_allocator_settings(settings)
+        self.assertEqual(torch.accelerator.get_allocator_settings(), saved)
+        self.assertEqual(torch._C._accelerator_getAllocatorSettings(), legacy)
+
+    @parametrize(
+        "settings,error,message",
+        [
+            ("max_split_size_mb:128", TypeError, "dict"),
+            ({"unknown": 1}, ValueError, "unknown"),
+            ({1: 1}, TypeError, "names must be str"),
+            ({"expandable_segments": "True"}, TypeError, "expandable_segments"),
+            ({"expandable_segments": 1}, TypeError, "expandable_segments"),
+            ({"expandable_segments": object()}, TypeError, "expandable_segments"),
+            ({"max_split_size_mb": 128.5}, TypeError, "max_split_size_mb"),
+            ({"max_split_size_mb": True}, TypeError, "max_split_size_mb"),
+            ({"max_split_size_mb": -1}, ValueError, "max_split_size_mb"),
+            ({"max_split_size_mb": 2**64}, ValueError, "max_split_size_mb"),
+            ({"roundup_power2_divisions": {3: 4}}, ValueError, "power of 2"),
+            ({"roundup_power2_divisions": {128: 3}}, ValueError, "power of 2"),
+            ({"roundup_power2_divisions": {True: 4}}, TypeError, "dict keys"),
+            ({"roundup_power2_divisions": {128.0: 4}}, TypeError, "dict keys"),
+            ({"roundup_power2_divisions": [4]}, TypeError, "roundup_power2_divisions"),
+            (
+                {"max_split_size_mb": 128, "garbage_collection_threshold": 2},
+                ValueError,
+                "garbage_collection_threshold",
+            ),
+            (
+                {"garbage_collection_threshold": float("nan")},
+                ValueError,
+                "garbage_collection_threshold",
+            ),
+            (
+                {"large_segment_size_mb": 40, "max_non_split_rounding_mb": 20},
+                ValueError,
+                "max_non_split_rounding_mb",
+            ),
+        ],
+    )
+    def test_allocator_settings_dict_errors(self, settings, error, message):
+        self._check_allocator_settings_error(settings, error, message)
+
+    @unittest.skipIf(not torch.cuda.is_available(), "CUDA allocator options")
+    def test_allocator_settings_cuda_dict(self):
+        saved = torch.accelerator.get_allocator_settings()
+        changes = {
+            "release_lock_on_cudamalloc": True,
+            "pinned_reserve_segment_size_mb": 8,
+            "expandable_segments_reserve": 0.5,
+            # Class names may contain the separators of config strings.
+            "expandable_segments_reserve_by_class": {"a:b,c": "4G", "d": 0.25},
+        }
+        try:
+            torch.accelerator.set_allocator_settings(changes)
+            updated = torch.accelerator.get_allocator_settings()
+            self.assertEqual(updated, saved | changes)
+            torch.accelerator.set_allocator_settings(updated)
+            self.assertEqual(torch.accelerator.get_allocator_settings(), updated)
+        finally:
+            torch.accelerator.set_allocator_settings(saved)
+        self.assertEqual(torch.accelerator.get_allocator_settings(), saved)
+
+    @unittest.skipIf(not torch.cuda.is_available(), "CUDA allocator options")
+    @parametrize(
+        "settings,error,message",
+        [
+            ({"pinned_num_register_threads": 3}, ValueError, "register_threads"),
+            ({"expandable_segments_reserve": 0}, ValueError, "segments_reserve"),
+            ({"expandable_segments_reserve": "1_0G"}, ValueError, "segments_reserve"),
+            ({"expandable_segments_reserve": " 10G"}, ValueError, "segments_reserve"),
+            (
+                {"expandable_segments_reserve_by_class": {"a": None}},
+                TypeError,
+                "by_class",
+            ),
+            (
+                {"expandable_segments_reserve_by_class": {128: 0.5}},
+                TypeError,
+                "by_class",
+            ),
+            ({"backend": "other"}, ValueError, "backend"),
+        ],
+    )
+    def test_allocator_settings_cuda_dict_errors(self, settings, error, message):
+        self._check_allocator_settings_error(settings, error, message)
+
+    @unittest.skipIf(not torch.cuda.is_available(), "CUDA allocator options")
+    def test_allocator_settings_no_cuda_init(self):
+        script = (
+            "import torch; "
+            "torch.accelerator.set_allocator_settings("
+            "torch.accelerator.get_allocator_settings()); "
+            "print(torch._C._cuda_hasPrimaryContext(0))"
+        )
+        out = subprocess.check_output([sys.executable, "-c", script], text=True)
+        self.assertEqual(out.strip(), "False")
+
     def test_current_accelerator(self):
         self.assertTrue(torch.accelerator.is_available())
         self.assertEqual(torch.accelerator.current_accelerator().type, self.device_type)

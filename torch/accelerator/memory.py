@@ -10,6 +10,7 @@ from ._utils import _get_device_index
 __all__ = [
     "empty_cache",
     "empty_host_cache",
+    "get_allocator_settings",
     "get_memory_info",
     "max_memory_allocated",
     "max_memory_reserved",
@@ -18,7 +19,59 @@ __all__ = [
     "memory_stats",
     "reset_accumulated_memory_stats",
     "reset_peak_memory_stats",
+    "set_allocator_settings",
 ]
+
+
+def get_allocator_settings() -> dict[str, Any]:
+    r"""Return the caching allocator options in effect, including defaults.
+
+    Keys are the option names of ``PYTORCH_ALLOC_CONF``, and sizes with an
+    ``_mb`` suffix are in MiB, as there. ``None`` is an unlimited size or an
+    unset ``expandable_segments_reserve``. ``roundup_power2_divisions`` maps
+    power-of-2 sizes in MiB to division counts. Options of the current
+    :ref:`accelerator <accelerators>`'s allocator are included when its
+    backend supports them.
+
+    The result can be passed to :func:`set_allocator_settings` to restore the
+    options. Neither function initializes the accelerator.
+
+    Example::
+
+        >>> saved = torch.accelerator.get_allocator_settings()
+        >>> torch.accelerator.set_allocator_settings({"max_split_size_mb": 128})
+        >>> torch.accelerator.set_allocator_settings(saved)
+    """
+    return torch._C._accelerator_getAllocatorSettingsDict()
+
+
+def set_allocator_settings(settings: dict[str, Any]) -> None:
+    r"""Set the given caching allocator options and leave the others unchanged.
+
+    Every value is checked before any option changes. Unlike
+    ``PYTORCH_ALLOC_CONF`` strings, values are typed: a bool, an int, a float,
+    a str, ``None``, or a dict of those. The options apply to the whole process,
+    so call this while no other thread allocates or frees memory.
+    ``torch._C._accelerator_getAllocatorSettings()`` keeps returning the last
+    config string.
+
+    Args:
+        settings (dict): options with the names and value types that
+            :func:`get_allocator_settings` returns. ``roundup_power2_divisions``
+            also takes one int for every size, and its dict may have a ``">"``
+            key for the sizes above the largest one given. Reserves are
+            fractions of device memory or strings such as ``"40G"`` for GiB.
+
+    .. note::
+        Existing memory is not reallocated, and ``backend`` cannot change. On
+        CUDA, ``per_process_memory_fraction`` sets a device's memory limit when
+        its allocator is created; use
+        :func:`torch.cuda.memory.set_per_process_memory_fraction` to change the
+        limit of a device in use.
+    """
+    if not isinstance(settings, dict):
+        raise TypeError(f"settings must be a dict, got {type(settings).__name__}")
+    torch._C._accelerator_setAllocatorSettingsDict(settings)
 
 
 def empty_cache() -> None:
