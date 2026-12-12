@@ -47,6 +47,7 @@ from os.path import dirname, join
 from typing import (
     Any,
     cast,
+    get_args,
     Literal,
     NamedTuple,
     ParamSpec,
@@ -214,6 +215,11 @@ class DynamoStance:
 
 
 _stance = DynamoStance()
+# _callback_from_stance(None) for _stance, kept up to date by _set_stance. It's
+# what a disabled function installs while it runs.
+_disable_callback: DynamoCallback = None
+# Keeps _stance and _disable_callback in step when threads set the stance.
+_stance_lock = threading.Lock()
 _force_eager_nested_compile = threading.local()
 
 
@@ -233,7 +239,7 @@ def _is_eager_on_nested_compile() -> bool:
 
 
 def _set_stance(stance: DynamoStance) -> DynamoStance:
-    global _stance
+    global _stance, _disable_callback
 
     from torch._C._dynamo.eval_frame import get_eval_frame_callback
 
@@ -242,8 +248,15 @@ def _set_stance(stance: DynamoStance) -> DynamoStance:
     if callback is not False and callback is not None:
         raise RuntimeError("attempted to set_stance in a torch.compile region")
 
-    prior = _stance
-    _stance = stance
+    if stance.stance not in get_args(StanceStr):
+        valid = ", ".join(get_args(StanceStr))
+        raise RuntimeError(
+            f"invalid torch.compile stance '{stance.stance}', expected one of {valid}"
+        )
+    with _stance_lock:
+        prior = _stance
+        _stance = stance
+        _disable_callback = _callback_from_stance(None)
     return prior
 
 
@@ -1661,14 +1674,17 @@ def _make(_dynamo_fn, _dynamo_fn_name{default_params}):
             # for most stances but False (run-only) for eager_on_recompile.
             # Install only when non-None (skips the justknob-guarded
             # _maybe_set_eval_frame on the common path).
-            _dynamo_callback = _callback_from_stance(None)
+            _dynamo_callback = _disable_callback
             if _dynamo_callback is not None:
                 _maybe_set_eval_frame(_dynamo_callback)
             try:
                 # Only export needs the annotation work. Skip annotation for
-                # __torch_dispatch__ (internal detail).
+                # __torch_dispatch__ (internal detail). With no torch.compile or
+                # torch.export session running, _SESSIONS_ACTIVE skips the
+                # is_exporting() call.
                 if (
-                    torch.compiler.is_exporting()
+                    torch.compiler._SESSIONS_ACTIVE
+                    and torch.compiler.is_exporting()
                     and _dynamo_fn_name != "__torch_dispatch__"
                 ):
                     with fx_traceback.annotate(
