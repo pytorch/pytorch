@@ -14,22 +14,29 @@ import json
 import re
 import subprocess
 import sys
+import time
 from typing import Any
 
 
 def xpu_smi(errors: list[str], *args: str) -> str | None:
     cmd = f"xpu-smi {' '.join(args)}"
-    try:
-        proc = subprocess.run(
-            ["xpu-smi", *args], capture_output=True, text=True, timeout=60
-        )
-    except (OSError, subprocess.TimeoutExpired) as e:
-        errors.append(f"{cmd} failed: {e}")
-        return None
-    if proc.returncode != 0:
-        errors.append(f"{cmd} failed: {proc.stdout}{proc.stderr}")
-        return None
-    return proc.stdout
+    # Level Zero init can fail while another runner on the same host is running
+    # xpu-smi, so retry before declaring the runner unhealthy
+    for attempt in range(3):
+        if attempt:
+            time.sleep(15)
+        try:
+            proc = subprocess.run(
+                ["xpu-smi", *args], capture_output=True, text=True, timeout=60
+            )
+        except (OSError, subprocess.TimeoutExpired) as e:
+            error = f"{cmd} failed: {e}"
+            continue
+        if proc.returncode == 0:
+            return proc.stdout
+        error = f"{cmd} failed: {proc.stdout}{proc.stderr}"
+    errors.append(error)
+    return None
 
 
 def xpu_smi_json(errors: list[str], *args: str) -> Any:
