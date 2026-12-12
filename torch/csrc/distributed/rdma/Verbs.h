@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -76,6 +77,11 @@ struct DeviceAttr {
 
 TORCH_API std::vector<DeviceInfo> getDeviceList();
 
+class ProtectionDomain;
+class MemoryRegion;
+
+// Each object keeps its parent alive. close() frees the verbs object now and
+// fails while children that depend on it are still open.
 class TORCH_API Context : public std::enable_shared_from_this<Context> {
  public:
   static std::shared_ptr<Context> open(const std::string& name);
@@ -92,8 +98,11 @@ class TORCH_API Context : public std::enable_shared_from_this<Context> {
   PortAttr queryPort(uint8_t port);
   Gid queryGid(uint8_t port, int index);
   DeviceAttr queryDevice();
+  std::shared_ptr<ProtectionDomain> allocPd();
 
   abi::ibv_context* handle();
+  void addChild();
+  void removeChild();
 
  private:
   Context(std::string name, abi::ibv_context* ctx);
@@ -101,6 +110,74 @@ class TORCH_API Context : public std::enable_shared_from_this<Context> {
   const std::string name_;
   std::mutex mutex_;
   abi::ibv_context* ctx_;
+  std::atomic<int> children_{0};
+};
+
+class TORCH_API ProtectionDomain
+    : public std::enable_shared_from_this<ProtectionDomain> {
+ public:
+  ProtectionDomain(std::shared_ptr<Context> context, abi::ibv_pd* pd);
+  ~ProtectionDomain();
+  ProtectionDomain(const ProtectionDomain&) = delete;
+  ProtectionDomain& operator=(const ProtectionDomain&) = delete;
+
+  const std::shared_ptr<Context>& context() const {
+    return context_;
+  }
+  bool closed();
+  void close();
+
+  std::shared_ptr<MemoryRegion> regMr(
+      uint64_t addr,
+      size_t length,
+      unsigned int access);
+  std::shared_ptr<MemoryRegion> regDmabufMr(
+      uint64_t offset,
+      size_t length,
+      uint64_t iova,
+      int fd,
+      unsigned int access);
+
+  abi::ibv_pd* handle();
+  void addChild();
+  void removeChild();
+
+ private:
+  const std::shared_ptr<Context> context_;
+  std::mutex mutex_;
+  abi::ibv_pd* pd_;
+  std::atomic<int> children_{0};
+};
+
+class TORCH_API MemoryRegion {
+ public:
+  MemoryRegion(
+      std::shared_ptr<ProtectionDomain> pd,
+      abi::ibv_mr* mr,
+      uint64_t iova);
+  ~MemoryRegion();
+  MemoryRegion(const MemoryRegion&) = delete;
+  MemoryRegion& operator=(const MemoryRegion&) = delete;
+
+  bool closed();
+  void close();
+  // The address of the region in work requests, local and remote. For a
+  // DMA-BUF region, libibverbs sets addr() to the DMA-BUF offset instead.
+  uint64_t iova() const {
+    return iova_;
+  }
+  uint64_t addr();
+  size_t length();
+  uint32_t lkey();
+  uint32_t rkey();
+
+ private:
+  abi::ibv_mr* checked();
+
+  const std::shared_ptr<ProtectionDomain> pd_;
+  const uint64_t iova_;
+  std::mutex mutex_;
+  abi::ibv_mr* mr_;
 };
 
 } // namespace torch::distributed::rdma
