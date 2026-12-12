@@ -34,9 +34,11 @@ from unittest import mock
 
 import torch
 import torch.utils._pytree as _pytree
+from torch._dynamo.backends.registry import lookup_backend
 from torch._dynamo.decorators import mark_dynamic, mark_unbacked
 from torch._dynamo.exc import BackendCompilerFailed, InvalidBackend
 from torch._dynamo.symbolic_convert import UNNAMED_SCOPE_PREFIX
+from torch._inductor.compile_fx import compile_fx
 from torch._inductor.custom_graph_pass import CustomGraphPass
 from torch._precompile import _parse_artifact_metadata, _write_artifact, PrecompileError
 from torch._subclasses.fake_tensor import FakeTensorMode
@@ -4799,7 +4801,6 @@ import types
 from itertools import count
 
 import torch
-from torch._dynamo.aot_compile_types import GraphModuleSerializableCallable
 from torch._dynamo.backends.common import aot_autograd
 from torch._dynamo.backends.debugging import AOTEagerOutputCode
 from torch.fx.graph import _BoxedCodeGen
@@ -5018,17 +5019,6 @@ def output_code_compiler(gm, example_inputs):
 
 output_code_backend = aot_autograd(fw_compiler=output_code_compiler)
 bare_callable_aot_backend = aot_autograd(fw_compiler=lambda gm, inputs: gm.forward)
-
-
-class RecordingCallable(GraphModuleSerializableCallable):
-    def __call__(self, *args):
-        BACKEND_EVENTS.append("ran")
-        return super().__call__(*args)
-
-
-def self_serializing_backend(gm, example_inputs):
-    BACKEND_EVENTS.append("compiled")
-    return RecordingCallable(gm)
 
 
 def bare_callable_backend(gm, example_inputs):
@@ -6068,7 +6058,9 @@ class TestPrecompileDynamoCapture(TestCase):
     ):
         # Captured on x2 only; x3 is uncovered. A compiled call adds 1.
         fn = self.mod.tags_compiled
-        with self._capture(fn, backend=backend) as cap:
+        # A registered backend given as its callable is recorded by name.
+        given = backend if backend == "eager" else lookup_backend(backend)
+        with self._capture(fn, backend=given) as cap:
             cap(self.model, self.x2)
         state = os.path.join(self.dir, "state.pt")
         saved = {
@@ -6101,6 +6093,8 @@ class TestPrecompileDynamoCapture(TestCase):
             "compiled = {m.co_name for m in metrics}\n"
             "# The graph-break child frame missed its captured variant too.\n"
             "assert {'tags_compiled', 'breaking_helper'} <= compiled, compiled\n"
+            "aot = torch._dynamo.utils.counters['aot_autograd']['total']\n"
+            "assert (aot > 0) == (sys.argv[6] == 'aot_eager'), aot\n"
             "compiles = len(metrics)\n"
             "torch.testing.assert_close(f(model, x3), y3 + 1)\n"
             "assert len(metrics) == compiles, 'the serve-time compile was not reused'\n"
@@ -6122,7 +6116,7 @@ class TestPrecompileDynamoCapture(TestCase):
             "import torch\n"
             "with torch._dynamo.config.patch(nested_graph_breaks=False):\n"
         ) + textwrap.indent(script, "    ")
-        argv = [self.dir, self.artifact, self.cache, self.module_name, state]
+        argv = [self.dir, self.artifact, self.cache, self.module_name, state, backend]
         cmd = [sys.executable, "-c", script, *argv]
         env = {**os.environ, "TORCH_CACHING_PRECOMPILE": str(int(caching_precompile))}
         out = subprocess.run(cmd, capture_output=True, text=True, timeout=900, env=env)
@@ -6464,13 +6458,11 @@ class TestPrecompileDynamoCapture(TestCase):
         self.model.load_state_dict(state)
         self._serve_in_fresh_process([((self.x2,), {}, None)], grads)
 
-    _CUSTOM_BACKENDS = ["aot_eager", "output_code_backend", "self_serializing_backend"]
-
     @skipIfCrossRef
-    @parametrize("backend", _CUSTOM_BACKENDS)
+    @parametrize("backend", ["aot_eager", "output_code_backend"])
     def test_a_custom_backend_is_served_in_a_fresh_process(self, backend):
-        # A registered name, an AOTAutograd backend whose compiler returns an
-        # OutputCode, and a backend that returns a SerializableCallable.
+        # A registered name, and an AOTAutograd backend whose compiler returns
+        # an OutputCode.
         step = self.mod.step
         with self._capture(step, backend=getattr(self.mod, backend, backend)) as cap:
             y2 = cap(self.model, self.x2, scale=2.0)
@@ -6481,16 +6473,15 @@ class TestPrecompileDynamoCapture(TestCase):
         recorded = {
             "aot_eager": "aot_eager",
             "output_code_backend": "torch._dynamo.backends.common.AotAutograd",
-            "self_serializing_backend": f"{self.module_name}.self_serializing_backend",
         }
         with open(self.artifact) as f:
             self.assertIn(f"\nBACKEND = {recorded[backend]!r}\n", f.read())
         calls = [((self.x2,), {"scale": 2.0}, y2), ((self.x3,), {}, y3)]
         stdout = self._serve_in_fresh_process(calls)
-        # The serving process ran what the backend compiled, each call's two
-        # graphs, and compiled nothing.
-        ran = [] if backend == "aot_eager" else ["ran"] * 4
-        self.assertIn(f"backend events {ran}", stdout)
+        if backend != "aot_eager":
+            # The serving process ran what the backend compiled, each call's
+            # two graphs, and compiled nothing.
+            self.assertIn(f"backend events {['ran'] * 4}", stdout)
 
     @skipIfCrossRef
     @parametrize("backend", ["aot_eager", "output_code_backend"])
@@ -6524,7 +6515,9 @@ class TestPrecompileDynamoCapture(TestCase):
 
     def test_a_custom_backend_that_saves_nothing_is_refused(self):
         single = self.mod.single
-        with self.assertRaisesRegex(PrecompileError, "must go through AOTAutograd"):
+        with self.assertRaisesRegex(
+            PrecompileError, "has to compile through AOTAutograd"
+        ):
             with self._capture(single, backend=self.mod.bare_callable_backend) as cap:
                 cap(self.model, self.x2)
         self.assertFalse(os.path.exists(self.artifact))
@@ -6532,6 +6525,23 @@ class TestPrecompileDynamoCapture(TestCase):
         with self.assertRaisesRegex(BackendCompilerFailed, "return an OutputCode"):
             with self._capture(single, backend=backend) as cap:
                 cap(self.model, self.x2)
+        self.assertFalse(os.path.exists(self.artifact))
+
+    def test_inductor_graphs_are_saved_only_for_the_inductor_backend(self):
+        single = self.mod.single
+        # A backend that lowers with Inductor after work of its own.
+        with self.assertRaisesRegex(PrecompileError, "with Inductor, which precompile"):
+            with self._capture(
+                single, backend=lambda gm, xs: compile_fx(gm, xs)
+            ) as cap:
+                cap(self.model, self.x2)
+        self.assertFalse(os.path.exists(self.artifact))
+        # The registered callable is the "inductor" backend.
+        with self._capture(single, backend=lookup_backend("inductor")) as cap:
+            y2 = cap(self.model, self.x2)
+        with open(self.artifact) as f:
+            self.assertIn("\nBACKEND = 'inductor'\n", f.read())
+        self._serve_in_fresh_process([((self.x2,), {}, y2)])
 
     def test_a_dynamo_capture_validates_backend_like_torch_compile(self):
         single = self.mod.single
@@ -6543,7 +6553,7 @@ class TestPrecompileDynamoCapture(TestCase):
             self._capture(single, backend="aot_eager", mode="reduce-overhead")
         # One trace has no backend to hand its graph to.
         make_fx = MakeFxTracer()
-        for backend in ("aot_eager", self.mod.self_serializing_backend):
+        for backend in ("aot_eager", self.mod.output_code_backend):
             with self.assertRaisesRegex(ValueError, "must be 'inductor' or 'eager'"):
                 self._capture(single, backend=backend, tracer=make_fx)
 

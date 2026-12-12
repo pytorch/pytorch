@@ -12,7 +12,6 @@ from dataclasses import dataclass
 from typing import Any, Generic, TypeVar
 
 import torch
-from torch._dynamo.aot_compile_types import SerializableCallable
 from torch._dynamo.package import (
     _BackendId,
     _DynamoCacheEntry,
@@ -107,22 +106,6 @@ class EagerCacheArtifact(BackendCacheArtifact[Any]):
         return gm.forward
 
 
-class SerializableCallableCacheArtifact(BackendCacheArtifact[Any]):
-    """
-    A custom backend's compiled function that serializes itself: a
-    SerializableCallable, held as its class and the bytes its
-    serialize_compile_artifacts returned.
-    """
-
-    def __init__(self, key: str, compiled_fn: SerializableCallable) -> None:
-        data = compiled_fn.serialize_compile_artifacts(compiled_fn)
-        super().__init__(key, (type(compiled_fn), data))
-
-    def after_deserialization(self) -> Any:
-        cls, data = self.content
-        return cls.deserialize_compile_artifacts(data)
-
-
 class BypassDynamoCacheEntry(Exception):
     pass
 
@@ -131,10 +114,9 @@ class PrecompileContext:
     """
     Process-global record of what precompile compiled: the dynamo cache entries,
     keyed by their CompilePackage's source id, and the backend artifacts they
-    name (BundledAOTAutogradCacheArtifact, EagerCacheArtifact,
-    SerializableCallableCacheArtifact), keyed by backend id.
-    create_cache_entries() stitches each dynamo cache entry together with its
-    backend artifacts into a PrecompileCacheEntry, and save_to_dynamo_cache()
+    name (BundledAOTAutogradCacheArtifact, EagerCacheArtifact), keyed by backend
+    id. create_cache_entries() stitches each dynamo cache entry together with
+    its backend artifacts into a PrecompileCacheEntry, and save_to_dynamo_cache()
     writes those to DynamoCache.
     """
 

@@ -609,7 +609,8 @@ class TestDTensorCompile(torch._dynamo.test_case.TestCase):
             code._boxed_call = True
             return code
 
-        if backend == "custom":
+        custom = backend == "custom"
+        if custom:
             backend = aot_autograd(fw_compiler=compiler)
         # A captured function has to live in an importable module.
         tmp = self.enterContext(tempfile.TemporaryDirectory())
@@ -632,13 +633,14 @@ class TestDTensorCompile(torch._dynamo.test_case.TestCase):
                 double, backend=backend, **paths
             ) as cap:
                 cap(x4)
-            compiled_graphs.clear()
+            self.assertEqual(len(compiled_graphs), int(custom))
             loaded = torch.compiler.precompile.load(*paths.values())
             for x in (x4, x7):
                 out = loaded(x)
                 self.assertEqual(out.placements, x.placements)
                 self.assertEqual(out.to_local(), x.to_local() * 2)
-        self.assertEqual(compiled_graphs, [])
+        # The compiler ran at capture only.
+        self.assertEqual(len(compiled_graphs), int(custom))
 
     @unittest.skipIf(
         IS_LINUX or TEST_WITH_SLOW or TEST_XPU,
