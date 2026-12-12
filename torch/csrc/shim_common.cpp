@@ -3,7 +3,9 @@
 #include <c10/core/Device.h>
 #include <c10/core/InferenceMode.h>
 #include <c10/core/Stream.h>
+#include <c10/core/impl/VirtualGuardImpl.h>
 #include <c10/util/Exception.h>
+#include <c10/util/safe_conv.h>
 #include <torch/csrc/inductor/aoti_runtime/utils.h>
 #include <torch/csrc/inductor/aoti_torch/c/shim.h>
 #include <torch/csrc/inductor/aoti_torch/utils.h>
@@ -145,6 +147,11 @@ static StableIValue from_ivalue(
       return torch::stable::detail::_from(
           ivalue.toScalarType(), extension_build_version);
     }
+    case c10::TypeKind::StreamObjType: {
+      auto handle =
+          reinterpret_cast<StreamHandle>(new c10::Stream(ivalue.toStream()));
+      return torch::stable::detail::_from(handle, extension_build_version);
+    }
     case c10::TypeKind::DeviceObjType: {
       // Pack device type and index into StableIValue in platform-independent
       // format Lower 32 bits = device index, upper 32 bits = device type
@@ -272,6 +279,13 @@ static c10::IValue to_ivalue(
     case c10::TypeKind::ScalarTypeType: {
       return c10::IValue(torch::stable::detail::_to<c10::ScalarType>(
           stable_ivalue, extension_build_version));
+    }
+    case c10::TypeKind::StreamObjType: {
+      auto handle = torch::stable::detail::_to<StreamHandle>(
+          stable_ivalue, extension_build_version);
+      std::unique_ptr<c10::Stream> stream(
+          reinterpret_cast<c10::Stream*>(handle));
+      return c10::IValue(*stream);
     }
     case c10::TypeKind::DeviceObjType: {
       // Unpack device type and index from StableIValue
@@ -1423,6 +1437,63 @@ AOTITorchError torch_stream_native_handle(
   AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
     c10::Stream* stream_ptr = reinterpret_cast<c10::Stream*>(stream);
     *ret_native_handle = stream_ptr->native_handle();
+  });
+}
+
+AOTITorchError torch_new_stream_handle(
+    StreamHandle stream,
+    StreamHandle* ret_stream) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    const auto* source = reinterpret_cast<const c10::Stream*>(stream);
+    *ret_stream = reinterpret_cast<StreamHandle>(new c10::Stream(*source));
+  });
+}
+
+AOTITorchError torch_stream_get_device(
+    StreamHandle stream,
+    int32_t* ret_device_type,
+    int32_t* ret_device_index) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    const auto* stream_ptr = reinterpret_cast<const c10::Stream*>(stream);
+    const auto device = stream_ptr->device();
+    *ret_device_type = static_cast<int32_t>(device.type());
+    *ret_device_index = static_cast<int16_t>(device.index());
+  });
+}
+
+static c10::Device get_device(int32_t device_type, int32_t device_index) {
+  TORCH_CHECK(
+      device_type >= 0 && device_type < c10::COMPILE_TIME_MAX_DEVICE_TYPES,
+      "Invalid device type: ",
+      device_type);
+  return c10::Device(
+      static_cast<c10::DeviceType>(device_type),
+      c10::safe_conv<c10::DeviceIndex>(device_index, "DeviceIndex"));
+}
+
+AOTITorchError torch_get_stream_from_global_pool(
+    int32_t device_type,
+    int32_t device_index,
+    bool is_high_priority,
+    StreamHandle* ret_stream) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    const auto device = get_device(device_type, device_index);
+    const c10::impl::VirtualGuardImpl guard(device.type());
+    *ret_stream = reinterpret_cast<StreamHandle>(new c10::Stream(
+        guard.getStreamFromGlobalPool(device, is_high_priority)));
+  });
+}
+
+AOTITorchError torch_get_new_stream(
+    int32_t device_type,
+    int32_t device_index,
+    int32_t priority,
+    StreamHandle* ret_stream) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    const auto device = get_device(device_type, device_index);
+    const c10::impl::VirtualGuardImpl guard(device.type());
+    *ret_stream = reinterpret_cast<StreamHandle>(
+        new c10::Stream(guard.getNewStream(device, priority)));
   });
 }
 

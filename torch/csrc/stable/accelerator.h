@@ -1,8 +1,11 @@
 #pragma once
 
 #include <torch/csrc/stable/c/shim.h>
+#include <torch/csrc/stable/device_struct.h>
+#include <torch/csrc/stable/device_type.h>
 #include <torch/csrc/stable/macros.h>
 #include <torch/csrc/stable/version.h>
+#include <torch/headeronly/core/DeviceType.h>
 #include <torch/headeronly/macros/Macros.h>
 #include <torch/headeronly/util/shim_utils.h>
 
@@ -19,15 +22,6 @@ inline void delete_device_guard(void* ptr) {
 }
 
 } // namespace
-
-// This is bigger than DeviceIndex in c10/core/Device.h but it is the type we
-// can converge on in this world as DeviceIndex in libtorch is not stable.
-/**
- * @brief Device index type for stable ABI.
- *
- * Minimum compatible version: PyTorch 2.9.
- */
-using DeviceIndex = int32_t;
 
 using StreamId = int64_t; // this is from c10/core/Stream.h
 
@@ -75,17 +69,39 @@ class DeviceGuard {
   std::unique_ptr<DeviceGuardOpaque, DeleterFnPtr> guard_;
 };
 
+/**
+ * @brief A stable ABI version of c10::Stream.
+ *
+ * Copies share an opaque handle to the same stream. Destroying the last
+ * copy releases the handle. The native stream has a separate lifetime.
+ *
+ * Minimum compatible runtime: PyTorch 2.9.
+ * Build time minimum version: PyTorch 2.9.
+ */
 class Stream {
  public:
+  /// \private
   explicit Stream() = delete;
 
-  // Construct a stable::Stream from a StreamHandle
-  // Steals ownership from the StreamHandle
+  /**
+   * @brief Takes ownership of an existing stream handle.
+   *
+   * @param stream An owning handle transferred by the caller.
+   *
+   * Minimum compatible runtime: PyTorch 2.9.
+   * Build time minimum version: PyTorch 2.9.
+   */
   explicit Stream(StreamHandle stream)
       : stream_(stream, [](StreamHandle stream) {
           STABLE_TORCH_ERROR_CODE_CHECK(aoti_torch_delete_stream(stream));
         }) {}
 
+  /**
+   * @brief Returns the stream's ID on its device.
+   *
+   * Minimum compatible runtime: PyTorch 2.9.
+   * Build time minimum version: PyTorch 2.9.
+   */
   StreamId id() const {
     StreamId stream_id;
     STABLE_TORCH_ERROR_CODE_CHECK(
@@ -93,7 +109,23 @@ class Stream {
     return stream_id;
   }
 
+  /**
+   * @brief Returns the borrowed stream handle owned by this wrapper.
+   *
+   * Minimum compatible runtime: PyTorch 2.9.
+   * Build time minimum version: PyTorch 2.17.
+   */
+  StreamHandle get() const {
+    return stream_.get();
+  }
+
 #if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_13_0
+  /**
+   * @brief Returns a borrowed native stream handle from the backend.
+   *
+   * Minimum compatible runtime: PyTorch 2.13.
+   * Build time minimum version: PyTorch 2.13.
+   */
   void* nativeHandle() const {
     void* native_handle = nullptr;
     STABLE_TORCH_ERROR_CODE_CHECK(
@@ -101,6 +133,68 @@ class Stream {
     return native_handle;
   }
 #endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_13_0
+
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_17_0
+  /**
+   * @brief Returns the device associated with this stream.
+   *
+   * Device accessors and comparisons can throw if a shim fails or the
+   * extension cannot map the runtime's device type.
+   *
+   * Minimum compatible runtime: PyTorch 2.17.
+   * Build time minimum version: PyTorch 2.17.
+   */
+  Device device() const {
+    int32_t type = 0;
+    DeviceIndex index = -1;
+    STABLE_TORCH_ERROR_CODE_CHECK(
+        torch_stream_get_device(stream_.get(), &type, &index));
+    return Device(torch::stable::detail::device_type_from_shim(type), index);
+  }
+
+  /**
+   * @brief Returns the type of device associated with this stream.
+   *
+   * c10::Stream::device_type() is noexcept. This accessor can throw if the
+   * shim fails or the extension cannot map the runtime's device type.
+   *
+   * Minimum compatible runtime: PyTorch 2.17.
+   * Build time minimum version: PyTorch 2.17.
+   */
+  torch::headeronly::DeviceType device_type() const {
+    return device().type();
+  }
+
+  /**
+   * @brief Returns the index of the device associated with this stream.
+   *
+   * Minimum compatible runtime: PyTorch 2.17.
+   * Build time minimum version: PyTorch 2.17.
+   */
+  DeviceIndex device_index() const {
+    return device().index();
+  }
+
+  /**
+   * @brief Returns true if both streams have the same device and stream ID.
+   *
+   * Minimum compatible runtime: PyTorch 2.17.
+   * Build time minimum version: PyTorch 2.17.
+   */
+  bool operator==(const Stream& other) const {
+    return device() == other.device() && id() == other.id();
+  }
+
+  /**
+   * @brief Returns true if the streams differ in device or stream ID.
+   *
+   * Minimum compatible runtime: PyTorch 2.17.
+   * Build time minimum version: PyTorch 2.17.
+   */
+  bool operator!=(const Stream& other) const {
+    return !(*this == other);
+  }
+#endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_17_0
 
  private:
   std::shared_ptr<StreamOpaque> stream_;
