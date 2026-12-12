@@ -34,6 +34,7 @@ from torch._prims_common import (
     DimsType,
     elementwise_dtypes,
     ELEMENTWISE_TYPE_PROMOTION_KIND,
+    get_computation_dtype,
     make_contiguous_strides_for,
     NumberType,
     suggest_memory_format,
@@ -370,16 +371,26 @@ if torch.distributed.is_available():
 
 
 @register_decomposition([aten.lerp.Scalar])
-def _lerp_scalar(start: torch.Tensor, end: torch.Tensor, weight: float) -> torch.Tensor:
+def _lerp_scalar(
+    start: torch.Tensor, end: torch.Tensor, weight: NumberType
+) -> torch.Tensor:
     # Decompose into sub + add(alpha=weight) so that the add lowering emits FMA,
     # matching eager CUDA's dual-formula (see aten/src/ATen/native/Lerp.h).
     # Convert end to start's memory format so the output preserves start's layout,
     # matching eager TensorIterator behavior.
+    if start.is_complex():
+        return NotImplemented
     fmt = suggest_memory_format(start)
     if fmt != torch.contiguous_format:
         end = end.contiguous(memory_format=fmt)
     diff = end - start
-    if weight >= 0.5 or weight <= -0.5:
+    # Eager rounds the weight to the compute dtype before it picks a formula,
+    # see weight.to<opmath_t>() in aten/src/ATen/native/cuda/Lerp.cu.
+    if isinstance(weight, complex) and weight.imag == 0:
+        weight = weight.real
+    if isinstance(weight, float):
+        weight = round_scalar_to_dtype(weight, get_computation_dtype(start.dtype))
+    if abs(weight) >= 0.5:
         return torch.add(end, diff, alpha=-(1.0 - weight))
     return torch.add(start, diff, alpha=weight)
 

@@ -15835,6 +15835,19 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         self.common(fn0, [torch.rand(10, 3, 10), torch.rand(3, 10, 10)])
         self.common(fn1, [torch.rand(3, 10, 10), torch.rand(3, 10, 10)])
 
+    def test_lerp_complex(self):
+        def fn(start, end, real_start, real_end):
+            return (
+                torch.lerp(start, end, 0.4j),
+                torch.lerp(start, end, 1.2 + 0.1j),
+                torch.lerp(start, end, 0.9),
+                torch.lerp(real_start, real_end, 0.9 + 0j),
+            )
+
+        start = torch.randn(64, dtype=torch.complex64)
+        end = torch.randn(64, dtype=torch.complex64)
+        self.common(fn, (start, end, torch.randn(64), torch.randn(64)))
+
     def test_lerp_bf16_weight_cast(self):
         def fn(x, y, w):
             return x.lerp_(y, w.to(x.dtype))
