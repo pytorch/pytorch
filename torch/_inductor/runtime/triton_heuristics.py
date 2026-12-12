@@ -3055,15 +3055,20 @@ class CachingAutotuner(KernelInterface):
             if not callable(runner):
                 return None
             kernel = runner.__self__
-            # compile-on-one-rank kernels keep their loaded handles per device, so
-            # kernel.function is None; the fast launcher binds a single device's
-            # function pointer, so fall back to the per-device static launcher.
-            if getattr(kernel, "device_agnostic", False):
-                return None
             if getattr(kernel, "global_scratch_size", 0):
                 return None
-            # A raw CUfunction on CUDA/HIP, the loaded kernel's capsule on XPU.
-            kernel_function = kernel.function
+            fallback = {}
+            if getattr(kernel, "device_agnostic", False):
+                # compile-on-one-rank kernels keep their loaded handles per device.
+                # Bind the current device's; the launcher checks the context on
+                # every launch and calls kernel.run under any other one.
+                if self.device_props.type != "cuda" or torch.version.hip:
+                    return None
+                kernel_function = kernel.functions.get(kernel._current_device())
+                fallback = {"fallback": runner}
+            else:
+                # A raw CUfunction on CUDA/HIP, the loaded kernel's capsule on XPU.
+                kernel_function = kernel.function
             num_warps = kernel.num_warps
             shared = 0 if kernel.uses_static_lds else kernel.shared
             arg_tys = kernel.arg_tys
@@ -3081,9 +3086,8 @@ class CachingAutotuner(KernelInterface):
 
             # Only launchers with supports_launch_pdl take the trailing launch_pdl flag.
             launch_pdl = (True,) if kernel.launch_pdl else ()
-            fast_runner = fast_launcher_cls(
-                kernel_function, num_warps, shared, arg_tys, n_scratch, *launch_pdl
-            )
+            args = (kernel_function, num_warps, shared, arg_tys, n_scratch)
+            fast_runner = fast_launcher_cls(*args, *launch_pdl, **fallback)
 
             new_globals = {**launcher.__globals__, "runner": fast_runner}
             new_launcher = types.FunctionType(
