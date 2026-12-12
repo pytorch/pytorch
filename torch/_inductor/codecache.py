@@ -1905,6 +1905,13 @@ class FxGraphHashDetails:
                 )
             }
 
+        # partitioned_scatter adds a guard on the sizes only where Dynamo can
+        # recompile the graph for it, and a hit installs the guards of the
+        # cached graph again.
+        from torch._inductor.fx_passes.reduced_atomic_contention import guard_cache_key
+
+        self.partitioned_scatter_guards = guard_cache_key(device_types)
+
     # This is mainly added to handle these two inductor configs, which are (unfortunately)
     # sometimes cache safe:
     # - _pre_fusion_custom_pass

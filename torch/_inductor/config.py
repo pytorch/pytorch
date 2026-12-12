@@ -1564,23 +1564,63 @@ _fuse_ddp_communication_passes: list[Callable[..., None] | str] = [
 _micro_pipeline_tp: bool = False
 
 
+def _partitioned_scatter_cuda() -> bool:
+    """CUDA builds take the CUDA tuning of partitioned_scatter, measured on
+    B200. ROCm and other builds keep the tuning of MI300."""
+    return torch.version.cuda is not None and not torch.version.hip
+
+
+def _partitioned_scatter_enabled_default() -> bool | None:
+    value = os.environ.get("TORCHINDUCTOR_PARTITIONED_SCATTER_ENABLED")
+    if value is not None:
+        return value == "1"
+    if torch.version.hip:
+        return True
+    return None if _partitioned_scatter_cuda() else False
+
+
 # Enable/disable partitioned scatter optimization for atomic add kernels.
 # Improves kernel performance for high-contention accumulating scatters
 # (index_put, index_add, scatter_add, scatter_reduce) at the cost of
-# temporary memory for expanded partition buffers.
-_partitioned_scatter_default = "1" if torch.version.hip else "0"
-partitioned_scatter_enabled = (
-    os.environ.get(
-        "TORCHINDUCTOR_PARTITIONED_SCATTER_ENABLED", _partitioned_scatter_default
-    )
-    == "1"
-)
+# temporary memory for expanded partition buffers. True rewrites the scatters
+# on every accelerator and False on none. None, the default on CUDA builds,
+# rewrites only the scatters on CUDA devices of compute capability 10.0 or
+# later, where the CUDA tuning was measured. With True, the other CUDA GPUs get
+# that tuning too. Large outputs with uniform indices run slower than with the
+# pass off: up to 1.4x on B200, 1.7x on A100 and 2.8x on H100. ROCm builds
+# default to True and other builds to False. On CUDA builds, a scatter with
+# dynamic sizes can add a guard and so a recompile (see
+# partitioned_scatter_max_buffer_mib); False turns the pass off, and with it
+# the guard.
+partitioned_scatter_enabled: bool | None = _partitioned_scatter_enabled_default()
 
 # Power-of-2 bounds for num_partitions (bitwise AND partition assignment requires pow2).
 # Capped at 64: contention relief saturates before that while the expanded buffer keeps
 # growing, and P=128 measured slower than P=64 at every contention level on MI308X.
+# CUDA: 16. On B200, 16 partitions of an [8192, 128] fp32 output with skewed indices
+# run 1.4x faster than 64. On CUDA builds, a static output of at most 32 KiB per copy
+# can take up to 64 partitions, also where max_partitions is lower: on B200, a 1-D
+# index_add into 64 slots runs 2x faster with 64 partitions than with 16.
 partitioned_scatter_min_partitions: int = 2
-partitioned_scatter_max_partitions: int = 64
+partitioned_scatter_max_partitions: int = 16 if _partitioned_scatter_cuda() else 64
+
+# CUDA builds: the most memory, in MiB, that the copies of the output of one
+# rewritten scatter take. A scatter is rewritten only where min_partitions
+# copies fit, and takes as many partitions as fit, up to max_partitions.
+# With dynamic sizes, one guard on three conditions decides the rewrite for all
+# the calls of a graph: min_partitions copies fit this cap, the writes reach
+# partitioned_scatter_min_index_size, and the writes per slot reach
+# partitioned_scatter_min_contention_ratio. Dynamo recompiles the graph for a
+# call on the other side of the guard. Where the sizes, or their declared
+# ranges, are all on one side, no guard is needed. Where Dynamo may not
+# recompile the frame (error_on_recompile, or half of recompile_limit used),
+# or a strict mark_dynamic(min=, max=) range crosses the conditions, there is
+# no guard either: the gates read the size hints, and each call picks its
+# partitions. To avoid the recompile (after warm-up, a fail_on_recompile
+# stance raises on it, and an eager_on_recompile stance runs the call
+# eagerly), keep all the sizes of a model on one side of the three
+# conditions, or set partitioned_scatter_enabled=False.
+partitioned_scatter_max_buffer_mib: int = 512
 
 # Skip ops with fewer writes than this — small scatters don't generate meaningful contention.
 partitioned_scatter_min_index_size: int = 4096
@@ -1593,8 +1633,11 @@ partitioned_scatter_min_index_size: int = 4096
 # slower scatter kernel (atomics over P copies lose cache residency), whether or not
 # contention was actually relieved. Assumes indices spread uniformly over all slots;
 # the real distribution is a runtime property, so concentrated indices are
-# under-estimated here.
-partitioned_scatter_min_contention_ratio: float = 4.0
+# under-estimated here. CUDA: 128. On B200, the rewrite of a [50000, 64] fp32
+# output at 20 writes per slot runs 3x slower than the scatter.
+partitioned_scatter_min_contention_ratio: float = (
+    128.0 if _partitioned_scatter_cuda() else 4.0
+)
 
 # GPU memory reserved for state invisible to the FX profile: CUDA driver context,
 # PyTorch caching allocator pool, and kernel scratch (cuBLAS/Triton). Subtracted from
