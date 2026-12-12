@@ -12,7 +12,6 @@ import warnings
 from dataclasses import dataclass, field
 from typing import Any
 
-import torch
 from torch import distributed as dist
 from torch.distributed.checkpoint._hf_utils import (
     _gen_file_name,

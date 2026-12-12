@@ -379,12 +379,10 @@ class TestConsolidateHFSafeTensorsDtypes(TestCase):
         consolidate_safetensors_files(
             input_dir,
             output_dir,
-            fqn_to_index_mapping={name: 1 for name in expected},
+            fqn_to_index_mapping=dict.fromkeys(expected, 1),
         )
 
-        loaded = load_file(
-            os.path.join(output_dir, "model-00001-of-00001.safetensors")
-        )
+        loaded = load_file(os.path.join(output_dir, "model-00001-of-00001.safetensors"))
 
         self.assertEqual(loaded, expected)
 
