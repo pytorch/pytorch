@@ -2559,6 +2559,7 @@ class CUDAGraphTreeManager:
         # mod2(mod1(x)).sum().backward()
 
         self.running_forwards_with_pending_backwards = False
+        self.backward_graph_task_id = -1
         self.mode: CompilationMode | None = None
 
         self.disable_invalidate_aliases = (
@@ -2580,13 +2581,14 @@ class CUDAGraphTreeManager:
         if self.mode == CompilationMode.FORWARD:
             self.running_forwards_with_pending_backwards = True
         elif self.mode == CompilationMode.BACKWARD:
-            self.running_forwards_with_pending_backwards = False
+            self.set_to_running_backward()
 
         return out
 
     def set_to_running_backward(self) -> None:
         self.running_forwards_with_pending_backwards = False
         self.mode = CompilationMode.BACKWARD
+        self.backward_graph_task_id = torch._C._current_graph_task_id()
 
     def _get_cuda_graph_recorded_tensor_checker(self) -> Callable[[Tensor], bool]:
         return (
@@ -3086,7 +3088,14 @@ class CUDAGraphTreeManager:
         if self.user_invoked_mark_step():
             return True
 
+        if self.in_running_backward_graph_task():
+            return False
+
         return not self.running_forwards_with_pending_backwards
+
+    def in_running_backward_graph_task(self) -> bool:
+        graph_task_id = torch._C._current_graph_task_id()
+        return graph_task_id != -1 and graph_task_id == self.backward_graph_task_id
 
     def in_new_torch_compile_invocation(
         self, curr_generation: int | None = None
@@ -3277,6 +3286,7 @@ class CUDAGraphTreeManager:
         if (
             function_id in self.warned_functions
             or not self.in_new_torch_compile_invocation()
+            or self.in_running_backward_graph_task()
         ):
             return
 
