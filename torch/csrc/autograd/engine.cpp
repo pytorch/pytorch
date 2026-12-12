@@ -746,6 +746,15 @@ void GraphTask::mark_as_completed_and_run_post_processing() {
     return;
   }
 
+  auto clear_final_callbacks = [&]() {
+    std::vector<std::function<void()>> callbacks_to_destroy;
+    {
+      std::lock_guard<std::mutex> cb_lock(final_callbacks_lock_);
+      callbacks_to_destroy = std::move(final_callbacks_);
+      final_callbacks_.clear();
+    }
+  };
+
   try {
     // Run post processing, before marking the future as complete.
     // Drop lock prior to completing, to avoid holding across callbacks.
@@ -757,9 +766,12 @@ void GraphTask::mark_as_completed_and_run_post_processing() {
     // Need to unlock before we call markCompleted to avoid holding locks
     // when the callbacks are called.
     lock.unlock();
+    clear_final_callbacks();
     future_result_->markCompleted(vars);
   } catch (std::exception&) {
-    future_result_->setErrorIfNeeded(std::current_exception());
+    auto eptr = std::current_exception();
+    clear_final_callbacks();
+    future_result_->setErrorIfNeeded(eptr);
   }
 }
 
