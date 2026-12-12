@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import unittest
 import unittest.mock
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -33,7 +34,19 @@ from torch.testing._internal.common_utils import (
     getRocmVersion, TemporaryFileName, sanitize_pytest_xml, set_cwd, add_skip_condition, check_if_enable, lazy_skip_if, skip_reason_at_collection,
     HardwareClassification,
 )
-from torch.testing._internal.common_cuda import _get_torch_rocm_version, has_device_side_assert
+from torch.testing._internal.common_cuda import (
+    SM100OrLater,
+    SM120OrLater,
+    SM53OrLater,
+    SM60OrLater,
+    SM70OrLater,
+    SM75OrLater,
+    SM80OrLater,
+    SM89OrLater,
+    SM90OrLater,
+    _get_torch_rocm_version,
+    has_device_side_assert,
+)
 from torch.testing._internal.common_device_type import \
     (PYTORCH_TESTING_DEVICE_EXCEPT_FOR_KEY, PYTORCH_TESTING_DEVICE_ONLY_FOR_KEY, dtypes,
      get_device_type_test_bases, instantiate_device_type_tests, onlyCPU, onlyCUDA, onlyNativeDeviceTypes,
@@ -4432,6 +4445,14 @@ class TestImports(TestCase):
                            "torch._inductor.runtime.triton_helpers",  # depends on triton
                            "torch._native.flydsl.intrinsics",  # depends on flydsl
                            "torch._native.cutedsl",  # depends on cutlass
+                           'torch._native.ops.pointwise.kernel',
+                           'torch._native.ops.pointwise.ops',
+                           'torch._native.ops.pointwise.tma',
+                           'torch._native.ops.pointwise.transpose_copy',
+                           'torch._native.ops.pointwise.transpose_tma',
+                           'torch._native.ops.pointwise._packing',
+                           'torch._native.ops.pointwise._transpose',
+                           'torch._native.ops.rng.cutedsl_kernels',
                            "torch._native.ops.reductions.traits",  # depends on cutlass
                            "torch._native.ops.bmm_outer_product.triton_kernels",  # depends on triton
                            "torch._native.ops.foreach_mm",  # depends on nvmath-python, cuda-python
@@ -4941,11 +4962,29 @@ class TestHardwareClassifications(TestCase):
                 self.assertEqual(ran, {"test_cuda", "test_unclassified"}, output)
 
 
+@unittest.skipUnless(TEST_WITH_ROCM, "ROCm only")
+class TestSMOrLater(TestCase):
+    def test_sm_or_later_is_nvidia_only(self):
+        # On ROCm, get_device_capability() is a gfx version, not an SM number.
+        flags = (
+            SM53OrLater,
+            SM60OrLater,
+            SM70OrLater,
+            SM75OrLater,
+            SM80OrLater,
+            SM89OrLater,
+            SM90OrLater,
+            SM100OrLater,
+            SM120OrLater,
+        )
+        for flag in flags:
+            self.assertFalse(bool(flag))
+
+
 instantiate_device_type_tests(TestOpInfoSampleFunctions, globals(), allow_xpu=True)
 instantiate_parametrized_tests(TestImports)
 
 
-@unittest.skipIf(IS_WINDOWS, "dynamo test failures are not looked up on Windows")
 class TestDynamoTestFailuresDir(TestCase):
     def test_found_from_working_directory(self):
         # pytest-xdist workers of an installed build have neither a local
