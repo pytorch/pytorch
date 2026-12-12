@@ -151,6 +151,7 @@ def _capture_config(
     lowers_kernels: bool,
     inductor_pins: Mapping[str, bool] | None = None,
     tunes_at_replay: bool = False,
+    custom_backend: bool = False,
 ) -> Iterator[None]:
     """The compiler configuration a multi-graph capture's calls run under.
 
@@ -196,6 +197,10 @@ def _capture_config(
     ``inductor_pins`` are the Inductor settings a session reads once, when it
     is created, and holds every captured call to; ``tunes_at_replay`` is
     decided then too.
+    A ``custom_backend`` (neither Inductor nor eager) saves through the
+    AOTAutograd cache whatever its compilers are (``force_autograd_cache``), as
+    under ``torch._dynamo.aot_compile``: AOTAutograd otherwise consults the
+    cache only for Inductor's compilers.
 
     Every scope patches and restores for itself: ``config.patch`` is re-entrant
     and per-thread, so nested scopes unwind in order and a worker thread sees
@@ -226,6 +231,8 @@ def _capture_config(
     # the capture is short one backend, so raise where the pickle fails instead.
     if torch._dynamo.config.strict_precompile:
         functorch_patch["strict_autograd_cache"] = True
+    if custom_backend:
+        functorch_patch["force_autograd_cache"] = True
     import torch._inductor.config as inductor_config
 
     # TODO: drop the bundled_autotune_remote_cache patch once
