@@ -7,6 +7,7 @@ from unittest import skipIf as skipif
 import torch
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
+    onlyCPU,
     ops,
     skip,
     skipOps,
@@ -68,6 +69,21 @@ _fwd_grad_all = {
 @unMarkDynamoStrictTest
 class TestFwdGradients(TestGradients):
     hw_classification = HardwareClassification.ACCELERATOR
+
+    # Start with deterministic, known-good CPU operators. Broader backend and
+    # boundary-sample coverage should be added with separately validated expectations.
+    @onlyCPU
+    @skipOps(_fwd_grad_all)
+    @_gradcheck_ops(
+        [
+            op
+            for op in op_db
+            if op.supports_forward_ad and op.name in {"exp", "sin", "tanh"}
+        ]
+    )
+    def test_fn_fwgrad_fwgrad(self, device, dtype, op):
+        self._skip_helper(op, device, dtype)
+        self._check_helper(device, dtype, op, op.get_op(), "fwgrad_fwgrad")
 
     # Test that forward-over-reverse gradgrad is computed correctly
     @skipOps(
