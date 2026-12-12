@@ -3020,7 +3020,10 @@ def _build_multigraph_python_source(
         "# base64(pickle) of the backend artifacts the frames call by name: the"
     )
     buf.writeline(
-        "# bundled AOTAutograd entries (inductor) or the captured fx graphs (eager)."
+        "# bundled AOTAutograd entries (inductor) or the captured fx graphs (eager);"
+    )
+    buf.writeline(
+        "# a custom backend's are either, or its SerializableCallable's bytes."
     )
     buf.writeline("# " + "=" * 70)
     buf.writeline(f"_BACKENDS = {_b64(dict(backends))!r}")
@@ -4089,7 +4092,10 @@ def capture(
     backend callable. The artifact carries what the backend compiled, so the
     backend has to compile through AOTAutograd, with compilers that return an
     ``OutputCode`` (``aot_autograd(fw_compiler=...)``): its graphs are saved
-    through the AOTAutograd cache.
+    through the AOTAutograd cache. A backend that returns a
+    ``torch._dynamo.aot_compile_types.SerializableCallable`` instead is saved
+    through its own ``serialize_compile_artifacts``, and its class has to be
+    importable where the artifact is loaded.
     A backend that returns any other callable (a wrapper around the AOTAutograd
     one included), or whose compilers return Inductor's compiled graph without
     the backend being ``"inductor"``, raises
