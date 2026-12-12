@@ -46,6 +46,7 @@ from torch.fx.experimental.symbolic_shapes import (
     guard_scalar,
     GuardOnDataDependentSymNode,
     has_free_symbols,
+    has_free_unbacked_symbols,
     is_symbolic,
     statically_known_true,
     sym_eq,
@@ -77,6 +78,7 @@ from ..utils import (
     get_fake_value,
     get_real_value,
     guard_if_dyn,
+    has_torch_function,
     object_has_getattribute,
     product,
     proxy_args_kwargs,
@@ -2121,6 +2123,136 @@ class TensorVariable(VariableTracker):
     def method___index__(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         return self.nb_index_impl(tx)
 
+    @staticmethod
+    def _valid_index_int(
+        vt: VariableTracker,
+        allow_none: bool = False,
+        allow_unbacked: bool = True,
+        bounds: tuple[int, int] | None = (-(1 << 63), 1 << 63),
+    ) -> VariableTracker | None:
+        """Validate a realized int/SymInt index without installing guards."""
+        e = vt.realize()
+        if isinstance(e, ConstantVariable):
+            v = e.value
+            if type(v) in (int, bool):
+                return e if bounds is None or bounds[0] <= v < bounds[1] else None
+            return e if v is None and allow_none else None
+        if isinstance(e, SymNodeVariable) and e.python_type() is int:
+            s = e.sym_num
+            if not allow_unbacked and has_free_unbacked_symbols(s):
+                return None
+            if isinstance(s, torch.SymInt) and s.node.is_nested_int():
+                return None
+            hint = getattr(s.node, "hint", None) if isinstance(s, torch.SymInt) else s
+            if bounds and type(hint) is int and not (bounds[0] <= hint < bounds[1]):
+                return None
+            return e
+        return None
+
+    def _decompose_unbacked_tuple_getitem(
+        self, tx: "InstructionTranslatorBase", index: VariableTracker
+    ) -> VariableTracker | None:
+        """Peel unbacked slices/selects via getitem to bind offset and check bounds."""
+        if self.ndim is None or self.is_nested:
+            return None
+        if isinstance(self, NumpyNdarrayVariable):
+            return None
+        index = index.realize()
+        if not isinstance(index, variables.TupleVariable) or len(index.items) <= 1:
+            return None
+        if type(index) not in (variables.TupleVariable, SizeVariable):
+            return None
+        bso = torch.fx.experimental._config.backed_size_oblivious
+        has_sym = has_free_symbols if bso else has_free_unbacked_symbols
+        items: list[VariableTracker] = []
+        dims: list[int] = []
+        peel_idx: int | None = None
+        ellipsis_idx: int | None = None
+        last_non_noop = -1
+        has_advanced = False
+        # Single left-to-right pass matching proxy_args_kwargs realization order.
+        for idx, raw in enumerate(index.items):
+            item = raw.realize()
+            if has_torch_function(item):
+                return None
+            items.append(item)
+            if item.is_constant_none():
+                dims.append(0)
+            elif isinstance(item, ConstantVariable) and item.value is Ellipsis:
+                if ellipsis_idx is not None:
+                    return None
+                ellipsis_idx = idx
+                dims.append(0)
+            elif isinstance(item, ConstantVariable) and type(item.value) is bool:
+                has_advanced = True
+                dims.append(0)
+            elif self._valid_index_int(item) is not None:
+                if peel_idx is None and isinstance(item, SymNodeVariable):
+                    if has_sym(item.sym_num):
+                        peel_idx = idx
+                last_non_noop = idx
+                dims.append(1)
+            elif isinstance(item, variables.SliceVariable):
+                bounds: list[VariableTracker] = []
+                for raw_b, lim in zip(item.items, (None, None, (1, 1 << 63))):
+                    b = self._valid_index_int(raw_b, allow_none=True, bounds=lim)
+                    if b is None:
+                        return None
+                    bounds.append(b)
+                start, stop, step = bounds
+                if peel_idx is None and isinstance(start, SymNodeVariable):
+                    if has_sym(start.sym_num):
+                        peel_idx = idx
+                if not (
+                    start.is_constant_none()
+                    and stop.is_constant_none()
+                    and (step.is_constant_none() or step.is_constant_match(1))
+                ):
+                    last_non_noop = idx
+                dims.append(1)
+            elif isinstance(item, TensorVariable):
+                has_advanced = True
+                if item.dtype in (torch.bool, torch.uint8) and item.ndim is not None:
+                    dims.append(item.ndim)
+                elif item.dtype in (torch.int64, torch.int32):
+                    dims.append(1)
+                else:
+                    return None
+            elif (
+                isinstance(item, variables.BaseListVariable)
+                and type(item)
+                in (variables.ListVariable, variables.TupleVariable, SizeVariable)
+                and all(
+                    self._valid_index_int(v, allow_unbacked=False) is not None
+                    for v in item.items
+                )
+            ):  # List indices with unbacked SymInts fail tensor creation.
+                has_advanced = True
+                dims.append(1)
+            else:
+                return None
+        if peel_idx is None:
+            return None
+        specified = sum(dims)
+        if specified > self.ndim or not (has_advanced or last_non_noop > peel_idx):
+            return None
+        if ellipsis_idx is not None:
+            dims[ellipsis_idx] = self.ndim - specified
+        from .builder import wrap_fx_proxy
+
+        full = variables.SliceVariable([ConstantVariable.create(None)] * 3)
+        item = items[peel_idx]
+        step_idx = variables.TupleVariable([full] * sum(dims[:peel_idx]) + [item])
+        step_proxy = tx.output.create_proxy(
+            "call_function", operator.getitem, *proxy_args_kwargs([self, step_idx], {})
+        )
+        out = wrap_fx_proxy(tx, step_proxy)
+        if not isinstance(out, TensorVariable):
+            raise AssertionError(type(out))
+        mid = [] if isinstance(item, SymNodeVariable) else [full]
+        rem = variables.TupleVariable(items[:peel_idx] + mid + items[peel_idx + 1 :])
+        return out.method___getitem__(tx, rem)
+
     def method___getitem__(
         self,
         tx: "InstructionTranslatorBase",
@@ -2128,6 +2260,11 @@ class TensorVariable(VariableTracker):
         **kwargs: VariableTracker,
     ) -> VariableTracker:
         from .builder import wrap_fx_proxy
+
+        if not kwargs and len(args) == 1:
+            decomposed = self._decompose_unbacked_tuple_getitem(tx, args[0])
+            if decomposed is not None:
+                return decomposed
 
         if isinstance(args[0], SymNodeVariable):
             # Standard indexing will force specialization due to
