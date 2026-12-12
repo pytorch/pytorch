@@ -2,7 +2,9 @@
 # mypy: allow-untyped-defs
 import contextlib
 import inspect
+import logging
 import os
+import threading
 import warnings
 from concurrent.futures import Future
 from dataclasses import dataclass
@@ -217,6 +219,23 @@ class AsyncSaveResponse:
     upload_completion: Future[None]
 
 
+logger = logging.getLogger()
+
+# Held from the start of an async save until its upload finishes, so a
+# process runs one async save at a time and every rank issues the saves'
+# collectives in the same order.
+_ASYNC_SAVE_LOCK = threading.Lock()
+
+
+@_dcp_method_logger(log_exceptions=True)
+def _wait_for_previous_async_save() -> None:
+    if not _ASYNC_SAVE_LOCK.acquire(blocking=False):
+        logger.info(
+            "Waiting for the previous async_save to finish uploading before starting this one."
+        )
+        _ASYNC_SAVE_LOCK.acquire()
+
+
 @_dcp_method_logger(log_exceptions=True)
 def async_save(
     state_dict: STATE_DICT_TYPE,
@@ -232,6 +251,11 @@ def async_save(
 ) -> Future | AsyncSaveResponse:
     """Asynchronous version of ``save``. This code first de-stages the state_dict on to the
     staging storage (defaults to CPU memory), and then calls the `save` in a separate thread.
+
+    A process runs one async save at a time: if an earlier ``async_save`` has
+    not finished uploading, this call blocks until it has, before calling
+    ``state_dict()`` on any ``Stateful`` objects or staging. This applies to
+    both thread and process mode, and to saves on different process groups.
 
     .. warning::
         This feature is experimental and subject to change.
@@ -320,8 +344,6 @@ def async_save(
             )
             owned_async_stager = async_stager
 
-    state_dict = _stateful_to_state_dict(state_dict)
-
     owned_async_stager_closed = False
 
     def maybe_close_owned_async_stager() -> None:
@@ -334,10 +356,14 @@ def async_save(
     def stage_state_dict() -> Future[STATE_DICT_TYPE] | STATE_DICT_TYPE:
         return async_stager.stage(state_dict)
 
+    _wait_for_previous_async_save()
     with contextlib.ExitStack() as stack:
+        stack.callback(_ASYNC_SAVE_LOCK.release)
         if owned_async_stager is not None:
             stack.callback(maybe_close_owned_async_stager)
 
+        # Stateful.state_dict() can run collectives, so it runs under the lock.
+        state_dict = _stateful_to_state_dict(state_dict)
         staging_future_or_state_dict = stage_state_dict()
 
         upload_executor: _AsyncCheckpointExecutor = (
@@ -358,8 +384,9 @@ def async_save(
 
         if owned_async_stager is not None:
             upload_future.add_done_callback(lambda _: maybe_close_owned_async_stager())
-            # in the success path transfer cleanup ownership to the upload future
-            stack.pop_all()
+        upload_future.add_done_callback(lambda _: _ASYNC_SAVE_LOCK.release())
+        # in the success path transfer cleanup ownership to the upload future
+        stack.pop_all()
 
     if isinstance(staging_future_or_state_dict, Future):
         staging_future = staging_future_or_state_dict
