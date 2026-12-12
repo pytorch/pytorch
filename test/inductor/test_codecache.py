@@ -92,6 +92,7 @@ from torch.compiler._cache import (
 )
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from torch.testing._internal.common_cuda import (
+    PLATFORM_SUPPORTS_INDUCTOR_GPU_CODEGEN,
     SM80OrLater,
     TEST_MULTIGPU,
     with_tf32_off,
@@ -102,6 +103,7 @@ from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     IS_FBCODE,
     IS_SANDCASTLE,
+    IS_WINDOWS,
     parametrize,
     skipIfCppFakeTensor,
     skipIfWindowsXPU,
@@ -249,7 +251,11 @@ class TestCacheKeyStrategy(TestCase):
 
         fake_strategy = FakeStrategy()
         device_properties = types.SimpleNamespace(
-            name="test-gpu", gcnArchName="test-gcn"
+            name="test-gpu",
+            gcnArchName="test-gcn",
+            major=10,
+            minor=3,
+            multi_processor_count=152,
         )
 
         CacheBase.get_system.cache_clear()
@@ -275,11 +281,37 @@ class TestCacheKeyStrategy(TestCase):
         self.assertEqual(
             fake_strategy.value,
             {
-                "device": {"name": "test-gpu"},
+                "device": {"name": "sm_103-152"},
                 "version": {"triton": None, "cuda": "test-cuda"},
             },
         )
         self.assertTrue(fake_strategy.sort_keys)
+
+    def test_cache_base_get_system_ignores_cuda_product_name(self):
+        def system_hash(name, multi_processor_count):
+            properties = types.SimpleNamespace(
+                name=name,
+                major=10,
+                minor=3,
+                multi_processor_count=multi_processor_count,
+            )
+            CacheBase.get_system.cache_clear()
+            with (
+                mock.patch("torch._inductor.runtime.triton_compat.HAS_TRITON", False),
+                mock.patch.object(torch.cuda, "current_device", return_value=0),
+                mock.patch.object(
+                    torch.cuda, "get_device_properties", return_value=properties
+                ),
+                mock.patch.object(torch.version, "cuda", "test-cuda"),
+            ):
+                return CacheBase.get_system()["hash"]
+
+        try:
+            base = system_hash("NVIDIA GB300", 152)
+            self.assertEqual(system_hash("NVIDIA GB300 Max-Q", 152), base)
+            self.assertNotEqual(system_hash("NVIDIA GB300", 148), base)
+        finally:
+            CacheBase.get_system.cache_clear()
 
     def test_device_interface_cache_system_info(self):
         self.assertIsNone(DeviceInterface.get_cache_system_info())
@@ -297,7 +329,13 @@ class TestCacheKeyStrategy(TestCase):
                 cls.calls += 1
                 return cls.info
 
-        fake_properties = types.SimpleNamespace(name="test-gpu", gcnArchName="test-gcn")
+        fake_properties = types.SimpleNamespace(
+            name="test-gpu",
+            gcnArchName="test-gcn",
+            major=10,
+            minor=3,
+            multi_processor_count=152,
+        )
         CacheBase.get_system.cache_clear()
         try:
             with (
@@ -339,7 +377,7 @@ class TestCacheKeyStrategy(TestCase):
                 self.assertEqual(
                     first_payload,
                     {
-                        "device": {"name": "test-gpu"},
+                        "device": {"name": "sm_103-152"},
                         "version": {"triton": None, "cuda": "test-cuda"},
                         "device_interfaces": {"fake": {"runtime": "1"}},
                     },
@@ -352,7 +390,7 @@ class TestCacheKeyStrategy(TestCase):
                     base["hash"],
                     SYSTEM_CACHE_KEY_STRATEGY.key_from_json(
                         {
-                            "device": {"name": "test-gpu"},
+                            "device": {"name": "sm_103-152"},
                             "version": {"triton": None, "cuda": "test-cuda"},
                         }
                     ),
@@ -3103,7 +3141,9 @@ class TestStandaloneCompile(TestCase):
         eager_out = f(x)
 
         with (
-            tempfile.TemporaryDirectory() as temp_dir,
+            # On Windows a loaded DLL can't be deleted; the CPU kernel or Triton .pyd
+            # in this cache dir stays loaded (CPython never unloads extension modules).
+            tempfile.TemporaryDirectory(ignore_cleanup_errors=IS_WINDOWS) as temp_dir,
             config.patch(graph_partition=graph_partition),
         ):
             path = (
@@ -3270,7 +3310,9 @@ class TestStandaloneCompile(TestCase):
         x = torch.randn(2, 4)
         eager_out = mod(x).detach()
 
-        with tempfile.TemporaryDirectory() as temp_dir:
+        # On Windows a loaded DLL can't be deleted; the CPU kernel .pyd loaded from
+        # this cache dir stays loaded (CPython never unloads extension modules).
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=IS_WINDOWS) as temp_dir:
             with fresh_cache():
                 gm, args, kwargs = self.capture(mod)(x)
                 if kwargs:
@@ -3311,7 +3353,9 @@ class TestStandaloneCompile(TestCase):
 
         eager_out = f(x)
 
-        with tempfile.TemporaryDirectory() as temp_dir:
+        # On Windows a loaded DLL can't be deleted; the CPU kernel or Triton .pyd
+        # in this cache dir stays loaded (CPython never unloads extension modules).
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=IS_WINDOWS) as temp_dir:
             with fresh_cache():
                 gm, args, kwargs = self.capture(f)(x)
                 if kwargs:
@@ -5374,6 +5418,7 @@ class TestCudaCompileCommand(TestCase):
                 ["/usr/lib/x86_64-linux-gnu"],
             )
 
+    @unittest.skipIf(IS_WINDOWS, "LD_LIBRARY_PATH and libcuda.so.1 are Linux-only")
     def test_cuda_driver_lib_dirs_from_ld_library_path(self):
         with tempfile.TemporaryDirectory() as cuda_dir:
             open(os.path.join(cuda_dir, "libcuda.so.1"), "w").close()
@@ -5430,6 +5475,10 @@ class TestCudaCompileCommand(TestCase):
         self.assertIn("-lcudart", flags)
 
     @requires_cuda_and_triton
+    @unittest.skipIf(
+        IS_WINDOWS,
+        "CUTLASS nvcc compile command (_cuda_lib_options) only supports Linux",
+    )
     def test_cuda_compile_command(self):
         cmd_no_extra_args: str = cuda_compile_command(
             ["abc.cu", "def.cu"], "output", "so"
@@ -5657,7 +5706,10 @@ class TestAutotuneCache(TestCase):
         self.assertIsNone(graph._compile_context)
 
     @requires_gpu_and_triton
-    @unittest.skipIf(not HAS_XPU_AND_TRITON and not SM80OrLater, "Requires SM80+")
+    @unittest.skipIf(
+        not HAS_XPU_AND_TRITON and not PLATFORM_SUPPORTS_INDUCTOR_GPU_CODEGEN,
+        "Requires SM80+",
+    )
     @skipIfWindowsXPU(msg="https://github.com/intel/torch-xpu-ops/issues/6167")
     @config.patch({"use_static_triton_launcher": True})
     @config.patch({"fx_graph_cache": True})
@@ -5707,7 +5759,10 @@ class TestAutotuneCache(TestCase):
             self.assertRegex(k, r"triton:[0-9a-f]{64}::[0-9a-f]{64}:c[0-9]+")
 
     @requires_gpu_and_triton
-    @unittest.skipIf(not HAS_XPU_AND_TRITON and not SM80OrLater, "Requires SM80+")
+    @unittest.skipIf(
+        not HAS_XPU_AND_TRITON and not PLATFORM_SUPPORTS_INDUCTOR_GPU_CODEGEN,
+        "Requires SM80+",
+    )
     @config.patch({"fx_graph_cache": False})
     @config.patch({"fx_graph_remote_cache": False})
     @config.patch({"autotune_local_cache": False})
@@ -5748,7 +5803,10 @@ class TestAutotuneCache(TestCase):
             self.assertRegex(k, r"triton:[0-9a-f]{64}::[0-9a-f]{64}:c[0-9]+")
 
     @requires_gpu_and_triton
-    @unittest.skipIf(not HAS_XPU_AND_TRITON and not SM80OrLater, "Requires SM80+")
+    @unittest.skipIf(
+        not HAS_XPU_AND_TRITON and not PLATFORM_SUPPORTS_INDUCTOR_GPU_CODEGEN,
+        "Requires SM80+",
+    )
     @config.patch({"fx_graph_cache": False})
     @config.patch({"fx_graph_remote_cache": False})
     @config.patch({"autotune_local_cache": True})
@@ -5801,7 +5859,9 @@ class TestAutotuneCache(TestCase):
 
         # Check that the cache entries seem reasonable
         for k in global_stats.autotune_local.cache:
-            self.assertRegex(k, r"tmp[^/]*/([^/]{2})/[^/]{64}\.best_config")
+            self.assertRegex(
+                normalize_path_separator(k), r"tmp[^/]*/([^/]{2})/[^/]{64}\.best_config"
+            )
         for k in global_stats.bundled_autotune.cache:
             self.assertRegex(k, r"pt2:bundled-autotune-v1::[0-9a-z]{64}:c[0-9]+")
         for k in global_stats.triton.cache:
@@ -5809,7 +5869,10 @@ class TestAutotuneCache(TestCase):
 
     @requires_triton()
     @requires_gpu_and_triton
-    @unittest.skipIf(not HAS_XPU_AND_TRITON and not SM80OrLater, "Requires SM80+")
+    @unittest.skipIf(
+        not HAS_XPU_AND_TRITON and not PLATFORM_SUPPORTS_INDUCTOR_GPU_CODEGEN,
+        "Requires SM80+",
+    )
     @config.patch({"fx_graph_cache": False})
     @config.patch({"fx_graph_remote_cache": False})
     @config.patch({"bundled_autotune_remote_cache": False})
@@ -5873,7 +5936,10 @@ class TestAutotuneCache(TestCase):
 
 class TestRemoteAOTAutogradCache(TestCase):
     @requires_gpu()
-    @unittest.skipIf(not HAS_XPU_AND_TRITON and not SM80OrLater, "Requires SM80+")
+    @unittest.skipIf(
+        not HAS_XPU_AND_TRITON and not PLATFORM_SUPPORTS_INDUCTOR_GPU_CODEGEN,
+        "Requires SM80+",
+    )
     @config.patch({"fx_graph_cache": False})
     @config.patch({"fx_graph_remote_cache": True})
     @torch._functorch.config.patch({"enable_autograd_cache": False})
@@ -5912,7 +5978,10 @@ class TestRemoteAOTAutogradCache(TestCase):
             self.assertRegex(k, r"pt2:fx-graph-v1::[0-9a-z]{52}:c[0-9]+")
 
     @requires_gpu_and_triton
-    @unittest.skipIf(not HAS_XPU_AND_TRITON and not SM80OrLater, "Requires SM80+")
+    @unittest.skipIf(
+        not HAS_XPU_AND_TRITON and not PLATFORM_SUPPORTS_INDUCTOR_GPU_CODEGEN,
+        "Requires SM80+",
+    )
     @config.patch({"fx_graph_cache": False})
     @config.patch({"fx_graph_remote_cache": True})
     @torch._functorch.config.patch({"enable_autograd_cache": False})
