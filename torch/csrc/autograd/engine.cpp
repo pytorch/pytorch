@@ -966,7 +966,7 @@ void set_device(int device) {
 // other vector) to pass to a common helper function. The alternative is to use
 // C++20's ranges which we don't have access to yet.
 
-// Given an Edge or optional<InputMetdata>, return the InputMetadata
+// Given an Edge or optional<InputMetadata>, return the InputMetadata
 template <typename T>
 const static InputMetadata& get_input_metadata(const T& thing);
 
@@ -982,7 +982,8 @@ const InputMetadata& get_input_metadata<Edge>(const Edge& thing) {
   return thing.function->input_metadata(thing.input_nr);
 }
 
-// Given an Edge or optional<InputMetdata>, return if there is an InputMetadata.
+// Given an Edge or optional<InputMetadata>, return if there is an
+// InputMetadata.
 template <typename T>
 static bool has_input_metadata(const T& thing);
 
@@ -1010,7 +1011,7 @@ std::vector<std::optional<InputMetadata>> collect_input_metadata(
   return input_metadata;
 }
 
-// Given an vector<Edge> or vector<optional<InputMetdata>>, validate the
+// Given an vector<Edge> or vector<optional<InputMetadata>>, validate the
 // outputs. This involves using the InputMetadata to check the outputs and also
 // potentially calling .sum_to on the outputs.
 template <typename T>
@@ -1124,6 +1125,24 @@ static variable_list call_function(
       });
   CheckpointValidGuard cpvguard(graph_task);
   auto& fn = *func;
+  // A forward override can strengthen the backward caller's policy for this
+  // node, but never weaken it. See Note [Scoped deterministic algorithms].
+  const auto node_override = fn.deterministic_algorithms_override();
+  const auto previous_override = at::getDeterministicAlgorithmsOverride();
+  if (node_override) {
+    const auto& ctx = at::globalContext();
+    at::setDeterministicAlgorithmsOverride(at::stricterDeterministicOverride(
+        node_override,
+        at::DeterministicAlgorithmsSetting{
+            ctx.deterministicAlgorithms(),
+            ctx.deterministicAlgorithmsWarnOnly()}));
+  }
+  auto restore_override =
+      c10::make_scope_exit([&node_override, &previous_override]() {
+        if (node_override) {
+          at::setDeterministicAlgorithmsOverride(previous_override);
+        }
+      });
   auto inputs =
       call_tensor_pre_hooks(fn, InputBuffer::variables(std::move(inputBuffer)));
   inputs = call_pre_hooks(fn, std::move(inputs));
