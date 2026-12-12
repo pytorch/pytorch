@@ -389,7 +389,7 @@ class PerfettoTraceLogger : public ActivityLogger {
   // compression decision in `initializeOutputStream` — immutable for the life
   // of the instance so the produced `.pftrace`'s compression shape is fixed
   // regardless of any later runtime state change.
-  const bool packet_compression_enabled_;
+  [[maybe_unused]] const bool packet_compression_enabled_;
   // Drain the batch to the output file every this many logical emits (see
   // ctor / maybeFlush).
   const size_t drainEveryNEvents_;
