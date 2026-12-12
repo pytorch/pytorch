@@ -563,6 +563,32 @@ class TestDTensorCompile(torch._dynamo.test_case.TestCase):
 
         self.assertIsNotNone(artifact)
 
+    def _replicated_arange(self, n):
+        mesh = DeviceMesh(self.device_type, torch.arange(self.world_size))
+        local = torch.arange(float(n), device=self.device_type)
+        return DTensor.from_local(local, mesh, [Replicate()], run_check=False)
+
+    def test_aot_compile_dtensor_dynamic_dim(self):
+        # https://github.com/pytorch/pytorch/issues/209298: a traced DTensor's
+        # shape is symbolic under mark_dynamic, and the flatten ctx AOTAutograd
+        # saves with the graph used to hold it.
+        from torch._dynamo.aot_compile import AOTCompiledFunction
+
+        def double(x):
+            return x * 2
+
+        x4, x7 = self._replicated_arange(4), self._replicated_arange(7)
+        torch._dynamo.mark_dynamic(x4, 0, min=2, max=12)
+        with torch.inference_mode():
+            compiled = torch.compile(double, backend="aot_eager", fullgraph=True)
+            compiled = compiled.aot_compile(((x4,), {}))
+            data = AOTCompiledFunction.serialize(compiled).serialized_data
+            loaded = AOTCompiledFunction.deserialize(data)
+            for x in (x4, x7):
+                out = loaded(x)
+                self.assertEqual(out.placements, x.placements)
+                self.assertEqual(out.to_local(), x.to_local() * 2)
+
     @unittest.skipIf(
         IS_LINUX or TEST_WITH_SLOW or TEST_XPU,
         "https://github.com/pytorch/pytorch/issues/178745",
