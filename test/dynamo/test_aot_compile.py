@@ -8698,7 +8698,10 @@ from user code:
             "_specialize_on",
             "_has_dynamo_dim_marking",
         ):
-            self.addCleanup(delattr, AOT_CPP_SHAPE_GLOBAL, name)
+            self.addCleanup(
+                lambda n=name: hasattr(AOT_CPP_SHAPE_GLOBAL, n)
+                and delattr(AOT_CPP_SHAPE_GLOBAL, n)
+            )
         torch._dynamo.mark_dynamic(AOT_CPP_SHAPE_GLOBAL, 0)
 
         def fn(x):
