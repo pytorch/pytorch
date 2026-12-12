@@ -447,6 +447,20 @@ class TestMaskedGeneric(TestCase):
         self.assertEqual(dense, expected)
 
 
+class TestMaskedStdZeroVariance(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_zero_variance_grad_matches_std(self):
+        for dtype in (torch.float32, torch.float64, torch.complex64):
+            x = torch.tensor([2.0, 2.0, 2.0], dtype=dtype, requires_grad=True)
+            torch.masked.std(x).real.backward()
+            self.assertEqual(x.grad, torch.zeros_like(x))
+
+    def test_zero_variance_value(self):
+        x = torch.tensor([2.0, 2.0, 2.0])
+        self.assertEqual(torch.masked.std(x).item(), 0.0)
+
+
 instantiate_device_type_tests(TestMasked, globals(), except_for='meta', allow_xpu=True)
 instantiate_parametrized_tests(TestMaskedGeneric)
 
