@@ -25,6 +25,23 @@ using torch::aot_inductor::convertSerializedLayout;
 using torch::aot_inductor::convertSerializedMemoryFormat;
 using torch::aot_inductor::convertSerializedScalarType;
 
+// Every call copies the prefilled stack, so a prefilled list is shared and
+// cannot be upcast to the List<Scalar> (List<optional<Scalar>>) a Scalar[]
+// (Scalar?[]) argument expects; build it with that element type up front.
+template <typename T>
+c10::List<T> scalar_list_from_serialized(
+    const std::string& serialized_arg_type,
+    const nlohmann::json& serialized_arg_val) {
+  c10::List<T> scalars;
+  scalars.reserve(serialized_arg_val.size());
+  for (const auto& value : serialized_arg_val) {
+    scalars.push_back(
+        serialized_arg_type == "as_bools" ? c10::Scalar(value.get<bool>())
+                                          : c10::Scalar(value.get<double>()));
+  }
+  return scalars;
+}
+
 } // namespace
 
 namespace torch::aot_inductor {
@@ -290,16 +307,38 @@ void OSSProxyExecutor::prefill_stack_with_static_arguments(
         if (serialized_arg_type == "as_ints") {
           dynamic_args.emplace_back(
               index, DynamicArgType::ListIntType, serialized_arg_val.size());
-        } else if (serialized_arg_type == "as_floats") {
-          stack.at(index) = serialized_arg_val.get<std::vector<double>>();
-        } else if (serialized_arg_type == "as_bools") {
-          stack.at(index) = serialized_arg_val.get<std::vector<bool>>();
+        } else if (
+            serialized_arg_type == "as_floats" ||
+            serialized_arg_type == "as_bools") {
+          stack.at(index) = scalar_list_from_serialized<c10::Scalar>(
+              serialized_arg_type, serialized_arg_val);
         } else {
           TORCH_CHECK(
               false,
               "Expected extern kernel ",
               op_kernel->target_,
               " to have a List[Scalar] input for argument ",
+              index,
+              " but got ",
+              serialized_arg_type);
+        }
+      } else if (schema_arg_type->isSubtypeOf(at::ListType::create(
+                     at::OptionalType::create(at::NumberType::get())))) {
+        if (serialized_arg_type == "as_ints") {
+          dynamic_args.emplace_back(
+              index, DynamicArgType::ListIntType, serialized_arg_val.size());
+        } else if (
+            serialized_arg_type == "as_floats" ||
+            serialized_arg_type == "as_bools") {
+          stack.at(index) =
+              scalar_list_from_serialized<std::optional<c10::Scalar>>(
+                  serialized_arg_type, serialized_arg_val);
+        } else {
+          TORCH_CHECK(
+              false,
+              "Expected extern kernel ",
+              op_kernel->target_,
+              " to have a List[Optional[Scalar]] input for argument ",
               index,
               " but got ",
               serialized_arg_type);
