@@ -173,8 +173,17 @@ def memory_stats(device: Device = None) -> dict[str, Any]:
     - ``allocated``: historical total increase in this metric.
     - ``freed``: historical total decrease in this metric.
 
-    Event counters:
+    In addition to the core statistics, we also provide some simple event
+    counters:
 
+    - ``"num_alloc_retries"``: number of failed device allocation calls that
+      result in a cache flush and retry.
+    - ``"num_sync_all_streams"``: number of ``synchronize_and_free_events`` calls.
+    - ``"num_device_alloc"``: number of XPU allocation calls. This includes
+      expandable segment mapping, ``sycl::aligned_alloc_device``, or a custom
+      ``MemPool`` allocator.
+    - ``"num_device_free"``: number of XPU free calls. This includes expandable
+      segment unmapping, ``sycl::free``, or a custom ``MemPool`` allocator.
     - ``"num_ooms"``: number of out-of-memory errors thrown.
 
     Args:
