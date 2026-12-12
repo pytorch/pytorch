@@ -220,13 +220,19 @@ class CUTLASSTemplateKernel(CUTLASSKernel):
         kernel_name: str,
         runtime_arg_info: list["ArgInfo"],
         runtime_arg_values: list[Any],
-        device_type: str = "cuda",  # type: ignore[assignment]
+        device_type: str,
     ) -> None:
         """
         Initializes a new instance of the CUTLASSTemplateKernel class.
 
         Args:
             kernel_name (str): The name of the kernel.
+            runtime_arg_info (list[ArgInfo]): Declarations of the runtime args
+                appended to the generated kernel signature.
+            runtime_arg_values (list[Any]): Values for ``runtime_arg_info``, in
+                the same order.
+            device_type (str): Device type the kernel is generated for, e.g.
+                ``"cuda"`` or ``"xpu"``.
         """
         super().__init__()
         self.kernel_name = kernel_name
