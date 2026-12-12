@@ -4,7 +4,7 @@ import functools
 import itertools
 import re
 import unittest
-from collections import defaultdict
+from collections import Counter
 from functools import partial
 
 import torch._inductor.decomposition
@@ -474,7 +474,7 @@ CROSS_REF_BACKWARD_EXCLUDE_SET = {
 }
 
 all_decomposed = set()
-all_called = defaultdict(int)
+all_called = Counter()
 
 # Helpful snippet for testing coverage
 """

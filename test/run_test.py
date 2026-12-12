@@ -16,7 +16,7 @@ import sys
 import sysconfig
 import tempfile
 import time
-from collections import defaultdict
+from collections import Counter
 from collections.abc import Sequence
 from contextlib import ExitStack
 from datetime import datetime
@@ -995,7 +995,7 @@ def run_test_retries(
     def print_to_file(s):
         print(s, file=output, flush=True)
 
-    num_failures = defaultdict(int)
+    num_failures = Counter()
     # pytest keeps cache values under <cache_dir>/v/<key>.
     cache_dir = REPO_ROOT / ".pytest_cache/v" / STEPCURRENT_CACHE_DIR / stepcurrent_key
 

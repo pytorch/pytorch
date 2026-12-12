@@ -236,13 +236,13 @@ class TreeMapCompileTests(TestCase):
 
         def fn(x):
             od = cxx_pytree.tree_structure(OrderedDict(a=x, b=x))
-            dd_int = cxx_pytree.tree_structure(defaultdict(int, {"a": x, "b": x}))
+            dd_int = cxx_pytree.tree_structure(defaultdict(int, {"a": x, "b": x}))  # noqa: B910
             dd_list = cxx_pytree.tree_structure(defaultdict(list, {"a": x, "b": x}))
             factories = {dd_int: 2, dd_list: 3}
             return (
                 {od: 1}[cxx_pytree.tree_structure(OrderedDict(a=x, b=x))],
                 factories[
-                    cxx_pytree.tree_structure(defaultdict(int, {"a": x, "b": x}))
+                    cxx_pytree.tree_structure(defaultdict(int, {"a": x, "b": x}))  # noqa: B910
                 ],
                 factories[
                     cxx_pytree.tree_structure(defaultdict(list, {"a": x, "b": x}))

@@ -14,7 +14,7 @@ Requires: `gh` CLI authenticated with pytorch org access, pyyaml.
 
 import subprocess
 import sys
-from collections import defaultdict
+from collections import Counter
 from pathlib import Path
 
 import yaml
@@ -52,7 +52,7 @@ def fetch_approvers() -> dict[str, int]:
         text=True,
         check=True,
     )
-    counts: dict[str, int] = defaultdict(int)
+    counts: dict[str, int] = Counter()
     for line in res.stdout.split("\n"):
         if "Approved by:" not in line:
             continue

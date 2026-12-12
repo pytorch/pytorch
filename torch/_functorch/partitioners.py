@@ -12,7 +12,7 @@ import os
 import os.path
 import re
 import warnings
-from collections import defaultdict, deque
+from collections import Counter, deque
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from typing import Any, cast, TYPE_CHECKING
@@ -1915,9 +1915,7 @@ def _size_of(node: fx.Node) -> int:
 
 # Used for some investigative purposes
 def _count_ops(graph: fx.Graph) -> None:
-    from collections import defaultdict
-
-    cnt: dict[str, int] = defaultdict(int)
+    cnt: dict[str, int] = Counter()
     for node in graph.nodes:
         if node.op == "call_function":
             cnt[node.target.__name__] += 1
@@ -4443,7 +4441,7 @@ def min_cut_rematerialization_partition(
         )
         remat_nodes = fw_module_nodes & bw_module_nodes
 
-        counts: dict[str, int] = defaultdict(int)
+        counts: dict[str, int] = Counter()
         for node in fw_module.graph.nodes:
             if node.name in remat_nodes and hasattr(node.target, "_overloadpacket"):
                 counts[str(node.target._overloadpacket)] += 1

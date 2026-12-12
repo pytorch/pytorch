@@ -14,7 +14,7 @@ import traceback
 import types
 import typing
 import weakref
-from collections import defaultdict
+from collections import Counter
 from dataclasses import dataclass
 from typing import (
     Any,
@@ -2713,7 +2713,7 @@ class FakeTensorMode(TorchDispatchMode, metaclass=abc.ABCMeta):
     cache: dict[_DispatchCacheKey, _DispatchCacheEntry] = {}
     cache_hits: int = 0
     cache_misses: int = 0
-    cache_bypasses: dict[str, int] = defaultdict(int)
+    cache_bypasses: dict[str, int] = Counter()
     # Every time you retrace using the same fake tensor mode, you should
     # advance the epoch so we don't reuse unbacked memos
     epoch: int = 0

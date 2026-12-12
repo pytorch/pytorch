@@ -17,7 +17,7 @@ import time
 import unittest
 import warnings
 import weakref
-from collections import defaultdict
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from copy import deepcopy
 from itertools import product
@@ -14053,7 +14053,7 @@ print(json.dumps([
 
         self.assertEqual(len(segments), 1, "Expected to have memory snapshot")
         self.assertEqual(len(segments[0]), 2, "Expected to have 2 segments allocated")
-        active = defaultdict(int)
+        active = Counter()
         for s in segments[0]:
             active[s["segment_pool_id"]] += s["active_size"]
         for k, v in active.items():

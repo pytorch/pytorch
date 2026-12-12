@@ -1,5 +1,5 @@
 # Owner(s): ["oncall: distributed"]
-from collections import defaultdict
+from collections import Counter
 
 import torch
 from torch.distributed.tensor.experimental._tp_transform import (
@@ -58,7 +58,7 @@ class TensorParallelTest(DTensorContinuousTestBase):
     def assert_has_c10d_ops(
         self, gm: torch.fx.GraphModule, expected_ops_count: dict[str, int]
     ) -> None:
-        actual_ops_count: dict[str, int] = defaultdict(int)
+        actual_ops_count: dict[str, int] = Counter()
         for node in gm.graph.nodes:
             if node.op == "call_function":
                 if "c10d_functional" in str(node.target):

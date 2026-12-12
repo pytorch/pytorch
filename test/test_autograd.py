@@ -22,7 +22,7 @@ import unittest
 import uuid
 import warnings
 import weakref
-from collections import defaultdict, OrderedDict
+from collections import Counter, defaultdict, OrderedDict
 from copy import deepcopy
 from functools import partial, reduce
 from itertools import product
@@ -17149,7 +17149,7 @@ class _AutoNamingMode(TorchDispatchMode):
         from torch.utils.module_tracker import ModuleTracker
 
         self._tracker = ModuleTracker()
-        self._func_counter: dict = defaultdict(int)
+        self._func_counter: dict = Counter()
         self.names = WeakTensorKeyDictionary()
 
     def __enter__(self):
