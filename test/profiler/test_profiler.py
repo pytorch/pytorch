@@ -69,6 +69,7 @@ from torch.testing._internal.common_utils import (
     parametrize,
     run_tests,
     serialTest,
+    set_warn_always_context,
     skipIfCppFakeTensor,
     skipIfRocm,
     skipIfTorchDynamo,
@@ -2465,6 +2466,17 @@ torch.ones(10) * 2
             ) as p:
                 x = torch.randn(10, 10)
                 y = torch.mm(x, x)
+
+    @unittest.skipIf(not kineto_available(), "Kineto is required")
+    @parametrize("name", ["XPU_RUNTIME", "XPU_DRIVER"])
+    def test_activity_filter_xpu_host_type_in_cpu_group_deprecated(self, name):
+        """A CPU dict still accepts the host-side XPU types, with a warning."""
+        with (
+            set_warn_always_context(True),
+            self.assertWarnsRegex(UserWarning, "ProfilerActivity.CPU is deprecated"),
+        ):
+            with profile(activities=[{ProfilerActivity.CPU: [name]}]):
+                torch.randn(2)
 
     @skipIfTorchDynamo("profiler gets ignored if dynamo activated")
     @unittest.skipIf(IS_WINDOWS, "can't use os.fork() on Windows")
