@@ -48,9 +48,31 @@ import pytorch_sphinx_theme2
 html_theme = "pytorch_sphinx_theme2"
 html_theme_path = [pytorch_sphinx_theme2.get_html_theme_path()]
 
-# Add the source directory to sys.path so that redirects.py can be imported
+# Add the source directory to sys.path so that redirects.py can be imported.
+# sphinx_reredirects reads the `redirects` config value set by this import.
 sys.path.insert(0, os.path.abspath(os.path.dirname(__file__)))
-from redirects import redirects  # noqa: F401
+from redirects import redirects
+
+
+def _check_redirect_targets(redirects):
+    # sphinx-reredirects writes the redirect for "a/b" to a/b.html with the target
+    # as-is, and the browser resolves it relative to that page's folder. A target
+    # for a key in a subfolder therefore needs one "../" per folder level to start
+    # from the docs root (https://github.com/pytorch/pytorch/issues/208533).
+    bad = [
+        f"{src!r}: {dst!r}"
+        for src, dst in redirects.items()
+        if "://" not in dst and not dst.startswith("../" * src.count("/"))
+    ]
+    if bad:
+        raise ValueError(
+            "These redirect targets are resolved relative to the redirect page's "
+            "folder and need one '../' per folder level in the key:\n  "
+            + "\n  ".join(bad)
+        )
+
+
+_check_redirect_targets(redirects)
 
 
 # -- General configuration ------------------------------------------------
@@ -266,6 +288,8 @@ autosummary_filename_map = {
     "torch.cpu.Stream": "torch.cpu.Stream_class",
     "torch.cuda.stream": "torch.cuda.stream_function",
     "torch.cuda.Stream": "torch.cuda.Stream_class",
+    "torch.mps.stream": "torch.mps.stream_function",
+    "torch.mps.Stream": "torch.mps.Stream_class",
     "torch.xpu.stream": "torch.xpu.stream_function",
     "torch.xpu.Stream": "torch.xpu.Stream_class",
 }
@@ -990,12 +1014,6 @@ coverage_ignore_functions = [
     "get_file_pathnames_from_root",
     "match_masks",
     "validate_pathname_binary_tuple",
-    # torch.utils.data.datapipes.utils.decoder
-    "audiohandler",
-    "extension_extract_fn",
-    "imagehandler",
-    "mathandler",
-    "videohandler",
     # torch.utils.data.graph_settings
     "apply_random_seed",
     "apply_sharding",
@@ -1984,8 +2002,6 @@ coverage_ignore_classes = [
     "BatcherIterDataPipe",
     "GrouperIterDataPipe",
     "UnBatcherIterDataPipe",
-    # torch.utils.data.datapipes.iter.routeddecoder
-    "RoutedDecoderIterDataPipe",
     # torch.utils.data.datapipes.iter.selecting
     "FilterIterDataPipe",
     # torch.utils.data.datapipes.iter.sharding
@@ -2004,10 +2020,6 @@ coverage_ignore_classes = [
     "BatcherMapDataPipe",
     # torch.utils.data.datapipes.map.utils
     "SequenceWrapperMapDataPipe",
-    # torch.utils.data.datapipes.utils.decoder
-    "Decoder",
-    "ImageHandler",
-    "MatHandler",
     # torch.utils.data.dataset
     "ConcatDataset",
     # torch.utils.data.distributed

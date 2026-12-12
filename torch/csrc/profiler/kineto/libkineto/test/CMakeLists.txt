@@ -214,6 +214,19 @@ target_link_libraries(CuptiCallbackApiTest PRIVATE
     kineto_base kineto_api)
 gtest_discover_tests(CuptiCallbackApiTest)
 
+# CuptiTeardownTest: real CUPTI and CUDA, skipped without a GPU
+if(NOT WIN32)
+add_executable(CuptiTeardownTest CuptiTeardownTest.cpp)
+target_link_libraries(CuptiTeardownTest PRIVATE
+    gtest_main
+    kineto_base kineto_api)
+target_include_directories(CuptiTeardownTest PRIVATE
+    "${LIBKINETO_DIR}"
+    "${CUDA_SOURCE_DIR}/include"
+    "${CUPTI_INCLUDE_DIR}")
+gtest_discover_tests(CuptiTeardownTest)
+endif()
+
 # CuptiStringsTest
 add_executable(CuptiStringsTest CuptiStringsTest.cpp)
 target_link_libraries(CuptiStringsTest PRIVATE

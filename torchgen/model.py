@@ -365,6 +365,17 @@ def is_xpu_dispatch_key(dk: DispatchKey) -> bool:
     }
 
 
+def is_mps_dispatch_key(dk: DispatchKey) -> bool:
+    return dk in {
+        DispatchKey.MPS,
+        DispatchKey.QuantizedMPS,
+        DispatchKey.SparseMPS,
+        DispatchKey.SparseCsrMPS,
+        DispatchKey.NestedTensorMPS,
+        DispatchKey.AutogradMPS,
+    }
+
+
 # Structured kernel generation is only supported for certain key types;
 # otherwise use old-style
 def is_structured_dispatch_key(dk: DispatchKey) -> bool:
@@ -2863,6 +2874,24 @@ def gets_generated_out_inplace_wrapper(
         f.func.kind() is not SchemaKind.functional
         and not b.has_kernel(f)
         and b.has_kernel(g.functional)
+    )
+
+
+def gets_generated_inplace_meta_kernel(
+    f: NativeFunction | NativeFunctionsGroup, b: BackendIndex
+) -> bool:
+    if isinstance(f, NativeFunctionsGroup):
+        if f.inplace is None:
+            return False
+        f = f.inplace
+    return (
+        b.dispatch_key == DispatchKey.Meta
+        and f.func.kind() is SchemaKind.inplace
+        and not b.has_kernel(f)
+        # Defer to composites for meta implementation
+        and not f.has_composite_kernel
+        # Inplace list operations are not supported
+        and len(f.func.returns) == 1
     )
 
 

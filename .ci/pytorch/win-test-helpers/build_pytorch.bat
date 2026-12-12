@@ -16,9 +16,8 @@ set PATH=C:\Program Files\CMake\bin;C:\Program Files\7-Zip;C:\ProgramData\chocol
 
 set INSTALLER_DIR=%SCRIPT_HELPERS_DIR%\installation-helpers
 
-call %INSTALLER_DIR%\install_magma.bat
-if errorlevel 1 goto fail
-if not errorlevel 0 goto fail
+:: CUDA builds don't use MAGMA anymore
+set USE_MAGMA=0
 
 call %INSTALLER_DIR%\install_sccache.bat
 if errorlevel 1 goto fail
@@ -44,7 +43,10 @@ if errorlevel 1 goto fail
 if not errorlevel 0 goto fail
 
 :: TODO: Move to .ci/docker/requirements-ci.txt
-call pip install mkl==2024.2.0 mkl-static==2024.2.0 mkl-include==2024.2.0
+:: mkl-static, mkl-include and the intel-openmp cap come from requirements-ci.txt
+:: (installed by activate_miniconda3.bat). Keep the MKL version in sync with
+:: install_mkl.sh, requirements-ci.txt and .ci/wheel/windows/build_install_deps.py.
+call pip install mkl==2026.2.0
 if errorlevel 1 goto fail
 if not errorlevel 0 goto fail
 
@@ -90,7 +92,7 @@ set CUDA_PATH_V%VERSION_SUFFIX%=%CUDA_PATH%
 
 set CUDNN_LIB_DIR=%CUDA_PATH%\lib\x64
 set CUDA_TOOLKIT_ROOT_DIR=%CUDA_PATH%
-set CUDNN_ROOT_DIR=%CUDA_PATH%
+set CUDNN_ROOT=%CUDA_PATH%
 set PATH=%CUDA_PATH%\bin;%CUDA_PATH%\libnvvp;%PATH%
 
 :cuda_build_end

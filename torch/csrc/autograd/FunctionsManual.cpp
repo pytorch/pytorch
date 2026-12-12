@@ -1129,7 +1129,33 @@ Tensor logsumexp_backward(
     grad = unsqueeze_multiple(grad, dim, self.dim());
     result = unsqueeze_multiple(result, dim, self.dim());
   }
-  return grad * (self - result).exp().conj();
+  // The gradient is grad * softmax(self). exp(self - result) is softmax(self)
+  // only if result is exact; rounding result scales every entry of a slice by
+  // the same factor, which is far from 1 when |result| is large. A slice whose
+  // result is not finite gets 0 if every input is finite (the forward
+  // overflowed) and NaN otherwise.
+  //
+  // softmax is fused over the last dim. Its backward has no legacy vmap
+  // batching rule, so when this gradient will itself be differentiated,
+  // normalize exp(self - result) by its sum instead. On CPU the softmax kernel
+  // is slower than that formula for rows narrower than about 64 elements in
+  // float32 and 128 in other dtypes.
+  const int64_t min_cpu_softmax_width =
+      self.scalar_type() == at::kFloat ? 64 : 128;
+  if (!at::GradMode::is_enabled() && self.dim() > 0 && dim.size() == 1 &&
+      at::maybe_wrap_dim(dim[0], self.dim()) == self.dim() - 1 &&
+      !self.is_complex() && !at::isTensorSubclassLike(self) &&
+      (!self.is_cpu() || self.sym_size(-1) >= min_cpu_softmax_width)) {
+    return at::_softmax(self, self.dim() - 1, /*half_to_float=*/false) *
+        (grad * result.isfinite());
+  }
+  // The sum is 0 when the forward overflowed or every exponential underflowed,
+  // and adding 1 keeps those gradients 0. It is NaN for the other non-finite
+  // results. The sum can be well below 1, so normalize before multiplying by
+  // grad, or grad / sums can overflow in float16.
+  auto exps = (self - result).exp();
+  auto sums = exps.sum(dim, /*keepdim=*/true);
+  return grad * (exps / (sums + (sums == 0))).conj();
 }
 
 Tensor logcumsumexp_backward(
@@ -2697,24 +2723,31 @@ Tensor binary_cross_entropy_with_logits_backward(
     return at::_efficientzerotensor(input.sizes(), input.options());
   }
 
-  // -w * [ pos * y * (1 -sigmoid(x)) - (1 - y) sigmoid(x)] * grad
+  // [(1 - y) * sigmoid(x) - pos * y * sigmoid(-x)] * grad
+  // Using sigmoid(-x) instead of 1 - sigmoid(x) avoids cancellation
+  // when sigmoid(x) rounds to 1.
+  //
+  // for eg, when x = 37.42994775023705;
+  //              sigmoid(x) = 1 (approx)
+  //              sigmoid(x) - 1 = 0.0 (gradient loss)
+  //              sigmoid(-x) = 5.55112e-17 (approx)
 
   // If there are subclassed tensors use the out of place version
-  Tensor grad_input;
+  const bool out_of_place = at::areAnyTensorSubclassLike({input, target}) ||
+      // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
+      (isDefined(pos_weight) && at::isTensorSubclassLike(*pos_weight)) ||
+      at::GradMode::is_enabled();
+  auto neg_part = out_of_place ? input.neg().sigmoid().mul(target)
+                               : input.neg().sigmoid_().mul_(target);
+
   if (isDefined(pos_weight)) {
-    // pos_weight might need to be broadcasted, thus mul(target) is not inplace.
     // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
-    auto t = pos_weight->mul(target);
-    grad_input = at::areAnyTensorSubclassLike({input, target}) ||
-            at::GradMode::is_enabled()
-        ? t.add(1).sub(target).mul(input.sigmoid()).sub(t)
-        : t.add(1).sub_(target).mul_(input.sigmoid()).sub_(t);
-  } else {
-    grad_input = at::areAnyTensorSubclassLike({input, target}) ||
-            at::GradMode::is_enabled()
-        ? input.sigmoid().sub(target)
-        : input.sigmoid().sub_(target);
+    neg_part = neg_part.mul(*pos_weight);
   }
+
+  auto grad_input = out_of_place
+      ? input.sigmoid().mul(at::rsub(target, 1)).sub(neg_part)
+      : input.sigmoid().mul_(at::rsub(target, 1)).sub_(neg_part);
 
   if (at::isTensorSubclassLike(grad) || at::GradMode::is_enabled()) {
     grad_input = grad_input.mul(grad);
@@ -5043,10 +5076,12 @@ std::tuple<Tensor, Tensor> cholesky_solve_backward(
       Tensor common_term = at::matmul(grad_self, result.mH());
       common_term = common_term + common_term.mH();
 
+      // The op reads one triangle of input2. See
+      // [Note: Forward / Backward AD solve_triangular]
       if (upper) {
-        grad_input2 = -at::matmul(input2, common_term);
+        grad_input2 = at::matmul(input2.triu(), -common_term).triu();
       } else {
-        grad_input2 = -at::matmul(common_term, input2);
+        grad_input2 = at::matmul(-common_term, input2.tril()).tril();
       }
     }
   }
@@ -5060,7 +5095,9 @@ Tensor cholesky_solve_jvp(
     const Tensor& dB,
     const bool upper) {
   at::NoTF32Guard disable_tf32;
-  auto dK = upper ? dU.mH().matmul(U) : dU.matmul(U.mH());
+  // Keep only the triangle of U and dU the op reads
+  auto dK =
+      upper ? dU.triu().mH().matmul(U.triu()) : dU.tril().matmul(U.tril().mH());
   auto dA = dK + dK.mH();
   // Unlike linalg.solve, cholesky_solve has no vector case. A B of shape
   // A.shape[:-1] is one matrix broadcast over the batch.
@@ -6894,6 +6931,25 @@ static Tensor _norm_jvp(
   return result_t;
 }
 
+// Helper for {batch,layer}_norms below only
+// Computes (mean, invstd) of `input_p` over `dims` (keepdim) in the op math
+// dtype, as the kernels do. This is used instead of the kernels' saved
+// mean/invstd, which are non-differentiable outputs: they carry no tangent, so
+// consuming them silently drops the d(mean) and d(invstd) terms once the jvp
+// formula is itself differentiated.
+static std::tuple<Tensor, Tensor> _mean_invstd(
+    const Tensor& input_p,
+    IntArrayRef dims,
+    double eps) {
+  const auto opmath = at::toOpMathType(input_p.scalar_type());
+  auto [var_p, mean_p] = at::var_mean(
+      input_p.to(opmath),
+      dims,
+      /*correction=*/c10::Scalar(0),
+      /*keepdim=*/true);
+  return {std::move(mean_p), at::rsqrt(var_p + at::Scalar(eps))};
+}
+
 // Helper for {batch,layer,group}_norms below only
 // Computes the jvp for `input * weight + bias` where weight and bias may be
 // undefined Possibly modifies the input inplace
@@ -6994,29 +7050,26 @@ Tensor layer_norm_jvp(
     const Tensor& weight_t,
     const Tensor& bias_p,
     const Tensor& bias_t,
-    const Tensor& saved_mean,
-    const Tensor& saved_invstd,
-    c10::SymIntArrayRef normalized_shape) {
+    c10::SymIntArrayRef normalized_shape,
+    double eps) {
   auto dims = std::vector<int64_t>{};
-  auto view_size = input_t.sizes().vec();
   auto view_size_affine = input_t.sizes().vec();
 
   int64_t numel = 1;
-  for (const auto i : c10::irange(view_size.size())) {
-    if (i < view_size.size() - normalized_shape.size()) {
+  for (const auto i : c10::irange(view_size_affine.size())) {
+    if (i < view_size_affine.size() - normalized_shape.size()) {
       view_size_affine[i] = 1;
     } else {
       numel *= input_t.size(static_cast<int64_t>(i));
-      view_size[i] = 1;
       dims.push_back(static_cast<int64_t>(i));
     }
   }
-  auto mean_p = saved_mean.view(view_size);
-  auto invstd_p = saved_invstd.view(view_size);
+  auto [mean_p, invstd_p] = _mean_invstd(input_p, dims, eps);
   auto result_t = _norm_jvp(input_p, input_t, mean_p, invstd_p, dims, numel);
 
   std::optional<Tensor> result_p = weight_p.defined()
-      ? std::optional<Tensor>((input_p - mean_p) * invstd_p)
+      ? std::optional<Tensor>(
+            ((input_p - mean_p) * invstd_p).to(input_p.scalar_type()))
       : std::nullopt;
   return _affine_jvp(
       result_p,
@@ -9020,6 +9073,66 @@ Tensor grid_sampler_3d_jvp(
       align_corners,
       {true, false, false}));
   return result_t.defined() ? result_t : at::zeros_like(result);
+}
+
+std::tuple<Tensor, Tensor> philox_uniform_bounds_backward(
+    const Tensor& grad,
+    const Tensor& key,
+    c10::SymIntArrayRef low_sizes,
+    c10::SymIntArrayRef high_sizes,
+    std::array<bool, 2> grad_input_mask) {
+  if (!grad.defined()) {
+    return std::tuple<Tensor, Tensor>(Tensor(), Tensor());
+  }
+  // The standard sample is regenerated from the key rather than saved.
+  auto u = at::empty_like(grad)._philox_uniform_(key);
+  return {
+      grad_input_mask[0] ? at::sum_to(grad * (1 - u), low_sizes) : Tensor(),
+      grad_input_mask[1] ? at::sum_to(grad * u, high_sizes) : Tensor()};
+}
+
+Tensor philox_uniform_bounds_jvp(
+    const Tensor& low_t,
+    const Tensor& high_t,
+    const Tensor& key,
+    const Tensor& result) {
+  // The standard sample is regenerated from the key rather than saved.
+  auto u = at::empty_like(result)._philox_uniform_(key);
+  return (low_t + (high_t - low_t) * u).to(result.scalar_type());
+}
+
+std::tuple<Tensor, Tensor> philox_normal_params_backward(
+    const Tensor& grad,
+    const Tensor& key,
+    c10::SymIntArrayRef mean_sizes,
+    c10::SymIntArrayRef std_sizes,
+    std::array<bool, 2> grad_input_mask) {
+  if (!grad.defined()) {
+    return std::tuple<Tensor, Tensor>(Tensor(), Tensor());
+  }
+  Tensor grad_std;
+  if (grad_input_mask[1]) {
+    // The standard sample is regenerated from the key rather than saved.
+    // Note: For half/bf16, z is rounded to grad's dtype, as is grad * z.
+    auto z = at::empty_like(grad)._philox_normal_(key);
+    grad_std = at::sum_to(grad * z, std_sizes);
+  }
+  return {
+      grad_input_mask[0] ? at::sum_to(grad, mean_sizes) : Tensor(), grad_std};
+}
+
+Tensor philox_normal_params_jvp(
+    const Tensor& mean_t,
+    const Tensor& std_t,
+    const Tensor& key,
+    const Tensor& result) {
+  if (std_t._is_zerotensor()) {
+    return mean_t.expand_symint(result.sym_sizes()).to(result.scalar_type());
+  }
+  // The standard sample is regenerated from the key rather than saved.
+  // Note: For half/bf16, z is rounded to result's dtype, as is the tangent.
+  auto z = at::empty_like(result)._philox_normal_(key);
+  return (mean_t + std_t * z).to(result.scalar_type());
 }
 
 } // namespace torch::autograd::generated::details

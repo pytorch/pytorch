@@ -31,12 +31,13 @@ from urllib.parse import unquote, urlsplit
 
 from labels import (
     DISTRIBUTED,
+    DISTRIBUTED_MODULES,
     is_forbidden,
-    is_sub_queue,
     load_templates,
     load_valid_labels,
-    PTD_TRIAGED,
+    PARALLELISMS,
     strip_redundant,
+    SUB_QUEUES,
     TRIAGE_SKILL,
 )
 
@@ -69,12 +70,27 @@ STORAGE_HOSTS = (
 )
 
 
-def gh_api(args: list[str], *, retry: bool = True) -> str:
-    """Run `gh api`; disable retries for writes derived from a mutable snapshot."""
+def gh_api(args: list[str], *, read: bool = False, retry: bool = True) -> str:
+    """Run a GitHub API request and return its output.
+
+    ``read=True`` forces a GET and uses ``TRIAGE_READ_GH_TOKEN`` if non-empty.
+    Otherwise, use the inherited ``GH_TOKEN``. Always remove
+    ``TRIAGE_READ_GH_TOKEN`` from the subprocess environment so writes cannot
+    access the App token.
+
+    ``retry=False`` makes one attempt instead of three. Use it for optional
+    reads that should fail fast and for writes that must not be replayed
+    against a stale snapshot.
+    """
+    env = os.environ.copy()
+    read_token = env.pop("TRIAGE_READ_GH_TOKEN", "")
+    if read and read_token:
+        env["GH_TOKEN"] = read_token
+    command = ["gh", "api", *(["--method", "GET"] if read else []), *args]
     attempts = 3 if retry else 1
     for attempt in range(1, attempts + 1):
         result = subprocess.run(
-            ["gh", "api", *args], capture_output=True, text=True, timeout=30
+            command, capture_output=True, text=True, timeout=30, env=env
         )
         if result.returncode == 0:
             return result.stdout
@@ -152,13 +168,13 @@ def fetch_issue(
     repo: str, number: int, *, all_comments: bool = False
 ) -> tuple[dict, list[str]]:
     """The issue and the bodies of the triage bot's comments on it."""
-    issue = json.loads(gh_api([f"repos/{repo}/issues/{number}"]))
+    issue = json.loads(gh_api([f"repos/{repo}/issues/{number}"], read=True))
     endpoint = f"repos/{repo}/issues/{number}/comments?per_page=100"
     if all_comments:
-        pages = json.loads(gh_api(["--paginate", "--slurp", endpoint]))
+        pages = json.loads(gh_api(["--paginate", "--slurp", endpoint], read=True))
         comments = [comment for page in pages for comment in page]
     else:
-        comments = json.loads(gh_api([endpoint]))
+        comments = json.loads(gh_api([endpoint], read=True))
     return issue, [
         c["body"] or "" for c in comments if c["user"]["login"] == TRIAGE_BOT
     ]
@@ -197,7 +213,9 @@ def fetch_umbrella_target(repo: str, source: int, plan: dict) -> dict | None:
         return None
     try:
         return json.loads(
-            gh_api([f"repos/{repo}/issues/{annotation['issue']}"], retry=False)
+            gh_api(
+                [f"repos/{repo}/issues/{annotation['issue']}"], read=True, retry=False
+            )
         )
     except RuntimeError:
         return None
@@ -208,7 +226,9 @@ def fetch_possible_duplicate(repo: str, source: int, plan: dict) -> dict | None:
     if type(number) is not int or number <= 0 or number == source or "umbrella" in plan:
         return None
     try:
-        return json.loads(gh_api([f"repos/{repo}/issues/{number}"], retry=False))
+        return json.loads(
+            gh_api([f"repos/{repo}/issues/{number}"], read=True, retry=False)
+        )
     except RuntimeError:
         return None
 
@@ -439,19 +459,22 @@ def plan_effects(
         ]
         return effects
 
+    # Completion markers are derived below, never taken from the plan.
     requested = [
         label
         for label in plan.get("labels", [])
-        if label not in (BOT_TRIAGED, PTD_TRIAGED)
+        if label not in (BOT_TRIAGED, "triaged")
     ]
-    # Stage 2 routes to the parent queue only. The distributed triage picks the
-    # sub-queue, and it stops early on an issue that already has one.
-    sub_queues = [label for label in requested if is_sub_queue(label)]
+    # A complete distributed route has the parent queue and exactly one sub-queue.
+    sub_queues = SUB_QUEUES.intersection(requested)
     if sub_queues:
-        effects.notes.append(f"mapped {sub_queues} to {DISTRIBUTED!r}")
-        requested = [
-            DISTRIBUTED if label in sub_queues else label for label in requested
-        ]
+        requested.append(DISTRIBUTED)
+    if len(sub_queues) > 1:
+        effects.notes.append(
+            f"more than one sub-queue requested {sorted(sub_queues)}; flagging for review"
+        )
+        requested = [label for label in requested if label not in SUB_QUEUES]
+        requested.append(TRIAGE_REVIEW)
     if decision == "transfer":
         effects.notes.append(
             f"transfer to {plan.get('transfer_repo', '?')} is not supported; flagging for review"
@@ -480,6 +503,15 @@ def plan_effects(
     if forbidden or (not labels and (unknown or decision in LABELING_DECISIONS)):
         labels.append(TRIAGE_REVIEW)
     if decision == "triage_review":
+        labels.append(TRIAGE_REVIEW)
+    sub_queue = next((label for label in labels if label in SUB_QUEUES), None)
+    if DISTRIBUTED in labels and sub_queue is None:
+        effects.notes.append("no distributed sub-queue; flagging for review")
+        labels.append(TRIAGE_REVIEW)
+    if sub_queue == PARALLELISMS and not DISTRIBUTED_MODULES & (
+        existing_labels | set(labels)
+    ):
+        effects.notes.append("no distributed module label; flagging for review")
         labels.append(TRIAGE_REVIEW)
     keys = list(dict.fromkeys(plan.get("templates", [])))
     effects.close = decision in CLOSING_TEMPLATES
@@ -520,13 +552,8 @@ def plan_effects(
             and annotation.get("match") == "uncertain"
         ):
             labels.append(TRIAGE_REVIEW)
-    if "triaged" in labels and TRIAGE_REVIEW in existing_labels | set(labels):
-        effects.notes.append("dropped 'triaged': the issue needs human review")
-        labels = [label for label in labels if label != "triaged"]
 
     effects.redact_body = decision == "request_reproduction"
-    if effects.redact_body:
-        labels = [label for label in labels if label != "triaged"]
     if decision == "request_info" and "request_more_info" not in keys:
         keys.insert(0, "request_more_info")
     repro_template = "request_self_contained_reproduction"
@@ -548,11 +575,17 @@ def plan_effects(
         )
     posted = posted or reference_posted
 
+    # PT2 and fully routed distributed issues can complete triage in this pass.
+    completing_queues = {"oncall: pt2"}
+    if sub_queue is not None:
+        completing_queues |= {DISTRIBUTED, sub_queue}
     if (
         decision == "label"
         and not {TRIAGE_REVIEW, "needs reproduction"} & (existing_labels | set(labels))
-        and not any(
-            label.startswith("oncall:") and label != "oncall: pt2" for label in labels
+        and all(
+            label in completing_queues
+            for label in labels
+            if label.startswith("oncall:")
         )
         and not {"request_more_info", repro_template} & set(keys)
     ):
@@ -653,7 +686,10 @@ def apply_effects(
         )
     if effects.redact_body:
         # Use the current body, not the model's input snapshot or proposed prose.
-        current = json.loads(gh_api([f"repos/{repo}/issues/{issue}"]))["body"] or ""
+        current = (
+            json.loads(gh_api([f"repos/{repo}/issues/{issue}"], read=True))["body"]
+            or ""
+        )
         redacted = redact_external_links(current)
         if redacted != current:
             gh_api(
@@ -783,7 +819,8 @@ def main() -> int:
                     "--paginate",
                     "--slurp",
                     f"repos/{args.repo}/issues/{args.issue}/events?per_page=100",
-                ]
+                ],
+                read=True,
             )
         )
         existing = labels_before_triage([event for page in pages for event in page])

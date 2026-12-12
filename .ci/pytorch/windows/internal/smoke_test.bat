@@ -70,6 +70,10 @@ echo Checking that MKL is available
 %PYTHON_EXEC% -c "import torch; exit(0 if torch.backends.mkl.is_available() else 1)"
 if ERRORLEVEL 1 exit /b 1
 
+echo Checking that MKL has the LAPACK DLASD2 fix
+%PYTHON_EXEC% %PYTORCH_ROOT%\.ci\pytorch\smoke_test\smoke_test.py --mkl-version-only
+if ERRORLEVEL 1 exit /b 1
+
 if "%NVIDIA_GPU_EXISTS%" == "0" (
     echo "Skip CUDA tests for machines without a Nvidia GPU card"
     goto end
@@ -77,10 +81,6 @@ if "%NVIDIA_GPU_EXISTS%" == "0" (
 
 echo Checking that CUDA archs are setup correctly
 %PYTHON_EXEC% -c "import torch; torch.randn([3,5]).cuda()"
-if ERRORLEVEL 1 exit /b 1
-
-echo Checking that magma is available
-%PYTHON_EXEC% -c "import torch; torch.rand(1).cuda(); exit(0 if torch.cuda.has_magma else 1)"
 if ERRORLEVEL 1 exit /b 1
 
 echo Checking that CuDNN is available

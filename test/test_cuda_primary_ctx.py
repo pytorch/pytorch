@@ -1,5 +1,6 @@
 # Owner(s): ["module: cuda"]
 
+import subprocess
 import sys
 import unittest
 
@@ -40,6 +41,26 @@ class TestCudaPrimaryCtx(TestCase):
                 torch._C._cuda_hasPrimaryContext(device),
                 TestCudaPrimaryCtx.CTX_ALREADY_CREATED_ERR_MSG,
             )
+
+    def test_cpu_optimizer_step_does_not_create_cuda_context(self):
+        # Use a fresh interpreter to test the guard before CUDA is initialized.
+        test_script = """
+import torch
+
+param = torch.nn.Parameter(torch.rand(1, device="cpu"))
+optimizer = torch.optim.Adam([param])
+param.sum().backward()
+optimizer.step()
+if torch._C._cuda_hasPrimaryContext(0):
+    raise AssertionError("CPU optimizer step created a CUDA context")
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", test_script],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
 
     def test_set_device_0(self):
         # In CUDA 12 the behavior of cudaSetDevice has changed. It eagerly creates context on target.
@@ -135,6 +156,27 @@ class TestCudaPrimaryCtx(TestCase):
         self.assertTrue(torch._C._cuda_hasPrimaryContext(1))
 
         x = x.pin_memory()
+
+        # We should still have only created context on 'cuda:1'
+        self.assertFalse(torch._C._cuda_hasPrimaryContext(0))
+        self.assertTrue(torch._C._cuda_hasPrimaryContext(1))
+
+    @unittest.skipIf(not TEST_MULTIGPU, "only one GPU detected")
+    def test_event_destroy(self):
+        event = torch.Event(device="cuda:1")
+        # Init CUDA streams with cuda:1 as the current device, otherwise the
+        # stream priority query initializes a context on cuda:0.
+        with torch.cuda.device(1):
+            stream = torch.cuda.current_stream()
+            event.record(stream)
+
+        # We should have only created context on 'cuda:1'
+        self.assertFalse(torch._C._cuda_hasPrimaryContext(0))
+        self.assertTrue(torch._C._cuda_hasPrimaryContext(1))
+
+        # Destroying the event must restore the lazily-set current device
+        # without initializing its context.
+        del event
 
         # We should still have only created context on 'cuda:1'
         self.assertFalse(torch._C._cuda_hasPrimaryContext(0))

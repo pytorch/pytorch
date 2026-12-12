@@ -1,38 +1,19 @@
 from __future__ import annotations
 
-import builtins
-import operator
+import os
 from dataclasses import dataclass, replace
 from typing import Any, Literal, Self, TYPE_CHECKING
 
+from .._api import _slice_range, _subrange, StorageType
 from .._serialization import _WireDescriptor
 
 
 if TYPE_CHECKING:
+    import builtins
+
     import torch
 
     from ._transport import NIXLTransport
-
-
-def _subrange(
-    size: int, offset: int | None, length: int | None, name: str = "registered memory"
-) -> tuple[int, int]:
-    offset = 0 if offset is None else operator.index(offset)
-    if offset < 0 or offset > size:
-        raise ValueError(f"offset is outside the {name}")
-    length = size - offset if length is None else operator.index(length)
-    if length < 0 or length > size - offset:
-        raise ValueError(f"range exceeds the {name}")
-    return offset, length
-
-
-def _slice_range(size: int, key: builtins.slice) -> tuple[int, int]:
-    if not isinstance(key, builtins.slice):
-        raise TypeError("expected a slice such as [a:b]")
-    start, stop, step = key.indices(size)
-    if step != 1:
-        raise ValueError("slice step must be 1")
-    return start, max(stop - start, 0)
 
 
 @dataclass(frozen=True)
@@ -56,6 +37,10 @@ class NIXLRemoteBuffer(_WireDescriptor):
     memory_type: str
     metadata: bytes
 
+    @property
+    def peer_id(self) -> str:
+        return self.agent_name
+
     def slice(self, offset: int | None = None, length: int | None = None) -> Self:
         offset, length = _subrange(self.length, offset, length, "remote buffer")
         return replace(self, address=self.address + offset, length=length)
@@ -78,6 +63,81 @@ class _Registration:
     def ensure_active(self) -> None:
         if not self.active:
             raise RuntimeError("memory has been unregistered")
+
+
+@dataclass
+class _StorageRegistration:
+    descs: Any
+    memory_type: StorageType
+    device_id: int
+    length: int
+    owned_fd: int | None = None
+    active: bool = True
+
+    def ensure_active(self) -> None:
+        if not self.active:
+            raise RuntimeError("storage has been unregistered")
+
+    def release(self) -> None:
+        self.active = False
+        fd, self.owned_fd = self.owned_fd, None
+        if fd is not None:
+            os.close(fd)
+
+
+class NIXLStorageView:
+    """A local-only byte range in NIXL-registered storage."""
+
+    def __init__(self, storage: NIXLStorage, offset: int, length: int) -> None:
+        self._storage = storage
+        self._offset = offset
+        self._length = length
+
+    @property
+    def memory_type(self) -> StorageType:
+        return self._storage.memory_type
+
+    @property
+    def offset(self) -> int:
+        return self._offset
+
+    @property
+    def length(self) -> int:
+        return self._length
+
+    def slice(self, offset: int | None = None, length: int | None = None) -> Self:
+        self._storage._registration.ensure_active()
+        offset, length = _subrange(self._length, offset, length, "storage view")
+        return type(self)(self._storage, self._offset + offset, length)
+
+    def __getitem__(self, key: builtins.slice) -> Self:
+        return self.slice(*_slice_range(self._length, key))
+
+
+class NIXLStorage:
+    """A file, object, or block range registered with a NIXL storage plugin."""
+
+    def __init__(
+        self, transport: NIXLTransport, registration: _StorageRegistration
+    ) -> None:
+        self._transport = transport
+        self._registration = registration
+
+    @property
+    def memory_type(self) -> StorageType:
+        return self._registration.memory_type
+
+    @property
+    def length(self) -> int:
+        return self._registration.length
+
+    def to_view(
+        self, offset: int | None = None, length: int | None = None
+    ) -> NIXLStorageView:
+        """Return a local-only view addressing a byte range of this storage."""
+        self._registration.ensure_active()
+        offset, length = _subrange(self._registration.length, offset, length, "storage")
+        return NIXLStorageView(self, offset, length)
 
 
 class NIXLMemoryView:

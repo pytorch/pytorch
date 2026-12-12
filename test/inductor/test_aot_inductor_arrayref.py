@@ -9,7 +9,14 @@ from torch._inductor import config
 from torch._inductor.test_case import TestCase
 from torch._inductor.utils import run_and_get_cpp_code
 from torch.testing import FileCheck
-from torch.testing._internal.common_utils import IS_CI, IS_FBCODE, IS_WINDOWS, xfailIf
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    IS_CI,
+    IS_FBCODE,
+    IS_WINDOWS,
+    xfailIf,
+)
+from torch.testing._internal.inductor_utils import RUN_CPU
 
 
 # TORCHINDUCTOR_LITE_MODE=1 (the inductor_aoti_fallback CI config) falls back to
@@ -24,6 +31,16 @@ if IS_WINDOWS and IS_CI:
     if __name__ == "__main__":
         sys.exit(0)
     raise unittest.SkipTest("requires sympy/functorch/filelock")
+
+if not RUN_CPU:
+    # Every test in this file is a CPU test.
+    _reason = (
+        "CPU tests not selected: no C++ compiler, or the device filter excludes cpu"
+    )
+    if __name__ == "__main__":
+        sys.stderr.write(_reason + "\n")
+        sys.exit(0)
+    raise unittest.SkipTest(_reason)
 
 try:
     try:
@@ -194,6 +211,34 @@ class AOTInductorArrayRefTestsTemplate(AOTInductorTestsTemplate):
         ):
             AOTIRunnerUtil.compile(model, example_inputs)
 
+    def test_minimal_arrayref_non_contiguous_output(self):
+        # s[:, :1] is a view with strides (2, 1) into the [8, 2] buffer that the
+        # matmul also reads. The arrayref interface hands each output over as a
+        # flat buffer of numel() elements, so this output has to be copied into
+        # a contiguous buffer; returned as the view, rows 4 to 7 came back as
+        # uninitialized memory.
+        class Model(torch.nn.Module):
+            def forward(self, x, w):
+                s = torch.stack([x.sigmoid(), x.relu()], dim=1)
+                return s[:, :1], s @ w
+
+        example_inputs = (
+            torch.randn(8, device=self.device),
+            torch.randn(2, 3, device=self.device),
+        )
+        model = Model()
+        with config.patch(
+            {
+                "aot_inductor.allow_stack_allocation": self.allow_stack_allocation,
+                "aot_inductor.use_minimal_arrayref_interface": self.use_minimal_arrayref_interface,
+            }
+        ):
+            actual = AOTIRunnerUtil.run(model, example_inputs)
+
+        expected = model(*example_inputs)
+        self.assertEqual(actual[0], expected[0])
+        self.assertEqual(actual[1], expected[1])
+
     def test_simple_v2_interface(self):
         class Model(torch.nn.Module):
             def __init__(self) -> None:
@@ -326,6 +371,14 @@ CPU_TEST_FAILURES = {
     "test_while_loop_with_outer_code": fail_stack_allocation(is_skip=True),
     # TODO: error: cannot convert ArrayRefTensor<float> to AtenTensorHandle
     "test_while_loop_with_outer_buffers": fail_stack_allocation(is_skip=True),
+    # Native lowering has existing while_loop ArrayRefTensor/handle conversion
+    # gaps. ATen fallback (lite) mode supports these cases and must not xfail.
+    **{
+        f"test_while_loop_captured_view_handle_lifetime_view_kind_{view_kind}_iterations_{iterations}": fail_stack_allocation()
+        for view_kind in ("repeat", "dtype", "slice")
+        for iterations in (0, 1, 3)
+        if not LITE_MODE
+    },
     # TODO: use of undeclared identifier 'float8_e4m3fn' and 'half'
     "test_fp8": fail_minimal_arrayref_interface(is_skip=True),
     "test_size_from_multi_output": fail_stack_allocation(is_skip=True),
@@ -376,12 +429,6 @@ CPU_TEST_FAILURES = {
 LITE_MODE_TEST_FAILURES = {
     # Unsupported return type SymIntType for aten.sym_numel
     "test_size_with_unbacked_add_expr": fail_stack_allocation(),
-    # SerializeError: Empty list with type number nyi
-    "test_buffer_mutation_and_force_mmap_weights": fail_stack_allocation(),
-    "test_conv_freezing": fail_stack_allocation(),
-    "test_deconv_freezing": fail_stack_allocation(),
-    "test_freezing": fail_stack_allocation(),
-    "test_linear_freezing": fail_stack_allocation(),
     # Runtime assert is not emitted
     "test_aoti_runtime_asserts_backed_symint": fail_stack_allocation(),
     # Profiler and debug printer instrumentation is not emitted for fallbacks
@@ -421,6 +468,7 @@ if LITE_MODE:
 
 
 class AOTInductorTestABICompatibleCpuWithStackAllocation(TestCase):
+    hw_classification = HardwareClassification.CPU
     device = "cpu"
     device_type = "cpu"
     check_model = check_model
@@ -441,6 +489,7 @@ copy_tests(
 class AOTInductorTestABICompatibleCpuWithStackAllocationAndMinimalArrayRefInterface(
     TestCase
 ):
+    hw_classification = HardwareClassification.CPU
     device = "cpu"
     device_type = "cpu"
     check_model = check_model
@@ -470,6 +519,8 @@ if IS_FBCODE:
 
 
 class TestCppWrapperCpuSelection(TestCase):
+    hw_classification = HardwareClassification.CPU
+
     # https://github.com/pytorch/pytorch/issues/199205
     @xfailIf(LITE_MODE)
     @patch.dict(os.environ, {"AOTI_RUNTIME_CHECK_INPUTS": "1"})

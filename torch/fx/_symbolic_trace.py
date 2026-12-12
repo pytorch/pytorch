@@ -298,6 +298,16 @@ class Tracer(TracerBase):
     in the docstrings of the methods on this class.
     """
 
+    #: When False (the default), a function registered with :func:`wrap` is a leaf
+    #: only under the name it was registered under, in the module that registered
+    #: it, with one wrapper per registration. When True, a function registered in
+    #: the module that defines it is also a leaf under every other global name a
+    #: scanned scope binds it to, e.g. ``from x import wrapped_fn``, and all its
+    #: names share one wrapper during a trace. Set it on a subclass, an instance, or
+    #: on ``torch.fx.Tracer`` itself for the whole process. A trace nested in
+    #: another one keeps the names the outer one patched, whatever either value.
+    wrap_aliases: bool = False
+
     # Not checking BC on this API because the default value for `autowrap_modules`
     # includes the local filepath to the `math` module, which would jitter
     # across machines.
@@ -895,6 +905,13 @@ class Tracer(TracerBase):
                 raise AssertionError(f"Expected FunctionType, got {type(fn)}")
 
             fn_globals = fn.__globals__  # run before it gets patched
+            # A deserialized GraphModule is re-traced through _CodeOnlyModule, whose
+            # forward FX generated, whichever loader compiled it (torch.package's too).
+            from .graph_module import _CodeOnlyModule
+
+            fn_is_generated = isinstance(root, _CodeOnlyModule) or _is_generated_code(
+                fn
+            )
             fn, args = self.create_args_for_root(
                 fn, isinstance(root, torch.nn.Module), concrete_args
             )
@@ -917,10 +934,12 @@ class Tracer(TracerBase):
                 def forward(*args: Any, **kwargs: Any) -> Any:
                     return _orig_module_call(mod, *args, **kwargs)
 
+                mod_forward = getattr(mod, "forward", mod)
                 _autowrap_check(
                     patcher,  # type: ignore[has-type]
-                    getattr(getattr(mod, "forward", mod), "__globals__", {}),
+                    getattr(mod_forward, "__globals__", {}),
                     self._autowrap_function_ids,
+                    scan_importable=not _is_generated_code(mod_forward),
                 )
                 return self.call_module(mod, forward, args, kwargs)
 
@@ -941,8 +960,13 @@ class Tracer(TracerBase):
                     module_call_wrapper,
                     deduplicate=False,
                 )
-                _patch_wrapped_functions(patcher)
-                _autowrap_check(patcher, fn_globals, self._autowrap_function_ids)
+                _patch_wrapped_functions(patcher, aliases=self.wrap_aliases)
+                _autowrap_check(
+                    patcher,
+                    fn_globals,
+                    self._autowrap_function_ids,
+                    scan_importable=not fn_is_generated,
+                )
                 for module in self._autowrap_search:
                     _autowrap_check(
                         patcher, module.__dict__, self._autowrap_function_ids
@@ -1064,6 +1088,8 @@ class Tracer(TracerBase):
 # We key by the globals dict id and function name to ensure we're wrapping a given
 # function only once.
 _wrapped_fns_to_patch: dict[tuple[int, str], dict[str, Any]] = {}
+# The thread that registered each _wrapped_fns_to_patch entry.
+_wrapped_fn_threads: dict[tuple[int, str], int] = {}
 
 # List of methods on classes to wrap (class type, function name)
 # this currently only works for Tensor.* methods that aren't traced properly
@@ -1119,6 +1145,10 @@ def _create_wrapped_func(orig_fn: Callable[_P, _T]) -> Callable[_P, _T]:
             wrapped = functools.wraps(orig_fn)(wrapped)
         except (AttributeError, TypeError):
             pass
+    # Scripting a caller of a patched global, e.g. on another thread mid-trace,
+    # compiles orig_fn rather than this wrapper, whose globals are this module's.
+    if isinstance(orig_fn, FunctionType):
+        wrapped.__prepare_scriptable__ = lambda: orig_fn  # type: ignore[attr-defined]
     return wrapped
 
 
@@ -1207,9 +1237,16 @@ def _make_trampoline(original: Any, key: tuple[int, str]) -> Callable[..., Any]:
 
     def trampoline(*args: Any, **kwargs: Any) -> Any:
         # Read TLS directly so an eager thread does not allocate a patch dict.
+        # wrap_aliases may install the same trampoline under several slot keys so
+        # those names stay identical (a is b); check every key it was bound to.
         patches = getattr(_thread_patches_tls, "patches", None)
-        stack = patches.get(key) if patches is not None else None
-        fn = stack[-1][1] if stack else None
+        fn = None
+        if patches is not None:
+            for k in trampoline._fx_patch_keys:  # type: ignore[attr-defined]
+                stack = patches.get(k)
+                if stack:
+                    fn = stack[-1][1]
+                    break
         if fn is not None:
             return fn(*args, **kwargs)
         if fallback is _MISSING or not callable(fallback):
@@ -1222,6 +1259,8 @@ def _make_trampoline(original: Any, key: tuple[int, str]) -> Callable[..., Any]:
     trampoline._fx_is_trampoline = True  # type: ignore[attr-defined]
     trampoline._fx_original = original  # type: ignore[attr-defined]
     trampoline._fx_patch_key = key  # type: ignore[attr-defined]
+    # Mutable list so wrap_aliases can bind this trampoline to more slot keys.
+    trampoline._fx_patch_keys = [key]  # type: ignore[attr-defined]
     _known_trampolines.add(trampoline)
     if fallback is not _MISSING and fallback is not None:
         setattr(trampoline, "__wrapped__", fallback)
@@ -1362,11 +1401,20 @@ class _PatchedFn(NamedTuple):
         stack = _thread_patches().setdefault(key, [])
         if any(patch is self for patch, _ in stack):
             return
+        # wrap_aliases may ask us to reuse another slot's trampoline so the
+        # aliased names stay identical during the trace (a is b).
+        shared = getattr(self.new_fn, "_fx_shared_trampoline", None)
         with _slot_states_lock:
             state = _slot_states.get(key)
             if state is None:
                 original = self._read()
-                trampoline = _make_trampoline(original, key)
+                if shared is not None:
+                    trampoline = shared
+                    keys = getattr(trampoline, "_fx_patch_keys", None)
+                    if keys is not None and key not in keys:
+                        keys.append(key)
+                else:
+                    trampoline = _make_trampoline(original, key)
                 # Write the trampoline before recording the state so a
                 # failed write cannot leave a state with users > 0 whose
                 # slot was never patched.
@@ -1457,6 +1505,17 @@ class _Patcher:
         super().__init__()
         self.patches_made: list[_PatchedFn] = []
         self.visited: set[int] = set()
+        # wrap_aliases only: id of each function torch.fx.wrap registered => its
+        # wrapper in this trace. _patch_wrapped_functions binds it to the registered
+        # names it patches; _autowrap_check, for ids in importable_fn_ids, to the
+        # other names it patches.
+        self.wrapped_fns: dict[int, Callable[..., Any]] = {}
+        # ids of those registered in the module that defines them; _autowrap_check
+        # also wraps their other names (aliases, from-imports).
+        self.importable_fn_ids: set[int] = set()
+        # wrap_aliases only: id(defined_fn) => the trampoline first installed for
+        # that function in this trace. Later alias slots reuse it so a is b.
+        self._shared_trampolines: dict[int, Callable[..., Any]] = {}
         # The patcher of the trace this one is nested in, if any.
         self.outer = outer
         # Open _maybe_revert_all_patches windows; only the outermost one suspends.
@@ -1507,6 +1566,33 @@ class _Patcher:
         self.patches_made.append(p)
         p.patch()
 
+    def patch_shared(
+        self,
+        frame_dict: dict[str, Any],
+        name: str,
+        new_fn: Callable[..., Any],
+        share_key: int,
+    ) -> None:
+        """Like patch(), but alias slots for share_key share one trampoline.
+
+        wrap_aliases needs the leafed names to stay identical (a is b)
+        during the trace. Each slot still gets a per-thread stack entry for
+        new_fn; only the object written into the globals is shared.
+        """
+        shared = self._shared_trampolines.get(share_key)
+        if shared is not None:
+            try:
+                new_fn._fx_shared_trampoline = shared  # type: ignore[attr-defined]
+                self.patch(frame_dict, name, new_fn)
+            finally:
+                if hasattr(new_fn, "_fx_shared_trampoline"):
+                    delattr(new_fn, "_fx_shared_trampoline")
+        else:
+            self.patch(frame_dict, name, new_fn)
+            # Whatever trampoline ended up in the slot (ours or one already
+            # installed by a concurrent trace) becomes the shared identity.
+            self._shared_trampolines[share_key] = frame_dict[name]
+
     def visit_once(self, thing: object) -> bool:
         """Return True on the first call to with thing, otherwise false"""
         idx = id(thing)
@@ -1552,6 +1638,9 @@ class _Patcher:
         while self.patches_made:
             self.patches_made.pop().revert()
         self.visited.clear()
+        self.wrapped_fns.clear()
+        self.importable_fn_ids.clear()
+        self._shared_trampolines.clear()
 
 
 # The innermost active patcher, per thread: traces running in different threads
@@ -1650,46 +1739,126 @@ def _resolve_lazy_imports(
             _ = frame_dict[name]
 
 
-def _patch_wrapped_functions(patcher: _Patcher) -> None:
+def _is_defined_in(fn: Callable[..., Any], frame_dict: dict[str, Any]) -> bool:
+    """Whether ``fn``, or a function on its ``__wrapped__`` chain (decorators using
+    ``functools.wraps``), was defined in the module whose globals are ``frame_dict``."""
+
+    def defined_here(f: Callable[..., Any]) -> bool:
+        return getattr(f, "__globals__", None) is frame_dict
+
+    try:
+        return defined_here(inspect.unwrap(fn, stop=defined_here))
+    except ValueError:  # a __wrapped__ cycle, or a chain past the recursion limit
+        return False
+
+
+def _patch_wrapped_functions(patcher: _Patcher, *, aliases: bool | None = None) -> None:
     """
-    Go through ``_wrapped_fn_patch_table`` and, for each frame object, wrap
+    Go through ``_wrapped_fns_to_patch`` and, for each frame object, wrap
     the listed global functions in the `_create_wrapped_func` wrapper.
+    If ``aliases`` (default: ``Tracer.wrap_aliases``), also record the functions
+    registered in the module that defines them, so that ``_autowrap_check`` wraps
+    their other names too. The default reads the class attribute on ``Tracer``
+    itself, so an override of ``Tracer.trace`` that calls this helper must pass
+    ``aliases=self.wrap_aliases`` to honour a value set on its subclass or instance.
     """
-    # Resolving a lazy import may run a body that registers more wraps.
+    if aliases is None:
+        aliases = Tracer.wrap_aliases
+    this_thread = threading.get_ident()
     patched: set[tuple[int, str]] = set()
-    while pending := [k for k in list(_wrapped_fns_to_patch) if k not in patched]:
+    pending = list(_wrapped_fns_to_patch)
+    while pending:
         for key in pending:
             patched.add(key)
             frame_dict = _wrapped_fns_to_patch[key]
             name = key[1]
             _resolve_lazy_imports(patcher, frame_dict, (name,))
-            current = frame_dict.get(name, _MISSING)
-            orig_fn = _original_if_trampoline(current, name)
-            if orig_fn is _MISSING:
-                raise KeyError(name)
-            patcher.patch(frame_dict, name, _create_wrapped_func(orig_fn))
+            # Read through a trampoline so we wrap the original, not the trampoline.
+            if name in frame_dict:
+                orig_fn = _original_if_trampoline(frame_dict[name], name)
+            elif hasattr(builtins, name):
+                orig_fn = getattr(builtins, name)
+            else:
+                # Its module body has not defined it yet, e.g. one another thread is
+                # running.
+                continue
+            if not aliases:  # one wrapper per registration
+                patcher.patch(frame_dict, name, _create_wrapped_func(orig_fn))
+                continue
+            defined_fn = orig_fn
+            if getattr(defined_fn, "_fx_already_patched", False):
+                # A nested trace finds the enclosing trace's wrapper here. The default
+                # covers a MagicMock, which answers _fx_already_patched but raises
+                # AttributeError for the dunder __wrapped__.
+                defined_fn = getattr(defined_fn, "__wrapped__", defined_fn)
+            # One wrapper per function, whichever names and modules register it.
+            # Store the wrapper itself (not the trampoline in the slot) so alias
+            # slots can share it; patch_shared keeps one trampoline for a is b.
+            wrapper = patcher.wrapped_fns.get(id(defined_fn))
+            if wrapper is None:
+                wrapper = _create_wrapped_func(orig_fn)
+            patcher.patch_shared(frame_dict, name, wrapper, id(defined_fn))
+            patcher.wrapped_fns.setdefault(id(defined_fn), wrapper)
+            if _is_defined_in(defined_fn, frame_dict):
+                patcher.importable_fn_ids.add(id(defined_fn))
+        # A module body _resolve_lazy_imports ran may have registered more wraps.
+        # Another thread's body may still be running, e.g. about to script a caller
+        # of the name it just registered, so leave its registrations alone.
+        pending = [
+            k
+            for k in list(_wrapped_fns_to_patch)
+            if k not in patched and _wrapped_fn_threads.get(k) == this_thread
+        ]
 
     for cls, name in _wrapped_methods_to_patch:
         patcher.patch_method(cls, name, _create_wrapped_method(cls, name))
 
 
+def _is_generated_code(fn: object) -> bool:
+    """Whether ``fn`` was compiled from source FX's loader holds: a GraphModule's
+    ``forward``, as ``recompile`` or a pickle load builds it. Its globals bind each
+    call_function target under a global name, and codegen already re-registers with
+    :func:`wrap` the names of nodes a trace leafed, so the scan for other names of
+    wrapped functions skips those globals: a re-trace leafs what the first trace
+    leafed, as before. Ordinary code that shares those globals is scanned as the
+    first visitor of the dict decides."""
+    from .graph_module import _loader
+
+    filename = getattr(getattr(fn, "__code__", None), "co_filename", None)
+    return filename is not None and filename in _loader.eval_cache
+
+
 def _autowrap_check(
-    patcher: _Patcher, frame_dict: dict[str, Any], function_ids: set[int]
+    patcher: _Patcher,
+    frame_dict: dict[str, Any],
+    function_ids: set[int],
+    *,
+    scan_importable: bool = True,
 ) -> None:
     """
     Some methods, like `math.sqrt` are common enough we want to automatically wrap them as we see them.
-    This method searches a scope for them and patches them if found.
+    This method searches a scope for them and patches them if found, along with any
+    other name bound to a function in ``patcher.importable_fn_ids`` (e.g.
+    ``from x import wrapped_fn``) unless ``scan_importable`` is False.
     """
     if patcher.visit_once(frame_dict):
         _resolve_lazy_imports(patcher, frame_dict)
         for name, value in list(frame_dict.items()):
-            if name.startswith("_") or not callable(value):
+            if not callable(value):
                 continue
-            # Unwrap after the filters so arbitrary globals (e.g. torch.ops)
-            # are never probed for a ``__func__`` attribute.
-            value = _unwrap_fx_trampoline(value)
-            if id(value) in function_ids:
-                patcher.patch(frame_dict, name, _create_wrapped_func(value))
+            # Unwrap after the callable filter so arbitrary globals (e.g. torch.ops)
+            # are never probed for a ``__func__`` attribute; also so importable
+            # / function_ids checks key off the original, not a trampoline.
+            unwrapped = _unwrap_fx_trampoline(value)
+            if scan_importable and id(unwrapped) in patcher.importable_fn_ids:
+                patcher.patch_shared(
+                    frame_dict,
+                    name,
+                    patcher.wrapped_fns[id(unwrapped)],
+                    id(unwrapped),
+                )
+            elif not name.startswith("_") and id(unwrapped) in function_ids:
+                patcher.patch(frame_dict, name, _create_wrapped_func(unwrapped))
 
 
 @overload
@@ -1727,6 +1896,27 @@ def wrap(fn_or_name: str | Callable[..., Any]) -> str | Callable[..., Any]:
     "leaf modules", that is, they are functions that are left as calls in the FX trace
     rather than traced through.
 
+    The function is a leaf only under the name it was registered under, in the
+    module that registered it: by default, another module's
+    ``from foo.bar.baz import my_custom_function`` binding is traced through. To
+    also leaf it under its other names, set :attr:`Tracer.wrap_aliases` to True on a
+    ``Tracer`` subclass or instance, or on ``torch.fx.Tracer`` for the whole process.
+
+    With ``wrap_aliases``, a function wrapped in the module that defines it is also a
+    leaf under any other global name bound to it in a scope the trace scans: an alias
+    in its own module, or a from-import under any name elsewhere. The trace scans the
+    traced function's globals and the tracer's ``autowrap_modules`` when it starts,
+    and a submodule's ``forward`` globals when that submodule is first called, so a
+    call made from those globals before then is traced through. "Defines" looks
+    through decorators that set ``__wrapped__`` (``functools.wraps``, so
+    ``torch.no_grad()`` and ``functools.cache`` too). If only modules that imported a
+    function wrap it, it is a leaf only under the names they registered. During such
+    a trace, the names leafed for a function registered in its defining module all
+    hold one wrapper, so those names stay identical (``a is b``), except in a trace
+    nested in one without ``wrap_aliases``: it keeps that trace's wrappers. A
+    reference taken another way (an attribute set in ``__init__``, a dict key, a
+    default argument or a closure) still holds the original function.
+
     Args:
 
         fn_or_name (Union[str, Callable]): The function or name of the global function to insert into the
@@ -1763,9 +1953,9 @@ def wrap(fn_or_name: str | Callable[..., Any]) -> str | Callable[..., Any]:
                 "wrap must be called at the top level of a module"
             )
 
-        # consider implementing Callable version of this via _autowrap_function_ids / _autowrap_search
-        # semantics would be slightly different, but would add support `from x import wrapped_function`
-        _wrapped_fns_to_patch[(id(f.f_globals), fn_name)] = f.f_globals
+        key = (id(f.f_globals), fn_name)
+        _wrapped_fn_threads[key] = threading.get_ident()
+        _wrapped_fns_to_patch[key] = f.f_globals
     finally:
         # Holding our own frame in a local makes a reference cycle that keeps the
         # entire calling stack (and its tensors) alive until the next gc. That stack
