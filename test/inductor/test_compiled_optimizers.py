@@ -537,7 +537,9 @@ def make_test(
     return test_fn
 
 
-def make_recompile_test(optim_cls, closure=None, kernel_count=2, **kwargs):
+def make_recompile_test(
+    optim_cls, closure=None, kernel_count=2, recompile_kernel_count=None, **kwargs
+):
     @config.patch("score_fusion_memory_threshold", 1)
     @requires_gpu
     def test_fn(self):
@@ -584,12 +586,16 @@ def make_recompile_test(optim_cls, closure=None, kernel_count=2, **kwargs):
             # currently, we compile the step and the rest of the computation
             # separately because the step is a single element tensor
             # hence, the usual kernel count is 2
-            # multiply by 2 to account for the recompile
-            multiplier = 2
+            # add the kernels of the recompile, the same count by default
+            num_recompile_kernels = (
+                kernel_count
+                if recompile_kernel_count is None
+                else recompile_kernel_count
+            )
 
             self.assertEqual(
                 torch._inductor.metrics.generated_kernel_count,
-                multiplier * kernel_count,
+                kernel_count + num_recompile_kernels,
             )
 
     return test_fn
@@ -751,8 +757,10 @@ class CompiledOptimizerTests(TestCase):
         ASGD, kernel_count=8, lr=0.01, foreach=False
     )
     test_asgd_recompile_foreach = make_recompile_test(ASGD, lr=0.01, foreach=True)
+    # The recompile makes lr a dynamic float. The two same-shape updates then read
+    # the same lr tensor, so each pair fuses into one kernel.
     test_sgd_recompile_single = make_recompile_test(
-        SGD, kernel_count=4, lr=0.01, foreach=False
+        SGD, kernel_count=4, recompile_kernel_count=2, lr=0.01, foreach=False
     )
     test_sgd_recompile_foreach = make_recompile_test(
         SGD, kernel_count=1, lr=0.01, foreach=True
