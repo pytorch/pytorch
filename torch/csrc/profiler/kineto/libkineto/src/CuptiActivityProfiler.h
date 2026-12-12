@@ -18,7 +18,7 @@ namespace KINETO_NAMESPACE {
 
 class CuptiActivityProfiler : public GenericActivityProfiler {
  public:
-  CuptiActivityProfiler(CuptiActivityApi& cupti, bool cpuOnly);
+  CuptiActivityProfiler(CuptiActivityApi& cupti, bool hasDeviceToTrace);
   CuptiActivityProfiler(const CuptiActivityProfiler&) = delete;
   CuptiActivityProfiler& operator=(const CuptiActivityProfiler&) = delete;
   CuptiActivityProfiler(CuptiActivityProfiler&&) = delete;
@@ -26,6 +26,8 @@ class CuptiActivityProfiler : public GenericActivityProfiler {
   ~CuptiActivityProfiler() override = default;
 
  protected:
+  bool acquireGpuTracing() override;
+  void releaseGpuTracing() override;
   void setMaxGpuBufferSize(int64_t size) override;
   void enableGpuTracing() override;
   void disableGpuTracing() override;
