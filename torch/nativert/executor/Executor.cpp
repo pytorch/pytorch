@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <memory>
+#include <optional>
 
 #include <c10/util/Enumerate.h>
 #include <c10/util/Synchronized.h>
@@ -25,10 +26,10 @@ Executor::Executor(
           executorConfig_.runConstFolding
               ? std::optional<ConstantFolder>(*graph_)
               : std::nullopt),
-      executionFrames_(executorConfig_.maxNumConcurrentThreads),
-      inactiveExecutionFrames_(executorConfig_.maxNumConcurrentThreads),
-      numExecutionFrames_(0),
       lastClearedTimestamp_(getCurrentTimestampSeconds()) {
+  TORCH_CHECK(
+      executorConfig_.maxNumConcurrentThreads > 0,
+      "maxNumConcurrentThreads must be positive");
   if (weights) {
     initialize(weights, pytorchStreamReader);
   }
@@ -188,25 +189,45 @@ Executor::ExecutorFramePtr Executor::getExecutorFrameFromPool() {
   std::shared_ptr<Weights> weights;
   weights_.withLock([&](auto& w) { weights = w; });
 
-  // Try to get a frame from the main pool or create a new one
   std::unique_ptr<ExecutionFrame> frame;
+  bool shouldCreateFrame = false;
 
-  // Try to get a frame from executionFrames_ or inactiveExecutionFrames_
-  while (!executionFrames_.readIfNotEmpty(frame) &&
-         !inactiveExecutionFrames_.readIfNotEmpty(frame)) {
-    int64_t numFrames = numExecutionFrames_.load();
-    if (numFrames < executorConfig_.maxNumConcurrentThreads) {
-      if (numExecutionFrames_.compare_exchange_strong(
-              numFrames, numFrames + 1)) {
-        return ExecutorFramePtr{
-            std::make_unique<ExecutionFrame>(
-                *graph_, *weights, executorConfig_, layoutPlanner_.get()),
-            *this};
+  {
+    std::unique_lock<std::mutex> lock(poolMutex_);
+    while (executionFrames_.empty() && inactiveExecutionFrames_.empty()) {
+      const int64_t numFrames =
+          numExecutionFrames_.load(std::memory_order_relaxed);
+      if (numFrames < executorConfig_.maxNumConcurrentThreads) {
+        numExecutionFrames_.store(numFrames + 1, std::memory_order_relaxed);
+        shouldCreateFrame = true;
+        break;
       }
-    } else {
-      sem_.acquire();
+      ++waitingThreads_;
+      poolCv_.wait(lock);
+      --waitingThreads_;
+    }
+    if (!shouldCreateFrame) {
+      auto& freeFrames = executionFrames_.empty() ? inactiveExecutionFrames_
+                                                  : executionFrames_;
+      frame = std::move(freeFrames.front());
+      freeFrames.pop_front();
     }
   }
+
+  if (shouldCreateFrame) {
+    try {
+      frame = std::make_unique<ExecutionFrame>(
+          *graph_, *weights, executorConfig_, layoutPlanner_.get());
+    } catch (...) {
+      {
+        std::lock_guard<std::mutex> lock(poolMutex_);
+        releaseFrameSlotLocked();
+      }
+      throw;
+    }
+    return ExecutorFramePtr{std::move(frame), *this};
+  }
+
   ExecutorFramePtr ptr{std::move(frame), *this};
 
   if (ptr->weightVersion() != weights->version()) {
@@ -215,70 +236,75 @@ Executor::ExecutorFramePtr Executor::getExecutorFrameFromPool() {
   return ptr;
 }
 
-void Executor::clearStaleExecutionFrames() {
-  LOG(INFO) << "Clearing stale execution frames";
-  std::unique_lock<std::mutex> lock(cleanupLock_, std::try_to_lock);
-  if (!lock.owns_lock()) {
-    // Another thread is already doing cleanup
-    return;
+void Executor::releaseFrameSlotLocked() {
+  numExecutionFrames_.fetch_sub(1, std::memory_order_relaxed);
+  if (waitingThreads_ > 0) {
+    poolCv_.notify_one();
   }
-  // Update timestamp first to minimize contention
-  lastClearedTimestamp_ = getCurrentTimestampSeconds();
+}
 
-  // Get the size of active execution frames queue directly
-  size_t activeFramesSize = executionFrames_.size();
-  size_t inactiveFramesSize = inactiveExecutionFrames_.size();
-  size_t total = activeFramesSize + inactiveFramesSize;
-  size_t numCleared = 0;
-  std::unique_ptr<ExecutionFrame> frame;
+Executor::CleanupResult Executor::clearStaleExecutionFramesLocked(int64_t now) {
+  lastClearedTimestamp_ = now;
 
-  // If number of active frames is less than the configured min, then transfer
-  // the difference from inactive frames
-  size_t configuredMin = static_cast<size_t>(
+  const size_t activeFramesSize = executionFrames_.size();
+  const size_t inactiveFramesSize = inactiveExecutionFrames_.size();
+  const size_t total = activeFramesSize + inactiveFramesSize;
+
+  // If number of active frames is less than the configured min, transfer the
+  // difference from inactive frames so they are kept across this pass.
+  const size_t configuredMin = static_cast<size_t>(
       std::max<int64_t>(0, executorConfig_.minNumExecutionFrames));
-  size_t minFramesToKeep = std::min(configuredMin, total);
-  size_t framesToTransfer = activeFramesSize < minFramesToKeep
+  const size_t minFramesToKeep = std::min(configuredMin, total);
+  const size_t framesToTransfer = activeFramesSize < minFramesToKeep
       ? minFramesToKeep - activeFramesSize
       : 0;
-  for (size_t i = 0;
-       i < framesToTransfer && inactiveExecutionFrames_.readIfNotEmpty(frame);
+  for (size_t i = 0; i < framesToTransfer && !inactiveExecutionFrames_.empty();
        ++i) {
-    executionFrames_.writeIfNotFull(std::move(frame));
+    executionFrames_.push_back(std::move(inactiveExecutionFrames_.front()));
+    inactiveExecutionFrames_.pop_front();
   }
 
-  size_t newActiveFramesSize = executionFrames_.size();
+  // Clear remaining inactive frames (unused in the last interval). Swap them
+  // out in O(1); the caller destroys them after releasing poolMutex_, and
+  // their slots stay taken until then.
+  std::deque<std::unique_ptr<ExecutionFrame>> framesToDestroy;
+  framesToDestroy.swap(inactiveExecutionFrames_);
 
-  // Clear remaining inactive frames (i.e. those that were not used in the last
-  // time interval)
-  while (inactiveExecutionFrames_.readIfNotEmpty(frame)) {
-    ++numCleared;
-    frame.reset();
-    numExecutionFrames_ -= 1;
-  }
+  // Move active frames to inactive so they are cleared next time if unused.
+  inactiveExecutionFrames_.swap(executionFrames_);
 
-  // Move active frames to inactive so they are cleared next time if not used.
-  // Check newActiveFramesSize > 0 before popping so we never pop and drop a
-  // frame without decrementing numExecutionFrames_ when the count reaches 0.
-  while (newActiveFramesSize > 0 && executionFrames_.readIfNotEmpty(frame)) {
-    --newActiveFramesSize;
-    inactiveExecutionFrames_.writeIfNotFull(std::move(frame));
-  }
+  return CleanupResult{std::move(framesToDestroy), total};
+}
 
-  LOG(INFO) << "Cleared " << numCleared << " out of " << total
+void Executor::destroyStaleFrames(CleanupResult&& cleanup) {
+  const size_t numCleared = cleanup.framesToDestroy.size();
+  LOG(INFO) << "Cleared " << numCleared << " out of "
+            << cleanup.totalBeforeCleanup
             << " ExecutionFrame instances in the pool";
+  if (numCleared == 0) {
+    return;
+  }
+  cleanup.framesToDestroy.clear();
+
+  std::lock_guard<std::mutex> lock(poolMutex_);
+  numExecutionFrames_.fetch_sub(
+      static_cast<int64_t>(numCleared), std::memory_order_relaxed);
+  if (waitingThreads_ > 0) {
+    poolCv_.notify_all();
+  }
+}
+
+void Executor::clearStaleExecutionFrames() {
+  CleanupResult cleanup;
+  {
+    std::lock_guard<std::mutex> lock(poolMutex_);
+    cleanup = clearStaleExecutionFramesLocked(getCurrentTimestampSeconds());
+  }
+  destroyStaleFrames(std::move(cleanup));
 }
 
 void Executor::returnExecutorFrameToPool(
     std::unique_ptr<ExecutionFrame> frame) {
-  // Check if it's time to clean up stale frames
-  // TODO: consider moving cleanup to a dedicated thread so it does not impact
-  // p99 latency
-  if (executorConfig_.doExecutionFrameCleanup &&
-      getCurrentTimestampSeconds() - lastClearedTimestamp_ >
-          executorConfig_.executionFramePoolCleanupIntervalSec) {
-    clearStaleExecutionFrames();
-  }
-
   try {
     frame->destroyBorrowedIValues();
     // When tryFreeUnmanagedValuesAfterUse is false, intermediate values are
@@ -288,16 +314,39 @@ void Executor::returnExecutorFrameToPool(
     if (!executorConfig_.tryFreeUnmanagedValuesAfterUse) {
       frame->clearNonPersistentValues();
     }
-    // Always return to active execution frame pool, indicating that frame was
-    // used in the previous time interval
-    TORCH_CHECK(
-        executionFrames_.writeIfNotFull(std::move(frame)),
-        "ExecutionFrame pool full");
   } catch (...) {
-    sem_.release();
+    {
+      std::lock_guard<std::mutex> lock(poolMutex_);
+      releaseFrameSlotLocked();
+    }
     throw;
   }
-  sem_.release();
+
+  // Check if it's time to clean up stale frames
+  // TODO: consider moving cleanup to a dedicated thread so it does not impact
+  // p99 latency
+  const int64_t now = executorConfig_.doExecutionFrameCleanup
+      ? getCurrentTimestampSeconds()
+      : 0;
+  std::optional<CleanupResult> cleanup;
+  {
+    std::lock_guard<std::mutex> lock(poolMutex_);
+    if (executorConfig_.doExecutionFrameCleanup &&
+        now - lastClearedTimestamp_ >
+            executorConfig_.executionFramePoolCleanupIntervalSec) {
+      cleanup = clearStaleExecutionFramesLocked(now);
+    }
+    // Always return to active execution frame pool, indicating that frame was
+    // used in the previous time interval
+    executionFrames_.push_back(std::move(frame));
+    if (waitingThreads_ > 0) {
+      poolCv_.notify_one();
+    }
+  }
+
+  if (cleanup) {
+    destroyStaleFrames(std::move(*cleanup));
+  }
 }
 
 std::vector<c10::IValue> Executor::execute(std::vector<c10::IValue> inputs) {
