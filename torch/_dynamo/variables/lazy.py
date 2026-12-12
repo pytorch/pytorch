@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from typing import Self
 
+    from ..codegen import PyCodegen
     from ..symbolic_convert import InstructionTranslatorBase
     from .tensor import SymNodeVariable
 
@@ -288,11 +289,14 @@ class LazyVariableTracker(VariableTracker, metaclass=VariableTrackerMeta):
 
         value_cls = type(value)
         if issubclass(value_cls, LazyVariableTracker):
-            # Allow LazyConstantVariable and ComputedLazyConstantVariable to
-            # stay lazy when returning from a frame
-            keep_lazy = allow_lazy_constant and isinstance(
-                value, (LazyConstantVariable, ComputedLazyConstantVariable)
+            # Allow lazy constants and lazy SymNode strings to stay lazy when
+            # returning from a frame
+            lazy_types = (
+                LazyConstantVariable,
+                ComputedLazyConstantVariable,
+                LazySymNodeStringVariable,
             )
+            keep_lazy = allow_lazy_constant and isinstance(value, lazy_types)
             if keep_lazy:
                 result = value
             else:
@@ -730,6 +734,40 @@ class LazySymNodeFormatString:
 
     def __repr__(self) -> str:
         return self.format_string.format(self.sym_node_var.evaluate_expr())
+
+
+class LazySymNodeStringVariable(LazyVariableTracker):
+    """
+    A string formatted from a SymNode.  Realizing specializes the SymNode; if
+    never realized, output bytecode formats the SymNode's runtime value instead.
+    """
+
+    @staticmethod
+    def create(  # pyrefly: ignore[bad-param-name-override, bad-override]
+        sym_node_var: SymNodeVariable, format_string: str
+    ) -> LazySymNodeStringVariable:
+        value = LazySymNodeFormatString(sym_node_var, format_string)
+        return LazySymNodeStringVariable(LazyCache(value, None), source=None)
+
+    def lazy_isinstance(self, cls: type) -> bool:
+        from .constant import ConstantVariable
+        from .misc import StringFormatVariable
+
+        # Realizes to ConstantVariable, or StringFormatVariable for unbacked SymNodes
+        if self.is_realized() or any(
+            issubclass(t, cls) for t in (ConstantVariable, StringFormatVariable)
+        ):
+            return super().lazy_isinstance(cls)
+        return False
+
+    def reconstruct(self, codegen: PyCodegen) -> None:
+        if self.is_realized():
+            return self.realize().reconstruct(codegen)
+        from .misc import StringFormatVariable
+
+        value: LazySymNodeFormatString = self.peek_value()
+        args: list[VariableTracker] = [value.sym_node_var]
+        codegen(StringFormatVariable.create(codegen.tx, value.format_string, args, {}))
 
 
 def _create_realize_and_forward(

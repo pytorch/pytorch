@@ -356,11 +356,9 @@ def _try_computed_lazy_constant(
 
 def _lazy_sym_node_string(arg: SymNodeVariable, format_string: str) -> VariableTracker:
     """format_string.format(arg), specializing on arg only if the result is used."""
-    from .lazy import LazySymNodeFormatString, LazyVariableTracker
+    from .lazy import LazySymNodeStringVariable
 
-    return LazyVariableTracker.create(
-        LazySymNodeFormatString(arg, format_string), source=None
-    )
+    return LazySymNodeStringVariable.create(arg, format_string)
 
 
 def populate_builtin_to_tensor_fn_map() -> None:

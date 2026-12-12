@@ -11726,10 +11726,10 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
 
     def test_guard_sym_node_fstring_when_used(self):
         def fn(x):
-            # assign fstring to a variable causes the fstring to be used,
-            # which realizes the variable tracker.
+            # comparing the fstring uses its value, which realizes the variable
+            # tracker and guards on x.shape[0]
             f_str = f"{x.shape[0]}"
-            return x.sin(), f_str
+            return x.sin(), f_str == "10"
 
         guard_failure = None
 
@@ -11752,6 +11752,21 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         self.assertEqual(out, opt_out)
         self.assertTrue(guard_failure is not None)
         self.assertIn("""tensor 'x' size mismatch at index 0""", guard_failure[0])
+
+    def test_sym_node_fstring_returned_without_guard(self):
+        def fn(x):
+            n = x.shape[0]
+            f_str = f"{n}"
+            torch._dynamo.graph_break()
+            return x.sin(), f_str, [f"{n:x}", repr(n)]
+
+        cnt = torch._dynamo.testing.CompileCounter()
+        opt_fn = torch.compile(fn, backend=cnt, dynamic=True)
+        for n in (10, 9, 17):
+            x = torch.randn(n, 11)
+            self.assertEqual(opt_fn(x), fn(x))
+        # One graph on each side of the graph break, no recompiles
+        self.assertEqual(cnt.frame_count, 2)
 
     def test_sym_node_string_conversions(self):
         def fn(x):
