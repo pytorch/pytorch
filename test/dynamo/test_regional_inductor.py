@@ -1699,6 +1699,135 @@ def forward(self, primals_0, primals_1, amax, log, tangents_0):
             ignore_empty_lines=True,
         )
 
+    @torch._dynamo.config.patch(inline_single_use_invoke_subgraph=False)
+    def test_regional_inductor_conj_and_neg_view_operands(self):
+        from torch._inductor import config as inductor_config
+        from torch._inductor.decomposition import select_decomp_table
+
+        torch.manual_seed(0)
+        region_opts = get_invoke_subgraph_compile_options()
+        region_opts_decomp = get_invoke_subgraph_compile_options(
+            decompositions=dict(select_decomp_table())
+        )
+        nested_region = torch.compiler.nested_compile_region
+        scale_region = nested_region(lambda x: x * 3, options=region_opts)
+        double_neg_region = nested_region(
+            lambda x: x._neg_view() * 3, options=region_opts
+        )
+        complex_scale_region = nested_region(
+            lambda z: z * (1.0 + 2.0j), options=region_opts
+        )
+        complex_real_imag_region = nested_region(
+            lambda z: z.real * 3.0 + z.imag * 5.0, options=region_opts_decomp
+        )
+        make_neg_region = nested_region(
+            lambda x: torch._neg_view(x * 2.0), options=region_opts
+        )
+        make_conj_region = nested_region(
+            lambda z: torch.conj(z * 2.0), options=region_opts
+        )
+        regional_backend = aot_autograd(
+            fw_compiler=regional_inductor_invoke_subgraph,
+            bw_compiler=regional_inductor_invoke_subgraph,
+        )
+        vec = torch.tensor([1.0, 2.0, 3.0])
+        complex_vec = torch.tensor([1.0 + 2.0j, 3.0 + 4.0j])
+        matrix = torch.arange(6.0).reshape(2, 3)
+        conv_weight = torch.randn(2, 2, 1, 1)
+        conv_input = torch.randn(1, 2, 4, 4)
+
+        def scalar_loss(t):
+            return t.abs().sum() if t.is_complex() else t.sum()
+
+        def check_regional(fn, base_args, requires_grad_modes=(False, True)):
+            for requires_grad in requires_grad_modes:
+                refs = [
+                    t.detach().clone().requires_grad_(requires_grad) for t in base_args
+                ]
+                ref_out = fn(*refs)
+                if requires_grad:
+                    scalar_loss(ref_out).backward()
+                inputs = [
+                    t.detach().clone().requires_grad_(requires_grad) for t in base_args
+                ]
+                torch._dynamo.reset()
+                out = torch.compile(fn, backend=regional_backend, fullgraph=True)(
+                    *inputs
+                )
+                if requires_grad:
+                    scalar_loss(out).backward()
+                    self.assertEqual([t.grad for t in inputs], [t.grad for t in refs])
+                self.assertEqual(out, ref_out)
+
+        # Regional inductor: _neg_view & conj/conj+neg across views (infer + train).
+        for fn, args, rg_modes in (
+            (lambda x: scale_region(torch._neg_view(x)), (vec,), (False, True)),
+            (lambda x: double_neg_region(torch._neg_view(x)), (vec,), (False, True)),
+            (
+                lambda x: scale_region(x) * 2 + scale_region(torch._neg_view(x)),
+                (vec,),
+                (False, True),
+            ),
+            (
+                lambda x: double_neg_region(torch._neg_view(x).t()),
+                (matrix,),
+                (False, True),
+            ),
+            (
+                lambda x: double_neg_region(torch._neg_view(x).expand(4, 3)),
+                (vec,),
+                (False, True),
+            ),
+            (
+                lambda x, w: double_neg_region(
+                    torch._neg_view(torch.nn.functional.conv2d(x, w))
+                ),
+                (conv_input, conv_weight),
+                (False, True),
+            ),
+            (lambda c: complex_scale_region(torch.conj(c)), (complex_vec,), (True,)),
+            (
+                lambda c: complex_scale_region(torch.conj(c)._neg_view()),
+                (complex_vec,),
+                (True,),
+            ),
+            (
+                lambda c: complex_real_imag_region(torch.conj(c)),
+                (complex_vec,),
+                (True,),
+            ),
+            (
+                lambda c: complex_real_imag_region(torch.conj(c)._neg_view()),
+                (complex_vec,),
+                (True,),
+            ),
+        ):
+            check_regional(fn, args, rg_modes)
+
+        # Repeated regional invoke_subgraph calls returning conj/neg outputs preserve
+        # values and bits under both assume_unaligned_fallback_output settings.
+        def two_region_calls(region_fn, t):
+            scaled = region_fn(t) * 5.0
+            return scaled + 1.0, scaled + 2.0, region_fn(t + 1.0)
+
+        for (fn, arg), unaligned in [
+            (case, flag)
+            for case in (
+                (lambda a: two_region_calls(make_neg_region, a), vec),
+                (lambda z: two_region_calls(make_conj_region, z), complex_vec),
+            )
+            for flag in (False, True)
+        ]:
+            with inductor_config.patch(assume_unaligned_fallback_output=unaligned):
+                ref = fn(arg)
+                torch._dynamo.reset()
+                out = torch.compile(fn, backend=regional_backend, fullgraph=True)(arg)
+                for ref_item, out_item in zip(ref, out):
+                    self.assertEqual(
+                        (out_item, out_item.is_neg(), out_item.is_conj()),
+                        (ref_item, ref_item.is_neg(), ref_item.is_conj()),
+                    )
+
 
 @skipIfTorchDynamo("Not a suitable dynamo wrapped test")
 class TestRegionalOutputCode(torch._inductor.test_case.TestCase):

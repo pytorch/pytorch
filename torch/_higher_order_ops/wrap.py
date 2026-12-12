@@ -444,6 +444,8 @@ class TagActivationCheckpoint(HigherOrderOperator):
 
 
 tag_activation_checkpoint = TagActivationCheckpoint()
+tag_activation_checkpoint.fallthrough(DispatchKey.Conjugate)
+tag_activation_checkpoint.fallthrough(DispatchKey.Negative)
 
 
 def _always_prefer_recompute(ctx, op, *args, **kwargs):

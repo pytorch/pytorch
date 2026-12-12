@@ -442,6 +442,8 @@ class InvokeSubgraphHOP(HigherOrderOperator):
 
 
 invoke_subgraph = InvokeSubgraphHOP()
+invoke_subgraph.fallthrough(DispatchKey.Conjugate)
+invoke_subgraph.fallthrough(DispatchKey.Negative)
 
 
 def invoke_subgraph_infer(
