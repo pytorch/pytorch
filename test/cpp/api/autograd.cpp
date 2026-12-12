@@ -10,6 +10,8 @@
 
 #include <test/cpp/api/support.h>
 
+#include <thread>
+
 using namespace torch::autograd;
 using namespace torch::test;
 
@@ -30,6 +32,22 @@ std::string graph_desc(c10::intrusive_ptr<Node> node) {
 
 Variable simple_fn(const Variable& x, const Variable& y) {
   return x + 2 * y + x * y;
+}
+
+TEST(AutogradAPITests, ConcurrentParentsOfSharedLeaf) {
+  auto leaf = torch::ones({}, torch::requires_grad());
+  auto edge = impl::gradient_edge(leaf);
+  Identity left, right;
+
+  // TSan checks concurrent writes to the shared AccumulateGrad node.
+  std::thread worker([&] { left.set_next_edges({edge}); });
+  right.set_next_edges({edge});
+  worker.join();
+
+  EXPECT_EQ(left.topological_nr(), 1);
+  EXPECT_EQ(right.topological_nr(), 1);
+  ASSERT_THROWS_WITH(
+      edge.function->add_next_edge(Edge()), "already has a parent");
 }
 
 TEST(AutogradAPITests, RegisterHookVoidReturnAcceptsUndefinedTensor) {

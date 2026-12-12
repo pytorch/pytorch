@@ -18,6 +18,7 @@
 #include <c10/util/irange.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <initializer_list>
 #include <memory>
@@ -303,7 +304,7 @@ struct TORCH_API Node : c10::intrusive_ptr_target {
 
   void update_topological_nr(const Edge& edge) {
     TORCH_INTERNAL_ASSERT(
-        !has_parent_,
+        !has_parent_.load(std::memory_order_relaxed),
         "Cannot update a node's topological_nr after it already has a parent."
         " If we allow this, we can no longer guarantee that a parent's"
         " topo_nr is always greater than those of all its children")
@@ -412,7 +413,7 @@ struct TORCH_API Node : c10::intrusive_ptr_target {
   //      2 -> 3 -> 0               2 < 3, yet there exists a path from 2 to 3!
   //
   uint64_t topological_nr() const noexcept {
-    has_parent_ = true;
+    has_parent_.store(true, std::memory_order_relaxed);
     return topological_nr_;
   }
 
@@ -659,10 +660,10 @@ struct TORCH_API Node : c10::intrusive_ptr_target {
   // See NOTE [ Topological Number ]
   uint64_t topological_nr_ = 0;
 
-  // Tracks whether this node has been added as the next_edge of another node
-  // via set_next_edge(s), which always calls topological_nr() of all its
-  // children See NOTE [ Topological Number ] for why we need this.
-  mutable bool has_parent_ = false;
+  // Multiple parents can mark the same child concurrently. Relaxed ordering
+  // suffices because this flag checks an invariant without publishing any data.
+  // See NOTE [ Topological Number ].
+  mutable std::atomic<bool> has_parent_{false};
 
   // See node_creation_hooks_fired() above. Placed next to has_parent_ so it
   // packs into the padding before thread_id_.
