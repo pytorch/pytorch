@@ -74,8 +74,8 @@ namespace KINETO_NAMESPACE {
 
 CuptiActivityProfiler::CuptiActivityProfiler(
     CuptiActivityApi& cupti,
-    bool cpuOnly)
-    : GenericActivityProfiler(cpuOnly), cupti_(cupti) {}
+    bool hasDeviceToTrace)
+    : GenericActivityProfiler(hasDeviceToTrace), cupti_(cupti) {}
 
 void CuptiActivityProfiler::recordGpuVersions(uint32_t cuptiVersion) {
   int cudaRuntimeVersion = 0;
@@ -102,20 +102,27 @@ void CuptiActivityProfiler::setMaxGpuBufferSize(int64_t size) {
   cupti_.setMaxBufferSize(size);
 }
 
-void CuptiActivityProfiler::enableGpuTracing() {
+bool CuptiActivityProfiler::acquireGpuTracing() {
   // @lint-ignore CLANGTIDY facebook-hte-std::call_once
   std::call_once(cuptiInitializationOnce_, [this] {
     uint32_t cuptiVersion = 0;
     cuptiAvailable_ = cupti_.isAvailable(cuptiVersion);
     if (cuptiAvailable_) {
       recordGpuVersions(cuptiVersion);
-    } else {
-      cpuOnly_ = true;
-      VLOG(0) << "CUPTI unavailable; continuing with CPU-only profiling";
     }
   });
+  return true;
+}
+
+void CuptiActivityProfiler::releaseGpuTracing() {
+  cupti_.teardownContext();
+}
+
+void CuptiActivityProfiler::enableGpuTracing() {
   if (!cuptiAvailable_) {
+    deviceTracingLibraryUsable_ = false;
     toggleState_.store(false);
+    VLOG(0) << "CUPTI unavailable; continuing with CPU-only profiling";
     return;
   }
 
@@ -171,7 +178,6 @@ void CuptiActivityProfiler::popCorrelationIdImpl(CorrelationFlowType type) {
 }
 
 void CuptiActivityProfiler::onResetTraceData() {
-  cupti_.teardownContext();
   KernelRegistry::singleton()->clear();
   waitEventMap().clear();
   ctxToDeviceId().clear();
