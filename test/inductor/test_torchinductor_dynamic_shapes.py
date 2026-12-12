@@ -717,6 +717,37 @@ class TestInductorDynamic(DynamicShapesTestCase):
         )
         self.assertEqual(fn(arg0_test, arg1_test), compiled_fn(arg0_test, arg1_test))
 
+    @parametrize("early_user", [False, True])
+    # Canonical ordering (on in TestCase) moves the size computation first.
+    @torch._dynamo.config.patch(canonicalize_output_graph_node_order=False)
+    def test_constant_fold_uniform_value_shape_defined_later(self, device, early_user):
+        # https://github.com/pytorch/pytorch/issues/208559: the size of `flat`
+        # (s0**2) is computed after `flat` in the graph. The replacement full()
+        # must be inserted after it, or not at all if a user of `flat` comes first.
+        def fn(x):
+            flat = torch.ones_like(x, dtype=torch.bool).reshape(-1)
+            total = flat.sum() if early_user else None
+            out = flat.repeat(23 // flat.numel() + 1)
+            return (total, out) if early_user else out
+
+        x = torch.randn(3, 3, device=device)
+        self.assertEqual(torch.compile(fn, dynamic=True)(x), fn(x))
+
+    def test_constant_fold_uniform_value_shape_from_user(self, device):
+        # https://github.com/pytorch/pytorch/issues/208279: in the backward, a
+        # shape node of a folded tensor is computed from one of its users.
+        def fn(x, idx):
+            out = torch.nn.functional.max_unpool2d(x, idx, 2, output_size=(6, 6))
+            return out.reshape(-1)[:1]
+
+        inp = torch.arange(216.0, device=device).reshape(2, 3, 6, 6)
+        pooled, idx = torch.nn.functional.max_pool2d(inp, 2, return_indices=True)
+        x_ref = pooled.clone().requires_grad_()
+        x_cmp = pooled.clone().requires_grad_()
+        fn(x_ref, idx).sum().backward()
+        torch.compile(fn, dynamic=True, fullgraph=True)(x_cmp, idx).sum().backward()
+        self.assertEqual(x_cmp.grad, x_ref.grad)
+
     # Each flag is required for the divergent layout this test needs:
     # pad_dynamic_shapes (off by default) is what lets inductor pad a
     # symbolically-shaped buffer at all; comprehensive_padding is on by default
