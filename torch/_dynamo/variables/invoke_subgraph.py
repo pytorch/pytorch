@@ -688,10 +688,10 @@ def is_reusable(
         return False
 
     # Input count, tags, and metadata must match.
-    # Tensor metadata (shape, stride, dtype, device, requires_grad) is checked
-    # here because TENSOR_MATCH guards for subgraph inputs typically already
-    # exist in the outer graph before tracing and thus won't appear in the
-    # guard delta.
+    # Tensor metadata (shape, stride, dtype, device, requires_grad, is_conj, is_neg)
+    # is checked here because TENSOR_MATCH guards for subgraph inputs typically
+    # already exist in the outer graph before tracing and thus won't appear in
+    # the guard delta.
     if len(condition.input_checks) != len(fingerprint.flat_vts):
         hc_log.debug(
             "subgraph_reuse: reuse failed -- input count mismatch: cached %d vs current %d",

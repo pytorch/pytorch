@@ -332,6 +332,75 @@ class TestInvokeSubgraph(TestCase):
 
         self.assertIn("invoke_subgraph", traced.code)
 
+    def test_conj_operands_training(self):
+        """Regression test for #209143: backward invoke_subgraph with a saved
+        lazily-conjugated tensor must fall through DispatchKey.Conjugate."""
+
+        @nested_compile_region
+        def reg(x, w):
+            h = x @ w
+            c = torch.view_as_complex(h.reshape(h.shape[0], -1, 2).contiguous())
+            return torch.view_as_real(c * torch.conj(c) + c * (0.5 + 0.3j)).reshape_as(
+                h
+            )
+
+        def fn(x, w):
+            return reg(x, w) + reg(x * 0.5, w)
+
+        torch.manual_seed(0)
+        xr = torch.randn(8, 16, requires_grad=True)
+        wr = torch.randn(16, 16, requires_grad=True)
+        out_r = fn(xr, wr)
+        out_r.sum().backward()
+        x, w = (t.detach().clone().requires_grad_(True) for t in (xr, wr))
+        torch._dynamo.reset()
+        be = AotEagerAndRecordGraphs()
+        out = torch.compile(fn, backend=be, fullgraph=True)(x, w)
+        out.sum().backward()
+        hop = torch.ops.higher_order.invoke_subgraph
+        for gs in (be.fw_graphs, be.bw_graphs):
+            self.assertTrue(any(n.target is hop for n in gs[0].graph.nodes))
+        self.assertEqual((out, x.grad, w.grad), (out_r, xr.grad, wr.grad))
+
+    @torch._dynamo.config.patch(inline_single_use_invoke_subgraph=False)
+    def test_mixed_conj_and_neg_operands_same_region(self):
+        reg = nested_compile_region(lambda z: z * (1.0 + 2.0j))
+        reg_ri = nested_compile_region(lambda z: z.real * 3.0 + z.imag * 5.0)
+        hop = torch.ops.higher_order.invoke_subgraph
+        torch.manual_seed(0)
+        for fn in (
+            lambda c: reg(c) + reg(torch.conj(c)),
+            lambda c: reg(c) + reg(c._neg_view()),
+            lambda c: reg_ri(torch.conj(c)) + reg_ri(torch.conj(c)._neg_view()),
+        ):
+            zr = torch.randn(4, 4, dtype=torch.complex64, requires_grad=True)
+            out_r = fn(zr)
+            (out_r.abs().sum() if out_r.is_complex() else out_r.sum()).backward()
+            z = zr.detach().clone().requires_grad_(True)
+            torch._dynamo.reset()
+            be = AotEagerAndRecordGraphs()
+            out = torch.compile(fn, backend=be, fullgraph=True)(z)
+            (out.abs().sum() if out.is_complex() else out.sum()).backward()
+            for gs in (be.fw_graphs, be.bw_graphs):
+                self.assertEqual(sum(n.target is hop for n in gs[0].graph.nodes), 2)
+            self.assertEqual((out, z.grad), (out_r, zr.grad))
+
+    def test_fake_tensor_preserves_conj_and_neg_bits(self):
+        from torch._higher_order_ops.invoke_subgraph import invoke_subgraph
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        seen = []
+        with FakeTensorMode():
+            c = torch.randn(4, 4, dtype=torch.complex64)
+            sub = lambda z: (seen.append((z.is_conj(), z.is_neg())), z * (1.0 + 2.0j))[
+                1:
+            ]
+            (rc,) = invoke_subgraph(sub, "sub_conj", torch.conj(c))
+            (rn,) = invoke_subgraph(sub, "sub_neg", c._neg_view())
+            self.assertEqual(seen, [(True, False), (False, True)])
+            for r in (rc, rn):
+                self.assertEqual((r.shape, r.dtype), (c.shape, c.dtype))
+
 
 @skipIfTorchDynamo("Not a torch._dynamo test")
 @torch._dynamo.config.patch(canonicalize_output_graph_node_order=True)
@@ -5595,6 +5664,20 @@ class GraphModule(torch.nn.Module):
         # Both modules have the same forward code and same c=5, so the
         # second call should reuse the first trace.
         self.assertEqual(count(), 1)
+
+    def test_subgraph_no_reuse_conj_and_neg_bits(self):
+        reg = nested_compile_region(lambda z: z * (1.0 + 2.0j))
+        torch.manual_seed(0)
+        c = torch.randn(4, 4, dtype=torch.complex64)
+        for fn, expected in (
+            (lambda z: reg(z) + reg(torch.conj(z)), 2),
+            (lambda z: reg(z) + reg(z._neg_view()), 2),
+            (lambda z: reg(torch.conj(z)) + reg(torch.conj(z)), 1),
+        ):
+            torch._dynamo.reset()
+            with self._count_speculate_calls() as count:
+                res = torch.compile(fn, backend="aot_eager", fullgraph=True)(c)
+            self.assertEqual((res, count()), (fn(c), expected))
 
 
 @skipIfTorchDynamo("Not a torch._dynamo test")

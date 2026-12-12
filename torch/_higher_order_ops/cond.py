@@ -91,6 +91,8 @@ class CondOp(HigherOrderOperator):
 
 
 cond_op = CondOp()
+cond_op.fallthrough(DispatchKey.Conjugate)
+cond_op.fallthrough(DispatchKey.Negative)
 
 
 @exposed_in("torch")
@@ -507,6 +509,15 @@ def _merge_output(
         tuple(_meta_to_check),
         msg_prefix="When merging two branches' output in torch.cond, ",
     )
+    torch._check(
+        a.is_neg() == b.is_neg(),
+        lambda: (
+            "When merging two branches' output in torch.cond, "
+            f"expected same is_neg but got {a.is_neg()} and {b.is_neg()}. "
+            "Consider calling .resolve_neg() on the branch output "
+            "(or before slicing/viewing to keep storage_offset matching)."
+        ),
+    )
     # NYI
     if a.is_quantized or b.is_quantized:
         raise AssertionError("quantized tensors not yet implemented")
@@ -705,9 +716,31 @@ def _merge_output(
     )
 
     with mode:
-        return torch.empty_strided(
-            merged_size, merged_stride, dtype=a.dtype, device=a.device
-        )
+        from torch.fx.experimental.symbolic_shapes import guard_or_false
+
+        storage_offset = a.storage_offset()
+        if guard_or_false(storage_offset == 0):
+            res = torch.empty_strided(
+                merged_size, merged_stride, dtype=a.dtype, device=a.device
+            )
+        else:
+            if any(guard_or_false(sz == 0) for sz in merged_size):
+                storage_size = storage_offset
+            else:
+                storage_size = (
+                    storage_offset
+                    + sum(
+                        torch.sym_max(sz - 1, 0) * st
+                        for sz, st in zip(merged_size, merged_stride)
+                    )
+                    + 1
+                )
+            res = torch.empty(
+                (storage_size,), dtype=a.dtype, device=a.device
+            ).as_strided(merged_size, merged_stride, storage_offset)
+        if a.is_neg():
+            torch._C._set_neg(res, True)
+        return res
 
 
 @cond_op.py_functionalize_impl
