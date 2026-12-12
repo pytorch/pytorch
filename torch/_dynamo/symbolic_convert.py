@@ -151,6 +151,7 @@ from .utils import (
     _record_graph_break_op,
     _records_graph_break_ops,
     _tensor_device_types,
+    bytecode_tracing_timed,
     counters,
     FrameState,
     get_fake_value,
@@ -5931,7 +5932,9 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
 
         return result
 
+    # Building the tracer, not running it; minus the timers that run inside.
     @staticmethod
+    @bytecode_tracing_timed("inline_tracer_setup", exclusive=True)
     def build_inline_tracer(
         parent: Any,
         func: BaseUserFunctionVariable,
