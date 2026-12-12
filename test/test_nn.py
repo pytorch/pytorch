@@ -1217,6 +1217,35 @@ class TestNN(NNTestCase):
         parameters += param_list[-2:]
         check()
 
+    def test_ParameterList_append_rejected_value(self):
+        p = nn.Parameter(torch.randn(2))
+        pl = nn.ParameterList([p])
+        # Integer tensors can't require grad, so wrapping in Parameter fails
+        with self.assertRaises(RuntimeError):
+            pl.append(torch.tensor([1, 2, 3]))
+        self.assertEqual(len(pl), 1)
+        self.assertEqual(list(pl), [p])
+        repr(pl)
+        q = nn.Parameter(torch.randn(3))
+        pl.append(q)
+        self.assertEqual(list(pl), [p, q])
+
+    def test_ParameterDict_setitem_rejected(self):
+        w = nn.Parameter(torch.randn(2))
+        pd = nn.ParameterDict({"w": w})
+        with self.assertRaises(RuntimeError):
+            pd["step"] = torch.tensor(3)
+        with self.assertRaises(TypeError):
+            pd[1] = nn.Parameter(torch.randn(2))
+        self.assertNotIn("step", pd)
+        self.assertEqual(list(pd.keys()), ["w"])
+        self.assertEqual(len(pd), 1)
+        repr(pd)
+        # A rejected value for an existing key keeps the old one
+        with self.assertRaises(RuntimeError):
+            pd["w"] = torch.tensor(3)
+        self.assertIs(pd["w"], w)
+
     def test_ParameterList_meta(self):
         p = torch.nn.Parameter(torch.empty(1, device='meta'))
         self.assertExpectedInline(str(p), """\

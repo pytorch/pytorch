@@ -741,7 +741,12 @@ class ParameterList(Module):
         """
         new_idx = len(self)
         self._size += 1
-        self[new_idx] = value
+        try:
+            self[new_idx] = value
+        except BaseException:
+            # Don't leave a slot with nothing in it if the value is rejected
+            self._size -= 1
+            raise
         return self
 
     def extend(self, values: Iterable[Any]) -> Self:
@@ -859,11 +864,12 @@ class ParameterDict(Module):
         # to wrap things into Parameter if needed.
         # Objects added via setattr() are not in the dictionary part and thus won't
         # call into this function.
-        self._keys[key] = None
         attr = self._key_to_attr(key)
         if isinstance(value, torch.Tensor) and not isinstance(value, Parameter):
             value = Parameter(value)
         setattr(self, attr, value)
+        # Record the key last so a rejected key or value leaves the dict unchanged
+        self._keys[key] = None
 
     def __delitem__(self, key: str) -> None:
         del self._keys[key]
