@@ -835,6 +835,39 @@ class TestStreamsGeneric(torch._dynamo.test_case.TestCase):
         res = torch.compile(fn, backend="eager", fullgraph=True)(MyEvent(device="cpu"))
         self.assertEqual(res, torch.ones(2))
 
+    def test_stream_context_python_type_matches_eager(self):
+        # Eager torch.cuda.stream(s) builds torch.cuda.StreamContext
+        # regardless of the stream's device; python_type() must record that
+        # same class instead of following s.device.
+        stream = torch.Stream("cpu")
+
+        def fn(s):
+            ctx = torch.cuda.stream(s)
+            return (
+                isinstance(ctx, torch.cuda.StreamContext),
+                isinstance(ctx, torch.cpu.StreamContext),
+            )
+
+        self.assertEqual(fn(stream), (True, False))
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(stream), (True, False))
+
+    def test_wrapped_stream_context_python_type_matches_eager(self):
+        # A context object created in eager and passed into the compiled
+        # region keeps its own class (pinned by the ID_MATCH guard), even
+        # when the stream it holds lives on another device.
+        ctx = torch.cuda.stream(torch.Stream("cpu"))
+
+        def fn(c):
+            return (
+                isinstance(c, torch.cuda.StreamContext),
+                isinstance(c, torch.cpu.StreamContext),
+            )
+
+        self.assertEqual(fn(ctx), (True, False))
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(ctx), (True, False))
+
     @parametrize("holder_kind", ("list", "set", "attr"))
     def test_event_record_after_input_mutation_escapes_via_container(self, holder_kind):
         # The event is stored into caller-owned state, which is replayed at
@@ -5039,6 +5072,86 @@ class TestPrivateUse1StreamHandler(torch._dynamo.test_case.TestCase):
         with self.assertRaises(torch._dynamo.exc.Unsupported) as ctx:
             torch.compile(fn, backend="eager", fullgraph=True)(torch.tensor(1.0))
         self.assertIn("bad device argument", str(ctx.exception))
+
+
+class TestPrivateUse1StreamContextType(torch._dynamo.test_case.TestCase):
+    """
+    An out-of-tree backend that registers a DeviceInterface with a stream
+    factory must get its own StreamContext class recorded at construction
+    time (handle_device_interface_stream), so a compiled isinstance() check
+    matches eager with no device-based lookup and no extra guard.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+
+        # Class cleanups run LIFO.  Registered first so it runs last: the
+        # handler table must be rebuilt only after the fake backend is gone
+        # from the interface registry (same rationale as
+        # TestPrivateUse1StreamHandler).
+        cls.addClassCleanup(TorchInGraphFunctionVariable._get_handlers.cache_clear)
+
+        class FakeStreamContext:
+            def __init__(self, stream):
+                self.stream = stream
+
+        class FakeDeviceInterface(DeviceInterface):
+            @staticmethod
+            def is_available() -> bool:
+                return False
+
+            @staticmethod
+            def is_triton_capable(device=None) -> bool:
+                return False
+
+        def fake_stream(stream):
+            return FakeStreamContext(stream)
+
+        # Match __module__/__qualname__ so trace rules resolve the factory
+        # as a torch function (same trick as TestPrivateUse1StreamHandler).
+        fake_stream.__module__ = "torch.fake_device"
+        fake_stream.__qualname__ = "stream"
+        FakeStreamContext.__module__ = "torch.fake_device"
+        FakeStreamContext.__qualname__ = "StreamContext"
+        FakeDeviceInterface.stream = staticmethod(fake_stream)
+
+        fake_device_module = types.ModuleType("torch.fake_device")
+        fake_device_module.stream = fake_stream
+        fake_device_module.StreamContext = FakeStreamContext
+        torch.fake_device = fake_device_module
+        cls.addClassCleanup(lambda: delattr(torch, "fake_device"))
+        sys.modules["torch.fake_device"] = fake_device_module
+        cls.addClassCleanup(sys.modules.pop, "torch.fake_device", None)
+        register_interface_for_device("fake_device", FakeDeviceInterface)
+        cls.addClassCleanup(device_interfaces.pop, "fake_device", None)
+
+        # Route the factory through TorchInGraphFunctionVariable so the
+        # registry-derived handler is reached (same pattern as the
+        # current_stream rule in TestPrivateUse1StreamHandler).
+        rule = dict.fromkeys(["torch.fake_device.stream"], TorchInGraphFunctionVariable)
+        trace_rules.torch_name_rule_map.append(rule)
+        cls.addClassCleanup(trace_rules.torch_name_rule_map.remove, rule)
+        trace_rules.clear_lru_cache()
+        cls.addClassCleanup(trace_rules.clear_lru_cache)
+
+        # Rebuild the handler table so it includes the fake backend's stream
+        # factory (the registry-derived @register keys are built lazily).
+        TorchInGraphFunctionVariable._get_handlers.cache_clear()
+
+    def test_compiled_isinstance_matches_eager(self):
+        stream = torch.Stream("cpu")
+
+        def fn(s):
+            ctx = torch.fake_device.stream(s)
+            return (
+                isinstance(ctx, torch.fake_device.StreamContext),
+                isinstance(ctx, torch.cuda.StreamContext),
+            )
+
+        self.assertEqual(fn(stream), (True, False))
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(stream), (True, False))
 
 
 if __name__ == "__main__":
