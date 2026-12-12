@@ -2409,6 +2409,17 @@ class TensorVariable(VariableTracker):
         # Note - do not arbitrarily add hooks here - make sure they match the same contract
         # see [On tensor.register_hook]
 
+        # An in-place update through an alias can leave self.requires_grad stale.
+        example_value = self.as_proxy().node.meta["example_value"]
+        if not example_value.requires_grad:
+            raise_observed_exception(
+                RuntimeError,
+                tx,
+                args=[
+                    "cannot register a hook on a tensor that doesn't require gradient"
+                ],
+            )
+
         if not self.source:
             # For intermediate tensors (those without a source), we have two approaches:
             # 1. When compiled autograd is enabled: use BackwardState to defer hook execution
