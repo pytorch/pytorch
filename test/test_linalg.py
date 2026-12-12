@@ -1395,6 +1395,50 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
             self.assertEqual(A.grad.shape, A.shape)
             self.assertEqual(A.grad, torch.zeros_like(A))
 
+    @skipCUDAIfNoCusolver
+    @skipCPUIfNoLapack
+    @dtypes(torch.double, torch.cdouble)
+    def test_det_backward_singular(self, device, dtype):
+        # The gradient of det at a singular matrix is its adjugate, with or
+        # without create_graph.
+        def cofactors(A):
+            n = A.shape[-1]
+            C = torch.zeros_like(A)
+            for i in range(n):
+                for j in range(n):
+                    rows = [r for r in range(n) if r != i]
+                    cols = [c for c in range(n) if c != j]
+                    C[..., i, j] = (-1) ** (i + j) * torch.linalg.det(A[..., rows, :][..., cols])
+            return C
+
+        matrices = [
+            [[1., 2.], [2., 4.]],
+            [[1., 0.], [0., 0.]],
+            [[0., 1.], [0., 0.]],
+            [[1., 2., 3.], [4., 5., 6.], [7., 8., 9.]],
+            [[1., 0., 0.], [0., 2., 0.], [0., 0., 0.]],
+            # LU needs two row swaps and ends with a zero pivot
+            [[0., 0., 0.], [-1., -3., 3.], [-1., -1., 1.]],
+            [[1., 2., 3.], [2., 4., 6.], [0., 0., 1.]],
+            [[0., 0.], [0., 0.]],
+        ]
+        for m in matrices:
+            A = torch.tensor(m, device=device, dtype=dtype, requires_grad=True)
+            det = torch.linalg.det(A)
+            g, = torch.autograd.grad(det, A, torch.ones_like(det), create_graph=True)
+            g_fast, = torch.autograd.grad(det, A, torch.ones_like(det))
+            self.assertEqual(g_fast, g)
+            self.assertEqual(g_fast, cofactors(A.detach()))
+
+        # batch mixing singular and non-singular matrices
+        A = torch.stack([
+            torch.tensor([[1., 2.], [2., 4.]], device=device, dtype=dtype),
+            torch.tensor([[1., 2.], [3., 5.]], device=device, dtype=dtype),
+        ]).requires_grad_()
+        det = torch.linalg.det(A)
+        g_fast, = torch.autograd.grad(det, A, torch.ones_like(det))
+        self.assertEqual(g_fast, cofactors(A.detach()))
+
     @skipIfTorchDynamo("dynamo cannot trace the functorch transforms and autograd.functional used here")
     @skipCUDAIfNoCusolver
     @skipCPUIfNoLapack

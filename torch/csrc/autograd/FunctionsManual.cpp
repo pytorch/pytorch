@@ -4748,25 +4748,32 @@ Tensor linalg_det_backward(
     return grad.unsqueeze(-1).unsqueeze(-1).expand_as(A);
   }
 
-  // The gradient G is the matrix solving
-  // A.mH G = det(A).conj() * grad * I
-  auto d_diag = grad * det.conj();
-  // Optimisation, Make it F-transposed as it's what lu_solve expects
-  auto d = at::diag_embed(d_diag.unsqueeze(-1).expand_as(pivots)).mT();
   auto eps = at::native::_get_epsilon(c10::toRealValueType(LU.scalar_type()));
 
   // Optimisation if we are not going to compute higher-order gradients
   if (!at::GradMode::is_enabled()) {
-    // The formula is given by the solution of AX = det.conj() * det * I when A
-    // is invertible det is C^1, so if it's not invertible, we can apply a
-    // perturbation to the LU decomposition and use the resulting matrix as a
-    // non-singular approximation
-    auto LU_ =
-        LU + at::diag_embed(at::where(LU.diagonal(0, -2, -1) == 0., eps, 0.));
+    // The gradient G is the matrix solving
+    // A.mH G = det(A).conj() * grad * I
+    // When A is invertible det is C^1, so if it's not invertible, we can apply
+    // a perturbation to the LU decomposition and use the resulting matrix as a
+    // non-singular approximation. The right-hand side has to use the
+    // determinant of that perturbed matrix as well: for an exactly singular A
+    // det is exactly zero, which would make the whole gradient zero instead of
+    // the adjugate of a nearby matrix.
+    auto LU_ = LU +
+        at::diag_embed(at::where(LU.diagonal(0, -2, -1) == 0., eps, 0.));
+    auto num_swaps = (pivots != at::ones_like(pivots).cumsum(-1)).sum(-1);
+    auto det_ = (1 - 2 * num_swaps.remainder(2)).to(LU.scalar_type()) *
+        LU_.diagonal(0, -2, -1).prod(-1);
+    // Make d F-transposed as it's what lu_solve expects
+    auto d = at::diag_embed((grad * det_.conj()).unsqueeze(-1).expand_as(pivots))
+                 .mT();
     auto use_A_T = A.is_contiguous() && !A.is_complex();
     return at::linalg_lu_solve(
         LU_, pivots, d, /*left=*/true, /*adjoint=*/!use_A_T);
   } else {
+    auto d_diag = grad * det.conj();
+    auto d = at::diag_embed(d_diag.unsqueeze(-1).expand_as(pivots)).mT();
     // If we want to compute higher-order gradients, we need to recompute the
     // LU decomposition so that autograd computes the correct gradients wrt
     // to A (cf. solve_backward)
