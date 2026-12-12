@@ -327,6 +327,139 @@ class TestMaxAutotuneBlackwell(TestCase):
         not has_datacenter_blackwell_tma_device(),
         "Need Blackwell with device-side TMA support in Triton",
     )
+    @parametrize("cudagraphs", (False, True))
+    @parametrize("with_cudagraphs_knob", (False, True))
+    @parametrize("dynamic", (False, True))
+    def test_blackwell_host_side_tma_with_cudagraphs(
+        self, cudagraphs: bool, with_cudagraphs_knob: bool, dynamic: bool
+    ):
+        """With enable_host_side_tma off, a graph compiled for CUDA graphs still
+        gets host-side TMA descriptors (host_side_tma_with_cudagraphs), also for
+        a dynamic M (the descriptor reads M at launch); a graph without CUDA
+        graphs keeps device-side descriptors."""
+        N, K = 512, 1024
+
+        def mm(a, b):
+            return torch.mm(a, b)
+
+        def inputs(m):
+            return (
+                torch.randn(m, K, device=GPU_TYPE, dtype=torch.float16),
+                torch.randn(K, N, device=GPU_TYPE, dtype=torch.float16),
+            )
+
+        torch._dynamo.reset()
+        with config.patch(
+            {
+                "max_autotune": True,
+                "triton.cudagraphs": cudagraphs,
+                "triton.enable_persistent_tma_matmul": True,
+                "triton.enable_host_side_tma": False,
+                "triton.host_side_tma_with_cudagraphs": with_cudagraphs_knob,
+                "test_configs.autotune_choice_name_regex": "blackwell_ws_persistent_tma",
+            }
+        ):
+            f = torch.compile(mm, dynamic=dynamic)
+            a, b = inputs(256)
+            if dynamic:
+                torch._dynamo.mark_dynamic(a, 0)
+            _, code = run_and_get_code(f, a, b)
+            # CUDA graph replays on fresh inputs (and other Ms when dynamic)
+            for m in (256, 384, 256) if dynamic else (256, 256, 256):
+                a2, b2 = inputs(m)
+                torch.testing.assert_close(f(a2, b2), mm(a2, b2), atol=1e-2, rtol=1e-2)
+
+        host_side = cudagraphs and with_cudagraphs_knob
+        self.assertEqual("host_tma_descriptor_args" in code[0], host_side)
+        self.assertEqual("'HOST_SIDE_TMA': True" in code[0], host_side)
+        if host_side:
+            # both operands, including A with its dynamic M, get host descriptors
+            for operand in ("A", "B"):
+                self.assertNotIn(f"tl.make_tensor_descriptor(base={operand},", code[0])
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
+    @parametrize("graph_partition", (False, True))
+    @parametrize("dynamic_dim", ("M", "K"))
+    def test_blackwell_host_side_tma_with_cudagraphs_skipped_dynamic_graph(
+        self, graph_partition: bool, dynamic_dim: str
+    ):
+        """cudagraph_skip_dynamic_graphs keeps a graph with symbolic inputs out of
+        CUDA graphs, or with graph partitioning only the nodes whose output is
+        dynamic. A GEMM that runs eagerly keeps device-side descriptors; with
+        partitioning, a dynamic-K GEMM (static output) is still captured and
+        takes host-side descriptors."""
+        M, N, K = 256, 512, 1024
+
+        def mm(a, b):
+            return torch.mm(a, b)
+
+        a = torch.randn(M, K, device=GPU_TYPE, dtype=torch.float16)
+        b = torch.randn(K, N, device=GPU_TYPE, dtype=torch.float16)
+        if dynamic_dim == "M":
+            torch._dynamo.mark_dynamic(a, 0)
+        else:
+            torch._dynamo.mark_dynamic(a, 1)
+            torch._dynamo.mark_dynamic(b, 0)
+
+        torch._dynamo.reset()
+        with config.patch(
+            {
+                "max_autotune": True,
+                "graph_partition": graph_partition,
+                "triton.cudagraphs": True,
+                "triton.cudagraph_skip_dynamic_graphs": True,
+                "triton.enable_persistent_tma_matmul": True,
+                "triton.enable_host_side_tma": False,
+                "triton.host_side_tma_with_cudagraphs": True,
+                "test_configs.autotune_choice_name_regex": "blackwell_ws_persistent_tma",
+            }
+        ):
+            c, code = run_and_get_code(torch.compile(mm), a, b)
+        torch.testing.assert_close(c, mm(a, b), atol=1e-2, rtol=1e-2)
+        host_side = graph_partition and dynamic_dim == "K"
+        self.assertEqual("host_tma_descriptor_args" in code[0], host_side)
+        self.assertEqual("tl.make_tensor_descriptor(base=A," in code[0], not host_side)
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
+    def test_blackwell_host_side_tma_with_cudagraphs_fx_wrapper(self):
+        """The FX wrapper passes kernels raw tensors, so a graph it compiles for
+        CUDA graphs keeps device-side descriptors."""
+        torch.manual_seed(41)
+        a = torch.randn(256, 1024, device=GPU_TYPE, dtype=torch.float16)
+        b = torch.randn(1024, 512, device=GPU_TYPE, dtype=torch.float16)
+
+        def mm(a, b):
+            return torch.mm(a, b)
+
+        torch._dynamo.reset()
+        with config.patch(
+            {
+                "max_autotune": True,
+                "compile_threads": 1,
+                "fx_wrapper": True,
+                "graph_partition": False,
+                "use_static_cuda_launcher": True,
+                "triton.cudagraphs": True,
+                "triton.cudagraph_trees": False,
+                "triton.enable_persistent_tma_matmul": True,
+                "triton.enable_host_side_tma": False,
+                "triton.host_side_tma_with_cudagraphs": True,
+                "test_configs.autotune_choice_name_regex": "blackwell_ws_persistent_tma",
+            }
+        ):
+            compiled = torch.compile(mm, fullgraph=True, dynamic=False)
+            torch.testing.assert_close(compiled(a, b), mm(a, b), atol=1e-2, rtol=1e-2)
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
     @parametrize("host_side_tma", (False, True))
     def test_blackwell_size_one_dim_persistent_tma(self, host_side_tma: bool):
         # A contiguous [1, K] operand is reported transposed by

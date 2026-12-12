@@ -111,6 +111,7 @@ if TYPE_CHECKING:
     from .dependencies import Dep
     from .graph import GraphLowering
     from .ir import Buffer, ExternKernel, IRNode, Layout, Operation, ReinterpretView
+    from .kernel_inputs import KernelInputs
     from .output_code import CompiledFxGraph
     from .scheduler import BaseSchedulerNode, SchedulerBuffer
 
@@ -3202,6 +3203,35 @@ def use_triton_xpu_template(*matrices: IRNode, layout: Layout) -> bool:
     if not has_triton_stable_tma_api() or get_xpu_arch(layout.device) < XPUArch.Xe2:
         return False
     return _xpu_descriptor_operands_compatible(matrices)
+
+
+def use_host_side_tma(kernel_inputs: KernelInputs | None = None) -> bool:
+    """Whether the Blackwell persistent GEMM templates should take host-side TMA
+    descriptors: config.triton.enable_host_side_tma, or a graph compiled for CUDA
+    graphs with config.triton.host_side_tma_with_cudagraphs (descriptors are
+    baked into the captured kernel params, so replay pays no host cost)."""
+    from .virtualized import V
+
+    if config.triton.enable_host_side_tma:
+        return True
+    if not (
+        config.triton.host_side_tma_with_cudagraphs
+        and getattr(V.graph, "cudagraphs_enabled", False)
+    ):
+        return False
+    # A GEMM that ends up outside CUDA graphs runs eagerly, where host
+    # descriptors cost host time on every launch: the graph was already
+    # disabled during lowering, or cudagraph_skip_dynamic_graphs partitions out
+    # a node whose output layout is dynamic (the scheduler's rule).
+    if V.graph.disable_cudagraphs_reason and not (
+        V.graph.partition_plan.cudagraphs_per_partition
+    ):
+        return False
+    if config.triton.cudagraph_skip_dynamic_graphs and kernel_inputs is not None:
+        layout = kernel_inputs.output_layout()
+        if has_free_symbols((*layout.size, *layout.stride)):
+            return False
+    return True
 
 
 def use_triton_tma_template(
