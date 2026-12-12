@@ -227,6 +227,15 @@ if [[ -d "${HF_CACHE}" ]]; then
 fi
 
 if [[ "$TEST_CONFIG" == 'default' ]]; then
+  if [[ "$BUILD_ENVIRONMENT" == *aarch64* && "$BUILD_ENVIRONMENT" == *cuda* ]]; then
+    # Cap Inductor compile-worker fan-out on the aarch64 CUDA (GB300) default jobs to
+    # the pod's 16-core CPU quota; the nested test container sees 140 CPUs, so the
+    # autotune precompile pool would default to 140 threads. See
+    # test_gb300_cutlass_backend for the measurements. The default shards have no
+    # CUTLASS checkout, so this now only bounds the Triton precompile pool and was not
+    # re-measured without CUTLASS. Same approach as the ROCm block above.
+    export TORCHINDUCTOR_COMPILE_THREADS=16
+  fi
   if [[ "$BUILD_ENVIRONMENT" == *rocm* ]]; then
     export HIP_VISIBLE_DEVICES=0
   else
@@ -851,6 +860,24 @@ test_h100_cutlass_backend() {
   git submodule update --init --depth 1 third_party/cutlass
   TORCHINDUCTOR_CUTLASS_DIR=$(realpath "./third_party/cutlass") python test/run_test.py --include inductor/test_cutlass_backend $PYTHON_TEST_EXTRA_OPTION --upload-artifacts-while-running
   TORCHINDUCTOR_CUTLASS_DIR=$(realpath "./third_party/cutlass") python test/run_test.py --include inductor/test_cutlass_evt $PYTHON_TEST_EXTRA_OPTION --upload-artifacts-while-running
+}
+
+# shellcheck disable=SC2086
+test_gb300_cutlass_backend() {
+  # CUTLASS backend tests for GB300 (aarch64 CUDA). Test jobs skip submodule checkout.
+  # TODO: also run inductor/test_cutlass_evt, as test_h100_cutlass_backend does; it
+  # accepts SM10x but has not been run on GB300 here.
+  git submodule update --init --depth 1 third_party/cutlass
+  # Cap Inductor compile-worker fan-out. The pod has a 16-core CPU quota and a 200 GB
+  # memory limit, but the nested test container sees the host CPU count (nproc=140) and
+  # a CPU quota is not reflected in os.sched_getaffinity(). The autotune precompile pool
+  # (get_num_workers() in select_algorithm.py) therefore defaults to 140 threads, so a
+  # max_autotune GEMM with the CUTLASS backend runs up to 140 concurrent nvcc compiles,
+  # each with cicc/cudafe++/cc1plus helpers of 2-3 GiB. That exceeds 200 GB and killed
+  # the default shards with exit 137 (on a GB300 node, one such test peaked at 328.6 GiB
+  # with 140 threads and 53.5 GiB with 16). 16 matches the CPU quota.
+  export TORCHINDUCTOR_COMPILE_THREADS=16
+  TORCHINDUCTOR_CUTLASS_DIR=$(realpath "./third_party/cutlass") python test/run_test.py --include inductor/test_cutlass_backend $PYTHON_TEST_EXTRA_OPTION --upload-artifacts-while-running
 }
 
 # shellcheck disable=SC2086
@@ -3111,6 +3138,8 @@ elif [[ "${TEST_CONFIG}" == "b200-symm-mem" ]]; then
   test_b200_symm_mem
 elif [[ "${TEST_CONFIG}" == h100_cutlass_backend ]]; then
   test_h100_cutlass_backend
+elif [[ "${TEST_CONFIG}" == gb300_cutlass_backend ]]; then
+  test_gb300_cutlass_backend
 elif [[ "${TEST_CONFIG}" == native_aot ]]; then
   test_native_aot
 elif [[ "${TEST_CONFIG}" == openreg ]]; then
