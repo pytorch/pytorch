@@ -19,6 +19,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -72,7 +73,7 @@ struct DistributedIdentity {
 //
 // Thread safety: NOT internally synchronized per instance; the kineto
 // profiler serialises calls per logger instance.
-class PerfettoTraceLogger {
+class PerfettoTraceLogger : public ActivityLogger {
  public:
   // `packet_compression_enabled` controls whether flushed batches are wrapped
   // in `zstd_compressed_packets`.
@@ -86,24 +87,51 @@ class PerfettoTraceLogger {
   explicit PerfettoTraceLogger(
       bool packet_compression_enabled = true,
       size_t drain_every_n_events = kDefaultDrainEveryNEvents);
-  virtual ~PerfettoTraceLogger();
+  // Standalone ActivityLogger constructor: streams into `<traceFileName>.tmp`
+  // on `handleTraceStart` and atomically renames to `traceFileName` in
+  // `finalizeTrace(config, buffers, endTime)`.
+  explicit PerfettoTraceLogger(
+      const std::string& traceFileName,
+      bool packet_compression_enabled = true,
+      size_t drain_every_n_events = kDefaultDrainEveryNEvents);
+  // Explicit `const char*` overload so string literals bind to the path
+  // constructor rather than converting to `bool`.
+  explicit PerfettoTraceLogger(
+      const char* traceFileName,
+      bool packet_compression_enabled = true,
+      size_t drain_every_n_events = kDefaultDrainEveryNEvents);
+  ~PerfettoTraceLogger() override;
 
   PerfettoTraceLogger(const PerfettoTraceLogger&) = delete;
   PerfettoTraceLogger& operator=(const PerfettoTraceLogger&) = delete;
   PerfettoTraceLogger(PerfettoTraceLogger&&) = delete;
   PerfettoTraceLogger& operator=(PerfettoTraceLogger&&) = delete;
 
+  using ActivityLogger::handleTraceStart;
   void handleTraceStart(
       const std::unordered_map<std::string, std::string>& metadata,
-      const std::string& deviceProperties);
+      const std::string& deviceProperties) override;
 
-  void handleDeviceInfo(const libkineto::DeviceInfo& info);
-  void handleResourceInfo(const libkineto::ResourceInfo& info);
+  void handleDeviceInfo(const libkineto::DeviceInfo& info, int64_t time = 0)
+      override;
+  void handleResourceInfo(const libkineto::ResourceInfo& info, int64_t time = 0)
+      override;
   void handleOverheadInfo(
       const ActivityLogger::OverheadInfo& info,
-      int64_t time);
-  void handleTraceSpan(const TraceSpan& span);
-  void handleActivity(const ITraceActivity& activity);
+      int64_t time) override;
+  void handleTraceSpan(const TraceSpan& span) override;
+  void handleActivity(const ITraceActivity& activity) override;
+  void handleGenericActivity(
+      const libkineto::GenericTraceActivity& activity) override;
+  void finalizeMemoryTrace(const std::string& fileName, const Config& config)
+      override;
+  void finalizeTrace(
+      const Config& config,
+      std::unique_ptr<ActivityBuffers> buffers,
+      int64_t endTime) override;
+  std::error_code writeError() const override {
+    return writeError_;
+  }
 
   // Open the output file and write the initial trace preamble. Must be called
   // before any
@@ -500,12 +528,19 @@ class PerfettoTraceLogger {
   template <typename Fn>
   void trace(const Fn& fn) const;
 
+  // Target final filename when constructed as a standalone ActivityLogger
+  // via `PerfettoTraceLogger(traceFileName, ...)`. Empty when driven via
+  // explicit `initializeOutputStream` / `finalizeOutputFile`.
+  std::string traceFileName_;
   std::string outputFileName_;
   std::string openedOutputFileName_;
   int outputFd_{-1};
   // Set once any drain write to `outputFd_` fails; further drains are
   // skipped so a partial write can't produce a silently truncated trace.
   bool outputWriteFailed_{false};
+  // First open/write/rename failure encountered while writing the trace.
+  // Exposed via `writeError()` so `ActivityTrace::save` can throw.
+  std::error_code writeError_;
   std::unique_ptr<WriterState> writer_;
 
   // Process-stable kernel iid allocator for `InternedComputeKernel` /
