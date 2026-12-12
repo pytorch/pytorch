@@ -680,9 +680,9 @@ class TestMaxAutotune(TestCase):
 
         # Verify M=1 with canonicalized stride_am=0 uses aligned non-zero pitch and
         # skips persistent + num_stages>=4.
-        a_zero_stride = torch.randn((1024,), dtype=torch.bfloat16, device=GPU_TYPE).as_strided(
-            (1, 1024), (0, 1)
-        )
+        a_zero_stride = torch.randn(
+            (1024,), dtype=torch.bfloat16, device=GPU_TYPE
+        ).as_strided((1, 1024), (0, 1))
         b_col = torch.randn((2048, 1024), dtype=torch.bfloat16, device=GPU_TYPE).t()
         seen_names: list[str] = []
         seen_stages: list[int] = []
@@ -696,7 +696,10 @@ class TestMaxAutotune(TestCase):
                     ns_match = re.search(r"num_stages=(\d+)", choice.description)
                     if ns_match:
                         seen_stages.append(int(ns_match.group(1)))
-                    if "BLOCK_M=1," in choice.description and "BLOCK_N=1," in choice.description:
+                    if (
+                        "BLOCK_M=1," in choice.description
+                        and "BLOCK_N=1," in choice.description
+                    ):
                         seen_gemv = True
             return choices[:1]
 
@@ -718,12 +721,16 @@ class TestMaxAutotune(TestCase):
                 ),
             ):
                 out = torch.compile(lambda x, y: torch.mm(x, y))(a_zero_stride, b_col)
-                torch.testing.assert_close(out, a_zero_stride @ b_col, atol=1e-1, rtol=5e-2)
+                torch.testing.assert_close(
+                    out, a_zero_stride @ b_col, atol=1e-1, rtol=5e-2
+                )
         finally:
             clear_preprocessing_fns(clear_defaults=False)
         self.assertTrue(seen_names)
         self.assertTrue(seen_gemv)
-        self.assertFalse(any("persistent_" in n and "non_persistent" not in n for n in seen_names))
+        self.assertFalse(
+            any("persistent_" in n and "non_persistent" not in n for n in seen_names)
+        )
         self.assertTrue(all(ns < 4 for ns in seen_stages), seen_stages)
 
         # M>=2 preserves xpu_persistent and num_stages>=4 (zero candidate loss for small batches).
@@ -750,7 +757,9 @@ class TestMaxAutotune(TestCase):
                 torch.compile(lambda x, y: torch.mm(x, y))(a_m4, b_m4)
         finally:
             clear_preprocessing_fns(clear_defaults=False)
-        self.assertTrue(any("persistent_" in n and "non_persistent" not in n for n in seen_names))
+        self.assertTrue(
+            any("persistent_" in n and "non_persistent" not in n for n in seen_names)
+        )
         self.assertTrue(any(ns >= 4 for ns in seen_stages), seen_stages)
 
     @unittest.skipIf(GPU_TYPE != "xpu", "XPU mm templates")
