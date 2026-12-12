@@ -239,12 +239,18 @@ class C10_CUDA_API CUDAAllocatorConfig {
   void parseArgs(const std::string& env);
   void parseArgs(const std::vector<ConfigEntry>& entries);
 
+  // See AcceleratorAllocatorConfig::getSettings and prepareSettings.
+  void getSettings(c10::CachingAllocator::Settings& settings) const;
+  void prepareSettings(
+      c10::CachingAllocator::Settings& settings,
+      std::vector<c10::CachingAllocator::SettingUpdate>& updates);
+
  private:
   CUDAAllocatorConfig() = default;
 
-  using EntryParser = void (CUDAAllocatorConfig::*)(const ConfigEntry&);
-  // Maps each config key except `backend` to the function that parses it.
-  static const std::unordered_map<std::string, EntryParser>& entryParsers();
+  // `backend` is parsed separately, and cannot be changed by a dict.
+  static const c10::CachingAllocator::ConfigOptions<CUDAAllocatorConfig>&
+  options();
 
   // Returns true if the backend is cudaMallocAsync.
   bool parseAllocatorConfig(const ConfigEntry& entry);
@@ -289,7 +295,7 @@ class C10_CUDA_API CUDAAllocatorConfig {
       m_expandable_segments_reserve_by_class;
   // Guards the reserve fields above: they are read on the segment-creation path
   // and can be rewritten at runtime by a setAllocatorSettings() re-parse.
-  std::mutex m_reserve_mutex;
+  mutable std::mutex m_reserve_mutex;
 };
 
 // Keep this for backwards compatibility

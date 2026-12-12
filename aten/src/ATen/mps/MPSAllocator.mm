@@ -78,6 +78,28 @@ class MPSAllocatorConfig {
     }
   }
 
+  // See c10::CachingAllocator::AcceleratorAllocatorConfig::getSettings and prepareSettings.
+  void getSettings(c10::CachingAllocator::Settings& settings) const {
+    settings.emplace("mps_large_alloc_threshold_mb", uint64_t{large_alloc_threshold_bytes() / MB(1)});
+  }
+
+  void prepareSettings(c10::CachingAllocator::Settings& settings,
+                       std::vector<c10::CachingAllocator::SettingUpdate>& updates) {
+    const auto it = settings.find("mps_large_alloc_threshold_mb");
+    if (it == settings.end()) {
+      return;
+    }
+    const auto threshold_mb =
+        c10::CachingAllocator::settingAs<uint64_t>(it->first, it->second, "a non-negative integer");
+    TORCH_CHECK_VALUE(threshold_mb <= kXLargeHeap / 2 / MB(1),
+                      "mps_large_alloc_threshold_mb must be at most ",
+                      kXLargeHeap / 2 / MB(1),
+                      ", got ",
+                      threshold_mb);
+    updates.push_back([this, bytes = MB(threshold_mb)] { m_large_alloc_threshold_bytes.store(bytes); });
+    settings.erase(it);
+  }
+
  private:
   MPSAllocatorConfig() = default;
   std::atomic<size_t> m_large_alloc_threshold_bytes{0};
