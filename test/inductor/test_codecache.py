@@ -4170,6 +4170,25 @@ class TestFxGraphCacheHashing(TestCase):
         finally:
             torch.set_num_threads(orig_num_threads)
 
+    def test_hash_custom_op_tags(self):
+        def key_for(tags, use_packet):
+            with torch.library._scoped_library("test_tags", "FRAGMENT") as lib:
+                lib.define("foo(Tensor x) -> Tensor", tags=tags)
+                op = torch.ops.test_tags.foo
+                graph = torch.fx.Graph()
+                x = graph.placeholder("x")
+                target = op if use_packet else op.default
+                graph.output(graph.call_function(target, (x,)))
+                gm = torch.fx.GraphModule({}, graph)
+                return self._fx_graph_cache_key(gm, [torch.ones(2)])
+
+        for use_packet in (False, True):
+            with self.subTest(use_packet=use_packet):
+                untagged = key_for((), use_packet)
+                self.assertEqual(untagged, key_for((), use_packet))
+                tagged = key_for((torch.Tag.cudagraph_unsafe,), use_packet)
+                self.assertNotEqual(untagged, tagged)
+
     def test_compiled_fx_graph_hash_details_are_not_debug_logged(self):
         graph = torch.fx.Graph()
         x = graph.placeholder("x")
