@@ -2661,6 +2661,11 @@ test_vec_all_types() {
     echo "Failed vec_test_all_types binaries:$failed"
     return 1
   fi
+  if [[ "$cpu_capability" == SVE128 || "$cpu_capability" == SVE256 ]]; then
+    LD_LIBRARY_PATH="${TORCH_LIB_DIR}:${LD_LIBRARY_PATH:-}" \
+      "${BUILD_BIN_DIR}/test_vec_float_${cpu_capability}" \
+      --gtest_output="xml:test/test-reports/cpp/test_vec_float_${cpu_capability}.xml"
+  fi
   assert_git_not_dirty
 }
 
