@@ -13,14 +13,14 @@ project(perfetto_sdk LANGUAGES CXX)
 # symbols.
 if(NOT TARGET perfetto_sdk)
   add_library(perfetto_sdk STATIC "${CMAKE_CURRENT_SOURCE_DIR}/sdk/perfetto.cc")
+  target_compile_features(perfetto_sdk PUBLIC cxx_std_17)
   set_target_properties(perfetto_sdk PROPERTIES
-    CXX_STANDARD 17
-    CXX_STANDARD_REQUIRED YES
     POSITION_INDEPENDENT_CODE ON)
   target_include_directories(perfetto_sdk SYSTEM PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/sdk>)
   if(MSVC)
     target_compile_options(perfetto_sdk PRIVATE /w)
+    target_compile_definitions(perfetto_sdk PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
     target_link_libraries(perfetto_sdk PUBLIC ws2_32)
   else()
     target_compile_options(perfetto_sdk PRIVATE -w)
