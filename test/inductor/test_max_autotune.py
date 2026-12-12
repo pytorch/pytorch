@@ -743,6 +743,7 @@ class TestMaxAutotune(TestCase):
         mat.get_size.return_value = [m, k]
         mat.get_stride.return_value = [k, 1]
         mat.get_dtype.return_value = dtype
+        mat.get_layout.return_value.offset = 0
         with (
             V.set_graph_handler(graph),
             mock.patch("torch.utils._triton.has_triton_tma_device", return_value=True),
@@ -1335,6 +1336,109 @@ class TestMaxAutotune(TestCase):
         # Lowering to the persistent+TMA Triton template should be skipped
         # since the output doesn't have a stride of 1 in any dim
         self.assertIn("NoValidChoicesError", str(context.exception))
+
+    @unittest.skipIf(
+        not has_triton_cuda_tma_device(), "Need device-side TMA support in Triton"
+    )
+    @skipIfXpu(msg="Covered by XPU TMA")
+    @parametrize("case", ("mm_a_slice", "mm_b_slice", "mm_a_flat", "addmm_a_slice"))
+    @parametrize("offset", (1, 8))
+    def test_max_autotune_persistent_tma_view_storage_offset(
+        self, case: str, offset: int
+    ):
+        # An operand that is a view at `offset` fp16 elements into an aligned
+        # buffer: its base pointer is 16-byte aligned only when offset % 8 == 0.
+        M, N, K = 128, 128, 128
+        mk = functools.partial(torch.randn, dtype=torch.float16, device=GPU_TYPE)
+        if case == "mm_a_slice":
+            args = (mk(M, K + 8), mk(K, N))
+
+            def f(x, w):
+                return torch.mm(x[:, offset : offset + K], w)
+
+        elif case == "mm_b_slice":
+            args = (mk(M, K), mk(K, N + 8))
+
+            def f(x, w):
+                return torch.mm(x, w[:, offset : offset + N])
+
+        elif case == "mm_a_flat":
+            args = (mk(M * K + 8), mk(K, N))
+
+            def f(x, w):
+                return torch.mm(x[offset : offset + M * K].view(M, K), w)
+
+        else:
+            args = (mk(N), mk(M, K + 8), mk(K, N))
+
+            def f(b, x, w):
+                return torch.addmm(b, x[:, offset : offset + K], w)
+
+        choice_name_regex = (
+            "blackwell_ws_persistent_tma"
+            if has_datacenter_blackwell_tma_device()
+            else "mm_persistent_tma"
+        )
+        check_str = "triton.language.extra.cuda.experimental_device_tensormap_create2d"
+        if has_triton_stable_tma_api():
+            check_str = "make_tensor_descriptor"
+        with config.patch(
+            {
+                "max_autotune": True,
+                "triton.enable_persistent_tma_matmul": "1",
+                "triton.native_matmul": False,
+                "test_configs.autotune_choice_name_regex": choice_name_regex,
+            }
+        ):
+            if offset % 8:
+                with self.assertRaises(BackendCompilerFailed) as context:
+                    torch.compile(f)(*args)
+                # Rejected up front, not dropped after faulting in autotuning.
+                self.assertIn("No choices exist for backend", str(context.exception))
+                return
+            out, code = run_and_get_code(torch.compile(f), *args)
+
+        torch.testing.assert_close(out, f(*args), atol=1e-2, rtol=1e-2)
+        FileCheck().check("triton_tem_fused").check(check_str).run(code[0])
+
+    @unittest.skipIf(
+        not has_triton_cuda_tma_device(), "Need device-side TMA support in Triton"
+    )
+    @skipIfXpu(msg="Covered by XPU TMA")
+    def test_max_autotune_persistent_tma_symbolic_view_storage_offset(self):
+        # The view's offset depends on the input size, so TMA is taken with a
+        # guard on its alignment and a misaligned size recompiles.
+        M, N, K = 128, 128, 128
+
+        def f(x, w):
+            return torch.mm(x[x.shape[0] - M * K :].view(M, K), w)
+
+        mk = functools.partial(torch.randn, dtype=torch.float16, device=GPU_TYPE)
+        w = mk(K, N)
+        compiled = torch.compile(f, dynamic=True)
+        choice_name_regex = (
+            "blackwell_ws_persistent_tma"
+            if has_datacenter_blackwell_tma_device()
+            else "mm_persistent_tma"
+        )
+        check_str = "triton.language.extra.cuda.experimental_device_tensormap_create2d"
+        if has_triton_stable_tma_api():
+            check_str = "make_tensor_descriptor"
+        with config.patch(
+            {
+                "max_autotune": True,
+                "triton.enable_persistent_tma_matmul": "1",
+                "triton.native_matmul": False,
+                "test_configs.autotune_choice_name_regex": choice_name_regex,
+            }
+        ):
+            x = mk(M * K + 8)
+            out, code = run_and_get_code(compiled, x, w)
+            torch.testing.assert_close(out, f(x, w), atol=1e-2, rtol=1e-2)
+            FileCheck().check("triton_tem_fused").check(check_str).run(code[0])
+            with self.assertRaises(BackendCompilerFailed) as context:
+                compiled(mk(M * K + 9), w)
+        self.assertIn("No choices exist for backend", str(context.exception))
 
     @unittest.skipIf(
         not has_triton_cuda_tma_device(), "Need device-side TMA support in Triton"

@@ -2651,6 +2651,10 @@ def can_use_tma(
         # Base pointer 16-byte aligned
         if m.get_name() in V.graph.unaligned_buffers:
             return False
+        # A view's storage offset moves the base pointer too: templates build
+        # the descriptor from the buffer pointer plus this offset.
+        if not _aligned(m.get_layout().offset * dtype.itemsize):
+            return False
 
         if (m_device := m.get_device()) is not None and m_device.type == "xpu":
             return _is_tma_compatible_xpu(sizes, strides, dtype)
