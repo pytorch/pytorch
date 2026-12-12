@@ -25,6 +25,10 @@ from torch.distributed.fsdp.sharded_grad_scaler import ShardedGradScaler
 from torch.distributed.fsdp.wrap import ModuleWrapPolicy, size_based_auto_wrap_policy
 from torch.nn.modules.batchnorm import _BatchNorm
 from torch.optim.swa_utils import AveragedModel
+from torch.testing._internal.common_device_type import (
+    instantiate_device_type_tests,
+    onlyAccelerator,
+)
 from torch.testing._internal.common_distributed import (
     SaveForwardInputsModel,
     skip_if_lt_x_gpu,
@@ -32,22 +36,18 @@ from torch.testing._internal.common_distributed import (
 from torch.testing._internal.common_fsdp import (
     DEVICEInitMode,
     FSDPInitMode,
-    FSDPTest,
     FSDPTestContinuous,
-    get_devtype,
     subtest_name,
     TransformerWithSharedParams,
 )
 from torch.testing._internal.common_utils import (
-    instantiate_parametrized_tests,
+    HardwareClassification,
     parametrize,
     run_tests,
     skip_but_pass_in_sandcastle_if,
     TEST_WITH_DEV_DBG_ASAN,
 )
 
-
-device_type = torch.device(get_devtype())
 
 try:
     import torchvision
@@ -250,7 +250,7 @@ class TestFSDPMixedPrecision(FSDPTestContinuous):
         raise ValueError("To be implemented by child classes")
 
     def _get_simple_nested_model(
-        self, param_dtype, run_checks, *fsdp_args, **fsdp_kwargs
+        self, device_type, param_dtype, run_checks, *fsdp_args, **fsdp_kwargs
     ):
         model = FSDP(
             nn.Sequential(
@@ -270,7 +270,7 @@ class TestFSDPMixedPrecision(FSDPTestContinuous):
         )
         return model
 
-    def _get_simple_model(self, param_dtype, *fsdp_args, **fsdp_kwargs):
+    def _get_simple_model(self, device_type, param_dtype, *fsdp_args, **fsdp_kwargs):
         model = FSDP(
             LinearMixedPrecision(param_dtype).to(device_type), *fsdp_args, **fsdp_kwargs
         )
@@ -332,16 +332,15 @@ class TestFSDPMixedPrecision(FSDPTestContinuous):
             expected_dtype = _CURRENT_FULL_PRECISION_PARAM_DTYPE
 
         for t in tensors:
-            self.assertEqual(
-                expected_dtype,
-                t.dtype,
-                lambda msg: f"{msg}\nExpected to reduce in {expected_dtype} but got tensors in {t.dtype}",
-            )
+            if expected_dtype != t.dtype:
+                raise AssertionError(
+                    f"Expected to reduce in {expected_dtype} but got tensors in {t.dtype}"
+                )
 
         return orig_reduce_scatter(*args, **kwargs)
 
     def _test_grads_reduced_precision(
-        self, offload_params: bool, use_orig_params: bool
+        self, device_type, offload_params: bool, use_orig_params: bool
     ):
         class MyModel(nn.Module):
             def __init__(self) -> None:
@@ -377,6 +376,7 @@ class TestFSDPMixedPrecision(FSDPTestContinuous):
 
     def _run_test_mixed_precision_e2e(
         self,
+        device_type,
         mp_config,
         cpu_offload,
         backward_prefetch,
@@ -388,6 +388,7 @@ class TestFSDPMixedPrecision(FSDPTestContinuous):
         torch.accelerator.set_device_index(self.rank)
         fsdp_models = [
             self._get_simple_model(
+                device_type=device_type,
                 param_dtype=full_precision_param_dtype,
                 sharding_strategy=sharding_strategy,
                 cpu_offload=cpu_offload,
@@ -396,6 +397,7 @@ class TestFSDPMixedPrecision(FSDPTestContinuous):
                 forward_prefetch=forward_prefetch,
             ),
             self._get_simple_nested_model(
+                device_type=device_type,
                 param_dtype=full_precision_param_dtype,
                 run_checks=True,
                 sharding_strategy=sharding_strategy,
@@ -525,6 +527,8 @@ class TestFSDPMixedPrecision(FSDPTestContinuous):
 
 
 class TestFSDPMixedPrecisionSharded(TestFSDPMixedPrecision):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @property
     def world_size(self):
         return 2
@@ -541,12 +545,15 @@ class TestFSDPMixedPrecisionSharded(TestFSDPMixedPrecision):
             ],
         }
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2)
-    def test_mixed_precision_no_reshard_after_forward(self):
+    def test_mixed_precision_no_reshard_after_forward(self, device):
+        device_type = torch.device(device).type
         # Note that we don't exercise all possible different configs so as to
         # not increase test TTS too much.
         mp = default_mp if not backend_supports_bf16 else mp_diff_buffer_and_reduce
         self._run_test_mixed_precision_e2e(
+            device_type=device_type,
             mp_config=mp,
             cpu_offload=CPUOffload(offload_params=True),
             backward_prefetch=None,
@@ -556,18 +563,22 @@ class TestFSDPMixedPrecisionSharded(TestFSDPMixedPrecision):
             enable_sharded_grad_scaler=False,
         )
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2)
     @parametrize(params, configs, subtest_name)
     def test_mixed_precision_e2e_full_shard(
         self,
+        device,
         mp_config,
         cpu_offload,
         full_precision_param_dtype,
         enable_sharded_grad_scaler,
     ):
+        device_type = torch.device(device).type
         self.run_subtests(
             self._get_subtest_config(),
             self._run_test_mixed_precision_e2e,
+            device_type=device_type,
             mp_config=mp_config,
             cpu_offload=cpu_offload,
             full_precision_param_dtype=full_precision_param_dtype,
@@ -575,7 +586,7 @@ class TestFSDPMixedPrecisionSharded(TestFSDPMixedPrecision):
             enable_sharded_grad_scaler=enable_sharded_grad_scaler,
         )
 
-    def _test_mixed_precision_embedding_table(self, mp_config):
+    def _test_mixed_precision_embedding_table(self, device_type, mp_config):
         # Basic test to ensure int inputs are not casted which would break
         # modules such as embedding tables.
         param_dtype = mp_config.param_dtype or torch.float32
@@ -607,48 +618,62 @@ class TestFSDPMixedPrecisionSharded(TestFSDPMixedPrecision):
                 fsdp_model.module.run_backward(loss)
                 optim.step()
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2)
-    def test_mp_embedding_reduce(self):
+    def test_mp_embedding_reduce(self, device):
+        device_type = torch.device(device).type
         self._test_mixed_precision_embedding_table(
-            mp_config=MixedPrecision(reduce_dtype=torch.float16)
+            device_type=device_type,
+            mp_config=MixedPrecision(reduce_dtype=torch.float16),
         )
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2)
-    def test_mp_embedding_only_params_and_bufs(self):
+    def test_mp_embedding_only_params_and_bufs(self, device):
+        device_type = torch.device(device).type
         self._test_mixed_precision_embedding_table(
+            device_type=device_type,
             mp_config=MixedPrecision(
                 param_dtype=torch.float16,
                 buffer_dtype=torch.float16,
-            )
+            ),
         )
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2)
-    def test_mp_embedding_default(self):
+    def test_mp_embedding_default(self, device):
+        device_type = torch.device(device).type
         default_mp_config = MixedPrecision(
             param_dtype=torch.float16,
             buffer_dtype=torch.float16,
             reduce_dtype=torch.float16,
         )
-        self._test_mixed_precision_embedding_table(mp_config=default_mp_config)
+        self._test_mixed_precision_embedding_table(
+            device_type=device_type, mp_config=default_mp_config
+        )
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2)
-    def test_mp_embedding_params_and_reduce_diff(self):
+    def test_mp_embedding_params_and_reduce_diff(self, device):
+        device_type = torch.device(device).type
         params_and_reduce_different = MixedPrecision(
             param_dtype=torch.float16,
             reduce_dtype=torch.float32,
             buffer_dtype=torch.float16,
         )
         self._test_mixed_precision_embedding_table(
-            mp_config=params_and_reduce_different
+            device_type=device_type, mp_config=params_and_reduce_different
         )
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2)
     @skipIfNoTorchVision
-    def test_mixed_precision_resnet(self):
+    def test_mixed_precision_resnet(self, device):
         """
         End to end test to ensure mixed precision + auto_wrap works
         for ResNet model.
         """
+        device_type = torch.device(device).type
         resnet_model = torchvision.models.resnet50().to(device_type)
         resnet_model = nn.SyncBatchNorm.convert_sync_batchnorm(
             resnet_model, process_group=dist.distributed_c10d._get_default_group()
@@ -681,19 +706,25 @@ class TestFSDPMixedPrecisionSharded(TestFSDPMixedPrecision):
         loss = fsdp(inp).sum()
         loss.backward()
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2)
-    def test_grads_reduced_precision(self):
+    def test_grads_reduced_precision(self, device):
+        device_type = torch.device(device).type
         self.run_subtests(
             {
                 "offload_params": [False, True],
                 "use_orig_params": [False, True],
             },
             self._test_grads_reduced_precision,
+            device_type=device_type,
         )
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2)
     @parametrize("convert_sync_bn", [True, False])
-    def test_mp_batchnorm(self, convert_sync_bn):
+    def test_mp_batchnorm(self, device, convert_sync_bn):
+        device_type = torch.device(device).type
+
         class BatchNormNet(nn.Module):
             def __init__(self, affine=True):
                 super().__init__()
@@ -754,15 +785,17 @@ class TestFSDPMixedPrecisionSharded(TestFSDPMixedPrecision):
         # for syncBN
         model(inp).sum().backward()
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2)
     @mock.patch.dict(os.environ)
-    def test_eval_root_cast_inputs(self):
+    def test_eval_root_cast_inputs(self, device):
         """
         In a case where root module does not manage FSDP parameters,
         ensure that we don't cast forward inputs which could potentially
         cause a dtype mismatch. Check that FSDP_USE_FULL_PREC_IN_EVAL controls
         this.
         """
+        device_type = torch.device(device).type
 
         low_prec_dtype = torch.float16
 
@@ -799,12 +832,14 @@ class TestFSDPMixedPrecisionSharded(TestFSDPMixedPrecision):
             inp = torch.randn(5, 5)
             model(inp, use_full_prec_in_eval).sum().backward()
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2)
     @mock.patch.dict(os.environ)
-    def test_full_precision_in_eval(self):
+    def test_full_precision_in_eval(self, device):
         """
         Tests that eval runs in full precision if FSDP_USE_FULL_PREC_IN_EVAL is set.
         """
+        device_type = torch.device(device).type
         for (
             cast_forward_inputs,
             use_full_prec_in_eval,
@@ -843,13 +878,15 @@ class TestFSDPMixedPrecisionSharded(TestFSDPMixedPrecision):
             expected_dtype = torch.float32 if use_full_prec_in_eval else torch.float16
             self.assertEqual(expected_dtype, loss.dtype)
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2)
     @mock.patch.dict(os.environ)
-    def test_full_precision_in_eval_buffers(self):
+    def test_full_precision_in_eval_buffers(self, device):
         """
         Tests that when model.eval() and FSDP_USE_FULL_PREC_IN_EVAL is set,
         buffers are in the full precision.
         """
+        device_type = torch.device(device).type
         for (
             cast_forward_inputs,
             use_full_prec_in_eval,
@@ -865,6 +902,7 @@ class TestFSDPMixedPrecisionSharded(TestFSDPMixedPrecision):
             )
             model_getter = self._get_simple_nested_model
             fsdp_model = model_getter(
+                device_type=device_type,
                 param_dtype=torch.float32,
                 run_checks=False,
                 mixed_precision=mp_config,
@@ -916,9 +954,11 @@ class TestFSDPMixedPrecisionSharded(TestFSDPMixedPrecision):
             for buf in fsdp_model.buffers():
                 self.assertEqual(torch.float16, buf.dtype)
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2)
     @mock.patch.dict(os.environ)
-    def test_full_precision_in_eval_comm(self):
+    def test_full_precision_in_eval_comm(self, device):
+        device_type = torch.device(device).type
         for (
             cast_forward_inputs,
             use_full_prec_in_eval,
@@ -956,13 +996,15 @@ class TestFSDPMixedPrecisionSharded(TestFSDPMixedPrecision):
                 loss = model.get_loss(inp, output).to(device_type)
                 model.run_backward(loss)
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2)
-    def test_input_grads_with_param_mixed_precision(self):
+    def test_input_grads_with_param_mixed_precision(self, device):
         """
         Tests that input tensors that require gradients do get their gradients
         even after being cast to a low precision (when parameter mixed
         precision is enabled).
         """
+        device_type = torch.device(device).type
         self.run_subtests(
             {
                 "sharding_strategy": [
@@ -973,10 +1015,12 @@ class TestFSDPMixedPrecisionSharded(TestFSDPMixedPrecision):
                 "use_orig_params": [False, True],
             },
             self._test_input_grads_with_param_mixed_precision,
+            device_type=device_type,
         )
 
     def _test_input_grads_with_param_mixed_precision(
         self,
+        device_type,
         sharding_strategy: ShardingStrategy,
         use_orig_params: bool,
     ):
@@ -1007,8 +1051,11 @@ class TestFSDPMixedPrecisionSharded(TestFSDPMixedPrecision):
         # propagated via `ToCopyBackward0`
         self.assertEqual(x_float.grad.dtype, torch.float32)
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2)
-    def test_buffer_dtype_no_root_handle(self):
+    def test_buffer_dtype_no_root_handle(self, device):
+        device_type = torch.device(device).type
+
         class NonLearnableConv(nn.Module):
             def __init__(self, kernel, in_channels: int):
                 super().__init__()
@@ -1059,23 +1106,31 @@ class TestFSDPMixedPrecisionUnsharded(TestFSDPMixedPrecision):
     Smaller test suite for unshared param (i.e. world_size == 1) case.
     """
 
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @property
     def world_size(self):
         return 1
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(1)
-    def test_grads_reduced_precision(self):
+    def test_grads_reduced_precision(self, device):
+        device_type = torch.device(device).type
         self.run_subtests(
             {"offload_params": [False, True], "use_orig_params": [False, True]},
             self._test_grads_reduced_precision,
+            device_type=device_type,
         )
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(1)
-    def test_mixed_precision_no_reshard_after_forward(self):
+    def test_mixed_precision_no_reshard_after_forward(self, device):
+        device_type = torch.device(device).type
         # Note that we don't exercise all possible different configs so as to
         # not increase test TTS too much.
         mp = default_mp if not backend_supports_bf16 else mp_diff_buffer_and_reduce
         self._run_test_mixed_precision_e2e(
+            device_type=device_type,
             mp_config=mp,
             cpu_offload=CPUOffload(offload_params=True),
             backward_prefetch=None,
@@ -1085,10 +1140,13 @@ class TestFSDPMixedPrecisionUnsharded(TestFSDPMixedPrecision):
             enable_sharded_grad_scaler=False,
         )
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(1)
-    def test_mixed_precision_e2e_full_shard(self):
+    def test_mixed_precision_e2e_full_shard(self, device):
+        device_type = torch.device(device).type
         mp = default_mp if not backend_supports_bf16 else mp_diff_buffer_and_reduce
         self._run_test_mixed_precision_e2e(
+            device_type=device_type,
             mp_config=mp,
             cpu_offload=CPUOffload(offload_params=True),
             backward_prefetch=None,
@@ -1097,9 +1155,6 @@ class TestFSDPMixedPrecisionUnsharded(TestFSDPMixedPrecision):
             sharding_strategy=ShardingStrategy.FULL_SHARD,
             enable_sharded_grad_scaler=False,
         )
-
-
-instantiate_parametrized_tests(TestFSDPMixedPrecisionSharded)
 
 
 class IgnoredModule(nn.Module):
@@ -1122,13 +1177,14 @@ class ModelWithIgnoredModule(nn.Module):
         return self.l2(self.ignored(self.l1(x)))
 
 
-class TestFSDPMixedPrecisionIgnoredModules(FSDPTest):
-    @property
-    def world_size(self):
-        return 1
+class TestFSDPMixedPrecisionIgnoredModules(FSDPTestContinuous):
+    hw_classification = HardwareClassification.ACCELERATOR
+    world_size = 1
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(1)
-    def test_mixed_precision_with_ignored_module(self):
+    def test_mixed_precision_with_ignored_module(self, device):
+        device_type = torch.device(device).type
         model = ModelWithIgnoredModule().to(device_type)
         float16 = MixedPrecision(param_dtype=torch.float16)
         model = FSDP(
@@ -1144,12 +1200,16 @@ class TestFSDPMixedPrecisionIgnoredModules(FSDPTest):
 
 
 class TestFSDPDifferentSubmodulePrecision(FSDPTestContinuous):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @property
     def world_size(self):
         return 2
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2)
-    def test_float16_on_one_submodule(self):
+    def test_float16_on_one_submodule(self, device):
+        device_type = torch.device(device).type
         forward_inputs: dict[str, nn.Module] = {}
         float16 = MixedPrecision(param_dtype=torch.float16, cast_forward_inputs=True)
 
@@ -1170,8 +1230,10 @@ class TestFSDPDifferentSubmodulePrecision(FSDPTestContinuous):
         self.assertEqual(forward_inputs[c1].dtype, torch.float32)
         self.assertEqual(forward_inputs[c2].dtype, torch.float16)
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2)
-    def test_float16_on_one_submodule_skip_inputs(self):
+    def test_float16_on_one_submodule_skip_inputs(self, device):
+        device_type = torch.device(device).type
         forward_inputs: dict[nn.Module, torch.Tensor] = {}
         float16 = MixedPrecision(param_dtype=torch.float16, cast_forward_inputs=False)
 
@@ -1191,8 +1253,10 @@ class TestFSDPDifferentSubmodulePrecision(FSDPTestContinuous):
         self.assertEqual(forward_inputs[c1].dtype, torch.float32)
         self.assertEqual(forward_inputs[c2].dtype, torch.float32)
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2)
-    def test_float16_on_one_submodule_skip_inputs_error(self):
+    def test_float16_on_one_submodule_skip_inputs_error(self, device):
+        device_type = torch.device(device).type
         forward_inputs: dict[nn.Module, torch.Tensor] = {}
         float16 = MixedPrecision(param_dtype=torch.float16, cast_forward_inputs=False)
 
@@ -1210,8 +1274,10 @@ class TestFSDPDifferentSubmodulePrecision(FSDPTestContinuous):
         ):
             fsdp(x).sum().backward()
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2)
-    def test_submodules_with_different_precisions_error(self):
+    def test_submodules_with_different_precisions_error(self, device):
+        device_type = torch.device(device).type
         forward_inputs: dict[nn.Module, torch.Tensor] = {}
         float16 = MixedPrecision(param_dtype=torch.float16, cast_forward_inputs=True)
         float32 = MixedPrecision(param_dtype=torch.float32, cast_forward_inputs=True)
@@ -1234,8 +1300,10 @@ class TestFSDPDifferentSubmodulePrecision(FSDPTestContinuous):
         ):
             fsdp(x).sum().backward()
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2)
-    def test_submodules_with_different_precisions(self):
+    def test_submodules_with_different_precisions(self, device):
+        device_type = torch.device(device).type
         forward_inputs: dict[nn.Module, torch.Tensor] = {}
         float16 = MixedPrecision(param_dtype=torch.float16, cast_forward_inputs=True)
         float32 = MixedPrecision(param_dtype=torch.float32, cast_forward_inputs=True)
@@ -1255,8 +1323,11 @@ class TestFSDPDifferentSubmodulePrecision(FSDPTestContinuous):
         self.assertEqual(forward_inputs[c1].dtype, torch.float32)
         self.assertEqual(forward_inputs[c2].dtype, torch.float16)
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2)
-    def test_submodules_with_external_inputs(self):
+    def test_submodules_with_external_inputs(self, device):
+        device_type = torch.device(device).type
+
         class ToyModule(nn.Module):
             def __init__(self, forward_inputs: dict[str, torch.Tensor]) -> None:
                 super().__init__()
@@ -1298,16 +1369,17 @@ class TestFSDPDifferentSubmodulePrecision(FSDPTestContinuous):
         self.assertEqual(forward_inputs["l2_input_y"].dtype, torch.float32)
 
 
-class TestFSDPTrainEval(FSDPTest):
-    @property
-    def world_size(self):
-        return 2
+class TestFSDPTrainEval(FSDPTestContinuous):
+    hw_classification = HardwareClassification.ACCELERATOR
+    world_size = 2
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2)
-    def test_train_ema_eval_flow(self):
+    def test_train_ema_eval_flow(self, device):
         """
         Tests a train -> EMA update -> eval flow with mixed precision enabled.
         """
+        device_type = torch.device(device).type
         self.run_subtests(
             {
                 "sharding_strategy": [
@@ -1320,9 +1392,12 @@ class TestFSDPTrainEval(FSDPTest):
                 ]
             },
             self._test_train_ema_eval_flow,
+            device_type=device_type,
         )
 
-    def _test_train_ema_eval_flow(self, sharding_strategy: ShardingStrategy):
+    def _test_train_ema_eval_flow(
+        self, device_type, sharding_strategy: ShardingStrategy
+    ):
         class TransformerWithEMA(nn.Module):
             def __init__(self, device: torch.device):
                 super().__init__()
@@ -1381,5 +1456,16 @@ class TestFSDPTrainEval(FSDPTest):
         self.assertNotEqual(eval_out_sums[0], eval_out_sums[-1])
 
 
+instantiate_device_type_tests(TestFSDPMixedPrecisionSharded, globals(), allow_xpu=True)
+instantiate_device_type_tests(
+    TestFSDPMixedPrecisionUnsharded, globals(), allow_xpu=True
+)
+instantiate_device_type_tests(
+    TestFSDPMixedPrecisionIgnoredModules, globals(), allow_xpu=True
+)
+instantiate_device_type_tests(
+    TestFSDPDifferentSubmodulePrecision, globals(), allow_xpu=True
+)
+instantiate_device_type_tests(TestFSDPTrainEval, globals(), allow_xpu=True)
 if __name__ == "__main__":
     run_tests()
