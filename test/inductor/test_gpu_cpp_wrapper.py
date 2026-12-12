@@ -489,6 +489,21 @@ class TestGpuWrapper(InductorTestCase):
             actual = torch.compile(fullgraph=True, options={"cpp_wrapper": True})(fn)(x)
             self.assertEqual(actual, expected)
 
+    def test_fallback_device_arg(self):
+        # Inductor doesn't lower complex device_put, so it reaches the
+        # StableIValue fallback path with a non-optional Device argument.
+        if not RUN_GPU:
+            self.skipTest("GPU not available")
+
+        def fn(x):
+            return (x * 2).cpu()
+
+        x = torch.randn(4, dtype=torch.complex64, device=self.device)
+        compiled = torch.compile(fullgraph=True, options={"cpp_wrapper": True})(fn)
+        actual, code = test_torchinductor.run_and_get_cpp_code(compiled, x)
+        self.assertEqual(actual, fn(x))
+        self.assertIn('aoti_torch_call_dispatcher("prims::device_put"', code)
+
     @config.patch(implicit_fallbacks=True)
     def test_custom_op_fallback_symint_dispatch(self):
         # A custom op with a SymInt argument (e.g.
