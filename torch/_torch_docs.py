@@ -2080,14 +2080,14 @@ Example::
 add_docstr(
     torch.tensor_split,
     r"""
-tensor_split(input, indices_or_sections, dim=0) -> List of Tensors
+tensor_split(input, indices_or_sections, dim=0) -> tuple of Tensors
 
 Splits a tensor into multiple sub-tensors, all of which are views of :attr:`input`,
 along dimension :attr:`dim` according to the indices or number of sections specified
 by :attr:`indices_or_sections`. This function is based on NumPy's
 :func:`numpy.array_split`.
 
-.. function:: tensor_split(input, sections, dim=0) -> List of Tensors
+.. function:: tensor_split(input, sections, dim=0) -> tuple of Tensors
    :noindex:
 
    Splits :attr:`input` into :attr:`sections` sections along dimension :attr:`dim`.
@@ -2100,7 +2100,7 @@ by :attr:`indices_or_sections`. This function is based on NumPy's
 
    :attr:`sections` can also be a zero-dimensional long tensor.
 
-.. function:: tensor_split(input, indices, dim=0) -> List of Tensors
+.. function:: tensor_split(input, indices, dim=0) -> tuple of Tensors
    :noindex:
 
    Splits :attr:`input` along dimension :attr:`dim` at each of the indices in
