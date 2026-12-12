@@ -8,15 +8,17 @@ from torch.distributed._shard import shard_module
 from torch.distributed._shard.sharded_tensor import ShardedTensor
 from torch.distributed._shard.sharding_plan import ShardingPlan, ShardingPlanner
 from torch.distributed._shard.sharding_spec import ChunkShardingSpec
-from torch.testing._internal.common_distributed import requires_nccl, skip_if_lt_x_gpu
-from torch.testing._internal.common_utils import run_tests, TEST_WITH_DEV_DBG_ASAN
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
+from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    run_tests,
+    TEST_WITH_DEV_DBG_ASAN,
+)
 from torch.testing._internal.distributed._shard.sharded_tensor import (
     ShardedTensorTestBase,
     TEST_GPU_NUM,
     with_comms,
-)
-from torch.testing._internal.distributed._shard.sharded_tensor._test_ops_common import (
-    generate_chunk_sharding_specs_for_test,
 )
 from torch.testing._internal.distributed._shard.test_common import SimpleMegatronLM
 
@@ -35,9 +37,9 @@ class ChunkAllShardingPlanner(ShardingPlanner):
     dim = 0
     devices = []
 
-    def __init__(self, chunk_dim=0, device_count=0):
+    def __init__(self, chunk_dim=0, device_count=0, *, device_type):
         self.dim = chunk_dim
-        self.devices = [f"rank:{i}/cuda:{i}" for i in range(device_count)]
+        self.devices = [f"rank:{i}/{device_type}:{i}" for i in range(device_count)]
 
     def build_plan(self, module: nn.Module) -> ShardingPlan:
         named_params = module.named_parameters()
@@ -49,11 +51,24 @@ class ChunkAllShardingPlanner(ShardingPlanner):
 
 
 class TestShardingPlan(ShardedTensorTestBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def setUp(self):
+        # CPU has no per-rank device index, so placements such as "cpu:2" cannot
+        # match the local shard's device ("cpu"). Keep the CPU variant in the
+        # test discovery and skip it explicitly.
+        if getattr(self, "device_type", None) == "cpu":
+            self.skipTest("sharding plan tests need per-rank accelerator devices")
+        super().setUp()
+
     @with_comms(init_rpc=False)
     @skip_if_lt_x_gpu(TEST_GPU_NUM)
-    @requires_nccl()
-    def test_sharding_plan_errors(self):
-        rowwise_sharding_spec = generate_chunk_sharding_specs_for_test(1)[0]
+    def test_sharding_plan_errors(self, device):
+        device_type = torch.device(device).type
+        rowwise_sharding_spec = ChunkShardingSpec(
+            dim=1,
+            placements=[f"rank:{i}/{device_type}:{i}" for i in range(TEST_GPU_NUM)],
+        )
         sharding_plan_wrong_plan = ShardingPlan(
             plan={
                 "fc1.weight": torch.randn(3, 4),
@@ -61,7 +76,9 @@ class TestShardingPlan(ShardedTensorTestBase):
             output_plan={"": rowwise_sharding_spec},
         )
 
-        megatron_lm = SimpleMegatronLM([[17, 12], [12, 29]]).cuda(self.rank)
+        megatron_lm = SimpleMegatronLM([[17, 12], [12, 29]]).to(
+            torch.device(device_type, self.rank)
+        )
 
         with self.assertRaisesRegex(
             TypeError, "Only `ShardingSpec` and `Sharder` are supported to shard"
@@ -102,12 +119,14 @@ class TestShardingPlan(ShardedTensorTestBase):
 
     @with_comms(init_rpc=False)
     @skip_if_lt_x_gpu(TEST_GPU_NUM)
-    @requires_nccl()
-    def test_custom_sharding_planner(self):
-        megatron_lm = SimpleMegatronLM([[17, 12], [12, 29]], rank=self.rank).cuda(
-            self.rank
+    def test_custom_sharding_planner(self, device):
+        device_type = torch.device(device).type
+        megatron_lm = SimpleMegatronLM([[17, 12], [12, 29]]).to(
+            torch.device(device_type, self.rank)
         )
-        planner = ChunkAllShardingPlanner(device_count=TEST_GPU_NUM)
+        planner = ChunkAllShardingPlanner(
+            device_count=TEST_GPU_NUM, device_type=device_type
+        )
         sharding_plan = planner.build_plan(megatron_lm)
 
         shard_module(megatron_lm, sharding_plan)
@@ -120,21 +139,23 @@ class TestShardingPlan(ShardedTensorTestBase):
 
     @with_comms(init_rpc=False)
     @skip_if_lt_x_gpu(TEST_GPU_NUM)
-    @requires_nccl()
-    def test_shard_module_sub_process_group(self):
-        megatron_lm = SimpleMegatronLM([[17, 12], [12, 29]], rank=self.rank)
+    def test_shard_module_sub_process_group(self, device):
+        device_type = torch.device(device).type
+        megatron_lm = SimpleMegatronLM([[17, 12], [12, 29]]).to(
+            torch.device(device_type, self.rank)
+        )
         colwise_sharding_spec = ChunkShardingSpec(
             dim=0,
             placements=[
-                "rank:2/cuda:2",
-                "rank:3/cuda:3",
+                f"rank:2/{device_type}:2",
+                f"rank:3/{device_type}:3",
             ],
         )
         rowwise_sharding_spec = ChunkShardingSpec(
             dim=1,
             placements=[
-                "rank:2/cuda:2",
-                "rank:3/cuda:3",
+                f"rank:2/{device_type}:2",
+                f"rank:3/{device_type}:3",
             ],
         )
         sharding_plan = ShardingPlan(
@@ -148,6 +169,9 @@ class TestShardingPlan(ShardedTensorTestBase):
 
         if self.rank >= 2:
             shard_module(megatron_lm, sharding_plan, process_group=pg)
+
+
+instantiate_device_type_tests(TestShardingPlan, globals())
 
 
 if __name__ == "__main__":
