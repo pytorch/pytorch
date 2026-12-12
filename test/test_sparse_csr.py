@@ -2053,6 +2053,13 @@ class TestSparseCSRDevice(TestCase):
         output = torch.addmv(avec, sparse_mat, mvec)
         self.assertEqual(ref_output, output)
 
+        # gh-202134: CSR with non-contiguous values
+        values = sparse_mat.values().repeat_interleave(2)[::2]
+        sparse_mat = torch.sparse_csr_tensor(
+            sparse_mat.crow_indices(), sparse_mat.col_indices(), values, mat.shape
+        )
+        self.assertEqual(ref_output, torch.addmv(avec, sparse_mat, mvec))
+
     @parametrize("block_size", [2, 3])
     @parametrize("index_dtype", [torch.int32, torch.int64])
     @parametrize("noncontiguous", [True, False])
@@ -2168,6 +2175,14 @@ class TestSparseCSRDevice(TestCase):
                 x = self.genSparseCSRTensor((di, dk), nnz0, device=device, dtype=dtype, index_dtype=index_dtype)
                 y = torch.randn(dk, dj, dtype=dtype, device=device)
                 _test(t, x, y)
+
+                # gh-202134: CSR with non-contiguous values
+                values = x.values().repeat_interleave(2)[::2]
+                _test(
+                    t,
+                    torch.sparse_csr_tensor(x.crow_indices(), x.col_indices(), values, x.shape),
+                    y,
+                )
 
                 t = torch.randn(di, dj, dtype=dtype, device=device)
                 x = self.genSparseCSCTensor((di, dk), nnz0, device=device, dtype=dtype, index_dtype=index_dtype)

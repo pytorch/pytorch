@@ -211,6 +211,10 @@ class TORCH_CUDA_CPP_API CuSparseSpMatCsrDescriptor
         sizeof(diag_type)));
   }
 #endif
+
+ private:
+  // Keep the contiguous copy alive while the cuSPARSE descriptor points into it.
+  Tensor values_;
 };
 
 #if AT_USE_CUSPARSE_GENERIC_SPSV()
