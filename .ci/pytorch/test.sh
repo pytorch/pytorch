@@ -2836,6 +2836,11 @@ test_openreg() {
   assert_git_not_dirty
 }
 
+test_zendnn() {
+  python test/run_test.py --include test_zendnn_dispatch --verbose
+  assert_git_not_dirty
+}
+
 if ! [[ "${BUILD_ENVIRONMENT}" == *libtorch* ]]; then
   (cd test && python -c "import torch; print(torch.__config__.show())")
   (cd test && python -c "import torch; print(torch.__config__.parallel_info())")
@@ -3144,6 +3149,8 @@ elif [[ "${TEST_CONFIG}" == native_aot ]]; then
   test_native_aot
 elif [[ "${TEST_CONFIG}" == openreg ]]; then
   test_openreg
+elif [[ "${TEST_CONFIG}" == zendnn ]]; then
+  test_zendnn
 elif [[ "${TEST_CONFIG}" == "tsan" ]]; then
   test_tsan
 else
