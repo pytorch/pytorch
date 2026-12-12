@@ -1621,7 +1621,6 @@ class TestMetaCudaRef(_TestMetaBase):
         skip('normal'),
         xfail('take_along_dim'),
         xfail('kron'),
-        xfail('nn.functional.channel_shuffle'),
         xfail('_foreach_sub'),
         xfail('_foreach_clamp', dtypes=complex_types()),
         xfail('_foreach_clamp_min', dtypes=complex_types_and(b8)),
