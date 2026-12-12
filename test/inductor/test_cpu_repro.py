@@ -7530,6 +7530,23 @@ class CPUReproTests(TestCase):
             ).run(code)
 
     @requires_vectorization
+    @parametrize("dtype", (torch.float32, torch.float64))
+    def test_atanh_small_values(self, dtype):
+        def fn(x):
+            return torch.atanh(x)
+
+        values = [1e-4, 1e-6, 1e-8, 1e-10, -1e-4, -1e-6, -1e-8, -1e-10]
+        values += [0.0015894428361207247, -0.0015894428361207247]
+        x = torch.tensor(values * 3, dtype=dtype)
+        expected = fn(x)
+        torch._dynamo.reset()
+        metrics.reset()
+        actual = torch.compile(fn, fullgraph=True)(x)
+        check_metrics_vec_kernel_count(1)
+        rtol = 1e-12 if dtype == torch.float64 else 2e-6
+        self.assertEqual(actual, expected, rtol=rtol, atol=0)
+
+    @requires_vectorization
     def test_bool_reduction_vec(self):
         for op in (
             torch.any,
