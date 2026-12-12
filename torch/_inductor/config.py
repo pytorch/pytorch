@@ -2096,6 +2096,18 @@ avoid_32bit_indexing_guards: bool = False
 # wrapper or triton.autotune_at_compile_time.
 dual_index_dtype_kernels: bool = False
 
+# With dual_index_dtype_kernels, generate the body of a kernel's int64 version from its
+# int32 version instead of generating it again from the nodes: the two versions share
+# the int32 version's loads, compute, stores, tiling and reduction strategy, and differ
+# in the index dtype of their index arithmetic and in their size_hints, autotuning
+# configs and signature, which the int64 version still takes from hints past int32.
+# Removes most of the compile time the second version costs. Past int32, the int64
+# version then runs with the choices the int32 version made from the example's sizes
+# (the tiling, for example), which are valid for every size. Kernels whose body depends
+# on the index dtype in other ways (cooperative or mix-order reductions, arg reductions,
+# scans and sorts, block pointers, TMA, triton.multi_kernel) keep a separate int64 body.
+dual_index_dtype_shared_body: bool = True
+
 # For the user-written Triton kernels compiled with the model, ignore the unsupported
 # arguments passed to the @triton.autotune in the user's code; this is unsafe, as
 # ignoring the unsupported args may lead to unexpected autotuning behavior: don't
