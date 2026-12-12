@@ -23,6 +23,7 @@ accurate graph capture while handling Python's various function-related behavior
 
 import builtins
 import collections
+import dis
 import functools
 import importlib
 import importlib.metadata
@@ -52,6 +53,7 @@ from .. import config, graph_break_hints, polyfills, variables
 from .._fuse_batch_p2p_waits import _fuse_batch_p2p_waits
 from ..bytecode_transformation import create_call_function, create_rot_n, is_generator
 from ..exc import (
+    CellAliasRestartAnalysis,
     CompileOnOneRankUnsupported,
     format_frame_info,
     get_dynamo_observed_exception,
@@ -167,6 +169,30 @@ PT2_ISSUE_TRACKER_URL = "https://github.com/pytorch/pytorch/issues/new?&labels=o
 
 # Module-level cache keyed by the code object
 _spec_cache: WeakKeyDictionary[Any, Any] = WeakKeyDictionary()
+
+
+def _nested_freevars(code: types.CodeType) -> set[str]:
+    """Free variables of the code objects nested in `code`, at any depth."""
+    names: set[str] = set()
+    for const in code.co_consts:
+        if isinstance(const, types.CodeType):
+            names.update(const.co_freevars)
+            names |= _nested_freevars(const)
+    return names
+
+
+def _cell_stores(code: types.CodeType) -> set[str]:
+    """Free variables of `code` that it, or code nested in it at any depth,
+    rebinds or deletes (STORE_DEREF / DELETE_DEREF via nonlocal)."""
+    names = {
+        inst.argval
+        for inst in dis.get_instructions(code)
+        if inst.opname in ("STORE_DEREF", "DELETE_DEREF")
+    }
+    for const in code.co_consts:
+        if isinstance(const, types.CodeType):
+            names |= _cell_stores(const)
+    return names & set(code.co_freevars)
 
 
 # Raised when get_function() cannot convert a nested function to a Python function.
@@ -2590,7 +2616,85 @@ class NestedUserFunctionVariable(BaseUserFunctionVariable):
             tx = InstructionTranslator.current_tx()
             cells = []
 
-            for cell_var in self.closure.items:  # type: ignore[attr-defined]
+            code = self.code.as_python_constant()
+            # Names that a function created by this one closes over, e.g. the
+            # methods created by a class body. A class body itself runs right
+            # away, so its other cells are read only while the class is built.
+            # A function converted for one of its cells (_converting has more
+            # than one entry) keeps all its cells.
+            kept_names = (
+                _nested_freevars(code) if len(_converting) == 1 else code.co_freevars
+            )
+            # Names the class body, or a function it creates (a method,
+            # __init_subclass__), rebinds when it runs for real. Those stores
+            # bypass the tracer, so such cells are never linked: they are
+            # copied, or, if still empty, the class statement graph breaks.
+            # A copy loses the stores of a function created by the class
+            # body, which may run after the class is built, so for those
+            # names the class statement graph breaks too.
+            body_stores = _cell_stores(code)
+            nested_stores: set[str] = set()
+            for const in code.co_consts:
+                if isinstance(const, types.CodeType):
+                    nested_stores |= _cell_stores(const)
+
+            for name, cell_var in zip(code.co_freevars, self.closure.items):  # type: ignore[attr-defined]
+                # A class body can close over a name that is only bound after
+                # the class is created, e.g. a method referring to the class
+                # itself, or rebound after it. Hand the real function a cell
+                # that stays linked to cell_var (see track_cell_alias), so its
+                # methods see later stores. Without an alias (a cell the class
+                # body rebinds, a cell that existed before tracing, a value that
+                # may differ between calls, or after a restart), an empty cell
+                # makes the class statement graph break below: load_cell
+                # rejects a cell created during tracing, and the DeletedVariable
+                # of a pre-existing one fails to convert to a constant.
+                contents = (
+                    cell_var._current_contents(tx) if allow_sourced_cells else None
+                )
+                if contents is not None and name in nested_stores:
+                    # (An empty cell graph breaks in load_cell below.)
+                    raise ClosureConversionError(
+                        "closure cell is rebound by a function the class body creates"
+                    )
+                if (
+                    allow_sourced_cells
+                    and name not in body_stores
+                    and (
+                        contents is None
+                        or cell_var.linked_cell is not None
+                        or name in kept_names
+                    )
+                ):
+                    alias_cell = tx.output.side_effects.track_cell_alias(cell_var)
+                    if alias_cell is not None:
+                        if contents is not None:
+                            # The class body runs for real and may read it.
+                            alias_cell.cell_contents = contents.as_python_constant()
+                        cells.append(alias_cell)
+                        continue
+
+                # Otherwise the real function gets a new cell holding the
+                # current contents, which later stores to cell_var do not
+                # reach. If a function created by the class body keeps that
+                # cell, mark cell_var so that such a store retraces and graph
+                # breaks here instead (see SideEffects.store_cell). After a
+                # restart, graph break here too, since the alias is gone.
+                if (
+                    allow_sourced_cells
+                    and name in kept_names
+                    and isinstance(cell_var, variables.CellVariable)
+                ):
+                    log = tx.speculation_log
+                    if (
+                        log.graph_break_on_cell_snapshot
+                        or log.graph_break_on_cell_alias
+                    ):
+                        raise ClosureConversionError(
+                            "closure cell is rebound after the class is built"
+                        )
+                    cell_var.snapshot_by_class = True
+
                 # Get the cell contents from side_effects or pre_existing_contents
                 # load_cell will replay the side-effects
                 cell_contents = tx.output.side_effects.load_cell(cell_var)
@@ -2748,6 +2852,17 @@ class NestedUserFunctionVariable(BaseUserFunctionVariable):
         return result
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
+        if self.closure and any(
+            isinstance(c, variables.CellVariable) and c.linked_cell is not None
+            for c in self.closure.items  # type: ignore[attr-defined]
+        ):
+            # This function outlives the trace and could bind a class closure
+            # cell (see SideEffects.track_cell_alias) to anything later, so
+            # retrace and graph break at the class statement instead.
+            codegen.tx.speculation_log.graph_break_on_cell_alias = True
+            raise CellAliasRestartAnalysis(
+                restart_reason="escaping closure over a class closure cell"
+            )
         codegen.add_push_null(
             lambda: codegen.load_import_from(__name__, "_create_nested_fn")
         )

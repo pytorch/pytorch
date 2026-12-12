@@ -20092,11 +20092,589 @@ A.last
         self.assertEqual(fn(t), expected)
         compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
 
-        # Rebinding the materialized sourceless cell remains unsupported.
+        # The method rebinds state, so the class statement graph breaks.
         with self.assertRaisesRegex(
-            torch._dynamo.exc.Unsupported, "Write to immutable cell"
+            torch._dynamo.exc.Unsupported, "Invalid call to __build_class__"
         ):
             compiled_fn(t)
+
+    @torch._dynamo.config.patch(enable_trace_load_build_class=True)
+    def test_build_class_closure_unbound_name(self):
+        # The methods close over names that are only bound after the class
+        # is created: the class itself and `count`. (A method that rebinds
+        # such a name makes the class statement graph break, see
+        # test_build_class_closure_method_rebinds_name.)
+        def fn(t):
+            class C:
+                def same(self):
+                    return isinstance(self, C)
+
+                def get(self):
+                    return count
+
+            count = 2
+            obj = C()
+            return t + obj.get(), obj.same(), C.__name__
+
+        t = torch.tensor(0.0)
+        compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled_fn(t), fn(t))
+
+    @torch._dynamo.config.patch(enable_trace_load_build_class=True)
+    def test_build_class_closure_unbound_name_escapes(self):
+        def fn(t):
+            class C:
+                def get(self):
+                    return C, value
+
+            value = 1
+            return t + 1, C
+
+        compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        _, cls = compiled_fn(torch.tensor(0.0))
+        # Called outside the compiled region, so the real cells must be set.
+        self.assertEqual(cls().get(), (cls, 1))
+
+    @torch._dynamo.config.patch(enable_trace_load_build_class=True)
+    def test_build_class_closure_unbound_name_graph_break(self):
+        def fn(t):
+            t = t + 1
+
+            class C:
+                def get(self):
+                    return C.__name__, value
+
+            t = t + 1
+            value = 1
+            torch._dynamo.graph_break()
+            value = 2
+            return t + 1, C().get()
+
+        t = torch.tensor(0.0)
+        cnt = torch._dynamo.testing.CompileCounter()
+        compiled_fn = torch.compile(fn, backend=cnt)
+        self.assertEqual(compiled_fn(t), fn(t))
+        # The class statement graph breaks too, since the code resumed after
+        # the explicit graph break could bind `value` to anything.
+        self.assertEqual(cnt.frame_count, 3)
+        self.assertEqual(cnt.op_count, 3)
+
+    @torch._dynamo.config.patch(enable_trace_load_build_class=True)
+    def test_build_class_closure_unbound_name_two_classes(self):
+        def fn(t):
+            class A:
+                def f(self):
+                    return value
+
+            class B:
+                def g(self):
+                    return value
+
+            value = 1
+            return t + A().f() + B().g()
+
+        t = torch.tensor(0.0)
+        compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled_fn(t), fn(t))
+
+    @torch._dynamo.config.patch(enable_trace_load_build_class=True)
+    def test_build_class_closure_rebound_after_class(self):
+        # B is built after `value` is bound and must still see the later
+        # store, like A, which closes over it before it is bound.
+        def fn(t):
+            class A:
+                def f(self):
+                    return value
+
+            value = 1
+
+            class B:
+                x = value
+
+                def g(self):
+                    return value + self.x * 10
+
+            value = 2
+            return t + A().f() + B().g()
+
+        t = torch.tensor(0.0)
+        compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled_fn(t), fn(t))
+
+    @torch._dynamo.config.patch(enable_trace_load_build_class=True)
+    def test_build_class_closure_bound_then_rebound(self):
+        # A name a method closes over is rebound after the class is built.
+        # Constants share the linked cell, like a name bound later.
+        def constant(t):
+            value = 1
+
+            class B:
+                def g(self):
+                    return value
+
+            value = 2
+            return t + B().g()
+
+        def loop(t):
+            classes = []
+            for i in range(3):
+
+                class C:
+                    def f(self):
+                        return i
+
+                classes.append(C)
+            return t + sum(c().f() for c in classes)
+
+        t = torch.tensor(0.0)
+        for fn in (constant, loop):
+            with self.subTest(fn.__name__):
+                torch._dynamo.reset()
+                compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
+                self.assertEqual(compiled_fn(t), fn(t))
+
+    @torch._dynamo.config.patch(enable_trace_load_build_class=True)
+    def test_build_class_closure_copied_then_rebound(self):
+        # The class gets a copy of a name that holds a mutable value or is a
+        # free variable of the compiled function, so a later store to it
+        # retraces and the class statement graph breaks.
+        def mutable(t):
+            value = [1]
+
+            class B:
+                def g(self):
+                    return value[0]
+
+            value = [2]
+            return t + B().g()
+
+        def make_free_var():
+            value = 1
+
+            def fn(t):
+                nonlocal value
+
+                class B:
+                    def g(self):
+                        return value
+
+                value = 2
+                return t + B().g()
+
+            return fn
+
+        t = torch.tensor(0.0)
+        for make in (lambda: mutable, make_free_var):
+            fn = make()
+            with self.subTest(fn.__name__):
+                expected = fn(t)
+                torch._dynamo.reset()
+                with self.assertRaisesRegex(
+                    torch._dynamo.exc.Unsupported, "Invalid call to __build_class__"
+                ):
+                    torch.compile(make(), backend="eager", fullgraph=True)(t)
+                torch._dynamo.reset()
+                compiled_fn = torch.compile(make(), backend="eager")
+                self.assertEqual(compiled_fn(t), expected)
+
+    @torch._dynamo.config.patch(enable_trace_load_build_class=True)
+    def test_build_class_closure_store_reaches_real_cell(self):
+        # Code run for real by __build_class__ (a later class body,
+        # __init_subclass__) reads the real cell shared with an earlier class,
+        # so it must see stores and deletes made after that class was built.
+        def deleted(t):
+            value = 1
+
+            class A:
+                def f(self):
+                    return value
+
+            del value
+            try:
+
+                class B:
+                    x = value
+
+                return t + B.x
+            except NameError:
+                return t - 1
+
+        def init_subclass_rebound(t):
+            value = 3
+
+            class Base:
+                def __init_subclass__(cls):
+                    cls.v = value
+
+            value = 4
+
+            class D(Base):
+                pass
+
+            return t + D.v
+
+        def init_subclass_bound_later(t):
+            class Base:
+                def __init_subclass__(cls):
+                    cls.v = value
+
+            value = 3
+
+            class B(Base):
+                pass
+
+            value = 4
+
+            class D(Base):
+                pass
+
+            return t + B.v + D.v
+
+        t = torch.tensor(0.0)
+        for fn in (deleted, init_subclass_rebound, init_subclass_bound_later):
+            with self.subTest(fn.__name__):
+                torch._dynamo.reset()
+                compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
+                self.assertEqual(compiled_fn(t), fn(t))
+                self.assertEqual(compiled_fn(t), fn(t))
+
+    @torch._dynamo.config.patch(enable_trace_load_build_class=True)
+    def test_build_class_closure_unbound_name_nested_class(self):
+        def fn(t):
+            class A:
+                def make(self):
+                    class B:
+                        def g(self):
+                            return value
+
+                    return B
+
+            B = A().make()
+            value = 3
+            return t + B().g(), B
+
+        t = torch.tensor(0.0)
+        compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        res, cls = compiled_fn(t)
+        self.assertEqual(res, t + 3)
+        self.assertEqual(cls().g(), 3)
+
+    @torch._dynamo.config.patch(enable_trace_load_build_class=True)
+    def test_build_class_closure_unbound_free_var(self):
+        # `value` is a free variable of the compiled function whose cell is
+        # still empty and is bound by the enclosing function afterwards. The
+        # methods must hold that cell, not a copy of it, and each call of
+        # `outer` creates a new one.
+        def outer(t, v):
+            def fn(t):
+                class C:
+                    def get(self):
+                        return value
+
+                return t + 1, C
+
+            res, cls = torch.compile(fn, backend="eager")(t)
+            value = v
+            return res, cls().get()
+
+        t = torch.tensor(0.0)
+        self.assertEqual(outer(t, 5), (t + 1, 5))
+        self.assertEqual(outer(t, 7), (t + 1, 7))
+
+    @torch._dynamo.config.patch(enable_trace_load_build_class=True)
+    def test_build_class_closure_unbound_free_var_graph_break(self):
+        def outer(t):
+            def fn(t):
+                nonlocal value
+
+                class C:
+                    def get(self):
+                        return value
+
+                value = 1
+                torch._dynamo.graph_break()
+                value = 2
+                return t + 1, C
+
+            res, cls = torch.compile(fn, backend="eager")(t)
+            out = res, cls().get(), value
+            value = None  # unbound while fn runs
+            return out
+
+        t = torch.tensor(0.0)
+        self.assertEqual(outer(t), (t + 1, 2, 2))
+
+    @torch._dynamo.config.patch(enable_trace_load_build_class=True)
+    def test_build_class_closure_unbound_name_read_before_bound(self):
+        def fn(t):
+            class C:
+                def get(self):
+                    return value
+
+            try:
+                C().get()
+            except NameError as e:
+                t = t + 1
+                name = e.name
+            value = 2
+            return t + C().get(), name
+
+        t = torch.tensor(0.0)
+        compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled_fn(t), fn(t))
+
+    @torch._dynamo.config.patch(enable_trace_load_build_class=True)
+    def test_build_class_closure_unbound_name_rejected(self):
+        # The class is built once at trace time and reused by every call of
+        # the compiled code, and so is the cell its methods close over. A
+        # value that can change must not end up in that cell, even if it
+        # looks constant at store time, and no other function may hold the
+        # cell past the trace. The class statement graph breaks instead and
+        # runs on every call, like CPython.
+        class Obj:
+            def __init__(self, t):
+                self.t = t
+
+        def tensor(t, obj):
+            class C:
+                def get(self):
+                    return value
+
+            value = t + 1
+            return C
+
+        def list_append_after_store(t, obj):
+            class C:
+                def get(self):
+                    return value[0]
+
+            value = []
+            value.append(t + 1)
+            return C
+
+        def rebind_after_store(t, obj):
+            class C:
+                def get(self):
+                    return value
+
+            value = 1
+            value = t + 1
+            return C
+
+        def rebind_captured_after_store(t, obj):
+            class C:
+                def get(self):
+                    return value()
+
+            x = 1
+
+            def h():
+                return x
+
+            value = h
+            x = t + 1
+            return C
+
+        def input_object(t, obj):
+            class C:
+                def get(self):
+                    return value.t
+
+            value = obj
+            return C
+
+        def store_after_graph_break(t, obj):
+            class C:
+                def get(self):
+                    return value
+
+            torch._dynamo.graph_break()
+            value = t + 1
+            return C
+
+        def make():
+            class C:
+                def get(self):
+                    return value
+
+            def setv(v):
+                nonlocal value
+                value = v
+
+            value = None
+            return C, setv
+
+        def escaped_setter(t, obj):
+            C, setv = make()
+            torch._dynamo.graph_break()
+            setv(t + 1)
+            return C
+
+        def returned_setter(t, obj):
+            C, setv = make()
+            return C, setv
+
+        # The same with the name already bound when the class is built.
+        def prebound_store_after_graph_break(t, obj):
+            value = 0
+
+            class C:
+                def get(self):
+                    return value
+
+            torch._dynamo.graph_break()
+            value = t + 1
+            return C
+
+        def make_prebound():
+            value = 0
+
+            class C:
+                def get(self):
+                    return value
+
+            def setv(v):
+                nonlocal value
+                value = v
+
+            return C, setv
+
+        def prebound_escaped_setter(t, obj):
+            C, setv = make_prebound()
+            torch._dynamo.graph_break()
+            setv(t + 1)
+            return C
+
+        def prebound_returned_setter(t, obj):
+            C, setv = make_prebound()
+            return C, setv
+
+        for case in (
+            tensor,
+            list_append_after_store,
+            rebind_after_store,
+            rebind_captured_after_store,
+            input_object,
+            store_after_graph_break,
+            escaped_setter,
+            returned_setter,
+            prebound_store_after_graph_break,
+            prebound_escaped_setter,
+            prebound_returned_setter,
+        ):
+            with self.subTest(case.__name__):
+                torch._dynamo.reset()
+                # Cases that call graph_break() themselves fail on that call
+                # under fullgraph, before reaching the class statement.
+                if case not in (
+                    store_after_graph_break,
+                    escaped_setter,
+                    prebound_store_after_graph_break,
+                    prebound_escaped_setter,
+                ):
+                    with self.assertRaisesRegex(
+                        torch._dynamo.exc.Unsupported, "Invalid call to __build_class__"
+                    ):
+                        torch.compile(case, backend="eager", fullgraph=True)(
+                            torch.tensor(1.0), Obj(torch.tensor(2.0))
+                        )
+                compiled_fn = torch.compile(case, backend="eager")
+                cls1 = compiled_fn(torch.tensor(1.0), Obj(torch.tensor(2.0)))
+                cls2 = compiled_fn(torch.tensor(2.0), Obj(torch.tensor(3.0)))
+                if case in (returned_setter, prebound_returned_setter):
+                    (cls1, s1), (cls2, s2) = cls1, cls2
+                    s1(torch.tensor(2.0))
+                    s2(torch.tensor(3.0))
+                self.assertIsNot(cls1, cls2)
+                self.assertEqual(cls1().get(), torch.tensor(2.0))
+                self.assertEqual(cls2().get(), torch.tensor(3.0))
+
+        # Inputs that compare equal or are only type-guarded must not share a
+        # class either: a str input, and an int subclass, whose instances are
+        # guarded only by value.
+        def constant_input(t, x):
+            class C:
+                def get(self):
+                    return value
+
+            value = x
+            return t + 1, C
+
+        class MyInt(int):
+            pass
+
+        for a, b in (("a", "b"), (MyInt(1), MyInt(1))):
+            with self.subTest(type(a).__name__):
+                torch._dynamo.reset()
+                compiled_fn = torch.compile(constant_input, backend="eager")
+                _, cls1 = compiled_fn(torch.tensor(1.0), a)
+                _, cls2 = compiled_fn(torch.tensor(1.0), b)
+                self.assertIsNot(cls1, cls2)
+                self.assertIs(cls1().get(), a)
+                self.assertIs(cls2().get(), b)
+
+    @torch._dynamo.config.patch(enable_trace_load_build_class=True)
+    def test_build_class_closure_unbound_name_immutable_values(self):
+        # The class is built once at trace time and reused by every call of
+        # the compiled code, and so is the cell its methods close over. Values
+        # that can never change may go into that cell: constants, tuples of
+        # them, and classes built in the same trace.
+        def fn(t):
+            class C:
+                def get(self):
+                    return value, D
+
+            value = (1, "a")
+            obj = C()
+
+            class D:
+                pass
+
+            return t + 1, obj.get()
+
+        t = torch.tensor(0.0)
+        compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        res, (value, cls) = compiled_fn(t)
+        self.assertEqual(res, t + 1)
+        self.assertEqual(value, (1, "a"))
+        self.assertEqual(cls.__name__, "D")
+
+    def test_build_class_free_var_name_error_not_baked_in(self):
+        # An empty free variable caught as NameError must not be baked into
+        # the compiled code: the enclosing function can bind it later.
+        def outer(t):
+            def fn(t):
+                try:
+                    return t + value
+                except NameError:
+                    return t - 1
+
+            compiled_fn = torch.compile(fn, backend="eager")
+            r1 = compiled_fn(t)
+            value = 1
+            return r1, compiled_fn(t)
+
+        t = torch.tensor(0.0)
+        for enabled in (False, True):
+            with torch._dynamo.config.patch(enable_trace_load_build_class=enabled):
+                torch._dynamo.reset()
+                self.assertEqual(outer(t), (t - 1, t + 1))
+
+    @torch._dynamo.config.patch(enable_trace_load_build_class=True)
+    def test_build_class_body_unbound_name(self):
+        def fn(t):
+            try:
+
+                class C:
+                    C  # noqa: F821
+
+            except NameError:
+                return t + 1
+            return t
+
+        t = torch.tensor(0.0)
+        compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled_fn(t), fn(t))
 
     @torch._dynamo.config.patch(enable_trace_load_build_class=True)
     def test_return___build_class__(self):
@@ -20144,6 +20722,108 @@ A.last
         torch._dynamo.reset()
         compiled_fn = torch.compile(fn, backend="eager", fullgraph=False)
         self.assertEqual(compiled_fn(t), expected)
+
+    @torch._dynamo.config.patch(enable_trace_load_build_class=True)
+    def test_build_class_closure_body_rebinds_unbound_name(self):
+        # The class body binds a name that is still unbound when the class is
+        # built. That store bypasses the tracer, so the cell must not be
+        # linked; the class statement graph breaks instead.
+        def fn(t):
+            try:
+
+                class C:
+                    nonlocal value
+                    value = 5
+
+                    def get(self):
+                        return value
+
+                out = t + C().get()
+            except NameError:
+                out = t - 1
+            value = 1
+            return out, value
+
+        t = torch.tensor(0.0)
+        expected = fn(t)
+        self.assertEqual(expected, (t + 5, 1))
+
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.Unsupported, "Read uninitialized cell"
+        ):
+            torch.compile(fn, backend="eager", fullgraph=True)(t)
+
+        torch._dynamo.reset()
+        compiled_fn = torch.compile(fn, backend="eager")
+        self.assertEqual(compiled_fn(t), expected)
+
+    @torch._dynamo.config.patch(enable_trace_load_build_class=True)
+    def test_build_class_closure_method_rebinds_name(self):
+        # A method rebinds a name of the enclosing function. It runs outside
+        # the tracer, so the cell must be neither linked nor copied: each
+        # call's class needs its own cell, and the method's stores must reach
+        # it. The class statement graph breaks instead.
+        def unbound(t):
+            class Counter:
+                def bump(self):
+                    nonlocal count
+                    count += 1
+                    return count
+
+            count = 0
+            return t + 1, Counter
+
+        def bound(t):
+            count = 0
+
+            class Counter:
+                def bump(self):
+                    nonlocal count
+                    count += 1
+                    return count
+
+            return t + 1, Counter
+
+        def run(f, t):
+            _, c1 = f(t)
+            a = c1()
+            out = [a.bump(), a.bump()]
+            _, c2 = f(t)
+            return out + [a.bump(), c2().bump()]
+
+        t = torch.tensor(0.0)
+        for fn in (unbound, bound):
+            torch._dynamo.reset()
+            expected = run(fn, t)
+            self.assertEqual(expected, [1, 2, 3, 1])
+            with self.assertRaises(torch._dynamo.exc.Unsupported):
+                torch.compile(fn, backend="eager", fullgraph=True)(t)
+            torch._dynamo.reset()
+            self.assertEqual(run(torch.compile(fn, backend="eager"), t), expected)
+
+    @torch._dynamo.config.patch(enable_trace_load_build_class=True)
+    def test_build_class_closure_init_subclass_rebinds_name(self):
+        # __init_subclass__ runs for real when D is built and rebinds count.
+        def fn(t):
+            class Base:
+                def __init_subclass__(cls):
+                    nonlocal count
+                    count += 1
+
+            count = 0
+
+            class D(Base):
+                pass
+
+            return t + count
+
+        t = torch.tensor(0.0)
+        expected = fn(t)
+        self.assertEqual(expected, t + 1)
+        with self.assertRaises(torch._dynamo.exc.Unsupported):
+            torch.compile(fn, backend="eager", fullgraph=True)(t)
+        torch._dynamo.reset()
+        self.assertEqual(torch.compile(fn, backend="eager")(t), expected)
 
     @unittest.expectedFailure
     @torch._dynamo.config.patch(enable_trace_load_build_class=True)
