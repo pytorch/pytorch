@@ -9,10 +9,13 @@ import pprint
 import pickle
 import collections
 import unittest
+from contextlib import nullcontext
 
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     TestCase,
+    instantiate_parametrized_tests,
+    parametrize,
     run_tests,
     TEST_WITH_CROSSREF,
     TEST_WITH_TORCHDYNAMO,
@@ -1512,6 +1515,7 @@ class TestDisabledUserWarnings(TestCase):
         self.assertNotWarn(lambda: is_tensor_method_or_property(torch.Tensor.add))
 
 @unittest.skipIf(TEST_WITH_CROSSREF, "not run with crossref")
+@instantiate_parametrized_tests
 class TestTorchFunctionMode(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
@@ -1921,6 +1925,34 @@ class TestTorchFunctionMode(TestCase):
             state = _is_torch_function_all_disabled()
             self.assertFalse(state)
 
+    @parametrize("register", ["register_hook", "register_post_accumulate_grad_hook"])
+    @parametrize("enable_dispatch", [False, True])
+    @skipIfTorchDynamo(msg="checks eager-mode behavior of autograd hooks")
+    def test_subclass_dispatch_in_autograd_hooks(self, register, enable_dispatch):
+        calls = []
+
+        class A(torch.Tensor):
+            @classmethod
+            def __torch_function__(cls, func, types, args=(), kwargs=None):
+                calls.append(func.__name__)
+                return super().__torch_function__(func, types, args, kwargs)
+
+        operand = A(torch.ones(3))
+        context = torch._C._EnableTorchFunction if enable_dispatch else nullcontext
+
+        def hook(grad):
+            calls.append("hook")
+            with context():
+                torch.add(grad, operand)
+
+        x = A(torch.randn(3)).requires_grad_()
+        getattr(x, register)(hook)
+        calls.clear()
+        x.sum().backward()
+        expected = ["sum", "backward", "hook"]
+        if enable_dispatch:
+            expected.append("add")
+        self.assertEqual(calls, expected)
 
     def test_subclass_hash(self):
         class DiagTensor(torch.Tensor):
