@@ -14,10 +14,9 @@ PyTorch allocator (e.g., ``torch.empty(..., device='cuda')``, :func:`torch.cuda.
 CPU pinned memory (host memory) can optionally be included by passing ``record_pinned_host_memory=True``
 to :func:`~torch.cuda.memory._record_memory_history`; see {ref}`pinned_host_memory` below.
 
-Any memory allocated directly from CUDA APIs in C++ (e.g., ``cudaMalloc``, ``cuMemCreate``) or via third-party
-Python bindings such as `cuda-python <https://github.com/NVIDIA/cuda-python>`_ will not be visible in the
-PyTorch memory profiler. NCCL (used for distributed communication on CUDA devices) is a common example of a
-library that allocates GPU memory outside of PyTorch's allocator.  See {ref}`non_pytorch_alloc` for more info.
+Libraries such as NCCL can allocate directly through the CUDA driver, outside the
+PyTorch allocator. To include successful driver allocation requests in a snapshot,
+enable the optional driver history described in {ref}`non_pytorch_alloc`.
 ```
 
 ## Generating a Snapshot
@@ -95,6 +94,27 @@ in the Active State History to examine the memory state when a tensor was alloca
 
 (non_pytorch_alloc)=
 ## Identifying Non-PyTorch allocations
+
+On Linux, PyTorch built with CUDA 13.5 or later can capture driver allocations using libcupti 13.5 or later and NVIDIA's `cupti-python` package. Enable capture before the library initializes:
+
+```python
+torch.cuda.memory._record_memory_history(record_cuda_driver="native_stacks")
+try:
+    run_workload()
+    history = torch.cuda.memory._snapshot()["cuda_driver_history"]
+    for event in history["events"]:
+        print(event["action"], event["api"], event.get("size"), event.get("frames"))
+finally:
+    torch.cuda.memory._record_memory_history(None)
+```
+
+Driver history records CUDA driver calls from every thread in the process. Direct, pitched, managed and stream-ordered allocations and frees carry their address and context device when available. Stream-ordered calls include the stream. Pool allocation calls include a pool handle. Pool creation and default-pool lookup can identify its location. The current context device can differ from the backing device. Managed-pool locations express a preference. Pitched calls include the requested dimensions. Virtual memory events cover address reservation and freeing, backing creation, import, retention and release, and mapping and unmapping. A map ties an address range and offset to a backing handle. A backing create records its size, allocation type, requested handle types, location type and ID, compression, GPU-direct RDMA capability, usage and flags. Dedicated host/pinned allocation APIs are outside the capture.
+
+Each event includes its action, API, sequence, Linux thread ID, host time in microseconds since the Unix epoch, context and correlation IDs, and CUDA result (zero means success). Duration is in nanoseconds when entry and exit were both observed. Failed calls carry input scalars and omit undefined outputs. In `"native_stacks"` mode, `frames` contains innermost-first dictionaries with `name`, `filename`, `line` and shared-library `module`. Repeated stacks share their frame lists in a snapshot. In `"bytes"` mode, scalar fields are still available.
+
+The optional `cuda_driver_history` dictionary holds the schema `version`, the captured `events`, and an `errors` count for collection failures. Use `record_cuda=False` to skip allocator tracing on a backend that supports snapshots. Reconfiguring allocator history preserves driver events. Take a snapshot before calling `_record_memory_history(None)` to stop recording, or use `clear_history=True` to start a fresh window. Host memory grows with the number of calls and captured frames. The allocator timeline viewer displays allocator events.
+
+Driver history holds Cuspy's CUPTI subscription and can share it with a Cuspy trace. A tool already holding an incompatible subscription can prevent recording from starting. Starting a Kineto CUDA profiler while Cuspy holds the subscription can leave Kineto without GPU events, including in later traces in the same process. Run Kineto CUDA profiling in a separate process when using this feature. While the subscription is live, CUDA graph annotations with `annotation_backend="auto"` select CUPTI. Disabling driver history releases its callbacks. Other Cuspy consumers may keep the subscription alive.
 
 If you suspect CUDA memory is being allocated outside of PyTorch, you can collect the raw CUDA allocation info using
 the pynvml package, and compare that to the allocation reported by pytorch.
