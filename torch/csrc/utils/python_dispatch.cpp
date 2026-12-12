@@ -414,12 +414,8 @@ static bool pyobject_dispatch_has_torch_function(
     Py_ssize_t nargs,
     Py_ssize_t nkwargs,
     Py_ssize_t op_args_start) {
+  // Callers check the one-hop skip flag first.
   if (!torch::torch_function_enabled()) {
-    return false;
-  }
-  // Keep this a peek: callers consume the one-hop skip flag after deciding not
-  // to hand off to the regular C++ Python op entry.
-  if (torch::peek_should_skip_torch_function()) {
     return false;
   }
   if (at::impl::torch_function_mode_enabled()) {
@@ -465,11 +461,13 @@ static py::object pyobject_dispatch_handle_torch_function(
       py::reinterpret_steal<py::object>(PyTuple_FromArray(args, nargs));
   TORCH_CHECK_PYTHON(py_args);
   py::dict py_kwargs;
-  for (const auto i : c10::irange(nkwargs)) {
-    TORCH_CHECK_PYTHON(
-        PyDict_SetItem(
-            py_kwargs.ptr(), PyTuple_GET_ITEM(kwnames, i), args[nargs + i]) >=
-        0);
+  if (kwnames != nullptr) {
+    for (const auto i : c10::irange(nkwargs)) {
+      TORCH_CHECK_PYTHON(
+          PyDict_SetItem(
+              py_kwargs.ptr(), PyTuple_GET_ITEM(kwnames, i), args[nargs + i]) >=
+          0);
+    }
   }
   // With no names, errors name the op by func's __module__ and __name__.
   PyObject* result = handle_torch_function_no_python_arg_parser(
@@ -1347,10 +1345,15 @@ static PyObject* pyobject_dispatch_vectorcall(
   torch::jit::ToIValueAllowNumbersAsTensors numbers_as_tensors(
       self->schema_info->allow_numbers_as_tensors);
   Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
+  // A __torch_function__ handler set the one-hop flag to skip
+  // __torch_function__ for this call (torch.overrides); the C++ entry point
+  // consumes it.
+  if (torch::peek_should_skip_torch_function()) [[unlikely]] {
+    return PyObject_Vectorcall(
+        self->cpp_dispatch_fn, args, static_cast<size_t>(nargs), kwnames);
+  }
   Py_ssize_t nkwargs = kwnames == nullptr ? 0 : PyTuple_GET_SIZE(kwnames);
-  bool skip_torch_function = torch::peek_should_skip_torch_function();
-  if (!skip_torch_function &&
-      pyobject_dispatch_has_torch_function(args, nargs, nkwargs, 0))
+  if (pyobject_dispatch_has_torch_function(args, nargs, nkwargs, 0))
       [[unlikely]] {
     if (auto result = pyobject_dispatch_handle_torch_function(
             self, args, nargs, kwnames)) {
@@ -1377,13 +1380,10 @@ static PyObject* pyobject_dispatch_vectorcall(
                       PyObject* call_kwnames) {
     auto key_set = pyobject_dispatch_compute_keyset(
         self->handle->dispatchKeyExtractor(), all_args, num_args);
-    if (skip_torch_function) [[unlikely]] {
-      key_set = key_set.remove(c10::DispatchKey::Python);
-    }
     return pyobject_dispatch_with_keyset(
         self,
         key_set,
-        skip_torch_function,
+        /*skip_torch_function=*/false,
         call_args,
         call_nargs,
         call_kwnames,
