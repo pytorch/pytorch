@@ -1136,7 +1136,9 @@ class TestInductorDynamic(DynamicShapesTestCase):
             return x * 2 + 1
 
         x = torch.randn(8, 1152, device=device)
-        with config.patch(avoid_32bit_indexing_guards=avoid_guards):
+        with config.patch(
+            avoid_32bit_indexing_guards=avoid_guards, dual_index_dtype_kernels=False
+        ):
             actual, (code, *_) = run_and_get_code(torch.compile(fn, dynamic=True), x)
         self.assertEqual(actual, fn(x))
         guards = str(_debug_get_cache_entry_list(fn.__code__)[0].guard_manager)
