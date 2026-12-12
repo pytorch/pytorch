@@ -636,8 +636,8 @@ def meta_philox_key_fold_in_tensor(key, data):
         lambda: f"_philox_key_fold_in: key must have dtype uint64, got {key.dtype}",
     )
     torch._check(
-        data.dtype == torch.uint64,
-        lambda: f"_philox_key_fold_in: data must have dtype uint64, got {data.dtype}",
+        data.dtype in (torch.uint64, torch.int64),
+        lambda: f"_philox_key_fold_in: data must have dtype uint64 or int64, got {data.dtype}",
     )
     torch._check(
         data.numel() == 1,
@@ -659,6 +659,8 @@ _PHILOX_RANDINT_DTYPES = (
 
 
 def _check_philox_gen_args(op_name, self, key):
+    from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
+
     torch._check(
         key.dtype == torch.uint64,
         lambda: f"{op_name}: key must have dtype uint64, got {key.dtype}",
@@ -692,13 +694,23 @@ def _check_philox_gen_args(op_name, self, key):
                 f"is not broadcastable with output shape {self.shape}"
             ),
         )
+    # Matches at::assert_no_internal_overlap in the kernels; 1 == MemOverlap::Yes.
+    if not free_unbacked_symbols(self) and torch._debug_has_internal_overlap(self) == 1:
+        raise RuntimeError(
+            "unsupported operation: more than one element of the written-to tensor "
+            "refers to a single memory location. Please clone() the tensor before "
+            "performing the operation."
+        )
 
 
-def _check_philox_distribution_args(op_name, self, key):
+def _check_philox_distribution_args(op_name, self, key, **bounds):
     torch._check(
         self.dtype.is_floating_point,
         lambda: f"{op_name}: self must be a floating point tensor, got {self.dtype}",
     )
+    # Eager validates tensor bounds before the key and output.
+    for name, bound in bounds.items():
+        _check_philox_bound(op_name, name, bound, self)
     _check_philox_gen_args(op_name, self, key)
 
 
@@ -720,16 +732,25 @@ def meta_philox_randint_(self, key, low=None, high=None):
         self.dtype in _PHILOX_RANDINT_DTYPES,
         lambda: f"_philox_randint_: self must have an integer dtype, got {self.dtype}",
     )
-    if self.dtype.itemsize == 4 and (low is not None or high is not None):
+    bits = 8 * self.dtype.itemsize
+    dtype_low = -(2 ** (bits - 1)) if self.dtype.is_signed else 0
+    if not ((low is None or low == dtype_low) and high is None):
+        # Mirrors the kernels, which reduce in a 32-bit sample for dtypes
+        # narrower than 8 bytes.
+        sample_bits = 64 if bits == 64 else 32
+        lo = dtype_low if low is None else low
+        hi = (dtype_low + 2**bits) if high is None else high
+        rng = (hi - lo) % 2**sample_bits
+        torch._check(
+            rng != 0,
+            lambda: "_philox_randint_: [low, high) must be non-empty; pass high=None for the "
+            "dtype's full range",
+        )
         # Must match the kernels' 32-bit sample range limit; see kMaxRange32.
         # A range dividing 2**32 evenly is exact at any size, so only guard the
         # ranges that actually skew.
-        dtype_low = -(2**31) if self.dtype.is_signed else 0
-        lo = dtype_low if low is None else low
-        hi = (dtype_low + 2**32) if high is None else high
-        rng = (hi - lo) % 2**32
         torch._check(
-            rng == 0 or 2**32 % rng == 0 or rng < 2**28,
+            sample_bits == 64 or 2**32 % rng == 0 or rng < 2**28,
             lambda: f"_philox_randint_: range (high - low = {rng}) does not divide 2^32 "
             f"evenly and is too large for the output dtype {self.dtype}. Each element draws "
             "only 32 random bits, so a non-dividing range >= 2^28 gives a significantly biased "
@@ -763,9 +784,13 @@ def _check_philox_bound(op_name, name, bound, self):
 
 @register_meta(aten._philox_uniform_.Tensor)
 def meta_philox_uniform_tensor_(self, key, low, high):
-    _check_philox_distribution_args("_philox_uniform_", self, key)
-    _check_philox_bound("_philox_uniform_", "low", low, self)
-    _check_philox_bound("_philox_uniform_", "high", high, self)
+    _check_philox_distribution_args("_philox_uniform_", self, key, low=low, high=high)
+    return self
+
+
+@register_meta(aten._philox_normal_.Tensor)
+def meta_philox_normal_tensor_(self, key, mean, std):
+    _check_philox_distribution_args("_philox_normal_", self, key, mean=mean, std=std)
     return self
 
 
@@ -1144,6 +1169,7 @@ def meta_max(self):
 @register_meta([aten.max.dim, aten.max.dim_max])
 @out_wrapper("max", "max_values", exact_dtype=True)
 def meta_max_dim(self, dim, keepdim=False):
+    utils.zero_numel_check_dims(self, maybe_wrap_dim(dim, self.dim()), "max()")
     dim = utils.reduction_dims(self.shape, (dim,))
     output_shape = _compute_reduction_shape(self, dim, keepdim)
     return (
@@ -1161,6 +1187,7 @@ def meta_min(self):
 @register_meta([aten.min.dim, aten.min.dim_min])
 @out_wrapper("min", "min_indices", exact_dtype=True)
 def meta_min_dim(self, dim, keepdim=False):
+    utils.zero_numel_check_dims(self, maybe_wrap_dim(dim, self.dim()), "min()")
     dim = utils.reduction_dims(self.shape, (dim,))
     output_shape = _compute_reduction_shape(self, dim, keepdim)
     return (
@@ -4050,10 +4077,33 @@ def meta_index_Tensor(self, indices):
     # aten::index is the internal advanced indexing implementation
     # checkIndexTensorTypes and expandTensors
     _check_index_tensor_types(indices)
+    # Check the raw list length, like the C++ META function does before
+    # expandTensors (a dropped 0-dim mask must not shorten the list here).
+    torch._check_index(
+        len(indices) <= self.ndim,
+        lambda: f"too many indices for tensor of dimension {self.ndim}"
+        f" (got {len(indices)})",
+    )
+    # Mirror the C++ META check: expandTensors drops 0-dim bool/byte
+    # masks, so a list whose only defined entries are such masks yields
+    # no index tensors, which the index kernels cannot handle.
+    if any(index is not None for index in indices):
+        torch._check_index(
+            any(
+                index is not None
+                and not (index.ndim == 0 and index.dtype in [torch.uint8, torch.bool])
+                for index in indices
+            ),
+            lambda: "0-dim bool/byte indices are not supported by aten::index",
+        )
     result: list[Tensor | None] = []
     for i, index in enumerate(indices):
         if index is not None:
             if index.dtype in [torch.uint8, torch.bool]:
+                if index.ndim == 0:
+                    # expandTensors drops 0-dim masks; mixed lists keep
+                    # the remaining index tensors.
+                    continue
                 nonzero = index.nonzero()
                 k = len(result)
                 torch._check_index(
@@ -4850,24 +4900,33 @@ def meta_median(input):
     return input.new_empty(output_shape)
 
 
-@register_meta(
-    [
-        aten.median.dim,
-        aten.median.dim_values,
-        aten.nanmedian.dim,
-        aten.nanmedian.dim_values,
-        aten.mode.default,
-        aten.mode.values,
-    ]
-)
-@out_wrapper("values", "indices")
-def meta_median_mode_dim(input, dim=-1, keepdim=False):
+def _median_mode_dim(input, dim, keepdim, fn_name):
+    utils.zero_numel_check_dims(input, maybe_wrap_dim(dim, input.dim()), fn_name)
     dim = utils.reduction_dims(input.shape, (dim,))
     output_shape = _compute_reduction_shape(input, dim, keepdim)
     return (
         input.new_empty(output_shape),
         input.new_empty(output_shape, dtype=torch.long),
     )
+
+
+@register_meta(
+    [
+        aten.median.dim,
+        aten.median.dim_values,
+        aten.nanmedian.dim,
+        aten.nanmedian.dim_values,
+    ]
+)
+@out_wrapper("values", "indices")
+def meta_median_dim(input, dim=-1, keepdim=False):
+    return _median_mode_dim(input, dim, keepdim, "median()")
+
+
+@register_meta([aten.mode.default, aten.mode.values])
+@out_wrapper("values", "indices")
+def meta_mode(input, dim=-1, keepdim=False):
+    return _median_mode_dim(input, dim, keepdim, "mode()")
 
 
 @register_meta(aten.logical_not_.default)
@@ -7875,7 +7934,7 @@ def upsample_common_check(input_size, output_size, num_spatial_dims):
 )
 def upsample_nearest1d(input, output_size, scales=None):
     torch._check(
-        input.numel() != 0 or multiply_integers(input.size()[1:]),
+        input.numel() != 0 or multiply_integers(input.size()[1:]) != 0,
         lambda: f"Non-empty 3D data tensor expected but got a tensor with sizes {input.size()}",
     )
     full_output_size = upsample_common_check(
@@ -7891,7 +7950,7 @@ def upsample_nearest1d(input, output_size, scales=None):
 )
 def upsample_nearest2d(input, output_size, scales_h=None, scales_w=None):
     torch._check(
-        input.numel() != 0 or multiply_integers(input.size()[1:]),
+        input.numel() != 0 or multiply_integers(input.size()[1:]) != 0,
         lambda: f"Non-empty 4D data tensor expected but got a tensor with sizes {input.size()}",
     )
     full_output_size = upsample_common_check(
@@ -7952,7 +8011,7 @@ def upsample_nearest2d_backward(
 )
 def upsample_nearest3d(input, output_size, scales_d=None, scales_h=None, scales_w=None):
     torch._check(
-        input.numel() != 0 or multiply_integers(input.size()[1:]),
+        input.numel() != 0 or multiply_integers(input.size()[1:]) != 0,
         lambda: f"Non-empty 5D data tensor expected but got a tensor with sizes {input.size()}",
     )
     full_output_size = upsample_common_check(
@@ -8201,24 +8260,11 @@ def mkldnn_rnn_layer(
     return output, hy, cy, workspace
 
 
-def zero_numel_check_dims(self, dim, fn_name):
-    if self.ndim == 0:
-        torch._check_index(
-            dim == 0 or dim == -1,
-            lambda: f"{fn_name}: Expected reduction dim -1 or 0 for scalar but got {dim}",
-        )
-    else:
-        torch._check_index(
-            self.size(dim) != 0,
-            lambda: f"{fn_name}: Expected reduction dim {dim} to have non-zero size.",
-        )
-
-
 # From aten/src/ATen/native/ReduceOps.cpp
 def check_argmax_argmin(name, self, dim):
     if dim is not None:
         dim = maybe_wrap_dim(dim, self.dim())
-        zero_numel_check_dims(self, dim, name)
+        utils.zero_numel_check_dims(self, dim, name)
     else:
         torch._check(
             self.numel() != 0,
@@ -8498,7 +8544,7 @@ def mkldnn_rnn_layer_backward(
 
 
 @register_meta([aten.bucketize.Tensor, aten.bucketize.Tensor_out])
-@out_wrapper()
+@out_wrapper(exact_dtype=True)
 def meta_bucketize(self, boundaries, *, out_int32=False, right=False):
     return torch.empty_like(
         self,
@@ -8508,6 +8554,7 @@ def meta_bucketize(self, boundaries, *, out_int32=False, right=False):
 
 
 @register_meta([aten.bucketize.Scalar, aten.bucketize.Scalar_out])
+@out_wrapper(exact_dtype=True)
 def meta_bucketize_scalar(
     self: NumberType,
     boundaries: Tensor,
