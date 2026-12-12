@@ -24,6 +24,8 @@
 #include <c10/util/flat_hash_map.h>
 #include <c10/util/irange.h>
 #include <torch/csrc/autograd/python_variable.h>
+#include <torch/csrc/autograd/record_function_ops.h>
+#include <torch/csrc/jit/api/object.h>
 #include <torch/csrc/profiler/collection.h>
 #include <torch/csrc/profiler/containers.h>
 #include <torch/csrc/profiler/orchestration/python_tracer.h>
@@ -661,6 +663,17 @@ struct ThreadLocalResults {
   AppendOnlyList<c10::approx_time_t, BLOCK_SIZE> exit_times_;
   AppendOnlyList<c10::approx_time_t, BLOCK_SIZE> c_exit_times_;
 
+  struct RecordFunctionStart {
+    THPFrameObjectPtr caller;
+    c10::approx_time_t timestamp;
+  };
+  std::unordered_map<at::RecordFunctionHandle, RecordFunctionStart>
+      record_function_starts_;
+  std::unordered_map<
+      at::RecordFunctionHandle,
+      std::pair<c10::approx_time_t, c10::approx_time_t>>
+      record_function_bodies_;
+
   int active_frames_{0};
   int remaining_start_frames_{0};
 
@@ -699,6 +712,9 @@ class PythonTracer final : public python_tracer::PythonTracerBase {
   void register_gc_callback() override;
   void stop() override;
   void restart() override;
+  bool applyRecordFunctionBoundaries(
+      const std::function<c10::time_t(c10::approx_time_t)>& time_converter,
+      std::vector<std::shared_ptr<Result>>& ops) override;
   std::vector<std::shared_ptr<Result>> getEvents(
       std::function<c10::time_t(c10::approx_time_t)> time_converter,
       std::vector<python_tracer::CompressedEvent>& enters,
@@ -714,6 +730,13 @@ class PythonTracer final : public python_tracer::PythonTracerBase {
       ThreadLocalResults& tls,
       PyFrameObject* frame,
       bool is_startup_frame);
+
+  void captureScopeBoundary(
+      ThreadLocalResults& tls,
+      PyFrameObject* frame,
+      PyObject* context,
+      c10::approx_time_t timestamp,
+      bool entering);
 
   static PyObject* gc_event_callback(PyObject* self, PyObject* args);
 
@@ -740,6 +763,9 @@ class PythonTracer final : public python_tracer::PythonTracerBase {
   PyInterpreterState* interpreter_{nullptr};
   PyCodeObject* module_call_code_;
   PyCodeObject* optimizer_hook_;
+  THPObjectPtr record_function_type_;
+  THPCodeObjectPtr record_function_enter_code_;
+  THPCodeObjectPtr record_function_exit_code_;
   TraceContext* shared_ctx_{nullptr};
 
   std::vector<StartFrame> start_frames_;
@@ -1042,6 +1068,19 @@ PythonTracer::PythonTracer(torch::profiler::impl::RecordQueue* queue)
 
   pybind11::gil_scoped_acquire gil;
   interpreter_ = PyInterpreterState_Get();
+  const py::object record_function =
+      py::module_::import("torch.autograd.profiler").attr("record_function");
+  record_function_type_ = THPObjectPtr(Py_NewRef(record_function.ptr()));
+  auto code_of = [&](const char* method) {
+    const py::object function = record_function.attr(method);
+    if (!PyFunction_Check(function.ptr())) {
+      return THPCodeObjectPtr();
+    }
+    return THPCodeObjectPtr(reinterpret_cast<PyCodeObject*>(
+        Py_NewRef(PyFunction_GET_CODE(function.ptr()))));
+  };
+  record_function_enter_code_ = code_of("__enter__");
+  record_function_exit_code_ = code_of("__exit__");
 
   // Shared context passed as the profile arg to all threads.
   shared_ctx_ = (TraceContext*)TraceContextType.tp_alloc(&TraceContextType, 0);
@@ -1188,6 +1227,9 @@ void PythonTracer::stop() {
         tls.profile_sem.release();
       }
     }
+    for (auto& tls : thread_local_results_) {
+      tls.record_function_starts_.clear();
+    }
     stop_time_ = c10::getApproximateTime();
 
 #if IS_PYTHON_3_12
@@ -1225,6 +1267,69 @@ PythonTracer::~PythonTracer() {
   if (Py_IsInitialized() && !Py_IsFinalizing()) {
     pybind11::gil_scoped_acquire gil;
     Py_XDECREF((PyObject*)shared_ctx_);
+    record_function_enter_code_ = THPCodeObjectPtr();
+    record_function_exit_code_ = THPCodeObjectPtr();
+    record_function_type_ = THPObjectPtr();
+  } else {
+    record_function_enter_code_.release();
+    record_function_exit_code_.release();
+    record_function_type_.release();
+  }
+}
+
+void PythonTracer::captureScopeBoundary(
+    ThreadLocalResults& tls,
+    PyFrameObject* frame,
+    PyObject* context,
+    c10::approx_time_t timestamp,
+    bool entering) {
+  if (context == nullptr ||
+      !PyObject_TypeCheck(
+          context,
+          reinterpret_cast<PyTypeObject*>(record_function_type_.get()))) {
+    return;
+  }
+  auto dict = THPObjectPtr(PyObject_GenericGetDict(context, nullptr));
+  if (!dict) {
+    PyErr_Clear();
+    return;
+  }
+  auto value = THPObjectPtr(PyMapping_GetItemString(dict.get(), "record"));
+  if (!value) {
+    PyErr_Clear();
+    return;
+  }
+  const py::handle object(value.get());
+  if (!py::isinstance<torch::jit::Object>(object)) {
+    return;
+  }
+  using torch::autograd::profiler::PythonRecordFunction;
+  const auto scope = py::cast<torch::jit::Object>(object);
+  if (scope.type() !=
+      c10::getCustomClassType<c10::intrusive_ptr<PythonRecordFunction>>()) {
+    return;
+  }
+  const auto handle = c10::IValue(scope._ivalue())
+                          .toCustomClass<PythonRecordFunction>()
+                          ->record.handle();
+  if (handle == 0) {
+    return;
+  }
+  auto caller = THPFrameObjectPtr(PyFrame_GetBack(frame));
+  if (entering) {
+    if (caller) {
+      tls.record_function_starts_.try_emplace(
+          handle,
+          ThreadLocalResults::RecordFunctionStart{
+              std::move(caller), timestamp});
+    }
+  } else if (auto start = tls.record_function_starts_.extract(handle)) {
+    // Release the saved caller even when a future owns the end callback.
+    if (PyDict_GetItemString(dict.get(), "run_callbacks_on_exit") == Py_True &&
+        caller && caller.get() == start.mapped().caller.get()) {
+      tls.record_function_bodies_.emplace(
+          handle, std::make_pair(start.mapped().timestamp, timestamp));
+    }
   }
 }
 
@@ -1233,8 +1338,8 @@ void PythonTracer::recordPyCall(
     PyFrameObject* frame,
     bool is_startup_frame) {
   static constexpr auto E = EventType::PyCall;
+  auto code = THPCodeObjectPtr(PyFrame_GetCode(frame));
   const auto key = [&]() -> TraceKey {
-    auto code = THPCodeObjectPtr(PyFrame_GetCode(frame));
     if (code.get() == module_call_code_) {
       // By default, CPython stores locals in a "fast" format, with an array
       // of names and an array of values. Consequently, frame->f_locals is
@@ -1278,8 +1383,21 @@ void PythonTracer::recordPyCall(
     }
   }();
   const auto time = c10::getApproximateTime();
-  is_startup_frame ? start_frames_.push_back({key, time})
-                   : queue_->getSubqueue()->emplace_py_call(key, time);
+  if (is_startup_frame) {
+    start_frames_.push_back({key, time});
+  } else {
+    queue_->getSubqueue()->emplace_py_call(key, time);
+    if (!tls.record_function_starts_.empty() &&
+        code.get() == record_function_exit_code_.get()) {
+      auto locals = THPObjectPtr(PyFrame_GetLocals(frame));
+      auto context = THPObjectPtr(
+          locals ? PyMapping_GetItemString(locals.get(), "self") : nullptr);
+      if (!context) {
+        PyErr_Clear();
+      }
+      captureScopeBoundary(tls, frame, context.get(), time, false);
+    }
+  }
   ++tls.active_frames_;
 }
 
@@ -1490,6 +1608,40 @@ struct PythonIDVisitor {
       module_ids_;
 };
 
+bool PythonTracer::applyRecordFunctionBoundaries(
+    const std::function<c10::time_t(c10::approx_time_t)>& time_converter,
+    std::vector<std::shared_ptr<Result>>& ops) {
+  decltype(ThreadLocalResults::record_function_bodies_) bodies;
+  for (auto& tls : thread_local_results_) {
+    bodies.merge(tls.record_function_bodies_);
+  }
+  if (bodies.empty()) {
+    return false;
+  }
+  bool aligned = false;
+  for (const auto& result : ops) {
+    auto* op =
+        std::get_if<ExtraFields<EventType::TorchOp>>(&result->extra_fields_);
+    if (!op || op->scope_ != at::RecordScope::USER_SCOPE || op->is_async_ ||
+        op->end_tid_ != result->start_tid_) {
+      continue;
+    }
+    const auto body = bodies.find(op->record_function_id_);
+    if (body == bodies.end()) {
+      continue;
+    }
+    const auto start = time_converter(body->second.first);
+    const auto end = time_converter(body->second.second);
+    if (result->start_time_ns_ <= start && start < end &&
+        end <= op->end_time_ns_) {
+      result->start_time_ns_ = start;
+      op->end_time_ns_ = end;
+      aligned = true;
+    }
+  }
+  return aligned;
+}
+
 std::vector<std::shared_ptr<Result>> PythonTracer::getEvents(
     std::function<c10::time_t(c10::approx_time_t)> time_converter,
     std::vector<python_tracer::CompressedEvent>& enters,
@@ -1613,14 +1765,27 @@ int PythonTracer::pyProfileFn(
       local_results->active_tracer_->recordCCall(*local_results, frame, arg);
       break;
 
-    case PyTrace_RETURN:
-      local_results->exit_times_.emplace_back(c10::getApproximateTime());
+    case PyTrace_RETURN: {
+      const auto timestamp = c10::getApproximateTime();
+      local_results->exit_times_.emplace_back(timestamp);
+      if (arg && arg != Py_None &&
+          PyObject_TypeCheck(
+              arg,
+              reinterpret_cast<PyTypeObject*>(
+                  tracer->record_function_type_.get()))) {
+        auto code = THPCodeObjectPtr(PyFrame_GetCode(frame));
+        if (code.get() == tracer->record_function_enter_code_.get()) {
+          tracer->captureScopeBoundary(
+              *local_results, frame, arg, timestamp, true);
+        }
+      }
       local_results->active_frames_--;
       if (local_results->active_frames_ <
           local_results->remaining_start_frames_) {
         local_results->remaining_start_frames_ = local_results->active_frames_;
       }
       break;
+    }
 
     case PyTrace_C_EXCEPTION:
     case PyTrace_C_RETURN:
