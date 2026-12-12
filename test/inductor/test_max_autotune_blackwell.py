@@ -237,15 +237,17 @@ class TestMaxAutotuneBlackwell(TestCase):
             (True, True, "mm"),
         ),
     )
+    @parametrize("host_side_tma_with_clc", (False, True))
     def test_blackwell_persistent_tma_clc_tile_schedule(
-        self, two_ctas, tma_store, op_name
+        self, two_ctas, tma_store, op_name, host_side_tma_with_clc
     ):
         # With CLC on, the autoWS template's tile loop is a CLC while loop over
         # a grid of all tiles (1-CTA and 2-CTA configs alike), with the tile-id
         # prefetch depth, and the result matches eager, with and without the
         # TMA store epilogue (only the TMA store offers 2-CTA configs). The
         # shape has more tiles than SMs for every config (one wave keeps the
-        # static schedule).
+        # static schedule). Outside CUDA graphs the CLC config takes host-side
+        # TMA descriptors unless host_side_tma_with_clc is off.
         if two_ctas and not has_two_ctas():
             self.skipTest("Triton lacks tl.dot(two_ctas=)")
         M, N, K = 4096, 4096, 512
@@ -264,7 +266,8 @@ class TestMaxAutotuneBlackwell(TestCase):
                 "triton.enable_template_autows": True,
                 "triton.enable_template_tma_store": tma_store,
                 "triton.enable_host_side_tma": False,
-                "triton.host_side_tma_with_clc": False,
+                "triton.host_side_tma_with_clc": host_side_tma_with_clc,
+                "triton.cudagraphs": False,
                 "triton.blackwell_persistent_clc": True,
                 "triton.blackwell_persistent_clc_tile_prefetch_depth": 4,
                 "test_configs.autotune_choice_name_regex": "blackwell_ws_persistent_tma",
@@ -274,67 +277,30 @@ class TestMaxAutotuneBlackwell(TestCase):
                 ),
             }
         ):
-            c_actual, code = run_and_get_code(torch.compile(fn), a, b)
+            compiled = torch.compile(fn)
+            c_actual, code = run_and_get_code(compiled, a, b)
+            # Fresh buffers: cached host-side descriptors must follow them.
+            a2, b2 = torch.flip(a, (0,)), torch.flip(b, (1,))
+            c2 = compiled(a2, b2)
         self.assertEqual(c_actual, ref)
+        ref2 = a2.float() @ b2.float()
+        if op_name == "addmm":
+            ref2 = bias.float() + ref2
+        self.assertEqual(c2, ref2.to(torch.bfloat16))
         fc = FileCheck().check(f"TWO_CTAS : tl.constexpr = {two_ctas}")
         fc.check("tl.clc_tile_scheduler()").check(
             "tile_prefetch_depth=TILE_PREFETCH_DEPTH"
         )
         if tma_store:
-            fc.check("tma_descriptor0.store")
+            fc.check(".store([" if host_side_tma_with_clc else "tma_descriptor0.store")
         fc.check("sched.advance()").run(code[0])
-
-    @unittest.skipIf(
-        not has_datacenter_blackwell_tma_device(),
-        "Need Blackwell with device-side TMA support in Triton",
-    )
-    @unittest.skipIf(not has_meta_ws(), "Needs Meta Triton autoWS")
-    @unittest.skipIf(not has_tile_prefetch_depth(), "Needs autoWS tile_prefetch_depth")
-    @parametrize("two_ctas", (False, True))
-    def test_blackwell_persistent_tma_clc_host_side_tma(self, two_ctas):
-        # Outside CUDA graphs, a CLC config takes host-side TMA descriptors by
-        # default (no per-tile device-side descriptor scratch), including the
-        # TMA store, and the result matches eager across rotating buffers.
-        if two_ctas and not has_two_ctas():
-            self.skipTest("Triton lacks tl.dot(two_ctas=)")
-        M, N, K = 4096, 4096, 512
-        inputs = [
-            (
-                torch.randint(-1, 2, (M, K), device=GPU_TYPE).to(torch.bfloat16),
-                torch.randint(-1, 2, (K, N), device=GPU_TYPE).to(torch.bfloat16),
-            )
-            for _ in range(8)
-        ]
-        with config.patch(
-            {
-                "max_autotune": True,
-                "triton.enable_persistent_tma_matmul": True,
-                "triton.enable_template_autows": True,
-                "triton.enable_template_tma_store": True,
-                "triton.enable_host_side_tma": False,
-                "triton.host_side_tma_with_clc": True,
-                "triton.cudagraphs": False,
-                "triton.blackwell_persistent_clc": True,
-                "test_configs.autotune_choice_name_regex": "blackwell_ws_persistent_tma",
-                "test_configs.autotune_choice_desc_regex": (
-                    f"(?=.*TWO_CTAS={two_ctas})(?=.*USE_CLC=True)"
-                ),
-            }
-        ):
-            compiled = torch.compile(torch.mm)
-            c_actual, code = run_and_get_code(compiled, *inputs[0])
-            for a, b in inputs:
-                self.assertEqual(
-                    compiled(a, b), (a.float() @ b.float()).to(torch.bfloat16)
-                )
-        self.assertEqual(
-            c_actual, (inputs[0][0].float() @ inputs[0][1].float()).to(torch.bfloat16)
+        self.assertIn(
+            f"HOST_SIDE_TMA : tl.constexpr = {host_side_tma_with_clc}", code[0]
         )
-        FileCheck().check("HOST_SIDE_TMA : tl.constexpr = True").check(
-            "tl.clc_tile_scheduler()"
-        ).run(code[0])
-        self.assertIn("host_tma_descriptor_args", code[0])
-        self.assertNotIn("tl.make_tensor_descriptor", code[0])
+        self.assertEqual("host_tma_descriptor_args" in code[0], host_side_tma_with_clc)
+        self.assertEqual(
+            "tl.make_tensor_descriptor(base=A," in code[0], not host_side_tma_with_clc
+        )
 
     @unittest.skipIf(
         not has_datacenter_blackwell_tma_device(),
@@ -1079,6 +1045,10 @@ class TestMaxAutotuneBlackwell(TestCase):
         kernel = SimpleNamespace(
             _host_tma_non_materializable=OrderedSet(),
             _is_host_tma_materializable=TritonKernel._is_host_tma_materializable,
+            host_side_tma_enabled=True,
+            # A non-template kernel can't read dims at launch.
+            _host_tma_dynamic_dims_need_launch_args=False,
+            _host_tma_launch_dims=lambda indexing: None,
         )
 
         def materializable(shape, can_lift):
@@ -2614,81 +2584,20 @@ class TestBlackwellAutoWSConfigs(TestCase):
             use_meta_ws and supported and num_warps >= 4,
         )
 
-    @parametrize("clc", (False, True))
-    @parametrize("host_side_tma_with_clc", (False, True))
-    @parametrize("wrapper", ("python", "cpp", "fx"))
-    def test_clc_host_side_tma(self, clc, host_side_tma_with_clc, wrapper):
-        # CLC configs take host-side TMA descriptors outside CUDA graphs unless
-        # config.triton.host_side_tma_with_clc is off, in the Python wrapper only.
-        mat1, mat2 = mock.Mock(), mock.Mock()
-        mat1.get_dtype.return_value = torch.bfloat16
-        mat2.get_dtype.return_value = torch.bfloat16
-        kernel_inputs = MMKernelInputs([mat1, mat2], mat1_idx=0, mat2_idx=1)
-        base = {
-            "A_ROW_MAJOR": True,
-            "BLOCK_M": 128,
-            "BLOCK_N": 128,
-            "BLOCK_K": 64,
-            "num_stages": 3,
-            "num_warps": 4,
-            "WARP_SPECIALIZE": True,
-            "FLATTEN": False,
-            "USE_META_WS": True,
-            "TWO_CTAS": False,
-        }
-        graph = SimpleNamespace(
-            cpp_wrapper=wrapper == "cpp", aot_mode=False, cudagraphs_enabled=False
-        )
-        with (
-            config.patch(
-                {
-                    "triton.blackwell_persistent_clc": clc,
-                    "triton.host_side_tma_with_clc": host_side_tma_with_clc,
-                    "triton.enable_host_side_tma": False,
-                    "fx_wrapper": wrapper == "fx",
-                }
-            ),
-            V.set_graph_handler(graph),
-            mock.patch.dict(BaseHeuristicSingleton._instances, clear=True),
-            mock.patch(
-                "torch._inductor.heuristics.template.triton.has_tile_prefetch_depth",
-                return_value=True,
-            ),
-            mock.patch.object(
-                MMKernelInputs, "mnk_hinted", return_value=(4096, 4096, 4096)
-            ),
-            mock.patch.object(
-                CUDABlackwellPersistentTMATemplateConfigHeuristic,
-                "_autows_constraints_ok",
-                return_value=True,
-            ),
-            mock.patch.object(
-                TMATemplateConfigMixin,
-                "_get_template_configs_impl",
-                return_value=iter([base]),
-            ),
-            mock.patch.object(
-                CUDABlackwellPersistentTMATemplateConfigHeuristic,
-                "_allow_tf32",
-                return_value=False,
-            ),
-        ):
-            heuristic = CUDABlackwellPersistentTMATemplateConfigHeuristic()
-            (cfg,) = heuristic._get_template_configs_impl(kernel_inputs, "mm")
-        self.assertEqual(cfg["USE_CLC"], clc)
-        self.assertEqual(
-            cfg["HOST_SIDE_TMA"], clc and host_side_tma_with_clc and wrapper == "python"
-        )
-
     @parametrize("enabled", (False, True))
     @parametrize("two_ctas", (False, True))
     @parametrize("k", (64, 4096))
     @parametrize("op_name", ("mm", "scaled_mm"))
     @parametrize("has_clc", (False, True))
-    def test_clc_tile_schedule(self, enabled, two_ctas, k, op_name, has_clc):
+    @parametrize("host_side_tma_with_clc", (False, True))
+    def test_clc_tile_schedule(
+        self, enabled, two_ctas, k, op_name, has_clc, host_side_tma_with_clc
+    ):
         # CLC is autoWS-only and mm/addmm-only, applies to 1-CTA and 2-CTA
         # configs alike, needs autoWS loops that take a tile-id prefetch depth
-        # and a multi-tile K loop, and its configs get that depth.
+        # and a multi-tile K loop, and its configs get that depth. Outside CUDA
+        # graphs CLC configs take host-side TMA descriptors unless
+        # host_side_tma_with_clc is off, in the Python wrapper only.
         mat1, mat2 = mock.Mock(), mock.Mock()
         mat1.get_dtype.return_value = torch.bfloat16
         mat2.get_dtype.return_value = torch.bfloat16
@@ -2710,6 +2619,8 @@ class TestBlackwellAutoWSConfigs(TestCase):
                 {
                     "triton.blackwell_persistent_clc": enabled,
                     "triton.blackwell_persistent_clc_tile_prefetch_depth": 4,
+                    "triton.host_side_tma_with_clc": host_side_tma_with_clc,
+                    "triton.enable_host_side_tma": False,
                 }
             ),
             mock.patch.dict(BaseHeuristicSingleton._instances, clear=True),
@@ -2728,7 +2639,7 @@ class TestBlackwellAutoWSConfigs(TestCase):
             mock.patch.object(
                 TMATemplateConfigMixin,
                 "_get_template_configs_impl",
-                return_value=iter([base]),
+                side_effect=lambda *args, **kwargs: iter([base]),
             ),
             mock.patch.object(
                 CUDABlackwellPersistentTMATemplateConfigHeuristic,
@@ -2737,11 +2648,30 @@ class TestBlackwellAutoWSConfigs(TestCase):
             ),
         ):
             heuristic = CUDABlackwellPersistentTMATemplateConfigHeuristic()
-            configs = list(heuristic._get_template_configs_impl(kernel_inputs, op_name))
-        expected = enabled and has_clc and op_name == "mm" and k > 64
-        self.assertEqual(len(configs), 1)
-        self.assertEqual(configs[0]["USE_CLC"], expected)
-        self.assertEqual(configs[0]["TILE_PREFETCH_DEPTH"], 4 if expected else 1)
+            expected = enabled and has_clc and op_name == "mm" and k > 64
+            for wrapper in ("python", "cpp", "fx"):
+                graph = SimpleNamespace(
+                    cpp_wrapper=wrapper == "cpp",
+                    aot_mode=False,
+                    cudagraphs_enabled=False,
+                )
+                with (
+                    self.subTest(wrapper=wrapper),
+                    config.patch({"fx_wrapper": wrapper == "fx"}),
+                    V.set_graph_handler(graph),
+                ):
+                    configs = list(
+                        heuristic._get_template_configs_impl(kernel_inputs, op_name)
+                    )
+                    self.assertEqual(len(configs), 1)
+                    self.assertEqual(configs[0]["USE_CLC"], expected)
+                    self.assertEqual(
+                        configs[0]["TILE_PREFETCH_DEPTH"], 4 if expected else 1
+                    )
+                    self.assertEqual(
+                        configs[0]["HOST_SIDE_TMA"],
+                        expected and host_side_tma_with_clc and wrapper == "python",
+                    )
 
     @parametrize("two_ctas", (False, True))
     @parametrize(

@@ -2838,12 +2838,6 @@ class triton:
     host_side_tma_with_cudagraphs = (
         os.environ.get("TORCHINDUCTOR_HOST_SIDE_TMA_WITH_CUDAGRAPHS", "1") == "1"
     )
-    # Use host-side TMA descriptors for the Blackwell persistent GEMM template
-    # configs scheduled with CLC (blackwell_persistent_clc), even outside CUDA
-    # graphs. CLC launches a program per tile, so device-side descriptors need
-    # global scratch for every tile on every launch; the static launcher caches
-    # host-side descriptors and re-points them when an address changes. Python
-    # wrapper only; enable_host_side_tma still turns them on everywhere.
     host_side_tma_with_clc = (
         os.environ.get("TORCHINDUCTOR_HOST_SIDE_TMA_WITH_CLC", "1") == "1"
     )
