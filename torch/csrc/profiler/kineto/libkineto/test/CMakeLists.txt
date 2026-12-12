@@ -332,6 +332,22 @@ target_include_directories(OutputJsonTest PRIVATE
     "${LIBKINETO_DIR}/src")
 gtest_discover_tests(OutputJsonTest)
 
+if(KINETO_ENABLE_PERFETTO)
+    # OutputPerfettoTest
+    add_executable(OutputPerfettoTest
+        OutputPerfettoTest.cpp
+        TestUtils.cpp)
+    target_link_libraries(OutputPerfettoTest PRIVATE
+        gtest_main
+        kineto_base kineto_api
+        ${XPU_XPUPTI_LIBRARY})
+    target_include_directories(OutputPerfettoTest PRIVATE
+        "${LIBKINETO_DIR}"
+        "${LIBKINETO_DIR}/include"
+        "${LIBKINETO_DIR}/src")
+    gtest_discover_tests(OutputPerfettoTest)
+endif()
+
 # Every target defined in this directory is a test executable, so the
 # directory's own target list is the set to install. Reading it here, at the
 # end of the file, is what makes a newly added test install itself.
