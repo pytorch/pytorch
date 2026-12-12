@@ -289,6 +289,8 @@ elif [[ "$BUILD_ENVIRONMENT" == *xpu* ]]; then
   export PYTHON_TEST_EXTRA_OPTION="--xpu"
   # disable timeout due to shard not balance for xpu
   export NO_TEST_TIMEOUT=True
+  # The XPU test container has no S3 write credentials for gha-artifacts
+  export PYTORCH_TEST_NO_UPLOAD_ARTIFACTS_WHILE_RUNNING=1
 elif [[ "$BUILD_ENVIRONMENT" == *pallas-tpu* ]]; then
   export PYTORCH_TESTING_DEVICE_ONLY_FOR="tpu"
 fi

@@ -2037,6 +2037,9 @@ def parse_args():
     if "--" in extra:
         extra.remove("--")
     args.additional_args = extra
+    # Overrides an explicit --upload-artifacts-while-running for the whole runner
+    if os.environ.get("PYTORCH_TEST_NO_UPLOAD_ARTIFACTS_WHILE_RUNNING") == "1":
+        args.upload_artifacts_while_running = False
     return args
 
 
