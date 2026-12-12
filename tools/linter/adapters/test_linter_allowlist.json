@@ -133,7 +133,6 @@
   "test/distributed/tensor/parallel/test_parallelize_api.py",
   "test/distributed/tensor/parallel/test_tp_examples.py",
   "test/distributed/tensor/parallel/test_tp_random_state.py",
-  "test/distributed/tensor/parallel/test_tp_style.py",
   "test/distributed/tensor/test_api.py",
   "test/distributed/tensor/test_attention.py",
   "test/distributed/tensor/test_common_rules.py",
