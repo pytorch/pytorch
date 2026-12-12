@@ -47,6 +47,10 @@ from torch.distributed.fsdp.experimental import reduce_scatter_input_fn_with_nat
 from torch.distributed.tensor import distribute_tensor, DTensor, init_device_mesh, Shard
 from torch.distributed.tensor.debug import CommDebugMode
 from torch.testing._internal.common_cuda import with_tf32_off
+from torch.testing._internal.common_device_type import (
+    instantiate_device_type_tests,
+    onlyAccelerator,
+)
 from torch.testing._internal.common_distributed import (
     skip_if_lt_x_gpu,
     skip_if_rocm_ver_lessthan_multiprocess,
@@ -67,6 +71,7 @@ from torch.testing._internal.common_fsdp import (
 from torch.testing._internal.common_utils import (
     device_sleep,
     get_cycles_per_ms,
+    HardwareClassification,
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
@@ -137,8 +142,8 @@ class _PersistentInputReduceScatter(ReduceScatter):
         )
 
 
-def _get_device_ids(rank: int) -> list[int] | None:
-    return None if device_type.type == "cpu" else [rank]
+def _get_device_ids(rank: int, device_type: str) -> list[int] | None:
+    return None if device_type == "cpu" else [rank]
 
 
 class ChunkedHeadModel(nn.Module):
@@ -523,7 +528,7 @@ class _FullyShard1DTrainingCoreBase:
         if test_device_type == device_type.type:
             replicate(
                 ref_model.to(device_type),
-                device_ids=_get_device_ids(self.rank),
+                device_ids=_get_device_ids(self.rank, device_type.type),
             )
         else:
             gloo_pg = dist.new_group(backend="gloo")
@@ -707,7 +712,7 @@ class TestFullyShard1DTrainingCore(_FullyShard1DTrainingCoreBase, FSDPTestContin
             nn.Linear(*lin_shapes[1], bias=bias),
         )
         ref_model = copy.deepcopy(model).to(device_type)
-        replicate(ref_model, device_ids=_get_device_ids(self.rank))
+        replicate(ref_model, device_ids=_get_device_ids(self.rank, device_type.type))
         ref_optim = torch.optim.Adam(ref_model.parameters(), lr=1e-2)
 
         def _shard_placement_fn(param: nn.Parameter) -> Shard | None:
@@ -886,7 +891,7 @@ class TestFullyShard1DTrainingCore(_FullyShard1DTrainingCoreBase, FSDPTestContin
         ref_model = copy.deepcopy(model)
         replicate(
             ref_model,
-            device_ids=_get_device_ids(self.rank),
+            device_ids=_get_device_ids(self.rank, device_type.type),
         )
         ref_optim = torch.optim.Adam(ref_model.parameters(), lr=1e-2)
         fully_shard(model.inner)
@@ -1106,7 +1111,7 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
             model = Transformer(model_args)
         ref_model = replicate(
             copy.deepcopy(model),
-            device_ids=_get_device_ids(self.rank),
+            device_ids=_get_device_ids(self.rank, device_type.type),
         )
         ref_optim = torch.optim.Adam(ref_model.parameters(), lr=1e-2)
 
@@ -2108,7 +2113,7 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
         ref_model = copy.deepcopy(model).to(device_type)
         replicate(
             ref_model,
-            device_ids=_get_device_ids(self.rank),
+            device_ids=_get_device_ids(self.rank, device_type.type),
         )
         ref_optim = torch.optim.Adam(ref_model.parameters(), lr=1e-2)
         for module in model.modules():
@@ -2336,7 +2341,7 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
         ref_model = copy.deepcopy(model).to(device_type)
         replicate(
             ref_model,
-            device_ids=_get_device_ids(self.rank),
+            device_ids=_get_device_ids(self.rank, device_type.type),
         )
         ref_optim = torch.optim.Adam(ref_model.parameters(), lr=1e-2)
         for mlp in model:
@@ -3243,33 +3248,40 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
 
 
 class TestFullyShardNDTraining(FSDPTest):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @property
     def world_size(self) -> int:
         min_world_size = 8
-        if device_type.type == "cpu":
+        if self.device_type == "cpu":
             return min_world_size
-        return min(min_world_size, torch.get_device_module(device_type).device_count())
+        return min(
+            min_world_size, torch.get_device_module(self.device_type).device_count()
+        )
 
-    def init_global_mesh(self) -> DeviceMesh:
+    def init_global_mesh(self, device_type: str) -> DeviceMesh:
         # Prefer to test with >=8 GPUs, but for 2 GPUs, use 2-way TP
         dp_size = 2 if self.world_size > 2 else 1
         pp_size = 2 if self.world_size > 4 else 1
         return init_device_mesh(
-            device_type.type,
+            device_type,
             (pp_size, dp_size, self.world_size // (dp_size * pp_size)),
             mesh_dim_names=("pp", "dp", "tp"),
         )
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(4, allow_cpu=True)
     @skip_if_rocm_ver_lessthan_multiprocess((10, 1))
-    def test_2d_mlp_with_nd_mesh(self):
-        global_mesh = self.init_global_mesh()
+    def test_2d_mlp_with_nd_mesh(self, device):
+        device_type = torch.device(device).type
+        global_mesh = self.init_global_mesh(device_type)
         self.run_subtests(
             {
                 "reshard_after_forward": [False, True],
                 "use_activation_checkpointing": [False, True],
                 "mlp_dim": [3, 5, 16, 17],
                 "foreach": [False],
+                "device_type": [device_type],
             },
             functools.partial(self._test_2d_mlp_with_nd_mesh, global_mesh),
         )
@@ -3281,6 +3293,7 @@ class TestFullyShardNDTraining(FSDPTest):
         use_activation_checkpointing: bool,
         mlp_dim: int,
         foreach: bool,
+        device_type: str,
     ):
         _, dp_mesh, tp_mesh = (
             global_mesh["pp"],
@@ -3294,7 +3307,7 @@ class TestFullyShardNDTraining(FSDPTest):
         ref_model = copy.deepcopy(model).to(device_type)
         replicate(
             ref_model,
-            device_ids=_get_device_ids(self.rank),
+            device_ids=_get_device_ids(self.rank, device_type),
             process_group=dp_pg,
         )
         ref_optim = torch.optim.Adam(ref_model.parameters(), lr=1e-2, foreach=foreach)
@@ -3325,9 +3338,11 @@ class TestFullyShardNDTraining(FSDPTest):
             self.assertEqual(p.device_mesh.mesh_dim_names, ("dp", "tp"))
 
     @skip_if_lt_x_gpu(8)
+    @onlyAccelerator
     @parametrize("tp_degree", [1, 2])
     @parametrize("dp_replicate", [1, 2])
-    def test_shard_placement_fn_tp_ep(self, tp_degree: int, dp_replicate: int):
+    def test_shard_placement_fn_tp_ep(self, device, tp_degree: int, dp_replicate: int):
+        device_type = torch.device(device).type
         # Every new mesh adds NCCL communicators that hold /dev/shm until the
         # processes exit, and the meshes depend only on tp_degree and
         # dp_replicate, so build them once rather than once per subtest, and
@@ -3338,11 +3353,12 @@ class TestFullyShardNDTraining(FSDPTest):
                 "tp_degree": [tp_degree],
                 "dp_replicate": [dp_replicate],
                 "reshard_non_layer_modules": [False, True, 2],
+                "device_type": [device_type],
             },
             self._test_shard_placement_fn_tp_ep,
         )
 
-    def _init_parallel_meshes(self, tp_degree, dp_replicate, ep_degree):
+    def _init_parallel_meshes(self, tp_degree, dp_replicate, ep_degree, device_type):
         """Build the TP, DP, EP, and EFSDP meshes and mesh infos.
 
         Returns (tp_mesh, dp_mesh, ep_mesh, efsdp_mesh, dp_mesh_info,
@@ -3357,7 +3373,7 @@ class TestFullyShardNDTraining(FSDPTest):
         # Build tp_mesh and dp_mesh
         if dp_replicate > 1 and tp_degree > 1:
             world_mesh = init_device_mesh(
-                device_type.type,
+                device_type,
                 (dp_replicate, dp_shard_size, tp_degree),
                 mesh_dim_names=("dp_replicate", "dp_shard", "tp"),
             )
@@ -3365,14 +3381,14 @@ class TestFullyShardNDTraining(FSDPTest):
             dp_mesh = world_mesh["dp_replicate", "dp_shard"]
         elif dp_replicate > 1:
             dp_mesh = init_device_mesh(
-                device_type.type,
+                device_type,
                 (dp_replicate, dp_shard_size),
                 mesh_dim_names=("dp_replicate", "dp_shard"),
             )
             tp_mesh = None
         elif tp_degree > 1:
             world_mesh = init_device_mesh(
-                device_type.type,
+                device_type,
                 (dp_size, tp_degree),
                 mesh_dim_names=("dp", "tp"),
             )
@@ -3380,7 +3396,7 @@ class TestFullyShardNDTraining(FSDPTest):
             dp_mesh = world_mesh["dp"]
         else:
             world_mesh = init_device_mesh(
-                device_type.type,
+                device_type,
                 (self.world_size,),
                 mesh_dim_names=("world",),
             )
@@ -3423,12 +3439,12 @@ class TestFullyShardNDTraining(FSDPTest):
         )
 
     def _test_shard_placement_fn_tp_ep(
-        self, tp_degree, dp_replicate, reshard_non_layer_modules
+        self, tp_degree, dp_replicate, reshard_non_layer_modules, device_type
     ):
         ep_degree = 2
         key = (tp_degree, dp_replicate, ep_degree)
         if key not in self._parallel_meshes:
-            self._parallel_meshes[key] = self._init_parallel_meshes(*key)
+            self._parallel_meshes[key] = self._init_parallel_meshes(*key, device_type)
         result = self._parallel_meshes[key]
         if result is None:
             return
@@ -3516,7 +3532,7 @@ class TestFullyShardNDTraining(FSDPTest):
             0,
             model_args.vocab_size,
             (2, model_args.max_seq_len),
-            device=device_type.type,
+            device=device_type,
         )
         dp_replicate_group = (
             dp_mesh["dp_replicate"].get_group() if dp_replicate > 1 else None
@@ -3552,29 +3568,36 @@ class TestFullyShardNDTraining(FSDPTest):
 
 
 class TestFullyShardHSDP3DTraining(FSDPTest):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @property
     def world_size(self) -> int:
         min_world_size = 8
-        if device_type.type == "cpu":
+        if self.device_type == "cpu":
             return min_world_size
-        return min(min_world_size, torch.get_device_module(device_type).device_count())
+        return min(
+            min_world_size, torch.get_device_module(self.device_type).device_count()
+        )
 
-    def init_global_mesh(self) -> DeviceMesh:
+    def init_global_mesh(self, device_type: str) -> DeviceMesh:
         return init_device_mesh(
-            device_type.type,
+            device_type,
             (2, 2, 2),
             mesh_dim_names=("dp_replicate", "dp_shard", "tp"),
         )
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(8, allow_cpu=True)
-    def test_3d_mlp_with_nd_mesh(self):
-        global_mesh = self.init_global_mesh()
+    def test_3d_mlp_with_nd_mesh(self, device):
+        device_type = torch.device(device).type
+        global_mesh = self.init_global_mesh(device_type)
         self.run_subtests(
             {
                 "reshard_after_forward": [False, True],
                 "use_activation_checkpointing": [False, True],
                 "mlp_dim": [3, 5, 16, 17],
                 "foreach": [False],
+                "device_type": [device_type],
             },
             functools.partial(self._test_3d_mlp_with_nd_mesh, global_mesh),
         )
@@ -3586,6 +3609,7 @@ class TestFullyShardHSDP3DTraining(FSDPTest):
         use_activation_checkpointing: bool,
         mlp_dim: int,
         foreach: bool,
+        device_type: str,
     ):
         dp_mesh, tp_mesh = global_mesh["dp_replicate", "dp_shard"], global_mesh["tp"]
         dp_pg = dp_mesh._flatten().get_group()  # used for `replicate()`
@@ -3595,7 +3619,7 @@ class TestFullyShardHSDP3DTraining(FSDPTest):
         ref_model = copy.deepcopy(model).to(device_type)
         replicate(
             ref_model,
-            device_ids=_get_device_ids(self.rank),
+            device_ids=_get_device_ids(self.rank, device_type),
             process_group=dp_pg,
         )
         ref_optim = torch.optim.Adam(ref_model.parameters(), lr=1e-2, foreach=foreach)
@@ -3664,7 +3688,7 @@ class TestFullyShardWorldSize1(FSDPTestMultiThread):
             nn.Linear(*lin_shapes[0]), nn.ReLU(), nn.Linear(*lin_shapes[1])
         )
         ref_model = copy.deepcopy(model).to(device_type)
-        replicate(ref_model, device_ids=_get_device_ids(self.rank))
+        replicate(ref_model, device_ids=_get_device_ids(self.rank, device_type.type))
         ref_optim = torch.optim.Adam(ref_model.parameters(), lr=1e-2)
 
         def _shard_placement_fn(param: nn.Parameter) -> Shard | None:
@@ -3697,6 +3721,8 @@ class TestFullyShardWorldSize1(FSDPTestMultiThread):
 
 
 class TestFullyShardCudaGraph(FSDPTestContinuous):
+    hw_classification = HardwareClassification.CUDA
+
     @property
     def world_size(self) -> int:
         return 2
@@ -3880,7 +3906,8 @@ class TestFullyShardCudaGraph(FSDPTestContinuous):
 
 
 instantiate_parametrized_tests(TestFullyShardGradientAccumulation)
-instantiate_parametrized_tests(TestFullyShardNDTraining)
+instantiate_device_type_tests(TestFullyShardNDTraining, globals(), allow_xpu=True)
+instantiate_device_type_tests(TestFullyShardHSDP3DTraining, globals(), allow_xpu=True)
 
 if __name__ == "__main__":
     run_tests()
