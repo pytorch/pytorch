@@ -11,6 +11,7 @@ In particular, the following analyses are provided:
 
 import contextlib
 import itertools
+from collections.abc import Sequence
 from typing import Any
 
 import torch
@@ -34,6 +35,7 @@ from torch._subclasses.fake_tensor import unset_fake_temporarily
 from torch._subclasses.functional_tensor import FunctionalTensor
 from torch.fx.experimental.symbolic_shapes import (
     guarding_hint_or_throw,
+    GuardOnDataDependentSymNode,
     has_free_unbacked_symbols,
     is_concrete_int,
     is_nested_int,
@@ -48,6 +50,7 @@ from .schemas import (
     GraphSignature,
     InputAliasInfo,
     MemoryFormatMeta,
+    MutationType,
     OutputAliasInfo,
     OutputType,
     ViewAndMutationMeta,
@@ -174,6 +177,7 @@ def remove_dupe_metadata(
                 requires_grad=o.requires_grad,
                 requires_grad_for_backward=o.requires_grad_for_backward,
                 view_meta_sequence=o.view_meta_sequence,
+                replay_under_no_grad=o.replay_under_no_grad,
             )
             for o in m.output_info
         ],
@@ -246,9 +250,16 @@ def create_synthetic_base_metadata(
             else m.input_info[outer_indices[0]].mutates_metadata
         )
         requires_grad = any(m.input_info[x].requires_grad for x in outer_indices)
-        mutations_under_no_grad_or_inference_mode = all(
-            m.input_info[x].mutations_under_no_grad_or_inference_mode
-            for x in outer_indices
+        mutations_under_no_grad_or_inference_mode = (
+            all(
+                m.input_info[x].mutations_under_no_grad_or_inference_mode
+                for x in outer_indices
+                if m.input_info[x].mutates_data
+            )
+            if len(outer_indices) > 1
+            else m.input_info[
+                outer_indices[0]
+            ].mutations_under_no_grad_or_inference_mode
         )
 
         mutation_inductor_storage_resize = all(
@@ -342,7 +353,15 @@ def create_synthetic_base_metadata(
                 requires_grad=o.requires_grad,
                 requires_grad_for_backward=o.requires_grad_for_backward,
                 view_meta_sequence=o.view_meta_sequence,
+                replay_under_no_grad=o.replay_under_no_grad,
             )
+        )
+
+    def is_out_graph_data_mutating_grad_input(info) -> bool:
+        return (
+            info.mutation_type == MutationType.MUTATED_OUT_GRAPH
+            and info.mutates_data
+            and info.requires_grad
         )
 
     inner_mutated_tangents_and_memory_formats = [
@@ -352,7 +371,7 @@ def create_synthetic_base_metadata(
             TangentAOTInput(InputMutationAOTOutput(x_desc)),
         )
         for inner_idx, (x, x_desc) in enumerate(zip(inner_args, inner_args_desc))
-        if input_infos[inner_idx].mutates_data and input_infos[inner_idx].requires_grad
+        if is_out_graph_data_mutating_grad_input(input_infos[inner_idx])
     ]
     inner_mutated_tangents = [
         x[0][0] for x in inner_mutated_tangents_and_memory_formats
@@ -365,13 +384,21 @@ def create_synthetic_base_metadata(
     ]
 
     output_info = existing_output_infos + input_metadata_output_info
-    # Regenerate traced tangents to include mutated inputs including synthetic bases
+
+    num_outer_mutated_tangents = len(
+        [info for info in m.input_info if is_out_graph_data_mutating_grad_input(info)]
+    )
+
+    # The leading entries of ``m.traced_tangents`` are the tangents of the
+    # outer inputs that are MUTATED_OUT_GRAPH, mutate data, and require grad.
+    # The synthetic base contributes one inner tangent, so slice the original
+    # tangents by the outer count rather than the inner count.
     traced_tangents = (
-        inner_mutated_tangents + m.traced_tangents[len(inner_mutated_tangents) :]
+        inner_mutated_tangents + m.traced_tangents[num_outer_mutated_tangents:]
     )
     traced_tangents_descs = (
         inner_mutated_tangents_descs
-        + m.traced_tangents_descs[len(inner_mutated_tangents) :]
+        + m.traced_tangents_descs[num_outer_mutated_tangents:]
     )
     if m.subclass_tangent_meta is None:
         raise AssertionError("m.subclass_tangent_meta must not be None")
@@ -379,7 +406,7 @@ def create_synthetic_base_metadata(
         # pyrefly: ignore[bad-argument-type]
         PlainTensorMeta(0, memory_format=x)
         for x in inner_mutated_tangents_memory_formats
-    ] + m.subclass_tangent_meta[len(inner_mutated_tangents) :]
+    ] + m.subclass_tangent_meta[num_outer_mutated_tangents:]
 
     return (
         ViewAndMutationMeta(
@@ -538,11 +565,45 @@ def _guardable_source(s: Source) -> Source:
     return s.clone(_constant_to_global) if isinstance(base, ConstantSource) else s
 
 
+def _shared_storage_groups(tensors: list[Tensor]) -> tuple[tuple[int, ...], ...]:
+    by_storage: dict[StorageWeakRef, list[int]] = {}
+    for i, t in enumerate(tensors):
+        by_storage.setdefault(StorageWeakRef(t.untyped_storage()), []).append(i)
+    return tuple(tuple(g) for g in by_storage.values() if len(g) > 1)
+
+
+def storage_overlap_partition_for_cache_key(
+    aot_config: AOTConfig, inputs: Sequence[Any]
+) -> tuple[tuple[tuple[int, ...], ...], tuple[tuple[int, ...], ...] | None]:
+    """
+    The storage groups and overlap partition the guard checks, but over every
+    tensor input, so the indices differ from the guard's. The partition is None
+    when unbacked sizes make it undecidable.
+    """
+    tensors = [x for x in inputs if isinstance(x, Tensor)]
+    storage_groups = _shared_storage_groups(tensors)
+    if not storage_groups:
+        return (), ()
+    try:
+        return storage_groups, _storage_overlap_partition(aot_config, tensors)
+    except GuardOnDataDependentSymNode:
+        # The trace only depends on the overlap within a storage that a mutated
+        # input is in, which fails to compile with unbacked sizes, so no cached
+        # graph depends on it.
+        return storage_groups, None
+
+
 def add_input_mutation_storage_overlap_partition_guard(
     aot_config: AOTConfig,
     fwd_inputs: list[Any],
-    input_info: list[InputAliasInfo],
 ) -> None:
+    """
+    Guards that the storage groups and storage-overlap partition of the tensor
+    inputs match the ones seen at compile time. Only tensor inputs with a local
+    or global Dynamo source are covered, deduplicated by source. Callers must
+    only call this for graphs that mutate input data; the guard is emitted on
+    both the trace path and on AOTAutogradCache hits.
+    """
     tracing_context = torch._guards.TracingContext.try_get()
     if tracing_context is None:
         return
@@ -575,14 +636,8 @@ def add_input_mutation_storage_overlap_partition_guard(
         seen_sources.add(source)
     if len(tensor_indices) <= 1:
         return
-    if not any(input_info[i].mutates_data for i in tensor_indices):
-        return
-
     selected_inputs = [fwd_inputs[i] for i in tensor_indices]
-    by_storage: dict[StorageWeakRef, list[int]] = {}
-    for i, t in enumerate(selected_inputs):
-        by_storage.setdefault(StorageWeakRef(t.untyped_storage()), []).append(i)
-    storage_groups = tuple(tuple(g) for g in by_storage.values() if len(g) > 1)
+    storage_groups = _shared_storage_groups(selected_inputs)
     partition: tuple[tuple[int, ...], ...] = ()
     # Only views of one storage can overlap.
     if storage_groups:
