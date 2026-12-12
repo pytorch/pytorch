@@ -2218,9 +2218,9 @@ class TestBlackwellAutoWSConfigs(TestCase):
 
     @parametrize("tma_store", (False, True))
     def test_narrow_epilogue_tma_box_pruned(self, tma_store):
-        # A bf16 epilogue box of BLOCK_N // EPILOGUE_SUBTILE = 16 // 4 columns
-        # is 8 bytes wide, below TMA's 16-byte minimum. It used to be pruned
-        # only for Meta WS configs and then failed to compile.
+        # An epilogue box of BLOCK_N // EPILOGUE_SUBTILE = 32 // 4 columns is
+        # 16 bytes for the bf16 output but 8 bytes for a fused fp8 store, below
+        # TMA's 16-byte minimum.
         mat1, mat2 = mock.Mock(), mock.Mock()
         mat1.get_dtype.return_value = torch.bfloat16
         mat2.get_dtype.return_value = torch.bfloat16
@@ -2228,7 +2228,7 @@ class TestBlackwellAutoWSConfigs(TestCase):
         base = {
             "A_ROW_MAJOR": True,
             "BLOCK_M": 256,
-            "BLOCK_N": 16,
+            "BLOCK_N": 32,
             "BLOCK_K": 64,
             "num_stages": 4,
             "num_warps": 8,
