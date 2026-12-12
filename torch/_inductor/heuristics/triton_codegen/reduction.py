@@ -392,6 +392,7 @@ class ReductionHeuristic(CodegenConfigHeuristics):
             triton_meta["device"].cc in (100, 103)  # B200/GB200, B300/GB300
             and "y" not in size_hints
             and not is_deterministic_mode(inductor_meta)
+            and not inductor_meta.get("skip_extra_autotune_configs")
         ):
             # Autotuning config derived from comprehensively benchmarking inductor
             # kernels in 13 top ads models on GB300
@@ -721,6 +722,7 @@ class ReductionHeuristic(CodegenConfigHeuristics):
             and reduction_hint == ReductionHint.INNER
             and "y" not in size_hints
             and not is_deterministic_mode(inductor_meta)
+            and not inductor_meta.get("skip_extra_autotune_configs")
         ):
             # Autotuning config derived from comprehensively benchmarking inductor
             # kernels in 13 top ads models on GB300
