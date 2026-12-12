@@ -451,11 +451,17 @@ class DTensor(torch.Tensor):
             stride=outer_stride,
             dtype=old_tensor_meta.dtype,
         )
+        # DTensorSpec leaves shard_order as None exactly when
+        # use_strided_shard_as_shard_order is True, so the saved shard_order
+        # also encodes the flag. Pass it explicitly: a _StridedShard spec with
+        # the flag False (e.g. a view output) would otherwise default to True
+        # and conflict with its shard_order.
         unflatten_spec = DTensorSpec(
             mesh,
             placements,
             tensor_meta=unflatten_tensor_meta,
             shard_order=shard_order,
+            use_strided_shard_as_shard_order=shard_order is None,
         )
         # pyrefly: ignore [bad-argument-type]
         return DTensor(

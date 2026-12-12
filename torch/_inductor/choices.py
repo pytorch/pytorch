@@ -28,6 +28,7 @@ from .heuristics.template.triton import (
     ROCmConfigHeuristic,
     XPUConfigHeuristic,
 )
+from .kernel_configs import kernel_config_rules, lookup_kernel_configs
 from .kernel_inputs import KernelInputs, MMKernelInputs
 from .kernel_template_choice import make_ktc_generator
 from .metrics import get_metric_table, is_metric_table_enabled
@@ -54,6 +55,7 @@ if TYPE_CHECKING:
     from .codegen.simd_kernel_features import SIMDKernelFeatures
     from .codegen.triton import TritonKernel
     from .ir import ChoiceCaller
+    from .kernel_configs import KernelConfig, KernelDescriptor
     from .kernel_template_choice import KernelTemplateChoice
 
     from torch.utils._ordered_set import OrderedSet  # isort: skip
@@ -185,6 +187,10 @@ class InductorChoices:
     are configured, the first handler that overrides each method is used.
     """
 
+    # Version of the torch._inductor.kernel_configs API that an override of
+    # extra_kernel_configs targets. Overrides must set it; a mismatch disables them.
+    kernel_config_api_version: int | None = None
+
     def get_config_heuristics(
         self, device_type: str | None = "cuda"
     ) -> BaseConfigHeuristic:
@@ -303,7 +309,9 @@ class InductorChoices:
 
         Default is a no-op. Subclasses may override to inject additional
         autotuning candidates. Backward calls provide sixteen input nodes, four
-        subgraphs, and the output buffers in ``mutated_inputs``.
+        subgraphs, and the output buffers in ``mutated_inputs``. The output
+        buffers (dq and dv in ``mutated_inputs``, dk in ``layout``) may be wider
+        than the inputs when the backward HOP is called with ``grad_dtype``.
         """
         return choices
 
@@ -418,7 +426,6 @@ class InductorChoices:
             return True
         # Since the following backends are not using get_mm_configs yet through the singular call,
         if not (config.max_autotune or config.max_autotune_gemm):
-            # no danger of using other backends than ATEN
             if not config.max_autotune_allow_flexible_layouts and op_name not in [
                 # The historical implementation for mm and addmm allowed had flexible layouts in the
                 # not max-autotune world
@@ -427,7 +434,12 @@ class InductorChoices:
             ]:
                 # TODO: deprecate this by migrating users to the new behavior
                 return True
-            return False
+            # Templates need a fixed layout. Only extern choices can keep a
+            # flexible one.
+            return any(
+                not isinstance(ktc.template, ExternKernelChoice)
+                for ktc in adjusted_choices
+            )
 
         if not config.max_autotune_allow_flexible_layouts:
             # we always need to fix the layout
@@ -570,6 +582,12 @@ class InductorChoices:
     ) -> dict[str, Any]:
         """Hook to change the kwargs passed to TritonKernel, used to apply fixed configurations"""
         return kernel_kwargs
+
+    def extra_kernel_configs(self, kernel: KernelDescriptor) -> Sequence[KernelConfig]:
+        """Hook to add autotuning configs to a generated Triton kernel. Called once
+        per kernel at codegen; see torch._inductor.kernel_configs."""
+        rules = kernel_config_rules(config.triton.extra_kernel_configs)
+        return lookup_kernel_configs(rules, kernel)
 
     def override_best_choice(
         self,
@@ -787,7 +805,7 @@ class InductorChoices:
 
         # If multi_kernel is enabled, we do more aggressive persistent reduction.
         # This may result in some persistent reductions slower than the
-        # corresponding non-persistent reductions. MultiKernel will do benchmarking
+        # corresponding non-persistent reductions. BenchmarkedMultiKernel will do benchmarking
         # to pick the faster one.
         if config.triton.multi_kernel:
             threshold *= 16
