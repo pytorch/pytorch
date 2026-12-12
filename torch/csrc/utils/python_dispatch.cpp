@@ -927,7 +927,13 @@ static PyObject* pyobject_redispatch_vectorcall(
     key_set = key_set.remove(c10::DispatchKey::Python);
   }
   return pyobject_dispatch_with_keyset(
-      self, key_set, skip_torch_function, args, nargs, kwnames, 1,
+      self,
+      key_set,
+      skip_torch_function,
+      args,
+      nargs,
+      kwnames,
+      1,
       /*all_args=*/false);
   END_HANDLE_TH_ERRORS
 }
