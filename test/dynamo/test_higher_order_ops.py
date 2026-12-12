@@ -145,6 +145,41 @@ def default_args_generator(seed_value):
 
 
 class HigherOrderOpTests(torch._dynamo.test_case.TestCase):
+    def test_nested_cond_input_mutation_is_not_dropped(self):
+        # A nested cond mutates its operand one level below the outer cond. The
+        # functionalization decision asks whether a body mutates its inputs, and
+        # a scan over the top level graph alone answers no, so the outer cond
+        # stayed unfuntionalized and the write vanished without any error.
+        def inner_true(y, x):
+            y.copy_(x * 2.0)
+            return (x + 1.0,)
+
+        def inner_false(y, x):
+            return (x - 1.0,)
+
+        def true_branch(q, y, x):
+            return torch.cond(q, inner_true, inner_false, (y, x))
+
+        def false_branch(q, y, x):
+            return (x * 0.5,)
+
+        def fn(p, q, y, x):
+            return torch.cond(p, true_branch, false_branch, (q, y, x))
+
+        p = torch.tensor(True)
+        q = torch.tensor(True)
+        x = torch.arange(4, dtype=torch.float32)
+        for backend in ("aot_eager", "inductor"):
+            with self.subTest(backend=backend):
+                eager_y = torch.full((4,), 7.0)
+                compiled_y = torch.full((4,), 7.0)
+                with torch.no_grad():
+                    fn(p, q, eager_y, x)
+                    compiled_fn = torch.compile(fn, backend=backend, fullgraph=True)
+                    compiled_fn(p, q, compiled_y, x)
+                self.assertEqual(eager_y.tolist(), [0.0, 2.0, 4.0, 6.0])
+                self.assertEqual(compiled_y, eager_y)
+
     def _assert_wrap_fallback(self, func, args, setup=lambda: None):
         counters.clear()
         backend = EagerAndRecordGraphs()
