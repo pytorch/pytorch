@@ -3788,14 +3788,15 @@ std::tuple<Tensor, Tensor, Tensor> linalg_svd_jvp(
   // dX = dP - dS
   dP = dP - dS.diag_embed();
 
-  auto E = [&S] {
-    const auto S2 = S * S;
-    auto ret = S2.unsqueeze(-2) - S2.unsqueeze(-1);
-    // Any number a != 0 would, as we are just going to use it to compute 0 / a
-    // later on
-    ret.diagonal(0, -2, -1).fill_(1);
-    return ret;
-  }();
+  // E = Esum * Ediff can overflow or underflow even when the result does not,
+  // so we divide by one factor at a time. S / Esum lies in [0, 1] off the
+  // diagonal, so we form it first. Esum itself can still overflow when two
+  // singular values add up past the largest finite value; we accept that
+  auto Esum = S.unsqueeze(-2) + S.unsqueeze(-1);
+  auto Ediff = S.unsqueeze(-2) - S.unsqueeze(-1);
+  // A diagonal of 1 leaves the diagonal of the result as it was with E
+  Esum.diagonal(0, -2, -1).fill_(1);
+  Ediff.diagonal(0, -2, -1).fill_(1);
 
   const auto sym = [](const Tensor& X) { return X + X.mH(); };
 
@@ -3804,7 +3805,7 @@ std::tuple<Tensor, Tensor, Tensor> linalg_svd_jvp(
 
   // dU = U (sym(dP S) / E) + i Im(diag(dP)) / (2S)
   auto dU = [&] {
-    auto dUaux = sym(dP * S.unsqueeze(-2)) / E;
+    auto dUaux = sym(dP * (S.unsqueeze(-2) / Esum)) / Ediff;
     if (is_complex) {
       dUaux = dUaux + diagdP2S.diag_embed();
     }
@@ -3827,7 +3828,7 @@ std::tuple<Tensor, Tensor, Tensor> linalg_svd_jvp(
   // dVh = -sym(S dP) / E + i Im(diag(dP)) / (2S)
   // Perf: We negate the S as it's the smallest tensor in the equation
   auto dVh = [&] {
-    auto dVhaux = sym(dP * (-S).unsqueeze(-1)) / E;
+    auto dVhaux = sym(dP * ((-S).unsqueeze(-1) / Esum)) / Ediff;
     if (is_complex) {
       dVhaux = dVhaux + diagdP2S.diag_embed();
     }
@@ -4015,24 +4016,28 @@ Tensor svd_backward(
   Tensor gA = [&] {
     // ret holds everything but the diagonal of gA
     auto ret = [&] {
-      const auto E = [&S] {
-        const auto S2 = S * S;
-        auto ret = S2.unsqueeze(-2) - S2.unsqueeze(-1);
-        // Any number a != 0 would, as we are just going to use it to compute 0
-        // / a later on
-        ret.diagonal(0, -2, -1).fill_(1);
-        return ret;
-      }();
+      // E = Esum * Ediff can overflow or underflow even when the result does
+      // not, so we divide by one factor at a time. S / Esum lies in [0, 1] off
+      // the diagonal, so we form it first. Esum itself can still overflow when
+      // two singular values add up past the largest finite value; we accept
+      // that
+      auto Esum = S.unsqueeze(-2) + S.unsqueeze(-1);
+      auto Ediff = S.unsqueeze(-2) - S.unsqueeze(-1);
+      // A diagonal of 1 leaves the diagonal of the result as it was with E
+      Esum.diagonal(0, -2, -1).fill_(1);
+      Ediff.diagonal(0, -2, -1).fill_(1);
 
       if (gU.defined()) {
         // NOLINTNEXTLINE(bugprone-branch-clone)
         if (gVh.defined()) {
-          return (UhgU * S.unsqueeze(-2) + S.unsqueeze(-1) * VhgV) / E;
+          return (UhgU * (S.unsqueeze(-2) / Esum) +
+                  (S.unsqueeze(-1) / Esum) * VhgV) /
+              Ediff;
         } else {
-          return (UhgU / E) * S.unsqueeze(-2);
+          return UhgU * (S.unsqueeze(-2) / Esum) / Ediff;
         }
       } else { // gVh.defined();
-        return S.unsqueeze(-1) * (VhgV / E);
+        return (S.unsqueeze(-1) / Esum) * VhgV / Ediff;
       }
     }();
     // Fill the diagonal
