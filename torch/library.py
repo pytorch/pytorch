@@ -472,7 +472,7 @@ class Library:
                 f"Input function is required to be a callable but found type {type(fn)}"
             )
         if dispatch_key == "":
-            dispatch_key = self.dispatch_key
+            dispatch_key = self.dispatch_key or "CompositeImplicitAutograd"
 
         name = self._resolve_op_name(op_name, "impl")
 
@@ -508,12 +508,7 @@ class Library:
 
         if self.m is None:
             raise AssertionError("Library object has been destroyed")
-        self.m.impl(
-            name,
-            dispatch_key if dispatch_key != "" else "CompositeImplicitAutograd",
-            fn,
-            with_keyset,
-        )
+        self.m.impl(name, dispatch_key, fn, with_keyset)
 
         _impls.add(key)
         self._op_impls.add(key)

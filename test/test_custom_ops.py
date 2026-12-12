@@ -2807,6 +2807,38 @@ Dynamic shape operator
         lib.impl(op_name, foo_impl2, "CPU")
         self.assertEqual(op(torch.ones(3)), torch.ones(6))
 
+    def test_override_impl_empty_dispatch_key(self):
+        lib = self.lib()
+        op_name = f"{self.test_ns}::foo"
+        torch.library.define(op_name, "(Tensor x) -> Tensor", lib=lib)
+        op = self.ns().foo.default
+
+        def foo_impl1(x):
+            return x * 1
+
+        def foo_impl2(x):
+            return x * 2
+
+        lib.impl("foo", foo_impl1)
+        with self.assertRaisesRegex(RuntimeError, "already a kernel registered"):
+            lib.impl(
+                "foo", foo_impl2, "CompositeImplicitAutograd", allow_override=False
+            )
+        self.assertEqual(op(torch.ones(3)), torch.ones(3))
+
+        lib.impl("foo", foo_impl2, "CPU", allow_override=False)
+        self.assertEqual(op(torch.ones(3)), torch.ones(3) * 2)
+
+        lib2 = self.lib()
+        torch.library.define(f"{self.test_ns}::bar", "(Tensor x) -> Tensor", lib=lib)
+        lib.impl("bar", foo_impl1, "CompositeImplicitAutograd")
+        with self.assertRaisesRegex(RuntimeError, "already a kernel registered"):
+            lib2.impl("bar", foo_impl2, allow_override=False)
+        self.assertEqual(self.ns().bar.default(torch.ones(3)), torch.ones(3))
+
+        lib.impl("bar", foo_impl2)
+        self.assertEqual(self.ns().bar.default(torch.ones(3)), torch.ones(3) * 2)
+
     def test_override_fake(self):
         lib = self.lib()
         op_name = f"{self.test_ns}::foo"
