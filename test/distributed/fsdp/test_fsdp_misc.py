@@ -32,7 +32,12 @@ from torch.distributed.fsdp.wrap import (
 from torch.distributed.optim import _apply_optimizer_in_backward
 from torch.nn import TransformerDecoderLayer, TransformerEncoderLayer
 from torch.nn.parallel import DistributedDataParallel as DDP
-from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
+from torch.testing._internal.common_distributed import (
+    MultiProcContinuousTest,
+    run_subtests,
+    skip_if_lt_x_gpu,
+)
 from torch.testing._internal.common_fsdp import (
     _assert_module_states,
     DEVICEInitMode,
@@ -44,7 +49,7 @@ from torch.testing._internal.common_fsdp import (
     TransformerWithSharedParams,
 )
 from torch.testing._internal.common_utils import (
-    instantiate_parametrized_tests,
+    HardwareClassification,
     IS_LINUX,
     parametrize,
     run_tests,
@@ -63,10 +68,6 @@ if TEST_WITH_DEV_DBG_ASAN:
     )
     sys.exit(0)
 
-device_type = (
-    acc.type if (acc := torch.accelerator.current_accelerator(True)) else "cpu"
-)
-
 
 class MyModel(nn.Module):
     def __init__(self) -> None:
@@ -78,7 +79,129 @@ class MyModel(nn.Module):
         return self.b(self.a(x + y))
 
 
-class TestFSDPMiscMultiProcess(FSDPTestContinuous):
+class TestFSDPMiscCPU(MultiProcContinuousTest):
+    hw_classification = HardwareClassification.CPU
+    world_size = 2
+
+    @property
+    def device_type(self) -> str:
+        return "cpu"
+
+    @classmethod
+    def backend_str(cls, device) -> str:
+        return "gloo"
+
+    def test_fsdp_cpu_training(self):
+        """Tests FSDP training on CPU."""
+        gloo_pg = dist.new_group(backend="gloo")
+        for ss in [
+            ShardingStrategy.NO_SHARD,
+            ShardingStrategy.FULL_SHARD,
+            ShardingStrategy.SHARD_GRAD_OP,
+        ]:
+            torch.manual_seed(42)
+            model = MyModel()
+            ref_model = DDP(deepcopy(model), process_group=gloo_pg)
+            model = FSDP(
+                model,
+                sharding_strategy=ss,
+                auto_wrap_policy=always_wrap_policy,
+                process_group=gloo_pg,
+                device_id=torch.device("cpu"),
+            )
+            ref_optim = torch.optim.Adam(ref_model.parameters(), lr=1e-2)
+            optim = torch.optim.Adam(model.parameters(), lr=1e-2)
+            torch.manual_seed(42 + self.rank)
+            inp = torch.randn(2, 2)
+            for _ in range(10):
+                losses = []
+                for _model, _optim in ((ref_model, ref_optim), (model, optim)):
+                    loss = _model(inp, inp).sum()
+                    losses.append(loss)
+                    loss.backward()
+                    _optim.step()
+                    _optim.zero_grad()
+                self.assertEqual(losses[0], losses[1])
+
+    def test_summon_full_params_offload_to_cpu_on_cpu_model(self):
+        """
+        Tests ``summon_full_params(offload_to_cpu=True)`` when the FSDP compute
+        device is already CPU. There, the unsharded ``FlatParameter`` is already
+        on CPU, so ``to_cpu()`` must skip freeing the unsharded storage that
+        ``flat_param`` and its views alias; otherwise the summoned parameters
+        read freed memory.
+        """
+        gloo_pg = dist.new_group(backend="gloo")
+        run_subtests(
+            self,
+            {
+                "sharding_strategy": [
+                    ShardingStrategy.FULL_SHARD,
+                    ShardingStrategy.SHARD_GRAD_OP,
+                ],
+                "use_orig_params": [False, True],
+                "writeback": [False, True],
+            },
+            self._test_summon_full_params_offload_to_cpu_on_cpu_model,
+            gloo_pg,
+        )
+
+    def _test_summon_full_params_offload_to_cpu_on_cpu_model(
+        self,
+        gloo_pg,
+        sharding_strategy: ShardingStrategy,
+        use_orig_params: bool,
+        writeback: bool,
+    ):
+        torch.manual_seed(42)
+        ref_model = MyModel()
+        ref_params = dict(ref_model.named_parameters())
+        model = FSDP(
+            deepcopy(ref_model),
+            sharding_strategy=sharding_strategy,
+            auto_wrap_policy=always_wrap_policy,
+            process_group=gloo_pg,
+            device_id=torch.device("cpu"),
+            use_orig_params=use_orig_params,
+        )
+        cpu = torch.device("cpu")
+        with FSDP.summon_full_params(model, offload_to_cpu=True, writeback=writeback):
+            summoned = dict(model.named_parameters())
+            self.assertEqual(len(summoned), len(ref_params))
+            for name, param in summoned.items():
+                self.assertEqual(param.device, cpu)
+                self.assertEqual(param, ref_params[clean_tensor_name(name)])
+            if writeback:
+                with torch.no_grad():
+                    for param in model.parameters():
+                        param.add_(1.0)
+        for param in model.parameters():
+            self.assertEqual(param.device, cpu)
+        # Re-summon to confirm the exit path resharded correctly and that the
+        # in-place edit was (not) persisted according to `writeback`.
+        delta = 1.0 if writeback else 0.0
+        with FSDP.summon_full_params(model, offload_to_cpu=True):
+            for name, param in model.named_parameters():
+                self.assertEqual(param, ref_params[clean_tensor_name(name)] + delta)
+
+
+class _CurrentAcceleratorMixin:
+    def _rank_device(self, device):
+        return torch.device(torch.device(device).type, self.rank)
+
+    @classmethod
+    def setUpClass(cls):
+        accelerator = torch.accelerator.current_accelerator()
+        if torch.device(cls.device_type) != accelerator:
+            raise unittest.SkipTest(
+                f"FSDP workers use {accelerator}, but this test targets {cls.device_type}"
+            )
+        super().setUpClass()
+
+
+class TestFSDPMiscMultiProcess(_CurrentAcceleratorMixin, FSDPTestContinuous):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @property
     def world_size(self):
         return 2
@@ -89,7 +212,7 @@ class TestFSDPMiscMultiProcess(FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(2)
     @parametrize("use_index", [True, False])
-    def test_fsdp_device_id(self, use_index):
+    def test_fsdp_device_id(self, device, use_index):
         """
         Tests the FSDP ``device_id`` argument:
           - Wrapping a CPU module should move the module to the GPU matching
@@ -99,11 +222,8 @@ class TestFSDPMiscMultiProcess(FSDPTestContinuous):
           - Wrapping a GPU module already on GPU and passing a GPU device
           without specifying a device ID (i.e. ``torch.device("cuda")``) warns
         """
-        dev_id = (
-            torch.accelerator.current_device_index()
-            if use_index
-            else torch.device(device_type, torch.accelerator.current_device_index())
-        )
+        device = self._rank_device(device)
+        dev_id = device.index if use_index else device
 
         def _check_device_matches(module, device_id):
             """Checks that the ``FlatParameter``s in ``module`` have device
@@ -118,10 +238,10 @@ class TestFSDPMiscMultiProcess(FSDPTestContinuous):
             self.assertEqual(1, len(devices))
             found_device = devices.pop()
             if use_index and not isinstance(device_id, torch.device):
-                device = torch.device(device_type, device_id)
+                expected = torch.device(device.type, device_id)
             else:
-                device = device_id
-            self.assertEqual(found_device, device)
+                expected = device_id
+            self.assertEqual(found_device, expected)
 
         # Check that FSDP parameters are moved to `device_id` for a CPU module
         nested_wrapped_module = NestedWrappedModule.init(
@@ -150,15 +270,16 @@ class TestFSDPMiscMultiProcess(FSDPTestContinuous):
                 self.process_group,
                 FSDPInitMode.RECURSIVE,
                 DEVICEInitMode.DEVICE_BEFORE,
-                fsdp_kwargs={"device_id": torch.device(device_type)},
+                fsdp_kwargs={"device_id": torch.device(device.type)},
             )
         _check_device_matches(
             nested_wrapped_module,
-            torch.device(device_type, torch.accelerator.current_device_index()),
+            device,
         )
 
     @skip_if_lt_x_gpu(2)
-    def test_fsdp_zero2_eval_with_prefetch(self):
+    def test_fsdp_zero2_eval_with_prefetch(self, device):
+        device = self._rank_device(device)
         # Test FSDP validation with SHARD_GRAD_OP and forward_prefetch
 
         class Mnist(nn.Module):
@@ -189,8 +310,8 @@ class TestFSDPMiscMultiProcess(FSDPTestContinuous):
                 loss = torch.nn.functional.cross_entropy(output, y)
                 return loss
 
-        model = Mnist().to(device=device_type)
-        model1 = Mnist().to(device=device_type)
+        model = Mnist().to(device=device)
+        model1 = Mnist().to(device=device)
         model1.load_state_dict(model.state_dict())
         fsdp_model = FSDP(
             model,
@@ -208,17 +329,17 @@ class TestFSDPMiscMultiProcess(FSDPTestContinuous):
 
         seed = self.rank + 20231010
         torch.manual_seed(seed)
-        torch.get_device_module(device_type).manual_seed(seed)
+        torch.get_device_module(device).manual_seed(seed)
 
         losses = []
         grads = []
         for i in range(5):
-            x = torch.randn(8, 1, 28, 28, device=device_type).requires_grad_()
-            y = torch.randint(low=0, high=9, size=(8,), device=device_type)
+            x = torch.randn(8, 1, 28, 28, device=device).requires_grad_()
+            y = torch.randint(low=0, high=9, size=(8,), device=device)
             for model, opt in ((fsdp_model, fsdp_opt), (ddp_model, ddp_opt)):
                 seed = self.rank + i
                 torch.manual_seed(seed)
-                torch.get_device_module(device_type).manual_seed(seed)
+                torch.get_device_module(device).manual_seed(seed)
                 loss = model(x, y).sum()
                 losses.append(loss)
                 loss.backward()
@@ -240,8 +361,8 @@ class TestFSDPMiscMultiProcess(FSDPTestContinuous):
             fsdp_model.eval()
             ddp_model.eval()
             for _ in range(5):
-                x = torch.randn(8, 1, 28, 28, device=device_type).requires_grad_()
-                y = torch.randint(low=0, high=9, size=(8,), device=device_type)
+                x = torch.randn(8, 1, 28, 28, device=device).requires_grad_()
+                y = torch.randint(low=0, high=9, size=(8,), device=device)
                 fsdp_loss = fsdp_model(x, y)
                 ddp_loss = ddp_model(x, y)
                 if not torch.allclose(fsdp_loss, ddp_loss):
@@ -252,12 +373,12 @@ class TestFSDPMiscMultiProcess(FSDPTestContinuous):
         fsdp_model.train()
         ddp_model.train()
         for i in range(5):
-            x = torch.randn(8, 1, 28, 28, device=device_type).requires_grad_()
-            y = torch.randint(low=0, high=9, size=(8,), device=device_type)
+            x = torch.randn(8, 1, 28, 28, device=device).requires_grad_()
+            y = torch.randint(low=0, high=9, size=(8,), device=device)
             for model, opt in ((fsdp_model, fsdp_opt), (ddp_model, ddp_opt)):
                 seed = self.rank + i
                 torch.manual_seed(seed)
-                torch.get_device_module(device_type).manual_seed(seed)
+                torch.get_device_module(device).manual_seed(seed)
                 loss = model(x, y).sum()
                 losses.append(loss)
                 loss.backward()
@@ -278,7 +399,10 @@ class TestFSDPMiscMultiProcess(FSDPTestContinuous):
     @skip_if_lt_x_gpu(2)
     @parametrize("use_second_layer", [True, False])
     @parametrize("sharding_strategy", [ShardingStrategy.NO_SHARD, None])
-    def test_fsdp_module_no_compute_grad(self, use_second_layer, sharding_strategy):
+    def test_fsdp_module_no_compute_grad(
+        self, device, use_second_layer, sharding_strategy
+    ):
+        device = self._rank_device(device)
         # When use_second_layer=True, b is involved in forward computation but does
         # not receive grad in backward. Otherwise, b is not involved in forward
         # computation.
@@ -298,12 +422,12 @@ class TestFSDPMiscMultiProcess(FSDPTestContinuous):
                     return out1
 
         fsdp = FSDP(
-            MyModel().to(device=device_type),
+            MyModel().to(device=device),
             sharding_strategy=sharding_strategy,
             auto_wrap_policy=always_wrap_policy,
         )
-        x = torch.randn(10, 10, device=device_type)
-        y = torch.randn(10, 10, device=device_type)
+        x = torch.randn(10, 10, device=device)
+        y = torch.randn(10, 10, device=device)
         for _ in range(4):
             if use_second_layer:
                 a, _ = fsdp(x, y)
@@ -319,7 +443,8 @@ class TestFSDPMiscMultiProcess(FSDPTestContinuous):
             self.assertIsNone(b_grad)
 
     @skip_if_lt_x_gpu(2)
-    def test_fsdp_not_all_outputs_used_in_loss(self):
+    def test_fsdp_not_all_outputs_used_in_loss(self, device):
+        device = self._rank_device(device)
         self.run_subtests(
             {
                 "sharding_strategy": [
@@ -329,10 +454,11 @@ class TestFSDPMiscMultiProcess(FSDPTestContinuous):
                 ]
             },
             self._test_fsdp_not_all_outputs_used_in_loss,
+            device,
         )
 
     def _test_fsdp_not_all_outputs_used_in_loss(
-        self, sharding_strategy: ShardingStrategy
+        self, device, sharding_strategy: ShardingStrategy
     ):
         class MyModule(nn.Module):
             def __init__(self) -> None:
@@ -362,7 +488,7 @@ class TestFSDPMiscMultiProcess(FSDPTestContinuous):
                     torch.testing.assert_close(p1, p2)
 
         fsdp_ctor = functools.partial(FSDP, sharding_strategy=sharding_strategy)
-        m = MyModule().to(device=device_type)
+        m = MyModule().to(device=device)
         m_local = deepcopy(m)
         local_m = m_local
         prev_params = [p.clone() for p in m_local.parameters()]
@@ -375,7 +501,7 @@ class TestFSDPMiscMultiProcess(FSDPTestContinuous):
         opt_local = torch.optim.SGD(local_m.parameters(), lr=1e-3)
 
         for i in range(6):
-            t = torch.ones(4, device=device_type)
+            t = torch.ones(4, device=device)
             a, b = m(t)
             local_a, local_b = local_m(t)
             if i < 2:
@@ -409,9 +535,10 @@ class TestFSDPMiscMultiProcess(FSDPTestContinuous):
         dist.barrier()
 
     @skip_if_lt_x_gpu(2)
-    def test_fsdp_optim_overlap_no_use_orig_params_error(self):
+    def test_fsdp_optim_overlap_no_use_orig_params_error(self, device):
+        device = self._rank_device(device)
         fsdp_overlap = FSDP(
-            MyModel().to(device=device_type),
+            MyModel().to(device=device),
             auto_wrap_policy=always_wrap_policy,
             use_orig_params=False,
         )
@@ -424,27 +551,28 @@ class TestFSDPMiscMultiProcess(FSDPTestContinuous):
             register_hook=False,
         )
 
-        inp = torch.randn(10, 10, device=device_type)
+        inp = torch.randn(10, 10, device=device)
         with self.assertRaisesRegex(
             RuntimeError, "only supported with use_orig_params=True"
         ):
             fsdp_overlap(inp, inp)
 
     @skip_if_lt_x_gpu(2)
-    def test_fsdp_optimizer_overlap(self):
+    def test_fsdp_optimizer_overlap(self, device):
+        device = self._rank_device(device)
         torch.manual_seed(0)
         for cpu_offload in [True, False]:
             offload = CPUOffload(offload_params=cpu_offload)
-            model = MyModel().to(device=device_type)
+            model = MyModel().to(device=device)
             model_overlap = deepcopy(model)
             fsdp = FSDP(
-                model.to(device=device_type),
+                model.to(device=device),
                 auto_wrap_policy=always_wrap_policy,
                 use_orig_params=True,
                 cpu_offload=offload,
             )
             fsdp_overlap = FSDP(
-                model_overlap.to(device=device_type),
+                model_overlap.to(device=device),
                 auto_wrap_policy=always_wrap_policy,
                 use_orig_params=True,
                 cpu_offload=offload,
@@ -474,7 +602,7 @@ class TestFSDPMiscMultiProcess(FSDPTestContinuous):
                 ]
 
             for i in range(6):
-                inp = torch.randn(2, 2, device=device_type)
+                inp = torch.randn(2, 2, device=device)
                 with torch.no_grad():
                     inp_clone = inp.clone()
                 fsdp(inp, inp).sum().backward()
@@ -538,107 +666,13 @@ class TestFSDPMiscMultiProcess(FSDPTestContinuous):
                     ]
 
     @skip_if_lt_x_gpu(2)
-    def test_fsdp_cpu_training(self):
-        """Tests FSDP training on CPU."""
-        gloo_pg = dist.new_group(backend="gloo")
-        for ss in [
-            ShardingStrategy.NO_SHARD,
-            ShardingStrategy.FULL_SHARD,
-            ShardingStrategy.SHARD_GRAD_OP,
-        ]:
-            torch.manual_seed(42)
-            model = MyModel()
-            ref_model = DDP(deepcopy(model), process_group=gloo_pg)
-            model = FSDP(
-                model,
-                sharding_strategy=ss,
-                auto_wrap_policy=always_wrap_policy,
-                process_group=gloo_pg,
-                device_id=torch.device("cpu"),
-            )
-            ref_optim = torch.optim.Adam(ref_model.parameters(), lr=1e-2)
-            optim = torch.optim.Adam(model.parameters(), lr=1e-2)
-            torch.manual_seed(42 + self.rank)
-            inp = torch.randn(2, 2)
-            for _ in range(10):
-                losses = []
-                for _model, _optim in ((ref_model, ref_optim), (model, optim)):
-                    loss = _model(inp, inp).sum()
-                    losses.append(loss)
-                    loss.backward()
-                    _optim.step()
-                    _optim.zero_grad()
-                self.assertEqual(losses[0], losses[1])
-
-    @skip_if_lt_x_gpu(2)
-    def test_summon_full_params_offload_to_cpu_on_cpu_model(self):
-        """
-        Tests ``summon_full_params(offload_to_cpu=True)`` when the FSDP compute
-        device is already CPU. There, the unsharded ``FlatParameter`` is already
-        on CPU, so ``to_cpu()`` must skip freeing the unsharded storage that
-        ``flat_param`` and its views alias; otherwise the summoned parameters
-        read freed memory.
-        """
-        gloo_pg = dist.new_group(backend="gloo")
-        self.run_subtests(
-            {
-                "sharding_strategy": [
-                    ShardingStrategy.FULL_SHARD,
-                    ShardingStrategy.SHARD_GRAD_OP,
-                ],
-                "use_orig_params": [False, True],
-                "writeback": [False, True],
-            },
-            self._test_summon_full_params_offload_to_cpu_on_cpu_model,
-            gloo_pg,
-        )
-
-    def _test_summon_full_params_offload_to_cpu_on_cpu_model(
-        self,
-        gloo_pg,
-        sharding_strategy: ShardingStrategy,
-        use_orig_params: bool,
-        writeback: bool,
-    ):
-        torch.manual_seed(42)
-        ref_model = MyModel()
-        ref_params = dict(ref_model.named_parameters())
-        model = FSDP(
-            deepcopy(ref_model),
-            sharding_strategy=sharding_strategy,
-            auto_wrap_policy=always_wrap_policy,
-            process_group=gloo_pg,
-            device_id=torch.device("cpu"),
-            use_orig_params=use_orig_params,
-        )
-        cpu = torch.device("cpu")
-        with FSDP.summon_full_params(model, offload_to_cpu=True, writeback=writeback):
-            summoned = dict(model.named_parameters())
-            self.assertEqual(len(summoned), len(ref_params))
-            for name, param in summoned.items():
-                self.assertEqual(param.device, cpu)
-                self.assertEqual(param, ref_params[clean_tensor_name(name)])
-            if writeback:
-                with torch.no_grad():
-                    for param in model.parameters():
-                        param.add_(1.0)
-        for param in model.parameters():
-            self.assertEqual(param.device, cpu)
-        # Re-summon to confirm the exit path resharded correctly and that the
-        # in-place edit was (not) persisted according to `writeback`.
-        delta = 1.0 if writeback else 0.0
-        with FSDP.summon_full_params(model, offload_to_cpu=True):
-            for name, param in model.named_parameters():
-                self.assertEqual(param, ref_params[clean_tensor_name(name)] + delta)
-
-    @skip_if_lt_x_gpu(2)
-    def test_fsdp_cpu_init_stays_on_cpu(self):
+    def test_fsdp_cpu_init_stays_on_cpu(self, device):
         # Move me to MT test once warning logging and backward collective issue
         # is resolved.
         """Tests that passing a CPU module to FSDP preserves that the wrapped
         module is on CPU after FSDP initialization, albeit after logging a
         warning, and that FSDP moves CPU input to GPU before the forward."""
-        torch.accelerator.set_device_index(self.rank)
+        device = self._rank_device(device)
         regex = "passed-in `module` is on CPU"
         context = self.assertWarnsRegex(
             expected_warning=UserWarning, expected_regex=regex
@@ -653,7 +687,7 @@ class TestFSDPMiscMultiProcess(FSDPTestContinuous):
         devices = {p.device for p in fsdp_model.parameters()}
         self.assertEqual(1, len(devices))
         self.assertEqual(torch.device("cpu"), devices.pop())
-        fsdp_model = fsdp_model.to(device=device_type)
+        fsdp_model = fsdp_model.to(device=device)
         # Ensure fwd + backward can be performed after moving to CUDA.
         # CPU input also tests that input is correctly moved to appropriate
         # CUDA device.
@@ -661,13 +695,14 @@ class TestFSDPMiscMultiProcess(FSDPTestContinuous):
         fsdp_model(*inp).sum().backward()
 
     @skip_if_lt_x_gpu(2)
-    def test_cpu_init_with_sync_module_states(self):
+    def test_cpu_init_with_sync_module_states(self, device):
         """
         Tests that passing ``sync_module_states=True`` raises an error for
         a CPU module since the synchronization requires GPU communication,
         while additionally passing ``device_id`` does not raise an error, even
         when the model has CPU buffers.
         """
+        device = self._rank_device(device)
 
         def init_nested_wrapped_module():
             return NestedWrappedModule.init(
@@ -698,26 +733,34 @@ class TestFSDPMiscMultiProcess(FSDPTestContinuous):
             nested_wrapped_module,
             self.process_group,
             auto_wrap_policy=ModuleWrapPolicy({nn.Linear}),
-            device_id=torch.accelerator.current_device_index(),
+            device_id=device.index,
             sync_module_states=True,
         )
         # Each rank's buffers should be 0s since rank 0 is the source, and they
         # should be on GPU since we specified `device_id`
         self.assertEqual(
             nested_wrapped_module.buf.device,
-            torch.device(device_type, torch.accelerator.current_device_index()),
+            device,
         )
         self.assertEqual(nested_wrapped_module.buf, torch.zeros((2, 2)))
         self.assertEqual(
             nested_wrapped_module.module.module[0].buf.device,
-            torch.device(device_type, torch.accelerator.current_device_index()),
+            device,
         )
         self.assertEqual(
             nested_wrapped_module.module.module[0].buf, torch.zeros((3, 2))
         )
 
 
-class TestFSDPMiscMultiThread(FSDPTestMultiThread):
+class _FSDPMiscThreadedTest(_CurrentAcceleratorMixin, FSDPTestMultiThread):
+    def perThreadSetUp(self):
+        super().perThreadSetUp()
+        torch.accelerator.set_device_index(self.rank)
+
+
+class TestFSDPMiscMultiThread(_FSDPMiscThreadedTest):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @property
     def world_size(self):
         return 2
@@ -727,7 +770,9 @@ class TestFSDPMiscMultiThread(FSDPTestMultiThread):
         return dist.distributed_c10d._get_default_group()
 
     @skip_if_lt_x_gpu(2)
-    def test_fsdp_namedtuple(self):
+    def test_fsdp_namedtuple(self, device):
+        device = self._rank_device(device)
+
         class MyModule(nn.Module):
             def __init__(self) -> None:
                 super().__init__()
@@ -736,9 +781,9 @@ class TestFSDPMiscMultiThread(FSDPTestMultiThread):
             def forward(self, x):
                 return x
 
-        m = MyModule().to(device=device_type)
+        m = MyModule().to(device=device)
         m = FSDP(m)
-        t = torch.ones(1, device=device_type, requires_grad=True)
+        t = torch.ones(1, device=device, requires_grad=True)
 
         MyOutputType = namedtuple(
             "MyOutputType", ["a", "b", "c", "d"], defaults=(t, t, t, t)
@@ -756,15 +801,17 @@ class TestFSDPMiscMultiThread(FSDPTestMultiThread):
         # https://github.com/pytorch/pytorch/issues/83129
 
     @skip_if_lt_x_gpu(2)
-    def test_device_id_auto_wrap(self):
+    def test_device_id_auto_wrap(self, device):
         """Tests that ``auto_wrap_policy`` propagates ``device_id`` to all
         nested FSDP instances."""
+        device = self._rank_device(device)
         self.run_subtests(
             {"use_callable": [False, True]},
             self._test_device_id_auto_wrap,
+            device,
         )
 
-    def _test_device_id_auto_wrap(self, use_callable: bool):
+    def _test_device_id_auto_wrap(self, device, use_callable: bool):
         module_classes = {TransformerEncoderLayer, TransformerDecoderLayer}
         if use_callable:
             auto_wrap_policy = functools.partial(
@@ -775,7 +822,7 @@ class TestFSDPMiscMultiThread(FSDPTestMultiThread):
             auto_wrap_policy = ModuleWrapPolicy(module_classes)
         fsdp_kwargs = {
             "auto_wrap_policy": auto_wrap_policy,
-            "device_id": torch.accelerator.current_device_index(),
+            "device_id": device.index,
         }
         fsdp_model = TransformerWithSharedParams.init(
             self.process_group,
@@ -786,21 +833,23 @@ class TestFSDPMiscMultiThread(FSDPTestMultiThread):
         for fsdp_module in FSDP.fsdp_modules(fsdp_model):
             self.assertEqual(
                 fsdp_module.compute_device,
-                torch.device(device_type, torch.accelerator.current_device_index()),
+                device,
             )
 
     @skip_if_lt_x_gpu(2)
-    def test_fsdp_device_id_cpu_offload(self):
+    def test_fsdp_device_id_cpu_offload(self, device):
         """
         Tests FSDP when specifying both ``device_id`` and parameter CPU
         offloading.
         """
+        device = self._rank_device(device)
         self.run_subtests(
             {"use_orig_params": [False, True]},
             self._test_fsdp_device_id_cpu_offload,
+            device,
         )
 
-    def _test_fsdp_device_id_cpu_offload(self, use_orig_params: bool):
+    def _test_fsdp_device_id_cpu_offload(self, device, use_orig_params: bool):
         class MyModel(nn.Module):
             def __init__(self) -> None:
                 super().__init__()
@@ -821,7 +870,7 @@ class TestFSDPMiscMultiThread(FSDPTestMultiThread):
             model,
             auto_wrap_policy=auto_wrap_policy,
             cpu_offload=CPUOffload(offload_params=True),
-            device_id=torch.accelerator.current_device_index(),
+            device_id=device.index,
             use_orig_params=use_orig_params,
         )
         cpu_device = torch.device("cpu")
@@ -829,17 +878,13 @@ class TestFSDPMiscMultiThread(FSDPTestMultiThread):
             self.assertEqual(handle.flat_param.device, cpu_device)
 
     @skip_if_lt_x_gpu(2)
-    def test_module_device_mismatches_device_id(self):
+    def test_module_device_mismatches_device_id(self, device):
         """Tests that specifying a ``device_id`` argument to FSDP for a GPU
         module that does not match the GPU device ID raises an error."""
-        # TODO: override FSDP MT Thread _run to set this instead of here for
-        # every test.
-        torch.accelerator.set_device_index(self.rank)
+        device = self._rank_device(device)
 
         context = (
-            self.assertRaisesRegex(
-                ValueError, f"{device_type}:{self.rank} vs {device_type}:0"
-            )
+            self.assertRaisesRegex(ValueError, f"{device} vs {device.type}:0")
             if self.rank != 0
             else nullcontext()
         )
@@ -856,32 +901,30 @@ class TestFSDPMiscMultiThread(FSDPTestMultiThread):
             )
 
     @skip_if_lt_x_gpu(2)
-    def test_cpu_gpu_module(self):
+    def test_cpu_gpu_module(self, device):
         """Tests a CPU + GPU module supported if device_id is passed
         in, errors if device_id is not.
         """
-        torch.accelerator.set_device_index(self.rank)
+        device = self._rank_device(device)
 
         class CPUGPUModule(nn.Module):
             def __init__(self) -> None:
                 super().__init__()
-                self.a = nn.Linear(1, 1).to(device=device_type)
+                self.a = nn.Linear(1, 1).to(device=device)
                 self.b = nn.Linear(1, 1)
 
         cpu_gpu = CPUGPUModule()
-        fsdp = FSDP(cpu_gpu, device_id=torch.accelerator.current_device_index())
+        fsdp = FSDP(cpu_gpu, device_id=device.index)
         for param in fsdp.parameters():
-            self.assertEqual(
-                param.device, torch.device(torch.accelerator.current_device_index())
-            )
+            self.assertEqual(param.device, device)
 
         # without device_id, we hit an error
         with self.assertRaisesRegex(RuntimeError, "please pass in device_id"):
             FSDP(CPUGPUModule())
 
     @skip_if_lt_x_gpu(2)
-    def test_fsdp_ignored_module_meta(self):
-        torch.accelerator.set_device_index(self.rank)
+    def test_fsdp_ignored_module_meta(self, device):
+        device = self._rank_device(device)
 
         class CPUGPUModule(nn.Module):
             def __init__(self) -> None:
@@ -891,7 +934,7 @@ class TestFSDPMiscMultiThread(FSDPTestMultiThread):
 
         with torch.device("meta"):
             m = CPUGPUModule()
-        m = FSDP(m, device_id=self.rank, ignored_modules=[m.a], use_orig_params=True)
+        m = FSDP(m, device_id=device.index, ignored_modules=[m.a], use_orig_params=True)
         meta_device = torch.device("meta")
         self.assertEqual(meta_device, next(m.a.parameters()).device)
 
@@ -900,17 +943,17 @@ class TestFSDPMiscMultiThread(FSDPTestMultiThread):
             m = CPUGPUModule()
         m = FSDP(
             m,
-            device_id=torch.accelerator.current_device_index(),
+            device_id=device.index,
             ignored_modules=[m.a],
             use_orig_params=True,
-            param_init_fn=lambda m: m.to_empty(
-                device=torch.accelerator.current_device_index(), recurse=False
-            ),
+            param_init_fn=lambda m: m.to_empty(device=device, recurse=False),
         )
         self.assertEqual(meta_device, next(m.a.parameters()).device)
 
     @skip_if_lt_x_gpu(2)
-    def test_fsdp_device_id_no_move_ignored_params_and_bufs(self):
+    def test_fsdp_device_id_no_move_ignored_params_and_bufs(self, device):
+        device = self._rank_device(device)
+
         class CPUGPUModule(nn.Module):
             def __init__(self) -> None:
                 super().__init__()
@@ -919,25 +962,26 @@ class TestFSDPMiscMultiThread(FSDPTestMultiThread):
                 self.a.buf = torch.nn.Buffer(torch.ones(1))
 
         m = CPUGPUModule()
-        m = FSDP(m, device_id=self.rank, ignored_modules=[m.a], use_orig_params=True)
+        m = FSDP(m, device_id=device.index, ignored_modules=[m.a], use_orig_params=True)
         ignored_params = m.a.parameters()
         ignored_bufs = m.a.buffers()
         for t in chain(ignored_params, ignored_bufs):
             self.assertEqual(torch.device("cpu"), t.device)
 
     @skip_if_lt_x_gpu(2)
-    def test_multigpu_module(self):
+    def test_multigpu_module(self, device):
         """
         Module on multiple GPUs wrapped in FSDP should raise an error.
         """
+        device = self._rank_device(device)
 
         class MultiGPUModule(nn.Module):
             def __init__(self, rank):
                 super().__init__()
                 self.rank = rank
-                self.a = nn.Linear(1, 1).to(torch.device(device_type, self.rank))
+                self.a = nn.Linear(1, 1).to(device)
                 self.b = nn.Linear(1, 1).to(
-                    torch.device(device_type, (self.rank + 1) % dist.get_world_size())
+                    torch.device(device.type, (self.rank + 1) % dist.get_world_size())
                 )
 
         with self.assertRaisesRegex(
@@ -946,33 +990,31 @@ class TestFSDPMiscMultiThread(FSDPTestMultiThread):
             FSDP(MultiGPUModule(self.rank))
 
     @skip_if_lt_x_gpu(2)
-    def test_no_params(self):
+    def test_no_params(self, device):
         """
         Test that device_id and cpu init work if module has no params
         (they are effective noops, but ensure FSDP does not assume module
         has parameters during init)
         """
-        # TODO: override FSDP MT Thread _run to set this instead of here for
-        # every test.
-        torch.accelerator.set_device_index(self.rank)
+        device = self._rank_device(device)
         # Test CPU
         no_params = nn.ReLU()
         FSDP(no_params)
         # Test CUDA
-        no_params = nn.ReLU().to(device=device_type)
+        no_params = nn.ReLU().to(device=device)
         FSDP(no_params)
         # Test CPU + device_id
         no_params = nn.ReLU()
-        FSDP(no_params, device_id=torch.accelerator.current_device_index())
+        FSDP(no_params, device_id=device.index)
         # For modules with no params, wrong device_id will raise error about
         # inconsistency between compute_device and device_id, since compute_device
-        # is computed as torch.cuda.current_device when there are no params.
-        no_params = nn.ReLU().to(device=device_type)
+        # is inferred from the current device when there are no parameters.
+        no_params = nn.ReLU().to(device=device)
         context = (
             (
                 self.assertRaisesRegex(
                     ValueError,
-                    f"Inconsistent.*{device_type}:{self.rank} vs {device_type}:0",
+                    f"Inconsistent.*{device} vs {device.type}:0",
                 )
             )
             if self.rank != 0
@@ -982,22 +1024,23 @@ class TestFSDPMiscMultiThread(FSDPTestMultiThread):
             FSDP(no_params, device_id=0)
 
     @skip_if_lt_x_gpu(2)
-    def test_fsdp_same_model_across_ranks(self):
+    def test_fsdp_same_model_across_ranks(self, device):
         """
         FSDP broadcasts model from rank 0 to ensure it starts off with the same
         values.
         """
+        device = self._rank_device(device)
 
         class MyModel(nn.Module):
             def __init__(self, rank):
                 super().__init__()
                 # Seed via rank to make model different across ranks
                 torch.manual_seed(rank)
-                torch.get_device_module(device_type).manual_seed(rank)
+                torch.get_device_module(device).manual_seed(rank)
                 self.lin = nn.Linear(10, 10, bias=False)
                 self.buffer = nn.Buffer(torch.ones(1) * rank)
 
-        m = MyModel(self.rank).to(device=device_type)
+        m = MyModel(self.rank).to(device=device)
         _assert_module_states(
             m, process_group=self.process_group, assert_fn=self.assertNotEqual
         )
@@ -1016,7 +1059,7 @@ class TestFSDPMiscMultiThread(FSDPTestMultiThread):
         # Passing sync_module_states into FSDP makes model the same during init.
         fsdp = FSDP(
             m,
-            device_id=torch.accelerator.current_device_index(),
+            device_id=device.index,
             sync_module_states=True,
         )
         with fsdp.summon_full_params(fsdp):
@@ -1026,11 +1069,12 @@ class TestFSDPMiscMultiThread(FSDPTestMultiThread):
 
     @unittest.skipIf(IS_LINUX, "https://github.com/pytorch/pytorch/issues/105024")
     @skip_if_lt_x_gpu(2)
-    def test_homogeneous_attributes(self):
+    def test_homogeneous_attributes(self, device):
         """
         Tests that passing heterogeneous values for attributes designated as
         homogeneous raises an error.
         """
+        device = self._rank_device(device)
         # Manually construct this list but verify against the global list of
         # homogeneous attribute names
         all_attr_name_and_values = [
@@ -1049,9 +1093,12 @@ class TestFSDPMiscMultiThread(FSDPTestMultiThread):
         self.run_subtests(
             {"attr_name_and_values": all_attr_name_and_values},
             self._test_homogeneous_attributes,
+            device,
         )
 
-    def _test_homogeneous_attributes(self, attr_name_and_values: tuple[str, Any, Any]):
+    def _test_homogeneous_attributes(
+        self, device, attr_name_and_values: tuple[str, Any, Any]
+    ):
         model = NestedWrappedModule.init(
             self.process_group,
             FSDPInitMode.NO_FSDP,
@@ -1074,16 +1121,16 @@ class TestFSDPMiscMultiThread(FSDPTestMultiThread):
         with self.assertRaisesRegex(
             ValueError, f"Expects one homogeneous value for {attr_name}"
         ):
-            inp = fsdp_model.module.get_input(torch.device(device_type))
+            inp = fsdp_model.module.get_input(device)
             fsdp_model(*inp)
 
     @unittest.skipIf(IS_LINUX, "https://github.com/pytorch/pytorch/issues/137948")
     @skip_if_lt_x_gpu(2)
-    def test_fsdp_unsupported_module_cls(self):
+    def test_fsdp_unsupported_module_cls(self, device):
         regex = r"FSDP will not all-gather parameters for containers that do not implement forward"
         model = nn.ModuleList([MLP(8, torch.device("cpu")) for _ in range(3)])
         with self.assertWarnsRegex(UserWarning, regex):
-            FSDP(model, device_id=device_type)
+            FSDP(model, device_id=torch.device(device).type)
         model = nn.ModuleDict(
             {"1": MLP(8, torch.device("cpu")), "2": MLP(8, torch.device("cpu"))}
         )
@@ -1091,24 +1138,27 @@ class TestFSDPMiscMultiThread(FSDPTestMultiThread):
             FSDP(model)
 
 
-class TestFSDPMiscWorldSize1(FSDPTestMultiThread):
+class TestFSDPMiscWorldSize1(_FSDPMiscThreadedTest):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @property
     def world_size(self) -> int:
         return 1
 
     @skip_if_lt_x_gpu(1)
-    def test_world_size_1_sharding_strategy_warning(self):
+    def test_world_size_1_sharding_strategy_warning(self, device):
         """
         Tests that FSDP issues a warning when it switches to using ``NO_SHARD``
         when the world size is 1.
         """
+        device = self._rank_device(device)
         warning_prefix = "FSDP is switching to use `NO_SHARD` instead of"
         # If the user already passes `NO_SHARD`, then there should not be a
         # warning
         with warnings.catch_warnings(record=True) as w:
             warnings.simplefilter("always")  # trigger all warnings
             FSDP(
-                nn.Linear(3, 3).to(device=device_type),
+                nn.Linear(3, 3).to(device=device),
                 sharding_strategy=ShardingStrategy.NO_SHARD,
             )
             for warning in w:
@@ -1125,28 +1175,29 @@ class TestFSDPMiscWorldSize1(FSDPTestMultiThread):
         )
         with self.assertWarnsRegex(UserWarning, expected_regex_full_shard):
             FSDP(
-                nn.Linear(3, 3).to(device=device_type),
+                nn.Linear(3, 3).to(device=device),
                 sharding_strategy=ShardingStrategy.FULL_SHARD,
             )
         with self.assertWarnsRegex(UserWarning, expected_regex_full_shard):
-            FSDP(nn.Linear(3, 3).to(device=device_type))
+            FSDP(nn.Linear(3, 3).to(device=device))
         # - Pass `SHARD_GRAD_OP`
         expected_regex_shard_grad_op = (
             warning_prefix + " " + str(ShardingStrategy.SHARD_GRAD_OP) + warning_suffix
         )
         with self.assertWarnsRegex(UserWarning, expected_regex_shard_grad_op):
             FSDP(
-                nn.Linear(3, 3).to(device=device_type),
+                nn.Linear(3, 3).to(device=device),
                 sharding_strategy=ShardingStrategy.SHARD_GRAD_OP,
             )
 
     @skip_if_lt_x_gpu(1)
-    def test_training_device_mismatch_errors(self):
+    def test_training_device_mismatch_errors(self, device):
         """
         Tests that, when training starts, if FSDP parameters are not on the
         expected device, then an informative error is raised. This applies for
         both no parameter CPU offloading and parameter CPU offloading.
         """
+        device = self._rank_device(device)
         # Incorrectly not moving from CPU -> GPU
         model = torch.nn.Linear(10, 10)
         fsdp_model = FSDP(model)
@@ -1154,35 +1205,37 @@ class TestFSDPMiscWorldSize1(FSDPTestMultiThread):
         with self.assertRaisesRegex(
             RuntimeError,
             "An FSDP-managed module unexpectedly has parameters on cpu. Make "
-            f"sure to move the module to {device_type}:0 before training.",
+            f"sure to move the module to {device} before training.",
         ):
             fsdp_model(inp)
 
         # Incorrectly moving from CPU -> GPU
         model = torch.nn.Linear(10, 10)
         fsdp_model = FSDP(model, cpu_offload=CPUOffload(offload_params=True))
-        fsdp_model.to(torch.device(device_type))
+        fsdp_model.to(device)
         inp = torch.randn((2, 10))
         with self.assertRaisesRegex(
             RuntimeError,
             "An FSDP-managed module with parameter CPU offloading enabled has "
-            f"parameters on {device_type}:0. Make sure to not move the module from "
+            f"parameters on {device}. Make sure to not move the module from "
             "CPU when offloading parameters.",
         ):
             fsdp_model(inp)
 
     @skip_if_lt_x_gpu(2)
-    def test_unsafe_setattr(self):
+    def test_unsafe_setattr(self, device):
         """
         Tests that the environment variable for using unsafe setattr gates as
         expected.
         """
+        device = self._rank_device(device)
         self.run_subtests(
             {"use_orig_params": [False, True]},
             self._test_unsafe_setattr,
+            device,
         )
 
-    def _test_unsafe_setattr(self, use_orig_params: bool):
+    def _test_unsafe_setattr(self, device, use_orig_params: bool):
         called_setattr_override = False
 
         class SetattrLinear(nn.Module):
@@ -1202,16 +1255,16 @@ class TestFSDPMiscWorldSize1(FSDPTestMultiThread):
 
         # Construct FSDP module without changing any environment variables and
         # run forward, which triggers both unsharded and sharded view setting
-        module = SetattrLinear(5, 5, torch.device(device_type))
+        module = SetattrLinear(5, 5, device)
         fsdp_module = FSDP(module, use_orig_params=use_orig_params)
-        inp = torch.randn((8, 5), device=torch.device(device_type))
+        inp = torch.randn((8, 5), device=device)
         called_setattr_override = False
         fsdp_module(inp)
         self.assertTrue(called_setattr_override)
 
         # Repeat with unsafe setattr explicitly enabled
         os.environ[_FSDP_USE_UNSAFE_SETATTR] = "1"
-        module = SetattrLinear(5, 5, torch.device(device_type))
+        module = SetattrLinear(5, 5, device)
         fsdp_module = FSDP(module, use_orig_params=use_orig_params)
         called_setattr_override = False
         fsdp_module(inp)
@@ -1219,15 +1272,22 @@ class TestFSDPMiscWorldSize1(FSDPTestMultiThread):
 
         # Repeat with unsafe setattr explicitly disabled
         os.environ[_FSDP_USE_UNSAFE_SETATTR] = "0"
-        module = SetattrLinear(5, 5, torch.device(device_type))
+        module = SetattrLinear(5, 5, device)
         fsdp_module = FSDP(module, use_orig_params=use_orig_params)
         called_setattr_override = False
         fsdp_module(inp)
         self.assertTrue(called_setattr_override)
 
 
-instantiate_parametrized_tests(TestFSDPMiscMultiThread)
-instantiate_parametrized_tests(TestFSDPMiscMultiProcess)
+instantiate_device_type_tests(
+    TestFSDPMiscMultiProcess, globals(), except_for=("cpu",), allow_xpu=True
+)
+instantiate_device_type_tests(
+    TestFSDPMiscMultiThread, globals(), except_for=("cpu",), allow_xpu=True
+)
+instantiate_device_type_tests(
+    TestFSDPMiscWorldSize1, globals(), except_for=("cpu",), allow_xpu=True
+)
 
 if __name__ == "__main__":
     run_tests()
