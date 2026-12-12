@@ -720,7 +720,9 @@ void record_function_with_scope_and_debug_handle(
 
 /**
  * addThreadLocalCallback adds a thread local callback to run with
- * RecordFunction, returns handle to use with removeThreadLocalCallback
+ * RecordFunction, returns handle to use with removeCallback. At thread exit,
+ * once the thread's callbacks are gone, it adds nothing and returns a handle
+ * that matches no callback.
  */
 TORCH_API CallbackHandle addThreadLocalCallback(RecordFunctionCallback cb);
 
@@ -731,7 +733,8 @@ TORCH_API CallbackHandle addThreadLocalCallback(RecordFunctionCallback cb);
 TORCH_API bool hasThreadLocalCallbacks();
 
 /**
- * clearThreadLocalCallbacks removes all thread local callbacks
+ * clearThreadLocalCallbacks removes all thread local callbacks. At thread exit,
+ * once they're gone, it does nothing.
  */
 TORCH_API void clearThreadLocalCallbacks();
 
@@ -778,7 +781,8 @@ TORCH_API bool hasCallbacks();
 TORCH_API void clearCallbacks();
 
 /**
- * enableRecordFunction enables RecordFunction thread locally
+ * enableRecordFunction enables RecordFunction thread locally. At thread exit,
+ * once the thread's callbacks are gone, it does nothing.
  */
 TORCH_API void enableRecordFunction(bool enable = true);
 
@@ -823,6 +827,7 @@ struct TORCH_API RecordFunctionTLS {
 
 TORCH_API const RecordFunctionTLS& get_record_function_tls_();
 
+// At thread exit, once the thread's callbacks are gone, this does nothing.
 TORCH_API void set_record_function_tls_(const RecordFunctionTLS& tls);
 
 TORCH_API void set_record_function_seed_for_testing(uint32_t seed);
