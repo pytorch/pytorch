@@ -634,7 +634,6 @@ class TestMultiGPUDevice(TestCase):
             self.assertTrue(e0.query())
             self.assertTrue(e1.query())
 
-    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/5403")
     @deviceCountAtLeast(2)
     def test_caching_pinned_memory_multi_gpu(self, devices):
         device_module = torch.get_device_module(devices[0])
