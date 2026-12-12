@@ -779,7 +779,11 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             (g_ref,) = torch.autograd.grad(torch.tanh(x_ref * w).sum(), x_ref)
             self.assertEqual(g2, g_ref)
 
-        def test_checkpoint_recompute_in_backward(self, device):
+        @parametrize("square_loss", [False, True])
+        @parametrize("graph_partition", [False, True])
+        def test_checkpoint_recompute_in_backward(
+            self, device, square_loss, graph_partition
+        ):
             lin = nn.Linear(64, 64, device=device)
             inner = torch.compile(torch.sin, options={"triton.cudagraphs": False})
 
@@ -792,7 +796,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 x = lin(x) * 2
                 x = checkpoint(block, x, use_reentrant=False)
                 x = checkpoint(block, x, use_reentrant=False)
-                return x.sum()
+                return (x * x).sum() if square_loss else x.sum()
 
             f_c = torch.compile(f, mode="reduce-overhead")
             x = torch.randn(8, 64, device=device, requires_grad=True)
@@ -801,7 +805,8 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 if i == 3:
                     skips = counters["inductor"]["cudagraph_skips"]
                     graphs = self.get_manager().new_graph_id().id
-                (g,) = torch.autograd.grad(f_c(x), x)
+                with config.patch(graph_partition=graph_partition):
+                    (g,) = torch.autograd.grad(f_c(x), x)
                 self.assertEqual(g, g_ref)
             self.assertEqual(counters["inductor"]["cudagraph_skips"], skips)
             self.assertEqual(self.get_manager().new_graph_id().id, graphs + 1)
@@ -820,6 +825,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 bwd(model(x).sum())
                 prev_grad = model.weight.grad
                 model.weight.grad = None
+            self.assertEqual(self.get_manager().path_state, ExecutionState.EXECUTION)
             self.assertEqual(self.get_manager().new_graph_id().id, graphs + 1)
 
         def test_backward_hook_live_outputs_new_generation(self, device):
@@ -833,6 +839,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 y.register_hook(lambda grad: outs.append(g(grad)))
                 y.sum().backward()
                 del outs[:-1]
+            self.assertEqual(self.get_manager().path_state, ExecutionState.EXECUTION)
             self.assertEqual(self.get_manager().new_graph_id().id, graphs + 1)
 
         def test_grad_accumulation_microbatch_numerics(self, device):
