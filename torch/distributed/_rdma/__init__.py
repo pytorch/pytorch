@@ -5,6 +5,7 @@ from enum import IntEnum, IntFlag
 import torch
 
 
+_SYSFS_IB = "/sys/class/infiniband"
 _HAS_BINDINGS = hasattr(torch._C, "_rdma_init")
 
 if _HAS_BINDINGS and not torch._C._rdma_init():
@@ -19,8 +20,10 @@ __all__ = [
     "RdmaError",
     "WCOpcode",
     "WCStatus",
+    "default_gid_index",
     "has_dmabuf",
     "is_available",
+    "nearest_devices",
     "register_cuda_memory",
     "unavailable_reason",
 ]
@@ -181,3 +184,58 @@ def register_cuda_memory(
         return pd.reg_dmabuf_mr(ptr - base, length, ptr, int(fd), int(access))
     finally:
         os.close(int(fd))
+
+
+def _read(path: str) -> str:
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def default_gid_index(ctx: "Context", port: int = 1) -> int:
+    """
+    Return the index of the GID to use on ``port`` of ``ctx``. A RoCE v2 GID
+    comes before a RoCE v1 GID, and a global GID before a link-local GID.
+    """
+    types = os.path.join(_SYSFS_IB, ctx.name, "ports", str(port), "gid_attrs", "types")
+    best, best_score = None, -1
+    for index in range(ctx.query_port(port).gid_tbl_len):
+        gid = ctx.query_gid(port, index)
+        kind = _read(os.path.join(types, str(index))).lower()
+        if gid == bytes(16) or not kind:
+            continue
+        score = (2 if "v2" in kind else 0) + (gid[:2] != b"\xfe\x80")
+        if score > best_score:
+            best, best_score = index, score
+    if best is None:
+        raise RuntimeError(f"{ctx.name} has no GID on port {port}")
+    return best
+
+
+def nearest_devices(
+    device: "torch.device | int | None" = None, port: int = 1
+) -> list[str]:
+    """
+    Return the names of the RDMA devices nearest to the CUDA ``device``. Of
+    the devices with an active ``port``, these are the ones on the NUMA node of
+    the GPU (all of them if none are) that have the fastest port rate.
+    """
+    if not is_available():
+        return []
+    p = torch.cuda.get_device_properties(device)
+    bus = f"{p.pci_domain_id:04x}:{p.pci_bus_id:02x}:{p.pci_device_id:02x}.0"
+    node = _read(f"/sys/bus/pci/devices/{bus}/numa_node")
+    nics = []
+    for dev in get_device_list():
+        root = os.path.join(_SYSFS_IB, dev.name)
+        ports = os.path.join(root, "ports", str(port))
+        if "ACTIVE" not in _read(os.path.join(ports, "state")):
+            continue
+        rate = _read(os.path.join(ports, "rate")).split()
+        numa = _read(os.path.join(root, "device", "numa_node"))
+        nics.append((dev.name, numa, float(rate[0]) if rate else 0.0))
+    local = [nic for nic in nics if nic[1] == node] or nics
+    fastest = max((nic[2] for nic in local), default=0.0)
+    return sorted(name for name, _, rate in local if rate == fastest)
