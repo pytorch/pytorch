@@ -7,19 +7,12 @@ import torch.optim as optim
 from torch.distributed._shard import shard_parameter, sharded_tensor
 from torch.distributed._shard.sharded_optim import ShardedOptimizer
 from torch.distributed._shard.sharding_spec import ChunkShardingSpec
-from torch.testing._internal.common_distributed import (
-    requires_accelerator_dist_backend,
-    skip_if_lt_x_gpu,
-)
-from torch.testing._internal.common_utils import run_tests
-from torch.testing._internal.distributed._tensor.common_dtensor import (
-    DTensorContinuousTestBase,
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
+from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
+from torch.testing._internal.common_utils import HardwareClassification, run_tests
+from torch.testing._internal.distributed._shard.sharded_tensor import (
+    ShardedTensorTestBase,
     with_comms,
-)
-
-
-device_type = (
-    acc.type if (acc := torch.accelerator.current_accelerator(True)) else "cpu"
 )
 
 
@@ -58,7 +51,7 @@ class MyShardedLinear(torch.nn.Module):
             self.linear1.to(rank)
             self.linear2.to(rank)
 
-    def shard_parameter(self):
+    def shard_parameter(self, device_type):
         rowwise_sharding_spec = ChunkShardingSpec(
             dim=0,
             placements=[
@@ -86,13 +79,14 @@ class MyShardedLinear(torch.nn.Module):
         return self.linear2(self.gelu(self.linear1(inp)))
 
 
-class TestShardedOptimizer(DTensorContinuousTestBase):
+class TestShardedOptimizer(ShardedTensorTestBase):
     world_size = 4
+    hw_classification = HardwareClassification.ACCELERATOR
 
-    @with_comms
+    @with_comms(init_rpc=False)
     @skip_if_lt_x_gpu(4)
-    @requires_accelerator_dist_backend(["nccl", "xccl", "privateuse1"])
-    def test_sharded_optim(self):
+    def test_sharded_optim(self, device):
+        device_type = torch.device(device).type
         rowwise_spec = ChunkShardingSpec(
             dim=0,
             placements=[
@@ -150,10 +144,10 @@ class TestShardedOptimizer(DTensorContinuousTestBase):
                 self.assertNotEqual(val, new_val)
                 self.assertEqual(new_val, local_model.param)
 
-    @with_comms
+    @with_comms(init_rpc=False)
     @skip_if_lt_x_gpu(4)
-    @requires_accelerator_dist_backend(["nccl", "xccl", "privateuse1"])
-    def test_named_params_with_sharded_tensor(self):
+    def test_named_params_with_sharded_tensor(self, device):
+        device_type = torch.device(device).type
         rowwise_spec = ChunkShardingSpec(
             dim=0,
             placements=[
@@ -171,7 +165,7 @@ class TestShardedOptimizer(DTensorContinuousTestBase):
         self.assertTrue("sharded_param" in param_keys)
 
         sharded_linear = MyShardedLinear(rank=self.rank).to(device_type)
-        sharded_linear.shard_parameter()
+        sharded_linear.shard_parameter(device_type)
         sharded_linear_params = dict(sharded_linear.named_parameters())
         param_keys = list(sharded_linear_params.keys())
         self.assertEqual(len(param_keys), 4)
@@ -180,6 +174,14 @@ class TestShardedOptimizer(DTensorContinuousTestBase):
         self.assertTrue("linear1.weight" in param_keys)
         self.assertTrue("linear2.weight" in param_keys)
         self.assertFalse("bias" in param_keys)
+
+
+instantiate_device_type_tests(
+    TestShardedOptimizer,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
+)
 
 
 if __name__ == "__main__":
