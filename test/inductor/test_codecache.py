@@ -1893,6 +1893,8 @@ class TestFxGraphCache(TestCase):
     @config.patch({"fx_graph_remote_cache": False})
     @parametrize("device", (GPU_TYPE,))
     @parametrize("dtype", (torch.float16, torch.bfloat16))
+    # Checks the recompile on the int32 guard, which dual_index_dtype_kernels removes.
+    @config.patch(dual_index_dtype_kernels=False)
     def test_cache_load_with_guards_int32_bounds(self, device, dtype):
         """
         Test caching the same graph, but under conditions that introduce guards
