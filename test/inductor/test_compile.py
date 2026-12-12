@@ -702,6 +702,45 @@ class TestStandaloneInductor(TestCase):
         self.assertEqual(asm, "current ptx")
         self.assertEqual(asm_type, "ptx")
 
+    def test_rocm_multiarch_reports_arch_clang_rejects(self):
+        from torch._inductor import rocm_multiarch_utils
+
+        def run(cmd, **kwargs):
+            if "-mcpu=gfx942" in cmd:
+                stderr = "bad operand\n" * 3 + "fatal error: Broken module found\n"
+                raise subprocess.CalledProcessError(1, cmd, stderr=stderr)
+            # clang ends with the output path, the bundler with --output=<path>
+            with open(cmd[-1].removeprefix("--output="), "w"):
+                pass
+
+        with (
+            tempfile.TemporaryDirectory() as tmp_dir,
+            mock.patch.object(
+                rocm_multiarch_utils, "get_rocm_compiler", return_value="clang"
+            ),
+            mock.patch.object(
+                rocm_multiarch_utils, "get_rocm_bundler", return_value="bundler"
+            ),
+            mock.patch.object(rocm_multiarch_utils.subprocess, "run", side_effect=run),
+            self.assertLogs(rocm_multiarch_utils.log, "WARNING") as logs,
+        ):
+            llvm_ir_path = os.path.join(tmp_dir, "kernel.ll")
+            with open(llvm_ir_path, "w"):
+                pass
+            bundled = rocm_multiarch_utils.compile_multiarch_bundle_from_llvm_ir(
+                llvm_ir_path,
+                os.path.join(tmp_dir, "kernel.hsaco"),
+                ["gfx90a", "gfx942"],
+            )
+
+        self.assertTrue(bundled)
+        clang_error, left_out = logs.output
+        self.assertIn("-mcpu=gfx942", clang_error)
+        self.assertEqual(clang_error.count("bad operand"), 1)
+        self.assertIn("fatal error: Broken module found", clang_error)
+        self.assertIn("not compiled for gfx942", left_out)
+        self.assertIn("only has gfx90a", left_out)
+
     def test_save_gpu_kernel_static_lds_zeroes_cached_shared_mem(self):
         from torch._inductor.runtime.triton_heuristics import CachingAutotuner
 

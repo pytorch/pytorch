@@ -6,6 +6,7 @@ Compile LLVM IR to multi-arch bundles that HIP can load automatically.
 import logging
 import os
 import re
+import shlex
 import subprocess
 
 import torch
@@ -190,7 +191,10 @@ def compile_llvm_ir_to_code_object(
 
         return True
 
-    except subprocess.CalledProcessError:
+    except subprocess.CalledProcessError as e:
+        # The IR verifier repeats its message for every use: keep each line once.
+        stderr = "\n".join(dict.fromkeys(e.stderr.splitlines()))
+        log.warning("%s failed:\n%s", shlex.join(cmd), stderr)
         return False
 
 
@@ -298,6 +302,14 @@ def compile_multiarch_bundle_from_llvm_ir(
 
     if not code_objects:
         return False
+
+    if left_out := [arch for arch in target_archs if arch not in code_objects]:
+        log.warning(
+            "Kernel %s was not compiled for %s: its multi-arch bundle only has %s",
+            kernel_name,
+            ", ".join(left_out),
+            ", ".join(code_objects),
+        )
 
     # Step 2: Bundle all code objects together
     # Uses clang-offload-bundler to create fat binary
