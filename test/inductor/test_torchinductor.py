@@ -16003,11 +16003,10 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         x = torch.randn(64, 64, dtype=torch.float32, device=self.device)
         self.common(fn, (x,))
 
-    @skip_if_device(lambda device: device == GPU_TYPE, "histogramdd only supports cpu")
+    @skip_if_device(
+        lambda device: device not in ("cpu", "cuda"), "histogramdd on CPU and CUDA"
+    )
     def test_kwargs(self):
-        if self.device == GPU_TYPE:
-            raise unittest.SkipTest("histogramdd only supports cpu")
-
         def fn(x, y):
             return torch.histogramdd(
                 x,
@@ -16018,6 +16017,7 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         self.common(
             fn,
             [torch.randn((4, 2)), torch.randn(4)],
+            check_lowp=False,
         )
 
     # Shape padding causes the inputs to all get specialized, so the codegen

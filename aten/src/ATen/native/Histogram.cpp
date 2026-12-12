@@ -1,5 +1,7 @@
 #define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+#include <ATen/MemoryOverlap.h>
 #include <ATen/core/Tensor.h>
+#include <ATen/core/op_registration/adaption.h>
 
 #include <ATen/native/Histogram.h>
 #include <ATen/native/Resize.h>
@@ -31,7 +33,7 @@
 #include <c10/core/DefaultDtype.h>
 #include <c10/util/irange.h>
 
-/* Implements a numpy-like histogramdd function running on cpu
+/* Implements a numpy-like histogramdd function
  * https://numpy.org/doc/stable/reference/generated/numpy.histogramdd.html
  *
  * See the docstr for torch.histogramdd in torch/functional.py for further explanation.
@@ -106,6 +108,11 @@ void histogramdd_check_inputs(const Tensor& input, const TensorList& bins, const
     }
 
     if (weight.has_value()) {
+        // The generated device check skips keyword-only arguments.
+        if (input.is_cuda() || weight->is_cuda()) {
+            std::optional<Device> common_device = input.device();
+            c10::impl::check_and_update_common_device(common_device, weight, "torch.histogramdd", "weight");
+        }
         TORCH_CHECK(input.dtype() == weight.value().dtype(), "torch.histogramdd: if weight tensor is provided,"
                 " input tensor and weight tensor should have the same dtype, but got input(", input.dtype(), ")",
                 ", and weight(", weight.value().dtype(), ")");
@@ -293,6 +300,30 @@ static std::vector<Tensor> allocate_bin_edges_tensors(const Tensor& self) {
     return bin_edges_out;
 }
 
+// Check after resizing: even an initially empty output can alias the input.
+// CUDA writes the edges and zeros the counts before reading the samples.
+static void check_histogram_cuda_out(const Tensor& self, const std::optional<Tensor>& weight,
+        const Tensor& hist, const Tensor& bin_edges, const Tensor& bins = {}) {
+    auto check_overlap = [](const Tensor& a, const Tensor& b) {
+        // For strided views with the same storage, overlap may be indeterminate.
+        TORCH_CHECK(!a.is_alias_of(b) || at::get_overlap_status(a, b) == at::MemOverlapStatus::No,
+                "torch.histogram: unsupported memory overlap with an output tensor");
+    };
+    check_overlap(hist, bin_edges);
+    if (bins.defined()) {
+        check_overlap(hist, bins);
+        if (!bin_edges.is_same(bins)) {
+            check_overlap(bin_edges, bins);
+        }
+    }
+    for (const Tensor* out : {&hist, &bin_edges}) {
+        check_overlap(*out, self);
+        if (weight.has_value()) {
+            check_overlap(*out, *weight);
+        }
+    }
+}
+
 /* Versions of histogramdd in which bins is a Tensor[] defining the sequences of bin edges.
  */
 static Tensor& histogramdd_out(const Tensor& self, TensorList bins,
@@ -300,6 +331,9 @@ static Tensor& histogramdd_out(const Tensor& self, TensorList bins,
         Tensor& hist, TensorList& bin_edges) {
     histogramdd_check_inputs(self, bins, weight);
     histogramdd_prepare_out(self, bins, hist, bin_edges);
+    if (self.is_cuda() && bins.size() == 1) {
+        check_histogram_cuda_out(self, weight, hist, bin_edges[0], bins[0]);
+    }
 
     for (const auto dim : c10::irange(bins.size())) {
         bin_edges[dim].copy_(bins[dim]);
@@ -494,6 +528,9 @@ histogram_out(const Tensor& self, int64_t bin_ct, std::optional<c10::ArrayRef<do
     TensorList bins_out = bin_edges;
 
     histogramdd_prepare_out(reshaped_self, std::vector<int64_t>{bin_ct}, hist, bins_out);
+    if (self.is_cuda()) {
+        check_histogram_cuda_out(self, weight, hist, bin_edges);
+    }
     auto outer_bin_edges = select_outer_bin_edges(reshaped_self, range, 1);
     at::linspace_out(bin_edges, outer_bin_edges.first[0], outer_bin_edges.second[0], bin_ct + 1);
 
