@@ -3977,15 +3977,16 @@ class TestSparse(TestSparseBase):
             dtype = x.dtype
             device = x.device
             shape = tuple(x.shape)
-            J = torch.zeros((shape[dim],) + shape, dtype=dtype, device=device)
-            for i in range(shape[dim]):
+            pos_dim = dim if dim >= 0 else dim + len(shape)
+            J = torch.zeros((shape[pos_dim],) + shape, dtype=dtype, device=device)
+            for i in range(shape[pos_dim]):
                 if x.is_sparse:
                     sparse_dim = x.sparse_dim()
                     dense_dim = x.dense_dim()
-                    if dim < sparse_dim:
+                    if pos_dim < sparse_dim:
                         ranges = []
                         for j, sz in enumerate(shape[:sparse_dim]):
-                            if dim == j:
+                            if pos_dim == j:
                                 ranges.append([i])
                             else:
                                 ranges.append(list(range(sz)))
@@ -3998,13 +3999,13 @@ class TestSparse(TestSparseBase):
                         indices = torch.tensor(list(itertools.product(*ranges)), dtype=torch.long, device=device).t()
                         values = torch.zeros((indices.shape[1],) + shape[sparse_dim:], dtype=dtype, device=device)
                         sv = [slice(None)] * (dense_dim + 1)
-                        sv[dim - sparse_dim + 1] = i
+                        sv[pos_dim - sparse_dim + 1] = i
                         values[tuple(sv)] = 1
                     v = torch.sparse_coo_tensor(indices, values, shape, dtype=dtype, device=device)
                 else:
                     v = torch.zeros_like(x)
                     sv = [slice(None)] * len(v.shape)
-                    sv[dim] = i
+                    sv[pos_dim] = i
                     v[tuple(sv)] = 1
                 x_ = x.clone()
                 x_.requires_grad_(True)
@@ -4079,8 +4080,9 @@ class TestSparse(TestSparseBase):
                 self.assertEqual(J, J2)
 
                 # check softmax Jacobian from autograd, sparse input
-                J3 = softmax_jacobian_autograd(x, dim)
-                self.assertEqual(J, J3)
+                for d in (dim, dim - x.dim()):
+                    J3 = softmax_jacobian_autograd(x, d)
+                    self.assertEqual(J, J3)
 
                 '''
                 y = softmax(x, dim)
@@ -4092,14 +4094,15 @@ class TestSparse(TestSparseBase):
                 # log_softmax Jacobian from autograd, dense input
                 J2_log = softmax_jacobian_autograd(x1, dim, log=True)
 
-                # log_softmax Jacobian from autograd, sparse input
-                J3_log = softmax_jacobian_autograd(x, dim, log=True)
-
                 J = J.transpose(0, dim + 1)
                 J2_log = J2_log.transpose(0, dim + 1)
-                J3_log = J3_log.transpose(0, dim + 1)
                 self.assertEqual(J, J2_log * r1)
-                self.assertEqual(J, J3_log * r1)
+
+                # log_softmax Jacobian from autograd, sparse input
+                for d in (dim, dim - x.dim()):
+                    J3_log = softmax_jacobian_autograd(x, d, log=True)
+                    J3_log = J3_log.transpose(0, dim + 1)
+                    self.assertEqual(J, J3_log * r1)
 
                 if dim == 0:
                     # check dtype argument
