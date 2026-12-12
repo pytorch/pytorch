@@ -5036,6 +5036,62 @@ class TestFakeTensorProp(TestCase):
         self.assertEqual(nnz_range.lower, 0)
         self.assertEqual(nnz_range.upper, 30)
 
+    def test_chained_data_dependent_slice_bounds(self):
+        # https://github.com/pytorch/pytorch/issues/207456
+        # Slicing two dimensions with data-dependent bounds runs both slices
+        # while computing one output.  The first slice's symbolic storage
+        # offset is dropped from the final metadata, or folded into an
+        # expression that compute_unbacked_bindings cannot bind; it must not
+        # fail the pending unbacked symbol check.
+        from torch.fx.experimental.symbolic_shapes import compute_unbacked_bindings
+
+        shape_env = ShapeEnv()
+        with FakeTensorMode(shape_env=shape_env):
+            x = torch.randn(4, 8, 8, 8)
+            with shape_env.ignore_fresh_unbacked_symbols():
+                # Stands in for a data-dependent value bound earlier.
+                start = shape_env.create_unbacked_symint()
+            y = x[:, :, start : start + 4, :]
+            first_slice_offset = y.storage_offset()
+            out = y[:, :, :, start : start + 2]
+            bindings = compute_unbacked_bindings(shape_env, out)
+
+        self.assertIsInstance(out.size(2), torch.SymInt)
+        self.assertIsInstance(out.size(3), torch.SymInt)
+        # The sizes and the final slice's offset are bound; the first slice's
+        # offset no longer appears in the returned metadata.
+        self.assertEqual(
+            set(bindings),
+            {
+                out.size(2).node._expr,
+                out.size(3).node._expr,
+                out.storage_offset().node._expr,
+            },
+        )
+        self.assertNotIn(first_slice_offset.node._expr, bindings)
+
+    def test_chained_data_dependent_select_bounds(self):
+        # https://github.com/pytorch/pytorch/issues/207456
+        # The select's symbolic storage offset is dropped by the next
+        # data-dependent select, so there is no value to bind to it.
+        from torch.fx.experimental.symbolic_shapes import compute_unbacked_bindings
+
+        shape_env = ShapeEnv()
+        with FakeTensorMode(shape_env=shape_env):
+            x = torch.randn(4, 8, 8)
+            with shape_env.ignore_fresh_unbacked_symbols():
+                # Stand in for data-dependent values bound earlier.
+                i = shape_env.create_unbacked_symint()
+                j = shape_env.create_unbacked_symint()
+            y = x[i]
+            out = y[j]
+            bindings = compute_unbacked_bindings(shape_env, out)
+
+        self.assertEqual(list(out.shape), [8])
+        # The final select's offset is part of out's metadata and gets bound;
+        # the first select's offset no longer appears anywhere.
+        self.assertEqual(set(bindings), {out.storage_offset().node._expr})
+
     def test_nonzero_numpy_arity_matches_eager(self):
         # Normal dispatch decomposes this CIA op before fake mode sees it; the
         # fake rule is only used when export preserves the op, so call it directly.

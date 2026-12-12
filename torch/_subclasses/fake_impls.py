@@ -924,6 +924,24 @@ def unique(
     return uniques, inverse
 
 
+def _create_unbacked_storage_offset(shape_env: Any) -> torch.SymInt:
+    """Create the symbolic storage offset of a data-dependent view.
+
+    The real offset is computed at runtime, so this symbol only describes the
+    view.  Chained data-dependent indexing can combine it with other symbols
+    into an expression that ``compute_unbacked_bindings`` does not bind (e.g.
+    an ``Add``), or drop it from the returned metadata entirely.  In that case
+    there is no value to bind, so mark the symbol as ignorable.  Only symbols
+    that were actually registered as pending need this: symbols created under
+    ``ignore_fresh_unbacked_symbols()`` are not tracked.
+    """
+    storage_offset = shape_env.create_unbacked_symint()
+    torch._check(storage_offset >= 0)
+    if storage_offset.node._expr in shape_env.pending_fresh_unbacked_symbols:
+        shape_env.ignorable_fresh_unbacked_symbols.append(storage_offset.node._expr)
+    return storage_offset
+
+
 @register_op_impl(aten.select.int)
 def meta_select(
     fake_mode: FakeTensorMode,
@@ -971,7 +989,7 @@ def meta_select(
 
         # index is data-dependent, we do not know which index we are accessing it could be index or index+size!
         # we assign a new data-dependent symbol for the storage offset.
-        new_storage_offset = fake_mode.shape_env.create_unbacked_symint()
+        new_storage_offset = _create_unbacked_storage_offset(fake_mode.shape_env)
 
     del new_size[dim]
     del new_stride[dim]
@@ -1682,8 +1700,7 @@ def slice_forward(
     else:
         if shape_env is None:
             raise AssertionError("Must have shape_env to create symint")
-        storage_offset = shape_env.create_unbacked_symint()
-        torch._check(storage_offset >= 0)
+        storage_offset = _create_unbacked_storage_offset(shape_env)
 
     sizes[dim] = new_size  # type: ignore[unsupported-operation]
     strides[dim] = new_stride
