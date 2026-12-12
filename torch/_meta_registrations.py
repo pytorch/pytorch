@@ -9364,9 +9364,10 @@ def meta_scaled_grouped_mm_v2(
 ):
     r"""Infer output shape without requiring concrete dimensions.
 
-    This Python meta overrides the C++ validator under FakeTensor and compile.
-    It checks recipe-specific output dtype and offset contiguity; bias, offset dtype/rank, and
-    dimension alignment are validated by the eager C++ path at execution.
+    This Python meta checks recipe-specific output dtype and offset contiguity.
+    The Python-native FP32 path also checks its operand metadata and, for
+    FakeTensors, the local execution target. Runtime addresses and offset
+    values are not available to Meta.
     """
     _out_dtype = out_dtype or torch.bfloat16
     torch._check_value(
@@ -9414,7 +9415,37 @@ def meta_scaled_grouped_mm_v2(
     message = "Grouped scaling configuration requires BFloat16 output"
     if rowwise:
         message = "Rowwise grouped GEMM requires BFloat16 output"
-    torch._check_value(not bf16_only or _out_dtype == torch.bfloat16, lambda: message)
+    if bf16_only and _out_dtype == torch.float32 and torch.version.hip is None:
+        from torch._native.ops.scaled_grouped_mm.cutedsl_impl import (
+            _eligible_metadata,
+            _supports_fp32_meta,
+        )
+
+        torch._check_value(
+            _eligible_metadata(
+                mat_a,
+                mat_b,
+                scale_a,
+                scale_recipe_a,
+                swizzle_a,
+                scale_b,
+                scale_recipe_b,
+                swizzle_b,
+                offs,
+                bias,
+                out_dtype,
+                contraction_dim,
+                use_fast_accum,
+            ),
+            lambda: message,
+        )
+        torch._check_value(
+            _supports_fp32_meta(mat_a),
+            lambda: "FP32 output for unswizzled grouped GEMM requires an active "
+            "CuTeDSL override on a local SM12.1 CUDA device",
+        )
+    elif bf16_only:
+        torch._check_value(_out_dtype == torch.bfloat16, lambda: message)
     if offs is not None:
         torch._check_value(
             offs.is_contiguous(), lambda: "Offsets have to be contiguous"

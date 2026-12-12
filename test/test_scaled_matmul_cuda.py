@@ -7,6 +7,7 @@ import re
 import itertools
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import torch
 
@@ -950,6 +951,139 @@ class TestFP8MatmulGeneric(TestCase):
                     swizzle_a=swizzle_a, swizzle_b=swizzle_b, output_dtype=out_dtype,
                 )
 
+
+    def _sm121_fp32_inputs(self, recipe, *, n=16, k=96):
+        nvfp4 = recipe == ScalingType.BlockWise1x16
+        dtype = torch.float4_e2m1fn_x2 if nvfp4 else torch.float8_e4m3fn
+        scale_dtype = torch.float8_e4m3fn if nvfp4 else torch.float8_e8m0fnu
+        packed_k = k // 2 if nvfp4 else k
+        scale_k = k // (16 if nvfp4 else 32)
+        a = torch.empty((19, packed_k), device="meta", dtype=dtype)
+        b = torch.empty((3, n, packed_k), device="meta", dtype=dtype).mT
+        sa = torch.empty((19, scale_k), device="meta", dtype=scale_dtype)
+        sb = torch.empty((3, n, scale_k), device="meta", dtype=scale_dtype)
+        offs = torch.empty(3, device="meta", dtype=torch.int32)
+        return a, b, sa, sb, offs
+
+    @skipIfRocm
+    @parametrize("recipe", [ScalingType.BlockWise1x16, ScalingType.BlockWise1x32])
+    def test_scaled_grouped_mm_sm121_fp32_meta(self, recipe):
+        def mm(a, b, sa, sb, offs, **kwargs):
+            return scaled_grouped_mm(
+                a, b, sa, recipe, sb, recipe, offs=offs, output_dtype=torch.float32, **kwargs
+            )
+
+        def unexpected_cuda_call(*args, **kwargs):
+            self.fail("raw Meta inference must not query CUDA")
+
+        with patch.object(torch.cuda, "get_device_capability", unexpected_cuda_call):
+            inputs = self._sm121_fp32_inputs(recipe)
+            result = mm(*inputs)
+            self.assertEqual(result.shape, (19, 16))
+            self.assertEqual(result.stride(), (16, 1))
+            self.assertEqual(result.dtype, torch.float32)
+
+            a, b, sa, sb, offs = inputs
+            unaligned_a = a.new_empty(a.numel() + 1)[1:].view_as(a)
+            for case, bad_inputs in (
+                ("unaligned N", self._sm121_fp32_inputs(recipe, n=15)),
+                ("unaligned K", self._sm121_fp32_inputs(recipe, k=80)),
+                ("storage offset", (unaligned_a, b, sa, sb, offs)),
+                ("scale shape", (a, b, sa[:, :-1].contiguous(), sb, offs)),
+            ):
+                with self.subTest(case=case):
+                    with self.assertRaisesRegex((ValueError, RuntimeError), "requires BFloat16 output"):
+                        mm(*bad_inputs)
+            with self.assertRaisesRegex((ValueError, RuntimeError), "requires BFloat16 output"):
+                mm(*inputs, use_fast_accum=True)
+
+            with self.assertRaisesRegex((ValueError, RuntimeError), "requires BFloat16 output"):
+                torch.ops.aten._scaled_grouped_mm_v2.out(
+                    a, b, [sa], [recipe.value], [], [sb], [recipe.value], [],
+                    offs=offs, out_dtype=torch.float32, out=result,
+                )
+
+    @skipIfRocm
+    def test_scaled_grouped_mm_sm121_fp32_unbacked_rows(self):
+        recipe = ScalingType.BlockWise1x32
+        _, b, _, sb, offs = self._sm121_fp32_inputs(recipe)
+
+        class GroupedMM(torch.nn.Module):
+            def forward(self, mask, b, sb, offs):
+                rows = mask.nonzero().size(0)
+                a = torch.empty((rows, 96), device="meta", dtype=torch.float8_e4m3fn)
+                sa = torch.empty((rows, 3), device="meta", dtype=torch.float8_e8m0fnu)
+                return scaled_grouped_mm(
+                    a, b, sa, recipe, sb, recipe, offs=offs, output_dtype=torch.float32
+                )
+
+        inputs = (torch.arange(20), b, sb, offs)
+        model = GroupedMM()
+        with torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True):
+            compiled = torch.compile(model, backend="eager", fullgraph=True)
+            self.assertEqual(compiled(*inputs).shape, (19, 16))
+            exported = torch.export.export(model, inputs).module()
+            self.assertEqual(exported(*inputs).shape, (19, 16))
+
+    @skipIfRocm
+    @parametrize("recipe", [ScalingType.BlockWise1x16, ScalingType.BlockWise1x32])
+    def test_scaled_grouped_mm_sm121_fp32_fake(self, recipe):
+        from torch._dynamo.exc import TorchRuntimeError
+        from torch._native.ops.scaled_grouped_mm import cutedsl_impl
+
+        overload = torch.ops.aten._scaled_grouped_mm_v2.default
+        inputs = self._sm121_fp32_inputs(recipe)
+
+        def unexpected_runtime_call(*args, **kwargs):
+            self.fail("unexpected CUDA initialization or pointer access in fake tracing")
+
+        def mm(a, b, sa, sb, offs):
+            return scaled_grouped_mm(a, b, sa, recipe, sb, recipe, offs=offs, output_dtype=torch.float32)
+
+        def fake_inputs(mode, index):
+            return tuple(mode._make_fake_tensor(t, torch.device("cuda", index)) for t in inputs)
+
+        def backend(graph, _):
+            targets = {node.target for node in graph.graph.nodes}
+            self.assertTrue(targets & {overload, torch._scaled_grouped_mm_v2}, targets)
+            return graph.forward
+
+        def capability(device):
+            if device.index == 2:
+                raise AssertionError("Invalid device id")
+            return (12, 1) if device.index == 0 else (9, 0)
+
+        cutedsl_impl._is_sm121.cache_clear()
+        self.addCleanup(cutedsl_impl._is_sm121.cache_clear)
+        active = True
+        message = "requires an active .*SM12.1"
+        with (
+            patch.object(cutedsl_impl, "_has_active_override", side_effect=lambda: active),
+            patch.object(torch.cuda, "_lazy_init", unexpected_runtime_call),
+            patch.object(torch.Tensor, "const_data_ptr", unexpected_runtime_call),
+            patch.object(torch.cuda, "is_available", return_value=False),
+            patch.object(torch.cuda, "get_device_capability", side_effect=capability),
+            torch._dynamo.config.patch(use_cpp_fake_tensor=False, fake_tensor_cache_enabled=True),
+        ):
+            cache_mode = FakeTensorMode()
+            fakes = fake_inputs(cache_mode, 0)
+            compiled = torch.compile(mm, backend=backend, fullgraph=True)
+            result = compiled(*fakes)
+            self.assertEqual(result.shape, (19, 16))
+            self.assertEqual(result.stride(), (16, 1))
+            self.assertEqual(result.device, torch.device("cuda:0"))
+            self.assertEqual(result.dtype, torch.float32)
+
+            self.assertEqual(mm(*fakes).dtype, torch.float32)
+            with self.assertRaisesRegex(TorchRuntimeError, message):
+                compiled(*fake_inputs(cache_mode, 1))
+            with self.assertRaisesRegex((ValueError, TorchRuntimeError), message):
+                mm(*fake_inputs(cache_mode, 2))
+            active = False
+            with self.assertRaisesRegex((ValueError, TorchRuntimeError), message):
+                mm(*fakes)
+            active = True
+            self.assertEqual(mm(*fakes).dtype, torch.float32)
 
     @parametrize("wrap_v2", [False, True])
     @parametrize("groups", [1, 2])

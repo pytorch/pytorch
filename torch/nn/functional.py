@@ -7820,6 +7820,24 @@ def scaled_grouped_mm(
     bfloat16, float16, and float32 outputs. ``use_fast_accum`` is forwarded to cuBLASLt
     for MNxK4.
 
+    On SM12.1, a 2D A and 3D B can use a single
+    unswizzled ``BlockWise1x16`` scale per packed float4 input (nonnegative
+    float8_e4m3fn scales) or a single unswizzled ``BlockWise1x32`` scale per
+    float8_e4m3fn input (float8_e8m0fnu scales). Scales must be contiguous with
+    shapes ``(M, K / block_size)`` for A and ``(groups, N, K / block_size)``
+    for B, where K is the unpacked contraction dimension and must be positive
+    and divisible by 32. M and N must be positive, N must be divisible by 16,
+    and the operands must have a contiguous K dimension with 16-byte-aligned row
+    starts. Offsets are contiguous int32 group end indices; decreasing offsets
+    or a final offset unequal to M trigger a device assertion. Swizzles must be
+    omitted or ``NO_SWIZZLE``. These recipes require the Python-native CuTeDSL
+    implementation to be enabled and a supported CuTeDSL release (currently 4.8.1).
+    They are available only through the functional overload in a Python runtime,
+    not the ATen ``out=`` overload or standalone C++ inference.
+    These recipes accept bfloat16 and float32 outputs and require
+    ``use_fast_accum=False``. Apply any additional scales to a float32 result
+    before converting to a lower output precision.
+
     Other recipes require bfloat16 output.
 
     Args:
@@ -7830,14 +7848,13 @@ def scaled_grouped_mm(
         swizzle_a: Enum describing the swizzling pattern (if any) of scale_a
         swizzle_b: Enum describing the swizzling pattern (if any) of scale_b
         bias: optional bias term to be added to the output
-        offs: optional offsets into the source tensors denoting group start indices
-        output_dtype: output dtype; the cuBLASLt recipes described above (including ``TensorWise``
-          alone on both inputs) accept bfloat16, float16, or float32; other recipes require bfloat16
+        offs: optional offsets into the source tensors denoting group end indices
+        output_dtype: output dtype; supported dtypes vary by recipe as described above
         contraction_dim: describe which dimensions are :math:`K` in the matmul.
         use_fast_accum: Request tensor-core fast accumulation for cuBLASLt recipes
             (including MNxK4) and CUDA RowWise scaling. Hopper
-            ``BlockWise1x128``/``BlockWise128x128`` require ``False``.
-            MSLK recipes and ROCm ignore this flag.
+            ``BlockWise1x128``/``BlockWise128x128`` and SM12.1 unswizzled block
+            scaling require ``False``. MSLK recipes and ROCm ignore this flag.
     """
 
     scale_a = _expand_single_value(scale_a)
