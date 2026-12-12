@@ -5228,6 +5228,8 @@ class TestProfilerTraceCompression(TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             with self.assertRaisesRegex(ValueError, "Zstd compression"):
                 prof.export_perfetto_trace(os.path.join(tmpdir, "trace.pftrace.zst"))
+            with self.assertRaisesRegex(ValueError, r"\.pftrace"):
+                prof.export_perfetto_trace(os.path.join(tmpdir, "trace.perfetto"))
 
             # Observer unavailable: warns, clears window state, and writes nothing.
             prof._cuspy_profiler_observer = None

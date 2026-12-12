@@ -249,6 +249,7 @@ exclude = [
     # required for Windows downstream linking and must stay.
     "torch/lib/dnnl.lib",
     "torch/lib/kineto.lib",
+    "torch/lib/perfetto_sdk.lib",
     "torch/lib/libprotobuf.lib",
     "torch/lib/libprotobuf-lite.lib",
     "torch/lib/libprotoc.lib",

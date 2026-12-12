@@ -785,6 +785,11 @@ class _KinetoProfile:
         use zstd compression and require the optional ``zstandard`` or ``pyzstd``
         package. Other paths are written directly by Kineto's Perfetto logger.
 
+        When the experimental Cuspy backend (``_use_cuspy``) is enabled,
+        ``path`` must include ``.pftrace`` in its filename, ``.zst`` is not
+        supported (raises :class:`ValueError`), and Cuspy appends ``.gz`` if
+        ``path`` does not already end in ``.gz``.
+
         Raises :class:`RuntimeError` if Kineto cannot write the trace (or was
         built without Perfetto support). Exports that wrap compression in Python
         raise :class:`OSError` on path errors.
@@ -798,6 +803,10 @@ class _KinetoProfile:
             if path.endswith(".zst"):
                 raise ValueError(
                     "Zstd compression is not supported for Cuspy Perfetto traces"
+                )
+            if ".pftrace" not in os.path.basename(path):
+                raise ValueError(
+                    "Cuspy Perfetto trace output path must include '.pftrace' in its filename"
                 )
             obs = self._cuspy_profiler_observer
             if obs is None or not obs.available or self._cuspy_window_id is None:
@@ -813,15 +822,13 @@ class _KinetoProfile:
             fp.close()
             try:
                 self.profiler.export_chrome_trace(fp.name, self._trace_metadata)
-                self._cuspy_profiler_observer.set_export(
-                    self._cuspy_window_id, fp.name, path
-                )
+                obs.set_export(self._cuspy_window_id, fp.name, path)
             except BaseException:
                 if os.path.exists(fp.name):
                     os.remove(fp.name)
                 raise
             if not self._cuspy_async_export:
-                self._cuspy_profiler_observer.join()
+                obs.join()
                 self._cuspy_profiler_observer = None
                 self._cuspy_window_id = None
             return

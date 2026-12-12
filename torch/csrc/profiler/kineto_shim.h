@@ -35,12 +35,6 @@ constexpr bool kKinetoAvailable{true};
 constexpr bool kKinetoAvailable{false};
 #endif
 
-#if defined(USE_KINETO) && defined(KINETO_HAS_PERFETTO)
-constexpr bool kKinetoPerfettoAvailable{true};
-#else
-constexpr bool kKinetoPerfettoAvailable{false};
-#endif
-
 namespace impl::kineto {
 
 // ----------------------------------------------------------------------------
@@ -128,6 +122,7 @@ using ProfilerExtensionMap = std::unordered_map<std::string, std::string>;
 // can initialize a device driver; for CUDA it calls cudaGetDeviceCount, as
 // libkineto does anyway when a trace stops.
 TORCH_API ActivitySet supportedDeviceActivities();
+TORCH_API bool isKinetoPerfettoAvailable();
 
 // The first call in a process registers libkineto, with device support if
 // supportedDeviceActivities is not empty. A caller that needs libkineto without
