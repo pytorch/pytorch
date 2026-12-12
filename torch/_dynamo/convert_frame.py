@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import collections
 import contextlib
-import cProfile
 import dataclasses
 import dis
 import functools
@@ -35,11 +34,8 @@ import inspect
 import itertools
 import logging
 import os
-import pstats
 import random  # noqa: F401 -- eval_frame_cpp.cpp imports random at runtime; torch.package needs this to detect the dependency
-import subprocess
 import sys
-import tempfile
 import threading
 import time
 import traceback
@@ -49,10 +45,8 @@ import unittest
 import unittest.mock as mock
 import weakref
 from dataclasses import dataclass
-from pathlib import Path
-from types import CellType, CodeType, FunctionType, ModuleType
-from typing import Any, cast, NoReturn, TypeVar
-from typing_extensions import ParamSpec
+from types import CellType, CodeType, FunctionType
+from typing import Any, cast, NoReturn
 from weakref import ReferenceType
 
 import torch
@@ -64,17 +58,13 @@ from torch._dynamo.symbolic_convert import TensorifyState
 from torch._guards import compile_context, CompileContext, CompileId, tracing
 from torch._higher_order_ops.utils import _in_hop_compile
 from torch._logging import structured
-from torch._utils_internal import (
-    compile_time_strobelight_meta,
-    maybe_upload_prof_stats_to_manifold,
-    signpost_event,
-)
+from torch._utils import normalize_path_separator
+from torch._utils_internal import compile_time_strobelight_meta, signpost_event
 from torch.fx._lazy_graph_module import _use_lazy_graph_module
 from torch.fx.experimental.symbolic_shapes import (
     ConstraintViolationError,
     GuardOnDataDependentSymNode,
 )
-from torch.fx.graph_module import _forward_from_src as original_forward_from_src
 from torch.monitor import _WaitCounter
 from torch.nn.parallel.distributed import DistributedDataParallel
 from torch.utils._python_dispatch import (
@@ -86,6 +76,10 @@ from torch.utils._python_dispatch import (
 from torch.utils._traceback import CapturedTraceback, format_traceback_short
 
 from . import config, decorators, exc, graph_break_hints, trace_rules
+from ._cprofile import maybe_cprofile
+from ._has_tensor_in_frame import has_tensor_in_frame
+from ._preserve_global_state import preserve_global_state
+from ._recompile_reasons import get_and_maybe_log_recompilation_reasons
 from .backends.registry import _is_registered_backend
 from .bytecode_analysis import remove_dead_code
 from .bytecode_transformation import (
@@ -106,13 +100,10 @@ from .eval_frame import (
     _get_cache_entries_for_region,
     _get_total_cache_entry_count,
     add_skip_reason,
-    always_optimize_code_objects,
     Constraint,
     dynamo_tls,
     get_eval_frame_isolate_recompiles_id,
     innermost_backend,
-    skip_code,
-    TorchPatcher,
 )
 from .exc import (
     augment_exc_message,
@@ -131,12 +122,7 @@ from .exc import (
     Unsupported,
     UserError,
 )
-from .graph_bytecode_inputs import reset_user_object_tracking
-from .guards import (
-    CheckFunctionManager,
-    get_and_maybe_log_recompilation_reasons,
-    GuardedCode,
-)
+from .guards import CheckFunctionManager, GuardedCode
 from .hooks import Hooks
 from .output_graph import CodeOptions, DynamoTracerOutput, OutputGraphCommon
 from .pgo import (
@@ -153,7 +139,6 @@ from .symbolic_convert import (
     LocalState,
     SpeculationLog,
 )
-from .trace_rules import is_numpy
 from .types import ConvertFrameReturn, FrameAction, FrameExecStrategy, wrap_guarded_code
 from .utils import (
     _get_error_on_graph_break,
@@ -168,26 +153,14 @@ from .utils import (
     get_hook_for_recompile_user_context,
     get_metrics_context,
     increment_frame,
-    is_namedtuple,
-    istype,
     LazyString,
-    maybe_disable_inference_mode,
-    maybe_disable_inference_mode_for_fake_prop,
     orig_code_map,
     reset_graph_break_dup_checker,
-    setup_compile_debug,
     to_int_us,
     troubleshooting_url,
     write_record_to_file,
 )
 from .variables.torch_function import torch_function_mode_stack_state_mgr
-
-
-np: ModuleType | None
-try:
-    import numpy as np
-except ModuleNotFoundError:
-    np = None
 
 
 if typing.TYPE_CHECKING:
@@ -208,9 +181,6 @@ graph_break_log = torch._logging.getArtifactLogger(__name__, "graph_breaks")
 
 
 compile_lock = threading.RLock()
-
-_T = TypeVar("_T")
-_P = ParamSpec("_P")
 
 
 class TODO_UNKNOWN:
@@ -279,17 +249,6 @@ output_codes = Tracker()
 initial_global_state: GlobalStateGuard | None = None
 
 
-@functools.wraps(original_forward_from_src)
-def fx_forward_from_src_skip_result(
-    src: str, globals: dict[str, Any], co_fields: dict[str, str] | None = None
-) -> FunctionType:
-    # we monkey patch FX to prevent infinite loop of trying to convert
-    # our generated code
-    result = original_forward_from_src(src, globals, co_fields)
-    skip_code(result.__code__)
-    return result
-
-
 def log_dynamo_start(code: CodeType, skip: int = 0) -> list[str]:
     convert_frame_intern = structured.intern_string(__file__)
     captured_tb = CapturedTraceback.extract(skip=4 + skip).summary()
@@ -324,94 +283,6 @@ def log_dynamo_start(code: CodeType, skip: int = 0) -> list[str]:
     return stack_strings
 
 
-def preserve_global_state(fn: Callable[_P, _T]) -> Callable[_P, _T]:
-    """
-    Context manager to:
-        1) Save/restore torch.is_grad_enabled() state
-        2) Save/restore torch random state
-        3) Monkey patch torch.fx.graph_module._forward_from_src
-
-    NOTE: Python random state is preserved in eval_frame_cpp.cpp instead,
-    so that it wraps more of the compilation pipeline.
-    """
-
-    @functools.wraps(fn)
-    def _fn(*args: _P.args, **kwargs: _P.kwargs) -> _T:
-        guards = GlobalStateGuard()
-        prior_grad_mode = torch.is_grad_enabled()
-
-        # Just in case we get left in a bad dispatch state we want to restore
-        # it. This can happen because the dispatch bits aren't a true
-        # stack/counter - so we can't just increment/decrement them as we enter
-        # and leave.
-        with (
-            torch._C._PreserveDispatchKeyGuard(),
-            maybe_disable_inference_mode(),
-            maybe_disable_inference_mode_for_fake_prop(),
-        ):
-            prior_inference_mode = torch.is_inference_mode_enabled()
-            prior_deterministic = torch.are_deterministic_algorithms_enabled()
-            prior_warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
-            import torch._inductor.config as inductor_config
-
-            prior_inductor_deterministic = inductor_config.deterministic
-            prior_mobile_allocator_state = (
-                torch._C._is_default_mobile_cpu_allocator_set()
-            )
-            prior_dtype = torch.get_default_dtype()
-            torch_rng_state = torch.random.get_rng_state()
-            cuda_rng_state = None
-            if torch.cuda.is_available():
-                with torch._C.DisableTorchFunction():
-                    cuda_rng_state = torch.cuda.get_rng_state()
-            cuda_matmul_fp32_prec = torch.backends._get_fp32_precision_state(
-                "cuda.matmul"
-            )
-            prior_fwd_from_src = torch.fx.graph_module._forward_from_src
-            torch.fx.graph_module._forward_from_src = fx_forward_from_src_skip_result
-            cleanup = setup_compile_debug()
-            exit_stack = contextlib.ExitStack()
-            exit_stack.enter_context(
-                torch.fx._symbolic_trace._maybe_revert_all_patches()
-            )
-            reset_user_object_tracking()
-            try:
-                return fn(*args, **kwargs)
-            finally:
-                cleanup.close()
-                exit_stack.close()
-                torch._C._set_grad_enabled(prior_grad_mode)
-                torch.autograd.grad_mode._enter_inference_mode(prior_inference_mode)
-                torch._C._set_deterministic_algorithms(
-                    prior_deterministic, warn_only=prior_warn_only
-                )
-                # Not torch.use_deterministic_algorithms(prior_deterministic): it
-                # would also set Inductor's flag to prior_deterministic, turning
-                # off deterministic mode set through Inductor alone. Restore the
-                # flag to its own prior value instead.
-                if inductor_config.deterministic != prior_inductor_deterministic:
-                    inductor_config.deterministic = prior_inductor_deterministic
-                torch.random.set_rng_state(torch_rng_state)
-                torch.set_default_dtype(prior_dtype)
-                curr_mobile_allocator_state = (
-                    torch._C._is_default_mobile_cpu_allocator_set()
-                )
-                if prior_mobile_allocator_state != curr_mobile_allocator_state:
-                    torch._C._unset_default_mobile_cpu_allocator()
-                if cuda_rng_state is not None:
-                    with torch._C.DisableTorchFunction():
-                        torch.cuda.set_rng_state(cuda_rng_state)
-                torch.backends._set_fp32_precision_state(cuda_matmul_fp32_prec)
-                torch.fx.graph_module._forward_from_src = prior_fwd_from_src
-                if not guards.check():
-                    raise AssertionError(
-                        f"Global {guards.reason()}state changed while dynamo tracing, please report a bug"
-                    )
-
-    _fn._torchdynamo_orig_backend = fn  # type: ignore[attr-defined]
-    return _fn
-
-
 def nonrecursive_disable_skip(
     caller: types.FrameType | None,
 ) -> ConvertFrameReturn | None:
@@ -427,77 +298,6 @@ def nonrecursive_disable_skip(
             skip_reason="tracing is non-recursively disabled for this frame",
         )
     return None
-
-
-@TorchPatcher.suppress_torch_distributed_warnings
-def has_tensor_in_frame(frame: DynamoFrameType) -> bool:
-    """Check if the frame has torch.* related bits"""
-    # Check if the function was decorated using torch._dynamo.optimize
-    if frame.f_code in always_optimize_code_objects:
-        return True
-
-    # Check if there is global import of torch.*
-    for co_name in frame.f_code.co_names:
-        if co_name in frame.f_globals:
-            obj = frame.f_globals[co_name]
-            if isinstance(obj, ModuleType) and (
-                obj.__name__.startswith("torch.") or obj is torch
-            ):
-                return True
-            # ... or a global import of numpy.*
-            if np and config.trace_numpy and (obj is np or is_numpy(obj)):
-                return True
-
-    seen_ids: dict[int, bool] = {}
-
-    def has_tensor(obj: object) -> bool:
-        """Recursively check if the obj has a tensor"""
-        obj_id = id(obj)
-        if obj_id in seen_ids:
-            return seen_ids[obj_id]
-        seen_ids[obj_id] = False
-
-        if isinstance(obj, (torch.Tensor, torch.nn.Module)) or (
-            istype(obj, type) and issubclass(obj, torch.nn.Module)
-        ):
-            seen_ids[obj_id] = True
-            return seen_ids[obj_id]
-        elif (
-            config.trace_numpy
-            and np
-            and (istype(obj, np.ndarray) or isinstance(obj, np.generic))
-        ):
-            seen_ids[obj_id] = True
-            return seen_ids[obj_id]
-        elif istype(obj, (list, tuple)):
-            seen_ids[obj_id] = any(has_tensor(v) for v in obj)
-            return seen_ids[obj_id]
-        elif istype(obj, dict):
-            # Some packages like pytest can be updated during runtime. So, make a
-            # copy of values to avoid issues like "RuntimeError: dictionary
-            # changed size during iteration"
-            values = list(obj.values())
-            seen_ids[obj_id] = any(has_tensor(v) for v in values)
-            return seen_ids[obj_id]
-        elif istype(obj, (str, int, float, type(None), bool)):
-            seen_ids[obj_id] = False
-            return seen_ids[obj_id]
-        elif is_namedtuple(obj) and hasattr(obj, "_fields"):
-            seen_ids[obj_id] = any(has_tensor(getattr(obj, v)) for v in obj._fields)
-            return seen_ids[obj_id]
-        else:
-            # if config.debug:
-            #     print(
-            #         f"Assuming that object of type {type(obj)} does not have a tensor"
-            #     )
-            return False
-
-    # Check if the passed arguments are of type Tensor
-    for value in frame.f_locals.values():
-        if has_tensor(value):
-            return True
-
-    return False
 
 
 def exception_handler(
@@ -517,88 +317,6 @@ def exception_handler(
 
 FRAME_COUNTER = 0
 FRAME_COMPILE_COUNTER: typing.Counter[int | FrameStateSizeEntry] = collections.Counter()
-
-
-def maybe_cprofile(func: Callable[_P, _T]) -> Callable[_P, _T]:
-    if config.cprofile:
-        return cprofile_wrapper(func)
-    return func
-
-
-def cprofile_wrapper(func: Callable[_P, _T]) -> Callable[_P, _T]:
-    @functools.wraps(func)
-    def profile_wrapper(*args: _P.args, **kwargs: _P.kwargs) -> _T:
-        trace_id = CompileContext.current_trace_id()
-        if not trace_id:
-            raise AssertionError("Trace id is None")
-        profile_path = Path(
-            os.path.join(
-                tempfile.gettempdir(),
-                f"{func.__name__}_{str(trace_id).replace('/', '_')}.profile",
-            )
-        )
-        prof = cProfile.Profile()
-        try:
-            start_ts = time.time()
-            # runcall calls prof.enable() and prof.disable(), so do NOT call
-            # enable outside. This leads to issues like
-            # ValueError: Another profiling tool is already active
-            # pyrefly: ignore [bad-argument-type]
-            retval = prof.runcall(func, *args, **kwargs)
-            profile_latency = time.time() - start_ts
-        except ValueError:
-            log.exception("failed to enable cProfile")
-            profile_latency = 0
-            retval = func(*args, **kwargs)
-        log.warning(
-            "### Cprofile for %s trace id [%s] took %.3f seconds ###",
-            func.__name__,
-            trace_id,
-            profile_latency,
-        )
-        ps = pstats.Stats(prof)
-        try:
-            prof.dump_stats(profile_path)
-        except OSError:
-            log.exception("Cannot write to %s", profile_path)
-        log.warning("Raw profile at %s", profile_path)
-        svg_path = profile_path.with_suffix(".svg")
-        try:
-            with subprocess.Popen(
-                [
-                    "gprof2dot",
-                    "-f",
-                    "pstats",
-                    "--node-label=total-time-percentage",
-                    "--node-label=self-time-percentage",
-                    "--node-label=total-time",
-                    str(profile_path),
-                ],
-                stdout=subprocess.PIPE,
-            ) as gprof2dot_process:
-                subprocess.check_call(
-                    ["dot", "-Tsvg", "-o", str(svg_path)],
-                    stdin=gprof2dot_process.stdout,
-                )
-                log.warning("Generated SVG from profile at %s", svg_path)
-        except FileNotFoundError:
-            log.warning(
-                "Failed to generate SVG from profile -- dumping stats instead."
-                "Try installing gprof2dot and dot for a better visualization"
-            )
-            ps.sort_stats(pstats.SortKey.TIME).print_stats(20)
-            ps.sort_stats(pstats.SortKey.CUMULATIVE).print_stats(20)
-
-        if manifold_link := maybe_upload_prof_stats_to_manifold(
-            str(profile_path)
-        ):  # fb-only
-            torch._logging.trace_structured(
-                "link",
-                lambda: {"name": "cprofile_manifold_url", "url": manifold_link},
-            )
-        return retval
-
-    return profile_wrapper
 
 
 @dataclass
@@ -2017,7 +1735,8 @@ def _compile(
         if output.package is not None:
             if check_fn.guards_state is None:
                 raise AssertionError("check_fn.guards_state must not be None")
-            output.package.add_guarded_code(check_fn.guards_state, out_code)
+            coor = output.compile_on_one_rank
+            output.package.add_guarded_code(check_fn.guards_state, out_code, coor)
             output.package.add_inlined_source(output.tracing_context.traced_code)
             output.package.update_device_type(output.current_tracer.graph)
 
@@ -2174,7 +1893,7 @@ def _compile(
         # torch/_logging/_internal.py:1064 in trace_structured
         # torch/_dynamo/convert_frame.py:780 in <lambda>
         stack_trace = log_dynamo_start(code, skip)
-        start_time_ns = time.time_ns()
+        start_time_ns = time.perf_counter_ns()
         fail_type: str | None = None
         fail_reason: str | None = None
         exception_stack_trace: list[str] | None = None
@@ -2332,7 +2051,9 @@ def _compile(
                 compliant_custom_ops = set({})
                 restart_reasons = set()
                 # If compilation failed, the entire time is wasted
-                dynamo_time_before_restart = (time.time_ns() - start_time_ns) / 1e9
+                dynamo_time_before_restart = (
+                    time.perf_counter_ns() - start_time_ns
+                ) / 1e9
 
             metrics = {
                 "frame_key": frame_key,
@@ -2726,7 +2447,9 @@ class CatchErrorsWrapper:
         if (
             frame.f_code.co_filename == "<string>" and frame.f_code.co_name == "__new__"
         ) or (
-            frame.f_code.co_filename.endswith("collections/__init__.py")
+            normalize_path_separator(frame.f_code.co_filename).endswith(
+                "collections/__init__.py"
+            )
             and frame.f_code.co_name == "_make"
         ):
             return self._handle_skip(
