@@ -6766,8 +6766,10 @@ def meta__scaled_dot_product_fused_attention_overrideable(
     )
 
     if attn_bias is not None:
+        from torch.fx.experimental.symbolic_shapes import guard_or_false
+
         bias_s_kv = attn_bias.size(-1)
-        if bias_s_kv != 1:
+        if not guard_or_false(bias_s_kv == 1):
             torch._check(
                 bias_s_kv == S_KV,
                 lambda: f"attn_bias last dimension must match S_KV ({S_KV}) "

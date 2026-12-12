@@ -2075,6 +2075,36 @@ def forward(self, x_1):
         self.assertTrue(free_unbacked_symbols(out.shape[0]))
         self.assertTrue(free_unbacked_symbols(out_size[0]))
 
+    @expectedFailurePropagateRealTensors
+    def test_sdpa_fused_attention_overrideable_attn_bias_symint(self):
+        from torch._dynamo.source import ConstantSource
+
+        op = torch.ops.aten._scaled_dot_product_fused_attention_overrideable.default
+
+        # Nonlinear unbacked u0*u1 == S_KV must not guard on Ne(u0*u1, 1).
+        se = ShapeEnv()
+        u0, u1 = se.create_unbacked_symint(), se.create_unbacked_symint()
+        torch._check(u0 * u1 == 16)
+        with FakeTensorMode(allow_non_fake_inputs=True, shape_env=se):
+            q = torch.empty((2, 2, 6, 16))
+            k = torch.empty((2, 2, 16, 16))
+            bias = torch.empty((2, 2, 6, u0 * u1))
+            self.assertEqual(op(q, k, k, bias)[0].shape, (2, 2, 6, 16))
+
+        # Backed dynamic symbols should still be unified by ShapeEnv.
+        se = ShapeEnv()
+        s_bias = se.create_symintnode(
+            se.create_symbol(16, ConstantSource("bias"), DimDynamic.DYNAMIC), hint=16
+        )
+        s_kv = se.create_symintnode(
+            se.create_symbol(16, ConstantSource("kv"), DimDynamic.DYNAMIC), hint=16
+        )
+        with FakeTensorMode(allow_non_fake_inputs=True, shape_env=se):
+            q = torch.empty((2, 2, 6, 16))
+            k = torch.empty((2, 2, s_kv, 16))
+            op(q, k, k, torch.empty((2, 2, 6, s_bias)))
+        self.assertEqual(len(se.replacements), 1)
+
     # TODO: Support NJT.  There's also some funny business with dynamic shapes
     # which would need to be dealt with as well
     @expectedFailurePropagateRealTensors
