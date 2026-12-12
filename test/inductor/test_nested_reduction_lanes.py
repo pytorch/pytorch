@@ -310,7 +310,7 @@ class TestPitchedLaneSources(TestCase):
 
 
 class TestNestedAsmLaneInputs(NestedLaneTestCase):
-    hw_classification = HardwareClassification.CUDA
+    hw_classification = HardwareClassification.ACCELERATOR
 
     @parametrize("dynamic_batch", [False, True])
     @config.patch({**NESTED_CONFIG, "comprehensive_padding": True})
@@ -629,9 +629,11 @@ class TestNestedLaneSplits(NestedLaneTestCase):
         self.assertEqual(unused, [])
 
 
-# The inline asm strings are PTX or AMDGCN.
 instantiate_device_type_tests(TestRecursiveLaneSplit, globals(), only_for="cuda")
-instantiate_device_type_tests(TestNestedAsmLaneInputs, globals(), only_for="cuda")
+# combine_inputs_asm() emits PTX, AMDGCN or vISA, so this runs on every GPU.
+instantiate_device_type_tests(
+    TestNestedAsmLaneInputs, globals(), except_for="cpu", allow_xpu=True
+)
 
 instantiate_device_type_tests(TestPitchedLaneSources, globals(), only_for=GPU_TYPE)
 instantiate_device_type_tests(TestNestedLaneForwarding, globals(), only_for=GPU_TYPE)
