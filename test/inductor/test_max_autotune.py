@@ -757,6 +757,30 @@ class TestMaxAutotune(TestCase):
         self.assertTrue(all(g.xreplace({k: holds_at}) for g in guards))
         self.assertFalse(all(g.xreplace({k: fails_at}) for g in guards))
 
+    def test_can_use_tma_view_offset_on_outer_stride(self):
+        # A row offset into a jagged buffer is unbacked, but as a multiple of the
+        # row stride it is aligned whenever that stride is.
+        from torch._dynamo.source import ConstantSource
+        from torch._inductor.utils import can_use_tma
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        shape_env = ShapeEnv()
+        m = shape_env.create_symbol(1024, ConstantSource("m"))
+        k = shape_env.create_symbol(512, ConstantSource("k"))
+        u0 = shape_env.create_unbacked_symint().node.expr
+        graph = GraphLowering(make_fx(lambda: torch.zeros(2, 3))(), shape_env=shape_env)
+        mat = mock.Mock()
+        mat.get_size.return_value = [m, k]
+        mat.get_stride.return_value = [k, 1]
+        mat.get_dtype.return_value = torch.float16
+        with (
+            V.set_graph_handler(graph),
+            mock.patch("torch.utils._triton.has_triton_tma_device", return_value=True),
+        ):
+            for offset, expected in ((u0 * k, True), (u0 * k + 1, False)):
+                mat.get_layout.return_value.offset = offset
+                self.assertEqual(can_use_tma(mat, add_guards=True), expected)
+
     @unittest.skipIf(
         not has_triton_cuda_tma_device(), "Need device-side TMA support in Triton"
     )
