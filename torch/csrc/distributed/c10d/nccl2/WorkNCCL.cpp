@@ -182,6 +182,10 @@ void WorkNCCL::recordStart(
   state_->events->start->record(state_->stream);
 }
 
+void WorkNCCL::copyOutput(const at::Tensor& dst, const at::Tensor& src) {
+  dst.copy_(src, /*non_blocking=*/true);
+}
+
 void WorkNCCL::recordEnd() {
   state_->events->end->record(state_->stream);
 
@@ -305,7 +309,8 @@ void WorkNCCL::setSequenceNumber(uint64_t seq) {
 }
 
 void WorkNCCL::setOwnedEphemeralTimeout(std::chrono::milliseconds timeout) {
-  state_->ownedEphemeralTimeout = timeout;
+  // Added: the tensors of a *_coalesced call may share the work.
+  state_->ownedEphemeralTimeout += timeout;
 }
 
 void WorkNCCL::setHostBlocking(bool host_blocking) {
@@ -534,13 +539,17 @@ c10::intrusive_ptr<c10::ivalue::Future> WorkNCCL::getFuture() {
   }
   future_ = c10::make_intrusive<c10::ivalue::Future>(
       c10::ListType::create(c10::TensorType::get()), devices);
+  completeFuture();
+  return future_;
+}
 
+void WorkNCCL::completeFuture() {
   // Without a device the future records no CUDA event, so order the current
   // stream here instead (this includes barriers, which have no outputs).
-  if (devices.empty()) {
+  if (future_->devices().empty()) {
     synchronize();
     future_->markCompleted(c10::IValue(outputs_));
-    return future_;
+    return;
   }
 
   // Complete on the stream that last wrote the outputs (the collective's
@@ -550,7 +559,6 @@ c10::intrusive_ptr<c10::ivalue::Future> WorkNCCL::getFuture() {
   // getFuture() right after launching each bucket's allreduce).
   at::cuda::CUDAStreamGuard guard(outputsStream_.value_or(state_->stream));
   future_->markCompleted(c10::IValue(outputs_));
-  return future_;
 }
 
 c10::intrusive_ptr<c10::ivalue::Future> WorkNCCL::getFutureResult() {

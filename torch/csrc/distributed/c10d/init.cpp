@@ -3303,6 +3303,14 @@ This API is experimental and subject to change.)")
               py::arg("device_type"),
               py::call_guard<py::gil_scoped_release>())
           .def(
+              "_cancel_coalescing",
+              [](const c10::intrusive_ptr<::c10d::ProcessGroup>& self,
+                 const c10::Device& device) {
+                self->cancelCoalescing(device.type());
+              },
+              py::arg("device_type"),
+              py::call_guard<py::gil_scoped_release>())
+          .def(
               "_register_backend",
               [](const c10::intrusive_ptr<::c10d::ProcessGroup>& self,
                  const c10::Device& device,
@@ -5059,6 +5067,11 @@ such as `dist.all_reduce(tensor, async_op=True)`.
                   Letting the current stream block on the completion of the NCCL work.
                   However, if timeout is set, it will block the CPU thread until the NCCL work is completed
                   or timed out. If timeout, exception will be thrown.
+
+              .. note ::
+                  A work issued inside a coalescing window may not launch until
+                  the window closes. Until then wait() and synchronize() return
+                  without waiting on it: wait on the work the window returns.
             )")
           .def(
               "block_current_stream",
@@ -5071,6 +5084,9 @@ such as `dist.all_reduce(tensor, async_op=True)`.
               will block the CUDA stream until the operation is complete.
 
               This returns immediately in all cases.
+
+              A work issued inside a coalescing window may not launch until the
+              window closes. Until then there is nothing to block the stream on.
 
               To check whether an operation was successful you should check the
               Work object result asynchronously.
@@ -5099,6 +5115,9 @@ such as `dist.all_reduce(tensor, async_op=True)`.
             Gloo send/recv works complete the future only in ``wait()``; it stays
             pending until the work is waited on.
 
+            The future of a work issued inside a coalescing window may complete
+            only when the window closes: a wait on it inside the window hangs.
+
             Python ``Work`` subclasses may override this to return a
             ``torch.futures.Future``. FlightRecorder calls it once per op as
             the op is issued, so overrides must be cheap and must not block.
@@ -5118,6 +5137,8 @@ such as `dist.all_reduce(tensor, async_op=True)`.
                 A ``torch.futures.Future`` object which is associated with the completion of
                 the ``Work``. As an example, a future object can be retrieved
                 by ``fut = process_group.allreduce(tensors).get_future()``.
+                The future of a work issued inside a coalescing window may complete
+                only when the window closes: a wait on it inside the window hangs.
 
             Example::
                 Below is an example of a simple allreduce DDP communication hook that uses

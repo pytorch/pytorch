@@ -581,6 +581,7 @@ class PyProcessGroup : public ProcessGroup {
         static_cast<const ProcessGroup*>(this), "start_coalescing");
     if (override) {
       override(c10::Device(deviceType));
+      window_open_ = true;
       return;
     }
     return ProcessGroup::startCoalescing(deviceType);
@@ -588,6 +589,7 @@ class PyProcessGroup : public ProcessGroup {
 
   c10::intrusive_ptr<Work> endCoalescing(c10::DeviceType deviceType) override {
     pybind11::gil_scoped_acquire gil;
+    window_open_ = false;
     pybind11::function override = pybind11::get_override(
         static_cast<const ProcessGroup*>(this), "end_coalescing");
     if (override) {
@@ -596,6 +598,21 @@ class PyProcessGroup : public ProcessGroup {
     }
     return ProcessGroup::endCoalescing(deviceType);
   }
+
+  // Python has no hook to discard a window, so a cancelled one is ended.
+  void cancelCoalescing(c10::DeviceType deviceType) noexcept override {
+    if (!window_open_) {
+      return ProcessGroup::cancelCoalescing(deviceType);
+    }
+    try {
+      endCoalescing(deviceType);
+    } catch (const std::exception& e) {
+      TORCH_WARN("Failed to end a cancelled coalescing window: ", e.what());
+    }
+  }
+
+ private:
+  bool window_open_ = false;
 };
 
 class TORCH_PYTHON_API PythonOnCompletionHook {
