@@ -3812,7 +3812,16 @@ class TestConvolutionNNDevice(NNTestCase):
         c = nn.Conv2d(
             2, 2, kernel_size=3, stride=1, padding=1, groups=2, dtype=torch.half
         ).to(memory_format=torch.channels_last)
-        yref = c(x)
+        # oneDNN >= 3.13 fails this fp16 conv on AMX-FP16 CPUs (#208199)
+        cpu_ref_broken = (
+            torch.backends.mkldnn.is_available() and torch.cpu._is_amx_fp16_supported()
+        )
+        if cpu_ref_broken:
+            yref = F.conv2d(
+                x.float(), c.weight.float(), c.bias.float(), padding=1, groups=2
+            ).half()
+        else:
+            yref = c(x)
         y = c.to(device=device)(x.to(device=device))
         self.assertEqual(yref, y, atol=5e-3, rtol=1e-4)
         del y, yref
