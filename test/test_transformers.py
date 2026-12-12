@@ -6461,6 +6461,36 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
         finally:
             torch.backends.cuda.preferred_rocm_fa_library(previous_library)
 
+    @onlyCUDA
+    @unittest.skipIf(not TEST_WITH_ROCM, "ROCm CK SDPA regression")
+    @unittest.skipIf(not PLATFORM_SUPPORTS_CK_SDPA, "CK SDPA is not available")
+    @parametrize("dtype", [torch.float16, torch.bfloat16])
+    @parametrize("is_causal", [False, True])
+    def test_flash_attention_ck_backwards_determinism(self, device, dtype: torch.dtype, is_causal: bool):
+        previous_library = torch.backends.cuda.preferred_rocm_fa_library()
+        try:
+            torch.backends.cuda.preferred_rocm_fa_library("ck")
+            # Long enough for the non-deterministic backward to split dq accumulation across workgroups.
+            shape = (1, 1, 4096, 64)
+            q, k, v = (torch.randn(shape, device=device, dtype=dtype, requires_grad=True) for _ in range(3))
+            grad_out = torch.randn(shape, device=device, dtype=dtype)
+            with sdpa_kernel(backends=[SDPBackend.FLASH_ATTENTION]), use_deterministic_algorithims(True, warn_only=False):
+                out = F.scaled_dot_product_attention(q, k, v, is_causal=is_causal)
+                grads = torch.autograd.grad(out, (q, k, v), grad_out)
+                for _ in range(20):
+                    rerun = F.scaled_dot_product_attention(q, k, v, is_causal=is_causal)
+                    self.assertEqual(torch.autograd.grad(rerun, (q, k, v), grad_out), grads, atol=0, rtol=0)
+            refs = query_key_value_clones(q, k, v, dtype=torch.float32)
+            with sdpa_kernel(backends=[SDPBackend.MATH]), tf32_off():
+                out_ref = F.scaled_dot_product_attention(*refs, is_causal=is_causal)
+                grads_ref = torch.autograd.grad(out_ref, refs, grad_out.float())
+                out_lp_ref = F.scaled_dot_product_attention(q, k, v, is_causal=is_causal)
+                grads_lp_ref = torch.autograd.grad(out_lp_ref, (q, k, v), grad_out)
+            fudge_factors = {"out": 10.0, "grad_query": 32.0, "grad_key": 16.0}
+            check_out_and_grad((out_ref, out_lp_ref, out), *zip(grads_ref, grads_lp_ref, grads), fudge_factors=fudge_factors)
+        finally:
+            torch.backends.cuda.preferred_rocm_fa_library(previous_library)
+
     @skipXPUIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU, "XPU Flash Attention is not supported")
     @unittest.skipIf(
         not PLATFORM_SUPPORTS_CK_SDPA,
