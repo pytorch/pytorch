@@ -1060,6 +1060,34 @@ class TestBinaryUfuncsDevice(TestCase):
             )
             raise AssertionError(msg)
 
+    @parametrize("dtype", all_types_and(torch.half))
+    def test_rdivmod(self, device, dtype):
+        samples = [(2, 3)]
+        if dtype.is_floating_point:
+            samples += [(2.5, 3), (3.3, 2)]
+        if dtype != torch.uint8:
+            samples += [(-2, 3), (2, -3)]
+        for a, b in samples:
+            q, r = divmod(a, b)
+            tq, tr = divmod(a, torch.tensor(b, dtype=dtype, device=device))
+
+            self.assertIsInstance(tq, torch.Tensor)
+            self.assertIsInstance(tr, torch.Tensor)
+            self.assertEqual(tq, torch.tensor(q, dtype=dtype, device=device))
+            self.assertEqual(tr, torch.tensor(r, dtype=dtype, device=device))
+
+    @skipCUDAIfNotRocm  # same as `test_fmod_remainder_by_zero_integral`
+    @parametrize("dtype", integral_types())
+    def test_divmod_zero_integral(self, device, dtype):
+        a = torch.tensor([0, 1], dtype=dtype, device=device)
+
+        if device == "cpu":
+            with self.assertRaisesRegex(RuntimeError, "ZeroDivisionError"):
+                torch.divmod(a, a)
+        else:
+            # On non-CPU devices, we do not expect an exception to be raised for zero division with integral types.
+            torch.divmod(a, a)
+
     @skipCPUIf(True, "compares against CPU")
     @dtypes(torch.float32, torch.bfloat16, torch.half)
     def test_inner_dim_broadcast_special_values(self, device, dtype):
@@ -5179,9 +5207,10 @@ tensor_binary_ops = [
     "__or__",
     "__ror__",
     "__ior__",
+    "__divmod__",
+    "__rdivmod__",
     # Unsupported operators
     # '__imatmul__',
-    # '__divmod__', '__rdivmod__', '__idivmod__',
 ]
 
 
