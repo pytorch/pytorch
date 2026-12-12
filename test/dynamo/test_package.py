@@ -263,6 +263,11 @@ def _inlined_layer(x):
     return _inlined_mul(_inlined_add(x)).sin()
 
 
+@torch._dynamo.allow_in_graph
+def _in_graph_leaf(x):
+    return x * 3
+
+
 @torch._dynamo.disable
 def _opaque(y):
     return y + 0
@@ -570,6 +575,36 @@ print(eval(f"bbmod.{name}.{path}") is code)
         ctx.save_package(package, self.path())
         torch._dynamo.reset()
         return ctx.load_package(fn, self.path())
+
+    def test_an_eager_graph_reloads_as_traced(self):
+        def writes_into_zeros(x):
+            padded = torch.zeros(2, 4)
+            padded[:, :3] = x
+            return padded.flip(1)
+
+        def calls_a_leaf(x):
+            return _in_graph_leaf(x) + 1
+
+        # GraphModule's own pickling retraces the graph's source at load. That
+        # runs torch.zeros there, so flip reads a constant instead of what x is
+        # written into, and it inlines the allow_in_graph leaf.
+        x = torch.randn(2, 3)
+        for fn in (writes_into_zeros, calls_a_leaf):
+            package = CompilePackage(fn)
+            expected = torch._dynamo.optimize("eager", package=package)(fn)(x)
+            eager = dict(package.cached_backends)
+            (traced,) = (backend.__self__.code for backend in eager.values())
+            package, backends = self._reload_eager_package(fn, package, eager)
+            (artifact,) = backends.values()
+            # dill pickles a slice through its own loader, which a process
+            # without dill cannot load.
+            self.assertNotIn(b"dill", artifact.content)
+            self.assertEqual(artifact.after_deserialization().__self__.code, traced)
+            compiled_fn = torch._dynamo.optimize(package=package)(fn)
+            package.install(backends)
+            with torch.compiler.set_stance("fail_on_recompile"):
+                self.assertEqual(compiled_fn(x), expected)
+            package.uninstall()
 
     def test_refuse_callback_runs_a_miss_of_an_eager_fallback_frame_eagerly(self):
         from torch._dynamo.eval_frame import (

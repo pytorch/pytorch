@@ -1,8 +1,9 @@
-// Rank-1 GEMV kernels (M==1 xor N==1): gemv_t (output along matrix columns,
+// GEMV kernels. Rank-1 (M==1 xor N==1): gemv_t (output along matrix columns,
 // simdgroups split K), gemv_t2d (gemv_t with a 2D lane layout and 16-byte
 // loads), gemv_nt (one simdgroup per output row) and gemv_nt_sk (one output
 // row per threadgroup, simdgroups split K), each instantiated over the
-// MB_GEMV_* config matrix for float/half/bfloat.
+// MB_GEMV_* config matrix for float/half/bfloat. gemv_rows runs 2 to
+// kGemvRowsMax rows of x @ W.t().
 #pragma once
 
 template <typename DT, int VEC, bool XC, typename IDX>
@@ -375,6 +376,107 @@ kernel void gemv_nt_sk(device const DT* A [[buffer(0)]],
   }
 }
 
+// y[t] = A @ x[t] for up to RN rows x[t]: A is (N, K) row-major, rows of A
+// and of x 16-byte aligned. Each threadgroup owns kGemvRowsCols rows of A,
+// split over K by NSIMD simdgroups.
+template <typename DT, int NSIMD, int RN, GemmEpilogue EPI>
+kernel void gemv_rows(device const DT* A [[buffer(0)]],
+                      device const DT* x [[buffer(1)]],
+                      device DT* y [[buffer(2)]],
+                      constant GemvDims& gP [[buffer(3)]],
+                      device const DT* bias [[buffer(4)]],
+                      constant ::c10::metal::array<float, 2>& alpha_beta [[buffer(5)]],
+                      uint3 tgid [[threadgroup_position_in_grid]],
+                      uint sgid [[simdgroup_index_in_threadgroup]],
+                      uint lane [[thread_index_in_simdgroup]]) {
+  using ACC_T = ::c10::metal::opmath_t<DT>;
+  constexpr int VEC = kGemvWideLoadBytes / sizeof(DT);
+  constexpr int cols = kGemvRowsCols;
+  constexpr int k_stride = int(::c10::metal::simdgroup_size) * VEC;
+  using Vec = ::c10::metal::aligned_vector<DT, VEC>;
+  const int gN = int(gP.n), gK = int(gP.K), gLda = int(gP.ld), gRows = int(gP.rows);
+  const int n0 = int(tgid.x) * cols;
+  const device DT* arow[cols];
+#pragma unroll
+  for (int c = 0; c < cols; ++c) {
+    arow[c] = A + min(n0 + c, gN - 1) * gLda;
+  }
+  const device DT* xrow[RN];
+#pragma unroll
+  for (int t = 0; t < RN; ++t) {
+    xrow[t] = x + min(t, gRows - 1) * int(gP.x_ld);
+  }
+  ACC_T acc[RN][cols];
+#pragma unroll
+  for (int t = 0; t < RN; ++t) {
+#pragma unroll
+    for (int c = 0; c < cols; ++c) {
+      acc[t][c] = (ACC_T)0;
+    }
+  }
+  const bool split = gK <= kGemvRowsSplitBytes / int(sizeof(DT));
+  const int k_per_simd = split ? ::c10::metal::ceil_div(gK / VEC, NSIMD) * VEC : k_stride;
+  const int k_lo = int(sgid) * k_per_simd, k_hi = split ? min(gK, k_lo + k_per_simd) : gK;
+  for (int k = k_lo + int(lane) * VEC; k + VEC <= k_hi; k += split ? k_stride : NSIMD * k_stride) {
+    Vec xv[RN];
+#pragma unroll
+    for (int t = 0; t < RN; ++t) {
+      xv[t] = load_x<DT, VEC, true>(xrow[t], k, 1);
+    }
+#pragma unroll
+    for (int c = 0; c < cols; ++c) {
+      const Vec av = load_matrix<DT, VEC, false>(arow[c], k, 1);
+#pragma unroll
+      for (int t = 0; t < RN; ++t) {
+#pragma unroll
+        for (int i = 0; i < VEC; ++i) {
+          acc[t][c] += (ACC_T)av.v[i] * (ACC_T)xv[t].v[i];
+        }
+      }
+    }
+  }
+  if (sgid == NSIMD - 1 && lane == 0) {
+    for (int k = (gK / VEC) * VEC; k < gK; ++k) {
+#pragma unroll
+      for (int c = 0; c < cols; ++c) {
+        const ACC_T av = (ACC_T)arow[c][k];
+#pragma unroll
+        for (int t = 0; t < RN; ++t) {
+          acc[t][c] += av * (ACC_T)xrow[t][k];
+        }
+      }
+    }
+  }
+  threadgroup ACC_T partials[NSIMD][RN][cols];
+#pragma unroll
+  for (int t = 0; t < RN; ++t) {
+#pragma unroll
+    for (int c = 0; c < cols; ++c) {
+      const ACC_T s = simd_sum(acc[t][c]);
+      if (lane == 0) {
+        partials[sgid][t][c] = s;
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sgid != 0) {
+    return;
+  }
+  for (int idx = int(lane); idx < RN * cols; idx += int(::c10::metal::simdgroup_size)) {
+    const int t = idx / cols, c = idx % cols, n = n0 + c;
+    if (n >= gN || t >= gRows) {
+      continue;
+    }
+    ACC_T s = (ACC_T)0;
+#pragma unroll
+    for (int g = 0; g < NSIMD; ++g) {
+      s += partials[g][t][c];
+    }
+    y[t * int(gP.y_ld) + n] =
+        apply_epilogue<EPI, DT, ACC_T>(s, t, n, bias, int(gP.bias_r), int(gP.bias_c), alpha_beta[0], alpha_beta[1]);
+  }
+}
+
 // Explicit instantiations (host_name = dispatch key): exactly the configs the
 // GemvPolicy can emit, closed under clamp_vec (vec halved when the matrix is
 // not vec-aligned) and the T2D/NtSk->Standard misalignment fallbacks.
@@ -492,6 +594,34 @@ kernel void gemv_nt_sk(device const DT* A [[buffer(0)]],
 MB_GEMV_FLOAT(float)
 MB_GEMV_LP(half)
 MB_GEMV_LP(bfloat)
+
+#define MB_GEMV_ROWS(DT, NSIMD, RN, EN, EV)                                           \
+  template [[host_name("gemv_rows_" #DT "_" #NSIMD "_" #RN "_" #EN)]] kernel void     \
+  gemv_rows<DT, NSIMD, RN, GemmEpilogue::EV>(device const DT*,                        \
+                                             device const DT*,                        \
+                                             device DT*,                              \
+                                             constant GemvDims&,                      \
+                                             device const DT*,                        \
+                                             constant ::c10::metal::array<float, 2>&, \
+                                             uint3,                                   \
+                                             uint,                                    \
+                                             uint);
+
+#define MB_GEMV_ROWS_E(DT, NSIMD, RN)     \
+  MB_GEMV_ROWS(DT, NSIMD, RN, none, None) \
+  MB_GEMV_ROWS(DT, NSIMD, RN, ab, Bias)
+// Row counts round up to a power of two, K whole or split across
+// kGemvRowsSimdgroups.
+#define MB_GEMV_ROWS_DT(DT) \
+  MB_GEMV_ROWS_E(DT, 1, 2)  \
+  MB_GEMV_ROWS_E(DT, 1, 4)  \
+  MB_GEMV_ROWS_E(DT, 4, 2)  \
+  MB_GEMV_ROWS_E(DT, 4, 4)
+static_assert(kGemvRowsMax == 4 && kGemvRowsSimdgroups == 4, "update the gemv_rows instantiations");
+
+MB_GEMV_ROWS_DT(float)
+MB_GEMV_ROWS_DT(half)
+MB_GEMV_ROWS_DT(bfloat)
 
 // 64-bit-index variants for operands whose element offsets overflow int32
 // (matrix numel > 2^31, or huge view strides). Such matrices are DRAM-bound,

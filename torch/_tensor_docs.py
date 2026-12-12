@@ -6157,6 +6157,9 @@ must be true:
 
     * ``self.dim()`` must be greater than 0.
     * ``self.stride(-1)`` must be 1.
+    * One of the two element sizes must divide the other (for example, the
+      3-byte ``torch.float6_e2m3fn_x4`` can be viewed as ``torch.uint8`` but
+      not as ``torch.int16``).
 
 Additionally, if the element size of :attr:`dtype` is greater than that of
 ``self.dtype``, the following conditions must be true as well:

@@ -743,11 +743,13 @@ class TestUnbackedTiling(TestCase):
         env, _ = self._shape_env(unbacked)
         with V.set_graph_handler(Mock(sizevars=SizeVarAllocator(env))):
             result = BlockPatternMatcher.match_mod_div_block_expr(
-                indexing, index, numel, 2
+                indexing, {index: numel}
             )
         self.assertIsNotNone(result)
-        self.assertEqual(result[0][0], leading)
-        self.assertEqual(PythonPrinter().doprint(result[0][0]), str(leading))
+        self.assertEqual(result.dims[index], [leading, divisor])
+        self.assertEqual(result.strides[index], [divisor, 1])
+        self.assertEqual(result.offset, 0)
+        self.assertEqual(PythonPrinter().doprint(result.dims[index][0]), str(leading))
         self.assertEqual(env.guards, [])
         self.assertEqual(env.deferred_runtime_asserts, {})
 

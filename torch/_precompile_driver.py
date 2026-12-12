@@ -52,11 +52,13 @@ if TYPE_CHECKING:
     # False as emitted; load(allow_serve_time_compiles=True) flips it to True.
     _ALLOW_SERVE_TIME_COMPILES: bool = False
     # Per backend id, the Inductor config that backend is post-compiled under:
-    # CUDA graphs on if one of its graphs compiled with them asked for. A
-    # backend other than Inductor has no entry: its subgraphs have none.
+    # CUDA graphs on if one of its graphs compiled with them asked for, and the
+    # capture's cudagraph_trees. A backend other than Inductor has no entry:
+    # its subgraphs have none.
     CUDAGRAPH_CONFIG: dict[str, dict[str, bool]] = {}
-    # The capture's normalized mode/options, which a serve-time compile uses;
-    # None when they have no literal form.
+    # The capture's normalized mode/options and the CUDA graph settings it
+    # resolved at capture(), which a serve-time compile uses; None when the
+    # options have no literal form.
     INDUCTOR_OPTIONS: dict[str, object] | None = {}
     BACKEND: str = ""
     FN_NAME: str = ""

@@ -273,9 +273,8 @@ class BenchmarkFusionTestTemplate:
 
             _, out_code2 = run_and_get_code(foo_c, m, inp)
 
-        guard = "DeviceGuard|_exchange_device"
         for c in out_code[0], out_code2[0]:
-            FileCheck().check("async_compile.wait").check_regex(guard).check_count(
+            FileCheck().check("async_compile.wait").check("DeviceGuard").check_count(
                 f"empty_strided_{GPU_TYPE}", 1, exactly=True
             ).check_regex("buf[0-9]* = buf[0-9]*; del buf[0-9]*").check("return").run(c)
 

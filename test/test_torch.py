@@ -1578,6 +1578,35 @@ class TestTorchDeviceType(TestCase):
             'upsample_bilinear2d_backward_out_cuda',
             False)
 
+    # Calls the aten op directly, so the native backward is checked for both
+    # memory formats without going through F.interpolate.
+    @onlyCUDA
+    @skipIfTorchInductor("https://github.com/pytorch/pytorch/issues/113707")
+    @parametrize("memory_format", [torch.contiguous_format, torch.channels_last],
+                 name_fn=lambda memory_format: str(memory_format).split(".")[-1])
+    def test_deterministic_upsample_bilinear2d_backward_native(self, device, memory_format):
+        input_size = (2, 8, 5, 6)
+        output_size = (17, 23)
+        grad_output = torch.randn(
+            2, 8, *output_size, device=device
+        ).contiguous(memory_format=memory_format)
+
+        def fn():
+            return torch.ops.aten.upsample_bilinear2d_backward(
+                grad_output, output_size, input_size, False)
+
+        self.check_nondeterministic_alert(
+            fn,
+            'upsample_bilinear2d_backward_out_cuda',
+            False)
+        with DeterministicGuard(True):
+            first = fn()
+            second = fn()
+        self.assertEqual(first, second, atol=0, rtol=0)
+        expected = torch.ops.aten.upsample_bilinear2d_backward(
+            grad_output.cpu(), output_size, input_size, False)
+        self.assertEqual(first, expected)
+
     def test_no_nondeterministic_alert_interpolate_trilinear(self, device):
         input = torch.randn(1, 2, 4, 4, 4, device=device, requires_grad=True)
 
@@ -1658,7 +1687,6 @@ class TestTorchDeviceType(TestCase):
     # including the scalar channels-last fallback. Keep dtype-specific vector
     # paths and scale-factor recomputation here.
     @onlyCUDA
-    @skipIfRocm
     @skipIfTorchInductor("https://github.com/pytorch/pytorch/issues/113707")
     @parametrize("case", [
         {"name": "nhwc_vec_fp16", "shape": (1, 8, 4, 5),
@@ -10875,6 +10903,14 @@ tensor([[[1.+1.j, 1.+1.j, 1.+1.j,  ..., 1.+1.j, 1.+1.j, 1.+1.j],
     def test_parallel_info(self):
         torch.__config__.parallel_info()
 
+    @unittest.skipIf(not IS_WINDOWS, "Windows pthreadpool shutdown regression")
+    def test_set_num_threads_exit(self):
+        subprocess.run(
+            [sys.executable, "-c", "import torch; torch.set_num_threads(2)"],
+            check=True,
+            timeout=10,
+        )
+
     def test_get_cpu_capability(self):
         # This method is primarily exposed for torchvision's resize
         torch.backends.cpu.get_cpu_capability()
@@ -11390,6 +11426,7 @@ tensor([[[1.+1.j, 1.+1.j, 1.+1.j,  ..., 1.+1.j, 1.+1.j, 1.+1.j],
             torch.float8_e8m0fnu: "f8e8m0fnu",
             torch.float8_e5m3fnu: "f8e5m3fnu",
             torch.float4_e2m1fn_x2: "f4e2m1fnx2",
+            torch.float6_e2m3fn_x4: "f6e2m3fnx4",
             torch.complex32: "c32",
             torch.bcomplex32: "bc32",
             torch.complex64: "c64",
@@ -11426,6 +11463,7 @@ tensor([[[1.+1.j, 1.+1.j, 1.+1.j,  ..., 1.+1.j, 1.+1.j, 1.+1.j],
             torch.float8_e5m2, torch.float8_e4m3fn,
             torch.float8_e5m2fnuz, torch.float8_e4m3fnuz,
             torch.float8_e8m0fnu, torch.float8_e5m3fnu, torch.float4_e2m1fn_x2,
+            torch.float6_e2m3fn_x4,
             torch.bits1x8, torch.bits2x4, torch.bits4x2, torch.bits8, torch.bits16,
         }
         self.assertEqual(set(torch._C._get_all_dtypes()), expected)

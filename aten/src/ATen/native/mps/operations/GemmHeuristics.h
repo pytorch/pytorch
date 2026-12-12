@@ -44,6 +44,7 @@ struct GemvTuning {
   int nt_sk_bytes_per_core; // so do matrices of at least this many bytes per
                             // core, 0 to disable
   int nt_sk_min_k; // below this K neither splits
+  int rows_sk_min_k; // gemv_rows splits K across simdgroups from this K up
 };
 
 // The built-in mps_tuning.json with PYTORCH_MPS_TUNING_FILE merged over it,

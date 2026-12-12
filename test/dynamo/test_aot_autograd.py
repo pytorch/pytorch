@@ -2067,13 +2067,15 @@ SeqNr|OrigAten|SrcFn|FwdSrcFn
             x.add_(1)
             return y + c
 
+        # With dynamic shapes, nonzero offsets are symbolic, so moving between
+        # nonzero offsets (or from nonzero to zero) reuses the graph.
         cases = [
-            ("full_to_partial", slice(0, 4), slice(0, 4), slice(0, 4), slice(2, 6)),
-            ("partial_to_full", slice(0, 4), slice(2, 6), slice(0, 4), slice(0, 4)),
-            ("shifted_both", slice(1, 5), slice(3, 7), slice(2, 6), slice(4, 8)),
+            ("full_to_partial", slice(0, 4), slice(0, 4), slice(0, 4), slice(2, 6), 2),
+            ("partial_to_full", slice(0, 4), slice(2, 6), slice(0, 4), slice(0, 4), 1),
+            ("shifted_both", slice(1, 5), slice(3, 7), slice(2, 6), slice(4, 8), 1),
         ]
         for dynamic in (False, True):
-            for name, s1x, s1c, s2x, s2c in cases:
+            for name, s1x, s1c, s2x, s2c, dynamic_frames in cases:
                 with self.subTest(dynamic=dynamic, case=name):
                     torch._dynamo.reset()
                     cnt = CompileCounterWithBackend("aot_eager")
@@ -2105,7 +2107,7 @@ SeqNr|OrigAten|SrcFn|FwdSrcFn
                     ref2 = f(b2_ref[s2x], torch.zeros(4), b2_ref[s2c])
                     self.assertEqual(out2, ref2)
                     self.assertEqual(b2, b2_ref)
-                    self.assertEqual(cnt.frame_count, 2)
+                    self.assertEqual(cnt.frame_count, dynamic_frames if dynamic else 2)
 
     def test_synthetic_base_storage_offset_guard_with_lifted_param(self):
         w = torch.full((4,), 10.0)

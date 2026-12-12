@@ -654,6 +654,77 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
     @functorch_config.patch(
         {"enable_autograd_cache": True, "strict_autograd_cache": True}
     )
+    def test_storage_overlap_unbacked(self):
+        """
+        Unbacked sizes make the overlap of inputs that share a storage
+        undecidable, which must not keep the graph out of the cache.
+        """
+
+        def fn(x, y):
+            return x.sum() + y.sum()
+
+        def make_args():
+            base = torch.arange(10.0)
+            x, y = base[:6], base[2:]
+            torch._dynamo.decorators.mark_unbacked(x, 0)
+            torch._dynamo.decorators.mark_unbacked(y, 0)
+            return x, y
+
+        compiled_fn = torch.compile(fn, backend="inductor")
+        self.assertEqual(fn(*make_args()), compiled_fn(*make_args()))
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 1)
+
+        self._clear_dynamo_and_codecache()
+        self.assertEqual(fn(*make_args()), compiled_fn(*make_args()))
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
+
+    @inductor_config.patch("fx_graph_remote_cache", False)
+    @inductor_config.patch("fx_graph_cache", True)
+    @functorch_config.patch({"enable_autograd_cache": True})
+    @parametrize("dynamic", (False, True))
+    def test_input_mutation_storage_overlap(self, dynamic):
+        """
+        Graphs traced with disjoint vs. overlapping mutated inputs must get
+        separate cache entries, and a cache hit must still guard on the input
+        storage overlap so the other aliasing pattern recompiles.
+        """
+
+        def fn(x, y):
+            x.add_(1)
+            y.clamp_(min=0)
+            return x.clone()
+
+        def disjoint():
+            a = torch.full((3,), -10.0)
+            return a, a.clone()
+
+        def aliased():
+            a = torch.full((3,), -10.0)
+            return a, a.view(-1)
+
+        compiled_fn = torch.compile(fn, backend="inductor", dynamic=dynamic)
+
+        def check(make_args):
+            eager_args, compiled_args = make_args(), make_args()
+            self.assertEqual(fn(*eager_args), compiled_fn(*compiled_args))
+            self.assertEqual(eager_args, compiled_args)
+
+        for make_args in (disjoint, aliased):
+            check(make_args)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 2)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 0)
+
+        self._clear_dynamo_and_codecache()
+        for make_args in (disjoint, aliased):
+            check(make_args)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 2)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 2)
+
+    @inductor_config.patch("fx_graph_remote_cache", False)
+    @inductor_config.patch("fx_graph_cache", True)
+    @functorch_config.patch(
+        {"enable_autograd_cache": True, "strict_autograd_cache": True}
+    )
     def test_lookup_races_with_concurrent_clear(self):
         """
         The local cache root is shared by every process of this user, so another

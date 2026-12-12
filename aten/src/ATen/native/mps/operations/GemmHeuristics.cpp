@@ -65,6 +65,7 @@ constexpr auto kGemvFields = std::to_array<GemvField>({
     {"nt_sk_rows_per_core", &GemvTuning::nt_sk_rows_per_core, 0, 1 << 20, true},
     {"nt_sk_bytes_per_core", &GemvTuning::nt_sk_bytes_per_core, 0, 1 << 30, true},
     {"nt_sk_min_k", &GemvTuning::nt_sk_min_k, 0, 1 << 30, true},
+    {"rows_sk_min_k", &GemvTuning::rows_sk_min_k, 0, 1 << 30, true},
 });
 
 GemvTuning parse_gemv(const json& entry, bool fp32, const std::string& where) {

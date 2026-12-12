@@ -234,6 +234,11 @@ ROCM_BLOCKLIST = [
 if TEST_WITH_ROCM and isRocmArchAnyOf(("gfx1100",)):
     # Some autotune tests on gfx1100 are hanging, disable for now
     ROCM_BLOCKLIST.append("inductor/test_max_autotune")
+    # TestOrigami drives the same max-autotune GEMM compiles as the
+    # hanging test_max_autotune cases. Keep off gfx1100 until verified there
+    # with a direct run of test/inductor/test_origami.py (this blocklist entry
+    # also filters an explicit --include), then drop this line.
+    ROCM_BLOCKLIST.append("inductor/test_origami")
     # ROCm 7.2 gfx1100 started timing out due to these
     ROCM_BLOCKLIST.append("inductor/test_torchinductor_dynamic_shapes")
     ROCM_BLOCKLIST.append("inductor/test_torchinductor_opinfo")

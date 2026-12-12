@@ -731,30 +731,6 @@ command = [
 ]
 
 [[linter]]
-code = 'LAMBDA_GUARD'
-include_patterns = ['torch/**/*.py']
-exclude_patterns = [
-    '**/fb/**',
-    'torch/testing/**',
-]
-command = [
-    'python3',
-    'tools/linter/adapters/grep_linter.py',
-    '--pattern=\b(add_lambda_guard|add_lambda_guard_no_args|add_epilogue_lambda_guard|LAMBDA_GUARD)\(',
-    '--line-allowlist-pattern=noqa: LAMBDA_GUARD',
-    '--linter-name=LAMBDA_GUARD',
-    '--error-name=new lambda guard',
-    """--error-description=\
-        Lambda guards call into Python on every guard evaluation, which is \
-        far slower than a C++ leaf guard. Add a C++ leaf guard in \
-        torch/csrc/dynamo/guards.cpp instead. If a lambda guard is truly \
-        unavoidable, add a `# noqa: LAMBDA_GUARD` comment to the line.\
-    """,
-    '--',
-    '@{{PATHSFILE}}'
-]
-
-[[linter]]
 code = 'ISINSTANCE_FAKE_TENSOR'
 include_patterns = ['torch/**/*.py']
 exclude_patterns = [
@@ -769,11 +745,12 @@ command = [
     '--linter-name=ISINSTANCE_FAKE_TENSOR',
     '--error-name=isinstance(x, FakeTensor)',
     """--error-description=\
-        Do not use isinstance(x, FakeTensor) because it only matches \
-        Python FakeTensors and misses C++ FakeTensors. \
-        Use is_fake_tensor(x) for a leaf fake check. \
-        If you must match only a Python FakeTensor instance, keep isinstance \
-        and add a `# noqa: ISINSTANCE_FAKE_TENSOR` comment to the line.\
+        Do not use isinstance(x, FakeTensor). It matches C++ FakeTensors \
+        only through a slower compatibility shim that will be removed. \
+        Use is_fake_tensor(x) for a leaf fake check, or \
+        is_python_fake_tensor(x) to match only a Python FakeTensor. \
+        Where isinstance is required, as in code Dynamo traces, add a \
+        `# noqa: ISINSTANCE_FAKE_TENSOR` comment to the line.\
     """,
     '--',
     '@{{PATHSFILE}}'

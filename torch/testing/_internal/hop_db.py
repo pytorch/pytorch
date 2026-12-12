@@ -252,20 +252,30 @@ def sample_inputs_flex_attention_backward(
     def mask_mod(b, h, m, n):
         return m >= n
 
-    q, k, v = (make_arg(2, 2, 128, 16, low=0.1, high=2) for _ in range(3))
     block_mask = create_block_mask(mask_mod, B=2, H=2, Q_LEN=128, KV_LEN=128, device=device)
-    scale = 1.0 / q.size(-1) ** 0.5
-    out, logsumexp, _ = flex_attention_hop(
-        q, k, v, score_mod, block_mask.as_tuple(), scale, {},
-    )
-    yield SampleInput(
-        q,
-        args=(
-            k, v, out.detach(), logsumexp.detach(), torch.rand_like(out), None,
-            score_mod, None, block_mask.as_tuple(),
-            scale, {}, (), (),
-        ),
-    )
+    # A dropped grad_dtype is observable only if it differs from the input dtype. The
+    # widened sample uses a zero grad_out, so eager and compiled agree exactly at fp32
+    # (accuracy is tested in test_flex_attention.py).
+    for input_dtype, grad_dtype in ((dtype, None), (torch.float16, torch.float32)):
+        q, k, v = (
+            make_arg(2, 2, 128, 16, low=0.1, high=2, dtype=input_dtype)
+            for _ in range(3)
+        )
+        scale = 1.0 / q.size(-1) ** 0.5
+        out, logsumexp, _ = flex_attention_hop(
+            q, k, v, score_mod, block_mask.as_tuple(), scale, {},
+        )
+        yield SampleInput(
+            q,
+            args=(
+                k, v, out.detach(), logsumexp.detach(),
+                torch.rand_like(out) if grad_dtype is None else torch.zeros_like(out),
+                None,
+                score_mod, None, block_mask.as_tuple(),
+                scale, {}, (), (),
+            ),
+            kwargs={"grad_dtype": grad_dtype},
+        )
 
 
 def sample_inputs_flex_attention_backward_explicit_buffers(
@@ -313,6 +323,8 @@ def simple_flex_attention_backward(
     kernel_options,
     score_mod_other_buffers,
     mask_mod_other_buffers,
+    *,
+    grad_dtype=None,
 ):
     return torch.ops.higher_order.flex_attention_backward(
         query,
@@ -329,6 +341,7 @@ def simple_flex_attention_backward(
         kernel_options,
         score_mod_other_buffers,
         mask_mod_other_buffers,
+        grad_dtype=grad_dtype,
     )
 
 

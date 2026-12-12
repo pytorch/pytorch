@@ -7,7 +7,6 @@ import torch
 import torch.utils._pytree as pytree
 from torch._dynamo.utils import counters
 from torch._inductor import compile_to_python, config, load_from_python
-from torch._inductor.codegen.common import get_device_op_overrides
 from torch._inductor.decomposition import select_decomp_table
 from torch._inductor.standalone_compile import NoRunnableInductorModuleError
 from torch._inductor.utils import fresh_cache
@@ -205,25 +204,6 @@ class TestInductorCompileToPythonGPUCodegen(TestCase):
     # (no option overrides); ``_extract_call`` normalizes the entry-point signature so the
     # golden is independent of the graph_partition default (Runner method in OSS, flat
     # ``def call`` in fbcode).
-    def setUp(self):
-        super().setUp()
-        device_ops = get_device_op_overrides(GPU_TYPE)
-        # Devices with exchange functions guard the body with try/finally instead
-        # of a device_guard() context manager.
-        set_device = device_ops.set_device(0)
-        if device_ops.device_exchange_functions() is None:
-            self.enter_device = (
-                f"with {device_ops.device_guard(0)}:\n        {set_device}"
-            )
-            self.exit_device = ""
-        else:
-            self.enter_device = (
-                f"_prev_device_0 = _exchange_device(0)\n    try:\n        {set_device}"
-            )
-            self.exit_device = (
-                "\n    finally:\n        _maybe_exchange_device(_prev_device_0)"
-            )
-
     def _inner_call(self, m, x):
         gm = _capture(m, x)
         src, _cache = compile_to_python(gm, _flat_inputs(m, x))
@@ -240,13 +220,14 @@ def call(args):
     flat_1, = args
     args.clear()
     assert_size_stride(flat_1, (128, 64), (64, 1), 'input')
-    {self.enter_device}
+    with torch.{GPU_TYPE}._DeviceGuard(0):
+        torch.{GPU_TYPE}.set_device(0)
         flat_1 = copy_if_misaligned(flat_1)
         buf0 = empty_strided_{GPU_TYPE}((128, 64), (64, 1), torch.float32)
         # Topologically Sorted Source Nodes: [], Original ATen: []
         raw_stream0 = get_raw_stream(0)
         triton_poi_fused_0.run(flat_1, buf0, 8192, stream=raw_stream0)
-        del flat_1{self.exit_device}
+        del flat_1
     return (buf0, )""",
         )
         # The pointwise fusion lowers to a single @triton.jit pointwise kernel; the
@@ -275,13 +256,14 @@ def call(args):
     flat_1, = args
     args.clear()
     assert_size_stride(flat_1, (64, 256), (256, 1), 'input')
-    {self.enter_device}
+    with torch.{GPU_TYPE}._DeviceGuard(0):
+        torch.{GPU_TYPE}.set_device(0)
         flat_1 = copy_if_misaligned(flat_1)
         buf0 = empty_strided_{GPU_TYPE}((64, ), (1, ), torch.float32)
         # Topologically Sorted Source Nodes: [], Original ATen: []
         raw_stream0 = get_raw_stream(0)
         triton_per_fused_0.run(flat_1, buf0, 64, 256, stream=raw_stream0)
-        del flat_1{self.exit_device}
+        del flat_1
     return (buf0, )""",
         )
         # A row reduction lowers to a (persistent) reduction Triton kernel doing the
@@ -315,7 +297,8 @@ def call(args):
     flat_1, flat_2, flat_3 = args
     args.clear()
     assert_size_stride_grouped((flat_3, flat_1), ((5, 4), (3, 4)), ((4, 1), (4, 1)), 'input')
-    {self.enter_device}
+    with torch.{GPU_TYPE}._DeviceGuard(0):
+        torch.{GPU_TYPE}.set_device(0)
         flat_3 = copy_if_misaligned(flat_3)
         flat_1 = copy_if_misaligned(flat_1)
         buf0 = empty_strided_{GPU_TYPE}((5, 3), (3, 1), torch.float32)
@@ -329,7 +312,7 @@ def call(args):
         # Topologically Sorted Source Nodes: [], Original ATen: [aten.add]
         raw_stream0 = get_raw_stream(0)
         triton_poi_fused_add_0.run(buf1, flat_2, 15, stream=raw_stream0)
-        del flat_2{self.exit_device}
+        del flat_2
     return (buf1, )""",
         )
         self.assertIn("extern_kernels.mm", call_src)
@@ -369,6 +352,9 @@ def call(args):
         # filtering needed. fresh_cache forces a cold autotune cache so the benchmark
         # compiles actually run, and the spy asserts they did, so the test cannot silently
         # degrade into a no-op. k >= 32*m and k >= 32*n makes decompose_k a candidate.
+        # decompose_k_min_output_tile_size=0 disables the split-count filter: on SM100+
+        # it needs ~num_sms/2 output tiles per split, which this 64x64 GEMM cannot
+        # reach, so a single split survives and nothing is autotuned.
         from torch._inductor.codegen.subgraph import SubgraphChoiceCaller
 
         m = (
@@ -396,6 +382,7 @@ def call(args):
                         "max_autotune": True,
                         "max_autotune_gemm_backends": "TRITON",
                         "triton.num_decompose_k_splits": 10,
+                        "triton.decompose_k_min_output_tile_size": 0,
                     },
                 )
         self.assertGreater(len(bench_calls), 0)  # benchmark lowerings actually ran

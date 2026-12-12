@@ -2519,6 +2519,19 @@ class ConstantLikeVariable(VariableTracker):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
+        if isinstance(self.value, re.Pattern) and name in ("sub", "subn"):
+            repl = args[0] if args else kwargs.get("repl")
+            if repl is not None and not (
+                repl.is_python_constant()
+                and isinstance(repl.as_python_constant(), (str, bytes))
+            ):
+                from .. import polyfills
+
+                fn = polyfills.pattern_sub if name == "sub" else polyfills.pattern_subn
+                return tx.inline_user_function_return(
+                    VariableTracker.build(tx, fn), [self, *args], kwargs
+                )
+
         # pyrefly: ignore [implicit-any]
         cargs, ckwargs = [], {}
         try:
@@ -2549,6 +2562,13 @@ class ConstantLikeVariable(VariableTracker):
             result, re.Match
         ):
             return VariableTracker.build(tx, result)
+        if isinstance(self.value, re.Pattern) and name == "finditer":
+            # Matching has no side effects, so the lazy iterator can be
+            # materialized at trace time.
+            items = [VariableTracker.build(tx, m) for m in result]
+            return variables.ListIteratorVariable(
+                items, mutation_type=variables.base.ValueMutationNew()
+            )
 
         unimplemented(
             gb_type="constant-like method call with unsupported return type",
@@ -2590,7 +2610,26 @@ class NumpyDTypeVariable(ConstantLikeVariable):
         # NumpyVariable.call_function, builder.py's
         # is_numpy_dtype branch, and ConstantLikeVariable.tp_getattro_impl's
         # isinstance(result, self.np_dtype) branch.
-        return cast("np.dtype[Any]", self.value).type.__name__
+        dtype = cast("np.dtype[Any]", self.value)
+        # .type.__name__ / .name drop endianness. Non-native byte order must
+        # not be lowered to a native scalar name (silent correctness bug).
+        if not dtype.isnative:
+            unimplemented(
+                gb_type="numpy.dtype with non-native byte order",
+                context=f"as_proxy {dtype!r}",
+                explanation=(
+                    "torch.compile cannot preserve numpy.dtype byte order when "
+                    f"lowering {dtype!r} into the FX graph. Using the scalar "
+                    "type name would silently change results for endian-sensitive "
+                    "ops such as astype/view."
+                ),
+                hints=[
+                    "Use a native-endian dtype inside the compiled region.",
+                    "Move the endian-sensitive cast/view outside torch.compile.",
+                    *graph_break_hints.SUPPORTABLE,
+                ],
+            )
+        return dtype.type.__name__
 
 
 np_constant_collection_functions = frozenset((tnp.finfo, tnp.iinfo, tnp.dtype))

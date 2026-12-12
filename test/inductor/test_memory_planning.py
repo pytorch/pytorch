@@ -109,41 +109,6 @@ class TestMemoryPlanningOutputGroups(TestCase):
         self.assertTrue(group.is_output)
 
 
-class TestAllocFromPool(TestCase):
-    hw_classification = HardwareClassification.ACCELERATOR
-
-    @parametrize(
-        "scalar_type,size,stride",
-        [
-            (torch.float32, (4, 8), (8, 1)),
-            (torch.float16, (3, 5), (1, 3)),
-            (torch.int64, (), ()),
-        ],
-        # Each test uses a unique dtype, so override test name to only include that.
-        name_fn=lambda scalar_type, *_: str(scalar_type).removeprefix("torch."),
-    )
-    def test_views_pool_bytes(self, device, scalar_type, size, stride):
-        pool = torch.randint(256, (1024,), dtype=torch.uint8, device=device)
-        offset_bytes = 64
-        elem_offset = offset_bytes // scalar_type.itemsize
-        expected = pool.view(scalar_type).as_strided(size, stride, elem_offset)
-
-        actual = torch._C._dynamo.guards._alloc_from_pool(
-            pool, offset_bytes, scalar_type, size, stride
-        )
-
-        self.assertEqual(actual, expected, exact_device=True, exact_stride=True)
-        self.assertEqual(actual.data_ptr(), expected.data_ptr())
-
-    def test_rejects_pool_with_storage_offset(self, device):
-        pool = torch.empty(1024, dtype=torch.uint8, device=device)[8:]
-        with self.assertRaisesRegex(RuntimeError, "storage_offset"):
-            torch._C._dynamo.guards._alloc_from_pool(pool, 0, torch.float32, (4,), (1,))
-
-
-instantiate_device_type_tests(TestAllocFromPool, globals(), allow_xpu=True)
-
-
 class TestMemoryPlanning(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 

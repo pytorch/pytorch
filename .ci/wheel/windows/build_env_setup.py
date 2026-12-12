@@ -2,7 +2,7 @@
 """GPU/toolchain environment setup for Windows manywheel/wheel CD builds.
 
 Mirrors the Linux `.ci/wheel/linux/build_env_setup.py` pattern: install heavy
-toolchain pieces (CUDA, MAGMA, MSVC env via vcvarsall, oneAPI for XPU),
+toolchain pieces (CUDA, MSVC env via vcvarsall, oneAPI for XPU),
 then emit `export KEY=VALUE` lines to the file given by --env-out for the
 parent bash wrapper to source. Without that handoff, the env we configure
 here would die with this process.
@@ -27,7 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from _common import download, write_env_exports
 
 
-# The Windows CD workspace: root for tmp_bin/, magma_*/, and the shared
+# The Windows CD workspace: root for tmp_bin/ and the shared
 # internal/*.bat installers. It stays under the general Windows CI dir
 # (.ci/pytorch/windows), matching the legacy `%~dp0` convention the installers'
 # path math relies on, even though this pipeline script now lives in
@@ -75,10 +75,6 @@ TORCH_CUDA_ARCH_LIST_TABLE: dict[str, str] = {
 }
 
 
-MAGMA_VERSION = "2.5.4"
-MAGMA_URL_TEMPLATE = (
-    "https://s3.amazonaws.com/ossci-windows/magma_{version}_{prefix}_{build_type}.7z"
-)
 SCCACHE_URL = "https://s3.amazonaws.com/ossci-windows/sccache.exe"
 SCCACHE_CL_URL = "https://s3.amazonaws.com/ossci-windows/sccache-cl.exe"
 RANDOMTEMP_URL = "https://github.com/peterjc123/randomtemp-rust/releases/download/v0.4/randomtemp.exe"
@@ -260,34 +256,6 @@ def find_nvtoolsext() -> Path:
     )
 
 
-def install_magma(cuda_prefix: str, build_type: str) -> Path:
-    """Download + extract the pre-built MAGMA archive into WIN_CI_DIR.
-
-    Mirrors the MAGMA block in the legacy build_pytorch.bat. Returns the
-    extracted MAGMA root (set as MAGMA_HOME for the wheel build).
-    """
-    name = f"magma_{cuda_prefix}_{build_type}"
-    archive = WIN_CI_DIR / f"{name}.7z"
-    target = WIN_CI_DIR / name
-    if later_python_on_runner() and target.is_dir():
-        print(f"Reusing MAGMA at {target}")
-        return target
-    if target.is_dir():
-        # Stale extract from a previous run; clear before re-downloading.
-        subprocess.run(["cmd", "/c", "rmdir", "/s", "/q", str(target)], check=False)
-    if archive.is_file():
-        archive.unlink()
-
-    url = MAGMA_URL_TEMPLATE.format(
-        version=MAGMA_VERSION, prefix=cuda_prefix, build_type=build_type
-    )
-    download(url, archive)
-    subprocess.run(
-        ["7z", "x", "-aoa", str(archive), f"-o{target}"], cwd=WIN_CI_DIR, check=True
-    )
-    return target
-
-
 def setup_sccache(tmp_bin: Path) -> dict[str, str]:
     """Download sccache + sccache-cl and return env wiring host compilation
     through them. Mirrors the USE_SCCACHE!=0 branch of check_opts.bat.
@@ -357,7 +325,6 @@ def setup_cuda() -> dict[str, str]:
     install_cuda_toolkit()
     cuda_path = find_cuda_path(dotted)
     nvtools_ext = find_nvtoolsext()
-    magma_home = install_magma(cuda_prefix, build_type)
 
     tmp_bin = WIN_CI_DIR / "tmp_bin"
     sccache_env = setup_sccache(tmp_bin)
@@ -369,7 +336,8 @@ def setup_cuda() -> dict[str, str]:
         "CUDA_PATH": str(cuda_path),
         "TORCH_CUDA_ARCH_LIST": arch_list,
         "NVTOOLSEXT_PATH": str(nvtools_ext),
-        "MAGMA_HOME": str(magma_home),
+        # cuSOLVER and custom kernels have replaced MAGMA in every CUDA linalg op
+        "USE_MAGMA": "0",
         **sccache_env,
         # PATH last so cuda_path/bin layers on top of sccache_env's PATH.
         "PATH": prepend_path(tmp_bin, cuda_path / "bin"),

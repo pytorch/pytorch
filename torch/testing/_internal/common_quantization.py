@@ -511,7 +511,9 @@ def lengths_to_offsets(t, offset_type=np.int64, use_begin_offset=True):
     return tt[1:]
 
 
-def _group_quantize_tensor(w, n_bit=4, q_group_size=16):
+def _group_quantize_tensor(
+    w, n_bit=4, q_group_size=16, reverse_nibble_order=False
+):
     if w.dim() != 2:
         raise AssertionError(f"expected w.dim() == 2, got {w.dim()}")
     w = w.transpose(0, 1).contiguous()
@@ -544,7 +546,10 @@ def _group_quantize_tensor(w, n_bit=4, q_group_size=16):
 
     out = out.to(dtype=torch.int32).reshape(w.shape)
     if out.device != torch.device("cpu"):
-        out = (out[::, ::2] << 4 | out[::, 1::2]).to(torch.uint8)
+        if reverse_nibble_order:
+            out = (out[::, 1::2] << 4 | out[::, ::2]).to(torch.uint8)
+        else:
+            out = (out[::, ::2] << 4 | out[::, 1::2]).to(torch.uint8)
 
     # Scales and zeros for the same q-group should be contiguous, so we can
     # load as a 32-bit word

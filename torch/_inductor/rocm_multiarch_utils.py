@@ -173,6 +173,7 @@ def compile_llvm_ir_to_code_object(
     # Instead we use the LLVM IR (.ll) provided by triton
     cmd = [
         clang,
+        "-O3",
         "-target",
         "amdgcn-amd-amdhsa",
         f"-mcpu={target_arch}",
