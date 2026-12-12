@@ -80,6 +80,142 @@ def _find_events_covered_in(
     return top_level_id_to_events
 
 
+def _assign_marker_stacks(events, regions, compile_info, markers):
+    """Resolve a call-site marker through its CPU launch and CUPTI correlation."""
+    if not markers or not regions:
+        return OrderedSet(), OrderedSet()
+
+    lanes = defaultdict(list)
+    for region in regions:
+        lane = lanes[region["pid"], region["tid"]]
+        lane.append((region["ts"], "begin", region))
+        lane.append((region["ts"] + region["dur"], "end", region))
+    for marker in markers:
+        lane = lanes.get((marker["pid"], marker["tid"]))
+        if lane is not None:
+            lane.append((marker["ts"], "marker", marker))
+
+    kernels = defaultdict(list)
+    launches = defaultdict(list)
+    for event in events:
+        if event.get("ph") != "X":
+            continue
+        args = event.get("args", {})
+        category = event.get("cat")
+        correlation = args.get("correlation")
+        if (
+            category == "user_annotation"
+            and event.get("name", "").startswith("## Call CompiledFxGraph ")
+            and event["name"] not in compile_info
+        ):
+            # An unregistered nested graph still ends the outer marker's scope.
+            lane = lanes.get((event["pid"], event["tid"]))
+            if lane is not None:
+                lane.append((event["ts"], "begin", event))
+                lane.append((event["ts"] + event["dur"], "end", event))
+        elif category == "kernel" and correlation is not None:
+            kernels[correlation].append(event)
+        elif category in ("cuda_runtime", "cuda_driver"):
+            if correlation is not None:
+                launches[correlation].append(event)
+            # A dropped GPU activity still consumes its marker.
+            if event.get("name", "").startswith(
+                (
+                    "cuLaunchKernel",
+                    "cudaLaunchKernel",
+                    "cuLaunchCooperativeKernel",
+                    "cudaLaunchCooperativeKernel",
+                    "cuGraphLaunch",
+                    "cudaGraphLaunch",
+                )
+            ):
+                lane = lanes.get((event["pid"], event["tid"]))
+                if lane is not None:
+                    lane.append((event["ts"], "launch", event))
+        elif category == "cpu_op" and args.get("kernel_backend") == "triton":
+            lane = lanes.get((event["pid"], event["tid"]))
+            if lane is not None:
+                lane.append((event["ts"], "op", event))
+
+    assigned = OrderedSet()
+    marked_graphs = OrderedSet()
+    for lane in lanes.values():
+        active = {}
+        marker = op = None
+        for _, kind, event in sorted(lane, key=lambda x: x[0]):
+            if kind == "begin":
+                active[event["uid"]] = event
+                marker = op = None
+            elif kind == "end":
+                del active[event["uid"]]
+                marker = op = None
+            elif kind == "marker":
+                if len(active) == 1:
+                    marked_graphs.add(next(iter(active.values()))["name"])
+                marker = event
+                if op is not None and op["ts"] + op["dur"] <= marker["ts"]:
+                    op = None
+            elif kind == "op":
+                # A second wrapper means the first launch activity was lost.
+                if op is not None and marker is not None:
+                    marker = None
+                op = event
+            elif marker is not None:
+                # A marker applies only to the next GPU launch in this graph
+                # invocation and thread. Never search ahead for a matching name.
+                prior, marker = marker, None
+                if len(active) != 1 or prior["ts"] + prior.get("dur", 0) > event["ts"]:
+                    continue
+                region = next(iter(active.values()))
+                if event["ts"] + event["dur"] > region["ts"] + region["dur"]:
+                    continue
+                handle = prior["name"].removeprefix("inductor_provenance:")
+                record = compile_info.get(region["name"], {}).get(handle)
+                if record is None:
+                    continue
+                args = event["args"]
+                correlation = args.get("correlation")
+                if (
+                    correlation is None
+                    or len(launches[correlation]) != 1
+                    or len(kernels[correlation]) != 1
+                ):
+                    continue
+                kernel = kernels[correlation][0]
+                external_id = args.get("External id")
+                gpu_id = kernel["args"].get("External id")
+                if (
+                    external_id is not None
+                    and gpu_id is not None
+                    and external_id != gpu_id
+                ):
+                    continue
+                alias = handle.rsplit(":", 1)[0]
+                symbol = kernel["name"]
+                if alias != symbol and not (
+                    alias.startswith(symbol + "_")
+                    and alias[len(symbol) + 1 :].isdecimal()
+                ):
+                    continue
+                if op is not None:
+                    op_id = op["args"].get("External id")
+                    if (
+                        op["args"].get("kernel_name") != alias
+                        or (
+                            op_id is not None
+                            and external_id is not None
+                            and op_id != external_id
+                        )
+                        or event["ts"] + event["dur"] > op["ts"] + op["dur"]
+                    ):
+                        continue
+                kernel["args"]["stack"] = (
+                    record.get("stack_traces") if isinstance(record, dict) else record
+                )
+                assigned.add(kernel["uid"])
+    return assigned, marked_graphs
+
+
 class _InductorTraceProcessor:
     def _assign_uniq_id_to_event(self, trace):
         if trace.get("uid_assigned"):
@@ -150,7 +286,7 @@ class _InductorTraceProcessor:
         """Add Inductor kernel stack information to a Chrome trace."""
         from torch._inductor.debug import get_kernel_information_jsons
 
-        compile_linenos = get_kernel_information_jsons()
+        compile_linenos = get_kernel_information_jsons().copy()
         if not compile_linenos:
             return origin_trace
 
@@ -160,7 +296,9 @@ class _InductorTraceProcessor:
         real_events = []
         flow_events = []
         compiled_events = []
+        fx_graph_events = []
         extern_events = []
+        provenance_markers = []
         for event in trace["traceEvents"]:
             name = event.get("name", "")
             cat = event.get("cat", "")
@@ -169,7 +307,15 @@ class _InductorTraceProcessor:
                 continue
 
             real_events.append(event)
-            if cat == "cpu_op" and (
+            if (
+                cat == "cpu_op"
+                and name.startswith("inductor_provenance:")
+                and event.get("ph") == "X"
+            ):
+                provenance_markers.append(event)
+            if cat == "user_annotation" and name in compile_linenos:
+                fx_graph_events.append(event)
+            elif cat == "cpu_op" and (
                 name == "CompiledFunctionBackward" or "Torch-Compiled Region" in name
             ):
                 compiled_events.append(event)
@@ -187,7 +333,11 @@ class _InductorTraceProcessor:
         compiled_events = sorted(compiled_events, key=lambda x: _EventItem(x).start)
         compiled_event_items = [_EventItem(event) for event in compiled_events]
         compiled_event_starts = [item.start for item in compiled_event_items]
-        ops_in_compile_region = _find_events_covered_in(real_events, compiled_events)
+        # Prefer the executing FX graph over an enclosing Dynamo region.
+        ops_in_compile_region = _find_events_covered_in(real_events, fx_graph_events)
+        ops_in_compile_region.update(
+            _find_events_covered_in(real_events, compiled_events)
+        )
         ops_in_extern_region = _find_events_covered_in(real_events, extern_events)
         src2dst, dst2src = self._build_flow_mapping(trace, flow_events)
         kernel_uids_by_external_id = defaultdict(list)
@@ -258,8 +408,12 @@ class _InductorTraceProcessor:
                 kernel_prefix = kernel_name + ":"
                 for name, info in graph_info.items():
                     if name.startswith(kernel_prefix):
+                        # A missing marker cannot distinguish repeated call sites.
+                        if kernel_info is not None:
+                            return None
                         kernel_info = info
-                        break
+                        if graph_key not in marked_graphs:
+                            break
             return _stack_from_kernel_info(kernel_info)
 
         def _single_stack_for_graph(compile_info, graph_key):
@@ -314,19 +468,30 @@ class _InductorTraceProcessor:
             match = re.search(r"\b(extern\w+)\s*,", name)
             return match.group(1) if match else name
 
+        marker_kernel_uids, marked_graphs = _assign_marker_stacks(
+            real_events, fx_graph_events, compile_linenos, provenance_markers
+        )
+        fx_graph_kernel_uids = OrderedSet()
         for compile_func_id, scoped_ops in ops_in_compile_region.items():
             compile_event = uid_2_events[compile_func_id]
             compile_name = compile_event["name"]
             need_bw = "Backward" in compile_name
 
             if need_bw:
+                if compile_func_id not in dst2src:
+                    continue
                 try:
                     compile_name = _related_compile_region(compile_event)["name"]
                 except ValueError:
                     continue
 
-            fw_graph_key = str((compile_name, False))
-            bw_graph_keys = _backward_graph_keys(compile_linenos, compile_name)
+            is_fx_graph = compile_event["cat"] == "user_annotation"
+            if is_fx_graph:
+                fw_graph_key = compile_name
+                bw_graph_keys = []
+            else:
+                fw_graph_key = str((compile_name, False))
+                bw_graph_keys = _backward_graph_keys(compile_linenos, compile_name)
             if fw_graph_key not in compile_linenos and all(
                 bw_graph_key not in compile_linenos for bw_graph_key in bw_graph_keys
             ):
@@ -337,6 +502,12 @@ class _InductorTraceProcessor:
                 if not kernel_events:
                     continue
                 for kernel_event in kernel_events:
+                    if kernel_event["uid"] in marker_kernel_uids:
+                        continue
+                    if is_fx_graph:
+                        fx_graph_kernel_uids.add(kernel_event["uid"])
+                    elif kernel_event["uid"] in fx_graph_kernel_uids:
+                        continue
                     assigned_stack = False
                     warn_if_unrecognized = False
                     if self._maybe_extern_call(

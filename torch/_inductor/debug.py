@@ -413,10 +413,19 @@ def read_weight_fqns(buffer_names: Iterable[str]) -> OrderedSet[str]:
     return fqns
 
 
+def get_kernel_stack_traces() -> dict[str, list[str]]:
+    if config.trace.provenance_tracking_to_timeline and not config.cpp_wrapper:
+        debug = V.debug
+        if isinstance(debug, DebugContext):
+            return debug.kernel_stack_traces
+    return _inductor_kernel_stack_trace
+
+
 def alias_kernel_provenance(original_kernel_name: str, alias_kernel_name: str) -> None:
     """Expose existing kernel provenance under an additional generated name."""
-    if original_kernel_name in _inductor_kernel_stack_trace:
-        _inductor_kernel_stack_trace[alias_kernel_name] = _inductor_kernel_stack_trace[
+    kernel_stack_traces = get_kernel_stack_traces()
+    if original_kernel_name in kernel_stack_traces:
+        kernel_stack_traces[alias_kernel_name] = kernel_stack_traces[
             original_kernel_name
         ]
     if original_kernel_name in _inductor_kernel_module_fqn:
@@ -529,6 +538,7 @@ class DebugContext:
         self._prof = None
         self._path = None
         self._stack = contextlib.ExitStack()
+        self.kernel_stack_traces: dict[str, list[str]] = {}
 
     def copy(self, new_path: str) -> None:
         if not self._path:
@@ -1234,7 +1244,8 @@ def create_kernel_information_json() -> dict[str, dict[str, Any]]:
         global _inductor_kernel_extern_info
 
         post_to_pre = _inductor_post_to_pre_grad_nodes.get("postToPre", {})
-        all_kernels = OrderedSet(_inductor_kernel_stack_trace.keys()) | OrderedSet(
+        kernel_stack_traces = get_kernel_stack_traces()
+        all_kernels = OrderedSet(kernel_stack_traces.keys()) | OrderedSet(
             _inductor_triton_kernel_to_post_grad_node_info.keys()
         )
 
@@ -1248,7 +1259,7 @@ def create_kernel_information_json() -> dict[str, dict[str, Any]]:
             for post_node in post_grad_nodes:
                 pre_grad_nodes.update(post_to_pre.get(post_node, []))
 
-            stack_traces = _inductor_kernel_stack_trace.get(kernel_key, [])
+            stack_traces = kernel_stack_traces.get(kernel_key, [])
             pre_grad_list = list(pre_grad_nodes)
 
             # extern_semantic_key precedence:
@@ -1422,7 +1433,7 @@ def set_kernel_post_grad_provenance_tracing(
                         reads = snode.read_writes.reads
                         weight_fqns.update(read_weight_fqns(dep.name for dep in reads))
             stack_traces = list(stack_traces_set)
-        _inductor_kernel_stack_trace.setdefault(kernel_name, []).extend(stack_traces)
+        get_kernel_stack_traces().setdefault(kernel_name, []).extend(stack_traces)
         if module_fqns:
             _inductor_kernel_module_fqn.setdefault(kernel_name, []).extend(module_fqns)
         if weight_fqns:
