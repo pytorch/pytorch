@@ -300,6 +300,7 @@ void embedding_bag_backward_sum_mean_impl(
     constant I* bag_size,
     device const T* per_sample_weights,
     device AtomicType_t<T>* weight_grad,
+    device const uint* counts,
     constant EmbeddingBagBackwardParams<uint32_t>& params,
     uint tid) {
   auto feature_size = params.feature_size;
@@ -329,6 +330,10 @@ void embedding_bag_backward_sum_mean_impl(
             per_sample_weights,
             per_sample_weights_stride),
         static_cast<opmath_t<T>>(bag_size_val));
+
+    if (params.scale_grad_by_freq) {
+      weight_grad_val /= static_cast<opmath_t<T>>(counts[weight_idx]);
+    }
 
     AtomicType<T>::atomic_add(
         weight_grad,
@@ -380,8 +385,20 @@ void embedding_bag_backward_max_impl(
       bag_size,                                      \
       per_sample_weights,                            \
       weight_grad,                                   \
+      counts,                                        \
       params,                                        \
       tid)
+
+// Counts how many times each weight row is referenced in `indices`, used to
+// implement scale_grad_by_freq.
+template <typename I>
+kernel void embedding_bag_backward_count(
+    device const I* indices [[buffer(0)]],
+    device atomic_uint* counts [[buffer(1)]],
+    uint tid [[thread_position_in_grid]]) {
+  atomic_fetch_add_explicit(
+      counts + static_cast<long>(indices[tid]), 1u, memory_order_relaxed);
+}
 
 template <typename T, typename I>
 kernel void embedding_bag_backward(
@@ -393,6 +410,7 @@ kernel void embedding_bag_backward(
     device const T* per_sample_weights [[buffer(5)]],
     device AtomicType_t<T>* weight_grad [[buffer(6)]],
     constant EmbeddingBagBackwardParams<uint32_t>& params [[buffer(7)]],
+    device const uint* counts [[buffer(8)]],
     uint tid [[thread_position_in_grid]]) {
   switch (params.mode) {
     case EmbeddingBagMode::SUM:
@@ -468,6 +486,7 @@ kernel void embedding_bag_per_sample_weights_backward(
       device const T* per_sample_weights [[buffer(5)]],                     \
       device AtomicType_t<T>* weight_grad [[buffer(6)]],                    \
       constant EmbeddingBagBackwardParams<uint32_t>& params [[buffer(7)]],  \
+      device const uint* counts [[buffer(8)]],                              \
       uint tid [[thread_position_in_grid]]);                                \
                                                                             \
   template [[host_name("embedding_bag_per_sample_weights_backward_" #T      \
@@ -481,6 +500,16 @@ kernel void embedding_bag_per_sample_weights_backward(
       constant EmbeddingBagPerSampleWeightsBackwardParams<uint32_t>& params \
       [[buffer(5)]],                                                        \
       uint tid [[thread_position_in_grid]]);
+
+#define REGISTER_EMBEDDING_BAG_BACKWARD_COUNT(I)                      \
+  template [[host_name("embedding_bag_backward_count_" #I)]]          \
+  kernel void embedding_bag_backward_count<I>(                        \
+      device const I* indices [[buffer(0)]],                          \
+      device atomic_uint* counts [[buffer(1)]],                       \
+      uint tid [[thread_position_in_grid]])
+
+REGISTER_EMBEDDING_BAG_BACKWARD_COUNT(int);
+REGISTER_EMBEDDING_BAG_BACKWARD_COUNT(long);
 
 REGISTER_EMBEDDING_BAG_OP(float, int);
 REGISTER_EMBEDDING_BAG_OP(float, long);

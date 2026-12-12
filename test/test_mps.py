@@ -8611,6 +8611,34 @@ for dtype, tol in {tols}.items():
                 return w.grad.cpu()
             self.assertEqual(run("mps"), run("cpu"), msg=name)
 
+    @parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+    @parametrize("idx_dtype", [torch.int32, torch.int64])
+    @parametrize("mode", ["sum", "mean"])
+    @parametrize("padding_idx", [None, 3])
+    def test_embedding_bag_scale_grad_by_freq(self, dtype, idx_dtype, mode, padding_idx):
+        # Rows 1 and 3 repeat (also across bags), row 5 appears once.
+        # scale_grad_by_freq must divide each row's gradient by its frequency.
+        indices = [1, 3, 1, 3, 3, 5, 1]
+        offsets = [0, 2, 5]
+        grad_out = torch.randn(3, 4)
+
+        def run(device):
+            weight = torch.randn(8, 4, generator=torch.Generator().manual_seed(0)).to(device, dtype)
+            weight.requires_grad_()
+            out = nn.functional.embedding_bag(
+                torch.tensor(indices, device=device, dtype=idx_dtype),
+                weight,
+                torch.tensor(offsets, device=device, dtype=idx_dtype),
+                mode=mode,
+                scale_grad_by_freq=True,
+                padding_idx=padding_idx,
+            )
+            out.backward(grad_out.to(device, dtype))
+            return weight.grad.cpu().float()
+
+        atol = {torch.float32: 1e-5, torch.float16: 2e-3, torch.bfloat16: 1e-2}[dtype]
+        self.assertEqual(run("mps"), run("cpu"), atol=atol, rtol=atol)
+
     # Test pytorch gather
     # Test pytorch gather
     def test_gather_scalar(self):
