@@ -2492,6 +2492,218 @@ class TestMaxAutotune(TestCase):
         self.assertIn("ALLOW_TF32 : tl.constexpr = False", codes[0])
         self.assertLessEqual(err, 1e-5)
 
+    @unittest.skipUnless(HAS_CUDA_AND_TRITON, "requires CUDA and Triton")
+    @parametrize("dynamic", (False, True))
+    def test_conv_max_autotune_unrealized_views(self, dynamic):
+        """
+        Regression test for #207867: max-autotune conv lowering must realize
+        non-ReinterpretView BaseView inputs (e.g. numel in (0, 1) skipped by
+        require_strides) before autotuning / template rendering.
+        """
+        F = torch.nn.functional
+
+        def fn_permute_zero(x, w):
+            return F.conv2d((x + 1.0).permute(0, 1, 3, 2), w)
+
+        def fn_maxpool_conv1d(x):
+            p = F.max_pool1d(x + 1.0, 2)
+            return F.conv1d(p.permute(0, 2, 1), p)
+
+        def fn_slice_zero(x, w):
+            return F.conv2d((x + 1.0)[:0], w)
+
+        def fn_expand_zero(x, w):
+            return F.conv2d((x + 1.0).expand(0, 3, 4, 4), w)
+
+        cases = [
+            (
+                fn_permute_zero,
+                (
+                    torch.randn(0, 3, 4, 4, device=GPU_TYPE),
+                    torch.randn(3, 3, 3, 3, device=GPU_TYPE),
+                ),
+            ),
+            (fn_maxpool_conv1d, (torch.randn(1, 1, 2, device=GPU_TYPE),)),
+            (
+                fn_slice_zero,
+                (
+                    torch.randn(2, 3, 4, 4, device=GPU_TYPE),
+                    torch.randn(3, 3, 3, 3, device=GPU_TYPE),
+                ),
+            ),
+            (
+                fn_expand_zero,
+                (
+                    torch.randn(0, 1, 4, 4, device=GPU_TYPE),
+                    torch.randn(3, 3, 3, 3, device=GPU_TYPE),
+                ),
+            ),
+        ]
+
+        for fn, inputs in cases:
+            with self.subTest(fn=fn.__name__, dynamic=dynamic):
+                torch._dynamo.reset()
+                expected = fn(*inputs)
+                actual = torch.compile(
+                    fn, mode="max-autotune-no-cudagraphs", dynamic=dynamic
+                )(*inputs)
+                self.assertEqual(actual.shape, expected.shape)
+                torch.testing.assert_close(actual, expected)
+
+    @parametrize("dynamic", (False, True))
+    def test_conv_unrealized_view_inputs_lowering(self, dynamic):
+        """
+        Device-independent regression test for #207867: verify conv lowering
+        passes realized/unboxed inputs (never unrealized BaseView or boxed
+        ReinterpretView) into autotune key generation and template stride logic.
+        """
+        import types
+
+        from torch._inductor.select_algorithm import (
+            create_inputs_key,
+            TritonTemplateKernel,
+        )
+
+        F = torch.nn.functional
+
+        def fake_autotune(name, choices, input_nodes, layout, **kwargs):
+            for node in input_nodes:
+                inner = node.data if isinstance(node, ir.TensorBox) else node
+                self.assertFalse(
+                    isinstance(inner, ir.BaseView)
+                    and not isinstance(node, ir.ReinterpretView),
+                    f"Unexpected unrealized or boxed view in {name}: {type(node)}({type(inner)})",
+                )
+            create_inputs_key(input_nodes)
+
+            class DummyKernel:
+                always_freeze_layout = False
+                get_stride_and_maybe_freeze_layout = (
+                    TritonTemplateKernel.get_stride_and_maybe_freeze_layout
+                )
+
+            dummy = DummyKernel()
+            for node in input_nodes:
+                dummy.get_stride_and_maybe_freeze_layout(node)
+            return choices[0].output_node(), choices[0]
+
+        def fake_compile(graph_self):
+            graph_self.scheduler = types.SimpleNamespace(nodes=[])
+            shapes = [
+                [int(graph_self.sizevars.optimization_hint(s)) for s in out.get_size()]
+                for out in graph_self.graph_outputs
+            ]
+            dtypes = [out.get_dtype() for out in graph_self.graph_outputs]
+            return types.SimpleNamespace(
+                call=lambda *a, **kw: [
+                    torch.zeros(sh, dtype=dt) for sh, dt in zip(shapes, dtypes)
+                ]
+            )
+
+        cases = [
+            (
+                "permute_numel_0",
+                lambda x, w: F.conv2d((x + 1.0).permute(0, 1, 3, 2), w),
+                (torch.randn(0, 3, 4, 4), torch.randn(3, 3, 3, 3)),
+            ),
+            (
+                "maxpool_conv1d_numel_1",
+                lambda x: (lambda p: F.conv1d(p.permute(0, 2, 1), p))(
+                    F.max_pool1d(x + 1.0, 2)
+                ),
+                (torch.randn(1, 1, 2),),
+            ),
+            (
+                "slice_numel_0",
+                lambda x, w: F.conv2d((x + 1.0)[:0], w),
+                (torch.randn(2, 3, 4, 4), torch.randn(3, 3, 3, 3)),
+            ),
+            (
+                "expand_numel_0",
+                lambda x, w: F.conv2d((x + 1.0).expand(0, 3, 4, 4), w),
+                (torch.randn(0, 1, 4, 4), torch.randn(3, 3, 3, 3)),
+            ),
+        ]
+
+        with (
+            fresh_cache(),
+            patch(
+                "torch._inductor.kernel.conv.autotune_select_algorithm",
+                side_effect=fake_autotune,
+            ),
+            patch(
+                "torch._inductor.kernel.conv.use_triton_template",
+                return_value=False,
+            ),
+            patch(
+                "torch._inductor.graph.GraphLowering.compile_to_module",
+                autospec=True,
+                side_effect=fake_compile,
+            ),
+        ):
+            for name, fn, inputs in cases:
+                with self.subTest(case=name, dynamic=dynamic):
+                    torch._dynamo.reset()
+                    compiled = torch.compile(
+                        fn, mode="max-autotune-no-cudagraphs", dynamic=dynamic
+                    )
+                    out = compiled(*inputs)
+                    self.assertEqual(out.shape, fn(*inputs).shape)
+
+    def test_conv_realize_conv_input_views_unit(self):
+        """
+        Unit test _realize_conv_input across PermuteView, ExpandView, SliceView,
+        and non-strided View (copy_input fallback).
+        """
+        from torch._inductor.kernel.conv import _realize_conv_input
+        from torch._inductor.select_algorithm import (
+            create_inputs_key,
+            TritonTemplateKernel,
+        )
+
+        gm = make_fx(lambda x: x + 1)(torch.zeros(0, 3, 4, 4))
+        graph = GraphLowering(gm)
+        with V.set_graph_handler(graph):
+
+            def make_realized(shape):
+                pw = ir.Pointwise.create(
+                    device=torch.device("cpu"),
+                    dtype=torch.float32,
+                    inner_fn=lambda idx: ir.ops.constant(1.0, torch.float32),
+                    ranges=shape,
+                )
+                pw.realize()
+                return pw
+
+            storage = make_realized([0, 3, 4, 4])
+            views = [
+                ir.PermuteView.create(storage, [0, 1, 3, 2]),
+                ir.ExpandView.create(make_realized([0, 1, 4, 4]), [0, 3, 4, 4]),
+                ir.SliceView.create(storage, 0, 0, 0, 1),
+                # Force View (non-strided reshape over expanded dims)
+                ir.View.create(
+                    ir.ExpandView.create(make_realized([1, 2, 1]), [1, 2, 2]),
+                    [1, 4],
+                ),
+            ]
+            realized = [_realize_conv_input(v) for v in views]
+            create_inputs_key(realized)
+
+            class DummyKernel:
+                always_freeze_layout = False
+                get_stride_and_maybe_freeze_layout = (
+                    TritonTemplateKernel.get_stride_and_maybe_freeze_layout
+                )
+
+            dummy = DummyKernel()
+            for node in realized:
+                inner = node.data if isinstance(node, ir.TensorBox) else node
+                self.assertFalse(
+                    isinstance(inner, ir.BaseView)
+                    and not isinstance(node, ir.ReinterpretView)
+                )
+                dummy.get_stride_and_maybe_freeze_layout(node)
+
     def test_non_contiguous_input_mm(self):
         """
         Make sure the triton template can work with non-contiguous inputs without crash.

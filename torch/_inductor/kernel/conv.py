@@ -466,6 +466,17 @@ def _nvidia_cuda_disables_triton_conv_bwd(device_type: str | None) -> bool:
     return device_type == "cuda" and torch.version.hip is None
 
 
+def _realize_conv_input(x: ir.IRNode) -> ir.IRNode:
+    """
+    Realize any remaining BaseView inputs (e.g. numel in (0, 1) skipped by
+    require_strides) and unbox ReinterpretView before autotuning/templates.
+    """
+    inner = x.data if isinstance(x, ir.TensorBox) else x
+    if isinstance(inner, ir.BaseView) and not isinstance(x, ir.ReinterpretView):
+        return ir.ExternKernel.realize_input(x)
+    return x
+
+
 @register_lowering(aten.convolution)
 def convolution(
     x: TensorBox,
@@ -609,6 +620,9 @@ def convolution(
         )
         x = ir.ExternKernel.require_stride_order(x, req_stride_order)  # type: ignore[assignment]
         weight = ir.ExternKernel.require_stride_order(weight, req_stride_order)  # type: ignore[assignment]
+
+    x = _realize_conv_input(x)  # type: ignore[assignment]
+    weight = _realize_conv_input(weight)  # type: ignore[assignment]
 
     ordered_kwargs_for_cpp_kernel = [
         "stride",
@@ -1173,7 +1187,9 @@ def convolution_backward_lowering(
             input = ir.ExternKernel.require_stride_order(input, stride_order)  # type: ignore[assignment]
             grad_out = ir.ExternKernel.require_stride_order(grad_out, stride_order)  # type: ignore[assignment]
 
-        args_w = [input, grad_out]
+        input_w = _realize_conv_input(input)
+        grad_out_w = _realize_conv_input(grad_out)
+        args_w = [input_w, grad_out_w]
 
         if (
             torch._inductor.utils._use_conv_bwd_weight_autotune_backend("TRITON")
@@ -1191,7 +1207,7 @@ def convolution_backward_lowering(
                     has_triton_dw_choices = True
                     conv2d_bwd_weight_template.maybe_append_choice(
                         choices_dw,
-                        input_nodes=(input, grad_out),
+                        input_nodes=(input_w, grad_out_w),
                         layout=layout_dw,
                         KERNEL_H=kernel_shape[0],
                         KERNEL_W=kernel_shape[1],
@@ -1228,7 +1244,9 @@ def convolution_backward_lowering(
             grad_out = ir.ExternKernel.require_stride_order(grad_out, stride_order)  # type: ignore[assignment]
             weight = ir.ExternKernel.require_stride_order(weight, stride_order)  # type: ignore[assignment]
 
-        args_x = [grad_out, weight]
+        grad_out_x = _realize_conv_input(grad_out)
+        weight_x = _realize_conv_input(weight)
+        args_x = [grad_out_x, weight_x]
 
         if (
             torch._inductor.utils._use_conv_bwd_input_autotune_backend("TRITON")
@@ -1247,7 +1265,7 @@ def convolution_backward_lowering(
                     has_triton_dx_choices = True
                     conv2d_bwd_input_template.maybe_append_choice(
                         choices_dx,
-                        input_nodes=(grad_out, weight),
+                        input_nodes=(grad_out_x, weight_x),
                         layout=layout_dx,
                         KERNEL_H=kernel_shape[0],
                         KERNEL_W=kernel_shape[1],
