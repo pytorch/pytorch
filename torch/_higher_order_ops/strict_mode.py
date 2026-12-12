@@ -36,6 +36,8 @@ class StrictMode(HigherOrderOperator):
 
 
 strict_mode_op = StrictMode()
+strict_mode_op.fallthrough(DispatchKey.Conjugate)
+strict_mode_op.fallthrough(DispatchKey.Negative)
 
 
 @strict_mode_op.py_impl(DispatchKey.CompositeExplicitAutograd)

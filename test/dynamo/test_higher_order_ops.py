@@ -7433,6 +7433,443 @@ class ActivationCheckpointingTests(torch._dynamo.test_case.TestCase):
             [test_op.py_kernels[key]() for key in default_keys],
         )
 
+    def test_conj_neg_fallthrough_key_policy(self):
+        import importlib
+
+        from torch._C import DispatchKey
+        from torch._higher_order_ops.foreach_map import foreach_map
+        from torch._higher_order_ops.while_loop import while_loop
+
+        for mod_name in ("inline_asm_elementwise", "local_map"):
+            importlib.import_module(f"torch._higher_order_ops.{mod_name}")
+        higher_order = torch.ops.higher_order
+
+        # Unsafe/opaque HOPs stay fail-closed; only verified subgraph HOPs opt in.
+        fail_closed = (
+            "inline_asm_elementwise",
+            "foreach_map",
+            "invoke_quant",
+            "invoke_quant_packed",
+            "associative_scan",
+            "while_loop",
+            "while_loop_stack_output",
+            "scan",
+            "map_impl",
+            "local_map_hop",
+        )
+        opted_in = (
+            "invoke_subgraph",
+            "cond",
+            "switch",
+            "strict_mode",
+            "hints_wrapper",
+            "tag_activation_checkpoint",
+            "control_deps",
+        )
+        for hop_list, want_blocked in ((fail_closed, True), (opted_in, False)):
+            for name in hop_list:
+                nfk = getattr(higher_order, name).non_fallthrough_keys
+                self.assertEqual(
+                    (nfk.has(DispatchKey.Conjugate), nfk.has(DispatchKey.Negative)),
+                    (want_blocked, want_blocked),
+                    name,
+                )
+
+        neg_imag = torch.randn(4, dtype=torch.complex64).conj().imag
+        neg_vec = torch._neg_view(torch.tensor([1.0, 2.0, 3.0]))
+        self.assertTrue(neg_imag.is_neg())
+        with self.assertRaisesRegex(NotImplementedError, "DispatchKey.Negative"):
+            higher_order.inline_asm_elementwise(
+                neg_imag,
+                asm_str="mov.b32 $0, $1;",
+                constraints="=f,f",
+                dtype=torch.float32,
+            )
+        with self.assertRaisesRegex(NotImplementedError, "DispatchKey.Negative"):
+            foreach_map(lambda x: x * 2.0, [neg_imag])
+        torch._dynamo.reset()
+        with self.assertRaisesRegex(
+            (NotImplementedError, torch._dynamo.exc.TorchDynamoException),
+            "DispatchKey.Negative",
+        ):
+            torch.compile(
+                lambda x: while_loop(
+                    lambda i, a: i < 2,
+                    lambda i, a: (i + 1, a * 2.0),
+                    (torch.tensor(0), x),
+                )[1],
+                backend="inductor",
+                fullgraph=True,
+            )(neg_vec)
+
+    def test_cond_and_switch_conj_neg_training_and_views(self):
+        from torch._dynamo.testing import AotEagerAndRecordGraphs
+        from torch._inductor import config as inductor_config
+
+        torch.manual_seed(0)
+        higher_order = torch.ops.higher_order
+        checkpoint = torch.utils.checkpoint.checkpoint
+        conv2d = torch.nn.functional.conv2d
+        pred_true, pred_false = torch.tensor(True), torch.tensor(False)
+        idx_zero, idx_one = torch.tensor(0), torch.tensor(1)
+        complex_vec = torch.tensor([1.0 + 2.0j, 3.0 + 4.0j])
+        float_pair = torch.tensor([1.0, 2.0])
+        neg_vec = torch._neg_view(torch.tensor([1.0, 2.0, 3.0]))
+        conv_w, conv_x = torch.randn(2, 2, 1, 1), torch.randn(1, 2, 4, 4)
+        transposed_neg = torch._neg_view(torch.arange(6.0).reshape(2, 3)).t()
+        expanded_neg = neg_vec.expand(4, 3)
+        transposed_conj = torch.conj(
+            torch.tensor([[1.0 + 2.0j, 3.0 + 4.0j], [5.0 + 6.0j, 7.0 + 8.0j]])
+        ).t()
+        expanded_conj_neg = torch.conj(complex_vec)._neg_view().expand(4, 2)
+        real_imag_fns = [
+            lambda a: a.real * 2 + a.imag * 5,
+            lambda a: a.real * 3 + a.imag * 7,
+        ]
+        scale_fns = (lambda a: a * 2.0, lambda a: a * 3.0)
+        neg_scale_fns = (
+            lambda a: torch._neg_view(a * 2.0),
+            lambda a: torch._neg_view(a * 3.0),
+        )
+        conv_neg_fns = (
+            lambda a, b: torch._neg_view(conv2d(a, b)),
+            lambda a, b: torch._neg_view(conv2d(a, b) * 2.0),
+        )
+
+        def check_train(fn, ref_in, extra, backends):
+            ref_out = fn(*extra, ref_in)
+            (ref_out.abs().sum() if ref_out.is_complex() else ref_out.sum()).backward()
+            for make_be in backends:
+                inp = ref_in.detach().clone().requires_grad_(True)
+                torch._dynamo.reset()
+                be = make_be()
+                out = torch.compile(fn, backend=be, fullgraph=True)(*extra, inp)
+                (out.abs().sum() if out.is_complex() else out.sum()).backward()
+                if isinstance(be, AotEagerAndRecordGraphs):
+                    for g in (be.fw_graphs[0].graph, be.bw_graphs[0].graph):
+                        self.assertTrue(
+                            any(n.target is higher_order.cond for n in g.nodes)
+                        )
+                self.assertEqual((out, inp.grad), (ref_out, ref_in.grad))
+
+        both_be = (AotEagerAndRecordGraphs, lambda: "inductor")
+        for fn in (
+            lambda p, c: torch.cond(p, *scale_fns, (torch.conj(c),)),
+            lambda p, c: torch.cond(p, *scale_fns, (c._neg_view(),)),
+            lambda p, c: torch.cond(p, *real_imag_fns, (torch.conj(c)._neg_view(),)),
+        ):
+            for pred in (pred_true, pred_false):
+                z_tr = torch.randn(4, 4, dtype=torch.complex64, requires_grad=True)
+                check_train(fn, z_tr, (pred,), both_be)
+
+        vec_tr = torch.tensor([1.0, 2.0, 3.0], requires_grad=True)
+        for fn, base_t, extra in (
+            (
+                lambda i, z: higher_order.switch(
+                    i, real_imag_fns, (torch.conj(z)._neg_view(),)
+                ),
+                complex_vec,
+                (idx_zero,),
+            ),
+            (
+                lambda x: checkpoint(
+                    lambda a: a * 3 + 1, torch._neg_view(x), use_reentrant=False
+                ),
+                vec_tr,
+                (),
+            ),
+            (
+                lambda z: checkpoint(
+                    lambda a: a.real * 3 + a.imag * 5,
+                    torch.conj(z)._neg_view(),
+                    use_reentrant=False,
+                ),
+                complex_vec,
+                (),
+            ),
+        ):
+            check_train(
+                fn,
+                base_t.detach().clone().requires_grad_(True),
+                extra,
+                (lambda: "inductor",),
+            )
+
+        conj_imag_fns = (
+            lambda a: torch.conj(a * 2.0).imag,
+            lambda a: torch.conj(a * 3.0).imag,
+        )
+        noop_fns = (lambda u: u + 0.0, lambda u: u * 2.0)
+        for fn, args in (
+            (lambda p, x: torch.cond(p, *scale_fns, (x,)), (pred_true, transposed_neg)),
+            (lambda p, x: torch.cond(p, *scale_fns, (x,)), (pred_false, expanded_neg)),
+            (
+                lambda i, z: higher_order.switch(i, real_imag_fns, (z,)),
+                (idx_one, transposed_conj),
+            ),
+            (
+                lambda i, z: higher_order.switch(i, real_imag_fns, (z,)),
+                (idx_zero, expanded_conj_neg),
+            ),
+            (
+                lambda p, x: torch.cond(p, *neg_scale_fns, (x,)) + 1.0,
+                (pred_true, float_pair),
+            ),
+            (
+                lambda p, x: torch.cond(p, *neg_scale_fns, (x,)).sum(),
+                (pred_true, float_pair),
+            ),
+            (
+                lambda i, x: higher_order.switch(i, list(neg_scale_fns), (x,)).sum(),
+                (idx_zero, float_pair),
+            ),
+            (
+                lambda p, z: torch.cond(p, *conj_imag_fns, (z,)) * 5.0,
+                (pred_true, torch.tensor(1 + 2j)),
+            ),
+            (
+                lambda p, x, w: torch.cond(p, *conv_neg_fns, (x, w)).sum(),
+                (pred_true, conv_x, conv_w),
+            ),
+            (
+                lambda p, x, w: (
+                    torch.cond(p, *conv_neg_fns, (x, w))._neg_view() * 3
+                ).sum(),
+                (pred_true, conv_x, conv_w),
+            ),
+            (lambda p, a: torch.cond(p, *noop_fns, (a,)), (pred_true, neg_vec)),
+            (lambda p, a: torch.cond(p, *noop_fns, (a,)), (pred_false, neg_vec)),
+        ):
+            torch._dynamo.reset()
+            self.assertEqual(
+                torch.compile(fn, backend="inductor", fullgraph=True)(*args), fn(*args)
+            )
+
+        # Verify torch.cond with agreeing is_neg=True outputs under both
+        # assume_unaligned_fallback_output settings preserves values downstream.
+        sample_vec = torch.tensor([1.0, 2.0, 3.0])
+
+        def cond_then_scale(pred, x):
+            scaled = torch.cond(pred, *neg_scale_fns, (x,)) * 5.0
+            return scaled + 1.0, scaled + 2.0
+
+        for unaligned, pred in (
+            (False, pred_true),
+            (False, pred_false),
+            (True, pred_true),
+            (True, pred_false),
+        ):
+            with inductor_config.patch(assume_unaligned_fallback_output=unaligned):
+                torch._dynamo.reset()
+                out = torch.compile(
+                    cond_then_scale, backend="inductor", fullgraph=True
+                )(pred, sample_vec)
+                for ref_item, out_item in zip(cond_then_scale(pred, sample_vec), out):
+                    self.assertEqual((out_item, out_item.is_neg()), (ref_item, False))
+
+    def test_cond_and_switch_mismatched_is_neg_branches_fail_closed(self):
+        from torch._higher_order_ops.switch import switch
+
+        pred_true, pred_false = torch.tensor(True), torch.tensor(False)
+        idx_zero = torch.tensor(0)
+        vec = torch.tensor([1.0, 2.0, 3.0])
+        z_scalar = torch.tensor(1.0 + 2.0j)
+
+        # Mismatched is_neg across branches fails closed with an actionable hint
+        # (preventing silent AOTAutograd resolve_neg() elimination and Inductor miscompiles).
+        for fn, args, backend in (
+            (
+                lambda p, x: torch.cond(
+                    p, lambda a: torch._neg_view(a * 2.0), lambda a: a * 3.0, (x,)
+                ),
+                (pred_true, vec),
+                "inductor",
+            ),
+            (
+                lambda i, x: switch(
+                    i, [lambda a: torch._neg_view(a * 2.0), lambda a: a * 3.0], (x,)
+                ),
+                (idx_zero, vec),
+                "inductor",
+            ),
+            (
+                lambda p, z: torch.cond(
+                    p, lambda a: (a * 2.0).conj().imag, lambda a: (a * 2.0).imag, (z,)
+                ),
+                (pred_true, z_scalar),
+                "aot_eager",
+            ),
+            (
+                lambda p, x: (
+                    torch.cond(
+                        p,
+                        lambda a: (a * 2.0)[1:]._neg_view(),
+                        lambda a: (a * 2.0)[1:],
+                        (x,),
+                    )
+                    .resolve_neg()
+                    .as_strided((2,), (1,), 0)
+                ),
+                (pred_true, torch.arange(1.0, 7.0)._neg_view()),
+                "aot_eager",
+            ),
+        ):
+            torch._dynamo.reset()
+            with self.assertRaisesRegex(
+                (RuntimeError, torch._dynamo.exc.TorchRuntimeError),
+                r"expected same is_neg.*resolve_neg",
+            ):
+                torch.compile(fn, backend=backend, fullgraph=True)(*args)
+
+        # Following the error hint (.resolve_neg() in the negative branch) works across
+        # eager, aot_eager, inductor, and autograd for both cond and switch.
+        for pred_val in (True, False):
+            pred = pred_true if pred_val else pred_false
+            idx = torch.tensor(0 if pred_val else 1)
+
+            def cond_resolved(p, x):
+                return (
+                    torch.cond(
+                        p,
+                        lambda a: torch._neg_view(a * 2.0).resolve_neg(),
+                        lambda a: a * 3.0,
+                        (x,),
+                    )
+                    * 5.0
+                )
+
+            def switch_resolved(i, x):
+                return (
+                    switch(
+                        i,
+                        [
+                            lambda a: torch._neg_view(a * 2.0).resolve_neg(),
+                            lambda a: a * 3.0,
+                        ],
+                        (x,),
+                    )
+                    * 5.0
+                )
+
+            ref_in = vec.detach().clone().requires_grad_(True)
+            ref_out = cond_resolved(pred, ref_in)
+            ref_out.sum().backward()
+            for backend in ("aot_eager", "inductor"):
+                for fn, sel in ((cond_resolved, pred), (switch_resolved, idx)):
+                    inp = vec.detach().clone().requires_grad_(True)
+                    torch._dynamo.reset()
+                    out = torch.compile(fn, backend=backend, fullgraph=True)(sel, inp)
+                    out.sum().backward()
+                    self.assertEqual((out, inp.grad), (ref_out, ref_in.grad))
+
+        # Agreeing is_neg=True branches still preserve lazy is_neg=True and
+        # common nonzero storage_offset (incl. 3-branch switch & as_strided backward).
+        torch._dynamo.reset()
+        both_neg = torch.compile(
+            lambda p, x: torch.cond(
+                p,
+                lambda a: torch._neg_view(a * 2.0),
+                lambda a: torch._neg_view(a * 3.0),
+                (x,),
+            ),
+            backend="inductor",
+            fullgraph=True,
+        )(pred_true, vec)
+        self.assertTrue(both_neg.is_neg())
+        self.assertEqual(both_neg, -(vec * 2.0))
+
+        def cond_off1_as_strided(p, x):
+            y = torch.cond(
+                p,
+                lambda a: (a * 2.0)[1:]._neg_view(),
+                lambda a: (a * 3.0)[1:]._neg_view(),
+                (x,),
+            )
+            return y.as_strided((2,), (1,), 1)
+
+        def switch3_off1_as_strided(i, x):
+            y = switch(
+                i,
+                [
+                    lambda a: (a * 2.0)[1:]._neg_view(),
+                    lambda a: (a * 3.0)[1:]._neg_view(),
+                    lambda a: (a * 4.0)[1:]._neg_view(),
+                ],
+                (x,),
+            )
+            return y.as_strided((2,), (1,), 1)
+
+        for fn, sel in (
+            (cond_off1_as_strided, pred_true),
+            (switch3_off1_as_strided, torch.tensor(2)),
+        ):
+            x_ref = torch.arange(1.0, 7.0)._neg_view().requires_grad_()
+            ref_out = fn(sel, x_ref)
+            ref_out.sum().backward()
+            for backend in ("aot_eager", "inductor"):
+                x_in = torch.arange(1.0, 7.0)._neg_view().requires_grad_()
+                torch._dynamo.reset()
+                out = torch.compile(fn, backend=backend, fullgraph=True)(sel, x_in)
+                out.sum().backward()
+                self.assertEqual((out, x_in.grad), (ref_out, x_ref.grad))
+
+    def test_strict_mode_and_hints_wrapper_conj_neg(self):
+        complex_vec = torch.tensor([1.0 + 2.0j, 3.0 + 4.0j])
+        neg_vec = torch._neg_view(torch.tensor([1.0, 2.0, 3.0]))
+        transposed_neg = torch._neg_view(torch.arange(6.0).reshape(2, 3)).t()
+        for arg in (
+            neg_vec,
+            transposed_neg,
+            neg_vec.expand(4, 3),
+            torch.conj(complex_vec),
+            torch.conj(complex_vec)._neg_view(),
+        ):
+            for fn in (
+                lambda x: strict_mode(lambda a: a * 3.0, (x,)),
+                lambda x: hints_wrapper(lambda a: a * 3.0, (x,), {}, hints={"test": 1}),
+            ):
+                torch._dynamo.reset()
+                self.assertEqual(
+                    torch.compile(fn, backend="aot_eager", fullgraph=True)(arg), fn(arg)
+                )
+
+    def test_control_deps_conj_neg(self):
+        from torch._inductor.compile_fx import compile_fx_inner
+        from torch._inductor.fx_passes.control_dependencies import control_deps
+        from torch._subclasses.fake_tensor import FakeTensorMode
+        from torch.fx import Graph, GraphModule
+
+        aten = torch.ops.aten
+        complex_vec = torch.tensor([1.0 + 2.0j, 3.0 + 4.0j])
+        neg_vec = torch._neg_view(torch.tensor([1.0, 2.0, 3.0]))
+        dep_in = torch.tensor([10.0, 20.0])
+        for sample in (
+            neg_vec,
+            torch._neg_view(torch.arange(6.0).reshape(2, 3)).t(),
+            neg_vec.expand(4, 3),
+            torch.conj(complex_vec)._neg_view(),
+        ):
+            with FakeTensorMode() as fm:
+                fx_s, fx_d = fm.from_tensor(sample), fm.from_tensor(dep_in)
+                sg = Graph()
+                sa = sg.placeholder("a")
+                sa.meta["val"] = fx_s
+                sm = sg.call_function(aten.mul.Tensor, (sa, 3.0))
+                sm.meta["val"] = aten.mul.Tensor(fx_s, 3.0)
+                sg.output(sm)
+                g = Graph()
+                pd, px = g.placeholder("d"), g.placeholder("x")
+                pd.meta["val"], px.meta["val"] = fx_d, fx_s
+                dep_out = g.call_function(aten.add.Tensor, (pd, 1.0))
+                dep_out.meta["val"] = aten.add.Tensor(fx_d, 1.0)
+                cd = g.call_function(control_deps, ((dep_out,), g.get_attr("sg"), px))
+                cd.meta["val"] = sm.meta["val"]
+                g.output((cd, dep_out))
+                compiled = compile_fx_inner(
+                    GraphModule({"sg": GraphModule({}, sg)}, g), [fx_d, fx_s]
+                )
+            self.assertEqual(compiled([dep_in, sample]), [sample * 3.0, dep_in + 1.0])
+
     def test_cond_with_kwargs(self):
         from torch._higher_order_ops.cond import cond_op
 
