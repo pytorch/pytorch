@@ -57,6 +57,7 @@ from .. import config
 from .aot_autograd_result import GenericAOTAutogradResult, serialize_graph_module
 from .autograd_cache import (
     AOTAutogradCache,
+    check_bundled_output_code,
     should_bundle_autograd_cache,
     should_use_remote_autograd_cache,
 )
@@ -2648,6 +2649,7 @@ def _aot_stage2b_bw_compile(
             # Outside the try: a wrapper raising is a consumer bug, not a
             # backward-lowering failure, and must not be reported as one.
             if compiled_bw_func is not None:
+                check_bundled_output_code(compiled_bw_func, aot_config)
                 compiled_bw_func = maybe_wrap_compiled_graph(
                     compiled_bw_func, "backward", graph_name=graph_name
                 )
@@ -3069,6 +3071,7 @@ def _aot_stage2b_compile_forward_or_inference(
         ):
             # pyrefly: ignore[not-callable]
             compiled_fw_func = compiler(fw_module, adjusted_flat_args)
+        check_bundled_output_code(compiled_fw_func, aot_config)
         compiled_fw_func = maybe_wrap_compiled_graph(
             compiled_fw_func,
             "inference" if is_inference else "forward",
