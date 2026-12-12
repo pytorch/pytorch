@@ -2147,6 +2147,44 @@ class SetSubclassSideEffectTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(calls, [])
 
 
+class SetInputMutationReplayTests(torch._dynamo.test_case.TestCase):
+    def _check(self, make, mutate):
+        def fn(s, x):
+            mutate(s)
+            return x + 1
+
+        ref, res = make(), make()
+        fn(ref, torch.ones(1))
+        torch.compile(fn, backend="eager", fullgraph=True)(res, torch.ones(1))
+        self.assertEqual(list(ref), list(res))
+
+    def test_explicit_init_removes_elements(self):
+        self._check(lambda: {1, 2, 3}, lambda s: s.__init__([1]))
+
+    def test_removal_only_mutations(self):
+        for mutate in (
+            lambda s: s.discard(2),
+            lambda s: s.remove(2),
+            lambda s: s.pop(),
+            lambda s: s.clear(),
+            lambda s: s.difference_update([2]),
+            lambda s: s.intersection_update([1]),
+            lambda s: s.__isub__({2}),
+        ):
+            with self.subTest(mutate=mutate):
+                torch._dynamo.reset()
+                self._check(lambda: {1, 2, 3}, mutate)
+
+    def test_ordered_set_reinsert_moves_to_end(self):
+        def mutate(s):
+            s.discard(1)
+            s.add(1)
+
+        from torch.utils._ordered_set import OrderedSet
+
+        self._check(lambda: OrderedSet([1, 2, 3]), mutate)
+
+
 if __name__ == "__main__":
     from torch._dynamo.test_case import run_tests
 

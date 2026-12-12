@@ -560,6 +560,7 @@ class SideEffects:
         name: str,
         deleted_ok: bool = False,
         check: bool = False,
+        traced_source: Source | None = None,
     ) -> VariableTracker:
         if check:
             if not self.is_attribute_mutation(item):
@@ -567,6 +568,14 @@ class SideEffects:
                     f"Expected attribute mutation for {item} in load_attr"
                 )
         result = self.store_attr_mutations[item][name]
+        # Mirrors the mutated_source bookkeeping in store_attr, including its
+        # AttrSource(item.source, name) default.
+        if traced_source is None:
+            item_source = getattr(item, "source", None)
+            if item_source is not None:
+                traced_source = AttrSource(item_source, name)
+        if traced_source is not None:
+            self._record_traced_source(traced_source)
         if not deleted_ok and isinstance(result, variables.DeletedVariable):
             unimplemented(
                 gb_type="Attempted to read a deleted variable",
@@ -575,6 +584,16 @@ class SideEffects:
                 hints=[*graph_break_hints.USER_ERROR],
             )
         return result
+
+    def _record_traced_source(self, source: Source) -> None:
+        # Reads served from the side effects table bypass VariableBuilder, which
+        # is what normally records a traced source. Without this, a subgraph
+        # that reads a mutated attribute has no traced source to intersect with
+        # mutated_sources and is wrongly reused after a later mutation (see
+        # has_mutated_vars in variables/invoke_subgraph.py).
+        output_graph = self.output_graph_weakref()
+        if output_graph:
+            output_graph.current_tracer.traced_sources.add(source)
 
     def store_cell(self, cellvar: VariableTracker, value: VariableTracker) -> None:
         if cellvar.is_immutable():
@@ -599,18 +618,13 @@ class SideEffects:
             raise AssertionError(
                 f"Expected CellVariable, got {type(cellvar)} in load_cell"
             )
-        # Track the cell_contents source during subgraph tracing so that
-        # mutations (e.g. nonlocal counter = 3) are detected by the reuse
-        # mechanism via set intersection with mutated_sources.
-        output_graph = self.output_graph_weakref()
-        if output_graph:
-            cell_source = getattr(cellvar, "source", None)
-            if cell_source is not None:
-                output_graph.current_tx.output.current_tracer.traced_sources.add(
-                    AttrSource(cell_source, "cell_contents")
-                )
         if self.has_pending_mutation_of_attr(cellvar, "cell_contents"):
             return self.load_attr(cellvar, "cell_contents", check=False)
+        # A cell read is recorded even when served from the pre-existing
+        # contents, so that a later `nonlocal x; x = ...` invalidates reuse.
+        cell_source = getattr(cellvar, "source", None)
+        if cell_source is not None:
+            self._record_traced_source(AttrSource(cell_source, "cell_contents"))
         if cellvar.pre_existing_contents:
             return cellvar.pre_existing_contents
         unimplemented(
@@ -625,16 +639,8 @@ class SideEffects:
             raise AssertionError(
                 f"Expected VariableTracker, got {type(gvar)} in load_global"
             )
-        # This path serves the read out of side effects, bypassing
-        # VariableBuilder, so record the source here the way load_cell does --
-        # otherwise a subgraph reading a rebound global has no traced source to
-        # intersect with mutated_sources and is wrongly considered reusable.
-        output_graph = self.output_graph_weakref()
-        if output_graph:
-            output_graph.current_tx.output.current_tracer.traced_sources.add(
-                GlobalSource(name)
-            )
-        return self.load_attr(gvar, name)
+        # Same source as store_global records.
+        return self.load_attr(gvar, name, traced_source=GlobalSource(name))
 
     def store_global(
         self, gvar: VariableTracker, name: str, value: VariableTracker
@@ -1633,11 +1639,12 @@ def _codegen_const_dict_or_set_mutation(ctx: SideEffectReplayContext) -> None:
     #   + only if a key was removed from the input dict
     # (5) update the original dictionary with the dict created in (2)
     if var.has_new_items():
+        should_clear = var.should_clear_before_replay()
         cg(var.source)  # type: ignore[attr-defined]
         cg.load_method("update")
         cg(var, allow_cache=False)  # Don't codegen via source
 
-        if var.should_reconstruct_all:
+        if should_clear:
             cg(var.source)  # type: ignore[attr-defined]
             cg.load_method("clear")
 
@@ -1648,7 +1655,7 @@ def _codegen_const_dict_or_set_mutation(ctx: SideEffectReplayContext) -> None:
             ]
         )
 
-        if var.should_reconstruct_all:
+        if should_clear:
             # clear will appear before "update" as the suffixes are applied in
             # reverse order.
             ctx.suffixes.append(
