@@ -212,7 +212,7 @@ def _outer_config_opt(
             outer_r_block = (
                 1
                 if load_factor >= 3
-                else min(next_power_of_2(max(rnumel, 128) // 128), 8)
+                else min(next_power_of_2(max(rnumel, 256) // 128), 8)
             )
     else:
         x_block = max(min(max_x_block, next_power_of_2(x // 4096)), x_block)

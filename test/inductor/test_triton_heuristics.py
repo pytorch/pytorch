@@ -950,7 +950,7 @@ class TestTritonHeuristics(TestCase):
         [
             (True, 3, (64, 8, 2)),
             (False, 3, (64, 1, 2)),
-            (True, 2, (64, 1, 2)),
+            (True, 2, (64, 2, 2)),
         ],
     )
     def test_sm100_outer_reduction_r0_block_8(self, knob, num_load, expected):
