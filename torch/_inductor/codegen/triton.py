@@ -3832,6 +3832,10 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         self._named_constants: dict[str, str] = {}
         self._named_constant_defs: IndentedBuffer = IndentedBuffer()
         self.outside_loop_vars = OrderedSet[Any]()
+        # Distinct loads emitted inside the current reduction loop body, and
+        # whether that body updates welford accumulators.
+        self.num_loop_loads = 0
+        self.loop_has_welford = False
         self.min_elem_per_thread = min_elem_per_thread
         self.block_ptr_id = itertools.count()
         self.block_ptr_to_buffer = dict[str, str]()
@@ -6025,6 +6029,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         self._handle_pdl_after_load(load_buffer, result_var)
         if result_var.use_count > 1:
             load_counts[name] -= 1  # don't double count cache hit
+        elif self.inside_reduction and load_buffer is not self.body:
+            self.num_loop_loads += 1
         if not isinstance(result_var, TritonCSEVariable):
             raise AssertionError(f"expected TritonCSEVariable, got {type(result_var)}")
         result_var.mask_vars = indexing.mask_vars  # type: ignore[assignment]
@@ -7291,6 +7297,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
     ):
         """Helper to codegen a welford reduction"""
         dim = self.triton_tensor_ndim() - self.num_reduction_dims
+        self.loop_has_welford = True
 
         accumulator = TritonCSEVariable(
             f"{result_var}_mean",
@@ -8124,8 +8131,13 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                         num_stages = ", num_stages = 2"
                     else:
                         num_stages = ""
+                    unroll = (
+                        self._reduction_loop_unroll_hint(tree, bool(partitioned))
+                        if level == len(loop_trees) - 1
+                        else ""
+                    )
                     self.body.writeline(
-                        f"for {prefix}offset in tl.range({loop_start}, {loop_end}, {prefix.upper()}BLOCK{num_stages}):"
+                        f"for {prefix}offset in tl.range({loop_start}, {loop_end}, {prefix.upper()}BLOCK{num_stages}{unroll}):"
                     )
                 with self.body.indent(offset=level + 1):
                     self.iteration_ranges_codegen_header(tree, self.body)
@@ -8204,6 +8216,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         self.indexing_code.clear()
         self.loads.clear()
         self.compute.clear()
+        self.num_loop_loads = 0
+        self.loop_has_welford = False
         self.stores.clear()
         self.post_loop_combine.clear()
         self.post_loop_store.clear()
@@ -8399,6 +8413,71 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             import torch
             """
         ).format(V.graph.device_ops.import_get_raw_stream_as("get_raw_stream"))
+
+    def _reduction_loop_unroll_hint(
+        self, tree: IterationRangesRoot, partitioned: bool, /
+    ) -> str:
+        """
+        Unroll hint for the innermost reduction loop. When the block
+        does not divide a static reduction size, Triton cannot prove the
+        loop's bounds mask is always true, the compiled loop stays
+        rolled once it is long enough (with Triton 3.8 and 3.9, from
+        about 18 iterations of R0_BLOCK=1024 with 8 warps), and a small
+        tile then leaves each thread with a single load in flight. The
+        condition is a constexpr, so configs whose block divides the
+        size keep LLVM's own unrolling, large tiles, which already issue
+        several loads per thread, are left alone, and loops with fewer
+        than `factor` full blocks are not unrolled. Loops without loads
+        or with more than _reduction_loop_unroll_max_loads loads per
+        iteration get no hint, and loops that update welford
+        accumulators use at most _reduction_loop_unroll_welford_factor
+        (and so need only that many full blocks), because unrolling them
+        further raises register pressure more than it helps.
+        """
+        factor = config.triton.reduction_loop_unroll_factor
+        # Partitioned (cooperative and split-as-grid) reductions are excluded for
+        # correctness, not speed: their loop runs from rsplit_start to
+        # rsplit_end, which can be empty with rsplit_start > rsplit_end, and
+        # Triton's unrolled tl.range then still runs iterations. Triton < 3.3
+        # rejects loop_unroll_factor=None.
+        if (
+            factor <= 1
+            or partitioned
+            or torch.version.hip
+            or V.graph.get_current_device_or_throw().type != "cuda"
+            or get_triton_version() < (3, 3)
+            # Without loads there is no load latency for unrolling to hide.
+            or self.num_loop_loads == 0
+            or self.num_loop_loads > config.triton._reduction_loop_unroll_max_loads
+        ):
+            return ""
+        if self.loop_has_welford:
+            factor = min(factor, config.triton._reduction_loop_unroll_welford_factor)
+            if factor <= 1:
+                return ""
+        numel = V.graph.sizevars.simplify(tree.numel)
+        if not isinstance(numel, (sympy.Integer, int)):
+            return ""
+        numel = int(numel)
+        # The condition needs a power-of-two block of at most max_tile that
+        # does not divide numel, so at least twice numel's largest power-of-two
+        # divisor, and `factor` such blocks. When no block can meet it (powers
+        # of two, multiples of max_tile, small sizes), keep the header
+        # unchanged instead of emitting a condition that is never true.
+        # Larger tiles already load more data per thread in each iteration;
+        # unrolling them as well tripled the compile time of log_softmax over
+        # large vocabularies without a speedup.
+        max_tile = 1024
+        lowbit = numel & -numel
+        if lowbit >= max_tile or numel < factor * 2 * lowbit:
+            return ""
+        block = tree.block_size_str()
+        tile = " * ".join(self.dense_size_list())
+        # Triton 3.3 accepts only two operands per boolean operator.
+        return (
+            f", loop_unroll_factor={factor} if ({numel} % {block}"
+            f" and {numel} >= {factor} * {block}) and {tile} <= {max_tile} else None"
+        )
 
     def _get_heuristic(self):
         if self.fixed_config:

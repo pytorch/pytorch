@@ -43,6 +43,7 @@ from torch.testing._internal.inductor_utils import (
     requires_gpu,
     requires_triton,
 )
+from torch.utils._triton import get_triton_version
 
 
 CUTEDSL_ADD_TEMPLATE = r"""
@@ -521,11 +522,19 @@ def triton_user_kernel_post_helper(value):
 
         # Fake name to make sure the lookup table is name agnostic
         # When codegen/triton.py is changed, func_def must be updated
-        loop_header = (
-            "for r0_offset in tl.range(0, r0_numel, R0_BLOCK, num_stages = 2):"
-            if torch.version.hip
-            else "for r0_offset in tl.range(0, r0_numel, R0_BLOCK):"
-        )
+        if torch.version.hip:
+            loop_header = (
+                "for r0_offset in tl.range(0, r0_numel, R0_BLOCK, num_stages = 2):"
+            )
+        elif GPU_TYPE == "cuda" and get_triton_version() >= (3, 3):
+            # The unroll hint settings are patched below.
+            loop_header = (
+                "for r0_offset in tl.range(0, r0_numel, R0_BLOCK, loop_unroll_factor="
+                "8 if (11776 % R0_BLOCK and 11776 >= 8 * R0_BLOCK)"
+                " and XBLOCK * R0_BLOCK <= 1024 else None):"
+            )
+        else:
+            loop_header = "for r0_offset in tl.range(0, r0_numel, R0_BLOCK):"
 
         func_def = f"""
 def triton_fused_fake_name(in_ptr0, out_ptr0, xnumel, r0_numel, XBLOCK : tl.constexpr, R0_BLOCK : tl.constexpr):
@@ -581,6 +590,8 @@ def triton_fused_fake_name(in_ptr0, out_ptr0, xnumel, r0_numel, XBLOCK : tl.cons
                 "autotune_lookup_table": autotune_lookup_table,
                 "coordinate_descent_tuning": True,
                 "worker_start_method": method,
+                "triton.reduction_loop_unroll_factor": 8,
+                "triton._reduction_loop_unroll_max_loads": 3,
             }
         ):
             shutdown_compile_workers()
