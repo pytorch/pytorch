@@ -15995,6 +15995,66 @@ class TestNNDeviceType(NNTestCase):
                     for ref_g, act_g in zip(grads_ref, grads):
                         self.assertEqual(ref_g, act_g)
 
+    def test_linear_cross_entropy_all_targets_ignored_matches_reference(self, device):
+        """Every target ignored: the chunked path matches the reference
+        ``linear`` + ``cross_entropy`` -- NaN loss for ``reduction='mean'``
+        (the mean over no rows), zero loss for ``'sum'``, zeros for
+        ``'none'`` -- with exactly zero gradients in all three cases.
+        Before the fix the chunked path divided the per-row weights by NaN,
+        so every gradient came back NaN (see #201658).
+        """
+        torch.manual_seed(0)
+        N, F_, C = 8, 6, 5
+        for bias in (False, True):
+            for use_weight in (False, True):
+                for reduction in ("mean", "sum", "none"):
+                    inp_ref = torch.randn(
+                        N, F_, device=device, dtype=torch.float64, requires_grad=True
+                    )
+                    lw_ref = torch.randn(
+                        C, F_, device=device, dtype=torch.float64, requires_grad=True
+                    )
+                    lb_ref = (
+                        torch.randn(
+                            C, device=device, dtype=torch.float64, requires_grad=True
+                        )
+                        if bias
+                        else None
+                    )
+                    target = torch.full((N,), -100, device=device)
+                    cw = (
+                        torch.rand(C, device=device, dtype=torch.float64) + 0.5
+                        if use_weight
+                        else None
+                    )
+
+                    expected = nn.functional.cross_entropy(
+                        nn.functional.linear(inp_ref, lw_ref, lb_ref),
+                        target, weight=cw, reduction=reduction, ignore_index=-100,
+                    )
+                    params_ref = [inp_ref, lw_ref] + ([lb_ref] if bias else [])
+                    grads_ref = torch.autograd.grad(expected.sum(), params_ref)
+
+                    inp = inp_ref.detach().clone().requires_grad_(True)
+                    lw = lw_ref.detach().clone().requires_grad_(True)
+                    lb = (
+                        lb_ref.detach().clone().requires_grad_(True) if bias else None
+                    )
+                    options = nn.LinearCrossEntropyOptions(batch_chunk_size=2)
+                    actual = nn.functional.linear_cross_entropy(
+                        inp, lw, target, linear_bias=lb, weight=cw,
+                        reduction=reduction, ignore_index=-100, options=options,
+                    )
+                    params = [inp, lw] + ([lb] if bias else [])
+                    grads = torch.autograd.grad(actual.sum(), params)
+
+                    if reduction == "mean":
+                        self.assertTrue(torch.isnan(expected).item())
+                        self.assertTrue(torch.isnan(actual).item())
+                    else:
+                        self.assertEqual(expected, actual)
+                    for ref_g, act_g in zip(grads_ref, grads):
+                        self.assertEqual(ref_g, act_g)
     @parametrize_test("bias", [False, True])
     @parametrize_test("dtype", [torch.float16, torch.bfloat16])
     @decorateIf(
