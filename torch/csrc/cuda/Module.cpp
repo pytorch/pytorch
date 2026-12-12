@@ -649,6 +649,21 @@ PyObject* THCPModule_memoryStats(PyObject* _unused, PyObject* arg) {
   END_HANDLE_TH_ERRORS
 }
 
+PyObject* THCPModule_currentMemoryTotals(PyObject* _unused, PyObject* arg) {
+  HANDLE_TH_ERRORS
+  TORCH_CHECK(
+      THPUtils_checkLong(arg),
+      "invalid argument to memory_allocated/memory_reserved");
+  const auto device_index = THPUtils_unpackDeviceIndex(arg);
+  const auto [allocated_bytes, reserved_bytes] =
+      c10::cuda::CUDACachingAllocator::getCurrentMemoryTotals(device_index);
+  return Py_BuildValue(
+      "(LL)",
+      static_cast<long long>(allocated_bytes),
+      static_cast<long long>(reserved_bytes));
+  END_HANDLE_TH_ERRORS
+}
+
 PyObject* THCPModule_resetAccumulatedMemoryStats(
     PyObject* _unused,
     PyObject* arg) {
@@ -2674,6 +2689,10 @@ static struct PyMethodDef _THCPModule_methods[] = {
      nullptr},
     {"_cuda_emptyCache", THCPModule_emptyCache, METH_NOARGS, nullptr},
     {"_cuda_memoryStats", THCPModule_memoryStats, METH_O, nullptr},
+    {"_cuda_currentMemoryTotals",
+     THCPModule_currentMemoryTotals,
+     METH_O,
+     nullptr},
     {"_cuda_resetAccumulatedMemoryStats",
      THCPModule_resetAccumulatedMemoryStats,
      METH_O,

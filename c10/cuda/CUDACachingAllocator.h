@@ -421,6 +421,16 @@ class CUDAAllocator : public DeviceAllocator {
     C10_CUDA_CHECK(cudaMemGetInfo(&free, &total));
     return {free, total};
   }
+  // Returns current (allocated_bytes, reserved_bytes) totals for the device
+  // without materializing full allocator statistics or per-pool maps.
+  virtual std::pair<int64_t, int64_t> getCurrentMemoryTotals(
+      c10::DeviceIndex device) {
+    const auto stats = getDeviceStats(device);
+    const auto all =
+        static_cast<size_t>(c10::CachingAllocator::StatType::AGGREGATE);
+    return {
+        stats.allocated_bytes[all].current, stats.reserved_bytes[all].current};
+  }
 };
 
 // Allocator object, statically initialized
@@ -491,6 +501,11 @@ inline void recordStream(const DataPtr& dataPtr, CUDAStream stream) {
 inline c10::CachingDeviceAllocator::DeviceStats getDeviceStats(
     c10::DeviceIndex device) {
   return get()->getDeviceStats(device);
+}
+
+inline std::pair<int64_t, int64_t> getCurrentMemoryTotals(
+    c10::DeviceIndex device) {
+  return get()->getCurrentMemoryTotals(device);
 }
 
 inline void resetAccumulatedStats(c10::DeviceIndex device) {

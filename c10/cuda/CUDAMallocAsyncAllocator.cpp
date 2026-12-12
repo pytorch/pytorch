@@ -432,6 +432,73 @@ void mallocAsync(
   pytorch_used_bytes[device] += size;
 }
 
+// Tolerates cudaErrorNotSupported on drivers without graph-mem attributes
+// (treats the counter as 0).
+uint64_t getGraphMemAttr(
+    c10::DeviceIndex device,
+    cudaGraphMemAttributeType attr) {
+  uint64_t value = 0;
+  cudaError_t err = cudaDeviceGetGraphMemAttribute(device, attr, &value);
+  if (err == cudaErrorNotSupported) {
+    (void)cudaGetLastError(); // clear the sticky error
+    return 0;
+  }
+  C10_CUDA_CHECK(err);
+  return value;
+}
+
+// Current memory counters for a device. Allocations captured into a CUDA graph
+// live in the device's graph-memory pool, not the default mempool, so the two
+// are added here -- otherwise memory_reserved() undercounts any
+// graph-capturing workload. Current counters are instantaneous, so they sum
+// exactly.
+struct MempoolTotals {
+  uint64_t reserved_current = 0;
+  uint64_t used_current = 0;
+};
+
+MempoolTotals getMempoolTotals(c10::DeviceIndex device) {
+  CUDAGuard g(device);
+
+  MempoolTotals totals;
+
+  cudaMemPool_t mempool = nullptr;
+  C10_CUDA_CHECK(cudaDeviceGetDefaultMemPool(&mempool, device));
+  C10_CUDA_CHECK(cudaMemPoolGetAttribute(
+      mempool, cudaMemPoolAttrReservedMemCurrent, &totals.reserved_current));
+  C10_CUDA_CHECK(cudaMemPoolGetAttribute(
+      mempool, cudaMemPoolAttrUsedMemCurrent, &totals.used_current));
+
+  totals.reserved_current +=
+      getGraphMemAttr(device, cudaGraphMemAttrReservedMemCurrent);
+  totals.used_current +=
+      getGraphMemAttr(device, cudaGraphMemAttrUsedMemCurrent);
+
+  return totals;
+}
+
+// High-water marks of the default mempool and of the graph-memory pool. The
+// two pools need not peak at the same instant, so their sum is a conservative
+// upper bound on the true simultaneous peak.
+std::pair<uint64_t, uint64_t> getMempoolPeaks(c10::DeviceIndex device) {
+  CUDAGuard g(device);
+
+  uint64_t reserved_peak = 0;
+  uint64_t used_peak = 0;
+
+  cudaMemPool_t mempool = nullptr;
+  C10_CUDA_CHECK(cudaDeviceGetDefaultMemPool(&mempool, device));
+  C10_CUDA_CHECK(cudaMemPoolGetAttribute(
+      mempool, cudaMemPoolAttrReservedMemHigh, &reserved_peak));
+  C10_CUDA_CHECK(
+      cudaMemPoolGetAttribute(mempool, cudaMemPoolAttrUsedMemHigh, &used_peak));
+
+  reserved_peak += getGraphMemAttr(device, cudaGraphMemAttrReservedMemHigh);
+  used_peak += getGraphMemAttr(device, cudaGraphMemAttrUsedMemHigh);
+
+  return {reserved_peak, used_peak};
+}
+
 } // anonymous namespace
 
 static void local_raw_delete(void* ptr);
@@ -739,66 +806,17 @@ struct CudaMallocAsyncAllocator : public CUDAAllocator {
   DeviceStats getDeviceStats(c10::DeviceIndex device) override {
     assertValidDevice(device);
 
-    // Memory currently reserved by the mempool
-    uint64_t reserved_mem_current = 0;
-    // High-water mark of memory reserved by the mempool since last reset
+    MempoolTotals totals;
     uint64_t reserved_mem_peak = 0;
-    // Memory currently in use by the mempool
-    uint64_t used_mem_current = 0;
-    // High-water mark of memory
     uint64_t used_mem_peak = 0;
 
     std::lock_guard<std::mutex> lk(general_mutex);
 
     if (devs_initialized_flags[device]) {
-      CUDAGuard g(device);
-
-      cudaMemPool_t mempool = nullptr;
-      C10_CUDA_CHECK(cudaDeviceGetDefaultMemPool(&mempool, device));
-      C10_CUDA_CHECK(cudaMemPoolGetAttribute(
-          mempool, cudaMemPoolAttrReservedMemCurrent, &reserved_mem_current));
-
-      C10_CUDA_CHECK(cudaMemPoolGetAttribute(
-          mempool, cudaMemPoolAttrReservedMemHigh, &reserved_mem_peak));
-
-      C10_CUDA_CHECK(cudaMemPoolGetAttribute(
-          mempool, cudaMemPoolAttrUsedMemCurrent, &used_mem_current));
-
-      C10_CUDA_CHECK(cudaMemPoolGetAttribute(
-          mempool, cudaMemPoolAttrUsedMemHigh, &used_mem_peak));
-
-      // Allocations captured into a CUDA graph live in the device's
-      // graph-memory pool, not the default mempool, so add that pool's stats
-      // here -- otherwise memory_reserved() undercounts any graph-capturing
-      // workload. Tolerate cudaErrorNotSupported on drivers without graph-mem
-      // attributes (treat as 0).
-      auto get_graph_attr =
-          [device](cudaGraphMemAttributeType attr) -> uint64_t {
-        uint64_t value = 0;
-        cudaError_t err = cudaDeviceGetGraphMemAttribute(device, attr, &value);
-        if (err == cudaErrorNotSupported) {
-          (void)cudaGetLastError(); // clear the sticky error
-          return 0;
-        }
-        C10_CUDA_CHECK(err);
-        return value;
-      };
-      uint64_t graph_reserved_current =
-          get_graph_attr(cudaGraphMemAttrReservedMemCurrent);
-      uint64_t graph_reserved_peak =
-          get_graph_attr(cudaGraphMemAttrReservedMemHigh);
-      uint64_t graph_used_current =
-          get_graph_attr(cudaGraphMemAttrUsedMemCurrent);
-      uint64_t graph_used_peak = get_graph_attr(cudaGraphMemAttrUsedMemHigh);
-
-      // Current counters are instantaneous, so they sum exactly.
-      reserved_mem_current += graph_reserved_current;
-      used_mem_current += graph_used_current;
-
-      // The two high-water marks need not peak at the same instant, so their
-      // sum is a conservative upper bound on the true simultaneous peak.
-      reserved_mem_peak += graph_reserved_peak;
-      used_mem_peak += graph_used_peak;
+      totals = getMempoolTotals(device);
+      const auto peaks = getMempoolPeaks(device);
+      reserved_mem_peak = peaks.first;
+      used_mem_peak = peaks.second;
     }
 
     // Many stat types are specific to the native allocator. We leave these
@@ -818,19 +836,35 @@ struct CudaMallocAsyncAllocator : public CUDAAllocator {
     // We simply ask the driver's opinion about active memory.
     // We don't bother distinguishing between allocated_bytes and active_bytes.
     stats.allocated_bytes[static_cast<size_t>(StatType::AGGREGATE)].current =
-        static_cast<int64_t>(used_mem_current);
+        static_cast<int64_t>(totals.used_current);
     stats.allocated_bytes[static_cast<size_t>(StatType::AGGREGATE)].peak =
         static_cast<int64_t>(used_mem_peak);
     stats.active_bytes[static_cast<size_t>(StatType::AGGREGATE)].current =
-        static_cast<int64_t>(used_mem_current);
+        static_cast<int64_t>(totals.used_current);
     stats.active_bytes[static_cast<size_t>(StatType::AGGREGATE)].peak =
         static_cast<int64_t>(used_mem_peak);
     stats.reserved_bytes[static_cast<size_t>(StatType::AGGREGATE)].current =
-        static_cast<int64_t>(reserved_mem_current);
+        static_cast<int64_t>(totals.reserved_current);
     stats.reserved_bytes[static_cast<size_t>(StatType::AGGREGATE)].peak =
         static_cast<int64_t>(reserved_mem_peak);
 
     return stats;
+  }
+
+  std::pair<int64_t, int64_t> getCurrentMemoryTotals(
+      c10::DeviceIndex device) override {
+    assertValidDevice(device);
+
+    std::lock_guard<std::mutex> lk(general_mutex);
+
+    if (!devs_initialized_flags[device]) {
+      return {0, 0};
+    }
+
+    const auto totals = getMempoolTotals(device);
+    return {
+        static_cast<int64_t>(totals.used_current),
+        static_cast<int64_t>(totals.reserved_current)};
   }
 
   void resetAccumulatedStats(c10::DeviceIndex device) override {

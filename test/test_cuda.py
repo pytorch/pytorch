@@ -831,6 +831,49 @@ print(t.is_pinned())
         self.assertEqual(torch.accelerator.max_memory_allocated(), prev_max_allocated)
         self.assertEqual(torch.accelerator.max_memory_reserved(), prev_max_reserved)
 
+    def test_memory_allocated_and_reserved_fast_path(self):
+        gc.collect()
+        torch.cuda.empty_cache()
+
+        def assert_matches_stats(device=None):
+            stats = torch.cuda.memory_stats(device)
+            with unittest.mock.patch.object(
+                torch._C,
+                "_cuda_memoryStats",
+                side_effect=AssertionError(
+                    "memory_allocated/memory_reserved should not build full memory stats"
+                ),
+            ):
+                allocated = torch.cuda.memory_allocated(device)
+                reserved = torch.cuda.memory_reserved(device)
+            self.assertEqual(allocated, stats["allocated_bytes.all.current"])
+            self.assertEqual(reserved, stats["reserved_bytes.all.current"])
+
+        assert_matches_stats()
+        t = torch.empty(1024, dtype=torch.float32, device="cuda")
+        assert_matches_stats()
+        # Explicit device arguments, checked after an allocation so the values
+        # are not all zero. The other-device check is what catches a binding
+        # that ignores its argument.
+        current = torch.cuda.current_device()
+        assert_matches_stats(current)
+        assert_matches_stats(torch.device("cuda", current))
+        if torch.cuda.device_count() > 1:
+            assert_matches_stats((current + 1) % torch.cuda.device_count())
+
+        if torch.cuda.get_allocator_backend() == "native":
+            pool = torch.cuda.MemPool()
+            with torch.cuda.use_mem_pool(pool):
+                pooled = torch.empty(1024, dtype=torch.float32, device="cuda")
+                assert_matches_stats()
+            del pooled, pool
+            assert_matches_stats()
+
+        del t
+        gc.collect()
+        torch.cuda.empty_cache()
+        assert_matches_stats()
+
     def test_check_error(self):
         # Assert this call doesn't raise.
         torch.cuda.check_error(0)
@@ -11985,6 +12028,7 @@ for args in ((a, b), (a, b, False)):
         tests = [
             f"{module}.TestMemPool.test_mempool_cudamallocasync",
             f"{module}.TestMemPool.test_mempool_cudamallocasync_custom_allocator",
+            f"{module}.TestCuda.test_memory_allocated_and_reserved_fast_path",
         ]
         child_code = (
             "import sys, unittest; "

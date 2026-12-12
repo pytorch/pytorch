@@ -2940,6 +2940,15 @@ class DeviceCachingAllocator {
     return stats;
   }
 
+  /** Returns current (allocated_bytes, reserved_bytes) totals without copying
+   * full allocator statistics or per-pool maps. **/
+  std::pair<int64_t, int64_t> getCurrentMemoryTotals() const {
+    std::lock_guard<std::recursive_mutex> lock(mutex);
+    const auto all = static_cast<size_t>(StatType::AGGREGATE);
+    return {
+        stats.allocated_bytes[all].current, stats.reserved_bytes[all].current};
+  }
+
   /** Resets the historical accumulation stats for the device **/
   void resetAccumulatedStats() {
     std::lock_guard<std::recursive_mutex> lock(mutex);
@@ -5816,6 +5825,12 @@ class NativeCachingAllocator : public CUDAAllocator {
   DeviceStats getDeviceStats(c10::DeviceIndex device) override {
     assertValidDevice(device);
     return device_allocator[device]->getStats();
+  }
+
+  std::pair<int64_t, int64_t> getCurrentMemoryTotals(
+      c10::DeviceIndex device) override {
+    assertValidDevice(device);
+    return device_allocator[device]->getCurrentMemoryTotals();
   }
 
   void resetAccumulatedStats(c10::DeviceIndex device) override {
