@@ -6470,6 +6470,7 @@ Done""",
         self.assertEqual(len(w), 2)
         self.assertIn("Anomaly Detection has been enabled", str(w[0].message))
         self.assertIn("Error detected in PowBackward0", str(w[1].message))
+        self.assertNotIn("Warning detected in", str(w[1].message))
 
         # if the warning throws, it will be printed to sys.stderr
         with self.assertRaisesRegex(
@@ -6490,6 +6491,49 @@ Done""",
         self.assertEqual(len(w), 1)
         self.assertIn("Anomaly Detection has been enabled", str(w[0].message))
         self.assertIn("Error detected in PowBackward0", s.captured)
+        self.assertNotIn("Warning detected in", s.captured)
+
+    def test_anomaly_warning_in_backward(self):
+        def backward_warning():
+            a = torch.zeros((), requires_grad=True)
+            return torch._C._nn._test_warn_in_autograd(a)
+
+        with warnings.catch_warnings(record=True) as w:
+            warnings.simplefilter("always")
+            with detect_anomaly():
+                backward_warning().backward()
+        messages = [str(warning.message) for warning in w]
+        self.assertTrue(any("Warn from backward" in message for message in messages))
+        self.assertTrue(
+            any(
+                "Warning detected in TestWarnInAutogradBackward0" in message
+                and "Traceback of forward call that caused the warning" in message
+                and "backward_warning" in message
+                for message in messages
+            )
+        )
+
+        output = backward_warning()
+        with warnings.catch_warnings(record=True) as w:
+            warnings.simplefilter("always")
+            with detect_anomaly():
+                output.backward()
+        messages = [str(warning.message) for warning in w]
+        self.assertTrue(any("Warn from backward" in message for message in messages))
+        self.assertTrue(
+            any(
+                "Warning detected in TestWarnInAutogradBackward0" in message
+                and "No forward pass information available" in message
+                for message in messages
+            )
+        )
+
+        with warnings.catch_warnings(record=True) as w:
+            warnings.simplefilter("always")
+            backward_warning().backward()
+        messages = [str(warning.message) for warning in w]
+        self.assertTrue(any("Warn from backward" in message for message in messages))
+        self.assertFalse(any("Warning detected in" in message for message in messages))
 
     def test_anomaly_assign_parent_cleanup(self):
         # Test that python objects created are properly cleaned up when assign_parent is called

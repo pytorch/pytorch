@@ -60,7 +60,9 @@ class TORCH_API DetectAnomalyGuard {
 struct TORCH_API AnomalyMetadata {
   virtual ~AnomalyMetadata();
   virtual void store_stack();
-  virtual void print_stack(const std::string& current_node_name);
+  virtual void print_stack(
+      const std::string& current_node_name,
+      bool is_warning = false);
   virtual void assign_parent(const c10::intrusive_ptr<Node>& parent_node);
 
  private:
