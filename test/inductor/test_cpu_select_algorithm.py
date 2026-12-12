@@ -2721,7 +2721,14 @@ class TestSelectAlgorithm(BaseTestSelectAlgorithm):
 
     @patches
     def test_bmm_zero_m(self):
-        pass
+        class M(torch.nn.Module):
+            def forward(self, x, y):
+                return x @ y
+
+        u = torch.randn(2, 0, 64)
+        v = torch.randn(2, 64, 64)
+        with torch.no_grad():
+            self.common(M(), (u, v))
     
     @patches
     @torch.no_grad
