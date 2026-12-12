@@ -93,6 +93,7 @@ from .multi_kernel import (
     BenchmarkedMultiKernel,
     ConditionalMultiKernel,
     leaf_kernels,
+    merge_launch_workspaces,
     MultiKernelBase,
     SizeHintMultiKernel,
 )
@@ -5040,32 +5041,18 @@ class SIMDScheduling(BaseScheduling):
         return merged_patches
 
     @staticmethod
-    def _union_must_keep_buffers(kernels: list[Any]) -> OrderedSet[str] | None:
-        """Versions of a kernel built under different hints can make different
-        persistent or cooperative reduction choices, and so keep different stored
-        buffers (must_keep_buffers) and remove the others. Every version must write
-        the same buffers. If they remove different ones, return every buffer some
-        version keeps, to rebuild the versions that remove one of them; else None."""
+    def _same_inplace_updates(kernels: list[Any]) -> bool:
+        """Whether the versions make the same in-place updates, i.e. write the same
+        outputs into the storage of an input that is dead after the kernel: one reuse
+        line before the `if` (`buf1 = buf0; del buf0  # reuse`) serves both. They are
+        expected to always agree, since decide_inplace_update does not read size hints,
+        the index dtype or the reduction choices; the fallback for when they do not is
+        only a safety net."""
         first = kernels[0]
-        if all(
-            k.removed_buffers == first.removed_buffers
-            and k.inplaced_to_remove == first.inplaced_to_remove
+        return all(
+            k.inplace_update_buffers == first.inplace_update_buffers
             for k in kernels[1:]
-        ):
-            return None
-        return OrderedSet(
-            name
-            for kernel in kernels
-            for leaf in leaf_kernels(kernel)
-            for name in leaf.must_keep_buffers
         )
-
-    @staticmethod
-    def _keeps_all(kernel: Any, buffers: OrderedSet[str]) -> bool:
-        kept = OrderedSet(
-            name for leaf in leaf_kernels(kernel) for name in leaf.must_keep_buffers
-        )
-        return all(name in kept for name in buffers)
 
     @staticmethod
     def _check_same_graph_effects(kernels: list[Any]) -> None:
@@ -5124,11 +5111,14 @@ class SIMDScheduling(BaseScheduling):
            builds an int32 and an int64 kernel, the int64 one with hints past int32,
            and wraps them in a ConditionalMultiKernel.
         2. Define (_define_node_schedule_kernels), on the leaf kernels from step 1:
-           merge their workspaces, then turn each leaf into its complete Triton source
-           (decorator with size_hints, signature, setup lines, body) and write its
-           definition (`name = async_compile.triton(...)`) into the output module,
-           which sets its kernel_name. This runs once, after every leaf exists,
-           because the merged workspace size is part of each source.
+           turn each leaf into its complete Triton source (decorator with size_hints,
+           signature, setup lines, body) and write its definition
+           (`name = async_compile.triton(...)`) into the output module, which sets its
+           kernel_name. Each source includes the size of the leaf's workspace, so
+           this runs once, after step 1 has built every leaf and
+           merge_launch_workspaces has set every workspace size: the leaves of a
+           BenchmarkedMultiKernel share one workspace, and each choice of a
+           ConditionalMultiKernel has its own.
         3. Emit: allocate the nodes' output buffers in the wrapper (mark_run) and
            write the launch of the kernel from step 1.
         """
@@ -5145,24 +5135,17 @@ class SIMDScheduling(BaseScheduling):
             )
             int32_kernel = build(torch.int32)
             int64_kernel = build(torch.int64, optimization_hint_overrides=int64_hints)
-            keep = self._union_must_keep_buffers([int32_kernel, int64_kernel])
-            if keep is not None:
-                # Rebuild only the kernels that remove a buffer in keep; a discarded
-                # build is not a generated kernel.
-                discarded = 0
-                if not self._keeps_all(int32_kernel, keep):
-                    discarded += len(leaf_kernels(int32_kernel))
-                    int32_kernel = build(torch.int32, must_keep_buffers=keep)
-                if not self._keeps_all(int64_kernel, keep):
-                    discarded += len(leaf_kernels(int64_kernel))
-                    int64_kernel = build(
-                        torch.int64,
-                        optimization_hint_overrides=int64_hints,
-                        must_keep_buffers=keep,
-                    )
+            if not self._same_inplace_updates([int32_kernel, int64_kernel]):
+                # Not expected to happen, see _same_inplace_updates; kept as a safety
+                # net. Rebuild the int64 version from the example's hints, like the
+                # int32 version. A discarded build is not a generated kernel.
                 # pyrefly: ignore [bad-assignment]
-                metrics.generated_kernel_count -= discarded
-            self._check_same_graph_effects([int32_kernel, int64_kernel])
+                metrics.generated_kernel_count -= len(leaf_kernels(int64_kernel))
+                int64_kernel = build(torch.int64)
+                self._check_same_graph_effects([int32_kernel, int64_kernel])
+            # The int64 version is valid for every size, so it goes last. The int32
+            # version, the common path, goes first: its memory is planned as with the flag
+            # off; see ConditionalMultiKernel.
             final_kernel = ConditionalMultiKernel(
                 [
                     (sympy.And(*int32_conditions), int32_kernel),
@@ -5171,6 +5154,7 @@ class SIMDScheduling(BaseScheduling):
             )
         else:
             final_kernel = self._create_node_schedule_kernel(kernel_features)
+        merge_launch_workspaces(final_kernel)
         kernels = leaf_kernels(final_kernel)
         num_leaves = len(kernels)
         self._define_node_schedule_kernels(kernels, node_schedule)
@@ -5225,7 +5209,6 @@ class SIMDScheduling(BaseScheduling):
         index_dtype: torch.dtype | None = None,
         *,
         optimization_hint_overrides: dict[sympy.Symbol, int] | None = None,
-        must_keep_buffers: OrderedSet[str] | None = None,
     ) -> SIMDKernel | BenchmarkedMultiKernel:
         """Build step of codegen_node_schedule: pick the tiling, create the kernel
         objects (one kernel, or a multi-kernel over several leaf kernels) and generate
@@ -5240,8 +5223,7 @@ class SIMDScheduling(BaseScheduling):
         from the sizes. optimization_hint_overrides replaces the hints that the
         heuristics read, here and when _define_node_schedule_kernels renders the
         kernels: tiling scores included, but not the memory-coalescing analysis, which
-        is computed before codegen. must_keep_buffers are buffers the kernels must
-        write even if they could remove them (_union_must_keep_buffers).
+        is computed before codegen.
         """
         with V.graph.sizevars.optimization_hint_overrides(optimization_hint_overrides):
             tiling, tiling_score = self.get_tiling_and_scores(
@@ -5274,8 +5256,6 @@ class SIMDScheduling(BaseScheduling):
                     kernel_features, [tiling], kernel_kwargs
                 )
             for kernel in kernels:
-                if must_keep_buffers is not None:
-                    kernel.must_keep_buffers.update(must_keep_buffers)
                 self.codegen_node_schedule_with_kernel(
                     kernel_features.node_schedule, kernel
                 )
@@ -5285,17 +5265,17 @@ class SIMDScheduling(BaseScheduling):
         self, kernels: list[SIMDKernel], node_schedule: list[NodeScheduleEntry]
     ) -> None:
         """Define step of codegen_node_schedule, on every leaf kernel built by
-        _create_node_schedule_kernel for one launch: merge their workspaces, then
-        turn each leaf into its complete Triton source (codegen_kernel adds the
-        decorator with size_hints, the signature and the setup lines around the
-        body) and write its definition (`name = async_compile.triton(...)`) into the
-        output module, setting its kernel_name and code_hash.
+        _create_node_schedule_kernel for one launch: turn each leaf into its complete
+        Triton source (codegen_kernel adds the decorator with size_hints, the
+        signature and the setup lines around the body) and write its definition
+        (`name = async_compile.triton(...)`) into the output module, setting its
+        kernel_name and code_hash.
 
-        Runs once, after all the leaves exist: the merged workspace size is part of
-        each source.
+        Each source includes the size of the leaf's workspace, so this runs once,
+        after all the leaves are built and merge_launch_workspaces has set every
+        workspace size.
         """
         num_choices = len(kernels)
-        BenchmarkedMultiKernel.merge_workspaces_inplace(kernels)
 
         # Collect config_patches from operations (e.g., decomposition ops with
         # coordinate_descent_tuning) and apply during kernel codegen
