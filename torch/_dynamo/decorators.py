@@ -1243,10 +1243,11 @@ def mark_batch_invariant(
     """Mark tensor dimension(s) as batch-invariant by treating them as unbacked
     with a fixed optimization-size hint.
 
-    Routes batch-invariant dimensions through
-    ``mark_unbacked(..., hint_override=optimization_size)`` so existing
-    unbacked-aware checks in Dynamo and Inductor avoid batch-size-dependent
-    specializations while still receiving a constant optimization hint.
+    Marks the dimensions with ``mark_unbacked`` so existing unbacked-aware
+    checks in Dynamo and Inductor avoid batch-size-dependent specializations,
+    and records ``optimization_size`` as the hint Dynamo gives those
+    dimensions under ``torch.compile``. Like ``hint_override``, the hint is
+    perf-only: changing it alone does not recompile.
     Non-empty dimensions receive ``min=1`` unless an explicit lower bound is
     already set. For ``DTensor`` inputs, the local tensor is marked as well.
     ``torch.export`` does not preserve batch-invariant markings.
@@ -1339,6 +1340,11 @@ def mark_batch_invariant(
         *getattr(t, "_dynamo_batch_invariant_dims", ()),
         *normalized,
     }
+    # Kept out of _dynamo_hint_overrides: torch.export would specialize on it.
+    t._dynamo_batch_invariant_hints = {
+        **getattr(t, "_dynamo_batch_invariant_hints", {}),
+        **dict.fromkeys(normalized, hint),
+    }
     existing_bounds = getattr(t, "_dynamo_unbacked_bounds", {})
     for d in normalized:
         cur_min, cur_max = existing_bounds.get(d, (None, None))
@@ -1346,7 +1352,7 @@ def mark_batch_invariant(
             min_bound: int | None = 1
         else:
             min_bound = cur_min
-        mark_unbacked(t, d, hint_override=hint, min=min_bound, max=cur_max)
+        mark_unbacked(t, d, min=min_bound, max=cur_max)
 
 
 @forbid_in_graph

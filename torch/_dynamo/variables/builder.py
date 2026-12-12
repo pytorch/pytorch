@@ -5190,6 +5190,7 @@ def _automatic_dynamic(
     )
     ctx_hint_overrides: dict[int, int] = {}
     tensor_hint_overrides = getattr(e, "_dynamo_hint_overrides", {})
+    bi_hints = getattr(e, "_dynamo_batch_invariant_hints", {})
     existing_unbacked_bounds = getattr(e, "_dynamo_unbacked_bounds", None)
     ctx_unbacked_bounds: dict[int, tuple[int | None, int | None]] | None = (
         dict(existing_unbacked_bounds) if existing_unbacked_bounds is not None else None
@@ -5389,8 +5390,12 @@ def _automatic_dynamic(
         auto_unbacked_bi = is_explicit_bi or (is_auto_bi and not marked_static)
 
         if auto_unbacked_bi:
-            ctx_hint_overrides[i] = tensor_hint_overrides.get(
-                i, inductor_config.batch_invariant_size_hint
+            ctx_hint_overrides[i] = (
+                bi_hints[i]
+                if i in bi_hints
+                else tensor_hint_overrides.get(
+                    i, inductor_config.batch_invariant_size_hint
+                )
             )
             if is_auto_bi:
                 if ctx_unbacked_bounds is None:

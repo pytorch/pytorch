@@ -249,13 +249,13 @@ class DeterministicTest(TestCase):
         torch._dynamo.mark_batch_invariant(x, dim=-1, optimization_size=2048)
         self.assertEqual(x._dynamo_batch_invariant_dims, {2})
         self.assertEqual(x._dynamo_unbacked_indices, {2})
-        self.assertEqual(x._dynamo_hint_overrides, {2: 2048})
+        self.assertEqual(x._dynamo_batch_invariant_hints, {2: 2048})
 
         x2 = torch.randn(8, 16, 32)
         torch._dynamo.mark_batch_invariant(x2, dim=(0, 2), optimization_size=1024)
         self.assertEqual(x2._dynamo_batch_invariant_dims, {0, 2})
         self.assertEqual(x2._dynamo_unbacked_indices, {0, 2})
-        self.assertEqual(x2._dynamo_hint_overrides, {0: 1024, 2: 1024})
+        self.assertEqual(x2._dynamo_batch_invariant_hints, {0: 1024, 2: 1024})
 
         with self.assertRaises(IndexError):
             torch._dynamo.mark_batch_invariant(x, dim=5)
@@ -284,7 +284,8 @@ class DeterministicTest(TestCase):
             torch._dynamo.mark_batch_invariant(linear.weight, dim=0)
             self.assertTrue(any("nn.Parameter" in str(w.message) for w in ws))
 
-    def test_mark_batch_invariant_warns_on_export(self):
+    @parametrize("strict", [False, True])
+    def test_mark_batch_invariant_warns_on_export(self, strict):
         class M(torch.nn.Module):
             def forward(self, x):
                 return x.sum(-1)
@@ -293,7 +294,7 @@ class DeterministicTest(TestCase):
         torch._dynamo.mark_batch_invariant(x, dim=0)
         with warnings.catch_warnings(record=True) as ws:
             warnings.simplefilter("always")
-            torch.export.export(M(), (x,))
+            ep = torch.export.export(M(), (x,), strict=strict)
             self.assertTrue(
                 any(
                     "mark_batch_invariant" in str(w.message)
@@ -301,6 +302,13 @@ class DeterministicTest(TestCase):
                     for w in ws
                 )
             )
+        # The optimization-size hint must not leak into the export: the program
+        # behaves as with mark_unbacked (non-strict export stays static at the
+        # traced batch, strict export keeps it dynamic).
+        self.assertEqual(ep.module()(x), x.sum(-1))
+        if strict:
+            y = torch.randn(5, 16)
+            self.assertEqual(ep.module()(y), y.sum(-1))
 
     @parametrize("dynamic", [False, True])
     def test_batch_invariant_auto_marks_dim0_unbacked(self, dynamic):
@@ -481,6 +489,21 @@ class DeterministicTest(TestCase):
                 all(isinstance(d, int) for sh in ph_shapes for d in sh),
                 f"expected static int dims in export, got {ph_shapes}",
             )
+
+    def test_mark_batch_invariant_size_wins_over_hint_override(self):
+        hints = []
+
+        def cap(gm, ex):
+            fm = torch._guards.detect_fake_mode(ex)
+            hints.append(sorted(fm.shape_env.var_to_hint_override.values()))
+            return gm.forward
+
+        x = torch.randn(8, 64)
+        torch._dynamo.decorators.mark_unbacked(x, 0, hint_override=16)
+        torch._dynamo.mark_batch_invariant(x, dim=0, optimization_size=1024)
+        torch._dynamo.reset()
+        torch.compile(lambda a: a.sum(-1), backend=cap)(x)
+        self.assertEqual(hints, [[1024]])
 
     def test_mark_batch_invariant_guards_dims_not_hints(self):
         cnt = torch._dynamo.testing.CompileCounter()

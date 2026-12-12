@@ -5330,11 +5330,12 @@ class ShapeEnv:
             else None
         )
         if ctx_hint_overrides or hint_overrides:
+            # Dynamo's per-context hints (batch_invariant dims) take precedence.
             merged_hints: dict[int, int] = {}
-            if ctx_hint_overrides:
-                merged_hints.update(ctx_hint_overrides)
             if hint_overrides:
                 merged_hints.update(hint_overrides)
+            if ctx_hint_overrides:
+                merged_hints.update(ctx_hint_overrides)
             hint_overrides = merged_hints
         else:
             hint_overrides = {}
