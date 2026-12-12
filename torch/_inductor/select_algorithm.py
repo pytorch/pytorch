@@ -3127,6 +3127,7 @@ class GeneratedCodeCache:
         num_consumer_groups: int,
         num_buffers_warp_spec: int,
         kwargs: dict[str, Any],
+        index_dtype: str,
         hint_override: int | None = None,
         triton_meta: TritonMeta | None = None,
     ) -> str | None:
@@ -3203,6 +3204,8 @@ class GeneratedCodeCache:
                 "tma_load_for_template_epilogue": tma_load_for_template_epilogue,
                 "transpose_discontiguous_tensor_descriptors_override": transpose_discontiguous_tensor_descriptors_override,
                 "kwargs": kwargs,
+                # Chosen from size hints, which the symbolic layouts above do not capture.
+                "index_dtype": index_dtype,
                 "hint_override": hint_override,
                 "emulate_precision_casts": config.emulate_precision_casts,
                 "triton_meta": triton_meta,
@@ -3342,6 +3345,21 @@ class TritonTemplate(KernelTemplate):
             and torch._inductor.config.enable_caching_generated_triton_templates
         )
 
+        fake_out = ir.Buffer(name="buf_out", layout=layout)
+        kernel_name = f"triton_{self.name}"
+
+        numel = sympy_product(layout.size)
+        buffers = itertools.chain(
+            input_nodes,
+            template_subgraph_index_dtype_nodes(subgraphs),
+            (fake_out,),
+        )
+
+        if TritonScheduling.can_use_32bit_indexing(numel, buffers):
+            index_dtype = "tl.int32"
+        else:
+            index_dtype = "tl.int64"
+
         cache_key = None
         if caching_enabled:
             cache_key = self._generated_code_cache.make_key(
@@ -3362,6 +3380,7 @@ class TritonTemplate(KernelTemplate):
                 num_consumer_groups,
                 num_buffers_warp_spec,
                 kwargs,
+                index_dtype,
                 hint_override,
                 triton_meta,
             )
@@ -3372,21 +3391,6 @@ class TritonTemplate(KernelTemplate):
 
         for name, val in kwargs.items():
             defines.write(f"{name} : tl.constexpr = {val}\n")
-
-        fake_out = ir.Buffer(name="buf_out", layout=layout)
-        kernel_name = f"triton_{self.name}"
-
-        numel = sympy_product(layout.size)
-        buffers = itertools.chain(
-            input_nodes,
-            template_subgraph_index_dtype_nodes(subgraphs),
-            (fake_out,),
-        )
-
-        if TritonScheduling.can_use_32bit_indexing(numel, buffers):
-            index_dtype = "tl.int32"
-        else:
-            index_dtype = "tl.int64"
 
         # Add index dtype to defines so it's available in the template
         defines.write(f"INDEX_DTYPE : tl.constexpr = {index_dtype}\n")
@@ -5808,14 +5812,14 @@ class AlgorithmSelectorCache(PersistentCache):
                 current_size = base.untyped_storage().size() // base.element_size()
                 if needed_size > current_size:
                     # Create a new base tensor with sufficient storage
-                    if base.dtype == torch.float4_e2m1fn_x2:
+                    if base.dtype in (torch.float4_e2m1fn_x2, torch.float6_e2m3fn_x4):
                         new_base = torch.randint(
                             0,
                             256,
-                            (needed_size,),
+                            (needed_size * base.element_size(),),
                             dtype=torch.uint8,
                             device=base.device,
-                        ).view(torch.float4_e2m1fn_x2)
+                        ).view(base.dtype)
                     else:
                         new_base = torch.randn(
                             needed_size,
@@ -5850,14 +5854,14 @@ class AlgorithmSelectorCache(PersistentCache):
 
         if needed_out_size > current_out_size:
             # Create a new base tensor with sufficient storage
-            if out_base.dtype == torch.float4_e2m1fn_x2:
+            if out_base.dtype in (torch.float4_e2m1fn_x2, torch.float6_e2m3fn_x4):
                 new_out_base = torch.randint(
                     0,
                     256,
-                    (needed_out_size,),
+                    (needed_out_size * out_base.element_size(),),
                     dtype=torch.uint8,
                     device=out_base.device,
-                ).view(torch.float4_e2m1fn_x2)
+                ).view(out_base.dtype)
             else:
                 new_out_base = torch.randn(
                     needed_out_size,

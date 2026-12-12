@@ -177,7 +177,14 @@ def _should_enable_triton_debug_asserts(inductor_meta: InductorMeta) -> bool:
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Container, Generator, Hashable, Sequence
+    from collections.abc import (
+        Callable,
+        Container,
+        Generator,
+        Hashable,
+        Mapping,
+        Sequence,
+    )
 
     from torch._C._profiler import _RecordFunctionFast
     from torch._guards import CompileId
@@ -663,7 +670,9 @@ class CachingAutotunerPlugin:
 
         A kernel ``torch.compiler.precompile`` froze with several candidates
         keeps them all when it loads under such a plugin, and only the first
-        otherwise; ``holds_candidates`` is what made the capture freeze them.
+        otherwise. The capture asks too, of a kernel no captured call launched:
+        it freezes every candidate of one such a plugin tunes, as
+        ``holds_candidates`` makes it do for a kernel the plugin is timing.
         A plugin that returns True must then resolve ``autotuner.launchers``
         itself, in ``pre_dispatch`` or ``pre_autotune``: deferring leaves
         ``run()`` to ``autotune_to_one_config``, which ``no_compilation()``
@@ -682,13 +691,18 @@ def get_caching_autotuner_plugins(
     """
     plugins: list[CachingAutotunerPlugin] = []
     if autotuner.inductor_meta.get("incremental_autotune", False):
-        try:
-            from .fb.incremental import IncrementalAutotunePlugin
-
-            plugins.append(IncrementalAutotunePlugin())
-        except ImportError:
-            pass
+        if (plugin := incremental_autotune_plugin()) is not None:
+            plugins.append(plugin())
     return plugins
+
+
+def incremental_autotune_plugin() -> type[CachingAutotunerPlugin] | None:
+    """The incremental autotuning plugin, or None in a build without one."""
+    try:
+        from .fb.incremental import IncrementalAutotunePlugin
+    except ImportError:
+        return None
+    return IncrementalAutotunePlugin
 
 
 def _resolve_load_device(device: int | None, device_type: str) -> int | None:
@@ -1659,6 +1673,9 @@ class CachingAutotuner(KernelInterface):
         # Backend options are consumed by Triton out-of-band from the kernel
         # signature. They are intentionally *not* present in `constants`.
         options.update(compile_meta.get("backend_options", {}))
+        if self.device_props.type == "cpu":
+            if num_cpu_threads := getattr(cfg, "num_cpu_threads", None):
+                options["num_cpu_threads"] = num_cpu_threads
 
         if self.device_props.type == "xpu" and XPU_KERNEL_FORMAT == "zebin":
             options["generate_native_code"] = True
@@ -2649,6 +2666,12 @@ class CachingAutotuner(KernelInterface):
             else compiled.metadata["name"]
         )
         signature = compiled.src.signature
+        num_cpu_threads = (
+            compiled.metadata.num_cpu_threads
+            if hasattr(compiled.metadata, "num_cpu_threads")
+            else compiled.metadata["num_cpu_threads"]
+        )
+        num_cpu_threads = 1 if num_cpu_threads == 0 else num_cpu_threads
 
         CpuTritonKernelCache.set(
             key,
@@ -2656,6 +2679,7 @@ class CachingAutotuner(KernelInterface):
             launcher_bytes=launcher_bytes,
             kernel_symbol=kernel_symbol,
             signature=signature,
+            num_cpu_threads=num_cpu_threads,
         )
         self.cpu_kernel_saved = True
 
@@ -4043,6 +4067,8 @@ def hash_configs(configs: list[Config]):
             hasher.update(f"maxnreg={maxnreg}\n".encode())
         if (ctas_per_cga := config_ctas_per_cga(cfg)) is not None:
             hasher.update(f"ctas_per_cga={ctas_per_cga}\n".encode())
+        if num_cpu_threads := getattr(cfg, "num_cpu_threads", None):
+            hasher.update(f"num_cpu_threads={num_cpu_threads}\n".encode())
         if extra_options := getattr(cfg, "extra_options", None):
             # Preserve existing hashes when no backend-specific options exist.
             hasher.update(
@@ -5275,6 +5301,47 @@ def _maybe_filter_configs_for_tma_restrictions(
     return configs
 
 
+def is_deterministic_mode(inductor_meta: Mapping[str, Any]) -> bool:
+    """Whether reduction configs are picked by filter_reduction_configs_for_determinism
+    instead of by benchmarking."""
+    return bool(
+        inductor_meta.get("deterministic", False)
+        or inductor_meta.get("force_filter_reduction_configs", False)
+        or inductor_meta.get("are_deterministic_algorithms_enabled")
+    )
+
+
+def _add_extra_autotune_configs(
+    configs: list[Config], size_hints: dict[str, int], inductor_meta: InductorMeta
+) -> list[Config]:
+    """Append the configs from InductorChoices.extra_kernel_configs, except in
+    deterministic mode. Block sizes are clamped to the size hints; configs that
+    can't launch are dropped."""
+    if is_deterministic_mode(inductor_meta):
+        return configs
+    extra = []
+    for kwargs in inductor_meta.get("extra_autotune_configs", ()):
+        blocks = {}
+        for name, size in kwargs.items():
+            if name.endswith("BLOCK"):
+                prefix = block_to_prefix(name)
+                max_block = get_max_block(prefix, TRITON_MAX_BLOCK)
+                blocks[prefix] = min(size, size_hints[prefix], max_block)
+        # Persistent reductions load whole rows.
+        full_rows = [n for p, n in size_hints.items() if p not in blocks]
+        if math.prod(blocks.values()) * math.prod(full_rows) > TRITON_MAX_TENSOR_NUMEL:
+            continue
+        if any(
+            n > get_max_y_grid()
+            for n in get_yz_grid_extents(size_hints, blocks).values()
+        ):
+            continue
+        triton_kwargs = {f"{p.upper()}BLOCK": n for p, n in blocks.items()}
+        num_warps, num_stages = kwargs["num_warps"], kwargs["num_stages"]
+        extra.append(Config(triton_kwargs, num_warps=num_warps, num_stages=num_stages))
+    return unique_configs(configs + extra) if extra else configs
+
+
 def pointwise(
     size_hints,
     triton_meta: TritonMeta,
@@ -5335,7 +5402,9 @@ def pointwise(
         hinted_configs,
         tile_hint=tile_hint,
         inductor_meta=inductor_meta,
+        triton_meta=triton_meta,
     )
+    configs = _add_extra_autotune_configs(configs, size_hints, inductor_meta)
 
     configs = _maybe_filter_configs_for_tma_restrictions(inductor_meta, configs)
     if return_configs:
@@ -5424,6 +5493,7 @@ def _reduction_configs(
         triton_meta=triton_meta,
         num_dynamic=num_dynamic,
     )
+    configs = _add_extra_autotune_configs(configs, size_hints, inductor_meta)
     r0 = inductor_meta.get("strict_reduction_rblock")
     if r0 is not None:
         configs = copy.deepcopy(configs)
@@ -5451,13 +5521,7 @@ def filter_reduction_configs_for_determinism(
     if len(configs) == 0:
         raise AssertionError("No configs remaining after deduplication")
 
-    def _do_filter_due_to_inductor_config():
-        return (
-            inductor_meta.get("deterministic", False)
-            or inductor_meta.get("force_filter_reduction_configs", False)
-        ) or inductor_meta.get("are_deterministic_algorithms_enabled")
-
-    if not _do_filter_due_to_inductor_config() or len(configs) == 1:
+    if not is_deterministic_mode(inductor_meta) or len(configs) == 1:
         # no filtering happening if NOT in deterministic mode
         return configs
 
@@ -5703,6 +5767,7 @@ def persistent_reduction(
     configs = _persistent_reduction_configs(
         size_hints, reduction_hint, inductor_meta, triton_meta
     )
+    configs = _add_extra_autotune_configs(configs, size_hints, inductor_meta)
 
     # This key is not added to the inductor meta as its clear from the heuristic
     # choice that it is persistent. Add it and remove it below so that persistent
@@ -5839,6 +5904,7 @@ def _pop_config_kwargs(config: dict[str, Any]) -> dict[str, Any]:
         "maxnreg",
         "num_consumer_groups",
         "num_buffers_warp_spec",
+        "num_cpu_threads",
     ):
         val = config.pop(key, None)
         if val is not None:
@@ -5863,6 +5929,8 @@ def config_to_dict(config: Config) -> dict[str, Any]:
     # grids are looked up by comparing these dicts.
     if (ctas_per_cga := config_ctas_per_cga(config)) is not None:
         config_dict["ctas_per_cga"] = ctas_per_cga
+    if num_cpu_threads := getattr(config, "num_cpu_threads", None):
+        config_dict["num_cpu_threads"] = num_cpu_threads
     if HAS_WARP_SPEC:
         config_dict.update(
             {
@@ -6157,7 +6225,13 @@ class MixOrderReductionGrid(GridExpr):
                 raise AssertionError("Missing XBLOCK")
             if split_size % xblock != 0:
                 raise AssertionError(f"{split_size=}, {xblock=}")
-        self.x_grid = self.ceildiv("xnumel", split_size)
+        if row_groups := self.inductor_meta.get("mix_order_row_groups"):
+            # Launch one program per row group and split. See
+            # Note [Mix-order reductions over row groups] in scheduler.py.
+            num_splits = self.ceildiv("xnumel", f"{row_groups} * {split_size}")
+            self.x_grid = f"{row_groups} * ({num_splits})"
+        else:
+            self.x_grid = self.ceildiv("xnumel", split_size)
 
 
 class CooperativeReductionGrid(GridExpr):
