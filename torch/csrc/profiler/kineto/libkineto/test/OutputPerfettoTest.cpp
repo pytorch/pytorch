@@ -3161,8 +3161,8 @@ TEST(OutputPerfettoTest, TraceCarriesClockSnapshot) {
   // Appendix row: "Clock-source coordination for multi-producer
   // alignment (`clock_snapshot` packets)". PerfettoTraceLogger writes a
   // single uncompressed ClockSnapshot preamble packet at offset 0 so
-  // BOOTTIME, REALTIME, and MONOTONIC are defined before any producer
-  // (`CLOCK_REALTIME`) packet arrives.
+  // BOOTTIME and REALTIME (plus MONOTONIC on Linux) are defined before any
+  // producer (`CLOCK_REALTIME`) packet arrives.
   using BuiltinClock = perfetto::protos::pbzero::BuiltinClock;
   const auto traceFile = emitRepresentativeTrace("clock");
   const std::string& outputPath = traceFile.path();
@@ -3208,7 +3208,9 @@ TEST(OutputPerfettoTest, TraceCarriesClockSnapshot) {
   EXPECT_GT(clockReadings[BuiltinClock::BUILTIN_CLOCK_REALTIME], 0u)
       << "BUILTIN_CLOCK_REALTIME must be present in ClockSnapshot so "
       << "Kineto's CLOCK_REALTIME events resolve to trace time";
+#if defined(__linux__)
   EXPECT_GT(clockReadings[BuiltinClock::BUILTIN_CLOCK_MONOTONIC], 0u);
+#endif
   EXPECT_EQ(snapshotMachineId, producerMachineId)
       << "ClockSnapshot machine_id must match producer packets";
 }
@@ -3438,23 +3440,16 @@ TEST(
   const auto traceFile =
       createTempTraceFile("PerfettoTraceLoggerTest.zstd_batches.", "");
   const std::string& outputPath = traceFile.path();
-  const int32_t kPid = processId();
   {
     PerfettoTraceLogger logger(
         /*packet_compression_enabled=*/true,
         /*drain_every_n_events=*/8);
     ASSERT_TRUE(logger.initializeOutputStream(outputPath));
     for (int i = 0; i < 32; ++i) {
-      libkineto::GenericTraceActivity op;
-      op.startTime = 1000 + (static_cast<int64_t>(i) * 10);
-      op.endTime = op.startTime + 5;
-      op.activityType = libkineto::ActivityType::CPU_OP;
-      op.activityName = "zstd_batch_op";
-      op.device = kPid;
-      op.resource = 100;
-      op.threadId = 100;
-      op.id = i;
-      logger.handleActivity(op);
+      const int64_t start = 1000 + (static_cast<int64_t>(i) * 10);
+      libkineto::TraceSpan span(
+          start, start + 5, "zstd_batch_span_" + std::to_string(i));
+      logger.handleTraceSpan(span);
     }
     logger.finalizeTrace();
   }
@@ -4526,4 +4521,184 @@ TEST(
   EXPECT_EQ(
       renderStageGpuId,
       std::optional<int32_t>{static_cast<int32_t>(kUnknownParentId)});
+}
+
+TEST(
+    OutputPerfettoTest,
+    DevicePropertiesResolvesVendorPerDeviceAndCudaViaComputeMajor) {
+  const auto traceFile = createTempTraceFile(
+      "PerfettoTraceLoggerTest.per_device_vendor.", /*suffix=*/"");
+  const std::string& outputPath = traceFile.path();
+
+  {
+    PerfettoTraceLogger logger(/*packet_compression_enabled=*/false);
+    ASSERT_TRUE(logger.initializeOutputStream(outputPath));
+    // Device 0 is a Tesla V100 with no "NVIDIA" substring in its name,
+    // identified as CUDA via computeMajor/computeMinor. Device 1 is a
+    // co-resident plugin accelerator with its own explicit vendor/architecture
+    // that must not be overwritten with NVIDIA.
+    logger.handleTraceStart(
+        /*metadata=*/{},
+        R"({"id": 0, "name": "Tesla V100-SXM2-16GB", "computeMajor": 7, "computeMinor": 0},)"
+        R"({"id": 1, "name": "CustomAccel", "vendor": "CustomVendor", "architecture": "CustomArch"})");
+    logger.finalizeTrace();
+  }
+
+  std::vector<std::tuple<std::string, std::string, std::string>> gpus;
+  forEachTracePacket(outputPath, [&](const protozero::ConstBytes& pktBytes) {
+    perfetto::protos::pbzero::TracePacket_Decoder pkt(
+        pktBytes.data, pktBytes.size);
+    if (!pkt.has_gpu_info()) {
+      return;
+    }
+    perfetto::protos::pbzero::GpuInfo_Decoder info(pkt.gpu_info());
+    for (auto it = info.gpus(); it; ++it) {
+      perfetto::protos::pbzero::GpuInfo_Gpu_Decoder gpu(*it);
+      gpus.emplace_back(
+          gpu.has_name() ? gpu.name().ToStdString() : "",
+          gpu.has_vendor() ? gpu.vendor().ToStdString() : "",
+          gpu.has_architecture() ? gpu.architecture().ToStdString() : "");
+    }
+  });
+
+  ASSERT_EQ(gpus.size(), 2u);
+  EXPECT_EQ(std::get<0>(gpus[0]), "Tesla V100-SXM2-16GB");
+  EXPECT_EQ(std::get<1>(gpus[0]), "NVIDIA");
+  EXPECT_EQ(std::get<2>(gpus[0]), "Volta");
+  EXPECT_EQ(std::get<0>(gpus[1]), "CustomAccel");
+  EXPECT_EQ(std::get<1>(gpus[1]), "CustomVendor");
+  EXPECT_EQ(std::get<2>(gpus[1]), "CustomArch");
+}
+
+TEST(OutputPerfettoTest, SkipsNonFiniteWarpsPerSmAndOccupancyFailureSentinels) {
+  const auto traceFile = createTempTraceFile(
+      "PerfettoTraceLoggerTest.occupancy_sentinels.", /*suffix=*/"");
+  const std::string& outputPath = traceFile.path();
+
+  {
+    PerfettoTraceLogger logger(/*packet_compression_enabled=*/false);
+    ASSERT_TRUE(logger.initializeOutputStream(outputPath));
+    logger.handleTraceStart(
+        /*metadata=*/{}, R"({"id": 0, "name": "NVIDIA H100"})");
+
+    libkineto::GenericTraceActivity kernel;
+    kernel.startTime = 1000;
+    kernel.endTime = 2000;
+    kernel.activityType = libkineto::ActivityType::CONCURRENT_KERNEL;
+    kernel.activityName = "failed_occ_kernel";
+    kernel.device = 0;
+    kernel.resource = 7;
+    kernel.id = 1;
+    namespace fields = libkineto::CudaMetadataFields;
+    kernel.addMetadata(fields::kDevice, int64_t{0});
+    kernel.addMetadata(fields::kStream, int64_t{7});
+    kernel.addMetadata(fields::kBlockLimitBlocks, int64_t{0});
+    kernel.addMetadata(fields::kBlockLimitRegs, int64_t{0});
+    kernel.addMetadata(fields::kBlockLimitSharedMem, int64_t{0});
+    kernel.addMetadata(fields::kBlockLimitWarps, int64_t{0});
+    kernel.addMetadata(fields::kBlockLimitBarriers, int64_t{0});
+    kernel.addMetadata(fields::kEstAchievedOccupancyPercent, int64_t{-100});
+    kernel.addMetadata(
+        fields::kWarpsPerSm, std::numeric_limits<double>::infinity());
+    logger.handleActivity(kernel);
+    logger.finalizeTrace();
+  }
+
+  std::set<uint64_t> emittedArgIids;
+  forEachTracePacket(outputPath, [&](const protozero::ConstBytes& pktBytes) {
+    perfetto::protos::pbzero::TracePacket_Decoder pkt(
+        pktBytes.data, pktBytes.size);
+    if (!pkt.has_gpu_render_stage_event()) {
+      return;
+    }
+    perfetto::protos::pbzero::GpuRenderStageEvent_Decoder ev(
+        pkt.gpu_render_stage_event());
+    if (!ev.has_launch()) {
+      return;
+    }
+    perfetto::protos::pbzero::GpuRenderStageEvent_ComputeKernelLaunch_Decoder
+        launch(ev.launch());
+    for (auto it = launch.args(); it; ++it) {
+      perfetto::protos::pbzero::GpuRenderStageEvent_ExtraComputeArg_Decoder arg(
+          *it);
+      if (arg.has_name_iid()) {
+        emittedArgIids.insert(arg.name_iid());
+      }
+    }
+  });
+
+  // Stable ComputeArgIid values 6..12 cover occupancy_limit_* (6..10) and
+  // sm__maximum_warps_* (11..12); none may be emitted on failure sentinels.
+  for (uint64_t iid = 6; iid <= 12; ++iid) {
+    EXPECT_EQ(emittedArgIids.count(iid), 0u)
+        << "unexpected sentinel ComputeArgIid " << iid;
+  }
+}
+
+TEST(
+    OutputPerfettoTest,
+    FallbackGpuAnnotationOmitsEventIdAndUsesRegisteredResourceTrack) {
+  const auto traceFile = createTempTraceFile(
+      "PerfettoTraceLoggerTest.annotation_fallback_routing.", /*suffix=*/"");
+  const std::string& outputPath = traceFile.path();
+
+  {
+    PerfettoTraceLogger logger(/*packet_compression_enabled=*/false);
+    ASSERT_TRUE(logger.initializeOutputStream(outputPath));
+    logger.handleTraceStart(
+        /*metadata=*/{}, R"({"id": 0, "name": "Intel(R) Data Center GPU"})");
+    logger.handleDeviceInfo(libkineto::DeviceInfo(0, 0, "XPU 0", "XPU 0"), 0);
+    logger.handleResourceInfo(
+        libkineto::ResourceInfo(
+            /*id=*/1, /*sortIndex=*/1, /*deviceId=*/0, "stream 1"),
+        0);
+
+    // Registered resource track: stays on its per-resource track.
+    libkineto::GenericTraceActivity onResource;
+    onResource.startTime = 1000;
+    onResource.endTime = 2000;
+    onResource.activityType = libkineto::ActivityType::GPU_USER_ANNOTATION;
+    onResource.activityName = "xpu_annot";
+    onResource.device = 0;
+    onResource.resource = 1;
+    onResource.id = 42;
+    logger.handleActivity(onResource);
+
+    // Unregistered resource: falls back to synthetic render-stage lane with no
+    // event_id (avoids colliding with runtime launch correlation ids).
+    libkineto::GenericTraceActivity unregistered;
+    unregistered.startTime = 3000;
+    unregistered.endTime = 4000;
+    unregistered.activityType = libkineto::ActivityType::GPU_USER_ANNOTATION;
+    unregistered.activityName = "unregistered_annot";
+    unregistered.device = 0;
+    unregistered.resource = -1;
+    unregistered.id = 99;
+    logger.handleActivity(unregistered);
+    logger.finalizeTrace();
+  }
+
+  int renderStageCount = 0;
+  bool fallbackHasEventId = false;
+  int resourceSliceBeginCount = 0;
+  forEachTracePacket(outputPath, [&](const protozero::ConstBytes& pktBytes) {
+    perfetto::protos::pbzero::TracePacket_Decoder pkt(
+        pktBytes.data, pktBytes.size);
+    if (pkt.has_gpu_render_stage_event()) {
+      ++renderStageCount;
+      perfetto::protos::pbzero::GpuRenderStageEvent_Decoder ev(
+          pkt.gpu_render_stage_event());
+      fallbackHasEventId |= ev.has_event_id();
+    }
+    if (pkt.has_track_event()) {
+      perfetto::protos::pbzero::TrackEvent_Decoder ev(pkt.track_event());
+      if (ev.type() == perfetto::protos::pbzero::TrackEvent::TYPE_SLICE_BEGIN) {
+        ++resourceSliceBeginCount;
+      }
+    }
+  });
+
+  EXPECT_EQ(renderStageCount, 1);
+  EXPECT_FALSE(fallbackHasEventId);
+  EXPECT_EQ(resourceSliceBeginCount, 1);
 }
