@@ -2110,6 +2110,72 @@ torch.cuda.synchronize()
             torch.tensor([3.0], device=device, dtype=torch.float16),
         )
 
+    @dtypes(torch.float, torch.bfloat16, torch.half)
+    def test_embedding_backward_empty_indices(self, device, dtype):
+        for deterministic, scale_grad_by_freq in product([False, True], [False, True]):
+            emb = nn.Embedding(
+                50,
+                48,
+                scale_grad_by_freq=scale_grad_by_freq,
+                device=device,
+                dtype=dtype,
+            )
+            indices = torch.empty(0, 16, device=device, dtype=torch.long)
+            with DeterministicGuard(deterministic):
+                emb(indices).sum().backward()
+            self.assertEqual(emb.weight.grad, torch.zeros_like(emb.weight))
+
+    @dtypes(torch.float, torch.bfloat16, torch.half)
+    def test_embedding_backward_deterministic_correctly_rounded(self, device, dtype):
+        # In deterministic mode each gradient is the exact sum of its rows,
+        # rounded once to dtype.
+        def backward(grad, indices, num_weights, scale_grad_by_freq=False):
+            with DeterministicGuard(True):
+                return torch.ops.aten.embedding_dense_backward(
+                    grad, indices, num_weights, -1, scale_grad_by_freq
+                )
+
+        def grid_grad(num_indices):
+            grad = torch.randn(num_indices, 64, device=device)
+            return grad.mul(1024).round().div(1024).to(dtype)
+
+        # 1 + eps / 2 is a tie, so the tiny row decides that the sum rounds up.
+        # Rounding the sum to float before dtype, or summing in float, loses it.
+        tiny = {torch.float: 2.0**-40, torch.bfloat16: 2.0**-30, torch.half: 2.0**-24}
+        rows = [1.0, torch.finfo(dtype).eps / 2, tiny[dtype]]
+        grad = torch.tensor(rows, device=device, dtype=dtype).unsqueeze(1).repeat(1, 8)
+        indices = torch.zeros(3, device=device, dtype=torch.long)
+        expected = torch.full(
+            (1, 8), 1 + torch.finfo(dtype).eps, device=device, dtype=dtype
+        )
+        self.assertEqual(backward(grad, indices, 1), expected, atol=0, rtol=0)
+
+        # On a grid of 2^-10 the double sum is exact and fits in a float, so
+        # converting it to dtype rounds once. The sizes cover segments with
+        # few and with many rows.
+        for num_indices, num_weights in [(3072, 4), (65536, 16), (4096, 1000)]:
+            indices = torch.randint(0, num_weights, (num_indices,), device=device)
+            grad = grid_grad(num_indices)
+            exact = torch.zeros(num_weights, 64, device=device, dtype=torch.double)
+            exact.index_add_(0, indices, grad.double())
+            self.assertEqual(
+                backward(grad, indices, num_weights), exact.to(dtype), atol=0, rtol=0
+            )
+
+        # With scale_grad_by_freq the sum is divided by the count once. Every
+        # row appears 1024 times, so the division is exact.
+        indices = torch.arange(8, device=device).repeat_interleave(1024)
+        indices = indices[torch.randperm(indices.numel(), device=device)]
+        grad = grid_grad(indices.numel())
+        exact = torch.zeros(8, 64, device=device, dtype=torch.double)
+        exact.index_add_(0, indices, grad.double())
+        self.assertEqual(
+            backward(grad, indices, 8, scale_grad_by_freq=True),
+            (exact / 1024).to(dtype),
+            atol=0,
+            rtol=0,
+        )
+
     def test_embedding_bag_dimension_errors(self, device):
         funcs = (
             lambda x, y, z: torch.nn.functional.embedding_bag(y, x, z),
