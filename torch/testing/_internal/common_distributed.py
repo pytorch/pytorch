@@ -64,6 +64,10 @@ logger.setLevel(logging.INFO)
 ACCELERATOR_DIST_BACKENDS = ["nccl", "xccl", "hccl"]
 DDP_RANK_DEVICES = ["cuda", "xpu"]
 HAS_ACCELERATOR = TEST_CUDA or TEST_HPU or TEST_XPU
+# Rank and world size fields before anything assigns them.
+# This is distinct from MAIN_PROCESS_RANK (-1) which is an assigned value meaning
+# this process dispatches to workers instead of running the test body.
+UNSET = -2
 
 
 def _run_with_nested_graph_breaks(
@@ -863,6 +867,31 @@ class MultiProcessTestCase(TestCase):
     @property
     def world_size(self) -> int:
         return DEFAULT_WORLD_SIZE
+
+    # Overridden by a cross-node launcher.
+    # Otherwise the whole world is local and the local_rank is global rank.
+    _local_world_size: int = UNSET
+    _local_rank: int = UNSET
+
+    @property
+    def local_rank(self) -> int:
+        if self._local_rank == UNSET:
+            return self.rank
+        return self._local_rank
+
+    @local_rank.setter
+    def local_rank(self, value: int) -> None:
+        self._local_rank = value
+
+    @property
+    def local_world_size(self) -> int:
+        if self._local_world_size == UNSET:
+            return self.world_size
+        return self._local_world_size
+
+    @local_world_size.setter
+    def local_world_size(self, value: int) -> None:
+        self._local_world_size = value
 
     def join_or_run(self, fn):
         @wraps(fn)
@@ -1798,9 +1827,13 @@ class MultiProcContinuousTest(TestCase):
     # Class variables:
     MAIN_PROCESS_RANK = -1
     # number of test processes
-    world_size: int = -2  # unset state
+    world_size: int = UNSET  # unset state
     # rank of the current process
-    rank: int = -2  # unset state
+    rank: int = UNSET  # unset state
+    # Node-local rank and world size, set by _worker_loop alongside rank.
+    # Left unset if paths bypass _worker_loop.
+    local_world_size: int = UNSET  # unset state
+    local_rank: int = UNSET  # unset state
     # Rendezvous file
     rdvz_file: str | None = None
     # timeout configured per class
@@ -1840,10 +1873,9 @@ class MultiProcContinuousTest(TestCase):
     def _init_pg(cls, rank, world_size, rdvz_file):
         if rdvz_file is None:
             raise AssertionError("Expected rdvz_file to not be None")
-        # rank should be local_rank for tests running on <= 8 gpus which is how all these tests are designed
-        # and we expect LOCAL_RANK set by torchrun. Setting it lets init_device_mesh set the device without
-        # issuing a warning
-        os.environ["LOCAL_RANK"] = str(rank)
+        # cls.local_rank set by _worker_loop before this runs.
+        # `init_device_mesh` reads LOCAL_RANK to select the device without warning.
+        os.environ["LOCAL_RANK"] = str(cls.local_rank)
         store = c10d.FileStore(rdvz_file, world_size)
         # create nccl processgroup with opts
         device = cls.device_type
@@ -1866,7 +1898,9 @@ class MultiProcContinuousTest(TestCase):
         # Get the test function from the test class
         self = cls(test_name)
         self.rank = cls.rank
+        self.local_rank = cls.local_rank
         self.world_size = cls.world_size
+        self.local_world_size = cls.local_world_size
         test_fn = getattr(self, test_name)
 
         # Ensure all the ranks use the same seed.
@@ -1888,7 +1922,9 @@ class MultiProcContinuousTest(TestCase):
             )
         # set class variables for the test class
         cls.rank = rank
+        cls.local_rank = rank
         cls.world_size = world_size
+        cls.local_world_size = world_size
 
         # Initialize the process group
         # Some tests override _init_pg and oversubscribe before per-test skips run.
@@ -2026,7 +2062,7 @@ class MultiProcContinuousTest(TestCase):
             world_size = cls.world_size
 
         # If world_size is not set (== -2), use device count
-        if world_size == -2:
+        if world_size == UNSET:
             world_size = torch.get_device_module(device_type).device_count()
             if world_size == 0:
                 raise unittest.SkipTest(f"No {device_type} devices available")
