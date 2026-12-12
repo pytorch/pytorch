@@ -11,13 +11,15 @@ from torch.distributed.fsdp._flat_param import (
     FlatParamShardMetadata,
     HandleShardingStrategy,
 )
-from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_fsdp import FSDPTestContinuous
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
     TEST_WITH_DEV_DBG_ASAN,
+    TestCase,
 )
 
 
@@ -33,22 +35,12 @@ if TEST_WITH_DEV_DBG_ASAN:
     sys.exit(0)
 
 
-class TestFlattenParams(FSDPTestContinuous):
-    """Tests parameter flattening and shard metadata logic."""
+class FlattenParamsMixin:
+    """Shared helpers for flattening and shard-metadata tests."""
 
-    @property
-    def world_size(self) -> int:
-        # Clamp the world size to 1 since these unit tests either exercise only
-        # the flattening logic or check sharding subroutines directly without
-        # requiring multiple ranks
-        return 1
-
-    def _get_default_config(self):
-        device_type = (
-            acc.type if (acc := torch.accelerator.current_accelerator()) else "cpu"
-        )
+    def _get_default_config(self, device):
         return {
-            "device": torch.device(device_type),
+            "device": torch.device(device),
             "sharding_strategy": HandleShardingStrategy.FULL_SHARD,
             "offload_params": False,
             "mp_param_dtype": None,
@@ -87,15 +79,69 @@ class TestFlattenParams(FSDPTestContinuous):
             dec_layer.linear2.weight = enc_layer.linear2.weight
         return module
 
-    @skip_if_lt_x_gpu(1)
-    def test_partial_flattening(self):
+    def _get_empty_module(self):
+        """Returns a module with no parameters."""
+        torch.manual_seed(0)  # keep everything deterministic
+
+        class EmptyModule(torch.nn.Module):
+            def forward(self, x):
+                return x + 1
+
+            def get_input(self, device, dtype):
+                torch.manual_seed(1)  # keep everything deterministic
+                return torch.rand(1).to(device=device, dtype=dtype)
+
+        return EmptyModule()
+
+    def _test_flat_param_shard_metadata(
+        self,
+        handle: FlatParamHandle,
+        start: int,
+        end: int,
+        expected: FlatParamShardMetadata,
+    ):
+        """
+        Tests the subroutine ``_get_shard_metadata()`` that computes shard
+        metadata based on start and end indices in the unsharded flat
+        parameter, where both indices are inclusive.
+
+        We manually set the relevant attributes on the flat parameter to be
+        able to check the effect of ``_get_shard_metadata()`` via
+        ``shard_metadata()`` since normally the attributes are set in
+        ``_init_shard_metadata()`` with the start and end indices fixed based
+        on rank and world size.
+        """
+        flat_param = handle.flat_param
+        flat_param._shard_param_infos = handle._get_shard_metadata(start, end)
+        shard_metadata = handle.shard_metadata()
+        self.assertEqual(
+            shard_metadata,
+            expected,
+            msg=lambda msg: f"{msg}\n{handle.shard_metadata()}, {expected}",
+        )
+
+
+class TestFlattenParams(FlattenParamsMixin, FSDPTestContinuous):
+    """Accelerator tests for FSDP parameter flattening."""
+
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @property
+    def world_size(self) -> int:
+        # Clamp the world size to 1 since these unit tests either exercise only
+        # the flattening logic or check sharding subroutines directly without
+        # requiring multiple ranks.
+        return 1
+
+    def test_partial_flattening(self, device):
         """Tests flattening some submodules but not others."""
         self.run_subtests(
             {"half": [False, True]},
             self._test_partial_flattening,
+            device=device,
         )
 
-    def _test_partial_flattening(self, half: bool):
+    def _test_partial_flattening(self, half: bool, device):
         module = self._get_transformer()
         if half:
             module = module.half()
@@ -144,15 +190,152 @@ class TestFlattenParams(FSDPTestContinuous):
             all(p.dtype == new_dtype for p in module.encoder.layers[0].parameters())
         )
 
-    def test_flatten_nothing(self):
+    def test_empty_module(self, device):
+        """
+        Tests flattening an empty module (i.e. one without any parameters).
+        """
+        module = self._get_empty_module()
+        in_data = torch.rand(1, device=torch.device(device).type)
+        ref_out = module(in_data)
+        fsdp_module = FSDP(module)
+        self.assertEqual(len(list(fsdp_module.parameters())), 0)
+        self.assertIsNone(fsdp_module._flat_param)
+        fsdp_out = fsdp_module(in_data)
+        self.assertEqual(ref_out, fsdp_out)
+
+    def test_output_without_shared_params(self, device):
+        """
+        Tests a forward pass after flattening when there are no shared
+        parameters in the module.
+        """
+        self.run_subtests(
+            {"half": [False, True]},
+            self._test_output_without_shared_params,
+            device=device,
+        )
+
+    def _test_output_without_shared_params(self, half: bool, device):
+        module = self._get_transformer()
+        if half:
+            module = module.half()
+        self._test_output(module, device)
+
+    def test_output_with_shared_params(self, device):
+        """
+        Tests a forward pass after flattening when there are shared parameters
+        in the module.
+        """
+        self.run_subtests(
+            {"half": [False, True]},
+            self._test_output_with_shared_params,
+            device=device,
+        )
+
+    def _test_output_with_shared_params(self, half: bool, device):
+        module = self._get_shared_params_transformer()
+        if half:
+            module = module.half()
+        self._test_output(module, device)
+
+    def _test_output(self, module: nn.Module, device):
+        module = module.to(torch.device(device).type)
+        ref_output = self._get_output(module)
+        fsdp_module = FSDP(module)
+        fsdp_output = self._get_output(fsdp_module)
+        self.assertEqual(ref_output, fsdp_output)
+
+    def _get_output(self, module):
+        device = next(module.parameters()).device
+        dtype = next(module.parameters()).dtype
+        input = module.get_input(device, dtype)
+        return module(*input)
+
+    def test_pnorm_after_step_with_shared_params(self, device):
+        """
+        Tests for parameter Frobenius norm parity after an optimizer step when
+        there are shared parameters in the module. If the parameter sharing is
+        handled incorrectly, then an optimizer step should reveal that.
+        """
+        self.run_subtests(
+            {"half": [False, True]},
+            self._test_pnorm_after_step_with_shared_params,
+            device=device,
+        )
+
+    def _test_pnorm_after_step_with_shared_params(self, half: bool, device):
+        module = self._get_shared_params_transformer().to(torch.device(device).type)
+        if half:
+            module = module.half()
+        ref_pnorm_after_step = self._get_pnorm_after_step(module)
+        module = self._get_shared_params_transformer().to(
+            torch.device(device).type
+        )  # recreate
+        if half:
+            module = module.half()
+        fsdp_module = FSDP(module)
+        fsdp_pnorm_after_step = self._get_pnorm_after_step(fsdp_module)
+        self.assertEqual(ref_pnorm_after_step, fsdp_pnorm_after_step)
+
+    def _get_pnorm_after_step(self, module):
+        optim = torch.optim.SGD(module.parameters(), lr=0.01)
+        loss = self._get_output(module).sum()
+        loss.backward()
+        optim.step()
+        return torch.norm(torch.stack([p.detach().norm() for p in module.parameters()]))
+
+    def test_writeback_orig_params_no_shard(self, device):
+        class EmbeddingModel(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.emb = nn.Embedding(5, 4)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return self.emb(x).sum()
+
+        model = EmbeddingModel().half().to(torch.device(device).type)
+        fsdp_model = FSDP(
+            model,
+            sharding_strategy=HandleShardingStrategy.NO_SHARD,
+            use_orig_params=True,
+        )
+
+        # Copied from https://github.com/huggingface/accelerate/blob/main/src/accelerate/accelerator.py#L1679-1719
+        for fsdp_module in FSDP.fsdp_modules(fsdp_model):
+            if not fsdp_module._has_params:
+                continue
+            param = fsdp_module._flat_param
+            param.data = param.data.float()
+            fsdp_module._handle._orig_param_dtype = torch.float32
+
+        x = torch.randint(0, 5, (20,), device=torch.device(device).type)
+        with torch.no_grad():
+            out = fsdp_model(x)
+        self.assertEqual(out.shape, torch.Size([]))
+
+
+class TestFlattenParamsCPU(FlattenParamsMixin, TestCase):
+    """CPU tests for flattening logic and shard-metadata computation."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    def setUp(self):
+        super().setUp()
+        # FlatParamHandle requires a default process group even on CPU.
+        self.store = dist.HashStore()
+        dist.init_process_group(backend="gloo", rank=0, world_size=1, store=self.store)
+        self.process_group = dist.distributed_c10d._get_default_group()
+
+    def tearDown(self):
+        dist.destroy_process_group()
+        super().tearDown()
+
+    @parametrize("half", [False, True])
+    def test_flatten_nothing(self, half: bool):
         """
         Tests that constructing a ``FlatParamHandle`` with no parameters
         raises an error.
         """
-        self.run_subtests(
-            {"half": [False, True]},
-            self._test_flatten_nothing,
-        )
+        self._test_flatten_nothing(half)
 
     def _test_flatten_nothing(self, half: bool):
         module = self._get_transformer()
@@ -165,46 +348,16 @@ class TestFlattenParams(FSDPTestContinuous):
             FlatParamHandle(
                 [],
                 module,
-                **self._get_default_config(),
+                **self._get_default_config("cpu"),
             )
 
-    @skip_if_lt_x_gpu(1)
-    def test_empty_module(self):
-        """
-        Tests flattening an empty module (i.e. one without any parameters).
-        """
-        module = self._get_empty_module()
-        in_data = torch.rand(1)
-        ref_out = module(in_data)
-        fsdp_module = FSDP(module)
-        self.assertEqual(len(list(fsdp_module.parameters())), 0)
-        self.assertIsNone(fsdp_module._flat_param)
-        fsdp_out = fsdp_module(in_data)
-        self.assertEqual(ref_out, fsdp_out)
-
-    def _get_empty_module(self):
-        """Returns a module with no parameters."""
-        torch.manual_seed(0)  # keep everything deterministic
-
-        class EmptyModule(torch.nn.Module):
-            def forward(self, x):
-                return x + 1
-
-            def get_input(self, device, dtype):
-                torch.manual_seed(1)  # keep everything deterministic
-                return torch.rand(1).to(device=device, dtype=dtype)
-
-        return EmptyModule()
-
-    def test_numel_without_shared_params(self):
+    @parametrize("half", [False, True])
+    def test_numel_without_shared_params(self, half: bool):
         """
         Tests that numel is preserved after flattening when there are no shared
         parameters in the module.
         """
-        self.run_subtests(
-            {"half": [False, True]},
-            self._test_numel_without_shared_params,
-        )
+        self._test_numel_without_shared_params(half)
 
     def _test_numel_without_shared_params(self, half: bool):
         module = self._get_transformer()
@@ -212,15 +365,13 @@ class TestFlattenParams(FSDPTestContinuous):
             module = module.half()
         self._test_numel(module)
 
-    def test_numel_with_shared_params(self):
+    @parametrize("half", [False, True])
+    def test_numel_with_shared_params(self, half: bool):
         """
         Tests that numel is preserved after flattening when there are shared
         parameters in the module.
         """
-        self.run_subtests(
-            {"half": [False, True]},
-            self._test_numel_with_shared_params,
-        )
+        self._test_numel_with_shared_params(half)
 
     def _test_numel_with_shared_params(self, half: bool):
         module = self._get_shared_params_transformer()
@@ -234,87 +385,9 @@ class TestFlattenParams(FSDPTestContinuous):
         flat_param_handle = FlatParamHandle(
             params_to_flatten,
             module,
-            **self._get_default_config(),
+            **self._get_default_config("cpu"),
         )
         self.assertEqual(ref_numel, flat_param_handle.flat_param.numel())
-
-    @skip_if_lt_x_gpu(1)
-    def test_output_without_shared_params(self):
-        """
-        Tests a forward pass after flattening when there are no shared
-        parameters in the module.
-        """
-        self.run_subtests(
-            {"half": [False, True]},
-            self._test_output_without_shared_params,
-        )
-
-    def _test_output_without_shared_params(self, half: bool):
-        module = self._get_transformer()
-        if half:
-            module = module.half()
-        self._test_output(module)
-
-    @skip_if_lt_x_gpu(1)
-    def test_output_with_shared_params(self):
-        """
-        Tests a forward pass after flattening when there are shared parameters
-        in the module.
-        """
-        self.run_subtests(
-            {"half": [False, True]},
-            self._test_output_with_shared_params,
-        )
-
-    def _test_output_with_shared_params(self, half: bool):
-        module = self._get_shared_params_transformer()
-        if half:
-            module = module.half()
-        self._test_output(module)
-
-    def _test_output(self, module: nn.Module):
-        module = module.to(self.rank)
-        ref_output = self._get_output(module)
-        fsdp_module = FSDP(module)
-        fsdp_output = self._get_output(fsdp_module)
-        self.assertEqual(ref_output, fsdp_output)
-
-    def _get_output(self, module):
-        device = next(module.parameters()).device
-        dtype = next(module.parameters()).dtype
-        input = module.get_input(device, dtype)
-        return module(*input)
-
-    @skip_if_lt_x_gpu(1)
-    def test_pnorm_after_step_with_shared_params(self):
-        """
-        Tests for parameter Frobenius norm parity after an optimizer step when
-        there are shared parameters in the module. If the parameter sharing is
-        handled incorrectly, then an optimizer step should reveal that.
-        """
-        self.run_subtests(
-            {"half": [False, True]},
-            self._test_pnorm_after_step_with_shared_params,
-        )
-
-    def _test_pnorm_after_step_with_shared_params(self, half: bool):
-        module = self._get_shared_params_transformer().to(self.rank)
-        if half:
-            module = module.half()
-        ref_pnorm_after_step = self._get_pnorm_after_step(module)
-        module = self._get_shared_params_transformer().to(self.rank)  # recreate
-        if half:
-            module = module.half()
-        fsdp_module = FSDP(module)
-        fsdp_pnorm_after_step = self._get_pnorm_after_step(fsdp_module)
-        self.assertEqual(ref_pnorm_after_step, fsdp_pnorm_after_step)
-
-    def _get_pnorm_after_step(self, module):
-        optim = torch.optim.SGD(module.parameters(), lr=0.01)
-        loss = self._get_output(module).sum()
-        loss.backward()
-        optim.step()
-        return torch.norm(torch.stack([p.detach().norm() for p in module.parameters()]))
 
     def test_flat_param_shard_metadata_unaligned(self):
         """
@@ -333,7 +406,7 @@ class TestFlattenParams(FSDPTestContinuous):
         handle = FlatParamHandle(
             params_to_flatten,
             module,
-            **self._get_default_config(),
+            **self._get_default_config("cpu"),
         )
 
         self._test_flat_param_shard_metadata(
@@ -478,7 +551,7 @@ class TestFlattenParams(FSDPTestContinuous):
             torch.nn.Linear(5, 5, bias=False),  # 2.weight
         )
         params_to_flatten = list(module.parameters())
-        handle_kwargs = self._get_default_config()
+        handle_kwargs = self._get_default_config("cpu")
         handle_kwargs["use_orig_params"] = True
         handle = FlatParamHandle(params_to_flatten, module, **handle_kwargs)
         # For 32-bit full precision, FSDP pads up to 3 numel after each
@@ -531,7 +604,7 @@ class TestFlattenParams(FSDPTestContinuous):
             torch.nn.Linear(5, 3, bias=False),  # 2.weight
         )
         params_to_flatten = list(module.parameters())
-        handle_kwargs = self._get_default_config()
+        handle_kwargs = self._get_default_config("cpu")
         handle_kwargs["use_orig_params"] = True
         handle_kwargs["mp_param_dtype"] = torch.float16
         handle = FlatParamHandle(params_to_flatten, module, **handle_kwargs)
@@ -574,33 +647,6 @@ class TestFlattenParams(FSDPTestContinuous):
             ),
         )
 
-    def _test_flat_param_shard_metadata(
-        self,
-        handle: FlatParamHandle,
-        start: int,
-        end: int,
-        expected: FlatParamShardMetadata,
-    ):
-        """
-        Tests the subroutine ``_get_shard_metadata()`` that computes shard
-        metadata based on start and end indices in the unsharded flat
-        parameter, where both indices are inclusive.
-
-        We manually set the relevant attributes on the flat parameter to be
-        able to check the effect of ``_get_shard_metadata()`` via
-        ``shard_metadata()`` since normally the attributes are set in
-        ``_init_shard_metadata()`` with the start and end indices fixed based
-        on rank and world size.
-        """
-        flat_param = handle.flat_param
-        flat_param._shard_param_infos = handle._get_shard_metadata(start, end)
-        shard_metadata = handle.shard_metadata()
-        self.assertEqual(
-            shard_metadata,
-            expected,
-            msg=lambda msg: f"{msg}\n{handle.shard_metadata()}, {expected}",
-        )
-
     @parametrize("memory_format", [torch.contiguous_format, torch.channels_last])
     def test_flat_param_shard_metadata_with_memory_format(self, memory_format):
         """
@@ -613,7 +659,7 @@ class TestFlattenParams(FSDPTestContinuous):
             torch.nn.Conv2d(10, 10, 1, bias=False),  # 2.weight, 100 params
         ).to(memory_format=memory_format)
         params_to_flatten = list(module.parameters())
-        handle_kwargs = self._get_default_config()
+        handle_kwargs = self._get_default_config("cpu")
         handle_kwargs["use_orig_params"] = True
         handle = FlatParamHandle(params_to_flatten, module, **handle_kwargs)
         contiguous_tensors = memory_format == torch.contiguous_format
@@ -650,38 +696,11 @@ class TestFlattenParams(FSDPTestContinuous):
             ),
         )
 
-    @skip_if_lt_x_gpu(1)
-    def test_writeback_orig_params_no_shard(self):
-        class EmbeddingModel(nn.Module):
-            def __init__(self) -> None:
-                super().__init__()
-                self.emb = nn.Embedding(5, 4)
 
-            def forward(self, x: torch.Tensor) -> torch.Tensor:
-                return self.emb(x).sum()
-
-        model = EmbeddingModel().half().to(self.rank)
-        fsdp_model = FSDP(
-            model,
-            sharding_strategy=HandleShardingStrategy.NO_SHARD,
-            use_orig_params=True,
-        )
-
-        # Copied from https://github.com/huggingface/accelerate/blob/main/src/accelerate/accelerator.py#L1679-1719
-        for fsdp_module in FSDP.fsdp_modules(fsdp_model):
-            if not fsdp_module._has_params:
-                continue
-            param = fsdp_module._flat_param
-            param.data = param.data.float()
-            fsdp_module._handle._orig_param_dtype = torch.float32
-
-        x = torch.randint(0, 5, (20,), device=self.rank)
-        with torch.no_grad():
-            out = fsdp_model(x)
-        self.assertEqual(out.shape, torch.Size([]))
-
-
-instantiate_parametrized_tests(TestFlattenParams)
+instantiate_parametrized_tests(TestFlattenParamsCPU)
+instantiate_device_type_tests(
+    TestFlattenParams, globals(), except_for=["cpu"], allow_xpu=True
+)
 
 if __name__ == "__main__":
     run_tests()
