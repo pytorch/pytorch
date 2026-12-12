@@ -26,6 +26,7 @@ from ._fsdp_common import (
     _dynamo_disable,
     DDPMeshInfo,
     FSDPMeshInfo,
+    is_bw,
     ShardPlacementFnResult,
 )
 from ._fsdp_init import (
@@ -180,9 +181,12 @@ def fully_shard(
       all-gather state. With ``reshard_after_forward=True``, each such call
       all-gathers and reshards; use ``reshard_after_forward=False`` followed by
       an explicit :meth:`FSDPModule.reshard` to reuse unsharded weights across
-      repeated calls. With-grad standalone calls keep the deferred
-      partial-group path so per-chunk backwards do not prematurely trigger the
-      root post-backward callback.
+      repeated calls. With-grad standalone calls whose inputs require no
+      gradient attach a pre-backward hook to any grad-requiring output (or
+      complete immediately if outputs also require no gradient) when inside
+      :meth:`FSDPModule.set_partial_backward` or when no with-grad outer
+      forward is awaiting backward; unscoped calls while a with-grad outer
+      forward is pending keep the deferred partial-group path.
 
     .. note::
        If ``forward()`` or ``backward()`` raises, FSDP's per-iteration
@@ -464,7 +468,9 @@ class FSDPModule:
         3. Run the next iteration normally.
 
         The reset waits on any in-flight all-gather/reduce-scatter events,
-        reshards every parameter group, and clears iteration trackers
+        reshards every parameter group, clears transient overrides
+        (:meth:`set_manual_reshard`, :meth:`set_defer_gradient_reduction`,
+        :meth:`set_partial_backward`), and clears iteration trackers
         (``iter_forward_root``, ``_modules_to_run_forward``, post-forward
         order, per-group training states). Any in-flight gradient
         reductions are discarded: the failed iteration's gradients are
@@ -1348,6 +1354,220 @@ class FSDPModule:
                 state = module._get_fsdp_state()
                 for fsdp_param_group in state._fsdp_param_groups:
                     fsdp_param_group.unshard_async_op = async_op
+
+    def set_manual_reshard(self, enabled: bool, *, recurse: bool = True) -> None:
+        """
+        Suppresses policy-driven parameter resharding
+        (``reshard_after_forward``, including ``int`` shard sizes, and
+        ``reshard_after_backward``) without mutating those persistent policy
+        settings.
+
+        Issues no collectives. Does not unshard (call :meth:`unshard`
+        explicitly); explicit :meth:`reshard` still reshards immediately
+        (subject to its open partial-forward caveat). Pair with
+        :meth:`set_partial_backward`, :meth:`set_is_last_backward` (``False``),
+        or :meth:`set_manual_backward_finalization` (``True``), and disable
+        before the final backward of the iteration (use ``finally`` for
+        exception cleanup); finalizing backward (automatically or via
+        :meth:`finalize_backward`) while active raises ``RuntimeError``.
+        Disabling itself performs no reshard; subsequent post-backward or
+        :meth:`finalize_backward` applies the configured policy. Unlike
+        persistent ``set_*`` policy setters, enabling when already enabled on
+        any target group raises ``RuntimeError`` (strict acquire to catch
+        accidental nesting); disabling is idempotent. :meth:`reset_iter_state`
+        on the root module clears this override.
+
+        .. warning::
+            This API is experimental and may change without backward
+            compatibility.
+
+        Args:
+            enabled (bool): Whether policy-driven resharding is suppressed.
+            recurse (bool): Whether to apply to all ``FSDPModule`` submodules
+                or only this module's parameter group(s) (default: ``True``;
+                for a grouped ``fully_shard([a, b])`` unit, ``recurse=False``
+                still applies to the shared parameter group).
+        """
+        self_module = cast(nn.Module, self)
+        modules = list(self_module.modules()) if recurse else [self_module]
+        groups = list(
+            dict.fromkeys(
+                group
+                for module in modules
+                if isinstance(module, FSDPModule)
+                for group in module._get_fsdp_state()._fsdp_param_groups
+            )
+        )
+        if enabled:
+            for group in groups:
+                if group._manual_reshard:
+                    raise RuntimeError(
+                        "set_manual_reshard(True) is already enabled on "
+                        f"{group._module_fqn or '<root>'}; call "
+                        "set_manual_reshard(False) first"
+                    )
+            for group in groups:
+                group._manual_reshard = True
+        else:
+            for group in groups:
+                group._manual_reshard = False
+
+    def set_defer_gradient_reduction(
+        self, enabled: bool, *, recurse: bool = True
+    ) -> None:
+        """
+        Defers gradient reduction (reduce-scatter / all-reduce) on this module
+        without mutating :meth:`set_requires_gradient_sync` or
+        :meth:`set_requires_all_reduce` (preserving HSDP partial-reduce
+        settings).
+
+        Unlike calling :meth:`set_requires_gradient_sync` with ``False``, this
+        override does not mutate ``reduce_grads`` or ``all_reduce_grads`` and
+        is automatically cleared by :meth:`reset_iter_state` on the root
+        module.
+
+        Issues no collectives. Pair with :meth:`set_partial_backward`,
+        :meth:`set_is_last_backward` (``False``), or
+        :meth:`set_manual_backward_finalization` (``True``), and disable before
+        the final backward of the iteration (use ``finally`` for exception
+        cleanup); finalizing backward (automatically or via
+        :meth:`finalize_backward`) while active raises ``RuntimeError``.
+        Disabling itself does not trigger gradient reduction; the subsequent
+        post-backward or :meth:`finalize_backward` reduces the accumulated
+        gradients. Unlike persistent ``set_*`` policy setters, enabling when
+        already enabled on any target group raises ``RuntimeError``; disabling
+        is idempotent.
+
+        .. warning::
+            This API is experimental and may change without backward
+            compatibility.
+
+        Args:
+            enabled (bool): Whether gradient reduction is deferred.
+            recurse (bool): Whether to apply to all ``FSDPModule`` submodules
+                or only this module's parameter group(s) (default: ``True``;
+                for a grouped ``fully_shard([a, b])`` unit, ``recurse=False``
+                still applies to the shared parameter group).
+        """
+        self_module = cast(nn.Module, self)
+        modules = list(self_module.modules()) if recurse else [self_module]
+        groups = list(
+            dict.fromkeys(
+                group
+                for module in modules
+                if isinstance(module, FSDPModule)
+                for group in module._get_fsdp_state()._fsdp_param_groups
+            )
+        )
+        if enabled:
+            for group in groups:
+                if group._defer_gradient_reduction:
+                    raise RuntimeError(
+                        "set_defer_gradient_reduction(True) is already enabled "
+                        f"on {group._module_fqn or '<root>'}; call "
+                        "set_defer_gradient_reduction(False) first"
+                    )
+            for group in groups:
+                group._defer_gradient_reduction = True
+        else:
+            for group in groups:
+                group._defer_gradient_reduction = False
+
+    def set_partial_backward(self, enabled: bool) -> None:
+        """
+        Scopes subsequent autograd backwards to this module (and its
+        ``FSDPModule`` submodules) until ``set_partial_backward(False)`` is
+        called.
+
+        While enabled, running backward on this submodule alone (for example,
+        per-chunk backward through an output projection) does not finalize
+        other FSDP modules in the model, append to ``post_forward_order``, or
+        prefetch modules outside the scope. Pair with
+        :meth:`set_defer_gradient_reduction` to accumulate gradients across
+        chunks without issuing per-chunk reductions, and with
+        :meth:`set_manual_reshard` when running multiple forwards before their
+        backwards.
+
+        Orthogonal to :meth:`set_manual_backward_finalization` (which defers
+        *when* the full model finalizes; ``set_partial_backward`` scopes
+        *which* submodule participates in the current backward). When no outer
+        backward through the rest of the model follows (for example, a frozen
+        decoder), release all active overrides (calling
+        ``set_partial_backward(False)``,
+        ``set_defer_gradient_reduction(False)``, and
+        ``set_manual_reshard(False)``) **before** the final chunk's backward so
+        autograd's post-backward callback finishes the step cleanly; do not call
+        ``optimizer.step()`` directly after a partial backward without a full
+        backward, and starting a new with-grad root forward after an
+        unfinalized partial backward raises ``RuntimeError``.
+
+        Issues no collectives. Must be called outside an active backward.
+        Unlike persistent ``set_*`` policy setters,
+        ``set_partial_backward(True)`` requires the root module's first forward
+        to have run and raises ``RuntimeError`` if already enabled. Disabling
+        is idempotent on the owning module (calling ``False`` on a different
+        module while active raises ``RuntimeError``). If backward reaches an
+        ``FSDPModule`` outside the scope (for example, an un-detached input),
+        ``RuntimeError`` is raised. Calling :meth:`finalize_backward` while
+        active raises ``RuntimeError``.
+
+        .. warning::
+            This API is experimental and may change without backward
+            compatibility.
+
+        Args:
+            enabled (bool): Whether subsequent backwards are scoped to this
+                module and its ``FSDPModule`` submodules.
+        """
+        if is_bw():
+            raise RuntimeError(
+                f"{self._get_fsdp_state()._state_name} set_partial_backward "
+                "must be called outside backward"
+            )
+        state = self._get_fsdp_state()
+        if not enabled:
+            if (
+                state._is_root is None
+                or state._state_ctx.partial_backward_states is None
+            ):
+                return
+            self_module = cast(nn.Module, self)
+            scope = frozenset(
+                module._get_fsdp_state()
+                for module in self_module.modules()
+                if isinstance(module, FSDPModule)
+            )
+            if state._state_ctx.partial_backward_states != scope:
+                raise RuntimeError(
+                    f"{state._state_name} set_partial_backward(False) must be "
+                    "called on the module that enabled it"
+                )
+            if state._state_ctx.iter_forward_root in scope:
+                state._state_ctx.iter_forward_root = None
+            state._state_ctx.partial_backward_states = None
+            state._state_ctx.partial_backward_groups = None
+            return
+        if state._is_root is None:
+            raise RuntimeError(
+                f"{state._state_name} set_partial_backward(True) needs the root "
+                "forward to run first"
+            )
+        state_ctx = state._state_ctx
+        if state_ctx.partial_backward_states is not None:
+            raise RuntimeError(
+                f"{state._state_name} set_partial_backward(True) is already "
+                "enabled; call set_partial_backward(False) first"
+            )
+        self_module = cast(nn.Module, self)
+        scope = frozenset(
+            module._get_fsdp_state()
+            for module in self_module.modules()
+            if isinstance(module, FSDPModule)
+        )
+        state_ctx.partial_backward_states = scope
+        state_ctx.partial_backward_groups = frozenset(
+            group for s in scope for group in s._fsdp_param_groups
+        )
 
     def _get_fsdp_state(self) -> FSDPState:
         if (state := _get_module_fsdp_state(cast(nn.Module, self))) is None:
