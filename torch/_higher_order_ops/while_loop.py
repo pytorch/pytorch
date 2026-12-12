@@ -27,6 +27,7 @@ from torch._higher_order_ops.utils import (
     validate_subgraph_args_types,
 )
 from torch._ops import HigherOrderOperator
+from torch._prims_common import is_grad_dtype
 from torch._subclasses.fake_tensor import (
     CppFakeTensorMode,
     FakeTensorMode,
@@ -765,6 +766,80 @@ class WhileLoopStackOutputOp(HigherOrderOperator):
 # while_loop(cond_fn, body_fn, (idx, init_grad_carries, init_grad_additional_inputs), (fw_inps, fw_additional_inputs, body_ran))
 
 
+def _carries_needing_grad(
+    body_fn: Callable,
+    carries: tuple,
+    additional_inputs: tuple,
+    differentiable: list[bool],
+    include_key_set: torch._C.DispatchKeySet,
+    exclude_key_set: torch._C.DispatchKeySet,
+) -> list[bool]:
+    """Which carries need grad once the body has run until nothing changes.
+
+    Each fixpoint round runs the body once on fake tensors with the forward's
+    dispatch keys (e.g. autocast), like materialize_as_graph traces the body:
+    no compute, no RNG, no user dispatch modes, and no autocast cache entries.
+    """
+    from torch._dispatch.python import suspend_functionalization
+    from torch._subclasses.functional_tensor import disable_functional_mode
+    from torch.fx.experimental.proxy_tensor import disable_autocast_cache
+
+    needs_grad = [
+        isinstance(carry, torch.Tensor) and carry.requires_grad for carry in carries
+    ]
+    if all(needs or not diff for needs, diff in zip(needs_grad, differentiable)):
+        return needs_grad
+
+    fake_mode = _find_or_create_fake_mode()
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(suspend_functionalization())
+        stack.enter_context(disable_functional_mode())
+        stack.enter_context(torch.utils._python_dispatch._disable_current_modes())
+        # Force the forward's keys first: pushing the fake mode afterwards turns
+        # the Python key back on for it.
+        stack.enter_context(
+            torch._C._ForceDispatchKeyGuard(include_key_set, exclude_key_set)
+        )
+        stack.enter_context(fake_mode)
+        stack.enter_context(disable_autocast_cache())
+        stack.enter_context(torch.enable_grad())
+        # Data-dependent ops in the body create unbacked symbols that no traced
+        # output uses.
+        if fake_mode.shape_env is not None:
+            stack.enter_context(fake_mode.shape_env.ignore_fresh_unbacked_symbols())
+
+        def to_fake(t):
+            # Only metadata and requires_grad matter; bool tensors too.
+            if not isinstance(t, torch.Tensor):
+                return t
+            return torch.empty_strided(
+                t.size(),
+                t.stride(),
+                dtype=t.dtype,
+                device=t.device,
+                requires_grad=t.requires_grad,
+            )
+
+        with disable_proxy_modes_tracing():
+            fake_carries = [to_fake(carry) for carry in carries]
+            fake_additional_inputs = [to_fake(inp) for inp in additional_inputs]
+        while True:
+            probe = [
+                carry.detach().requires_grad_(needs)
+                if isinstance(carry, torch.Tensor) and diff
+                else carry
+                for carry, needs, diff in zip(fake_carries, needs_grad, differentiable)
+            ]
+            outs = body_fn(*probe, *fake_additional_inputs)
+            updated = [
+                needs or (isinstance(out, torch.Tensor) and out.requires_grad)
+                for needs, out in zip(needs_grad, outs)
+            ]
+            if updated == needs_grad:
+                return needs_grad
+            needs_grad = updated
+
+
 class WhileLoopAutogradOp(torch.autograd.Function):
     @staticmethod
     # pyrefly: ignore [bad-override]
@@ -868,11 +943,11 @@ class WhileLoopAutogradOp(torch.autograd.Function):
         # inductor codegen, where we need to do a non-uniform treatment for None and tensors.
         # So we set up masks and filter the None gradients so that only tensors are returned from each step.
         carries_tensor_masks = [
-            bool(isinstance(t, torch.Tensor) and t.dtype.is_floating_point)
+            bool(isinstance(t, torch.Tensor) and is_grad_dtype(t.dtype))
             for t in ctx.carries
         ]
         additional_inputs_tensor_masks = [
-            bool(isinstance(t, torch.Tensor) and t.dtype.is_floating_point)
+            bool(isinstance(t, torch.Tensor) and is_grad_dtype(t.dtype))
             for t in ctx.additional_inputs
         ]
 
@@ -900,8 +975,20 @@ class WhileLoopAutogradOp(torch.autograd.Function):
             torch.cat([carry.unsqueeze(0), carries[:-1]])
             for carry, carries in zip(ctx.carries, ctx.fw_outputs)
         ]
-        for fw_carry, carry in zip(fw_carries, ctx.carries):
-            fw_carry.requires_grad_(carry.requires_grad)
+        # A carry that starts without grad can depend on one that has it (or on
+        # an additional input) after some iterations, and its gradient has to flow
+        # through the replay. Find those carries as a fixpoint over one body step,
+        # so carries that never reach anything with grad keep requires_grad=False.
+        carry_needs_grad = _carries_needing_grad(
+            ctx.fw_body_fn,
+            ctx.carries,
+            ctx.additional_inputs,
+            carries_tensor_masks,
+            ctx._fw_include_key_set,
+            ctx._fw_exclude_key_set,
+        )
+        for fw_carry, needs_grad in zip(fw_carries, carry_needs_grad):
+            fw_carry.requires_grad_(needs_grad)
 
         _, spec = pytree.tree_flatten(
             (

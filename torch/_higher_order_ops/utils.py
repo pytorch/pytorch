@@ -17,6 +17,7 @@ from torch._higher_order_ops.schema import HopSchema
 from torch._library.fake_class_registry import FakeScriptObject
 from torch._library.opaque_object import is_custom_class
 from torch._ops import HigherOrderOperator, OperatorBase, OpOverload
+from torch._prims_common import is_grad_dtype
 from torch._subclasses.fake_tensor import (
     _validate_and_convert_non_fake_tensors,
     CppFakeTensorMode,
@@ -781,7 +782,7 @@ def prepare_fw_with_masks_all_requires_grad(fn):
         if pytree.tree_any_only(torch.Tensor, lambda t: t.requires_grad, args):
             fw_out = pytree.tree_map_only(
                 torch.Tensor,
-                lambda x: x.requires_grad_(True) if x.dtype.is_floating_point else x,
+                lambda x: x.requires_grad_(True) if is_grad_dtype(x.dtype) else x,
                 fw_out,
             )
 

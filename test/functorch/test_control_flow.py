@@ -724,6 +724,22 @@ def forward(self, pred_1, x_1):
             expected_grads = torch.autograd.grad(fn(x), (x,), grad_out)
             self.assertEqual(expected_grads, grads)
 
+    def test_cond_autograd_complex_output_without_grad(self):
+        # A complex output that needs no gradient, next to a float one that does.
+        def true_fn(x, z):
+            return x * 2, z * 2
+
+        def false_fn(x, z):
+            return x * 3, z * 3
+
+        x = torch.randn(4, requires_grad=True)
+        z = torch.randn(4, dtype=torch.complex64)
+        for pred, scale in ((torch.tensor(False), 3.0), (torch.tensor(True), 2.0)):
+            x_out, z_out = cond(pred, true_fn, false_fn, (x, z))
+            (grad,) = torch.autograd.grad(x_out.sum(), (x,))
+            self.assertEqual(grad, torch.full_like(x, scale))
+            self.assertEqual(z_out, z * scale)
+
     @skipIfTorchDynamo("Skip due to graph break when run with dynamo")
     def test_cond_autograd_mixed_require_grad(self):
         def true_fn(x, y, z):
@@ -12185,6 +12201,261 @@ class GraphModule(torch.nn.Module):
         self.assertEqual(compiled_out[0].size(0), 3)
         self.assertEqual(compiled_out[1].size(0), 3)
         self.assertEqual(compiled_out, mod(x))
+
+    @parametrize("backend", ["none", "aot_eager"])
+    def test_while_loop_autograd_complex(self, backend):
+        # Complex carries and additional inputs are differentiable too. A complex
+        # coefficient makes the expected gradients depend on conjugation.
+        w = torch.randn(3, dtype=torch.complex64, requires_grad=True)
+
+        def f(z, w):
+            def cond_fn(i, z):
+                return i < 2
+
+            def body_fn(i, z):
+                return i + 1, z * w + w
+
+            return torch._higher_order_ops.while_loop(
+                cond_fn, body_fn, (torch.tensor(0), z)
+            )[1]
+
+        def f_exp(z, w):
+            for _ in range(2):
+                z = z * w + w
+            return z
+
+        z = torch.randn(3, dtype=torch.complex64, requires_grad=True)
+        fn = (
+            f
+            if backend == "none"
+            else torch.compile(f, backend=backend, fullgraph=True)
+        )
+        grads = torch.autograd.grad(fn(z, w).abs().sum(), (z, w))
+        z_exp, w_exp = z.detach().requires_grad_(), w.detach().requires_grad_()
+        grads_exp = torch.autograd.grad(f_exp(z_exp, w_exp).abs().sum(), (z_exp, w_exp))
+        self.assertEqual(grads, grads_exp)
+
+    @parametrize("backend", ["none", "aot_eager"])
+    def test_while_loop_autograd_complex_carry_without_grad(self, backend):
+        # A complex carry that needs no gradient, next to a float one that does.
+        def f(x, z):
+            def cond_fn(i, x, z):
+                return i < 2
+
+            def body_fn(i, x, z):
+                # torch.ones has no tensor argument, so only a mode sees it.
+                return i + 1, x * 2, z * 2 + torch.ones(3)
+
+            return torch._higher_order_ops.while_loop(
+                cond_fn, body_fn, (torch.tensor(0), x, z)
+            )
+
+        x = torch.randn(3, requires_grad=True)
+        z = torch.randn(3, dtype=torch.complex64)
+        fn = (
+            f
+            if backend == "none"
+            else torch.compile(f, backend=backend, fullgraph=True)
+        )
+        _, x_out, z_out = fn(x, z)
+        (grad,) = torch.autograd.grad(x_out.sum(), (x,))
+        self.assertEqual(grad, torch.full_like(x, 4.0))
+        self.assertEqual(z_out, z * 4 + 3)
+
+    @parametrize("backend", ["none", "aot_eager"])
+    @parametrize("dtype", [torch.float32, torch.complex64])
+    @parametrize("source", ["carry", "additional_input"])
+    def test_while_loop_autograd_carry_gets_grad_in_body(self, backend, dtype, source):
+        # z starts without grad but depends on x (a carry) or p (an additional
+        # input) from the first iteration on, so its gradient has to flow
+        # through every iteration.
+        x = torch.randn(3, requires_grad=True)
+        p = torch.randn(3, requires_grad=True)
+
+        def step(x, z):
+            return x * 2, z + (x if source == "carry" else p)
+
+        def f(x, z):
+            def cond_fn(i, x, z):
+                return i < 2
+
+            def body_fn(i, x, z):
+                return i + 1, *step(x, z)
+
+            return torch._higher_order_ops.while_loop(
+                cond_fn, body_fn, (torch.tensor(0), x, z)
+            )[2]
+
+        def f_exp(x, z):
+            for _ in range(2):
+                x, z = step(x, z)
+            return z
+
+        z = torch.randn(3, dtype=dtype)
+        fn = (
+            f
+            if backend == "none"
+            else torch.compile(f, backend=backend, fullgraph=True)
+        )
+        target = x if source == "carry" else p
+        (grad,) = torch.autograd.grad(fn(x, z).real.sum(), (target,))
+        (grad_exp,) = torch.autograd.grad(f_exp(x, z).real.sum(), (target,))
+        self.assertEqual(grad, grad_exp)
+
+    @parametrize("backend", ["none", "aot_eager"])
+    def test_while_loop_autograd_carry_without_grad_through_op_without_derivative(
+        self, backend
+    ):
+        # s never depends on anything with grad, so the replay must not make it
+        # require grad: zeta has no derivative and backward would raise.
+        def f(x, s):
+            return torch._higher_order_ops.while_loop(
+                lambda i, x, s: i < 2,
+                lambda i, x, s: (i + 1, x * 2, torch.special.zeta(s, 2.0)),
+                (torch.tensor(0), x, s),
+            )[1]
+
+        x = torch.randn(3, requires_grad=True)
+        s = torch.rand(3) + 2
+        fn = (
+            f
+            if backend == "none"
+            else torch.compile(f, backend=backend, fullgraph=True)
+        )
+        (grad,) = torch.autograd.grad(fn(x, s).sum(), (x,))
+        self.assertEqual(grad, torch.full_like(x, 4.0))
+
+    def test_while_loop_autograd_carry_gets_grad_after_several_steps(self):
+        # a depends on x only through b, so the replay needs two fixpoint rounds to
+        # find that a requires grad.
+        def step(x, b, a):
+            return x * 2, b + x, a + b
+
+        def body_fn(i, x, b, a):
+            return i + 1, *step(x, b, a)
+
+        x = torch.randn(3, requires_grad=True)
+        b, a = torch.randn(3), torch.randn(3)
+        out = torch._higher_order_ops.while_loop(
+            lambda i, x, b, a: i < 3, body_fn, (torch.tensor(0), x, b, a)
+        )[3]
+        (grad,) = torch.autograd.grad(out.sum(), (x,))
+
+        x_exp, b_exp, a_exp = x, b, a
+        for _ in range(3):
+            x_exp, b_exp, a_exp = step(x_exp, b_exp, a_exp)
+        (grad_exp,) = torch.autograd.grad(a_exp.sum(), (x,))
+        self.assertEqual(grad, grad_exp)
+
+    def test_while_loop_autograd_backward_outside_autocast(self):
+        # The forward ran under autocast; backward outside it replays the body
+        # with the forward's dispatch keys, so the bf16 @ fp32 matmul is cast.
+        W = torch.randn(4, 4, requires_grad=True)
+        h = torch.randn(2, 4, dtype=torch.bfloat16)
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            out = torch._higher_order_ops.while_loop(
+                lambda i, h: i < 2, lambda i, h: (i + 1, h @ W), (torch.tensor(0), h)
+            )[1]
+        # A separate block: autocast caches W's bf16 cast, which the while_loop
+        # forward made without autograd.
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            out_exp = h
+            for _ in range(2):
+                out_exp = out_exp @ W
+        (grad,) = torch.autograd.grad(out.float().sum(), (W,))
+        (grad_exp,) = torch.autograd.grad(out_exp.float().sum(), (W,))
+        self.assertEqual(grad, grad_exp, atol=1e-2, rtol=1e-2)
+
+    def test_while_loop_autograd_probe_with_bool_carry(self):
+        # x starts without grad and picks it up from w; the bool carry rides along.
+        w = torch.tensor(2.0, requires_grad=True)
+        out = torch._higher_order_ops.while_loop(
+            lambda i, b, x: i < 2,
+            lambda i, b, x: (i + 1, ~b, x * w),
+            (torch.tensor(0), torch.tensor(True), torch.tensor(1.0)),
+        )[2]
+        (grad,) = torch.autograd.grad(out, (w,))
+        self.assertEqual(grad, torch.tensor(4.0))
+
+    @torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True)
+    def test_while_loop_autograd_probe_with_data_dependent_shape(self):
+        # The body's nonzero makes an unbacked symbol that only the backward
+        # probe sees, which must not be left pending in the compiled backward.
+        def f(x, z):
+            def body_fn(i, x, z):
+                return i + 1, x * 2, z + torch.nonzero(x).shape[0]
+
+            return torch._higher_order_ops.while_loop(
+                lambda i, x, z: i < 2, body_fn, (torch.tensor(0), x, z)
+            )
+
+        x = torch.ones(3, requires_grad=True)
+        out = torch.compile(f, backend="aot_eager", fullgraph=True)(x, torch.ones(3))
+        (grad,) = torch.autograd.grad(out[1].sum(), (x,))
+        self.assertEqual(grad, torch.full_like(x, 4.0))
+
+    def test_while_loop_autograd_amp_training_matches_unrolled(self):
+        # Backward must not leave autocast casts behind: a cached bf16 copy of W
+        # would make the next forward use the weights from before the update.
+        torch.manual_seed(0)
+        W0 = torch.randn(4, 4) * 0.5
+        h0 = torch.randn(2, 4, dtype=torch.bfloat16)
+
+        def while_fn(W):
+            return torch._higher_order_ops.while_loop(
+                lambda i, h: i < 3, lambda i, h: (i + 1, h @ W), (torch.tensor(0), h0)
+            )[1]
+
+        def unrolled_fn(W):
+            h = h0
+            for _ in range(3):
+                h = h @ W
+            return h
+
+        losses = []
+        for fn in (while_fn, unrolled_fn):
+            W = W0.clone().requires_grad_(True)
+            opt = torch.optim.SGD([W], lr=0.1)
+            fn_losses = []
+            for _ in range(3):
+                with torch.autocast("cpu", dtype=torch.bfloat16):
+                    out = fn(W)
+                loss = out.float().pow(2).sum()
+                fn_losses.append(loss.detach())
+                opt.zero_grad()
+                loss.backward()
+                opt.step()
+            losses.append(torch.stack(fn_losses))
+        self.assertEqual(losses[0], losses[1], atol=2e-2, rtol=2e-2)
+
+    @unittest.skipIf(not torch.distributed.is_available(), "requires distributed")
+    @parametrize("backend", ["none", "aot_eager"])
+    def test_while_loop_autograd_backward_outside_debug_mode(self, backend):
+        # The forward runs under a dispatch mode that lets the HOP through. With
+        # backend="none" the backward runs after the mode has exited; aot_eager
+        # traces the backward inside the mode instead.
+        from torch.utils._debug_mode import DebugMode
+
+        W = torch.randn(4, 4, requires_grad=True)
+        h = torch.randn(2, 4)
+
+        def body_fn(i, h):
+            return i + 1, h @ W + torch.ones(4)
+
+        def f(h):
+            return torch._higher_order_ops.while_loop(
+                lambda i, h: i < 2, body_fn, (torch.tensor(0), h)
+            )[1]
+
+        fn = f if backend == "none" else torch.compile(f, backend=backend)
+        with DebugMode():
+            out = fn(h)
+        out_exp = h
+        for _ in range(2):
+            out_exp = body_fn(0, out_exp)[1]
+        (grad,) = torch.autograd.grad(out.sum(), (W,))
+        (grad_exp,) = torch.autograd.grad(out_exp.sum(), (W,))
+        self.assertEqual(grad, grad_exp)
 
     @torch._dynamo.config.patch(capture_scalar_outputs=True)
     def test_while_loop_autograd_simple(self):
