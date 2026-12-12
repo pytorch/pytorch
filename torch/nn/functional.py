@@ -6254,10 +6254,22 @@ def normalize(
             normalize, (input, out), input, p=p, dim=dim, eps=eps, out=out
         )
     if out is None:
-        denom = input.norm(p, dim, keepdim=True).clamp_min(eps).expand_as(input)
-        return input / denom
+        denom = input.norm(p, dim, keepdim=True)
+        if denom.dtype in (torch.float16, torch.bfloat16):
+            # eps can underflow to zero in reduced precision; divide in
+            # float32 and cast the result back.
+            numer = input.float()
+            denom_f = denom.float().clamp_min(eps).expand_as(input)
+            return (numer / denom_f).to(input.dtype)
+        return input / denom.clamp_min(eps).expand_as(input)
     else:
-        denom = input.norm(p, dim, keepdim=True).clamp_min_(eps).expand_as(input)
+        denom = input.norm(p, dim, keepdim=True)
+        if denom.dtype in (torch.float16, torch.bfloat16):
+            numer = input.float()
+            denom_f = denom.float().clamp_min(eps).expand_as(input)
+            out.copy_(numer / denom_f)
+            return out
+        denom = denom.clamp_min_(eps).expand_as(input)
         return torch.div(input, denom, out=out)
 
 

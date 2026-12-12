@@ -2121,6 +2121,17 @@ tensor(..., device='meta', size=(1,), requires_grad=True)""")
         inputs = torch.randn((), requires_grad=True)
         self.assertTrue(gradcheck(lambda x: F.normalize(x, p=1, dim=-1), (inputs,)))
 
+    def test_normalize_low_precision_eps(self):
+        # eps can underflow to zero in float16; a zero vector must still
+        # normalize to zeros (not NaN) because the division is done in
+        # float32 and cast back.
+        for dtype in (torch.float16, torch.bfloat16):
+            x = torch.zeros(2, 3, dtype=dtype)
+            self.assertEqual(F.normalize(x, p=2, dim=1, eps=1e-12), x)
+            out = torch.empty_like(x)
+            self.assertIs(F.normalize(x, p=2, dim=1, out=out), out)
+            self.assertEqual(out, x)
+
     def test_state_dict(self):
         l = nn.Linear(5, 5)
         block = nn.Module()
