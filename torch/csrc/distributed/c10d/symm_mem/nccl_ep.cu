@@ -30,26 +30,20 @@ struct NcclEpCommState {
 class NcclEpOperation {
  public:
     explicit NcclEpOperation(const c10::intrusive_ptr<NcclEpGroup>& group)
-        : lock_(group->comm_state->mutex),
-          guard_(group->device_index),
-          stream_(c10::cuda::getCurrentCUDAStream(group->device_index)) {
+        : lock_(group->comm_state->mutex), guard_(group->device_index) {
         TORCH_CHECK_VALUE(group->group != nullptr, "NCCL EP group is closed");
-    }
-
-    c10::cuda::CUDAStream stream() const {
-        return stream_;
     }
 
     void check_device(const at::Tensor& tensor) const {
         TORCH_CHECK_VALUE(
-            tensor.is_cuda() && tensor.get_device() == stream_.device_index(),
+            tensor.is_cuda() &&
+                tensor.get_device() == guard_.current_device().index(),
             "NCCL EP tensors must be on the group's CUDA device");
     }
 
  private:
     std::unique_lock<std::mutex> lock_;
     c10::cuda::CUDAGuard guard_;
-    c10::cuda::CUDAStream stream_;
 };
 
 // Wraps an at::Tensor as ncclEpTensor_t. Holding the at::Tensor by value bumps
@@ -255,7 +249,7 @@ c10::intrusive_ptr<NcclEpHandle> nccl_ep_create_handle(
     c10::intrusive_ptr<NcclEpHandle> handle;
     NcclEpOperation operation(group);
     operation.check_device(topk_idx);
-    auto stream = operation.stream();
+    auto stream = at::cuda::getCurrentCUDAStream();
     auto ep_group = reinterpret_cast<ncclEpGroup_t>(group->group);
 
     auto recv_total_counter = at::empty(
@@ -371,11 +365,12 @@ void nccl_ep_update_handle(
     ncclEpLayoutInfo_t layout_info = NCCL_EP_LAYOUT_INFO_INIT;
     layout_info.recv_total_counter = total ? &total->desc : nullptr;
     layout_info.expert_counters = counter ? &counter->desc : nullptr;
+    auto stream = at::cuda::getCurrentCUDAStream();
     NCCL_EP_CHECK(ncclEpUpdateHandle(
         reinterpret_cast<ncclEpHandle_t>(handle->handle),
         &topk.desc,
         &layout_info,
-        operation.stream()));
+        stream));
     handle->topk_idx = std::move(topk.t);
     handle->recv_expert_counter = std::move(expert_counter);
 }
@@ -499,7 +494,7 @@ static void nccl_ep_dispatch_impl(
     check_dispatch_shapes(
         *handle, tokens, topk_weights, out_tokens, out_topk_weights, out_topk_idx);
     NcclEpOperation operation(handle->group);
-    auto stream = operation.stream();
+    auto stream = at::cuda::getCurrentCUDAStream();
     auto ep_handle = reinterpret_cast<ncclEpHandle_t>(handle->handle);
 
     // topk_idx is bound to the handle at nccl_ep_create_handle time; the new
@@ -565,7 +560,7 @@ static void nccl_ep_combine_impl(
     check_combine_shapes(
         *handle, expert_tokens, out_tokens, topk_weights, out_topk_weights);
     NcclEpOperation operation(handle->group);
-    auto stream = operation.stream();
+    auto stream = at::cuda::getCurrentCUDAStream();
     auto ep_handle = reinterpret_cast<ncclEpHandle_t>(handle->handle);
 
     operation.check_device(expert_tokens);
