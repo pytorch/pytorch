@@ -38,7 +38,7 @@ if TYPE_CHECKING:
     from torch.utils._ordered_set import OrderedSet
 
     from .common import BackendFeature, Kernel
-    from .multi_kernel import MultiKernel
+    from .multi_kernel import MultiKernelBase
 
     _IntLike: TypeAlias = int | Expr
 
@@ -182,6 +182,13 @@ class CUDACombinedScheduling(BaseScheduling):
             )
         return False
 
+    def can_fuse_template_reduction_epilogue(
+        self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
+    ) -> bool:
+        return self._triton_scheduling.can_fuse_template_reduction_epilogue(
+            node1, node2
+        )
+
     def get_fusion_pair_priority(
         self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
     ) -> int:
@@ -261,7 +268,7 @@ class CUDACombinedScheduling(BaseScheduling):
 
     def codegen_node(
         self, node: FusedSchedulerNode | SchedulerNode
-    ) -> Kernel[Any] | MultiKernel | None:
+    ) -> Kernel[Any] | MultiKernelBase | None:
         return self._triton_scheduling.codegen_node(node)
 
     def codegen_sync(self) -> None:

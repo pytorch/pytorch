@@ -27,6 +27,7 @@ from torch._inductor.runtime.flydsl_cache import (
     run_cached_flydsl,
     run_flydsl_template,
 )
+from torch._inductor.runtime.hints import DeviceProperties
 from torch._inductor.select_algorithm import PartialRender
 from torch._inductor.test_case import TestCase
 from torch._inductor.utils import OrderedSet, run_and_get_code
@@ -44,6 +45,9 @@ from torch.testing._internal.common_utils import (
 
 
 def _flydsl_mxfp8_wgrad_e2e(fn):
+    fn = unittest.skipIf(
+        not flydsl_utils.runtime_available(), "FlyDSL runtime unavailable"
+    )(fn)
     fn = inductor_config.patch(
         max_autotune_gemm=True,
         max_autotune_gemm_backends="FLYDSL",
@@ -399,6 +403,60 @@ class TestFlyDSLTemplate(TestCase):
             result = mm.get_flydsl_mm_template_kwargs(layout, mat1, mat2, True, True)
             self.assertEqual(result, [])
 
+    def test_grouped_mm_kwargs_pass_xcc_count(self):
+        from torch._inductor.heuristics.template import flydsl as flydsl_heuristics
+        from torch._inductor.kernel import mm_grouped
+        from torch._inductor.kernel.vendored_templates.flydsl import (
+            kernels as flydsl_kernels,
+        )
+
+        device = torch.device("cuda", 1)
+
+        def node(size):
+            return SimpleNamespace(
+                get_size=lambda: size,
+                get_dtype=lambda: torch.bfloat16,
+                get_device_or_error=lambda: device,
+            )
+
+        gemm_config = {"TILE_M": 128}
+        with (
+            mock.patch.object(
+                mm_grouped, "flydsl_xcc_count", return_value=4
+            ) as xcc_count,
+            mock.patch.dict(
+                flydsl_kernels.__dict__, {"GEMM_DTYPE_BF16": 2, "GEMM_DTYPE_FP16": 3}
+            ),
+            mock.patch.object(
+                flydsl_heuristics,
+                "get_grouped_gemm_configs",
+                return_value=[gemm_config],
+            ),
+            mock.patch.object(
+                flydsl_heuristics,
+                "is_grouped_gemm_config_valid_for_shape",
+                return_value=True,
+            ),
+        ):
+            mat_a, mat_b = node([512, 128]), node([4, 128, 256])
+            result = mm_grouped.get_flydsl_grouped_mm_template_kwargs(mat_a, mat_b)
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]["NUM_XCCS"], 4)
+        xcc_count.assert_called_once_with(device)
+
+    @parametrize("xcc_count,expected", ((None, 4), (0, 4), (1, 1), (2, 2)))
+    @parametrize("index,resolved_index", ((None, 0), (1, 1)))
+    def test_flydsl_xcc_count(self, xcc_count, expected, index, resolved_index):
+        from torch._inductor.utils import flydsl_xcc_count
+
+        # Without a reported XCC count, 128 CUs at 32 CUs per XCC gives 4.
+        props = SimpleNamespace(multi_processor_count=128, xcc_count=xcc_count)
+        with mock.patch.object(
+            DeviceProperties, "create", return_value=props
+        ) as create:
+            self.assertEqual(flydsl_xcc_count(torch.device("cuda", index)), expected)
+        create.assert_called_once_with(torch.device("cuda", resolved_index))
+
     @parametrize(
         "a_is_transposed,b_is_transposed",
         ((False, False), (False, True), (True, False), (True, True)),
@@ -435,6 +493,7 @@ class TestFlyDSLTemplate(TestCase):
             V.set_graph_handler(SimpleNamespace(sizevars=sizevars)),
             mock.patch.object(mm, "use_flydsl_gemm_template", return_value=True),
             mock.patch.object(mm, "is_unaligned", return_value=False),
+            mock.patch.object(mm, "flydsl_xcc_count", return_value=4) as xcc_count,
             mock.patch.object(
                 flydsl_heuristics, "get_gemm_configs", return_value=[gemm_config]
             ) as get_configs,
@@ -466,6 +525,8 @@ class TestFlyDSLTemplate(TestCase):
             self.assertEqual(len(result), 1)
             self.assertEqual(result[0]["A_IS_TRANSPOSED"], a_is_transposed)
             self.assertEqual(result[0]["B_IS_TRANSPOSED"], b_is_transposed)
+            self.assertEqual(result[0]["NUM_XCCS"], 4)
+            xcc_count.assert_called_once_with(layout.device)
             get_configs.assert_called_once_with(m, n, k, None)
             validate.assert_called_once_with(
                 m,
@@ -477,6 +538,7 @@ class TestFlyDSLTemplate(TestCase):
                 b_is_transposed=b_is_transposed,
             )
 
+    @unittest.skipIf(not flydsl_utils.runtime_available(), "FlyDSL runtime unavailable")
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA/ROCm not available")
     @unittest.skipIf(torch.version.hip is None, "requires ROCm")
     @parametrize(
@@ -671,10 +733,10 @@ class TestFlyDSLTemplate(TestCase):
         self.assertEqual(len(converted), 4 if compile_only else 3)
 
     def test_precompile_flydsl_template(self):
-        from torch._subclasses.fake_tensor import FakeTensor
+        from torch._subclasses.fake_tensor import is_fake_tensor
 
         def kernel(mat1, bias, output, stream):
-            self.assertIsInstance(mat1, FakeTensor)
+            self.assertTrue(is_fake_tensor(mat1))
             self.assertEqual(mat1.shape, (2, 3))
             self.assertEqual(bias.dtype, torch.float32)
             self.assertEqual(output.stride(), (3, 1))
@@ -761,12 +823,12 @@ class TestFlyDSLTemplate(TestCase):
     @parametrize("raises", (False, True))
     def test_precompile_flydsl_restores_environment(self, raises):
         from torch._inductor.runtime.flydsl_cache import precompile_flydsl
-        from torch._subclasses.fake_tensor import FakeTensor
+        from torch._subclasses.fake_tensor import is_fake_tensor
 
         seen = []
 
         def kernel(*, mat1, output, stream, compile_only):
-            self.assertIsInstance(mat1, FakeTensor)
+            self.assertTrue(is_fake_tensor(mat1))
             self.assertEqual(mat1.shape, (2, 3))
             self.assertEqual(mat1.stride(), (4, 1))
             self.assertEqual(output.dtype, torch.bfloat16)
@@ -800,6 +862,7 @@ class TestFlyDSLTemplate(TestCase):
             self.assertEqual(os.environ["FLYDSL_GPU_ARCH"], "gfx942")
         self.assertEqual(seen, [True])
 
+    @unittest.skipIf(not flydsl_utils.runtime_available(), "FlyDSL runtime unavailable")
     def test_flydsl_mxfp8_precompile_fake_tensors(self):
         if not flydsl_utils.runtime_available():
             self.skipTest("FlyDSL runtime unavailable")
@@ -875,6 +938,7 @@ class TestFlyDSLTemplate(TestCase):
                 shapes, strides, dtypes, flydsl_gpu_arch="gfx950"
             )
 
+    @unittest.skipIf(not flydsl_utils.runtime_available(), "FlyDSL runtime unavailable")
     def test_flydsl_mxfp8_wgrad_precompile_fake_tensors(self):
         if not flydsl_utils.runtime_available():
             self.skipTest("FlyDSL runtime unavailable")
@@ -916,6 +980,7 @@ class TestFlyDSLTemplate(TestCase):
                 shapes, strides, dtypes, flydsl_gpu_arch="gfx950"
             )
 
+    @unittest.skipIf(not flydsl_utils.runtime_available(), "FlyDSL runtime unavailable")
     def test_flydsl_mxfp8_template_rejects_mismatched_scale_rows(self):
         """The lowering may serve a dynamic token dim without proving A and its
         scales agree, so the template checks it before launching."""
@@ -1066,6 +1131,7 @@ class TestFlyDSLTemplate(TestCase):
         self.assertEqual(result, fn(a, b, offs), atol=3e-2, rtol=3e-2)
         return code
 
+    @unittest.skipIf(not flydsl_utils.runtime_available(), "FlyDSL runtime unavailable")
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA/ROCm not available")
     @unittest.skipIf(torch.version.hip is None, "requires ROCm")
     @torch._inductor.config.patch(
@@ -1096,6 +1162,7 @@ class TestFlyDSLTemplate(TestCase):
                 self.assertIn(".run(", code)
                 self.assertIn("TILE_M: fx.Constexpr", code)
 
+    @unittest.skipIf(not flydsl_utils.runtime_available(), "FlyDSL runtime unavailable")
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA/ROCm not available")
     @unittest.skipIf(torch.version.hip is None, "requires ROCm")
     @parametrize(
@@ -1181,6 +1248,7 @@ class TestFlyDSLTemplate(TestCase):
         self.assertIn(f"A_IS_TRANSPOSED: fx.Constexpr = {a_is_transposed}", code)
         self.assertIn(f"B_IS_TRANSPOSED: fx.Constexpr = {b_is_transposed}", code)
 
+    @unittest.skipIf(not flydsl_utils.runtime_available(), "FlyDSL runtime unavailable")
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA/ROCm not available")
     @unittest.skipIf(torch.version.hip is None, "requires ROCm")
     @torch._inductor.config.patch(
@@ -1221,6 +1289,7 @@ class TestFlyDSLTemplate(TestCase):
             self._assert_compiled_mm(a, bad_offset, expect_flydsl=False)
         self._assert_compiled_mm(*supported)
 
+    @unittest.skipIf(not flydsl_utils.runtime_available(), "FlyDSL runtime unavailable")
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA/ROCm not available")
     @unittest.skipIf(torch.version.hip is None, "requires ROCm")
     @torch._inductor.config.patch(
@@ -1366,6 +1435,7 @@ class TestFlyDSLTemplate(TestCase):
         )
         self.assertEqual(grid_size, expected)
 
+    @unittest.skipIf(not flydsl_utils.runtime_available(), "FlyDSL runtime unavailable")
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA/ROCm not available")
     @unittest.skipIf(torch.version.hip is None, "requires ROCm")
     @parametrize("dtype", (torch.bfloat16, torch.float16))
@@ -1393,6 +1463,7 @@ class TestFlyDSLTemplate(TestCase):
         self.assertIn("FLYDSL_COMPILE_ONLY", code)
         self.assertIn("_precompile", code)
 
+    @unittest.skipIf(not flydsl_utils.runtime_available(), "FlyDSL runtime unavailable")
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA/ROCm not available")
     @unittest.skipIf(torch.version.hip is None, "requires ROCm")
     @torch._inductor.config.patch(
@@ -1439,6 +1510,7 @@ class TestFlyDSLTemplate(TestCase):
         ):
             self._assert_compiled_grouped_mm(a, b, offs)
 
+    @unittest.skipIf(not flydsl_utils.runtime_available(), "FlyDSL runtime unavailable")
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA/ROCm not available")
     @unittest.skipIf(torch.version.hip is None, "requires ROCm")
     @torch._inductor.config.patch(
@@ -1513,6 +1585,74 @@ class TestFlyDSLTemplate(TestCase):
                 for field, value in zip(config_fields, expected_values):
                     self.assertIn(f"{field}: fx.Constexpr = {value}", code)
 
+    @_flydsl_mxfp8_wgrad_e2e
+    @parametrize("kernel", ("mm", "grouped_mm", "mxfp8_wgrad"))
+    @parametrize("num_xccs", (1, 4, 8))
+    def test_flydsl_forced_xcc_count_e2e(self, kernel, num_xccs):
+        from torch._inductor.heuristics.template import flydsl as flydsl_heuristics
+        from torch._inductor.kernel import mm_grouped
+        from torch._inductor.kernel.vendored_templates.flydsl import (
+            kernels as flydsl_kernels,
+        )
+        from torch._inductor.runtime import flydsl_cache
+
+        self._require_flydsl_gfx950()
+
+        # 128x128 tiles: 2048 x 2048 outputs are 256 workgroups, the fewest that
+        # BlockSwizzle spreads across XCCs, and only when GROUP_M > 0.
+        size, k = 2048, 128
+        mm_config = flydsl_heuristics.FlyDSLGemmConfig(GROUP_M=4)
+        grouped_config = flydsl_heuristics.FlyDSLGemmConfig(128, 128, 64, 2, 1, 4, 4)
+        run_cached_flydsl = flydsl_cache.run_cached_flydsl
+        launch_wgrad = flydsl_kernels.launch_mxfp8_wgrad_gfx950
+        params = []
+
+        def record_gemm(*args, **kwargs):
+            params.append(kwargs["constexpr_param"])
+            return run_cached_flydsl(*args, **kwargs)
+
+        def record_wgrad(*args, **kwargs):
+            params.append(args[6])
+            return launch_wgrad(*args, **kwargs)
+
+        with (
+            mock.patch.object(mm, "flydsl_xcc_count", return_value=num_xccs),
+            mock.patch.object(mm_grouped, "flydsl_xcc_count", return_value=num_xccs),
+            mock.patch.object(
+                flydsl_heuristics, "get_gemm_configs", return_value=[asdict(mm_config)]
+            ),
+            mock.patch.object(
+                flydsl_heuristics,
+                "get_grouped_gemm_configs",
+                return_value=[asdict(grouped_config)],
+            ),
+            mock.patch.object(flydsl_cache, "run_cached_flydsl", record_gemm),
+            mock.patch.object(
+                flydsl_kernels, "launch_mxfp8_wgrad_gfx950", record_wgrad
+            ),
+        ):
+            if kernel == "mm":
+                a = torch.randn(size, k, device="cuda", dtype=torch.bfloat16)
+                b = torch.randn(k, size, device="cuda", dtype=torch.bfloat16)
+                code = self._assert_compiled_mm(a, b, transpose_rhs=False)
+            elif kernel == "grouped_mm":
+                a = torch.randn(2 * size, k, device="cuda", dtype=torch.bfloat16)
+                b = torch.randn(2, k, size, device="cuda", dtype=torch.bfloat16)
+                offs = torch.tensor([size, 2 * size], device="cuda", dtype=torch.int32)
+                code = self._assert_compiled_grouped_mm(a, b, offs)
+            else:
+                inputs = self._make_mxfp8_wgrad_inputs([32, 96, 224, 160], 1408, 2048)
+                *args, reference = inputs
+                torch._dynamo.reset()
+                result, (code,) = run_and_get_code(
+                    torch.compile(self._scaled_grouped_mm_mxfp8), *args
+                )
+                self.assertEqual(result.float(), reference, atol=6e-2, rtol=6e-2)
+
+        self.assertIn(f"NUM_XCCS: fx.Constexpr = {num_xccs}", code)
+        self.assertEqual({param.num_xccs for param in params}, {num_xccs})
+
+    @unittest.skipIf(not flydsl_utils.runtime_available(), "FlyDSL runtime unavailable")
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA/ROCm not available")
     @unittest.skipIf(torch.version.hip is None, "requires ROCm")
     @parametrize("dtype", (torch.bfloat16, torch.float16))
@@ -1716,6 +1856,7 @@ class TestFlyDSLTemplate(TestCase):
         self.assertIn({"BLOCK_R": 256, "BLOCK_C": 256}, exhaustive)
         self.assertIn({"BLOCK_R": 64, "BLOCK_C": 128}, exhaustive)
 
+    @unittest.skipIf(not flydsl_utils.runtime_available(), "FlyDSL runtime unavailable")
     @parametrize(
         "k,n,g,block_r,block_c,expected",
         (
@@ -1863,7 +2004,7 @@ class TestFlyDSLTemplate(TestCase):
                 "is_mxfp8_grouped_gemm_config_valid_for_shape",
                 return_value=True,
             ),
-            mock.patch("torch.cuda.get_device_properties", props),
+            mock.patch.object(DeviceProperties, "create", props),
         ):
             result = mm_grouped.get_flydsl_mxfp8_grouped_mm_template_kwargs(
                 mat_a, mat_b, scale_a, scale_b, offs, layout, True
@@ -1876,7 +2017,7 @@ class TestFlyDSLTemplate(TestCase):
             [{"BLOCK_R": 256, "BLOCK_C": 256, "GEMM_G": g, "GEMM_N": n, "GEMM_K": k}],
         )
         configs.assert_called_once_with(512, n, k, g, 128)
-        props.assert_called_once_with(device.index)
+        props.assert_called_once_with(device)
 
     def _assert_compiled_mxfp8_grouped_mm(
         self, group_sizes, k, n, *, expect_flydsl: bool = True
@@ -1904,6 +2045,7 @@ class TestFlyDSLTemplate(TestCase):
         )
         return code
 
+    @unittest.skipIf(not flydsl_utils.runtime_available(), "FlyDSL runtime unavailable")
     @parametrize(
         "group_sizes,k,n",
         (
@@ -1936,6 +2078,7 @@ class TestFlyDSLTemplate(TestCase):
         self.assertIn("precompile_flydsl", code)
         self.assertNotIn("FLYDSL_COMPILE_ONLY", code)
 
+    @unittest.skipIf(not flydsl_utils.runtime_available(), "FlyDSL runtime unavailable")
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA/ROCm not available")
     @unittest.skipIf(torch.version.hip is None, "requires ROCm")
     @torch._inductor.config.patch(
@@ -1953,6 +2096,7 @@ class TestFlyDSLTemplate(TestCase):
 
         self._assert_compiled_mxfp8_grouped_mm([512, 300, 700, 1000], 2048, 2048)
 
+    @unittest.skipIf(not flydsl_utils.runtime_available(), "FlyDSL runtime unavailable")
     @parametrize("autotune", (False, True))
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA/ROCm not available")
     @unittest.skipIf(torch.version.hip is None, "requires ROCm")
@@ -2006,6 +2150,7 @@ class TestFlyDSLTemplate(TestCase):
         self.assertEqual(len(codes), 2)
         self.assertIn("async_compile.flydsl", codes[1])
 
+    @unittest.skipIf(not flydsl_utils.runtime_available(), "FlyDSL runtime unavailable")
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA/ROCm not available")
     @unittest.skipIf(torch.version.hip is None, "requires ROCm")
     def test_flydsl_mxfp8_grouped_mm_tile_parity_e2e(self):
@@ -2078,6 +2223,7 @@ class TestFlyDSLTemplate(TestCase):
             base[:rows].float(), reference[:rows].float(), atol=6e-2, rtol=6e-2
         )
 
+    @unittest.skipIf(not flydsl_utils.runtime_available(), "FlyDSL runtime unavailable")
     def test_flydsl_mxfp8_grouped_mm_row_windows(self):
         """A token dim past the int32 operand limit is split, not truncated."""
         import importlib
@@ -2109,6 +2255,7 @@ class TestFlyDSLTemplate(TestCase):
             covered += rows
         self.assertEqual(covered, total_m)
 
+    @unittest.skipIf(not flydsl_utils.runtime_available(), "FlyDSL runtime unavailable")
     def test_flydsl_mxfp8_grouped_mm_rejects_oversized_weight(self):
         """B is passed whole, so an (E, N, K) past int32 must fail validation."""
         import importlib
@@ -2131,6 +2278,7 @@ class TestFlyDSLTemplate(TestCase):
             module.make_mxfp8_grouped_gemm_param_and_validate(7168, 2048, 32, 256, 256)
         )
 
+    @unittest.skipIf(not flydsl_utils.runtime_available(), "FlyDSL runtime unavailable")
     def test_flydsl_mxfp8_grouped_mm_tile_starvation_follows_cu_count(self):
         """The starvation threshold is the device's CU count, not a constant."""
         import importlib
@@ -2151,6 +2299,7 @@ class TestFlyDSLTemplate(TestCase):
         with mock.patch.object(module, "_current_device_cu_count", return_value=128):
             self.assertEqual(module.pick_tile(m, e, n), (256, 256))
 
+    @unittest.skipIf(not flydsl_utils.runtime_available(), "FlyDSL runtime unavailable")
     def test_flydsl_mxfp8_grouped_mm_refuses_non_gfx950_target(self):
         """gfx942 has no MX support; compiling for it must fail loudly."""
         import importlib
@@ -2266,14 +2415,16 @@ class TestFlyDSLTemplate(TestCase):
                 _maybe_evaluate_static=lambda e: e if e.is_number else None
             ),
         )
-        props = mock.Mock(return_value=SimpleNamespace(multi_processor_count=128))
+        # The reported XCC count wins over the CU-based fallback (128 // 32 = 4).
+        device_props = SimpleNamespace(multi_processor_count=128, xcc_count=2)
+        props = mock.Mock(return_value=device_props)
         with (
             V.set_graph_handler(graph),
             mock.patch.object(
                 mm_grouped, "use_flydsl_gemm_template", return_value=True
             ),
             mock.patch.object(mm_grouped, "is_unaligned", return_value=False),
-            mock.patch("torch.cuda.get_device_properties", props),
+            mock.patch.object(DeviceProperties, "create", props),
         ):
             kwargs = mm_grouped.get_flydsl_mxfp8_wgrad_template_kwargs(
                 mat_a, mat_b, scale_a, scale_b, offs, layout, True
@@ -2288,9 +2439,9 @@ class TestFlyDSLTemplate(TestCase):
         )
         if case in accepted:
             self.assertEqual(
-                kwargs, [{"GEMM_N": n, "GEMM_K": k, "GEMM_G": g, "NUM_XCD": 4}]
+                kwargs, [{"GEMM_N": n, "GEMM_K": k, "GEMM_G": g, "NUM_XCCS": 2}]
             )
-            props.assert_called_once_with(device.index)
+            props.assert_called_once_with(device)
             for operand in operands:
                 operand.freeze_layout_with_exact_strides.assert_called_once_with(
                     operand.get_stride()
@@ -2300,6 +2451,7 @@ class TestFlyDSLTemplate(TestCase):
             for operand in operands:
                 operand.freeze_layout_with_exact_strides.assert_not_called()
 
+    @unittest.skipIf(not flydsl_utils.runtime_available(), "FlyDSL runtime unavailable")
     def test_flydsl_mxfp8_wgrad_launch_checks(self):
         if not flydsl_utils.runtime_available():
             self.skipTest("FlyDSL runtime unavailable")
@@ -2335,6 +2487,7 @@ class TestFlyDSLTemplate(TestCase):
                 )
             compile_.assert_not_called()
 
+    @unittest.skipIf(not flydsl_utils.runtime_available(), "FlyDSL runtime unavailable")
     def test_flydsl_mxfp8_wgrad_template_rejects_mismatched_operands(self):
         if not flydsl_utils.runtime_available():
             self.skipTest("FlyDSL runtime unavailable")
@@ -2370,6 +2523,7 @@ class TestFlyDSLTemplate(TestCase):
         namespace["kernel_main"](mat1, mat2, scale_a, scale_b, offs, output, stream=0)
         launch.assert_called_once()
 
+    @unittest.skipIf(not flydsl_utils.runtime_available(), "FlyDSL runtime unavailable")
     def test_flydsl_mxfp8_wgrad_order(self):
         if not flydsl_utils.runtime_available():
             self.skipTest("FlyDSL runtime unavailable")
@@ -2380,14 +2534,14 @@ class TestFlyDSLTemplate(TestCase):
 
         small = make_mxfp8_wgrad_param(1408, 2048, 8, sc_pair=True)
         self.assertEqual(small.order, "lpt")
-        self.assertEqual((small.xcd_count, small.group_r, small.group_c), (8, 2, 2))
+        self.assertEqual((small.num_xccs, small.group_r, small.group_c), (8, 2, 2))
 
         large = make_mxfp8_wgrad_param(4096, 7168, 32, sc_pair=True)
         self.assertEqual(large.order, "idsel")
-        self.assertEqual((large.xcd_count, large.group_r, large.group_c), (8, 2, 2))
+        self.assertEqual((large.num_xccs, large.group_r, large.group_c), (8, 2, 2))
 
-        partitioned = make_mxfp8_wgrad_param(1408, 2048, 8, sc_pair=True, num_xcd=4)
-        self.assertEqual(partitioned.xcd_count, 4)
+        partitioned = make_mxfp8_wgrad_param(1408, 2048, 8, sc_pair=True, num_xccs=4)
+        self.assertEqual(partitioned.num_xccs, 4)
 
     @_flydsl_mxfp8_wgrad_e2e
     @parametrize(
@@ -2485,6 +2639,7 @@ class TestFlyDSLTemplate(TestCase):
                 result[group].float(), reference[group], atol=6e-2, rtol=6e-2
             )
 
+    @unittest.skipIf(not flydsl_utils.runtime_available(), "FlyDSL runtime unavailable")
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA/ROCm not available")
     @unittest.skipIf(torch.version.hip is None, "requires ROCm")
     def test_flydsl_mxfp8_wgrad_traps_on_invalid_offsets(self):
@@ -2553,7 +2708,7 @@ print("completed")
             get_output=lambda: "output",
             kernel_name="kernel",
         )
-        namespace.update(GEMM_N=256, GEMM_K=384, GEMM_G=2, NUM_XCD=8)
+        namespace.update(GEMM_N=256, GEMM_K=384, GEMM_G=2, NUM_XCCS=8)
         exec(compile(source, "<flydsl wgrad template>", "exec"), namespace)
         return namespace
 
@@ -2633,11 +2788,13 @@ def _scaled_mm_mxfp(
     )
 
 
+@unittest.skipIf(
+    not torch.version.hip or not flydsl_utils.runtime_available(),
+    "requires ROCm and FlyDSL",
+)
 class TestFlyDSLHTIDevice(TestCase):
     def setUp(self):
         super().setUp()
-        if not torch.version.hip or not flydsl_utils.runtime_available():
-            self.skipTest("requires ROCm and FlyDSL")
         if torch.cuda.get_device_properties().gcnArchName.split(":")[0] != "gfx950":
             self.skipTest("requires gfx950")
         torch.manual_seed(2026)
@@ -2703,15 +2860,69 @@ class TestFlyDSLHTIDevice(TestCase):
             msg=f"{bad_launches} of {launches} launches differ from the idle-GPU output",
         )
 
+    @largeTensorTest("2GB", device="cuda")
+    @parametrize("dtype", (torch.bfloat16, torch.float16))
+    def test_hti_main_loop_with_several_workgroups_per_cu(self, device, dtype):
+        import flydsl.compiler as flyc
+        import flydsl.expr as fx
+
+        from torch._inductor.kernel.vendored_templates.flydsl.kernels.gemm_gfx950 import (
+            GEMM_DTYPE_BF16,
+            GEMM_DTYPE_FP16,
+            gemm_gfx950,
+            make_gemm_gfx950_param,
+        )
+
+        # The second wave group runs one barrier behind the first, so the first
+        # group refills B half 0 in the main loop while the second group may
+        # still have reads of it queued. With several of these small
+        # workgroups on each CU, a late read of K tile kt returns K tile kt + 2,
+        # the tile copied into that buffer.
+        # Inputs in {-1, 0, 1} keep every output exact.
+        m = n = 8192
+        k = 1024
+        param = make_gemm_gfx950_param(
+            dtype_id=GEMM_DTYPE_BF16 if dtype == torch.bfloat16 else GEMM_DTYPE_FP16,
+            tile_m=64,
+            tile_n=128,
+            tile_k=64,
+            m_waves=2,
+            n_waves=2,
+            use_half_tile_interleaved=True,
+            a_is_transposed=False,
+            b_is_transposed=True,
+        )
+        a = torch.randint(-1, 2, (m, k), device=device).to(dtype)
+        b = torch.randint(-1, 2, (n, k), device=device).to(dtype).t()
+        expected = (a.double() @ b.double()).to(dtype)
+        out = torch.empty(m, n, device=device, dtype=dtype)
+        args = [flyc.from_torch_tensor(t).mark_layout_dynamic() for t in (out, a, b)]
+        args.extend((param, fx.Stream(torch.cuda.current_stream(device).cuda_stream)))
+        launch = flyc.compile(gemm_gfx950, *args)
+        bad_launches = torch.zeros((), dtype=torch.int64, device=device)
+        launches = 500
+        for _ in range(launches):
+            out.fill_(float("nan"))
+            launch(*args)
+            bad_launches += (out != expected).any()
+        bad_launches = bad_launches.item()
+        self.assertEqual(
+            bad_launches,
+            0,
+            msg=f"{bad_launches} of {launches} launches are not exact",
+        )
+
 
 instantiate_device_type_tests(TestFlyDSLHTIDevice, globals(), only_for="cuda")
 
 
+@unittest.skipIf(
+    not torch.version.hip or not flydsl_utils.runtime_available(),
+    "requires ROCm and FlyDSL",
+)
 class TestFlyDSLMXFPDevice(TestCase):
     def setUp(self):
         super().setUp()
-        if not torch.version.hip or not flydsl_utils.runtime_available():
-            self.skipTest("requires ROCm and FlyDSL")
         if torch.cuda.get_device_properties().gcnArchName.split(":")[0] != "gfx950":
             self.skipTest("requires gfx950")
         torch.manual_seed(2026)

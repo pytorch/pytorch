@@ -1,5 +1,5 @@
-# Skip on windows
-if(WIN32)
+# Skip on windows, except ROCm builds
+if(WIN32 AND NOT USE_ROCM)
   return()
 endif()
 
@@ -9,6 +9,7 @@ set(TORCH_SHIM_TEST_ROOT ${TORCH_ROOT}/test/cpp/shim)
 set(TORCH_SHIM_TEST_SRCS
   ${TORCH_SHIM_TEST_ROOT}/main.cpp
   ${TORCH_SHIM_TEST_ROOT}/test_stable_ivalue.cpp
+  ${TORCH_SHIM_TEST_ROOT}/test_symint.cpp
   ${TORCH_SHIM_TEST_ROOT}/test_pyobject_conversion.cpp
   ${TORCH_SHIM_TEST_ROOT}/test_foreach_copy.cpp
 )
@@ -17,6 +18,7 @@ set(TORCH_SHIM_TEST_SRCS
 if(USE_CUDA)
   list(APPEND TORCH_SHIM_TEST_SRCS
     ${TORCH_SHIM_TEST_ROOT}/test_cuda_graph.cpp
+    ${TORCH_SHIM_TEST_ROOT}/test_cudagraph_manager.cpp
   )
 endif()
 

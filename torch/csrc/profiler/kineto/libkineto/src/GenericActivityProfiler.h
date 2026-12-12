@@ -114,15 +114,17 @@ enum class CorrelationFlowType { Default, User };
 
 class GenericActivityProfiler {
  public:
-  GenericActivityProfiler(bool cpuOnly);
+  GenericActivityProfiler(bool hasDeviceToTrace);
   GenericActivityProfiler(const GenericActivityProfiler&) = delete;
   GenericActivityProfiler& operator=(const GenericActivityProfiler&) = delete;
   GenericActivityProfiler(GenericActivityProfiler&&) = delete;
   GenericActivityProfiler& operator=(GenericActivityProfiler&&) = delete;
   virtual ~GenericActivityProfiler();
 
+  // The GPU tracer keeps its stopped state after a trace ends, so only a
+  // running trace that armed GPU tracing may report it.
   bool isStopped() const {
-    return isGpuCollectionStopped();
+    return gpuTracingArmed_.load() && isGpuCollectionStopped();
   }
 
   // Collect CPU and GPU traces
@@ -293,9 +295,28 @@ class GenericActivityProfiler {
 
  protected:
   // Derived classes should be for a particular device, and should override
-  // these virtual member functions. We provide empty defaults because
-  // GenericActivityProfiler can also be in cpuOnly mode.
+  // these virtual member functions. The defaults do nothing, for a profiler
+  // with no device backend.
   virtual void logGpuVersions() {}
+  // Claims the device tracing library for one trace. Call it before any
+  // other use of the library in that trace, and call releaseGpuTracing()
+  // when the trace is over.
+  // Returns true if the trace may go on to use the library: it is held for
+  // this trace, or there is nothing to hold. True does not promise that
+  // device tracing will work; the library may still turn out to be missing.
+  // Returns false only if the library exists but cannot be used right now.
+  // The caller must then make no other call to these device hooks for that
+  // trace. That does not cover child profilers, which run as usual and may
+  // use the same library. A later trace may succeed.
+  // It should return promptly: the caller may hold a lock that application
+  // threads also take.
+  virtual bool acquireGpuTracing() {
+    return true;
+  }
+  // Gives the device tracing library back at the end of a trace. Call it
+  // exactly once for each acquireGpuTracing() that returned true. It may run
+  // on a different thread from that call.
+  virtual void releaseGpuTracing() {}
   virtual void setMaxGpuBufferSize([[maybe_unused]] int64_t size) {}
   virtual void enableGpuTracing() {}
   virtual void disableGpuTracing() {}
@@ -439,6 +460,21 @@ class GenericActivityProfiler {
 
   void resetTraceData();
 
+  // Whether the current trace asks for the device tracing library: the
+  // profiler has GPU support, which can be lost the first time tracing is
+  // enabled, and the trace config allows device tracing, which can change
+  // with every trace. It does not say whether the trace got the library.
+  bool wantsGpuTracing() const {
+    return deviceTracingLibraryUsable_ && config_ &&
+        config_->deviceTracingEnabled();
+  }
+
+  // Whether the current trace uses the device tracing library: it asks for
+  // it and holds it. False before the trace acquires and after it releases.
+  bool shouldTraceGpu() const {
+    return wantsGpuTracing() && gpuTracingAcquired_;
+  }
+
   void addOverheadSample(profilerOverhead& counter, int64_t overhead) {
     counter.overhead += overhead;
     counter.cntr++;
@@ -485,8 +521,12 @@ class GenericActivityProfiler {
   // the overhead to enable/disable activity tracking
   profilerOverhead setupOverhead_;
 
-  bool cpuOnly_{false};
-  bool gpuOnly_{false};
+  // False when the profiler has no GPU support. See shouldTraceGpu for the
+  // per-trace decision.
+  bool deviceTracingLibraryUsable_{true};
+  // acquireGpuTracing() returned true for the current trace and
+  // releaseGpuTracing() is owed.
+  bool gpuTracingAcquired_{false};
   bool cpuActivityPresent_{false};
   bool gpuActivityPresent_{false};
 
@@ -494,6 +534,9 @@ class GenericActivityProfiler {
   // and resetInternal() — spans arriving outside this window are discarded.
   bool acceptCpuTraces_{false};
   std::atomic<bool> toggleState_{true};
+  // True from configuring a trace that arms GPU tracing until that trace
+  // stops. Atomic because other threads ask whether the trace stopped.
+  std::atomic<bool> gpuTracingArmed_{false};
 
   // ***************************************************************************
   // Below state is shared with external threads.

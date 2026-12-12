@@ -171,6 +171,63 @@ under `torch.compiler.set_stance(force_backend=...)`, resolution happens
 on the first call, so the hook fires -- and a failure surfaces -- from
 the call instead.
 
+## Resetting Backend State
+
+Backends that keep their own state across compilations (e.g. compiled
+kernel caches or device binaries) can clear it on `torch._dynamo.reset()`
+by defining a no-arg `reset` callable on the backend object.
+
+```python
+_kernel_cache = {}
+
+def my_backend(gm, example_inputs):
+    _kernel_cache[id(gm)] = gm.forward
+    return gm.forward
+
+my_backend.reset = _kernel_cache.clear
+
+@torch.compile(backend=my_backend)
+def fn(x):
+    return x + 1
+
+fn(torch.randn(3))
+torch._dynamo.reset()  # calls my_backend.reset()
+```
+
+A class-based backend can define `reset` as a method instead:
+
+```python
+class MyBackend:
+    def __init__(self):
+        self.kernel_cache = {}
+
+    def __call__(self, gm, example_inputs):
+        self.kernel_cache[id(gm)] = gm.forward
+        return gm.forward
+
+    def reset(self):
+        self.kernel_cache.clear()
+
+my_backend = MyBackend()
+
+@torch.compile(backend=my_backend)
+def fn(x):
+    return x + 1
+
+fn(torch.randn(3))
+torch._dynamo.reset()  # calls my_backend.reset()
+```
+
+The hook works whether the backend is passed directly or registered by name
+with `register_backend`. When using `aot_autograd(...)`, set `reset` on the
+object returned by `aot_autograd`, not on the inner `fw_compiler`.
+
+`torch._dynamo.reset()` calls `reset` once for every `torch.compile` call made
+with the backend since the previous reset, so `reset` should be idempotent.
+The hook runs under Dynamo's compile lock, after Dynamo's code caches have been
+cleared. If `reset` raises, the exception propagates out of
+`torch._dynamo.reset()`.
+
 
 ## Examples
 
@@ -286,26 +343,6 @@ output         output  output                   ((mul,),)  {}
 
 The order of the last two graphs is nondeterministic depending
 on which one is encountered first by the just-in-time compiler.
-```
-
-### Speedy Backend
-
-Integrating a custom backend that offers superior performance is also
-easy and we’ll integrate a real one
-with [optimize_for_inference](https://pytorch.org/docs/stable/generated/torch.jit.optimize_for_inference.html):
-
-```python
-def optimize_for_inference_compiler(gm: torch.fx.GraphModule, example_inputs: List[torch.Tensor]):
-    scripted = torch.jit.script(gm)
-    return torch.jit.optimize_for_inference(scripted)
-```
-
-And then you should be able to optimize any existing code with:
-
-```python
-@torch.compile(backend=optimize_for_inference_compiler)
-def code_to_accelerate():
-    ...
 ```
 
 ### Composable Backends

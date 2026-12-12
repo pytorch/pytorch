@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import functools
-import sys
 import threading
 import warnings
 from collections.abc import Sequence
@@ -15,9 +13,14 @@ from torch.cuda._utils import (
     _check_cuda_bindings,
     _cuda_bindings_driver as _drv,
     _cuda_bindings_runtime as _rt,
-    _ensure_cuda_bindings_version,
+    _ensure_green_context_supported,
+    _ensure_locality_supported,
+    _ensure_resource_partitioning_supported,
+    _ensure_supplemental_sms_supported,
+    _get_cuda_device_attribute,
     _get_cuda_library,
-    _HAS_CUDA_BINDINGS,
+    _is_locality_software_supported,
+    _query_cuda_device_attribute,
 )
 
 
@@ -25,6 +28,7 @@ __all__ = [
     "GreenContext",
     "SMPartition",
     "get_num_locality_domains",
+    "get_num_sms_per_locality_domain",
     "is_localization_supported",
 ]
 
@@ -42,74 +46,10 @@ _CONTEXT_STACK_DEPRECATION = (
 )
 
 
-# note: this can safely be cached in a process/thread because
-# the driver version cannot change during the lifetime of a process
-@functools.cache
-def _get_driver_version() -> int:
-    # Loading cuda.bindings' driver dispatch alongside NVML can break CUDA after fork.
-    try:
-        driver = _get_cuda_library()
-    except OSError as e:
-        raise RuntimeError(f"CUDA driver library could not be loaded: {e}") from e
-    version = c_int()
-    _check_cuda(driver.cuDriverGetVersion(byref(version)))
-    return version.value
-
-
-def _ensure_cuda_version(version: int, message: str) -> None:
-    if _get_driver_version() < version:
-        raise RuntimeError(message)
-    _ensure_cuda_bindings_version(version, message)
-
-
-def _ensure_supported() -> None:
-    if torch.version.cuda is None or torch.version.hip is not None:
-        raise RuntimeError("Green Context is only supported on Nvidia CUDA")
-    if sys.platform == "win32":
-        raise RuntimeError("Green Context is not supported on Windows")
-    if not _HAS_CUDA_BINDINGS:
-        raise RuntimeError("GreenContext requires the cuda.bindings package")
-    _ensure_cuda_version(
-        12080, "Green Context requires CUDA driver and cuda.bindings 12.8+"
-    )
-
-
-def _ensure_workqueue_supported() -> None:
-    _ensure_cuda_version(
-        13010, "Workqueue configuration requires CUDA driver and cuda.bindings 13.1+"
-    )
-
-
-def _ensure_locality_supported() -> None:
-    message = "Locality domains require CUDA driver and cuda.bindings 13.4+"
-    _ensure_cuda_version(13040, message)
-
-
-def _is_locality_software_supported() -> bool:
-    if (
-        torch.version.cuda is None
-        or torch.version.hip is not None
-        or sys.platform == "win32"
-        or not _HAS_CUDA_BINDINGS
-    ):
-        return False
-    if _get_driver_version() < 13040:
-        return False
-    try:
-        _ensure_cuda_bindings_version(13040, "Locality domains require bindings 13.4+")
-    except RuntimeError:
-        return False
-    return True
-
-
 def _get_locality_domain_count(device: int) -> int:
-    count = c_int()
     # pyrefly: ignore [missing-attribute]
     attribute = _drv.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_LOCALITY_DOMAIN_COUNT
-    _check_cuda(
-        _get_cuda_library().cuDeviceGetAttribute(byref(count), attribute.value, device)
-    )
-    return count.value
+    return _get_cuda_device_attribute(device, attribute.value)
 
 
 def get_num_locality_domains(device_id: int | None = None) -> int:
@@ -127,13 +67,33 @@ def get_num_locality_domains(device_id: int | None = None) -> int:
     """
     if not _is_locality_software_supported():
         return 1
-    if device_id is None:
-        device_id = torch.cuda.current_device()
-    driver = _get_cuda_library()
-    _check_cuda(driver.cuInit(0))
-    device = c_int()
-    _check_cuda(driver.cuDeviceGet(byref(device), device_id))
-    return _get_locality_domain_count(device.value)
+    # pyrefly: ignore [missing-attribute]
+    attribute = _drv.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_LOCALITY_DOMAIN_COUNT
+    return _query_cuda_device_attribute(device_id, attribute.value)
+
+
+def get_num_sms_per_locality_domain(device_id: int | None = None) -> int:
+    r"""Return CUDA's nominal SM count per locality domain, excluding supplemental SMs.
+
+    Requires CUDA driver and bindings 13.4+. Raises when the required software
+    is unavailable rather than returning an inferred SM count. Supplemental SMs
+    can increase the size of individual domain partitions beyond this count.
+
+    Initializes the CUDA driver. With an explicit ``device_id``, does not create
+    a context or initialize PyTorch CUDA state. Invalid devices and failed queries
+    raise. Driver initialization can prevent CUDA use in subsequently forked children.
+
+    Args:
+        device_id (int, optional): Device index. When ``None``, uses the current
+            PyTorch device, initializing PyTorch CUDA state if necessary.
+    """
+    _ensure_green_context_supported()
+    _ensure_locality_supported()
+    attribute = (
+        # pyrefly: ignore [missing-attribute]
+        _drv.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_LOCALITY_DOMAIN_MULTIPROCESSOR_COUNT
+    )
+    return _query_cuda_device_attribute(device_id, attribute.value)
 
 
 def is_localization_supported(device_id: int | None = None) -> bool:
@@ -296,7 +256,7 @@ class SMPartition:
         Initializes the CUDA driver. If ``device_id`` is omitted, uses the
         current PyTorch device, initializing PyTorch CUDA state if necessary.
         """
-        _ensure_supported()
+        _ensure_green_context_supported()
         if device_id is None:
             device_id = torch.cuda.current_device()
         _check_cuda_bindings(_drv.cuInit(0))  # pyrefly: ignore [missing-attribute]
@@ -349,6 +309,7 @@ class SMPartition:
         preferred_coscheduled_sm_count: int | Sequence[int] = 0,
         backfill: bool | Sequence[bool] = False,
         locality_domain_ids: int | None | Sequence[int | None] = None,
+        include_supplemental_sms: bool | Sequence[bool] = False,
     ) -> tuple[tuple[SMPartition, ...], SMPartition | None]:
         r"""Split this resource into disjoint groups and an optional remainder.
 
@@ -374,6 +335,14 @@ class SMPartition:
                 Select SMs from these locality domains during splitting. ``None``
                 leaves locality unconstrained. Requires CUDA driver and bindings
                 13.4+ when any domain is specified. Default: ``None``.
+            include_supplemental_sms (bool or sequence of bool, optional): Allow
+                selection of additional SMs that CUDA attributes to the selected
+                locality domain, beyond the nominal count returned by
+                :func:`get_num_sms_per_locality_domain`. ``True`` entries require
+                a non-``None`` domain ID for the same group and CUDA driver and
+                bindings 13.5+. Positive ``num_sms`` still limits the group size.
+                This option does not balance counts across domains. Selection
+                outside the domain still requires ``backfill``. Default: ``False``.
 
         Each option can be a scalar or a sequence. All sequences must have the
         same nonzero length; scalars are broadcast to that length. If every
@@ -403,14 +372,14 @@ class SMPartition:
             ...     num_sms=4, coscheduled_sm_count=2
             ... )
         """
-        message = "SM splitting requires CUDA driver and cuda.bindings 13.1+"
-        _ensure_cuda_version(13010, message)
+        _ensure_resource_partitioning_supported()
         options = {
             "num_sms": num_sms,
             "coscheduled_sm_count": coscheduled_sm_count,
             "preferred_coscheduled_sm_count": preferred_coscheduled_sm_count,
             "backfill": backfill,
             "locality_domain_ids": locality_domain_ids,
+            "include_supplemental_sms": include_supplemental_sms,
         }
         sequences = {
             name: tuple(value)
@@ -432,6 +401,15 @@ class SMPartition:
         preferred = values["preferred_coscheduled_sm_count"]
         backfills = values["backfill"]
         domains = values["locality_domain_ids"]
+        supplemental = values["include_supplemental_sms"]
+        if any(not isinstance(value, bool) for value in supplemental):
+            raise ValueError("include_supplemental_sms entries must be bool values")
+        if any(
+            include and domain is None for include, domain in zip(supplemental, domains)
+        ):
+            raise ValueError("include_supplemental_sms requires locality_domain_ids")
+        if any(supplemental):
+            _ensure_supplemental_sms_supported()
         num_domains = None
         for domain in domains:
             if domain is None:
@@ -483,6 +461,11 @@ class SMPartition:
                     _drv.CUdevSmResourceGroup_flags.CU_DEV_SM_RESOURCE_GROUP_LOCALITY_DOMAIN_ID
                 )
                 param.localityDomainId = domains[index]
+            if supplemental[index]:
+                param.flags |= (
+                    # pyrefly: ignore [missing-attribute]
+                    _drv.CUdevSmResourceGroup_flags.CU_DEV_SM_RESOURCE_GROUP_LOCALITY_DOMAIN_SUPPLEMENTAL_SMS
+                )
             params.append(param)
         resources, remainder = _check_cuda_bindings(
             # pyrefly: ignore [missing-attribute]
@@ -556,11 +539,11 @@ class GreenContext:
         self._device_id = None
         self._green_ctx = None
         self._context = None
-        _ensure_supported()
+        _ensure_green_context_supported()
 
         scope_value = _parse_workqueue_scope(workqueue_scope)
         if scope_value is not None:
-            _ensure_workqueue_supported()
+            _ensure_resource_partitioning_supported()
 
         if sm_partition is not None and not isinstance(sm_partition, SMPartition):
             raise TypeError("sm_partition must be an SMPartition")
@@ -700,6 +683,7 @@ class GreenContext:
         preferred_coscheduled_sm_count: int | Sequence[int] = 0,
         backfill: bool | Sequence[bool] = False,
         locality_domain_ids: int | None | Sequence[int | None] = None,
+        include_supplemental_sms: bool | Sequence[bool] = False,
         workqueue_scope: str | None = None,
         workqueue_concurrency_limit: int | None = None,
         device_id: int | None = None,
@@ -724,6 +708,7 @@ class GreenContext:
             preferred_coscheduled_sm_count=preferred_coscheduled_sm_count,
             backfill=backfill,
             locality_domain_ids=locality_domain_ids,
+            include_supplemental_sms=include_supplemental_sms,
         )
         return tuple(
             GreenContext(
@@ -806,8 +791,8 @@ class GreenContext:
             device_id (int, optional): The device index to query. When
                 ``None``, the current device is used.
         """
-        _ensure_supported()
-        _ensure_workqueue_supported()
+        _ensure_green_context_supported()
+        _ensure_resource_partitioning_supported()
         if device_id is None:
             device_id = torch.cuda.current_device()
 

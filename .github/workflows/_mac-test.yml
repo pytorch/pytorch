@@ -70,6 +70,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
     env:
+      CPP_FAKETENSOR: ${{ matrix.fake_tensor == 'cpp' && '1' || '0' }}
       GIT_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
       BUILD_ENVIRONMENT: ${{ inputs.build-environment }}
       TEST_CONFIG: ${{ matrix.config }}
@@ -233,13 +234,6 @@ jobs:
         if: always() && steps.test.conclusion
         run: |
           cat test/**/*_toprint.log || true
-
-      - name: Run OP benchmark
-        shell: bash
-        if: ${{ contains(steps.get-job-id.outputs.job-name, 'mps') }}
-        run: |
-          python3 test/bench_mps_ops.py
-
 
       - name: Stop monitoring script
         if: ${{ always() && steps.monitor-script.outputs.monitor-script-pid }}

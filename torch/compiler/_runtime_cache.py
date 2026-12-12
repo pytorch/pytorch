@@ -332,24 +332,32 @@ def load_triton_kernel(key: str) -> CachingAutotuner | None:
 
 
 def _load_frozen_triton_kernel(key: str, payload: bytes) -> CachingAutotuner:
-    from torch._inductor.runtime.triton_heuristics import StaticTritonCompileResult
     from torch._inductor.triton_bundler import StaticallyLaunchedAutotuner
 
     record = pickle.loads(payload)
     if not isinstance(record, StaticallyLaunchedAutotuner) or record.cache_key != key:
         raise RuntimeError("Invalid Inductor Triton source identity")
     kernel = record.kernel
-    if len(kernel.compile_results) != 1 or not isinstance(
-        kernel.compile_results[0], StaticTritonCompileResult
-    ):
+    if not kernel.is_statically_launchable():
         raise RuntimeError(
-            "Inductor Triton runtime artifact has no selected static kernel"
+            "Inductor Triton runtime artifact has a kernel that is not static"
         )
-    result = kernel.compile_results[0]
     kernel.restore_after_unpickle(old_values=None)
+    tunes = any(plugin.tunes_prebuilt_launchers(kernel) for plugin in kernel._plugins)
+    if len(kernel.compile_results) > 1 and not tunes:
+        # No plugin in this process chooses between the candidates, so keep the
+        # first.
+        log.warning(
+            "precompile serves %s with the first of its %d frozen candidate configs: "
+            "no autotuner plugin in this process tunes prebuilt launchers",
+            record.kernel_name,
+            len(kernel.compile_results),
+        )
+        kernel.compile_results = kernel.compile_results[:1]
     with kernel.lock:
-        result.reload_cubin_path()
-        # The artifact already selected its config. Rechecking local tuning caches
+        for result in kernel.compile_results:
+            result.reload_cubin_path()
+        # Only the frozen candidates are served. Rechecking local tuning caches
         # or running precompile can introduce new rblock/coordesc candidates.
         kernel._make_launchers()
     return kernel
@@ -364,6 +372,40 @@ class _UnresolvedTritonExport(RuntimeError):
             "every Triton kernel the serving process needs inside the capture block.\n"
             + json.dumps(self.report, sort_keys=True)
         )
+
+
+def _incrementally_tuning(kernel: CachingAutotuner) -> bool:
+    """Whether a plugin, such as incremental autotuning, has yet to choose
+    among this kernel's candidates.
+
+    The plugin empties ``launchers`` while it times candidates on real
+    launches, so such a kernel has every static candidate but no launcher. A
+    kernel no captured call launched still has a launcher per candidate, and
+    counts when a plugin would tune them in the serving process.
+    """
+    if not kernel.is_statically_launchable():
+        return False
+    if not kernel.launchers:
+        return any(plugin.holds_candidates(kernel) for plugin in kernel._plugins)
+    return len(kernel.launchers) > 1 and any(
+        plugin.tunes_prebuilt_launchers(kernel) for plugin in kernel._plugins
+    )
+
+
+def _left_untuned(kernel: CachingAutotuner) -> bool:
+    """Whether no captured call launched this kernel and its plugin declines it.
+
+    A capture that leaves tuning to a plugin does not tune while it compiles,
+    so a kernel the plugin does not cover is tuned by its first captured
+    launch. One no captured call launched still has a launcher per candidate
+    and freezes the first: no launch says which is fastest.
+    """
+    return (
+        kernel.is_statically_launchable()
+        and len(kernel.launchers) > 1
+        and bool(kernel._plugins)
+        and not _incrementally_tuning(kernel)
+    )
 
 
 def _triton_export_rejection(kernel: CachingAutotuner) -> str | None:
@@ -444,44 +486,74 @@ def _retain_cubin(result: StaticTritonCompileResult) -> None:
             static_kernel.cubin_raw = f.read()
 
 
-def _freeze_triton_kernel(key: str, instances: list[CachingAutotuner]) -> bytes:
+def _freeze_triton_kernel(
+    key: str, instances: list[CachingAutotuner], *, tunes_at_replay: bool = False
+) -> tuple[bytes, bool, bool]:
+    """Freeze a Triton source, and say whether it was mid incremental tuning and
+    whether it was left untuned.
+
+    Only a capture that ``tunes_at_replay`` freezes a kernel left untuned (see
+    _left_untuned); any other refuses it.
+    """
     from torch._inductor.runtime.triton_heuristics import StaticTritonCompileResult
     from torch._inductor.triton_bundler import StaticallyLaunchedAutotuner
 
     rejected: list[dict[str, object]] = []
-    # Rendering can create an unexecuted instance of an already warmed source.
-    for kernel in sorted(instances, key=lambda k: k._cached_launcher is None):
+    # Rendering can create an unexecuted instance of an already warmed source,
+    # and an instance that finished tuning beats one still being tuned.
+    for kernel in sorted(
+        instances, key=lambda k: (_incrementally_tuning(k), k._cached_launcher is None)
+    ):
         with kernel.lock:
-            reason = _triton_export_rejection(kernel)
+            tuning = _incrementally_tuning(kernel)
+            untuned = tunes_at_replay and _left_untuned(kernel)
+            reason = None if tuning or untuned else _triton_export_rejection(kernel)
             if reason is not None:
                 rejected.append(_triton_export_diagnostic(kernel, reason))
                 continue
-            result = cast(
-                StaticTritonCompileResult, kernel.launchers[0]._compile_result
-            )
+            if tuning:
+                # Freezing one config would serve an arbitrary untuned config
+                # for the rest of training; ship every candidate so serving
+                # can finish the tuning on its real launches.
+                results = list(kernel.compile_results)
+            else:
+                results = [kernel.launchers[0]._compile_result]
             # run() reads the live kernel's launchers without taking its lock, so
             # freeze a copy and leave the live kernel untouched.
             saved = type(kernel).__new__(type(kernel))
             saved.__dict__.update(kernel.__dict__)
             saved.fn = _detached_copy(kernel.fn)
-            saved_result = copy.copy(result)
-            saved_result.kernel = copy.copy(result.kernel)
+            saved_results = []
+            for result in results:
+                saved_result = copy.copy(cast(StaticTritonCompileResult, result))
+                saved_result.kernel = copy.copy(saved_result.kernel)
+                saved_results.append(saved_result)
         saved.prepare_for_pickle()
-        saved.compile_results = [saved_result]
+        saved.compile_results = saved_results
         saved._reload_kernel = None
+        if untuned:
+            name = saved.inductor_meta.get("kernel_name", "unknown_kernel")
+            log.debug("precompile froze %s with its first candidate config", name)
+        if tuning or untuned:
+            # Serving must not tune (and so compile) new configs.
+            saved.inductor_meta = {
+                **saved.inductor_meta,
+                "coordinate_descent_tuning": False,
+                "combo_tuning_groups": None,
+            }
         try:
-            _retain_cubin(saved_result)
+            for saved_result in saved_results:
+                _retain_cubin(saved_result)
         except (OSError, RuntimeError) as exc:
             with kernel.lock:
                 diagnostic = _triton_export_diagnostic(kernel, "cubin_unavailable")
             diagnostic["error"] = str(exc)
             rejected.append(diagnostic)
             continue
-        return pickle.dumps(
-            StaticallyLaunchedAutotuner(
-                key, saved.inductor_meta.get("kernel_name", "unknown_kernel"), saved
-            )
+        record = StaticallyLaunchedAutotuner(
+            key, saved.inductor_meta.get("kernel_name", "unknown_kernel"), saved
         )
+        return pickle.dumps(record), tuning, untuned
     kernel_name = instances[0].inductor_meta.get("kernel_name")
     raise _UnresolvedTritonExport(
         [
@@ -634,14 +706,21 @@ def capture_scope() -> Iterator[None]:
                     _capture = None
 
 
-def _freeze_triton_kernels(kernels: dict[str, list[CachingAutotuner]]) -> bytes:
+def _freeze_triton_kernels(
+    kernels: dict[str, list[CachingAutotuner]], *, tunes_at_replay: bool = False
+) -> bytes:
     from torch._logging import trace_structured
 
     static_kernels: dict[str, bytes] = {}
     rejected_sources: list[dict[str, object]] = []
+    tuning = untuned = 0
     for key, instances in kernels.items():
         try:
-            static_kernels[key] = _freeze_triton_kernel(key, instances)
+            static_kernels[key], mid_tuning, left_untuned = _freeze_triton_kernel(
+                key, instances, tunes_at_replay=tunes_at_replay
+            )
+            tuning += mid_tuning
+            untuned += left_untuned
         except _UnresolvedTritonExport as exc:
             rejected_sources.extend(exc.sources)
     if rejected_sources:
@@ -657,6 +736,22 @@ def _freeze_triton_kernels(kernels: dict[str, list[CachingAutotuner]]) -> bytes:
             record_logging_overhead=False,
         )
         raise error
+    if tuning:
+        log.warning(
+            "precompile froze %d of %d Triton sources mid tuning, with every candidate "
+            "config and with coordinate descent and combo tuning off; a plugin that "
+            "tunes prebuilt launchers finishes the tuning in serving",
+            tuning,
+            len(kernels),
+        )
+    if untuned:
+        log.warning(
+            "precompile froze %d of %d Triton sources with their first candidate "
+            "config: no captured call launched them and no autotuner plugin tunes "
+            "them in serving",
+            untuned,
+            len(kernels),
+        )
     return pickle.dumps(static_kernels)
 
 
@@ -668,7 +763,10 @@ def _current_root(cache: ModuleType) -> str | None:
 
 
 def freeze_runtime_cache(
-    snapshot: Callable[[], bytes | None], write: Callable[[bytes | None], None]
+    snapshot: Callable[[], bytes | None],
+    write: Callable[[bytes | None], None],
+    *,
+    tunes_at_replay: bool = False,
 ) -> None:
     """Freeze the scope's static Triton kernels, C++ kernel binaries and Triton
     JIT cache into the cache artifact and pass it to ``write``.
@@ -676,8 +774,10 @@ def freeze_runtime_cache(
     Every recorded C++ kernel is built before ``snapshot`` renders the
     artifact; every graph compile already waited on its own Triton kernels. A
     kernel that cannot be frozen raises, since precompile.load could not serve
-    it without compiling. The caller must stop compiling before calling this: a
-    kernel compiled on another thread meanwhile is neither waited on nor frozen.
+    it without compiling; a capture that ``tunes_at_replay`` freezes the first
+    candidate of one left untuned instead (see _left_untuned). The caller must
+    stop compiling before calling this: a kernel compiled on another thread
+    meanwhile is neither waited on nor frozen.
     """
     owner = _active_capture()
     if owner is None:
@@ -712,7 +812,9 @@ def freeze_runtime_cache(
         with _capture_lock:
             kernels = {key: list(found) for key, found in owner.triton_kernels.items()}
             cpp_kernels = {key: path for key, (path, _) in owner.cpp_kernels.items()}
-        static_payload = _freeze_triton_kernels(kernels)
+        static_payload = _freeze_triton_kernels(
+            kernels, tunes_at_replay=tunes_at_replay
+        )
         cpp_payload = _freeze_cpp_kernels(cpp_kernels)
         if cache is not None:
             payload = cache.export_runtime_cache(context=_runtime_context())

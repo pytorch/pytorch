@@ -64,7 +64,7 @@ std::vector<std::shared_ptr<LoggerCollector>> ActivityProfilerController::
 
 ActivityProfilerController::ActivityProfilerController(
     ConfigLoader& configLoader,
-    bool cpuOnly)
+    bool hasDeviceToTrace)
     : configLoader_(configLoader) {
   // Initialize ChromeTraceBaseTime first of all.
   ChromeTraceBaseTime::singleton().init();
@@ -82,14 +82,14 @@ ActivityProfilerController::ActivityProfilerController(
 
 #if defined(HAS_CUPTI)
   profiler_ = std::make_unique<CuptiActivityProfiler>(
-      CuptiActivityApi::singleton(), cpuOnly);
+      CuptiActivityApi::singleton(), hasDeviceToTrace);
 #elif defined(HAS_ROCTRACER)
   profiler_ = std::make_unique<RocmActivityProfiler>(
-      RocprofActivityApi::singleton(), cpuOnly);
+      RocprofActivityApi::singleton(), hasDeviceToTrace);
 #else
   // CPU-only profiling without any GPU backends is handled
   // directly by the GenericActivityProfiler.
-  profiler_ = std::make_unique<GenericActivityProfiler>(cpuOnly);
+  profiler_ = std::make_unique<GenericActivityProfiler>(hasDeviceToTrace);
 #endif
 
   syncHandler_ = std::make_unique<SyncActivityProfilerHandler>(*profiler_);
@@ -241,6 +241,9 @@ void ActivityProfilerController::syncPrepareTrace(const Config& config) {
 void ActivityProfilerController::syncToggleCollectionDynamic(
     const bool enable) {
   syncHandler_->toggleCollectionDynamic(enable);
+}
+void ActivityProfilerController::syncStopCollection() {
+  syncHandler_->stopCollection();
 }
 void ActivityProfilerController::syncStartTrace() {
   syncHandler_->startTrace();
