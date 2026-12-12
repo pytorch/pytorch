@@ -96,7 +96,7 @@ from torch.fx.experimental.symbolic_shapes import GuardOnDataDependentSymNode, S
 from torch.nn.attention.flex_attention import flex_attention
 from torch.nn.utils.rnn import PackedSequence
 from torch.testing import FileCheck
-from torch.testing._internal.common_cuda import SM80OrLater, tf32_off
+from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_BF16, tf32_off
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     onlyAccelerator,
@@ -1580,8 +1580,7 @@ def forward(self, primals_1):
         inp = torch.randn(4)
         self.assertEqual(f(inp), f_compiled(inp))
 
-    def test_sparse_csr_creation_requires_grad_errors(self):
-        # AOTAutograd without dynamo gives bogus 0-sized grad, see #196450
+    def test_sparse_csr_creation_requires_grad(self):
         def f(v):
             crow = torch.tensor([0, 2, 4])
             col = torch.tensor([0, 1, 0, 1])
@@ -1589,11 +1588,9 @@ def forward(self, primals_1):
             return a.to_dense().sum()
 
         f_compiled = aot_function(f, nop)
-        with self.assertRaisesRegex(
-            RuntimeError,
-            r"invalid gradient at index 0 - got \[0\] but expected shape compatible with \[4\]",
-        ):
-            f_compiled(torch.randn(4, requires_grad=True))
+        inp = torch.randn(4, requires_grad=True)
+        f_compiled(inp).backward()
+        self.assertEqual(inp.grad, torch.ones(4))
 
     # https://github.com/pytorch/pytorch/issues/93363
     def test_mutates_input_noncontiguous(self):
@@ -3109,6 +3106,56 @@ def forward(self, primals_1):
     return (view, transpose, transpose_1, mul)""",
         )
 
+    def test_output_input_view_created_under_no_grad(self):
+        def f(x):
+            with torch.no_grad():
+                view = x[1:]
+            return view, x[1:], x * 2
+
+        x = torch.arange(1.0, 5.0, requires_grad=True)
+        view, grad_view, y = torch.compile(f, backend="aot_eager", fullgraph=True)(x)
+        self.assertTrue(view.requires_grad)
+        self.assertTrue(view.is_leaf)
+        self.assertIsNone(view.grad_fn)
+        self.assertIs(view._base, x)
+
+        (view.sum() + grad_view.sum() + y.sum()).backward()
+        self.assertEqual(x.grad, torch.tensor([2.0, 3.0, 3.0, 3.0]))
+
+    @parametrize("return_base", [False, True])
+    def test_intermediate_views_created_under_no_grad(self, return_base):
+        def f(x):
+            y = x * 2
+            with torch.no_grad():
+                first = y[1:]
+                second = y[:-1]
+            return first, second, y if return_base else y[:1]
+
+        def run(fn):
+            x = torch.arange(1.0, 5.0, requires_grad=True)
+            first, second, grad_out = fn(x)
+            self.assertIsNone(first.grad_fn)
+            self.assertIsNone(second.grad_fn)
+            self.assertTrue(first.requires_grad)
+            self.assertTrue(second.requires_grad)
+            self.assertIs(first._base, second._base)
+            self.assertIs(first._base, grad_out if return_base else grad_out._base)
+            (first.sum() + second.sum() + grad_out.sum()).backward()
+            return first, second, grad_out, x.grad
+
+        expected = run(f)
+        compiled = torch.compile(f, backend="aot_eager", fullgraph=True)
+        self.assertEqual(run(compiled), expected)
+
+    def test_input_view_replay_after_no_grad_first_call(self):
+        compiled = aot_function(lambda x: x.t(), nop)
+        x = torch.randn(2, 3, requires_grad=True)
+        with torch.no_grad():
+            compiled(x)
+        with torch.enable_grad():
+            compiled(x).sum().backward()
+        self.assertEqual(x.grad, torch.ones_like(x))
+
     def test_output_all_alias_types(self):
         # There are 3 types of aliasing that require us to return metadata in the compiled fw:
         # (1) outputs that are views of inputs
@@ -3757,6 +3804,113 @@ def forward(self, add, tangents_1):
             torch.autograd.grad(loss, inp_x, create_graph=True)
         # Not checking equality of ref and x as Exception is expected
 
+    # With the tokens unlifted, the forward graph has no token placeholder.
+    @functorch_config.patch(unlift_effect_tokens=False)
+    def test_backward_mutation_saved_input_effect_tokens(self):
+        # The forward saves the caller's buf, found by its index in the runtime
+        # args, which leave out the effect token of torch.linalg.inv.
+        class Fn(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x, buf):
+                ctx.save_for_backward(buf)
+                return x * 2 + buf.sum()
+
+            @staticmethod
+            def backward(ctx, grad):
+                (buf,) = ctx.saved_tensors
+                buf.add_(1)
+                return grad * 2, None
+
+        def fn(m, x, buf):
+            return Fn.apply(x, buf) + torch.linalg.inv(m).sum()
+
+        def make_inputs():
+            x = torch.ones(4, requires_grad=True)
+            return torch.eye(2) * 2, x, torch.zeros(4)
+
+        fw_graphs = []
+
+        def fw_compiler(gm, example_inputs):
+            fw_graphs.append(gm)
+            return make_boxed_func(gm)
+
+        compiled_fn = aot_function(fn, fw_compiler=fw_compiler, bw_compiler=nop)
+        ref_args, args = make_inputs(), make_inputs()
+        fn(*ref_args).sum().backward()
+        compiled_fn(*args).sum().backward()
+        self.assertEqual(ref_args, args)
+        self.assertEqual(ref_args[1].grad, args[1].grad)
+        with_effects = fw_graphs[0].graph.find_nodes(
+            op="call_function", target=torch.ops.higher_order.with_effects
+        )
+        self.assertTrue(with_effects)
+
+    @parametrize("buf_last", [False, True])
+    def test_backward_mutation_saved_input_after_subclass_input(self, buf_last):
+        # The forward graph's inputs are the unwrapped TwoTensor, while the
+        # caller's buf is found among the forward's args, where it is still
+        # wrapped.
+        class Fn(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x, buf):
+                ctx.save_for_backward(buf)
+                return x * 2 + buf.sum()
+
+            @staticmethod
+            def backward(ctx, grad):
+                (buf,) = ctx.saved_tensors
+                buf.add_(1)
+                return grad * 2, None
+
+        def fn(*args):
+            tt, buf, c = (args[0], args[2], args[1]) if buf_last else args
+            return Fn.apply(tt, buf).sum() + c.sum()
+
+        def make_inputs():
+            tt = TwoTensor(torch.ones(4), torch.ones(4)).requires_grad_()
+            buf, c = torch.zeros(4), torch.full((4,), 5.0)
+            return (tt, c, buf) if buf_last else (tt, buf, c)
+
+        compiled_fn = aot_function(fn, nop)
+        ref_args, args = make_inputs(), make_inputs()
+        fn(*ref_args).backward()
+        compiled_fn(*args).backward()
+        self.assertEqual(ref_args[1:], args[1:])
+        self.assertEqual(ref_args[0].grad, args[0].grad)
+
+    def test_backward_mutation_saved_input_recorded(self):
+        # Without cudagraphs the forward saves the same tensor either way, so
+        # check the metadata that makes it save the caller's buf.
+        from torch._dynamo.backends.common import aot_autograd
+
+        class Fn(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x, buf):
+                ctx.save_for_backward(buf)
+                return x * 2 + buf.sum()
+
+            @staticmethod
+            def backward(ctx, grad):
+                (buf,) = ctx.saved_tensors
+                buf.add_(1)
+                return grad * 2, None
+
+        def fn(x, buf):
+            return Fn.apply(x, buf)
+
+        recorded = []
+
+        def fw_compiler(gm, example_inputs):
+            metadata = torch._guards.TracingContext.get().fw_metadata
+            recorded.append(dict(metadata.saved_tensor_inputs_mutated_in_bw))
+            return gm
+
+        backend = aot_autograd(fw_compiler=fw_compiler, bw_compiler=lambda gm, _: gm)
+        x = torch.ones(4, requires_grad=True)
+        torch.compile(fn, backend=backend)(x, torch.zeros(4)).sum().backward()
+        # buf is the only saved tensor, and the second arg.
+        self.assertEqual(recorded, [{0: 1}])
+
     # Partially addresses https://github.com/pytorch/pytorch/issues/106457
     def test_input_mutation_false_aliasing(self):
         def f(a, b):
@@ -4049,6 +4203,30 @@ def forward(self, primals_1):
     add_1 = torch.ops.aten.add.Tensor(as_strided_2, as_strided_5);  as_strided_2 = as_strided_5 = None
     return (as_strided_scatter, add_1)""",
         )
+
+    def test_input_mutation_aliases_other_input_effect_tokens(self):
+        # torch.linalg.inv runs the effectful aten::_linalg_check_errors, so the
+        # synthetic-base metadata has to keep the effect token.
+        def f(a, b, m):
+            a.add_(1)
+            return a + b + torch.linalg.inv(m).sum()
+
+        def inp_callable(req_grad):
+            base = torch.ones(4, 2, requires_grad=req_grad)
+            x = base.add(1)
+            return [base], [x[0], x[0], torch.eye(2) * 2]
+
+        self.verify_aot_autograd(
+            f, partial(inp_callable, req_grad=False), test_mutation=True
+        )
+        fw_graph = self.verify_aot_autograd(
+            f, partial(inp_callable, req_grad=True), test_mutation=True
+        )
+        # The graph threads an effect token and writes a and b back through
+        # their synthetic base.
+        targets = {n.target for n in fw_graph.graph.nodes}
+        self.assertIn(torch.ops.higher_order.with_effects, targets)
+        self.assertIn(torch.ops.aten.as_strided_scatter.default, targets)
 
     def test_input_mutation_aliases_other_input2(self):
         def f(a, b):
@@ -13964,6 +14142,25 @@ class TestAOTModuleSimplifiedDevice(AOTTestCase):
 
             self.assertEqual(ref_x.grad, x.grad)
 
+    @patch("torch._functorch.config.guess_tangent_strides_as_outputs", True)
+    def test_overlapping_output_unfold_tangent(self, device):
+        # https://github.com/pytorch/pytorch/issues/207881
+        # An unfold output has overlapping strides, so the incoming
+        # gradient cannot be coerced into the output's strides.
+        def fn(x):
+            return (2 * x).unfold(0, 2, 1)
+
+        x = torch.zeros(3, device=device, requires_grad=True)
+        weights = torch.tensor([[1.0, 2.0], [3.0, 4.0]], device=device)
+
+        ref_grad = torch.autograd.grad(fn(x), x, weights)[0]
+
+        x2 = torch.zeros(3, device=device, requires_grad=True)
+        comp_fn = torch.compile(fn, backend="aot_eager")
+        grad = torch.autograd.grad(comp_fn(x2), x2, weights)[0]
+
+        self.assertEqual(ref_grad, grad)
+
     @onlyAccelerator
     @patch("torch._functorch.config.guess_tangent_strides_as_outputs", True)
     def test_flex_attn_noncontiguous_tangents(self, device):
@@ -14071,7 +14268,7 @@ class TestAOTModuleSimplifiedDevice(AOTTestCase):
             self.assertEqual(ref_x_grad, x_grad, atol=1e-2, rtol=1e-2)
 
     @onlyAccelerator
-    @skipCUDAIf(not SM80OrLater, "bfloat16, float8")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "bfloat16, float8")
     @parametrize("saved_tensors_hooks_filtering_mode", ["donated", "no_static", "all"])
     def test_saved_tensors_hooks_base(self, device, saved_tensors_hooks_filtering_mode):
         with patch(
@@ -14220,7 +14417,7 @@ class TestAOTModuleSimplifiedDevice(AOTTestCase):
                 # )
 
     @onlyAccelerator
-    @skipCUDAIf(not SM80OrLater, "bfloat16, float8")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "bfloat16, float8")
     def test_saved_tensors_hooks_params(self, device):
         with torch.library._scoped_library("_test_aotdispatch_lib", "FRAGMENT") as lib:
             logged_shapes = []
@@ -14342,7 +14539,7 @@ class TestAOTModuleSimplifiedDevice(AOTTestCase):
                 self.assertTrue(torch.float64 in logged_dtypes)
 
     @onlyAccelerator
-    @skipCUDAIf(not SM80OrLater, "bfloat16, float8")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "bfloat16, float8")
     @torch._functorch.config.patch(saved_tensors_hooks_filtering_mode="all")
     def test_saved_tensors_hooks_recompile(self, device):
         ctx = torch.autograd.graph.saved_tensors_hooks
@@ -15098,6 +15295,9 @@ FAILING_CACHE_TESTS = (
     "test_backward_mutation_data",  # Custom Autograd Function
     # "test_backward_mutation_metadata",  # Custom Autograd Function
     "test_input_output_aliase_custom_autograd_function",
+    # Not a bypass: effect tokens fail under the cache, even without aliased
+    # inputs.
+    "test_input_mutation_aliases_other_input_effect_tokens",
 )
 
 

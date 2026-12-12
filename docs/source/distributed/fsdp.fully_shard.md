@@ -136,6 +136,14 @@ both ``AG(a,d)`` and ``RS(c)`` overlap with compute. This pipelining is why
 the recommended pattern is to apply ``fully_shard`` bottom-up to each layer
 before applying it to the root.
 
+By default, the reduce-scatter outputs and the sharded gradients are allocated
+on FSDP's communication streams, except that the gradients of a single-rank
+group can view current-stream buffers. The experimental
+``set_reduce_buffers_in_current_stream`` allocates most of them on the current
+stream instead, so they can reuse memory freed there, e.g. by activations. Its
+docstring lists the buffers that stay on FSDP's streams. The collectives still
+run on their own streams.
+
 To control the size of each communication group, choose which modules to wrap:
 wrapping more fine-grained modules produces smaller, more overlappable groups
 (similar to smaller DDP buckets), while wrapping fewer modules produces larger

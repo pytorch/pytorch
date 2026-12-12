@@ -1929,6 +1929,57 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
             self.assertFalse(self.get_manager().running_forwards_with_pending_backwards)
 
+        @torch._functorch.config.patch(
+            {
+                "enable_autograd_cache": True,
+                "autograd_cache_allow_custom_autograd_functions": True,
+            }
+        )
+        @torch._inductor.config.patch(
+            {"fx_graph_cache": True, "fx_graph_remote_cache": False}
+        )
+        @parametrize("graph_partition", (False, True))
+        def test_input_mutated_in_backward(self, device, graph_partition):
+            # The backward writes to buf, which the forward reads. The compiled
+            # forward returns a static copy of buf, so the write has to go to
+            # the caller's buf instead, also on an AOTAutogradCache hit.
+            class Fn(torch.autograd.Function):
+                @staticmethod
+                def forward(ctx, x, buf):
+                    ctx.save_for_backward(buf)
+                    return x * 2 + buf.sum()
+
+                @staticmethod
+                def backward(ctx, grad):
+                    (buf,) = ctx.saved_tensors
+                    buf.add_(1)
+                    return grad * 2, None
+
+            def f(x, buf):
+                return Fn.apply(x, buf)
+
+            counters.clear()
+            AOTAutogradCache.clear()
+            FxGraphCache.clear()
+            with config.patch(graph_partition=graph_partition):
+                opt_f = torch.compile(f, mode="reduce-overhead")
+                buf, opt_buf = (torch.zeros(4, device=device) for _ in range(2))
+                for _ in range(2):
+                    torch._dynamo.reset()
+                    for _ in range(3):
+                        x, opt_x = (
+                            torch.ones(4, device=device, requires_grad=True)
+                            for _ in range(2)
+                        )
+                        out, opt_out = f(x, buf), opt_f(opt_x, opt_buf)
+                        out.sum().backward()
+                        opt_out.sum().backward()
+                        self.assertEqual(out, opt_out)
+                        self.assertEqual(buf, opt_buf)
+            self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
+            # The forward ran under cudagraphs.
+            self.assertFalse(self.get_manager().new_graph_id().id == 0)
+
         @torch._functorch.config.patch("enable_autograd_cache", True)
         @torch._inductor.config.patch("fx_graph_cache", True)
         @torch._inductor.config.patch("fx_graph_remote_cache", False)
@@ -3820,6 +3871,8 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             "variant", ("default", "no_graph_partition", "no_keep_output_stride")
         )
         def test_clone_live_output_on_new_generation(self, device, variant):
+            from torch._inductor.graph_tree_backend import get_allocator_interface
+
             @torch.compile(mode="reduce-overhead")
             def foo(x):
                 return x * x * x
@@ -3835,16 +3888,17 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 ]
                 live_outputs = []
                 free_calls = 0
-                orig_free = torch._C._free_And_Remove_DeleterFn
+                allocator = get_allocator_interface()
+                orig_free = allocator.free_and_remove_deleter
 
                 def spy_free(storage_ptr):
                     nonlocal free_calls
-                    self.assertTrue(torch._C._has_Standard_Deleter(storage_ptr))
+                    self.assertTrue(allocator.has_standard_deleter(storage_ptr))
                     free_calls += 1
                     return orig_free(storage_ptr)
 
                 with unittest.mock.patch.object(
-                    torch._C, "_free_And_Remove_DeleterFn", spy_free
+                    allocator, "free_and_remove_deleter", spy_free
                 ):
                     out = self.run_next_generation(foo, inputs[0])
                     expected = out.detach().clone()
@@ -3856,12 +3910,12 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                     record_old_data_ptr = record_out.untyped_storage().data_ptr()
                     self.save_live_outputs(live_outputs, record_out)
                     self.assertEqual(free_calls, 1)
-                    self.assertTrue(torch._C._has_Standard_Deleter(cdata(out)))
+                    self.assertTrue(allocator.has_standard_deleter(cdata(out)))
 
                     replay_out = self.replay_next_generation(foo, inputs[2])
                     node = self.curr_node()
                     self.assertEqual(free_calls, 2)
-                    self.assertTrue(torch._C._has_Standard_Deleter(cdata(record_out)))
+                    self.assertTrue(allocator.has_standard_deleter(cdata(record_out)))
                     self.assertIs(replay_out, node.cached_tensor_outputs[0])
                     self.assertTrue(torch._C._is_cached_tensor(replay_out))
                     replay_old_data_ptr = replay_out.untyped_storage().data_ptr()
@@ -3870,7 +3924,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                     next_out = self.replay_next_generation(foo, inputs[3])
                     self.save_live_outputs(live_outputs, next_out)
                     self.assertEqual(free_calls, 2)
-                    self.assertTrue(torch._C._has_Standard_Deleter(cdata(replay_out)))
+                    self.assertTrue(allocator.has_standard_deleter(cdata(replay_out)))
 
             self.assertEqual(out, expected)
             self.assertEqual(out + out, expected + expected)
