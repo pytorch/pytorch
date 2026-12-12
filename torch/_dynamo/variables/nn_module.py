@@ -33,6 +33,7 @@ from typing import Any, NoReturn, TYPE_CHECKING
 
 import torch.nn
 from torch._guards import Source
+from torch.fx._symbolic_trace import _unwrap_fx_trampoline
 
 from .. import graph_break_hints, trace_rules, variables
 from ..exc import (
@@ -1448,7 +1449,7 @@ class UnspecializedNNModuleVariable(UserDefinedObjectVariable):
         if (
             istype(mod.__call__, types.MethodType)  # type: ignore[operator]
             and istype(mod._call_impl, types.MethodType)  # type: ignore[attr-defined]
-            and mod.__call__.__func__ is unpatched_nn_module_call  # type: ignore[operator]
+            and _unwrap_fx_trampoline(mod.__call__.__func__) is unpatched_nn_module_call  # type: ignore[operator]
             and mod._call_impl.__func__ is unpatched_nn_module_call_impl  # type: ignore[attr-defined]
             # Consult pending STORE_ATTR side effects too. During tracing the
             # patched forward may not be visible in mod.__dict__ yet.
