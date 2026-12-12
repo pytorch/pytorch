@@ -556,9 +556,9 @@ namespace detail {
 // Global callbacks plus one per thread that has thread-local callbacks. Zero
 // means no thread can have active callbacks. May overcount (e.g. disabled
 // callbacks), never undercounts. Only record_function.cpp updates it.
-// Except on Windows, getStepCallbacksUnlessEmptyInline compiles the zero check
-// into every caller, including already-built extensions, so zero must keep
-// meaning that no callback can run.
+// getStepCallbacksUnlessEmptyInline (except on Windows) and hasCallbacksForScope
+// compile the zero check into every caller, including already-built
+// extensions, so zero must keep meaning that no callback can run.
 extern TORCH_API std::atomic<int64_t> num_callback_sources;
 
 TORCH_API std::optional<StepCallbacks> getStepCallbacksUnlessEmptySlow(
@@ -721,7 +721,9 @@ void record_function_with_scope_and_debug_handle(
 
 /**
  * addThreadLocalCallback adds a thread local callback to run with
- * RecordFunction, returns handle to use with removeThreadLocalCallback
+ * RecordFunction, returns handle to use with removeCallback. At thread exit,
+ * once the thread's callbacks are gone, it adds nothing and returns a handle
+ * that matches no callback.
  */
 TORCH_API CallbackHandle addThreadLocalCallback(RecordFunctionCallback cb);
 
@@ -732,7 +734,8 @@ TORCH_API CallbackHandle addThreadLocalCallback(RecordFunctionCallback cb);
 TORCH_API bool hasThreadLocalCallbacks();
 
 /**
- * clearThreadLocalCallbacks removes all thread local callbacks
+ * clearThreadLocalCallbacks removes all thread local callbacks. At thread exit,
+ * once they're gone, it does nothing.
  */
 TORCH_API void clearThreadLocalCallbacks();
 
@@ -793,7 +796,8 @@ inline bool hasCallbacksForScope(RecordScope scope) {
 }
 
 /**
- * enableRecordFunction enables RecordFunction thread locally
+ * enableRecordFunction enables RecordFunction thread locally. At thread exit,
+ * once the thread's callbacks are gone, it does nothing.
  */
 TORCH_API void enableRecordFunction(bool enable = true);
 
@@ -838,6 +842,7 @@ struct TORCH_API RecordFunctionTLS {
 
 TORCH_API const RecordFunctionTLS& get_record_function_tls_();
 
+// At thread exit, once the thread's callbacks are gone, this does nothing.
 TORCH_API void set_record_function_tls_(const RecordFunctionTLS& tls);
 
 TORCH_API void set_record_function_seed_for_testing(uint32_t seed);

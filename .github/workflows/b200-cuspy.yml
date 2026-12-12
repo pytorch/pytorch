@@ -56,6 +56,7 @@ jobs:
     with:
       runner_prefix: "${{ needs.get-label-type.outputs.label-type }}"
       ci-docker-hash: ${{ needs.get-label-type.outputs.ci-docker-hash }}
+      ci-docker-prefix: ${{ needs.get-label-type.outputs.ci-docker-prefix }}
       build-environment: linux-jammy-cuda13.5-py3.11-gcc11-sm100-cuspy
       docker-image-name: ci-image:pytorch-linux-jammy-cuda13.5-cudnn9-py3-gcc11
       cuda-arch-list: '10.0'
