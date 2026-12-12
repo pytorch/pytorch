@@ -13348,6 +13348,36 @@ class TestAutogradForwardMode(TestCase):
 class TestAutogradDeviceType(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
+    @dtypes(torch.float16)
+    def test_logsumexp_jvp_fp16_overflow(self, device, dtype):
+        primal = torch.zeros(3, dtype=dtype, device=device)
+        tangent = torch.tensor(
+            [-61440.0, -45056.0, 32768.0], dtype=dtype, device=device
+        )
+
+        _, tangent_out = torch.func.jvp(
+            partial(torch.logsumexp, dim=0), (primal,), (tangent,)
+        )
+        self.assertEqual(
+            tangent_out, torch.tensor(-24576.0, dtype=dtype, device=device)
+        )
+
+        _, tangent_out = torch.func.jvp(
+            partial(torch.log_softmax, dim=0), (primal,), (tangent,)
+        )
+        self.assertEqual(
+            tangent_out,
+            torch.tensor([-36864.0, -20480.0, 57344.0], dtype=dtype, device=device),
+        )
+
+    @dtypes(torch.bfloat16)
+    def test_softmax_jvp_bfloat16_constant_tangent(self, device, dtype):
+        x = torch.zeros(3, dtype=dtype, device=device)
+        t = torch.full((3,), 100.0, dtype=dtype, device=device)
+        for op in (torch.log_softmax, torch.softmax):
+            _, tangent = torch.func.jvp(partial(op, dim=0), (x,), (t,))
+            self.assertEqual(tangent, torch.zeros_like(x), atol=0, rtol=0)
+
     @parametrize("shape,dim", [((0,), None), ((3, 0), 1), ((0, 3), 0)])
     def test_mean_empty_double_backward(self, device, shape, dim):
         x = torch.empty(shape, device=device, requires_grad=True)
