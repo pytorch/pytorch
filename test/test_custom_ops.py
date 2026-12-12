@@ -842,13 +842,32 @@ class TestCustomOp(CustomOpTestCaseBase):
         x, y = torch.randn(2), torch.randn(2)
         cases = {
             "t": ("(Tensor x) -> Tensor", [x, None, 3]),
+            "ot": ("(Tensor x) -> Tensor?", [x, None, 3]),
+            "ol": ("(Tensor x) -> Tensor[]?", [None, [x], 3]),
+            "l": ("(Tensor x) -> Tensor[]", [[x, y], (x, y), [x, 3], x]),
             "tt": (
                 "(Tensor x) -> (Tensor, Tensor)",
                 [(x, y), [x, y], (x,), (x, None), None, 3],
             ),
+            "tl": ("(Tensor x) -> (Tensor, Tensor[])", [(x, [y]), (x, (y,)), (x, [3])]),
+            "ti": ("(Tensor x) -> (Tensor, int)", [(x, 3), (x, 3.5)]),
+            "i": ("(Tensor x) -> int", [3, True, 3.5, 2**70]),
+            "si": ("(Tensor x) -> SymInt", [3, 3.5]),
+            "f": ("(Tensor x) -> float", [0.5, 1, True]),
+            "b": ("(Tensor x) -> bool", [True, 1]),
+            "s": ("(Tensor x) -> str", ["hi", 3, "\ud800"]),
             "n": ("(Tensor x) -> ()", [None, 3, x]),
+            "dt": ("(Tensor x) -> ScalarType", [torch.float32, "hi"]),
+            "sc": ("(Tensor x) -> Scalar", [1, 2.5, True, x]),
         }
         returned = {}
+
+        def lists(value):
+            # The ids of the lists in value, at any depth.
+            if isinstance(value, (list, tuple)):
+                ids = {id(value)} if isinstance(value, list) else set()
+                return ids.union(*(lists(v) for v in value))
+            return set()
 
         def describe(value):
             if isinstance(value, torch.Tensor):
@@ -870,9 +889,13 @@ class TestCustomOp(CustomOpTestCaseBase):
                     op._enable_pyobj_dispatch(pyobj_dispatch)
                     self.assertEqual(op._is_pyobj_dispatcher_enabled(), pyobj_dispatch)
                     try:
-                        results.append(describe(op(x)))
+                        result = op(x)
                     except Exception as e:
                         results.append((type(e), str(e).splitlines()[0]))
+                    else:
+                        # A Tensor[] comes back as a new list, never the kernel's.
+                        copied = lists(result).isdisjoint(lists(value))
+                        results.append((describe(result), copied))
                 self.assertEqual(
                     results[0], results[1], msg=f"{schema} returning {value!r}"
                 )
@@ -904,6 +927,17 @@ class TestCustomOp(CustomOpTestCaseBase):
         returned["n"] = 3
         with self.assertRaisesRegex(RuntimeError, "to return None"):
             n(x)
+        # Well-typed values come back as the kernel's own objects, without the
+        # round trip, which would build new ones.
+        for name, value in [
+            ("s", "".join(["h", "i"])),
+            ("f", 0.5),
+            ("i", 1000),
+            ("ti", (x, 1000)),
+        ]:
+            returned[name] = value
+            op = getattr(self.ns(), f"normalize_result_{name}").default
+            self.assertIs(op(x), value, msg=name)
 
     @skipIfTorchDynamo("PyObject dispatch test is eager-only")
     @parametrize("autograd_fallthrough", [False, True])
@@ -988,7 +1022,7 @@ class TestCustomOp(CustomOpTestCaseBase):
         f.register_autograd(backward, setup_context=setup_context)
 
         op = self.ns().pyobject_dispatch_tensor_list_output.default
-        self.assertFalse(op._is_pyobj_dispatcher_enabled())
+        self.assertTrue(op._is_pyobj_dispatcher_enabled())
 
         x = torch.randn(6, 2, requires_grad=True)
         sizes = torch.tensor([1, 2, 3])
@@ -1038,7 +1072,7 @@ class TestCustomOp(CustomOpTestCaseBase):
                 return self.list_module([input_embs[0]])[0]
 
         op = self.ns().pyobject_dispatch_module_tensor_list_output.default
-        self.assertFalse(op._is_pyobj_dispatcher_enabled())
+        self.assertTrue(op._is_pyobj_dispatcher_enabled())
 
         x = torch.randn(6, 2)
         sizes = torch.tensor([1, 2, 3])

@@ -1062,21 +1062,12 @@ class OpOverload(OperatorBase, Generic[_P, _T]):
     def _is_pyobj_dispatcher_enabled(self) -> bool:
         return self._pyobj_dispatcher is not None
 
-    def _can_enable_pyobj_dispatch(self) -> bool:
-        # TODO(#187974): Allow non-Tensor returns, which the PyObject fast path
-        # already normalizes against the operator schema.
-        return all(
-            isinstance(ret.type, torch.TensorType) for ret in self._schema.returns
-        )
-
     def _enable_pyobj_dispatch(self, enabled: bool = True) -> None:
         if self._is_pyobj_dispatcher_enabled() == enabled:
             return
         if not enabled:
             self._pyobj_dispatcher = None
             self._op = self._cpp_dispatch_handle
-            return
-        if not self._can_enable_pyobj_dispatch():
             return
         dispatch, redispatch = torch._C._dispatch_make_pyobj_dispatch_fns(
             self._handle,
