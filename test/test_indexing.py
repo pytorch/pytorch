@@ -2320,6 +2320,54 @@ class TestIndexingDevice(TestCase):
         self.assertEqual(0, x.index_fill(0, index, -1).dim())
         self.assertEqual(0, x.index_fill_(0, index, -1).dim())
 
+        # Contiguous 2D/3D row fills (aligned, wide multi-block grid_x > 1,
+        # unaligned fallback, padded slice tail with 16B-aligned row stride,
+        # unaligned-start slice fallback, transposed dim=1, and strided indices).
+        if dtype == torch.bool:
+            val = True
+        elif dtype.is_complex:
+            val = 1.5 - 2.5j
+        elif dtype.is_floating_point:
+            val = -3.25
+        else:
+            val = 7
+
+        indices = torch.tensor([0, 3, -1, 3], dtype=torch.int64, device=device)
+        strided_indices = torch.tensor(
+            [0, 9, 3, 9, -1, 9], dtype=torch.int64, device=device
+        )[::2]
+
+        for shape in ((16, 32), (16, 35), (8, 4, 16), (4, 4128)):
+            src = make_tensor(shape, dtype=dtype, device=device)
+            for idx in (indices, strided_indices):
+                got = src.clone().index_fill_(0, idx, val)
+                ref = src.cpu().clone().index_fill_(0, idx.cpu(), val)
+                self.assertEqual(got.cpu(), ref)
+
+        # Padded slice: row stride is 16B-aligned (48 elements) while row_size=35
+        # is not a multiple of vec_size, exercising the scalar tail branch and
+        # verifying columns past 35 remain untouched.
+        base = make_tensor((16, 48), dtype=dtype, device=device)
+        base_cpu = base.cpu().clone()
+        base[:, :35].index_fill_(0, indices, val)
+        base_cpu[:, :35].index_fill_(0, indices.cpu(), val)
+        self.assertEqual(base.cpu(), base_cpu)
+
+        # Unaligned-start slice: row stride stays 16B-aligned (48 elements) while
+        # self_ptr % 16 != 0, exercising the unaligned-pointer fallback guard.
+        unaligned_base = make_tensor((16, 48), dtype=dtype, device=device)
+        unaligned_base_cpu = unaligned_base.cpu().clone()
+        unaligned_base[:, 1:33].index_fill_(0, indices, val)
+        unaligned_base_cpu[:, 1:33].index_fill_(0, indices.cpu(), val)
+        self.assertEqual(unaligned_base.cpu(), unaligned_base_cpu)
+
+        # Transposed dim=1: exercises the row_dim == 1 branch of TensorIterator.
+        transposed = make_tensor((32, 16), dtype=dtype, device=device).t()
+        transposed_cpu = transposed.cpu().clone()
+        transposed.index_fill_(1, indices, val)
+        transposed_cpu.index_fill_(1, indices.cpu(), val)
+        self.assertEqual(transposed.cpu(), transposed_cpu)
+
     # The test fails for zero-dimensional tensors on XLA
     @dtypes(
         *all_types_complex_float8_and(
