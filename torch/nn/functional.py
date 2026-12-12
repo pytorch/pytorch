@@ -4299,7 +4299,7 @@ def l1_loss(
 
     Args:
         input (Tensor): Predicted values.
-        target (Tensor): Ground truth values.
+        target (Tensor): Ground truth values. Should have the same shape as :attr:`input`.
         size_average (bool, optional): Deprecated (see :attr:`reduction`).
         reduce (bool, optional): Deprecated (see :attr:`reduction`).
         reduction (str, optional): Specifies the reduction to apply to the output:
