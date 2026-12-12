@@ -744,6 +744,31 @@ class AOTInductorTestsTemplate:
                 )
                 FileCheck().check(file_extension).run(code)
 
+    @skip_if_device(lambda device: device != GPU_TYPE, "requires GPU")
+    @runOnRocm
+    def test_triton_mm_multi_arch(self):
+        class Model(torch.nn.Module):
+            def forward(self, a, b):
+                return a @ b
+
+        example_inputs = (
+            torch.randn(512, 512, device=self.device),
+            torch.randn(512, 512, device=self.device),
+        )
+        # ROCm's clang has more to accept in the IR of a matmul template than
+        # in a pointwise kernel's, such as the alias scopes of its LDS loads.
+        self.check_model(
+            Model(),
+            example_inputs,
+            options={
+                "aot_inductor.emit_multi_arch_kernel": True,
+                "max_autotune": True,
+                "max_autotune_gemm_backends": "TRITON",
+            },
+            atol=1e-3,
+            rtol=1e-3,
+        )
+
     def test_small_constant(self):
         class Model(torch.nn.Module):
             def __init__(self) -> None:
