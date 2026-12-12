@@ -2079,6 +2079,256 @@ class DecompOneOffTests(TestCase):
                 )
             )
 
+    @onlyNativeDeviceTypes
+    @skipIfCrossRef
+    @dtypes(torch.float16, torch.bfloat16, torch.float32, torch.float64)
+    def test_loss_backward_empty_tensor_decomp(self, device, dtype):
+        from torch._decomp.decompositions import Reduction
+
+        op_specs = [
+            (
+                aten.mse_loss_backward.default,
+                aten.mse_loss_backward.grad_input,
+                (),
+            ),
+            (
+                aten.smooth_l1_loss_backward.default,
+                aten.smooth_l1_loss_backward.grad_input,
+                (1.0,),
+            ),
+            (
+                aten.huber_loss_backward.default,
+                aten.huber_loss_backward.out,
+                (1.0,),
+            ),
+        ]
+
+        for shape in ((0,), (0, 4), (2, 0, 3), (3, 4)):
+            inp = torch.randn(shape, device=device, dtype=dtype)
+            target = torch.randn(shape, device=device, dtype=dtype)
+            for reduction in (
+                Reduction.NONE.value,
+                Reduction.MEAN.value,
+                Reduction.SUM.value,
+            ):
+                grad_out = (
+                    torch.randn(shape, device=device, dtype=dtype)
+                    if reduction == Reduction.NONE.value
+                    else torch.tensor(1.5, device=device, dtype=dtype)
+                )
+                for default_op, out_op, extra_args in op_specs:
+                    decomp_fn = decomposition_table[default_op]
+                    expected = default_op(grad_out, inp, target, reduction, *extra_args)
+                    actual = decomp_fn(grad_out, inp, target, reduction, *extra_args)
+                    self.assertEqual(actual.shape, expected.shape)
+                    self.assertEqual(actual.dtype, expected.dtype)
+                    self.assertEqual(actual, expected)
+
+                    out_decomp_fn = decomposition_table[out_op]
+                    out_buf = torch.empty(0, device=device, dtype=dtype)
+                    out_actual = out_decomp_fn(
+                        grad_out,
+                        inp,
+                        target,
+                        reduction,
+                        *extra_args,
+                        grad_input=out_buf,
+                    )
+                    self.assertEqual(out_actual.shape, expected.shape)
+                    self.assertEqual(out_actual.dtype, expected.dtype)
+                    self.assertEqual(out_actual, expected)
+
+        if dtype in (torch.float32, torch.float64):
+            for default_op, _, extra_args in op_specs:
+                decomp_fn = decomposition_table[default_op]
+                inp = torch.randn(0, 4, device=device, dtype=dtype, requires_grad=True)
+                target = torch.randn(0, 4, device=device, dtype=dtype)
+                grad_out = torch.tensor(
+                    1.0, device=device, dtype=dtype, requires_grad=True
+                )
+                out = decomp_fn(
+                    grad_out, inp, target, Reduction.MEAN.value, *extra_args
+                )
+                grad_inp, grad_grad_out = torch.autograd.grad(
+                    out.sum(), (inp, grad_out), allow_unused=True
+                )
+                self.assertEqual(grad_inp.shape, inp.shape)
+                self.assertEqual(
+                    grad_grad_out, torch.tensor(0.0, device=device, dtype=dtype)
+                )
+
+    @onlyNativeDeviceTypes
+    @skipIfCrossRef
+    @skipIfTorchDynamo("recursive compile")
+    def test_loss_backward_empty_tensor_compile(self, device):
+        from torch.testing._internal.inductor_utils import HAS_CPU, HAS_GPU
+
+        device_type = torch.device(device).type
+        backends = ["aot_eager"]
+        if (device_type == "cpu" and bool(HAS_CPU)) or (
+            device_type != "cpu" and bool(HAS_GPU)
+        ):
+            backends.append("inductor")
+
+        loss_fns = [
+            lambda x, y: torch.nn.functional.mse_loss(x, y, reduction="mean"),
+            lambda x, y: torch.nn.functional.smooth_l1_loss(x, y, reduction="mean"),
+            lambda x, y: torch.nn.functional.huber_loss(x, y, reduction="mean"),
+        ]
+
+        for backend in backends:
+            for loss_fn in loss_fns:
+                for dynamic in (None, False, True):
+                    torch._dynamo.reset()
+                    x_eager = torch.randn(0, 4, device=device, requires_grad=True)
+                    y = torch.randn(0, 4, device=device)
+                    loss_eager = loss_fn(x_eager, y)
+                    loss_eager.backward()
+
+                    x_compiled = x_eager.detach().clone().requires_grad_(True)
+                    compiled = torch.compile(loss_fn, backend=backend, dynamic=dynamic)
+                    loss_compiled = compiled(x_compiled, y)
+                    loss_compiled.backward()
+
+                    self.assertEqual(loss_compiled, loss_eager, equal_nan=True)
+                    self.assertEqual(x_compiled.grad.shape, x_eager.grad.shape)
+                    self.assertEqual(x_compiled.grad.dtype, x_eager.grad.dtype)
+
+                # Warm up on non-empty input with dynamic=True, then run on 0-numel and non-empty
+                torch._dynamo.reset()
+                compiled_dyn = torch.compile(loss_fn, backend=backend, dynamic=True)
+                for shape in ((2, 4), (0, 4), (3, 4)):
+                    x_eager = torch.randn(shape, device=device, requires_grad=True)
+                    y = torch.randn(shape, device=device)
+                    loss_eager = loss_fn(x_eager, y)
+                    loss_eager.backward()
+
+                    x_compiled = x_eager.detach().clone().requires_grad_(True)
+                    loss_compiled = compiled_dyn(x_compiled, y)
+                    loss_compiled.backward()
+
+                    self.assertEqual(loss_compiled, loss_eager, equal_nan=True)
+                    self.assertEqual(x_compiled.grad, x_eager.grad, equal_nan=True)
+
+                # Unbacked symint via tensor mask: one compiled graph must handle
+                # non-empty, 0-numel, singleton, and multi-row slices.
+                def unbacked_loss(a, mask):
+                    x = a[mask]
+                    return loss_fn(x, x * 0.5)
+
+                torch._dynamo.reset()
+                cnt = torch._dynamo.testing.CompileCounterWithBackend(backend)
+                compiled_unbacked = torch.compile(
+                    unbacked_loss, backend=cnt, fullgraph=True
+                )
+                for keep in (4, 0, 1, 3):
+                    mask = torch.arange(4, device=device) < keep
+                    a_eager = torch.randn(4, 4, device=device, requires_grad=True)
+                    loss_eager = unbacked_loss(a_eager, mask)
+                    loss_eager.backward()
+
+                    a_compiled = a_eager.detach().clone().requires_grad_(True)
+                    loss_compiled = compiled_unbacked(a_compiled, mask)
+                    loss_compiled.backward()
+
+                    self.assertEqual(loss_compiled, loss_eager, equal_nan=True)
+                    self.assertEqual(a_compiled.grad, a_eager.grad, equal_nan=True)
+                self.assertEqual(cnt.frame_count, 1)
+
+    @onlyNativeDeviceTypes
+    @skipIfCrossRef
+    @skipIfTorchDynamo("export test")
+    def test_loss_backward_empty_tensor_export(self, device):
+        from torch._decomp.decompositions import Reduction
+        from torch.export import Dim, export
+
+        op_specs = [
+            (aten.mse_loss_backward.default, ()),
+            (aten.smooth_l1_loss_backward.default, (1.0,)),
+            (aten.huber_loss_backward.default, (1.0,)),
+        ]
+        rows = Dim("rows", min=0, max=8)
+        g_ex = torch.tensor(1.5, device=device)
+        x_ex = torch.randn(2, 4, device=device)
+        t_ex = torch.randn(2, 4, device=device)
+
+        for default_op, extra_args in op_specs:
+            decomp_fn = decomposition_table[default_op]
+
+            class DecompModule(torch.nn.Module):
+                def forward(self, g, x, t):
+                    return decomp_fn(g, x, t, Reduction.MEAN.value, *extra_args)
+
+            class AtenModule(torch.nn.Module):
+                def forward(self, g, x, t):
+                    return default_op(g, x, t, Reduction.MEAN.value, *extra_args)
+
+            dyn = {"g": {}, "x": {0: rows}, "t": {0: rows}}
+            exported_programs = [
+                export(
+                    DecompModule(), (g_ex, x_ex, t_ex), dynamic_shapes=dyn, strict=True
+                ),
+                export(
+                    DecompModule(), (g_ex, x_ex, t_ex), dynamic_shapes=dyn, strict=False
+                ),
+                export(
+                    AtenModule(), (g_ex, x_ex, t_ex), dynamic_shapes=dyn, strict=True
+                ).run_decompositions(decomposition_table),
+                export(
+                    AtenModule(), (g_ex, x_ex, t_ex), dynamic_shapes=dyn, strict=False
+                ).run_decompositions(decomposition_table),
+            ]
+            for ep in exported_programs:
+                mod = ep.module()
+                for n in (2, 0, 3):
+                    g = torch.tensor(1.5, device=device)
+                    x = torch.randn(n, 4, device=device)
+                    t = torch.randn(n, 4, device=device)
+                    expected = default_op(g, x, t, Reduction.MEAN.value, *extra_args)
+                    actual = mod(g, x, t)
+                    self.assertEqual(actual.shape, expected.shape)
+                    self.assertEqual(actual.dtype, expected.dtype)
+                    self.assertEqual(actual, expected)
+
+    @onlyNativeDeviceTypes
+    @skipIfCrossRef
+    @dtypes(torch.float16, torch.bfloat16, torch.float32, torch.float64)
+    def test_loss_backward_mean_no_intermediate_overflow(self, device, dtype):
+        from torch._decomp.decompositions import Reduction
+
+        high = torch.finfo(dtype).max
+        cases = [
+            (aten.mse_loss_backward.default, high * 0.75, 1.0, ()),
+            (aten.smooth_l1_loss_backward.default, 1.5, high * 0.9, (2.0,)),
+            (aten.huber_loss_backward.default, 3.0, high * 0.9, (2.0,)),
+        ]
+        for op, xval, gval, extra_args in cases:
+            x = torch.full((4,), xval, device=device, dtype=dtype)
+            target = torch.zeros_like(x)
+            grad_out = torch.tensor(gval, device=device, dtype=dtype)
+            expected = op(grad_out, x, target, Reduction.MEAN.value, *extra_args)
+            actual = decomposition_table[op](
+                grad_out, x, target, Reduction.MEAN.value, *extra_args
+            )
+            self.assertTrue(torch.isfinite(actual).all())
+            self.assertEqual(actual, expected)
+
+    @onlyNativeDeviceTypes
+    @skipIfCrossRef
+    def test_mse_loss_backward_mean_no_subnormal_underflow(self, device):
+        from torch._decomp.decompositions import Reduction
+
+        x = torch.full((2,), 2.0**-149, device=device, dtype=torch.float32)
+        target = torch.zeros_like(x)
+        grad_out = torch.tensor(2.0**120, device=device, dtype=torch.float32)
+        expected = aten.mse_loss_backward.default(
+            grad_out, x, target, Reduction.MEAN.value
+        )
+        actual = decomposition_table[aten.mse_loss_backward.default](
+            grad_out, x, target, Reduction.MEAN.value
+        )
+        self.assertEqual(actual, expected, atol=0, rtol=0)
+
 
 instantiate_device_type_tests(DecompOneOffTests, globals(), allow_xpu=True)
 
