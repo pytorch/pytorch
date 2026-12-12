@@ -312,6 +312,24 @@ main()
 
         self.check_output_and_recompiles(fn)
 
+    def test_accumulate_into_existing_sparse_grad(self):
+        # The second backward passes the sparse .grad from the first one in as a
+        # graph input, so it goes through automatic dynamic and gets guarded on.
+        def fn():
+            model = torch.nn.Embedding(10, 4, sparse=True)
+            idx = torch.tensor([1, 2, 3])
+            for _ in range(2):
+                model(idx).sum().backward()
+            yield model.weight.grad.to_dense()
+
+        self.check_output_and_recompiles(
+            fn,
+            count=[2, 0],
+            compiler_fn=make_compiler_fn(
+                fullgraph=False, dynamic=None, backend="eager"
+            ),
+        )
+
     def test_cache_hit(self):
         def fn():
             for _ in range(3):
