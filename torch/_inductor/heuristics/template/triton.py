@@ -544,6 +544,9 @@ class BlackwellGPUGemmConfig(GemmConfig):
     data_partition_factor: int = dataclasses.field(kw_only=True, default=1)
     separate_epilogue_store: bool = dataclasses.field(kw_only=True, default=False)
     two_ctas: bool = dataclasses.field(kw_only=True, default=False)
+    # Keep one TMEM accumulator instead of double-buffering it across tiles, for
+    # tiles whose double-buffered accumulator exceeds TMEM (e.g. 256x256 fp32).
+    disallow_acc_multi_buffer: bool = dataclasses.field(kw_only=True, default=False)
 
 
 # FlexAttention Configs
@@ -1294,6 +1297,7 @@ class BaseConfigHeuristic(metaclass=BaseHeuristicSingleton):
                     conf.data_partition_factor,
                     conf.separate_epilogue_store,
                     conf.two_ctas,
+                    conf.disallow_acc_multi_buffer,
                 )
 
             extra_key, extra_kwargs = self._get_extra_config_key_and_kwargs(conf)
@@ -1321,6 +1325,8 @@ class BaseConfigHeuristic(metaclass=BaseHeuristicSingleton):
                     kwargs["DATA_PARTITION_FACTOR"] = conf.data_partition_factor
                     kwargs["SEPARATE_EPILOGUE_STORE"] = conf.separate_epilogue_store
                     kwargs["TWO_CTAS"] = conf.two_ctas
+                    if conf.disallow_acc_multi_buffer:
+                        kwargs["DISALLOW_ACC_MULTI_BUFFER"] = True
 
                 kwargs.update(extra_kwargs)
 
@@ -3043,6 +3049,7 @@ class MMTemplateConfigMixin(GemmMaxAutotuneTemplateConfigHeuristics):
 
     def _get_config_generator(
         self,
+        kernel_inputs: KernelInputs | None = None,
     ) -> partial[Generator[TritonConfig, None, None]]:
         """
         Get the appropriate config generator based on search space.
@@ -3184,7 +3191,7 @@ class MMTemplateConfigMixin(GemmMaxAutotuneTemplateConfigHeuristics):
         # Extract dtype and device_type from kernel_inputs
         dtype = kernel_inputs.dtype()
         # Get the appropriate config generator
-        configs = self._get_config_generator()
+        configs = self._get_config_generator(kernel_inputs)
         # origami is a C++ perf model that requires concrete m, n, k; feeding it
         # sympy symbols (dynamic shapes, e.g. torch.cat with k=s0+s1) yields no
         # usable selection, so restrict origami to fully static problems and let
@@ -3737,7 +3744,10 @@ class BlackwellTMATemplateConfigMixin(TMATemplateConfigMixin):
                 return False
         return True
 
-    def _get_config_generator(self) -> partial[Generator[TritonConfig, None, None]]:
+    def _get_config_generator(
+        self,
+        kernel_inputs: KernelInputs | None = None,
+    ) -> partial[Generator[TritonConfig, None, None]]:
         if _use_template_autows():
             configs = (
                 self._generate_autows_exhaustive_configs()
@@ -3745,7 +3755,7 @@ class BlackwellTMATemplateConfigMixin(TMATemplateConfigMixin):
                 else self._generate_autows_configs()
             )
             return partial(self.preprocess_mm_configs, configs=configs)
-        return super()._get_config_generator()
+        return super()._get_config_generator(kernel_inputs)
 
     def _generate_autows_configs(self) -> list[BaseConfig]:
         """The Blackwell persistent set crossed with the autoWS-specific knobs."""
@@ -3823,6 +3833,13 @@ class BlackwellTMATemplateConfigMixin(TMATemplateConfigMixin):
         return configs
 
 
+def _is_tensorwise_scale(scale: IRNode) -> bool:
+    size = scale.get_size()
+    return len(size) == 0 or all(
+        V.graph.sizevars.statically_known_equals(dim, 1) for dim in size
+    )
+
+
 # Scaled MM-specific mixin for scaled MM templates
 class BaseScaledMMConfigMixin(MMTemplateConfigMixin):
     """
@@ -3851,16 +3868,10 @@ class BaseScaledMMConfigMixin(MMTemplateConfigMixin):
             # Need to unsqueeze bias from [N] -> [1, N]
             bias = L[aten.unsqueeze](bias, 0)
 
-        def is_tensorwise_scale(scale: IRNode) -> bool:
-            size = scale.get_size()
-            return len(size) == 0 or all(
-                V.graph.sizevars.statically_known_equals(dim, 1) for dim in size
-            )
-
         def normalize_tensorwise_scale(
             scale: IRNode, *, allow_high_rank: bool
         ) -> IRNode:
-            if not is_tensorwise_scale(scale):
+            if not _is_tensorwise_scale(scale):
                 return scale
             if not allow_high_rank and len(scale.get_size()) > 2:
                 raise RuntimeError(
@@ -4579,6 +4590,43 @@ class CUDAScaledBlackwellTMATemplateConfigHeuristic(
     def __init__(self) -> None:
         super().__init__()
         self.mm_configs = self.blackwell_scaled_persistent_mm_configs
+        # These need sm_107's oversized shared memory mode (up to 334,848 B per
+        # block). The shared list stops at 3 stages for the 128x256 tile, and a
+        # 256x256 fp32 accumulator fits TMEM (512 of 576 columns) only when it
+        # is not double-buffered.
+        self.sm107_mm_configs: list[BaseConfig] = [
+            BlackwellGPUGemmConfig(128, 256, 128, 5, 8, epilogue_subtile=2),
+            BlackwellGPUGemmConfig(
+                256, 256, 128, 4, 8, epilogue_subtile=2, disallow_acc_multi_buffer=True
+            ),
+        ]
+        # With rowwise scales the 6-stage config exceeds even the oversized limit.
+        self.sm107_tensorwise_mm_configs: list[BaseConfig] = [
+            BlackwellGPUGemmConfig(128, 256, 128, 6, 8, epilogue_subtile=2),
+        ]
+
+    def _get_config_generator(
+        self,
+        kernel_inputs: KernelInputs | None = None,
+    ) -> partial[Generator[TritonConfig, None, None]]:
+        if (
+            not _use_template_autows()
+            and config.max_autotune_gemm_search_space != "EXHAUSTIVE"
+            and torch.cuda.is_available()
+            and torch.cuda.get_device_capability() == (10, 7)
+        ):
+            tensorwise = kernel_inputs is None or all(
+                _is_tensorwise_scale(s) for s in kernel_inputs.nodes()[2:4]
+            )
+            extra = (
+                [*self.sm107_tensorwise_mm_configs, *self.sm107_mm_configs]
+                if tensorwise
+                else self.sm107_mm_configs
+            )
+            return partial(
+                self.preprocess_mm_configs, configs=[*self.mm_configs, *extra]
+            )
+        return super()._get_config_generator(kernel_inputs)
 
 
 @register_template_heuristic(
