@@ -1,6 +1,7 @@
 # Owner(s): ["module: inductor"]
 import contextlib
 import operator
+import unittest
 from collections import defaultdict
 
 import torch
@@ -18,7 +19,11 @@ from torch._inductor.custom_graph_pass import (
 from torch._inductor.lowering import lowerings as L
 from torch._inductor.pattern_matcher import Arg, CallFunction, PatternMatcherPass
 from torch._inductor.test_case import run_tests, TestCase
-from torch.testing._internal.common_utils import IS_LINUX, IS_WINDOWS
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    IS_LINUX,
+    IS_WINDOWS,
+)
 from torch.testing._internal.inductor_utils import HAS_CPU, patch_inductor_backend
 
 
@@ -92,6 +97,8 @@ class RecordCustomPass(CustomGraphPass):
 
 
 class TestPostGradCustomPrePostPass(TestCustomPassBase):
+    hw_classification = HardwareClassification.CPU
+
     #  mkldnn fusion's pattern_matcher
     # (torch/_inductor/fx_passes/mkldnn_fusion.py),
     # and apply it to custom post_grad_passes.
@@ -221,6 +228,7 @@ class TestPostGradCustomPrePostPass(TestCustomPassBase):
             torch.compile(f)(x)
         self.assertEqual(calls, ["tuple_first", "tuple_second"])
 
+    @unittest.skipIf(not torch.backends.mkldnn.is_available(), "requires mkldnn")
     def test_custom_pre_pass(self):
         with config.patch(
             # leave custom pass only in post_grad_passes()
@@ -246,6 +254,7 @@ class TestPostGradCustomPrePostPass(TestCustomPassBase):
                 match_nodes + other_match_nodes,
             )
 
+    @unittest.skipIf(not torch.backends.mkldnn.is_available(), "requires mkldnn")
     def test_custom_post_pass(self):
         with config.patch(
             # leave custom pass only in post_grad_passes()
@@ -424,5 +433,5 @@ class TestPostGradCustomPrePostPass(TestCustomPassBase):
 
 
 if __name__ == "__main__":
-    if (IS_LINUX or IS_WINDOWS) and HAS_CPU and torch.backends.mkldnn.is_available():
+    if (IS_LINUX or IS_WINDOWS) and HAS_CPU:
         run_tests()
