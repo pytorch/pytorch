@@ -742,7 +742,6 @@ class TestProvenanceTracingStackTraces(TestCase):
         self.assertTrue(any(n.startswith("## Call CompiledFxGraph ") for n in names))
 
     @requires_gpu_and_triton
-    @unittest.skipIf(GPU_TYPE not in ("cuda", "xpu"), "requires CUDA or XPU profiler")
     @unittest.skipIf(not torch.autograd.kineto_available(), "Kineto is required")
     @torch._inductor.config.patch(
         {
