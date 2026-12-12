@@ -582,7 +582,7 @@ _efficient_attention_backward(
     grad_k.zero_();
     grad_v.zero_();
     if (grad_bias.defined()) {
-      grad_bias.zero_();
+      grad_bias = at::zeros_like(*bias, at::MemoryFormat::Contiguous);
     }
     return std::make_tuple(std::move(grad_q), std::move(grad_k), std::move(grad_v), std::move(grad_bias));
   }
@@ -1101,6 +1101,9 @@ _efficient_attention_backward(
         {3});
   }
 #endif // USE_ROCM
+  if (grad_bias.defined()) {
+    grad_bias = grad_bias.contiguous();
+  }
   return std::make_tuple(std::move(grad_q), std::move(grad_k), std::move(grad_v), std::move(grad_bias));
   #endif // defined(USE_MEM_EFF_ATTENTION)
   TORCH_CHECK(false, "USE_MEM_EFF_ATTENTION was not enabled for build.")
