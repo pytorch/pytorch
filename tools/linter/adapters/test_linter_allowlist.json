@@ -92,7 +92,6 @@
   "test/distributed/fsdp/test_fsdp_comm_hooks.py",
   "test/distributed/fsdp/test_fsdp_core.py",
   "test/distributed/fsdp/test_fsdp_dtensor_state_dict.py",
-  "test/distributed/fsdp/test_fsdp_fine_tune.py",
   "test/distributed/fsdp/test_fsdp_flatten_params.py",
   "test/distributed/fsdp/test_fsdp_hybrid_shard.py",
   "test/distributed/fsdp/test_fsdp_ignored_modules.py",
