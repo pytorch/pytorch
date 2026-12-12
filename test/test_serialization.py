@@ -1152,6 +1152,54 @@ class TestSerialization(TestCase, SerializationMixin):
 
         test(io.BytesIO())
 
+    @unittest.skipIf(not IS_FILESYSTEM_UTF8_ENCODING, "requires UTF-8 filesystem encoding")
+    @parametrize("nested", [False, True])
+    def test_cpp_file_reader_non_ascii_path(self, nested):
+        payload = b"non-ascii path"
+        with TemporaryDirectoryName() as dname:
+            if nested:
+                dname = os.path.join(dname, "\u76ee\u5f55", "\u30e2\u30c7\u30eb")
+                os.makedirs(dname)
+            filename = os.path.join(dname, "\u6a21\u578b_\U0001f600.pt")
+            with zipfile.ZipFile(filename, "w") as archive:
+                archive.writestr("archive/data.pkl", payload)
+                archive.writestr("archive/version", "3\n")
+
+            reader = torch._C.PyTorchFileReader(filename)
+            try:
+                self.assertEqual(reader.get_record("data.pkl"), payload)
+            finally:
+                del reader
+
+    @unittest.skipIf(not IS_FILESYSTEM_UTF8_ENCODING, "requires UTF-8 filesystem encoding")
+    @parametrize("nested", [False, True])
+    @parametrize("file_format", ["zip", "flatbuffer"])
+    def test_cpp_file_writer_non_ascii_path(self, nested, file_format):
+        with TemporaryDirectoryName() as dname:
+            if nested:
+                dname = os.path.join(dname, "\u76ee\u5f55", "\u30e2\u30c7\u30eb")
+                os.makedirs(dname)
+            filename = os.path.join(dname, "\u6a21\u578b_\U0001f600.pt")
+            if file_format == "zip":
+                payload = b"non-ascii path"
+                writer = torch._C.PyTorchFileWriter(filename)
+                writer.write_record("data.pkl", payload, len(payload))
+                writer.write_end_of_file()
+                with zipfile.ZipFile(filename) as archive:
+                    record = next(name for name in archive.namelist() if name.endswith("/data.pkl"))
+                    self.assertEqual(archive.read(record), payload)
+            else:
+                class Module(torch.jit.ScriptModule):
+                    def __init__(self):
+                        super().__init__()
+                        self.define("def forward(self, x: int) -> int:\n    return x + 1\n")
+
+                module = Module()
+                module._c._save_for_mobile(filename, _use_flatbuffer=True)
+                with open(filename, "rb") as f:
+                    loaded = torch.jit.jit_module_from_flatbuffer(f)
+                self.assertEqual(loaded(1), 2)
+
     @parametrize('weights_only', (True, False))
     def test_serialization_rejects_torchscript_archives(self, weights_only):
         cu = torch.jit.CompilationUnit('def forward(x: Tensor) -> Tensor:\n    return x + 1\n')

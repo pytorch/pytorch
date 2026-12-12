@@ -28,6 +28,8 @@
 
 #ifdef _WIN32
 #include <Windows.h>
+#include <c10/util/Unicode.h>
+#include <filesystem>
 #endif // _WIN32
 
 namespace caffe2 {
@@ -728,9 +730,15 @@ void PyTorchStreamWriter::setup(const string& file_name) {
 
   const std::string dir_name = parentdir(file_name);
   if (!dir_name.empty()) {
+#ifdef _WIN32
+    std::error_code ec;
+    bool dir_exists = std::filesystem::is_directory(
+        std::filesystem::path(c10::u8u16(dir_name)), ec);
+#else
     struct stat st;
     bool dir_exists =
         (stat(dir_name.c_str(), &st) == 0 && (st.st_mode & S_IFDIR));
+#endif
     TORCH_CHECK(
         dir_exists, "Parent directory ", dir_name, " does not exist.");
   }
@@ -741,9 +749,12 @@ void PyTorchStreamWriter::setup(const string& file_name) {
     try {
       file_stream_.exceptions(std::ios_base::failbit | std::ios_base::badbit);
       file_stream_.open(
+#ifdef _WIN32
+          std::filesystem::path(c10::u8u16(file_name)),
+#else
           file_name,
-          std::ofstream::out | std::ofstream::trunc | std::ofstream::binary
-        );
+#endif
+          std::ofstream::out | std::ofstream::trunc | std::ofstream::binary);
     } catch (const std::ios_base::failure&) {
 #ifdef _WIN32
       // Windows have verbose error code, we prefer to use it than std errno.
