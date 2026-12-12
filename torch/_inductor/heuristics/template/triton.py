@@ -131,9 +131,11 @@ def _log_origami_fallback(err: Exception) -> None:
     log.debug("Origami selection error: %s", err)
 
 
-def _origami_config_key(cfg: BaseConfig) -> tuple[int, int, int]:
-    """Tile dimensions; _filter_configs may change num_stages/num_warps but not these."""
-    return (cfg.block_m, cfg.block_n, cfg.block_k)
+def _origami_config_key(cfg: BaseConfig) -> tuple[int, int, int, int]:
+    """Tile dims plus Origami's occupancy (waves_per_eu); _filter_configs may
+    change num_stages/num_warps but not these. Configs without the attribute
+    (only reachable defensively) key at 0."""
+    return (cfg.block_m, cfg.block_n, cfg.block_k, int(getattr(cfg, "waves_per_eu", 0)))
 
 
 def _tdm_descriptor_orientation(kwargs: dict[str, Any]) -> tuple[bool, bool]:
@@ -3077,8 +3079,8 @@ class MMTemplateConfigMixin(GemmMaxAutotuneTemplateConfigHeuristics):
         device: Any,
         a_stride: Any,
         b_stride: Any,
-    ) -> tuple[list[BaseConfig], dict[tuple[int, int, int], tuple[Any, Any]]]:
-        """Origami's picks for one problem, plus (occupancy, group_m) per tile key.
+    ) -> tuple[list[BaseConfig], dict[tuple[int, int, int, int], tuple[Any, Any]]]:
+        """Origami's picks, plus (occupancy, group_m) per (tile, occupancy) key.
 
         Raises whatever Origami raises; the caller falls back on _ORIGAMI_ERRORS.
         """
@@ -3098,17 +3100,43 @@ class MMTemplateConfigMixin(GemmMaxAutotuneTemplateConfigHeuristics):
         # see TODO at top of file for the upstream-API migration plan.
         problem = _origami_problem(selector)
         hardware = _origami_hardware(selector)
+        # The generated pool carries several entries per (tile, occupancy)
+        # that differ only in fields the perf model does not read, so they
+        # score identically and a raw top-K spends most of its budget
+        # re-returning the same configs (#208663). select_topk_configs ranks
+        # the list it is given, so dedup the pool by (tile, occupancy) first.
+        # Dropping the repeats discards their other config_t fields; that is
+        # lossless for the model's ranking while equal (tile, occupancy)
+        # entries score equally, which test_origami_topk_dedups_duplicate_
+        # pool_entries pins (grid/workgroup mapping on the survivor is not
+        # pinned; it only affects performance).
+        unique_cfgs: list[Any] = []
+        pool_seen: OrderedSet[tuple[int, int, int, int]] = OrderedSet()
+        for cfg in _origami_configs(selector):
+            pool_key = (cfg.mt.m, cfg.mt.n, cfg.mt.k, cfg.occupancy)
+            if pool_key not in pool_seen:
+                pool_seen.add(pool_key)
+                unique_cfgs.append(cfg)
         topk_results = origami_module.select_topk_configs(
             problem,
             hardware,
-            _origami_configs(selector),
+            unique_cfgs,
             config.rocm.origami_topk,
         )
 
+        # Each distinct (tile, occupancy) pick becomes its own autotune
+        # choice: occupancy (waves_per_eu) variants of one tile measure
+        # differently (#208663's wins come from benchmarking them), so
+        # autotune must see all of them. The occupancy rides on the config
+        # as waves_per_eu, which keys origami_params below and survives
+        # _filter_configs (in-tree filters rewrite num_stages in place or
+        # drop whole configs, never rebuild). The seen
+        # guard keeps duplicate top-K entries from emitting the same kernel
+        # twice.
         seen: OrderedSet[tuple[int, int, int, int]] = OrderedSet()
         origami_configs: list[BaseConfig] = []
-        # Tile key -> (occupancy, group_m) for converting the filtered configs.
-        origami_params: dict[tuple[int, int, int], tuple[Any, Any]] = {}
+        # (tile, occupancy) key -> (occupancy, group_m) for filtered configs.
+        origami_params: dict[tuple[int, int, int, int], tuple[Any, Any]] = {}
         try:
             warp_size = DeviceProperties.create(device).warp_size or 64
         except (RuntimeError, AttributeError) as e:
@@ -3145,13 +3173,14 @@ class MMTemplateConfigMixin(GemmMaxAutotuneTemplateConfigHeuristics):
             # ROCmConfigHeuristic._filter_configs normalizes num_stages to
             # self.default_num_stages, so seed with that value to keep the
             # in-flight GemmConfig consistent with the post-filter state.
-            base_config = GemmConfig(
+            base_config = ROCmGemmConfig(
                 block_m=cfg.mt.m,
                 block_n=cfg.mt.n,
                 block_k=cfg.mt.k,
                 num_stages=self.default_num_stages,
                 num_warps=num_warps,
                 group_m=wgm_result.wgm,
+                waves_per_eu=cfg.occupancy,
             )
             origami_configs.append(base_config)
             origami_params[_origami_config_key(base_config)] = (
@@ -3284,7 +3313,7 @@ class MMTemplateConfigMixin(GemmMaxAutotuneTemplateConfigHeuristics):
                 origami_configs, origami_triton_configs = [], {}
 
             # Revalidate the reconstructed Origami tiles. The candidate pool was
-            # filtered above, but selected results are rebuilt as GemmConfig objects.
+            # filtered above, but selected results are rebuilt as ROCmGemmConfig objects.
             if self.uses_tdm_configs:
                 a_row_major, b_row_major = _tdm_descriptor_orientation(kwargs)
                 origami_config_count = len(origami_configs)
