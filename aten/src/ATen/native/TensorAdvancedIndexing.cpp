@@ -592,6 +592,8 @@ DEFINE_DISPATCH(scatter_add_stub);
 DEFINE_DISPATCH(scatter_reduce_stub);
 DEFINE_DISPATCH(scatter_scalar_reduce_stub);
 DEFINE_DISPATCH(scatter_reduce_two_stub);
+DEFINE_DISPATCH(scatter_deterministic_slice_stub);
+REGISTER_NO_CPU_DISPATCH(scatter_deterministic_slice_stub)
 
 DEFINE_DISPATCH(scatter_add_expanded_index_stub);
 DEFINE_DISPATCH(scatter_reduce_expanded_index_stub);
@@ -2293,6 +2295,73 @@ static void _scatter_via_index_put(
   mut_out.index_put_(indices, src_view, accumulate);
 }
 
+// Returns true when deterministic CUDA scatter_add / scatter_src can run one
+// thread per independent slice along `dim` (zero cross-thread races, zero
+// atomics, zero radix sort) instead of global `_scatter_via_index_put`.
+static bool can_use_deterministic_slice_scatter(
+    const Tensor& mut_out,
+    int64_t dim,
+    const Tensor& index,
+    const Tensor& src,
+    bool accumulate) {
+  if (mut_out.device().type() != DeviceType::CUDA) {
+    return false;
+  }
+
+  // Must match the AT_DISPATCH_* dtype lists in
+  // ScatterGatherKernel.cu:launch_scatter_deterministic_slice.
+  const auto st = mut_out.scalar_type();
+  const bool supported_fp_or_complex = st == ScalarType::Float ||
+      st == ScalarType::Double || st == ScalarType::Half ||
+      st == ScalarType::BFloat16 || st == ScalarType::ComplexFloat ||
+      st == ScalarType::ComplexDouble;
+  const bool supported_int_or_bool = st == ScalarType::Byte ||
+      st == ScalarType::Char || st == ScalarType::Short ||
+      st == ScalarType::Int || st == ScalarType::Long || st == ScalarType::Bool;
+  const bool supported_dtype = accumulate
+      ? supported_fp_or_complex
+      : (supported_fp_or_complex || supported_int_or_bool);
+  if (!supported_dtype || src.scalar_type() != st ||
+      index.scalar_type() != ScalarType::Long) {
+    return false;
+  }
+
+  const int64_t ndim = mut_out.dim();
+  if (ndim < 2 || ndim > 12 || index.dim() != ndim || src.dim() != ndim) {
+    return false;
+  }
+
+  // Per-op K caps independent of slice count so path selection is
+  // batch-invariant for every layout. Half/BFloat16 adds sum duplicates in fp32
+  // (O(K^2)): K <= 16.
+  const int64_t k = index.size(dim);
+  int64_t max_k = 256;
+  if (accumulate) {
+    max_k = at::isReducedFloatingType(st) ? 16 : 128;
+  }
+  if (k > max_k) {
+    return false;
+  }
+
+  if (at::has_internal_overlap(mut_out) != MemOverlap::No) {
+    return false;
+  }
+
+  // Check storage aliasing first so non-overlapping broadcast or sliced
+  // src/index tensors (where get_overlap_status returns TooHard) still take
+  // the slice-parallel fast path.
+  if (mut_out.is_alias_of(src) &&
+      at::get_overlap_status(mut_out, src) != MemOverlapStatus::No) {
+    return false;
+  }
+  if (mut_out.is_alias_of(index) &&
+      at::get_overlap_status(mut_out, index) != MemOverlapStatus::No) {
+    return false;
+  }
+
+  return true;
+}
+
 template <
     bool use_new_options = false,
     typename T,
@@ -2344,6 +2413,12 @@ static void scatter_impl(
     // both runtime and compile check are required
     if constexpr (std::is_same_v<T, Tensor>) {
       bool accumulate = reduce.has_value();
+      if (can_use_deterministic_slice_scatter(
+              mut_out, dim, index, src, accumulate)) {
+        scatter_deterministic_slice_stub(
+            self.device().type(), mut_out, dim, index, src, accumulate);
+        return;
+      }
       _scatter_via_index_put(self, dim, index, src, mut_out, accumulate);
       return;
     }
@@ -2435,7 +2510,14 @@ TORCH_IMPL_FUNC(scatter_add)
       (self.device().type() == DeviceType::CUDA ||
        self.device().type() == DeviceType::XPU) &&
       !at::isIntegralType(self.scalar_type(), /*includeBool=*/true)) {
-    _scatter_via_index_put(self, dim, index, src, mut_out, /*accumulate*/ true);
+    if (can_use_deterministic_slice_scatter(
+            mut_out, dim, index, src, /*accumulate=*/true)) {
+      scatter_deterministic_slice_stub(
+          self.device().type(), mut_out, dim, index, src, /*accumulate=*/true);
+    } else {
+      _scatter_via_index_put(
+          self, dim, index, src, mut_out, /*accumulate*/ true);
+    }
   } else {
     if (can_use_expanded_index_path(
             mut_out, dim, index, src, /*is_scatter_like*/ true)) {
