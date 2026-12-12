@@ -21427,7 +21427,9 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         if self.device == "cpu":
             self.skipTest("Skip for CPU device")
 
-        x = torch.randn(100000, 1, 256, device=self.device)
+        # Keep the output count small: Reduction.num_splits skips the
+        # INNER/OUTER vote once numel >= multi_processor_count * 64.
+        x = torch.randn(100000, 1, 64, device=self.device)
 
         @torch.compile
         def f(x):
@@ -24644,9 +24646,19 @@ if RUN_GPU:
         # layernorm backward.
         @torch._inductor.config.patch({"triton.mix_order_reduction": False})
         def test_donated_buffer_inplace(self):
+            from torch._inductor.runtime.hints import DeviceProperties
+
             batch_size = 32
             seq_length = 50
-            hidden_size = 512 if torch.version.hip is not None else 256
+            # The in-place update needs the weight/bias grad reduction to be
+            # split. That needs hidden_size to scale with the warp size (256
+            # on 32-wide devices, 512 on 64-wide ROCm devices) and to stay
+            # below multi_processor_count * 64, where Reduction.num_splits
+            # stops splitting.
+            props = DeviceProperties.create(torch.device(self.device))
+            hidden_size = 8 * props.warp_size_or_default
+            if hidden_size >= props.multi_processor_count * 64:
+                self.skipTest("split heuristics depend on SM count; GPU too small")
 
             inp = torch.randn(
                 batch_size,
