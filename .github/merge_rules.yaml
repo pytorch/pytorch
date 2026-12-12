@@ -198,6 +198,7 @@
   - EasyCLA
   - Lint
   - pull
+  - greenlight-config-check
 
 - name: OSS CI / Runners
   patterns:
