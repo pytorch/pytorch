@@ -5780,7 +5780,8 @@ def upsample_nearestnd(
         if exact:
             x = ops.add(x, ops.constant(0.5, torch.float32))
         x = ops.mul(x, ops.constant(scale, torch.float32))
-        x = ops.to_dtype(x, torch.int32)
+        x = ops.to_dtype(x, torch.int64)
+        x = ops.minimum(x, ops.constant(size - 1, torch.int64))
         return ops.indirect_indexing(x, size, check=False)
 
     def fn(idx):

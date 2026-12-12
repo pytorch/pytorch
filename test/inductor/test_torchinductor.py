@@ -22547,6 +22547,79 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
             check_lowp=False,
         )
 
+    def test_upsample_nearest_index_clamp(self):
+        # Regression test for https://github.com/pytorch/pytorch/issues/207543:
+        # Both _compute_upsample_nearest_indices and Inductor's upsample_nearestnd
+        # lowering must clamp computed source indices to input_size - 1.
+        cases = [
+            (
+                aten.upsample_nearest1d.default,
+                torch.arange(3, dtype=torch.float32, device=self.device).reshape(
+                    1, 1, 3
+                ),
+                ([4], 0.5),
+            ),
+            (
+                aten._upsample_nearest_exact1d.default,
+                torch.arange(3, dtype=torch.float32, device=self.device).reshape(
+                    1, 1, 3
+                ),
+                ([4], 0.5),
+            ),
+            (
+                aten.upsample_nearest2d.default,
+                torch.arange(6, dtype=torch.float32, device=self.device).reshape(
+                    1, 1, 2, 3
+                ),
+                ([5, 5], 0.5, 0.5),
+            ),
+            (
+                aten._upsample_nearest_exact2d.default,
+                torch.arange(6, dtype=torch.float32, device=self.device).reshape(
+                    1, 1, 2, 3
+                ),
+                ([5, 5], 0.5, 0.5),
+            ),
+            (
+                aten.upsample_nearest3d.default,
+                torch.arange(12, dtype=torch.float32, device=self.device).reshape(
+                    1, 1, 2, 2, 3
+                ),
+                ([5, 5, 5], 0.5, 0.5, 0.5),
+            ),
+            (
+                aten._upsample_nearest_exact3d.default,
+                torch.arange(12, dtype=torch.float32, device=self.device).reshape(
+                    1, 1, 2, 2, 3
+                ),
+                ([5, 5, 5], 0.5, 0.5, 0.5),
+            ),
+        ]
+
+        def _make_fn(op, op_args):
+            def fn(t):
+                return op(t, *op_args)
+
+            return fn
+
+        def _make_fn_tuple(op, op_args):
+            def fn_tuple(t):
+                return (op(t, *op_args),)
+
+            return fn_tuple
+
+        for op, x, op_args in cases:
+            fn = _make_fn(op, op_args)
+            expected = fn(x)
+            self.common(fn, (x,), check_lowp=False)
+
+            aot_out = torch.compile(fn, backend="aot_eager")(x)
+            self.assertEqual(aot_out, expected)
+
+            gm = make_fx(_make_fn_tuple(op, op_args), decomposition_table={})(x)
+            lowered_out = compile_fx_inner(gm, [x])([x])[0]
+            self.assertEqual(lowered_out, expected)
+
     # end of class CommonTemplate - add new tests here
 
 
@@ -22867,6 +22940,58 @@ if RUN_CPU:
 
             _, code_vec = run_and_get_cpp_code(opt_f, x_vec)
             FileCheck().check_not(".abs()").run(code_vec)
+
+        def test_upsample_nearest_large_index_clamp(self):
+            # Regression test for https://github.com/pytorch/pytorch/issues/207543:
+            # float32(2**25 / (2**25 + 1)) rounds to 1.0f, producing unclamped index 2**25.
+            from torch._decomp.decompositions import (
+                _compute_upsample_nearest_indices,
+            )
+
+            input_size = 2**25
+            output_size = input_size + 1
+            x = torch.arange(input_size, dtype=torch.float32).reshape(1, 1, -1)
+            x[0, 0, -1] = -999.0
+
+            def _make_fn(mode):
+                def fn(t):
+                    return torch.nn.functional.interpolate(
+                        t, size=(output_size,), mode=mode
+                    )
+
+                return fn
+
+            def _make_fn_tuple(op):
+                def fn_tuple(t):
+                    return (op(t, [output_size], None),)
+
+                return fn_tuple
+
+            for mode, op, exact in (
+                ("nearest", aten.upsample_nearest1d.default, False),
+                ("nearest-exact", aten._upsample_nearest_exact1d.default, True),
+            ):
+                indices = _compute_upsample_nearest_indices(
+                    x, [output_size], [None], exact=exact
+                )
+                self.assertEqual(indices[0].max().item(), input_size - 1)
+                self.assertEqual(indices[0].min().item(), 0)
+                del indices
+
+                fn = _make_fn(mode)
+                aot_out = torch.compile(fn, backend="aot_eager")(x)
+                self.assertEqual(aot_out[0, 0, -1].item(), -999.0)
+                del aot_out
+
+                expected = fn(x)
+                ind_out = torch.compile(fn, backend="inductor")(x)
+                self.assertTrue(torch.equal(ind_out, expected))
+                del ind_out
+
+                gm = make_fx(_make_fn_tuple(op), decomposition_table={})(x)
+                lowered_out = compile_fx_inner(gm, [x])([x])[0]
+                self.assertTrue(torch.equal(lowered_out, expected))
+                del lowered_out, expected
 
     copy_tests(CommonTemplate, CpuTests, "cpu")
 
