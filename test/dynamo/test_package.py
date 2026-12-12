@@ -263,6 +263,11 @@ def _inlined_layer(x):
     return _inlined_mul(_inlined_add(x)).sin()
 
 
+@torch._dynamo.allow_in_graph
+def _in_graph_leaf(x):
+    return x * 3
+
+
 @torch._dynamo.disable
 def _opaque(y):
     return y + 0
@@ -571,6 +576,36 @@ print(eval(f"bbmod.{name}.{path}") is code)
         torch._dynamo.reset()
         return ctx.load_package(fn, self.path())
 
+    def test_an_eager_graph_reloads_as_traced(self):
+        def writes_into_zeros(x):
+            padded = torch.zeros(2, 4)
+            padded[:, :3] = x
+            return padded.flip(1)
+
+        def calls_a_leaf(x):
+            return _in_graph_leaf(x) + 1
+
+        # GraphModule's own pickling retraces the graph's source at load. That
+        # runs torch.zeros there, so flip reads a constant instead of what x is
+        # written into, and it inlines the allow_in_graph leaf.
+        x = torch.randn(2, 3)
+        for fn in (writes_into_zeros, calls_a_leaf):
+            package = CompilePackage(fn)
+            expected = torch._dynamo.optimize("eager", package=package)(fn)(x)
+            eager = dict(package.cached_backends)
+            (traced,) = (backend.__self__.code for backend in eager.values())
+            package, backends = self._reload_eager_package(fn, package, eager)
+            (artifact,) = backends.values()
+            # dill pickles a slice through its own loader, which a process
+            # without dill cannot load.
+            self.assertNotIn(b"dill", artifact.content)
+            self.assertEqual(artifact.after_deserialization().__self__.code, traced)
+            compiled_fn = torch._dynamo.optimize(package=package)(fn)
+            package.install(backends)
+            with torch.compiler.set_stance("fail_on_recompile"):
+                self.assertEqual(compiled_fn(x), expected)
+            package.uninstall()
+
     def test_refuse_callback_runs_a_miss_of_an_eager_fallback_frame_eagerly(self):
         from torch._dynamo.eval_frame import (
             _RecompileRefusedError,
@@ -876,6 +911,33 @@ print(eval(f"bbmod.{name}.{path}") is code)
             base = torch.zeros(8)
             with self.assertRaisesRegex(RuntimeError, "fail_on_recompile"):
                 compiled(base[:4], base[2:6])
+
+    @parametrize("saved_with", (False, True))
+    @torch._dynamo.config.patch(caching_precompile=True)
+    def test_caching_precompile_misses_on_other_compile_on_one_rank(self, saved_with):
+        # The cache keys on the function alone, so it has to miss a package
+        # saved under the other setting: with compile_on_one_rank off, the
+        # graphs bake in values of the rank that traced them.
+        def fn(x):
+            return x.sin() + x.cos()
+
+        x = torch.randn(3, 2)
+        with torch.compiler.config.patch(compile_on_one_rank=saved_with):
+            expected = torch.compile(fn, backend="inductor")(x)
+            self._save_and_reload(expected_backends=1, expected_dynamo=1)
+
+        compiles = torch._dynamo.utils.counters["frames"]["total"]
+        with torch.compiler.config.patch(compile_on_one_rank=not saved_with):
+            self.assertEqual(torch.compile(fn, backend="inductor")(x), expected)
+        self.assertEqual(torch._dynamo.utils.counters["frames"]["total"], compiles + 1)
+
+        torch._dynamo.reset()
+        PrecompileContext.clear()
+        with (
+            torch.compiler.config.patch(compile_on_one_rank=saved_with),
+            torch.compiler.set_stance("fail_on_recompile"),
+        ):
+            self.assertEqual(torch.compile(fn, backend="inductor")(x), expected)
 
     def test_partial_guard_does_not_create_partial_dict(self):
         # Pickling the guards must not create a guarded partial's __dict__:
@@ -2322,6 +2384,7 @@ class TestPackageAccelerator(torch._inductor.test_case.TestCase):
             raise unittest.SkipTest("Requires Triton")
         from torch._inductor.runtime.autotune_cache import (
             _AutotuneCacheBundlerImpl as Bundler,
+            create_cache,
         )
         from torch._inductor.utils import fresh_cache
 
@@ -2334,13 +2397,20 @@ class TestPackageAccelerator(torch._inductor.test_case.TestCase):
         ]
         cold = unittest.mock.Mock()
         cold.get.return_value = None
+
+        # Only the bundled cache is cold.
+        def create_cold_bundled_cache(key, *args, **kwargs):
+            if key == "bundled-autotune-v1":
+                return cold
+            return create_cache(key, *args, **kwargs)
+
         ctx = DiskDynamoStore()
         with (
             fresh_cache(),
             torch._inductor.config.patch(bundled_autotune_remote_cache=True),
             patch(
                 "torch._inductor.runtime.autotune_cache.create_cache",
-                return_value=cold,
+                side_effect=create_cold_bundled_cache,
             ),
             # Without Triton the bundler has no backend hash and fails before
             # it reaches the one-bundle check.
