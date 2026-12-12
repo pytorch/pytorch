@@ -15313,7 +15313,7 @@
     Meta: _fused_sdp_choice_meta
     CPU, NestedTensorCPU: _fused_sdp_choice_cpp
     CUDA, NestedTensorCUDA: _fused_sdp_choice_cuda
-    XPU: _fused_sdp_choice_xpu
+    XPU, NestedTensorXPU: _fused_sdp_choice_xpu
     MPS: _fused_sdp_choice_mps
   tags: nondeterministic_seeded
 
