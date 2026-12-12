@@ -2,7 +2,7 @@
 import operator
 import unittest
 import weakref
-from functools import cache
+from functools import cache, partial
 
 import torch
 import torch._dynamo
@@ -412,6 +412,36 @@ class RecompileUxTests(torch._dynamo.test_case.TestCase):
         res = opt_f(inp, 1)
 
         self.assertEqual(res, inp + 3)
+
+    @parametrize("change", ["args_length", "keywords", "subclass"])
+    def test_partial_input_recompile_hint(self, change):
+        class PartialSubclass(partial):
+            pass
+
+        def scale(a, *rest, k=0):
+            return rest[-1] * a + k
+
+        def fn(p, x):
+            return p(x)
+
+        reasons = []
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: reasons.append(failure.reason)
+        )(fn)
+        x = torch.randn(2)
+        compiled(partial(scale, 2, 0), x)
+        new = {
+            "args_length": partial(scale, 2),
+            "keywords": partial(scale, 2, 0, k=1),
+            "subclass": PartialSubclass(scale, 2, 0),
+        }[change]
+        self.assertEqual(compiled(new, x), fn(new, x))
+
+        self.assertEqual(len(reasons), 1)
+        self.assertIn(
+            "(HINT: Dynamo traced this functools.partial by unpacking its function, bound positional arguments and keywords, and guards its type, how many positional arguments it binds, and its keyword names. A partial subclass, or a partial that binds a different number of positional arguments or different keywords, recompiles.)",
+            reasons[0],
+        )
 
 
 class RecompileLimitKwargTests(torch._dynamo.test_case.TestCase):
