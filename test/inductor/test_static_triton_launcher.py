@@ -504,6 +504,82 @@ class TestStaticTritonLauncherUnit(TestCase):
         self.assertIsNone(owner_ref())
         self.assertEqual(unloaded_modules, [0xC0FFEE])
 
+    def test_reselection_invalidates_cached_fast_launcher(self):
+        calls = []
+
+        class Kernel:
+            uses_static_lds = False
+
+            def run(self, *args, **kwargs):
+                calls.append(self.function)
+
+            def close(self):
+                self.function = None
+
+        class FastLauncher:
+            def __init__(self, function, *args):
+                self.function = function
+
+            def __call__(self, *args):
+                calls.append(self.function)
+
+        autotuner, old_launcher, old_kernel = self._make_autotuner_and_static_launcher(
+            "cuda", Kernel
+        )
+        _, selected_launcher, selected_kernel = (
+            self._make_autotuner_and_static_launcher("cuda", Kernel)
+        )
+        selected_kernel.function = 0xCAFE
+        for launcher in (old_launcher, selected_launcher):
+            launcher.config = SimpleNamespace(found_by_coordesc=True)
+            launcher.cache_hash = "hash"
+            launcher.n_regs = launcher.n_spills = launcher.shared = 0
+            launcher.store_cubin = False
+        autotuner.__dict__.update(
+            launchers=[old_launcher, selected_launcher],
+            compile_results=[],
+            benchmark_all_configs=lambda *args, **kwargs: {
+                old_launcher: 2.0,
+                selected_launcher: 1.0,
+            },
+            precompile_time_taken_ns=0,
+            save_cache_hook=None,
+            fn=SimpleNamespace(__name__="selection_test"),
+            triton_interpret=False,
+            _plugins=[],
+            _cache_eligible=False,
+            _pre_launch=lambda *args, **kwargs: None,
+            _post_launch=lambda: None,
+        )
+        with mock.patch("torch._C._FastCudaLauncher", FastLauncher, create=True):
+            autotuner._cached_launcher = autotuner._build_fast_launcher(old_launcher)
+        self.assertIsNotNone(autotuner._cached_launcher)
+
+        autotuner.autotune_to_one_config()
+        autotuner.run(1, 1, 1, stream=0)
+
+        self.assertIsNone(old_kernel.function)
+        self.assertEqual(autotuner.launchers, [selected_launcher])
+        self.assertEqual(calls, [selected_kernel.function])
+
+    def test_rebuilding_launchers_invalidates_cached_launcher(self):
+        autotuner = object.__new__(CachingAutotuner)
+        autotuner.device_props = SimpleNamespace(type="cpu", index=None)
+        autotuner.launchers = []
+        autotuner._cached_launcher = lambda: None
+
+        def selected_launcher():
+            return None
+
+        autotuner.compile_results = [
+            SimpleNamespace(make_launcher=lambda: selected_launcher)
+        ]
+
+        autotuner._make_launchers()
+
+        self.assertIsNone(autotuner._cached_launcher)
+        self.assertEqual(autotuner.launchers, [selected_launcher])
+
     def test_resolve_load_device_cpu_stays_none(self):
         # CPU has no device index; its DeviceGuard is a no-op. Resolving its None to a
         # concrete index makes the guard call exchange_device, which CPU does not

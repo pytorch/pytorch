@@ -2617,6 +2617,9 @@ class triton:
     # Setting to None means uninitialized
     autotune_at_compile_time: bool | None = autotune_at_compile_time_default()
 
+    # Additional benchmark cache policies: "spill_rejections", "assertion_fallbacks".
+    benchmark_cache_features: tuple[str, ...] = ()
+
     # We use random tensors for autotune by default. Setting this as true will let us
     # use inputs from sample inputs to autotune user defined triton kernels.
     # Side effect for this option is increased memory footprint during first pass compilation.
