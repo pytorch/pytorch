@@ -1050,11 +1050,41 @@ def _dim_keepdim_from_schema(
     return dim, keepdim
 
 
+def _vector_norm_full_mesh_strategy_filter(
+    mesh: DeviceMesh,
+    op_schema: OpSchema,
+    input_specs: list[DTensorSpec],
+    output_specs: DTensorSpec | tuple[DTensorSpec | None, ...],
+) -> bool:
+    """Reject norm strategies without an identity that leave a reduced dim's shard empty.
+
+    The vector_norm kernel raises on an empty reduced dim for ord = inf and for
+    every negative ord (-inf, and finite ones like -1 or -2.5): these norms have
+    no identity, so the rank holding an empty shard raises while the other
+    ranks wait in the all-reduce. Shard splits like torch.chunk, so 6 rows on 4
+    ranks are split 2, 2, 2, 0. The other norms (ord >= 0 finite) reduce an
+    empty shard to 0, which the Partial reduction ignores. Foreach ops reach
+    this with the per-tensor op, whose ord is also the second argument.
+    """
+    args = op_schema.args_schema
+    norm_type = args[1] if len(args) > 1 else 2
+    if not isinstance(norm_type, (int, float, str)):
+        raise AssertionError(f"Expected int, float, or str, got {type(norm_type)}")
+    norm_type = float(norm_type)
+    if not (norm_type < 0 or norm_type == math.inf):
+        return True
+    input_spec = input_specs[0]
+    dim, _ = _dim_keepdim_from_schema(op_schema.op, args, op_schema.kwargs_schema)
+    dims = _infer_reduction_dims(dim, input_spec.ndim, op_schema.op)
+    return not has_empty_shard(input_spec, dims)
+
+
 @register_single_dim_strategy(
     [aten.linalg_vector_norm.default, aten.norm.Scalar],
     schema_info=RuntimeSchemaInfo(1),
     allow_uneven_sharding=True,
     allow_unbacked_sharding=False,
+    full_mesh_strategy_filter=_vector_norm_full_mesh_strategy_filter,
 )
 def vector_norm_single_dim_strategy(
     op: torch._ops.OpOverload,
@@ -1093,6 +1123,7 @@ register_single_dim_strategy(
     schema_info=RuntimeSchemaInfo(1, needs_pytree=True),
     allow_uneven_sharding=True,
     allow_unbacked_sharding=False,
+    full_mesh_strategy_filter=_vector_norm_full_mesh_strategy_filter,
 )(vector_norm_single_dim_strategy)
 
 
@@ -2113,9 +2144,10 @@ def linalg_batch_dim_strategy(
     return strategies
 
 
-# linalg_pinv has optional tensor kwargs atol, rtol (scalar tensors when present).
-# Schema: (Tensor self, *, Tensor? atol=None, Tensor? rtol=None, bool hermitian) -> Tensor
-# When atol/rtol are None, num_inputs=1; when present, they add to num_inputs.
+# linalg_pinv(A, *, atol, rtol) cuts singular values below max(atol, rtol * sigma_max)
+# per matrix. The optional atol/rtol tensors broadcast against A's batch dims, so
+# the output batch shape is broadcast(A.shape[:-2], atol.shape, rtol.shape). Shard
+# any dim of that batch shape; an input that broadcasts along it stays Replicate.
 @register_single_dim_strategy(
     [aten.linalg_pinv.atol_rtol_tensor],
     schema_info=RuntimeSchemaInfo(1),
@@ -2126,21 +2158,23 @@ def linalg_pinv_strategy(
     args_schema: tuple[Any, ...],
     kwargs_schema: dict[str, Any],
 ) -> list[list[Placement | _ShardingPlaceholder]]:
-    ndim = _get_ndim(args_schema[0])
-    # Count optional tensor kwargs that are actually present
-    extra_tensors = sum(
-        isinstance(kwargs_schema.get(k), TensorMeta) for k in ("atol", "rtol")
-    )
-    strategies: list[list[Placement | _ShardingPlaceholder]] = []
-    for dim in range(ndim - 2):
-        s: list[Placement | _ShardingPlaceholder] = [
-            _ShardingPlaceholder(dim),
-            _ShardingPlaceholder(dim),
-        ]
-        # atol, rtol are scalar tensors — always Replicate
-        s.extend([Replicate()] * extra_tensors)
-        strategies.append(s)
-    return strategies
+    # Each strategy lists tensor kwargs after A, in kwargs_schema order.
+    tols = [
+        v
+        for k, v in kwargs_schema.items()
+        if k in ("atol", "rtol") and isinstance(v, TensorMeta)
+    ]
+    shapes = [args_schema[0].shape[:-2], *(t.shape for t in tols)]
+    batch_shape = torch.broadcast_shapes(*shapes)
+    dims_maps = [infer_broadcast_dims_map(batch_shape, shape) for shape in shapes]
+
+    def place(d: int) -> Placement | _ShardingPlaceholder:
+        return _ShardingPlaceholder(d) if d >= 0 else Replicate()
+
+    return [
+        [_ShardingPlaceholder(dim), *(place(m[dim]) for m in dims_maps)]
+        for dim in range(len(batch_shape))
+    ]
 
 
 # linalg_cross is pointwise on every dim except the cross-product dim (which
