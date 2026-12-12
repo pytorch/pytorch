@@ -379,8 +379,12 @@ class _CapturedBackends:
 
     def collect(self) -> dict[str, BackendCacheArtifact[Any]]:
         """The compiled subgraphs this capture produced, keyed by backend id."""
+        from torch._dynamo.aot_compile_types import SerializableCallable
         from torch._dynamo.output_graph import noop_graph_call
-        from torch._dynamo.precompile_context import EagerCacheArtifact
+        from torch._dynamo.precompile_context import (
+            EagerCacheArtifact,
+            SerializableCallableCacheArtifact,
+        )
         from torch._functorch._aot_autograd.aot_autograd_result import (
             BundledAOTAutogradCacheArtifact,
         )
@@ -393,7 +397,11 @@ class _CapturedBackends:
         for backend_id in sorted(entry.backend_ids):
             artifact = self._artifacts.get(backend_id)
             backend = self._package.cached_backends.get(backend_id)
-            if artifact is None and backend is not None:
+            if isinstance(backend, SerializableCallable):
+                # What the backend returned, over a graph AOTAutograd filed
+                # while the backend compiled.
+                artifact = SerializableCallableCacheArtifact(backend_id, backend)
+            elif artifact is None and backend is not None:
                 # An eager "backend" is an fx graph with no compiled artifact of
                 # its own, and output_graph short-circuits an empty graph to
                 # noop_graph_call without filing anything under its id, which
@@ -409,15 +417,16 @@ class _CapturedBackends:
             if self._backend_name not in ("inductor", "eager"):
                 hint += (
                     " A custom backend has to compile through AOTAutograd, with "
-                    "compilers that return an OutputCode. A registered backend "
-                    "is given by its name."
+                    "compilers that return an OutputCode, or return a "
+                    "torch._dynamo.aot_compile_types.SerializableCallable. A "
+                    "registered backend is given by its name."
                 )
             raise PackageError(
                 f"precompile captured {len(entry.backend_ids)} backend graph(s) but "
                 f"{len(missing)} of them recorded no serializable artifact: "
                 f"{missing}. A graph reaches the artifact through the AOTAutograd "
-                "cache (bundled_autograd_cache); one that cache bypassed, or that "
-                f"was compiled without it, cannot be served. {hint}"
+                "cache (bundled_autograd_cache) or as the SerializableCallable its "
+                f"backend returned; one with neither cannot be served. {hint}"
             )
         if self._backend_name != "inductor":
             for backend_id in entry.backend_ids:
