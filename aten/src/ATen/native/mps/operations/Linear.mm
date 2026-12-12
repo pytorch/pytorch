@@ -96,9 +96,7 @@ Tensor _mps_linear(const Tensor& input, const Tensor& weight_arg, const std::opt
   // y=x*wT+b
 
   TORCH_CHECK(supportedFloatingOrComplexType(input), "MPS device does not support linear for non-float inputs");
-  TORCH_CHECK(input.is_mps(), "Tensor for argument input is on ", input.device(), " but expected on mps");
   TORCH_CHECK(supportedFloatingOrComplexType(weight_arg), "MPS device does not support linear for non-float weights");
-  TORCH_CHECK(weight_arg.is_mps(), "Tensor for argument weight is on ", weight_arg.device(), " but expected on mps");
   TORCH_CHECK(input.scalar_type() == weight_arg.scalar_type(),
               "input and weight must have the same dtype, but got ",
               input.scalar_type(),
@@ -108,7 +106,6 @@ Tensor _mps_linear(const Tensor& input, const Tensor& weight_arg, const std::opt
   const Tensor& bias = *(at::borrow_from_optional_tensor(bias_opt));
   const bool is_bias_defined = bias.defined();
   if (is_bias_defined) {
-    TORCH_CHECK(bias.is_mps(), "Tensor for argument bias is on ", bias.device(), " but expected on mps");
     TORCH_CHECK(supportedFloatingOrComplexType(bias), "MPS device does not support linear for non-float bias");
     TORCH_CHECK(input.scalar_type() == bias.scalar_type(),
                 "input and bias must have the same dtype, but got ",
@@ -287,8 +284,7 @@ Tensor _mps_linear(const Tensor& input, const Tensor& weight_arg, const std::opt
 }
 
 static Tensor _mps_linear_backward_input(IntArrayRef input_size, const Tensor& grad_output, const Tensor& weight) {
-  TORCH_CHECK(grad_output.is_mps(), "mps_linear_backward: grad_output needs to be mps layout");
-  TORCH_CHECK(weight.device().is_mps() && supportedFloatingOrComplexType(weight),
+  TORCH_CHECK(supportedFloatingOrComplexType(weight),
               "mps_linear_backward: unsupported weights data type: ",
               weight.scalar_type());
   TORCH_CHECK(supportedFloatingOrComplexType(grad_output),
@@ -315,9 +311,6 @@ static std::tuple<Tensor, Tensor> _mps_linear_backward_weights(const Tensor& gra
                                                                const Tensor& input,
                                                                const Tensor& weight,
                                                                bool bias_defined) {
-  TORCH_CHECK(grad_output.is_mps() && input.is_mps(),
-              "_mps_linear_backward: grad_output and input needs to be mps layout");
-
   TORCH_CHECK(supportedFloatingOrComplexType(grad_output),
               "MPS device does not support linear backward for non-float inputs");
 

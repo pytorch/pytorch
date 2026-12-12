@@ -13,7 +13,7 @@ import torch
 from torch._inductor.virtualized import V
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._pytree import tree_map, tree_map_only
-from torch.utils._sympy.functions import Mod
+from torch.utils._sympy.functions import FloorDiv, Mod
 
 
 if TYPE_CHECKING:
@@ -488,6 +488,15 @@ def set_head_dim_values(
         "SAFE_HEAD_DIM",
         is_power_of_2(qk_head_dim_static) and is_power_of_2(v_head_dim_static),
     )
+
+
+def get_gqa_shared_heads(num_q_heads: _IntLike, num_kv_heads: _IntLike) -> int:
+    """Return Hq // Hkv as a concrete int, guarding on it when the heads are symbolic.
+
+    GQA_SHARED_HEADS is a template constexpr, so the ratio must be static even when
+    Hq or Hkv are dynamic; the graph recompiles once per distinct GQA ratio.
+    """
+    return V.graph.sizevars.guard_int(FloorDiv(num_q_heads, num_kv_heads))
 
 
 def is_power_of_2(n):
