@@ -3975,7 +3975,7 @@ Call this whenever a new thread is created in order to propagate values from
       },
       py::arg("tensor"),
       R"doc(
-Record completion of earlier CUDA COW uses on the current stream without blocking the CPU.
+Record completion of earlier CUDA or XPU COW uses on the current stream without blocking the CPU.
 
 First join all earlier uses through this tensor, storage aliases (including views),
 and saved pointers onto the current stream. Include uses before the first lazy clone

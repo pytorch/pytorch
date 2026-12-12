@@ -2,6 +2,7 @@
 
 #include <c10/core/Allocator.h>
 #include <c10/core/DeviceGuard.h>
+#include <c10/core/DeviceType.h>
 #include <c10/core/StorageImpl.h>
 #include <c10/core/StreamGuard.h>
 #include <c10/core/impl/COWDeleter.h>
@@ -63,12 +64,14 @@ void check_cow_read(const StorageImpl* storage) {
       impl->getStreamCaptureId(impl->getStream(data_ptr.device()));
   TORCH_CHECK(
       capture_id == 0 || capture_id == ref->ctx->capture_id(),
-      "Materialize COW graph inputs before CUDA graph capture; an existing "
-      "lazy snapshot cannot change its address inside another capture");
+      "Materialize COW graph inputs before ",
+      c10::DeviceTypeName(data_ptr.device().type()),
+      " graph capture; an existing lazy snapshot cannot change its address "
+      "inside another capture");
 }
 
 void record_done(StorageImpl& storage) {
-  if (!storage.device().is_cuda()) {
+  if (!storage.device().is_cuda() && !storage.device().is_xpu()) {
     return;
   }
   if (auto* ref = storage.data_ptr_.cast_context<COWReference>(cow_deleter)) {
@@ -96,10 +99,12 @@ c10::intrusive_ptr<StorageImpl> lazy_clone_storage(StorageImpl& storage) {
   std::optional<Stream> stream;
   uint64_t capture_id = 0;
   c10::OptionalDeviceGuard device_guard;
-  if (data_ptr.device().is_cuda()) {
+  if (data_ptr.device().is_cuda() || data_ptr.device().is_xpu()) {
     TORCH_CHECK(
         storage.allocator() != nullptr,
-        "Cannot copy CUDA COW storage without an allocator");
+        "Cannot copy ",
+        c10::DeviceTypeName(data_ptr.device().type()),
+        " COW storage without an allocator");
     device_guard.reset_device(data_ptr.device());
     // Do not accumulate an allocation history on a long-lived storage.
     if (storage.extra_meta_ && storage.extra_meta_->cow_retired_data) {
@@ -179,8 +184,9 @@ void materialize_cow(StorageImpl* storage) {
       TORCH_CHECK(
           capture_id == ctx->capture_id() &&
               impl->getStreamCaptureId(*ctx->stream()) == ctx->capture_id(),
-          "Cannot materialize shared COW storage across CUDA graph capture "
-          "boundaries; resolve the lazy clone before capture ends");
+          "Cannot materialize shared COW storage across ",
+          c10::DeviceTypeName(data_ptr.device().type()),
+          " graph capture boundaries; resolve the lazy clone before capture ends");
       auto& retired = storage->get_extra_meta().cow_retired_data;
       TORCH_INTERNAL_ASSERT(!retired);
       {
