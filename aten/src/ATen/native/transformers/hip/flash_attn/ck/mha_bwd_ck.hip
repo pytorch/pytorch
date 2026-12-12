@@ -10,6 +10,7 @@
 #include <memory>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 namespace pytorch_flash {
 
@@ -93,23 +94,6 @@ void set_fmha_bwd_workspace_alloc([[maybe_unused]] Args &args, [[maybe_unused]] 
     }
 }
 
-// Even in batch mode the CK backward launcher stages dq-accumulation metadata through a
-// host workspace (host_ws_size_ is padded to 4 KiB for the non-QrQtrDor pipeline), so
-// prepare_workspace_async requires a pinned-host allocator. Gate it like workspace_alloc.
-template <typename T, typename = void>
-struct has_fmha_bwd_args_pinned_host_alloc : std::false_type {};
-
-template <typename T>
-struct has_fmha_bwd_args_pinned_host_alloc<T, std::void_t<decltype(std::declval<T&>().pinned_host_alloc)>>
-    : std::true_type {};
-
-template <typename Args, typename Fn>
-void set_fmha_bwd_pinned_host_alloc([[maybe_unused]] Args &args, [[maybe_unused]] Fn &&pinned_host_alloc)
-{
-    if constexpr(has_fmha_bwd_args_pinned_host_alloc<Args>::value) {
-        args.pinned_host_alloc = std::forward<Fn>(pinned_host_alloc);
-    }
-}
 
 aiter::mha_bwd_args get_ck_fmha_bwd_args(const mask_info &mask,
                                          std::string dtype,
@@ -355,6 +339,11 @@ mha_bwd_ck(const at::Tensor &dout,                   // batch_size x seqlen_q x 
     if (is_causal) { window_size_right = 0; }
 
     bool is_dropout = p_dropout > 0.0;
+    // CK loads the seed/offset through these tensors' pointers on the device.
+    TORCH_CHECK(!is_dropout || (philox_seed.is_cuda() && philox_offset.is_cuda()),
+                "CK flash attention backward with dropout needs philox_seed and philox_offset on the "
+                "GPU (the tensors the forward returned), got ", philox_seed.device(), " and ",
+                philox_offset.device());
     auto stream = at::cuda::getCurrentCUDAStream().stream();
 
     auto q_dtype = q.dtype();
@@ -495,8 +484,8 @@ mha_bwd_ck(const at::Tensor &dout,                   // batch_size x seqlen_q x 
     int64_t counter_offset = batch_size * num_heads * ck_tile::get_warp_size();
     std::pair<uint64_t*, uint64_t*> drop_seed_offset = {nullptr,nullptr};
     if(is_dropout) {
-        drop_seed_offset.first = philox_seed.data_ptr<uint64_t>();
-        drop_seed_offset.second = philox_offset.data_ptr<uint64_t>();
+        drop_seed_offset.first = reinterpret_cast<uint64_t*>(philox_seed.data_ptr<int64_t>());
+        drop_seed_offset.second = reinterpret_cast<uint64_t*>(philox_offset.data_ptr<int64_t>());
     }
 
     // An empty batch or query sequence has no work: the grads allocated above are
@@ -536,28 +525,23 @@ mha_bwd_ck(const at::Tensor &dout,                   // batch_size x seqlen_q x 
                 p_dropout,
                 drop_seed_offset);
 
-        // Device scratch allocator for newer AITER (kernel-managed dq workspace). The
-        // returned pointer must stay valid until aiter::mha_bwd returns, so keep the
-        // backing tensor alive in this scope. No-op against older AITER (field absent).
-        at::Tensor workspace;
-        auto workspace_alloc = [&workspace, opts](size_t bytes, bool zero_init) -> void* {
-            workspace = zero_init
+        // Device scratch allocator for newer AITER (kernel-managed dq workspace). Every
+        // pointer it hands out is used by kernels queued before aiter::mha_bwd returns,
+        // so each allocation is kept until this scope ends: reusing one tensor would
+        // free an earlier buffer that a later allocation could then alias. Freeing at
+        // scope end is safe, the caching allocator is stream-ordered. No-op against
+        // older AITER (field absent).
+        std::vector<at::Tensor> workspaces;
+        auto workspace_alloc = [&workspaces, opts](size_t bytes, bool zero_init) -> void* {
+            workspaces.push_back(zero_init
                             ? at::zeros({static_cast<int64_t>(bytes)}, opts.dtype(at::kByte))
-                            : at::empty({static_cast<int64_t>(bytes)}, opts.dtype(at::kByte));
-            return workspace.data_ptr();
+                            : at::empty({static_cast<int64_t>(bytes)}, opts.dtype(at::kByte)));
+            return workspaces.back().data_ptr();
         };
-        // Required even in batch mode: the launcher stages dq-accumulation metadata via a
-        // host workspace and H2D-copies it, so prepare_workspace_async needs a pinned
-        // buffer. The returned shared_ptr owns the lifetime (aiter extends it across the
-        // stream). No-op against older AITER (field absent).
-        auto pinned_host_alloc = [](size_t bytes) -> std::shared_ptr<void> {
-            auto t = std::make_shared<at::Tensor>(at::empty(
-                {static_cast<int64_t>(bytes)},
-                at::TensorOptions().dtype(at::kByte).pinned_memory(true)));
-            return std::shared_ptr<void>(t, t->data_ptr());
-        };
+        // No pinned-host allocator: aiter requires one only in group mode, and
+        // fmha_bwd_launcher::prepare_workspace_async ignores it (the workspace metadata
+        // is built on the device).
         set_fmha_bwd_workspace_alloc(args, workspace_alloc);
-        set_fmha_bwd_pinned_host_alloc(args, pinned_host_alloc);
 
         float t = aiter::mha_bwd(args, stream_config);
 

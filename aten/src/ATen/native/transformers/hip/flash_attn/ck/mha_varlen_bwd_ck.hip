@@ -10,6 +10,7 @@
 #include <memory>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 namespace pytorch_flash {
 
@@ -363,6 +364,11 @@ mha_varlen_bwd_ck(const at::Tensor &dout,                   // total_q x num_hea
     if (is_causal) { window_size_right = 0; }
 
     bool is_dropout = p_dropout > 0.0;
+    // CK loads the seed/offset through these tensors' pointers on the device.
+    TORCH_CHECK(!is_dropout || (philox_seed.is_cuda() && philox_offset.is_cuda()),
+                "CK flash attention backward with dropout needs philox_seed and philox_offset on the "
+                "GPU (the tensors the forward returned), got ", philox_seed.device(), " and ",
+                philox_offset.device());
     auto stream = at::cuda::getCurrentCUDAStream().stream();
 
     auto q_dtype = q.dtype();
@@ -509,13 +515,14 @@ mha_varlen_bwd_ck(const at::Tensor &dout,                   // total_q x num_hea
         softmax_d.zero_();
     }
 
-    uint64_t drop_seed = 1, drop_offset = 0;
-
+    // CK reads the seed/offset through these pointers on the device, so they must
+    // be the device tensors mha_varlen_fwd_ck returned (as in mha_bwd_ck), never
+    // host addresses.
+    std::pair<uint64_t*, uint64_t*> drop_seed_offset = {nullptr, nullptr};
     if (is_dropout) {
-        drop_seed = *reinterpret_cast<uint64_t*>(philox_seed.data_ptr());
-        drop_offset = *reinterpret_cast<uint64_t*>(philox_offset.data_ptr());
+        drop_seed_offset.first = reinterpret_cast<uint64_t*>(philox_seed.data_ptr<int64_t>());
+        drop_seed_offset.second = reinterpret_cast<uint64_t*>(philox_offset.data_ptr<int64_t>());
     }
-    auto drop_seed_offset = std::make_pair(&drop_seed, &drop_offset);
 
     // An empty batch or query sequence has no work: the grads allocated above are
     // already the correct empty result, so skip the launch rather than reject it.
@@ -555,17 +562,21 @@ mha_varlen_bwd_ck(const at::Tensor &dout,                   // total_q x num_hea
                 p_dropout,
                 drop_seed_offset);
 
-        // Group mode requires both callbacks on newer AITER (kernel-managed dq scratch
-        // and pinned-host staging for the async metadata pipeline). The device workspace
-        // pointer must stay valid until aiter::mha_bwd returns, so keep its backing
-        // tensor alive in this scope; the pinned buffer's lifetime is owned by the
-        // returned shared_ptr (aiter extends it across the stream). No-ops on older AITER.
-        at::Tensor workspace;
-        auto workspace_alloc = [&workspace, opts](size_t bytes, bool zero_init) -> void* {
-            workspace = zero_init
+        // Group mode requires both callbacks on newer AITER. Device scratch: every pointer
+        // workspace_alloc hands out is used by kernels queued before aiter::mha_bwd
+        // returns, so each allocation is kept until this scope ends (reusing one tensor
+        // would free an earlier buffer that a later allocation could alias; freeing at
+        // scope end is safe, the caching allocator is stream-ordered). Pinned host:
+        // aiter requires the callback in group mode, but the current
+        // fmha_bwd_launcher::prepare_workspace_async overload ignores it (metadata is
+        // built on the device); the returned shared_ptr owns the buffer. No-ops on older
+        // AITER.
+        std::vector<at::Tensor> workspaces;
+        auto workspace_alloc = [&workspaces, opts](size_t bytes, bool zero_init) -> void* {
+            workspaces.push_back(zero_init
                             ? at::zeros({static_cast<int64_t>(bytes)}, opts.dtype(at::kByte))
-                            : at::empty({static_cast<int64_t>(bytes)}, opts.dtype(at::kByte));
-            return workspace.data_ptr();
+                            : at::empty({static_cast<int64_t>(bytes)}, opts.dtype(at::kByte)));
+            return workspaces.back().data_ptr();
         };
         auto pinned_host_alloc = [](size_t bytes) -> std::shared_ptr<void> {
             auto t = std::make_shared<at::Tensor>(at::empty(
