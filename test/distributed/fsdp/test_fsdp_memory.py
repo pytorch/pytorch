@@ -8,14 +8,16 @@ import torch.nn as nn
 import torch.optim as optim
 from torch import distributed as dist
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+from torch.testing._internal.common_device_type import (
+    instantiate_device_type_tests,
+    onlyAccelerator,
+)
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_fsdp import FSDPTest
 from torch.testing._internal.common_utils import (
-    instantiate_parametrized_tests,
+    HardwareClassification,
     parametrize,
     run_tests,
-    TEST_CUDA,
-    TEST_HPU,
     TEST_WITH_DEV_DBG_ASAN,
 )
 from torch.utils.checkpoint import checkpoint
@@ -32,14 +34,12 @@ if TEST_WITH_DEV_DBG_ASAN:
     )
     sys.exit(0)
 
-device_type = acc.type if (acc := torch.accelerator.current_accelerator()) else "cpu"
 
-
-def get_cur_mem(rank, result, prefix):
+def get_cur_mem(device, result, prefix):
     """Collect memory allocated values in a result dict in MB"""
-    if TEST_CUDA:
+    if device.type == "cuda":
         torch._C._cuda_clearCublasWorkspaces()
-    result[prefix] = round(torch.accelerator.memory_allocated() / 1024 / 1024)
+    result[prefix] = round(torch.accelerator.memory_allocated(device) / 1024 / 1024)
 
 
 class Model(nn.Module):
@@ -108,20 +108,37 @@ def create_model(with_fsdp, with_checkpoint, model_hidden_dim):
 
 
 class TestFSDPMemory(FSDPTest):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @classmethod
+    def setUpClass(cls):
+        if cls.device_type == "hpu":
+            raise unittest.SkipTest(
+                "Memory will be different for CUDA and HPU, skipping"
+            )
+        accelerator = torch.accelerator.current_accelerator()
+        if torch.device(cls.device_type) != accelerator:
+            raise unittest.SkipTest(
+                f"FSDP workers use the current accelerator ({accelerator}), "
+                f"but this test targets {cls.device_type}"
+            )
+        super().setUpClass()
+
     @property
     def world_size(self):
         return 2
 
-    def _dist_train(self, with_checkpoint, expected, model_hidden_dim, iterations):
-        gpu_id = self.rank
-        batch = torch.randn(size=(2, 3, 224, 224)).to(device_type)
+    def _dist_train(
+        self, device, with_checkpoint, expected, model_hidden_dim, iterations
+    ):
+        batch = torch.randn(size=(2, 3, 224, 224)).to(device)
 
         model = create_model(
             with_fsdp=True,
             with_checkpoint=with_checkpoint,
             model_hidden_dim=model_hidden_dim,
         )
-        model = model.to(device_type)
+        model = model.to(device)
         model = FSDP(model)
 
         # We enable momentum so that after the first iteration, the optimizer state is added
@@ -131,24 +148,24 @@ class TestFSDPMemory(FSDPTest):
 
         results = {}  # results of memory stats
         for iteration in range(iterations):
-            get_cur_mem(gpu_id, results, f"iter {iteration}: start")
+            get_cur_mem(device, results, f"iter {iteration}: start")
 
             out = model(batch)
-            get_cur_mem(gpu_id, results, f"iter {iteration}: after fwd")
+            get_cur_mem(device, results, f"iter {iteration}: after fwd")
 
             out = sum(o.sum() for o in out[0])
-            fake_loss = criterion(out, torch.tensor(0.0).to(device_type))
-            get_cur_mem(gpu_id, results, f"iter {iteration}: after loss")
+            fake_loss = criterion(out, torch.tensor(0.0).to(device))
+            get_cur_mem(device, results, f"iter {iteration}: after loss")
 
             fake_loss.backward()
-            get_cur_mem(gpu_id, results, f"iter {iteration}: after bwd")
+            get_cur_mem(device, results, f"iter {iteration}: after bwd")
 
             optimizer.step()
-            get_cur_mem(gpu_id, results, f"iter {iteration}: after step")
+            get_cur_mem(device, results, f"iter {iteration}: after step")
 
             # It is important to use `set_to_none` below, not optimizer.zero_grad() to reclaim memory.
             model.zero_grad(set_to_none=True)
-            get_cur_mem(gpu_id, results, f"iter {iteration}: done")
+            get_cur_mem(device, results, f"iter {iteration}: done")
 
         def cmp(results, expected):
             ret = ""
@@ -162,17 +179,18 @@ class TestFSDPMemory(FSDPTest):
         output = cmp(results, expected)
         self.assertEqual(output, "")
 
-    @unittest.skipIf(TEST_HPU, "Memory will be different for CUDA and HPU, skipping")
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2)
     @parametrize("ckpt", ["no_ckpt", "ckpt"])
-    def test_fsdp_memory(self, ckpt):
+    def test_fsdp_memory(self, device, ckpt):
+        device = torch.device(torch.device(device).type, self.rank)
         # hidden_dim 128: model size ~4MB
         model_hidden_dim = 128
 
         model = create_model(
             with_fsdp=False, with_checkpoint=False, model_hidden_dim=model_hidden_dim
-        ).to(device_type)
-        model_size_mb = round(torch.accelerator.memory_allocated() / 1024 / 1024)
+        ).to(device)
+        model_size_mb = round(torch.accelerator.memory_allocated(device) / 1024 / 1024)
         del model
 
         sharded_model_size_mb = int(model_size_mb / self.world_size)
@@ -226,6 +244,7 @@ class TestFSDPMemory(FSDPTest):
         with_ckpt = ckpt == "ckpt"
 
         self._dist_train(
+            device,
             with_ckpt,
             expected,
             model_hidden_dim,
@@ -233,6 +252,6 @@ class TestFSDPMemory(FSDPTest):
         )
 
 
-instantiate_parametrized_tests(TestFSDPMemory)
+instantiate_device_type_tests(TestFSDPMemory, globals(), allow_xpu=True)
 if __name__ == "__main__":
     run_tests()
