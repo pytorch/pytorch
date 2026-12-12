@@ -376,11 +376,11 @@ elseif(KINETO_BACKEND STREQUAL "rocm")
         $<BUILD_INTERFACE:${ROCM_INCLUDE_DIRS}>)
   find_library(ROCPROF_LIBRARY NAMES librocprofiler-sdk.so HINTS
     ${ROCM_SOURCE_DIR}/lib)
-  target_link_libraries(kineto "${ROCPROF_LIBRARY}")
+  target_link_libraries(kineto PUBLIC "${ROCPROF_LIBRARY}")
   target_link_libraries(kineto_base PUBLIC "${ROCPROF_LIBRARY}")
   find_library(KINETO_HIP_LIBRARY NAMES libamdhip64.so HINTS
     ${ROCM_SOURCE_DIR}/lib)
-  target_link_libraries(kineto "${KINETO_HIP_LIBRARY}")
+  target_link_libraries(kineto PUBLIC "${KINETO_HIP_LIBRARY}")
   target_link_libraries(kineto_base PUBLIC "${KINETO_HIP_LIBRARY}")
 elseif(KINETO_BACKEND STREQUAL "xpu")
   # Bare form, not $<BUILD_INTERFACE:...>, because XPUPTI_INCLUDE_DIR is a
