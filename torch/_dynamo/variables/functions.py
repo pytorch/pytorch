@@ -638,6 +638,7 @@ class UserFunctionVariable(BaseUserFunctionVariable):
     _nonvar_fields = {
         "fn",
         "is_constant",
+        "tree_map_fastpath",
         *BaseUserFunctionVariable._nonvar_fields,
     }
 
@@ -659,9 +660,13 @@ class UserFunctionVariable(BaseUserFunctionVariable):
         self,
         fn: types.FunctionType | torch.jit.ScriptFunction,  # type: ignore[type-arg]
         is_constant: bool = False,
+        tree_map_fastpath: bool = True,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
+        # Cleared on the copy that VariableTracker._tree_map_fallback traces, so
+        # that the call does not re-enter the fast path.
+        self.tree_map_fastpath = tree_map_fastpath
         if getattr(fn, "_dynamo_marked_constant", False):
             # This method should be treated as a constant for the purposes of compilation
             self.is_constant = True
@@ -1125,6 +1130,8 @@ class UserFunctionVariable(BaseUserFunctionVariable):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker | None:
+        if not self.tree_map_fastpath:
+            return None
         rewrite = self._rewrite_tree_map_only_call(tx, args, kwargs)
         if rewrite is not None:
             tree_map_fn, tree_map_args, tree_map_kwargs = rewrite
@@ -1156,23 +1163,14 @@ class UserFunctionVariable(BaseUserFunctionVariable):
         # The tree_map fast path doesn't create an InliningIT for tree_map,
         # so NGB resume functions would miss the tree_map continuation.
         with torch._dynamo.disable_nested_graph_breaks():
-            if is_tree_map_with_path:
-                return first_tree.call_tree_map_with_path(
-                    tx,
-                    tree_map_fn,
-                    map_fn,
-                    rest,
-                    tree_map_kwargs,
-                    keypath=(),
-                )
-            else:
-                return first_tree.call_tree_map(
-                    tx,
-                    tree_map_fn,
-                    map_fn,
-                    rest,
-                    tree_map_kwargs,
-                )
+            return first_tree.call_tree_map(
+                tx,
+                tree_map_fn,
+                map_fn,
+                rest,
+                tree_map_kwargs,
+                keypath=() if is_tree_map_with_path else None,
+            )
 
     def _is_tree_map_function(self) -> bool:
         return (
