@@ -77,10 +77,10 @@ jobs:
   # here. The wheel still comes from this PR's build job; only the container
   # image comes from GHCR. docker-builds copies each image it pushes to ECR
   # onto GHCR under the same tag, server-side, so the mirror carries the same
-  # digest: main and release images to ghcr.io/pytorch/trusted/ci-image,
-  # ciflow/docker ones to ghcr.io/pytorch/ci-image. Resolve it on a CPU runner:
-  # a hash that was never mirrored fails here in seconds instead of holding a
-  # GPU until the hook's prepare_job timeout expires.
+  # digest: main and release images to ghcr.io/pytorch/trusted/ci-image and
+  # ghcr.io/pytorch/ci-image, ciflow/docker ones to ghcr.io/pytorch/ci-image.
+  # Resolve it on a CPU runner: a hash that was never mirrored fails here in
+  # seconds instead of holding a GPU until the hook's prepare_job timeout expires.
   resolve-image:
     if: github.repository_owner == 'pytorch' && toJSON(fromJSON(inputs.test-matrix).include) != '[]'
     runs-on: ubuntu-24.04
@@ -126,7 +126,7 @@ jobs:
             sleep 30
           done
 
-          echo "::error::${image} is not on GHCR. docker-builds mirrors main and release images to ghcr.io/pytorch/trusted/ci-image and ciflow/docker images to ghcr.io/pytorch/ci-image, so the docker-builds run for this tree hasn't finished or failed."
+          echo "::error::${image} is not on GHCR. docker-builds mirrors main and release images to ghcr.io/pytorch/trusted/ci-image and copies them to ghcr.io/pytorch/ci-image, where ciflow/docker images also go, so the docker-builds run for this tree hasn't finished or failed, or it predates that copy."
           exit 1
 
   test:
