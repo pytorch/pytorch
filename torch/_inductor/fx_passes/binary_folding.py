@@ -198,6 +198,11 @@ def binary_folding_init():
 
     def _check_conv_and_broadcast_op(conv_node, other):
         # According to checkConvAndBroadcastingOpPreConditions of frozen_conv_folding.cpp.
+        # Transposed conv weights are laid out as [C_in, C_out // groups, ...], so
+        # folding along dim 0 would scale the input channels; skip them as the
+        # TorchScript pass does.
+        if conv_node.args[6]:
+            return False
         # conv.weight
         if not _is_constant(conv_node.args[1]):
             return False
