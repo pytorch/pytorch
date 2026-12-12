@@ -121,6 +121,7 @@
 
 namespace KINETO_NAMESPACE {
 
+namespace {
 // @lint-ignore CLANGTIDY facebook-hte-ShadowingClass
 struct KinetoIncrementalState {
   // True until the first TrackEvent on this sequence has been
@@ -146,6 +147,7 @@ struct KinetoIncrementalState {
   // attaches mid-trace still gets every descriptor it references.
   std::unordered_set<uint64_t> emittedTrackDescriptors;
 };
+} // namespace
 
 struct PerfettoTraceLogger::WriterState {
   protozero::HeapBuffered<perfetto::protos::pbzero::Trace> batch;
@@ -593,7 +595,7 @@ void emitDefaultTraceUuidPacket(
   const std::string seed = fmt::format(
       "kineto.uuid:{}:{}:{}:{}",
       machineId,
-      static_cast<int32_t>(libkineto::processId()),
+      libkineto::processId(),
       producerSequenceId,
       realtimeSampleNs);
   const uint64_t msb = fnv1a64(seed);
@@ -707,8 +709,8 @@ PerfettoTraceLogger::PerfettoTraceLogger(
     LOG(WARNING) << "PerfettoTraceLogger: drain_every_n_events was 0; clamped "
                     "to 1 to keep the drain interval valid.";
   }
-  processUuid_ = computeProcessTrackUuid(
-      perfettoMachineId(), static_cast<int32_t>(libkineto::processId()));
+  processUuid_ =
+      computeProcessTrackUuid(perfettoMachineId(), libkineto::processId());
   profilerTrackUuid_ = nextUuid_++;
 }
 
@@ -1046,7 +1048,7 @@ void PerfettoTraceLogger::handleTraceSpan(const TraceSpan& span) {
 }
 
 void PerfettoTraceLogger::emitProcessDescriptor(uint64_t timestamp) {
-  auto pid = static_cast<int32_t>(libkineto::processId());
+  auto pid = libkineto::processId();
 
   trace([&](TraceContext ctx) {
     auto* state = ctx.GetIncrementalState();
@@ -1142,6 +1144,8 @@ void PerfettoTraceLogger::drainToFile() {
                  << ZSTD_getErrorName(compressedSize)
                  << "); writing batch uncompressed.";
   }
+#else
+  (void)packet_compression_enabled_;
 #endif
 
   if (!writeAll(
