@@ -282,7 +282,8 @@ class CoordescTuner:
         # equal timing would count as an improvement and autotune() would cycle
         # between cached configs forever. (1 + threshold) keeps the 0.1% decrease.
         factor = (1 - threshold) if baseline >= 0 else (1 + threshold)
-        return test is not None and test < baseline * factor
+        # A non-positive timing is invalid (HIP on Windows, #193658) and never wins.
+        return test is not None and 0 < test < baseline * factor
 
     def is_valid_config(self, config) -> bool:
         # Rounded size hints can overestimate launchable legacy 3D grids.
@@ -454,6 +455,9 @@ class CoordescTuner:
         """
         if baseline_timing is None:
             baseline_timing = self.call_func(func, baseline_config)
+        if baseline_timing <= 0:
+            # Invalid measurement (#193658); any valid candidate timing beats it.
+            baseline_timing = float("inf")
 
         log.debug("= Do coordinate descent tuning for %s =", self.name)
         log.debug(
