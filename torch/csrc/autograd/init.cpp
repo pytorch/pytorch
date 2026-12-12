@@ -1231,6 +1231,10 @@ static PyObject* any_output_is_alias_to_input_or_output(
     PyObject* _unused,
     PyObject* args) {
   HANDLE_TH_ERRORS
+  TORCH_CHECK_TYPE(
+      PyTuple_GET_SIZE(args) == 3,
+      "_any_output_is_alias_to_input_or_output takes 3 arguments, got ",
+      PyTuple_GET_SIZE(args));
   PyObject* inps = PyTuple_GET_ITEM(args, 0);
   PyObject* inps_kwargs = PyTuple_GET_ITEM(args, 1);
   PyObject* outs = PyTuple_GET_ITEM(args, 2);
@@ -1254,11 +1258,13 @@ static PyObject* any_output_is_alias_to_input_or_output(
     visit<false>(outs, collect_into(out_storages));
   }
   // Sorted vectors rather than a hash set: no allocation for the usual few
-  // tensors, and still O(n log n) for long Tensor lists.
-  std::sort(inp_storages.begin(), inp_storages.end());
-  std::sort(out_storages.begin(), out_storages.end());
+  // tensors, and still O(n log n) for long Tensor lists. std::less, as `<` on
+  // unrelated pointers has no specified order.
+  std::sort(inp_storages.begin(), inp_storages.end(), std::less<>());
+  std::sort(out_storages.begin(), out_storages.end(), std::less<>());
   const auto is_input = [&inp_storages](const c10::StorageImpl* cp) {
-    return std::binary_search(inp_storages.begin(), inp_storages.end(), cp);
+    return std::binary_search(
+        inp_storages.begin(), inp_storages.end(), cp, std::less<>());
   };
   const auto outs_begin = out_storages.begin();
   const auto outs_end = out_storages.end();

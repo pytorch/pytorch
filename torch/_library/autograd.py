@@ -28,7 +28,12 @@ class _ForwardInputs(threading.local):
     keyword-only arguments. Passing them to apply would make them inputs of the
     autograd.Function, which backward would then have to hide. A stack because
     the code between the push and forward can call custom ops itself; they
-    push and pop their own entries before forward pops this one."""
+    push and pop their own entries before forward pops this one.
+
+    This relies on apply calling forward at most once per push, synchronously
+    on the pushing thread. That holds while the autograd.Function has no
+    setup_context staticmethod: under torch.func transforms apply then raises
+    before forward instead of running functorch's Python code in between."""
 
     def __init__(self) -> None:
         self.stack: list[tuple[_C.DispatchKeySet, dict[str, Any]]] = []
@@ -51,12 +56,9 @@ def make_autograd_impl(op: _ops.OpOverload, info: InfoProtocol) -> Callable:
     # What utils.fill_defaults would add, computed once: schema.arguments
     # builds new Argument objects on every access. A list default is mutable,
     # so each call must get its own, and schemas with one use fill_defaults.
-    positional_defaults = tuple(
-        a.default_value for a in schema.arguments if not a.kwarg_only
-    )
-    kwarg_only_defaults = {
-        a.name: a.default_value for a in schema.arguments if a.kwarg_only
-    }
+    arguments = schema.arguments
+    positional_defaults = tuple(a.default_value for a in arguments if not a.kwarg_only)
+    kwarg_only_defaults = {a.name: a.default_value for a in arguments if a.kwarg_only}
     has_list_default = any(
         isinstance(d, list)
         for d in (*positional_defaults, *kwarg_only_defaults.values())
@@ -93,10 +95,13 @@ def make_autograd_impl(op: _ops.OpOverload, info: InfoProtocol) -> Callable:
                 # their setup_context (along with the rest of their operator
                 # registrations)
                 if has_list_default:
-                    args, kwargs = utils.fill_defaults(op._schema, args, kwargs)
+                    args, kwargs = utils.fill_defaults(schema, args, kwargs)
                 else:
                     args = (*args, *positional_defaults[len(args) :])
-                    kwargs = {**kwarg_only_defaults, **kwargs}
+                    # kwargs only holds kwarg-only arguments: the Dispatcher
+                    # passes every other one positionally.
+                    if has_kwarg_only_args:
+                        kwargs = {**kwarg_only_defaults, **kwargs}
 
                 if has_kwarg_only_args:
                     info._setup_context_fn(
@@ -108,8 +113,8 @@ def make_autograd_impl(op: _ops.OpOverload, info: InfoProtocol) -> Callable:
 
     def backward(ctx, *grads):
         if info._backward_fn:
-            result = info._backward_fn(ctx, *grads)
             num_actual_inputs = len(ctx.needs_input_grad)
+            result = info._backward_fn(ctx, *grads)
             valid_return_counts = {num_actual_inputs, num_positional_args}
             actual = len(result) if isinstance(result, tuple) else 1
             if actual not in valid_return_counts:
@@ -169,11 +174,14 @@ def make_autograd_impl(op: _ops.OpOverload, info: InfoProtocol) -> Callable:
                 )
             return redispatch_no_grad(keyset, args, keyword_only_args)
 
+        # For a custom_op, the dispatcher usually takes the no-grad branch
+        # itself, without calling this; see Note [Skipping custom_op's Autograd
+        # kernel] in torch/csrc/utils/python_dispatch.cpp.
         if _C.is_grad_enabled() and _C._any_requires_grad(*args):
             stack = _forward_inputs.stack
             entry = (keyset, keyword_only_args)
-            stack.append(entry)
             try:
+                stack.append(entry)
                 result = Generated.apply(*args)  # type: ignore[attr-defined]
             finally:
                 # forward pops the entry. If apply raised before forward ran,

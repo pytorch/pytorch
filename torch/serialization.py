@@ -979,9 +979,10 @@ def save(
 
     .. note::
         The 1.6 release of PyTorch switched ``torch.save`` to use a new
-        zipfile-based file format. ``torch.load`` still retains the ability to
-        load files in the old format. If for any reason you want ``torch.save``
-        to use the old format, pass the kwarg ``_use_new_zipfile_serialization=False``.
+        zipfile-based file format. ``torch.load`` can still load files in the old
+        format, but only with ``weights_only=False``. If for any reason you want
+        ``torch.save`` to use the old format, pass the kwarg
+        ``_use_new_zipfile_serialization=False``.
 
     Example:
         >>> # xdoctest: +SKIP("makes cwd dirty")
@@ -1381,7 +1382,9 @@ def load(
             and the checkpoint contains sparse tensors, their invariants (e.g.
             index bounds) are always validated to prevent malformed indices from
             causing out-of-bounds reads later; this is an O(nnz) scan per sparse
-            tensor and may be slow for large checkpoints.
+            tensor and may be slow for large checkpoints. ``weights_only=True``
+            requires the zipfile format; checkpoints saved before PyTorch 1.6 or
+            with ``_use_new_zipfile_serialization=False`` are rejected.
         mmap: Indicates whether the file should be mapped rather than loading all the storages into memory.
             Typically, tensor storages in the file will first be moved from disk to CPU memory, after which they
             are moved to the location that they were tagged with when saving, or specified by ``map_location``. This
@@ -1615,22 +1618,10 @@ def load(
                 f"`torch.save({f_name}_use_new_zipfile_serialization=True), "
                 "please torch.save your checkpoint with this option in order to use mmap."
             )
-        if weights_only:
-            try:
-                return _legacy_load(
-                    opened_file,
-                    map_location,
-                    _weights_only_unpickler,
-                    weights_only=True,
-                    **pickle_load_args,
-                )
-            except pickle.UnpicklingError as e:
-                raise pickle.UnpicklingError(_get_wo_message(str(e))) from None
         return _legacy_load(
             opened_file,
             map_location,
-            pickle_module,
-            weights_only=False,
+            _weights_only_unpickler if weights_only else pickle_module,
             **pickle_load_args,
         )
 
@@ -1656,10 +1647,16 @@ def _legacy_load(
     f,
     map_location,
     pickle_module,
-    *,
-    weights_only=False,
     **pickle_load_args,
 ):
+    if pickle_module is _weights_only_unpickler:
+        raise pickle.UnpicklingError(
+            "Cannot use ``weights_only=True`` with a checkpoint that is not in the zipfile "
+            "format, such as one saved before PyTorch 1.6 or with "
+            "``_use_new_zipfile_serialization=False``. If the file is from a trusted source, "
+            "load it with ``weights_only=False`` and re-save it with ``torch.save``. "
+            + UNSAFE_MESSAGE
+        )
     deserialized_objects: dict[int, Any] = {}
 
     restore_location = _get_restore_location(map_location)
@@ -1742,11 +1739,6 @@ def _legacy_load(
             ) as tar,
             mkdtemp() as tmpdir,
         ):
-            if pickle_module is _weights_only_unpickler:
-                raise RuntimeError(
-                    "Cannot use ``weights_only=True`` with files saved in the "
-                    "legacy .tar format. " + UNSAFE_MESSAGE
-                )
             tar.extract("storages", path=tmpdir)
             with open(os.path.join(tmpdir, "storages"), "rb", 0) as f:
                 num_storages = pickle_module.load(f, **pickle_load_args)
@@ -1924,7 +1916,7 @@ def _legacy_load(
             if offset is not None:
                 offset = f.tell()
 
-    torch._utils._validate_loaded_sparse_tensors(weights_only=weights_only)
+    torch._utils._validate_loaded_sparse_tensors()
 
     return result
 

@@ -1,7 +1,10 @@
 # mypy: allow-untyped-defs
 import collections
+import contextlib
 import functools
 import warnings
+from collections.abc import Callable, Iterator
+from functools import cache, partial
 from typing import Any
 
 import torch
@@ -35,6 +38,173 @@ def is_autocast_available(device_type: str) -> bool:
             Thus, you may obtain the device type of a tensor using `Tensor.device.type`.
     """
     return torch._C._is_autocast_available(device_type)
+
+
+def _get_autocast_nesting() -> int:
+    # There is no direct getter for the autocast nesting counter, only
+    # autocast_increment_nesting()/autocast_decrement_nesting(), so read it
+    # via a no-net-effect increment+decrement pair.
+    nesting = torch.autocast_increment_nesting()
+    torch.autocast_decrement_nesting()
+    return nesting - 1
+
+
+def _set_autocast_nesting(target: int) -> None:
+    delta = _get_autocast_nesting() - target
+    for _ in range(delta):
+        # Match autocast.__exit__: clear the cast cache when leaving nesting 0.
+        if torch.autocast_decrement_nesting() == 0:
+            torch.clear_autocast_cache()
+    for _ in range(-delta):
+        torch.autocast_increment_nesting()
+
+
+@contextlib.contextmanager
+def _preserve_autocast_nesting() -> Iterator[None]:
+    prior = _get_autocast_nesting()
+    try:
+        yield
+    finally:
+        _set_autocast_nesting(prior)
+
+
+def _get_autocast_dtypes() -> dict[str, torch.dtype]:
+    # Per-device autocast dtype TLS for every _autocast_supported_devices() entry.
+    return {
+        device_type: torch.get_autocast_dtype(device_type)
+        for device_type in torch._C._autocast_supported_devices()
+    }
+
+
+@contextlib.contextmanager
+def _preserve_autocast_dtypes() -> Iterator[dict[str, torch.dtype]]:
+    prior = _get_autocast_dtypes()
+    try:
+        yield prior
+    finally:
+        for device_type, dtype in prior.items():
+            torch.set_autocast_dtype(device_type, dtype)
+
+
+def _get_autocast_enabled() -> dict[str, bool]:
+    # Per-device autocast enabled TLS for every _autocast_supported_devices() entry.
+    # Enabled is the Autocast* dispatch-key excluded bit; ExcludeDispatchKeyGuard
+    # restores the full local excluded set on exit, so callers that only need
+    # restore can snapshot with this getter and rely on that guard.
+    return {
+        device_type: torch.is_autocast_enabled(device_type)
+        for device_type in torch._C._autocast_supported_devices()
+    }
+
+
+def _autocast_dtype_enabled_mismatches(
+    prior_dtypes: dict[str, torch.dtype],
+    prior_enabled: dict[str, bool],
+) -> list[str]:
+    # Report every per-device dtype/enabled mismatch in one list.
+    current_dtypes = _get_autocast_dtypes()
+    current_enabled = _get_autocast_enabled()
+    mismatches: list[str] = []
+    for device_type, prior_enabled_state in prior_enabled.items():
+        cur_enabled = current_enabled[device_type]
+        if prior_enabled_state != cur_enabled:
+            mismatches.append(
+                f"  {device_type} autocast enabled: was {prior_enabled_state!r}, became {cur_enabled!r}"
+            )
+    for device_type, prior_dtype in prior_dtypes.items():
+        cur_dtype = current_dtypes[device_type]
+        if prior_dtype != cur_dtype:
+            mismatches.append(
+                f"  {device_type} autocast dtype: was {prior_dtype!r}, became {cur_dtype!r}"
+            )
+    return mismatches
+
+
+def _check_autocast_dtype_enabled_balanced(
+    prior_dtypes: dict[str, torch.dtype],
+    prior_enabled: dict[str, bool],
+) -> None:
+    mismatches = _autocast_dtype_enabled_mismatches(prior_dtypes, prior_enabled)
+    if not mismatches:
+        return
+    raise RuntimeError(
+        "AOTAutograd detected that the traced graph left autocast state changed:\n"
+        + "\n".join(mismatches)
+        + "\nPrefer `with torch.autocast(...)` so dtype and enabled are restored before "
+        "the graph exits, or avoid calling torch.set_autocast_dtype / "
+        "torch.set_autocast_enabled / unmanaged _enter_autocast inside the compiled "
+        "region. If you hit this under torch.compile while using an autocast context "
+        "manager, please file a bug."
+    )
+
+
+_AutocastStateSpec = tuple[str, Callable[[], Any], Callable[[Any], None]]
+_AutocastState = tuple[Any, ...]
+
+
+@cache
+def _autocast_state_specs() -> tuple[_AutocastStateSpec, ...]:
+    # Enabled state and dtype are per-device; cache and nesting are shared.
+    device_specs = tuple(
+        spec
+        for device in torch._C._autocast_supported_devices()
+        for spec in (
+            (
+                f"{device} autocast enabled state",
+                partial(torch.is_autocast_enabled, device),
+                partial(torch.set_autocast_enabled, device),
+            ),
+            (
+                f"{device} autocast dtype",
+                partial(torch.get_autocast_dtype, device),
+                partial(torch.set_autocast_dtype, device),
+            ),
+        )
+    )
+    return device_specs + (
+        (
+            "autocast cache enabled state",
+            torch.is_autocast_cache_enabled,
+            torch.set_autocast_cache_enabled,
+        ),
+        ("autocast nesting depth", _get_autocast_nesting, _set_autocast_nesting),
+    )
+
+
+def _snapshot_autocast_state() -> _AutocastState:
+    return tuple(get() for _, get, _ in _autocast_state_specs())
+
+
+def _restore_autocast_state(snapshot: _AutocastState) -> None:
+    for (_, _, set_), value in zip(_autocast_state_specs(), snapshot):
+        set_(value)
+
+
+# Names used by Dynamo invoke_subgraph / existing call sites on main.
+_autocast_nesting = _get_autocast_nesting
+_restore_autocast_nesting = _set_autocast_nesting
+
+
+def _autocast_state() -> tuple[tuple[bool, _dtype], ...]:
+    return tuple(
+        (torch.is_autocast_enabled(device), torch.get_autocast_dtype(device))
+        for device in torch._C._autocast_supported_devices()
+    )
+
+
+@contextlib.contextmanager
+def _preserve_autocast_state() -> Iterator[None]:
+    state = _autocast_state()
+    depth = _autocast_nesting()
+    try:
+        yield
+    finally:
+        for device, (enabled, dtype) in zip(
+            torch._C._autocast_supported_devices(), state
+        ):
+            torch.set_autocast_enabled(device, enabled)
+            torch.set_autocast_dtype(device, dtype)
+        _restore_autocast_nesting(depth)
 
 
 def autocast_decorator(autocast_instance, func):
@@ -331,13 +501,17 @@ class autocast:
                     mode,
                     torch.fx.experimental.proxy_tensor.PreDispatchTorchFunctionMode,
                 ):
-                    args = (
-                        self.device,
-                        self.fast_dtype,
-                        self._enabled,
-                        self._cache_enabled,
-                    )
+                    if isinstance(self, _UnmanagedAutocast):
+                        args = self._args
+                    else:
+                        args = (
+                            self.device,
+                            self.fast_dtype,
+                            self._enabled,
+                            self._cache_enabled,
+                        )
                     mode.__torch_function__(torch.amp._enter_autocast, (), args)
+                    mode.entered_autocasts.append(self)
                     return self
 
         return self
@@ -364,6 +538,19 @@ class autocast:
                     mode,
                     torch.fx.experimental.proxy_tensor.PreDispatchTorchFunctionMode,
                 ):
+                    entered = mode.entered_autocasts
+                    if entered and entered[-1] is self:
+                        entered.pop()
+                    elif exc_type is None:
+                        # During an error, autocasts entered by _enter_autocast
+                        # can still be open. Let that error propagate instead.
+                        raise RuntimeError(
+                            "Only the latest open autocast can exit while "
+                            "tracing with pre-dispatch (torch.export or "
+                            "make_fx(pre_dispatch=True)). This autocast "
+                            f"({self.device}, {self.fast_dtype}) is not the "
+                            "latest open one, or it was already exited."
+                        )
                     mode.__torch_function__(torch.amp._exit_autocast, (), ())
                     # This is very important because the above line actually doesn't
                     # run exit code so it end up swallowing exceptions.
@@ -385,34 +572,52 @@ class autocast:
 
 # Subclass to distinguish autocast variables created by _enter_autocast (and not managed by a with statement)
 class _UnmanagedAutocast(autocast):
-    pass
+    def __init__(self, *args):
+        super().__init__(*args)
+        # Pre-dispatch tracing records the arguments as given, like the graph
+        # that called _enter_autocast. An omitted dtype resolves when it runs.
+        self._args = args
+
+
+def _top_pre_dispatch_mode():
+    # Act only when the pre-dispatch mode is on top. Modes pushed after it, such
+    # as the one that records torch_fn metadata, see the call first and call it
+    # again with themselves popped.
+    if not torch._C._is_torch_function_mode_enabled():
+        return None
+    mode = torch.overrides._get_current_function_mode()
+    if isinstance(
+        mode, torch.fx.experimental.proxy_tensor.PreDispatchTorchFunctionMode
+    ):
+        return mode
+    return None
 
 
 # These functions aren't meant for public usage.
 # They are what we trace into a graph during pre_dispatch tracing
 # when we encounter an autocast context manager.
 def _enter_autocast(*vals):
-    # For pre-dispatch tracing, if a TorchFunction mode is active, we'll want to trace this into a graph.
-    if torch._C._is_torch_function_mode_enabled():
+    # A graph traced in pre-dispatch mode, such as a Dynamo graph in strict
+    # export or in a control flow branch, replays these calls. Enter the
+    # autocast then too, so that the traced ops see it. __enter__ records it.
+    pre_dispatch = _top_pre_dispatch_mode() is not None
+    if not pre_dispatch and torch._C._is_torch_function_mode_enabled():
         return torch.overrides.handle_torch_function(
             torch.amp._enter_autocast, [], *vals
         )
     mode = _UnmanagedAutocast(*vals)
     mode.__enter__()
+    if pre_dispatch:
+        # Trace with the cast cache off: a cast cached while tracing would be
+        # reused as a constant by a later trace.
+        torch.set_autocast_cache_enabled(False)
     return mode
 
 
 def _exit_autocast(mode):
-    if torch._C._is_torch_function_mode_enabled():
+    if _top_pre_dispatch_mode() is None and torch._C._is_torch_function_mode_enabled():
         return torch.overrides.handle_torch_function(torch.amp._exit_autocast, [], mode)
     mode.__exit__(None, None, None)
-
-
-def _autocast_state() -> tuple[tuple[bool, _dtype], ...]:
-    return tuple(
-        (torch.is_autocast_enabled(device), torch.get_autocast_dtype(device))
-        for device in torch._C._autocast_supported_devices()
-    )
 
 
 # Casts Tensors and containers of Tensors.  Special-cases passthroughs for strings and np.ndarrays, which

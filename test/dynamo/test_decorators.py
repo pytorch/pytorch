@@ -2,10 +2,12 @@
 import base64
 import binascii
 import functools
+import linecache
 import operator
 import os
 import re
 import sys
+import traceback
 import typing
 import unittest
 import unittest.mock as mock
@@ -175,11 +177,38 @@ class DecoratorTests(PytreeRegisteringTestCase):
             self.assertEqual(inner(x), x + 1)
             self.assertEqual(inner(x), x + 1)
 
+    def test_disable_wrapper_frames_are_eval_frame_frames(self):
+        # Stack-trace filters drop eval_frame.py's frames, so they must drop the
+        # generated wrapper's frames too.
+        @torch._dynamo.disable
+        def f():
+            raise ValueError
+
+        # Not assertRaises, which drops the traceback.
+        try:
+            f()
+        except ValueError as e:
+            wrapper_frame = traceback.extract_tb(e.__traceback__)[-2]
+        else:
+            self.fail("f() didn't raise")
+        eval_frame = torch._dynamo.eval_frame
+        self.assertEqual(wrapper_frame.filename, eval_frame.__file__)
+        # The template's last call of fn, the one outside export.
+        lines = eval_frame._DISABLE_WRAPPER_TEMPLATE.splitlines()
+        call = max(i for i, line in enumerate(lines) if "return _dynamo_fn(" in line)
+        self.assertEqual(
+            wrapper_frame.lineno, eval_frame._DISABLE_WRAPPER_TEMPLATE_LINE + call
+        )
+        # Read from eval_frame.py itself, so it's there at that line. Unstripped:
+        # the template has two such lines, indented differently.
+        source = linecache.getline(wrapper_frame.filename, wrapper_frame.lineno)
+        self.assertEqual(source.rstrip("\n"), lines[call])
+
     def test_disable_installs_stance_callback(self):
-        # The disable wrapper checks the stance inline; it must install what
-        # _callback_from_stance(None) gives for every stance.
+        # A disabled function runs with no callback (None), except under
+        # eager_on_recompile, which runs cached compiled code (False).
         from torch._C._dynamo.eval_frame import get_eval_frame_callback
-        from torch._dynamo.eval_frame import _callback_from_stance, StanceStr
+        from torch._dynamo.eval_frame import StanceStr
 
         @torch._dynamo.disable
         def callback_inside():
@@ -187,9 +216,25 @@ class DecoratorTests(PytreeRegisteringTestCase):
 
         for stance in typing.get_args(StanceStr):
             with torch.compiler.set_stance(stance):
-                self.assertIs(
-                    callback_inside(), _callback_from_stance(None), msg=stance
-                )
+                expected = False if stance == "eager_on_recompile" else None
+                self.assertIs(callback_inside(), expected, msg=stance)
+            self.assertIsNone(callback_inside(), msg=f"after {stance}")
+
+    def test_set_stance_rejects_invalid_stance(self):
+        from torch._C._dynamo.eval_frame import get_eval_frame_callback
+
+        @torch._dynamo.disable
+        def callback_inside():
+            return get_eval_frame_callback()
+
+        stance: typing.Any = "forced_eager"
+        with torch.compiler.set_stance("eager_on_recompile"):
+            with self.assertRaisesRegex(RuntimeError, "invalid torch.compile stance"):
+                torch.compiler.set_stance(stance)
+            # The previous stance, and its callback, stay in place.
+            eval_frame = torch._dynamo.eval_frame
+            self.assertEqual(eval_frame._stance.stance, "eager_on_recompile")
+            self.assertIs(callback_inside(), False)
 
     def test_disable_ignores_outer_wraps(self):
         def orig_inner():
