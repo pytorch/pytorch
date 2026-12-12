@@ -60,6 +60,7 @@ import torch._refs.special
 import torch._refs.linalg
 import torch._prims as prims
 from torch.utils import _pytree as pytree
+from torch.utils._triton import has_triton_for_device
 
 
 from torch._vendor.packaging import version
@@ -7661,6 +7662,20 @@ def sample_inputs_cutedsl_quantize_tensor_dual(op_info, device, dtype, requires_
         "scaling_type": F.ScalingType.BlockWise1x32,
         "swizzle_type": F.SwizzleType.SWIZZLE_32_4_4,
     })
+
+
+def sample_inputs_triton_quantize_tensor(op_info, device, dtype, requires_grad, **kwargs_unused):
+    from torch.nn import functional as F
+
+    input = make_tensor((160, 192), device=device, dtype=dtype, requires_grad=False)
+    recipe = {
+        "qdata_dtype": torch.float8_e4m3fn,
+        "scaling_algorithm": F.ScalingAlgorithm.MXFP_E8M0_RU,
+        "scaling_type": F.ScalingType.BlockWise1x32,
+        "swizzle_type": F.SwizzleType.NO_SWIZZLE,
+    }
+    for dim in ((-2, -1), (-1, -2)):
+        yield SampleInput(input, kwargs={**recipe, "dim": dim})
 
 
 def _cutedsl_linear_cross_entropy_eligible(sample):
@@ -23351,6 +23366,31 @@ dsl_ops_by_dsl.setdefault('triton', []).append(
         variant_test_name="triton_optimized",
     )
 )
+
+if TEST_XPU and has_triton_for_device("xpu"):
+    _triton_ops = torch.backends.python_native.get_dsl_operations("triton")
+    for _quantize_op in ("quantize_tensor", "quantize_tensor_dual"):
+        if f"_{_quantize_op}" in _triton_ops:
+            dsl_ops_by_dsl["triton"].append(
+                OpInfo(
+                    f"nn.functional.{_quantize_op}",
+                    variant_test_name="triton_xpu",
+                    aten_name=f"_{_quantize_op}",
+                    dtypes=empty_types(),
+                    dtypesIfXPU=custom_types(torch.float16, torch.bfloat16, torch.float32),
+                    sample_inputs_func=sample_inputs_triton_quantize_tensor,
+                    supports_autograd=False,
+                    supports_forward_ad=False,
+                    supports_fwgrad_bwgrad=False,
+                    supports_out=False,
+                    supports_cow_input_no_materialize_forward=False,
+                    decorators=[DecorateInfo(onlyOn("xpu"))],
+                    skips=(
+                        DecorateInfo(unittest.skip("export is deferred"), "TestExportOpInfo"),
+                        DecorateInfo(unittest.skip("export is deferred"), "TestExportOnFakeCuda"),
+                    ),
+                )
+            )
 
 if "cutedsl" in dsl_ops_by_dsl:
     from torch._native.ops.norm.rmsnorm_impl import _SUPPORTED_ARCHES as _cutedsl_arches
