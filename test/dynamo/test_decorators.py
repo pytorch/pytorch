@@ -2,10 +2,12 @@
 import base64
 import binascii
 import functools
+import linecache
 import operator
 import os
 import re
 import sys
+import traceback
 import unittest
 import unittest.mock as mock
 from unittest.mock import patch
@@ -173,6 +175,33 @@ class DecoratorTests(PytreeRegisteringTestCase):
         with torch.compiler.set_stance("eager_on_recompile"):
             self.assertEqual(inner(x), x + 1)
             self.assertEqual(inner(x), x + 1)
+
+    def test_disable_wrapper_frames_are_eval_frame_frames(self):
+        # Stack-trace filters drop eval_frame.py's frames, so they must drop the
+        # generated wrapper's frames too.
+        @torch._dynamo.disable
+        def f():
+            raise ValueError
+
+        # Not assertRaises, which drops the traceback.
+        try:
+            f()
+        except ValueError as e:
+            wrapper_frame = traceback.extract_tb(e.__traceback__)[-2]
+        else:
+            self.fail("f() didn't raise")
+        eval_frame = torch._dynamo.eval_frame
+        self.assertEqual(wrapper_frame.filename, eval_frame.__file__)
+        # The template's last call of fn, the one outside export.
+        lines = eval_frame._DISABLE_WRAPPER_TEMPLATE.splitlines()
+        call = max(i for i, line in enumerate(lines) if "return _dynamo_fn(" in line)
+        self.assertEqual(
+            wrapper_frame.lineno, eval_frame._DISABLE_WRAPPER_TEMPLATE_LINE + call
+        )
+        # Read from eval_frame.py itself, so it's there at that line. Unstripped:
+        # the template has two such lines, indented differently.
+        source = linecache.getline(wrapper_frame.filename, wrapper_frame.lineno)
+        self.assertEqual(source.rstrip("\n"), lines[call])
 
     def test_disable_ignores_outer_wraps(self):
         def orig_inner():
