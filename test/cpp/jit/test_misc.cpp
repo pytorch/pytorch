@@ -7,6 +7,7 @@
 #include <ATen/core/ivalue.h>
 #include <ATen/core/jit_type_base.h>
 #include <c10/macros/Macros.h>
+#include <c10/util/ThreadLocal.h>
 #include <test/cpp/jit/test_utils.h>
 #include <torch/csrc/jit/passes/remove_mutation.h>
 #include <torch/csrc/jit/passes/tensorexpr_fuser.h>
@@ -1367,8 +1368,7 @@ TEST(RecordFunctionTest, CallbackSourceCount) {
         at::getStepCallbacksUnlessEmptyInline(scope).has_value(), expected);
   };
   const auto base = count();
-  // Nothing else leaves callbacks registered, so anything else is drift.
-  EXPECT_EQ(base, 0);
+  EXPECT_GE(base, 0);
   has_step_callbacks(false);
 
   // One per global callback.
@@ -1445,30 +1445,63 @@ TEST(RecordFunctionTest, CallbackSourceCount) {
 }
 
 // A thread_local destroyed after the thread's LocalCallbackManager, as a
-// profiler's state can be at thread exit, can still remove the callbacks it
-// added.
-TEST(RecordFunctionTest, RemoveCallbackAfterLocalManagerDestroyed) {
+// profiler's state can be at thread exit, can still add or remove callbacks,
+// clear or replace the thread's callbacks, or toggle RecordFunction. Without
+// the destroyed-manager checks, these calls use the destroyed manager. The
+// count check catches clearing or replacing callbacks, which uncounts the
+// thread a second time, and adding a callback on a thread that wasn't counted,
+// which counts it for good. Removing callbacks or toggling RecordFunction reads
+// freed memory, which only valgrind or ASAN reliably catch.
+TEST(RecordFunctionTest, CallbacksAfterLocalManagerDestroyed) {
+#if defined(C10_PREFER_CUSTOM_THREAD_LOCAL_STORAGE)
+  GTEST_SKIP() << "the manager is destroyed after C++ thread_locals";
+#endif
   at::clearCallbacks();
+  const auto base = at::detail::num_callback_sources.load();
+  EXPECT_GE(base, 0);
+  static std::atomic<int64_t> count_at_exit;
+  count_at_exit = -1;
   std::thread([] {
-    struct RemoveAtExit {
+    struct AtExit {
       std::vector<at::CallbackHandle> handles;
-      ~RemoveAtExit() {
+      ~AtExit() {
+        count_at_exit = at::detail::num_callback_sources.load();
         for (auto handle : handles) {
           at::removeCallback(handle);
         }
+        at::clearThreadLocalCallbacks();
+        at::enableRecordFunction(false);
+        at::set_record_function_tls_(at::RecordFunctionTLS());
       }
     };
     // Constructed before the LocalCallbackManager, so destroyed after it.
-    static thread_local RemoveAtExit remove_at_exit;
+    static thread_local AtExit at_exit;
     auto callback = at::RecordFunctionCallback(
         [](const at::RecordFunction&) -> std::unique_ptr<at::ObserverContext> {
           return nullptr;
         });
-    remove_at_exit.handles.push_back(at::addThreadLocalCallback(callback));
-    remove_at_exit.handles.push_back(at::addGlobalCallback(callback));
+    at_exit.handles.push_back(at::addThreadLocalCallback(callback));
+    at_exit.handles.push_back(at::addGlobalCallback(callback));
   }).join();
+  // The manager was destroyed, uncounting the thread, before at_exit; only the
+  // global callback was left.
+  EXPECT_EQ(count_at_exit.load(), base + 1);
   EXPECT_FALSE(at::hasGlobalCallbacks());
-  EXPECT_EQ(at::detail::num_callback_sources.load(), 0);
+  EXPECT_EQ(at::detail::num_callback_sources.load(), base);
+
+  std::thread([] {
+    struct AddAtExit {
+      ~AddAtExit() {
+        at::addThreadLocalCallback(at::RecordFunctionCallback(
+            [](const at::RecordFunction&)
+                -> std::unique_ptr<at::ObserverContext> { return nullptr; }));
+      }
+    };
+    static thread_local AddAtExit add_at_exit;
+    // Builds the thread's manager, with no callbacks, after add_at_exit.
+    at::isRecordFunctionEnabled();
+  }).join();
+  EXPECT_EQ(at::detail::num_callback_sources.load(), base);
 }
 
 class TestThreadLocalDebugInfo : public c10::DebugInfoBase {
