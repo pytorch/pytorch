@@ -1364,6 +1364,21 @@ class DTensorMeshTest(DTensorTestBase):
         )
 
     @with_comms
+    def test_distribute_partial_sum_integer_sub_mesh(self):
+        # Ranks outside the mesh hold an empty local tensor and must not need
+        # a mesh coordinate to partition it.
+        mesh = DeviceMesh(self.device_type, [0, 2])
+        full = torch.tensor([3, 5], dtype=torch.int64, device=self.device_type)
+        dt = distribute_tensor(full, mesh, [Partial("sum")])
+        self.assertEqual(dt.to_local().dtype, torch.int64)
+        self.sub_mesh_assert_equal(
+            mesh.mesh,
+            full if self.rank == 0 else torch.zeros_like(full),
+            torch.tensor([], dtype=torch.int64, device=self.device_type),
+            dt.to_local(),
+        )
+
+    @with_comms
     def test_redistribute_sub_mesh(self):
         mesh = DeviceMesh(self.device_type, [0, 2])
 
@@ -1587,6 +1602,7 @@ DTensorMeshTestWithLocalTensor = create_local_tensor_test_class(
         "test_inplace_op_sub_mesh",
         "test_default_value_sub_mesh",
         "test_redistribute_sub_mesh",
+        "test_distribute_partial_sum_integer_sub_mesh",
         # Local tensor mode doesn't support tensors of different types on different ranks
         "test_metadata_consistency_check",
     ],
