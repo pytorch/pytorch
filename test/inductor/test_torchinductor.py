@@ -4764,6 +4764,32 @@ for dtype in (torch.int32, torch.int64):
         b = torch.tensor([0.0], dtype=torch.bfloat16, device=self.device)
         self.common(fn, (a, b))
 
+    @skip_if_halide
+    @skip_if_device(
+        lambda device: device not in ("cpu", "cuda"), "Only validated on CPU/CUDA"
+    )
+    @parametrize("op", ["fmax", "fmin", "add_zero"])
+    @parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64])
+    @config.patch(strict_signed_zero=True)
+    def test_strict_signed_zero_pointwise(self, dtype, op):
+        # https://github.com/pytorch/pytorch/issues/206903
+        if self.device not in ("cpu", "cuda"):
+            raise unittest.SkipTest("Only validated on CPU/CUDA")
+        if self.device == "cpu" and op != "add_zero":
+            raise unittest.SkipTest("CPU eager fmax/fmin break ties by position")
+
+        fn = {
+            "fmax": torch.fmax,
+            "fmin": torch.fmin,
+            "add_zero": lambda a, b: a + 0.0,
+        }[op]
+        a = torch.tensor([-0.0, 0.0, -0.0, 0.0], dtype=dtype, device=self.device)
+        b = torch.tensor([0.0, -0.0, -0.0, 0.0], dtype=dtype, device=self.device)
+        expected = fn(a, b)
+        actual = torch.compile(fn)(a, b)
+        self.assertEqual(actual, expected)
+        self.assertEqual(torch.signbit(actual), torch.signbit(expected))
+
     def test_div_precision(self):
         # Reproducer for https://github.com/pytorch/pytorch/issues/101039
 
