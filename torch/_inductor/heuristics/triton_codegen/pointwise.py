@@ -55,6 +55,7 @@ class PointwiseHeuristic(CodegenConfigHeuristics):
             and n <= 2
             and inductor_meta.get("autotune_pointwise", True)
             and not is_deterministic_mode(inductor_meta)
+            and not inductor_meta.get("skip_extra_autotune_configs")
         ):
             # Autotuning config derived from comprehensively benchmarking inductor
             # kernels in 13 top ads models on GB300

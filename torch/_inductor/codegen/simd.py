@@ -5825,6 +5825,7 @@ class SIMDScheduling(BaseScheduling):
             {
                 **kernel.inductor_meta_common(),
                 **kernel.inductor_meta_per_kernel(),
+                "skip_extra_autotune_configs": True,
             },
         )
         if kernel.persistent_reduction:
@@ -6309,6 +6310,14 @@ class SIMDScheduling(BaseScheduling):
                             if torch.version.hip or torch.xpu.is_available():
                                 fuse_ok = configs and not probe_kernel.autotune_hints
                             else:
+                                # TODO: fusing based on a hardcoded config count is
+                                # arbitrary: len(configs) <= 2 fits only the stock CUDA
+                                # heuristics, so any added config changes the decision
+                                # and can unintentionally disable combo kernels.
+                                # Currently, the skip_extra_autotune_configs
+                                # inductor_meta flag mitigates this. In the long run we
+                                # should use an explicit signal from the heuristic
+                                # instead.
                                 fuse_ok = configs and len(configs) <= 2
                             if fuse_ok:
                                 fusion_pns.append(pn)
