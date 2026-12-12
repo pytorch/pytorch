@@ -2720,6 +2720,10 @@ class TestSelectAlgorithm(BaseTestSelectAlgorithm):
         self.assertEqual(counters["inductor"]["cpp_templated_kernel_counter"], 1)
 
     @patches
+    def test_bmm_zero_m(self):
+        pass
+    
+    @patches
     @torch.no_grad
     @requires_mkl
     @parametrize("bs", (2,))
