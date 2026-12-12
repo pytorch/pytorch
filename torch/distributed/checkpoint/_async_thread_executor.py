@@ -1,8 +1,10 @@
 # pyre-strict
 # mypy: allow-untyped-defs
+import functools
 import os
 from concurrent.futures import Future, ThreadPoolExecutor
 
+import torch
 import torch.distributed as dist
 from torch.distributed.checkpoint._async_executor import _AsyncCheckpointExecutor
 from torch.distributed.checkpoint.metadata import STATE_DICT_TYPE
@@ -40,8 +42,19 @@ def save_wrapper(
 
 class _ThreadBasedAsyncCheckpointExecutor(_AsyncCheckpointExecutor):
     def __init__(self) -> None:
+        initializer = None
+        if torch.accelerator.is_available():
+            # A new thread starts on device 0. Run the save on the caller's
+            # device, so ranks that use another device don't create a
+            # context on device 0.
+            initializer = functools.partial(
+                torch.accelerator.set_device_index,
+                torch.accelerator.current_device_index(),
+            )
         self._executor = ThreadPoolExecutor(
-            max_workers=1, thread_name_prefix="AsyncCheckpointExecutor"
+            max_workers=1,
+            thread_name_prefix="AsyncCheckpointExecutor",
+            initializer=initializer,
         )
 
     def execute_save(

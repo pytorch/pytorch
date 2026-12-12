@@ -2,6 +2,8 @@
 
 import dataclasses
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from datetime import timedelta
@@ -27,6 +29,7 @@ from torch.distributed.checkpoint.staging import (
 from torch.distributed.checkpoint.state_dict_saver import async_save
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import DeviceMesh, distribute_tensor
+from torch.testing._internal.common_cuda import TEST_MULTIGPU
 from torch.testing._internal.common_distributed import (
     HAS_ACCELERATOR,
     requires_accelerator_dist_backend,
@@ -882,6 +885,26 @@ class TestStateDictStager(TestCase):
                 self.assertIsNotNone(metadata)
 
         stager.close()
+
+    @unittest.skipIf(not TEST_MULTIGPU, "requires 2 GPUs")
+    def test_async_staging_does_not_create_context_on_device_0(self):
+        script = """
+import torch
+from torch.distributed.checkpoint.staging import DefaultStager, StagingOptions
+
+torch.cuda.set_device(1)
+state_dict = {"w": torch.ones(1024, device="cuda:1")}
+for non_blocking in (True, False):
+    stager = DefaultStager(StagingOptions(True, False, True, non_blocking))
+    staged = stager.stage(state_dict).result()
+    assert torch.equal(staged["w"], state_dict["w"].cpu())
+    stager.close()
+assert torch._C._cuda_hasPrimaryContext(1)
+assert not torch._C._cuda_hasPrimaryContext(0), "context created on cuda:0"
+"""
+        subprocess.check_output(
+            [sys.executable, "-c", script], stderr=subprocess.STDOUT
+        )
 
 
 class TestStagerStorageOffset(TestCase):
