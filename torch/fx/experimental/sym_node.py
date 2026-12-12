@@ -1573,11 +1573,16 @@ def _make_node_magic(method: str, func: Callable[..., sympy.Basic]) -> None:
                 if shape_env is None:
                     raise AssertionError("shape_env is required for mod")
                 if (
-                    self.expr.is_nonnegative
-                    or shape_env.bound_sympy(self.expr).lower >= 0
-                ) and (
-                    other.expr.is_nonnegative
-                    or shape_env.bound_sympy(other.expr).lower >= 0
+                    self.is_int()
+                    and other.is_int()
+                    and (
+                        self.expr.is_nonnegative
+                        or shape_env.bound_sympy(self.expr).lower >= 0
+                    )
+                    and (
+                        other.expr.is_nonnegative
+                        or shape_env.bound_sympy(other.expr).lower >= 0
+                    )
                 ):
                     out = Mod(self.expr, other.expr)
                 else:

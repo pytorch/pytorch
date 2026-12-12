@@ -36,6 +36,11 @@
 extern "C" {
 void suppressLibkinetoLogMessages();
 int InitializeInjection(void);
+// Registers the profiler without starting it, so it is safe to call from a
+// static initializer. Start it later with
+// libkineto::api().initProfilerIfRegistered(). libkineto_init() calls this,
+// then starts the profiler if KINETO_USE_DAEMON is set.
+void libkineto_register(bool cpuOnly);
 void libkineto_init(bool cpuOnly, bool logOnError);
 bool hasTestEnvVar();
 }

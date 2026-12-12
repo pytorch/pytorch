@@ -77,6 +77,21 @@ Keep the patch limited to the wrapper, its required ABI plumbing, and focused
 tests. Unrelated refactors and speculative convenience APIs make compatibility
 changes harder to audit.
 
+## Document public headers and members
+
+For a new public stable C++ header, check that it is:
+
+- Listed in `docs/source/notes/libtorch_stable_abi.md` and in the header list in
+  `docs/cpp/source/api/stable/index.md`.
+- Included in `INPUT` in `docs/cpp/source/Doxyfile`.
+- Rendered on the relevant stable C++ API page using Breathe directives such as
+  `doxygenclass` or `doxygenfunction`. Adding a header to Doxygen alone does not
+  display its symbols on the site.
+
+Write public API and member documentation with `///` or `/** ... */`, not
+plain `//` comments, so signatures and their contracts appear together in the
+C++ reference. Include ownership and lifetime rules in those comments.
+
 ## Check encoding stability
 
 Call out any encodings between an extension and the library that the change may

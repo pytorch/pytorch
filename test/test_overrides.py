@@ -894,6 +894,31 @@ class TestTorchFunctionOverride(TestCase):
         self.assertNotIn('size', called_functions,
                          "size should not be called - we should use getitem, not convert to advanced indexing")
 
+    def test_l1_loss_forwards_weight(self):
+        """Regression test for gh-205006"""
+        recorded = []
+
+        class A(torch.Tensor):
+            @classmethod
+            def __torch_function__(cls, func, types, args=(), kwargs=None):
+                kwargs = {} if kwargs is None else kwargs
+                if func is torch.nn.functional.l1_loss:
+                    recorded.append(dict(kwargs))
+                with torch._C.DisableTorchFunctionSubclass():
+                    return func(*args, **kwargs)
+
+        inp = torch.rand(4, 4)
+        tgt = torch.rand(4, 4)
+        w = torch.rand(4, 4).as_subclass(A)
+        out = torch.nn.functional.l1_loss(inp, tgt, weight=w, reduction="mean")
+
+        self.assertTrue(recorded, "F.l1_loss did not dispatch through __torch_function__")
+        for kwargs in recorded:
+            self.assertIs(kwargs["weight"], w)
+        with torch._C.DisableTorchFunctionSubclass():
+            expected = torch.sum(torch.abs(inp - tgt) * w) / torch.sum(w)
+        self.assertEqual(out, expected)
+
 
 def generate_tensor_like_override_tests(cls):
     from torch.testing._internal.generated.annotated_fn_args import annotated_args
@@ -1160,6 +1185,7 @@ def wrap(v):
         return type(v)(wrap(vi) for vi in v)
 
     return Wrapper(v) if isinstance(v, torch.Tensor) else v
+
 
 class TestEinsumOverride(TestCase):
     hw_classification = HardwareClassification.GENERIC
