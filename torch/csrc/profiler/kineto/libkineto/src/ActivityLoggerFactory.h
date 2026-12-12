@@ -36,11 +36,9 @@ class ActivityLoggerFactory {
       const std::string& protocol,
       TraceFormat format,
       FactoryFunc f) {
-    const auto key = std::make_pair(tolower(protocol), format);
+    auto key = std::make_pair(tolower(protocol), format);
     std::lock_guard<std::mutex> guard(mutex_);
-    const bool overwritten = factories_.contains(key);
-    factories_[key] = std::move(f);
-    return overwritten;
+    return !factories_.insert_or_assign(std::move(key), std::move(f)).second;
   }
 
   bool addProtocol(const std::string& protocol, FactoryFunc f) {
