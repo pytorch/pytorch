@@ -2246,8 +2246,6 @@ class TestSDPAPatternRewriterTemplate(TestCase):
                     torch.randn((bs, 4, 8, 16), device=self.device, dtype=dtype)
                     for _ in range(3)
                 ]
-                # inference only: learned sinks/bias land in the SDPA mask, which
-                # the fused kernels cannot backprop into
                 self._check_common(
                     sink_attention,
                     args1=args,
@@ -2265,6 +2263,7 @@ class TestSDPAPatternRewriterTemplate(TestCase):
             has_fuse_pattern=False,
             check_train=False,
         )
+        self.assertEqual(counters["inductor"]["fuse_attention"], 0)
 
     def _test_sdpa_rewriter_28(self):
         def dot_prod_attention(
@@ -2308,6 +2307,7 @@ class TestSDPAPatternRegistration(TestCase):
             "_sfdp_pattern_22",
             "_sfdp_pattern_23",
             "_sfdp_pattern_24",
+            "_sfdp_pattern_32",
         ]
         self.assertEqual(
             inference_only_patterns,
