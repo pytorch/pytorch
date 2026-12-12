@@ -26,7 +26,10 @@ from torch._dynamo.graph_bytecode_inputs import (
 from torch._dynamo.testing import extract_graph, remove_trailing_space
 from torch._dynamo.variables.torch import TorchInGraphFunctionVariable
 from torch._dynamo.variables.user_defined import UserDefinedClassVariable
-from torch.testing._internal.common_device_type import instantiate_device_type_tests
+from torch.testing._internal.common_device_type import (
+    expectedFailureXPU,
+    instantiate_device_type_tests,
+)
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     IS_LINUX,
@@ -3852,6 +3855,7 @@ class <lambda>(torch.nn.Module):
 
         graph.lint()
 
+    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/6639
     def test_synchronize_indexless_device_resolves_current_device(self, device) -> None:
         # Single-GPU counterpart to the 2-GPU test in test_compile_on_one_rank.py,
         # since the dynamo shards are single-GPU. Patching current_device_index
@@ -3895,6 +3899,7 @@ class <lambda>(torch.nn.Module):
             synced, [torch.device(device_type, 3), torch.device(device_type, 5)]
         )
 
+    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/6639
     @torch.compiler.config.patch(compile_on_one_rank=True)
     def test_synchronize_preserves_indexless_device_under_coor(self, device) -> None:
         device_type = torch.device(device).type
