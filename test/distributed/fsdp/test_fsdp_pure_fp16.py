@@ -1,6 +1,7 @@
 # Owner(s): ["oncall: distributed"]
 
 import sys
+import unittest
 
 import torch
 import torch.distributed.fsdp._traversal_utils as traversal_utils
@@ -10,19 +11,23 @@ from torch.distributed.fsdp import (
     FullyShardedDataParallel as FSDP,
     MixedPrecision,
 )
-from torch.testing._internal.common_device_type import instantiate_device_type_tests
+from torch.testing._internal.common_device_type import (
+    instantiate_device_type_tests,
+    onlyAccelerator,
+)
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_fsdp import (
     DEVICEInitMode,
     FSDPInitMode,
     FSDPTestContinuous,
-    get_devtype,
     NestedWrappedModule,
 )
-from torch.testing._internal.common_utils import run_tests, TEST_WITH_DEV_DBG_ASAN
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    run_tests,
+    TEST_WITH_DEV_DBG_ASAN,
+)
 
-
-device_type = torch.device(get_devtype())
 
 if not dist.is_available():
     print("Distributed not available, skipping tests", file=sys.stderr)
@@ -37,8 +42,21 @@ if TEST_WITH_DEV_DBG_ASAN:
 
 
 class TestPureFP16(FSDPTestContinuous):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @classmethod
+    def setUpClass(cls):
+        accelerator = torch.accelerator.current_accelerator()
+        if torch.device(cls.device_type) != accelerator:
+            raise unittest.SkipTest(
+                f"FSDP workers use the current accelerator ({accelerator}), "
+                f"but this test targets {cls.device_type}"
+            )
+        super().setUpClass()
+
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2)
-    def test_pure_fp16_training(self):
+    def test_pure_fp16_training(self, device):
         """Tests pure FP16 training, including when the parameter's dtype is
         changed after FSDP initialization and before training."""
         self.run_subtests(
@@ -49,9 +67,10 @@ class TestPureFP16(FSDPTestContinuous):
                 ]
             },
             self._test_pure_fp16_training,
+            device=torch.device(torch.device(device).type, self.rank),
         )
 
-    def _test_pure_fp16_training(self, cpu_offload: CPUOffload):
+    def _test_pure_fp16_training(self, cpu_offload: CPUOffload, device):
         self._test_fsdp_parity(
             NestedWrappedModule,
             FSDPInitMode.RECURSIVE,
@@ -60,10 +79,12 @@ class TestPureFP16(FSDPTestContinuous):
             num_iters=1,
             cpu_offload=cpu_offload,
             use_pure_fp16=True,
+            device_id=device,
         )
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2)
-    def test_fp16_dtypes(self):
+    def test_fp16_dtypes(self, device):
         """
         Tests that both user-facing parameter/gradient dtypes and internal
         saved dtype attributes are as expected when using an FP16 model
@@ -85,6 +106,7 @@ class TestPureFP16(FSDPTestContinuous):
                 ],
             },
             self._test_fp16_dtypes,
+            device=torch.device(torch.device(device).type, self.rank),
         )
 
     def _test_fp16_dtypes(
@@ -92,18 +114,19 @@ class TestPureFP16(FSDPTestContinuous):
         to_half_before_fsdp_init: bool,
         use_orig_params: bool,
         mixed_precision: MixedPrecision,
+        device,
     ):
         model = NestedWrappedModule.init(
             self.process_group,
             FSDPInitMode.NO_FSDP,
             DEVICEInitMode.DEVICE_NEVER,
             {
-                "device_id": device_type,
+                "device_id": device,
             },
         )
         fsdp_kwargs = {
             "use_orig_params": use_orig_params,
-            "device_id": device_type,
+            "device_id": device,
             "mixed_precision": mixed_precision,
         }
         if to_half_before_fsdp_init:
@@ -115,7 +138,7 @@ class TestPureFP16(FSDPTestContinuous):
             self.assertEqual(param.dtype, torch.float16)
         inp = tuple(
             t.half() if torch.is_tensor(t) else t
-            for t in fsdp_model.module.get_input(self.device_type)
+            for t in fsdp_model.module.get_input(device)
         )
         out = fsdp_model(*inp)
         out.sum().backward()
@@ -151,7 +174,6 @@ class TestPureFP16(FSDPTestContinuous):
                 self.assertEqual(param.grad.dtype, torch.float16)
 
 
-devices = ("cuda", "hpu", "xpu")
-instantiate_device_type_tests(TestPureFP16, globals(), only_for=devices, allow_xpu=True)
+instantiate_device_type_tests(TestPureFP16, globals(), allow_xpu=True)
 if __name__ == "__main__":
     run_tests()
