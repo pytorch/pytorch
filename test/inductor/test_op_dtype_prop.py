@@ -10,7 +10,12 @@ from torch._inductor import config
 from torch._inductor.codegen.triton import OpDtypeSupport
 from torch._inductor.codegen.triton_utils import use_block_ptr_enabled
 from torch._inductor.test_case import TestCase as InductorTestCase
-from torch._inductor.utils import run_and_get_code, run_and_get_triton_code, triton_type
+from torch._inductor.utils import (
+    is_triton_fp8_dtype_supported,
+    run_and_get_code,
+    run_and_get_triton_code,
+    triton_type,
+)
 from torch.fx.operator_schemas import get_signature_for_torch_op
 from torch.testing import FileCheck
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
@@ -157,7 +162,7 @@ class TestCase(InductorTestCase):
     @requires_gpu()
     @parametrize("fp8_dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
     @config.patch("triton.use_block_ptr", True)
-    def test_fp8_scan_upcasts_regardless_of_config(self, fp8_dtype):
+    def test_fp8_scan_upcasts_regardless_of_config(self, device, fp8_dtype):
         """fp8 scans widen even with `codegen_upcast_to_fp32` left enabled.
 
         `upcast_compute_type` only covers fp16/bf16, so fp8 reaches the
@@ -165,11 +170,14 @@ class TestCase(InductorTestCase):
         way `reduction` already does.
         """
 
+        if not is_triton_fp8_dtype_supported(fp8_dtype, device):
+            self.skipTest(f"Triton does not support {fp8_dtype} on this device")
+
         @torch.compile
         def func(a):
             return torch.cumsum(a.to(torch.float32).to(fp8_dtype), -1)
 
-        inp = torch.rand((32, 32), device=GPU_TYPE, dtype=torch.float32)
+        inp = torch.rand((32, 32), device=device, dtype=torch.float32)
         func_opt = torch._dynamo.optimize("inductor")(func)
         code = run_and_get_triton_code(func_opt, inp)
         self.assertTrue(".to(tl.float32)" in code)
