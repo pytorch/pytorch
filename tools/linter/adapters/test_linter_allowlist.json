@@ -288,7 +288,6 @@
   "test/higher_order_ops/test_inline_asm_elementwise.py",
   "test/higher_order_ops/test_invoke_subgraph.py",
   "test/higher_order_ops/test_with_effects.py",
-  "test/inductor/test_alignment.py",
   "test/inductor/test_allow_tf32.py",
   "test/inductor/test_analysis.py",
   "test/inductor/test_aot_inductor.py",
