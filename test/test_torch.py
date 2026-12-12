@@ -5350,6 +5350,44 @@ class TestTorchDeviceType(TestCase):
         dst = dst.masked_fill(mask, False)
         self.assertEqual(dst, torch.tensor([True, False, True], device=device))
 
+    @parametrize("layout", ["contiguous", "transposed", "sliced", "expanded", "broadcast_self", "channels_last",
+                            "broadcast_mask", "noncontiguous_mask", "empty"])
+    @dtypes(torch.float32, torch.bfloat16, torch.half, torch.complex64, torch.int64, torch.bool)
+    def test_masked_fill_layouts(self, device, dtype, layout):
+        shape = (2, 0, 8, 8) if layout == "empty" else (2, 3, 8, 8)
+        mask = make_tensor(shape, dtype=torch.bool, device=device)
+        dst = make_tensor(shape, dtype=dtype, device=device)
+        if layout == "transposed":
+            dst = dst.mT
+        elif layout == "sliced":
+            dst = make_tensor((2, 3, 8, 16), dtype=dtype, device=device)[..., ::2]
+        elif layout == "expanded":
+            dst = make_tensor((1, 3, 1, 8), dtype=dtype, device=device).expand(shape)
+        elif layout == "broadcast_self":
+            dst = make_tensor((1, 1, 8, 8), dtype=dtype, device=device)
+        elif layout == "channels_last":
+            dst = dst.to(memory_format=torch.channels_last)
+        elif layout == "broadcast_mask":
+            mask = make_tensor((8, 8), dtype=torch.bool, device=device)
+        elif layout == "noncontiguous_mask":
+            mask = mask.mT
+        if dtype == torch.bool:
+            values = (True,)
+        elif dtype.is_floating_point or dtype.is_complex:
+            values = (-1.5, float("-inf"))
+        else:
+            values = (-3,)
+        # Reference computed with torch.where on the CPU, independent of both CUDA paths.
+        # Every result is kept alive, so no output can reuse a block that already holds the answer.
+        results = []
+        for v in values:
+            expected = torch.where(mask.cpu(), torch.tensor(v, dtype=dtype), dst.cpu())
+            for value in (v, torch.tensor(v, dtype=dtype), torch.tensor(v, dtype=dtype, device=device)):
+                actual = dst.masked_fill(mask, value)
+                results.append(actual)
+                self.assertEqual(actual, expected, atol=0, rtol=0)
+                self.assertEqual(actual.stride(), torch.empty(shape).stride())
+
     def test_tensor_shape_empty(self, device):
         x = torch.randn((0, 1, 3, 0), device=device)
         # flatten

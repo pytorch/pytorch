@@ -8183,6 +8183,7 @@
   variants: function, method
   dispatch:
     CompositeExplicitAutograd: masked_fill
+    CUDA: masked_fill_cuda
     NestedTensorCPU, NestedTensorHPU, NestedTensorCUDA, NestedTensorXPU: NestedTensor_masked_fill
   tags: pointwise
 
@@ -8203,6 +8204,7 @@
   variants: function, method
   dispatch:
     CompositeExplicitAutograd: masked_fill
+    CUDA: masked_fill_cuda
 
 - func: masked_scatter_(Tensor(a!) self, Tensor mask, Tensor source) -> Tensor(a!)
   variants: method
