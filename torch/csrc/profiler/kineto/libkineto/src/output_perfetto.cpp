@@ -128,6 +128,7 @@
 
 namespace KINETO_NAMESPACE {
 
+namespace {
 // @lint-ignore CLANGTIDY facebook-hte-ShadowingClass
 struct KinetoIncrementalState {
   // True until the first TrackEvent on this sequence has been
@@ -159,6 +160,7 @@ struct KinetoIncrementalState {
   // attaches mid-trace still gets every descriptor it references.
   std::unordered_set<uint64_t> emittedTrackDescriptors;
 };
+} // namespace
 
 struct PerfettoTraceLogger::WriterState {
   protozero::HeapBuffered<perfetto::protos::pbzero::Trace> batch;
@@ -406,106 +408,111 @@ struct DtypeNames {
 // names. Keep the string compatibility layer local to the writer, but map it
 // to named proto values so raw integer assignments cannot silently drift from
 // the schema contract.
-const std::unordered_map<std::string, ScalarType> kDtypeMap = [] {
-  constexpr DtypeNames kDtypes[] = {
-      {"Byte", "unsigned char", ScalarType::SCALAR_TYPE_BYTE},
-      {"Char", "signed char", ScalarType::SCALAR_TYPE_CHAR},
-      {"Short", "short", ScalarType::SCALAR_TYPE_SHORT},
-      {"Int", "int", ScalarType::SCALAR_TYPE_INT},
-      {"Long", "long", ScalarType::SCALAR_TYPE_LONG},
-      {"Half", "c10::Half", ScalarType::SCALAR_TYPE_HALF},
-      {"Float", "float", ScalarType::SCALAR_TYPE_FLOAT},
-      {"Double", "double", ScalarType::SCALAR_TYPE_DOUBLE},
-      {"ComplexHalf",
-       "c10::complex<Half>",
-       ScalarType::SCALAR_TYPE_COMPLEX_HALF},
-      {"ComplexFloat",
-       "c10::complex<float>",
-       ScalarType::SCALAR_TYPE_COMPLEX_FLOAT},
-      {"ComplexDouble",
-       "c10::complex<double>",
-       ScalarType::SCALAR_TYPE_COMPLEX_DOUBLE},
-      {"Bool", "bool", ScalarType::SCALAR_TYPE_BOOL},
-      {"QInt8", "c10::qint8", ScalarType::SCALAR_TYPE_QINT8},
-      {"QUInt8", "c10::quint8", ScalarType::SCALAR_TYPE_QUINT8},
-      {"QInt32", "c10::qint32", ScalarType::SCALAR_TYPE_QINT32},
-      {"BFloat16", "c10::BFloat16", ScalarType::SCALAR_TYPE_BFLOAT16},
-      {"QUInt4x2", "c10::quint4x2", ScalarType::SCALAR_TYPE_QUINT4X2},
-      {"QUInt2x4", "c10::quint2x4", ScalarType::SCALAR_TYPE_QUINT2X4},
-      {"Bits1x8", "c10::bits1x8", ScalarType::SCALAR_TYPE_BITS1X8},
-      {"Bits2x4", "c10::bits2x4", ScalarType::SCALAR_TYPE_BITS2X4},
-      {"Bits4x2", "c10::bits4x2", ScalarType::SCALAR_TYPE_BITS4X2},
-      {"Bits8", "c10::bits8", ScalarType::SCALAR_TYPE_BITS8},
-      {"Bits16", "c10::bits16", ScalarType::SCALAR_TYPE_BITS16},
-      {"Float8_e5m2", "c10::Float8_e5m2", ScalarType::SCALAR_TYPE_FLOAT8_E5M2},
-      {"Float8_e4m3fn",
-       "c10::Float8_e4m3fn",
-       ScalarType::SCALAR_TYPE_FLOAT8_E4M3FN},
-      {"Float8_e5m2fnuz",
-       "c10::Float8_e5m2fnuz",
-       ScalarType::SCALAR_TYPE_FLOAT8_E5M2FNUZ},
-      {"Float8_e4m3fnuz",
-       "c10::Float8_e4m3fnuz",
-       ScalarType::SCALAR_TYPE_FLOAT8_E4M3FNUZ},
-      {"UInt16", "unsigned short", ScalarType::SCALAR_TYPE_UINT16},
-      {"UInt32", "unsigned int", ScalarType::SCALAR_TYPE_UINT32},
-      {"UInt64", "unsigned long", ScalarType::SCALAR_TYPE_UINT64},
-      {"UInt1", "c10::dummy_uint1_7_t<1>", ScalarType::SCALAR_TYPE_UINT1},
-      {"UInt2", "c10::dummy_uint1_7_t<2>", ScalarType::SCALAR_TYPE_UINT2},
-      {"UInt3", "c10::dummy_uint1_7_t<3>", ScalarType::SCALAR_TYPE_UINT3},
-      {"UInt4", "c10::dummy_uint1_7_t<4>", ScalarType::SCALAR_TYPE_UINT4},
-      {"UInt5", "c10::dummy_uint1_7_t<5>", ScalarType::SCALAR_TYPE_UINT5},
-      {"UInt6", "c10::dummy_uint1_7_t<6>", ScalarType::SCALAR_TYPE_UINT6},
-      {"UInt7", "c10::dummy_uint1_7_t<7>", ScalarType::SCALAR_TYPE_UINT7},
-      {"Int1", "c10::dummy_int1_7_t<1>", ScalarType::SCALAR_TYPE_INT1},
-      {"Int2", "c10::dummy_int1_7_t<2>", ScalarType::SCALAR_TYPE_INT2},
-      {"Int3", "c10::dummy_int1_7_t<3>", ScalarType::SCALAR_TYPE_INT3},
-      {"Int4", "c10::dummy_int1_7_t<4>", ScalarType::SCALAR_TYPE_INT4},
-      {"Int5", "c10::dummy_int1_7_t<5>", ScalarType::SCALAR_TYPE_INT5},
-      {"Int6", "c10::dummy_int1_7_t<6>", ScalarType::SCALAR_TYPE_INT6},
-      {"Int7", "c10::dummy_int1_7_t<7>", ScalarType::SCALAR_TYPE_INT7},
-      {"Float8_e8m0fnu",
-       "c10::Float8_e8m0fnu",
-       ScalarType::SCALAR_TYPE_FLOAT8_E8M0FNU},
-      {"Float4_e2m1fn_x2",
-       "c10::Float4_e2m1fn_x2",
-       ScalarType::SCALAR_TYPE_FLOAT4_E2M1FN_X2},
-      {"BComplex32",
-       "c10::complex<BFloat16>",
-       ScalarType::SCALAR_TYPE_BCOMPLEX32},
-      {"Float8_e5m3fnu",
-       "c10::Float8_e5m3fnu",
-       ScalarType::SCALAR_TYPE_FLOAT8_E5M3FNU},
-      {"Float6_e2m3fn_x4",
-       "c10::Float6_e2m3fn_x4",
-       ScalarType::SCALAR_TYPE_FLOAT6_E2M3FN_X4},
-  };
-  constexpr std::pair<std::string_view, ScalarType> kTypeMetaAliases[] = {
-      {"c10::complex<c10::Half>", ScalarType::SCALAR_TYPE_COMPLEX_HALF},
-      {"c10::complex<c10::BFloat16>", ScalarType::SCALAR_TYPE_BCOMPLEX32},
-      // GCC spells several fundamental aliases differently from Clang.
-      {"short int", ScalarType::SCALAR_TYPE_SHORT},
-      {"long int", ScalarType::SCALAR_TYPE_LONG},
-      {"short unsigned int", ScalarType::SCALAR_TYPE_UINT16},
-      {"long unsigned int", ScalarType::SCALAR_TYPE_UINT64},
-  };
+const std::unordered_map<std::string, ScalarType>& dtypeMap() {
+  static const std::unordered_map<std::string, ScalarType> kMap = [] {
+    constexpr DtypeNames kDtypes[] = {
+        {"Byte", "unsigned char", ScalarType::SCALAR_TYPE_BYTE},
+        {"Char", "signed char", ScalarType::SCALAR_TYPE_CHAR},
+        {"Short", "short", ScalarType::SCALAR_TYPE_SHORT},
+        {"Int", "int", ScalarType::SCALAR_TYPE_INT},
+        {"Long", "long", ScalarType::SCALAR_TYPE_LONG},
+        {"Half", "c10::Half", ScalarType::SCALAR_TYPE_HALF},
+        {"Float", "float", ScalarType::SCALAR_TYPE_FLOAT},
+        {"Double", "double", ScalarType::SCALAR_TYPE_DOUBLE},
+        {"ComplexHalf",
+         "c10::complex<Half>",
+         ScalarType::SCALAR_TYPE_COMPLEX_HALF},
+        {"ComplexFloat",
+         "c10::complex<float>",
+         ScalarType::SCALAR_TYPE_COMPLEX_FLOAT},
+        {"ComplexDouble",
+         "c10::complex<double>",
+         ScalarType::SCALAR_TYPE_COMPLEX_DOUBLE},
+        {"Bool", "bool", ScalarType::SCALAR_TYPE_BOOL},
+        {"QInt8", "c10::qint8", ScalarType::SCALAR_TYPE_QINT8},
+        {"QUInt8", "c10::quint8", ScalarType::SCALAR_TYPE_QUINT8},
+        {"QInt32", "c10::qint32", ScalarType::SCALAR_TYPE_QINT32},
+        {"BFloat16", "c10::BFloat16", ScalarType::SCALAR_TYPE_BFLOAT16},
+        {"QUInt4x2", "c10::quint4x2", ScalarType::SCALAR_TYPE_QUINT4X2},
+        {"QUInt2x4", "c10::quint2x4", ScalarType::SCALAR_TYPE_QUINT2X4},
+        {"Bits1x8", "c10::bits1x8", ScalarType::SCALAR_TYPE_BITS1X8},
+        {"Bits2x4", "c10::bits2x4", ScalarType::SCALAR_TYPE_BITS2X4},
+        {"Bits4x2", "c10::bits4x2", ScalarType::SCALAR_TYPE_BITS4X2},
+        {"Bits8", "c10::bits8", ScalarType::SCALAR_TYPE_BITS8},
+        {"Bits16", "c10::bits16", ScalarType::SCALAR_TYPE_BITS16},
+        {"Float8_e5m2",
+         "c10::Float8_e5m2",
+         ScalarType::SCALAR_TYPE_FLOAT8_E5M2},
+        {"Float8_e4m3fn",
+         "c10::Float8_e4m3fn",
+         ScalarType::SCALAR_TYPE_FLOAT8_E4M3FN},
+        {"Float8_e5m2fnuz",
+         "c10::Float8_e5m2fnuz",
+         ScalarType::SCALAR_TYPE_FLOAT8_E5M2FNUZ},
+        {"Float8_e4m3fnuz",
+         "c10::Float8_e4m3fnuz",
+         ScalarType::SCALAR_TYPE_FLOAT8_E4M3FNUZ},
+        {"UInt16", "unsigned short", ScalarType::SCALAR_TYPE_UINT16},
+        {"UInt32", "unsigned int", ScalarType::SCALAR_TYPE_UINT32},
+        {"UInt64", "unsigned long", ScalarType::SCALAR_TYPE_UINT64},
+        {"UInt1", "c10::dummy_uint1_7_t<1>", ScalarType::SCALAR_TYPE_UINT1},
+        {"UInt2", "c10::dummy_uint1_7_t<2>", ScalarType::SCALAR_TYPE_UINT2},
+        {"UInt3", "c10::dummy_uint1_7_t<3>", ScalarType::SCALAR_TYPE_UINT3},
+        {"UInt4", "c10::dummy_uint1_7_t<4>", ScalarType::SCALAR_TYPE_UINT4},
+        {"UInt5", "c10::dummy_uint1_7_t<5>", ScalarType::SCALAR_TYPE_UINT5},
+        {"UInt6", "c10::dummy_uint1_7_t<6>", ScalarType::SCALAR_TYPE_UINT6},
+        {"UInt7", "c10::dummy_uint1_7_t<7>", ScalarType::SCALAR_TYPE_UINT7},
+        {"Int1", "c10::dummy_int1_7_t<1>", ScalarType::SCALAR_TYPE_INT1},
+        {"Int2", "c10::dummy_int1_7_t<2>", ScalarType::SCALAR_TYPE_INT2},
+        {"Int3", "c10::dummy_int1_7_t<3>", ScalarType::SCALAR_TYPE_INT3},
+        {"Int4", "c10::dummy_int1_7_t<4>", ScalarType::SCALAR_TYPE_INT4},
+        {"Int5", "c10::dummy_int1_7_t<5>", ScalarType::SCALAR_TYPE_INT5},
+        {"Int6", "c10::dummy_int1_7_t<6>", ScalarType::SCALAR_TYPE_INT6},
+        {"Int7", "c10::dummy_int1_7_t<7>", ScalarType::SCALAR_TYPE_INT7},
+        {"Float8_e8m0fnu",
+         "c10::Float8_e8m0fnu",
+         ScalarType::SCALAR_TYPE_FLOAT8_E8M0FNU},
+        {"Float4_e2m1fn_x2",
+         "c10::Float4_e2m1fn_x2",
+         ScalarType::SCALAR_TYPE_FLOAT4_E2M1FN_X2},
+        {"BComplex32",
+         "c10::complex<BFloat16>",
+         ScalarType::SCALAR_TYPE_BCOMPLEX32},
+        {"Float8_e5m3fnu",
+         "c10::Float8_e5m3fnu",
+         ScalarType::SCALAR_TYPE_FLOAT8_E5M3FNU},
+        {"Float6_e2m3fn_x4",
+         "c10::Float6_e2m3fn_x4",
+         ScalarType::SCALAR_TYPE_FLOAT6_E2M3FN_X4},
+    };
+    constexpr std::pair<std::string_view, ScalarType> kTypeMetaAliases[] = {
+        {"c10::complex<c10::Half>", ScalarType::SCALAR_TYPE_COMPLEX_HALF},
+        {"c10::complex<c10::BFloat16>", ScalarType::SCALAR_TYPE_BCOMPLEX32},
+        // GCC spells several fundamental aliases differently from Clang.
+        {"short int", ScalarType::SCALAR_TYPE_SHORT},
+        {"long int", ScalarType::SCALAR_TYPE_LONG},
+        {"short unsigned int", ScalarType::SCALAR_TYPE_UINT16},
+        {"long unsigned int", ScalarType::SCALAR_TYPE_UINT64},
+    };
 
-  std::unordered_map<std::string, ScalarType> result;
-  result.reserve((std::size(kDtypes) * 3) + std::size(kTypeMetaAliases));
-  for (const auto& [scalarType, typeMeta, value] : kDtypes) {
-    result.emplace(scalarType, value);
-    std::string lowercase{scalarType};
-    std::ranges::transform(lowercase, lowercase.begin(), [](unsigned char c) {
-      return static_cast<char>(std::tolower(c));
-    });
-    result.emplace(std::move(lowercase), value);
-    result.emplace(typeMeta, value);
-  }
-  for (const auto& [name, value] : kTypeMetaAliases) {
-    result.emplace(name, value);
-  }
-  return result;
-}();
+    std::unordered_map<std::string, ScalarType> result;
+    result.reserve((std::size(kDtypes) * 3) + std::size(kTypeMetaAliases));
+    for (const auto& [scalarType, typeMeta, value] : kDtypes) {
+      result.emplace(scalarType, value);
+      std::string lowercase{scalarType};
+      std::ranges::transform(lowercase, lowercase.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+      });
+      result.emplace(std::move(lowercase), value);
+      result.emplace(typeMeta, value);
+    }
+    for (const auto& [name, value] : kTypeMetaAliases) {
+      result.emplace(name, value);
+    }
+    return result;
+  }();
+  return kMap;
+}
 
 // Append a tensor's (already typed) dims or strides to a packed-varint
 // payload. `PackedVarInt` is non-copyable/movable, so the caller owns it and
@@ -725,8 +732,9 @@ void emitInput(
   std::optional<ScalarType> dtype;
   std::string_view typeName;
   if (i < inputDtypes.size()) {
-    auto dtypeIt = kDtypeMap.find(inputDtypes[i]);
-    if (dtypeIt != kDtypeMap.end()) {
+    const auto& dtypes = dtypeMap();
+    auto dtypeIt = dtypes.find(inputDtypes[i]);
+    if (dtypeIt != dtypes.end()) {
       dtype = dtypeIt->second;
     } else {
       typeName = inputDtypes[i];
@@ -1241,7 +1249,7 @@ void emitDefaultTraceUuidPacket(
   const std::string seed = fmt::format(
       "kineto.uuid:{}:{}:{}:{}",
       machineId,
-      static_cast<int32_t>(libkineto::processId()),
+      libkineto::processId(),
       producerSequenceId,
       realtimeSampleNs);
   const uint64_t msb = fnv1a64(seed);
@@ -1371,8 +1379,8 @@ PerfettoTraceLogger::PerfettoTraceLogger(
     LOG(WARNING) << "PerfettoTraceLogger: drain_every_n_events was 0; clamped "
                     "to 1 to keep the drain interval valid.";
   }
-  processUuid_ = computeProcessTrackUuid(
-      perfettoMachineId(), static_cast<int32_t>(libkineto::processId()));
+  processUuid_ =
+      computeProcessTrackUuid(perfettoMachineId(), libkineto::processId());
   profilerTrackUuid_ = nextUuid_++;
 }
 
@@ -1845,7 +1853,7 @@ void PerfettoTraceLogger::handleTraceSpan(const TraceSpan& span) {
 }
 
 void PerfettoTraceLogger::emitProcessDescriptor(uint64_t timestamp) {
-  auto pid = static_cast<int32_t>(libkineto::processId());
+  auto pid = libkineto::processId();
 
   trace([&](TraceContext ctx) {
     auto* state = ctx.GetIncrementalState();
@@ -2345,6 +2353,8 @@ void PerfettoTraceLogger::drainToFile() {
                  << ZSTD_getErrorName(compressedSize)
                  << "); writing batch uncompressed.";
   }
+#else
+  (void)packet_compression_enabled_;
 #endif
 
   if (!writeAll(
