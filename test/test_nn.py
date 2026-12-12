@@ -42,7 +42,7 @@ from torch.testing._internal.common_utils import dtype_name, freeze_rng_state, r
     skipIfTorchDynamo, gcIfJetson, set_default_dtype, skipIfNoCuteDSL, isRocmArchAnyOf, MI200_ARCH, \
     MI300_ARCH, MI350_ARCH, MI450_ARCH, runOnRocmArch, \
     TEST_WITH_TORCHDYNAMO, HardwareClassification, serialTest, decorateIf, skipIfCppFakeTensor, \
-    skipIfXpu
+    skipIfXpu, skipIfCrossRef
 from torch.testing._internal.common_cuda import TEST_CUDA, TEST_CUDNN, \
     PLATFORM_SUPPORTS_BF16, has_device_side_assert
 from torch._native.ops.norm.rmsnorm_impl import _SUPPORTED_ARCHES as _CUTEDSL_RMSNORM_ARCHES
@@ -5382,6 +5382,20 @@ tensor(..., device='meta', size=(1,), requires_grad=True)""")
         x = torch.randn(2, 16)
         self.assertEqual(F.softmin(x, 1), F.softmax(-x, 1))
         self.assertEqual(F.softmin(x, 0), F.softmax(-x, 0))
+
+    @skipIfCrossRef
+    def test_softmax_stacklevel_removed(self):
+        # The private _stacklevel argument is gone, and the implicit dim warning
+        # still points at the caller of the functional. Skipped under crossref:
+        # the torch function mode adds a frame between this test and F.softmax,
+        # so the warning no longer points at this file.
+        x = torch.randn(2, 16)
+        for func in (F.softmax, F.softmin, F.log_softmax):
+            with self.assertRaisesRegex(TypeError, "_stacklevel"):
+                func(x, 0, _stacklevel=3)
+            with self.assertWarnsRegex(UserWarning, "Implicit dimension choice") as cm:
+                func(x)
+            self.assertEqual(os.path.basename(cm.filename), "test_nn.py")
 
     def test_adaptive_log_softmax(self):
         # args validation

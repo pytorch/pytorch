@@ -476,7 +476,6 @@ __all__ += ["linear_cross_entropy"]
 def log_softmax(
     input: Tensor,
     dim: int | None = ...,
-    _stacklevel: int = ...,
     dtype: _dtype | None = ...,
 ) -> Tensor: ...
 
@@ -944,7 +943,6 @@ __all__ += ["soft_margin_loss"]
 def softmax(
     input: Tensor,
     dim: int | None = ...,
-    _stacklevel: int = ...,
     dtype: _dtype | None = ...,
 ) -> Tensor: ...
 
@@ -953,7 +951,6 @@ __all__ += ["softmax"]
 def softmin(
     input: Tensor,
     dim: int | None = ...,
-    _stacklevel: int = ...,
     dtype: _dtype | None = ...,
 ) -> Tensor: ...
 
