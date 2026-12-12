@@ -85,6 +85,15 @@ static PyObject* THPMPSStream_synchronize(PyObject* _self, PyObject* noargs) {
   END_HANDLE_TH_ERRORS
 }
 
+static PyObject* THPMPSStream_commit(PyObject* _self, PyObject* noargs) {
+  HANDLE_TH_ERRORS {
+    pybind11::gil_scoped_release no_gil;
+    ((THPMPSStream*)_self)->mps_stream->commit();
+  }
+  Py_RETURN_NONE;
+  END_HANDLE_TH_ERRORS
+}
+
 // NOLINTNEXTLINE(*-c-arrays*, *-global-variables)
 static struct PyMemberDef THPMPSStream_members[] = {{nullptr}};
 
@@ -94,6 +103,7 @@ static struct PyGetSetDef THPMPSStream_properties[] = {{nullptr}};
 // NOLINTNEXTLINE(*-c-arrays*, *-global-variables)
 static PyMethodDef THPMPSStream_methods[] = {
     {"synchronize", THPMPSStream_synchronize, METH_NOARGS, nullptr},
+    {"commit", THPMPSStream_commit, METH_NOARGS, nullptr},
     {nullptr}};
 
 PyTypeObject THPMPSStreamType = {
