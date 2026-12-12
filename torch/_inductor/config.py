@@ -2838,6 +2838,9 @@ class triton:
     host_side_tma_with_cudagraphs = (
         os.environ.get("TORCHINDUCTOR_HOST_SIDE_TMA_WITH_CUDAGRAPHS", "1") == "1"
     )
+    host_side_tma_with_clc = (
+        os.environ.get("TORCHINDUCTOR_HOST_SIDE_TMA_WITH_CLC", "1") == "1"
+    )
 
     # Expand the Blackwell GEMM search space with Meta Triton autoWS knobs
     # (no-op on archs/Triton builds without meta-WS).

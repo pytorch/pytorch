@@ -3648,18 +3648,19 @@ class BlackwellTMATemplateConfigMixin(TMATemplateConfigMixin):
                 and not (use_meta_ws or USE_META_WS)
             )
             two_ctas = template_kwargs.get("TWO_CTAS", False)
+            use_clc = self._use_clc(
+                kernel_inputs, op_name, template_kwargs, use_meta_ws and ws
+            )
             out = {
                 **template_kwargs,
                 "NUM_SMS": get_num_sms(two_ctas=two_ctas),
                 "WARP_SPECIALIZE": ws,
                 "FLATTEN": flatten,
-                "HOST_SIDE_TMA": use_host_side_tma(kernel_inputs),
+                "HOST_SIDE_TMA": use_host_side_tma(kernel_inputs, clc=use_clc),
                 "SMEM_OPERAND_RING_FIRST": bool(
                     use_meta_ws and ws and has_smem_operand_ring_first()
                 ),
-                "USE_CLC": self._use_clc(
-                    kernel_inputs, op_name, template_kwargs, use_meta_ws and ws
-                ),
+                "USE_CLC": use_clc,
             }
             out["TILE_PREFETCH_DEPTH"] = (
                 min(
