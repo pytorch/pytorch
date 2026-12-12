@@ -143,12 +143,6 @@ bool loadPythonClasses() {
   return true;
 }
 
-static bool opAllowsNumbersAsTensors(c10::Symbol symbol) {
-  return symbol.is_prims() || symbol.is_nvprims() ||
-      (symbol.is_aten() &&
-       at::should_allow_numbers_as_tensors(symbol.toUnqualString()));
-}
-
 std::optional<IValue> toTypeInferredIValueOptional(py::handle input) {
   // Errors need to be caught here because toTypeInferredIValue errors out
   // on various object types, but we want it to work with all types.

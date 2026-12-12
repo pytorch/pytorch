@@ -413,6 +413,11 @@ def _embedding_dense_backward(
     # check torch.xpu.get_device_properties(grad_output.device).architecture
     if grad_output.is_xpu:
         return NotImplemented
+    # In deterministic mode the decomposition lowers to a sort-based index_put
+    # that sums in a different order than the eager kernel, so compiled results
+    # would differ from eager.
+    if grad_output.is_cuda and torch.are_deterministic_algorithms_enabled():
+        return NotImplemented
     # We can write a util function to update decomp table if we have more ops to fallback.
     return decomp_embedding_dense_backward(
         grad_output, indices, num_weights, padding_idx, scale_grad_by_freq
@@ -638,6 +643,9 @@ def addmm(
     # The rewrites below compute in the input dtype, so leave aten.addmm.dtype
     # to the tuned_addmm lowering.
     if out_dtype is not None:
+        return NotImplemented
+    # The pointwise rewrites form the matrix product before applying alpha.
+    if statically_known_true(alpha == 0):
         return NotImplemented
 
     def add_input(out: torch.Tensor) -> torch.Tensor:
