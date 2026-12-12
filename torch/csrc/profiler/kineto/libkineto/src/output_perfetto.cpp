@@ -1985,8 +1985,8 @@ perfetto::protos::pbzero::InternedGraphicsContext_Api resolveDeviceContextApi(
   if (dev.contains("maxSharedMemoryPerMultiProcessor")) {
     return ContextApi::HIP;
   }
-  if (const auto majorIt = dev.find("computeMajor");
-      majorIt != dev.end() && majorIt->is_number_integer() &&
+  if (const auto majorIt = dev.find("computeMajor"); majorIt != dev.end() &&
+      majorIt->is_number_integer() &&
       (dev.contains("regsPerMultiprocessor") ||
        dev.contains("sharedMemPerBlockOptin") ||
        dev.contains("sharedMemPerMultiprocessor"))) {
