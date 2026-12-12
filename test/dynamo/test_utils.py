@@ -22,8 +22,10 @@ from torch.testing._internal.common_device_type import (
 )
 from torch.testing._internal.common_utils import (
     HardwareClassification,
+    instantiate_parametrized_tests,
     IS_LINUX,
     IS_MACOS,
+    parametrize,
     TEST_WITH_ASAN,
     TEST_WITH_ROCM,
     TEST_WITH_SLOW,
@@ -33,8 +35,25 @@ from torch.testing._internal.common_utils import (
 _IS_WINDOWS = sys.platform == "win32"
 
 
+@instantiate_parametrized_tests
 class TestUtils(TestCase):
     hw_classification = HardwareClassification.GENERIC
+
+    def test_is_function_ignores_instance_class_property(self):
+        class ClassHook:
+            @property
+            def __class__(self):
+                raise AssertionError("is_function should use the object's actual type")
+
+        self.assertFalse(utils.is_function(ClassHook()))
+
+    @parametrize(
+        "fn",
+        (lambda: None, len, str.strip, object.__str__),
+        name_fn=lambda fn: type(fn).__name__,
+    )
+    def test_is_function_recognizes_function_types(self, fn):
+        self.assertTrue(utils.is_function(fn))
 
     def test_preserve_rng_state_explicit_accelerator(self):
         device_state = torch.tensor([1], dtype=torch.uint8)
@@ -637,9 +656,15 @@ class TestDynamoTimed(TestCase):
         }
     )
     # We can't easily test that timing is actually accurate. Mock time to always
-    # return the same value; all durations will be zero.
+    # return the same value; all durations will be zero. bytecode_tracing_timed
+    # reads a C++ clock the mock can't reach, so drop its timers instead (with
+    # zero durations they wouldn't be reported).
     @mock.patch("time.time", return_value=0.001)
     @mock.patch("time.time_ns", return_value=100000)
+    @mock.patch(
+        "torch._dynamo.output_graph.BytecodeTracingTimings.report_and_reset",
+        lambda self: self.c_timings.flush(),
+    )
     @dynamo_config.patch(specialize_float=False)
     def test_dynamo_timed(self, mock_time, mock_time_ns):
         """
@@ -689,7 +714,11 @@ class TestDynamoTimed(TestCase):
  '_recursive_post_grad_passes': [0.0, 0.0],
  '_recursive_pre_grad_passes': [0.0],
  'additional_fake_tensor_prop': [0.0, 0.0],
+ 'aot_call_fw_compiler': [0.0],
  'aot_collect_metadata': [0.0],
+ 'aot_partition': [0.0],
+ 'aot_stage1_graph_capture': [0.0],
+ 'aot_stage2_compile': [0.0],
  'aot_trace_joint_graph': [0.0],
  'async_compile.wait': [0.0, 0.0],
  'backward._backward_impl': [0.0],
@@ -708,6 +737,7 @@ class TestDynamoTimed(TestCase):
  'pass.joint_graph_passes.constant_fold_uniform_value': [0.0],
  'pass.joint_graph_passes.pass_pattern_0': [0.0],
  'pass.joint_graph_passes.pass_pattern_1': [0.0],
+ 'pass.joint_graph_passes.pass_pattern_2': [0.0],
  'pass.joint_graph_passes.remove_noop_ops': [0.0],
  'pass.post_grad_passes.decompose_auto_functionalized': [0.0, 0.0],
  'pass.post_grad_passes.decompose_map_to_while_loop': [0.0, 0.0],
@@ -745,7 +775,11 @@ class TestDynamoTimed(TestCase):
  '_recursive_post_grad_passes': [0.0, 0.0],
  '_recursive_pre_grad_passes': [0.0],
  'additional_fake_tensor_prop': [0.0, 0.0],
+ 'aot_call_fw_compiler': [0.0],
  'aot_collect_metadata': [0.0],
+ 'aot_partition': [0.0],
+ 'aot_stage1_graph_capture': [0.0],
+ 'aot_stage2_compile': [0.0],
  'aot_trace_joint_graph': [0.0],
  'async_compile.wait': [0.0, 0.0],
  'backward._backward_impl': [0.0],
@@ -764,6 +798,7 @@ class TestDynamoTimed(TestCase):
  'pass.joint_graph_passes.constant_fold_uniform_value': [0.0],
  'pass.joint_graph_passes.pass_pattern_0': [0.0],
  'pass.joint_graph_passes.pass_pattern_1': [0.0],
+ 'pass.joint_graph_passes.pass_pattern_2': [0.0],
  'pass.joint_graph_passes.remove_noop_ops': [0.0],
  'pass.post_grad_passes.decompose_auto_functionalized': [0.0, 0.0],
  'pass.post_grad_passes.decompose_map_to_while_loop': [0.0, 0.0],
@@ -1247,6 +1282,159 @@ class TestDynamoTimed(TestCase):
  'triton_version': None}"""
             ),
         )
+
+    def test_compile_phase_timers(self):
+        """
+        AOTAutograd's stage timers and the bytecode_tracing accumulators for
+        guard installation and inline-tracer setup land in
+        compilation_time_metrics, nested inside their parents.
+        """
+
+        def helper(x):
+            return x.sin()
+
+        def fn(model, x):
+            return helper(model(x)) + 1
+
+        utils.compilation_time_metrics.clear()
+        with torch.no_grad():
+            torch.compile(fn, backend="aot_eager")(TestModel(), torch.rand([3]))
+        metrics = {k: sum(v) for k, v in utils.compilation_time_metrics.items()}
+
+        for key in (
+            "aot_stage1_graph_capture",
+            "aot_trace_base_graph",
+            "aot_stage2_compile",
+            "aot_call_fw_compiler",
+            "install_guard",
+            "variable_builder_install_guard",
+            "inline_tracer_setup",
+        ):
+            self.assertIn(key, metrics)
+        # An inference graph: no joint graph, no partitioning.
+        self.assertNotIn("aot_trace_joint_graph", metrics)
+        self.assertNotIn("aot_partition", metrics)
+
+        self.assertLessEqual(
+            metrics["aot_collect_metadata"]
+            + metrics["aot_stage1_graph_capture"]
+            + metrics["aot_stage2_compile"],
+            metrics["create_aot_dispatcher_function"],
+        )
+        self.assertLessEqual(
+            metrics["aot_trace_base_graph"], metrics["aot_stage1_graph_capture"]
+        )
+        self.assertLessEqual(
+            metrics["aot_call_fw_compiler"], metrics["aot_stage2_compile"]
+        )
+        self.assertLessEqual(
+            metrics["variable_builder_install_guard"],
+            metrics["variable_builder_call"],
+        )
+        # install_guard leaves out guards installed inside VariableBuilder
+        # (name_inside), and inline_tracer_setup leaves out the timed calls nested
+        # in it (exclusive), so these two don't overlap. (variable_builder_call
+        # can: it nests inside itself and around inline_tracer_setup.)
+        self.assertLessEqual(
+            metrics["install_guard"] + metrics["inline_tracer_setup"],
+            metrics["bytecode_tracing"],
+        )
+
+    def test_bytecode_tracing_timed(self):
+        """
+        The C wrapper behind utils.bytecode_tracing_timed: totals go to the
+        active Timings only, exclusive= and name_inside= follow the nesting,
+        exceptions and methods work, and set_active restores the enclosing
+        Timings of a nested tracing pass.
+        """
+        import time
+
+        from torch._C._dynamo import bytecode_tracing_timed as btt
+
+        sleep_s = 0.01
+        # Every timed body sleeps, so no total rounds to 0 on a coarse clock
+        # (flush() leaves out zero totals).
+        short_s = 0.001
+
+        @utils.bytecode_tracing_timed("test_btt_leaf")
+        def leaf():
+            time.sleep(sleep_s)
+
+        @utils.bytecode_tracing_timed(
+            "test_btt_guard", name_inside={"test_btt_builder": "test_btt_in_builder"}
+        )
+        def guard():
+            time.sleep(short_s)
+
+        @utils.bytecode_tracing_timed("test_btt_builder")
+        def builder():
+            guard()
+
+        @utils.bytecode_tracing_timed("test_btt_setup", exclusive=True)
+        def setup():
+            leaf()
+            builder()
+
+        @utils.bytecode_tracing_timed("test_btt_raises")
+        def raises():
+            time.sleep(short_s)
+            raise ValueError("boom")
+
+        class C:
+            @utils.bytecode_tracing_timed("test_btt_method")
+            def method(self, x, *, k=0):
+                time.sleep(short_s)
+                return self, x, k
+
+        self.assertEqual(leaf.__name__, "leaf")
+        self.assertIs(type(leaf.__wrapped__), type(lambda: None))
+
+        self.assertIsNone(btt.get_active())
+        outer = btt.Timings()
+        prev = btt.set_active(outer)
+        try:
+            self.assertIsNone(prev)
+            # Not tracing: calls made while no Timings is active aren't recorded.
+            self.assertIs(btt.set_active(None), outer)
+            setup()
+            self.assertIsNone(btt.set_active(outer))
+            self.assertEqual(outer.flush(), {})
+
+            setup()
+            guard()
+            with self.assertRaises(ValueError):
+                raises()
+            c = C()
+            self.assertEqual(c.method(1, k=2), (c, 1, 2))
+            self.assertEqual(C.method(c, 3), (c, 3, 0))
+
+            # A nested tracing pass records into its own Timings, then the
+            # enclosing one is restored.
+            inner = btt.Timings()
+            self.assertIs(btt.set_active(inner), outer)
+            leaf()
+            self.assertIs(btt.set_active(outer), inner)
+            self.assertEqual(set(inner.flush()), {"test_btt_leaf"})
+        finally:
+            btt.set_active(prev)
+
+        totals = outer.flush()
+        self.assertEqual(
+            set(totals),
+            {
+                "test_btt_leaf",
+                "test_btt_builder",
+                "test_btt_in_builder",
+                "test_btt_guard",
+                "test_btt_setup",
+                "test_btt_raises",
+                "test_btt_method",
+            },
+        )
+        self.assertGreaterEqual(totals["test_btt_leaf"], sleep_s * 1e9)
+        # exclusive: setup leaves out the time of leaf() and builder().
+        self.assertLess(totals["test_btt_setup"], sleep_s * 1e9 / 2)
+        self.assertEqual(outer.flush(), {})
 
     @dynamo_config.patch(
         {
