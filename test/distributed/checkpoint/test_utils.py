@@ -3,6 +3,7 @@
 import io
 import sys
 import traceback
+import unittest
 
 import torch
 import torch.distributed as dist
@@ -23,15 +24,16 @@ from torch.distributed.checkpoint.utils import (
     find_state_dict_object,
 )
 from torch.distributed.distributed_c10d import _object_to_tensor, _tensor_to_object
+from torch.testing._internal.common_device_type import (
+    deviceCountAtLeast,
+    instantiate_device_type_tests,
+)
+from torch.testing._internal.common_distributed import MultiProcContinuousTest
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     run_tests,
     TEST_WITH_DEV_DBG_ASAN,
     TestCase,
-)
-from torch.testing._internal.distributed._tensor.common_dtensor import (
-    DTensorContinuousTestBase,
-    skip_if_lt_x_gpu,
-    with_comms,
 )
 from torch.testing._internal.distributed.distributed_utils import with_fake_comms
 
@@ -73,6 +75,8 @@ def create_sharded_tensor(rank, world_size, shards_per_rank):
 
 
 class TestMedatadaIndex(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_init_convert_offset(self):
         a = MetadataIndex("foo", [1, 2])
         b = MetadataIndex("foo", torch.Size([1, 2]))
@@ -143,6 +147,8 @@ class TestMedatadaIndex(TestCase):
 
 
 class TestWrapException(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_wrap_exception_serializable_via_object_to_tensor(self):
         """Verify _wrap_exception produces a result that _object_to_tensor can serialize.
 
@@ -181,6 +187,8 @@ class TestWrapException(TestCase):
 
 
 class TestReaderView(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def setUp(self):
         super().setUp()
         buffer = io.BytesIO(bytearray(range(ord("A"), ord("Z") + 1)))
@@ -237,12 +245,27 @@ class TestReaderView(TestCase):
         self.assertEqual(ba, b"VWXYZ\0\0\0")
 
 
-class TestDistWrapper(DTensorContinuousTestBase):
-    world_size = min(4, torch.accelerator.device_count())
+class TestDistWrapper(MultiProcContinuousTest):
+    hw_classification = HardwareClassification.ACCELERATOR
 
-    @with_comms
-    @skip_if_lt_x_gpu(4)
-    def test_gather_object(self):
+    @classmethod
+    def _get_world_size(cls, device_type):
+        device_count = torch.get_device_module(device_type).device_count()
+        if device_count < 2:
+            raise unittest.SkipTest(f"Requires at least 2 {device_type} devices")
+        return 4 if device_count >= 4 else 2
+
+    @classmethod
+    def backend_str(cls):
+        return dist.get_default_backend_for_device(cls.device_type)
+
+    @classmethod
+    def _init_pg(cls, rank, world_size, rdvz_file):
+        torch.get_device_module(cls.device_type).set_device(rank)
+        super()._init_pg(rank, world_size, rdvz_file)
+
+    @deviceCountAtLeast(4)
+    def test_gather_object(self, devices):
         mesh_2d = dist.init_device_mesh(self.device_type, (2, self.world_size // 2))
         torch.random.manual_seed(dist.get_rank())
 
@@ -261,9 +284,8 @@ class TestDistWrapper(DTensorContinuousTestBase):
         if gathered_objects != expected_objects:
             raise AssertionError(f"Expected {expected_objects}, got {gathered_objects}")
 
-    @with_comms
-    @skip_if_lt_x_gpu(4)
-    def test_scatter_object(self):
+    @deviceCountAtLeast(4)
+    def test_scatter_object(self, devices):
         mesh_2d = dist.init_device_mesh(self.device_type, (2, self.world_size // 2))
         torch.random.manual_seed(dist.get_rank())
 
@@ -286,9 +308,8 @@ class TestDistWrapper(DTensorContinuousTestBase):
                 f"Expected {expected_objects}, got {scattered_objects}"
             )
 
-    @with_comms
-    @skip_if_lt_x_gpu(2)
-    def test_broadcast_object_with_nonzero_coordinator(self):
+    @deviceCountAtLeast(2)
+    def test_broadcast_object_with_nonzero_coordinator(self, devices):
         # Everybody uses WORLD, but src is coordinator_rank=1
         dist_wrapper = _DistWrapper(
             group=dist.group.WORLD,
@@ -305,9 +326,8 @@ class TestDistWrapper(DTensorContinuousTestBase):
         if result != 1:
             raise AssertionError(f"Expected 1, got {result}")
 
-    @with_comms
-    @skip_if_lt_x_gpu(4)
-    def test_broadcast_object_global_local_mismatch(self):
+    @deviceCountAtLeast(4)
+    def test_broadcast_object_global_local_mismatch(self, devices):
         # reproduces issue 152310
 
         mesh_2d = dist.init_device_mesh(self.device_type, (2, self.world_size // 2))
@@ -330,9 +350,8 @@ class TestDistWrapper(DTensorContinuousTestBase):
         if got != expected:
             raise AssertionError(f"Expected {expected}, got {got}")
 
-    @with_comms
-    @skip_if_lt_x_gpu(2)
-    def test_barrier(self):
+    @deviceCountAtLeast(2)
+    def test_barrier(self, devices):
         mesh_2d = dist.init_device_mesh(self.device_type, (2, self.world_size // 2))
         torch.random.manual_seed(dist.get_rank())
 
@@ -343,6 +362,13 @@ class TestDistWrapper(DTensorContinuousTestBase):
         # No exception should be raised.
         dist_wrapper.barrier()
 
+
+instantiate_device_type_tests(
+    TestDistWrapper,
+    globals(),
+    except_for=("cpu",),
+    allow_xpu=True,
+)
 
 if __name__ == "__main__":
     run_tests()
