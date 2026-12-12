@@ -1000,6 +1000,49 @@ def _is_runtime_triton_assert_target() -> bool:
     )
 
 
+# Ops whose result dtype is set by their arguments or by the op itself, not promoted
+# from their inputs, so that the result is never index-dtype-derived.
+_EXPLICIT_DTYPE_OPS = OrderedSet(
+    [
+        "bucketize",
+        "check_bounds",
+        "constant",
+        "frexp",
+        "index_expr",
+        "inline_asm_elementwise",
+        "load",
+        "load_seed",
+        "rand",
+        "randint64",
+        "randn",
+        "to_dtype",
+        "to_dtype_bitcast",
+        "value_expr",
+    ]
+)
+
+
+def _is_index_dtype_derived(
+    name: str,
+    args: Any,
+    kwargs: Any,
+    value: Any,
+    var_dtype: torch.dtype | None,
+) -> bool:
+    """Whether the result of op name is index-dtype-derived
+    (CSEVariable.index_dtype_derived): it has the kernel's index dtype by promotion
+    from an index-dtype-derived input."""
+    if (
+        not getattr(V.kernel, "index_dtype_placeholder", False)
+        or V.kernel.explicit_index_dtype
+        or name in _EXPLICIT_DTYPE_OPS
+        or var_dtype != V.kernel.get_index_dtype_as_torch_dtype()
+    ):
+        return False
+    inputs = [*pytree.tree_leaves((args, kwargs)), value]
+    return any(isinstance(x, CSEVariable) and x.index_dtype_derived for x in inputs)
+
+
 def check_dtype(
     buffer: IndentedBuffer, var: CSEVariableType, dtype: torch.dtype
 ) -> None:
@@ -1008,7 +1051,12 @@ def check_dtype(
         config.test_configs.runtime_triton_dtype_assert
         and _is_runtime_triton_assert_target()
     ):
-        buffer.writeline(f"tl.static_assert({var}.dtype == {triton_type(dtype)})")
+        written = (
+            V.kernel.index_dtype
+            if getattr(var, "index_dtype_derived", False)
+            else triton_type(dtype)
+        )
+        buffer.writeline(f"tl.static_assert({var}.dtype == {written})")
     elif config.test_configs.static_cpp_dtype_assert and backend == "cpp":
         from .cpp_utils import CppCSEVariable, DTYPE_TO_CPP
 
@@ -2261,6 +2309,11 @@ class CSEVariable:
         self.use_count = 1  # track how many times this expression is used
         self.dtype = dtype
         self.shape = shape
+        # In a kernel whose body the int64 version of a dual kernel reuses
+        # (SIMDKernel.index_dtype_placeholder): whether this variable has the index
+        # dtype because it is computed from the index arithmetic, so that it is int64
+        # in the int64 version although dtype says int32.
+        self.index_dtype_derived = False
 
     def __str__(self) -> str:
         return self.name
@@ -2290,7 +2343,8 @@ if TYPE_CHECKING:
 
 
 class CSE(Generic[CSEVariableType, AugmentedKeyT]):
-    """Common subexpression elimination"""
+    """Common subexpression elimination: maps each expression a kernel generates to
+    the variable that holds it, so that it is computed once."""
 
     def __init__(
         self,
@@ -2377,7 +2431,11 @@ class CSE(Generic[CSEVariableType, AugmentedKeyT]):
         assignment: bool = True,
         dtype: torch.dtype | None = None,
         shape: BlockShapeType = None,
+        index_dtype_derived: bool = False,
     ) -> CSEVariableType:
+        """Return the variable for expr, writing `var = expr` to buffer the first time
+        expr is seen. index_dtype_derived marks a new variable as
+        CSEVariable.index_dtype_derived."""
         if isinstance(expr, OpsValue):
             expr = expr.value
 
@@ -2405,6 +2463,7 @@ class CSE(Generic[CSEVariableType, AugmentedKeyT]):
             shape = ()
         if not var:
             var = self.newvar(bounds, dtype, shape)
+            var.index_dtype_derived = index_dtype_derived
             self.put(cache_key, var)
             if write:
                 if V.kernel.current_node:
@@ -3097,6 +3156,9 @@ class CSEProxy(DefaultHandler):
                 bounds=bounds,
                 dtype=var_dtype,
                 shape=var_shape,
+                index_dtype_derived=_is_index_dtype_derived(
+                    name, args, kwargs, v, var_dtype
+                ),
             )
 
             csevar.update_on_args(name, args, kwargs)
@@ -3311,6 +3373,14 @@ class CSEProxy(DefaultHandler):
         value: CSEVariable | tuple[CSEVariable, ...],
     ) -> CSEVariable | tuple[CSEVariable, ...]:
         self.kernel.num_reduction += 1
+        values = value if isinstance(value, tuple) else (value,)
+        if getattr(self.kernel, "index_dtype_placeholder", False) and any(
+            v.index_dtype_derived for v in values
+        ):
+            # A reduction of index-dtype-derived values computes in the index dtype;
+            # the int64 version builds its own body instead.
+            # pyrefly: ignore [missing-attribute]
+            self.kernel.index_dtype_body_unshareable = True
         return self.kernel.reduction(dtype, src_dtype, reduction_type, value)
 
     def scan(
