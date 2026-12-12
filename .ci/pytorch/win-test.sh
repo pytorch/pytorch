@@ -40,6 +40,33 @@ fi
 # TODO: Move this to .ci/docker/requirements-ci.txt
 python -m pip install "psutil==5.9.1" nvidia-ml-py "pytest-shard==0.1.2"
 
+test_vec_all_types() {
+    local cpu_capability exe name capability
+    local ran=0 failed=()
+    local PATH="$TMP_DIR/build/torch/lib:$PATH"
+    cpu_capability=$(cd test && env -u ATEN_CPU_CAPABILITY python -c "import torch; print(torch.backends.cpu.get_cpu_capability().replace(' ', ''))" | tr -d '\r')
+    for exe in "$PYTORCH_FINAL_PACKAGE_DIR"/bin/vec_test_all_types_*.exe; do
+        [[ -f "$exe" ]] || continue
+        name=${exe##*/}
+        capability=${name#vec_test_all_types_}
+        capability=${capability%.exe}
+        if [[ "$capability" != DEFAULT && "$capability" != "$cpu_capability" &&
+              ! ( "$capability" == AVX2 && "$cpu_capability" == AVX512 ) ]]; then
+            echo "Skipping $name: PyTorch uses $cpu_capability"
+            continue
+        fi
+        "$exe" --gtest_output="xml:test/test-reports/${name%.exe}/${name%.exe}.xml" || failed+=("$name")
+        ran=$((ran + 1))
+    done
+    if [[ $ran == 0 ]]; then
+        echo "No vec_test_all_types binary ran"
+        return 1
+    elif [[ ${#failed[@]} != 0 ]]; then
+        echo "Failed vec_test_all_types binaries: ${failed[*]}"
+        return 1
+    fi
+}
+
 run_tests() {
     # Run nvidia-smi if available
     for path in '/c/Program Files/NVIDIA Corporation/NVSMI/nvidia-smi.exe' /c/Windows/System32/nvidia-smi.exe; do
@@ -59,10 +86,12 @@ run_tests() {
         "$SCRIPT_HELPERS_DIR"/test_custom_script_ops.bat
         "$SCRIPT_HELPERS_DIR"/test_custom_backend.bat
         "$SCRIPT_HELPERS_DIR"/test_libtorch.bat
+        test_vec_all_types
     else
         "$SCRIPT_HELPERS_DIR"/test_python_shard.bat
         if [[ "${SHARD_NUMBER}" == 1 && $NUM_TEST_SHARDS -gt 1 ]]; then
             "$SCRIPT_HELPERS_DIR"/test_libtorch.bat
+            test_vec_all_types
         elif [[ "${SHARD_NUMBER}" == 2 && $NUM_TEST_SHARDS -gt 1 ]]; then
             "$SCRIPT_HELPERS_DIR"/test_custom_backend.bat
             "$SCRIPT_HELPERS_DIR"/test_custom_script_ops.bat
