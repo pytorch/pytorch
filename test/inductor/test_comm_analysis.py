@@ -1,7 +1,6 @@
 # Owner(s): ["module: inductor"]
 
 import contextlib
-import sys
 import unittest
 import warnings
 from types import SimpleNamespace
@@ -9,28 +8,14 @@ from unittest import mock
 
 import torch
 import torch.distributed as dist
-
-
-if not dist.is_available():
-    print("Distributed not available, skipping tests", file=sys.stderr)
-    sys.exit(0)
-
-try:
-    from torch.testing._internal.common_distributed import (
-        requires_accelerator_dist_backend,
-    )
-except ImportError:
-    print("common_distributed not importable, skipping tests", file=sys.stderr)
-    sys.exit(0)
-
 from torch.fx.experimental.proxy_tensor import make_fx
-from torch.testing._internal.common_utils import run_tests, skipIfXpu, TestCase
-
-
-device_type = (
-    acc.type if (acc := torch.accelerator.current_accelerator(True)) else "cpu"
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    run_tests,
+    skipIfXpu,
+    TestCase,
 )
-device_module = torch.get_device_module(device_type)
 
 
 def _get_all_gather_node(group_size, group_name):
@@ -51,6 +36,14 @@ def _get_all_gather_node(group_size, group_name):
 
 
 class TestRocmCommAnalysis(TestCase):
+    hw_classification = HardwareClassification.CUDA
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        if not dist.is_available():
+            raise unittest.SkipTest("Distributed not available, skipping tests")
+
     def setUp(self):
         super().setUp()
         from torch._inductor.comm_analysis import get_gpu_type
@@ -74,14 +67,14 @@ class TestRocmCommAnalysis(TestCase):
             yield
         get_gpu_type.cache_clear()
 
-    def test_cdna_keeps_gpu_model(self):
+    def test_cdna_keeps_gpu_model(self, device):
         from torch._inductor.comm_analysis import get_gpu_type, NVIDIA_GPU_TYPE
 
         for arch in ("gfx90a:sramecc+:xnack-", "gfx942:sramecc+:xnack-", "gfx950"):
             with self.subTest(arch=arch), self._on_arch(arch, 9):
                 self.assertEqual(get_gpu_type(), NVIDIA_GPU_TYPE.HOPPER)
 
-    def test_rdna_has_no_model(self):
+    def test_rdna_has_no_model(self, device):
         from torch._inductor.comm_analysis import (
             compute_min_saturation_bytes,
             detect_interconnect,
@@ -101,7 +94,7 @@ class TestRocmCommAnalysis(TestCase):
                     compute_min_saturation_bytes(2, NCCL_COLL.ALL_GATHER), 0
                 )
 
-    def test_rdna_uses_configured_bandwidth(self):
+    def test_rdna_uses_configured_bandwidth(self, device):
         from torch._inductor.comm_analysis import (
             compute_min_saturation_bytes,
             estimate_nccl_collective_runtime_impl,
@@ -129,10 +122,13 @@ class TestRocmCommAnalysis(TestCase):
 
 
 class TestNcclEstimateDeviceResolution(TestCase):
-    """
-    Tests for the device resolution fix in _nccl_estimate() inside
-    estimate_nccl_collective_runtime_from_fx_node.
-    """
+    hw_classification = HardwareClassification.CUDA
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        if not dist.is_available():
+            raise unittest.SkipTest("Distributed not available, skipping tests")
 
     def _init_pg(self, backend, world_size=2):
         from torch.testing._internal.distributed.fake_pg import FakeStore
@@ -146,20 +142,10 @@ class TestNcclEstimateDeviceResolution(TestCase):
         torch._C._distributed_c10d._register_process_group(group_name, pg)
         return pg, group_name, pg.size()
 
-    def _init_pg_real_store(self, backend, world_size=1):
-        store = dist.HashStore()
-        dist.init_process_group(
-            backend=backend, rank=0, world_size=world_size, store=store
-        )
-        pg = dist.group.WORLD
-        group_name = "test_comm_analysis"
-        torch._C._distributed_c10d._register_process_group(group_name, pg)
-        return pg, group_name, pg.size()
-
     def _destroy_pg(self):
         dist.destroy_process_group()
 
-    def test_fake_backend_falls_back_to_analytical(self):
+    def test_fake_backend_falls_back_to_analytical(self, device):
         """FAKE backend: _nccl_estimate returns None, falls back to analytical formula."""
         pg, group_name, group_size = self._init_pg("fake")
         try:
@@ -184,20 +170,47 @@ class TestNcclEstimateDeviceResolution(TestCase):
         finally:
             self._destroy_pg()
 
-    @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @unittest.skipUnless(torch.accelerator.is_available(), "requires an accelerator")
+
+class TestEstimateDeviceResolution(TestCase):
+    """
+    Tests for the device resolution fix in _nccl_estimate() inside
+    estimate_nccl_collective_runtime_from_fx_node.
+    """
+
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        backend_str = dist.get_default_backend_for_device(cls.device_type)
+        if not dist.is_available() or not dist.is_backend_available(backend_str):
+            raise unittest.SkipTest("Distributed not available, skipping tests")
+
+    def _init_pg_real_store(self, backend, world_size=1):
+        store = dist.HashStore()
+        dist.init_process_group(
+            backend=backend, rank=0, world_size=world_size, store=store
+        )
+        pg = dist.group.WORLD
+        group_name = "test_comm_analysis"
+        torch._C._distributed_c10d._register_process_group(group_name, pg)
+        return pg, group_name, pg.size()
+
+    def _destroy_pg(self):
+        dist.destroy_process_group()
+
     @skipIfXpu(
         msg="XCCL does not implement supportsTimeEstimation(): "
         "https://github.com/intel/torch-xpu-ops/issues/5405"
     )
-    def test_multi_backend_pg_resolves_to_nccl(self):
+    def test_multi_backend_pg_resolves_to_nccl(self, device):
         """
         Multi-backend PG ("cpu:gloo,cuda:nccl"): We should resolve to the accelerator's backend.
         """
-        device_module.set_device(0)
-        accel_backend = dist.get_default_backend_for_device(device_type)
+        torch.get_device_module(device).set_device(0)
+        accel_backend = dist.get_default_backend_for_device(device)
         pg, group_name, group_size = self._init_pg_real_store(
-            f"cpu:gloo,{device_type}:{accel_backend}"
+            f"cpu:gloo,{torch.device(device).type}:{accel_backend}"
         )
         try:
             from torch.distributed.distributed_c10d import _get_pg_default_device
@@ -207,7 +220,7 @@ class TestNcclEstimateDeviceResolution(TestCase):
                 default_device = _get_pg_default_device(pg)
             self.assertEqual(default_device, torch.device("cpu"))
 
-            nccl_backend = pg._get_backend(torch.device(device_type))
+            nccl_backend = pg._get_backend(torch.device(device))
             self.assertTrue(nccl_backend._supports_time_estimate)
 
             gloo_backend = pg._get_backend(torch.device("cpu"))
@@ -215,24 +228,28 @@ class TestNcclEstimateDeviceResolution(TestCase):
         finally:
             self._destroy_pg()
 
-    @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @unittest.skipUnless(torch.accelerator.is_available(), "requires an accelerator")
     @skipIfXpu(
         msg="XCCL does not implement supportsTimeEstimation(): "
         "https://github.com/intel/torch-xpu-ops/issues/5405"
     )
-    def test_single_nccl_backend_resolves_correctly(self):
+    def test_single_nccl_backend_resolves_correctly(self, device):
         """Single NCCL backend PG: accelerator device resolves to a backend with time estimation."""
-        device_module.set_device(0)
+        torch.get_device_module(device).set_device(0)
         pg, group_name, group_size = self._init_pg_real_store(
-            dist.get_default_backend_for_device(device_type)
+            dist.get_default_backend_for_device(device)
         )
         try:
-            backend = pg._get_backend(torch.device(device_type))
+            backend = pg._get_backend(torch.device(device))
             self.assertTrue(backend._supports_time_estimate)
         finally:
             self._destroy_pg()
 
+
+instantiate_device_type_tests(TestRocmCommAnalysis, globals(), only_for="cuda")
+instantiate_device_type_tests(
+    TestNcclEstimateDeviceResolution, globals(), only_for="cuda"
+)
+instantiate_device_type_tests(TestEstimateDeviceResolution, globals(), except_for="cpu")
 
 if __name__ == "__main__":
     run_tests()
