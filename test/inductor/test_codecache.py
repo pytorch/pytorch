@@ -5600,6 +5600,78 @@ class TestAutotuneCache(TestCase):
         _, cache_info = artifacts
         self.assertEqual(cache_info.autotune_artifacts, [expected_artifact_key])
 
+    def _failing_remote_cache(self):
+        from torch._inductor.remote_cache import (
+            RemoteCache,
+            RemoteCacheBackend,
+            RemoteCacheJsonSerde,
+        )
+
+        class FailingBackend(RemoteCacheBackend[bytes]):
+            def _get(self, key):
+                raise RuntimeError("remote cache unavailable")
+
+            def _put(self, key, data):
+                raise RuntimeError("remote cache unavailable")
+
+        return RemoteCache(FailingBackend(), RemoteCacheJsonSerde())
+
+    def test_remote_read_failure_degrades_to_miss(self):
+        from torch._inductor.runtime.autotune_cache import AutotuneCache
+
+        cache = AutotuneCache(
+            "test_hash", remote_cache=(self._failing_remote_cache(), "test_key")
+        )
+        with self.assertLogs(
+            "torch._inductor.runtime.autotune_cache", level="WARNING"
+        ) as logs:
+            self.assertIsNone(cache._read())
+        [record] = logs.records
+        self.assertIsNone(record.exc_info)
+        self.assertIn("RuntimeError: remote cache unavailable", record.getMessage())
+
+    def test_remote_write_failure_is_harmless(self):
+        from torch._inductor.runtime.autotune_cache import AutotuneCache
+
+        class ConfigStub:
+            kwargs = {"BLOCK_M": 16, "BLOCK_N": 16}
+            num_warps = 4
+            num_stages = 3
+
+        cache = AutotuneCache(
+            "test_hash", remote_cache=(self._failing_remote_cache(), "test_key")
+        )
+        with self.assertLogs(
+            "torch._inductor.runtime.autotune_cache", level="WARNING"
+        ) as logs:
+            cache.save(ConfigStub(), time_taken_ns=1_000_000)
+        [record] = logs.records
+        self.assertIsNone(record.exc_info)
+        self.assertIn("RuntimeError: remote cache unavailable", record.getMessage())
+
+    def test_bundled_read_failure_degrades_to_miss(self):
+        from torch._inductor.runtime.autotune_cache import _AutotuneCacheBundlerImpl
+
+        bundler = _AutotuneCacheBundlerImpl("test_key", self._failing_remote_cache())
+        with self.assertLogs(
+            "torch._inductor.runtime.autotune_cache", level="WARNING"
+        ) as logs:
+            self.assertFalse(bundler._load_cache())
+        [record] = logs.records
+        self.assertIsNotNone(record.exc_info)
+
+    def test_bundled_write_failure_is_harmless(self):
+        from torch._inductor.runtime.autotune_cache import _AutotuneCacheBundlerImpl
+
+        bundler = _AutotuneCacheBundlerImpl("test_key", self._failing_remote_cache())
+        bundler.put("entry.best_config", {"BLOCK_M": 64})
+        with self.assertLogs(
+            "torch._inductor.runtime.autotune_cache", level="WARNING"
+        ) as logs:
+            bundler.end_compile()
+        [record] = logs.records
+        self.assertIsNotNone(record.exc_info)
+
     @config.patch({"bundled_autotune_remote_cache": True})
     def test_autotune_cache_bundler_is_compile_context_scoped(self):
         from torch._guards import compile_context, CompileContext
