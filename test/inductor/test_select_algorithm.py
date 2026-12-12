@@ -1081,12 +1081,13 @@ class TestBenchmarkChoiceFailures(TestCase):
 
     @requires_triton()
     def test_triton_compilation_error_drops_choice(self):
-        # A choice that precompile skipped compiles at benchmark time.
         from triton.compiler.errors import CompilationError
 
         error = CompilationError(None, ast.AST(), "Descriptor block shape too small")
-        timings, bad, good = self._benchmark(error)
-        self.assertEqual(timings, {bad: float("inf"), good: 1.0})
+        for exc in (error, self._pool_failure(functools.partial(_raise, error))):
+            with self.subTest(type(exc).__name__):
+                timings, bad, good = self._benchmark(exc)
+                self.assertEqual(timings, {bad: float("inf"), good: 1.0})
 
     def test_worker_fatal_failure_and_broken_pool_reraise(self):
         from torch._inductor.compile_worker.subproc_pool import SubprocException
