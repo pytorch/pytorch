@@ -1,5 +1,9 @@
 #define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+#include <ATen/Config.h>
 #include <ATen/native/CPUBlas.h>
+#if AT_TORQ_TILE_ENABLED()
+#include <ATen/native/torq_tile/TorqTile.h>
+#endif
 #include <ATen/native/mkl/LinearAlgebra.h>
 #include <ATen/native/mkldnn/Matmul.h>
 
@@ -407,6 +411,12 @@ void gemm(
    const float beta,
    at::Half *c, int64_t ldc) {
    internal::normalize_last_dims(transa, transb, m, n, k, &lda, &ldb, &ldc);
+#if AT_TORQ_TILE_ENABLED()
+  if (at::native::torq_tile::gemm(at::kHalf, transa, transb, m, n, k,
+                                 alpha, a, lda, b, ldb, beta, c, ldc)) {
+    return;
+  }
+#endif
 #if AT_MKLDNN_ENABLED()
    // Per https://github.com/pytorch/pytorch/pull/137918#discussion_r1825460179 ,
    // we should not bother checking for !cpuinfo_has_x86_avx512fp16() here,
