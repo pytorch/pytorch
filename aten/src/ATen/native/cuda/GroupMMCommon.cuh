@@ -1,11 +1,13 @@
 #pragma once
 #include <cutlass/util/packed_stride.hpp>
+#include <type_traits>
 
 namespace at::cuda::detail {
 
 using Strides = std::array<int64_t, 3>;
 
 template <
+    bool SwapAB = false,
     typename DtypeA,
     typename DtypeB,
     typename DtypeOutput,
@@ -138,7 +140,6 @@ __global__ void prepare_grouped_gemm_data(
       inputB_scale_ptrs[tid] = scale_B + tid * b_scale_stride;
     }
   }
-  problem_sizes[tid] = ProblemShape(M, N, K);
 
   // make_cute_packed_stride only replaces one of the stride elements with
   // one the provided values in the shape arguments
@@ -148,9 +149,28 @@ __global__ void prepare_grouped_gemm_data(
   // is fine for these stride construction purposes - the one that will be used
   // for replacement is correct, the other one is ignored, and we don't have to
   // branch on whether A/B are row-major
-  stride_A[tid] = cutlass::make_cute_packed_stride(StrideA{}, {lda, lda, 1});
-  stride_B[tid] = cutlass::make_cute_packed_stride(StrideB{}, {ldb, ldb, 1});
-  stride_output[tid] =
-      cutlass::make_cute_packed_stride(StrideOutput{}, {M, ldoutput, 1});
+  if constexpr (SwapAB) {
+    // out_g^T (N, M) = B_g^T (N, K) @ A_g^T (K, M), written column-major.
+    static_assert(
+        std::is_same_v<DtypeA, DtypeB>,
+        "SwapAB requires matching A and B element types");
+    CUDA_KERNEL_ASSERT(
+        scale_A == nullptr && scale_B == nullptr &&
+        "SwapAB does not swap scales\n");
+    DtypeA* a_ptr = A_ptrs[tid];
+    A_ptrs[tid] = B_ptrs[tid];
+    B_ptrs[tid] = a_ptr;
+    problem_sizes[tid] = ProblemShape(N, M, K);
+    stride_A[tid] = cutlass::make_cute_packed_stride(StrideA{}, {ldb, ldb, 1});
+    stride_B[tid] = cutlass::make_cute_packed_stride(StrideB{}, {lda, lda, 1});
+    stride_output[tid] = cutlass::make_cute_packed_stride(
+        StrideOutput{}, {ldoutput, ldoutput, 1});
+  } else {
+    problem_sizes[tid] = ProblemShape(M, N, K);
+    stride_A[tid] = cutlass::make_cute_packed_stride(StrideA{}, {lda, lda, 1});
+    stride_B[tid] = cutlass::make_cute_packed_stride(StrideB{}, {ldb, ldb, 1});
+    stride_output[tid] =
+        cutlass::make_cute_packed_stride(StrideOutput{}, {M, ldoutput, 1});
+  }
 }
 } // namespace at::cuda::detail
