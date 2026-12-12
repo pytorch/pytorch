@@ -27,10 +27,10 @@ from torch.testing._internal.common_device_type import (
     expectedFailureMeta,
     instantiate_device_type_tests,
     onlyAccelerator,
-    onlyCPU,
     OpDTypes,
     ops,
     precisionOverride,
+    skipCPUIf,
     skipCUDAIfNotRocm,
     skipIf,
     skipMeta,
@@ -1060,7 +1060,7 @@ class TestBinaryUfuncsDevice(TestCase):
             )
             raise AssertionError(msg)
 
-    @dtypes(*all_types_and(torch.half))
+    @parametrize("dtype", all_types_and(torch.half))
     def test_rdivmod(self, device, dtype):
         samples = [(2, 3)]
         if dtype.is_floating_point:
@@ -1076,11 +1076,16 @@ class TestBinaryUfuncsDevice(TestCase):
             self.assertEqual(tq, torch.tensor(q, dtype=dtype, device=device))
             self.assertEqual(tr, torch.tensor(r, dtype=dtype, device=device))
 
-    @onlyCPU
-    @dtypes(*integral_types())
-    def test_divmod_zero(self, device, dtype):
+    @skipCUDAIfNotRocm  # same as `test_fmod_remainder_by_zero_integral`
+    @parametrize("dtype", integral_types())
+    def test_divmod_zero_integral(self, device, dtype):
         a = torch.tensor([0, 1], dtype=dtype, device=device)
-        with self.assertRaisesRegex(RuntimeError, "ZeroDivisionError"):
+
+        if device == "cpu":
+            with self.assertRaisesRegex(RuntimeError, "ZeroDivisionError"):
+                torch.divmod(a, a)
+        else:
+            # On non-CPU devices, we do not expect an exception to be raised for zero division with integral types.
             torch.divmod(a, a)
 
     @skipCPUIf(True, "compares against CPU")
