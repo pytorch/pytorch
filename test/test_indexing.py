@@ -2593,6 +2593,169 @@ class TestIndexingDevice(TestCase):
 class TestIndexingCUDA(TestCase):
     hw_classification = HardwareClassification.CUDA
 
+    def _assert_det_index_add_matches_index_put(
+        self,
+        base: torch.Tensor,
+        idx: torch.Tensor,
+        src: torch.Tensor,
+        alpha: int | float,
+    ) -> None:
+        try:
+            ref = base.clone().index_put_(
+                (idx.to(torch.int64),), src * alpha, accumulate=True
+            )
+        except RuntimeError as ref_err:
+            with self.assertRaises(type(ref_err)):
+                base.clone().index_add_(0, idx, src, alpha=alpha)
+        else:
+            got = base.clone().index_add_(0, idx, src, alpha=alpha)
+            self.assertEqual(got, ref, atol=0, rtol=0, equal_nan=True)
+
+    def _ran_source_mul(
+        self,
+        base: torch.Tensor,
+        idx: torch.Tensor,
+        src: torch.Tensor,
+        alpha: int | float,
+        *,
+        clone_base: bool = True,
+    ) -> bool:
+        target = base.clone() if clone_base else base
+        target_shape = list(src.shape)
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CPU],
+            record_shapes=True,
+        ) as prof:
+            target.index_add_(0, idx, src, alpha=alpha)
+        return any(
+            event.name == "aten::mul"
+            and event.input_shapes
+            and event.input_shapes[0] == target_shape
+            for event in prof.events()
+        )
+
+    # CUDA-specific: only index_add_cuda_impl delegates deterministic mode to
+    # index_put_(..., source * alpha, true). Bitwise parity with index_put_
+    # fails on CPU bf16/fp16, and int + float alpha differs on CPU.
+    @dtypes(
+        torch.float32,
+        torch.bfloat16,
+        torch.float16,
+        torch.int64,
+        torch.uint8,
+    )
+    def test_index_add_deterministic_unit_alpha(
+        self, device: torch.device, dtype: torch.dtype
+    ) -> None:
+        with DeterministicGuard(True):
+            if not dtype.is_floating_point:
+                src = make_tensor((32, 16), device=device, dtype=dtype, low=0, high=10)
+                base = make_tensor((8, 16), device=device, dtype=dtype, low=0, high=10)
+            else:
+                src = make_tensor((32, 16), device=device, dtype=dtype)
+                base = make_tensor((8, 16), device=device, dtype=dtype)
+                src[0, 1] = float("inf")
+                src[0, 2] = float("nan")
+
+            for idx_dtype in (torch.int64, torch.int32):
+                idx = torch.randint(0, 8, (32,), device=device, dtype=idx_dtype)
+                for alpha in (1, 1.0, 2):
+                    self._assert_det_index_add_matches_index_put(base, idx, src, alpha)
+
+    def test_index_add_deterministic_unit_alpha_edge_cases(
+        self, device: torch.device
+    ) -> None:
+        with DeterministicGuard(True):
+            # dim > 0, zero-stride source, out=, and uint64 > INT64_MAX alpha.
+            base_3d = make_tensor((4, 6, 8), device=device, dtype=torch.float32)
+            src_nc = make_tensor((4, 1, 8), device=device, dtype=torch.float32).expand(
+                4, 5, 8
+            )
+            idx_d1 = torch.randint(0, 6, (5,), device=device, dtype=torch.int64)
+            out_buf = torch.empty_like(base_3d)
+            torch.index_add(base_3d, 1, idx_d1, src_nc, alpha=1, out=out_buf)
+            ref_d1 = torch.ops.aten.index_put_(
+                base_3d.clone(), [None, idx_d1], src_nc * 1, accumulate=True
+            )
+            self.assertEqual(out_buf, ref_d1, atol=0, rtol=0)
+
+            big_alpha = (1 << 63) + 1
+            got_big = base_3d.clone().index_add_(
+                1, idx_d1, src_nc.contiguous(), alpha=big_alpha
+            )
+            ref_big = torch.ops.aten.index_put_(
+                base_3d.clone(),
+                [None, idx_d1],
+                src_nc.contiguous() * big_alpha,
+                accumulate=True,
+            )
+            self.assertEqual(got_big, ref_big, atol=0, rtol=0)
+
+            # Non-dense overlapping views bypass assert_no_overlap (TooHard).
+            for dtype in (torch.float32, torch.bfloat16, torch.int64):
+                buf = torch.arange(16 * 8, device=device).reshape(16, 8).to(dtype)
+                dst = buf[::2]
+                src_alias = buf[:8]
+                idx = torch.randint(0, 8, (8,), device=device, dtype=torch.int64)
+                ref_alias = dst.clone().index_put_(
+                    (idx,), src_alias.clone() * 1, accumulate=True
+                )
+                dst.index_add_(0, idx, src_alias, alpha=1)
+                self.assertEqual(dst, ref_alias, atol=0, rtol=0)
+
+            # Excluded dtypes (FP8, uint16, bool, complex) keep `source * alpha`
+            # semantics: matching errors, promotion, or complex (Inf+0j)*1 NaN.
+            idx_small = torch.tensor([0, 1], device=device, dtype=torch.int64)
+            for dtype in (torch.float8_e4m3fn, torch.uint16, torch.bool):
+                base = torch.zeros(4, 4, device=device, dtype=dtype)
+                src = torch.zeros(2, 4, device=device, dtype=dtype)
+                self._assert_det_index_add_matches_index_put(base, idx_small, src, 1)
+
+            base_c = torch.zeros(4, 4, device=device, dtype=torch.complex64)
+            src_c = torch.full(
+                (2, 4), complex(float("inf"), 0.0), device=device, dtype=torch.complex64
+            )
+            self._assert_det_index_add_matches_index_put(base_c, idx_small, src_c, 1)
+
+    @skipIfTorchDynamo("profiles eager ATen dispatch")
+    def test_index_add_deterministic_unit_alpha_skips_mul(
+        self, device: torch.device
+    ) -> None:
+        with DeterministicGuard(True):
+            idx = torch.randint(0, 8, (32,), device=device, dtype=torch.int64)
+
+            for dtype, alpha in (
+                (torch.float32, 1),
+                (torch.float32, 1.0),
+                (torch.bfloat16, 1),
+                (torch.int64, 1),
+            ):
+                base = make_tensor((8, 16), device=device, dtype=dtype)
+                src = make_tensor((32, 16), device=device, dtype=dtype)
+                self.assertFalse(
+                    self._ran_source_mul(base, idx, src, alpha),
+                    msg=f"expected mul skip for {dtype} alpha={alpha!r}",
+                )
+
+            base_f = make_tensor((8, 16), device=device, dtype=torch.float32)
+            src_f = make_tensor((32, 16), device=device, dtype=torch.float32)
+            self.assertTrue(self._ran_source_mul(base_f, idx, src_f, 2))
+            self.assertTrue(self._ran_source_mul(base_f, idx, src_f, (1 << 63) + 1))
+
+            buf = torch.arange(16 * 8, device=device, dtype=torch.float32).reshape(
+                16, 8
+            )
+            dst = buf[::2]
+            src_alias = buf[:8]
+            idx_alias = torch.randint(0, 8, (8,), device=device, dtype=torch.int64)
+            self.assertTrue(
+                self._ran_source_mul(dst, idx_alias, src_alias, 1, clone_base=False)
+            )
+
+            base_c = make_tensor((8, 16), device=device, dtype=torch.complex64)
+            src_c = make_tensor((32, 16), device=device, dtype=torch.complex64)
+            self.assertTrue(self._ran_source_mul(base_c, idx, src_c, 1))
+
     def _skip_unless_sorted_index_add_arch(self):
         if not evaluate_gfx_arch_within(["gfx942", "gfx950"]):
             self.skipTest("requires the MI300x/MI350x sorted index_add path")
