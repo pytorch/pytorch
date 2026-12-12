@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ctypes
 import gc
+import logging
 import threading
 import typing
 import warnings
@@ -15,6 +16,9 @@ from typing_extensions import ParamSpec, TypeVar
 import torch
 from torch import Tensor
 from torch.cuda._utils import _check_cuda_bindings
+
+
+log = logging.getLogger(__name__)
 
 
 try:
@@ -516,7 +520,8 @@ class _RetainedCallbacks:
 # code stays free of consumer knowledge and a consumer sees captures of graphs it did not build
 # (an inductor or NCCL capture); registering a hook is the opt-in. Keyed by RemovableHandle id.
 # The fan-out (_run_global_hooks) swallows per-hook errors so one consumer cannot break a graph
-# lifecycle step for another -- unlike the per-graph hooks, whose errors propagate to the owner.
+# lifecycle step for another -- unlike the per-graph hooks, whose errors propagate to the owner
+# (unless suppressed while unwinding an exception in torch.cuda.graph.__exit__).
 _global_capture_start_hooks: OrderedDict[int, Callable[[CUDAGraph], None]] = (
     OrderedDict()
 )
@@ -1601,6 +1606,16 @@ class graph:
     See :ref:`CUDA Graphs <cuda-graph-semantics>` for a general introduction,
     detailed use, and constraints.
 
+    If an exception is raised inside the ``with`` block and ``capture_end()``
+    fails during cleanup, ``capture_end_pre()`` is retried on the capture stream
+    (``stream`` if given, otherwise the internal side stream) if the block
+    switched streams. Any secondary ``Exception`` from ``capture_end()`` (or
+    from the ``capture_end_pre()`` retry) is logged on the ``torch.cuda.graphs``
+    logger (at ``WARNING`` if the capture stream is still capturing or its state
+    cannot be queried -- in which case the capture remains active and the graph
+    and capture stream are unusable -- otherwise ``DEBUG``) and the block's
+    exception propagates.
+
     Arguments:
         cuda_graph (torch.cuda.CUDAGraph): Graph object used for capture.
         pool (optional): Opaque token (returned by a call to :func:`~torch.cuda.graph_pool_handle()` or
@@ -1892,11 +1907,56 @@ class graph:
             # keep_graph=True the remap is owned by the later instantiate()/replay().
             try:
                 self.cuda_graph.capture_end()
-            except BaseException:
+            except BaseException as exc:
                 # Discard the failed capture's annotations immediately.
                 if self._enable_annotations:
                     discard_capture_annotations(self.cuda_graph)
-                raise
+                # Preserve an exception raised inside the with-block rather than
+                # masking it with a secondary capture_end() Exception.
+                if isinstance(exc, Exception) and args and args[0] is not None:
+                    cleanup_exc: Exception | None = exc
+                    try:
+                        cleanup_msg = "CUDA graph capture_end() failed while unwinding an earlier exception"
+                        if torch.cuda.current_stream() != self.capture_stream:
+                            # Retry only capture_end_pre() (not hooks/instantiate) on
+                            # self.capture_stream to abort capture without completing it.
+                            try:
+                                with torch.cuda.stream(self.capture_stream):
+                                    self.cuda_graph.capture_end_pre()
+                                cleanup_exc = None
+                                cleanup_msg = (
+                                    "CUDA graph capture_end() failed on switched stream; "
+                                    "aborted capture on capture stream"
+                                )
+                            except Exception as retry_exc:
+                                cleanup_exc = retry_exc
+                        still_capturing = True
+                        try:
+                            with torch.cuda.stream(self.capture_stream):
+                                still_capturing = (
+                                    torch.cuda.is_current_stream_capturing()
+                                )
+                        except Exception:
+                            pass
+                        if still_capturing:
+                            log.warning(
+                                "%s; capture remains active and the graph and capture stream are unusable",
+                                cleanup_msg,
+                                exc_info=cleanup_exc
+                                if cleanup_exc is not None
+                                else exc,
+                            )
+                        else:
+                            log.debug(
+                                cleanup_msg,
+                                exc_info=cleanup_exc
+                                if cleanup_exc is not None
+                                else exc,
+                            )
+                    finally:
+                        cleanup_exc = None
+                else:
+                    raise
         finally:
             # Unwind unconditionally. The stream context has to outlive capture_end, which
             # checks the current stream is still the one capture began on, but it must not
@@ -1914,7 +1974,8 @@ class graph:
                 unregister_collective_annotation_hooks(self)
             _graph_node_callbacks.disarm()
             _set_annotations_enabled(False)
-        # returning None should propagate exceptions from either capture_end or stream_ctx.__exit__()
+        # returning None propagates the block's exception when capture_end() raises an Exception;
+        # non-Exception BaseExceptions from capture_end() and errors in finally still propagate.
 
 
 _ModuleOrCallable: TypeAlias = Union["torch.nn.Module", Callable[..., object]]

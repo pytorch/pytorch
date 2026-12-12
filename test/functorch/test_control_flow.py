@@ -1,6 +1,8 @@
 # Owner(s): ["module: functorch"]
 import contextlib
 import functools
+import subprocess
+import sys
 import unittest
 
 import torch
@@ -8429,6 +8431,121 @@ def forward(self, L_pred_ : torch.Tensor, L_x_ : torch.Tensor):
                 CUDAGraphCaptureControlFlowOpDispatchMode(),
             ):
                 torch.ops.higher_order.while_loop(cond_fn, body_fn, (iteration,), ())
+
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH_CONDITIONAL_NODES,
+        "CUDA 12.4 or greater is required for CUDA Graphs with conditional nodes",
+    )
+    @parametrize("mode", ["cond", "while_loop"])
+    def test_conditional_cudagraph_capture_preserves_body_exception(self, mode):
+        # Run in a subprocess so capture-invalidation tests remain isolated.
+        script = """
+import logging
+import sys
+import torch
+from torch._higher_order_ops.cond import cond
+from torch._higher_order_ops.cudagraph_conditional_nodes import (
+    CUDAGraphCaptureControlFlowOpDispatchMode,
+)
+
+# import torch initializes the "torch" logger at WARNING with propagate=False,
+# so set DEBUG directly on the module logger.
+logging.getLogger("torch._higher_order_ops.cudagraph_conditional_nodes").setLevel(
+    logging.DEBUG
+)
+mode = sys.argv[1]
+x = torch.randn(64, device="cuda:0")
+pred = torch.ones((), dtype=torch.bool, device="cuda:0")
+i0 = torch.zeros((), dtype=torch.int64, device="cuda:0")
+g = torch.cuda.CUDAGraph()
+try:
+    with torch.cuda.graph(g):
+        with CUDAGraphCaptureControlFlowOpDispatchMode():
+            if mode == "cond":
+                cond(pred, lambda: (torch.cuda.synchronize(), x.sin())[1], lambda: x.cos(), ())
+            else:
+                torch.ops.higher_order.while_loop(
+                    lambda i, v: i < 1,
+                    lambda i, v: (i + 1, (torch.cuda.synchronize(), v.sin())[1]),
+                    (i0, x),
+                    (),
+                )
+    raise AssertionError("Expected AcceleratorError")
+except torch.AcceleratorError as e:
+    if "cudaErrorStreamCaptureUnsupported" not in str(e):
+        raise AssertionError(f"Unexpected error: {e}") from e
+    if e.__context__ is not None:
+        raise AssertionError(f"Unexpected __context__: {e.__context__!r}") from e
+
+# Note: calling cudaStreamEndCapture on the parent stream after a failed
+# conditional-node cudaStreamEndCapture can crash/hang in the CUDA driver, so
+# parent capture recovery is not asserted on the conditional-node error path.
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", script, mode],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn(
+            "end_capture_to_conditional_node() failed while unwinding",
+            proc.stderr,
+        )
+
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH_CONDITIONAL_NODES,
+        "CUDA 12.4 or greater is required for CUDA Graphs with conditional nodes",
+    )
+    def test_conditional_cudagraph_normal_exit_invalidation_no_crash(self):
+        # Cover the normal-exit path where the body catches an invalidation and
+        # returns without further CUDA work, then end_capture_to_conditional_node() fails.
+        # Run in a subprocess because parent EndCapture is skipped on this path.
+        script = """
+import logging
+import torch
+from torch._higher_order_ops.cudagraph_conditional_nodes import (
+    CUDAGraphCaptureControlFlowOpDispatchMode,
+)
+
+logging.getLogger("torch._higher_order_ops.cudagraph_conditional_nodes").setLevel(
+    logging.DEBUG
+)
+
+def caught_invalid(x):
+    try:
+        torch.cuda.synchronize()
+    except torch.AcceleratorError:
+        pass
+    return x
+
+x = torch.randn(64, device="cuda:0")
+pred = torch.ones((), dtype=torch.bool, device="cuda:0")
+g = torch.cuda.CUDAGraph()
+try:
+    with torch.cuda.graph(g):
+        with CUDAGraphCaptureControlFlowOpDispatchMode():
+            torch.ops.higher_order.cond(
+                pred, lambda u: caught_invalid(u), lambda u: u.cos(), (x,)
+            )
+    raise AssertionError("Expected AcceleratorError")
+except torch.AcceleratorError as e:
+    if "cudaErrorStreamCaptureInvalidated" not in str(e):
+        raise AssertionError(f"Unexpected error: {e}") from e
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn(
+            "end_capture_to_conditional_node() failed while unwinding",
+            proc.stderr,
+        )
 
     @unittest.skipIf(
         not TEST_CUDA_GRAPH_CONDITIONAL_NODES,
