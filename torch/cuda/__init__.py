@@ -2263,6 +2263,7 @@ __all__ = [
     "is_tf32_supported",
     "jiterator",
     "list_gpu_processes",
+    "localize",
     "make_graphed_callables",
     "manual_seed",
     "manual_seed_all",
@@ -2311,3 +2312,10 @@ __all__ = [
     "tunable",
     "utilization",
 ]
+
+
+# Localization depends on the CUDA memory and stream APIs initialized above.
+from ._localized_tensor import localize
+
+
+localize.__module__ = "torch.cuda"
