@@ -310,10 +310,11 @@ def register_custom_class(
     type_info = _OpaqueTypeInfo(
         name, typ, guard_fn, members or {}, hoist, reconstruct_fn
     )
+    # Register on the C++ side first so a failure leaves the Python registries untouched
+    torch._C._register_opaque_type(name)
+
     _OPAQUE_TYPES[cls] = type_info
     _OPAQUE_TYPES_BY_NAME[name] = type_info
-
-    torch._C._register_opaque_type(name)
 
 
 def unregister_custom_class(cls: Any) -> None:

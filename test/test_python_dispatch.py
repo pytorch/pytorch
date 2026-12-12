@@ -2039,6 +2039,18 @@ $0: f32[] = torch._ops.aten.empty.memory_format([], device=device(type='cpu'), p
         self.assertFalse(is_in_torch_dispatch_mode())
         self.assertFalse(is_in_torch_dispatch_mode(include_infra_modes=False))
 
+    def test_mode_flags_restored_when_enter_fails(self):
+        class BadKeyMode(TorchDispatchMode):
+            def __init__(self):
+                super().__init__()
+                self._dispatch_key = torch._C.DispatchKey.CPU
+
+        with self.assertRaises(AssertionError):
+            with BadKeyMode():
+                pass
+        self.assertEqual(torch._C._len_torch_dispatch_stack(), 0)
+        self.assertFalse(is_in_torch_dispatch_mode())
+
     def test_mode_detection_without_enter(self):
         mode = FakeTensorMode()
         fake_key = torch._C._TorchDispatchModeKey.FAKE

@@ -253,6 +253,20 @@ class TestSWAUtilsGeneric(TestCase):
         update_bn(dl_x, model)
         self.assertEqual([m.training for m in model.modules()], [False, False, True])
 
+    def test_update_bn_restores_state_on_exception(self):
+        model = torch.nn.Sequential(
+            torch.nn.Linear(4, 4), torch.nn.BatchNorm1d(4)
+        ).eval()
+
+        def bad_loader():
+            yield torch.randn(2, 4)
+            raise RuntimeError("loader failure")
+
+        with self.assertRaisesRegex(RuntimeError, "loader failure"):
+            update_bn(bad_loader(), model)
+        self.assertFalse(model.training)
+        self.assertEqual(model[1].momentum, 0.1)
+
 
 instantiate_parametrized_tests(TestSWAUtilsGeneric)
 

@@ -420,22 +420,23 @@ def update_bn(
     for module in momenta:
         module.momentum = None
 
-    for input in loader:
-        if isinstance(input, (list, tuple)):
-            input = input[0]
-        if device is not None:
-            input = input.to(device)
+    try:
+        for input in loader:
+            if isinstance(input, (list, tuple)):
+                input = input[0]
+            if device is not None:
+                input = input.to(device)
 
-        model(input)
-
-    for bn_module in momenta:
-        bn_module.momentum = momenta[bn_module]
-    # A shared module is visited once per parent, so its last check runs after
-    # every parent's train(). Modules created in forward() take their parent's mode.
-    for module in model.modules(remove_duplicate=False):
-        training = was_training.get(module)
-        if training is not None and module.training != training:
-            module.train(training)
+            model(input)
+    finally:
+        for bn_module in momenta:
+            bn_module.momentum = momenta[bn_module]
+        # A shared module is visited once per parent, so its last check runs after
+        # every parent's train(). Modules created in forward() take their parent's mode.
+        for module in model.modules(remove_duplicate=False):
+            training = was_training.get(module)
+            if training is not None and module.training != training:
+                module.train(training)
 
 
 class SWALR(LRScheduler):

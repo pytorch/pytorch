@@ -230,35 +230,39 @@ def register_run_with_rng_state_op():
     def impl_cuda(rng_state, op, *args, **kwargs):
         current_state = torch.cuda.get_rng_state()
         torch.cuda.set_rng_state(rng_state.cpu())
-        out = op(*args, **kwargs)
-        torch.cuda.set_rng_state(current_state)
-        return out
+        try:
+            return op(*args, **kwargs)
+        finally:
+            torch.cuda.set_rng_state(current_state)
 
     @run_with_rng_state.py_impl(DispatchKey.CPU)
     def impl_cpu(rng_state, op, *args, **kwargs):
         current_state = torch.get_rng_state()
         torch.set_rng_state(rng_state)
-        out = op(*args, **kwargs)
-        torch.set_rng_state(current_state)
-        return out
+        try:
+            return op(*args, **kwargs)
+        finally:
+            torch.set_rng_state(current_state)
 
     @run_with_rng_state.py_impl(DispatchKey.HPU)
     def impl_hpu(rng_state, op, *args, **kwargs):
         if hasattr(torch, "hpu"):
             current_state = torch.hpu.get_rng_state()
             torch.hpu.set_rng_state(rng_state)
-            out = op(*args, **kwargs)
-            torch.hpu.set_rng_state(current_state)
-            return out
+            try:
+                return op(*args, **kwargs)
+            finally:
+                torch.hpu.set_rng_state(current_state)
         raise RuntimeError("functionalize a hpu RNG operator is not supported.")
 
     @run_with_rng_state.py_impl(DispatchKey.XPU)
     def impl_xpu(rng_state, op, *args, **kwargs):
         current_state = torch.xpu.get_rng_state()
         torch.xpu.set_rng_state(rng_state)
-        out = op(*args, **kwargs)
-        torch.xpu.set_rng_state(current_state)
-        return out
+        try:
+            return op(*args, **kwargs)
+        finally:
+            torch.xpu.set_rng_state(current_state)
 
     @run_with_rng_state.py_impl(ProxyTorchDispatchMode)
     def impl_proxy_dispatch_mode(mode, rng_state, op, *args, **kwargs):
@@ -326,9 +330,10 @@ def _impl_graphsafe_rng(op, *args, rng_state=None, **kwargs):
     current_state = generator.graphsafe_get_state()
 
     generator.graphsafe_set_state(rng_state)
-    out = op(*args, **kwargs)
-    generator.graphsafe_set_state(current_state)
-    return out
+    try:
+        return op(*args, **kwargs)
+    finally:
+        generator.graphsafe_set_state(current_state)
 
 
 def register_graphsafe_run_with_rng_state_op():

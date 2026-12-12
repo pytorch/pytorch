@@ -408,6 +408,21 @@ class TestPrimsBasic(TestCase):
         self.assertEqual(result.device.type, "cpu")
         self.assertEqual(result.shape, (1,))
 
+    def test_run_with_rng_state_restores_on_exception(self):
+        torch.manual_seed(0)
+        expected = torch.rand(3)
+
+        def failing_op(t):
+            torch.rand(3)
+            raise ValueError("boom")
+
+        torch.manual_seed(0)
+        with self.assertRaisesRegex(ValueError, "boom"):
+            torch._prims.rng_prims.run_with_rng_state(
+                torch.get_rng_state(), failing_op, torch.zeros(3)
+            )
+        self.assertEqual(torch.rand(3), expected)
+
     def test_rng_wrapper_backend_select(self):
         from torch.fx.experimental.proxy_tensor import make_fx
 
