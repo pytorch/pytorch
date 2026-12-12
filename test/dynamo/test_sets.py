@@ -9,6 +9,7 @@ from collections.abc import Iterable
 
 import torch
 import torch._dynamo.test_case
+from torch._dynamo.eval_frame import _debug_get_cache_entry_list
 from torch._dynamo.exc import Unsupported
 from torch._dynamo.testing import CompileCounter
 from torch.testing._internal.common_utils import (
@@ -2147,6 +2148,18 @@ class SetSubclassSideEffectTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(calls, [])
 
 
+_REMOVAL_ONLY_MUTATIONS = {
+    "discard": lambda s: s.discard(2),
+    "remove": lambda s: s.remove(2),
+    "pop": lambda s: s.pop(),
+    "clear": lambda s: s.clear(),
+    "difference_update": lambda s: s.difference_update([2]),
+    "intersection_update": lambda s: s.intersection_update([1]),
+    "isub": lambda s: s.__isub__({2}),
+}
+
+
+@instantiate_parametrized_tests
 class SetInputMutationReplayTests(torch._dynamo.test_case.TestCase):
     def _check(self, make, mutate):
         def fn(s, x):
@@ -2161,19 +2174,9 @@ class SetInputMutationReplayTests(torch._dynamo.test_case.TestCase):
     def test_explicit_init_removes_elements(self):
         self._check(lambda: {1, 2, 3}, lambda s: s.__init__([1]))
 
-    def test_removal_only_mutations(self):
-        for mutate in (
-            lambda s: s.discard(2),
-            lambda s: s.remove(2),
-            lambda s: s.pop(),
-            lambda s: s.clear(),
-            lambda s: s.difference_update([2]),
-            lambda s: s.intersection_update([1]),
-            lambda s: s.__isub__({2}),
-        ):
-            with self.subTest(mutate=mutate):
-                torch._dynamo.reset()
-                self._check(lambda: {1, 2, 3}, mutate)
+    @parametrize("op", sorted(_REMOVAL_ONLY_MUTATIONS))
+    def test_removal_only_mutations(self, op):
+        self._check(lambda: {1, 2, 3}, _REMOVAL_ONLY_MUTATIONS[op])
 
     def test_ordered_set_reinsert_moves_to_end(self):
         def mutate(s):
@@ -2183,6 +2186,17 @@ class SetInputMutationReplayTests(torch._dynamo.test_case.TestCase):
         from torch.utils._ordered_set import OrderedSet
 
         self._check(lambda: OrderedSet([1, 2, 3]), mutate)
+
+    def test_unchanged_contents_skip_replay(self):
+        def fn(s, x):
+            s.add(1)
+            return x + 1
+
+        s = {1, 2}
+        torch.compile(fn, backend="eager", fullgraph=True)(s, torch.ones(1))
+        self.assertEqual(s, {1, 2})
+        (entry,) = _debug_get_cache_entry_list(fn.__code__)
+        self.assertNotIn("update", entry.code.co_names)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 # Owner(s): ["module: dynamo"]
 
 import collections
+import logging
 import unittest
 from collections import namedtuple
 from dataclasses import dataclass
@@ -1355,6 +1356,47 @@ class TreeMapWithPathCompileTests(TestCase):
         result = torch.compile(fn, backend="eager", fullgraph=True)(x)
         self.assertIsNone(result[1])
         self.assertEqual(result[0], x + 1)
+
+    def test_optree_keypaths_match_eager(self) -> None:
+        """optree passes raw keys, not torch.utils._pytree key entries."""
+        _require_optree(self)
+
+        def fn(x):
+            return optree.tree_map_with_path(
+                lambda kp, v: (kp, v + 1), {"a": [x, x], "b": (x,)}
+            )
+
+        x = torch.ones(2)
+        expected = fn(x)
+        result = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        for key in ("a", "b"):
+            for (ekp, ev), (rkp, rv) in zip(expected[key], result[key]):
+                self.assertEqual(ekp, rkp)
+                self.assertEqual(ev, rv)
+
+    def test_symint_leaf_skips_fallback(self) -> None:
+        """SymInt leaves are mapped directly instead of tracing the real tree_map."""
+
+        def fn(x):
+            return python_pytree.tree_map_with_path(lambda kp, v: v * 2, [x, x.size(0)])
+
+        log_records = []
+        handler = logging.Handler()
+        handler.emit = log_records.append
+        logger = logging.getLogger("torch._dynamo.variables.base")
+        old_level = logger.level
+        logger.setLevel(logging.DEBUG)
+        logger.addHandler(handler)
+        self.addCleanup(logger.removeHandler, handler)
+        self.addCleanup(logger.setLevel, old_level)
+
+        x = torch.ones(3)
+        torch._dynamo.mark_dynamic(x, 0)
+        result = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertEqual(result, fn(x))
+        self.assertFalse(
+            any("fastpath fallback" in r.getMessage() for r in log_records)
+        )
 
 
 if __name__ == "__main__":  # pragma: no cover
