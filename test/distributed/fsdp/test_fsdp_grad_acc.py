@@ -318,6 +318,113 @@ class TestGradAcc(FSDPTestContinuous):
 
     @onlyAccelerator
     @skip_if_lt_x_gpu(2)
+    @parametrize("use_orig_params", [False, True])
+    def test_grad_acc_no_sync_skipped_submodule(
+        self,
+        device,
+        use_orig_params: bool,
+    ):
+        """
+        Tests gradient accumulation with ``no_sync()`` when a wrapped submodule
+        receives a gradient during ``no_sync()`` but is skipped in the final
+        synchronized microbatch.
+        """
+        class _ConditionalHeadNet(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.trunk = torch.nn.Linear(4, 4)
+                self.head = torch.nn.Linear(4, 1)
+
+            def forward(self, x, use_head: bool, run_head_unused: bool = False):
+                h = self.trunk(x)
+                if use_head:
+                    return h.sum() + self.head(h).sum()
+                if run_head_unused:
+                    _ = self.head(h)
+                return h.sum()
+
+        strategies = [
+            ShardingStrategy.FULL_SHARD,
+            ShardingStrategy.SHARD_GRAD_OP,
+            ShardingStrategy.NO_SHARD,
+        ]
+        step_patterns = [
+            [(True, True), (False, False)],
+            [(True, False), (False, True)],
+            [(True, True), (False, True)],
+            [(True, True), (True, False), (False, False)],
+            [(False, True), (True, True), (False, False)],
+        ]
+        for strategy in strategies:
+            for steps in step_patterns:
+                for run_head_unused in (
+                    (False, True)
+                    if steps == [(True, True), (False, False)]
+                    else (False,)
+                ):
+                    torch.manual_seed(42)
+                    base = _ConditionalHeadNet().to(device)
+                    ref = copy.deepcopy(base)
+                    inputs_per_rank = []
+                    for r in range(self.world_size):
+                        torch.manual_seed(1000 + r)
+                        inputs_per_rank.append(
+                            [torch.randn(2, 4, device=device) for _ in steps]
+                        )
+                    for r in range(self.world_size):
+                        for step_idx, (_, use_head) in enumerate(steps):
+                            ref(inputs_per_rank[r][step_idx], use_head).backward()
+                    expected_grads = {
+                        name: (p.grad / self.world_size).clone()
+                        if p.grad is not None
+                        else torch.zeros_like(p)
+                        for name, p in ref.named_parameters()
+                    }
+
+                    def wrap(m):
+                        return FSDP(
+                            m,
+                            sharding_strategy=strategy,
+                            device_id=device,
+                            use_orig_params=use_orig_params,
+                        )
+
+                    m = copy.deepcopy(base)
+                    m.head = wrap(m.head)
+                    fsdp_model = wrap(m)
+
+                    for step_idx, (use_no_sync, use_head) in enumerate(steps):
+                        x = inputs_per_rank[self.rank][step_idx]
+                        if use_no_sync:
+                            with fsdp_model.no_sync():
+                                fsdp_model(x, use_head).backward()
+                        else:
+                            fsdp_model(
+                                x,
+                                use_head,
+                                run_head_unused=(not use_head and run_head_unused),
+                            ).backward()
+
+                    optim = torch.optim.SGD(fsdp_model.parameters(), lr=1.0)
+                    with FSDP.summon_full_params(fsdp_model):
+                        before = {
+                            k: v.detach().clone()
+                            for k, v in fsdp_model.named_parameters()
+                        }
+                    optim.step()
+                    with FSDP.summon_full_params(fsdp_model):
+                        after = {
+                            k: v.detach().clone()
+                            for k, v in fsdp_model.named_parameters()
+                        }
+                    for name, expected in expected_grads.items():
+                        actual = before[name] - after[name]
+                        torch.testing.assert_close(
+                            actual, expected, rtol=1e-5, atol=1e-5
+                        )
+
+    @onlyAccelerator
+    @skip_if_lt_x_gpu(2)
     def test_grad_acc_frozen_params(self, device):
         """
         Tests gradient accumulation in ``no_sync()`` with frozen and tied frozen
