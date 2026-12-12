@@ -15,6 +15,7 @@ from torch._dynamo.source import ConstantSource
 from torch._dynamo.utils import count_calls, counters, detect_fake_mode
 from torch._higher_order_ops.auto_functionalize import auto_functionalized
 from torch._higher_order_ops.out_dtype import out_dtype
+from torch._inductor import metrics
 from torch._inductor.fx_passes import joint_graph
 from torch._inductor.fx_passes.replace_random import replace_random_passes
 from torch._inductor.fx_utils import get_node_storage
@@ -1427,6 +1428,314 @@ class TestPatternMatcher(TestCase):
         self.assertNotIn(".sqrt(", code)
         self.assertEqual(result, fn(x))
         self.assertGreaterEqual(counters["inductor"]["pattern_matcher_count"], 1)
+
+    @staticmethod
+    def _one_hot_sum_expr(
+        selector, values, *, num_classes=1000, start=0, background=0.0, keepdim=True
+    ):
+        classes = torch.arange(start, start + num_classes, device=selector.device)
+        one_hot = torch.where(selector[:, None] == classes, values[:, None], background)
+        return one_hot.sum(1, keepdim=keepdim)
+
+    def test_one_hot_sum_basic_and_guards(self):
+        # Folds only for int32/int64 selectors, +0 background, arange from 0, and keepdim=True.
+        labels = torch.randint(-1, 1001, (64,), device=GPU_TYPE)
+        values = torch.randn(64, device=GPU_TYPE)
+        for kwargs, selector, expects_fold in [
+            ({}, labels, True),
+            ({}, labels.int(), True),
+            ({}, labels.float() + 0.5, False),
+            ({"background": 1.0}, labels, False),
+            ({"keepdim": False}, labels, False),
+            ({"start": 1}, labels, False),
+        ]:
+            torch._dynamo.reset()
+
+            def fn(selector, values, kwargs=kwargs):
+                return self._one_hot_sum_expr(selector, values, **kwargs)
+
+            result, (code,) = run_and_get_code(
+                torch.compile(fn, fullgraph=True), selector, values
+            )
+            self.assertEqual(result, fn(selector, values))
+            # Matches triton_heuristics.reduction( or .persistent_reduction(.
+            self.assertEqual("reduction(" not in code, expects_fold, msg=str(kwargs))
+
+        # A 0-dim where summed with keepdim=True is not a one-hot sum.
+        def scalar_sum(lhs, rhs, value):
+            return torch.where(lhs == rhs, value, 0.0).sum(0, keepdim=True)
+
+        lhs = torch.tensor(1, device=GPU_TYPE)
+        rhs = torch.tensor(1, device=GPU_TYPE)
+        scalar_val = torch.tensor(2.0, device=GPU_TYPE)
+        torch._dynamo.reset()
+        metrics.reset()
+        self.assertEqual(
+            torch.compile(scalar_sum)(lhs, rhs, scalar_val),
+            scalar_sum(lhs, rhs, scalar_val),
+        )
+        self.assertEqual(metrics.num_matches_for_one_hot_sum, 0)
+
+        # An arange that only broadcasts to the summed dim must not fold.
+        def single_class(selector, values):
+            classes = torch.arange(1, device=selector.device)
+            return torch.where(selector == classes, values, 0.0).sum(0, keepdim=True)
+
+        broadcast_selector = torch.zeros(1, 8, dtype=torch.int64, device=GPU_TYPE)
+        broadcast_values = torch.randn(1, 8, device=GPU_TYPE)
+        torch._dynamo.reset()
+        metrics.reset()
+        self.assertEqual(
+            torch.compile(single_class)(broadcast_selector, broadcast_values),
+            single_class(broadcast_selector, broadcast_values),
+        )
+        self.assertEqual(metrics.num_matches_for_one_hot_sum, 0)
+
+        # aten.eq.Tensor with a raw Python scalar operand must not crash extra_check.
+        from types import SimpleNamespace
+
+        from torch._inductor.fx_passes.joint_graph import _one_hot_sum_selector
+
+        gm = torch.fx.GraphModule(torch.nn.Module(), torch.fx.Graph())
+        x_node = gm.graph.placeholder("x")
+        x_node.meta["val"] = torch.empty((4, 8), dtype=torch.int64, device="meta")
+        v_node = gm.graph.placeholder("v")
+        v_node.meta["val"] = torch.empty((4, 1), dtype=torch.float32, device="meta")
+        bg_node = gm.graph.call_function(torch.ops.aten.full.default, ([], 0.0))
+        bg_node.meta["val"] = torch.empty((), dtype=torch.float32, device="meta")
+        wh_node = gm.graph.call_function(
+            torch.ops.aten.where.self, (x_node, v_node, bg_node)
+        )
+        wh_node.meta["val"] = torch.empty((4, 8), dtype=torch.float32, device="meta")
+        sm_node = gm.graph.call_function(
+            torch.ops.aten.sum.dim_IntList, (wh_node, [-1], True)
+        )
+        sm_node.meta["val"] = torch.empty((4, 1), dtype=torch.float32, device="meta")
+        raw_scalar_match = SimpleNamespace(
+            output_node=lambda: sm_node,
+            kwargs={
+                "lhs": x_node,
+                "rhs": 0,
+                "val": v_node,
+                "background": bg_node,
+                "dim": [-1],
+            },
+        )
+        self.assertIsNone(_one_hot_sum_selector(raw_scalar_match))
+
+        # config.optimize_one_hot_sum turns the rewrite off.
+        with inductor_config.patch(optimize_one_hot_sum=False):
+            torch._dynamo.reset()
+            _, (code,) = run_and_get_code(
+                torch.compile(self._one_hot_sum_expr), labels, values
+            )
+            self.assertIn("reduction(", code)
+
+    def test_one_hot_sum_special_floats_and_out_of_range(self):
+        # Signed zeros, NaN, inf, and bf16 upcasts must match the sum (-0.0 -> +0.0).
+        def upcast_sum(selector, values):
+            classes = torch.arange(1000, device=selector.device)
+            one_hot = torch.where(selector[:, None] == classes, values[:, None], 0.0)
+            return one_hot.float().sum(1, keepdim=True)
+
+        specials = torch.tensor(
+            [-0.0, 0.0, float("nan"), float("inf"), -float("inf"), 1.5, -0.0],
+            device=GPU_TYPE,
+        )
+        selector = torch.tensor([3, 3, 3, 3, 3, 3, -1], device=GPU_TYPE)
+        for values in (specials, specials.bfloat16()):
+            metrics.reset()
+            torch._dynamo.reset()
+            result, (code,) = run_and_get_code(
+                torch.compile(upcast_sum), selector, values
+            )
+            expected = upcast_sum(selector, values)
+            self.assertNotIn("reduction(", code)
+            self.assertEqual(metrics.num_matches_for_one_hot_sum, 1)
+            self.assertEqual(result, expected)
+            self.assertEqual(result.isnan(), expected.isnan())
+            self.assertEqual(result.signbit(), expected.signbit())
+
+        # Out-of-range selectors (-1, 1000, 1001) with nonzero values test selector < length.
+        edge_selector = torch.tensor(
+            [0, 3, -1, 1000, 1001], dtype=torch.int64, device=GPU_TYPE
+        )
+        edge_values = torch.tensor(
+            [-1e-10, 1.5, 2.0, 3.0, 4.0], dtype=torch.float32, device=GPU_TYPE
+        )
+        metrics.reset()
+        torch._dynamo.reset()
+        result = torch.compile(self._one_hot_sum_expr)(edge_selector, edge_values)
+        self.assertEqual(metrics.num_matches_for_one_hot_sum, 1)
+        self.assertEqual(result, self._one_hot_sum_expr(edge_selector, edge_values))
+
+        # CPU numerics and signed-zero handling match eager.
+        cpu_selector = torch.tensor([0, 5, -1, 16], dtype=torch.int64)
+        cpu_values = torch.tensor([1.5, -0.0, 2.0, 3.0])
+
+        def cpu_fn(selector, values):
+            return self._one_hot_sum_expr(selector, values, num_classes=16)
+
+        metrics.reset()
+        torch._dynamo.reset()
+        cpu_result = torch.compile(cpu_fn)(cpu_selector, cpu_values)
+        cpu_expected = cpu_fn(cpu_selector, cpu_values)
+        self.assertEqual(metrics.num_matches_for_one_hot_sum, 1)
+        self.assertEqual(cpu_result, cpu_expected)
+        self.assertEqual(cpu_result.signbit(), cpu_expected.signbit())
+
+        # Int val with fp32 where followed by upcast to fp64 preserves int64 -> fp32 rounding.
+        def int_val_where_upcast(selector, int_values):
+            classes = torch.arange(16, device=selector.device)
+            return (
+                torch.where(
+                    selector[:, None] == classes,
+                    int_values[:, None],
+                    torch.full((), 0.0, device=selector.device),
+                )
+                .double()
+                .sum(1, keepdim=True)
+            )
+
+        int_selector = torch.tensor([0, 3, -1, 16], dtype=torch.int64, device=GPU_TYPE)
+        int_values = torch.tensor(
+            [2**24 + 1, -(2**24 + 1), 5, 7], dtype=torch.int64, device=GPU_TYPE
+        )
+        metrics.reset()
+        torch._dynamo.reset()
+        int_result = torch.compile(int_val_where_upcast)(int_selector, int_values)
+        self.assertEqual(metrics.num_matches_for_one_hot_sum, 1)
+        self.assertEqual(int_result, int_val_where_upcast(int_selector, int_values))
+
+    def test_one_hot_sum_rejects_narrow_lossy_and_non_broadcast(self):
+        # Narrow integer selectors (int8/uint8) must not fold when length > iinfo.max.
+        small_values = torch.randn(4, device=GPU_TYPE)
+        for selector, num_classes in (
+            (torch.tensor([-1, 0, 50, 127], dtype=torch.int8, device=GPU_TYPE), 200),
+            (torch.tensor([0, 1, 200, 255], dtype=torch.uint8, device=GPU_TYPE), 300),
+        ):
+
+            def narrow_fn(selector, values, num_classes=num_classes):
+                return self._one_hot_sum_expr(selector, values, num_classes=num_classes)
+
+            metrics.reset()
+            torch._dynamo.reset()
+            result = torch.compile(narrow_fn)(selector, small_values)
+            self.assertEqual(metrics.num_matches_for_one_hot_sum, 0)
+            self.assertEqual(result, narrow_fn(selector, small_values))
+
+        # Lossy casts (fp32 -> fp16, bf16 -> fp16) and -0.0 background must not fold.
+        selector = torch.tensor(
+            [0, 3, -1, 1000, 1001], dtype=torch.int64, device=GPU_TYPE
+        )
+        values = torch.tensor(
+            [-1e-10, 1.5, 2.0, 3.0, 4.0], dtype=torch.float32, device=GPU_TYPE
+        )
+
+        def bf16_to_fp16_multiuse(selector, values):
+            classes = torch.arange(1000, device=selector.device)
+            one_hot = torch.where(selector[:, None] == classes, values[:, None], 0.0)
+            return one_hot.to(torch.float16).sum(1, keepdim=True), one_hot.sum()
+
+        expected_bf16, _ = bf16_to_fp16_multiuse(selector, values.bfloat16())
+        for emulate_casts in (False, True):
+            with inductor_config.patch(emulate_precision_casts=emulate_casts):
+                metrics.reset()
+                torch._dynamo.reset()
+                result_bf16, _ = torch.compile(bf16_to_fp16_multiuse)(
+                    selector, values.bfloat16()
+                )
+                self.assertEqual(metrics.num_matches_for_one_hot_sum, 0)
+                self.assertEqual(result_bf16, expected_bf16)
+                if emulate_casts:
+                    self.assertEqual(result_bf16.signbit(), expected_bf16.signbit())
+
+        def narrowing_cast_sum(selector, values):
+            classes = torch.arange(1000, device=selector.device)
+            one_hot = torch.where(selector[:, None] == classes, values[:, None], 0.0)
+            return one_hot.to(torch.float16).sum(1, keepdim=True)
+
+        with inductor_config.patch(emulate_precision_casts=True):
+            metrics.reset()
+            torch._dynamo.reset()
+            result_narrow = torch.compile(narrowing_cast_sum)(selector, values)
+            expected_narrow = narrowing_cast_sum(selector, values)
+            self.assertEqual(metrics.num_matches_for_one_hot_sum, 0)
+            self.assertEqual(result_narrow, expected_narrow)
+            self.assertEqual(result_narrow.signbit(), expected_narrow.signbit())
+
+        def neg_zero_bg_sum(selector, values):
+            return self._one_hot_sum_expr(
+                selector, values, num_classes=16, background=-0.0
+            )
+
+        metrics.reset()
+        torch._dynamo.reset()
+        result_neg_zero = torch.compile(neg_zero_bg_sum)(selector[:4], values[:4])
+        self.assertEqual(metrics.num_matches_for_one_hot_sum, 0)
+        self.assertEqual(result_neg_zero, neg_zero_bg_sum(selector[:4], values[:4]))
+
+        # Non-broadcast val/selector, step != 1, and multi-dim sum must not fold.
+        def non_broadcast_values(selector, values_2d):
+            classes = torch.arange(16, device=selector.device)
+            return torch.where(selector[:, None] == classes, values_2d, 0.0).sum(
+                1, keepdim=True
+            )
+
+        def non_broadcast_selector(selector_2d, values):
+            classes = torch.arange(16, device=selector_2d.device)
+            return torch.where(selector_2d == classes, values[:, None], 0.0).sum(
+                1, keepdim=True
+            )
+
+        def step2_arange(selector, values):
+            classes = torch.arange(0, 32, 2, device=selector.device)
+            return torch.where(selector[:, None] == classes, values[:, None], 0.0).sum(
+                1, keepdim=True
+            )
+
+        def multi_dim_sum(selector, values):
+            classes = torch.arange(16, device=selector.device)
+            return torch.where(selector[:, None] == classes, values[:, None], 0.0).sum(
+                (0, 1), keepdim=True
+            )
+
+        selector_4 = torch.tensor([0, 2, 4, 6], dtype=torch.int64, device=GPU_TYPE)
+        values_4 = torch.randn(4, device=GPU_TYPE)
+        for neg_fn, neg_args in (
+            (non_broadcast_values, (selector_4, torch.randn(4, 16, device=GPU_TYPE))),
+            (
+                non_broadcast_selector,
+                (torch.randint(0, 16, (4, 16), device=GPU_TYPE), values_4),
+            ),
+            (step2_arange, (selector_4, values_4)),
+            (multi_dim_sum, (selector_4, values_4)),
+        ):
+            metrics.reset()
+            torch._dynamo.reset()
+            result_neg = torch.compile(neg_fn)(*neg_args)
+            self.assertEqual(metrics.num_matches_for_one_hot_sum, 0)
+            self.assertEqual(result_neg, neg_fn(*neg_args))
+
+    def test_nll_loss_backward_uint8_targets(self):
+        # Direct aten.nll_loss_backward with uint8 targets (C=300 > 255), with and without weight.
+        def direct_nll_backward(grad_output, input_tensor, target, weight):
+            return torch.ops.aten.nll_loss_backward.default(
+                grad_output, input_tensor, target, weight, 1, -100, torch.tensor(4.0)
+            )
+
+        grad_output = torch.randn((), dtype=torch.float32)
+        input_tensor = torch.randn(4, 300, dtype=torch.float32)
+        target = torch.tensor([0, 1, 255, 10], dtype=torch.uint8)
+        weight = torch.rand(300, dtype=torch.float32)
+        for class_weight in (None, weight):
+            torch._dynamo.reset()
+            self.assertEqual(
+                torch.compile(direct_nll_backward)(
+                    grad_output, input_tensor, target, class_weight
+                ),
+                direct_nll_backward(grad_output, input_tensor, target, class_weight),
+            )
 
     def test_splitwithsizes_cat(self):
         # Good case

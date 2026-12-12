@@ -523,6 +523,32 @@ def huber_loss_backward_out(
     return _safe_copy_out(copy_from=result, copy_to=grad_input, exact_dtype=True)
 
 
+@torch.jit.unused
+def _class_index_dtype(num_classes: int) -> torch.dtype:
+    """Return int32 if `[0, num_classes)` fits without adding a dynamic guard, else int64.
+
+    Marked `@torch.jit.unused` because TorchScript compiles `_nll_loss_backward`
+    for JVP and cannot import `symbolic_shapes.statically_known_true`.
+    """
+    from torch.fx.experimental.symbolic_shapes import statically_known_true
+
+    if statically_known_true(num_classes <= torch.iinfo(torch.int32).max):
+        return torch.int32
+    return torch.int64
+
+
+@torch.jit.unused
+def _is_statically_nonempty(tensor: Tensor) -> bool:
+    """True if `tensor` provably has an element, without adding a dynamic guard.
+
+    Marked `@torch.jit.unused` because TorchScript compiles `_nll_loss_backward`
+    for JVP and cannot import `symbolic_shapes.statically_known_true`.
+    """
+    from torch.fx.experimental.symbolic_shapes import statically_known_true
+
+    return statically_known_true(tensor.numel() > 0)
+
+
 def _nll_loss_backward(
     grad_output: Tensor,
     self: Tensor,
@@ -542,23 +568,52 @@ def _nll_loss_backward(
     if self.dim() == 1 and target.dim() > 0:
         target = target[0]
 
-    target = target.unsqueeze(channel_dim)
-    safe_target = torch.where(target != ignore_index, target, 0)
-    grad_input = torch.zeros_like(self)
-    grad_input = torch.scatter(grad_input, channel_dim, safe_target, -1.0)
+    # Build a pointwise one-hot select: -grad_output at the target class and
+    # exact 0 elsewhere. Targets outside [0, num_classes) or equal to
+    # ignore_index map to -1, matching no class and allowing int32 comparison
+    # when the class count fits.
+    num_classes = self.shape[channel_dim]
 
-    if grad_input.dim() > grad_output.dim() > 0:
+    # ATen's nll_loss_backward accepts uint8 targets on CPU/CUDA; promote before
+    # comparing against num_classes, filling -1, or indexing weight.
+    if target.dtype == torch.uint8:
+        target = target.to(torch.int64)
+
+    target = target.unsqueeze(channel_dim)
+    in_range = (target != ignore_index) & (target >= 0) & (target < num_classes)
+
+    if self.dim() > grad_output.dim() > 0:
         grad_output = grad_output.unsqueeze(channel_dim)
 
     if weight is not None:
-        new_shape = [1 for _ in range(self.dim())]
-        new_shape[channel_dim] = weight.shape[0]
-        weight = weight.reshape(new_shape)
-        grad_output = grad_output * weight
+        # Gather weight[target] only if weight provably has an element. A zero or
+        # data-dependent class count may leave no index 0 to read: broadcast instead.
+        if torch.jit.is_scripting():
+            can_gather = weight.numel() > 0
+        else:
+            can_gather = _is_statically_nonempty(weight)
 
-    grad_output = torch.where(target != ignore_index, grad_output, 0)
+        if can_gather:
+            grad_output = grad_output * weight[torch.where(in_range, target, 0)]
+        else:
+            new_shape = [1 for _ in range(self.dim())]
+            new_shape[channel_dim] = weight.shape[0]
+            grad_output = grad_output * weight.reshape(new_shape)
 
-    return grad_input * grad_output
+    # TorchScript compiles this decomposition for JVP; keep int64 there.
+    if torch.jit.is_scripting():
+        index_dtype = torch.int64
+    else:
+        index_dtype = _class_index_dtype(num_classes)
+
+    target = torch.where(in_range, target, -1).to(index_dtype)
+
+    # classes broadcasts along the leading (batch) dims by rank alone, which is
+    # how the auto-chunker recognizes an operand that is not chunked.
+    classes_shape = [num_classes] + [1] * (self.dim() - channel_dim - 1)
+    classes = torch.arange(num_classes, dtype=index_dtype, device=self.device)
+    one_hot = target == classes.view(classes_shape)
+    return torch.where(one_hot, -grad_output, 0)
 
 
 @register_decomposition(aten.glu_backward)
@@ -669,6 +724,11 @@ def nll_loss2d_backward(
         raise AssertionError(
             f"expected total_weight to be a single element tensor, "
             f"got: {total_weight.shape} ( {total_weight.numel()}, elements)"
+        )
+
+    if weight is not None and weight.numel() != self.shape[1]:
+        raise AssertionError(
+            "weight tensor should be defined either for all or no classes"
         )
 
     return _nll_loss_backward(

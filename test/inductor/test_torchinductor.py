@@ -12355,6 +12355,63 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
             (torch.randn(1), torch.randn(3), torch.tensor(2)),
         )
 
+    @torch._dynamo.config.patch(capture_scalar_outputs=True)
+    def test_nll_loss_backward_no_classes(self):
+        # Zero classes give an empty weight, which has no element to gather.
+        def fn(grad_output, input, target, weight):
+            nll_loss_backward = (
+                aten.nll_loss2d_backward if input.dim() == 4 else aten.nll_loss_backward
+            )
+            total_weight = torch.tensor(4.0, device=self.device)
+            return nll_loss_backward(
+                grad_output, input, target, weight, 1, -100, total_weight
+            )
+
+        for input_shape, target_shape in (((4, 0), (4,)), ((2, 0, 2, 2), (2, 2, 2))):
+            self.common(
+                fn,
+                (
+                    torch.randn(()),
+                    torch.randn(input_shape),
+                    torch.full(target_shape, -100),
+                    torch.empty(0),
+                ),
+            )
+
+        # A data-dependent class count that may be zero: the weight check must not
+        # guard on it, and broadcasting weight (can_gather=False) avoids reading weight[0].
+        def first_classes(grad_output, input, target, weight, num_classes):
+            num_classes = num_classes.item()
+            torch._check(num_classes >= 0)
+            torch._check(num_classes <= input.size(1))
+            grad_input = fn(
+                grad_output, input[:, :num_classes], target, weight[:num_classes]
+            )
+            return grad_input, grad_input.sum(dim=1, keepdim=True)
+
+        for num_classes, target in ((4, [1, -100, 3, 0]), (0, [-100] * 4)):
+            self.common(
+                first_classes,
+                (
+                    torch.randn(()),
+                    torch.randn(4, 8),
+                    torch.tensor(target),
+                    torch.rand(8),
+                    torch.tensor(num_classes),
+                ),
+            )
+
+        # An empty weight with C > 0 must raise instead of returning an unweighted gradient.
+        with self.assertRaisesRegex(
+            Exception, "weight tensor should be defined either for all or no classes"
+        ):
+            torch.compile(fn)(
+                torch.randn((), device=self.device),
+                torch.randn((2, 3, 2, 2), device=self.device),
+                torch.zeros((2, 2, 2), dtype=torch.int64, device=self.device),
+                torch.empty(0, device=self.device),
+            )
+
     def test_isinf(self):
         def fn(x):
             return x.isinf(), x.isnan()
@@ -25539,6 +25596,89 @@ if RUN_GPU:
             expected = fn(inp)
             torch.testing.assert_close(result[0], expected[0])
             torch.testing.assert_close(result[1], expected[1])
+
+        @skip_if_not_triton
+        def test_cross_entropy_backward_has_no_class_reduction(self):
+            from torch._inductor import metrics
+
+            # nll_loss_backward's one-hot gradient is summed over the classes by
+            # log_softmax_backward; that sum must fold to the selected term.
+            def fn(x, labels, weight, upcast):
+                loss = torch.nn.functional.cross_entropy(
+                    x.float() if upcast else x,
+                    labels,
+                    weight=weight,
+                    ignore_index=-100,
+                )
+                return torch.autograd.grad(loss, x)[0]
+
+            labels = torch.randint(0, 1000, (64,), device=GPU_TYPE)
+            labels[::5] = -100
+            for weight, dynamic, (dtype, upcast) in itertools.product(
+                (None, torch.rand(1000, device=GPU_TYPE)),
+                (False, True),
+                (
+                    (torch.float32, False),
+                    (torch.bfloat16, False),
+                    (torch.bfloat16, True),
+                ),
+            ):
+                if weight is not None:
+                    weight = weight.to(torch.float32 if upcast else dtype)
+                x = torch.randn(64, 1000, device=GPU_TYPE, dtype=dtype)
+                x.requires_grad_()
+                metrics.reset()
+                torch._dynamo.reset()
+                result, code = run_and_get_code(
+                    torch.compile(fn, dynamic=dynamic), x, labels, weight, upcast
+                )
+                self.assertEqual(result, fn(x, labels, weight, upcast))
+                self.assertGreaterEqual(metrics.num_matches_for_one_hot_sum, 1)
+                (backward,) = [c for c in code if "log_softmax_backward" in c]
+                self.assertNotIn("triton_red_", backward)
+                self.assertNotIn("triton_per_", backward)
+
+            # Spatial cross-entropy (nll_loss2d_backward): class dim is not last.
+            spatial_labels = torch.randint(0, 100, (4, 8, 8), device=GPU_TYPE)
+            spatial_labels[:, ::3] = -100
+            for dtype, upcast in (
+                (torch.float32, False),
+                (torch.bfloat16, False),
+                (torch.bfloat16, True),
+            ):
+                x = torch.randn(4, 100, 8, 8, device=GPU_TYPE, dtype=dtype)
+                x.requires_grad_()
+                torch._dynamo.reset()
+                result, code = run_and_get_code(
+                    torch.compile(fn), x, spatial_labels, None, upcast
+                )
+                self.assertEqual(result, fn(x, spatial_labels, None, upcast))
+                (backward,) = [c for c in code if "log_softmax_backward" in c]
+                self.assertNotIn("triton_red_", backward)
+                self.assertNotIn("triton_per_", backward)
+
+            # With per-row losses and special upstream gradients, NaN/inf and
+            # signed zeros match eager.
+            def per_row(x, labels, grad):
+                loss = torch.nn.functional.cross_entropy(x, labels, reduction="none")
+                return torch.autograd.grad(loss, x, grad)[0]
+
+            x = torch.randn(8, 1000, device=GPU_TYPE, requires_grad=True)
+            labels = torch.randint(0, 1000, (8,), device=GPU_TYPE)
+            labels[1] = -100
+            grad = torch.tensor(
+                [1.0, 1.0, -0.0, 0.0, float("inf"), -float("inf"), float("nan"), 2.0],
+                device=GPU_TYPE,
+            )
+            torch._dynamo.reset()
+            result = torch.compile(per_row)(x, labels, grad)
+            expected = per_row(x, labels, grad)
+            self.assertEqual(result, expected)
+            self.assertEqual(result.isnan(), expected.isnan())
+            self.assertEqual(result.isinf(), expected.isinf())
+            zeros = expected == 0
+            self.assertTrue((result[zeros] == 0).all())
+            self.assertEqual(result[zeros].signbit(), expected[zeros].signbit())
 
         @config.patch(
             {
