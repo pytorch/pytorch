@@ -8738,6 +8738,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             **self.inductor_meta_per_kernel(),
             **self.inductor_meta_common(),
         }
+        if self.compile_on_first_launch:
+            inductor_meta["compile_on_first_launch"] = True
 
         # Triton compiler includes equal_to_1 args into constants even
         # when they are not constexpr. otherwise there may be a segfault
@@ -9689,8 +9691,10 @@ class TritonScheduling(SIMDScheduling):
             and kernel.optional
         )
         if (
-            optional or not wrapper.defines_triton_kernels_as_code()
-        ) and async_compile.use_process_pool():
+            (optional or not wrapper.defines_triton_kernels_as_code())
+            and async_compile.use_process_pool()
+            and not kernel.compile_on_first_launch
+        ):
             # The process pool is warm, we can shell out to workers right away. This
             # allows us to save the result in async_compile.CompiledTritonKernels,
             # so that the second time we call async_compile.triton, we do no work.
@@ -9712,6 +9716,8 @@ class TritonScheduling(SIMDScheduling):
         origins, detailed_origins = get_kernel_metadata(node_schedule, wrapper)
         metadata_comment += "\n" + origins + "\n" + detailed_origins
         emit_kwargs: dict[str, Any] = {"optional": True} if optional else {}
+        if kernel.compile_on_first_launch:
+            emit_kwargs["compile_on_first_launch"] = True
         wrapper.emit_triton_kernel_definition(
             kernel_name,
             subs_name,
@@ -9738,8 +9744,11 @@ class TritonScheduling(SIMDScheduling):
             if fused_name:
                 fused_name = V.choices.customize_fused_kernel_name(fused_name, src_code)
             kernel_category = get_kernel_category_by_source_code(src_code)[:3]
+            version = kernel.dual_index_dtype_version
             kernel_name = "_".join(
-                ["triton", kernel_category, fused_name, wrapper.next_kernel_suffix()]
+                ["triton", kernel_category, fused_name]
+                + ([version] if version else [])
+                + [wrapper.next_kernel_suffix()]
             )
             if config.aot_inductor.model_name_for_generated_files:
                 # When AOTI compiles multiple submodules, we need to use the model name to
