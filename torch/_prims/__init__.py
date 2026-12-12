@@ -1439,7 +1439,6 @@ def _collapse_view_helper(
 
     from torch.fx.experimental.symbolic_shapes import (
         guard_or_false,
-        guard_or_true,
         sym_and,
         sym_or,
     )
@@ -1457,21 +1456,29 @@ def _collapse_view_helper(
     if a.ndim == 0 or (end == start):
         return shape, strides
 
-    valid_op = True
-    if guard_or_false(a.numel() != 0):
-        for idx in range(end - 1, start - 1, -1):
-            valid_op = sym_and(
-                valid_op,
-                sym_or(
-                    shape[idx] == 1,
-                    shape[idx + 1] == 1,
-                    strides[idx] == strides[idx + 1] * shape[idx + 1],
-                ),
-            )  # type: ignore[assignment]
+    if guard_or_false(a.numel() == 0):
+        length = reduce(operator.mul, shape[start : end + 1], 1)
+        new_shape = shape[:start] + (length,) + shape[end + 1 :]
+        return new_shape, utils.make_contiguous_strides_for(new_shape)
 
-            # early exit if we already know its invalid.
-            if guard_or_false(valid_op is False):
-                break
+    length = 1
+    stride = strides[end]
+    valid_op = True
+    for idx in range(end, start - 1, -1):
+        dim = shape[idx]
+        if guard_or_false(dim == 1):
+            continue
+        # Size-one dimensions do not split a contiguous run.
+        valid_op = sym_and(
+            valid_op,
+            sym_or(dim == 1, length == 1, strides[idx] == stride * length),
+        )
+        is_innermost = sym_and(length == 1, dim != 1)
+        if isinstance(is_innermost, torch.SymBool):
+            stride = is_innermost.__sym_ite__(strides[idx], stride)
+        elif is_innermost:
+            stride = strides[idx]
+        length *= dim
 
     # for unbacked this becomes a runtime assertion.
     valid_op = sym_or(valid_op, a.numel() == 0)
@@ -1482,35 +1489,8 @@ def _collapse_view_helper(
         if not guard_or_false(valid_op):
             return None, None
 
-    # compute stride
-    stride = strides[end]
-    for idx in range(end - 1, start - 1, -1):
-        if shape[idx] != 1:
-            # TODO with unbacked we should really exclude when shape[idx] == 1
-            # something like
-            # min(stride[end], torch.ite(shape[x]!=1,stride[idx], inf), ...)
-            stride = min(stride, strides[idx])
-
-    # compute length
-    length = shape[end]
-    if guard_or_true(length != 0):
-        for idx in range(end - 1, start - 1, -1):
-            if guard_or_false(shape[idx] == 0):
-                length = 0
-                stride = 0
-                break
-            length = length * shape[idx]
-    else:
-        stride = 0
-
     new_shape = shape[:start] + (length,) + shape[end + 1 :]
     new_strides = strides[:start] + (stride,) + strides[end + 1 :]
-
-    # NOTE: when the input has no elements it's restrided as if it were contiguous
-    # except for unbacked.
-    if guard_or_false(a.numel() == 0):
-        new_strides = utils.make_contiguous_strides_for(new_shape)
-
     return new_shape, new_strides
 
 
