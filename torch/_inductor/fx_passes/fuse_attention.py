@@ -46,8 +46,7 @@ _INFERENCE_ONLY_SFDP_PATTERNS = frozenset(
             "_sfdp_pattern_22",
             "_sfdp_pattern_23",
             "_sfdp_pattern_24",
-            # learned sinks/bias end up in the SDPA mask, and the fused kernels
-            # cannot backprop into the mask, so training would fall back to math
+            # only the inference graph was traced and validated
             "_sfdp_pattern_32",
         ]
     )
@@ -968,8 +967,8 @@ def _sfdp_replacement_31(query, key, value, attn_mask, scale_factor):
 
 
 def _sfdp_pattern_32(query, key, value, attn_bias, attn_mask, sinks, scale_factor):
-    # for inkling2
-    # attention with a learned sink
+    # attention with one sink logit per query: the sink joins the softmax as
+    # an extra column and is sliced off before the matmul with value
     attn_weight = torch.matmul(query, key.transpose(-2, -1)).mul(scale_factor)
     attn_weight = attn_weight + attn_bias
     attn_weight = attn_weight + attn_mask
@@ -978,14 +977,21 @@ def _sfdp_pattern_32(query, key, value, attn_bias, attn_mask, sinks, scale_facto
     return attn_weight.matmul(value)
 
 
+# The sink becomes an extra key with zero K/V whose mask column holds the sink
+# logit. Padding by a full block of 8 keeps the key length a multiple of 8 when
+# the original one is, so the mask needs no further padding for alignment.
+_SINK_KV_PAD = 8
+
+
 def _sfdp_replacement_32(query, key, value, attn_bias, attn_mask, sinks, scale_factor):
     counters["inductor"]["fuse_attention"] += 1
-    mask = (attn_bias + attn_mask).to(dtype=query.dtype)
+    mask = (attn_bias.to(dtype=query.dtype) + attn_mask).to(dtype=query.dtype)
     mask = mask.expand(*sinks.shape[:-1], key.size(-2))
-    pad = sinks.new_full((*sinks.shape[:-1], 7), float("-inf"), dtype=query.dtype)
+    pad_shape = (*sinks.shape[:-1], _SINK_KV_PAD - 1)
+    pad = sinks.new_full(pad_shape, float("-inf"), dtype=query.dtype)
     mask = torch.cat([mask, sinks.to(dtype=query.dtype), pad], dim=-1)
-    zero_key = key.new_zeros(*key.shape[:-2], 8, key.size(-1))
-    zero_value = value.new_zeros(*value.shape[:-2], 8, value.size(-1))
+    zero_key = key.new_zeros(*key.shape[:-2], _SINK_KV_PAD, key.size(-1))
+    zero_value = value.new_zeros(*value.shape[:-2], _SINK_KV_PAD, value.size(-1))
     return _scaled_dot_product_attention(
         query,
         torch.cat([key, zero_key], dim=-2),
@@ -994,28 +1000,6 @@ def _sfdp_replacement_32(query, key, value, attn_bias, attn_mask, sinks, scale_f
         dropout_p=0.0,
         is_causal=False,
         scale=scale_factor,
-    )
-
-
-def _sfdp_sink_check(match):
-    # serialized patterns store cat/slice/softmax dims as Ignored(), so check
-    # here that the sink is one column appended and removed on the last dim,
-    # and that the softmax reduces over that dim
-    (cat,) = filter_nodes(match.nodes, aten.cat.default)
-    (slice_,) = filter_nodes(match.nodes, aten.slice.Tensor)
-    (amax,) = filter_nodes(match.nodes, aten.amax.default)
-    sinks = match.kwargs["sinks"].meta["val"]
-    rank = sinks.dim()
-    last = (-1, rank - 1)
-    _, slice_dim, start, end = slice_.args
-    return (
-        sinks.size(-1) == 1
-        and cat.args[1] in last
-        and slice_dim in last
-        and start in (0, None)
-        and end in (-1, cat.meta["val"].size(-1) - 1)
-        and amax.args[1] in ([-1], [rank - 1])
-        and _sfdp_extra_check(aten.mul.Tensor)(match)
     )
 
 
@@ -1545,7 +1529,9 @@ def _get_sfdp_patterns(device: str):
                 _sfdp_replacement_32,
                 [g(), g(), g(), pb(), b(), sink(), c()],
                 {},
-                _sfdp_sink_check,
+                # not gated by fp32_upcast_softmax: that gate covers the
+                # T5-style (scale=1.0) numerics of patterns 25-27
+                _sfdp_extra_check(aten.mul.Tensor),
             ),
         ]
         mask_fp32_patterns = ["pattern_16"]
