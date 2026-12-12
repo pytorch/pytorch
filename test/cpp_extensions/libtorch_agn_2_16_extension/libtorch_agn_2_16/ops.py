@@ -124,6 +124,37 @@ def my_index_fill_scalar_(self, dim, index, value) -> torch.Tensor:
     )
 
 
+def symint_view(self: torch.Tensor, sizes: list[int | torch.SymInt]) -> torch.Tensor:
+    return torch.ops.libtorch_agn_2_16.symint_view.default(self, sizes)
+
+
+def symint_slice(
+    self: torch.Tensor,
+    dim: int,
+    start: int | torch.SymInt | None,
+    end: int | torch.SymInt | None,
+    step: int | torch.SymInt,
+) -> torch.Tensor:
+    return torch.ops.libtorch_agn_2_16.symint_slice.default(self, dim, start, end, step)
+
+
+def symint_size(self: torch.Tensor, dim: int) -> int | torch.SymInt:
+    return torch.ops.libtorch_agn_2_16.symint_size.default(self, dim)
+
+
+def symint_guard_int(value: int | torch.SymInt) -> int:
+    return torch.ops.libtorch_agn_2_16.symint_guard_int.default(value)
+
+
+def symint_maybe_as_int(value: int | torch.SymInt) -> int | None:
+    return torch.ops.libtorch_agn_2_16.symint_maybe_as_int.default(value)
+
+
+@torch.library.register_fake("libtorch_agn_2_16::my_narrow_symint")
+def _my_narrow_symint_fake(t, dim, start, length):
+    return torch.narrow(t, dim, start, length).clone()
+
+
 def __getattr__(name):
     """Proxy for inherited ops from previous versions."""
     if name.startswith("_"):

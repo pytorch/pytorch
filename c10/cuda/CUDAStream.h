@@ -14,24 +14,16 @@
  * are backed by cuStreams, but they use several pools to minimize the costs
  * associated with creating, retaining, and destroying cuStreams.
  *
- * There are three pools per device, and a device's pools are lazily created.
+ * Each device has a default stream and up to four priority pools. The number
+ * of pools depends on the runtime's supported priority range. On CUDA, the
+ * first pool request for a device creates all streams in its priority pools.
+ * On ROCm/HIP, each pooled stream is created when its native handle is first
+ * requested (see Note [HIP Lazy Streams]).
  *
- * The first pool contains only the default stream. When the default stream
- * is requested it's returned.
- *
- * The second pool is the "low priority" or "default priority" streams. In
- * HIP builds there is no distinction between streams in this pool and streams
- * in the third pool (below). There are 32 of these streams per device, and
- * when a stream is requested one of these streams is returned round-robin.
- * That is, the first stream requested is at index 0, the second at index 1...
- * to index 31, then index 0 again.
- *
- * This means that if 33 low priority streams are requested, the first and
- * last streams requested are actually the same stream (under the covers)
- * and kernels enqueued on them cannot run concurrently.
- *
- * The third pool is the "high priority" streams. The third pool acts like
- * the second pool except the streams are created with a higher priority.
+ * Each priority pool contains 32 streams, returned in round-robin order.
+ * Requests to the same pool return slots 0 through 31, then slot 0 again.
+ * Thus the first and 33rd requests to the same pool return the same stream,
+ * and kernels enqueued on that stream cannot run concurrently with each other.
  *
  * These pools suggest that stream users should prefer many short-lived streams,
  * as the cost of acquiring and releasing streams is effectively zero. If
@@ -195,9 +187,10 @@ class C10_CUDA_API CUDAStream {
  * instead, streams are preallocated from the pool and returned in a
  * round-robin fashion.
  *
- * You can request a stream from the high priority pool by setting
- * isHighPriority to true, or a stream for a specific device by setting device
- * (defaulting to the current CUDA stream.)
+ * Set isHighPriority to true to select the highest-priority pool. Otherwise,
+ * the default-priority pool (priority 0) is used. You can request a stream
+ * for a specific device by setting device (defaulting to the current CUDA
+ * device).
  */
 C10_CUDA_API CUDAStream
 getStreamFromPool(const bool isHighPriority = false, DeviceIndex device = -1);
