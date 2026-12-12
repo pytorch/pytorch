@@ -5621,6 +5621,9 @@ class NativeCachingAllocator : public CUDAAllocator {
   }
 
   ShareableHandle shareIpcHandle(void* ptr) override {
+    TORCH_CHECK(
+        isEnabled(),
+        "Sharing CUDA tensors between processes is not supported when CUDA memory caching is disabled");
     Block* block = get_allocated_block(ptr);
     if (!block) {
       TORCH_CHECK(false, "invalid device pointer: ", ptr);
