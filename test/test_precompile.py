@@ -4796,6 +4796,7 @@ class TestPrecompileCapture(TestCase):
 
 _GOLDEN_MODULE = """
 import collections
+import functools
 import types
 from itertools import count
 
@@ -5044,6 +5045,11 @@ def bare_callable_backend(gm, example_inputs):
 def wrapping_backend(gm, example_inputs):
     compiled = output_code_backend(gm, example_inputs)
     return lambda *args: compiled(*args)
+
+
+def functools_wraps_backend(gm, example_inputs):
+    compiled = output_code_backend(gm, example_inputs)
+    return functools.wraps(compiled)(lambda *args: compiled(*args))
 """
 
 _GOLDEN_LOADER = """
@@ -6525,7 +6531,8 @@ class TestPrecompileDynamoCapture(TestCase):
         ) as cap:
             self.assertIsNone(cap(self.model, self.x2))
         self.assertEqual(self.model.lin.weight.grad, grads["lin.weight"])
-        self._serve_in_fresh_process([((self.x2,), {}, None)], grads)
+        stdout = self._serve_in_fresh_process([((self.x2,), {}, None)], grads)
+        self.assertNotIn("'compiled'", stdout)
 
     @skipIfCrossRef
     @torch._dynamo.config.patch(nested_graph_breaks=False)
@@ -6556,10 +6563,11 @@ class TestPrecompileDynamoCapture(TestCase):
                 cap(self.model, self.x2)
         self.assertFalse(os.path.exists(self.artifact))
         # The AOTAutograd graph alone is not what a wrapping backend compiled.
-        with self.assertRaisesRegex(PrecompileError, "returned another callable"):
-            with self._capture(single, backend=self.mod.wrapping_backend) as cap:
-                cap(self.model, self.x2)
-        self.assertFalse(os.path.exists(self.artifact))
+        for backend in (self.mod.wrapping_backend, self.mod.functools_wraps_backend):
+            with self.assertRaisesRegex(PrecompileError, "returned another callable"):
+                with self._capture(single, backend=backend) as cap:
+                    cap(self.model, self.x2)
+            self.assertFalse(os.path.exists(self.artifact))
 
     def test_inductor_graphs_are_saved_only_for_the_inductor_backend(self):
         single = self.mod.single

@@ -3907,9 +3907,9 @@ def _runnable_from_pair(
             raise PrecompileError(
                 f"allow_serve_time_compiles=True: this artifact's backend {backend!r} "
                 "is not registered in this process, so a serve-time compile has "
-                "nothing to compile with. Register the backend "
-                "(torch._dynamo.register_backend) before load() and capture with "
-                "its registered name, or load without the flag."
+                "nothing to compile with. Capture with a registered backend "
+                "name and register that backend (torch._dynamo.register_backend) "
+                "before load(), or load without the flag."
             )
     if meta.get("_ALLOW_SERVE_TIME_COMPILES", False) is not False:
         raise PrecompileError(
@@ -4410,8 +4410,9 @@ def load(
     The flag does not lift the ``compiled_autograd`` refusal above. A standalone
     artifact has no compiler behind it, an installed artifact captured before
     the flag existed cannot honor it, and neither can one whose backend is not
-    registered in this process (a custom backend captured as an unregistered
-    callable), so passing the flag for any of them raises ``PrecompileError``.
+    registered in this process (any capture given a backend callable rather
+    than a registered name), so passing the flag for any of them raises
+    ``PrecompileError``.
 
     Before its graphs load, the artifact imports the modules in its
     ``CUSTOM_OP_MODULES`` (the ones registering the custom ops its graphs call)
