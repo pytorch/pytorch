@@ -1,10 +1,13 @@
 # Owner(s): ["module: unknown"]
+import inspect
+import logging
 from collections import defaultdict
 from typing import Any, Self, TYPE_CHECKING
 
 import torch
 import torch.utils._pytree as pytree
 from torch._guards import active_fake_mode
+from torch._logging import warning_once
 from torch._subclasses.fake_tensor import (
     CppFakeTensorMode,
     FakeTensorMode,
@@ -26,6 +29,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 __all__ = ["RuntimeEstimator"]
+
+logger = logging.getLogger(__name__)
 
 
 class RuntimeEstimator(TorchDispatchMode):
@@ -100,6 +105,34 @@ class RuntimeEstimator(TorchDispatchMode):
         self.mod_bw_post_order: list[str] = []
         self.total_runtime: float = 0.0
 
+    @staticmethod
+    def _select_measured_device(devices):
+        """Return the device to time and whether any tensor operand was seen.
+
+        The first accelerator operand wins, so a leading CPU destination or index
+        does not hide an accelerator operand. ``None`` means either there was no
+        tensor operand (factory ops, fall back to the current accelerator) or
+        every operand was cpu/meta (nothing to time on an accelerator).
+        """
+        devices = list(devices)
+        measured = next((d for d in devices if d.type not in ("cpu", "meta")), None)
+        return measured, bool(devices)
+
+    @staticmethod
+    def _call_with_optional_device(fn, device):
+        """Call a device-module helper with or without the device argument.
+
+        The modules differ: ``torch.cuda.current_stream(device)`` and
+        ``torch.xpu.current_stream(device)`` take a device, while
+        ``torch.mps.current_stream()`` and ``torch.mps.synchronize()`` take no
+        arguments.
+        """
+        try:
+            takes_device = bool(inspect.signature(fn).parameters)
+        except (TypeError, ValueError):
+            takes_device = True
+        return fn(device) if takes_device else fn()
+
     # Adapted from: https://github.com/pytorch/pytorch/blob/9b902b3ee3bd608a19543362b66bf06c373dd374/torch/_subclasses/fake_tensor.py#L1969
     # NB: returns fake tensors
     @classmethod
@@ -157,15 +190,48 @@ class RuntimeEstimator(TorchDispatchMode):
             warmup_iters, actual_iters = 2, 3
             for _ in range(warmup_iters):
                 func(*args, **kwargs)
-            start_event = torch.Event(enable_timing=True)
-            end_event = torch.Event(enable_timing=True)
-            start_event.record(torch.accelerator.current_stream())
+            # Time on the measured tensors' device: the current accelerator can
+            # differ from it when several backends are visible. Prefer an
+            # accelerator operand over a leading CPU/meta one.
+            measured_device, has_tensor_operands = cls._select_measured_device(
+                t.device for t in flat_args if isinstance(t, torch.Tensor)
+            )
+            if measured_device is None:
+                if has_tensor_operands:
+                    # cpu/meta-only operands: there is nothing to time on an
+                    # accelerator, so do not record accelerator events for them.
+                    raise orig_not_implemented_exception
+                accelerator = torch.accelerator.current_accelerator()
+                if accelerator is None:
+                    raise orig_not_implemented_exception
+                measured_device = torch.device(
+                    accelerator.type, torch.accelerator.current_device_index()
+                )
+            device_module = torch.get_device_module(measured_device)
+            start_event = device_module.Event(enable_timing=True)
+            end_event = device_module.Event(enable_timing=True)
+            stream = cls._call_with_optional_device(
+                device_module.current_stream, measured_device
+            )
+            start_event.record(stream)
             for _ in range(actual_iters):
                 func(*args, **kwargs)
-            end_event.record(torch.accelerator.current_stream())
-            torch.accelerator.synchronize()
-            cuda_time = start_event.elapsed_time(end_event)
-            mean_op_time = cuda_time / actual_iters
+            end_event.record(stream)
+            cls._call_with_optional_device(device_module.synchronize, measured_device)
+            try:
+                event_time = start_event.elapsed_time(end_event)
+            except RuntimeError:
+                # Not every backend can report a duration for an event pair. Fall
+                # back to the fake dispatch in the caller: it records 0.0 for this
+                # operator and keeps the autograd graph, which the materialized
+                # tensors above do not (they are created without grad).
+                warning_once(
+                    logger,
+                    "Event timing is unavailable for %s; recording zero runtime",
+                    func._overloadpacket,
+                )
+                raise orig_not_implemented_exception from None
+            mean_op_time = event_time / actual_iters
 
         storages = set()
 
