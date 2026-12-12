@@ -24,7 +24,7 @@ from torch.utils._sympy.numbers import int_oo
 from torch.utils._triton import has_triton_stable_tma_api
 
 from ... import config
-from ...autows_utils import has_two_ctas, meta_ws_enabled
+from ...autows_utils import has_smem_operand_ring_first, has_two_ctas, meta_ws_enabled
 from ...kernel.bmm import bmm_template
 from ...kernel.mm import (
     blackwell_ws_persistent_tma_mm_template,
@@ -3649,6 +3649,9 @@ class BlackwellTMATemplateConfigMixin(TMATemplateConfigMixin):
                 "WARP_SPECIALIZE": ws,
                 "FLATTEN": flatten,
                 "HOST_SIDE_TMA": use_host_side_tma(kernel_inputs),
+                "SMEM_OPERAND_RING_FIRST": bool(
+                    use_meta_ws and ws and has_smem_operand_ring_first()
+                ),
             }
             if two_ctas:
                 out["ctas_per_cga"] = (2, 1, 1)
