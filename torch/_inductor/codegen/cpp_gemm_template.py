@@ -947,7 +947,18 @@ class CppGemmTemplate(CppTemplate):
             f"Cache blocking: {self.cache_blocking(self.num_threads)}"  # noqa: G004
         )
         thread_blocking = self.thread_blocking(self.num_threads)
+        thread_blocking = self.thread_blocking(self.num_threads)
         log.debug(f"Thread blocking: {thread_blocking}")  # noqa: G004
+        if 0 in (
+            thread_blocking.block_m,
+            thread_blocking.block_n,
+            thread_blocking.block_k,
+        ):
+            # Zero-sized GEMMs have no meaningful cache blocking or occupancy.
+            return
+        log.debug(
+            f"Cache blocking: {self.cache_blocking(self.num_threads)}"  # noqa: G004
+        )
 
         def get_occupancy():
             m_blocks = math.ceil(self.m / self.register_blocking.block_m)
