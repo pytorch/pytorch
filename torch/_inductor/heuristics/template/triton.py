@@ -19,7 +19,7 @@ from torch._dynamo.utils import counters
 from torch._inductor.heuristics.registry import register_template_heuristic
 from torch._vendor.packaging.version import InvalidVersion, Version
 from torch.utils._ordered_set import OrderedSet
-from torch.utils._sympy.functions import Mod
+from torch.utils._sympy.functions import CeilDiv, Mod
 from torch.utils._sympy.numbers import int_oo
 from torch.utils._triton import has_triton_stable_tma_api
 
@@ -65,6 +65,7 @@ from ...utils import (
     use_triton_xpu_template,
     using_b200,
     using_rocm_rdna3,
+    xpu_descriptor_store_compatible,
 )
 from ...virtualized import V
 from .gemm import GemmMaxAutotuneTemplateConfigHeuristics
@@ -193,6 +194,19 @@ def _tdm_descriptor_blocks_aligned(
     return block_ok(a_contiguous_block, dtype_size) and block_ok(
         b_contiguous_block, dtype_size
     )
+
+
+def _tdm_descriptor_block_fits_k(k: Any, block_k: int) -> bool:
+    """Whether a ``BLOCK_K``-wide descriptor block fits inside the K extent.
+
+    A descriptor load bound-checks against ``shape`` and zero-fills, so a block
+    wider than K is correct but mostly padding, and cannot win autotuning; this
+    only trims such blocks from the pool. A last block overhanging K
+    (``K % BLOCK_K != 0``) is the same bound-checked load and is kept.
+
+    Only blocks provably wider than K are dropped, so a symbolic K keeps the full pool.
+    """
+    return not V.graph.sizevars.statically_known_lt(k, block_k)
 
 
 def _filter_tdm_descriptor_block_configs(
@@ -511,6 +525,14 @@ class GemmConfig(BaseConfig):
 
 
 ConvConfig = BaseConfig
+
+
+@dataclasses.dataclass
+class XPUGemmConfig(GemmConfig):
+    """Gemm configuration for the XPU descriptor templates."""
+
+    # K-slices per output tile, reduced in-kernel through a workspace; 1 = off.
+    split_k: int = dataclasses.field(kw_only=True, default=1)
 
 
 @dataclasses.dataclass
@@ -2757,6 +2779,46 @@ class XPUConfigHeuristic(BaseConfigHeuristic):
             GemmConfig(32, 64, 128, 2, 2),
             GemmConfig(64, 64, 32, 2, 8),
         ]
+        # Xe2 (BMG) tile pools of the XPU descriptor mm templates.
+        self.xpu_persistent_configs: list[BaseConfig] = [
+            GemmConfig(16, 512, 64, 2, 8),
+            GemmConfig(32, 256, 32, 2, 16),
+            GemmConfig(32, 256, 128, 3, 32),
+            GemmConfig(128, 128, 64, 2, 16),
+            GemmConfig(128, 128, 64, 3, 16),
+            GemmConfig(128, 128, 64, 3, 32),
+            GemmConfig(128, 128, 128, 2, 16),
+            GemmConfig(128, 256, 16, 4, 32),
+            GemmConfig(128, 256, 32, 3, 32),
+            GemmConfig(128, 256, 64, 2, 32),
+            GemmConfig(128, 512, 32, 2, 32),
+            GemmConfig(128, 512, 32, 3, 32),
+            GemmConfig(128, 512, 32, 4, 32),
+            GemmConfig(256, 128, 64, 2, 32),
+            GemmConfig(256, 256, 32, 5, 32),
+            GemmConfig(512, 128, 32, 1, 32),
+        ]
+        self.xpu_non_persistent_configs: list[BaseConfig] = [
+            GemmConfig(4, 512, 256, 1, 8),
+            GemmConfig(8, 128, 32, 2, 4),
+            GemmConfig(8, 256, 128, 3, 8),
+            GemmConfig(16, 64, 64, 4, 4),
+            GemmConfig(16, 128, 64, 4, 8),
+            GemmConfig(32, 128, 64, 3, 16),
+            GemmConfig(32, 256, 64, 1, 8),
+            GemmConfig(32, 512, 128, 1, 16),
+            GemmConfig(64, 64, 64, 2, 16),
+        ]
+        # For small M*N with a long K, where the tiles alone cannot fill the Xe
+        # cores: each tile is split across `split_k` work-groups and the partials
+        # are reduced in-kernel through a workspace.
+        self.xpu_non_persistent_split_k_configs: list[BaseConfig] = [
+            XPUGemmConfig(16, 128, 64, 2, 8, split_k=2),
+            XPUGemmConfig(64, 64, 32, 2, 8, split_k=4),
+            XPUGemmConfig(64, 128, 64, 2, 8, split_k=4),
+            XPUGemmConfig(128, 64, 64, 2, 8, split_k=4),
+            XPUGemmConfig(128, 64, 64, 2, 16, split_k=2),
+        ]
         self.xpu_default_flex_config = {
             (torch.float32, 64): FlexConfig(128, 32, 1, 16),
             (torch.float32, 128): FlexConfig(128, 32, 1, 16),
@@ -3568,10 +3630,9 @@ class TMATemplateConfigMixin(TMAWorkspaceMixin, MMTemplateConfigMixin):
     TMA-specific mixin that uses persistent configs and adds TMA options.
     This inherits from MMTemplateConfigMixin and overrides config generation.
 
-    ``ROCmPersistentTDMTemplateConfigHeuristic`` and
-    ``XPUDescriptorMMTemplateConfigMixin`` feed the same Jinja template with
-    deliberately different probes (unit-stride row-majorness, stable descriptor
-    API, no workspace). Keep all three in sync when adding a variable.
+    ``ROCmPersistentTDMTemplateConfigHeuristic`` feeds the same Jinja template
+    with deliberately different probes (unit-stride row-majorness, stable
+    descriptor API, no workspace). Keep both in sync when adding a variable.
     """
 
     def _get_template_configs_impl(
@@ -4852,7 +4913,7 @@ class XPUMMTemplateConfigHeuristic(MMTemplateConfigMixin, XPUConfigHeuristic):
         **kwargs,
     ) -> Generator[dict[str, Any], None, None]:
         if (
-            op_name == "mm"
+            op_name in ("mm", "addmm")
             and config.max_autotune_gemm_search_space != "EXHAUSTIVE"
             and _xpu_descriptor_row_major(kernel_inputs) is not None
         ):
@@ -4932,7 +4993,14 @@ class XPUInt8MMTemplateConfigHeuristic(INT8MMTemplateConfigMixin, XPUConfigHeuri
 
 class XPUDescriptorMMTemplateConfigMixin(MMTemplateConfigMixin):
     """Shared logic for the XPU mm templates, which drive the persistent descriptor
-    template (stable descriptor API, no workspace) with their own Xe2-tuned pools."""
+    template (stable descriptor API) with their own Xe2-tuned pools."""
+
+    # Store the output tile through a tensor descriptor when its layout allows it.
+    descriptor_store = False
+
+    # Size of the fixed split-K counter region, and so the largest tile count that
+    # may split K. Past ~8 work-groups per Xe core the tiles already fill the GPU.
+    SPLIT_K_MAX_TILES = 256
 
     def __init__(self) -> None:
         super().__init__()
@@ -4942,16 +5010,84 @@ class XPUDescriptorMMTemplateConfigMixin(MMTemplateConfigMixin):
     def _num_sms(self) -> int:
         return get_num_sms()
 
+    def _get_extra_config_key_and_kwargs(
+        self, conf: BaseConfig
+    ) -> tuple[tuple[int | None, ...], dict[str, Any]]:
+        # Configs that differ only in split_k must not be deduplicated.
+        split_k = getattr(conf, "split_k", 1)
+        return (split_k,), {"SPLIT_K": split_k}
+
+    def _split_k_applies(
+        self, kernel_inputs: MMKernelInputs, template_kwargs: dict[str, Any]
+    ) -> bool:
+        """Whether a split-K config fits the counter region and K_MAIN has >= split_k tiles."""
+        split_k = template_kwargs["SPLIT_K"]
+        if split_k <= 1:
+            return True
+        m, n, k = kernel_inputs.mnk_symbolic()
+        bm, bn, bk = (template_kwargs[key] for key in ("BLOCK_M", "BLOCK_N", "BLOCK_K"))
+        num_tiles = CeilDiv(m, bm) * CeilDiv(n, bn)
+        # Correctness: a tile id past the counter region would land in the partials.
+        if not V.graph.sizevars.statically_known_leq(num_tiles, self.SPLIT_K_MAX_TILES):
+            return False
+        k_main = V.graph.sizevars.optimization_hint(k, fallback=0) // 2 * 2
+        return (k_main + bk - 1) // bk >= split_k
+
+    def _split_k_kwargs(
+        self, kernel_inputs: MMKernelInputs, template_kwargs: dict[str, Any]
+    ) -> dict[str, Any]:
+        from ...codegen.common import WorkspaceArg, WorkspaceZeroMode
+
+        split_k = template_kwargs["SPLIT_K"]
+        if split_k <= 1:
+            return {}
+        m, n, _ = kernel_inputs.mnk_symbolic()
+        bm, bn = template_kwargs["BLOCK_M"], template_kwargs["BLOCK_N"]
+        num_tiles = CeilDiv(m, bm) * CeilDiv(n, bn)
+        device = kernel_inputs.device()
+        # Keep arrival counters and partial tiles in separate workspaces:
+        # - counters (fixed 1 KiB): ZERO_PER_GRAPH and shared across every
+        #   split-K kernel in the graph, so the wrapper zero-fills only 1 KiB
+        #   once per graph call and each kernel re-zeroes its counters on exit.
+        # - partials: UNINITIALIZED (written before read), so no memset runs
+        #   and the buffer is freed right after the kernel instead of staying
+        #   live across the whole graph (and unbacked symbols in num_tiles are
+        #   allocated at the call site where they are already defined).
+        counters = WorkspaceArg(
+            count=sympy.Integer(self.SPLIT_K_MAX_TILES),
+            zero_mode=WorkspaceZeroMode.ZERO_PER_GRAPH,
+            device=device,
+            outer_name=WorkspaceArg.shared_name("splitk", device),
+            inner_name="ws_ptr",
+            dtype=torch.int32,
+        )
+        partials = WorkspaceArg(
+            count=num_tiles * split_k * bm * bn,
+            zero_mode=WorkspaceZeroMode.UNINITIALIZED,
+            device=device,
+            outer_name=WorkspaceArg.unique_name(),
+            inner_name="partials_ptr",
+            dtype=torch.float32,
+        )
+        return {"workspace_args": (counters, partials)}
+
     def _get_template_configs_impl(
         self,
         kernel_inputs: KernelInputs,
         op_name: str,
         **kwargs,
     ) -> Generator[dict[str, Any], None, None]:
+        if not isinstance(kernel_inputs, MMKernelInputs):
+            return
         flags = _xpu_descriptor_row_major(kernel_inputs)
         if flags is None:
             return
         dtype_size = kernel_inputs.dtype().itemsize
+        _m, _n, k = kernel_inputs.mnk_symbolic()
+        store_through_descriptor = (
+            self.descriptor_store
+            and xpu_descriptor_store_compatible(kernel_inputs.output_layout())
+        )
         for template_kwargs in super()._get_template_configs_impl(
             kernel_inputs, op_name, **kwargs
         ):
@@ -4965,12 +5101,19 @@ class XPUDescriptorMMTemplateConfigMixin(MMTemplateConfigMixin):
                 block_ok=_tdm_block_legal,
             ):
                 continue
+            if not _tdm_descriptor_block_fits_k(k, template_kwargs["BLOCK_K"]):
+                continue
+            if not self._split_k_applies(kernel_inputs, template_kwargs):
+                continue
             yield {
                 **template_kwargs,
                 **flags,
                 "NUM_SMS": self._num_sms(),
-                "TMA_EXPERIMENTAL_API": False,
-                "K_LOOP_OVER_TILES": True,
+                # A pointer store of an addmm epilogue goes through an SLM layout conversion.
+                # A split-K reduction is the opposite: its descriptor store needs one.
+                "tma_store": store_through_descriptor
+                and template_kwargs["SPLIT_K"] == 1,
+                **self._split_k_kwargs(kernel_inputs, template_kwargs),
             }
 
 
@@ -4980,26 +5123,11 @@ class XPUPersistentMMTemplateConfigHeuristic(
 ):
     """Persistent MM template heuristic for XPU; configs are tuned on Xe2 (BMG)."""
 
+    descriptor_store = True
+
     def __init__(self) -> None:
         super().__init__()
-        self.mm_configs = [
-            GemmConfig(16, 512, 64, 2, 8),
-            GemmConfig(32, 256, 32, 2, 16),
-            GemmConfig(32, 256, 128, 3, 32),
-            GemmConfig(128, 128, 64, 2, 16),
-            GemmConfig(128, 128, 64, 3, 16),
-            GemmConfig(128, 128, 64, 3, 32),
-            GemmConfig(128, 128, 128, 2, 16),
-            GemmConfig(128, 256, 16, 4, 32),
-            GemmConfig(128, 256, 32, 3, 32),
-            GemmConfig(128, 256, 64, 2, 32),
-            GemmConfig(128, 512, 32, 2, 32),
-            GemmConfig(128, 512, 32, 3, 32),
-            GemmConfig(128, 512, 32, 4, 32),
-            GemmConfig(256, 128, 64, 2, 32),
-            GemmConfig(256, 256, 32, 5, 32),
-            GemmConfig(512, 128, 32, 1, 32),
-        ]
+        self.mm_configs = list(self.xpu_persistent_configs)
         self.exhaustive_configs = self.mm_configs
 
     # A work-group walking at least this many K steps gets a barrier after each tile.
@@ -5026,23 +5154,33 @@ class XPUNonPersistentMMTemplateConfigHeuristic(
 ):
     """Non-persistent MM template heuristic for XPU (small M); configs are tuned on Xe2 (BMG)."""
 
+    # TODO: set descriptor_store = True once the Triton pin includes
+    # intel/intel-xpu-backend-for-triton#9015 (fixes 1-D addmm bias loads, #8829).
+
     def __init__(self) -> None:
         super().__init__()
-        self.mm_configs = [
-            GemmConfig(4, 512, 256, 1, 8),
-            GemmConfig(8, 128, 32, 2, 4),
-            GemmConfig(8, 256, 128, 3, 8),
-            GemmConfig(16, 64, 64, 4, 4),
-            GemmConfig(16, 128, 64, 4, 8),
-            GemmConfig(32, 128, 64, 3, 16),
-            GemmConfig(32, 256, 64, 1, 8),
-            GemmConfig(32, 512, 128, 1, 16),
-        ]
+        self.mm_configs = list(self.xpu_non_persistent_configs) + list(
+            self.xpu_non_persistent_split_k_configs
+        )
         self.exhaustive_configs = self.mm_configs
 
     def _num_sms(self) -> int:
-        # Above any reachable tile count, so the grid has one work-group per tile.
+        # Above any reachable work-item count: one work-group per tile (or K-slice).
         return 2**30
+
+
+@register_template_heuristic(xpu_persistent_mm_template.uid, "xpu", op_name="addmm")
+class XPUAddmmPersistentMMTemplateConfigHeuristic(
+    AddMMConfigMixin, XPUPersistentMMTemplateConfigHeuristic
+):
+    """Addmm specific mixin for the XPU persistent mm template"""
+
+
+@register_template_heuristic(xpu_non_persistent_mm_template.uid, "xpu", op_name="addmm")
+class XPUAddmmNonPersistentMMTemplateConfigHeuristic(
+    AddMMConfigMixin, XPUNonPersistentMMTemplateConfigHeuristic
+):
+    """Addmm specific mixin for the XPU non-persistent mm template"""
 
 
 @register_template_heuristic(mm_plus_mm_template.uid, "xpu")
