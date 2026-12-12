@@ -1917,7 +1917,10 @@ class TestSelectAlgorithm(BaseTestSelectAlgorithm):
         mod = M(in_features, out_features, group_size).eval()
         self.common(mod, (x,), reference_in_float=False)
         available_isa = torch._inductor.cpu_vec_isa.pick_vec_isa()
-        avx512_available = "avx512" in str(available_isa)
+        avx512_available = (
+            "avx512" in str(available_isa)
+            and torch.backends.cpu.get_cpu_capability() == "AVX512"
+        )
         autotune_count = 1 if avx512_available else 0
         self.assertEqual(
             counters["inductor"]["select_algorithm_autotune"], autotune_count
