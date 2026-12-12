@@ -23,6 +23,7 @@ from typing import Any, cast, TYPE_CHECKING
 from .bytecode_transformation import (
     add_push_null,
     bytecode_from_template,
+    cleaned_instructions,
     create_binary_subscr,
     create_call_function,
     create_call_function_ex,
@@ -60,6 +61,21 @@ CO_ASYNC_GENERATOR = 0x0200
 # trace_rules.py import this constant for consistency
 TORCH_DYNAMO_RESUME_IN_PREFIX = "torch_dynamo_resume_in"
 IS_TRACING_RESUME_PROLOGUE_VARNAME = "__is_tracing_resume_prologue"
+
+
+def _deepcopy_instructions(instructions: list[Instruction]) -> list[Instruction]:
+    # copy.deepcopy(instructions) recurses along target and exn_tab_entry links.
+    # Seeding the memo with shallow copies resolves those links without recursing.
+    memo: dict[int, Any] = {}
+    copies = []
+    for inst in instructions:
+        new = copy.copy(inst)
+        memo[id(inst)] = new
+        copies.append(new)
+    for inst, new in zip(instructions, copies):
+        for field in dataclasses.fields(inst):
+            setattr(new, field.name, copy.deepcopy(getattr(inst, field.name), memo))
+    return copies
 
 
 # If is_resume - this codegen is for a resume function
@@ -376,11 +392,20 @@ class ContinueExecutionCache:
         def update(
             instructions: list[Instruction], code_options: dict[str, Any]
         ) -> None:
-            meta.instructions = copy.deepcopy(instructions)
+            meta.instructions = _deepcopy_instructions(instructions)
 
             args = ["__nested_resume_fns", "__nested_frame_values"]
             args += [f"___stack{i}" for i in range(nstack)]
             args.extend(v for v in argnames if v not in args)
+            # A cellvar that is also a fast local (e.g. an argument captured by a
+            # closure) shares one slot in CPython. It becomes a freevar below, so
+            # on 3.13+ (where fix_vars maps LOAD_FAST etc. of a free name to its
+            # free slot) drop the fast local, or the name gets a second slot.
+            cell_locals = (
+                set(code_options["co_cellvars"])
+                if sys.version_info >= (3, 13)
+                else set()
+            )
             freevars = tuple(code_options["co_cellvars"] or []) + tuple(
                 code_options["co_freevars"] or []
             )
@@ -406,10 +431,11 @@ class ContinueExecutionCache:
             code_options["co_argcount"] = len(args)
             code_options["co_posonlyargcount"] = 0
             code_options["co_kwonlyargcount"] = 0
+            varnames = code_options["co_varnames"]
             code_options["co_varnames"] = tuple(
                 args
                 + [v for v in argnames_null if v not in args]
-                + [v for v in code_options["co_varnames"] if v not in args]
+                + [v for v in varnames if v not in args and v not in cell_locals]
                 + [IS_TRACING_RESUME_PROLOGUE_VARNAME]
             )
             code_options["co_flags"] = code_options["co_flags"] & ~(
@@ -633,46 +659,28 @@ class ContinueExecutionCache:
             code
         ]
 
+        # Both offset lookups and the block remap only inspect the normalized
+        # instructions. Reuse one list without assembling a discarded code object.
+        instructions = cleaned_instructions(code)
+
         def find_orig_offset(cur_offset: int) -> int:
-            orig_offset = -1
-
-            def find_orig_offset_transform(
-                instructions: list[Instruction], code_options: dict[str, Any]
-            ) -> None:
-                nonlocal orig_offset
-                (target,) = (i for i in instructions if i.offset == cur_offset)
-                # match the functions starting at the last instruction as we have added a prefix
-                new_target_tuple = tuple(
-                    i2
-                    for i1, i2 in zip(
-                        reversed(instructions), reversed(meta.instructions)
-                    )
-                    if i1 is target
-                )
-
-                if not new_target_tuple:
-                    # Instruction with cur_offset in instructions was not found
-                    # in the original code - orig_offset left as -1.
-                    # Caller expected to handle this case.
-                    return
-
-                if len(new_target_tuple) != 1:
-                    raise AssertionError(
-                        f"Expected exactly 1 matching target, got {len(new_target_tuple)}"
-                    )
-                new_target = new_target_tuple[0]
-
-                if target.opcode != new_target.opcode:
+            (target,) = (inst for inst in instructions if inst.offset == cur_offset)
+            # Resume code adds a prefix, so match the original code from the end.
+            for current, original in zip(
+                reversed(instructions), reversed(meta.instructions)
+            ):
+                if current is not target:
+                    continue
+                if target.opcode != original.opcode:
                     raise AssertionError(
                         f"Opcode mismatch: target has {target.opcode}, "
-                        f"new_target has {new_target.opcode}"
+                        f"original has {original.opcode}"
                     )
-                if new_target.offset is None:
-                    raise AssertionError("new_target.offset must not be None")
-                orig_offset = new_target.offset
-
-            transform_code_object(code, find_orig_offset_transform)
-            return orig_offset
+                if original.offset is None:
+                    raise AssertionError("original.offset must not be None")
+                return original.offset
+            # An offset in the added prefix has no corresponding original instruction.
+            return -1
 
         orig_init_offset = find_orig_offset(init_offset)
         # It is fine if the initial instruction is not found in the original code;
@@ -700,9 +708,7 @@ class ContinueExecutionCache:
                 # pyrefly: ignore [implicit-any]
             ] = {}
 
-            def remap_block_offsets(
-                instructions: list[Instruction], code_options: dict[str, Any]
-            ) -> None:
+            def remap_block_offsets() -> None:
                 # NOTE: each prefix block generates exactly one PUSH_EXC_INFO,
                 # so we can tell which block a prefix PUSH_EXC_INFO belongs to,
                 # by counting. Then we can use meta.prefix_block_target_offset_remap
@@ -749,7 +755,7 @@ class ContinueExecutionCache:
                 for orig, cur in zip(orig_targets, targets):
                     block_target_offset_remap[cur.offset] = orig[1].offset
 
-            transform_code_object(code, remap_block_offsets)
+            remap_block_offsets()
 
         # if offset_key or offset is not in setup_fn_target_offsets, it is an error
         # that needs to be fixed

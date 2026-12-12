@@ -14,12 +14,15 @@ from torch.testing._internal.common_utils import (
     IS_WINDOWS,
     run_tests,
     TestCase,
-    TEST_CUDA,
+    TEST_WITH_ROCM,
 )
 from torch.testing._internal.common_quantization import skipIfNoDynamoSupport
 from torch.testing import FileCheck
-from torch.testing._internal.common_cuda import SM80OrLater, _get_torch_cuda_version
-from torch.testing._internal.common_device_type import instantiate_device_type_tests
+from torch.testing._internal.common_cuda import (
+    _get_torch_cuda_version,
+    PLATFORM_SUPPORTS_INT_MM,
+)
+from torch.testing._internal.common_device_type import instantiate_device_type_tests, skipIf
 
 
 @unittest.skipIf(not torch._dynamo.is_dynamo_supported(), "dynamo isn't support")
@@ -195,9 +198,13 @@ class TestOutDtypeOpDevice(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
     @unittest.skipIf(IS_WINDOWS, "_int_mm unavailable")
-    @unittest.skipIf(TEST_CUDA and not SM80OrLater, "_int_mm unavailable")
-    @unittest.skipIf(IS_FBCODE and IS_REMOTE_GPU, "cublas runtime error")
-    @unittest.skipIf(_get_torch_cuda_version() >= (11, 7), "_int_mm unavailable")
+    @skipIf(not PLATFORM_SUPPORTS_INT_MM, "_int_mm unavailable", device_type="cuda")
+    @skipIf(IS_FBCODE and IS_REMOTE_GPU, "cublas runtime error", device_type="cuda")
+    @skipIf(
+        not TEST_WITH_ROCM and _get_torch_cuda_version() >= (13, 0),
+        "xfail on CUDA 13 until cuBLAS adds the supported kernel",
+        device_type="cuda",
+    )
     @skipIfNoDynamoSupport
     def test_out_dtype_inductor_decomp(self, device) -> None:
         def func(x, w):
@@ -246,7 +253,7 @@ def forward(self, x_1, w_1):
 instantiate_device_type_tests(
     TestOutDtypeOpDevice,
     globals(),
-    only_for=("cuda", "xpu"),
+    except_for="cpu",
     allow_xpu=True,
 )
 

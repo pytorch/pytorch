@@ -3,6 +3,7 @@
 #include <ATen/mps/MPSProfiler.h>
 #include <ATen/native/Histogram.h>
 #include <ATen/native/mps/OperationUtils.h>
+#include <c10/util/safe_conv.h>
 
 #ifndef AT_PER_OPERATOR_HEADERS
 #include <ATen/Functions.h>
@@ -93,7 +94,7 @@ void histogramdd_kernel_impl(Tensor& hist_output,
     allTensorsList.push_back(weight.value());
   }
 
-  const auto numThreads = c10::checked_convert<uint32_t>(N, "uint32_t");
+  const auto numThreads = c10::safe_conv<uint32_t>(N, "number of histogram samples");
   const auto hist_sizes = hist_output.sizes();
 
   Tensor counts, thread_histograms;
@@ -169,7 +170,7 @@ static void histc_atomic_kernel_impl(Tensor& hist_output, const TensorList& bin_
   TORCH_INTERNAL_ASSERT(hist_output.numel() + 1 == bin_edges[0].numel());
 
   const int64_t num_bins = hist_output.numel();
-  const auto num_elements = c10::checked_convert<uint32_t>(input.numel(), "uint32_t");
+  const auto num_elements = c10::safe_conv<uint32_t>(input.numel(), "input.numel()");
   Tensor counts = at::zeros({num_bins}, input.options().dtype(kUInt32));
   if (num_elements == 0) {
     hist_output.copy_(counts);
@@ -185,8 +186,8 @@ static void histc_atomic_kernel_impl(Tensor& hist_output, const TensorList& bin_
 
       const NSUInteger max_threadgroup_memory_length =
           std::min<NSUInteger>(kHistcMaxThreadgroupMemoryLength, [device maxThreadgroupMemoryLength]);
-      const bool use_threadgroup =
-          num_bins <= c10::checked_convert<int64_t>(max_threadgroup_memory_length / sizeof(uint), "int64_t");
+      const bool use_threadgroup = num_bins <=
+          c10::safe_conv<int64_t>(max_threadgroup_memory_length / sizeof(uint), "threadgroup histogram capacity");
       const std::string kernel =
           fmt::format("histc_atomic_{}_{}", use_threadgroup ? "threadgroup" : "global", scalarToMetalTypeString(input));
       auto histogramPSO = lib.getPipelineStateForFunc(kernel);
@@ -195,8 +196,9 @@ static void histc_atomic_kernel_impl(Tensor& hist_output, const TensorList& bin_
       mtl_setArgs(computeEncoder, input, counts, input.stride(0), num_elements, num_bins, bin_edges[0]);
 
       if (use_threadgroup) {
-        const NSUInteger threadgroup_memory_length = at::round_up(
-            c10::checked_convert<NSUInteger>(num_bins, "NSUInteger") * sizeof(uint), kMetalThreadgroupMemoryAlignment);
+        const NSUInteger threadgroup_memory_length =
+            at::round_up(c10::safe_conv<NSUInteger>(num_bins, "number of histogram bins") * sizeof(uint),
+                         kMetalThreadgroupMemoryAlignment);
         const NSUInteger threadgroup_size =
             std::min<NSUInteger>(kHistcThreadsPerThreadgroup, [histogramPSO maxTotalThreadsPerThreadgroup]);
         const NSUInteger threadgroups =
@@ -261,22 +263,11 @@ static void histogramdd_out_mps_template(const Tensor& self,
 }
 } // namespace mps
 
-// TODO: Remove once codegen emits device checks for MPS; it only does so for backends with device guards (CUDA, XPU)
-static void check_same_device(const Tensor& input, const Tensor& hist) {
-  TORCH_CHECK(hist.device() == input.device(),
-              "Expected out tensor to have device ",
-              input.device(),
-              ", but got ",
-              hist.device(),
-              " instead");
-}
-
 static void histogramdd_kernel(const Tensor& self,
                                const std::optional<Tensor>& weight,
                                bool density,
                                Tensor& hist,
                                const TensorList& bin_edges) {
-  check_same_device(self, hist);
   mps::histogramdd_out_mps_template<mps::BINARY_SEARCH>(self, weight, density, hist, bin_edges);
 }
 
@@ -286,7 +277,6 @@ static void histogramdd_linear_kernel(const Tensor& self,
                                       Tensor& hist,
                                       const TensorList& bin_edges,
                                       bool local_search) {
-  check_same_device(self, hist);
   if (local_search) {
     // histogramdd codepath: both hist and bin_edges are eventually returned as output,
     // so we'll keep them consistent. CPU accepts half and bfloat16 here, but MPS

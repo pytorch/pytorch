@@ -2,7 +2,7 @@
 """GPU/toolchain environment setup for Windows manywheel/wheel CD builds.
 
 Mirrors the Linux `.ci/wheel/linux/build_env_setup.py` pattern: install heavy
-toolchain pieces (CUDA, MAGMA, MSVC env via vcvarsall, oneAPI for XPU),
+toolchain pieces (CUDA, MSVC env via vcvarsall, oneAPI for XPU),
 then emit `export KEY=VALUE` lines to the file given by --env-out for the
 parent bash wrapper to source. Without that handoff, the env we configure
 here would die with this process.
@@ -10,7 +10,7 @@ here would die with this process.
 Environment variables expected:
     GPU_ARCH_TYPE      - cpu, cuda, xpu (read from DESIRED_CUDA fallback)
     DESIRED_CUDA       - cpu, cu126, cu128, ..., xpu
-    CUDA_VERSION       - 126, 128, 129, 130, 132, 134 (CUDA builds only)
+    CUDA_VERSION       - 126, 128, 129, 130, 132, 134, 135 (CUDA builds only)
     VSDEVCMD_ARGS      - extra args for vcvarsall.bat (optional)
     VC_YEAR            - 2022 (or 2019)
 """
@@ -27,7 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from _common import download, write_env_exports
 
 
-# The Windows CD workspace: root for tmp_bin/, magma_*/, and the shared
+# The Windows CD workspace: root for tmp_bin/ and the shared
 # internal/*.bat installers. It stays under the general Windows CI dir
 # (.ci/pytorch/windows), matching the legacy `%~dp0` convention the installers'
 # path math relies on, even though this pipeline script now lives in
@@ -39,10 +39,8 @@ WIN_CI_DIR = Path(__file__).resolve().parents[2] / "pytorch" / "windows"
 # build_pytorch.bat + internal/check_deps.bat.
 COMMON_BUILD_ENV: dict[str, str] = {
     "PYTORCH_BINARY_BUILD": "1",
-    "TH_BINARY_BUILD": "1",
     "BUILD_TEST": "0",
     "INSTALL_TEST": "0",
-    "MSSdk": "1",
     "DISTUTILS_USE_SDK": "1",
     # Ninja is forced for Windows builds via cmake.define.CMAKE_GENERATOR in
     # pyproject.toml (single source of truth), so it is not set here.
@@ -73,16 +71,34 @@ TORCH_CUDA_ARCH_LIST_TABLE: dict[str, str] = {
     "130": "7.5;8.0;8.6;9.0;10.0;12.0",
     "132": "7.5;8.0;8.6;9.0;10.0;12.0",
     "134": "7.5;8.0;8.6;9.0;10.0;12.0",
+    "135": "7.5;8.0;8.6;9.0;10.0;12.0",
 }
 
 
-MAGMA_VERSION = "2.5.4"
-MAGMA_URL_TEMPLATE = (
-    "https://s3.amazonaws.com/ossci-windows/magma_{version}_{prefix}_{build_type}.7z"
-)
 SCCACHE_URL = "https://s3.amazonaws.com/ossci-windows/sccache.exe"
 SCCACHE_CL_URL = "https://s3.amazonaws.com/ossci-windows/sccache-cl.exe"
 RANDOMTEMP_URL = "https://github.com/peterjc123/randomtemp-rust/releases/download/v0.4/randomtemp.exe"
+
+
+def later_python_on_runner() -> bool:
+    """True for the second and later Pythons build_all.sh builds on one runner.
+
+    The toolchain those Pythons need was already set up by the first one.
+    """
+    return bool(os.environ.get("SKIP_SETUP_CLEAN"))
+
+
+def download_tool(url: str, dest: Path) -> None:
+    """Download a tool binary, reusing the copy a previous Python fetched.
+
+    The sccache server the first build starts outlives it (SCCACHE_IDLE_TIMEOUT)
+    and keeps its executable open, and Windows refuses to overwrite a running
+    executable, so a later Python must not download it again.
+    """
+    if later_python_on_runner() and dest.is_file():
+        print(f"Reusing {dest}")
+        return
+    download(url, dest)
 
 
 def find_vcvarsall(vc_year: str) -> Path:
@@ -240,31 +256,6 @@ def find_nvtoolsext() -> Path:
     )
 
 
-def install_magma(cuda_prefix: str, build_type: str) -> Path:
-    """Download + extract the pre-built MAGMA archive into WIN_CI_DIR.
-
-    Mirrors the MAGMA block in the legacy build_pytorch.bat. Returns the
-    extracted MAGMA root (set as MAGMA_HOME for the wheel build).
-    """
-    name = f"magma_{cuda_prefix}_{build_type}"
-    archive = WIN_CI_DIR / f"{name}.7z"
-    target = WIN_CI_DIR / name
-    if target.is_dir():
-        # Stale extract from a previous run; clear before re-downloading.
-        subprocess.run(["cmd", "/c", "rmdir", "/s", "/q", str(target)], check=False)
-    if archive.is_file():
-        archive.unlink()
-
-    url = MAGMA_URL_TEMPLATE.format(
-        version=MAGMA_VERSION, prefix=cuda_prefix, build_type=build_type
-    )
-    download(url, archive)
-    subprocess.run(
-        ["7z", "x", "-aoa", str(archive), f"-o{target}"], cwd=WIN_CI_DIR, check=True
-    )
-    return target
-
-
 def setup_sccache(tmp_bin: Path) -> dict[str, str]:
     """Download sccache + sccache-cl and return env wiring host compilation
     through them. Mirrors the USE_SCCACHE!=0 branch of check_opts.bat.
@@ -276,8 +267,8 @@ def setup_sccache(tmp_bin: Path) -> dict[str, str]:
     if os.environ.get("USE_SCCACHE") == "0":
         return {}
     tmp_bin.mkdir(parents=True, exist_ok=True)
-    download(SCCACHE_URL, tmp_bin / "sccache.exe")
-    download(SCCACHE_CL_URL, tmp_bin / "sccache-cl.exe")
+    download_tool(SCCACHE_URL, tmp_bin / "sccache.exe")
+    download_tool(SCCACHE_CL_URL, tmp_bin / "sccache-cl.exe")
     return {
         "SCCACHE_IDLE_TIMEOUT": "1500",
         "CC": "sccache-cl",
@@ -296,7 +287,7 @@ def setup_nvcc_wrapper(tmp_bin: Path, cuda_path: Path) -> dict[str, str]:
     """
     if os.environ.get("USE_SCCACHE") == "0":
         return {}
-    download(RANDOMTEMP_URL, tmp_bin / "randomtemp.exe")
+    download_tool(RANDOMTEMP_URL, tmp_bin / "randomtemp.exe")
     nvcc_bat = tmp_bin / "nvcc.bat"
     randomtemp = tmp_bin / "randomtemp.exe"
     sccache = tmp_bin / "sccache.exe"
@@ -334,7 +325,6 @@ def setup_cuda() -> dict[str, str]:
     install_cuda_toolkit()
     cuda_path = find_cuda_path(dotted)
     nvtools_ext = find_nvtoolsext()
-    magma_home = install_magma(cuda_prefix, build_type)
 
     tmp_bin = WIN_CI_DIR / "tmp_bin"
     sccache_env = setup_sccache(tmp_bin)
@@ -346,7 +336,8 @@ def setup_cuda() -> dict[str, str]:
         "CUDA_PATH": str(cuda_path),
         "TORCH_CUDA_ARCH_LIST": arch_list,
         "NVTOOLSEXT_PATH": str(nvtools_ext),
-        "MAGMA_HOME": str(magma_home),
+        # cuSOLVER and custom kernels have replaced MAGMA in every CUDA linalg op
+        "USE_MAGMA": "0",
         **sccache_env,
         # PATH last so cuda_path/bin layers on top of sccache_env's PATH.
         "PATH": prepend_path(tmp_bin, cuda_path / "bin"),
@@ -440,14 +431,17 @@ def main() -> None:
             "Expected one of: cpu, cuda, xpu."
         )
 
-    # Point CMake at the running Python's Library/ tree so it finds the pip
-    # MKL (mkl-static/mkl-include). Without it, BLAS resolves to Eigen and
-    # torch.backends.mkl.is_available() is False (the smoke test fails on it).
+    # Point CMake at the Library/ tree build_install_deps.py installs the pip
+    # MKL (mkl-static/mkl-include) into: BUILD_DEPS_PREFIX, shared by every
+    # Python build_all.sh builds, else the running Python's prefix. Without it,
+    # BLAS resolves to Eigen and torch.backends.mkl.is_available() is False
+    # (the smoke test fails on it).
     # Prepend rather than assign: the XPU oneAPI vars.bat sets its own
     # CMAKE_PREFIX_PATH, and an earlier assignment was being overwritten by
     # that merge, so XPU silently lost the MKL prefix. cpu/cuda are unaffected
     # since nothing else touches CMAKE_PREFIX_PATH there.
-    mkl_prefix = str(Path(sys.prefix) / "Library")
+    deps_prefix = os.environ.get("BUILD_DEPS_PREFIX") or sys.prefix
+    mkl_prefix = str(Path(deps_prefix) / "Library")
     device_prefix = env_out.get("CMAKE_PREFIX_PATH", "")
     env_out["CMAKE_PREFIX_PATH"] = (
         f"{mkl_prefix};{device_prefix}" if device_prefix else mkl_prefix

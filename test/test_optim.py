@@ -14,7 +14,6 @@ from unittest.mock import patch
 
 from optim.test_lrscheduler import TestLRScheduler  # noqa: F401
 from optim.test_optim import TestDifferentiableOptimizer  # noqa: F401
-from optim.test_swa_utils import TestSWAUtils, TestSWAUtilsGeneric  # noqa: F401
 
 import torch
 from torch.nn import Parameter
@@ -30,6 +29,7 @@ from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     largeTensorTest,
     onlyAccelerator,
+    skipCUDAIfRocm,
     skipMPS,
     TEST_WITH_ROCM,
 )
@@ -43,12 +43,14 @@ from torch.testing._internal.common_optimizers import (
     TensorTracker,
 )
 from torch.testing._internal.common_utils import (
+    decorateIf,
     HardwareClassification,
     markDynamoStrictTest,
     parametrize,
     run_tests,
     serialTest,
     TEST_WITH_TORCHDYNAMO,
+    TEST_XPU,
     TestCase,
 )
 from torch.utils._pytree import tree_leaves, tree_map_only
@@ -849,11 +851,14 @@ class TestOptimRenewed(TestCase):
         flag,
         reduced_precision=False,
         assert_step_dtype=None,
+        grad_scale=None,
     ):
         """
         Given a flag 'fused' or 'foreach', test for parity of optimizer state
         and updated parameters between when the flag is set to True and False
-        for provided optimizer configurations.
+        for provided optimizer configurations. With grad_scale, the flag=True
+        optimizer steps as under a GradScaler: on grads scaled by grad_scale,
+        given grad_scale and found_inf=0.
         """
         if flag not in ("foreach", "fused"):
             raise AssertionError(f"flag must be 'foreach' or 'fused', got {flag!r}")
@@ -861,6 +866,7 @@ class TestOptimRenewed(TestCase):
 
         optim_inputs = optim_info.optim_inputs_func(device=device, dtype=dtype)
         optim_cls = optim_info.optim_cls
+        is_muon = optim_cls.__name__ == "Muon"
         for optim_input in optim_inputs:
             models, optimizers = [], []
             kwargs = deepcopy(optim_input.kwargs)
@@ -875,23 +881,32 @@ class TestOptimRenewed(TestCase):
 
                 torch.manual_seed(1)
                 model = torch.nn.Sequential(
-                    torch.nn.Linear(2, 3),
+                    torch.nn.Linear(2, 3, bias=not is_muon),
                     torch.nn.Sigmoid(),
-                    torch.nn.Linear(3, 1),
+                    torch.nn.Linear(3, 1, bias=not is_muon),
                     torch.nn.Sigmoid(),
                 )
                 model.to(dtype=dtype, device=device)
 
-                # foreach/fused optimizers should be tested with a
-                # zero_size tensor as its last param.
-                # ref: https://github.com/pytorch/pytorch/issues/100701
-                empty_param = torch.empty(
-                    (), device=device, dtype=dtype, requires_grad=True
-                )
-                empty_param.grad = torch.rand_like(empty_param)
-                params = list(model.parameters()) + [empty_param]
+                if is_muon:
+                    # Muon only accepts 2D parameters
+                    params = list(model.parameters())
+                else:
+                    # foreach/fused optimizers should be tested with a
+                    # zero_size tensor as its last param.
+                    # ref: https://github.com/pytorch/pytorch/issues/100701
+                    empty_param = torch.empty(
+                        (), device=device, dtype=dtype, requires_grad=True
+                    )
+                    empty_param.grad = torch.rand_like(empty_param)
+                    params = list(model.parameters()) + [empty_param]
 
                 optimizer = optim_cls(params, **kwargs)
+                if grad_scale is not None and flag_value:
+                    for p in model.parameters():
+                        p.register_hook(lambda g: g * grad_scale)
+                    optimizer.grad_scale = torch.tensor(grad_scale, device=device)
+                    optimizer.found_inf = torch.zeros((), device=device)
                 models.append(model)
                 optimizers.append(optimizer)
 
@@ -906,6 +921,59 @@ class TestOptimRenewed(TestCase):
     )
     def test_foreach_matches_forloop(self, device, dtype, optim_info):
         self._test_derived_optimizers(device, dtype, optim_info, "foreach")
+
+    @parametrize(
+        "shape",
+        [(4, 4), (4,)],
+        name_fn=lambda shape: "factored" if len(shape) > 1 else "unfactored",
+    )
+    def test_adafactor_default_eps1_mixed_dtype_param_group(self, device, shape):
+        # Values are chosen so a wrong eps1 at either clamp site changes the
+        # result, and so the bf16 parameter actually moves (ulp near 1 is 2^-7).
+        # lr=1 and a large d keep the update unclipped.
+        # grad=1e-3 (between fp32 eps and bf16 eps) exercises the final eps1^2
+        # clamp on every variant and both clamps on the fp32 factored path.
+        # grad=5e-2, factored only, makes the bf16 row-mean clamp visible;
+        # at 1e-3 the final bf16 eps clamp would hide a mistake there.
+        def step(param_dtypes, foreach, grad_val, eps=(None, 1e-3)):
+            params = [
+                torch.ones(shape, device=device, dtype=dt, requires_grad=True)
+                for dt in param_dtypes
+            ]
+            for p in params:
+                p.grad = torch.full_like(p, grad_val)
+            torch.optim.Adafactor(
+                params, lr=1.0, d=1e6, eps=eps, foreach=foreach
+            ).step()
+            return {p.dtype: p.detach() for p in params}
+
+        # eps1 defaults to the eps of each param dtype, so sharing a param group
+        # must give the same result as optimizing each dtype on its own.
+        dtypes = (torch.bfloat16, torch.float32)
+        grad_vals = (1e-3, 5e-2) if len(shape) > 1 else (1e-3,)
+        for grad_val in grad_vals:
+            expected = {}
+            for dt in dtypes:
+                expected.update(step([dt], foreach=False, grad_val=grad_val))
+            # The reference for each dtype must change if it gets the other dtype's eps1
+            for dt, other in zip(dtypes, reversed(dtypes), strict=True):
+                wrong_eps = step(
+                    [dt],
+                    foreach=False,
+                    grad_val=grad_val,
+                    eps=(torch.finfo(other).eps, 1e-3),
+                )
+                self.assertNotEqual(wrong_eps[dt], expected[dt])
+
+            for param_dtypes in (
+                [torch.bfloat16, torch.float32],
+                [torch.float32, torch.bfloat16],
+            ):
+                forloop = step(param_dtypes, foreach=False, grad_val=grad_val)
+                foreach = step(param_dtypes, foreach=True, grad_val=grad_val)
+                for dt in param_dtypes:
+                    self.assertEqual(forloop[dt], expected[dt], atol=0, rtol=0)
+                    self.assertEqual(foreach[dt], forloop[dt])
 
     @onlyAccelerator
     @skipMPS
@@ -928,13 +996,12 @@ class TestOptimRenewed(TestCase):
         """
         if impl not in ("foreach", "fused"):
             raise AssertionError(f"impl must be 'foreach' or 'fused', got {impl!r}")
+        device_type = _get_device_type(devices[0])
         if impl == "foreach" and "foreach" not in optim_info.supported_impls:
-            return unittest.skip(
-                f"foreach not supported for {optim_info.optim_cls.__name__}"
-            )
-        elif impl == "fused" and "cuda" not in optim_info.supports_fused_on:
-            return unittest.skip(
-                f"fused not supported for {optim_info.optim_cls.__name__} on cuda"
+            self.skipTest(f"foreach not supported for {optim_info.optim_cls.__name__}")
+        elif impl == "fused" and device_type not in optim_info.supports_fused_on:
+            self.skipTest(
+                f"fused not supported for {optim_info.optim_cls.__name__} on {device_type}"
             )
 
         params = [
@@ -1051,10 +1118,14 @@ class TestOptimRenewed(TestCase):
 
     @onlyAccelerator
     @skipMPS
-    @largeTensorTest("72GB", "cuda")
+    @largeTensorTest("72GB")
     @serialTest()
     @optims(
-        [optim for optim in optim_db if "foreach" in optim.supported_impls],
+        [
+            optim
+            for optim in optim_db
+            if "foreach" in optim.supported_impls and optim.optim_cls.__name__ != "Muon"
+        ],
         dtypes=[torch.float16],
     )
     def test_foreach_large_tensor(self, device, dtype, optim_info):
@@ -1089,6 +1160,32 @@ class TestOptimRenewed(TestCase):
 
     @onlyAccelerator
     @skipMPS
+    @skipCUDAIfRocm(msg="times out on MI350")
+    @largeTensorTest("72GB")
+    @serialTest()
+    @optims(
+        [optim for optim in optim_db if optim.optim_cls is torch.optim.Muon],
+        dtypes=[torch.bfloat16],
+    )
+    def test_foreach_large_tensor_muon(self, device, dtype, optim_info):
+        # Exercise 2**32 elements without crossing INT32_MAX in either dimension.
+        for optim_input in optim_info.optim_inputs_func(device=device):
+            param = torch.zeros((4, 2**30), device=device, dtype=dtype)
+            param.grad = torch.ones_like(param)
+            optimizer = optim_info.optim_cls(
+                [param], foreach=True, **optim_input.kwargs
+            )
+            optimizer.step()
+
+            # Zero weights make a missing update visible even with weight decay.
+            lo, hi = (x.item() for x in torch.aminmax(param))
+            self.assertTrue(math.isfinite(lo), msg=optim_input.desc)
+            self.assertEqual(lo, hi, msg=optim_input.desc)
+            self.assertLess(hi, 0.0, msg=optim_input.desc)
+            del optimizer, param
+
+    @onlyAccelerator
+    @skipMPS
     @optims(
         [optim for optim in optim_db if "foreach" in optim.supported_impls],
         dtypes=[torch.float32],
@@ -1118,10 +1215,10 @@ class TestOptimRenewed(TestCase):
                 import gc
 
                 gc.collect()
-                torch.cuda.reset_peak_memory_stats()
+                torch.accelerator.reset_peak_memory_stats()
                 optimizer.step()
                 gc.collect()
-                max_mems.append(torch.cuda.max_memory_allocated())
+                max_mems.append(torch.accelerator.max_memory_allocated())
 
             st_max_mem, mt_max_mem = max_mems
             intermediate_size = nparams * param.nelement() * param.element_size()
@@ -1178,6 +1275,12 @@ class TestOptimRenewed(TestCase):
             # memory usage to account for this.
             if TEST_WITH_ROCM:
                 expected_max_mem *= 1.02
+            elif TEST_XPU:
+                # XPU has no small buffer optimization either: every
+                # multi_tensor_apply launch packs the tensor address table and
+                # per-work-group chunk map into a single device allocation,
+                # which fits within one 512-byte minimum allocation block here.
+                expected_max_mem += 512
 
             self.assertLessEqual(mt_max_mem, expected_max_mem)
 
@@ -1187,6 +1290,18 @@ class TestOptimRenewed(TestCase):
             torch.bfloat16,
             torch.float16,
         ),
+    )
+    @decorateIf(
+        unittest.skip("Optimizer does not support this device or implementation"),
+        lambda p: _get_device_type(p["device"])
+        not in p["optim_info"].supports_fused_on,
+    )
+    @decorateIf(
+        unittest.skip(
+            "MPS supports only torch.float16, torch.float32 and torch.bfloat16"
+        ),
+        lambda p: _get_device_type(p["device"]) == "mps"
+        and p["dtype"] not in (torch.float16, torch.float32, torch.bfloat16),
     )
     def test_fused_matches_forloop(self, device, dtype, optim_info):
         if _get_device_type(device) not in optim_info.supports_fused_on:
@@ -1202,6 +1317,9 @@ class TestOptimRenewed(TestCase):
                 "MPS supports only torch.float16, torch.float32 and torch.bfloat16"
             )
         self._test_derived_optimizers(device, dtype, optim_info, "fused")
+        self._test_derived_optimizers(
+            device, dtype, optim_info, "fused", grad_scale=1024.0
+        )
 
     # Test vectorization path splits for fused kernels. Ensure the scalar path
     # and vectorized path compute the same thing.
@@ -1214,6 +1332,11 @@ class TestOptimRenewed(TestCase):
     # Vectorized::size() is at most 32 elements (AVX512, bf16/fp16), so 64 tests
     # two full blocks with no remainder, and 65 adds a scalar remainder.
     @parametrize("numel", [64, 65])
+    @decorateIf(
+        unittest.skip("Optimizer does not support this device or implementation"),
+        lambda p: _get_device_type(p["device"])
+        not in p["optim_info"].supports_fused_on,
+    )
     def test_fused_vectorized_block_matches_scalar(
         self, device, dtype, optim_info, numel
     ):
@@ -1252,6 +1375,11 @@ class TestOptimRenewed(TestCase):
         [optim for optim in optim_db if "fused" in optim.supported_impls],
         dtypes=(torch.float32,),
     )
+    @decorateIf(
+        unittest.skip("Optimizer does not support this device or implementation"),
+        lambda p: _get_device_type(p["device"])
+        not in p["optim_info"].supports_fused_on,
+    )
     def test_fused_error_on_params_on_meta(self, device, dtype, optim_info):
         if _get_device_type(device) not in optim_info.supports_fused_on:
             self.skipTest(
@@ -1289,6 +1417,11 @@ class TestOptimRenewed(TestCase):
         [optim for optim in optim_db if "fused" in optim.supported_impls],
         dtypes=[torch.float16],
     )
+    @decorateIf(
+        unittest.skip("Optimizer does not support this device or implementation"),
+        lambda p: _get_device_type(p["device"])
+        not in p["optim_info"].supports_fused_on,
+    )
     def test_fused_large_tensor(self, device, dtype, optim_info):
         if _get_device_type(device) not in optim_info.supports_fused_on:
             self.skipTest(
@@ -1310,11 +1443,15 @@ class TestOptimRenewed(TestCase):
             optim_cls([ref], fused=True, **optim_input.kwargs).step()
             self.assertEqual(params[0][0], ref[0])
 
-    @skipMPS  # MPS fused optimizer does not properly handle found_inf
     @onlyAccelerator
     @optims(
         [optim for optim in optim_db if "fused" in optim.supported_impls],
         dtypes=[torch.float32],
+    )
+    @decorateIf(
+        unittest.skip("Optimizer does not support this device or implementation"),
+        lambda p: _get_device_type(p["device"])
+        not in p["optim_info"].supports_fused_on,
     )
     def test_fused_does_not_step_if_foundinf(self, device, dtype, optim_info):
         if _get_device_type(device) not in optim_info.supports_fused_on:
@@ -1353,6 +1490,20 @@ class TestOptimRenewed(TestCase):
     @optims(
         [optim for optim in optim_db if "fused" in optim.supported_impls],
         dtypes=[torch.float32],
+    )
+    @decorateIf(
+        unittest.skip("Optimizer does not support this device or implementation"),
+        lambda p: p["optim_info"].optim_cls.__name__ in ("SGD", "Adagrad")
+        and p["impl"] == "capturable",
+    )
+    @decorateIf(
+        unittest.skip("Test is only for non-cpu devices"),
+        lambda p: _get_device_type(p["device"]) == "cpu"
+        or (
+            p["impl"] == "fused"
+            and _get_device_type(p["device"]) not in p["optim_info"].supports_fused_on
+        )
+        or (p["impl"] == "capturable" and _get_device_type(p["device"]) == "mps"),
     )
     def test_cpu_load_state_dict(self, device, dtype, impl, optim_info):
         # NOTE: This SIMULATES a fused/capturable optimizer with state moved to CPU, issue 103256
@@ -1799,6 +1950,16 @@ class TestOptimRenewed(TestCase):
     @skipMPS
     @parametrize("impl", ["forloop", "fused", "capturable"])
     @optims(optim_db, dtypes=[torch.float32])
+    @decorateIf(
+        unittest.skip("Optimizer does not support fused"),
+        lambda p: p["impl"] == "fused"
+        and "fused" not in p["optim_info"].supported_impls,
+    )
+    @decorateIf(
+        unittest.skip("Optimizer does not support capturable"),
+        lambda p: p["impl"] == "capturable"
+        and (not p["optim_info"].has_capturable_arg),
+    )
     def test_load_state_dict_preserves_optimizer_state_dtype(
         self, device, dtype, optim_info, impl
     ):
@@ -1874,7 +2035,7 @@ class TestOptimRenewed(TestCase):
 
         def _get_model_and_input_tensor(device, dtype, optim_cls):
             if optim_cls.__name__ == "Muon":
-                # Muon only accepts 2D parameter.
+                # Muon only accepts 2D parameters.
                 model = torch.nn.Linear(10, 4, bias=False)
                 input = torch.rand(10, device=device, dtype=dtype)
             else:
@@ -2574,6 +2735,11 @@ class TestOptimRenewed(TestCase):
             torch.float16,
         ),
     )
+    @decorateIf(
+        unittest.skip("Optimizer does not support this device or implementation"),
+        lambda p: _get_device_type(p["device"])
+        not in p["optim_info"].supports_fused_on,
+    )
     def test_fused_cpu_matches_device(self, device, dtype, optim_info):
         if _get_device_type(device) not in optim_info.supports_fused_on:
             self.skipTest(
@@ -2620,13 +2786,17 @@ class TestOptimRenewed(TestCase):
         [
             o
             for o in optim_db
-            if ("foreach" in o.supported_impls and o.optim_cls.__name__ != "Adafactor")
+            if (
+                "foreach" in o.supported_impls
+                and o.optim_cls.__name__ not in ("Adafactor", "Muon")
+            )
         ],
         dtypes=[torch.float32],
     )
     def test_defaults_changed_to_foreach(self, device, dtype, optim_info):
         # Test that the default implementations for optimizers are changed to foreach
-        # except Adafactor, which defaults to the single tensor impl for memory efficiency.
+        # except Adafactor, which defaults to the single tensor impl for memory efficiency,
+        # and Muon, which defaults to the single tensor impl to give foreach time to bake.
         from torch.optim import Adam, AdamW
 
         optim_cls = optim_info.optim_cls
@@ -2893,8 +3063,9 @@ class TestOptimRenewed(TestCase):
 
     @dtypes(torch.float32, torch.bfloat16)
     @parametrize("nesterov", [False, True])
+    @parametrize("foreach", [False, True])
     def test_muon_orthogonalization_does_not_alias_momentum_buffer(
-        self, device, dtype, nesterov
+        self, device, dtype, nesterov, foreach
     ):
         momentum = 0.9
         param = Parameter(torch.zeros(8, 5, device=device, dtype=dtype))
@@ -2905,6 +3076,7 @@ class TestOptimRenewed(TestCase):
             weight_decay=0,
             momentum=momentum,
             nesterov=nesterov,
+            foreach=foreach,
         )
         expected = torch.zeros_like(param)
         expected.lerp_(param.grad, 1 - momentum)
@@ -3019,8 +3191,9 @@ class TestOptimizerLoadStateDictContext(TestCase):
         self.assertEqual(asyncio.run(load_states()), [torch.float32, torch.bfloat16])
 
 
-instantiate_device_type_tests(TestOptimRenewed, globals(), allow_mps=True)
-instantiate_device_type_tests(TestSWAUtils, globals(), allow_mps=True)
+instantiate_device_type_tests(
+    TestOptimRenewed, globals(), allow_mps=True, allow_xpu=True
+)
 
 
 if __name__ == "__main__":

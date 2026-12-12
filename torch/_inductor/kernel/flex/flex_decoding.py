@@ -29,6 +29,7 @@ from .common import (
     create_num_blocks_fake_generator,
     freeze_irnodes,
     get_fwd_subgraph_outputs,
+    get_gqa_shared_heads,
     load_flex_template,
     maybe_realize,
     set_head_dim_values,
@@ -106,13 +107,12 @@ def _use_flex_decoding(query, kv_indices, value, kernel_options, enable_gqa) -> 
             )
         )
 
-    Hq = query.get_size()[1]
-    Hkv = value.get_size()[1]
-    ratio = FloorDiv(Hq, Hkv)
-
-    pw_of_two = V.graph.sizevars.guard_or_false(
-        sympy.And(sympy.Gt(ratio, 0), sympy.Eq(ratio & (ratio - 1), 0))
+    # Like the batch and head checks above, only take decode for a statically known
+    # GQA ratio; a symbolic one falls back to the main kernel, which guards on it.
+    ratio = V.graph.sizevars.simplify(
+        FloorDiv(query.get_size()[1], value.get_size()[1])
     )
+    pw_of_two = isinstance(ratio, (int, sympy.Integer)) and is_power_of_2(int(ratio))
 
     out = (
         not force_flex
@@ -173,7 +173,7 @@ def get_split_k(B: int, H: int, Mk: int, device: torch.device) -> int:
     return split_k
 
 
-def create_flex_decoding_kernel(*args, **kwargs):
+def create_flex_decoding_kernel(*args, out_dtype: torch.dtype, **kwargs):
     """Flex decode lowering that is optimized for small Q_LEN and GQA packing"""
     (
         query,
@@ -232,7 +232,7 @@ def create_flex_decoding_kernel(*args, **kwargs):
         kernel_options.setdefault("IS_DIVISIBLE", False)
 
     # Calculate GQA head sharing
-    gqa_shared_heads = FloorDiv(Hq, Hkv)
+    gqa_shared_heads = get_gqa_shared_heads(Hq, Hkv)
     if not is_power_of_2(gqa_shared_heads):
         raise ValueError(
             "Number of shared query heads sharing the same KV head must be power of 2. "
@@ -373,6 +373,8 @@ def create_flex_decoding_kernel(*args, **kwargs):
                 cur_kernel_options[k[4:]] = v
             if k.startswith("bwd_"):
                 cur_kernel_options.pop(k)
+        # The decode kernel has no XCC remap.
+        cur_kernel_options.pop("NUM_XCCS", None)
         # Performance tuning
         cur_kernel_options.setdefault(
             "BLOCK_N", min(conf.block_n, SPARSE_KV_BLOCK_SIZE)
@@ -525,7 +527,7 @@ def create_flex_decoding_kernel(*args, **kwargs):
     output = lowerings[aten.sum](buf_ACC, axis=1)
     L_unseq = lowerings[aten.unsqueeze](g_L, 3)
     output = lowerings[aten.div](output, L_unseq)
-    output = lowerings[prims.convert_element_type](output, query.get_dtype())
+    output = lowerings[prims.convert_element_type](output, out_dtype)
 
     return (
         output,

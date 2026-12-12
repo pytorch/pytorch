@@ -10,12 +10,14 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/cuda/PeerToPeerAccess.h>
 #include <c10/cuda/CUDACachingAllocator.h>
+#include <c10/cuda/CUDAFunctions.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/util/ScopeExit.h>
 #include <c10/util/env.h>
 #include <c10/util/error.h>
 
 #include <c10/util/irange.h>
+#include <exception>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -30,6 +32,29 @@
 #endif
 
 namespace c10d::symmetric_memory {
+
+// Shareable handle spellings, so the rendezvous code below can be written once
+// against `use_fabric_handle` instead of once per vendor per handle type.
+#if defined(USE_ROCM)
+#if ROCM_VERSION >= 100000
+using FabricHandleType = hipMemFabricHandle_t;
+constexpr auto kMemHandleTypeFabric = hipMemHandleTypeFabric;
+#else
+// Unreachable below ROCm 10.0, but rendezvous() instantiates both branches of
+// make_peer_alloc_info. None makes the HIP runtime reject it if reached.
+struct FabricHandleType {
+  unsigned char data[64];
+};
+constexpr auto kMemHandleTypeFabric = hipMemHandleTypeNone;
+#endif
+constexpr auto kMemHandleTypePosixFd = hipMemHandleTypePosixFileDescriptor;
+#else
+using FabricHandleType = CUmemFabricHandle;
+#if defined(PYTORCH_C10_DRIVER_API_SUPPORTED)
+constexpr auto kMemHandleTypeFabric = CU_MEM_HANDLE_TYPE_FABRIC;
+constexpr auto kMemHandleTypePosixFd = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
+#endif
+#endif
 
 /* Start of CUDASymmetricMemory implementation */
 
@@ -422,12 +447,6 @@ void* CUDASymmetricMemoryAllocator::alloc(
       "stream. Allocate the buffer with "
       "torch.distributed._symmetric_memory.empty() before starting capture.");
   void* alloc_base = nullptr;
-#if !defined(USE_ROCM) && defined(PYTORCH_C10_DRIVER_API_SUPPORTED)
-  CUmemAllocationProp prop = {};
-  prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
-  prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-  // NOLINTNEXTLINE(bugprone-signed-char-misuse)
-  prop.location.id = device_idx;
   bool has_fabric_support = at::cuda::get_fabric_access(device_idx);
   LOG(INFO) << "CUDASymmetricMemoryAllocator::alloc: has_fabric_support "
             << has_fabric_support;
@@ -436,11 +455,16 @@ void* CUDASymmetricMemoryAllocator::alloc(
         ? Expandable_Segments_Handle_Type::FABRIC_HANDLE
         : Expandable_Segments_Handle_Type::POSIX_FD;
   }
-  if (handle_type_ == Expandable_Segments_Handle_Type::POSIX_FD) {
-    prop.requestedHandleTypes = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
-  } else {
-    prop.requestedHandleTypes = CU_MEM_HANDLE_TYPE_FABRIC;
-  }
+  [[maybe_unused]] const bool use_fabric =
+      handle_type_ == Expandable_Segments_Handle_Type::FABRIC_HANDLE;
+#if !defined(USE_ROCM) && defined(PYTORCH_C10_DRIVER_API_SUPPORTED)
+  CUmemAllocationProp prop = {};
+  prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+  prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+  // NOLINTNEXTLINE(bugprone-signed-char-misuse)
+  prop.location.id = device_idx;
+  prop.requestedHandleTypes =
+      use_fabric ? kMemHandleTypeFabric : kMemHandleTypePosixFd;
 
   auto driver_api = c10::cuda::DriverAPI::get();
   int rdma_flag = 0;
@@ -473,13 +497,15 @@ void* CUDASymmetricMemoryAllocator::alloc(
   });
 
 #elif defined(USE_ROCM)
-  handle_type_ = Expandable_Segments_Handle_Type::POSIX_FD;
   hipMemAllocationProp prop = {};
   prop.type = hipMemAllocationTypePinned;
   prop.location.type = hipMemLocationTypeDevice;
   // NOLINTNEXTLINE(bugprone-signed-char-misuse)
   prop.location.id = device_idx;
-  prop.requestedHandleType = hipMemHandleTypePosixFileDescriptor;
+  // The handle type is fixed at creation: hipMemAllocationProp carries a single
+  // handle type rather than a mask, and ROCm rejects any combined value.
+  prop.requestedHandleType =
+      use_fabric ? kMemHandleTypeFabric : kMemHandleTypePosixFd;
 
   size_t granularity;
   C10_CUDA_CHECK(hipMemGetAllocationGranularity(
@@ -561,6 +587,7 @@ struct RendezvousRequest {
   size_t buffer_offset;
   bool has_multicast_support;
   int clique_id;
+  bool use_fabric_handle;
   char hostname[HOST_NAME_MAX + 1];
 };
 
@@ -606,6 +633,34 @@ void validate_rendezvous_requests(
     TORCH_CHECK(reqs[r].buffer_size == reqs[0].buffer_size);
     TORCH_CHECK(reqs[r].buffer_offset == reqs[0].buffer_offset);
   }
+}
+
+// A rank without fabric access falls back to POSIX fds, and the two handle
+// exchanges are different collectives, so a mixed group would block instead of
+// failing.
+static void validate_handle_type_agreement(
+    const std::vector<RendezvousRequest>& reqs,
+    int world_size) {
+  if (std::all_of(reqs.begin(), reqs.end(), [&](const auto& req) {
+        return req.use_fabric_handle == reqs[0].use_fabric_handle;
+      })) {
+    return;
+  }
+  std::ostringstream oss;
+  oss << "CUDASymmetricMemory::rendezvous: "
+      << "ranks disagree on the memory handle type. "
+      << "All ranks must use fabric handles, or all must use POSIX fds. "
+      << "Per-rank info: ";
+  for (const auto r : c10::irange(world_size)) {
+    if (r > 0) {
+      oss << ", ";
+    }
+    oss << "rank " << r << " (host: " << reqs[r].hostname
+        << ", device: " << reqs[r].device_idx
+        << ", handle: " << (reqs[r].use_fabric_handle ? "fabric" : "posix_fd")
+        << ')';
+  }
+  TORCH_CHECK(false, std::move(oss).str());
 }
 
 // All ranks must be in the same NVLink domain (same clique_id). Detect
@@ -948,13 +1003,11 @@ template <bool use_fabric_handle>
 c10::intrusive_ptr<CUDAPeerAllocInfo> make_peer_alloc_info(
     c10::intrusive_ptr<Block> block,
     const std::string& group_name) {
-#if defined(USE_ROCM)
-  using BlockHandleType = int;
-#else
   using BlockHandleType =
-      std::conditional_t<use_fabric_handle, CUmemFabricHandle, int>;
-#endif
-  BlockHandleType block_handle;
+      std::conditional_t<use_fabric_handle, FabricHandleType, int>;
+  // Value-initialized: ROCm's exporter writes only the leading 16 bytes of the
+  // 64-byte fabric handle, and the whole struct is all-gathered to every rank.
+  BlockHandleType block_handle{};
   c10::cuda::CUDAGuard guard(block->device_idx);
   if constexpr (!use_fabric_handle) {
     LOG(INFO) << "using posix fd to import symmetric memory handles.";
@@ -980,6 +1033,13 @@ c10::intrusive_ptr<CUDAPeerAllocInfo> make_peer_alloc_info(
   // through the process group's NCCL allgather instead.
   bool use_pg = group->hasBackendForDeviceType(c10::DeviceType::CUDA) &&
       group->getBackend(c10::DeviceType::CUDA)->getUsePgForSymmMemRendezvous();
+#if !defined(USE_ROCM) && defined(PYTORCH_C10_DRIVER_API_SUPPORTED)
+  const bool coordinate_failure = !use_pg;
+#else
+  const bool coordinate_failure = false;
+#endif
+  std::vector<c10::intrusive_ptr<AllocationRef>> peer_alloc_refs(
+      coordinate_failure ? world_size : 0);
   std::vector<RendezvousRequest> reqs;
   std::vector<int> pids(world_size);
   std::vector<HandleType> handles(world_size);
@@ -996,14 +1056,13 @@ c10::intrusive_ptr<CUDAPeerAllocInfo> make_peer_alloc_info(
   C10_CUDA_DRIVER_CHECK(driver_api->cuMemExportToShareableHandle_(
       &block_handle,
       block->alloc_ref->handle,
-      use_fabric_handle ? CU_MEM_HANDLE_TYPE_FABRIC
-                        : CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR,
+      use_fabric_handle ? kMemHandleTypeFabric : kMemHandleTypePosixFd,
       0));
 #elif defined(USE_ROCM)
   C10_CUDA_CHECK(hipMemExportToShareableHandle(
       &block_handle,
       block->alloc_ref->handle,
-      hipMemHandleTypePosixFileDescriptor,
+      use_fabric_handle ? kMemHandleTypeFabric : kMemHandleTypePosixFd,
       0));
 #else
   TORCH_CHECK(
@@ -1025,13 +1084,15 @@ c10::intrusive_ptr<CUDAPeerAllocInfo> make_peer_alloc_info(
         .buffer_offset = block->buffer_offset,
         .has_multicast_support =
             device_has_multicast_support(block->device_idx),
-        .clique_id = at::cuda::get_fabric_clique_id(block->device_idx)};
+        .clique_id = at::cuda::get_fabric_clique_id(block->device_idx),
+        .use_fabric_handle = use_fabric_handle};
 
     // Populate hostname field for host identification
     gethostname(local_req.hostname, sizeof(local_req.hostname));
     reqs = use_pg
         ? pg_all_gather(group, block->device_idx, local_req)
         : storeExchange.all_gather(store, rank, world_size, local_req);
+    validate_handle_type_agreement(reqs, world_size);
     validate_nvlink_fabric_support(reqs, world_size);
     validate_rendezvous_requests(reqs, world_size);
 
@@ -1048,61 +1109,127 @@ c10::intrusive_ptr<CUDAPeerAllocInfo> make_peer_alloc_info(
           : storeExchange.all_gather(store, rank, world_size, block_handle);
     }
 
-    for (const auto r : c10::irange(world_size)) {
-      if (r == rank) {
-        // Derive pointers from the allocation base (not the rendezvous ptr,
-        // which may be an interior MemPool pointer): this pai is shared by
-        // every handle on the allocation, and per-handle offsets are applied
-        // separately.
-        handles[r] = block->alloc_ref->handle;
-        signal_pads[r] = block->alloc_ref->ptr;
-        buffers[r] = static_cast<char*>(signal_pads[r]) + block->buffer_offset;
-        continue;
+    auto close_received_handles = c10::make_scope_exit([&]() noexcept {
+      if constexpr (!use_fabric_handle) {
+        if (coordinate_failure) {
+          close_peer_fds(imported_handles, rank, [](int fd) { close(fd); });
+        }
       }
-      // This api imports a GPU memory allocation that was previously exported
-      // as a file descriptor or fabric handle and it returns a memory handle.
+    });
+    std::exception_ptr local_error;
+    try {
+      for (const auto r : c10::irange(world_size)) {
+        if (r == rank) {
+          // Derive pointers from the allocation base (not the rendezvous ptr,
+          // which may be an interior MemPool pointer): this pai is shared by
+          // every handle on the allocation, and per-handle offsets are applied
+          // separately.
+          handles[r] = block->alloc_ref->handle;
+          signal_pads[r] = block->alloc_ref->ptr;
+          buffers[r] = static_cast<char*>(signal_pads[r]) + block->buffer_offset;
+          continue;
+        }
+        // This api imports a GPU memory allocation that was previously exported
+        // as a file descriptor or fabric handle and it returns a memory handle.
 #if !defined(USE_ROCM) && defined(PYTORCH_C10_DRIVER_API_SUPPORTED)
-      // note how in one case it's directly imported_handles[r] and in another
-      // &(imported_handles[r]) so can't do with just type definitions
-      if constexpr (!use_fabric_handle) {
-        C10_CUDA_DRIVER_CHECK_MSG(
-            driver_api->cuMemImportFromShareableHandle_(
-                &handles[r],
-                (void*)(uintptr_t)imported_handles[r],
-                CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR),
-            import_err_msg(rank, r, reqs));
-      } else {
-        C10_CUDA_DRIVER_CHECK_MSG(
-            driver_api->cuMemImportFromShareableHandle_(
-                &handles[r],
-                (void*)&(imported_handles[r]),
-                CU_MEM_HANDLE_TYPE_FABRIC),
-            import_err_msg(rank, r, reqs));
-      }
+        // note how in one case it's directly imported_handles[r] and in another
+        // &(imported_handles[r]) so can't do with just type definitions
+        if constexpr (!use_fabric_handle) {
+          C10_CUDA_DRIVER_CHECK_MSG(
+              driver_api->cuMemImportFromShareableHandle_(
+                  &handles[r],
+                  (void*)(uintptr_t)imported_handles[r],
+                  CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR),
+              import_err_msg(rank, r, reqs));
+        } else {
+          C10_CUDA_DRIVER_CHECK_MSG(
+              driver_api->cuMemImportFromShareableHandle_(
+                  &handles[r],
+                  (void*)&(imported_handles[r]),
+                  CU_MEM_HANDLE_TYPE_FABRIC),
+              import_err_msg(rank, r, reqs));
+        }
 #elif defined(USE_ROCM)
-      C10_CUDA_CHECK(hipMemImportFromShareableHandle(
-          &handles[r],
-#if ROCM_VERSION >= 70100
-          reinterpret_cast<void*>(static_cast<uintptr_t>(imported_handles[r])),
+        // The two handle types differ in calling convention, not just in the
+        // type tag: ROCm dereferences the argument for a fabric handle but
+        // casts it by value for an fd.
+        hipError_t import_err = hipSuccess;
+        if constexpr (use_fabric_handle) {
+          import_err = hipMemImportFromShareableHandle(
+              &handles[r], &imported_handles[r], kMemHandleTypeFabric);
+        } else {
+          import_err = hipMemImportFromShareableHandle(
+              &handles[r],
+              c10::cuda::hipMemImportTakesFdByValue()
+                  ? reinterpret_cast<void*>(
+                        static_cast<uintptr_t>(imported_handles[r]))
+                  : static_cast<void*>(&imported_handles[r]),
+              kMemHandleTypePosixFd);
+        }
+        if (import_err != hipSuccess) {
+          C10_CUDA_CLEAR_ERROR();
+          TORCH_CHECK(
+              false,
+              "hipMemImportFromShareableHandle failed: ",
+              hipGetErrorString(import_err),
+              import_err_msg(rank, r, reqs));
+        }
 #else
-          (void*)(uintptr_t)&(imported_handles[r]),
+        TORCH_CHECK(
+            false,
+            "CUDASymmetricMemory requires PYTORCH_C10_DRIVER_API_SUPPORTED");
 #endif
-          hipMemHandleTypePosixFileDescriptor));
-#else
-      TORCH_CHECK(
-          false,
-          "CUDASymmetricMemory requires PYTORCH_C10_DRIVER_API_SUPPORTED");
+        // Cover the imported handle until a peer owner takes it, including a
+        // failure to allocate that owner after a successful map.
+        auto release_import = [&]() noexcept {
+#if !defined(USE_ROCM) && defined(PYTORCH_C10_DRIVER_API_SUPPORTED)
+          release_unowned_peer(
+              signal_pads[r], handles[r], block->block_size, driver_api);
 #endif
-      // map_block returns the mapped base (== signal pad base); the data buffer
-      // follows at buffer_offset.
-      map_block(
-          &signal_pads[r], handles[r], block->block_size, block->device_idx);
-      buffers[r] = static_cast<char*>(signal_pads[r]) + block->buffer_offset;
-      if constexpr (!use_fabric_handle) {
-        close(imported_handles[r]);
+        };
+        // map_block returns the mapped base (== signal pad base); the data buffer
+        // follows at buffer_offset.
+        auto map_peer = [&]() {
+          map_block(
+              &signal_pads[r], handles[r], block->block_size, block->device_idx);
+        };
+        if (coordinate_failure) {
+          peer_alloc_refs[r] = map_and_own_peer(
+              map_peer,
+              [&]() {
+                return c10::make_intrusive<AllocationRef>(
+                    signal_pads[r],
+                    handles[r],
+                    block->block_size,
+                    block->device_idx);
+              },
+              release_import);
+        } else {
+          map_peer();
+        }
+        buffers[r] = static_cast<char*>(signal_pads[r]) + block->buffer_offset;
+        if constexpr (!use_fabric_handle) {
+          if (!coordinate_failure) {
+            close(imported_handles[r]);
+          }
+        }
       }
+    } catch (...) {
+      if (!coordinate_failure) {
+        throw;
+      }
+      local_error = std::current_exception();
     }
-    if (use_pg) {
+    if (coordinate_failure) {
+      const bool failed =
+          storeExchange.barrier_with_error(store, world_size, local_error);
+      if (failed) {
+        C10_THROW_ERROR(
+            DistStoreError,
+            "SymmetricMemory rendezvous: a peer failed to import, map, or own "
+            "an allocation");
+      }
+    } else if (use_pg) {
       pg_barrier(group, block->device_idx);
     } else {
       storeExchange.barrier(store, rank, world_size);
@@ -1147,9 +1274,13 @@ c10::intrusive_ptr<CUDAPeerAllocInfo> make_peer_alloc_info(
     }
     // signal_pads[r] is peer r's mapped base, i.e. the address AllocationRef
     // unmaps.
-    alloc_refs.push_back(
-        c10::make_intrusive<AllocationRef>(
-            signal_pads[r], handles[r], block->block_size, block->device_idx));
+    if (coordinate_failure) {
+      alloc_refs.push_back(std::move(peer_alloc_refs[r]));
+    } else {
+      alloc_refs.push_back(
+          c10::make_intrusive<AllocationRef>(
+              signal_pads[r], handles[r], block->block_size, block->device_idx));
+    }
   }
 
   // The multicast mapping mirrors the block layout: the signal pad is at the

@@ -1,6 +1,6 @@
 #define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+#include <ATen/MemoryOverlap.h>
 #include <ATen/core/Tensor.h>
-#include <ATen/TensorUtils.h>
 #include <ATen/core/op_registration/adaption.h>
 
 #include <ATen/native/Histogram.h>
@@ -70,67 +70,97 @@ DEFINE_DISPATCH(histogram_select_outer_bin_edges_stub);
 
 namespace {
 
+void histogram_meta_check_dtype(const Tensor& input) {
+    const auto dtype = input.scalar_type();
+    TORCH_CHECK_NOT_IMPLEMENTED(
+        dtype == kDouble || dtype == kFloat || dtype == kHalf || dtype == kBFloat16,
+        "histogramdd not implemented for '", dtype, "'");
+}
+
 /* Checks properties of input tensors input, bins, and weight.
  */
-void histogramdd_check_inputs(const Tensor& input, const TensorList& bins, const std::optional<Tensor>& weight,
-        const char* checked_from = "torch.histogramdd") {
-    TORCH_CHECK(input.dim() >= 2, checked_from, ": input tensor should have at least 2 dimensions, but got ",
+void histogramdd_check_inputs(const Tensor& input, const TensorList& bins, const std::optional<Tensor>& weight) {
+    TORCH_CHECK(input.dim() >= 2, "torch.histogramdd: input tensor should have at least 2 dimensions, but got ",
                 input.dim());
 
-    const int64_t N = input.size(-1);
+    const int64_t N = bins.size();
+    const auto input_dim = input.sym_size(-1);
 
-    TORCH_CHECK(static_cast<int64_t>(bins.size()) == N, checked_from, ": expected ", N, " sequences of bin edges for a ", N,
-                "-dimensional histogram but got ", bins.size());
+    TORCH_SYM_CHECK(input_dim.sym_eq(N), "torch.histogramdd: expected ", input_dim, " sequences of bin edges for a ",
+            input_dim, "-dimensional histogram but got ", bins.size());
 
-    std::optional<Device> common_device = input.device();
+    auto input_dtype = input.dtype();
     for (const auto dim : c10::irange(N)) {
         const Tensor& dim_bins = bins[dim];
-        const auto bins_name = bins.size() == 1 ? "bins" : c10::str("bins[", dim, "]");
-        const TensorArg bins_arg(dim_bins, bins_name.c_str(), 0);
-        // MPS copies bin edges to the input device in its histogram kernel.
-        if (!input.is_mps()) {
-            c10::impl::check_and_update_common_device(common_device, dim_bins, checked_from, bins_name.c_str());
-        }
-        checkScalarType(checked_from, bins_arg, input.scalar_type());
-        checkDim(checked_from, bins_arg, 1);
 
-        const int64_t numel = dim_bins.numel();
-        TORCH_CHECK(numel > 0, checked_from, ": bins tensor should have at least 1 element,",
-                " but got ", numel, " elements in the bins tensor for dimension ", dim);
+        auto bins_dtype = dim_bins.dtype();
+        TORCH_CHECK(input_dtype == bins_dtype, "torch.histogramdd: input tensor and bins tensors should",
+                " have the same dtype, but got input with dtype ", input_dtype,
+                " and bins for dimension ", dim, " with dtype ", bins_dtype);
+
+        const int64_t dim_bins_dim = dim_bins.dim();
+        TORCH_CHECK(dim_bins_dim == 1, "torch.histogramdd: bins tensor should have one dimension,",
+                " but got ", dim_bins_dim, " dimensions in the bins tensor for dimension ", dim);
+
+        const auto numel = dim_bins.sym_numel();
+        TORCH_SYM_CHECK(numel.sym_gt(0), "torch.histogramdd: bins tensor should have at least 1 element,",
+            " but got ", numel, " elements in the bins tensor for dimension ", dim);
     }
 
     if (weight.has_value()) {
-        c10::impl::check_and_update_common_device(common_device, weight, checked_from, "weight");
-        checkScalarType(checked_from, TensorArg(*weight, "weight", 0), input.scalar_type());
-        // A scalar weight is accepted for a single input point.
-        const Tensor normalized_weight = weight->dim() == 0 ? weight->reshape({1}) : *weight;
-        checkSize(checked_from, TensorArg(normalized_weight, "weight", 0),
-                input.sizes().slice(0, input.dim() - 1));
+        // The generated device check skips keyword-only arguments.
+        if (input.is_cuda() || weight->is_cuda()) {
+            std::optional<Device> common_device = input.device();
+            c10::impl::check_and_update_common_device(common_device, weight, "torch.histogramdd", "weight");
+        }
+        TORCH_CHECK(input.dtype() == weight.value().dtype(), "torch.histogramdd: if weight tensor is provided,"
+                " input tensor and weight tensor should have the same dtype, but got input(", input.dtype(), ")",
+                ", and weight(", weight.value().dtype(), ")");
+
+        /* If a weight tensor is provided, we expect its shape to match that of
+         * the input tensor excluding its innermost dimension N.
+         */
+        auto input_sizes = input.sym_sizes().vec();
+        input_sizes.pop_back();
+
+        auto weight_sizes = weight.value().sym_sizes().vec();
+        if (weight_sizes.empty()) {
+            // correctly handle scalars
+            weight_sizes = {1};
+        }
+
+        TORCH_CHECK(input_sizes.size() == weight_sizes.size(),
+            "torch.histogramdd: if weight tensor is provided it should have"
+            " the same shape as the input tensor excluding its innermost dimension, but got input with shape ",
+            input.sym_sizes(), " and weight with shape ", weight.value().sym_sizes());
+        for (const auto dim : c10::irange(input_sizes.size())) {
+            TORCH_SYM_CHECK(input_sizes[dim].sym_eq(weight_sizes[dim]),
+                "torch.histogramdd: if weight tensor is provided it should have"
+                " the same shape as the input tensor excluding its innermost dimension, but got input with shape ",
+                                input.sym_sizes(), " and weight with shape ", weight.value().sym_sizes());
+        }
     }
 }
 
 /* Checks properties of output tensors hist and bin_edges, then resizes them.
  */
 void histogramdd_prepare_out(const Tensor& input, const std::vector<int64_t>& bin_ct,
-        const Tensor& hist, const TensorList& bin_edges, const char* checked_from = "torch.histogramdd") {
-    const int64_t N = input.size(-1);
+        const Tensor& hist, const TensorList& bin_edges) {
+    const int64_t N = bin_ct.size();
 
     TORCH_INTERNAL_ASSERT((int64_t)bin_ct.size() == N);
     TORCH_INTERNAL_ASSERT((int64_t)bin_edges.size() == N);
 
-    std::optional<Device> common_device = input.device();
-    c10::impl::check_and_update_common_device(common_device, hist, checked_from, "hist");
-    checkScalarType(checked_from, TensorArg(hist, "hist", 0), input.scalar_type());
+    TORCH_CHECK(input.dtype() == hist.dtype(), "torch.histogram: input tensor and hist tensor should",
+            " have the same dtype, but got input ", input.dtype(), " and hist ", hist.dtype());
 
     for (const auto dim : c10::irange(N)) {
-        const auto edges_name = bin_edges.size() == 1 ? "bin_edges" : c10::str("bin_edges[", dim, "]");
-        if (!input.is_mps()) {
-            c10::impl::check_and_update_common_device(common_device, bin_edges[dim], checked_from, edges_name.c_str());
-        }
-        checkScalarType(checked_from, TensorArg(bin_edges[dim], edges_name.c_str(), 0), input.scalar_type());
+        TORCH_CHECK(input.dtype() == bin_edges[dim].dtype(), "torch.histogram: input tensor and bin_edges tensor should",
+                " have the same dtype, but got input ", input.dtype(), " and bin_edges ", bin_edges[dim].dtype(),
+                " for dimension ", dim);
 
         TORCH_CHECK(bin_ct[dim] > 0,
-                checked_from, ": bins must be > 0, but got ", bin_ct[dim], " for dimension ", dim);
+                "torch.histogram(): bins must be > 0, but got ", bin_ct[dim], " for dimension ", dim);
 
         at::native::resize_output(bin_edges[dim], bin_ct[dim] + 1);
     }
@@ -139,20 +169,18 @@ void histogramdd_prepare_out(const Tensor& input, const std::vector<int64_t>& bi
 }
 
 void histogramdd_prepare_out(const Tensor& input, TensorList bins,
-        const Tensor& hist, const TensorList& bin_edges, const char* checked_from = "torch.histogramdd") {
+        const Tensor& hist, const TensorList& bin_edges) {
     std::vector<int64_t> bin_ct(bins.size());
     std::transform(bins.begin(), bins.end(), bin_ct.begin(), [](Tensor t) { return t.numel() - 1; });
-    histogramdd_prepare_out(input, bin_ct, hist, bin_edges, checked_from);
+    histogramdd_prepare_out(input, bin_ct, hist, bin_edges);
 }
 
 /* Determines the outermost bin edges. For simplicity when calling into aminmax,
  * assumes that input has already been reshaped to (M, N).
  */
 std::pair<std::vector<double>, std::vector<double>>
-select_outer_bin_edges(const Tensor& input, std::optional<c10::ArrayRef<double>> range,
-        const char* checked_from = "torch.histogramdd") {
+select_outer_bin_edges(const Tensor& input, std::optional<c10::ArrayRef<double>> range, int64_t N) {
     TORCH_INTERNAL_ASSERT(input.dim() == 2, "expected input to have shape (M, N)");
-    const int64_t N = input.size(-1);
 
     // Default ranges for empty input matching numpy.histogram's default
     std::vector<double> leftmost_edges(N, 0.);
@@ -160,7 +188,7 @@ select_outer_bin_edges(const Tensor& input, std::optional<c10::ArrayRef<double>>
 
     if (range.has_value()) {
         // range is specified
-        TORCH_CHECK((int64_t)range.value().size() == 2 * N, checked_from, ": for a ", N, "-dimensional histogram",
+        TORCH_CHECK((int64_t)range.value().size() == 2 * N, "torch.histogramdd: for a ", N, "-dimensional histogram",
                 " range should have ", 2 * N, " elements, but got ", range.value().size());
 
         for (const auto dim : c10::irange(N)) {
@@ -178,10 +206,10 @@ select_outer_bin_edges(const Tensor& input, std::optional<c10::ArrayRef<double>>
         double rightmost_edge = rightmost_edges[dim];
 
         TORCH_CHECK(std::isfinite(leftmost_edge) && std::isfinite(rightmost_edge),
-                checked_from, ": dimension ", dim, "'s range [",
+                "torch.histogramdd: dimension ", dim, "'s range [",
                 leftmost_edge, ", ", rightmost_edge, "] is not finite");
 
-        TORCH_CHECK(leftmost_edge <= rightmost_edge, checked_from, ": min should not exceed max, but got",
+        TORCH_CHECK(leftmost_edge <= rightmost_edge, "torch.histogramdd: min should not exceed max, but got",
                 " min ", leftmost_edge, " max ", rightmost_edge, " for dimension ", dim);
 
         // Expand empty range to match numpy behavior and avoid division by 0 in normalization
@@ -272,13 +300,40 @@ static std::vector<Tensor> allocate_bin_edges_tensors(const Tensor& self) {
     return bin_edges_out;
 }
 
+// Check after resizing: even an initially empty output can alias the input.
+// CUDA writes the edges and zeros the counts before reading the samples.
+static void check_histogram_cuda_out(const Tensor& self, const std::optional<Tensor>& weight,
+        const Tensor& hist, const Tensor& bin_edges, const Tensor& bins = {}) {
+    auto check_overlap = [](const Tensor& a, const Tensor& b) {
+        // For strided views with the same storage, overlap may be indeterminate.
+        TORCH_CHECK(!a.is_alias_of(b) || at::get_overlap_status(a, b) == at::MemOverlapStatus::No,
+                "torch.histogram: unsupported memory overlap with an output tensor");
+    };
+    check_overlap(hist, bin_edges);
+    if (bins.defined()) {
+        check_overlap(hist, bins);
+        if (!bin_edges.is_same(bins)) {
+            check_overlap(bin_edges, bins);
+        }
+    }
+    for (const Tensor* out : {&hist, &bin_edges}) {
+        check_overlap(*out, self);
+        if (weight.has_value()) {
+            check_overlap(*out, *weight);
+        }
+    }
+}
+
 /* Versions of histogramdd in which bins is a Tensor[] defining the sequences of bin edges.
  */
 static Tensor& histogramdd_out(const Tensor& self, TensorList bins,
         const std::optional<Tensor>& weight, bool density,
-        Tensor& hist, TensorList& bin_edges, const char* checked_from = "torch.histogramdd") {
-    histogramdd_check_inputs(self, bins, weight, checked_from);
-    histogramdd_prepare_out(self, bins, hist, bin_edges, checked_from);
+        Tensor& hist, TensorList& bin_edges) {
+    histogramdd_check_inputs(self, bins, weight);
+    histogramdd_prepare_out(self, bins, hist, bin_edges);
+    if (self.is_cuda() && bins.size() == 1) {
+        check_histogram_cuda_out(self, weight, hist, bin_edges[0], bins[0]);
+    }
 
     for (const auto dim : c10::irange(bins.size())) {
         bin_edges[dim].copy_(bins[dim]);
@@ -312,7 +367,7 @@ static std::vector<Tensor>& histogramdd_bin_edges_out(const Tensor& self, IntArr
             static_cast<int64_t>(1), std::multiplies<int64_t>());
     Tensor reshaped_self = self.reshape({ M, N });
 
-    auto outer_bin_edges = select_outer_bin_edges(reshaped_self, range);
+    auto outer_bin_edges = select_outer_bin_edges(reshaped_self, range, N);
 
     const int64_t bin_size = bin_ct.size();
     TORCH_CHECK(
@@ -373,9 +428,50 @@ histogram_out(const Tensor& self, const Tensor& bins,
     TensorList bins_in = bins;
     TensorList bins_out = bin_edges;
 
-    histogramdd_out(reshaped_self, bins_in, reshaped_weight, density, hist, bins_out, "torch.histogram");
+    histogramdd_out(reshaped_self, bins_in, reshaped_weight, density, hist, bins_out);
 
     return std::forward_as_tuple(hist, bin_edges);
+}
+
+std::tuple<Tensor, Tensor>
+histogram_meta(const Tensor& self, const Tensor& bins,
+        const std::optional<Tensor>& weight, bool density) {
+    (void)density;
+    Tensor reshaped_self = self.reshape_symint({ self.sym_numel(), 1 });
+    std::optional<Tensor> reshaped_weight = weight.has_value()
+        ? weight.value().reshape_symint({ weight.value().sym_numel() }) : weight;
+    TensorList bins_in = bins;
+    histogramdd_check_inputs(reshaped_self, bins_in, reshaped_weight);
+    TORCH_SYM_CHECK(bins.sym_numel().sym_gt(1),
+            "torch.histogram(): bins must be > 0, but got ", bins.sym_numel() - 1,
+            " for dimension 0");
+    histogram_meta_check_dtype(self);
+
+    Tensor hist = at::empty_symint({bins.sym_numel() - 1}, self.options(), MemoryFormat::Contiguous);
+    Tensor bin_edges = at::empty_symint({bins.sym_numel()}, bins.options(), MemoryFormat::Contiguous);
+    return std::make_tuple(std::move(hist), std::move(bin_edges));
+}
+
+std::tuple<Tensor, Tensor>
+histogram_bin_ct_meta(const Tensor& self, int64_t bin_ct,
+        std::optional<c10::ArrayRef<double>> range,
+        const std::optional<Tensor>& weight, bool density) {
+    (void)density;
+    Tensor reshaped_self = self.reshape_symint({ self.sym_numel(), 1 });
+    std::optional<Tensor> reshaped_weight = weight.has_value()
+        ? weight.value().reshape_symint({ weight.value().sym_numel() }) : weight;
+
+    Tensor hist = at::empty({0}, self.options(), MemoryFormat::Contiguous);
+    Tensor bin_edges = at::empty({0}, self.options(), MemoryFormat::Contiguous);
+    TensorList bins = bin_edges;
+    histogramdd_prepare_out(reshaped_self, std::vector<int64_t>{bin_ct}, hist, bins);
+    if (range.has_value()) {
+        select_outer_bin_edges(reshaped_self, range, 1);
+    }
+    histogramdd_check_inputs(reshaped_self, bins, reshaped_weight);
+    histogram_meta_check_dtype(self);
+
+    return std::make_tuple(std::move(hist), std::move(bin_edges));
 }
 
 std::tuple<Tensor, Tensor>
@@ -384,6 +480,39 @@ histogram(const Tensor& self, const Tensor& bins,
     Tensor hist = at::empty({0}, self.options(), MemoryFormat::Contiguous);
     Tensor bin_edges = at::empty({0}, bins.options(), MemoryFormat::Contiguous);
     return histogram_out(self, bins, weight, density, hist, bin_edges);
+}
+
+static std::tuple<Tensor&, Tensor&> histogram_resize_meta_outputs(
+        const Tensor& self, const Tensor& hist_meta, const Tensor& bin_edges_meta,
+        Tensor& hist, Tensor& bin_edges) {
+    TORCH_CHECK(self.dtype() == hist.dtype(), "torch.histogram: input tensor and hist tensor should",
+            " have the same dtype, but got input ", self.dtype(), " and hist ", hist.dtype());
+    TORCH_CHECK(self.dtype() == bin_edges.dtype(), "torch.histogram: input tensor and bin_edges tensor should",
+            " have the same dtype, but got input ", self.dtype(), " and bin_edges ", bin_edges.dtype(),
+            " for dimension 0");
+    if (resize_output_check_symint(bin_edges, bin_edges_meta.sym_sizes())) {
+        bin_edges.resize__symint(bin_edges_meta.sym_sizes());
+    }
+    if (resize_output_check_symint(hist, hist_meta.sym_sizes())) {
+        hist.resize__symint(hist_meta.sym_sizes());
+    }
+    return std::forward_as_tuple(hist, bin_edges);
+}
+
+std::tuple<Tensor&, Tensor&>
+histogram_out_meta(const Tensor& self, const Tensor& bins,
+        const std::optional<Tensor>& weight, bool density,
+        Tensor& hist, Tensor& bin_edges) {
+    auto [hist_meta, bin_edges_meta] = histogram_meta(self, bins, weight, density);
+    return histogram_resize_meta_outputs(self, hist_meta, bin_edges_meta, hist, bin_edges);
+}
+
+std::tuple<Tensor&, Tensor&>
+histogram_out_meta(const Tensor& self, int64_t bin_ct, std::optional<c10::ArrayRef<double>> range,
+        const std::optional<Tensor>& weight, bool density,
+        Tensor& hist, Tensor& bin_edges) {
+    auto [hist_meta, bin_edges_meta] = histogram_bin_ct_meta(self, bin_ct, range, weight, density);
+    return histogram_resize_meta_outputs(self, hist_meta, bin_edges_meta, hist, bin_edges);
 }
 
 /* Versions of histogram in which bins is an integer specifying the number of equal-width bins.
@@ -398,11 +527,14 @@ histogram_out(const Tensor& self, int64_t bin_ct, std::optional<c10::ArrayRef<do
     TensorList bins_in = bin_edges;
     TensorList bins_out = bin_edges;
 
-    histogramdd_prepare_out(reshaped_self, std::vector<int64_t>{bin_ct}, hist, bins_out, "torch.histogram");
-    auto outer_bin_edges = select_outer_bin_edges(reshaped_self, range, "torch.histogram");
+    histogramdd_prepare_out(reshaped_self, std::vector<int64_t>{bin_ct}, hist, bins_out);
+    if (self.is_cuda()) {
+        check_histogram_cuda_out(self, weight, hist, bin_edges);
+    }
+    auto outer_bin_edges = select_outer_bin_edges(reshaped_self, range, 1);
     at::linspace_out(bin_edges, outer_bin_edges.first[0], outer_bin_edges.second[0], bin_ct + 1);
 
-    histogramdd_check_inputs(reshaped_self, bins_in, reshaped_weight, "torch.histogram");
+    histogramdd_check_inputs(reshaped_self, bins_in, reshaped_weight);
 
     histogramdd_linear_stub(reshaped_self.device().type(), reshaped_self, reshaped_weight, density, hist, bin_edges, true);
     return std::forward_as_tuple(hist, bin_edges);
@@ -426,12 +558,12 @@ Tensor& histogram_histc_out(const Tensor& self, int64_t bin_ct,
     TensorList bins_in = bin_edges;
     TensorList bins_out = bin_edges;
 
-    histogramdd_prepare_out(reshaped, std::vector<int64_t>{bin_ct}, hist, bins_out, "torch.histc");
+    histogramdd_prepare_out(reshaped, std::vector<int64_t>{bin_ct}, hist, bins_out);
 
     auto outer_bin_edges = histc_select_outer_bin_edges(self, min, max);
     at::linspace_out(bin_edges, outer_bin_edges.first, outer_bin_edges.second, bin_ct + 1);
 
-    histogramdd_check_inputs(reshaped, bins_in, {}, "torch.histc");
+    histogramdd_check_inputs(reshaped, bins_in, {});
 
     histogramdd_linear_stub(reshaped.device().type(), reshaped,
             std::optional<Tensor>(), false, hist, bin_edges, false);

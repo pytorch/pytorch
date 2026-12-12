@@ -98,7 +98,8 @@ template <
     bool inline_bin_edges,
     bool weighted,
     bool shared_histogram,
-    bool integer_counts = false>
+    bool integer_counts = false,
+    typename output_t = scalar_t>
 __global__ C10_LAUNCH_BOUNDS_1(histogram_threads) void histogramdd_cuda_kernel(
     const scalar_t* input,
     int64_t num_samples,
@@ -113,11 +114,11 @@ __global__ C10_LAUNCH_BOUNDS_1(histogram_threads) void histogramdd_cuda_kernel(
 #endif
     const std::conditional_t<inline_bin_edges, HistogramBinEdges<scalar_t>, const scalar_t*> edges,
     const int64_t* edge_offsets,
-    scalar_t* histogram,
+    output_t* histogram,
     index_t num_bins,
     int replicas) {
   extern __shared__ __align__(8) unsigned char shared_memory[];
-  using accumulation_t = std::conditional_t<integer_counts, int32_t, scalar_t>;
+  using accumulation_t = std::conditional_t<integer_counts, int32_t, output_t>;
   accumulation_t* accumulation;
   if constexpr (shared_histogram) {
     auto* shared_hist = reinterpret_cast<accumulation_t*>(shared_memory);
@@ -199,7 +200,7 @@ __global__ C10_LAUNCH_BOUNDS_1(histogram_threads) void histogramdd_cuda_kernel(
         total += shared_hist[replica * num_bins + bin];
       }
       if (total != 0) {
-        gpuAtomicAddNoReturn(histogram + bin, static_cast<scalar_t>(total));
+        gpuAtomicAddNoReturn(histogram + bin, static_cast<output_t>(total));
       }
     }
   }
@@ -213,15 +214,23 @@ void histogramdd_out_cuda_template(
     Tensor& hist,
     const TensorList& bin_edges) {
   const c10::cuda::CUDAGuard device_guard(self.device());
-  globalContext().alertNotDeterministic("histogram_cuda");
+  // Floating-point weights may be added in a different order on each run.
+  if (weight.has_value()) {
+    globalContext().alertNotDeterministic("histogram_cuda");
+  }
 
   const int64_t dimensions = self.size(-1);
   const int64_t num_samples = std::accumulate(
       self.sizes().begin(), self.sizes().end() - 1, int64_t(1), std::multiplies<int64_t>());
   const Tensor input = self.reshape({num_samples, dimensions});
   const Tensor weights = weight.has_value() ? weight->reshape({num_samples}) : Tensor();
-  Tensor histogram = hist.is_contiguous() ? hist : at::empty(hist.sizes(), hist.options());
-  histogram.zero_();
+  // A float32 counter can stop advancing once a bin exceeds 2^24.
+  // Accumulate large unweighted counts exactly, then round only once.
+  const bool wide_counts = !weights.defined() && self.scalar_type() == kFloat &&
+      num_samples > (int64_t{1} << std::numeric_limits<float>::digits);
+  Tensor histogram = hist.is_contiguous() || wide_counts ? hist : at::empty(hist.sizes(), hist.options());
+  Tensor counters = wide_counts ? at::empty(hist.sizes(), hist.options().dtype(kLong)) : histogram;
+  counters.zero_();
 
   AT_DISPATCH_FLOATING_TYPES(self.scalar_type(), "histogram_cuda", [&]() {
     if (dimensions > 0 && num_samples > 0) {
@@ -266,7 +275,7 @@ void histogramdd_out_cuda_template(
 #else
       constexpr bool use_integer_counts = false;
 #endif
-      const auto output_bytes = histogram.numel() * sizeof(scalar_t);
+      const auto output_bytes = counters.nbytes();
       const auto shared_bytes = use_integer_counts ? histogram.numel() * sizeof(int32_t) : output_bytes;
       size_t shared_limit = properties->sharedMemPerBlock;
 #if !defined(USE_ROCM)
@@ -297,11 +306,11 @@ void histogramdd_out_cuda_template(
       const scalar_t* weight_data = weights.defined() ? weights.const_data_ptr<scalar_t>() : nullptr;
       const int64_t weight_stride = weights.defined() ? weights.stride(0) : 0;
       const int64_t* offsets = edge_offsets.defined() ? edge_offsets.const_data_ptr<int64_t>() : nullptr;
-      const bool use_32bit = canUse32BitIndexMath(input) && canUse32BitIndexMath(histogram) &&
+      const bool use_32bit = canUse32BitIndexMath(input) && canUse32BitIndexMath(counters) &&
           edges_use_32bit && (!edges.defined() || canUse32BitIndexMath(edges)) &&
           (!weights.defined() || canUse32BitIndexMath(weights));
       AT_DISPATCH_INDEX_TYPES(use_32bit ? kInt : kLong, "histogram_cuda_index", [&]() {
-        auto launch = [&]<bool one_dimensional, bool inline_bin_edges, bool weighted>() {
+        auto launch = [&]<bool one_dimensional, bool inline_bin_edges, bool weighted, typename output_t = scalar_t>() {
           std::conditional_t<inline_bin_edges, HistogramBinEdges<scalar_t>, const scalar_t*> edge_data;
           if constexpr (inline_bin_edges) {
             edge_data = inline_edges;
@@ -310,7 +319,8 @@ void histogramdd_out_cuda_template(
           }
           if (use_shared) {
             auto shared_launch = [&]<bool integer_counts>() {
-              auto kernel = histogramdd_cuda_kernel<scalar_t, index_t, linear_bins, one_dimensional, inline_bin_edges, weighted, true, integer_counts>;
+              auto kernel = histogramdd_cuda_kernel<scalar_t, index_t, linear_bins, one_dimensional,
+                  inline_bin_edges, weighted, true, integer_counts, output_t>;
 #if !defined(USE_ROCM)
               if (shared_bytes * replicas > properties->sharedMemPerBlock) {
                 C10_CUDA_CHECK(cudaFuncSetAttribute(
@@ -320,7 +330,7 @@ void histogramdd_out_cuda_template(
               kernel<<<blocks, histogram_threads, shared_bytes * replicas, stream>>>(
                   input.const_data_ptr<scalar_t>(), num_samples, dimensions, input.stride(0), input.stride(1),
                   weight_data, weight_stride, edge_data, offsets,
-                  histogram.mutable_data_ptr<scalar_t>(), histogram.numel(), replicas);
+                  counters.mutable_data_ptr<output_t>(), counters.numel(), replicas);
             };
 #if !defined(USE_ROCM)
             if constexpr (!weighted && (one_dimensional || inline_bin_edges)) {
@@ -332,37 +342,42 @@ void histogramdd_out_cuda_template(
 #endif
             shared_launch.template operator()<false>();
           } else {
-            histogramdd_cuda_kernel<scalar_t, index_t, linear_bins, one_dimensional, inline_bin_edges, weighted, false>
+            histogramdd_cuda_kernel<scalar_t, index_t, linear_bins, one_dimensional,
+                inline_bin_edges, weighted, false, false, output_t>
                 <<<blocks, histogram_threads, 0, stream>>>(
                     input.const_data_ptr<scalar_t>(), num_samples, dimensions, input.stride(0), input.stride(1),
                     weight_data, weight_stride, edge_data, offsets,
-                    histogram.mutable_data_ptr<scalar_t>(), histogram.numel(), 1);
+                    counters.mutable_data_ptr<output_t>(), counters.numel(), 1);
+          }
+        };
+        auto dispatch = [&]<bool one_dimensional, bool inline_bin_edges>() {
+          if constexpr (std::is_same_v<scalar_t, float>) {
+            if (wide_counts) {
+              launch.template operator()<one_dimensional, inline_bin_edges, false, int64_t>();
+              return;
+            }
+          }
+          if (weights.defined()) {
+            launch.template operator()<one_dimensional, inline_bin_edges, true>();
+          } else {
+            launch.template operator()<one_dimensional, inline_bin_edges, false>();
           }
         };
         if (dimensions == 1) {
-          if (weights.defined()) {
-            launch.template operator()<true, false, true>();
-          } else {
-            launch.template operator()<true, false, false>();
-          }
+          dispatch.template operator()<true, false>();
         } else if (use_inline_edges) {
-          if (weights.defined()) {
-            launch.template operator()<false, true, true>();
-          } else {
-            launch.template operator()<false, true, false>();
-          }
+          dispatch.template operator()<false, true>();
         } else {
-          if (weights.defined()) {
-            launch.template operator()<false, false, true>();
-          } else {
-            launch.template operator()<false, false, false>();
-          }
+          dispatch.template operator()<false, false>();
         }
       });
       C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
   });
 
+  if (wide_counts) {
+    histogram.copy_(counters);
+  }
   if (density) {
     histogram.div_(histogram.sum());
     for (const auto dim : c10::irange(dimensions)) {
@@ -372,7 +387,7 @@ void histogramdd_out_cuda_template(
       histogram.div_(bin_lengths.reshape(shape));
     }
   }
-  if (!hist.is_contiguous()) {
+  if (!hist.is_same(histogram)) {
     hist.copy_(histogram);
   }
 }

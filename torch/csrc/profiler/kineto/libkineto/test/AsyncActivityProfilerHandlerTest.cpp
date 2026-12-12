@@ -15,7 +15,9 @@
 #include <chrono>
 #include <fstream>
 #include <future>
+#include <memory>
 #include <mutex>
+#include <string_view>
 
 #include "include/Config.h"
 #include "include/libkineto.h"
@@ -43,7 +45,7 @@ using namespace libkineto::test;
 // the buffer-overflow-during-warmup path without needing real CUPTI.
 class MockGpuProfiler : public GenericActivityProfiler {
  public:
-  MockGpuProfiler() : GenericActivityProfiler(/*cpuOnly=*/false) {}
+  MockGpuProfiler() : GenericActivityProfiler(/*hasDeviceToTrace=*/true) {}
 
   void setGpuCollectionStopped(bool stopped) {
     gpuStopped_ = stopped;
@@ -140,7 +142,7 @@ TEST(AsyncActivityProfilerHandler, AsyncTrace) {
       {"CuptiActivityProfiler.cpp", "output_json.cpp"});
   SET_LOG_VERBOSITY_LEVEL(1, log_modules);
 
-  GenericActivityProfiler profiler(/*cpu only*/ true);
+  GenericActivityProfiler profiler(/*hasDeviceToTrace=*/false);
   AsyncActivityProfilerHandler handler(profiler);
 
   auto traceFile = createTempTraceFile("libkineto_test", ".json");
@@ -219,7 +221,7 @@ TEST(AsyncActivityProfilerHandler, AsyncTraceUsingIter) {
               << " warmup iterations = " << warmup_iters
               << " trace iterations = " << trace_iters;
 
-    GenericActivityProfiler profiler(/*cpu only*/ true);
+    GenericActivityProfiler profiler(/*hasDeviceToTrace=*/false);
     AsyncActivityProfilerHandler handler(profiler);
 
     auto traceFile = createTempTraceFile("libkineto_test", ".json");
@@ -301,7 +303,7 @@ TEST(AsyncActivityProfilerHandler, MetadataJsonFormatingTest) {
   setenv("PT_PROFILER_JOB_VERSION", "2", 1);
   setenv("PT_PROFILER_JOB_ATTEMPT_INDEX", "5", 1);
 
-  GenericActivityProfiler profiler(/*cpu only*/ true);
+  GenericActivityProfiler profiler(/*hasDeviceToTrace=*/false);
   AsyncActivityProfilerHandler handler(profiler);
 
   auto traceFile = createTempTraceFile("libkineto_test", ".json");
@@ -377,7 +379,7 @@ TEST(AsyncActivityProfilerHandler, MetadataJsonFormatingTest) {
 #endif // !_WIN32
 
 TEST(AsyncActivityProfilerHandler, Cancel) {
-  GenericActivityProfiler profiler(/*cpu only*/ true);
+  GenericActivityProfiler profiler(/*hasDeviceToTrace=*/false);
   AsyncActivityProfilerHandler handler(profiler);
 
   // Cancel when inactive is a no-op
@@ -427,7 +429,7 @@ TEST(AsyncActivityProfilerHandler, Cancel) {
 TEST(AsyncActivityProfilerHandler, FinalizesPendingTraceOnTeardown) {
   // Destroying a scheduled handler with a collected-but-unprocessed trace must
   // let the profiler loop finalize it, not drop it.
-  GenericActivityProfiler profiler(/*cpu only*/ true);
+  GenericActivityProfiler profiler(/*hasDeviceToTrace=*/false);
 
   auto traceFile = createTempTraceFile("libkineto_test", ".json");
 
@@ -511,7 +513,7 @@ TEST(AsyncActivityProfilerHandler, BufferSizeLimitDuringWarmup) {
 // counting iterations (iterationCount_ == -1) cannot be honored unless it also
 // carries a duration. With no duration it must be dropped, not scheduled.
 TEST(AsyncActivityProfilerHandler, IterationRequestWithoutStepIsRejected) {
-  GenericActivityProfiler profiler(/*cpu only*/ true);
+  GenericActivityProfiler profiler(/*hasDeviceToTrace=*/false);
   AsyncActivityProfilerHandler handler(profiler);
 
   auto traceFile = createTempTraceFile("libkineto_test", ".json");
@@ -542,7 +544,7 @@ TEST(AsyncActivityProfilerHandler, IterationRequestWithoutStepIsRejected) {
 TEST(
     AsyncActivityProfilerHandler,
     IterationRequestWithDurationFallsBackToTimestamp) {
-  GenericActivityProfiler profiler(/*cpu only*/ true);
+  GenericActivityProfiler profiler(/*hasDeviceToTrace=*/false);
   AsyncActivityProfilerHandler handler(profiler);
 
   auto traceFile = createTempTraceFile("libkineto_test", ".json");
@@ -568,7 +570,7 @@ TEST(
 // Only one on-demand request may be pending at a time. A second request that
 // arrives while the first is still pending is dropped.
 TEST(AsyncActivityProfilerHandler, SecondRequestWhilePendingIsRejected) {
-  GenericActivityProfiler profiler(/*cpu only*/ true);
+  GenericActivityProfiler profiler(/*hasDeviceToTrace=*/false);
   AsyncActivityProfilerHandler handler(profiler);
 
   auto acceptedFile = createTempTraceFile("libkineto_test_accepted", ".json");
@@ -612,7 +614,7 @@ TEST(AsyncActivityProfilerHandler, SecondRequestWhilePendingIsRejected) {
 // than entering warmup for a trace that can never start on time. The start time
 // is kept within the max request age so the config still parses.
 TEST(AsyncActivityProfilerHandler, ConfigureRejectsStartTimeInThePast) {
-  GenericActivityProfiler profiler(/*cpu only*/ true);
+  GenericActivityProfiler profiler(/*hasDeviceToTrace=*/false);
   AsyncActivityProfilerHandler handler(profiler);
 
   auto traceFile = createTempTraceFile("libkineto_test", ".json");
@@ -640,7 +642,7 @@ TEST(AsyncActivityProfilerHandler, ConfigureRejectsStartTimeInThePast) {
 // waiting to be processed (RunloopState::ProcessTrace), returning the handler
 // to the idle state.
 TEST(AsyncActivityProfilerHandler, CancelDuringProcessTrace) {
-  GenericActivityProfiler profiler(/*cpu only*/ true);
+  GenericActivityProfiler profiler(/*hasDeviceToTrace=*/false);
   AsyncActivityProfilerHandler handler(profiler);
 
   auto traceFile = createTempTraceFile("libkineto_test", ".json");
@@ -687,7 +689,7 @@ TEST(AsyncActivityProfilerHandler, CancelDuringProcessTrace) {
 TEST(
     AsyncActivityProfilerHandler,
     AcceptConfigIgnoresDisabledActivityProfiler) {
-  GenericActivityProfiler profiler(/*cpu only*/ true);
+  GenericActivityProfiler profiler(/*hasDeviceToTrace=*/false);
   AsyncActivityProfilerHandler handler(profiler);
 
   Config cfg;
@@ -706,7 +708,7 @@ TEST(
 TEST(
     AsyncActivityProfilerHandler,
     AcceptConfigSchedulesEnabledActivityProfiler) {
-  GenericActivityProfiler profiler(/*cpu only*/ true);
+  GenericActivityProfiler profiler(/*hasDeviceToTrace=*/false);
   AsyncActivityProfilerHandler handler(profiler);
 
   auto traceFile = createTempTraceFile("libkineto_test", ".json");
@@ -737,7 +739,7 @@ TEST(
 // collection finishes (the profiler stops the client while collecting the
 // final trace).
 TEST_F(AsyncClientTest, StartsAndStopsClientAroundCollection) {
-  GenericActivityProfiler profiler(/*cpu only*/ true);
+  GenericActivityProfiler profiler(/*hasDeviceToTrace=*/false);
   AsyncActivityProfilerHandler handler(profiler);
 
   auto traceFile = createTempTraceFile("libkineto_test", ".json");
@@ -788,7 +790,7 @@ TEST_F(AsyncClientTest, StartsAndStopsClientAroundCollection) {
 
 // Cancelling an in-progress collection stops the registered client.
 TEST_F(AsyncClientTest, CancelStopsClient) {
-  GenericActivityProfiler profiler(/*cpu only*/ true);
+  GenericActivityProfiler profiler(/*hasDeviceToTrace=*/false);
   AsyncActivityProfilerHandler handler(profiler);
 
   auto traceFile = createTempTraceFile("libkineto_test", ".json");
@@ -819,11 +821,72 @@ TEST_F(AsyncClientTest, CancelStopsClient) {
   EXPECT_EQ(client_.stopCount.load(), 1);
 }
 
+// The GPU tracer keeps its stopped state after a trace ends. A later trace that
+// opts out of GPU tracing must neither be cancelled in warmup nor cut short
+// during collection because of it.
+TEST_F(AsyncClientTest, StaleGpuStopDoesNotEndOptOutTrace) {
+  MockGpuProfiler profiler;
+  AsyncActivityProfilerHandler handler(profiler);
+
+  auto traceFile = createTempTraceFile("libkineto_test", ".json");
+
+  constexpr int kWarmupSecs = 5;
+  constexpr int kDurationSecs = 1;
+  const auto makeConfig = [&](time_point<system_clock> startTime,
+                              std::string_view extra) {
+    auto cfg = std::make_unique<Config>();
+    EXPECT_TRUE(cfg->parse(fmt::format(
+        R"CFG(
+    ACTIVITIES_WARMUP_PERIOD_SECS = {}
+    ACTIVITIES_DURATION_SECS = {}
+    ACTIVITIES_LOG_FILE = {}
+    PROFILE_START_TIME = {}
+    {}
+  )CFG",
+        kWarmupSecs,
+        kDurationSecs,
+        traceFile.path(),
+        duration_cast<milliseconds>(startTime.time_since_epoch()).count(),
+        extra)));
+    return cfg;
+  };
+
+  // A GPU trace runs out of buffers during warmup and is cancelled.
+  auto now = system_clock::now();
+  auto startTime = now + seconds(kWarmupSecs + 1);
+  const auto gpuCfg = makeConfig(startTime, "");
+  handler.configure(*gpuCfg, now);
+  profiler.setGpuCollectionStopped(true);
+  now = startTime;
+  handler.performRunLoopStep(now, now);
+  ASSERT_FALSE(handler.isAsyncActive());
+
+  // The stopped state is still set when the next trace opts out.
+  startTime = now + seconds(kWarmupSecs + 1);
+  const auto cpuCfg = makeConfig(startTime, "DEVICE_TRACING_ENABLED = false");
+  handler.configure(*cpuCfg, now);
+  now = startTime;
+  handler.performRunLoopStep(now, now); // Warmup -> CollectTrace
+  EXPECT_TRUE(handler.isAsyncActive());
+  EXPECT_EQ(client_.startCount.load(), 1);
+
+  // Inside the collection window the trace keeps collecting.
+  handler.performRunLoopStep(now, now);
+  EXPECT_EQ(client_.stopCount.load(), 0);
+
+  // It ends when its window does.
+  const auto afterEnd = startTime + seconds(kDurationSecs + 1);
+  handler.performRunLoopStep(afterEnd, afterEnd);
+  handler.performRunLoopStep(afterEnd, afterEnd);
+  EXPECT_FALSE(handler.isAsyncActive());
+  EXPECT_EQ(client_.stopCount.load(), 1);
+}
+
 // A memory-profiling request drives the client's memory hooks in order and
 // exports to the configured path. This exercises the CollectMemorySnapshot
 // state and memoryProfilerLoop, which run on a background thread.
 TEST_F(AsyncClientTest, MemoryProfileRequestDrivesClientHooks) {
-  GenericActivityProfiler profiler(/*cpu only*/ true);
+  GenericActivityProfiler profiler(/*hasDeviceToTrace=*/false);
 
   auto traceFile = createTempTraceFile("libkineto_test_memory", ".json");
 

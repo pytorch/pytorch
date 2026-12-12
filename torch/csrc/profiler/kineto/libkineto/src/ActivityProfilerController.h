@@ -32,7 +32,9 @@ class Config;
 
 class ActivityProfilerController : public ConfigLoader::ConfigHandler {
  public:
-  explicit ActivityProfilerController(ConfigLoader& configLoader, bool cpuOnly);
+  explicit ActivityProfilerController(
+      ConfigLoader& configLoader,
+      bool hasDeviceToTrace);
   ActivityProfilerController(const ActivityProfilerController&) = delete;
   ActivityProfilerController& operator=(const ActivityProfilerController&) =
       delete;
@@ -70,6 +72,7 @@ class ActivityProfilerController : public ConfigLoader::ConfigHandler {
   // These API are used for Synchronous Tracing.
   void syncPrepareTrace(const Config& config);
   void syncToggleCollectionDynamic(const bool enable);
+  void syncStopCollection();
   void syncStartTrace();
   std::unique_ptr<ActivityTraceInterface> syncStopTrace();
 

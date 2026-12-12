@@ -20,7 +20,7 @@ from torch._inductor.fx_utils import (
     rank_agnostic_device,
     rank_agnostic_passes,
 )
-from torch._inductor.utils import get_gpu_type
+from torch._inductor.utils import _device_is_available, get_gpu_type, GPU_TYPES
 from torch._library.utils import zip_schema
 from torch.fx.experimental.symbolic_shapes import (
     guard_or_false,
@@ -47,6 +47,7 @@ from ..pattern_matcher import (
 )
 from .decompose_mem_bound_mm import check_device
 from .replace_random import replace_random_passes
+from .strided_mm_to_bmm import patterns as strided_mm_to_bmm_patterns
 
 
 PatternMatcherPass = functools.partial(
@@ -60,6 +61,7 @@ aten = torch.ops.aten
 prims = torch.ops.prims
 
 pass_patterns = [
+    strided_mm_to_bmm_patterns,  # before pad_mm (in patterns), which then pads the bmm
     patterns,
     PatternMatcherPass(),
 ]
@@ -92,9 +94,17 @@ def lazy_init(input_device: torch.device | None = None):
     from .misc_patterns import _misc_patterns_init
     from .pad_mm import _pad_mm_init
 
-    _pad_mm_init(input_device)
-    _sfdp_init(input_device)
-    _misc_patterns_init(input_device)
+    if input_device:
+        device = str(input_device)
+    elif any(_device_is_available(gpu) for gpu in GPU_TYPES):
+        # get_gpu_type() falls back to "cuda" when no GPU is available.
+        device = get_gpu_type()
+    else:
+        device = "cpu"
+
+    _pad_mm_init(device)
+    _sfdp_init(device)
+    _misc_patterns_init(device)
 
 
 def remove_no_ops(
@@ -105,6 +115,8 @@ def remove_no_ops(
     """
     Removes operations that are essentially no-ops e.g. (+ 0, - 0, * 1, / 1)
     """
+    from .post_grad import _aliased_by_writing_op
+
     with torch.utils._python_dispatch._disable_current_modes():
         graph = gm.graph
 
@@ -170,6 +182,9 @@ def remove_no_ops(
                         )
                 else:
                     return
+
+            if _aliased_by_writing_op(node, [replacement]):
+                return
 
             node.replace_all_uses_with(replacement)
             replacement.meta.update(node.meta)
@@ -1150,6 +1165,28 @@ def _preserve_scaled_softmax_nonfinite_semantics(scaled, stable, dim, keepdim):
     return torch.where(finite_scaled, stable, original)
 
 
+def _scaled_softmax_needs_nonfinite_guard(inp, other, dtype, is_div):
+    # If other is constant scale and cannot grow |inp| (|other| <= 1 for mul,
+    # >= 1 for div), the stable form reproduces every nan/inf of the original
+    # expression and nonfinite guard is not needed
+    if not isinstance(other, (int, float)):
+        return True
+    val = inp.meta.get("val")
+    if not isinstance(val, torch.Tensor):
+        return True
+    # float8/float4 do not support type promotion and some lack finfo
+    dst = val.dtype if dtype is None else dtype
+    allowed = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+    if val.dtype not in allowed or dst not in allowed:
+        return True
+    if not _is_lossless_fp_widening_cast(val.dtype, dst):
+        return True
+    finfo = torch.finfo(val.dtype)
+    if is_div:
+        return not (1 <= abs(other) <= finfo.max)
+    return not (finfo.tiny <= abs(other) <= 1)
+
+
 def _other_is_broadcasted_in_dim(match):
     # Check that the scaling factor is constant across the reduction dim,
     # so scaling doesn't change which index corresponds to the maximum value
@@ -1188,6 +1225,8 @@ def _other_is_broadcasted_in_dim(match):
 
 
 def mul_softmax_pattern(match: Match, *, inp, other, dim, keepdim, dtype=None):
+    needs_guard = _scaled_softmax_needs_nonfinite_guard(inp, other, dtype, False)
+
     def repl(inp, other):
         scaled = inp * other
         if dtype is not None:
@@ -1205,6 +1244,8 @@ def mul_softmax_pattern(match: Match, *, inp, other, dim, keepdim, dtype=None):
         max_ = torch.amax(inp, dim=dim, keepdim=keepdim)
 
         stable = (inp - max_) * (sign * other)
+        if not needs_guard:
+            return stable
         return _preserve_scaled_softmax_nonfinite_semantics(
             scaled, stable, dim, keepdim
         )
@@ -1217,12 +1258,14 @@ for reverse, to_dtype in itertools.product((False, True), repeat=2):
     register_graph_pattern(
         _partial_softmax_pattern(aten.mul.Tensor, reverse=reverse, to_dtype=to_dtype),
         # pyrefly: ignore [bad-argument-type]
-        pass_dict=pass_patterns[1],
+        pass_dict=pass_patterns[2],
         extra_check=_other_is_broadcasted_in_dim,
     )(mul_softmax_pattern)
 
 
 def div_softmax_pattern(match: Match, *, inp, other, dim, keepdim, dtype=None):
+    needs_guard = _scaled_softmax_needs_nonfinite_guard(inp, other, dtype, True)
+
     def repl(inp, other):
         scaled = inp / other
         if dtype is not None:
@@ -1240,6 +1283,8 @@ def div_softmax_pattern(match: Match, *, inp, other, dim, keepdim, dtype=None):
         max_ = torch.amax(inp, dim=dim, keepdim=keepdim)
 
         stable = (inp - max_) / (sign * other)
+        if not needs_guard:
+            return stable
         return _preserve_scaled_softmax_nonfinite_semantics(
             scaled, stable, dim, keepdim
         )
@@ -1252,7 +1297,7 @@ for to_dtype in (False, True):
     register_graph_pattern(
         _partial_softmax_pattern(aten.div.Tensor, to_dtype=to_dtype),
         # pyrefly: ignore [bad-argument-type]
-        pass_dict=pass_patterns[1],
+        pass_dict=pass_patterns[2],
         extra_check=_other_is_broadcasted_in_dim,
     )(div_softmax_pattern)
 

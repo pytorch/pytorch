@@ -1,3 +1,4 @@
+#include <ATen/core/CachingHostAllocator.h>
 #include <ATen/cuda/MemPool.h>
 
 namespace at::cuda {
@@ -20,7 +21,7 @@ MemPool::MemPool(
     bool is_user_created,
     bool use_on_oom,
     bool no_split)
-    : is_user_created_(is_user_created) {
+    : is_user_created_(is_user_created), allocator_(allocator) {
   if (is_user_created_) {
     id_ = {0, uid_++};
   } else {
@@ -60,11 +61,45 @@ c10::DeviceIndex MemPool::device() {
   return device_;
 }
 
+std::optional<c10::DeviceIndex> MemPool::allocator_device() {
+  if (allocator_) {
+    return device_;
+  }
+  return std::nullopt;
+}
+
+std::shared_ptr<CUDACachingAllocator::CUDAAllocator> MemPool::allocator()
+    const {
+  return allocator_;
+}
+
 MempoolId_t MemPool::graph_pool_handle(bool is_user_created) {
   if (is_user_created) {
     return {0, uid_++};
   }
   return {uuid_++, 0};
+}
+
+HostMemPool::HostMemPool(std::shared_ptr<HostMemPoolAllocator> allocator)
+    : id_(MemPool::graph_pool_handle(true)) {
+  at::getHostAllocator(at::kCUDA)->create_pool(id_, std::move(allocator));
+}
+
+HostMemPool::~HostMemPool() {
+  // release_pool frees the cached blocks, which can fail.
+  try {
+    at::getHostAllocator(at::kCUDA)->release_pool(id_);
+  } catch (const std::exception& e) {
+    TORCH_WARN("Failed to free the cached blocks of a HostMemPool: ", e.what());
+  }
+}
+
+MempoolId_t HostMemPool::id() const {
+  return id_;
+}
+
+int HostMemPool::use_count() const {
+  return at::getHostAllocator(at::kCUDA)->get_pool_use_count(id_);
 }
 
 } // namespace at::cuda
