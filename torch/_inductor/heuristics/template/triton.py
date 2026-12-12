@@ -2850,8 +2850,13 @@ class XPUConfigHeuristic(BaseConfigHeuristic):
         elif head_dim <= 256:
             if head_dim == 64:
                 default_config = FlexBwDConfig(64, 64, 64, 64, 1, 8)
-            elif head_dim == 128:
-                default_config = FlexBwDConfig(64, 64, 64, 64, 1, 8)
+            elif head_dim in (128, 192):
+                # With 8 warps on 64-row blocks, Triton puts every warp on M, so
+                # each warp holds a full copy of a dot's B operand and the kernel
+                # spills heavily. With 16 warps, 8 go on M and 2 on N, and most
+                # of the spill goes away. See
+                # https://github.com/intel/intel-xpu-backend-for-triton/issues/8845
+                default_config = FlexBwDConfig(64, 64, 64, 64, 1, 16)
             else:
                 default_config = FlexBwDConfig(64, 64, 64, 64, 1, 8)
         else:  # modest hardware or extremely large head_dim
