@@ -920,6 +920,117 @@ def helper(x):
         self.assertEqual(reused, live)
         self.assertIn(f"{live} = tl.make_tensor_descriptor(in_out_ptr0", body)
 
+    @inductor_config.patch(
+        {
+            "triton.enable_host_side_tma": False,
+            "triton.codegen_upcast_to_fp32": True,
+        }
+    )
+    def test_native_matmul_dot_zero_padded_descriptor_and_cast(self):
+        ynumel, xnumel, rnumel = (
+            sympy.Integer(64),
+            sympy.Integer(128),
+            sympy.Integer(100),
+        )
+        with self._graph.set_current_device(torch.device("cpu")):
+            kernel = TritonKernel(
+                {"y": ynumel, "x": xnumel, "r0_": rnumel},
+                features=SIMDKernelFeatures([], ynumel * xnumel, rnumel),
+                override_persistent_reduction=False,
+                override_cooperative_reduction=False,
+            )
+        kernel.is_native_matmul = True
+        kernel.inside_reduction = True
+        block_sizes = TritonSymbols.block_sizes
+        a_opts = TensorDescriptorOptions(
+            params=BlockParameters(
+                shape=[ynumel, rnumel],
+                block_shape=[block_sizes[SymT.YBLOCK], block_sizes[SymT.R0_INDEX]],
+                strides=[rnumel, sympy.Integer(1)],
+                offsets=[sympy.Integer(0), sympy.Integer(0)],
+            ),
+            constant_offset=sympy.Integer(0),
+            order=[1, 0],
+            mask_vars=OrderedSet(["r0_mask"]),
+            broadcast_shape=[block_sizes[SymT.YBLOCK], block_sizes[SymT.R0_INDEX]],
+            broadcasting_dims=[False, False],
+            final_shape=[block_sizes[SymT.YBLOCK], block_sizes[SymT.R0_INDEX]],
+            stride_sorter=BlockParameters.IdentityStrideSorter([100, 1], [0, 1]),
+            _boundary_check=[1],
+        )
+        b_opts = TensorDescriptorOptions(
+            params=BlockParameters(
+                shape=[xnumel, rnumel],
+                block_shape=[block_sizes[SymT.XBLOCK], block_sizes[SymT.R0_INDEX]],
+                strides=[rnumel, sympy.Integer(1)],
+                offsets=[sympy.Integer(0), sympy.Integer(0)],
+            ),
+            constant_offset=sympy.Integer(0),
+            order=[1, 0],
+            mask_vars=OrderedSet(["r0_mask"]),
+            broadcast_shape=[block_sizes[SymT.XBLOCK], block_sizes[SymT.R0_INDEX]],
+            broadcasting_dims=[False, False],
+            final_shape=[block_sizes[SymT.XBLOCK], block_sizes[SymT.R0_INDEX]],
+            stride_sorter=BlockParameters.IdentityStrideSorter([100, 1], [0, 1]),
+            _boundary_check=[1],
+        )
+        y_sym = kernel.range_trees[0].symbol()
+        x_sym = kernel.range_trees[1].symbol()
+        r_sym = kernel.range_trees[2].symbol()
+        a_idx = y_sym * rnumel + r_sym
+        b_idx = x_sym * rnumel + r_sym
+
+        with (
+            self._graph.set_current_device(torch.device("cpu")),
+            V.set_kernel_handler(kernel),
+            patch.object(self._graph, "get_dtype", return_value=torch.bfloat16),
+            patch.object(kernel, "indexing", side_effect=[a_opts, b_opts]),
+        ):
+            a_upcast = kernel.load("buf_a", a_idx)
+            b_upcast = kernel.load("buf_b", b_idx)
+            self.assertTrue(a_upcast.zero_padded)
+            self.assertTrue(b_upcast.zero_padded)
+
+            a_bf16 = kernel.cse.generate(
+                kernel.compute,
+                TritonKernelOverrides.to_dtype(
+                    a_upcast, torch.bfloat16, use_compute_types=False
+                ),
+                dtype=torch.bfloat16,
+                shape=a_upcast.shape,
+            )
+            a_bf16.update_on_args("to_dtype", (a_upcast, torch.bfloat16), {})
+            b_bf16 = kernel.cse.generate(
+                kernel.compute,
+                TritonKernelOverrides.to_dtype(
+                    b_upcast, torch.bfloat16, use_compute_types=False
+                ),
+                dtype=torch.bfloat16,
+                shape=b_upcast.shape,
+            )
+            b_bf16.update_on_args("to_dtype", (b_upcast, torch.bfloat16), {})
+            self.assertTrue(a_bf16.zero_padded)
+            self.assertTrue(b_bf16.zero_padded)
+
+            dot_direct = TritonKernelOverrides.dot(a_bf16, b_bf16)
+            compute_direct = kernel.compute.getvalue()
+            self.assertNotIn("tl.where(", compute_direct)
+            self.assertNotIn("tl.broadcast_to(", compute_direct)
+            self.assertIn("tl.trans(", compute_direct)
+            self.assertIn("tl.dot(", dot_direct)
+
+            b_shifted = kernel.cse.generate(
+                kernel.compute,
+                TritonKernelOverrides.add(b_bf16, 1.0),
+                dtype=torch.bfloat16,
+                shape=b_bf16.shape,
+            )
+            b_shifted.update_on_args("add", (b_bf16, 1.0), {})
+            self.assertFalse(b_shifted.zero_padded)
+
+            TritonKernelOverrides.dot(a_bf16, b_shifted)
+            self.assertEqual(kernel.compute.getvalue().count("tl.where("), 1)
+
     @parametrize(
         "split_size,fixed_config,error",
         (
