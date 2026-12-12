@@ -3571,6 +3571,73 @@ instantiate_device_type_tests(
 )
 
 
+_NEW_METHODS_NO_DEVICE_INIT_SCRIPT = """\
+import os
+import sys
+os.environ["CUDA_VISIBLE_DEVICES"] = ""
+os.environ["HIP_VISIBLE_DEVICES"] = ""
+os.environ["ONEAPI_DEVICE_SELECTOR"] = "opencl:cpu"
+
+# Import numpy before torch to avoid an MKL threading-layer conflict in this
+# subprocess environment.
+import numpy
+import torch
+from torch._subclasses.fake_tensor import (
+    FakeTensorMode,
+    is_fake_tensor,
+    maybe_get_fake_constant,
+)
+
+device = sys.argv[1]
+mod = torch.get_device_module(device)
+
+fake_mode = FakeTensorMode()
+with fake_mode:
+    x = torch.randn(3, device=device)
+    constant = torch.tensor([1.0])
+    moved = constant.to(device=device)
+    placed = torch.ops.prims.device_put.default(constant, torch.device(device))
+
+assert not mod.is_initialized()
+
+new_tensors = [
+    x.new_empty([2, 1], device=f"{device}:0", dtype=torch.float32),
+    x.new_empty_strided([2, 1], [1, 2], device=f"{device}:0", dtype=torch.float32),
+    x.new_full([2, 1], 1.0, device=f"{device}:0", dtype=torch.float32),
+    x.new_ones([2, 1], device=f"{device}:0", dtype=torch.float32),
+    x.new_zeros([2, 1], device=f"{device}:0", dtype=torch.float32),
+    moved,
+    placed,
+]
+
+for y in new_tensors:
+    assert is_fake_tensor(y)
+    assert y.device == torch.device(f"{device}:0")
+    assert y.dtype is torch.float32
+
+assert maybe_get_fake_constant(constant) is not None
+assert maybe_get_fake_constant(moved) is None
+assert maybe_get_fake_constant(placed) is None
+
+assert not mod.is_initialized()
+"""
+
+
+def _check_fake_new_methods_no_device_init(test_case: TestCase, device: str) -> None:
+    # Device visibility must be set before torch is imported, so run the
+    # repro in a subprocess.
+    result = subprocess.run(
+        [sys.executable, "-c", _NEW_METHODS_NO_DEVICE_INIT_SCRIPT, device],
+        capture_output=True,
+        timeout=60,
+    )
+    test_case.assertEqual(
+        result.returncode,
+        0,
+        msg=lambda msg: f"{msg}\nsubprocess failed:\n{result.stderr.decode()}",
+    )
+
+
 class TestFakeTensorCUDA(TestCase):
     """TestFakeTensor cases that need CUDA hardware or a CUDA build."""
 
@@ -3803,68 +3870,21 @@ for t in threads:
 
     @unittest.skipIf(not torch.cuda._is_compiled(), "requires CUDA-compiled PyTorch")
     def test_cuda_fake_tensor_new_methods_no_device_init(self):
-        # Device visibility must be set before torch is imported, so run the
-        # repro in a subprocess.
-
-        script = """\
-import os
-os.environ["CUDA_VISIBLE_DEVICES"] = ""
-os.environ["HIP_VISIBLE_DEVICES"] = ""
-
-# Import numpy before torch to avoid an MKL threading-layer conflict in this
-# subprocess environment.
-import numpy
-import torch
-from torch._subclasses.fake_tensor import (
-    FakeTensorMode,
-    is_fake_tensor,
-    maybe_get_fake_constant,
-)
-
-fake_mode = FakeTensorMode()
-with fake_mode:
-    x = torch.randn(3, device="cuda")
-    constant = torch.tensor([1.0])
-    moved = constant.to(device="cuda")
-    placed = torch.ops.prims.device_put.default(constant, torch.device("cuda"))
-
-assert not torch.cuda.is_initialized()
-
-new_tensors = [
-    x.new_empty([2, 1], device="cuda:0", dtype=torch.float32),
-    x.new_empty_strided([2, 1], [1, 2], device="cuda:0", dtype=torch.float32),
-    x.new_full([2, 1], 1.0, device="cuda:0", dtype=torch.float32),
-    x.new_ones([2, 1], device="cuda:0", dtype=torch.float32),
-    x.new_zeros([2, 1], device="cuda:0", dtype=torch.float32),
-    moved,
-    placed,
-]
-
-for y in new_tensors:
-    assert is_fake_tensor(y)
-    assert y.device == torch.device("cuda:0")
-    assert y.dtype is torch.float32
-
-assert maybe_get_fake_constant(constant) is not None
-assert maybe_get_fake_constant(moved) is None
-assert maybe_get_fake_constant(placed) is None
-
-assert not torch.cuda.is_initialized()
-"""
-        result = subprocess.run(
-            [sys.executable, "-c", script],
-            capture_output=True,
-            timeout=60,
-        )
-        self.assertEqual(
-            result.returncode,
-            0,
-            msg=lambda msg: f"{msg}\nsubprocess failed:\n{result.stderr.decode()}",
-        )
+        _check_fake_new_methods_no_device_init(self, "cuda")
 
 
 instantiate_parametrized_tests(TestFakeTensorCUDA)
 make_propagate_real_tensors_cls(TestFakeTensorCUDA)
+
+
+class TestFakeTensorXPU(TestCase):
+    """TestFakeTensor cases that need an XPU build."""
+
+    hw_classification = HardwareClassification.XPU
+
+    @unittest.skipIf(not torch.xpu._is_compiled(), "requires XPU-compiled PyTorch")
+    def test_xpu_fake_tensor_new_methods_no_device_init(self):
+        _check_fake_new_methods_no_device_init(self, "xpu")
 
 
 class TestFakeTensorMoveModule(TestCase):
