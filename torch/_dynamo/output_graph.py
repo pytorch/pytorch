@@ -186,6 +186,7 @@ from .utils import (
 from .variables.builder import (
     BackwardStateGraphArg,
     GraphArg,
+    should_materialize_zerotensor,
     SourcelessUserDefinedObjectBuilder,
     TrackedFake,
     VariableBuilder,
@@ -1963,25 +1964,30 @@ class OutputGraph(OutputGraphCommon):
                 elif not is_constant_source(source):
                     install_guard(source.make_guard(GuardBuilder.TENSOR_MATCH))
 
+                materialize = should_materialize_zerotensor(self.root_tx, target)
+                attr_proxy = tracer.create_proxy("get_attr", module_key, (), {})
                 vt = wrap_fx_proxy(
-                    self.root_tx,
-                    tracer.create_proxy("get_attr", module_key, (), {}),
-                    example_value=target,
-                    **options,
+                    self.root_tx, attr_proxy, example_value=target, **options
                 )
 
-                # Track the object so to avoid duplicate registration in case of
-                # different sources pointing to the same tensor object.
-                vt = self.root_tx.output.side_effects.track_object_existing(target, vt)
-
-                if "tensor_dict" in vt.as_proxy().node.meta:
+                if "tensor_dict" in attr_proxy.node.meta:
                     raise AssertionError(
                         "'tensor_dict' already exists in proxy node meta"
                     )
                 # pyrefly: ignore [bad-argument-type]
-                vt.as_proxy().node.meta["tensor_dict"] = _extract_tensor_dict(target)
+                attr_proxy.node.meta["tensor_dict"] = _extract_tensor_dict(target)
 
-                return vt
+                if materialize:
+                    zeros_proxy = tracer.create_proxy(
+                        "call_function", torch.zeros_like, (attr_proxy,), {}
+                    )
+                    vt = wrap_fx_proxy(self.root_tx, zeros_proxy, source=source)
+
+                # Track the object so to avoid duplicate registration in case of
+                # different sources pointing to the same tensor object.
+                return self.root_tx.output.side_effects.track_object_existing(
+                    target, vt
+                )
 
         elif isinstance(target, torch.nn.Module):
             if not isinstance(target, torch.nn.Module):
@@ -3739,6 +3745,8 @@ class OutputGraph(OutputGraphCommon):
                 if (
                     node.op == "get_attr"
                     or (node.op == "call_function" and node.target is operator.getitem)
+                    # e.g. an unused materialization of a ZeroTensor input
+                    or (node.op == "call_function" and node.target is torch.zeros_like)
                     or (
                         node.op == "call_function"
                         and node.target is torch._check

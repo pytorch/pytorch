@@ -9091,6 +9091,161 @@ SavedForBackwardsAOTOutput(idx=5)""",
             ):
                 torch.compile(fn, backend="eager", fullgraph=True)(dual)
 
+    def test_zerotensor_input_materialized(self):
+        # https://github.com/pytorch/pytorch/issues/197067
+        def fn(t):
+            return t[-1] + 10
+
+        def make_zerotensor():
+            x = torch.randn(3, requires_grad=True)
+            z = torch.autograd.grad(torch.sgn(x).sum(), x)[0]
+            self.assertTrue(z._is_zerotensor())
+            return z
+
+        # ZeroTensor first: a later dense input must not reuse the zeros graph.
+        z = make_zerotensor()
+        backend = EagerAndRecordGraphs()
+        opt_fn = torch.compile(fn, backend=backend, fullgraph=True)
+        self.assertEqual(opt_fn(z), fn(z))
+        self.assertIn("zeros_like", backend.graphs[0].code)
+        self.assertEqual(opt_fn(torch.ones(3)), fn(torch.ones(3)))
+        self.assertEqual(len(backend.graphs), 2)
+        self.assertNotIn("zeros_like", backend.graphs[1].code)
+
+        torch._dynamo.reset()
+        inductor_fn = torch.compile(fn, backend="inductor", fullgraph=True)
+        self.assertEqual(inductor_fn(z), fn(z))
+
+        torch._dynamo.reset()
+        z = make_zerotensor()
+        torch._dynamo.mark_static_address(z, guard=True)
+        inductor_fn = torch.compile(fn, backend="inductor", fullgraph=True)
+        self.assertEqual(inductor_fn(z), fn(z))
+
+        torch._dynamo.reset()
+        free_z = make_zerotensor()
+
+        def free_fn():
+            return free_z[-1] + 10
+
+        with torch._dynamo.config.patch(install_free_tensors=True):
+            inductor_fn = torch.compile(free_fn, backend="inductor", fullgraph=True)
+            self.assertEqual(inductor_fn(), free_fn())
+
+    def test_zerotensor_unused_materialization_removed(self):
+        # The unused zeros_like is removed, so the backend is not called.
+        cnt = torch._dynamo.testing.CompileCounter()
+        # Not t.shape[0]: a symbolic size is a graph output under dynamic shapes.
+        opt_fn = torch.compile(lambda t: t.dim(), backend=cnt)
+        self.assertEqual(opt_fn(torch._efficientzerotensor(3)), 1)
+        self.assertEqual(cnt.frame_count, 0)
+
+    def test_zerotensor_optimizer_grad_guarded(self):
+        # Optimizer grads are normally guarded with NOT_NONE_MATCH only.
+        p = torch.nn.Parameter(torch.ones(3))
+        opt = torch.optim.SGD([p], lr=1.0)
+        step = torch.compile(opt.step, backend="eager")
+        p.grad = torch._efficientzerotensor(3)
+        step()
+        self.assertEqual(p, torch.ones(3))
+        p.grad = torch.ones(3)
+        step()
+        self.assertEqual(p, torch.zeros(3))
+
+    @parametrize("legacy_capture", [True, False])
+    def test_zerotensor_input_strict_export(self, legacy_capture):
+        class M(torch.nn.Module):
+            def forward(self, t):
+                return t + 10
+
+        z = torch._efficientzerotensor(3)
+        with torch._export.config.patch(use_legacy_dynamo_graph_capture=legacy_capture):
+            ep = torch.export.export(M(), (z,), strict=True)
+        self.assertEqual(ep.module()(torch.ones(3)), torch.full((3,), 11.0))
+
+    def test_zerotensor_input_requires_grad_or_subclass_graph_breaks(self):
+        class MyTensor(torch.Tensor):
+            pass
+
+        def fn(t):
+            return (t * 2).sum()
+
+        z = torch._efficientzerotensor(3).requires_grad_()
+        cnt = torch._dynamo.testing.CompileCounter()
+        out = torch.compile(fn, backend=cnt)(z)
+        self.assertEqual(cnt.frame_count, 0)
+        out.backward()
+        self.assertEqual(z.grad, torch.full((3,), 2.0))
+
+        for t in (z, torch._efficientzerotensor(3).as_subclass(MyTensor)):
+            torch._dynamo.reset()
+            with self.assertRaisesRegex(torch._dynamo.exc.Unsupported, "ZeroTensor"):
+                torch.compile(fn, backend="eager", fullgraph=True)(t)
+
+    @parametrize("requires_grad", [True, False])
+    def test_zerotensor_parameter_graph_breaks(self, requires_grad):
+        # parameters() on a specialized module skips VariableBuilder.wrap_tensor.
+        class M(torch.nn.Module):
+            torchdynamo_force_dynamic = False
+
+            def __init__(self):
+                super().__init__()
+                z = torch._efficientzerotensor(3)
+                self.p = torch.nn.Parameter(z, requires_grad=requires_grad)
+
+            def forward(self, x):
+                for p in self.parameters():
+                    x = x + p * 2 + isinstance(p, torch.nn.Parameter)
+                return x.sum()
+
+        m = M()
+        self.assertTrue(m.p._is_zerotensor())
+        with self.assertRaisesRegex(torch._dynamo.exc.Unsupported, "ZeroTensor"):
+            torch.compile(m, backend="eager", fullgraph=True)(torch.ones(3))
+
+        torch._dynamo.reset()
+        out = torch.compile(m, backend="eager")(torch.ones(3))
+        self.assertEqual(out, torch.tensor(6.0))
+        if requires_grad:
+            out.backward()
+            self.assertEqual(m.p.grad, torch.full((3,), 2.0))
+
+    def test_zerotensor_module_buffer_setattr(self):
+        # The materialized buffer keeps its source, which attribute mutation needs.
+        class M(torch.nn.Module):
+            torchdynamo_force_dynamic = False
+
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("b", torch._efficientzerotensor(3))
+
+            def forward(self, x):
+                for b in self.buffers():
+                    b.tag = 1
+                    x = x + b
+                return x
+
+        m = M()
+        out = torch.compile(m, backend="eager", fullgraph=True)(torch.ones(3))
+        self.assertEqual(out, torch.ones(3))
+        self.assertEqual(m.b.tag, 1)
+
+    def test_zerotensor_check_skips_torch_function(self):
+        class MyTensor(torch.Tensor):
+            @classmethod
+            def __torch_function__(cls, func, types, args=(), kwargs=None):
+                if func is torch.Tensor._is_zerotensor:
+                    return NotImplemented
+                with torch._C.DisableTorchFunctionSubclass():
+                    return func(*args, **(kwargs or {}))
+
+        def fn(t):
+            return t + 1
+
+        t = torch.ones(3).as_subclass(MyTensor)
+        out = torch.compile(fn, backend="eager", fullgraph=True)(t)
+        self.assertEqual(out, torch.full((3,), 2.0))
+
     def test_swap_tensors_after_discarded_attempt(self):
         # Issue #186796: a discarded restart/skip attempt fakifies the real
         # params and builds guards on them, leaving weakrefs on the real params

@@ -5330,6 +5330,18 @@
       ]
     }
   ],
+  "GB4726": [
+    {
+      "Gb_type": "ZeroTensor that requires grad or is a tensor subclass",
+      "Context": "type: {type(value)}; requires_grad: {value.requires_grad}",
+      "Explanation": "torch.compile replaces a ZeroTensor with dense zeros in the graph, which would drop requires_grad and the tensor subclass.",
+      "Hints": [
+        "Call `.clone()` on the tensor before it reaches the compiled code.",
+        "For a module parameter, replace it with a Parameter of the clone.",
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
   "GB2473": [
     {
       "Gb_type": "torch.cuda.use_mem_pool graph break",
