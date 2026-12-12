@@ -3049,20 +3049,6 @@ class InstructionTranslatorBase(
         # 2) except CustomException --> UserDefinedExceptionClassVariable
         # 3) except (NotImplementedError, AttributeError) -> TupleVariable
 
-        if not isinstance(
-            expected_exc_types,
-            (
-                BuiltinVariable,
-                TupleVariable,
-                UserDefinedExceptionClassVariable,
-                UserDefinedExceptionObjectVariable,
-            ),
-        ):
-            exc.raise_type_error(
-                self,
-                "catching classes that do not inherit from BaseException is not allowed",
-            )
-
         if not pyexception_instance_check(exc_instance):
             unimplemented(
                 gb_type="Caught non-Exception value",
@@ -3079,18 +3065,13 @@ class InstructionTranslatorBase(
             ]
 
         for expected_type in expected_types:
-            if not isinstance(
-                expected_type,
-                (
-                    BuiltinVariable,
-                    UserDefinedExceptionObjectVariable,
-                    UserDefinedExceptionClassVariable,
-                ),
-            ):
+            if not pyexception_class_check(expected_type):
                 exc.raise_type_error(
                     self,
                     "catching classes that do not inherit from BaseException is not allowed",
                 )
+
+        for expected_type in expected_types:
             if pyexception_instance_check(exc_instance) and issubclass(
                 exc_instance.python_type(),
                 expected_type.fn,  # type: ignore[attr-defined]

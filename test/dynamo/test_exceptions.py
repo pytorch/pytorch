@@ -424,13 +424,10 @@ class ExceptionTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(fn(x), opt_fn(x))
 
     def test_except_tuple_with_bad_member_type_error(self):
-        # The raised exception deliberately does not match the tuple's valid
-        # member (ValueError), so the bad member (42) is reached regardless
-        # of match order.
         def fn(x):
             try:
                 try:
-                    raise RuntimeError("v")
+                    raise ValueError("v")
                 except (ValueError, 42):  # noqa: B030
                     pass
             except TypeError as e:
@@ -446,6 +443,34 @@ class ExceptionTests(torch._dynamo.test_case.TestCase):
                 try:
                     raise ValueError("v")
                 except object():
+                    pass
+            except TypeError as e:
+                return x.sin(), str(e)
+
+        x = torch.randn(4)
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(fn(x), opt_fn(x))
+
+    def test_except_exception_instance_type_error(self):
+        def fn(x):
+            try:
+                try:
+                    raise CustomException("v")
+                except CustomException("target"):
+                    pass
+            except TypeError as e:
+                return x.sin(), str(e)
+
+        x = torch.randn(4)
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(fn(x), opt_fn(x))
+
+    def test_except_non_exception_builtin_type_error(self):
+        def fn(x):
+            try:
+                try:
+                    raise ValueError("v")
+                except len:
                     pass
             except TypeError as e:
                 return x.sin(), str(e)
