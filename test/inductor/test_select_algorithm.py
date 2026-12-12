@@ -1,4 +1,5 @@
 # Owner(s): ["module: inductor"]
+import ast
 import contextlib
 import functools
 import re
@@ -1077,6 +1078,15 @@ class TestBenchmarkChoiceFailures(TestCase):
                 self.assertIs(type(failure.__cause__), RuntimeError)
                 timings, bad, good = self._benchmark(failure)
                 self.assertEqual(timings, {bad: float("inf"), good: 1.0})
+
+    @requires_triton()
+    def test_triton_compilation_error_drops_choice(self):
+        # A choice that precompile skipped compiles at benchmark time.
+        from triton.compiler.errors import CompilationError
+
+        error = CompilationError(None, ast.AST(), "Descriptor block shape too small")
+        timings, bad, good = self._benchmark(error)
+        self.assertEqual(timings, {bad: float("inf"), good: 1.0})
 
     def test_worker_fatal_failure_and_broken_pool_reraise(self):
         from torch._inductor.compile_worker.subproc_pool import SubprocException
