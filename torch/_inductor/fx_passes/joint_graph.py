@@ -206,6 +206,13 @@ def remove_no_ops(
                     or (isScalarValue(node.args[0]) and node.args[0] == 0)
                     else 0
                 )
+                if config.strict_signed_zero:
+                    # (-0.0) + 0.0 is +0.0, so x + 0 is not a no-op for floats.
+                    out = node.meta.get("val")
+                    if not isinstance(out, torch.Tensor) or (
+                        out.is_floating_point() or out.is_complex()
+                    ):
+                        continue
                 replacement = node.args[replace_index]
                 if isinstance(replacement, torch.fx.Node):
                     val = replacement.meta.get("val")
