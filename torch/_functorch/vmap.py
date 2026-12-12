@@ -69,14 +69,25 @@ def _validate_and_get_batch_size(
     ]
     if len(batch_sizes) == 0:
         raise ValueError("vmap: Expected at least one Tensor to vmap over")
+
+    def mismatch_msg() -> str:
+        return (
+            f"vmap: Expected all tensors to have the same size in the mapped "
+            f"dimension, got sizes {batch_sizes} for the mapped dimension"
+        )
+
+    if not torch.compiler.is_compiling():
+        if any(size != batch_sizes[0] for size in batch_sizes):
+            raise ValueError(mismatch_msg())
+        return batch_sizes[0]
+
+    # Traced sizes may be unbacked: defer what cannot be decided now.
     from torch.fx.experimental.symbolic_shapes import guard_or_true
 
     for size in batch_sizes[1:]:
         if not guard_or_true(size == batch_sizes[0]):
-            raise ValueError(
-                f"vmap: Expected all tensors to have the same size in the mapped "
-                f"dimension, got sizes {batch_sizes} for the mapped dimension"
-            )
+            raise ValueError(mismatch_msg())
+        # Dynamo needs a message closure over constants only.
         torch._check_value(
             size == batch_sizes[0],
             lambda: (
