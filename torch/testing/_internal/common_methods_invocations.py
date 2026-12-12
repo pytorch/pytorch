@@ -3871,6 +3871,32 @@ class _TestParamsMaxPoolBase:
     def gen_input_params(self):
         yield from product(self._gen_shape(), self._gen_kwargs())
 
+    def gen_sample_params(self):
+        shapes = list(self._gen_shape())
+        batched, unbatched = shapes[0], shapes[-1]
+        kwargs = next(self._gen_kwargs())
+
+        # Keep the overlapping ceil-mode case first for inductor_one_sample.
+        yield batched, kwargs
+        yield batched, {**kwargs, 'return_indices': False}
+        yield batched, {
+            **kwargs,
+            'ceil_mode': False,
+            'padding': self.kwargs['padding'][-1],
+            'dilation': self.kwargs['dilation'][-1],
+        }
+        yield unbatched, {
+            **kwargs,
+            'stride': None,
+            'ceil_mode': False,
+            'return_indices': False,
+        }
+
+        if len(self.shapes) == 4:
+            channels_last = (batched[0], torch.channels_last)
+            yield channels_last, kwargs
+            yield channels_last, {**kwargs, 'return_indices': False}
+
 class _TestParamsMaxPool1d(_TestParamsMaxPoolBase):
     pass
 
@@ -3905,7 +3931,7 @@ class _TestParamsMaxPool3d(_TestParamsMaxPoolBase):
         self.shapes.append([6])
         self.shapes.append([5])
 
-def sample_inputs_max_pool(op_info, device, dtype, requires_grad, **kwargs):
+def sample_inputs_max_pool(op_info, device, dtype, requires_grad, *, exhaustive=True, **kwargs):
     make_arg = partial(make_tensor, device=device, dtype=dtype, requires_grad=False)
 
     params_generator_type_dict = {
@@ -3916,7 +3942,8 @@ def sample_inputs_max_pool(op_info, device, dtype, requires_grad, **kwargs):
     }
 
     params_generator = params_generator_type_dict[op_info.name]()
-    for (shape, memory_format), kwargs in params_generator.gen_input_params():
+    params = params_generator.gen_input_params() if exhaustive else params_generator.gen_sample_params()
+    for (shape, memory_format), kwargs in params:
         arg = make_arg(shape).to(memory_format=memory_format).requires_grad_(requires_grad)
         yield SampleInput(arg, kwargs=kwargs)
 
@@ -17219,7 +17246,8 @@ op_db: list[OpInfo] = [
                             'test_comprehensive', device_type='xpu'),
            ),
            error_inputs_func=error_inputs_max_pool1d,
-           sample_inputs_func=sample_inputs_max_pool),
+           sample_inputs_func=partial(sample_inputs_max_pool, exhaustive=False),
+           reference_inputs_func=sample_inputs_max_pool),
     OpInfo('nn.functional.max_pool2d',
            aten_name='max_pool2d',
            # Runs very slowly on slow gradcheck - alternatively reduce input sizes
@@ -17234,7 +17262,8 @@ op_db: list[OpInfo] = [
            dtypesIfCUDA=floating_types_and(torch.float16, torch.bfloat16),
            dtypesIfMPS=all_types_and(torch.float16, torch.bfloat16, torch.bool),
            error_inputs_func=error_inputs_max_pool2d,
-           sample_inputs_func=sample_inputs_max_pool,
+           sample_inputs_func=partial(sample_inputs_max_pool, exhaustive=False),
+           reference_inputs_func=sample_inputs_max_pool,
            skips=(
                # pytorch/pytorch/pull/182619
                DecorateInfo(unittest.skip("Not implemented"), 'TestDecomp',
@@ -17285,7 +17314,8 @@ op_db: list[OpInfo] = [
            # TODO: investigate nondeterminism
            gradcheck_nondet_tol=GRADCHECK_NONDET_TOL,
            error_inputs_func=error_inputs_max_pool3d,
-           sample_inputs_func=sample_inputs_max_pool),
+           sample_inputs_func=partial(sample_inputs_max_pool, exhaustive=False),
+           reference_inputs_func=sample_inputs_max_pool),
     OpInfo('nn.functional.max_unpool1d',
            aten_name='max_unpool1d',
            supports_autograd=True,
