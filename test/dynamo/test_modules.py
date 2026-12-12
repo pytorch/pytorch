@@ -2525,6 +2525,39 @@ class OptimizedModuleTest(torch._dynamo.test_case.TestCase):
             failures[0],
         )
 
+    def test_partial_monkeypatched_forward_bound_constant_recompile_hint(self):
+        def new_forward(module, *args):
+            return module.lin(args[-1])
+
+        class Layer(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.lin = torch.nn.Linear(2, 2)
+
+        def run(layer, x):
+            return layer(x)
+
+        failures = []
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: failures.append(failure.reason)
+        )(run)
+        layer = Layer()
+        x = torch.randn(2)
+        layer.forward = partial(new_forward, layer, 0)
+        self.assertEqual(compiled(layer, x), run(layer, x))
+        self.assertEqual(failures, [])
+
+        # new_forward ignores the bound constant, so the result is unchanged and
+        # only the bound-constant guard fails.
+        layer.forward = partial(new_forward, layer, 1)
+        self.assertEqual(compiled(layer, x), run(layer, x))
+        self.assertEqual(len(failures), 1)
+        self.assertIn("layer.forward.args[1] == 0", failures[0])
+        self.assertIn(
+            "(HINT: This module's forward was replaced with a functools.partial that binds a constant value. Dynamo guards the bound value, so a partial that binds a different constant recompiles, even when the wrapped function would compute the same result. Reuse the same constant to avoid this.)",
+            failures[0],
+        )
+
     @patch.object(torch._dynamo.config, "skip_nnmodule_hook_guards", False)
     def test_hooks_outer(self):
         class TestModule(torch.nn.Module):
