@@ -1,17 +1,25 @@
 # Owner(s): ["oncall: distributed"]
 
 import contextlib
+import copy
 import itertools
 import sys
 from dataclasses import dataclass
 from typing import Any
 
 import torch
+import torch.nn as nn
 from torch import distributed as dist
 from torch.distributed.fsdp import CPUOffload, FullyShardedDataParallel as FSDP
+from torch.distributed.fsdp._common_utils import clean_tensor_name
 from torch.distributed.fsdp.fully_sharded_data_parallel import (
     BackwardPrefetch,
     ShardingStrategy,
+)
+from torch.nn.parallel import DistributedDataParallel as DDP
+from torch.testing._internal.common_device_type import (
+    instantiate_device_type_tests,
+    onlyAccelerator,
 )
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_fsdp import (
@@ -21,7 +29,7 @@ from torch.testing._internal.common_fsdp import (
     TransformerWithSharedParams,
 )
 from torch.testing._internal.common_utils import (
-    instantiate_parametrized_tests,
+    HardwareClassification,
     parametrize,
     run_tests,
     TEST_WITH_DEV_DBG_ASAN,
@@ -38,8 +46,6 @@ if TEST_WITH_DEV_DBG_ASAN:
         file=sys.stderr,
     )
     sys.exit(0)
-
-device_type = acc.type if (acc := torch.accelerator.current_accelerator()) else "cpu"
 
 
 @dataclass
@@ -84,12 +90,15 @@ class TestGradAcc(FSDPTestContinuous):
     """Tests ``FullyShardedDataParallel``'s gradient accumulation via both its
     ``no_sync()`` context manager and without the context manager."""
 
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @property
     def world_size(self) -> int:
         return 2
 
     def _test_grad_acc(
         self,
+        device_id,
         batch_dim: int,
         configs: list[_GradAccConfig],
         cpu_offload: CPUOffload,
@@ -135,7 +144,7 @@ class TestGradAcc(FSDPTestContinuous):
             deterministic=True,
             add_bn=False,  # disable BN since the test uses varying batch sizes
         )
-        device = torch.device(device_type)
+        device = torch.device(device_id).type
         optim = torch.optim.SGD(
             fsdp_model.parameters(),
             lr=0.01,
@@ -231,6 +240,7 @@ class TestGradAcc(FSDPTestContinuous):
             ],
         }
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2)
     @parametrize(
         "configs",
@@ -254,6 +264,7 @@ class TestGradAcc(FSDPTestContinuous):
     @parametrize("use_orig_params", [False, True])
     def test_grad_acc(
         self,
+        device,
         configs: _GradAccConfigs,
         use_orig_params: bool,
     ):
@@ -271,15 +282,18 @@ class TestGradAcc(FSDPTestContinuous):
         self.run_subtests(
             subtest_config,
             self._test_grad_acc,
+            device_id=device,
             batch_dim=1,
             configs=configs.configs,
             use_orig_params=use_orig_params,
         )
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2)
     @parametrize("use_orig_params", [False, True])
     def test_grad_acc_cpu_offload(
         self,
+        device,
         use_orig_params: bool,
     ):
         """
@@ -296,15 +310,18 @@ class TestGradAcc(FSDPTestContinuous):
         self.run_subtests(
             subtest_config,
             self._test_grad_acc,
+            device_id=device,
             batch_dim=1,
             configs=configs.configs,
             use_orig_params=use_orig_params,
         )
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2)
     @parametrize("use_orig_params", [False, True])
     def test_grad_acc_no_sync_skipped_submodule(
         self,
+        device,
         use_orig_params: bool,
     ):
         """
@@ -312,8 +329,6 @@ class TestGradAcc(FSDPTestContinuous):
         receives a gradient during ``no_sync()`` but is skipped in the final
         synchronized microbatch.
         """
-        import copy
-
         class _ConditionalHeadNet(torch.nn.Module):
             def __init__(self):
                 super().__init__()
@@ -328,11 +343,6 @@ class TestGradAcc(FSDPTestContinuous):
                     _ = self.head(h)
                 return h.sum()
 
-        device = (
-            torch.device(device_type, self.rank)
-            if device_type != "cpu"
-            else torch.device("cpu")
-        )
         strategies = [
             ShardingStrategy.FULL_SHARD,
             ShardingStrategy.SHARD_GRAD_OP,
@@ -413,8 +423,198 @@ class TestGradAcc(FSDPTestContinuous):
                             actual, expected, rtol=1e-5, atol=1e-5
                         )
 
+    @onlyAccelerator
+    @skip_if_lt_x_gpu(2)
+    def test_grad_acc_frozen_params(self, device):
+        """
+        Tests gradient accumulation in ``no_sync()`` with frozen and tied frozen
+        parameters under ``use_orig_params=True``, verifying frozen grads stay
+        ``None`` without corrupting accumulated gradients of trainable params.
+        """
+        self.run_subtests(
+            {
+                "sharding_strategy": [
+                    ShardingStrategy.FULL_SHARD,
+                    ShardingStrategy.SHARD_GRAD_OP,
+                    ShardingStrategy.NO_SHARD,
+                ],
+                "freeze_idx": [0, 1],
+            },
+            self._test_grad_acc_frozen_params,
+            device_id=device,
+        )
 
-instantiate_parametrized_tests(TestGradAcc)
+    def _test_grad_acc_frozen_params(
+        self,
+        device_id,
+        sharding_strategy: ShardingStrategy,
+        freeze_idx: int,
+    ):
+        class TiedFrozenNet(nn.Module):
+            def __init__(self, freeze_layer: int) -> None:
+                super().__init__()
+                self.l0 = nn.Linear(4, 4)
+                self.l1 = nn.Linear(4, 4)
+                self.l2 = nn.Linear(4, 4)
+                frozen = self.l0 if freeze_layer == 0 else self.l1
+                self.l2.weight = frozen.weight
+                for p in frozen.parameters():
+                    p.requires_grad = False
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return self.l2(self.l1(self.l0(x)))
+
+        dev_type = torch.device(device_id).type
+        rank_device = torch.device(dev_type, self.rank)
+        torch.manual_seed(0)
+        base = TiedFrozenNet(freeze_idx).to(dev_type)
+        ddp_model = DDP(copy.deepcopy(base), device_ids=[rank_device])
+        fsdp_model = FSDP(
+            copy.deepcopy(base),
+            use_orig_params=True,
+            sharding_strategy=sharding_strategy,
+            device_id=rank_device,
+        )
+
+        inputs = []
+        for step in range(3):
+            torch.manual_seed(100 * self.rank + step)
+            inputs.append(torch.randn(2, 4, device=dev_type))
+
+        with ddp_model.no_sync():
+            ddp_model(inputs[0]).sum().backward()
+            ddp_model(inputs[1]).sum().backward()
+        ddp_model(inputs[2]).sum().backward()
+
+        with fsdp_model.no_sync():
+            for mb in range(2):
+                fsdp_model(inputs[mb]).sum().backward()
+                for param in fsdp_model.parameters():
+                    if not param.requires_grad:
+                        self.assertIsNone(param.grad)
+                    else:
+                        self.assertIsNotNone(param.grad)
+                self.assertIsNone(fsdp_model._fsdp_wrapped_module.l2.weight.grad)
+                self.assertFalse(fsdp_model._handle._writeback_orig_params())
+        fsdp_model(inputs[2]).sum().backward()
+
+        with FSDP.summon_full_params(fsdp_model, with_grads=True):
+            for (n1, p1), (n2, p2) in zip(
+                ddp_model.module.named_parameters(),
+                fsdp_model.named_parameters(),
+                strict=True,
+            ):
+                self.assertEqual(n1, clean_tensor_name(n2))
+                if not p2.requires_grad:
+                    self.assertIsNone(p2.grad)
+                else:
+                    self.assertIsNotNone(p2.grad)
+                    self.assertEqual(p1.grad, p2.grad)
+            self.assertIsNone(fsdp_model._fsdp_wrapped_module.l2.weight.grad)
+
+    @onlyAccelerator
+    @skip_if_lt_x_gpu(2)
+    def test_grad_acc_unfreeze_and_writeback_no_sync(self, device):
+        """
+        Tests unfreezing a parameter mid-``no_sync()`` across sharding
+        strategies (verifying stale frozen-step slices are zeroed and
+        ``_is_grad_none_mask`` resets cleanly) and verifies
+        ``_writeback_orig_params`` return values for frozen vs trainable grads.
+        """
+        self.run_subtests(
+            {
+                "sharding_strategy": [
+                    ShardingStrategy.FULL_SHARD,
+                    ShardingStrategy.SHARD_GRAD_OP,
+                    ShardingStrategy.NO_SHARD,
+                ],
+                "freeze_idx": [0, 1],
+            },
+            self._test_grad_acc_unfreeze_and_writeback_no_sync,
+            device_id=device,
+        )
+
+    def _test_grad_acc_unfreeze_and_writeback_no_sync(
+        self,
+        device_id,
+        sharding_strategy: ShardingStrategy,
+        freeze_idx: int,
+    ):
+        dev_type = torch.device(device_id).type
+        rank_device = torch.device(dev_type, self.rank)
+        torch.manual_seed(0)
+        base = nn.Sequential(nn.Linear(3, 5), nn.Linear(5, 3)).to(dev_type)
+        for p in base[freeze_idx].parameters():
+            p.requires_grad = False
+
+        all_inputs = []
+        for r in range(self.world_size):
+            rank_inputs = []
+            for step in range(3):
+                torch.manual_seed(200 * r + step)
+                rank_inputs.append(torch.randn(2, 3, device=dev_type))
+            all_inputs.append(rank_inputs)
+
+        ref_model = copy.deepcopy(base)
+        for r in range(self.world_size):
+            ref_model(all_inputs[r][0]).sum().backward()
+        for p in ref_model[freeze_idx].parameters():
+            p.requires_grad = True
+        for r in range(self.world_size):
+            ref_model(all_inputs[r][1]).sum().backward()
+            ref_model(all_inputs[r][2]).sum().backward()
+        for p in ref_model.parameters():
+            p.grad /= self.world_size
+
+        fsdp_model = FSDP(
+            copy.deepcopy(base),
+            use_orig_params=True,
+            sharding_strategy=sharding_strategy,
+            device_id=rank_device,
+        )
+        inputs = all_inputs[self.rank]
+
+        with fsdp_model.no_sync():
+            fsdp_model(inputs[0]).sum().backward()
+            for p in fsdp_model._fsdp_wrapped_module[freeze_idx].parameters():
+                self.assertIsNone(p.grad)
+            self.assertFalse(fsdp_model._handle._writeback_orig_params())
+
+        for p in fsdp_model._fsdp_wrapped_module[freeze_idx].parameters():
+            p.requires_grad = True
+
+        with fsdp_model.no_sync():
+            fsdp_model(inputs[1]).sum().backward()
+        fsdp_model(inputs[2]).sum().backward()
+
+        with FSDP.summon_full_params(fsdp_model, with_grads=True):
+            for (n1, p1), (n2, p2) in zip(
+                ref_model.named_parameters(),
+                fsdp_model.named_parameters(),
+                strict=True,
+            ):
+                self.assertEqual(n1, clean_tensor_name(n2))
+                self.assertIsNotNone(p2.grad)
+                self.assertEqual(p1.grad, p2.grad)
+
+        handle = fsdp_model._handle
+        trainable_param = fsdp_model._fsdp_wrapped_module[1].weight
+        if sharding_strategy == ShardingStrategy.NO_SHARD:
+            self.assertFalse(handle._writeback_orig_params())
+            trainable_param.grad = trainable_param.grad.detach().clone()
+            self.assertTrue(handle._writeback_orig_params())
+            trainable_param.grad = None
+            self.assertTrue(handle._writeback_orig_params())
+        else:
+            fsdp_model.zero_grad(set_to_none=True)
+            with fsdp_model.no_sync():
+                fsdp_model(inputs[0]).sum().backward()
+                self.assertFalse(handle._writeback_orig_params())
+                trainable_param.grad = None
+                self.assertTrue(handle._writeback_orig_params())
+
+
+instantiate_device_type_tests(TestGradAcc, globals(), allow_xpu=True)
 
 if __name__ == "__main__":
     run_tests()

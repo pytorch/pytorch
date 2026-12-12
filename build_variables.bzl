@@ -771,6 +771,7 @@ libtorch_cuda_core_sources = [
 
 # These files are the only ones that are supported on Windows.
 libtorch_cuda_distributed_base_sources = [
+    "torch/csrc/distributed/c10d/gloo/ProcessGroupGlooCuda.cpp",
     "torch/csrc/distributed/c10d/reducer_cuda.cpp",
 ]
 
@@ -779,7 +780,6 @@ libtorch_cuda_distributed_extra_sources = [
     "torch/csrc/distributed/c10d/FlightRecorderCuda.cpp",
     "torch/csrc/distributed/c10d/NCCLUtils.cpp",
     "torch/csrc/distributed/c10d/NanCheck.cu",
-    "torch/csrc/distributed/c10d/gloo/ProcessGroupGlooCuda.cpp",
     "torch/csrc/distributed/c10d/NCCLCommon.cpp",
     "torch/csrc/distributed/c10d/nccl2/TracingGuard.cpp",
     "torch/csrc/distributed/c10d/nccl2/Utils.cpp",
@@ -980,6 +980,7 @@ libtorch_python_core_sources = [
     "torch/csrc/PyObjectConversionPythonImpl.cpp",
     "torch/csrc/distributed/python_placement.cpp",
     "torch/csrc/dynamo/python_compiled_autograd.cpp",
+    "torch/csrc/dynamo/bytecode_tracing_timed.cpp",
     "torch/csrc/dynamo/cache_entry.cpp",
     "torch/csrc/dynamo/cpp_shim.cpp",
     "torch/csrc/dynamo/cpython_defs.c",
@@ -1200,6 +1201,7 @@ aten_cpu_source_non_codegen_list = [
     "aten/src/ATen/TensorMeta.cpp",
     "aten/src/ATen/TensorUtils.cpp",
     "aten/src/ATen/ThreadLocalState.cpp",
+    "aten/src/ATen/TunableOpExecution.cpp",
     "aten/src/ATen/FuncTorchTLS.cpp",
     "aten/src/ATen/Utils.cpp",
     "aten/src/ATen/Version.cpp",
@@ -1213,6 +1215,7 @@ aten_cpu_source_non_codegen_list = [
     "aten/src/ATen/core/Formatting.cpp",
     "aten/src/ATen/core/function_schema.cpp",
     "aten/src/ATen/core/Generator.cpp",
+    "aten/src/ATen/core/GeneratorForPrivateuseone.cpp",
     "aten/src/ATen/core/PythonOpRegistrationTrampoline.cpp",
     "aten/src/ATen/core/List.cpp",
     "aten/src/ATen/core/Tensor.cpp",

@@ -743,6 +743,7 @@ def _post_backward_hook(
         if not state._sync_gradients:
             handle._has_unreduced_no_sync_grad = True
             if handle._use_orig_params:
+                handle._reset_is_grad_none()
                 handle._use_unsharded_grad_views()
             return
         handle._has_unreduced_no_sync_grad = False

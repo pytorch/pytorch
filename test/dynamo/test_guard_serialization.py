@@ -38,7 +38,6 @@ from torch._dynamo.exc import PackageError
 from torch._dynamo.guards import (
     _Missing,
     CheckFunctionManager,
-    CompileId,
     GuardsStatePickler,
     is_portable_function_guard,
     is_portable_identity_guard,
@@ -64,7 +63,7 @@ from torch._dynamo.utils import (
     get_type_dict_no_user_code,
     get_type_mro_no_user_code,
 )
-from torch._guards import compile_context, CompileContext, tracing
+from torch._guards import compile_context, CompileContext, CompileId, tracing
 from torch.overrides import TorchFunctionMode
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,

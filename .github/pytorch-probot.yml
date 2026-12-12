@@ -9,6 +9,7 @@ ciflow_push_tags:
 - ciflow/binaries_libtorch
 - ciflow/binaries_wheel
 - ciflow/cpp-faketensor
+- ciflow/distributed-rdma
 - ciflow/docker
 - ciflow/dtensor
 - ciflow/gb300
@@ -17,7 +18,6 @@ ciflow_push_tags:
 - ciflow/h100-distributed
 - ciflow/h100-symm-mem
 - ciflow/inductor
-- ciflow/inductor-cu126
 - ciflow/inductor-micro-benchmark
 - ciflow/inductor-micro-benchmark-cpu-x86
 - ciflow/inductor-pallas

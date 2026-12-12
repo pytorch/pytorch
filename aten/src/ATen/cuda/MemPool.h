@@ -41,6 +41,9 @@ struct TORCH_CUDA_CPP_API MemPool {
   // The caching allocator keeps a custom allocator only on the device of the
   // pool. Returns this device, or nullopt if the pool has no custom allocator.
   std::optional<c10::DeviceIndex> allocator_device();
+  // The custom allocator backing this pool, or nullptr for the default one.
+  std::shared_ptr<c10::cuda::CUDACachingAllocator::CUDAAllocator> allocator()
+      const;
   static MempoolId_t graph_pool_handle(bool is_user_created = true);
 
  private:
@@ -49,7 +52,7 @@ struct TORCH_CUDA_CPP_API MemPool {
   bool is_user_created_;
   MempoolId_t id_;
   c10::DeviceIndex device_;
-  bool has_allocator_;
+  std::shared_ptr<c10::cuda::CUDACachingAllocator::CUDAAllocator> allocator_;
 };
 
 // HostMemPool is a pool of pinned host memory in the CUDA host caching
