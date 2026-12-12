@@ -5,8 +5,11 @@
 
 #include <atomic>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace c10::CachingAllocator {
@@ -126,6 +129,41 @@ class ConfigTokenizer {
 
   std::vector<std::string> config_;
 };
+
+// One `key:value` item of an allocator config. A list value such as
+// "[64:8,>:1]" is held in `items` as {{"64", "8"}, {">", "1"}}; a list item
+// without a value, as in "[1,2]", has an empty second.
+struct ConfigEntry {
+  std::string key;
+  std::string value;
+  std::optional<std::vector<std::pair<std::string, std::string>>> items;
+
+  size_t toSizeT() const {
+    return std::stoull(value);
+  }
+
+  double toDouble() const {
+    return std::stod(value);
+  }
+
+  bool toBool() const {
+    TORCH_CHECK_VALUE(
+        value == "True" || value == "False",
+        "Expected 'True' or 'False' for allocator option '",
+        key,
+        "' but got '",
+        value,
+        "'");
+    return value == "True";
+  }
+};
+
+// Splits an allocator config string into its entries. A key without a value
+// (as in "a:,"), an empty list item (as in "[,]") or an unclosed list raises
+// ValueError; a trailing comma in a list is allowed. As in
+// ConfigTokenizer::skipKey, the ':' after a key and the ',' between entries are
+// not checked.
+C10_API std::vector<ConfigEntry> parseConfigEntries(const std::string& env);
 
 /**
  * Note [AcceleratorAllocatorConfig design]
@@ -294,43 +332,36 @@ class C10_API AcceleratorAllocatorConfig {
   // "max_split_size_mb:100,max_non_split_rounding_mb:20,garbage_collection_threshold:0.5,roundup_power2_divisions:[64:8,256:4,1024:4,>:1],expandable_segments:true,pinned_use_background_threads:true"
   void parseArgs(const std::string& env);
 
+  // Applies parsed config entries; parseArgs(env) uses this after
+  // parseConfigEntries(env). max_split_size_mb, roundup_power2_divisions and
+  // garbage_collection_threshold go back to their defaults when absent, and
+  // max_non_split_rounding_mb to large_segment_size_mb; other keys keep their
+  // values. `settings` is the string that getAllocatorSettings() returns.
+  void parseArgs(
+      const std::vector<ConfigEntry>& entries,
+      const std::string& settings);
+
  private:
   AcceleratorAllocatorConfig();
 
+  using EntryParser = void (AcceleratorAllocatorConfig::*)(const ConfigEntry&);
+  // Maps each config key to the function that parses its value.
+  static const std::unordered_map<std::string, EntryParser>& entryParsers();
+
   /* Internal functions for device allocator */
 
-  // Parse `large_segment_size_mb` from environment variable.
-  size_t parseLargeSegmentSize(const ConfigTokenizer& tokenizer, size_t i);
-  // Parse `max_split_size_mb` from environment variable.
-  size_t parseMaxSplitSize(const ConfigTokenizer& tokenizer, size_t i);
-  // Parse `max_non_split_rounding_mb` from environment variable.
-  size_t parseMaxNonSplitRoundingSize(
-      const ConfigTokenizer& tokenizer,
-      size_t i);
-  // Parse `garbage_collection_threshold` from environment variable.
-  size_t parseGarbageCollectionThreshold(
-      const ConfigTokenizer& tokenizer,
-      size_t i);
-  // Parse `roundup_power2_divisions` from environment variable.
-  size_t parseRoundUpPower2Divisions(
-      const ConfigTokenizer& tokenizer,
-      size_t i);
-  // Parse `expandable_segments` from environment variable.
-  size_t parseExpandableSegments(const ConfigTokenizer& tokenizer, size_t i);
+  void parseLargeSegmentSize(const ConfigEntry& entry);
+  void parseMaxSplitSize(const ConfigEntry& entry);
+  void parseMaxNonSplitRoundingSize(const ConfigEntry& entry);
+  void parseGarbageCollectionThreshold(const ConfigEntry& entry);
+  void parseRoundUpPower2Divisions(const ConfigEntry& entry);
+  void parseExpandableSegments(const ConfigEntry& entry);
 
   /* Internal functions for host allocator */
 
-  // Parse `pinned_use_background_threads` from environment variable.
-  size_t parsePinnedUseBackgroundThreads(
-      const ConfigTokenizer& tokenizer,
-      size_t i);
-
-  // Parse `max_round_threshold` from environment variable.
-  size_t parsePinnedMaxRoundThreshold(
-      const ConfigTokenizer& tokenizer,
-      size_t i);
-  // Parse `max_cached_size` from environment variable.
-  size_t parsePinnedMaxCachedSize(const ConfigTokenizer& tokenizer, size_t i);
+  void parsePinnedUseBackgroundThreads(const ConfigEntry& entry);
+  void parsePinnedMaxRoundThreshold(const ConfigEntry& entry);
+  void parsePinnedMaxCachedSize(const ConfigEntry& entry);
 
   /* The following members are specifically used for the device allocator. */
 
