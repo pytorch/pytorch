@@ -98,7 +98,6 @@
   "test/distributed/fsdp/test_fsdp_ignored_modules.py",
   "test/distributed/fsdp/test_fsdp_memory.py",
   "test/distributed/fsdp/test_fsdp_meta.py",
-  "test/distributed/fsdp/test_fsdp_misc.py",
   "test/distributed/fsdp/test_fsdp_mixed_precision.py",
   "test/distributed/fsdp/test_fsdp_multiple_forward.py",
   "test/distributed/fsdp/test_fsdp_optim_state.py",
