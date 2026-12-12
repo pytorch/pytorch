@@ -1787,18 +1787,21 @@ def _disabled_wrapper(
         and isinstance(fn, types.FunctionType)
         and not hasattr(fn, "__signature__")
     ):
-        # The wrapper doesn't use fn's annotations. On Python 3.14, names they
-        # can't resolve (e.g. TYPE_CHECKING-only imports, which lazy
-        # annotations allow) become ForwardRefs instead of raising NameError.
-        sig_kwargs: dict[str, Any] = {}
-        if sys.version_info >= (3, 14):
-            import annotationlib
-
-            sig_kwargs["annotation_format"] = annotationlib.Format.FORWARDREF
+        sig: inspect.Signature | None
         try:
-            sig: inspect.Signature | None = inspect.signature(
-                fn, follow_wrapped=False, **sig_kwargs
-            )
+            if sys.version_info >= (3, 14):
+                import annotationlib
+
+                # The wrapper doesn't use fn's annotations. Names they can't
+                # resolve (e.g. TYPE_CHECKING-only imports, which lazy
+                # annotations allow) become ForwardRefs instead of raising.
+                sig = inspect.signature(
+                    fn,
+                    follow_wrapped=False,
+                    annotation_format=annotationlib.Format.FORWARDREF,
+                )
+            else:
+                sig = inspect.signature(fn, follow_wrapped=False)
         except Exception:
             # E.g. an annotation that raises when evaluated.
             sig = None
