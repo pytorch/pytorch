@@ -1373,6 +1373,61 @@ class TestCustomOp(CustomOpTestCaseBase):
             op._pyobj_dispatcher.redispatch()
 
     @skipIfTorchDynamo("PyObject dispatch test is eager-only")
+    def test_pyobject_dispatch_custom_op_autograd_defaults(self):
+        setup_context_inputs = []
+
+        @torch.library.custom_op(
+            f"{self.test_ns}::pyobject_dispatch_autograd_defaults", mutates_args=()
+        )
+        def f(x: Tensor, n: int = 2, *, k: int = 3) -> Tensor:
+            return x * n * k
+
+        def setup_context(ctx, inputs, keyword_only_inputs, output):
+            setup_context_inputs.append((inputs[1:], keyword_only_inputs))
+            ctx.c = inputs[1] * keyword_only_inputs["k"]
+
+        f.register_autograd(
+            lambda ctx, grad: (grad * ctx.c, None), setup_context=setup_context
+        )
+        # Without fill_defaults, with and without PyObject dispatch: the call's
+        # args and kwargs, the expected gradient, and what setup_context gets.
+        calls = [
+            ((), {}, 6.0, ((2,), {"k": 3})),
+            ((5,), {}, 15.0, ((5,), {"k": 3})),
+            ((), {"k": 4}, 8.0, ((2,), {"k": 4})),
+        ]
+        no_fill = AssertionError("fill_defaults called")
+        with patch("torch._library.utils.fill_defaults", side_effect=no_fill):
+            for enabled in (True, False):
+                f._opoverload._enable_pyobj_dispatch(enabled)
+                for args, kwargs, grad, inputs in calls:
+                    setup_context_inputs.clear()
+                    x = torch.randn(3, requires_grad=True)
+                    f(x, *args, **kwargs).sum().backward()
+                    self.assertEqual(x.grad, torch.full_like(x, grad))
+                    self.assertEqual(setup_context_inputs, [inputs])
+
+        # Each call's setup_context gets its own copy of a list default.
+        seen_dims = []
+
+        @torch.library.custom_op(
+            f"{self.test_ns}::pyobject_dispatch_autograd_list_default",
+            mutates_args=(),
+            schema="(Tensor x, int[] dims=[0]) -> Tensor",
+        )
+        def g(x, dims=None):
+            return x.clone()
+
+        def append_to_dims(ctx, inputs, output):
+            seen_dims.append(list(inputs[1]))
+            inputs[1].append(1)
+
+        g.register_autograd(lambda ctx, grad: grad, setup_context=append_to_dims)
+        for _ in range(2):
+            g(torch.randn(3, requires_grad=True))
+        self.assertEqual(seen_dims, [[0], [0]])
+
+    @skipIfTorchDynamo("PyObject dispatch test is eager-only")
     def test_pyobject_dispatch_respects_torch_function_mode(self):
         import torch._refs
         from torch._prims.context import TorchRefsMode
