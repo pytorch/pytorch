@@ -1135,7 +1135,6 @@ def _aot_export_joint_with_descriptors(
     *,
     kwargs,
     decompositions,
-    fake_params_buffers,
     _record_nn_module_stack=True,
 ):
     from torch._functorch._aot_autograd.graph_compile import aot_stage2_export
@@ -1166,11 +1165,9 @@ def _aot_export_joint_with_descriptors(
         fw_metadata,
         joint_with_descriptors.in_spec,
         joint_with_descriptors.out_spec,
-        user_args_flat=pytree.tree_leaves((args, kwargs)),
-        params_and_buffers_flat=list(fake_params_buffers.values()),
         param_names=joint_with_descriptors.params_spec,
         buffer_names=joint_with_descriptors.buffers_spec,
-        trace_joint=False,
+        grad_input_indices=None,
         num_user_fw_outs=None,
         loss_index=None,
     )
@@ -1220,7 +1217,6 @@ def _export_to_aten_ir(
             fake_args,
             kwargs=fake_kwargs,
             decompositions=decomp_table,
-            fake_params_buffers=fake_params_buffers,
             _record_nn_module_stack=True,
         )
 

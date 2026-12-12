@@ -10,7 +10,6 @@ In particular, the following analyses are provided:
 """
 
 import contextlib
-import itertools
 from collections.abc import Sequence
 from typing import Any
 
@@ -668,11 +667,9 @@ def create_graph_signature(
     in_spec: pytree.TreeSpec,
     out_spec: pytree.TreeSpec,
     *,
-    user_args_flat: list[Tensor],
-    params_and_buffers_flat: list[Tensor],
     param_names: list[str],
     buffer_names: list[str],
-    trace_joint: bool,
+    grad_input_indices: list[int] | None,
     num_user_fw_outs: int | None,
     loss_index: int | None,
 ) -> GraphSignature:
@@ -687,45 +684,34 @@ def create_graph_signature(
     # Such that # graph inps = # user inps + # params + # buffers
     num_user_args = len(graph_input_names) - num_params_buffers - num_tokens
 
-    if trace_joint:
+    if grad_input_indices is not None:
         if num_user_fw_outs is None:
             raise AssertionError(
                 "num_user_fw_outs must not be None when trace_joint=True"
             )
-        num_fw_outs = num_user_fw_outs + fw_metadata.num_mutated_inp_runtime_indices
-        backward_output_names = graph_output_names[num_fw_outs:]
+        first_user_output = num_tokens + fw_metadata.num_mutated_inp_runtime_indices
+        backward_output_names = graph_output_names[
+            first_user_output + num_user_fw_outs :
+        ]
 
-        grad_index = itertools.count(0)
-        gradients_to_parameters = {
-            backward_output_names[next(grad_index)]: param_names[i]
-            for i, param in enumerate(params_and_buffers_flat)
-            if param.requires_grad
-        }
+        gradients_to_parameters = {}
+        gradients_to_user_inputs = {}
+        for i, name in zip(grad_input_indices, backward_output_names, strict=True):
+            if i < len(param_names):
+                gradients_to_parameters[name] = param_names[i]
+            elif i < num_params_buffers:
+                raise AssertionError(
+                    f"Unexpected gradient for buffer {buffer_names[i - len(param_names)]}"
+                )
+            else:
+                gradients_to_user_inputs[name] = graph_input_names[num_tokens + i]
 
-        gradients_to_user_inputs = {
-            backward_output_names[next(grad_index)]: graph_input_names[
-                i + len(params_and_buffers_flat)
-            ]
-            for i, user_input in enumerate(user_args_flat)
-            if user_input.requires_grad
-        }
-
-        if len(gradients_to_parameters) + len(gradients_to_user_inputs) != len(
-            backward_output_names
-        ):
-            raise AssertionError(
-                f"len(gradients_to_parameters)={len(gradients_to_parameters)} + "
-                f"len(gradients_to_user_inputs)={len(gradients_to_user_inputs)} != "
-                f"len(backward_output_names)={len(backward_output_names)}"
-            )
-
-        # Check that we have fully accounted for all graph outputs
         if loss_index is None:
             raise AssertionError("loss_index must not be None")
         backward_signature = BackwardSignature(
             gradients_to_parameters,
             gradients_to_user_inputs,
-            graph_output_names[loss_index],
+            graph_output_names[first_user_output + loss_index],
         )
     else:
         backward_signature = None
@@ -745,7 +731,7 @@ def create_graph_signature(
         named_buffers=buffer_names,
         num_user_inputs=num_user_args,
         num_user_outputs=num_user_fw_outs,
-        trace_joint=trace_joint,
+        trace_joint=grad_input_indices is not None,
         loss_index=loss_index,
         backward_signature=backward_signature,
     )
