@@ -1734,13 +1734,35 @@ def _schedule_for_comm(
         for snode in snodes
     }
 
-    ready: list[Runnable] = []
+    # Partition ready nodes into two min-heaps so schedule_collective_for_overlap
+    # can pop the highest-priority overlapping compute node in O(log N) instead
+    # of scanning and re-heapifying a single ready queue in O(N).
+    ready_overlap: list[Runnable] = []
+    ready_other: list[Runnable] = []
     buffer_users: dict[str, OrderedSet[BaseSchedulerNode]] = defaultdict(OrderedSet)
     snode_to_cost = {snode: estimate_op_runtime(snode) for snode in snodes}
 
+    def enqueue_ready(snode: BaseSchedulerNode) -> None:
+        runnable = Runnable(snode)
+        if (
+            reorder_for_overlap
+            and not contains_collective(snode)
+            and not contains_wait(snode)
+        ):
+            heapq.heappush(ready_overlap, runnable)
+        else:
+            heapq.heappush(ready_other, runnable)
+
+    def pop_ready() -> BaseSchedulerNode:
+        if not ready_overlap:
+            return heapq.heappop(ready_other).snode
+        if not ready_other or ready_overlap[0] < ready_other[0]:
+            return heapq.heappop(ready_overlap).snode
+        return heapq.heappop(ready_other).snode
+
     for snode, deps in unmet_deps.items():
         if len(deps) == 0:
-            heapq.heappush(ready, Runnable(snode))
+            enqueue_ready(snode)
         for dep in deps:
             buffer_users[dep].add(snode)
 
@@ -1755,21 +1777,7 @@ def _schedule_for_comm(
             for snode in buffer_users[buf_name]:
                 unmet_deps[snode].remove(buf_name)
                 if len(unmet_deps[snode]) == 0:
-                    heapq.heappush(ready, Runnable(snode))
-
-    def get_overlapping_candidate():
-        """
-        Return the next node in the ready queue that's neither a collective or
-        a wait.
-        """
-        candidates = [
-            x
-            for x in ready
-            if not contains_collective(x.snode) and not contains_wait(x.snode)
-        ]
-        if len(candidates) == 0:
-            return None
-        return min(candidates, key=lambda x: x.score)
+                    enqueue_ready(snode)
 
     def schedule_collective_for_overlap(snode):
         """
@@ -1782,19 +1790,13 @@ def _schedule_for_comm(
         schedule(snode)
 
         collective_cost = snode_to_cost[snode]
-        while (
-            collective_cost > 0
-            and (candidate := get_overlapping_candidate()) is not None
-        ):
-            ready.remove(candidate)
-
+        while collective_cost > 0 and ready_overlap:
+            candidate = heapq.heappop(ready_overlap)
             schedule(candidate.snode)
-
             collective_cost -= snode_to_cost[candidate.snode]
-        heapq.heapify(ready)
 
-    while ready:
-        snode = heapq.heappop(ready).snode
+    while ready_overlap or ready_other:
+        snode = pop_ready()
         if reorder_for_overlap and contains_collective(snode):
             schedule_collective_for_overlap(snode)
         else:
