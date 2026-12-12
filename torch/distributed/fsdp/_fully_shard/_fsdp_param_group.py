@@ -688,6 +688,8 @@ class FSDPParamGroup:
             if not self._reshard_after_forward:
                 return
             if self._use_post_forward_mesh:
+                if self.is_sharded:
+                    return
                 self._to_sharded_post_forward()
                 self._reshard_after_forward_event = self.device_handle.Event()
                 if self._reshard_after_forward_event is not None:
