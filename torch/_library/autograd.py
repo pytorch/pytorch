@@ -141,6 +141,9 @@ def make_autograd_impl(op: _ops.OpOverload, info: InfoProtocol) -> Callable:
                 )
             return redispatch_no_grad(keyset, args, keyword_only_args)
 
+        # For a custom_op, the dispatcher usually takes the no-grad branch
+        # itself, without calling this; see Note [Skipping custom_op's Autograd
+        # kernel] in torch/csrc/utils/python_dispatch.cpp.
         if _C.is_grad_enabled() and _C._any_requires_grad(*args):
             result = Generated.apply(*args, Metadata(keyset, keyword_only_args))  # type: ignore[attr-defined]
         else:

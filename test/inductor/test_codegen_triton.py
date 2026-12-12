@@ -23,9 +23,11 @@ from torch._inductor.codegen.simd_kernel_features import SIMDKernelFeatures
 from torch._inductor.codegen.triton import (
     _materialize_trunc_to_float_expr,
     BlockParameters,
+    BlockPtrOptions,
     FixedTritonConfig,
     get_triton_reduction_function,
     IndexingOptions,
+    ReductionRunLoad,
     TensorDescriptorOptions,
     texpr,
     TMACompatibilityChecker,
@@ -54,6 +56,7 @@ from torch._inductor.utils import (
 from torch._inductor.virtualized import ops, V
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
+    IS_WINDOWS,
     parametrize,
 )
 from torch.testing._internal.inductor_utils import (
@@ -69,6 +72,7 @@ from torch.utils._sympy.functions import (
     FloorDiv,
     FloorToInt,
     Identity,
+    ModularIndexing,
     TruncToFloat,
     TruncToInt,
 )
@@ -973,6 +977,31 @@ def helper(x):
         self.assertFalse(kernel.no_x_dim)
         self.assertEqual(kernel.fixed_config["RSPLIT_SIZE"], 18)
 
+    @parametrize("base_offset", [0, 16])
+    def test_mod_div_block_indexing_with_constant_residual(self, base_offset):
+        self._stack.enter_context(self._graph.set_current_device(torch.device("cpu")))
+        xnumel = sympy.Integer(16)
+        kernel = TritonKernel(
+            {"x": xnumel},
+            features=SIMDKernelFeatures([], xnumel, sympy.S.One),
+            override_index_dtype=torch.int32,
+        )
+        with (
+            V.set_kernel_handler(kernel),
+            patch(
+                "torch._inductor.codegen.triton.use_block_ptr_enabled",
+                return_value=True,
+            ),
+        ):
+            x = kernel.range_trees[0].full_range().symbol()
+            index = 128 * FloorDiv(x, 4) + ModularIndexing(16 * x + 8, 1, 64)
+            options = kernel.indexing(index + base_offset, block_ptr=True)
+
+        self.assertIsInstance(options, BlockPtrOptions)
+        self.assertEqual(options.params.shape, [4, 4])
+        self.assertEqual(options.params.strides, [128, 16])
+        self.assertEqual(options.constant_offset, base_offset + 8)
+
     def test_reduction_invariant_load_indexing(self):
         self._stack.enter_context(self._graph.set_current_device(torch.device("cuda")))
         xnumel = sympy.Integer(65)
@@ -1178,6 +1207,92 @@ def helper(x):
                     )
                 self.assertIsInstance(options, IndexingOptions)
                 self.assertEqual(expected_narrowing, options.reduction_axes_omitted)
+
+    def test_reduction_run_load_guards(self):
+        xnumel = sympy.Integer(65)
+        props = DeviceProperties(
+            type="cuda", index=0, multi_processor_count=1, cc=80, major=8, warp_size=32
+        )
+        eligible = dict(
+            cc=80, persistent=True, width=128, cooperative=False, dense_indexing=False
+        )
+
+        def run_load(index, expand_str=None, shape=None):
+            options = IndexingOptions("", OrderedSet(), expand_str, True, index, shape)
+            return V.kernel._reduction_run_load(options, dtype=torch.float32)
+
+        # The first case is eligible. Each later case changes one condition.
+        for change in (
+            {},
+            {"cc": 75},
+            {"persistent": False},
+            {"width": 96},
+            {"width": "symbolic"},
+            {"cooperative": True},
+            {"dense_indexing": True},
+        ):
+            case = SimpleNamespace(**{**eligible, **change})
+            symbolic = case.width == "symbolic"
+            rnumel = sympy.Integer(128 if symbolic else case.width)
+            with (
+                self.subTest(**(change or {"eligible": True})),
+                self._graph.set_current_device(torch.device("cuda")),
+                patch.object(torch.version, "hip", None),
+                patch.object(
+                    DeviceProperties, "create", return_value=props._replace(cc=case.cc)
+                ),
+                inductor_config.patch(
+                    {
+                        "triton.dense_indexing": case.dense_indexing,
+                        "triton.mix_order_reduction_run_loads": True,
+                    }
+                ),
+            ):
+                kernel = TritonKernel(
+                    {"x": xnumel, "r0_": rnumel},
+                    features=SIMDKernelFeatures([], xnumel, rnumel),
+                    override_persistent_reduction=case.persistent,
+                    override_cooperative_reduction=case.cooperative,
+                )
+                kernel.mix_order_reduction = True
+                s0 = sympy.Symbol("s0", integer=True, positive=True)
+                with (
+                    V.set_kernel_handler(kernel),
+                    patch.object(
+                        kernel.range_trees[-1], "numel", s0 if symbolic else rnumel
+                    ),
+                ):
+                    x, r = (tree.full_range().symbol() for tree in kernel.range_trees)
+                    run = FloorDiv(r, 16)
+                    setup = kernel.body.getvalue()
+                    loads = [
+                        run_load(8 * x + run),
+                        # 48 does not divide 128, so runs are gcd(128, 48) = 16 long.
+                        run_load(8 * x + FloorDiv(r, 48)),
+                        # ModularIndexing(r, 1, 8) gives runs of 1, below the minimum.
+                        run_load(8 * x + run + ModularIndexing(r, 1, 8)),
+                        # A bare r0 term changes the address within a run.
+                        run_load(8 * x + run + r),
+                        # indexing() already broadcast this address.
+                        run_load(8 * x + run, expand_str="[XBLOCK, R0_BLOCK]"),
+                        # expand() cannot rebuild this shape. No run index is emitted.
+                        run_load(8 * x + FloorDiv(r, 32), shape=("1", "R0_BLOCK")),
+                    ]
+                if change:
+                    self.assertEqual(loads, [None] * 6)
+                    # Rejected loads emit nothing.
+                    self.assertEqual(kernel.body.getvalue(), setup)
+                    continue
+                # Both run loads read one lane per run of 16 at tmp0 = tl.arange(0, 8).
+                # The rejected loads emit nothing.
+                self.assertEqual(
+                    kernel.body.getvalue(), setup + "tmp0 = tl.arange(0, 8)[None, :]\n"
+                )
+                expected = [
+                    ReductionRunLoad(index, ("XBLOCK", "8"), 16, ("XBLOCK", "R0_BLOCK"))
+                    for index in ("tmp0 + 8*x0", "8*x0 + (tmp0 // 3)")
+                ]
+                self.assertEqual(loads, expected + [None] * 4)
 
     def test_reduction_invariant_load_indexing_unknown_mask(self):
         self._stack.enter_context(self._graph.set_current_device(torch.device("cuda")))
@@ -2120,11 +2235,13 @@ def helper(x):
 
     @unittest.skipUnless(has_triton_package(), "requires Triton package")
     def test_fp8_dtype_support_matrix(self):
-        self.assertFalse(
-            is_triton_fp8_dtype_supported(
-                torch.float8_e4m3fn, triton_backend="cuda", triton_arch=80
+        # The pinned Triton lists fp8e4nv from sm89 on; triton-windows on every arch.
+        if not IS_WINDOWS:
+            self.assertFalse(
+                is_triton_fp8_dtype_supported(
+                    torch.float8_e4m3fn, triton_backend="cuda", triton_arch=80
+                )
             )
-        )
         self.assertTrue(
             is_triton_fp8_dtype_supported(
                 torch.float8_e4m3fn, triton_backend="cuda", triton_arch=89
@@ -2776,6 +2893,70 @@ def helper(x):
             repr(hints),
             "(AutotuneHint.ONE_ELEMENT_PER_THREAD, AutotuneHint.SCALAR_ACCUMULATORS)",
         )
+
+    @parametrize("persistent_reduction", [False, True])
+    def test_reduction_skips_identity_broadcast(self, persistent_reduction):
+        xnumel, rnumel = sympy.Integer(64), sympy.Integer(128)
+        expected = "tl.broadcast_to(tmp0, [XBLOCK, R0_BLOCK])"
+        with patch.object(
+            self._graph,
+            "get_current_device_or_throw",
+            return_value=torch.device("cpu"),
+        ):
+            for shape, expect_broadcast in (
+                (("XBLOCK", "R0_BLOCK"), False),
+                (["XBLOCK", "R0_BLOCK"], False),
+                ((1, 1), True),
+                (("XBLOCK", 1), True),
+            ):
+                with self.subTest(shape=shape):
+                    kernel = TritonKernel(
+                        {"x": xnumel, "r0_": rnumel},
+                        features=SIMDKernelFeatures([], xnumel, rnumel),
+                        override_persistent_reduction=persistent_reduction,
+                        override_cooperative_reduction=False,
+                    )
+                    kernel.inside_reduction = True
+                    value = TritonCSEVariable(
+                        "tmp0", ValueRanges.unknown(), torch.float32, shape=shape
+                    )
+                    with V.set_kernel_handler(kernel):
+                        kernel.reduction(torch.float32, torch.float32, "sum", value)
+                    code = kernel.compute.getvalue()
+                    if expect_broadcast:
+                        self.assertIn(expected, code)
+                    else:
+                        self.assertNotIn("tl.broadcast_to(", code)
+
+    @parametrize("cooperative_reduction", [False, True])
+    def test_softmax_fallback_scopes_cse(self, cooperative_reduction):
+        xnumel, rnumel = sympy.Integer(64), sympy.Integer(128)
+        with patch.object(
+            self._graph,
+            "get_current_device_or_throw",
+            return_value=torch.device("cpu"),
+        ):
+            kernel = TritonKernel(
+                {"x": xnumel, "r0_": rnumel},
+                features=SIMDKernelFeatures([], xnumel, rnumel),
+                override_persistent_reduction=True,
+                override_cooperative_reduction=cooperative_reduction,
+            )
+            cse = kernel.cse
+            with kernel:
+                value = kernel.cse.newvar(
+                    dtype=torch.float32, shape=("XBLOCK", "R0_BLOCK")
+                )
+                vmax, _ = kernel.reduction(
+                    torch.float32, torch.float32, "online_softmax_reduce", value
+                )
+                ops.exp(ops.sub(value, vmax))
+            self.assertIs(kernel.cse, cse)
+            expression = f" = {value} - {vmax}\n"
+            self.assertEqual(
+                kernel.compute.getvalue().count(expression),
+                2 if cooperative_reduction else 1,
+            )
 
 
 if __name__ == "__main__":
