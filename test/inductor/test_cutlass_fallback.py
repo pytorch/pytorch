@@ -296,6 +296,31 @@ class TestCutlassSubprocessRouting(TestCase):
         self.assertEqual(result, float("inf"))
         mock_process.restart.assert_called_once()
 
+    def test_subprocess_restart_on_misaligned_address(self):
+        """TuningProcessPool restarts subprocess on cudaErrorMisalignedAddress."""
+        from torch._inductor.autotune_process import TuningProcessPool
+
+        for message in (
+            "CUDA error: misaligned address\nSearch for `cudaErrorMisalignedAddress'",
+            "CUDA error: misaligned address",
+        ):
+            with self.subTest(message=message):
+                mock_process = mock.MagicMock()
+                mock_process.get.side_effect = RuntimeError(message)
+
+                mock_queue = mock.MagicMock()
+                mock_queue.get.return_value = mock_process
+
+                pool = TuningProcessPool.__new__(TuningProcessPool)
+                pool.process_queue = mock_queue
+
+                mock_choice = mock.MagicMock()
+                mock_choice.bmreq = mock.MagicMock()
+
+                result = pool.target(mock_choice)
+                self.assertEqual(result, float("inf"))
+                mock_process.restart.assert_called_once()
+
     def test_subprocess_no_restart_on_other_errors(self):
         """TuningProcessPool does not restart on non-sticky CUDA errors."""
         from torch._inductor.autotune_process import TuningProcessPool
