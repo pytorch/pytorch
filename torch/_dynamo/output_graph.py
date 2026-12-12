@@ -3947,6 +3947,11 @@ class OutputGraph(OutputGraphCommon):
         # There is a reference cycle between tracer and OutputGraph, causing
         # some of the tensor objects to be held alive for longer than necessary.
         self.root_tx = None  # type: ignore[assignment]
+        # A generator left suspended by a failed frame keeps its tracer's .parent
+        # pointing at the frame's tracer, a cycle that holds the frame's inputs
+        # until a full GC. Unlink it so they are freed by refcount.
+        for gen in self.local_generators:
+            gen.inline_tracer.parent = None  # type: ignore[assignment]
         self.local_generators.clear()
         self.nn_modules.clear()
         self.used_inlined_inbuilt_modules_names.clear()
