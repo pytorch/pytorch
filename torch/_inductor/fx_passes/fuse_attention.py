@@ -740,8 +740,8 @@ def _sfdp_pattern_24(query, key, value, attention_mask):
     attn_weights = attn_weights.view(bs, n_head, seq_len, -1) + attention_mask
     attn_weights = attn_weights.view(bs * n_head, seq_len, -1)
     attn_weights = torch.nn.functional.softmax(attn_weights, dim=-1)
-    if query.dtype == torch.half:
-        attn_weights = attn_weights.to(torch.half)
+    if query.dtype in (torch.half, torch.bfloat16):
+        attn_weights = attn_weights.to(query.dtype)
     attn_output = torch.bmm(attn_weights, v)
     attn_output = attn_output.view(bs, n_head, seq_len, head_size)
     return attn_output
