@@ -5953,28 +5953,40 @@ class AlgorithmSelectorCache(PersistentCache):
         """
         import torch.distributed as dist
 
-        work = dist.barrier(group=process_group, async_op=True)
-        if not work.wait(timeout):
-            raise TimeoutError("Barrier timeout before benchmarking")
+        acc = torch.accelerator.current_accelerator()
+        device_idx: int | None = None
+        if acc is not None:
+            for t in (output, *inputs):
+                if isinstance(t, torch.Tensor) and t.device.type == acc.type:
+                    device_idx = t.device.index
+                    break
 
-        torch.accelerator.synchronize()
+        # Scope synchronization and timing events to the collective tensors'
+        # device so ranks whose current device differs from their tensor device
+        # do not record or synchronize events on the wrong device's stream.
+        with torch.accelerator.device_index(device_idx):
+            work = dist.barrier(group=process_group, async_op=True)
+            if not work.wait(timeout):
+                raise TimeoutError("Barrier timeout before benchmarking")
 
-        total_time = 0.0
-
-        for i in range(nruns):
             torch.accelerator.synchronize()
 
-            start_evt = torch.Event(enable_timing=True)
-            end_evt = torch.Event(enable_timing=True)
+            total_time = 0.0
 
-            start_evt.record()
-            choice.benchmark_collective(*inputs, out=output)  # type: ignore[attr-defined]
-            end_evt.record()
-            end_evt.synchronize()
+            for i in range(nruns):
+                torch.accelerator.synchronize()
 
-            total_time += start_evt.elapsed_time(end_evt)
+                start_evt = torch.Event(enable_timing=True)
+                end_evt = torch.Event(enable_timing=True)
 
-        return total_time
+                start_evt.record()
+                choice.benchmark_collective(*inputs, out=output)  # type: ignore[attr-defined]
+                end_evt.record()
+                end_evt.synchronize()
+
+                total_time += start_evt.elapsed_time(end_evt)
+
+            return total_time
 
     @classmethod
     def benchmark_collective_choice(
