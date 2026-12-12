@@ -365,11 +365,11 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         map_fn: VariableTracker,
         rest: list[VariableTracker],
         tree_map_kwargs: dict[str, VariableTracker],
+        keypath: tuple[Any, ...] | None,
     ) -> VariableTracker:
         name = strip_local_scope(self.source.name) if self.source else "dict"
-        self.install_dict_order_guard(
-            tx,
-            recompile_hint=(
+        if keypath is None:
+            recompile_hint = (
                 f"`tree_map(..., {name})` visited entries in insertion order while "
                 "tracing. Reordering the same entries can change the callback "
                 "sequence or order-dependent effects even when each named value "
@@ -377,8 +377,17 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                 "order-independent callback; if possible, write the operations "
                 'for those keys explicitly, such as `fn(d["a"])` instead of '
                 "iterating the dictionary."
-            ),
-        )
+            )
+        else:
+            recompile_hint = (
+                f"`tree_map_with_path(..., {name})` built key paths and visited "
+                "entries in insertion order while tracing. Changed keys or order "
+                "require a new path and callback sequence. The guard is conservative "
+                "even for path- and order-independent callbacks; if possible, write "
+                'the operations for those keys explicitly, such as `fn(d["a"])` '
+                "instead of iterating the dictionary."
+            )
+        self.install_dict_order_guard(tx, recompile_hint=recompile_hint)
         other_dicts: list[ConstDictVariable] = []
         for candidate in rest:
             candidate = candidate.realize()
@@ -386,69 +395,6 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                 candidate.items
             ) != len(self.items):
                 return self._tree_map_fallback(
-                    tx, tree_map_fn, map_fn, rest, tree_map_kwargs
-                )
-            other_dicts.append(candidate)
-
-        new_items_hashed = type(self.items)()
-        for key_tracker, value in self.items.items():
-            sibling_leaves: list[VariableTracker] = []
-            for candidate in other_dicts:
-                try:
-                    sibling_leaves.append(candidate.items[key_tracker])
-                except KeyError:
-                    return self._tree_map_fallback(
-                        tx, tree_map_fn, map_fn, rest, tree_map_kwargs
-                    )
-            new_items_hashed[key_tracker] = value.call_tree_map(
-                tx,
-                tree_map_fn,
-                map_fn,
-                sibling_leaves,
-                tree_map_kwargs,
-            )
-
-        updated_original_items = {
-            key_tracker.vt: new_items_hashed[key_tracker]
-            for key_tracker in new_items_hashed
-        }
-
-        return self.clone(
-            items=new_items_hashed,
-            original_items=updated_original_items,
-            should_reconstruct_all=True,
-            source=None,
-            mutation_type=ValueMutationNew(),
-        )
-
-    def call_tree_map_with_path_branch(
-        self,
-        tx: "InstructionTranslatorBase",
-        tree_map_fn: "UserFunctionVariable",
-        map_fn: VariableTracker,
-        rest: list[VariableTracker],
-        tree_map_kwargs: dict[str, VariableTracker],
-        keypath: tuple[Any, ...],
-    ) -> VariableTracker:
-        name = strip_local_scope(self.source.name) if self.source else "dict"
-        self.install_dict_order_guard(
-            tx,
-            recompile_hint=(
-                f"`tree_map_with_path(..., {name})` built key paths and visited "
-                "entries in insertion order while tracing. Changed keys or order "
-                "require a new path and callback sequence. The guard is conservative "
-                "even for path- and order-independent callbacks; if possible, write "
-                'the operations for those keys explicitly, such as `fn(d["a"])` '
-                "instead of iterating the dictionary."
-            ),
-        )
-        other_dicts: list[ConstDictVariable] = []
-        for candidate in rest:
-            candidate = candidate.realize()
-            if not isinstance(candidate, ConstDictVariable) or len(
-                candidate.items
-            ) != len(self.items):
-                return self._tree_map_with_path_fallback(
                     tx, tree_map_fn, map_fn, rest, tree_map_kwargs, keypath
                 )
             other_dicts.append(candidate)
@@ -460,12 +406,14 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                 try:
                     sibling_leaves.append(candidate.items[key_tracker])
                 except KeyError:
-                    return self._tree_map_with_path_fallback(
+                    return self._tree_map_fallback(
                         tx, tree_map_fn, map_fn, rest, tree_map_kwargs, keypath
                     )
-            key_const = key_tracker.vt.as_python_constant()
-            child_keypath = keypath + (MappingKey(key_const),)
-            new_items_hashed[key_tracker] = value.call_tree_map_with_path(
+            child_keypath = None
+            if keypath is not None:
+                key_const = key_tracker.vt.as_python_constant()
+                child_keypath = (*keypath, MappingKey(key_const))
+            new_items_hashed[key_tracker] = value.call_tree_map(
                 tx,
                 tree_map_fn,
                 map_fn,
