@@ -42,6 +42,7 @@ from ..exc import (
     raise_type_error,
     unimplemented,
     Unsupported,
+    UserError,
 )
 from ..guards import GuardBuilder, install_guard, strip_local_scope
 from ..source import (
@@ -134,6 +135,35 @@ def _guard_nan_key(key: VariableTracker, *, site_orig: str | None = None) -> Non
                 "hash differently because CPython uses object identity."
             ),
         )
+
+
+def _resolve_last_flag(tx: "InstructionTranslatorBase", flag: VariableTracker) -> bool:
+    # CPython resolves `last` with PyObject_IsTrue; generic_is_true mirrors that
+    # (constants, nb_bool, __len__, truthy). A SymBool flag is guarded and
+    # specialized. Truthiness that cannot be resolved at trace time graph
+    # breaks loudly instead of silently defaulting to True.
+    result = generic_is_true(tx, flag)
+    if isinstance(result, variables.SymNodeVariable):
+        try:
+            return bool(result.evaluate_expr())
+        except UserError:
+            pass
+    elif result.is_python_constant():
+        return result.as_python_constant()
+    unimplemented(
+        gb_type="OrderedDict move_to_end/popitem with non-constant last",
+        context="OrderedDict.move_to_end/popitem",
+        explanation=(
+            "Dynamo cannot determine the truthiness of the `last` argument "
+            "at trace time. CPython resolves `last` with PyObject_IsTrue and "
+            "the truthiness decides which end of the OrderedDict to operate "
+            f"on. Flag type: {flag.python_type_name()}."
+        ),
+        hints=[
+            "Pass a compile-time constant for the `last` argument.",
+            *graph_break_hints.SUPPORTABLE,
+        ],
+    )
 
 
 def _is_set_or_dictview(obj: VariableTracker) -> bool:
@@ -1453,10 +1483,10 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
             raise_observed_exception(KeyError, tx)
 
         last = True
-        if len(args) == 2 and args[0].is_python_constant():
-            last = args[1].as_python_constant()
-        if "last" in kwargs and kwargs["last"].is_python_constant():
-            last = kwargs["last"].as_python_constant()
+        if len(args) == 2:
+            last = _resolve_last_flag(tx, args[1])
+        if "last" in kwargs:
+            last = _resolve_last_flag(tx, kwargs["last"])
 
         self.items.move_to_end(HashableTracker(args[0]), last=last)
         return ConstantVariable.create(None)
@@ -1473,10 +1503,10 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
             )
 
         last = True
-        if len(args) == 1 and args[0].is_python_constant():
-            last = args[0].as_python_constant()
-        if "last" in kwargs and kwargs["last"].is_python_constant():
-            last = kwargs["last"].as_python_constant()
+        if len(args) == 1:
+            last = _resolve_last_flag(tx, args[0])
+        if "last" in kwargs:
+            last = _resolve_last_flag(tx, kwargs["last"])
 
         k, v = self.items.popitem(last=last)
         self.should_reconstruct_all = True
@@ -1777,12 +1807,8 @@ class NNModuleHooksDictVariable(OrderedDictVariable):
         pass
 
 
-class DictViewVariable(VariableTracker):
-    """
-    Models _PyDictViewObject
-
-    This is an "abstract" class. Subclasses will override kv and the items method
-    """
+class BaseDictViewVariable(VariableTracker):
+    """Common behavior for the three dict view trackers; models no Python type."""
 
     kv: str | None = None
 
@@ -1797,7 +1823,7 @@ class DictViewVariable(VariableTracker):
         self.dv_dict = dv_dict
 
     @classmethod
-    def create(cls, dv_dict: ConstDictVariable) -> "DictViewVariable":
+    def create(cls, dv_dict: ConstDictVariable) -> "BaseDictViewVariable":
         return cls(dv_dict)
 
     @property
@@ -1805,12 +1831,6 @@ class DictViewVariable(VariableTracker):
         if self.kv is None:
             raise AssertionError("kv must not be None")
         return getattr(self.dv_dict.items, self.kv)()
-
-    def is_hashable(self) -> bool:
-        return False
-
-    def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
-        raise_type_error(tx, f"unhashable type: '{self.python_type_name()}'")
 
     @property
     def view_items_vt(self) -> list[VariableTracker]:
@@ -1890,57 +1910,78 @@ class DictViewVariable(VariableTracker):
         """Sequence length for dict view objects."""
         return VariableTracker.build(tx, len(self.view_items))
 
-    def nb_or_impl(
-        self,
-        tx: "InstructionTranslatorBase",
-        other: VariableTracker,
-        reverse: bool = False,
-    ) -> VariableTracker:
-        # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/dictobject.c#L6142-L6155 (dictviews_or)
-        s = VariableTracker.build(tx, set).call_function(tx, [self], {})
-        s.call_method(tx, "update", [other], {})
-        return s
 
-    def nb_subtract_impl(
-        self,
-        tx: "InstructionTranslatorBase",
-        other: VariableTracker,
-        reverse: bool = False,
-    ) -> VariableTracker:
-        # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/dictobject.c#L6036 (dictviews_sub)
-        self_, other_ = (other, self) if reverse else (self, other)
-        s = VariableTracker.build(tx, set).call_function(tx, [self_], {})
-        s.call_method(tx, "difference_update", [other_], {})
-        return s
-
-    def nb_and_impl(
-        self,
-        tx: "InstructionTranslatorBase",
-        other: VariableTracker,
-        reverse: bool = False,
-    ) -> VariableTracker:
-        # ref: https://github.com/python/cpython/blob/3.13/Objects/dictobject.c#L6105-L6188 (_PyDictView_Intersect)
-        s = VariableTracker.build(tx, set).call_function(tx, [self], {})
-        s.call_method(tx, "intersection_update", [other], {})
-        return s
-
-    def nb_xor_impl(
-        self,
-        tx: "InstructionTranslatorBase",
-        other: VariableTracker,
-        reverse: bool = False,
-    ) -> VariableTracker:
-        # ref: https://github.com/python/cpython/blob/3.13/Objects/dictobject.c#L6305-L6325 (dictviews_xor)
-        s = VariableTracker.build(tx, set).call_function(tx, [self], {})
-        s.call_method(tx, "symmetric_difference_update", [other], {})
-        return s
+def _dictview_set_is_hashable(self: BaseDictViewVariable) -> bool:
+    return False
 
 
-class DictKeysVariable(DictViewVariable):
+def _dictview_set_hash_impl(
+    self: BaseDictViewVariable, tx: "InstructionTranslatorBase"
+) -> tuple[int, bool]:
+    raise_type_error(tx, f"unhashable type: '{self.python_type_name()}'")
+
+
+def _dictviews_or(
+    self: BaseDictViewVariable,
+    tx: "InstructionTranslatorBase",
+    other: VariableTracker,
+    reverse: bool = False,
+) -> VariableTracker:
+    # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/dictobject.c#L6142-L6155 (dictviews_or)
+    s = VariableTracker.build(tx, set).call_function(tx, [self], {})
+    s.call_method(tx, "update", [other], {})
+    return s
+
+
+def _dictviews_sub(
+    self: BaseDictViewVariable,
+    tx: "InstructionTranslatorBase",
+    other: VariableTracker,
+    reverse: bool = False,
+) -> VariableTracker:
+    # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/dictobject.c#L6036 (dictviews_sub)
+    self_, other_ = (other, self) if reverse else (self, other)
+    s = VariableTracker.build(tx, set).call_function(tx, [self_], {})
+    s.call_method(tx, "difference_update", [other_], {})
+    return s
+
+
+def _dictview_intersect(
+    self: BaseDictViewVariable,
+    tx: "InstructionTranslatorBase",
+    other: VariableTracker,
+    reverse: bool = False,
+) -> VariableTracker:
+    # ref: https://github.com/python/cpython/blob/3.13/Objects/dictobject.c#L6105-L6188 (_PyDictView_Intersect)
+    s = VariableTracker.build(tx, set).call_function(tx, [self], {})
+    s.call_method(tx, "intersection_update", [other], {})
+    return s
+
+
+def _dictviews_xor(
+    self: BaseDictViewVariable,
+    tx: "InstructionTranslatorBase",
+    other: VariableTracker,
+    reverse: bool = False,
+) -> VariableTracker:
+    # ref: https://github.com/python/cpython/blob/3.13/Objects/dictobject.c#L6305-L6325 (dictviews_xor)
+    s = VariableTracker.build(tx, set).call_function(tx, [self], {})
+    s.call_method(tx, "symmetric_difference_update", [other], {})
+    return s
+
+
+class DictKeysVariable(BaseDictViewVariable):
     # PyDictKeys_Type: https://github.com/python/cpython/blob/v3.13.0/Objects/dictobject.c#L6365
     _cpython_type = dict_keys
 
     kv = "keys"
+
+    is_hashable = _dictview_set_is_hashable
+    tp_hash_impl = _dictview_set_hash_impl
+    nb_or_impl = _dictviews_or
+    nb_subtract_impl = _dictviews_sub
+    nb_and_impl = _dictview_intersect
+    nb_xor_impl = _dictviews_xor
 
     @property
     def set_items(self) -> set[VariableTracker]:
@@ -1981,7 +2022,7 @@ class DictKeysVariable(DictViewVariable):
         return ConstDictVariable.sq_contains_impl(self.dv_dict, tx, item)
 
     tp_methods = {
-        "isdisjoint": Method(DictViewVariable.isdisjoint),
+        "isdisjoint": Method(BaseDictViewVariable.isdisjoint),
     }
 
     def tp_richcompare_impl(
@@ -2009,41 +2050,11 @@ class DictKeysVariable(DictViewVariable):
         )
 
 
-class DictValuesVariable(DictViewVariable):
+class DictValuesVariable(BaseDictViewVariable):
     # PyDictValues_Type: https://github.com/python/cpython/blob/e76aa128fe/Objects/dictobject.c#L6615
     _cpython_type = dict_values
 
-    # dict_values is hashable (identity hash), unlike dict_keys/dict_items.
-    #
-    # CPython only inherits tp_hash from the base when BOTH tp_richcompare
-    # AND tp_hash are NULL on the type
-    # (https://github.com/python/cpython/blob/e76aa128fe/Objects/typeobject.c#L7665-L7679).
-    # dict_keys/dict_items set tp_richcompare (for set-like comparisons),
-    # so their tp_hash is NOT inherited — it stays NULL, and
-    # type_ready_set_hash sets it to PyObject_HashNotImplemented (unhashable)
-    # (https://github.com/python/cpython/blob/e76aa128fe/Objects/typeobject.c#L8066-L8085).
-    # dict_values does NOT set tp_richcompare
-    # (https://github.com/python/cpython/blob/e76aa128fe/Objects/dictobject.c#L6630),
-    # so it inherits object's tp_hash (PyObject_GenericHash) — hashable.
-    #
-    # Override DictViewVariable.tp_hash_impl to restore the base identity hash.
     kv = "values"
-
-    # dict.values() do not implement tp_as_number
-    nb_or_impl = None  # type: ignore[bad-override]
-    nb_inplace_or_impl = None  # type: ignore[bad-override]
-    nb_subtract_impl = None  # type: ignore[bad-override]
-    nb_inplace_subtract_impl = None  # type: ignore[bad-override]
-    nb_and_impl = None  # type: ignore[bad-override]
-    nb_inplace_and_impl = None  # type: ignore[bad-override]
-    nb_xor_impl = None  # type: ignore[bad-override]
-    nb_inplace_xor_impl = None  # type: ignore[bad-override]
-
-    def is_hashable(self) -> bool:
-        return True
-
-    def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
-        return super(DictViewVariable, self).tp_hash_impl(tx)
 
     @property
     def view_items_vt(self) -> list[VariableTracker]:
@@ -2070,11 +2081,18 @@ class DictValuesVariable(DictViewVariable):
             return "dict_values([" + ", ".join(items) + "])"
 
 
-class DictItemsVariable(DictViewVariable):
+class DictItemsVariable(BaseDictViewVariable):
     # PyDictItems_Type: https://github.com/python/cpython/blob/v3.13.0/Objects/dictobject.c#L6477
     _cpython_type = dict_items
 
     kv = "items"
+
+    is_hashable = _dictview_set_is_hashable
+    tp_hash_impl = _dictview_set_hash_impl
+    nb_or_impl = _dictviews_or
+    nb_subtract_impl = _dictviews_sub
+    nb_and_impl = _dictview_intersect
+    nb_xor_impl = _dictviews_xor
 
     @property
     def set_items(self) -> set["HashableTracker"]:
@@ -2156,7 +2174,7 @@ class DictItemsVariable(DictViewVariable):
         return DictItemsIterator.create(self.dv_dict.items)
 
     tp_methods = {
-        "isdisjoint": Method(DictViewVariable.isdisjoint),
+        "isdisjoint": Method(BaseDictViewVariable.isdisjoint),
     }
 
 

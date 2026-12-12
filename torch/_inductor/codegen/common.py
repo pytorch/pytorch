@@ -1033,7 +1033,7 @@ def _is_index_dtype_derived(
     (CSEVariable.index_dtype_derived): it has the kernel's index dtype by promotion
     from an index-dtype-derived input."""
     if (
-        not getattr(V.kernel, "index_dtype_placeholder", False)
+        not V.kernel.index_dtype_placeholder
         or V.kernel.explicit_index_dtype
         or name in _EXPLICIT_DTYPE_OPS
         or var_dtype != V.kernel.get_index_dtype_as_torch_dtype()
@@ -1052,9 +1052,7 @@ def check_dtype(
         and _is_runtime_triton_assert_target()
     ):
         written = (
-            V.kernel.index_dtype
-            if getattr(var, "index_dtype_derived", False)
-            else triton_type(dtype)
+            V.kernel.index_dtype if var.index_dtype_derived else triton_type(dtype)
         )
         buffer.writeline(f"tl.static_assert({var}.dtype == {written})")
     elif config.test_configs.static_cpp_dtype_assert and backend == "cpp":
@@ -2555,6 +2553,11 @@ class Kernel(CodeGen, Generic[CSEVariableType]):
     newvar_prefix: str = ""
     suffix: str = ""
     overrides: Callable[[], OpsHandler[Any]] | None = None
+    # Only a SIMDKernel whose body the int64 version of a dual kernel reuses sets
+    # these; see SIMDKernel.__init__.
+    index_dtype_placeholder: bool = False
+    explicit_index_dtype: bool = False
+    index_dtype_body_unshareable: bool = False
 
     def __init__(
         self, args: KernelArgs | None = None, increase_kernel_count: bool = True
@@ -3374,12 +3377,11 @@ class CSEProxy(DefaultHandler):
     ) -> CSEVariable | tuple[CSEVariable, ...]:
         self.kernel.num_reduction += 1
         values = value if isinstance(value, tuple) else (value,)
-        if getattr(self.kernel, "index_dtype_placeholder", False) and any(
+        if self.kernel.index_dtype_placeholder and any(
             v.index_dtype_derived for v in values
         ):
             # A reduction of index-dtype-derived values computes in the index dtype;
             # the int64 version builds its own body instead.
-            # pyrefly: ignore [missing-attribute]
             self.kernel.index_dtype_body_unshareable = True
         return self.kernel.reduction(dtype, src_dtype, reduction_type, value)
 
