@@ -8265,6 +8265,32 @@ class CPUReproTests(TestCase):
             actual = aoti_load_package(package_path)(x)
         self.assertEqual(actual, expected)
 
+    def test_max_empty_reduction_ranges(self):
+        # https://github.com/pytorch/pytorch/issues/209165
+        # Plain torch.compile counterpart of the AOTI test above. The
+        # softmax max reduction has reduction_ranges=[s0 // 2], which
+        # simplifies to 1, and max does not use the acc helper, so this
+        # covers the else branch indexing itervars[reduction_depth].
+        def fn(x, w1, w0):
+            v7 = x[:, :, :, 1::2]
+            v5 = torch.matmul(F.softmax(F.elu(v7), dim=-1), v7)
+            v2 = torch.sum(
+                torch.tanh(torch.relu(torch.cat([v5, v5], dim=2))), dim=1
+            )
+            v1 = F.elu(
+                F.linear(v2.permute(0, 2, 1), w1), alpha=0.0, inplace=True
+            )
+            return F.elu(
+                F.linear(v1.permute(0, 2, 1), w0), alpha=0.0, inplace=True
+            )
+
+        x = torch.randn(1, 2, 1, 3, requires_grad=True)
+        w1 = torch.randn(3, 2, requires_grad=True)
+        w0 = torch.randn(1, 1, requires_grad=True)
+        expected = fn(x, w1, w0)
+        actual = torch.compile(fn, fullgraph=True, dynamic=True)(x, w1, w0)
+        self.assertEqual(actual, expected)
+
 
 
 if __name__ == "__main__":
