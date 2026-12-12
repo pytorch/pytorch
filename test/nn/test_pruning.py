@@ -528,6 +528,24 @@ class TestPruningNN(NNTestCase):
                 f"Expected per_column_sums == [0, 20], got {per_column_sums}"
             )
 
+    def test_structured_pruning_zero_amount(self):
+        t = torch.randn(3, 4)
+        default_mask = torch.ones_like(t)
+        default_mask[0, 0] = 0
+        for p in (
+            prune.RandomStructured(amount=0.0, dim=1),
+            prune.LnStructured(amount=0, n=2, dim=1),
+        ):
+            # Nothing is pruned: the result equals the prior mask but is a
+            # new tensor, as when some channels are pruned.
+            mask = p.compute_mask(t, default_mask=default_mask)
+            self.assertEqual(mask, default_mask)
+            self.assertIsNot(mask, default_mask)
+            self.assertEqual(mask.dtype, t.dtype)
+            # A non-Tensor default_mask is rejected whatever the amount.
+            with self.assertRaises(AttributeError):
+                p.compute_mask(t, default_mask="invalid_tensor")
+
     def test_ln_structured_pruning(self):
         r"""Check Ln structured pruning by hand."""
         m = nn.Conv2d(3, 1, 2)
