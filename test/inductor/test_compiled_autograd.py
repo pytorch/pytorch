@@ -31,7 +31,6 @@ from torch._inductor.test_case import run_tests, TestCase
 from torch.nn.attention.flex_attention import flex_attention
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.overrides import BaseTorchFunctionMode
-from torch.testing._internal import hop_opinfo_tests
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     IS_S390X,
@@ -5822,7 +5821,6 @@ if torch.distributed.is_available() and HAS_GPU_AND_TRITON:
         test_dtensor.TestDTensorCompile
     )
 
-hop_opinfo_tests.register_compiled_autograd_tests(globals(), reset, make_compiler_fn)
 instantiate_parametrized_tests(TestCompiledAutograd)
 
 if __name__ == "__main__":

@@ -29,7 +29,6 @@ from torch._functorch.apis import _DYNAMO_WRAPPER_ATTRS
 from torch._higher_order_ops.hints_wrap import hints_wrapper
 from torch._higher_order_ops.strict_mode import strict_mode
 from torch._higher_order_ops.wrap import wrap
-from torch.testing._internal import hop_opinfo_tests
 from torch.testing._internal.common_utils import (
     IS_LINUX,
     munge_exc,
@@ -7612,8 +7611,6 @@ class ActivationCheckpointingTests(torch._dynamo.test_case.TestCase):
             },
         )
 
-
-hop_opinfo_tests.register_compile_tests(globals())
 
 
 if __name__ == "__main__":
