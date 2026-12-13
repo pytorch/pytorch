@@ -1742,6 +1742,70 @@ INSTANTIATE_KERNEL(
 
 enum class SegmentReduction { MAX, MEAN, MIN, SUM, PROD };
 
+// Metal flushes FP32 subnormals. Preserve each ordered product's rounding
+// with integer significands when the native multiply cannot represent it.
+inline float segment_backward_prod_mul(float a, float b) {
+  const uint ax = as_type<uint>(a) & 0x7fffffffu;
+  const uint bx = as_type<uint>(b) & 0x7fffffffu;
+  const uint sign = (as_type<uint>(a) ^ as_type<uint>(b)) & 0x80000000u;
+  if (ax >= 0x7f800000u || bx >= 0x7f800000u) {
+    if (ax > 0x7f800000u || bx > 0x7f800000u || ax == 0 || bx == 0) {
+      return a * b;
+    }
+    return as_type<float>(sign | 0x7f800000u);
+  }
+  if (ax == 0 || bx == 0) {
+    return as_type<float>(sign);
+  }
+  const float product = a * b;
+  if (ax >= 0x800000u && bx >= 0x800000u &&
+      (as_type<uint>(product) & 0x7fffffffu) >= 0x800000u) {
+    return product;
+  }
+  const uint am = (ax & 0x7fffffu) | (ax >= 0x800000u ? 0x800000u : 0);
+  const uint bm = (bx & 0x7fffffu) | (bx >= 0x800000u ? 0x800000u : 0);
+  const ulong mantissa = ulong(am) * bm;
+  const int exponent = max(int(ax >> 23), 1) + max(int(bx >> 23), 1) - 300;
+  const int leading = 63 - int(clz(mantissa));
+  int out_exponent = exponent + leading + 127;
+  const int shift = out_exponent > 0 ? leading - 23 : -exponent - 149;
+  ulong rounded;
+  if (shift > 0) {
+    if (shift >= 64) {
+      return as_type<float>(sign);
+    }
+    rounded = mantissa >> shift;
+    const ulong remainder = mantissa & ((1ul << shift) - 1);
+    const ulong halfway = 1ul << (shift - 1);
+    rounded += remainder > halfway || (remainder == halfway && (rounded & 1));
+  } else {
+    rounded = mantissa << -shift;
+  }
+  if (out_exponent <= 0) {
+    return as_type<float>(sign | uint(rounded));
+  }
+  if (rounded == 0x1000000ul) {
+    rounded >>= 1;
+    ++out_exponent;
+  }
+  return as_type<float>(
+      sign |
+      (out_exponent >= 255
+           ? 0x7f800000u
+           : (uint(out_exponent) << 23) | (uint(rounded) & 0x7fffffu)));
+}
+
+inline ushort segment_backward_prod_mul(ushort a, ushort b) {
+  const float fa = as_type<float>(uint(a) << 16);
+  const float fb = as_type<float>(uint(b) << 16);
+  const uint bits = as_type<uint>(segment_backward_prod_mul(fa, fb));
+  // Native BF16 conversions also flush subnormals; round to nearest even.
+  return ushort(
+      (bits & 0x7fffffffu) > 0x7f800000u
+          ? 0x7fc0u
+          : (bits + 0x7fffu + ((bits >> 16) & 1)) >> 16);
+}
+
 // Mirrors the CPU/CUDA backward arithmetic, rounding to T wherever they do.
 template <typename T, typename I, SegmentReduction R, bool PARALLEL>
 [[max_total_threads_per_threadgroup(INNER_TG_SIZE)]]
@@ -1823,13 +1887,32 @@ kernel void segment_reduce_backward(
         continue;
       }
       // Zero or NaN input: recompute the product of every other element
-      T exclusive = prod_initial;
-      for (I k = start; k < end; ++k) {
-        if (k != j) {
-          exclusive = T(float(exclusive) * float(values[k * stride]));
+      if IF_CONSTEXPR (is_same_v<T, bfloat>) {
+        // Keep BF16 intermediates as bits, avoiding native BF16 register
+        // flushes.
+        ushort exclusive = *reinterpret_cast<constant ushort*>(&prod_initial);
+        device const ushort* bits =
+            reinterpret_cast<device const ushort*>(values);
+        for (I k = start; k < end; ++k) {
+          if (k != j) {
+            exclusive = segment_backward_prod_mul(exclusive, bits[k * stride]);
+          }
         }
+        reinterpret_cast<device ushort*>(grads)[j * stride] =
+            segment_backward_prod_mul(
+                reinterpret_cast<device const ushort*>(grad)[out_idx],
+                exclusive);
+      } else {
+        T exclusive = prod_initial;
+        for (I k = start; k < end; ++k) {
+          if (k != j) {
+            exclusive = T(segment_backward_prod_mul(
+                float(exclusive), float(values[k * stride])));
+          }
+        }
+        grads[j * stride] =
+            T(segment_backward_prod_mul(float(g), float(exclusive)));
       }
-      grads[j * stride] = T(float(g) * float(exclusive));
     }
   }
 }

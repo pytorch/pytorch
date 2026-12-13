@@ -590,6 +590,38 @@ instantiate_device_type_tests(TestSegmentReductions, globals(), allow_xpu=True)
 
 
 class TestSegmentReductionsBackward(TestCase):
+    @parametrize("mode", ["lengths", "offsets"])
+    @dtypes(torch.float, torch.bfloat16)
+    def test_prod_backward_subnormal_rounding(self, device, dtype, mode):
+        tiny = torch.finfo(dtype).tiny
+        bits = 23 if dtype == torch.float else 7
+        values = torch.tensor([
+            [0, tiny, 0.5, 2**126, 2],
+            [0, tiny, 2.0**(-bits - 1), 2**126, 2**(bits + 1)],
+            [0, -tiny, 0.5, 1, 1],
+            [0, tiny, 3 * 2.0**(-bits - 1), 2**126, 2**bits],
+        ], dtype=dtype)
+        backward = torch.ops.aten._segment_reduce_backward
+        for size in (5, 1024):
+            data = torch.ones(4, size, dtype=dtype)
+            data[:, :5] = values
+            metadata = torch.full((4, 1), size, dtype=torch.long)
+            if mode == "offsets":
+                metadata = torch.cat((torch.zeros_like(metadata), metadata), 1)
+            for initial in (None, 0.5):
+                kwargs = {mode: metadata, "axis": 1, "initial": initial}
+                saved = torch.segment_reduce(data, "prod", **kwargs)
+                grad = torch.ones_like(saved)
+                expected = backward(grad, saved, data, "prod", **kwargs)
+                actual_data = data.to(device).detach().requires_grad_()
+                kwargs[mode] = metadata.to(device)
+                actual = backward(grad.to(device), saved.to(device), actual_data.detach(), "prod", **kwargs)
+                # Compare bits on CPU, including subnormals and signed zeros.
+                int_dtype = torch.int32 if dtype == torch.float else torch.int16
+                self.assertEqual(actual.cpu().view(int_dtype), expected.view(int_dtype))
+                torch.segment_reduce(actual_data, "prod", **kwargs).backward(grad.to(device))
+                self.assertEqual(actual_data.grad.cpu().view(int_dtype), expected.view(int_dtype))
+
     @parametrize("reduce", ["sum", "mean", "max", "min", "prod"])
     @parametrize("mode", ["lengths", "offsets"])
     @dtypes(torch.bfloat16)
