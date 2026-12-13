@@ -336,6 +336,7 @@ void nccl_ep_update_handle(
         topk_idx.scalar_type() == at::kInt || topk_idx.scalar_type() == at::kLong,
         "topk_idx must have dtype int32 or int64, got ",
         topk_idx.scalar_type());
+    NcclEpOperation operation(handle->group);
     TORCH_CHECK_VALUE(
         topk_idx.sizes() == handle->topk_idx.sizes(),
         "Routing updates must preserve the original top-k shape");
@@ -345,7 +346,6 @@ void nccl_ep_update_handle(
     TORCH_CHECK_VALUE(
         handle->layout != NcclEpLayout::ExpertMajor || recv_expert_counter.has_value(),
         "expert_major routing updates require per-expert token counts");
-    NcclEpOperation operation(handle->group);
     operation.check_device(topk_idx);
     if (handle->recv_total_counter.defined()) operation.check_device(handle->recv_total_counter);
     at::Tensor expert_counter = recv_expert_counter.value_or(handle->recv_expert_counter);
@@ -491,9 +491,9 @@ static void nccl_ep_dispatch_impl(
     std::optional<at::Tensor> out_topk_weights,
     std::optional<at::Tensor> out_topk_idx,
     bool backward) {
+    NcclEpOperation operation(handle->group);
     check_dispatch_shapes(
         *handle, tokens, topk_weights, out_tokens, out_topk_weights, out_topk_idx);
-    NcclEpOperation operation(handle->group);
     auto stream = at::cuda::getCurrentCUDAStream();
     auto ep_handle = reinterpret_cast<ncclEpHandle_t>(handle->handle);
 
@@ -557,9 +557,9 @@ static void nccl_ep_combine_impl(
     const std::optional<at::Tensor>& topk_weights,
     const std::optional<at::Tensor>& out_topk_weights,
     bool backward) {
+    NcclEpOperation operation(handle->group);
     check_combine_shapes(
         *handle, expert_tokens, out_tokens, topk_weights, out_topk_weights);
-    NcclEpOperation operation(handle->group);
     auto stream = at::cuda::getCurrentCUDAStream();
     auto ep_handle = reinterpret_cast<ncclEpHandle_t>(handle->handle);
 
