@@ -2972,6 +2972,17 @@ raise RuntimeError("device assert did not fire")
         self.assertEqual(counted.numel(), val + 1)
         self.assertEqual(counted[val].item(), 2)
 
+    @largeTensorTest("14GB", "cuda")
+    @serialTest()
+    def test_bincount_int64_overflow(self):
+        # value * nbins overflows int64 once nbins > ~3.04e9. Float weights
+        # keep the output at 4 bytes per bin.
+        val = 3_100_000_000
+        t = torch.tensor([val, val], device="cuda")
+        counted = t.bincount(torch.ones(2, device="cuda"))
+        self.assertEqual(counted.numel(), val + 1)
+        self.assertEqual(counted[val].item(), 2)
+
     def test_tiny_half_norm_(self):
         a = torch.arange(25).cuda().float()
         a /= 100000000
