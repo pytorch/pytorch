@@ -336,6 +336,7 @@ void nccl_ep_update_handle(
         topk_idx.scalar_type() == at::kInt || topk_idx.scalar_type() == at::kLong,
         "topk_idx must have dtype int32 or int64, got ",
         topk_idx.scalar_type());
+    NcclEpOperation operation(handle->group);
     TORCH_CHECK_VALUE(
         topk_idx.sizes() == handle->topk_idx.sizes(),
         "Routing updates must preserve the original top-k shape");
@@ -345,7 +346,6 @@ void nccl_ep_update_handle(
     TORCH_CHECK_VALUE(
         handle->layout != NcclEpLayout::ExpertMajor || recv_expert_counter.has_value(),
         "expert_major routing updates require per-expert token counts");
-    NcclEpOperation operation(handle->group);
     operation.check_device(topk_idx);
     if (handle->recv_total_counter.defined()) operation.check_device(handle->recv_total_counter);
     at::Tensor expert_counter = recv_expert_counter.value_or(handle->recv_expert_counter);
@@ -392,10 +392,21 @@ static void check_rows(
     const NcclEpHandle& handle,
     const at::Tensor& tokens,
     const char* name,
-    bool check_row_bytes = true) {
+    bool mxfp8 = false) {
     TORCH_CHECK_VALUE(tokens.dim() == 2, name, " must be 2D, got ", tokens.sizes());
-    if (!check_row_bytes) return;
-    const int64_t row_bytes = tokens.size(1) * tokens.element_size();
+    const int64_t hidden_size = tokens.size(1);
+    if (mxfp8) {
+        TORCH_CHECK_VALUE(
+            tokens.scalar_type() == at::kBFloat16,
+            "MXFP8 combine requires BF16 tokens, got ", tokens.scalar_type());
+        TORCH_CHECK_VALUE(
+            hidden_size > 0 && hidden_size % 512 == 0,
+            "MXFP8 combine hidden size must be a positive multiple of 512, got ",
+            hidden_size);
+    }
+    // MXFP8 stores one payload byte per element and one scale byte per block of 32.
+    const int64_t row_bytes =
+        mxfp8 ? hidden_size + hidden_size / 32 : hidden_size * tokens.element_size();
     TORCH_CHECK_VALUE(
         row_bytes <= handle.group->max_token_bytes,
         name, " rows are ", row_bytes, " bytes, above max_token_bytes (",
@@ -463,9 +474,9 @@ static void check_combine_shapes(
     const at::Tensor& out_tokens,
     const std::optional<at::Tensor>& topk_weights,
     const std::optional<at::Tensor>& out_topk_weights,
-    bool check_row_bytes) {
+    bool mxfp8) {
     const auto& topk = handle.topk_idx;
-    check_rows(handle, expert_tokens, "expert_tokens", check_row_bytes);
+    check_rows(handle, expert_tokens, "expert_tokens", mxfp8);
     TORCH_CHECK_VALUE(
         out_tokens.dim() == 2 && out_tokens.size(0) == topk.size(0) &&
             out_tokens.size(1) == expert_tokens.size(1) &&
@@ -502,6 +513,7 @@ static void nccl_ep_dispatch_impl(
     TORCH_INTERNAL_ASSERT(
         scales.has_value() == (quant_recipe == NCCL_EP_DISP_QUANT_FWD) &&
         out_scales.has_value() == scales.has_value());
+    NcclEpOperation operation(handle->group);
     check_dispatch_shapes(
         *handle, tokens, topk_weights, out_tokens, out_topk_weights, out_topk_idx);
     if (scales) {
@@ -520,7 +532,6 @@ static void nccl_ep_dispatch_impl(
                 "MXFP8 scale storage must be 16-byte aligned");
         }
     }
-    NcclEpOperation operation(handle->group);
     auto stream = at::cuda::getCurrentCUDAStream();
     auto ep_handle = reinterpret_cast<ncclEpHandle_t>(handle->handle);
 
@@ -595,11 +606,10 @@ static void nccl_ep_combine_impl(
     const std::optional<at::Tensor>& out_topk_weights,
     bool backward,
     ncclEpCombQuant_t quant_recipe = NCCL_EP_COMB_QUANT_NONE) {
-    // MXFP8 combine checks its quantized row size natively.
+    NcclEpOperation operation(handle->group);
     check_combine_shapes(
         *handle, expert_tokens, out_tokens, topk_weights, out_topk_weights,
-        quant_recipe == NCCL_EP_COMB_QUANT_NONE);
-    NcclEpOperation operation(handle->group);
+        quant_recipe == NCCL_EP_COMB_QUANT_MXFP8);
     auto stream = at::cuda::getCurrentCUDAStream();
     auto ep_handle = reinterpret_cast<ncclEpHandle_t>(handle->handle);
 

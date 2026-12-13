@@ -1829,6 +1829,7 @@ class TokenSwitchLifecycleTest(MultiProcContinuousTest):
         switch, routing = self._inputs()
         ep = switch._ep
         caller = torch.cuda.Stream(priority=-1)
+        caller.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(caller):
             tokens, weights, received, scores, ids = self._buffers(self.rank)
             ep._nccl_ep_dispatch(routing.handle, tokens, weights, received, scores, ids)
@@ -1868,7 +1869,9 @@ class TokenSwitchLifecycleTest(MultiProcContinuousTest):
         for phase, shift in enumerate((1, 2, 1)):
             with torch.cuda.stream(producer):
                 if phase:
-                    routing.handle.update(self._ids(shift, dtype=torch.int32))
+                    routing = switch.update_routing(
+                        routing, self._ids(shift, dtype=torch.int32)
+                    )
                 tokens, weights, received, scores, ids = self._buffers(self.rank, phase)
             consumer.wait_stream(producer)
             with torch.cuda.stream(consumer):
@@ -1899,6 +1902,7 @@ class TokenSwitchLifecycleTest(MultiProcContinuousTest):
     def test_int32_routing_on_producer_stream(self):
         switch = self._switch()
         producer = torch.cuda.Stream(priority=-1)
+        producer.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(producer):
             for shift in range(1, 4):
                 ids = self._ids(shift, dtype=torch.int32)
@@ -1917,17 +1921,27 @@ class TestRoutingUpdate(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
     def test_update_reuses_handle(self):
-        switch = TokenSwitchNCCL.__new__(TokenSwitchNCCL)
-        handle = Mock()
+        native = Mock()
+        handle = native._NcclEpHandle.create.return_value
         old_ids = torch.zeros(4, 1, dtype=torch.int64)
         new_ids = torch.ones_like(old_ids)
         counts = torch.zeros(1, dtype=torch.int32)
-        routing = Routing(handle, old_ids, "expert_major")
-        updated = switch.update_routing(routing, new_ids, counts)
-        handle.update.assert_called_once()
-        self.assertIs(handle.update.call_args.args[0], new_ids)
-        self.assertEqual(handle.update.call_args.args[1], counts)
-        self.assertIsNot(handle.update.call_args.args[1], counts)
+
+        def update(native_handle, ids, out_counts):
+            self.assertIs(native_handle, handle)
+            self.assertIs(ids, new_ids)
+            self.assertIsNot(out_counts, counts)
+            out_counts.fill_(3)
+
+        native._nccl_ep_update_handle.side_effect = update
+        with patch(
+            "torch.distributed._token_switch._import_nccl_ep", return_value=native
+        ):
+            switch = TokenSwitchNCCL(Mock(), 2, 4, 4, 128)
+            routing = switch.create_routing(old_ids, counts, layout="flat")
+            updated = switch.update_routing(routing, new_ids)
+        native._nccl_ep_update_handle.assert_called_once()
+        self.assertEqual(counts, torch.full_like(counts, 3))
         self.assertIs(updated.handle, handle)
         self.assertIs(updated.topk_idx, new_ids)
         self.assertEqual(updated.layout, routing.layout)
@@ -1970,15 +1984,18 @@ class TokenSwitchRoutingTest(MultiProcContinuousTest):
                 ids = torch.full((16, 1), self.rank, device="cuda", dtype=dtype)
                 counts = torch.zeros(1, device="cuda", dtype=torch.int32)
                 routing = switch.create_routing(ids, counts, layout=layout)
+                self.assertFalse(hasattr(routing.handle, "update"))
                 with self.assertRaisesRegex(TypeError, "int32 or int64"):
-                    routing.handle.update(ids.float(), counts)
+                    switch.update_routing(routing, ids.float(), counts)
                 with self.assertRaisesRegex(ValueError, "original top-k shape"):
-                    routing.handle.update(ids[:8], counts)
+                    switch.update_routing(routing, ids[:8], counts)
                 with self.assertRaisesRegex(ValueError, "original device"):
-                    routing.handle.update(torch.zeros(16, 1, dtype=dtype), counts)
+                    switch.update_routing(
+                        routing, torch.zeros(16, 1, dtype=dtype), counts
+                    )
                 if layout == "expert_major":
                     with self.assertRaisesRegex(ValueError, "per-expert token counts"):
-                        routing.handle.update(ids)
+                        switch.update_routing(routing, ids)
                 rows = _source_rows(self.rank)[:, None]
                 tokens = rows.expand(16, 64).to(torch.bfloat16)
                 weights = rows.float() / 128
@@ -1992,7 +2009,9 @@ class TokenSwitchRoutingTest(MultiProcContinuousTest):
                 expert_grads = torch.zeros_like(outputs[0])
 
                 def step():
-                    updated = switch.update_routing(routing, ids, counts)
+                    updated = switch.update_routing(
+                        routing, ids, counts if layout == "expert_major" else None
+                    )
                     for output in outputs:
                         if output is not None:
                             output.zero_()
@@ -2301,6 +2320,25 @@ class TokenSwitchMXFP8Test(MultiProcContinuousTest):
             )
         del graph
         gc.collect()
+
+    @skip_if_lt_x_gpu(2)
+    def test_mxfp8_combine_rejects_oversized_wire_rows(self):
+        switch = self._switch("push_pull")
+        ids = torch.full((16, 1), self.rank, device="cuda", dtype=torch.int64)
+        counts = torch.zeros(1, device="cuda", dtype=torch.int32)
+        routing = switch.create_routing(
+            ids, counts, layout="expert_major", alignment=32
+        )
+        expert_tokens = torch.zeros(
+            self.world_size * 16, 1024, device="cuda", dtype=torch.bfloat16
+        )
+        grad_weights = expert_tokens.new_zeros(
+            expert_tokens.shape[0], dtype=torch.float32
+        )
+        with self.assertRaisesRegex(ValueError, "1056 bytes, above max_token_bytes"):
+            switch.combine_quantized(routing, expert_tokens)
+        with self.assertRaisesRegex(ValueError, "1056 bytes, above max_token_bytes"):
+            switch.combine_backward_quantized(routing, expert_tokens, grad_weights)
 
     @skip_if_lt_x_gpu(2)
     def test_pull_push_rejects_mxfp8_combine(self):

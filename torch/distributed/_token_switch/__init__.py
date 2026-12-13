@@ -145,18 +145,27 @@ class Routing:
     _opaque_handle: _NCCLEPObject
     topk_idx: torch.Tensor
     layout: str = "flat"
+    _per_expert_token_counts: torch.Tensor | None = None
 
-    def __init__(self, handle: object, topk_idx: torch.Tensor, layout: str = "flat"):
+    def __init__(
+        self,
+        handle: object,
+        topk_idx: torch.Tensor,
+        layout: str = "flat",
+        *,
+        per_expert_token_counts: torch.Tensor | None = None,
+    ):
         opaque_handle = (
             handle if isinstance(handle, _NCCLEPObject) else _NCCLEPObject(handle)
         )
         object.__setattr__(self, "_opaque_handle", opaque_handle)
         object.__setattr__(self, "topk_idx", topk_idx)
         object.__setattr__(self, "layout", layout)
+        object.__setattr__(self, "_per_expert_token_counts", per_expert_token_counts)
 
     @property
     def handle(self) -> object:
-        return self._opaque_handle.value
+        return self._opaque_handle.native()
 
 
 @torch.library.custom_op(
@@ -212,7 +221,7 @@ def _update_routing_op(handle, topk_idx, per_expert_token_counts):
     counts = (
         per_expert_token_counts.clone() if per_expert_token_counts is not None else None
     )
-    handle.value.update(topk_idx, counts)
+    _import_nccl_ep()._nccl_ep_update_handle(handle.value, topk_idx, counts)
     handle.versions[0] += 1
     return _NCCLEPObject(handle.value, handle.versions), counts
 
@@ -472,7 +481,7 @@ _combine_sync_op.register_autograd(
 
 # Communication and routing updates share native state without data edges, so
 # keep them in program order. Ordering also keeps them out of rematerialization.
-# Effects do not apply to the mutating *_out ops; a stale handle there raises.
+# The mutating *_out ops cannot be registered as ordered effects.
 for _op in (
     _create_routing_op,
     _update_routing_op,
@@ -1031,7 +1040,12 @@ class TokenSwitchNCCL(TokenSwitch):
         )
         if per_expert_token_counts is not None:
             per_expert_token_counts.copy_(counts)
-        return Routing(handle=handle, topk_idx=topk_idx, layout=layout)
+        return Routing(
+            handle=handle,
+            topk_idx=topk_idx,
+            layout=layout,
+            per_expert_token_counts=per_expert_token_counts,
+        )
 
     def update_routing(
         self,
@@ -1044,13 +1058,26 @@ class TokenSwitchNCCL(TokenSwitch):
         Create the routing before CUDA graph capture. Use the returned routing
         for dispatch/combine, and keep it and its input storage alive for replay.
         Do not update a handle while an earlier forward still needs its backward.
+        For flat routing, omitting ``per_expert_token_counts`` refreshes the
+        count tensor associated with ``routing``, if any. Expert-major updates
+        require an explicit count tensor.
+
+        In a torch.compile region that updates routing, use the functional
+        dispatch and combine calls so the compiler preserves their ordering.
         """
+        if per_expert_token_counts is None and routing.layout == "flat":
+            per_expert_token_counts = routing._per_expert_token_counts
         handle, counts = _update_routing_op(
             routing._opaque_handle, topk_idx, per_expert_token_counts
         )
         if per_expert_token_counts is not None:
             per_expert_token_counts.copy_(counts)
-        return Routing(handle=handle, topk_idx=topk_idx, layout=routing.layout)
+        return Routing(
+            handle=handle,
+            topk_idx=topk_idx,
+            layout=routing.layout,
+            per_expert_token_counts=per_expert_token_counts,
+        )
 
     def _dispatch(
         self,
