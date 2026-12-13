@@ -723,6 +723,127 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
     @inductor_config.patch("fx_graph_remote_cache", False)
     @inductor_config.patch("fx_graph_cache", True)
     @functorch_config.patch(
+        {
+            "enable_autograd_cache": True,
+            "autograd_cache_allow_custom_autograd_functions": True,
+        }
+    )
+    @parametrize("dynamic", (False, True))
+    def test_input_mutation_in_bw_storage_overlap(self, dynamic):
+        """
+        A cache hit for a graph whose input is mutated only in the backward
+        must still guard on the input storage overlap, so the other aliasing
+        pattern recompiles.
+        """
+
+        class Fn(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x, buf, y):
+                ctx.save_for_backward(buf, y)
+                return x * 2
+
+            @staticmethod
+            def backward(ctx, grad):
+                buf, y = ctx.saved_tensors
+                before = y.clone()
+                buf.add_(1)
+                return grad * 2 + (y - before), None, None
+
+        def fn(x, buf, y):
+            return Fn.apply(x, buf, y)
+
+        def disjoint():
+            return torch.ones(4, requires_grad=True), torch.zeros(4), torch.zeros(4)
+
+        def aliased():
+            buf = torch.zeros(4)
+            return torch.ones(4, requires_grad=True), buf, buf.view(-1)
+
+        compiled_fn = torch.compile(fn, backend="inductor", dynamic=dynamic)
+
+        def check(make_args):
+            eager_args, compiled_args = make_args(), make_args()
+            fn(*eager_args).sum().backward()
+            compiled_fn(*compiled_args).sum().backward()
+            self.assertEqual(eager_args, compiled_args)
+            self.assertEqual(eager_args[0].grad, compiled_args[0].grad)
+
+        for make_args in (disjoint, aliased):
+            check(make_args)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 2)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 0)
+
+        self._clear_dynamo_and_codecache()
+        for make_args in (disjoint, aliased):
+            check(make_args)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 2)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 2)
+
+    @inductor_config.patch("fx_graph_remote_cache", False)
+    @inductor_config.patch("fx_graph_cache", True)
+    @functorch_config.patch(
+        {
+            "enable_autograd_cache": True,
+            "autograd_cache_allow_custom_autograd_functions": True,
+        }
+    )
+    def test_input_mutation_in_bw_storage_overlap_killswitch(self):
+        """
+        With the storage-overlap partition guard killswitch off, a cache hit
+        installs no overlap guard, so the graph must not depend on input
+        aliasing that is only mutated in the backward, including when the entry
+        was written with the killswitch on.
+        """
+
+        class Fn(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x, buf, y):
+                ctx.save_for_backward(buf)
+                return x * 2 + y
+
+            @staticmethod
+            def backward(ctx, grad):
+                (buf,) = ctx.saved_tensors
+                buf.add_(1)
+                return grad * 2, None, None
+
+        def fn(x, buf, y):
+            return Fn.apply(x, buf, y)
+
+        def disjoint():
+            return torch.ones(4, requires_grad=True), torch.zeros(4), torch.ones(4)
+
+        def aliased():
+            buf = torch.zeros(4)
+            return torch.ones(4, requires_grad=True), buf, buf.view(-1)
+
+        def check(make_args):
+            eager_args, compiled_args = make_args(), make_args()
+            eager_out, compiled_out = fn(*eager_args), compiled_fn(*compiled_args)
+            self.assertEqual(eager_out, compiled_out)
+            eager_out.sum().backward()
+            compiled_out.sum().backward()
+            self.assertEqual(eager_args, compiled_args)
+
+        compiled_fn = torch.compile(fn, backend="inductor")
+        check(aliased)
+        self._clear_dynamo_and_codecache()
+        knob = "pytorch/compiler:aot_autograd_storage_overlap_partition_guard"
+        with patch(
+            "torch._utils_internal.justknobs_check",
+            side_effect=lambda name, default=True: default and name != knob,
+        ):
+            check(aliased)
+            check(disjoint)
+            self._clear_dynamo_and_codecache()
+            check(aliased)
+            check(disjoint)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 2)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
+
+    @inductor_config.patch("fx_graph_remote_cache", False)
+    @inductor_config.patch("fx_graph_cache", True)
+    @functorch_config.patch(
         {"enable_autograd_cache": True, "strict_autograd_cache": True}
     )
     def test_lookup_races_with_concurrent_clear(self):
