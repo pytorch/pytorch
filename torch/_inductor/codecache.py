@@ -928,9 +928,8 @@ class FxGraphCachePickler(pickle.Pickler):
         """
         Custom reducer to pickle SymInts.
         """
-        # For hashing purposes, we only care about the name of the symbol and not the
-        # backed value. We evaluate guards stored with a cached graph to ensure a cached
-        # entity with SymInt args is safe to reuse.
+        # Hash the symbolic expression without its concrete hint. FxGraphHashDetails
+        # records strict input ranges separately. Guards are checked on lookup.
         return (_ident, (str(s),))
 
     def _reduce_symbool(self, s: torch.SymBool) -> tuple[Callable[[T], T], tuple[str]]:
@@ -1640,15 +1639,6 @@ class FxGraphHashDetails:
             else:
                 processed_inputs.append(inp)
         self.example_inputs = processed_inputs
-        # Both FX and AOTAutograd replay saved guards into the current
-        # ShapeEnv on a hit. The same example size can satisfy a cached guard
-        # (e.g. s < 10) that would invalidate the new declared range [3, 10].
-        # Key by bounds in placeholder order, independently of concrete hints.
-        symints = FxGraphCache._filter_backed_symints(example_inputs)
-        if symints and (shape_env := FxGraphCache._get_shape_env()) is not None:
-            self.input_symbol_ranges = tuple(
-                str(shape_env.var_to_range.get(s.node.expr)) for s in symints
-            )
         self.cache_key_tag = cconfig.cache_key_tag
         self.nested_inductor_config_patches = (
             _collect_nested_region_inductor_config_patches_for_hash(gm)
@@ -1805,7 +1795,7 @@ class FxGraphHashDetails:
             device_types, lambda iface: iface.conv_allow_tf32()
         )
         # mm_allow_tf32 adds no hint guard for dims under a strict user min/max,
-        # and neither the key nor the replayed guards record those constraints.
+        # so the key must distinguish strict dimensions from unconstrained ones.
         # Without this, an entry compiled with a plain mark_dynamic would replay
         # its guard onto a constrained dim and raise ConstraintViolationError.
         shape_env = FxGraphCache._get_shape_env()
@@ -1813,6 +1803,13 @@ class FxGraphHashDetails:
             strict_syms := strict_constraint_symbols(shape_env)
         ):
             self.strict_constraint_symbols = sorted(str(s) for s in strict_syms)
+            # Two strict ranges can cover the same example size. Replaying a
+            # guard from [3, 10] at size 5 would narrow a later [3, 20] range.
+            # Only strict symbols can trigger a constraint violation here.
+            if not config.unsafe_skip_cache_dynamic_shape_guards:
+                self.strict_constraint_ranges = sorted(
+                    (str(s), str(shape_env.bound_sympy(s))) for s in strict_syms
+                )
 
         # compile-on-one-rank changes wrapper and kernel codegen (runtime device
         # resolution, DeviceProperties(index=None)) even for graphs that contain no
@@ -1905,7 +1902,6 @@ class FxGraphHashDetails:
         # Include hint overrides in the cache key because _reduce_symint
         # only hashes symbol names, not hint values.
         self.var_to_hint_override: dict[str, int] = {}
-        shape_env = FxGraphCache._get_shape_env()
         if shape_env is not None and shape_env.var_to_hint_override:
             self.var_to_hint_override = {
                 str(sym): val
