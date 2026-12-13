@@ -44,6 +44,7 @@ from .ctx_manager import (
     ContextWrappingVariable,
     CUDADeviceVariable,
     CudagraphOverrideVariable,
+    CudnnFlagsVariable,
     DisabledSavedTensorsHooksVariable,
     DualLevelContextManager,
     DynamoConfigPatchVariable,

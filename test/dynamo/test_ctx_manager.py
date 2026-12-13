@@ -1967,6 +1967,71 @@ class GraphModule(torch.nn.Module):
         opt_f(torch.randn(2, 2, 2, 2).to(dtype=torch.float16))
         self.assertEqual(cnts.frame_count, 2)
 
+    def test_cudnn_flags_ctx_manager(self):
+        orig = torch.backends.cudnn.enabled, torch.backends.cudnn.deterministic
+
+        @torch._dynamo.allow_in_graph
+        def check_flags(enabled, deterministic):
+            self.assertEqual(torch.backends.cudnn.enabled, enabled)
+            self.assertEqual(torch.backends.cudnn.deterministic, deterministic)
+
+        def f(x):
+            y = x.log_softmax(-1)
+            with torch.backends.cudnn.flags(enabled=False, deterministic=True):
+                y = y * 2
+                check_flags(False, True)
+            check_flags(*orig)
+            return y.sum()
+
+        x = torch.randn(4, 5)
+        cnts = torch._dynamo.testing.CompileCounter()
+        self.assertEqual(torch.compile(f, backend=cnts, fullgraph=True)(x), f(x))
+        self.assertEqual(cnts.frame_count, 1)
+        self.assertEqual(
+            (torch.backends.cudnn.enabled, torch.backends.cudnn.deterministic), orig
+        )
+
+    def test_cudnn_flags_ctx_manager_graph_break(self):
+        orig = torch.backends.cudnn.enabled
+
+        @torch._dynamo.allow_in_graph
+        def check_enabled(enabled):
+            self.assertEqual(torch.backends.cudnn.enabled, enabled)
+
+        def f(x):
+            with torch.backends.cudnn.flags(enabled=not orig):
+                x = x * 2
+                check_enabled(not orig)
+                torch._dynamo.graph_break()
+                x = x + 1
+                check_enabled(not orig)
+            check_enabled(orig)
+            return x
+
+        x = torch.randn(4)
+        cnts = torch._dynamo.testing.CompileCounter()
+        self.assertEqual(torch.compile(f, backend=cnts)(x), f(x))
+        self.assertEqual(cnts.frame_count, 2)
+        self.assertEqual(torch.backends.cudnn.enabled, orig)
+
+    def test_cudnn_flags_ctx_manager_restores_runtime_state(self):
+        # cudnn flags are not guarded: a flag changed after compiling must be
+        # restored to its runtime value, not the value seen while tracing.
+        orig = torch.backends.cudnn.enabled
+
+        def f(x):
+            with torch.backends.cudnn.flags(enabled=orig):
+                x = x * 2
+            return x
+
+        cnts = torch._dynamo.testing.CompileCounter()
+        opt_f = torch.compile(f, backend=cnts, fullgraph=True)
+        opt_f(torch.randn(4))
+        with torch.backends.cudnn.flags(enabled=not orig):
+            opt_f(torch.randn(4))
+            self.assertEqual(torch.backends.cudnn.enabled, not orig)
+        self.assertEqual(cnts.frame_count, 1)
+
     # test sdpa_kernel graph break with 2 arguments
     def test_sdpa_kernel_ctx_manager3(self):
         modified_backend_state = {

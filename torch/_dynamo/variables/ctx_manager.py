@@ -21,6 +21,7 @@ restoring state changes.
 import contextlib
 import inspect
 import logging
+import operator
 import types
 import warnings
 from collections.abc import Callable, Sequence, Sized
@@ -1665,6 +1666,76 @@ class SDPAKernelVariable(ContextWrappingVariable):
     # since dynamo reconstructs the contents of target_values one-by-one
     def fn_name(self) -> str:
         return "_sdpa_kernel_variadic"
+
+    def python_type(self) -> type:
+        return contextlib._GeneratorContextManager
+
+
+class CudnnFlagsVariable(ContextWrappingVariable):
+    """represents torch.backends.cudnn.flags
+
+    target_values holds every argument of flags() in signature order, so that
+    reconstruct can call flags(*target_values) after a graph break.
+
+    The flags are set while tracing, so ops that choose a cuDNN kernel at trace
+    time (e.g. ctc_loss, batch_norm, RNNs) see them. The set_flags calls are
+    also recorded in the Dynamo graph, but like sdpa_kernel they do not survive
+    AOTAutograd, so ops that choose at runtime (e.g. convolution) run with the
+    flags set outside the compiled region.
+    """
+
+    _nonvar_fields = {
+        "prev_flags",
+        "prev_precision",
+        "prev_flags_node",
+        "prev_precision_node",
+        *ContextWrappingVariable._nonvar_fields,
+    }
+
+    @staticmethod
+    def create(target_values: list[Any], **kwargs: Any) -> "CudnnFlagsVariable":
+        return CudnnFlagsVariable(target_values=target_values, **kwargs)
+
+    def enter(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+        backends = torch.backends
+        keys = backends.cudnn._FP32_PRECISION_STATE_KEYS
+        self.prev_precision = backends._get_fp32_precision_state(*keys)
+        self.prev_flags = backends.cudnn.set_flags(*self.target_values)
+
+        def restore() -> None:
+            backends.cudnn.set_flags(*self.prev_flags)
+            backends._set_fp32_precision_state(self.prev_precision)
+
+        self.set_cleanup_hook(tx, restore)
+        # cudnn flags are not guarded, so the graph restores the values it sees
+        # at runtime rather than the ones seen while tracing.
+        node = tx.output.create_node
+        get_precision = backends._get_fp32_precision_state
+        self.prev_precision_node = node("call_function", get_precision, keys, {})
+        args = tuple(self.target_values)
+        self.prev_flags_node = node("call_function", backends.cudnn.set_flags, args, {})
+        return variables.ConstantVariable.create(None)
+
+    def exit(
+        self, tx: "InstructionTranslatorBase", *args: VariableTracker
+    ) -> VariableTracker:
+        self.cleanup_assert()
+        node = tx.output.create_node
+        flags = self.prev_flags_node
+        prev = tuple(
+            node("call_function", operator.getitem, (flags, i), {})
+            for i in range(len(self.prev_flags))
+        )
+        set_precision = torch.backends._set_fp32_precision_state
+        node("call_function", torch.backends.cudnn.set_flags, prev, {})
+        node("call_function", set_precision, (self.prev_precision_node,), {})
+        return variables.ConstantVariable.create(None)
+
+    def module_name(self) -> str:
+        return "torch.backends.cudnn"
+
+    def fn_name(self) -> str:
+        return "flags"
 
     def python_type(self) -> type:
         return contextlib._GeneratorContextManager

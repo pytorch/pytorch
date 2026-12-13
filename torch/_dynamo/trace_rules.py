@@ -2649,7 +2649,6 @@ torch_non_c_binding_in_graph_functions = dict.fromkeys(
         "torch.backends.cuda.preferred_rocm_fa_library",
         "torch.backends.cuda.sdp_kernel",
         "torch.backends.cudnn._init",
-        "torch.backends.cudnn.flags",
         "torch.backends.cudnn.is_acceptable",
         "torch.backends.cudnn.is_available",
         "torch.backends.cudnn.set_flags",

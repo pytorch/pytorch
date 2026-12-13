@@ -227,6 +227,7 @@ supported_ctx_manager_classes = dict.fromkeys(
         # This allows us to support calling functions decorated with these
         # context managers, without much extra effort or code dup.
         torch.nn.attention.sdpa_kernel.__wrapped__,  # type: ignore[attr-defined]
+        torch.backends.cudnn.flags.__wrapped__,  # type: ignore[attr-defined]
     ]
 )
 
@@ -567,6 +568,7 @@ class TorchCtxManagerClassVariable(BaseTorchVariable):
     ) -> "VariableTracker":
         from . import (
             CUDAMemPoolContextVariable,
+            CudnnFlagsVariable,
             DisabledSavedTensorsHooksVariable,
             DualLevelContextManager,
             FSDPParamGroupUseTrainingStateVariable,
@@ -846,6 +848,11 @@ class TorchCtxManagerClassVariable(BaseTorchVariable):
             backends = name_to_arg_map["backends"].as_python_constant()
             set_priority = name_to_arg_map["set_priority"].as_python_constant()
             return SDPAKernelVariable.create(tx, backends, set_priority)
+        elif self.value is torch.backends.cudnn.flags.__wrapped__:  # type: ignore[attr-defined]
+            bound = bind_args_cached(self, self.value, tx, self.source, args, kwargs)
+            return CudnnFlagsVariable.create(
+                [v.as_python_constant() for v in bound.values()]
+            )
 
         return super().call_function(tx, args, kwargs)
 
