@@ -685,7 +685,8 @@ class CellVariable(VariableTracker):  # noqa: RVT001
             )
         else:
             contents = self.pre_existing_contents
-        if contents is None or isinstance(contents, DeletedVariable):
+        # __instancecheck__ to avoid realizing lazy vts
+        if contents is None or type.__instancecheck__(DeletedVariable, contents):
             return None
         return contents
 
@@ -718,6 +719,24 @@ class CellVariable(VariableTracker):  # noqa: RVT001
 
     def tp_repr_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         return python_constant_repr_impl(self, tx)
+
+    def _get_cell_contents(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+        contents = self._current_contents(tx)
+        if contents is None:
+            raise_observed_exception(ValueError, tx, args=["Cell is empty"])
+        return contents
+
+    def _set_cell_contents(
+        self, tx: "InstructionTranslatorBase", value: VariableTracker | None
+    ) -> VariableTracker:
+        # value is None for `del cell.cell_contents`, which empties the cell.
+        contents = variables.DeletedVariable() if value is None else value
+        tx.output.side_effects.store_cell(self, contents)
+        return ConstantVariable.create(None)
+
+    tp_getset = {
+        "cell_contents": GetSet(_get_cell_contents, _set_cell_contents),
+    }
 
 
 class NewGlobalVariable(VariableTracker):
@@ -1771,6 +1790,10 @@ class CallMethodVariable(VariableTracker):  # noqa: RVT001
 
     def tp_repr_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         return python_constant_repr_impl(self, tx)
+
+    tp_members = {
+        "__self__": Member(lambda s, _: s.obj, readonly_setter),
+    }
 
 
 class PythonModuleVariable(VariableTracker):
