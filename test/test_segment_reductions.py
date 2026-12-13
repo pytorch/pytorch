@@ -590,6 +590,8 @@ instantiate_device_type_tests(TestSegmentReductions, globals(), allow_xpu=True)
 
 
 class TestSegmentReductionsBackward(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @parametrize("mode", ["lengths", "offsets"])
     @dtypes(torch.float, torch.bfloat16)
     def test_prod_backward_subnormal_rounding(self, device, dtype, mode):
@@ -718,6 +720,10 @@ class TestSegmentReductionsBackward(TestCase):
                 expected[b, row[s]:row[s + 1]] = grad[b, s]
         self.assertEqual(data.grad, expected, atol=0, rtol=0)
 
+
+class TestSegmentReductionsBackwardMPSOnly(TestCase):
+    hw_classification = HardwareClassification.MPS
+
     @onlyMPS
     def test_backward_size_one_strides(self, device):
         # Contiguous tensors may carry arbitrary strides on size-one dims; CPU and CUDA read
@@ -769,6 +775,9 @@ class TestSegmentReductionsBackward(TestCase):
 
 
 instantiate_device_type_tests(TestSegmentReductionsBackward, globals(), allow_mps=True)
+instantiate_device_type_tests(
+    TestSegmentReductionsBackwardMPSOnly, globals(), allow_mps=True, only_for="mps"
+)
 
 if __name__ == "__main__":
     run_tests()
