@@ -2197,10 +2197,14 @@ void PerfettoTraceLogger::handleTraceStart(
   // TODO: Resolve process-visible CUDA/HIP ordinals through GPU UUID or PCI BDF
   // to a unique machine-local GPU index so traces from ranks with different
   // device visibility merge onto the correct physical GPU.
+  using ContextApi = perfetto::protos::pbzero::InternedGraphicsContext_Api;
   gpuDisplayNames_.clear();
   logicalQueueApiName_.clear();
-  if (parsedDeviceProps.is_array()) {
-    const auto gpuEntries = gpuInfoEntriesById(parsedDeviceProps);
+  graphicsContextApi_.store(ContextApi::UNDEFINED, std::memory_order_relaxed);
+  const std::vector<const nlohmann::json*> gpuEntries =
+      parsedDeviceProps.is_array() ? gpuInfoEntriesById(parsedDeviceProps)
+                                   : std::vector<const nlohmann::json*>{};
+  if (!gpuEntries.empty()) {
     size_t gpuCount = 0;
     for (const nlohmann::json* dev : gpuEntries) {
       if (dev != nullptr) {
@@ -2244,7 +2248,6 @@ void PerfettoTraceLogger::handleTraceStart(
   // graphics context so consumers are never handed a mislabelled API, while
   // subclasses can still resolve a custom logical-queue API label from
   // `vendor`.
-  using ContextApi = perfetto::protos::pbzero::InternedGraphicsContext_Api;
   if (parsedDeviceProps.is_array()) {
     for (const auto& dev : parsedDeviceProps) {
       if (!dev.is_object()) {
@@ -2372,7 +2375,7 @@ void PerfettoTraceLogger::handleTraceStart(
     // (totalGlobalMem, computeMajor/Minor, sharedMem*, regsPer*,
     // numSms, warpSize, max threads*) lands in `extra_info` as
     // string kv pairs to keep the schema future-proof.
-    if (parsedDeviceProps.is_array() && !parsedDeviceProps.empty()) {
+    if (!gpuEntries.empty()) {
       auto packet = ctx.NewTracePacket();
       // GpuInfo is independent of the trace timeline; the timestamp
       // here exists only to keep the packet sequence chronologically
@@ -2385,8 +2388,7 @@ void PerfettoTraceLogger::handleTraceStart(
       packet->set_timestamp(ts);
       packet->set_timestamp_clock_id(kClockId);
       auto* gpuInfo = packet->set_gpu_info();
-      for (const nlohmann::json* entry :
-           gpuInfoEntriesById(parsedDeviceProps)) {
+      for (const nlohmann::json* entry : gpuEntries) {
         auto* gpu = gpuInfo->add_gpus();
         if (entry == nullptr) {
           continue;
@@ -2431,10 +2433,10 @@ void PerfettoTraceLogger::handleTraceStart(
             continue;
           }
           std::string value;
-          if (it->is_number_integer()) {
-            value = std::to_string(it->get<int64_t>());
-          } else if (it->is_number_unsigned()) {
+          if (it->is_number_unsigned()) {
             value = std::to_string(it->get<uint64_t>());
+          } else if (it->is_number_integer()) {
+            value = std::to_string(it->get<int64_t>());
           } else if (it->is_number_float()) {
             value = std::to_string(it->get<double>());
           } else if (it->is_string()) {
@@ -2710,11 +2712,6 @@ std::string PerfettoTraceLogger::genericGpuDisplayName(int64_t deviceId) const {
     return propIt->second;
   }
   const auto devIt = devices_.find(deviceId);
-  const std::string placeholder = "GPU " + std::to_string(deviceId);
-  if (devIt != devices_.end() && !devIt->second.name.empty() &&
-      devIt->second.name != placeholder) {
-    return devIt->second.name;
-  }
   if (devIt != devices_.end() && !devIt->second.name.empty()) {
     return devIt->second.name;
   }
@@ -2797,8 +2794,11 @@ void PerfettoTraceLogger::handleCounterActivity(
         auto* interned = packet->set_interned_data();
         auto* desc = interned->add_gpu_counter_descriptors();
         desc->set_iid(descriptorIid);
-        desc->set_gpu_id(static_cast<int32_t>(gpuId));
-        if (deviceId != gpuId && deviceId >= 0) {
+        if (gpuId >= 0 && gpuId <= std::numeric_limits<int32_t>::max()) {
+          desc->set_gpu_id(static_cast<int32_t>(gpuId));
+        }
+        if (deviceId != gpuId && deviceId >= 0 &&
+            deviceId <= std::numeric_limits<uint32_t>::max()) {
           desc->set_gpu_domain_id(static_cast<uint32_t>(deviceId));
         }
         auto* counterDesc = desc->set_counter_descriptor();
