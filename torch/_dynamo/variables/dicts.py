@@ -1914,77 +1914,97 @@ class BaseDictViewVariable(VariableTracker):
         return VariableTracker.build(tx, len(self.view_items))
 
 
-def _dictview_set_is_hashable(self: BaseDictViewVariable) -> bool:
-    return False
+class DictViewSetSlots(VariableTracker):
+    """Slots of the set-like dict views, dict_keys and dict_items.
+
+    Shared by DictKeysVariable, DictItemsVariable and DictKeySetVariable (a
+    dict_keys passed into the region). The number slots accept any iterable on
+    either side and always return a plain set.
+    https://github.com/python/cpython/blob/v3.13.0/Objects/dictobject.c#L6333-L6350
+    """
+
+    def is_hashable(self) -> bool:
+        return False
+
+    def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
+        raise_type_error(tx, f"unhashable type: '{self.python_type_name()}'")
+
+    def _call_number_polyfill(
+        self,
+        tx: "InstructionTranslatorBase",
+        polyfill: Callable[[Any, Any], set[Any]],
+        other: VariableTracker,
+        reverse: bool,
+    ) -> VariableTracker:
+        from .builder import SourcelessBuilder
+
+        left, right = (other, self) if reverse else (self, other)
+        return SourcelessBuilder.create(tx, polyfill).call_function(
+            tx, [left, right], {}
+        )
+
+    def nb_or_impl(
+        self,
+        tx: "InstructionTranslatorBase",
+        other: VariableTracker,
+        reverse: bool = False,
+    ) -> VariableTracker:
+        return self._call_number_polyfill(tx, polyfills.dictview_or, other, reverse)
+
+    def nb_subtract_impl(
+        self,
+        tx: "InstructionTranslatorBase",
+        other: VariableTracker,
+        reverse: bool = False,
+    ) -> VariableTracker:
+        return self._call_number_polyfill(tx, polyfills.dictview_sub, other, reverse)
+
+    def nb_and_impl(
+        self,
+        tx: "InstructionTranslatorBase",
+        other: VariableTracker,
+        reverse: bool = False,
+    ) -> VariableTracker:
+        return self._call_number_polyfill(tx, polyfills.dictview_and, other, reverse)
+
+    def nb_xor_impl(
+        self,
+        tx: "InstructionTranslatorBase",
+        other: VariableTracker,
+        reverse: bool = False,
+    ) -> VariableTracker:
+        return self._call_number_polyfill(tx, polyfills.dictview_xor, other, reverse)
+
+    def tp_richcompare_impl(
+        self, tx: "InstructionTranslatorBase", other: VariableTracker, op: str
+    ) -> VariableTracker:
+        # dictview_richcompare: accepts set/frozenset and dict_keys/dict_items.
+        # https://github.com/python/cpython/blob/e76aa128fe/Objects/dictobject.c#L5952-L6010
+        # Uses a polyfill with len() and ``in`` so that Dynamo traces through
+        # sq_length/sq_contains, matching CPython's use of PyObject_Size and
+        # PySequence_Contains.
+        from .builder import SourcelessBuilder
+
+        if not _is_set_or_dictview(other):
+            return ConstantVariable.create(NotImplemented)
+        return SourcelessBuilder.create(
+            tx, polyfills.dictview_richcompare
+        ).call_function(
+            tx,
+            [
+                SourcelessBuilder.create(tx, cmp_name_to_op_mapping[op]),
+                self,
+                other,
+            ],
+            {},
+        )
 
 
-def _dictview_set_hash_impl(
-    self: BaseDictViewVariable, tx: "InstructionTranslatorBase"
-) -> tuple[int, bool]:
-    raise_type_error(tx, f"unhashable type: '{self.python_type_name()}'")
-
-
-def _dictviews_or(
-    self: BaseDictViewVariable,
-    tx: "InstructionTranslatorBase",
-    other: VariableTracker,
-    reverse: bool = False,
-) -> VariableTracker:
-    # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/dictobject.c#L6142-L6155 (dictviews_or)
-    s = VariableTracker.build(tx, set).call_function(tx, [self], {})
-    s.call_method(tx, "update", [other], {})
-    return s
-
-
-def _dictviews_sub(
-    self: BaseDictViewVariable,
-    tx: "InstructionTranslatorBase",
-    other: VariableTracker,
-    reverse: bool = False,
-) -> VariableTracker:
-    # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/dictobject.c#L6036 (dictviews_sub)
-    self_, other_ = (other, self) if reverse else (self, other)
-    s = VariableTracker.build(tx, set).call_function(tx, [self_], {})
-    s.call_method(tx, "difference_update", [other_], {})
-    return s
-
-
-def _dictview_intersect(
-    self: BaseDictViewVariable,
-    tx: "InstructionTranslatorBase",
-    other: VariableTracker,
-    reverse: bool = False,
-) -> VariableTracker:
-    # ref: https://github.com/python/cpython/blob/3.13/Objects/dictobject.c#L6105-L6188 (_PyDictView_Intersect)
-    s = VariableTracker.build(tx, set).call_function(tx, [self], {})
-    s.call_method(tx, "intersection_update", [other], {})
-    return s
-
-
-def _dictviews_xor(
-    self: BaseDictViewVariable,
-    tx: "InstructionTranslatorBase",
-    other: VariableTracker,
-    reverse: bool = False,
-) -> VariableTracker:
-    # ref: https://github.com/python/cpython/blob/3.13/Objects/dictobject.c#L6305-L6325 (dictviews_xor)
-    s = VariableTracker.build(tx, set).call_function(tx, [self], {})
-    s.call_method(tx, "symmetric_difference_update", [other], {})
-    return s
-
-
-class DictKeysVariable(BaseDictViewVariable):
+class DictKeysVariable(DictViewSetSlots, BaseDictViewVariable):
     # PyDictKeys_Type: https://github.com/python/cpython/blob/v3.13.0/Objects/dictobject.c#L6365
     _cpython_type = dict_keys
 
     kv = "keys"
-
-    is_hashable = _dictview_set_is_hashable
-    tp_hash_impl = _dictview_set_hash_impl
-    nb_or_impl = _dictviews_or
-    nb_subtract_impl = _dictviews_sub
-    nb_and_impl = _dictview_intersect
-    nb_xor_impl = _dictviews_xor
 
     @property
     def set_items(self) -> set[VariableTracker]:
@@ -2028,30 +2048,6 @@ class DictKeysVariable(BaseDictViewVariable):
         "isdisjoint": Method(BaseDictViewVariable.isdisjoint),
     }
 
-    def tp_richcompare_impl(
-        self, tx: "InstructionTranslatorBase", other: VariableTracker, op: str
-    ) -> VariableTracker:
-        # dictview_richcompare: accepts set/frozenset and dict_keys/dict_items.
-        # https://github.com/python/cpython/blob/e76aa128fe/Objects/dictobject.c#L5952-L6010
-        # Uses a polyfill with len() and ``in`` so that Dynamo traces through
-        # sq_length/sq_contains, matching CPython's use of PyObject_Size and
-        # PySequence_Contains.
-        from .builder import SourcelessBuilder
-
-        if not _is_set_or_dictview(other):
-            return ConstantVariable.create(NotImplemented)
-        return SourcelessBuilder.create(
-            tx, polyfills.dictview_richcompare
-        ).call_function(
-            tx,
-            [
-                SourcelessBuilder.create(tx, cmp_name_to_op_mapping[op]),
-                self,
-                other,
-            ],
-            {},
-        )
-
 
 class DictValuesVariable(BaseDictViewVariable):
     # PyDictValues_Type: https://github.com/python/cpython/blob/e76aa128fe/Objects/dictobject.c#L6615
@@ -2084,18 +2080,11 @@ class DictValuesVariable(BaseDictViewVariable):
             return "dict_values([" + ", ".join(items) + "])"
 
 
-class DictItemsVariable(BaseDictViewVariable):
+class DictItemsVariable(DictViewSetSlots, BaseDictViewVariable):
     # PyDictItems_Type: https://github.com/python/cpython/blob/v3.13.0/Objects/dictobject.c#L6477
     _cpython_type = dict_items
 
     kv = "items"
-
-    is_hashable = _dictview_set_is_hashable
-    tp_hash_impl = _dictview_set_hash_impl
-    nb_or_impl = _dictviews_or
-    nb_subtract_impl = _dictviews_sub
-    nb_and_impl = _dictview_intersect
-    nb_xor_impl = _dictviews_xor
 
     @property
     def set_items(self) -> set["HashableTracker"]:
@@ -2144,30 +2133,6 @@ class DictItemsVariable(BaseDictViewVariable):
         if not present:
             return ConstantVariable.create(False)
         return generic_richcompare_bool(tx, stored, val, "__eq__")
-
-    def tp_richcompare_impl(
-        self, tx: "InstructionTranslatorBase", other: VariableTracker, op: str
-    ) -> VariableTracker:
-        # dictview_richcompare: accepts set/frozenset and dict_keys/dict_items.
-        # https://github.com/python/cpython/blob/e76aa128fe/Objects/dictobject.c#L5952-L6010
-        # Uses a polyfill with len() and ``in`` so that Dynamo traces through
-        # sq_length/sq_contains, matching CPython's use of PyObject_Size and
-        # PySequence_Contains.
-        from .builder import SourcelessBuilder
-
-        if not _is_set_or_dictview(other):
-            return ConstantVariable.create(NotImplemented)
-        return SourcelessBuilder.create(
-            tx, polyfills.dictview_richcompare
-        ).call_function(
-            tx,
-            [
-                SourcelessBuilder.create(tx, cmp_name_to_op_mapping[op]),
-                self,
-                other,
-            ],
-            {},
-        )
 
     def tp_iter_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         from .iter import DictItemsIterator
