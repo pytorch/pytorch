@@ -2891,6 +2891,50 @@ class TestTorchDeviceType(TestCase):
         # Check that output maintained correct shape
         self.assertEqual(raw_tensor.shape, raw_tensor.grad.shape)
 
+    @skipIfTorchDynamo("functorch jacfwd hits an internal assert in _make_dual under dynamo's fake tensors")
+    @dtypes(torch.double)
+    @parametrize("dim", [0, 1, -1])
+    def test_cumprod_second_order_forward_ad(self, device, dtype, dim):
+        # Regression test for https://github.com/pytorch/pytorch/issues/196701:
+        # cumprod_jvp handled zeros of the input with masks, so second
+        # derivatives taken through it dropped the terms that move a zero.
+        # Both references below are computed in reverse mode only.
+        gen = torch.Generator(device=device).manual_seed(0)
+        x = torch.randn(3, 6, generator=gen, device=device, dtype=dtype)
+        x[0, 1] = 0
+        x[1, 2] = 0
+        x[1, 4] = 0
+        w = torch.randn(3, 6, generator=gen, device=device, dtype=dtype)
+        v = torch.randn(3, 6, generator=gen, device=device, dtype=dtype)
+
+        def f(inp):
+            return (torch.cumprod(inp, dim) * w).sum()
+
+        hessian = torch.autograd.functional.hessian(f, x)
+        self.assertEqual(torch.func.jacfwd(torch.func.jacfwd(f))(x), hessian)
+
+        fwAD = torch.autograd.forward_ad
+        xg = x.clone().requires_grad_()
+        with fwAD.dual_level():
+            tangent = fwAD.unpack_dual(f(fwAD.make_dual(xg, v))).tangent
+        grad = torch.autograd.grad(tangent, xg)[0]
+        self.assertEqual(grad, (hessian.reshape(18, 18) @ v.reshape(18)).reshape(3, 6))
+
+    @dtypes(torch.double, torch.cdouble)
+    def test_cumprod_nested_jvp_polynomial(self, device, dtype):
+        # The repro from https://github.com/pytorch/pytorch/issues/196701:
+        # f is a polynomial in t whose second derivative is exactly 144.
+        def f(t):
+            inp = torch.stack((t, t + 1, 2 - t, t - 1, 2 * t + 1, t + 3)).reshape(2, 3)
+            coef = torch.tensor([[1, 2, 3], [4, 5, 6]], device=device, dtype=dtype)
+            return (torch.cumprod(inp, dim=-1) * coef).sum()
+
+        def df(t):
+            return torch.func.jvp(f, (t,), (torch.ones_like(t),))[1]
+
+        t = torch.tensor(1.0, device=device, dtype=dtype)
+        self.assertEqual(torch.func.jvp(df, (t,), (torch.ones_like(t),))[1], torch.tensor(144.0, device=device, dtype=dtype))
+
     def test_cummax_cummin(self, device):
         def test_ops(op, string_of_function_name, expected_output1, expected_output2):
             x = torch.rand(100, 100, device=device)

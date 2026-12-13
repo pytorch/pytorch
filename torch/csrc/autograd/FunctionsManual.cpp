@@ -6849,6 +6849,41 @@ Tensor cumprod_jvp(
     const Tensor& self_p,
     const Tensor& result,
     int dim) {
+  // The masks below make this formula right only to first order. When the
+  // tangent may be differentiated again (see linalg_det_jvp: this includes
+  // every functorch transform), write x as its nonzero entries times its zeros.
+  // The nonzero part uses the generic formula; for the zeros, a log2(n)-step
+  // scan takes the cumulative product of the dual numbers x_k + eps * t_k
+  // (1 off the zeros) with multiplies and adds only. A dim of symbolic size
+  // keeps the formula below, as the scan would specialize it.
+  const auto n = self_p.dim() == 0 ? std::optional<int64_t>(1)
+                                   : self_p.sym_size(dim).maybe_as_int();
+  if (n.has_value() &&
+      ((at::GradMode::is_enabled() && self_p.requires_grad()) ||
+       areAnyTensorSubclassLike({self_p, self_t}))) {
+    if (*n <= 1) {
+      return self_t.clone();
+    }
+    const auto is_zero = self_p.eq(0);
+    const auto nonzero_p = self_p.masked_fill(is_zero, 1);
+    auto zeros_p = self_p.masked_fill(~is_zero, 1);
+    auto zeros_t = self_t.masked_fill(~is_zero, 0);
+    for (int64_t d = 1; d < *n; d *= 2) {
+      const auto p_lo = zeros_p.narrow(dim, 0, *n - d);
+      const auto p_hi = zeros_p.narrow(dim, d, *n - d);
+      const auto t_hi = zeros_t.narrow(dim, d, *n - d);
+      zeros_t = at::cat(
+          {zeros_t.narrow(dim, 0, d),
+           p_hi * zeros_t.narrow(dim, 0, *n - d) + t_hi * p_lo},
+          dim);
+      zeros_p = at::cat({zeros_p.narrow(dim, 0, d), p_hi * p_lo}, dim);
+    }
+    const auto nonzero_t =
+        (self_t.masked_fill(is_zero, 0) / nonzero_p).cumsum(dim);
+    return nonzero_p.cumprod(dim, result.scalar_type()) *
+        (zeros_p * nonzero_t + zeros_t);
+  }
+
   // Generic formula when no 0. is involved
   Tensor gradient = (self_t / self_p).cumsum(dim) * result;
 
