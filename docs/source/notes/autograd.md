@@ -484,8 +484,6 @@ for p in threads:
     p.join()
 ```
 
-Note that some behaviors that user should be aware of:
-
 ### Building a graph across threads
 
 Worker threads in the same process can build independent branches of a graph.
@@ -504,10 +502,13 @@ torch.stack(outputs).sum().backward()
 print([x.grad.item() for x in inputs])  # [4.0, 6.0]
 ```
 
-Gradient mode is thread-local, so operations must be recorded with gradients
-enabled in each worker. Synchronize access if a worker modifies a tensor that
-another worker reads or writes. A process pool cannot pass these outputs back
-with their autograd history intact.
+Gradient mode is thread-local and enabled by default in new threads.
+Avoid modifying shared tensors in place. Even with a lock, changing a tensor
+saved for backward can cause the backward pass to fail.
+
+Use threads for this example. PyTorch refuses to serialize non-leaf tensors
+that require gradients, so a process pool cannot return these outputs to the
+parent process.
 
 ### Concurrency on CPU
 
