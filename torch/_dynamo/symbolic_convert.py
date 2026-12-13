@@ -151,6 +151,7 @@ from .utils import (
     _record_graph_break_op,
     _records_graph_break_ops,
     _tensor_device_types,
+    bytecode_tracing_timed,
     counters,
     FrameState,
     get_fake_value,
@@ -1535,14 +1536,13 @@ class InstructionTranslatorBase(
             raise AssertionError(
                 "expected all( isinstance(x, VariableTracker) for x in itertools.chain(args, kwargs.values()) ) to be true"
             )
-        fn_vt = fn.realize()
-        if isinstance(fn_vt, BaseUserFunctionVariable):
-            forbidden = fn_vt.is_forbidden()
-        else:
-            inner_fn = getattr(fn_vt, "fn", getattr(fn_vt, "value", None))
-            forbidden = callable(inner_fn) and is_forbidden(inner_fn)
-        if forbidden:
-            raise AssertionError(f"Attempt to trace forbidden callable {fn_vt}")
+        inner_fn = None
+        if hasattr(fn, "value"):
+            inner_fn = fn.value
+        if hasattr(fn, "fn"):
+            inner_fn = fn.fn
+        if inner_fn is not None and callable(inner_fn) and is_forbidden(inner_fn):
+            raise AssertionError(f"Attempt to trace forbidden callable {inner_fn}")
         self.push(fn.call_function(self, args, kwargs))  # type: ignore[arg-type]
 
     def inline_generator_function(
@@ -5882,7 +5882,11 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
                 hints=[],
             )
 
-        if func.is_compiler_disabled():
+        if isinstance(
+            func, (UserFunctionVariable, UserMethodVariable)
+        ) and inspect.getattr_static(
+            func.get_function(), "_torchdynamo_disable", False
+        ):
             msg = inspect.getattr_static(
                 func.get_function(), "_torchdynamo_disable_msg", None
             )
@@ -5903,7 +5907,7 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
             # _origin marks this as coming from an internal dynamo known function that is safe to
             # trace through.
             if (
-                isinstance(func, UserFunctionVariable)
+                hasattr(func, "fn")
                 and hasattr(func.fn, "_origin")
                 and func.fn._origin is produce_trampoline_autograd_apply
             ):
@@ -5911,7 +5915,7 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
                 return trace_rules.SkipResult(
                     False, "allowlist in dynamo known function"
                 )
-            fn_qualname = func.get_qualname()
+            fn_qualname = func.fn.__qualname__ if hasattr(func, "fn") else ""
             hints = [
                 f"Avoid calling the function `{fn_qualname}`.",
             ]
@@ -5934,7 +5938,9 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
 
         return result
 
+    # Building the tracer, not running it; minus the timers that run inside.
     @staticmethod
+    @bytecode_tracing_timed("inline_tracer_setup", exclusive=True)
     def build_inline_tracer(
         parent: Any,
         func: BaseUserFunctionVariable,

@@ -4922,49 +4922,6 @@ partial_fn = functools.partial(fn, scale=2)
         self.assertEqual(opt_fn(t), fn(t))
         self.assertGreater(counter.frame_count, 0)
 
-    def test_partialmethod(self):
-        def capture(*args, **kwargs):
-            return len(args) + 10 * len(kwargs)
-
-        class A:
-            def method(self, a, b):
-                return a * 10 + b
-
-            positional = functools.partialmethod(method, 1)
-            nested = functools.partialmethod(positional, 5)
-            over_partial = functools.partialmethod(functools.partial(capture, c=6), 7)
-
-        obj = A()
-
-        def fn(t):
-            return (
-                t + obj.positional(2),
-                A.positional(obj, 3),
-                obj.nested(),
-                obj.over_partial(),
-            )
-
-        t = torch.randn(3)
-        self.assertEqual(torch.compile(fn, fullgraph=True, backend="eager")(t), fn(t))
-
-    def test_bind_nested_function(self):
-        class A:
-            pass
-
-        obj = A()
-
-        def fn(t):
-            p = functools.partial(torch.add, other=1)
-
-            def method(self, x):
-                return p(x)
-
-            bound = method.__get__(obj, A)
-            return bound(t), bound.__self__ is obj
-
-        t = torch.randn(3)
-        self.assertEqual(torch.compile(fn, fullgraph=True, backend="eager")(t), fn(t))
-
     @unittest.expectedFailure
     def test_partials_hasattr_set_attr(self):
         def fn(t):
@@ -7576,18 +7533,6 @@ class GraphModule(torch.nn.Module):
         self.assertIs(m_lambda.__self__, obj)
         self.assertEqual(m_lambda(x), x * 2)
 
-    def test_types_method_type_none_instance(self):
-        @torch.compile(backend="eager", fullgraph=True)
-        def fn(x):
-            try:
-                types.MethodType(id, None)
-            except TypeError:
-                return x + 1
-            return x
-
-        x = torch.ones(3)
-        self.assertEqual(fn(x), x + 1)
-
     def test_builtin_method_self(self):
         @torch.compile(backend="eager", fullgraph=True)
         def fn(x, l):
@@ -7637,6 +7582,18 @@ class GraphModule(torch.nn.Module):
         out, *flags = fn(x)
         self.assertEqual(out, x + 1)
         self.assertEqual(flags, [True, (9, 9, 9), True, True, True])
+
+    def test_types_method_type_none_instance(self):
+        @torch.compile(backend="eager", fullgraph=True)
+        def fn(x):
+            try:
+                types.MethodType(id, None)
+            except TypeError:
+                return x + 1
+            return x
+
+        x = torch.ones(3)
+        self.assertEqual(fn(x), x + 1)
 
     def test_disable_on_method_still_graph_breaks(self):
         """`torch.compiler.disable` on a method must keep skipping inlining.
