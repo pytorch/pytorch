@@ -342,7 +342,7 @@ class BaseSetVariable(VariableTracker):
         # is no C fast path to mirror.
         if (
             not any(isinstance(a, (BaseSetVariable, ConstDictVariable)) for a in args)
-            and check_constant_args(args, kwargs)
+            and check_constant_args([self, *args], kwargs)
             and self.python_type() in (set, frozenset)
         ):
             py_type = self.python_type()

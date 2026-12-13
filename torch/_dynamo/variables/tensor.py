@@ -151,9 +151,6 @@ supported_comparison_ops = {
     **supported_tensor_comparison_ops,
     **supported_const_comparison_ops,
 }
-supported_tensor_comparison_op_values = dict.fromkeys(
-    supported_tensor_comparison_ops.values()
-)
 supported_const_comparison_op_values = dict.fromkeys(
     supported_const_comparison_ops.values()
 )

@@ -183,6 +183,17 @@ class MiscTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(y, x.sin())
         self.assertEqual(results, [3, 2, 2, 1, 1, 0, 0])
 
+    def test_set_method_on_set_of_tensors(self):
+        # The constant fast path for set methods only applies when the set
+        # itself is constant; a set of tensors takes the traced path.
+        def fn(x):
+            s = {x}
+            return x + 1, len(s.union(())), s.isdisjoint([1]), x in s.copy()
+
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        x = torch.ones(1)
+        self.assertEqual(fn(x), opt_fn(x))
+
     def test_hash_table_iterator_types(self):
         from torch.utils._ordered_set import OrderedSet
 
