@@ -2908,7 +2908,7 @@ class TritonKernelOverrides(TritonOverrides):
     def indirect_indexing(cls, var, size, check=True, wrap_neg=True):
         if (
             V.kernel._use_xpu_native_matmul_2d_epilogue()
-            and isinstance(var, CSEVariable)
+            and isinstance(var, TritonCSEVariable)
             and var.shape is not None
             and len(var.shape) == 2
         ):
@@ -2966,6 +2966,7 @@ class TritonKernelOverrides(TritonOverrides):
 
     @staticmethod
     def masked(mask, body, other):
+        """Evaluate ``body`` under ``mask``, filling masked-out lanes with ``other``."""
         if mask is not None and torch.version.hip is not None:
             original_mask = mask
             mask = V.kernel.cse.generate(
@@ -3006,7 +3007,7 @@ class TritonKernelOverrides(TritonOverrides):
         load_mask = mask
         if (
             V.kernel._use_xpu_native_matmul_2d_epilogue()
-            and isinstance(mask, CSEVariable)
+            and isinstance(mask, TritonCSEVariable)
             and mask.shape is not None
             and len(mask.shape) == 2
         ):
@@ -3036,7 +3037,7 @@ class TritonKernelOverrides(TritonOverrides):
             )
             where_mask = new_mask
             if (
-                isinstance(new_mask, CSEVariable)
+                isinstance(new_mask, TritonCSEVariable)
                 and new_mask.shape is not None
                 and len(new_mask.shape) == 3
                 and str(new_mask.shape[2]) == "1"
@@ -7118,7 +7119,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 self._native_matmul_dot_acc[result_var] = value
             # pyrefly: ignore [bad-assignment]
             value, _, shape = final_reduction(buffer, value, result_type)
-            if reduction_type == "dot":
+            if reduction_type == "dot" and shape is not None:
                 result_var.shape = tuple(shape)
             buffer.splice(f"{result_var} = {value}")
 
@@ -7987,6 +7988,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         index: sympy.Expr,
         value: CSEVariable,
     ):
+        """Store a reduction result to buffer ``name`` at ``index``."""
         if not self.inside_reduction:
             raise AssertionError("expected inside_reduction")
         self.inside_reduction = False
