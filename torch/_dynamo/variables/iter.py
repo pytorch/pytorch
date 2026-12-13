@@ -994,9 +994,12 @@ class DictViewIterator(IteratorVariable):
     }
 
     def python_type(self) -> type:
-        if not isinstance(self._cpython_type, type):
+        # Read the class's own attribute: an inherited one would be another
+        # iterator's type, or VariableTracker's default of object.
+        cpython_type = vars(type(self)).get("_cpython_type")
+        if not isinstance(cpython_type, type):
             raise AssertionError(f"{type(self).__name__} must declare _cpython_type")
-        return self._cpython_type
+        return cpython_type
 
 
 class DictKeysIterator(DictViewIterator):

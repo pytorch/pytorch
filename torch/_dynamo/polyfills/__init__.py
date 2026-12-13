@@ -481,7 +481,9 @@ def dictview_sub(left: Iterable[T], right: Iterable[T]) -> set[T]:
 
 
 def dictview_xor(left: Iterable[T], right: Iterable[T]) -> set[T]:
-    # Skips the items ^ items fast path (dictitems_xor), which builds the same set.
+    # Skips dictitems_xor, CPython's items ^ items path, which compares values
+    # instead of hashing pairs. The results differ only when a value is
+    # unhashable: CPython can cancel such a pair, set(left) raises TypeError.
     result = set(left)
     result.symmetric_difference_update(right)
     return result
