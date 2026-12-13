@@ -423,6 +423,10 @@ def _fold_identity(
         # (`user_override.get() is not _UNSET_SENTINEL` in _config_module), so a
         # graph break here would break on each config access; keep the fold.
         return is_same
+    if a.source != b.source and a.source.name == b.source.name:
+        # Separate queries of one value (CurrentStreamSource.query_id) share a
+        # guard expression, so no guard can tell them apart; keep the trace answer.
+        return is_same
     resolve = tx.output.resolve_source_value
     try:
         frame_is_same = resolve(a.source) is resolve(b.source)
