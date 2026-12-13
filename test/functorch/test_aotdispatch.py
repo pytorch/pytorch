@@ -3040,9 +3040,22 @@ def forward(self, primals_1):
             out.t_()
             return out
 
-        # TODO: fix this test.
-        # See https://github.com/pytorch/pytorch/issues/90507
-        # self.verify_aot_autograd(f, inp, test_mutation=True)
+        inp = [torch.randn(2, 4, requires_grad=True)]
+        self.verify_aot_autograd(f, inp, test_mutation=True)
+
+    def test_inplace_unsqueeze_intermediate_output(self):
+        # https://github.com/pytorch/pytorch/issues/90507
+        def f(x):
+            out = x * 2
+            out.unsqueeze_(0)
+            return out
+
+        x = torch.randn(3, requires_grad=True)
+        result = aot_function(f, fw_compiler=nop)(x)
+        self.assertFalse(result._is_view())
+        self.assertEqual(result, f(x))
+        result.mul_(3).sum().backward()
+        self.assertEqual(x.grad, torch.full_like(x, 6))
 
     def test_output_aliases_intermediate_inplace_view_with_detach(self):
         def f(a):

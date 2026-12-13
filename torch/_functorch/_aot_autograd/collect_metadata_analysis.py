@@ -570,6 +570,20 @@ alias each other from a multi-output view call"
                 base_idx = inp_storage_refs[curr_storage]
                 output_type = OutputType.is_input
 
+            elif (
+                o.requires_grad
+                and o._base is None
+                and not functional_tensor_storage_changed
+                and out_tensor_alias_counts[curr_storage] == 1
+                and isinstance(o, FunctionalTensor)
+                and torch._functionalize_has_metadata_mutation(o.elem)
+            ):
+                # An inplace view on a fresh intermediate (e.g. t_()) is a
+                # non-view in eager. Functionalization implements it with a
+                # view, so hide that alias from the custom Function boundary.
+                # A single output owns this storage and no input aliases it.
+                output_type = OutputType.unsafe_view_alias
+                base_idx = None
             # We only need to handle the intermediate base case when both
             # the intermediate base and the output require gradients.
             # See Note [AOT Autograd: outputs aliasing inputs or intermediates!]
