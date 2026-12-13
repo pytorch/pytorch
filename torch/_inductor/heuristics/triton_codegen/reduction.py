@@ -1208,6 +1208,12 @@ class XPUReductionHeuristic(ReductionHeuristic):
                 raw.insert(0, ({"y": 32, "x": 128, "r": 64}, 16, 2))
             if n <= 128:
                 raw.insert(0, ({"y": 32, "x": 64, "r": 32}, 8, 2))
+            # Too few 128x128 tiles to fill the Xe-cores: add low-warp small tiles.
+            if math.ceil(m / 128) * math.ceil(n / 128) < 32:
+                raw[:0] = [
+                    ({"y": 32, "x": 64, "r": 32}, 8, 2),
+                    ({"y": 64, "x": 64, "r": 32}, 8, 2),
+                ]
 
         # Shape-aware pruning: drop tiles far larger than M or N, and drop
         # R0_BLOCK > K (always keeping at least one candidate).
