@@ -135,6 +135,8 @@ xfails = [
     NestedGraphBreaksMiscTests.test_dynamo_reset_clears_cache_nested_graph_breaks,
     NestedGraphBreaksMiscTests.test_fail_on_recompile_error_message_nested_graph_breaks,
     NestedGraphBreaksMiscTests.test_get_cache_entry_nested_graph_breaks,
+    NestedGraphBreaksMiscTests.test_identity_eq_with_id_matched_global_nested_graph_breaks,
+    NestedGraphBreaksMiscTests.test_identity_eq_single_object_not_guarded_nested_graph_breaks,
     NestedGraphBreaksMiscTests.test_precompile_entries_nested_graph_breaks,
     NestedGraphBreaksMiscTests.test_precompile_entry_hit_nested_graph_breaks,
     NestedGraphBreaksMiscTests.test_precompile_entry_survives_reset_nested_graph_breaks,

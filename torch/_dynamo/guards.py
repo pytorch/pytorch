@@ -923,9 +923,9 @@ class GuardBuilder(GuardBuilderBase):
         self.no_tensor_aliasing_sources: list[Source] = []
         self.no_tensor_aliasing_guard_managers: list[GuardManager] = []
 
-        # Arg ref -> id of the objects that NO_OBJECT_ALIASING keeps apart, and
+        # id -> arg ref of the objects that NO_OBJECT_ALIASING keeps apart, and
         # the arg refs pinned by an ID_MATCH guard.
-        self.no_object_aliasing_ids: dict[str, int] = {}
+        self.no_object_aliasing_refs: dict[int, str] = {}
         self.id_matched_refs: set[str] = set()
 
         self.check_fn_manager: CheckFunctionManager = check_fn_manager
@@ -2948,13 +2948,11 @@ class GuardBuilder(GuardBuilderBase):
         ) or is_from_optimizer_source(guard.originating_source):
             return
         value_id = id(self.get(guard))
-        if value_id in self.no_object_aliasing_ids.values():
+        if value_id in self.no_object_aliasing_refs:
             # The same object reached through another source: it can't be kept
             # apart from itself.
             return
-        ref = self.arg_ref(guard)
-        self.no_object_aliasing_ids[ref] = value_id
-        self._set_guard_export_info(guard, [f"{ref} not aliased"])
+        self.no_object_aliasing_refs[value_id] = self.arg_ref(guard)
 
     @register_guard_check_spec(
         get_metadata_fn=lambda guard, value: None,
@@ -5618,15 +5616,16 @@ class CheckFunctionManager:
         # A group of one object can't alias. An object pinned by ID_MATCH has a
         # known id, so only the others are read at runtime, and a group that is
         # all pinned needs no check.
-        no_object_aliasing_ids = builder.no_object_aliasing_ids
-        if len(no_object_aliasing_ids) > 1 and any(
-            ref not in builder.id_matched_refs for ref in no_object_aliasing_ids
+        no_object_aliasing_refs = builder.no_object_aliasing_refs
+        if len(no_object_aliasing_refs) > 1 and any(
+            ref not in builder.id_matched_refs
+            for ref in no_object_aliasing_refs.values()
         ):
             ids = ", ".join(
                 str(value_id) if ref in builder.id_matched_refs else f"id({ref})"
-                for ref, value_id in no_object_aliasing_ids.items()
+                for value_id, ref in no_object_aliasing_refs.items()
             )
-            code_part = f"len({{{ids}}}) == {len(no_object_aliasing_ids)}"
+            code_part = f"len({{{ids}}}) == {len(no_object_aliasing_refs)}"
             builder.add_python_lambda_leaf_guard_to_root([code_part], [code_part])
 
         aotautograd_guards: list[GuardEnvExpr] = (

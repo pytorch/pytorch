@@ -159,6 +159,9 @@ class SingleCondModel(torch.nn.Module):
         return self.fc2(x)
 
 
+_UNPICKLABLE_GLOBAL = threading.Lock()
+
+
 class MooType:
     def __init__(self, x):
         self.x = x
@@ -1599,6 +1602,19 @@ class TestAOTCompile(torch._inductor.test_case.TestCase):
         with open(self.path(), "rb") as f:
             loaded = torch.compiler.load_compiled_function(f)
         self.assertEqual(loaded(x)[1](1), (1 + 1) * 100)
+
+    def test_aot_compile_global_aliasing_local(self):
+        # The guard that the local still aliases the global is a global guard,
+        # which the default filter drops, so the global is not pickled.
+        def fn(x, p):
+            return x + 1 if _UNPICKLABLE_GLOBAL == p else x - 1
+
+        x = torch.randn(3)
+        compiled_fn = torch.compile(fn, fullgraph=True, backend="eager").aot_compile(
+            ((x, _UNPICKLABLE_GLOBAL), {})
+        )
+        self.assertEqual(compiled_fn(x, _UNPICKLABLE_GLOBAL), x + 1)
+        compiled_fn.save_compiled_function(self.path())
 
     def test_aot_compile_basic_fn(self):
         def fn(x, y):

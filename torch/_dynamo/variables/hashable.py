@@ -133,13 +133,10 @@ class HashableTracker:
 
         # The hash of an input that uses object.__hash__ is its identity, so
         # which keys of a dict or set match depends on which inputs alias.
-        value = vt.get_real_python_backed_value()
-        if (
-            not self._hash_is_identity
-            and value is not NO_SUCH_SUBOBJ
-            and type(value).__hash__ is object.__hash__
-        ):
-            guard_no_aliasing(tx, vt)
+        if not self._hash_is_identity:
+            value = vt.get_real_python_backed_value()
+            if value is not NO_SUCH_SUBOBJ and type(value).__hash__ is object.__hash__:
+                guard_no_aliasing(tx, vt)
 
     @classmethod
     def _maybe_constant_torch_size(cls, vt: VariableTracker) -> object:

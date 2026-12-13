@@ -3375,15 +3375,19 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         self.assertEqual(cnt.frame_count, 2)
 
     def test_identity_eq_with_id_matched_global(self):
-        def fn(x, cls):
-            return x + 1 if cls == _IdentityEqKey else x - 1
+        # The ID_MATCH-pinned class sits in the group as its known id.
+        def fn(x, p, q):
+            return x + (1 if p == _IdentityEqKey else 0) + (2 if p == q else 0)
 
+        a, b = _IdentityEqKey(), _IdentityEqKey()
         x = torch.ones(2)
         cnt = torch._dynamo.testing.CompileCounter()
         opt_fn = torch.compile(fn, backend=cnt, fullgraph=True)
-        for cls in [UserDefineSetAttr, _IdentityEqKey, UserDefineSetAttr]:
-            self.assertEqual(opt_fn(x, cls), fn(x, cls))
+        for p, q in [(a, b), (a, a), (b, a), (b, b)]:
+            self.assertEqual(opt_fn(x, p, q), fn(x, p, q))
         self.assertEqual(cnt.frame_count, 2)
+        guards = "".join(str(e.guard_manager) for e in _debug_get_cache_entry_list(fn))
+        self.assertIn(f"{id(_IdentityEqKey)}}}) == 3", guards)
 
     def test_identity_eq_single_object_not_guarded(self):
         def fn(x, p):

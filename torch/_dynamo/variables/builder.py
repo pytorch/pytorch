@@ -1015,11 +1015,16 @@ class VariableBuilder:
             ):
                 # A local aliasing a global, which make_dupe_guard leaves out.
                 # Both sources now share one tracker, so identity comparisons
-                # between them fold to True; guard that they still alias.
+                # between them fold to True; guard that they still alias. The
+                # guard originates from the global, so filters that drop global
+                # guards (aot_compile's default) drop it too.
+                global_src, local_src = self.source, result.source
+                if not is_from_global_source(global_src):
+                    global_src, local_src = local_src, global_src
                 install_guard(
-                    self.source.make_guard(
+                    global_src.make_guard(
                         functools.partial(
-                            GuardBuilder.DUPLICATE_INPUT, source_b=result.source
+                            GuardBuilder.DUPLICATE_INPUT, source_b=local_src
                         )
                     )
                 )
