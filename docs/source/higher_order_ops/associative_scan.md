@@ -131,6 +131,10 @@ combine function becomes a sub-graph attribute of the top-level graph module.
 
 - `combine_fn`'s output cannot alias any of the inputs.
 
+- All `xs` leaves must have the same size along `dim`.
+
+- When `dim` is negative, all `xs` leaves must have the same number of dimensions.
+
 ## API Reference
 
 ```{eval-rst}
