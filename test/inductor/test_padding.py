@@ -1012,16 +1012,18 @@ class PaddingTest(TestCaseBase):
 
 
 class NestedCatPaddingTest(TestCase):
-    """Regression tests for https://github.com/pytorch/pytorch/issues/204346.
+    """Regression tests for nested and repeated cats with padded layouts.
+
+    https://github.com/pytorch/pytorch/issues/204346
 
     Before pytorch#192575, a noncontiguous reshape of a nested cat could record
     its index map before comprehensive padding changed the backing layout, so
     returned views read past their storage and chunks read wrong values.
     """
 
-    def _compile_with_padding(self, fn, *args, dynamic=None):
+    def _compile_with_padding(self, fn, *args):
         metrics.reset()
-        # The bug depends on the traced output order, which the Dynamo test
+        # The nested cat bug depends on the traced output order, which the Dynamo test
         # harness would otherwise canonicalize.
         with (
             torch._dynamo.config.patch(canonicalize_output_graph_node_order=False),
@@ -1034,7 +1036,7 @@ class NestedCatPaddingTest(TestCase):
             ),
             torch.no_grad(),
         ):
-            actual = torch.compile(fn, fullgraph=True, dynamic=dynamic)(*args)
+            actual = torch.compile(fn, fullgraph=True)(*args)
         self.assertGreater(metrics.num_comprehensive_padding, 0)
         # Check bounds before reading any output: an out-of-bounds view reads
         # unrelated memory.
@@ -1052,7 +1054,8 @@ class NestedCatPaddingTest(TestCase):
         return actual
 
     def test_repeated_cat_transposed_source(self, device):
-        # https://github.com/pytorch/pytorch/issues/204347
+        """Regression test for https://github.com/pytorch/pytorch/issues/204347."""
+
         def fn(x, bias):
             t = x + bias
             # The pooling consumer keeps the permuted source live across the
@@ -1069,7 +1072,7 @@ class NestedCatPaddingTest(TestCase):
         x = x.view(10, 26, 1).transpose(0, 1)
         bias = torch.arange(58 * 4, device=device, dtype=torch.float32)
         bias = (bias * 260).view(58, 1, 1, 4)
-        actual = self._compile_with_padding(fn, x, bias, dynamic=False)
+        actual = self._compile_with_padding(fn, x, bias)
         self.assertEqual(actual, fn(x, bias), atol=0, rtol=0)
 
     def test_nested_cat_returned_expand(self, device):
