@@ -228,23 +228,38 @@ def forward(self, a_1):
 
         x = torch.randn(4)
         gm = make_fx(f, pre_dispatch=True, tracing_mode=self.tracing_mode)(x)
-        gm.graph.eliminate_dead_code()
-        gm.recompile()
+        self.assertIn(
+            torch.ops.aten.requires_grad_.default, [n.target for n in gm.graph.nodes]
+        )
         y, z = gm(x)
         self.assertTrue(y.requires_grad)
         self.assertEqual(z, x.sin())
         self.assertEqual(torch.autograd.grad(z.sum(), y)[0], x.cos())
 
     def test_pre_dispatch_disable_requires_grad_(self):
-        def f(x):
+        def f(x, y):
             x.requires_grad_(requires_grad=False)
-            return x.cos()
+            return y.cos()
 
         x = torch.randn(4, requires_grad=True)
-        gm = make_fx(f, pre_dispatch=True, tracing_mode=self.tracing_mode)(x)
+        y = torch.randn(4)
+        gm = make_fx(f, pre_dispatch=True, tracing_mode=self.tracing_mode)(x, y)
+        gm.graph.eliminate_dead_code()
+        gm.recompile()
         other = torch.randn(4, requires_grad=True)
-        self.assertFalse(gm(other).requires_grad)
+        self.assertEqual(gm(other, y), y.cos())
         self.assertFalse(other.requires_grad)
+
+    def test_pre_dispatch_requires_grad_inside_vmap(self):
+        def f(x):
+            return x.requires_grad_()
+
+        with self.assertRaisesRegex(
+            RuntimeError, "attempting to call Tensor.requires_grad_"
+        ):
+            make_fx(
+                torch.func.vmap(f), pre_dispatch=True, tracing_mode=self.tracing_mode
+            )(torch.randn(2, 4))
 
     def test_pre_dispatch_autocast_in_nested_make_fx(self):
         def g(x):
@@ -1003,6 +1018,17 @@ del TestGenericProxyTensor
 
 class TestRealProxyTensor(TestCase):
     hw_classification = HardwareClassification.GENERIC
+
+    def test_export_requires_grad_does_not_mutate_input(self):
+        class M(torch.nn.Module):
+            def forward(self, x):
+                x.requires_grad_()
+                return x.sin()
+
+        ep = torch.export.export(M(), (torch.randn(4),), strict=False)
+        x = torch.randn(4)
+        ep.module()(x)
+        self.assertFalse(x.requires_grad)
 
     def test_cuda_graph_rejects_fake_inputs(self):
         with FakeTensorMode():
