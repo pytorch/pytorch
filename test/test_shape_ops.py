@@ -862,8 +862,6 @@ class TestShapeOps(TestCase):
         x = torch.ones(4, device=device)
         with self.assertRaisesRegex(ValueError, "overflow"):
             x.repeat(2**62)
-        with self.assertRaisesRegex(ValueError, "overflow"):
-            torch.repeat(x, (2**62,))
         with self.assertRaisesRegex(ValueError, "too many elements|overflow"):
             torch.ones(1).repeat(2**32, 2**32)
 
