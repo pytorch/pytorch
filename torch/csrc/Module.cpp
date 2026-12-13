@@ -810,22 +810,22 @@ struct TorchDLPackExchangeAPI : public DLPackExchangeAPI {
       *out = at::toDLPackVersioned(tensor);
       return 0;
     } catch (const c10::OutOfMemoryError& e) {
-      SetError(error_ctx, "OutOfMemoryError", e.what());
+      SetError(error_ctx, "OutOfMemoryError", e.what_without_backtrace());
       return -1;
     } catch (const c10::ValueError& e) {
-      SetError(error_ctx, "ValueError", e.what());
+      SetError(error_ctx, "ValueError", e.what_without_backtrace());
       return -1;
     } catch (const c10::TypeError& e) {
-      SetError(error_ctx, "TypeError", e.what());
+      SetError(error_ctx, "TypeError", e.what_without_backtrace());
       return -1;
     } catch (const c10::IndexError& e) {
-      SetError(error_ctx, "IndexError", e.what());
+      SetError(error_ctx, "IndexError", e.what_without_backtrace());
       return -1;
     } catch (const c10::BufferError& e) {
-      SetError(error_ctx, "BufferError", e.what());
+      SetError(error_ctx, "BufferError", e.what_without_backtrace());
       return -1;
     } catch (const c10::NotImplementedError& e) {
-      SetError(error_ctx, "NotImplementedError", e.what());
+      SetError(error_ctx, "NotImplementedError", e.what_without_backtrace());
       return -1;
     } catch (const std::bad_alloc& e) {
       SetError(error_ctx, "MemoryError", e.what());
