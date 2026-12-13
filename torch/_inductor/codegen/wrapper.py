@@ -5502,22 +5502,28 @@ class PythonWrapperCodegen(CodeGen):
                 self.allocated_workspaces[name] = line
         else:
             raise AssertionError(ws.zero_mode)
+        self.generate_autotune_workspace_allocation(ws)
 
-        if config.triton.autotune_at_compile_time:
-            self.kernel_autotune_calls.writeline(
-                PythonWrapperCodegen.make_allocation(
-                    self,
-                    name,
-                    ws.device,
-                    ws.dtype,
-                    shape=(V.graph.sizevars.optimization_hint(ws.count),),
-                    stride=(1,),
-                )
+    def generate_autotune_workspace_allocation(self, ws: WorkspaceArg) -> None:
+        """With triton.autotune_at_compile_time, allocate ws in the compile-time
+        autotune block too, where the kernels that use it are launched on example
+        inputs."""
+        if not config.triton.autotune_at_compile_time:
+            return
+        self.kernel_autotune_calls.writeline(
+            PythonWrapperCodegen.make_allocation(
+                self,
+                ws.get_name(),
+                ws.device,
+                ws.dtype,
+                shape=(V.graph.sizevars.optimization_hint(ws.count),),
+                stride=(1,),
             )
-            if ws.zero_mode != WorkspaceZeroMode.UNINITIALIZED:
-                self.kernel_autotune_calls.writeline(
-                    PythonWrapperCodegen.make_zero_buffer(self, name)
-                )
+        )
+        if ws.zero_mode != WorkspaceZeroMode.UNINITIALIZED:
+            self.kernel_autotune_calls.writeline(
+                PythonWrapperCodegen.make_zero_buffer(self, ws.get_name())
+            )
 
     def generate_workspace_deallocation(self, ws: WorkspaceArg):
         if self._capturing_lines:
