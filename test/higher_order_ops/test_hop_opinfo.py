@@ -30,6 +30,7 @@ from torch.testing._internal.common_utils import (
     run_tests,
     skipIfCrossRef,
     skipIfTorchDynamo,
+    TEST_XPU,
 )
 from torch.testing._internal.hop_db import (
     FIXME_hop_that_doesnt_have_opinfo_test_allowlist,
@@ -74,7 +75,7 @@ class TestHOPDevice(DynamoTestCase):
             export.module()(*export_args, **export_kwargs)
         )
 
-        for orig, loaded in zip(flat_orig_outputs, flat_loaded_outputs):
+        for orig, loaded in zip(flat_orig_outputs, flat_loaded_outputs, strict=True):
             self.assertEqual(type(orig), type(loaded))
             self.assertEqual(orig, loaded)
 
@@ -178,7 +179,7 @@ xfail_hops_compile = {
 # Match torch._dynamo.test_case.run_tests without skipping the export tests.
 skip_windows_compiler_tests = unittest.skipIf(
     IS_WINDOWS
-    and not torch.xpu.is_available()
+    and not TEST_XPU
     and os.environ.get("TORCHINDUCTOR_WINDOWS_TESTS", "0") == "0",
     "Compiler tests are disabled on Windows",
 )
