@@ -790,10 +790,11 @@ class _KinetoProfile:
         :class:`ValueError`), and Cuspy appends ``.gz`` if ``path`` does not
         already end in ``.gz``.
 
-        Like :meth:`export_chrome_trace`, a collected trace can only be
-        exported once. Raises :class:`RuntimeError` if Kineto cannot write the
-        trace or was built without Perfetto support. Exports that wrap
-        compression in Python raise :class:`OSError` on path errors.
+        A collected trace can only be exported once across
+        :meth:`export_chrome_trace` and :meth:`export_perfetto_trace`. Raises
+        :class:`RuntimeError` if Kineto cannot write the trace or was built
+        without Perfetto support. Exports that wrap compression in Python raise
+        :class:`OSError` on path errors.
         """
         if self.profiler is None:
             raise AssertionError(
@@ -838,15 +839,13 @@ class _KinetoProfile:
         # missing zstd dependency leaves it available for a later export.
         trace_file_opener = _get_trace_file_opener(path)
         if path.endswith((".gz", ".zst")):
-            _, output_name = os.path.split(path)
-            trace_name = os.path.splitext(output_name)[0]
             partial_path = path + ".tmp"
             try:
                 with (
                     trace_file_opener(partial_path, "wb") as fout,
                     tempfile.TemporaryDirectory() as tmpdir,
                 ):
-                    trace_path = os.path.join(tmpdir, trace_name)
+                    trace_path = os.path.join(tmpdir, "trace.pftrace")
                     self.profiler.export_perfetto_trace(trace_path)
                     with open(trace_path, "rb") as fin:
                         shutil.copyfileobj(fin, fout)

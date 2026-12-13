@@ -589,7 +589,7 @@ class profile:
             raise RuntimeError(
                 "export_perfetto_trace() requires PyTorch built with Kineto support"
             )
-        if self.kineto_results is None:
+        if getattr(self, "kineto_results", None) is None:
             raise RuntimeError(
                 "Profiler must be exited before exporting perfetto trace"
             )

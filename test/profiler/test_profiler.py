@@ -5240,7 +5240,7 @@ class TestProfilerTraceCompression(TestCase):
             out_path = os.path.join(tmpdir, "trace.pftrace")
             with (
                 patch("torch.profiler.profiler._WARNINGS_SHOWN", set()),
-                self.assertWarnsRegex(UserWarning, "Cuspy observer unavailable"),
+                self.assertWarnsRegex(UserWarning, "skipping perfetto trace export"),
             ):
                 prof.export_perfetto_trace(out_path)
             self.assertIsNone(prof._cuspy_window_id)

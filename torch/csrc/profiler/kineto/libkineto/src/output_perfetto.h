@@ -152,8 +152,9 @@ class PerfettoTraceLogger : public ActivityLogger {
     return outputFileName_;
   }
 
-  // Complete the trace — flush any pending data and finalize the
-  // output. Must be called once per trace, after the last
+  // Complete the trace — flush any pending data, close the output fd,
+  // and (for path-constructed loggers) atomically rename the `.tmp`
+  // file into place. Must be called once per trace, after the last
   // `handle*()` call.
   void finalizeTrace();
 
@@ -388,7 +389,7 @@ class PerfettoTraceLogger : public ActivityLogger {
   bool finalized_{false};
 
   // Captured at construction from the ctor parameter. Drives the zstd
-  // compression decision in `initializeOutputStream` — immutable for the life
+  // compression decision in `drainToFile` — immutable for the life
   // of the instance so the produced `.pftrace`'s compression shape is fixed
   // regardless of any later runtime state change.
   const bool packet_compression_enabled_;
@@ -571,10 +572,10 @@ class PerfettoTraceLogger : public ActivityLogger {
   // HW queue iid (6).
   std::unordered_map<HwQueueKey, uint64_t, HwQueueKeyHash> hwQueueIidByChannel_;
   // The same allocation for a producer that supplies a queue name instead of a
-  // queue id, such as MTIA. It shares `nextHwQueueIid_`, so a named queue and a
-  // channel queue never take the same iid.
+  // queue id, such as custom accelerators. It shares `nextHwQueueIid_`, so a
+  // named queue and a channel queue never take the same iid.
   std::unordered_map<std::string, uint64_t> hwQueueIidByName_;
-  uint64_t nextHwQueueIid_{8};
+  uint64_t nextHwQueueIid_{kGpuOtherStageIid + 1};
 
   // Remaps ROCm global hardware-queue handles (raw `hsa_queue` values) to
   // a small per-device ordinal for display, so a lane renders as
