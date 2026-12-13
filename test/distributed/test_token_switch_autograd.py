@@ -166,7 +166,8 @@ class TestTokenSwitchAutograd(TestCase):
             switch._combine.assert_not_called()
 
     def test_backward_after_routing_update_raises(self):
-        routing = token_switch.Routing(Mock(), torch.zeros(2, 1, dtype=torch.int64))
+        handle = Mock()
+        routing = token_switch.Routing(handle, torch.zeros(2, 1, dtype=torch.int64))
         tokens = torch.randn(2, 4, requires_grad=True)
         weights = torch.ones(2, 1)
         native = Mock()
@@ -185,6 +186,8 @@ class TestTokenSwitchAutograd(TestCase):
             with self.assertRaisesRegex(RuntimeError, "routing was updated"):
                 received.sum().backward()
             with self.assertRaisesRegex(RuntimeError, "routing was updated"):
+                _ = routing.handle
+            with self.assertRaisesRegex(RuntimeError, "routing was updated"):
                 token_switch._combine_op(
                     routing._opaque_handle, received.detach(), torch.empty(2, 4)
                 )
@@ -194,7 +197,7 @@ class TestTokenSwitchAutograd(TestCase):
             again = token_switch.TokenSwitchNCCL.update_routing(
                 Mock(), routing, torch.zeros(2, 1, dtype=torch.int64)
             )
-        self.assertIs(again.handle, routing.handle)
+        self.assertIs(again.handle, handle)
         native._nccl_ep_combine.assert_called_once()
         native._nccl_ep_combine_backward.assert_not_called()
 

@@ -57,12 +57,14 @@ PYBIND11_MODULE(_nccl_ep, m) {
           py::arg("recv_expert_counter") = py::none(),
           py::arg("layout"),
           py::arg("alignment") = 1)
-      .def("get_num_recv_tokens", &nccl_ep_handle_get_num_recv_tokens)
-      .def(
-          "update",
-          &nccl_ep_update_handle,
-          py::arg("topk_idx"),
-          py::arg("recv_expert_counter") = py::none());
+      .def("get_num_recv_tokens", &nccl_ep_handle_get_num_recv_tokens);
+
+  m.def(
+      "_nccl_ep_update_handle",
+      &nccl_ep_update_handle,
+      py::arg("handle"),
+      py::arg("topk_idx"),
+      py::arg("recv_expert_counter") = py::none());
 
   m.def(
       "_nccl_ep_dispatch",
