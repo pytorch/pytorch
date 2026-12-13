@@ -5194,6 +5194,9 @@ class TestProfilerTraceCompression(TestCase):
             with opener(path, "rb") as f:
                 data = f.read()
             self.assertGreater(len(data), 0)
+            # Every Perfetto Trace begins with Trace.packet (field 1,
+            # length-delimited => wire tag 0x0a) followed by a varint length.
+            self.assertEqual(data[0], 0x0A)
             # Consistent with export_chrome_trace(), a second save fails.
             with self.assertRaisesRegex(RuntimeError, "already saved"):
                 prof.export_perfetto_trace(os.path.join(tmpdir, "second.pftrace"))
@@ -5235,7 +5238,11 @@ class TestProfilerTraceCompression(TestCase):
             prof._cuspy_profiler_observer = None
             prof._cuspy_window_id = 7
             out_path = os.path.join(tmpdir, "trace.pftrace")
-            prof.export_perfetto_trace(out_path)
+            with (
+                patch("torch.profiler.profiler._WARNINGS_SHOWN", set()),
+                self.assertWarnsRegex(UserWarning, "Cuspy observer unavailable"),
+            ):
+                prof.export_perfetto_trace(out_path)
             self.assertIsNone(prof._cuspy_window_id)
             self.assertEqual(os.listdir(tmpdir), [])
 

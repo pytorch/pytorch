@@ -583,13 +583,24 @@ class profile:
     def export_perfetto_trace(self, path):
         """
         Exports the collected trace in Perfetto native protobuf (.pftrace) format.
-        If kineto is enabled, only the last cycle in schedule is exported.
+        Writes directly to ``path`` without compression.
         """
         if not kineto_available():
             raise RuntimeError(
                 "export_perfetto_trace() requires PyTorch built with Kineto support"
             )
-        self.kineto_results.save_perfetto(os.fspath(path))  # type: ignore[union-attr]
+        if self.kineto_results is None:
+            raise RuntimeError(
+                "Profiler must be exited before exporting perfetto trace"
+            )
+        path = os.fspath(path)
+        if path.endswith((".gz", ".zst")):
+            raise ValueError(
+                "Compressed output (.gz/.zst) is not supported by "
+                "torch.autograd.profiler.profile.export_perfetto_trace(); "
+                "use torch.profiler.profile.export_perfetto_trace() instead"
+            )
+        self.kineto_results.save_perfetto(path)
 
     def export_stacks(self, path: str, metric: str = "self_cpu_time_total"):
         self._ensure_function_events()

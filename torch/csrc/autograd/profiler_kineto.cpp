@@ -1445,6 +1445,7 @@ void ProfilerResult::save(const std::string& path) {
 }
 
 void ProfilerResult::savePerfetto(const std::string& path) {
+  TORCH_CHECK(trace_, "Missing trace.");
   trace_->savePerfetto(path);
 }
 

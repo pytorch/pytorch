@@ -785,14 +785,15 @@ class _KinetoProfile:
         use zstd compression and require the optional ``zstandard`` or ``pyzstd``
         package. Other paths are written directly by Kineto's Perfetto logger.
 
-        When the experimental Cuspy backend (``_use_cuspy``) is enabled,
-        ``path`` must include ``.pftrace`` in its filename, ``.zst`` is not
-        supported (raises :class:`ValueError`), and Cuspy appends ``.gz`` if
-        ``path`` does not already end in ``.gz``.
+        When the experimental Cuspy backend is enabled, ``path`` must include
+        ``.pftrace`` in its filename, ``.zst`` is not supported (raises
+        :class:`ValueError`), and Cuspy appends ``.gz`` if ``path`` does not
+        already end in ``.gz``.
 
-        Raises :class:`RuntimeError` if Kineto cannot write the trace (or was
-        built without Perfetto support). Exports that wrap compression in Python
-        raise :class:`OSError` on path errors.
+        Like :meth:`export_chrome_trace`, a collected trace can only be
+        exported once. Raises :class:`RuntimeError` if Kineto cannot write the
+        trace or was built without Perfetto support. Exports that wrap
+        compression in Python raise :class:`OSError` on path errors.
         """
         if self.profiler is None:
             raise AssertionError(

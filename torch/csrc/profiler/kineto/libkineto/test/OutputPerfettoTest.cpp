@@ -4852,6 +4852,7 @@ TEST(
   auto logger = ActivityProfilerController::loggerFactory().makeLogger(
       "file://" + outputPath, TraceFormat::Perfetto);
   ASSERT_NE(logger, nullptr);
+  ASSERT_NE(dynamic_cast<PerfettoTraceLogger*>(logger.get()), nullptr);
 
   Config cfg;
   logger->handleTraceStart({}, "");

@@ -144,7 +144,10 @@ void ActivityProfilerController::addLoggerFactory(
     bool warnOnOverwrite) {
   if (loggerFactory().addProtocol(protocol, format, std::move(factory)) &&
       warnOnOverwrite) {
-    LOG(WARNING) << "Overwriting logger factory for protocol: " << protocol;
+    LOG(WARNING) << "Overwriting "
+                 << (format == TraceFormat::Perfetto ? "Perfetto"
+                                                     : "ChromeJson")
+                 << " logger factory for protocol: " << protocol;
   }
 }
 
