@@ -22443,10 +22443,6 @@ DecorateInfo(unittest.skip("Skipped!"), 'TestDecomp', 'test_quick'),
                          "test_noncontiguous_samples", device_type="mps"),
             DecorateInfo(unittest.expectedFailure, "TestCommon",
                          "test_variant_consistency_eager", device_type="mps"),
-            DecorateInfo(unittest.expectedFailure, "TestCommon",
-                         "test_noncontiguous_samples", device_type="xpu"),
-            DecorateInfo(unittest.expectedFailure, "TestCommon",
-                         "test_variant_consistency_eager", device_type="xpu"),
             # The clang-cl CPU kernel does not fuse the coordinate unnormalize into an FMA
             # (GCC and the GPU kernel do), so one coordinate differs by 1 ulp; bicubic on the
             # large reference inputs amplifies it. Both backends are ~1e-2 from float64.
