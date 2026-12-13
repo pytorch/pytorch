@@ -1699,22 +1699,25 @@ class TestUnbackedSymints(InductorTestCase):
             )(y_p, idx_p)
             self.assertEqual(out_u.shape, shape)
 
-        # batch_norm with unbacked 1D running_mean/running_var/weight/bias
-        torch._dynamo.reset()
-        xb = torch.randn(2, 16, 4, 4, device=device) + 1.0
-        rm = torch.zeros(16, device=device)
-        rv = torch.ones(16, device=device)
-        w = torch.ones(16, device=device)
-        bi = torch.zeros(16, device=device)
-        for t in (rm, rv, w, bi):
-            torch._dynamo.decorators.mark_unbacked(t, 0, min=1)
-        out_bn = torch.compile(
-            lambda x, m, v, wt, bs: torch.nn.functional.batch_norm(
-                x, m, v, wt, bs, training=True
-            ),
-            fullgraph=True,
-        )(xb, rm, rv, w, bi)
-        self.assertEqual(out_bn.shape, (2, 16, 4, 4))
+        # batch_norm with unbacked 1D running_mean/running_var/weight/bias, through
+        # F.batch_norm and the aten op directly.
+        def f_bn(x, m, v, wt, bs):
+            return torch.nn.functional.batch_norm(x, m, v, wt, bs, training=True)
+
+        def aten_bn(x, m, v, wt, bs):
+            return torch.batch_norm(x, wt, bs, m, v, True, 0.1, 1e-5, False)
+
+        for bn in (f_bn, aten_bn):
+            torch._dynamo.reset()
+            xb = torch.randn(2, 16, 4, 4, device=device) + 1.0
+            rm = torch.zeros(16, device=device)
+            rv = torch.ones(16, device=device)
+            w = torch.ones(16, device=device)
+            bi = torch.zeros(16, device=device)
+            for t in (rm, rv, w, bi):
+                torch._dynamo.decorators.mark_unbacked(t, 0, min=1)
+            out_bn = torch.compile(bn, fullgraph=True)(xb, rm, rv, w, bi)
+            self.assertEqual(out_bn.shape, (2, 16, 4, 4))
 
     def test_unbacked_flex_attention_distinct_v_batch(self, device):
         from torch.nn.attention.flex_attention import create_block_mask, flex_attention
