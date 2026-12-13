@@ -457,6 +457,10 @@ def _pipelined_produce_and_all2all(
     symm_mem.barrier(channel=0)
 
 
+# reduce_op values the symm_mem reduce-scatter ops support.
+_REDUCE_SCATTER_REDUCE_OPS = ("sum", "avg")
+
+
 def reduce_partials(
     partials: torch.Tensor,
     *,
@@ -1597,7 +1601,7 @@ def _fused_matmul_reduce_scatter_impl(
         raise ValueError("Invalid gather_dim")
     if B.dim() != 2:
         raise ValueError("B must be a matrix")
-    if reduce_op not in ("sum", "avg"):
+    if reduce_op not in _REDUCE_SCATTER_REDUCE_OPS:
         raise ValueError("reduce_op must be sum or avg")
     group = c10d._resolve_process_group(group_name)
     out_shape = [*A.shape[:-1], B.shape[1]]
@@ -1826,7 +1830,7 @@ def _fused_scaled_matmul_reduce_scatter_impl(
         raise ValueError("Invalid scatter dim for 3D+ output tensor")
     if B.dim() != 2:
         raise ValueError("B must be a matrix")
-    if reduce_op not in ("sum", "avg"):
+    if reduce_op not in _REDUCE_SCATTER_REDUCE_OPS:
         raise ValueError("reduce_op must be sum or avg")
     output_dtype = out_dtype or A.dtype
 
