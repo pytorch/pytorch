@@ -57,6 +57,16 @@ class TestTSan(TestCase):
             for gf in grad_fns:
                 self.assertIs(gf, y.grad_fn)
 
+    def test_concurrent_graph_construction_on_shared_leaf(self):
+        for _ in range(10):
+            x = torch.ones((), requires_grad=True)
+            # Keep the outputs alive because the leaf holds only a weak
+            # reference to the AccumulateGrad node that all threads mark.
+            outputs = run_concurrently(torch.neg, args=(x,), num_threads=4)
+            accumulator = torch.autograd.graph.get_gradient_edge(x).node
+            for output in outputs:
+                self.assertIs(output.grad_fn.next_functions[0][0], accumulator)
+
     def test_concurrent_generator_wrap(self):
         # Concurrent Generator round trips.
         with torch.library._scoped_library("_tsan_generator", "FRAGMENT") as lib:

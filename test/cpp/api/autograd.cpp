@@ -39,7 +39,8 @@ TEST(AutogradAPITests, ConcurrentParentsOfSharedLeaf) {
   auto edge = impl::gradient_edge(leaf);
   Identity left, right;
 
-  // TSan checks concurrent writes to the shared AccumulateGrad node.
+  // Only TSan detects the race. The assertions below check the graph
+  // invariants.
   std::thread worker([&] { left.set_next_edges({edge}); });
   right.set_next_edges({edge});
   worker.join();

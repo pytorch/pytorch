@@ -660,8 +660,9 @@ struct TORCH_API Node : c10::intrusive_ptr_target {
   // See NOTE [ Topological Number ]
   uint64_t topological_nr_ = 0;
 
-  // Multiple parents can mark the same child concurrently. Relaxed ordering
-  // suffices because this flag checks an invariant without publishing any data.
+  // Set by topological_nr() to prevent later changes to the topological number.
+  // A parent's set_next_edge(s) and the engine can call this const getter
+  // concurrently. Relaxed ordering suffices because the flag publishes no data.
   // See NOTE [ Topological Number ].
   mutable std::atomic<bool> has_parent_{false};
 
