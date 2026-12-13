@@ -452,7 +452,6 @@ struct GenericGpuDescriptor {
   std::optional<int32_t> gpuId;
   std::optional<uint64_t> hwQueueIid;
   std::optional<uint64_t> logicalQueueId;
-  std::optional<uint32_t> gpuDomainId;
 };
 
 GenericGpuDescriptor decodeGenericGpuDescriptor(
@@ -479,9 +478,6 @@ GenericGpuDescriptor decodeGenericGpuDescriptor(
     }
     if (gpu.has_logical_queue_id()) {
       result.logicalQueueId = gpu.logical_queue_id();
-    }
-    if (gpu.has_gpu_domain_id()) {
-      result.gpuDomainId = gpu.gpu_domain_id();
     }
     break;
   }
@@ -1555,7 +1551,6 @@ TEST(OutputPerfettoTest, ChannelAndStreamFallbackWithSameIdDoNotCollide) {
       }
     }
   });
-  unlink(outputPath.c_str());
 
   ASSERT_EQ(hwQueueIids.size(), 2u);
   EXPECT_NE(hwQueueIids[0], hwQueueIids[1]);
