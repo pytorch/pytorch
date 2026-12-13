@@ -600,6 +600,8 @@ class RNN(RNNBase):
         For bidirectional RNNs, forward and backward are directions 0 and 1 respectively.
         Example of splitting the output layers when ``batch_first=False``:
         ``output.view(seq_len, batch, num_directions, hidden_size)``.
+
+    .. note::
         For batched input, ``h_n.view(num_layers, num_directions, batch, hidden_size)[-1]``
         gives the final layer's hidden state for each direction, regardless of ``batch_first``.
 
@@ -966,10 +968,12 @@ class LSTM(RNNBase):
         For bidirectional LSTMs, forward and backward are directions 0 and 1 respectively.
         Example of splitting the output layers when ``batch_first=False``:
         ``output.view(seq_len, batch, num_directions, H_out)``.
+
+    .. note::
         For batched input, ``h_n.view(num_layers, num_directions, batch, H_out)[-1]``
         gives the final layer's hidden state for each direction, regardless of ``batch_first``.
         Use ``c_n.view(num_layers, num_directions, batch, hidden_size)[-1]`` for its cell state.
-        Here ``H_out`` is ``proj_size`` when projections are enabled and ``hidden_size`` otherwise.
+        Here :math:`H_{out}` is ``proj_size`` if positive and ``hidden_size`` otherwise.
 
     .. note::
         For bidirectional LSTMs, `h_n` is not equivalent to the last element of `output`; the
@@ -1306,6 +1310,8 @@ class GRU(RNNBase):
         For bidirectional GRUs, forward and backward are directions 0 and 1 respectively.
         Example of splitting the output layers when ``batch_first=False``:
         ``output.view(seq_len, batch, num_directions, hidden_size)``.
+
+    .. note::
         For batched input, ``h_n.view(num_layers, num_directions, batch, hidden_size)[-1]``
         gives the final layer's hidden state for each direction, regardless of ``batch_first``.
 
